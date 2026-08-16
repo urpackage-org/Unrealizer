@@ -1,0 +1,48 @@
+# Unrealizer
+
+Universal Unreal Engine asset conversion tool. Reads, converts, and writes game asset packages across every generation of Unreal Engine (UE1 through UE5).
+
+## What this project does
+
+Unrealizer bridges 25 years of Unreal Engine format evolution. Where existing tools (UEViewer, FModel) view and export assets, Unrealizer converts between engine versions and writes valid target-engine packages.
+
+## Technology
+
+- Language: Rust (stable)
+- Binary parsing: `binrw` / `nom`
+- Architecture: Intermediate Representation (IR) pattern. Source format -> IR -> Target format.
+
+## Repository layout
+
+| Path | What it is |
+|------|-----------|
+| `IDENTITY.md` | This file. Workspace map. |
+| `CONTEXT.md` | Task router. Start here to find the right stage. |
+| `_config/` | Shared rules: conventions, glossary, format versions, prior art references. |
+| `stages/` | ICM development stages (01-foundation through 08-integration). |
+| `shared/` | Cross-stage resources: test package sources, conversion rules. |
+| `crates/` | Rust source code (unrealizer-core, unrealizer-cli, unrealizer-gui). |
+| `test-assets/` | Git LFS: real game package samples for testing. |
+
+## Crate structure
+
+| Crate | Purpose |
+|-------|---------|
+| `unrealizer-core` | Library. All parsing, conversion, and serialization logic. |
+| `unrealizer-cli` | CLI binary. Commands: info, list, export, convert, batch, pack. |
+| `unrealizer-gui` | GUI application (future, Stage 08). |
+
+## Reference projects
+
+| Project | Use for |
+|---------|---------|
+| UEViewer (gildor2) | UE1-3 format knowledge, game-specific quirks, legacy formats |
+| FModel / CUE4Parse (4sval) | UE4/5 property serialization, PAK/IoStore, modern format details |
+
+## Key concepts
+
+- **Package**: A binary container holding one or more UObjects (textures, meshes, sounds, etc.)
+- **IR (Intermediate Representation)**: Canonical in-memory form for each asset type, representing the union of all engine versions' capabilities
+- **Compact Index**: Variable-length integer encoding used in UE1-3 packages (1-5 bytes)
+- **FName**: Indexed string reference into a package's name table
+- **Property Tag**: Self-describing serialized property (name + type + size + value)

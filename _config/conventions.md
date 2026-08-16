@@ -1,0 +1,43 @@
+# Conventions
+
+## Rust style
+
+- Edition 2021, stable toolchain
+- `rustfmt` with default settings
+- `clippy` with `#![warn(clippy::all)]`
+- No `unsafe` unless required for FFI or performance-critical codec inner loops, and only with a safety comment
+
+## Naming
+
+- Types: `PascalCase` (e.g. `PackageHeader`, `IrTexture`)
+- Functions/methods: `snake_case`
+- Constants: `SCREAMING_SNAKE_CASE`
+- IR types prefixed with `Ir` (e.g. `IrStaticMesh`, `IrAnimSequence`)
+- Engine-specific modules named `ue1`, `ue2`, `ue3`, `ue4`, `ue5`
+
+## Error handling
+
+- Use `thiserror` for library error types, `anyhow` in CLI
+- Every parse path returns `Result` - never panic on malformed input
+- Error messages include the byte offset where parsing failed
+- Use `tracing` for debug/info logging, never `println!` in library code
+
+## Binary I/O
+
+- All readers/writers are generic over endianness
+- UE1-3 default to little-endian; UE3 cooked console packages may be big-endian
+- Use `binrw` for declarative struct parsing where possible
+- Fall back to manual `read_u32`, `read_compact_index` for complex conditional logic
+
+## Testing
+
+- Unit tests in the same file (`#[cfg(test)] mod tests`)
+- Integration tests in `tests/` directory
+- Test data from real packages stored in `test-assets/` via Git LFS
+- Property-based tests for all codec round-trips
+
+## File organization
+
+- One public type per file when the type is complex (>100 lines)
+- Group related small types in a single file
+- Re-export public API through `mod.rs` / `lib.rs`

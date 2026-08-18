@@ -1,0 +1,254 @@
+//! Stage 01 audit coverage: a minimal synthetic package for each engine
+//! generation parses to the right `EngineGeneration`, and no package parser
+//! panics on truncated or corrupted input.
+//!
+//! Real `.u`/`.upk`/`.uasset` samples are not checked into `test-assets/`
+//! for UE2-5 yet (see `shared/test-packages.md`), so these fixtures are built
+//! in memory against the documented format layout — the same approach as
+//! `synthetic_packages.rs`.
+
+use unrealizer_core::binary::BinaryWriter;
+use unrealizer_core::package::compact_index::write_compact_index;
+use unrealizer_core::package::primitives::{write_fstring_compact, write_fstring_fixed};
+use unrealizer_core::package::{EngineGeneration, Package, PACKAGE_FILE_TAG};
+
+/// Builds a minimal UE1/UE2/UE3 package. `is_ue3` selects the UE3 tail
+/// (depends offset, engine/cooker versions, compression flags, chunk count)
+/// plus the 64-bit object flags and archetype field on the export entry.
+///
+/// Table order is header -> imports -> names -> exports; the compact-index
+/// readers seek to each table by absolute offset, so the order is arbitrary.
+fn build_compact_package(version: u16, is_ue3: bool, class_name: &str, object_name: &str) -> Vec<u8> {
+    let names = ["None", "Core", "Class", class_name, object_name];
+
+    let mut w = BinaryWriter::new();
+    w.write_u32(PACKAGE_FILE_TAG);
+    w.write_u16(version);
+    w.write_u16(0); // licensee
+    write_fstring_compact(&mut w, "None");
+    w.write_u32(0); // package flags
+    w.write_i32(names.len() as i32); // name count
+    let name_offset_pos = w.position();
+    w.write_i32(0); // name offset (patched)
+    w.write_i32(1); // export count
+    let export_offset_pos = w.position();
+    w.write_i32(0); // export offset (patched)
+    w.write_i32(1); // import count
+    let import_offset_pos = w.position();
+    w.write_i32(0); // import offset (patched)
+
+    // UE1-3 tail: depends offset (UE3 >= 415 only), guid, generation count,
+    // then UE3-only engine/cooker/compression/chunk fields.
+    if is_ue3 {
+        w.write_i32(0); // depends offset
+    }
+    w.write_u32(0); // guid
+    w.write_u32(0);
+    w.write_u32(0);
+    w.write_u32(0);
+    w.write_i32(0); // generation count
+    if is_ue3 {
+        w.write_i32(0); // engine version
+        w.write_i32(0); // cooker version
+        w.write_u32(0); // compression flags
+        w.write_i32(0); // chunk count
+    }
+
+    let import_offset = w.position();
+    write_compact_index(&mut w, 1); // class_package -> "Core"
+    write_compact_index(&mut w, 2); // class_name -> "Class"
+    write_compact_index(&mut w, 0); // outer -> null
+    write_compact_index(&mut w, 3); // object_name -> class_name
+
+    let name_offset = w.position();
+    for name in names {
+        write_fstring_compact(&mut w, name);
+        if is_ue3 {
+            w.write_u64(0); // UE3 >= 322: 64-bit object flags
+        } else {
+            w.write_u32(0); // UE1/UE2: 32-bit object flags
+        }
+    }
+
+    let export_offset = w.position();
+    write_compact_index(&mut w, -1); // class -> import 0
+    write_compact_index(&mut w, 0); // super -> null
+    write_compact_index(&mut w, 0); // outer -> null
+    write_compact_index(&mut w, 4); // object_name -> object_name
+    if is_ue3 {
+        write_compact_index(&mut w, 0); // archetype (UE3 >= 241)
+        w.write_u64(0); // 64-bit object flags
+    } else {
+        w.write_u32(0); // 32-bit object flags
+    }
+    write_compact_index(&mut w, 0); // serial size (0 -> no serial offset)
+
+    w.patch_bytes(name_offset_pos, &(name_offset as i32).to_le_bytes());
+    w.patch_bytes(export_offset_pos, &(export_offset as i32).to_le_bytes());
+    w.patch_bytes(import_offset_pos, &(import_offset as i32).to_le_bytes());
+
+    w.into_bytes()
+}
+
+/// Builds a minimal UE4/UE5 package using the fixed-width name/import/export
+/// layouts. UE5 is distinguished from UE4 only by `LegacyFileVersion <= -8`
+/// combined with `FileVersionUE4 == 0`.
+///
+/// Table order is header -> imports -> exports -> names, so the import table
+/// ends where the export table begins and the export table ends where the name
+/// table begins — which is what the fixed-width readers use to derive their
+/// per-entry stride.
+fn build_ue4_5_package(
+    legacy_file_version: i32,
+    file_version_ue4: i32,
+    class_name: &str,
+    object_name: &str,
+) -> Vec<u8> {
+    let names = ["/Script/CoreUObject", "Class", class_name, object_name];
+
+    let mut w = BinaryWriter::new();
+    w.write_u32(PACKAGE_FILE_TAG);
+    w.write_i32(legacy_file_version);
+    if legacy_file_version != -4 {
+        w.write_i32(864); // legacy UE3 version holdover
+    }
+    w.write_i32(file_version_ue4);
+    w.write_i32(0); // FileVersionLicenseeUE4
+    w.write_i32(0); // custom version count
+    w.write_i32(0); // total header size
+    write_fstring_fixed(&mut w, "None");
+    w.write_u32(0); // package flags
+    w.write_i32(names.len() as i32); // name count
+    let name_offset_pos = w.position();
+    w.write_i32(0); // name offset (patched)
+    w.write_i32(1); // export count
+    let export_offset_pos = w.position();
+    w.write_i32(0); // export offset (patched)
+    w.write_i32(1); // import count
+    let import_offset_pos = w.position();
+    w.write_i32(0); // import offset (patched)
+    w.write_i32(0); // depends offset
+
+    let import_offset = w.position();
+    // One FObjectImport: class package -> names[0], class name -> names[1],
+    // outer -> null, object name -> names[2] (28 bytes).
+    w.write_i32(0);
+    w.write_i32(0);
+    w.write_i32(1);
+    w.write_i32(0);
+    w.write_i32(0); // outer
+    w.write_i32(2);
+    w.write_i32(0);
+
+    let export_offset = w.position();
+    // One FObjectExport: class -> import 0, super/archetype/outer -> null,
+    // object name -> names[3], flags, serial size/offset (44 bytes).
+    w.write_i32(-1);
+    w.write_i32(0);
+    w.write_i32(0);
+    w.write_i32(0);
+    w.write_i32(3);
+    w.write_i32(0);
+    w.write_u32(0); // object flags
+    w.write_i64(0); // serial size
+    w.write_i64(0); // serial offset
+
+    let name_offset = w.position();
+    for name in names {
+        write_fstring_fixed(&mut w, name);
+        w.write_u16(0); // non-case-preserving hash
+        w.write_u16(0); // case-preserving hash
+    }
+
+    w.patch_bytes(name_offset_pos, &(name_offset as i32).to_le_bytes());
+    w.patch_bytes(export_offset_pos, &(export_offset as i32).to_le_bytes());
+    w.patch_bytes(import_offset_pos, &(import_offset as i32).to_le_bytes());
+
+    w.into_bytes()
+}
+
+fn assert_parses(label: &str, bytes: &[u8], generation: EngineGeneration, object_name: &str) {
+    let pkg = Package::parse(bytes)
+        .unwrap_or_else(|e| panic!("{label}: minimal package failed to parse: {e}"));
+    assert_eq!(pkg.header.generation, generation, "{label}: generation");
+    assert_eq!(pkg.imports.len(), 1, "{label}: import count");
+    assert_eq!(pkg.exports.len(), 1, "{label}: export count");
+    assert_eq!(pkg.exports[0].object_name, object_name, "{label}: export object");
+}
+
+#[test]
+fn parses_one_package_per_engine_generation() {
+    assert_parses(
+        "UE1",
+        &build_compact_package(68, false, "Texture", "MyTex1"),
+        EngineGeneration::Ue1,
+        "MyTex1",
+    );
+    assert_parses(
+        "UE2",
+        &build_compact_package(126, false, "StaticMesh", "MyMesh2"),
+        EngineGeneration::Ue2,
+        "MyMesh2",
+    );
+    assert_parses(
+        "UE3",
+        &build_compact_package(500, true, "SkeletalMesh", "MyMesh3"),
+        EngineGeneration::Ue3,
+        "MyMesh3",
+    );
+    assert_parses(
+        "UE4",
+        &build_ue4_5_package(-7, 522, "StaticMesh", "MyCube4"),
+        EngineGeneration::Ue4,
+        "MyCube4",
+    );
+    assert_parses(
+        "UE5",
+        &build_ue4_5_package(-8, 0, "SkeletalMesh", "MyMesh5"),
+        EngineGeneration::Ue5,
+        "MyMesh5",
+    );
+}
+
+#[test]
+fn truncation_at_every_offset_errors_across_all_generations() {
+    let fixtures: [(&str, Vec<u8>); 5] = [
+        ("UE1", build_compact_package(68, false, "Texture", "MyTex1")),
+        ("UE2", build_compact_package(126, false, "StaticMesh", "MyMesh2")),
+        ("UE3", build_compact_package(500, true, "SkeletalMesh", "MyMesh3")),
+        ("UE4", build_ue4_5_package(-7, 522, "StaticMesh", "MyCube4")),
+        ("UE5", build_ue4_5_package(-8, 0, "SkeletalMesh", "MyMesh5")),
+    ];
+
+    for (label, bytes) in fixtures {
+        for n in 0..bytes.len() {
+            assert!(
+                Package::parse(&bytes[..n]).is_err(),
+                "{label}: parser accepted a {n}-byte truncation of a {}-byte package",
+                bytes.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn arbitrary_garbage_never_panics() {
+    // Deterministic pseudo-random bytes across a spread of lengths; the
+    // contract is "returns Result::Err, never panics", so a panic fails the
+    // test and any Result is acceptable here.
+    let mut seed: u64 = 0x1234_5678_9abc_def0;
+    for len in 0..512 {
+        let mut buf = vec![0u8; len];
+        for byte in &mut buf {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *byte = (seed >> 32) as u8;
+        }
+        let parsed = std::panic::catch_unwind(|| Package::parse(&buf));
+        assert!(
+            parsed.is_ok(),
+            "Package::parse panicked on {len}-byte garbage input"
+        );
+    }
+}

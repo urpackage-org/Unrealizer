@@ -468,14 +468,14 @@ mod tests {
         let ue1_v61 = pkg(EngineGeneration::Ue1, 61);
         let bytes = [7u8];
         let mut r = PkgReader::new(&bytes, &ue1_v61);
-        assert_eq!(r.read_lazy_count().unwrap(), 7);
+        assert_eq!(read_lazy_count(&mut r).unwrap(), 7);
 
         let ue1_v62 = pkg(EngineGeneration::Ue1, 62);
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&99i32.to_le_bytes());
         bytes.push(7);
         let mut r = PkgReader::new(&bytes, &ue1_v62);
-        assert_eq!(r.read_lazy_count().unwrap(), 7);
+        assert_eq!(read_lazy_count(&mut r).unwrap(), 7);
     }
 
     #[test]

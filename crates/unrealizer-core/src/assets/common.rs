@@ -383,3 +383,109 @@ pub fn skip_property_list(r: &mut PkgReader<'_>, pkg: &Package) -> Result<()> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::package::PackageHeader;
+
+    fn pkg(generation: EngineGeneration, version: i32) -> Package {
+        Package {
+            header: PackageHeader {
+                tag: 0,
+                generation,
+                version,
+                licensee_version: 0,
+                legacy_file_version: 0,
+                custom_versions: Vec::new(),
+                folder_name: String::new(),
+                package_flags: 0,
+                name_count: 0,
+                name_offset: 0,
+                export_count: 0,
+                export_offset: 0,
+                import_count: 0,
+                import_offset: 0,
+                depends_offset: None,
+                guid: None,
+                generations: Vec::new(),
+                engine_version: None,
+                cooker_version: None,
+                compression_flags: None,
+                compressed_chunks: Vec::new(),
+            },
+            names: Vec::new(),
+            imports: Vec::new(),
+            exports: Vec::new(),
+            reverse_bytes: false,
+        }
+    }
+
+    #[test]
+    fn array_count_is_compact_for_ue1_ue2_and_i32_for_ue3() {
+        let ue1 = pkg(EngineGeneration::Ue1, 63);
+        let bytes = [0x05];
+        let mut r = PkgReader::new(&bytes, &ue1);
+        assert_eq!(r.read_array_count().unwrap(), 5);
+
+        let ue2 = pkg(EngineGeneration::Ue2, 126);
+        let bytes = [0x09];
+        let mut r = PkgReader::new(&bytes, &ue2);
+        assert_eq!(r.read_array_count().unwrap(), 9);
+
+        let ue3 = pkg(EngineGeneration::Ue3, 500);
+        let bytes = [5u8, 0, 0, 0];
+        let mut r = PkgReader::new(&bytes, &ue3);
+        assert_eq!(r.read_array_count().unwrap(), 5);
+    }
+
+    #[test]
+    fn fname_index_gains_extra_field_at_version_343() {
+        // UE1/UE2: compact index, no extra index.
+        let ue2 = pkg(EngineGeneration::Ue2, 126);
+        let bytes = [3u8];
+        let mut r = PkgReader::new(&bytes, &ue2);
+        assert_eq!(r.read_fname_index().unwrap(), [3, 0]);
+
+        // UE3 before 343: int32 index, no extra index.
+        let ue3 = pkg(EngineGeneration::Ue3, 342);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&3i32.to_le_bytes());
+        let mut r = PkgReader::new(&bytes, &ue3);
+        assert_eq!(r.read_fname_index().unwrap(), [3, 0]);
+
+        // UE3 at/after 343: int32 index + int32 extra index.
+        let ue3 = pkg(EngineGeneration::Ue3, 343);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&3i32.to_le_bytes());
+        bytes.extend_from_slice(&2i32.to_le_bytes());
+        let mut r = PkgReader::new(&bytes, &ue3);
+        assert_eq!(r.read_fname_index().unwrap(), [3, 2]);
+    }
+
+    #[test]
+    fn lazy_count_reads_skip_position_only_after_version_61() {
+        let ue1_v61 = pkg(EngineGeneration::Ue1, 61);
+        let bytes = [7u8];
+        let mut r = PkgReader::new(&bytes, &ue1_v61);
+        assert_eq!(read_lazy_count(&mut r).unwrap(), 7);
+
+        let ue1_v62 = pkg(EngineGeneration::Ue1, 62);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&99i32.to_le_bytes());
+        bytes.push(7);
+        let mut r = PkgReader::new(&bytes, &ue1_v62);
+        assert_eq!(read_lazy_count(&mut r).unwrap(), 7);
+    }
+
+    #[test]
+    fn seek_and_skip_error_past_buffer_end() {
+        let ue1 = pkg(EngineGeneration::Ue1, 63);
+        let bytes = [0u8; 4];
+        let mut r = PkgReader::new(&bytes, &ue1);
+        assert!(r.seek(5).is_err());
+        assert!(r.skip(5).is_err());
+        assert!(r.seek(4).is_ok());
+        assert_eq!(r.pos(), 4);
+    }
+}

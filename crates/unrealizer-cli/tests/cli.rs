@@ -465,3 +465,35 @@ fn export_writes_gltf_and_bin() {
     assert!(bin_path.is_file());
     assert!(!std::fs::read(&bin_path).unwrap().is_empty());
 }
+
+#[test]
+fn export_mesh3d_writes_gltf_and_bin() {
+    let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue1");
+    let data = assets.join("Naliskel_d.3d");
+    let output = temp_file("naliskel.gltf");
+
+    let out = Command::new(bin())
+        .arg("export-mesh3d")
+        .arg(&data)
+        .arg("-o")
+        .arg(&output)
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Exported"));
+    assert!(stdout.contains("582 vertices")); // 194 tris * 3 wedges
+    assert!(stdout.contains("2 morph target(s)"));
+
+    let gltf = std::fs::read_to_string(&output).unwrap();
+    assert!(gltf.contains("\"targets\""));
+
+    let bin_path = output.with_extension("bin");
+    assert!(bin_path.is_file());
+    assert!(!std::fs::read(&bin_path).unwrap().is_empty());
+}

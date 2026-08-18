@@ -9,5 +9,5 @@ pub mod skeleton;
 
 pub use animation::{IrAnimNotify, IrAnimSequence, IrBoneTrack};
 pub use character::IrCharacter;
-pub use mesh::{IrInfluence, IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrVertex};
+pub use mesh::{IrInfluence, IrMeshMaterial, IrMeshSection, IrMorphTarget, IrSkeletalMesh, IrVertex};
 pub use skeleton::{IrBone, IrSkeleton};

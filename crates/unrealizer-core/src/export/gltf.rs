@@ -209,6 +209,8 @@ struct GltfPrimitive {
     #[serde(skip_serializing_if = "Option::is_none")]
     indices: Option<u32>,
     mode: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    targets: Vec<HashMap<String, u32>>,
 }
 
 #[derive(Serialize)]
@@ -425,6 +427,21 @@ impl Document {
             acc.max = Some(pos_max.to_vec());
         }
 
+        // Morph targets (vertex animation). Each target's POSITION accessor
+        // holds per-vertex deltas, transformed the same way as base positions.
+        let mut targets = Vec::with_capacity(mesh.morph_targets.len());
+        for morph in &mesh.morph_targets {
+            let mut deltas = Vec::with_capacity(morph.position_deltas.len() * 3);
+            for d in &morph.position_deltas {
+                let t = transform_position(*d);
+                deltas.extend_from_slice(&t);
+            }
+            let delta_accessor = self.add_f32_vec_accessor(&deltas, 3, "VEC3");
+            let mut target = HashMap::new();
+            target.insert("POSITION".to_string(), delta_accessor);
+            targets.push(target);
+        }
+
         // One primitive per section, each with its own index accessor.
         let mut primitives = Vec::new();
         for section in &mesh.sections {
@@ -442,6 +459,7 @@ impl Document {
                 attributes,
                 indices: Some(index_accessor),
                 mode: 4,
+                targets: targets.clone(),
             });
         }
         if primitives.is_empty() {
@@ -452,6 +470,7 @@ impl Document {
                 attributes,
                 indices: None,
                 mode: 4,
+                targets,
             });
         }
 

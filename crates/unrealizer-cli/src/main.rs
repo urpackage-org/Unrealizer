@@ -29,6 +29,14 @@ enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Export a UE1 vertex mesh (*_d.3d + *_a.3d) to glTF 2.0
+    ExportMesh3d {
+        /// Path to the *_d.3d data file (the sibling *_a.3d is read alongside)
+        data: PathBuf,
+        /// Output .gltf path (a sibling .bin buffer is written alongside)
+        #[arg(short, long)]
+        output: PathBuf,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -39,5 +47,6 @@ fn main() -> anyhow::Result<()> {
         Command::Info { package } => commands::info::run(&package),
         Command::List { package } => commands::list::run(&package),
         Command::Export { package, output } => commands::export::run(&package, &output),
+        Command::ExportMesh3d { data, output } => commands::export_mesh3d::run(&data, &output),
     }
 }

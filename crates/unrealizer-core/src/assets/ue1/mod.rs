@@ -7,8 +7,10 @@
 
 mod anim;
 mod mesh;
+mod texture;
 mod vertex_mesh;
 
+pub use texture::read_texture;
 pub use vertex_mesh::read_vertex_mesh;
 
 pub(super) use crate::assets::common::{

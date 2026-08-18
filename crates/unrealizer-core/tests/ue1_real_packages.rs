@@ -24,6 +24,7 @@ struct Expectation {
     exports: usize,
     imports: usize,
     has_guid: bool,
+    first_name: &'static str,
 }
 
 #[test]
@@ -36,6 +37,7 @@ fn parses_real_ue1_packages() {
             exports: 3339,
             imports: 1042,
             has_guid: true,
+            first_name: "None",
         },
         Expectation {
             file: "Chizra.unr",
@@ -44,6 +46,7 @@ fn parses_real_ue1_packages() {
             exports: 18739,
             imports: 332,
             has_guid: false,
+            first_name: "None",
         },
         Expectation {
             file: "Male1Skins.utx",
@@ -52,6 +55,7 @@ fn parses_real_ue1_packages() {
             exports: 14,
             imports: 3,
             has_guid: false,
+            first_name: "None",
         },
         Expectation {
             file: "AmbOutside.uax",
@@ -60,6 +64,7 @@ fn parses_real_ue1_packages() {
             exports: 87,
             imports: 4,
             has_guid: false,
+            first_name: "None",
         },
         Expectation {
             file: "Chizra1.umx",
@@ -68,6 +73,8 @@ fn parses_real_ue1_packages() {
             exports: 1,
             imports: 2,
             has_guid: false,
+            // Tracker-module packages don't use the usual "None" name 0.
+            first_name: "s3m",
         },
     ];
 
@@ -84,8 +91,7 @@ fn parses_real_ue1_packages() {
         assert_eq!(pkg.header.guid.is_some(), case.has_guid, "{}", case.file);
         assert!(!pkg.reverse_bytes, "{}", case.file);
 
-        // UE1 name tables always start with the "None" name at index 0.
-        assert_eq!(pkg.names[0].name, "None", "{}", case.file);
+        assert_eq!(pkg.names[0].name, case.first_name, "{}", case.file);
     }
 }
 

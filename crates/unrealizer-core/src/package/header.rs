@@ -135,24 +135,36 @@ impl PackageHeader {
         if probe < 0 {
             Self::parse_ue4_5(r, tag)
         } else {
-            Self::parse_ue1_3(r, tag)
+            let version = r.read_u16()? as i32;
+            let licensee_version = r.read_u16()? as i32;
+            if version >= UE3_VERSION_START {
+                Self::parse_ue3(r, tag, version, licensee_version)
+            } else {
+                Self::parse_ue1_2(r, tag, version, licensee_version)
+            }
         }
     }
 
-    fn parse_ue1_3(r: &mut BinaryReader, tag: u32) -> Result<Self> {
-        let version = r.read_u16()? as i32;
-        let licensee_version = r.read_u16()? as i32;
-
-        let generation = if version >= UE3_VERSION_START {
-            EngineGeneration::Ue3
-        } else if version >= UE2_VERSION_START {
+    /// UE1/UE2 `FPackageFileSummary::Serialize2` (UEViewer `UnPackage2.cpp`).
+    ///
+    /// After the shared version word the order is: `PackageFlags`, the three
+    /// table count/offset pairs, then either `HeritageCount`/`HeritageOffset`
+    /// (package version < 68) or a `Guid` + generation list (version >= 68).
+    /// UE1/UE2 generations are two fields (`ExportCount`, `NameCount`); the
+    /// UE3-only `NetObjectCount` is not present. There is **no**
+    /// `FolderName`/`PackageGroup` string in the UE1/UE2 header.
+    fn parse_ue1_2(
+        r: &mut BinaryReader,
+        tag: u32,
+        version: i32,
+        licensee_version: i32,
+    ) -> Result<Self> {
+        let generation = if version >= UE2_VERSION_START {
             EngineGeneration::Ue2
         } else {
             EngineGeneration::Ue1
         };
-        let is_ue3 = generation == EngineGeneration::Ue3;
 
-        let folder_name = read_fstring_fixed_compact(r)?;
         let package_flags = r.read_u32()?;
         let name_count = r.read_i32()?;
         let name_offset = r.read_i32()?;
@@ -164,6 +176,87 @@ impl PackageHeader {
         let mut header = PackageHeader {
             tag,
             generation,
+            version,
+            licensee_version,
+            legacy_file_version: 0,
+            custom_versions: Vec::new(),
+            folder_name: String::new(),
+            package_flags,
+            name_count,
+            name_offset,
+            export_count,
+            export_offset,
+            import_count,
+            import_offset,
+            depends_offset: None,
+            guid: None,
+            generations: Vec::new(),
+            engine_version: None,
+            cooker_version: None,
+            compression_flags: None,
+            compressed_chunks: Vec::new(),
+        };
+
+        if version < 68 {
+            // Pre-68 "generations" code: an unused heritage TMap count/offset
+            // pair, with a single implicit generation mirroring the export and
+            // name counts (UEViewer reconstructs exactly this).
+            let _heritage_count = r.read_i32()?;
+            let _heritage_offset = r.read_i32()?;
+            header.generations.push(PackageGeneration {
+                export_count,
+                name_count,
+                net_object_count: 0,
+            });
+        } else {
+            header.guid = Some(FGuid::read(r)?);
+            let generation_count = r.read_i32()?;
+            if !(0..=1024).contains(&generation_count) {
+                return Err(ParseError::InvalidData {
+                    offset: r.position(),
+                    message: format!("implausible generation count {generation_count}"),
+                });
+            }
+            for _ in 0..generation_count {
+                header.generations.push(PackageGeneration {
+                    export_count: r.read_i32()?,
+                    name_count: r.read_i32()?,
+                    net_object_count: 0,
+                });
+            }
+        }
+
+        Ok(header)
+    }
+
+    /// UE3 `FPackageFileSummary::Serialize3` (UEViewer `UnPackage3.cpp`).
+    ///
+    /// NOTE: this is the pre-validation UE3 layout and is **known to be
+    /// inaccurate**. It is isolated behind this dedicated path only so the
+    /// existing synthetic UE3 fixtures keep parsing until the UE3 path is
+    /// corrected against real `.upk` samples. UE3 serializes `FName` and
+    /// array counts as plain `int32` (never `FCompactIndex`), reads
+    /// `HeadersSize` (version >= 249) and `PackageGroup` (version >= 269,
+    /// plain `FString`) before `PackageFlags`, and has several further
+    /// version-gated fields before/after the GUID and generations.
+    fn parse_ue3(
+        r: &mut BinaryReader,
+        tag: u32,
+        version: i32,
+        licensee_version: i32,
+    ) -> Result<Self> {
+        let folder_name = read_fstring_fixed_compact(r)?;
+        let package_flags = r.read_u32()?;
+        let name_count = r.read_i32()?;
+        let name_offset = r.read_i32()?;
+        let export_count = r.read_i32()?;
+        let export_offset = r.read_i32()?;
+        let import_count = r.read_i32()?;
+        let import_offset = r.read_i32()?;
+
+        let mut header = PackageHeader {
+            tag,
+            generation: EngineGeneration::Ue3,
             version,
             licensee_version,
             legacy_file_version: 0,
@@ -190,7 +283,7 @@ impl PackageHeader {
         // package diverges from the generic layout here, stop rather than
         // return an error, since the fields we actually need are already
         // captured above.
-        let _ = Self::parse_ue1_3_tail(r, &mut header, is_ue3, version);
+        let _ = Self::parse_ue1_3_tail(r, &mut header, true, version);
 
         Ok(header)
     }
@@ -340,8 +433,8 @@ impl PackageHeader {
     }
 }
 
-/// UE1/2 store `FolderName` with a compact-index length prefix, same as any
-/// other in-file `FString` of that era.
+/// UE3's `PackageGroup` is read with a compact-index length prefix by the
+/// (pre-validation) UE3 path only; UE1/UE2 have no folder-name field at all.
 fn read_fstring_fixed_compact(r: &mut BinaryReader) -> Result<String> {
     crate::package::primitives::read_fstring_compact(r)
 }
@@ -352,10 +445,37 @@ mod tests {
     use crate::binary::BinaryWriter;
     use crate::package::primitives::write_fstring_compact;
 
-    /// Writes a minimal UE1-3 header. The offset fields are arbitrary
-    /// placeholders here (nothing in these tests seeks to them) — table
-    /// reads are exercised separately once the table readers exist.
-    fn write_ue1_3_header(
+    /// Writes a minimal UE1/UE2 header (version >= 68): tag, version word,
+    /// package flags, three count/offset pairs, then a GUID + empty generation
+    /// list. Offsets are placeholders (nothing in these tests seeks to them).
+    fn write_ue1_2_header(
+        w: &mut BinaryWriter,
+        version: u16,
+        licensee: u16,
+        name_count: i32,
+        export_count: i32,
+        import_count: i32,
+    ) {
+        w.write_u32(PACKAGE_FILE_TAG);
+        w.write_u16(version);
+        w.write_u16(licensee);
+        w.write_u32(0); // package flags
+        w.write_i32(name_count);
+        w.write_i32(200); // name offset (placeholder)
+        w.write_i32(export_count);
+        w.write_i32(300); // export offset (placeholder)
+        w.write_i32(import_count);
+        w.write_i32(400); // import offset (placeholder)
+        w.write_u32(0); // guid
+        w.write_u32(0);
+        w.write_u32(0);
+        w.write_u32(0);
+        w.write_i32(0); // generation count
+    }
+
+    /// Writes the (pre-validation) UE3 header layout the UE3 path still
+    /// accepts — folder name up front, then the UE3 tail fields.
+    fn write_ue3_header(
         w: &mut BinaryWriter,
         version: u16,
         licensee: u16,
@@ -374,12 +494,22 @@ mod tests {
         w.write_i32(300); // export offset (placeholder)
         w.write_i32(import_count);
         w.write_i32(400); // import offset (placeholder)
+        w.write_i32(0); // depends offset
+        w.write_u32(0); // guid
+        w.write_u32(0);
+        w.write_u32(0);
+        w.write_u32(0);
+        w.write_i32(0); // generation count
+        w.write_i32(0); // engine version
+        w.write_i32(0); // cooker version
+        w.write_u32(0); // compression flags
+        w.write_i32(0); // chunk count
     }
 
     #[test]
     fn parses_ue1_header_and_classifies_generation() {
         let mut w = BinaryWriter::new();
-        write_ue1_3_header(&mut w, 68, 0, 10, 5, 3);
+        write_ue1_2_header(&mut w, 68, 0, 10, 5, 3);
         let bytes = w.into_bytes();
         let mut r = BinaryReader::new(&bytes);
         let header = PackageHeader::parse(&mut r).unwrap();
@@ -387,23 +517,49 @@ mod tests {
         assert_eq!(header.name_count, 10);
         assert_eq!(header.export_count, 5);
         assert_eq!(header.import_count, 3);
-        assert_eq!(header.folder_name, "None");
+        assert_eq!(header.folder_name, ""); // UE1/UE2 headers carry no folder name
+    }
+
+    #[test]
+    fn parses_ue1_pre68_header_with_heritage_tail() {
+        let mut w = BinaryWriter::new();
+        w.write_u32(PACKAGE_FILE_TAG);
+        w.write_u16(61);
+        w.write_u16(0);
+        w.write_u32(0); // package flags
+        w.write_i32(7);
+        w.write_i32(200);
+        w.write_i32(2);
+        w.write_i32(300);
+        w.write_i32(1);
+        w.write_i32(400);
+        w.write_i32(1); // heritage count (skipped)
+        w.write_i32(44); // heritage offset (skipped)
+        let bytes = w.into_bytes();
+        let mut r = BinaryReader::new(&bytes);
+        let header = PackageHeader::parse(&mut r).unwrap();
+        assert_eq!(header.generation, EngineGeneration::Ue1);
+        assert_eq!(header.guid, None);
+        assert_eq!(header.generations.len(), 1);
+        assert_eq!(header.generations[0].export_count, 2);
+        assert_eq!(header.generations[0].name_count, 7);
     }
 
     #[test]
     fn parses_ue2_header_and_classifies_generation() {
         let mut w = BinaryWriter::new();
-        write_ue1_3_header(&mut w, 126, 0, 20, 8, 4);
+        write_ue1_2_header(&mut w, 126, 0, 20, 8, 4);
         let bytes = w.into_bytes();
         let mut r = BinaryReader::new(&bytes);
         let header = PackageHeader::parse(&mut r).unwrap();
         assert_eq!(header.generation, EngineGeneration::Ue2);
+        assert_eq!(header.folder_name, "");
     }
 
     #[test]
     fn parses_ue3_header_and_classifies_generation() {
         let mut w = BinaryWriter::new();
-        write_ue1_3_header(&mut w, 500, 0, 30, 12, 6);
+        write_ue3_header(&mut w, 500, 0, 30, 12, 6);
         let bytes = w.into_bytes();
         let mut r = BinaryReader::new(&bytes);
         let header = PackageHeader::parse(&mut r).unwrap();

@@ -100,12 +100,11 @@ mod tests {
     use crate::package::primitives::write_fstring_compact;
 
     fn build_minimal_ue1_package() -> Vec<u8> {
-        // Header
+        // Header (UE1 v68: no folder name; GUID + generation count tail)
         let mut w = BinaryWriter::new();
         w.write_u32(PACKAGE_FILE_TAG);
         w.write_u16(68); // version -> UE1
         w.write_u16(0); // licensee
-        write_fstring_compact(&mut w, "None");
         w.write_u32(0); // package flags
         w.write_i32(2); // name count
         let name_offset_pos = w.position();
@@ -117,6 +116,13 @@ mod tests {
         let import_offset_pos = w.position();
         w.write_i32(0); // import offset (patched)
 
+        // v>=68 tail: GUID + generation count (0).
+        w.write_u32(0);
+        w.write_u32(0);
+        w.write_u32(0);
+        w.write_u32(0);
+        w.write_i32(0);
+
         let name_offset = w.position();
         write_fstring_compact(&mut w, "Core");
         w.write_u32(0);
@@ -126,13 +132,13 @@ mod tests {
         let import_offset = w.position();
         write_compact_index(&mut w, 0); // class_package -> "Core"
         write_compact_index(&mut w, 0); // class_name -> "Core"
-        write_compact_index(&mut w, 0); // outer -> null
+        w.write_i32(0); // outer -> null (plain int32 PackageIndex)
         write_compact_index(&mut w, 0); // object_name -> "Core"
 
         let export_offset = w.position();
         write_compact_index(&mut w, -1); // class -> import 0
         write_compact_index(&mut w, 0); // super
-        write_compact_index(&mut w, 0); // outer
+        w.write_i32(0); // outer -> null (plain int32 PackageIndex)
         write_compact_index(&mut w, 1); // object_name -> "MyThing"
         w.write_u32(0); // flags
         write_compact_index(&mut w, 0); // serial size

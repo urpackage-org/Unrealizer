@@ -25,7 +25,9 @@ fn build_compact_package(version: u16, is_ue3: bool, class_name: &str, object_na
     w.write_u32(PACKAGE_FILE_TAG);
     w.write_u16(version);
     w.write_u16(0); // licensee
-    write_fstring_compact(&mut w, "None");
+    if is_ue3 {
+        write_fstring_compact(&mut w, "None"); // (pre-validation UE3 layout)
+    }
     w.write_u32(0); // package flags
     w.write_i32(names.len() as i32); // name count
     let name_offset_pos = w.position();
@@ -37,8 +39,8 @@ fn build_compact_package(version: u16, is_ue3: bool, class_name: &str, object_na
     let import_offset_pos = w.position();
     w.write_i32(0); // import offset (patched)
 
-    // UE1-3 tail: depends offset (UE3 >= 415 only), guid, generation count,
-    // then UE3-only engine/cooker/compression/chunk fields.
+    // Tail: UE1/UE2 (>= 68) GUID + generation count; UE3 keeps the
+    // pre-validation depends-offset + guid + generations + engine fields.
     if is_ue3 {
         w.write_i32(0); // depends offset
     }
@@ -57,7 +59,11 @@ fn build_compact_package(version: u16, is_ue3: bool, class_name: &str, object_na
     let import_offset = w.position();
     write_compact_index(&mut w, 1); // class_package -> "Core"
     write_compact_index(&mut w, 2); // class_name -> "Class"
-    write_compact_index(&mut w, 0); // outer -> null
+    if is_ue3 {
+        write_compact_index(&mut w, 0); // outer -> null (pre-validation UE3)
+    } else {
+        w.write_i32(0); // outer -> null (plain int32 PackageIndex)
+    }
     write_compact_index(&mut w, 3); // object_name -> class_name
 
     let name_offset = w.position();
@@ -73,7 +79,11 @@ fn build_compact_package(version: u16, is_ue3: bool, class_name: &str, object_na
     let export_offset = w.position();
     write_compact_index(&mut w, -1); // class -> import 0
     write_compact_index(&mut w, 0); // super -> null
-    write_compact_index(&mut w, 0); // outer -> null
+    if is_ue3 {
+        write_compact_index(&mut w, 0); // outer -> null (pre-validation UE3)
+    } else {
+        w.write_i32(0); // outer -> null (plain int32 PackageIndex)
+    }
     write_compact_index(&mut w, 4); // object_name -> object_name
     if is_ue3 {
         write_compact_index(&mut w, 0); // archetype (UE3 >= 241)

@@ -720,3 +720,159 @@ fn info_and_list_ue5() {
     .unwrap();
     assert_info_and_list(&path, "UE5", 4, "SkeletalMesh", "MyMesh5");
 }
+
+// ---------------------------------------------------------------------------
+// UE1 P8 texture fixture for the `export-texture` command (mirrors
+// unrealizer-core/tests/ue1_texture.rs).
+// ---------------------------------------------------------------------------
+
+fn texture_data() -> Vec<u8> {
+    let mut b = Vec::new();
+    fname(&mut b, 7); // "Format"
+    u8(&mut b, 0x01); // Byte, DataSize 1
+    u8(&mut b, 0); // TEXF_P8
+    fname(&mut b, 8); // "Palette"
+    u8(&mut b, 0x05); // Object, DataSize 1
+    ci(&mut b, 2); // object ref -> export 1
+    fname(&mut b, 0); // "None"
+    ci(&mut b, 1); // 1 mip
+    i32(&mut b, 0); // skip position
+    ci(&mut b, 4); // data length
+    b.extend_from_slice(&[0, 1, 2, 3]);
+    i32(&mut b, 2); // USize
+    i32(&mut b, 2); // VSize
+    u8(&mut b, 1); // UBits
+    u8(&mut b, 1); // VBits
+    b
+}
+
+fn palette_data() -> Vec<u8> {
+    let mut b = Vec::new();
+    fname(&mut b, 0); // empty property list
+    ci(&mut b, 256);
+    for i in 0..256 {
+        let (r, g, bl, a) = match i {
+            0 => (255, 0, 0, 255),
+            1 => (0, 255, 0, 255),
+            2 => (0, 0, 255, 255),
+            3 => (255, 255, 255, 255),
+            _ => (0, 0, 0, 255),
+        };
+        u8(&mut b, r);
+        u8(&mut b, g);
+        u8(&mut b, bl);
+        u8(&mut b, a);
+    }
+    b
+}
+
+fn build_texture_package() -> Vec<u8> {
+    let names = [
+        "None",
+        "Engine",
+        "Class",
+        "Texture",
+        "Palette",
+        "MyTex",
+        "MyPal",
+        "Format",
+        "Palette",
+    ];
+    let tex = texture_data();
+    let pal = palette_data();
+
+    let mut h = Vec::new();
+    u32(&mut h, 0x9E2A83C1);
+    u16(&mut h, 68);
+    u16(&mut h, 0);
+    fstring(&mut h, "None");
+    u32(&mut h, 0);
+    i32(&mut h, names.len() as i32);
+    let name_offset_pos = h.len();
+    u32(&mut h, 0);
+    i32(&mut h, 2);
+    let export_offset_pos = h.len();
+    u32(&mut h, 0);
+    i32(&mut h, 2);
+    let import_offset_pos = h.len();
+    u32(&mut h, 0);
+    u32(&mut h, 0);
+    u32(&mut h, 0);
+    u32(&mut h, 0);
+    u32(&mut h, 0);
+    i32(&mut h, 0);
+
+    let mut imports = Vec::new();
+    for object_name in [3i32, 4i32] {
+        ci(&mut imports, 1);
+        ci(&mut imports, 2);
+        ci(&mut imports, 0);
+        ci(&mut imports, object_name);
+    }
+
+    let mut name_table = Vec::new();
+    for name in names {
+        fstring(&mut name_table, name);
+        u32(&mut name_table, 0);
+    }
+
+    let import_offset = h.len() as u32;
+    let name_offset = (import_offset as usize + imports.len()) as u32;
+    let tex_offset = (name_offset as usize + name_table.len()) as i32;
+    let pal_offset = tex_offset + tex.len() as i32;
+    let export_offset = (pal_offset as usize + pal.len()) as u32;
+
+    let mut exports = Vec::new();
+    ci(&mut exports, -1);
+    ci(&mut exports, 0);
+    ci(&mut exports, 0);
+    ci(&mut exports, 5);
+    u32(&mut exports, 0);
+    ci(&mut exports, tex.len() as i32);
+    ci(&mut exports, tex_offset);
+    ci(&mut exports, -2);
+    ci(&mut exports, 0);
+    ci(&mut exports, 0);
+    ci(&mut exports, 6);
+    u32(&mut exports, 0);
+    ci(&mut exports, pal.len() as i32);
+    ci(&mut exports, pal_offset);
+
+    let mut out = h;
+    out[name_offset_pos..name_offset_pos + 4].copy_from_slice(&name_offset.to_le_bytes());
+    out[export_offset_pos..export_offset_pos + 4].copy_from_slice(&export_offset.to_le_bytes());
+    out[import_offset_pos..import_offset_pos + 4].copy_from_slice(&import_offset.to_le_bytes());
+    out.extend_from_slice(&imports);
+    out.extend_from_slice(&name_table);
+    out.extend_from_slice(&tex);
+    out.extend_from_slice(&pal);
+    out.extend_from_slice(&exports);
+    out
+}
+
+#[test]
+fn export_texture_writes_png() {
+    let path = temp_file("texture.utx");
+    std::fs::write(&path, build_texture_package()).unwrap();
+    let output = temp_file("texture.png");
+
+    let out = Command::new(bin())
+        .arg("export-texture")
+        .arg(&path)
+        .arg("-o")
+        .arg(&output)
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Exported"));
+    assert!(stdout.contains("2x2"));
+
+    let png = std::fs::read(&output).unwrap();
+    assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+}

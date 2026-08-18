@@ -5,6 +5,7 @@
 
 pub mod assets;
 pub mod binary;
+pub mod codecs;
 pub mod compression;
 pub mod error;
 pub mod export;

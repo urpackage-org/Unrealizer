@@ -1,0 +1,159 @@
+//! Top-level `Package`: header + name/import/export tables tied together.
+
+use std::path::Path;
+
+use crate::binary::BinaryReader;
+use crate::compression::{self, CompressionCodec};
+use crate::error::Result;
+use crate::package::export_table::{read_export_table, ExportEntry};
+use crate::package::header::{CompressedChunk, PackageHeader};
+use crate::package::import_table::{read_import_table, ImportEntry};
+use crate::package::name_table::{read_name_table, NameTableEntry};
+
+#[derive(Debug, Clone)]
+pub struct Package {
+    pub header: PackageHeader,
+    pub names: Vec<NameTableEntry>,
+    pub imports: Vec<ImportEntry>,
+    pub exports: Vec<ExportEntry>,
+}
+
+impl Package {
+    /// Parses a package from an in-memory byte buffer.
+    ///
+    /// For UE4/5 packages split into `.uasset` + `.uexp`, pass the two
+    /// files concatenated (see [`Package::open`]): export `SerialOffset`
+    /// values are absolute offsets into the original, unsplit package, which
+    /// is exactly what `.uasset` followed by `.uexp` reconstructs.
+    ///
+    /// Deliberately does *not* attempt automatic whole-package
+    /// decompression for "fully compressed" UE3 packages (where the header
+    /// and tables themselves, not just export payloads, are inside a
+    /// compressed chunk): the embedded header's own compression fields
+    /// describe the compression that produced the bytes we'd be re-parsing,
+    /// which is ambiguous to unwind generically without a confirmed real
+    /// sample to validate against. Per-export decompression (the common
+    /// case — compressed bulk data inside an otherwise plain package) is
+    /// available via [`Package::decompress_chunk`] once a later stage needs
+    /// to materialize a specific export's bytes.
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let mut r = BinaryReader::new(data);
+        let header = PackageHeader::parse(&mut r)?;
+        let names = read_name_table(&mut r, &header)?;
+        let imports = read_import_table(&mut r, &header, &names)?;
+        let exports = read_export_table(&mut r, &header, &names)?;
+
+        Ok(Package {
+            header,
+            names,
+            imports,
+            exports,
+        })
+    }
+
+    /// Opens a package from disk. If `path` has a UE4/5-style companion
+    /// `.uexp` file (same stem, `.uexp` extension) sitting next to it, the
+    /// two are read and concatenated before parsing, matching the format's
+    /// own offset convention.
+    pub fn open(path: &Path) -> std::io::Result<(Self, Vec<u8>)> {
+        let mut data = std::fs::read(path)?;
+
+        let uexp_path = path.with_extension("uexp");
+        if uexp_path != path && uexp_path.is_file() {
+            let uexp = std::fs::read(&uexp_path)?;
+            data.extend_from_slice(&uexp);
+        }
+
+        let package = Self::parse(&data).map_err(std::io::Error::other)?;
+        Ok((package, data))
+    }
+
+    /// Decompresses one entry from the package's UE3 compressed-chunk
+    /// table against the raw file bytes it was read from. See the codec
+    /// notes in `compression/mod.rs`, particularly for LZX.
+    pub fn decompress_chunk(&self, chunk: &CompressedChunk, file_data: &[u8]) -> Result<Vec<u8>> {
+        let codec = CompressionCodec::from_flags(self.header.compression_flags.unwrap_or(0));
+        let start = chunk.compressed_offset as usize;
+        let end = start + chunk.compressed_size.max(0) as usize;
+        let bytes = file_data
+            .get(start..end)
+            .ok_or(crate::error::ParseError::UnexpectedEof {
+                offset: start as u64,
+                needed: chunk.compressed_size.max(0) as usize,
+                available: file_data.len().saturating_sub(start),
+            })?;
+        compression::decompress(codec, bytes, chunk.uncompressed_size.max(0) as usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binary::BinaryWriter;
+    use crate::package::compact_index::write_compact_index;
+    use crate::package::header::PACKAGE_FILE_TAG;
+    use crate::package::primitives::write_fstring_compact;
+
+    fn build_minimal_ue1_package() -> Vec<u8> {
+        // Header
+        let mut w = BinaryWriter::new();
+        w.write_u32(PACKAGE_FILE_TAG);
+        w.write_u16(68); // version -> UE1
+        w.write_u16(0); // licensee
+        write_fstring_compact(&mut w, "None");
+        w.write_u32(0); // package flags
+        w.write_i32(2); // name count
+        let name_offset_pos = w.position();
+        w.write_i32(0); // name offset (patched)
+        w.write_i32(1); // export count
+        let export_offset_pos = w.position();
+        w.write_i32(0); // export offset (patched)
+        w.write_i32(1); // import count
+        let import_offset_pos = w.position();
+        w.write_i32(0); // import offset (patched)
+
+        let name_offset = w.position();
+        write_fstring_compact(&mut w, "Core");
+        w.write_u32(0);
+        write_fstring_compact(&mut w, "MyThing");
+        w.write_u32(0);
+
+        let import_offset = w.position();
+        write_compact_index(&mut w, 0); // class_package -> "Core"
+        write_compact_index(&mut w, 0); // class_name -> "Core"
+        write_compact_index(&mut w, 0); // outer -> null
+        write_compact_index(&mut w, 0); // object_name -> "Core"
+
+        let export_offset = w.position();
+        write_compact_index(&mut w, -1); // class -> import 0
+        write_compact_index(&mut w, 0); // super
+        write_compact_index(&mut w, 0); // outer
+        write_compact_index(&mut w, 1); // object_name -> "MyThing"
+        w.write_u32(0); // flags
+        write_compact_index(&mut w, 0); // serial size
+
+        w.patch_bytes(name_offset_pos, &(name_offset as i32).to_le_bytes());
+        w.patch_bytes(export_offset_pos, &(export_offset as i32).to_le_bytes());
+        w.patch_bytes(import_offset_pos, &(import_offset as i32).to_le_bytes());
+
+        w.into_bytes()
+    }
+
+    #[test]
+    fn parses_end_to_end_ue1_package() {
+        let bytes = build_minimal_ue1_package();
+        let package = Package::parse(&bytes).unwrap();
+        assert_eq!(package.names.len(), 2);
+        assert_eq!(package.imports.len(), 1);
+        assert_eq!(package.exports.len(), 1);
+        assert_eq!(package.exports[0].object_name, "MyThing");
+        assert_eq!(package.imports[0].object_name, "Core");
+    }
+
+    #[test]
+    fn truncated_package_returns_error_not_panic() {
+        let mut bytes = build_minimal_ue1_package();
+        bytes.truncate(bytes.len() / 2);
+        assert!(Package::parse(&bytes).is_err());
+    }
+}

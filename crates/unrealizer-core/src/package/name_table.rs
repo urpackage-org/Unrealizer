@@ -1,0 +1,145 @@
+//! Name table deserialization: the array of unique strings every other
+//! table refers to by index.
+
+use crate::binary::BinaryReader;
+use crate::error::Result;
+use crate::package::header::{EngineGeneration, PackageHeader};
+use crate::package::primitives::{read_fstring_compact, read_fstring_fixed};
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NameTableEntry {
+    pub name: String,
+    /// UE1 (32 bits, widened) / UE2 / UE3 object flags. `0` for UE4/5,
+    /// which don't carry per-name flags.
+    pub flags: u64,
+    /// UE4/5 only (0 for UE1-3): case-insensitive and case-preserving name
+    /// hashes, present in name-table entries since roughly UE4.12. Real
+    /// UE4/5 test content (Lyra, City Sample, Starter Content — see
+    /// `shared/test-packages.md`) postdates that, so this is assumed always
+    /// present for the UE4/5 path; pre-4.12 assets are out of scope.
+    pub non_case_preserving_hash: u16,
+    pub case_preserving_hash: u16,
+}
+
+/// UEViewer: `ObjectFlags` widened from 32 to 64 bits at package version
+/// 322. Best-effort threshold — see the module doc comment in `header.rs`.
+const VERSION_64BIT_OBJECT_FLAGS: i32 = 322;
+
+pub fn read_name_table(
+    r: &mut BinaryReader,
+    header: &PackageHeader,
+) -> Result<Vec<NameTableEntry>> {
+    r.seek(header.name_offset as u64);
+
+    let count = header.name_count.max(0) as usize;
+    let mut names = Vec::with_capacity(count.min(1 << 20));
+
+    for _ in 0..count {
+        let entry = match header.generation {
+            EngineGeneration::Ue1 | EngineGeneration::Ue2 | EngineGeneration::Ue3 => {
+                let name = read_fstring_compact(r)?;
+                let flags = if header.generation == EngineGeneration::Ue3
+                    && header.version >= VERSION_64BIT_OBJECT_FLAGS
+                {
+                    r.read_u64()?
+                } else {
+                    r.read_u32()? as u64
+                };
+                NameTableEntry {
+                    name,
+                    flags,
+                    non_case_preserving_hash: 0,
+                    case_preserving_hash: 0,
+                }
+            }
+            EngineGeneration::Ue4 | EngineGeneration::Ue5 => {
+                let name = read_fstring_fixed(r)?;
+                let non_case_preserving_hash = r.read_u16()?;
+                let case_preserving_hash = r.read_u16()?;
+                NameTableEntry {
+                    name,
+                    flags: 0,
+                    non_case_preserving_hash,
+                    case_preserving_hash,
+                }
+            }
+        };
+        names.push(entry);
+    }
+
+    Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binary::BinaryWriter;
+    use crate::package::header::PACKAGE_FILE_TAG;
+    use crate::package::primitives::write_fstring_compact;
+
+    fn minimal_ue1_header(name_count: i32, name_offset: i32) -> PackageHeader {
+        PackageHeader {
+            tag: PACKAGE_FILE_TAG,
+            generation: EngineGeneration::Ue1,
+            version: 68,
+            licensee_version: 0,
+            legacy_file_version: 0,
+            custom_versions: Vec::new(),
+            folder_name: "None".into(),
+            package_flags: 0,
+            name_count,
+            name_offset,
+            export_count: 0,
+            export_offset: 0,
+            import_count: 0,
+            import_offset: 0,
+            depends_offset: None,
+            guid: None,
+            generations: Vec::new(),
+            engine_version: None,
+            cooker_version: None,
+            compression_flags: None,
+            compressed_chunks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn reads_ue1_names_with_32bit_flags() {
+        let mut w = BinaryWriter::new();
+        write_fstring_compact(&mut w, "Core");
+        w.write_u32(0x1234);
+        write_fstring_compact(&mut w, "Engine");
+        w.write_u32(0x5678);
+        let bytes = w.into_bytes();
+
+        let header = minimal_ue1_header(2, 0);
+        let mut r = BinaryReader::new(&bytes);
+        let names = read_name_table(&mut r, &header).unwrap();
+        assert_eq!(names.len(), 2);
+        assert_eq!(names[0].name, "Core");
+        assert_eq!(names[0].flags, 0x1234);
+        assert_eq!(names[1].name, "Engine");
+    }
+
+    #[test]
+    fn seeks_to_name_offset_before_reading() {
+        let mut w = BinaryWriter::new();
+        w.write_bytes(&[0xAA, 0xBB, 0xCC]); // unrelated leading bytes
+        write_fstring_compact(&mut w, "Object");
+        w.write_u32(0);
+        let bytes = w.into_bytes();
+
+        let header = minimal_ue1_header(1, 3);
+        let mut r = BinaryReader::new(&bytes);
+        let names = read_name_table(&mut r, &header).unwrap();
+        assert_eq!(names[0].name, "Object");
+    }
+
+    #[test]
+    fn truncated_name_table_errors_without_panic() {
+        let bytes = [0u8; 1];
+        let header = minimal_ue1_header(5, 0);
+        let mut r = BinaryReader::new(&bytes);
+        assert!(read_name_table(&mut r, &header).is_err());
+    }
+}

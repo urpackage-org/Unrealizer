@@ -1,0 +1,15 @@
+[package]
+name = "unrealizer-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "unrealizer"
+path = "src/main.rs"
+
+[dependencies]
+unrealizer-core = { path = "../unrealizer-core" }
+anyhow.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

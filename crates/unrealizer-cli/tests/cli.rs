@@ -1,5 +1,5 @@
 //! End-to-end tests for the `unrealizer` binary: command wiring for `info`,
-//! `list`, and `export`, exercised against a synthetic package.
+//! `list`, and `export`, exercised against synthetic packages.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -148,4 +148,320 @@ fn export_package_without_skeletal_mesh_fails_cleanly() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("no SkeletalMesh export found"));
+}
+
+// ---------------------------------------------------------------------------
+// UE1 character fixture (mirrors unrealizer-core/tests/ue1_character.rs)
+// ---------------------------------------------------------------------------
+
+fn ci(b: &mut Vec<u8>, v: i32) {
+    let mut w = BinaryWriter::new();
+    write_compact_index(&mut w, v);
+    b.extend_from_slice(&w.into_bytes());
+}
+
+/// UE1-3 FString: compact-index length (incl. NUL) + bytes + NUL.
+fn fstring(b: &mut Vec<u8>, s: &str) {
+    ci(b, s.len() as i32 + 1);
+    b.extend_from_slice(s.as_bytes());
+    b.push(0);
+}
+
+fn i32(b: &mut Vec<u8>, v: i32) {
+    b.extend_from_slice(&v.to_le_bytes());
+}
+fn u32(b: &mut Vec<u8>, v: u32) {
+    b.extend_from_slice(&v.to_le_bytes());
+}
+fn u16(b: &mut Vec<u8>, v: u16) {
+    b.extend_from_slice(&v.to_le_bytes());
+}
+fn u8(b: &mut Vec<u8>, v: u8) {
+    b.push(v);
+}
+fn f32(b: &mut Vec<u8>, v: f32) {
+    b.extend_from_slice(&v.to_le_bytes());
+}
+
+fn vec3(b: &mut Vec<u8>, x: f32, y: f32, z: f32) {
+    f32(b, x);
+    f32(b, y);
+    f32(b, z);
+}
+fn quat(b: &mut Vec<u8>, x: f32, y: f32, z: f32, w: f32) {
+    f32(b, x);
+    f32(b, y);
+    f32(b, z);
+    f32(b, w);
+}
+fn fname(b: &mut Vec<u8>, idx: i32) {
+    ci(b, idx);
+}
+
+fn fbox(b: &mut Vec<u8>) {
+    vec3(b, 0.0, 0.0, 0.0);
+    vec3(b, 0.0, 0.0, 0.0);
+    u8(b, 0);
+}
+
+fn fsphere(b: &mut Vec<u8>) {
+    vec3(b, 0.0, 0.0, 0.0);
+    f32(b, 0.0);
+}
+
+/// UE1 `TLazyArray` with zero items (skip position + compact count).
+fn tlazy_empty(b: &mut Vec<u8>) {
+    let skip = (b.len() + 4 + 1) as i32;
+    i32(b, skip);
+    ci(b, 0);
+}
+
+fn mesh_data() -> Vec<u8> {
+    let mut b = Vec::new();
+    fname(&mut b, 0); // property list (empty)
+    fbox(&mut b);
+    fsphere(&mut b);
+    tlazy_empty(&mut b);
+    tlazy_empty(&mut b);
+    ci(&mut b, 0); // AnimSeqs
+    tlazy_empty(&mut b);
+    fbox(&mut b);
+    fsphere(&mut b);
+    tlazy_empty(&mut b); // VertLinks
+    ci(&mut b, 0); // Textures
+    ci(&mut b, 0); // BoundingBoxes
+    ci(&mut b, 0); // BoundingSpheres
+    i32(&mut b, 3); // VertexCount
+    i32(&mut b, 1); // FrameCount
+    u32(&mut b, 0); // AndFlags
+    u32(&mut b, 0); // OrFlags
+    vec3(&mut b, 1.0, 1.0, 1.0); // MeshScale
+    vec3(&mut b, 0.0, 0.0, 0.0); // MeshOrigin
+    i32(&mut b, 0); // RotOrigin pitch
+    i32(&mut b, 0); // yaw
+    i32(&mut b, 0); // roll
+    i32(&mut b, 0); // CurPoly
+    i32(&mut b, 0); // CurVertex
+    ci(&mut b, 0); // CollapsePointThus
+    ci(&mut b, 0); // FaceLevel
+    ci(&mut b, 1); // Faces: 1
+    u16(&mut b, 0);
+    u16(&mut b, 1);
+    u16(&mut b, 2);
+    u16(&mut b, 0); // material 0
+    ci(&mut b, 0); // CollapseWedgeThus
+    ci(&mut b, 3); // Wedges: 3
+    u16(&mut b, 0);
+    u8(&mut b, 0);
+    u8(&mut b, 0);
+    u16(&mut b, 1);
+    u8(&mut b, 255);
+    u8(&mut b, 0);
+    u16(&mut b, 2);
+    u8(&mut b, 0);
+    u8(&mut b, 255);
+    ci(&mut b, 1); // Materials: 1
+    u32(&mut b, 0); // PolyFlags
+    i32(&mut b, 0); // TextureIndex
+    ci(&mut b, 0); // SpecialFaces
+    i32(&mut b, 0); // ModelVerts
+    i32(&mut b, 0); // SpecialVerts
+    f32(&mut b, 0.0); // MeshScaleMax
+    f32(&mut b, 0.0); // LODHysteresis
+    f32(&mut b, 0.0); // LODStrength
+    i32(&mut b, 0); // LODMinVerts
+    f32(&mut b, 0.0); // LODMorph
+    f32(&mut b, 0.0); // LODZDisplace
+    ci(&mut b, 0); // RemapAnimVerts
+    i32(&mut b, 0); // OldFrameVerts
+    ci(&mut b, 0); // Wedges2 (float UV, discarded)
+    ci(&mut b, 3); // Points
+    vec3(&mut b, 0.0, 0.0, 0.0);
+    vec3(&mut b, 1.0, 0.0, 0.0);
+    vec3(&mut b, 0.0, 1.0, 0.0);
+    ci(&mut b, 1); // RefSkeleton: 1 bone "Root"
+    fname(&mut b, 7);
+    u32(&mut b, 0); // flags
+    quat(&mut b, 0.0, 0.0, 0.0, 1.0); // orientation
+    vec3(&mut b, 0.0, 0.0, 0.0); // position
+    f32(&mut b, 0.0); // length
+    vec3(&mut b, 0.0, 0.0, 0.0); // size
+    i32(&mut b, 0); // NumChildren
+    i32(&mut b, 0); // ParentIndex
+    ci(&mut b, 1); // VBoneInfIndex
+    u16(&mut b, 0); // WeightIndex
+    u16(&mut b, 3); // Number
+    u16(&mut b, 0); // DetailA
+    u16(&mut b, 0); // DetailB
+    ci(&mut b, 3); // VBoneInfluence1
+    u16(&mut b, 0);
+    u16(&mut b, 65535);
+    u16(&mut b, 1);
+    u16(&mut b, 65535);
+    u16(&mut b, 2);
+    u16(&mut b, 65535);
+    ci(&mut b, 0); // Points2
+    i32(&mut b, 1); // SkeletalDepth
+    ci(&mut b, 2); // Animation -> export index 1
+    i32(&mut b, 0); // WeaponBoneIndex
+    vec3(&mut b, 0.0, 0.0, 0.0); // WeaponAdjust FCoords
+    vec3(&mut b, 0.0, 0.0, 0.0);
+    vec3(&mut b, 0.0, 0.0, 0.0);
+    vec3(&mut b, 0.0, 0.0, 0.0);
+    b
+}
+
+fn anim_data() -> Vec<u8> {
+    let mut b = Vec::new();
+    fname(&mut b, 0); // property list (empty)
+    ci(&mut b, 1); // RefBones: 1 ("Root")
+    fname(&mut b, 7);
+    u32(&mut b, 0);
+    i32(&mut b, 0);
+    ci(&mut b, 1); // Moves: 1 MotionChunk
+    vec3(&mut b, 0.0, 0.0, 0.0); // RootSpeed3D
+    f32(&mut b, 10.0); // TrackTime
+    i32(&mut b, 0); // StartBone
+    u32(&mut b, 0); // Flags
+    ci(&mut b, 1); // BoneIndices
+    i32(&mut b, 0);
+    ci(&mut b, 1); // AnimTracks: 1
+    u32(&mut b, 0); // track flags
+    ci(&mut b, 1); // KeyQuat
+    quat(&mut b, 0.0, 0.0, 0.0, 1.0);
+    ci(&mut b, 1); // KeyPos
+    vec3(&mut b, 0.0, 0.0, 0.0);
+    ci(&mut b, 1); // KeyTime
+    f32(&mut b, 0.0);
+    u32(&mut b, 0); // RootTrack: empty AnalogTrack
+    ci(&mut b, 0);
+    ci(&mut b, 0);
+    ci(&mut b, 0);
+    ci(&mut b, 1); // AnimSeqs: 1 ("Walk")
+    fname(&mut b, 8);
+    fname(&mut b, 0); // group "None"
+    i32(&mut b, 0); // StartFrame
+    i32(&mut b, 10); // NumFrames
+    ci(&mut b, 0); // Notifys
+    f32(&mut b, 30.0); // Rate
+    b
+}
+
+fn build_package() -> Vec<u8> {
+    let names = [
+        "None",
+        "Engine",
+        "Class",
+        "SkeletalMesh",
+        "MeshAnimation",
+        "MyMesh",
+        "MyAnim",
+        "Root",
+        "Walk",
+    ];
+
+    let mesh = mesh_data();
+    let anim = anim_data();
+
+    let mut h = Vec::new();
+    u32(&mut h, 0x9E2A83C1); // tag
+    u16(&mut h, 63); // version -> UE1
+    u16(&mut h, 0); // licensee
+    fstring(&mut h, "None"); // folder name
+    u32(&mut h, 0); // package flags
+    i32(&mut h, names.len() as i32); // name count
+    let name_offset_pos = h.len();
+    u32(&mut h, 0); // name offset (patched)
+    i32(&mut h, 2); // export count
+    let export_offset_pos = h.len();
+    u32(&mut h, 0); // export offset (patched)
+    i32(&mut h, 2); // import count
+    let import_offset_pos = h.len();
+    u32(&mut h, 0); // import offset (patched)
+    u32(&mut h, 0); // guid
+    u32(&mut h, 0);
+    u32(&mut h, 0);
+    u32(&mut h, 0);
+    i32(&mut h, 0); // generation count
+
+    let mut imports = Vec::new();
+    for name_idx in [3i32, 4i32] {
+        ci(&mut imports, 1); // class_package "Engine"
+        ci(&mut imports, 2); // class_name "Class"
+        ci(&mut imports, 0); // outer
+        ci(&mut imports, name_idx); // object_name
+    }
+
+    let mut name_table = Vec::new();
+    for name in names {
+        fstring(&mut name_table, name);
+        u32(&mut name_table, 0);
+    }
+
+    let import_offset = h.len() as u32;
+    let name_offset = (import_offset as usize + imports.len()) as u32;
+    let mesh_offset = (name_offset as usize + name_table.len()) as i32;
+    let anim_offset = mesh_offset + mesh.len() as i32;
+    let export_offset = (anim_offset as usize + anim.len()) as u32;
+
+    let mut exports = Vec::new();
+    ci(&mut exports, -1); // class "SkeletalMesh" (import 0)
+    ci(&mut exports, 0); // super
+    ci(&mut exports, 0); // outer
+    ci(&mut exports, 5); // object_name "MyMesh"
+    u32(&mut exports, 0); // flags
+    ci(&mut exports, mesh.len() as i32); // serial size
+    ci(&mut exports, mesh_offset); // serial offset
+    ci(&mut exports, -2); // class "MeshAnimation" (import 1)
+    ci(&mut exports, 0);
+    ci(&mut exports, 0);
+    ci(&mut exports, 6); // object_name "MyAnim"
+    u32(&mut exports, 0);
+    ci(&mut exports, anim.len() as i32);
+    ci(&mut exports, anim_offset);
+
+    let mut out = h;
+    out[name_offset_pos..name_offset_pos + 4].copy_from_slice(&name_offset.to_le_bytes());
+    out[export_offset_pos..export_offset_pos + 4].copy_from_slice(&export_offset.to_le_bytes());
+    out[import_offset_pos..import_offset_pos + 4].copy_from_slice(&import_offset.to_le_bytes());
+    out.extend_from_slice(&imports);
+    out.extend_from_slice(&name_table);
+    out.extend_from_slice(&mesh);
+    out.extend_from_slice(&anim);
+    out.extend_from_slice(&exports);
+    out
+}
+
+#[test]
+fn export_writes_gltf_and_bin() {
+    let path = temp_file("character.u");
+    std::fs::write(&path, build_package()).unwrap();
+    let output = temp_file("character.gltf");
+
+    let out = Command::new(bin())
+        .arg("export")
+        .arg(&path)
+        .arg("-o")
+        .arg(&output)
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Exported"));
+    assert!(stdout.contains("3 vertices"));
+
+    let gltf = std::fs::read_to_string(&output).unwrap();
+    assert!(gltf.contains("\"version\": \"2.0\""));
+    assert!(gltf.contains("\"meshes\""));
+    assert!(gltf.contains("\"skins\""));
+    assert!(gltf.contains("\"animations\""));
+
+    let bin_path = output.with_extension("bin");
+    assert!(bin_path.is_file());
+    assert!(!std::fs::read(&bin_path).unwrap().is_empty());
 }

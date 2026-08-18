@@ -6,7 +6,7 @@ use std::process::Command;
 
 use unrealizer_core::binary::BinaryWriter;
 use unrealizer_core::package::compact_index::write_compact_index;
-use unrealizer_core::package::primitives::write_fstring_compact;
+use unrealizer_core::package::primitives::{write_fstring_compact, write_fstring_fixed};
 
 fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_unrealizer"))
@@ -496,4 +496,227 @@ fn export_mesh3d_writes_gltf_and_bin() {
     let bin_path = output.with_extension("bin");
     assert!(bin_path.is_file());
     assert!(!std::fs::read(&bin_path).unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// One minimal package per engine generation, so `info` and `list` are
+// exercised against UE2/UE3/UE4/UE5 as well as the UE1 fixture above.
+// ---------------------------------------------------------------------------
+
+/// Compact-index UE1/UE2/UE3 package (see `package_robustness.rs` for the
+/// byte-level rationale).
+fn minimal_compact_package(version: u16, is_ue3: bool, class_name: &str, object_name: &str) -> Vec<u8> {
+    let names = ["None", "Core", "Class", class_name, object_name];
+
+    let mut w = BinaryWriter::new();
+    w.write_u32(0x9E2A_83C1); // tag
+    w.write_u16(version);
+    w.write_u16(0); // licensee
+    write_fstring_compact(&mut w, "None");
+    w.write_u32(0); // package flags
+    w.write_i32(names.len() as i32); // name count
+    let name_offset_pos = w.position();
+    w.write_i32(0);
+    w.write_i32(1); // export count
+    let export_offset_pos = w.position();
+    w.write_i32(0);
+    w.write_i32(1); // import count
+    let import_offset_pos = w.position();
+    w.write_i32(0);
+
+    if is_ue3 {
+        w.write_i32(0); // depends offset (>= 415)
+    }
+    w.write_u32(0); // guid
+    w.write_u32(0);
+    w.write_u32(0);
+    w.write_u32(0);
+    w.write_i32(0); // generation count
+    if is_ue3 {
+        w.write_i32(0); // engine version
+        w.write_i32(0); // cooker version
+        w.write_u32(0); // compression flags
+        w.write_i32(0); // chunk count
+    }
+
+    let import_offset = w.position();
+    write_compact_index(&mut w, 1); // class_package -> "Core"
+    write_compact_index(&mut w, 2); // class_name -> "Class"
+    write_compact_index(&mut w, 0); // outer
+    write_compact_index(&mut w, 3); // object_name -> class_name
+
+    let name_offset = w.position();
+    for name in names {
+        write_fstring_compact(&mut w, name);
+        if is_ue3 {
+            w.write_u64(0);
+        } else {
+            w.write_u32(0);
+        }
+    }
+
+    let export_offset = w.position();
+    write_compact_index(&mut w, -1); // class -> import 0
+    write_compact_index(&mut w, 0); // super
+    write_compact_index(&mut w, 0); // outer
+    write_compact_index(&mut w, 4); // object_name -> object_name
+    if is_ue3 {
+        write_compact_index(&mut w, 0); // archetype
+        w.write_u64(0); // 64-bit flags
+    } else {
+        w.write_u32(0); // 32-bit flags
+    }
+    write_compact_index(&mut w, 0); // serial size (0 -> no offset)
+
+    w.patch_bytes(name_offset_pos, &(name_offset as i32).to_le_bytes());
+    w.patch_bytes(export_offset_pos, &(export_offset as i32).to_le_bytes());
+    w.patch_bytes(import_offset_pos, &(import_offset as i32).to_le_bytes());
+
+    w.into_bytes()
+}
+
+/// Fixed-width UE4/UE5 package. UE5 differs only by `LegacyFileVersion <= -8`
+/// with `FileVersionUE4 == 0`.
+fn minimal_ue4_5_package(
+    legacy_file_version: i32,
+    file_version_ue4: i32,
+    class_name: &str,
+    object_name: &str,
+) -> Vec<u8> {
+    let names = ["/Script/CoreUObject", "Class", class_name, object_name];
+
+    let mut w = BinaryWriter::new();
+    w.write_u32(0x9E2A_83C1); // tag
+    w.write_i32(legacy_file_version);
+    if legacy_file_version != -4 {
+        w.write_i32(864); // legacy UE3 version holdover
+    }
+    w.write_i32(file_version_ue4);
+    w.write_i32(0); // FileVersionLicenseeUE4
+    w.write_i32(0); // custom version count
+    w.write_i32(0); // total header size
+    write_fstring_fixed(&mut w, "None");
+    w.write_u32(0); // package flags
+    w.write_i32(names.len() as i32); // name count
+    let name_offset_pos = w.position();
+    w.write_i32(0);
+    w.write_i32(1); // export count
+    let export_offset_pos = w.position();
+    w.write_i32(0);
+    w.write_i32(1); // import count
+    let import_offset_pos = w.position();
+    w.write_i32(0);
+    w.write_i32(0); // depends offset
+
+    let import_offset = w.position();
+    w.write_i32(0); // class package -> names[0]
+    w.write_i32(0);
+    w.write_i32(1); // class name -> names[1]
+    w.write_i32(0);
+    w.write_i32(0); // outer
+    w.write_i32(2); // object name -> names[2]
+    w.write_i32(0);
+
+    let export_offset = w.position();
+    w.write_i32(-1); // class -> import 0
+    w.write_i32(0); // super
+    w.write_i32(0); // archetype
+    w.write_i32(0); // outer
+    w.write_i32(3); // object name -> names[3]
+    w.write_i32(0);
+    w.write_u32(0); // object flags
+    w.write_i64(0); // serial size
+    w.write_i64(0); // serial offset
+
+    let name_offset = w.position();
+    for name in names {
+        write_fstring_fixed(&mut w, name);
+        w.write_u16(0); // non-case-preserving hash
+        w.write_u16(0); // case-preserving hash
+    }
+
+    w.patch_bytes(name_offset_pos, &(name_offset as i32).to_le_bytes());
+    w.patch_bytes(export_offset_pos, &(export_offset as i32).to_le_bytes());
+    w.patch_bytes(import_offset_pos, &(import_offset as i32).to_le_bytes());
+
+    w.into_bytes()
+}
+
+fn assert_info_and_list(
+    path: &std::path::Path,
+    generation: &str,
+    names: i32,
+    class_name: &str,
+    object_name: &str,
+) {
+    let info = Command::new(bin()).arg("info").arg(path).output().unwrap();
+    assert!(
+        info.status.success(),
+        "info stderr: {}",
+        String::from_utf8_lossy(&info.stderr)
+    );
+    let info_stdout = String::from_utf8_lossy(&info.stdout);
+    assert!(
+        info_stdout.contains(&format!("Generation: {generation}")),
+        "info output: {info_stdout}"
+    );
+    assert!(info_stdout.contains(&format!("Names: {names}")));
+    assert!(info_stdout.contains("Exports: 1"));
+    assert!(info_stdout.contains("Imports: 1"));
+
+    let list = Command::new(bin()).arg("list").arg(path).output().unwrap();
+    assert!(
+        list.status.success(),
+        "list stderr: {}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    let list_stdout = String::from_utf8_lossy(&list.stdout);
+    assert!(
+        list_stdout.contains(class_name),
+        "list should show class {class_name}: {list_stdout}"
+    );
+    assert!(
+        list_stdout.contains(object_name),
+        "list should show object {object_name}: {list_stdout}"
+    );
+}
+
+#[test]
+fn info_and_list_ue2() {
+    let path = temp_file("ue2.u");
+    std::fs::write(&path, minimal_compact_package(126, false, "StaticMesh", "MyMesh2")).unwrap();
+    assert_info_and_list(&path, "UE2", 5, "StaticMesh", "MyMesh2");
+}
+
+#[test]
+fn info_and_list_ue3() {
+    let path = temp_file("ue3.upk");
+    std::fs::write(
+        &path,
+        minimal_compact_package(500, true, "SkeletalMesh", "MyMesh3"),
+    )
+    .unwrap();
+    assert_info_and_list(&path, "UE3", 5, "SkeletalMesh", "MyMesh3");
+}
+
+#[test]
+fn info_and_list_ue4() {
+    let path = temp_file("ue4.uasset");
+    std::fs::write(
+        &path,
+        minimal_ue4_5_package(-7, 522, "StaticMesh", "MyCube4"),
+    )
+    .unwrap();
+    assert_info_and_list(&path, "UE4", 4, "StaticMesh", "MyCube4");
+}
+
+#[test]
+fn info_and_list_ue5() {
+    let path = temp_file("ue5.uasset");
+    std::fs::write(
+        &path,
+        minimal_ue4_5_package(-8, 0, "SkeletalMesh", "MyMesh5"),
+    )
+    .unwrap();
+    assert_info_and_list(&path, "UE5", 4, "SkeletalMesh", "MyMesh5");
 }

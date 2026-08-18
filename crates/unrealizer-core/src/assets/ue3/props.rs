@@ -218,3 +218,132 @@ fn bad_type(tag: &PropTag, expected: &str) -> ParseError {
         ),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::package::{EngineGeneration, NameTableEntry, PackageHeader};
+
+    /// UE3 (version >= 343) FName: int32 index + int32 extra index.
+    fn fname(b: &mut Vec<u8>, index: i32) {
+        b.extend_from_slice(&index.to_le_bytes());
+        b.extend_from_slice(&0i32.to_le_bytes());
+    }
+
+    fn write_tag(b: &mut Vec<u8>, name: i32, type_name: i32, size: i32, array_index: i32) {
+        fname(b, name);
+        fname(b, type_name);
+        b.extend_from_slice(&size.to_le_bytes());
+        b.extend_from_slice(&array_index.to_le_bytes());
+    }
+
+    fn pkg() -> Package {
+        let names = [
+            "None",
+            "SomeByte",
+            "ByteProperty",
+            "EnumA",
+            "SomeInt",
+            "IntProperty",
+            "SomeArray",
+            "ArrayProperty",
+        ]
+        .iter()
+        .map(|n| NameTableEntry {
+            name: (*n).to_string(),
+            ..Default::default()
+        })
+        .collect();
+
+        Package {
+            header: PackageHeader {
+                tag: 0,
+                generation: EngineGeneration::Ue3,
+                version: 500,
+                licensee_version: 0,
+                legacy_file_version: 0,
+                custom_versions: Vec::new(),
+                folder_name: String::new(),
+                package_flags: 0,
+                name_count: 0,
+                name_offset: 0,
+                export_count: 0,
+                export_offset: 0,
+                import_count: 0,
+                import_offset: 0,
+                depends_offset: None,
+                guid: None,
+                generations: Vec::new(),
+                engine_version: None,
+                cooker_version: None,
+                compression_flags: None,
+                compressed_chunks: Vec::new(),
+            },
+            names,
+            imports: Vec::new(),
+            exports: Vec::new(),
+            reverse_bytes: false,
+        }
+    }
+
+    #[test]
+    fn read_tag_parses_byte_property_header() {
+        let mut bytes = Vec::new();
+        write_tag(&mut bytes, 1, 2, 8, 0); // "SomeByte" / "ByteProperty", size 8
+        let package = pkg();
+        let mut r = PkgReader::new(&bytes, &package);
+        let tag = read_tag(&mut r, &package).unwrap().unwrap();
+        assert!(tag.is_type("ByteProperty"));
+        assert_eq!(tag.size, 8);
+        assert_eq!(tag.array_index, 0);
+    }
+
+    #[test]
+    fn read_enum_value_decodes_cooked_single_byte() {
+        let mut bytes = Vec::new();
+        write_tag(&mut bytes, 1, 2, 1, 0);
+        bytes.push(7);
+        let package = pkg();
+        let mut r = PkgReader::new(&bytes, &package);
+        let tag = read_tag(&mut r, &package).unwrap().unwrap();
+        assert_eq!(read_enum_value(&mut r, &package, &tag).unwrap(), "7");
+    }
+
+    #[test]
+    fn read_enum_value_decodes_uncooked_fname() {
+        let mut bytes = Vec::new();
+        write_tag(&mut bytes, 1, 2, 8, 0);
+        fname(&mut bytes, 3); // "EnumA"
+        let package = pkg();
+        let mut r = PkgReader::new(&bytes, &package);
+        let tag = read_tag(&mut r, &package).unwrap().unwrap();
+        assert_eq!(read_enum_value(&mut r, &package, &tag).unwrap(), "EnumA");
+    }
+
+    #[test]
+    fn skip_value_skips_scalar_payload() {
+        let mut bytes = Vec::new();
+        write_tag(&mut bytes, 4, 5, 4, 0); // "SomeInt" / "IntProperty", size 4
+        bytes.extend_from_slice(&123i32.to_le_bytes());
+        bytes.push(0xAB); // sentinel after the payload
+        let package = pkg();
+        let mut r = PkgReader::new(&bytes, &package);
+        let tag = read_tag(&mut r, &package).unwrap().unwrap();
+        skip_value(&mut r, &tag).unwrap();
+        assert_eq!(r.read_u8().unwrap(), 0xAB);
+    }
+
+    #[test]
+    fn skip_value_skips_array_payload() {
+        let mut bytes = Vec::new();
+        write_tag(&mut bytes, 6, 7, 4, 0); // "SomeArray" / "ArrayProperty", element size 4
+        bytes.extend_from_slice(&3i32.to_le_bytes()); // count
+        bytes.extend_from_slice(&[0u8; 12]); // 3 * 4 payload bytes
+        bytes.push(0xCD); // sentinel
+        let package = pkg();
+        let mut r = PkgReader::new(&bytes, &package);
+        let tag = read_tag(&mut r, &package).unwrap().unwrap();
+        skip_value(&mut r, &tag).unwrap();
+        assert_eq!(r.read_u8().unwrap(), 0xCD);
+    }
+}

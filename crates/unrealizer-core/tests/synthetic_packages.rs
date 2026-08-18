@@ -7,7 +7,8 @@
 //! correct header/name/import/export parsing per engine generation, and no
 //! panics on truncated input.
 
-use unrealizer_core::binary::BinaryWriter;
+use unrealizer_core::assets::common::PkgReader;
+use unrealizer_core::binary::{BinaryWriter, Endianness};
 use unrealizer_core::package::compact_index::write_compact_index;
 use unrealizer_core::package::primitives::write_fstring_compact;
 use unrealizer_core::package::{Package, PACKAGE_FILE_TAG};
@@ -211,4 +212,83 @@ fn build_minimal_ue4_package() -> Vec<u8> {
     w.patch_bytes(import_offset_pos, &(import_offset as i32).to_le_bytes());
 
     w.into_bytes()
+}
+
+/// Builds the same minimal UE3 package as the little-endian fixture above, but
+/// writes every multi-byte field big-endian and stores the tag byte-swapped.
+/// This is the on-disk shape of a console-cooked (Xbox 360 / PS3) package.
+fn build_big_endian_ue3_package() -> Vec<u8> {
+    let mut w = BinaryWriter::with_endianness(Endianness::Big);
+    w.write_u32(PACKAGE_FILE_TAG); // big-endian tag bytes: 9E 2A 83 C1
+    w.write_u16(500); // version -> UE3
+    w.write_u16(0); // licensee
+    write_fstring_compact(&mut w, "None");
+    w.write_u32(0); // package flags
+    w.write_i32(2); // name count
+    let name_offset_pos = w.position();
+    w.write_i32(0);
+    w.write_i32(1); // export count
+    let export_offset_pos = w.position();
+    w.write_i32(0);
+    w.write_i32(1); // import count
+    let import_offset_pos = w.position();
+    w.write_i32(0);
+
+    // UE3 tail: depends offset, guid, generations(0), engine/cooker versions,
+    // compression flags, chunk count.
+    w.write_i32(0); // depends offset
+    w.write_u32(0);
+    w.write_u32(0);
+    w.write_u32(0);
+    w.write_u32(0); // guid
+    w.write_i32(0); // generation count
+    w.write_i32(0); // engine version
+    w.write_i32(0); // cooker version
+    w.write_u32(0); // compression flags
+    w.write_i32(0); // chunk count
+
+    let name_offset = w.position();
+    write_fstring_compact(&mut w, "Core");
+    w.write_u64(0); // UE3 64-bit name flags
+    write_fstring_compact(&mut w, "MyMesh");
+    w.write_u64(0);
+
+    let import_offset = w.position();
+    write_compact_index(&mut w, 0); // class_package
+    write_compact_index(&mut w, 0); // class_name
+    write_compact_index(&mut w, 0); // outer
+    write_compact_index(&mut w, 0); // object_name
+
+    let export_offset = w.position();
+    write_compact_index(&mut w, -1); // class -> import 0
+    write_compact_index(&mut w, 0); // super
+    write_compact_index(&mut w, 0); // outer
+    write_compact_index(&mut w, 1); // object_name -> "MyMesh"
+    write_compact_index(&mut w, 0); // archetype (UE3)
+    w.write_u64(0); // 64-bit object flags
+    write_compact_index(&mut w, 0); // serial size (0 -> no offset field)
+
+    w.patch_bytes(name_offset_pos, &(name_offset as i32).to_be_bytes());
+    w.patch_bytes(export_offset_pos, &(export_offset as i32).to_be_bytes());
+    w.patch_bytes(import_offset_pos, &(import_offset as i32).to_be_bytes());
+
+    w.into_bytes()
+}
+
+#[test]
+fn big_endian_ue3_package_parses_and_marks_reverse_bytes() {
+    let bytes = build_big_endian_ue3_package();
+    let package = Package::parse(&bytes).unwrap();
+
+    assert_eq!(package.header.generation.to_string(), "UE3");
+    assert!(package.reverse_bytes);
+    assert_eq!(package.names.len(), 2);
+    assert_eq!(package.imports[0].object_name, "Core");
+    assert_eq!(package.exports[0].object_name, "MyMesh");
+    assert_eq!(package.exports[0].serial_size, 0);
+
+    // PkgReader inherits the detected byte order for export byte streams.
+    let data = [0x01u8, 0x02, 0x03, 0x04];
+    let mut r = PkgReader::new(&data, &package);
+    assert_eq!(r.read_u32().unwrap(), 0x0102_0304);
 }

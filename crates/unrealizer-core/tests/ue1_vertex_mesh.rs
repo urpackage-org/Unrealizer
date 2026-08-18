@@ -105,3 +105,94 @@ fn exports_vertex_mesh_to_gltf_with_morph_targets() {
         assert!(targets[0]["POSITION"].is_u64());
     }
 }
+
+/// Builds a minimal Ion Storm stride-8 vertex mesh entirely in memory: one
+/// triangle (3 base vertices) and a 2-frame animation where each vertex is an
+/// int16 triple scaled by 1/256. The shipped UT99 fixtures are Unreal-format
+/// (stride-4, 11/11/10 packed), so this synthetic pair covers the int16 decode
+/// branch that real assets can't exercise here.
+fn build_stride8_fixture() -> (Vec<u8>, Vec<u8>) {
+    use unrealizer_core::binary::BinaryWriter;
+
+    let mut data = BinaryWriter::new();
+    data.write_u16(1); // poly_count
+    data.write_u16(3); // vertex_count
+    for _ in 0..44 {
+        data.write_u8(0); // legacy/unused header fields
+    }
+    // One polygon: indices 0,1,2 with full-bright byte UVs.
+    data.write_u16(0);
+    data.write_u16(1);
+    data.write_u16(2);
+    data.write_u8(0); // poly_flags
+    data.write_u8(0); // unused
+    for _ in 0..6 {
+        data.write_u8(255); // uv[3][2]
+    }
+    data.write_u8(0); // texture_index
+    data.write_u8(0); // unused
+
+    let mut anim = BinaryWriter::new();
+    anim.write_u16(2); // frame_count
+    anim.write_u16(24); // frame_size = 3 verts * 8 bytes
+
+    // Frame 0 (base pose): (1, 2, 4), (-1, 0, -4), (0, -2, 0) in int16/256.
+    let frame0 = [
+        [256i16, 512, 1024],
+        [-256, 0, -1024],
+        [0, -512, 0],
+    ];
+    // Frame 1 (morph target): vertex 0 and 2 move +1 unit in X.
+    let frame1 = [
+        [512i16, 512, 1024],
+        [-256, 0, -1024],
+        [256, -512, 0],
+    ];
+    for frame in [&frame0, &frame1] {
+        for v in frame {
+            anim.write_i16(v[0]);
+            anim.write_i16(v[1]);
+            anim.write_i16(v[2]);
+            anim.write_i16(0); // stride-8 padding word
+        }
+    }
+
+    (data.into_bytes(), anim.into_bytes())
+}
+
+#[test]
+fn reads_ion_storm_stride8_animation() {
+    let (data, anim) = build_stride8_fixture();
+    let mesh = ue1::read_vertex_mesh(&data, &anim).expect("read stride-8 vertex mesh");
+
+    // One render vertex per polygon corner, emitted in base-vertex order 0,1,2.
+    assert_eq!(mesh.vertices.len(), 3);
+    assert_eq!(mesh.indices.len(), 3);
+    // Two frames -> one morph target beyond the base pose.
+    assert_eq!(mesh.morph_targets.len(), 1);
+
+    // Base positions are int16 / 256, not 11/11/10 packed.
+    let expected = [[1.0, 2.0, 4.0], [-1.0, 0.0, -4.0], [0.0, -2.0, 0.0]];
+    for (v, exp) in mesh.vertices.iter().zip(expected) {
+        for k in 0..3 {
+            assert!(
+                (v.position[k] - exp[k]).abs() < 1e-5,
+                "vertex position {k}: {} != {}",
+                v.position[k],
+                exp[k]
+            );
+        }
+    }
+
+    // The morph target holds frame1 - frame0 deltas in base-vertex order:
+    // vertex 0 and 2 moved +1 in X, vertex 1 is unchanged.
+    let target = &mesh.morph_targets[0];
+    assert_eq!(target.position_deltas.len(), 3);
+    assert!((target.position_deltas[0][0] - 1.0).abs() < 1e-5);
+    assert!((target.position_deltas[0][1]).abs() < 1e-5);
+    assert!((target.position_deltas[0][2]).abs() < 1e-5);
+    assert!(target.position_deltas[1].iter().all(|d| d.abs() < 1e-5));
+    assert!((target.position_deltas[2][0] - 1.0).abs() < 1e-5);
+    assert!((target.position_deltas[2][1]).abs() < 1e-5);
+    assert!((target.position_deltas[2][2]).abs() < 1e-5);
+}

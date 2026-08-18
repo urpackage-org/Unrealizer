@@ -7,6 +7,9 @@
 
 mod anim;
 mod mesh;
+mod vertex_mesh;
+
+pub use vertex_mesh::read_vertex_mesh;
 
 pub(super) use crate::assets::common::{
     ensure_count, read_fbox, read_fname_text, read_fsphere, read_lazy_count, read_object_ref,

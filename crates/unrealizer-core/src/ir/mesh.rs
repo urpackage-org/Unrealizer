@@ -35,6 +35,27 @@ impl IrVertex {
     }
 }
 
+/// A vertex-animation morph target: per-vertex position deltas from the base
+/// mesh. UE1 vertex meshes (`.3d`) store animation as a list of full vertex
+/// positions per frame; the reader converts those to deltas here so glTF and
+/// other exporters can consume them directly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrMorphTarget {
+    pub name: String,
+    /// Per-render-vertex position deltas, same length as
+    /// `IrSkeletalMesh::vertices`.
+    pub position_deltas: Vec<[f32; 3]>,
+}
+
+impl IrMorphTarget {
+    pub fn new(name: impl Into<String>) -> Self {
+        IrMorphTarget {
+            name: name.into(),
+            position_deltas: Vec::new(),
+        }
+    }
+}
+
 /// One material slot of the mesh.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct IrMeshMaterial {
@@ -64,6 +85,9 @@ pub struct IrSkeletalMesh {
     /// The reference skeleton this mesh is bound to. For UE1-3 this is the mesh's
     /// embedded `RefSkeleton`; for UE4/5 it is copied from the `USkeleton` asset.
     pub skeleton: IrSkeleton,
+    /// Vertex-animation morph targets (UE1 `.3d` vertex meshes; empty for
+    /// bone-skinned meshes).
+    pub morph_targets: Vec<IrMorphTarget>,
 }
 
 impl IrSkeletalMesh {
@@ -75,6 +99,7 @@ impl IrSkeletalMesh {
             sections: Vec::new(),
             materials: Vec::new(),
             skeleton: IrSkeleton::new(),
+            morph_targets: Vec::new(),
         }
     }
 

@@ -33,6 +33,9 @@ pub enum ParseError {
     #[error("compression codec not implemented: {codec}")]
     UnsupportedCompression { codec: &'static str },
 
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+
     #[error("decompression failed at offset {offset}: {message}")]
     DecompressionFailed { offset: u64, message: String },
 

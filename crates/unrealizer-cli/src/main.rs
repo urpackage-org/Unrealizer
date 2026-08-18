@@ -21,6 +21,14 @@ enum Command {
     Info { package: PathBuf },
     /// List package exports
     List { package: PathBuf },
+    /// Export a character (skeletal mesh + skeleton + animation) to glTF 2.0
+    Export {
+        /// Path to a .u/.ukx/.upk/.uasset package containing a character
+        package: PathBuf,
+        /// Output .gltf path (a sibling .bin buffer is written alongside)
+        #[arg(short, long)]
+        output: PathBuf,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -30,5 +38,6 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Command::Info { package } => commands::info::run(&package),
         Command::List { package } => commands::list::run(&package),
+        Command::Export { package, output } => commands::export::run(&package, &output),
     }
 }

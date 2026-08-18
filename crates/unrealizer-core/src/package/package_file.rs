@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::binary::BinaryReader;
+use crate::binary::{BinaryReader, Endianness};
 use crate::compression::{self, CompressionCodec};
 use crate::error::Result;
 use crate::package::export_table::{read_export_table, ExportEntry};
@@ -16,6 +16,9 @@ pub struct Package {
     pub names: Vec<NameTableEntry>,
     pub imports: Vec<ImportEntry>,
     pub exports: Vec<ExportEntry>,
+    /// True when the package tag was byte-swapped, i.e. a big-endian
+    /// (console-cooked) UE3 package.
+    pub reverse_bytes: bool,
 }
 
 impl Package {
@@ -42,12 +45,14 @@ impl Package {
         let names = read_name_table(&mut r, &header)?;
         let imports = read_import_table(&mut r, &header, &names)?;
         let exports = read_export_table(&mut r, &header, &names)?;
+        let reverse_bytes = r.endianness() == Endianness::Big;
 
         Ok(Package {
             header,
             names,
             imports,
             exports,
+            reverse_bytes,
         })
     }
 

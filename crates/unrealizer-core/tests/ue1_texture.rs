@@ -106,8 +106,7 @@ fn build_package() -> Vec<u8> {
     u32(&mut h, PACKAGE_FILE_TAG);
     u16(&mut h, 68); // version -> UE1
     u16(&mut h, 0); // licensee
-    fstring(&mut h, "None");
-    u32(&mut h, 0); // package flags
+    u32(&mut h, 0); // package flags (UE1/UE2 have no folder-name field)
     i32(&mut h, names.len() as i32); // name count
     let name_offset_pos = h.len();
     u32(&mut h, 0); // name offset (patched)
@@ -127,7 +126,7 @@ fn build_package() -> Vec<u8> {
     for object_name in [3i32, 4i32] {
         ci(&mut imports, 1); // class_package -> "Engine"
         ci(&mut imports, 2); // class_name -> "Class"
-        ci(&mut imports, 0); // outer
+        i32(&mut imports, 0); // outer (plain int32 PackageIndex)
         ci(&mut imports, object_name); // "Texture" / "Palette"
     }
 
@@ -146,14 +145,14 @@ fn build_package() -> Vec<u8> {
     let mut exports = Vec::new();
     ci(&mut exports, -1); // class -> import 0 ("Texture")
     ci(&mut exports, 0); // super
-    ci(&mut exports, 0); // outer
+    i32(&mut exports, 0); // outer (plain int32 PackageIndex)
     ci(&mut exports, 5); // object_name -> "MyTex"
     u32(&mut exports, 0); // flags
     ci(&mut exports, tex.len() as i32);
     ci(&mut exports, tex_offset);
     ci(&mut exports, -2); // class -> import 1 ("Palette")
     ci(&mut exports, 0);
-    ci(&mut exports, 0);
+    i32(&mut exports, 0); // outer (plain int32 PackageIndex)
     ci(&mut exports, 6); // object_name -> "MyPal"
     u32(&mut exports, 0);
     ci(&mut exports, pal.len() as i32);

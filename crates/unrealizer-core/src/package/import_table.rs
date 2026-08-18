@@ -44,7 +44,27 @@ pub fn read_import_table(
     let mut imports = Vec::with_capacity(count.min(1 << 20));
 
     match header.generation {
-        EngineGeneration::Ue1 | EngineGeneration::Ue2 | EngineGeneration::Ue3 => {
+        EngineGeneration::Ue1 | EngineGeneration::Ue2 => {
+            // UEViewer `FObjectImport::Serialize`: ClassPackage/ClassName/
+            // ObjectName are compact-index FNames, but `PackageIndex` is a
+            // plain int32.
+            for _ in 0..count {
+                let offset = r.position();
+                let class_package = resolve_name(names, read_compact_index(r)?, offset)?;
+                let class_name = resolve_name(names, read_compact_index(r)?, offset)?;
+                let outer = ObjectRef::from_raw(r.read_i32()?);
+                let object_name = resolve_name(names, read_compact_index(r)?, offset)?;
+                imports.push(ImportEntry {
+                    class_package,
+                    class_name,
+                    outer,
+                    object_name,
+                });
+            }
+        }
+        EngineGeneration::Ue3 => {
+            // NOTE: pre-validation UE3 layout (FName/PackageIndex should be
+            // plain int32 here; UE3 does not use FCompactIndex at all).
             for _ in 0..count {
                 let offset = r.position();
                 let class_package = resolve_name(names, read_compact_index(r)?, offset)?;
@@ -168,7 +188,7 @@ mod tests {
         let mut w = BinaryWriter::new();
         write_compact_index(&mut w, 0); // class_package -> "Core"
         write_compact_index(&mut w, 1); // class_name -> "Class"
-        write_compact_index(&mut w, 0); // outer -> null
+        w.write_i32(0); // outer -> null (plain int32 PackageIndex)
         write_compact_index(&mut w, 3); // object_name -> "Texture"
         let bytes = w.into_bytes();
 
@@ -189,7 +209,7 @@ mod tests {
         let mut w = BinaryWriter::new();
         write_compact_index(&mut w, 99); // out of range
         write_compact_index(&mut w, 0);
-        write_compact_index(&mut w, 0);
+        w.write_i32(0); // outer (plain int32 PackageIndex)
         write_compact_index(&mut w, 0);
         let bytes = w.into_bytes();
 

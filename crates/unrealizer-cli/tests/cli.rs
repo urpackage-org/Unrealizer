@@ -31,8 +31,7 @@ fn minimal_ue1_package() -> Vec<u8> {
     w.write_u32(0x9E2A_83C1); // tag
     w.write_u16(68); // version -> UE1
     w.write_u16(0); // licensee
-    write_fstring_compact(&mut w, "None");
-    w.write_u32(0); // package flags
+    w.write_u32(0); // package flags (UE1/UE2 have no folder-name field)
     w.write_i32(names.len() as i32); // name count
     let name_offset_pos = w.position();
     w.write_i32(0);
@@ -53,7 +52,7 @@ fn minimal_ue1_package() -> Vec<u8> {
     let import_offset = w.position();
     write_compact_index(&mut w, 1); // class_package -> "Engine"
     write_compact_index(&mut w, 2); // class_name -> "Class"
-    write_compact_index(&mut w, 0); // outer
+    w.write_i32(0); // outer (plain int32 PackageIndex)
     write_compact_index(&mut w, 3); // object_name -> "Texture"
 
     let name_offset = w.position();
@@ -65,7 +64,7 @@ fn minimal_ue1_package() -> Vec<u8> {
     let export_offset = w.position();
     write_compact_index(&mut w, -1); // class -> import 0
     write_compact_index(&mut w, 0); // super
-    write_compact_index(&mut w, 0); // outer
+    w.write_i32(0); // outer (plain int32 PackageIndex)
     write_compact_index(&mut w, 4); // object_name -> "MyTex"
     w.write_u32(0); // object flags
     write_compact_index(&mut w, 0); // serial size (0 -> no offset field)
@@ -163,6 +162,12 @@ fn ci(b: &mut Vec<u8>, v: i32) {
 /// UE1-3 FString: compact-index length (incl. NUL) + bytes + NUL.
 fn fstring(b: &mut Vec<u8>, s: &str) {
     ci(b, s.len() as i32 + 1);
+    b.extend_from_slice(s.as_bytes());
+    b.push(0);
+}
+
+/// UE1 pre-64 name: null-terminated string, no length prefix.
+fn cstring(b: &mut Vec<u8>, s: &str) {
     b.extend_from_slice(s.as_bytes());
     b.push(0);
 }
@@ -367,7 +372,6 @@ fn build_package() -> Vec<u8> {
     u32(&mut h, 0x9E2A83C1); // tag
     u16(&mut h, 63); // version -> UE1
     u16(&mut h, 0); // licensee
-    fstring(&mut h, "None"); // folder name
     u32(&mut h, 0); // package flags
     i32(&mut h, names.len() as i32); // name count
     let name_offset_pos = h.len();
@@ -378,23 +382,21 @@ fn build_package() -> Vec<u8> {
     i32(&mut h, 2); // import count
     let import_offset_pos = h.len();
     u32(&mut h, 0); // import offset (patched)
-    u32(&mut h, 0); // guid
-    u32(&mut h, 0);
-    u32(&mut h, 0);
-    u32(&mut h, 0);
-    i32(&mut h, 0); // generation count
+    // Tail (v63 < 68): unused heritage count + offset pair.
+    i32(&mut h, 0);
+    i32(&mut h, 0);
 
     let mut imports = Vec::new();
     for name_idx in [3i32, 4i32] {
         ci(&mut imports, 1); // class_package "Engine"
         ci(&mut imports, 2); // class_name "Class"
-        ci(&mut imports, 0); // outer
+        i32(&mut imports, 0); // outer (plain int32 PackageIndex)
         ci(&mut imports, name_idx); // object_name
     }
 
     let mut name_table = Vec::new();
     for name in names {
-        fstring(&mut name_table, name);
+        cstring(&mut name_table, name); // pre-64 names are null-terminated
         u32(&mut name_table, 0);
     }
 
@@ -407,14 +409,14 @@ fn build_package() -> Vec<u8> {
     let mut exports = Vec::new();
     ci(&mut exports, -1); // class "SkeletalMesh" (import 0)
     ci(&mut exports, 0); // super
-    ci(&mut exports, 0); // outer
+    i32(&mut exports, 0); // outer (plain int32 PackageIndex)
     ci(&mut exports, 5); // object_name "MyMesh"
     u32(&mut exports, 0); // flags
     ci(&mut exports, mesh.len() as i32); // serial size
     ci(&mut exports, mesh_offset); // serial offset
     ci(&mut exports, -2); // class "MeshAnimation" (import 1)
     ci(&mut exports, 0);
-    ci(&mut exports, 0);
+    i32(&mut exports, 0); // outer (plain int32 PackageIndex)
     ci(&mut exports, 6); // object_name "MyAnim"
     u32(&mut exports, 0);
     ci(&mut exports, anim.len() as i32);
@@ -512,7 +514,9 @@ fn minimal_compact_package(version: u16, is_ue3: bool, class_name: &str, object_
     w.write_u32(0x9E2A_83C1); // tag
     w.write_u16(version);
     w.write_u16(0); // licensee
-    write_fstring_compact(&mut w, "None");
+    if is_ue3 {
+        write_fstring_compact(&mut w, "None"); // (pre-validation UE3 layout)
+    }
     w.write_u32(0); // package flags
     w.write_i32(names.len() as i32); // name count
     let name_offset_pos = w.position();
@@ -542,7 +546,11 @@ fn minimal_compact_package(version: u16, is_ue3: bool, class_name: &str, object_
     let import_offset = w.position();
     write_compact_index(&mut w, 1); // class_package -> "Core"
     write_compact_index(&mut w, 2); // class_name -> "Class"
-    write_compact_index(&mut w, 0); // outer
+    if is_ue3 {
+        write_compact_index(&mut w, 0); // outer (pre-validation UE3)
+    } else {
+        w.write_i32(0); // outer (plain int32 PackageIndex)
+    }
     write_compact_index(&mut w, 3); // object_name -> class_name
 
     let name_offset = w.position();
@@ -558,7 +566,11 @@ fn minimal_compact_package(version: u16, is_ue3: bool, class_name: &str, object_
     let export_offset = w.position();
     write_compact_index(&mut w, -1); // class -> import 0
     write_compact_index(&mut w, 0); // super
-    write_compact_index(&mut w, 0); // outer
+    if is_ue3 {
+        write_compact_index(&mut w, 0); // outer (pre-validation UE3)
+    } else {
+        w.write_i32(0); // outer (plain int32 PackageIndex)
+    }
     write_compact_index(&mut w, 4); // object_name -> object_name
     if is_ue3 {
         write_compact_index(&mut w, 0); // archetype
@@ -785,8 +797,7 @@ fn build_texture_package() -> Vec<u8> {
     u32(&mut h, 0x9E2A83C1);
     u16(&mut h, 68);
     u16(&mut h, 0);
-    fstring(&mut h, "None");
-    u32(&mut h, 0);
+    u32(&mut h, 0); // package flags (UE1/UE2 have no folder-name field)
     i32(&mut h, names.len() as i32);
     let name_offset_pos = h.len();
     u32(&mut h, 0);
@@ -806,7 +817,7 @@ fn build_texture_package() -> Vec<u8> {
     for object_name in [3i32, 4i32] {
         ci(&mut imports, 1);
         ci(&mut imports, 2);
-        ci(&mut imports, 0);
+        i32(&mut imports, 0); // outer (plain int32 PackageIndex)
         ci(&mut imports, object_name);
     }
 
@@ -825,14 +836,14 @@ fn build_texture_package() -> Vec<u8> {
     let mut exports = Vec::new();
     ci(&mut exports, -1);
     ci(&mut exports, 0);
-    ci(&mut exports, 0);
+    i32(&mut exports, 0); // outer (plain int32 PackageIndex)
     ci(&mut exports, 5);
     u32(&mut exports, 0);
     ci(&mut exports, tex.len() as i32);
     ci(&mut exports, tex_offset);
     ci(&mut exports, -2);
     ci(&mut exports, 0);
-    ci(&mut exports, 0);
+    i32(&mut exports, 0); // outer (plain int32 PackageIndex)
     ci(&mut exports, 6);
     u32(&mut exports, 0);
     ci(&mut exports, pal.len() as i32);

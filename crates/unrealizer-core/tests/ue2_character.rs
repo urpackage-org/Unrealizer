@@ -240,12 +240,11 @@ fn build_package() -> Vec<u8> {
     let mesh = mesh_data();
     let anim = anim_data();
 
-    // Header + tail (UE2 v128: no depends offset, empty generations).
+    // Header + tail (UE2 v128: no folder name, GUID + empty generations).
     let mut h = Vec::new();
     u32(&mut h, 0x9E2A83C1); // tag
     u16(&mut h, 128); // version -> UE2
     u16(&mut h, 0); // licensee
-    fstring(&mut h, "None"); // folder name
     u32(&mut h, 0); // package flags
     i32(&mut h, names.len() as i32); // name count
     let name_offset_pos = h.len();
@@ -268,7 +267,7 @@ fn build_package() -> Vec<u8> {
     for name_idx in [3i32, 4i32] {
         ci(&mut imports, 1); // class_package "Engine"
         ci(&mut imports, 2); // class_name "Class"
-        ci(&mut imports, 0); // outer
+        i32(&mut imports, 0); // outer (plain int32 PackageIndex)
         ci(&mut imports, name_idx); // object_name
     }
 
@@ -291,7 +290,7 @@ fn build_package() -> Vec<u8> {
     // Export 0: class "SkeletalMesh" (import 0), name "MyMesh".
     ci(&mut exports, -1);
     ci(&mut exports, 0);
-    ci(&mut exports, 0);
+    i32(&mut exports, 0); // outer (plain int32 PackageIndex)
     ci(&mut exports, 5);
     u32(&mut exports, 0);
     ci(&mut exports, mesh.len() as i32);
@@ -299,7 +298,7 @@ fn build_package() -> Vec<u8> {
     // Export 1: class "MeshAnimation" (import 1), name "MyAnim".
     ci(&mut exports, -2);
     ci(&mut exports, 0);
-    ci(&mut exports, 0);
+    i32(&mut exports, 0); // outer (plain int32 PackageIndex)
     ci(&mut exports, 6);
     u32(&mut exports, 0);
     ci(&mut exports, anim.len() as i32);

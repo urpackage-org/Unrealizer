@@ -52,8 +52,46 @@ pub fn read_export_table(
     let mut exports = Vec::with_capacity(count.min(1 << 20));
 
     match header.generation {
-        EngineGeneration::Ue1 | EngineGeneration::Ue2 | EngineGeneration::Ue3 => {
-            let is_ue3 = header.generation == EngineGeneration::Ue3;
+        EngineGeneration::Ue1 | EngineGeneration::Ue2 => {
+            // UEViewer `FObjectExport::Serialize2`: ClassIndex/SuperIndex/
+            // ObjectName/SerialSize/SerialOffset are compact indices, but
+            // `PackageIndex` is a plain int32.
+            for _ in 0..count {
+                let class = ObjectRef::from_raw(read_compact_index(r)?);
+                let super_field = ObjectRef::from_raw(read_compact_index(r)?);
+                let outer = ObjectRef::from_raw(r.read_i32()?);
+                let name_offset = r.position();
+                let object_name = names
+                    .get(read_compact_index(r)?.max(0) as usize)
+                    .map(|n| n.name.clone())
+                    .ok_or_else(|| crate::error::ParseError::InvalidData {
+                        offset: name_offset,
+                        message: "export object name index out of range".into(),
+                    })?;
+                let flags = r.read_u32()? as u64;
+                let serial_size = read_compact_index(r)? as i64;
+                let serial_offset = if serial_size != 0 {
+                    read_compact_index(r)? as i64
+                } else {
+                    0
+                };
+
+                exports.push(ExportEntry {
+                    class,
+                    super_field,
+                    archetype: ObjectRef::Null,
+                    outer,
+                    object_name,
+                    flags,
+                    serial_size,
+                    serial_offset,
+                });
+            }
+        }
+        EngineGeneration::Ue3 => {
+            // NOTE: pre-validation UE3 layout (ClassIndex/SuperIndex/
+            // PackageIndex/Archetype should be plain int32 here; UE3 does not
+            // use FCompactIndex at all, and has several further fields).
             for _ in 0..count {
                 let class = ObjectRef::from_raw(read_compact_index(r)?);
                 let super_field = ObjectRef::from_raw(read_compact_index(r)?);
@@ -66,12 +104,12 @@ pub fn read_export_table(
                         offset: name_offset,
                         message: "export object name index out of range".into(),
                     })?;
-                let archetype = if is_ue3 && header.version >= VERSION_HAS_ARCHETYPE {
+                let archetype = if header.version >= VERSION_HAS_ARCHETYPE {
                     ObjectRef::from_raw(read_compact_index(r)?)
                 } else {
                     ObjectRef::Null
                 };
-                let flags = if is_ue3 && header.version >= VERSION_64BIT_OBJECT_FLAGS {
+                let flags = if header.version >= VERSION_64BIT_OBJECT_FLAGS {
                     r.read_u64()?
                 } else {
                     r.read_u32()? as u64
@@ -195,7 +233,7 @@ mod tests {
         let mut w = BinaryWriter::new();
         write_compact_index(&mut w, -1); // class -> import 0
         write_compact_index(&mut w, 0); // super -> null
-        write_compact_index(&mut w, 0); // outer -> null
+        w.write_i32(0); // outer -> null (plain int32 PackageIndex)
         write_compact_index(&mut w, 1); // object_name -> "MyTexture"
         w.write_u32(0x40); // 32-bit flags
         write_compact_index(&mut w, 1024); // serial size
@@ -217,10 +255,10 @@ mod tests {
     fn zero_serial_size_omits_serial_offset_field() {
         let ns = names(&["Foo"]);
         let mut w = BinaryWriter::new();
-        write_compact_index(&mut w, 0);
-        write_compact_index(&mut w, 0);
-        write_compact_index(&mut w, 0);
-        write_compact_index(&mut w, 0);
+        write_compact_index(&mut w, 0); // class
+        write_compact_index(&mut w, 0); // super
+        w.write_i32(0); // outer (plain int32 PackageIndex)
+        write_compact_index(&mut w, 0); // object_name
         w.write_u32(0);
         write_compact_index(&mut w, 0); // serial size == 0, no offset follows
         w.write_u8(0xFF); // sentinel proving we stopped reading here

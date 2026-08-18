@@ -16,9 +16,8 @@ fn ci(b: &mut Vec<u8>, v: i32) {
     b.extend_from_slice(&w.into_bytes());
 }
 
-/// UE1-3 FString: compact-index length (incl. NUL) + bytes + NUL.
-fn fstring(b: &mut Vec<u8>, s: &str) {
-    ci(b, s.len() as i32 + 1);
+/// UE1 pre-64 name: null-terminated string, no length prefix.
+fn cstring(b: &mut Vec<u8>, s: &str) {
     b.extend_from_slice(s.as_bytes());
     b.push(0);
 }
@@ -236,12 +235,11 @@ fn build_package() -> Vec<u8> {
     let mesh = mesh_data();
     let anim = anim_data();
 
-    // Header + tail (UE1 v63: no depends offset, empty generations).
+    // Header + tail (UE1 v63: no folder name, pre-68 heritage tail).
     let mut h = Vec::new();
     u32(&mut h, 0x9E2A83C1); // tag
     u16(&mut h, 63); // version -> UE1
     u16(&mut h, 0); // licensee
-    fstring(&mut h, "None"); // folder name
     u32(&mut h, 0); // package flags
     i32(&mut h, names.len() as i32); // name count
     let name_offset_pos = h.len();
@@ -252,26 +250,23 @@ fn build_package() -> Vec<u8> {
     i32(&mut h, 2); // import count
     let import_offset_pos = h.len();
     u32(&mut h, 0); // import offset (patched)
-    // Tail: guid + generation count.
-    u32(&mut h, 0);
-    u32(&mut h, 0);
-    u32(&mut h, 0);
-    u32(&mut h, 0);
+    // Tail (v63 < 68): unused heritage count + offset pair.
+    i32(&mut h, 0);
     i32(&mut h, 0);
 
-    // Import table (2 imports): class_package, class_name, outer, object_name.
+    // Import table (2 imports): class_package, class_name, outer (i32), object_name.
     let mut imports = Vec::new();
     for name_idx in [3i32, 4i32] {
         ci(&mut imports, 1); // class_package "Engine"
         ci(&mut imports, 2); // class_name "Class"
-        ci(&mut imports, 0); // outer
+        i32(&mut imports, 0); // outer (plain int32 PackageIndex)
         ci(&mut imports, name_idx); // object_name
     }
 
-    // Name table: FString + u32 flags.
+    // Name table: pre-64 null-terminated string + u32 flags.
     let mut name_table = Vec::new();
     for name in names {
-        fstring(&mut name_table, name);
+        cstring(&mut name_table, name);
         u32(&mut name_table, 0);
     }
 
@@ -287,7 +282,7 @@ fn build_package() -> Vec<u8> {
     // Export 0: class "SkeletalMesh" (import 0), name "MyMesh".
     ci(&mut exports, -1);
     ci(&mut exports, 0);
-    ci(&mut exports, 0);
+    i32(&mut exports, 0); // outer (plain int32 PackageIndex)
     ci(&mut exports, 5);
     u32(&mut exports, 0);
     ci(&mut exports, mesh.len() as i32);
@@ -295,7 +290,7 @@ fn build_package() -> Vec<u8> {
     // Export 1: class "MeshAnimation" (import 1), name "MyAnim".
     ci(&mut exports, -2);
     ci(&mut exports, 0);
-    ci(&mut exports, 0);
+    i32(&mut exports, 0); // outer (plain int32 PackageIndex)
     ci(&mut exports, 6);
     u32(&mut exports, 0);
     ci(&mut exports, anim.len() as i32);

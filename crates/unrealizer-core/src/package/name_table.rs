@@ -25,6 +25,30 @@ pub struct NameTableEntry {
 /// 322. Best-effort threshold — see the module doc comment in `header.rs`.
 const VERSION_64BIT_OBJECT_FLAGS: i32 = 322;
 
+/// UEViewer caps name strings at `MAX_FNAME_LEN` (1024). Enforced here so a
+/// corrupt package can't drive an unbounded allocation on the pre-64
+/// null-terminated path.
+const MAX_NAME_LEN: usize = 1024;
+
+/// Reads a null-terminated name string (UE1 packages below version 64).
+fn read_cstring(r: &mut BinaryReader) -> Result<String> {
+    let mut bytes = Vec::new();
+    loop {
+        let c = r.read_u8()?;
+        if c == 0 {
+            break;
+        }
+        if bytes.len() >= MAX_NAME_LEN {
+            return Err(crate::error::ParseError::InvalidData {
+                offset: r.position(),
+                message: "unterminated or overlong name string".into(),
+            });
+        }
+        bytes.push(c);
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 pub fn read_name_table(
     r: &mut BinaryReader,
     header: &PackageHeader,
@@ -36,11 +60,24 @@ pub fn read_name_table(
 
     for _ in 0..count {
         let entry = match header.generation {
-            EngineGeneration::Ue1 | EngineGeneration::Ue2 | EngineGeneration::Ue3 => {
+            EngineGeneration::Ue1 | EngineGeneration::Ue2 => {
+                // UEViewer `LoadNameTable2`: below version 64 names are plain
+                // null-terminated strings; 64+ use the compact-index FString.
+                let name = if header.version < 64 {
+                    read_cstring(r)?
+                } else {
+                    read_fstring_compact(r)?
+                };
+                NameTableEntry {
+                    name,
+                    flags: r.read_u32()? as u64,
+                    non_case_preserving_hash: 0,
+                    case_preserving_hash: 0,
+                }
+            }
+            EngineGeneration::Ue3 => {
                 let name = read_fstring_compact(r)?;
-                let flags = if header.generation == EngineGeneration::Ue3
-                    && header.version >= VERSION_64BIT_OBJECT_FLAGS
-                {
+                let flags = if header.version >= VERSION_64BIT_OBJECT_FLAGS {
                     r.read_u64()?
                 } else {
                     r.read_u32()? as u64
@@ -101,6 +138,25 @@ mod tests {
             compression_flags: None,
             compressed_chunks: Vec::new(),
         }
+    }
+
+    #[test]
+    fn reads_ue1_pre64_null_terminated_names() {
+        let mut w = BinaryWriter::new();
+        w.write_bytes(b"Core\0");
+        w.write_u32(0x1234);
+        w.write_bytes(b"Engine\0");
+        w.write_u32(0x5678);
+        let bytes = w.into_bytes();
+
+        let mut header = minimal_ue1_header(2, 0);
+        header.version = 61; // below 64: null-terminated names
+        let mut r = BinaryReader::new(&bytes);
+        let names = read_name_table(&mut r, &header).unwrap();
+        assert_eq!(names.len(), 2);
+        assert_eq!(names[0].name, "Core");
+        assert_eq!(names[0].flags, 0x1234);
+        assert_eq!(names[1].name, "Engine");
     }
 
     #[test]

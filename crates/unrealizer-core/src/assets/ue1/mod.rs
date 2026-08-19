@@ -10,7 +10,7 @@ mod mesh;
 mod texture;
 mod vertex_mesh;
 
-pub use texture::read_texture;
+pub use texture::{read_all_textures, read_texture, read_texture_export, texture_format};
 pub use vertex_mesh::read_vertex_mesh;
 
 pub(super) use crate::assets::common::{

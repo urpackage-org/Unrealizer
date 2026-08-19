@@ -1,9 +1,10 @@
-//! End-to-end test for the UE1 `UTexture` reader: a synthetic package with a
-//! P8 texture and its referenced `UPalette` export, exercising read -> IR ->
-//! PNG export.
+//! End-to-end tests for the UE1 `UTexture` reader: synthetic packages with a
+//! P8 texture (and its referenced `UPalette` export) and a DXT1 texture,
+//! exercising read -> IR -> PNG export for both formats.
 
 use unrealizer_core::assets::ue1;
 use unrealizer_core::binary::BinaryWriter;
+use unrealizer_core::codecs::texture::TEXF_DXT1;
 use unrealizer_core::export::png;
 use unrealizer_core::package::compact_index::write_compact_index;
 use unrealizer_core::package::{Package, PACKAGE_FILE_TAG};
@@ -38,6 +39,96 @@ fn u16(b: &mut Vec<u8>, v: u16) {
 
 fn u8(b: &mut Vec<u8>, v: u8) {
     b.push(v);
+}
+
+/// One serialized `FObjectExport` row (class/super/outer are package-index
+/// references; the size and data offset are patched in by `assemble`).
+struct ExportRow {
+    class: i32,
+    super_idx: i32,
+    outer: i32,
+    object_name: i32,
+    flags: u32,
+}
+
+/// Assemble a minimal UE1 package (version 68) around `bodies` (the raw
+/// serialized bytes of each export) and `imports` (serialized import rows).
+/// The name table, export table, and all header offsets are computed here.
+#[allow(clippy::too_many_arguments)]
+fn assemble(
+    names: &[&str],
+    import_count: i32,
+    imports: Vec<u8>,
+    bodies: &[Vec<u8>],
+    rows: &[ExportRow],
+) -> Vec<u8> {
+    let mut h = Vec::new();
+    u32(&mut h, PACKAGE_FILE_TAG);
+    u16(&mut h, 68); // version -> UE1
+    u16(&mut h, 0); // licensee
+    u32(&mut h, 0); // package flags
+    i32(&mut h, names.len() as i32); // name count
+    let name_offset_pos = h.len();
+    u32(&mut h, 0); // name offset (patched)
+    i32(&mut h, bodies.len() as i32); // export count
+    let export_offset_pos = h.len();
+    u32(&mut h, 0); // export offset (patched)
+    i32(&mut h, import_count); // import count
+    let import_offset_pos = h.len();
+    u32(&mut h, 0); // import offset (patched)
+    u32(&mut h, 0); // guid
+    u32(&mut h, 0);
+    u32(&mut h, 0);
+    u32(&mut h, 0);
+    i32(&mut h, 0); // generation count
+
+    let mut name_table = Vec::new();
+    for name in names {
+        fstring(&mut name_table, name);
+        u32(&mut name_table, 0);
+    }
+
+    let import_offset = h.len() as u32;
+    let name_offset = (import_offset as usize + imports.len()) as u32;
+    let mut body_offset = (name_offset as usize + name_table.len()) as i32;
+
+    let mut export_table = Vec::new();
+    for (row, body) in rows.iter().zip(bodies) {
+        ci(&mut export_table, row.class);
+        ci(&mut export_table, row.super_idx);
+        i32(&mut export_table, row.outer);
+        ci(&mut export_table, row.object_name);
+        u32(&mut export_table, row.flags);
+        ci(&mut export_table, body.len() as i32);
+        ci(&mut export_table, body_offset);
+        body_offset += body.len() as i32;
+    }
+    let export_offset = body_offset as u32;
+
+    let mut out = h;
+    out[name_offset_pos..name_offset_pos + 4].copy_from_slice(&name_offset.to_le_bytes());
+    out[export_offset_pos..export_offset_pos + 4].copy_from_slice(&export_offset.to_le_bytes());
+    out[import_offset_pos..import_offset_pos + 4].copy_from_slice(&import_offset.to_le_bytes());
+    out.extend_from_slice(&imports);
+    out.extend_from_slice(&name_table);
+    for body in bodies {
+        out.extend_from_slice(body);
+    }
+    out.extend_from_slice(&export_table);
+    out
+}
+
+/// Serialized import rows for both fixtures: one "Texture"/"Palette" class
+/// import each (class_package "Engine", class_name "Class").
+fn class_imports(object_names: &[i32]) -> Vec<u8> {
+    let mut imports = Vec::new();
+    for object_name in object_names {
+        ci(&mut imports, 1); // class_package -> "Engine"
+        ci(&mut imports, 2); // class_name -> "Class"
+        i32(&mut imports, 0); // outer
+        ci(&mut imports, *object_name); // "Texture" / "Palette"
+    }
+    imports
 }
 
 /// UTexture export: `Format` = P8, `Palette` = object ref to export 1, then
@@ -87,6 +178,28 @@ fn palette_data() -> Vec<u8> {
     b
 }
 
+/// UTexture export: `Format` = DXT1 (no palette), then one 4x4 mip holding a
+/// single opaque-red DXT1 block.
+fn dxt_texture_data() -> Vec<u8> {
+    let mut b = Vec::new();
+    fname(&mut b, 5); // "Format"
+    u8(&mut b, 0x01); // Byte, DataSize 1
+    u8(&mut b, TEXF_DXT1);
+    fname(&mut b, 0); // "None" terminator
+
+    ci(&mut b, 1); // 1 mip
+    i32(&mut b, 0); // skip position (version 68 > 61)
+    ci(&mut b, 8); // one DXT1 block
+    u16(&mut b, 0xF800); // color0 = red (5-6-5)
+    u16(&mut b, 0x07E0); // color1 = green
+    b.extend_from_slice(&[0u8; 4]); // all pixels use index 0
+    i32(&mut b, 4); // USize
+    i32(&mut b, 4); // VSize
+    u8(&mut b, 2); // UBits
+    u8(&mut b, 2); // VBits
+    b
+}
+
 fn build_package() -> Vec<u8> {
     let names = [
         "None",
@@ -102,72 +215,45 @@ fn build_package() -> Vec<u8> {
     let tex = texture_data();
     let pal = palette_data();
 
-    let mut h = Vec::new();
-    u32(&mut h, PACKAGE_FILE_TAG);
-    u16(&mut h, 68); // version -> UE1
-    u16(&mut h, 0); // licensee
-    u32(&mut h, 0); // package flags (UE1/UE2 have no folder-name field)
-    i32(&mut h, names.len() as i32); // name count
-    let name_offset_pos = h.len();
-    u32(&mut h, 0); // name offset (patched)
-    i32(&mut h, 2); // export count
-    let export_offset_pos = h.len();
-    u32(&mut h, 0); // export offset (patched)
-    i32(&mut h, 2); // import count
-    let import_offset_pos = h.len();
-    u32(&mut h, 0); // import offset (patched)
-    u32(&mut h, 0); // guid
-    u32(&mut h, 0);
-    u32(&mut h, 0);
-    u32(&mut h, 0);
-    i32(&mut h, 0); // generation count
+    assemble(
+        &names,
+        2,
+        class_imports(&[3, 4]), // "Texture", "Palette"
+        &[tex, pal],
+        &[
+            ExportRow {
+                class: -1, // import 0 ("Texture")
+                super_idx: 0,
+                outer: 0,
+                object_name: 5, // "MyTex"
+                flags: 0,
+            },
+            ExportRow {
+                class: -2, // import 1 ("Palette")
+                super_idx: 0,
+                outer: 0,
+                object_name: 6, // "MyPal"
+                flags: 0,
+            },
+        ],
+    )
+}
 
-    let mut imports = Vec::new();
-    for object_name in [3i32, 4i32] {
-        ci(&mut imports, 1); // class_package -> "Engine"
-        ci(&mut imports, 2); // class_name -> "Class"
-        i32(&mut imports, 0); // outer (plain int32 PackageIndex)
-        ci(&mut imports, object_name); // "Texture" / "Palette"
-    }
-
-    let mut name_table = Vec::new();
-    for name in names {
-        fstring(&mut name_table, name);
-        u32(&mut name_table, 0);
-    }
-
-    let import_offset = h.len() as u32;
-    let name_offset = (import_offset as usize + imports.len()) as u32;
-    let tex_offset = (name_offset as usize + name_table.len()) as i32;
-    let pal_offset = tex_offset + tex.len() as i32;
-    let export_offset = (pal_offset as usize + pal.len()) as u32;
-
-    let mut exports = Vec::new();
-    ci(&mut exports, -1); // class -> import 0 ("Texture")
-    ci(&mut exports, 0); // super
-    i32(&mut exports, 0); // outer (plain int32 PackageIndex)
-    ci(&mut exports, 5); // object_name -> "MyTex"
-    u32(&mut exports, 0); // flags
-    ci(&mut exports, tex.len() as i32);
-    ci(&mut exports, tex_offset);
-    ci(&mut exports, -2); // class -> import 1 ("Palette")
-    ci(&mut exports, 0);
-    i32(&mut exports, 0); // outer (plain int32 PackageIndex)
-    ci(&mut exports, 6); // object_name -> "MyPal"
-    u32(&mut exports, 0);
-    ci(&mut exports, pal.len() as i32);
-    ci(&mut exports, pal_offset);
-
-    let mut out = h;
-    out[name_offset_pos..name_offset_pos + 4].copy_from_slice(&name_offset.to_le_bytes());
-    out[export_offset_pos..export_offset_pos + 4].copy_from_slice(&export_offset.to_le_bytes());
-    out[import_offset_pos..import_offset_pos + 4].copy_from_slice(&import_offset.to_le_bytes());
-    out.extend_from_slice(&imports);
-    out.extend_from_slice(&name_table);
-    out.extend_from_slice(&tex);
-    out.extend_from_slice(&pal);
-    out.extend_from_slice(&exports);
-    out
+fn build_dxt_package() -> Vec<u8> {
+    let names = ["None", "Engine", "Class", "Texture", "MyDxt", "Format"];
+    assemble(
+        &names,
+        1,
+        class_imports(&[3]), // "Texture"
+        &[dxt_texture_data()],
+        &[ExportRow {
+            class: -1, // import 0 ("Texture")
+            super_idx: 0,
+            outer: 0,
+            object_name: 4, // "MyDxt"
+            flags: 0,
+        }],
+    )
 }
 
 #[test]
@@ -208,4 +294,50 @@ fn exports_ue1_p8_texture_to_png() {
     let (width, height, pixels) = png::decode_png_rgba(&bytes).expect("decode PNG");
     assert_eq!((width, height), (2, 2));
     assert_eq!(pixels, texture.base().unwrap().pixels);
+}
+
+#[test]
+fn reads_ue1_dxt1_texture_into_ir() {
+    let data = build_dxt_package();
+    let pkg = Package::parse(&data).expect("parse package");
+
+    // The export reports DXT1 and needs no palette.
+    assert_eq!(
+        ue1::texture_format(&pkg, &pkg.exports[0], &data).expect("format"),
+        TEXF_DXT1
+    );
+
+    let textures = ue1::read_all_textures(&pkg, &data).expect("read textures");
+    assert_eq!(textures.len(), 1);
+    let texture = &textures[0];
+    assert_eq!(texture.name, "MyDxt");
+    assert_eq!(texture.mips.len(), 1);
+
+    let mip = texture.base().unwrap();
+    assert_eq!(mip.width, 4);
+    assert_eq!(mip.height, 4);
+    // One opaque-red DXT1 block: every pixel is color0 expanded.
+    assert!(mip.pixels.chunks_exact(4).all(|px| px == [255, 0, 0, 255]));
+}
+
+#[test]
+fn exports_ue1_dxt1_texture_to_png() {
+    let data = build_dxt_package();
+    let pkg = Package::parse(&data).expect("parse package");
+    let texture = ue1::read_texture(&pkg, &data).expect("read texture");
+
+    let bytes = png::encode_texture_png(&texture).expect("encode PNG");
+    let (width, height, pixels) = png::decode_png_rgba(&bytes).expect("decode PNG");
+    assert_eq!((width, height), (4, 4));
+    assert_eq!(pixels, texture.base().unwrap().pixels);
+}
+
+#[test]
+fn read_all_textures_finds_only_texture_exports() {
+    let data = build_package();
+    let pkg = Package::parse(&data).expect("parse package");
+    // Only "MyTex" is a Texture export; the UPalette is skipped.
+    let textures = ue1::read_all_textures(&pkg, &data).expect("read textures");
+    assert_eq!(textures.len(), 1);
+    assert_eq!(textures[0].name, "MyTex");
 }

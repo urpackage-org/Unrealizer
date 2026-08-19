@@ -8,7 +8,9 @@
 //! pre-68 heritage tail) and version 68 (compact-index FStrings, GUID +
 //! generations).
 
+use unrealizer_core::assets::common::export_class_name;
 use unrealizer_core::assets::ue1;
+use unrealizer_core::codecs::texture::TEXF_P8;
 use unrealizer_core::export::png;
 use unrealizer_core::package::{EngineGeneration, Package};
 
@@ -160,4 +162,80 @@ fn exports_real_ue1_texture_to_png_and_round_trips() {
     let (width, height, pixels) = png::decode_png_rgba(&png_bytes).expect("decode PNG");
     assert_eq!((width, height), (256, 256));
     assert_eq!(pixels, texture.base().unwrap().pixels);
+}
+
+#[test]
+fn reads_all_real_ue1_textures() {
+    // Every texture export in both real UE1 packages decodes end-to-end: the
+    // 7 skins in Male1Skins.utx and the 112 textures embedded in the UPak.u
+    // code package (which include non-square 128x256 chains that clamp at
+    // 1x1, and a degenerate single-mip 1x1 texture). These particular UT99
+    // assets are all paletted P8.
+    let cases = [("Male1Skins.utx", 7), ("UPak.u", 112)];
+    let mut total = 0;
+    for (file, expected) in cases {
+        let bytes = asset(file);
+        let pkg = Package::parse(&bytes).unwrap_or_else(|e| panic!("{file}: parse: {e}"));
+        let textures = ue1::read_all_textures(&pkg, &bytes)
+            .unwrap_or_else(|e| panic!("{file}: read textures: {e}"));
+
+        let texture_exports: Vec<_> = pkg
+            .exports
+            .iter()
+            .filter(|e| export_class_name(&pkg, e).eq_ignore_ascii_case("Texture"))
+            .collect();
+        assert_eq!(texture_exports.len(), textures.len(), "{file}");
+        assert_eq!(textures.len(), expected, "{file}");
+
+        for (export, texture) in texture_exports.iter().zip(&textures) {
+            total += 1;
+            assert_eq!(
+                ue1::texture_format(&pkg, export, &bytes).unwrap(),
+                TEXF_P8,
+                "{}: format",
+                texture.name
+            );
+
+            // Full mip chain: each level is half of the previous in each
+            // dimension, or stays put once a dimension has clamped at 1. Every
+            // mip's payload is tightly-packed RGBA8.
+            let mut prev: Option<(u32, u32)> = None;
+            for mip in &texture.mips {
+                if let Some((w, h)) = prev {
+                    assert!(
+                        mip.width * 2 == w || mip.width == w,
+                        "{}: mip width {} not half of {w}",
+                        texture.name,
+                        mip.width
+                    );
+                    assert!(
+                        mip.height * 2 == h || mip.height == h,
+                        "{}: mip height {} not half of {h}",
+                        texture.name,
+                        mip.height
+                    );
+                    assert!(mip.width <= w && mip.height <= h, "{}: mip grows", texture.name);
+                }
+                prev = Some((mip.width, mip.height));
+                assert_eq!(
+                    mip.pixels.len() as u64,
+                    mip.width as u64 * mip.height as u64 * 4,
+                    "{}: mip payload",
+                    texture.name
+                );
+                assert!(
+                    mip.pixels.iter().any(|&p| p != 0),
+                    "{}: all-zero mip",
+                    texture.name
+                );
+            }
+
+            // The base mip round-trips through PNG losslessly.
+            let png_bytes = png::encode_texture_png(texture).expect("encode PNG");
+            let (width, height, pixels) = png::decode_png_rgba(&png_bytes).expect("decode PNG");
+            assert_eq!((width, height), (texture.width, texture.height), "{}", texture.name);
+            assert_eq!(pixels, texture.base().unwrap().pixels, "{}", texture.name);
+        }
+    }
+    assert_eq!(total, 7 + 112);
 }

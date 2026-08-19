@@ -33,6 +33,30 @@ No real `.u`/`.upk`/`.uasset` samples are checked into `test-assets/` yet
 Texture deserialization, codecs, mipmap generation, export, and package
 writing.
 
+- UE1 `UTexture` reader: P8, RGB8/RGBA8, and DXT1/3/5 payloads -> RGBA8,
+  full mip chains, palette resolution, `read_all_textures` batch API
+- Codecs: `codecs/texture/` — P8, raw RGB(A), BC1/BC2/BC3 (DXT1/3/5)
+- Export: `unrealizer export-texture` -> PNG (base mip)
+
+Validated against real assets: **all 119 texture exports** in the shipped
+UT99 files decode end-to-end (7 skins in `Male1Skins.utx`, 112 textures in
+`UPak.u`), covering square and non-square (128x256) mip chains that clamp
+at 1x1, a degenerate single-mip 1x1 texture, and PNG round-trips. DXT decode
+is covered by synthetic fixtures + codec unit tests until real DXT assets
+are uploaded (see `shared/test-packages.md`).
+
+Audit progress:
+
+| Criterion | Status |
+|-----------|--------|
+| Extract a UE1 P8 texture, export to PNG, visually verify | ✅ (t_blue, 256x256, 9 mips) |
+| Extract a UE3 DXT5 texture, export to PNG, compare to UEViewer | ⏳ needs UE3 assets |
+| Convert UE1 .utx texture to UE4 .uasset, load in UE4 editor | ⏳ |
+| Round-trip: UE4 texture -> IR -> UE4, binary-identical mips | ⏳ |
+
+Not started: UE2/UE3/UE4/UE5 texture deserializers, mipmap generation,
+TGA/EXR export, package writing.
+
 ## Stage 03 — Geometry: 🟡 Partial (out of sequence)
 
 - UE1–UE3 skeletal meshes → IR → glTF (tested)

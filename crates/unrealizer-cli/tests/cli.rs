@@ -887,3 +887,40 @@ fn export_texture_writes_png() {
     let png = std::fs::read(&output).unwrap();
     assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
 }
+
+#[test]
+fn export_texture_from_real_ue1_package() {
+    // Real UT99 texture package: 7 UPalette + 7 UTexture exports. The first
+    // Texture export is `t_blue`, a 256x256 P8 texture with a 9-level mip
+    // chain. This exercises the full read -> decode -> PNG path against
+    // engine-written bytes rather than a synthetic fixture.
+    let real = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-assets/ue1/Male1Skins.utx");
+    assert!(
+        real.exists(),
+        "missing real asset: {}",
+        real.display()
+    );
+    let output = temp_file("male1skins.png");
+
+    let out = Command::new(bin())
+        .arg("export-texture")
+        .arg(&real)
+        .arg("-o")
+        .arg(&output)
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Exported"));
+    assert!(stdout.contains("256x256"));
+    assert!(stdout.contains("9 mip level(s)"));
+
+    let png = std::fs::read(&output).unwrap();
+    assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+}

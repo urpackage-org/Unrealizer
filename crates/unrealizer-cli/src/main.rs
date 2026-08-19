@@ -37,13 +37,16 @@ enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
-    /// Export the first texture in a package to PNG
+    /// Export texture(s) from a package to PNG
     ExportTexture {
         /// Path to a .utx/.u package containing a texture
         package: PathBuf,
-        /// Output .png path
+        /// Output .png path (or output directory when --all is set)
         #[arg(short, long)]
         output: PathBuf,
+        /// Export every texture in the package, writing <name>.png per export
+        #[arg(long)]
+        all: bool,
     },
 }
 
@@ -56,6 +59,10 @@ fn main() -> anyhow::Result<()> {
         Command::List { package } => commands::list::run(&package),
         Command::Export { package, output } => commands::export::run(&package, &output),
         Command::ExportMesh3d { data, output } => commands::export_mesh3d::run(&data, &output),
-        Command::ExportTexture { package, output } => commands::export_texture::run(&package, &output),
+        Command::ExportTexture {
+            package,
+            output,
+            all,
+        } => commands::export_texture::run(&package, &output, all),
     }
 }

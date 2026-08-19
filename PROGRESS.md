@@ -33,17 +33,21 @@ No real `.u`/`.upk`/`.uasset` samples are checked into `test-assets/` yet
 Texture deserialization, codecs, mipmap generation, export, and package
 writing.
 
-- UE1 `UTexture` reader: P8, RGB8/RGBA8, and DXT1/3/5 payloads -> RGBA8,
-  full mip chains, palette resolution, `read_all_textures` batch API
-- Codecs: `codecs/texture/` — P8, raw RGB(A), BC1/BC2/BC3 (DXT1/3/5)
-- Export: `unrealizer export-texture` -> PNG (base mip)
+- Shared UE1/UE2 `UTexture` reader (`assets/texture.rs`): P8, raw RGB(A),
+  L8, and DXT1/3/5 payloads -> RGBA8, full mip chains, palette resolution,
+  `read_all_textures` batch API, UE1 `bHasComp` compressed-mip skip
+- Codecs: `codecs/texture/` — P8, raw RGB(A), L8, BC1/BC2/BC3 (DXT1/3/5),
+  with generation-aware format-code resolution (UE1: 6/7 = DXT3/DXT5 vs
+  UE2: 7/8; per UEViewer `GetTexturePixelFormat`)
+- Export: `unrealizer export-texture` -> PNG (base mip) for UE1 and UE2
 
 Validated against real assets: **all 119 texture exports** in the shipped
 UT99 files decode end-to-end (7 skins in `Male1Skins.utx`, 112 textures in
 `UPak.u`), covering square and non-square (128x256) mip chains that clamp
-at 1x1, a degenerate single-mip 1x1 texture, and PNG round-trips. DXT decode
-is covered by synthetic fixtures + codec unit tests until real DXT assets
-are uploaded (see `shared/test-packages.md`).
+at 1x1, a degenerate single-mip 1x1 texture, and PNG round-trips. UE2
+(DXT1/P8/L8) and the corrected UE1 RGB8/DXT5 code mappings are covered by
+synthetic fixtures + codec unit tests until real UE2 assets are uploaded
+(see `shared/test-packages.md`).
 
 Audit progress:
 

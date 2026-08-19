@@ -8,6 +8,8 @@
 //! pre-68 heritage tail) and version 68 (compact-index FStrings, GUID +
 //! generations).
 
+use unrealizer_core::assets::ue1;
+use unrealizer_core::export::png;
 use unrealizer_core::package::{EngineGeneration, Package};
 
 fn asset(name: &str) -> Vec<u8> {
@@ -113,4 +115,49 @@ fn real_ue1_package_exports_resolve_names() {
         assert!(!import.class_package.is_empty());
         assert!(!import.object_name.is_empty());
     }
+}
+
+#[test]
+fn reads_real_ue1_p8_texture_from_male1skins() {
+    // Male1Skins.utx ships 7 UPalette + 7 UTexture exports; the first Texture
+    // export is `t_blue`, a 256x256 P8 texture with a full mip chain.
+    let bytes = asset("Male1Skins.utx");
+    let pkg = Package::parse(&bytes).expect("parse Male1Skins.utx");
+    let texture = ue1::read_texture(&pkg, &bytes).expect("read texture");
+
+    assert_eq!(texture.name, "t_blue");
+    assert_eq!(texture.width, 256);
+    assert_eq!(texture.height, 256);
+    // 256 -> 1 across 9 levels (256,128,64,32,16,8,4,2,1).
+    assert_eq!(texture.mips.len(), 9);
+
+    let mip = texture.base().unwrap();
+    assert_eq!(mip.width, 256);
+    assert_eq!(mip.height, 256);
+    assert_eq!(mip.pixels.len(), 256 * 256 * 4);
+
+    // The palette is real skin data, so the decoded base mip must contain
+    // non-transparent, non-uniform pixels (guards against a decode that
+    // silently reads garbage indices or an all-zero palette).
+    assert!(mip.pixels.iter().any(|&p| p != 0), "all-zero pixels");
+    assert!(mip.pixels.chunks_exact(4).any(|px| px[3] != 0), "fully transparent");
+    let first = &mip.pixels[..4];
+    assert!(mip.pixels.chunks_exact(4).any(|px| px != first), "uniform image");
+}
+
+#[test]
+fn exports_real_ue1_texture_to_png_and_round_trips() {
+    let bytes = asset("Male1Skins.utx");
+    let pkg = Package::parse(&bytes).expect("parse Male1Skins.utx");
+    let texture = ue1::read_texture(&pkg, &bytes).expect("read texture");
+
+    let png_bytes = png::encode_texture_png(&texture).expect("encode PNG");
+    assert_eq!(
+        &png_bytes[..8],
+        &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+    );
+
+    let (width, height, pixels) = png::decode_png_rgba(&png_bytes).expect("decode PNG");
+    assert_eq!((width, height), (256, 256));
+    assert_eq!(pixels, texture.base().unwrap().pixels);
 }

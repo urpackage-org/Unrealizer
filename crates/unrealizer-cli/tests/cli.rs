@@ -738,60 +738,61 @@ fn info_and_list_ue5() {
 // unrealizer-core/tests/ue1_texture.rs).
 // ---------------------------------------------------------------------------
 
-fn texture_data() -> Vec<u8> {
-    let mut b = Vec::new();
-    fname(&mut b, 7); // "Format"
-    u8(&mut b, 0x01); // Byte, DataSize 1
-    u8(&mut b, 0); // TEXF_P8
-    fname(&mut b, 8); // "Palette"
-    u8(&mut b, 0x05); // Object, DataSize 1
-    ci(&mut b, 2); // object ref -> export 1
-    fname(&mut b, 0); // "None"
-    ci(&mut b, 1); // 1 mip
-    i32(&mut b, 0); // skip position
-    ci(&mut b, 4); // data length
-    b.extend_from_slice(&[0, 1, 2, 3]);
-    i32(&mut b, 2); // USize
-    i32(&mut b, 2); // VSize
-    u8(&mut b, 1); // UBits
-    u8(&mut b, 1); // VBits
-    b
-}
-
-fn palette_data() -> Vec<u8> {
-    let mut b = Vec::new();
-    fname(&mut b, 0); // empty property list
-    ci(&mut b, 256);
-    for i in 0..256 {
-        let (r, g, bl, a) = match i {
-            0 => (255, 0, 0, 255),
-            1 => (0, 255, 0, 255),
-            2 => (0, 0, 255, 255),
-            3 => (255, 255, 255, 255),
-            _ => (0, 0, 0, 255),
-        };
-        u8(&mut b, r);
-        u8(&mut b, g);
-        u8(&mut b, bl);
-        u8(&mut b, a);
-    }
-    b
-}
-
-fn build_texture_package() -> Vec<u8> {
-    let names = [
-        "None",
-        "Engine",
-        "Class",
-        "Texture",
-        "Palette",
-        "MyTex",
-        "MyPal",
-        "Format",
-        "Palette",
+/// Build a package with `count` P8 textures (each a 2x2 mip sampling palette
+/// entries 0-3) plus `count` referenced `UPalette` exports, named
+/// `Tex0..Tex{n-1}` / `Pal0..Pal{n-1}`.
+fn build_texture_package(count: usize) -> Vec<u8> {
+    let mut names = vec![
+        "None".to_string(),
+        "Engine".to_string(),
+        "Class".to_string(),
+        "Texture".to_string(),
+        "Palette".to_string(),
+        "Format".to_string(),
     ];
-    let tex = texture_data();
-    let pal = palette_data();
+    for i in 0..count {
+        names.push(format!("Tex{i}"));
+        names.push(format!("Pal{i}"));
+    }
+
+    let mut bodies = Vec::new();
+    for i in 0..count {
+        let mut tex = Vec::new();
+        fname(&mut tex, 5); // "Format"
+        u8(&mut tex, 0x01); // Byte, DataSize 1
+        u8(&mut tex, 0); // TEXF_P8
+        fname(&mut tex, 4); // "Palette"
+        u8(&mut tex, 0x05); // Object, DataSize 1
+        ci(&mut tex, (2 * i + 2) as i32); // raw index of the Pal{i} export
+        fname(&mut tex, 0); // "None"
+        ci(&mut tex, 1); // 1 mip
+        i32(&mut tex, 0); // TLazyArray skip position
+        ci(&mut tex, 4); // data length
+        tex.extend_from_slice(&[0, 1, 2, 3]);
+        i32(&mut tex, 2); // USize
+        i32(&mut tex, 2); // VSize
+        u8(&mut tex, 1); // UBits
+        u8(&mut tex, 1); // VBits
+        bodies.push(tex);
+
+        let mut pal = Vec::new();
+        fname(&mut pal, 0); // empty property list
+        ci(&mut pal, 256);
+        for c in 0..256 {
+            let (r, g, bl, a) = match c {
+                0 => (255, 0, 0, 255),
+                1 => (0, 255, 0, 255),
+                2 => (0, 0, 255, 255),
+                3 => (255, 255, 255, 255),
+                _ => (0, 0, 0, 255),
+            };
+            u8(&mut pal, r);
+            u8(&mut pal, g);
+            u8(&mut pal, bl);
+            u8(&mut pal, a);
+        }
+        bodies.push(pal);
+    }
 
     let mut h = Vec::new();
     u32(&mut h, 0x9E2A83C1);
@@ -801,7 +802,7 @@ fn build_texture_package() -> Vec<u8> {
     i32(&mut h, names.len() as i32);
     let name_offset_pos = h.len();
     u32(&mut h, 0);
-    i32(&mut h, 2);
+    i32(&mut h, bodies.len() as i32);
     let export_offset_pos = h.len();
     u32(&mut h, 0);
     i32(&mut h, 2);
@@ -822,32 +823,37 @@ fn build_texture_package() -> Vec<u8> {
     }
 
     let mut name_table = Vec::new();
-    for name in names {
+    for name in &names {
         fstring(&mut name_table, name);
         u32(&mut name_table, 0);
     }
 
     let import_offset = h.len() as u32;
     let name_offset = (import_offset as usize + imports.len()) as u32;
-    let tex_offset = (name_offset as usize + name_table.len()) as i32;
-    let pal_offset = tex_offset + tex.len() as i32;
-    let export_offset = (pal_offset as usize + pal.len()) as u32;
+    let mut body_offset = (name_offset as usize + name_table.len()) as i32;
 
     let mut exports = Vec::new();
-    ci(&mut exports, -1);
-    ci(&mut exports, 0);
-    i32(&mut exports, 0); // outer (plain int32 PackageIndex)
-    ci(&mut exports, 5);
-    u32(&mut exports, 0);
-    ci(&mut exports, tex.len() as i32);
-    ci(&mut exports, tex_offset);
-    ci(&mut exports, -2);
-    ci(&mut exports, 0);
-    i32(&mut exports, 0); // outer (plain int32 PackageIndex)
-    ci(&mut exports, 6);
-    u32(&mut exports, 0);
-    ci(&mut exports, pal.len() as i32);
-    ci(&mut exports, pal_offset);
+    for i in 0..count {
+        // Texture export: class import 0 ("Texture"), name "Tex{i}".
+        ci(&mut exports, -1);
+        ci(&mut exports, 0);
+        i32(&mut exports, 0); // outer (plain int32 PackageIndex)
+        ci(&mut exports, (6 + 2 * i) as i32);
+        u32(&mut exports, 0);
+        ci(&mut exports, bodies[2 * i].len() as i32);
+        ci(&mut exports, body_offset);
+        body_offset += bodies[2 * i].len() as i32;
+        // Palette export: class import 1 ("Palette"), name "Pal{i}".
+        ci(&mut exports, -2);
+        ci(&mut exports, 0);
+        i32(&mut exports, 0); // outer (plain int32 PackageIndex)
+        ci(&mut exports, (7 + 2 * i) as i32);
+        u32(&mut exports, 0);
+        ci(&mut exports, bodies[2 * i + 1].len() as i32);
+        ci(&mut exports, body_offset);
+        body_offset += bodies[2 * i + 1].len() as i32;
+    }
+    let export_offset = body_offset as u32;
 
     let mut out = h;
     out[name_offset_pos..name_offset_pos + 4].copy_from_slice(&name_offset.to_le_bytes());
@@ -855,8 +861,9 @@ fn build_texture_package() -> Vec<u8> {
     out[import_offset_pos..import_offset_pos + 4].copy_from_slice(&import_offset.to_le_bytes());
     out.extend_from_slice(&imports);
     out.extend_from_slice(&name_table);
-    out.extend_from_slice(&tex);
-    out.extend_from_slice(&pal);
+    for body in &bodies {
+        out.extend_from_slice(body);
+    }
     out.extend_from_slice(&exports);
     out
 }
@@ -864,7 +871,7 @@ fn build_texture_package() -> Vec<u8> {
 #[test]
 fn export_texture_writes_png() {
     let path = temp_file("texture.utx");
-    std::fs::write(&path, build_texture_package()).unwrap();
+    std::fs::write(&path, build_texture_package(1)).unwrap();
     let output = temp_file("texture.png");
 
     let out = Command::new(bin())
@@ -886,6 +893,64 @@ fn export_texture_writes_png() {
 
     let png = std::fs::read(&output).unwrap();
     assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+}
+
+#[test]
+fn export_texture_all_writes_every_texture() {
+    // Batch mode: 3 textures (plus their palettes) become Tex0.png..Tex2.png
+    // in the output directory; palette exports are skipped.
+    let path = temp_file("multi-texture.utx");
+    std::fs::write(&path, build_texture_package(3)).unwrap();
+    let dir = temp_file("textures-out");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let out = Command::new(bin())
+        .arg("export-texture")
+        .arg("--all")
+        .arg(&path)
+        .arg("-o")
+        .arg(&dir)
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Exported 3 texture(s)"));
+
+    for name in ["Tex0", "Tex1", "Tex2"] {
+        let png = std::fs::read(dir.join(format!("{name}.png")))
+            .unwrap_or_else(|e| panic!("missing {name}.png: {e}"));
+        assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+}
+
+#[test]
+fn export_texture_all_rejects_unsupported_generation() {
+    // UE4/UE5 texture export is not implemented; batch mode must fail cleanly
+    // rather than writing an empty directory.
+    let path = temp_file("ue4.uasset");
+    std::fs::write(&path, minimal_ue4_5_package(-7, 522, "Texture", "MyTex")).unwrap();
+    let dir = temp_file("ue4-textures-out");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let out = Command::new(bin())
+        .arg("export-texture")
+        .arg("--all")
+        .arg(&path)
+        .arg("-o")
+        .arg(&dir)
+        .output()
+        .unwrap();
+
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("not implemented"));
+    assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().count() == 0);
 }
 
 #[test]

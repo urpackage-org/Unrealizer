@@ -7,10 +7,13 @@
 
 mod anim;
 mod mesh;
-mod texture;
 mod vertex_mesh;
 
-pub use texture::{read_all_textures, read_texture, read_texture_export, texture_format};
+// UE1/UE2 share the `UTexture` reader (the format-code mapping and the
+// compressed-mip tail are handled inside `assets::texture` per generation).
+pub use crate::assets::texture::{
+    read_all_textures, read_texture, read_texture_export, texture_format,
+};
 pub use vertex_mesh::read_vertex_mesh;
 
 pub(super) use crate::assets::common::{

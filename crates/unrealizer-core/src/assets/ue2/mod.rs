@@ -9,6 +9,11 @@
 mod anim;
 mod mesh;
 
+// UE1/UE2 share the `UTexture` reader (see `assets::texture`).
+pub use crate::assets::texture::{
+    read_all_textures, read_texture, read_texture_export, texture_format,
+};
+
 pub(super) use crate::assets::common::{
     ensure_count, read_fbox, read_fname_text, read_fsphere, read_lazy_count, read_object_ref,
     skip_fixed, skip_property_list,

@@ -4,19 +4,23 @@
 //! A UE1 texture export is a script-property tag list followed by the native
 //! mip array. `Format` and `Palette` live in the tag list (the palette is an
 //! object reference to a sibling `UPalette` export); the pixel data is the
-//! native `TArray<FMipmap>` that follows. Only `TEXF_P8` is decoded for now,
-//! which is the common UT99 case and the first Stage 02 audit target.
+//! native `TArray<FMipmap>` that follows. P8, raw RGB(A), and DXT1/3/5 are
+//! decoded to RGBA8.
 
 use crate::assets::common::{
-    ensure_count, export_reader, read_fname_text, read_lazy_count, skip_property_list, PkgReader,
+    ensure_count, export_class_name, export_reader, read_fname_text, read_lazy_count,
+    skip_property_list, PkgReader,
 };
-use crate::codecs::texture::decode_p8;
+use crate::codecs::texture::{
+    decode_texture_data, TEXF_DXT1, TEXF_DXT3, TEXF_DXT5, TEXF_P8, TEXF_RGB8, TEXF_RGBA8,
+};
 use crate::error::{ParseError, Result};
 use crate::ir::{IrTexture, IrTextureMip};
 use crate::package::primitives::read_fstring_compact;
 use crate::package::{ExportEntry, ObjectRef, Package};
 
-const TEXF_P8: u8 = 0;
+/// Formats that carry their color data inline (no palette export).
+const NON_PALETTED_FORMATS: [u8; 5] = [TEXF_RGB8, TEXF_RGBA8, TEXF_DXT1, TEXF_DXT3, TEXF_DXT5];
 
 // UE1/UE2 `EPropType` ids (`info & 0xF`), mirrored from `common::skip_property_list`.
 const PROP_BYTE: u8 = 1;
@@ -54,33 +58,52 @@ fn find_export<'a>(pkg: &'a Package, class: &str) -> Result<&'a ExportEntry> {
 }
 
 /// Read a complete UE1 texture closure from a package: the `UTexture` export
-/// plus its referenced `UPalette`. `data` is the raw package byte stream the
-/// export offsets index into.
+/// plus its referenced `UPalette` when the format is paletted. `data` is the
+/// raw package byte stream the export offsets index into.
 pub fn read_texture(pkg: &Package, data: &[u8]) -> Result<IrTexture> {
     let export = find_export(pkg, "Texture")?;
     read_texture_export(pkg, export, data)
 }
 
-fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Result<IrTexture> {
+/// Read every `UTexture` export in the package, in export order. Each result
+/// is a standalone `IrTexture` (palettes are resolved per texture).
+pub fn read_all_textures(pkg: &Package, data: &[u8]) -> Result<Vec<IrTexture>> {
+    pkg.exports
+        .iter()
+        .filter(|e| export_class_name(pkg, e).eq_ignore_ascii_case("Texture"))
+        .map(|e| read_texture_export(pkg, e, data))
+        .collect()
+}
+
+/// The `Format` property of a texture export, defaulting to `TEXF_P8` when
+/// the tag is absent (the engine's default for UE1 textures).
+pub fn texture_format(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Result<u8> {
+    let mut r = export_reader(pkg, export, data)?;
+    Ok(read_texture_props(&mut r, pkg)?.format.unwrap_or(TEXF_P8))
+}
+
+/// Read one `UTexture` export and its closure into an `IrTexture`.
+pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Result<IrTexture> {
     let mut r = export_reader(pkg, export, data)?;
 
     let props = read_texture_props(&mut r, pkg)?;
     let format = props.format.unwrap_or(TEXF_P8);
-    if format != TEXF_P8 {
-        return Err(ParseError::Unsupported(format!(
-            "UE1 texture format {format} (only TEXF_P8 is implemented)"
-        )));
-    }
 
     let palette = match props.palette {
-        Some(ObjectRef::Export(index)) => read_palette_export(pkg, data, index)?,
-        Some(ObjectRef::Import(_)) | Some(ObjectRef::Null) | None => {
-            return Err(ParseError::InvalidData {
-                offset: 0,
-                message: "P8 texture has no palette export reference".into(),
-            })
-        }
+        Some(ObjectRef::Export(index)) => Some(read_palette_export(pkg, data, index)?),
+        Some(ObjectRef::Import(_)) | Some(ObjectRef::Null) | None => None,
     };
+    if format == TEXF_P8 && palette.is_none() {
+        return Err(ParseError::InvalidData {
+            offset: 0,
+            message: "P8 texture has no palette export reference".into(),
+        });
+    }
+    if !NON_PALETTED_FORMATS.contains(&format) && format != TEXF_P8 {
+        return Err(ParseError::Unsupported(format!(
+            "UE1 texture format {format} is not implemented"
+        )));
+    }
 
     // Native `TArray<FMipmap>`, each: TLazyArray<byte> data, then
     // USize/VSize (i32) and UBits/VBits (byte).
@@ -103,7 +126,13 @@ fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Resu
             message: format!("negative mip height {height}"),
         })?;
 
-        let pixels = decode_p8(&indices, &palette, width as usize, height as usize)?;
+        let pixels = decode_texture_data(
+            format,
+            &indices,
+            width as usize,
+            height as usize,
+            palette.as_deref(),
+        )?;
         texture.push_mip(IrTextureMip {
             width,
             height,
@@ -177,7 +206,7 @@ fn read_data_size(r: &mut PkgReader<'_>, info: u8) -> Result<i32> {
 fn skip_array_index(r: &mut PkgReader<'_>) -> Result<()> {
     let b = r.read_u8()?;
     if b >= 128 {
-        let b2 = r.read_u8()?;
+        let _b2 = r.read_u8()?;
         if b & 0x40 != 0 {
             r.read_u8()?;
             r.read_u8()?;

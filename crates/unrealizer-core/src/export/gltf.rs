@@ -1,0 +1,575 @@
+//! glTF 2.0 export for characters.
+//!
+//! Produces a `.gltf` JSON document plus a single `.bin` buffer. Coordinate
+//! conversion follows UEViewer's `ExportGLTF.cpp`: positions become
+//! `(x, z, y) * 0.01` (Unreal cm → glTF m, Z-up → Y-up), rotations swap `Y/Z`,
+//! and the root bone's quaternion is conjugated.
+
+use std::collections::HashMap;
+
+use serde::Serialize;
+
+use crate::error::Result;
+use crate::ir::{IrCharacter, IrSkeletalMesh, IrSkeleton};
+use crate::ir::math::{compose, mat4_inverse, mat4_mul, IDENTITY};
+
+const FLOAT: u32 = 5126;
+const UNSIGNED_SHORT: u32 = 5123;
+const UNSIGNED_INT: u32 = 5125;
+const ARRAY_BUFFER: u32 = 34962;
+const ELEMENT_ARRAY_BUFFER: u32 = 34963;
+
+/// A finished glTF document: JSON text + binary payload.
+#[derive(Debug, Clone)]
+pub struct GltfDocument {
+    pub json: String,
+    pub bin: Vec<u8>,
+    /// Number of vertices/indices/bones, for tests and reporting.
+    pub stats: GltfStats,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GltfStats {
+    pub vertex_count: usize,
+    pub index_count: usize,
+    pub bone_count: usize,
+    pub animation_count: usize,
+}
+
+/// Export a character as glTF 2.0. `bin_uri` is the `.bin` file name written
+/// into the JSON (the caller writes `GltfDocument::bin` there).
+pub fn export_character(character: &IrCharacter, bin_uri: &str) -> Result<GltfDocument> {
+    let mut doc = Document::new(bin_uri);
+
+    // Nodes: 0 = mesh node, 1..=N = bone nodes.
+    let bone_count = character.skeleton.bone_count();
+    let joints: Vec<u32> = (1..=bone_count as u32).collect();
+
+    // Mesh data.
+    let mesh_index = doc.add_mesh(&character.mesh);
+
+    // Skeleton nodes + inverse bind matrices (computed from the node transforms).
+    let children = character.skeleton.child_indices();
+    let roots = character.skeleton.root_indices();
+    let mut node_translations = Vec::with_capacity(bone_count);
+    let mut node_rotations = Vec::with_capacity(bone_count);
+    let mut inverse_bind = Vec::with_capacity(bone_count * 16);
+
+    let mut global = vec![IDENTITY; bone_count];
+    for (i, bone) in character.skeleton.bones.iter().enumerate() {
+        let translation = transform_position(bone.bind_translation);
+        let rotation = transform_rotation(bone.bind_rotation, i == 0);
+        node_translations.push(translation);
+        node_rotations.push(rotation);
+
+        let local_gltf = compose(translation, rotation, [1.0, 1.0, 1.0]);
+        let parent = if bone.parent >= 0 && (bone.parent as usize) < i {
+            global[bone.parent as usize]
+        } else {
+            IDENTITY
+        };
+        global[i] = mat4_mul(parent, local_gltf);
+        inverse_bind.extend_from_slice(&mat4_inverse(global[i]));
+    }
+
+    // Node graph.
+    let mut nodes = Vec::with_capacity(bone_count + 1);
+    let mut mesh_children: Vec<u32> = roots.iter().map(|&r| r as u32 + 1).collect();
+    if mesh_children.is_empty() {
+        mesh_children = vec![1];
+    }
+    nodes.push(GltfNode {
+        name: Some(character.mesh.name.clone()),
+        mesh: Some(mesh_index),
+        skin: Some(0),
+        children: Some(mesh_children),
+        ..Default::default()
+    });
+    for (i, bone) in character.skeleton.bones.iter().enumerate() {
+        let kids: Vec<u32> = children[i].iter().map(|&c| c as u32 + 1).collect();
+        nodes.push(GltfNode {
+            name: Some(bone.name.clone()),
+            children: if kids.is_empty() { None } else { Some(kids) },
+            translation: Some(node_translations[i]),
+            rotation: Some(node_rotations[i]),
+            ..Default::default()
+        });
+    }
+    doc.nodes = nodes;
+
+    // Skin.
+    let ibm_accessor = doc.add_f32_matrix_accessor(&inverse_bind, bone_count, "MAT4");
+    doc.skins.push(GltfSkin {
+        inverse_bind_matrices: Some(ibm_accessor),
+        skeleton: Some(1),
+        joints,
+    });
+
+    // Animations.
+    let mut animation_count = 0;
+    for seq in &character.animations {
+        if seq.tracks.is_empty() {
+            continue;
+        }
+        doc.add_animation(seq, &character.skeleton);
+        animation_count += 1;
+    }
+
+    Ok(doc.finish(GltfStats {
+        vertex_count: character.mesh.vertices.len(),
+        index_count: character.mesh.indices.len(),
+        bone_count,
+        animation_count,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Coordinate conversion (UEViewer ExportGLTF.cpp)
+// ---------------------------------------------------------------------------
+
+fn transform_position(p: [f32; 3]) -> [f32; 3] {
+    [p[0], p[2], p[1]].map(|v| v * 0.01)
+}
+
+fn transform_rotation(q: [f32; 4], conjugate_root: bool) -> [f32; 4] {
+    let mut r = [q[0], q[2], q[1], q[3]]; // swap Y/Z
+    if conjugate_root {
+        r[0] = -r[0];
+        r[1] = -r[1];
+        r[2] = -r[2];
+    }
+    r
+}
+
+// ---------------------------------------------------------------------------
+// JSON model
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct GltfRoot {
+    asset: GltfAsset,
+    scene: u32,
+    scenes: Vec<GltfScene>,
+    nodes: Vec<GltfNode>,
+    skins: Vec<GltfSkin>,
+    meshes: Vec<GltfMesh>,
+    buffers: Vec<GltfBuffer>,
+    #[serde(rename = "bufferViews")]
+    buffer_views: Vec<GltfBufferView>,
+    accessors: Vec<GltfAccessor>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    animations: Vec<GltfAnimation>,
+}
+
+#[derive(Serialize)]
+struct GltfAsset {
+    version: &'static str,
+    generator: &'static str,
+}
+
+#[derive(Serialize)]
+struct GltfScene {
+    nodes: Vec<u32>,
+}
+
+#[derive(Serialize, Default)]
+struct GltfNode {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mesh: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skin: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    children: Option<Vec<u32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    translation: Option<[f32; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rotation: Option<[f32; 4]>,
+}
+
+#[derive(Serialize)]
+struct GltfSkin {
+    #[serde(rename = "inverseBindMatrices", skip_serializing_if = "Option::is_none")]
+    inverse_bind_matrices: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skeleton: Option<u32>,
+    joints: Vec<u32>,
+}
+
+#[derive(Serialize)]
+struct GltfMesh {
+    name: String,
+    primitives: Vec<GltfPrimitive>,
+}
+
+#[derive(Serialize)]
+struct GltfPrimitive {
+    attributes: HashMap<String, u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    indices: Option<u32>,
+    mode: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    targets: Vec<HashMap<String, u32>>,
+}
+
+#[derive(Serialize)]
+struct GltfBuffer {
+    #[serde(rename = "byteLength")]
+    byte_length: u32,
+    uri: String,
+}
+
+#[derive(Serialize)]
+struct GltfBufferView {
+    buffer: u32,
+    #[serde(rename = "byteOffset")]
+    byte_offset: u32,
+    #[serde(rename = "byteLength")]
+    byte_length: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct GltfAccessor {
+    #[serde(rename = "bufferView", skip_serializing_if = "Option::is_none")]
+    buffer_view: Option<u32>,
+    #[serde(rename = "byteOffset", skip_serializing_if = "Option::is_none")]
+    byte_offset: Option<u32>,
+    #[serde(rename = "componentType")]
+    component_type: u32,
+    count: u32,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min: Option<Vec<f32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max: Option<Vec<f32>>,
+}
+
+#[derive(Serialize)]
+struct GltfAnimation {
+    name: String,
+    samplers: Vec<GltfAnimationSampler>,
+    channels: Vec<GltfAnimationChannel>,
+}
+
+#[derive(Serialize)]
+struct GltfAnimationSampler {
+    input: u32,
+    output: u32,
+    interpolation: &'static str,
+}
+
+#[derive(Serialize)]
+struct GltfAnimationChannel {
+    sampler: u32,
+    target: GltfAnimationTarget,
+}
+
+#[derive(Serialize)]
+struct GltfAnimationTarget {
+    node: u32,
+    path: &'static str,
+}
+
+// ---------------------------------------------------------------------------
+// Builder
+// ---------------------------------------------------------------------------
+
+struct Document {
+    bin: Vec<u8>,
+    buffer_views: Vec<GltfBufferView>,
+    accessors: Vec<GltfAccessor>,
+    meshes: Vec<GltfMesh>,
+    nodes: Vec<GltfNode>,
+    skins: Vec<GltfSkin>,
+    animations: Vec<GltfAnimation>,
+    bin_uri: String,
+}
+
+impl Document {
+    fn new(bin_uri: &str) -> Self {
+        Document {
+            bin: Vec::new(),
+            buffer_views: Vec::new(),
+            accessors: Vec::new(),
+            meshes: Vec::new(),
+            nodes: Vec::new(),
+            skins: Vec::new(),
+            animations: Vec::new(),
+            bin_uri: bin_uri.to_string(),
+        }
+    }
+
+    fn align4(&mut self) {
+        while self.bin.len() % 4 != 0 {
+            self.bin.push(0);
+        }
+    }
+
+    /// Append bytes and create a buffer view + accessor for them.
+    fn add_accessor(
+        &mut self,
+        bytes: &[u8],
+        component_type: u32,
+        count: usize,
+        kind: &'static str,
+        target: Option<u32>,
+    ) -> u32 {
+        self.align4();
+        let byte_offset = self.bin.len() as u32;
+        self.bin.extend_from_slice(bytes);
+        let view = self.buffer_views.len() as u32;
+        self.buffer_views.push(GltfBufferView {
+            buffer: 0,
+            byte_offset,
+            byte_length: bytes.len() as u32,
+            target,
+        });
+        let accessor = self.accessors.len() as u32;
+        self.accessors.push(GltfAccessor {
+            buffer_view: Some(view),
+            byte_offset: None,
+            component_type,
+            count: count as u32,
+            kind,
+            min: None,
+            max: None,
+        });
+        accessor
+    }
+
+    fn add_f32_vec_accessor(&mut self, data: &[f32], components: usize, kind: &'static str) -> u32 {
+        let mut bytes = Vec::with_capacity(data.len() * 4);
+        for v in data {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.add_accessor(&bytes, FLOAT, data.len() / components, kind, Some(ARRAY_BUFFER))
+    }
+
+    fn add_u16_vec_accessor(&mut self, data: &[u16], components: usize, kind: &'static str) -> u32 {
+        let mut bytes = Vec::with_capacity(data.len() * 2);
+        for v in data {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.add_accessor(&bytes, UNSIGNED_SHORT, data.len() / components, kind, Some(ARRAY_BUFFER))
+    }
+
+    fn add_u32_scalar_accessor(&mut self, data: &[u32]) -> u32 {
+        let mut bytes = Vec::with_capacity(data.len() * 4);
+        for v in data {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.add_accessor(&bytes, UNSIGNED_INT, data.len(), "SCALAR", Some(ELEMENT_ARRAY_BUFFER))
+    }
+
+    fn add_f32_scalar_accessor(&mut self, data: &[f32]) -> u32 {
+        let mut bytes = Vec::with_capacity(data.len() * 4);
+        for v in data {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.add_accessor(&bytes, FLOAT, data.len(), "SCALAR", None)
+    }
+
+    fn add_f32_matrix_accessor(&mut self, data: &[f32], count: usize, kind: &'static str) -> u32 {
+        let mut bytes = Vec::with_capacity(data.len() * 4);
+        for v in data {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.add_accessor(&bytes, FLOAT, count, kind, None)
+    }
+
+    fn add_mesh(&mut self, mesh: &IrSkeletalMesh) -> u32 {
+        // Vertex attributes (shared across all primitives).
+        let mut positions = Vec::with_capacity(mesh.vertices.len() * 3);
+        let mut normals = Vec::with_capacity(mesh.vertices.len() * 3);
+        let mut uvs = Vec::with_capacity(mesh.vertices.len() * 2);
+        let mut joints = Vec::with_capacity(mesh.vertices.len() * 4);
+        let mut weights = Vec::with_capacity(mesh.vertices.len() * 4);
+
+        let mut pos_min = [f32::INFINITY; 3];
+        let mut pos_max = [f32::NEG_INFINITY; 3];
+
+        for v in &mesh.vertices {
+            let p = transform_position(v.position);
+            for k in 0..3 {
+                positions.push(p[k]);
+                pos_min[k] = pos_min[k].min(p[k]);
+                pos_max[k] = pos_max[k].max(p[k]);
+            }
+            let n = [v.normal[0], v.normal[2], v.normal[1]];
+            normals.extend_from_slice(&n);
+            uvs.extend_from_slice(&v.uv);
+            // Pad influences to 4 slots (glTF JOINTS_0/WEIGHTS_0 are VEC4).
+            for k in 0..4 {
+                match v.influences.get(k) {
+                    Some(inf) => {
+                        joints.push(inf.bone as u16);
+                        weights.push(inf.weight);
+                    }
+                    None => {
+                        joints.push(0);
+                        weights.push(0.0);
+                    }
+                }
+            }
+        }
+
+        let position_accessor = self.add_f32_vec_accessor(&positions, 3, "VEC3");
+        let normal_accessor = self.add_f32_vec_accessor(&normals, 3, "VEC3");
+        let uv_accessor = self.add_f32_vec_accessor(&uvs, 2, "VEC2");
+        let joints_accessor = self.add_u16_vec_accessor(&joints, 4, "VEC4");
+        let weights_accessor = self.add_f32_vec_accessor(&weights, 4, "VEC4");
+        if let Some(acc) = self.accessors.get_mut(position_accessor as usize) {
+            acc.min = Some(pos_min.to_vec());
+            acc.max = Some(pos_max.to_vec());
+        }
+
+        // Morph targets (vertex animation). Each target's POSITION accessor
+        // holds per-vertex deltas, transformed the same way as base positions.
+        let mut targets = Vec::with_capacity(mesh.morph_targets.len());
+        for morph in &mesh.morph_targets {
+            let mut deltas = Vec::with_capacity(morph.position_deltas.len() * 3);
+            for d in &morph.position_deltas {
+                let t = transform_position(*d);
+                deltas.extend_from_slice(&t);
+            }
+            let delta_accessor = self.add_f32_vec_accessor(&deltas, 3, "VEC3");
+            let mut target = HashMap::new();
+            target.insert("POSITION".to_string(), delta_accessor);
+            targets.push(target);
+        }
+
+        // One primitive per section, each with its own index accessor.
+        let mut primitives = Vec::new();
+        for section in &mesh.sections {
+            let start = section.first_index as usize;
+            let end = start + section.index_count as usize;
+            let index_slice = &mesh.indices[start.min(mesh.indices.len())..end.min(mesh.indices.len())];
+            let index_accessor = self.add_u32_scalar_accessor(index_slice);
+            let mut attributes = HashMap::new();
+            attributes.insert("POSITION".to_string(), position_accessor);
+            attributes.insert("NORMAL".to_string(), normal_accessor);
+            attributes.insert("TEXCOORD_0".to_string(), uv_accessor);
+            attributes.insert("JOINTS_0".to_string(), joints_accessor);
+            attributes.insert("WEIGHTS_0".to_string(), weights_accessor);
+            primitives.push(GltfPrimitive {
+                attributes,
+                indices: Some(index_accessor),
+                mode: 4,
+                targets: targets.clone(),
+            });
+        }
+        if primitives.is_empty() {
+            // A mesh with no sections still exports its vertices.
+            let mut attributes = HashMap::new();
+            attributes.insert("POSITION".to_string(), position_accessor);
+            primitives.push(GltfPrimitive {
+                attributes,
+                indices: None,
+                mode: 4,
+                targets,
+            });
+        }
+
+        let index = self.meshes.len() as u32;
+        self.meshes.push(GltfMesh {
+            name: mesh.name.clone(),
+            primitives,
+        });
+        index
+    }
+
+    fn add_animation(&mut self, seq: &crate::ir::IrAnimSequence, skeleton: &IrSkeleton) {
+        let mut samplers = Vec::new();
+        let mut channels = Vec::new();
+
+        for track in &seq.tracks {
+            if track.bone >= skeleton.bone_count() || track.times.is_empty() {
+                continue;
+            }
+            let node = track.bone as u32 + 1;
+            let times_accessor = self.add_f32_scalar_accessor(&track.times);
+
+            if !track.rotations.is_empty() {
+                let mut rotations = Vec::with_capacity(track.rotations.len() * 4);
+                for q in &track.rotations {
+                    rotations.extend_from_slice(&transform_rotation(*q, track.bone == 0));
+                }
+                let output = self.add_f32_vec_accessor(&rotations, 4, "VEC4");
+                let sampler = samplers.len() as u32;
+                samplers.push(GltfAnimationSampler {
+                    input: times_accessor,
+                    output,
+                    interpolation: "LINEAR",
+                });
+                channels.push(GltfAnimationChannel {
+                    sampler,
+                    target: GltfAnimationTarget {
+                        node,
+                        path: "rotation",
+                    },
+                });
+            }
+
+            if !track.translations.is_empty() {
+                let mut translations = Vec::with_capacity(track.translations.len() * 3);
+                for p in &track.translations {
+                    translations.extend_from_slice(&transform_position(*p));
+                }
+                let output = self.add_f32_vec_accessor(&translations, 3, "VEC3");
+                let sampler = samplers.len() as u32;
+                samplers.push(GltfAnimationSampler {
+                    input: times_accessor,
+                    output,
+                    interpolation: "LINEAR",
+                });
+                channels.push(GltfAnimationChannel {
+                    sampler,
+                    target: GltfAnimationTarget {
+                        node,
+                        path: "translation",
+                    },
+                });
+            }
+        }
+
+        self.animations.push(GltfAnimation {
+            name: seq.name.clone(),
+            samplers,
+            channels,
+        });
+    }
+
+    fn finish(self, stats: GltfStats) -> GltfDocument {
+        let byte_length = self.bin.len() as u32;
+        let root = GltfRoot {
+            asset: GltfAsset {
+                version: "2.0",
+                generator: "unrealizer",
+            },
+            scene: 0,
+            scenes: vec![GltfScene { nodes: vec![0] }],
+            nodes: self.nodes,
+            skins: self.skins,
+            meshes: self.meshes,
+            buffers: vec![GltfBuffer {
+                byte_length,
+                uri: self.bin_uri,
+            }],
+            buffer_views: self.buffer_views,
+            accessors: self.accessors,
+            animations: self.animations,
+        };
+        let json = serde_json::to_string_pretty(&root).expect("glTF JSON serialization");
+        GltfDocument {
+            json,
+            bin: self.bin,
+            stats,
+        }
+    }
+}
+
+

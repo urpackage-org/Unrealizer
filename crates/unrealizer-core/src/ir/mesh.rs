@@ -1,0 +1,112 @@
+//! Canonical skeletal mesh IR: vertices, indices, sections, and influences.
+//!
+//! Vertices are canonical float32; positions/UVs are never quantized in IR
+//! (quantization happens only at write time, per `shared/conversion-rules.md`).
+//! Influences canonicalize to up to 8 `(bone, weight)` slots.
+
+use super::skeleton::IrSkeleton;
+
+/// A single skin influence: bone index + normalized weight.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IrInfluence {
+    pub bone: u32,
+    pub weight: f32,
+}
+
+/// A render vertex. UV and normal are always present in IR (readers synthesize
+/// sensible defaults — e.g. flat normals computed at export — when absent).
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    /// Up to 8 influences, highest weight first.
+    pub influences: Vec<IrInfluence>,
+}
+
+impl IrVertex {
+    pub fn new(position: [f32; 3], uv: [f32; 2]) -> Self {
+        IrVertex {
+            position,
+            normal: [0.0, 0.0, 1.0],
+            uv,
+            influences: Vec::new(),
+        }
+    }
+}
+
+/// A vertex-animation morph target: per-vertex position deltas from the base
+/// mesh. UE1 vertex meshes (`.3d`) store animation as a list of full vertex
+/// positions per frame; the reader converts those to deltas here so glTF and
+/// other exporters can consume them directly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrMorphTarget {
+    pub name: String,
+    /// Per-render-vertex position deltas, same length as
+    /// `IrSkeletalMesh::vertices`.
+    pub position_deltas: Vec<[f32; 3]>,
+}
+
+impl IrMorphTarget {
+    pub fn new(name: impl Into<String>) -> Self {
+        IrMorphTarget {
+            name: name.into(),
+            position_deltas: Vec::new(),
+        }
+    }
+}
+
+/// One material slot of the mesh.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct IrMeshMaterial {
+    /// Surface flags (PolyFlags) for the slot.
+    pub poly_flags: u32,
+    /// Package index of the referenced texture object (0 = none). Resolved into
+    /// `IrTexture` during the material/texture phase.
+    pub texture_ref: i32,
+}
+
+/// A contiguous run of indices sharing one material slot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IrMeshSection {
+    pub material_index: i32,
+    pub first_index: u32,
+    pub index_count: u32,
+}
+
+/// A skinned mesh bound to a reference skeleton.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrSkeletalMesh {
+    pub name: String,
+    pub vertices: Vec<IrVertex>,
+    pub indices: Vec<u32>,
+    pub sections: Vec<IrMeshSection>,
+    pub materials: Vec<IrMeshMaterial>,
+    /// The reference skeleton this mesh is bound to. For UE1-3 this is the mesh's
+    /// embedded `RefSkeleton`; for UE4/5 it is copied from the `USkeleton` asset.
+    pub skeleton: IrSkeleton,
+    /// Vertex-animation morph targets (UE1 `.3d` vertex meshes; empty for
+    /// bone-skinned meshes).
+    pub morph_targets: Vec<IrMorphTarget>,
+}
+
+impl IrSkeletalMesh {
+    pub fn new(name: impl Into<String>) -> Self {
+        IrSkeletalMesh {
+            name: name.into(),
+            vertices: Vec::new(),
+            indices: Vec::new(),
+            sections: Vec::new(),
+            materials: Vec::new(),
+            skeleton: IrSkeleton::new(),
+            morph_targets: Vec::new(),
+        }
+    }
+
+    /// Push a vertex, returning its index.
+    pub fn add_vertex(&mut self, v: IrVertex) -> u32 {
+        let index = self.vertices.len() as u32;
+        self.vertices.push(v);
+        index
+    }
+}

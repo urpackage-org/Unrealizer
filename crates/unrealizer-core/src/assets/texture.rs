@@ -16,7 +16,9 @@ use crate::assets::common::{
     ensure_count, export_class_name, export_reader, read_fname_text, read_lazy_count,
     skip_property_list, PkgReader,
 };
-use crate::codecs::texture::{decode_texture_data, resolve_format, TEXF_P8};
+use crate::codecs::texture::{
+    decode_texture_data, resolve_format, TEXF_DXT1, TEXF_P8, TEXF_RGB8, TEXF_RGBA8,
+};
 use crate::error::{ParseError, Result};
 use crate::ir::{IrTexture, IrTextureMip};
 use crate::package::primitives::read_fstring_compact;
@@ -90,24 +92,13 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
     let mut r = export_reader(pkg, export, data)?;
 
     let props = read_texture_props(&mut r, pkg)?;
-    let raw_format = props.format.unwrap_or(TEXF_P8);
-    let format = resolve_format(pkg.header.generation, raw_format)?;
-
-    let palette = match props.palette {
-        Some(ObjectRef::Export(index)) => Some(read_palette_export(pkg, data, index)?),
-        Some(ObjectRef::Import(_)) | Some(ObjectRef::Null) | None => None,
-    };
-    if format == TEXF_P8 && palette.is_none() {
-        return Err(ParseError::InvalidData {
-            offset: 0,
-            message: "P8 texture has no palette export reference".into(),
-        });
-    }
 
     // Native `TArray<FMipmap>`, each: TLazyArray<byte> data, then
-    // USize/VSize (i32) and UBits/VBits (byte).
+    // USize/VSize (i32) and UBits/VBits (byte). Read every mip's raw bytes
+    // first (without decoding) so the format can be inferred from the base
+    // mip's byte count when the `Format` property is absent.
     let mip_count = ensure_count(r.read_array_count()?, "mipmaps")?;
-    let mut texture = IrTexture::new(export.object_name.clone());
+    let mut raw_mips: Vec<(Vec<u8>, u32, u32)> = Vec::with_capacity(mip_count);
     for _ in 0..mip_count {
         let data_len = ensure_count(read_lazy_count(&mut r)?, "mip data")?;
         let indices = r.read_bytes(data_len)?.to_vec();
@@ -124,7 +115,48 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
             offset: 0,
             message: format!("negative mip height {height}"),
         })?;
+        raw_mips.push((indices, width, height));
+    }
 
+    // Resolve the pixel format. When the `Format` property is absent — common
+    // in real UE2/UC2 packages, where the editor omits it and the data size is
+    // the only reliable signal — infer it from the base mip's byte count.
+    let raw_format = match props.format {
+        Some(f) => f,
+        None => {
+            let (base_len, base_w, base_h) = raw_mips
+                .first()
+                .map(|(l, w, h)| (l.len(), *w, *h))
+                .ok_or(ParseError::InvalidData {
+                    offset: 0,
+                    message: "texture has no mip levels".into(),
+                })?;
+            infer_format(base_len, base_w, base_h).ok_or_else(|| ParseError::InvalidData {
+                offset: 0,
+                message: format!(
+                    "texture has no Format property and its {base_len}-byte base mip \
+                     ({base_w}x{base_h}) doesn't unambiguously match a known pixel format"
+                ),
+            })?
+        }
+    };
+    let format = resolve_format(pkg.header.generation, raw_format)?;
+
+    let palette = match props.palette {
+        Some(ObjectRef::Export(index)) => Some(read_palette_export(pkg, data, index)?),
+        Some(ObjectRef::Import(_)) | Some(ObjectRef::Null) | None => None,
+    };
+    // P8 without a palette: the engine substitutes a default grayscale ramp
+    // at load time (UC2 `UTexture::PostLoad`), so mirror that rather than
+    // failing — a palette-less P8 texture renders as grayscale in-game.
+    let palette = if format == TEXF_P8 && palette.is_none() {
+        Some(grayscale_palette())
+    } else {
+        palette
+    };
+
+    let mut texture = IrTexture::new(export.object_name.clone());
+    for (indices, width, height) in raw_mips {
         let pixels = decode_texture_data(
             format,
             &indices,
@@ -259,6 +291,31 @@ fn skip_property_value(r: &mut PkgReader<'_>, type_id: u8, data_size: i32) -> Re
     }
 }
 
+/// Infer a canonical format id from the base mip's byte count when the
+/// `Format` property is absent (real UE1/UE2/UC2 packages omit it; the data
+/// size is the only reliable signal). Returns `None` when the size matches
+/// no known format. `w*h` bytes is ambiguous between P8/L8 and DXT3/DXT5,
+/// but P8 is the engine's default `Format` (and UEViewer's fallback), and a
+/// palette-less P8 renders identically to L8 via the grayscale substitute —
+/// so P8 is the safe choice. `w*h/2` bytes is DXT1 when block-aligned.
+fn infer_format(data_len: usize, width: u32, height: u32) -> Option<u8> {
+    let pixels = width as usize * height as usize;
+    let block_aligned = width.is_multiple_of(4) && height.is_multiple_of(4);
+    match data_len {
+        l if l == pixels * 4 => Some(TEXF_RGBA8),
+        l if l == pixels * 3 => Some(TEXF_RGB8),
+        l if l == pixels => Some(TEXF_P8),
+        l if l == pixels / 2 && block_aligned => Some(TEXF_DXT1),
+        _ => None,
+    }
+}
+
+/// The default 256-entry grayscale ramp the engine substitutes for a
+/// palette-less P8 texture at load time (UC2 `UTexture::PostLoad`).
+fn grayscale_palette() -> Vec<[u8; 4]> {
+    (0..=255).map(|i| [i, i, i, 255]).collect()
+}
+
 /// Read the referenced `UPalette` export's 256 RGBA colors.
 fn read_palette_export(pkg: &Package, data: &[u8], export_index: u32) -> Result<Vec<[u8; 4]>> {
     let export = pkg
@@ -286,4 +343,36 @@ fn read_palette_export(pkg: &Package, data: &[u8], export_index: u32) -> Result<
         palette.push([color.r, color.g, color.b, color.a]);
     }
     Ok(palette)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn infer_format_from_mip_size() {
+        // 4 bytes/pixel -> RGBA8 (real UC2 portraits, no Format property).
+        assert_eq!(infer_format(256 * 512 * 4, 256, 512), Some(TEXF_RGBA8));
+        // 3 bytes/pixel -> RGB8.
+        assert_eq!(infer_format(64 * 64 * 3, 64, 64), Some(TEXF_RGB8));
+        // 1 byte/pixel -> P8 (engine default; ambiguous with DXT3/5 but P8
+        // is the engine/UEViewer fallback and grayscale-substitutes when
+        // palette-less).
+        assert_eq!(infer_format(256 * 256, 256, 256), Some(TEXF_P8));
+        // 0.5 bytes/pixel, block-aligned -> DXT1.
+        assert_eq!(infer_format(128 * 128 / 2, 128, 128), Some(TEXF_DXT1));
+        // 0.5 bytes/pixel on a non-block-aligned size can't be DXT1.
+        assert_eq!(infer_format(10 * 10 / 2, 10, 10), None);
+        // Sizes matching no known format stay unresolved.
+        assert_eq!(infer_format(256 * 256 * 2, 256, 256), None);
+    }
+
+    #[test]
+    fn grayscale_palette_is_a_full_ramp() {
+        let pal = grayscale_palette();
+        assert_eq!(pal.len(), 256);
+        assert_eq!(pal[0], [0, 0, 0, 255]);
+        assert_eq!(pal[128], [128, 128, 128, 255]);
+        assert_eq!(pal[255], [255, 255, 255, 255]);
+    }
 }

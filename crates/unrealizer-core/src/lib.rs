@@ -7,6 +7,7 @@ pub mod assets;
 pub mod binary;
 pub mod codecs;
 pub mod compression;
+pub mod convert;
 pub mod error;
 pub mod export;
 pub mod ir;

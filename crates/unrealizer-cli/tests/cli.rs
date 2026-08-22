@@ -587,11 +587,13 @@ fn minimal_compact_package(version: u16, is_ue3: bool, class_name: &str, object_
     w.into_bytes()
 }
 
-/// Fixed-width UE4/UE5 package. UE5 differs only by `LegacyFileVersion <= -8`
-/// with `FileVersionUE4 == 0`.
+/// Fixed-width UE4/UE5 package. UE5 differs by `LegacyFileVersion <= -8`,
+/// which inserts a `FileVersionUE5` field between `FileVersionUE4` and
+/// `FileVersionLicenseeUE4` (with `FileVersionUE4 == 0`).
 fn minimal_ue4_5_package(
     legacy_file_version: i32,
     file_version_ue4: i32,
+    file_version_ue5: i32,
     class_name: &str,
     object_name: &str,
 ) -> Vec<u8> {
@@ -604,6 +606,9 @@ fn minimal_ue4_5_package(
         w.write_i32(864); // legacy UE3 version holdover
     }
     w.write_i32(file_version_ue4);
+    if legacy_file_version <= -8 {
+        w.write_i32(file_version_ue5); // FileVersionUE5
+    }
     w.write_i32(0); // FileVersionLicenseeUE4
     w.write_i32(0); // custom version count
     w.write_i32(0); // total header size
@@ -716,7 +721,7 @@ fn info_and_list_ue4() {
     let path = temp_file("ue4.uasset");
     std::fs::write(
         &path,
-        minimal_ue4_5_package(-7, 522, "StaticMesh", "MyCube4"),
+        minimal_ue4_5_package(-7, 522, 0, "StaticMesh", "MyCube4"),
     )
     .unwrap();
     assert_info_and_list(&path, "UE4", 4, "StaticMesh", "MyCube4");
@@ -727,7 +732,7 @@ fn info_and_list_ue5() {
     let path = temp_file("ue5.uasset");
     std::fs::write(
         &path,
-        minimal_ue4_5_package(-8, 0, "SkeletalMesh", "MyMesh5"),
+        minimal_ue4_5_package(-8, 0, 1012, "SkeletalMesh", "MyMesh5"),
     )
     .unwrap();
     assert_info_and_list(&path, "UE5", 4, "SkeletalMesh", "MyMesh5");
@@ -896,6 +901,40 @@ fn export_texture_writes_png() {
 }
 
 #[test]
+fn export_texture_by_name_to_tga_with_mip_selection() {
+    // Single-export path: resolve by export name, pick a mip level, and let
+    // the output extension select the format (TGA here).
+    let path = temp_file("named-texture.utx");
+    std::fs::write(&path, build_texture_package(1)).unwrap();
+    let output = temp_file("named-texture.tga");
+
+    let out = Command::new(bin())
+        .arg("export-texture")
+        .arg(&path)
+        .arg("Tex0")
+        .arg("-o")
+        .arg(&output)
+        .arg("--mip")
+        .arg("0")
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Exported"));
+    assert!(stdout.contains("2x2"));
+
+    // TGA, not PNG: non-empty and lacking the PNG magic.
+    let tga = std::fs::read(&output).unwrap();
+    assert!(!tga.is_empty());
+    assert_ne!(&tga[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+}
+
+#[test]
 fn export_texture_all_writes_every_texture() {
     // Batch mode: 3 textures (plus their palettes) become Tex0.png..Tex2.png
     // in the output directory; palette exports are skipped.
@@ -932,9 +971,11 @@ fn export_texture_all_writes_every_texture() {
 #[test]
 fn export_texture_all_rejects_unsupported_generation() {
     // UE4/UE5 texture export is not implemented; batch mode must fail cleanly
-    // rather than writing an empty directory.
-    let path = temp_file("ue4.uasset");
-    std::fs::write(&path, minimal_ue4_5_package(-7, 522, "Texture", "MyTex")).unwrap();
+    // rather than writing an empty directory. (Distinct filename from
+    // `info_and_list_ue4`'s `ue4.uasset` — tests share one temp dir and run
+    // in parallel.)
+    let path = temp_file("ue4-tex.uasset");
+    std::fs::write(&path, minimal_ue4_5_package(-7, 522, 0, "Texture", "MyTex")).unwrap();
     let dir = temp_file("ue4-textures-out");
     let _ = std::fs::remove_dir_all(&dir);
 

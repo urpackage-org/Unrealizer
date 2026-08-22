@@ -351,10 +351,26 @@ impl PackageHeader {
         }
 
         let file_version_ue4 = r.read_i32()?;
+        // `FileVersionUE5` was inserted here (between FileVersionUE4 and
+        // FileVersionLicenseeUE) at legacy_file_version <= -8. Cross-checked
+        // against CUE4Parse's FPackageFileSummary.cs — this field was
+        // entirely missing in an earlier version of this parser, silently
+        // shifting every field after it by 4 bytes for real UE5 packages.
+        let file_version_ue5 = if legacy_file_version <= -8 {
+            r.read_i32()?
+        } else {
+            0
+        };
         let file_version_licensee_ue4 = r.read_i32()?;
 
+        // Custom versions have three historical on-disk formats, selected
+        // by legacy_file_version (CUE4Parse:
+        // FCustomVersionContainer.DetermineSerializationFormat). Modern
+        // content (legacy <= -6, essentially all real UE4.20+/UE5 assets)
+        // uses "Optimized": a straight FGuid+i32 array, matching what's
+        // implemented here with higher confidence than the other two.
         let mut custom_versions = Vec::new();
-        if legacy_file_version <= -2 {
+        let custom_version_count = if legacy_file_version <= -2 {
             let count = r.read_i32()?;
             if !(0..=4096).contains(&count) {
                 return Err(ParseError::InvalidData {
@@ -362,18 +378,51 @@ impl PackageHeader {
                     message: format!("implausible custom version count {count}"),
                 });
             }
-            for _ in 0..count {
-                custom_versions.push(CustomVersion {
-                    key: FGuid::read(r)?,
-                    version: r.read_i32()?,
-                });
+            count
+        } else {
+            0
+        };
+        for _ in 0..custom_version_count {
+            match legacy_file_version {
+                -2 => {
+                    // "Enums" format: a bare uint tag, not a real FGuid.
+                    let tag = r.read_u32()?;
+                    custom_versions.push(CustomVersion {
+                        key: FGuid {
+                            a: 0,
+                            b: 0,
+                            c: 0,
+                            d: tag,
+                        },
+                        version: r.read_i32()?,
+                    });
+                }
+                -5..=-3 => {
+                    // "Guids" format: FGuid + i32 + a friendly-name FString.
+                    let key = FGuid::read(r)?;
+                    let version = r.read_i32()?;
+                    let _friendly_name = read_fstring_fixed(r)?;
+                    custom_versions.push(CustomVersion { key, version });
+                }
+                _ => {
+                    // "Optimized" format (legacy <= -6): FGuid + i32.
+                    custom_versions.push(CustomVersion {
+                        key: FGuid::read(r)?,
+                        version: r.read_i32()?,
+                    });
+                }
             }
         }
 
-        let generation = if legacy_file_version <= -8 && file_version_ue4 == 0 {
+        let generation = if legacy_file_version <= -8 && file_version_ue5 != 0 {
             EngineGeneration::Ue5
         } else {
             EngineGeneration::Ue4
+        };
+        let version = if file_version_ue5 != 0 {
+            file_version_ue5
+        } else {
+            file_version_ue4
         };
 
         let _total_header_size = r.read_i32()?;
@@ -385,7 +434,7 @@ impl PackageHeader {
         let mut header = PackageHeader {
             tag,
             generation,
-            version: file_version_ue4,
+            version,
             licensee_version: file_version_licensee_ue4,
             legacy_file_version,
             custom_versions,
@@ -592,6 +641,49 @@ mod tests {
         assert_eq!(header.name_count, 7);
         assert_eq!(header.export_offset, 300);
         assert_eq!(header.import_offset, 400);
+    }
+
+    #[test]
+    fn parses_ue5_header_with_file_version_ue5_field() {
+        // legacy_file_version <= -8 inserts a FileVersionUE5 field between
+        // FileVersionUE4 and FileVersionLicenseeUE4 (verified against
+        // CUE4Parse's FPackageFileSummary.cs) — this regression-tests the
+        // fix for that field being missing entirely.
+        let mut w = BinaryWriter::new();
+        w.write_u32(PACKAGE_FILE_TAG);
+        w.write_i32(-8); // LegacyFileVersion
+        w.write_i32(864); // legacy UE3 version holdover
+        w.write_i32(0); // FileVersionUE4 (0 for an unversioned/pure-UE5 asset)
+        w.write_i32(1012); // FileVersionUE5
+        w.write_i32(0); // FileVersionLicenseeUE4
+        w.write_i32(1); // custom version count
+        FGuid {
+            a: 1,
+            b: 2,
+            c: 3,
+            d: 4,
+        }
+        .write(&mut w); // "Optimized" format: guid + i32
+        w.write_i32(42);
+        w.write_i32(0); // total header size
+        write_fstring_fixed_test(&mut w, "None");
+        w.write_u32(0); // package flags
+        w.write_i32(5); // name count
+        w.write_i32(100); // name offset
+        w.write_i32(2); // export count
+        w.write_i32(200); // export offset
+        w.write_i32(1); // import count
+        w.write_i32(250); // import offset
+        w.write_i32(0); // depends offset
+        let bytes = w.into_bytes();
+        let mut r = BinaryReader::new(&bytes);
+        let header = PackageHeader::parse(&mut r).unwrap();
+        assert_eq!(header.generation, EngineGeneration::Ue5);
+        assert_eq!(header.version, 1012);
+        assert_eq!(header.custom_versions.len(), 1);
+        assert_eq!(header.custom_versions[0].version, 42);
+        assert_eq!(header.export_offset, 200);
+        assert_eq!(header.import_offset, 250);
     }
 
     fn write_fstring_fixed_test(w: &mut BinaryWriter, s: &str) {

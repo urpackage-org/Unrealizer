@@ -1,8 +1,20 @@
 //! Texture codecs. Each codec decodes a source payload to tightly-packed
 //! RGBA8; encoders are added as target-format serialization needs them.
+//!
+//! Two entry points coexist here:
+//! - `resolve_format` + `decode_texture_data` — the UE1/UE2 path, keyed by
+//!   the raw `Format` property byte (validated against real UT99 assets).
+//! - `decode(TextureFormat, ..)` — the UE3/UE4/UE5 path, keyed by the
+//!   `TextureFormat` enum (UE3 `EPixelFormat` ordinals / UE4+ pixel-format
+//!   strings). Uncompressed formats are handled here; block-compressed
+//!   formats (BC1-7, ETC, ASTC, PVRTC) go to `block`.
 
+pub mod block;
 pub mod dxt;
+pub mod format;
 pub mod p8;
+
+pub use format::TextureFormat;
 
 use crate::error::{ParseError, Result};
 use crate::package::EngineGeneration;
@@ -85,6 +97,62 @@ pub fn decode_texture_data(
             "texture format {other} has no decoder"
         ))),
     }
+}
+
+/// Decode any non-paletted format to RGBA8 (UE3/UE4/UE5 path). For P8,
+/// call `p8::decode_p8` directly — it needs a palette this signature has
+/// no room for.
+pub fn decode(format: TextureFormat, data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    match format {
+        TextureFormat::G8 => decode_g8(data, width, height),
+        TextureFormat::Rgb8 => decode_rgb8(data, width as usize, height as usize),
+        TextureFormat::Rgba8 => decode_uncompressed(data, width, height, [0, 1, 2, 3]),
+        TextureFormat::Bgra8 => decode_uncompressed(data, width, height, [2, 1, 0, 3]),
+        TextureFormat::P8 => Err(ParseError::InvalidData {
+            offset: 0,
+            message: "P8 needs a palette; call codecs::texture::p8::decode_p8 directly".into(),
+        }),
+        _ => block::decode(format, data, width, height),
+    }
+}
+
+fn decode_g8(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    let expected = width as usize * height as usize;
+    if data.len() != expected {
+        return Err(ParseError::InvalidData {
+            offset: 0,
+            message: format!("G8 data has {} bytes, expected {expected}", data.len()),
+        });
+    }
+    let mut out = Vec::with_capacity(expected * 4);
+    for &g in data {
+        out.extend_from_slice(&[g, g, g, 255]);
+    }
+    Ok(out)
+}
+
+/// `channel_order` maps output `[R,G,B,A]` to the byte index each channel
+/// reads from in the source pixel (e.g. BGRA8: `R` reads source byte 2).
+fn decode_uncompressed(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    channel_order: [usize; 4],
+) -> Result<Vec<u8>> {
+    let expected = width as usize * height as usize * 4;
+    if data.len() != expected {
+        return Err(ParseError::InvalidData {
+            offset: 0,
+            message: format!("texture data has {} bytes, expected {expected}", data.len()),
+        });
+    }
+    let mut out = vec![0u8; expected];
+    for (src, dst) in data.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+        for (i, &ch) in channel_order.iter().enumerate() {
+            dst[i] = src[ch];
+        }
+    }
+    Ok(out)
 }
 
 /// Expand tightly-packed 24-bit RGB to RGBA8.

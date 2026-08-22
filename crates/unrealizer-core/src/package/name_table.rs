@@ -30,6 +30,19 @@ const VERSION_64BIT_OBJECT_FLAGS: i32 = 322;
 /// null-terminated path.
 const MAX_NAME_LEN: usize = 1024;
 
+/// Resolve a name-table index to its string, erroring on out-of-range.
+/// Shared by the table readers and the property-tag parser.
+pub fn resolve_name(names: &[NameTableEntry], index: i32, offset: u64) -> Result<String> {
+    names
+        .get(index.max(0) as usize)
+        .map(|n| n.name.clone())
+        .ok_or(crate::error::ParseError::IndexOutOfRange {
+            offset,
+            index: index as i64,
+            len: names.len(),
+        })
+}
+
 /// Reads a null-terminated name string (UE1 packages below version 64).
 fn read_cstring(r: &mut BinaryReader) -> Result<String> {
     let mut bytes = Vec::new();

@@ -8,6 +8,7 @@
 mod anim;
 mod mesh;
 mod props;
+pub mod texture;
 
 use crate::assets::common::export_class_name;
 use crate::error::{ParseError, Result};

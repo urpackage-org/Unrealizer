@@ -16,6 +16,18 @@ pub struct IrTextureMip {
 }
 
 impl IrTextureMip {
+    /// Build a mip level, validating that the pixel buffer is exactly
+    /// `width * height * 4` bytes.
+    pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> Result<Self> {
+        let mip = Self {
+            width,
+            height,
+            pixels,
+        };
+        mip.validate()?;
+        Ok(mip)
+    }
+
     pub fn pixel_count(&self) -> usize {
         self.width as usize * self.height as usize
     }
@@ -52,6 +64,9 @@ pub struct IrTexture {
     pub height: u32,
     /// Mip levels in descending size order (index 0 = base).
     pub mips: Vec<IrTextureMip>,
+    /// Whether the source engine treats this texture's color data as
+    /// sRGB-encoded (as opposed to linear, e.g. normal maps).
+    pub srgb: bool,
 }
 
 impl IrTexture {
@@ -61,6 +76,7 @@ impl IrTexture {
             width: 0,
             height: 0,
             mips: Vec::new(),
+            srgb: true,
         }
     }
 

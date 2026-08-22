@@ -37,16 +37,24 @@ enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
-    /// Export texture(s) from a package to PNG
+    /// Export a texture from a package to PNG, TGA, or EXR
     ExportTexture {
-        /// Path to a .utx/.u package containing a texture
+        /// Path to a .utx/.u/.upk/.uasset package containing a texture
         package: PathBuf,
-        /// Output .png path (or output directory when --all is set)
+        /// Export name (as shown by `list`) or export index; defaults to the
+        /// first texture for UE1/UE2
+        object: Option<String>,
+        /// Output path (or output directory when --all is set); the extension
+        /// selects the format (.png, .tga, .exr)
         #[arg(short, long)]
         output: PathBuf,
         /// Export every texture in the package, writing <name>.png per export
+        /// (UE1/UE2 only)
         #[arg(long)]
         all: bool,
+        /// Mip level to export (0 = full resolution)
+        #[arg(long, default_value_t = 0)]
+        mip: usize,
     },
 }
 
@@ -61,8 +69,10 @@ fn main() -> anyhow::Result<()> {
         Command::ExportMesh3d { data, output } => commands::export_mesh3d::run(&data, &output),
         Command::ExportTexture {
             package,
+            object,
             output,
             all,
-        } => commands::export_texture::run(&package, &output, all),
+            mip,
+        } => commands::export_texture::run(&package, object.as_deref(), &output, all, mip),
     }
 }

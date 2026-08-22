@@ -36,10 +36,31 @@ writing.
 - Shared UE1/UE2 `UTexture` reader (`assets/texture.rs`): P8, raw RGB(A),
   L8, and DXT1/3/5 payloads -> RGBA8, full mip chains, palette resolution,
   `read_all_textures` batch API, UE1 `bHasComp` compressed-mip skip
-- Codecs: `codecs/texture/` — P8, raw RGB(A), L8, BC1/BC2/BC3 (DXT1/3/5),
+- UE3 `UTexture2D` reader (`assets/ue3/texture.rs`): property list +
+  inline `FByteBulkData` mip tail, `EPixelFormat` ordinal mapping; streamed
+  `.tfc` bulk data reported as a clear unsupported error
+- UE4/5 `UTexture2D` reader (`assets/ue4/texture.rs`): cooked platform-data
+  loop, `FByteBulkDataHeader` (inline + `PayloadAtEndOfFile`-with-no-fixup),
+  pixel-format-string mapping; `.ubulk`/compressed/UE5.4 CPU-copy data
+  reported as clear unsupported errors. UE5 shares this layout (no per-mip
+  `cooked` bool). Cross-checked against CUE4Parse source
+- Generic property-tag parser (`package/property_tag.rs`): UE1-3
+  compact-index tags + UE4/5 `FName`-pair tags with `HasPropertyGuid`
+  handling — the groundwork `UObject::Serialize` needs before any class's
+  custom binary tail
+- UE4/5 package-header fixes (`package/header.rs`): `FileVersionUE5` field
+  (missing before, silently shifted every field for real UE5 content) and
+  the three historical custom-version container formats
+- Codecs: `codecs/texture/` — P8 (+ `encode_p8` via `color_quant`), raw
+  RGB(A), L8, BC1/2/3 (DXT1/3/5, hand-rolled + validated), and BC4/5,
+  BC6H, BC7, ETC1/2, ASTC, PVRTC (via `texpresso`/`texture2ddecoder`),
   with generation-aware format-code resolution (UE1: 6/7 = DXT3/DXT5 vs
   UE2: 7/8; per UEViewer `GetTexturePixelFormat`)
-- Export: `unrealizer export-texture` -> PNG (base mip) for UE1 and UE2
+- Mipmap regeneration (`convert/texture.rs`, Lanczos3 down to 1x1) and
+  export (`export/texture.rs`) to PNG, TGA, and EXR (LDR upcast)
+- Export: `unrealizer export-texture <package> [object] -o <out> [--mip N]`
+  for every generation, with `--all` batch (UE1/UE2) and format chosen by
+  output extension
 
 Validated against real assets: **all 119 texture exports** in the shipped
 UT99 files decode end-to-end (7 skins in `Male1Skins.utx`, 112 textures in
@@ -47,7 +68,10 @@ UT99 files decode end-to-end (7 skins in `Male1Skins.utx`, 112 textures in
 at 1x1, a degenerate single-mip 1x1 texture, and PNG round-trips. UE2
 (DXT1/P8/L8) and the corrected UE1 RGB8/DXT5 code mappings are covered by
 synthetic fixtures + codec unit tests until real UE2 assets are uploaded
-(see `shared/test-packages.md`).
+(see `shared/test-packages.md`). UE3/UE4/UE5 deserializers, the property
+parser, and the header fixes are covered by synthetic fixtures + regression
+tests (cross-checked against CUE4Parse/UEViewer source) until real
+`.upk`/`.uasset` samples are uploaded.
 
 Audit progress:
 
@@ -58,8 +82,9 @@ Audit progress:
 | Convert UE1 .utx texture to UE4 .uasset, load in UE4 editor | ⏳ |
 | Round-trip: UE4 texture -> IR -> UE4, binary-identical mips | ⏳ |
 
-Not started: UE2/UE3/UE4/UE5 texture deserializers, mipmap generation,
-TGA/EXR export, package writing.
+Not started: package writing (UE1-5 texture serializers), true HDR (f32)
+IR path, `.tfc`/`.ubulk`/compressed bulk data, virtual textures, UE5.4+
+CPU-copy platform data.
 
 ## Stage 03 — Geometry: 🟡 Partial (out of sequence)
 

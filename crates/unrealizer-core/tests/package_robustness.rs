@@ -101,8 +101,9 @@ fn build_compact_package(version: u16, is_ue3: bool, class_name: &str, object_na
 }
 
 /// Builds a minimal UE4/UE5 package using the fixed-width name/import/export
-/// layouts. UE5 is distinguished from UE4 only by `LegacyFileVersion <= -8`
-/// combined with `FileVersionUE4 == 0`.
+/// layouts. UE5 is distinguished from UE4 by `LegacyFileVersion <= -8`
+/// combined with a nonzero `FileVersionUE5` field (and `FileVersionUE4 == 0`)
+/// inserted between `FileVersionUE4` and `FileVersionLicenseeUE4`.
 ///
 /// Table order is header -> imports -> exports -> names, so the import table
 /// ends where the export table begins and the export table ends where the name
@@ -111,6 +112,7 @@ fn build_compact_package(version: u16, is_ue3: bool, class_name: &str, object_na
 fn build_ue4_5_package(
     legacy_file_version: i32,
     file_version_ue4: i32,
+    file_version_ue5: i32,
     class_name: &str,
     object_name: &str,
 ) -> Vec<u8> {
@@ -123,6 +125,9 @@ fn build_ue4_5_package(
         w.write_i32(864); // legacy UE3 version holdover
     }
     w.write_i32(file_version_ue4);
+    if legacy_file_version <= -8 {
+        w.write_i32(file_version_ue5); // FileVersionUE5
+    }
     w.write_i32(0); // FileVersionLicenseeUE4
     w.write_i32(0); // custom version count
     w.write_i32(0); // total header size
@@ -208,13 +213,13 @@ fn parses_one_package_per_engine_generation() {
     );
     assert_parses(
         "UE4",
-        &build_ue4_5_package(-7, 522, "StaticMesh", "MyCube4"),
+        &build_ue4_5_package(-7, 522, 0, "StaticMesh", "MyCube4"),
         EngineGeneration::Ue4,
         "MyCube4",
     );
     assert_parses(
         "UE5",
-        &build_ue4_5_package(-8, 0, "SkeletalMesh", "MyMesh5"),
+        &build_ue4_5_package(-8, 0, 1012, "SkeletalMesh", "MyMesh5"),
         EngineGeneration::Ue5,
         "MyMesh5",
     );
@@ -226,8 +231,8 @@ fn truncation_at_every_offset_errors_across_all_generations() {
         ("UE1", build_compact_package(68, false, "Texture", "MyTex1")),
         ("UE2", build_compact_package(126, false, "StaticMesh", "MyMesh2")),
         ("UE3", build_compact_package(500, true, "SkeletalMesh", "MyMesh3")),
-        ("UE4", build_ue4_5_package(-7, 522, "StaticMesh", "MyCube4")),
-        ("UE5", build_ue4_5_package(-8, 0, "SkeletalMesh", "MyMesh5")),
+        ("UE4", build_ue4_5_package(-7, 522, 0, "StaticMesh", "MyCube4")),
+        ("UE5", build_ue4_5_package(-8, 0, 1012, "SkeletalMesh", "MyMesh5")),
     ];
 
     for (label, bytes) in fixtures {

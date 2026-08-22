@@ -73,6 +73,19 @@ parser, and the header fixes are covered by synthetic fixtures + regression
 tests (cross-checked against CUE4Parse/UEViewer source) until real
 `.upk`/`.uasset` samples are uploaded.
 
+Since then, real **UE2/UC2** assets have been validated: **419 textures**
+exported cleanly from `UC2PlayerPictures.utx` (195) and
+`UC2PlayerSkins.utx` (224) — full mip chains, RGBA8 data, verified as real
+image content (thousands of unique colors, alpha). This surfaced and fixed
+a real-world gap: UC2 packages omit the `Format` property on textures, so
+the reader now infers the pixel format from the base mip's byte count when
+`Format` is absent (4Bpp -> RGBA8, 3Bpp -> RGB8, 1Bpp -> P8 with the
+engine's grayscale-palette fallback, 0.5Bpp block-aligned -> DXT1), and
+palette-less P8 textures get the default grayscale ramp (UC2
+`UTexture::PostLoad` behavior) instead of failing. Known follow-up: a real
+UT2004 package (`WarfareFonts.utx`) fails on an FString property with a
+lone-surrogate UTF-16 — pre-existing, unrelated to the texture pipeline.
+
 Audit progress:
 
 | Criterion | Status |

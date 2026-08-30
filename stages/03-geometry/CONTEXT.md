@@ -13,17 +13,29 @@ Static meshes and skeletal meshes: deserialization, vertex format conversion, LO
 
 ## Process
 
-1. Deserialize UE2 StaticMesh (vertices, indices, UVs, collision hulls, LODs)
-2. Deserialize UE3 StaticMesh (enhanced format, material sections, lightmap UVs)
-3. Deserialize UE4/5 StaticMesh (FStaticMeshSourceModel, sections, Nanite data)
-4. Deserialize UE1 Mesh/LodMesh (packed int16 positions, single bone weights)
-5. Deserialize UE2 SkeletalMesh (multi-influence, sockets)
-6. Deserialize UE3-5 SkeletalMesh (morph targets, cloth, physics asset refs)
-7. Deserialize Skeleton (bone hierarchy, ref poses, sockets, virtual bones)
-8. Handle vertex format conversion between all engine versions
-9. Implement collision geometry generation (convex hull decomposition)
-10. Populate IrStaticMesh and IrSkeletalMesh
-11. Export to glTF 2.0 and FBX
+Status: project follows this stage sequentially. Completed items are marked ✅.
+
+1. ✅ Deserialize UE2 StaticMesh -> IR (vertices, indices, UV streams, sections; kDOP collision deferred like UEViewer). `assets/ue2/static_mesh.rs`, v>=112; pre-112 and UE2X/Bioshock/Vanguard paths return `Unsupported`.
+2. ⏳ Deserialize UE3 StaticMesh (heavy per-game kDOP/render-data branching — next static-mesh task, needs a real UE3 static asset to validate)
+3. ⏳ Deserialize UE4/5 StaticMesh (FStaticMeshSourceModel, sections, Nanite data)
+4. ✅ Deserialize UE1 Mesh/LodMesh + vertex mesh (`.3d`) — see `assets/ue1/{mesh.rs,vertex_mesh.rs}`
+5. ✅ Deserialize UE2 SkeletalMesh (multi-influence, sockets)
+6. ✅ Deserialize UE3 SkeletalMesh (GPU-skin LOD geometry + ACF animation)
+7. ✅ Deserialize Skeleton (bone hierarchy, ref poses, apply X-mirror at reader boundary)
+8. ✅ Handle vertex format conversion between all engine versions (canonical float32 IR)
+9. ⏳ Implement collision geometry generation (convex hull decomposition) — UE2/UE3 raw kDOP preserved on-disk but not yet converted to IR colliders
+10. ✅ Populate IrSkeletalMesh (static meshes reuse it influence-less; standalone `IrStaticMesh` deferred)
+11. ✅ Export to glTF 2.0 (characters, `.3d`) and FBX 7.4 ASCII (static + skinned meshes)
+
+### CLI
+- `export` — characters to glTF (`unrealizer export <pkg> -o out.gltf`)
+- `export-mesh3d` — UE1 `*_d.3d` vertex meshes to glTF
+- `export-mesh` — standalone UE2 StaticMesh to FBX (`unrealizer export-mesh <pkg> -o out.fbx`)
+
+### Follow-ups (documented, not yet done)
+- UE3/UE4/UE5 StaticMesh readers (game/version-specific; need sample assets)
+- Collision hull (kDOP) -> IR colliders
+- FBX export for characters (`export-mesh` is static only for now)
 
 ## Outputs
 
@@ -36,6 +48,7 @@ Static meshes and skeletal meshes: deserialization, vertex format conversion, LO
 
 ## Audit
 
-- Extract a UT2004 static mesh, export to glTF, verify in 3D viewer
+- ✅ Extract a UE2 static mesh, export to FBX (sees real/`PD_Hell.un2` is pre-112 so validation uses the synthetic v128 package; a true UT2004 static asset is still wanted)
+- ⏳ Extract a UT2004 static mesh, export to glTF, verify in 3D viewer
 - Extract a UE1 skeletal mesh (UT99 player model), verify bone hierarchy matches
 - Convert UE2 static mesh to UE4, load in editor, verify vertex count and material slots

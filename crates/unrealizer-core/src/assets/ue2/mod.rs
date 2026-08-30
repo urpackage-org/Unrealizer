@@ -8,6 +8,7 @@
 
 mod anim;
 mod mesh;
+mod static_mesh;
 
 // UE1/UE2 share the `UTexture` reader (see `assets::texture`).
 pub use crate::assets::texture::{
@@ -68,4 +69,10 @@ pub fn read_skeletal_mesh(pkg: &Package, data: &[u8]) -> Result<crate::ir::IrSke
     let export = find_export(pkg, "SkeletalMesh")?;
     let (mesh, _) = mesh::parse_skeletal_mesh(pkg, export, data)?;
     Ok(mesh)
+}
+
+/// Read a standalone UE2 `StaticMesh` export (for static-mesh export).
+pub fn read_static_mesh(pkg: &Package, data: &[u8]) -> Result<crate::ir::IrSkeletalMesh> {
+    let export = find_export(pkg, "StaticMesh")?;
+    static_mesh::parse_static_mesh(pkg, export, data)
 }

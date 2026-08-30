@@ -19,6 +19,9 @@ cargo build                    # Build all crates
 cargo test                     # Run all tests
 cargo run -p unrealizer-cli -- info <package>   # Dump package metadata
 cargo run -p unrealizer-cli -- list <package>   # List package exports
+cargo run -p unrealizer-cli -- export <pkg> -o out.gltf  # Character (UE1-3) -> glTF
+cargo run -p unrealizer-cli -- export-mesh <pkg> -o out.fbx  # UE2 StaticMesh -> FBX
+cargo run -p unrealizer-cli -- export-texture <pkg> [obj] -o out.png  # Texture -> PNG/TGA/EXR
 cargo run -p unrealizer-cli -- convert <src> --target ue4 -o <out>  # Convert
 ```
 

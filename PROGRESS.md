@@ -103,7 +103,15 @@ CPU-copy platform data.
 
 - UE1–UE3 skeletal meshes → IR → glTF (tested)
 - UE1 vertex meshes (`.3d`) → IR → glTF with morph targets (tested)
-- UE2/UE3 static meshes, UE4/UE5 meshes, collision, LODs, FBX: not started
+- UE2 `UStaticMesh` → IR (float vertex/UV streams, sections, dropped kDOP
+  collision tail) → FBX 7.4 ASCII (`assets/ue2/static_mesh.rs`,
+  `export/fbx.rs`, `unrealizer export-mesh`; validated against a synthetic
+  v128 package — the real `PD_Hell.un2` on disk is Unreal II v110, the
+  pre-112 layout UEViewer itself skips)
+- FBX exporter handles static and skinned meshes from `IrSkeletalMesh`
+  (unit-tested both paths)
+- UE3/UE4/UE5 static meshes, collision hulls (kDOP → IR), character→FBX:
+  not started (see `stages/03-geometry/CONTEXT.md`)
 
 ## Stage 04 — Animation: 🟡 Partial (out of sequence)
 

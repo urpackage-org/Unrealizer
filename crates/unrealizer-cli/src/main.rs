@@ -29,6 +29,14 @@ enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Export a standalone mesh (UE2 StaticMesh) to FBX 7.4
+    ExportMesh {
+        /// Path to a .ukx/.un2 package containing a StaticMesh
+        package: PathBuf,
+        /// Output .fbx path
+        #[arg(short, long)]
+        output: PathBuf,
+    },
     /// Export a UE1 vertex mesh (*_d.3d + *_a.3d) to glTF 2.0
     ExportMesh3d {
         /// Path to the *_d.3d data file (the sibling *_a.3d is read alongside)
@@ -66,6 +74,7 @@ fn main() -> anyhow::Result<()> {
         Command::Info { package } => commands::info::run(&package),
         Command::List { package } => commands::list::run(&package),
         Command::Export { package, output } => commands::export::run(&package, &output),
+        Command::ExportMesh { package, output } => commands::export_mesh::run(&package, &output),
         Command::ExportMesh3d { data, output } => commands::export_mesh3d::run(&data, &output),
         Command::ExportTexture {
             package,

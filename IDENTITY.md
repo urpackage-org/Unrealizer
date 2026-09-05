@@ -23,6 +23,13 @@ Unrealizer bridges 25 years of Unreal Engine format evolution. Where existing to
 | `shared/` | Cross-stage resources: test package sources, conversion rules. |
 | `crates/` | Rust source code (unrealizer-core, unrealizer-cli, unrealizer-gui). |
 | `test-assets/` | Git LFS: real game package samples for testing. |
+| `docs/` | Design notes and format research written during development. |
+| `import/` | Scratch area for source packages being brought in for conversion. |
+| `README.md` | Public-facing project overview. |
+| `PROGRESS.md` | Running status of the eight development stages. |
+| `Cargo.toml` / `Cargo.lock` | Rust workspace manifest and lockfile. |
+| `.github/` | CI workflows. |
+| `target/` | Cargo build output — generated, never edit. |
 
 ## Crate structure
 
@@ -30,7 +37,7 @@ Unrealizer bridges 25 years of Unreal Engine format evolution. Where existing to
 |-------|---------|
 | `unrealizer-core` | Library. All parsing, conversion, and serialization logic. |
 | `unrealizer-cli` | CLI binary. Commands: info, list, export, convert, batch, pack. |
-| `unrealizer-gui` | GUI application (future, Stage 08). |
+| `unrealizer-gui` | GUI application — **not yet created on disk**; planned for Stage 08. |
 
 ## Reference projects
 

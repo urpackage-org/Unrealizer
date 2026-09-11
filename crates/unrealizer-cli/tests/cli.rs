@@ -97,6 +97,21 @@ fn info_prints_package_metadata() {
     assert!(stdout.contains("Names: 5"));
     assert!(stdout.contains("Exports: 1"));
     assert!(stdout.contains("Imports: 1"));
+
+    // --json mode returns structured output.
+    let json_out = Command::new(bin())
+        .arg("--json")
+        .arg("info")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(json_out.status.success());
+    let json_stdout = String::from_utf8_lossy(&json_out.stdout);
+    let json: serde_json::Value = serde_json::from_str(&json_stdout).unwrap();
+    assert_eq!(json["generation"], "UE1");
+    assert_eq!(json["names"], 5);
+    assert_eq!(json["exports"], 1);
+    assert_eq!(json["imports"], 1);
 }
 
 #[test]
@@ -114,6 +129,20 @@ fn list_prints_exports_with_resolved_class_names() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("MyTex"));
     assert!(stdout.contains("Texture"));
+
+    // --json mode returns structured output.
+    let json_out = Command::new(bin())
+        .arg("--json")
+        .arg("list")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(json_out.status.success());
+    let json_stdout = String::from_utf8_lossy(&json_out.stdout);
+    let json: serde_json::Value = serde_json::from_str(&json_stdout).unwrap();
+    let first = &json["exports"][0];
+    assert_eq!(first["object"], "MyTex");
+    assert_eq!(first["class"], "Texture");
 }
 
 #[test]

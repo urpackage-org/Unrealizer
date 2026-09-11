@@ -1,5 +1,16 @@
 # Conventions
 
+## Unrealizer v1 scope (locked)
+
+- **Modern hub:** UE4/UE5 as the first real package target (forward-friendly, AI/MCP-relevant).
+- **Interchange:** glTF / FBX / PNG as the universal step (skinned FBX in M2).
+- **Readers:** UE1–UE5, with UC2/UT99/UE2/UE3 character + texture paths validated against real game assets.
+- **Convert directions prioritized:** UC2→UT3 (UE2→UE3), UT99→UT2004 (UE1→UE2), and “anything → modern hub / interchange”.
+- **Interfaces:** CLI + JSON mode for AI/automation, Tauri GUI with package browser + texture/3D preview for humans (GUI after CLI core).
+- **Honesty:** every conversion carries a fidelity/warning note; early package writes may still need editor-side cleanup.
+- **Writer surface:** target-package writers live under `convert/write/<engine>` and are reached through library entry points (`convert_material`, `convert_texture`) that the CLI and GUI both call; `ConvertedPackage` is the shared builder.
+- **UE4/UE5 writer:** `convert/write/ue45.rs` serializes a `ConvertedPackage` into a re-parseable `.uasset` (header + name table + export table + import table position); per-export serialized payloads are placeholders until uobject serialization is added per asset type.
+
 ## Rust style
 
 - Edition 2021, stable toolchain

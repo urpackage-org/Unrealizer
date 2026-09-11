@@ -73,6 +73,47 @@ impl Package {
         Ok((package, data))
     }
 
+    /// Find an export entry by object name (case-insensitive).
+    pub fn export_by_name(&self, name: &str) -> Option<&ExportEntry> {
+        self.exports
+            .iter()
+            .find(|e| e.object_name.eq_ignore_ascii_case(name))
+    }
+
+    /// Read a texture export by name, dispatching to the per-engine reader.
+    ///
+    /// This is the public entry point the convert path uses. It resolves the
+    /// export by name, then calls the generation-aware `assets::read_texture`
+    /// with the raw package bytes.
+    pub fn texture_by_name(
+        &self,
+        name: &str,
+        raw: &[u8],
+    ) -> Result<crate::ir::texture::IrTexture> {
+        let idx = self
+            .exports
+            .iter()
+            .position(|e| e.object_name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| crate::error::ParseError::MissingExport { name: name.into() })?;
+        crate::assets::read_texture(raw, self, idx)
+    }
+
+    /// Read a material export by name.
+    ///
+    /// Not implemented yet: material readers for UE1-UE5 do not exist in this
+    /// commit. Once they do, this becomes the public entry point the convert
+    /// path uses.
+    pub fn material_by_name(
+        &self,
+        _name: &str,
+        _raw: &[u8],
+    ) -> Result<crate::ir::material::IrMaterial> {
+        Err(crate::error::ParseError::NotImplemented {
+            offset: 0,
+            message: "material reading is not implemented yet".into(),
+        })
+    }
+
     /// Decompresses one entry from the package's UE3 compressed-chunk
     /// table against the raw file bytes it was read from. See the codec
     /// notes in `compression/mod.rs`, particularly for LZX.
@@ -92,14 +133,14 @@ impl Package {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::binary::BinaryWriter;
     use crate::package::compact_index::write_compact_index;
     use crate::package::header::PACKAGE_FILE_TAG;
     use crate::package::primitives::write_fstring_compact;
 
-    fn build_minimal_ue1_package() -> Vec<u8> {
+    pub fn build_minimal_ue1_package() -> Vec<u8> {
         // Header (UE1 v68: no folder name; GUID + generation count tail)
         let mut w = BinaryWriter::new();
         w.write_u32(PACKAGE_FILE_TAG);

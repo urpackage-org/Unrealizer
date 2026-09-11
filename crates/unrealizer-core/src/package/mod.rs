@@ -20,4 +20,19 @@ pub use import_table::ImportEntry;
 pub use name_table::NameTableEntry;
 pub use object_ref::ObjectRef;
 pub use package_file::Package;
+#[cfg(test)]
+#[cfg(test)]
+pub use package_file::tests::build_minimal_ue1_package;
 pub use property_tag::{read_property_list, read_property_list_ue4, PropertyTag};
+
+use std::path::Path;
+
+/// Open a package from a path, returning just the parsed `Package`.
+///
+/// For UE4/5 paired files, this automatically concatenates the companion
+/// `.uexp` if it exists. The raw bytes are discarded here because callers
+/// that need them (e.g. export paths) should use `Package::open` directly.
+pub fn read_package(path: &Path) -> std::io::Result<Package> {
+    let (pkg, _raw) = Package::open(path)?;
+    Ok(pkg)
+}

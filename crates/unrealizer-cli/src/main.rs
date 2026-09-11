@@ -11,6 +11,10 @@ mod commands;
     about = "Universal Unreal Engine asset conversion tool"
 )]
 struct Cli {
+    /// Emit structured JSON to stdout instead of human-oriented text.
+    #[arg(long, global = true, hide = true)]
+    json: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -18,49 +22,64 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Dump package header metadata
-    Info { package: PathBuf },
+    Info {
+        package: PathBuf,
+    },
     /// List package exports
-    List { package: PathBuf },
+    List {
+        package: PathBuf,
+    },
+    /// Browse a package: structured summary + per-export metadata
+    Browse {
+        /// Path to any .u/.ukx/.upk/.uasset/.utx package
+        package: PathBuf,
+        /// Export name or index to inspect in detail (optional)
+        #[arg(long)]
+        object: Option<String>,
+    },
+    /// Convert an asset to another format or engine package
+    Convert {
+        /// Path to the source package
+        source: PathBuf,
+        /// What to convert (auto-detected from the package when omitted)
+        #[arg(long)]
+        asset: Option<String>,
+        /// Target format/engine
+        #[arg(long)]
+        to: String,
+        /// Output path (file or directory depending on target)
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Emit a machine-readable conversion report alongside the output
+        #[arg(long)]
+        report: Option<PathBuf>,
+    },
     /// Export a character (skeletal mesh + skeleton + animation) to glTF 2.0
     Export {
-        /// Path to a .u/.ukx/.upk/.uasset package containing a character
         package: PathBuf,
-        /// Output .gltf path (a sibling .bin buffer is written alongside)
         #[arg(short, long)]
         output: PathBuf,
     },
     /// Export a standalone mesh (UE2 StaticMesh) to FBX 7.4
     ExportMesh {
-        /// Path to a .ukx/.un2 package containing a StaticMesh
         package: PathBuf,
-        /// Output .fbx path
         #[arg(short, long)]
         output: PathBuf,
     },
     /// Export a UE1 vertex mesh (*_d.3d + *_a.3d) to glTF 2.0
     ExportMesh3d {
-        /// Path to the *_d.3d data file (the sibling *_a.3d is read alongside)
         data: PathBuf,
-        /// Output .gltf path (a sibling .bin buffer is written alongside)
         #[arg(short, long)]
         output: PathBuf,
     },
     /// Export a texture from a package to PNG, TGA, or EXR
     ExportTexture {
-        /// Path to a .utx/.u/.upk/.uasset package containing a texture
         package: PathBuf,
-        /// Export name (as shown by `list`) or export index; defaults to the
-        /// first texture for UE1/UE2
         object: Option<String>,
-        /// Output path (or output directory when --all is set); the extension
-        /// selects the format (.png, .tga, .exr)
         #[arg(short, long)]
         output: PathBuf,
-        /// Export every texture in the package, writing <name>.png per export
-        /// (UE1/UE2 only)
         #[arg(long)]
         all: bool,
-        /// Mip level to export (0 = full resolution)
         #[arg(long, default_value_t = 0)]
         mip: usize,
     },
@@ -71,8 +90,16 @@ fn main() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
     match cli.command {
-        Command::Info { package } => commands::info::run(&package),
-        Command::List { package } => commands::list::run(&package),
+        Command::Info { package } => commands::info::run(&package, cli.json),
+        Command::List { package } => commands::list::run(&package, cli.json),
+        Command::Browse { package, object } => commands::browse::run(&package, object.as_deref(), cli.json),
+        Command::Convert {
+            source,
+            asset,
+            to,
+            output,
+            report,
+        } => commands::convert::run(&source, asset.as_deref(), &to, &output, report.as_deref(), cli.json),
         Command::Export { package, output } => commands::export::run(&package, &output),
         Command::ExportMesh { package, output } => commands::export_mesh::run(&package, &output),
         Command::ExportMesh3d { data, output } => commands::export_mesh3d::run(&data, &output),

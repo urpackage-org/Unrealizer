@@ -1,6 +1,14 @@
 //! Texture conversion helpers: mipmap regeneration for now (target-format
 //! re-encoding lives in `codecs::texture`, called directly by asset
 //! serializers once those exist).
+//!
+//! Source pixel-format provenance for `Format`-less UC2/UE2 textures is
+//! intentionally **not** re-derived here: that inference already lives once in
+//! `assets::texture::infer_format` (4Bpp→RGBA8, 3Bpp→RGB8, 1Bpp→P8,
+//! block-aligned→DXT1, palette-less P8→grayscale ramp), validated by the
+//! `UC2Characters.utx` / `UC2PlayerPictures.utx` work. The convert path
+//! records provenance through `ConvertedPackage::with_provenance` instead of
+//! pretending `generate_mip_chain` is the place that resolves source format.
 
 use image::{imageops, RgbaImage};
 

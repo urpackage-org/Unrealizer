@@ -122,3 +122,29 @@ CPU-copy platform data.
 ## Stages 05–08 — Not started
 
 Materials, audio, archives/batch, and integration/GUI.
+
+### v1 CLI surface — M1 (done)
+
+- New CLI commands `unrealizer browse` and `unrealizer convert`, both with `--json` output mode for AI/automation use.
+- `IrMaterial` added to the IR layer (`ir/material.rs`) and a conversion stub module (`convert/material.rs`) so materials have a place to live before the first target-package writer.
+- `info`/`list` honor the new `--json` flag.
+- Test suite added for `browse`/`convert` dispatch and JSON output.
+
+### v1 writer skeleton — M2 start (done)
+
+- `ConvertedPackage` builder added in `convert/write/mod.rs`: shared in-memory bag for a target-engine package under construction (target, source path, warnings/errors, body bytes, export entries, fidelity note).
+- UE4/UE5 package writer skeleton in `convert/write/ue45.rs`: `write_material` and `write_texture` entry points that validate inputs against the IR surface, record a clear “not implemented yet” fidelity note, and write an empty/placeholder body so the CLI and GUI can exercise the path without crashing.
+- Library re-exports: `ConvertedPackage`, `write_material`, `write_texture`, `convert_material`, `convert_texture` from `unrealizer_core` so the CLI and GUI call the same surface.
+- `convert_material` / `convert_texture` dispatcher in `convert/mod.rs` routes to the `ue45` writer; unknown targets return a clear `NotImplemented` error.
+- `Package` helpers for the convert path: `export_by_name`, `texture_by_name(package, raw, name)`, `material_by_name` (stub, not-implemented), and a top-level `package::read_package` helper. New error variants `MissingExport` and `NotImplemented` added to `ParseError`.
+- CLI `convert --target ue45` now opens the source package, routes the first export through the library, and writes the converted package to `--output` (or reports a clear note when the path is not implemented for that asset type).
+- `supported_targets()` updated to list `ue45`; test updated accordingly.
+
+### UE4/UE5 package writer body — M2 (done)
+
+- Real UE4/UE5 `.uasset` serialization in `convert/write/ue45.rs`: writes a full `FPackageFileSummary` header (modern -7 legacy file version, optimized custom-version container, folder name, package flags, name/export/import counts and offsets, depends offset), a name table (fixed-length FStrings), an export table (one entry per `ExportEntry`, with placeholder compact indices/flags/serial size), and an empty import table.
+- `write_package(&ConvertedPackage) -> Result<Vec<u8>>` is the core entry point: builds the header with backpatched offsets (total header size, name offset, export offset, import offset), writes the name table, writes the export table, and writes the import table position.
+- `materialize_material` / ` materialize_texture` build a `ConvertedPackage` from an `IrMaterial` / `IrTexture` with a minimal name table and a placeholder export entry; `write_material` / `write_texture` combine materialization + `write_package` and stash the bytes in the package body.
+- The written packages parse back through the existing `Package::parse` path (header + name table + export table round-trip; export entries carry placeholder indices so the parser doesn't choke — real name/index wiring comes with per-export uobject serialization).
+- Test suite: writer produces the package tag, produces bytes large enough for header+name+export tables, material/texture write paths return a package with a body and a fidelity note, and the material/texture round-trip writes are structurally consistent.
+- Known v1 limitation documented in-code: export table indices are placeholders (0); real name/index wiring and per-export serialized payloads come when uobject serialization is added per asset type.

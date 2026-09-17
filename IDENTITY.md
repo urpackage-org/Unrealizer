@@ -20,8 +20,9 @@ Unrealizer bridges 25 years of Unreal Engine format evolution. Where existing to
 | `CONTEXT.md` | Task router. Start here to find the right stage. |
 | `_config/` | Shared rules: conventions, glossary, format versions, prior art references. |
 | `stages/` | ICM development stages (01-foundation through 08-integration). |
-| `shared/` | Cross-stage resources: test package sources, conversion rules. |
+| `shared/` | Cross-stage resources: test package sources, conversion rules, milestone close (`documentation-maintenance.md`). |
 | `crates/` | Rust source code (unrealizer-core, unrealizer-cli, unrealizer-gui). |
+| `scripts/` | Agent/dev helpers: `probe-package.py`, `ask_canon.sh`, `texture-audit.sh`. |
 | `test-assets/` | Git LFS: real game package samples for testing. |
 | `docs/` | Design notes and format research written during development. |
 | `import/` | Scratch area for source packages being brought in for conversion. |

@@ -2,6 +2,15 @@
 
 Where to obtain real game packages for testing, per engine generation.
 
+## In this repo
+
+| Engine | Path | Notes |
+|---|---|---|
+| UE1 | `test-assets/ue1/Male1Skins.utx`, `UPak.u`, … | P8 skins; PNG round-trip |
+| UE2 | `test-assets/T_CharacterSkins.utx`, `Glands.utx` | Present; not the Stage 02 DXT5 audit |
+| UE3 | `test-assets/CH_Krall_Cine.upk` | UT3 v512. Parses. No `Texture2D` exports (composites + imported textures). Need a UDK/UT3 texture `.upk` for the DXT5 audit. |
+| UE4/5 | `test-assets/ue4/`, `ue5/` | Empty placeholders. Cooked writer round-trips through our reader. |
+
 ## UE1
 
 - UT99 bonus packs: freely distributed by Epic, available from community mirrors

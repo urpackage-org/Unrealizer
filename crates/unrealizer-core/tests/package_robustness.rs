@@ -18,7 +18,12 @@ use unrealizer_core::package::{EngineGeneration, Package, PACKAGE_FILE_TAG};
 ///
 /// Table order is header -> imports -> names -> exports; the compact-index
 /// readers seek to each table by absolute offset, so the order is arbitrary.
-fn build_compact_package(version: u16, is_ue3: bool, class_name: &str, object_name: &str) -> Vec<u8> {
+fn build_compact_package(
+    version: u16,
+    is_ue3: bool,
+    class_name: &str,
+    object_name: &str,
+) -> Vec<u8> {
     let names = ["None", "Core", "Class", class_name, object_name];
 
     let mut w = BinaryWriter::new();
@@ -188,7 +193,10 @@ fn assert_parses(label: &str, bytes: &[u8], generation: EngineGeneration, object
     assert_eq!(pkg.header.generation, generation, "{label}: generation");
     assert_eq!(pkg.imports.len(), 1, "{label}: import count");
     assert_eq!(pkg.exports.len(), 1, "{label}: export count");
-    assert_eq!(pkg.exports[0].object_name, object_name, "{label}: export object");
+    assert_eq!(
+        pkg.exports[0].object_name, object_name,
+        "{label}: export object"
+    );
 }
 
 #[test]
@@ -207,7 +215,7 @@ fn parses_one_package_per_engine_generation() {
     );
     assert_parses(
         "UE3",
-        &build_compact_package(500, true, "SkeletalMesh", "MyMesh3"),
+        &unrealizer_core::package::fixtures::minimal_ue3_package(500, "SkeletalMesh", "MyMesh3"),
         EngineGeneration::Ue3,
         "MyMesh3",
     );
@@ -229,10 +237,22 @@ fn parses_one_package_per_engine_generation() {
 fn truncation_at_every_offset_errors_across_all_generations() {
     let fixtures: [(&str, Vec<u8>); 5] = [
         ("UE1", build_compact_package(68, false, "Texture", "MyTex1")),
-        ("UE2", build_compact_package(126, false, "StaticMesh", "MyMesh2")),
-        ("UE3", build_compact_package(500, true, "SkeletalMesh", "MyMesh3")),
-        ("UE4", build_ue4_5_package(-7, 522, 0, "StaticMesh", "MyCube4")),
-        ("UE5", build_ue4_5_package(-8, 0, 1012, "SkeletalMesh", "MyMesh5")),
+        (
+            "UE2",
+            build_compact_package(126, false, "StaticMesh", "MyMesh2"),
+        ),
+        (
+            "UE3",
+            unrealizer_core::package::fixtures::minimal_ue3_package(500, "SkeletalMesh", "MyMesh3"),
+        ),
+        (
+            "UE4",
+            build_ue4_5_package(-7, 522, 0, "StaticMesh", "MyCube4"),
+        ),
+        (
+            "UE5",
+            build_ue4_5_package(-8, 0, 1012, "SkeletalMesh", "MyMesh5"),
+        ),
     ];
 
     for (label, bytes) in fixtures {

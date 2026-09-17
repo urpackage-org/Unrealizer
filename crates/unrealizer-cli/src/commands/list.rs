@@ -1,11 +1,32 @@
 use std::path::Path;
 
 use anyhow::Context;
+use std::io::Write;
 use unrealizer_core::package::{ObjectRef, Package};
 
-pub fn run(package_path: &Path) -> anyhow::Result<()> {
+pub fn run(package_path: &Path, json: bool) -> anyhow::Result<()> {
     let (package, _raw) = Package::open(package_path)
         .with_context(|| format!("failed to open {}", package_path.display()))?;
+
+    if json {
+        let out = ListJson {
+            package: package_path.display().to_string(),
+            exports: package
+                .exports
+                .iter()
+                .enumerate()
+                .map(|(i, export)| ListEntry {
+                    index: i,
+                    class: resolve_class_name(&package, export.class),
+                    object: export.object_name.clone(),
+                })
+                .collect(),
+        };
+        let mut out_handle = std::io::stdout();
+        serde_json::to_writer_pretty(&mut out_handle, &out)?;
+        out_handle.write_all(b"\n")?;
+        return Ok(());
+    }
 
     println!("{:<6} {:<32} Object Name", "Index", "Class");
     for (i, export) in package.exports.iter().enumerate() {
@@ -14,6 +35,19 @@ pub fn run(package_path: &Path) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct ListJson {
+    package: String,
+    exports: Vec<ListEntry>,
+}
+
+#[derive(serde::Serialize)]
+struct ListEntry {
+    index: usize,
+    class: String,
+    object: String,
 }
 
 fn resolve_class_name(package: &Package, class: ObjectRef) -> String {

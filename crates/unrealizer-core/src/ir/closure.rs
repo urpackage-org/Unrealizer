@@ -1,0 +1,97 @@
+//! Character closure: the set of assets that must move together for a usable
+//! character, plus a manifest mapping source objects to resolved/required targets.
+
+use crate::ir::{IrCharacter, IrTexture};
+
+/// Source of a character closure.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CharacterSource {
+    /// A UE1 (UT99) package.
+    Ue1Package {
+        path: String,
+        package_name: String,
+        object_name: Option<String>,
+    },
+    /// A UE2 (UT2004) package.
+    Ue2Package {
+        path: String,
+        package_name: String,
+        object_name: Option<String>,
+    },
+    /// A legacy UE1 vertex-mesh pair (*_d.3d + *_a.3d).
+    Ue1VertexMesh {
+        data_path: String,
+        anim_path: String,
+        object_name: Option<String>,
+    },
+}
+
+/// A fully-resolved character closure ready for conversion.
+#[derive(Debug, Clone)]
+pub struct CharacterClosure {
+    pub source: CharacterSource,
+    pub character: IrCharacter,
+    /// Skin textures referenced by the mesh's material slots, in slot order.
+    pub textures: Vec<Option<IrTexture>>,
+    /// Materials built from legacy fixed-function intent, in slot order.
+    pub materials: Vec<Option<IrMaterial>>,
+    /// Optional audio assets selected explicitly; empty until audio is in scope.
+    pub optional_audio: Vec<String>,
+    pub manifest: ClosureManifest,
+    pub report: crate::ir::fidelity::FidelityReport,
+}
+
+/// Minimal material IR used by the closure layer before the full material module
+/// is fleshed out for conversion.
+#[derive(Debug, Clone)]
+pub struct IrMaterial {
+    pub name: String,
+    pub texture_refs: Vec<String>,
+    pub poly_flags: u32,
+    pub fidelity_note: Option<String>,
+}
+
+/// A manifest entry describing one source object's disposition in the target.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ClosureManifestEntry {
+    pub source_name: String,
+    pub source_class: String,
+    pub required: bool,
+    pub target_name: Option<String>,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ClosureManifest {
+    pub entries: Vec<ClosureManifestEntry>,
+}
+
+impl CharacterClosure {
+    pub fn new(source: CharacterSource, character: IrCharacter) -> Self {
+        let report = crate::ir::fidelity::FidelityReport::new(
+            source_description(&source),
+            "ir",
+        );
+        Self {
+            source,
+            character,
+            textures: Vec::new(),
+            materials: Vec::new(),
+            optional_audio: Vec::new(),
+            manifest: ClosureManifest { entries: Vec::new() },
+            report,
+        }
+    }
+
+    pub fn mesh_materials(&self) -> &[Option<IrMaterial>] {
+        &self.materials
+    }
+}
+
+fn source_description(source: &CharacterSource) -> String {
+    match source {
+        CharacterSource::Ue1Package { path, .. } => format!("ue1: {path}"),
+        CharacterSource::Ue2Package { path, .. } => format!("ue2: {path}"),
+        CharacterSource::Ue1VertexMesh { data_path, .. } => format!("ue1_vertex: {data_path}"),
+    }
+}

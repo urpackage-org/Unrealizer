@@ -42,6 +42,43 @@ const VERSION_HAS_ARCHETYPE: i32 = 241;
 /// `header.rs` module doc comment.
 const UE4_EXPORT_ENTRY_MIN_BYTES: u64 = 44;
 
+/// UEViewer: `TMap<FName,int> ComponentMap` dropped at package version 543.
+const VERSION_COMPONENT_MAP_REMOVED: i32 = 543;
+const VERSION_EXPORT_FLAGS: i32 = 247;
+const VERSION_NET_OBJECTS_AND_GUID: i32 = 322;
+const VERSION_EXPORT_UNK6C: i32 = 475;
+
+fn skip_ue3_export_tail(r: &mut BinaryReader, version: i32) -> Result<()> {
+    if version < VERSION_COMPONENT_MAP_REMOVED {
+        let count = r.read_i32()?;
+        if !(0..=64).contains(&count) {
+            return Err(crate::error::ParseError::InvalidData {
+                offset: r.position(),
+                message: format!("implausible UE3 ComponentMap count {count}"),
+            });
+        }
+        r.skip(count as usize * 12)?;
+    }
+    if version >= VERSION_EXPORT_FLAGS {
+        r.skip(4)?;
+    }
+    if version >= VERSION_NET_OBJECTS_AND_GUID {
+        let net_count = r.read_i32()?;
+        if !(0..=1024).contains(&net_count) {
+            return Err(crate::error::ParseError::InvalidData {
+                offset: r.position(),
+                message: format!("implausible UE3 NetObjectCount {net_count}"),
+            });
+        }
+        r.skip(net_count as usize * 4)?;
+        r.skip(16)?;
+    }
+    if version >= VERSION_EXPORT_UNK6C {
+        r.skip(4)?;
+    }
+    Ok(())
+}
+
 pub fn read_export_table(
     r: &mut BinaryReader,
     header: &PackageHeader,
@@ -89,37 +126,43 @@ pub fn read_export_table(
             }
         }
         EngineGeneration::Ue3 => {
-            // NOTE: pre-validation UE3 layout (ClassIndex/SuperIndex/
-            // PackageIndex/Archetype should be plain int32 here; UE3 does not
-            // use FCompactIndex at all, and has several further fields).
+            // UEViewer `FObjectExport::Serialize3`: int32 package indices and
+            // FName (index+number), 64-bit flags from version 195, then a
+            // version-gated tail (ComponentMap until 543, ExportFlags,
+            // NetObjectCount+Guid, U3unk6C). Validated against UT3
+            // `CH_Krall_Cine.upk` (version 512, 59 exports of 72 bytes).
             for _ in 0..count {
-                let class = ObjectRef::from_raw(read_compact_index(r)?);
-                let super_field = ObjectRef::from_raw(read_compact_index(r)?);
-                let outer = ObjectRef::from_raw(read_compact_index(r)?);
+                let class = ObjectRef::from_raw(r.read_i32()?);
+                let super_field = ObjectRef::from_raw(r.read_i32()?);
+                let outer = ObjectRef::from_raw(r.read_i32()?);
                 let name_offset = r.position();
+                let name_idx = r.read_i32()?;
+                let _name_number = r.read_i32()?;
                 let object_name = names
-                    .get(read_compact_index(r)?.max(0) as usize)
+                    .get(name_idx.max(0) as usize)
                     .map(|n| n.name.clone())
                     .ok_or_else(|| crate::error::ParseError::InvalidData {
                         offset: name_offset,
                         message: "export object name index out of range".into(),
                     })?;
                 let archetype = if header.version >= VERSION_HAS_ARCHETYPE {
-                    ObjectRef::from_raw(read_compact_index(r)?)
+                    ObjectRef::from_raw(r.read_i32()?)
                 } else {
                     ObjectRef::Null
                 };
-                let flags = if header.version >= VERSION_64BIT_OBJECT_FLAGS {
+                let flags = if header.version >= VERSION_64BIT_OBJECT_FLAGS || header.version >= 195
+                {
                     r.read_u64()?
                 } else {
                     r.read_u32()? as u64
                 };
-                let serial_size = read_compact_index(r)? as i64;
-                let serial_offset = if serial_size != 0 {
-                    read_compact_index(r)? as i64
+                let serial_size = r.read_i32()? as i64;
+                let serial_offset = if serial_size != 0 || header.version >= 249 {
+                    r.read_i32()? as i64
                 } else {
                     0
                 };
+                skip_ue3_export_tail(r, header.version)?;
 
                 exports.push(ExportEntry {
                     class,

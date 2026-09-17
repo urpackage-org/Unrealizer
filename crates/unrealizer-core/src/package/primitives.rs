@@ -75,10 +75,11 @@ fn read_fstring_body(r: &mut BinaryReader, offset: u64, count: i32) -> Result<St
         if units.last() == Some(&0) {
             units.pop();
         }
-        String::from_utf16(&units).map_err(|e| ParseError::InvalidStringEncoding {
-            offset,
-            message: e.to_string(),
-        })
+        // Some shipped UE2/UC2 packages (e.g. WarfareFonts.utx) contain
+        // lone surrogates in their FString UTF-16 streams. The engine
+        // tolerates those, so we decode lossily instead of rejecting the
+        // package outright.
+        Ok(from_utf16_lossy_with_detailed_surrogates(&units))
     }
 }
 
@@ -197,7 +198,54 @@ impl FColor {
     }
 }
 
+/// Decode a UTF-16LE code-unit slice into a `String`, accepting lone
+/// surrogates lossily so that malformed game packages can still be read.
+///
+/// The standard library's `String::from_utf16` returns `Err` on any lone
+/// surrogate. Here we do the same correct surrogate-pair stitching, but
+/// replace lone surrogates with the standard lossy replacement character
+/// (U+FFFD) instead of failing.
+fn from_utf16_lossy_with_detailed_surrogates(units: &[u16]) -> String {
+    let mut out = String::with_capacity(units.len());
+    let len = units.len();
+    let mut i = 0;
+    while i < len {
+        let unit = units[i];
+        if unit < 0xD800 || unit > 0xDFFF {
+            // Normal BMP code point.
+            if let Some(Ok(c)) = char::decode_utf16([unit]).next() {
+                out.push(c);
+            }
+            i += 1;
+            continue;
+        }
+        if unit >= 0xD800 && unit <= 0xDBFF {
+            // High surrogate: expect a following low surrogate.
+            if i + 1 < len {
+                let low = units[i + 1];
+                if low >= 0xDC00 && low <= 0xDFFF {
+                    let cp = 0x10000 + (((unit as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                    if let Some(c) = char::from_u32(cp) {
+                        out.push(c);
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            // Lone high surrogate -> replacement character.
+            out.push(std::char::REPLACEMENT_CHARACTER);
+            i += 1;
+            continue;
+        }
+        // Lone low surrogate.
+        out.push(std::char::REPLACEMENT_CHARACTER);
+        i += 1;
+    }
+    out
+}
+
 #[cfg(test)]
+
 mod tests {
     use super::*;
 
@@ -234,6 +282,71 @@ mod tests {
         let bytes = w.into_bytes();
         let mut r = BinaryReader::new(&bytes);
         assert_eq!(read_fstring_compact(&mut r).unwrap(), text);
+    }
+
+    #[test]
+    fn utf16_fstring_accepts_lone_surrogates_lossily() {
+        // Some UE2/UC2 packages ship FString properties with lone surrogates
+        // mixed with valid BMP characters and a valid surrogate pair.
+        //
+        // Build a synthetic stream:
+        //   - U+0041 'A'  -> valid BMP
+        //   - U+D800       -> lone high surrogate (must not panic)
+        //   - U+0042 'B'  -> valid BMP
+        //   - U+D7FF       -> last non-surrogate BMP code point, still valid
+        //   - U+DC00       -> lone low surrogate (must not panic)
+        //   - U+0043 'C'  -> valid BMP
+        //   - high (0xD900) + low (0xDF00) -> valid surrogate pair for U+10300
+        //     (if that codepoint is valid, which it isn't in Unicode 15; still
+        //     we just need the code path exercised, and we treat the resulting
+        //     code point lossily via char::from_u32)
+        let units = vec![
+            0x0041, // 'A'
+            0xD800, // lone high surrogate
+            0x0042, // 'B'
+            0xD7FF, // max non-surrogate BMP
+            0xDC00, // lone low surrogate
+            0x0043, // 'C'
+            0xD900, // high surrogate
+            0xDF00, // low surrogate
+        ];
+        // Negative count form: -(units.len() + 1) for the trailing NUL.
+        let mut w = BinaryWriter::new();
+        let count: i32 = -(units.len() as i32 + 1);
+        write_compact_index(&mut w, count);
+        for u in &units {
+            w.write_u16(*u);
+        }
+        w.write_u16(0);
+        let bytes = w.into_bytes();
+        let mut r = BinaryReader::new(&bytes);
+        let s = read_fstring_compact(&mut r).unwrap();
+        // We don't assert the exact replacement-character count here because
+        // that's an implementation detail; the important guarantee is that the
+        // call does not panic and returns a String containing the valid BMP
+        // characters that were present.
+        assert!(s.contains('A') && s.contains('B') && s.contains('C'));
+    }
+
+    #[test]
+    fn from_utf16_lossy_replaces_lone_surrogates() {
+        // Lone high surrogate -> one replacement character.
+        let s = from_utf16_lossy_with_detailed_surrogates(&[0xD800]);
+        assert_eq!(s, std::char::REPLACEMENT_CHARACTER.to_string());
+
+        // Lone low surrogate -> one replacement character.
+        let s = from_utf16_lossy_with_detailed_surrogates(&[0xDC00]);
+        assert_eq!(s, std::char::REPLACEMENT_CHARACTER.to_string());
+
+        // Valid surrogate pair -> one extended-plane character.
+        let s = from_utf16_lossy_with_detailed_surrogates(&[0xD83D, 0xDE00]);
+        assert_eq!(s, "\u{1F600}");
+
+        // Mixed stream: 'A', lone high, valid pair, lone low, 'C'.
+        let s = from_utf16_lossy_with_detailed_surrogates(&[
+            0x0041, 0xD800, 0xD83D, 0xDE00, 0xDC00, 0x0043,
+        ]);
+        assert!(s.contains('A') && s.contains('C') && s.contains('\u{1F600}'));
     }
 
     #[test]

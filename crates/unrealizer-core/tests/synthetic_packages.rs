@@ -9,8 +9,8 @@
 
 use unrealizer_core::assets::common::PkgReader;
 use unrealizer_core::binary::{BinaryWriter, Endianness};
-use unrealizer_core::package::compact_index::write_compact_index;
-use unrealizer_core::package::primitives::write_fstring_compact;
+use unrealizer_core::package::fixtures::write_ue3_export_tail;
+use unrealizer_core::package::primitives::write_fstring_fixed;
 use unrealizer_core::package::{Package, PACKAGE_FILE_TAG};
 
 /// Builds a UE3-era package (version 500: past the depends-offset,
@@ -36,7 +36,8 @@ fn build_ue3_package_with_compressed_chunk() -> (Vec<u8>, Vec<u8>) {
     w.write_u32(PACKAGE_FILE_TAG);
     w.write_u16(500); // version -> UE3, past all optional-field thresholds
     w.write_u16(0); // licensee
-    write_fstring_compact(&mut w, "None");
+    w.write_i32(0); // HeadersSize
+    write_fstring_fixed(&mut w, "None");
     w.write_u32(0); // package flags
     w.write_i32(2); // name count
     let name_offset_pos = w.position();
@@ -68,25 +69,31 @@ fn build_ue3_package_with_compressed_chunk() -> (Vec<u8>, Vec<u8>) {
     let compressed_offset_field_pos = chunk_offset_pos + 8;
 
     let name_offset = w.position();
-    write_fstring_compact(&mut w, "Core");
+    write_fstring_fixed(&mut w, "Core");
     w.write_u64(0); // UE3: 64-bit name flags
-    write_fstring_compact(&mut w, "MyMesh");
+    write_fstring_fixed(&mut w, "MyMesh");
     w.write_u64(0);
 
     let import_offset = w.position();
-    write_compact_index(&mut w, 0); // class_package -> Core
-    write_compact_index(&mut w, 0); // class_name -> Core
-    write_compact_index(&mut w, 0); // outer -> null
-    write_compact_index(&mut w, 0); // object_name -> Core
+    w.write_i32(0);
+    w.write_i32(0); // class_package -> Core
+    w.write_i32(0);
+    w.write_i32(0); // class_name -> Core
+    w.write_i32(0); // outer
+    w.write_i32(0);
+    w.write_i32(0); // object_name -> Core
 
     let export_offset = w.position();
-    write_compact_index(&mut w, -1); // class -> import 0
-    write_compact_index(&mut w, 0); // super
-    write_compact_index(&mut w, 0); // outer
-    write_compact_index(&mut w, 1); // object_name -> MyMesh
-    write_compact_index(&mut w, 0); // archetype (UE3: present)
-    w.write_u64(0); // UE3: 64-bit object flags
-    write_compact_index(&mut w, 0); // serial size
+    w.write_i32(-1); // class -> import 0
+    w.write_i32(0); // super
+    w.write_i32(0); // outer
+    w.write_i32(1);
+    w.write_i32(0); // object_name -> MyMesh
+    w.write_i32(0); // archetype
+    w.write_u64(0); // 64-bit object flags
+    w.write_i32(0); // serial size
+    w.write_i32(0); // serial offset
+    write_ue3_export_tail(&mut w, 500);
 
     w.patch_bytes(name_offset_pos, &(name_offset as i32).to_le_bytes());
     w.patch_bytes(export_offset_pos, &(export_offset as i32).to_le_bytes());
@@ -222,7 +229,8 @@ fn build_big_endian_ue3_package() -> Vec<u8> {
     w.write_u32(PACKAGE_FILE_TAG); // big-endian tag bytes: 9E 2A 83 C1
     w.write_u16(500); // version -> UE3
     w.write_u16(0); // licensee
-    write_fstring_compact(&mut w, "None");
+    w.write_i32(0); // HeadersSize
+    write_fstring_fixed(&mut w, "None");
     w.write_u32(0); // package flags
     w.write_i32(2); // name count
     let name_offset_pos = w.position();
@@ -248,25 +256,31 @@ fn build_big_endian_ue3_package() -> Vec<u8> {
     w.write_i32(0); // chunk count
 
     let name_offset = w.position();
-    write_fstring_compact(&mut w, "Core");
+    write_fstring_fixed(&mut w, "Core");
     w.write_u64(0); // UE3 64-bit name flags
-    write_fstring_compact(&mut w, "MyMesh");
+    write_fstring_fixed(&mut w, "MyMesh");
     w.write_u64(0);
 
     let import_offset = w.position();
-    write_compact_index(&mut w, 0); // class_package
-    write_compact_index(&mut w, 0); // class_name
-    write_compact_index(&mut w, 0); // outer
-    write_compact_index(&mut w, 0); // object_name
+    w.write_i32(0);
+    w.write_i32(0);
+    w.write_i32(0);
+    w.write_i32(0);
+    w.write_i32(0);
+    w.write_i32(0);
+    w.write_i32(0);
 
     let export_offset = w.position();
-    write_compact_index(&mut w, -1); // class -> import 0
-    write_compact_index(&mut w, 0); // super
-    write_compact_index(&mut w, 0); // outer
-    write_compact_index(&mut w, 1); // object_name -> "MyMesh"
-    write_compact_index(&mut w, 0); // archetype (UE3)
+    w.write_i32(-1); // class -> import 0
+    w.write_i32(0); // super
+    w.write_i32(0); // outer
+    w.write_i32(1);
+    w.write_i32(0); // object_name -> "MyMesh"
+    w.write_i32(0); // archetype
     w.write_u64(0); // 64-bit object flags
-    write_compact_index(&mut w, 0); // serial size (0 -> no offset field)
+    w.write_i32(0); // serial size
+    w.write_i32(0); // serial offset
+    write_ue3_export_tail(&mut w, 500);
 
     w.patch_bytes(name_offset_pos, &(name_offset as i32).to_be_bytes());
     w.patch_bytes(export_offset_pos, &(export_offset as i32).to_be_bytes());

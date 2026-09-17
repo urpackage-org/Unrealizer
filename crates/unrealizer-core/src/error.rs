@@ -42,6 +42,12 @@ pub enum ParseError {
     #[error("table index {index} out of range at offset {offset}: table has {len} entries")]
     IndexOutOfRange { offset: u64, index: i64, len: usize },
 
+    #[error("export `{name}` not found in package")]
+    MissingExport { name: String },
+
+    #[error("not implemented: {message}")]
+    NotImplemented { offset: u64, message: String },
+
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }

@@ -17,6 +17,8 @@ pub struct IrCharacter {
     pub skeleton: IrSkeleton,
     pub mesh: IrSkeletalMesh,
     pub animations: Vec<IrAnimSequence>,
+    /// Optional source metadata carried through the convert path.
+    pub source: Option<crate::ir::closure::CharacterSource>,
 }
 
 impl IrCharacter {
@@ -27,7 +29,13 @@ impl IrCharacter {
             name,
             skeleton: IrSkeleton::new(),
             animations: Vec::new(),
+            source: None,
         }
+    }
+
+    pub fn with_source(mut self, source: crate::ir::closure::CharacterSource) -> Self {
+        self.source = Some(source);
+        self
     }
 
     /// Re-sync the mesh's embedded skeleton from the authoritative skeleton.

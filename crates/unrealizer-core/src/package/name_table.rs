@@ -89,7 +89,7 @@ pub fn read_name_table(
                 }
             }
             EngineGeneration::Ue3 => {
-                let name = read_fstring_compact(r)?;
+                let name = read_fstring_fixed(r)?;
                 let flags = if header.version >= VERSION_64BIT_OBJECT_FLAGS {
                     r.read_u64()?
                 } else {

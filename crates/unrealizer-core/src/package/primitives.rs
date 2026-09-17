@@ -344,12 +344,7 @@ mod tests {
 
         // Mixed stream: 'A', lone high, valid pair, lone low, 'C'.
         let s = from_utf16_lossy_with_detailed_surrogates(&[
-            0x0041,
-            0xD800,
-            0xD83D,
-            0xDE00,
-            0xDC00,
-            0x0043,
+            0x0041, 0xD800, 0xD83D, 0xDE00, 0xDC00, 0x0043,
         ]);
         assert!(s.contains('A') && s.contains('C') && s.contains('\u{1F600}'));
     }

@@ -1,11 +1,10 @@
 //! UE4/UE5-style package writer.
 //!
-//! Serializes a `ConvertedPackage` into a re-parseable UE4/UE5 `.uasset`
-//! (optionally paired with a `.uexp` for the export payloads). The header,
-//! name table, import table, and export table are real and round-trip through
-//! the existing parser; the per-export serialized payload is written as raw
-//! data (texture pixel bytes, material placeholder) — full property-tag and
-//! bulk-data serialization is a future stage.
+//! Serializes a `ConvertedPackage` into a re-parseable UE4/UE5 `.uasset`.
+//! Texture exports are cooked `UTexture2D` objects (`PF_B8G8R8A8`, inline
+//! bulk mips) that the existing UE4 reader can round-trip. Material exports
+//! still write a placeholder payload. Editor-source `SourceArt` is not
+//! written; a companion PNG is the import path for UnrealEd.
 
 use super::{ConvertedPackage, ExportEntry};
 use crate::binary::BinaryWriter;
@@ -19,6 +18,31 @@ use std::collections::HashMap;
 
 const UE4_EXPORT_ENTRY_BYTES: usize = 44; // 7×i32 + u32 + 2×i64
 const UE4_IMPORT_ENTRY_BYTES: usize = 28; // 7 × i32
+/// Byte offset of the cooked-texture `SkipOffset` i64 inside the export
+/// payload: FName None (8) + strip flags (2) + bCooked (4) + pixel-format
+/// FName (8).
+const COOKED_TEXTURE_SKIP_FIELD: usize = 22;
+
+fn patch_i32(w: &mut BinaryWriter, pos: u64, value: usize) {
+    w.patch_bytes(pos, &(value as i32).to_le_bytes());
+}
+
+fn write_fname(w: &mut BinaryWriter, index: i32) {
+    w.write_i32(index);
+    w.write_i32(0);
+}
+
+fn name_index(names: &[String], name: &str) -> i32 {
+    names.iter().position(|n| n == name).unwrap_or(0) as i32
+}
+
+fn rgba8_to_bgra8(pixels: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pixels.len());
+    for chunk in pixels.chunks_exact(4) {
+        out.extend_from_slice(&[chunk[2], chunk[1], chunk[0], chunk[3]]);
+    }
+    out
+}
 
 // ---- FName-style hash (FNV-1a, folded to u16) for name table entries ----
 
@@ -49,52 +73,105 @@ fn write_name_table(w: &mut BinaryWriter, names: &[String]) {
 
 // ---- Export table entry writing (44 bytes) ----
 
-fn write_export_entry(w: &mut BinaryWriter,
-                      class_raw: i32, super_raw: i32,
-                      archetype_raw: i32, outer_raw: i32,
-                      object_name_idx: i32, flags: u64,
-                      serial_size: i64, serial_offset: i64) {
-    w.write_i32(class_raw);       // ClassIndex (ObjectRef-encoded)
-    w.write_i32(super_raw);       // SuperIndex (ObjectRef-encoded)
-    w.write_i32(archetype_raw);   // ArchetypeIndex (ObjectRef-encoded)
-    w.write_i32(outer_raw);       // OuterIndex (ObjectRef-encoded)
+fn write_export_entry(
+    w: &mut BinaryWriter,
+    class_raw: i32,
+    super_raw: i32,
+    archetype_raw: i32,
+    outer_raw: i32,
+    object_name_idx: i32,
+    flags: u64,
+    serial_size: i64,
+    serial_offset: i64,
+) {
+    w.write_i32(class_raw); // ClassIndex (ObjectRef-encoded)
+    w.write_i32(super_raw); // SuperIndex (ObjectRef-encoded)
+    w.write_i32(archetype_raw); // ArchetypeIndex (ObjectRef-encoded)
+    w.write_i32(outer_raw); // OuterIndex (ObjectRef-encoded)
     w.write_i32(object_name_idx); // ObjectName (FName Index)
-    w.write_i32(0);               // ObjectName (FName Number)
-    w.write_u32(flags as u32);    // ObjectFlags
-    w.write_i64(serial_size);     // SerialSize
-    w.write_i64(serial_offset);   // SerialOffset
+    w.write_i32(0); // ObjectName (FName Number)
+    w.write_u32(flags as u32); // ObjectFlags
+    w.write_i64(serial_size); // SerialSize
+    w.write_i64(serial_offset); // SerialOffset
 }
 
 // ---- Import table entry writing (28 bytes) ----
 
-fn write_import_entry(w: &mut BinaryWriter,
-                      class_pkg_idx: i32, class_name_idx: i32,
-                      outer_raw: i32, object_name_idx: i32) {
-    w.write_i32(class_pkg_idx);   // ClassPackage (FName Index)
-    w.write_i32(0);                // ClassPackage (FName Number)
-    w.write_i32(class_name_idx);   // ClassName (FName Index)
-    w.write_i32(0);                // ClassName (FName Number)
-    w.write_i32(outer_raw);        // Outer (ObjectRef-encoded)
-    w.write_i32(object_name_idx);  // ObjectName (FName Index)
-    w.write_i32(0);                // ObjectName (FName Number)
+fn write_import_entry(
+    w: &mut BinaryWriter,
+    class_pkg_idx: i32,
+    class_name_idx: i32,
+    outer_raw: i32,
+    object_name_idx: i32,
+) {
+    w.write_i32(class_pkg_idx); // ClassPackage (FName Index)
+    w.write_i32(0); // ClassPackage (FName Number)
+    w.write_i32(class_name_idx); // ClassName (FName Index)
+    w.write_i32(0); // ClassName (FName Number)
+    w.write_i32(outer_raw); // Outer (ObjectRef-encoded)
+    w.write_i32(object_name_idx); // ObjectName (FName Index)
+    w.write_i32(0); // ObjectName (FName Number)
 }
 
 // ---- Payload generation ----
 
-fn make_texture_payload(texture: &IrTexture) -> Result<Vec<u8>> {
-    let base = texture.base();
-    let pixel_count = match base {
-        Some(base) => base.pixels.len(),
-        None => 0,
-    };
-    let mut payload = Vec::with_capacity(4 + pixel_count);
-    // Size prefix (i32 LE) followed by raw RGBA pixels.
-    // Real property-tag + bulk-data serialization is a future stage.
-    payload.extend_from_slice(&(pixel_count as i32).to_le_bytes());
-    if let Some(base) = base {
-        payload.extend_from_slice(&base.pixels);
+/// Cooked `UTexture2D` export bytes matching `assets::ue4::texture::read_texture`.
+///
+/// Layout: empty property list (`None`) → strip flags → `bCooked` → one
+/// `PF_B8G8R8A8` platform-data entry with inline bulk mips → terminating
+/// `None` pixel-format FName. `SkipOffset` is stored as a payload-relative
+/// position and relocated to an absolute file offset in `write_package`.
+fn serialize_cooked_texture2d(texture: &IrTexture, names: &[String]) -> Result<Vec<u8>> {
+    let none_idx = name_index(names, "None");
+    let pf_idx = name_index(names, "PF_B8G8R8A8");
+    let mut w = BinaryWriter::new();
+    write_fname(&mut w, none_idx);
+    w.write_u16(0);
+    w.write_i32(1);
+    write_fname(&mut w, pf_idx);
+    let skip_pos = w.position();
+    w.write_i64(0);
+    w.write_i32(texture.width.max(1) as i32);
+    w.write_i32(texture.height.max(1) as i32);
+    w.write_u32(1);
+    write_fstring_fixed(&mut w, "PF_B8G8R8A8");
+    w.write_i32(0);
+    w.write_i32(texture.mips.len() as i32);
+    for mip in &texture.mips {
+        mip.validate()?;
+        let bgra = rgba8_to_bgra8(&mip.pixels);
+        w.write_i32(1);
+        w.write_u32(0);
+        w.write_i32(bgra.len() as i32);
+        w.write_u32(bgra.len() as u32);
+        w.write_i64(-1);
+        w.write_bytes(&bgra);
+        w.write_i32(mip.width as i32);
+        w.write_i32(mip.height as i32);
+        w.write_i32(1);
     }
-    Ok(payload)
+    let skip_at = w.position();
+    w.patch_bytes(skip_pos, &(skip_at as i64).to_le_bytes());
+    write_fname(&mut w, none_idx);
+    Ok(w.into_bytes())
+}
+
+fn relocate_cooked_texture_skip(payload: &mut [u8], serial_offset: i64) {
+    if payload.len() < COOKED_TEXTURE_SKIP_FIELD + 8 {
+        return;
+    }
+    let relative = i64::from_le_bytes(
+        payload[COOKED_TEXTURE_SKIP_FIELD..COOKED_TEXTURE_SKIP_FIELD + 8]
+            .try_into()
+            .expect("skip field is 8 bytes"),
+    );
+    let absolute = serial_offset + relative;
+    payload[COOKED_TEXTURE_SKIP_FIELD..COOKED_TEXTURE_SKIP_FIELD + 8]
+        .copy_from_slice(&absolute.to_le_bytes());
+}
+
+fn make_texture_payload(texture: &IrTexture, names: &[String]) -> Result<Vec<u8>> {
+    serialize_cooked_texture2d(texture, names)
 }
 
 fn make_material_payload(_material: &IrMaterial) -> Result<Vec<u8>> {
@@ -134,6 +211,7 @@ fn build_name_list(exports: &[ExportEntry]) -> Vec<String> {
             "Texture2D" => {
                 add("Texture2D");
                 add("Texture");
+                add("PF_B8G8R8A8");
             }
             "Material" => {
                 add("Material");
@@ -159,10 +237,6 @@ fn build_name_list(exports: &[ExportEntry]) -> Vec<String> {
 /// Compute the import entries needed for the engine classes referenced by
 /// `exports`, and return (import_entries, class_name -> import_index).
 fn compute_imports(names: &[String]) -> (Vec<(String, String)>, HashMap<String, i32>) {
-    let name_to_idx: HashMap<String, i32> = names.iter().enumerate()
-        .map(|(i, n)| (n.clone(), i as i32))
-        .collect();
-
     let mut needed_imports: Vec<(String, String)> = Vec::new();
     let mut class_to_import_idx: HashMap<String, i32> = HashMap::new();
 
@@ -187,7 +261,8 @@ fn compute_imports(names: &[String]) -> (Vec<(String, String)>, HashMap<String, 
     // but wasn't added as a primary class (e.g., Texture for Texture2D exports)
     for (pkg_name, class_name) in candidates.iter() {
         let class_name_owned = class_name.to_string();
-        if !class_to_import_idx.contains_key(&class_name_owned) && names.contains(&class_name_owned) {
+        if !class_to_import_idx.contains_key(&class_name_owned) && names.contains(&class_name_owned)
+        {
             let idx = needed_imports.len() as i32;
             needed_imports.push((pkg_name.to_string(), class_name_owned.clone()));
             class_to_import_idx.insert(class_name_owned, idx);
@@ -237,11 +312,12 @@ pub fn write_package(pkg: &ConvertedPackage) -> Result<Vec<u8>> {
         // Write name table
         write_name_table(&mut w, &names);
 
-        // Backpatch header fields
-        w.patch_bytes(total_header_size_pos, &header_size.to_le_bytes());
-        w.patch_bytes(name_offset_pos, &header_size.to_le_bytes());
-        w.patch_bytes(export_offset_pos, &export_offset.to_le_bytes());
-        w.patch_bytes(import_offset_pos, &import_offset.to_le_bytes());
+        // Backpatch header fields (i32, not usize — 8-byte patches smash
+        // the next header field on 64-bit hosts).
+        patch_i32(&mut w, total_header_size_pos, header_size);
+        patch_i32(&mut w, name_offset_pos, header_size);
+        patch_i32(&mut w, export_offset_pos, export_offset);
+        patch_i32(&mut w, import_offset_pos, import_offset);
 
         return Ok(w.into_bytes());
     }
@@ -249,7 +325,9 @@ pub fn write_package(pkg: &ConvertedPackage) -> Result<Vec<u8>> {
     // Normal case: have exports
     let names = build_name_list(&pkg.export_entries);
     let (needed_imports, class_to_import_idx) = compute_imports(&names);
-    let name_to_idx: HashMap<String, i32> = names.iter().enumerate()
+    let name_to_idx: HashMap<String, i32> = names
+        .iter()
+        .enumerate()
         .map(|(i, n)| (n.clone(), i as i32))
         .collect();
 
@@ -264,17 +342,25 @@ pub fn write_package(pkg: &ConvertedPackage) -> Result<Vec<u8>> {
             entry.serialized_bytes.clone()
         } else {
             match entry.class_name.as_str() {
-                "Texture2D" => make_texture_payload(&IrTexture::new("")).unwrap_or_else(|_| vec![0u8; 4]),
-                "Material" => make_material_payload(&IrMaterial::new(&entry.object_name)).unwrap_or_else(|_| vec![0u8; 8]),
+                "Texture2D" => make_texture_payload(&IrTexture::new(""), &names)
+                    .unwrap_or_else(|_| vec![0u8; 4]),
+                "Material" => make_material_payload(&IrMaterial::new(&entry.object_name))
+                    .unwrap_or_else(|_| vec![0u8; 8]),
                 _ => vec![0u8; 8],
             }
         };
-        payload_infos.push(PayloadInfo { size: payload.len(), data: payload });
+        payload_infos.push(PayloadInfo {
+            size: payload.len(),
+            data: payload,
+        });
     }
 
     // Compute sizes
     let name_table_size = names.iter().map(|n| 4 + n.len() + 1 + 4).sum::<usize>();
-    let export_table_size = pkg.export_entries.len().saturating_mul(UE4_EXPORT_ENTRY_BYTES);
+    let export_table_size = pkg
+        .export_entries
+        .len()
+        .saturating_mul(UE4_EXPORT_ENTRY_BYTES);
     let import_table_size = needed_imports.len().saturating_mul(UE4_IMPORT_ENTRY_BYTES);
     let header_size = 69; // for legacy_file_version = -7
     let payload_start = header_size + name_table_size + export_table_size + import_table_size;
@@ -309,7 +395,10 @@ pub fn write_package(pkg: &ConvertedPackage) -> Result<Vec<u8>> {
     w.write_i32(needed_imports.len() as i32); // ImportCount
     let import_offset_pos = w.position();
     w.write_i32(0); // ImportOffset placeholder
-    w.write_i32(0); // DependsOffset
+    let depends_offset_pos = w.position();
+    w.write_i32(0); // DependsOffset — marks the end of the import table
+                    // so the parser's stride heuristic does not treat
+                    // export payloads as extra import entries.
 
     // Name table
     write_name_table(&mut w, &names);
@@ -319,15 +408,14 @@ pub fn write_package(pkg: &ConvertedPackage) -> Result<Vec<u8>> {
         let class_name = &entry.class_name;
         let object_name = &entry.object_name;
 
-        let class_import_idx = class_to_import_idx.get(class_name)
-            .copied()
-            .unwrap_or(0);
+        let class_import_idx = class_to_import_idx.get(class_name).copied().unwrap_or(0);
         let super_name = match class_name.as_str() {
             "Texture2D" => "Texture",
             "Material" => "MaterialInterface",
             other => other,
         };
-        let super_import_idx = class_to_import_idx.get(super_name)
+        let super_import_idx = class_to_import_idx
+            .get(super_name)
             .copied()
             .unwrap_or(class_import_idx);
 
@@ -340,8 +428,17 @@ pub fn write_package(pkg: &ConvertedPackage) -> Result<Vec<u8>> {
         let serial_size = payload_infos[i].size as i64;
         let serial_offset = serial_offsets[i];
 
-        write_export_entry(&mut w, class_raw, super_raw, archetype_raw, outer_raw,
-                           object_name_idx, flags, serial_size, serial_offset);
+        write_export_entry(
+            &mut w,
+            class_raw,
+            super_raw,
+            archetype_raw,
+            outer_raw,
+            object_name_idx,
+            flags,
+            serial_size,
+            serial_offset,
+        );
     }
 
     // Import table
@@ -350,16 +447,31 @@ pub fn write_package(pkg: &ConvertedPackage) -> Result<Vec<u8>> {
         let class_name_idx = name_to_idx.get(class_name).copied().unwrap_or(0);
         let outer_raw = 0;
         let object_name_idx = class_name_idx;
-        write_import_entry(&mut w, class_pkg_idx, class_name_idx, outer_raw, object_name_idx);
+        write_import_entry(
+            &mut w,
+            class_pkg_idx,
+            class_name_idx,
+            outer_raw,
+            object_name_idx,
+        );
     }
 
-    // Backpatch header fields
-    w.patch_bytes(total_header_size_pos, &header_size.to_le_bytes());
-    w.patch_bytes(name_offset_pos, &header_size.to_le_bytes());
+    // Backpatch header fields (i32, not usize).
+    patch_i32(&mut w, total_header_size_pos, payload_start);
+    patch_i32(&mut w, name_offset_pos, header_size);
     let export_table_start = header_size + name_table_size;
-    w.patch_bytes(export_offset_pos, &export_table_start.to_le_bytes());
+    patch_i32(&mut w, export_offset_pos, export_table_start);
     let import_table_start = export_table_start + export_table_size;
-    w.patch_bytes(import_offset_pos, &import_table_start.to_le_bytes());
+    patch_i32(&mut w, import_offset_pos, import_table_start);
+    patch_i32(&mut w, depends_offset_pos, payload_start);
+
+    for (i, info) in payload_infos.iter().enumerate() {
+        let mut data = info.data.clone();
+        if pkg.export_entries[i].class_name == "Texture2D" {
+            relocate_cooked_texture_skip(&mut data, serial_offsets[i]);
+        }
+        w.write_bytes(&data);
+    }
 
     Ok(w.into_bytes())
 }
@@ -394,15 +506,19 @@ pub fn materialize_texture(
 ) -> Result<ConvertedPackage> {
     let source_path: String = source_path.into();
     let mut pkg = ConvertedPackage::new("ue45", &source_path);
-    pkg.note("UE4/UE5 texture writer is a v1 target and is not implemented yet. See PROGRESS.md.");
-    pkg.name_map.push(texture.name.clone());
-    let payload = make_texture_payload(texture)?;
+    pkg.note(
+        "Cooked UE4 Texture2D (PF_B8G8R8A8, inline mips). Editor-source SourceArt is not written; import the companion PNG in UnrealEd if the editor must load this.",
+    );
     pkg.add_export(ExportEntry {
         class_name: "Texture2D".to_string(),
         object_name: texture.name.clone(),
         path_name: format!("{}/{}", texture.name, texture.name),
-        serialized_bytes: payload,
+        serialized_bytes: Vec::new(),
     });
+    let names = build_name_list(&pkg.export_entries);
+    pkg.name_map = names.clone();
+    let payload = make_texture_payload(texture, &names)?;
+    pkg.export_entries[0].serialized_bytes = payload;
     Ok(pkg)
 }
 
@@ -441,7 +557,11 @@ mod tests {
         let m = IrMaterial::new("M");
         let pkg = materialize_material("src.uasset", &m).unwrap();
         let bytes = write_package(&pkg).unwrap();
-        assert!(bytes.len() >= 64, "header + tables should be at least 64 bytes, got {}", bytes.len());
+        assert!(
+            bytes.len() >= 64,
+            "header + tables should be at least 64 bytes, got {}",
+            bytes.len()
+        );
         assert_eq!(&bytes[0..4], &PACKAGE_FILE_TAG.to_le_bytes());
     }
 
@@ -495,23 +615,26 @@ mod tests {
         let bytes = pkg.body_bytes;
         let parsed = crate::package::Package::parse(&bytes).unwrap();
         assert_eq!(parsed.exports[0].object_name, "RoundTripMat");
-        assert_eq!(parsed.exports[0].class, crate::package::ObjectRef::Import(0));
+        assert_eq!(
+            parsed.exports[0].class,
+            crate::package::ObjectRef::Import(0)
+        );
     }
 
     #[test]
     fn round_trip_texture_package_parse_works() {
         let mut t = IrTexture::new("RoundTripTex");
         // Add a base mip so the texture payload is non-empty
-        t.push_mip(crate::ir::texture::IrTextureMip {
-            width: 2,
-            height: 2,
-            pixels: vec![255u8; 16], // 2x2 RGBA
-        });
+        t.push_mip(crate::ir::texture::IrTextureMip::new(2, 2, vec![255u8; 16]).unwrap())
+            .unwrap();
         let pkg = write_texture("src.utx", &t).unwrap();
         let bytes = pkg.body_bytes;
         let parsed = crate::package::Package::parse(&bytes).unwrap();
         assert_eq!(parsed.exports[0].object_name, "RoundTripTex");
-        assert_eq!(parsed.exports[0].class, crate::package::ObjectRef::Import(0));
+        assert_eq!(
+            parsed.exports[0].class,
+            crate::package::ObjectRef::Import(0)
+        );
         // Verify the payload is present (serial_size > 0)
         assert!(parsed.exports[0].serial_size > 0);
     }
@@ -523,20 +646,19 @@ mod tests {
     }
 
     #[test]
-    fn texture_payload_contains_pixel_data() {
-        let mut t = IrTexture::new("Pix");
-        t.push_mip(crate::ir::texture::IrTextureMip {
-            width: 2,
-            height: 2,
-            pixels: vec![1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
-        });
+    fn cooked_texture_round_trips_rgba8_mips_through_the_ue4_reader() {
+        let pixels = vec![
+            10u8, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+        ];
+        let mut t = IrTexture::new("RoundTripTex");
+        t.push_mip(crate::ir::texture::IrTextureMip::new(2, 2, pixels.clone()).unwrap())
+            .unwrap();
         let pkg = write_texture("src.utx", &t).unwrap();
-        // The payload is stored in the export entry's serialized_bytes
-        assert_eq!(pkg.export_entries.len(), 1);
-        let payload = &pkg.export_entries[0].serialized_bytes;
-        // First 4 bytes are the size prefix (16), followed by 16 pixels
-        let serialized_size = i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-        assert_eq!(serialized_size, 16);
-        assert_eq!(&payload[4..], &[1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+        let parsed = crate::package::Package::parse(&pkg.body_bytes).unwrap();
+        let read = crate::assets::read_texture(&pkg.body_bytes, &parsed, 0).unwrap();
+        assert_eq!(read.name, "RoundTripTex");
+        assert_eq!(read.width, 2);
+        assert_eq!(read.height, 2);
+        assert_eq!(read.base().unwrap().pixels, pixels);
     }
 }

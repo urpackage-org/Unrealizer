@@ -63,19 +63,20 @@ pub fn read_import_table(
             }
         }
         EngineGeneration::Ue3 => {
-            // NOTE: pre-validation UE3 layout (FName/PackageIndex should be
-            // plain int32 here; UE3 does not use FCompactIndex at all).
             for _ in 0..count {
                 let offset = r.position();
-                let class_package = resolve_name(names, read_compact_index(r)?, offset)?;
-                let class_name = resolve_name(names, read_compact_index(r)?, offset)?;
-                let outer = ObjectRef::from_raw(read_compact_index(r)?);
-                let object_name = resolve_name(names, read_compact_index(r)?, offset)?;
+                let class_package_idx = r.read_i32()?;
+                let _class_package_number = r.read_i32()?;
+                let class_name_idx = r.read_i32()?;
+                let _class_name_number = r.read_i32()?;
+                let outer = ObjectRef::from_raw(r.read_i32()?);
+                let object_name_idx = r.read_i32()?;
+                let _object_name_number = r.read_i32()?;
                 imports.push(ImportEntry {
-                    class_package,
-                    class_name,
+                    class_package: resolve_name(names, class_package_idx, offset)?,
+                    class_name: resolve_name(names, class_name_idx, offset)?,
                     outer,
-                    object_name,
+                    object_name: resolve_name(names, object_name_idx, offset)?,
                 });
             }
         }
@@ -85,11 +86,12 @@ pub fn read_import_table(
             // cursor position after fields whose exact presence (e.g. the
             // 5.0+ `bImportOptional` trailing bool) we're not fully certain
             // of. See the header module doc comment for context.
-            let table_end = next_table_boundary_from(
-                header.import_offset,
-                &[header.name_offset, header.export_offset],
-                r.len() as u64,
-            );
+            let mut other_offsets = vec![header.name_offset, header.export_offset];
+            if let Some(depends) = header.depends_offset {
+                other_offsets.push(depends);
+            }
+            let table_end =
+                next_table_boundary_from(header.import_offset, &other_offsets, r.len() as u64);
             let span = table_end.saturating_sub(header.import_offset as u64);
             let stride = if count > 0 {
                 (span / count as u64).max(UE4_IMPORT_ENTRY_MIN_BYTES)

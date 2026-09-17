@@ -9,9 +9,7 @@
 use std::collections::HashMap;
 
 use unrealizer_core::assets::ue3;
-use unrealizer_core::binary::BinaryWriter;
 use unrealizer_core::export::gltf;
-use unrealizer_core::package::compact_index::write_compact_index;
 use unrealizer_core::package::{EngineGeneration, Package};
 
 // ---------------------------------------------------------------------------
@@ -48,22 +46,15 @@ fn quat(b: &mut Vec<u8>, x: f32, y: f32, z: f32, w: f32) {
     f32(b, w);
 }
 
-/// UE1-3 compact index (package-table references).
-fn ci(b: &mut Vec<u8>, v: i32) {
-    let mut w = BinaryWriter::new();
-    write_compact_index(&mut w, v);
-    b.extend_from_slice(&w.into_bytes());
-}
-
 /// UE3 FName reference: int32 index + int32 extra index (version >= 343).
 fn fname(b: &mut Vec<u8>, idx: i32) {
     i32(b, idx);
     i32(b, 0);
 }
 
-/// UE3 FString: compact-index length (including NUL) + bytes + NUL.
-fn fstring(b: &mut Vec<u8>, s: &str) {
-    ci(b, s.len() as i32 + 1);
+/// Package-table FString: i32 length including NUL + bytes + NUL.
+fn fstring_fixed(b: &mut Vec<u8>, s: &str) {
+    i32(b, s.len() as i32 + 1);
     b.extend_from_slice(s.as_bytes());
     u8(b, 0);
 }
@@ -99,13 +90,7 @@ impl Names {
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-fn tag(
-    b: &mut Vec<u8>,
-    name: i32,
-    type_: i32,
-    size: i32,
-    array_index: i32,
-) {
+fn tag(b: &mut Vec<u8>, name: i32, type_: i32, size: i32, array_index: i32) {
     fname(b, name);
     fname(b, type_);
     i32(b, size);
@@ -446,7 +431,8 @@ fn build_package() -> Vec<u8> {
     u32(&mut h, 0x9E2A83C1); // tag
     u16(&mut h, 780); // version -> UE3
     u16(&mut h, 0); // licensee
-    fstring(&mut h, "None"); // folder name
+    i32(&mut h, 0); // HeadersSize
+    fstring_fixed(&mut h, "None"); // PackageGroup
     u32(&mut h, 0); // package flags
     let name_count_pos = h.len();
     i32(&mut h, 0); // name count (patched)
@@ -458,8 +444,8 @@ fn build_package() -> Vec<u8> {
     i32(&mut h, import_count);
     let import_offset_pos = h.len();
     u32(&mut h, 0); // import offset (patched)
-    // Tail: depends offset, guid, generation count, engine/cooker versions,
-    // compression flags, chunk count.
+                    // Tail: depends offset, guid, generation count, engine/cooker versions,
+                    // compression flags, chunk count.
     i32(&mut h, 0); // depends offset (>= 415)
     u32(&mut h, 0); // guid
     u32(&mut h, 0);
@@ -471,19 +457,19 @@ fn build_package() -> Vec<u8> {
     u32(&mut h, 0); // compression flags
     i32(&mut h, 0); // chunk count
 
-    // Import table: 3 class imports (compact references).
+    // Import table: 3 class imports (int32 FNames).
     let mut imports = Vec::new();
     for obj in [class_skeletal, class_animset, class_animseq] {
-        ci(&mut imports, core); // class_package
-        ci(&mut imports, class); // class_name
-        ci(&mut imports, 0); // outer
-        ci(&mut imports, obj); // object_name
+        fname(&mut imports, core); // class_package
+        fname(&mut imports, class); // class_name
+        i32(&mut imports, 0); // outer
+        fname(&mut imports, obj); // object_name
     }
 
-    // Name table: FString + u64 flags.
+    // Name table: i32 FString + u64 flags.
     let mut name_table = Vec::new();
     for name in &n.list {
-        fstring(&mut name_table, name);
+        fstring_fixed(&mut name_table, name);
         u32(&mut name_table, 0);
         u32(&mut name_table, 0);
     }
@@ -497,8 +483,8 @@ fn build_package() -> Vec<u8> {
     let run_offset = idle_offset + idle.len() as i32;
     let export_offset = (run_offset as usize + run.len()) as u32;
 
-    // Export table (UE3): class, super, outer, object_name, archetype,
-    // u64 flags, serial size, serial offset.
+    // Export table (UE3 v780): int32 indices, no ComponentMap (>= 543),
+    // ExportFlags + empty NetObjectCount + Guid + U3unk6C.
     let mut exports = Vec::new();
     for (class_idx, obj_idx, size, offset) in [
         (-1i32, mesh_name, mesh.len(), mesh_offset),
@@ -506,15 +492,19 @@ fn build_package() -> Vec<u8> {
         (-3, idle_name, idle.len(), idle_offset),
         (-3, run_name, run.len(), run_offset),
     ] {
-        ci(&mut exports, class_idx);
-        ci(&mut exports, 0); // super
-        ci(&mut exports, 0); // outer
-        ci(&mut exports, obj_idx); // object_name
-        ci(&mut exports, 0); // archetype
+        i32(&mut exports, class_idx);
+        i32(&mut exports, 0); // super
+        i32(&mut exports, 0); // outer
+        fname(&mut exports, obj_idx); // object_name
+        i32(&mut exports, 0); // archetype
         u32(&mut exports, 0); // object flags (u64)
         u32(&mut exports, 0);
-        ci(&mut exports, size as i32); // serial size
-        ci(&mut exports, offset as i32); // serial offset
+        i32(&mut exports, size as i32); // serial size
+        i32(&mut exports, offset as i32); // serial offset
+        u32(&mut exports, 0); // ExportFlags
+        i32(&mut exports, 0); // NetObjectCount
+        exports.extend_from_slice(&[0u8; 16]); // Guid
+        i32(&mut exports, 0); // U3unk6C
     }
 
     let mut out = h;

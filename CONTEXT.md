@@ -7,7 +7,7 @@ Start here. Find the right stage for what you need to do.
 | Task | Go to | Description |
 |------|-------|-------------|
 | Binary I/O, package parsing | `stages/01-foundation/CONTEXT.md` | BinaryReader/Writer, compact index, package headers, name/import/export tables |
-| Texture conversion | `stages/02-textures/CONTEXT.md` | Texture deserialization, codec implementation, mipmap generation, export |
+| Texture conversion | `stages/02-textures/CONTEXT.md` | Texture deserialization, codecs, export, cooked UE4/UE5 write (`convert --to ue45`) |
 | Mesh conversion | `stages/03-geometry/CONTEXT.md` | Static meshes, skeletal meshes, vertex formats, collision, LODs |
 | Animation conversion | `stages/04-animation/CONTEXT.md` | Animation sequences, decompression codecs, ACL, retargeting |
 | Material translation | `stages/05-materials/CONTEXT.md` | Fixed-function to PBR translation, material graph parsing |
@@ -25,3 +25,4 @@ Start here. Find the right stage for what you need to do.
 | Prior art | `_config/prior-art.md` | UEViewer/FModel/CUE4Parse cross-references |
 | Test packages | `shared/test-packages.md` | Where to get test assets per engine |
 | Conversion rules | `shared/conversion-rules.md` | Cross-version conversion heuristics |
+| Milestone close | `shared/documentation-maintenance.md` | Docs, commit, push, merge at every milestone |

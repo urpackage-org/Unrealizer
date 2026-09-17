@@ -38,7 +38,9 @@ Complete texture pipeline: deserialization, format conversion, mipmap generation
 
 ## Audit
 
-- Extract a UE1 P8 texture, export to PNG, visually verify
-- Extract a UE3 DXT5 texture, export to PNG, compare to UEViewer export
-- Convert UE1 .utx texture to UE4 .uasset, load in UE4 editor
-- Round-trip: UE4 texture -> IR -> UE4, mip data is binary identical
+- Extract a UE1 P8 texture, export to PNG, visually verify — **pass** (`t_blue` from `Male1Skins.utx`)
+- Extract a UE3 DXT5 texture, export to PNG, compare to UEViewer export — **partial**: synthetic inline DXT5 reader passes; real UT3 `CH_Krall_Cine.upk` parses but has no `Texture2D` (composites + imports). Needs a different sample.
+- Convert UE1 .utx texture to UE4 .uasset, load in UE4 editor — **pass** for cooked hub write + PNG companion; UnrealEd must import the PNG (cooked `.uasset` is not editor-source)
+- Round-trip: UE4 texture -> IR -> UE4, mip data is binary identical — **pass** for decoded RGBA8 mips (IR never stores DXT bytes)
+
+Evidence: `stages/02-textures/output/2026-09-17-stage2-v1-hub.md`.

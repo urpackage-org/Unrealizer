@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::{bail, Context};
 use std::io::Write;
 
-use unrealizer_core::{ConvertedPackage, Provenance, convert_material, convert_texture};
+use unrealizer_core::{convert_material, convert_texture, ConvertedPackage, Provenance};
 
 #[derive(serde::Serialize)]
 struct ConvertOutput {
@@ -48,7 +48,10 @@ fn supported_targets() -> &'static [(&'static str, &'static str)] {
 }
 
 fn supported_target_names() -> Vec<String> {
-    supported_targets().iter().map(|(t, _)| t.to_string()).collect()
+    supported_targets()
+        .iter()
+        .map(|(t, _)| t.to_string())
+        .collect()
 }
 
 fn describe_target(target: &str) -> Result<&str, String> {
@@ -60,7 +63,6 @@ fn describe_target(target: &str) -> Result<&str, String> {
             let names = supported_target_names().join(", ");
             format!("unknown target `{target}`; supported: {names}")
         })
-
 }
 
 pub fn run(
@@ -122,8 +124,14 @@ pub fn run(
                 }
             };
 
-            let exports = &pkg.exports;
-            if let Some(name) = exports.first().map(|e| e.object_name.as_str()) {
+            let routed = asset.map(str::to_string).or_else(|| {
+                pkg.exports.iter().find_map(|e| {
+                    pkg.texture_by_name(&e.object_name, &raw)
+                        .ok()
+                        .map(|_| e.object_name.clone())
+                })
+            });
+            if let Some(name) = routed.as_deref() {
                 // Attach provenance from the parsed source package before we hand
                 // the IR asset off to the target writer, so the output surface
                 // (JSON / report) can describe where the converted asset came from
@@ -136,7 +144,9 @@ pub fn run(
                             cp = cp.with_provenance(provenance);
                             resolved = Some(cp);
                         }
-                        Err(_) => errors.push("texture conversion path failed for the first export".into()),
+                        Err(_) => {
+                            errors.push(format!("texture conversion path failed for `{name}`"))
+                        }
                     }
                 } else if let Ok(_material) = pkg.material_by_name(name, &raw) {
                     // material_by_name is not implemented in this commit, so this
@@ -147,10 +157,13 @@ pub fn run(
                             cp = cp.with_provenance(provenance);
                             resolved = Some(cp);
                         }
-                        Err(_) => errors.push("material conversion path failed for the first export".into()),
+                        Err(_) => errors
+                            .push("material conversion path failed for the first export".into()),
                     }
                 } else {
-                    warnings.push(format!("first export `{name}` is not a texture or material we can write yet"));
+                    warnings.push(format!(
+                        "export `{name}` is not a texture or material we can write yet"
+                    ));
                 }
             } else {
                 warnings.push("package has no exports we can route yet".into());
@@ -166,9 +179,16 @@ pub fn run(
                     ],
                 )
             };
-            ("unimplemented_or_partial", pkg.as_ref().map(|_| _output), msgs, pkg)
+            (
+                "unimplemented_or_partial",
+                pkg.as_ref().map(|_| _output),
+                msgs,
+                pkg,
+            )
         }
-        other => bail!("unsupported target `{other}`; run `unrealizer convert --help` for supported targets"),
+        other => bail!(
+            "unsupported target `{other}`; run `unrealizer convert --help` for supported targets"
+        ),
     };
 
     if let Some(ref p) = pkg {
@@ -258,7 +278,9 @@ pub fn run(
         }
         if let Some(out_path) = output_path {
             let written = p.write_to(out_path)?;
-            report_obj.needs_editor_steps.push(format!("written: {}", written.display()));
+            report_obj
+                .needs_editor_steps
+                .push(format!("written: {}", written.display()));
         }
     }
 

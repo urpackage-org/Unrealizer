@@ -33,6 +33,9 @@ const UE3_VERSION_START: i32 = 241;
 
 /// UEViewer: `DependsOffset` was added at package version 415.
 const VERSION_ADDED_DEPENDS_OFFSET: i32 = 415;
+/// UEViewer `UnPackage3.cpp`: `HeadersSize` at version 249, `PackageGroup` at 269.
+const VERSION_ADDED_HEADERS_SIZE: i32 = 249;
+const VERSION_ADDED_PACKAGE_GROUP: i32 = 269;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineGeneration {
@@ -231,21 +234,25 @@ impl PackageHeader {
 
     /// UE3 `FPackageFileSummary::Serialize3` (UEViewer `UnPackage3.cpp`).
     ///
-    /// NOTE: this is the pre-validation UE3 layout and is **known to be
-    /// inaccurate**. It is isolated behind this dedicated path only so the
-    /// existing synthetic UE3 fixtures keep parsing until the UE3 path is
-    /// corrected against real `.upk` samples. UE3 serializes `FName` and
-    /// array counts as plain `int32` (never `FCompactIndex`), reads
-    /// `HeadersSize` (version >= 249) and `PackageGroup` (version >= 269,
-    /// plain `FString`) before `PackageFlags`, and has several further
-    /// version-gated fields before/after the GUID and generations.
+    /// Generic (non-licensee) layout, validated against UT3
+    /// `CH_Krall_Cine.upk` (version 512): `HeadersSize`, `PackageGroup` as a
+    /// plain i32 `FString`, then flags and the six table count/offset ints.
+    /// Licensee-specific branches are not implemented; unknown tail fields
+    /// after the table offsets are best-effort via `parse_ue1_3_tail`.
     fn parse_ue3(
         r: &mut BinaryReader,
         tag: u32,
         version: i32,
         licensee_version: i32,
     ) -> Result<Self> {
-        let folder_name = read_fstring_fixed_compact(r)?;
+        if version >= VERSION_ADDED_HEADERS_SIZE {
+            let _headers_size = r.read_i32()?;
+        }
+        let folder_name = if version >= VERSION_ADDED_PACKAGE_GROUP {
+            read_fstring_fixed(r)?
+        } else {
+            String::new()
+        };
         let package_flags = r.read_u32()?;
         let name_count = r.read_i32()?;
         let name_offset = r.read_i32()?;
@@ -482,17 +489,10 @@ impl PackageHeader {
     }
 }
 
-/// UE3's `PackageGroup` is read with a compact-index length prefix by the
-/// (pre-validation) UE3 path only; UE1/UE2 have no folder-name field at all.
-fn read_fstring_fixed_compact(r: &mut BinaryReader) -> Result<String> {
-    crate::package::primitives::read_fstring_compact(r)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::binary::BinaryWriter;
-    use crate::package::primitives::write_fstring_compact;
 
     /// Writes a minimal UE1/UE2 header (version >= 68): tag, version word,
     /// package flags, three count/offset pairs, then a GUID + empty generation
@@ -522,8 +522,8 @@ mod tests {
         w.write_i32(0); // generation count
     }
 
-    /// Writes the (pre-validation) UE3 header layout the UE3 path still
-    /// accepts — folder name up front, then the UE3 tail fields.
+    /// Writes a generic UE3 header: HeadersSize, PackageGroup FString, flags,
+    /// table counts, then the UE3 tail fields.
     fn write_ue3_header(
         w: &mut BinaryWriter,
         version: u16,
@@ -535,7 +535,8 @@ mod tests {
         w.write_u32(PACKAGE_FILE_TAG);
         w.write_u16(version);
         w.write_u16(licensee);
-        write_fstring_compact(w, "None");
+        w.write_i32(0); // HeadersSize
+        write_fstring_fixed_test(w, "None");
         w.write_u32(0); // package flags
         w.write_i32(name_count);
         w.write_i32(200); // name offset (placeholder)

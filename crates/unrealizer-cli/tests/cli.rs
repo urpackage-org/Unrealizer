@@ -13,10 +13,7 @@ fn bin() -> PathBuf {
 }
 
 fn temp_file(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "unrealizer-cli-test-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("unrealizer-cli-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir.join(name)
 }
@@ -81,11 +78,7 @@ fn info_prints_package_metadata() {
     let path = temp_file("info.u");
     std::fs::write(&path, minimal_ue1_package()).unwrap();
 
-    let out = Command::new(bin())
-        .arg("info")
-        .arg(&path)
-        .output()
-        .unwrap();
+    let out = Command::new(bin()).arg("info").arg(&path).output().unwrap();
 
     assert!(
         out.status.success(),
@@ -119,11 +112,7 @@ fn list_prints_exports_with_resolved_class_names() {
     let path = temp_file("list.u");
     std::fs::write(&path, minimal_ue1_package()).unwrap();
 
-    let out = Command::new(bin())
-        .arg("list")
-        .arg(&path)
-        .output()
-        .unwrap();
+    let out = Command::new(bin()).arg("list").arg(&path).output().unwrap();
 
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -411,7 +400,7 @@ fn build_package() -> Vec<u8> {
     i32(&mut h, 2); // import count
     let import_offset_pos = h.len();
     u32(&mut h, 0); // import offset (patched)
-    // Tail (v63 < 68): unused heritage count + offset pair.
+                    // Tail (v63 < 68): unused heritage count + offset pair.
     i32(&mut h, 0);
     i32(&mut h, 0);
 
@@ -536,7 +525,12 @@ fn export_mesh3d_writes_gltf_and_bin() {
 
 /// Compact-index UE1/UE2/UE3 package (see `package_robustness.rs` for the
 /// byte-level rationale).
-fn minimal_compact_package(version: u16, is_ue3: bool, class_name: &str, object_name: &str) -> Vec<u8> {
+fn minimal_compact_package(
+    version: u16,
+    is_ue3: bool,
+    class_name: &str,
+    object_name: &str,
+) -> Vec<u8> {
     let names = ["None", "Core", "Class", class_name, object_name];
 
     let mut w = BinaryWriter::new();
@@ -730,7 +724,11 @@ fn assert_info_and_list(
 #[test]
 fn info_and_list_ue2() {
     let path = temp_file("ue2.u");
-    std::fs::write(&path, minimal_compact_package(126, false, "StaticMesh", "MyMesh2")).unwrap();
+    std::fs::write(
+        &path,
+        minimal_compact_package(126, false, "StaticMesh", "MyMesh2"),
+    )
+    .unwrap();
     assert_info_and_list(&path, "UE2", 5, "StaticMesh", "MyMesh2");
 }
 
@@ -739,7 +737,7 @@ fn info_and_list_ue3() {
     let path = temp_file("ue3.upk");
     std::fs::write(
         &path,
-        minimal_compact_package(500, true, "SkeletalMesh", "MyMesh3"),
+        unrealizer_core::package::fixtures::minimal_ue3_package(500, "SkeletalMesh", "MyMesh3"),
     )
     .unwrap();
     assert_info_and_list(&path, "UE3", 5, "SkeletalMesh", "MyMesh3");
@@ -1031,11 +1029,7 @@ fn export_texture_from_real_ue1_package() {
     // engine-written bytes rather than a synthetic fixture.
     let real = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../test-assets/ue1/Male1Skins.utx");
-    assert!(
-        real.exists(),
-        "missing real asset: {}",
-        real.display()
-    );
+    assert!(real.exists(), "missing real asset: {}", real.display());
     let output = temp_file("male1skins.png");
 
     let out = Command::new(bin())

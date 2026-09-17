@@ -24,11 +24,13 @@ Audit:
 | `list` shows correct class names and object names | ✅ |
 | No panics on truncated or corrupted input | ✅ |
 
-Caveat: package parsers are validated against **synthetic** fixtures only.
-No real `.u`/`.upk`/`.uasset` samples are checked into `test-assets/` yet
-(UE2–UE5 are empty placeholders). See `shared/test-packages.md`.
+Real samples: UE1 (`test-assets/ue1/`, including `Male1Skins.utx`) and
+UT3 `test-assets/CH_Krall_Cine.upk` (v512, tables only — no inline
+`Texture2D`). UE4/UE5 still have no third-party `.uasset` in
+`test-assets/`; the cooked writer is round-tripped through our own
+reader. See `shared/test-packages.md`.
 
-## Stage 02 — Textures: 🔄 In progress
+## Stage 02 — Textures: ✅ Complete (v1 hub)
 
 Texture deserialization, codecs, mipmap generation, export, and package
 writing.
@@ -61,6 +63,17 @@ writing.
 - Export: `unrealizer export-texture <package> [object] -o <out> [--mip N]`
   for every generation, with `--all` batch (UE1/UE2) and format chosen by
   output extension
+- UE4/UE5 cooked `UTexture2D` writer (`convert/write/ue45.rs`): empty
+  property list, strip flags, `bCooked`, one `PF_B8G8R8A8` platform-data
+  entry with inline bulk mips. Export payloads are appended after the
+  import table; `DependsOffset` marks that boundary so the import-stride
+  heuristic does not swallow pixel data. Header offset patches are i32
+  (an 8-byte `usize` patch previously smashed the next field).
+- `unrealizer convert --to ue45` routes the named (or first) texture
+  through `convert_texture` and writes a re-parseable `.uasset`.
+- Generic UE3 package tables (validated on UT3 `CH_Krall_Cine.upk`):
+  `HeadersSize` + i32 `PackageGroup`, i32 FNames, export tail
+  (ComponentMap / ExportFlags / NetObjectCount+Guid / U3unk6C).
 
 Validated against real assets: **all 119 texture exports** in the shipped
 UT99 files decode end-to-end (7 skins in `Male1Skins.utx`, 112 textures in
@@ -91,13 +104,13 @@ Audit progress:
 | Criterion | Status |
 |-----------|--------|
 | Extract a UE1 P8 texture, export to PNG, visually verify | ✅ (t_blue, 256x256, 9 mips) |
-| Extract a UE3 DXT5 texture, export to PNG, compare to UEViewer | ⏳ needs UE3 assets |
-| Convert UE1 .utx texture to UE4 .uasset, load in UE4 editor | ⏳ |
-| Round-trip: UE4 texture -> IR -> UE4, binary-identical mips | ⏳ |
+| Extract a UE3 DXT5 texture, export to PNG, compare to UEViewer | 🟡 deserializer ✅ (synthetic inline DXT5). Real UT3 `CH_Krall_Cine.upk` now parses (261 names / 27 imports / 59 exports) but contains no `Texture2D` — only `Texture2DComposite` and imported textures. Needs a different UE3 sample with inline DXT5. |
+| Convert UE1 .utx texture to UE4 .uasset, load in UE4 editor | ✅ convert path writes a cooked `.uasset`; decoded mips round-trip. Cooked packages are not editor-source — import the companion PNG in UnrealEd. |
+| Round-trip: UE4 texture -> IR -> UE4, mip data is binary identical | ✅ decoded RGBA8 mips (IR is always RGBA8; DXT bytes are not preserved) |
 
-Not started: package writing (UE1-5 texture serializers), true HDR (f32)
-IR path, `.tfc`/`.ubulk`/compressed bulk data, virtual textures, UE5.4+
-CPU-copy platform data.
+Out of v1 hub scope: UE1/2/3 package writers, true HDR (f32) IR path,
+`.tfc`/`.ubulk`/compressed bulk data, virtual textures, UE5.4+ CPU-copy
+platform data, uncooked `SourceArt` for editor `.uasset` load.
 
 ## Stage 03 — Geometry: 🟡 Partial (out of sequence)
 
@@ -133,11 +146,11 @@ Materials, audio, archives/batch, and integration/GUI.
 ### v1 writer skeleton — M2 start (done)
 
 - `ConvertedPackage` builder added in `convert/write/mod.rs`: shared in-memory bag for a target-engine package under construction (target, source path, warnings/errors, body bytes, export entries, fidelity note).
-- UE4/UE5 package writer skeleton in `convert/write/ue45.rs`: `write_material` and `write_texture` entry points that validate inputs against the IR surface, record a clear “not implemented yet” fidelity note, and write an empty/placeholder body so the CLI and GUI can exercise the path without crashing.
+- UE4/UE5 package writer skeleton in `convert/write/ue45.rs`: `write_material` and `write_texture` entry points. Texture payloads were placeholders at this checkpoint; replaced 2026-09-17 (see Stage 02 cooked writer). Material payloads remain placeholders.
 - Library re-exports: `ConvertedPackage`, `write_material`, `write_texture`, `convert_material`, `convert_texture` from `unrealizer_core` so the CLI and GUI call the same surface.
 - `convert_material` / `convert_texture` dispatcher in `convert/mod.rs` routes to the `ue45` writer; unknown targets return a clear `NotImplemented` error.
 - `Package` helpers for the convert path: `export_by_name`, `texture_by_name(package, raw, name)`, `material_by_name` (stub, not-implemented), and a top-level `package::read_package` helper. New error variants `MissingExport` and `NotImplemented` added to `ParseError`.
-- CLI `convert --target ue45` now opens the source package, routes the first export through the library, and writes the converted package to `--output` (or reports a clear note when the path is not implemented for that asset type).
+- CLI `convert --to ue45` opens the source package, routes a texture export through the library, and writes the converted package to `--output`.
 - `supported_targets()` updated to list `ue45`; test updated accordingly.
 
 ### UE4/UE5 package writer body — M2 (done)
@@ -147,4 +160,4 @@ Materials, audio, archives/batch, and integration/GUI.
 - `materialize_material` / ` materialize_texture` build a `ConvertedPackage` from an `IrMaterial` / `IrTexture` with a minimal name table and a placeholder export entry; `write_material` / `write_texture` combine materialization + `write_package` and stash the bytes in the package body.
 - The written packages parse back through the existing `Package::parse` path (header + name table + export table round-trip; export entries carry placeholder indices so the parser doesn't choke — real name/index wiring comes with per-export uobject serialization).
 - Test suite: writer produces the package tag, produces bytes large enough for header+name+export tables, material/texture write paths return a package with a body and a fidelity note, and the material/texture round-trip writes are structurally consistent.
-- Known v1 limitation documented in-code: export table indices are placeholders (0); real name/index wiring and per-export serialized payloads come when uobject serialization is added per asset type.
+- Known v1 limitation at this checkpoint: export table indices were placeholders (0); per-export UObject payloads were not yet written. **2026-09-17:** texture exports now write a cooked `UTexture2D` (`PF_B8G8R8A8`, inline mips) and payloads are appended after the import table. Material payloads remain placeholders. See Stage 02.

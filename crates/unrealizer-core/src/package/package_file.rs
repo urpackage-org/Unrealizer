@@ -85,11 +85,7 @@ impl Package {
     /// This is the public entry point the convert path uses. It resolves the
     /// export by name, then calls the generation-aware `assets::read_texture`
     /// with the raw package bytes.
-    pub fn texture_by_name(
-        &self,
-        name: &str,
-        raw: &[u8],
-    ) -> Result<crate::ir::texture::IrTexture> {
+    pub fn texture_by_name(&self, name: &str, raw: &[u8]) -> Result<crate::ir::texture::IrTexture> {
         let idx = self
             .exports
             .iter()

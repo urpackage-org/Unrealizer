@@ -3,6 +3,7 @@
 
 pub mod compact_index;
 mod export_table;
+pub mod fixtures;
 mod header;
 mod import_table;
 mod name_table;
@@ -19,10 +20,9 @@ pub use header::{
 pub use import_table::ImportEntry;
 pub use name_table::NameTableEntry;
 pub use object_ref::ObjectRef;
-pub use package_file::Package;
-#[cfg(test)]
 #[cfg(test)]
 pub use package_file::tests::build_minimal_ue1_package;
+pub use package_file::Package;
 pub use property_tag::{read_property_list, read_property_list_ue4, PropertyTag};
 
 use std::path::Path;

@@ -22,16 +22,18 @@ cargo run -p unrealizer-cli -- list <package>   # List package exports
 cargo run -p unrealizer-cli -- export <pkg> -o out.gltf  # Character (UE1-3) -> glTF
 cargo run -p unrealizer-cli -- export-mesh <pkg> -o out.fbx  # UE2 StaticMesh -> FBX
 cargo run -p unrealizer-cli -- export-texture <pkg> [obj] -o out.png  # Texture -> PNG/TGA/EXR
-cargo run -p unrealizer-cli -- convert <src> --target ue4 -o <out>  # Convert
+cargo run -p unrealizer-cli -- convert <src> --to ue45 -o <out>  # Convert
+python3 scripts/probe-package.py <package>     # Raw header/tables (does not use our parser)
+scripts/ask_canon.sh "layout question"         # Nexus unreal_canon; verify hits
+scripts/texture-audit.sh <package> [object]    # Cooked .uasset + companion PNG
 ```
 
 ## Reference projects
 
 When implementing format parsing, consult:
-- UEViewer (gildor2/UEViewer) for UE1-3 formats
-- CUE4Parse (used by FModel) for UE4/5 formats
-
-Cross-reference table in `_config/prior-art.md`.
+- `python3 scripts/probe-package.py <file>` first if a real sample fails to parse (`info`/`list` share this crate's parser)
+- `scripts/ask_canon.sh` then `_config/prior-art.md` (UEViewer for UE1-3, CUE4Parse for UE4/5) and the sample bytes
+- Skill: `.grok/skills/unreal-format-research/SKILL.md`
 
 ## Development workflow
 
@@ -40,6 +42,11 @@ Follow ICM stages sequentially. Each stage's `CONTEXT.md` defines:
 - **Process**: numbered steps to follow
 - **Outputs**: what to produce
 - **Audit**: pass/fail criteria
+
+At every milestone (stage audit done, or a user-declared checkpoint), follow
+[shared/documentation-maintenance.md](shared/documentation-maintenance.md):
+update the docs, commit on the feature branch, push, and merge to `main`.
+Do not leave finished milestone work unmerged.
 
 ---
 

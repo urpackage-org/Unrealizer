@@ -21,6 +21,8 @@ cargo run -p unrealizer-cli -- info <package>
 cargo run -p unrealizer-cli -- list <package>
 cargo run -p unrealizer-cli -- export-texture <package> [object] -o out.png
 cargo run -p unrealizer-cli -- convert <src> --to ue45 -o out.uasset
+cargo run -p unrealizer-cli -- export <pkg> -o out.gltf
+cargo run -p unrealizer-cli -- export-mesh <pkg> -o out.gltf   # or .fbx
 scripts/texture-audit.sh <package> [object]   # .uasset + PNG
 python3 scripts/probe-package.py <package>    # raw tables, not our parser
 ```

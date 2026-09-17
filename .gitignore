@@ -2,3 +2,5 @@
 /.worktrees/
 /stages/*/output/*.png
 /stages/*/output/*.uasset
+/stages/*/output/*.gltf
+/stages/*/output/*.bin

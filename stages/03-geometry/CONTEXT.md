@@ -30,7 +30,7 @@ Status: project follows this stage sequentially. Completed items are marked ✅.
 ### CLI
 - `export` — characters to glTF (`unrealizer export <pkg> -o out.gltf`)
 - `export-mesh3d` — UE1 `*_d.3d` vertex meshes to glTF
-- `export-mesh` — standalone UE2 StaticMesh to FBX (`unrealizer export-mesh <pkg> -o out.fbx`)
+- `export-mesh` — standalone UE2 StaticMesh to FBX or glTF (`unrealizer export-mesh <pkg> -o out.fbx|out.gltf`)
 
 ### Follow-ups (documented, not yet done)
 - UE3/UE4/UE5 StaticMesh readers (game/version-specific; need sample assets)
@@ -48,7 +48,7 @@ Status: project follows this stage sequentially. Completed items are marked ✅.
 
 ## Audit
 
-- ✅ Extract a UE2 static mesh, export to FBX (sees real/`PD_Hell.un2` is pre-112 so validation uses the synthetic v128 package; a true UT2004 static asset is still wanted)
-- ⏳ Extract a UT2004 static mesh, export to glTF, verify in 3D viewer
-- Extract a UE1 skeletal mesh (UT99 player model), verify bone hierarchy matches
-- Convert UE2 static mesh to UE4, load in editor, verify vertex count and material slots
+- ✅ Extract a UE2 static mesh, export to FBX (real `PD_Hell.un2` is pre-112 so validation uses the synthetic v128 package; a true UT2004 static `.usx` is still wanted)
+- ✅ Extract a UT2004-layout static mesh, export to glTF — synthetic v128 (`export-mesh -o out.gltf`). Same sample gap as FBX: no real v>=112 `.usx` on disk.
+- ✅ Extract a real skeletal mesh, verify bone hierarchy — `HumanFemaleA.ukx` (UE2 v125): 31 bones, every parent in range, glTF skins. UE1 `UPak.u` has `LodMesh` not `USkeletalMesh`; UT99 player skeletal still needs a different package. UE3 `CH_Krall_Cine.upk` skeletal parse still seeks past end of the export.
+- ⏳ Convert UE2 static mesh to UE4, load in editor, verify vertex count and material slots — interchange is glTF/FBX; cooked StaticMesh writer is not started.

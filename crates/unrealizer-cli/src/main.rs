@@ -60,7 +60,7 @@ enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
-    /// Export a standalone mesh (UE2 StaticMesh) to FBX 7.4
+    /// Export a standalone mesh (UE2 StaticMesh) to FBX 7.4 or glTF 2.0
     ExportMesh {
         package: PathBuf,
         #[arg(short, long)]

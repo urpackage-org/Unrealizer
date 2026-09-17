@@ -117,14 +117,15 @@ platform data, uncooked `SourceArt` for editor `.uasset` load.
 - UE1–UE3 skeletal meshes → IR → glTF (tested)
 - UE1 vertex meshes (`.3d`) → IR → glTF with morph targets (tested)
 - UE2 `UStaticMesh` → IR (float vertex/UV streams, sections, dropped kDOP
-  collision tail) → FBX 7.4 ASCII (`assets/ue2/static_mesh.rs`,
-  `export/fbx.rs`, `unrealizer export-mesh`; validated against a synthetic
-  v128 package — the real `PD_Hell.un2` on disk is Unreal II v110, the
-  pre-112 layout UEViewer itself skips)
+  collision tail) → FBX 7.4 ASCII and glTF 2.0 (`export/fbx.rs`,
+  `gltf::export_mesh`, `unrealizer export-mesh -o out.fbx|out.gltf`;
+  synthetic v128 — real `PD_Hell.un2` is Unreal II v110 / pre-112)
+- Real UE2 character: `HumanFemaleA.ukx` (v125) → 31-bone skeleton, glTF
 - FBX exporter handles static and skinned meshes from `IrSkeletalMesh`
   (unit-tested both paths)
-- UE3/UE4/UE5 static meshes, collision hulls (kDOP → IR), character→FBX:
-  not started (see `stages/03-geometry/CONTEXT.md`)
+- UE3/UE4/UE5 static meshes, collision hulls (kDOP → IR), cooked mesh
+  writer, character→FBX: not started. UE3 `CH_Krall_Cine` skeletal still
+  seeks past the export. See `stages/03-geometry/CONTEXT.md`.
 
 ## Stage 04 — Animation: 🟡 Partial (out of sequence)
 

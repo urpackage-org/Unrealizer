@@ -8,5 +8,5 @@ pub mod png;
 pub mod texture;
 
 pub use fbx::export_mesh;
-pub use gltf::{export_character, GltfDocument, GltfStats};
+pub use gltf::{export_character, export_mesh as export_mesh_gltf, GltfDocument, GltfStats};
 pub use png::{decode_png_rgba, encode_texture_png};

@@ -1,15 +1,27 @@
 # Test Package Sources
 
-Where to obtain real game packages for testing, per engine generation.
+The full local library is `~/Projects/Unreal` (Unreal Gold, UT99, Unreal II,
+UT2004, UT3, plus `extracted/`). `test-assets/` is a **small curated subset**
+refreshed by `scripts/sync-test-assets.sh`. Do not copy whole game trees here.
 
-## In this repo
+## Asset-type coverage
 
-| Engine | Path | Notes |
-|---|---|---|
-| UE1 | `test-assets/ue1/Male1Skins.utx`, `UPak.u`, … | P8 skins; PNG round-trip |
-| UE2 | `test-assets/T_CharacterSkins.utx`, `Glands.utx` | Present; not the Stage 02 DXT5 audit |
-| UE3 | `test-assets/CH_Krall_Cine.upk` | UT3 v512. Parses. No `Texture2D` exports (composites + imported textures). Need a UDK/UT3 texture `.upk` for the DXT5 audit. |
-| UE4/5 | `test-assets/ue4/`, `ue5/` | Empty placeholders. Cooked writer round-trips through our reader. |
+| Type | Full library (`~/Projects/Unreal`) | In `test-assets/` | Reader status |
+|---|---|---|---|
+| UE1 texture `.utx` | UT99/Gold `Textures/` | `ue1/Male1Skins.utx`, `AlfaFX.utx` | PNG export works |
+| UE1 map/sound/music | `Maps/`, `Sounds/`, `Music/` | `Chizra.unr`, `AmbOutside.uax`, `Chizra1.umx` | parse |
+| UE1 code/LodMesh `.u` | UT99 `System/` | `ue1/UPak.u` | LodMesh, not `USkeletalMesh` |
+| UE1 vertex `.3d` | — | `Marine_*.3d`, `Naliskel_*.3d` | glTF morphs |
+| UE2 texture `.utx` | UT2004 `Textures/` (379) | `ue2/ServerIcons.utx`, `T_CharacterSkins.utx` | PNG export works |
+| UE2 static mesh `.usx` | UT2004 `StaticMeshes/` (194) | `ue2/EffectMeshes.usx`, `GeneralStatic.usx` (v126) | glTF/FBX export works |
+| UE2 skeletal `.ukx` | UT2004 `Animations/` (47) | `HumanFemaleA.ukx`, `ue2/Cannons.ukx` | 31-bone glTF |
+| UE2 sound `.uax` / karma `.ka` | `Sounds/`, `KarmaData/` | `ue2/PlayerFootSteps.uax`, `Human.ka` | parse |
+| UE3 Texture2D `.upk` | UT3 `CookedPC/Textures/` | `ue3/EnvyEditorResources.upk` (5× Texture2D) | tables parse; payload decode still fails |
+| UE3 StaticMesh `.upk` | UT3 `CookedPC/Environments/` | `ue3/UN_SimpleMeshes.upk` | tables parse; mesh reader not started |
+| UE3 skeletal/anim `.upk` | UT3 `CookedPC/Characters/` | `CH_Krall_Cine.upk`, `ue3/CH_AnimHuman_Hero.upk` | Krall skeletal seeks past export |
+| UE4/5 `.uasset` | Engine `Engine/Content/` (needs `.uexp` / IoStore) | empty placeholders | writer round-trips its own cooked textures |
+
+Refresh copies: `scripts/sync-test-assets.sh` (override root with `UNREAL_LIBRARY`).
 
 ## UE1
 

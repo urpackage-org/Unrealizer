@@ -27,6 +27,7 @@ cargo run -p unrealizer-cli -- convert <src> --to ue45 -o <out>  # Convert
 python3 scripts/probe-package.py <package>     # Raw header/tables (does not use our parser)
 scripts/ask_canon.sh "layout question"         # Nexus unreal_canon; verify hits
 scripts/texture-audit.sh <package> [object]    # Cooked .uasset + companion PNG
+scripts/sync-test-assets.sh                    # Copy curated samples from ~/Projects/Unreal
 ```
 
 ## Reference projects

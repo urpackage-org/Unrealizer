@@ -29,3 +29,5 @@ UE-specific terminology used throughout the project.
 | Karma | UE2 physics engine |
 | PhysX | UE3/4 physics engine (NVIDIA) |
 | Chaos | UE5 physics engine (Epic's replacement for PhysX) |
+| Character closure | Mesh + skeleton + skin weights + animation sequences + material slots + skin textures required to render one character. Optional audio. Not UnrealScript/Blueprint pawn logic. |
+| EPolyFlags | UE1/UE2 surface bits on a mesh material slot (`PF_Masked` 0x02, `PF_Translucent` 0x04, `PF_Modulated` 0x40, `PF_TwoSided` 0x100, `PF_AlphaBlend` 0x20000). Mapped to PBR blend mode in Phase B. |

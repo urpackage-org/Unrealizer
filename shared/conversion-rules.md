@@ -45,7 +45,8 @@ Cross-version conversion heuristics and decision rules.
 |-----------|------|
 | UE1 to PBR | Base color = diffuse texture, roughness = 0.8, metallic = 0.0 |
 | UE1 masked to PBR | Same + opacity mask from texture alpha |
-| UE2 combiner to PBR | Evaluate combiner tree, map to base color + blend mode |
+| UE2 mesh slot to PBR | Diffuse name + `EPolyFlags` blend mode; roughness 0.8 / metallic 0.0 listed as defaulted. Combiner/Shader tree not evaluated. |
+| UE2 combiner to PBR | Evaluate combiner tree, map to base color + blend mode — not started |
 | UE3 graph to PBR | Walk expression graph, extract connected textures, approximate PBR params |
 | PBR to UE1 | Bake base color to diffuse texture; drop metallic/roughness/normal |
 | PBR to UE2 | Base color as diffuse; normal map dropped; roughness dropped |

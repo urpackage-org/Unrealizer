@@ -24,7 +24,7 @@ Unrealizer bridges 25 years of Unreal Engine format evolution. Where existing to
 | `crates/` | Rust source code (unrealizer-core, unrealizer-cli, unrealizer-gui). |
 | `scripts/` | Agent/dev helpers: `probe-package.py`, `ask_canon.sh`, `texture-audit.sh`. |
 | `test-assets/` | Curated real packages. Full library is `~/Projects/Unreal`; refresh with `scripts/sync-test-assets.sh`. |
-| `docs/` | Design notes and format research written during development. |
+| `docs/` | Design notes, format research, and the character E2E spec (`docs/superpowers/specs/2026-09-17-one-character-e2e.md`). |
 | `import/` | Scratch area for source packages being brought in for conversion. |
 | `README.md` | Public-facing project overview. |
 | `PROGRESS.md` | Running status of the eight development stages. |
@@ -54,3 +54,4 @@ Unrealizer bridges 25 years of Unreal Engine format evolution. Where existing to
 - **Compact Index**: Variable-length integer encoding used in UE1-3 packages (1-5 bytes)
 - **FName**: Indexed string reference into a package's name table
 - **Property Tag**: Self-describing serialized property (name + type + size + value)
+- **Character closure**: Mesh + skeleton + weights + anims + material slots + skin textures that must move together. Loader: `convert::character::load_ue2_closure`.

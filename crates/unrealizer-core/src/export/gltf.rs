@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use serde::Serialize;
 
 use crate::error::Result;
-use crate::ir::{IrCharacter, IrSkeletalMesh, IrSkeleton};
 use crate::ir::math::{compose, mat4_inverse, mat4_mul, IDENTITY};
+use crate::ir::{IrCharacter, IrSkeletalMesh, IrSkeleton};
 
 const FLOAT: u32 = 5126;
 const UNSIGNED_SHORT: u32 = 5123;
@@ -123,6 +123,23 @@ pub fn export_character(character: &IrCharacter, bin_uri: &str) -> Result<GltfDo
     }))
 }
 
+/// Export a standalone mesh (static or skinned, no animation) as glTF 2.0.
+pub fn export_mesh(mesh: &IrSkeletalMesh, bin_uri: &str) -> Result<GltfDocument> {
+    let mut doc = Document::new(bin_uri);
+    let mesh_index = doc.add_mesh(mesh);
+    doc.nodes.push(GltfNode {
+        name: Some(mesh.name.clone()),
+        mesh: Some(mesh_index),
+        ..Default::default()
+    });
+    Ok(doc.finish(GltfStats {
+        vertex_count: mesh.vertices.len(),
+        index_count: mesh.indices.len(),
+        bone_count: mesh.skeleton.bone_count(),
+        animation_count: 0,
+    }))
+}
+
 // ---------------------------------------------------------------------------
 // Coordinate conversion (UEViewer ExportGLTF.cpp)
 // ---------------------------------------------------------------------------
@@ -151,6 +168,7 @@ struct GltfRoot {
     scene: u32,
     scenes: Vec<GltfScene>,
     nodes: Vec<GltfNode>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     skins: Vec<GltfSkin>,
     meshes: Vec<GltfMesh>,
     buffers: Vec<GltfBuffer>,
@@ -190,7 +208,10 @@ struct GltfNode {
 
 #[derive(Serialize)]
 struct GltfSkin {
-    #[serde(rename = "inverseBindMatrices", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "inverseBindMatrices",
+        skip_serializing_if = "Option::is_none"
+    )]
     inverse_bind_matrices: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     skeleton: Option<u32>,
@@ -346,7 +367,13 @@ impl Document {
         for v in data {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
-        self.add_accessor(&bytes, FLOAT, data.len() / components, kind, Some(ARRAY_BUFFER))
+        self.add_accessor(
+            &bytes,
+            FLOAT,
+            data.len() / components,
+            kind,
+            Some(ARRAY_BUFFER),
+        )
     }
 
     fn add_u16_vec_accessor(&mut self, data: &[u16], components: usize, kind: &'static str) -> u32 {
@@ -354,7 +381,13 @@ impl Document {
         for v in data {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
-        self.add_accessor(&bytes, UNSIGNED_SHORT, data.len() / components, kind, Some(ARRAY_BUFFER))
+        self.add_accessor(
+            &bytes,
+            UNSIGNED_SHORT,
+            data.len() / components,
+            kind,
+            Some(ARRAY_BUFFER),
+        )
     }
 
     fn add_u32_scalar_accessor(&mut self, data: &[u32]) -> u32 {
@@ -362,7 +395,13 @@ impl Document {
         for v in data {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
-        self.add_accessor(&bytes, UNSIGNED_INT, data.len(), "SCALAR", Some(ELEMENT_ARRAY_BUFFER))
+        self.add_accessor(
+            &bytes,
+            UNSIGNED_INT,
+            data.len(),
+            "SCALAR",
+            Some(ELEMENT_ARRAY_BUFFER),
+        )
     }
 
     fn add_f32_scalar_accessor(&mut self, data: &[f32]) -> u32 {
@@ -420,8 +459,15 @@ impl Document {
         let position_accessor = self.add_f32_vec_accessor(&positions, 3, "VEC3");
         let normal_accessor = self.add_f32_vec_accessor(&normals, 3, "VEC3");
         let uv_accessor = self.add_f32_vec_accessor(&uvs, 2, "VEC2");
-        let joints_accessor = self.add_u16_vec_accessor(&joints, 4, "VEC4");
-        let weights_accessor = self.add_f32_vec_accessor(&weights, 4, "VEC4");
+        let skinned = mesh.vertices.iter().any(|v| !v.influences.is_empty());
+        let (joints_accessor, weights_accessor) = if skinned {
+            (
+                Some(self.add_u16_vec_accessor(&joints, 4, "VEC4")),
+                Some(self.add_f32_vec_accessor(&weights, 4, "VEC4")),
+            )
+        } else {
+            (None, None)
+        };
         if let Some(acc) = self.accessors.get_mut(position_accessor as usize) {
             acc.min = Some(pos_min.to_vec());
             acc.max = Some(pos_max.to_vec());
@@ -447,14 +493,17 @@ impl Document {
         for section in &mesh.sections {
             let start = section.first_index as usize;
             let end = start + section.index_count as usize;
-            let index_slice = &mesh.indices[start.min(mesh.indices.len())..end.min(mesh.indices.len())];
+            let index_slice =
+                &mesh.indices[start.min(mesh.indices.len())..end.min(mesh.indices.len())];
             let index_accessor = self.add_u32_scalar_accessor(index_slice);
             let mut attributes = HashMap::new();
             attributes.insert("POSITION".to_string(), position_accessor);
             attributes.insert("NORMAL".to_string(), normal_accessor);
             attributes.insert("TEXCOORD_0".to_string(), uv_accessor);
-            attributes.insert("JOINTS_0".to_string(), joints_accessor);
-            attributes.insert("WEIGHTS_0".to_string(), weights_accessor);
+            if let (Some(j), Some(w)) = (joints_accessor, weights_accessor) {
+                attributes.insert("JOINTS_0".to_string(), j);
+                attributes.insert("WEIGHTS_0".to_string(), w);
+            }
             primitives.push(GltfPrimitive {
                 attributes,
                 indices: Some(index_accessor),
@@ -571,5 +620,3 @@ impl Document {
         }
     }
 }
-
-

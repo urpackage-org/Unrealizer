@@ -9,6 +9,7 @@
 use unrealizer_core::assets::ue2;
 use unrealizer_core::binary::BinaryWriter;
 use unrealizer_core::export::fbx;
+use unrealizer_core::export::gltf;
 use unrealizer_core::package::compact_index::write_compact_index;
 use unrealizer_core::package::Package;
 
@@ -101,12 +102,7 @@ fn static_mesh_data() -> Vec<u8> {
     // UVStream: 1 set of 4 float UVs + f10 + f1C.
     ci(&mut b, 1);
     ci(&mut b, 4);
-    for (u, v) in [
-        (0.0f32, 0.0f32),
-        (1.0, 0.0),
-        (1.0, 1.0),
-        (0.0, 1.0),
-    ] {
+    for (u, v) in [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
         f32(&mut b, u);
         f32(&mut b, v);
     }
@@ -132,13 +128,7 @@ fn static_mesh_data() -> Vec<u8> {
 
 /// Build the package with layout: header, imports, names, mesh data, exports.
 fn build_package() -> Vec<u8> {
-    let names = [
-        "None",
-        "Engine",
-        "Class",
-        "StaticMesh",
-        "MyCube",
-    ];
+    let names = ["None", "Engine", "Class", "StaticMesh", "MyCube"];
 
     let mesh = static_mesh_data();
 
@@ -157,7 +147,7 @@ fn build_package() -> Vec<u8> {
     i32(&mut h, 1); // import count
     let import_offset_pos = h.len();
     u32(&mut h, 0); // import offset (patched)
-    // Tail: guid + generation count.
+                    // Tail: guid + generation count.
     u32(&mut h, 0);
     u32(&mut h, 0);
     u32(&mut h, 0);
@@ -252,4 +242,21 @@ fn exports_ue2_static_mesh_to_fbx() {
     assert!(fbx_text.contains("PolygonVertexIndex"));
     // Y-up conversion: 100cm Z becomes 1.0 Y.
     assert!(fbx_text.contains("1,1,0"));
+}
+
+#[test]
+fn exports_ue2_static_mesh_to_gltf() {
+    let data = build_package();
+    let pkg = Package::parse(&data).expect("parse package");
+    let mesh = ue2::read_static_mesh(&pkg, &data).expect("read static mesh");
+
+    let doc = gltf::export_mesh(&mesh, "MyCube.bin").expect("export glTF");
+    assert_eq!(doc.stats.vertex_count, 4);
+    assert_eq!(doc.stats.index_count, 6);
+    assert_eq!(doc.stats.bone_count, 0);
+    assert!(doc.json.contains("\"version\": \"2.0\""));
+    assert!(doc.json.contains("\"meshes\""));
+    assert!(!doc.json.contains("\"skins\""));
+    assert!(!doc.json.contains("JOINTS_0"));
+    assert!(!doc.bin.is_empty());
 }

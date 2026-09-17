@@ -3,6 +3,7 @@
 //! Core library for Unrealizer: binary I/O, package parsing, and (in later
 //! stages) IR conversion and target-format serialization.
 
+pub mod archive;
 pub mod assets;
 pub mod binary;
 pub mod codecs;

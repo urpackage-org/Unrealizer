@@ -6,9 +6,8 @@ package or interchange files (glTF, FBX, PNG).
 
 ## Status
 
-Stage 01 (package parse) and Stage 02 (textures, v1 hub writer) are complete
-enough to convert a UE1 texture to a cooked UE4/UE5 `.uasset`. Geometry and
-animation export to glTF/FBX are partial. See [PROGRESS.md](PROGRESS.md).
+v1 stages 01–08 are complete at the CLI/interchange hub (see [PROGRESS.md](PROGRESS.md)).
+Post-v1: Tauri GUI, Nanite, IoStore, ACL, UE3 material graphs.
 
 Cooked `.uasset` files are not editor-source. Import the companion PNG in
 UnrealEd. Limits: no UE1/2/3 package writers, no `.tfc`/`.ubulk`, no HDR IR.

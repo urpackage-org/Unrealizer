@@ -16,8 +16,9 @@ fn animation_path(data_path: &Path) -> Option<PathBuf> {
 pub fn run(data_path: &Path, output: &Path) -> anyhow::Result<()> {
     let data = std::fs::read(data_path)
         .with_context(|| format!("failed to read {}", data_path.display()))?;
-    let anim_path = animation_path(data_path)
-        .ok_or_else(|| anyhow::anyhow!("expected a *_d.3d data file, got {}", data_path.display()))?;
+    let anim_path = animation_path(data_path).ok_or_else(|| {
+        anyhow::anyhow!("expected a *_d.3d data file, got {}", data_path.display())
+    })?;
     let anim = std::fs::read(&anim_path)
         .with_context(|| format!("failed to read {}", anim_path.display()))?;
 
@@ -33,9 +34,13 @@ pub fn run(data_path: &Path, output: &Path) -> anyhow::Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("vertex_mesh.bin");
-    let bin_uri = Path::new(bin_uri).with_extension("bin").to_string_lossy().into_owned();
+    let bin_uri = Path::new(bin_uri)
+        .with_extension("bin")
+        .to_string_lossy()
+        .into_owned();
 
-    let doc = gltf::export_character(&character, &bin_uri).context("failed to build glTF document")?;
+    let doc =
+        gltf::export_character(&character, &bin_uri).context("failed to build glTF document")?;
 
     std::fs::write(output, &doc.json)
         .with_context(|| format!("failed to write {}", output.display()))?;

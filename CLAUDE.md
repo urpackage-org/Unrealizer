@@ -24,6 +24,8 @@ cargo run -p unrealizer-cli -- export-mesh <pkg> -o out.fbx   # UE2 StaticMesh -
 cargo run -p unrealizer-cli -- export-mesh <pkg> -o out.gltf  # UE2 StaticMesh -> glTF
 cargo run -p unrealizer-cli -- export-texture <pkg> [obj] -o out.png  # Texture -> PNG/TGA/EXR
 cargo run -p unrealizer-cli -- convert <src> --to ue45 -o <out>  # Convert
+cargo run -p unrealizer-cli -- export-sound <pkg> -o out.wav
+cargo run -p unrealizer-cli -- batch <dir> -o <out-dir>          # .utx → PNG
 python3 scripts/probe-package.py <package>     # Raw header/tables (does not use our parser)
 scripts/ask_canon.sh "layout question"         # Nexus unreal_canon; verify hits
 scripts/texture-audit.sh <package> [object]    # Cooked .uasset + companion PNG

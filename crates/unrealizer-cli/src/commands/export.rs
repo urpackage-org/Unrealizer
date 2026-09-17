@@ -17,9 +17,9 @@ pub fn run(package_path: &Path, output: &Path) -> anyhow::Result<()> {
             .with_context(|| format!("failed to read character from {}", package_path.display()))?,
         EngineGeneration::Ue3 => ue3::read_character(&package, &raw)
             .with_context(|| format!("failed to read character from {}", package_path.display()))?,
-        other => bail!(
-            "character export for {other} is not implemented yet (Phase B targets UE1-UE3)"
-        ),
+        other => {
+            bail!("character export for {other} is not implemented yet (Phase B targets UE1-UE3)")
+        }
     };
 
     let bin_name = output
@@ -31,7 +31,8 @@ pub fn run(package_path: &Path, output: &Path) -> anyhow::Result<()> {
         .to_string_lossy()
         .into_owned();
 
-    let doc = gltf::export_character(&character, &bin_uri).context("failed to build glTF document")?;
+    let doc =
+        gltf::export_character(&character, &bin_uri).context("failed to build glTF document")?;
 
     std::fs::write(output, &doc.json)
         .with_context(|| format!("failed to write {}", output.display()))?;

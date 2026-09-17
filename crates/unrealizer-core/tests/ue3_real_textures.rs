@@ -1,5 +1,4 @@
-//! Real UT3 Texture2D package. Tables parse; cooked payload decode is still
-//! open (`table index 32 out of range` on BlueDefense).
+//! Real UT3 Texture2D package.
 
 use unrealizer_core::package::{EngineGeneration, Package};
 
@@ -22,4 +21,18 @@ fn lists_real_ut3_texture2d_exports() {
             "S_Player_Red"
         ]
     );
+}
+
+#[test]
+fn decodes_real_ut3_dxt5_texture() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-assets/ue3/EnvyEditorResources.upk");
+    let bytes = std::fs::read(&path).unwrap();
+    let pkg = Package::parse(&bytes).unwrap();
+    let tex = pkg
+        .texture_by_name("BlueDefense", &bytes)
+        .expect("decode BlueDefense");
+    assert_eq!(tex.width, 32);
+    assert_eq!(tex.height, 32);
+    assert!(!tex.base().unwrap().pixels.is_empty());
 }

@@ -33,6 +33,6 @@ Sound deserialization, .umx tracker module handling, codec conversion.
 
 ## Audit
 
-- Extract a UT99 .uax sound, export to WAV, verify playback
-- Extract a .umx tracker module, verify format detection, render to WAV
-- Convert UE1 sound to UE4 SoundWave, verify import in editor
+- Extract a UT99 .uax sound, export to WAV, verify playback — **pass** (`AmbOutside.uax` → RIFF WAVE via `unrealizer export-sound`)
+- Extract a .umx tracker module, verify format detection, render to WAV — **partial**: `Chizra1.umx` detects as S3M. Render-to-WAV (openmpt) not started.
+- Convert UE1 sound to UE4 SoundWave, verify import in editor — **not started** (WAV interchange is the v1 path).

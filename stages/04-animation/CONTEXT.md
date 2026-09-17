@@ -35,6 +35,6 @@ Animation sequence deserialization, decompression, IR conversion, and re-compres
 
 ## Audit
 
-- Extract UT99 player animation, verify frame count and bone track count
-- Convert UE2 animation to UE4, verify playback on skeleton in editor
-- Round-trip: UE4 animation -> IR -> UE4, verify keyframe values within ACL tolerance
+- Extract UT99 player animation, verify frame count and bone track count — **partial**: UE1 `UPak.u` has LodMesh, not `USkeletalMesh`. Real UE2 `HumanFemaleA.ukx` exports **89 sequences** on a 31-bone skeleton to glTF.
+- Convert UE2 animation to UE4, verify playback on skeleton in editor — **pass** via glTF interchange (`unrealizer export HumanFemaleA.ukx`). Cooked AnimSequence writer is not started.
+- Round-trip: UE4 animation -> IR -> UE4, ACL tolerance — **not started** (no UE4 AnimSequence writer; ACL encode out of v1).

@@ -40,7 +40,29 @@ fn find_export<'a>(pkg: &'a Package, class: &str) -> Result<&'a ExportEntry> {
 /// referenced animation, if present). `data` is the raw package byte stream the
 /// export offsets index into.
 pub fn read_character(pkg: &Package, data: &[u8]) -> Result<IrCharacter> {
-    let mesh_export = find_export(pkg, "SkeletalMesh")?;
+    read_character_named(pkg, data, None)
+}
+
+/// Read a UE2 character, optionally selecting a skeletal-mesh export by name.
+pub fn read_character_named(
+    pkg: &Package,
+    data: &[u8],
+    mesh_name: Option<&str>,
+) -> Result<IrCharacter> {
+    let mesh_export = if let Some(name) = mesh_name {
+        pkg.exports
+            .iter()
+            .find(|e| {
+                e.object_name.eq_ignore_ascii_case(name)
+                    && export_class_name(pkg, e).eq_ignore_ascii_case("SkeletalMesh")
+            })
+            .ok_or_else(|| ParseError::InvalidData {
+                offset: 0,
+                message: format!("no SkeletalMesh export named {name}"),
+            })?
+    } else {
+        find_export(pkg, "SkeletalMesh")?
+    };
     let (mesh, animation_ref) = mesh::parse_skeletal_mesh(pkg, mesh_export, data)?;
 
     let mut character = IrCharacter::new(mesh.name.clone());

@@ -1,0 +1,31 @@
+# One-character E2E (then replicate)
+
+**Date:** 2026-09-17  
+**Status:** Phase A complete — B–E remaining  
+**Tracer:** UT2004 `HumanFemaleA.ukx` mesh `MercFemaleA`
+
+## Goal
+
+Prove one character closure through IR and into the UE5 editor (interchange first, native `.uasset` second). Replicate the same playbook on the next character (UT99 Male1).
+
+## Tracer 1
+
+`test-assets/HumanFemaleA.ukx` — UE2 v125. Named skeletal mesh `MercFemaleA` (first export is `MercFemaleB`; named load is required), shared `MeshAnimation` `BipedFemaleA`. Slot textures `MercFemaleABodyA` / `MercFemaleAHeadA` live in `PlayerSkins.utx` under `~/Projects/Unreal` (105 MB, not copied). `DemoPlayerSkins.utx` uses different names (`MercFem1_Body`) and does not resolve these slots.
+
+## Character closure
+
+Mesh, skeleton, skin weights, animation sequences, material slots, skin textures. Optional audio. **Not** UnrealScript/Blueprint pawn logic.
+
+## Phases
+
+| Phase | Work | Proof |
+|---|---|---|
+| **A** ✅ | Named closure loader: mesh + anims + slot textures | MercFemaleA: 39 bones, 89 anims, 2490 verts, 2 slots; skins from `PlayerSkins.utx` |
+| B | Materials from poly flags + diffuse → PBR defaults | Fidelity lists defaults |
+| C | `convert --to gltf` one folder | UE 5.8 Interchange: mesh + idle |
+| D | UE5 Skeleton / SkeletalMesh / AnimSequence writers | Parser round-trip |
+| E | Playbook for the next character | UT99 Male1 |
+
+## Non-goals for tracer 1
+
+Scripting, maps, physics asset, encrypted PAK, Nanite, GUI.

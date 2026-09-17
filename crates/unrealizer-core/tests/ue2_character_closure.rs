@@ -1,7 +1,8 @@
-//! Phase A: load a named UT2004 character closure from HumanFemaleA.ukx.
+//! Phase A/B: named UT2004 character closure from HumanFemaleA.ukx.
 
 use unrealizer_core::convert::character::load_ue2_closure;
 use unrealizer_core::ir::closure::CharacterSource;
+use unrealizer_core::ir::material::{blend_mode_from_poly_flags, BlendMode};
 use unrealizer_core::package::Package;
 
 fn human_female() -> Vec<u8> {
@@ -70,7 +71,7 @@ fn loads_named_merc_female_a_closure() {
         .materials
         .iter()
         .flatten()
-        .flat_map(|m| m.texture_refs.iter().map(String::as_str))
+        .filter_map(|m| m.base_color_map.as_deref())
         .collect();
     assert!(
         slot_tex.iter().any(|n| *n == "MercFemaleABodyA"),
@@ -126,5 +127,100 @@ fn resolves_skin_textures_when_player_skins_is_present() {
     assert!(
         resolved.iter().any(|n| *n == "MercFemaleAHeadA"),
         "resolved skins: {resolved:?}"
+    );
+}
+
+#[test]
+fn merc_female_a_materials_are_pbr_and_list_defaults() {
+    let bytes = human_female();
+    let pkg = Package::parse(&bytes).expect("parse HumanFemaleA.ukx");
+    let closure = load_ue2_closure(
+        CharacterSource::Ue2Package {
+            path: "HumanFemaleA.ukx".into(),
+            package_name: "HumanFemaleA".into(),
+            object_name: Some("MercFemaleA".into()),
+        },
+        &pkg,
+        &bytes,
+        Some("MercFemaleA"),
+        &[],
+    )
+    .expect("load closure");
+
+    assert_eq!(closure.materials.len(), 2);
+    for (i, slot) in closure.character.mesh.materials.iter().enumerate() {
+        let mat = closure.materials[i]
+            .as_ref()
+            .unwrap_or_else(|| panic!("slot {i} missing PBR material"));
+        assert_eq!(mat.roughness, 0.8, "slot {i} roughness");
+        assert_eq!(mat.metallic, 0.0, "slot {i} metallic");
+        assert_eq!(
+            mat.blend_mode,
+            blend_mode_from_poly_flags(slot.poly_flags),
+            "slot {i} blend from poly_flags {:#x}",
+            slot.poly_flags
+        );
+        assert_eq!(
+            mat.blend_mode,
+            BlendMode::Opaque,
+            "MercFemaleA slot {i} poly_flags {:#x}",
+            slot.poly_flags
+        );
+        assert!(
+            mat.fidelity_note
+                .as_deref()
+                .is_some_and(|n| n.contains("roughness") && n.contains("metallic")),
+            "slot {i} fidelity_note: {:?}",
+            mat.fidelity_note
+        );
+    }
+
+    let maps: Vec<&str> = closure
+        .materials
+        .iter()
+        .flatten()
+        .filter_map(|m| m.base_color_map.as_deref())
+        .collect();
+    assert!(
+        maps.iter().any(|n| *n == "MercFemaleABodyA"),
+        "base color maps: {maps:?}"
+    );
+    assert!(
+        maps.iter().any(|n| *n == "MercFemaleAHeadA"),
+        "base color maps: {maps:?}"
+    );
+
+    assert!(
+        closure
+            .report
+            .defaulted
+            .iter()
+            .any(|d| d.contains("roughness") && d.contains("0.8")),
+        "report.defaulted: {:?}",
+        closure.report.defaulted
+    );
+    assert!(
+        closure
+            .report
+            .defaulted
+            .iter()
+            .any(|d| d.contains("metallic") && d.contains("0.0")),
+        "report.defaulted: {:?}",
+        closure.report.defaulted
+    );
+}
+
+#[test]
+fn poly_flags_map_to_unreal_blend_modes() {
+    assert_eq!(blend_mode_from_poly_flags(0), BlendMode::Opaque);
+    assert_eq!(blend_mode_from_poly_flags(0x0000_0002), BlendMode::Masked);
+    assert_eq!(
+        blend_mode_from_poly_flags(0x0000_0004),
+        BlendMode::Translucent
+    );
+    assert_eq!(blend_mode_from_poly_flags(0x0000_0040), BlendMode::Modulate);
+    assert_eq!(
+        blend_mode_from_poly_flags(0x0002_0000),
+        BlendMode::Translucent
     );
 }

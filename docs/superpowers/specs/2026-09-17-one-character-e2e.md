@@ -1,7 +1,7 @@
 # One-character E2E (then replicate)
 
 **Date:** 2026-09-17  
-**Status:** Phase A complete — B–E remaining  
+**Status:** Phase A–B complete — C–E remaining  
 **Tracer:** UT2004 `HumanFemaleA.ukx` mesh `MercFemaleA`
 
 ## Goal
@@ -21,7 +21,7 @@ Mesh, skeleton, skin weights, animation sequences, material slots, skin textures
 | Phase | Work | Proof |
 |---|---|---|
 | **A** ✅ | Named closure loader: mesh + anims + slot textures | MercFemaleA: 39 bones, 89 anims, 2490 verts, 2 slots; skins from `PlayerSkins.utx` |
-| B | Materials from poly flags + diffuse → PBR defaults | Fidelity lists defaults |
+| **B** ✅ | Materials from poly flags + diffuse → PBR defaults | MercFemaleA slots Opaque; roughness 0.8 / metallic 0.0 listed on `report.defaulted` |
 | C | `convert --to gltf` one folder | UE 5.8 Interchange: mesh + idle |
 | D | UE5 Skeleton / SkeletalMesh / AnimSequence writers | Parser round-trip |
 | E | Playbook for the next character | UT99 Male1 |

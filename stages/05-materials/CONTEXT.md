@@ -36,3 +36,4 @@ Material deserialization and cross-paradigm translation: fixed-function, combine
 - Parse a UE1 masked texture material, verify blend mode and texture reference — **pass** for v1: `Male1Skins` texture → `IrMaterial` Opaque with the texture as base color (`translate_legacy_to_pbr`).
 - Parse a UE3 material graph, verify node connections match UEViewer's display — **not started** (expression DAG).
 - Convert UE1 material to UE4 PBR, verify base_color texture is correct and roughness defaulted — **pass** for IR defaults (roughness 0.8, metallic 0). Cooked Material `.uasset` payload remains a placeholder.
+- Character closure slots (Phase B) — `load_ue2_closure` builds PBR `IrMaterial` from `EPolyFlags` + diffuse name. MercFemaleA: Opaque, `base_color_map` `MercFemaleABodyA`/`MercFemaleAHeadA`, `report.defaulted` lists roughness 0.8 and metallic 0.0.

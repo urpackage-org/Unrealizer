@@ -1,9 +1,10 @@
-//! Character closure loading (Phase A).
+//! Character closure loading (Phase A/B).
 
 use crate::assets::common::object_name;
 use crate::assets::ue2;
 use crate::error::Result;
-use crate::ir::closure::{CharacterClosure, CharacterSource, ClosureManifestEntry, IrMaterial};
+use crate::ir::closure::{CharacterClosure, CharacterSource, ClosureManifestEntry};
+use crate::ir::material::translate_legacy_to_pbr;
 use crate::ir::IrTexture;
 use crate::package::{ObjectRef, Package};
 
@@ -60,12 +61,20 @@ pub fn load_ue2_closure(
             target_name: resolved.as_ref().map(|t| t.name.clone()),
             status: status.into(),
         });
-        closure.materials.push(Some(IrMaterial {
-            name: format!("slot_{i}_{tex_name}"),
-            texture_refs: vec![tex_name],
-            poly_flags: slot.poly_flags,
-            fidelity_note: None,
-        }));
+        let mut material = translate_legacy_to_pbr(
+            &format!("slot_{i}_{tex_name}"),
+            resolved.clone(),
+            None,
+            None,
+            slot.poly_flags,
+            false,
+        );
+        if material.base_color_map.is_none() && !tex_name.starts_with('<') {
+            material.base_color_map = Some(tex_name);
+        }
+        closure.report.defaulted("roughness 0.8");
+        closure.report.defaulted("metallic 0.0");
+        closure.materials.push(Some(material));
         closure.textures.push(resolved);
     }
 

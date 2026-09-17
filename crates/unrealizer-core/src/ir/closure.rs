@@ -1,6 +1,7 @@
 //! Character closure: the set of assets that must move together for a usable
 //! character, plus a manifest mapping source objects to resolved/required targets.
 
+use crate::ir::material::IrMaterial;
 use crate::ir::{IrCharacter, IrTexture};
 
 /// Source of a character closure.
@@ -33,22 +34,12 @@ pub struct CharacterClosure {
     pub character: IrCharacter,
     /// Skin textures referenced by the mesh's material slots, in slot order.
     pub textures: Vec<Option<IrTexture>>,
-    /// Materials built from legacy fixed-function intent, in slot order.
+    /// PBR materials derived from poly flags + diffuse, in slot order.
     pub materials: Vec<Option<IrMaterial>>,
     /// Optional audio assets selected explicitly; empty until audio is in scope.
     pub optional_audio: Vec<String>,
     pub manifest: ClosureManifest,
     pub report: crate::ir::fidelity::FidelityReport,
-}
-
-/// Minimal material IR used by the closure layer before the full material module
-/// is fleshed out for conversion.
-#[derive(Debug, Clone)]
-pub struct IrMaterial {
-    pub name: String,
-    pub texture_refs: Vec<String>,
-    pub poly_flags: u32,
-    pub fidelity_note: Option<String>,
 }
 
 /// A manifest entry describing one source object's disposition in the target.
@@ -68,17 +59,16 @@ pub struct ClosureManifest {
 
 impl CharacterClosure {
     pub fn new(source: CharacterSource, character: IrCharacter) -> Self {
-        let report = crate::ir::fidelity::FidelityReport::new(
-            source_description(&source),
-            "ir",
-        );
+        let report = crate::ir::fidelity::FidelityReport::new(source_description(&source), "ir");
         Self {
             source,
             character,
             textures: Vec::new(),
             materials: Vec::new(),
             optional_audio: Vec::new(),
-            manifest: ClosureManifest { entries: Vec::new() },
+            manifest: ClosureManifest {
+                entries: Vec::new(),
+            },
             report,
         }
     }

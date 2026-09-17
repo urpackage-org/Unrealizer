@@ -7,7 +7,7 @@ package or interchange files (glTF, FBX, PNG).
 ## Status
 
 v1 stages 01–08 are complete at the CLI/interchange hub (see [PROGRESS.md](PROGRESS.md)).
-Character E2E Phase A: named UE2 closure loader for `MercFemaleA`.
+Character E2E Phase A–B: named UE2 closure + PBR slot materials for `MercFemaleA`.
 Post-v1: Tauri GUI, Nanite, IoStore, ACL, UE3 material graphs.
 
 Cooked `.uasset` files are not editor-source. Import the companion PNG in

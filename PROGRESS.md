@@ -104,7 +104,7 @@ Audit progress:
 | Criterion | Status |
 |-----------|--------|
 | Extract a UE1 P8 texture, export to PNG, visually verify | ✅ (t_blue, 256x256, 9 mips) |
-| Extract a UE3 DXT5 texture, export to PNG, compare to UEViewer | 🟡 deserializer ✅ (synthetic inline DXT5). Real UT3 `CH_Krall_Cine.upk` now parses (261 names / 27 imports / 59 exports) but contains no `Texture2D` — only `Texture2DComposite` and imported textures. Needs a different UE3 sample with inline DXT5. |
+| Extract a UE3 DXT5 texture, export to PNG, compare to UEViewer | 🟡 synthetic DXT5 ✅. Real `ue3/EnvyEditorResources.upk` lists 5× Texture2D; decode fails (`table index 32 out of range`). |
 | Convert UE1 .utx texture to UE4 .uasset, load in UE4 editor | ✅ convert path writes a cooked `.uasset`; decoded mips round-trip. Cooked packages are not editor-source — import the companion PNG in UnrealEd. |
 | Round-trip: UE4 texture -> IR -> UE4, mip data is binary identical | ✅ decoded RGBA8 mips (IR is always RGBA8; DXT bytes are not preserved) |
 
@@ -119,7 +119,8 @@ platform data, uncooked `SourceArt` for editor `.uasset` load.
 - UE2 `UStaticMesh` → IR (float vertex/UV streams, sections, dropped kDOP
   collision tail) → FBX 7.4 ASCII and glTF 2.0 (`export/fbx.rs`,
   `gltf::export_mesh`, `unrealizer export-mesh -o out.fbx|out.gltf`;
-  synthetic v128 — real `PD_Hell.un2` is Unreal II v110 / pre-112)
+  real UT2004 `EffectMeshes.usx` / `GeneralStatic.usx` v126; `PD_Hell.un2`
+  is Unreal II v110 / pre-112)
 - Real UE2 character: `HumanFemaleA.ukx` (v125) → 31-bone skeleton, glTF
 - FBX exporter handles static and skinned meshes from `IrSkeletalMesh`
   (unit-tested both paths)

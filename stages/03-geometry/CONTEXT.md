@@ -48,7 +48,7 @@ Status: project follows this stage sequentially. Completed items are marked ✅.
 
 ## Audit
 
-- ✅ Extract a UE2 static mesh, export to FBX (real `PD_Hell.un2` is pre-112 so validation uses the synthetic v128 package; a true UT2004 static `.usx` is still wanted)
-- ✅ Extract a UT2004-layout static mesh, export to glTF — synthetic v128 (`export-mesh -o out.gltf`). Same sample gap as FBX: no real v>=112 `.usx` on disk.
+- ✅ Extract a UE2 static mesh, export to FBX — real UT2004 `EffectMeshes.usx` / `GeneralStatic.usx` (v126) plus synthetic v128. `PD_Hell.un2` is Unreal II v110 / pre-112.
+- ✅ Extract a UT2004 static mesh, export to glTF — `export-mesh test-assets/ue2/EffectMeshes.usx -o out.gltf` (43 vertices, 144 indices).
 - ✅ Extract a real skeletal mesh, verify bone hierarchy — `HumanFemaleA.ukx` (UE2 v125): 31 bones, every parent in range, glTF skins. UE1 `UPak.u` has `LodMesh` not `USkeletalMesh`; UT99 player skeletal still needs a different package. UE3 `CH_Krall_Cine.upk` skeletal parse still seeks past end of the export.
 - ⏳ Convert UE2 static mesh to UE4, load in editor, verify vertex count and material slots — interchange is glTF/FBX; cooked StaticMesh writer is not started.

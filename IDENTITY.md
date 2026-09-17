@@ -23,7 +23,7 @@ Unrealizer bridges 25 years of Unreal Engine format evolution. Where existing to
 | `shared/` | Cross-stage resources: test package sources, conversion rules, milestone close (`documentation-maintenance.md`). |
 | `crates/` | Rust source code (unrealizer-core, unrealizer-cli, unrealizer-gui). |
 | `scripts/` | Agent/dev helpers: `probe-package.py`, `ask_canon.sh`, `texture-audit.sh`. |
-| `test-assets/` | Git LFS: real game package samples for testing. |
+| `test-assets/` | Curated real packages. Full library is `~/Projects/Unreal`; refresh with `scripts/sync-test-assets.sh`. |
 | `docs/` | Design notes and format research written during development. |
 | `import/` | Scratch area for source packages being brought in for conversion. |
 | `README.md` | Public-facing project overview. |

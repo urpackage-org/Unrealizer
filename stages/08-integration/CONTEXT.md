@@ -36,6 +36,6 @@ CLI polish, fidelity reporting, Nanite generation, plugin system, GUI applicatio
 ## Audit
 
 - Full pipeline test: UE1 texture package -> UE5 .uasset, loads in editor — **pass** for cooked hub write (`convert --to ue45`); UnrealEd imports the companion PNG.
-- Full pipeline test: UE2 skeletal mesh + animation -> UE4, plays correctly — **pass** via glTF (`export HumanFemaleA.ukx`, 31 bones / 89 anims).
+- Full pipeline test: UE2 skeletal mesh + animation -> UE4, plays correctly — **pass** via glTF (`export HumanFemaleA.ukx` is the first export `MercFemaleB`, 31 bones / 89 anims). Named tracer `MercFemaleA` is 39 bones; Phase C will export that named closure.
 - Fidelity report accurately lists every conversion decision — **pass** for `ConvertedPackage` warnings/fidelity_note and convert `--report`.
 - GUI launches, opens a package, previews a texture, converts it — **not started** (CLI is the v1 interface; Tauri GUI is post-v1). Nanite generation is post-v1.

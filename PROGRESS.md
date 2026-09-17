@@ -4,6 +4,28 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
+## Resume here (session close 2026-09-17)
+
+Character E2E **Phases A–B are on `main`** (`2e1f9c8`). v1 stages 01–08 stay
+CLI/interchange complete as before.
+
+**Next session: Phase C** — `convert --to gltf` one folder for MercFemaleA
+(mesh + idle) for UE 5.8 Interchange. New branch off `origin/main`. Spec:
+[docs/superpowers/specs/2026-09-17-one-character-e2e.md](docs/superpowers/specs/2026-09-17-one-character-e2e.md).
+
+Tracer: `test-assets/HumanFemaleA.ukx` named mesh `MercFemaleA` (39 bones,
+89 anims, 2490 verts, 2 Opaque PBR slots). First export is `MercFemaleB`
+(31 bones) — use `read_character_named` / `load_ue2_closure(..., Some("MercFemaleA"), ...)`.
+Skins: `~/Projects/Unreal/Unreal Tournament 2004/Textures/PlayerSkins.utx`
+(not in-repo). Do not use `DemoPlayerSkins.utx` for this tracer.
+
+API: `unrealizer_core::convert::character::load_ue2_closure`. No Phase C CLI
+yet. `validate_closure` still treats `texture_ref` as a slot index; do not
+call it on real UE2 closures.
+
+Evidence: `stages/03-geometry/output/2026-09-17-character-closure-phase-a.md`,
+`stages/05-materials/output/2026-09-17-character-closure-phase-b.md`.
+
 ## Stage 01 — Foundation: ✅ Complete
 
 Binary I/O, package parsing, and chunk decompression for all five engine

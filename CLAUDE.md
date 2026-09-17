@@ -7,6 +7,7 @@ Universal Unreal Engine asset conversion tool (UE1 through UE5).
 This project uses ICM (Interpretable Context Methodology) for AI-assisted development.
 
 - Start at `CONTEXT.md` to find the right development stage
+- Character E2E (HumanFemaleA / MercFemaleA): `docs/superpowers/specs/2026-09-17-one-character-e2e.md` — Phases A–B done; next is C
 - Read `IDENTITY.md` for a full workspace map
 - Stage contracts live in `stages/01-foundation/` through `stages/08-integration/`
 - Shared config in `_config/` (conventions, glossary, format versions, prior art)

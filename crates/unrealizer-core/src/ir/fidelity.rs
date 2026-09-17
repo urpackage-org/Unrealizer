@@ -132,4 +132,12 @@ impl FidelityReport {
     pub fn has_loss(&self) -> bool {
         self.decisions.iter().any(|d| d.severity == FidelitySeverity::Lossy)
     }
+
+    /// Record a defaulted field. Dedupes identical notes.
+    pub fn defaulted(&mut self, note: impl Into<String>) {
+        let note = note.into();
+        if !self.defaulted.contains(&note) {
+            self.defaulted.push(note);
+        }
+    }
 }

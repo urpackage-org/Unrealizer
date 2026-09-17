@@ -1,7 +1,7 @@
 //! Character closure validation tests.
 
 use unrealizer_core::error::Result;
-use unrealizer_core::ir::closure::{CharacterClosure, CharacterSource, IrMaterial};
+use unrealizer_core::ir::closure::{CharacterClosure, CharacterSource};
 use unrealizer_core::ir::fidelity::FidelitySeverity;
 use unrealizer_core::ir::{IrBone, IrCharacter, IrInfluence, IrSkeleton, IrSkeletalMesh, IrVertex};
 use unrealizer_core::convert::validate_closure;

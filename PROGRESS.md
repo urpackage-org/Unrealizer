@@ -125,10 +125,19 @@ not in `test-assets/`). `DemoPlayerSkins.utx` uses different names
 (`MercFem1_Body`) and does not resolve MercFemaleA slots.
 
 `validate_closure` still treats `IrMeshMaterial.texture_ref` as a slot
-index; real UE2 refs are package `ObjectRef`s. Phase A does not call it.
+index; real UE2 refs are package `ObjectRef`s. The loader does not call it.
 
-Spec: `docs/superpowers/specs/2026-09-17-one-character-e2e.md`. Next: Phase B
-(poly flags + PBR defaults).
+## Character E2E — Phase B: ✅ Complete
+
+Closure materials are now the PBR `ir::material::IrMaterial` (the stub type
+is gone). `translate_legacy_to_pbr` maps real `EPolyFlags` (`PF_Masked`
+0x02, `PF_Translucent` 0x04, `PF_Modulated` 0x40, `PF_AlphaBlend`
+0x20000) and records roughness **0.8** / metallic **0.0**. Diffuse names
+land on `base_color_map`. MercFemaleA's two slots are Opaque. Fidelity
+`report.defaulted` lists those two defaults.
+
+Spec: `docs/superpowers/specs/2026-09-17-one-character-e2e.md`. Next: Phase C
+(`convert --to gltf` one folder).
 
 ## Stage 03 — Geometry: ✅ v1 complete (UE4/5 StaticMesh + collision hulls post-v1)
 

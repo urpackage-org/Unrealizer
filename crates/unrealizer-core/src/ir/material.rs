@@ -48,6 +48,9 @@ pub struct IrMaterial {
     /// Base color ( albedo ) multiplied by this tint. RGBA, linear-ish.
     pub base_color_tint: [f32; 4],
 
+    /// Diffuse / albedo texture name when one was resolved or named on the slot.
+    pub base_color_map: Option<String>,
+
     /// Roughness 0..1 (1 = fully rough). Default when unknown.
     pub roughness: f32,
 
@@ -90,6 +93,7 @@ impl IrMaterial {
             domain: MaterialDomain::Surface,
             blend_mode: BlendMode::Opaque,
             base_color_tint: [1.0, 1.0, 1.0, 1.0],
+            base_color_map: None,
             roughness: 0.8,
             metallic: 0.0,
             normal_map: None,
@@ -108,6 +112,7 @@ impl IrMaterial {
     pub fn attach_texture(&mut self, role: MaterialTextureRole, name: String) {
         match role {
             MaterialTextureRole::BaseColor => {
+                self.base_color_map = Some(name);
                 self.base_color_tint[3] = 1.0;
             }
             MaterialTextureRole::NormalMap => self.normal_map = Some(name),
@@ -168,10 +173,31 @@ impl MaterialTextureRole {
     }
 }
 
-/// Best-effort translation from a legacy fixed-function/combiner material into::
-    /// PBR-ish canonical form. Returns defaults with a fidelity note when source
-    /// data is missing; never fails on missing data.
-    pub fn translate_legacy_to_pbr(
+/// UE1/UE2 `EPolyFlags` bits used to pick a PBR blend mode.
+pub const PF_MASKED: u32 = 0x0000_0002;
+pub const PF_TRANSLUCENT: u32 = 0x0000_0004;
+pub const PF_MODULATED: u32 = 0x0000_0040;
+pub const PF_TWO_SIDED: u32 = 0x0000_0100;
+/// UT2003+ alphablend (replaces the older `PF_DirtyShadows` bit).
+pub const PF_ALPHA_BLEND: u32 = 0x0002_0000;
+
+/// Map Unreal poly flags to a PBR blend mode.
+pub fn blend_mode_from_poly_flags(flags: u32) -> BlendMode {
+    if flags & (PF_TRANSLUCENT | PF_ALPHA_BLEND) != 0 {
+        BlendMode::Translucent
+    } else if flags & PF_MODULATED != 0 {
+        BlendMode::Modulate
+    } else if flags & PF_MASKED != 0 {
+        BlendMode::Masked
+    } else {
+        BlendMode::Opaque
+    }
+}
+
+/// Best-effort translation from a legacy fixed-function/combiner material into
+/// PBR-ish canonical form. Returns defaults with a fidelity note when source
+/// data is missing; never fails on missing data.
+pub fn translate_legacy_to_pbr(
     name: &str,
     base_texture: Option<IrTexture>,
     normal_texture: Option<IrTexture>,
@@ -198,18 +224,15 @@ impl MaterialTextureRole {
         material.emissive_color = [1.0, 1.0, 1.0, 1.0];
     }
 
-    // Very crude legacy flag -> blend mode guess. Real mapping is
-    // engine/pass-specific; v1 exposes the guess and the note.
-    material.blend_mode = if flags & (1 << 3) != 0 {
-        BlendMode::Translucent
-    } else if flags & (1 << 2) != 0 {
-        BlendMode::Masked
-    } else {
-        BlendMode::Opaque
-    };
-    if two_sided {
+    material.blend_mode = blend_mode_from_poly_flags(flags);
+    if material.blend_mode == BlendMode::Masked {
+        material.opacity_mask = true;
+    }
+    if two_sided || flags & PF_TWO_SIDED != 0 {
         material.note("source may be two-sided; v1 emits a single-sided material");
     }
+    material.note("roughness defaulted to 0.8");
+    material.note("metallic defaulted to 0.0");
 
     material
 }
@@ -222,6 +245,7 @@ mod tests {
     fn new_material_has_sensible_defaults() {
         let m = IrMaterial::new("TestMaterial");
         assert_eq!(m.base_color_tint, [1.0, 1.0, 1.0, 1.0]);
+        assert!(m.base_color_map.is_none());
         assert_eq!(m.roughness, 0.8);
         assert_eq!(m.metallic, 0.0);
         assert_eq!(m.blend_mode, BlendMode::Opaque);
@@ -231,6 +255,8 @@ mod tests {
     #[test]
     fn attach_texture_sets_the_right_map() {
         let mut m = IrMaterial::new("X");
+        m.attach_texture(MaterialTextureRole::BaseColor, "Diffuse".to_string());
+        assert_eq!(m.base_color_map.as_deref(), Some("Diffuse"));
         m.attach_texture(MaterialTextureRole::NormalMap, "Normal".to_string());
         assert_eq!(m.normal_map.as_deref(), Some("Normal"));
         m.attach_texture(MaterialTextureRole::RoughnessMetallicMap, "RM".to_string());

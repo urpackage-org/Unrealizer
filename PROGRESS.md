@@ -112,6 +112,24 @@ Out of v1 hub scope: UE1/2/3 package writers, true HDR (f32) IR path,
 `.tfc`/`.ubulk`/compressed bulk data, virtual textures, UE5.4+ CPU-copy
 platform data, uncooked `SourceArt` for editor `.uasset` load.
 
+## Character E2E — Phase A: ✅ Complete
+
+Named UE2 closure loader `convert::character::load_ue2_closure` plus
+`ue2::read_character_named`. Tracer `HumanFemaleA.ukx` mesh `MercFemaleA`:
+**39 bones**, 89 anims, 2490 verts, 2 slots (`MercFemaleABodyA`,
+`MercFemaleAHeadA`). First export in that package is `MercFemaleB`
+(31 bones) — unnamed `read_character` is the wrong mesh.
+
+Skins are imports from `PlayerSkins.utx` (105 MB under `~/Projects/Unreal`,
+not in `test-assets/`). `DemoPlayerSkins.utx` uses different names
+(`MercFem1_Body`) and does not resolve MercFemaleA slots.
+
+`validate_closure` still treats `IrMeshMaterial.texture_ref` as a slot
+index; real UE2 refs are package `ObjectRef`s. Phase A does not call it.
+
+Spec: `docs/superpowers/specs/2026-09-17-one-character-e2e.md`. Next: Phase B
+(poly flags + PBR defaults).
+
 ## Stage 03 — Geometry: ✅ v1 complete (UE4/5 StaticMesh + collision hulls post-v1)
 
 - UE1–UE3 skeletal meshes → IR → glTF (tested)

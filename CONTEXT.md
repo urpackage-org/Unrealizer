@@ -8,6 +8,7 @@ Start here. Find the right stage for what you need to do.
 |------|-------|-------------|
 | Binary I/O, package parsing | `stages/01-foundation/CONTEXT.md` | BinaryReader/Writer, compact index, package headers, name/import/export tables |
 | Texture conversion | `stages/02-textures/CONTEXT.md` | Texture deserialization, codecs, export, cooked UE4/UE5 write (`convert --to ue45`) |
+| Character E2E (HumanFemaleA tracer) | `docs/superpowers/specs/2026-09-17-one-character-e2e.md` | Named closure → glTF → UE5 hub; Phase A loader complete |
 | Mesh conversion | `stages/03-geometry/CONTEXT.md` | Static meshes, skeletal meshes, vertex formats, collision, LODs |
 | Animation conversion | `stages/04-animation/CONTEXT.md` | Animation sequences, decompression codecs, ACL, retargeting |
 | Material translation | `stages/05-materials/CONTEXT.md` | Fixed-function to PBR translation, material graph parsing |

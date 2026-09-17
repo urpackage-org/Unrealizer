@@ -14,7 +14,8 @@ refreshed by `scripts/sync-test-assets.sh`. Do not copy whole game trees here.
 | UE1 vertex `.3d` | — | `Marine_*.3d`, `Naliskel_*.3d` | glTF morphs |
 | UE2 texture `.utx` | UT2004 `Textures/` (379) | `ue2/ServerIcons.utx`, `T_CharacterSkins.utx` | PNG export works |
 | UE2 static mesh `.usx` | UT2004 `StaticMeshes/` (194) | `ue2/EffectMeshes.usx`, `GeneralStatic.usx` (v126) | glTF/FBX export works |
-| UE2 skeletal `.ukx` | UT2004 `Animations/` (47) | `HumanFemaleA.ukx`, `ue2/Cannons.ukx` | 31-bone glTF |
+| UE2 skeletal `.ukx` | UT2004 `Animations/` (47) | `HumanFemaleA.ukx`, `ue2/Cannons.ukx` | Named `MercFemaleA` closure: 39 bones; first export `MercFemaleB` is 31 |
+| UE2 player skins `.utx` | UT2004 `Textures/PlayerSkins.utx` (105 MB) | not copied | MercFemaleA slots `MercFemaleABodyA` / `MercFemaleAHeadA`. Demo package uses different names. |
 | UE2 sound `.uax` / karma `.ka` | `Sounds/`, `KarmaData/` | `ue2/PlayerFootSteps.uax`, `Human.ka` | parse |
 | UE3 Texture2D `.upk` | UT3 `CookedPC/Textures/` | `ue3/EnvyEditorResources.upk` (5× Texture2D) | tables parse; payload decode still fails |
 | UE3 StaticMesh `.upk` | UT3 `CookedPC/Environments/` | `ue3/UN_SimpleMeshes.upk` | tables parse; mesh reader not started |

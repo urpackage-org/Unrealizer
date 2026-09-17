@@ -16,6 +16,12 @@ fn reads_real_ue2_humanfemalea_skeleton() {
     let pkg = Package::parse(&bytes).expect("parse HumanFemaleA.ukx");
     let character = ue2::read_character(&pkg, &bytes).expect("read character");
     assert_eq!(character.skeleton.bone_count(), 31);
+    assert!(
+        character.animations.len() >= 80,
+        "got {} animations",
+        character.animations.len()
+    );
+    assert!(character.animations.iter().any(|a| a.num_frames > 0));
     assert!(!character.mesh.vertices.is_empty());
     assert!(character.skeleton.bones.iter().any(|b| b.parent == -1));
     for bone in &character.skeleton.bones {

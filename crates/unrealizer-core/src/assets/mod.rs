@@ -1,6 +1,7 @@
 //! Per-engine asset deserializers (package objects → IR).
 
 pub mod common;
+pub mod sound;
 pub mod texture;
 pub mod ue1;
 pub mod ue2;

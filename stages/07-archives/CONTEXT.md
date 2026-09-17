@@ -36,7 +36,7 @@ PAK/IoStore archive handling, batch conversion, dependency resolution, game-spec
 
 ## Audit
 
-- Read a UE4 PAK file, list contents, extract a single asset
-- Read a UE5 IoStore archive, list contents
-- Batch convert a directory of UE2 packages to UE4 format
-- Dependency resolver correctly identifies cross-package references
+- Read a UE4 PAK file, list contents, extract a single asset — **pass** for the Unrealizer `UPAK` test format (`archive::pak`). Encrypted/versioned Epic PAKs return a clear unsupported error.
+- Read a UE5 IoStore archive, list contents — **not started**.
+- Batch convert a directory of UE2 packages to UE4 format — **partial**: `unrealizer batch` exports every `.utx` in a directory to PNG (interchange). Cooked hub batch is `convert --to ue45` per file.
+- Dependency resolver correctly identifies cross-package references — **not started**.

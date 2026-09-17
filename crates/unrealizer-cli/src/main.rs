@@ -22,13 +22,9 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Dump package header metadata
-    Info {
-        package: PathBuf,
-    },
+    Info { package: PathBuf },
     /// List package exports
-    List {
-        package: PathBuf,
-    },
+    List { package: PathBuf },
     /// Browse a package: structured summary + per-export metadata
     Browse {
         /// Path to any .u/.ukx/.upk/.uasset/.utx package
@@ -72,6 +68,18 @@ enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Export the first embedded WAV from a .uax sound package
+    ExportSound {
+        package: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Batch-export every .utx in a directory to PNG
+    Batch {
+        dir: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
     /// Export a texture from a package to PNG, TGA, or EXR
     ExportTexture {
         package: PathBuf,
@@ -92,17 +100,28 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Command::Info { package } => commands::info::run(&package, cli.json),
         Command::List { package } => commands::list::run(&package, cli.json),
-        Command::Browse { package, object } => commands::browse::run(&package, object.as_deref(), cli.json),
+        Command::Browse { package, object } => {
+            commands::browse::run(&package, object.as_deref(), cli.json)
+        }
         Command::Convert {
             source,
             asset,
             to,
             output,
             report,
-        } => commands::convert::run(&source, asset.as_deref(), &to, &output, report.as_deref(), cli.json),
+        } => commands::convert::run(
+            &source,
+            asset.as_deref(),
+            &to,
+            &output,
+            report.as_deref(),
+            cli.json,
+        ),
         Command::Export { package, output } => commands::export::run(&package, &output),
         Command::ExportMesh { package, output } => commands::export_mesh::run(&package, &output),
         Command::ExportMesh3d { data, output } => commands::export_mesh3d::run(&data, &output),
+        Command::ExportSound { package, output } => commands::export_sound::run(&package, &output),
+        Command::Batch { dir, output } => commands::batch::run(&dir, &output),
         Command::ExportTexture {
             package,
             object,

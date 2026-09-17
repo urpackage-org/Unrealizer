@@ -19,15 +19,17 @@
 
 use crate::binary::BinaryReader;
 use crate::codecs::texture::{self, TextureFormat};
+use crate::compression::{self, CompressionCodec};
 use crate::error::{ParseError, Result};
 use crate::ir::{IrTexture, IrTextureMip};
-use crate::package::compact_index::read_compact_index;
-use crate::package::property_tag::{read_property_list, PropertyTag};
-use crate::package::Package;
+use crate::package::property_tag::PropertyTag;
+use crate::package::{NameTableEntry, Package, PACKAGE_FILE_TAG};
 
 /// `BULKDATA_StoreInSeparateFile`: the payload lives in a separate texture
 /// file cache (`.tfc`), not inline in this archive.
 const BULKDATA_STORE_IN_SEPARATE_FILE: u32 = 0x1;
+const BULKDATA_COMPRESSED_ZLIB: u32 = 0x02;
+const BULKDATA_COMPRESSED_LZO: u32 = 0x10;
 
 const MAX_MIP_LEVELS: i32 = 32;
 
@@ -46,6 +48,18 @@ fn format_from_ordinal(ordinal: u8) -> Option<TextureFormat> {
     }
 }
 
+fn format_from_name(name: &str) -> Option<TextureFormat> {
+    match name {
+        "PF_A8R8G8B8" | "PF_B8G8R8A8" => Some(TextureFormat::Bgra8),
+        "PF_G8" => Some(TextureFormat::G8),
+        "PF_DXT1" => Some(TextureFormat::Dxt1),
+        "PF_DXT3" => Some(TextureFormat::Dxt3),
+        "PF_DXT5" => Some(TextureFormat::Dxt5),
+        "PF_BC5" => Some(TextureFormat::Bc5),
+        _ => None,
+    }
+}
+
 fn resolve_format(props: &[PropertyTag]) -> Result<TextureFormat> {
     let tag = props
         .iter()
@@ -54,6 +68,22 @@ fn resolve_format(props: &[PropertyTag]) -> Result<TextureFormat> {
             offset: 0,
             message: "Texture2D has no Format property".into(),
         })?;
+    if tag.value.len() == 8 {
+        let idx = i32::from_le_bytes(tag.value[..4].try_into().unwrap());
+        // Name resolved by the caller via the package table is stored in enum_name
+        // when the ByteProperty value is an FName.
+        if let Some(name) = tag.enum_name.as_deref() {
+            if let Some(fmt) = format_from_name(name) {
+                return Ok(fmt);
+            }
+        }
+        let _ = idx;
+    }
+    if let Some(name) = tag.enum_name.as_deref() {
+        if let Some(fmt) = format_from_name(name) {
+            return Ok(fmt);
+        }
+    }
     let ordinal = tag.as_byte().ok_or_else(|| ParseError::InvalidData {
         offset: 0,
         message: "Format property has no value byte".into(),
@@ -61,6 +91,104 @@ fn resolve_format(props: &[PropertyTag]) -> Result<TextureFormat> {
     format_from_ordinal(ordinal).ok_or(ParseError::UnsupportedCompression {
         codec: "UE3 EPixelFormat (HDR float / render-target / V8U8 formats aren't decoded)",
     })
+}
+
+fn read_fname(r: &mut BinaryReader, names: &[NameTableEntry]) -> Result<String> {
+    let offset = r.position();
+    let index = r.read_i32()?;
+    let _number = r.read_i32()?;
+    names
+        .get(index.max(0) as usize)
+        .map(|n| n.name.clone())
+        .ok_or(ParseError::IndexOutOfRange {
+            offset,
+            index: index as i64,
+            len: names.len(),
+        })
+}
+
+/// Cooked UE3 property list: i32 FNames, i32 size/array index, no compact index.
+fn read_cooked_property_list(
+    r: &mut BinaryReader,
+    names: &[NameTableEntry],
+) -> Result<Vec<PropertyTag>> {
+    let mut tags = Vec::new();
+    loop {
+        let name = read_fname(r, names)?;
+        if name == "None" {
+            break;
+        }
+        let prop_type = read_fname(r, names)?;
+        let size = r.read_i32()?;
+        let array_index = r.read_i32()?;
+        let mut enum_name = None;
+        let (value, bool_value) = if prop_type == "BoolProperty" {
+            (Vec::new(), array_index != 0)
+        } else if prop_type == "StructProperty" {
+            let _struct = read_fname(r, names)?;
+            (r.read_bytes(size.max(0) as usize)?.to_vec(), false)
+        } else {
+            let bytes = r.read_bytes(size.max(0) as usize)?.to_vec();
+            if prop_type == "ByteProperty" && bytes.len() == 8 {
+                let idx = i32::from_le_bytes(bytes[..4].try_into().unwrap());
+                enum_name = names.get(idx.max(0) as usize).map(|n| n.name.clone());
+            }
+            (bytes, false)
+        };
+        tags.push(PropertyTag {
+            name,
+            prop_type,
+            struct_name: None,
+            enum_name,
+            array_index,
+            value,
+            bool_value,
+        });
+    }
+    Ok(tags)
+}
+
+fn read_bulk_payload(r: &mut BinaryReader) -> Result<Vec<u8>> {
+    let flags = r.read_u32()?;
+    let element_count = r.read_i32()?;
+    let size_on_disk = r.read_i32()?;
+    let _offset = r.read_i32()?;
+    if flags & BULKDATA_STORE_IN_SEPARATE_FILE != 0 {
+        return Err(ParseError::UnsupportedCompression {
+            codec: "UE3 streamed bulk data (texture file cache / .tfc)",
+        });
+    }
+    if element_count <= 0 {
+        return Ok(Vec::new());
+    }
+    let on_disk = if size_on_disk > 0 {
+        size_on_disk as usize
+    } else {
+        element_count as usize
+    };
+    let raw = r.read_bytes(on_disk)?.to_vec();
+    if flags & BULKDATA_COMPRESSED_LZO != 0 {
+        return decompress_ue3_chunk(&raw, element_count as usize, CompressionCodec::Lzo);
+    }
+    if flags & BULKDATA_COMPRESSED_ZLIB != 0 {
+        return decompress_ue3_chunk(&raw, element_count as usize, CompressionCodec::Zlib);
+    }
+    Ok(raw)
+}
+
+fn decompress_ue3_chunk(data: &[u8], expected: usize, codec: CompressionCodec) -> Result<Vec<u8>> {
+    let mut r = BinaryReader::new(data);
+    let tag = r.read_u32()?;
+    if tag != PACKAGE_FILE_TAG {
+        return compression::decompress(codec, data, expected);
+    }
+    let _block_size = r.read_i32()?;
+    let _sum_c = r.read_i32()?;
+    let _sum_u = r.read_i32()?;
+    let chunk_c = r.read_i32()?;
+    let chunk_u = r.read_i32()?;
+    let payload = r.read_bytes(chunk_c.max(0) as usize)?;
+    compression::decompress(codec, payload, chunk_u.max(0) as usize)
 }
 
 fn expected_mip_bytes(format: TextureFormat, width: u32, height: u32) -> usize {
@@ -88,10 +216,14 @@ pub fn read_texture(data: &[u8], package: &Package, export_index: usize) -> Resu
 
     let mut r = BinaryReader::new(data);
     r.seek(export.serial_offset as u64);
-    let props = read_property_list(&mut r, &package.names)?;
+    if package.header.version >= 322 {
+        let _net_index = r.read_i32()?;
+    }
+    let props = read_cooked_property_list(&mut r, &package.names)?;
     let format = resolve_format(&props)?;
+    let _source_art = read_bulk_payload(&mut r)?;
 
-    let mip_count = read_compact_index(&mut r)?;
+    let mip_count = r.read_i32()?;
     if !(0..=MAX_MIP_LEVELS).contains(&mip_count) {
         return Err(ParseError::InvalidData {
             offset: r.position(),
@@ -101,18 +233,12 @@ pub fn read_texture(data: &[u8], package: &Package, export_index: usize) -> Resu
 
     let mut mips = Vec::with_capacity(mip_count as usize);
     for _ in 0..mip_count {
-        let bulk_flags = r.read_u32()?;
-        let element_count = r.read_i32()?;
-        let _bulk_data_size_on_disk = r.read_i32()?;
-        let _bulk_data_offset_in_file = r.read_i32()?;
-
-        if bulk_flags & BULKDATA_STORE_IN_SEPARATE_FILE != 0 || element_count <= 0 {
+        let mip_bytes = read_bulk_payload(&mut r)?;
+        if mip_bytes.is_empty() {
             return Err(ParseError::UnsupportedCompression {
                 codec: "UE3 streamed bulk data (texture file cache / .tfc)",
             });
         }
-
-        let mip_bytes = r.read_bytes(element_count as usize)?;
         let width = r.read_i32()?;
         let height = r.read_i32()?;
         if width <= 0 || height <= 0 {
@@ -135,7 +261,7 @@ pub fn read_texture(data: &[u8], package: &Package, export_index: usize) -> Resu
             });
         }
 
-        let rgba8 = texture::decode(format, mip_bytes, width, height)?;
+        let rgba8 = texture::decode(format, &mip_bytes, width, height)?;
         mips.push(IrTextureMip::new(width, height, rgba8)?);
     }
 
@@ -157,10 +283,14 @@ pub fn read_texture(data: &[u8], package: &Package, export_index: usize) -> Resu
 mod tests {
     use super::*;
     use crate::binary::BinaryWriter;
-    use crate::package::compact_index::write_compact_index;
     use crate::package::{
         EngineGeneration, ExportEntry, NameTableEntry, ObjectRef, PackageHeader, PACKAGE_FILE_TAG,
     };
+
+    fn write_fname(w: &mut BinaryWriter, index: i32) {
+        w.write_i32(index);
+        w.write_i32(0);
+    }
 
     fn names(strings: &[&str]) -> Vec<NameTableEntry> {
         strings
@@ -213,24 +343,29 @@ mod tests {
 
     #[test]
     fn reads_dxt5_texture_with_inline_bulk_data() {
-        // 0=None 1=Format 2=ByteProperty 3=EPixelFormat
-        let ns = names(&["None", "Format", "ByteProperty", "EPixelFormat"]);
+        // 0=None 1=Format 2=ByteProperty 3=PF_DXT5
+        let ns = names(&["None", "Format", "ByteProperty", "PF_DXT5"]);
 
         let mut w = BinaryWriter::new();
         let offset = w.position();
-        write_compact_index(&mut w, 1); // "Format"
-        write_compact_index(&mut w, 2); // "ByteProperty"
-        write_compact_index(&mut w, 1); // size
-        write_compact_index(&mut w, 0); // array index
-        write_compact_index(&mut w, 3); // enum name
-        w.write_u8(7); // PF_DXT5
-        write_compact_index(&mut w, 0); // "None" terminator
+        w.write_i32(0); // NetIndex
+        write_fname(&mut w, 1); // Format
+        write_fname(&mut w, 2); // ByteProperty
+        w.write_i32(8);
+        w.write_i32(0);
+        write_fname(&mut w, 3); // PF_DXT5 value
+        write_fname(&mut w, 0); // None
+                                // empty SourceArt bulk
+        w.write_u32(0);
+        w.write_i32(0);
+        w.write_i32(0);
+        w.write_i32(0);
 
-        write_compact_index(&mut w, 1); // mip count
+        w.write_i32(1); // mip count
         w.write_u32(0); // bulk data flags (inline)
         w.write_i32(16); // element count: one 4x4 DXT5 block = 16 bytes
-        w.write_i32(16); // size on disk (unused)
-        w.write_i32(-1); // offset in file (unused for inline)
+        w.write_i32(16); // size on disk
+        w.write_i32(-1); // offset
         w.write_bytes(&[0u8; 16]);
         w.write_i32(4);
         w.write_i32(4);
@@ -251,18 +386,22 @@ mod tests {
 
     #[test]
     fn streamed_bulk_data_reports_clear_unsupported_error() {
-        let ns = names(&["None", "Format", "ByteProperty", "EPixelFormat"]);
+        let ns = names(&["None", "Format", "ByteProperty", "PF_DXT1"]);
         let mut w = BinaryWriter::new();
         let offset = w.position();
-        write_compact_index(&mut w, 1);
-        write_compact_index(&mut w, 2);
-        write_compact_index(&mut w, 1);
-        write_compact_index(&mut w, 0);
-        write_compact_index(&mut w, 3);
-        w.write_u8(5); // PF_DXT1
-        write_compact_index(&mut w, 0);
+        w.write_i32(0);
+        write_fname(&mut w, 1);
+        write_fname(&mut w, 2);
+        w.write_i32(8);
+        w.write_i32(0);
+        write_fname(&mut w, 3);
+        write_fname(&mut w, 0);
+        w.write_u32(0);
+        w.write_i32(0);
+        w.write_i32(0);
+        w.write_i32(0);
 
-        write_compact_index(&mut w, 1); // mip count
+        w.write_i32(1); // mip count
         w.write_u32(BULKDATA_STORE_IN_SEPARATE_FILE);
         w.write_i32(8);
         w.write_i32(8);

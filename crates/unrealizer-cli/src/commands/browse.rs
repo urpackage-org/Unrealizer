@@ -31,8 +31,7 @@ struct HeaderInfo {
     guid: Option<String>,
 }
 
-#[derive(serde::Serialize)]
-#[derive(Clone)]
+#[derive(serde::Serialize, Clone)]
 struct ExportInfo {
     index: usize,
     class: String,
@@ -86,14 +85,22 @@ fn header_info(h: &Package) -> HeaderInfo {
     }
 }
 
-fn export_info(package: &Package, export: &unrealizer_core::package::ExportEntry, index: usize) -> ExportInfo {
+fn export_info(
+    package: &Package,
+    export: &unrealizer_core::package::ExportEntry,
+    index: usize,
+) -> ExportInfo {
     let class_name = class_name_for(package, export.class);
     ExportInfo {
         index,
         class: class_name.clone(),
         object: export.object_name.clone(),
         kind: kind_for(package, &class_name).to_string(),
-        raw_size: if export.serial_size > 0 { Some(export.serial_size) } else { None },
+        raw_size: if export.serial_size > 0 {
+            Some(export.serial_size)
+        } else {
+            None
+        },
         offset: if export.serial_offset > 0 || export.serial_size > 0 {
             Some(export.serial_offset)
         } else {
@@ -184,7 +191,10 @@ fn human_output(
 ) {
     println!("\n{}", package_path.display());
     println!("  engine generation: {}", header.generation);
-    println!("  package version: {} (licensee {})", header.version, header.licensee_version);
+    println!(
+        "  package version: {} (licensee {})",
+        header.version, header.licensee_version
+    );
     if !header.folder.is_empty() {
         println!("  folder: {}", header.folder);
     }

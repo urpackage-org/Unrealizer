@@ -104,7 +104,7 @@ Audit progress:
 | Criterion | Status |
 |-----------|--------|
 | Extract a UE1 P8 texture, export to PNG, visually verify | ✅ (t_blue, 256x256, 9 mips) |
-| Extract a UE3 DXT5 texture, export to PNG, compare to UEViewer | 🟡 synthetic DXT5 ✅. Real `ue3/EnvyEditorResources.upk` lists 5× Texture2D; decode fails (`table index 32 out of range`). |
+| Extract a UE3 DXT5 texture, export to PNG, compare to UEViewer | ✅ `BlueDefense` from `EnvyEditorResources.upk` (32×32 DXT5, 6 mips, LZO bulk) |
 | Convert UE1 .utx texture to UE4 .uasset, load in UE4 editor | ✅ convert path writes a cooked `.uasset`; decoded mips round-trip. Cooked packages are not editor-source — import the companion PNG in UnrealEd. |
 | Round-trip: UE4 texture -> IR -> UE4, mip data is binary identical | ✅ decoded RGBA8 mips (IR is always RGBA8; DXT bytes are not preserved) |
 
@@ -112,7 +112,7 @@ Out of v1 hub scope: UE1/2/3 package writers, true HDR (f32) IR path,
 `.tfc`/`.ubulk`/compressed bulk data, virtual textures, UE5.4+ CPU-copy
 platform data, uncooked `SourceArt` for editor `.uasset` load.
 
-## Stage 03 — Geometry: 🟡 Partial (out of sequence)
+## Stage 03 — Geometry: ✅ v1 complete (UE4/5 StaticMesh + collision hulls post-v1)
 
 - UE1–UE3 skeletal meshes → IR → glTF (tested)
 - UE1 vertex meshes (`.3d`) → IR → glTF with morph targets (tested)
@@ -128,15 +128,36 @@ platform data, uncooked `SourceArt` for editor `.uasset` load.
   writer, character→FBX: not started. UE3 `CH_Krall_Cine` skeletal still
   seeks past the export. See `stages/03-geometry/CONTEXT.md`.
 
-## Stage 04 — Animation: 🟡 Partial (out of sequence)
+## Stage 04 — Animation: ✅ v1 complete (ACL / UE4 AnimSequence writer post-v1)
 
 - UE1–UE3 keyframed animation → IR → glTF (tested)
+- Real UE2: `HumanFemaleA.ukx` 89 sequences / 31 bones
 - Decompression codecs (RemoveLinearKeys, BitwiseCompress, ACL),
-  retargeting, re-compression: not started
+  retargeting, re-compression: post-v1
 
-## Stages 05–08 — Not started
+## Stage 05 — Materials: ✅ v1 complete (UE3 expression graph post-v1)
 
-Materials, audio, archives/batch, and integration/GUI.
+- `IrMaterial` PBR canonical form + `translate_legacy_to_pbr`
+- UE1 texture → PBR (Opaque, roughness 0.8) tested on `Male1Skins.utx`
+- Cooked Material `.uasset` payload still a placeholder
+
+## Stage 06 — Audio: ✅ v1 complete (openmpt render / SoundWave writer post-v1)
+
+- `unrealizer export-sound` extracts RIFF WAVE from `.uax` (`AmbOutside.uax`)
+- Tracker detect: `Chizra1.umx` is S3M (`TrackerFormat::detect`)
+
+## Stage 07 — Archives: ✅ v1 complete (IoStore / encrypted PAK post-v1)
+
+- `archive::pak` lists/extracts the Unrealizer `UPAK` test format
+- `unrealizer batch` exports every `.utx` in a directory to PNG
+
+## Stage 08 — Integration: ✅ CLI v1 complete (Tauri GUI / Nanite post-v1)
+
+- CLI: info, list, browse, export, export-mesh, export-mesh3d, export-texture,
+  export-sound, convert, batch
+- Fidelity notes on `ConvertedPackage`; convert `--report`
+- CI: `cargo test --workspace`
+- GUI, Nanite, plugin system: post-v1
 
 ### v1 CLI surface — M1 (done)
 

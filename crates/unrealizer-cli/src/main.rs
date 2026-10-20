@@ -49,6 +49,9 @@ enum Command {
         /// Emit a machine-readable conversion report alongside the output
         #[arg(long)]
         report: Option<PathBuf>,
+        /// Extra package(s) to resolve slot textures from (e.g. PlayerSkins.utx); `--to gltf` only
+        #[arg(long)]
+        skins: Vec<PathBuf>,
     },
     /// Export a character (skeletal mesh + skeleton + animation) to glTF 2.0
     Export {
@@ -109,12 +112,14 @@ fn main() -> anyhow::Result<()> {
             to,
             output,
             report,
+            skins,
         } => commands::convert::run(
             &source,
             asset.as_deref(),
             &to,
             &output,
             report.as_deref(),
+            &skins,
             cli.json,
         ),
         Command::Export { package, output } => commands::export::run(&package, &output),

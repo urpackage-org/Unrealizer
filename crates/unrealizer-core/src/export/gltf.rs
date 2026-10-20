@@ -10,8 +10,14 @@ use std::collections::HashMap;
 use serde::Serialize;
 
 use crate::error::Result;
+use crate::ir::closure::CharacterClosure;
+use crate::ir::material::BlendMode;
 use crate::ir::math::{compose, mat4_inverse, mat4_mul, IDENTITY};
-use crate::ir::{IrCharacter, IrSkeletalMesh, IrSkeleton};
+use crate::ir::{IrCharacter, IrSkeletalMesh, IrSkeleton, IrTexture};
+
+const LINEAR: u32 = 9729;
+const LINEAR_MIPMAP_LINEAR: u32 = 9987;
+const REPEAT: u32 = 10497;
 
 const FLOAT: u32 = 5126;
 const UNSIGNED_SHORT: u32 = 5123;
@@ -39,6 +45,38 @@ pub struct GltfStats {
 /// Export a character as glTF 2.0. `bin_uri` is the `.bin` file name written
 /// into the JSON (the caller writes `GltfDocument::bin` there).
 pub fn export_character(character: &IrCharacter, bin_uri: &str) -> Result<GltfDocument> {
+    let (doc, stats) = build_character_document(character, bin_uri);
+    Ok(doc.finish(stats))
+}
+
+/// Export a resolved character closure as glTF 2.0: the same document as
+/// [`export_character`] plus one material per mesh slot (named from
+/// `closure.materials`) and images/textures for resolved slot textures,
+/// referencing `<texture_dir>/<TexName>.png`.
+pub fn export_closure(
+    closure: &CharacterClosure,
+    bin_uri: &str,
+    texture_dir: &str,
+) -> Result<GltfDocument> {
+    let (mut doc, stats) = build_character_document(&closure.character, bin_uri);
+    doc.add_closure_materials(closure, texture_dir);
+    Ok(doc.finish(stats))
+}
+
+/// The `(file_name, texture)` pairs an `export_closure` caller should write as
+/// PNGs into `texture_dir`, deduplicated by texture name.
+pub fn closure_texture_files(closure: &CharacterClosure) -> Vec<(String, &IrTexture)> {
+    let mut seen = std::collections::HashSet::new();
+    closure
+        .textures
+        .iter()
+        .flatten()
+        .filter(|tex| seen.insert(tex.name.clone()))
+        .map(|tex| (format!("{}.png", tex.name), tex))
+        .collect()
+}
+
+fn build_character_document(character: &IrCharacter, bin_uri: &str) -> (Document, GltfStats) {
     let mut doc = Document::new(bin_uri);
 
     // Nodes: 0 = mesh node, 1..=N = bone nodes.
@@ -115,12 +153,15 @@ pub fn export_character(character: &IrCharacter, bin_uri: &str) -> Result<GltfDo
         animation_count += 1;
     }
 
-    Ok(doc.finish(GltfStats {
-        vertex_count: character.mesh.vertices.len(),
-        index_count: character.mesh.indices.len(),
-        bone_count,
-        animation_count,
-    }))
+    (
+        doc,
+        GltfStats {
+            vertex_count: character.mesh.vertices.len(),
+            index_count: character.mesh.indices.len(),
+            bone_count,
+            animation_count,
+        },
+    )
 }
 
 /// Export a standalone mesh (static or skinned, no animation) as glTF 2.0.
@@ -143,6 +184,14 @@ pub fn export_mesh(mesh: &IrSkeletalMesh, bin_uri: &str) -> Result<GltfDocument>
 // ---------------------------------------------------------------------------
 // Coordinate conversion (UEViewer ExportGLTF.cpp)
 // ---------------------------------------------------------------------------
+
+fn alpha_mode_for(blend_mode: BlendMode) -> &'static str {
+    match blend_mode {
+        BlendMode::Translucent => "BLEND",
+        BlendMode::Masked => "MASK",
+        BlendMode::Opaque | BlendMode::Additive | BlendMode::Modulate => "OPAQUE",
+    }
+}
 
 fn transform_position(p: [f32; 3]) -> [f32; 3] {
     [p[0], p[2], p[1]].map(|v| v * 0.01)
@@ -171,6 +220,14 @@ struct GltfRoot {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     skins: Vec<GltfSkin>,
     meshes: Vec<GltfMesh>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    materials: Vec<GltfMaterial>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    textures: Vec<GltfTexture>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    images: Vec<GltfImage>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    samplers: Vec<GltfSampler>,
     buffers: Vec<GltfBuffer>,
     #[serde(rename = "bufferViews")]
     buffer_views: Vec<GltfBufferView>,
@@ -229,9 +286,66 @@ struct GltfPrimitive {
     attributes: HashMap<String, u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     indices: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    material: Option<u32>,
     mode: u32,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     targets: Vec<HashMap<String, u32>>,
+    /// The section's material slot index, kept around so `export_closure` can
+    /// fill in `material` once the slot materials are known. Not serialized.
+    #[serde(skip)]
+    material_slot: i32,
+}
+
+#[derive(Serialize)]
+struct GltfMaterial {
+    name: String,
+    #[serde(rename = "pbrMetallicRoughness")]
+    pbr_metallic_roughness: GltfPbrMetallicRoughness,
+    #[serde(rename = "alphaMode")]
+    alpha_mode: &'static str,
+    #[serde(rename = "doubleSided")]
+    double_sided: bool,
+}
+
+#[derive(Serialize)]
+struct GltfPbrMetallicRoughness {
+    #[serde(rename = "baseColorFactor")]
+    base_color_factor: [f32; 4],
+    #[serde(rename = "baseColorTexture", skip_serializing_if = "Option::is_none")]
+    base_color_texture: Option<GltfTextureRef>,
+    #[serde(rename = "roughnessFactor")]
+    roughness_factor: f32,
+    #[serde(rename = "metallicFactor")]
+    metallic_factor: f32,
+}
+
+#[derive(Serialize)]
+struct GltfTextureRef {
+    index: u32,
+}
+
+#[derive(Serialize)]
+struct GltfTexture {
+    sampler: u32,
+    source: u32,
+}
+
+#[derive(Serialize)]
+struct GltfImage {
+    uri: String,
+}
+
+#[derive(Serialize)]
+struct GltfSampler {
+    #[serde(rename = "magFilter")]
+    mag_filter: u32,
+    #[serde(rename = "minFilter")]
+    min_filter: u32,
+    #[serde(rename = "wrapS")]
+    wrap_s: u32,
+    #[serde(rename = "wrapT")]
+    wrap_t: u32,
 }
 
 #[derive(Serialize)]
@@ -304,6 +418,10 @@ struct Document {
     buffer_views: Vec<GltfBufferView>,
     accessors: Vec<GltfAccessor>,
     meshes: Vec<GltfMesh>,
+    materials: Vec<GltfMaterial>,
+    textures: Vec<GltfTexture>,
+    images: Vec<GltfImage>,
+    samplers: Vec<GltfSampler>,
     nodes: Vec<GltfNode>,
     skins: Vec<GltfSkin>,
     animations: Vec<GltfAnimation>,
@@ -317,6 +435,10 @@ impl Document {
             buffer_views: Vec::new(),
             accessors: Vec::new(),
             meshes: Vec::new(),
+            materials: Vec::new(),
+            textures: Vec::new(),
+            images: Vec::new(),
+            samplers: Vec::new(),
             nodes: Vec::new(),
             skins: Vec::new(),
             animations: Vec::new(),
@@ -507,8 +629,10 @@ impl Document {
             primitives.push(GltfPrimitive {
                 attributes,
                 indices: Some(index_accessor),
+                material: None,
                 mode: 4,
                 targets: targets.clone(),
+                material_slot: section.material_index,
             });
         }
         if primitives.is_empty() {
@@ -518,8 +642,10 @@ impl Document {
             primitives.push(GltfPrimitive {
                 attributes,
                 indices: None,
+                material: None,
                 mode: 4,
                 targets,
+                material_slot: -1,
             });
         }
 
@@ -592,6 +718,79 @@ impl Document {
         });
     }
 
+    /// Build one glTF material per `closure.materials` slot and wire up
+    /// images/textures/sampler for resolved slot textures, then set each
+    /// primitive's `material` from its section's slot index.
+    fn add_closure_materials(&mut self, closure: &CharacterClosure, texture_dir: &str) {
+        let have_textures = closure.textures.iter().any(Option::is_some);
+        let sampler_index = if have_textures {
+            self.samplers.push(GltfSampler {
+                mag_filter: LINEAR,
+                min_filter: LINEAR_MIPMAP_LINEAR,
+                wrap_s: REPEAT,
+                wrap_t: REPEAT,
+            });
+            Some(0u32)
+        } else {
+            None
+        };
+
+        let mut texture_by_name: HashMap<String, u32> = HashMap::new();
+        for (i, material) in closure.materials.iter().enumerate() {
+            let name = material
+                .as_ref()
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| format!("Slot{i}"));
+            let (base_color_factor, roughness_factor, metallic_factor, alpha_mode) = match material
+            {
+                Some(m) => (
+                    m.base_color_tint,
+                    m.roughness,
+                    m.metallic,
+                    alpha_mode_for(m.blend_mode),
+                ),
+                None => ([1.0, 1.0, 1.0, 1.0], 0.8, 0.0, "OPAQUE"),
+            };
+
+            let base_color_texture = closure.textures.get(i).and_then(Option::as_ref).map(|tex| {
+                let index = *texture_by_name.entry(tex.name.clone()).or_insert_with(|| {
+                    let image_index = self.images.len() as u32;
+                    self.images.push(GltfImage {
+                        uri: format!("{texture_dir}/{}.png", tex.name),
+                    });
+                    let texture_index = self.textures.len() as u32;
+                    self.textures.push(GltfTexture {
+                        sampler: sampler_index.expect("sampler present when a texture resolved"),
+                        source: image_index,
+                    });
+                    texture_index
+                });
+                GltfTextureRef { index }
+            });
+
+            self.materials.push(GltfMaterial {
+                name,
+                pbr_metallic_roughness: GltfPbrMetallicRoughness {
+                    base_color_factor,
+                    base_color_texture,
+                    roughness_factor,
+                    metallic_factor,
+                },
+                alpha_mode,
+                double_sided: false,
+            });
+        }
+
+        let slot_count = self.materials.len() as i32;
+        for mesh in &mut self.meshes {
+            for primitive in &mut mesh.primitives {
+                if primitive.material_slot >= 0 && primitive.material_slot < slot_count {
+                    primitive.material = Some(primitive.material_slot as u32);
+                }
+            }
+        }
+    }
+
     fn finish(self, stats: GltfStats) -> GltfDocument {
         let byte_length = self.bin.len() as u32;
         let root = GltfRoot {
@@ -604,6 +803,10 @@ impl Document {
             nodes: self.nodes,
             skins: self.skins,
             meshes: self.meshes,
+            materials: self.materials,
+            textures: self.textures,
+            images: self.images,
+            samplers: self.samplers,
             buffers: vec![GltfBuffer {
                 byte_length,
                 uri: self.bin_uri,
@@ -618,5 +821,76 @@ impl Document {
             bin: self.bin,
             stats,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::closure::CharacterSource;
+    use crate::ir::material::IrMaterial;
+    use crate::ir::{IrMeshMaterial, IrMeshSection, IrTextureMip};
+
+    fn two_slot_character() -> IrCharacter {
+        let mut character = IrCharacter::new("Test");
+        character.mesh.materials = vec![IrMeshMaterial::default(), IrMeshMaterial::default()];
+        character.mesh.sections = vec![
+            IrMeshSection {
+                material_index: 0,
+                first_index: 0,
+                index_count: 0,
+            },
+            IrMeshSection {
+                material_index: 1,
+                first_index: 0,
+                index_count: 0,
+            },
+        ];
+        character
+    }
+
+    fn one_pixel_texture(name: &str) -> IrTexture {
+        let mut texture = IrTexture::new(name);
+        texture
+            .push_mip(IrTextureMip::new(1, 1, vec![255, 255, 255, 255]).unwrap())
+            .unwrap();
+        texture
+    }
+
+    fn two_slot_closure() -> CharacterClosure {
+        let mut closure = CharacterClosure::new(
+            CharacterSource::Ue2Package {
+                path: "Test.ukx".into(),
+                package_name: "Test".into(),
+                object_name: None,
+            },
+            two_slot_character(),
+        );
+        closure.materials = vec![Some(IrMaterial::new("Mat0")), None];
+        closure.textures = vec![Some(one_pixel_texture("Tex0")), None];
+        closure
+    }
+
+    #[test]
+    fn export_closure_builds_one_material_per_slot() {
+        let closure = two_slot_closure();
+        let doc = export_closure(&closure, "char.bin", "textures").expect("export closure");
+        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+
+        assert_eq!(json["materials"].as_array().unwrap().len(), 2);
+        let images = json["images"].as_array().unwrap();
+        assert_eq!(images.len(), 1);
+        assert!(images[0]["uri"].as_str().unwrap().starts_with("textures/"));
+
+        let primitives = json["meshes"][0]["primitives"].as_array().unwrap();
+        assert_eq!(primitives[0]["material"], 0);
+        assert_eq!(primitives[1]["material"], 1);
+    }
+
+    #[test]
+    fn export_character_has_no_materials_key() {
+        let character = two_slot_character();
+        let doc = export_character(&character, "char.bin").expect("export character");
+        assert!(!doc.json.contains("\"materials\""));
     }
 }

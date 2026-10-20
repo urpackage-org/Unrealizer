@@ -1021,6 +1021,41 @@ fn export_texture_all_rejects_unsupported_generation() {
     assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().count() == 0);
 }
 
+// ---------------------------------------------------------------------------
+// `convert --to gltf`: one-folder character export (Phase C).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn convert_to_gltf_writes_a_character_folder() {
+    let source =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/HumanFemaleA.ukx");
+    assert!(source.exists(), "missing fixture: {}", source.display());
+    let out_dir = temp_file("merc-female-a-gltf");
+    let _ = std::fs::remove_dir_all(&out_dir);
+
+    let out = Command::new(bin())
+        .arg("convert")
+        .arg(&source)
+        .arg("--asset")
+        .arg("MercFemaleA")
+        .arg("--to")
+        .arg("gltf")
+        .arg("-o")
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    assert!(out_dir.join("MercFemaleA.gltf").is_file());
+    assert!(out_dir.join("MercFemaleA.bin").is_file());
+    assert!(out_dir.join("closure.json").is_file());
+}
+
 #[test]
 fn export_texture_from_real_ue1_package() {
     // Real UT99 texture package: 7 UPalette + 7 UTexture exports. The first

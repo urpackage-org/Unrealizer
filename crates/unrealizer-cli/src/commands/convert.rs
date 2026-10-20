@@ -40,7 +40,10 @@ struct ConversionReport {
 
 fn supported_targets() -> &'static [(&'static str, &'static str)] {
     &[
-        ("gltf", "glTF 2.0 (character/mesh interchange)"),
+        (
+            "gltf",
+            "one-folder glTF character (UE2 closure: mesh, skeleton, anims, slot textures)",
+        ),
         ("fbx", "FBX 7.4 (mesh interchange)"),
         ("png", "PNG texture export"),
         ("ue45", "UE4/UE5-style package (first modern hub writer)"),
@@ -71,9 +74,14 @@ pub fn run(
     target: &str,
     _output: &Path,
     report_path: Option<&Path>,
+    skins: &[std::path::PathBuf],
     json: bool,
 ) -> anyhow::Result<()> {
     let target_desc = describe_target(target).map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    if target == "gltf" {
+        return run_gltf_closure(source, asset, _output, report_path, skins, json);
+    }
 
     let warnings: Vec<String> = Vec::new();
     let errors: Vec<String> = Vec::new();
@@ -87,9 +95,6 @@ pub fn run(
         Vec<String>,
         Option<ConvertedPackage>,
     ) = match target {
-        "gltf" => {
-            bail!("gltf conversion is exposed via `export` for characters and `export-mesh` / `export-mesh3d` for meshes; use `unrealizer export --help`")
-        }
         "fbx" => {
             bail!("fbx conversion is exposed via `export-mesh` for standalone meshes; use `unrealizer export-mesh --help`")
         }
@@ -289,6 +294,154 @@ pub fn run(
             std::fs::File::create(report_path)
                 .with_context(|| format!("failed to create report {}", report_path.display()))?,
             &report_obj,
+        )?;
+    }
+
+    Ok(())
+}
+
+/// `--to gltf`: write one folder (`<asset>.gltf`, `<asset>.bin`,
+/// `textures/<TexName>.png`, `closure.json`) from a UE2 character closure.
+fn run_gltf_closure(
+    source: &Path,
+    asset: Option<&str>,
+    output_dir: &Path,
+    report_path: Option<&Path>,
+    skins: &[std::path::PathBuf],
+    json: bool,
+) -> anyhow::Result<()> {
+    use unrealizer_core::convert::character::load_ue2_closure;
+    use unrealizer_core::export::encode_texture_png;
+    use unrealizer_core::export::gltf::{closure_texture_files, export_closure};
+    use unrealizer_core::ir::closure::CharacterSource;
+    use unrealizer_core::package::{EngineGeneration, Package};
+
+    let data =
+        std::fs::read(source).with_context(|| format!("failed to read {}", source.display()))?;
+    let pkg =
+        Package::parse(&data).with_context(|| format!("failed to parse {}", source.display()))?;
+    if pkg.header.generation != EngineGeneration::Ue2 {
+        bail!(
+            "gltf conversion is only implemented for UE2 characters; {} is {}",
+            source.display(),
+            pkg.header.generation
+        );
+    }
+
+    let skin_data: Vec<Vec<u8>> = skins
+        .iter()
+        .map(|p| std::fs::read(p).with_context(|| format!("failed to read {}", p.display())))
+        .collect::<anyhow::Result<_>>()?;
+    let skin_packages: Vec<Package> = skins
+        .iter()
+        .zip(&skin_data)
+        .map(|(p, bytes)| {
+            Package::parse(bytes).with_context(|| format!("failed to parse {}", p.display()))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    let skin_refs: Vec<(&Package, &[u8])> = skin_packages
+        .iter()
+        .zip(&skin_data)
+        .map(|(p, bytes)| (p, bytes.as_slice()))
+        .collect();
+
+    let package_name = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Package")
+        .to_string();
+    let closure = load_ue2_closure(
+        CharacterSource::Ue2Package {
+            path: source.display().to_string(),
+            package_name,
+            object_name: asset.map(String::from),
+        },
+        &pkg,
+        &data,
+        asset,
+        &skin_refs,
+    )
+    .context("failed to load character closure")?;
+
+    std::fs::create_dir_all(output_dir)
+        .with_context(|| format!("failed to create {}", output_dir.display()))?;
+    let textures_dir = output_dir.join("textures");
+    std::fs::create_dir_all(&textures_dir)
+        .with_context(|| format!("failed to create {}", textures_dir.display()))?;
+
+    let asset_name = asset
+        .map(str::to_string)
+        .unwrap_or_else(|| closure.character.name.clone());
+    let gltf_path = output_dir.join(format!("{asset_name}.gltf"));
+    let bin_name = format!("{asset_name}.bin");
+    let bin_path = output_dir.join(&bin_name);
+
+    let doc =
+        export_closure(&closure, &bin_name, "textures").context("failed to build glTF document")?;
+    std::fs::write(&gltf_path, &doc.json)
+        .with_context(|| format!("failed to write {}", gltf_path.display()))?;
+    std::fs::write(&bin_path, &doc.bin)
+        .with_context(|| format!("failed to write {}", bin_path.display()))?;
+
+    for (file_name, texture) in closure_texture_files(&closure) {
+        let png = encode_texture_png(texture).context("failed to encode texture PNG")?;
+        let png_path = textures_dir.join(&file_name);
+        std::fs::write(&png_path, &png)
+            .with_context(|| format!("failed to write {}", png_path.display()))?;
+    }
+
+    let resolved = closure.textures.iter().filter(|t| t.is_some()).count();
+    let unresolved = closure.textures.len() - resolved;
+
+    let closure_json_path = output_dir.join("closure.json");
+    serde_json::to_writer_pretty(
+        std::fs::File::create(&closure_json_path)
+            .with_context(|| format!("failed to create {}", closure_json_path.display()))?,
+        &serde_json::json!({ "manifest": closure.manifest, "report": closure.report }),
+    )?;
+
+    if json {
+        let out = serde_json::json!({
+            "source": source.display().to_string(),
+            "target": "gltf",
+            "asset": asset,
+            "status": "ok",
+            "output": gltf_path.display().to_string(),
+            "vertices": doc.stats.vertex_count,
+            "bones": doc.stats.bone_count,
+            "animations": doc.stats.animation_count,
+            "materials": closure.materials.len(),
+            "images_resolved": resolved,
+            "images_unresolved": unresolved,
+        });
+        serde_json::to_writer_pretty(std::io::stdout(), &out)?;
+        std::io::stdout().write_all(b"\n")?;
+    } else {
+        println!("\nunrealizer convert --to gltf");
+        println!("  output: {}", gltf_path.display());
+        println!(
+            "  {} vertices, {} bones, {} animation(s), {} material(s), {} image(s) resolved, {} unresolved",
+            doc.stats.vertex_count,
+            doc.stats.bone_count,
+            doc.stats.animation_count,
+            closure.materials.len(),
+            resolved,
+            unresolved,
+        );
+    }
+
+    if let Some(report_path) = report_path {
+        let report = serde_json::json!({
+            "source": source.display().to_string(),
+            "target": "gltf",
+            "asset": asset,
+            "manifest": closure.manifest,
+            "report": closure.report,
+        });
+        serde_json::to_writer_pretty(
+            std::fs::File::create(report_path)
+                .with_context(|| format!("failed to create report {}", report_path.display()))?,
+            &report,
         )?;
     }
 

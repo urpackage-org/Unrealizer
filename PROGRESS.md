@@ -4,23 +4,25 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
-## Resume here (session close 2026-09-17)
+## Resume here (2026-10-20)
 
-Character E2E **Phases A–B are on `main`** (`2e1f9c8`). v1 stages 01–08 stay
-CLI/interchange complete as before.
-
-**Next session: Phase C** — `convert --to gltf` one folder for MercFemaleA
-(mesh + idle) for UE 5.8 Interchange. New branch off `origin/main`. Spec:
+Un-tabled 2026-10-20 and restored from the NAS pack. Character E2E **Phase C**
+(`convert --to gltf` one folder) is on `feat/phase-c-gltf-folder`, proven by a
+headless Blender import (interim, owner decision). Still open for C: the
+UE 5.8 Interchange import (UE 5.8 is offloaded to the NAS). Then Phase D
+(UE5 Skeleton / SkeletalMesh / AnimSequence writers). Spec:
 [docs/superpowers/specs/2026-09-17-one-character-e2e.md](docs/superpowers/specs/2026-09-17-one-character-e2e.md).
 
 Tracer: `test-assets/HumanFemaleA.ukx` named mesh `MercFemaleA` (39 bones,
 89 anims, 2490 verts, 2 Opaque PBR slots). First export is `MercFemaleB`
 (31 bones) — use `read_character_named` / `load_ue2_closure(..., Some("MercFemaleA"), ...)`.
-Skins: `~/Projects/Unreal/Unreal Tournament 2004/Textures/PlayerSkins.utx`
-(not in-repo). Do not use `DemoPlayerSkins.utx` for this tracer.
+Skins: `PlayerSkins.utx` from the live UT2004 install
+(`~/.steam/steam/steamapps/common/Unreal Tournament 2004/Textures/`, read only;
+`~/Projects/Unreal` was removed 2026-10-14). Do not use `DemoPlayerSkins.utx` for this tracer.
 
-API: `unrealizer_core::convert::character::load_ue2_closure`. No Phase C CLI
-yet. `validate_closure` still treats `texture_ref` as a slot index; do not
+API: `unrealizer_core::convert::character::load_ue2_closure`, then
+`export::gltf::export_closure`. CLI: `convert <ukx> --to gltf --asset MercFemaleA
+--skins <PlayerSkins.utx> -o <dir>`. `validate_closure` still treats `texture_ref` as a slot index; do not
 call it on real UE2 closures.
 
 Evidence: `stages/03-geometry/output/2026-09-17-character-closure-phase-a.md`,
@@ -158,8 +160,23 @@ is gone). `translate_legacy_to_pbr` maps real `EPolyFlags` (`PF_Masked`
 land on `base_color_map`. MercFemaleA's two slots are Opaque. Fidelity
 `report.defaulted` lists those two defaults.
 
-Spec: `docs/superpowers/specs/2026-09-17-one-character-e2e.md`. Next: Phase C
-(`convert --to gltf` one folder).
+Spec: `docs/superpowers/specs/2026-09-17-one-character-e2e.md`.
+
+## Character E2E — Phase C: 🟡 Blender-proven (UE 5.8 Interchange pending)
+
+`unrealizer convert <ukx> --to gltf --asset <Mesh> --skins <utx>... -o <dir>`
+loads the named UE2 closure and writes `<Mesh>.gltf`, `<Mesh>.bin`,
+`textures/<Tex>.png` and `closure.json` (manifest + fidelity report).
+`gltf::export_closure` adds one PBR material per mesh slot (tint, roughness,
+metallic, alpha mode) and a `baseColorTexture` per resolved slot texture;
+each section primitive points at its slot. `export_character` output is
+unchanged. MercFemaleA: 2490 verts, 39 bones, 89 anims, 2/2 skins resolved.
+
+Proof (interim): `scripts/blender-gltf-proof.py` imports the folder headless
+in Blender 5.2.2 — skinned mesh, 39-bone armature, 89 actions, both textures,
+`Idle_Rest` deforms the mesh — and renders a still. Evidence:
+`stages/03-geometry/output/2026-10-20-character-gltf-phase-c.md`. Open: the
+spec's UE 5.8 Interchange import.
 
 ## Stage 03 — Geometry: ✅ v1 complete (UE4/5 StaticMesh + collision hulls post-v1)
 

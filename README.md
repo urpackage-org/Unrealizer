@@ -8,7 +8,8 @@ package or interchange files (glTF, FBX, PNG).
 
 v1 stages 01–08 are complete at the CLI/interchange hub (see [PROGRESS.md](PROGRESS.md)).
 Character E2E Phase A–B: named UE2 closure + PBR slot materials for `MercFemaleA`.
-Next: Phase C `convert --to gltf`. See [PROGRESS.md](PROGRESS.md#resume-here-session-close-2026-09-17).
+Phase C `convert --to gltf` writes one textured, animated glTF folder (Blender-proven;
+UE 5.8 Interchange pending). See [PROGRESS.md](PROGRESS.md#resume-here-2026-10-20).
 Post-v1: Tauri GUI, Nanite, IoStore, ACL, UE3 material graphs.
 
 Cooked `.uasset` files are not editor-source. Import the companion PNG in
@@ -22,6 +23,7 @@ cargo run -p unrealizer-cli -- info <package>
 cargo run -p unrealizer-cli -- list <package>
 cargo run -p unrealizer-cli -- export-texture <package> [object] -o out.png
 cargo run -p unrealizer-cli -- convert <src> --to ue45 -o out.uasset
+cargo run -p unrealizer-cli -- convert <ukx> --to gltf --asset <Mesh> --skins <utx> -o out-dir/
 cargo run -p unrealizer-cli -- export <pkg> -o out.gltf
 cargo run -p unrealizer-cli -- export-mesh <pkg> -o out.gltf   # or .fbx
 scripts/texture-audit.sh <package> [object]   # .uasset + PNG

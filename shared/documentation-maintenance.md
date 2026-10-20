@@ -24,6 +24,11 @@ feature branch, updates the documents below, and merges to `main`.
 4. **Commit** on the feature branch. Body lists verification commands.
 5. **Push** the branch (`git push -u origin HEAD`).
 6. **Merge** to `main` (PR merge is fine). Report the merge commit and the revert point (`main` before the merge). Then push `main` if the merge was local.
-7. **Next work** starts from the new `main`, on a new branch.
+7. **Sync** (owner 2026-10-20: "push merge commit and sync at each milestone"). Write a hub
+   checkpoint under `~/Documents/Obsidian/Work Hub Clean/Projects/unrealizer/Checkpoints/` and
+   update `Current.md` there, then run `python ~/.local/bin/work-sync-check --wait 45` and
+   `python ~/.local/bin/work-sync-check --project /home/jaredf/Projects/Unrealizer --wait 45`.
+   Report both results; the second exits 2 while Unrealizer has no Syncthing share (Git covers source).
+8. **Next work** starts from the new `main`, on a new branch.
 
 Merging is not implied by a thumbs-up on the work. This file is the standing merge instruction for Unrealizer milestones.

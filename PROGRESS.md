@@ -7,7 +7,7 @@ Current status of the ICM development stages. Every push and PR runs
 ## Resume here (2026-10-20)
 
 Un-tabled 2026-10-20 and restored from the NAS pack. Character E2E **Phase C**
-(`convert --to gltf` one folder) is on `feat/phase-c-gltf-folder`, proven by a
+(`convert --to gltf` one folder) is merged to `main` (PR #31, 2026-10-20), proven by a
 headless Blender import (interim, owner decision). Still open for C: the
 UE 5.8 Interchange import (UE 5.8 is offloaded to the NAS). Then Phase D
 (UE5 Skeleton / SkeletalMesh / AnimSequence writers). Spec:

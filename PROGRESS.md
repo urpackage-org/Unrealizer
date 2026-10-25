@@ -7,7 +7,7 @@ Current status of the ICM development stages. Every push and PR runs
 ## Resume here (2026-10-20)
 
 Un-tabled 2026-10-20 and restored from the NAS pack. Character E2E **Phase C**
-(`convert --to gltf` one folder) is on `feat/phase-c-gltf-folder`, proven by a
+(`convert --to gltf` one folder) is merged to `main` (PR #31, 2026-10-20), proven by a
 headless Blender import (interim, owner decision). Still open for C: the
 UE 5.8 Interchange import (UE 5.8 is offloaded to the NAS). Then Phase D
 (UE5 Skeleton / SkeletalMesh / AnimSequence writers). Spec:
@@ -18,7 +18,7 @@ Tracer: `test-assets/HumanFemaleA.ukx` named mesh `MercFemaleA` (39 bones,
 (31 bones) — use `read_character_named` / `load_ue2_closure(..., Some("MercFemaleA"), ...)`.
 Skins: `PlayerSkins.utx` from the live UT2004 install
 (`~/.steam/steam/steamapps/common/Unreal Tournament 2004/Textures/`, read only;
-`~/Projects/Unreal` was removed 2026-10-14). Do not use `DemoPlayerSkins.utx` for this tracer.
+`~/Projects/Unreal` was cut down 2026-10-14 and now holds only `extracted/UC2004`, a reference tree). Do not use `DemoPlayerSkins.utx` for this tracer.
 
 API: `unrealizer_core::convert::character::load_ue2_closure`, then
 `export::gltf::export_closure`. CLI: `convert <ukx> --to gltf --asset MercFemaleA

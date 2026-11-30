@@ -7,7 +7,7 @@ Current status of the ICM development stages. Every push and PR runs
 ## Resume here (2026-11-29)
 
 Restored from the NAS pack again on 2026-11-29. Phase C is merged (PR #31).
-Phase D is on `feat/phase-d-ue5-skeletal`:
+Phase D (D1–D2 merged in PR #33; D3a on `feat/d3-ue5-skeleton-writer`):
 
 - **D1** (done): two real UE 5.7 editor samples in `test-assets/ue5/`
   (`female_common_Skeleton.uasset`, `female_common.uasset`) and the verified

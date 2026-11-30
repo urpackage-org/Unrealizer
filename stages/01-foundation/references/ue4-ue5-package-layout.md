@@ -136,8 +136,12 @@ Real UE 5.7 entry = 112 bytes; UE4.27 = 104.
 
 ## USkeleton export payload (verified 2026-11-29)
 
-Decoded and re-encoded byte for byte from `female_common_Skeleton.uasset`
-(10336 bytes; code `assets/ue5/skeleton.rs`).
+Decoded and re-encoded byte for byte from the Skeleton export of
+`female_common_Skeleton.uasset` (payload SerialSize 10336 bytes; the whole
+file is 13410; code `assets/ue5/skeleton.rs`). Only tag flags 0x01, 0x02 and
+0x10 are handled; 0x04, 0x08 and 0x20 come from UE source, are not in the
+sample, and are rejected as unsupported. The cooked layout (no ExportName) is
+checked only by our own round-trip, not against a real cooked UE5 file.
 
 ```
 u8   class serialization-control flags          if ue5 >= 1011 (0 here)

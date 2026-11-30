@@ -7,7 +7,7 @@ Universal Unreal Engine asset conversion tool (UE1 through UE5).
 This project uses ICM (Interpretable Context Methodology) for AI-assisted development.
 
 - Start at `CONTEXT.md` to find the right development stage
-- Character E2E (HumanFemaleA / MercFemaleA): `docs/superpowers/specs/2026-09-17-one-character-e2e.md` — Phases A–B done; C Blender-proven (UE 5.8 Interchange pending); then D
+- Character E2E (HumanFemaleA / MercFemaleA): `docs/superpowers/specs/2026-09-17-one-character-e2e.md` — Phases A–C done (C Blender-proven, UE 5.8 Interchange pending); D1–D2 done, D3 Skeleton writer next
 - Read `IDENTITY.md` for a full workspace map
 - Stage contracts live in `stages/01-foundation/` through `stages/08-integration/`
 - Shared config in `_config/` (conventions, glossary, format versions, prior art)
@@ -30,6 +30,7 @@ cargo run -p unrealizer-cli -- export-sound <pkg> -o out.wav
 cargo run -p unrealizer-cli -- batch <dir> -o <out-dir>          # .utx → PNG
 python3 scripts/probe-package.py <package>     # Raw header/tables (does not use our parser)
 scripts/ask_canon.sh "layout question"         # Nexus unreal_canon; verify hits
+~/Projects/nexus/backend/venv/bin/python scripts/sync_project_canon.py --source <abs.md> --query "<probe>" --out .canon_sync/<run>  # Write reviewed notes to the canon
 scripts/texture-audit.sh <package> [object]    # Cooked .uasset + companion PNG
 blender -b --factory-startup --python scripts/blender-gltf-proof.py -- <x.gltf> <out-dir>  # Headless import proof + render
 scripts/sync-test-assets.sh                    # Copy curated samples from ~/Projects/Unreal

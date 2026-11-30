@@ -158,67 +158,7 @@ fn ue4_uasset_uexp_split_reads_back_identically() {
 }
 
 fn build_minimal_ue4_package() -> Vec<u8> {
-    use unrealizer_core::package::primitives::write_fstring_fixed;
-
-    let mut w = BinaryWriter::new();
-    w.write_u32(PACKAGE_FILE_TAG);
-    w.write_i32(-7); // LegacyFileVersion
-    w.write_i32(864); // legacy UE3 version holdover
-    w.write_i32(522); // FileVersionUE4
-    w.write_i32(0); // FileVersionLicenseeUE4
-    w.write_i32(0); // custom version count
-    w.write_i32(0); // total header size
-    write_fstring_fixed(&mut w, "None");
-    w.write_u32(0); // package flags
-    w.write_i32(3); // name count
-    let name_offset_pos = w.position();
-    w.write_i32(0);
-    w.write_i32(1); // export count
-    let export_offset_pos = w.position();
-    w.write_i32(0);
-    w.write_i32(1); // import count
-    let import_offset_pos = w.position();
-    w.write_i32(0);
-    w.write_i32(0); // depends offset
-
-    let import_offset = w.position();
-    // One fixed-width UE4 FObjectImport (28 bytes): class package/class
-    // name/object name FNames + outer index.
-    w.write_i32(0); // class_package -> "/Script/CoreUObject"
-    w.write_i32(0);
-    w.write_i32(1); // class_name -> "StaticMesh"
-    w.write_i32(0);
-    w.write_i32(0); // outer -> null
-    w.write_i32(2); // object_name -> "Cube"
-    w.write_i32(0);
-
-    let export_offset = w.position();
-    w.write_i32(-1); // class -> import 0
-    w.write_i32(0); // super
-    w.write_i32(0); // archetype
-    w.write_i32(0); // outer
-    w.write_i32(2); // object_name -> "Cube"
-    w.write_i32(0);
-    w.write_u32(0); // object flags
-    w.write_i64(0); // serial size
-    w.write_i64(0); // serial offset
-
-    let name_offset = w.position();
-    write_fstring_fixed(&mut w, "/Script/CoreUObject");
-    w.write_u16(0);
-    w.write_u16(0);
-    write_fstring_fixed(&mut w, "StaticMesh");
-    w.write_u16(0);
-    w.write_u16(0);
-    write_fstring_fixed(&mut w, "Cube");
-    w.write_u16(0);
-    w.write_u16(0);
-
-    w.patch_bytes(name_offset_pos, &(name_offset as i32).to_le_bytes());
-    w.patch_bytes(export_offset_pos, &(export_offset as i32).to_le_bytes());
-    w.patch_bytes(import_offset_pos, &(import_offset as i32).to_le_bytes());
-
-    w.into_bytes()
+    unrealizer_core::package::fixtures::minimal_ue4_5_package(-7, 522, 0, "StaticMesh", "Cube")
 }
 
 /// Builds the same minimal UE3 package as the little-endian fixture above, but

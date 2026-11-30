@@ -1,0 +1,107 @@
+# Unrealizer findings (hard-won facts)
+
+Facts that cost a debugging session or a real-sample check to learn. Each entry
+says how it was verified. Newest first inside each section. Stage evidence
+lives in `stages/*/output/`; this file is the short form for the Unreal canon
+(`unreal_canon`, corpus `formats`), synced with `scripts/sync_project_canon.py`.
+
+## UE4 / UE5 packages
+
+- **The summary layout is fully gated by three versions** (`LegacyFileVersion`,
+  `FileVersionUE4`, `FileVersionUE5`) plus the editor bit
+  (`PackageFlags & 0x8000_0000 == 0`). Guessing table strides breaks on real
+  files; read every field in order. Exact layout and gate table:
+  `stages/01-foundation/references/ue4-ue5-package-layout.md`. Verified
+  2026-10-20: a decoder built from it parsed all 886 `.uasset` files in the NAS
+  `UC2004_UE5` and `Tron2_UE5` projects, with the summary ending exactly at
+  `NameOffset` and the export table ending exactly at `DependsOffset`.
+- **UE 5.4+ (`LegacyFileVersion` -9, `ue5` >= 1016) moved fields.** `SavedHash`
+  (20 bytes) and `TotalHeaderSize` come *before* the custom-version list, and
+  the package `Guid` is gone. Older readers that assume the UE4 order shift
+  every later field. Real UE 5.7 editor saves carry ue4 522 / ue5 1018.
+- **UE5 packages still carry `FileVersionUE4` = 522.** A UE5 fixture with
+  ue4 = 0 takes the oldest layout for every ue4-gated field and does not
+  match real files. Fixtures now use 522.
+- **Entry sizes are a quick sanity check.** `FObjectImport`: 40 bytes in a UE
+  5.7 editor save, 36 in UE 4.27 editor, 28 in UE 4.27 cooked. `FObjectExport`:
+  112 bytes in UE 5.7, 104 in UE 4.27.
+- **Unversioned packages (ue4 = ue5 = 0, from `-unversioned` cooks, common in
+  shipped games) carry no layout version.** They need the game's engine
+  version from outside the file (CUE4Parse takes it as a setting). With 0
+  every gate reads false and a reader silently takes the pre-4.0 layout, so
+  ours now refuses them with a clear "unversioned" error (2026-11-29).
+- **`PKG_UnversionedProperties` (0x2000) also changes the export table.** The
+  16-byte ScriptSerialization start/end offsets (ue5 >= 1010) are present only
+  when that flag is clear. The name-table hash pair exists only at
+  ue4 >= 504 (NAME_HASHES_SERIALIZED).
+- **CUE4Parse reads an older-UE4 `NumTextureAllocations` field** when
+  `LegacyFileVersion` > -7. Our reader skips it the same way; unverified on a
+  real pre-4.27 file.
+- **No `AnimSequence` exists in either NAS UE5 project** (census 2026-10-20: 114
+  Skeleton, 114 SkeletalMesh, 0 AnimSequence). An AnimSequence reference must
+  come from a fresh UE 5.x editor save.
+- **Cooked writer layout (2026-10-20):** we write -7 / ue4 522 / licensee 0,
+  flags `0x8000_0200`, in UE's own file order: summary, names, imports (28 B
+  each), exports (104 B each), depends map, then payloads. `TotalHeaderSize` =
+  first payload offset; `BulkDataStartOffset` = file length;
+  `FirstExportDependency` = -1 with four zero dependency counts. An earlier
+  writer patched i32 summary offsets with 8-byte `usize` writes, which smashed
+  the next field. Summary offsets are i32 patches; export SerialSize /
+  SerialOffset are i64 at ue4 >= 511 and are patched as 8 bytes.
+- **Our cooked writer is layout-valid but not yet UE-loadable** (review
+  2026-11-29): exports use ObjectFlags 0x40 (RF_Transient; UE wants
+  RF_Public|RF_Standalone 0x3), class imports name `CoreUObject` / the class
+  itself with Outer 0 (UE wants ClassPackage `/Script/CoreUObject`, ClassName
+  `Class`, Outer = a `/Script/Engine` Package import), non-struct exports set
+  a SuperIndex (should be 0), and the custom-version list is empty. Fix these
+  before claiming a package loads in UE.
+- **A cooked `.uasset` is not editor source.** UnrealEd will not open our
+  cooked texture as an editable asset; import the companion PNG instead.
+
+## UE3 packages
+
+- UE3 tables need `HeadersSize`, an i32 `PackageGroup`, i32 FNames, and an
+  export tail (ComponentMap, ExportFlags, NetObjectCount + Guid, one unknown
+  i32). Validated on UT3 `CH_Krall_Cine.upk` (v512: 261 names, 59 exports,
+  27 imports).
+- `CH_Krall_Cine.upk` has no inline `Texture2D` and its skeletal export still
+  seeks past the end of the file (export at 0x8218D44 vs file 0x93F8C). Use
+  `EnvyEditorResources.upk` `BlueDefense` (32x32 DXT5, 6 mips, LZO bulk) as
+  the UE3 texture sample.
+- Streamed `.tfc` texture data is reported as unsupported, not guessed.
+
+## UE2 (UT2004 / UC2) characters
+
+- **Load characters by name.** In `HumanFemaleA.ukx` the first SkeletalMesh
+  export is `MercFemaleB` (31 bones); the tracer `MercFemaleA` has 39 bones,
+  89 anims (`BipedFemaleA`), 2490 verts, 2 slots. Unnamed loads give the wrong
+  mesh.
+- **Skins live in another package.** `MercFemaleA` slot textures
+  (`MercFemaleABodyA`, `MercFemaleAHeadA`) are imports resolved from the live
+  UT2004 `Textures/PlayerSkins.utx`. `DemoPlayerSkins.utx` uses different
+  names (`MercFem1_Body`) and does not resolve them.
+- `IrMeshMaterial.texture_ref` on real UE2 meshes is a package `ObjectRef`
+  (usually a negative import), not a slot index. `validate_closure` still
+  assumes a slot index; do not run it on real UE2 closures.
+- **UC2 textures omit the `Format` property.** Infer it from the base mip's
+  byte count (4 Bpp RGBA8, 3 Bpp RGB8, 1 Bpp P8, 0.5 Bpp block-aligned DXT1).
+  Palette-less P8 gets the engine's grayscale ramp (`UTexture::PostLoad`).
+  Verified on 419 textures from `UC2PlayerPictures.utx` and
+  `UC2PlayerSkins.utx`.
+- UE1 and UE2 disagree on texture format codes: UE1 6/7 = DXT3/DXT5, UE2 7/8
+  (per UEViewer `GetTexturePixelFormat`).
+- Legacy `EPolyFlags` used for blend mode: Masked 0x02, Translucent 0x04,
+  Modulated 0x40, AlphaBlend 0x20000. PBR defaults when the source has no
+  maps: roughness 0.8, metallic 0.0, reported on `FidelityReport.defaulted`.
+- `PD_Hell.un2` is Unreal II v110 (pre-112 StaticMesh layout); UT2004 `.usx`
+  samples are v126.
+- Known gap: UT2004 `WarfareFonts.utx` fails on an FString property holding a
+  lone-surrogate UTF-16 code unit.
+
+## glTF hand-off
+
+- Blender 5.2 merges split glTF vertices on import (MercFemaleA 2490 -> 2421)
+  but keeps all 39 bones and 89 actions; `Idle_Rest` deforms the mesh. That is
+  the interim Phase C proof; UE 5.8 Interchange import is still open.
+- Image URIs are not percent-encoded; fine for UE texture names, which have no
+  spaces.

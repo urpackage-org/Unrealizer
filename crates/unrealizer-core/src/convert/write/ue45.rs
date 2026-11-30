@@ -16,15 +16,85 @@ use crate::package::primitives::write_fstring_fixed;
 use crate::package::PACKAGE_FILE_TAG;
 use std::collections::HashMap;
 
-const UE4_EXPORT_ENTRY_BYTES: usize = 44; // 7×i32 + u32 + 2×i64
-const UE4_IMPORT_ENTRY_BYTES: usize = 28; // 7 × i32
 /// Byte offset of the cooked-texture `SkipOffset` i64 inside the export
 /// payload: FName None (8) + strip flags (2) + bCooked (4) + pixel-format
 /// FName (8).
 const COOKED_TEXTURE_SKIP_FIELD: usize = 22;
 
-fn patch_i32(w: &mut BinaryWriter, pos: u64, value: usize) {
-    w.patch_bytes(pos, &(value as i32).to_le_bytes());
+/// Summary versions written: UE4.27 (`LegacyFileVersion` -7, ue4 522,
+/// licensee 0). See `stages/01-foundation/references/ue4-ue5-package-layout.md`.
+const LEGACY_FILE_VERSION: i32 = -7;
+const LEGACY_UE3_VERSION: i32 = 864;
+const FILE_VERSION_UE4: i32 = 522;
+/// `PKG_Cooked | PKG_FilterEditorOnly`: payloads are cooked, so the
+/// editor-only LocalizationId, PersistentGuid and import PackageName are absent.
+const PACKAGE_FLAGS: u32 = 0x0000_0200 | 0x8000_0000;
+const ENGINE_BRANCH: &str = "++UE4+Release-4.27";
+
+/// Counts and offsets the summary records; everything else is constant.
+#[derive(Default)]
+struct Summary {
+    total_header_size: i32,
+    name_count: i32,
+    name_offset: i32,
+    export_count: i32,
+    export_offset: i32,
+    import_count: i32,
+    import_offset: i32,
+    depends_offset: i32,
+    bulk_data_start_offset: i64,
+}
+
+// ---- Package summary writing ----
+
+/// `FPackageFileSummary` for LegacyFileVersion -7 / ue4 522, cooked. The
+/// length does not depend on `s`, so `write_package` writes it once with
+/// zero offsets to reserve the space and rewrites it when offsets are known.
+fn write_summary(w: &mut BinaryWriter, s: &Summary) {
+    w.write_u32(PACKAGE_FILE_TAG);
+    w.write_i32(LEGACY_FILE_VERSION);
+    w.write_i32(LEGACY_UE3_VERSION);
+    w.write_i32(FILE_VERSION_UE4);
+    w.write_i32(0); // FileVersionLicenseeUE (no FileVersionUE5 for -7)
+    w.write_i32(0); // CustomVersionCount
+    w.write_i32(s.total_header_size);
+    write_fstring_fixed(w, "None"); // PackageName
+    w.write_u32(PACKAGE_FLAGS);
+    w.write_i32(s.name_count);
+    w.write_i32(s.name_offset);
+    w.write_i32(0); // GatherableTextDataCount
+    w.write_i32(0); // GatherableTextDataOffset
+    w.write_i32(s.export_count);
+    w.write_i32(s.export_offset);
+    w.write_i32(s.import_count);
+    w.write_i32(s.import_offset);
+    w.write_i32(s.depends_offset);
+    w.write_i32(0); // SoftPackageReferencesCount
+    w.write_i32(0); // SoftPackageReferencesOffset
+    w.write_i32(0); // SearchableNamesOffset
+    w.write_i32(0); // ThumbnailTableOffset
+    w.write_bytes(&[0u8; 16]); // Guid
+    w.write_i32(1); // GenerationCount
+    w.write_i32(s.export_count);
+    w.write_i32(s.name_count);
+    for _ in 0..2 {
+        // SavedByEngineVersion, then CompatibleWithEngineVersion: 4.27.0
+        w.write_u16(4);
+        w.write_u16(27);
+        w.write_u16(0);
+        w.write_u32(0); // changelist
+        write_fstring_fixed(w, ENGINE_BRANCH);
+    }
+    w.write_u32(0); // CompressionFlags
+    w.write_i32(0); // CompressedChunkCount
+    w.write_u32(0); // PackageSource
+    w.write_i32(0); // AdditionalPackagesToCook count
+    w.write_i32(0); // AssetRegistryDataOffset
+    w.write_i64(s.bulk_data_start_offset);
+    w.write_i32(0); // WorldTileInfoDataOffset
+    w.write_i32(0); // ChunkIDs count
+    w.write_i32(0); // PreloadDependencyCount
+    w.write_i32(0); // PreloadDependencyOffset
 }
 
 fn write_fname(w: &mut BinaryWriter, index: i32) {
@@ -71,8 +141,10 @@ fn write_name_table(w: &mut BinaryWriter, names: &[String]) {
     }
 }
 
-// ---- Export table entry writing (44 bytes) ----
+// ---- Export table entry writing (104 bytes) ----
 
+/// Writes one ue4 522 `FObjectExport` with a zero `SerialOffset` and
+/// returns that field's position for backpatching.
 fn write_export_entry(
     w: &mut BinaryWriter,
     class_raw: i32,
@@ -82,20 +154,33 @@ fn write_export_entry(
     object_name_idx: i32,
     flags: u64,
     serial_size: i64,
-    serial_offset: i64,
-) {
+) -> u64 {
     w.write_i32(class_raw); // ClassIndex (ObjectRef-encoded)
     w.write_i32(super_raw); // SuperIndex (ObjectRef-encoded)
-    w.write_i32(archetype_raw); // ArchetypeIndex (ObjectRef-encoded)
+    w.write_i32(archetype_raw); // TemplateIndex (ObjectRef-encoded)
     w.write_i32(outer_raw); // OuterIndex (ObjectRef-encoded)
     w.write_i32(object_name_idx); // ObjectName (FName Index)
     w.write_i32(0); // ObjectName (FName Number)
     w.write_u32(flags as u32); // ObjectFlags
     w.write_i64(serial_size); // SerialSize
-    w.write_i64(serial_offset); // SerialOffset
+    let serial_offset_pos = w.position();
+    w.write_i64(0); // SerialOffset (patched)
+    w.write_i32(0); // bForcedExport
+    w.write_i32(0); // bNotForClient
+    w.write_i32(0); // bNotForServer
+    w.write_bytes(&[0u8; 16]); // PackageGuid
+    w.write_u32(0); // PackageFlags
+    w.write_i32(0); // bNotAlwaysLoadedForEditorGame
+    w.write_i32((outer_raw == 0) as i32); // bIsAsset: top-level exports
+    w.write_i32(-1); // FirstExportDependency (none)
+    w.write_i32(0); // SerializationBeforeSerializationDependencies
+    w.write_i32(0); // CreateBeforeSerializationDependencies
+    w.write_i32(0); // SerializationBeforeCreateDependencies
+    w.write_i32(0); // CreateBeforeCreateDependencies
+    serial_offset_pos
 }
 
-// ---- Import table entry writing (28 bytes) ----
+// ---- Import table entry writing (28 bytes: cooked, no PackageName) ----
 
 fn write_import_entry(
     w: &mut BinaryWriter,
@@ -275,54 +360,8 @@ fn compute_imports(names: &[String]) -> (Vec<(String, String)>, HashMap<String, 
 // ---- Main writer ----
 
 pub fn write_package(pkg: &ConvertedPackage) -> Result<Vec<u8>> {
-    // Handle empty package case
-    if pkg.export_entries.is_empty() {
-        let names = vec!["None".to_string(), "CoreUObject".to_string()];
-        let name_count = names.len() as i32;
-        let name_table_size = names.iter().map(|n| 4 + n.len() + 1 + 4).sum::<usize>();
-        let header_size = 69; // for legacy_file_version = -7
-        let export_offset = header_size + name_table_size;
-        let import_offset = export_offset; // empty export table
-
-        let _total_size = import_offset; // empty import table
-
-        let mut w = BinaryWriter::new();
-        // Write header
-        w.write_u32(PACKAGE_FILE_TAG);
-        w.write_i32(-7);
-        w.write_i32(864);
-        w.write_i32(522);
-        w.write_i32(0); // FileVersionLicenseeUE4 (no FileVersionUE5 for -7)
-        w.write_i32(0); // CustomVersionCount
-        let total_header_size_pos = w.position();
-        w.write_i32(0); // placeholder
-        write_fstring_fixed(&mut w, "None");
-        w.write_u32(0); // PackageFlags
-        w.write_i32(name_count);
-        let name_offset_pos = w.position();
-        w.write_i32(0); // placeholder
-        w.write_i32(0); // ExportCount
-        let export_offset_pos = w.position();
-        w.write_i32(0); // placeholder
-        w.write_i32(0); // ImportCount
-        let import_offset_pos = w.position();
-        w.write_i32(0); // placeholder
-        w.write_i32(0); // DependsOffset
-
-        // Write name table
-        write_name_table(&mut w, &names);
-
-        // Backpatch header fields (i32, not usize — 8-byte patches smash
-        // the next header field on 64-bit hosts).
-        patch_i32(&mut w, total_header_size_pos, header_size);
-        patch_i32(&mut w, name_offset_pos, header_size);
-        patch_i32(&mut w, export_offset_pos, export_offset);
-        patch_i32(&mut w, import_offset_pos, import_offset);
-
-        return Ok(w.into_bytes());
-    }
-
-    // Normal case: have exports
+    // An empty package takes the same path: its name list is just
+    // "None"/"CoreUObject" and its import/export tables are empty.
     let names = build_name_list(&pkg.export_entries);
     let (needed_imports, class_to_import_idx) = compute_imports(&names);
     let name_to_idx: HashMap<String, i32> = names
@@ -332,11 +371,7 @@ pub fn write_package(pkg: &ConvertedPackage) -> Result<Vec<u8>> {
         .collect();
 
     // Compute payloads from export entries
-    struct PayloadInfo {
-        size: usize,
-        data: Vec<u8>,
-    }
-    let mut payload_infos: Vec<PayloadInfo> = Vec::new();
+    let mut payloads: Vec<Vec<u8>> = Vec::new();
     for entry in &pkg.export_entries {
         let payload = if !entry.serialized_bytes.is_empty() {
             entry.serialized_bytes.clone()
@@ -349,61 +384,44 @@ pub fn write_package(pkg: &ConvertedPackage) -> Result<Vec<u8>> {
                 _ => vec![0u8; 8],
             }
         };
-        payload_infos.push(PayloadInfo {
-            size: payload.len(),
-            data: payload,
-        });
+        payloads.push(payload);
     }
 
-    // Compute sizes
-    let name_table_size = names.iter().map(|n| 4 + n.len() + 1 + 4).sum::<usize>();
-    let export_table_size = pkg
-        .export_entries
-        .len()
-        .saturating_mul(UE4_EXPORT_ENTRY_BYTES);
-    let import_table_size = needed_imports.len().saturating_mul(UE4_IMPORT_ENTRY_BYTES);
-    let header_size = 69; // for legacy_file_version = -7
-    let payload_start = header_size + name_table_size + export_table_size + import_table_size;
-
-    // Compute serial offsets
-    let mut serial_offsets: Vec<i64> = Vec::new();
-    let mut current = payload_start as i64;
-    for info in &payload_infos {
-        serial_offsets.push(current);
-        current += info.size as i64;
-    }
-
-    // Write everything
+    // Layout (as UE saves it): summary, names, imports, exports, depends
+    // map, export payloads. Offsets are the measured writer positions; the
+    // summary is reserved first and rewritten in place at the end.
+    let mut summary = Summary {
+        name_count: names.len() as i32,
+        export_count: pkg.export_entries.len() as i32,
+        import_count: needed_imports.len() as i32,
+        ..Default::default()
+    };
     let mut w = BinaryWriter::new();
-    // Header
-    w.write_u32(PACKAGE_FILE_TAG);
-    w.write_i32(-7);
-    w.write_i32(864);
-    w.write_i32(522);
-    w.write_i32(0); // FileVersionLicenseeUE4 (no FileVersionUE5 for -7)
-    w.write_i32(0); // CustomVersionCount
-    let total_header_size_pos = w.position();
-    w.write_i32(0); // placeholder
-    write_fstring_fixed(&mut w, "None");
-    w.write_u32(0); // PackageFlags
-    w.write_i32(names.len() as i32); // NameCount
-    let name_offset_pos = w.position();
-    w.write_i32(0); // NameOffset placeholder
-    w.write_i32(pkg.export_entries.len() as i32); // ExportCount
-    let export_offset_pos = w.position();
-    w.write_i32(0); // ExportOffset placeholder
-    w.write_i32(needed_imports.len() as i32); // ImportCount
-    let import_offset_pos = w.position();
-    w.write_i32(0); // ImportOffset placeholder
-    let depends_offset_pos = w.position();
-    w.write_i32(0); // DependsOffset — marks the end of the import table
-                    // so the parser's stride heuristic does not treat
-                    // export payloads as extra import entries.
+    write_summary(&mut w, &summary);
 
     // Name table
+    summary.name_offset = w.position() as i32;
     write_name_table(&mut w, &names);
 
+    // Import table
+    summary.import_offset = w.position() as i32;
+    for (pkg_name, class_name) in &needed_imports {
+        let class_pkg_idx = name_to_idx.get(pkg_name).copied().unwrap_or(1);
+        let class_name_idx = name_to_idx.get(class_name).copied().unwrap_or(0);
+        let outer_raw = 0;
+        let object_name_idx = class_name_idx;
+        write_import_entry(
+            &mut w,
+            class_pkg_idx,
+            class_name_idx,
+            outer_raw,
+            object_name_idx,
+        );
+    }
+
     // Export table
+    summary.export_offset = w.position() as i32;
+    let mut serial_offset_positions: Vec<u64> = Vec::new();
     for (i, entry) in pkg.export_entries.iter().enumerate() {
         let class_name = &entry.class_name;
         let object_name = &entry.object_name;
@@ -425,10 +443,9 @@ pub fn write_package(pkg: &ConvertedPackage) -> Result<Vec<u8>> {
         let outer_raw = 0;
         let object_name_idx = name_to_idx.get(object_name).copied().unwrap_or(0);
         let flags: u64 = 0x40;
-        let serial_size = payload_infos[i].size as i64;
-        let serial_offset = serial_offsets[i];
+        let serial_size = payloads[i].len() as i64;
 
-        write_export_entry(
+        serial_offset_positions.push(write_export_entry(
             &mut w,
             class_raw,
             super_raw,
@@ -437,41 +454,30 @@ pub fn write_package(pkg: &ConvertedPackage) -> Result<Vec<u8>> {
             object_name_idx,
             flags,
             serial_size,
-            serial_offset,
-        );
+        ));
     }
 
-    // Import table
-    for (pkg_name, class_name) in &needed_imports {
-        let class_pkg_idx = name_to_idx.get(pkg_name).copied().unwrap_or(1);
-        let class_name_idx = name_to_idx.get(class_name).copied().unwrap_or(0);
-        let outer_raw = 0;
-        let object_name_idx = class_name_idx;
-        write_import_entry(
-            &mut w,
-            class_pkg_idx,
-            class_name_idx,
-            outer_raw,
-            object_name_idx,
-        );
+    // Depends map: one empty TArray<FPackageIndex> per export.
+    summary.depends_offset = w.position() as i32;
+    for _ in &pkg.export_entries {
+        w.write_i32(0);
     }
 
-    // Backpatch header fields (i32, not usize).
-    patch_i32(&mut w, total_header_size_pos, payload_start);
-    patch_i32(&mut w, name_offset_pos, header_size);
-    let export_table_start = header_size + name_table_size;
-    patch_i32(&mut w, export_offset_pos, export_table_start);
-    let import_table_start = export_table_start + export_table_size;
-    patch_i32(&mut w, import_offset_pos, import_table_start);
-    patch_i32(&mut w, depends_offset_pos, payload_start);
-
-    for (i, info) in payload_infos.iter().enumerate() {
-        let mut data = info.data.clone();
+    // Export payloads; the header ends where the first one begins.
+    summary.total_header_size = w.position() as i32;
+    for (i, mut data) in payloads.into_iter().enumerate() {
+        let serial_offset = w.position() as i64;
+        w.patch_bytes(serial_offset_positions[i], &serial_offset.to_le_bytes());
         if pkg.export_entries[i].class_name == "Texture2D" {
-            relocate_cooked_texture_skip(&mut data, serial_offsets[i]);
+            relocate_cooked_texture_skip(&mut data, serial_offset);
         }
         w.write_bytes(&data);
     }
+
+    summary.bulk_data_start_offset = w.position() as i64;
+    let mut summary_bytes = BinaryWriter::new();
+    write_summary(&mut summary_bytes, &summary);
+    w.patch_bytes(0, &summary_bytes.into_bytes());
 
     Ok(w.into_bytes())
 }
@@ -637,6 +643,54 @@ mod tests {
         );
         // Verify the payload is present (serial_size > 0)
         assert!(parsed.exports[0].serial_size > 0);
+    }
+
+    #[test]
+    fn texture_package_uses_the_exact_ue427_cooked_layout() {
+        let mut t = IrTexture::new("LayoutTex");
+        t.push_mip(crate::ir::texture::IrTextureMip::new(2, 2, vec![7u8; 16]).unwrap())
+            .unwrap();
+        let bytes = write_texture("src.utx", &t).unwrap().body_bytes;
+
+        let mut r = crate::binary::BinaryReader::new(&bytes);
+        let header = crate::package::PackageHeader::parse(&mut r).unwrap();
+        assert_eq!(r.position(), header.name_offset as u64, "summary ends at NameOffset");
+        assert_eq!(header.legacy_file_version, -7);
+        assert_eq!(header.file_version_ue4, 522);
+        assert_eq!(header.package_flags, PACKAGE_FLAGS);
+        let depends = header.depends_offset.unwrap();
+        assert_eq!(
+            depends - header.export_offset,
+            104 * header.export_count,
+            "export table is 104 bytes per export"
+        );
+        assert_eq!(header.export_offset - header.import_offset, 28 * header.import_count);
+
+        let parsed = crate::package::Package::parse(&bytes).unwrap();
+        assert_eq!(parsed.exports[0].object_name, "LayoutTex");
+        assert_eq!(
+            parsed.exports[0].serial_offset,
+            header.total_header_size as i64
+        );
+        assert_eq!(
+            parsed.exports[0].serial_offset + parsed.exports[0].serial_size,
+            bytes.len() as i64
+        );
+        let read = crate::assets::read_texture(&bytes, &parsed, 0).unwrap();
+        assert_eq!(read.base().unwrap().pixels, vec![7u8; 16]);
+    }
+
+    #[test]
+    fn empty_package_summary_ends_at_name_offset() {
+        let pkg = ConvertedPackage::new("ue45", "src.uasset");
+        let bytes = write_package(&pkg).unwrap();
+        let mut r = crate::binary::BinaryReader::new(&bytes);
+        let header = crate::package::PackageHeader::parse(&mut r).unwrap();
+        assert_eq!(r.position(), header.name_offset as u64);
+        let parsed = crate::package::Package::parse(&bytes).unwrap();
+        assert_eq!(parsed.names.len(), 2);
+        assert!(parsed.exports.is_empty());
+        assert_eq!(header.total_header_size as usize, bytes.len());
     }
 
     #[test]

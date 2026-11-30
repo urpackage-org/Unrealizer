@@ -24,3 +24,5 @@ cargo run -p unrealizer-cli -- export test-assets/ue1/UPak.u -o stages/03-geomet
 - No real UT2004 StaticMesh `.usx` (v>=112) on disk.
 - Cooked UE4 StaticMesh writer not started; editor path is glTF/FBX import.
 - UE1 UT99 player skeletal still needs a `USkeletalMesh` package, not LodMesh.
+
+> **Canon review note (2026-11-29):** Superseded: real UT2004 StaticMesh samples (EffectMeshes.usx, GeneralStatic.usx, v126) were added later on 2026-09-17 and export to glTF/FBX. The 31-bone HumanFemaleA result is the first export MercFemaleB; the tracer MercFemaleA is 39 bones.

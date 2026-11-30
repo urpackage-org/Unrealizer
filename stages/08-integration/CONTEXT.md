@@ -39,3 +39,5 @@ CLI polish, fidelity reporting, Nanite generation, plugin system, GUI applicatio
 - Full pipeline test: UE2 skeletal mesh + animation -> UE4, plays correctly — **pass** via glTF (`export HumanFemaleA.ukx` is the first export `MercFemaleB`, 31 bones / 89 anims). Named tracer `MercFemaleA` is 39 bones; Phase C will export that named closure.
 - Fidelity report accurately lists every conversion decision — **pass** for `ConvertedPackage` warnings/fidelity_note and convert `--report`.
 - GUI launches, opens a package, previews a texture, converts it — **not started** (CLI is the v1 interface; Tauri GUI is post-v1). Nanite generation is post-v1.
+
+> **Canon review note (2026-11-29):** Per docs/findings.md (review 2026-11-29) the cooked writer is layout-valid but not yet UE-loadable (ObjectFlags 0x40 RF_Transient, wrong class imports, SuperIndex set on non-struct exports, empty custom versions); this 'pass' means the package re-parses in Unrealizer and the PNG companion imports, not that UE loads the .uasset. Phase C is done: convert --to gltf exports the named 39-bone MercFemaleA closure (Blender-proven; UE 5.8 Interchange pending).

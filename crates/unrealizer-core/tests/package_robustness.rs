@@ -9,7 +9,7 @@
 
 use unrealizer_core::binary::BinaryWriter;
 use unrealizer_core::package::compact_index::write_compact_index;
-use unrealizer_core::package::primitives::{write_fstring_compact, write_fstring_fixed};
+use unrealizer_core::package::primitives::write_fstring_compact;
 use unrealizer_core::package::{EngineGeneration, Package, PACKAGE_FILE_TAG};
 
 /// Builds a minimal UE1/UE2/UE3 package. `is_ue3` selects the UE3 tail
@@ -105,15 +105,8 @@ fn build_compact_package(
     w.into_bytes()
 }
 
-/// Builds a minimal UE4/UE5 package using the fixed-width name/import/export
-/// layouts. UE5 is distinguished from UE4 by `LegacyFileVersion <= -8`
-/// combined with a nonzero `FileVersionUE5` field (and `FileVersionUE4 == 0`)
-/// inserted between `FileVersionUE4` and `FileVersionLicenseeUE4`.
-///
-/// Table order is header -> imports -> exports -> names, so the import table
-/// ends where the export table begins and the export table ends where the name
-/// table begins — which is what the fixed-width readers use to derive their
-/// per-entry stride.
+/// Builds a minimal UE4/UE5 package with the exact version-gated summary,
+/// import and export layouts (shared with the CLI tests via `fixtures`).
 fn build_ue4_5_package(
     legacy_file_version: i32,
     file_version_ue4: i32,
@@ -121,70 +114,13 @@ fn build_ue4_5_package(
     class_name: &str,
     object_name: &str,
 ) -> Vec<u8> {
-    let names = ["/Script/CoreUObject", "Class", class_name, object_name];
-
-    let mut w = BinaryWriter::new();
-    w.write_u32(PACKAGE_FILE_TAG);
-    w.write_i32(legacy_file_version);
-    if legacy_file_version != -4 {
-        w.write_i32(864); // legacy UE3 version holdover
-    }
-    w.write_i32(file_version_ue4);
-    if legacy_file_version <= -8 {
-        w.write_i32(file_version_ue5); // FileVersionUE5
-    }
-    w.write_i32(0); // FileVersionLicenseeUE4
-    w.write_i32(0); // custom version count
-    w.write_i32(0); // total header size
-    write_fstring_fixed(&mut w, "None");
-    w.write_u32(0); // package flags
-    w.write_i32(names.len() as i32); // name count
-    let name_offset_pos = w.position();
-    w.write_i32(0); // name offset (patched)
-    w.write_i32(1); // export count
-    let export_offset_pos = w.position();
-    w.write_i32(0); // export offset (patched)
-    w.write_i32(1); // import count
-    let import_offset_pos = w.position();
-    w.write_i32(0); // import offset (patched)
-    w.write_i32(0); // depends offset
-
-    let import_offset = w.position();
-    // One FObjectImport: class package -> names[0], class name -> names[1],
-    // outer -> null, object name -> names[2] (28 bytes).
-    w.write_i32(0);
-    w.write_i32(0);
-    w.write_i32(1);
-    w.write_i32(0);
-    w.write_i32(0); // outer
-    w.write_i32(2);
-    w.write_i32(0);
-
-    let export_offset = w.position();
-    // One FObjectExport: class -> import 0, super/archetype/outer -> null,
-    // object name -> names[3], flags, serial size/offset (44 bytes).
-    w.write_i32(-1);
-    w.write_i32(0);
-    w.write_i32(0);
-    w.write_i32(0);
-    w.write_i32(3);
-    w.write_i32(0);
-    w.write_u32(0); // object flags
-    w.write_i64(0); // serial size
-    w.write_i64(0); // serial offset
-
-    let name_offset = w.position();
-    for name in names {
-        write_fstring_fixed(&mut w, name);
-        w.write_u16(0); // non-case-preserving hash
-        w.write_u16(0); // case-preserving hash
-    }
-
-    w.patch_bytes(name_offset_pos, &(name_offset as i32).to_le_bytes());
-    w.patch_bytes(export_offset_pos, &(export_offset as i32).to_le_bytes());
-    w.patch_bytes(import_offset_pos, &(import_offset as i32).to_le_bytes());
-
-    w.into_bytes()
+    unrealizer_core::package::fixtures::minimal_ue4_5_package(
+        legacy_file_version,
+        file_version_ue4,
+        file_version_ue5,
+        class_name,
+        object_name,
+    )
 }
 
 fn assert_parses(label: &str, bytes: &[u8], generation: EngineGeneration, object_name: &str) {
@@ -227,15 +163,21 @@ fn parses_one_package_per_engine_generation() {
     );
     assert_parses(
         "UE5",
-        &build_ue4_5_package(-8, 0, 1012, "SkeletalMesh", "MyMesh5"),
+        &build_ue4_5_package(-8, 522, 1012, "SkeletalMesh", "MyMesh5"),
         EngineGeneration::Ue5,
         "MyMesh5",
+    );
+    assert_parses(
+        "UE5.7",
+        &build_ue4_5_package(-9, 522, 1018, "Skeleton", "MySkeleton5"),
+        EngineGeneration::Ue5,
+        "MySkeleton5",
     );
 }
 
 #[test]
 fn truncation_at_every_offset_errors_across_all_generations() {
-    let fixtures: [(&str, Vec<u8>); 5] = [
+    let fixtures: [(&str, Vec<u8>); 6] = [
         ("UE1", build_compact_package(68, false, "Texture", "MyTex1")),
         (
             "UE2",
@@ -251,7 +193,11 @@ fn truncation_at_every_offset_errors_across_all_generations() {
         ),
         (
             "UE5",
-            build_ue4_5_package(-8, 0, 1012, "SkeletalMesh", "MyMesh5"),
+            build_ue4_5_package(-8, 522, 1012, "SkeletalMesh", "MyMesh5"),
+        ),
+        (
+            "UE5.7",
+            build_ue4_5_package(-9, 522, 1018, "Skeleton", "MySkeleton5"),
         ),
     ];
 

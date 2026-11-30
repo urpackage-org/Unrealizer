@@ -56,3 +56,5 @@ Refresh copies: `scripts/sync-test-assets.sh` (override root with `UNREAL_LIBRAR
 - Free Marketplace assets
 - Stack-O-Bot sample
 - Valley of the Ancient demo (subset)
+
+> **Canon review note (2026-11-29):** ~/Projects/Unreal was removed 2026-10-14; skins come from the live UT2004 install. UE4/5 row is stale: test-assets/ue5/ has two real UE 5.7 editor saves (female_common_Skeleton.uasset, female_common.uasset), and the UE3 Texture2D row is stale: BlueDefense in EnvyEditorResources.upk now decodes (32x32 DXT5, 6 mips).

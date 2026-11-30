@@ -4,7 +4,10 @@
 use crate::binary::BinaryReader;
 use crate::error::{ParseError, Result};
 use crate::package::compact_index::read_compact_index;
-use crate::package::header::{EngineGeneration, PackageHeader};
+use crate::package::header::{
+    EngineGeneration, PackageHeader, PKG_FILTER_EDITOR_ONLY, VER_UE4_NON_OUTER_PACKAGE_IMPORT,
+    VER_UE5_OPTIONAL_RESOURCES,
+};
 use crate::package::name_table::NameTableEntry;
 use crate::package::object_ref::ObjectRef;
 
@@ -15,13 +18,6 @@ pub struct ImportEntry {
     pub outer: ObjectRef,
     pub object_name: String,
 }
-
-/// Fixed on-disk size of one UE4/5 `FObjectImport`: three `FName` values
-/// (index + number, 8 bytes each — class package, class name, object name)
-/// plus one `FPackageIndex` (4 bytes) for the outer = 3*8 + 4 = 28 bytes.
-/// Newer (5.0+) assets add a trailing `bImportOptional` byte we don't rely
-/// on; the stride computed in `read_import_table` absorbs it automatically.
-const UE4_IMPORT_ENTRY_MIN_BYTES: u64 = 28;
 
 fn resolve_name(names: &[NameTableEntry], index: i32, offset: u64) -> Result<String> {
     names
@@ -81,26 +77,10 @@ pub fn read_import_table(
             }
         }
         EngineGeneration::Ue4 | EngineGeneration::Ue5 => {
-            // Fixed-width entries: seek explicitly per entry using a stride
-            // derived from the known table span rather than trusting the
-            // cursor position after fields whose exact presence (e.g. the
-            // 5.0+ `bImportOptional` trailing bool) we're not fully certain
-            // of. See the header module doc comment for context.
-            let mut other_offsets = vec![header.name_offset, header.export_offset];
-            if let Some(depends) = header.depends_offset {
-                other_offsets.push(depends);
-            }
-            let table_end =
-                next_table_boundary_from(header.import_offset, &other_offsets, r.len() as u64);
-            let span = table_end.saturating_sub(header.import_offset as u64);
-            let stride = if count > 0 {
-                (span / count as u64).max(UE4_IMPORT_ENTRY_MIN_BYTES)
-            } else {
-                UE4_IMPORT_ENTRY_MIN_BYTES
-            };
-
-            for i in 0..count {
-                r.seek(header.import_offset as u64 + i as u64 * stride);
+            // `FObjectImport` per `ue4-ue5-package-layout.md`: entries are
+            // read back to back with their version-gated trailing fields.
+            let editor = header.package_flags & PKG_FILTER_EDITOR_ONLY == 0;
+            for _ in 0..count {
                 let offset = r.position();
                 let class_package_idx = r.read_i32()?;
                 let _class_package_number = r.read_i32()?;
@@ -109,6 +89,12 @@ pub fn read_import_table(
                 let outer = ObjectRef::from_raw(r.read_i32()?);
                 let object_name_idx = r.read_i32()?;
                 let _object_name_number = r.read_i32()?;
+                if editor && header.file_version_ue4 >= VER_UE4_NON_OUTER_PACKAGE_IMPORT {
+                    r.skip(8)?; // PackageName FName
+                }
+                if header.file_version_ue5 >= VER_UE5_OPTIONAL_RESOURCES {
+                    r.skip(4)?; // bImportOptional
+                }
 
                 imports.push(ImportEntry {
                     class_package: resolve_name(names, class_package_idx, offset)?,
@@ -121,23 +107,6 @@ pub fn read_import_table(
     }
 
     Ok(imports)
-}
-
-/// Smallest of `other_offsets` that is strictly greater than `base_offset`,
-/// falling back to `file_len`. Used to derive a per-entry stride for
-/// fixed-width UE4/5 tables without depending on exact trailing-field
-/// widths that vary by engine version.
-pub(crate) fn next_table_boundary_from(
-    base_offset: i32,
-    other_offsets: &[i32],
-    file_len: u64,
-) -> u64 {
-    other_offsets
-        .iter()
-        .filter(|&&o| o > base_offset)
-        .map(|&o| o as u64)
-        .min()
-        .unwrap_or(file_len)
 }
 
 #[cfg(test)]
@@ -153,6 +122,9 @@ mod tests {
             version: 68,
             licensee_version: 0,
             legacy_file_version: 0,
+            file_version_ue4: 0,
+            file_version_ue5: 0,
+            total_header_size: 0,
             custom_versions: Vec::new(),
             folder_name: "None".into(),
             package_flags: 0,
@@ -220,49 +192,63 @@ mod tests {
         assert!(read_import_table(&mut r, &header, &ns).is_err());
     }
 
-    fn header_ue4(import_offset: i32, import_count: i32, name_offset: i32) -> PackageHeader {
+    fn header_ue5(import_count: i32, package_flags: u32) -> PackageHeader {
         PackageHeader {
-            generation: EngineGeneration::Ue4,
-            name_offset,
-            import_offset,
+            generation: EngineGeneration::Ue5,
+            file_version_ue4: 522,
+            file_version_ue5: 1018,
+            package_flags,
+            import_offset: 0,
             import_count,
             ..header_ue1(0, 0)
         }
     }
 
-    #[test]
-    fn reads_ue4_import_entries_via_computed_stride() {
-        let ns = names(&["/Script/CoreUObject", "Class", "Texture2D"]);
-
+    /// Two back-to-back `FObjectImport`s, optionally with the editor-only
+    /// PackageName FName, each followed by a 4-byte `bImportOptional`.
+    fn ue5_imports(with_package_name: bool) -> Vec<u8> {
         let mut w = BinaryWriter::new();
-        // Entry 0
-        w.write_i32(0); // class_package -> "/Script/CoreUObject"
-        w.write_i32(0);
-        w.write_i32(1); // class_name -> "Class"
-        w.write_i32(0);
-        w.write_i32(0); // outer -> null
-        w.write_i32(2); // object_name -> "Texture2D"
-        w.write_i32(0);
-        w.write_u8(1); // trailing bImportOptional byte we don't rely on
-        let entry_len = w.position();
+        for _ in 0..2 {
+            w.write_i32(0); // class_package -> "/Script/CoreUObject"
+            w.write_i32(0);
+            w.write_i32(1); // class_name -> "Class"
+            w.write_i32(0);
+            w.write_i32(0); // outer -> null
+            w.write_i32(2); // object_name -> "Texture2D"
+            w.write_i32(0);
+            if with_package_name {
+                w.write_i32(0); // PackageName
+                w.write_i32(0);
+            }
+            w.write_i32(1); // bImportOptional
+        }
+        w.write_u8(0xFF); // sentinel proving the reader stopped at the table end
+        w.into_bytes()
+    }
 
-        // Entry 1, identical shape, to prove the stride skips the trailing byte.
-        w.write_i32(0);
-        w.write_i32(0);
-        w.write_i32(1);
-        w.write_i32(0);
-        w.write_i32(0);
-        w.write_i32(2);
-        w.write_i32(0);
-        w.write_u8(1);
-
-        let bytes = w.into_bytes();
-        // name_offset marks the end of the import table for this synthetic layout.
-        let header = header_ue4(0, 2, (2 * entry_len) as i32);
+    #[test]
+    fn reads_ue5_editor_import_entries_back_to_back() {
+        let ns = names(&["/Script/CoreUObject", "Class", "Texture2D"]);
+        let bytes = ue5_imports(true);
+        let header = header_ue5(2, 0);
         let mut r = BinaryReader::new(&bytes);
         let imports = read_import_table(&mut r, &header, &ns).unwrap();
         assert_eq!(imports.len(), 2);
         assert_eq!(imports[1].class_name, "Class");
         assert_eq!(imports[1].object_name, "Texture2D");
+        assert_eq!(r.position(), 80);
+        assert_eq!(r.read_u8().unwrap(), 0xFF);
+    }
+
+    #[test]
+    fn cooked_ue5_imports_omit_package_name() {
+        let ns = names(&["/Script/CoreUObject", "Class", "Texture2D"]);
+        let bytes = ue5_imports(false);
+        let header = header_ue5(2, PKG_FILTER_EDITOR_ONLY);
+        let mut r = BinaryReader::new(&bytes);
+        let imports = read_import_table(&mut r, &header, &ns).unwrap();
+        assert_eq!(imports[1].object_name, "Texture2D");
+        assert_eq!(r.position(), 64);
+        assert_eq!(r.read_u8().unwrap(), 0xFF);
     }
 }

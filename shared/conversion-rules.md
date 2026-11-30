@@ -69,3 +69,5 @@ Cross-version conversion heuristics and decision rules.
 | Raw to ACL | Compress using ACL default settings; lossy but high quality |
 | Root motion | Preserve flag; data is in the bone track for the root bone |
 | Notify events | Preserve names and times; target-specific notify types may not exist |
+
+> **Canon review note (2026-11-29):** Most rows are planned rules, not implemented or verified behavior. Implemented today: UE1/UE2 slot to PBR (roughness 0.8, metallic 0.0, EPolyFlags blend), RGBA8 decode, Lanczos3 mip regen; Nanite, ACL, openmpt render and BC7 re-encode are post-v1.

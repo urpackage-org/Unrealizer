@@ -4,3 +4,4 @@
 /stages/*/output/*.uasset
 /stages/*/output/*.gltf
 /stages/*/output/*.bin
+/.canon_sync/

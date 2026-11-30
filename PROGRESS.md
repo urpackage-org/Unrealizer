@@ -31,7 +31,7 @@ Tracer: `test-assets/HumanFemaleA.ukx` named mesh `MercFemaleA` (39 bones,
 (31 bones) — use `read_character_named` / `load_ue2_closure(..., Some("MercFemaleA"), ...)`.
 Skins: `PlayerSkins.utx` from the live UT2004 install
 (`~/.steam/steam/steamapps/common/Unreal Tournament 2004/Textures/`, read only;
-`~/Projects/Unreal` was removed 2026-10-14). Do not use `DemoPlayerSkins.utx` for this tracer.
+`~/Projects/Unreal` was cut down 2026-10-14 and now holds only `extracted/UC2004`, a reference tree). Do not use `DemoPlayerSkins.utx` for this tracer.
 
 API: `unrealizer_core::convert::character::load_ue2_closure`, then
 `export::gltf::export_closure`. CLI: `convert <ukx> --to gltf --asset MercFemaleA

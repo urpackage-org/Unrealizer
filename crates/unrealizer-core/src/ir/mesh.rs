@@ -56,6 +56,18 @@ impl IrMorphTarget {
     }
 }
 
+/// A named run of vertex-animation frames (UE1 `FMeshAnimSeq`). Frame 0 of
+/// the mesh is the base pose; frame `f > 0` is `morph_targets[f - 1]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrMorphSequence {
+    pub name: String,
+    /// First mesh frame of the sequence.
+    pub start_frame: u32,
+    pub num_frames: u32,
+    /// Playback rate in frames per second.
+    pub rate: f32,
+}
+
 /// One material slot of the mesh.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct IrMeshMaterial {
@@ -88,6 +100,8 @@ pub struct IrSkeletalMesh {
     /// Vertex-animation morph targets (UE1 `.3d` vertex meshes; empty for
     /// bone-skinned meshes).
     pub morph_targets: Vec<IrMorphTarget>,
+    /// Named frame ranges over `morph_targets` (UE1 vertex animation).
+    pub morph_sequences: Vec<IrMorphSequence>,
 }
 
 impl IrSkeletalMesh {
@@ -100,6 +114,7 @@ impl IrSkeletalMesh {
             materials: Vec::new(),
             skeleton: IrSkeleton::new(),
             morph_targets: Vec::new(),
+            morph_sequences: Vec::new(),
         }
     }
 

@@ -45,6 +45,22 @@ call it on real UE2 closures.
 Evidence: `stages/03-geometry/output/2026-09-17-character-closure-phase-a.md`,
 `stages/05-materials/output/2026-09-17-character-closure-phase-b.md`.
 
+## Map / character / weapon converters (started 2026-11-30)
+
+Goal: `convert --to gltf` for maps, characters and weapons across UT99 and
+UT2004 first.
+
+- **UT2004 weapons**: already worked through the UE2 character path
+  (`Weapons.ukx --asset Flak_1st --skins WeaponSkins.utx`: 34 bones, 8 anims,
+  textures resolved).
+- **UT99 weapons and characters** (done): UE1 `LodMesh` / `Mesh` reader
+  (`assets::ue1::read_vertex_mesh_export`) with vertex animation exported as
+  glTF morph targets plus one `weights` animation per `AnimSeq`. CLI:
+  `convert <pkg.u> --asset <Mesh> --to gltf [--skins <utx>] -o <dir>`. All
+  542 meshes in UT99 `BotPack.u`, `UnrealShare.u` and `UnrealI.u` convert;
+  outputs pass the Khronos glTF validator with 0 errors.
+- **Maps**: next (UE1 BSP + actors, then UE2 BSP + static mesh actors).
+
 ## Stage 01 — Foundation: ✅ Complete
 
 Binary I/O, package parsing, and chunk decompression for all five engine

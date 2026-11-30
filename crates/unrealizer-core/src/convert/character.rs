@@ -1,11 +1,11 @@
 //! Character closure loading (Phase A/B).
 
 use crate::assets::common::object_name;
-use crate::assets::ue2;
+use crate::assets::{ue1, ue2};
 use crate::error::Result;
 use crate::ir::closure::{CharacterClosure, CharacterSource, ClosureManifestEntry};
 use crate::ir::material::translate_legacy_to_pbr;
-use crate::ir::IrTexture;
+use crate::ir::{IrCharacter, IrTexture};
 use crate::package::{ObjectRef, Package};
 
 /// Load a named UE2 skeletal character plus per-slot textures from extra packages.
@@ -42,6 +42,52 @@ pub fn load_ue2_closure(
         });
     }
 
+    resolve_slot_textures(&mut closure, pkg, data, skin_packages);
+    Ok(closure)
+}
+
+/// Load a named UE1 vertex-animated mesh (`LodMesh` / `Mesh`: UT99 weapons,
+/// pickups and player models) plus per-slot textures. Textures are looked
+/// up in the mesh package first, then in `extra_packages`.
+pub fn load_ue1_vertex_closure(
+    source: CharacterSource,
+    pkg: &Package,
+    data: &[u8],
+    mesh_name: Option<&str>,
+    extra_packages: &[(&Package, &[u8])],
+) -> Result<CharacterClosure> {
+    let export = ue1::find_vertex_mesh(pkg, mesh_name)?;
+    let class = crate::assets::common::export_class_name(pkg, export);
+    let mesh = ue1::read_vertex_mesh_export(pkg, export, data)?;
+    let mut character = IrCharacter::new(mesh.name.clone());
+    character.skeleton = mesh.skeleton.clone();
+    character.mesh = mesh;
+    character.sync_mesh_skeleton();
+    let mut closure = CharacterClosure::new(source, character);
+    closure.manifest.entries.push(ClosureManifestEntry {
+        source_name: closure.character.name.clone(),
+        source_class: class,
+        required: true,
+        target_name: Some(closure.character.name.clone()),
+        status: "resolved".into(),
+    });
+    closure.report.preserve(format!(
+        "vertex animation: {} frames as morph targets, {} sequences",
+        closure.character.mesh.morph_targets.len() + 1,
+        closure.character.mesh.morph_sequences.len()
+    ));
+    resolve_slot_textures(&mut closure, pkg, data, extra_packages);
+    Ok(closure)
+}
+
+/// Resolve each mesh material slot's texture (mesh package first, then the
+/// extra packages) and build its PBR material.
+fn resolve_slot_textures(
+    closure: &mut CharacterClosure,
+    pkg: &Package,
+    data: &[u8],
+    skin_packages: &[(&Package, &[u8])],
+) {
     let slot_count = closure.character.mesh.materials.len();
     closure.textures = Vec::with_capacity(slot_count);
     closure.materials = Vec::with_capacity(slot_count);
@@ -78,7 +124,6 @@ pub fn load_ue2_closure(
         closure.textures.push(resolved);
     }
 
-    Ok(closure)
 }
 
 fn resolve_texture(

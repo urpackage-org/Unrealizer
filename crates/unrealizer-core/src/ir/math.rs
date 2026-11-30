@@ -40,6 +40,33 @@ pub fn quat_to_matrix(q: [f32; 4]) -> [f32; 16] {
     ]
 }
 
+/// Unreal rotation units: 65536 per full turn.
+const ROTATOR_TO_RADIANS: f32 = std::f32::consts::PI * 2.0 / 65536.0;
+
+/// The three Unreal-space axes of an `FRotator(pitch, yaw, roll)` as rows
+/// (UE `FRotationMatrix`): a local vector `v` maps to
+/// `v.x * rows[0] + v.y * rows[1] + v.z * rows[2]`. Yaw turns X toward +Y,
+/// pitch turns X toward +Z.
+pub fn rotator_axes(pitch: i32, yaw: i32, roll: i32) -> [[f32; 3]; 3] {
+    let (sp, cp) = (pitch as f32 * ROTATOR_TO_RADIANS).sin_cos();
+    let (sy, cy) = (yaw as f32 * ROTATOR_TO_RADIANS).sin_cos();
+    let (sr, cr) = (roll as f32 * ROTATOR_TO_RADIANS).sin_cos();
+    [
+        [cp * cy, cp * sy, sp],
+        [sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, -sr * cp],
+        [-(cr * sp * cy + sr * sy), cy * sr - cr * sp * sy, cr * cp],
+    ]
+}
+
+/// Rotate an Unreal-space vector by `rotator_axes` rows.
+pub fn rotate_by_axes(axes: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    let mut out = [0.0; 3];
+    for (k, o) in out.iter_mut().enumerate() {
+        *o = v[0] * axes[0][k] + v[1] * axes[1][k] + v[2] * axes[2][k];
+    }
+    out
+}
+
 /// Compose a TRS transform `T * R * S` (column-major).
 pub fn compose(translation: [f32; 3], rotation: [f32; 4], scale: [f32; 3]) -> [f32; 16] {
     let r = quat_to_matrix(rotation);
@@ -173,5 +200,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rotator_axes_follow_unreal_conventions() {
+        let close = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5);
+        // Yaw 90 degrees turns +X toward +Y.
+        let yaw = rotator_axes(0, 16384, 0);
+        assert!(close(rotate_by_axes(&yaw, [1.0, 0.0, 0.0]), [0.0, 1.0, 0.0]));
+        // Pitch 90 degrees turns +X toward +Z.
+        let pitch = rotator_axes(16384, 0, 0);
+        assert!(close(rotate_by_axes(&pitch, [1.0, 0.0, 0.0]), [0.0, 0.0, 1.0]));
+        // The identity rotator leaves vectors alone.
+        let none = rotator_axes(0, 0, 0);
+        assert!(close(rotate_by_axes(&none, [1.0, 2.0, 3.0]), [1.0, 2.0, 3.0]));
     }
 }

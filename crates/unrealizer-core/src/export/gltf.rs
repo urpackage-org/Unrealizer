@@ -152,6 +152,10 @@ fn build_character_document(character: &IrCharacter, bin_uri: &str) -> (Document
         doc.add_animation(seq, &character.skeleton);
         animation_count += 1;
     }
+    for seq in &character.mesh.morph_sequences {
+        doc.add_morph_animation(seq, character.mesh.morph_targets.len());
+        animation_count += 1;
+    }
 
     (
         doc,
@@ -498,6 +502,16 @@ impl Document {
         )
     }
 
+    /// Animation sampler output: same layout as a vertex attribute, but its
+    /// buffer view must not carry the ARRAY_BUFFER target.
+    fn add_f32_anim_output(&mut self, data: &[f32], components: usize, kind: &'static str) -> u32 {
+        let mut bytes = Vec::with_capacity(data.len() * 4);
+        for v in data {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.add_accessor(&bytes, FLOAT, data.len() / components, kind, None)
+    }
+
     fn add_u16_vec_accessor(&mut self, data: &[u16], components: usize, kind: &'static str) -> u32 {
         let mut bytes = Vec::with_capacity(data.len() * 2);
         for v in data {
@@ -531,7 +545,14 @@ impl Document {
         for v in data {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
-        self.add_accessor(&bytes, FLOAT, data.len(), "SCALAR", None)
+        let accessor = self.add_accessor(&bytes, FLOAT, data.len(), "SCALAR", None);
+        // glTF requires min/max on animation sampler inputs (every scalar
+        // float accessor here is one, or a weights output).
+        if let Some(acc) = self.accessors.get_mut(accessor as usize) {
+            acc.min = Some(vec![data.iter().copied().fold(f32::INFINITY, f32::min)]);
+            acc.max = Some(vec![data.iter().copied().fold(f32::NEG_INFINITY, f32::max)]);
+        }
+        accessor
     }
 
     fn add_f32_matrix_accessor(&mut self, data: &[f32], count: usize, kind: &'static str) -> u32 {
@@ -563,14 +584,25 @@ impl Document {
             let n = [v.normal[0], v.normal[2], v.normal[1]];
             normals.extend_from_slice(&n);
             uvs.extend_from_slice(&v.uv);
-            // Pad influences to 4 slots (glTF JOINTS_0/WEIGHTS_0 are VEC4).
+            // glTF JOINTS_0/WEIGHTS_0 are VEC4: merge duplicate bones, keep
+            // the 4 heaviest influences and renormalize them to sum to 1.
+            let mut merged: Vec<(u32, f32)> = Vec::with_capacity(v.influences.len());
+            for inf in &v.influences {
+                match merged.iter_mut().find(|(b, _)| *b == inf.bone) {
+                    Some(entry) => entry.1 += inf.weight,
+                    None => merged.push((inf.bone, inf.weight)),
+                }
+            }
+            merged.sort_by(|a, b| b.1.total_cmp(&a.1));
+            merged.truncate(4);
+            let total: f32 = merged.iter().map(|(_, w)| *w).sum();
             for k in 0..4 {
-                match v.influences.get(k) {
-                    Some(inf) => {
-                        joints.push(inf.bone as u16);
-                        weights.push(inf.weight);
+                match merged.get(k) {
+                    Some(&(bone, weight)) if total > 0.0 => {
+                        joints.push(bone as u16);
+                        weights.push(weight / total);
                     }
-                    None => {
+                    _ => {
                         joints.push(0);
                         weights.push(0.0);
                     }
@@ -605,6 +637,18 @@ impl Document {
                 deltas.extend_from_slice(&t);
             }
             let delta_accessor = self.add_f32_vec_accessor(&deltas, 3, "VEC3");
+            // glTF requires bounds on every POSITION accessor, targets included.
+            let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+            for d in deltas.chunks_exact(3) {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(d[k]);
+                    hi[k] = hi[k].max(d[k]);
+                }
+            }
+            if let Some(acc) = self.accessors.get_mut(delta_accessor as usize) {
+                acc.min = Some(lo.to_vec());
+                acc.max = Some(hi.to_vec());
+            }
             let mut target = HashMap::new();
             target.insert("POSITION".to_string(), delta_accessor);
             targets.push(target);
@@ -673,7 +717,7 @@ impl Document {
                 for q in &track.rotations {
                     rotations.extend_from_slice(&transform_rotation(*q, track.bone == 0));
                 }
-                let output = self.add_f32_vec_accessor(&rotations, 4, "VEC4");
+                let output = self.add_f32_anim_output(&rotations, 4, "VEC4");
                 let sampler = samplers.len() as u32;
                 samplers.push(GltfAnimationSampler {
                     input: times_accessor,
@@ -694,7 +738,7 @@ impl Document {
                 for p in &track.translations {
                     translations.extend_from_slice(&transform_position(*p));
                 }
-                let output = self.add_f32_vec_accessor(&translations, 3, "VEC3");
+                let output = self.add_f32_anim_output(&translations, 3, "VEC3");
                 let sampler = samplers.len() as u32;
                 samplers.push(GltfAnimationSampler {
                     input: times_accessor,
@@ -715,6 +759,42 @@ impl Document {
             name: seq.name.clone(),
             samplers,
             channels,
+        });
+    }
+
+    /// Vertex animation: one `weights` channel on the mesh node (node 0).
+    /// Mesh frame `f > 0` is morph target `f - 1` at weight 1 (frame 0 is the
+    /// base pose, all weights 0); LINEAR interpolation between one-hot keys
+    /// blends neighbouring frames the way the engine does.
+    fn add_morph_animation(&mut self, seq: &crate::ir::IrMorphSequence, target_count: usize) {
+        if target_count == 0 || seq.num_frames == 0 {
+            return;
+        }
+        let rate = if seq.rate > 0.0 { seq.rate } else { 30.0 };
+        let times: Vec<f32> = (0..seq.num_frames).map(|k| k as f32 / rate).collect();
+        let mut weights = vec![0.0f32; seq.num_frames as usize * target_count];
+        for k in 0..seq.num_frames as usize {
+            let frame = seq.start_frame as usize + k;
+            if frame > 0 && frame <= target_count {
+                weights[k * target_count + frame - 1] = 1.0;
+            }
+        }
+        let input = self.add_f32_scalar_accessor(&times);
+        let output = self.add_f32_scalar_accessor(&weights);
+        self.animations.push(GltfAnimation {
+            name: seq.name.clone(),
+            samplers: vec![GltfAnimationSampler {
+                input,
+                output,
+                interpolation: "LINEAR",
+            }],
+            channels: vec![GltfAnimationChannel {
+                sampler: 0,
+                target: GltfAnimationTarget {
+                    node: 0,
+                    path: "weights",
+                },
+            }],
         });
     }
 
@@ -892,5 +972,38 @@ mod tests {
         let character = two_slot_character();
         let doc = export_character(&character, "char.bin").expect("export character");
         assert!(!doc.json.contains("\"materials\""));
+    }
+
+    #[test]
+    fn skin_weights_merge_duplicates_keep_four_and_normalize() {
+        use crate::ir::{IrInfluence, IrVertex};
+        let mut mesh = IrSkeletalMesh::new("W");
+        let mut v = IrVertex::new([0.0; 3], [0.0; 2]);
+        for (bone, weight) in [(1, 0.2), (2, 0.1), (1, 0.2), (3, 0.1), (4, 0.05), (5, 0.02)] {
+            v.influences.push(IrInfluence { bone, weight });
+        }
+        mesh.add_vertex(v);
+        mesh.indices = vec![0, 0, 0];
+        mesh.sections.push(IrMeshSection {
+            material_index: 0,
+            first_index: 0,
+            index_count: 3,
+        });
+        let doc = export_mesh(&mesh, "w.bin").unwrap();
+        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        let prim = &json["meshes"][0]["primitives"][0]["attributes"];
+        let read = |acc: u64, size: usize| {
+            let a = &json["accessors"][acc as usize];
+            let view = &json["bufferViews"][a["bufferView"].as_u64().unwrap() as usize];
+            let off = view["byteOffset"].as_u64().unwrap() as usize;
+            doc.bin[off..off + size].to_vec()
+        };
+        let j = read(prim["JOINTS_0"].as_u64().unwrap(), 8);
+        let joints: Vec<u16> = j.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        assert_eq!(joints, vec![1, 2, 3, 4]);
+        let w = read(prim["WEIGHTS_0"].as_u64().unwrap(), 16);
+        let weights: Vec<f32> = w.chunks(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert!((weights.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+        assert!((weights[0] - 0.4 / 0.65).abs() < 1e-6);
     }
 }

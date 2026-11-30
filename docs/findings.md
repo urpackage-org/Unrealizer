@@ -112,7 +112,30 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
 - Known gap: UT2004 `WarfareFonts.utx` fails on an FString property holding a
   lone-surrogate UTF-16 code unit.
 
+## UE1 (UT99 / Unreal) vertex meshes
+
+- **`LodMesh` and `Mesh` exports convert to glTF morph targets.** Every frame
+  is a full set of packed `FMeshVert` words (X:11, Y:11, Z:10 signed, raw
+  integers, no /8 scaling unlike the `.3d` files). The in-game pose is
+  `RotOrigin * ((v - MeshOrigin) * MeshScale)`. Wedge indices skip the
+  `SpecialVerts` block at the start of each frame. Verified 2026-11-30: all
+  542 `LodMesh`/`Mesh` exports in UT99 `BotPack.u` (198), `UnrealShare.u`
+  (232) and `UnrealI.u` (112) convert; all 50 in `UPak.u` parse in tests.
+- **UE1 vertex-mesh triangles must be re-wound for glTF.** With the exporter's
+  Y/Z swap, raw winding gives negative signed volume on 50 of 50 `UPak.u`
+  meshes; swapping corners 0 and 1 fixes it.
+- **UT99 player models carry no mesh textures.** `Soldier` and friends get
+  their skins from the class defaults (`MultiSkins`) and `*Skins.utx`
+  packages, so their slots stay unresolved unless named explicitly.
+
 ## glTF hand-off
+
+- **The Khronos glTF validator must report 0 errors** before calling an
+  export UE-ready. Fixed 2026-11-30: morph-target POSITION accessors need
+  exact min/max, animation sampler inputs need min/max, animation outputs
+  must not use an ARRAY_BUFFER buffer view, and UE2 skin influences must be
+  merged per bone, cut to the 4 heaviest and renormalized (MercFemaleA had
+  282 errors from that).
 
 - Blender 5.2 merges split glTF vertices on import (MercFemaleA 2490 -> 2421)
   but keeps all 39 bones and 89 actions; `Idle_Rest` deforms the mesh. That is

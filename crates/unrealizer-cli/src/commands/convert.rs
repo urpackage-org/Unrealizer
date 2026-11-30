@@ -301,7 +301,8 @@ pub fn run(
 }
 
 /// `--to gltf`: write one folder (`<asset>.gltf`, `<asset>.bin`,
-/// `textures/<TexName>.png`, `closure.json`) from a UE2 character closure.
+/// `textures/<TexName>.png`, `closure.json`) from a UE2 skeletal character
+/// or a UE1 vertex-animated mesh (`LodMesh` / `Mesh`).
 fn run_gltf_closure(
     source: &Path,
     asset: Option<&str>,
@@ -310,7 +311,7 @@ fn run_gltf_closure(
     skins: &[std::path::PathBuf],
     json: bool,
 ) -> anyhow::Result<()> {
-    use unrealizer_core::convert::character::load_ue2_closure;
+    use unrealizer_core::convert::character::{load_ue1_vertex_closure, load_ue2_closure};
     use unrealizer_core::export::encode_texture_png;
     use unrealizer_core::export::gltf::{closure_texture_files, export_closure};
     use unrealizer_core::ir::closure::CharacterSource;
@@ -320,11 +321,12 @@ fn run_gltf_closure(
         std::fs::read(source).with_context(|| format!("failed to read {}", source.display()))?;
     let pkg =
         Package::parse(&data).with_context(|| format!("failed to parse {}", source.display()))?;
-    if pkg.header.generation != EngineGeneration::Ue2 {
+    let generation = pkg.header.generation;
+    if !matches!(generation, EngineGeneration::Ue1 | EngineGeneration::Ue2) {
         bail!(
-            "gltf conversion is only implemented for UE2 characters; {} is {}",
+            "gltf conversion is implemented for UE1 vertex meshes and UE2 characters; {} is {}",
             source.display(),
-            pkg.header.generation
+            generation
         );
     }
 
@@ -350,18 +352,32 @@ fn run_gltf_closure(
         .and_then(|s| s.to_str())
         .unwrap_or("Package")
         .to_string();
-    let closure = load_ue2_closure(
-        CharacterSource::Ue2Package {
-            path: source.display().to_string(),
-            package_name,
-            object_name: asset.map(String::from),
-        },
-        &pkg,
-        &data,
-        asset,
-        &skin_refs,
-    )
-    .context("failed to load character closure")?;
+    let closure = if generation == EngineGeneration::Ue1 {
+        load_ue1_vertex_closure(
+            CharacterSource::Ue1Package {
+                path: source.display().to_string(),
+                package_name,
+                object_name: asset.map(String::from),
+            },
+            &pkg,
+            &data,
+            asset,
+            &skin_refs,
+        )
+    } else {
+        load_ue2_closure(
+            CharacterSource::Ue2Package {
+                path: source.display().to_string(),
+                package_name,
+                object_name: asset.map(String::from),
+            },
+            &pkg,
+            &data,
+            asset,
+            &skin_refs,
+        )
+    }
+    .context("failed to load mesh closure")?;
 
     std::fs::create_dir_all(output_dir)
         .with_context(|| format!("failed to create {}", output_dir.display()))?;

@@ -58,6 +58,20 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
 - **A cooked `.uasset` is not editor source.** UnrealEd will not open our
   cooked texture as an editable asset; import the companion PNG instead.
 
+- **UE 5.4+ property tags are a different format** (ue5 >= 1012,
+  PROPERTY_TAG_COMPLETE_TYPE_NAME). The type is a tree of FName + child
+  count nodes (`ArrayProperty(StructProperty(BoneNode(/Script/Engine)))`),
+  followed by i32 Size and a u8 flag byte; ArrayIndex and PropertyGuid
+  appear only when their flag bit is set. Our classic UE4 tag reader misreads
+  every UE 5.4+ asset. Exports also start with a 1-byte class
+  serialization-control field from ue5 >= 1011. Verified on the UE 5.7
+  Skeleton sample (2026-11-29).
+- **UE5 Skeleton payloads round-trip byte for byte** with
+  `assets::ue5::skeleton` (UE 5.7 sample, 54 bones). Bind poses are f64
+  FTransforms (rotation, translation, scale) from ue5 >= 1004; editor
+  packages add an FString ExportName per bone. Exact layout in the layout
+  doc's USkeleton section.
+
 ## UE3 packages
 
 - UE3 tables need `HeadersSize`, an i32 `PackageGroup`, i32 FNames, and an

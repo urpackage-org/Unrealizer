@@ -7,7 +7,7 @@ Current status of the ICM development stages. Every push and PR runs
 ## Resume here (2026-11-29)
 
 Restored from the NAS pack again on 2026-11-29. Phase C is merged (PR #31).
-Phase D is on `feat/phase-d-ue5-skeletal`:
+Phase D (D1–D2 merged in PR #33; D3a on `feat/d3-ue5-skeleton-writer`):
 
 - **D1** (done): two real UE 5.7 editor samples in `test-assets/ue5/`
   (`female_common_Skeleton.uasset`, `female_common.uasset`) and the verified
@@ -15,10 +15,14 @@ Phase D is on `feat/phase-d-ue5-skeletal`:
 - **D2** (done): exact UE4/UE5 summary, import and export table reader (no
   stride guessing) and a cooked writer that emits the verified -7 / ue4 522
   layout. `tests/ue5_real_packages.rs` checks both real samples.
-- **D3** (next): UE5 `Skeleton` writer, round-tripped through our reader and
-  compared field by field with `female_common_Skeleton.uasset`. Then
-  SkeletalMesh, then AnimSequence (needs a fresh UE 5.x editor save; the NAS
-  projects have none).
+- **D3a** (done 2026-11-29): UE5 `Skeleton` export payload reader and
+  writer (`assets::ue5::skeleton`). The real UE 5.7 sample decodes and
+  re-encodes byte for byte; MercFemaleA's 39 bones survive IR -> UE5
+  Skeleton -> IR. Includes the UE 5.4+ complete-type-name property tags.
+- **D3b** (next): wrap that payload in a full -9 / ue5 1018 `.uasset`
+  (summary, names, imports, one Skeleton export) and check it in a UE 5.x
+  editor. Then SkeletalMesh, then AnimSequence (needs a fresh UE 5.x editor
+  save; the NAS projects have none).
 
 Still open for C: the UE 5.8 Interchange import (UE 5.8 is offloaded to the
 NAS). Spec:

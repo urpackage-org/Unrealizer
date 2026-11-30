@@ -39,3 +39,12 @@ git-ignored).
 | UE5 package summary SavedHash TotalHeaderSize LegacyFileVersion -9 layout | #1 layout doc, #2 findings.md (before the write: no Unrealizer layout hit in top 3) |
 | UC2 textures have no Format property | #2 PROGRESS.md (UC2 STATUS.md is #1) |
 | how do I parse an unversioned cooked uasset | UEViewer source ranks #1-3; findings.md not in top 3 |
+
+## D3a follow-up write (2026-11-29)
+
+Independent review of the D3a docs: 3 submit, 1 submit-with-note (layout
+doc; note applied in place). `.canon_sync/2026-11-29-d3a`: 4 files / 48
+chunks, result.json sha256
+`f93c37818a4ea0e98538812fc31114e69114aeb61bc4072ee80216633b312b4a`. Probe
+"how are UE5 skeleton bones serialized in a uasset": #1 layout doc USkeleton
+section, #2 PROGRESS.md.

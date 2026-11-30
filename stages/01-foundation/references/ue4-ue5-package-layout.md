@@ -134,6 +134,46 @@ i64 ScriptSerializationStartOffset, EndOffset          if ue5 >= 1010 (versioned
 ```
 Real UE 5.7 entry = 112 bytes; UE4.27 = 104.
 
+## USkeleton export payload (verified 2026-11-29)
+
+Decoded and re-encoded byte for byte from the Skeleton export of
+`female_common_Skeleton.uasset` (payload SerialSize 10336 bytes; the whole
+file is 13410; code `assets/ue5/skeleton.rs`). Only tag flags 0x01, 0x02 and
+0x10 are handled; 0x04, 0x08 and 0x20 come from UE source, are not in the
+sample, and are rejected as unsupported. The cooked layout (no ExportName) is
+checked only by our own round-trip, not against a real cooked UE5 file.
+
+```
+u8   class serialization-control flags          if ue5 >= 1011 (0 here)
+     tagged properties, complete-type-name form if ue5 >= 1012:
+       FName Name ("None" ends the list)
+       FPropertyTypeName: depth-first nodes of FName + i32 param count,
+         e.g. ArrayProperty(StructProperty(BoneNode(/Script/Engine)))
+       i32 Size, u8 Flags (0x01 ArrayIndex i32, 0x02 PropertyGuid, 0x04
+         extensions, 0x08 binary/native, 0x10 BoolTrue, 0x20 skipped)
+       value (Size bytes)
+     BoneTree: i32 count, then per bone a tagged struct holding
+       TranslationRetargetingMode ByteProperty(EBoneTranslationRetargetingMode
+       (/Script/Engine)), value = FName "EBoneTranslationRetargetingMode::
+       Animation" (8 bytes), then None. 65 bytes per bone.
+     PreviewSkeletalMesh SoftObjectProperty, Size 4 = index into the
+       package's SoftObjectPaths list
+bool32 bHasGuid (0)
+FReferenceSkeleton:
+  i32 count; per bone FName Name, i32 ParentIndex, FString ExportName (editor)
+  i32 count; per bone FTransform = FQuat xyzw, FVector translation, FVector
+    scale, as f64 when ue5 >= 1004 (LARGE_WORLD_COORDINATES), else f32
+  i32 count; per bone FName -> i32 index (RawNameToIndexMap, bone order)
+i32  AnimRetargetSources map count (0)
+FGuid Guid
+[10] trailer, all zero (strip flags, ExistingMarkerNames, smart-name data;
+     split not pinned down)
+```
+
+Sample values: 54 bones, root `Lilith_Body` (parent -1, scale 2.0), then
+`nf_b_top` (parent 0), `nf_b_hips` (parent 1). Every bone uses
+`EBoneTranslationRetargetingMode::Animation`.
+
 ## Open
 
 - No AnimSequence exists in either NAS UE5 project (export census: 114 Skeleton,

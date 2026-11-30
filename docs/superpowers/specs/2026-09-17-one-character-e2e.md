@@ -1,7 +1,7 @@
 # One-character E2E (then replicate)
 
 **Date:** 2026-09-17  
-**Status:** Phase A–B complete; C Blender-proven (UE 5.8 Interchange pending); D1–D2 done (real UE 5.7 samples, exact UE4/5 package layout) — D3 Skeleton writer next, then E  
+**Status:** Phase A–B complete; C Blender-proven (UE 5.8 Interchange pending); D1–D2 done (real UE 5.7 samples, exact UE4/5 package layout); D3a Skeleton payload byte-exact — D3b Skeleton .uasset next, then E  
 **Tracer:** UT2004 `HumanFemaleA.ukx` mesh `MercFemaleA`
 
 ## Goal

@@ -6,7 +6,8 @@ use std::process::Command;
 
 use unrealizer_core::binary::BinaryWriter;
 use unrealizer_core::package::compact_index::write_compact_index;
-use unrealizer_core::package::primitives::{write_fstring_compact, write_fstring_fixed};
+use unrealizer_core::package::fixtures::minimal_ue4_5_package;
+use unrealizer_core::package::primitives::write_fstring_compact;
 
 fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_unrealizer"))
@@ -610,78 +611,6 @@ fn minimal_compact_package(
     w.into_bytes()
 }
 
-/// Fixed-width UE4/UE5 package. UE5 differs by `LegacyFileVersion <= -8`,
-/// which inserts a `FileVersionUE5` field between `FileVersionUE4` and
-/// `FileVersionLicenseeUE4` (with `FileVersionUE4 == 0`).
-fn minimal_ue4_5_package(
-    legacy_file_version: i32,
-    file_version_ue4: i32,
-    file_version_ue5: i32,
-    class_name: &str,
-    object_name: &str,
-) -> Vec<u8> {
-    let names = ["/Script/CoreUObject", "Class", class_name, object_name];
-
-    let mut w = BinaryWriter::new();
-    w.write_u32(0x9E2A_83C1); // tag
-    w.write_i32(legacy_file_version);
-    if legacy_file_version != -4 {
-        w.write_i32(864); // legacy UE3 version holdover
-    }
-    w.write_i32(file_version_ue4);
-    if legacy_file_version <= -8 {
-        w.write_i32(file_version_ue5); // FileVersionUE5
-    }
-    w.write_i32(0); // FileVersionLicenseeUE4
-    w.write_i32(0); // custom version count
-    w.write_i32(0); // total header size
-    write_fstring_fixed(&mut w, "None");
-    w.write_u32(0); // package flags
-    w.write_i32(names.len() as i32); // name count
-    let name_offset_pos = w.position();
-    w.write_i32(0);
-    w.write_i32(1); // export count
-    let export_offset_pos = w.position();
-    w.write_i32(0);
-    w.write_i32(1); // import count
-    let import_offset_pos = w.position();
-    w.write_i32(0);
-    w.write_i32(0); // depends offset
-
-    let import_offset = w.position();
-    w.write_i32(0); // class package -> names[0]
-    w.write_i32(0);
-    w.write_i32(1); // class name -> names[1]
-    w.write_i32(0);
-    w.write_i32(0); // outer
-    w.write_i32(2); // object name -> names[2]
-    w.write_i32(0);
-
-    let export_offset = w.position();
-    w.write_i32(-1); // class -> import 0
-    w.write_i32(0); // super
-    w.write_i32(0); // archetype
-    w.write_i32(0); // outer
-    w.write_i32(3); // object name -> names[3]
-    w.write_i32(0);
-    w.write_u32(0); // object flags
-    w.write_i64(0); // serial size
-    w.write_i64(0); // serial offset
-
-    let name_offset = w.position();
-    for name in names {
-        write_fstring_fixed(&mut w, name);
-        w.write_u16(0); // non-case-preserving hash
-        w.write_u16(0); // case-preserving hash
-    }
-
-    w.patch_bytes(name_offset_pos, &(name_offset as i32).to_le_bytes());
-    w.patch_bytes(export_offset_pos, &(export_offset as i32).to_le_bytes());
-    w.patch_bytes(import_offset_pos, &(import_offset as i32).to_le_bytes());
-
-    w.into_bytes()
-}
-
 fn assert_info_and_list(
     path: &std::path::Path,
     generation: &str,
@@ -759,10 +688,43 @@ fn info_and_list_ue5() {
     let path = temp_file("ue5.uasset");
     std::fs::write(
         &path,
-        minimal_ue4_5_package(-8, 0, 1012, "SkeletalMesh", "MyMesh5"),
+        minimal_ue4_5_package(-8, 522, 1012, "SkeletalMesh", "MyMesh5"),
     )
     .unwrap();
     assert_info_and_list(&path, "UE5", 4, "SkeletalMesh", "MyMesh5");
+}
+
+fn ue5_sample(file: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-assets/ue5")
+        .join(file)
+}
+
+#[test]
+fn info_and_list_real_ue5_samples() {
+    for (file, class_name) in [
+        ("female_common_Skeleton.uasset", "Skeleton"),
+        ("female_common.uasset", "SkeletalMesh"),
+    ] {
+        let path = ue5_sample(file);
+        let info = Command::new(bin()).arg("info").arg(&path).output().unwrap();
+        assert!(
+            info.status.success(),
+            "{file} info stderr: {}",
+            String::from_utf8_lossy(&info.stderr)
+        );
+        let list = Command::new(bin()).arg("list").arg(&path).output().unwrap();
+        assert!(
+            list.status.success(),
+            "{file} list stderr: {}",
+            String::from_utf8_lossy(&list.stderr)
+        );
+        let list_stdout = String::from_utf8_lossy(&list.stdout);
+        assert!(
+            list_stdout.contains(class_name),
+            "{file} list should show {class_name}: {list_stdout}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -4,17 +4,12 @@
 //! Field layout is derived from the public, widely-reproduced Unreal package
 //! format documentation and from UEViewer (UE1-3) / CUE4Parse (UE4-5) — see
 //! `_config/prior-art.md`. The UE1-3 layout has been stable for two decades
-//! and is implemented with high confidence. The UE4/5 layout is far more
-//! version-sensitive (dozens of optional sections gated by engine-version
-//! thresholds that changed release to release); the fields up through
-//! `name_offset` are solid, but the exact presence gates for the
-//! LocalizationId / GatherableTextData / SoftPackageReferences /
-//! SearchableNames sections between `name_offset` and `export_count` are
-//! best-effort reconstructions and should be validated against real
-//! `.uasset` samples (none are checked into `test-assets/ue4` or
-//! `test-assets/ue5` yet — see `shared/test-packages.md`). No parse path
-//! here panics: a wrong gate produces either a clean `ParseError` downstream
-//! or a table read that fails safely, never undefined behavior.
+//! and is implemented with high confidence. The UE4/5 summary is read field
+//! by field with the exact version gates listed in
+//! `stages/01-foundation/references/ue4-ue5-package-layout.md`, verified
+//! against the real UE 5.7 editor samples in `test-assets/ue5/` (the summary
+//! ends exactly at `NameOffset`). No parse path here panics: counts are
+//! bounded and a corrupt summary produces a clean `ParseError`.
 
 use crate::binary::{BinaryReader, Endianness};
 use crate::error::{ParseError, Result};
@@ -36,6 +31,40 @@ const VERSION_ADDED_DEPENDS_OFFSET: i32 = 415;
 /// UEViewer `UnPackage3.cpp`: `HeadersSize` at version 249, `PackageGroup` at 269.
 const VERSION_ADDED_HEADERS_SIZE: i32 = 249;
 const VERSION_ADDED_PACKAGE_GROUP: i32 = 269;
+
+/// `PKG_FilterEditorOnly`: set on cooked packages. When clear, the package is
+/// an editor save and carries the editor-only summary/import fields.
+pub(crate) const PKG_FILTER_EDITOR_ONLY: u32 = 0x8000_0000;
+/// `PKG_UnversionedProperties`: exports omit the script-serialization offsets.
+pub(crate) const PKG_UNVERSIONED_PROPERTIES: u32 = 0x2000;
+
+// UE4/UE5 object-version gates (`ue4-ue5-package-layout.md`, "Version gates").
+pub(crate) const VER_UE4_NAME_HASHES_SERIALIZED: i32 = 504;
+pub(crate) const VER_UE4_ENGINE_VERSION_OBJECT: i32 = 336;
+pub(crate) const VER_UE4_LOAD_FOR_EDITOR_GAME: i32 = 365;
+pub(crate) const VER_UE4_ADD_STRING_ASSET_REFERENCES_MAP: i32 = 384;
+pub(crate) const VER_UE4_PACKAGE_SUMMARY_HAS_COMPATIBLE_ENGINE_VERSION: i32 = 444;
+pub(crate) const VER_UE4_SERIALIZE_TEXT_IN_PACKAGES: i32 = 459;
+pub(crate) const VER_UE4_COOKED_ASSETS_IN_EDITOR_SUPPORT: i32 = 485;
+pub(crate) const VER_UE4_PRELOAD_DEPENDENCIES_IN_COOKED_EXPORTS: i32 = 507;
+pub(crate) const VER_UE4_TEMPLATE_INDEX_IN_COOKED_EXPORTS: i32 = 508;
+pub(crate) const VER_UE4_ADDED_SEARCHABLE_NAMES: i32 = 510;
+pub(crate) const VER_UE4_64BIT_EXPORTMAP_SERIALSIZES: i32 = 511;
+pub(crate) const VER_UE4_ADDED_PACKAGE_SUMMARY_LOCALIZATION_ID: i32 = 516;
+pub(crate) const VER_UE4_ADDED_PACKAGE_OWNER: i32 = 518;
+pub(crate) const VER_UE4_NON_OUTER_PACKAGE_IMPORT: i32 = 520;
+pub(crate) const VER_UE5_NAMES_REFERENCED_FROM_EXPORT_DATA: i32 = 1001;
+pub(crate) const VER_UE5_PAYLOAD_TOC: i32 = 1002;
+pub(crate) const VER_UE5_OPTIONAL_RESOURCES: i32 = 1003;
+pub(crate) const VER_UE5_REMOVE_OBJECT_EXPORT_PACKAGE_GUID: i32 = 1005;
+pub(crate) const VER_UE5_TRACK_OBJECT_EXPORT_IS_INHERITED: i32 = 1006;
+pub(crate) const VER_UE5_ADD_SOFTOBJECTPATH_LIST: i32 = 1008;
+pub(crate) const VER_UE5_DATA_RESOURCES: i32 = 1009;
+pub(crate) const VER_UE5_SCRIPT_SERIALIZATION_OFFSET: i32 = 1010;
+pub(crate) const VER_UE5_METADATA_SERIALIZATION_OFFSET: i32 = 1014;
+pub(crate) const VER_UE5_VERSE_CELLS: i32 = 1015;
+pub(crate) const VER_UE5_PACKAGE_SAVED_HASH: i32 = 1016;
+pub(crate) const VER_UE5_IMPORT_TYPE_HIERARCHIES: i32 = 1018;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineGeneration {
@@ -90,6 +119,12 @@ pub struct PackageHeader {
     pub licensee_version: i32,
     /// 0 for UE1-3. Negative for UE4/5 (`LegacyFileVersion`).
     pub legacy_file_version: i32,
+    /// UE4/5 `FileVersionUE4`; 0 for UE1-3.
+    pub file_version_ue4: i32,
+    /// UE5 `FileVersionUE5`; 0 for UE1-4.
+    pub file_version_ue5: i32,
+    /// UE4/5 `TotalHeaderSize` (summary + tables); 0 for UE1-3.
+    pub total_header_size: i32,
     pub custom_versions: Vec<CustomVersion>,
     pub folder_name: String,
     pub package_flags: u32,
@@ -182,6 +217,9 @@ impl PackageHeader {
             version,
             licensee_version,
             legacy_file_version: 0,
+            file_version_ue4: 0,
+            file_version_ue5: 0,
+            total_header_size: 0,
             custom_versions: Vec::new(),
             folder_name: String::new(),
             package_flags,
@@ -267,6 +305,9 @@ impl PackageHeader {
             version,
             licensee_version,
             legacy_file_version: 0,
+            file_version_ue4: 0,
+            file_version_ue5: 0,
+            total_header_size: 0,
             custom_versions: Vec::new(),
             folder_name,
             package_flags,
@@ -369,6 +410,23 @@ impl PackageHeader {
             0
         };
         let file_version_licensee_ue4 = r.read_i32()?;
+        // Unversioned packages (cooked with `-unversioned`) store 0 here and
+        // need the engine version from outside the file. Every gate below
+        // would read false and silently take the pre-4.0 layout.
+        if file_version_ue4 == 0 && file_version_ue5 == 0 {
+            return Err(ParseError::InvalidData {
+                offset: r.position(),
+                message: "unversioned UE4/UE5 package: engine version must be supplied".into(),
+            });
+        }
+
+        // UE5.4+ moved TotalHeaderSize ahead of the custom versions, behind
+        // a 20-byte FIoHash SavedHash that replaces the package Guid.
+        let mut total_header_size = 0;
+        if file_version_ue5 >= VER_UE5_PACKAGE_SAVED_HASH {
+            r.skip(20)?;
+            total_header_size = r.read_i32()?;
+        }
 
         // Custom versions have three historical on-disk formats, selected
         // by legacy_file_version (CUE4Parse:
@@ -432,7 +490,9 @@ impl PackageHeader {
             file_version_ue4
         };
 
-        let _total_header_size = r.read_i32()?;
+        if file_version_ue5 < VER_UE5_PACKAGE_SAVED_HASH {
+            total_header_size = r.read_i32()?;
+        }
         let folder_name = read_fstring_fixed(r)?;
         let package_flags = r.read_u32()?;
         let name_count = r.read_i32()?;
@@ -444,6 +504,9 @@ impl PackageHeader {
             version,
             licensee_version: file_version_licensee_ue4,
             legacy_file_version,
+            file_version_ue4,
+            file_version_ue5,
+            total_header_size,
             custom_versions,
             folder_name,
             package_flags,
@@ -467,32 +530,136 @@ impl PackageHeader {
         Ok(header)
     }
 
-    /// Best-effort parse of the section between `NameOffset` and the end of
-    /// the header. Unlike the UE1-3 tail, `export_offset`/`import_offset`
-    /// live inside this section, so failures here are surfaced instead of
-    /// swallowed — but see the module doc comment on confidence level.
+    /// The summary after `NameOffset`, through `DataResourceOffset`, in the
+    /// exact order and with the exact gates of `ue4-ue5-package-layout.md`.
+    /// Unlike the UE1-3 tail, `export_offset`/`import_offset` live inside
+    /// this section, so failures here are surfaced instead of swallowed.
     fn parse_ue4_5_tail(r: &mut BinaryReader, header: &mut PackageHeader) -> Result<()> {
-        // Optional LocalizationId string and GatherableTextData
-        // count/offset, present in modern (post-4.14-ish) assets. Detected
-        // heuristically rather than via an exact version gate: both sections
-        // are absent in the majority of pre-4.14 test content this parser
-        // is likely to see first, so we default to "absent" and note this
-        // as the primary follow-up risk area (see module doc comment).
+        let ue4 = header.file_version_ue4;
+        let ue5 = header.file_version_ue5;
+        let editor = header.package_flags & PKG_FILTER_EDITOR_ONLY == 0;
+
+        if ue5 >= VER_UE5_ADD_SOFTOBJECTPATH_LIST {
+            r.skip(8)?; // SoftObjectPathsCount, SoftObjectPathsOffset
+        }
+        if editor && ue4 >= VER_UE4_ADDED_PACKAGE_SUMMARY_LOCALIZATION_ID {
+            let _localization_id = read_fstring_fixed(r)?;
+        }
+        if ue4 >= VER_UE4_SERIALIZE_TEXT_IN_PACKAGES {
+            r.skip(8)?; // GatherableTextDataCount, GatherableTextDataOffset
+        }
 
         header.export_count = r.read_i32()?;
         header.export_offset = r.read_i32()?;
         header.import_count = r.read_i32()?;
         header.import_offset = r.read_i32()?;
+        if ue5 >= VER_UE5_VERSE_CELLS {
+            r.skip(16)?; // CellExport count/offset, CellImport count/offset
+        }
+        if ue5 >= VER_UE5_METADATA_SERIALIZATION_OFFSET {
+            r.skip(4)?; // MetaDataOffset
+        }
         header.depends_offset = Some(r.read_i32()?);
+        if ue4 >= VER_UE4_ADD_STRING_ASSET_REFERENCES_MAP {
+            r.skip(8)?; // SoftPackageReferencesCount, SoftPackageReferencesOffset
+        }
+        if ue4 >= VER_UE4_ADDED_SEARCHABLE_NAMES {
+            r.skip(4)?; // SearchableNamesOffset
+        }
+        r.skip(4)?; // ThumbnailTableOffset
+        if ue5 >= VER_UE5_IMPORT_TYPE_HIERARCHIES {
+            r.skip(8)?; // ImportTypeHierarchiesCount, ImportTypeHierarchiesOffset
+        }
+        if ue5 < VER_UE5_PACKAGE_SAVED_HASH {
+            header.guid = Some(FGuid::read(r)?);
+        }
+        if editor && ue4 >= VER_UE4_ADDED_PACKAGE_OWNER {
+            let _persistent_guid = FGuid::read(r)?;
+        }
+
+        let generation_count = read_bounded_count(r, 1024, "generation")?;
+        for _ in 0..generation_count {
+            header.generations.push(PackageGeneration {
+                export_count: r.read_i32()?,
+                name_count: r.read_i32()?,
+                net_object_count: 0,
+            });
+        }
+
+        if ue4 >= VER_UE4_ENGINE_VERSION_OBJECT {
+            skip_engine_version(r)?; // SavedByEngineVersion
+        } else {
+            r.skip(4)?; // EngineChangelist
+        }
+        if ue4 >= VER_UE4_PACKAGE_SUMMARY_HAS_COMPATIBLE_ENGINE_VERSION {
+            skip_engine_version(r)?; // CompatibleWithEngineVersion
+        }
+
+        header.compression_flags = Some(r.read_u32()?);
+        let chunk_count = read_bounded_count(r, 4096, "compressed chunk")?;
+        for _ in 0..chunk_count {
+            header.compressed_chunks.push(CompressedChunk {
+                uncompressed_offset: r.read_i32()?,
+                uncompressed_size: r.read_i32()?,
+                compressed_offset: r.read_i32()?,
+                compressed_size: r.read_i32()?,
+            });
+        }
+
+        r.skip(4)?; // PackageSource
+        let additional_packages = read_bounded_count(r, 4096, "additional packages to cook")?;
+        for _ in 0..additional_packages {
+            let _package = read_fstring_fixed(r)?;
+        }
+        if header.legacy_file_version > -7 {
+            r.skip(4)?; // NumTextureAllocations (CUE4Parse; dropped at -7)
+        }
+        r.skip(4)?; // AssetRegistryDataOffset
+        r.skip(8)?; // BulkDataStartOffset
+        r.skip(4)?; // WorldTileInfoDataOffset
+        let chunk_ids = read_bounded_count(r, 4096, "chunk id")?;
+        r.skip(chunk_ids * 4)?;
+        if ue4 >= VER_UE4_PRELOAD_DEPENDENCIES_IN_COOKED_EXPORTS {
+            r.skip(8)?; // PreloadDependencyCount, PreloadDependencyOffset
+        }
+        if ue5 >= VER_UE5_NAMES_REFERENCED_FROM_EXPORT_DATA {
+            r.skip(4)?; // NamesReferencedFromExportDataCount
+        }
+        if ue5 >= VER_UE5_PAYLOAD_TOC {
+            r.skip(8)?; // PayloadTocOffset
+        }
+        if ue5 >= VER_UE5_DATA_RESOURCES {
+            r.skip(4)?; // DataResourceOffset
+        }
 
         Ok(())
     }
+}
+
+/// Reads an i32 array count and rejects anything outside `0..=max`.
+fn read_bounded_count(r: &mut BinaryReader, max: i32, what: &str) -> Result<usize> {
+    let count = r.read_i32()?;
+    if !(0..=max).contains(&count) {
+        return Err(ParseError::InvalidData {
+            offset: r.position(),
+            message: format!("implausible {what} count {count}"),
+        });
+    }
+    Ok(count as usize)
+}
+
+/// `FEngineVersion`: u16 major, minor, patch, u32 changelist, FString branch.
+fn skip_engine_version(r: &mut BinaryReader) -> Result<()> {
+    r.skip(10)?;
+    let _branch = read_fstring_fixed(r)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::binary::BinaryWriter;
+    use crate::package::fixtures::{write_ue4_5_summary, Ue45Summary};
 
     /// Writes a minimal UE1/UE2 header (version >= 68): tag, version word,
     /// package flags, three count/offset pairs, then a GUID + empty generation
@@ -616,32 +783,41 @@ mod tests {
         assert_eq!(header.generation, EngineGeneration::Ue3);
     }
 
-    #[test]
-    fn parses_ue4_header_via_negative_legacy_version() {
+    /// Writes a full UE4/UE5 summary with the fixture writer and parses it,
+    /// asserting the parser consumed exactly the summary bytes.
+    fn parse_ue4_5_summary(s: &Ue45Summary) -> PackageHeader {
         let mut w = BinaryWriter::new();
-        w.write_u32(PACKAGE_FILE_TAG);
-        w.write_i32(-7); // LegacyFileVersion
-        w.write_i32(864); // legacy UE3 version holdover
-        w.write_i32(522); // FileVersionUE4
-        w.write_i32(0); // FileVersionLicenseeUE4
-        w.write_i32(0); // custom version count
-        w.write_i32(0); // total header size
-        write_fstring_fixed_test(&mut w, "None");
-        w.write_u32(0); // package flags
-        w.write_i32(7); // name count
-        w.write_i32(200); // name offset
-        w.write_i32(4); // export count
-        w.write_i32(300); // export offset
-        w.write_i32(2); // import count
-        w.write_i32(400); // import offset
-        w.write_i32(0); // depends offset
+        write_ue4_5_summary(&mut w, s);
         let bytes = w.into_bytes();
         let mut r = BinaryReader::new(&bytes);
         let header = PackageHeader::parse(&mut r).unwrap();
+        assert_eq!(r.position(), bytes.len() as u64, "summary fully consumed");
+        header
+    }
+
+    #[test]
+    fn parses_ue4_header_via_negative_legacy_version() {
+        let header = parse_ue4_5_summary(&Ue45Summary {
+            legacy_file_version: -7,
+            file_version_ue4: 522,
+            name_count: 7,
+            name_offset: 200,
+            export_count: 4,
+            export_offset: 300,
+            import_count: 2,
+            import_offset: 400,
+            depends_offset: 500,
+            ..Default::default()
+        });
         assert_eq!(header.generation, EngineGeneration::Ue4);
+        assert_eq!(header.file_version_ue4, 522);
+        assert_eq!(header.file_version_ue5, 0);
         assert_eq!(header.name_count, 7);
         assert_eq!(header.export_offset, 300);
         assert_eq!(header.import_offset, 400);
+        assert_eq!(header.depends_offset, Some(500));
+        assert!(header.guid.is_some());
+        assert_eq!(header.generations.len(), 1);
     }
 
     #[test]
@@ -650,41 +826,57 @@ mod tests {
         // FileVersionUE4 and FileVersionLicenseeUE4 (verified against
         // CUE4Parse's FPackageFileSummary.cs) — this regression-tests the
         // fix for that field being missing entirely.
-        let mut w = BinaryWriter::new();
-        w.write_u32(PACKAGE_FILE_TAG);
-        w.write_i32(-8); // LegacyFileVersion
-        w.write_i32(864); // legacy UE3 version holdover
-        w.write_i32(0); // FileVersionUE4 (0 for an unversioned/pure-UE5 asset)
-        w.write_i32(1012); // FileVersionUE5
-        w.write_i32(0); // FileVersionLicenseeUE4
-        w.write_i32(1); // custom version count
-        FGuid {
-            a: 1,
-            b: 2,
-            c: 3,
-            d: 4,
-        }
-        .write(&mut w); // "Optimized" format: guid + i32
-        w.write_i32(42);
-        w.write_i32(0); // total header size
-        write_fstring_fixed_test(&mut w, "None");
-        w.write_u32(0); // package flags
-        w.write_i32(5); // name count
-        w.write_i32(100); // name offset
-        w.write_i32(2); // export count
-        w.write_i32(200); // export offset
-        w.write_i32(1); // import count
-        w.write_i32(250); // import offset
-        w.write_i32(0); // depends offset
-        let bytes = w.into_bytes();
-        let mut r = BinaryReader::new(&bytes);
-        let header = PackageHeader::parse(&mut r).unwrap();
+        let header = parse_ue4_5_summary(&Ue45Summary {
+            legacy_file_version: -8,
+            file_version_ue4: 522,
+            file_version_ue5: 1012,
+            custom_version_count: 1,
+            name_count: 5,
+            name_offset: 100,
+            export_count: 2,
+            export_offset: 200,
+            import_count: 1,
+            import_offset: 250,
+            ..Default::default()
+        });
         assert_eq!(header.generation, EngineGeneration::Ue5);
         assert_eq!(header.version, 1012);
         assert_eq!(header.custom_versions.len(), 1);
-        assert_eq!(header.custom_versions[0].version, 42);
         assert_eq!(header.export_offset, 200);
         assert_eq!(header.import_offset, 250);
+    }
+
+    #[test]
+    fn parses_ue5_saved_hash_summary_with_total_header_size_first() {
+        // ue5 >= 1016: SavedHash + TotalHeaderSize come before the custom
+        // versions and the package Guid is gone (UE 5.7 sample layout).
+        let header = parse_ue4_5_summary(&Ue45Summary {
+            legacy_file_version: -9,
+            file_version_ue4: 522,
+            file_version_ue5: 1018,
+            custom_version_count: 4,
+            total_header_size: 3022,
+            name_count: 75,
+            name_offset: 478,
+            export_count: 1,
+            export_offset: 2519,
+            import_count: 2,
+            import_offset: 2439,
+            depends_offset: 2631,
+            ..Default::default()
+        });
+        assert_eq!(header.generation, EngineGeneration::Ue5);
+        assert_eq!(header.legacy_file_version, -9);
+        assert_eq!(header.version, 1018);
+        assert_eq!(header.total_header_size, 3022);
+        assert_eq!(header.custom_versions.len(), 4);
+        assert_eq!(header.custom_versions[3].version, 3);
+        assert_eq!(header.name_offset, 478);
+        assert_eq!(header.export_offset, 2519);
+        assert_eq!(header.import_offset, 2439);
+        assert_eq!(header.depends_offset, Some(2631));
+        assert_eq!(header.guid, None);
+        assert_eq!(header.generations[0].name_count, 75);
     }
 
     fn write_fstring_fixed_test(w: &mut BinaryWriter, s: &str) {

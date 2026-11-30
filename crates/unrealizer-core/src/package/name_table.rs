@@ -3,7 +3,7 @@
 
 use crate::binary::BinaryReader;
 use crate::error::Result;
-use crate::package::header::{EngineGeneration, PackageHeader};
+use crate::package::header::{EngineGeneration, PackageHeader, VER_UE4_NAME_HASHES_SERIALIZED};
 use crate::package::primitives::{read_fstring_compact, read_fstring_fixed};
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -104,8 +104,12 @@ pub fn read_name_table(
             }
             EngineGeneration::Ue4 | EngineGeneration::Ue5 => {
                 let name = read_fstring_fixed(r)?;
-                let non_case_preserving_hash = r.read_u16()?;
-                let case_preserving_hash = r.read_u16()?;
+                let (non_case_preserving_hash, case_preserving_hash) =
+                    if header.file_version_ue4 >= VER_UE4_NAME_HASHES_SERIALIZED {
+                        (r.read_u16()?, r.read_u16()?)
+                    } else {
+                        (0, 0)
+                    };
                 NameTableEntry {
                     name,
                     flags: 0,
@@ -134,6 +138,9 @@ mod tests {
             version: 68,
             licensee_version: 0,
             legacy_file_version: 0,
+            file_version_ue4: 0,
+            file_version_ue5: 0,
+            total_header_size: 0,
             custom_versions: Vec::new(),
             folder_name: "None".into(),
             package_flags: 0,

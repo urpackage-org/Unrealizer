@@ -4,8 +4,13 @@
 use crate::binary::BinaryReader;
 use crate::error::Result;
 use crate::package::compact_index::read_compact_index;
-use crate::package::header::{EngineGeneration, PackageHeader};
-use crate::package::import_table::next_table_boundary_from;
+use crate::package::header::{
+    EngineGeneration, PackageHeader, PKG_UNVERSIONED_PROPERTIES, VER_UE4_64BIT_EXPORTMAP_SERIALSIZES,
+    VER_UE4_COOKED_ASSETS_IN_EDITOR_SUPPORT, VER_UE4_LOAD_FOR_EDITOR_GAME,
+    VER_UE4_PRELOAD_DEPENDENCIES_IN_COOKED_EXPORTS, VER_UE4_TEMPLATE_INDEX_IN_COOKED_EXPORTS,
+    VER_UE5_OPTIONAL_RESOURCES, VER_UE5_REMOVE_OBJECT_EXPORT_PACKAGE_GUID,
+    VER_UE5_SCRIPT_SERIALIZATION_OFFSET, VER_UE5_TRACK_OBJECT_EXPORT_IS_INHERITED,
+};
 use crate::package::name_table::NameTableEntry;
 use crate::package::object_ref::ObjectRef;
 
@@ -31,16 +36,6 @@ const VERSION_64BIT_OBJECT_FLAGS: i32 = 322;
 /// engine's lifetime; conservatively treated as present for the whole UE3
 /// range covered by `_config/format-versions.md` (241+).
 const VERSION_HAS_ARCHETYPE: i32 = 241;
-
-/// Confidently-parsed prefix of a UE4/5 `FObjectExport`: four
-/// `FPackageIndex` (class, super, template, outer — 4 bytes each), one
-/// `FName` object name (8 bytes), `ObjectFlags` (4 bytes), and 64-bit
-/// `SerialSize`/`SerialOffset` (8 bytes each) = 4*4 + 8 + 4 + 8 + 8 = 44
-/// bytes. Trailing fields (client/server/editor/asset bools, dependency
-/// index arrays — their exact width varies by engine version) are skipped
-/// via the computed stride rather than parsed field-by-field; see the
-/// `header.rs` module doc comment.
-const UE4_EXPORT_ENTRY_MIN_BYTES: u64 = 44;
 
 /// UEViewer: `TMap<FName,int> ComponentMap` dropped at package version 543.
 const VERSION_COMPONENT_MAP_REMOVED: i32 = 543;
@@ -177,30 +172,56 @@ pub fn read_export_table(
             }
         }
         EngineGeneration::Ue4 | EngineGeneration::Ue5 => {
-            let table_end = next_table_boundary_from(
-                header.export_offset,
-                &[header.name_offset, header.import_offset],
-                r.len() as u64,
-            );
-            let span = table_end.saturating_sub(header.export_offset as u64);
-            let stride = if count > 0 {
-                (span / count as u64).max(UE4_EXPORT_ENTRY_MIN_BYTES)
-            } else {
-                UE4_EXPORT_ENTRY_MIN_BYTES
-            };
-
-            for i in 0..count {
-                r.seek(header.export_offset as u64 + i as u64 * stride);
+            // `FObjectExport` per `ue4-ue5-package-layout.md`: entries are
+            // read back to back with their version-gated fields.
+            let ue4 = header.file_version_ue4;
+            let ue5 = header.file_version_ue5;
+            for _ in 0..count {
                 let class = ObjectRef::from_raw(r.read_i32()?);
                 let super_field = ObjectRef::from_raw(r.read_i32()?);
-                let archetype = ObjectRef::from_raw(r.read_i32()?);
+                let archetype = if ue4 >= VER_UE4_TEMPLATE_INDEX_IN_COOKED_EXPORTS {
+                    ObjectRef::from_raw(r.read_i32()?)
+                } else {
+                    ObjectRef::Null
+                };
                 let outer = ObjectRef::from_raw(r.read_i32()?);
                 let name_offset = r.position();
                 let name_idx = r.read_i32()?;
                 let _name_number = r.read_i32()?;
                 let flags = r.read_u32()? as u64;
-                let serial_size = r.read_i64()?;
-                let serial_offset = r.read_i64()?;
+                let (serial_size, serial_offset) = if ue4 >= VER_UE4_64BIT_EXPORTMAP_SERIALSIZES
+                {
+                    (r.read_i64()?, r.read_i64()?)
+                } else {
+                    (r.read_i32()? as i64, r.read_i32()? as i64)
+                };
+                r.skip(12)?; // bForcedExport, bNotForClient, bNotForServer
+                if ue5 < VER_UE5_REMOVE_OBJECT_EXPORT_PACKAGE_GUID {
+                    r.skip(16)?; // PackageGuid
+                }
+                if ue5 >= VER_UE5_TRACK_OBJECT_EXPORT_IS_INHERITED {
+                    r.skip(4)?; // bIsInheritedInstance
+                }
+                r.skip(4)?; // PackageFlags
+                if ue4 >= VER_UE4_LOAD_FOR_EDITOR_GAME {
+                    r.skip(4)?; // bNotAlwaysLoadedForEditorGame
+                }
+                if ue4 >= VER_UE4_COOKED_ASSETS_IN_EDITOR_SUPPORT {
+                    r.skip(4)?; // bIsAsset
+                }
+                if ue5 >= VER_UE5_OPTIONAL_RESOURCES {
+                    r.skip(4)?; // bGeneratePublicHash
+                }
+                if ue4 >= VER_UE4_PRELOAD_DEPENDENCIES_IN_COOKED_EXPORTS {
+                    r.skip(20)?; // FirstExportDependency + 4 dependency counts
+                }
+                // Only versioned-property packages carry these (CUE4Parse:
+                // skipped when PKG_UnversionedProperties 0x2000 is set).
+                if ue5 >= VER_UE5_SCRIPT_SERIALIZATION_OFFSET
+                    && header.package_flags & PKG_UNVERSIONED_PROPERTIES == 0
+                {
+                    r.skip(16)?; // ScriptSerializationStart/EndOffset
+                }
 
                 let object_name = names
                     .get(name_idx.max(0) as usize)
@@ -251,6 +272,9 @@ mod tests {
             version: 68,
             licensee_version: 0,
             legacy_file_version: 0,
+            file_version_ue4: 0,
+            file_version_ue5: 0,
+            total_header_size: 0,
             custom_versions: Vec::new(),
             folder_name: "None".into(),
             package_flags: 0,

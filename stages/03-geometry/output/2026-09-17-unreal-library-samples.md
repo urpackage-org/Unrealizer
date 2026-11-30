@@ -25,3 +25,5 @@ cargo run -p unrealizer-cli -- export-texture test-assets/ue3/EnvyEditorResource
 ## Still only in ~/Projects/Unreal (not copied)
 
 UT3 `CH_All.upk` (351 KB character materials), full `.usx`/`.upk` trees, Engine `.uasset` (need `.uexp`/IoStore).
+
+> **Canon review note (2026-11-29):** The BlueDefense decode failure ('table index 32 out of range') was fixed by the UE3 generic table work; BlueDefense now exports as 32x32 DXT5, 6 mips (2026-09-17 v1 close). ~/Projects/Unreal was removed 2026-10-14.

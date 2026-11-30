@@ -4,14 +4,27 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
-## Resume here (2026-10-20)
+## Resume here (2026-11-29)
 
-Un-tabled 2026-10-20 and restored from the NAS pack. Character E2E **Phase C**
-(`convert --to gltf` one folder) is on `feat/phase-c-gltf-folder`, proven by a
-headless Blender import (interim, owner decision). Still open for C: the
-UE 5.8 Interchange import (UE 5.8 is offloaded to the NAS). Then Phase D
-(UE5 Skeleton / SkeletalMesh / AnimSequence writers). Spec:
+Restored from the NAS pack again on 2026-11-29. Phase C is merged (PR #31).
+Phase D is on `feat/phase-d-ue5-skeletal`:
+
+- **D1** (done): two real UE 5.7 editor samples in `test-assets/ue5/`
+  (`female_common_Skeleton.uasset`, `female_common.uasset`) and the verified
+  layout doc `stages/01-foundation/references/ue4-ue5-package-layout.md`.
+- **D2** (done): exact UE4/UE5 summary, import and export table reader (no
+  stride guessing) and a cooked writer that emits the verified -7 / ue4 522
+  layout. `tests/ue5_real_packages.rs` checks both real samples.
+- **D3** (next): UE5 `Skeleton` writer, round-tripped through our reader and
+  compared field by field with `female_common_Skeleton.uasset`. Then
+  SkeletalMesh, then AnimSequence (needs a fresh UE 5.x editor save; the NAS
+  projects have none).
+
+Still open for C: the UE 5.8 Interchange import (UE 5.8 is offloaded to the
+NAS). Spec:
 [docs/superpowers/specs/2026-09-17-one-character-e2e.md](docs/superpowers/specs/2026-09-17-one-character-e2e.md).
+Hard-won facts: [docs/findings.md](docs/findings.md) (synced to the Unreal
+canon with `scripts/sync_project_canon.py`).
 
 Tracer: `test-assets/HumanFemaleA.ukx` named mesh `MercFemaleA` (39 bones,
 89 anims, 2490 verts, 2 Opaque PBR slots). First export is `MercFemaleB`
@@ -250,3 +263,5 @@ spec's UE 5.8 Interchange import.
 - The written packages parse back through the existing `Package::parse` path (header + name table + export table round-trip; export entries carry placeholder indices so the parser doesn't choke — real name/index wiring comes with per-export uobject serialization).
 - Test suite: writer produces the package tag, produces bytes large enough for header+name+export tables, material/texture write paths return a package with a body and a fidelity note, and the material/texture round-trip writes are structurally consistent.
 - Known v1 limitation at this checkpoint: export table indices were placeholders (0); per-export UObject payloads were not yet written. **2026-09-17:** texture exports now write a cooked `UTexture2D` (`PF_B8G8R8A8`, inline mips) and payloads are appended after the import table. Material payloads remain placeholders. See Stage 02.
+
+> **Canon review note (2026-11-29):** Stage 01 'UE4/UE5 still have no third-party .uasset' is stale: test-assets/ue5/ holds two real UE 5.7 editor saves (D1). The cooked writer now writes payloads after the depends map (summary, names, imports, exports, depends, payloads), not right after the import table, and per docs/findings.md it is not yet UE-loadable, so the Stage 02 'load in UE4 editor' tick means re-parse plus PNG import only.

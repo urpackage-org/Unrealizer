@@ -55,3 +55,5 @@ Unrealizer bridges 25 years of Unreal Engine format evolution. Where existing to
 - **FName**: Indexed string reference into a package's name table
 - **Property Tag**: Self-describing serialized property (name + type + size + value)
 - **Character closure**: Mesh + skeleton + weights + anims + material slots + skin textures that must move together. Loader: `convert::character::load_ue2_closure`.
+
+> **Canon review note (2026-11-29):** ~/Projects/Unreal was removed on 2026-10-14 (PROGRESS.md); test-assets/ is the curated set and UT2004 skins come from the live Steam install. unrealizer-gui does not exist yet.

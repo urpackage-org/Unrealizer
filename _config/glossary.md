@@ -31,3 +31,5 @@ UE-specific terminology used throughout the project.
 | Chaos | UE5 physics engine (Epic's replacement for PhysX) |
 | Character closure | Mesh + skeleton + skin weights + animation sequences + material slots + skin textures required to render one character. Optional audio. Not UnrealScript/Blueprint pawn logic. |
 | EPolyFlags | UE1/UE2 surface bits on a mesh material slot (`PF_Masked` 0x02, `PF_Translucent` 0x04, `PF_Modulated` 0x40, `PF_TwoSided` 0x100, `PF_AlphaBlend` 0x20000). Mapped to PBR blend mode in Phase B. |
+
+> **Canon review note (2026-11-29):** FName is a compact index only in UE1-2; UE3 (and UE4/5) store FName as i32 index + i32 number. The uint16 version/licensee at 0x04/0x06 applies to UE1-3 only; UE4/5 have an i32 LegacyFileVersion there, and UE2 FStrings can also be UTF-16 (negative length), as UT2004 WarfareFonts.utx shows.

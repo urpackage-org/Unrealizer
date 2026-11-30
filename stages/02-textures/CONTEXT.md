@@ -44,3 +44,5 @@ Complete texture pipeline: deserialization, format conversion, mipmap generation
 - Round-trip: UE4 texture -> IR -> UE4, mip data is binary identical — **pass** for decoded RGBA8 mips (IR never stores DXT bytes)
 
 Evidence: `stages/02-textures/output/2026-09-17-stage2-v1-hub.md`.
+
+> **Canon review note (2026-11-29):** Per docs/findings.md (review 2026-11-29) the cooked writer is layout-valid but not yet UE-loadable (ObjectFlags 0x40 RF_Transient, wrong class imports, SuperIndex set on non-struct exports, empty custom versions); this 'pass' means the package re-parses in Unrealizer and the PNG companion imports, not that UE loads the .uasset.

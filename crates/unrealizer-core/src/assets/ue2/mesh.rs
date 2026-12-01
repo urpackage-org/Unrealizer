@@ -71,9 +71,14 @@ pub(super) fn parse_skeletal_mesh(
     let verts = r.read_array_count()?; // TArray<FMeshVert> (empty for skeletal meshes)
     skip_fixed(&mut r, verts, 4)?;
     let textures = read_object_ref_array(&mut r)?;
-    let _mesh_scale = r.read_fvector()?;
-    let _mesh_origin = r.read_fvector()?;
-    let _rot_origin = r.read_frotator()?;
+    let mesh_scale = r.read_fvector()?;
+    let mesh_origin = r.read_fvector()?;
+    let rot_origin = r.read_frotator()?;
+    let placement = crate::ir::mesh::LegacyMeshPlacement {
+        origin: [mesh_origin.x, mesh_origin.y, mesh_origin.z],
+        rotation: [rot_origin.pitch, rot_origin.yaw, rot_origin.roll],
+        scale: [mesh_scale.x, mesh_scale.y, mesh_scale.z],
+    };
     let _face_level = read_u16_array(&mut r)?;
     let lod_faces = r.read_array_count()?; // TArray<FMeshFace> (empty for skeletal meshes)
     skip_fixed(&mut r, lod_faces, 8)?;
@@ -115,7 +120,7 @@ pub(super) fn parse_skeletal_mesh(
     let attach_coords = r.read_array_count()?;
     skip_fixed(&mut r, attach_coords, 48)?; // FCoords = 4 * FVector
 
-    let mesh = if version <= 1 {
+    let mut mesh = if version <= 1 {
         // Legacy (Version <= 1) layout: geometry is rebuilt from Points2 +
         // ULodMesh Wedges/Faces + legacy weight indices. Rare (early UE2 beta);
         // deferred like the collision tail.
@@ -147,6 +152,7 @@ pub(super) fn parse_skeletal_mesh(
     }
     skip_to_export_end(&mut r)?;
 
+    mesh.legacy_placement = Some(placement);
     Ok((mesh, animation_ref))
 }
 

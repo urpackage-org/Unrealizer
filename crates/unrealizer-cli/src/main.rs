@@ -8,7 +8,9 @@ mod commands;
 #[command(
     name = "unrealizer",
     version,
-    about = "Universal Unreal Engine asset conversion tool"
+    about = "Universal Unreal Engine asset conversion tool",
+    long_about = "Converts characters, weapons, maps, textures and sounds from Unreal, UT99, Unreal II, UT2004, \
+Unreal Championship 1-2, UT3, UT4 and UE5.\n\nNew here? Start with:  unrealizer scan <any game file or folder>"
 )]
 struct Cli {
     /// Emit structured JSON to stdout instead of human-oriented text.
@@ -16,11 +18,34 @@ struct Cli {
     json: bool,
 
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Start here: say which game a file or folder is from, what it holds, and how to convert it
+    #[command(visible_alias = "what")]
+    Scan {
+        /// Any game file (.u, .utx, .ukx, .upk, .umod, ...) or folder (a whole install works)
+        path: PathBuf,
+    },
+    /// What converts for each Unreal game, plus known per-game quirks
+    Support {
+        /// Game id (unreal, ut99, ut99ps2, ut2003, unreal2, ut2004, uc1, uc2, ut3, udk, ut4, ue5); omit for the table
+        game: Option<String>,
+        /// Print the page as Markdown (this is docs/games.md)
+        #[arg(long)]
+        markdown: bool,
+    },
+    /// Unpack a .umod / .ut4mod / console .umd container into a folder
+    Unpack {
+        container: PathBuf,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Only list the files inside
+        #[arg(long)]
+        list: bool,
+    },
     /// Dump package header metadata
     Info { package: PathBuf },
     /// List package exports
@@ -40,12 +65,12 @@ enum Command {
         /// What to convert (auto-detected from the package when omitted)
         #[arg(long)]
         asset: Option<String>,
-        /// Target format/engine
-        #[arg(long)]
+        /// Target format/engine (gltf, ue45; default gltf)
+        #[arg(long, default_value = "gltf")]
         to: String,
-        /// Output path (file or directory depending on target)
+        /// Output path (default: a folder named after the asset, in the current folder)
         #[arg(short, long)]
-        output: PathBuf,
+        output: Option<PathBuf>,
         /// Emit a machine-readable conversion report alongside the output
         #[arg(long)]
         report: Option<PathBuf>,
@@ -145,7 +170,29 @@ fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
     let cli = Cli::parse();
-    match cli.command {
+    let Some(command) = cli.command else {
+        print_start();
+        return Ok(());
+    };
+    match command {
+        Command::Scan { path } => commands::scan::run(&path, cli.json),
+        Command::Support { game, markdown } => {
+            commands::support::run(game.as_deref(), markdown, cli.json)
+        }
+        Command::Unpack {
+            container,
+            output,
+            list,
+        } => {
+            let output = output.unwrap_or_else(|| {
+                let stem = container
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("unpacked");
+                PathBuf::from(format!("{stem}_files"))
+            });
+            commands::unpack::run(&container, &output, list)
+        }
         Command::Info { package } => commands::info::run(&package, cli.json),
         Command::List { package } => commands::list::run(&package, cli.json),
         Command::Browse { package, object } => {
@@ -159,16 +206,28 @@ fn main() -> anyhow::Result<()> {
             report,
             skins,
             search,
-        } => commands::convert::run(
-            &source,
-            asset.as_deref(),
-            &to,
-            &output,
-            report.as_deref(),
-            &skins,
-            &search,
-            cli.json,
-        ),
+        } => {
+            let output = output.unwrap_or_else(|| {
+                let name = asset.clone().unwrap_or_else(|| {
+                    source
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("out")
+                        .to_string()
+                });
+                PathBuf::from(format!("{name}_{to}"))
+            });
+            commands::convert::run(
+                &source,
+                asset.as_deref(),
+                &to,
+                &output,
+                report.as_deref(),
+                &skins,
+                &search,
+                cli.json,
+            )
+        }
         Command::Export { package, output } => commands::export::run(&package, &output),
         Command::ExportMesh { package, output } => commands::export_mesh::run(&package, &output),
         Command::ExportMesh3d { data, output } => commands::export_mesh3d::run(&data, &output),
@@ -211,4 +270,23 @@ fn main() -> anyhow::Result<()> {
             mip,
         } => commands::export_texture::run(&package, object.as_deref(), &output, all, mip),
     }
+}
+
+fn print_start() {
+    println!(
+        "Unrealizer {}: convert Unreal game assets (Unreal, UT99, Unreal II, UT2004, UC1, UC2, UT3, UT4, UE5)
+
+Three steps:
+  1. unrealizer scan <file or folder>      which game it is, what is inside, the command to convert it
+  2. unrealizer convert <file> --asset <Name>   character, weapon or map -> a glTF folder (Blender, UE5)
+  3. unrealizer-viewer <that folder>      look at it (or open the .gltf in Blender)
+
+Also useful:
+  unrealizer support             what converts for each game
+  unrealizer support ut2004      details and known quirks for one game
+  unrealizer games               game installs found on this computer
+  unrealizer unpack <x.umod>     unpack a .umod / .ut4mod / .umd container
+  unrealizer --help              every command",
+        env!("CARGO_PKG_VERSION")
+    );
 }

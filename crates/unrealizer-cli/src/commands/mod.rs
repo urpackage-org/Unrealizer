@@ -11,6 +11,9 @@ pub mod games;
 pub mod info;
 pub mod list;
 pub mod mix;
+pub mod scan;
+pub mod support;
+pub mod unpack;
 
 /// Open a package for a command, explaining in plain words why it can't be
 /// read (community packages fail in many ways; see `diagnose`).

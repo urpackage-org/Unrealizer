@@ -375,7 +375,7 @@ fn explain_foreign(path: &Path, data: &[u8]) -> (String, Option<&'static str>) {
     let (summary, hint): (&str, Option<&'static str>) = if umod_trailer {
         (
             "This is a UMOD installer archive, not a package. The packages are inside it.",
-            Some("Extract it first (the game's UMOD installer does this), then convert the extracted folder."),
+            Some("Extract it first with `unrealizer unpack <file> -o <dir>`, then convert the extracted folder."),
         )
     } else if ext == "uz" && matches!(first_i32, Some(1234 | 5678)) {
         (

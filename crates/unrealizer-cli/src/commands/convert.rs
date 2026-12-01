@@ -84,6 +84,19 @@ pub fn run(
         if super::convert_map::is_map(source)? {
             return super::convert_map::run(source, _output, report_path, search, json);
         }
+        let found;
+        let skins = if skins.is_empty() {
+            found = auto_skins(source);
+            for s in &found {
+                eprintln!(
+                    "using skins from {} (pass --skins to choose others)",
+                    s.display()
+                );
+            }
+            &found[..]
+        } else {
+            skins
+        };
         return run_gltf_closure(source, asset, _output, report_path, skins, json);
     }
 
@@ -307,6 +320,39 @@ pub fn run(
 /// `--to gltf`: write one folder (`<asset>.gltf`, `<asset>.bin`,
 /// `textures/<TexName>.png`, `closure.json`) from a UE2 skeletal character
 /// or a UE1 vertex-animated mesh (`LodMesh` / `Mesh`).
+/// Skin packages a UE2 game keeps next to a mesh package: for
+/// `<install>/Animations/X.ukx`, `<install>/Textures/PlayerSkins.utx`
+/// (characters) or `WeaponSkins.utx` (Weapons.ukx). Empty when not found.
+fn auto_skins(source: &Path) -> Vec<std::path::PathBuf> {
+    let ext = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext != "ukx" {
+        return Vec::new();
+    }
+    let Some(root) = source.parent().and_then(Path::parent) else {
+        return Vec::new();
+    };
+    let stem = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let wanted = if stem.contains("weapon") {
+        "WeaponSkins.utx"
+    } else {
+        "PlayerSkins.utx"
+    };
+    ["Textures", "textures"]
+        .iter()
+        .map(|d| root.join(d).join(wanted))
+        .filter(|p| p.is_file())
+        .take(1)
+        .collect()
+}
+
 fn run_gltf_closure(
     source: &Path,
     asset: Option<&str>,
@@ -316,7 +362,7 @@ fn run_gltf_closure(
     json: bool,
 ) -> anyhow::Result<()> {
     use unrealizer_core::convert::character::{
-        load_ue1_vertex_closure, load_ue2_closure, load_ue3_closure,
+        load_ue1_vertex_closure, load_ue2_closure, load_ue3_closure, resolve_ue2_slots_from_search,
     };
     use unrealizer_core::export::encode_texture_png;
     use unrealizer_core::export::gltf::{closure_texture_files, export_closure};
@@ -337,6 +383,18 @@ fn run_gltf_closure(
             source.display(),
             generation
         );
+    }
+
+    // A named StaticMesh (UE2 weapon pickups and props) goes out as a plain
+    // textured mesh, materials resolved like a map's.
+    if let Some(name) = asset.filter(|n| {
+        generation == EngineGeneration::Ue2
+            && pkg.exports.iter().any(|e| {
+                e.object_name.eq_ignore_ascii_case(n)
+                    && unrealizer_core::assets::common::export_class_name(&pkg, e) == "StaticMesh"
+            })
+    }) {
+        return run_gltf_static_mesh(source, &pkg, &data, name, output_dir, json);
     }
 
     let skin_data: Vec<Vec<u8>> = skins
@@ -397,6 +455,11 @@ fn run_gltf_closure(
             asset,
             &skin_refs,
         )
+        .map(|mut closure| {
+            let dirs = unrealizer_core::convert::map::default_search_dirs(source, &[]);
+            resolve_ue2_slots_from_search(&mut closure, &pkg, &data, &dirs);
+            closure
+        })
     }
     .context("failed to load mesh closure")?;
 
@@ -485,6 +548,91 @@ fn run_gltf_closure(
     Ok(())
 }
 
+/// `--to gltf` for a UE2 `StaticMesh`: `<asset>.gltf`, `<asset>.bin`,
+/// `textures/*.png` and `closure.json` (texture manifest).
+fn run_gltf_static_mesh(
+    source: &Path,
+    pkg: &unrealizer_core::package::Package,
+    data: &[u8],
+    name: &str,
+    output_dir: &Path,
+    json: bool,
+) -> anyhow::Result<()> {
+    use unrealizer_core::convert::map::{default_search_dirs, load_static_mesh, PackageSearch};
+    use unrealizer_core::export::encode_texture_png;
+    use unrealizer_core::export::gltf::export_level;
+
+    let mut search = PackageSearch::new(default_search_dirs(source, &[]));
+    let closure = load_static_mesh(pkg, data, name, &mut search)
+        .with_context(|| format!("failed to load StaticMesh {name}"))?;
+    std::fs::create_dir_all(output_dir.join("textures"))
+        .with_context(|| format!("failed to create {}", output_dir.display()))?;
+    let gltf_path = output_dir.join(format!("{name}.gltf"));
+    let bin_name = format!("{name}.bin");
+    let doc = export_level(
+        name,
+        std::slice::from_ref(&closure.mesh),
+        &[],
+        &[],
+        &closure.materials,
+        &closure.textures,
+        &bin_name,
+        "textures",
+    )
+    .context("failed to build glTF document")?;
+    std::fs::write(&gltf_path, &doc.json)
+        .with_context(|| format!("failed to write {}", gltf_path.display()))?;
+    std::fs::write(output_dir.join(&bin_name), &doc.bin)?;
+    let mut written = std::collections::HashSet::new();
+    for texture in closure.textures.iter().flatten() {
+        if written.insert(texture.name.clone()) {
+            let png = encode_texture_png(texture).context("failed to encode texture PNG")?;
+            std::fs::write(
+                output_dir
+                    .join("textures")
+                    .join(format!("{}.png", texture.name)),
+                png,
+            )?;
+        }
+    }
+    let resolved = closure.texture_status.iter().filter(|(_, ok)| *ok).count();
+    let unresolved = closure.texture_status.len() - resolved;
+    let textures: Vec<serde_json::Value> = closure
+        .texture_status
+        .iter()
+        .map(|(n, ok)| serde_json::json!({ "texture": n, "resolved": ok }))
+        .collect();
+    serde_json::to_writer_pretty(
+        std::fs::File::create(output_dir.join("closure.json"))?,
+        &serde_json::json!({ "static_mesh": name, "textures": textures }),
+    )?;
+    if json {
+        let out = serde_json::json!({
+            "source": source.display().to_string(),
+            "target": "gltf",
+            "asset": name,
+            "status": "ok",
+            "output": gltf_path.display().to_string(),
+            "vertices": closure.mesh.vertices.len(),
+            "images_resolved": resolved,
+            "images_unresolved": unresolved,
+        });
+        serde_json::to_writer_pretty(std::io::stdout(), &out)?;
+        std::io::stdout().write_all(b"\n")?;
+    } else {
+        println!("\nunrealizer convert --to gltf");
+        println!("  output: {}", gltf_path.display());
+        println!(
+            "  {} vertices, {} triangles, static mesh, {} image(s) resolved, {} unresolved",
+            closure.mesh.vertices.len(),
+            closure.mesh.indices.len() / 3,
+            resolved,
+            unresolved,
+        );
+    }
+    Ok(())
+}
+
 fn printer(
     source: &Path,
     target: &str,
@@ -540,6 +688,18 @@ mod tests {
         assert!(names.contains(&"fbx"));
         assert!(names.contains(&"ue45"));
         assert!(names.contains(&"png"));
+    }
+
+    #[test]
+    fn auto_skins_finds_the_install_skin_package() {
+        let root = std::env::temp_dir().join(format!("autoskins-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Animations")).unwrap();
+        std::fs::create_dir_all(root.join("Textures")).unwrap();
+        std::fs::write(root.join("Textures/PlayerSkins.utx"), b"").unwrap();
+        let found = auto_skins(&root.join("Animations/HumanMaleA.ukx"));
+        assert_eq!(found, vec![root.join("Textures/PlayerSkins.utx")]);
+        assert!(auto_skins(&root.join("Animations/Weapons.ukx")).is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

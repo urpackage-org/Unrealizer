@@ -45,6 +45,16 @@ call it on real UE2 closures.
 Evidence: `stages/03-geometry/output/2026-09-17-character-closure-phase-a.md`,
 `stages/05-materials/output/2026-09-17-character-closure-phase-b.md`.
 
+## Blender add-on (2026-12-01)
+
+`blender/unrealizer_import/`: File > Import > Unreal Package runs the CLI and imports the
+glTF with Blender's importer. Routes: `convert --to gltf` (maps, UE1 LodMesh, UE2/UE3
+skeletal; one mesh or all), `export-mesh` (UE2 static), `export-mesh3d` (UE1 `.3d`).
+Verified on the `bpy` 5.3 wheel: `blender/tests/blender_smoke.py` imports 7 samples
+(armatures + actions for UE1/2/3, packed textures on UPak `Car1st`). Not yet tried in
+a desktop Blender UI (file-browser mesh picker) or on Windows. Limits are the CLI's: no
+UE4/5, UE2 skins need `--skins`.
+
 ## Map / character / weapon converters (started 2026-11-30)
 
 Goal: `convert --to gltf` for maps, characters and weapons across UT99 and

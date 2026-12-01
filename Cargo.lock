@@ -2964,6 +2964,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unrealizer-core",
+ "unrealizer-print",
 ]
 
 [[package]]
@@ -2986,6 +2987,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "unrealizer-print"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "glam",
+ "gltf",
+ "image 0.25.10",
+ "serde",
+ "serde_json",
+ "tracing",
+ "unrealizer-core",
+]
+
+[[package]]
 name = "unrealizer-viewer"
 version = "0.1.0"
 dependencies = [
@@ -2999,6 +3015,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unrealizer-core",
+ "unrealizer-print",
 ]
 
 [[package]]

@@ -111,6 +111,8 @@ enum Command {
         #[arg(long)]
         overwrite: bool,
     },
+    /// 3D print any character (posed), weapon, mesh, map or mixed character: STL / 3MF / OBJ
+    Print(commands::print::PrintArgs),
     /// List detected game installs (Steam + given folders) and character install support
     Games {
         /// Extra install or UE5 project folders to check
@@ -157,6 +159,7 @@ fn main() -> anyhow::Result<()> {
             install,
             overwrite,
         } => commands::mix::run(&recipe, &output, install.as_deref(), overwrite, cli.json),
+        Command::Print(args) => commands::print::run(&args, cli.json),
         Command::Games { paths } => commands::games::run(&paths, cli.json),
         Command::ExportTexture {
             package,

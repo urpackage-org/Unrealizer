@@ -21,6 +21,7 @@ pub mod render;
 pub mod scene;
 pub mod theme;
 pub mod viewport;
+pub mod weapon_builder;
 
 pub use app::ViewerApp;
 pub use scene::{Scene, SceneModel, ViewMesh};

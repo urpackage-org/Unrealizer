@@ -14,6 +14,7 @@ use crate::print_panel::{PrintAction, PrintPanel};
 use crate::scene::{Scene, ViewMesh};
 use crate::theme;
 use crate::viewport::Viewport;
+use crate::weapon_builder::WeaponBuilder;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LogLevel {
@@ -40,6 +41,7 @@ struct LoadRequest {
 enum RightTab {
     Details,
     Builder,
+    Weapons,
 }
 
 type LoadResult = (LoadRequest, anyhow::Result<ViewMesh>, f32);
@@ -50,6 +52,7 @@ pub struct ViewerApp {
     pub viewport: Viewport,
     pub player: AnimPlayer,
     pub builder: CharacterBuilder,
+    pub weapon_builder: WeaponBuilder,
     right_tab: RightTab,
     tree: ContentTree,
     selected: Option<LoadRequest>,
@@ -79,6 +82,7 @@ impl ViewerApp {
             viewport: Viewport::default(),
             player: AnimPlayer::default(),
             builder: CharacterBuilder::default(),
+            weapon_builder: WeaponBuilder::default(),
             right_tab: RightTab::Details,
             tree: ContentTree::new(folder),
             selected: None,
@@ -194,6 +198,9 @@ impl ViewerApp {
                     ui.menu_button("Tools", |ui| {
                         if ui.button("🔨 Character Builder").clicked() {
                             self.right_tab = RightTab::Builder;
+                        }
+                        if ui.button("🔫 Weapon Builder").clicked() {
+                            self.right_tab = RightTab::Weapons;
                         }
                     });
                     ui.menu_button("View", |ui| {
@@ -349,6 +356,11 @@ impl ViewerApp {
                             RightTab::Builder,
                             "🔨 Character Builder",
                         );
+                        ui.selectable_value(
+                            &mut self.right_tab,
+                            RightTab::Weapons,
+                            "🔫 Weapon Builder",
+                        );
                     });
                 });
                 egui::ScrollArea::vertical()
@@ -359,6 +371,7 @@ impl ViewerApp {
                             .show(ui, |ui| match self.right_tab {
                                 RightTab::Details => self.details_body(ui),
                                 RightTab::Builder => self.builder_body(ui),
+                                RightTab::Weapons => self.weapon_builder_body(ui),
                             });
                     });
             });
@@ -373,9 +386,31 @@ impl ViewerApp {
             ui,
             selection.as_ref().map(|(p, o)| (p.as_path(), o.as_ref())),
         );
+        self.handle_builder_events(events);
+    }
+
+    fn weapon_builder_body(&mut self, ui: &mut egui::Ui) {
+        let selection = self
+            .selected
+            .as_ref()
+            .map(|s| (s.path.clone(), s.object.clone()));
+        let events = self.weapon_builder.ui(
+            ui,
+            selection.as_ref().map(|(p, o)| (p.as_path(), o.as_ref())),
+        );
+        self.handle_builder_events(events);
+    }
+
+    fn handle_builder_events(&mut self, events: Vec<BuilderEvent>) {
         for event in events {
             match event {
                 BuilderEvent::Show(mesh) => self.scene.set_single(*mesh),
+                BuilderEvent::ShowMany(models) => {
+                    self.scene.clear();
+                    for (mesh, transform) in models {
+                        self.scene.add(mesh, transform);
+                    }
+                }
                 BuilderEvent::Info(text) => self.log(LogLevel::Ok, text),
                 BuilderEvent::Error(text) => self.log(LogLevel::Error, text),
             }

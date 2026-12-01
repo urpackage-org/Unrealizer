@@ -6,7 +6,6 @@
 use std::io::Write;
 use std::path::Path;
 
-use anyhow::Context;
 use unrealizer_core::package::Package;
 
 #[derive(serde::Serialize)]
@@ -61,7 +60,7 @@ fn kind_for(_package: &Package, class: &str) -> &'static str {
     if class.contains("MATERIAL") || class.contains("MATERIALINSTANCE") {
         return "material";
     }
-    if class.contains("SOUND") || class.contains("WAVE") || class.contains("SOUNDWAVE") {
+    if class.contains("SOUND") || class.contains("WAVE") || class.contains("MUSIC") {
         return "sound";
     }
     if class.contains("PALETTE") {
@@ -126,8 +125,7 @@ fn class_name_for(package: &Package, class: unrealizer_core::package::ObjectRef)
 }
 
 pub fn run(package_path: &Path, object: Option<&str>, json: bool) -> anyhow::Result<()> {
-    let (package, _raw) = Package::open(package_path)
-        .with_context(|| format!("failed to open {}", package_path.display()))?;
+    let (package, _raw) = super::open_package(package_path)?;
 
     let header = header_info(&package);
     let exports: Vec<_> = package

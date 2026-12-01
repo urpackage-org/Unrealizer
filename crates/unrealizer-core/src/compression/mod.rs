@@ -9,6 +9,7 @@
 mod flags;
 mod lzo;
 mod lzx;
+pub mod uz2;
 mod zlib;
 
 pub use flags::CompressionCodec;

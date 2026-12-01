@@ -99,17 +99,63 @@ enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
-    /// Export the first embedded WAV from a .uax sound package
+    /// Export sounds/music (UAX, UMX, UE3 SoundNodeWave, UE4/5 SoundWave)
     ExportSound {
         package: PathBuf,
+        /// Sound or music object name (default: the first one)
+        object: Option<String>,
+        /// Output file, or folder with --all
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Export every sound and music track into the output folder
+        #[arg(long)]
+        all: bool,
+        /// Decode to WAV (Ogg via built-in decoder; tracker music via openmpt123/ffmpeg)
+        #[arg(long)]
+        wav: bool,
+    },
+    /// Pack WAV/OGG files into a UT99 or UT2004 .uax sound package
+    PackSound {
+        /// Input .wav / .ogg files (object name = file name)
+        inputs: Vec<PathBuf>,
+        /// Target game: ut99 or ut2004
+        #[arg(long)]
+        to: String,
+        /// Optional group (sounds become Package.Group.Name)
+        #[arg(long)]
+        group: Option<String>,
+        /// Output .uax (its file name is the package name)
         #[arg(short, long)]
         output: PathBuf,
     },
-    /// Batch-export every .utx in a directory to PNG
+    /// Convert every package under a game install or mod folder, with a report
     Batch {
+        /// Game install, mod folder, or a single package
         dir: PathBuf,
+        /// Output folder (mirrors the source layout; batch-report.json goes here)
         #[arg(short, long)]
         output: PathBuf,
+        /// Only check which files can be read and what they hold; convert nothing
+        #[arg(long)]
+        check: bool,
+        /// Extra folders holding packages the converted ones depend on; repeatable
+        #[arg(long)]
+        search: Vec<PathBuf>,
+        /// Packages to convert at once (default: one per CPU core)
+        #[arg(short, long)]
+        jobs: Option<usize>,
+        /// Seconds before giving up on one package
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
+    },
+    /// Internal: convert one package for `batch` (runs as a child process)
+    #[command(hide = true)]
+    BatchPackage {
+        package: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long)]
+        search: Vec<PathBuf>,
     },
     /// Export a texture from a package to PNG, TGA, or EXR
     ExportTexture {
@@ -124,7 +170,7 @@ enum Command {
     },
     /// Build a character from parts of others (see docs/character-mixer.md)
     Mix {
-        /// Mix recipe JSON: name, base source, region picks, source packages
+        /// Recipe file (*.recipe.json, docs/recipes/README.md) or bare mix recipe JSON
         recipe: PathBuf,
         /// Output folder for the glTF, textures and mix-report.json
         #[arg(short, long)]
@@ -132,14 +178,36 @@ enum Command {
         /// Also install into this game folder or UE5 project
         #[arg(long)]
         install: Option<PathBuf>,
+        /// Game install folder for `ut2004:`-style paths when Steam detection misses it (repeatable)
+        #[arg(long = "game-dir")]
+        game_dirs: Vec<PathBuf>,
         /// Replace files that already exist in the install
         #[arg(long)]
         overwrite: bool,
+    },
+    /// 3D print any character (posed), weapon, mesh, map or mixed character: STL / 3MF / OBJ
+    Print(commands::print::PrintArgs),
+    /// Check shareable recipe files, or build a gallery page from a folder of them
+    Recipe {
+        #[command(subcommand)]
+        action: RecipeAction,
     },
     /// List detected game installs (Steam + given folders) and character install support
     Games {
         /// Extra install or UE5 project folders to check
         paths: Vec<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RecipeAction {
+    /// Report anything that would stop someone else from using these recipes
+    Check { files: Vec<PathBuf> },
+    /// Write a static HTML gallery of every *.recipe.json under a folder
+    Gallery {
+        dir: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
     },
 }
 
@@ -208,14 +276,61 @@ fn main() -> anyhow::Result<()> {
         Command::Export { package, output } => commands::export::run(&package, &output),
         Command::ExportMesh { package, output } => commands::export_mesh::run(&package, &output),
         Command::ExportMesh3d { data, output } => commands::export_mesh3d::run(&data, &output),
-        Command::ExportSound { package, output } => commands::export_sound::run(&package, &output),
-        Command::Batch { dir, output } => commands::batch::run(&dir, &output),
+        Command::ExportSound {
+            package,
+            object,
+            output,
+            all,
+            wav,
+        } => commands::export_sound::run(&package, object.as_deref(), &output, all, wav),
+        Command::PackSound {
+            inputs,
+            to,
+            group,
+            output,
+        } => commands::pack_sound::run(&inputs, &to, group.as_deref(), &output),
+        Command::Batch {
+            dir,
+            output,
+            check,
+            search,
+            jobs,
+            timeout,
+        } => commands::batch::run(
+            &dir,
+            &output,
+            &commands::batch::BatchOptions {
+                check_only: check,
+                search,
+                jobs,
+                timeout: std::time::Duration::from_secs(timeout),
+                json: cli.json,
+            },
+        ),
+        Command::BatchPackage {
+            package,
+            output,
+            search,
+        } => commands::batch::run_package(&package, &output, &search),
         Command::Mix {
             recipe,
             output,
             install,
+            game_dirs,
             overwrite,
-        } => commands::mix::run(&recipe, &output, install.as_deref(), overwrite, cli.json),
+        } => commands::mix::run(
+            &recipe,
+            &output,
+            install.as_deref(),
+            &game_dirs,
+            overwrite,
+            cli.json,
+        ),
+        Command::Recipe { action } => match action {
+            RecipeAction::Check { files } => commands::recipe::check(&files, cli.json),
+            RecipeAction::Gallery { dir, output } => commands::recipe::gallery(&dir, &output),
+        },
+        Command::Print(args) => commands::print::run(&args, cli.json),
         Command::Games { paths } => commands::games::run(&paths, cli.json),
         Command::ExportTexture {
             package,

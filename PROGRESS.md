@@ -45,6 +45,16 @@ call it on real UE2 closures.
 Evidence: `stages/03-geometry/output/2026-09-17-character-closure-phase-a.md`,
 `stages/05-materials/output/2026-09-17-character-closure-phase-b.md`.
 
+## Blender add-on (2026-12-01)
+
+`blender/unrealizer_import/`: File > Import > Unreal Package runs the CLI and imports the
+glTF with Blender's importer. Routes: `convert --to gltf` (maps, UE1 LodMesh, UE2/UE3
+skeletal; one mesh or all), `export-mesh` (UE2 static), `export-mesh3d` (UE1 `.3d`).
+Verified on the `bpy` 5.3 wheel: `blender/tests/blender_smoke.py` imports 7 samples
+(armatures + actions for UE1/2/3, packed textures on UPak `Car1st`). Not yet tried in
+a desktop Blender UI (file-browser mesh picker) or on Windows. Limits are the CLI's: no
+UE4/5, UE2 skins need `--skins`.
+
 ## Map / character / weapon converters (started 2026-11-30)
 
 Goal: `convert --to gltf` for maps, characters and weapons across UT99 and
@@ -273,8 +283,16 @@ spec's UE 5.8 Interchange import.
 
 ## Stage 06 — Audio: ✅ v1 complete (openmpt render / SoundWave writer post-v1)
 
-- `unrealizer export-sound` extracts RIFF WAVE from `.uax` (`AmbOutside.uax`)
-- Tracker detect: `Chizra1.umx` is S3M (`TrackerFormat::detect`)
+- `unrealizer export-sound <pkg> [obj] [--all] [--wav]` (2026-12-01): every
+  `Sound`/`Music` in UE1/UE2 `.uax`/`.umx` (structured read; all 85
+  `AmbOutside.uax`, 4 `PlayerFootSteps.uax`, `Chizra1.umx` → `.s3m`), UE3
+  `SoundNodeWave` (raw WAV or PC Ogg bulk data), UE4/5 `SoundWave` (WAV/Ogg
+  found by signature in the export or `.ubulk`). `--wav` decodes Ogg Vorbis
+  in pure Rust (lewton) and renders tracker music via `openmpt123`/`ffmpeg`.
+- `unrealizer pack-sound <wav|ogg...> --to ut99|ut2004 [--group G] -o Pkg.uax`
+  writes a sound package (v69 / v128) that our reader round-trips byte for byte.
+- Open: in-game check of written `.uax`; real UT3/UE4/UE5 sound samples (none in
+  `test-assets/`); console codecs (XMA, MSF, Xbox ADPCM for UC2) and Bink Audio.
 
 ## Stage 07 — Archives: ✅ v1 complete (IoStore / encrypted PAK post-v1)
 
@@ -284,7 +302,7 @@ spec's UE 5.8 Interchange import.
 ## Stage 08 — Integration: ✅ CLI v1 complete (Tauri GUI / Nanite post-v1)
 
 - CLI: info, list, browse, export, export-mesh, export-mesh3d, export-texture,
-  export-sound, convert, batch, mix, games
+  export-sound, pack-sound, convert, batch, mix, games
 - Character part mixer (prototype, 2026-12-01): `mixer::{summarize, mix}` +
   `games::{detect_installs, plan_character_install, apply_install}`, CLI `mix`
   and `games`. Proven by `tests/mixer_real.rs` (UT2004 head/arm swaps; a UT2004

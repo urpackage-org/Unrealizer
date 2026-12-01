@@ -4,6 +4,10 @@ Universal Unreal Engine asset conversion tool. Reads packages from UE1 through
 UE5, converts through an intermediate representation, and writes a UE4/UE5 hub
 package or interchange files (glTF, FBX, PNG).
 
+New here? Read the [quick start](docs/quick-start.md), then the
+[wiki](docs/wiki/README.md). You need your own copy of each game: Unrealizer
+ships no game content ([LEGAL.md](LEGAL.md)).
+
 ## Status
 
 v1 stages 01–08 are complete at the CLI/interchange hub (see [PROGRESS.md](PROGRESS.md)).
@@ -12,10 +16,15 @@ Phase C `convert --to gltf` writes one textured, animated glTF folder (Blender-p
 UE 5.8 Interchange pending). See [PROGRESS.md](PROGRESS.md#resume-here-2026-10-20).
 A 3D asset viewer with an Unreal-editor look ships as `unrealizer-viewer`
 ([docs/viewer](docs/viewer/README.md)).
+A Blender add-on imports packages through the CLI with skeletons, animations and
+textures ([blender/](blender/README.md)).
 Post-v1: Nanite, IoStore, ACL, UE3 material graphs.
 Prototype: character part mixer ([docs/character-mixer.md](docs/character-mixer.md)) builds a
 character from regions of others and installs glTF into UE5 projects, or UT2004 sources
 built by the game's `ucc make`; UT99/UT3/UT4 installs are blocked on their package writers.
+3D printing: `unrealizer print` and the viewer's 3D Print window turn any character
+(posed), weapon, mesh, map or mixed character into a watertight STL / 3MF / OBJ
+([docs/3d-printing.md](docs/3d-printing.md)).
 
 Cooked `.uasset` files are not editor-source. Import the companion PNG in
 UnrealEd. Limits: no UE1/2/3 package writers, no `.tfc`/`.ubulk`, no HDR IR.
@@ -55,9 +64,14 @@ cargo run -p unrealizer-cli -- convert <src> --to ue45 -o out.uasset
 cargo run -p unrealizer-cli -- convert <ukx> --to gltf --asset <Mesh> --skins <utx> -o out-dir/
 cargo run -p unrealizer-cli -- export <pkg> -o out.gltf
 cargo run -p unrealizer-cli -- export-mesh <pkg> -o out.gltf   # or .fbx
+cargo run --release -p unrealizer-cli -- batch <install-or-mod-dir> -o out-dir/ [--check]  # convert everything, with a report (docs/batch.md)
 cargo run --release -p unrealizer-viewer -- [folder|package|.gltf]  # 3D viewer
+python3 -m unittest discover blender/tests    # Blender add-on CLI layer (blender/README.md)
 cargo run -p unrealizer-cli -- mix <recipe.json> -o out-dir/ [--install <ue5-project>]  # character part mixer (prototype)
+cargo run -p unrealizer-cli -- print <pkg|.gltf|recipe.json> [--anim A --frame N] [--height 120] [--base round] -o out.3mf  # 3D printing
 cargo run -p unrealizer-cli -- games [<install-or-project-dir>...]   # detected installs + character install support
+cargo run -p unrealizer-cli -- recipe check <x.recipe.json>...      # shareable recipe ready to post? (docs/recipes)
+cargo run -p unrealizer-cli -- recipe gallery <dir> -o <dir>/index.html  # static gallery page of a recipe folder
 scripts/texture-audit.sh <package> [object]   # .uasset + PNG
 python3 scripts/probe-package.py <package>    # raw tables, not our parser
 ```

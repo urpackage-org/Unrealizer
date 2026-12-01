@@ -56,21 +56,31 @@ impl Package {
         })
     }
 
-    /// Opens a package from disk. If `path` has a UE4/5-style companion
-    /// `.uexp` file (same stem, `.uexp` extension) sitting next to it, the
-    /// two are read and concatenated before parsing, matching the format's
-    /// own offset convention.
+    /// Opens a package from disk: [`Package::read_bytes`] then
+    /// [`Package::parse`].
     pub fn open(path: &Path) -> std::io::Result<(Self, Vec<u8>)> {
+        let data = Self::read_bytes(path)?;
+        let package = Self::parse(&data).map_err(std::io::Error::other)?;
+        Ok((package, data))
+    }
+
+    /// Reads a package's bytes from disk. If `path` has a UE4/5-style
+    /// companion `.uexp` file (same stem, `.uexp` extension) sitting next to
+    /// it, the two are concatenated, matching the format's own offset
+    /// convention. A UT2004 `.uz2` redirect file is decompressed first, so it
+    /// opens like the package it holds.
+    pub fn read_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
         let mut data = std::fs::read(path)?;
+        if crate::compression::uz2::is_uz2_path(path) {
+            data = crate::compression::uz2::decompress(&data).map_err(std::io::Error::other)?;
+        }
 
         let uexp_path = path.with_extension("uexp");
         if uexp_path != path && uexp_path.is_file() {
             let uexp = std::fs::read(&uexp_path)?;
             data.extend_from_slice(&uexp);
         }
-
-        let package = Self::parse(&data).map_err(std::io::Error::other)?;
-        Ok((package, data))
+        Ok(data)
     }
 
     /// Find an export entry by object name (case-insensitive).

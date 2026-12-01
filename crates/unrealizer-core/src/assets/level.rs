@@ -74,11 +74,11 @@ pub fn read_level_with_defaults(
         actor_refs.push(ObjectRef::from_raw(r.read_compact_index()?));
     }
     for _ in 0..4 {
-        crate::package::primitives::read_fstring_compact(r.reader_mut())?; // Protocol, Host, Map, Portal
+        r.read_fstring()?; // Protocol, Host, Map, Portal
     }
     let options = ensure_count(r.read_compact_index()?, "url options")?;
     for _ in 0..options {
-        crate::package::primitives::read_fstring_compact(r.reader_mut())?;
+        r.read_fstring()?;
     }
     let _port = r.read_i32()?;
     let _valid = r.read_i32()?;
@@ -117,6 +117,7 @@ pub fn read_actor(
     skip_state_frame(&mut r, export)?;
     let props = read_property_list_ue12(&mut r, pkg)?;
     let mut a = IrActor::new(export.object_name.clone(), export_class_name(pkg, export));
+
     for (package, p) in &defaults {
         apply_actor_prop(&mut a, package.as_deref(), p);
     }

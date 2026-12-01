@@ -556,7 +556,12 @@ pub fn skip_state_frame(r: &mut PkgReader<'_>, export: &ExportEntry) -> Result<(
     let _probe_mask = (r.read_u32()?, r.read_u32()?); // QWORD
     let _latent_action = r.read_i32()?;
     if node != 0 {
-        let _offset = r.read_compact_index()?;
+        // UC2 stores the code offset as a 16-bit value.
+        if r.pkg().header.uses_int32_indices() {
+            r.read_u16()?;
+        } else {
+            let _offset = r.read_compact_index()?;
+        }
     }
     Ok(())
 }

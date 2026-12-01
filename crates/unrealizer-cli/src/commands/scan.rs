@@ -455,6 +455,7 @@ fn describe_ext(ext: &str, install: Option<Title>) -> Option<&'static str> {
             }
         }
         "upk" => "UE3 content",
+        "xxx" => "UE3 console cooked packages",
         "uasset" => "UE4/UE5 assets",
         "umod" | "ut4mod" | "umd" => "containers (unpack first)",
         "gem" | "ugx" => "Unreal II Golem models",
@@ -535,7 +536,7 @@ fn scan_folder(root: &Path, json: bool) -> anyhow::Result<()> {
         }
         if matches!(
             ext.as_str(),
-            "ukx" | "unr" | "ut2" | "upk" | "umod" | "umd" | "utx"
+            "ukx" | "unr" | "ut2" | "upk" | "xxx" | "umod" | "umd" | "utx"
         ) {
             rep.examples.push(format!("unrealizer scan {}", quote(f)));
         }

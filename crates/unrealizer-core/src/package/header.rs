@@ -37,6 +37,9 @@ const VERSION_ADDED_PACKAGE_GROUP: i32 = 269;
 pub(crate) const PKG_FILTER_EDITOR_ONLY: u32 = 0x8000_0000;
 /// `PKG_UnversionedProperties`: exports omit the script-serialization offsets.
 pub(crate) const PKG_UNVERSIONED_PROPERTIES: u32 = 0x2000;
+/// `PKG_StoreCompressed`: UE3 package body chunks are compressed on disk and
+/// listed in `compressed_chunks`.
+pub(crate) const PKG_STORE_COMPRESSED: u32 = 0x0200_0000;
 
 // UE4/UE5 object-version gates (`ue4-ue5-package-layout.md`, "Version gates").
 pub(crate) const VER_UE4_NAME_HASHES_SERIALIZED: i32 = 504;
@@ -152,6 +155,15 @@ pub struct PackageHeader {
     pub soft_object_path_count: i32,
 }
 
+/// Byte offsets of the three summary fields patched when decompressing a
+/// `PKG_StoreCompressed` UE3 package back into a flat uncompressed buffer.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct HeaderPatchOffsets {
+    pub package_flags_offset: usize,
+    pub compression_flags_offset: Option<usize>,
+    pub compressed_chunk_count_offset: Option<usize>,
+}
+
 impl PackageHeader {
     /// Engine release for version-dependent asset layouts (UE4/5 only).
     pub fn ue_version(&self) -> super::ue_version::UeVersion {
@@ -198,6 +210,16 @@ impl PackageHeader {
     }
 
     pub fn parse(r: &mut BinaryReader) -> Result<Self> {
+        Self::parse_inner(r, None)
+    }
+
+    pub(crate) fn parse_with_offsets(r: &mut BinaryReader) -> Result<(Self, HeaderPatchOffsets)> {
+        let mut offsets = HeaderPatchOffsets::default();
+        let header = Self::parse_inner(r, Some(&mut offsets))?;
+        Ok((header, offsets))
+    }
+
+    fn parse_inner(r: &mut BinaryReader, patch: Option<&mut HeaderPatchOffsets>) -> Result<Self> {
         let tag_offset = r.position();
         let raw_tag = r.read_u32()?;
         let tag = if raw_tag == PACKAGE_FILE_TAG {
@@ -226,10 +248,11 @@ impl PackageHeader {
         if probe < 0 {
             Self::parse_ue4_5(r, tag)
         } else {
-            let version = r.read_u16()? as i32;
-            let licensee_version = r.read_u16()? as i32;
+            let ver_word = r.read_u32()?;
+            let version = (ver_word & 0xFFFF) as i32;
+            let licensee_version = ((ver_word >> 16) & 0xFFFF) as i32;
             if version >= UE3_VERSION_START {
-                Self::parse_ue3(r, tag, version, licensee_version)
+                Self::parse_ue3(r, tag, version, licensee_version, patch)
             } else {
                 Self::parse_ue1_2(r, tag, version, licensee_version)
             }
@@ -338,6 +361,7 @@ impl PackageHeader {
         tag: u32,
         version: i32,
         licensee_version: i32,
+        mut patch: Option<&mut HeaderPatchOffsets>,
     ) -> Result<Self> {
         if version >= VERSION_ADDED_HEADERS_SIZE {
             let _headers_size = r.read_i32()?;
@@ -347,6 +371,9 @@ impl PackageHeader {
         } else {
             String::new()
         };
+        if let Some(p) = patch.as_deref_mut() {
+            p.package_flags_offset = r.position() as usize;
+        }
         let package_flags = r.read_u32()?;
         let name_count = r.read_i32()?;
         let name_offset = r.read_i32()?;
@@ -390,7 +417,7 @@ impl PackageHeader {
         // package diverges from the generic layout here, stop rather than
         // return an error, since the fields we actually need are already
         // captured above.
-        let _ = Self::parse_ue1_3_tail(r, &mut header, true, version);
+        let _ = Self::parse_ue1_3_tail(r, &mut header, true, version, patch);
 
         Ok(header)
     }
@@ -400,6 +427,7 @@ impl PackageHeader {
         header: &mut PackageHeader,
         is_ue3: bool,
         version: i32,
+        mut patch: Option<&mut HeaderPatchOffsets>,
     ) -> Result<()> {
         if is_ue3 && version >= VERSION_ADDED_DEPENDS_OFFSET {
             header.depends_offset = Some(r.read_i32()?);
@@ -426,7 +454,13 @@ impl PackageHeader {
             header.engine_version = Some(r.read_i32()?);
             header.cooker_version = Some(r.read_i32()?);
 
+            if let Some(p) = patch.as_deref_mut() {
+                p.compression_flags_offset = Some(r.position() as usize);
+            }
             header.compression_flags = Some(r.read_u32()?);
+            if let Some(p) = patch.as_deref_mut() {
+                p.compressed_chunk_count_offset = Some(r.position() as usize);
+            }
             let chunk_count = r.read_i32()?;
             if !(0..=4096).contains(&chunk_count) {
                 return Err(ParseError::InvalidData {
@@ -968,5 +1002,54 @@ mod tests {
         let bytes = w.into_bytes();
         let mut r = BinaryReader::new(&bytes);
         assert!(PackageHeader::parse(&mut r).is_err());
+    }
+
+    #[test]
+    fn parses_big_endian_ue3_console_headers() {
+        for (ver, expected_ver, comp_flag) in [(512u32, 512, 1u32), (514u32, 514, 4u32)] {
+            let mut bytes = Vec::new();
+            let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_be_bytes());
+            let push_i32 = |buf: &mut Vec<u8>, v: i32| buf.extend_from_slice(&v.to_be_bytes());
+            push_u32(&mut bytes, PACKAGE_FILE_TAG);
+            push_u32(&mut bytes, ver); // licensee=0, version=512 or 514
+            push_i32(&mut bytes, 105); // total_header_size
+            push_i32(&mut bytes, 0); // empty folder_name
+            let pkg_flags_off = bytes.len();
+            push_u32(&mut bytes, PKG_STORE_COMPRESSED | 0x0008_0000);
+            push_i32(&mut bytes, 10); // name_count
+            push_i32(&mut bytes, 105); // name_offset
+            push_i32(&mut bytes, 1); // export_count
+            push_i32(&mut bytes, 200); // export_offset
+            push_i32(&mut bytes, 1); // import_count
+            push_i32(&mut bytes, 180); // import_offset
+            push_i32(&mut bytes, 180); // depends_offset
+            bytes.extend_from_slice(&[0u8; 16]); // guid
+            push_i32(&mut bytes, 1); // generation_count
+            push_i32(&mut bytes, 1);
+            push_i32(&mut bytes, 10);
+            push_i32(&mut bytes, 0);
+            push_i32(&mut bytes, 3518); // engine_version
+            push_i32(&mut bytes, 57); // cooker_version
+            let comp_flags_off = bytes.len();
+            push_u32(&mut bytes, comp_flag);
+            let chunk_cnt_off = bytes.len();
+            push_i32(&mut bytes, 1); // chunk_count
+            push_i32(&mut bytes, 105); // uncomp_off
+            push_i32(&mut bytes, 50); // uncomp_size
+            push_i32(&mut bytes, 121); // comp_off
+            push_i32(&mut bytes, 20); // comp_size
+
+            let mut r = BinaryReader::new(&bytes);
+            let (h, offsets) = PackageHeader::parse_with_offsets(&mut r).unwrap();
+            assert_eq!(r.endianness(), Endianness::Big);
+            assert_eq!(h.generation, EngineGeneration::Ue3);
+            assert_eq!(h.version, expected_ver);
+            assert_eq!(h.licensee_version, 0);
+            assert_eq!(h.compression_flags, Some(comp_flag));
+            assert_eq!(h.compressed_chunks.len(), 1);
+            assert_eq!(offsets.package_flags_offset, pkg_flags_off);
+            assert_eq!(offsets.compression_flags_offset, Some(comp_flags_off));
+            assert_eq!(offsets.compressed_chunk_count_offset, Some(chunk_cnt_off));
+        }
     }
 }

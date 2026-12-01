@@ -5,11 +5,12 @@ use crate::binary::BinaryReader;
 use crate::error::Result;
 use crate::package::compact_index::read_compact_index;
 use crate::package::header::{
-    EngineGeneration, PackageHeader, PKG_UNVERSIONED_PROPERTIES, VER_UE4_64BIT_EXPORTMAP_SERIALSIZES,
-    VER_UE4_COOKED_ASSETS_IN_EDITOR_SUPPORT, VER_UE4_LOAD_FOR_EDITOR_GAME,
-    VER_UE4_PRELOAD_DEPENDENCIES_IN_COOKED_EXPORTS, VER_UE4_TEMPLATE_INDEX_IN_COOKED_EXPORTS,
-    VER_UE5_OPTIONAL_RESOURCES, VER_UE5_REMOVE_OBJECT_EXPORT_PACKAGE_GUID,
-    VER_UE5_SCRIPT_SERIALIZATION_OFFSET, VER_UE5_TRACK_OBJECT_EXPORT_IS_INHERITED,
+    EngineGeneration, PackageHeader, PKG_UNVERSIONED_PROPERTIES,
+    VER_UE4_64BIT_EXPORTMAP_SERIALSIZES, VER_UE4_COOKED_ASSETS_IN_EDITOR_SUPPORT,
+    VER_UE4_LOAD_FOR_EDITOR_GAME, VER_UE4_PRELOAD_DEPENDENCIES_IN_COOKED_EXPORTS,
+    VER_UE4_TEMPLATE_INDEX_IN_COOKED_EXPORTS, VER_UE5_OPTIONAL_RESOURCES,
+    VER_UE5_REMOVE_OBJECT_EXPORT_PACKAGE_GUID, VER_UE5_SCRIPT_SERIALIZATION_OFFSET,
+    VER_UE5_TRACK_OBJECT_EXPORT_IS_INHERITED,
 };
 use crate::package::name_table::NameTableEntry;
 use crate::package::object_ref::ObjectRef;
@@ -189,8 +190,7 @@ pub fn read_export_table(
                 let name_idx = r.read_i32()?;
                 let _name_number = r.read_i32()?;
                 let flags = r.read_u32()? as u64;
-                let (serial_size, serial_offset) = if ue4 >= VER_UE4_64BIT_EXPORTMAP_SERIALSIZES
-                {
+                let (serial_size, serial_offset) = if ue4 >= VER_UE4_64BIT_EXPORTMAP_SERIALSIZES {
                     (r.read_i64()?, r.read_i64()?)
                 } else {
                     (r.read_i32()? as i64, r.read_i32()? as i64)

@@ -100,7 +100,9 @@ fn exports_vertex_mesh_to_gltf_with_morph_targets() {
     let primitives = json["meshes"][0]["primitives"].as_array().unwrap();
     // Morph targets are attached to every section primitive.
     for primitive in primitives {
-        let targets = primitive["targets"].as_array().expect("primitive has morph targets");
+        let targets = primitive["targets"]
+            .as_array()
+            .expect("primitive has morph targets");
         assert_eq!(targets.len(), 2);
         assert!(targets[0]["POSITION"].is_u64());
     }
@@ -137,17 +139,9 @@ fn build_stride8_fixture() -> (Vec<u8>, Vec<u8>) {
     anim.write_u16(24); // frame_size = 3 verts * 8 bytes
 
     // Frame 0 (base pose): (1, 2, 4), (-1, 0, -4), (0, -2, 0) in int16/256.
-    let frame0 = [
-        [256i16, 512, 1024],
-        [-256, 0, -1024],
-        [0, -512, 0],
-    ];
+    let frame0 = [[256i16, 512, 1024], [-256, 0, -1024], [0, -512, 0]];
     // Frame 1 (morph target): vertex 0 and 2 move +1 unit in X.
-    let frame1 = [
-        [512i16, 512, 1024],
-        [-256, 0, -1024],
-        [256, -512, 0],
-    ];
+    let frame1 = [[512i16, 512, 1024], [-256, 0, -1024], [256, -512, 0]];
     for frame in [&frame0, &frame1] {
         for v in frame {
             anim.write_i16(v[0]);

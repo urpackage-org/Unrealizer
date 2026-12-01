@@ -27,7 +27,11 @@ pub fn validate_closure(closure: &mut CharacterClosure) -> Result<()> {
 
     validate_skeleton(&mut closure.report, &closure.character.skeleton)?;
 
-    validate_mesh(&mut closure.report, &closure.character.mesh, &closure.character.skeleton)?;
+    validate_mesh(
+        &mut closure.report,
+        &closure.character.mesh,
+        &closure.character.skeleton,
+    )?;
 
     validate_animations(&mut closure.report, &closure.character)?;
 
@@ -40,10 +44,19 @@ fn validate_skeleton(report: &mut FidelityReport, skeleton: &crate::ir::IrSkelet
     for i in 0..skeleton.bone_count() {
         let bone = &skeleton.bones[i];
         if bone.parent >= 0 && (bone.parent as usize) >= i {
-            report.error_lit("skeleton", &format!("bone `{}` references non-ancestor parent index {}", bone.name, bone.parent));
+            report.error_lit(
+                "skeleton",
+                &format!(
+                    "bone `{}` references non-ancestor parent index {}",
+                    bone.name, bone.parent
+                ),
+            );
             return Err(ParseError::InvalidData {
                 offset: 0,
-                message: format!("bone `{}` has invalid parent index {}", bone.name, bone.parent),
+                message: format!(
+                    "bone `{}` has invalid parent index {}",
+                    bone.name, bone.parent
+                ),
             });
         }
         if bone.name.is_empty() {
@@ -69,7 +82,10 @@ fn validate_skeleton(report: &mut FidelityReport, skeleton: &crate::ir::IrSkelet
             if pid < i {
                 let parent = &skeleton.bones[pid];
                 if parent.name.is_empty() {
-                    report.error_lit("skeleton", &format!("parent bone of `{}` has an empty name", bone.name));
+                    report.error_lit(
+                        "skeleton",
+                        &format!("parent bone of `{}` has an empty name", bone.name),
+                    );
                 }
             }
         }
@@ -85,7 +101,10 @@ fn validate_mesh(
 ) -> Result<()> {
     for v in &mesh.vertices {
         if !v.position.iter().all(|x| x.is_finite()) {
-            report.error_lit("mesh", &format!("vertex {:?} has non-finite position", v.position));
+            report.error_lit(
+                "mesh",
+                &format!("vertex {:?} has non-finite position", v.position),
+            );
             return Err(ParseError::InvalidData {
                 offset: 0,
                 message: "vertex has non-finite position".into(),
@@ -93,14 +112,20 @@ fn validate_mesh(
         }
         for inf in &v.influences {
             if inf.bone as usize >= skeleton.bone_count() {
-                report.error_lit("mesh", &format!("vertex has influence referencing unknown bone {}", inf.bone));
+                report.error_lit(
+                    "mesh",
+                    &format!("vertex has influence referencing unknown bone {}", inf.bone),
+                );
                 return Err(ParseError::InvalidData {
                     offset: 0,
                     message: format!("vertex influence references unknown bone {}", inf.bone),
                 });
             }
             if !inf.weight.is_finite() || inf.weight < 0.0 {
-                report.error_lit("mesh", &format!("vertex has influence with invalid weight {}", inf.weight));
+                report.error_lit(
+                    "mesh",
+                    &format!("vertex has influence with invalid weight {}", inf.weight),
+                );
                 return Err(ParseError::InvalidData {
                     offset: 0,
                     message: "vertex influence has invalid weight".into(),
@@ -111,14 +136,30 @@ fn validate_mesh(
 
     for sec in &mesh.sections {
         if sec.first_index as usize >= mesh.indices.len() {
-            report.error_lit("mesh", &format!("section material {} references out-of-range first_index {}", sec.material_index, sec.first_index));
+            report.error_lit(
+                "mesh",
+                &format!(
+                    "section material {} references out-of-range first_index {}",
+                    sec.material_index, sec.first_index
+                ),
+            );
             return Err(ParseError::InvalidData {
                 offset: 0,
                 message: "mesh section has out-of-range index range".into(),
             });
         }
-        if sec.first_index.checked_add(sec.index_count).map_or(true, |end| end > mesh.indices.len() as u32) {
-            report.error_lit("mesh", &format!("section material {} references out-of-range index range", sec.material_index));
+        if sec
+            .first_index
+            .checked_add(sec.index_count)
+            .map_or(true, |end| end > mesh.indices.len() as u32)
+        {
+            report.error_lit(
+                "mesh",
+                &format!(
+                    "section material {} references out-of-range index range",
+                    sec.material_index
+                ),
+            );
             return Err(ParseError::InvalidData {
                 offset: 0,
                 message: "mesh section has out-of-range index range".into(),
@@ -131,10 +172,16 @@ fn validate_mesh(
         if mat.texture_ref != 0 {
             let tex_idx = mat.texture_ref as usize;
             if tex_idx >= mesh.materials.len() {
-                report.error_lit("mesh", &format!("material slot {} references texture index {}", idx, tex_idx));
+                report.error_lit(
+                    "mesh",
+                    &format!("material slot {} references texture index {}", idx, tex_idx),
+                );
                 return Err(ParseError::InvalidData {
                     offset: 0,
-                    message: format!("material slot {} references non-existent texture index {}", idx, tex_idx),
+                    message: format!(
+                        "material slot {} references non-existent texture index {}",
+                        idx, tex_idx
+                    ),
                 });
             }
         }
@@ -151,21 +198,41 @@ fn validate_animations(
         let duration = anim.num_frames as f32 / anim.rate.max(0.001);
         for track in &anim.tracks {
             if track.bone >= character.skeleton.bone_count() {
-                report.error_lit("animation", &format!("animation `{}` has track for unknown bone {}", anim.name, track.bone));
+                report.error_lit(
+                    "animation",
+                    &format!(
+                        "animation `{}` has track for unknown bone {}",
+                        anim.name, track.bone
+                    ),
+                );
                 return Err(ParseError::InvalidData {
                     offset: 0,
-                    message: format!("animation `{}` has track for unknown bone {}", anim.name, track.bone),
+                    message: format!(
+                        "animation `{}` has track for unknown bone {}",
+                        anim.name, track.bone
+                    ),
                 });
             }
-            if track.times.len() != track.rotations.len() || track.times.len() != track.translations.len() {
-                report.error_lit("animation", &format!("animation `{}` track for bone {} has mismatched key counts", anim.name, track.bone));
+            if track.times.len() != track.rotations.len()
+                || track.times.len() != track.translations.len()
+            {
+                report.error_lit(
+                    "animation",
+                    &format!(
+                        "animation `{}` track for bone {} has mismatched key counts",
+                        anim.name, track.bone
+                    ),
+                );
                 return Err(ParseError::InvalidData {
                     offset: 0,
                     message: "animation track has mismatched key counts".into(),
                 });
             }
             if !track.times.iter().all(|t| t.is_finite()) {
-                report.error_lit("animation", &format!("animation `{}` has non-finite key times", anim.name));
+                report.error_lit(
+                    "animation",
+                    &format!("animation `{}` has non-finite key times", anim.name),
+                );
                 return Err(ParseError::InvalidData {
                     offset: 0,
                     message: "animation has non-finite key times".into(),
@@ -188,7 +255,10 @@ fn resolve_dependencies(closure: &mut CharacterClosure) -> Result<()> {
                 status: "unresolved_required".into(),
             };
             closure.manifest.entries.push(entry);
-            closure.report.error_lit("texture", &format!("required skin texture for slot {} is missing", slot));
+            closure.report.error_lit(
+                "texture",
+                &format!("required skin texture for slot {} is missing", slot),
+            );
             return Err(ParseError::InvalidData {
                 offset: 0,
                 message: format!("required skin texture for slot {} is missing", slot),

@@ -5,3 +5,4 @@
 /stages/*/output/*.gltf
 /stages/*/output/*.bin
 /.canon_sync/
+.unrealizer-scratch/

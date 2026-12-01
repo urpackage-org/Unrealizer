@@ -21,6 +21,19 @@ C++, MIT license. The definitive reference for UE1-3 formats.
 | PSK/PSA export | `Exporters/ExportPsk.cpp` |
 | Decompression | `Unreal/UnPackage.cpp` - chunk decompression |
 
+## SurrealEngine (dpjudas/SurrealEngine)
+
+C++, zlib license. A UE1 reimplementation that loads and renders real UT99
+maps, so its loaders are exact for UE1 levels and meshes. Read it for format
+facts only; the project asks that LLM-written changes not be sent upstream.
+
+| What to look up | Where in SurrealEngine |
+|-----------------|------------------------|
+| UE1 `UMesh` / `ULodMesh` (packed verts, wedges, special verts) | `SurrealEngine/Packages/Engine/Resources/Mesh/UMesh.cpp`, `ULodMesh.cpp` |
+| UE1 `UModel` (BSP points, vectors, nodes, surfs, verts, zones) | `SurrealEngine/Packages/Engine/Resources/Level/UModel.cpp` |
+| UE1 `ULevel` (actor list, model, reach specs) | `.../Level/ULevelBase.cpp`, `ULevel.cpp` |
+| BSP surface UV mapping (pBase, vTextureU/V, PanU/V) | `SurrealEngine/Render/VisibleNode.cpp`, `RenderSubsystem.cpp` |
+
 ## FModel / CUE4Parse
 
 C#, GPL-3.0. The definitive reference for UE4/5 formats.

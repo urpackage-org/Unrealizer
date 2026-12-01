@@ -49,7 +49,12 @@ impl FidelityReport {
         }
     }
 
-    pub fn note(&mut self, severity: FidelitySeverity, asset: impl Into<String>, message: impl Into<String>) {
+    pub fn note(
+        &mut self,
+        severity: FidelitySeverity,
+        asset: impl Into<String>,
+        message: impl Into<String>,
+    ) {
         self.decisions.push(FidelityDecision {
             severity,
             asset: asset.into(),
@@ -80,7 +85,12 @@ impl FidelityReport {
         }
     }
 
-    pub fn loss(&mut self, severity: FidelitySeverity, asset: impl Into<String>, message: impl Into<String>) {
+    pub fn loss(
+        &mut self,
+        severity: FidelitySeverity,
+        asset: impl Into<String>,
+        message: impl Into<String>,
+    ) {
         let asset_str = asset.into();
         let message_str = message.into();
         self.decisions.push(FidelityDecision {
@@ -130,7 +140,9 @@ impl FidelityReport {
     }
 
     pub fn has_loss(&self) -> bool {
-        self.decisions.iter().any(|d| d.severity == FidelitySeverity::Lossy)
+        self.decisions
+            .iter()
+            .any(|d| d.severity == FidelitySeverity::Lossy)
     }
 
     /// Record a defaulted field. Dedupes identical notes.

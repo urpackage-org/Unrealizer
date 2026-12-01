@@ -73,7 +73,10 @@ mod tests {
 
         let bytes = encode_texture_png(&texture).unwrap();
         // PNG signature.
-        assert_eq!(&bytes[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        assert_eq!(
+            &bytes[..8],
+            &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+        );
 
         let (width, height, pixels) = decode_png_rgba(&bytes).unwrap();
         assert_eq!((width, height), (2, 1));

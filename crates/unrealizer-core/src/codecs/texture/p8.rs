@@ -13,12 +13,10 @@ pub fn decode_p8(
     width: usize,
     height: usize,
 ) -> Result<Vec<u8>> {
-    let pixel_count = width
-        .checked_mul(height)
-        .ok_or(ParseError::InvalidData {
-            offset: 0,
-            message: "texture dimensions overflow".into(),
-        })?;
+    let pixel_count = width.checked_mul(height).ok_or(ParseError::InvalidData {
+        offset: 0,
+        message: "texture dimensions overflow".into(),
+    })?;
 
     if indices.len() < pixel_count {
         return Err(ParseError::InvalidData {
@@ -82,10 +80,7 @@ mod tests {
         let palette = [[10, 20, 30, 40], [255, 0, 0, 255]];
         let indices = [0u8, 1, 0];
         let rgba = decode_p8(&indices, &palette, 3, 1).unwrap();
-        assert_eq!(
-            rgba,
-            vec![10, 20, 30, 40, 255, 0, 0, 255, 10, 20, 30, 40]
-        );
+        assert_eq!(rgba, vec![10, 20, 30, 40, 255, 0, 0, 255, 10, 20, 30, 40]);
     }
 
     #[test]

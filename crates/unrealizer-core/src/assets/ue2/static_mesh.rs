@@ -17,7 +17,7 @@
 //! and FBX exporters treat influence-less meshes as static, so this reader
 //! plugs straight into both without any skin data.
 
-use crate::assets::common::{export_reader, PkgReader, ensure_count};
+use crate::assets::common::{ensure_count, export_reader, PkgReader};
 use crate::error::{ParseError, Result};
 use crate::ir::{IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrVertex};
 use crate::package::{ExportEntry, Package};
@@ -45,10 +45,11 @@ pub(super) fn parse_static_mesh(
     let mut r = export_reader(pkg, export, data)?;
 
     // UObject::Serialize: script-property tag list. Materials are a serialized
-    // property here (PROP_ARRAY "FStaticMeshMaterial"), so this list carries
-    // them; the known UE2 layouts don't need their contents to rebuild the
-    // geometry, so we skip them. UPrimitive::Serialize: bounds.
-    crate::assets::common::skip_property_list(&mut r, pkg)?;
+    // property here (`Materials`, an array of FStaticMeshMaterial whose
+    // elements are themselves tagged lists), giving each section's material.
+    // UPrimitive::Serialize: bounds.
+    let props = crate::assets::common::read_property_list_ue12(&mut r, pkg)?;
+    let section_materials = materials_from_props(pkg, &props);
     let _bounds = crate::assets::common::read_fbox(&mut r)?;
     let _sphere = crate::assets::common::read_fsphere(&mut r)?;
 
@@ -119,7 +120,22 @@ pub(super) fn parse_static_mesh(
     // Collision reference object (f108) — dropped.
     let _f108 = r.read_compact_index()?;
 
-    build_mesh(export, &sections, &vertices, uvs.first().map(|v| &**v), &indices)
+    let mut mesh = build_mesh(
+        export,
+        &sections,
+        &vertices,
+        uvs.first().map(|v| &**v),
+        &indices,
+    )?;
+    // One material slot per section (section i -> material i).
+    mesh.materials = (0..sections.len())
+        .map(|i| IrMeshMaterial {
+            poly_flags: 0,
+            texture_ref: section_materials.get(i).copied().unwrap_or(0),
+            skin_index: i as i32,
+        })
+        .collect();
+    Ok(mesh)
 }
 
 fn skip_color_stream(r: &mut PkgReader<'_>) -> Result<()> {
@@ -156,14 +172,14 @@ fn build_mesh(
     }
 
     // Sections map to material slots by order (section i -> material i).
-    for sec in sections {
+    for (i, sec) in sections.iter().enumerate() {
         let start = (sec.first_index as usize).min(indices.len());
         let count = (sec.num_faces as usize * 3).min(indices.len().saturating_sub(start));
         if count == 0 {
             continue;
         }
         // Material index = section order.
-        let material_index = mesh.sections.len() as i32;
+        let material_index = i as i32;
         mesh.sections.push(IrMeshSection {
             material_index,
             first_index: start as u32,
@@ -174,15 +190,6 @@ fn build_mesh(
     // Keep the full index buffer so standalone-mesh export can address it.
     mesh.indices = indices.to_vec();
 
-    // One material slot per section so the exporters have a 1:1 mapping.
-    mesh.materials.resize(
-        mesh.sections.len(),
-        IrMeshMaterial {
-            poly_flags: 0,
-            texture_ref: 0,
-        },
-    );
-
     if mesh.vertices.is_empty() {
         return Err(ParseError::InvalidData {
             offset: 0,
@@ -191,4 +198,30 @@ fn build_mesh(
     }
 
     Ok(mesh)
+}
+/// The `Material` object ref (raw package index) of each `Materials` entry.
+fn materials_from_props(pkg: &Package, props: &[crate::assets::common::Ue12Property]) -> Vec<i32> {
+    let Some(list) = props
+        .iter()
+        .find(|p| p.name == "Materials" && p.type_id == 9)
+    else {
+        return Vec::new();
+    };
+    let mut r = PkgReader::new(&list.value, pkg);
+    let Ok(count) = r.read_compact_index() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for _ in 0..count.clamp(0, 256) {
+        let Ok(fields) = crate::assets::common::read_property_list_ue12(&mut r, pkg) else {
+            break;
+        };
+        let material = fields
+            .iter()
+            .find(|f| f.name == "Material")
+            .and_then(|f| f.as_object())
+            .map_or(0, |o| o.to_raw());
+        out.push(material);
+    }
+    out
 }

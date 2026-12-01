@@ -19,7 +19,11 @@ use crate::ir::{IrBone, IrSkeletalMesh};
 /// Export a mesh (static or skinned) as FBX 7.4 ASCII text.
 pub fn export_mesh(mesh: &IrSkeletalMesh) -> Result<String> {
     let skinned = is_skinned(mesh);
-    let bone_count = if skinned { mesh.skeleton.bone_count() } else { 0 };
+    let bone_count = if skinned {
+        mesh.skeleton.bone_count()
+    } else {
+        0
+    };
 
     // Object ids: sequential, deterministic.
     let mut next = IdAlloc::new();
@@ -161,9 +165,13 @@ fn write_definitions(
     let total = model_count + material_count + 1 + if skinned { 1 + bone_count } else { 0 };
     out.push_str(&format!("\tCount: {total}\n"));
     if skinned {
-        out.push_str(&format!("\tObjectType: \"LimbNode\" {{\n\t\tCount: {bone_count}\n\t}}\n"));
+        out.push_str(&format!(
+            "\tObjectType: \"LimbNode\" {{\n\t\tCount: {bone_count}\n\t}}\n"
+        ));
     }
-    out.push_str(&format!("\tObjectType: \"Model\" {{\n\t\tCount: {model_count}\n\t}}\n"));
+    out.push_str(&format!(
+        "\tObjectType: \"Model\" {{\n\t\tCount: {model_count}\n\t}}\n"
+    ));
     out.push_str("\tObjectType: \"Geometry\" {\n\t\tCount: 1\n\t}\n");
     if material_count > 0 {
         out.push_str(&format!(
@@ -330,7 +338,9 @@ fn write_materials(out: &mut String, ids: &[u64], count: usize) {
 }
 
 fn write_skin(out: &mut String, id: u64) {
-    out.push_str(&format!("\tDeformer: {id}, \"Deformer::Skin\", \"Skin\" {{\n"));
+    out.push_str(&format!(
+        "\tDeformer: {id}, \"Deformer::Skin\", \"Skin\" {{\n"
+    ));
     out.push_str("\t\tVersion: 101\n");
     out.push_str("\t\tLink_DeformAcuracy: 50\n");
     out.push_str("\t\tSkinningType: \"Linear\"\n");
@@ -363,7 +373,9 @@ fn write_clusters(
         out.push_str("\t\tUserData: \"\"\n");
         write_i32_array(out, "Indexes", idxs);
         write_f32_array(out, "Weights", ws);
-        let identity = [1.0f64, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let identity = [
+            1.0f64, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
         write_double_array(out, "Transform", &identity);
         write_double_array(out, "TransformLink", &identity);
         out.push_str("\t}\n");
@@ -407,8 +419,14 @@ fn write_connections(
                 out.push_str(&format!("\tC: \"OO\",{},{mesh_model}\n", bone_models[i]));
             }
             // Cluster -> bone model, and cluster -> skin.
-            out.push_str(&format!("\tC: \"OO\",{},{}\n", cluster_ids[i], bone_models[i]));
-            out.push_str(&format!("\tC: \"OO\",{cluster}, {skin}\n", cluster = cluster_ids[i]));
+            out.push_str(&format!(
+                "\tC: \"OO\",{},{}\n",
+                cluster_ids[i], bone_models[i]
+            ));
+            out.push_str(&format!(
+                "\tC: \"OO\",{cluster}, {skin}\n",
+                cluster = cluster_ids[i]
+            ));
         }
     }
     // Materials -> mesh model.
@@ -478,10 +496,15 @@ fn write_double_array(out: &mut String, name: &str, data: &[f64]) {
 }
 
 fn vert(mesh: &IrSkeletalMesh, idx: u32) -> Result<&crate::ir::IrVertex> {
-    mesh.vertices.get(idx as usize).ok_or_else(|| ParseError::InvalidData {
-        offset: 0,
-        message: format!("mesh index {idx} out of range ({} vertices)", mesh.vertices.len()),
-    })
+    mesh.vertices
+        .get(idx as usize)
+        .ok_or_else(|| ParseError::InvalidData {
+            offset: 0,
+            message: format!(
+                "mesh index {idx} out of range ({} vertices)",
+                mesh.vertices.len()
+            ),
+        })
 }
 
 fn transform_position(p: &[f32; 3]) -> [f32; 3] {
@@ -523,6 +546,7 @@ mod tests {
         mesh.materials.push(crate::ir::IrMeshMaterial {
             poly_flags: 0,
             texture_ref: 0,
+            skin_index: 0,
         });
         mesh
     }
@@ -533,8 +557,14 @@ mod tests {
         skeleton.add_bone(IrBone::new("root", -1));
         skeleton.add_bone(IrBone::new("child", 0));
         mesh.skeleton = skeleton;
-        mesh.vertices[0].influences = vec![IrInfluence { bone: 0, weight: 1.0 }];
-        mesh.vertices[1].influences = vec![IrInfluence { bone: 1, weight: 1.0 }];
+        mesh.vertices[0].influences = vec![IrInfluence {
+            bone: 0,
+            weight: 1.0,
+        }];
+        mesh.vertices[1].influences = vec![IrInfluence {
+            bone: 1,
+            weight: 1.0,
+        }];
         mesh
     }
 

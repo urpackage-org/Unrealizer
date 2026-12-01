@@ -30,6 +30,8 @@ use crate::package::{NameTableEntry, Package, PACKAGE_FILE_TAG};
 const BULKDATA_STORE_IN_SEPARATE_FILE: u32 = 0x1;
 const BULKDATA_COMPRESSED_ZLIB: u32 = 0x02;
 const BULKDATA_COMPRESSED_LZO: u32 = 0x10;
+/// `BULKDATA_Unused`: no payload (e.g. a mip the cooker dropped).
+const BULKDATA_UNUSED: u32 = 0x20;
 
 const MAX_MIP_LEVELS: i32 = 32;
 
@@ -111,6 +113,7 @@ fn read_fname(r: &mut BinaryReader, names: &[NameTableEntry]) -> Result<String> 
 fn read_cooked_property_list(
     r: &mut BinaryReader,
     names: &[NameTableEntry],
+    version: i32,
 ) -> Result<Vec<PropertyTag>> {
     let mut tags = Vec::new();
     loop {
@@ -122,8 +125,18 @@ fn read_cooked_property_list(
         let size = r.read_i32()?;
         let array_index = r.read_i32()?;
         let mut enum_name = None;
+        // FPropertyTag tail: BoolValue (int32 below ArVer 673, then byte),
+        // EnumName for ByteProperty from ArVer 633.
+        if prop_type == "ByteProperty" && version >= 633 {
+            let _enum = read_fname(r, names)?;
+        }
         let (value, bool_value) = if prop_type == "BoolProperty" {
-            (Vec::new(), array_index != 0)
+            let v = if version < 673 {
+                r.read_i32()? != 0
+            } else {
+                r.read_u8()? != 0
+            };
+            (Vec::new(), v)
         } else if prop_type == "StructProperty" {
             let _struct = read_fname(r, names)?;
             (r.read_bytes(size.max(0) as usize)?.to_vec(), false)
@@ -148,18 +161,18 @@ fn read_cooked_property_list(
     Ok(tags)
 }
 
-fn read_bulk_payload(r: &mut BinaryReader) -> Result<Vec<u8>> {
+/// Read an `FByteBulkData`: `None` when the payload is not in this archive
+/// (stored in a `.tfc` texture file cache, or unused).
+fn read_bulk_payload(r: &mut BinaryReader) -> Result<Option<Vec<u8>>> {
     let flags = r.read_u32()?;
     let element_count = r.read_i32()?;
     let size_on_disk = r.read_i32()?;
     let _offset = r.read_i32()?;
-    if flags & BULKDATA_STORE_IN_SEPARATE_FILE != 0 {
-        return Err(ParseError::UnsupportedCompression {
-            codec: "UE3 streamed bulk data (texture file cache / .tfc)",
-        });
+    if flags & (BULKDATA_STORE_IN_SEPARATE_FILE | BULKDATA_UNUSED) != 0 {
+        return Ok(None);
     }
     if element_count <= 0 {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
     let on_disk = if size_on_disk > 0 {
         size_on_disk as usize
@@ -168,27 +181,40 @@ fn read_bulk_payload(r: &mut BinaryReader) -> Result<Vec<u8>> {
     };
     let raw = r.read_bytes(on_disk)?.to_vec();
     if flags & BULKDATA_COMPRESSED_LZO != 0 {
-        return decompress_ue3_chunk(&raw, element_count as usize, CompressionCodec::Lzo);
+        return decompress_ue3_chunk(&raw, element_count as usize, CompressionCodec::Lzo).map(Some);
     }
     if flags & BULKDATA_COMPRESSED_ZLIB != 0 {
-        return decompress_ue3_chunk(&raw, element_count as usize, CompressionCodec::Zlib);
+        return decompress_ue3_chunk(&raw, element_count as usize, CompressionCodec::Zlib)
+            .map(Some);
     }
-    Ok(raw)
+    Ok(Some(raw))
 }
 
+/// A compressed UE3 bulk payload: `FCompressedChunkHeader` (tag, block size,
+/// summed sizes), one (compressed, uncompressed) size pair per block, then the
+/// blocks back to back.
 fn decompress_ue3_chunk(data: &[u8], expected: usize, codec: CompressionCodec) -> Result<Vec<u8>> {
     let mut r = BinaryReader::new(data);
     let tag = r.read_u32()?;
     if tag != PACKAGE_FILE_TAG {
         return compression::decompress(codec, data, expected);
     }
-    let _block_size = r.read_i32()?;
+    let block_size = r.read_i32()?.max(1) as usize;
     let _sum_c = r.read_i32()?;
-    let _sum_u = r.read_i32()?;
-    let chunk_c = r.read_i32()?;
-    let chunk_u = r.read_i32()?;
-    let payload = r.read_bytes(chunk_c.max(0) as usize)?;
-    compression::decompress(codec, payload, chunk_u.max(0) as usize)
+    let sum_u = r.read_i32()?.max(0) as usize;
+    let blocks = sum_u.div_ceil(block_size).max(1);
+    let mut sizes = Vec::with_capacity(blocks);
+    for _ in 0..blocks {
+        let c = r.read_i32()?.max(0) as usize;
+        let u = r.read_i32()?.max(0) as usize;
+        sizes.push((c, u));
+    }
+    let mut out = Vec::with_capacity(sum_u);
+    for (c, u) in sizes {
+        let payload = r.read_bytes(c)?;
+        out.extend(compression::decompress(codec, payload, u)?);
+    }
+    Ok(out)
 }
 
 fn expected_mip_bytes(format: TextureFormat, width: u32, height: u32) -> usize {
@@ -219,7 +245,7 @@ pub fn read_texture(data: &[u8], package: &Package, export_index: usize) -> Resu
     if package.header.version >= 322 {
         let _net_index = r.read_i32()?;
     }
-    let props = read_cooked_property_list(&mut r, &package.names)?;
+    let props = read_cooked_property_list(&mut r, &package.names, package.header.version)?;
     let format = resolve_format(&props)?;
     let _source_art = read_bulk_payload(&mut r)?;
 
@@ -231,16 +257,18 @@ pub fn read_texture(data: &[u8], package: &Package, export_index: usize) -> Resu
         });
     }
 
+    // Cooked packages may keep only the lower mips inline (the top ones live
+    // in a `.tfc` or were dropped); decode the inline chain that remains.
     let mut mips = Vec::with_capacity(mip_count as usize);
+    let mut external = false;
     for _ in 0..mip_count {
-        let mip_bytes = read_bulk_payload(&mut r)?;
-        if mip_bytes.is_empty() {
-            return Err(ParseError::UnsupportedCompression {
-                codec: "UE3 streamed bulk data (texture file cache / .tfc)",
-            });
-        }
+        let payload = read_bulk_payload(&mut r)?;
         let width = r.read_i32()?;
         let height = r.read_i32()?;
+        let Some(mip_bytes) = payload.filter(|b| !b.is_empty()) else {
+            external = true;
+            continue;
+        };
         if width <= 0 || height <= 0 {
             return Err(ParseError::InvalidData {
                 offset: r.position(),
@@ -265,6 +293,11 @@ pub fn read_texture(data: &[u8], package: &Package, export_index: usize) -> Resu
         mips.push(IrTextureMip::new(width, height, rgba8)?);
     }
 
+    if mips.is_empty() && external {
+        return Err(ParseError::UnsupportedCompression {
+            codec: "UE3 streamed bulk data (texture file cache / .tfc)",
+        });
+    }
     if mips.is_empty() {
         return Err(ParseError::InvalidData {
             offset: r.position(),
@@ -409,6 +442,8 @@ mod tests {
         w.write_i32(8);
         w.write_i32(8);
         w.write_i32(1234); // offset into the .tfc, not this file
+        w.write_i32(4); // SizeX
+        w.write_i32(4); // SizeY
 
         let data = w.into_bytes();
         let package = Package {

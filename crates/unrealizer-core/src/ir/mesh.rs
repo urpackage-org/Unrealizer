@@ -56,6 +56,18 @@ impl IrMorphTarget {
     }
 }
 
+/// A named run of vertex-animation frames (UE1 `FMeshAnimSeq`). Frame 0 of
+/// the mesh is the base pose; frame `f > 0` is `morph_targets[f - 1]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrMorphSequence {
+    pub name: String,
+    /// First mesh frame of the sequence.
+    pub start_frame: u32,
+    pub num_frames: u32,
+    /// Playback rate in frames per second.
+    pub rate: f32,
+}
+
 /// One material slot of the mesh.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct IrMeshMaterial {
@@ -64,6 +76,10 @@ pub struct IrMeshMaterial {
     /// Package index of the referenced texture object (0 = none). Resolved into
     /// `IrTexture` during the material/texture phase.
     pub texture_ref: i32,
+    /// Which entry of an actor's skin list (UE1 `MultiSkins`, UE2 `Skins`)
+    /// replaces this slot's texture: the UE1 mesh texture index, else the
+    /// slot index.
+    pub skin_index: i32,
 }
 
 /// A contiguous run of indices sharing one material slot.
@@ -72,6 +88,17 @@ pub struct IrMeshSection {
     pub material_index: i32,
     pub first_index: u32,
     pub index_count: u32,
+}
+
+/// A named attachment point on a bone (UE3+ `SkeletalMeshSocket`: muzzle
+/// flash, weapon hand grip, ...). Offsets are in the bone's local Unreal
+/// space; `rotation` is an Unreal-space quaternion.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrSocket {
+    pub name: String,
+    pub bone: u32,
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
 }
 
 /// A skinned mesh bound to a reference skeleton.
@@ -88,6 +115,10 @@ pub struct IrSkeletalMesh {
     /// Vertex-animation morph targets (UE1 `.3d` vertex meshes; empty for
     /// bone-skinned meshes).
     pub morph_targets: Vec<IrMorphTarget>,
+    /// Named frame ranges over `morph_targets` (UE1 vertex animation).
+    pub morph_sequences: Vec<IrMorphSequence>,
+    /// Attachment points (UE3+ sockets).
+    pub sockets: Vec<IrSocket>,
 }
 
 impl IrSkeletalMesh {
@@ -100,6 +131,8 @@ impl IrSkeletalMesh {
             materials: Vec::new(),
             skeleton: IrSkeleton::new(),
             morph_targets: Vec::new(),
+            morph_sequences: Vec::new(),
+            sockets: Vec::new(),
         }
     }
 

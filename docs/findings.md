@@ -162,13 +162,11 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
   the import/export `PackageIndex` is int16, and export class/super values
   are int32 that fit in int16 (UE Viewer `Serialize2X`). With this, `info`
   and `list` read `K_Female.ukx`, `T_CharacterSkins.utx`, `DM-Praxis.unr`.
-  Object data still fails (from 148 every object starts with a `UseObject`
-  byte; property and texture layouts differ).
+  Object data: see "UC2, Unreal II and UC1 object data" below.
 - **UC1 names are `u16 len + chars + NUL + u32 flags`** (version 119,
   licensee 28/30). Verified on `test-assets/uc1/AdriftML.utx` and all 139
-  packages in UC1's `System/XBoxGame.umd`. UC1 texture mips decode as empty
-  and `HumanMaleA.ukx` animation fails (implausible key quat count); both
-  need UC1 readers.
+  packages in UC1's `System/XBoxGame.umd`. Textures and animation keys:
+  see "UC2, Unreal II and UC1 object data" below.
 - **UMOD (`.umod`, `.ut4mod`, console `.umd`)**: 20-byte trailer `magic
   0x9FE3C5A3, dir_offset, file_size, version, crc`; compact count, then per
   file compact name length + name + NUL, `u32 offset, size, flags`. The first
@@ -180,11 +178,57 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
   at version 99 (UT2003 development saves, which our header code calls UE1)
   and `Sounds/Announcer.uax` at 68. Identify by install folder first. No UE1
   game wrote 70-99, so 70-99 is reported as UT2003/UT2004.
-- **Unreal II (110/2481)**: tables read, but maps (`compact index ... 5
-  bytes` at offset 782) and textures (negative mip width) do not; U2 object
-  data has its own layout. Characters are Golem `.gem` (`LGEM` magic).
+- **Unreal II (110/2481)**: tables read; object data is below. Characters
+  are Golem `.gem` (`LGEM` magic).
 - **UT99 Bonus Pack 4 `SkeletalChars.u` holds UE1 `SkeletalMesh` exports**
   (NewXan, WarMachineBoss); our UE1 path reads only LodMesh/Mesh.
+
+## UC2, Unreal II and UC1 object data (2026-12-01)
+
+- **UC2 property tags** start with a `UseObject` byte (version >= 148). A
+  tag of `01 00000000` (UseObject set, object 0) is "None": that is how every
+  struct property's inner tag list ends (`Region` = `PointRegion` holding
+  `Zone`, `iLeaf`, `ZoneNumber`). Level URL strings use int32 lengths.
+- **UC2 actors in a state** (`RF_HasStack`) store the `FStateFrame` code
+  offset as 16 bits, not a compact index. Before this, every
+  `StaticMeshActor` in `DM-Praxis.unr` failed (399 of 1215 actors read).
+- **UC2 textures** read with the int32 indices; `T_CharacterSkins.utx` has a
+  `Format` property (8 = DXT5) and all 225 textures export. The alpha
+  channel is a mask, so diffuse PNGs look sparse in viewers that show alpha.
+- **UC2 skeletal meshes**: from version 136 one int precedes the LOD models,
+  and each `FStaticLODModel` ends with three vectors (>= 136), sections,
+  shorts, an int, an `FUC2Unk1` vertex block (licensee 0: 64-byte items, 3+3+1+1+8
+  ints) and `FUC2Unk2` groups (>= 128). The base `Points`/`Wedges`/
+  `Triangles`/`VertInfluences` are present, so geometry comes from them. All
+  22 meshes in `K_Female.ukx` convert. Mesh texture refs are null; the skin
+  is the skin package's `<Mesh>_Diffuse` (5 of 22 match by name).
+- **UC2 animation (>= 147)**: `FNamedBone` adds a vector (>= 130) and byte
+  (>= 132). Moves are a byte buffer (`DataSize`, plus a flag on licensee 1
+  meaning "in an .xpr"), then the motion chunk headers (analog tracks carry
+  only `Flags`, flex tracks only their type), then per array its byte size;
+  keys come from the buffer in the same order. Type 4 maps to 3 from
+  version 130. 197 sequences read from `K_Female.ukx`; frame 0 quaternions
+  sit within 0.01 (median 1 - |dot|) of the bind pose.
+- **UC2 static meshes** add `f120, VectorScale, 4 ints` (>= 135) and
+  `VectorBase` (>= 137) after the second bounding box. On licensee 0 the
+  streams are the plain UT2004 ones (UE Viewer's int-packed reading is for
+  licensee 1, and it then loads geometry from `.xpr`). Index buffers are
+  triangle strips; `NumFaces` counts indices. Read as lists they leave half
+  the faces missing; as strips the `DM-Praxis.unr` tube closes.
+- **Unreal II** textures carry one extra byte (equal to `TextureType`)
+  between the properties and the mip array. BSP nodes have 16 more bytes
+  after `ExclusiveSphereBound` (zero in `PD_Hell.un2`). Version-110 static
+  meshes already use the version-112 layout (`AsteroidA` reads 479 verts,
+  800 tris).
+- **UC1 textures** ship the 64x64 top mip with zero bytes; start at the first
+  mip with data (as UE Viewer does for `DemoPlayerSkins.utx`).
+- **UC1 animation keys** are shorts: quaternions / 16383, positions / 100
+  (UE Viewer `AnalogTrack::SerializeUC1`). Not yet checked on the
+  `XBoxGame.umd` packages.
+- **Golem `.gem`** (`Aida.gem`): `LGEM`, version 1, file size, then five
+  (count, offset) pairs; 48-byte records from offset 128 look like animation
+  entries (30 fps), and a NUL-separated name table sits near the end
+  (`Base`, `IdleWaitBreathe02`, `walkfrwd01`). Not decoded.
 
 ## UE2 (UT2004 / UC2) characters
 

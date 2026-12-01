@@ -166,6 +166,13 @@ impl PackageHeader {
             && matches!(self.licensee_version, 28 | 30)
     }
 
+    /// Unreal II: The Awakening (version 110, licensee 2481).
+    pub fn is_unreal2(&self) -> bool {
+        self.generation == EngineGeneration::Ue2
+            && self.version == 110
+            && self.licensee_version == 2481
+    }
+
     pub fn parse(r: &mut BinaryReader) -> Result<Self> {
         let tag_offset = r.position();
         let raw_tag = r.read_u32()?;

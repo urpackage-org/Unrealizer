@@ -422,8 +422,23 @@ fn resolve_slot_textures(
     closure.materials = Vec::with_capacity(slot_count);
 
     for (i, slot) in closure.character.mesh.materials.iter().enumerate() {
-        let tex_name = object_name(pkg, ObjectRef::from_raw(slot.texture_ref));
-        let resolved = resolve_texture(&tex_name, pkg, data, skin_packages);
+        let mut tex_name = object_name(pkg, ObjectRef::from_raw(slot.texture_ref));
+        let mut resolved = resolve_texture(&tex_name, pkg, data, skin_packages);
+        // UC2 meshes keep no skin reference (the character class assigns it),
+        // so try the skin package's `<Mesh>_Diffuse` / `<Mesh>` texture.
+        if resolved.is_none() && slot.texture_ref == 0 && i == 0 {
+            let mesh = closure.character.mesh.name.clone();
+            for candidate in [format!("{mesh}_Diffuse"), mesh] {
+                if let Some(t) = resolve_texture(&candidate, pkg, data, skin_packages) {
+                    closure
+                        .report
+                        .defaulted(format!("skin {} matched by mesh name", t.name));
+                    tex_name = t.name.clone();
+                    resolved = Some(t);
+                    break;
+                }
+            }
+        }
         let status = if resolved.is_some() {
             "resolved"
         } else {

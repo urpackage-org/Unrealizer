@@ -18,7 +18,9 @@ A 3D asset viewer with an Unreal-editor look ships as `unrealizer-viewer`
 ([docs/viewer](docs/viewer/README.md)).
 A Blender add-on imports packages through the CLI with skeletons, animations and
 textures ([blender/](blender/README.md)).
-Post-v1: Nanite, IoStore, ACL, UE3 material graphs.
+UE4/UE5 games: meshes, skeletal meshes, textures and map layouts convert straight from
+`.pak`/`.utoc` archives with `--game` ([docs/ue4-ue5.md](docs/ue4-ue5.md)); animations are next.
+Post-v1: Nanite, ACL, UE3 material graphs.
 Prototype: character part mixer ([docs/character-mixer.md](docs/character-mixer.md)) builds a
 character from regions of others and installs glTF into UE5 projects, or UT2004 sources
 built by the game's `ucc make`; UT99/UT3/UT4 installs are blocked on their package writers.
@@ -66,6 +68,8 @@ cargo run -p unrealizer-cli -- convert <src> --to ue45 -o out.uasset
 cargo run -p unrealizer-cli -- convert <ukx> --to gltf --asset <Mesh> --skins <utx> -o out-dir/
 cargo run -p unrealizer-cli -- export <pkg> -o out.gltf
 cargo run -p unrealizer-cli -- export-mesh <pkg> -o out.gltf   # or .fbx
+cargo run -p unrealizer-cli -- --game <Paks> [--ue 4.15] export-mesh /Game/X/SK_Y -o out.gltf  # UE4/UE5 from .pak/.utoc (docs/ue4-ue5.md)
+cargo run -p unrealizer-cli -- unpack <Paks|x.pak|x.utoc> -o files/ [--list] [--filter Text] [--aes-key K]
 cargo run --release -p unrealizer-cli -- batch <install-or-mod-dir> -o out-dir/ [--check]  # convert everything, with a report (docs/batch.md)
 cargo run --release -p unrealizer-viewer -- [folder|package|.gltf]  # 3D viewer
 python3 -m unittest discover blender/tests    # Blender add-on CLI layer (blender/README.md)

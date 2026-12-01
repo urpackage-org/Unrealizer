@@ -30,6 +30,7 @@ cargo run -p unrealizer-cli -- convert <Map.unr> --to gltf [--search <dir>] -o <
 cargo run -p unrealizer-cli -- export-sound <pkg> -o out.wav
 cargo run -p unrealizer-cli -- mix <recipe.json> -o <out-dir> [--install <dir>]  # Character part mixer (docs/character-mixer.md)
 cargo run -p unrealizer-cli -- games [<dir>...]                  # Detected game installs + install support
+cargo run -p unrealizer-cli -- recipe check|gallery ...          # Shareable recipes (docs/recipes/README.md)
 cargo run -p unrealizer-cli -- batch <dir> -o <out-dir>          # .utx → PNG
 cargo run --release -p unrealizer-viewer -- [folder|package|.gltf]  # 3D viewer GUI (docs/viewer)
 python3 scripts/probe-package.py <package>     # Raw header/tables (does not use our parser)

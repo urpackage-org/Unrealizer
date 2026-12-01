@@ -9,34 +9,37 @@ use anyhow::{bail, Context};
 use unrealizer_core::export::encode_texture_png;
 use unrealizer_core::export::gltf::{closure_texture_files, export_closure};
 use unrealizer_core::games::{
-    apply_install, identify, plan_character_install, sanitize_name, GameInstall,
+    apply_install, default_steam_roots, detect_installs, identify, plan_character_install,
+    sanitize_name, GameInstall,
 };
-use unrealizer_core::mixer::{load_source, mix, MixRecipe};
+use unrealizer_core::mixer::{load_source, mix};
+use unrealizer_core::recipe_file::{resolve_paths, RecipeFile};
 
 pub fn run(
     recipe_path: &Path,
     output: &Path,
     install: Option<&Path>,
+    game_dirs: &[PathBuf],
     overwrite: bool,
     json: bool,
 ) -> anyhow::Result<()> {
     let text = std::fs::read_to_string(recipe_path)
         .with_context(|| format!("failed to read {}", recipe_path.display()))?;
-    let mut recipe: MixRecipe = serde_json::from_str(&text)
+    let mut file = RecipeFile::parse(&text)
         .with_context(|| format!("invalid recipe {}", recipe_path.display()))?;
 
-    // Relative package paths are relative to the recipe file.
+    // `ut2004:...` paths resolve against detected installs; other relative
+    // paths are relative to the recipe file.
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let installs = detect_installs(&default_steam_roots(&home), game_dirs);
     let recipe_dir = recipe_path.parent().unwrap_or(Path::new("."));
-    for src in recipe.sources.values_mut() {
-        if src.package.is_relative() {
-            src.package = recipe_dir.join(&src.package);
-        }
-        for skin in &mut src.skins {
-            if skin.is_relative() {
-                *skin = recipe_dir.join(&*skin);
-            }
-        }
-    }
+    resolve_paths(&mut file, recipe_dir, &installs)?;
+    let recipe = file
+        .character()
+        .with_context(|| format!("invalid recipe {}", recipe_path.display()))?;
 
     let mut closures = HashMap::new();
     for (id, src) in &recipe.sources {

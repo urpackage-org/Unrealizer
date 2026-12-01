@@ -99,7 +99,7 @@ enum Command {
     },
     /// Build a character from parts of others (see docs/character-mixer.md)
     Mix {
-        /// Mix recipe JSON: name, base source, region picks, source packages
+        /// Recipe file (*.recipe.json, docs/recipes/README.md) or bare mix recipe JSON
         recipe: PathBuf,
         /// Output folder for the glTF, textures and mix-report.json
         #[arg(short, long)]
@@ -107,14 +107,34 @@ enum Command {
         /// Also install into this game folder or UE5 project
         #[arg(long)]
         install: Option<PathBuf>,
+        /// Game install folder for `ut2004:`-style paths when Steam detection misses it (repeatable)
+        #[arg(long = "game-dir")]
+        game_dirs: Vec<PathBuf>,
         /// Replace files that already exist in the install
         #[arg(long)]
         overwrite: bool,
+    },
+    /// Check shareable recipe files, or build a gallery page from a folder of them
+    Recipe {
+        #[command(subcommand)]
+        action: RecipeAction,
     },
     /// List detected game installs (Steam + given folders) and character install support
     Games {
         /// Extra install or UE5 project folders to check
         paths: Vec<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RecipeAction {
+    /// Report anything that would stop someone else from using these recipes
+    Check { files: Vec<PathBuf> },
+    /// Write a static HTML gallery of every *.recipe.json under a folder
+    Gallery {
+        dir: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
     },
 }
 
@@ -155,8 +175,20 @@ fn main() -> anyhow::Result<()> {
             recipe,
             output,
             install,
+            game_dirs,
             overwrite,
-        } => commands::mix::run(&recipe, &output, install.as_deref(), overwrite, cli.json),
+        } => commands::mix::run(
+            &recipe,
+            &output,
+            install.as_deref(),
+            &game_dirs,
+            overwrite,
+            cli.json,
+        ),
+        Command::Recipe { action } => match action {
+            RecipeAction::Check { files } => commands::recipe::check(&files, cli.json),
+            RecipeAction::Gallery { dir, output } => commands::recipe::gallery(&dir, &output),
+        },
         Command::Games { paths } => commands::games::run(&paths, cli.json),
         Command::ExportTexture {
             package,

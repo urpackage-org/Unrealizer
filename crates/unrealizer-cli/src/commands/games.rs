@@ -45,6 +45,9 @@ pub fn run(paths: &[PathBuf], json: bool) -> anyhow::Result<()> {
                 FileStatus::Blocked(why) => println!("  blocked  {} ({why})", f.path.display()),
             }
         }
+        for (i, step) in plan.build_steps.iter().enumerate() {
+            println!("  then {}: {step}", i + 1);
+        }
         for note in &plan.notes {
             println!("  note: {note}");
         }

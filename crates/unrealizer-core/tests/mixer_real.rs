@@ -113,6 +113,19 @@ fn head_swap_between_ut2004_characters() {
     );
     // The new head sits on Merc's head bone (both are 31-bone Biped rigs, so
     // the rebind is close to identity).
+    // The neck seam is welded: most of the cut ring snapped together.
+    let weld = m
+        .report
+        .decisions
+        .iter()
+        .find(|d| d.message.starts_with("welded"))
+        .expect("weld note");
+    let nums: Vec<usize> = weld
+        .message
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|t| t.parse().ok())
+        .collect();
+    assert!(nums[0] >= 10 && nums[1] < nums[0], "{}", weld.message);
     let head = centroid_on(&m.character, "Bip01 Head");
     let base_head = centroid_on(&merc.character, "Bip01 Head");
     assert!(dist(head, base_head) < 5.0, "{head:?} vs {base_head:?}");

@@ -143,7 +143,8 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
         .exports
         .iter()
         .any(|e| export_class_name(&pkg, e).eq_ignore_ascii_case("Level"));
-    if is_map && object.is_none() {
+    let ue45 = matches!(generation, EngineGeneration::Ue4 | EngineGeneration::Ue5);
+    if is_map && object.is_none() && !ue45 {
         return load_map(path, &pkg, &data, source);
     }
     let wants_static = object.is_some_and(|o| o.class.eq_ignore_ascii_case("StaticMesh"));
@@ -208,9 +209,39 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
                 &[],
             ))
         }
+        EngineGeneration::Ue4 | EngineGeneration::Ue5 => load_ue45(path, object, source),
         other => bail!(
             "{other} mesh preview is not implemented yet (the core has no {other} mesh reader)"
         ),
+    }
+}
+
+/// A cooked UE4/UE5 static or skeletal mesh (the named export, else the
+/// first mesh). Unversioned files need UNREALIZER_UE_VERSION (and
+/// UNREALIZER_USMAP for unversioned properties).
+fn load_ue45(path: &Path, object: Option<&PackageEntry>, source: String) -> anyhow::Result<ViewMesh> {
+    use unrealizer_core::assets::ue45;
+    let p = unrealizer_core::archive::LoadedPackage::open(path)
+        .with_context(|| format!("failed to open {}", path.display()))?;
+    let export = p
+        .package
+        .exports
+        .iter()
+        .find(|e| {
+            let class = export_class_name(&p.package, e);
+            let mesh = class == "StaticMesh" || class == "SkeletalMesh";
+            mesh && object.is_none_or(|o| o.name == e.object_name)
+        })
+        .with_context(|| format!("no static or skeletal mesh in {}", path.display()))?;
+    if export_class_name(&p.package, export) == "SkeletalMesh" {
+        let mesh = ue45::skeletal_mesh::read_skeletal_mesh(&p.package, export, &p.data, p.bulk.as_deref())?;
+        let mut character = IrCharacter::new(mesh.name.clone());
+        character.skeleton = mesh.skeleton.clone();
+        character.mesh = mesh;
+        Ok(from_character(&character, AssetKind::Character, source, &[]))
+    } else {
+        let mesh = ue45::static_mesh::read_static_mesh(&p.package, export, &p.data, p.bulk.as_deref())?;
+        Ok(ViewMesh::from_ir(&mesh, AssetKind::StaticMesh, source, &[]))
     }
 }
 
@@ -615,6 +646,18 @@ mod tests {
         let mesh = load(&path, None).unwrap();
         assert!(mesh.triangle_count() > 0);
         assert_eq!(mesh.normals.len(), mesh.positions.len());
+    }
+
+    #[test]
+    fn loads_cooked_ue4_skeletal_mesh() {
+        let path = asset("ue4/cooked/CodeVein/SK_Inner_Female1.uasset");
+        if !path.exists() {
+            return;
+        }
+        use unrealizer_core::package::ue_version::{set_default, ue};
+        set_default(Some(ue(4, 18)));
+        let view = load(&path, None).unwrap();
+        assert!(view.skin.is_some());
     }
 
     #[test]

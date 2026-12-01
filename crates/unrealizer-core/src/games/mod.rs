@@ -5,12 +5,16 @@
 //! files will land where (and which are still blocked on a missing writer)
 //! before anything touches their game folder.
 
+pub mod catalog;
+
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 
 use crate::error::{ParseError, Result};
+
+pub mod ut2004;
 
 /// A game (or engine project) a character can be installed into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -215,9 +219,14 @@ pub struct InstallPlan {
     pub root: PathBuf,
     pub character: String,
     pub files: Vec<PlannedFile>,
+    /// Folder (relative to the root) that owns the character's own files;
+    /// extra payloads (textures) may only be written below it.
+    pub content_dir: PathBuf,
     /// True when every file is ready and the game picks the character up
-    /// without any editor step.
+    /// without any editor or build step.
     pub playable_after_install: bool,
+    /// What the user (or a later automated step) runs after the files land.
+    pub build_steps: Vec<String>,
     pub notes: Vec<String>,
 }
 
@@ -275,23 +284,23 @@ pub fn plan_character_install(install: &GameInstall, character: &str) -> Install
         Game::Ut2004 => (
             vec![
                 file(
-                    format!("Animations/{name}.ukx"),
-                    "skeletal mesh + animations",
-                    blocked("UE2 .ukx package"),
+                    format!("{name}/Classes/{name}.uc"),
+                    "#exec import script: mesh, skins, default animation",
+                    FileStatus::Ready,
                 ),
                 file(
-                    format!("Textures/{name}Skins.utx"),
-                    "body and face skins",
-                    blocked("UE2 .utx package"),
+                    format!("{name}/Models/{name}.psk"),
+                    "skeletal mesh (ActorX)",
+                    FileStatus::Ready,
                 ),
                 file(
                     format!("System/{name}.upl"),
                     "player record for the character menu",
-                    FileStatus::Blocked("written together with the .ukx it points at".into()),
+                    FileStatus::Ready,
                 ),
             ],
-            true,
-            vec![],
+            false,
+            vec!["UT2004's own compiler builds the package (mesh LOD data is engine-generated), so the character needs one ucc make run before it shows up".into()],
         ),
         Game::Ut3 => (
             vec![file(
@@ -332,18 +341,32 @@ pub fn plan_character_install(install: &GameInstall, character: &str) -> Install
         }
     };
     let ready = !files.is_empty() && files.iter().all(|f| f.status == FileStatus::Ready);
+    let content_dir = match install.game {
+        Game::Ut2004 => PathBuf::from(&name),
+        _ => files
+            .first()
+            .and_then(|f| f.path.parent())
+            .map(Path::to_path_buf)
+            .unwrap_or_default(),
+    };
+    let build_steps = match install.game {
+        Game::Ut2004 => ut2004::build_steps(&install.root, &name),
+        _ => Vec::new(),
+    };
     InstallPlan {
         game: install.game,
         root: install.root.clone(),
         character: name,
         files,
+        content_dir,
         playable_after_install: playable && ready,
+        build_steps,
         notes,
     }
 }
 
 /// Write a plan's files. `payloads` maps each planned relative path to its
-/// bytes; extra payload entries under the plan's first directory (e.g.
+/// bytes; extra payload entries under the plan's `content_dir` (e.g.
 /// `textures/*.png` next to the glTF) are written too. Nothing is written
 /// unless every planned file is ready and has a payload, and existing files
 /// are only replaced when `overwrite` is set.
@@ -377,13 +400,10 @@ pub fn apply_install(
             )));
         }
     }
-    let base_dir = plan.files[0]
-        .path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_default();
+    let base_dir = &plan.content_dir;
     for rel in payloads.keys() {
-        let inside = rel.starts_with(&base_dir)
+        let planned = plan.files.iter().any(|f| &f.path == rel);
+        let inside = (planned || rel.starts_with(base_dir))
             && rel.components().all(|c| matches!(c, Component::Normal(_)));
         if !inside {
             return Err(ParseError::Unsupported(format!(
@@ -469,7 +489,7 @@ mod tests {
     fn legacy_games_are_planned_but_blocked() {
         let plan = plan_character_install(
             &GameInstall {
-                game: Game::Ut2004,
+                game: Game::Ut3,
                 root: "/g".into(),
             },
             "Night Merc!",
@@ -477,9 +497,24 @@ mod tests {
         assert_eq!(plan.character, "Night_Merc_");
         assert!(!plan.is_installable());
         assert!(!plan.playable_after_install);
-        assert!(plan.files[0].path.ends_with("Animations/Night_Merc_.ukx"));
+        assert!(plan.files[0].path.ends_with("CustomChars/Night_Merc_.upk"));
         let err = apply_install(&plan, &HashMap::new(), false).unwrap_err();
-        assert!(err.to_string().contains("UE2 .ukx"));
+        assert!(err.to_string().contains("cooked UE3"));
+    }
+
+    #[test]
+    fn ut2004_plan_needs_a_build_step() {
+        let plan = plan_character_install(
+            &GameInstall {
+                game: Game::Ut2004,
+                root: "/g".into(),
+            },
+            "NightMerc",
+        );
+        assert!(plan.is_installable());
+        assert!(!plan.playable_after_install);
+        assert_eq!(plan.content_dir, PathBuf::from("NightMerc"));
+        assert!(plan.build_steps.iter().any(|s| s.contains("ucc make")));
     }
 
     #[test]

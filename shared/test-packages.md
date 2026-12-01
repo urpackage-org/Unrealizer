@@ -16,7 +16,8 @@ refreshed by `scripts/sync-test-assets.sh`. Do not copy whole game trees here.
 | UE2 static mesh `.usx` | UT2004 `StaticMeshes/` (194) | `ue2/EffectMeshes.usx`, `GeneralStatic.usx` (v126) | glTF/FBX export works |
 | UE2 skeletal `.ukx` | UT2004 `Animations/` (47) | `HumanFemaleA.ukx`, `ue2/Cannons.ukx` | Named `MercFemaleA` closure: 39 bones; first export `MercFemaleB` is 31 |
 | UE2 player skins `.utx` | UT2004 `Textures/PlayerSkins.utx` (105 MB) | not copied | MercFemaleA slots `MercFemaleABodyA` / `MercFemaleAHeadA`. Demo package uses different names. |
-| UE2 sound `.uax` / karma `.ka` | `Sounds/`, `KarmaData/` | `ue2/PlayerFootSteps.uax`, `Human.ka` | parse |
+| UE2 sound `.uax` / karma `.ka` | `Sounds/`, `KarmaData/` | `ue2/PlayerFootSteps.uax`, `Human.ka` | all sounds → WAV |
+| Ogg Vorbis | — | `audio/sine440.ogg` (generated 0.5 s sine) | decodes to WAV |
 | UE3 Texture2D `.upk` | UT3 `CookedPC/Textures/` | `ue3/EnvyEditorResources.upk` (5× Texture2D) | tables parse; payload decode still fails |
 | UE3 StaticMesh `.upk` | UT3 `CookedPC/Environments/` | `ue3/UN_SimpleMeshes.upk` | tables parse; mesh reader not started |
 | UE3 skeletal/anim `.upk` | UT3 `CookedPC/Characters/` | `CH_Krall_Cine.upk`, `ue3/CH_AnimHuman_Hero.upk` | Krall skeletal seeks past export |

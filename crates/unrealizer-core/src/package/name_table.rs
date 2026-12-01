@@ -62,6 +62,19 @@ fn read_cstring(r: &mut BinaryReader) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Unreal Championship name entry: `u16 length`, then `length` chars and a NUL.
+fn read_uc1_name(r: &mut BinaryReader) -> Result<String> {
+    let len = r.read_u16()? as usize;
+    if len >= MAX_NAME_LEN {
+        return Err(crate::error::ParseError::InvalidData {
+            offset: r.position(),
+            message: format!("implausible UC1 name length {len}"),
+        });
+    }
+    let bytes = r.read_bytes(len + 1)?;
+    Ok(String::from_utf8_lossy(&bytes[..len]).into_owned())
+}
+
 pub fn read_name_table(
     r: &mut BinaryReader,
     header: &PackageHeader,
@@ -78,6 +91,10 @@ pub fn read_name_table(
                 // null-terminated strings; 64+ use the compact-index FString.
                 let name = if header.version < 64 {
                     read_cstring(r)?
+                } else if header.uses_uc1_names() {
+                    read_uc1_name(r)?
+                } else if header.uses_int32_indices() {
+                    read_fstring_fixed(r)?
                 } else {
                     read_fstring_compact(r)?
                 };

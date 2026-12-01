@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use crate::assets::common::export_class_name;
 use crate::assets::{level, ue1};
-use crate::error::Result;
+use crate::error::{ParseError, Result};
 use crate::ir::fidelity::FidelityReport;
 use crate::ir::level::poly_flags;
 use crate::ir::material::{translate_legacy_to_pbr, IrMaterial};
@@ -18,7 +18,7 @@ use crate::ir::{IrActor, IrBspPoly, IrLevel, IrMeshSection, IrSkeletalMesh, IrTe
 use crate::package::{ObjectRef, Package};
 
 /// File extensions the engine searches for a package name.
-const PACKAGE_EXTENSIONS: [&str; 7] = ["utx", "u", "usx", "ukx", "unr", "ut2", "uax"];
+const PACKAGE_EXTENSIONS: [&str; 8] = ["utx", "u", "usx", "ukx", "unr", "ut2", "uax", "upk"];
 
 /// Finds and caches packages by name across search directories.
 pub struct PackageSearch {
@@ -56,7 +56,7 @@ impl PackageSearch {
     }
 }
 
-fn find_package_file(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+pub(crate) fn find_package_file(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
@@ -114,6 +114,194 @@ pub struct MapClosure {
     /// `(texture name, resolved)` per slot, for the manifest.
     pub texture_status: Vec<(String, bool)>,
     pub report: FidelityReport,
+}
+
+/// A standalone static mesh (UE2 `StaticMesh`: weapon pickups, 3rd-person
+/// props) with its slot materials resolved the way a map's are.
+pub struct StaticMeshClosure {
+    pub mesh: IrSkeletalMesh,
+    pub materials: Vec<Option<IrMaterial>>,
+    pub textures: Vec<Option<IrTexture>>,
+    /// `(texture name, resolved)` per slot, for the manifest.
+    pub texture_status: Vec<(String, bool)>,
+    /// Collision triangles (indices into `mesh.vertices`); empty when the
+    /// source has none.
+    pub collision: Vec<[u32; 3]>,
+    /// Simple collision shapes (UE3 `RB_BodySetup` convex hulls and boxes).
+    pub hulls: Vec<crate::assets::ue3::static_mesh::ConvexHull>,
+}
+
+/// Load the `StaticMesh` export `name` of `pkg`, following each section's
+/// material (Shader, FinalBlend, ...) to a texture in `pkg` or in packages
+/// found through `search`.
+pub fn load_static_mesh(
+    pkg: &Package,
+    data: &[u8],
+    name: &str,
+    search: &mut PackageSearch,
+) -> Result<StaticMeshClosure> {
+    let index = pkg
+        .exports
+        .iter()
+        .position(|e| {
+            e.object_name.eq_ignore_ascii_case(name) && export_class_name(pkg, e) == "StaticMesh"
+        })
+        .ok_or_else(|| ParseError::MissingExport { name: name.into() })?;
+    let mut slots = SlotTable::default();
+    let mesh = load_placed_mesh(
+        pkg,
+        data,
+        None,
+        ObjectRef::Export(index as u32),
+        search,
+        &mut slots,
+    )
+    .ok_or_else(|| ParseError::InvalidData {
+        offset: 0,
+        message: format!("could not read StaticMesh {name}"),
+    })?;
+    Ok(StaticMeshClosure {
+        mesh,
+        materials: slots.materials,
+        textures: slots.textures,
+        texture_status: slots.status,
+        collision: Vec::new(),
+        hulls: Vec::new(),
+    })
+}
+
+/// Resolve material references (raw object refs inside `pkg`, with poly
+/// flags) to textures the way map slots are: imports are looked up through
+/// `search`, and Shader/FinalBlend/Combiner chains are followed. Returns one
+/// texture (or `None`) per input.
+pub fn resolve_material_refs(
+    pkg: &Package,
+    data: &[u8],
+    refs: &[(i32, u32)],
+    search: &mut PackageSearch,
+) -> Vec<Option<IrTexture>> {
+    let mut slots = SlotTable::default();
+    refs.iter()
+        .map(|&(r, flags)| {
+            let slot = slots.slot(None, ObjectRef::from_raw(r), flags, (pkg, data), search);
+            slots.textures[slot].clone()
+        })
+        .collect()
+}
+
+/// Load the UE3 `StaticMesh` export `name` of `pkg` with its kDOP collision
+/// triangles. Each section's material is followed to its diffuse texture,
+/// in `pkg` or, for an import, in the package `search` finds by name.
+pub fn load_ue3_static_mesh(
+    pkg: &Package,
+    data: &[u8],
+    name: &str,
+    search: &mut PackageSearch,
+) -> Result<StaticMeshClosure> {
+    use crate::assets::common::object_name;
+    use crate::assets::ue3;
+
+    let export = pkg
+        .exports
+        .iter()
+        .find(|e| {
+            e.object_name.eq_ignore_ascii_case(name) && export_class_name(pkg, e) == "StaticMesh"
+        })
+        .ok_or_else(|| ParseError::MissingExport { name: name.into() })?;
+    let ue3::static_mesh::Ue3StaticMesh {
+        mesh,
+        collision,
+        hulls,
+    } = ue3::static_mesh::parse_static_mesh(pkg, export, data)?;
+    let mut closure = StaticMeshClosure {
+        mesh,
+        materials: Vec::new(),
+        textures: Vec::new(),
+        texture_status: Vec::new(),
+        collision,
+        hulls,
+    };
+    for slot in &closure.mesh.materials {
+        let material_name = object_name(pkg, ObjectRef::from_raw(slot.texture_ref));
+        let (texture_name, resolved) =
+            ue3_diffuse(ObjectRef::from_raw(slot.texture_ref), (pkg, data), search);
+        closure.texture_status.push((
+            texture_name.unwrap_or_else(|| material_name.clone()),
+            resolved.is_some(),
+        ));
+        closure.materials.push(Some(translate_legacy_to_pbr(
+            &material_name,
+            resolved.clone(),
+            None,
+            None,
+            0,
+            false,
+        )));
+        closure.textures.push(resolved);
+    }
+    Ok(closure)
+}
+
+/// Follow UE3 material or texture reference `r` (in `map`) across packages
+/// to a diffuse texture: `(texture name if one was named, decoded texture)`.
+fn ue3_diffuse(
+    r: ObjectRef,
+    map: (&Package, &[u8]),
+    search: &mut PackageSearch,
+) -> (Option<String>, Option<IrTexture>) {
+    let mut ctx: Option<String> = None;
+    let mut r = r;
+    let mut texture_name = None;
+    for _ in 0..8 {
+        let Some((owner, index)) = locate(ctx.as_deref(), r, map, search) else {
+            break;
+        };
+        let Some((p, d)) = package_in(owner.as_deref(), map, search) else {
+            break;
+        };
+        let export = &p.exports[index];
+        if export_class_name(p, export).starts_with("Texture") {
+            texture_name = Some(export.object_name.clone());
+            return (texture_name, p.texture_by_name(&export.object_name, d).ok());
+        }
+        match crate::assets::ue3::material::diffuse_texture(p, d, index as i32 + 1) {
+            Some(next) => {
+                texture_name = Some(crate::assets::common::object_name(
+                    p,
+                    ObjectRef::from_raw(next),
+                ));
+                ctx = owner;
+                r = ObjectRef::from_raw(next);
+            }
+            None => break,
+        }
+    }
+    (texture_name, None)
+}
+
+/// Each simple collision shape of `closure` as an untextured mesh named
+/// `<prefix>_NN`. Pass `UCX_<mesh>` for UE4/5 importers (FBX, glTF) and
+/// `MCDCX_<mesh>` for UT2004's ASE importer; both read the prefix as a
+/// convex collision hull.
+pub fn collision_meshes(closure: &StaticMeshClosure, prefix: &str) -> Vec<IrSkeletalMesh> {
+    closure
+        .hulls
+        .iter()
+        .enumerate()
+        .map(|(i, hull)| {
+            let mut mesh = IrSkeletalMesh::new(format!("{prefix}_{i:02}"));
+            for &p in &hull.vertices {
+                mesh.add_vertex(IrVertex::new(p, [0.0, 0.0]));
+            }
+            mesh.indices = hull.triangles.iter().flatten().copied().collect();
+            mesh.sections.push(IrMeshSection {
+                material_index: -1,
+                first_index: 0,
+                index_count: mesh.indices.len() as u32,
+            });
+            mesh
+        })
+        .collect()
 }
 
 /// Load a map package's level and resolve its textures and actor meshes.
@@ -836,6 +1024,29 @@ pub fn default_search_dirs(map_path: &Path, extra: &[PathBuf]) -> Vec<PathBuf> {
             .collect();
         found.sort();
         dirs.extend(found);
+    }
+    // UE3 cooked content: every folder under the `Cooked*` ancestor
+    // (`CookedPC/Environments`, `CookedPC/Characters`, ...).
+    if let Some(cooked) = map_path.ancestors().find(|a| {
+        a.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().starts_with("cooked"))
+    }) {
+        let mut stack = vec![cooked.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            if !dirs.contains(&dir) {
+                dirs.push(dir.clone());
+            }
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                let mut sub: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                sub.sort();
+                stack.extend(sub.into_iter().rev());
+            }
+        }
     }
     dirs
 }

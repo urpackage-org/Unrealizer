@@ -1086,6 +1086,98 @@ fn convert_to_gltf_writes_a_ue1_map_folder() {
 }
 
 #[test]
+fn convert_to_gltf_writes_a_ue2_static_mesh_folder() {
+    // A shipped UT2004 static mesh; its texture package is not in
+    // test-assets, so the one material slot is reported unresolved.
+    let source =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue2/GeneralStatic.usx");
+    let out_dir = temp_file("static-mesh-gltf");
+    let _ = std::fs::remove_dir_all(&out_dir);
+
+    let out = Command::new(bin())
+        .args(["--json", "convert"])
+        .arg(&source)
+        .args(["--asset", "SkyBoxCylinder", "--to", "gltf", "-o"])
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary["vertices"], 48);
+    assert_eq!(summary["images_unresolved"], 1);
+    let gltf: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(out_dir.join("SkyBoxCylinder.gltf")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(gltf["meshes"].as_array().unwrap().len(), 1);
+    assert!(gltf.get("skins").is_none());
+}
+
+#[test]
+fn convert_to_gltf_writes_a_ue3_static_mesh_with_collision() {
+    // A UT3 (v512) static mesh: 12 render triangles, 12 kDOP collision
+    // triangles, and its RB_BodySetup convex hull (8 corners, 12 triangles)
+    // as a `UCX_` mesh node.
+    let source =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue3/UN_SimpleMeshes.upk");
+    let out_dir = temp_file("ue3-static-mesh-gltf");
+    let _ = std::fs::remove_dir_all(&out_dir);
+
+    let out = Command::new(bin())
+        .args(["--json", "convert"])
+        .arg(&source)
+        .args(["--asset", "TexPropCube_Dup", "--to", "gltf", "-o"])
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary["vertices"], 48);
+    assert_eq!(summary["collision_triangles"], 12);
+    assert_eq!(summary["collision_hulls"], 1);
+    let gltf: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(out_dir.join("TexPropCube_Dup.gltf")).unwrap(),
+    )
+    .unwrap();
+    let names: Vec<&str> = gltf["meshes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["TexPropCube_Dup", "UCX_TexPropCube_Dup_00"]);
+    let collision = &gltf["meshes"][1]["primitives"][0];
+    assert!(collision.get("material").is_none());
+    let index_accessor = collision["indices"].as_u64().unwrap() as usize;
+    assert_eq!(gltf["accessors"][index_accessor]["count"], 36);
+    // The hull wraps the cube: same bounds as the render mesh.
+    let bounds = |mesh: usize| {
+        let a = gltf["meshes"][mesh]["primitives"][0]["attributes"]["POSITION"]
+            .as_u64()
+            .unwrap() as usize;
+        ["min", "max"].map(|k| {
+            gltf["accessors"][a][k]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap())
+                .collect::<Vec<_>>()
+        })
+    };
+    for (r, h) in bounds(0).iter().flatten().zip(bounds(1).iter().flatten()) {
+        assert!((r - h).abs() < 0.001, "render {r} vs hull {h}");
+    }
+}
+
+#[test]
 fn export_texture_from_real_ue1_package() {
     // Real UT99 texture package: 7 UPalette + 7 UTexture exports. The first
     // Texture export is `t_blue`, a 256x256 P8 texture with a 9-level mip
@@ -1116,4 +1208,74 @@ fn export_texture_from_real_ue1_package() {
 
     let png = std::fs::read(&output).unwrap();
     assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+}
+
+#[test]
+fn mix_builds_a_weapon_from_a_weapon_recipe() {
+    // Unreal Mission Pack: the CAR with the rocket launcher's barrel, firing
+    // the rocket launcher's rockets and the grenade launcher's grenades.
+    let upak = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue1/UPak.u");
+    let recipe = temp_file("rocket-car.recipe.json");
+    std::fs::write(
+        &recipe,
+        serde_json::to_vec(&serde_json::json!({
+            "name": "RocketCAR",
+            "base": "car",
+            "parts": [{ "source": "rl", "parts": ["barrel"] }],
+            "fire_modes": [
+                { "mode": "primary", "projectile": "rocket", "overrides": { "damage": 120 } },
+                { "mode": "alt", "projectile": "grenade" }
+            ],
+            "sources": {
+                "car": { "package": upak, "class": "CARifle" },
+                "rl": { "package": upak, "class": "RocketLauncher" }
+            },
+            "projectiles": {
+                "rocket": { "package": upak, "class": "UPakRocket" },
+                "grenade": { "package": upak, "class": "GLGrenade" }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let out_dir = temp_file("rocket-car");
+    let _ = std::fs::remove_dir_all(&out_dir);
+    let out = Command::new(bin())
+        .args(["--json", "mix"])
+        .arg(&recipe)
+        .arg("-o")
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary["kind"], "weapon");
+    assert_eq!(summary["parts"]["barrel"], "rl");
+    assert_eq!(summary["fire_modes"][0]["properties"]["damage"], 120.0);
+    for f in [
+        "RocketCAR.gltf",
+        "weapon.json",
+        "projectiles/rocket/rocketL.gltf",
+        "projectiles/grenade/Grenade.gltf",
+    ] {
+        assert!(out_dir.join(f).is_file(), "{f}");
+    }
+
+    let out = Command::new(bin())
+        .args(["--json", "weapon-info"])
+        .arg(&upak)
+        .args(["--class", "RocketLauncher"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let info: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(info["analysis"]["name"], "RL1st");
+    assert_eq!(
+        info["class"]["fire_modes"][0]["projectile_class"],
+        "UPakRocket"
+    );
 }

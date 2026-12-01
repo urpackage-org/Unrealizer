@@ -47,6 +47,10 @@ fn supported_targets() -> &'static [(&'static str, &'static str)] {
         ("fbx", "FBX 7.4 (mesh interchange)"),
         ("png", "PNG texture export"),
         ("ue45", "UE4/UE5-style package (first modern hub writer)"),
+        (
+            "ut2004",
+            "UT2004 static mesh sources (ASE + TGA + #exec script) for `ucc make`; -o is the UT2004 folder",
+        ),
     ]
 }
 
@@ -84,7 +88,23 @@ pub fn run(
         if super::convert_map::is_map(source)? {
             return super::convert_map::run(source, _output, report_path, search, json);
         }
+        let found;
+        let skins = if skins.is_empty() {
+            found = auto_skins(source);
+            for s in &found {
+                eprintln!(
+                    "using skins from {} (pass --skins to choose others)",
+                    s.display()
+                );
+            }
+            &found[..]
+        } else {
+            skins
+        };
         return run_gltf_closure(source, asset, _output, report_path, skins, json);
+    }
+    if target == "ut2004" {
+        return run_ut2004_static_mesh(source, asset, _output, json);
     }
 
     let warnings: Vec<String> = Vec::new();
@@ -307,6 +327,39 @@ pub fn run(
 /// `--to gltf`: write one folder (`<asset>.gltf`, `<asset>.bin`,
 /// `textures/<TexName>.png`, `closure.json`) from a UE2 skeletal character
 /// or a UE1 vertex-animated mesh (`LodMesh` / `Mesh`).
+/// Skin packages a UE2 game keeps next to a mesh package: for
+/// `<install>/Animations/X.ukx`, `<install>/Textures/PlayerSkins.utx`
+/// (characters) or `WeaponSkins.utx` (Weapons.ukx). Empty when not found.
+fn auto_skins(source: &Path) -> Vec<std::path::PathBuf> {
+    let ext = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext != "ukx" {
+        return Vec::new();
+    }
+    let Some(root) = source.parent().and_then(Path::parent) else {
+        return Vec::new();
+    };
+    let stem = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let wanted = if stem.contains("weapon") {
+        "WeaponSkins.utx"
+    } else {
+        "PlayerSkins.utx"
+    };
+    ["Textures", "textures"]
+        .iter()
+        .map(|d| root.join(d).join(wanted))
+        .filter(|p| p.is_file())
+        .take(1)
+        .collect()
+}
+
 fn run_gltf_closure(
     source: &Path,
     asset: Option<&str>,
@@ -316,7 +369,7 @@ fn run_gltf_closure(
     json: bool,
 ) -> anyhow::Result<()> {
     use unrealizer_core::convert::character::{
-        load_ue1_vertex_closure, load_ue2_closure, load_ue3_closure,
+        load_ue1_vertex_closure, load_ue2_closure, load_ue3_closure, resolve_ue2_slots_from_search,
     };
     use unrealizer_core::export::encode_texture_png;
     use unrealizer_core::export::gltf::{closure_texture_files, export_closure};
@@ -337,6 +390,18 @@ fn run_gltf_closure(
             source.display(),
             generation
         );
+    }
+
+    // A named StaticMesh (UE2/UE3 weapon pickups and props) goes out as a
+    // plain textured mesh plus its collision.
+    if let Some(name) = asset.filter(|n| {
+        generation != EngineGeneration::Ue1
+            && pkg.exports.iter().any(|e| {
+                e.object_name.eq_ignore_ascii_case(n)
+                    && unrealizer_core::assets::common::export_class_name(&pkg, e) == "StaticMesh"
+            })
+    }) {
+        return run_gltf_static_mesh(source, &pkg, &data, name, output_dir, json);
     }
 
     let skin_data: Vec<Vec<u8>> = skins
@@ -397,6 +462,11 @@ fn run_gltf_closure(
             asset,
             &skin_refs,
         )
+        .map(|mut closure| {
+            let dirs = unrealizer_core::convert::map::default_search_dirs(source, &[]);
+            resolve_ue2_slots_from_search(&mut closure, &pkg, &data, &dirs);
+            closure
+        })
     }
     .context("failed to load mesh closure")?;
 
@@ -485,6 +555,194 @@ fn run_gltf_closure(
     Ok(())
 }
 
+/// `--to gltf` for a UE2/UE3 `StaticMesh`: `<asset>.gltf`, `<asset>.bin`,
+/// `textures/*.png` and `closure.json` (texture manifest). Simple collision
+/// shapes (UE3 `RB_BodySetup` hulls), when the source has them, are
+/// `UCX_<asset>_NN` nodes.
+fn run_gltf_static_mesh(
+    source: &Path,
+    pkg: &unrealizer_core::package::Package,
+    data: &[u8],
+    name: &str,
+    output_dir: &Path,
+    json: bool,
+) -> anyhow::Result<()> {
+    use unrealizer_core::convert::map::{
+        collision_meshes, default_search_dirs, load_static_mesh, load_ue3_static_mesh,
+        PackageSearch,
+    };
+    use unrealizer_core::export::encode_texture_png;
+    use unrealizer_core::export::gltf::export_level;
+    use unrealizer_core::package::EngineGeneration;
+
+    let mut search = PackageSearch::new(default_search_dirs(source, &[]));
+    let closure = if pkg.header.generation == EngineGeneration::Ue3 {
+        load_ue3_static_mesh(pkg, data, name, &mut search)
+    } else {
+        load_static_mesh(pkg, data, name, &mut search)
+    }
+    .with_context(|| format!("failed to load StaticMesh {name}"))?;
+    let mut meshes = vec![closure.mesh.clone()];
+    meshes.extend(collision_meshes(&closure, &format!("UCX_{name}")));
+    std::fs::create_dir_all(output_dir.join("textures"))
+        .with_context(|| format!("failed to create {}", output_dir.display()))?;
+    let gltf_path = output_dir.join(format!("{name}.gltf"));
+    let bin_name = format!("{name}.bin");
+    let doc = export_level(
+        name,
+        &meshes,
+        &[],
+        &[],
+        &closure.materials,
+        &closure.textures,
+        &bin_name,
+        "textures",
+    )
+    .context("failed to build glTF document")?;
+    std::fs::write(&gltf_path, &doc.json)
+        .with_context(|| format!("failed to write {}", gltf_path.display()))?;
+    std::fs::write(output_dir.join(&bin_name), &doc.bin)?;
+    let mut written = std::collections::HashSet::new();
+    for texture in closure.textures.iter().flatten() {
+        if written.insert(texture.name.clone()) {
+            let png = encode_texture_png(texture).context("failed to encode texture PNG")?;
+            std::fs::write(
+                output_dir
+                    .join("textures")
+                    .join(format!("{}.png", texture.name)),
+                png,
+            )?;
+        }
+    }
+    let resolved = closure.texture_status.iter().filter(|(_, ok)| *ok).count();
+    let unresolved = closure.texture_status.len() - resolved;
+    let textures: Vec<serde_json::Value> = closure
+        .texture_status
+        .iter()
+        .map(|(n, ok)| serde_json::json!({ "texture": n, "resolved": ok }))
+        .collect();
+    serde_json::to_writer_pretty(
+        std::fs::File::create(output_dir.join("closure.json"))?,
+        &serde_json::json!({
+            "static_mesh": name,
+            "textures": textures,
+            "collision_triangles": closure.collision.len(),
+            "collision_hulls": closure.hulls.len(),
+        }),
+    )?;
+    if json {
+        let out = serde_json::json!({
+            "source": source.display().to_string(),
+            "target": "gltf",
+            "asset": name,
+            "status": "ok",
+            "output": gltf_path.display().to_string(),
+            "vertices": closure.mesh.vertices.len(),
+            "collision_triangles": closure.collision.len(),
+            "collision_hulls": closure.hulls.len(),
+            "images_resolved": resolved,
+            "images_unresolved": unresolved,
+        });
+        serde_json::to_writer_pretty(std::io::stdout(), &out)?;
+        std::io::stdout().write_all(b"\n")?;
+    } else {
+        println!("\nunrealizer convert --to gltf");
+        println!("  output: {}", gltf_path.display());
+        println!(
+            "  {} vertices, {} triangles, {} collision triangles, {} collision hull(s), static mesh, {} image(s) resolved, {} unresolved",
+            closure.mesh.vertices.len(),
+            closure.mesh.indices.len() / 3,
+            closure.collision.len(),
+            closure.hulls.len(),
+            resolved,
+            unresolved,
+        );
+    }
+    Ok(())
+}
+
+/// `--to ut2004` for a UE2/UE3 `StaticMesh`: write the sources `ucc make`
+/// imports into `output` (the UT2004 folder): `<Pkg>/Models/<Mesh>.ase`,
+/// `<Pkg>/Textures/*.tga`, `<Pkg>/Classes/<Pkg>.uc`. The package is
+/// `<Mesh>Pkg`, so its class does not share the mesh's name. Existing files
+/// are left alone.
+fn run_ut2004_static_mesh(
+    source: &Path,
+    asset: Option<&str>,
+    output: &Path,
+    json: bool,
+) -> anyhow::Result<()> {
+    use unrealizer_core::convert::map::{
+        default_search_dirs, load_static_mesh, load_ue3_static_mesh, PackageSearch,
+    };
+    use unrealizer_core::games::{sanitize_name, ut2004};
+    use unrealizer_core::package::{EngineGeneration, Package};
+
+    let Some(name) = asset else {
+        bail!("--to ut2004 needs --asset <StaticMesh name>");
+    };
+    let data =
+        std::fs::read(source).with_context(|| format!("failed to read {}", source.display()))?;
+    let pkg =
+        Package::parse(&data).with_context(|| format!("failed to parse {}", source.display()))?;
+    let mut search = PackageSearch::new(default_search_dirs(source, &[]));
+    let closure = match pkg.header.generation {
+        EngineGeneration::Ue3 => load_ue3_static_mesh(&pkg, &data, name, &mut search),
+        EngineGeneration::Ue2 => load_static_mesh(&pkg, &data, name, &mut search),
+        other => bail!(
+            "--to ut2004 reads UE2/UE3 StaticMesh exports; {} is {other}",
+            source.display()
+        ),
+    }
+    .with_context(|| format!("failed to load StaticMesh {name}"))?;
+    let package = format!("{}Pkg", sanitize_name(name));
+    let files = ut2004::static_mesh_files(&closure, &package);
+    let mut written = Vec::new();
+    let mut skipped = Vec::new();
+    let mut paths: Vec<_> = files.keys().collect();
+    paths.sort();
+    for rel in paths {
+        let dest = output.join(rel);
+        if dest.exists() {
+            skipped.push(dest.display().to_string());
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&dest, &files[rel])
+            .with_context(|| format!("failed to write {}", dest.display()))?;
+        written.push(dest.display().to_string());
+    }
+    let steps = ut2004::static_mesh_build_steps(&package, &sanitize_name(&closure.mesh.name));
+    if json {
+        let out = serde_json::json!({
+            "source": source.display().to_string(),
+            "target": "ut2004",
+            "asset": name,
+            "package": package,
+            "written": written,
+            "skipped_existing": skipped,
+            "build_steps": steps,
+        });
+        serde_json::to_writer_pretty(std::io::stdout(), &out)?;
+        std::io::stdout().write_all(b"\n")?;
+    } else {
+        println!("\nunrealizer convert --to ut2004");
+        for w in &written {
+            println!("  wrote {w}");
+        }
+        for s in &skipped {
+            println!("  kept existing {s}");
+        }
+        println!("\nnext steps:");
+        for (i, s) in steps.iter().enumerate() {
+            println!("  {}. {s}", i + 1);
+        }
+    }
+    Ok(())
+}
+
 fn printer(
     source: &Path,
     target: &str,
@@ -540,6 +798,18 @@ mod tests {
         assert!(names.contains(&"fbx"));
         assert!(names.contains(&"ue45"));
         assert!(names.contains(&"png"));
+    }
+
+    #[test]
+    fn auto_skins_finds_the_install_skin_package() {
+        let root = std::env::temp_dir().join(format!("autoskins-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Animations")).unwrap();
+        std::fs::create_dir_all(root.join("Textures")).unwrap();
+        std::fs::write(root.join("Textures/PlayerSkins.utx"), b"").unwrap();
+        let found = auto_skins(&root.join("Animations/HumanMaleA.ukx"));
+        assert_eq!(found, vec![root.join("Textures/PlayerSkins.utx")]);
+        assert!(auto_skins(&root.join("Animations/Weapons.ukx")).is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

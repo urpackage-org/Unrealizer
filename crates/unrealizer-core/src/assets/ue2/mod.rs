@@ -86,6 +86,26 @@ pub fn read_character_named(
     Ok(character)
 }
 
+/// Name of the `MeshAnimation` export a skeletal mesh links to (its default
+/// animation set), if it links to one in the same package.
+pub fn mesh_animation_name(pkg: &Package, data: &[u8], mesh_name: &str) -> Result<Option<String>> {
+    let export = pkg
+        .exports
+        .iter()
+        .find(|e| {
+            e.object_name.eq_ignore_ascii_case(mesh_name)
+                && export_class_name(pkg, e).eq_ignore_ascii_case("SkeletalMesh")
+        })
+        .ok_or_else(|| ParseError::MissingExport {
+            name: mesh_name.to_string(),
+        })?;
+    let (_, animation_ref) = mesh::parse_skeletal_mesh(pkg, export, data)?;
+    Ok((animation_ref > 0)
+        .then(|| pkg.exports.get((animation_ref - 1) as usize))
+        .flatten()
+        .map(|e| e.object_name.clone()))
+}
+
 /// Read just the skeletal mesh (for standalone mesh export).
 pub fn read_skeletal_mesh(pkg: &Package, data: &[u8]) -> Result<crate::ir::IrSkeletalMesh> {
     let export = find_export(pkg, "SkeletalMesh")?;

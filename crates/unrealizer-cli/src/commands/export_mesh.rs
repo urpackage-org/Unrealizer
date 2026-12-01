@@ -4,9 +4,10 @@ use anyhow::{bail, Context};
 use unrealizer_core::assets::common::export_class_name;
 use unrealizer_core::assets::{ue2, ue45};
 use unrealizer_core::export::{fbx, gltf};
+use unrealizer_core::ir::IrCharacter;
 use unrealizer_core::package::{EngineGeneration, Package};
 
-/// Export a standalone static mesh (UE2, cooked UE4/UE5) to FBX 7.4 or glTF 2.0.
+/// Export a standalone mesh (UE2 static mesh; cooked UE4/UE5 static or skeletal mesh) to FBX 7.4 or glTF 2.0.
 /// Format follows the output extension (`.gltf` / `.fbx`, default FBX).
 pub fn run(package_path: &Path, output: &Path) -> anyhow::Result<()> {
     let (package, raw) = Package::open(package_path)
@@ -16,14 +17,18 @@ pub fn run(package_path: &Path, output: &Path) -> anyhow::Result<()> {
         EngineGeneration::Ue2 => ue2::read_static_mesh(&package, &raw)
             .with_context(|| format!("failed to read static mesh from {}", package_path.display()))?,
         EngineGeneration::Ue4 | EngineGeneration::Ue5 => {
-            let export = package
-                .exports
-                .iter()
-                .find(|e| export_class_name(&package, e) == "StaticMesh")
-                .context("no StaticMesh export in this package")?;
             let ubulk = std::fs::read(package_path.with_extension("ubulk")).ok();
-            ue45::static_mesh::read_static_mesh(&package, export, &raw, ubulk.as_deref())
-                .with_context(|| format!("failed to read static mesh from {}", package_path.display()))?
+            let found = package.exports.iter().find_map(|e| {
+                let class = export_class_name(&package, e);
+                matches!(class.as_str(), "StaticMesh" | "SkeletalMesh").then_some((e, class))
+            });
+            let (export, class) = found.context("no StaticMesh or SkeletalMesh export in this package")?;
+            if class == "SkeletalMesh" {
+                ue45::skeletal_mesh::read_skeletal_mesh(&package, export, &raw, ubulk.as_deref())
+            } else {
+                ue45::static_mesh::read_static_mesh(&package, export, &raw, ubulk.as_deref())
+            }
+            .with_context(|| format!("failed to read {class} from {}", package_path.display()))?
         }
         other => bail!(
             "mesh export for {other} via this command is not implemented yet (UE2 and UE4/UE5 static meshes; use `export` for UE1-3 characters)"
@@ -46,8 +51,16 @@ pub fn run(package_path: &Path, output: &Path) -> anyhow::Result<()> {
                 .with_extension("bin")
                 .to_string_lossy()
                 .into_owned();
-            let doc =
-                gltf::export_mesh(&mesh, &bin_uri).context("failed to build glTF document")?;
+            let doc = if mesh.skeleton.bones.is_empty() {
+                gltf::export_mesh(&mesh, &bin_uri)
+            } else {
+                // Skinned: write the skeleton and skin too.
+                let mut character = IrCharacter::new(mesh.name.clone());
+                character.skeleton = mesh.skeleton.clone();
+                character.mesh = mesh.clone();
+                gltf::export_character(&character, &bin_uri)
+            }
+            .context("failed to build glTF document")?;
             std::fs::write(output, &doc.json)
                 .with_context(|| format!("failed to write {}", output.display()))?;
             let bin_path = output.with_extension("bin");

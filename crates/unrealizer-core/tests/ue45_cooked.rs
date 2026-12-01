@@ -122,3 +122,40 @@ fn ue51_static_meshes_to_ir() {
         }
     }
 }
+
+#[test]
+fn ue418_skeletal_mesh_to_ir() {
+    use unrealizer_core::assets::ue45::skeletal_mesh::read_skeletal_mesh;
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_default(Some(ue(4, 18)));
+    let p = asset("ue4/cooked/CodeVein/SK_Inner_Female1.uasset");
+    if !p.is_file() {
+        return;
+    }
+    let (pkg, data) = Package::open(&p).unwrap();
+    let e = pkg
+        .exports
+        .iter()
+        .find(|e| export_class_name(&pkg, e) == "SkeletalMesh")
+        .unwrap();
+    let m = read_skeletal_mesh(&pkg, e, &data, None).unwrap();
+    println!(
+        "{} bones (root {}), {} verts, {} indices, {} sections, {} slots",
+        m.skeleton.bones.len(),
+        m.skeleton.bones[0].name,
+        m.vertices.len(),
+        m.indices.len(),
+        m.sections.len(),
+        m.materials.len()
+    );
+    assert!(m.skeleton.bones.len() > 10);
+    assert!(m.indices.iter().all(|&i| (i as usize) < m.vertices.len()));
+    let weighted = m.vertices.iter().filter(|v| !v.influences.is_empty()).count();
+    assert_eq!(weighted, m.vertices.len());
+    for v in &m.vertices {
+        let s: f32 = v.influences.iter().map(|i| i.weight).sum();
+        assert!((s - 1.0).abs() < 0.01);
+        let l = v.normal.iter().map(|c| c * c).sum::<f32>().sqrt();
+        assert!((l - 1.0).abs() < 0.05, "normal {:?}", v.normal);
+    }
+}

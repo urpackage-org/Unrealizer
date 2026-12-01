@@ -241,15 +241,15 @@ pub(crate) fn bulk_array<'a>(r: &mut BinaryReader<'a>) -> Result<(usize, usize, 
     Ok((size, n, bytes))
 }
 
-fn f32_at(b: &[u8], o: usize) -> f32 {
+pub(crate) fn f32_at(b: &[u8], o: usize) -> f32 {
     f32::from_le_bytes(b[o..o + 4].try_into().unwrap())
 }
 
-fn half(h: u16) -> f32 {
+pub(crate) fn half(h: u16) -> f32 {
     crate::assets::ue3::mesh::half_to_f32(h)
 }
 
-fn read_positions(r: &mut BinaryReader) -> Result<Vec<[f32; 3]>> {
+pub(crate) fn read_positions(r: &mut BinaryReader) -> Result<Vec<[f32; 3]>> {
     r.skip(4)?; // Stride
     let n = r.read_i32()?;
     let (size, count, bytes) = bulk_array(r)?;
@@ -283,7 +283,7 @@ pub(crate) fn packed_normal(b: &[u8], high_precision: bool, xor: bool) -> [f32; 
 
 type NormalsAndUvs = (Vec<[f32; 3]>, Vec<[f32; 2]>);
 
-fn read_static_vertices(r: &mut BinaryReader, ctx: &Ctx) -> Result<NormalsAndUvs> {
+pub(crate) fn read_static_vertices(r: &mut BinaryReader, ctx: &Ctx) -> Result<NormalsAndUvs> {
     let strip = r.read_bytes(2)?;
     let uv_sets = r.read_i32()?.max(0) as usize;
     if !ctx.at_least(4, 19) {
@@ -343,7 +343,7 @@ fn read_static_vertices(r: &mut BinaryReader, ctx: &Ctx) -> Result<NormalsAndUvs
     Ok((normals, uvs))
 }
 
-fn skip_colors(r: &mut BinaryReader) -> Result<()> {
+pub(crate) fn skip_colors(r: &mut BinaryReader) -> Result<()> {
     let strip = r.read_bytes(2)?;
     r.skip(4)?; // Stride
     let n = r.read_i32()?;

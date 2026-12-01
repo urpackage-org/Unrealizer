@@ -5,3 +5,4 @@ pub mod usmap;
 pub mod props;
 pub mod bulk;
 pub mod static_mesh;
+pub mod skeletal_mesh;

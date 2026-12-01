@@ -31,6 +31,7 @@ cargo run -p unrealizer-cli -- convert <src> --to ue45 -o out.uasset
 cargo run -p unrealizer-cli -- convert <ukx> --to gltf --asset <Mesh> --skins <utx> -o out-dir/
 cargo run -p unrealizer-cli -- export <pkg> -o out.gltf
 cargo run -p unrealizer-cli -- export-mesh <pkg> -o out.gltf   # or .fbx
+cargo run --release -p unrealizer-cli -- batch <install-or-mod-dir> -o out-dir/ [--check]  # convert everything, with a report (docs/batch.md)
 cargo run --release -p unrealizer-viewer -- [folder|package|.gltf]  # 3D viewer
 cargo run -p unrealizer-cli -- mix <recipe.json> -o out-dir/ [--install <ue5-project>]  # character part mixer (prototype)
 cargo run -p unrealizer-cli -- games [<install-or-project-dir>...]   # detected installs + character install support

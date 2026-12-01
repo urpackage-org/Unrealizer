@@ -1,6 +1,7 @@
 //! Per-engine asset deserializers (package objects → IR).
 
 pub mod common;
+pub mod golem;
 pub mod level;
 pub mod linear;
 pub mod sound;

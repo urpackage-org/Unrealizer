@@ -37,6 +37,11 @@ pub enum CharacterSource {
         anim_path: String,
         object_name: Option<String>,
     },
+    /// An Unreal II Golem `.gem` (`LGEM`) file.
+    Unreal2Golem {
+        path: String,
+        blueprint: Option<String>,
+    },
 }
 
 /// A fully-resolved character closure ready for conversion.
@@ -101,5 +106,6 @@ fn source_description(source: &CharacterSource) -> String {
         CharacterSource::Ue3Package { path, .. } => format!("ue3: {path}"),
         CharacterSource::Mixed { name, sources } => format!("mix {name}: {}", sources.join(" + ")),
         CharacterSource::Ue1VertexMesh { data_path, .. } => format!("ue1_vertex: {data_path}"),
+        CharacterSource::Unreal2Golem { path, .. } => format!("unreal2_golem: {path}"),
     }
 }

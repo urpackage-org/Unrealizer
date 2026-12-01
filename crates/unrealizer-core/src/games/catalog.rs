@@ -310,8 +310,16 @@ pub static CATALOG: &[TitleInfo] = &[
         extensions: &["u", "un2", "utx", "usx", "uax", "gem"],
         layout: "Maps/*.un2, Textures/*.utx, characters in Golem .gem files",
         support: &[
-            s(Characters, No, "Golem .gem files: export with U2GemExport.exe under Wine, then use the .psk/.psa"),
-            s(Weapons, No, "Golem .gem files (as characters)"),
+            s(
+                Characters,
+                Works,
+                "native Golem .gem (LGEM) skeletal meshes, 5-byte compressed bone animations and .utx textures to glTF (146 model .gem files verified); use --skins for companion *Anims.gem if in another folder",
+            ),
+            s(
+                Weapons,
+                Works,
+                "native Golem .gem (LGEM) meshes, textures and animations (as characters)",
+            ),
             s(Maps, Works, "BSP, actors and the map's own static meshes; pass --search <install> for the shared .usx/.utx packages"),
             s(StaticMeshes, Works, "version 110 already uses the UT2004 static mesh layout"),
             s(Textures, Works, "one extra byte sits between the properties and the mips; includes G16 heightmaps"),

@@ -239,9 +239,66 @@ pub(crate) fn scan_file(path: &Path) -> anyhow::Result<FileReport> {
         }
         FileKind::Golem => {
             report.games.push(catalog::info(Title::Unreal2).name);
-            report.advice.push(
-                "This is an Unreal II Golem model (.gem). Unrealizer cannot read these yet. Export it with U2GemExport.exe (runs under Wine) using a real blueprint id, for example `-id SkaarjLight_Default`, then use the .psk/.psa files.".into(),
-            );
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("mesh");
+            let is_weapon = path.components().any(|c| {
+                c.as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("Weapons")
+            });
+            match std::fs::read(path)
+                .map_err(anyhow::Error::from)
+                .and_then(|raw| Ok(unrealizer_core::assets::golem::inspect_golem(&raw)?))
+            {
+                Ok(s) => {
+                    report.engine = Some("UE2 (Golem)".into());
+                    report.version = Some(format!("LGEM v{}", s.version));
+                    let meshes = if !s.blueprints.is_empty() {
+                        s.blueprints
+                    } else {
+                        s.models
+                    };
+                    if !meshes.is_empty() {
+                        let kind = if is_weapon || looks_like_weapon(stem, stem) {
+                            "Weapons"
+                        } else {
+                            "Characters"
+                        };
+                        report.groups.push(Group {
+                            kind,
+                            names: meshes,
+                            how: format!(
+                                "unrealizer convert {p} --asset <NAME> --to gltf -o {stem}_gltf/"
+                            ),
+                        });
+                    }
+                    if !s.animations.is_empty() {
+                        report.groups.push(Group {
+                            kind: "Animations",
+                            names: s.animations.clone(),
+                            how: format!(
+                                "unrealizer convert <CHARACTER.gem> --skins {p} --to gltf"
+                            ),
+                        });
+                    }
+                    if report.groups.iter().any(|g| g.kind != "Animations") {
+                        report.advice.push(format!(
+                            "Unreal II Golem model (.gem, {} bones, {} embedded animation(s)). Convert to glTF:\n    unrealizer convert {p} --to gltf -o {stem}_gltf/\n  Pass `--asset <NAME>` to pick a variant blueprint, or `--skins <Anims.gem>` for extra animations.",
+                            s.bone_count,
+                            s.animations.len(),
+                        ));
+                    } else {
+                        report.advice.push(format!(
+                            "Unreal II Golem animation library ({} animation(s)). Pass alongside a character `.gem` with `--skins {p}`, or convert a character from the same install directly (discovered automatically).",
+                            s.animations.len(),
+                        ));
+                    }
+                }
+                Err(e) => {
+                    report.advice.push(format!(
+                        "Unreal II Golem file (.gem), but could not parse LGEM tables ({e})."
+                    ));
+                }
+            }
             return Ok(report);
         }
         FileKind::LinearLoad => {
@@ -691,7 +748,14 @@ mod tests {
     #[test]
     fn explains_a_golem_file() {
         let r = scan_file(&asset("Aida.gem")).unwrap();
-        assert!(r.advice[0].contains("U2GemExport"));
+        assert_eq!(
+            r.games.first().copied(),
+            Some(catalog::info(Title::Unreal2).name)
+        );
+        let chars = r.groups.iter().find(|g| g.kind == "Characters").unwrap();
+        assert!(chars.names.iter().any(|n| n == "Aida"));
+        assert!(r.groups.iter().any(|g| g.kind == "Animations"));
+        assert!(r.advice[0].contains("unrealizer convert"));
     }
 
     #[test]

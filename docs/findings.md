@@ -78,10 +78,37 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
   export tail (ComponentMap, ExportFlags, NetObjectCount + Guid, one unknown
   i32). Validated on UT3 `CH_Krall_Cine.upk` (v512: 261 names, 59 exports,
   27 imports).
-- `CH_Krall_Cine.upk` has no inline `Texture2D` and its skeletal export still
-  seeks past the end of the file (export at 0x8218D44 vs file 0x93F8C). Use
-  `EnvyEditorResources.upk` `BlueDefense` (32x32 DXT5, 6 mips, LZO bulk) as
-  the UE3 texture sample.
+- Every UE3 export starts with an i32 `NetIndex` (ArVer >= 322) before the
+  property list.
+- UE3 `FPropertyTag`: `Size` is the whole payload (an `ArrayProperty`'s
+  count included), every tag with `Size > 0` has a payload (static-array
+  elements too), `BoolProperty` stores its value after `ArrayIndex` (i32
+  below ArVer 673, byte after), `ByteProperty` adds an `EnumName` FName from
+  ArVer 633. Struct elements of dynamic arrays are tagged lists.
+- `TArray::BulkSerialize` (index buffers, GPU skin vertices) has an i32
+  `ElementSize` before the count from ArVer 453. `VJointPos` is just
+  orientation + position from ArVer 224.
+- UT3 skeletal meshes (v512): LOD = Sections, index bulk array, `f68`
+  (u16), UsedBones, `f74` (bytes), Chunks, Size, NumVertices, Edges (16 B),
+  RequiredBones, FWordBulkData (header + inline), GPU skin (bUseFull
+  PrecisionUVs i32, bulk array of `FGPUVert3Half/Float`; position first below
+  ArVer 592; PC never uses packed positions). GPU vertex bone indices go
+  through the owning chunk's bone map. Only LOD 0 is read.
+- UE3 non-root bind rotations are inverted relative to UE1/2 and to UE3
+  animation keys: flip W for every bone but the root (UEViewer ConvertMesh).
+- UT3 animations: no native RawAnimData before ArVer 577. Single-key rotation
+  tracks have no Mins/Ranges; multi-key ones always do before ArVer 761.
+  Rotation and translation channels have independent key counts.
+- UT3 cooked textures: top mips may be `.tfc`-stored or unused; decode the
+  inline chain. Compressed bulk holds one (compressed, uncompressed) size
+  pair per block after the summary.
+- Material diffuse: follow `DiffuseColor.Expression` through expression
+  inputs to the first `MaterialExpressionTextureSample*`; fall back to
+  `ReferencedTextures` with a `_D` name. MICs: diffuse-named texture
+  parameter, else `Parent`.
+- Batch 2026-12-01: all 27 skeletal meshes in UT3 `CookedPC/Weapons/WP_*.upk`
+  convert (`convert --asset <mesh> --to gltf`) with 0 glTF validator errors;
+  25 resolve every slot texture. Sockets become bone child nodes.
 - Streamed `.tfc` texture data is reported as unsupported, not guessed.
 
 ## Telling the games apart (`unrealizer scan`, 2026-12-01)
@@ -151,6 +178,15 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
   skeleton: checked 2026-12-01, `nf_b_foot_R` lands at glTF y=2.8 m instead
   of 0.18 m.
 
+- **UT2004 player meshes are placed by `ULodMesh` fields, not the skeleton.**
+  HumanFemaleA meshes: `MeshOrigin` (0, 0, 105), `RotOrigin` yaw -16384,
+  `MeshScale` 0.44. Now kept as `IrSkeletalMesh::legacy_placement`; the
+  UT2004 `#exec MESH ORIGIN` takes yaw/pitch/roll as `RotOrigin >> 8`.
+- **No hand-written UE2 skeletal meshes.** `FStaticLODModel::SkinningData`
+  (UEViewer `UnMesh2.h`: "floating stream format") is undocumented, so a
+  playable UT2004 mesh comes from `ucc make` importing a PSK, not from a
+  package writer.
+
 ## UE1 (UT99 / Unreal) vertex meshes
 
 - **`LodMesh` and `Mesh` exports convert to glTF morph targets.** Every frame
@@ -171,6 +207,20 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
   whichever resolves more), loading the skin package from the `Textures`
   folder. Soldier, Commando, FCommando, SGirl and Boss come out fully
   textured. Classes that set `MultiSkins`/`Skin` instead are honoured too.
+
+## Weapons (UT99 / UT2004), 2026-12-01
+
+- UT2004 1st/3rd-person weapon meshes (`Animations/Weapons.ukx`) reference
+  Shaders/FinalBlends in `Textures/WeaponSkins.utx`; `convert` follows them
+  with the map loader's slot resolution through the game folders, so no
+  `--skins` is needed. 28/28 meshes validate, 47/48 slots textured (one
+  ShockRifle_1st effect slot left).
+- UT2004 pickups and props are `StaticMesh` exports (`StaticMeshes/
+  WeaponStaticMesh.usx` etc.); `convert --asset <StaticMesh>` writes a
+  textured, unskinned glTF. 38/38 validate, 35 fully textured.
+- UT99 weapon ammo counters (`FlakAmmoLED`, `AmmoLed`, `miniammoled`) are
+  `ScriptedTexture`s drawn at run time; their `SourceTexture` is exported as
+  the background.
 
 ## UE1 maps (`.unr`)
 

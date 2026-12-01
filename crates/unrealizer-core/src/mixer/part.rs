@@ -1,6 +1,6 @@
 //! Splitting a skinned mesh into body-region parts.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::rig::{BodyRegion, RigMap};
 use crate::ir::{IrMeshSection, IrSkeletalMesh};
@@ -66,11 +66,35 @@ pub fn extract_part(
     rig: &RigMap,
     regions: &BTreeSet<BodyRegion>,
 ) -> IrSkeletalMesh {
+    extract_part_with_cuts(mesh, rig, regions).0
+}
+
+/// [`extract_part`], plus a flag per output vertex: true where the cut runs,
+/// i.e. the vertex's position is also used by a triangle left behind in the
+/// source. Positions, not indices, because UE meshes split a point into
+/// several wedge vertices along UV seams.
+pub fn extract_part_with_cuts(
+    mesh: &IrSkeletalMesh,
+    rig: &RigMap,
+    regions: &BTreeSet<BodyRegion>,
+) -> (IrSkeletalMesh, Vec<bool>) {
     let tri_region = triangle_regions(mesh, rig);
     let tri_slot = triangle_slots(mesh);
     let mut out = IrSkeletalMesh::new(mesh.name.clone());
     out.skeleton = mesh.skeleton.clone();
     out.materials = mesh.materials.clone();
+
+    let key = |p: [f32; 3]| p.map(f32::to_bits);
+    let mut left_behind: HashSet<[u32; 3]> = HashSet::new();
+    for (t, tri) in mesh.indices.chunks_exact(3).enumerate() {
+        if !regions.contains(&tri_region[t]) {
+            for &vi in tri {
+                if let Some(v) = mesh.vertices.get(vi as usize) {
+                    left_behind.insert(key(v.position));
+                }
+            }
+        }
+    }
 
     let mut remap = vec![u32::MAX; mesh.vertices.len()];
     let mut by_slot: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
@@ -97,5 +121,10 @@ pub fn extract_part(
         });
         out.indices.extend(indices);
     }
-    out
+    let cuts = out
+        .vertices
+        .iter()
+        .map(|v| left_behind.contains(&key(v.position)))
+        .collect();
+    (out, cuts)
 }

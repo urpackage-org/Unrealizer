@@ -362,7 +362,7 @@ fn run_gltf_closure(
     json: bool,
 ) -> anyhow::Result<()> {
     use unrealizer_core::convert::character::{
-        load_ue1_vertex_closure, load_ue2_closure, load_ue3_closure,
+        load_ue1_vertex_closure, load_ue2_closure, load_ue3_closure, resolve_ue2_slots_from_search,
     };
     use unrealizer_core::export::encode_texture_png;
     use unrealizer_core::export::gltf::{closure_texture_files, export_closure};
@@ -383,6 +383,18 @@ fn run_gltf_closure(
             source.display(),
             generation
         );
+    }
+
+    // A named StaticMesh (UE2 weapon pickups and props) goes out as a plain
+    // textured mesh, materials resolved like a map's.
+    if let Some(name) = asset.filter(|n| {
+        generation == EngineGeneration::Ue2
+            && pkg.exports.iter().any(|e| {
+                e.object_name.eq_ignore_ascii_case(n)
+                    && unrealizer_core::assets::common::export_class_name(&pkg, e) == "StaticMesh"
+            })
+    }) {
+        return run_gltf_static_mesh(source, &pkg, &data, name, output_dir, json);
     }
 
     let skin_data: Vec<Vec<u8>> = skins
@@ -443,6 +455,11 @@ fn run_gltf_closure(
             asset,
             &skin_refs,
         )
+        .map(|mut closure| {
+            let dirs = unrealizer_core::convert::map::default_search_dirs(source, &[]);
+            resolve_ue2_slots_from_search(&mut closure, &pkg, &data, &dirs);
+            closure
+        })
     }
     .context("failed to load mesh closure")?;
 
@@ -528,6 +545,91 @@ fn run_gltf_closure(
         )?;
     }
 
+    Ok(())
+}
+
+/// `--to gltf` for a UE2 `StaticMesh`: `<asset>.gltf`, `<asset>.bin`,
+/// `textures/*.png` and `closure.json` (texture manifest).
+fn run_gltf_static_mesh(
+    source: &Path,
+    pkg: &unrealizer_core::package::Package,
+    data: &[u8],
+    name: &str,
+    output_dir: &Path,
+    json: bool,
+) -> anyhow::Result<()> {
+    use unrealizer_core::convert::map::{default_search_dirs, load_static_mesh, PackageSearch};
+    use unrealizer_core::export::encode_texture_png;
+    use unrealizer_core::export::gltf::export_level;
+
+    let mut search = PackageSearch::new(default_search_dirs(source, &[]));
+    let closure = load_static_mesh(pkg, data, name, &mut search)
+        .with_context(|| format!("failed to load StaticMesh {name}"))?;
+    std::fs::create_dir_all(output_dir.join("textures"))
+        .with_context(|| format!("failed to create {}", output_dir.display()))?;
+    let gltf_path = output_dir.join(format!("{name}.gltf"));
+    let bin_name = format!("{name}.bin");
+    let doc = export_level(
+        name,
+        std::slice::from_ref(&closure.mesh),
+        &[],
+        &[],
+        &closure.materials,
+        &closure.textures,
+        &bin_name,
+        "textures",
+    )
+    .context("failed to build glTF document")?;
+    std::fs::write(&gltf_path, &doc.json)
+        .with_context(|| format!("failed to write {}", gltf_path.display()))?;
+    std::fs::write(output_dir.join(&bin_name), &doc.bin)?;
+    let mut written = std::collections::HashSet::new();
+    for texture in closure.textures.iter().flatten() {
+        if written.insert(texture.name.clone()) {
+            let png = encode_texture_png(texture).context("failed to encode texture PNG")?;
+            std::fs::write(
+                output_dir
+                    .join("textures")
+                    .join(format!("{}.png", texture.name)),
+                png,
+            )?;
+        }
+    }
+    let resolved = closure.texture_status.iter().filter(|(_, ok)| *ok).count();
+    let unresolved = closure.texture_status.len() - resolved;
+    let textures: Vec<serde_json::Value> = closure
+        .texture_status
+        .iter()
+        .map(|(n, ok)| serde_json::json!({ "texture": n, "resolved": ok }))
+        .collect();
+    serde_json::to_writer_pretty(
+        std::fs::File::create(output_dir.join("closure.json"))?,
+        &serde_json::json!({ "static_mesh": name, "textures": textures }),
+    )?;
+    if json {
+        let out = serde_json::json!({
+            "source": source.display().to_string(),
+            "target": "gltf",
+            "asset": name,
+            "status": "ok",
+            "output": gltf_path.display().to_string(),
+            "vertices": closure.mesh.vertices.len(),
+            "images_resolved": resolved,
+            "images_unresolved": unresolved,
+        });
+        serde_json::to_writer_pretty(std::io::stdout(), &out)?;
+        std::io::stdout().write_all(b"\n")?;
+    } else {
+        println!("\nunrealizer convert --to gltf");
+        println!("  output: {}", gltf_path.display());
+        println!(
+            "  {} vertices, {} triangles, static mesh, {} image(s) resolved, {} unresolved",
+            closure.mesh.vertices.len(),
+            closure.mesh.indices.len() / 3,
+            resolved,
+            unresolved,
+        );
+    }
     Ok(())
 }
 

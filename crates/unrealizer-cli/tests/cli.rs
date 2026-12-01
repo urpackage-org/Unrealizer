@@ -1086,6 +1086,38 @@ fn convert_to_gltf_writes_a_ue1_map_folder() {
 }
 
 #[test]
+fn convert_to_gltf_writes_a_ue2_static_mesh_folder() {
+    // A shipped UT2004 static mesh; its texture package is not in
+    // test-assets, so the one material slot is reported unresolved.
+    let source =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue2/GeneralStatic.usx");
+    let out_dir = temp_file("static-mesh-gltf");
+    let _ = std::fs::remove_dir_all(&out_dir);
+
+    let out = Command::new(bin())
+        .args(["--json", "convert"])
+        .arg(&source)
+        .args(["--asset", "SkyBoxCylinder", "--to", "gltf", "-o"])
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary["vertices"], 48);
+    assert_eq!(summary["images_unresolved"], 1);
+    let gltf: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(out_dir.join("SkyBoxCylinder.gltf")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(gltf["meshes"].as_array().unwrap().len(), 1);
+    assert!(gltf.get("skins").is_none());
+}
+
+#[test]
 fn export_texture_from_real_ue1_package() {
     // Real UT99 texture package: 7 UPalette + 7 UTexture exports. The first
     // Texture export is `t_blue`, a 256x256 P8 texture with a 9-level mip

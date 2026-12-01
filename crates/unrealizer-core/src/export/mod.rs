@@ -1,10 +1,11 @@
 //! Export formats. glTF 2.0 is the primary universal export, FBX 7.4 the
-//! DCC-interchange alternative; PSK/PSA (ActorX) arrives in a later step as a
-//! lossless legacy dump.
+//! DCC-interchange alternative; PSK (ActorX) feeds UnrealEd / `ucc` imports
+//! for UE2-UE3 games.
 
 pub mod fbx;
 pub mod gltf;
 pub mod png;
+pub mod psk;
 pub mod texture;
 
 pub use fbx::export_mesh;

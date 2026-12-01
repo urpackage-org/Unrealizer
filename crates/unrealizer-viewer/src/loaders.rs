@@ -103,6 +103,19 @@ fn file_label(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// A character closure (e.g. a mixer result) as a textured, animated mesh.
+pub fn view_closure(
+    closure: &unrealizer_core::ir::CharacterClosure,
+    source: impl Into<String>,
+) -> ViewMesh {
+    from_character(
+        &closure.character,
+        AssetKind::Character,
+        source.into(),
+        &closure.textures,
+    )
+}
+
 fn from_character(
     character: &IrCharacter,
     kind: AssetKind,
@@ -203,7 +216,7 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
 
 /// `.utx` files for the packages `pkg` imports, looked up in the package's
 /// own folder and the game's sibling `Textures` folder.
-fn imported_texture_packages(path: &Path, pkg: &Package) -> Vec<PathBuf> {
+pub(crate) fn imported_texture_packages(path: &Path, pkg: &Package) -> Vec<PathBuf> {
     let Some(dir) = path.parent() else {
         return Vec::new();
     };

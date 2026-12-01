@@ -8,6 +8,7 @@ use eframe::egui::{self, Color32, RichText};
 
 use crate::anim::AnimPlayer;
 use crate::browser::{ContentTree, TreeEvent, TreeHighlight};
+use crate::builder::{BuilderEvent, CharacterBuilder};
 use crate::loaders::{self, PackageEntry};
 use crate::scene::{Scene, ViewMesh};
 use crate::theme;
@@ -34,6 +35,12 @@ struct LoadRequest {
     object: Option<PackageEntry>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RightTab {
+    Details,
+    Builder,
+}
+
 type LoadResult = (LoadRequest, anyhow::Result<ViewMesh>, f32);
 
 pub struct ViewerApp {
@@ -41,6 +48,8 @@ pub struct ViewerApp {
     pub scene: Scene,
     pub viewport: Viewport,
     pub player: AnimPlayer,
+    pub builder: CharacterBuilder,
+    right_tab: RightTab,
     tree: ContentTree,
     selected: Option<LoadRequest>,
     loading: Option<LoadRequest>,
@@ -65,6 +74,8 @@ impl ViewerApp {
             scene: Scene::default(),
             viewport: Viewport::default(),
             player: AnimPlayer::default(),
+            builder: CharacterBuilder::default(),
+            right_tab: RightTab::Details,
             tree: ContentTree::new(folder),
             selected: None,
             loading: None,
@@ -162,6 +173,11 @@ impl ViewerApp {
                         }
                         if ui.button("Quit").clicked() {
                             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    });
+                    ui.menu_button("Tools", |ui| {
+                        if ui.button("🔨 Character Builder").clicked() {
+                            self.right_tab = RightTab::Builder;
                         }
                     });
                     ui.menu_button("View", |ui| {
@@ -274,19 +290,50 @@ impl ViewerApp {
         self.refresh_thumbnails(&ui.ctx().clone());
         egui::Panel::right("details")
             .resizable(true)
-            .default_size(300.0)
-            .min_size(240.0)
+            .default_size(330.0)
+            .min_size(260.0)
             .frame(theme::panel_frame())
             .show(ui, |ui| {
-                theme::panel_header(ui, "☰", "Details");
+                theme::header_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.right_tab, RightTab::Details, "☰ Details");
+                        ui.selectable_value(
+                            &mut self.right_tab,
+                            RightTab::Builder,
+                            "🔨 Character Builder",
+                        );
+                    });
+                });
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         egui::Frame::new()
                             .inner_margin(egui::Margin::same(8))
-                            .show(ui, |ui| self.details_body(ui));
+                            .show(ui, |ui| match self.right_tab {
+                                RightTab::Details => self.details_body(ui),
+                                RightTab::Builder => self.builder_body(ui),
+                            });
                     });
             });
+    }
+
+    fn builder_body(&mut self, ui: &mut egui::Ui) {
+        let selection = self
+            .selected
+            .as_ref()
+            .map(|s| (s.path.clone(), s.object.clone()));
+        let events = self.builder.ui(
+            ui,
+            selection.as_ref().map(|(p, o)| (p.as_path(), o.as_ref())),
+        );
+        for event in events {
+            match event {
+                BuilderEvent::Show(mesh) => self.scene.set_single(*mesh),
+                BuilderEvent::Info(text) => self.log(LogLevel::Ok, text),
+                BuilderEvent::Error(text) => self.log(LogLevel::Error, text),
+            }
+        }
     }
 
     fn details_body(&mut self, ui: &mut egui::Ui) {

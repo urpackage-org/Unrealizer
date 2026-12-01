@@ -12,6 +12,7 @@
 pub mod anim;
 pub mod app;
 pub mod browser;
+pub mod builder;
 pub mod camera;
 pub mod loaders;
 pub mod render;

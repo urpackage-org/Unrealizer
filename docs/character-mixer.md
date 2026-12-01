@@ -76,7 +76,8 @@ Code: `crates/unrealizer-core/src/mixer/` (library) and `games/` (installs).
 
 ## Viewer / GUI API
 
-Everything the CLI does is a library call, so the 3D viewer can drive it:
+Everything the CLI does is a library call, so the 3D viewer drives it: see the
+Character Builder panel in [docs/viewer](viewer/README.md#character-builder).
 
 | Call | Use |
 |---|---|

@@ -64,12 +64,45 @@ pub fn run(
         "textures",
     )
     .context("failed to build glTF document")?;
-    std::fs::write(&gltf_path, &doc.json)
+    // Animated textures: glTF has no flipbooks, so each animated slot's
+    // material carries its frames in `extras.unrealizer_animation` (frame 0
+    // is the base colour texture); the frames are written next to it.
+    let mut animations = Vec::new();
+    let mut gltf_json: serde_json::Value =
+        serde_json::from_str(&doc.json).context("glTF document is not JSON")?;
+    for (slot, anim) in closure.texture_animations.iter().enumerate() {
+        let Some(anim) = anim else { continue };
+        let frames: Vec<String> = anim
+            .frames
+            .iter()
+            .map(|f| format!("textures/{}.png", f.name))
+            .collect();
+        let info = serde_json::json!({ "frames": frames, "fps": anim.fps });
+        if let Some(material) = gltf_json["materials"].get_mut(slot) {
+            material["extras"]["unrealizer_animation"] = info.clone();
+        }
+        animations.push(serde_json::json!({
+            "texture": closure.textures[slot].as_ref().map(|t| t.name.clone()),
+            "frames": frames,
+            "fps": anim.fps,
+        }));
+    }
+    let gltf_text = if animations.is_empty() {
+        doc.json.clone()
+    } else {
+        serde_json::to_string(&gltf_json)?
+    };
+    std::fs::write(&gltf_path, &gltf_text)
         .with_context(|| format!("failed to write {}", gltf_path.display()))?;
     std::fs::write(output_dir.join(&bin_name), &doc.bin)?;
 
     let mut written = std::collections::HashSet::new();
-    for texture in closure.textures.iter().flatten() {
+    let frames = closure
+        .texture_animations
+        .iter()
+        .flatten()
+        .flat_map(|a| a.frames.iter());
+    for texture in closure.textures.iter().flatten().chain(frames) {
         if written.insert(texture.name.clone()) {
             let png = encode_texture_png(texture).context("failed to encode texture PNG")?;
             std::fs::write(
@@ -110,6 +143,7 @@ pub fn run(
         "terrain_triangles": terrain_triangles,
         "textures_resolved": resolved,
         "textures_unresolved": unresolved,
+        "texture_animations": animations,
         "actors": actors,
         "report": closure.report,
     });

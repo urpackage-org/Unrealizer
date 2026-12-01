@@ -111,6 +111,8 @@ pub struct MapClosure {
     pub actors: Vec<(IrActor, Option<usize>)>,
     pub materials: Vec<Option<IrMaterial>>,
     pub textures: Vec<Option<IrTexture>>,
+    /// Per slot: the `AnimNext` frame chain when the texture is animated.
+    pub texture_animations: Vec<Option<TextureAnimation>>,
     /// `(texture name, resolved)` per slot, for the manifest.
     pub texture_status: Vec<(String, bool)>,
     pub report: FidelityReport,
@@ -405,6 +407,7 @@ pub fn load_map(
         actors,
         materials: slots.materials,
         textures: slots.textures,
+        texture_animations: slots.animations,
         texture_status: slots.status,
         report,
     })
@@ -417,7 +420,16 @@ struct SlotTable {
     index: HashMap<(String, String, u32), usize>,
     materials: Vec<Option<IrMaterial>>,
     textures: Vec<Option<IrTexture>>,
+    animations: Vec<Option<TextureAnimation>>,
     status: Vec<(String, bool)>,
+}
+
+/// An animated texture: frames in play order (frame 0 is the slot's
+/// texture) and the source `MaxFrameRate` (0 = once per rendered frame).
+#[derive(Debug, Clone)]
+pub struct TextureAnimation {
+    pub frames: Vec<IrTexture>,
+    pub fps: f32,
 }
 
 impl SlotTable {
@@ -451,7 +463,12 @@ impl SlotTable {
         if let Some(&slot) = self.index.get(&key) {
             return slot;
         }
-        let resolved = located.and_then(|(owner, i)| resolve_material(owner, i, map, search, 0));
+        let texture_at = located.and_then(|(owner, i)| resolve_material(owner, i, map, search, 0));
+        let resolved = texture_at.clone().and_then(|(owner, i)| {
+            let (p, d) = package_in(owner.as_deref(), map, search)?;
+            crate::assets::read_texture(d, p, i).ok()
+        });
+        let animation = texture_at.and_then(|(owner, i)| texture_animation(owner, i, map, search));
         let material = translate_legacy_to_pbr(&name, resolved.clone(), None, None, flags, false);
         let slot = self.materials.len();
         self.status.push((
@@ -464,6 +481,7 @@ impl SlotTable {
         ));
         self.materials.push(Some(material));
         self.textures.push(resolved);
+        self.animations.push(animation);
         self.index.insert(key, slot);
         slot
     }
@@ -475,6 +493,7 @@ impl SlotTable {
         self.status.push((texture.name.clone(), true));
         self.materials.push(Some(material));
         self.textures.push(Some(texture));
+        self.animations.push(None);
         self.materials.len() - 1
     }
 }
@@ -493,11 +512,11 @@ fn resolve_material(
     map: (&Package, &[u8]),
     search: &mut PackageSearch,
     depth: usize,
-) -> Option<IrTexture> {
+) -> Option<(Option<String>, usize)> {
     let (pkg, data) = package_in(owner.as_deref(), map, search)?;
     let export = pkg.exports.get(index)?;
     if export_class_name(pkg, export).contains("Texture") {
-        return crate::assets::read_texture(data, pkg, index).ok();
+        return Some((owner, index));
     }
     if depth >= 4 {
         return None;
@@ -515,12 +534,54 @@ fn resolve_material(
             continue;
         };
         if let Some((o, i)) = locate(owner.as_deref(), next, map, search) {
-            if let Some(t) = resolve_material(o, i, map, search, depth + 1) {
-                return Some(t);
+            if let Some(found) = resolve_material(o, i, map, search, depth + 1) {
+                return Some(found);
             }
         }
     }
     None
+}
+
+/// The `AnimNext` chain of texture export `index` of package `owner`
+/// (UE1/UE2 animated textures), frame 0 first, with its `MaxFrameRate`
+/// (0 when unset: the engine then advances once per rendered frame).
+/// `None` for a texture with no `AnimNext`.
+fn texture_animation(
+    owner: Option<String>,
+    index: usize,
+    map: (&Package, &[u8]),
+    search: &mut PackageSearch,
+) -> Option<TextureAnimation> {
+    const MAX_FRAMES: usize = 64;
+    let mut frames = Vec::new();
+    let mut fps = 0.0;
+    let mut at = (owner, index);
+    let mut seen = std::collections::HashSet::new();
+    while seen.insert(at.clone()) && frames.len() < MAX_FRAMES {
+        let (pkg, data) = package_in(at.0.as_deref(), map, search)?;
+        let export = pkg.exports.get(at.1)?;
+        let mut r = crate::assets::common::export_reader(pkg, export, data).ok()?;
+        crate::assets::common::skip_state_frame(&mut r, export).ok()?;
+        let props = crate::assets::common::read_property_list_ue12(&mut r, pkg).ok()?;
+        if frames.is_empty() {
+            fps = props
+                .iter()
+                .find(|p| p.name == "MaxFrameRate")
+                .and_then(|p| p.as_f32())
+                .unwrap_or(0.0);
+        }
+        frames.push(crate::assets::read_texture(data, pkg, at.1).ok()?);
+        let next = props
+            .iter()
+            .find(|p| p.name == "AnimNext")
+            .and_then(|p| p.as_object())
+            .filter(|o| !o.is_null());
+        match next.and_then(|n| locate(at.0.as_deref(), n, map, search)) {
+            Some(loc) => at = loc,
+            None => break,
+        }
+    }
+    (frames.len() > 1).then_some(TextureAnimation { frames, fps })
 }
 
 /// Fan-triangulate the drawable BSP polygons into one static mesh, one

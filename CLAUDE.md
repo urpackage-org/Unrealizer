@@ -29,6 +29,8 @@ cargo run -p unrealizer-cli -- export-mesh <pkg> -o out.gltf  # UE2 StaticMesh -
 cargo run -p unrealizer-cli -- export-texture <pkg> [obj] -o out.png  # Texture -> PNG/TGA/EXR
 cargo run -p unrealizer-cli -- convert <src> --to ue45 -o <out>  # Convert
 cargo run -p unrealizer-cli -- convert <src> --asset <Name> --to gltf --skins <PlayerSkins.utx> -o <out-dir>  # UE2 character/weapon or UE1 LodMesh -> one glTF folder
+cargo run -p unrealizer-cli -- convert <pkg> --asset <StaticMesh> --to gltf -o <out-dir>    # UE2/UE3 static mesh (+ UCX_ collision)
+cargo run -p unrealizer-cli -- convert <pkg> --asset <StaticMesh> --to ut2004 -o <UT2004>   # ASE + TGA + #exec script for ucc make
 cargo run -p unrealizer-cli -- convert <Map.unr> --to gltf [--search <dir>] -o <out-dir>  # UT99 map -> glTF scene + map.json
 cargo run -p unrealizer-cli -- export-sound <pkg> [obj] -o out.wav  # Sound/Music (UE1-5) -> WAV/OGG/module; --all -o <dir>, --wav
 cargo run -p unrealizer-cli -- pack-sound <a.wav b.ogg> --to ut99|ut2004 -o Pkg.uax  # WAV/OGG -> .uax

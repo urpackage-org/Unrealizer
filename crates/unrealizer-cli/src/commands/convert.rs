@@ -404,15 +404,18 @@ fn run_gltf_closure(
         );
     }
 
-    // A named StaticMesh (UE2/UE3 weapon pickups and props) goes out as a
-    // plain textured mesh plus its collision.
-    if let Some(name) = asset.filter(|n| {
-        generation != EngineGeneration::Ue1
-            && pkg.exports.iter().any(|e| {
-                e.object_name.eq_ignore_ascii_case(n)
-                    && unrealizer_core::assets::common::export_class_name(&pkg, e) == "StaticMesh"
-            })
-    }) {
+    // UE2/UE3 StaticMeshes convert directly to a textured mesh plus collision:
+    // either when named explicitly with `--asset`, or when the package has no
+    // SkeletalMesh exports (e.g., `.usx` files without `--asset`).
+    if let Some((name, extra_count)) = pick_gltf_static_mesh(&pkg, asset) {
+        if !skins.is_empty() && !json {
+            eprintln!("  note: --skin is ignored when exporting a StaticMesh");
+        }
+        if asset.is_none() && extra_count > 0 && !json {
+            eprintln!(
+                "  note: picked {name} ({extra_count} other StaticMesh export(s) in this package; use --asset <name> to choose)"
+            );
+        }
         return run_gltf_static_mesh(source, &pkg, &data, name, output_dir, json);
     }
 
@@ -565,6 +568,51 @@ fn run_gltf_closure(
     }
 
     Ok(())
+}
+
+/// Pure selection helper so StaticMesh choice can be unit-tested without fixtures.
+/// Returns `(selected_export_name, other_static_mesh_count)`.
+fn choose_static_mesh<'a>(
+    generation: unrealizer_core::package::EngineGeneration,
+    exports: &[(&'a str, String)],
+    asset: Option<&str>,
+) -> Option<(&'a str, usize)> {
+    use unrealizer_core::package::EngineGeneration;
+
+    if generation == EngineGeneration::Ue1 {
+        return None;
+    }
+    if let Some(name) = asset {
+        return exports
+            .iter()
+            .find(|(obj, cls)| obj.eq_ignore_ascii_case(name) && cls == "StaticMesh")
+            .map(|(obj, _)| (*obj, 0));
+    }
+    if exports.iter().any(|(_, cls)| cls == "SkeletalMesh") {
+        return None;
+    }
+    let mut static_meshes = exports
+        .iter()
+        .filter(|(_, cls)| cls == "StaticMesh")
+        .map(|(obj, _)| *obj);
+    let first = static_meshes.next()?;
+    Some((first, static_meshes.count()))
+}
+
+/// Choose which UE2/UE3 `StaticMesh` export to convert to glTF: the explicitly
+/// requested `--asset`, or the first `StaticMesh` when no `SkeletalMesh` exists.
+fn pick_gltf_static_mesh<'a>(
+    pkg: &'a unrealizer_core::package::Package,
+    asset: Option<&str>,
+) -> Option<(&'a str, usize)> {
+    use unrealizer_core::assets::common::export_class_name;
+
+    let exports: Vec<(&'a str, String)> = pkg
+        .exports
+        .iter()
+        .map(|e| (e.object_name.as_str(), export_class_name(pkg, e)))
+        .collect();
+    choose_static_mesh(pkg.header.generation, &exports, asset)
 }
 
 /// `--to gltf` for a UE2/UE3 `StaticMesh`: `<asset>.gltf`, `<asset>.bin`,
@@ -835,5 +883,42 @@ mod tests {
         let err = describe_target("ue5").unwrap_err();
         assert!(err.contains("unknown target `ue5`"));
         assert!(err.contains("png"));
+    }
+
+    #[test]
+    fn pick_static_mesh_defaults_when_package_has_no_skeletal_mesh() {
+        use unrealizer_core::package::EngineGeneration;
+
+        let usx_like = vec![
+            ("CancerTrims", "StaticMesh".to_string()),
+            ("OtherProp", "StaticMesh".to_string()),
+        ];
+        assert_eq!(
+            choose_static_mesh(EngineGeneration::Ue2, &usx_like, None),
+            Some(("CancerTrims", 1))
+        );
+        // Case-insensitive `--asset` returns the export's canonical casing.
+        assert_eq!(
+            choose_static_mesh(EngineGeneration::Ue2, &usx_like, Some("cancertrims")),
+            Some(("CancerTrims", 0))
+        );
+        // Packages holding SkeletalMesh keep character/weapon routing unless `--asset` names a StaticMesh.
+        let ukx_like = vec![
+            ("MercFemaleA", "SkeletalMesh".to_string()),
+            ("PropA", "StaticMesh".to_string()),
+        ];
+        assert_eq!(
+            choose_static_mesh(EngineGeneration::Ue2, &ukx_like, None),
+            None
+        );
+        assert_eq!(
+            choose_static_mesh(EngineGeneration::Ue2, &ukx_like, Some("propa")),
+            Some(("PropA", 0))
+        );
+        // UE1 never routes through UE2/UE3 StaticMesh.
+        assert_eq!(
+            choose_static_mesh(EngineGeneration::Ue1, &usx_like, None),
+            None
+        );
     }
 }

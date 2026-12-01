@@ -182,9 +182,10 @@ fn resolve_export(package: &Package, object: &str) -> anyhow::Result<usize> {
 }
 
 /// Explain when a UE1/UE2 package holds only runtime-generated effect textures
-/// and zero bitmap `Texture` exports.
+/// or material wrapper objects and zero bitmap `Texture` exports.
 fn procedural_only_message(package: &Package) -> Option<String> {
     let mut proc_classes = Vec::new();
+    let mut mat_classes = Vec::new();
     for e in &package.exports {
         let cname = unrealizer_core::assets::common::export_class_name(package, e);
         if cname.eq_ignore_ascii_case("Texture") {
@@ -201,15 +202,40 @@ fn procedural_only_message(package: &Package) -> Option<String> {
         ) && !proc_classes.contains(&cname)
         {
             proc_classes.push(cname);
+        } else if matches!(
+            cname.as_str(),
+            "FinalBlend"
+                | "Shader"
+                | "Combiner"
+                | "ColorModifier"
+                | "TexCoordSource"
+                | "TexEnvMap"
+                | "TexMatrix"
+                | "TexOscillator"
+                | "TexPanner"
+                | "TexRotator"
+                | "TexScaler"
+                | "FadeColor"
+                | "ConstantColor"
+                | "ConstantMaterial"
+                | "VertexColor"
+        ) && !mat_classes.contains(&cname)
+        {
+            mat_classes.push(cname);
         }
     }
-    if proc_classes.is_empty() {
-        None
-    } else {
+    if !proc_classes.is_empty() {
         Some(format!(
             "this package holds only runtime effect textures ({}), which have no stored pixel data to export",
             proc_classes.join(", ")
         ))
+    } else if !mat_classes.is_empty() {
+        Some(format!(
+            "this package holds only material wrappers ({}), which reference textures in other packages rather than storing bitmap data",
+            mat_classes.join(", ")
+        ))
+    } else {
+        None
     }
 }
 

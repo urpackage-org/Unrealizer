@@ -190,11 +190,11 @@ impl PackageHeader {
             && matches!(self.licensee_version, 28 | 30)
     }
 
-    /// Unreal II: The Awakening (version 110, licensee 2481).
+    /// Unreal II: The Awakening (version 110, licensee 2481 or 2609).
     pub fn is_unreal2(&self) -> bool {
         self.generation == EngineGeneration::Ue2
             && self.version == 110
-            && self.licensee_version == 2481
+            && matches!(self.licensee_version, 2481 | 2609)
     }
 
     pub fn parse(r: &mut BinaryReader) -> Result<Self> {

@@ -33,6 +33,17 @@ Prebuilt downloads are on the [Releases](https://github.com/jf1shh/Unrealizer/re
 No game files ship with Unrealizer: point it at your own install. Building and publishing a
 release: [docs/releasing.md](docs/releasing.md).
 
+## First steps
+
+```
+unrealizer scan <any game file or folder>   # which game, what is inside, the command to convert it
+unrealizer convert <file> --asset <Name>    # character, weapon or map -> glTF folder (skins found automatically)
+unrealizer support                          # what converts for each game; `support ut2004` for quirks
+```
+
+Supported games and per-game quirks: [docs/games.md](docs/games.md) (generated from
+`crates/unrealizer-core/src/games/catalog.rs`).
+
 ## Commands
 
 ```

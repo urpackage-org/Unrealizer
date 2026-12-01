@@ -144,6 +144,28 @@ pub struct PackageHeader {
 }
 
 impl PackageHeader {
+    /// Unreal Championship 2 (Xbox, package versions 145-151, licensee 0/1)
+    /// dropped the compact index: table counts, FName indices and FString
+    /// lengths are plain int32 (UEViewer `GameUsesFCompactIndex`, GAME_UE2X).
+    pub fn uses_int32_indices(&self) -> bool {
+        self.generation == EngineGeneration::Ue2
+            && (145..=151).contains(&self.version)
+            && self.licensee_version <= 1
+    }
+
+    /// UC2 from version 150 stores the import/export `PackageIndex` as int16.
+    pub fn uses_int16_package_index(&self) -> bool {
+        self.uses_int32_indices() && self.version >= 150
+    }
+
+    /// Unreal Championship (Xbox, version 119, licensee 28/30) writes names as
+    /// `u16 length + chars + NUL` instead of an FString.
+    pub fn uses_uc1_names(&self) -> bool {
+        self.generation == EngineGeneration::Ue2
+            && self.version == 119
+            && matches!(self.licensee_version, 28 | 30)
+    }
+
     pub fn parse(r: &mut BinaryReader) -> Result<Self> {
         let tag_offset = r.position();
         let raw_tag = r.read_u32()?;

@@ -89,22 +89,43 @@ pub fn read_export_table(
             // UEViewer `FObjectExport::Serialize2`: ClassIndex/SuperIndex/
             // ObjectName/SerialSize/SerialOffset are compact indices, but
             // `PackageIndex` is a plain int32.
+            //
+            // UC2 (145-151): every one of those is a plain int32 (class and
+            // super values fit in int16), and from 150 `PackageIndex` is int16.
+            let int32 = header.uses_int32_indices();
+            let int16_outer = header.uses_int16_package_index();
+            let index = |r: &mut BinaryReader| -> Result<i32> {
+                if int32 {
+                    r.read_i32()
+                } else {
+                    read_compact_index(r)
+                }
+            };
             for _ in 0..count {
-                let class = ObjectRef::from_raw(read_compact_index(r)?);
-                let super_field = ObjectRef::from_raw(read_compact_index(r)?);
-                let outer = ObjectRef::from_raw(r.read_i32()?);
+                let (class, super_field) = if int32 {
+                    (r.read_i32()? as i16 as i32, r.read_i32()? as i16 as i32)
+                } else {
+                    (read_compact_index(r)?, read_compact_index(r)?)
+                };
+                let class = ObjectRef::from_raw(class);
+                let super_field = ObjectRef::from_raw(super_field);
+                let outer = ObjectRef::from_raw(if int16_outer {
+                    r.read_i16()? as i32
+                } else {
+                    r.read_i32()?
+                });
                 let name_offset = r.position();
                 let object_name = names
-                    .get(read_compact_index(r)?.max(0) as usize)
+                    .get(index(r)?.max(0) as usize)
                     .map(|n| n.name.clone())
                     .ok_or_else(|| crate::error::ParseError::InvalidData {
                         offset: name_offset,
                         message: "export object name index out of range".into(),
                     })?;
                 let flags = r.read_u32()? as u64;
-                let serial_size = read_compact_index(r)? as i64;
+                let serial_size = index(r)? as i64;
                 let serial_offset = if serial_size != 0 {
-                    read_compact_index(r)? as i64
+                    index(r)? as i64
                 } else {
                     0
                 };

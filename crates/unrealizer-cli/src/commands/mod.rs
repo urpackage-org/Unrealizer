@@ -11,3 +11,6 @@ pub mod games;
 pub mod info;
 pub mod list;
 pub mod mix;
+pub mod scan;
+pub mod support;
+pub mod unpack;

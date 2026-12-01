@@ -44,12 +44,27 @@ pub fn read_import_table(
             // UEViewer `FObjectImport::Serialize`: ClassPackage/ClassName/
             // ObjectName are compact-index FNames, but `PackageIndex` is a
             // plain int32.
+            // UC2 (145-151) uses int32 FName indices and, from 150, an
+            // int16 PackageIndex.
+            let int32 = header.uses_int32_indices();
+            let int16_outer = header.uses_int16_package_index();
+            let index = |r: &mut BinaryReader| -> Result<i32> {
+                if int32 {
+                    r.read_i32()
+                } else {
+                    read_compact_index(r)
+                }
+            };
             for _ in 0..count {
                 let offset = r.position();
-                let class_package = resolve_name(names, read_compact_index(r)?, offset)?;
-                let class_name = resolve_name(names, read_compact_index(r)?, offset)?;
-                let outer = ObjectRef::from_raw(r.read_i32()?);
-                let object_name = resolve_name(names, read_compact_index(r)?, offset)?;
+                let class_package = resolve_name(names, index(r)?, offset)?;
+                let class_name = resolve_name(names, index(r)?, offset)?;
+                let outer = ObjectRef::from_raw(if int16_outer {
+                    r.read_i16()? as i32
+                } else {
+                    r.read_i32()?
+                });
+                let object_name = resolve_name(names, index(r)?, offset)?;
                 imports.push(ImportEntry {
                     class_package,
                     class_name,

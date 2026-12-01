@@ -220,14 +220,15 @@ pub fn mix(
             let new_slot = *slot_map.entry(section.material_index).or_insert_with(|| {
                 let src_slot = section.material_index.max(0) as usize;
                 let new = out.character.mesh.materials.len();
-                out.character.mesh.materials.push(
-                    src_ch
-                        .mesh
-                        .materials
-                        .get(src_slot)
-                        .copied()
-                        .unwrap_or_default(),
-                );
+                let mut slot = src_ch
+                    .mesh
+                    .materials
+                    .get(src_slot)
+                    .copied()
+                    .unwrap_or_default();
+                // Actor skin lists index the mixed mesh's own slots.
+                slot.skin_index = new as i32;
+                out.character.mesh.materials.push(slot);
                 out.materials
                     .push(src.materials.get(src_slot).cloned().flatten());
                 out.textures
@@ -393,6 +394,7 @@ mod tests {
             ch.mesh.materials.push(IrMeshMaterial {
                 poly_flags: 0,
                 texture_ref: b as i32,
+                skin_index: b as i32,
             });
         }
         ch.sync_mesh_skeleton();

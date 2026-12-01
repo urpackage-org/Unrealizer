@@ -66,7 +66,7 @@ pub fn weld_seams(
                 continue;
             }
             let d = dist2(original[v], original[u]);
-            if d <= max2 && best.map_or(true, |(bd, _)| d < bd) {
+            if d <= max2 && best.is_none_or(|(bd, _)| d < bd) {
                 best = Some((d, u));
             }
         }

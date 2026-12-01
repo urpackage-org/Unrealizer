@@ -53,8 +53,9 @@ pub fn run(
         return match package.header.generation {
             // UE1 and UE2 share the `UTexture` reader.
             EngineGeneration::Ue1 | EngineGeneration::Ue2 => export_all(&package, &raw, output),
+            EngineGeneration::Ue3 => export_all_ue3(&package, &raw, output),
             other => {
-                bail!("batch texture export for {other} is not implemented yet (UE1/UE2 first)")
+                bail!("batch texture export for {other} is not implemented yet (UE1-UE3 supported)")
             }
         };
     }
@@ -148,6 +149,63 @@ fn export_all(package: &Package, raw: &[u8], dir: &Path) -> anyhow::Result<()> {
         count += 1;
     }
     println!("Exported {count} texture(s) to {}", dir.display());
+    Ok(())
+}
+
+fn export_all_ue3(package: &Package, raw: &[u8], dir: &Path) -> anyhow::Result<()> {
+    use std::collections::HashSet;
+    use unrealizer_core::assets::common::export_class_name;
+
+    let indices: Vec<usize> = package
+        .exports
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| export_class_name(package, e).eq_ignore_ascii_case("Texture2D"))
+        .map(|(i, _)| i)
+        .collect();
+    if indices.is_empty() {
+        bail!("no Texture2D exports found in package");
+    }
+
+    std::fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+
+    let mut used_names = HashSet::new();
+    let mut ok = 0usize;
+    let mut skipped = 0usize;
+    let mut last_err = None;
+    for (seq, idx) in indices.into_iter().enumerate() {
+        let name = &package.exports[idx].object_name;
+        match assets::ue3::texture::read_texture(raw, package, idx) {
+            Ok(tex) => {
+                let mut stem = sanitize_name(&tex.name, seq);
+                if !used_names.insert(stem.to_ascii_lowercase()) {
+                    stem = format!("{stem}_{seq}");
+                    used_names.insert(stem.to_ascii_lowercase());
+                }
+                let path = dir.join(format!("{stem}.png"));
+                write_png(&tex, &path)?;
+                ok += 1;
+            }
+            Err(e) => {
+                skipped += 1;
+                last_err = Some(format!("{name}: {e}"));
+            }
+        }
+    }
+    if ok == 0 {
+        if let Some(err) = last_err {
+            bail!("no Texture2D could be exported ({skipped} skipped; last error: {err})");
+        }
+        bail!("no Texture2D could be exported");
+    }
+    if skipped > 0 {
+        println!(
+            "Exported {ok} texture(s) to {} ({skipped} skipped — streamed in .tfc, empty, or unsupported format)",
+            dir.display()
+        );
+    } else {
+        println!("Exported {ok} texture(s) to {}", dir.display());
+    }
     Ok(())
 }
 

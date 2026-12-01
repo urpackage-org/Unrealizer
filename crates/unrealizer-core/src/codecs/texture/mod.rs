@@ -14,6 +14,7 @@ pub mod dxt;
 pub mod format;
 pub mod p8;
 pub mod pvr;
+pub mod xbox360;
 
 pub use format::TextureFormat;
 

@@ -181,6 +181,63 @@ pub fn load_ue3_closure(
     Ok(closure)
 }
 
+/// Load a named UE1 skeletal character (`SkeletalMesh` + `Animation`/`MeshAnimation`,
+/// e.g. UT99 Bonus Pack 4 `SkeletalChars.u`) plus per-slot textures.
+pub fn load_ue1_skeletal_closure(
+    source: CharacterSource,
+    pkg: &Package,
+    data: &[u8],
+    mesh_name: Option<&str>,
+    extra_packages: &[(&Package, &[u8])],
+    search_dirs: &[std::path::PathBuf],
+) -> Result<CharacterClosure> {
+    let character = ue1::read_character_named(pkg, data, mesh_name)?;
+    let export_index = pkg
+        .exports
+        .iter()
+        .position(|e| {
+            e.object_name.eq_ignore_ascii_case(&character.name)
+                && export_class_name(pkg, e).eq_ignore_ascii_case("SkeletalMesh")
+        })
+        .ok_or_else(|| crate::error::ParseError::MissingExport {
+            name: character.name.clone(),
+        })?;
+    let mut closure = CharacterClosure::new(source, character);
+    closure.manifest.entries.push(ClosureManifestEntry {
+        source_name: closure.character.name.clone(),
+        source_class: "SkeletalMesh".into(),
+        required: true,
+        target_name: Some(closure.character.name.clone()),
+        status: "resolved".into(),
+    });
+    if !closure.character.animations.is_empty() {
+        closure.manifest.entries.push(ClosureManifestEntry {
+            source_name: closure
+                .character
+                .animations
+                .first()
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| "Animation".into()),
+            source_class: "Animation".into(),
+            required: false,
+            target_name: None,
+            status: format!(
+                "resolved ({} sequences)",
+                closure.character.animations.len()
+            ),
+        });
+    }
+    finish_ue1_skins(
+        &mut closure,
+        pkg,
+        data,
+        export_index,
+        extra_packages,
+        search_dirs,
+    );
+    Ok(closure)
+}
+
 /// Load a named UE1 vertex-animated mesh (`LodMesh` / `Mesh`: UT99 weapons,
 /// pickups and player models) plus per-slot textures. Textures are looked
 /// up in the mesh package first, then in `extra_packages`.
@@ -217,6 +274,25 @@ pub fn load_ue1_vertex_closure(
         closure.character.mesh.morph_targets.len() + 1,
         closure.character.mesh.morph_sequences.len()
     ));
+    finish_ue1_skins(
+        &mut closure,
+        pkg,
+        data,
+        export_index,
+        extra_packages,
+        search_dirs,
+    );
+    Ok(closure)
+}
+
+fn finish_ue1_skins(
+    closure: &mut CharacterClosure,
+    pkg: &Package,
+    data: &[u8],
+    export_index: usize,
+    extra_packages: &[(&Package, &[u8])],
+    search_dirs: &[std::path::PathBuf],
+) {
     // Player models keep their textures in the class defaults
     // (`MultiSkins`/`Skin` of the class whose `Mesh` is this mesh), pointing
     // into skin packages that are loaded from the search dirs.
@@ -250,7 +326,7 @@ pub fn load_ue1_vertex_closure(
     }
     let mut packages: Vec<(&Package, &[u8])> = extra_packages.to_vec();
     packages.extend(loaded.iter().map(|(p, d)| (p, d.as_slice())));
-    resolve_slot_textures(&mut closure, pkg, data, &packages);
+    resolve_slot_textures(closure, pkg, data, &packages);
 
     // UT99 player classes name their skin instead (`DefaultSkinName`,
     // e.g. "SoldierSkins.blkt"); the game script picks `<skin><n>` per slot.
@@ -272,11 +348,10 @@ pub fn load_ue1_vertex_closure(
                 .or_else(|| search.take(skin_package));
             if let Some((skin_pkg, skin_data)) = found {
                 let class = skins.as_ref().map(|s| s.class.clone()).unwrap_or_default();
-                apply_default_skin(&mut closure, &skin_pkg, &skin_data, base, &class);
+                apply_default_skin(closure, &skin_pkg, &skin_data, base, &class);
             }
         }
     }
-    Ok(closure)
 }
 
 /// Fill unresolved slots from a UT99 player skin: slot with skin index `i`

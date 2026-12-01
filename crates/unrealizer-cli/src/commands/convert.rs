@@ -373,7 +373,8 @@ fn run_gltf_closure(
     json: bool,
 ) -> anyhow::Result<()> {
     use unrealizer_core::convert::character::{
-        load_ue1_vertex_closure, load_ue2_closure, load_ue3_closure, resolve_ue2_slots_from_search,
+        load_ue1_skeletal_closure, load_ue1_vertex_closure, load_ue2_closure, load_ue3_closure,
+        resolve_ue2_slots_from_search,
     };
     use unrealizer_core::export::encode_texture_png;
     use unrealizer_core::export::gltf::{closure_texture_files, export_closure};
@@ -388,7 +389,7 @@ fn run_gltf_closure(
         EngineGeneration::Ue1 | EngineGeneration::Ue2 | EngineGeneration::Ue3
     ) {
         bail!(
-            "gltf conversion is implemented for UE1 vertex meshes and UE2/UE3 skeletal meshes; {} is {}",
+            "gltf conversion is implemented for UE1/UE2/UE3 meshes; {} is {}",
             source.display(),
             generation
         );
@@ -432,18 +433,17 @@ fn run_gltf_closure(
         .unwrap_or("Package")
         .to_string();
     let closure = if generation == EngineGeneration::Ue1 {
-        load_ue1_vertex_closure(
-            CharacterSource::Ue1Package {
-                path: source.display().to_string(),
-                package_name,
-                object_name: asset.map(String::from),
-            },
-            &pkg,
-            &data,
-            asset,
-            &skin_refs,
-            &unrealizer_core::convert::map::default_search_dirs(source, &[]),
-        )
+        let src = CharacterSource::Ue1Package {
+            path: source.display().to_string(),
+            package_name,
+            object_name: asset.map(String::from),
+        };
+        let dirs = unrealizer_core::convert::map::default_search_dirs(source, &[]);
+        if unrealizer_core::assets::ue1::has_skeletal_mesh(&pkg, asset) {
+            load_ue1_skeletal_closure(src, &pkg, &data, asset, &skin_refs, &dirs)
+        } else {
+            load_ue1_vertex_closure(src, &pkg, &data, asset, &skin_refs, &dirs)
+        }
     } else if generation == EngineGeneration::Ue3 {
         load_ue3_closure(
             CharacterSource::Ue3Package {

@@ -152,7 +152,7 @@ const UE1_SHARED: &[Support] = &[
     s(
         Characters,
         Works,
-        "LodMesh/Mesh to glTF with vertex animation as morph targets; UT99 Bonus Pack 4 skeletal meshes (SkeletalChars.u) not yet",
+        "LodMesh/Mesh (vertex anim as morph targets) and Bonus Pack 4 SkeletalMesh/Animation (SkeletalChars.u) to glTF",
     ),
     s(
         Weapons,
@@ -433,7 +433,7 @@ pub static CATALOG: &[TitleInfo] = &[
             s(Maps, Works, "world BSP, blended terrain, console StaticMeshCollectionActor/StaticLightCollectionActor groups and lights convert to glTF (DM-DECK.XXX 7233 BSP tris / 4666 actors / 659 lights, WAR-TORLAN.XXX 106390 terrain tris)"),
             s(StaticMeshes, Works, "big-endian v512 static meshes convert cleanly (DM-DECK.XXX verified)"),
             s(Textures, Works, "reads companion CHARTEXTURES.TFC / TEXTURES.TFC top mips (up to 1024x1024, 155 PNGs) plus inline RSX DXT lower mips"),
-            s(Sounds, Partial, "SoundNodeWave extracts raw Sony .msf audio streams (no WAV transcode yet)"),
+            s(Sounds, Works, "SoundNodeWave extracts Sony .msf and transcodes to 16-bit PCM WAV via ffmpeg"),
         ],
         quirks: &[],
     },
@@ -453,7 +453,7 @@ pub static CATALOG: &[TitleInfo] = &[
             s(Maps, Works, "world BSP, blended terrain, console StaticMeshCollectionActor/StaticLightCollectionActor groups and lights convert to glTF (DM-Sanctuary.xxx 6016 BSP tris / 524288 terrain tris / 4415 actors / 551 lights, WAR-Torlan.xxx 106390 terrain tris)"),
             s(StaticMeshes, Works, "v514 big-endian static meshes (which omit FStaticMeshSection3::f30) and collision convert cleanly (DM-Sanctuary.xxx verified)"),
             s(Textures, Works, "streams high-res CharTextures.tfc / Textures.tfc mips (up to 1024x1024, 18 PNGs) and untiles via XGAddress2DTiledOffset"),
-            s(Sounds, Partial, "SoundNodeWave extracts raw .xma streams (no WAV transcode yet)"),
+            s(Sounds, Works, "SoundNodeWave extracts Xbox 360 .xma (wraps XMA2 into RIFF/WAVE and transcodes to 16-bit PCM WAV via ffmpeg)"),
         ],
         quirks: &[],
     },

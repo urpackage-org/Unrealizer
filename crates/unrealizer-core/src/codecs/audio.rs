@@ -254,6 +254,120 @@ pub fn adx_to_wav(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(write_pcm_wav(channels as u16, sample_rate, 16, &pcm))
 }
 
+const WAVE_FORMAT_XMA2: u16 = 0x0166;
+
+/// Wrap a UE3 Xbox 360 `FXMAInfo` payload (`fmt_sz`, `seek_sz`, `data_sz`,
+/// big-endian `XMA2WAVEFORMAT`, seek table, XMA2 frames) into a standard
+/// little-endian RIFF WAVE container (`wFormatTag = 0x0166`) so `ffmpeg` or
+/// `vgmstream` can decode it.
+pub fn wrap_ue3_xma2_to_riff(bytes: &[u8]) -> Result<Vec<u8>> {
+    if bytes.len() < 56 {
+        return Err(bad("truncated UE3 XMA2 payload"));
+    }
+    let u32_be = |slice: &[u8], o: usize| {
+        u32::from_be_bytes([slice[o], slice[o + 1], slice[o + 2], slice[o + 3]])
+    };
+    let fmt_sz = u32_be(bytes, 0) as usize;
+    let seek_sz = u32_be(bytes, 4) as usize;
+    let data_sz = u32_be(bytes, 8) as usize;
+    if fmt_sz < 44 || data_sz == 0 {
+        return Err(bad("invalid UE3 XMA2 fmt/data size"));
+    }
+    let data_start = 12usize
+        .checked_add(fmt_sz)
+        .and_then(|n| n.checked_add(seek_sz))
+        .ok_or_else(|| bad("UE3 XMA2 header size overflow"))?;
+    let total = data_start
+        .checked_add(data_sz)
+        .ok_or_else(|| bad("UE3 XMA2 total size overflow"))?;
+    if total != bytes.len() {
+        return Err(bad(format!(
+            "UE3 XMA2 section sizes ({total}) do not match payload length ({})",
+            bytes.len()
+        )));
+    }
+    let fmt_raw = &bytes[12..12 + fmt_sz];
+    let xma_data = &bytes[data_start..total];
+
+    let ver = fmt_raw[0];
+    let num_streams = fmt_raw[1].max(1);
+    let loop_count = fmt_raw[3];
+    let sample_rate = u32_be(fmt_raw, 12);
+    let avg_bps = u32_be(fmt_raw, 20);
+    let block_size = u32_be(fmt_raw, 24);
+    let samples_encoded = u32_be(fmt_raw, 28);
+    let block_count = u32_be(fmt_raw, 36);
+    if sample_rate == 0 || block_size == 0 {
+        return Err(bad("UE3 XMA2 zero sample rate or block size"));
+    }
+    let channels: u16 = if num_streams == 1 {
+        fmt_raw[40].max(1) as u16
+    } else {
+        // Infer XMA2STREAMFORMAT stride from trailing fmt bytes (20 for XMA1-compat, 4 for compact).
+        let stride = ((fmt_raw.len() - 40) / num_streams as usize).max(4);
+        let mut sum = 0u16;
+        for s in 0..num_streams as usize {
+            if let Some(&c) = fmt_raw.get(40 + s * stride) {
+                sum = sum
+                    .checked_add(c as u16)
+                    .ok_or_else(|| bad("UE3 XMA2 channel count overflow"))?;
+            }
+        }
+        sum.max(1)
+    };
+    if channels == 0 || channels > 16 {
+        return Err(bad(format!("UE3 XMA2 invalid channel count {channels}")));
+    }
+    let block_align = channels
+        .checked_mul(2)
+        .ok_or_else(|| bad("UE3 XMA2 block align overflow"))?;
+    let ch_mask: u32 = match channels {
+        1 => 4,
+        2 => 3,
+        4 => 0x33,
+        6 => 0x3f,
+        _ => 0,
+    };
+
+    let mut fmt_chunk = Vec::with_capacity(52);
+    fmt_chunk.extend_from_slice(&WAVE_FORMAT_XMA2.to_le_bytes());
+    fmt_chunk.extend_from_slice(&channels.to_le_bytes());
+    fmt_chunk.extend_from_slice(&sample_rate.to_le_bytes());
+    fmt_chunk.extend_from_slice(&avg_bps.to_le_bytes());
+    fmt_chunk.extend_from_slice(&block_align.to_le_bytes());
+    fmt_chunk.extend_from_slice(&16u16.to_le_bytes());
+    fmt_chunk.extend_from_slice(&34u16.to_le_bytes()); // cbSize
+    fmt_chunk.extend_from_slice(&(num_streams as u16).to_le_bytes());
+    fmt_chunk.extend_from_slice(&ch_mask.to_le_bytes());
+    fmt_chunk.extend_from_slice(&samples_encoded.to_le_bytes());
+    fmt_chunk.extend_from_slice(&block_size.to_le_bytes());
+    fmt_chunk.extend_from_slice(&0u32.to_le_bytes()); // PlayBegin
+    fmt_chunk.extend_from_slice(&samples_encoded.to_le_bytes()); // PlayLength
+    fmt_chunk.extend_from_slice(&0u32.to_le_bytes()); // LoopBegin
+    fmt_chunk.extend_from_slice(&0u32.to_le_bytes()); // LoopLength
+    fmt_chunk.push(loop_count);
+    fmt_chunk.push(ver);
+    fmt_chunk.extend_from_slice(&(block_count.min(u16::MAX as u32) as u16).to_le_bytes());
+
+    let fmt_len = u32::try_from(fmt_chunk.len()).map_err(|_| bad("UE3 XMA2 fmt size overflow"))?;
+    let data_len = u32::try_from(xma_data.len()).map_err(|_| bad("UE3 XMA2 data size overflow"))?;
+    let riff_len = 4u32
+        .checked_add(8 + fmt_len)
+        .and_then(|n| n.checked_add(8))
+        .and_then(|n| n.checked_add(data_len))
+        .ok_or_else(|| bad("UE3 XMA2 RIFF chunk size exceeds 4 GiB"))?;
+    let mut out = Vec::with_capacity(8 + riff_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_len.to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&fmt_len.to_le_bytes());
+    out.extend_from_slice(&fmt_chunk);
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(xma_data);
+    Ok(out)
+}
+
 /// The sound as a WAV file: WAV passes through (with AICA ADPCM decoded to
 /// PCM), Ogg Vorbis is decoded. Tracker modules and unknown payloads need an
 /// external renderer.
@@ -349,5 +463,52 @@ mod tests {
             (1, 1, 7400)
         );
         assert_eq!(adx_info.data.len(), 8);
+    }
+
+    #[test]
+    fn wraps_ue3_xma2_into_standard_riff_wave() {
+        let mut xma = vec![0u8; 12 + 44 + 4 + 2048];
+        xma[0..4].copy_from_slice(&44u32.to_be_bytes());
+        xma[4..8].copy_from_slice(&4u32.to_be_bytes());
+        xma[8..12].copy_from_slice(&2048u32.to_be_bytes());
+        xma[12] = 4; // ver
+        xma[13] = 1; // num_streams
+        xma[12 + 12..12 + 16].copy_from_slice(&44100u32.to_be_bytes());
+        xma[12 + 20..12 + 24].copy_from_slice(&48000u32.to_be_bytes());
+        xma[12 + 24..12 + 28].copy_from_slice(&2048u32.to_be_bytes());
+        xma[12 + 28..12 + 32].copy_from_slice(&65536u32.to_be_bytes());
+        xma[12 + 36..12 + 40].copy_from_slice(&1u32.to_be_bytes());
+        xma[12 + 40] = 2; // 2 channels
+
+        let riff = wrap_ue3_xma2_to_riff(&xma).unwrap();
+        let info = parse_wav(&riff).unwrap();
+        assert_eq!(
+            (
+                info.format_tag,
+                info.channels,
+                info.sample_rate,
+                info.bits_per_sample
+            ),
+            (WAVE_FORMAT_XMA2, 2, 44100, 16)
+        );
+        assert_eq!(info.data.len(), 2048);
+
+        // Two-stream compact format (40 + 2 * 4 = 48 bytes) sums channel counts cleanly.
+        let mut xma_ms = vec![0u8; 12 + 48 + 4 + 2048];
+        xma_ms[0..4].copy_from_slice(&48u32.to_be_bytes());
+        xma_ms[4..8].copy_from_slice(&4u32.to_be_bytes());
+        xma_ms[8..12].copy_from_slice(&2048u32.to_be_bytes());
+        xma_ms[12] = 4;
+        xma_ms[13] = 2; // num_streams
+        xma_ms[12 + 12..12 + 16].copy_from_slice(&48000u32.to_be_bytes());
+        xma_ms[12 + 24..12 + 28].copy_from_slice(&2048u32.to_be_bytes());
+        xma_ms[12 + 40] = 2;
+        xma_ms[12 + 44] = 2;
+        let ms_info = parse_wav(&wrap_ue3_xma2_to_riff(&xma_ms).unwrap()).unwrap();
+        assert_eq!(
+            (ms_info.format_tag, ms_info.channels),
+            (WAVE_FORMAT_XMA2, 4)
+        );
+        assert!(wrap_ue3_xma2_to_riff(&xma[..20]).is_err());
     }
 }

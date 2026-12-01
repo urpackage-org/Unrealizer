@@ -322,13 +322,8 @@ pub(crate) fn scan_file(path: &Path) -> anyhow::Result<FileReport> {
 
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let mut by_kind: BTreeMap<u8, (AssetKind, Vec<String>)> = BTreeMap::new();
-    let mut ue1_skeletal = Vec::new();
     for e in &pkg.exports {
         let class = export_class_name(&pkg, e);
-        if h.generation == EngineGeneration::Ue1 && class == "SkeletalMesh" {
-            ue1_skeletal.push(e.object_name.clone());
-            continue;
-        }
         let Some(mut kind) = kind_of_class(&class) else {
             continue;
         };
@@ -365,13 +360,6 @@ pub(crate) fn scan_file(path: &Path) -> anyhow::Result<FileReport> {
             kind: label,
             names,
             how,
-        });
-    }
-    if !ue1_skeletal.is_empty() {
-        report.groups.push(Group {
-            kind: "UT99 skeletal meshes",
-            names: ue1_skeletal,
-            how: "not supported yet: UE1 SkeletalMesh (Bonus Pack 4, SkeletalChars.u) has no reader; UE Viewer exports it to .psk/.psa".into(),
         });
     }
     if report.groups.is_empty() {

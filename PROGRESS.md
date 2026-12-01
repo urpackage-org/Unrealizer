@@ -249,8 +249,9 @@ spec's UE 5.8 Interchange import.
 - FBX exporter handles static and skinned meshes from `IrSkeletalMesh`
   (unit-tested both paths)
 - UE3/UE4/UE5 static meshes, collision hulls (kDOP → IR), cooked mesh
-  writer, character→FBX: not started. UE3 `CH_Krall_Cine` skeletal still
-  seeks past the export. See `stages/03-geometry/CONTEXT.md`.
+  writer, character→FBX: not started. Real UT3 (v512) skeletal meshes,
+  animations, textures and sockets convert to glTF: all 27 stock weapon
+  meshes and the `CH_Krall_Cine` meshes (2026-12-01). See `stages/03-geometry/CONTEXT.md`.
 
 ## Stage 04 — Animation: ✅ v1 complete (ACL / UE4 AnimSequence writer post-v1)
 

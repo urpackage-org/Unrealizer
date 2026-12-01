@@ -78,10 +78,37 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
   export tail (ComponentMap, ExportFlags, NetObjectCount + Guid, one unknown
   i32). Validated on UT3 `CH_Krall_Cine.upk` (v512: 261 names, 59 exports,
   27 imports).
-- `CH_Krall_Cine.upk` has no inline `Texture2D` and its skeletal export still
-  seeks past the end of the file (export at 0x8218D44 vs file 0x93F8C). Use
-  `EnvyEditorResources.upk` `BlueDefense` (32x32 DXT5, 6 mips, LZO bulk) as
-  the UE3 texture sample.
+- Every UE3 export starts with an i32 `NetIndex` (ArVer >= 322) before the
+  property list.
+- UE3 `FPropertyTag`: `Size` is the whole payload (an `ArrayProperty`'s
+  count included), every tag with `Size > 0` has a payload (static-array
+  elements too), `BoolProperty` stores its value after `ArrayIndex` (i32
+  below ArVer 673, byte after), `ByteProperty` adds an `EnumName` FName from
+  ArVer 633. Struct elements of dynamic arrays are tagged lists.
+- `TArray::BulkSerialize` (index buffers, GPU skin vertices) has an i32
+  `ElementSize` before the count from ArVer 453. `VJointPos` is just
+  orientation + position from ArVer 224.
+- UT3 skeletal meshes (v512): LOD = Sections, index bulk array, `f68`
+  (u16), UsedBones, `f74` (bytes), Chunks, Size, NumVertices, Edges (16 B),
+  RequiredBones, FWordBulkData (header + inline), GPU skin (bUseFull
+  PrecisionUVs i32, bulk array of `FGPUVert3Half/Float`; position first below
+  ArVer 592; PC never uses packed positions). GPU vertex bone indices go
+  through the owning chunk's bone map. Only LOD 0 is read.
+- UE3 non-root bind rotations are inverted relative to UE1/2 and to UE3
+  animation keys: flip W for every bone but the root (UEViewer ConvertMesh).
+- UT3 animations: no native RawAnimData before ArVer 577. Single-key rotation
+  tracks have no Mins/Ranges; multi-key ones always do before ArVer 761.
+  Rotation and translation channels have independent key counts.
+- UT3 cooked textures: top mips may be `.tfc`-stored or unused; decode the
+  inline chain. Compressed bulk holds one (compressed, uncompressed) size
+  pair per block after the summary.
+- Material diffuse: follow `DiffuseColor.Expression` through expression
+  inputs to the first `MaterialExpressionTextureSample*`; fall back to
+  `ReferencedTextures` with a `_D` name. MICs: diffuse-named texture
+  parameter, else `Parent`.
+- Batch 2026-12-01: all 27 skeletal meshes in UT3 `CookedPC/Weapons/WP_*.upk`
+  convert (`convert --asset <mesh> --to gltf`) with 0 glTF validator errors;
+  25 resolve every slot texture. Sockets become bone child nodes.
 - Streamed `.tfc` texture data is reported as unsupported, not guessed.
 
 ## UE2 (UT2004 / UC2) characters

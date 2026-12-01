@@ -416,11 +416,25 @@ fn build_compressed_tracks(
         seq.tracks.push(IrBoneTrack {
             bone,
             times,
-            rotations: stretch(rotations, key_count),
+            rotations: stretch(rotations, key_count)
+                .into_iter()
+                .map(normalize)
+                .collect(),
             translations: stretch(translations, key_count),
         });
     }
     Ok(())
+}
+
+/// Unit-length quaternion: packed formats that rebuild W from X/Y/Z
+/// (`*NoW`) leave a key slightly off unit when X²+Y²+Z² overshoots 1.
+fn normalize(q: [f32; 4]) -> [f32; 4] {
+    let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if n > 0.0 && n.is_finite() {
+        q.map(|c| c / n)
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
 }
 
 /// Resample `keys` to `count` entries by nearest proportional index (empty

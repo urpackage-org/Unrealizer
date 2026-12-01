@@ -686,6 +686,7 @@ fn preview_mesh(job: &PrintJob, min_wall: f32) -> ViewMesh {
             ],
             texture: None,
             masked: false,
+            one_sided: false,
         })
         .collect();
     materials.push(ViewMaterial {
@@ -693,6 +694,7 @@ fn preview_mesh(job: &PrintJob, min_wall: f32) -> ViewMesh {
         base_color: [0.9, 0.15, 0.15, 1.0],
         texture: None,
         masked: false,
+        one_sided: false,
     });
 
     // Flat shading: three vertices per triangle.
@@ -730,5 +732,6 @@ fn preview_mesh(job: &PrintJob, min_wall: f32) -> ViewMesh {
         animation_names: Vec::new(),
         morph_target_count: 0,
         skin: None,
+        spawns: Vec::new(),
     }
 }

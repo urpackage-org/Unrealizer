@@ -1,5 +1,6 @@
 //! `mix`: build a character from parts of others (recipe JSON) and write it as
-//! glTF, optionally installing it into a game or UE5 project.
+//! glTF, optionally installing it into a game or UE5 project. Weapon recipes
+//! go to [`super::mix_weapon`].
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -13,7 +14,7 @@ use unrealizer_core::games::{
     sanitize_name, ut2004, Game, GameInstall,
 };
 use unrealizer_core::mixer::{load_source, mix, MixRecipe};
-use unrealizer_core::recipe_file::{resolve_paths, RecipeFile};
+use unrealizer_core::recipe_file::{resolve_paths, RecipeFile, RecipeKind};
 
 pub fn run(
     recipe_path: &Path,
@@ -37,6 +38,12 @@ pub fn run(
     let installs = detect_installs(&default_steam_roots(&home), game_dirs);
     let recipe_dir = recipe_path.parent().unwrap_or(Path::new("."));
     resolve_paths(&mut file, recipe_dir, &installs)?;
+    if file.kind == RecipeKind::Weapon {
+        let recipe = file
+            .weapon()
+            .with_context(|| format!("invalid weapon recipe {}", recipe_path.display()))?;
+        return super::mix_weapon::run(recipe, output, install, json);
+    }
     let recipe = file
         .character()
         .with_context(|| format!("invalid recipe {}", recipe_path.display()))?;

@@ -22,6 +22,8 @@ Post-v1: Nanite, IoStore, ACL, UE3 material graphs.
 Prototype: character part mixer ([docs/character-mixer.md](docs/character-mixer.md)) builds a
 character from regions of others and installs glTF into UE5 projects, or UT2004 sources
 built by the game's `ucc make`; UT99/UT3/UT4 installs are blocked on their package writers.
+The weapon mixer ([docs/weapon-mixer.md](docs/weapon-mixer.md)) builds a weapon from parts
+of others and pairs it with any projectile.
 3D printing: `unrealizer print` and the viewer's 3D Print window turn any character
 (posed), weapon, mesh, map or mixed character into a watertight STL / 3MF / OBJ
 ([docs/3d-printing.md](docs/3d-printing.md)).
@@ -66,9 +68,12 @@ cargo run -p unrealizer-cli -- export <pkg> -o out.gltf
 cargo run -p unrealizer-cli -- export-mesh <pkg> -o out.gltf   # or .fbx
 cargo run --release -p unrealizer-cli -- batch <install-or-mod-dir> -o out-dir/ [--check]  # convert everything, with a report (docs/batch.md)
 cargo run --release -p unrealizer-viewer -- [folder|package|.gltf]  # 3D viewer
+cargo run --release -p unrealizer-cli -- render <asset> --style neon --title "Name" -o shot.png  # showcase render (docs/viewer/photo-mode.md)
 python3 -m unittest discover blender/tests    # Blender add-on CLI layer (blender/README.md)
-cargo run -p unrealizer-cli -- mix <recipe.json> -o out-dir/ [--install <ue5-project>]  # character part mixer (prototype)
+cargo run -p unrealizer-cli -- mix <recipe.json> -o out-dir/ [--install <ue5-project>]  # character or weapon part mixer (prototype)
+cargo run -p unrealizer-cli -- weapon-info <pkg> [--class <C>|--asset <Mesh>]   # how a weapon splits into parts
 cargo run -p unrealizer-cli -- print <pkg|.gltf|recipe.json> [--anim A --frame N] [--height 120] [--base round] -o out.3mf  # 3D printing
+cargo run -p unrealizer-cli -- build-map <map.json> -o out-dir/ [--game ut99|ut2004]  # map builder: .t3d + glTF (docs/map-builder.md)
 cargo run -p unrealizer-cli -- games [<install-or-project-dir>...]   # detected installs + character install support
 cargo run -p unrealizer-cli -- recipe check <x.recipe.json>...      # shareable recipe ready to post? (docs/recipes)
 cargo run -p unrealizer-cli -- recipe gallery <dir> -o <dir>/index.html  # static gallery page of a recipe folder

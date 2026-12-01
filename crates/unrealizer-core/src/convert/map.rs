@@ -56,7 +56,7 @@ impl PackageSearch {
     }
 }
 
-fn find_package_file(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+pub(crate) fn find_package_file(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;

@@ -10,10 +10,14 @@ use crate::anim::AnimPlayer;
 use crate::browser::{ContentTree, TreeEvent, TreeHighlight};
 use crate::builder::{BuilderEvent, CharacterBuilder};
 use crate::loaders::{self, PackageEntry};
+use crate::mapbuilder::{MapBuilder, MapEvent};
+use crate::photo::panel::{PhotoEvent, PhotoPanel};
 use crate::print_panel::{PrintAction, PrintPanel};
 use crate::scene::{Scene, ViewMesh};
+use crate::script_editor::ScriptEditor;
 use crate::theme;
 use crate::viewport::Viewport;
+use crate::weapon_builder::WeaponBuilder;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LogLevel {
@@ -40,9 +44,19 @@ struct LoadRequest {
 enum RightTab {
     Details,
     Builder,
+    Map,
+    Photo,
+    Weapons,
 }
 
 type LoadResult = (LoadRequest, anyhow::Result<ViewMesh>, f32);
+
+/// The top-level workspaces, switched from the menu bar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Workspace {
+    Viewer,
+    Script,
+}
 
 pub struct ViewerApp {
     /// The scene shown in the viewport. Public so embedding tools can drive it.
@@ -50,6 +64,11 @@ pub struct ViewerApp {
     pub viewport: Viewport,
     pub player: AnimPlayer,
     pub builder: CharacterBuilder,
+    pub map_builder: MapBuilder,
+    /// The viewport shows the Map Builder's layout (keep the camera on edits).
+    map_shown: bool,
+    pub photo: PhotoPanel,
+    pub weapon_builder: WeaponBuilder,
     right_tab: RightTab,
     tree: ContentTree,
     selected: Option<LoadRequest>,
@@ -60,6 +79,9 @@ pub struct ViewerApp {
     thumbnails_for: Option<u64>,
     log: Vec<LogLine>,
     started: Instant,
+    workspace: Workspace,
+    /// The UnrealScript editor workspace.
+    pub script: ScriptEditor,
     print: PrintPanel,
     /// The asset scene while a print preview is shown.
     stashed_scene: Option<Scene>,
@@ -79,6 +101,14 @@ impl ViewerApp {
             viewport: Viewport::default(),
             player: AnimPlayer::default(),
             builder: CharacterBuilder::default(),
+            map_builder: {
+                let mut m = MapBuilder::default();
+                m.refresh();
+                m
+            },
+            map_shown: false,
+            photo: PhotoPanel::default(),
+            weapon_builder: WeaponBuilder::default(),
             right_tab: RightTab::Details,
             tree: ContentTree::new(folder),
             selected: None,
@@ -89,10 +119,20 @@ impl ViewerApp {
             thumbnails_for: None,
             log: Vec::new(),
             started: Instant::now(),
+            workspace: Workspace::Viewer,
+            script: ScriptEditor::default(),
             print: PrintPanel::default(),
             stashed_scene: None,
         };
         app.log(LogLevel::Info, "Unrealizer viewer ready".into());
+        if let Some(p) = start
+            .as_ref()
+            .filter(|p| crate::script_editor::is_script_path(p))
+        {
+            app.workspace = Workspace::Script;
+            app.script.open_start(&cc.egui_ctx, p);
+            return app;
+        }
         if let Some(p) = start.filter(|p| p.is_file()) {
             app.tree.reveal(&p);
             app.request_load(&cc.egui_ctx, p, None);
@@ -151,7 +191,7 @@ impl ViewerApp {
                             secs * 1000.0
                         ),
                     );
-                    self.scene.set_single(mesh);
+                    self.show_single(mesh);
                 }
                 Err(e) => self.log(LogLevel::Error, format!("{label}: {e:#}")),
             }
@@ -172,6 +212,9 @@ impl ViewerApp {
                             .strong()
                             .color(theme::TEXT_BRIGHT),
                     );
+                    ui.add_space(12.0);
+                    ui.selectable_value(&mut self.workspace, Workspace::Viewer, "👁 Viewer");
+                    ui.selectable_value(&mut self.workspace, Workspace::Script, "📜 UnrealScript");
                     ui.add_space(12.0);
                     ui.menu_button("File", |ui| {
                         if ui
@@ -194,6 +237,16 @@ impl ViewerApp {
                     ui.menu_button("Tools", |ui| {
                         if ui.button("🔨 Character Builder").clicked() {
                             self.right_tab = RightTab::Builder;
+                        }
+                        if ui.button("🗺 Map Builder").clicked() {
+                            self.right_tab = RightTab::Map;
+                            self.map_builder.refresh();
+                        }
+                        if ui.button("📷 Photo Mode").clicked() {
+                            self.right_tab = RightTab::Photo;
+                        }
+                        if ui.button("🔫 Weapon Builder").clicked() {
+                            self.right_tab = RightTab::Weapons;
                         }
                     });
                     ui.menu_button("View", |ui| {
@@ -332,7 +385,7 @@ impl ViewerApp {
             .unwrap_or_default();
     }
 
-    fn details(&mut self, ui: &mut egui::Ui) {
+    fn details(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         self.refresh_thumbnails(&ui.ctx().clone());
         egui::Panel::right("details")
             .resizable(true)
@@ -349,6 +402,18 @@ impl ViewerApp {
                             RightTab::Builder,
                             "🔨 Character Builder",
                         );
+                        if ui
+                            .selectable_value(&mut self.right_tab, RightTab::Map, "🗺 Map Builder")
+                            .clicked()
+                        {
+                            self.map_builder.refresh();
+                        }
+                        ui.selectable_value(&mut self.right_tab, RightTab::Photo, "📷 Photo");
+                        ui.selectable_value(
+                            &mut self.right_tab,
+                            RightTab::Weapons,
+                            "🔫 Weapon Builder",
+                        );
                     });
                 });
                 egui::ScrollArea::vertical()
@@ -359,6 +424,9 @@ impl ViewerApp {
                             .show(ui, |ui| match self.right_tab {
                                 RightTab::Details => self.details_body(ui),
                                 RightTab::Builder => self.builder_body(ui),
+                                RightTab::Map => self.map_body(ui),
+                                RightTab::Photo => self.photo_body(ui, frame),
+                                RightTab::Weapons => self.weapon_builder_body(ui),
                             });
                     });
             });
@@ -373,11 +441,85 @@ impl ViewerApp {
             ui,
             selection.as_ref().map(|(p, o)| (p.as_path(), o.as_ref())),
         );
+        self.handle_builder_events(events);
+    }
+
+    fn weapon_builder_body(&mut self, ui: &mut egui::Ui) {
+        let selection = self
+            .selected
+            .as_ref()
+            .map(|s| (s.path.clone(), s.object.clone()));
+        let events = self.weapon_builder.ui(
+            ui,
+            selection.as_ref().map(|(p, o)| (p.as_path(), o.as_ref())),
+        );
+        self.handle_builder_events(events);
+    }
+
+    fn handle_builder_events(&mut self, events: Vec<BuilderEvent>) {
         for event in events {
             match event {
-                BuilderEvent::Show(mesh) => self.scene.set_single(*mesh),
+                BuilderEvent::Show(mesh) => self.show_single(*mesh),
+                BuilderEvent::ShowMany(models) => {
+                    self.map_shown = false;
+                    self.viewport.keep_camera = false;
+                    self.scene.clear();
+                    for (mesh, transform) in models {
+                        self.scene.add(mesh, transform);
+                    }
+                }
                 BuilderEvent::Info(text) => self.log(LogLevel::Ok, text),
                 BuilderEvent::Error(text) => self.log(LogLevel::Error, text),
+            }
+        }
+    }
+
+    /// Show one asset; the camera frames it.
+    fn show_single(&mut self, mesh: ViewMesh) {
+        self.map_shown = false;
+        self.viewport.keep_camera = false;
+        self.scene.set_single(mesh);
+    }
+
+    fn map_body(&mut self, ui: &mut egui::Ui) {
+        let selection = self
+            .selected
+            .as_ref()
+            .map(|s| (s.path.clone(), s.object.clone()));
+        let events = self.map_builder.ui(
+            ui,
+            selection.as_ref().map(|(p, o)| (p.as_path(), o.as_ref())),
+        );
+        for event in events {
+            match event {
+                MapEvent::Show(models) => {
+                    // Frame the layout when it first appears, then leave the
+                    // camera where the user put it while they edit.
+                    self.viewport.keep_camera = self.map_shown;
+                    self.map_shown = true;
+                    self.scene.clear();
+                    for (mesh, transform) in models {
+                        self.scene.add_shared(mesh, transform);
+                    }
+                }
+                MapEvent::Info(text) => self.log(LogLevel::Ok, text),
+                MapEvent::Error(text) => self.log(LogLevel::Error, text),
+            }
+        }
+    }
+
+    fn photo_body(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
+        let events = self
+            .photo
+            .ui(ui, frame, &mut self.scene, &mut self.viewport, &self.player);
+        self.photo_events(events);
+    }
+
+    fn photo_events(&mut self, events: Vec<PhotoEvent>) {
+        for event in events {
+            match event {
+                PhotoEvent::Info(text) => self.log(LogLevel::Ok, text),
+                PhotoEvent::Error(text) => self.log(LogLevel::Error, text),
             }
         }
     }
@@ -599,7 +741,18 @@ impl ViewerApp {
                 .collect()
         });
         for path in dropped {
-            if path.is_dir() {
+            let ext = path
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            let picture = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "hdr" | "exr");
+            if self.photo.is_active() && picture {
+                self.photo.set_background_file(&path);
+                self.log(
+                    LogLevel::Ok,
+                    format!("Photo background: {}", path.display()),
+                );
+            } else if path.is_dir() {
                 self.tree.set_root(path);
             } else {
                 if let Some(parent) = path.parent() {
@@ -619,12 +772,22 @@ impl eframe::App for ViewerApp {
         if self.player.tick(dt, &mut self.scene) {
             ctx.request_repaint();
         }
+        self.photo
+            .set_active(self.right_tab == RightTab::Photo, &mut self.viewport);
+        let events = self
+            .photo
+            .sync(&mut self.scene, &mut self.player, &mut self.viewport);
+        self.photo_events(events);
         self.handle_dropped_files(&ctx);
 
         self.menu_bar(ui);
+        if self.workspace == Workspace::Script {
+            egui::CentralPanel::no_frame().show(ui, |ui| self.script.ui(ui));
+            return;
+        }
         self.status_bar(ui);
         self.content_browser(ui);
-        self.details(ui);
+        self.details(ui, frame);
         self.output_log(ui);
 
         egui::CentralPanel::no_frame()
@@ -654,7 +817,12 @@ impl eframe::App for ViewerApp {
                         .frame(theme::header_frame())
                         .show(ui, |ui| self.player.ui(ui, skin.as_deref()));
                 }
+                let rect = ui.available_rect_before_wrap();
                 self.viewport.ui(ui, frame, &self.scene);
+                if self.photo.is_active() {
+                    self.photo
+                        .preview_ui(ui, frame, rect, &self.scene, &self.viewport.camera);
+                }
             });
         self.print_window(&ctx);
         // Keep the viewport live while a load runs in the background.

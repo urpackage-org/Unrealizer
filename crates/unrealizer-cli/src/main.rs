@@ -168,9 +168,9 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         mip: usize,
     },
-    /// Build a character from parts of others (see docs/character-mixer.md)
+    /// Build a character or weapon from parts of others (docs/character-mixer.md, docs/weapon-mixer.md)
     Mix {
-        /// Recipe file (*.recipe.json, docs/recipes/README.md) or bare mix recipe JSON
+        /// Recipe file (*.recipe.json, docs/recipes/README.md) or bare mix recipe JSON (character or weapon)
         recipe: PathBuf,
         /// Output folder for the glTF, textures and mix-report.json
         #[arg(short, long)]
@@ -185,6 +185,38 @@ enum Command {
         #[arg(long)]
         overwrite: bool,
     },
+    /// Build a map from a map project JSON (see docs/map-builder.md): writes
+    /// an UnrealEd .t3d for UT99/UT2004 and a glTF scene
+    BuildMap {
+        /// Map project JSON (as saved by the viewer's Map Builder)
+        project: Option<PathBuf>,
+        /// Start from the starter arena with this map name instead (e.g. DM-MyMap)
+        #[arg(long, conflicts_with = "project")]
+        starter: Option<String>,
+        /// Target game: ut99 or ut2004 (overrides the project's)
+        #[arg(long)]
+        game: Option<String>,
+        /// Output folder for <Map>.t3d, <Map>.map.json and the glTF scene
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Showcase render of an asset to PNG: pose, camera shot, background,
+    /// lighting, effects and text (see docs/viewer/photo-mode.md)
+    Render(commands::render::RenderArgs),
+    /// Show how the weapon mixer splits a weapon into parts, and its fire modes
+    WeaponInfo {
+        /// Package with the weapon mesh or class
+        package: PathBuf,
+        /// Mesh export name
+        #[arg(long)]
+        asset: Option<String>,
+        /// Weapon script class (UE1/UE2: supplies the mesh)
+        #[arg(long)]
+        class: Option<String>,
+        /// Which mesh of the class: first-person, third-person, pickup
+        #[arg(long, default_value = "first-person")]
+        view: String,
+    },
     /// 3D print any character (posed), weapon, mesh, map or mixed character: STL / 3MF / OBJ
     Print(commands::print::PrintArgs),
     /// Check shareable recipe files, or build a gallery page from a folder of them
@@ -197,6 +229,29 @@ enum Command {
         /// Extra install or UE5 project folders to check
         paths: Vec<PathBuf>,
     },
+    /// UnrealScript: extract source from .u packages, outline classes, explain errors
+    #[command(subcommand)]
+    Script(ScriptCommand),
+}
+
+#[derive(Subcommand)]
+enum ScriptCommand {
+    /// Write each class's source to <out>/<Package>/Classes/<Class>.uc
+    Extract {
+        package: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// List a class's variables, functions and states with line numbers
+    Outline {
+        /// A .uc file or a .u package
+        path: PathBuf,
+        /// Only this class (for packages)
+        #[arg(long)]
+        class: Option<String>,
+    },
+    /// Explain a compiler error message in plain language
+    Explain { message: String },
 }
 
 #[derive(Subcommand)]
@@ -330,8 +385,45 @@ fn main() -> anyhow::Result<()> {
             RecipeAction::Check { files } => commands::recipe::check(&files, cli.json),
             RecipeAction::Gallery { dir, output } => commands::recipe::gallery(&dir, &output),
         },
+        Command::WeaponInfo {
+            package,
+            asset,
+            class,
+            view,
+        } => {
+            let view = match view.as_str() {
+                "first-person" => unrealizer_core::mixer::weapon::WeaponView::FirstPerson,
+                "third-person" => unrealizer_core::mixer::weapon::WeaponView::ThirdPerson,
+                "pickup" => unrealizer_core::mixer::weapon::WeaponView::Pickup,
+                other => {
+                    eprintln!("unknown --view {other} (first-person, third-person, pickup)");
+                    std::process::exit(2);
+                }
+            };
+            commands::mix_weapon::info(&package, asset.as_deref(), class.as_deref(), view, cli.json)
+        }
         Command::Print(args) => commands::print::run(&args, cli.json),
         Command::Games { paths } => commands::games::run(&paths, cli.json),
+        Command::BuildMap {
+            project,
+            starter,
+            game,
+            output,
+        } => commands::build_map::run(
+            project.as_deref(),
+            starter.as_deref(),
+            game.as_deref(),
+            &output,
+            cli.json,
+        ),
+        Command::Render(args) => commands::render::run(&args),
+        Command::Script(ScriptCommand::Extract { package, output }) => {
+            commands::script::extract(&package, &output)
+        }
+        Command::Script(ScriptCommand::Outline { path, class }) => {
+            commands::script::outline_cmd(&path, class.as_deref())
+        }
+        Command::Script(ScriptCommand::Explain { message }) => commands::script::explain(&message),
         Command::ExportTexture {
             package,
             object,

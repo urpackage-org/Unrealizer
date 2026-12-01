@@ -302,7 +302,7 @@ spec's UE 5.8 Interchange import.
 ## Stage 08 — Integration: ✅ CLI v1 complete (Tauri GUI / Nanite post-v1)
 
 - CLI: info, list, browse, export, export-mesh, export-mesh3d, export-texture,
-  export-sound, pack-sound, convert, batch, mix, games
+  export-sound, pack-sound, convert, batch, mix, games, weapon-info
 - Character part mixer (prototype, 2026-12-01): `mixer::{summarize, mix}` +
   `games::{detect_installs, plan_character_install, apply_install}`, CLI `mix`
   and `games`. Proven by `tests/mixer_real.rs` (UT2004 head/arm swaps; a UT2004
@@ -313,6 +313,14 @@ spec's UE 5.8 Interchange import.
   (ActorX, read back exactly in `tests/psk_real.rs`); UT2004 installs write
   PSK + `#exec` import script + skins + `.upl`, built by the game's
   `ucc make` (not yet run in UT2004).
+- Weapon part mixer (prototype, 2026-12-01): `mixer::weapon::{load_weapon,
+  load_projectile, mix_weapon, write_weapon_folder}`, CLI `mix` (weapon
+  recipes) and `weapon-info`, viewer Weapon Builder tab. Splits weapons into
+  body/barrel/stock/scope/grip/magazine/hands, places parts by anchors, follows
+  skinned and UE1 vertex animation, pairs fire modes with any projectile class
+  or mesh. Proven by `tests/weapon_mixer_real.rs` (UPak.u UE1 weapons, UT2004
+  Cannons.ukx, cross-engine mixes). UE4/5 sources and UE3 class defaults
+  pending. See [docs/weapon-mixer.md](docs/weapon-mixer.md).
 - Fidelity notes on `ConvertedPackage`; convert `--report`
 - CI: `cargo test --workspace`
 - GUI: `unrealizer-viewer` (2026-12-01), an egui + wgpu 3D asset viewer with
@@ -320,7 +328,8 @@ spec's UE 5.8 Interchange import.
   and converted glTF; content browser tree (folders, detected game installs,
   packages, meshes), details, output log, view modes,
   skeleton overlay, animation playback, UT99 maps, RMB+WASD fly camera, and
-  a Character Builder panel over the part mixer (build, export, install).
+  a Character Builder panel over the part mixer (build, export, install),
+  and a Weapon Builder panel over the weapon mixer (build, export).
   Limits: no UE4/5 meshes or UE2/UE3 maps yet. See
   [docs/viewer/README.md](docs/viewer/README.md).
 - Nanite, plugin system: post-v1

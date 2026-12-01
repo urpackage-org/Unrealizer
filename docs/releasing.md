@@ -5,7 +5,7 @@ Two GitHub Actions workflows live in `.github/workflows/`:
 | Workflow | Runs on | Does |
 |---|---|---|
 | `ci.yml` | push to `main`, every PR, by hand | `cargo fmt --check`; build, test and clippy on Ubuntu and Windows |
-| `release.yml` | tags `v*`, by hand | release builds for Linux and Windows, packaged and attached to a draft release |
+| `release.yml` | tags `v*`, PRs touching `packaging/` or the workflow, by hand | release builds for Linux and Windows, packaged and attached to a draft release |
 
 Clippy is report-only in CI for now because `main` still has lint warnings. Once they are
 cleared, change the step to `cargo clippy --workspace --all-targets --locked -- -D warnings`.
@@ -21,8 +21,9 @@ cleared, change the step to `cargo clippy --workspace --all-targets --locked -- 
    - `SHA256SUMS.txt`
 4. Check the draft on the Releases page, edit the notes, and publish.
 
-Running `release.yml` by hand (Actions tab, "Run workflow") builds the same files as
-workflow artifacts without making a release, useful for testing the installer.
+Running `release.yml` by hand (Actions tab, "Run workflow"), or opening a PR that changes
+`packaging/`, builds the same files as workflow artifacts without making a release. Download
+them from the run's summary page to test the installer.
 
 ## Packaging notes
 

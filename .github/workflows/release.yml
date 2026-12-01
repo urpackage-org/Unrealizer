@@ -1,11 +1,15 @@
 name: Release
 
 # Push a tag like v0.2.0 to build Windows and Linux downloads and attach them
-# to a draft GitHub release. Run it by hand (workflow_dispatch) to build the
-# same files as workflow artifacts without making a release.
+# to a draft GitHub release. Running it by hand (workflow_dispatch), or a PR that
+# touches packaging, builds the same files as workflow artifacts without a release.
 on:
   push:
     tags: ["v*"]
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "packaging/**"
   workflow_dispatch:
 
 permissions:

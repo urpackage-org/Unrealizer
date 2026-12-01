@@ -112,6 +112,15 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
 - Known gap: UT2004 `WarfareFonts.utx` fails on an FString property holding a
   lone-surrogate UTF-16 code unit.
 
+- **UE1-3 IR bone rotations are Unreal's legacy quaternions**, inverted for
+  every non-root bone; `IrSkeleton::global_bind_matrices` on a UE2 skeleton
+  puts MercFemaleB's head bone at x=62 while its head vertices are at z=200.
+  Conjugate non-root rotations first (`mixer::retarget::bind_positions` with
+  `BindConvention::LegacyUnreal`). The UE5 reader stores standard rotations,
+  so the glTF exporter (which assumes legacy) gives wrong joints for a UE5
+  skeleton: checked 2026-12-01, `nf_b_foot_R` lands at glTF y=2.8 m instead
+  of 0.18 m.
+
 ## glTF hand-off
 
 - Blender 5.2 merges split glTF vertices on import (MercFemaleA 2490 -> 2421)

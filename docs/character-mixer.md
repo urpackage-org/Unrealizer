@@ -1,0 +1,130 @@
+# Character part mixer
+
+Build a new character from body regions of other characters (a head from
+one, arms from another) across the Unreal games Unrealizer reads, and install
+it into a game or UE5 project.
+
+Status: **prototype** (2026-12-01). The library core works on real UT2004
+characters and rebinds UT2004 geometry onto a UE5 skeleton. Installing into
+UT99 / UT2004 / UT3 / UT4 is planned but blocked on package writers that do
+not exist yet; see [Limits](#limits).
+
+## Quick start
+
+`recipe.json` (package paths are relative to the recipe file):
+
+```json
+{
+  "name": "NightMerc",
+  "base": "merc",
+  "parts": [
+    { "source": "egypt", "regions": ["head"] },
+    { "source": "night", "regions": ["left_arm", "right_arm", "left_hand", "right_hand"] }
+  ],
+  "sources": {
+    "merc":  { "package": "HumanFemaleA.ukx", "asset": "MercFemaleB", "skins": ["PlayerSkins.utx"] },
+    "egypt": { "package": "HumanFemaleA.ukx", "asset": "EgyptFemaleA", "skins": ["PlayerSkins.utx"] },
+    "night": { "package": "HumanFemaleA.ukx", "asset": "NightFemaleA", "skins": ["PlayerSkins.utx"] }
+  }
+}
+```
+
+```
+unrealizer mix recipe.json -o out/                      # glTF + textures + mix-report.json
+unrealizer mix recipe.json -o out/ --install ~/MyProject # also drop it into a UE5 project
+unrealizer games                                         # list detected installs and what each needs
+```
+
+Regions: `head`, `torso`, `hips`, `left_arm`, `right_arm`, `left_hand`,
+`right_hand`, `left_leg`, `right_leg`, `left_foot`, `right_foot`. The `base`
+source supplies the skeleton, the animations and every region no pick
+claims. A later pick of the same region wins.
+
+## How it works
+
+Code: `crates/unrealizer-core/src/mixer/` (library) and `games/` (installs).
+
+1. **Rig map** (`mixer/rig.rs`). Every bone name is tokenized
+   (`b_LeftForeArm` -> `left fore arm`) and matched against a synonym table
+   to one of 21 canonical landmarks (pelvis, spine, chest, neck, head,
+   clavicle/upper arm/forearm/hand, thigh/calf/foot/toe per side). Rig
+   prefixes (`Bip01`, `b_`, `nf_b_`, `mixamorig:`) fall away. Spine chains of
+   any length collapse to Spine (first) and Chest (the one under the neck).
+   Unmatched bones (twists, ponytails, weapon sockets, fingers) inherit their
+   nearest matched ancestor. A recipe can add `bone_overrides`
+   (`{"MyOddBone": "left_hand"}`) for rigs the rules miss.
+2. **Parts** (`mixer/part.rs`). Each triangle belongs to the region holding
+   most of its three vertices' skin weight.
+3. **Bind convention.** The UE1-3 readers keep Unreal's legacy bone
+   quaternions (inverted for non-root bones); the UE5 reader stores standard
+   ones. `BindConvention::detect` picks whichever convention puts skinned
+   vertices next to their bones, so bone positions are right for both.
+4. **Retarget** (`mixer/retarget.rs`). Uses landmark positions only, never
+   bone axes (they differ per rig):
+   - a body frame (pelvis origin, pelvis->head up, right->left side) aligns
+     the source's mesh space to the target's and scales by pelvis->head
+     height (absorbs Unreal-unit and orientation differences between games);
+   - per landmark, a swing rotation turns the source segment
+     (upper arm -> forearm, ...) onto the target's and stretches it to the
+     target segment length, so an A-pose arm lands on a T-pose arm;
+   - each vertex blends its influences' landmark transforms and its weights
+     move to the target bone of the same name, else the same landmark.
+5. **Assemble** (`mixer::mix`). Base skeleton and animations, parts appended
+   with their own material slots and textures. The result is an ordinary
+   `CharacterClosure`, so `export::gltf::export_closure` writes it and its
+   `report` lists what came from where.
+
+## Viewer / GUI API
+
+Everything the CLI does is a library call, so the 3D viewer can drive it:
+
+| Call | Use |
+|---|---|
+| `mixer::load_source(id, &SourceRef)` | Load a character from a package (UE1, UE2 with skins, UE3). |
+| `mixer::summarize(&closure, &overrides)` | Regions with triangle counts, recognized landmarks, `missing_core`. Drives a part picker. |
+| `mixer::extract_part(&mesh, &rig, &regions)` | One part as a standalone mesh, for previewing a pick. |
+| `mixer::mix(&recipe, &sources)` | The mixed `CharacterClosure`. `MixRecipe` is serde JSON, so the viewer can save/load mixes. |
+| `games::detect_installs(&steam_roots, &extra)` | Steam (including secondary libraries) + given folders. |
+| `games::plan_character_install(&install, name)` | Files a character install needs, each `Ready` or `Blocked(reason)`. |
+| `games::apply_install(&plan, &payloads, overwrite)` | Writes a ready plan; refuses blocked plans, paths outside the character folder, and existing files unless `overwrite`. |
+
+## Proof (2026-12-01)
+
+`tests/mixer_real.rs`, against `test-assets/`:
+
+- All four UT2004 female meshes tested (`MercFemaleA/B`, `NightFemaleA`,
+  `EgyptFemaleA`) are mixable (pelvis + head + all limbs recognized).
+- Egypt head on MercFemaleB: triangle count is exactly Merc minus its head
+  plus Egypt's head; the head sits on Merc's head bone; skeleton and all 89
+  animations are Merc's.
+- MercFemaleB (UT2004, 31-bone Biped, T-pose, ~62 units pelvis->head) rebound
+  onto the UE 5.7 `female_common_Skeleton` (54 bones, A-pose, ~134 units):
+  every limb's geometry lands on the matching UE5 segment (within 0.05 x
+  height for arms and legs).
+
+A render of the three-way mix and the UE5 rebind was checked by eye: parts
+sit on the right bones, the UE5 rebind takes the A-pose, nothing is mirrored.
+
+## Limits
+
+- **Installing for instant play is blocked for the classic games.** Each
+  needs a package writer Unrealizer does not have: UT99 `.u` + `.int`,
+  UT2004 `.ukx` + `.utx` + `.upl`, UT3 cooked `.upk` (+ `UTCustomChar.ini`),
+  UT4 cooked `.pak`. `games` reports exactly which file blocks each game.
+  UC2 is Xbox-only, so there is no install to write into.
+- **UE5 projects** get the glTF folder under
+  `Content/Unrealizer/Characters/<Name>/`; the editor imports it
+  (Interchange). That is not a cooked `.uasset` and not instant play.
+- **Seams are not welded.** Where parts from different characters meet
+  (neck, shoulders, wrists) there can be gaps or overlaps; the report warns.
+- **Only skinned humanoids.** Vertex-animated UE1 meshes (`.3d`) and
+  morph targets are not mixed (morph loss is reported). Non-humanoid rigs
+  (Krall, Skaarj tails) need `bone_overrides` and may still not fit.
+- **Loaders:** UE2 packages load with skins; UE1/UE3 load geometry and
+  skeleton only (no textures); UE4/UE5 skeletal meshes cannot be loaded yet
+  (only UE5 skeletons, which can serve as a base via the library).
+- **Swapped regions keep their own textures** (each part adds its source's
+  material slots), so a mixed character has more slots than either source.
+- The glTF exporter assumes the legacy bone-quaternion convention, so
+  exporting a mix whose *base* is a UE5 skeleton gives wrong joint
+  rotations in glTF (the geometry is right). UE2 bases export correctly.

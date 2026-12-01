@@ -237,7 +237,13 @@ spec's UE 5.8 Interchange import.
 ## Stage 08 — Integration: ✅ CLI v1 complete (Tauri GUI / Nanite post-v1)
 
 - CLI: info, list, browse, export, export-mesh, export-mesh3d, export-texture,
-  export-sound, convert, batch
+  export-sound, convert, batch, mix, games
+- Character part mixer (prototype, 2026-12-01): `mixer::{summarize, mix}` +
+  `games::{detect_installs, plan_character_install, apply_install}`, CLI `mix`
+  and `games`. Proven by `tests/mixer_real.rs` (UT2004 head/arm swaps; a UT2004
+  body rebound onto the UE 5.7 skeleton). Installs into UE5 projects as glTF;
+  UT99/UT2004/UT3/UT4 installs are planned but blocked on package writers.
+  See [docs/character-mixer.md](docs/character-mixer.md).
 - Fidelity notes on `ConvertedPackage`; convert `--report`
 - CI: `cargo test --workspace`
 - GUI, Nanite, plugin system: post-v1

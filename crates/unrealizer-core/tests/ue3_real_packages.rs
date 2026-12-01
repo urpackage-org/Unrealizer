@@ -27,3 +27,53 @@ fn parses_real_ut3_package_tables() {
         .any(|e| e.object_name == "SK_CH_Krall_Cine_Male01"));
     assert!(pkg.imports.iter().any(|i| i.class_name == "Texture2D"));
 }
+
+#[test]
+fn reads_real_ut3_skeletal_mesh() {
+    let bytes = krall_cine();
+    let pkg = Package::parse(&bytes).unwrap();
+    let export = pkg
+        .exports
+        .iter()
+        .find(|e| e.object_name == "SK_CH_Krall_Cine_Male01")
+        .unwrap();
+    let mesh = unrealizer_core::assets::ue3::read_skeletal_mesh_export(&pkg, export, &bytes)
+        .expect("read SK_CH_Krall_Cine_Male01");
+    assert_eq!(mesh.vertices.len(), 7084);
+    assert_eq!(mesh.skeleton.bones.len(), 83);
+    assert_eq!(mesh.materials.len(), 2);
+    // Two SkeletalMeshSocket exports, each on a bone of this skeleton.
+    assert_eq!(mesh.sockets.len(), 2);
+    assert!(mesh
+        .sockets
+        .iter()
+        .all(|s| (s.bone as usize) < 83 && !s.name.is_empty()));
+    assert!(!mesh.indices.is_empty() && mesh.indices.len() % 3 == 0);
+    let n = mesh.vertices.len() as u32;
+    assert!(mesh.indices.iter().all(|&i| i < n));
+    // Every vertex is skinned to a real bone with weights summing to ~1.
+    for v in &mesh.vertices {
+        let total: f32 = v.influences.iter().map(|i| i.weight).sum();
+        assert!((total - 1.0).abs() < 0.02, "weights sum {total}");
+        assert!(v.influences.iter().all(|i| (i.bone as usize) < 83));
+    }
+}
+
+#[test]
+fn reads_real_ut3_compressed_animations() {
+    let bytes = krall_cine();
+    let pkg = Package::parse(&bytes).unwrap();
+    let character = unrealizer_core::assets::ue3::read_character(&pkg, &bytes).unwrap();
+    // Cine_runs: two Float96NoW-rotation sequences over 89 tracked bones.
+    assert_eq!(character.animations.len(), 2);
+    for seq in &character.animations {
+        assert!(seq.num_frames > 1);
+        assert!(seq.tracks.len() > 80, "{} tracks", seq.tracks.len());
+        for track in &seq.tracks {
+            for q in &track.rotations {
+                let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+                assert!((n - 1.0).abs() < 1e-3);
+            }
+        }
+    }
+}

@@ -203,7 +203,11 @@ fn build_sequence(
         let mut translations = Vec::with_capacity(count);
 
         for k in 0..count {
-            let frame = if key_count == 0 { 0.0 } else { track.key_time[k] };
+            let frame = if key_count == 0 {
+                0.0
+            } else {
+                track.key_time[k]
+            };
             times.push(frame * time_scale / seq.rate.max(0.001));
             if !track.key_quat.is_empty() {
                 rotations.push(track.key_quat[k.min(track.key_quat.len() - 1)].into());

@@ -25,8 +25,11 @@ cargo run -p unrealizer-cli -- export-mesh <pkg> -o out.fbx   # UE2 StaticMesh -
 cargo run -p unrealizer-cli -- export-mesh <pkg> -o out.gltf  # UE2 StaticMesh -> glTF
 cargo run -p unrealizer-cli -- export-texture <pkg> [obj] -o out.png  # Texture -> PNG/TGA/EXR
 cargo run -p unrealizer-cli -- convert <src> --to ue45 -o <out>  # Convert
-cargo run -p unrealizer-cli -- convert <src> --asset <Name> --to gltf --skins <PlayerSkins.utx> -o <out-dir>  # UE2 character -> one glTF folder
+cargo run -p unrealizer-cli -- convert <src> --asset <Name> --to gltf --skins <PlayerSkins.utx> -o <out-dir>  # UE2 character/weapon or UE1 LodMesh -> one glTF folder
+cargo run -p unrealizer-cli -- convert <Map.unr> --to gltf [--search <dir>] -o <out-dir>  # UT99 map -> glTF scene + map.json
 cargo run -p unrealizer-cli -- export-sound <pkg> -o out.wav
+cargo run -p unrealizer-cli -- mix <recipe.json> -o <out-dir> [--install <dir>]  # Character part mixer (docs/character-mixer.md)
+cargo run -p unrealizer-cli -- games [<dir>...]                  # Detected game installs + install support
 cargo run -p unrealizer-cli -- batch <dir> -o <out-dir>          # .utx → PNG
 cargo run --release -p unrealizer-viewer -- [folder|package|.gltf]  # 3D viewer GUI (docs/viewer)
 python3 scripts/probe-package.py <package>     # Raw header/tables (does not use our parser)

@@ -75,11 +75,15 @@ pub fn run(
     _output: &Path,
     report_path: Option<&Path>,
     skins: &[std::path::PathBuf],
+    search: &[std::path::PathBuf],
     json: bool,
 ) -> anyhow::Result<()> {
     let target_desc = describe_target(target).map_err(|e| anyhow::anyhow!("{e}"))?;
 
     if target == "gltf" {
+        if super::convert_map::is_map(source)? {
+            return super::convert_map::run(source, _output, report_path, search, json);
+        }
         return run_gltf_closure(source, asset, _output, report_path, skins, json);
     }
 
@@ -301,7 +305,8 @@ pub fn run(
 }
 
 /// `--to gltf`: write one folder (`<asset>.gltf`, `<asset>.bin`,
-/// `textures/<TexName>.png`, `closure.json`) from a UE2 character closure.
+/// `textures/<TexName>.png`, `closure.json`) from a UE2 skeletal character
+/// or a UE1 vertex-animated mesh (`LodMesh` / `Mesh`).
 fn run_gltf_closure(
     source: &Path,
     asset: Option<&str>,
@@ -310,7 +315,9 @@ fn run_gltf_closure(
     skins: &[std::path::PathBuf],
     json: bool,
 ) -> anyhow::Result<()> {
-    use unrealizer_core::convert::character::load_ue2_closure;
+    use unrealizer_core::convert::character::{
+        load_ue1_vertex_closure, load_ue2_closure, load_ue3_closure,
+    };
     use unrealizer_core::export::encode_texture_png;
     use unrealizer_core::export::gltf::{closure_texture_files, export_closure};
     use unrealizer_core::ir::closure::CharacterSource;
@@ -320,11 +327,15 @@ fn run_gltf_closure(
         std::fs::read(source).with_context(|| format!("failed to read {}", source.display()))?;
     let pkg =
         Package::parse(&data).with_context(|| format!("failed to parse {}", source.display()))?;
-    if pkg.header.generation != EngineGeneration::Ue2 {
+    let generation = pkg.header.generation;
+    if !matches!(
+        generation,
+        EngineGeneration::Ue1 | EngineGeneration::Ue2 | EngineGeneration::Ue3
+    ) {
         bail!(
-            "gltf conversion is only implemented for UE2 characters; {} is {}",
+            "gltf conversion is implemented for UE1 vertex meshes and UE2/UE3 skeletal meshes; {} is {}",
             source.display(),
-            pkg.header.generation
+            generation
         );
     }
 
@@ -350,18 +361,44 @@ fn run_gltf_closure(
         .and_then(|s| s.to_str())
         .unwrap_or("Package")
         .to_string();
-    let closure = load_ue2_closure(
-        CharacterSource::Ue2Package {
-            path: source.display().to_string(),
-            package_name,
-            object_name: asset.map(String::from),
-        },
-        &pkg,
-        &data,
-        asset,
-        &skin_refs,
-    )
-    .context("failed to load character closure")?;
+    let closure = if generation == EngineGeneration::Ue1 {
+        load_ue1_vertex_closure(
+            CharacterSource::Ue1Package {
+                path: source.display().to_string(),
+                package_name,
+                object_name: asset.map(String::from),
+            },
+            &pkg,
+            &data,
+            asset,
+            &skin_refs,
+            &unrealizer_core::convert::map::default_search_dirs(source, &[]),
+        )
+    } else if generation == EngineGeneration::Ue3 {
+        load_ue3_closure(
+            CharacterSource::Ue3Package {
+                path: source.display().to_string(),
+                package_name,
+                object_name: asset.map(String::from),
+            },
+            &pkg,
+            &data,
+            asset,
+        )
+    } else {
+        load_ue2_closure(
+            CharacterSource::Ue2Package {
+                path: source.display().to_string(),
+                package_name,
+                object_name: asset.map(String::from),
+            },
+            &pkg,
+            &data,
+            asset,
+            &skin_refs,
+        )
+    }
+    .context("failed to load mesh closure")?;
 
     std::fs::create_dir_all(output_dir)
         .with_context(|| format!("failed to create {}", output_dir.display()))?;

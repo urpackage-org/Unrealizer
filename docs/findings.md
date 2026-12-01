@@ -111,8 +111,123 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
   samples are v126.
 - Known gap: UT2004 `WarfareFonts.utx` fails on an FString property holding a
   lone-surrogate UTF-16 code unit.
+- **UE1-3 IR bone rotations are Unreal's legacy quaternions**, inverted for
+  every non-root bone; `IrSkeleton::global_bind_matrices` on a UE2 skeleton
+  puts MercFemaleB's head bone at x=62 while its head vertices are at z=200.
+  Conjugate non-root rotations first (`mixer::retarget::bind_positions` with
+  `BindConvention::LegacyUnreal`). The UE5 reader stores standard rotations,
+  so the glTF exporter (which assumes legacy) gives wrong joints for a UE5
+  skeleton: checked 2026-12-01, `nf_b_foot_R` lands at glTF y=2.8 m instead
+  of 0.18 m.
+
+## UE1 (UT99 / Unreal) vertex meshes
+
+- **`LodMesh` and `Mesh` exports convert to glTF morph targets.** Every frame
+  is a full set of packed `FMeshVert` words (X:11, Y:11, Z:10 signed, raw
+  integers, no /8 scaling unlike the `.3d` files). The in-game pose is
+  `RotOrigin * ((v - MeshOrigin) * MeshScale)`. Wedge indices skip the
+  `SpecialVerts` block at the start of each frame. Verified 2026-11-30: all
+  542 `LodMesh`/`Mesh` exports in UT99 `BotPack.u` (198), `UnrealShare.u`
+  (232) and `UnrealI.u` (112) convert; all 50 in `UPak.u` parse in tests.
+- **UE1 vertex-mesh triangles must be re-wound for glTF.** With the exporter's
+  Y/Z swap, raw winding gives negative signed volume on 50 of 50 `UPak.u`
+  meshes; swapping corners 0 and 1 fixes it.
+- **UT99 player models carry no mesh textures.** The player class whose
+  `Mesh` default is the model (`TMale2` for `Soldier`) names the skin in
+  `DefaultSkinName` ("SoldierSkins.blkt"), and the game script assigns
+  `<skin><n>` per slot, with face variants like `blkt4Malcom`. The converter
+  does the same: slot texture index *i* draws `Blkt<i+k>` (k = 0 or 1,
+  whichever resolves more), loading the skin package from the `Textures`
+  folder. Soldier, Commando, FCommando, SGirl and Boss come out fully
+  textured. Classes that set `MultiSkins`/`Skin` instead are honoured too.
+
+## UE1 maps (`.unr`)
+
+- **`ULevel` (v>61) layout**: state frame if `RF_HasStack`, property list,
+  `Actors` as a TTransArray (i32 count, i32 max, compact refs), then URL
+  (4 FStrings, options array, port i32, valid i32), then the `Model` ref.
+- **`UModel` reading order** after UPrimitive props + bounds: Vectors,
+  Points, Nodes, Surfs, Verts. Node: 25 bytes of plane/zone mask/flags,
+  then iVertPool, iSurf and 7 more compacts, NumVertices u8, then 8 bytes.
+  Surf: Texture, PolyFlags u32, pBase, vNormal, vTextureU, vTextureV,
+  iLightMap, iBrushPoly, PanU i16, PanV i16, Actor.
+- **BSP UVs**: `u = (dot(p - Points[pBase], Vectors[vTexU]) + PanU) / USize`.
+- **BSP polygon winding is not reliable from the first triangle**: node
+  polygons often start with collinear corners. Orient each polygon with
+  Newell's normal against `Vectors[vNormal]` and drop zero-area fan slivers.
+  UT-Logo-Map: 37/37 triangles agree with the surface normal after that.
+- **Skip surfaces** flagged Invisible (0x1), FakeBackdrop (0x80) and Portal
+  (0x04000000).
+- **UE1 class defaults are at the end of the class export.** UE1 class
+  exports have a Null class ref. The defaults property list is found by
+  scanning back from the end for a start offset whose list parses to exactly
+  the end *and* where the UClass tail (ClassFlags, Guid, Dependencies,
+  PackageImports, ClassWithin, ClassConfigName) ends exactly there. A plain
+  back-scan gives many false hits. Finds all 166 real classes in `UPak.u`
+  (the other 112 Null-class exports are named `None`, not classes) and 358
+  of 360 in UT99 `UnrealShare.u`.
+- **Actor visuals come from the class chain.** Pickups and decorations set
+  `Mesh`/`DrawType` only in class defaults, so the converter walks
+  class -> `super_field` across packages (`Botpack` -> `Engine`), applies
+  defaults root class first, then the instance's own properties. Object refs
+  in defaults index the class's package, not the map. DM-Deck16: 69 pickup
+  and weapon actors placed this way. Instances can override to a sprite
+  (`Barrel0` in DM-Deck16 sets `DrawType=1`), which stays an empty node.
+- **Movers draw their own brush model** (`DrawType` 3, `Brush` property): the
+  brush `Model` has its own built BSP, read with the same node/surf reader,
+  in coordinates relative to `PrePivot`. CSG `Brush` actors are skipped.
+- **Procedural textures have no pixels to export.** `FireTexture`,
+  `WaveTexture` and friends (e.g. `BotPack.top3`) are generated at runtime;
+  they stay unresolved in `map.json`.
+
+## UE2 maps (`.ut2`)
+
+- **`ULevel` header is the same as UE1** up to the `Model` ref (actors
+  TTransArray, URL, port 7777, valid, model). Checked on CTF-Magma (v127).
+- **UE2 `FBspNode`**: Plane, ZoneMask, NodeFlags, then 7 compacts (iVertPool,
+  iSurf, iBack, iFront, iPlane, iCollisionBound, iRenderBound), then
+  ExclusiveSphereBound (FSphere, 16 bytes), iZone[2] (bytes), NumVertices
+  (byte), iLeaf[2] (i32), then iSection, iFirstVertex, iLightMap (i32).
+- **UE2 `FBspSurf`**: Material, PolyFlags u32, pBase, vNormal, vTextureU,
+  vTextureV, iBrushPoly, Actor (compacts), Plane (16), LightMapScale (f32).
+  No iLightMap and no PanU/PanV (panning is baked into pBase).
+- **UE2 `FVert`** is still two compacts (pVertex, iSide). CTF-Magma: 296
+  vectors, 1288 points, 979 nodes, 343 surfs, 18961 verts.
+- **Map imports carry the class name**, so an import is matched to the
+  export with the same name *and* class (BotPack has a `Palette` and a
+  `FireTexture` both named `bluestuff`).
+- **UE2 terrain** (`TerrainInfo`): `TerrainMap` is a G16 texture (format
+  10, 16-bit heights); vertex `(x, y)` is at `Location + ((x - W/2) *
+  Scale.X, (y - H/2) * Scale.Y, (h - 32768) * Scale.Z / 256)`. Checked on
+  ONS-Torlan: all PlayerStarts sit 0.3-0.5 m above the terrain under them
+  (their collision half-height). `Layers[i]` are tagged TerrainLayer structs
+  (`Texture`, `AlphaMap`, `UScale`, `VScale`); `QuadVisibilityBitmap` is a
+  DWORD array, one bit per sample, 1 = drawn. `TerrainScale.Z` can be
+  negative.
+- **UE2 class defaults** use the UE1 tail plus up to two trailing FName
+  arrays after ClassConfigName (HideCategories, ...). With that, the same
+  back-scan finds 10/10 classes in `XPickups.u` and 279/281 in `Engine.u`.
+- **UE2 `StaticMesh.Materials`** is a tagged array: compact count, then each
+  FStaticMeshMaterial element is its own tagged property list
+  (`EnableCollision` bool, `Material` object, `None`). Section *i* draws
+  material *i*.
+- **Negative `DrawScale3D`** is used to mirror static meshes (CTF-Magma);
+  it goes to the glTF node scale as is, and glTF flips winding for a
+  negative-determinant transform just as the engine does.
 
 ## glTF hand-off
+
+- **The Khronos glTF validator must report 0 errors** before calling an
+  export UE-ready. Fixed 2026-11-30: morph-target POSITION accessors need
+  exact min/max, animation sampler inputs need min/max, animation outputs
+  must not use an ARRAY_BUFFER buffer view, and UE2 skin influences must be
+  merged per bone, cut to the 4 heaviest and renormalized (MercFemaleA had
+  282 errors from that).
+- **Shipped UT2004 static meshes carry zero normals and NaN UVs** (e.g.
+  `vegemitekid` in AS-BP2-Outback). glTF forbids both, so the exporter
+  normalizes normals (zero -> +Y) and writes non-finite UVs as 0. After that
+  fix, 213 of the 214 converted UT99 + UT2004 stock maps were validated and
+  all report 0 errors (2026-12-01).
 
 - Blender 5.2 merges split glTF vertices on import (MercFemaleA 2490 -> 2421)
   but keeps all 39 bones and 89 actions; `Idle_Rest` deforms the mesh. That is

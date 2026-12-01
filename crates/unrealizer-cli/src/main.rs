@@ -52,6 +52,9 @@ enum Command {
         /// Extra package(s) to resolve slot textures from (e.g. PlayerSkins.utx); `--to gltf` only
         #[arg(long)]
         skins: Vec<PathBuf>,
+        /// Directory to search for packages a map imports (Textures/, System/, StaticMeshes/...); repeatable. `--to gltf` maps only
+        #[arg(long)]
+        search: Vec<PathBuf>,
     },
     /// Export a character (skeletal mesh + skeleton + animation) to glTF 2.0
     Export {
@@ -94,6 +97,25 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         mip: usize,
     },
+    /// Build a character from parts of others (see docs/character-mixer.md)
+    Mix {
+        /// Mix recipe JSON: name, base source, region picks, source packages
+        recipe: PathBuf,
+        /// Output folder for the glTF, textures and mix-report.json
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Also install into this game folder or UE5 project
+        #[arg(long)]
+        install: Option<PathBuf>,
+        /// Replace files that already exist in the install
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// List detected game installs (Steam + given folders) and character install support
+    Games {
+        /// Extra install or UE5 project folders to check
+        paths: Vec<PathBuf>,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -113,6 +135,7 @@ fn main() -> anyhow::Result<()> {
             output,
             report,
             skins,
+            search,
         } => commands::convert::run(
             &source,
             asset.as_deref(),
@@ -120,6 +143,7 @@ fn main() -> anyhow::Result<()> {
             &output,
             report.as_deref(),
             &skins,
+            &search,
             cli.json,
         ),
         Command::Export { package, output } => commands::export::run(&package, &output),
@@ -127,6 +151,13 @@ fn main() -> anyhow::Result<()> {
         Command::ExportMesh3d { data, output } => commands::export_mesh3d::run(&data, &output),
         Command::ExportSound { package, output } => commands::export_sound::run(&package, &output),
         Command::Batch { dir, output } => commands::batch::run(&dir, &output),
+        Command::Mix {
+            recipe,
+            output,
+            install,
+            overwrite,
+        } => commands::mix::run(&recipe, &output, install.as_deref(), overwrite, cli.json),
+        Command::Games { paths } => commands::games::run(&paths, cli.json),
         Command::ExportTexture {
             package,
             object,

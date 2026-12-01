@@ -10,12 +10,14 @@ pub mod codecs;
 pub mod compression;
 pub mod convert;
 pub use convert::provenance::Provenance;
-pub use convert::write::ConvertedPackage;
 pub use convert::write::ue45::{write_material, write_texture};
+pub use convert::write::ConvertedPackage;
 pub use convert::{convert_material, convert_texture};
 pub mod error;
 pub mod export;
+pub mod games;
 pub mod ir;
+pub mod mixer;
 pub mod package;
 
 pub use error::{ParseError, Result};

@@ -157,18 +157,14 @@ fn decode_uncompressed(
 
 /// Expand tightly-packed 24-bit RGB to RGBA8.
 fn decode_rgb8(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
-    let pixel_count = width
-        .checked_mul(height)
-        .ok_or(ParseError::InvalidData {
-            offset: 0,
-            message: "texture dimensions overflow".into(),
-        })?;
-    let needed = pixel_count
-        .checked_mul(3)
-        .ok_or(ParseError::InvalidData {
-            offset: 0,
-            message: "texture dimensions overflow".into(),
-        })?;
+    let pixel_count = width.checked_mul(height).ok_or(ParseError::InvalidData {
+        offset: 0,
+        message: "texture dimensions overflow".into(),
+    })?;
+    let needed = pixel_count.checked_mul(3).ok_or(ParseError::InvalidData {
+        offset: 0,
+        message: "texture dimensions overflow".into(),
+    })?;
     if data.len() < needed {
         return Err(ParseError::InvalidData {
             offset: 0,
@@ -208,12 +204,10 @@ fn decode_rgba8(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
 
 /// Expand 8-bit grayscale to RGBA8 (each byte becomes a gray RGB with alpha).
 fn decode_l8(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
-    let pixel_count = width
-        .checked_mul(height)
-        .ok_or(ParseError::InvalidData {
-            offset: 0,
-            message: "texture dimensions overflow".into(),
-        })?;
+    let pixel_count = width.checked_mul(height).ok_or(ParseError::InvalidData {
+        offset: 0,
+        message: "texture dimensions overflow".into(),
+    })?;
     if data.len() < pixel_count {
         return Err(ParseError::InvalidData {
             offset: 0,
@@ -239,7 +233,10 @@ mod tests {
         assert_eq!(resolve_format(EngineGeneration::Ue1, 0).unwrap(), TEXF_P8);
         assert_eq!(resolve_format(EngineGeneration::Ue1, 3).unwrap(), TEXF_DXT1);
         assert_eq!(resolve_format(EngineGeneration::Ue1, 4).unwrap(), TEXF_RGB8);
-        assert_eq!(resolve_format(EngineGeneration::Ue1, 5).unwrap(), TEXF_RGBA8);
+        assert_eq!(
+            resolve_format(EngineGeneration::Ue1, 5).unwrap(),
+            TEXF_RGBA8
+        );
         // UE1 diverges from UE2 here: 6=DXT3, 7=DXT5.
         assert_eq!(resolve_format(EngineGeneration::Ue1, 6).unwrap(), TEXF_DXT3);
         assert_eq!(resolve_format(EngineGeneration::Ue1, 7).unwrap(), TEXF_DXT5);
@@ -250,7 +247,10 @@ mod tests {
         assert_eq!(resolve_format(EngineGeneration::Ue2, 0).unwrap(), TEXF_P8);
         assert_eq!(resolve_format(EngineGeneration::Ue2, 3).unwrap(), TEXF_DXT1);
         assert_eq!(resolve_format(EngineGeneration::Ue2, 4).unwrap(), TEXF_RGB8);
-        assert_eq!(resolve_format(EngineGeneration::Ue2, 5).unwrap(), TEXF_RGBA8);
+        assert_eq!(
+            resolve_format(EngineGeneration::Ue2, 5).unwrap(),
+            TEXF_RGBA8
+        );
         assert_eq!(resolve_format(EngineGeneration::Ue2, 7).unwrap(), TEXF_DXT3);
         assert_eq!(resolve_format(EngineGeneration::Ue2, 8).unwrap(), TEXF_DXT5);
         assert_eq!(resolve_format(EngineGeneration::Ue2, 9).unwrap(), TEXF_L8);

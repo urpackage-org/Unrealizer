@@ -7,18 +7,18 @@
 //! tag list; the native tail is `Bounds`, `Materials`, `MeshOrigin`,
 //! `RotOrigin`, `RefSkeleton`, `SkeletalDepth`, then `LODModels`.
 //!
-//! Geometry is materialized from `FStaticLODModel3`'s GPU skin vertex buffer
-//! (`FGPUVert3Float`, the PC/UDK full-precision path) plus the 16-bit index
-//! buffer and `FSkelMeshSection3` runs. This module covers the modern UE3
-//! layout (ArVer >= 686, used by UDK/UT3 and most post-2009 titles); older
-//! layouts return `Unsupported` until a game adapter needs them.
+//! Geometry is materialized from LOD 0's GPU skin vertex buffer
+//! (`FGPUVert3Half` / `FGPUVert3Float`) plus the 16-bit index buffer and
+//! `FSkelMeshSection3` runs. Covers package versions 493..806 (UT3 is 512,
+//! UDK 2009-2011 is 648..868 but index buffers switch layout at 806).
 
 use std::collections::HashMap;
 
 use crate::assets::common::{export_reader, PkgReader};
 use crate::error::{ParseError, Result};
 use crate::ir::{
-    IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrSkeleton, IrVertex,
+    IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrSkeleton, IrSocket,
+    IrVertex,
 };
 use crate::package::{ExportEntry, Package};
 
@@ -54,13 +54,13 @@ pub(super) fn parse_skeletal_mesh(
     data: &[u8],
 ) -> Result<IrSkeletalMesh> {
     let mut r = export_reader(pkg, export, data)?;
+    props::skip_net_index(&mut r)?;
 
-    // UObject::Serialize: script property list. `bHasVertexColors` gates the
-    // vertex-color stream; everything else here is read-and-dropped.
-    let mut has_vertex_colors = false;
+    // UObject::Serialize: script property list. Only `Sockets` is kept.
+    let mut socket_refs = Vec::new();
     while let Some(tag) = props::read_tag(&mut r, pkg)? {
-        if tag.name.eq_ignore_ascii_case("bHasVertexColors") {
-            has_vertex_colors = props::read_bool_value(&tag)?;
+        if tag.name.eq_ignore_ascii_case("Sockets") {
+            socket_refs = props::read_obj_array(&mut r, &tag)?;
         } else {
             props::skip_value(&mut r, &tag)?;
         }
@@ -74,9 +74,14 @@ pub(super) fn parse_skeletal_mesh(
     // Materials: TArray<UObject*> (package indices).
     let material_count = read_count(&mut r)?;
     let mut materials = Vec::with_capacity(material_count);
-    for _ in 0..material_count {
-        let _ref = r.read_i32()?;
-        materials.push(IrMeshMaterial::default());
+    for i in 0..material_count {
+        // The slot keeps the UE3 material reference; the closure resolves it
+        // to the material's diffuse texture.
+        materials.push(IrMeshMaterial {
+            texture_ref: r.read_i32()?,
+            skin_index: i as i32,
+            ..Default::default()
+        });
     }
 
     let _mesh_origin = r.read_fvector()?;
@@ -95,16 +100,72 @@ pub(super) fn parse_skeletal_mesh(
     if lod_count == 0 {
         return Ok(mesh);
     }
-    // LOD 0 is the character's render geometry; further LODs are parsed and
-    // dropped for now (IR keeps a single mesh per character in Phase B).
-    for lod in 0..lod_count {
-        let parsed = read_lod_model(&mut r, has_vertex_colors)?;
-        if lod == 0 {
-            build_geometry(&mut mesh, &parsed)?;
-        }
-    }
+    // LOD 0 is the render geometry; later LODs are not read.
+    let lod0 = read_lod_model(&mut r)?;
+    build_geometry(&mut mesh, &lod0)?;
+    mesh.sockets = socket_refs
+        .iter()
+        .filter_map(|&s| read_socket(pkg, data, s, &mesh.skeleton))
+        .collect();
 
     Ok(mesh)
+}
+
+/// A `SkeletalMeshSocket` export: `SocketName`, `BoneName`,
+/// `RelativeLocation` (FVector) and `RelativeRotation` (FRotator, 65536 units
+/// per turn). Sockets on bones the skeleton lacks are dropped.
+fn read_socket(
+    pkg: &Package,
+    data: &[u8],
+    reference: i32,
+    skeleton: &IrSkeleton,
+) -> Option<IrSocket> {
+    let export = pkg.exports.get(usize::try_from(reference - 1).ok()?)?;
+    let mut r = export_reader(pkg, export, data).ok()?;
+    props::skip_net_index(&mut r).ok()?;
+    let (mut name, mut bone) = (export.object_name.clone(), None);
+    let mut translation = [0.0; 3];
+    let mut rotator = [0i32; 3];
+    while let Some(tag) = props::read_tag(&mut r, pkg).ok()? {
+        let start = r.pos();
+        match tag.name.as_str() {
+            "SocketName" => name = props::read_fname_value(&mut r, pkg, &tag).ok()?,
+            "BoneName" => bone = Some(props::read_fname_value(&mut r, pkg, &tag).ok()?),
+            "RelativeLocation" => {
+                let v = r.read_fvector().ok()?;
+                translation = [v.x, v.y, v.z];
+            }
+            "RelativeRotation" => {
+                for c in &mut rotator {
+                    *c = r.read_i32().ok()?;
+                }
+            }
+            _ => {}
+        }
+        r.seek(start).ok()?;
+        props::skip_value(&mut r, &tag).ok()?;
+    }
+    let bone = skeleton.bone_index(&bone?)?;
+    Some(IrSocket {
+        name,
+        bone: bone as u32,
+        translation,
+        rotation: rotator_to_quat(rotator),
+    })
+}
+
+/// `FRotator` (Pitch, Yaw, Roll) to a quaternion, as UE's `FRotator::Quaternion`.
+fn rotator_to_quat([pitch, yaw, roll]: [i32; 3]) -> [f32; 4] {
+    let half = |v: i32| v as f32 * std::f32::consts::PI / 65536.0;
+    let (sp, cp) = half(pitch).sin_cos();
+    let (sy, cy) = half(yaw).sin_cos();
+    let (sr, cr) = half(roll).sin_cos();
+    [
+        cr * sp * sy - sr * cp * cy,
+        -cr * sp * cy - sr * cp * sy,
+        cr * cp * sy - sr * sp * cy,
+        cr * cp * cy + sr * sp * sy,
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -121,8 +182,10 @@ fn read_ref_skeleton(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<RawBone
         let _flags = r.read_u32()?;
         let orientation = r.read_fquat()?;
         let position = r.read_fvector()?;
-        let _length = r.read_f32()?;
-        let _size = r.read_fvector()?;
+        // VJointPos drops Length/Size from ArVer 224.
+        if r.version < 224 {
+            r.skip(16)?;
+        }
         let _num_children = r.read_i32()?;
         let parent_index = r.read_i32()?;
 
@@ -132,11 +195,19 @@ fn read_ref_skeleton(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<RawBone
         } else {
             parent_index
         };
+        // UE3 stores non-root bind rotations inverted relative to the UE1/2
+        // convention the IR (and UE3 animation keys) use; UEViewer flips W
+        // for every bone but the root (USkeletalMesh3::ConvertMesh).
+        let w = if i == 0 {
+            orientation.w
+        } else {
+            -orientation.w
+        };
         bones.push(RawBone {
             name,
             parent,
             position: [position.x, position.y, position.z],
-            orientation: [orientation.x, orientation.y, orientation.z, orientation.w],
+            orientation: [orientation.x, orientation.y, orientation.z, w],
         });
     }
     Ok(bones)
@@ -175,33 +246,48 @@ struct LodVertex {
     influences: Vec<(u8, u8)>,
 }
 
-fn read_lod_model(r: &mut PkgReader<'_>, has_vertex_colors: bool) -> Result<LodModel> {
+/// `FStaticLODModel3::Serialize`. Only LOD 0 is read, so everything after the
+/// GPU skin buffer (vertex colors, extra influences) is left unread.
+fn read_lod_model(r: &mut PkgReader<'_>) -> Result<LodModel> {
     let version = r.version;
-    if version < 686 {
+    if version < 333 {
         return Err(ParseError::Unsupported(format!(
-            "UE3 skeletal mesh LOD model for package version {version} (< 686) is not implemented yet"
+            "UE3 skeletal mesh without a GPU skin buffer (package version {version} < 333)"
         )));
     }
 
-    // Sections.
     let section_count = read_count(r)?;
     let mut sections = Vec::with_capacity(section_count);
     for _ in 0..section_count {
         sections.push(read_section(r)?);
     }
 
-    // Index buffer (FSkelIndexBuffer3): 16-bit indices below version 806.
-    let index_count = read_count(r)?;
+    // FSkelIndexBuffer3: 16-bit indices, bulk-serialized below version 806.
+    if version >= 806 {
+        return Err(ParseError::Unsupported(format!(
+            "UE3 multi-size skeletal index buffer (package version {version} >= 806)"
+        )));
+    }
+    let index_count = read_bulk_count(r, 2)?;
     let mut indices = Vec::with_capacity(index_count);
     for _ in 0..index_count {
         indices.push(r.read_u16()? as u32);
     }
+    if version < 297 {
+        r.read_i32()?;
+    }
 
-    // UsedBones (active bone indices): TArray<int16>.
-    let used_count = read_count(r)?;
-    r.skip((used_count * 2) as u64)?;
+    if version < 686 {
+        let f68 = read_count(r)?; // TArray<uint16>
+        r.skip(f68 as u64 * 2)?;
+    }
+    let used_bones = read_count(r)?; // TArray<int16>
+    r.skip(used_bones as u64 * 2)?;
+    if version < 686 {
+        let f74 = read_count(r)?; // TArray<byte>
+        r.skip(f74 as u64)?;
+    }
 
-    // Chunks + Size (f80) + NumVertices.
     let chunk_count = read_count(r)?;
     let mut chunks = Vec::with_capacity(chunk_count);
     for _ in 0..chunk_count {
@@ -210,33 +296,27 @@ fn read_lod_model(r: &mut PkgReader<'_>, has_vertex_colors: bool) -> Result<LodM
     let _f80 = r.read_i32()?;
     let _num_vertices = r.read_i32()?;
 
-    // f24 (required bones): TArray<byte>.
-    let f24 = read_count(r)?;
+    if version < 686 {
+        let edges = read_count(r)?; // TArray<FEdge3>, 16 bytes each
+        r.skip(edges as u64 * 16)?;
+    }
+    let f24 = read_count(r)?; // RequiredBones: TArray<byte>
     r.skip(f24 as u64)?;
 
-    // BulkData: FWordBulkData (TArray<uint16>) for version < 806.
-    let bulk_count = read_count(r)?;
-    r.skip((bulk_count * 2) as u64)?;
+    // FWordBulkData (uint16 per vertex): header + inline payload.
+    let flags = r.read_u32()?;
+    let _element_count = r.read_i32()?;
+    let size_on_disk = r.read_i32()?;
+    let _offset = r.read_i32()?;
+    if flags & (BULKDATA_STORE_IN_SEPARATE_FILE | BULKDATA_UNUSED) == 0 {
+        r.skip(size_on_disk.max(0) as u64)?;
+    }
 
-    // Lod.NumUVSets (serialized since version 709). The GPU skin buffer below
-    // serializes its own copy of the count too.
     if version >= 709 {
         let _lod_uv_sets = r.read_i32()?;
     }
 
-    // GPU skin vertex buffer.
     let vertices = read_gpu_skin(r)?;
-
-    // Vertex colors (version >= 710, only when the mesh has them).
-    if version >= 710 && has_vertex_colors {
-        let color_count = read_count(r)?;
-        r.skip((color_count * 4) as u64)?; // FColor = 4 bytes
-    }
-
-    // Extra vertex influences (version >= 534).
-    if version >= 534 {
-        skip_extra_vertex_influences(r)?;
-    }
 
     Ok(LodModel {
         sections,
@@ -244,6 +324,24 @@ fn read_lod_model(r: &mut PkgReader<'_>, has_vertex_colors: bool) -> Result<LodM
         chunks,
         vertices,
     })
+}
+
+const BULKDATA_STORE_IN_SEPARATE_FILE: u32 = 0x01;
+const BULKDATA_UNUSED: u32 = 0x20;
+
+/// `TArray::BulkSerialize` (ArVer >= 453): an `ElementSize` int32 precedes
+/// the usual count. Checks the element size matches `expected`.
+fn read_bulk_count(r: &mut PkgReader<'_>, expected: i32) -> Result<usize> {
+    if r.version >= 453 {
+        let element_size = r.read_i32()?;
+        if element_size != expected {
+            return Err(ParseError::InvalidData {
+                offset: r.pos(),
+                message: format!("UE3 bulk array element size {element_size}, expected {expected}"),
+            });
+        }
+    }
+    read_count(r)
 }
 
 fn read_section(r: &mut PkgReader<'_>) -> Result<RawSection> {
@@ -287,11 +385,7 @@ fn read_chunk(r: &mut PkgReader<'_>) -> Result<RawChunk> {
     } else {
         (rigid as i32, soft as i32)
     };
-    let _max_influences = if r.version >= 362 {
-        r.read_i32()?
-    } else {
-        4
-    };
+    let _max_influences = if r.version >= 362 { r.read_i32()? } else { 4 };
 
     Ok(RawChunk {
         first_vertex,
@@ -301,68 +395,55 @@ fn read_chunk(r: &mut PkgReader<'_>) -> Result<RawChunk> {
     })
 }
 
-/// Skip one `FRigidVertex3` (soft = false) or `FSoftVertex3` (soft = true).
+/// Skip `FRigidVertex3` (soft = false) or `FSoftVertex3` (soft = true) items:
+/// Pos, Normal[3], UV[NumUVSets] floats, Color (>= 710), then influences.
 fn skip_vertices(r: &mut PkgReader<'_>, count: usize, soft: bool) -> Result<()> {
-    let num_uv = if r.version >= 709 { 4 } else { 1 };
-    for _ in 0..count {
-        let _pos = r.read_fvector()?; // 12 bytes
-        r.skip(12)?; // Normal[3]: three FPackedNormal (uint32)
-        r.skip((num_uv * 8) as u64)?; // FMeshUVFloat per set (2 x f32)
-        if r.version >= 710 {
-            let _color = r.read_i32()?;
-        }
-        if soft {
-            r.skip(4)?; // BoneIndex[4]
-            r.skip(4)?; // BoneWeight[4]
-        } else {
-            r.skip(1)?; // single BoneIndex
-        }
-    }
-    Ok(())
+    let num_uv: u64 = if r.version >= 709 { 4 } else { 1 };
+    let color: u64 = if r.version >= 710 { 4 } else { 0 };
+    let influences: u64 = if soft { 8 } else { 1 };
+    r.skip(count as u64 * (12 + 12 + num_uv * 8 + color + influences))
 }
 
-/// Read the GPU skin vertex buffer (`FSkeletalMeshVertexBuffer3`), full
-/// precision float-UV path (`FGPUVert3Float`). Packed/half precision console
-/// layouts are not implemented yet.
+/// Read the GPU skin vertex buffer (`FSkeletalMeshVertexBuffer3`). PC builds
+/// never use packed positions (UEViewer forces `bUsePackedPosition` off), so
+/// a vertex is `FGPUVert3Half` or `FGPUVert3Float` by `bUseFullPrecisionUVs`.
 fn read_gpu_skin(r: &mut PkgReader<'_>) -> Result<Vec<LodVertex>> {
     let version = r.version;
-    // The pre-592 layout serializes the position before the influence data and
-    // stores three packed normals; the >= 592 layout (position after, two
-    // normals) is what this function implements.
-    if version < 592 {
+    if version < 493 {
         return Err(ParseError::Unsupported(format!(
-            "UE3 GPU skin vertex format for package version {version} (< 592) is not implemented yet"
+            "UE3 FSoftVertex3 GPU skin buffer (package version {version} < 493)"
         )));
     }
 
-    // The GPU skin buffer serializes its own NumUVSets (>= 709), then the
-    // precision flags and (>= 592) the packed-position origin/extent.
     let num_uv_sets = if version >= 709 { r.read_i32()? } else { 1 };
-    if num_uv_sets < 1 || num_uv_sets > 8 {
+    if !(1..=8).contains(&num_uv_sets) {
         return Err(ParseError::InvalidData {
             offset: r.pos(),
             message: format!("implausible UE3 GPU UV set count {num_uv_sets}"),
         });
     }
     let full_precision = r.read_i32()? != 0;
-    let mut packed_position = false;
     if version >= 592 {
-        packed_position = r.read_i32()? != 0;
+        let _packed_position = r.read_i32()?;
         let _mesh_extension = r.read_fvector()?;
         let _mesh_origin = r.read_fvector()?;
     }
-    if !full_precision || packed_position {
-        return Err(ParseError::Unsupported(
-            "UE3 half-precision or packed-position GPU skin vertices are not implemented yet".to_string(),
-        ));
-    }
 
-    let count = read_count(r)?;
+    let normals: i32 = if version < 494 { 12 } else { 8 };
+    let uv_size: i32 = if full_precision { 8 } else { 4 };
+    let count = read_bulk_count(r, normals + 8 + 12 + uv_size * num_uv_sets)?;
     let mut vertices = Vec::with_capacity(count);
     for _ in 0..count {
-        // FGPUVert3Common::Serialize (version >= 494 drops the binormal).
-        let tangent = r.read_u32()?; // Normal[0]
-        let normal = r.read_u32()?; // Normal[2]
+        let mut pos = None;
+        if version < 592 {
+            pos = Some(r.read_fvector()?);
+        }
+        // FGPUVert3Common: Normal[0], (Normal[1] below 494), Normal[2].
+        let _tangent = r.read_u32()?;
+        if version < 494 {
+            let _binormal = r.read_u32()?;
+        }
+        let normal = r.read_u32()?;
         let mut bone_indices = [0u8; 4];
         let mut bone_weights = [0u8; 4];
         for b in &mut bone_indices {
@@ -371,33 +452,52 @@ fn read_gpu_skin(r: &mut PkgReader<'_>) -> Result<Vec<LodVertex>> {
         for w in &mut bone_weights {
             *w = r.read_u8()?;
         }
-        // Position follows the common data at version >= 592.
-        let pos = r.read_fvector()?;
-        // UV sets (FGPUVert3Float stores float UVs).
+        let pos = match pos {
+            Some(p) => p,
+            None => r.read_fvector()?,
+        };
         let mut uv = [0.0f32; 2];
         for i in 0..num_uv_sets as usize {
-            let u = r.read_f32()?;
-            let v = r.read_f32()?;
+            let (u, v) = if full_precision {
+                (r.read_f32()?, r.read_f32()?)
+            } else {
+                (half_to_f32(r.read_u16()?), half_to_f32(r.read_u16()?))
+            };
             if i == 0 {
                 uv = [u, v];
             }
         }
 
-        let mut influences = Vec::with_capacity(4);
-        for i in 0..4 {
-            if bone_weights[i] != 0 {
-                influences.push((bone_indices[i], bone_weights[i]));
-            }
-        }
+        let influences = (0..4)
+            .filter(|&i| bone_weights[i] != 0)
+            .map(|i| (bone_indices[i], bone_weights[i]))
+            .collect();
         vertices.push(LodVertex {
             position: [pos.x, pos.y, pos.z],
             normal: unpack_normal(normal),
             uv,
             influences,
         });
-        let _ = tangent;
     }
     Ok(vertices)
+}
+
+/// IEEE 754 binary16 to f32 (`FMeshUVHalf` components).
+fn half_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = ((h >> 10) & 0x1F) as i32;
+    let frac = (h & 0x3FF) as f32;
+    match exp {
+        0 => sign * frac * 2f32.powi(-24),
+        31 => {
+            if frac == 0.0 {
+                sign * f32::INFINITY
+            } else {
+                f32::NAN
+            }
+        }
+        _ => sign * (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
+    }
 }
 
 /// `FPackedNormal`: `x = (b0 / 127.5) - 1`, etc.
@@ -407,45 +507,6 @@ fn unpack_normal(data: u32) -> [f32; 3] {
         (((data >> 8) & 0xFF) as f32) / 127.5 - 1.0,
         (((data >> 16) & 0xFF) as f32) / 127.5 - 1.0,
     ]
-}
-
-/// `FSkeletalMeshVertexInfluences` (version >= 534). All fields are
-/// read-and-dropped; the GPU skin weights already carry the final influences.
-fn skip_extra_vertex_influences(r: &mut PkgReader<'_>) -> Result<()> {
-    // Influences: TArray<FVertexInfluence { int Weights; int Boned; }>.
-    let inf_count = read_count(r)?;
-    r.skip((inf_count * 8) as u64)?;
-
-    // VertexInfluenceMapping (old layout for versions 609..807): a TArray of
-    // { int f0; int f4; TArray<uint16> f8; }.
-    if r.version >= 609 {
-        let map_count = read_count(r)?;
-        for _ in 0..map_count {
-            r.skip(8)?; // f0 + f4
-            let inner = read_count(r)?;
-            r.skip((inner * 2) as u64)?;
-        }
-    }
-
-    // Sections + Chunks (same structs as the main tables), version >= 700.
-    if r.version >= 700 {
-        let sec_count = read_count(r)?;
-        for _ in 0..sec_count {
-            let _ = read_section(r)?;
-        }
-        let chunk_count = read_count(r)?;
-        for _ in 0..chunk_count {
-            let _ = read_chunk(r)?;
-        }
-    }
-    if r.version >= 708 {
-        let count = read_count(r)?;
-        r.skip(count as u64)?; // RequiredBones: TArray<byte>
-    }
-    if r.version >= 715 {
-        let _usage = r.read_u8()?;
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------

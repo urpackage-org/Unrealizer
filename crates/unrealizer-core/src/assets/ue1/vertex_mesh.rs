@@ -38,7 +38,10 @@
 
 use crate::binary::BinaryReader;
 use crate::error::{ParseError, Result};
-use crate::ir::{IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrMorphTarget, IrSkeletalMesh, IrSkeleton, IrVertex};
+use crate::ir::{
+    IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrMorphTarget, IrSkeletalMesh, IrSkeleton,
+    IrVertex,
+};
 
 const DATA_HEADER_SIZE: usize = 48;
 const ANIM_HEADER_SIZE: usize = 4;
@@ -181,6 +184,7 @@ fn build_mesh(polys: Vec<RawPolygon>, frames: Vec<Vec<[f32; 3]>>) -> IrSkeletalM
             materials.push(IrMeshMaterial {
                 poly_flags: poly.poly_flags as u32,
                 texture_ref: poly.texture_index as i32,
+                skin_index: poly.texture_index as i32,
             });
         }
 

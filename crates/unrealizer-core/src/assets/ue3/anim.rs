@@ -77,6 +77,23 @@ struct RawTrack {
     times: Vec<f32>,
 }
 
+/// Read just an `AnimSet`'s `TrackBoneNames`.
+pub(super) fn track_bone_names(
+    pkg: &Package,
+    animset_export: &ExportEntry,
+    data: &[u8],
+) -> Result<Vec<String>> {
+    let mut r = export_reader(pkg, animset_export, data)?;
+    props::skip_net_index(&mut r)?;
+    while let Some(tag) = props::read_tag(&mut r, pkg)? {
+        if tag.name.eq_ignore_ascii_case("TrackBoneNames") {
+            return props::read_fname_array(&mut r, pkg, &tag);
+        }
+        props::skip_value(&mut r, &tag)?;
+    }
+    Ok(Vec::new())
+}
+
 /// Parse every `UAnimSequence` referenced by a `UAnimSet` export, mapped onto
 /// the given skeleton by bone name.
 pub(super) fn parse_animations(
@@ -86,6 +103,7 @@ pub(super) fn parse_animations(
     skeleton: &IrSkeleton,
 ) -> Result<Vec<IrAnimSequence>> {
     let mut r = export_reader(pkg, animset_export, data)?;
+    props::skip_net_index(&mut r)?;
 
     let mut track_bone_names = Vec::new();
     let mut sequences = Vec::new();
@@ -97,7 +115,9 @@ pub(super) fn parse_animations(
         } else if tag.name.eq_ignore_ascii_case("bAnimRotationOnly") {
             let _ = props::read_bool_value(&tag)?;
         } else if tag.name.eq_ignore_ascii_case("UseTranslationBoneNames")
-            || tag.name.eq_ignore_ascii_case("ForceMeshTranslationBoneNames")
+            || tag
+                .name
+                .eq_ignore_ascii_case("ForceMeshTranslationBoneNames")
         {
             let _ = props::read_fname_array(&mut r, pkg, &tag)?;
         } else if tag.name.eq_ignore_ascii_case("PreviewSkelMeshName") {
@@ -133,14 +153,8 @@ fn parse_sequence(
     track_bone_names: &[String],
     skeleton: &IrSkeleton,
 ) -> Result<IrAnimSequence> {
-    if pkg.header.version < 577 {
-        return Err(ParseError::Unsupported(
-            "UE3 AnimSequence for package version < 577 (raw key data as a script property) is not implemented yet"
-                .to_string(),
-        ));
-    }
-
     let mut r = export_reader(pkg, export, data)?;
+    props::skip_net_index(&mut r)?;
     let mut name = String::new();
     let mut sequence_length = 0.0f32;
     let mut num_frames = 0i32;
@@ -159,7 +173,10 @@ fn parse_sequence(
             num_frames = props::read_i32_value(&mut r, &tag)?;
         } else if tag.name.eq_ignore_ascii_case("RateScale") {
             rate_scale = props::read_f32_value(&mut r, &tag)?;
-        } else if tag.name.eq_ignore_ascii_case("TranslationCompressionFormat") {
+        } else if tag
+            .name
+            .eq_ignore_ascii_case("TranslationCompressionFormat")
+        {
             trans_format = acf_from(&props::read_enum_value(&mut r, pkg, &tag)?)?;
         } else if tag.name.eq_ignore_ascii_case("RotationCompressionFormat") {
             rot_format = acf_from(&props::read_enum_value(&mut r, pkg, &tag)?)?;
@@ -172,9 +189,14 @@ fn parse_sequence(
         }
     }
 
-    // Native tail: RawAnimData (TArray<FRawAnimSequenceTrack>) then the
+    // Native tail: RawAnimData (TArray<FRawAnimSequenceTrack>, ArVer >= 577;
+    // older packages keep it as a script property, skipped above) then the
     // compressed byte stream.
-    let raw_tracks = read_raw_tracks(&mut r)?;
+    let raw_tracks = if pkg.header.version >= 577 {
+        read_raw_tracks(&mut r)?
+    } else {
+        Vec::new()
+    };
     let byte_stream = props::read_u8_array(&mut r)?;
 
     // Playback rate in frames per second.
@@ -348,7 +370,9 @@ fn build_compressed_tracks(
                 fmt = Acf::Float96NoW; // single key stored uncompressed
             }
             let mut mins_ranges = None;
-            if fmt == Acf::IntervalFixed32NoW || r.version < 761 {
+            // Before ArVer 761 every multi-key rotation track carries
+            // Mins/Ranges; a single key never does (UEViewer UnAnim3.cpp).
+            if rot_keys > 1 && (fmt == Acf::IntervalFixed32NoW || r.version < 761) {
                 mins_ranges = Some(read_mins_ranges(&mut r)?);
             }
             for _ in 0..rot_keys {
@@ -386,14 +410,29 @@ fn build_compressed_tracks(
             times.push(frame / rate.max(0.001));
         }
 
+        // Rotation and translation tracks carry their own key counts (one
+        // key for a constant channel); IR tracks share one time array, so
+        // stretch the shorter channel across it.
         seq.tracks.push(IrBoneTrack {
             bone,
             times,
-            rotations,
-            translations,
+            rotations: stretch(rotations, key_count),
+            translations: stretch(translations, key_count),
         });
     }
     Ok(())
+}
+
+/// Resample `keys` to `count` entries by nearest proportional index (empty
+/// stays empty).
+fn stretch<T: Copy>(keys: Vec<T>, count: usize) -> Vec<T> {
+    if keys.is_empty() || keys.len() == count {
+        return keys;
+    }
+    let last = keys.len() - 1;
+    (0..count)
+        .map(|k| keys[(k * last + (count - 1) / 2) / (count - 1).max(1)])
+        .collect()
 }
 
 fn read_mins_ranges(r: &mut PkgReader<'_>) -> Result<([f32; 3], [f32; 3])> {
@@ -559,4 +598,16 @@ fn checked_count(count: i32) -> Result<usize> {
         });
     }
     Ok(count as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stretch;
+
+    #[test]
+    fn stretch_repeats_a_constant_key_and_resamples_longer_runs() {
+        assert_eq!(stretch(vec![7], 3), vec![7, 7, 7]);
+        assert_eq!(stretch(vec![0, 1], 5), vec![0, 0, 1, 1, 1]);
+        assert_eq!(stretch(Vec::<i32>::new(), 4), Vec::<i32>::new());
+    }
 }

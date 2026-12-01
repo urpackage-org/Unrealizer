@@ -87,7 +87,12 @@ fn parses_real_ue1_packages() {
         let pkg = Package::parse(&bytes)
             .unwrap_or_else(|e| panic!("{}: failed to parse: {e}", case.file));
 
-        assert_eq!(pkg.header.generation, EngineGeneration::Ue1, "{}", case.file);
+        assert_eq!(
+            pkg.header.generation,
+            EngineGeneration::Ue1,
+            "{}",
+            case.file
+        );
         assert_eq!(pkg.header.version, case.version, "{}", case.file);
         assert_eq!(pkg.names.len(), case.names, "{}", case.file);
         assert_eq!(pkg.exports.len(), case.exports, "{}", case.file);
@@ -142,9 +147,15 @@ fn reads_real_ue1_p8_texture_from_male1skins() {
     // non-transparent, non-uniform pixels (guards against a decode that
     // silently reads garbage indices or an all-zero palette).
     assert!(mip.pixels.iter().any(|&p| p != 0), "all-zero pixels");
-    assert!(mip.pixels.chunks_exact(4).any(|px| px[3] != 0), "fully transparent");
+    assert!(
+        mip.pixels.chunks_exact(4).any(|px| px[3] != 0),
+        "fully transparent"
+    );
     let first = &mip.pixels[..4];
-    assert!(mip.pixels.chunks_exact(4).any(|px| px != first), "uniform image");
+    assert!(
+        mip.pixels.chunks_exact(4).any(|px| px != first),
+        "uniform image"
+    );
 }
 
 #[test]
@@ -214,7 +225,11 @@ fn reads_all_real_ue1_textures() {
                         texture.name,
                         mip.height
                     );
-                    assert!(mip.width <= w && mip.height <= h, "{}: mip grows", texture.name);
+                    assert!(
+                        mip.width <= w && mip.height <= h,
+                        "{}: mip grows",
+                        texture.name
+                    );
                 }
                 prev = Some((mip.width, mip.height));
                 assert_eq!(
@@ -233,7 +248,12 @@ fn reads_all_real_ue1_textures() {
             // The base mip round-trips through PNG losslessly.
             let png_bytes = png::encode_texture_png(texture).expect("encode PNG");
             let (width, height, pixels) = png::decode_png_rgba(&png_bytes).expect("decode PNG");
-            assert_eq!((width, height), (texture.width, texture.height), "{}", texture.name);
+            assert_eq!(
+                (width, height),
+                (texture.width, texture.height),
+                "{}",
+                texture.name
+            );
             assert_eq!(pixels, texture.base().unwrap().pixels, "{}", texture.name);
         }
     }

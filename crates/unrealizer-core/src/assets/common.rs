@@ -84,10 +84,7 @@ impl<'a> PkgReader<'a> {
         if pos > self.r.len() as u64 {
             return Err(ParseError::InvalidData {
                 offset: self.r.position(),
-                message: format!(
-                    "seek past end of buffer (0x{pos:X} > 0x{:X})",
-                    self.r.len()
-                ),
+                message: format!("seek past end of buffer (0x{pos:X} > 0x{:X})", self.r.len()),
             });
         }
         self.r.seek(pos);
@@ -96,12 +93,14 @@ impl<'a> PkgReader<'a> {
 
     /// Skip `n` bytes.
     pub fn skip(&mut self, n: u64) -> Result<()> {
-        let target = self.r.position().checked_add(n).ok_or_else(|| {
-            ParseError::InvalidData {
+        let target = self
+            .r
+            .position()
+            .checked_add(n)
+            .ok_or_else(|| ParseError::InvalidData {
                 offset: self.r.position(),
                 message: "skip overflow".to_string(),
-            }
-        })?;
+            })?;
         self.seek(target)
     }
 
@@ -227,15 +226,19 @@ pub fn export_reader<'a>(
 ) -> Result<PkgReader<'a>> {
     let start = export.serial_offset.max(0) as usize;
     let size = export.serial_size.max(0) as usize;
-    let end = start.checked_add(size).ok_or_else(|| ParseError::InvalidData {
-        offset: start as u64,
-        message: "export size overflow".to_string(),
-    })?;
-    let bytes = data.get(start..end).ok_or_else(|| ParseError::UnexpectedEof {
-        offset: start as u64,
-        needed: size,
-        available: data.len().saturating_sub(start),
-    })?;
+    let end = start
+        .checked_add(size)
+        .ok_or_else(|| ParseError::InvalidData {
+            offset: start as u64,
+            message: "export size overflow".to_string(),
+        })?;
+    let bytes = data
+        .get(start..end)
+        .ok_or_else(|| ParseError::UnexpectedEof {
+            offset: start as u64,
+            needed: size,
+            available: data.len().saturating_sub(start),
+        })?;
     Ok(PkgReader::new(bytes, pkg))
 }
 
@@ -296,12 +299,12 @@ pub fn ensure_count(count: i32, what: &str) -> Result<usize> {
 
 /// Skip `count` fixed-size array items of `item_size` bytes.
 pub fn skip_fixed(r: &mut PkgReader<'_>, count: i32, item_size: u64) -> Result<()> {
-    let total = (count as u64).checked_mul(item_size).ok_or_else(|| {
-        ParseError::InvalidData {
+    let total = (count as u64)
+        .checked_mul(item_size)
+        .ok_or_else(|| ParseError::InvalidData {
             offset: r.pos(),
             message: "fixed array size overflow".to_string(),
-        }
-    })?;
+        })?;
     r.skip(total)
 }
 
@@ -382,6 +385,140 @@ pub fn skip_property_list(r: &mut PkgReader<'_>, pkg: &Package) -> Result<()> {
             r.skip(data_size as u64)?;
         }
     }
+}
+
+/// One UE1/UE2 script property, value bytes kept raw (`DataSize` bytes; a
+/// bool's value lives in the tag itself).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ue12Property {
+    pub name: String,
+    /// `EPropType` id (`info & 0xF`).
+    pub type_id: u8,
+    /// Struct type for `StructProperty` (`Vector`, `Rotator`, ...).
+    pub struct_name: Option<String>,
+    pub array_index: u32,
+    pub value: Vec<u8>,
+    pub bool_value: bool,
+}
+
+impl Ue12Property {
+    pub fn as_f32(&self) -> Option<f32> {
+        Some(f32::from_le_bytes(self.value.get(..4)?.try_into().ok()?))
+    }
+
+    pub fn as_i32(&self) -> Option<i32> {
+        Some(i32::from_le_bytes(self.value.get(..4)?.try_into().ok()?))
+    }
+
+    pub fn as_u8(&self) -> Option<u8> {
+        self.value.first().copied()
+    }
+
+    /// Three little-endian f32s (`Vector`, `Scale` heads, ...).
+    pub fn as_vec3(&self) -> Option<[f32; 3]> {
+        let f = |i: usize| -> Option<f32> {
+            Some(f32::from_le_bytes(
+                self.value.get(i * 4..i * 4 + 4)?.try_into().ok()?,
+            ))
+        };
+        Some([f(0)?, f(1)?, f(2)?])
+    }
+
+    /// `Rotator`: pitch, yaw, roll as i32.
+    pub fn as_rotator(&self) -> Option<[i32; 3]> {
+        let f = |i: usize| -> Option<i32> {
+            Some(i32::from_le_bytes(
+                self.value.get(i * 4..i * 4 + 4)?.try_into().ok()?,
+            ))
+        };
+        Some([f(0)?, f(1)?, f(2)?])
+    }
+
+    /// An object reference (compact index) as an `ObjectRef`.
+    pub fn as_object(&self) -> Option<ObjectRef> {
+        let mut r = BinaryReader::new(&self.value);
+        read_compact_index_raw(&mut r).ok().map(ObjectRef::from_raw)
+    }
+}
+
+/// Read a UE1/UE2 property-tag list into [`Ue12Property`] values (same
+/// encoding as [`skip_property_list`]).
+pub fn read_property_list_ue12(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<Ue12Property>> {
+    let mut props = Vec::new();
+    loop {
+        let name = read_fname_text(r, pkg)?;
+        if name.eq_ignore_ascii_case("none") {
+            return Ok(props);
+        }
+        let info = r.read_u8()?;
+        let type_id = info & 0x0F;
+        let is_array = info & 0x80 != 0;
+        let struct_name = if type_id == PROP_STRUCT {
+            Some(read_fname_text(r, pkg)?)
+        } else {
+            None
+        };
+        let data_size: i32 = match (info >> 4) & 0x07 {
+            0 => 1,
+            1 => 2,
+            2 => 4,
+            3 => 12,
+            4 => 16,
+            5 => r.read_u8()? as i32,
+            6 => r.read_u16()? as i32,
+            7 => r.read_i32()?,
+            _ => unreachable!(),
+        };
+        let mut array_index = 0u32;
+        if type_id != PROP_BOOL && is_array {
+            let b = r.read_u8()? as u32;
+            array_index = if b < 128 {
+                b
+            } else if b & 0x40 == 0 {
+                ((b & 0x7F) << 8) | r.read_u8()? as u32
+            } else {
+                let rest = [r.read_u8()?, r.read_u8()?, r.read_u8()?];
+                ((b & 0x3F) << 24) | (rest[0] as u32) << 16 | (rest[1] as u32) << 8 | rest[2] as u32
+            };
+        }
+        let (value, bool_value) = if type_id == PROP_BOOL {
+            (Vec::new(), is_array)
+        } else {
+            (
+                r.read_bytes(ensure_count(data_size, "property size")?)?
+                    .to_vec(),
+                false,
+            )
+        };
+        props.push(Ue12Property {
+            name,
+            type_id,
+            struct_name,
+            array_index,
+            value,
+            bool_value,
+        });
+    }
+}
+
+/// `RF_HasStack`: the export starts with an `FStateFrame` before its
+/// properties (actors saved inside a state).
+pub const RF_HAS_STACK: u64 = 0x0200_0000;
+
+/// Skip the UE1/UE2 `FStateFrame` that precedes the properties of an export
+/// with [`RF_HAS_STACK`] (UEViewer / SurrealEngine `UObject::Load`).
+pub fn skip_state_frame(r: &mut PkgReader<'_>, export: &ExportEntry) -> Result<()> {
+    if export.flags & RF_HAS_STACK == 0 {
+        return Ok(());
+    }
+    let node = r.read_compact_index()?;
+    let _state_node = r.read_compact_index()?;
+    let _probe_mask = (r.read_u32()?, r.read_u32()?); // QWORD
+    let _latent_action = r.read_i32()?;
+    if node != 0 {
+        let _offset = r.read_compact_index()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

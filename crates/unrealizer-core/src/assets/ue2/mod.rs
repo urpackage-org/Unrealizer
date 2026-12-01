@@ -98,3 +98,12 @@ pub fn read_static_mesh(pkg: &Package, data: &[u8]) -> Result<crate::ir::IrSkele
     let export = find_export(pkg, "StaticMesh")?;
     static_mesh::parse_static_mesh(pkg, export, data)
 }
+
+/// Read one UE2 `StaticMesh` export (a map's static mesh actors name theirs).
+pub fn read_static_mesh_export(
+    pkg: &Package,
+    export: &crate::package::ExportEntry,
+    data: &[u8],
+) -> Result<crate::ir::IrSkeletalMesh> {
+    static_mesh::parse_static_mesh(pkg, export, data)
+}

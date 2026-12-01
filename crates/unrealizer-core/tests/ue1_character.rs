@@ -75,7 +75,7 @@ fn mesh_data() -> Vec<u8> {
     let mut b = Vec::new();
     // UObject::Serialize property list (empty).
     fname(&mut b, 0); // "None"
-    // UPrimitive: bounding box + sphere.
+                      // UPrimitive: bounding box + sphere.
     fbox(&mut b);
     fsphere(&mut b);
     // UMesh: verts, tris, anim seqs, connects (all empty for a skeletal mesh).
@@ -101,8 +101,8 @@ fn mesh_data() -> Vec<u8> {
     i32(&mut b, 0); // roll
     i32(&mut b, 0); // CurPoly
     i32(&mut b, 0); // CurVertex
-    // version 63: no texture LOD field.
-    // ULodMesh.
+                    // version 63: no texture LOD field.
+                    // ULodMesh.
     ci(&mut b, 0); // CollapsePointThus
     ci(&mut b, 0); // FaceLevel
     ci(&mut b, 1); // Faces: 1
@@ -135,7 +135,7 @@ fn mesh_data() -> Vec<u8> {
     f32(&mut b, 0.0); // LODZDisplace
     ci(&mut b, 0); // RemapAnimVerts
     i32(&mut b, 0); // OldFrameVerts
-    // USkeletalMesh extras.
+                    // USkeletalMesh extras.
     ci(&mut b, 0); // Wedges2 (float UV, discarded)
     ci(&mut b, 3); // Points
     vec3(&mut b, 0.0, 0.0, 0.0);
@@ -151,13 +151,13 @@ fn mesh_data() -> Vec<u8> {
     vec3(&mut b, 0.0, 0.0, 0.0); // size
     i32(&mut b, 0); // NumChildren
     i32(&mut b, 0); // ParentIndex
-    // VBoneInfIndex: 1 entry (bone 0 owns 3 influences).
+                    // VBoneInfIndex: 1 entry (bone 0 owns 3 influences).
     ci(&mut b, 1);
     u16(&mut b, 0); // WeightIndex
     u16(&mut b, 3); // Number
     u16(&mut b, 0); // DetailA
     u16(&mut b, 0); // DetailB
-    // VBoneInfluence1: 3 entries, weight 65535 == 1.0.
+                    // VBoneInfluence1: 3 entries, weight 65535 == 1.0.
     ci(&mut b, 3);
     u16(&mut b, 0);
     u16(&mut b, 65535);
@@ -169,7 +169,7 @@ fn mesh_data() -> Vec<u8> {
     i32(&mut b, 1); // SkeletalDepth
     ci(&mut b, 2); // Animation -> export index 1 (package index 2)
     i32(&mut b, 0); // WeaponBoneIndex
-    // WeaponAdjust FCoords (4 x FVector).
+                    // WeaponAdjust FCoords (4 x FVector).
     vec3(&mut b, 0.0, 0.0, 0.0);
     vec3(&mut b, 0.0, 0.0, 0.0);
     vec3(&mut b, 0.0, 0.0, 0.0);
@@ -180,7 +180,7 @@ fn mesh_data() -> Vec<u8> {
 fn anim_data() -> Vec<u8> {
     let mut b = Vec::new();
     fname(&mut b, 0); // property list (empty)
-    // RefBones: 1 ("Root").
+                      // RefBones: 1 ("Root").
     ci(&mut b, 1);
     fname(&mut b, 7);
     u32(&mut b, 0);
@@ -250,7 +250,7 @@ fn build_package() -> Vec<u8> {
     i32(&mut h, 2); // import count
     let import_offset_pos = h.len();
     u32(&mut h, 0); // import offset (patched)
-    // Tail (v63 < 68): unused heritage count + offset pair.
+                    // Tail (v63 < 68): unused heritage count + offset pair.
     i32(&mut h, 0);
     i32(&mut h, 0);
 

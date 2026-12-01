@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/unrealizer-core", "crates/unrealizer-cli"]
+members = ["crates/unrealizer-core", "crates/unrealizer-cli", "crates/unrealizer-viewer"]
 
 [workspace.package]
 version = "0.1.0"

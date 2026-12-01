@@ -1,0 +1,68 @@
+# Unrealizer viewer
+
+`crates/unrealizer-viewer` is a 3D asset viewer with an Unreal Engine 5
+editor look: Content Browser on the left, viewport in the middle, Details on
+the right, Output Log at the bottom. It uses egui/eframe on wgpu (Vulkan,
+Metal, DX12 or GL).
+
+```
+cargo run --release -p unrealizer-viewer                       # browse ./test-assets
+cargo run --release -p unrealizer-viewer -- <folder>           # browse a game folder
+cargo run --release -p unrealizer-viewer -- <package|.gltf>    # open a file
+```
+
+![UT2004 character with skeleton](character-skeleton.png)
+
+## What it opens
+
+| Input | Path through the code | Notes |
+|---|---|---|
+| UE1 package (`.u`, `.unr`) | `ue1::read_character` | Skeletal / LOD meshes |
+| UE1 vertex mesh (`*_d.3d`) | `ue1::read_vertex_mesh` | Needs the `*_a.3d` sibling |
+| UE2 / UC2 character (`.ukx`) | `load_ue2_closure` | Pick any SkeletalMesh export by name; skins resolve from the package and from imported `.utx` files in the same folder or `../Textures` |
+| UE2 static mesh (`.usx`) | `ue2::read_static_mesh` | First StaticMesh in the package |
+| UE3 package (`.upk`) | `ue3::read_character` | Skeletal meshes |
+| Converted glTF (`.gltf`/`.glb`) | `gltf` crate | Textured; mapped back to Unreal space |
+
+Expanding a package (▶) lists its SkeletalMesh / StaticMesh / LodMesh
+exports. Drop a file or folder on the window to open it.
+
+Not yet: UE4/UE5 meshes and maps (the core has no reader for them yet), BSP
+map geometry, animation playback. A package that the core cannot read shows
+the reader's error in the Output Log.
+
+## Viewport
+
+LMB orbit, RMB/MMB pan, wheel zoom, F or double-click to frame. View modes:
+Lit, Unlit, Wireframe, Lit Wireframe, World Normals. Toggles: grid (Unreal
+axis colours, fades with distance), skeleton overlay.
+
+The scene is Unreal space (Z-up, cm, left-handed). The camera mirrors Y so
+assets look the way they do in UnrealEd.
+
+![Textured glTF](textured-gltf.png) ![Weapon in Lit Wireframe](weapon-wireframe.png)
+
+## Embedding (character mixer and other tools)
+
+The crate is a library first. The pieces work on their own:
+
+- `scene::{Scene, ViewMesh}`: plain mesh data in Unreal space. `Scene::add`
+  takes a mesh plus a transform, so a tool can place several parts.
+- `viewport::Viewport`: the 3D widget. Call `toolbar(ui, &scene)` and
+  `ui(ui, frame, &scene)` from any eframe app. Set `keep_camera = true` when
+  the tool moves parts and should not re-frame on every edit.
+- `loaders::load(path, object)`: file → `ViewMesh` through the core readers.
+- `theme::apply(ctx)`: the editor theme, plus `panel_header` and `badge`.
+
+```rust
+let mut scene = unrealizer_viewer::Scene::default();
+let head = unrealizer_viewer::loaders::load(head_pkg, Some(&head_entry))?;
+scene.add(head, glam::Mat4::IDENTITY);
+viewport.ui(ui, frame, &scene);
+```
+
+## Tests
+
+`cargo test -p unrealizer-viewer` covers scene bounds and normals, legacy
+bind poses, camera framing and handedness, grid spacing, mip chains, and
+real-sample loads (UE1 vertex mesh, UE2 static mesh, glTF round trip).

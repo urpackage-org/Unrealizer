@@ -10,7 +10,9 @@ v1 stages 01–08 are complete at the CLI/interchange hub (see [PROGRESS.md](PRO
 Character E2E Phase A–B: named UE2 closure + PBR slot materials for `MercFemaleA`.
 Phase C `convert --to gltf` writes one textured, animated glTF folder (Blender-proven;
 UE 5.8 Interchange pending). See [PROGRESS.md](PROGRESS.md#resume-here-2026-10-20).
-Post-v1: Tauri GUI, Nanite, IoStore, ACL, UE3 material graphs.
+A 3D asset viewer with an Unreal-editor look ships as `unrealizer-viewer`
+([docs/viewer](docs/viewer/README.md)).
+Post-v1: Nanite, IoStore, ACL, UE3 material graphs.
 
 Cooked `.uasset` files are not editor-source. Import the companion PNG in
 UnrealEd. Limits: no UE1/2/3 package writers, no `.tfc`/`.ubulk`, no HDR IR.
@@ -26,6 +28,7 @@ cargo run -p unrealizer-cli -- convert <src> --to ue45 -o out.uasset
 cargo run -p unrealizer-cli -- convert <ukx> --to gltf --asset <Mesh> --skins <utx> -o out-dir/
 cargo run -p unrealizer-cli -- export <pkg> -o out.gltf
 cargo run -p unrealizer-cli -- export-mesh <pkg> -o out.gltf   # or .fbx
+cargo run --release -p unrealizer-viewer -- [folder|package|.gltf]  # 3D viewer
 scripts/texture-audit.sh <package> [object]   # .uasset + PNG
 python3 scripts/probe-package.py <package>    # raw tables, not our parser
 ```

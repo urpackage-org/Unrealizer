@@ -11,7 +11,7 @@ This project uses ICM (Interpretable Context Methodology) for AI-assisted develo
 - Read `IDENTITY.md` for a full workspace map
 - Stage contracts live in `stages/01-foundation/` through `stages/08-integration/`
 - Shared config in `_config/` (conventions, glossary, format versions, prior art)
-- Rust source code in `crates/` (unrealizer-core, unrealizer-cli)
+- Rust source code in `crates/` (unrealizer-core, unrealizer-cli, unrealizer-viewer)
 
 ## Key commands
 
@@ -28,6 +28,7 @@ cargo run -p unrealizer-cli -- convert <src> --to ue45 -o <out>  # Convert
 cargo run -p unrealizer-cli -- convert <src> --asset <Name> --to gltf --skins <PlayerSkins.utx> -o <out-dir>  # UE2 character -> one glTF folder
 cargo run -p unrealizer-cli -- export-sound <pkg> -o out.wav
 cargo run -p unrealizer-cli -- batch <dir> -o <out-dir>          # .utx → PNG
+cargo run --release -p unrealizer-viewer -- [folder|package|.gltf]  # 3D viewer GUI (docs/viewer)
 python3 scripts/probe-package.py <package>     # Raw header/tables (does not use our parser)
 scripts/ask_canon.sh "layout question"         # Nexus unreal_canon; verify hits
 ~/Projects/nexus/backend/venv/bin/python scripts/sync_project_canon.py --source <abs.md> --query "<probe>" --out .canon_sync/<run>  # Write reviewed notes to the canon

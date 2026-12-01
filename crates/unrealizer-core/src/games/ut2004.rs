@@ -76,21 +76,29 @@ fn encode_tga(texture: &IrTexture) -> Option<Vec<u8>> {
 pub struct StockContent {
     /// Texture names in `Textures/PlayerSkins.utx`.
     pub player_skins: HashSet<String>,
-    /// `Portrait=` of a stock player record, for the character menu.
+    /// `Portrait=` of the stock record the mix's face comes from.
     pub portrait: Option<String>,
+    /// `species=` of the stock record the mix's body comes from
+    /// (`xGame.SPECIES_Merc`); it picks voices and team skins.
+    pub species: Option<String>,
 }
 
-/// Stock skins in `root`, and the portrait of the stock player record whose
-/// `Mesh=` is `portrait_mesh` (`HumanFemaleA.EgyptFemaleA`). Missing or
+/// Stock skins in `root`, plus the species of the stock player record whose
+/// `Mesh=` is `base_mesh` and the portrait of the one whose `Mesh=` is
+/// `face_mesh` (both like `HumanFemaleA.EgyptFemaleA`). Missing or
 /// unreadable files give an empty result.
-pub fn stock_content(root: &Path, portrait_mesh: Option<&str>) -> StockContent {
+pub fn stock_content(
+    root: &Path,
+    base_mesh: Option<&str>,
+    face_mesh: Option<&str>,
+) -> StockContent {
     let mut out = StockContent::default();
     if let Ok(data) = std::fs::read(root.join("Textures").join("PlayerSkins.utx")) {
         if let Ok(pkg) = Package::parse(&data) {
             out.player_skins = pkg.exports.iter().map(|e| e.object_name.clone()).collect();
         }
     }
-    let (Some(mesh), Ok(dir)) = (portrait_mesh, std::fs::read_dir(root.join("System"))) else {
+    let Ok(dir) = std::fs::read_dir(root.join("System")) else {
         return out;
     };
     let mut upls: Vec<PathBuf> = dir
@@ -98,14 +106,27 @@ pub fn stock_content(root: &Path, portrait_mesh: Option<&str>) -> StockContent {
         .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("upl")))
         .collect();
     upls.sort();
-    out.portrait = upls.iter().find_map(|p| {
-        let text = String::from_utf8_lossy(&std::fs::read(p).ok()?).into_owned();
-        text.lines()
-            .filter(|l| l.trim_start().starts_with("Player="))
+    let records: Vec<String> = upls
+        .iter()
+        .filter_map(|p| std::fs::read(p).ok())
+        .flat_map(|b| {
+            String::from_utf8_lossy(&b)
+                .lines()
+                .filter(|l| l.trim_start().starts_with("Player="))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let field = |mesh: Option<&str>, key: &str| {
+        let mesh = mesh?;
+        records
+            .iter()
             .find(|l| upl_field(l, "Mesh").is_some_and(|m| m.eq_ignore_ascii_case(mesh)))
-            .and_then(|l| upl_field(l, "Portrait"))
+            .and_then(|l| upl_field(l, key))
             .map(str::to_string)
-    });
+    };
+    out.portrait = field(face_mesh, "Portrait");
+    out.species = field(base_mesh, "Species");
     out
 }
 
@@ -275,10 +296,14 @@ pub fn character_files(
     }
     for (i, s) in slots.iter().enumerate() {
         let texture = match s {
-            SlotTexture::Imported(t, _) => {
+            SlotTexture::Imported(t, tga) => {
+                // DXT-compress like the stock skins: DXT1 when the alpha
+                // channel is unused, else DXT5.
+                let opaque = tga[18..].chunks_exact(4).all(|px| px[3] == 255);
+                let dxt = if opaque { "DXT=1 ALPHA=0" } else { "DXT=5" };
                 let _ = writeln!(
                     uc,
-                    "#exec TEXTURE IMPORT NAME={t} FILE=Textures\\{t}.tga GROUP=Skins MIPS=ON"
+                    "#exec TEXTURE IMPORT NAME={t} FILE=Textures\\{t}.tga GROUP=Skins MIPS=ON {dxt}"
                 );
                 t.clone()
             }
@@ -308,7 +333,8 @@ pub fn character_files(
         .any(|n| n.contains("Female"));
     let sex = if female { "Female" } else { "Male" };
     let mut player = format!(
-        "Player=(DefaultName=\"{name}\",Mesh={name}.{mesh_name},Species=xGame.SPECIES_Human,Sex={sex}"
+        "Player=(DefaultName=\"{name}\",Mesh={name}.{mesh_name},Species={},Sex={sex}",
+        stock.species.as_deref().unwrap_or("xGame.SPECIES_Human")
     );
     if let Some(b) = skin_ref(0) {
         let _ = write!(player, ",BodySkin={b}");
@@ -398,6 +424,7 @@ mod tests {
         let stock = StockContent {
             player_skins: HashSet::new(),
             portrait: Some("PlayerPictures.cEgyptFemaleA".into()),
+            species: Some("xGame.SPECIES_Merc".into()),
         };
         let files = character_files(&closure(), "NightMerc", Some(&anim), &stock).unwrap();
         let mut paths: Vec<String> = files.keys().map(|p| p.display().to_string()).collect();
@@ -422,7 +449,7 @@ mod tests {
             "#exec MESH SCALE MESH=NightMercMesh X=0.44 Y=0.44 Z=0.44",
             "#exec MESH DEFAULTANIM MESH=NightMercMesh ANIM=HumanFemaleA.BipedFemaleA",
             "#exec MESHMAP SETTEXTURE MESHMAP=NightMercMesh NUM=0 TEXTURE=PlayerSkins.MercFemaleBBodyA",
-            "#exec TEXTURE IMPORT NAME=EgyptFemaleAHeadA FILE=Textures\\EgyptFemaleAHeadA.tga GROUP=Skins MIPS=ON",
+            "#exec TEXTURE IMPORT NAME=EgyptFemaleAHeadA FILE=Textures\\EgyptFemaleAHeadA.tga GROUP=Skins MIPS=ON DXT=5",
             "#exec MESHMAP SETTEXTURE MESHMAP=NightMercMesh NUM=1 TEXTURE=EgyptFemaleAHeadA",
         ] {
             assert!(uc.contains(line), "missing `{line}` in\n{uc}");
@@ -436,6 +463,7 @@ mod tests {
         ));
         assert!(upl.contains("Sex=Female"));
         assert!(upl.contains(",Portrait=PlayerPictures.cEgyptFemaleA,"));
+        assert!(upl.contains(",Species=xGame.SPECIES_Merc,"));
         assert!(
             !uc.contains("MercFemaleBHeadA"),
             "unused slot dropped:\n{uc}"
@@ -453,6 +481,7 @@ mod tests {
         let stock = StockContent {
             player_skins: HashSet::from(["EgyptFemaleAHeadA".to_string()]),
             portrait: None,
+            species: None,
         };
         c.materials[2].as_mut().unwrap().base_color_map = Some("EgyptFemaleAHeadA".into());
         let files = character_files(&c, "NightMerc", None, &stock).unwrap();
@@ -469,23 +498,31 @@ mod tests {
         let upl = String::from_utf8(files[&PathBuf::from("System/NightMerc.upl")].clone()).unwrap();
         assert!(upl.contains("FaceSkin=PlayerSkins.EgyptFemaleAHeadA"));
         assert!(!upl.contains("Portrait="));
+        assert!(upl.contains("Species=xGame.SPECIES_Human"));
     }
 
     #[test]
-    fn reads_portrait_from_stock_player_records() {
+    fn reads_portrait_and_species_from_stock_player_records() {
         let root = std::env::temp_dir().join(format!("unrealizer-upl-{}", std::process::id()));
         std::fs::create_dir_all(root.join("System")).unwrap();
+        // Shaped like the stock xplayersL1.upl records.
         std::fs::write(
-            root.join("System/xplayers.upl"),
-            "[Public]\r\nPlayer=(DefaultName=\"A\",Mesh=HumanFemaleA.MercFemaleB,Portrait=PlayerPictures.cMercFemaleB)\r\n\
-             Player=(DefaultName=\"B\",Mesh=HumanFemaleA.EgyptFemaleA,Portrait=PlayerPictures.cEgyptFemaleA,Menu=\"SP\")\r\n",
+            root.join("System/xplayersL1.upl"),
+            "[Public]\r\n\
+             Player=(DefaultName=\"Diva\",Mesh=HumanFemaleA.EgyptFemaleA,species=xGame.SPECIES_Egypt,Portrait=PlayerPictures.cEgyptFemaleAA,Sex=Female,Menu=\"\")\r\n\
+             Player=(DefaultName=\"Sapphire\",Mesh=HumanFemaleA.MercFemaleB,species=xGame.SPECIES_Merc,Portrait=PlayerPictures.cMercFemaleBA,Sex=Female,Menu=\"SP\")\r\n",
         )
         .unwrap();
-        let s = stock_content(&root, Some("humanfemalea.egyptfemalea"));
-        assert_eq!(s.portrait.as_deref(), Some("PlayerPictures.cEgyptFemaleA"));
+        let s = stock_content(
+            &root,
+            Some("HumanFemaleA.MercFemaleB"),
+            Some("humanfemalea.egyptfemalea"),
+        );
+        assert_eq!(s.portrait.as_deref(), Some("PlayerPictures.cEgyptFemaleAA"));
+        assert_eq!(s.species.as_deref(), Some("xGame.SPECIES_Merc"));
         assert!(s.player_skins.is_empty());
-        let s = stock_content(&root, Some("HumanFemaleA.MercFemaleB"));
-        assert_eq!(s.portrait.as_deref(), Some("PlayerPictures.cMercFemaleB"));
+        let s = stock_content(&root, None, Some("HumanFemaleA.Nobody"));
+        assert_eq!((s.portrait, s.species), (None, None));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

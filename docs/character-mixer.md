@@ -99,8 +99,8 @@ modder would hand to UT2004's own compiler, which generates that data:
 |---|---|
 | `<Name>/Models/<Name>.psk` | ActorX mesh (`export::psk`), Y-mirrored like UEViewer's exporter so UnrealEd's import mirror restores it |
 | `<Name>/Classes/<Name>.uc` | `#exec MESH MODELIMPORT`, `ORIGIN`/`SCALE` from the base mesh (`MeshOrigin` 0,0,105, `RotOrigin` yaw -16384, scale 0.44 for HumanFemaleA), `DEFAULTANIM` linking the base's `MeshAnimation` (`HumanFemaleA.BipedFemaleA`), `MESHMAP SETTEXTURE` per slot |
-| `<Name>/Textures/<Tex>.tga` | Only skins the game does not ship. Any skin found in the install's `Textures/PlayerSkins.utx` is referenced (`PlayerSkins.<Tex>`), not copied, so a mix of stock characters imports no textures and keeps the stock team-colour variants |
-| `System/<Name>.upl` | Player record: `Mesh=<Name>.<Name>Mesh`, `BodySkin`/`FaceSkin` = slots 0/1, `Species=xGame.SPECIES_Human`, and the `Portrait=` of the stock character whose head the mix wears (read from the install's `System/*.upl`) |
+| `<Name>/Textures/<Tex>.tga` | Only skins the game does not ship. Any skin found in the install's `Textures/PlayerSkins.utx` is referenced (`PlayerSkins.<Tex>`), not copied, so a mix of stock characters imports no textures and keeps the stock team-colour variants. Imported skins are DXT-compressed (`DXT=1 ALPHA=0` when opaque, else `DXT=5`) |
+| `System/<Name>.upl` | Player record: `Mesh=<Name>.<Name>Mesh`, `BodySkin`/`FaceSkin` = slots 0/1, the base character's stock `species=` (`xGame.SPECIES_Merc`; `SPECIES_Human` when unknown), and the `Portrait=` of the stock character whose head the mix wears (read from the install's `System/*.upl`) |
 
 Material slots no triangle uses (the base's replaced head) are dropped, and
 the face texture is moved to slot 1, because xPawn overwrites `Skins[0]` and

@@ -101,7 +101,11 @@ pub fn run(
         let install_payloads: HashMap<PathBuf, Vec<u8>> = match game {
             Game::Ut2004 => {
                 let anim = base_animation_link(&recipe, &closures)?;
-                let stock = ut2004::stock_content(root, face_mesh(&recipe).as_deref());
+                let stock = ut2004::stock_content(
+                    root,
+                    source_mesh(&recipe, &recipe.base).as_deref(),
+                    face_mesh(&recipe).as_deref(),
+                );
                 ut2004::character_files(&mixed, &name, anim.as_ref(), &stock)
                     .context("failed to build UT2004 files")?
             }
@@ -169,6 +173,11 @@ fn face_mesh(recipe: &MixRecipe) -> Option<String> {
                 .contains(&unrealizer_core::mixer::BodyRegion::Head)
         })
         .map_or(&recipe.base, |p| &p.source);
+    source_mesh(recipe, id)
+}
+
+/// `<Package>.<Mesh>` of recipe source `id`.
+fn source_mesh(recipe: &MixRecipe, id: &str) -> Option<String> {
     let src = recipe.sources.get(id)?;
     let package = src.package.file_stem()?.to_str()?;
     Some(format!("{package}.{}", src.asset.as_ref()?))

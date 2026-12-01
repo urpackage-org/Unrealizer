@@ -182,3 +182,25 @@ fn ue51_textures_to_ir() {
         assert!(t.mips[0].width >= 64);
     }
 }
+
+#[test]
+fn ue4_map_static_mesh_placements() {
+    use unrealizer_core::assets::ue45::level::read_level;
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_default(Some(ue(4, 22)));
+    let p = asset("ue4/cooked/Bloodstained/m01SIP_000_BG.umap");
+    if !p.is_file() {
+        return;
+    }
+    let (pkg, data) = Package::open(&p).unwrap();
+    println!("ue4 {} ue5 {} unversioned {}", pkg.header.file_version_ue4, pkg.header.file_version_ue5, pkg.header.unversioned);
+    let l = read_level(&pkg, &data).unwrap();
+    println!("{} placed, {} skipped", l.placements.len(), l.skipped.len());
+    for s in l.skipped.iter().take(5) {
+        println!("  skip {s}");
+    }
+    for pl in l.placements.iter().take(5) {
+        println!("  {} {} {:?} {:?} {:?}", pl.actor.name, pl.mesh_package, pl.actor.location, pl.actor.rotation, pl.actor.draw_scale3d);
+    }
+    assert!(l.placements.len() > 100);
+}

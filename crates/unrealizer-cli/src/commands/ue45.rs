@@ -89,3 +89,91 @@ pub fn read_texture(p: &LoadedPackage, name: Option<&str>) -> Result<IrTexture> 
     ue45::texture::read_texture(&p.package, export, &p.data, p.bulk.as_deref())
         .with_context(|| format!("failed to decode texture {} from {}", export.object_name, p.path))
 }
+
+/// `convert <x.umap> --to gltf`: the level's placed static meshes as one
+/// glTF scene, plus `map.json` listing every placement and what was missing.
+/// Meshes are loaded from `--game`, or from the `Content` folder the map
+/// sits in.
+pub fn convert_map(source: &Path, output: &Path) -> Result<()> {
+    use unrealizer_core::assets::ue45::level::read_level;
+    let map = load(source)?;
+    let level = read_level(&map.package, &map.data).context("failed to read the map's placements")?;
+    let name = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Map")
+        .to_string();
+    // Disk maps: /Game/X -> <...>/Content/X.uasset
+    let content_root = (!using_game())
+        .then(|| {
+            source
+                .ancestors()
+                .find(|a| a.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Content")))
+                .map(Path::to_path_buf)
+        })
+        .flatten();
+    let mut meshes = Vec::new();
+    let mut index: std::collections::HashMap<String, Option<usize>> = Default::default();
+    let mut missing = Vec::new();
+    let mut actors = Vec::new();
+    for p in &level.placements {
+        let slot = *index.entry(p.mesh_package.clone()).or_insert_with(|| {
+            let loaded = if using_game() {
+                load(Path::new(&p.mesh_package))
+            } else {
+                match (&content_root, p.mesh_package.strip_prefix("/Game/")) {
+                    (Some(root), Some(rel)) => load(&root.join(format!("{rel}.uasset"))),
+                    _ => Err(anyhow::anyhow!("no --game given and no Content folder above the map")),
+                }
+            };
+            match loaded.and_then(|l| read_mesh(&l)) {
+                Ok(m) => {
+                    meshes.push(m);
+                    Some(meshes.len() - 1)
+                }
+                Err(e) => {
+                    missing.push(format!("{}: {e:#}", p.mesh_package));
+                    None
+                }
+            }
+        });
+        if slot.is_some() {
+            actors.push((p.actor.clone(), slot));
+        }
+    }
+    std::fs::create_dir_all(output).with_context(|| format!("failed to create {}", output.display()))?;
+    let bin = format!("{name}.bin");
+    let doc = unrealizer_core::export::gltf::export_level(&name, &[], &meshes, &actors, &[], &[], &bin, "textures")
+        .context("failed to build glTF document")?;
+    let gltf_path = output.join(format!("{name}.gltf"));
+    std::fs::write(&gltf_path, &doc.json)?;
+    std::fs::write(output.join(&bin), &doc.bin)?;
+    let report = serde_json::json!({
+        "map": map.path,
+        "placed": actors.len(),
+        "meshes": meshes.len(),
+        "placements": level.placements.iter().map(|p| serde_json::json!({
+            "actor": p.actor.name,
+            "mesh": format!("{}.{}", p.mesh_package, p.mesh_name),
+            "location": p.actor.location,
+            "rotation_degrees": p.actor.rotation.map(|r| r as f32 * 360.0 / 65536.0),
+            "scale": p.actor.draw_scale3d,
+        })).collect::<Vec<_>>(),
+        "missing_meshes": missing,
+        "skipped": level.skipped,
+    });
+    std::fs::write(output.join("map.json"), serde_json::to_string_pretty(&report)?)?;
+    println!(
+        "Exported {}: {} of {} placements with {} meshes ({} meshes missing, {} components skipped)",
+        gltf_path.display(),
+        actors.len(),
+        level.placements.len(),
+        meshes.len(),
+        missing.len(),
+        level.skipped.len()
+    );
+    if !missing.is_empty() && !using_game() {
+        println!("  Meshes live in the game's archives: add --game <Content/Paks folder> to place them.");
+    }
+    Ok(())
+}

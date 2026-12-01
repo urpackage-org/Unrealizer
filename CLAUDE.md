@@ -28,6 +28,8 @@ cargo run -p unrealizer-cli -- convert <src> --to ue45 -o <out>  # Convert
 cargo run -p unrealizer-cli -- convert <src> --asset <Name> --to gltf --skins <PlayerSkins.utx> -o <out-dir>  # UE2 character/weapon or UE1 LodMesh -> one glTF folder
 cargo run -p unrealizer-cli -- convert <Map.unr> --to gltf [--search <dir>] -o <out-dir>  # UT99 map -> glTF scene + map.json
 cargo run -p unrealizer-cli -- export-sound <pkg> -o out.wav
+cargo run -p unrealizer-cli -- mix <recipe.json> -o <out-dir> [--install <dir>]  # Character part mixer (docs/character-mixer.md)
+cargo run -p unrealizer-cli -- games [<dir>...]                  # Detected game installs + install support
 cargo run -p unrealizer-cli -- batch <dir> -o <out-dir>          # .utx → PNG
 python3 scripts/probe-package.py <package>     # Raw header/tables (does not use our parser)
 scripts/ask_canon.sh "layout question"         # Nexus unreal_canon; verify hits

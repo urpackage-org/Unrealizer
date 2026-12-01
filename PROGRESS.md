@@ -242,7 +242,8 @@ spec's UE 5.8 Interchange import.
 - CI: `cargo test --workspace`
 - GUI: `unrealizer-viewer` (2026-12-01), an egui + wgpu 3D asset viewer with
   an Unreal-editor theme. Opens UE1/UE2/UE3 meshes through the core readers
-  and converted glTF; content browser, details, output log, view modes,
+  and converted glTF; content browser tree (folders, detected game installs,
+  packages, meshes), details, output log, view modes,
   skeleton overlay. Library-first so the character mixer can embed the
   viewport. Limits: no UE4/5 meshes, maps or animation playback yet. See
   [docs/viewer/README.md](docs/viewer/README.md).

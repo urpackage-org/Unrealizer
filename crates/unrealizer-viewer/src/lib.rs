@@ -10,6 +10,7 @@
 //! - [`app::ViewerApp`]: the full browser + viewport + details application
 
 pub mod app;
+pub mod browser;
 pub mod camera;
 pub mod loaders;
 pub mod render;

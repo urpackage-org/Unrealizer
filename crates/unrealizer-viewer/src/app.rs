@@ -1,13 +1,13 @@
 //! The asset viewer application: content browser, viewport, details, log.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Instant;
 
 use eframe::egui::{self, Color32, RichText};
 
-use crate::loaders::{self, PackageEntry, PackageListing};
+use crate::browser::{ContentTree, TreeEvent, TreeHighlight};
+use crate::loaders::{self, PackageEntry};
 use crate::scene::{Scene, ViewMesh};
 use crate::theme;
 use crate::viewport::Viewport;
@@ -26,12 +26,6 @@ struct LogLine {
     text: String,
 }
 
-struct DirEntry {
-    path: PathBuf,
-    name: String,
-    is_dir: bool,
-}
-
 /// What was asked to load, so the result can be matched to the selection.
 #[derive(Clone, PartialEq)]
 struct LoadRequest {
@@ -45,13 +39,8 @@ pub struct ViewerApp {
     /// The scene shown in the viewport. Public so embedding tools can drive it.
     pub scene: Scene,
     pub viewport: Viewport,
-    folder: PathBuf,
-    folder_edit: String,
-    entries: Vec<DirEntry>,
-    filter: String,
+    tree: ContentTree,
     selected: Option<LoadRequest>,
-    listings: HashMap<PathBuf, Result<PackageListing, String>>,
-    expanded: Option<PathBuf>,
     loading: Option<LoadRequest>,
     tx: mpsc::Sender<LoadResult>,
     rx: mpsc::Receiver<LoadResult>,
@@ -73,13 +62,8 @@ impl ViewerApp {
         let mut app = ViewerApp {
             scene: Scene::default(),
             viewport: Viewport::default(),
-            folder_edit: folder.display().to_string(),
-            folder: PathBuf::new(),
-            entries: Vec::new(),
-            filter: String::new(),
+            tree: ContentTree::new(folder),
             selected: None,
-            listings: HashMap::new(),
-            expanded: None,
             loading: None,
             tx,
             rx,
@@ -89,8 +73,8 @@ impl ViewerApp {
             started: Instant::now(),
         };
         app.log(LogLevel::Info, "Unrealizer viewer ready".into());
-        app.open_folder(folder);
         if let Some(p) = start.filter(|p| p.is_file()) {
+            app.tree.reveal(&p);
             app.request_load(&cc.egui_ctx, p, None);
         }
         app
@@ -103,18 +87,6 @@ impl ViewerApp {
             _ => tracing::info!("{text}"),
         }
         self.log.push(LogLine { at, level, text });
-    }
-
-    fn open_folder(&mut self, folder: PathBuf) {
-        match read_folder(&folder) {
-            Ok(entries) => {
-                self.entries = entries;
-                self.folder_edit = folder.display().to_string();
-                self.folder = folder;
-                self.expanded = None;
-            }
-            Err(e) => self.log(LogLevel::Error, format!("{}: {e}", folder.display())),
-        }
     }
 
     /// Load a file in the background; the viewport keeps running meanwhile.
@@ -165,21 +137,6 @@ impl ViewerApp {
         }
     }
 
-    fn toggle_listing(&mut self, path: &Path) {
-        if self.expanded.as_deref() == Some(path) {
-            self.expanded = None;
-            return;
-        }
-        self.expanded = Some(path.to_path_buf());
-        if !self.listings.contains_key(path) {
-            let listing = loaders::list_package(path).map_err(|e| format!("{e:#}"));
-            if let Err(e) = &listing {
-                self.log(LogLevel::Warn, format!("{}: {e}", file_name(path)));
-            }
-            self.listings.insert(path.to_path_buf(), listing);
-        }
-    }
-
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("menu")
             .frame(
@@ -227,7 +184,7 @@ impl ViewerApp {
         let ctx = ui.ctx().clone();
         egui::Panel::left("content_browser")
             .resizable(true)
-            .default_size(300.0)
+            .default_size(320.0)
             .min_size(220.0)
             .frame(theme::panel_frame())
             .show(ui, |ui| {
@@ -237,143 +194,45 @@ impl ViewerApp {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             if ui.button("⬆").on_hover_text("Parent folder").clicked() {
-                                if let Some(parent) = self.folder.parent() {
-                                    self.open_folder(parent.to_path_buf());
+                                if let Some(parent) = self.tree.root().and_then(Path::parent) {
+                                    self.tree.set_root(parent.to_path_buf());
                                 }
                             }
                             let edit = ui.add(
-                                egui::TextEdit::singleline(&mut self.folder_edit)
+                                egui::TextEdit::singleline(&mut self.tree.path_edit)
                                     .desired_width(f32::INFINITY)
                                     .hint_text("Folder path"),
                             );
                             if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                self.open_folder(PathBuf::from(self.folder_edit.trim()));
+                                let path = PathBuf::from(self.tree.path_edit.trim());
+                                self.tree.set_root(path);
                             }
                         });
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.filter)
+                            egui::TextEdit::singleline(&mut self.tree.filter)
                                 .desired_width(f32::INFINITY)
                                 .hint_text("🔍 Search assets"),
                         );
                     });
                 ui.separator();
-                egui::ScrollArea::vertical()
+                let events = egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show(ui, |ui| self.browser_entries(ui, &ctx));
+                    .show(ui, |ui| {
+                        let hl = TreeHighlight {
+                            path: self.selected.as_ref().map(|s| s.path.as_path()),
+                            object: self.selected.as_ref().and_then(|s| s.object.as_ref()),
+                            loading: self.loading.as_ref().map(|l| l.path.as_path()),
+                        };
+                        self.tree.ui(ui, hl)
+                    })
+                    .inner;
+                for event in events {
+                    match event {
+                        TreeEvent::Load(path, obj) => self.request_load(&ctx, path, obj),
+                        TreeEvent::Error(e) => self.log(LogLevel::Warn, e),
+                    }
+                }
             });
-    }
-
-    fn browser_entries(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let filter = self.filter.to_ascii_lowercase();
-        let mut open_dir = None;
-        let mut toggle = None;
-        let mut load = None;
-        for entry in &self.entries {
-            if !filter.is_empty() && !entry.name.to_ascii_lowercase().contains(&filter) {
-                continue;
-            }
-            if entry.is_dir {
-                let r = ui.selectable_label(false, format!("📁 {}", entry.name));
-                if r.double_clicked() || r.clicked() {
-                    open_dir = Some(entry.path.clone());
-                }
-                continue;
-            }
-            let family = loaders::guess_family(&entry.path);
-            let is_package = !matches!(
-                entry
-                    .path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(str::to_ascii_lowercase)
-                    .as_deref(),
-                Some("gltf" | "glb" | "3d")
-            );
-            let selected = self
-                .selected
-                .as_ref()
-                .is_some_and(|s| s.path == entry.path && s.object.is_none());
-            let expanded = self.expanded.as_deref() == Some(entry.path.as_path());
-            ui.horizontal(|ui| {
-                if is_package {
-                    let arrow = if expanded { "⏷" } else { "⏵" };
-                    if ui
-                        .small_button(arrow)
-                        .on_hover_text("Show meshes inside")
-                        .clicked()
-                    {
-                        toggle = Some(entry.path.clone());
-                    }
-                } else {
-                    ui.add_space(22.0);
-                }
-                let loading = self.loading.as_ref().is_some_and(|l| l.path == entry.path);
-                let text = if loading {
-                    format!("⏳ {}", entry.name)
-                } else {
-                    format!("📄 {}", entry.name)
-                };
-                let r = ui.selectable_label(selected, text);
-                if r.clicked() {
-                    load = Some((entry.path.clone(), None));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    theme::badge(ui, family, theme::family_color(family));
-                });
-            });
-            if expanded {
-                match self.listings.get(&entry.path) {
-                    Some(Ok(listing)) => {
-                        ui.indent(entry.path.display().to_string(), |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} · {} exports",
-                                    listing.generation, listing.export_count
-                                ))
-                                .size(11.0)
-                                .color(theme::TEXT_DIM),
-                            );
-                            if listing.viewable.is_empty() {
-                                ui.label(
-                                    RichText::new("No mesh exports")
-                                        .size(11.0)
-                                        .color(theme::TEXT_DIM),
-                                );
-                            }
-                            for obj in &listing.viewable {
-                                let sel = self.selected.as_ref().is_some_and(|s| {
-                                    s.path == entry.path && s.object.as_ref() == Some(obj)
-                                });
-                                let icon = if obj.class.eq_ignore_ascii_case("StaticMesh") {
-                                    "◼"
-                                } else {
-                                    "🏃"
-                                };
-                                let r = ui
-                                    .selectable_label(sel, format!("{icon} {}", obj.name))
-                                    .on_hover_text(&obj.class);
-                                if r.clicked() {
-                                    load = Some((entry.path.clone(), Some(obj.clone())));
-                                }
-                            }
-                        });
-                    }
-                    Some(Err(e)) => {
-                        ui.label(RichText::new(e).size(11.0).color(theme::ERROR));
-                    }
-                    None => {}
-                }
-            }
-        }
-        if let Some(dir) = open_dir {
-            self.open_folder(dir);
-        }
-        if let Some(path) = toggle {
-            self.toggle_listing(&path);
-        }
-        if let Some((path, obj)) = load {
-            self.request_load(ctx, path, obj);
-        }
     }
 
     fn refresh_thumbnails(&mut self, ctx: &egui::Context) {
@@ -631,10 +490,10 @@ impl ViewerApp {
         });
         for path in dropped {
             if path.is_dir() {
-                self.open_folder(path);
+                self.tree.set_root(path);
             } else {
                 if let Some(parent) = path.parent() {
-                    self.open_folder(parent.to_path_buf());
+                    self.tree.set_root(parent.to_path_buf());
                 }
                 self.request_load(ctx, path, None);
             }
@@ -684,35 +543,4 @@ fn default_folder() -> PathBuf {
     } else {
         cwd
     }
-}
-
-fn read_folder(folder: &Path) -> std::io::Result<Vec<DirEntry>> {
-    let mut entries: Vec<DirEntry> = std::fs::read_dir(folder)?
-        .filter_map(|e| e.ok())
-        .filter_map(|e| {
-            let path = e.path();
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
-                return None;
-            }
-            let is_dir = path.is_dir();
-            let ext = path
-                .extension()
-                .and_then(|x| x.to_str())
-                .map(str::to_ascii_lowercase)
-                .unwrap_or_default();
-            // Show only the *_d.3d half of UE1 vertex-mesh pairs.
-            let browsable = loaders::BROWSABLE_EXTENSIONS.contains(&ext.as_str())
-                && !(ext == "3d" && name.to_ascii_lowercase().ends_with("_a.3d"));
-            (is_dir || browsable).then_some(DirEntry { path, name, is_dir })
-        })
-        .collect();
-    entries.sort_by(|a, b| {
-        b.is_dir.cmp(&a.is_dir).then_with(|| {
-            a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-        })
-    });
-    Ok(entries)
 }

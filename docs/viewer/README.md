@@ -24,8 +24,22 @@ cargo run --release -p unrealizer-viewer -- <package|.gltf>    # open a file
 | UE3 package (`.upk`) | `ue3::read_character` | Skeletal meshes |
 | Converted glTF (`.gltf`/`.glb`) | `gltf` crate | Textured; mapped back to Unreal space |
 
-Expanding a package (▶) lists its SkeletalMesh / StaticMesh / LodMesh
-exports. Drop a file or folder on the window to open it.
+## Content Browser tree
+
+The left panel is a collapsible tree, like the sources panel of the UE5
+Content Browser: folders → packages → the meshes inside each package.
+
+![Content Browser tree](content-tree.png)
+
+- The top root is the folder from the path bar (⬆ goes up a level).
+- **Game installs** lists Unreal games found in the usual Steam libraries
+  (Linux, Flatpak, macOS, Windows) and retail folders such as `C:\UT2004`.
+- Folders and packages are read the first time you expand them, so a full
+  install stays fast. Clicking a package opens its first mesh. Expanding it
+  (▶) lists its SkeletalMesh / StaticMesh / LodMesh exports by name.
+- Right-click a folder or install for **Browse from here**. The search box
+  filters file names in expanded folders.
+- Drop a file or folder on the window to open it.
 
 Not yet: UE4/UE5 meshes and maps (the core has no reader for them yet), BSP
 map geometry, animation playback. A package that the core cannot read shows
@@ -52,6 +66,7 @@ The crate is a library first. The pieces work on their own:
   `ui(ui, frame, &scene)` from any eframe app. Set `keep_camera = true` when
   the tool moves parts and should not re-frame on every edit.
 - `loaders::load(path, object)`: file → `ViewMesh` through the core readers.
+- `browser::ContentTree`: the folder/package tree on its own.
 - `theme::apply(ctx)`: the editor theme, plus `panel_header` and `badge`.
 
 ```rust
@@ -65,4 +80,5 @@ viewport.ui(ui, frame, &scene);
 
 `cargo test -p unrealizer-viewer` covers scene bounds and normals, legacy
 bind poses, camera framing and handedness, grid spacing, mip chains, and
-real-sample loads (UE1 vertex mesh, UE2 static mesh, glTF round trip).
+real-sample loads (UE1 vertex mesh, UE2 static mesh, glTF round trip),
+and the tree's folder filtering, reveal and game-install detection.

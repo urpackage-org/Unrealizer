@@ -2,6 +2,8 @@
 name = "unrealizer-viewer"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "Unreal-styled 3D asset viewer for Unrealizer"
 
 [[bin]]

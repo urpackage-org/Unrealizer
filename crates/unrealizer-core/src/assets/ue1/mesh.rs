@@ -97,11 +97,13 @@ pub(super) fn parse_skeletal_mesh(
         let point_index = w.i_vertex as usize + special_verts as usize;
         let p = points.get(point_index).copied().unwrap_or_default();
         let mut vertex = IrVertex::new([p.x, p.y, p.z], [w.u as f32 / 255.0, w.v as f32 / 255.0]);
-        if let Some(&Some((bone, weight))) = influences.get(point_index) {
-            vertex.influences.push(IrInfluence {
-                bone: bone as u32,
-                weight,
-            });
+        if let Some(infs) = influences.get(point_index) {
+            for &(bone, weight) in infs {
+                vertex.influences.push(IrInfluence {
+                    bone: bone as u32,
+                    weight,
+                });
+            }
         }
         mesh.add_vertex(vertex);
     }
@@ -653,14 +655,14 @@ fn build_skeleton(bones: Vec<IrBone>) -> Result<IrSkeleton> {
     Ok(skeleton)
 }
 
-/// Expand the per-bone `VBoneInfIndex` groupings into one `(bone, weight)` per
-/// point (UE1 vertices have exactly one influence).
+/// Expand the per-bone `VBoneInfIndex` groupings into all `(bone, weight)`
+/// influences per point.
 fn build_influences(
     idx: &[RawBoneInfIndex],
     weights: &[RawBoneInfluence],
     point_count: usize,
-) -> Result<Vec<Option<(usize, f32)>>> {
-    let mut out = vec![None; point_count];
+) -> Result<Vec<Vec<(usize, f32)>>> {
+    let mut out = vec![Vec::new(); point_count];
     for (bone, bi) in idx.iter().enumerate() {
         if bi.number == 0 {
             continue;
@@ -673,7 +675,7 @@ fn build_influences(
             })?;
             let point = w.point_index as usize;
             if point < point_count {
-                out[point] = Some((bone, w.bone_weight as f32 / 65535.0));
+                out[point].push((bone, w.bone_weight as f32 / 65535.0));
             }
         }
     }
@@ -842,5 +844,39 @@ mod tests {
             special_verts: 0,
         };
         assert!(read_dreamcast_lod_tail(&mut r_bad, &mut base_bad).is_err());
+    }
+
+    #[test]
+    fn build_influences_preserves_multi_bone_weights_per_vertex() {
+        let idx = vec![
+            RawBoneInfIndex {
+                weight_index: 0,
+                number: 1,
+                _detail_a: 0,
+                _detail_b: 0,
+            },
+            RawBoneInfIndex {
+                weight_index: 1,
+                number: 1,
+                _detail_a: 0,
+                _detail_b: 0,
+            },
+        ];
+        let weights = vec![
+            RawBoneInfluence {
+                point_index: 0,
+                bone_weight: 32768,
+            },
+            RawBoneInfluence {
+                point_index: 0,
+                bone_weight: 32767,
+            },
+        ];
+        let out = build_influences(&idx, &weights, 1).unwrap();
+        assert_eq!(out[0].len(), 2);
+        assert_eq!(out[0][0].0, 0);
+        assert_eq!(out[0][1].0, 1);
+        assert!((out[0][0].1 - (32768.0 / 65535.0)).abs() < 1e-4);
+        assert!((out[0][1].1 - (32767.0 / 65535.0)).abs() < 1e-4);
     }
 }

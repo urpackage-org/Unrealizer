@@ -197,18 +197,22 @@ fn build_sequence(
         };
 
         let key_count = track.key_time.len();
-        let count = if key_count == 0 { 1 } else { key_count };
+        let count = if key_count == 0 {
+            track.key_quat.len().max(track.key_pos.len()).max(1)
+        } else {
+            key_count
+        };
         let mut times = Vec::with_capacity(count);
         let mut rotations = Vec::with_capacity(count);
         let mut translations = Vec::with_capacity(count);
 
         for k in 0..count {
-            let frame = if key_count == 0 {
-                0.0
+            let t = if key_count == 0 {
+                k as f32 / seq.rate.max(0.001)
             } else {
-                track.key_time[k]
+                track.key_time[k] * time_scale / seq.rate.max(0.001)
             };
-            times.push(frame * time_scale / seq.rate.max(0.001));
+            times.push(t);
             if !track.key_quat.is_empty() {
                 rotations.push(track.key_quat[k.min(track.key_quat.len() - 1)].into());
             }
@@ -241,5 +245,74 @@ impl From<FVector> for [f32; 3] {
     fn from(v: FVector) -> Self {
         // UE1 X-mirror for animation positions.
         [-v.x, v.y, v.z]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::IrBone;
+
+    #[test]
+    fn build_sequence_generates_uniform_times_when_key_time_is_empty() {
+        let mut skeleton = IrSkeleton::new();
+        skeleton.add_bone(IrBone {
+            name: "Root".into(),
+            parent: -1,
+            bind_translation: [0.0; 3],
+            bind_rotation: [0.0, 0.0, 0.0, 1.0],
+            bind_scale: [1.0; 3],
+        });
+        let seq = RawAnimSeq {
+            name: "Idle".into(),
+            _start_frame: 0,
+            num_frames: 2,
+            rate: 10.0,
+            notifies: Vec::new(),
+        };
+        let motion = RawMotionChunk {
+            track_time: 2.0,
+            _start_bone: 0,
+            _flags: 0,
+            _bone_indices: Vec::new(),
+            anim_tracks: vec![RawAnalogTrack {
+                _flags: 0,
+                key_quat: vec![
+                    FQuat {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0,
+                        w: 1.0,
+                    },
+                    FQuat {
+                        x: 0.0,
+                        y: 0.5,
+                        z: 0.0,
+                        w: 0.866,
+                    },
+                ],
+                key_pos: Vec::new(),
+                key_time: Vec::new(),
+            }],
+            _root_track: RawAnalogTrack {
+                _flags: 0,
+                key_quat: Vec::new(),
+                key_pos: Vec::new(),
+                key_time: Vec::new(),
+            },
+        };
+        let out = build_sequence(
+            &seq,
+            &motion,
+            &[RawNamedBone {
+                name: "Root".into(),
+                _flags: 0,
+                _parent: -1,
+            }],
+            &skeleton,
+        );
+        assert_eq!(out.tracks.len(), 1);
+        assert_eq!(out.tracks[0].times, vec![0.0, 0.1]);
+        assert_eq!(out.tracks[0].rotations.len(), 2);
     }
 }

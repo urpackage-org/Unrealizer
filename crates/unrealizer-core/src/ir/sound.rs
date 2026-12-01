@@ -22,8 +22,34 @@ pub enum AudioFormat {
     Mod,
     /// MPEG audio (`ID3` tag or frame sync).
     Mp3,
-    /// Anything else, kept as raw bytes (console XMA/MSF, Bink Audio, ...).
+    /// Sony MSF console audio stream (PS3 UE3 `SoundNodeWave`).
+    Msf,
+    /// UE3 Xbox 360 `FXMAInfo` container (`fmt_sz`, `seek_sz`, `data_sz` + XMA2).
+    Xma,
+    /// Anything else, kept as raw bytes (Bink Audio, ...).
     Unknown,
+}
+
+fn is_ue3_xma2(data: &[u8]) -> bool {
+    if data.len() < 56 {
+        return false;
+    }
+    let u32_be = |o: usize| u32::from_be_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
+    let fmt_sz = u32_be(0) as usize;
+    let seek_sz = u32_be(4) as usize;
+    let data_sz = u32_be(8) as usize;
+    let Some(total) = 12usize
+        .checked_add(fmt_sz)
+        .and_then(|n| n.checked_add(seek_sz))
+        .and_then(|n| n.checked_add(data_sz))
+    else {
+        return false;
+    };
+    (44..=256).contains(&fmt_sz)
+        && data_sz > 0
+        && total == data.len()
+        && matches!(data[12], 3 | 4)
+        && data[13] >= 1
 }
 
 impl AudioFormat {
@@ -45,6 +71,10 @@ impl AudioFormat {
             .any(|m| at(1080, *m))
         {
             AudioFormat::Mod
+        } else if data.len() >= 64 && at(0, b"MSF") && matches!(data[3], 1..=4 | b'C') {
+            AudioFormat::Msf
+        } else if is_ue3_xma2(data) {
+            AudioFormat::Xma
         } else if at(0, b"ID3") || (data.len() > 1 && data[0] == 0xFF && data[1] & 0xE0 == 0xE0) {
             AudioFormat::Mp3
         } else {
@@ -62,6 +92,8 @@ impl AudioFormat {
             AudioFormat::Xm => "xm",
             AudioFormat::Mod => "mod",
             AudioFormat::Mp3 => "mp3",
+            AudioFormat::Msf => "msf",
+            AudioFormat::Xma => "xma",
             AudioFormat::Unknown => "bin",
         }
     }
@@ -115,5 +147,19 @@ mod tests {
         assert_eq!(AudioFormat::detect(b"nothing"), AudioFormat::Unknown);
         assert!(AudioFormat::S3m.is_tracker());
         assert!(!AudioFormat::Ogg.is_tracker());
+
+        let mut msf = vec![0u8; 64];
+        msf[..4].copy_from_slice(b"MSF\x02");
+        assert_eq!(AudioFormat::detect(&msf), AudioFormat::Msf);
+        assert_eq!(AudioFormat::Msf.extension(), "msf");
+
+        let mut xma = vec![0u8; 12 + 44 + 8 + 16];
+        xma[0..4].copy_from_slice(&44u32.to_be_bytes());
+        xma[4..8].copy_from_slice(&8u32.to_be_bytes());
+        xma[8..12].copy_from_slice(&16u32.to_be_bytes());
+        xma[12] = 4;
+        xma[13] = 1;
+        assert_eq!(AudioFormat::detect(&xma), AudioFormat::Xma);
+        assert_eq!(AudioFormat::Xma.extension(), "xma");
     }
 }

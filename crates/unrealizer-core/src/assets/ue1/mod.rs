@@ -39,11 +39,58 @@ fn find_export<'a>(pkg: &'a Package, class: &str) -> Result<&'a ExportEntry> {
         })
 }
 
+fn is_anim_class(class: &str) -> bool {
+    class.eq_ignore_ascii_case("MeshAnimation") || class.eq_ignore_ascii_case("Animation")
+}
+
+/// Returns `true` if `pkg` contains a matching UE1 `SkeletalMesh` export
+/// (for `--asset` if specified, or any `SkeletalMesh` when the package has no
+/// vertex `LodMesh`/`Mesh` exports).
+pub fn has_skeletal_mesh(pkg: &Package, mesh_name: Option<&str>) -> bool {
+    match mesh_name {
+        Some(name) => pkg.exports.iter().any(|e| {
+            e.object_name.eq_ignore_ascii_case(name)
+                && export_class_name(pkg, e).eq_ignore_ascii_case("SkeletalMesh")
+        }),
+        None => {
+            let has_skel = pkg
+                .exports
+                .iter()
+                .any(|e| export_class_name(pkg, e).eq_ignore_ascii_case("SkeletalMesh"));
+            let has_vert = pkg
+                .exports
+                .iter()
+                .any(|e| VERTEX_MESH_CLASSES.contains(&export_class_name(pkg, e).as_str()));
+            has_skel && !has_vert
+        }
+    }
+}
+
 /// Read a complete UE1 character closure from a package (skeletal mesh plus its
 /// referenced animation, if present). `data` is the raw package byte stream the
 /// export offsets index into.
 pub fn read_character(pkg: &Package, data: &[u8]) -> Result<IrCharacter> {
-    let mesh_export = find_export(pkg, "SkeletalMesh")?;
+    read_character_named(pkg, data, None)
+}
+
+/// Read a named UE1 `SkeletalMesh` (or the first one when `mesh_name` is `None`)
+/// together with its referenced `MeshAnimation`/`Animation` sequences.
+pub fn read_character_named(
+    pkg: &Package,
+    data: &[u8],
+    mesh_name: Option<&str>,
+) -> Result<IrCharacter> {
+    let mesh_export = match mesh_name {
+        Some(name) => pkg
+            .exports
+            .iter()
+            .find(|e| {
+                e.object_name.eq_ignore_ascii_case(name)
+                    && export_class_name(pkg, e).eq_ignore_ascii_case("SkeletalMesh")
+            })
+            .ok_or_else(|| ParseError::MissingExport { name: name.into() })?,
+        None => find_export(pkg, "SkeletalMesh")?,
+    };
     let (mesh, animation_ref) = mesh::parse_skeletal_mesh(pkg, mesh_export, data)?;
 
     let mut character = IrCharacter::new(mesh.name.clone());
@@ -51,16 +98,34 @@ pub fn read_character(pkg: &Package, data: &[u8]) -> Result<IrCharacter> {
     character.mesh = mesh.clone();
     character.sync_mesh_skeleton();
 
-    // Resolve the referenced UMeshAnimation (positive = export index).
+    // Resolve the referenced UMeshAnimation / UAnimation (positive = 1-based export index).
     if animation_ref > 0 {
         let anim_index = (animation_ref - 1) as usize;
-        if anim_index < pkg.exports.len() {
-            let anim_export = &pkg.exports[anim_index];
+        if let Some(anim_export) = pkg.exports.get(anim_index) {
             let class = export_class_name(pkg, anim_export);
-            if class.eq_ignore_ascii_case("MeshAnimation") {
+            if is_anim_class(&class) {
                 character.animations =
                     anim::parse_animations(pkg, anim_export, data, &character.skeleton)?;
             }
+        }
+    }
+    if character.animations.is_empty() {
+        let mut best: Option<(usize, Vec<_>)> = None;
+        for anim_export in pkg
+            .exports
+            .iter()
+            .filter(|e| is_anim_class(&export_class_name(pkg, e)))
+        {
+            if let Ok(seqs) = anim::parse_animations(pkg, anim_export, data, &character.skeleton) {
+                // `parse_animations` keeps only tracks whose bone name exists in `character.skeleton`.
+                let max_tracks = seqs.iter().map(|s| s.tracks.len()).max().unwrap_or(0);
+                if max_tracks > 0 && best.as_ref().is_none_or(|(n, _)| max_tracks > *n) {
+                    best = Some((max_tracks, seqs));
+                }
+            }
+        }
+        if let Some((_, seqs)) = best {
+            character.animations = seqs;
         }
     }
 
@@ -72,4 +137,16 @@ pub fn read_skeletal_mesh(pkg: &Package, data: &[u8]) -> Result<crate::ir::IrSke
     let export = find_export(pkg, "SkeletalMesh")?;
     let (mesh, _) = mesh::parse_skeletal_mesh(pkg, export, data)?;
     Ok(mesh)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_animation_class_aliases() {
+        assert!(is_anim_class("MeshAnimation"));
+        assert!(is_anim_class("Animation"));
+        assert!(!is_anim_class("SkeletalMesh"));
+    }
 }

@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{bail, Context};
 use unrealizer_core::assets::sound;
@@ -103,6 +104,8 @@ fn write_sound(s: &IrSound, dest: &Path, to_wav: bool) -> anyhow::Result<()> {
         s.data.clone()
     } else if s.format.is_tracker() {
         render_tracker(s)?
+    } else if matches!(s.format, AudioFormat::Msf | AudioFormat::Xma) {
+        transcode_console_to_wav(s)?
     } else {
         audio::to_wav(s)?
     };
@@ -120,21 +123,82 @@ fn write_sound(s: &IrSound, dest: &Path, to_wav: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+struct TempWorkDir(PathBuf);
+
+impl TempWorkDir {
+    fn new(prefix: &str) -> anyhow::Result<Self> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir)?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempWorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn transcode_console_to_wav(s: &IrSound) -> anyhow::Result<Vec<u8>> {
+    let dir = TempWorkDir::new("unrealizer-console-audio")?;
+    let (in_name, in_bytes) = match s.format {
+        AudioFormat::Msf => ("input.msf", s.data.clone()),
+        AudioFormat::Xma => ("input.wav", audio::wrap_ue3_xma2_to_riff(&s.data)?),
+        other => anyhow::bail!("unsupported console audio format {}", other.extension()),
+    };
+    let in_path = dir.path().join(in_name);
+    let wav_path = dir.path().join("output.wav");
+    std::fs::write(&in_path, &in_bytes)?;
+    let status = Command::new("ffmpeg")
+        .stdin(std::process::Stdio::null())
+        .args(["-nostdin", "-loglevel", "error", "-y", "-i"])
+        .arg(&in_path)
+        .args(["-acodec", "pcm_s16le"])
+        .arg(&wav_path)
+        .status()
+        .with_context(|| {
+            format!(
+                "{}: decoding {} audio to WAV requires ffmpeg on PATH",
+                s.name,
+                s.format.extension()
+            )
+        })?;
+    if !status.success() {
+        anyhow::bail!(
+            "{}: ffmpeg failed to decode {} audio to WAV (export without --wav to keep raw .{})",
+            s.name,
+            s.format.extension(),
+            s.format.extension()
+        );
+    }
+    std::fs::read(&wav_path).map_err(anyhow::Error::from)
+}
+
 /// Render a tracker module to WAV with `openmpt123` or `ffmpeg` (libopenmpt
 /// build), whichever is installed. Neither ships with Unrealizer.
 fn render_tracker(s: &IrSound) -> anyhow::Result<Vec<u8>> {
-    let dir = std::env::temp_dir().join(format!("unrealizer-music-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
-    let module = dir.join(format!("{}.{}", s.name, s.format.extension()));
+    let dir = TempWorkDir::new("unrealizer-music")?;
+    let module = dir
+        .path()
+        .join(format!("{}.{}", s.name, s.format.extension()));
     std::fs::write(&module, &s.data)?;
-    let wav: PathBuf = dir.join(format!("{}.wav", s.name));
+    let wav: PathBuf = dir.path().join(format!("{}.wav", s.name));
     let rendered = Command::new("openmpt123")
         .args(["--batch", "--quiet", "--force", "--render"])
         .arg(&module)
         .status()
         .is_ok_and(|st| st.success())
         && std::fs::rename(
-            dir.join(format!(
+            dir.path().join(format!(
                 "{}.wav",
                 module.file_name().unwrap().to_string_lossy()
             )),
@@ -147,7 +211,7 @@ fn render_tracker(s: &IrSound) -> anyhow::Result<Vec<u8>> {
             .arg(&wav)
             .status()
             .is_ok_and(|st| st.success());
-    let result = if rendered {
+    if rendered {
         std::fs::read(&wav).map_err(anyhow::Error::from)
     } else {
         Err(anyhow::anyhow!(
@@ -155,7 +219,5 @@ fn render_tracker(s: &IrSound) -> anyhow::Result<Vec<u8>> {
             s.name,
             s.format.extension()
         ))
-    };
-    let _ = std::fs::remove_dir_all(&dir);
-    result
+    }
 }

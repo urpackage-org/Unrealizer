@@ -34,5 +34,7 @@ Sound deserialization, .umx tracker module handling, codec conversion.
 ## Audit
 
 - Extract a UT99 .uax sound, export to WAV, verify playback — **pass** (`AmbOutside.uax` → RIFF WAVE via `unrealizer export-sound`)
-- Extract a .umx tracker module, verify format detection, render to WAV — **partial**: `Chizra1.umx` detects as S3M. Render-to-WAV (openmpt) not started.
-- Convert UE1 sound to UE4 SoundWave, verify import in editor — **not started** (WAV interchange is the v1 path).
+- Extract a .umx tracker module, verify format detection, render to WAV — **pass** (`Chizra1.umx` → `.s3m`; `export-sound --wav` renders 237 s stereo WAV through `openmpt123`/`ffmpeg` when installed)
+- UE2 `.uax` (v120) and UE3 `SoundNodeWave` extraction — **pass** for UE2 (`PlayerFootSteps.uax`); UE3 covered by a synthetic unit test only (no UT3 sound sample in `test-assets/`)
+- WAV/OGG → UT99/UT2004 `.uax` (`pack-sound`) — **pass** in round-trip tests; in-game load **not yet checked**
+- Convert UE1 sound to UE4 SoundWave, verify import in editor — **not started** (WAV interchange is the v1 path: UE5 imports the exported WAV directly).

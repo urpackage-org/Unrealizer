@@ -21,5 +21,6 @@ pub mod ir;
 pub mod mixer;
 pub mod package;
 pub mod recipe_file;
+pub mod script;
 
 pub use error::{ParseError, Result};

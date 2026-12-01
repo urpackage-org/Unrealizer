@@ -122,6 +122,31 @@ fn copy_vertex(mesh: &mut IrSkeletalMesh, src: usize, dst: usize) {
     d.influences = s.influences;
 }
 
+/// Remove triangles that welding collapsed (two corners now at the same
+/// position), keeping each section's range. Returns how many were removed.
+/// UT2004's mesh import drops these itself with a warning per face.
+pub fn drop_collapsed_triangles(mesh: &mut IrSkeletalMesh) -> usize {
+    let pos = |i: u32| mesh.vertices[i as usize].position.map(f32::to_bits);
+    let mut indices = Vec::with_capacity(mesh.indices.len());
+    let mut sections = mesh.sections.clone();
+    for s in &mut sections {
+        let start = indices.len() as u32;
+        let range = s.first_index as usize..(s.first_index + s.index_count) as usize;
+        for tri in mesh.indices[range].chunks_exact(3) {
+            let [a, b, c] = [pos(tri[0]), pos(tri[1]), pos(tri[2])];
+            if a != b && b != c && a != c {
+                indices.extend_from_slice(tri);
+            }
+        }
+        s.first_index = start;
+        s.index_count = indices.len() as u32 - start;
+    }
+    let removed = (mesh.indices.len() - indices.len()) / 3;
+    mesh.indices = indices;
+    mesh.sections = sections;
+    removed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,5 +239,39 @@ mod tests {
             }
         );
         assert_eq!(m.vertices[4].position, [0.0, 0.0, 1.5]);
+    }
+
+    #[test]
+    fn collapsed_triangles_are_removed_per_section() {
+        let mut m = IrSkeletalMesh::new("m");
+        for p in [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+        ] {
+            m.add_vertex(vert(p, 0));
+        }
+        // Section 0: one good triangle, one with corners 1 and 3 coincident.
+        // Section 1: one good triangle.
+        m.indices = vec![0, 1, 2, 0, 1, 3, 2, 1, 0];
+        m.sections = vec![
+            crate::ir::IrMeshSection {
+                material_index: 0,
+                first_index: 0,
+                index_count: 6,
+            },
+            crate::ir::IrMeshSection {
+                material_index: 1,
+                first_index: 6,
+                index_count: 3,
+            },
+        ];
+        assert_eq!(drop_collapsed_triangles(&mut m), 1);
+        assert_eq!(m.indices, [0, 1, 2, 2, 1, 0]);
+        assert_eq!(
+            (m.sections[1].first_index, m.sections[1].index_count),
+            (3, 3)
+        );
     }
 }

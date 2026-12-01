@@ -1,23 +1,95 @@
 use unrealizer_core::assets::sound;
-use unrealizer_core::ir::TrackerFormat;
+use unrealizer_core::codecs::audio::parse_wav;
+use unrealizer_core::convert::write::uax::{write_uax, UaxSound, UaxTarget};
+use unrealizer_core::ir::AudioFormat;
 use unrealizer_core::package::Package;
 
-#[test]
-fn extracts_wav_from_real_ue1_uax() {
+fn open(rel: &str) -> (Package, Vec<u8>) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-assets/ue1/AmbOutside.uax");
+        .join("../../test-assets")
+        .join(rel);
     let bytes = std::fs::read(&path).unwrap();
-    let pkg = Package::parse(&bytes).unwrap();
-    let sound = sound::read_first_sound(&pkg, &bytes).expect("extract WAV");
-    assert_eq!(&sound.wav[..4], b"RIFF");
-    assert_eq!(&sound.wav[8..12], b"WAVE");
-    assert!(sound.wav.len() > 44);
+    (Package::parse(&bytes).unwrap(), bytes)
+}
+
+/// Every sound in a package parses structurally and ends exactly at the
+/// lazy array's recorded end (checked inside the reader).
+fn all_sounds(rel: &str) -> Vec<unrealizer_core::ir::IrSound> {
+    let (pkg, bytes) = open(rel);
+    sound::sound_exports(&pkg)
+        .into_iter()
+        .map(|i| sound::read_sound_export(&pkg, i, &bytes, None).unwrap())
+        .collect()
 }
 
 #[test]
-fn detects_s3m_in_real_ue1_umx() {
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue1/Chizra1.umx");
-    let bytes = std::fs::read(&path).unwrap();
-    assert_eq!(TrackerFormat::detect(&bytes), TrackerFormat::S3m);
+fn extracts_every_wav_from_real_ue1_uax() {
+    let sounds = all_sounds("ue1/AmbOutside.uax");
+    assert!(sounds.len() > 80);
+    for s in &sounds {
+        assert_eq!(s.format, AudioFormat::Wav, "{}", s.name);
+        let info = parse_wav(&s.data).unwrap();
+        assert_eq!(info.format_tag, 1);
+        assert!(info.duration_secs() > 0.0);
+    }
+}
+
+#[test]
+fn extracts_every_wav_from_real_ue2_uax() {
+    let sounds = all_sounds("ue2/PlayerFootSteps.uax");
+    let names: Vec<_> = sounds.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["MetalStep2", "MetalStep1", "MetalStep4", "MetalStep3"]
+    );
+    assert!(sounds
+        .iter()
+        .all(|s| s.format == AudioFormat::Wav && s.class == "Sound"));
+}
+
+#[test]
+fn extracts_s3m_module_from_real_ue1_umx() {
+    let sounds = all_sounds("ue1/Chizra1.umx");
+    assert_eq!(sounds.len(), 1);
+    assert_eq!(sounds[0].class, "Music");
+    assert_eq!(sounds[0].format, AudioFormat::S3m);
+    assert_eq!(&sounds[0].data[..6], b"Chizra");
+}
+
+#[test]
+fn real_ue2_sounds_repack_into_ut99_and_ut2004_packages() {
+    let sounds = all_sounds("ue2/PlayerFootSteps.uax");
+    let input: Vec<_> = sounds
+        .iter()
+        .map(|s| UaxSound {
+            name: &s.name,
+            wav: &s.data,
+        })
+        .collect();
+    for target in [UaxTarget::Ut99, UaxTarget::Ut2004] {
+        let bytes = write_uax(target, Some("Metal"), &input).unwrap();
+        let pkg = Package::parse(&bytes).unwrap();
+        for s in &sounds {
+            let back = sound::read_sound_by_name(&pkg, &s.name, &bytes, None).unwrap();
+            assert_eq!(back.data, s.data);
+        }
+    }
+}
+
+#[test]
+fn decodes_ogg_vorbis_to_pcm_wav() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-assets/audio/sine440.ogg");
+    let ogg = std::fs::read(path).unwrap();
+    let wav = unrealizer_core::codecs::audio::ogg_vorbis_to_wav(&ogg).unwrap();
+    let info = parse_wav(&wav).unwrap();
+    assert_eq!(
+        (info.channels, info.sample_rate, info.bits_per_sample),
+        (1, 22050, 16)
+    );
+    assert!(
+        (info.duration_secs() - 0.5).abs() < 0.02,
+        "{}",
+        info.duration_secs()
+    );
 }

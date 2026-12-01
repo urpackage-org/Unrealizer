@@ -163,7 +163,7 @@ fn read_cooked_property_list(
 
 /// Read an `FByteBulkData`: `None` when the payload is not in this archive
 /// (stored in a `.tfc` texture file cache, or unused).
-fn read_bulk_payload(r: &mut BinaryReader) -> Result<Option<Vec<u8>>> {
+pub(crate) fn read_bulk_payload(r: &mut BinaryReader) -> Result<Option<Vec<u8>>> {
     let flags = r.read_u32()?;
     let element_count = r.read_i32()?;
     let size_on_disk = r.read_i32()?;

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
-use unrealizer_core::assets::sound::read_sound;
+use unrealizer_core::assets::sound::read_sound_export;
 use unrealizer_core::diagnose::{self, export_kinds, ExportKind, PackageContents, Problem};
 use unrealizer_core::package::{EngineGeneration, Package};
 
@@ -842,10 +842,11 @@ fn convert_items(pkg: &Package, raw: &[u8], src: &Path, output: &Path, result: &
                 Ok(())
             }),
             ExportKind::Sound => item(result, &format!("sound {name}"), || {
-                let sound = read_sound(pkg, export, raw)?;
+                let sound = read_sound_export(pkg, index, raw, None)?;
                 let dir = output.join("sounds");
                 std::fs::create_dir_all(&dir)?;
-                std::fs::write(dir.join(format!("{file}.wav")), &sound.wav)?;
+                let ext = sound.format.extension();
+                std::fs::write(dir.join(format!("{file}.{ext}")), &sound.data)?;
                 Ok(())
             }),
             ExportKind::ProceduralTexture => procedural += 1,

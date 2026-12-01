@@ -4,6 +4,7 @@
 //! skeleton. Older-engine writers (UE1/UE2/UE3) and full binary layouts come
 //! as the convert directions are implemented.
 
+pub mod uax;
 pub mod ue45;
 
 use std::path::Path;

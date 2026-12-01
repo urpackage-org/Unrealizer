@@ -10,7 +10,8 @@
 //!
 //! Package paths may start with a game id (`ut2004:Animations/HumanFemaleA.ukx`),
 //! which resolves against that game's install instead of the author's disk.
-//! A bare `MixRecipe` (no envelope) still loads, as an untitled character.
+//! A bare `MixRecipe` (no envelope) still loads, as an untitled character;
+//! a bare weapon recipe loads as a weapon.
 
 use std::path::{Path, PathBuf};
 
@@ -18,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ParseError, Result};
 use crate::games::{Game, GameInstall};
+use crate::mixer::weapon::WeaponRecipe;
 use crate::mixer::MixRecipe;
 
 /// Envelope version this build reads and writes.
@@ -65,9 +67,22 @@ pub struct RecipeFile {
 }
 
 impl RecipeFile {
-    /// Parse an envelope, or a bare `MixRecipe` (wrapped as a character).
+    /// Parse an envelope, or a bare `MixRecipe` / `WeaponRecipe` (wrapped
+    /// as a character or weapon).
     pub fn parse(text: &str) -> Result<RecipeFile> {
         let value: serde_json::Value = serde_json::from_str(text).map_err(invalid)?;
+        if value.get("unrealizer_recipe").is_none() && is_bare_weapon(&value) {
+            let weapon: WeaponRecipe = serde_json::from_value(value.clone()).map_err(invalid)?;
+            return Ok(RecipeFile {
+                unrealizer_recipe: RECIPE_FORMAT_VERSION,
+                kind: RecipeKind::Weapon,
+                meta: RecipeMeta {
+                    title: weapon.name,
+                    ..Default::default()
+                },
+                recipe: value,
+            });
+        }
         if value.get("unrealizer_recipe").is_none() {
             let mix: MixRecipe = serde_json::from_value(value.clone()).map_err(invalid)?;
             return Ok(RecipeFile {
@@ -95,6 +110,17 @@ impl RecipeFile {
         if self.kind != RecipeKind::Character {
             return Err(ParseError::Unsupported(format!(
                 "a {:?} recipe is not a character recipe",
+                self.kind
+            )));
+        }
+        serde_json::from_value(self.recipe.clone()).map_err(invalid)
+    }
+
+    /// The weapon recipe, or an error for other kinds.
+    pub fn weapon(&self) -> Result<WeaponRecipe> {
+        if self.kind != RecipeKind::Weapon {
+            return Err(ParseError::Unsupported(format!(
+                "a {:?} recipe is not a weapon recipe",
                 self.kind
             )));
         }
@@ -236,6 +262,20 @@ pub fn resolve_paths(
     err.map_or(Ok(()), Err)
 }
 
+/// A bare recipe is a weapon's when it says so or has weapon-only keys
+/// (fire modes, projectiles, or picks that list `parts` instead of `regions`).
+fn is_bare_weapon(value: &serde_json::Value) -> bool {
+    if let Some(kind) = value.get("kind").and_then(|k| k.as_str()) {
+        return kind == "weapon";
+    }
+    value.get("fire_modes").is_some()
+        || value.get("projectiles").is_some()
+        || value
+            .get("parts")
+            .and_then(|p| p.as_array())
+            .is_some_and(|picks| picks.iter().any(|p| p.get("parts").is_some()))
+}
+
 fn invalid(e: serde_json::Error) -> ParseError {
     ParseError::InvalidData {
         offset: 0,
@@ -275,6 +315,29 @@ mod tests {
             .unwrap();
         assert_eq!(f.meta.title, "X");
         assert!(f.check().is_empty());
+    }
+
+    #[test]
+    fn bare_weapon_recipe_loads_as_a_weapon() {
+        let text = r#"{"name":"W","base":"a","parts":[{"source":"b","parts":["barrel"]}],
+            "sources":{"a":{"package":"ut99:System/UPak.u","class":"CARifle"},
+                       "b":{"package":"b.u","asset":"RL1st"}},
+            "projectiles":{"r":{"package":"b.u","class":"UPakRocket"}}}"#;
+        let mut f = RecipeFile::parse(text).unwrap();
+        assert_eq!(f.kind, RecipeKind::Weapon);
+        assert_eq!(f.meta.title, "W");
+        assert!(f.character().is_err());
+        let install = GameInstall {
+            game: Game::Ut99,
+            root: PathBuf::from("/games/ut99"),
+        };
+        resolve_paths(&mut f, Path::new("/recipes"), &[install]).unwrap();
+        let w = f.weapon().unwrap();
+        assert_eq!(
+            w.sources["a"].package,
+            Path::new("/games/ut99/System/UPak.u")
+        );
+        assert_eq!(w.projectiles["r"].package, Path::new("/recipes/b.u"));
     }
 
     #[test]

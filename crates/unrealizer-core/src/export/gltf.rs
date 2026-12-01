@@ -223,6 +223,37 @@ pub fn export_level(
     bin_uri: &str,
     texture_dir: &str,
 ) -> Result<GltfDocument> {
+    export_level_with_lights(
+        name,
+        world_meshes,
+        placed_meshes,
+        actors,
+        &[],
+        slot_materials,
+        slot_textures,
+        slot_normals,
+        bin_uri,
+        texture_dir,
+    )
+}
+
+/// Same as [`export_level`], plus punctual lights emitted via glTF's
+/// `KHR_lights_punctual` extension (Point, Spot, Directional).
+#[allow(clippy::too_many_arguments)]
+pub fn export_level_with_lights(
+    name: &str,
+    world_meshes: &[IrSkeletalMesh],
+    placed_meshes: &[IrSkeletalMesh],
+    actors: &[(crate::ir::IrActor, Option<usize>)],
+    lights: &[crate::ir::IrLight],
+    slot_materials: &[Option<IrMaterial>],
+    slot_textures: &[Option<IrTexture>],
+    slot_normals: &[Option<IrTexture>],
+    bin_uri: &str,
+    texture_dir: &str,
+) -> Result<GltfDocument> {
+    use crate::ir::IrLightKind;
+
     let mut doc = Document::new(bin_uri);
     doc.nodes.push(GltfNode {
         name: Some(name.to_string()),
@@ -259,9 +290,100 @@ pub fn export_level(
             ..Default::default()
         });
     }
+
+    let sanitize = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+    let mut punctual_lights = Vec::new();
+    for light in lights {
+        let kind_str = match light.kind {
+            IrLightKind::Point => "point",
+            IrLightKind::Spot => "spot",
+            IrLightKind::Directional => "directional",
+            IrLightKind::Sky => continue,
+        };
+        let light_idx = punctual_lights.len();
+        let color = light.color.map(|c| sanitize(c, 1.0).clamp(0.0, 1.0));
+        let intensity = sanitize(light.intensity, 1.0).max(0.0);
+        let radius = sanitize(light.radius, 0.0).max(0.0);
+        let mut entry = serde_json::json!({
+            "name": light.name,
+            "type": kind_str,
+            "color": color,
+            "intensity": intensity,
+        });
+        if matches!(light.kind, IrLightKind::Point | IrLightKind::Spot) && radius > 0.0 {
+            entry["range"] = serde_json::json!(radius * UNREAL_TO_GLTF_SCALE);
+        }
+        if light.kind == IrLightKind::Spot {
+            let outer = sanitize(light.outer_cone_deg, 44.0)
+                .clamp(0.1, 89.9)
+                .to_radians();
+            let inner = sanitize(light.inner_cone_deg, 0.0)
+                .clamp(0.0, 89.8)
+                .to_radians()
+                .min(outer * 0.999);
+            entry["spot"] = serde_json::json!({
+                "innerConeAngle": inner,
+                "outerConeAngle": outer,
+            });
+        }
+        punctual_lights.push(entry);
+
+        let rotation = matches!(light.kind, IrLightKind::Spot | IrLightKind::Directional)
+            .then(|| light_rotator_to_gltf_quat(light.rotation));
+        children.push(doc.nodes.len() as u32);
+        doc.nodes.push(GltfNode {
+            name: Some(light.name.clone()),
+            translation: Some(transform_position(light.location)),
+            rotation,
+            extras: Some(serde_json::json!({ "class": light.class })),
+            extensions: Some(serde_json::json!({
+                "KHR_lights_punctual": { "light": light_idx }
+            })),
+            ..Default::default()
+        });
+    }
+    if !punctual_lights.is_empty() {
+        if !doc
+            .extensions_used
+            .iter()
+            .any(|e| e == "KHR_lights_punctual")
+        {
+            doc.extensions_used.push("KHR_lights_punctual".to_string());
+        }
+        let root_ext = doc.extensions.get_or_insert_with(|| serde_json::json!({}));
+        if let Some(obj) = root_ext.as_object_mut() {
+            obj.insert(
+                "KHR_lights_punctual".to_string(),
+                serde_json::json!({ "lights": punctual_lights }),
+            );
+        }
+    }
+
     doc.nodes[0].children = (!children.is_empty()).then_some(children);
     doc.add_slot_materials(slot_materials, slot_textures, slot_normals, texture_dir);
     Ok(doc.finish(stats))
+}
+
+fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+/// Orientation for glTF `KHR_lights_punctual` nodes: glTF lights shine along
+/// `-Z`, whereas Unreal lights shine along `+X`. Composes `-90°` around `+Y`
+/// (`-Z -> +X`) before applying the actor's glTF rotation.
+fn light_rotator_to_gltf_quat(rotation: [i32; 3]) -> [f32; 4] {
+    let q_minus_z_to_plus_x = [
+        0.0,
+        -std::f32::consts::FRAC_1_SQRT_2,
+        0.0,
+        std::f32::consts::FRAC_1_SQRT_2,
+    ];
+    quat_mul(rotator_to_gltf_quat(rotation), q_minus_z_to_plus_x)
 }
 
 /// An Unreal `FRotator` as a glTF-space quaternion `(x, y, z, w)`: the
@@ -322,8 +444,10 @@ fn alpha_mode_for(blend_mode: BlendMode) -> &'static str {
     }
 }
 
+const UNREAL_TO_GLTF_SCALE: f32 = 0.01;
+
 fn transform_position(p: [f32; 3]) -> [f32; 3] {
-    [p[0], p[2], p[1]].map(|v| v * 0.01)
+    [p[0], p[2], p[1]].map(|v| v * UNREAL_TO_GLTF_SCALE)
 }
 
 fn transform_rotation(q: [f32; 4], conjugate_root: bool) -> [f32; 4] {
@@ -363,6 +487,10 @@ struct GltfRoot {
     accessors: Vec<GltfAccessor>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     animations: Vec<GltfAnimation>,
+    #[serde(rename = "extensionsUsed", skip_serializing_if = "Vec::is_empty")]
+    extensions_used: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extensions: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -394,6 +522,8 @@ struct GltfNode {
     scale: Option<[f32; 3]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     extras: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extensions: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -561,6 +691,8 @@ struct Document {
     skins: Vec<GltfSkin>,
     animations: Vec<GltfAnimation>,
     bin_uri: String,
+    extensions_used: Vec<String>,
+    extensions: Option<serde_json::Value>,
 }
 
 impl Document {
@@ -578,6 +710,8 @@ impl Document {
             skins: Vec::new(),
             animations: Vec::new(),
             bin_uri: bin_uri.to_string(),
+            extensions_used: Vec::new(),
+            extensions: None,
         }
     }
 
@@ -1045,6 +1179,8 @@ impl Document {
             buffer_views: self.buffer_views,
             accessors: self.accessors,
             animations: self.animations,
+            extensions_used: self.extensions_used,
+            extensions: self.extensions,
         };
         let json = serde_json::to_string_pretty(&root).expect("glTF JSON serialization");
         GltfDocument {
@@ -1214,5 +1350,97 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn export_level_with_lights_emits_khr_lights_punctual_and_aligns_minus_z() {
+        use crate::ir::{IrLight, IrLightKind};
+
+        let rot_q = |q: [f32; 4], v: [f32; 3]| {
+            let m = crate::ir::math::quat_to_matrix(q);
+            [
+                m[0] * v[0] + m[4] * v[1] + m[8] * v[2],
+                m[1] * v[0] + m[5] * v[1] + m[9] * v[2],
+                m[2] * v[0] + m[6] * v[1] + m[10] * v[2],
+            ]
+        };
+        // Unreal +X rotated by actor -> glTF (x, z, y) must equal glTF -Z rotated by light_rotator_to_gltf_quat.
+        for (rot, expected_gltf_dir) in [
+            ([0, 0, 0], [1.0f32, 0.0, 0.0]),
+            ([0, 16384, 0], [0.0, 0.0, 1.0]),
+            ([-16384, 0, 0], [0.0, -1.0, 0.0]),
+        ] {
+            let got = rot_q(light_rotator_to_gltf_quat(rot), [0.0, 0.0, -1.0]);
+            for k in 0..3 {
+                assert!(
+                    (got[k] - expected_gltf_dir[k]).abs() < 1e-5,
+                    "rot={rot:?}: got={got:?} expected={expected_gltf_dir:?}"
+                );
+            }
+        }
+
+        let lights = vec![
+            IrLight {
+                name: "Point_0".into(),
+                class: "PointLight".into(),
+                kind: IrLightKind::Point,
+                location: [100.0, 200.0, 300.0],
+                rotation: [0, 0, 0],
+                color: [1.0, 0.5, 0.25],
+                intensity: 4.0,
+                radius: 500.0,
+                inner_cone_deg: 0.0,
+                outer_cone_deg: 0.0,
+                lower_color: None,
+                lower_brightness: None,
+            },
+            IrLight {
+                name: "Spot_0".into(),
+                class: "SpotLight".into(),
+                kind: IrLightKind::Spot,
+                location: [0.0, 0.0, 100.0],
+                rotation: [-16384, 0, 0],
+                color: [0.5, 0.5, 1.0],
+                intensity: 10.0,
+                radius: 2000.0,
+                inner_cone_deg: 95.0,
+                outer_cone_deg: 120.0,
+                lower_color: None,
+                lower_brightness: None,
+            },
+            IrLight {
+                name: "Sky_0".into(),
+                class: "SkyLight".into(),
+                kind: IrLightKind::Sky,
+                location: [0.0, 0.0, 0.0],
+                rotation: [0, 0, 0],
+                color: [0.2, 0.3, 0.4],
+                intensity: 1.0,
+                radius: 0.0,
+                inner_cone_deg: 0.0,
+                outer_cone_deg: 0.0,
+                lower_color: Some([0.1, 0.1, 0.1]),
+                lower_brightness: Some(0.2),
+            },
+        ];
+        let doc =
+            export_level_with_lights("Map", &[], &[], &[], &lights, &[], &[], &[], "m.bin", "tex")
+                .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        assert_eq!(
+            json["extensionsUsed"],
+            serde_json::json!(["KHR_lights_punctual"])
+        );
+        let khr_lights = json["extensions"]["KHR_lights_punctual"]["lights"]
+            .as_array()
+            .unwrap();
+        // SkyLight is kept out of KHR_lights_punctual (no punctual glTF equivalent).
+        assert_eq!(khr_lights.len(), 2);
+        assert_eq!(khr_lights[0]["type"], "point");
+        assert_eq!(khr_lights[0]["range"], 5.0);
+        assert_eq!(khr_lights[1]["type"], "spot");
+        let inner = khr_lights[1]["spot"]["innerConeAngle"].as_f64().unwrap();
+        let outer = khr_lights[1]["spot"]["outerConeAngle"].as_f64().unwrap();
+        assert!(inner >= 0.0 && inner < outer && outer <= std::f64::consts::FRAC_PI_2);
     }
 }

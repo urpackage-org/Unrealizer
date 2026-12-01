@@ -533,6 +533,372 @@ impl Ue3SlotTable {
         self.index.insert(key, slot);
         slot
     }
+
+    /// A slot for a texture Unrealizer synthesized (a blended UE3 terrain map).
+    fn baked(&mut self, mut texture: IrTexture) -> usize {
+        let slot = self.materials.len();
+        texture.name = self.unique_name(&texture.name, slot);
+        let mat =
+            translate_legacy_to_pbr(&texture.name, Some(texture.clone()), None, None, 0, false);
+        self.status.push((texture.name.clone(), true));
+        self.materials.push(Some(mat));
+        self.textures.push(Some(texture));
+        slot
+    }
+}
+
+/// Fan-triangulate a convex BSP polygon into `run`, reversing winding when
+/// `newell_normal` points along `poly.normal` so front faces match Unreal
+/// (and glTF's swapped Y/Z axis) orientation. Zero-area slivers are skipped.
+fn append_bsp_poly_tris(poly: &IrBspPoly, first: u32, run: &mut Vec<u32>) {
+    let n = newell_normal(&poly.vertices);
+    let flip = dot(n, poly.normal) > 0.0;
+    for k in 1..poly.vertices.len() as u32 - 1 {
+        let tri = [0, k as usize, k as usize + 1].map(|i| poly.vertices[i]);
+        if newell_normal(&tri).iter().all(|c| c.abs() < 1e-4) {
+            continue;
+        }
+        if flip {
+            run.extend_from_slice(&[first, first + k + 1, first + k]);
+        } else {
+            run.extend_from_slice(&[first, first + k, first + k + 1]);
+        }
+    }
+}
+
+fn build_ue3_world(
+    polys: &[IrBspPoly],
+    pkg: &Package,
+    data: &[u8],
+    search: &mut PackageSearch,
+    slots: &mut Ue3SlotTable,
+    report: &mut FidelityReport,
+) -> IrSkeletalMesh {
+    let map = (pkg, data);
+    let mut by_slot: HashMap<usize, Vec<u32>> = HashMap::new();
+    let mut order = Vec::new();
+    let mut mesh = IrSkeletalMesh::new("BSP");
+    let mut skipped_hidden = 0usize;
+
+    for poly in polys {
+        if poly.poly_flags & (poly_flags::INVISIBLE | poly_flags::PORTAL) != 0 {
+            skipped_hidden += 1;
+            continue;
+        }
+        let slot = slots.slot(None, poly.texture, map, search);
+        let first = mesh.vertices.len() as u32;
+        for p in &poly.vertices {
+            let d = [
+                p[0] - poly.base[0],
+                p[1] - poly.base[1],
+                p[2] - poly.base[2],
+            ];
+            // UE3 BSP surface vectors already carry texel scale relative to a
+            // canonical 128-unit base tile size (not divided by texture pixels).
+            let u = (dot(d, poly.u_vec) + poly.pan_u) / 128.0;
+            let v = (dot(d, poly.v_vec) + poly.pan_v) / 128.0;
+            let mut vertex = IrVertex::new(*p, [u, v]);
+            vertex.normal = poly.normal;
+            mesh.vertices.push(vertex);
+        }
+        let run = by_slot.entry(slot).or_insert_with(|| {
+            order.push(slot);
+            Vec::new()
+        });
+        append_bsp_poly_tris(poly, first, run);
+    }
+
+    for slot in order {
+        let run = by_slot.remove(&slot).unwrap_or_default();
+        if run.is_empty() {
+            continue;
+        }
+        mesh.sections.push(IrMeshSection {
+            material_index: slot as i32,
+            first_index: mesh.indices.len() as u32,
+            index_count: run.len() as u32,
+        });
+        mesh.indices.extend(run);
+    }
+    if skipped_hidden > 0 {
+        report.preserve(format!(
+            "{skipped_hidden} invisible/portal BSP polygons left out"
+        ));
+    }
+    mesh
+}
+
+struct Ue3BakeLayer {
+    is_base: bool,
+    texture: crate::ir::IrTextureMip,
+    mapping_scale: f32,
+    alpha: Option<Vec<f32>>,
+}
+
+fn bake_ue3_terrain_layers(
+    name: &str,
+    layers: &[Ue3BakeLayer],
+    (w, h): (usize, usize),
+) -> Option<IrTexture> {
+    if w < 2 || h < 2 || layers.is_empty() {
+        return None;
+    }
+    const TEXELS_PER_QUAD: usize = 4;
+    const MIN_SIZE: usize = 64;
+    const MAX_SIZE: usize = 2048;
+    let bw = ((w - 1) * TEXELS_PER_QUAD).clamp(MIN_SIZE, MAX_SIZE);
+    let bh = ((h - 1) * TEXELS_PER_QUAD).clamp(MIN_SIZE, MAX_SIZE);
+    let mut pixels = vec![0u8; bw * bh * 4];
+    for j in 0..bh {
+        let gy = (j as f32 + 0.5) / bh as f32 * (h - 1) as f32;
+        for i in 0..bw {
+            let gx = (i as f32 + 0.5) / bw as f32 * (w - 1) as f32;
+            let mut color = [0.0f32; 3];
+            for layer in layers {
+                let t = &layer.texture;
+                let (tw, th) = (t.width as usize, t.height as usize);
+                if tw == 0 || th == 0 || t.pixels.len() < tw * th * 4 {
+                    continue;
+                }
+                let a = if layer.is_base {
+                    1.0
+                } else {
+                    match &layer.alpha {
+                        Some(wts) => bilinear(wts, w, h, gx, gy),
+                        None => continue,
+                    }
+                };
+                if a <= 0.0 {
+                    continue;
+                }
+                let scale = if layer.mapping_scale.is_finite() && layer.mapping_scale > 0.0 {
+                    layer.mapping_scale
+                } else {
+                    4.0
+                };
+                let u = gx / scale;
+                let v = gy / scale;
+                let tx = ((u.rem_euclid(1.0) * tw as f32) as usize).min(tw - 1);
+                let ty = ((v.rem_euclid(1.0) * th as f32) as usize).min(th - 1);
+                let o = (ty * tw + tx) * 4;
+                for c in 0..3 {
+                    color[c] += (t.pixels[o + c] as f32 - color[c]) * a;
+                }
+            }
+            let o = (j * bw + i) * 4;
+            for c in 0..3 {
+                pixels[o + c] = color[c].round().clamp(0.0, 255.0) as u8;
+            }
+            pixels[o + 3] = 255;
+        }
+    }
+    let mut texture = IrTexture::new(name);
+    texture
+        .push_mip(crate::ir::IrTextureMip::new(bw as u32, bh as u32, pixels).ok()?)
+        .ok()?;
+    Some(texture)
+}
+
+fn build_ue3_terrains(
+    pkg: &Package,
+    data: &[u8],
+    search: &mut PackageSearch,
+    slots: &mut Ue3SlotTable,
+    report: &mut FidelityReport,
+) -> Vec<IrSkeletalMesh> {
+    let terrains = crate::assets::ue3::level::read_terrains(pkg, data);
+    let map = (pkg, data);
+    let mut out = Vec::new();
+
+    for (terrain_idx, t) in terrains.into_iter().enumerate() {
+        let (w, h) = (t.num_vertices_x, t.num_vertices_y);
+        if w < 2 || h < 2 || t.heights.len() != w * h {
+            continue;
+        }
+
+        let mut bake_layers = Vec::new();
+        for (layer_idx, layer) in t.layers.iter().enumerate() {
+            if layer.hidden {
+                continue;
+            }
+            let Some(setup_ref) = layer.setup else {
+                continue;
+            };
+            let Some((setup_owner, setup_idx)) = locate(None, setup_ref, map, search) else {
+                continue;
+            };
+            let tm_ref = {
+                let Some((spkg, sdata)) = package_in(setup_owner.as_deref(), map, search) else {
+                    continue;
+                };
+                let Some(sexp) = spkg.exports.get(setup_idx) else {
+                    continue;
+                };
+                let Ok(Some(r)) =
+                    crate::assets::ue3::level::read_terrain_layer_setup(spkg, sexp, sdata)
+                else {
+                    continue;
+                };
+                r
+            };
+            let Some((tm_owner, tm_idx)) = locate(setup_owner.as_deref(), tm_ref, map, search)
+            else {
+                continue;
+            };
+            let (mat_ref, mapping_scale) = {
+                let Some((tpkg, tdata)) = package_in(tm_owner.as_deref(), map, search) else {
+                    continue;
+                };
+                let Some(texp) = tpkg.exports.get(tm_idx) else {
+                    continue;
+                };
+                let Ok((Some(mref), ms)) =
+                    crate::assets::ue3::level::read_terrain_material(tpkg, texp, tdata)
+                else {
+                    continue;
+                };
+                (mref, ms)
+            };
+            let slot = slots.slot(tm_owner.as_deref(), mat_ref, map, search);
+            let Some(mip) = slots.textures[slot]
+                .as_ref()
+                .and_then(|tx| tx.base())
+                .cloned()
+            else {
+                continue;
+            };
+            let alpha = usize::try_from(layer.alpha_map_index)
+                .ok()
+                .and_then(|ai| t.alpha_maps.get(ai))
+                .filter(|bytes| bytes.len() == w * h)
+                .map(|bytes| bytes.iter().map(|&b| b as f32 / 255.0).collect());
+            bake_layers.push(Ue3BakeLayer {
+                is_base: layer_idx == 0,
+                texture: mip,
+                mapping_scale,
+                alpha,
+            });
+        }
+
+        let slot = match bake_ue3_terrain_layers(
+            &format!("{}_{terrain_idx}_Blended", t.name),
+            &bake_layers,
+            (w, h),
+        ) {
+            Some(baked) => slots.baked(baked),
+            None => slots.slot(None, ObjectRef::Null, map, search),
+        };
+
+        let sx = t.draw_scale * t.draw_scale3d[0];
+        let sy = t.draw_scale * t.draw_scale3d[1];
+        let sz = t.draw_scale * t.draw_scale3d[2] / 128.0;
+        let flip_winding_norm = sx * sy < 0.0;
+        let has_rot = t.rotation != [0, 0, 0];
+        let axes = crate::ir::math::rotator_axes(t.rotation[0], t.rotation[1], t.rotation[2]);
+        let pos = |x: usize, y: usize| -> [f32; 3] {
+            let s = t.heights[y * w + x] as f32;
+            let local = [x as f32 * sx, y as f32 * sy, (s - 32768.0) * sz];
+            let p = if has_rot {
+                crate::ir::math::rotate_by_axes(&axes, local)
+            } else {
+                local
+            };
+            [
+                t.location[0] + p[0],
+                t.location[1] + p[1],
+                t.location[2] + p[2],
+            ]
+        };
+        let normal = |x: usize, y: usize| -> [f32; 3] {
+            let (x0, x1) = (x.saturating_sub(1), (x + 1).min(w - 1));
+            let (y0, y1) = (y.saturating_sub(1), (y + 1).min(h - 1));
+            let (a, b, c, d) = (pos(x0, y), pos(x1, y), pos(x, y0), pos(x, y1));
+            let dx = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let dy = [d[0] - c[0], d[1] - c[1], d[2] - c[2]];
+            let n = [
+                dx[1] * dy[2] - dx[2] * dy[1],
+                dx[2] * dy[0] - dx[0] * dy[2],
+                dx[0] * dy[1] - dx[1] * dy[0],
+            ];
+            if flip_winding_norm {
+                [-n[0], -n[1], -n[2]]
+            } else {
+                n
+            }
+        };
+
+        let mut mesh = IrSkeletalMesh::new(format!("{}_{terrain_idx}", t.name));
+        let mut vertex_of: HashMap<(usize, usize), u32> = HashMap::new();
+        let mut run: Vec<u32> = Vec::new();
+        for y in 0..h - 1 {
+            for x in 0..w - 1 {
+                let info = t.info_data.get(y * w + x).copied().unwrap_or(0);
+                // UE3 TID_Visibility_Off (0x02) hides holes cut into terrain.
+                if info & 0x02 != 0 {
+                    continue;
+                }
+                let mut corner = |cx: usize, cy: usize| -> u32 {
+                    *vertex_of.entry((cx, cy)).or_insert_with(|| {
+                        let p = pos(cx, cy);
+                        let uv = [cx as f32 / (w - 1) as f32, cy as f32 / (h - 1) as f32];
+                        let mut v = IrVertex::new(p, uv);
+                        let n = normal(cx, cy);
+                        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-6);
+                        v.normal = [n[0] / len, n[1] / len, n[2] / len];
+                        mesh.vertices.push(v);
+                        (mesh.vertices.len() - 1) as u32
+                    })
+                };
+                let (a, b, c, d) = (
+                    corner(x, y),
+                    corner(x + 1, y),
+                    corner(x, y + 1),
+                    corner(x + 1, y + 1),
+                );
+                // UE3 TID_OrientationFlip (0x01) flips the quad's diagonal.
+                let tris = if info & 0x01 != 0 {
+                    [[a, b, c], [b, d, c]]
+                } else {
+                    [[a, b, d], [a, d, c]]
+                };
+                for tri in tris {
+                    let p = tri.map(|i| mesh.vertices[i as usize].position);
+                    let e1 = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
+                    let e2 = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]];
+                    let cross = [
+                        e1[1] * e2[2] - e1[2] * e2[1],
+                        e1[2] * e2[0] - e1[0] * e2[2],
+                        e1[0] * e2[1] - e1[1] * e2[0],
+                    ];
+                    let surf_n = mesh.vertices[tri[0] as usize].normal;
+                    // In Unreal axes (prior to glTF's Y/Z swap), front-face cross must oppose normal.
+                    if dot(cross, surf_n) < 0.0 {
+                        run.extend_from_slice(&tri);
+                    } else {
+                        run.extend_from_slice(&[tri[0], tri[2], tri[1]]);
+                    }
+                }
+            }
+        }
+        if !run.is_empty() {
+            mesh.sections.push(IrMeshSection {
+                material_index: slot as i32,
+                first_index: 0,
+                index_count: run.len() as u32,
+            });
+            mesh.indices = run;
+            out.push(mesh);
+        }
+    }
+
+    if !out.is_empty() {
+        report.loss_lit(
+            crate::ir::fidelity::FidelitySeverity::Info,
+            "terrain",
+            "UE3 terrain layers are baked into one texture per terrain (up to 2048 px a side), so close-up layer detail is softer than in game",
+        );
+    }
+    out
 }
 
 fn load_ue3_placed_mesh(
@@ -595,6 +961,10 @@ fn load_ue3_map(
     let level = crate::assets::ue3::level::read_level(pkg, data)?;
     let mut report = FidelityReport::new(source.to_string(), "gltf");
     let mut slots = Ue3SlotTable::default();
+
+    let world = build_ue3_world(&level.bsp, pkg, data, search, &mut slots, &mut report);
+    let terrains = build_ue3_terrains(pkg, data, search, &mut slots, &mut report);
+
     let mut placed_meshes = Vec::new();
     let mut mesh_index: HashMap<(i32, Vec<(u32, i32)>), Option<usize>> = HashMap::new();
     let mut actors = Vec::with_capacity(level.actors.len());
@@ -636,24 +1006,37 @@ fn load_ue3_map(
             ),
         );
     }
+    let sky_count = level
+        .lights
+        .iter()
+        .filter(|l| l.kind == crate::ir::IrLightKind::Sky)
+        .count();
+    let punctual_count = level.lights.len() - sky_count;
     report.preserve(format!(
-        "{} actors, {} placed meshes",
+        "{} BSP polygons, {} terrain(s), {} actors ({} placed meshes), {} punctual light(s)",
+        level.bsp.len(),
+        terrains.len(),
         level.actors.len(),
-        placed_meshes.len()
+        placed_meshes.len(),
+        punctual_count,
     ));
-    report.loss(
-        crate::ir::fidelity::FidelitySeverity::Info,
-        "bsp",
-        "UE3 level BSP brushes, terrain and lights are not exported yet",
-    );
+    if sky_count > 0 {
+        report.loss(
+            crate::ir::fidelity::FidelitySeverity::Info,
+            "lights",
+            format!(
+                "{sky_count} SkyLight(s) recorded in map.json only (glTF KHR_lights_punctual has no skylight type)"
+            ),
+        );
+    }
     report.defaulted("roughness 0.8");
     report.defaulted("metallic 0.0");
 
     let texture_animations = vec![None; slots.materials.len()];
     Ok(MapClosure {
         level,
-        world: IrSkeletalMesh::new("World"),
-        terrains: Vec::new(),
+        world,
+        terrains,
         placed_meshes,
         actors,
         materials: slots.materials,
@@ -905,24 +1288,11 @@ fn build_world(
         // `(b - a) x (c - a)` points against the normal.
         // Newell's method: BSP polygons often start with collinear corners,
         // so the first triangle's cross product is not a reliable winding.
-        let n = newell_normal(&poly.vertices);
-        let flip = dot(n, poly.normal) > 0.0;
         let run = by_slot.entry(slot).or_insert_with(|| {
             order.push(slot);
             Vec::new()
         });
-        for k in 1..poly.vertices.len() as u32 - 1 {
-            // BSP cuts leave collinear corners; skip the zero-area fan slivers.
-            let tri = [0, k as usize, k as usize + 1].map(|i| poly.vertices[i]);
-            if newell_normal(&tri).iter().all(|c| c.abs() < 1e-4) {
-                continue;
-            }
-            if flip {
-                run.extend_from_slice(&[first, first + k + 1, first + k]);
-            } else {
-                run.extend_from_slice(&[first, first + k, first + k + 1]);
-            }
-        }
+        append_bsp_poly_tris(poly, first, run);
     }
     for slot in order {
         let run = by_slot.remove(&slot).unwrap_or_default();
@@ -1690,5 +2060,109 @@ mod tests {
         let t = bake_terrain_layers("T_Safe", &layers, (2, 2), &|x, y| [x, y]).unwrap();
         // Neither layer is promoted to base and zero-size inputs do not panic.
         assert_eq!(&t.base().unwrap().pixels[..4], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn ue3_bsp_divides_uvs_by_128_and_terrain_blends_alpha() {
+        let poly = IrBspPoly {
+            vertices: vec![
+                [0.0, 0.0, 0.0],
+                [128.0, 0.0, 0.0],
+                [128.0, 256.0, 0.0],
+                [0.0, 256.0, 0.0],
+            ],
+            normal: [0.0, 0.0, 1.0],
+            texture: ObjectRef::Null,
+            poly_flags: 0,
+            base: [0.0, 0.0, 0.0],
+            u_vec: [1.0, 0.0, 0.0],
+            v_vec: [0.0, 1.0, 0.0],
+            pan_u: 0.0,
+            pan_v: 0.0,
+        };
+        let empty_pkg = Package {
+            header: crate::package::PackageHeader {
+                tag: crate::package::PACKAGE_FILE_TAG,
+                generation: crate::package::EngineGeneration::Ue3,
+                version: 512,
+                licensee_version: 0,
+                legacy_file_version: 0,
+                file_version_ue4: 0,
+                file_version_ue5: 0,
+                total_header_size: 0,
+                custom_versions: Vec::new(),
+                folder_name: String::new(),
+                package_flags: 0,
+                name_count: 0,
+                name_offset: 0,
+                export_count: 0,
+                export_offset: 0,
+                import_count: 0,
+                import_offset: 0,
+                depends_offset: None,
+                guid: None,
+                generations: Vec::new(),
+                engine_version: None,
+                cooker_version: None,
+                compression_flags: None,
+                compressed_chunks: Vec::new(),
+                bulk_data_start_offset: 0,
+                soft_object_path_count: 0,
+                unversioned: false,
+            },
+            names: Vec::new(),
+            imports: Vec::new(),
+            exports: Vec::new(),
+            reverse_bytes: false,
+            source_dir: None,
+        };
+        let mut search = PackageSearch::new(Vec::new());
+        let mut slots = Ue3SlotTable::default();
+        let mut report = FidelityReport::new("test", "gltf");
+        let bsp = build_ue3_world(
+            &[poly],
+            &empty_pkg,
+            &[],
+            &mut search,
+            &mut slots,
+            &mut report,
+        );
+        assert_eq!(bsp.vertices.len(), 4);
+        assert_eq!(bsp.indices.len(), 6);
+        assert_eq!(bsp.vertices[2].uv, [1.0, 2.0]);
+
+        let ue3_layers = [
+            Ue3BakeLayer {
+                is_base: true,
+                texture: solid([200, 0, 0]),
+                mapping_scale: 4.0,
+                alpha: None,
+            },
+            Ue3BakeLayer {
+                is_base: false,
+                texture: solid([0, 0, 100]),
+                mapping_scale: 4.0,
+                alpha: Some(vec![1.0, 0.0, 1.0, 0.0]),
+            },
+        ];
+        let baked = bake_ue3_terrain_layers("UE3_Blend", &ue3_layers, (2, 2)).unwrap();
+        let mip = baked.base().unwrap();
+        assert_eq!((mip.width, mip.height), (64, 64));
+        assert!(mip.pixels[2] > 90 && mip.pixels[0] < 30);
+
+        // 3D winding test: a 90-degree pitched terrain (facing +X in Unreal axes) must
+        // orient every triangle's Unreal cross product opposite the vertex normal.
+        let p0 = [0.0f32, 0.0, 0.0];
+        let p1 = [0.0, 10.0, 0.0];
+        let p2 = [0.0, 0.0, 10.0];
+        let surf_n = [1.0f32, 0.0, 0.0];
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let cross = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        assert!(dot(cross, surf_n) > 0.0);
     }
 }

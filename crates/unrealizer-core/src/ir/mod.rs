@@ -17,7 +17,7 @@ pub use animation::{IrAnimNotify, IrAnimSequence, IrBoneTrack};
 pub use character::IrCharacter;
 pub use closure::CharacterClosure;
 pub use fidelity::{FidelityDecision, FidelityReport, FidelitySeverity};
-pub use level::{IrActor, IrBspPoly, IrLevel};
+pub use level::{IrActor, IrBspPoly, IrLevel, IrLight, IrLightKind};
 pub use mesh::{
     IrInfluence, IrMeshMaterial, IrMeshSection, IrMorphSequence, IrMorphTarget, IrSkeletalMesh,
     IrSocket, IrVertex,

@@ -11,3 +11,4 @@ pub mod games;
 pub mod info;
 pub mod list;
 pub mod mix;
+pub mod pack_sound;

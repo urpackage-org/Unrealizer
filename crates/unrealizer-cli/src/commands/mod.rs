@@ -1,5 +1,6 @@
 pub mod batch;
 pub mod browse;
+pub mod build_map;
 pub mod convert;
 pub mod convert_map;
 pub mod export;
@@ -11,8 +12,13 @@ pub mod games;
 pub mod info;
 pub mod list;
 pub mod mix;
+pub mod mix_weapon;
+pub mod pack_sound;
+pub mod print;
 pub mod recipe;
+pub mod render;
 pub mod scan;
+pub mod script;
 pub mod support;
 pub mod unpack;
 

@@ -36,6 +36,8 @@ struct Source {
 /// What the builder asks the app to do.
 pub enum BuilderEvent {
     Show(Box<ViewMesh>),
+    /// Several models with their transforms (a weapon and its projectile).
+    ShowMany(Vec<(ViewMesh, glam::Mat4)>),
     Info(String),
     Error(String),
 }

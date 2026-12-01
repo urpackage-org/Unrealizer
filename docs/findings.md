@@ -110,6 +110,50 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
   convert (`convert --asset <mesh> --to gltf`) with 0 glTF validator errors;
   25 resolve every slot texture. Sockets become bone child nodes.
 - Streamed `.tfc` texture data is reported as unsupported, not guessed.
+- UT3 `UStaticMesh` (ArVer 472..685, UEViewer `UStaticMesh3::Serialize`):
+  props, `Bounds` (28 B), `BodySetup` (object ref), bulk `kDOPNodes`, bulk
+  `kDOPTriangles` (4 x u16: three vertex indices + material = the collision
+  triangles, indexing the LOD 0 vertices), `InternalVersion`, a name array
+  when InternalVersion >= 17 below ArVer 593, then the LODs. LOD:
+  `FUntypedBulkData` (skip), sections (9 i32 at v512: Material, f10, f14,
+  bEnableShadowCasting, FirstIndex, NumFaces, MinVertex, MaxVertex, Index;
+  ArVer >= 514 adds an int-pair array), position stream (VertexSize,
+  NumVerts, bulk FVector), UV stream (NumTexCoords, ItemSize, NumVerts,
+  bUseFullPrecisionUVs, bulk items: packed tangent + normal, a 4 B colour for
+  ArVer 434..614, then float or half UVs), colour stream (ArVer >= 615),
+  shadow-volume stream (below 686), NumVerts, bulk u16 indices. Sections with
+  NumFaces 0 exist and must not become empty glTF primitives.
+- UT3 simple collision lives in the mesh's `RB_BodySetup`:
+  `AggGeom` (`KAggregateGeom`) holds `ConvexElems` (tagged structs:
+  `VertexData` = FVector array, `FaceTriData` = int triangles, plus cooked
+  plane/edge data) and `BoxElems` (`TM` FMatrix rows X/Y/Z/origin, full
+  extents `X`/`Y`/`Z`). Unrealizer exports these as `UCX_<mesh>_NN` glTF
+  nodes (UE4/5 collision prefix) and `MCDCX_<mesh>_NN` ASE objects (UT2004).
+  Sphere/capsule elements are not converted yet.
+- Cooked UT3 materials and textures often live in another package
+  (`HU_Deco` meshes use `HU_Deco_Materials`, ...): follow the import's
+  outermost package to `<Name>.upk` anywhere under `CookedPC/`.
+- Batch 2026-12-01: all 1,967 static meshes in UT3
+  `CookedPC/Environments/*.upk` (138 packages) convert with 0 glTF validator
+  errors; 1,872 have every slot textured (2,179 of 2,278 slots; 72 slots
+  have no material), 1,630 carry 3,711 collision hulls.
+
+## Static mesh write-back
+
+- UT2004 (`convert --asset <mesh> --to ut2004 -o <UT2004 folder>`): writes
+  `<Mesh>Pkg/Models/<Mesh>.ase`, `<Mesh>Pkg/Textures/*.tga` and
+  `<Mesh>Pkg/Classes/<Mesh>Pkg.uc` (`#exec TEXTURE IMPORT`, then
+  `#exec STATICMESH IMPORT NAME=<Mesh> FILE=Models\<Mesh>.ase COLLISION=0`);
+  `ucc make` builds `System/<Mesh>Pkg.u`. The package is not named after the
+  mesh because a class and a mesh cannot share a name in one package.
+- ASE axes: Max is right-handed Z-up, Unreal left-handed Z-up, so the writer
+  negates Y (the importer flips it back) and keeps index order, as the glTF
+  writer does for its Y/Z swap. UVs are written V-up (`1 - v`). Not yet
+  checked in UnrealEd/`ucc`: verify orientation and facing on the first
+  in-game import.
+- UE5: the glTF folder from `--to gltf` is the hand-off. Unreal's importers
+  treat `UCX_`-prefixed meshes as convex collision; not yet checked with
+  UE 5.x glTF (Interchange) import.
 
 ## Telling the games apart (`unrealizer scan`, 2026-12-01)
 

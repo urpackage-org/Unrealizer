@@ -1,0 +1,393 @@
+//! UE3 `UStaticMesh` deserialization (UEViewer `UnMesh3.cpp`
+//! `UStaticMesh3::Serialize` / `FStaticMeshLODModel3`), package versions
+//! 472..685 (UT3 is 512).
+//!
+//! Layout: tagged properties, `Bounds`, `BodySetup`, bulk `kDOPNodes`, bulk
+//! `kDOPTriangles` (v0, v1, v2, material as int16: the collision mesh),
+//! `InternalVersion`, a name array (InternalVersion >= 17 below ArVer 593),
+//! then `TArray<FStaticMeshLODModel3>`. Only LOD 0 is read.
+
+use crate::assets::common::{export_reader, PkgReader};
+use crate::error::{ParseError, Result};
+use crate::ir::{IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrVertex};
+use crate::package::{ExportEntry, Package};
+
+use super::material::{export_bytes, tagged, tagged_len, Tagged};
+use super::props;
+
+/// A UE3 static mesh: render geometry, the kDOP collision triangles
+/// (indices into the same vertex list) and the simple collision shapes of
+/// its `RB_BodySetup`.
+pub struct Ue3StaticMesh {
+    pub mesh: IrSkeletalMesh,
+    pub collision: Vec<[u32; 3]>,
+    pub hulls: Vec<ConvexHull>,
+}
+
+/// One simple collision shape as a closed triangle mesh in mesh space:
+/// a `KConvexElem` as stored, a `KBoxElem` as its 8 corners.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConvexHull {
+    pub vertices: Vec<[f32; 3]>,
+    pub triangles: Vec<[u32; 3]>,
+}
+
+pub fn parse_static_mesh(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+) -> Result<Ue3StaticMesh> {
+    let version = pkg.header.version;
+    if !(472..686).contains(&version) {
+        return Err(ParseError::Unsupported(format!(
+            "UE3 StaticMesh for package version {version} (only 472..685 is implemented)"
+        )));
+    }
+    let mut r = export_reader(pkg, export, data)?;
+    props::skip_net_index(&mut r)?;
+    while let Some(tag) = props::read_tag(&mut r, pkg)? {
+        props::skip_value(&mut r, &tag)?;
+    }
+
+    r.skip(28)?; // Bounds: FBoxSphereBounds
+    let body_setup = r.read_i32()?;
+    skip_bulk(&mut r)?; // kDOPNodes
+    let tri_size = r.read_i32()?;
+    let tri_count = count(&mut r)?;
+    if tri_count > 0 && tri_size != 8 {
+        return Err(bad(
+            &r,
+            format!("kDOP triangle size {tri_size}, expected 8"),
+        ));
+    }
+    let mut collision = Vec::with_capacity(tri_count);
+    for _ in 0..tri_count {
+        let v = [r.read_u16()?, r.read_u16()?, r.read_u16()?];
+        let _material = r.read_u16()?;
+        collision.push(v.map(u32::from));
+    }
+    let internal_version = r.read_i32()?;
+    if internal_version >= 17 && version < 593 {
+        let names = count(&mut r)?;
+        r.skip(names as u64 * 8)?;
+    }
+    if count(&mut r)? == 0 {
+        return Err(bad(&r, "static mesh has no LODs".into()));
+    }
+
+    // ---- FStaticMeshLODModel3 (LOD 0) ----
+    skip_bulk_data(&mut r)?;
+    let section_count = count(&mut r)?;
+    let mut sections = Vec::with_capacity(section_count);
+    for _ in 0..section_count {
+        let material = r.read_i32()?;
+        let _f10 = r.read_i32()?;
+        let _f14 = r.read_i32()?;
+        if version >= 473 {
+            let _shadow = r.read_i32()?;
+        }
+        let first_index = r.read_i32()?;
+        let num_faces = r.read_i32()?;
+        let _first_vertex = r.read_i32()?;
+        let _last_vertex = r.read_i32()?;
+        if version >= 492 {
+            let _index = r.read_i32()?;
+        }
+        if version >= 514 {
+            // f30: TArray<TArray<int>[2]>-like pairs; count of int pairs.
+            let n = count(&mut r)?;
+            r.skip(n as u64 * 8)?;
+        }
+        sections.push((material, first_index, num_faces));
+    }
+
+    // Vertex stream: VertexSize, NumVerts, bulk FVector.
+    let _vertex_size = r.read_i32()?;
+    let _num_verts = r.read_i32()?;
+    let elem = r.read_i32()?;
+    let n = count(&mut r)?;
+    if elem != 12 {
+        return Err(bad(&r, format!("vertex element size {elem}, expected 12")));
+    }
+    let mut positions = Vec::with_capacity(n);
+    for _ in 0..n {
+        let v = r.read_fvector()?;
+        positions.push([v.x, v.y, v.z]);
+    }
+
+    // UV stream: NumTexCoords, ItemSize, NumVerts, bUseFullPrecisionUVs,
+    // bulk items (normals, color below 615, UVs).
+    let num_uv = r.read_i32()?;
+    let _item_size = r.read_i32()?;
+    let _uv_verts = r.read_i32()?;
+    let full = if version >= 474 {
+        r.read_i32()? != 0
+    } else {
+        true
+    };
+    let normals: i32 = if version < 477 { 12 } else { 8 };
+    let color: i32 = if (434..615).contains(&version) { 4 } else { 0 };
+    let uv_size: i32 = if full { 8 } else { 4 };
+    let elem = r.read_i32()?;
+    let uv_count = count(&mut r)?;
+    if !(1..=8).contains(&num_uv) || elem != normals + color + uv_size * num_uv {
+        return Err(bad(&r, format!("UV item size {elem} for {num_uv} UV sets")));
+    }
+    if uv_count != positions.len() {
+        return Err(bad(
+            &r,
+            format!("{uv_count} UV items for {} vertices", positions.len()),
+        ));
+    }
+    let mut mesh = IrSkeletalMesh::new(export.object_name.clone());
+    for pos in &positions {
+        let _tangent = r.read_u32()?;
+        if version < 477 {
+            r.read_u32()?;
+        }
+        let normal = r.read_u32()?;
+        r.skip(color as u64)?;
+        let mut uv = [0.0; 2];
+        for i in 0..num_uv {
+            let (u, v) = if full {
+                (r.read_f32()?, r.read_f32()?)
+            } else {
+                (half(r.read_u16()?), half(r.read_u16()?))
+            };
+            if i == 0 {
+                uv = [u, v];
+            }
+        }
+        let mut vertex = IrVertex::new(*pos, uv);
+        vertex.normal = unpack_normal(normal);
+        mesh.add_vertex(vertex);
+    }
+    if version >= 615 {
+        let _item = r.read_i32()?;
+        if r.read_i32()? != 0 {
+            skip_bulk(&mut r)?; // color stream
+        }
+    }
+    if version < 686 {
+        let _item = r.read_i32()?;
+        let _n = r.read_i32()?;
+        skip_bulk(&mut r)?; // shadow volume stream
+    }
+    let _num_verts = r.read_i32()?;
+    let elem = r.read_i32()?;
+    let index_count = count(&mut r)?;
+    if elem != 2 {
+        return Err(bad(&r, format!("index element size {elem}, expected 2")));
+    }
+    let mut indices = Vec::with_capacity(index_count);
+    for _ in 0..index_count {
+        indices.push(r.read_u16()? as u32);
+    }
+
+    // Sections become material slots (in section order) over index runs.
+    for (slot, &(material, first, faces)) in sections.iter().enumerate() {
+        mesh.materials.push(IrMeshMaterial {
+            texture_ref: material,
+            skin_index: slot as i32,
+            ..Default::default()
+        });
+        let start = first.max(0) as usize;
+        let end = (start + faces.max(0) as usize * 3).min(indices.len());
+        let first_index = mesh.indices.len() as u32;
+        mesh.indices
+            .extend_from_slice(&indices[start.min(end)..end]);
+        if mesh.indices.len() as u32 == first_index {
+            continue; // an empty section (NumFaces 0) keeps only its slot
+        }
+        mesh.sections.push(IrMeshSection {
+            material_index: slot as i32,
+            first_index,
+            index_count: mesh.indices.len() as u32 - first_index,
+        });
+    }
+    let vertex_count = mesh.vertices.len() as u32;
+    if mesh.indices.iter().any(|&i| i >= vertex_count) {
+        return Err(bad(&r, "index out of range".into()));
+    }
+    collision.retain(|t| t.iter().all(|&i| i < vertex_count));
+    let hulls = body_setup_hulls(pkg, data, body_setup);
+    Ok(Ue3StaticMesh {
+        mesh,
+        collision,
+        hulls,
+    })
+}
+
+/// The convex and box elements of `RB_BodySetup` export `reference`
+/// (`AggGeom`, UEViewer/UE3 `FKAggregateGeom`). Sphere and capsule
+/// elements are not converted.
+fn body_setup_hulls(pkg: &Package, data: &[u8], reference: i32) -> Vec<ConvexHull> {
+    let Some(bytes) = export_bytes(pkg, data, reference) else {
+        return Vec::new();
+    };
+    let Some(tags) = bytes.get(4..).and_then(|b| tagged(pkg, b)) else {
+        return Vec::new(); // skip NetIndex, then the tag list
+    };
+    let Some((_, agg)) = tags.iter().find(|(t, _)| t.name == "AggGeom") else {
+        return Vec::new();
+    };
+    let mut hulls = Vec::new();
+    for (tag, payload) in tagged(pkg, agg).unwrap_or_default() {
+        let elements = struct_array(pkg, payload);
+        match tag.name.as_str() {
+            "ConvexElems" => hulls.extend(elements.iter().filter_map(|e| convex_hull(e))),
+            "BoxElems" => hulls.extend(elements.iter().filter_map(|e| box_hull(e))),
+            _ => {}
+        }
+    }
+    hulls
+}
+
+/// The elements of an array-of-structs payload, each a tagged list.
+fn struct_array<'a>(pkg: &Package, payload: &'a [u8]) -> Vec<Tagged<'a>> {
+    let mut out = Vec::new();
+    let Some(n) = payload
+        .get(..4)
+        .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+    else {
+        return out;
+    };
+    let mut rest = &payload[4..];
+    for _ in 0..n.clamp(0, 10_000) {
+        let Some((tags, len)) = tagged_len(pkg, rest) else {
+            break;
+        };
+        out.push(tags);
+        rest = &rest[len.min(rest.len())..];
+    }
+    out
+}
+
+fn field<'a>(tags: &Tagged<'a>, name: &str) -> Option<&'a [u8]> {
+    tags.iter().find(|(t, _)| t.name == name).map(|(_, p)| *p)
+}
+
+fn f32s(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
+/// `KConvexElem`: `VertexData` (array of FVector) and `FaceTriData`
+/// (array of int, three per triangle).
+fn convex_hull(tags: &Tagged<'_>) -> Option<ConvexHull> {
+    let vertices: Vec<[f32; 3]> = f32s(field(tags, "VertexData")?.get(4..)?)
+        .chunks_exact(3)
+        .map(|c| [c[0], c[1], c[2]])
+        .collect();
+    let indices: Vec<u32> = field(tags, "FaceTriData")?
+        .get(4..)?
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let triangles: Vec<[u32; 3]> = indices
+        .chunks_exact(3)
+        .map(|c| [c[0], c[1], c[2]])
+        .filter(|t| t.iter().all(|&i| (i as usize) < vertices.len()))
+        .collect();
+    (!triangles.is_empty()).then_some(ConvexHull {
+        vertices,
+        triangles,
+    })
+}
+
+/// `KBoxElem`: transform `TM` (FMatrix, rows X/Y/Z axes then origin) and
+/// full extents `X`, `Y`, `Z`.
+fn box_hull(tags: &Tagged<'_>) -> Option<ConvexHull> {
+    let m = f32s(field(tags, "TM")?);
+    if m.len() != 16 {
+        return None;
+    }
+    let extent = |name| field(tags, name).and_then(|p| f32s(p).first().copied());
+    let half = [extent("X")? / 2.0, extent("Y")? / 2.0, extent("Z")? / 2.0];
+    let vertices = (0..8)
+        .map(|corner| {
+            let local: [f32; 3] = std::array::from_fn(|k| {
+                if corner >> k & 1 == 1 {
+                    half[k]
+                } else {
+                    -half[k]
+                }
+            });
+            std::array::from_fn(|c| {
+                local[0] * m[c] + local[1] * m[4 + c] + local[2] * m[8 + c] + m[12 + c]
+            })
+        })
+        .collect();
+    // Corner bit k set = +half on axis k.
+    const FACES: [[u32; 4]; 6] = [
+        [0, 2, 6, 4],
+        [1, 5, 7, 3],
+        [0, 4, 5, 1],
+        [2, 3, 7, 6],
+        [0, 1, 3, 2],
+        [4, 6, 7, 5],
+    ];
+    let triangles = FACES
+        .iter()
+        .flat_map(|&[a, b, c, d]| [[a, b, c], [a, c, d]])
+        .collect();
+    Some(ConvexHull {
+        vertices,
+        triangles,
+    })
+}
+
+fn count(r: &mut PkgReader<'_>) -> Result<usize> {
+    let n = r.read_i32()?;
+    if !(0..=50_000_000).contains(&n) {
+        return Err(bad(r, format!("implausible array count {n}")));
+    }
+    Ok(n as usize)
+}
+
+/// Skip a `BulkSerialize`d array: ElementSize, count, payload.
+fn skip_bulk(r: &mut PkgReader<'_>) -> Result<()> {
+    let elem = r.read_i32()?;
+    let n = count(r)?;
+    if !(0..=4096).contains(&elem) {
+        return Err(bad(r, format!("implausible bulk element size {elem}")));
+    }
+    r.skip(elem as u64 * n as u64)
+}
+
+/// Skip an `FUntypedBulkData` (header + inline payload unless stored
+/// elsewhere or unused).
+fn skip_bulk_data(r: &mut PkgReader<'_>) -> Result<()> {
+    let flags = r.read_u32()?;
+    let _count = r.read_i32()?;
+    let size = r.read_i32()?;
+    let _offset = r.read_i32()?;
+    if flags & (0x01 | 0x20) == 0 {
+        r.skip(size.max(0) as u64)?;
+    }
+    Ok(())
+}
+
+fn bad(r: &PkgReader<'_>, message: String) -> ParseError {
+    ParseError::InvalidData {
+        offset: r.pos(),
+        message,
+    }
+}
+
+fn unpack_normal(data: u32) -> [f32; 3] {
+    [0, 8, 16].map(|s| ((data >> s) & 0xFF) as f32 / 127.5 - 1.0)
+}
+
+fn half(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = ((h >> 10) & 0x1F) as i32;
+    let frac = (h & 0x3FF) as f32;
+    match exp {
+        0 => sign * frac * 2f32.powi(-24),
+        31 => sign * f32::INFINITY,
+        _ => sign * (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
+    }
+}

@@ -134,13 +134,6 @@ fn parse_sequence(
     track_bone_names: &[String],
     skeleton: &IrSkeleton,
 ) -> Result<IrAnimSequence> {
-    if pkg.header.version < 577 {
-        return Err(ParseError::Unsupported(
-            "UE3 AnimSequence for package version < 577 (raw key data as a script property) is not implemented yet"
-                .to_string(),
-        ));
-    }
-
     let mut r = export_reader(pkg, export, data)?;
     props::skip_net_index(&mut r)?;
     let mut name = String::new();
@@ -174,9 +167,14 @@ fn parse_sequence(
         }
     }
 
-    // Native tail: RawAnimData (TArray<FRawAnimSequenceTrack>) then the
+    // Native tail: RawAnimData (TArray<FRawAnimSequenceTrack>, ArVer >= 577;
+    // older packages keep it as a script property, skipped above) then the
     // compressed byte stream.
-    let raw_tracks = read_raw_tracks(&mut r)?;
+    let raw_tracks = if pkg.header.version >= 577 {
+        read_raw_tracks(&mut r)?
+    } else {
+        Vec::new()
+    };
     let byte_stream = props::read_u8_array(&mut r)?;
 
     // Playback rate in frames per second.
@@ -350,7 +348,9 @@ fn build_compressed_tracks(
                 fmt = Acf::Float96NoW; // single key stored uncompressed
             }
             let mut mins_ranges = None;
-            if fmt == Acf::IntervalFixed32NoW || r.version < 761 {
+            // Before ArVer 761 every multi-key rotation track carries
+            // Mins/Ranges; a single key never does (UEViewer UnAnim3.cpp).
+            if rot_keys > 1 && (fmt == Acf::IntervalFixed32NoW || r.version < 761) {
                 mins_ranges = Some(read_mins_ranges(&mut r)?);
             }
             for _ in 0..rot_keys {

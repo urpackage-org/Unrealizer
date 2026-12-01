@@ -52,3 +52,22 @@ fn reads_real_ut3_skeletal_mesh() {
         assert!(v.influences.iter().all(|i| (i.bone as usize) < 83));
     }
 }
+
+#[test]
+fn reads_real_ut3_compressed_animations() {
+    let bytes = krall_cine();
+    let pkg = Package::parse(&bytes).unwrap();
+    let character = unrealizer_core::assets::ue3::read_character(&pkg, &bytes).unwrap();
+    // Cine_runs: two Float96NoW-rotation sequences over 89 tracked bones.
+    assert_eq!(character.animations.len(), 2);
+    for seq in &character.animations {
+        assert!(seq.num_frames > 1);
+        assert!(seq.tracks.len() > 80, "{} tracks", seq.tracks.len());
+        for track in &seq.tracks {
+            for q in &track.rotations {
+                let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+                assert!((n - 1.0).abs() < 1e-3);
+            }
+        }
+    }
+}

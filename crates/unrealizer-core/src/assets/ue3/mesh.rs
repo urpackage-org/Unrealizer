@@ -124,11 +124,15 @@ fn read_ref_skeleton(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<RawBone
         } else {
             parent_index
         };
+        // UE3 stores non-root bind rotations inverted relative to the UE1/2
+        // convention the IR (and UE3 animation keys) use; UEViewer flips W
+        // for every bone but the root (USkeletalMesh3::ConvertMesh).
+        let w = if i == 0 { orientation.w } else { -orientation.w };
         bones.push(RawBone {
             name,
             parent,
             position: [position.x, position.y, position.z],
-            orientation: [orientation.x, orientation.y, orientation.z, orientation.w],
+            orientation: [orientation.x, orientation.y, orientation.z, w],
         });
     }
     Ok(bones)

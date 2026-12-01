@@ -9,6 +9,7 @@
 //! - [`theme`]: the editor look, for any egui tool that wants to match it
 //! - [`app::ViewerApp`]: the full browser + viewport + details application
 
+pub mod anim;
 pub mod app;
 pub mod browser;
 pub mod camera;

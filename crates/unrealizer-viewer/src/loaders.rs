@@ -115,6 +115,9 @@ fn from_character(
         .iter()
         .map(|a| a.name.clone())
         .collect();
+    view.skin =
+        crate::anim::Skin::from_ir(&character.mesh, &character.skeleton, &character.animations)
+            .map(Arc::new);
     view
 }
 
@@ -325,6 +328,7 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
             })
             .collect(),
         morph_target_count: 0,
+        skin: None,
     };
     let mut needs_default_material = false;
     let mut computed_normals = false;

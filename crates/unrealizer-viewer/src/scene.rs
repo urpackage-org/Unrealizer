@@ -9,6 +9,8 @@
 use std::sync::Arc;
 
 use glam::{Mat4, Vec3};
+
+use crate::anim::{Pose, Skin};
 use unrealizer_core::ir::{IrSkeletalMesh, IrTexture};
 
 /// An RGBA8 image, row-major, top-to-bottom.
@@ -106,6 +108,8 @@ pub struct ViewMesh {
     pub bones: Vec<ViewBone>,
     pub animation_names: Vec<String>,
     pub morph_target_count: usize,
+    /// Skinning data and playable animations (skeletal meshes only).
+    pub skin: Option<Arc<Skin>>,
 }
 
 impl ViewMesh {
@@ -194,6 +198,7 @@ impl ViewMesh {
             bones,
             animation_names: Vec::new(),
             morph_target_count: mesh.morph_targets.len(),
+            skin: None,
         };
         out.repair_normals();
         out
@@ -253,6 +258,8 @@ pub struct SceneModel {
     /// Model-to-world transform in Unreal space.
     pub transform: Mat4,
     pub visible: bool,
+    /// Animated vertices; `None` draws the bind pose.
+    pub pose: Option<Arc<Pose>>,
 }
 
 /// Everything the viewport shows.
@@ -260,6 +267,7 @@ pub struct SceneModel {
 pub struct Scene {
     models: Vec<SceneModel>,
     revision: u64,
+    pose_revision: u64,
 }
 
 impl Scene {
@@ -270,6 +278,19 @@ impl Scene {
     /// Bumped on every edit; the renderer re-uploads when it changes.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Bumped by [`Scene::set_pose`]; cheaper than a full re-upload.
+    pub fn pose_revision(&self) -> u64 {
+        self.pose_revision
+    }
+
+    /// Show model `index` in an animated pose (or back in bind pose).
+    pub fn set_pose(&mut self, index: usize, pose: Option<Pose>) {
+        if let Some(m) = self.models.get_mut(index) {
+            m.pose = pose.map(Arc::new);
+            self.pose_revision += 1;
+        }
     }
 
     pub fn clear(&mut self) {
@@ -289,6 +310,7 @@ impl Scene {
             mesh: Arc::new(mesh),
             transform,
             visible: true,
+            pose: None,
         });
         self.revision += 1;
         self.models.len() - 1

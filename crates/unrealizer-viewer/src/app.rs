@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use eframe::egui::{self, Color32, RichText};
 
+use crate::anim::AnimPlayer;
 use crate::browser::{ContentTree, TreeEvent, TreeHighlight};
 use crate::loaders::{self, PackageEntry};
 use crate::scene::{Scene, ViewMesh};
@@ -39,6 +40,7 @@ pub struct ViewerApp {
     /// The scene shown in the viewport. Public so embedding tools can drive it.
     pub scene: Scene,
     pub viewport: Viewport,
+    pub player: AnimPlayer,
     tree: ContentTree,
     selected: Option<LoadRequest>,
     loading: Option<LoadRequest>,
@@ -62,6 +64,7 @@ impl ViewerApp {
         let mut app = ViewerApp {
             scene: Scene::default(),
             viewport: Viewport::default(),
+            player: AnimPlayer::default(),
             tree: ContentTree::new(folder),
             selected: None,
             loading: None,
@@ -409,9 +412,23 @@ impl ViewerApp {
         if !mesh.animation_names.is_empty() {
             egui::CollapsingHeader::new(format!("Animations ({})", mesh.animation_names.len()))
                 .default_open(false)
-                .show(ui, |ui| {
-                    for name in &mesh.animation_names {
-                        ui.label(RichText::new(format!("▶ {name}")).size(12.0));
+                .show(ui, |ui| match mesh.skin.as_ref() {
+                    Some(skin) => {
+                        for (i, a) in skin.animations.iter().enumerate() {
+                            let playing = self.player.current == Some(i);
+                            let label = format!("▶ {}  ({:.1}s)", a.name, a.duration);
+                            if ui
+                                .selectable_label(playing, RichText::new(label).size(12.0))
+                                .clicked()
+                            {
+                                self.player.play(i);
+                            }
+                        }
+                    }
+                    None => {
+                        for name in &mesh.animation_names {
+                            ui.label(RichText::new(format!("▶ {name}")).size(12.0));
+                        }
                     }
                 });
         }
@@ -505,6 +522,10 @@ impl eframe::App for ViewerApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_loads();
+        let dt = ctx.input(|i| i.stable_dt).min(0.1);
+        if self.player.tick(dt, &mut self.scene) {
+            ctx.request_repaint();
+        }
         self.handle_dropped_files(&ctx);
 
         self.menu_bar(ui);
@@ -520,6 +541,16 @@ impl eframe::App for ViewerApp {
                     ui.set_width(ui.available_width());
                     self.viewport.toolbar(ui, &self.scene);
                 });
+                let skin = self
+                    .scene
+                    .models()
+                    .first()
+                    .and_then(|m| m.mesh.skin.clone());
+                if skin.is_some() {
+                    egui::Panel::bottom("transport")
+                        .frame(theme::header_frame())
+                        .show(ui, |ui| self.player.ui(ui, skin.as_deref()));
+                }
                 self.viewport.ui(ui, frame, &self.scene);
             });
         // Keep the viewport live while a load runs in the background.

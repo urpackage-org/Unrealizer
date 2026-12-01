@@ -4,6 +4,10 @@ Universal Unreal Engine asset conversion tool. Reads packages from UE1 through
 UE5, converts through an intermediate representation, and writes a UE4/UE5 hub
 package or interchange files (glTF, FBX, PNG).
 
+New here? Read the [quick start](docs/quick-start.md), then the
+[wiki](docs/wiki/README.md). You need your own copy of each game: Unrealizer
+ships no game content ([LEGAL.md](LEGAL.md)).
+
 ## Status
 
 v1 stages 01–08 are complete at the CLI/interchange hub (see [PROGRESS.md](PROGRESS.md)).
@@ -33,6 +37,17 @@ Prebuilt downloads are on the [Releases](https://github.com/jf1shh/Unrealizer/re
 No game files ship with Unrealizer: point it at your own install. Building and publishing a
 release: [docs/releasing.md](docs/releasing.md).
 
+## First steps
+
+```
+unrealizer scan <any game file or folder>   # which game, what is inside, the command to convert it
+unrealizer convert <file> --asset <Name>    # character, weapon or map -> glTF folder (skins found automatically)
+unrealizer support                          # what converts for each game; `support ut2004` for quirks
+```
+
+Supported games and per-game quirks: [docs/games.md](docs/games.md) (generated from
+`crates/unrealizer-core/src/games/catalog.rs`).
+
 ## Commands
 
 ```
@@ -44,9 +59,12 @@ cargo run -p unrealizer-cli -- convert <src> --to ue45 -o out.uasset
 cargo run -p unrealizer-cli -- convert <ukx> --to gltf --asset <Mesh> --skins <utx> -o out-dir/
 cargo run -p unrealizer-cli -- export <pkg> -o out.gltf
 cargo run -p unrealizer-cli -- export-mesh <pkg> -o out.gltf   # or .fbx
+cargo run --release -p unrealizer-cli -- batch <install-or-mod-dir> -o out-dir/ [--check]  # convert everything, with a report (docs/batch.md)
 cargo run --release -p unrealizer-viewer -- [folder|package|.gltf]  # 3D viewer
 cargo run -p unrealizer-cli -- mix <recipe.json> -o out-dir/ [--install <ue5-project>]  # character part mixer (prototype)
 cargo run -p unrealizer-cli -- games [<install-or-project-dir>...]   # detected installs + character install support
+cargo run -p unrealizer-cli -- recipe check <x.recipe.json>...      # shareable recipe ready to post? (docs/recipes)
+cargo run -p unrealizer-cli -- recipe gallery <dir> -o <dir>/index.html  # static gallery page of a recipe folder
 scripts/texture-audit.sh <package> [object]   # .uasset + PNG
 python3 scripts/probe-package.py <package>    # raw tables, not our parser
 ```

@@ -5,6 +5,8 @@
 //! files will land where (and which are still blocked on a missing writer)
 //! before anything touches their game folder.
 
+pub mod catalog;
+
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 

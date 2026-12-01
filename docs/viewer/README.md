@@ -23,6 +23,7 @@ cargo run --release -p unrealizer-viewer -- <package|.gltf>    # open a file
 | UE2 static mesh (`.usx`) | `ue2::read_static_mesh` | First StaticMesh in the package |
 | UE3 package (`.upk`) | `ue3::read_character` | Skeletal meshes |
 | Converted glTF (`.gltf`/`.glb`) | `gltf` crate | Textured; mapped back to Unreal space |
+| UT99 map (`.unr`) | `convert::map::load_map` | World geometry, terrain and placed static meshes merged into one scene. Missing packages are looked up next to the map and in the game's usual folders |
 
 ## Content Browser tree
 
@@ -41,13 +42,14 @@ Content Browser: folders → packages → the meshes inside each package.
   filters file names in expanded folders.
 - Drop a file or folder on the window to open it.
 
-Not yet: UE4/UE5 meshes and maps (the core has no reader for them yet), BSP
-map geometry, animation playback. A package that the core cannot read shows
-the reader's error in the Output Log.
+Not yet: UE4/UE5 meshes and maps (the core has no reader for them yet), and
+UE2/UE3 maps. A package that the core cannot read shows the reader's error in
+the Output Log.
 
 ## Viewport
 
-LMB orbit, RMB/MMB pan, wheel zoom, F or double-click to frame. View modes:
+LMB orbit, RMB/MMB pan, wheel zoom, F or double-click to frame. Hold RMB
+and use WASD (Q/E down/up) to fly, as in UnrealEd. View modes:
 Lit, Unlit, Wireframe, Lit Wireframe, World Normals. Toggles: grid (Unreal
 axis colours, fades with distance), skeleton overlay.
 
@@ -55,6 +57,35 @@ The scene is Unreal space (Z-up, cm, left-handed). The camera mirrors Y so
 assets look the way they do in UnrealEd.
 
 ![Textured glTF](textured-gltf.png) ![Weapon in Lit Wireframe](weapon-wireframe.png)
+
+## Animation
+
+Characters with animations (UE1/UE2/UE3 skeletal meshes) get a transport bar
+under the viewport: sequence picker, play/pause, stop, loop, speed and a
+scrub slider. Clicking a name under **Animations** in Details plays it too.
+Skinning runs on the CPU (`anim::Skin`), so the skeleton overlay follows the
+pose.
+
+![DeathB playing with the skeleton overlay](animation.png)
+
+## Character Builder
+
+The **🔨 Character Builder** tab on the right (also under Tools) is the part
+mixer from [docs/character-mixer.md](../character-mixer.md) as a panel.
+
+1. Select a character in the Content Browser and press **Add** to make it a
+   source. Repeat for every character you want to take parts from. The radio
+   button marks the base, which supplies the skeleton and animations.
+2. Under **Body parts**, choose a source for each region (head, torso, hips,
+   arms, hands, legs, feet).
+3. **Build character** shows the mix in the viewport, ready to animate.
+4. **Export glTF** writes `<name>.gltf`, `.bin`, textures and a
+   `<name>.recipe.json` that `unrealizer-cli mix` can rebuild.
+5. **Install into game** lists detected installs (or add a game / UE5 project
+   folder by hand), shows what each file would do, and installs when the game
+   is supported. Today that is UE5 projects only, as in the CLI.
+
+![MercFemaleB with EgyptFemaleA head and arms, crouching](character-builder.png)
 
 ## Embedding (character mixer and other tools)
 

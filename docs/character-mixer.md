@@ -12,7 +12,9 @@ blocked; see [Limits](#limits).
 
 ## Quick start
 
-`recipe.json` (package paths are relative to the recipe file):
+`recipe.json` (package paths are relative to the recipe file). To share a
+mix, wrap it in a [recipe file](recipes/README.md) and use game paths
+(`ut2004:Animations/HumanFemaleA.ukx`) so it builds on anyone's install:
 
 ```json
 {
@@ -106,7 +108,8 @@ Then: add `EditPackages=<Name>` to `[Editor.EditorEngine]` in
 
 ## Viewer / GUI API
 
-Everything the CLI does is a library call, so the 3D viewer can drive it:
+Everything the CLI does is a library call, so the 3D viewer drives it: see the
+Character Builder panel in [docs/viewer](viewer/README.md#character-builder).
 
 | Call | Use |
 |---|---|

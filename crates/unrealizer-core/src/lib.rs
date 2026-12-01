@@ -9,6 +9,7 @@ pub mod binary;
 pub mod codecs;
 pub mod compression;
 pub mod convert;
+pub mod diagnose;
 pub use convert::provenance::Provenance;
 pub use convert::write::ue45::{write_material, write_texture};
 pub use convert::write::ConvertedPackage;
@@ -19,6 +20,7 @@ pub mod games;
 pub mod ir;
 pub mod mixer;
 pub mod package;
+pub mod recipe_file;
 pub mod script;
 
 pub use error::{ParseError, Result};

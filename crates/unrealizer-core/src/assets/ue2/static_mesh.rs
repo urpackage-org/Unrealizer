@@ -24,6 +24,7 @@ use crate::package::{ExportEntry, Package};
 
 /// `FStaticMeshSection`: position + index-run metadata for one material slot.
 struct RawSection {
+    is_strip: bool,
     first_index: u32,
     num_faces: u32,
 }
@@ -63,15 +64,16 @@ pub(super) fn parse_static_mesh(
 
     // Sections.
     let section_count = ensure_count(r.read_array_count()?, "sections")?;
-    let mut sections = Vec::with_capacity(section_count);
+    let mut sections = Vec::with_capacity(section_count.min(1024));
     for _ in 0..section_count {
-        let _f4 = r.read_i32()?;
+        let is_strip = r.read_i32()? != 0;
         let first_index = r.read_u16()? as u32;
         let _first_vertex = r.read_u16()?;
         let _last_vertex = r.read_u16()?;
         let _f_e = r.read_u16()?;
         let num_faces = r.read_u16()? as u32;
         sections.push(RawSection {
+            is_strip,
             first_index,
             num_faces,
         });
@@ -165,27 +167,39 @@ pub(super) fn parse_static_mesh(
     Ok(mesh)
 }
 
-/// Turn each section's triangle strip into a triangle list, flipping every
-/// other triangle to keep the winding and dropping degenerate ones.
+/// Turn each strip section into a triangle list (flipping every other
+/// triangle to keep winding and dropping degenerate ones), while passing
+/// non-strip (`is_strip == false`) sections through as triangle lists.
 fn strips_to_lists(sections: &[RawSection], strip: &[u32]) -> (Vec<RawSection>, Vec<u32>) {
     let mut out_sections = Vec::with_capacity(sections.len());
     let mut out = Vec::new();
     for sec in sections {
         let start = (sec.first_index as usize).min(strip.len());
-        let end = (start + sec.num_faces as usize).min(strip.len());
         let first = out.len() as u32;
-        for i in start..end.saturating_sub(2) {
-            let (a, b, c) = (strip[i], strip[i + 1], strip[i + 2]);
-            if a == b || b == c || a == c {
-                continue;
+        if sec.is_strip {
+            let end = start
+                .saturating_add(sec.num_faces as usize)
+                .min(strip.len());
+            for i in start..end.saturating_sub(2) {
+                let (a, b, c) = (strip[i], strip[i + 1], strip[i + 2]);
+                if a == b || b == c || a == c {
+                    continue;
+                }
+                if (i - start).is_multiple_of(2) {
+                    out.extend([a, b, c]);
+                } else {
+                    out.extend([b, a, c]);
+                }
             }
-            if (i - start).is_multiple_of(2) {
-                out.extend([a, b, c]);
-            } else {
-                out.extend([b, a, c]);
-            }
+        } else {
+            let count = (sec.num_faces as usize)
+                .saturating_mul(3)
+                .min(strip.len().saturating_sub(start));
+            let tris = count / 3;
+            out.extend_from_slice(&strip[start..start + tris * 3]);
         }
         out_sections.push(RawSection {
+            is_strip: false,
             first_index: first,
             num_faces: (out.len() as u32 - first) / 3,
         });
@@ -279,4 +293,33 @@ fn materials_from_props(pkg: &Package, props: &[crate::assets::common::Ue12Prope
         out.push(material);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_to_lists_handles_strip_and_triangle_list_sections() {
+        let sections = [
+            RawSection {
+                is_strip: true,
+                first_index: 0,
+                num_faces: 4,
+            },
+            RawSection {
+                is_strip: false,
+                first_index: 4,
+                num_faces: 2,
+            },
+        ];
+        // Strip: [0, 1, 2, 3] -> (0,1,2), (2,1,3).
+        // List: [4, 5, 6, 7, 8, 9] -> unchanged.
+        let indices = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let (out_secs, out_idx) = strips_to_lists(&sections, &indices);
+        assert_eq!(out_secs.len(), 2);
+        assert_eq!((out_secs[0].first_index, out_secs[0].num_faces), (0, 2));
+        assert_eq!((out_secs[1].first_index, out_secs[1].num_faces), (6, 2));
+        assert_eq!(out_idx, vec![0, 1, 2, 2, 1, 3, 4, 5, 6, 7, 8, 9]);
+    }
 }

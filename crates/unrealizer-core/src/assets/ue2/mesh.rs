@@ -370,25 +370,25 @@ fn skip_uc2_lod_tail(r: &mut PkgReader<'_>) -> Result<()> {
         skip_fixed(r, 1, 36)?; // three FVectors
     }
     if r.version >= 127 {
-        let sections = r.read_array_count()?;
-        skip_fixed(r, sections, 18)?; // FSkelMeshSection
-        let shorts = r.read_array_count()?;
-        skip_fixed(r, shorts, 2)?;
+        let sections = ensure_count(r.read_array_count()?, "uc2 lod sections")?;
+        skip_fixed(r, sections as i32, 18)?; // FSkelMeshSection
+        let shorts = ensure_count(r.read_array_count()?, "uc2 lod shorts")?;
+        skip_fixed(r, shorts as i32, 2)?;
         let _f_bc = r.read_i32()?;
         skip_fixed(r, 1, 12)?; // f14, f18, f1C
         let in_gpu_memory = if packed { r.read_i32()? != 0 } else { false };
         if !in_gpu_memory {
-            let verts = r.read_array_count()?;
+            let verts = ensure_count(r.read_array_count()?, "uc2 lod verts")?;
             // Position, normal, two shorts and eight bytes (licensee 1), or
             // 3 + 3 + 1 + 1 + 8 ints (licensee 0).
-            skip_fixed(r, verts, if packed { 22 } else { 64 })?;
+            skip_fixed(r, verts as i32, if packed { 22 } else { 64 })?;
         }
         if r.version >= 128 {
-            let groups = r.read_array_count()?;
+            let groups = ensure_count(r.read_array_count()?, "uc2 lod groups")?;
             for _ in 0..groups {
                 let _f0 = r.read_u16()?;
-                let n = r.read_array_count()?;
-                skip_fixed(r, n, 2)?;
+                let n = ensure_count(r.read_array_count()?, "uc2 lod group items")?;
+                skip_fixed(r, n as i32, 2)?;
             }
         }
     }

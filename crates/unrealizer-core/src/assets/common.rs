@@ -439,6 +439,9 @@ pub struct Ue12Property {
     pub array_index: u32,
     pub value: Vec<u8>,
     pub bool_value: bool,
+    /// True for UC2 (v145+) where `ObjectProperty` payloads are `i32` instead
+    /// of compact indices.
+    pub int32_indices: bool,
 }
 
 impl Ue12Property {
@@ -474,8 +477,11 @@ impl Ue12Property {
         Some([f(0)?, f(1)?, f(2)?])
     }
 
-    /// An object reference (compact index) as an `ObjectRef`.
+    /// An object reference (`i32` for UC2 v145+, compact index otherwise) as an `ObjectRef`.
     pub fn as_object(&self) -> Option<ObjectRef> {
+        if self.int32_indices {
+            return self.as_i32().map(ObjectRef::from_raw);
+        }
         let mut r = BinaryReader::new(&self.value);
         read_compact_index_raw(&mut r).ok().map(ObjectRef::from_raw)
     }
@@ -484,6 +490,7 @@ impl Ue12Property {
 /// Read a UE1/UE2 property-tag list into [`Ue12Property`] values (same
 /// encoding as [`skip_property_list`]).
 pub fn read_property_list_ue12(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<Ue12Property>> {
+    let int32_indices = pkg.header.uses_int32_indices();
     let mut props = Vec::new();
     loop {
         let name = r.read_tag_name(pkg)?;
@@ -537,6 +544,7 @@ pub fn read_property_list_ue12(r: &mut PkgReader<'_>, pkg: &Package) -> Result<V
             array_index,
             value,
             bool_value,
+            int32_indices,
         });
     }
 }
@@ -672,5 +680,34 @@ mod tests {
         assert!(r.skip(5).is_err());
         assert!(r.seek(4).is_ok());
         assert_eq!(r.pos(), 4);
+    }
+
+    #[test]
+    fn as_object_respects_int32_indices_flag() {
+        // UC2 (v145+) stores object refs as little-endian i32 (imports < 0, exports >= 64).
+        let prop_i32 = Ue12Property {
+            name: "Material".into(),
+            type_id: 5,
+            struct_name: None,
+            array_index: 0,
+            value: (-12i32).to_le_bytes().to_vec(),
+            bool_value: false,
+            int32_indices: true,
+        };
+        assert_eq!(prop_i32.as_object(), Some(ObjectRef::from_raw(-12)));
+
+        let prop_big = Ue12Property {
+            value: 300i32.to_le_bytes().to_vec(),
+            ..prop_i32.clone()
+        };
+        assert_eq!(prop_big.as_object(), Some(ObjectRef::from_raw(300)));
+
+        // Standard UE1/UE2 uses compact indices (single byte 0x85 = -5).
+        let prop_compact = Ue12Property {
+            value: vec![0x80 | 0x05], // negative sign bit + value 5 => -5
+            int32_indices: false,
+            ..prop_i32
+        };
+        assert_eq!(prop_compact.as_object(), Some(ObjectRef::from_raw(-5)));
     }
 }

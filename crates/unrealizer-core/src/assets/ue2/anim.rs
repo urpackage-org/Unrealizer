@@ -204,7 +204,7 @@ fn flex_track_type(r: &PkgReader<'_>, t: i32) -> i32 {
 /// `TArray<FlexTrackBasePtr>` serialized inline (UE2.5, versions < 147).
 fn read_inline_flex_tracks(r: &mut PkgReader<'_>) -> Result<Vec<RawAnalogTrack>> {
     let count = ensure_count(r.read_array_count()?, "flex tracks")?;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
         let raw_type = r.read_i32()?;
         let mut t = empty_track();
@@ -249,7 +249,8 @@ fn read_inline_flex_tracks(r: &mut PkgReader<'_>) -> Result<Vec<RawAnalogTrack>>
             }
             other => {
                 return Err(crate::error::ParseError::Unsupported(format!(
-                    "unknown animation flex track type {other}"
+                    "unknown animation flex track type {other} at offset {}",
+                    r.pos()
                 )))
             }
         }
@@ -279,7 +280,7 @@ fn read_uc2_moves(r: &mut PkgReader<'_>) -> Result<Vec<RawMotionChunk>> {
         flex_types: Vec<i32>,
     }
     let count = ensure_count(r.read_array_count()?, "moves")?;
-    let mut headers = Vec::with_capacity(count);
+    let mut headers = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
         let _root_speed = r.read_fvector()?;
         let track_time = r.read_f32()?;
@@ -309,11 +310,11 @@ fn read_uc2_moves(r: &mut PkgReader<'_>) -> Result<Vec<RawMotionChunk>> {
         });
     }
 
-    let mut data = crate::binary::BinaryReader::new(&buffer);
+    let mut data = crate::binary::BinaryReader::with_endianness(&buffer, r.reader().endianness());
     let mut out = Vec::with_capacity(headers.len());
     for h in headers {
         // Each raw array: its byte size from the package, its items from the buffer.
-        let mut tracks = Vec::with_capacity(h.anim_tracks + h.flex_types.len());
+        let mut tracks = Vec::with_capacity((h.anim_tracks + h.flex_types.len()).min(1024));
         for _ in 0..h.anim_tracks {
             let mut t = empty_track();
             for _ in 0..r.read_u32()? / 16 {
@@ -380,7 +381,8 @@ fn read_uc2_moves(r: &mut PkgReader<'_>) -> Result<Vec<RawMotionChunk>> {
                 }
                 other => {
                     return Err(crate::error::ParseError::Unsupported(format!(
-                        "unknown UC2 animation track type {other}"
+                        "unknown UC2 animation track type {other} at offset {}",
+                        r.pos()
                     )))
                 }
             }
@@ -415,7 +417,7 @@ fn read_buf_quat48(d: &mut crate::binary::BinaryReader<'_>) -> Result<FQuat> {
 fn read_uc1_analog_track(r: &mut PkgReader<'_>) -> Result<RawAnalogTrack> {
     let _flags = r.read_u32()?;
     let quat_count = ensure_count(r.read_array_count()?, "key quat")?;
-    let mut key_quat = Vec::with_capacity(quat_count);
+    let mut key_quat = Vec::with_capacity(quat_count.min(4096));
     for _ in 0..quat_count {
         let s = 1.0 / 16383.0;
         key_quat.push(FQuat {
@@ -426,7 +428,7 @@ fn read_uc1_analog_track(r: &mut PkgReader<'_>) -> Result<RawAnalogTrack> {
         });
     }
     let pos_count = ensure_count(r.read_array_count()?, "key pos")?;
-    let mut key_pos = Vec::with_capacity(pos_count);
+    let mut key_pos = Vec::with_capacity(pos_count.min(4096));
     for _ in 0..pos_count {
         key_pos.push(FVector {
             x: r.read_i16()? as f32 / 100.0,
@@ -435,7 +437,7 @@ fn read_uc1_analog_track(r: &mut PkgReader<'_>) -> Result<RawAnalogTrack> {
         });
     }
     let time_count = ensure_count(r.read_array_count()?, "key time")?;
-    let mut key_time = Vec::with_capacity(time_count);
+    let mut key_time = Vec::with_capacity(time_count.min(4096));
     for _ in 0..time_count {
         key_time.push(r.read_f32()?);
     }

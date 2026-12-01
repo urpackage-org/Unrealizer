@@ -10,10 +10,28 @@ v1 stages 01–08 are complete at the CLI/interchange hub (see [PROGRESS.md](PRO
 Character E2E Phase A–B: named UE2 closure + PBR slot materials for `MercFemaleA`.
 Phase C `convert --to gltf` writes one textured, animated glTF folder (Blender-proven;
 UE 5.8 Interchange pending). See [PROGRESS.md](PROGRESS.md#resume-here-2026-10-20).
-Post-v1: Tauri GUI, Nanite, IoStore, ACL, UE3 material graphs.
+A 3D asset viewer with an Unreal-editor look ships as `unrealizer-viewer`
+([docs/viewer](docs/viewer/README.md)).
+Post-v1: Nanite, IoStore, ACL, UE3 material graphs.
+Prototype: character part mixer ([docs/character-mixer.md](docs/character-mixer.md)) builds a
+character from regions of others and installs glTF into UE5 projects; installs into
+UT99/UT2004/UT3/UT4 are blocked on their package writers.
 
 Cooked `.uasset` files are not editor-source. Import the companion PNG in
 UnrealEd. Limits: no UE1/2/3 package writers, no `.tfc`/`.ubulk`, no HDR IR.
+
+## Install
+
+Prebuilt downloads are on the [Releases](https://github.com/jf1shh/Unrealizer/releases) page:
+
+- **Windows:** run `unrealizer-<version>-windows-x86_64-setup.exe`. It installs for your
+  user without an admin prompt, adds `unrealizer` to PATH, and adds a Start menu entry for
+  the viewer. A plain `.zip` is there too.
+- **Linux:** unpack `unrealizer-<version>-linux-x86_64.tar.gz` and run `./install.sh`
+  (installs to `~/.local/bin`; `./install.sh --uninstall` removes it).
+
+No game files ship with Unrealizer: point it at your own install. Building and publishing a
+release: [docs/releasing.md](docs/releasing.md).
 
 ## Commands
 
@@ -26,9 +44,17 @@ cargo run -p unrealizer-cli -- convert <src> --to ue45 -o out.uasset
 cargo run -p unrealizer-cli -- convert <ukx> --to gltf --asset <Mesh> --skins <utx> -o out-dir/
 cargo run -p unrealizer-cli -- export <pkg> -o out.gltf
 cargo run -p unrealizer-cli -- export-mesh <pkg> -o out.gltf   # or .fbx
+cargo run --release -p unrealizer-viewer -- [folder|package|.gltf]  # 3D viewer
+cargo run -p unrealizer-cli -- mix <recipe.json> -o out-dir/ [--install <ue5-project>]  # character part mixer (prototype)
+cargo run -p unrealizer-cli -- games [<install-or-project-dir>...]   # detected installs + character install support
 scripts/texture-audit.sh <package> [object]   # .uasset + PNG
 python3 scripts/probe-package.py <package>    # raw tables, not our parser
 ```
 
 Agent entry: [AGENTS.md](AGENTS.md). Format research: [CLAUDE.md](CLAUDE.md)
 and `.grok/skills/unreal-format-research/`.
+
+## License
+
+Unrealizer is free software under the [GNU General Public License v3.0 or later](LICENSE).
+It does not include any game assets: you supply files from games you own.

@@ -25,6 +25,12 @@ pub enum CharacterSource {
         package_name: String,
         object_name: Option<String>,
     },
+    /// A character assembled by the part mixer from several sources.
+    Mixed {
+        name: String,
+        /// Source ids, base first.
+        sources: Vec<String>,
+    },
     /// A legacy UE1 vertex-mesh pair (*_d.3d + *_a.3d).
     Ue1VertexMesh {
         data_path: String,
@@ -89,6 +95,7 @@ fn source_description(source: &CharacterSource) -> String {
         CharacterSource::Ue1Package { path, .. } => format!("ue1: {path}"),
         CharacterSource::Ue2Package { path, .. } => format!("ue2: {path}"),
         CharacterSource::Ue3Package { path, .. } => format!("ue3: {path}"),
+        CharacterSource::Mixed { name, sources } => format!("mix {name}: {}", sources.join(" + ")),
         CharacterSource::Ue1VertexMesh { data_path, .. } => format!("ue1_vertex: {data_path}"),
     }
 }

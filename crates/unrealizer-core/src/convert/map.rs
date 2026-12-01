@@ -163,6 +163,25 @@ pub fn load_static_mesh(
     })
 }
 
+/// Resolve material references (raw object refs inside `pkg`, with poly
+/// flags) to textures the way map slots are: imports are looked up through
+/// `search`, and Shader/FinalBlend/Combiner chains are followed. Returns one
+/// texture (or `None`) per input.
+pub fn resolve_material_refs(
+    pkg: &Package,
+    data: &[u8],
+    refs: &[(i32, u32)],
+    search: &mut PackageSearch,
+) -> Vec<Option<IrTexture>> {
+    let mut slots = SlotTable::default();
+    refs.iter()
+        .map(|&(r, flags)| {
+            let slot = slots.slot(None, ObjectRef::from_raw(r), flags, (pkg, data), search);
+            slots.textures[slot].clone()
+        })
+        .collect()
+}
+
 /// Load a map package's level and resolve its textures and actor meshes.
 pub fn load_map(
     source: &str,

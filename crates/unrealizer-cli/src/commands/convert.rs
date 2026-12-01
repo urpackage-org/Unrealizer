@@ -316,7 +316,7 @@ fn run_gltf_closure(
     json: bool,
 ) -> anyhow::Result<()> {
     use unrealizer_core::convert::character::{
-        load_ue1_vertex_closure, load_ue2_closure, load_ue3_closure,
+        load_ue1_vertex_closure, load_ue2_closure, load_ue3_closure, resolve_ue2_slots_from_search,
     };
     use unrealizer_core::export::encode_texture_png;
     use unrealizer_core::export::gltf::{closure_texture_files, export_closure};
@@ -409,6 +409,11 @@ fn run_gltf_closure(
             asset,
             &skin_refs,
         )
+        .map(|mut closure| {
+            let dirs = unrealizer_core::convert::map::default_search_dirs(source, &[]);
+            resolve_ue2_slots_from_search(&mut closure, &pkg, &data, &dirs);
+            closure
+        })
     }
     .context("failed to load mesh closure")?;
 

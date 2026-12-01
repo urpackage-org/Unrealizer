@@ -160,6 +160,20 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
   folder. Soldier, Commando, FCommando, SGirl and Boss come out fully
   textured. Classes that set `MultiSkins`/`Skin` instead are honoured too.
 
+## Weapons (UT99 / UT2004), 2026-12-01
+
+- UT2004 1st/3rd-person weapon meshes (`Animations/Weapons.ukx`) reference
+  Shaders/FinalBlends in `Textures/WeaponSkins.utx`; `convert` follows them
+  with the map loader's slot resolution through the game folders, so no
+  `--skins` is needed. 28/28 meshes validate, 47/48 slots textured (one
+  ShockRifle_1st effect slot left).
+- UT2004 pickups and props are `StaticMesh` exports (`StaticMeshes/
+  WeaponStaticMesh.usx` etc.); `convert --asset <StaticMesh>` writes a
+  textured, unskinned glTF. 38/38 validate, 35 fully textured.
+- UT99 weapon ammo counters (`FlakAmmoLED`, `AmmoLed`, `miniammoled`) are
+  `ScriptedTexture`s drawn at run time; their `SourceTexture` is exported as
+  the background.
+
 ## UE1 maps (`.unr`)
 
 - **`ULevel` (v>61) layout**: state frame if `RF_HasStack`, property list,

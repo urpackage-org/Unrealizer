@@ -183,6 +183,13 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
 - **Map imports carry the class name**, so an import is matched to the
   export with the same name *and* class (BotPack has a `Palette` and a
   `FireTexture` both named `bluestuff`).
+- **UE2 class defaults** use the UE1 tail plus up to two trailing FName
+  arrays after ClassConfigName (HideCategories, ...). With that, the same
+  back-scan finds 10/10 classes in `XPickups.u` and 279/281 in `Engine.u`.
+- **UE2 `StaticMesh.Materials`** is a tagged array: compact count, then each
+  FStaticMeshMaterial element is its own tagged property list
+  (`EnableCollision` bool, `Material` object, `None`). Section *i* draws
+  material *i*.
 - **Negative `DrawScale3D`** is used to mirror static meshes (CTF-Magma);
   it goes to the glTF node scale as is, and glTF flips winding for a
   negative-determinant transform just as the engine does.

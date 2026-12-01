@@ -43,6 +43,8 @@ pub struct IrActor {
     pub pre_pivot: [f32; 3],
     /// UE2 `StaticMesh` property.
     pub static_mesh: Option<ObjectRef>,
+    /// Package whose tables `static_mesh` indexes (see `mesh_package`).
+    pub static_mesh_package: Option<String>,
     /// `Skin` property, or the first `Skins` entry on UE2.
     pub skin: Option<ObjectRef>,
     /// Raw `DrawType` byte (UE1/UE2 `EDrawType`), when set.
@@ -64,6 +66,7 @@ impl IrActor {
             brush: None,
             pre_pivot: [0.0; 3],
             static_mesh: None,
+            static_mesh_package: None,
             skin: None,
             draw_type: None,
             hidden: false,

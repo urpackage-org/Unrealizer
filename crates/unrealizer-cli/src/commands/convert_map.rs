@@ -68,7 +68,12 @@ pub fn run(
     for texture in closure.textures.iter().flatten() {
         if written.insert(texture.name.clone()) {
             let png = encode_texture_png(texture).context("failed to encode texture PNG")?;
-            std::fs::write(output_dir.join("textures").join(format!("{}.png", texture.name)), png)?;
+            std::fs::write(
+                output_dir
+                    .join("textures")
+                    .join(format!("{}.png", texture.name)),
+                png,
+            )?;
         }
     }
 
@@ -138,7 +143,10 @@ pub fn run(
             unresolved.len()
         );
         if !unresolved.is_empty() {
-            println!("  unresolved: {} (pass --search <dir> for the packages that hold them)", unresolved.join(", "));
+            println!(
+                "  unresolved: {} (pass --search <dir> for the packages that hold them)",
+                unresolved.join(", ")
+            );
         }
     }
     Ok(())

@@ -14,9 +14,7 @@ use crate::error::Result;
 use crate::ir::fidelity::FidelityReport;
 use crate::ir::level::poly_flags;
 use crate::ir::material::{translate_legacy_to_pbr, IrMaterial};
-use crate::ir::{
-    IrActor, IrBspPoly, IrLevel, IrMeshSection, IrSkeletalMesh, IrTexture, IrVertex,
-};
+use crate::ir::{IrActor, IrBspPoly, IrLevel, IrMeshSection, IrSkeletalMesh, IrTexture, IrVertex};
 use crate::package::{ObjectRef, Package};
 
 /// File extensions the engine searches for a package name.
@@ -149,8 +147,10 @@ pub fn load_map(
                 && actor.draw_type.is_none_or(|t| t == 8) =>
             {
                 let mesh_ref = actor.static_mesh.unwrap_or(ObjectRef::Null);
-                *mesh_index.entry((None, mesh_ref.to_raw())).or_insert_with(|| {
-                    let mesh = load_placed_mesh(pkg, data, None, mesh_ref, search, &mut slots)?;
+                let key = (actor.static_mesh_package.clone(), mesh_ref.to_raw());
+                *mesh_index.entry(key).or_insert_with(|| {
+                    let ctx = actor.static_mesh_package.as_deref();
+                    let mesh = load_placed_mesh(pkg, data, ctx, mesh_ref, search, &mut slots)?;
                     placed_meshes.push(mesh);
                     Some(placed_meshes.len() - 1)
                 })
@@ -174,7 +174,9 @@ pub fn load_map(
         report.loss(
             crate::ir::fidelity::FidelitySeverity::Warning,
             "actors",
-            format!("{missing} actor mesh(es) not found or not readable; those actors are empty nodes"),
+            format!(
+                "{missing} actor mesh(es) not found or not readable; those actors are empty nodes"
+            ),
         );
     }
     report.preserve(format!(
@@ -259,7 +261,8 @@ impl SlotTable {
 
 /// Material properties followed, in order, to find the texture a UE2
 /// material (`Shader`, `FinalBlend`, `Combiner`, ...) draws with.
-const MATERIAL_TEXTURE_PROPS: [&str; 5] = ["Diffuse", "Material", "Material1", "Texture", "Material2"];
+const MATERIAL_TEXTURE_PROPS: [&str; 5] =
+    ["Diffuse", "Material", "Material1", "Texture", "Material2"];
 
 /// The texture behind export `index` of package `owner`: the export itself
 /// when it is a texture, else the first texture reached through
@@ -325,7 +328,11 @@ fn build_world(
         }
         // Only the flags that change the material split slots.
         let material_flags = poly.poly_flags
-            & (poly_flags::MASKED | poly_flags::TRANSLUCENT | poly_flags::TWO_SIDED | 0x40 | 0x20000);
+            & (poly_flags::MASKED
+                | poly_flags::TRANSLUCENT
+                | poly_flags::TWO_SIDED
+                | 0x40
+                | 0x20000);
         let slot = slots.slot(None, poly.texture, material_flags, (pkg, data), search);
         let (w, h) = slots.textures[slot]
             .as_ref()
@@ -335,7 +342,11 @@ fn build_world(
 
         let first = mesh.vertices.len() as u32;
         for p in &poly.vertices {
-            let d = [p[0] - poly.base[0], p[1] - poly.base[1], p[2] - poly.base[2]];
+            let d = [
+                p[0] - poly.base[0],
+                p[1] - poly.base[1],
+                p[2] - poly.base[2],
+            ];
             let u = (dot(d, poly.u_vec) + poly.pan_u) / w;
             let v = (dot(d, poly.v_vec) + poly.pan_v) / h;
             let mut vertex = IrVertex::new(*p, [u, v]);
@@ -376,7 +387,9 @@ fn build_world(
         mesh.indices.extend(run);
     }
     if skipped_hidden > 0 {
-        report.preserve(format!("{skipped_hidden} invisible/portal BSP polygons left out"));
+        report.preserve(format!(
+            "{skipped_hidden} invisible/portal BSP polygons left out"
+        ));
     }
     if skipped_sky > 0 {
         report.loss_lit(
@@ -468,9 +481,7 @@ fn class_defaults(
     let mut chain = Vec::new();
     let (mut ctx, mut r) = (None::<String>, class);
     for _ in 0..32 {
-        let Some((owner, index)) =
-            locate(ctx.as_deref(), r, (pkg, data), search)
-        else {
+        let Some((owner, index)) = locate(ctx.as_deref(), r, (pkg, data), search) else {
             break;
         };
         let Some((owner_pkg, owner_data)) = package_in(owner.as_deref(), (pkg, data), search)
@@ -523,7 +534,13 @@ fn load_placed_mesh(
         .iter()
         .map(|m| {
             let r = ObjectRef::from_raw(m.texture_ref);
-            slots.slot(mesh_pkg_name.as_deref(), r, m.poly_flags, (pkg, data), search)
+            slots.slot(
+                mesh_pkg_name.as_deref(),
+                r,
+                m.poly_flags,
+                (pkg, data),
+                search,
+            )
         })
         .collect();
     for section in &mut mesh.sections {
@@ -564,7 +581,14 @@ pub fn default_search_dirs(map_path: &Path, extra: &[PathBuf]) -> Vec<PathBuf> {
     dirs.push(maps_dir.to_path_buf());
     // The game folders next to `Maps/` (any letter case, as UT2004 uses
     // lowercase names on Linux installs).
-    const GAME_DIRS: [&str; 6] = ["Textures", "System", "StaticMeshes", "Animations", "Meshes", "Sounds"];
+    const GAME_DIRS: [&str; 6] = [
+        "Textures",
+        "System",
+        "StaticMeshes",
+        "Animations",
+        "Meshes",
+        "Sounds",
+    ];
     if let Some(Ok(entries)) = maps_dir.parent().map(std::fs::read_dir) {
         let mut found: Vec<PathBuf> = entries
             .flatten()

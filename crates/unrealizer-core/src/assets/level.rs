@@ -32,7 +32,10 @@ pub fn read_level_with_defaults(
     data: &[u8],
     defaults: &mut dyn FnMut(ObjectRef) -> ClassDefaults,
 ) -> Result<IrLevel> {
-    if !matches!(pkg.header.generation, EngineGeneration::Ue1 | EngineGeneration::Ue2) {
+    if !matches!(
+        pkg.header.generation,
+        EngineGeneration::Ue1 | EngineGeneration::Ue2
+    ) {
         return Err(ParseError::NotImplemented {
             offset: 0,
             message: format!(
@@ -123,7 +126,7 @@ pub fn read_actor(
     Ok(a)
 }
 
-/// Apply one property; object references other than `Mesh` are kept only
+/// Apply one property; object references other than `Mesh`/`StaticMesh` are kept only
 /// when they index the level's own package (`package` is `None`).
 fn apply_actor_prop(a: &mut IrActor, package: Option<&str>, p: &Ue12Property) {
     let local = package.is_none();
@@ -138,7 +141,10 @@ fn apply_actor_prop(a: &mut IrActor, package: Option<&str>, p: &Ue12Property) {
         }
         "Brush" if local => a.brush = p.as_object().filter(|o| !o.is_null()),
         "PrePivot" => a.pre_pivot = p.as_vec3().unwrap_or(a.pre_pivot),
-        "StaticMesh" if local => a.static_mesh = p.as_object().filter(|o| !o.is_null()),
+        "StaticMesh" => {
+            a.static_mesh = p.as_object().filter(|o| !o.is_null());
+            a.static_mesh_package = package.map(str::to_string);
+        }
         "Skin" if local => a.skin = p.as_object().filter(|o| !o.is_null()),
         "Skins" if local && p.array_index == 0 && a.skin.is_none() => {
             a.skin = p.as_object().filter(|o| !o.is_null())
@@ -169,8 +175,11 @@ pub fn read_class_defaults(
     export: &ExportEntry,
     data: &[u8],
 ) -> Option<Vec<Ue12Property>> {
-    // The tail check below is the UE1 `UClass` layout.
-    if pkg.header.generation != EngineGeneration::Ue1 {
+    // The tail check below is the UE1/UE2 `UClass` layout.
+    if !matches!(
+        pkg.header.generation,
+        EngineGeneration::Ue1 | EngineGeneration::Ue2
+    ) {
         return None;
     }
     let start = export.serial_offset.max(0) as usize;
@@ -207,18 +216,26 @@ fn class_tail_ends_at(pkg: &Package, bytes: &[u8], x: usize) -> bool {
         if r.skip(4 + 16).is_err() {
             continue;
         }
-        let Ok(deps) = r.read_compact_index() else { continue };
+        let Ok(deps) = r.read_compact_index() else {
+            continue;
+        };
         if !(1..=512).contains(&deps) {
             continue;
         }
         for _ in 0..deps {
-            let Ok(class) = r.read_compact_index() else { continue 'candidate };
-            let Ok(deep) = r.read_u32() else { continue 'candidate };
+            let Ok(class) = r.read_compact_index() else {
+                continue 'candidate;
+            };
+            let Ok(deep) = r.read_u32() else {
+                continue 'candidate;
+            };
             if r.read_u32().is_err() || !valid_object(class) || class == 0 || deep > 1 {
                 continue 'candidate;
             }
         }
-        let Ok(imports) = r.read_compact_index() else { continue };
+        let Ok(imports) = r.read_compact_index() else {
+            continue;
+        };
         if !(0..=512).contains(&imports) {
             continue;
         }
@@ -240,6 +257,27 @@ fn class_tail_ends_at(pkg: &Package, bytes: &[u8], x: usize) -> bool {
         }
         if y + r.pos() as usize == x {
             return true;
+        }
+        // UE2 appends FName arrays (HideCategories, ...) after the config
+        // name; accept up to two of them.
+        if pkg.header.generation == EngineGeneration::Ue2 {
+            for _ in 0..2 {
+                let Ok(count) = r.read_compact_index() else {
+                    continue 'candidate;
+                };
+                if !(0..=256).contains(&count) {
+                    continue 'candidate;
+                }
+                for _ in 0..count {
+                    match r.read_compact_index() {
+                        Ok(n) if valid_name(n) => {}
+                        _ => continue 'candidate,
+                    }
+                }
+                if y + r.pos() as usize == x {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -263,7 +301,11 @@ struct BspSurf {
 }
 
 /// Read a UE1 (version > 61) or UE2 `UModel` and return its node polygons.
-pub fn read_model_polys(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Result<Vec<IrBspPoly>> {
+pub fn read_model_polys(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+) -> Result<Vec<IrBspPoly>> {
     let mut r = export_reader(pkg, export, data)?;
     skip_state_frame(&mut r, export)?;
     let _props = read_property_list_ue12(&mut r, pkg)?;

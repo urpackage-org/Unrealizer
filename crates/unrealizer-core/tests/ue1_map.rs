@@ -20,7 +20,11 @@ fn reads_level_bsp_and_actors() {
     let level = read_level(&pkg, &data).expect("read level");
     assert_eq!(level.bsp.len(), 15);
     assert_eq!(level.actors.len(), 19);
-    let starts: Vec<_> = level.actors.iter().filter(|a| a.class == "PlayerStart").collect();
+    let starts: Vec<_> = level
+        .actors
+        .iter()
+        .filter(|a| a.class == "PlayerStart")
+        .collect();
     assert_eq!(starts.len(), 3);
     assert_eq!(starts[1].rotation, [0, -16040, 0]);
     // The room spans x 128..1152; every BSP polygon lies inside it.
@@ -45,7 +49,11 @@ fn bsp_triangles_face_along_surface_normals_in_gltf() {
             [b[0] - a[0], b[1] - a[1], b[2] - a[2]],
             [c[0] - a[0], c[1] - a[1], c[2] - a[2]],
         );
-        let face = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+        let face = [
+            u[1] * w[2] - u[2] * w[1],
+            u[2] * w[0] - u[0] * w[2],
+            u[0] * w[1] - u[1] * w[0],
+        ];
         let n = g(mesh.vertices[t[0] as usize].normal);
         assert!(face[0] * n[0] + face[1] * n[1] + face[2] * n[2] > 0.0);
     }
@@ -93,7 +101,8 @@ fn exports_level_scene_with_actor_nodes() {
 /// the end of the class export and must be found by a validated back-scan.
 #[test]
 fn reads_ue1_class_defaults_with_mesh() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue1/UPak.u");
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue1/UPak.u");
     let data = std::fs::read(&path).expect("read UPak.u");
     let pkg = Package::parse(&data).expect("parse");
     let classes: Vec<_> = pkg
@@ -107,9 +116,21 @@ fn reads_ue1_class_defaults_with_mesh() {
         .count();
     assert_eq!(found, classes.len(), "every UPak class has a defaults list");
 
-    let launcher = classes.iter().find(|e| e.object_name == "GrenadeLauncher").unwrap();
+    let launcher = classes
+        .iter()
+        .find(|e| e.object_name == "GrenadeLauncher")
+        .unwrap();
     let props = unrealizer_core::assets::level::read_class_defaults(&pkg, launcher, &data).unwrap();
-    let mesh = props.iter().find(|p| p.name == "Mesh").and_then(|p| p.as_object()).unwrap();
-    let unrealizer_core::package::ObjectRef::Export(i) = mesh else { panic!("mesh is local") };
-    assert_eq!(unrealizer_core::assets::common::export_class_name(&pkg, &pkg.exports[i as usize]), "LodMesh");
+    let mesh = props
+        .iter()
+        .find(|p| p.name == "Mesh")
+        .and_then(|p| p.as_object())
+        .unwrap();
+    let unrealizer_core::package::ObjectRef::Export(i) = mesh else {
+        panic!("mesh is local")
+    };
+    assert_eq!(
+        unrealizer_core::assets::common::export_class_name(&pkg, &pkg.exports[i as usize]),
+        "LodMesh"
+    );
 }

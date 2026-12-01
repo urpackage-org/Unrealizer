@@ -72,9 +72,11 @@ UT2004 first.
 - **UT2004 maps** (in progress): same command on `.ut2`. UE2 BSP read with
   its own node/surf layout; `StaticMeshActor`s place their static mesh;
   `Shader`/`FinalBlend`/`Combiner` materials resolve to their diffuse
-  texture. CTF-Magma: 2037 BSP triangles, 97 static mesh actors placed,
-  Khronos validator 0 errors. Not yet: UE2 class defaults (pickup bases),
-  terrain, `Skins` overrides, emitters.
+  texture; UE2 class defaults give pickups their static meshes; UE2 static
+  meshes now carry their per-section materials. CTF-Magma: 2037 BSP
+  triangles, 223 actors drawn, 41 textures, Khronos validator 0 errors.
+  Not yet: terrain, `Skins` overrides, skeletal-mesh actors (banners),
+  emitters.
 
 ## Stage 01 — Foundation: ✅ Complete
 

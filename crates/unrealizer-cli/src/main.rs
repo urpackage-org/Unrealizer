@@ -116,6 +116,29 @@ enum Command {
         /// Extra install or UE5 project folders to check
         paths: Vec<PathBuf>,
     },
+    /// UnrealScript: extract source from .u packages, outline classes, explain errors
+    #[command(subcommand)]
+    Script(ScriptCommand),
+}
+
+#[derive(Subcommand)]
+enum ScriptCommand {
+    /// Write each class's source to <out>/<Package>/Classes/<Class>.uc
+    Extract {
+        package: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// List a class's variables, functions and states with line numbers
+    Outline {
+        /// A .uc file or a .u package
+        path: PathBuf,
+        /// Only this class (for packages)
+        #[arg(long)]
+        class: Option<String>,
+    },
+    /// Explain a compiler error message in plain language
+    Explain { message: String },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -158,6 +181,13 @@ fn main() -> anyhow::Result<()> {
             overwrite,
         } => commands::mix::run(&recipe, &output, install.as_deref(), overwrite, cli.json),
         Command::Games { paths } => commands::games::run(&paths, cli.json),
+        Command::Script(ScriptCommand::Extract { package, output }) => {
+            commands::script::extract(&package, &output)
+        }
+        Command::Script(ScriptCommand::Outline { path, class }) => {
+            commands::script::outline_cmd(&path, class.as_deref())
+        }
+        Command::Script(ScriptCommand::Explain { message }) => commands::script::explain(&message),
         Command::ExportTexture {
             package,
             object,

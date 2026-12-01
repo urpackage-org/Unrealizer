@@ -15,6 +15,7 @@ pub mod camera;
 pub mod loaders;
 pub mod render;
 pub mod scene;
+pub mod script_editor;
 pub mod theme;
 pub mod viewport;
 

@@ -45,6 +45,7 @@ cargo run -p unrealizer-cli -- convert <ukx> --to gltf --asset <Mesh> --skins <u
 cargo run -p unrealizer-cli -- export <pkg> -o out.gltf
 cargo run -p unrealizer-cli -- export-mesh <pkg> -o out.gltf   # or .fbx
 cargo run --release -p unrealizer-viewer -- [folder|package|.gltf]  # 3D viewer
+cargo run --release -p unrealizer-cli -- render <asset> --style neon --title "Name" -o shot.png  # showcase render (docs/viewer/photo-mode.md)
 cargo run -p unrealizer-cli -- mix <recipe.json> -o out-dir/ [--install <ue5-project>]  # character part mixer (prototype)
 cargo run -p unrealizer-cli -- games [<install-or-project-dir>...]   # detected installs + character install support
 scripts/texture-audit.sh <package> [object]   # .uasset + PNG

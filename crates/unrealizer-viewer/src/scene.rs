@@ -112,6 +112,16 @@ pub struct ViewMesh {
     pub morph_target_count: usize,
     /// Skinning data and playable animations (skeletal meshes only).
     pub skin: Option<Arc<Skin>>,
+    /// Player starts (maps only): where photo mode stands a character.
+    pub spawns: Vec<Spawn>,
+}
+
+/// A spawn point in a map, Unreal space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Spawn {
+    pub position: Vec3,
+    /// Facing, radians around Z.
+    pub yaw: f32,
 }
 
 impl ViewMesh {
@@ -201,6 +211,7 @@ impl ViewMesh {
             animation_names: Vec::new(),
             morph_target_count: mesh.morph_targets.len(),
             skin: None,
+            spawns: Vec::new(),
         };
         out.repair_normals();
         out
@@ -262,6 +273,9 @@ pub struct SceneModel {
     pub visible: bool,
     /// Animated vertices; `None` draws the bind pose.
     pub pose: Option<Arc<Pose>>,
+    /// Scenery (a photo-mode map): drawn, but left out of [`Scene::bounds`]
+    /// so framing stays on the subject.
+    pub backdrop: bool,
 }
 
 /// Everything the viewport shows.
@@ -313,6 +327,20 @@ impl Scene {
             transform,
             visible: true,
             pose: None,
+            backdrop: false,
+        });
+        self.revision += 1;
+        self.models.len() - 1
+    }
+
+    /// Add shared scenery that framing ignores (see [`SceneModel::backdrop`]).
+    pub fn add_backdrop(&mut self, mesh: Arc<ViewMesh>, transform: Mat4) -> usize {
+        self.models.push(SceneModel {
+            mesh,
+            transform,
+            visible: true,
+            pose: None,
+            backdrop: true,
         });
         self.revision += 1;
         self.models.len() - 1
@@ -345,7 +373,7 @@ impl Scene {
     pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
         self.models
             .iter()
-            .filter(|m| m.visible)
+            .filter(|m| m.visible && !m.backdrop)
             .filter_map(|m| {
                 let (lo, hi) = m.mesh.bounds()?;
                 let corners = (0..8).map(|i| {

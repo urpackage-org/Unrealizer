@@ -111,6 +111,9 @@ enum Command {
         #[arg(long)]
         overwrite: bool,
     },
+    /// Showcase render of an asset to PNG: pose, camera shot, background,
+    /// lighting, effects and text (see docs/viewer/photo-mode.md)
+    Render(commands::render::RenderArgs),
     /// List detected game installs (Steam + given folders) and character install support
     Games {
         /// Extra install or UE5 project folders to check
@@ -158,6 +161,7 @@ fn main() -> anyhow::Result<()> {
             overwrite,
         } => commands::mix::run(&recipe, &output, install.as_deref(), overwrite, cli.json),
         Command::Games { paths } => commands::games::run(&paths, cli.json),
+        Command::Render(args) => commands::render::run(&args),
         Command::ExportTexture {
             package,
             object,

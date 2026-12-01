@@ -71,6 +71,7 @@ pub struct RenderOptions {
     pub show_grid: bool,
     pub show_bones: bool,
     pub background: [f32; 3],
+    pub lighting: Lighting,
 }
 
 impl Default for RenderOptions {
@@ -80,6 +81,46 @@ impl Default for RenderOptions {
             show_grid: true,
             show_bones: false,
             background: [0.030, 0.032, 0.036],
+            lighting: Lighting::default(),
+        }
+    }
+}
+
+/// Lit-mode lighting rig. The default is the editor look; photo mode swaps
+/// in its presets.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Lighting {
+    /// Key light: radians around Z from the camera, and its height (added
+    /// to the unit camera direction before normalising).
+    pub key_yaw: f32,
+    pub key_height: f32,
+    /// Fixed key direction (towards the light, Unreal space) instead of
+    /// following the camera; photo mode aims it at an HDRI's sun.
+    pub key_world: Option<Vec3>,
+    /// Key colour times intensity.
+    pub key_color: [f32; 3],
+    /// Hemisphere ambient above and below.
+    pub sky: [f32; 3],
+    pub ground: [f32; 3],
+    /// Fresnel rim colour times intensity.
+    pub rim: [f32; 3],
+    pub specular: f32,
+    /// Cel shading: quantise diffuse into this many bands (0 = smooth).
+    pub toon_bands: f32,
+}
+
+impl Default for Lighting {
+    fn default() -> Self {
+        Lighting {
+            key_yaw: 0.6,
+            key_height: 0.9,
+            key_world: None,
+            key_color: [0.85, 0.8245, 0.782],
+            sky: [0.42, 0.45, 0.52],
+            ground: [0.18, 0.17, 0.16],
+            rim: [0.12; 3],
+            specular: 0.18,
+            toon_bands: 0.0,
         }
     }
 }
@@ -90,6 +131,10 @@ struct FrameUniform {
     view_proj: [f32; 16],
     light_dir: [f32; 4],
     eye: [f32; 4],
+    key: [f32; 4],
+    sky: [f32; 4],
+    ground: [f32; 4],
+    rim: [f32; 4],
 }
 
 #[repr(C)]
@@ -134,8 +179,49 @@ struct Targets {
     size: [u32; 2],
     msaa: wgpu::TextureView,
     depth: wgpu::TextureView,
+    resolve_texture: wgpu::Texture,
     resolve: wgpu::TextureView,
 }
+
+impl Targets {
+    fn new(device: &wgpu::Device, size: [u32; 2]) -> Self {
+        let make = |label, format, samples, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: samples,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let attach = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let resolve_texture = make(
+            "viewport-color",
+            COLOR_FORMAT,
+            1,
+            attach | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        );
+        Targets {
+            size,
+            msaa: make("viewport-msaa", COLOR_FORMAT, SAMPLES, attach)
+                .create_view(&Default::default()),
+            depth: make("viewport-depth", DEPTH_FORMAT, SAMPLES, attach)
+                .create_view(&Default::default()),
+            resolve: resolve_texture.create_view(&Default::default()),
+            resolve_texture,
+        }
+    }
+}
+
+/// Largest tile [`ViewportRenderer::capture`] renders in one pass.
+const CAPTURE_TILE: u32 = 2048;
 
 /// GPU state for one viewport.
 pub struct ViewportRenderer {
@@ -546,36 +632,7 @@ impl ViewportRenderer {
         if self.targets.as_ref().is_some_and(|t| t.size == size) {
             return false;
         }
-        let make = |label, format, samples, usage| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d {
-                        width: size[0],
-                        height: size[1],
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: samples,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
-        };
-        let attach = wgpu::TextureUsages::RENDER_ATTACHMENT;
-        self.targets = Some(Targets {
-            size,
-            msaa: make("viewport-msaa", COLOR_FORMAT, SAMPLES, attach),
-            depth: make("viewport-depth", DEPTH_FORMAT, SAMPLES, attach),
-            resolve: make(
-                "viewport-color",
-                COLOR_FORMAT,
-                1,
-                attach | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
-            ),
-        });
+        self.targets = Some(Targets::new(device, size));
         true
     }
 
@@ -594,22 +651,72 @@ impl ViewportRenderer {
         self.sync_scene(device, queue, scene);
         let resized = self.ensure_targets(device, size);
 
+        let aspect = size[0] as f32 / size[1] as f32;
+        let targets = self.targets.as_ref().expect("targets created above");
+        self.encode(
+            device,
+            queue,
+            camera,
+            camera.view_proj(aspect),
+            options,
+            targets,
+            1.0,
+        );
+
+        let mut renderer = state.renderer.write();
+        match self.texture_id {
+            Some(id) if resized => renderer.update_egui_texture_from_wgpu_texture(
+                device,
+                &targets.resolve,
+                wgpu::FilterMode::Linear,
+                id,
+            ),
+            Some(_) => {}
+            None => {
+                self.texture_id = Some(renderer.register_native_texture(
+                    device,
+                    &targets.resolve,
+                    wgpu::FilterMode::Linear,
+                ))
+            }
+        }
+        self.texture_id.expect("registered above")
+    }
+
+    /// Draw the scene into `targets` (the scene must already be synced).
+    /// `clear_alpha` 0 leaves the background transparent, premultiplied.
+    #[allow(clippy::too_many_arguments)]
+    fn encode(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        camera: &OrbitCamera,
+        view_proj: Mat4,
+        options: &RenderOptions,
+        targets: &Targets,
+        clear_alpha: f64,
+    ) {
         let eye = camera.eye();
-        // Key light from behind the camera's left shoulder, above.
-        let light = (eye - camera.target).normalize_or(Vec3::X) + Vec3::new(0.0, 0.0, 0.9);
-        let light = Mat4::from_rotation_z(0.6)
-            .transform_vector3(light)
-            .normalize();
+        let rig = &options.lighting;
+        // Default key: behind the camera's left shoulder, above.
+        let light = rig.key_world.unwrap_or_else(|| {
+            let l =
+                (eye - camera.target).normalize_or(Vec3::X) + Vec3::new(0.0, 0.0, rig.key_height);
+            Mat4::from_rotation_z(rig.key_yaw).transform_vector3(l)
+        });
+        let light = light.normalize_or(Vec3::Z);
+        let [kr, kg, kb] = rig.key_color;
         let frame = FrameUniform {
-            view_proj: camera
-                .view_proj(size[0] as f32 / size[1] as f32)
-                .to_cols_array(),
+            view_proj: view_proj.to_cols_array(),
             light_dir: [light.x, light.y, light.z, options.mode.shader_mode()],
             eye: [eye.x, eye.y, eye.z, 1.0],
+            key: [kr, kg, kb, rig.specular],
+            sky: [rig.sky[0], rig.sky[1], rig.sky[2], rig.toon_bands],
+            ground: [rig.ground[0], rig.ground[1], rig.ground[2], 0.0],
+            rim: [rig.rim[0], rig.rim[1], rig.rim[2], 0.0],
         };
         queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&frame));
 
-        let targets = self.targets.as_ref().expect("targets created above");
         let mut encoder = device.create_command_encoder(&Default::default());
         {
             let bg = options.background;
@@ -621,10 +728,10 @@ impl ViewportRenderer {
                     resolve_target: Some(&targets.resolve),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: bg[0] as f64,
-                            g: bg[1] as f64,
-                            b: bg[2] as f64,
-                            a: 1.0,
+                            r: bg[0] as f64 * clear_alpha,
+                            g: bg[1] as f64 * clear_alpha,
+                            b: bg[2] as f64 * clear_alpha,
+                            a: clear_alpha,
                         }),
                         store: wgpu::StoreOp::Discard,
                     },
@@ -684,26 +791,113 @@ impl ViewportRenderer {
             }
         }
         queue.submit([encoder.finish()]);
+    }
 
-        let mut renderer = state.renderer.write();
-        match self.texture_id {
-            Some(id) if resized => renderer.update_egui_texture_from_wgpu_texture(
-                device,
-                &targets.resolve,
-                wgpu::FilterMode::Linear,
-                id,
-            ),
-            Some(_) => {}
-            None => {
-                self.texture_id = Some(renderer.register_native_texture(
-                    device,
-                    &targets.resolve,
-                    wgpu::FilterMode::Linear,
-                ))
+    /// Render the scene at any size into premultiplied RGBA8 (transparent
+    /// background), in tiles so large shots fit in GPU limits and memory.
+    pub fn capture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        camera: &OrbitCamera,
+        options: &RenderOptions,
+        size: [u32; 2],
+    ) -> Vec<u8> {
+        let size = [size[0].max(1), size[1].max(1)];
+        self.sync_scene(device, queue, scene);
+        let full = camera.view_proj(size[0] as f32 / size[1] as f32);
+        let tile = CAPTURE_TILE.min(device.limits().max_texture_dimension_2d);
+        let mut out = vec![0u8; size[0] as usize * size[1] as usize * 4];
+        let mut targets: Option<Targets> = None;
+        for ty in (0..size[1]).step_by(tile as usize) {
+            for tx in (0..size[0]).step_by(tile as usize) {
+                let tw = tile.min(size[0] - tx);
+                let th = tile.min(size[1] - ty);
+                if targets.as_ref().map(|t| t.size) != Some([tw, th]) {
+                    targets = Some(Targets::new(device, [tw, th]));
+                }
+                let t = targets.as_ref().expect("created above");
+                let view_proj = tile_projection(size, [tx, ty, tw, th]) * full;
+                self.encode(device, queue, camera, view_proj, options, t, 0.0);
+                let pixels = read_texture(device, queue, &t.resolve_texture, [tw, th]);
+                for row in 0..th as usize {
+                    let src = row * tw as usize * 4;
+                    let dst = ((ty as usize + row) * size[0] as usize + tx as usize) * 4;
+                    out[dst..dst + tw as usize * 4]
+                        .copy_from_slice(&pixels[src..src + tw as usize * 4]);
+                }
             }
         }
-        self.texture_id.expect("registered above")
+        out
     }
+}
+
+/// Clip-space transform that zooms the full frame onto one pixel tile
+/// `[x, y, w, h]` (y down), for tiled captures.
+pub(crate) fn tile_projection(full: [u32; 2], tile: [u32; 4]) -> Mat4 {
+    let (fw, fh) = (full[0] as f32, full[1] as f32);
+    let [x, y, w, h] = tile.map(|v| v as f32);
+    // Tile centre in NDC (y up) and its scale up to the whole NDC square.
+    let cx = (x + w * 0.5) / fw * 2.0 - 1.0;
+    let cy = 1.0 - (y + h * 0.5) / fh * 2.0;
+    let (sx, sy) = (fw / w, fh / h);
+    Mat4::from_cols(
+        glam::Vec4::new(sx, 0.0, 0.0, 0.0),
+        glam::Vec4::new(0.0, sy, 0.0, 0.0),
+        glam::Vec4::Z,
+        glam::Vec4::new(-sx * cx, -sy * cy, 0.0, 1.0),
+    )
+}
+
+/// Copy a single-sample RGBA8 texture back to the CPU, tightly packed.
+fn read_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    size: [u32; 2],
+) -> Vec<u8> {
+    let row = size[0] * 4;
+    let padded =
+        row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("capture-readback"),
+        size: padded as u64 * size[1] as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(size[1]),
+            },
+        },
+        wgpu::Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([encoder.finish()]);
+    buffer.map_async(wgpu::MapMode::Read, .., |_| {});
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    let mapped = buffer.get_mapped_range(..).expect("readback buffer mapped");
+    let mut out = Vec::with_capacity((row * size[1]) as usize);
+    for r in 0..size[1] as usize {
+        let start = r * padded as usize;
+        out.extend_from_slice(&mapped[start..start + row as usize]);
+    }
+    out
 }
 
 /// Upload an RGBA8 image with a CPU-built box-filtered mip chain.

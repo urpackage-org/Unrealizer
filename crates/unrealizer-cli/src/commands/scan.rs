@@ -435,7 +435,11 @@ fn print_file(r: &FileReport) {
 }
 
 /// Extensions worth counting in a folder, with what they hold.
-fn describe_ext(ext: &str) -> Option<&'static str> {
+fn describe_ext(ext: &str, install: Option<Title>) -> Option<&'static str> {
+    let ue1_u = matches!(
+        install,
+        None | Some(Title::Unreal | Title::Ut99 | Title::Ut99Dreamcast | Title::Ut99Ps2)
+    );
     Some(match ext {
         "ukx" => "characters, weapons and animations",
         "utx" => "textures and skins",
@@ -443,7 +447,13 @@ fn describe_ext(ext: &str) -> Option<&'static str> {
         "unr" | "ut2" | "un2" | "ut3" | "umap" => "maps",
         "uax" => "sounds",
         "umx" => "music",
-        "u" => "code (UE1: also characters and weapons)",
+        "u" => {
+            if ue1_u {
+                "code (UE1: also characters and weapons)"
+            } else {
+                "code / scripts"
+            }
+        }
         "upk" => "UE3 content",
         "uasset" => "UE4/UE5 assets",
         "umod" | "ut4mod" | "umd" => "containers (unpack first)",
@@ -474,7 +484,8 @@ fn scan_folder(root: &Path, json: bool) -> anyhow::Result<()> {
         path: root.display().to_string(),
         ..Default::default()
     };
-    if let Some(t) = identify_install(root) {
+    let install = identify_install(root);
+    if let Some(t) = install {
         let info = catalog::info(t);
         rep.install_of = Some(info.name);
         rep.layout = Some(info.layout);
@@ -489,7 +500,7 @@ fn scan_folder(root: &Path, json: bool) -> anyhow::Result<()> {
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if describe_ext(&ext).is_none() {
+        if describe_ext(&ext, install).is_none() {
             continue;
         }
         let sub = f
@@ -512,7 +523,7 @@ fn scan_folder(root: &Path, json: bool) -> anyhow::Result<()> {
     rep.counts = counts
         .into_iter()
         .map(|((sub, ext), n)| {
-            let d = describe_ext(&ext).unwrap_or("");
+            let d = describe_ext(&ext, install).unwrap_or("");
             (sub, ext, n, d)
         })
         .collect();
@@ -646,5 +657,25 @@ mod tests {
         assert!(looks_like_weapon("Weapons", "Flak_1st"));
         assert!(looks_like_weapon("WP_LinkGun", "SK_WP_LinkGun_1P"));
         assert!(!looks_like_weapon("HumanFemaleA", "MercFemaleA"));
+    }
+
+    #[test]
+    fn u_description_depends_on_engine_generation() {
+        assert_eq!(
+            describe_ext("u", Some(Title::Unreal2)),
+            Some("code / scripts")
+        );
+        assert_eq!(
+            describe_ext("u", Some(Title::Ut2004)),
+            Some("code / scripts")
+        );
+        assert_eq!(
+            describe_ext("u", Some(Title::Ut99)),
+            Some("code (UE1: also characters and weapons)")
+        );
+        assert_eq!(
+            describe_ext("u", None),
+            Some("code (UE1: also characters and weapons)")
+        );
     }
 }

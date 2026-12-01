@@ -304,7 +304,7 @@ pub static CATALOG: &[TitleInfo] = &[
         year: 2003,
         platform: "PC",
         engine: "UE2",
-        versions: "110, licensee 2481",
+        versions: "110, licensee 2481/2609",
         extensions: &["u", "un2", "utx", "usx", "uax", "gem"],
         layout: "Maps/*.un2, Textures/*.utx, characters in Golem .gem files",
         support: &[
@@ -312,8 +312,8 @@ pub static CATALOG: &[TitleInfo] = &[
             s(Weapons, No, "Golem .gem files (as characters)"),
             s(Maps, Works, "BSP, actors and the map's own static meshes; pass --search <install> for the shared .usx/.utx packages"),
             s(StaticMeshes, Works, "version 110 already uses the UT2004 static mesh layout"),
-            s(Textures, Works, "one extra byte sits between the properties and the mips"),
-            s(Sounds, No, "packages open and list only"),
+            s(Textures, Works, "one extra byte sits between the properties and the mips; includes G16 heightmaps"),
+            s(Sounds, Works, "all 77 Steam .uax sound packages export to WAV"),
         ],
         quirks: &[
             q("golem", "Pass a real blueprint id to U2GemExport (-id SkaarjLight_Default); id 0 is the shared _Common part and crashes. The mesh-to-animation link is the GemScripts list the body imports.", U2_FINDINGS),
@@ -346,7 +346,7 @@ pub static CATALOG: &[TitleInfo] = &[
         extensions: &["umd", "lin", "ukx", "utx"],
         layout: "System/XBoxGame.umd holds 139 whole packages (all characters); System/*.lin are only the load cache",
         support: &[
-            s(Characters, Partial, "unpack XBoxGame.umd, then convert the .ukx; packed animation keys are read, still to be checked on the real packages"),
+            s(Characters, Works, "unpack XBoxGame.umd, then convert the .ukx (7/7 real packages pass)"),
             s(Weapons, Partial, "unpack XBoxGame.umd (as characters)"),
             s(Maps, No, "maps live in .lin load streams"),
             s(StaticMeshes, Partial, "open and list"),
@@ -523,7 +523,7 @@ pub fn identify_package(h: &PackageHeader, path: &Path) -> Vec<Title> {
             }
         }
         EngineGeneration::Ue2 => {
-            if v == 110 && lic == 2481 {
+            if v == 110 && matches!(lic, 2481 | 2609) {
                 vec![Title::Unreal2]
             } else if v == 119 && matches!(lic, 28 | 30) {
                 vec![Title::Uc1]

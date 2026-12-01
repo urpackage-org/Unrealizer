@@ -182,8 +182,8 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
   at version 99 (UT2003 development saves, which our header code calls UE1)
   and `Sounds/Announcer.uax` at 68. Identify by install folder first. No UE1
   game wrote 70-99, so 70-99 is reported as UT2003/UT2004.
-- **Unreal II (110/2481)**: tables read; object data is below. Characters
-  are Golem `.gem` (`LGEM` magic).
+- **Unreal II (110/2481, 2609)**: tables and object data convert (maps,
+  static meshes, textures, sounds). Characters are Golem `.gem` (`LGEM` magic).
 - **UT99 Bonus Pack 4 `SkeletalChars.u` holds UE1 `SkeletalMesh` exports**
   (NewXan, WarMachineBoss); our UE1 path reads only LodMesh/Mesh.
 
@@ -259,6 +259,23 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
   maps: roughness 0.8, metallic 0.0, reported on `FidelityReport.defaulted`.
 - `PD_Hell.un2` is Unreal II v110 (pre-112 StaticMesh layout); UT2004 `.usx`
   samples are v126.
+- **Unreal II Steam (v110, licensee `2481` and `2609`)**: both licensee
+  versions use the same 1-byte `UTexture` tail and 16-byte BSP node extra.
+  `GraysonT.utx`, `JungleT.utx`, and `SulferonT.utx` use `Format = 10`
+  (`TEXF_G16`, 16-bit LE grayscale -> high-byte grayscale RGBA8). `GrantT.utx`
+  contains only `FinalBlend` wrappers and 0 `Texture` exports; `M09a.usx`
+  is an empty 0-export stub. Verified on Steam Unreal II (2026-12-01): 47/47
+  `.un2` maps, 34/35 `.usx` static meshes (`M09a.usx` empty), 55/57 `.utx`
+  bitmap packages (other 2 FX/material-only), and 77/77 `.uax` sounds convert.
+- **UC1 (`XBoxGame.umd`) and UC2 (2026-12-01)**: unpacking `XBoxGame.umd` yields
+  139 readable v119 (`lic=28/30`) packages; all 7/7 `.ukx` characters and 88/91
+  `.utx` texture packages export (`CheckerFXUC.utx` is `TexPanner`-only,
+  `DefaultFluid.utx`/`gooseFX.utx` have 0 exports), while 3/3 Xbox `.usx` and
+  16/16 stub `.uax` (audio is in XACT `.xwb/.xsb`) remain unsupported. UC2 PC
+  spot-checks (`K_Female.ukx`, `K_Male.ukx`, `K_Liandri.ukx`,
+  `S_LI_Architecture.usx`, `CTF-Judgment.unr`, `CIN_Stadium_Tex.utx`) convert
+  cleanly; `XboxStaticMeshes/*.usx` (`lic=1`) fail cleanly because geometry
+  lives in `.xpr`.
 - Known gap: UT2004 `WarfareFonts.utx` fails on an FString property holding a
   lone-surrogate UTF-16 code unit.
 - **UE1-3 IR bone rotations are Unreal's legacy quaternions**, inverted for

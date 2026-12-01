@@ -35,23 +35,28 @@ pub const TEXF_NODATA: u8 = 6; // UE2 only: no pixel data
 pub const TEXF_DXT3: u8 = 7;
 pub const TEXF_DXT5: u8 = 8;
 pub const TEXF_L8: u8 = 9; // 8-bit grayscale
+pub const TEXF_G16: u8 = 10; // 16-bit grayscale (UE2 height/gradient maps)
 
 /// The canonical format ids `decode_texture_data` can decode.
-const DECODABLE: [u8; 7] = [
-    TEXF_P8, TEXF_RGB8, TEXF_RGBA8, TEXF_DXT1, TEXF_DXT3, TEXF_DXT5, TEXF_L8,
+const DECODABLE: [u8; 8] = [
+    TEXF_P8, TEXF_RGB8, TEXF_RGBA8, TEXF_DXT1, TEXF_DXT3, TEXF_DXT5, TEXF_L8, TEXF_G16,
 ];
 
 /// Resolve a raw `Format` property byte to a canonical codec id, mapping
 /// UE1's divergent codes 4-7 onto the shared layout (UEViewer
 /// `UTexture::GetTexturePixelFormat`: UE1 is RGB8=4, RGBA8=5, DXT3=6,
-/// DXT5=7; UE2 is RGB8=4, RGBA8=5, NODATA=6, DXT3=7, DXT5=8, L8=9).
+/// DXT5=7; UE2 is RGB8=4, RGBA8=5, NODATA=6, DXT3=7, DXT5=8, L8=9, G16=10).
 pub fn resolve_format(generation: EngineGeneration, raw: u8) -> Result<u8> {
     let canonical = match (generation, raw) {
         // UE1-only slot assignments.
         (EngineGeneration::Ue1, 6) => TEXF_DXT3,
         (EngineGeneration::Ue1, 7) => TEXF_DXT5,
         // Everything else shares the UE2 numbering.
-        (_, TEXF_P8 | TEXF_RGB8 | TEXF_RGBA8 | TEXF_DXT1 | TEXF_DXT3 | TEXF_DXT5 | TEXF_L8) => raw,
+        (
+            _,
+            TEXF_P8 | TEXF_RGB8 | TEXF_RGBA8 | TEXF_DXT1 | TEXF_DXT3 | TEXF_DXT5 | TEXF_L8
+            | TEXF_G16,
+        ) => raw,
         (_, other) => {
             return Err(ParseError::Unsupported(format!(
                 "texture format {other} for {generation} is not implemented"
@@ -92,8 +97,9 @@ pub fn decode_texture_data(
         TEXF_DXT1 => decode_dxt1(data, width, height),
         TEXF_DXT3 => decode_dxt3(data, width, height),
         TEXF_DXT5 => decode_dxt5(data, width, height),
-        // 8-bit grayscale.
+        // Grayscale.
         TEXF_L8 => decode_l8(data, width, height),
+        TEXF_G16 => decode_g16(data, width, height),
         other => Err(ParseError::Unsupported(format!(
             "texture format {other} has no decoder"
         ))),
@@ -225,6 +231,33 @@ fn decode_l8(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
     Ok(rgba)
 }
 
+/// Expand 16-bit little-endian grayscale (`TEXF_G16`) to RGBA8 by taking the high byte.
+fn decode_g16(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
+    let pixel_count = width.checked_mul(height).ok_or(ParseError::InvalidData {
+        offset: 0,
+        message: "texture dimensions overflow".into(),
+    })?;
+    let needed = pixel_count.checked_mul(2).ok_or(ParseError::InvalidData {
+        offset: 0,
+        message: "texture dimensions overflow".into(),
+    })?;
+    if data.len() < needed {
+        return Err(ParseError::InvalidData {
+            offset: 0,
+            message: format!(
+                "G16 data has {} bytes, need {needed} for {width}x{height}",
+                data.len()
+            ),
+        });
+    }
+    let mut rgba = Vec::with_capacity(pixel_count * 4);
+    for pair in data[..needed].chunks_exact(2) {
+        let g = (u16::from_le_bytes([pair[0], pair[1]]) >> 8) as u8;
+        rgba.extend_from_slice(&[g, g, g, 255]);
+    }
+    Ok(rgba)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,6 +288,7 @@ mod tests {
         assert_eq!(resolve_format(EngineGeneration::Ue2, 7).unwrap(), TEXF_DXT3);
         assert_eq!(resolve_format(EngineGeneration::Ue2, 8).unwrap(), TEXF_DXT5);
         assert_eq!(resolve_format(EngineGeneration::Ue2, 9).unwrap(), TEXF_L8);
+        assert_eq!(resolve_format(EngineGeneration::Ue2, 10).unwrap(), TEXF_G16);
     }
 
     #[test]
@@ -272,5 +306,19 @@ mod tests {
             vec![0, 0, 0, 255, 128, 128, 128, 255, 255, 255, 255, 255]
         );
         assert!(decode_l8(&[0], 2, 1).is_err());
+    }
+
+    #[test]
+    fn decodes_g16_to_grayscale_rgba() {
+        let mut bytes = Vec::new();
+        for v in [0x0000u16, 0x80ffu16, 0xffffu16] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let rgba = decode_texture_data(TEXF_G16, &bytes, 3, 1, None).unwrap();
+        assert_eq!(
+            rgba,
+            vec![0, 0, 0, 255, 128, 128, 128, 255, 255, 255, 255, 255]
+        );
+        assert!(decode_texture_data(TEXF_G16, &[0, 0, 0], 2, 1, None).is_err());
     }
 }

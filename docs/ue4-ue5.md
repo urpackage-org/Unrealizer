@@ -55,3 +55,5 @@ Loose `.uasset`/`.uexp`/`.ubulk` files work without `--game`. The viewer opens t
 Not yet checked on UT4's own paks.
 
 Format references: CUE4Parse (Apache-2.0), repak and retoc (MIT/Apache), UAssetAPI (MIT).
+
+> **Canon review note (2026-11-30):** "Sounds" under Not yet means no verified real-game support; `export-sound` can already pull WAV/Ogg out of loose UE4/5 `SoundWave` exports by signature scan, unverified on real samples. The cooked skeletal mesh reader stores bones in the legacy UE1-3 convention (child rotations conjugated), so glTF joints from this path are correct, unlike the editor-save UE5 `Skeleton` reader used by the mixer.

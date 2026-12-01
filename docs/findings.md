@@ -422,3 +422,5 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
   the interim Phase C proof; UE 5.8 Interchange import is still open.
 - Image URIs are not percent-encoded; fine for UE texture names, which have no
   spaces.
+
+> **Canon review note (2026-11-30):** (1) Unversioned UE4/UE5 packages: since PR #56 the reader takes the engine version from `--ue X.Y` or `UNREALIZER_UE_VERSION` (with `--usmap` for unversioned properties) and refuses with the "unversioned" error only when neither is given. (2) UC2 static meshes: since PR #55 each `FStaticMeshSection` starts with an `i32` `IsStrip` flag. Only strip sections are triangle strips whose `NumFaces` counts indices; non-strip sections are plain triangle lists whose `NumFaces` counts triangles. (3) "The UE5 reader stores standard rotations" refers to the editor-save `assets::ue5::skeleton` reader only. The cooked `assets::ue45::skeletal_mesh` reader (PR #56) conjugates child rotations into the legacy UE1-3 convention, so its glTF joints are correct. (4) Dates written 2026-12-01 are UTC (evening of 2026-11-30 Pacific).

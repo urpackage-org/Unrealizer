@@ -178,3 +178,5 @@ sit on the right bones, the UE5 rebind takes the A-pose, nothing is mirrored.
 - The glTF exporter assumes the legacy bone-quaternion convention, so
   exporting a mix whose *base* is a UE5 skeleton gives wrong joint
   rotations in glTF (the geometry is right). UE2 bases export correctly.
+
+> **Canon review note (2026-11-30):** Since PR #56 the core reads cooked UE4/UE5 skeletal meshes (`assets::ue45::skeletal_mesh`: LOD0, reference skeleton, skin weights, stored in the legacy UE1-3 bone convention). "UE4/UE5 skeletal meshes cannot be loaded yet" means `mixer::load_source` does not route to that reader yet. The wrong-joint glTF limit applies only to bases from the editor-save `assets::ue5::skeleton` reader. Dates written 2026-12-01 are UTC (evening of 2026-11-30 Pacific).

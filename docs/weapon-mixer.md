@@ -156,3 +156,5 @@ The mixed glTF files pass the Khronos validator with no errors.
   barrel) is dropped.
 - Seams between parts are not welded or blended.
 - No install into games yet; `--install` is refused for weapons.
+
+> **Canon review note (2026-11-30):** The limit reason is stale: since PR #56 the core has a cooked UE4/UE5 static and skeletal mesh reader (`assets::ue45`). UT4/UE5 weapons still cannot be sources only because `mixer::weapon` does not route to it. The UE3 `Default__` class path (`WeaponProjectiles`, `FireInterval`, `InstantHitDamage`) is unverified on real UT3 packages.

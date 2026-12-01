@@ -64,7 +64,8 @@ jobs:
         shell: bash
         run: |
           touch build.log test.log
-          sed -i 's/\r$//' build.log test.log
+          # Drop CRs and the colour codes CARGO_TERM_COLOR adds.
+          sed -i -e 's/\r$//' -e 's/\x1b\[[0-9;]*m//g' build.log test.log
           awk '/^---- .* stdout ----$/ { name = $2; gsub(/::/, " ", name); body = ""; n = 0; next }
                name != "" && /^$/ { printf "::error title=%s::%s\n", name, body; name = ""; next }
                name != "" && n < 15 { gsub(/%/, "%25"); body = body $0 "%0A"; n++ }' test.log

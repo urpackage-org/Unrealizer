@@ -8,16 +8,18 @@
 //! ```text
 //! Name        FName   (index int32, + int32 extra index for ArVer >= 343)
 //! Type        FName   ("IntProperty", "BoolProperty", "ArrayProperty", ...)
-//! Size        int32   (serialized size of the value, or element size for arrays)
-//! ArrayIndex  int32   (bool properties store their value here)
+//! Size        int32   (serialized size of the payload that follows)
+//! ArrayIndex  int32   (static-array element index)
 //! StructName  FName   (StructProperty only)
+//! BoolValue   int32 (ArVer < 673) or byte (>= 673)   (BoolProperty only)
+//! EnumName    FName   (ByteProperty only, ArVer >= 633)
 //! ```
 //!
-//! A `BoolProperty` stores its value in `ArrayIndex` and has no payload. Every
-//! other property with `ArrayIndex == 0` is followed by `Size` payload bytes.
-//! A dynamic array (`ArrayProperty`) is an `int32` element count followed by the
-//! elements (`count * Size` bytes, which also works for struct arrays because
-//! each element serializes to exactly `Size` bytes).
+//! A `BoolProperty` carries its value in the tag and has no payload. Every
+//! other tag (static-array elements included) is followed by exactly `Size`
+//! payload bytes. A dynamic array (`ArrayProperty`) payload is an `int32`
+//! element count followed by the elements; `Size` covers both (UEViewer
+//! `FPropertyTag` / `UObject::Serialize`).
 
 use crate::assets::common::{read_fname_text, PkgReader};
 use crate::error::{ParseError, Result};
@@ -29,7 +31,10 @@ pub struct PropTag {
     pub name: String,
     pub type_name: String,
     pub size: i32,
+    #[allow(dead_code)]
     pub array_index: i32,
+    /// BoolProperty value (stored in the tag itself).
+    pub bool_value: bool,
     /// Struct type name (StructProperty only). Informational; struct payloads
     /// are skipped by byte size.
     #[allow(dead_code)]
@@ -51,16 +56,25 @@ pub fn read_tag(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Option<PropTag>>
     let type_name = read_fname_text(r, pkg)?;
     let size = r.read_i32()?;
     let array_index = r.read_i32()?;
-    let struct_name = if type_name.eq_ignore_ascii_case("StructProperty") {
-        Some(read_fname_text(r, pkg)?)
-    } else {
-        None
-    };
+    let mut struct_name = None;
+    let mut bool_value = false;
+    if type_name.eq_ignore_ascii_case("StructProperty") {
+        struct_name = Some(read_fname_text(r, pkg)?);
+    } else if type_name.eq_ignore_ascii_case("BoolProperty") {
+        bool_value = if r.version < 673 {
+            r.read_i32()? != 0
+        } else {
+            r.read_u8()? != 0
+        };
+    } else if type_name.eq_ignore_ascii_case("ByteProperty") && r.version >= 633 {
+        let _enum_name = read_fname_text(r, pkg)?;
+    }
     Ok(Some(PropTag {
         name,
         type_name,
         size,
         array_index,
+        bool_value,
         struct_name,
     }))
 }
@@ -68,29 +82,22 @@ pub fn read_tag(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Option<PropTag>>
 /// Read and discard the value for a tag, leaving the reader after it.
 pub fn skip_value(r: &mut PkgReader<'_>, tag: &PropTag) -> Result<()> {
     if tag.is_type("BoolProperty") {
-        // Value lives in ArrayIndex; no payload bytes.
         return Ok(());
     }
-    if tag.is_type("ArrayProperty") {
-        let count = r.read_i32()?;
-        let bytes = (count as i64)
-            .checked_mul(tag.size as i64)
-            .ok_or_else(|| ParseError::InvalidData {
-                offset: r.pos(),
-                message: "property array size overflow".to_string(),
-            })?;
-        if bytes < 0 || bytes > 1 << 30 {
-            return Err(ParseError::InvalidData {
-                offset: r.pos(),
-                message: format!("implausible property array payload {bytes} bytes"),
-            });
-        }
-        r.skip(bytes as u64)?;
-        return Ok(());
+    if tag.size < 0 {
+        return Err(ParseError::InvalidData {
+            offset: r.pos(),
+            message: format!("negative size {} for property {}", tag.size, tag.name),
+        });
     }
-    // Scalar or struct: payload is present only for the non-array element.
-    if tag.array_index == 0 {
-        r.skip(tag.size.max(0) as u64)?;
+    r.skip(tag.size as u64)
+}
+
+/// Skip `UObject::Serialize`'s `NetIndex` (int32, ArVer >= 322) that precedes
+/// the property list of every UE3 export.
+pub fn skip_net_index(r: &mut PkgReader<'_>) -> Result<()> {
+    if r.version >= 322 {
+        r.read_i32()?;
     }
     Ok(())
 }
@@ -125,7 +132,7 @@ pub fn read_bool_value(tag: &PropTag) -> Result<bool> {
     if !tag.is_type("BoolProperty") {
         return Err(bad_type(tag, "BoolProperty"));
     }
-    Ok(tag.array_index != 0)
+    Ok(tag.bool_value)
 }
 
 /// Read a `ByteProperty` enum. Uncooked packages store an `FName` (Size == 8);
@@ -339,7 +346,7 @@ mod tests {
     #[test]
     fn skip_value_skips_array_payload() {
         let mut bytes = Vec::new();
-        write_tag(&mut bytes, 6, 7, 4, 0); // "SomeArray" / "ArrayProperty", element size 4
+        write_tag(&mut bytes, 6, 7, 16, 0); // "SomeArray" / "ArrayProperty", count + 3 x 4 bytes
         bytes.extend_from_slice(&3i32.to_le_bytes()); // count
         bytes.extend_from_slice(&[0u8; 12]); // 3 * 4 payload bytes
         bytes.push(0xCD); // sentinel

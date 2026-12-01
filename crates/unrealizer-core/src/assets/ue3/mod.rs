@@ -53,3 +53,23 @@ pub fn read_skeletal_mesh(pkg: &Package, data: &[u8]) -> Result<crate::ir::IrSke
     let export = find_export(pkg, "SkeletalMesh")?;
     mesh::parse_skeletal_mesh(pkg, export, data)
 }
+
+/// Read one named `SkeletalMesh` export (a weapon package holds several:
+/// first-person, third-person, pickup).
+pub fn read_skeletal_mesh_export(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+) -> Result<crate::ir::IrSkeletalMesh> {
+    mesh::parse_skeletal_mesh(pkg, export, data)
+}
+
+/// Read the sequences of one `AnimSet` export against `skeleton`.
+pub fn read_anim_set(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+    skeleton: &crate::ir::IrSkeleton,
+) -> Result<Vec<crate::ir::IrAnimSequence>> {
+    anim::parse_animations(pkg, export, data, skeleton)
+}

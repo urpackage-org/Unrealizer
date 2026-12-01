@@ -86,6 +86,7 @@ pub(super) fn parse_animations(
     skeleton: &IrSkeleton,
 ) -> Result<Vec<IrAnimSequence>> {
     let mut r = export_reader(pkg, animset_export, data)?;
+    props::skip_net_index(&mut r)?;
 
     let mut track_bone_names = Vec::new();
     let mut sequences = Vec::new();
@@ -141,6 +142,7 @@ fn parse_sequence(
     }
 
     let mut r = export_reader(pkg, export, data)?;
+    props::skip_net_index(&mut r)?;
     let mut name = String::new();
     let mut sequence_length = 0.0f32;
     let mut num_frames = 0i32;

@@ -8,3 +8,5 @@
 .unrealizer-scratch/
 /blender/unrealizer_import/bin/
 /blender/*.zip
+__pycache__/
+*.pyc

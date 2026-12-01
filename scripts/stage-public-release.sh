@@ -25,6 +25,8 @@ tar -C "$src" -cf - \
   --exclude='target' \
   --exclude='dist' \
   --exclude='test-assets' \
+  --exclude='__pycache__' \
+  --exclude='*.pyc' \
   --exclude='.trail' \
   --exclude='.grok' \
   --exclude='.canon_sync' \

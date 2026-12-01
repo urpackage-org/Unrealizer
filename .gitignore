@@ -6,3 +6,5 @@
 /stages/*/output/*.bin
 /.canon_sync/
 .unrealizer-scratch/
+/blender/unrealizer_import/bin/
+/blender/*.zip

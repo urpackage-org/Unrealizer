@@ -12,6 +12,8 @@ Phase C `convert --to gltf` writes one textured, animated glTF folder (Blender-p
 UE 5.8 Interchange pending). See [PROGRESS.md](PROGRESS.md#resume-here-2026-10-20).
 A 3D asset viewer with an Unreal-editor look ships as `unrealizer-viewer`
 ([docs/viewer](docs/viewer/README.md)).
+A Blender add-on imports packages through the CLI with skeletons, animations and
+textures ([blender/](blender/README.md)).
 Post-v1: Nanite, IoStore, ACL, UE3 material graphs.
 Prototype: character part mixer ([docs/character-mixer.md](docs/character-mixer.md)) builds a
 character from regions of others and installs glTF into UE5 projects; installs into
@@ -32,6 +34,7 @@ cargo run -p unrealizer-cli -- convert <ukx> --to gltf --asset <Mesh> --skins <u
 cargo run -p unrealizer-cli -- export <pkg> -o out.gltf
 cargo run -p unrealizer-cli -- export-mesh <pkg> -o out.gltf   # or .fbx
 cargo run --release -p unrealizer-viewer -- [folder|package|.gltf]  # 3D viewer
+python3 -m unittest discover blender/tests    # Blender add-on CLI layer (blender/README.md)
 cargo run -p unrealizer-cli -- mix <recipe.json> -o out-dir/ [--install <ue5-project>]  # character part mixer (prototype)
 cargo run -p unrealizer-cli -- games [<install-or-project-dir>...]   # detected installs + character install support
 scripts/texture-audit.sh <package> [object]   # .uasset + PNG

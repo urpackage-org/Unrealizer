@@ -82,7 +82,8 @@ UT2004 first.
   texture; UE2 class defaults give pickups their static meshes; UE2 static
   meshes now carry their per-section materials. CTF-Magma: 2037 BSP
   triangles, 223 actors drawn, 41 textures, Khronos validator 0 errors.
-  Not yet: terrain, `Skins` overrides, skeletal-mesh actors (banners),
+  Terrain converts (heightmap, holes, dominant painted layer per quad;
+  ONS-Torlan: 30,930 triangles, validator clean). Not yet: layer blending, `Skins` overrides, skeletal-mesh actors (banners),
   emitters.
 
 ## Stage 01 — Foundation: ✅ Complete

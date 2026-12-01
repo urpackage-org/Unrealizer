@@ -49,9 +49,13 @@ pub fn run(
     let gltf_path = output_dir.join(format!("{map_name}.gltf"));
     let bin_name = format!("{map_name}.bin");
 
+    let world_meshes: Vec<_> = std::iter::once(closure.world.clone())
+        .chain(closure.terrains.iter().cloned())
+        .collect();
+    let terrain_triangles: usize = closure.terrains.iter().map(|t| t.indices.len() / 3).sum();
     let doc = export_level(
         &map_name,
-        std::slice::from_ref(&closure.world),
+        &world_meshes,
         &closure.placed_meshes,
         &closure.actors,
         &closure.materials,
@@ -103,6 +107,7 @@ pub fn run(
         "source": source.display().to_string(),
         "target": "gltf",
         "bsp_triangles": closure.world.indices.len() / 3,
+        "terrain_triangles": terrain_triangles,
         "textures_resolved": resolved,
         "textures_unresolved": unresolved,
         "actors": actors,
@@ -124,6 +129,7 @@ pub fn run(
             "status": "ok",
             "output": gltf_path.display().to_string(),
             "bsp_triangles": closure.world.indices.len() / 3,
+            "terrain_triangles": terrain_triangles,
             "actors": closure.actors.len(),
             "actors_with_mesh": placed,
             "textures_resolved": resolved,
@@ -135,8 +141,9 @@ pub fn run(
         println!("\nunrealizer convert --to gltf (map)");
         println!("  output: {}", gltf_path.display());
         println!(
-            "  {} BSP triangles, {} actors ({} with meshes), {} texture(s) resolved, {} unresolved",
+            "  {} BSP triangles, {} terrain triangles, {} actors ({} with meshes), {} texture(s) resolved, {} unresolved",
             closure.world.indices.len() / 3,
+            terrain_triangles,
             closure.actors.len(),
             placed,
             resolved,

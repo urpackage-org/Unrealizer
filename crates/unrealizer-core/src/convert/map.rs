@@ -102,6 +102,8 @@ pub struct MapClosure {
     pub level: IrLevel,
     /// World geometry (the BSP), sections indexing the shared slot lists.
     pub world: IrSkeletalMesh,
+    /// UE2 terrains (one mesh per `TerrainInfo`), in world space like `world`.
+    pub terrains: Vec<IrSkeletalMesh>,
     /// Meshes drawn by actors (frame 0 / bind pose), sections indexing the
     /// shared slot lists.
     pub placed_meshes: Vec<IrSkeletalMesh>,
@@ -132,6 +134,7 @@ pub fn load_map(
     let mut slots = SlotTable::default();
 
     let world = build_world(&level.bsp, pkg, data, search, &mut slots, &mut report);
+    let terrains = build_terrains(pkg, data, search, &mut slots, &mut report);
 
     let mut placed_meshes = Vec::new();
     let mut mesh_index: HashMap<(Option<String>, i32), Option<usize>> = HashMap::new();
@@ -197,6 +200,7 @@ pub fn load_map(
     Ok(MapClosure {
         level,
         world,
+        terrains,
         placed_meshes,
         actors,
         materials: slots.materials,
@@ -405,6 +409,198 @@ fn build_world(
         );
     }
     mesh
+}
+
+/// Build every visible UE2 `TerrainInfo` as a world-space mesh.
+///
+/// Heights come from the G16 `TerrainMap`: vertex `(x, y)` sits at
+/// `Location + ((x - W/2) * Scale.X, (y - H/2) * Scale.Y, (h - 32768) * Scale.Z / 256)`.
+/// glTF has no layer blending, so each quad takes the topmost layer whose
+/// alpha map is over half at that quad; quads hidden in
+/// `QuadVisibilityBitmap` are left out.
+fn build_terrains(
+    pkg: &Package,
+    data: &[u8],
+    search: &mut PackageSearch,
+    slots: &mut SlotTable,
+    report: &mut FidelityReport,
+) -> Vec<IrSkeletalMesh> {
+    let mut out = Vec::new();
+    for export in pkg.exports.iter().filter(|e| export_class_name(pkg, e) == "TerrainInfo") {
+        match build_terrain(pkg, data, export, search, slots) {
+            Some(mesh) => out.push(mesh),
+            None => report.loss(
+                crate::ir::fidelity::FidelitySeverity::Warning,
+                export.object_name.clone(),
+                "terrain could not be read (heightmap missing or not G16)",
+            ),
+        }
+    }
+    if !out.is_empty() {
+        report.loss_lit(
+            crate::ir::fidelity::FidelitySeverity::Info,
+            "terrain",
+            "terrain layers are not blended: each quad shows its topmost painted layer",
+        );
+    }
+    out
+}
+
+fn build_terrain(
+    pkg: &Package,
+    data: &[u8],
+    export: &crate::package::ExportEntry,
+    search: &mut PackageSearch,
+    slots: &mut SlotTable,
+) -> Option<IrSkeletalMesh> {
+    use crate::assets::common::{export_reader, read_property_list_ue12, skip_state_frame, PkgReader};
+    let map = (pkg, data);
+    let mut r = export_reader(pkg, export, data).ok()?;
+    skip_state_frame(&mut r, export).ok()?;
+    let props = read_property_list_ue12(&mut r, pkg).ok()?;
+    let prop = |name: &str| props.iter().find(|p| p.name == name);
+    if prop("bHidden").is_some_and(|p| p.bool_value) {
+        return None;
+    }
+    let scale = prop("TerrainScale").and_then(|p| p.as_vec3()).unwrap_or([64.0; 3]);
+    let location = prop("Location").and_then(|p| p.as_vec3()).unwrap_or([0.0; 3]);
+
+    let (owner, index) = locate(None, prop("TerrainMap")?.as_object()?, map, search)?;
+    let (hpkg, hdata) = package_in(owner.as_deref(), map, search)?;
+    let (w, h, heights) = crate::assets::texture::read_heightmap(hpkg, &hpkg.exports[index], hdata).ok()?;
+    let (w, h) = (w as usize, h as usize);
+    if w < 2 || h < 2 {
+        return None;
+    }
+
+    // Visibility bits, one per heightmap sample (row-major), 1 = drawn.
+    let visible: Option<Vec<u32>> = prop("QuadVisibilityBitmap").and_then(|p| {
+        let mut r = PkgReader::new(&p.value, pkg);
+        let n = usize::try_from(r.read_compact_index().ok()?).ok()?;
+        (0..n).map(|_| r.read_u32().ok()).collect()
+    });
+    let quad_visible = |x: usize, y: usize| {
+        let bit = y * w + x;
+        visible
+            .as_ref()
+            .and_then(|v| v.get(bit / 32))
+            .is_none_or(|word| word & (1 << (bit % 32)) != 0)
+    };
+
+    // Layers: (slot, uscale, vscale, alpha map as (width, height, rgba)).
+    let mut layers: Vec<(usize, f32, f32, Option<(usize, usize, Vec<u8>)>)> = Vec::new();
+    let mut layer_props: Vec<_> = props.iter().filter(|p| p.name == "Layers").collect();
+    layer_props.sort_by_key(|p| p.array_index);
+    for lp in layer_props {
+        let mut r = PkgReader::new(&lp.value, pkg);
+        let Ok(fields) = read_property_list_ue12(&mut r, pkg) else { continue };
+        let field = |name: &str| fields.iter().find(|f| f.name == name);
+        let Some(texture) = field("Texture").and_then(|f| f.as_object()).filter(|o| !o.is_null()) else {
+            continue;
+        };
+        let alpha = field("AlphaMap")
+            .and_then(|f| f.as_object())
+            .filter(|o| !o.is_null())
+            .and_then(|a| locate(None, a, map, search))
+            .and_then(|(o, i)| {
+                let (p, d) = package_in(o.as_deref(), map, search)?;
+                let t = crate::assets::read_texture(d, p, i).ok()?;
+                let m = t.base()?;
+                Some((m.width as usize, m.height as usize, m.pixels.clone()))
+            });
+        let slot = slots.slot(None, texture, 0, map, search);
+        let uscale = field("UScale").and_then(|f| f.as_f32()).unwrap_or(1.0);
+        let vscale = field("VScale").and_then(|f| f.as_f32()).unwrap_or(1.0);
+        layers.push((slot, uscale, vscale, alpha));
+    }
+    if layers.is_empty() {
+        return None;
+    }
+
+    let pos = |x: usize, y: usize| -> [f32; 3] {
+        let s = heights[y * w + x] as f32;
+        [
+            location[0] + (x as f32 - (w / 2) as f32) * scale[0],
+            location[1] + (y as f32 - (h / 2) as f32) * scale[1],
+            location[2] + (s - 32768.0) * scale[2] / 256.0,
+        ]
+    };
+    let normal = |x: usize, y: usize| -> [f32; 3] {
+        let (x0, x1) = (x.saturating_sub(1), (x + 1).min(w - 1));
+        let (y0, y1) = (y.saturating_sub(1), (y + 1).min(h - 1));
+        let (a, b, c, d) = (pos(x0, y), pos(x1, y), pos(x, y0), pos(x, y1));
+        let dx = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let dy = [d[0] - c[0], d[1] - c[1], d[2] - c[2]];
+        let n = [dx[1] * dy[2] - dx[2] * dy[1], dx[2] * dy[0] - dx[0] * dy[2], dx[0] * dy[1] - dx[1] * dy[0]];
+        if n[2] < 0.0 { [-n[0], -n[1], -n[2]] } else { n }
+    };
+    let layer_at = |x: usize, y: usize| -> usize {
+        let mut chosen = 0;
+        for (k, (_, _, _, alpha)) in layers.iter().enumerate().skip(1) {
+            let Some((aw, ah, px)) = alpha else { continue };
+            let ax = ((x as f32 + 0.5) / w as f32 * *aw as f32) as usize;
+            let ay = ((y as f32 + 0.5) / h as f32 * *ah as f32) as usize;
+            if px.get((ay.min(ah - 1) * aw + ax.min(aw - 1)) * 4 + 3).is_some_and(|&a| a > 127) {
+                chosen = k;
+            }
+        }
+        chosen
+    };
+
+    let mut mesh = IrSkeletalMesh::new(export.object_name.clone());
+    let mut vertex_of: HashMap<(usize, usize, usize), u32> = HashMap::new();
+    let mut runs: Vec<Vec<u32>> = vec![Vec::new(); layers.len()];
+    for y in 0..h - 1 {
+        for x in 0..w - 1 {
+            if !quad_visible(x, y) {
+                continue;
+            }
+            let k = layer_at(x, y);
+            let (slot, us, vs, _) = &layers[k];
+            let (tw, th) = slots.textures[*slot]
+                .as_ref()
+                .and_then(|t| t.base())
+                .map(|m| (m.width as f32, m.height as f32))
+                .unwrap_or((256.0, 256.0));
+            let mut corner = |cx: usize, cy: usize| -> u32 {
+                *vertex_of.entry((cx, cy, k)).or_insert_with(|| {
+                    let p = pos(cx, cy);
+                    let mut v = IrVertex::new(p, [p[0] / (us * tw), p[1] / (vs * th)]);
+                    let n = normal(cx, cy);
+                    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-6);
+                    v.normal = [n[0] / len, n[1] / len, n[2] / len];
+                    mesh.vertices.push(v);
+                    (mesh.vertices.len() - 1) as u32
+                })
+            };
+            let (a, b, c, d) = (corner(x, y), corner(x + 1, y), corner(x, y + 1), corner(x + 1, y + 1));
+            // Front faces point up: in Unreal axes `(b - a) x (c - a)` must
+            // point against the normal (see `build_world`).
+            for tri in [[a, b, d], [a, d, c]] {
+                let p = tri.map(|i| mesh.vertices[i as usize].position);
+                let e1 = [p[1][0] - p[0][0], p[1][1] - p[0][1]];
+                let e2 = [p[2][0] - p[0][0], p[2][1] - p[0][1]];
+                let cross_z = e1[0] * e2[1] - e1[1] * e2[0];
+                if cross_z < 0.0 {
+                    runs[k].extend_from_slice(&tri);
+                } else {
+                    runs[k].extend_from_slice(&[tri[0], tri[2], tri[1]]);
+                }
+            }
+        }
+    }
+    for (k, run) in runs.into_iter().enumerate() {
+        if run.is_empty() {
+            continue;
+        }
+        mesh.sections.push(IrMeshSection {
+            material_index: layers[k].0 as i32,
+            first_index: mesh.indices.len() as u32,
+            index_count: run.len() as u32,
+        });
+        mesh.indices.extend(run);
+    }
+    Some(mesh)
 }
 
 /// A mover's brush model as a mesh in actor space (pivot at the origin).

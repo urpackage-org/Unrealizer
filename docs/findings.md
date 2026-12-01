@@ -188,6 +188,14 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
 - **Map imports carry the class name**, so an import is matched to the
   export with the same name *and* class (BotPack has a `Palette` and a
   `FireTexture` both named `bluestuff`).
+- **UE2 terrain** (`TerrainInfo`): `TerrainMap` is a G16 texture (format
+  10, 16-bit heights); vertex `(x, y)` is at `Location + ((x - W/2) *
+  Scale.X, (y - H/2) * Scale.Y, (h - 32768) * Scale.Z / 256)`. Checked on
+  ONS-Torlan: all PlayerStarts sit 0.3-0.5 m above the terrain under them
+  (their collision half-height). `Layers[i]` are tagged TerrainLayer structs
+  (`Texture`, `AlphaMap`, `UScale`, `VScale`); `QuadVisibilityBitmap` is a
+  DWORD array, one bit per sample, 1 = drawn. `TerrainScale.Z` can be
+  negative.
 - **UE2 class defaults** use the UE1 tail plus up to two trailing FName
   arrays after ClassConfigName (HideCategories, ...). With that, the same
   back-scan finds 10/10 classes in `XPickups.u` and 279/281 in `Engine.u`.

@@ -6,6 +6,7 @@
 //! Field order follows UEViewer `UnMesh1.cpp` / `UnAnim2.cpp`.
 
 mod anim;
+mod lod_mesh;
 mod mesh;
 mod vertex_mesh;
 
@@ -14,6 +15,7 @@ mod vertex_mesh;
 pub use crate::assets::texture::{
     read_all_textures, read_texture, read_texture_export, texture_format,
 };
+pub use lod_mesh::{find_vertex_mesh, read_vertex_mesh_export, VERTEX_MESH_CLASSES};
 pub use vertex_mesh::read_vertex_mesh;
 
 pub(super) use crate::assets::common::{

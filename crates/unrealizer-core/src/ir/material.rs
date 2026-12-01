@@ -79,6 +79,10 @@ pub struct IrMaterial {
     /// alpha. Mostly relevant when `opacity_map` is set.
     pub opacity_mask: bool,
 
+    /// Render both faces (legacy `PF_TwoSided`).
+    #[serde(default)]
+    pub two_sided: bool,
+
     /// Source asset name / object name this material was derived from.
     pub source_name: String,
 
@@ -103,6 +107,7 @@ impl IrMaterial {
             emissive_map: None,
             opacity_map: None,
             opacity_mask: false,
+            two_sided: false,
             source_name: String::new(),
             fidelity_note: None,
         }
@@ -228,9 +233,7 @@ pub fn translate_legacy_to_pbr(
     if material.blend_mode == BlendMode::Masked {
         material.opacity_mask = true;
     }
-    if two_sided || flags & PF_TWO_SIDED != 0 {
-        material.note("source may be two-sided; v1 emits a single-sided material");
-    }
+    material.two_sided = two_sided || flags & PF_TWO_SIDED != 0;
     material.note("roughness defaulted to 0.8");
     material.note("metallic defaulted to 0.0");
 

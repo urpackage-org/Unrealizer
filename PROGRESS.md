@@ -45,6 +45,47 @@ call it on real UE2 closures.
 Evidence: `stages/03-geometry/output/2026-09-17-character-closure-phase-a.md`,
 `stages/05-materials/output/2026-09-17-character-closure-phase-b.md`.
 
+## Map / character / weapon converters (started 2026-11-30)
+
+Goal: `convert --to gltf` for maps, characters and weapons across UT99 and
+UT2004 first.
+
+- **UT2004 weapons**: already worked through the UE2 character path
+  (`Weapons.ukx --asset Flak_1st --skins WeaponSkins.utx`: 34 bones, 8 anims,
+  textures resolved).
+- **UT99 weapons and characters** (done): UE1 `LodMesh` / `Mesh` reader
+  (`assets::ue1::read_vertex_mesh_export`) with vertex animation exported as
+  glTF morph targets plus one `weights` animation per `AnimSeq`. CLI:
+  `convert <pkg.u> --asset <Mesh> --to gltf [--skins <utx>] -o <dir>`. All
+  542 meshes in UT99 `BotPack.u`, `UnrealShare.u` and `UnrealI.u` convert;
+  outputs pass the Khronos glTF validator with 0 errors. Player models
+  (Soldier, Commando, ...) get their skins from the player class
+  (`DefaultSkinName`), with the skin package found in `Textures/`.
+- **UT99 maps** (in progress): `convert <Map.unr> --to gltf [--search <dir>] -o <dir>`
+  writes `<Map>.gltf/.bin`, `textures/*.png` and `map.json`. BSP polygons
+  (visible surfaces only) become one world mesh with per-texture materials;
+  actors become child nodes with transform and `extras.class`; actors with a
+  `Mesh` get the mesh placed (first frame). Textures and meshes in other
+  packages are found by name next to the map and in `../Textures`,
+  `../System`, `../StaticMeshes`, plus `--search` dirs. DM-Deck16: 4687
+  triangles, 749 actors, 28/28 BSP textures. Pickups and decorations get
+  their mesh from class defaults (walked across packages), movers get their
+  brush geometry. DM-Deck16: 71 actors drawn.
+- **Stock map batch (2026-12-01)**: all 83 UT99 and all 131 UT2004 maps
+  convert with 0 failures. UT99: 947k BSP triangles, 5651 actors drawn,
+  5049 textures resolved / 337 unresolved. UT2004: 1.07M BSP triangles,
+  122,773 actors drawn, 9248 textures resolved / 345 unresolved. Khronos
+  validator: 0 errors on every map checked (213 of 214).
+- **UT2004 maps** (in progress): same command on `.ut2`. UE2 BSP read with
+  its own node/surf layout; `StaticMeshActor`s place their static mesh;
+  `Shader`/`FinalBlend`/`Combiner` materials resolve to their diffuse
+  texture; UE2 class defaults give pickups their static meshes; UE2 static
+  meshes now carry their per-section materials. CTF-Magma: 2037 BSP
+  triangles, 223 actors drawn, 41 textures, Khronos validator 0 errors.
+  Terrain converts (heightmap, holes, dominant painted layer per quad;
+  ONS-Torlan: 30,930 triangles, validator clean). Not yet: layer blending, `Skins` overrides, skeletal-mesh actors (banners),
+  emitters.
+
 ## Stage 01 — Foundation: ✅ Complete
 
 Binary I/O, package parsing, and chunk decompression for all five engine

@@ -181,6 +181,7 @@ fn build_mesh(polys: Vec<RawPolygon>, frames: Vec<Vec<[f32; 3]>>) -> IrSkeletalM
             materials.push(IrMeshMaterial {
                 poly_flags: poly.poly_flags as u32,
                 texture_ref: poly.texture_index as i32,
+                skin_index: poly.texture_index as i32,
             });
         }
 

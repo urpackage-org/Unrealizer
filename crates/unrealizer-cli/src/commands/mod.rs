@@ -1,6 +1,7 @@
 pub mod batch;
 pub mod browse;
 pub mod convert;
+pub mod convert_map;
 pub mod export;
 pub mod export_mesh;
 pub mod export_mesh3d;

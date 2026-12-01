@@ -52,6 +52,9 @@ enum Command {
         /// Extra package(s) to resolve slot textures from (e.g. PlayerSkins.utx); `--to gltf` only
         #[arg(long)]
         skins: Vec<PathBuf>,
+        /// Directory to search for packages a map imports (Textures/, System/, StaticMeshes/...); repeatable. `--to gltf` maps only
+        #[arg(long)]
+        search: Vec<PathBuf>,
     },
     /// Export a character (skeletal mesh + skeleton + animation) to glTF 2.0
     Export {
@@ -132,6 +135,7 @@ fn main() -> anyhow::Result<()> {
             output,
             report,
             skins,
+            search,
         } => commands::convert::run(
             &source,
             asset.as_deref(),
@@ -139,6 +143,7 @@ fn main() -> anyhow::Result<()> {
             &output,
             report.as_deref(),
             &skins,
+            &search,
             cli.json,
         ),
         Command::Export { package, output } => commands::export::run(&package, &output),

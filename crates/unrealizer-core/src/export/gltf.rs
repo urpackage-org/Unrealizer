@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use crate::error::Result;
 use crate::ir::closure::CharacterClosure;
-use crate::ir::material::BlendMode;
+use crate::ir::material::{BlendMode, IrMaterial};
 use crate::ir::math::{compose, mat4_inverse, mat4_mul, IDENTITY};
 use crate::ir::{IrCharacter, IrSkeletalMesh, IrSkeleton, IrTexture};
 
@@ -59,7 +59,7 @@ pub fn export_closure(
     texture_dir: &str,
 ) -> Result<GltfDocument> {
     let (mut doc, stats) = build_character_document(&closure.character, bin_uri);
-    doc.add_closure_materials(closure, texture_dir);
+    doc.add_slot_materials(&closure.materials, &closure.textures, texture_dir);
     Ok(doc.finish(stats))
 }
 
@@ -152,6 +152,10 @@ fn build_character_document(character: &IrCharacter, bin_uri: &str) -> (Document
         doc.add_animation(seq, &character.skeleton);
         animation_count += 1;
     }
+    for seq in &character.mesh.morph_sequences {
+        doc.add_morph_animation(seq, character.mesh.morph_targets.len());
+        animation_count += 1;
+    }
 
     (
         doc,
@@ -179,6 +183,109 @@ pub fn export_mesh(mesh: &IrSkeletalMesh, bin_uri: &str) -> Result<GltfDocument>
         bone_count: mesh.skeleton.bone_count(),
         animation_count: 0,
     }))
+}
+
+/// Export a level as one glTF scene: a root `Map` node whose children are one
+/// node per entry of `meshes` placed at the origin (index 0 is the world BSP)
+/// and one node per actor, carrying the actor's transform and, when the
+/// actor draws a mesh, that mesh. Section `material_index` values index the
+/// shared `slot_materials` / `slot_textures` lists. Actor class and name go
+/// in node `extras`.
+pub fn export_level(
+    name: &str,
+    world_meshes: &[IrSkeletalMesh],
+    placed_meshes: &[IrSkeletalMesh],
+    actors: &[(crate::ir::IrActor, Option<usize>)],
+    slot_materials: &[Option<IrMaterial>],
+    slot_textures: &[Option<IrTexture>],
+    bin_uri: &str,
+    texture_dir: &str,
+) -> Result<GltfDocument> {
+    let mut doc = Document::new(bin_uri);
+    doc.nodes.push(GltfNode {
+        name: Some(name.to_string()),
+        ..Default::default()
+    });
+    let mut children = Vec::new();
+    let mut stats = GltfStats::default();
+    for mesh in world_meshes {
+        let index = doc.add_mesh(mesh);
+        stats.vertex_count += mesh.vertices.len();
+        stats.index_count += mesh.indices.len();
+        children.push(doc.nodes.len() as u32);
+        doc.nodes.push(GltfNode {
+            name: Some(mesh.name.clone()),
+            mesh: Some(index),
+            ..Default::default()
+        });
+    }
+    let placed: Vec<u32> = placed_meshes.iter().map(|m| doc.add_mesh(m)).collect();
+    for (actor, mesh) in actors {
+        let scale = [
+            actor.draw_scale * actor.draw_scale3d[0],
+            actor.draw_scale * actor.draw_scale3d[2],
+            actor.draw_scale * actor.draw_scale3d[1],
+        ];
+        children.push(doc.nodes.len() as u32);
+        doc.nodes.push(GltfNode {
+            name: Some(actor.name.clone()),
+            mesh: mesh.and_then(|i| placed.get(i).copied()),
+            translation: Some(transform_position(actor.location)),
+            rotation: Some(rotator_to_gltf_quat(actor.rotation)),
+            scale: (scale != [1.0, 1.0, 1.0]).then_some(scale),
+            extras: Some(serde_json::json!({ "class": actor.class })),
+            ..Default::default()
+        });
+    }
+    doc.nodes[0].children = (!children.is_empty()).then_some(children);
+    doc.add_slot_materials(slot_materials, slot_textures, texture_dir);
+    Ok(doc.finish(stats))
+}
+
+/// An Unreal `FRotator` as a glTF-space quaternion `(x, y, z, w)`: the
+/// Unreal rotation matrix conjugated by the Y/Z axis swap.
+fn rotator_to_gltf_quat(rotation: [i32; 3]) -> [f32; 4] {
+    let rows = crate::ir::math::rotator_axes(rotation[0], rotation[1], rotation[2]);
+    // Unreal column-vector matrix: M[r][c] = rows[c][r]. Swap Y/Z on both
+    // sides (S M S) to get the glTF-space matrix.
+    let swap = |i: usize| [0, 2, 1][i];
+    let m = |r: usize, c: usize| rows[swap(c)][swap(r)];
+    let trace = m(0, 0) + m(1, 1) + m(2, 2);
+    let q = if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0;
+        [
+            (m(2, 1) - m(1, 2)) / s,
+            (m(0, 2) - m(2, 0)) / s,
+            (m(1, 0) - m(0, 1)) / s,
+            0.25 * s,
+        ]
+    } else if m(0, 0) > m(1, 1) && m(0, 0) > m(2, 2) {
+        let s = (1.0 + m(0, 0) - m(1, 1) - m(2, 2)).sqrt() * 2.0;
+        [
+            0.25 * s,
+            (m(0, 1) + m(1, 0)) / s,
+            (m(0, 2) + m(2, 0)) / s,
+            (m(2, 1) - m(1, 2)) / s,
+        ]
+    } else if m(1, 1) > m(2, 2) {
+        let s = (1.0 + m(1, 1) - m(0, 0) - m(2, 2)).sqrt() * 2.0;
+        [
+            (m(0, 1) + m(1, 0)) / s,
+            0.25 * s,
+            (m(1, 2) + m(2, 1)) / s,
+            (m(0, 2) - m(2, 0)) / s,
+        ]
+    } else {
+        let s = (1.0 + m(2, 2) - m(0, 0) - m(1, 1)).sqrt() * 2.0;
+        [
+            (m(0, 2) + m(2, 0)) / s,
+            (m(1, 2) + m(2, 1)) / s,
+            0.25 * s,
+            (m(1, 0) - m(0, 1)) / s,
+        ]
+    };
+    let len = q.iter().map(|v| v * v).sum::<f32>().sqrt();
+    q.map(|v| v / len)
 }
 
 // ---------------------------------------------------------------------------
@@ -261,6 +368,10 @@ struct GltfNode {
     translation: Option<[f32; 3]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rotation: Option<[f32; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scale: Option<[f32; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extras: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -498,6 +609,16 @@ impl Document {
         )
     }
 
+    /// Animation sampler output: same layout as a vertex attribute, but its
+    /// buffer view must not carry the ARRAY_BUFFER target.
+    fn add_f32_anim_output(&mut self, data: &[f32], components: usize, kind: &'static str) -> u32 {
+        let mut bytes = Vec::with_capacity(data.len() * 4);
+        for v in data {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.add_accessor(&bytes, FLOAT, data.len() / components, kind, None)
+    }
+
     fn add_u16_vec_accessor(&mut self, data: &[u16], components: usize, kind: &'static str) -> u32 {
         let mut bytes = Vec::with_capacity(data.len() * 2);
         for v in data {
@@ -531,7 +652,14 @@ impl Document {
         for v in data {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
-        self.add_accessor(&bytes, FLOAT, data.len(), "SCALAR", None)
+        let accessor = self.add_accessor(&bytes, FLOAT, data.len(), "SCALAR", None);
+        // glTF requires min/max on animation sampler inputs (every scalar
+        // float accessor here is one, or a weights output).
+        if let Some(acc) = self.accessors.get_mut(accessor as usize) {
+            acc.min = Some(vec![data.iter().copied().fold(f32::INFINITY, f32::min)]);
+            acc.max = Some(vec![data.iter().copied().fold(f32::NEG_INFINITY, f32::max)]);
+        }
+        accessor
     }
 
     fn add_f32_matrix_accessor(&mut self, data: &[f32], count: usize, kind: &'static str) -> u32 {
@@ -561,16 +689,28 @@ impl Document {
                 pos_max[k] = pos_max[k].max(p[k]);
             }
             let n = [v.normal[0], v.normal[2], v.normal[1]];
-            normals.extend_from_slice(&n);
-            uvs.extend_from_slice(&v.uv);
-            // Pad influences to 4 slots (glTF JOINTS_0/WEIGHTS_0 are VEC4).
+            normals.extend_from_slice(&unit_normal(n));
+            // Some shipped meshes carry NaN UVs; glTF forbids non-finite floats.
+            uvs.extend(v.uv.map(|c| if c.is_finite() { c } else { 0.0 }));
+            // glTF JOINTS_0/WEIGHTS_0 are VEC4: merge duplicate bones, keep
+            // the 4 heaviest influences and renormalize them to sum to 1.
+            let mut merged: Vec<(u32, f32)> = Vec::with_capacity(v.influences.len());
+            for inf in &v.influences {
+                match merged.iter_mut().find(|(b, _)| *b == inf.bone) {
+                    Some(entry) => entry.1 += inf.weight,
+                    None => merged.push((inf.bone, inf.weight)),
+                }
+            }
+            merged.sort_by(|a, b| b.1.total_cmp(&a.1));
+            merged.truncate(4);
+            let total: f32 = merged.iter().map(|(_, w)| *w).sum();
             for k in 0..4 {
-                match v.influences.get(k) {
-                    Some(inf) => {
-                        joints.push(inf.bone as u16);
-                        weights.push(inf.weight);
+                match merged.get(k) {
+                    Some(&(bone, weight)) if total > 0.0 => {
+                        joints.push(bone as u16);
+                        weights.push(weight / total);
                     }
-                    None => {
+                    _ => {
                         joints.push(0);
                         weights.push(0.0);
                     }
@@ -605,6 +745,18 @@ impl Document {
                 deltas.extend_from_slice(&t);
             }
             let delta_accessor = self.add_f32_vec_accessor(&deltas, 3, "VEC3");
+            // glTF requires bounds on every POSITION accessor, targets included.
+            let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+            for d in deltas.chunks_exact(3) {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(d[k]);
+                    hi[k] = hi[k].max(d[k]);
+                }
+            }
+            if let Some(acc) = self.accessors.get_mut(delta_accessor as usize) {
+                acc.min = Some(lo.to_vec());
+                acc.max = Some(hi.to_vec());
+            }
             let mut target = HashMap::new();
             target.insert("POSITION".to_string(), delta_accessor);
             targets.push(target);
@@ -673,7 +825,7 @@ impl Document {
                 for q in &track.rotations {
                     rotations.extend_from_slice(&transform_rotation(*q, track.bone == 0));
                 }
-                let output = self.add_f32_vec_accessor(&rotations, 4, "VEC4");
+                let output = self.add_f32_anim_output(&rotations, 4, "VEC4");
                 let sampler = samplers.len() as u32;
                 samplers.push(GltfAnimationSampler {
                     input: times_accessor,
@@ -694,7 +846,7 @@ impl Document {
                 for p in &track.translations {
                     translations.extend_from_slice(&transform_position(*p));
                 }
-                let output = self.add_f32_vec_accessor(&translations, 3, "VEC3");
+                let output = self.add_f32_anim_output(&translations, 3, "VEC3");
                 let sampler = samplers.len() as u32;
                 samplers.push(GltfAnimationSampler {
                     input: times_accessor,
@@ -718,11 +870,52 @@ impl Document {
         });
     }
 
-    /// Build one glTF material per `closure.materials` slot and wire up
-    /// images/textures/sampler for resolved slot textures, then set each
-    /// primitive's `material` from its section's slot index.
-    fn add_closure_materials(&mut self, closure: &CharacterClosure, texture_dir: &str) {
-        let have_textures = closure.textures.iter().any(Option::is_some);
+    /// Vertex animation: one `weights` channel on the mesh node (node 0).
+    /// Mesh frame `f > 0` is morph target `f - 1` at weight 1 (frame 0 is the
+    /// base pose, all weights 0); LINEAR interpolation between one-hot keys
+    /// blends neighbouring frames the way the engine does.
+    fn add_morph_animation(&mut self, seq: &crate::ir::IrMorphSequence, target_count: usize) {
+        if target_count == 0 || seq.num_frames == 0 {
+            return;
+        }
+        let rate = if seq.rate > 0.0 { seq.rate } else { 30.0 };
+        let times: Vec<f32> = (0..seq.num_frames).map(|k| k as f32 / rate).collect();
+        let mut weights = vec![0.0f32; seq.num_frames as usize * target_count];
+        for k in 0..seq.num_frames as usize {
+            let frame = seq.start_frame as usize + k;
+            if frame > 0 && frame <= target_count {
+                weights[k * target_count + frame - 1] = 1.0;
+            }
+        }
+        let input = self.add_f32_scalar_accessor(&times);
+        let output = self.add_f32_scalar_accessor(&weights);
+        self.animations.push(GltfAnimation {
+            name: seq.name.clone(),
+            samplers: vec![GltfAnimationSampler {
+                input,
+                output,
+                interpolation: "LINEAR",
+            }],
+            channels: vec![GltfAnimationChannel {
+                sampler: 0,
+                target: GltfAnimationTarget {
+                    node: 0,
+                    path: "weights",
+                },
+            }],
+        });
+    }
+
+    /// Build one glTF material per slot and wire up images/textures/sampler
+    /// for resolved slot textures, then set each primitive's `material` from
+    /// its section's slot index.
+    fn add_slot_materials(
+        &mut self,
+        slot_materials: &[Option<IrMaterial>],
+        slot_textures: &[Option<IrTexture>],
+        texture_dir: &str,
+    ) {
+        let have_textures = slot_textures.iter().any(Option::is_some);
         let sampler_index = if have_textures {
             self.samplers.push(GltfSampler {
                 mag_filter: LINEAR,
@@ -736,23 +929,24 @@ impl Document {
         };
 
         let mut texture_by_name: HashMap<String, u32> = HashMap::new();
-        for (i, material) in closure.materials.iter().enumerate() {
+        for (i, material) in slot_materials.iter().enumerate() {
             let name = material
                 .as_ref()
                 .map(|m| m.name.clone())
                 .unwrap_or_else(|| format!("Slot{i}"));
-            let (base_color_factor, roughness_factor, metallic_factor, alpha_mode) = match material
-            {
-                Some(m) => (
-                    m.base_color_tint,
-                    m.roughness,
-                    m.metallic,
-                    alpha_mode_for(m.blend_mode),
-                ),
-                None => ([1.0, 1.0, 1.0, 1.0], 0.8, 0.0, "OPAQUE"),
-            };
+            let (base_color_factor, roughness_factor, metallic_factor, alpha_mode, double_sided) =
+                match material {
+                    Some(m) => (
+                        m.base_color_tint,
+                        m.roughness,
+                        m.metallic,
+                        alpha_mode_for(m.blend_mode),
+                        m.two_sided,
+                    ),
+                    None => ([1.0, 1.0, 1.0, 1.0], 0.8, 0.0, "OPAQUE", false),
+                };
 
-            let base_color_texture = closure.textures.get(i).and_then(Option::as_ref).map(|tex| {
+            let base_color_texture = slot_textures.get(i).and_then(Option::as_ref).map(|tex| {
                 let index = *texture_by_name.entry(tex.name.clone()).or_insert_with(|| {
                     let image_index = self.images.len() as u32;
                     self.images.push(GltfImage {
@@ -777,7 +971,7 @@ impl Document {
                     metallic_factor,
                 },
                 alpha_mode,
-                double_sided: false,
+                double_sided,
             });
         }
 
@@ -821,6 +1015,18 @@ impl Document {
             bin: self.bin,
             stats,
         }
+    }
+}
+
+/// glTF requires unit-length normals. Source meshes sometimes carry zero
+/// or unnormalized ones (degenerate UE2 static mesh triangles); those get
+/// normalized, and a zero normal falls back to +Y.
+fn unit_normal(n: [f32; 3]) -> [f32; 3] {
+    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    if len.is_finite() && len > 1e-6 {
+        [n[0] / len, n[1] / len, n[2] / len]
+    } else {
+        [0.0, 1.0, 0.0]
     }
 }
 
@@ -892,5 +1098,70 @@ mod tests {
         let character = two_slot_character();
         let doc = export_character(&character, "char.bin").expect("export character");
         assert!(!doc.json.contains("\"materials\""));
+    }
+
+    #[test]
+    fn normals_are_written_unit_length() {
+        assert_eq!(unit_normal([0.0, 0.0, 0.0]), [0.0, 1.0, 0.0]);
+        assert_eq!(unit_normal([0.0, 2.0, 0.0]), [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn skin_weights_merge_duplicates_keep_four_and_normalize() {
+        use crate::ir::{IrInfluence, IrVertex};
+        let mut mesh = IrSkeletalMesh::new("W");
+        let mut v = IrVertex::new([0.0; 3], [0.0; 2]);
+        for (bone, weight) in [(1, 0.2), (2, 0.1), (1, 0.2), (3, 0.1), (4, 0.05), (5, 0.02)] {
+            v.influences.push(IrInfluence { bone, weight });
+        }
+        mesh.add_vertex(v);
+        mesh.indices = vec![0, 0, 0];
+        mesh.sections.push(IrMeshSection {
+            material_index: 0,
+            first_index: 0,
+            index_count: 3,
+        });
+        let doc = export_mesh(&mesh, "w.bin").unwrap();
+        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        let prim = &json["meshes"][0]["primitives"][0]["attributes"];
+        let read = |acc: u64, size: usize| {
+            let a = &json["accessors"][acc as usize];
+            let view = &json["bufferViews"][a["bufferView"].as_u64().unwrap() as usize];
+            let off = view["byteOffset"].as_u64().unwrap() as usize;
+            doc.bin[off..off + size].to_vec()
+        };
+        let j = read(prim["JOINTS_0"].as_u64().unwrap(), 8);
+        let joints: Vec<u16> = j.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        assert_eq!(joints, vec![1, 2, 3, 4]);
+        let w = read(prim["WEIGHTS_0"].as_u64().unwrap(), 16);
+        let weights: Vec<f32> = w.chunks(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert!((weights.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+        assert!((weights[0] - 0.4 / 0.65).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rotator_quat_matches_axis_swapped_rotation() {
+        // Rotate Unreal +X by the rotator, then swap to glTF; must equal the
+        // glTF quaternion applied to glTF(+X).
+        let rot_q = |q: [f32; 4], v: [f32; 3]| {
+            let m = crate::ir::math::quat_to_matrix(q);
+            [
+                m[0] * v[0] + m[4] * v[1] + m[8] * v[2],
+                m[1] * v[0] + m[5] * v[1] + m[9] * v[2],
+                m[2] * v[0] + m[6] * v[1] + m[10] * v[2],
+            ]
+        };
+        for rotator in [[0, 16384, 0], [4000, -9000, 1200], [16384, 0, 0], [0, 0, -16384]] {
+            let axes = crate::ir::math::rotator_axes(rotator[0], rotator[1], rotator[2]);
+            let q = rotator_to_gltf_quat(rotator);
+            for v in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+                let u = crate::ir::math::rotate_by_axes(&axes, v);
+                let want = [u[0], u[2], u[1]];
+                let got = rot_q(q, [v[0], v[2], v[1]]);
+                for k in 0..3 {
+                    assert!((want[k] - got[k]).abs() < 1e-5, "{rotator:?} {v:?}: {got:?} != {want:?}");
+                }
+            }
+        }
     }
 }

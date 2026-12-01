@@ -87,6 +87,27 @@ pub fn texture_format(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Resul
     Ok(read_texture_props(&mut r, pkg)?.format.unwrap_or(TEXF_P8))
 }
 
+/// Read a UE2 terrain heightmap (`TEXF_G16`, 16-bit unsigned heights): the
+/// base mip's width, height and samples, row by row.
+pub fn read_heightmap(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Result<(u32, u32, Vec<u16>)> {
+    let mut r = export_reader(pkg, export, data)?;
+    let _props = read_texture_props(&mut r, pkg)?;
+    let _mip_count = ensure_count(r.read_array_count()?, "mipmaps")?;
+    let data_len = ensure_count(read_lazy_count(&mut r)?, "mip data")?;
+    let bytes = r.read_bytes(data_len)?.to_vec();
+    let width = r.read_i32()?;
+    let height = r.read_i32()?;
+    let (w, h) = (width.max(0) as u32, height.max(0) as u32);
+    if bytes.len() != (w * h * 2) as usize {
+        return Err(ParseError::InvalidData {
+            offset: 0,
+            message: format!("heightmap {}x{} has {} bytes, expected 16-bit samples", w, h, bytes.len()),
+        });
+    }
+    let samples = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    Ok((w, h, samples))
+}
+
 /// Read one `UTexture` export and its closure into an `IrTexture`.
 pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Result<IrTexture> {
     let mut r = export_reader(pkg, export, data)?;

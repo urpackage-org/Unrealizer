@@ -1019,6 +1019,63 @@ fn convert_to_gltf_writes_a_character_folder() {
 }
 
 #[test]
+fn convert_to_gltf_writes_a_ue1_weapon_folder() {
+    // UT99-era first-person grenade launcher: a UE1 LodMesh with four
+    // textures in the same package and eight vertex-animation sequences.
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue1/UPak.u");
+    let out_dir = temp_file("gl1st-gltf");
+    let _ = std::fs::remove_dir_all(&out_dir);
+
+    let out = Command::new(bin())
+        .args(["convert"])
+        .arg(&source)
+        .args(["--asset", "GL1st", "--to", "gltf", "-o"])
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let gltf: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out_dir.join("GL1st.gltf")).unwrap()).unwrap();
+    assert_eq!(gltf["animations"].as_array().unwrap().len(), 8);
+    assert_eq!(gltf["animations"][0]["channels"][0]["target"]["path"], "weights");
+    assert_eq!(gltf["images"].as_array().unwrap().len(), 4);
+    assert!(out_dir.join("textures/JGL1st1.png").is_file());
+}
+
+#[test]
+fn convert_to_gltf_writes_a_ue1_map_folder() {
+    // A shipped UT99 map (one room, 19 actors); its textures live in
+    // packages that are not in test-assets, so they are reported unresolved.
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue1/UT-Logo-Map.unr");
+    let out_dir = temp_file("logo-map-gltf");
+    let _ = std::fs::remove_dir_all(&out_dir);
+
+    let out = Command::new(bin())
+        .args(["--json", "convert"])
+        .arg(&source)
+        .args(["--to", "gltf", "-o"])
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let summary: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary["bsp_triangles"], 37);
+    assert_eq!(summary["actors"], 19);
+
+    let gltf: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out_dir.join("UT-Logo-Map.gltf")).unwrap()).unwrap();
+    assert_eq!(gltf["nodes"][0]["children"].as_array().unwrap().len(), 20);
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out_dir.join("map.json")).unwrap()).unwrap();
+    assert_eq!(manifest["textures_unresolved"].as_array().unwrap().len(), 4);
+}
+
+#[test]
 fn export_texture_from_real_ue1_package() {
     // Real UT99 texture package: 7 UPalette + 7 UTexture exports. The first
     // Texture export is `t_blue`, a 256x256 P8 texture with a 9-level mip

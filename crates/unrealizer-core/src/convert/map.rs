@@ -577,12 +577,24 @@ fn texture_animation(
     let mut fps = 0.0;
     let mut at = (owner, index);
     let mut seen = std::collections::HashSet::new();
-    while seen.insert(at.clone()) && frames.len() < MAX_FRAMES {
-        let (pkg, data) = package_in(at.0.as_deref(), map, search)?;
-        let export = pkg.exports.get(at.1)?;
-        let mut r = crate::assets::common::export_reader(pkg, export, data).ok()?;
-        crate::assets::common::skip_state_frame(&mut r, export).ok()?;
-        let props = crate::assets::common::read_property_list_ue12(&mut r, pkg).ok()?;
+    while seen.insert((at.0.as_ref().map(|s| s.to_ascii_lowercase()), at.1))
+        && frames.len() < MAX_FRAMES
+    {
+        let Some((pkg, data)) = package_in(at.0.as_deref(), map, search) else {
+            break;
+        };
+        let Some(export) = pkg.exports.get(at.1) else {
+            break;
+        };
+        let Ok(mut r) = crate::assets::common::export_reader(pkg, export, data) else {
+            break;
+        };
+        if crate::assets::common::skip_state_frame(&mut r, export).is_err() {
+            break;
+        }
+        let Ok(props) = crate::assets::common::read_property_list_ue12(&mut r, pkg) else {
+            break;
+        };
         if frames.is_empty() {
             fps = props
                 .iter()
@@ -590,7 +602,10 @@ fn texture_animation(
                 .and_then(|p| p.as_f32())
                 .unwrap_or(0.0);
         }
-        frames.push(crate::assets::read_texture(data, pkg, at.1).ok()?);
+        let Ok(tex) = crate::assets::read_texture(data, pkg, at.1) else {
+            break;
+        };
+        frames.push(tex);
         let next = props
             .iter()
             .find(|p| p.name == "AnimNext")
@@ -851,9 +866,11 @@ fn build_terrain(
     };
     let layer_textures: Vec<BakeLayer> = layers
         .iter()
-        .filter_map(|(slot, us, vs, alpha)| {
+        .enumerate()
+        .filter_map(|(idx, (slot, us, vs, alpha))| {
             let tex = slots.textures[*slot].as_ref()?.base()?.clone();
             Some(BakeLayer {
+                is_base: idx == 0,
                 texture: tex,
                 uscale: *us,
                 vscale: *vs,
@@ -933,6 +950,7 @@ fn build_terrain(
 /// the world every `uscale * width` by `vscale * height` units) and its
 /// alpha map `(width, height, rgba)` covering the whole terrain.
 struct BakeLayer {
+    is_base: bool,
     texture: crate::ir::IrTextureMip,
     uscale: f32,
     vscale: f32,
@@ -952,6 +970,9 @@ fn bake_terrain_layers(
     (w, h): (usize, usize),
     world: &dyn Fn(f32, f32) -> [f32; 2],
 ) -> Option<IrTexture> {
+    if w < 2 || h < 2 {
+        return None;
+    }
     const TEXELS_PER_QUAD: usize = 8;
     const MAX_SIZE: usize = 4096;
     let bw = ((w - 1) * TEXELS_PER_QUAD).min(MAX_SIZE);
@@ -960,6 +981,9 @@ fn bake_terrain_layers(
         .iter()
         .map(|l| {
             let (aw, ah, px) = l.alpha.as_ref()?;
+            if *aw == 0 || *ah == 0 {
+                return None;
+            }
             let constant_alpha = px.chunks_exact(4).all(|p| p[3] == px[3]);
             let channel = if constant_alpha { 0 } else { 3 };
             Some((
@@ -979,7 +1003,12 @@ fn bake_terrain_layers(
             let [wx, wy] = world(gx, gy);
             let mut color = [0.0f32; 3];
             for (k, layer) in layers.iter().enumerate() {
-                let a = if k == 0 {
+                let t = &layer.texture;
+                let (tw, th) = (t.width as usize, t.height as usize);
+                if tw == 0 || th == 0 || t.pixels.len() < tw * th * 4 {
+                    continue;
+                }
+                let a = if layer.is_base {
                     1.0
                 } else {
                     match &weights[k] {
@@ -996,8 +1025,6 @@ fn bake_terrain_layers(
                 if a <= 0.0 {
                     continue;
                 }
-                let t = &layer.texture;
-                let (tw, th) = (t.width as usize, t.height as usize);
                 let u = wx / (layer.uscale * tw as f32);
                 let v = wy / (layer.vscale * th as f32);
                 let tx = ((u.rem_euclid(1.0) * tw as f32) as usize).min(tw - 1);
@@ -1024,6 +1051,9 @@ fn bake_terrain_layers(
 /// Bilinear sample of a `w` x `h` grid at `(x, y)` (sample centres on
 /// integers), clamped at the edges.
 fn bilinear(values: &[f32], w: usize, h: usize, x: f32, y: f32) -> f32 {
+    if w == 0 || h == 0 {
+        return 0.0;
+    }
     let x = x.clamp(0.0, (w - 1) as f32);
     let y = y.clamp(0.0, (h - 1) as f32);
     let (x0, y0) = (x.floor() as usize, y.floor() as usize);
@@ -1335,12 +1365,14 @@ mod tests {
         }
         let layers = [
             BakeLayer {
+                is_base: true,
                 texture: solid([200, 0, 0]),
                 uscale: 1.0,
                 vscale: 1.0,
                 alpha: None,
             },
             BakeLayer {
+                is_base: false,
                 texture: solid([0, 0, 100]),
                 uscale: 1.0,
                 vscale: 1.0,
@@ -1383,12 +1415,14 @@ mod tests {
     fn greyscale_alpha_maps_use_red() {
         let layers = [
             BakeLayer {
+                is_base: true,
                 texture: solid([0, 0, 0]),
                 uscale: 1.0,
                 vscale: 1.0,
                 alpha: None,
             },
             BakeLayer {
+                is_base: false,
                 texture: solid([0, 255, 0]),
                 uscale: 1.0,
                 vscale: 1.0,
@@ -1397,5 +1431,29 @@ mod tests {
         ];
         let t = bake_terrain_layers("T", &layers, (2, 2), &|x, y| [x, y]).unwrap();
         assert_eq!(&t.base().unwrap().pixels[..4], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn terrain_bake_guards_zero_size_and_missing_base_layer() {
+        let empty = IrTextureMip::new(0, 0, Vec::new()).unwrap();
+        let layers = [
+            BakeLayer {
+                is_base: false,
+                texture: solid([0, 255, 0]),
+                uscale: 1.0,
+                vscale: 1.0,
+                alpha: Some((0, 0, Vec::new())),
+            },
+            BakeLayer {
+                is_base: false,
+                texture: empty,
+                uscale: 1.0,
+                vscale: 1.0,
+                alpha: Some((1, 1, vec![255, 255, 255, 255])),
+            },
+        ];
+        let t = bake_terrain_layers("T_Safe", &layers, (2, 2), &|x, y| [x, y]).unwrap();
+        // Neither layer is promoted to base and zero-size inputs do not panic.
+        assert_eq!(&t.base().unwrap().pixels[..4], &[0, 0, 0, 255]);
     }
 }

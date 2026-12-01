@@ -485,6 +485,7 @@ pub fn export_gltf(
             .collect::<Vec<_>>(),
         &scene.materials,
         &scene.textures,
+        &[],
         &bin,
         "textures",
     )?;

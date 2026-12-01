@@ -166,7 +166,7 @@ fn apply_actor_prop(a: &mut IrActor, package: Option<&str>, p: &Ue12Property) {
 }
 
 /// The non-null entries of an object property as `(slot, object)`: a UE2
-/// dynamic array (type 9: compact count, then compact references) or one
+/// dynamic array (type 9: count, then object references) or one
 /// static-array element.
 fn object_array(p: &Ue12Property) -> Vec<(u32, ObjectRef)> {
     const PROP_ARRAY: u8 = 9;
@@ -179,7 +179,11 @@ fn object_array(p: &Ue12Property) -> Vec<(u32, ObjectRef)> {
     }
     let mut r = crate::binary::BinaryReader::new(&p.value);
     let read = |r: &mut crate::binary::BinaryReader| {
-        crate::package::compact_index::read_compact_index(r).ok()
+        if p.int32_indices {
+            r.read_i32().ok()
+        } else {
+            crate::package::compact_index::read_compact_index(r).ok()
+        }
     };
     let Some(count) = read(&mut r) else {
         return Vec::new();
@@ -479,4 +483,38 @@ fn read_vector_array(r: &mut PkgReader<'_>) -> Result<Vec<[f32; 3]>> {
         out.push([v.x, v.y, v.z]);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn object_array_decodes_compact_and_int32_dynamic_arrays() {
+        let compact = Ue12Property {
+            name: "Skins".into(),
+            type_id: 9,
+            struct_name: None,
+            array_index: 0,
+            // count=2, refs=[0 (null), -5 (0x85)]
+            value: vec![0x02, 0x00, 0x85],
+            bool_value: false,
+            int32_indices: false,
+        };
+        assert_eq!(object_array(&compact), vec![(1, ObjectRef::from_raw(-5))]);
+
+        let mut i32_bytes = Vec::new();
+        i32_bytes.extend_from_slice(&2i32.to_le_bytes());
+        i32_bytes.extend_from_slice(&(-12i32).to_le_bytes());
+        i32_bytes.extend_from_slice(&300i32.to_le_bytes());
+        let uc2 = Ue12Property {
+            value: i32_bytes,
+            int32_indices: true,
+            ..compact
+        };
+        assert_eq!(
+            object_array(&uc2),
+            vec![(0, ObjectRef::from_raw(-12)), (1, ObjectRef::from_raw(300)),]
+        );
+    }
 }

@@ -12,8 +12,8 @@ Phase C `convert --to gltf` writes one textured, animated glTF folder (Blender-p
 UE 5.8 Interchange pending). See [PROGRESS.md](PROGRESS.md#resume-here-2026-10-20).
 Post-v1: Tauri GUI, Nanite, IoStore, ACL, UE3 material graphs.
 Prototype: character part mixer ([docs/character-mixer.md](docs/character-mixer.md)) builds a
-character from regions of others and installs glTF into UE5 projects; installs into
-UT99/UT2004/UT3/UT4 are blocked on their package writers.
+character from regions of others and installs glTF into UE5 projects, or UT2004 sources
+built by the game's `ucc make`; UT99/UT3/UT4 installs are blocked on their package writers.
 
 Cooked `.uasset` files are not editor-source. Import the companion PNG in
 UnrealEd. Limits: no UE1/2/3 package writers, no `.tfc`/`.ubulk`, no HDR IR.

@@ -120,6 +120,15 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
   skeleton: checked 2026-12-01, `nf_b_foot_R` lands at glTF y=2.8 m instead
   of 0.18 m.
 
+- **UT2004 player meshes are placed by `ULodMesh` fields, not the skeleton.**
+  HumanFemaleA meshes: `MeshOrigin` (0, 0, 105), `RotOrigin` yaw -16384,
+  `MeshScale` 0.44. Now kept as `IrSkeletalMesh::legacy_placement`; the
+  UT2004 `#exec MESH ORIGIN` takes yaw/pitch/roll as `RotOrigin >> 8`.
+- **No hand-written UE2 skeletal meshes.** `FStaticLODModel::SkinningData`
+  (UEViewer `UnMesh2.h`: "floating stream format") is undocumented, so a
+  playable UT2004 mesh comes from `ucc make` importing a PSK, not from a
+  package writer.
+
 ## UE1 (UT99 / Unreal) vertex meshes
 
 - **`LodMesh` and `Mesh` exports convert to glTF morph targets.** Every frame

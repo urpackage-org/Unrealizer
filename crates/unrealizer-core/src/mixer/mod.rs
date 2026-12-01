@@ -161,6 +161,7 @@ pub fn mix(
     character.skeleton = target_skel.clone();
     character.animations = base.character.animations.clone();
     character.mesh.name = recipe.name.clone();
+    character.mesh.legacy_placement = base.character.mesh.legacy_placement;
 
     let mut out = CharacterClosure::new(
         CharacterSource::Mixed {

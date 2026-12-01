@@ -248,8 +248,13 @@ spec's UE 5.8 Interchange import.
 - Real UE2 character: `HumanFemaleA.ukx` (v125) → 31-bone skeleton, glTF
 - FBX exporter handles static and skinned meshes from `IrSkeletalMesh`
   (unit-tested both paths)
-- UE3/UE4/UE5 static meshes, collision hulls (kDOP → IR), cooked mesh
-  writer, character→FBX: not started. Real UT3 (v512) skeletal meshes,
+- UE3 (UT3) static meshes → glTF with diffuse textures (followed across
+  cooked packages) and `RB_BodySetup` convex/box collision as `UCX_` nodes;
+  all 1,967 UT3 environment meshes validate (2026-12-01). Static meshes
+  (UE2/UE3) write back to UT2004 as ASE + TGA + `#exec` script
+  (`convert --to ut2004`, untested in `ucc`).
+- UE4/UE5 static mesh reading, cooked mesh writer, character→FBX: not
+  started. Real UT3 (v512) skeletal meshes,
   animations, textures and sockets convert to glTF: all 27 stock weapon
   meshes and the `CH_Krall_Cine` meshes (2026-12-01). See `stages/03-geometry/CONTEXT.md`.
 

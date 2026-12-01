@@ -149,7 +149,7 @@ pub fn steam_library_folders(steam_root: &Path) -> Vec<PathBuf> {
     let vdf = steam_root.join("steamapps/libraryfolders.vdf");
     if let Ok(text) = std::fs::read_to_string(vdf) {
         for line in text.lines() {
-            // `"path"		"/mnt/games/SteamLibrary"`
+            // `"path"		"/srv/games/SteamLibrary"`
             let mut quoted = line.split('"').skip(1).step_by(2);
             if quoted.next() == Some("path") {
                 if let Some(p) = quoted.next() {

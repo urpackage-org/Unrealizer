@@ -793,12 +793,10 @@ mod tests {
         assert!(find("quake").is_none());
     }
 
-    fn header_of(rel: &str) -> PackageHeader {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-assets")
-            .join(rel);
+    fn header_of(rel: &str) -> Option<PackageHeader> {
+        let path = crate::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), rel)?;
         let data = std::fs::read(&path).unwrap();
-        Package::parse(&data).unwrap().header
+        Some(Package::parse(&data).unwrap().header)
     }
 
     #[test]
@@ -815,7 +813,11 @@ mod tests {
             ("ue5/female_common.uasset", Title::Ue5),
         ];
         for (rel, want) in cases {
-            let got = identify_package(&header_of(rel), Path::new(rel));
+            let Some(hdr) = header_of(rel) else {
+                eprintln!("skipping: test-assets/{rel} not present");
+                return;
+            };
+            let got = identify_package(&hdr, Path::new(rel));
             assert_eq!(got.first(), Some(&want), "{rel}");
         }
     }

@@ -10,16 +10,16 @@ use unrealizer_core::assets::ue5::skeleton::{
 use unrealizer_core::package::primitives::FGuid;
 use unrealizer_core::package::Package;
 
-fn asset(rel: &str) -> Vec<u8> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-assets")
-        .join(rel);
-    std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+fn asset(rel: &str) -> Option<Vec<u8>> {
+    let path = unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), rel)?;
+    Some(std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display())))
 }
 
 #[test]
 fn decodes_real_ue57_skeleton() {
-    let data = asset("ue5/female_common_Skeleton.uasset");
+    let Some(data) = asset("ue5/female_common_Skeleton.uasset") else {
+        return;
+    };
     let pkg = Package::parse(&data).unwrap();
     let skel = read_skeleton(&data, &pkg, None).unwrap();
 
@@ -49,7 +49,9 @@ fn decodes_real_ue57_skeleton() {
 
 #[test]
 fn real_ue57_skeleton_reencodes_byte_for_byte() {
-    let data = asset("ue5/female_common_Skeleton.uasset");
+    let Some(data) = asset("ue5/female_common_Skeleton.uasset") else {
+        return;
+    };
     let pkg = Package::parse(&data).unwrap();
     let export = &pkg.exports[0];
     let start = export.serial_offset as usize;
@@ -68,7 +70,9 @@ fn real_ue57_skeleton_reencodes_byte_for_byte() {
 
 #[test]
 fn ut2004_skeleton_round_trips_through_ue5_skeleton() {
-    let data = asset("HumanFemaleA.ukx");
+    let Some(data) = asset("HumanFemaleA.ukx") else {
+        return;
+    };
     let pkg = Package::parse(&data).unwrap();
     let character =
         unrealizer_core::assets::ue2::read_character_named(&pkg, &data, Some("MercFemaleA"))
@@ -107,7 +111,9 @@ fn ut2004_skeleton_round_trips_through_ue5_skeleton() {
 
 #[test]
 fn rejects_truncated_and_pre_54_payloads() {
-    let data = asset("ue5/female_common_Skeleton.uasset");
+    let Some(data) = asset("ue5/female_common_Skeleton.uasset") else {
+        return;
+    };
     let pkg = Package::parse(&data).unwrap();
     let export = &pkg.exports[0];
     let start = export.serial_offset as usize;

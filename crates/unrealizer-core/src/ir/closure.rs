@@ -148,13 +148,13 @@ mod tests {
     #[test]
     fn strip_home_prefix_handles_trailing_slash() {
         assert_eq!(
-            strip_home_prefix("/home/user/Games/Aida.gem", "/home/user/").as_deref(),
+            strip_home_prefix("/srv/user/Games/Aida.gem", "/srv/user/").as_deref(),
             Some("~/Games/Aida.gem")
         );
         assert_eq!(
-            strip_home_prefix("C:\\Users\\alice\\A.utx", "C:\\Users\\alice\\").as_deref(),
+            strip_home_prefix("D:\\Accounts\\alice\\A.utx", "D:\\Accounts\\alice\\").as_deref(),
             Some("~\\A.utx")
         );
-        assert_eq!(strip_home_prefix("/home/user2/A", "/home/user/"), None);
+        assert_eq!(strip_home_prefix("/srv/user2/A", "/srv/user/"), None);
     }
 }

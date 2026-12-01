@@ -7,24 +7,28 @@ use unrealizer_core::assets::ue1;
 use unrealizer_core::export::gltf;
 use unrealizer_core::ir::IrCharacter;
 
-fn asset(name: &str) -> Vec<u8> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-assets/ue1")
-        .join(name);
-    std::fs::read(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
+fn asset(name: &str) -> Option<Vec<u8>> {
+    let path = unrealizer_core::test_support::test_asset(
+        env!("CARGO_MANIFEST_DIR"),
+        &format!("ue1/{name}"),
+    )?;
+    Some(std::fs::read(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display())))
 }
 
-fn read_pair(name: &str) -> unrealizer_core::Result<unrealizer_core::ir::IrSkeletalMesh> {
-    let data = asset(&format!("{name}_d.3d"));
-    let anim = asset(&format!("{name}_a.3d"));
-    ue1::read_vertex_mesh(&data, &anim)
+fn read_pair(name: &str) -> Option<unrealizer_core::Result<unrealizer_core::ir::IrSkeletalMesh>> {
+    let data = asset(&format!("{name}_d.3d"))?;
+    let anim = asset(&format!("{name}_a.3d"))?;
+    Some(ue1::read_vertex_mesh(&data, &anim))
 }
 
 #[test]
 fn reads_naliskel_vertex_mesh() {
     // Naliskel_d.3d: 194 triangles, 248 base vertices.
     // Naliskel_a.3d: 3 frames, 992 bytes each (248 verts * 4 bytes).
-    let mesh = read_pair("Naliskel").expect("read Naliskel vertex mesh");
+    let Some(res) = read_pair("Naliskel") else {
+        return;
+    };
+    let mesh = res.expect("read Naliskel vertex mesh");
 
     assert_eq!(mesh.vertices.len(), 194 * 3);
     assert_eq!(mesh.indices.len(), 194 * 3);
@@ -71,7 +75,10 @@ fn reads_naliskel_vertex_mesh() {
 #[test]
 fn reads_marine_vertex_mesh() {
     // Marine_d.3d: 826 triangles, 880 base vertices.
-    let mesh = read_pair("Marine").expect("read Marine vertex mesh");
+    let Some(res) = read_pair("Marine") else {
+        return;
+    };
+    let mesh = res.expect("read Marine vertex mesh");
 
     assert_eq!(mesh.vertices.len(), 826 * 3);
     assert_eq!(mesh.indices.len(), 826 * 3);
@@ -83,7 +90,10 @@ fn reads_marine_vertex_mesh() {
 
 #[test]
 fn exports_vertex_mesh_to_gltf_with_morph_targets() {
-    let mesh = read_pair("Naliskel").expect("read Naliskel vertex mesh");
+    let Some(res) = read_pair("Naliskel") else {
+        return;
+    };
+    let mesh = res.expect("read Naliskel vertex mesh");
 
     let mut character = IrCharacter::new(mesh.name.clone());
     character.skeleton = mesh.skeleton.clone();

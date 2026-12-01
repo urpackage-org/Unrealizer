@@ -7,15 +7,17 @@ use unrealizer_core::export::gltf::export_closure;
 use unrealizer_core::ir::closure::CharacterSource;
 use unrealizer_core::package::Package;
 
-fn human_female() -> Vec<u8> {
+fn human_female() -> Option<Vec<u8>> {
     let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/HumanFemaleA.ukx");
-    std::fs::read(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "HumanFemaleA.ukx")?;
+    Some(std::fs::read(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display())))
 }
 
 #[test]
 fn export_closure_for_merc_female_a() {
-    let bytes = human_female();
+    let Some(bytes) = human_female() else {
+        return;
+    };
     let pkg = Package::parse(&bytes).expect("parse HumanFemaleA.ukx");
     let closure = load_ue2_closure(
         CharacterSource::Ue2Package {

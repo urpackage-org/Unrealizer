@@ -6,17 +6,21 @@ use unrealizer_core::convert::map::{load_map, PackageSearch};
 use unrealizer_core::export::gltf::export_level;
 use unrealizer_core::package::Package;
 
-fn logo_map() -> (Package, Vec<u8>) {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-assets/ue1/UT-Logo-Map.unr");
+fn logo_map() -> Option<(Package, Vec<u8>)> {
+    let path = unrealizer_core::test_support::test_asset(
+        env!("CARGO_MANIFEST_DIR"),
+        "ue1/UT-Logo-Map.unr",
+    )?;
     let data = std::fs::read(&path).expect("read UT-Logo-Map.unr");
     let pkg = Package::parse(&data).expect("parse");
-    (pkg, data)
+    Some((pkg, data))
 }
 
 #[test]
 fn reads_level_bsp_and_actors() {
-    let (pkg, data) = logo_map();
+    let Some((pkg, data)) = logo_map() else {
+        return;
+    };
     let level = read_level(&pkg, &data).expect("read level");
     assert_eq!(level.bsp.len(), 15);
     assert_eq!(level.actors.len(), 19);
@@ -37,7 +41,9 @@ fn reads_level_bsp_and_actors() {
 
 #[test]
 fn bsp_triangles_face_along_surface_normals_in_gltf() {
-    let (pkg, data) = logo_map();
+    let Some((pkg, data)) = logo_map() else {
+        return;
+    };
     let mut search = PackageSearch::new(Vec::new());
     let map = load_map("UT-Logo-Map", &pkg, &data, &mut search).expect("load map");
     let mesh = &map.world;
@@ -64,7 +70,9 @@ fn bsp_triangles_face_along_surface_normals_in_gltf() {
 
 #[test]
 fn exports_level_scene_with_actor_nodes() {
-    let (pkg, data) = logo_map();
+    let Some((pkg, data)) = logo_map() else {
+        return;
+    };
     let mut search = PackageSearch::new(Vec::new());
     let map = load_map("UT-Logo-Map", &pkg, &data, &mut search).unwrap();
     let doc = export_level(
@@ -102,8 +110,11 @@ fn exports_level_scene_with_actor_nodes() {
 /// the end of the class export and must be found by a validated back-scan.
 #[test]
 fn reads_ue1_class_defaults_with_mesh() {
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue1/UPak.u");
+    let Some(path) =
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "ue1/UPak.u")
+    else {
+        return;
+    };
     let data = std::fs::read(&path).expect("read UPak.u");
     let pkg = Package::parse(&data).expect("parse");
     let classes: Vec<_> = pkg

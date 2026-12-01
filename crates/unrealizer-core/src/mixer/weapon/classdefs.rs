@@ -334,7 +334,7 @@ mod tests {
     use super::*;
 
     fn upak() -> Option<(Package, Vec<u8>, PathBuf)> {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue1/UPak.u");
+        let path = crate::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "ue1/UPak.u")?;
         let data = std::fs::read(&path).ok()?;
         Some((Package::parse(&data).ok()?, data, path))
     }

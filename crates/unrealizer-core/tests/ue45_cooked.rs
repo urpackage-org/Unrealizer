@@ -13,9 +13,7 @@ use unrealizer_core::package::Package;
 static LOCK: Mutex<()> = Mutex::new(());
 
 fn asset(rel: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-assets")
-        .join(rel)
+    unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), rel).unwrap_or_default()
 }
 
 fn props_of(rel: &str, class: &str) -> Option<String> {

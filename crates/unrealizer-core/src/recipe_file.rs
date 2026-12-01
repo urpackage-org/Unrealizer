@@ -352,7 +352,7 @@ mod tests {
             .replace("\"games\": [\"ut2004\"]", "\"games\": []")
             .replace(
                 "ut2004:Textures/PlayerSkins.utx",
-                "/home/me/UT2004/Textures/PlayerSkins.utx",
+                "/opt/games/UT2004/Textures/PlayerSkins.utx",
             )
             .replace("\"base\": \"merc\"", "\"base\": \"nobody\"");
         let problems = RecipeFile::parse(&text).unwrap().check();
@@ -385,12 +385,12 @@ mod tests {
             r#"{"unrealizer_recipe":1,"kind":"weapon","meta":{"title":"W","games":["ut99"]},
                 "recipe":{"name":"W","base":"car",
                   "sources":{"car":{"package":"ut99:System/UPak.u"}},
-                  "projectiles":{"rocket":{"package":"/home/me/UPak.u","class":"UPakRocket"}}}}"#,
+                  "projectiles":{"rocket":{"package":"/opt/games/UPak.u","class":"UPakRocket"}}}}"#,
         )
         .unwrap();
         assert!(f.character().is_err());
         let problems = f.check();
         assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(problems[0].contains("/home/me/UPak.u"));
+        assert!(problems[0].contains("/opt/games/UPak.u"));
     }
 }

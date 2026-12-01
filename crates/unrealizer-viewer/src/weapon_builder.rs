@@ -750,19 +750,19 @@ fn weapon_length(w: &MixedWeapon) -> f32 {
 mod tests {
     use super::*;
 
-    fn upak() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue1/UPak.u")
+    fn upak() -> Option<PathBuf> {
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "ue1/UPak.u")
     }
 
     #[test]
     fn builds_a_mixed_weapon_with_a_projectile_and_exports_it() {
-        if !upak().exists() {
+        let Some(upak) = upak() else {
             return;
-        }
+        };
         let mut b = WeaponBuilder::default();
-        b.add_source(&upak(), Some("Car1st"), None).unwrap();
-        b.add_source(&upak(), None, Some("RocketLauncher")).unwrap();
-        b.add_projectile(&upak(), None, Some("UPakRocket")).unwrap();
+        b.add_source(&upak, Some("Car1st"), None).unwrap();
+        b.add_source(&upak, None, Some("RocketLauncher")).unwrap();
+        b.add_projectile(&upak, None, Some("UPakRocket")).unwrap();
         b.picks.insert(WeaponPart::Barrel, Choice::Source(1));
         b.picks.insert(WeaponPart::Grip, Choice::Removed);
         b.fire[0].projectile = Some(0);
@@ -789,12 +789,12 @@ mod tests {
 
     #[test]
     fn removing_a_source_reindexes_picks() {
-        if !upak().exists() {
+        let Some(upak) = upak() else {
             return;
-        }
+        };
         let mut b = WeaponBuilder::default();
         for a in ["Car1st", "RL1st", "GL1st"] {
-            b.add_source(&upak(), Some(a), None).unwrap();
+            b.add_source(&upak, Some(a), None).unwrap();
         }
         b.picks.insert(WeaponPart::Barrel, Choice::Source(1));
         b.picks.insert(WeaponPart::Stock, Choice::Source(2));

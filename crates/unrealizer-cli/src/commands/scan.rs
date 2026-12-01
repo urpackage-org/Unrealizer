@@ -719,15 +719,17 @@ fn header_title(path: &Path) -> Option<Title> {
 mod tests {
     use super::*;
 
-    fn asset(rel: &str) -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-assets")
-            .join(rel)
+    fn asset(rel: &str) -> Option<PathBuf> {
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), rel)
     }
 
     #[test]
     fn scans_a_ut2004_character_package() {
-        let r = scan_file(&asset("HumanFemaleA.ukx")).unwrap();
+        let Some(path) = asset("HumanFemaleA.ukx") else {
+            eprintln!("skipping: test-assets/HumanFemaleA.ukx not present");
+            return;
+        };
+        let r = scan_file(&path).unwrap();
         assert_eq!(r.games.first(), Some(&"Unreal Tournament 2004"));
         let chars = r.groups.iter().find(|g| g.kind == "Characters").unwrap();
         assert!(chars.names.iter().any(|n| n == "MercFemaleA"));
@@ -736,7 +738,11 @@ mod tests {
 
     #[test]
     fn scans_a_uc2_package_and_gives_the_command() {
-        let r = scan_file(&asset("T_CharacterSkins.utx")).unwrap();
+        let Some(path) = asset("T_CharacterSkins.utx") else {
+            eprintln!("skipping: test-assets/T_CharacterSkins.utx not present");
+            return;
+        };
+        let r = scan_file(&path).unwrap();
         assert_eq!(
             r.games.first().copied(),
             Some(catalog::info(Title::Uc2).name)
@@ -747,7 +753,11 @@ mod tests {
 
     #[test]
     fn explains_a_golem_file() {
-        let r = scan_file(&asset("Aida.gem")).unwrap();
+        let Some(path) = asset("Aida.gem") else {
+            eprintln!("skipping: test-assets/Aida.gem not present");
+            return;
+        };
+        let r = scan_file(&path).unwrap();
         assert_eq!(
             r.games.first().copied(),
             Some(catalog::info(Title::Unreal2).name)

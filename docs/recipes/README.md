@@ -51,7 +51,7 @@ finds it.
 
 ### Game paths
 
-A shared recipe cannot point at `C:\Games\UT2004\...` or `/home/you/...`
+A shared recipe cannot point at `C:\Games\UT2004\...` or `/opt/games/UT2004/...`
 because nobody else has that folder. Write package paths as
 `<game>:<path inside the game folder>` instead:
 

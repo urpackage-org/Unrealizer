@@ -23,5 +23,7 @@ pub mod mixer;
 pub mod package;
 pub mod recipe_file;
 pub mod script;
+#[doc(hidden)]
+pub mod test_support;
 
 pub use error::{ParseError, Result};

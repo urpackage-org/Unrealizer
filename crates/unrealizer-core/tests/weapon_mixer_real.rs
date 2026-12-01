@@ -9,10 +9,7 @@ use std::path::{Path, PathBuf};
 use unrealizer_core::mixer::weapon::*;
 
 fn asset(rel: &str) -> Option<PathBuf> {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-assets")
-        .join(rel);
-    p.exists().then_some(p)
+    unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), rel)
 }
 
 fn load_all(

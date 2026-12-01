@@ -150,13 +150,14 @@ fn skip_fixed_rejects_negative_counts_and_golem_handles_i32_min() {
     assert!(empty_pkg.is_err());
 
     // Valid UT2004 package to verify PkgReader::skip_fixed(-1) errors cleanly.
-    let bytes = std::fs::read(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/K_Female.ukx"),
-    )
-    .expect("read test-assets/K_Female.ukx");
-    let pkg = Package::parse(&bytes).expect("parse K_Female.ukx");
-    let mut r = PkgReader::new(&bytes, &pkg);
-    assert!(skip_fixed(&mut r, -1, 4).is_err());
+    if let Some(path) =
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "K_Female.ukx")
+    {
+        let bytes = std::fs::read(&path).expect("read test-assets/K_Female.ukx");
+        let pkg = Package::parse(&bytes).expect("parse K_Female.ukx");
+        let mut r = PkgReader::new(&bytes, &pkg);
+        assert!(skip_fixed(&mut r, -1, 4).is_err());
+    }
 
     // Minimal empty valid LGEM resolves i32::MIN safely as Null.
     let mut lgem = vec![0u8; 128];

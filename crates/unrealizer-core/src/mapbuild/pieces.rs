@@ -530,8 +530,12 @@ mod tests {
 
     #[test]
     fn static_mesh_piece_keeps_its_asset_path() {
-        let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue2/GeneralStatic.usx");
+        let Some(path) =
+            crate::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "ue2/GeneralStatic.usx")
+        else {
+            eprintln!("skipping: test-assets/ue2/GeneralStatic.usx not present");
+            return;
+        };
         let piece = load_piece(&path, Some("SkyBoxCylinder"), &None).unwrap();
         assert_eq!(
             piece.static_mesh_path.as_deref(),
@@ -543,8 +547,12 @@ mod tests {
 
     #[test]
     fn ue1_map_piece_crops_and_recentres() {
-        let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue1/UT-Logo-Map.unr");
+        let Some(path) =
+            crate::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "ue1/UT-Logo-Map.unr")
+        else {
+            eprintln!("skipping: test-assets/ue1/UT-Logo-Map.unr not present");
+            return;
+        };
         let whole = load_piece(&path, None, &None).unwrap();
         assert!(!whole.geometry.polys.is_empty());
         let (lo, hi) = bounds(

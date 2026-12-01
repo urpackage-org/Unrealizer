@@ -13,7 +13,7 @@ cleared, change the step to `cargo clippy --workspace --all-targets --locked -- 
 ## Cutting a release
 
 1. Bump `version` under `[workspace.package]` in `Cargo.toml` and commit to `main`.
-2. Tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
+2. Tag and push: `git tag v0.2.0 && git push urpackage v0.2.0`.
 3. `release.yml` builds and creates a **draft** release with:
    - `unrealizer-<ver>-windows-x86_64-setup.exe` (Inno Setup installer, `packaging/windows/unrealizer.iss`)
    - `unrealizer-<ver>-windows-x86_64.zip`
@@ -30,12 +30,4 @@ them from the run's summary page to test the installer.
 - Linux builds on `ubuntu-22.04` so the binaries run on distros with glibc 2.35 or newer.
 - The Windows installer installs per user by default (no admin prompt) and offers an
   all-users install. Uninstalling removes the PATH entry it added.
-- Every download carries `packaging/BRING-YOUR-OWN-GAME-FILES.txt`: no game assets ship with the tool.
-
-## If CI shows no checks
-
-On 2026-09-17 every job failed before starting with "recent account payments have failed or
-your spending limit needs to be increased", and the CI workflow was later disabled by hand.
-Private repositories spend GitHub Actions minutes (Windows minutes count double). Fix the
-payment method or spending limit under GitHub Settings, Billing and plans, then re-enable the
-workflow from the repository's Actions tab.
+- Every download carries `LICENSE`, `LEGAL.md`, and `packaging/BRING-YOUR-OWN-GAME-FILES.txt`: no game assets ship with the tool.

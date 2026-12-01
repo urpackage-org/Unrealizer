@@ -47,6 +47,52 @@ pub fn load_ue2_closure(
     Ok(closure)
 }
 
+/// Fill slots left unresolved by [`load_ue2_closure`] by following their
+/// materials (Shader, FinalBlend, ...) into packages found in `search_dirs`
+/// (e.g. UT2004 `Textures/WeaponSkins.utx` for `Animations/Weapons.ukx`).
+pub fn resolve_ue2_slots_from_search(
+    closure: &mut CharacterClosure,
+    pkg: &Package,
+    data: &[u8],
+    search_dirs: &[std::path::PathBuf],
+) {
+    let missing: Vec<usize> = (0..closure.textures.len())
+        .filter(|&i| closure.textures[i].is_none())
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    let refs: Vec<(i32, u32)> = missing
+        .iter()
+        .map(|&i| {
+            let m = &closure.character.mesh.materials[i];
+            (m.texture_ref, m.poly_flags)
+        })
+        .collect();
+    let mut search = crate::convert::map::PackageSearch::new(search_dirs.to_vec());
+    let found = crate::convert::map::resolve_material_refs(pkg, data, &refs, &mut search);
+    for (&i, texture) in missing.iter().zip(found) {
+        let Some(texture) = texture else { continue };
+        let slot = &closure.character.mesh.materials[i];
+        closure.materials[i] = Some(translate_legacy_to_pbr(
+            &format!("slot_{i}_{}", texture.name),
+            Some(texture.clone()),
+            None,
+            None,
+            slot.poly_flags,
+            false,
+        ));
+        closure.manifest.entries.push(ClosureManifestEntry {
+            source_name: object_name(pkg, ObjectRef::from_raw(slot.texture_ref)),
+            source_class: "Material".into(),
+            required: false,
+            target_name: Some(texture.name.clone()),
+            status: "resolved".into(),
+        });
+        closure.textures[i] = Some(texture);
+    }
+}
+
 /// Load a named UE3 skeletal mesh (first one when `mesh_name` is `None`),
 /// every `AnimSet` in the package whose tracks all name bones of the mesh's
 /// skeleton, and each slot's diffuse texture found through its material.
@@ -417,13 +463,35 @@ fn resolve_texture(
     if name.starts_with('<') {
         return None;
     }
-    if let Ok(t) = pkg.texture_by_name(name, data) {
-        return Some(t);
-    }
-    for (p, bytes) in extra {
+    let packages = std::iter::once((pkg, data)).chain(extra.iter().copied());
+    for (p, bytes) in packages {
         if let Ok(t) = p.texture_by_name(name, bytes) {
             return Some(t);
         }
+        // A ScriptedTexture (UT99 ammo counters) is drawn at run time over its
+        // SourceTexture; export that background.
+        if let Some(source) = scripted_source(p, bytes, name) {
+            if let Ok(t) = p.texture_by_name(&source, bytes) {
+                return Some(t);
+            }
+        }
     }
     None
+}
+
+/// The `SourceTexture` of the `ScriptedTexture` export `name`, if it is one.
+fn scripted_source(pkg: &Package, data: &[u8], name: &str) -> Option<String> {
+    use crate::assets::common::{export_reader, read_property_list_ue12, skip_state_frame};
+    let export = pkg.exports.iter().find(|e| {
+        e.object_name.eq_ignore_ascii_case(name) && export_class_name(pkg, e) == "ScriptedTexture"
+    })?;
+    let mut r = export_reader(pkg, export, data).ok()?;
+    skip_state_frame(&mut r, export).ok()?;
+    let props = read_property_list_ue12(&mut r, pkg).ok()?;
+    let source = props
+        .iter()
+        .find(|p| p.name == "SourceTexture")?
+        .as_object()
+        .filter(|o| !o.is_null())?;
+    Some(object_name(pkg, source))
 }

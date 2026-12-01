@@ -89,7 +89,10 @@ fn loads_named_merc_female_a_closure() {
 
 #[test]
 fn resolves_skin_textures_when_player_skins_is_present() {
-    let skins_path = std::path::Path::new(env!("HOME"))
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let skins_path = std::path::Path::new(&home)
         .join("Projects/Unreal/Unreal Tournament 2004/Textures/PlayerSkins.utx");
     if !skins_path.is_file() {
         return;

@@ -68,6 +68,15 @@ impl OrbitCamera {
         self.target += (-right * dx + up * dy) * scale;
     }
 
+    /// Fly the camera (UE "RMB + WASD"): `forward`, `right`, `up` in
+    /// -1..=1, `dt` seconds. Speed scales with the orbit distance.
+    pub fn fly(&mut self, forward: f32, right: f32, up: f32, dt: f32) {
+        let f = (self.target - self.eye()).normalize_or_zero();
+        let r = Vec3::Z.cross(f).normalize_or(Vec3::Y);
+        let speed = (self.distance * 1.5).max(100.0);
+        self.target += (f * forward + r * right + Vec3::Z * up) * speed * dt;
+    }
+
     pub fn zoom(&mut self, scroll: f32) {
         self.distance = (self.distance * (-scroll * 0.0015).exp()).clamp(1.0, 1_000_000.0);
     }
@@ -91,6 +100,24 @@ mod tests {
         assert_eq!(cam.target, Vec3::new(0.0, 0.0, 90.0));
         let clip = cam.view_proj(1.0).project_point3(cam.target);
         assert!(clip.x.abs() < 1e-4 && clip.y.abs() < 1e-4);
+    }
+
+    #[test]
+    fn flying_forward_moves_toward_the_view_direction() {
+        let mut cam = OrbitCamera {
+            target: Vec3::ZERO,
+            yaw: std::f32::consts::PI,
+            pitch: 0.0,
+            distance: 100.0,
+            ..OrbitCamera::default()
+        };
+        cam.fly(1.0, 0.0, 0.0, 0.1);
+        assert!(cam.target.x > 0.0 && cam.target.y.abs() < 1e-3);
+        cam.fly(0.0, 1.0, 0.0, 0.1);
+        assert!(
+            cam.target.y > 0.0,
+            "D strafes toward +Y when looking down +X"
+        );
     }
 
     #[test]

@@ -1,0 +1,744 @@
+//! Every Unreal series game in one table: how to recognise its files, what
+//! Unrealizer can do with each kind of asset today, and the conversion quirks
+//! that were learned the hard way in the character-port projects.
+//!
+//! This is the data behind `unrealizer scan` and `unrealizer support`, so a
+//! newcomer gets the same answer the canon would give without reading it.
+//! Quirks cite the project findings file they came from; treat a quirk as a
+//! checked fact for that game, not a rule for every game.
+
+use std::path::Path;
+
+use serde::Serialize;
+
+use crate::package::{EngineGeneration, PackageHeader};
+
+/// One Unreal series title (plus the generic UE4/UE5 targets).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Title {
+    Unreal,
+    Ut99,
+    Ut99Ps2,
+    Ut2003,
+    Unreal2,
+    Ut2004,
+    Uc1,
+    Uc2,
+    Ut3,
+    Udk,
+    Ut4,
+    Ue5,
+}
+
+/// What Unrealizer does with one kind of asset for one game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    /// Converts today and has been checked on real game files.
+    Works,
+    /// Opens and lists, or converts in part; the note says what is missing.
+    Partial,
+    /// Not supported yet; the note names the workaround.
+    No,
+}
+
+impl Level {
+    pub fn label(self) -> &'static str {
+        match self {
+            Level::Works => "yes",
+            Level::Partial => "partly",
+            Level::No => "not yet",
+        }
+    }
+}
+
+/// Asset kinds a user thinks in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetKind {
+    Characters,
+    Weapons,
+    Maps,
+    StaticMeshes,
+    Textures,
+    Sounds,
+}
+
+impl AssetKind {
+    pub const ALL: [AssetKind; 6] = [
+        AssetKind::Characters,
+        AssetKind::Weapons,
+        AssetKind::Maps,
+        AssetKind::StaticMeshes,
+        AssetKind::Textures,
+        AssetKind::Sounds,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AssetKind::Characters => "Characters",
+            AssetKind::Weapons => "Weapons",
+            AssetKind::Maps => "Maps",
+            AssetKind::StaticMeshes => "Static meshes",
+            AssetKind::Textures => "Textures",
+            AssetKind::Sounds => "Sounds",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Support {
+    pub kind: AssetKind,
+    pub level: Level,
+    pub note: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Quirk {
+    pub topic: &'static str,
+    pub text: &'static str,
+    /// Where the fact was found (a findings file in one of the port projects).
+    pub source: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct TitleInfo {
+    pub title: Title,
+    /// Short id for the command line (`ut2004`, `uc2`...).
+    pub id: &'static str,
+    pub name: &'static str,
+    pub year: u16,
+    pub platform: &'static str,
+    pub engine: &'static str,
+    /// Package version / licensee numbers, as text for people.
+    pub versions: &'static str,
+    /// File extensions this game ships content in.
+    pub extensions: &'static [&'static str],
+    /// Where the files are inside an install or disc.
+    pub layout: &'static str,
+    pub support: &'static [Support],
+    pub quirks: &'static [Quirk],
+}
+
+use AssetKind::*;
+use Level::*;
+
+const fn s(kind: AssetKind, level: Level, note: &'static str) -> Support {
+    Support { kind, level, note }
+}
+
+const fn q(topic: &'static str, text: &'static str, source: &'static str) -> Quirk {
+    Quirk {
+        topic,
+        text,
+        source,
+    }
+}
+
+const UT99_FINDINGS: &str = "UT99 Characters for UT2004/docs/findings.md";
+const UT3_FINDINGS: &str = "UT3 Characters for UT2004/docs/findings.md";
+const UC1_FINDINGS: &str = "UC1 Characters for UT2004/docs/findings.md";
+const U2_FINDINGS: &str = "U2 Characters for UT2004/docs/findings.md";
+const PACK_FINDINGS: &str = "urPackage-UT2004-Pack/docs/findings.md";
+const ROBOTS_FINDINGS: &str = "UT99 Robots for UT3/docs/findings.md";
+const UNREALIZER_FINDINGS: &str = "Unrealizer/docs/findings.md";
+const UEVIEWER: &str = "UE Viewer GameDatabase.cpp / UnPackage2.cpp";
+
+const UE1_SHARED: &[Support] = &[
+    s(
+        Characters,
+        Works,
+        "LodMesh/Mesh to glTF with vertex animation as morph targets; UT99 Bonus Pack 4 skeletal meshes (SkeletalChars.u) not yet",
+    ),
+    s(
+        Weapons,
+        Works,
+        "same path as characters (first- and third-person meshes)",
+    ),
+    s(
+        Maps,
+        Works,
+        "BSP, actors, textures and placed meshes to a glTF scene",
+    ),
+    s(
+        StaticMeshes,
+        No,
+        "UE1 has no static meshes; decorations are vertex meshes",
+    ),
+    s(Textures, Works, "PNG/TGA/EXR, palettes and masked index 0"),
+    s(Sounds, Works, "first WAV in a .uax"),
+];
+
+const UE1_QUIRKS: &[Quirk] = &[
+    q("mesh", "Packed vertices are X 11, Y 11, Z 10 bits (signed); apply the LodMesh MeshScale from the package (Soldier 0.0625, 0.0625, 0.125).", UT99_FINDINGS),
+    q("axes", "RotOrigin (0,16384,-16384) means pawn space = (Zm, Xm, Ym): up is +Y and forward is +Z in mesh space. RotOrigin (0,0,0) is already pawn space.", UT99_FINDINGS),
+    q("mesh", "umodel drops the 3 weapon-triangle verts and splits one vertex per wedge; weld wedges by identical packed values across all frames.", UT99_FINDINGS),
+    q("weapon", "The weapon triangle (first SpecialVerts of every frame): v0->v1 points along the barrel, v2->v0 points up.", UT99_FINDINGS),
+    q("skins", "Skin slots: 0 = <set>1, 1 = <set>2, 2 = <set>3, 3 = face <set>4<Name>. Team skins are <slot>T_<n> or <slot>_<n> depending on the set.", UT99_FINDINGS),
+    q("textures", "Masked texels are palette index 0; the alpha umodel writes for Unreal 1 skins is junk. Two-sided polygons need two faces in a skeletal export.", UT99_FINDINGS),
+    q("animation", "Vertex animation does convert to bones: per-bone rigid clustering reproduced Soldier's 700 frames at 0.5 UU mean error.", UT99_FINDINGS),
+    q("containers", "UMOD containers mix folder case (System\\ and system\\ in Bonus Pack 4); `unrealizer unpack` keeps the first spelling so Linux gets one folder.", "Unrealizer unpack of UTBonusPack4.umod, 2026-12-01"),
+    q("winding", "An axis mapping with determinant -1 mirrors the mesh; check triangle winding against an Epic PSK in a real client, front and back. Blender draws both sides and hides it.", UT99_FINDINGS),
+];
+
+const UT2_SUPPORT: &[Support] = &[
+    s(Characters, Works, "skeletal mesh, skeleton, animations and slot skins to one glTF folder"),
+    s(Weapons, Works, "Weapons.ukx with WeaponSkins.utx, same path as characters"),
+    s(Maps, Works, "BSP, static meshes, terrain (dominant layer) and actors; no emitters or layer blending yet"),
+    s(StaticMeshes, Works, ".usx to glTF or FBX"),
+    s(Textures, Works, "DXT1/3/5, P8, RGBA8; shaders resolve to their diffuse"),
+    s(Sounds, Works, "first WAV in a .uax"),
+];
+
+const UT2_QUIRKS: &[Quirk] = &[
+    q("skeleton", "Stock Bip01 sits at pelvis height (about 50-56 UU); all body motion is on the root Bip01 and Bip01 Pelvis is constant.", PACK_FINDINGS),
+    q("actorx", "ActorX .psk triangles are clockwise. Child bone local orientation uses the transposed matrix of the quaternion; .psa bone 0 must have ParentIndex 0.", UT3_FINDINGS),
+    q("actorx", "umodel-exported .psa files carry parent_index 0, zero bind translations and identity rotations on every bone; take the hierarchy and bind pose from the matching .psk.", UT3_FINDINGS),
+    q("import", "ucc make zeroes FMeshMaterial.TextureIndex on multi-material SkeletalMesh imports (Body maps onto Head); patch the indices back to 0..N-1 after import.", UT3_FINDINGS),
+    q("ragdoll", "Karma (.ka) bone ids must be lower case: the engine lowercases RefSkeleton names before a case-sensitive lookup. LevelInfo.MaxRagdolls defaults to 4.", UT3_FINDINGS),
+    q("packages", "Never give a .u and a .uax/.ukx the same package name: packages resolve by name across extensions and shadow each other.", UT3_FINDINGS),
+    q("menu", "A UPL record with any Menu= value other than \"\" or \"SP\" is a lock key on retail 3369: the character shows a question mark and cannot be picked.", UT99_FINDINGS),
+    q("menu", "Characters are found by DefaultName; a name already used by stock or another pack shadows it. Suffix clashes (for example Name_UT3).", UT99_FINDINGS),
+    q("team", "SpeciesType.SetTeamSkin only renames Skins[0] to BodySkinName_<team>; the face is tinted only with TeamFace=1. The player-select preview sets only Skins[0] and Skins[1].", U2_FINDINGS),
+    q("imports", "Retail 3369 and OldUnreal 3374 ship different XGame defaults (PlayerSounds2.uax exists only in 3374). Check every shipped import against both installs.", UT3_FINDINGS),
+    q("scale", "Match stock on-screen height: males about 92.4 UU, females 92.0, Skaarj 93.8 in Idle_Rifle.", UT99_FINDINGS),
+    q("packages", "Not every UT2004 package is version 118-128: 30 textures packages are version 99 and Sounds/Announcer.uax is 68. Tell the game from the install, not the version alone.", "Unrealizer scan of the Steam UT2004 install, 2026-12-01"),
+];
+
+pub static CATALOG: &[TitleInfo] = &[
+    TitleInfo {
+        title: Title::Unreal,
+        id: "unreal",
+        name: "Unreal (1998) / Unreal Gold",
+        year: 1998,
+        platform: "PC",
+        engine: "UE1",
+        versions: "61-69",
+        extensions: &["u", "unr", "utx", "uax", "umx", "3d"],
+        layout: "System/*.u (meshes, classes), Maps/*.unr, Textures/*.utx, Sounds/*.uax, Music/*.umx",
+        support: UE1_SHARED,
+        quirks: UE1_QUIRKS,
+    },
+    TitleInfo {
+        title: Title::Ut99,
+        id: "ut99",
+        name: "Unreal Tournament (UT99 / GOTY)",
+        year: 1999,
+        platform: "PC",
+        engine: "UE1",
+        versions: "68-69",
+        extensions: &["u", "unr", "utx", "uax", "umx", "umod"],
+        layout: "System/BotPack.u and UnrealShare.u/UnrealI.u (meshes), Maps/*.unr, Textures/*.utx (skins), Sounds/*.uax; bonus packs ship as .umod",
+        support: UE1_SHARED,
+        quirks: UE1_QUIRKS,
+    },
+    TitleInfo {
+        title: Title::Ut99Ps2,
+        id: "ut99ps2",
+        name: "Unreal Tournament (PlayStation 2)",
+        year: 2000,
+        platform: "PS2",
+        engine: "UE1",
+        versions: "69 (inside .UMD and .lin)",
+        extensions: &["umd", "lin"],
+        layout: "Packages in .UMD containers (same format as .umod); levels as .lin linear-load recordings",
+        support: &[
+            s(Characters, Partial, "unpack the .UMD, then convert as UT99; Epic's PS2 ActorX drop is the better source for skeletal bodies"),
+            s(Weapons, Partial, "unpack the .UMD, then convert as UT99"),
+            s(Maps, No, ".lin streams are not read yet"),
+            s(StaticMeshes, No, "UE1 has no static meshes"),
+            s(Textures, Partial, "standalone packages work after unpack; textures inside .lin need the UT99 project's ps2_textures.py"),
+            s(Sounds, Partial, "unpack the .UMD first"),
+        ],
+        quirks: &[
+            q("textures", "PS2 textures are plain UE1 UTexture: 8-bit indices in row-major order, no GS swizzle; the Palette is a separate object with no CSM1 swap.", UT99_FINDINGS),
+            q("lin", "A .lin is the bytes the game read while loading a level; export offsets point into the virtual package, not the .lin. common.lin holds Botpack's tables.", UT99_FINDINGS),
+            q("actorx", "Epic's raw PS2 ActorX files import with no Y mirror; every face uses material 0 and the skin slot is on the wedge; bone names are space-padded to 31 chars.", UT99_FINDINGS),
+            q("scale", "PS2 bodies stand about 265 units; MESHMAP SCALE 0.3443 gives 91.5 UU.", UT99_FINDINGS),
+        ],
+    },
+    TitleInfo {
+        title: Title::Ut2003,
+        id: "ut2003",
+        name: "Unreal Tournament 2003",
+        year: 2002,
+        platform: "PC",
+        engine: "UE2",
+        versions: "117-120, licensee 25-28",
+        extensions: &["u", "ut2", "ukx", "usx", "utx", "uax"],
+        layout: "Same folders as UT2004",
+        support: UT2_SUPPORT,
+        quirks: UT2_QUIRKS,
+    },
+    TitleInfo {
+        title: Title::Unreal2,
+        id: "unreal2",
+        name: "Unreal II: The Awakening",
+        year: 2003,
+        platform: "PC",
+        engine: "UE2",
+        versions: "110, licensee 2481",
+        extensions: &["u", "un2", "utx", "usx", "uax", "gem"],
+        layout: "Maps/*.un2, Textures/*.utx, characters in Golem .gem files",
+        support: &[
+            s(Characters, No, "Golem .gem files: export with U2GemExport.exe under Wine, then use the .psk/.psa"),
+            s(Weapons, No, "Golem .gem files (as characters)"),
+            s(Maps, No, "packages open and list, but U2 object data has its own layout"),
+            s(StaticMeshes, No, "packages open and list only"),
+            s(Textures, No, "packages open and list only"),
+            s(Sounds, No, "packages open and list only"),
+        ],
+        quirks: &[
+            q("golem", "Pass a real blueprint id to U2GemExport (-id SkaarjLight_Default); id 0 is the shared _Common part and crashes. The mesh-to-animation link is the GemScripts list the body imports.", U2_FINDINGS),
+            q("axes", "Golem space is Y-up facing +Z, and Golem bones point down local +Z. One constant re-base C = [[0,1,0],[0,0,1],[1,0,0]] plus renaming Merc * to Bip01 * makes stock UT2004 aim and ragdolls work.", U2_FINDINGS),
+            q("weapon", "Use the LG (Large) stance for rifle and locomotion slots; SM makes stock rifles point straight up.", U2_FINDINGS),
+            q("materials", "Golem material slot names are unreliable; check slot geometry and the MattT.utx shader order. Shaders use the diffuse alpha as SpecularityMask.", U2_FINDINGS),
+        ],
+    },
+    TitleInfo {
+        title: Title::Ut2004,
+        id: "ut2004",
+        name: "Unreal Tournament 2004",
+        year: 2004,
+        platform: "PC",
+        engine: "UE2",
+        versions: "118-128, licensee 25-29 (ships some UT2003-era packages)",
+        extensions: &["u", "ut2", "ukx", "usx", "utx", "uax", "ka", "ut4mod"],
+        layout: "Animations/*.ukx (characters, weapons), Textures/PlayerSkins.utx and WeaponSkins.utx, StaticMeshes/*.usx, Maps/*.ut2, Sounds/*.uax, KarmaData/*.ka",
+        support: UT2_SUPPORT,
+        quirks: UT2_QUIRKS,
+    },
+    TitleInfo {
+        title: Title::Uc1,
+        id: "uc1",
+        name: "Unreal Championship (Xbox)",
+        year: 2002,
+        platform: "Xbox",
+        engine: "UE2",
+        versions: "119, licensee 28/30",
+        extensions: &["umd", "lin", "ukx", "utx"],
+        layout: "System/XBoxGame.umd holds 139 whole packages (all characters); System/*.lin are only the load cache",
+        support: &[
+            s(Characters, No, "unpack XBoxGame.umd; the packages open and list, but UC1 animation data does not read yet (UE Viewer exports these .ukx as-is)"),
+            s(Weapons, No, "unpack XBoxGame.umd; open and list (as characters)"),
+            s(Maps, No, "maps live in .lin load streams"),
+            s(StaticMeshes, Partial, "open and list"),
+            s(Textures, No, "packages list, but UC1 texture mips do not decode yet"),
+            s(Sounds, No, "audio is in XACT .xwb/.xsb banks"),
+        ],
+        quirks: &[
+            q("container", "Ignore the .lin streams for characters: System/XBoxGame.umd is a plain UMOD with whole, uncompressed v119 packages.", UC1_FINDINGS),
+            q("names", "Name entries are u16 length + chars + NUL + u32 flags, not an FString.", UEVIEWER),
+            q("content", "All 24 UC1 meshes are lower-poly Xbox cuts of the UT2004 meshes; skins are the same art at Xbox resolution, except JuggFemaleBBodyA (yellow) and EgyptFemaleAHeadB.", UC1_FINDINGS),
+            q("animation", "Each UC1 animation set has 11-15 sequences UT2004 lacks (Death_Impact*, Death_Fly, Slide*, Gesture_Cheer).", UC1_FINDINGS),
+        ],
+    },
+    TitleInfo {
+        title: Title::Uc2,
+        id: "uc2",
+        name: "Unreal Championship 2: The Liandri Conflict (Xbox)",
+        year: 2005,
+        platform: "Xbox",
+        engine: "UE2 (2X branch)",
+        versions: "140-151, licensee 0/1",
+        extensions: &["ukx", "utx", "usx", "unr", "uax", "u"],
+        layout: "Extracted disc: Animations/*.ukx, Textures/*.utx, Maps/*.unr",
+        support: &[
+            s(Characters, No, "packages open and list; object data needs the UC2 readers (use umodel -game=uc2 for now)"),
+            s(Weapons, No, "as characters"),
+            s(Maps, No, "packages open and list only"),
+            s(StaticMeshes, No, "packages open and list only"),
+            s(Textures, No, "packages open and list only"),
+            s(Sounds, No, "packages open and list only"),
+        ],
+        quirks: &[
+            q("packages", "From version 145 there is no compact index: FName indices, FString lengths and array counts are int32. From 150 the import/export PackageIndex is int16.", UEVIEWER),
+            q("objects", "From version 148 every object starts with a UseObject byte before its properties.", UEVIEWER),
+            q("tools", "umodel needs -game=uc2 for UC2 packages; -game=ut2 for UT2004, -game=ue1 for UT99, and no -game for UT3.", PACK_FINDINGS),
+        ],
+    },
+    TitleInfo {
+        title: Title::Ut3,
+        id: "ut3",
+        name: "Unreal Tournament 3",
+        year: 2007,
+        platform: "PC",
+        engine: "UE3",
+        versions: "512",
+        extensions: &["upk", "ut3", "u"],
+        layout: "UTGame/CookedPC/Characters/*.upk, CookedPC/Weapons/WP_*.upk, CookedPC/Maps/*.ut3",
+        support: &[
+            s(Characters, Works, "skeletal mesh, animations and diffuse texture to glTF (single packages; modular parts are not assembled)"),
+            s(Weapons, Works, "all 32 stock WP_*.upk skeletal weapons with animations and sockets"),
+            s(Maps, No, "UE3 level reader not started"),
+            s(StaticMeshes, No, "UE3 static mesh reader not started"),
+            s(Textures, Partial, "inline mips decode; textures streamed from .tfc files do not"),
+            s(Sounds, No, "SoundNodeWave not read yet"),
+        ],
+        quirks: &[
+            q("assembly", "UT3 characters are modular: DefaultCustomChar.ini lists the parts; XShoPad expands to both LShoPad and RShoPad. Parts composite into 2048x2048 body and head atlases.", UT3_FINDINGS),
+            q("materials", "Normal maps are DirectX (-Y): invert green before a tangent-space normal node. Necris and Corrupt _E01 emissives keep the glow in R only; G and B are masks.", UT3_FINDINGS),
+            q("uv", "Some meshes wrap mirrored UV islands outside [0,1] (Reaper U up to 2.0); sample modulo 1.", UT3_FINDINGS),
+            q("skeleton", "UT3 cloth and hair bones are unkeyed PhysX bones: give every frame their bind translation, not (0,0,0).", UT3_FINDINGS),
+            q("import", "UT3 has no import commandlet and exec scripts are fatal; type NEW TextureFactory / SkeletalMeshFactory commands into the editor command bar, creating material instances before meshes so PSK import auto-assigns them.", ROBOTS_FINDINGS),
+            q("import", "After every PSK import check Launch.log for \"N active bones\": a skinned mesh with 1 active bone has a broken weight table.", ROBOTS_FINDINGS),
+            q("tools", "umodel has no -game=ut3; leave -game out and it detects UT3 (version 512).", ROBOTS_FINDINGS),
+            q("text", "Four DefaultCustomChar.ini entries misspell their description keys (Archane, Blaine, Nocture, Rock); fall back to <name>_description.", UT3_FINDINGS),
+        ],
+    },
+    TitleInfo {
+        title: Title::Udk,
+        id: "udk",
+        name: "UDK (Unreal Development Kit)",
+        year: 2009,
+        platform: "PC",
+        engine: "UE3",
+        versions: "664-868",
+        extensions: &["upk", "udk", "u"],
+        layout: "UDKGame/Content and CookedPC",
+        support: &[
+            s(Characters, Partial, "same reader as UT3; index buffers from version 806 are not handled"),
+            s(Weapons, Partial, "as characters"),
+            s(Maps, No, "UE3 level reader not started"),
+            s(StaticMeshes, No, "not started"),
+            s(Textures, Partial, "inline mips only"),
+            s(Sounds, No, "not started"),
+        ],
+        quirks: &[q("packages", "UE3 names and FNames are int32 index + number; object flags are 64-bit from version 195.", UNREALIZER_FINDINGS)],
+    },
+    TitleInfo {
+        title: Title::Ut4,
+        id: "ut4",
+        name: "Unreal Tournament (2014-2017 pre-alpha, UE4)",
+        year: 2014,
+        platform: "PC",
+        engine: "UE4",
+        versions: "UE4 file version 4xx-5xx",
+        extensions: &["uasset", "uexp", "umap", "pak"],
+        layout: "UnrealTournament/Content/Paks/*.pak",
+        support: &[
+            s(Characters, No, "UE4 skeletal mesh reader not started"),
+            s(Weapons, No, "as characters"),
+            s(Maps, No, "not started"),
+            s(StaticMeshes, No, "not started"),
+            s(Textures, Partial, "loose cooked .uasset textures with inline mips; real .pak files are not read yet"),
+            s(Sounds, No, "not started"),
+        ],
+        quirks: &[q("packages", "Pair each .uasset with its .uexp; cooked packages are not editor source, so import the companion PNG/glTF in the editor.", UNREALIZER_FINDINGS)],
+    },
+    TitleInfo {
+        title: Title::Ue5,
+        id: "ue5",
+        name: "Unreal Engine 5 project",
+        year: 2022,
+        platform: "PC",
+        engine: "UE5",
+        versions: "UE5 file version 1000+",
+        extensions: &["uasset", "uexp", "umap", "uproject"],
+        layout: "<Project>/Content",
+        support: &[
+            s(Characters, Partial, "glTF from older games imports into UE5; the Skeleton payload is read and written, full .uasset writing is next"),
+            s(Weapons, Partial, "as characters"),
+            s(Maps, No, "not started"),
+            s(StaticMeshes, No, "not started"),
+            s(Textures, Works, "read cooked textures; write cooked Texture2D .uasset (convert --to ue45)"),
+            s(Sounds, No, "not started"),
+        ],
+        quirks: &[q("import", "The reliable route into UE5 today is glTF: convert the old asset with --to gltf and import the folder with Interchange.", UNREALIZER_FINDINGS)],
+    },
+];
+
+pub fn info(title: Title) -> &'static TitleInfo {
+    CATALOG
+        .iter()
+        .find(|t| t.title == title)
+        .expect("every Title has a catalog entry")
+}
+
+/// Look up a game by its command-line id or a loose name (`ut2k4`, `UC2`).
+pub fn find(id: &str) -> Option<&'static TitleInfo> {
+    let id = id.trim().to_ascii_lowercase();
+    let alias = match id.as_str() {
+        "ut" | "ut1" | "utgoty" => "ut99",
+        "ut2k4" | "2004" => "ut2004",
+        "ut2k3" | "2003" => "ut2003",
+        "u1" | "unrealgold" | "unreal1" => "unreal",
+        "u2" => "unreal2",
+        "ue4" => "ut4",
+        "ue5project" => "ue5",
+        other => other,
+    };
+    CATALOG.iter().find(|t| t.id == alias)
+}
+
+/// Which games a package header can belong to, most likely first. Version
+/// and licensee ranges follow UE Viewer's `FArchive::DetectGame` and the
+/// samples in `test-assets/`.
+pub fn identify_package(h: &PackageHeader, path: &Path) -> Vec<Title> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let (v, lic) = (h.version, h.licensee_version);
+    match h.generation {
+        // UT2004 ships packages saved during UT2003 development at version 99
+        // (30 .utx in Textures/); no UE1 game wrote 70-99.
+        EngineGeneration::Ue1 if v >= 70 => vec![Title::Ut2004, Title::Ut2003],
+        EngineGeneration::Ue1 => {
+            if v >= 68 {
+                vec![Title::Ut99, Title::Unreal]
+            } else {
+                vec![Title::Unreal, Title::Ut99]
+            }
+        }
+        EngineGeneration::Ue2 => {
+            if v == 110 && lic == 2481 {
+                vec![Title::Unreal2]
+            } else if v == 119 && matches!(lic, 28 | 30) {
+                vec![Title::Uc1]
+            } else if (140..=151).contains(&v) && lic <= 1 {
+                vec![Title::Uc2]
+            } else if (117..=120).contains(&v) && (25..=28).contains(&lic) {
+                vec![Title::Ut2004, Title::Ut2003]
+            } else if (121..=128).contains(&v) && lic == 29 {
+                vec![Title::Ut2004]
+            } else if ext == "un2" {
+                vec![Title::Unreal2]
+            } else {
+                Vec::new()
+            }
+        }
+        EngineGeneration::Ue3 => {
+            if v == 512 {
+                vec![Title::Ut3]
+            } else if (664..=868).contains(&v) {
+                vec![Title::Udk]
+            } else {
+                Vec::new()
+            }
+        }
+        EngineGeneration::Ue4 => vec![Title::Ut4],
+        EngineGeneration::Ue5 => vec![Title::Ue5],
+    }
+}
+
+/// Files whose presence under a folder identifies an install (or extracted
+/// disc) of a game. Checked in this order, so UT99 wins over Unreal.
+const INSTALL_MARKERS: &[(Title, &[&str])] = &[
+    (
+        Title::Ut99,
+        &[
+            "System/UnrealTournament.exe",
+            "System/UnrealTournament.ini",
+            "System64/UnrealTournament.ini",
+            "System/ut-bin",
+        ],
+    ),
+    (
+        Title::Ut2004,
+        &[
+            "System/UT2004.exe",
+            "System/UT2004.ini",
+            "System/ut2004-bin",
+        ],
+    ),
+    (Title::Ut2003, &["System/UT2003.exe", "System/UT2003.ini"]),
+    (Title::Unreal2, &["System/Unreal2.exe"]),
+    (Title::Unreal, &["System/Unreal.exe", "System/Unreal.ini"]),
+    (Title::Uc1, &["System/XBoxGame.umd"]),
+    (
+        Title::Ut3,
+        &["Binaries/UT3.exe", "UTGame/Config/DefaultEngine.ini"],
+    ),
+    (
+        Title::Ut4,
+        &[
+            "UnrealTournament/UnrealTournament.uproject",
+            "UnrealTournament/Content/Paks",
+        ],
+    ),
+];
+
+/// Which game `root` is an install (or extracted disc) of, if any.
+pub fn identify_install(root: &Path) -> Option<Title> {
+    for (title, markers) in INSTALL_MARKERS {
+        if markers.iter().any(|m| root.join(m).exists()) {
+            return Some(*title);
+        }
+    }
+    let uproject = std::fs::read_dir(root).ok()?.flatten().any(|e| {
+        e.path()
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("uproject"))
+    });
+    uproject.then_some(Title::Ue5)
+}
+
+/// What kind of file this is, from its first and last bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FileKind {
+    /// An Unreal package (`.u`, `.utx`, `.ukx`, `.upk`, `.uasset`...).
+    Package,
+    /// A UMOD container (`.umod`, `.ut4mod`, UC1/PS2 `.umd`).
+    Umod,
+    /// Unreal II Golem model (`.gem`).
+    Golem,
+    /// UE4/UE5 `.pak` archive.
+    Pak,
+    /// UE4/UE5 IoStore container (`.utoc`/`.ucas`).
+    IoStore,
+    /// Console linear-load stream (`.lin`).
+    LinearLoad,
+    /// Karma ragdoll XML (`.ka`).
+    Karma,
+    /// UE1 vertex mesh pair (`_d.3d` / `_a.3d`).
+    Vertex3d,
+    Unknown,
+}
+
+const UMOD_MAGIC: u32 = 0x9FE3_C5A3;
+
+pub fn sniff_bytes(head: &[u8], tail: &[u8], path: &Path) -> FileKind {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let le32 = |b: &[u8]| -> Option<u32> { Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?)) };
+    if head.starts_with(b"LGEM") {
+        return FileKind::Golem;
+    }
+    // Before the package tag: a UMOD's first file is often a package.
+    if tail.len() >= 20 && le32(&tail[tail.len() - 20..]) == Some(UMOD_MAGIC) {
+        return FileKind::Umod;
+    }
+    if let Some(tag) = le32(head) {
+        if tag == crate::package::PACKAGE_FILE_TAG
+            || tag.swap_bytes() == crate::package::PACKAGE_FILE_TAG
+        {
+            return FileKind::Package;
+        }
+    }
+    if tail.len() >= 44 {
+        let pak = 0x5A6F_12E1u32;
+        if (tail.len() - 44..tail.len() - 3).any(|i| le32(&tail[i..]) == Some(pak)) || ext == "pak"
+        {
+            return FileKind::Pak;
+        }
+    }
+    match ext.as_str() {
+        "utoc" | "ucas" => FileKind::IoStore,
+        "lin" => FileKind::LinearLoad,
+        "ka" if head.starts_with(b"<?xml") => FileKind::Karma,
+        "3d" => FileKind::Vertex3d,
+        "pak" => FileKind::Pak,
+        _ => FileKind::Unknown,
+    }
+}
+
+/// Read just enough of `path` to tell what it is.
+pub fn sniff_file(path: &Path) -> std::io::Result<FileKind> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    let mut head = vec![0u8; 16.min(len as usize)];
+    f.read_exact(&mut head)?;
+    let tail_len = 4096.min(len);
+    f.seek(SeekFrom::Start(len - tail_len))?;
+    let mut tail = vec![0u8; tail_len as usize];
+    f.read_exact(&mut tail)?;
+    Ok(sniff_bytes(&head, &tail, path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::package::Package;
+
+    #[test]
+    fn every_title_has_one_entry_and_all_asset_kinds() {
+        for t in CATALOG {
+            assert_eq!(CATALOG.iter().filter(|o| o.title == t.title).count(), 1);
+            for kind in AssetKind::ALL {
+                assert!(
+                    t.support.iter().any(|s| s.kind == kind),
+                    "{} lacks {:?}",
+                    t.id,
+                    kind
+                );
+            }
+            assert_eq!(find(t.id).unwrap().title, t.title);
+        }
+    }
+
+    #[test]
+    fn find_accepts_aliases() {
+        assert_eq!(find("UT2K4").unwrap().title, Title::Ut2004);
+        assert_eq!(find("u2").unwrap().title, Title::Unreal2);
+        assert!(find("quake").is_none());
+    }
+
+    fn header_of(rel: &str) -> PackageHeader {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-assets")
+            .join(rel);
+        let data = std::fs::read(&path).unwrap();
+        Package::parse(&data).unwrap().header
+    }
+
+    #[test]
+    fn identifies_real_samples() {
+        let cases = [
+            ("HumanFemaleA.ukx", Title::Ut2004),
+            ("ue2/PlayerFootSteps.uax", Title::Ut2004),
+            ("ue1/UPak.u", Title::Ut99),
+            ("ue1/Male1Skins.utx", Title::Unreal),
+            ("PD_Hell.un2", Title::Unreal2),
+            ("K_Female.ukx", Title::Uc2),
+            ("uc1/AdriftML.utx", Title::Uc1),
+            ("CH_Krall_Cine.upk", Title::Ut3),
+            ("ue5/female_common.uasset", Title::Ue5),
+        ];
+        for (rel, want) in cases {
+            let got = identify_package(&header_of(rel), Path::new(rel));
+            assert_eq!(got.first(), Some(&want), "{rel}");
+        }
+    }
+
+    #[test]
+    fn identifies_install_folders() {
+        let dir = std::env::temp_dir().join(format!("catalog-install-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("System")).unwrap();
+        std::fs::write(dir.join("System/Unreal2.exe"), b"").unwrap();
+        assert_eq!(identify_install(&dir), Some(Title::Unreal2));
+        std::fs::write(dir.join("System/UnrealTournament.ini"), b"").unwrap();
+        assert_eq!(identify_install(&dir), Some(Title::Ut99));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sniffs_containers() {
+        let mut umod = vec![0u8; 8];
+        umod.extend_from_slice(&UMOD_MAGIC.to_le_bytes());
+        umod.extend_from_slice(&[0u8; 16]);
+        assert_eq!(
+            sniff_bytes(&umod[..4], &umod, Path::new("x.umod")),
+            FileKind::Umod
+        );
+        assert_eq!(
+            sniff_bytes(b"LGEM\x01\0\0\0", b"", Path::new("a.gem")),
+            FileKind::Golem
+        );
+        assert_eq!(
+            sniff_bytes(b"\xC1\x83\x2A\x9E", b"", Path::new("a.utx")),
+            FileKind::Package
+        );
+        assert_eq!(
+            sniff_bytes(b"\x78\x9c", b"", Path::new("common.lin")),
+            FileKind::LinearLoad
+        );
+    }
+}

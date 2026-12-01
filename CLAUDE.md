@@ -33,7 +33,7 @@ cargo run -p unrealizer-cli -- convert <Map.unr> --to gltf [--search <dir>] -o <
 cargo run -p unrealizer-cli -- export-sound <pkg> -o out.wav
 cargo run -p unrealizer-cli -- mix <recipe.json> -o <out-dir> [--install <dir>]  # Character part mixer (docs/character-mixer.md)
 cargo run -p unrealizer-cli -- games [<dir>...]                  # Detected game installs + install support
-cargo run -p unrealizer-cli -- batch <dir> -o <out-dir>          # .utx → PNG
+cargo run -p unrealizer-cli -- batch <dir> -o <out-dir> [--check] [--search <dir>]  # Whole install/mod folder -> glTF/PNG/WAV + batch-report.json (docs/batch.md)
 cargo run --release -p unrealizer-viewer -- [folder|package|.gltf]  # 3D viewer GUI (docs/viewer)
 python3 scripts/probe-package.py <package>     # Raw header/tables (does not use our parser)
 scripts/ask_canon.sh "layout question"         # Nexus unreal_canon; verify hits

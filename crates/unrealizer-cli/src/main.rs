@@ -105,11 +105,34 @@ enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
-    /// Batch-export every .utx in a directory to PNG
+    /// Convert every package under a game install or mod folder, with a report
     Batch {
+        /// Game install, mod folder, or a single package
         dir: PathBuf,
+        /// Output folder (mirrors the source layout; batch-report.json goes here)
         #[arg(short, long)]
         output: PathBuf,
+        /// Only check which files can be read and what they hold; convert nothing
+        #[arg(long)]
+        check: bool,
+        /// Extra folders holding packages the converted ones depend on; repeatable
+        #[arg(long)]
+        search: Vec<PathBuf>,
+        /// Packages to convert at once (default: one per CPU core)
+        #[arg(short, long)]
+        jobs: Option<usize>,
+        /// Seconds before giving up on one package
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
+    },
+    /// Internal: convert one package for `batch` (runs as a child process)
+    #[command(hide = true)]
+    BatchPackage {
+        package: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long)]
+        search: Vec<PathBuf>,
     },
     /// Export a texture from a package to PNG, TGA, or EXR
     ExportTexture {
@@ -209,7 +232,29 @@ fn main() -> anyhow::Result<()> {
         Command::ExportMesh { package, output } => commands::export_mesh::run(&package, &output),
         Command::ExportMesh3d { data, output } => commands::export_mesh3d::run(&data, &output),
         Command::ExportSound { package, output } => commands::export_sound::run(&package, &output),
-        Command::Batch { dir, output } => commands::batch::run(&dir, &output),
+        Command::Batch {
+            dir,
+            output,
+            check,
+            search,
+            jobs,
+            timeout,
+        } => commands::batch::run(
+            &dir,
+            &output,
+            &commands::batch::BatchOptions {
+                check_only: check,
+                search,
+                jobs,
+                timeout: std::time::Duration::from_secs(timeout),
+                json: cli.json,
+            },
+        ),
+        Command::BatchPackage {
+            package,
+            output,
+            search,
+        } => commands::batch::run_package(&package, &output, &search),
         Command::Mix {
             recipe,
             output,

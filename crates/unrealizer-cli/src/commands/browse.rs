@@ -6,7 +6,6 @@
 use std::io::Write;
 use std::path::Path;
 
-use anyhow::Context;
 use unrealizer_core::package::Package;
 
 #[derive(serde::Serialize)]
@@ -126,8 +125,7 @@ fn class_name_for(package: &Package, class: unrealizer_core::package::ObjectRef)
 }
 
 pub fn run(package_path: &Path, object: Option<&str>, json: bool) -> anyhow::Result<()> {
-    let (package, _raw) = Package::open(package_path)
-        .with_context(|| format!("failed to open {}", package_path.display()))?;
+    let (package, _raw) = super::open_package(package_path)?;
 
     let header = header_info(&package);
     let exports: Vec<_> = package

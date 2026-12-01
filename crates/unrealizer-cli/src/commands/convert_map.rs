@@ -8,7 +8,8 @@ use anyhow::Context;
 use unrealizer_core::assets::common::export_class_name;
 use unrealizer_core::convert::map::{default_search_dirs, load_map, PackageSearch};
 use unrealizer_core::export::encode_texture_png;
-use unrealizer_core::export::gltf::export_level;
+use unrealizer_core::export::gltf::export_level_with_lights;
+use unrealizer_core::ir::IrLightKind;
 use unrealizer_core::package::Package;
 
 /// Whether `source` is a map package (holds a `Level` export).
@@ -50,11 +51,12 @@ pub fn run(
         .chain(closure.terrains.iter().cloned())
         .collect();
     let terrain_triangles: usize = closure.terrains.iter().map(|t| t.indices.len() / 3).sum();
-    let doc = export_level(
+    let doc = export_level_with_lights(
         &map_name,
         &world_meshes,
         &closure.placed_meshes,
         &closure.actors,
+        &closure.level.lights,
         &closure.materials,
         &closure.textures,
         &[],
@@ -137,11 +139,45 @@ pub fn run(
             })
         })
         .collect();
+    let lights: Vec<serde_json::Value> = closure
+        .level
+        .lights
+        .iter()
+        .map(|l| {
+            let kind = match l.kind {
+                IrLightKind::Point => "point",
+                IrLightKind::Spot => "spot",
+                IrLightKind::Directional => "directional",
+                IrLightKind::Sky => "sky",
+            };
+            let mut val = serde_json::json!({
+                "name": l.name,
+                "class": l.class,
+                "kind": kind,
+                "location": l.location,
+                "rotation": l.rotation,
+                "color": l.color,
+                "intensity": l.intensity,
+                "radius": l.radius,
+                "inner_cone_deg": l.inner_cone_deg,
+                "outer_cone_deg": l.outer_cone_deg,
+            });
+            if let Some(lc) = l.lower_color {
+                val["lower_color"] = serde_json::json!(lc);
+            }
+            if let Some(lb) = l.lower_brightness {
+                val["lower_brightness"] = serde_json::json!(lb);
+            }
+            val
+        })
+        .collect();
     let manifest = serde_json::json!({
         "source": source.display().to_string(),
         "target": "gltf",
         "bsp_triangles": closure.world.indices.len() / 3,
         "terrain_triangles": terrain_triangles,
+        "light_count": lights.len(),
+        "lights": lights,
         "textures_resolved": resolved,
         "textures_unresolved": unresolved,
         "texture_animations": animations,
@@ -167,6 +203,7 @@ pub fn run(
             "terrain_triangles": terrain_triangles,
             "actors": closure.actors.len(),
             "actors_with_mesh": placed,
+            "lights": closure.level.lights.len(),
             "textures_resolved": resolved,
             "textures_unresolved": unresolved.len(),
         });
@@ -176,11 +213,12 @@ pub fn run(
         println!("\nunrealizer convert --to gltf (map)");
         println!("  output: {}", gltf_path.display());
         println!(
-            "  {} BSP triangles, {} terrain triangles, {} actors ({} with meshes), {} texture(s) resolved, {} unresolved",
+            "  {} BSP triangles, {} terrain triangles, {} actors ({} with meshes), {} lights, {} texture(s) resolved, {} unresolved",
             closure.world.indices.len() / 3,
             terrain_triangles,
             closure.actors.len(),
             placed,
+            closure.level.lights.len(),
             resolved,
             unresolved.len()
         );

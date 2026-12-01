@@ -78,12 +78,44 @@ impl IrActor {
     }
 }
 
-/// A level: world geometry plus actors.
+/// Kind of placed light source in a level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IrLightKind {
+    Point,
+    Spot,
+    Directional,
+    Sky,
+}
+
+/// A placed light actor/component in Unreal space.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrLight {
+    pub name: String,
+    pub class: String,
+    pub kind: IrLightKind,
+    pub location: [f32; 3],
+    /// Pitch, yaw, roll in Unreal rotation units (65536 per turn).
+    pub rotation: [i32; 3],
+    /// Linear RGB color in `[0.0, 1.0]`.
+    pub color: [f32; 3],
+    pub intensity: f32,
+    /// Attenuation radius in Unreal units (Point/Spot; 0 for Directional/Sky).
+    pub radius: f32,
+    /// Spot half-angles in degrees.
+    pub inner_cone_deg: f32,
+    pub outer_cone_deg: f32,
+    /// Optional lower-hemisphere color/brightness for SkyLight.
+    pub lower_color: Option<[f32; 3]>,
+    pub lower_brightness: Option<f32>,
+}
+
+/// A level: world geometry, actors, and lights.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct IrLevel {
     pub name: String,
     pub bsp: Vec<IrBspPoly>,
     pub actors: Vec<IrActor>,
+    pub lights: Vec<IrLight>,
 }
 
 /// UE1/UE2 `EPolyFlags` that matter for export.

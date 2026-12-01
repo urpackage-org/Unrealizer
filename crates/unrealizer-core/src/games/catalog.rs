@@ -401,7 +401,7 @@ pub static CATALOG: &[TitleInfo] = &[
         support: &[
             s(Characters, Works, "skeletal mesh, animations and diffuse texture to glTF (single packages; modular parts are not assembled)"),
             s(Weapons, Works, "all 32 stock WP_*.upk skeletal weapons with animations and sockets"),
-            s(Maps, Partial, "placed static-mesh actors and materials convert to glTF (DM-Deck 4772 actors, DM-Sanctuary 4310 actors); UE3 BSP brushes, terrain and lights not yet"),
+            s(Maps, Works, "world BSP, blended terrain, placed static meshes and lights (KHR_lights_punctual) to glTF (DM-Deck 7233 BSP tris / 4772 actors / 659 lights, WAR-Torlan 106390 terrain tris)"),
             s(StaticMeshes, Works, "meshes, sections and RB_BodySetup collision to glTF (Environments/*.upk verified)"),
             s(Textures, Works, "inline mips and companion .tfc streamed mips decode to PNG (export-texture --all works)"),
             s(Sounds, Works, "all 17 SoundNodeWave packs in Sounds/INT/ export to .ogg (2036 files)"),
@@ -430,7 +430,7 @@ pub static CATALOG: &[TitleInfo] = &[
         support: &[
             s(Characters, Works, "zlib-compressed .XXX characters convert to glTF (CH_IRONGUARD_MALE_SF.XXX verified); modular parts are not assembled"),
             s(Weapons, Works, "skeletal weapons with animations and sockets convert cleanly from cooked .XXX packages (SK_WP_BioRifle_1P verified)"),
-            s(Maps, Partial, "placed static-mesh actors and materials convert to glTF (DM-DECK.XXX 115 actors verified); UE3 BSP brushes, terrain and lights not yet"),
+            s(Maps, Works, "world BSP, blended terrain, console StaticMeshCollectionActor/StaticLightCollectionActor groups and lights convert to glTF (DM-DECK.XXX 7233 BSP tris / 4666 actors / 659 lights, WAR-TORLAN.XXX 106390 terrain tris)"),
             s(StaticMeshes, Works, "big-endian v512 static meshes convert cleanly (DM-DECK.XXX verified)"),
             s(Textures, Works, "reads companion CHARTEXTURES.TFC / TEXTURES.TFC top mips (up to 1024x1024, 155 PNGs) plus inline RSX DXT lower mips"),
             s(Sounds, Partial, "SoundNodeWave extracts raw Sony .msf audio streams (no WAV transcode yet)"),
@@ -450,7 +450,7 @@ pub static CATALOG: &[TitleInfo] = &[
         support: &[
             s(Characters, Works, "LZX-compressed .xxx characters convert to glTF with untiled .tfc textures (CH_IRNM_Blaine_SF.xxx verified); modular parts are not assembled"),
             s(Weapons, Works, "LZX-compressed .xxx skeletal weapons with animations convert cleanly (SK_WP_BioRifle_1P verified)"),
-            s(Maps, Partial, "placed static-mesh actors and materials convert to glTF (DM-Sanctuary.xxx 111 actors verified); UE3 BSP brushes, terrain and lights not yet"),
+            s(Maps, Works, "world BSP, blended terrain, console StaticMeshCollectionActor/StaticLightCollectionActor groups and lights convert to glTF (DM-Sanctuary.xxx 6016 BSP tris / 524288 terrain tris / 4415 actors / 551 lights, WAR-Torlan.xxx 106390 terrain tris)"),
             s(StaticMeshes, Works, "v514 big-endian static meshes (which omit FStaticMeshSection3::f30) and collision convert cleanly (DM-Sanctuary.xxx verified)"),
             s(Textures, Works, "streams high-res CharTextures.tfc / Textures.tfc mips (up to 1024x1024, 18 PNGs) and untiles via XGAddress2DTiledOffset"),
             s(Sounds, Partial, "SoundNodeWave extracts raw .xma streams (no WAV transcode yet)"),

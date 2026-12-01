@@ -1,0 +1,24 @@
+[package]
+name = "unrealizer-viewer"
+version.workspace = true
+edition.workspace = true
+description = "Unreal-styled 3D asset viewer for Unrealizer"
+
+[[bin]]
+name = "unrealizer-viewer"
+path = "src/main.rs"
+
+[dependencies]
+unrealizer-core = { path = "../unrealizer-core" }
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+eframe = { version = "0.37", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland", "clipboard"] }
+# Editor glyphs (folders, play, bones) come from the bundled emoji fonts.
+egui = { version = "0.37", default-features = false, features = ["monochrome_emoji_fonts"] }
+glam = { version = "0.30", features = ["bytemuck"] }
+bytemuck = { version = "1", features = ["derive"] }
+gltf = { version = "1.4", default-features = false, features = ["import", "utils", "names", "image_jpeg_rayon"] }
+image = { version = "0.25", default-features = false, features = ["png", "tga"] }
+
+[dev-dependencies]

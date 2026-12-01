@@ -287,7 +287,14 @@ spec's UE 5.8 Interchange import.
   See [docs/character-mixer.md](docs/character-mixer.md).
 - Fidelity notes on `ConvertedPackage`; convert `--report`
 - CI: `cargo test --workspace`
-- GUI, Nanite, plugin system: post-v1
+- GUI: `unrealizer-viewer` (2026-12-01), an egui + wgpu 3D asset viewer with
+  an Unreal-editor theme. Opens UE1/UE2/UE3 meshes through the core readers
+  and converted glTF; content browser tree (folders, detected game installs,
+  packages, meshes), details, output log, view modes,
+  skeleton overlay. Library-first so the character mixer can embed the
+  viewport. Limits: no UE4/5 meshes, maps or animation playback yet. See
+  [docs/viewer/README.md](docs/viewer/README.md).
+- Nanite, plugin system: post-v1
 
 ### v1 CLI surface — M1 (done)
 

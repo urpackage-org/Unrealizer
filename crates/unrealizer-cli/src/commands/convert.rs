@@ -75,11 +75,15 @@ pub fn run(
     _output: &Path,
     report_path: Option<&Path>,
     skins: &[std::path::PathBuf],
+    search: &[std::path::PathBuf],
     json: bool,
 ) -> anyhow::Result<()> {
     let target_desc = describe_target(target).map_err(|e| anyhow::anyhow!("{e}"))?;
 
     if target == "gltf" {
+        if super::convert_map::is_map(source)? {
+            return super::convert_map::run(source, _output, report_path, search, json);
+        }
         return run_gltf_closure(source, asset, _output, report_path, skins, json);
     }
 

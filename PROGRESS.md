@@ -59,7 +59,15 @@ UT2004 first.
   `convert <pkg.u> --asset <Mesh> --to gltf [--skins <utx>] -o <dir>`. All
   542 meshes in UT99 `BotPack.u`, `UnrealShare.u` and `UnrealI.u` convert;
   outputs pass the Khronos glTF validator with 0 errors.
-- **Maps**: next (UE1 BSP + actors, then UE2 BSP + static mesh actors).
+- **UT99 maps** (in progress): `convert <Map.unr> --to gltf [--search <dir>] -o <dir>`
+  writes `<Map>.gltf/.bin`, `textures/*.png` and `map.json`. BSP polygons
+  (visible surfaces only) become one world mesh with per-texture materials;
+  actors become child nodes with transform and `extras.class`; actors with a
+  `Mesh` get the mesh placed (first frame). Textures and meshes in other
+  packages are found by name next to the map and in `../Textures`,
+  `../System`, `../StaticMeshes`, plus `--search` dirs. DM-Deck16: 4687
+  triangles, 749 actors, 28/28 textures. Next: meshes from class defaults
+  (pickups, decorations), then UT2004 maps.
 
 ## Stage 01 — Foundation: ✅ Complete
 

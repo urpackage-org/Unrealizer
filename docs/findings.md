@@ -128,6 +128,30 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
   their skins from the class defaults (`MultiSkins`) and `*Skins.utx`
   packages, so their slots stay unresolved unless named explicitly.
 
+## UE1 maps (`.unr`)
+
+- **`ULevel` (v>61) layout**: state frame if `RF_HasStack`, property list,
+  `Actors` as a TTransArray (i32 count, i32 max, compact refs), then URL
+  (4 FStrings, options array, port i32, valid i32), then the `Model` ref.
+- **`UModel` reading order** after UPrimitive props + bounds: Vectors,
+  Points, Nodes, Surfs, Verts. Node: 25 bytes of plane/zone mask/flags,
+  then iVertPool, iSurf and 7 more compacts, NumVertices u8, then 8 bytes.
+  Surf: Texture, PolyFlags u32, pBase, vNormal, vTextureU, vTextureV,
+  iLightMap, iBrushPoly, PanU i16, PanV i16, Actor.
+- **BSP UVs**: `u = (dot(p - Points[pBase], Vectors[vTexU]) + PanU) / USize`.
+- **BSP polygon winding is not reliable from the first triangle**: node
+  polygons often start with collinear corners. Orient each polygon with
+  Newell's normal against `Vectors[vNormal]` and drop zero-area fan slivers.
+  UT-Logo-Map: 37/37 triangles agree with the surface normal after that.
+- **Skip surfaces** flagged Invisible (0x1), FakeBackdrop (0x80) and Portal
+  (0x04000000).
+- **UE1 class defaults are at the end of the class export.** UE1 class
+  exports have a Null class ref. The defaults property list is found by
+  scanning back from the end for a start offset whose list parses to exactly
+  the end *and* where the UClass tail (ClassFlags, Guid, Dependencies,
+  PackageImports, ClassWithin, ClassConfigName) ends exactly there. A plain
+  back-scan gives many false hits. Found 166 of 278 classes in `UPak.u`.
+
 ## glTF hand-off
 
 - **The Khronos glTF validator must report 0 errors** before calling an

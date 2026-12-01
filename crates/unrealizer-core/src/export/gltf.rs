@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use crate::error::Result;
 use crate::ir::closure::CharacterClosure;
-use crate::ir::material::BlendMode;
+use crate::ir::material::{BlendMode, IrMaterial};
 use crate::ir::math::{compose, mat4_inverse, mat4_mul, IDENTITY};
 use crate::ir::{IrCharacter, IrSkeletalMesh, IrSkeleton, IrTexture};
 
@@ -59,7 +59,7 @@ pub fn export_closure(
     texture_dir: &str,
 ) -> Result<GltfDocument> {
     let (mut doc, stats) = build_character_document(&closure.character, bin_uri);
-    doc.add_closure_materials(closure, texture_dir);
+    doc.add_slot_materials(&closure.materials, &closure.textures, texture_dir);
     Ok(doc.finish(stats))
 }
 
@@ -185,6 +185,109 @@ pub fn export_mesh(mesh: &IrSkeletalMesh, bin_uri: &str) -> Result<GltfDocument>
     }))
 }
 
+/// Export a level as one glTF scene: a root `Map` node whose children are one
+/// node per entry of `meshes` placed at the origin (index 0 is the world BSP)
+/// and one node per actor, carrying the actor's transform and, when the
+/// actor draws a mesh, that mesh. Section `material_index` values index the
+/// shared `slot_materials` / `slot_textures` lists. Actor class and name go
+/// in node `extras`.
+pub fn export_level(
+    name: &str,
+    world_meshes: &[IrSkeletalMesh],
+    placed_meshes: &[IrSkeletalMesh],
+    actors: &[(crate::ir::IrActor, Option<usize>)],
+    slot_materials: &[Option<IrMaterial>],
+    slot_textures: &[Option<IrTexture>],
+    bin_uri: &str,
+    texture_dir: &str,
+) -> Result<GltfDocument> {
+    let mut doc = Document::new(bin_uri);
+    doc.nodes.push(GltfNode {
+        name: Some(name.to_string()),
+        ..Default::default()
+    });
+    let mut children = Vec::new();
+    let mut stats = GltfStats::default();
+    for mesh in world_meshes {
+        let index = doc.add_mesh(mesh);
+        stats.vertex_count += mesh.vertices.len();
+        stats.index_count += mesh.indices.len();
+        children.push(doc.nodes.len() as u32);
+        doc.nodes.push(GltfNode {
+            name: Some(mesh.name.clone()),
+            mesh: Some(index),
+            ..Default::default()
+        });
+    }
+    let placed: Vec<u32> = placed_meshes.iter().map(|m| doc.add_mesh(m)).collect();
+    for (actor, mesh) in actors {
+        let scale = [
+            actor.draw_scale * actor.draw_scale3d[0],
+            actor.draw_scale * actor.draw_scale3d[2],
+            actor.draw_scale * actor.draw_scale3d[1],
+        ];
+        children.push(doc.nodes.len() as u32);
+        doc.nodes.push(GltfNode {
+            name: Some(actor.name.clone()),
+            mesh: mesh.and_then(|i| placed.get(i).copied()),
+            translation: Some(transform_position(actor.location)),
+            rotation: Some(rotator_to_gltf_quat(actor.rotation)),
+            scale: (scale != [1.0, 1.0, 1.0]).then_some(scale),
+            extras: Some(serde_json::json!({ "class": actor.class })),
+            ..Default::default()
+        });
+    }
+    doc.nodes[0].children = (!children.is_empty()).then_some(children);
+    doc.add_slot_materials(slot_materials, slot_textures, texture_dir);
+    Ok(doc.finish(stats))
+}
+
+/// An Unreal `FRotator` as a glTF-space quaternion `(x, y, z, w)`: the
+/// Unreal rotation matrix conjugated by the Y/Z axis swap.
+fn rotator_to_gltf_quat(rotation: [i32; 3]) -> [f32; 4] {
+    let rows = crate::ir::math::rotator_axes(rotation[0], rotation[1], rotation[2]);
+    // Unreal column-vector matrix: M[r][c] = rows[c][r]. Swap Y/Z on both
+    // sides (S M S) to get the glTF-space matrix.
+    let swap = |i: usize| [0, 2, 1][i];
+    let m = |r: usize, c: usize| rows[swap(c)][swap(r)];
+    let trace = m(0, 0) + m(1, 1) + m(2, 2);
+    let q = if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0;
+        [
+            (m(2, 1) - m(1, 2)) / s,
+            (m(0, 2) - m(2, 0)) / s,
+            (m(1, 0) - m(0, 1)) / s,
+            0.25 * s,
+        ]
+    } else if m(0, 0) > m(1, 1) && m(0, 0) > m(2, 2) {
+        let s = (1.0 + m(0, 0) - m(1, 1) - m(2, 2)).sqrt() * 2.0;
+        [
+            0.25 * s,
+            (m(0, 1) + m(1, 0)) / s,
+            (m(0, 2) + m(2, 0)) / s,
+            (m(2, 1) - m(1, 2)) / s,
+        ]
+    } else if m(1, 1) > m(2, 2) {
+        let s = (1.0 + m(1, 1) - m(0, 0) - m(2, 2)).sqrt() * 2.0;
+        [
+            (m(0, 1) + m(1, 0)) / s,
+            0.25 * s,
+            (m(1, 2) + m(2, 1)) / s,
+            (m(0, 2) - m(2, 0)) / s,
+        ]
+    } else {
+        let s = (1.0 + m(2, 2) - m(0, 0) - m(1, 1)).sqrt() * 2.0;
+        [
+            (m(0, 2) + m(2, 0)) / s,
+            (m(1, 2) + m(2, 1)) / s,
+            0.25 * s,
+            (m(1, 0) - m(0, 1)) / s,
+        ]
+    };
+    let len = q.iter().map(|v| v * v).sum::<f32>().sqrt();
+    q.map(|v| v / len)
+}
+
 // ---------------------------------------------------------------------------
 // Coordinate conversion (UEViewer ExportGLTF.cpp)
 // ---------------------------------------------------------------------------
@@ -265,6 +368,10 @@ struct GltfNode {
     translation: Option<[f32; 3]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rotation: Option<[f32; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scale: Option<[f32; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extras: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -798,11 +905,16 @@ impl Document {
         });
     }
 
-    /// Build one glTF material per `closure.materials` slot and wire up
-    /// images/textures/sampler for resolved slot textures, then set each
-    /// primitive's `material` from its section's slot index.
-    fn add_closure_materials(&mut self, closure: &CharacterClosure, texture_dir: &str) {
-        let have_textures = closure.textures.iter().any(Option::is_some);
+    /// Build one glTF material per slot and wire up images/textures/sampler
+    /// for resolved slot textures, then set each primitive's `material` from
+    /// its section's slot index.
+    fn add_slot_materials(
+        &mut self,
+        slot_materials: &[Option<IrMaterial>],
+        slot_textures: &[Option<IrTexture>],
+        texture_dir: &str,
+    ) {
+        let have_textures = slot_textures.iter().any(Option::is_some);
         let sampler_index = if have_textures {
             self.samplers.push(GltfSampler {
                 mag_filter: LINEAR,
@@ -816,23 +928,24 @@ impl Document {
         };
 
         let mut texture_by_name: HashMap<String, u32> = HashMap::new();
-        for (i, material) in closure.materials.iter().enumerate() {
+        for (i, material) in slot_materials.iter().enumerate() {
             let name = material
                 .as_ref()
                 .map(|m| m.name.clone())
                 .unwrap_or_else(|| format!("Slot{i}"));
-            let (base_color_factor, roughness_factor, metallic_factor, alpha_mode) = match material
-            {
-                Some(m) => (
-                    m.base_color_tint,
-                    m.roughness,
-                    m.metallic,
-                    alpha_mode_for(m.blend_mode),
-                ),
-                None => ([1.0, 1.0, 1.0, 1.0], 0.8, 0.0, "OPAQUE"),
-            };
+            let (base_color_factor, roughness_factor, metallic_factor, alpha_mode, double_sided) =
+                match material {
+                    Some(m) => (
+                        m.base_color_tint,
+                        m.roughness,
+                        m.metallic,
+                        alpha_mode_for(m.blend_mode),
+                        m.two_sided,
+                    ),
+                    None => ([1.0, 1.0, 1.0, 1.0], 0.8, 0.0, "OPAQUE", false),
+                };
 
-            let base_color_texture = closure.textures.get(i).and_then(Option::as_ref).map(|tex| {
+            let base_color_texture = slot_textures.get(i).and_then(Option::as_ref).map(|tex| {
                 let index = *texture_by_name.entry(tex.name.clone()).or_insert_with(|| {
                     let image_index = self.images.len() as u32;
                     self.images.push(GltfImage {
@@ -857,7 +970,7 @@ impl Document {
                     metallic_factor,
                 },
                 alpha_mode,
-                double_sided: false,
+                double_sided,
             });
         }
 
@@ -1005,5 +1118,31 @@ mod tests {
         let weights: Vec<f32> = w.chunks(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         assert!((weights.iter().sum::<f32>() - 1.0).abs() < 1e-6);
         assert!((weights[0] - 0.4 / 0.65).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rotator_quat_matches_axis_swapped_rotation() {
+        // Rotate Unreal +X by the rotator, then swap to glTF; must equal the
+        // glTF quaternion applied to glTF(+X).
+        let rot_q = |q: [f32; 4], v: [f32; 3]| {
+            let m = crate::ir::math::quat_to_matrix(q);
+            [
+                m[0] * v[0] + m[4] * v[1] + m[8] * v[2],
+                m[1] * v[0] + m[5] * v[1] + m[9] * v[2],
+                m[2] * v[0] + m[6] * v[1] + m[10] * v[2],
+            ]
+        };
+        for rotator in [[0, 16384, 0], [4000, -9000, 1200], [16384, 0, 0], [0, 0, -16384]] {
+            let axes = crate::ir::math::rotator_axes(rotator[0], rotator[1], rotator[2]);
+            let q = rotator_to_gltf_quat(rotator);
+            for v in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+                let u = crate::ir::math::rotate_by_axes(&axes, v);
+                let want = [u[0], u[2], u[1]];
+                let got = rot_q(q, [v[0], v[2], v[1]]);
+                for k in 0..3 {
+                    assert!((want[k] - got[k]).abs() < 1e-5, "{rotator:?} {v:?}: {got:?} != {want:?}");
+                }
+            }
+        }
     }
 }

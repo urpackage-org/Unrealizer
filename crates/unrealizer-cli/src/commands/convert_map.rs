@@ -1,0 +1,145 @@
+//! `convert <map> --to gltf`: one folder holding `<Map>.gltf`, `<Map>.bin`,
+//! `textures/*.png` and `map.json` (actors, texture manifest, fidelity).
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use anyhow::Context;
+use unrealizer_core::assets::common::export_class_name;
+use unrealizer_core::convert::map::{default_search_dirs, load_map, PackageSearch};
+use unrealizer_core::export::encode_texture_png;
+use unrealizer_core::export::gltf::export_level;
+use unrealizer_core::package::Package;
+
+/// Whether `source` is a map package (holds a `Level` export).
+pub fn is_map(source: &Path) -> anyhow::Result<bool> {
+    let data =
+        std::fs::read(source).with_context(|| format!("failed to read {}", source.display()))?;
+    let Ok(pkg) = Package::parse(&data) else {
+        return Ok(false);
+    };
+    Ok(pkg
+        .exports
+        .iter()
+        .any(|e| export_class_name(&pkg, e).eq_ignore_ascii_case("Level")))
+}
+
+pub fn run(
+    source: &Path,
+    output_dir: &Path,
+    report_path: Option<&Path>,
+    search: &[PathBuf],
+    json: bool,
+) -> anyhow::Result<()> {
+    let data =
+        std::fs::read(source).with_context(|| format!("failed to read {}", source.display()))?;
+    let pkg =
+        Package::parse(&data).with_context(|| format!("failed to parse {}", source.display()))?;
+    let mut search = PackageSearch::new(default_search_dirs(source, search));
+    let closure = load_map(&source.display().to_string(), &pkg, &data, &mut search)
+        .context("failed to load map")?;
+
+    let map_name = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Map")
+        .to_string();
+    std::fs::create_dir_all(output_dir.join("textures"))
+        .with_context(|| format!("failed to create {}", output_dir.display()))?;
+    let gltf_path = output_dir.join(format!("{map_name}.gltf"));
+    let bin_name = format!("{map_name}.bin");
+
+    let doc = export_level(
+        &map_name,
+        std::slice::from_ref(&closure.world),
+        &closure.placed_meshes,
+        &closure.actors,
+        &closure.materials,
+        &closure.textures,
+        &bin_name,
+        "textures",
+    )
+    .context("failed to build glTF document")?;
+    std::fs::write(&gltf_path, &doc.json)
+        .with_context(|| format!("failed to write {}", gltf_path.display()))?;
+    std::fs::write(output_dir.join(&bin_name), &doc.bin)?;
+
+    let mut written = std::collections::HashSet::new();
+    for texture in closure.textures.iter().flatten() {
+        if written.insert(texture.name.clone()) {
+            let png = encode_texture_png(texture).context("failed to encode texture PNG")?;
+            std::fs::write(output_dir.join("textures").join(format!("{}.png", texture.name)), png)?;
+        }
+    }
+
+    let resolved = closure.texture_status.iter().filter(|(_, ok)| *ok).count();
+    let unresolved: Vec<&str> = closure
+        .texture_status
+        .iter()
+        .filter(|(_, ok)| !*ok)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let actors: Vec<serde_json::Value> = closure
+        .actors
+        .iter()
+        .map(|(a, mesh)| {
+            serde_json::json!({
+                "name": a.name,
+                "class": a.class,
+                "location": a.location,
+                "rotation": a.rotation,
+                "draw_scale": a.draw_scale,
+                "draw_scale3d": a.draw_scale3d,
+                "mesh_exported": mesh.is_some(),
+            })
+        })
+        .collect();
+    let manifest = serde_json::json!({
+        "source": source.display().to_string(),
+        "target": "gltf",
+        "bsp_triangles": closure.world.indices.len() / 3,
+        "textures_resolved": resolved,
+        "textures_unresolved": unresolved,
+        "actors": actors,
+        "report": closure.report,
+    });
+    serde_json::to_writer_pretty(
+        std::fs::File::create(output_dir.join("map.json"))?,
+        &manifest,
+    )?;
+    if let Some(report_path) = report_path {
+        serde_json::to_writer_pretty(std::fs::File::create(report_path)?, &manifest)?;
+    }
+
+    let placed = closure.actors.iter().filter(|(_, m)| m.is_some()).count();
+    if json {
+        let out = serde_json::json!({
+            "source": source.display().to_string(),
+            "target": "gltf",
+            "status": "ok",
+            "output": gltf_path.display().to_string(),
+            "bsp_triangles": closure.world.indices.len() / 3,
+            "actors": closure.actors.len(),
+            "actors_with_mesh": placed,
+            "textures_resolved": resolved,
+            "textures_unresolved": unresolved.len(),
+        });
+        serde_json::to_writer_pretty(std::io::stdout(), &out)?;
+        std::io::stdout().write_all(b"\n")?;
+    } else {
+        println!("\nunrealizer convert --to gltf (map)");
+        println!("  output: {}", gltf_path.display());
+        println!(
+            "  {} BSP triangles, {} actors ({} with meshes), {} texture(s) resolved, {} unresolved",
+            closure.world.indices.len() / 3,
+            closure.actors.len(),
+            placed,
+            resolved,
+            unresolved.len()
+        );
+        if !unresolved.is_empty() {
+            println!("  unresolved: {} (pass --search <dir> for the packages that hold them)", unresolved.join(", "));
+        }
+    }
+    Ok(())
+}

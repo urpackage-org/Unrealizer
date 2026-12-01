@@ -1,6 +1,7 @@
 //! Cross-format conversion helpers operating on IR types.
 
 pub mod character;
+pub mod map;
 pub mod material;
 pub mod provenance;
 pub mod texture;

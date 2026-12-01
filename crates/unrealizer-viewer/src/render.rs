@@ -491,7 +491,7 @@ impl ViewportRenderer {
                     flags: [
                         view.is_some() as u32 as f32,
                         m.masked as u32 as f32,
-                        0.0,
+                        m.one_sided as u32 as f32,
                         0.0,
                     ],
                 };

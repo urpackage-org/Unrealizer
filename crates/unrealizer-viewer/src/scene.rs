@@ -43,6 +43,9 @@ pub struct ViewMaterial {
     pub texture: Option<Arc<ViewImage>>,
     /// Cut out texels below alpha 0.5 (masked materials).
     pub masked: bool,
+    /// Hide faces whose normal points away from the camera (map builder
+    /// rooms: see inside a carved room from outside it).
+    pub one_sided: bool,
 }
 
 impl ViewMaterial {
@@ -52,6 +55,7 @@ impl ViewMaterial {
             base_color: slot_color(slot),
             texture: None,
             masked: false,
+            one_sided: false,
         }
     }
 }
@@ -310,6 +314,18 @@ impl Scene {
     pub fn add(&mut self, mesh: ViewMesh, transform: Mat4) -> usize {
         self.models.push(SceneModel {
             mesh: Arc::new(mesh),
+            transform,
+            visible: true,
+            pose: None,
+        });
+        self.revision += 1;
+        self.models.len() - 1
+    }
+
+    /// Add a mesh that other models (or the caller) also hold.
+    pub fn add_shared(&mut self, mesh: Arc<ViewMesh>, transform: Mat4) -> usize {
+        self.models.push(SceneModel {
+            mesh,
             transform,
             visible: true,
             pose: None,

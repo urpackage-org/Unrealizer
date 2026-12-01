@@ -29,6 +29,7 @@ cargo run -p unrealizer-cli -- convert <src> --asset <Name> --to gltf --skins <P
 cargo run -p unrealizer-cli -- convert <Map.unr> --to gltf [--search <dir>] -o <out-dir>  # UT99 map -> glTF scene + map.json
 cargo run -p unrealizer-cli -- export-sound <pkg> -o out.wav
 cargo run -p unrealizer-cli -- mix <recipe.json> -o <out-dir> [--install <dir>]  # Character part mixer (docs/character-mixer.md)
+cargo run -p unrealizer-cli -- build-map <map.json>|--starter DM-X -o <out-dir> [--game ut99|ut2004]  # Map builder -> UnrealEd .t3d + glTF (docs/map-builder.md)
 cargo run -p unrealizer-cli -- games [<dir>...]                  # Detected game installs + install support
 cargo run -p unrealizer-cli -- batch <dir> -o <out-dir>          # .utx → PNG
 cargo run --release -p unrealizer-viewer -- [folder|package|.gltf]  # 3D viewer GUI (docs/viewer)

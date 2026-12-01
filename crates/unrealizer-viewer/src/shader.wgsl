@@ -15,7 +15,7 @@ struct Model {
 
 struct Material {
     base_color: vec4<f32>,
-    // x = has texture, y = masked
+    // x = has texture, y = masked, z = one-sided (by normal)
     flags: vec4<f32>,
 };
 
@@ -61,6 +61,9 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     var n = normalize(in.normal);
     // Legacy meshes are two-sided and mirrored for display; light the side we see.
     let to_eye = normalize(frame.eye.xyz - in.world);
+    if (material.flags.z > 0.5 && dot(n, to_eye) < 0.0) {
+        discard;
+    }
     if (dot(n, to_eye) < 0.0) {
         n = -n;
     }

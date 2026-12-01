@@ -15,6 +15,7 @@ pub mod browser;
 pub mod builder;
 pub mod camera;
 pub mod loaders;
+pub mod mapbuilder;
 pub mod render;
 pub mod scene;
 pub mod theme;

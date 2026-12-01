@@ -46,6 +46,7 @@ cargo run -p unrealizer-cli -- export <pkg> -o out.gltf
 cargo run -p unrealizer-cli -- export-mesh <pkg> -o out.gltf   # or .fbx
 cargo run --release -p unrealizer-viewer -- [folder|package|.gltf]  # 3D viewer
 cargo run -p unrealizer-cli -- mix <recipe.json> -o out-dir/ [--install <ue5-project>]  # character part mixer (prototype)
+cargo run -p unrealizer-cli -- build-map <map.json> -o out-dir/ [--game ut99|ut2004]  # map builder: .t3d + glTF (docs/map-builder.md)
 cargo run -p unrealizer-cli -- games [<install-or-project-dir>...]   # detected installs + character install support
 scripts/texture-audit.sh <package> [object]   # .uasset + PNG
 python3 scripts/probe-package.py <package>    # raw tables, not our parser

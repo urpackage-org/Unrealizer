@@ -1,5 +1,6 @@
 pub mod batch;
 pub mod browse;
+pub mod build_map;
 pub mod convert;
 pub mod convert_map;
 pub mod export;

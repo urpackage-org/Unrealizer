@@ -494,6 +494,18 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
   it goes to the glTF node scale as is, and glTF flips winding for a
   negative-determinant transform just as the engine does.
 
+## UE3 PC, PS3 & Xbox 360 (`*.upk`, `*.ut3`, `*.xxx`, `*.tfc`), 2026-12-01
+
+- **UT3 Xbox 360 (`v514`, `licensee=0`, big-endian) differs from standard `v514+`**:
+  - `FObjectExport` still omits `ComponentMap` (68-byte exports instead of PC v512 72-byte).
+  - `FStaticMeshSection3` omits the `v514` `TArrayOfArray<int, 2>` (`f30`) field; reading `f30` consumes `VertexSize = 12` and skips straight into float vertex positions. After skipping `f30` for big-endian `v514` `licensee=0`, Xbox 360 static meshes (`S_ASC_Floor_SM_StairsSid01`, `S_EV_FogSheet_01`, `S_Necris_Nano_Gas_Cone01` in `DM-Sanctuary.xxx`) and `RB_BodySetup` collision convert cleanly.
+- **UE3 `.tfc` texture streaming (`TextureFileCacheName`)**:
+  - Cooked console packages (`CHARTEXTURES.TFC` / `TEXTURES.TFC` on PS3; `CharTextures.tfc` / `Textures.tfc` on Xbox 360) keep lower mips inline and mark high-res top mips with `BULKDATA_STORE_IN_SEPARATE_FILE` (`0x1`) + Zlib (`0x2`) or LZX (`0x80`) + `BulkDataOffsetInFile` into `<TextureFileCacheName>.tfc`. Seeking directly to `BulkDataOffsetInFile` and reading `BulkDataSizeOnDisk` bytes streams top mips up to `1024x1024` (`CH_IRONGUARD_MALE_SF.XXX` 155 PNGs, `CH_IRNM_Blaine_SF.xxx` 18 PNGs) without loading the 225–660 MB `.tfc` into memory.
+  - Xbox 360 textures (including streamed `.tfc` mips) untile cleanly with `XGAddress2DTiledOffset` (32x32 macrotiles, 2-byte/4-byte block swap, and packed 16 px mip-tail skip).
+- **UE3 maps (`StaticMeshActor`, `InterpActor`, `KActor`, `StaticMeshComponent`)**:
+  - Map actors carry `RF_HasStack` (`0x0200_0000_0000_0000` in 64-bit `ExportEntry::flags`), so serialization starts with a 28-byte+ `FStateFrame` (`Node`, `StateNode`, `ProbeMask` u64, `LatentAction` i32, `StateStack` count * 12, and `Offset` i32 when `Node != 0`) before `NetIndex` and `FPropertyTag`s.
+  - `StaticMeshComponent` starts with `TemplateOwnerClass` (`i32`), an 8-byte `TemplateName` (`FName`) when template flag `0x0000_0004_0000_0000` is set, then `NetIndex` and `FPropertyTag`s (`StaticMesh`, `Materials`, `Scale`/`Scale3D`/`Translation`/`Rotation`, `HiddenGame`). Verified on UT3 PC (`DM-Deck.ut3` 4772/4772 actors, `DM-Sanctuary.ut3` 4310/4310 actors), PS3 (`DM-DECK.XXX` 115/115 actors), and Xbox 360 (`DM-Sanctuary.xxx` 111/111 actors).
+
 ## glTF hand-off
 
 - **The Khronos glTF validator must report 0 errors** before calling an

@@ -720,6 +720,7 @@ mod tests {
             imports: Vec::new(),
             exports: Vec::new(),
             reverse_bytes: false,
+            source_dir: None,
         }
     }
 

@@ -789,6 +789,7 @@ mod tests {
                 mk_exp(4, "Vt0", off_verts, end_verts),
             ],
             reverse_bytes: false,
+            source_dir: None,
         };
         let polys = read_model_polys(&pkg, &pkg.exports[0], &data).unwrap();
         assert_eq!(polys.len(), 1);

@@ -575,6 +575,7 @@ mod tests {
             }],
             exports,
             reverse_bytes: false,
+            source_dir: None,
         };
         (pkg, w.into_bytes())
     }

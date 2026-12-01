@@ -381,6 +381,7 @@ mod tests {
                 },
             ],
             reverse_bytes: false,
+            source_dir: None,
         };
         let lvl = read_level(&pkg, &data).unwrap();
         assert_eq!(lvl.placements.len(), 2);

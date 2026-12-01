@@ -46,6 +46,7 @@ pub fn run(
     let bin_name = format!("{map_name}.bin");
 
     let world_meshes: Vec<_> = std::iter::once(closure.world.clone())
+        .filter(|m| !m.vertices.is_empty())
         .chain(closure.terrains.iter().cloned())
         .collect();
     let terrain_triangles: usize = closure.terrains.iter().map(|t| t.indices.len() / 3).sum();
@@ -101,11 +102,14 @@ pub fn run(
         .flat_map(|a| a.frames.iter());
     for texture in closure.textures.iter().flatten().chain(frames) {
         if written.insert(texture.name.clone()) {
+            let safe_name = Path::new(&texture.name)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+                .unwrap_or("texture");
             let png = encode_texture_png(texture).context("failed to encode texture PNG")?;
             std::fs::write(
-                output_dir
-                    .join("textures")
-                    .join(format!("{}.png", texture.name)),
+                output_dir.join("textures").join(format!("{safe_name}.png")),
                 png,
             )?;
         }

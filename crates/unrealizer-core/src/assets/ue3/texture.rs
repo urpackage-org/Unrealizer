@@ -5,17 +5,14 @@
 //! counted `Mips` array of `FTexture2DMipMap { Data: FByteBulkData, SizeX:
 //! i32, SizeY: i32 }`.
 //!
-//! Scope boundary: only *inline* bulk data is supported — i.e. the mip's
-//! pixel bytes stored directly in this archive stream, which covers
-//! uncooked/editor packages and many simple cooked ones. Streamed bulk
-//! data (`BULKDATA_StoreInSeparateFile`, pointing into a separate texture
-//! file cache `.tfc`) is detected and reported as a clear
-//! `UnsupportedCompression` error rather than misread as garbage — the
-//! `.tfc` format itself isn't implemented. `EPixelFormat`'s ordinal-to-name
-//! mapping is widely reproduced across UE3/UDK headers and modding tools
-//! (higher confidence than the UE1/2 `Format` heuristics — see
-//! `_config/prior-art.md`), but is still unverified against real UE3
-//! package samples, none of which exist in `test-assets/` yet.
+//! Supports both inline bulk data and external `.tfc` (Texture File Cache)
+//! streamed mips referenced by `TextureFileCacheName`. When a `.tfc` file
+//! cannot be found next to the package or in caller-supplied search dirs,
+//! streamed top mips are skipped so inline lower mips still decode cleanly.
+
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 
 use crate::binary::{BinaryReader, Endianness};
 use crate::codecs::texture::{self, TextureFormat};
@@ -35,6 +32,8 @@ const BULKDATA_UNUSED: u32 = 0x20;
 const BULKDATA_COMPRESSED_LZX: u32 = 0x80;
 
 const MAX_MIP_LEVELS: i32 = 32;
+/// Maximum byte size allowed for a single streamed `.tfc` mip payload (64 MiB).
+const MAX_TFC_MIP_BYTES: usize = 64 << 20;
 
 /// UE3 `EPixelFormat` ordinals. See the module doc comment for confidence
 /// level; unmapped values (HDR float formats, render-target-only formats,
@@ -157,54 +156,196 @@ fn read_cooked_property_list(
     Ok(tags)
 }
 
-/// Read an `FByteBulkData`: `None` when the payload is not in this archive
-/// (stored in a `.tfc` texture file cache, or unused).
-pub(crate) fn read_bulk_payload(r: &mut BinaryReader) -> Result<Option<Vec<u8>>> {
+enum BulkPayload {
+    Unused,
+    Inline(Vec<u8>),
+    External {
+        flags: u32,
+        element_count: i32,
+        size_on_disk: i32,
+        offset_in_file: i32,
+    },
+}
+
+fn decompress_bulk(
+    raw: &[u8],
+    flags: u32,
+    element_count: usize,
+    endianness: Endianness,
+) -> Result<Vec<u8>> {
+    if flags & BULKDATA_COMPRESSED_LZO != 0 {
+        return compression::decompress_ue3_chunk(
+            raw,
+            element_count,
+            CompressionCodec::Lzo,
+            endianness,
+        );
+    }
+    if flags & BULKDATA_COMPRESSED_ZLIB != 0 {
+        return compression::decompress_ue3_chunk(
+            raw,
+            element_count,
+            CompressionCodec::Zlib,
+            endianness,
+        );
+    }
+    if flags & BULKDATA_COMPRESSED_LZX != 0 {
+        return compression::decompress_ue3_chunk(
+            raw,
+            element_count,
+            CompressionCodec::Lzx,
+            endianness,
+        );
+    }
+    Ok(raw.to_vec())
+}
+
+fn read_bulk_entry(r: &mut BinaryReader) -> Result<BulkPayload> {
     let flags = r.read_u32()?;
     let element_count = r.read_i32()?;
     let size_on_disk = r.read_i32()?;
-    let _offset = r.read_i32()?;
-    if flags & (BULKDATA_STORE_IN_SEPARATE_FILE | BULKDATA_UNUSED) != 0 {
-        return Ok(None);
+    let offset_in_file = r.read_i32()?;
+    if flags & BULKDATA_UNUSED != 0 {
+        return Ok(BulkPayload::Unused);
+    }
+    if flags & BULKDATA_STORE_IN_SEPARATE_FILE != 0 {
+        return Ok(BulkPayload::External {
+            flags,
+            element_count,
+            size_on_disk,
+            offset_in_file,
+        });
     }
     if element_count <= 0 {
-        return Ok(Some(Vec::new()));
+        return Ok(BulkPayload::Inline(Vec::new()));
     }
     let on_disk = if size_on_disk > 0 {
         size_on_disk as usize
     } else {
         element_count as usize
     };
+    let count = element_count as usize;
+    if on_disk > MAX_TFC_MIP_BYTES || count > MAX_TFC_MIP_BYTES {
+        return Err(ParseError::InvalidData {
+            offset: r.position(),
+            message: format!("inline bulk mip exceeds 64 MiB cap ({on_disk} / {count})"),
+        });
+    }
     let raw = r.read_bytes(on_disk)?.to_vec();
-    let endianness = r.endianness();
-    if flags & BULKDATA_COMPRESSED_LZO != 0 {
-        return compression::decompress_ue3_chunk(
-            &raw,
-            element_count as usize,
-            CompressionCodec::Lzo,
-            endianness,
-        )
-        .map(Some);
+    decompress_bulk(&raw, flags, count, r.endianness()).map(BulkPayload::Inline)
+}
+
+/// Read an inline `FByteBulkData`: `None` when the payload is unused or
+/// lives in a `.tfc` texture file cache.
+pub(crate) fn read_bulk_payload(r: &mut BinaryReader) -> Result<Option<Vec<u8>>> {
+    match read_bulk_entry(r)? {
+        BulkPayload::Inline(bytes) => Ok(Some(bytes)),
+        BulkPayload::Unused | BulkPayload::External { .. } => Ok(None),
     }
-    if flags & BULKDATA_COMPRESSED_ZLIB != 0 {
-        return compression::decompress_ue3_chunk(
-            &raw,
-            element_count as usize,
-            CompressionCodec::Zlib,
-            endianness,
-        )
-        .map(Some);
+}
+
+fn resolve_tfc_name(
+    props: &[PropertyTag],
+    names: &[NameTableEntry],
+    endianness: Endianness,
+) -> Option<String> {
+    let tag = props
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case("TextureFileCacheName"))?;
+    let raw: [u8; 4] = tag.value.get(..4)?.try_into().ok()?;
+    let idx = match endianness {
+        Endianness::Little => i32::from_le_bytes(raw),
+        Endianness::Big => i32::from_be_bytes(raw),
+    };
+    let name = names.get(usize::try_from(idx).ok()?)?.name.as_str();
+    (!name.is_empty() && !name.eq_ignore_ascii_case("None")).then(|| name.to_string())
+}
+
+fn find_tfc_file(dirs: &[&Path], tfc_name: &str) -> Option<PathBuf> {
+    let base = if tfc_name.len() >= 4 && tfc_name[tfc_name.len() - 4..].eq_ignore_ascii_case(".tfc")
+    {
+        &tfc_name[..tfc_name.len() - 4]
+    } else {
+        tfc_name
+    };
+    let target = format!("{base}.tfc");
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&target))
+            {
+                return Some(path);
+            }
+        }
     }
-    if flags & BULKDATA_COMPRESSED_LZX != 0 {
-        return compression::decompress_ue3_chunk(
-            &raw,
-            element_count as usize,
-            CompressionCodec::Lzx,
-            endianness,
-        )
-        .map(Some);
+    None
+}
+
+fn read_external_mip(
+    tfc_path: &Path,
+    flags: u32,
+    element_count: i32,
+    size_on_disk: i32,
+    offset_in_file: i32,
+    endianness: Endianness,
+) -> Result<Vec<u8>> {
+    if offset_in_file < 0 || size_on_disk <= 0 || element_count <= 0 {
+        return Err(ParseError::InvalidData {
+            offset: 0,
+            message: format!(
+                "invalid TFC bulk header (offset={offset_in_file}, disk={size_on_disk}, count={element_count})"
+            ),
+        });
     }
-    Ok(Some(raw))
+    let on_disk = size_on_disk as usize;
+    let count = element_count as usize;
+    if on_disk > MAX_TFC_MIP_BYTES || count > MAX_TFC_MIP_BYTES {
+        return Err(ParseError::InvalidData {
+            offset: offset_in_file as u64,
+            message: format!("TFC mip payload exceeds 64 MiB cap ({on_disk} / {count})"),
+        });
+    }
+    let mut file = File::open(tfc_path).map_err(|e| ParseError::InvalidData {
+        offset: offset_in_file as u64,
+        message: format!("failed to open {}: {e}", tfc_path.display()),
+    })?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| ParseError::InvalidData {
+            offset: offset_in_file as u64,
+            message: format!("failed to stat {}: {e}", tfc_path.display()),
+        })?
+        .len();
+    let start = offset_in_file as u64;
+    let end = start.checked_add(on_disk as u64);
+    if end.is_none_or(|e| e > file_len) {
+        return Err(ParseError::InvalidData {
+            offset: start,
+            message: format!(
+                "TFC mip range {start}..+{on_disk} past end of {} ({file_len} bytes)",
+                tfc_path.display()
+            ),
+        });
+    }
+    file.seek(SeekFrom::Start(start))
+        .map_err(|e| ParseError::InvalidData {
+            offset: start,
+            message: format!("failed to seek {}: {e}", tfc_path.display()),
+        })?;
+    let mut raw = vec![0u8; on_disk];
+    file.read_exact(&mut raw)
+        .map_err(|e| ParseError::InvalidData {
+            offset: start,
+            message: format!("failed to read {}: {e}", tfc_path.display()),
+        })?;
+    decompress_bulk(&raw, flags, count, endianness)
 }
 
 fn expected_mip_bytes(format: TextureFormat, width: u32, height: u32) -> usize {
@@ -221,6 +362,15 @@ fn expected_mip_bytes(format: TextureFormat, width: u32, height: u32) -> usize {
 }
 
 pub fn read_texture(data: &[u8], package: &Package, export_index: usize) -> Result<IrTexture> {
+    read_texture_with_tfc(data, package, export_index, &[])
+}
+
+pub fn read_texture_with_tfc(
+    data: &[u8],
+    package: &Package,
+    export_index: usize,
+    extra_tfc_dirs: &[&Path],
+) -> Result<IrTexture> {
     let export = package
         .exports
         .get(export_index)
@@ -244,6 +394,18 @@ pub fn read_texture(data: &[u8], package: &Package, export_index: usize) -> Resu
     let format = resolve_format(&props)?;
     let _source_art = read_bulk_payload(&mut r)?;
 
+    let mut tfc_dirs: Vec<&Path> = extra_tfc_dirs.to_vec();
+    if let Some(dir) = package.source_dir.as_deref() {
+        tfc_dirs.push(dir);
+        if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            tfc_dirs.push(parent);
+        }
+    }
+    let tfc_name = resolve_tfc_name(&props, &package.names, endianness);
+    let tfc_path = tfc_name
+        .as_deref()
+        .and_then(|name| find_tfc_file(&tfc_dirs, name));
+
     let mip_count = r.read_i32()?;
     if !(0..=MAX_MIP_LEVELS).contains(&mip_count) {
         return Err(ParseError::InvalidData {
@@ -252,17 +414,67 @@ pub fn read_texture(data: &[u8], package: &Package, export_index: usize) -> Resu
         });
     }
 
-    // Cooked packages may keep only the lower mips inline (the top ones live
-    // in a `.tfc` or were dropped); decode the inline chain that remains.
+    // Cooked packages may keep only the lower mips inline while top mips live
+    // in a companion `.tfc`; stream external mips from `.tfc` when found,
+    // otherwise fall back cleanly to the remaining inline mips.
     let mut mips = Vec::with_capacity(mip_count as usize);
     let mut external = false;
-    for _ in 0..mip_count {
-        let payload = read_bulk_payload(&mut r)?;
+    let is_xbox360 = package.is_ut3_xbox360();
+    for mip_index in 0..mip_count {
+        let payload_entry = read_bulk_entry(&mut r)?;
         let width = r.read_i32()?;
         let height = r.read_i32()?;
-        let Some(mip_bytes) = payload.filter(|b| !b.is_empty()) else {
-            external = true;
-            continue;
+        let mip_bytes = match payload_entry {
+            BulkPayload::Unused => {
+                external = true;
+                continue;
+            }
+            BulkPayload::Inline(bytes) if !bytes.is_empty() => bytes,
+            BulkPayload::Inline(_) => {
+                external = true;
+                continue;
+            }
+            BulkPayload::External {
+                flags,
+                element_count,
+                size_on_disk,
+                offset_in_file,
+            } => {
+                let Some(path) = tfc_path.as_deref() else {
+                    tracing::warn!(
+                        texture = %export.object_name,
+                        mip = mip_index,
+                        tfc = tfc_name.as_deref().unwrap_or("<none>"),
+                        "UE3 .tfc file not found; falling back to inline lower mips"
+                    );
+                    external = true;
+                    continue;
+                };
+                match read_external_mip(
+                    path,
+                    flags,
+                    element_count,
+                    size_on_disk,
+                    offset_in_file,
+                    endianness,
+                ) {
+                    Ok(bytes) if !bytes.is_empty() => bytes,
+                    Ok(_) => {
+                        external = true;
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            texture = %export.object_name,
+                            mip = mip_index,
+                            error = %e,
+                            "UE3 .tfc streamed mip failed; falling back to inline lower mips"
+                        );
+                        external = true;
+                        continue;
+                    }
+                }
+            }
         };
         if width <= 0 || height <= 0 {
             return Err(ParseError::InvalidData {
@@ -271,7 +483,7 @@ pub fn read_texture(data: &[u8], package: &Package, export_index: usize) -> Resu
             });
         }
         let (width, height) = (width as u32, height as u32);
-        let mip_bytes = if package.reverse_bytes && package.header.version == 514 {
+        let mip_bytes = if is_xbox360 {
             match texture::xbox360::untile_xbox360(format, &mip_bytes, width, height) {
                 Ok(untiled) => untiled,
                 // Small tail mips (<= 16px) can share a packed mip tail.
@@ -425,6 +637,7 @@ mod tests {
             imports: Vec::new(),
             exports: vec![dummy_export(offset as usize)],
             reverse_bytes: false,
+            source_dir: None,
         };
 
         let texture = read_texture(&data, &package, 0).unwrap();
@@ -464,9 +677,111 @@ mod tests {
             imports: Vec::new(),
             exports: vec![dummy_export(offset as usize)],
             reverse_bytes: false,
+            source_dir: None,
         };
 
         let err = read_texture(&data, &package, 0).unwrap_err();
         assert!(matches!(err, ParseError::UnsupportedCompression { .. }));
+    }
+
+    #[test]
+    fn reads_external_tfc_mip_case_insensitively_ahead_of_inline_mips() {
+        use flate2::{write::ZlibEncoder, Compression};
+        use std::io::Write;
+
+        // 0=None 1=Format 2=ByteProperty 3=PF_DXT1 4=TextureFileCacheName 5=NameProperty 6=CharTextures
+        let ns = names(&[
+            "None",
+            "Format",
+            "ByteProperty",
+            "PF_DXT1",
+            "TextureFileCacheName",
+            "NameProperty",
+            "CharTextures",
+        ]);
+        let mut w = BinaryWriter::with_endianness(Endianness::Big);
+        let offset = w.position();
+        w.write_i32(0); // NetIndex
+        write_fname(&mut w, 1); // Format
+        write_fname(&mut w, 2); // ByteProperty
+        w.write_i32(8);
+        w.write_i32(0);
+        write_fname(&mut w, 3); // PF_DXT1
+        write_fname(&mut w, 4); // TextureFileCacheName
+        write_fname(&mut w, 5); // NameProperty
+        w.write_i32(8);
+        w.write_i32(0);
+        write_fname(&mut w, 6); // CharTextures
+        write_fname(&mut w, 0); // None
+
+        // Empty SourceArt bulk
+        w.write_u32(0);
+        w.write_i32(0);
+        w.write_i32(0);
+        w.write_i32(0);
+
+        // Prepare external 8x8 DXT1 mip (32 bytes = four 4x4 blocks), Zlib-compressed inside CHARTEXTURES.TFC.
+        let top_mip_raw = vec![0u8; 32];
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&top_mip_raw).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let tmp_dir =
+            std::env::temp_dir().join(format!("unrealizer_tfc_test_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let tmp = TempDir(tmp_dir);
+        let tfc_offset = 64u32;
+        let mut tfc_bytes = vec![0xAAu8; tfc_offset as usize];
+        tfc_bytes.extend_from_slice(&compressed);
+        std::fs::write(tmp.0.join("CHARTEXTURES.TFC"), &tfc_bytes).unwrap();
+
+        w.write_i32(2); // mip count: 1 external + 1 inline
+                        // Mip 0: external Zlib-compressed 8x8
+        w.write_u32(BULKDATA_STORE_IN_SEPARATE_FILE | BULKDATA_COMPRESSED_ZLIB);
+        w.write_i32(top_mip_raw.len() as i32);
+        w.write_i32(compressed.len() as i32);
+        w.write_i32(tfc_offset as i32);
+        w.write_i32(8);
+        w.write_i32(8);
+        // Mip 1: inline uncompressed 4x4 (8 bytes)
+        w.write_u32(0);
+        w.write_i32(8);
+        w.write_i32(8);
+        w.write_i32(-1);
+        w.write_bytes(&[0u8; 8]);
+        w.write_i32(4);
+        w.write_i32(4);
+
+        let data = w.into_bytes();
+        let mut header = dummy_header();
+        header.version = 512; // PS3 big-endian (RSX linear DXT, no Xbox untile)
+        let package = Package {
+            header,
+            names: ns.clone(),
+            imports: Vec::new(),
+            exports: vec![dummy_export(offset as usize)],
+            reverse_bytes: true,
+            source_dir: Some(tmp.0.clone()),
+        };
+
+        let tex = read_texture(&data, &package, 0).unwrap();
+        assert_eq!((tex.width, tex.height), (8, 8));
+        assert_eq!(tex.mips.len(), 2);
+
+        // When `.tfc` is absent (nor in parent folder), gracefully fall back to the 4x4 inline lower mip.
+        let missing_dir = tmp.0.join("nested").join("absent");
+        let fallback_pkg = Package {
+            source_dir: Some(missing_dir),
+            ..package
+        };
+        let fallback_tex = read_texture(&data, &fallback_pkg, 0).unwrap();
+        assert_eq!((fallback_tex.width, fallback_tex.height), (4, 4));
+        assert_eq!(fallback_tex.mips.len(), 1);
     }
 }

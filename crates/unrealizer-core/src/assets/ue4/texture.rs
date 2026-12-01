@@ -430,6 +430,7 @@ mod tests {
             imports: Vec::new(),
             exports: vec![dummy_export(offset as usize)],
             reverse_bytes: false,
+            source_dir: None,
         };
 
         let texture = read_texture(&data, &package, 0).unwrap();
@@ -472,6 +473,7 @@ mod tests {
             imports: Vec::new(),
             exports: vec![dummy_export(offset as usize)],
             reverse_bytes: false,
+            source_dir: None,
         };
 
         let texture = read_texture(&data, &package, 0).unwrap();
@@ -520,6 +522,7 @@ mod tests {
             imports: Vec::new(),
             exports: vec![dummy_export(offset as usize)],
             reverse_bytes: false,
+            source_dir: None,
         };
 
         let texture = read_texture(&data, &package, 0).unwrap();
@@ -550,6 +553,7 @@ mod tests {
             imports: Vec::new(),
             exports: vec![dummy_export(offset as usize)],
             reverse_bytes: false,
+            source_dir: None,
         };
         assert!(read_texture(&data, &package, 0).is_err());
     }
@@ -584,6 +588,7 @@ mod tests {
             imports: Vec::new(),
             exports: vec![dummy_export(offset as usize)],
             reverse_bytes: false,
+            source_dir: None,
         };
         let err = read_texture(&data, &package, 0).unwrap_err();
         assert!(matches!(err, ParseError::UnsupportedCompression { .. }));

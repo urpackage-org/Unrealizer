@@ -78,6 +78,7 @@ pub fn parse_static_mesh(
     // ---- FStaticMeshLODModel3 (LOD 0) ----
     skip_bulk_data(&mut r)?;
     let section_count = count(&mut r)?;
+    let is_ut3_xbox360 = pkg.is_ut3_xbox360();
     let mut sections = Vec::with_capacity(section_count);
     for _ in 0..section_count {
         let material = r.read_i32()?;
@@ -93,7 +94,7 @@ pub fn parse_static_mesh(
         if version >= 492 {
             let _index = r.read_i32()?;
         }
-        if version >= 514 {
+        if version >= 514 && !is_ut3_xbox360 {
             // f30: TArray<TArray<int>[2]>-like pairs; count of int pairs.
             let n = count(&mut r)?;
             r.skip(n as u64 * 8)?;
@@ -419,5 +420,145 @@ fn half(h: u16) -> f32 {
         0 => sign * frac * 2f32.powi(-24),
         31 => sign * f32::INFINITY,
         _ => sign * (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binary::{BinaryWriter, Endianness};
+    use crate::package::{
+        EngineGeneration, NameTableEntry, ObjectRef, PackageHeader, PACKAGE_FILE_TAG,
+    };
+
+    #[test]
+    fn parses_ut3_xbox360_v514_big_endian_without_section_f30() {
+        let mut w = BinaryWriter::with_endianness(Endianness::Big);
+        w.write_i32(0); // NetIndex
+        w.write_i32(0); // "None" terminator (index)
+        w.write_i32(0); // "None" terminator (number)
+        w.write_bytes(&[0u8; 28]); // Bounds: FBoxSphereBounds
+        w.write_i32(0); // BodySetup (null)
+                        // kDOPNodes: elem_size=0, count=0
+        w.write_i32(0);
+        w.write_i32(0);
+        // kDOPTriangles: elem_size=8, count=0
+        w.write_i32(8);
+        w.write_i32(0);
+        w.write_i32(16); // InternalVersion (< 17 -> no name array)
+        w.write_i32(1); // LOD count = 1
+
+        // LOD 0: FUntypedBulkData (unused -> skip payload)
+        w.write_u32(0x20);
+        w.write_i32(0);
+        w.write_i32(0);
+        w.write_i32(0);
+
+        // Sections: count = 1 (v514 UT3 Xbox 360 omits f30)
+        w.write_i32(1);
+        w.write_i32(0); // material
+        w.write_i32(0); // f10
+        w.write_i32(0); // f14
+        w.write_i32(1); // shadow
+        w.write_i32(0); // first_index
+        w.write_i32(1); // num_faces
+        w.write_i32(0); // first_vertex
+        w.write_i32(2); // last_vertex
+        w.write_i32(0); // index
+
+        // Vertex stream: 3 positions
+        w.write_i32(12); // vertex_size
+        w.write_i32(3); // num_verts
+        w.write_i32(12); // elem size
+        w.write_i32(3); // bulk count
+        for p in [[0.0f32, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]] {
+            w.write_f32(p[0]);
+            w.write_f32(p[1]);
+            w.write_f32(p[2]);
+        }
+
+        // UV stream: 1 set, full precision, 24 bytes per item (8 normals + 4 color + 8 uv)
+        w.write_i32(1); // num_uv
+        w.write_i32(20); // item_size
+        w.write_i32(3); // uv_verts
+        w.write_i32(1); // full precision
+        w.write_i32(20); // bulk elem size (8 + 4 + 8)
+        w.write_i32(3); // bulk count
+        for _ in 0..3 {
+            w.write_u32(0); // tangent
+            w.write_u32(0); // normal
+            w.write_u32(0); // color
+            w.write_f32(0.0);
+            w.write_f32(0.0);
+        }
+
+        // Shadow volume stream (version < 686)
+        w.write_i32(0); // item
+        w.write_i32(0); // n
+        w.write_i32(4); // bulk elem
+        w.write_i32(0); // bulk count
+
+        // Index stream: 3 u16 indices
+        w.write_i32(3); // num_verts
+        w.write_i32(2); // elem size
+        w.write_i32(3); // bulk count
+        w.write_u16(0);
+        w.write_u16(1);
+        w.write_u16(2);
+
+        let data = w.into_bytes();
+        let pkg = Package {
+            header: PackageHeader {
+                tag: PACKAGE_FILE_TAG,
+                generation: EngineGeneration::Ue3,
+                version: 514,
+                licensee_version: 0,
+                legacy_file_version: 0,
+                file_version_ue4: 0,
+                file_version_ue5: 0,
+                total_header_size: 0,
+                custom_versions: Vec::new(),
+                folder_name: "None".into(),
+                package_flags: 0,
+                name_count: 1,
+                name_offset: 0,
+                export_count: 1,
+                export_offset: 0,
+                import_count: 0,
+                import_offset: 0,
+                depends_offset: None,
+                guid: None,
+                generations: Vec::new(),
+                engine_version: None,
+                cooker_version: None,
+                compression_flags: None,
+                compressed_chunks: Vec::new(),
+                bulk_data_start_offset: 0,
+                soft_object_path_count: 0,
+                unversioned: false,
+            },
+            names: vec![NameTableEntry {
+                name: "None".into(),
+                ..Default::default()
+            }],
+            imports: Vec::new(),
+            exports: vec![ExportEntry {
+                class: ObjectRef::Null,
+                super_field: ObjectRef::Null,
+                archetype: ObjectRef::Null,
+                outer: ObjectRef::Null,
+                object_name: "SM_Xbox360".into(),
+                flags: 0,
+                serial_size: data.len() as i64,
+                serial_offset: 0,
+            }],
+            reverse_bytes: true,
+            source_dir: None,
+        };
+
+        let parsed = parse_static_mesh(&pkg, &pkg.exports[0], &data).unwrap();
+        assert_eq!(parsed.mesh.vertices.len(), 3);
+        assert_eq!(parsed.mesh.indices, vec![0, 1, 2]);
+        assert_eq!(parsed.mesh.sections.len(), 1);
     }
 }

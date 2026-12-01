@@ -60,7 +60,7 @@ fn kind_for(_package: &Package, class: &str) -> &'static str {
     if class.contains("MATERIAL") || class.contains("MATERIALINSTANCE") {
         return "material";
     }
-    if class.contains("SOUND") || class.contains("WAVE") || class.contains("SOUNDWAVE") {
+    if class.contains("SOUND") || class.contains("WAVE") || class.contains("MUSIC") {
         return "sound";
     }
     if class.contains("PALETTE") {

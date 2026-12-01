@@ -1,4 +1,4 @@
-//! UE3 material -> diffuse texture lookup.
+//! UE3 material -> diffuse and normal texture lookup.
 //!
 //! A `Material`'s `DiffuseColor` input is a tagged struct whose `Expression`
 //! points at a material-expression export; the diffuse texture is the first
@@ -6,7 +6,8 @@
 //! (`A`, `B`, `Input`, ...). When the graph yields nothing, the material's
 //! `ReferencedTextures` list is searched for a `_D`/`Diffuse` name. A
 //! `MaterialInstanceConstant` prefers a diffuse-looking texture parameter and
-//! otherwise defers to its `Parent`.
+//! otherwise defers to its `Parent`. Normal maps are found the same way
+//! from the `Normal` input, `normal`-named parameters and `_N` names.
 
 use crate::assets::common::{export_class_name, object_name, PkgReader};
 use crate::package::{ObjectRef, Package};
@@ -18,10 +19,47 @@ const MAX_DEPTH: usize = 8;
 /// Object reference of the diffuse texture of material `reference` (an
 /// export of `pkg`), if one can be found.
 pub fn diffuse_texture(pkg: &Package, data: &[u8], reference: i32) -> Option<i32> {
-    diffuse_ref(pkg, data, reference, 0)
+    channel_ref(pkg, data, reference, Channel::Diffuse, 0)
 }
 
-fn diffuse_ref(pkg: &Package, data: &[u8], reference: i32, depth: usize) -> Option<i32> {
+/// Object reference of the normal map of material `reference`, if any.
+pub fn normal_texture(pkg: &Package, data: &[u8], reference: i32) -> Option<i32> {
+    channel_ref(pkg, data, reference, Channel::Normal, 0)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Channel {
+    Diffuse,
+    Normal,
+}
+
+impl Channel {
+    /// The material input property.
+    fn input(self) -> &'static str {
+        match self {
+            Channel::Diffuse => "DiffuseColor",
+            Channel::Normal => "Normal",
+        }
+    }
+
+    /// Whether texture `reference` is named like this channel's texture.
+    fn looks_like(self, pkg: &Package, reference: i32) -> bool {
+        let name = object_name(pkg, ObjectRef::from_raw(reference)).to_ascii_lowercase();
+        let (suffix, word) = match self {
+            Channel::Diffuse => ("_d", "diffuse"),
+            Channel::Normal => ("_n", "normal"),
+        };
+        name.ends_with(suffix) || name.contains(word) || name.contains(&format!("{suffix}_"))
+    }
+}
+
+fn channel_ref(
+    pkg: &Package,
+    data: &[u8],
+    reference: i32,
+    channel: Channel,
+    depth: usize,
+) -> Option<i32> {
     if depth > MAX_DEPTH {
         return None;
     }
@@ -40,17 +78,21 @@ fn diffuse_ref(pkg: &Package, data: &[u8], reference: i32, depth: usize) -> Opti
                 _ => {}
             }
         }
+        let word = match channel {
+            Channel::Diffuse => "diffuse",
+            Channel::Normal => "normal",
+        };
         let pick = params.iter().find(|(name, tex)| {
-            name.to_ascii_lowercase().contains("diffuse") || looks_diffuse(pkg, *tex)
+            name.to_ascii_lowercase().contains(word) || channel.looks_like(pkg, *tex)
         });
         return pick
             .map(|(_, tex)| *tex)
-            .or_else(|| parent.and_then(|p| diffuse_ref(pkg, data, p, depth + 1)));
+            .or_else(|| parent.and_then(|p| channel_ref(pkg, data, p, channel, depth + 1)));
     }
 
     let mut referenced = Vec::new();
     for (tag, payload) in &tags {
-        if tag.name == "DiffuseColor" {
+        if tag.name == channel.input() {
             if let Some(found) = input_expression(pkg, payload)
                 .and_then(|e| texture_in_expression(pkg, data, e, depth + 1))
             {
@@ -60,11 +102,14 @@ fn diffuse_ref(pkg: &Package, data: &[u8], reference: i32, depth: usize) -> Opti
             referenced = obj_array(payload);
         }
     }
-    referenced
+    let named = referenced
         .iter()
         .copied()
-        .find(|&t| looks_diffuse(pkg, t))
-        .or_else(|| referenced.first().copied())
+        .find(|&t| channel.looks_like(pkg, t));
+    match channel {
+        Channel::Diffuse => named.or_else(|| referenced.first().copied()),
+        Channel::Normal => named,
+    }
 }
 
 /// Follow an expression graph to the first texture sample's `Texture`.
@@ -126,11 +171,6 @@ fn texture_parameters(pkg: &Package, payload: &[u8]) -> Vec<(String, i32)> {
         }
     }
     out
-}
-
-fn looks_diffuse(pkg: &Package, reference: i32) -> bool {
-    let name = object_name(pkg, ObjectRef::from_raw(reference)).to_ascii_lowercase();
-    name.ends_with("_d") || name.contains("diffuse") || name.contains("_d_")
 }
 
 pub(super) fn export_bytes<'a>(pkg: &Package, data: &'a [u8], reference: i32) -> Option<&'a [u8]> {

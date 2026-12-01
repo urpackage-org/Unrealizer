@@ -601,6 +601,7 @@ fn run_gltf_static_mesh(
         &[],
         &closure.materials,
         &closure.textures,
+        &closure.normal_textures,
         &bin_name,
         "textures",
     )
@@ -609,7 +610,12 @@ fn run_gltf_static_mesh(
         .with_context(|| format!("failed to write {}", gltf_path.display()))?;
     std::fs::write(output_dir.join(&bin_name), &doc.bin)?;
     let mut written = std::collections::HashSet::new();
-    for texture in closure.textures.iter().flatten() {
+    for texture in closure
+        .textures
+        .iter()
+        .chain(&closure.normal_textures)
+        .flatten()
+    {
         if written.insert(texture.name.clone()) {
             let png = encode_texture_png(texture).context("failed to encode texture PNG")?;
             std::fs::write(

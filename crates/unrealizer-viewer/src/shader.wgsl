@@ -1,0 +1,106 @@
+// Mesh + line shaders for the Unrealizer viewport.
+
+struct Frame {
+    view_proj: mat4x4<f32>,
+    // xyz = direction towards the key light (render space), w = mode
+    // mode: 0 lit, 1 unlit, 2 normals
+    light_dir: vec4<f32>,
+    eye: vec4<f32>,
+};
+
+struct Model {
+    model: mat4x4<f32>,
+    normal_matrix: mat4x4<f32>,
+};
+
+struct Material {
+    base_color: vec4<f32>,
+    // x = has texture, y = masked
+    flags: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(1) @binding(0) var<uniform> model: Model;
+@group(2) @binding(0) var<uniform> material: Material;
+@group(2) @binding(1) var base_tex: texture_2d<f32>;
+@group(2) @binding(2) var base_sampler: sampler;
+
+struct MeshIn {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+};
+
+struct MeshOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_mesh(v: MeshIn) -> MeshOut {
+    var out: MeshOut;
+    let world = model.model * vec4<f32>(v.position, 1.0);
+    out.clip = frame.view_proj * world;
+    out.world = world.xyz;
+    out.normal = (model.normal_matrix * vec4<f32>(v.normal, 0.0)).xyz;
+    out.uv = v.uv;
+    return out;
+}
+
+@fragment
+fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    var albedo = material.base_color;
+    if (material.flags.x > 0.5) {
+        albedo = albedo * textureSample(base_tex, base_sampler, in.uv);
+    }
+    if (material.flags.y > 0.5 && albedo.a < 0.5) {
+        discard;
+    }
+    var n = normalize(in.normal);
+    // Legacy meshes are two-sided and mirrored for display; light the side we see.
+    let to_eye = normalize(frame.eye.xyz - in.world);
+    if (dot(n, to_eye) < 0.0) {
+        n = -n;
+    }
+    let mode = frame.light_dir.w;
+    if (mode > 1.5) {
+        return vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0);
+    }
+    if (mode > 0.5) {
+        return vec4<f32>(albedo.rgb, 1.0);
+    }
+    let l = normalize(frame.light_dir.xyz);
+    let diffuse = max(dot(n, l), 0.0);
+    // Sky/ground hemisphere ambient, like the editor's default lighting.
+    let hemi = mix(vec3<f32>(0.18, 0.17, 0.16), vec3<f32>(0.42, 0.45, 0.52), n.z * 0.5 + 0.5);
+    let h = normalize(l + to_eye);
+    let spec = pow(max(dot(n, h), 0.0), 48.0) * 0.18;
+    let rim = pow(1.0 - max(dot(n, to_eye), 0.0), 3.0) * 0.12;
+    let color = albedo.rgb * (hemi + vec3<f32>(1.0, 0.97, 0.92) * diffuse * 0.85) + vec3<f32>(spec + rim);
+    return vec4<f32>(color, 1.0);
+}
+
+struct LineIn {
+    @location(0) position: vec3<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+struct LineOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) color: vec4<f32>,
+};
+
+@vertex
+fn vs_line(v: LineIn) -> LineOut {
+    var out: LineOut;
+    out.clip = frame.view_proj * vec4<f32>(v.position, 1.0);
+    out.color = v.color;
+    return out;
+}
+
+@fragment
+fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
+    return in.color;
+}

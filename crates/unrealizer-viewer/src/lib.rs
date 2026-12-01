@@ -1,0 +1,23 @@
+#![warn(clippy::all)]
+
+//! Unrealizer's 3D asset viewer: an Unreal-editor-styled egui + wgpu app.
+//!
+//! The pieces are separable so other tools can reuse them:
+//! - [`scene`]: renderer-agnostic meshes ([`ViewMesh`]) placed in a [`Scene`]
+//! - [`loaders`]: packages, UE1 `.3d` pairs and converted glTF → [`ViewMesh`]
+//! - [`viewport::Viewport`]: an embeddable 3D viewport widget over any [`Scene`]
+//! - [`theme`]: the editor look, for any egui tool that wants to match it
+//! - [`app::ViewerApp`]: the full browser + viewport + details application
+
+pub mod app;
+pub mod browser;
+pub mod camera;
+pub mod loaders;
+pub mod render;
+pub mod scene;
+pub mod theme;
+pub mod viewport;
+
+pub use app::ViewerApp;
+pub use scene::{Scene, SceneModel, ViewMesh};
+pub use viewport::Viewport;

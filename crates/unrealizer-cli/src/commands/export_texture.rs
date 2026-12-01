@@ -2,8 +2,6 @@ use std::path::Path;
 
 use anyhow::{anyhow, bail, Context};
 use unrealizer_core::assets;
-use unrealizer_core::assets::common::export_class_name;
-use unrealizer_core::assets::ue45;
 use unrealizer_core::export::texture as texture_export;
 use unrealizer_core::ir::IrTexture;
 use unrealizer_core::package::{EngineGeneration, Package};
@@ -22,6 +20,10 @@ pub fn run(
     all: bool,
     mip: usize,
 ) -> anyhow::Result<()> {
+    if super::ue45::using_game() {
+        let texture = super::ue45::read_texture(&super::ue45::load(package_path)?, object)?;
+        return write_mip(&texture, output, mip);
+    }
     let (package, raw) = Package::open(package_path)
         .with_context(|| format!("failed to open {}", package_path.display()))?;
 
@@ -37,17 +39,7 @@ pub fn run(
 
     let texture = match (object, package.header.generation) {
         (name, EngineGeneration::Ue4 | EngineGeneration::Ue5) => {
-            let export = match name {
-                Some(n) => &package.exports[resolve_export(&package, n)?],
-                None => package
-                    .exports
-                    .iter()
-                    .find(|e| export_class_name(&package, e) == "Texture2D")
-                    .context("no Texture2D export in this package")?,
-            };
-            let ubulk = std::fs::read(package_path.with_extension("ubulk")).ok();
-            ue45::texture::read_texture(&package, export, &raw, ubulk.as_deref())
-                .with_context(|| format!("failed to decode texture {:?}", export.object_name))?
+            super::ue45::read_texture(&super::ue45::load(package_path)?, name)?
         }
         (Some(name), _) => {
             let index = resolve_export(&package, name)?;
@@ -62,6 +54,11 @@ pub fn run(
         ),
     };
 
+    write_mip(&texture, output, mip)
+}
+
+/// Writes one mip level as PNG/TGA/EXR (by `output`'s extension).
+fn write_mip(texture: &IrTexture, output: &Path, mip: usize) -> anyhow::Result<()> {
     let level = texture.mips.get(mip).ok_or_else(|| {
         anyhow!(
             "mip level {mip} out of range: texture has {} level(s)",

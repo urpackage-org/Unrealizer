@@ -1,8 +1,7 @@
 use std::path::Path;
 
 use anyhow::{bail, Context};
-use unrealizer_core::assets::common::export_class_name;
-use unrealizer_core::assets::{ue2, ue45};
+use unrealizer_core::assets::ue2;
 use unrealizer_core::export::{fbx, gltf};
 use unrealizer_core::ir::IrCharacter;
 use unrealizer_core::package::{EngineGeneration, Package};
@@ -10,29 +9,22 @@ use unrealizer_core::package::{EngineGeneration, Package};
 /// Export a standalone mesh (UE2 static mesh; cooked UE4/UE5 static or skeletal mesh) to FBX 7.4 or glTF 2.0.
 /// Format follows the output extension (`.gltf` / `.fbx`, default FBX).
 pub fn run(package_path: &Path, output: &Path) -> anyhow::Result<()> {
-    let (package, raw) = Package::open(package_path)
-        .with_context(|| format!("failed to open {}", package_path.display()))?;
-
-    let mesh = match package.header.generation {
-        EngineGeneration::Ue2 => ue2::read_static_mesh(&package, &raw)
-            .with_context(|| format!("failed to read static mesh from {}", package_path.display()))?,
-        EngineGeneration::Ue4 | EngineGeneration::Ue5 => {
-            let ubulk = std::fs::read(package_path.with_extension("ubulk")).ok();
-            let found = package.exports.iter().find_map(|e| {
-                let class = export_class_name(&package, e);
-                matches!(class.as_str(), "StaticMesh" | "SkeletalMesh").then_some((e, class))
-            });
-            let (export, class) = found.context("no StaticMesh or SkeletalMesh export in this package")?;
-            if class == "SkeletalMesh" {
-                ue45::skeletal_mesh::read_skeletal_mesh(&package, export, &raw, ubulk.as_deref())
-            } else {
-                ue45::static_mesh::read_static_mesh(&package, export, &raw, ubulk.as_deref())
+    let mesh = if super::ue45::using_game() {
+        super::ue45::read_mesh(&super::ue45::load(package_path)?)?
+    } else {
+        let (package, raw) = Package::open(package_path)
+            .with_context(|| format!("failed to open {}", package_path.display()))?;
+        match package.header.generation {
+            EngineGeneration::Ue2 => ue2::read_static_mesh(&package, &raw).with_context(|| {
+                format!("failed to read static mesh from {}", package_path.display())
+            })?,
+            EngineGeneration::Ue4 | EngineGeneration::Ue5 => {
+                super::ue45::read_mesh(&super::ue45::load(package_path)?)?
             }
-            .with_context(|| format!("failed to read {class} from {}", package_path.display()))?
+            other => bail!(
+                "mesh export for {other} via this command is not implemented yet (UE2 and UE4/UE5 meshes; use `export` for UE1-3 characters)"
+            ),
         }
-        other => bail!(
-            "mesh export for {other} via this command is not implemented yet (UE2 and UE4/UE5 static meshes; use `export` for UE1-3 characters)"
-        ),
     };
 
     let ext = output

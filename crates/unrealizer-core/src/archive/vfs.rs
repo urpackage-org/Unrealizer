@@ -39,6 +39,36 @@ pub struct LoadedPackage {
     pub zen: bool,
 }
 
+impl LoadedPackage {
+    /// Loads a package from disk: `.uasset`/`.umap` (+ `.uexp`, `.ubulk`
+    /// beside it), or a zen package extracted from an IoStore container
+    /// (class names then need the game's `global.utoc`: use [`GameFiles`]).
+    pub fn open(path: &Path) -> Result<Self> {
+        let bulk = std::fs::read(path.with_extension("ubulk")).ok();
+        let head = std::fs::read(path)?;
+        if is_zen_package(&head) {
+            let z = parse_zen(&head, None)?;
+            return Ok(Self {
+                path: path.display().to_string(),
+                package: z.package,
+                data: head,
+                bulk,
+                legacy_offset_delta: z.legacy_offset_delta,
+                zen: true,
+            });
+        }
+        let (package, data) = Package::open(path)?;
+        Ok(Self {
+            path: path.display().to_string(),
+            package,
+            data,
+            bulk,
+            legacy_offset_delta: 0,
+            zen: false,
+        })
+    }
+}
+
 pub struct GameFiles {
     archives: Vec<(PathBuf, Archive)>,
     /// Lower-cased path -> entry.

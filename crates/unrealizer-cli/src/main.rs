@@ -27,6 +27,17 @@ struct Cli {
     #[arg(long, global = true, value_name = "FILE")]
     usmap: Option<PathBuf>,
 
+    /// Read UE4/UE5 assets from inside a game's archives: a Content/Paks
+    /// folder, a game install, or one .pak/.utoc. Package arguments are then
+    /// paths inside it (/Game/..., Content/..., or a unique suffix).
+    #[arg(long, global = true, value_name = "DIR|PAK")]
+    game: Option<PathBuf>,
+
+    /// AES-256 key for encrypted .pak/.utoc (hex or base64). Also
+    /// UNREALIZER_AES_KEY.
+    #[arg(long, global = true, value_name = "KEY")]
+    aes_key: Option<String>,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -59,9 +70,6 @@ enum Command {
         /// .pak/.utoc only: keep paths containing this text
         #[arg(long)]
         filter: Option<String>,
-        /// AES-256 key for encrypted .pak/.utoc (hex or base64; or set UNREALIZER_AES_KEY)
-        #[arg(long)]
-        aes_key: Option<String>,
     },
     /// Dump package header metadata
     Info { package: PathBuf },
@@ -215,6 +223,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(p) = &cli.usmap {
         unrealizer_core::assets::ue45::usmap::set_default_path(p.clone());
     }
+    commands::ue45::set_source(cli.game.clone(), cli.aes_key.clone());
     let Some(command) = cli.command else {
         print_start();
         return Ok(());
@@ -229,7 +238,6 @@ fn main() -> anyhow::Result<()> {
             output,
             list,
             filter,
-            aes_key,
         } => {
             let output = output.unwrap_or_else(|| {
                 let stem = container
@@ -239,7 +247,7 @@ fn main() -> anyhow::Result<()> {
                 PathBuf::from(format!("{stem}_files"))
             });
             if container.is_dir() || unrealizer_core::archive::vfs::is_archive(&container) {
-                let key = commands::unpack::aes_key(aes_key.as_deref())?;
+                let key = commands::unpack::aes_key(cli.aes_key.as_deref())?;
                 commands::unpack::run_archives(
                     std::slice::from_ref(&container),
                     &output,

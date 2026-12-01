@@ -112,6 +112,7 @@ fn build_mesh(name: &str, base: &MeshBase, lod: bool) -> Result<IrSkeletalMesh> 
             .map(|m| IrMeshMaterial {
                 poly_flags: m.poly_flags,
                 texture_ref: texture_ref(base, m.texture_index),
+                skin_index: m.texture_index,
             })
             .collect();
     } else {
@@ -123,6 +124,7 @@ fn build_mesh(name: &str, base: &MeshBase, lod: bool) -> Result<IrSkeletalMesh> 
                 materials.push(IrMeshMaterial {
                     poly_flags: 0,
                     texture_ref: texture_ref(base, t.texture_index),
+                    skin_index: t.texture_index,
                 });
                 materials.len() - 1
             });

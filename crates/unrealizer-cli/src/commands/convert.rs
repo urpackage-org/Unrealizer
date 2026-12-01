@@ -367,6 +367,7 @@ fn run_gltf_closure(
             &data,
             asset,
             &skin_refs,
+            &unrealizer_core::convert::map::default_search_dirs(source, &[]),
         )
     } else {
         load_ue2_closure(

@@ -17,7 +17,7 @@
 //! and FBX exporters treat influence-less meshes as static, so this reader
 //! plugs straight into both without any skin data.
 
-use crate::assets::common::{export_reader, PkgReader, ensure_count};
+use crate::assets::common::{ensure_count, export_reader, PkgReader};
 use crate::error::{ParseError, Result};
 use crate::ir::{IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrVertex};
 use crate::package::{ExportEntry, Package};
@@ -120,12 +120,19 @@ pub(super) fn parse_static_mesh(
     // Collision reference object (f108) — dropped.
     let _f108 = r.read_compact_index()?;
 
-    let mut mesh = build_mesh(export, &sections, &vertices, uvs.first().map(|v| &**v), &indices)?;
+    let mut mesh = build_mesh(
+        export,
+        &sections,
+        &vertices,
+        uvs.first().map(|v| &**v),
+        &indices,
+    )?;
     // One material slot per section (section i -> material i).
     mesh.materials = (0..sections.len())
         .map(|i| IrMeshMaterial {
             poly_flags: 0,
             texture_ref: section_materials.get(i).copied().unwrap_or(0),
+            skin_index: i as i32,
         })
         .collect();
     Ok(mesh)
@@ -183,7 +190,6 @@ fn build_mesh(
     // Keep the full index buffer so standalone-mesh export can address it.
     mesh.indices = indices.to_vec();
 
-
     if mesh.vertices.is_empty() {
         return Err(ParseError::InvalidData {
             offset: 0,
@@ -195,7 +201,10 @@ fn build_mesh(
 }
 /// The `Material` object ref (raw package index) of each `Materials` entry.
 fn materials_from_props(pkg: &Package, props: &[crate::assets::common::Ue12Property]) -> Vec<i32> {
-    let Some(list) = props.iter().find(|p| p.name == "Materials" && p.type_id == 9) else {
+    let Some(list) = props
+        .iter()
+        .find(|p| p.name == "Materials" && p.type_id == 9)
+    else {
         return Vec::new();
     };
     let mut r = PkgReader::new(&list.value, pkg);

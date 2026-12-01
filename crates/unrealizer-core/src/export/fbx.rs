@@ -523,6 +523,7 @@ mod tests {
         mesh.materials.push(crate::ir::IrMeshMaterial {
             poly_flags: 0,
             texture_ref: 0,
+            skin_index: 0,
         });
         mesh
     }

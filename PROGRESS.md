@@ -58,7 +58,9 @@ UT2004 first.
   glTF morph targets plus one `weights` animation per `AnimSeq`. CLI:
   `convert <pkg.u> --asset <Mesh> --to gltf [--skins <utx>] -o <dir>`. All
   542 meshes in UT99 `BotPack.u`, `UnrealShare.u` and `UnrealI.u` convert;
-  outputs pass the Khronos glTF validator with 0 errors.
+  outputs pass the Khronos glTF validator with 0 errors. Player models
+  (Soldier, Commando, ...) get their skins from the player class
+  (`DefaultSkinName`), with the skin package found in `Textures/`.
 - **UT99 maps** (in progress): `convert <Map.unr> --to gltf [--search <dir>] -o <dir>`
   writes `<Map>.gltf/.bin`, `textures/*.png` and `map.json`. BSP polygons
   (visible surfaces only) become one world mesh with per-texture materials;

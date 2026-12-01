@@ -124,9 +124,14 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
 - **UE1 vertex-mesh triangles must be re-wound for glTF.** With the exporter's
   Y/Z swap, raw winding gives negative signed volume on 50 of 50 `UPak.u`
   meshes; swapping corners 0 and 1 fixes it.
-- **UT99 player models carry no mesh textures.** `Soldier` and friends get
-  their skins from the class defaults (`MultiSkins`) and `*Skins.utx`
-  packages, so their slots stay unresolved unless named explicitly.
+- **UT99 player models carry no mesh textures.** The player class whose
+  `Mesh` default is the model (`TMale2` for `Soldier`) names the skin in
+  `DefaultSkinName` ("SoldierSkins.blkt"), and the game script assigns
+  `<skin><n>` per slot, with face variants like `blkt4Malcom`. The converter
+  does the same: slot texture index *i* draws `Blkt<i+k>` (k = 0 or 1,
+  whichever resolves more), loading the skin package from the `Textures`
+  folder. Soldier, Commando, FCommando, SGirl and Boss come out fully
+  textured. Classes that set `MultiSkins`/`Skin` instead are honoured too.
 
 ## UE1 maps (`.unr`)
 

@@ -76,6 +76,10 @@ pub struct IrMeshMaterial {
     /// Package index of the referenced texture object (0 = none). Resolved into
     /// `IrTexture` during the material/texture phase.
     pub texture_ref: i32,
+    /// Which entry of an actor's skin list (UE1 `MultiSkins`, UE2 `Skins`)
+    /// replaces this slot's texture: the UE1 mesh texture index, else the
+    /// slot index.
+    pub skin_index: i32,
 }
 
 /// A contiguous run of indices sharing one material slot.

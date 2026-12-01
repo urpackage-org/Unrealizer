@@ -430,6 +430,7 @@ fn build_mesh(
         .map(|m| IrMeshMaterial {
             poly_flags: m.poly_flags,
             texture_ref: textures.get(m.texture_index as usize).copied().unwrap_or(0),
+            skin_index: m.texture_index,
         })
         .collect();
 

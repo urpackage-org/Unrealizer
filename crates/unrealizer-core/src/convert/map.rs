@@ -34,6 +34,12 @@ impl PackageSearch {
         }
     }
 
+    /// Load the package called `name` and hand it over (not cached).
+    pub fn take(&mut self, name: &str) -> Option<(Package, Vec<u8>)> {
+        self.get(name)?;
+        self.cache.remove(&name.to_ascii_lowercase()).flatten()
+    }
+
     /// Load (once) the package called `name`, or `None` when no search
     /// directory holds it or it fails to parse.
     pub fn get(&mut self, name: &str) -> Option<&(Package, Vec<u8>)> {

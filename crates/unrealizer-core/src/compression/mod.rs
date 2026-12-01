@@ -9,10 +9,12 @@
 mod flags;
 mod lzo;
 mod lzx;
+pub mod named;
 pub mod uz2;
 mod zlib;
 
 pub use flags::CompressionCodec;
+pub use named::decompress_named;
 
 use crate::error::{ParseError, Result};
 

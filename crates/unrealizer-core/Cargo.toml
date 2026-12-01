@@ -19,5 +19,10 @@ texpresso = "2.0"
 image = { version = "0.25", default-features = false, features = ["png", "tga"] }
 exr = "1.74"
 color_quant = "2.0"
+aes = "0.8"
+oozextract = "0.5"
+lz4_flex = "0.11"
+ruzstd = "0.9.1"
+base64 = "0.22"
 
 [dev-dependencies]

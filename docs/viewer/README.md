@@ -87,6 +87,23 @@ mixer from [docs/character-mixer.md](../character-mixer.md) as a panel.
 
 ![MercFemaleB with EgyptFemaleA head and arms, crouching](character-builder.png)
 
+## Map Builder
+
+The **🗺 Map Builder** tab (also under Tools) lays out a map: carve rooms,
+add blocks, pillars, ramps and stairs, drop in meshes or cropped pieces of
+maps from any game the viewer reads, and place player starts, pickups and
+lights. It exports an UnrealEd `.t3d` for UT99 or UT2004 plus a glTF scene.
+Details and limits: [docs/map-builder.md](../map-builder.md).
+
+![Map Builder with the stairs selected](map-builder.png)
+
+## Photo Mode
+
+The **📷 Photo** tab makes showcase renders: shot presets, poses, styled or
+HDRI backgrounds, a map to stand in, lighting presets, bloom/outline/looks,
+titles and logos, high-res PNG. `unrealizer render` does the same from a
+script. See [photo-mode.md](photo-mode.md).
+
 ## Weapon Builder
 
 The **🔫 Weapon Builder** tab (also under Tools) is the weapon mixer from

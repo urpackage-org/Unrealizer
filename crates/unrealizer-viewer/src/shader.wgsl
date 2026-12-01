@@ -6,6 +6,13 @@ struct Frame {
     // mode: 0 lit, 1 unlit, 2 normals
     light_dir: vec4<f32>,
     eye: vec4<f32>,
+    // rgb = key colour x intensity, w = specular strength
+    key: vec4<f32>,
+    // rgb = sky ambient, w = toon bands (0 = smooth)
+    sky: vec4<f32>,
+    ground: vec4<f32>,
+    // rgb = rim colour x intensity
+    rim: vec4<f32>,
 };
 
 struct Model {
@@ -15,7 +22,7 @@ struct Model {
 
 struct Material {
     base_color: vec4<f32>,
-    // x = has texture, y = masked
+    // x = has texture, y = masked, z = one-sided (by normal)
     flags: vec4<f32>,
 };
 
@@ -61,6 +68,9 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     var n = normalize(in.normal);
     // Legacy meshes are two-sided and mirrored for display; light the side we see.
     let to_eye = normalize(frame.eye.xyz - in.world);
+    if (material.flags.z > 0.5 && dot(n, to_eye) < 0.0) {
+        discard;
+    }
     if (dot(n, to_eye) < 0.0) {
         n = -n;
     }
@@ -72,13 +82,19 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
         return vec4<f32>(albedo.rgb, 1.0);
     }
     let l = normalize(frame.light_dir.xyz);
-    let diffuse = max(dot(n, l), 0.0);
+    var diffuse = max(dot(n, l), 0.0);
+    var spec = pow(max(dot(n, normalize(l + to_eye)), 0.0), 48.0) * frame.key.w;
+    var rim = pow(1.0 - max(dot(n, to_eye), 0.0), 3.0);
+    let bands = frame.sky.w;
+    if (bands > 0.5) {
+        // Cel shading: hard light bands, a hard highlight and a hard rim.
+        diffuse = min(floor(diffuse * bands + 0.5) / bands, 1.0);
+        spec = step(0.5, spec / max(frame.key.w, 1e-4) * 4.0) * frame.key.w;
+        rim = step(0.55, rim);
+    }
     // Sky/ground hemisphere ambient, like the editor's default lighting.
-    let hemi = mix(vec3<f32>(0.18, 0.17, 0.16), vec3<f32>(0.42, 0.45, 0.52), n.z * 0.5 + 0.5);
-    let h = normalize(l + to_eye);
-    let spec = pow(max(dot(n, h), 0.0), 48.0) * 0.18;
-    let rim = pow(1.0 - max(dot(n, to_eye), 0.0), 3.0) * 0.12;
-    let color = albedo.rgb * (hemi + vec3<f32>(1.0, 0.97, 0.92) * diffuse * 0.85) + vec3<f32>(spec + rim);
+    let hemi = mix(frame.ground.rgb, frame.sky.rgb, n.z * 0.5 + 0.5);
+    let color = albedo.rgb * (hemi + frame.key.rgb * diffuse) + vec3<f32>(spec) + frame.rim.rgb * rim;
     return vec4<f32>(color, 1.0);
 }
 

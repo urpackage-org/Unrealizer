@@ -210,9 +210,6 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
             ))
         }
         EngineGeneration::Ue4 | EngineGeneration::Ue5 => load_ue45(path, object, source),
-        other => bail!(
-            "{other} mesh preview is not implemented yet (the core has no {other} mesh reader)"
-        ),
     }
 }
 
@@ -339,6 +336,15 @@ fn load_map(path: &Path, pkg: &Package, data: &[u8], source: String) -> anyhow::
         v.influences.clear();
     }
     let mut view = ViewMesh::from_ir(&merged, AssetKind::Map, source, &map.textures);
+    view.spawns = map
+        .actors
+        .iter()
+        .filter(|(a, _)| a.class.contains("PlayerStart"))
+        .map(|(a, _)| crate::scene::Spawn {
+            position: Vec3::from(a.location),
+            yaw: a.rotation[1] as f32 * std::f32::consts::TAU / 65536.0,
+        })
+        .collect();
     // Name slots after their textures even when the texture didn't resolve.
     for (slot, (name, _)) in map.texture_status.iter().enumerate() {
         if let Some(m) = view.materials.get_mut(slot) {
@@ -449,6 +455,7 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                 base_color: pbr.base_color_factor(),
                 texture,
                 masked: matches!(m.alpha_mode(), gltf::material::AlphaMode::Mask),
+                one_sided: false,
             }
         })
         .collect();
@@ -485,6 +492,7 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
         sections: Vec::new(),
         materials,
         bones: Vec::new(),
+        spawns: Vec::new(),
         animation_names: doc
             .animations()
             .enumerate()

@@ -573,6 +573,7 @@ mod tests {
             textures: c.textures.clone(),
             texture_status: Vec::new(),
             collision: Vec::new(),
+            normal_textures: Vec::new(),
             hulls: vec![crate::assets::ue3::static_mesh::ConvexHull {
                 vertices: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
                 triangles: vec![[0, 1, 2], [0, 3, 1], [0, 2, 3], [1, 3, 2]],

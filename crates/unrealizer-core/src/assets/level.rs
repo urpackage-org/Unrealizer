@@ -74,11 +74,11 @@ pub fn read_level_with_defaults(
         actor_refs.push(ObjectRef::from_raw(r.read_compact_index()?));
     }
     for _ in 0..4 {
-        crate::package::primitives::read_fstring_compact(r.reader_mut())?; // Protocol, Host, Map, Portal
+        r.read_fstring()?; // Protocol, Host, Map, Portal
     }
     let options = ensure_count(r.read_compact_index()?, "url options")?;
     for _ in 0..options {
-        crate::package::primitives::read_fstring_compact(r.reader_mut())?;
+        r.read_fstring()?;
     }
     let _port = r.read_i32()?;
     let _valid = r.read_i32()?;
@@ -117,6 +117,7 @@ pub fn read_actor(
     skip_state_frame(&mut r, export)?;
     let props = read_property_list_ue12(&mut r, pkg)?;
     let mut a = IrActor::new(export.object_name.clone(), export_class_name(pkg, export));
+
     for (package, p) in &defaults {
         apply_actor_prop(&mut a, package.as_deref(), p);
     }
@@ -146,13 +147,51 @@ fn apply_actor_prop(a: &mut IrActor, package: Option<&str>, p: &Ue12Property) {
             a.static_mesh_package = package.map(str::to_string);
         }
         "Skin" if local => a.skin = p.as_object().filter(|o| !o.is_null()),
-        "Skins" if local && p.array_index == 0 && a.skin.is_none() => {
-            a.skin = p.as_object().filter(|o| !o.is_null())
+        "Skins" if local => {
+            a.skins = object_array(p);
+            if a.skin.is_none() {
+                a.skin = a.skins.iter().find(|(i, _)| *i == 0).map(|(_, o)| *o);
+            }
+        }
+        "MultiSkins" if local => {
+            if let Some(o) = p.as_object().filter(|o| !o.is_null()) {
+                a.skins.retain(|(i, _)| *i != p.array_index);
+                a.skins.push((p.array_index, o));
+            }
         }
         "DrawType" => a.draw_type = p.as_u8(),
         "bHidden" => a.hidden = p.bool_value,
         _ => {}
     }
+}
+
+/// The non-null entries of an object property as `(slot, object)`: a UE2
+/// dynamic array (type 9: count, then object references) or one
+/// static-array element.
+fn object_array(p: &Ue12Property) -> Vec<(u32, ObjectRef)> {
+    const PROP_ARRAY: u8 = 9;
+    if p.type_id != PROP_ARRAY {
+        return p
+            .as_object()
+            .filter(|o| !o.is_null())
+            .map(|o| vec![(p.array_index, o)])
+            .unwrap_or_default();
+    }
+    let mut r = crate::binary::BinaryReader::new(&p.value);
+    let read = |r: &mut crate::binary::BinaryReader| {
+        if p.int32_indices {
+            r.read_i32().ok()
+        } else {
+            crate::package::compact_index::read_compact_index(r).ok()
+        }
+    };
+    let Some(count) = read(&mut r) else {
+        return Vec::new();
+    };
+    (0..count.clamp(0, 64) as u32)
+        .map_while(|i| read(&mut r).map(|raw| (i, ObjectRef::from_raw(raw))))
+        .filter(|(_, o)| !o.is_null())
+        .collect()
 }
 
 /// Read a UE1 `Class` export's default properties.
@@ -329,6 +368,9 @@ pub fn read_model_polys(
         if ue2 {
             r.skip(16)?; // ExclusiveSphereBound
         }
+        if pkg.header.is_unreal2() {
+            r.skip(16)?; // Unreal II: 16 more bytes (zero in the samples)
+        }
         r.skip(2)?; // iZone[2] (bytes)
         let num_vertices = r.read_u8()?;
         r.skip(8)?; // iLeaf[2]
@@ -441,4 +483,38 @@ fn read_vector_array(r: &mut PkgReader<'_>) -> Result<Vec<[f32; 3]>> {
         out.push([v.x, v.y, v.z]);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn object_array_decodes_compact_and_int32_dynamic_arrays() {
+        let compact = Ue12Property {
+            name: "Skins".into(),
+            type_id: 9,
+            struct_name: None,
+            array_index: 0,
+            // count=2, refs=[0 (null), -5 (0x85)]
+            value: vec![0x02, 0x00, 0x85],
+            bool_value: false,
+            int32_indices: false,
+        };
+        assert_eq!(object_array(&compact), vec![(1, ObjectRef::from_raw(-5))]);
+
+        let mut i32_bytes = Vec::new();
+        i32_bytes.extend_from_slice(&2i32.to_le_bytes());
+        i32_bytes.extend_from_slice(&(-12i32).to_le_bytes());
+        i32_bytes.extend_from_slice(&300i32.to_le_bytes());
+        let uc2 = Ue12Property {
+            value: i32_bytes,
+            int32_indices: true,
+            ..compact
+        };
+        assert_eq!(
+            object_array(&uc2),
+            vec![(0, ObjectRef::from_raw(-12)), (1, ObjectRef::from_raw(300)),]
+        );
+    }
 }

@@ -21,7 +21,6 @@ use crate::codecs::texture::{
 };
 use crate::error::{ParseError, Result};
 use crate::ir::{IrTexture, IrTextureMip};
-use crate::package::primitives::read_fstring_compact;
 use crate::package::{EngineGeneration, ExportEntry, ObjectRef, Package};
 
 // UE1/UE2 `EPropType` ids (`info & 0xF`), mirrored from `common::skip_property_list`.
@@ -130,6 +129,11 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
     // USize/VSize (i32) and UBits/VBits (byte). Read every mip's raw bytes
     // first (without decoding) so the format can be inferred from the base
     // mip's byte count when the `Format` property is absent.
+    // Unreal II writes one extra byte (a copy of `TextureType`) between the
+    // property list and the mip array.
+    if pkg.header.is_unreal2() {
+        r.read_u8()?;
+    }
     let mip_count = ensure_count(r.read_array_count()?, "mipmaps")?;
     let mut raw_mips: Vec<(Vec<u8>, u32, u32)> = Vec::with_capacity(mip_count);
     for _ in 0..mip_count {
@@ -151,6 +155,13 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
         raw_mips.push((indices, width, height));
     }
 
+    // Some packages ship the top mips with no data (UC1 Xbox textures,
+    // UT2004 DemoPlayerSkins); like UEViewer, start at the first mip that
+    // has bytes.
+    let first_full = raw_mips
+        .iter()
+        .position(|(bytes, _, _)| !bytes.is_empty())
+        .unwrap_or(0);
     // Resolve the pixel format. When the `Format` property is absent — common
     // in real UE2/UC2 packages, where the editor omits it and the data size is
     // the only reliable signal — infer it from the base mip's byte count.
@@ -158,7 +169,7 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
         Some(f) => f,
         None => {
             let (base_len, base_w, base_h) = raw_mips
-                .first()
+                .get(first_full)
                 .map(|(l, w, h)| (l.len(), *w, *h))
                 .ok_or(ParseError::InvalidData {
                     offset: 0,
@@ -189,7 +200,7 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
     };
 
     let mut texture = IrTexture::new(export.object_name.clone());
-    for (indices, width, height) in raw_mips {
+    for (indices, width, height) in raw_mips.into_iter().skip(first_full) {
         let pixels = decode_texture_data(
             format,
             &indices,
@@ -238,7 +249,7 @@ fn read_texture_props(r: &mut PkgReader<'_>, pkg: &Package) -> Result<TexturePro
     let mut props = TextureProps::default();
 
     loop {
-        let name = read_fname_text(r, pkg)?;
+        let name = r.read_tag_name(pkg)?;
         if name.eq_ignore_ascii_case("none") {
             return Ok(props);
         }
@@ -316,7 +327,7 @@ fn skip_property_value(r: &mut PkgReader<'_>, type_id: u8, data_size: i32) -> Re
             Ok(())
         }
         PROP_STRING | PROP_STR => {
-            read_fstring_compact(r.reader_mut())?;
+            r.read_fstring()?;
             Ok(())
         }
         PROP_STRUCT | PROP_FIXED_ARRAY => r.skip(data_size as u64),

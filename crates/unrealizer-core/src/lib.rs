@@ -18,6 +18,7 @@ pub mod error;
 pub mod export;
 pub mod games;
 pub mod ir;
+pub mod mapbuild;
 pub mod mixer;
 pub mod package;
 pub mod recipe_file;

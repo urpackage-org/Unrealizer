@@ -38,10 +38,12 @@ cargo run -p unrealizer-cli -- pack-sound <a.wav b.ogg> --to ut99|ut2004 -o Pkg.
 cargo run -p unrealizer-cli -- mix <recipe.json> -o <out-dir> [--install <dir>]  # Character part mixer (docs/character-mixer.md); weapon recipes: docs/weapon-mixer.md
 cargo run -p unrealizer-cli -- weapon-info <pkg> [--class <C>|--asset <Mesh>]  # Weapon part split
 cargo run -p unrealizer-cli -- print <pkg|.gltf|recipe.json> [--anim A --frame N] [--height MM] [--base round] -o out.3mf  # 3D print (docs/3d-printing.md)
+cargo run -p unrealizer-cli -- build-map <map.json>|--starter DM-X -o <out-dir> [--game ut99|ut2004]  # Map builder -> UnrealEd .t3d + glTF (docs/map-builder.md)
 cargo run -p unrealizer-cli -- games [<dir>...]                  # Detected game installs + install support
 cargo run -p unrealizer-cli -- recipe check|gallery ...          # Shareable recipes (docs/recipes/README.md)
 cargo run -p unrealizer-cli -- batch <dir> -o <out-dir> [--check] [--search <dir>]  # Whole install/mod folder -> glTF/PNG/WAV + batch-report.json (docs/batch.md)
 cargo run --release -p unrealizer-viewer -- [folder|package|.gltf]  # 3D viewer GUI (docs/viewer)
+cargo run --release -p unrealizer-cli -- render <asset> [--recipe r.json] [--style neon] -o shot.png  # Photo-mode render (docs/viewer/photo-mode.md)
 cargo run -p unrealizer-cli -- script extract <Pkg.u> -o <dir>   # UnrealScript source out of a package (docs/unrealscript.md)
 python3 -m unittest discover blender/tests     # Blender add-on (blender/README.md); blender_smoke.py runs it in Blender
 python3 scripts/probe-package.py <package>     # Raw header/tables (does not use our parser)

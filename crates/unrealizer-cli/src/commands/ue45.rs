@@ -173,6 +173,7 @@ pub fn convert_map(source: &Path, output: &Path) -> Result<()> {
         &actors,
         &[],
         &[],
+        &[],
         &bin,
         "textures",
     )

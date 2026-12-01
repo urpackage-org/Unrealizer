@@ -10,6 +10,7 @@ use eframe::egui_wgpu::{self, wgpu};
 use glam::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
+use crate::anim::Pose;
 use crate::camera::OrbitCamera;
 use crate::scene::{Scene, ViewImage, ViewMesh};
 
@@ -151,6 +152,7 @@ pub struct ViewportRenderer {
     grid: Option<(wgpu::Buffer, u32, f32)>,
     bones: Option<(wgpu::Buffer, u32)>,
     scene_revision: Option<u64>,
+    pose_revision: Option<u64>,
     targets: Option<Targets>,
     texture_id: Option<eframe::egui::TextureId>,
 }
@@ -360,6 +362,7 @@ impl ViewportRenderer {
             grid: None,
             bones: None,
             scene_revision: None,
+            pose_revision: None,
             targets: None,
             texture_id: None,
         }
@@ -367,30 +370,21 @@ impl ViewportRenderer {
 
     fn sync_scene(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene) {
         if self.scene_revision == Some(scene.revision()) {
+            if self.pose_revision != Some(scene.pose_revision()) {
+                self.pose_revision = Some(scene.pose_revision());
+                self.update_poses(device, queue, scene);
+            }
             return;
         }
         self.scene_revision = Some(scene.revision());
+        self.pose_revision = Some(scene.pose_revision());
         self.models = scene
             .models()
             .iter()
             .filter(|m| m.visible)
-            .map(|m| self.upload_model(device, queue, &m.mesh, m.transform))
+            .map(|m| self.upload_model(device, queue, &m.mesh, m.transform, m.pose.as_deref()))
             .collect();
-
-        let mut bone_lines = Vec::new();
-        for m in scene.models().iter().filter(|m| m.visible) {
-            bone_lines.extend(bone_line_vertices(&m.mesh, m.transform));
-        }
-        self.bones = (!bone_lines.is_empty()).then(|| {
-            (
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("bones"),
-                    contents: bytemuck::cast_slice(&bone_lines),
-                    usage: wgpu::BufferUsages::VERTEX,
-                }),
-                bone_lines.len() as u32,
-            )
-        });
+        self.rebuild_bones(device, scene);
 
         let extent = scene
             .bounds()
@@ -411,20 +405,46 @@ impl ViewportRenderer {
         }
     }
 
+    fn rebuild_bones(&mut self, device: &wgpu::Device, scene: &Scene) {
+        let mut bone_lines = Vec::new();
+        for m in scene.models().iter().filter(|m| m.visible) {
+            bone_lines.extend(bone_line_vertices(&m.mesh, m.transform, m.pose.as_deref()));
+        }
+        self.bones = (!bone_lines.is_empty()).then(|| {
+            (
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("bones"),
+                    contents: bytemuck::cast_slice(&bone_lines),
+                    usage: wgpu::BufferUsages::VERTEX,
+                }),
+                bone_lines.len() as u32,
+            )
+        });
+    }
+
+    /// Animation frame: rewrite vertex data in place, rebuild line overlays.
+    fn update_poses(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene) {
+        let visible = scene.models().iter().filter(|m| m.visible);
+        for (gpu, m) in self.models.iter_mut().zip(visible) {
+            let vertices = mesh_vertices(&m.mesh, m.pose.as_deref());
+            queue.write_buffer(&gpu.vertices, 0, bytemuck::cast_slice(&vertices));
+            gpu.wire = line_buffer(
+                device,
+                &wire_vertices(&m.mesh, m.transform, m.pose.as_deref()),
+            );
+        }
+        self.rebuild_bones(device, scene);
+    }
+
     fn upload_model(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         mesh: &ViewMesh,
         transform: Mat4,
+        pose: Option<&Pose>,
     ) -> GpuModel {
-        let vertices: Vec<MeshVertex> = (0..mesh.positions.len())
-            .map(|i| MeshVertex {
-                position: mesh.positions[i],
-                normal: mesh.normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]),
-                uv: mesh.uvs.get(i).copied().unwrap_or([0.0, 0.0]),
-            })
-            .collect();
+        let vertices = mesh_vertices(mesh, pose);
         let vertex_count = vertices.len() as u32;
         // Drop out-of-range triangles rather than fault on a bad reader.
         let mut indices = Vec::with_capacity(mesh.indices.len());
@@ -503,12 +523,12 @@ impl ViewportRenderer {
             })
             .collect();
 
-        let wire = wire_vertices(mesh, transform);
+        let wire = wire_vertices(mesh, transform, pose);
         GpuModel {
             vertices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("vertices"),
                 contents: bytemuck::cast_slice(&vertices),
-                usage: wgpu::BufferUsages::VERTEX,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             }),
             indices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("indices"),
@@ -518,16 +538,7 @@ impl ViewportRenderer {
             model_bind,
             materials,
             sections,
-            wire: (!wire.is_empty()).then(|| {
-                (
-                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("wire"),
-                        contents: bytemuck::cast_slice(&wire),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    }),
-                    wire.len() as u32,
-                )
-            }),
+            wire: line_buffer(device, &wire),
         }
     }
 
@@ -824,12 +835,38 @@ fn grid_vertices(spacing: f32) -> Vec<LineVertex> {
     out
 }
 
-fn wire_vertices(mesh: &ViewMesh, transform: Mat4) -> Vec<LineVertex> {
+fn mesh_vertices(mesh: &ViewMesh, pose: Option<&Pose>) -> Vec<MeshVertex> {
+    let positions = pose.map_or(&mesh.positions, |p| &p.positions);
+    let normals = pose.map_or(&mesh.normals, |p| &p.normals);
+    (0..mesh.positions.len())
+        .map(|i| MeshVertex {
+            position: positions.get(i).copied().unwrap_or(mesh.positions[i]),
+            normal: normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]),
+            uv: mesh.uvs.get(i).copied().unwrap_or([0.0, 0.0]),
+        })
+        .collect()
+}
+
+fn line_buffer(device: &wgpu::Device, lines: &[LineVertex]) -> Option<(wgpu::Buffer, u32)> {
+    (!lines.is_empty()).then(|| {
+        (
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("lines"),
+                contents: bytemuck::cast_slice(lines),
+                usage: wgpu::BufferUsages::VERTEX,
+            }),
+            lines.len() as u32,
+        )
+    })
+}
+
+fn wire_vertices(mesh: &ViewMesh, transform: Mat4, pose: Option<&Pose>) -> Vec<LineVertex> {
     let color = [0.55, 0.78, 1.0, 0.85];
-    let n = mesh.positions.len() as u32;
+    let positions = pose.map_or(&mesh.positions, |p| &p.positions);
+    let n = positions.len().min(mesh.positions.len()) as u32;
     let p = |i: u32| {
         transform
-            .transform_point3(Vec3::from(mesh.positions[i as usize]))
+            .transform_point3(Vec3::from(positions[i as usize]))
             .to_array()
     };
     let mut out = Vec::with_capacity(mesh.indices.len() * 2);
@@ -851,7 +888,7 @@ fn wire_vertices(mesh: &ViewMesh, transform: Mat4) -> Vec<LineVertex> {
     out
 }
 
-fn bone_line_vertices(mesh: &ViewMesh, transform: Mat4) -> Vec<LineVertex> {
+fn bone_line_vertices(mesh: &ViewMesh, transform: Mat4, pose: Option<&Pose>) -> Vec<LineVertex> {
     let bone = [1.0, 0.78, 0.25, 1.0];
     let joint = [1.0, 1.0, 1.0, 0.9];
     let extent = mesh
@@ -860,11 +897,15 @@ fn bone_line_vertices(mesh: &ViewMesh, transform: Mat4) -> Vec<LineVertex> {
         .unwrap_or(100.0);
     let r = extent * 0.006;
     let mut out = Vec::new();
-    for b in &mesh.bones {
-        let p = transform.transform_point3(b.position);
-        if let Some(parent) = b.parent.and_then(|i| mesh.bones.get(i)) {
+    let at = |i: usize| {
+        pose.and_then(|p| p.bones.get(i).copied())
+            .unwrap_or(mesh.bones[i].position)
+    };
+    for (i, b) in mesh.bones.iter().enumerate() {
+        let p = transform.transform_point3(at(i));
+        if let Some(parent) = b.parent.filter(|&i| i < mesh.bones.len()) {
             out.push(LineVertex {
-                position: transform.transform_point3(parent.position).to_array(),
+                position: transform.transform_point3(at(parent)).to_array(),
                 color: bone,
             });
             out.push(LineVertex {

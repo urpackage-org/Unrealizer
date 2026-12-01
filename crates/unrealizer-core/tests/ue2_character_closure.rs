@@ -89,7 +89,7 @@ fn loads_named_merc_female_a_closure() {
 
 #[test]
 fn resolves_skin_textures_when_player_skins_is_present() {
-    // Runtime lookup: Windows runners have no HOME at compile time.
+    // Read HOME at run time: it is not set when compiling on Windows CI.
     let Some(home) = std::env::var_os("HOME") else {
         return;
     };

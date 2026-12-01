@@ -18,6 +18,9 @@ This project uses ICM (Interpretable Context Methodology) for AI-assisted develo
 ```
 cargo build                    # Build all crates
 cargo test                     # Run all tests
+cargo run -p unrealizer-cli -- scan <file|folder>   # Start here: game, contents, exact convert command
+cargo run -p unrealizer-cli -- support [<game>] [--markdown]   # Per-game support + quirks (docs/games.md)
+cargo run -p unrealizer-cli -- unpack <x.umod|.ut4mod|.umd> [-o <dir>]   # UMOD containers (UC1 XBoxGame.umd)
 cargo run -p unrealizer-cli -- info <package>   # Dump package metadata
 cargo run -p unrealizer-cli -- list <package>   # List package exports
 cargo run -p unrealizer-cli -- export <pkg> -o out.gltf  # Character (UE1-3) -> glTF
@@ -31,8 +34,10 @@ cargo run -p unrealizer-cli -- export-sound <pkg> [obj] -o out.wav  # Sound/Musi
 cargo run -p unrealizer-cli -- pack-sound <a.wav b.ogg> --to ut99|ut2004 -o Pkg.uax  # WAV/OGG -> .uax
 cargo run -p unrealizer-cli -- mix <recipe.json> -o <out-dir> [--install <dir>]  # Character part mixer (docs/character-mixer.md)
 cargo run -p unrealizer-cli -- games [<dir>...]                  # Detected game installs + install support
-cargo run -p unrealizer-cli -- batch <dir> -o <out-dir>          # .utx → PNG
+cargo run -p unrealizer-cli -- recipe check|gallery ...          # Shareable recipes (docs/recipes/README.md)
+cargo run -p unrealizer-cli -- batch <dir> -o <out-dir> [--check] [--search <dir>]  # Whole install/mod folder -> glTF/PNG/WAV + batch-report.json (docs/batch.md)
 cargo run --release -p unrealizer-viewer -- [folder|package|.gltf]  # 3D viewer GUI (docs/viewer)
+python3 -m unittest discover blender/tests     # Blender add-on (blender/README.md); blender_smoke.py runs it in Blender
 python3 scripts/probe-package.py <package>     # Raw header/tables (does not use our parser)
 scripts/ask_canon.sh "layout question"         # Nexus unreal_canon; verify hits
 ~/Projects/nexus/backend/venv/bin/python scripts/sync_project_canon.py --source <abs.md> --query "<probe>" --out .canon_sync/<run>  # Write reviewed notes to the canon

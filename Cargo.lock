@@ -3023,6 +3023,7 @@ dependencies = [
  "glam",
  "gltf",
  "image 0.25.10",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
  "unrealizer-core",

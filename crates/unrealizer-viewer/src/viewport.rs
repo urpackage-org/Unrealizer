@@ -111,7 +111,7 @@ impl Viewport {
         painter.text(
             rect.right_bottom() + Vec2::new(-10.0, -8.0),
             Align2::RIGHT_BOTTOM,
-            "LMB orbit · RMB/MMB pan · wheel zoom · F frame",
+            "LMB orbit · RMB/MMB pan · RMB+WASD fly · wheel zoom · F frame",
             FontId::proportional(11.0),
             theme::TEXT_DIM,
         );
@@ -140,6 +140,24 @@ impl Viewport {
             }
             if ui.input(|i| i.key_pressed(egui::Key::F)) {
                 self.frame_scene(scene);
+            }
+        }
+        // UE-style fly: hold RMB and use WASD / Q E.
+        if response.is_pointer_button_down_on() && ui.input(|i| i.pointer.secondary_down()) {
+            let (f, r, u, dt) = ui.input(|i| {
+                let axis = |pos: egui::Key, neg: egui::Key| {
+                    i.key_down(pos) as i32 as f32 - i.key_down(neg) as i32 as f32
+                };
+                (
+                    axis(egui::Key::W, egui::Key::S),
+                    axis(egui::Key::D, egui::Key::A),
+                    axis(egui::Key::E, egui::Key::Q),
+                    i.stable_dt.min(0.1),
+                )
+            });
+            if f != 0.0 || r != 0.0 || u != 0.0 {
+                self.camera.fly(f, r, u, dt);
+                ui.ctx().request_repaint();
             }
         }
         if response.double_clicked() {

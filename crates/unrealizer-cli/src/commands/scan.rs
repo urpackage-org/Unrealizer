@@ -1,0 +1,544 @@
+//! `scan`: point it at any file or folder and it says which game it is from,
+//! what is inside, and the exact command to convert each thing. This is the
+//! first command a newcomer runs.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::Context;
+use serde::Serialize;
+use unrealizer_core::assets::common::export_class_name;
+use unrealizer_core::games::catalog::{
+    self, identify_install, identify_package, sniff_file, AssetKind, FileKind, Level, Title,
+};
+use unrealizer_core::package::{EngineGeneration, Package};
+
+/// How many object names to print per group before "and N more".
+const SHOW: usize = 5;
+
+#[derive(Serialize)]
+struct Group {
+    kind: &'static str,
+    names: Vec<String>,
+    /// Command to convert one of `names` (with `<NAME>` to fill in), or why not.
+    how: String,
+}
+
+#[derive(Serialize)]
+struct FileReport {
+    path: String,
+    file_kind: FileKind,
+    games: Vec<&'static str>,
+    engine: Option<String>,
+    version: Option<String>,
+    groups: Vec<Group>,
+    advice: Vec<String>,
+}
+
+pub fn run(path: &Path, json: bool) -> anyhow::Result<()> {
+    if path.is_dir() {
+        return scan_folder(path, json);
+    }
+    let report = scan_file(path)?;
+    if json {
+        serde_json::to_writer_pretty(std::io::stdout(), &report)?;
+        println!();
+        return Ok(());
+    }
+    print_file(&report);
+    Ok(())
+}
+
+fn quote(p: &Path) -> String {
+    let s = p.display().to_string();
+    if s.contains(' ') {
+        format!("\"{s}\"")
+    } else {
+        s
+    }
+}
+
+fn level_of(title: Title, kind: AssetKind) -> (Level, &'static str) {
+    catalog::info(title)
+        .support
+        .iter()
+        .find(|s| s.kind == kind)
+        .map(|s| (s.level, s.note))
+        .unwrap_or((Level::No, "not listed"))
+}
+
+const WEAPON_WORDS: &[&str] = &[
+    "weapon",
+    "wp_",
+    "1st",
+    "3rd",
+    "pickup",
+    "rifle",
+    "launcher",
+    "flak",
+    "minigun",
+    "shock",
+    "link",
+    "redeemer",
+    "sniper",
+    "enforcer",
+    "ripper",
+    "pulse",
+    "biogun",
+    "translocator",
+    "avril",
+    "mine",
+    "gun",
+    "hammer",
+];
+
+fn looks_like_weapon(package_stem: &str, object: &str) -> bool {
+    let p = package_stem.to_ascii_lowercase();
+    let o = object.to_ascii_lowercase();
+    p.contains("weapon") || p.starts_with("wp_") || WEAPON_WORDS.iter().any(|w| o.contains(w))
+}
+
+fn kind_of_class(class: &str) -> Option<AssetKind> {
+    Some(match class {
+        "SkeletalMesh" | "LodMesh" | "Mesh" | "VertMesh" => AssetKind::Characters,
+        "Level" | "World" => AssetKind::Maps,
+        "StaticMesh" => AssetKind::StaticMeshes,
+        "Texture" | "Texture2D" => AssetKind::Textures,
+        "Sound" | "SoundNodeWave" => AssetKind::Sounds,
+        _ => return None,
+    })
+}
+
+fn command_for(kind: AssetKind, path: &Path, generation: EngineGeneration) -> String {
+    let p = quote(path);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("out")
+        .to_string();
+    match kind {
+        AssetKind::Characters | AssetKind::Weapons => {
+            format!("unrealizer convert {p} --asset <NAME>")
+        }
+        AssetKind::Maps => format!("unrealizer convert {p}"),
+        AssetKind::StaticMeshes => format!("unrealizer export-mesh {p} -o {stem}.gltf"),
+        AssetKind::Textures
+            if matches!(generation, EngineGeneration::Ue1 | EngineGeneration::Ue2) =>
+        {
+            format!("unrealizer export-texture {p} --all -o {stem}_textures/")
+        }
+        AssetKind::Textures => format!("unrealizer export-texture {p} <NAME> -o <NAME>.png"),
+        AssetKind::Sounds => format!("unrealizer export-sound {p} -o {stem}.wav"),
+    }
+}
+
+pub(crate) fn scan_file(path: &Path) -> anyhow::Result<FileReport> {
+    let kind = sniff_file(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let mut report = FileReport {
+        path: path.display().to_string(),
+        file_kind: kind.clone(),
+        games: Vec::new(),
+        engine: None,
+        version: None,
+        groups: Vec::new(),
+        advice: Vec::new(),
+    };
+    let p = quote(path);
+    match kind {
+        FileKind::Package => {}
+        FileKind::Umod => {
+            report.advice.push(format!(
+                "This is a container of game files. Unpack it first:\n    unrealizer unpack {p} -o {}_files/\n  then run `unrealizer scan` on the folder.",
+                path.file_stem().and_then(|s| s.to_str()).unwrap_or("umod")
+            ));
+            return Ok(report);
+        }
+        FileKind::Golem => {
+            report.games.push(catalog::info(Title::Unreal2).name);
+            report.advice.push(
+                "This is an Unreal II Golem model (.gem). Unrealizer cannot read these yet. Export it with U2GemExport.exe (runs under Wine) using a real blueprint id, for example `-id SkaarjLight_Default`, then use the .psk/.psa files.".into(),
+            );
+            return Ok(report);
+        }
+        FileKind::LinearLoad => {
+            report.advice.push(
+                "This is a console load stream (.lin): the bytes a PS2 or Xbox game read while loading a level. It is not a package. For Unreal Championship, the characters are in System/XBoxGame.umd instead: `unrealizer unpack` that file.".into(),
+            );
+            return Ok(report);
+        }
+        FileKind::Pak | FileKind::IoStore => {
+            report.games.push(catalog::info(Title::Ut4).name);
+            report.advice.push(
+                "This is a UE4/UE5 archive. Unrealizer does not open real .pak/.utoc archives yet. Extract it with FModel or UnrealPak, then scan the .uasset files.".into(),
+            );
+            return Ok(report);
+        }
+        FileKind::Karma => {
+            report.advice.push(
+                "This is UT2004 Karma ragdoll data (XML). It goes with a character; there is nothing to convert on its own.".into(),
+            );
+            return Ok(report);
+        }
+        FileKind::Vertex3d => {
+            report.games.push(catalog::info(Title::Unreal).name);
+            report.advice.push(format!(
+                "This is half of a UE1 vertex mesh pair (_d.3d data + _a.3d animation). Convert the _d.3d file:\n    unrealizer export-mesh3d {p} -o {}.gltf",
+                path.file_stem().and_then(|s| s.to_str()).unwrap_or("mesh")
+            ));
+            return Ok(report);
+        }
+        FileKind::Unknown => {
+            report.advice.push(
+                "This is not an Unreal package or container Unrealizer recognises. Unreal packages start with the bytes C1 83 2A 9E.".into(),
+            );
+            return Ok(report);
+        }
+    }
+
+    let (pkg, _raw) = match Package::open(path) {
+        Ok(ok) => ok,
+        Err(e) => {
+            // Header-only fallback so we can still say which game it is.
+            let head = std::fs::read(path)?;
+            let mut r = unrealizer_core::binary::BinaryReader::new(&head);
+            if let Ok(h) = unrealizer_core::package::PackageHeader::parse(&mut r) {
+                report.engine = Some(h.generation.to_string());
+                report.version = Some(format!("{} (licensee {})", h.version, h.licensee_version));
+                report.games = identify_package(&h, path)
+                    .into_iter()
+                    .map(|t| catalog::info(t).name)
+                    .collect();
+            }
+            report.advice.push(format!(
+                "The package header reads, but its tables do not ({e}). This game's packages are not supported yet; see `unrealizer support`."
+            ));
+            return Ok(report);
+        }
+    };
+    let h = &pkg.header;
+    let titles = identify_package(h, path);
+    report.engine = Some(h.generation.to_string());
+    report.version = Some(format!("{} (licensee {})", h.version, h.licensee_version));
+    report.games = titles.iter().map(|t| catalog::info(*t).name).collect();
+    let title = titles.first().copied();
+
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let mut by_kind: BTreeMap<u8, (AssetKind, Vec<String>)> = BTreeMap::new();
+    let mut ue1_skeletal = Vec::new();
+    for e in &pkg.exports {
+        let class = export_class_name(&pkg, e);
+        if h.generation == EngineGeneration::Ue1 && class == "SkeletalMesh" {
+            ue1_skeletal.push(e.object_name.clone());
+            continue;
+        }
+        let Some(mut kind) = kind_of_class(&class) else {
+            continue;
+        };
+        if kind == AssetKind::Characters && looks_like_weapon(stem, &e.object_name) {
+            kind = AssetKind::Weapons;
+        }
+        let key = AssetKind::ALL.iter().position(|k| *k == kind).unwrap() as u8;
+        by_kind
+            .entry(key)
+            .or_insert((kind, Vec::new()))
+            .1
+            .push(e.object_name.clone());
+    }
+    for (_, (kind, names)) in by_kind {
+        let how = match title.map(|t| level_of(t, kind)) {
+            Some((Level::No, note)) => format!("not supported yet: {note}"),
+            Some((level, note)) => {
+                let cmd = command_for(kind, path, h.generation);
+                if level == Level::Partial {
+                    format!("{cmd}   (partial: {note})")
+                } else {
+                    cmd
+                }
+            }
+            None => "unknown game: try the command for its engine, see `unrealizer support`".into(),
+        };
+        // UE1 vertex meshes cover decorations and gibs too.
+        let label = if kind == AssetKind::Characters && h.generation == EngineGeneration::Ue1 {
+            "Characters and other meshes"
+        } else {
+            kind.label()
+        };
+        report.groups.push(Group {
+            kind: label,
+            names,
+            how,
+        });
+    }
+    if !ue1_skeletal.is_empty() {
+        report.groups.push(Group {
+            kind: "UT99 skeletal meshes",
+            names: ue1_skeletal,
+            how: "not supported yet: UE1 SkeletalMesh (Bonus Pack 4, SkeletalChars.u) has no reader; UE Viewer exports it to .psk/.psa".into(),
+        });
+    }
+    if report.groups.is_empty() {
+        report.advice.push(
+            "No characters, weapons, maps, meshes, textures or sounds in this package (it may hold code, animations or materials only). `unrealizer list` shows every object."
+                .into(),
+        );
+    }
+    if titles.is_empty() {
+        report.advice.push(format!(
+            "Package version {} (licensee {}) is not one of the Unreal series games Unrealizer knows. It may still work with the {} readers.",
+            h.version, h.licensee_version, h.generation
+        ));
+    }
+    if matches!(h.generation, EngineGeneration::Ue2)
+        && report
+            .groups
+            .iter()
+            .any(|g| g.kind.starts_with("Characters"))
+    {
+        report.advice.push(
+            "Character skins usually live in another package (UT2004: Textures/PlayerSkins.utx). `convert` looks for it next to the game folders; add `--skins <file.utx>` if textures come out missing."
+                .into(),
+        );
+    }
+    Ok(report)
+}
+
+fn print_file(r: &FileReport) {
+    println!("{}", r.path);
+    match r.games.as_slice() {
+        [] => {}
+        [one] => println!("  Game:     {one}"),
+        [first, rest @ ..] => println!("  Game:     {first} (or {})", rest.join(", ")),
+    }
+    if let (Some(engine), Some(version)) = (&r.engine, &r.version) {
+        println!("  Engine:   {engine}, package version {version}");
+    }
+    for g in &r.groups {
+        let shown: Vec<&str> = g.names.iter().take(SHOW).map(String::as_str).collect();
+        let more = g.names.len().saturating_sub(SHOW);
+        println!();
+        println!(
+            "  {} ({}): {}{}",
+            g.kind,
+            g.names.len(),
+            shown.join(", "),
+            if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            }
+        );
+        let first = g.names.first().map(String::as_str).unwrap_or("");
+        println!("    {}", g.how.replace("<NAME>", first));
+    }
+    for a in &r.advice {
+        println!();
+        println!("  {a}");
+    }
+}
+
+/// Extensions worth counting in a folder, with what they hold.
+fn describe_ext(ext: &str) -> Option<&'static str> {
+    Some(match ext {
+        "ukx" => "characters, weapons and animations",
+        "utx" => "textures and skins",
+        "usx" => "static meshes",
+        "unr" | "ut2" | "un2" | "ut3" | "umap" => "maps",
+        "uax" => "sounds",
+        "umx" => "music",
+        "u" => "code (UE1: also characters and weapons)",
+        "upk" => "UE3 content",
+        "uasset" => "UE4/UE5 assets",
+        "umod" | "ut4mod" | "umd" => "containers (unpack first)",
+        "gem" | "ugx" => "Unreal II Golem models",
+        "lin" => "console load streams",
+        "pak" | "utoc" => "UE4/UE5 archives",
+        "ka" => "Karma ragdolls",
+        _ => return None,
+    })
+}
+
+#[derive(Serialize, Default)]
+struct FolderReport {
+    path: String,
+    install_of: Option<&'static str>,
+    layout: Option<&'static str>,
+    /// (subfolder, extension) -> file count
+    counts: Vec<(String, String, usize, &'static str)>,
+    games: BTreeMap<&'static str, usize>,
+    examples: Vec<String>,
+}
+
+fn scan_folder(root: &Path, json: bool) -> anyhow::Result<()> {
+    let mut rep = FolderReport {
+        path: root.display().to_string(),
+        ..Default::default()
+    };
+    if let Some(t) = identify_install(root) {
+        let info = catalog::info(t);
+        rep.install_of = Some(info.name);
+        rep.layout = Some(info.layout);
+    }
+    let mut counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut example: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut files = Vec::new();
+    walk(root, 0, &mut files);
+    for f in &files {
+        let ext = f
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if describe_ext(&ext).is_none() {
+            continue;
+        }
+        let sub = f
+            .strip_prefix(root)
+            .ok()
+            .and_then(|r| r.components().next())
+            .filter(|_| f.parent() != Some(root))
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .unwrap_or_else(|| ".".into());
+        *counts.entry((sub, ext.clone())).or_default() += 1;
+        example.entry(ext).or_insert_with(|| f.clone());
+        // Inside an install every package belongs to that game (UT2004
+        // ships some at UE1-era versions), so only count loose folders.
+        if rep.install_of.is_none() {
+            if let Some(t) = header_title(f) {
+                *rep.games.entry(catalog::info(t).name).or_default() += 1;
+            }
+        }
+    }
+    rep.counts = counts
+        .into_iter()
+        .map(|((sub, ext), n)| {
+            let d = describe_ext(&ext).unwrap_or("");
+            (sub, ext, n, d)
+        })
+        .collect();
+    for (ext, f) in &example {
+        if matches!(
+            ext.as_str(),
+            "ukx" | "unr" | "ut2" | "upk" | "umod" | "umd" | "utx"
+        ) {
+            rep.examples.push(format!("unrealizer scan {}", quote(f)));
+        }
+    }
+    if json {
+        serde_json::to_writer_pretty(std::io::stdout(), &rep)?;
+        println!();
+        return Ok(());
+    }
+    println!("{}", rep.path);
+    if let Some(name) = rep.install_of {
+        println!("  This is an install of {name}.");
+        if let Some(l) = rep.layout {
+            println!("  Where things are: {l}");
+        }
+    }
+    if rep.counts.is_empty() {
+        println!("  No Unreal files found here (looked 4 folders deep).");
+        return Ok(());
+    }
+    println!();
+    let width = rep
+        .counts
+        .iter()
+        .map(|c| c.0.len())
+        .max()
+        .unwrap_or(0)
+        .max(12);
+    for (sub, ext, n, d) in &rep.counts {
+        println!("  {:<width$} {:>5} .{:<7} {}", sub, n, ext, d);
+    }
+    if !rep.games.is_empty() {
+        println!();
+        let games: Vec<String> = rep
+            .games
+            .iter()
+            .map(|(g, n)| format!("{g} ({n})"))
+            .collect();
+        println!("  Packages by game: {}", games.join(", "));
+    }
+    if !rep.examples.is_empty() {
+        println!();
+        println!("  Next, scan one file to see what it holds and how to convert it:");
+        for e in rep.examples.iter().take(4) {
+            println!("    {e}");
+        }
+    }
+    Ok(())
+}
+
+const MAX_FILES: usize = 20_000;
+
+fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 4 || out.len() >= MAX_FILES {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for p in entries {
+        if p.is_dir() {
+            walk(&p, depth + 1, out);
+        } else if out.len() < MAX_FILES {
+            out.push(p);
+        }
+    }
+}
+
+/// Game of a package from its first few hundred bytes (no table reads).
+fn header_title(path: &Path) -> Option<Title> {
+    use std::io::Read;
+    let mut buf = [0u8; 512];
+    let n = std::fs::File::open(path).ok()?.read(&mut buf).ok()?;
+    let mut r = unrealizer_core::binary::BinaryReader::new(&buf[..n]);
+    let h = unrealizer_core::package::PackageHeader::parse(&mut r).ok()?;
+    identify_package(&h, path).first().copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asset(rel: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-assets")
+            .join(rel)
+    }
+
+    #[test]
+    fn scans_a_ut2004_character_package() {
+        let r = scan_file(&asset("HumanFemaleA.ukx")).unwrap();
+        assert_eq!(r.games.first(), Some(&"Unreal Tournament 2004"));
+        let chars = r.groups.iter().find(|g| g.kind == "Characters").unwrap();
+        assert!(chars.names.iter().any(|n| n == "MercFemaleA"));
+        assert!(chars.how.starts_with("unrealizer convert"));
+    }
+
+    #[test]
+    fn scans_a_uc2_package_and_explains_the_gap() {
+        let r = scan_file(&asset("T_CharacterSkins.utx")).unwrap();
+        assert_eq!(
+            r.games.first().copied(),
+            Some(catalog::info(Title::Uc2).name)
+        );
+        let tex = r.groups.iter().find(|g| g.kind == "Textures").unwrap();
+        assert!(tex.how.starts_with("not supported yet"));
+    }
+
+    #[test]
+    fn explains_a_golem_file() {
+        let r = scan_file(&asset("Aida.gem")).unwrap();
+        assert!(r.advice[0].contains("U2GemExport"));
+    }
+
+    #[test]
+    fn weapon_heuristic() {
+        assert!(looks_like_weapon("Weapons", "Flak_1st"));
+        assert!(looks_like_weapon("WP_LinkGun", "SK_WP_LinkGun_1P"));
+        assert!(!looks_like_weapon("HumanFemaleA", "MercFemaleA"));
+    }
+}

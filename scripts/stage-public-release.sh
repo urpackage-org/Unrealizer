@@ -49,8 +49,11 @@ tar -C "$src" -cf - \
   --exclude='scripts/sync-test-assets.sh' \
   . | tar -C "$dest" -xf -
 
+PUBLIC_AUTHOR_NAME="${PUBLIC_AUTHOR_NAME:-urpackage}"
+PUBLIC_AUTHOR_EMAIL="${PUBLIC_AUTHOR_EMAIL:-308992349+urpackage@users.noreply.github.com}"
+
 git -C "$dest" init -q -b main
 git -C "$dest" add -A
-git -C "$dest" -c user.name="Unrealizer contributors" -c user.email="noreply@example.invalid" commit -q -m "Initial public release"
+git -C "$dest" -c user.name="$PUBLIC_AUTHOR_NAME" -c user.email="$PUBLIC_AUTHOR_EMAIL" commit -q -m "Initial public release"
 
 printf 'Staged clean public repository at %s\n' "$dest"

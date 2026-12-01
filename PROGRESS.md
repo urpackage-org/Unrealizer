@@ -71,6 +71,11 @@ UT2004 first.
   triangles, 749 actors, 28/28 BSP textures. Pickups and decorations get
   their mesh from class defaults (walked across packages), movers get their
   brush geometry. DM-Deck16: 71 actors drawn.
+- **Stock map batch (2026-12-01)**: all 83 UT99 and all 131 UT2004 maps
+  convert with 0 failures. UT99: 947k BSP triangles, 5651 actors drawn,
+  5049 textures resolved / 337 unresolved. UT2004: 1.07M BSP triangles,
+  122,773 actors drawn, 9248 textures resolved / 345 unresolved. Khronos
+  validator: 0 errors on every map checked (213 of 214).
 - **UT2004 maps** (in progress): same command on `.ut2`. UE2 BSP read with
   its own node/surf layout; `StaticMeshActor`s place their static mesh;
   `Shader`/`FinalBlend`/`Combiner` materials resolve to their diffuse

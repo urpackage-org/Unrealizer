@@ -207,6 +207,11 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
   must not use an ARRAY_BUFFER buffer view, and UE2 skin influences must be
   merged per bone, cut to the 4 heaviest and renormalized (MercFemaleA had
   282 errors from that).
+- **Shipped UT2004 static meshes carry zero normals and NaN UVs** (e.g.
+  `vegemitekid` in AS-BP2-Outback). glTF forbids both, so the exporter
+  normalizes normals (zero -> +Y) and writes non-finite UVs as 0. After that
+  fix, 213 of the 214 converted UT99 + UT2004 stock maps were validated and
+  all report 0 errors (2026-12-01).
 
 - Blender 5.2 merges split glTF vertices on import (MercFemaleA 2490 -> 2421)
   but keeps all 39 bones and 89 actions; `Idle_Rest` deforms the mesh. That is

@@ -689,8 +689,9 @@ impl Document {
                 pos_max[k] = pos_max[k].max(p[k]);
             }
             let n = [v.normal[0], v.normal[2], v.normal[1]];
-            normals.extend_from_slice(&n);
-            uvs.extend_from_slice(&v.uv);
+            normals.extend_from_slice(&unit_normal(n));
+            // Some shipped meshes carry NaN UVs; glTF forbids non-finite floats.
+            uvs.extend(v.uv.map(|c| if c.is_finite() { c } else { 0.0 }));
             // glTF JOINTS_0/WEIGHTS_0 are VEC4: merge duplicate bones, keep
             // the 4 heaviest influences and renormalize them to sum to 1.
             let mut merged: Vec<(u32, f32)> = Vec::with_capacity(v.influences.len());
@@ -1017,6 +1018,18 @@ impl Document {
     }
 }
 
+/// glTF requires unit-length normals. Source meshes sometimes carry zero
+/// or unnormalized ones (degenerate UE2 static mesh triangles); those get
+/// normalized, and a zero normal falls back to +Y.
+fn unit_normal(n: [f32; 3]) -> [f32; 3] {
+    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    if len.is_finite() && len > 1e-6 {
+        [n[0] / len, n[1] / len, n[2] / len]
+    } else {
+        [0.0, 1.0, 0.0]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1085,6 +1098,12 @@ mod tests {
         let character = two_slot_character();
         let doc = export_character(&character, "char.bin").expect("export character");
         assert!(!doc.json.contains("\"materials\""));
+    }
+
+    #[test]
+    fn normals_are_written_unit_length() {
+        assert_eq!(unit_normal([0.0, 0.0, 0.0]), [0.0, 1.0, 0.0]);
+        assert_eq!(unit_normal([0.0, 2.0, 0.0]), [0.0, 1.0, 0.0]);
     }
 
     #[test]

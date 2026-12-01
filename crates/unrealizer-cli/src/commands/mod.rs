@@ -11,6 +11,7 @@ pub mod games;
 pub mod info;
 pub mod list;
 pub mod mix;
+pub mod pack_sound;
 pub mod print;
 pub mod recipe;
 pub mod scan;

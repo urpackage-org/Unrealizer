@@ -99,9 +99,32 @@ enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
-    /// Export the first embedded WAV from a .uax sound package
+    /// Export sounds/music (UAX, UMX, UE3 SoundNodeWave, UE4/5 SoundWave)
     ExportSound {
         package: PathBuf,
+        /// Sound or music object name (default: the first one)
+        object: Option<String>,
+        /// Output file, or folder with --all
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Export every sound and music track into the output folder
+        #[arg(long)]
+        all: bool,
+        /// Decode to WAV (Ogg via built-in decoder; tracker music via openmpt123/ffmpeg)
+        #[arg(long)]
+        wav: bool,
+    },
+    /// Pack WAV/OGG files into a UT99 or UT2004 .uax sound package
+    PackSound {
+        /// Input .wav / .ogg files (object name = file name)
+        inputs: Vec<PathBuf>,
+        /// Target game: ut99 or ut2004
+        #[arg(long)]
+        to: String,
+        /// Optional group (sounds become Package.Group.Name)
+        #[arg(long)]
+        group: Option<String>,
+        /// Output .uax (its file name is the package name)
         #[arg(short, long)]
         output: PathBuf,
     },
@@ -253,7 +276,19 @@ fn main() -> anyhow::Result<()> {
         Command::Export { package, output } => commands::export::run(&package, &output),
         Command::ExportMesh { package, output } => commands::export_mesh::run(&package, &output),
         Command::ExportMesh3d { data, output } => commands::export_mesh3d::run(&data, &output),
-        Command::ExportSound { package, output } => commands::export_sound::run(&package, &output),
+        Command::ExportSound {
+            package,
+            object,
+            output,
+            all,
+            wav,
+        } => commands::export_sound::run(&package, object.as_deref(), &output, all, wav),
+        Command::PackSound {
+            inputs,
+            to,
+            group,
+            output,
+        } => commands::pack_sound::run(&inputs, &to, group.as_deref(), &output),
         Command::Batch {
             dir,
             output,

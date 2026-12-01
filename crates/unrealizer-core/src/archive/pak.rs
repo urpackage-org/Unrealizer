@@ -337,11 +337,25 @@ fn read_encoded_entry(c: &mut Cursor, footer: &Footer, name: String) -> Result<P
         let mut at = header_size;
         for _ in 0..block_count {
             let len = c.u32()? as u64;
-            blocks.push(Block {
-                start: at,
-                end: at + len,
-            });
-            at += if encrypted { align16(len) } else { len };
+            let end = at.checked_add(len).ok_or_else(|| ParseError::InvalidData {
+                offset,
+                message: "pak block end overflow".into(),
+            })?;
+            blocks.push(Block { start: at, end });
+            let step = if encrypted {
+                align16(len).ok_or_else(|| ParseError::InvalidData {
+                    offset,
+                    message: "pak block size overflow".into(),
+                })?
+            } else {
+                len
+            };
+            at = at
+                .checked_add(step)
+                .ok_or_else(|| ParseError::InvalidData {
+                    offset,
+                    message: "pak block offset overflow".into(),
+                })?;
         }
     }
     Ok(PakEntry {
@@ -357,15 +371,17 @@ fn read_encoded_entry(c: &mut Cursor, footer: &Footer, name: String) -> Result<P
     })
 }
 
-fn clean_path(mount: &str, rel: &str) -> String {
-    let mut p = format!("{mount}{rel}").replace('\\', "/");
-    while let Some(rest) = p.strip_prefix("../") {
-        p = rest.to_string();
-    }
-    while p.contains("//") {
-        p = p.replace("//", "/");
-    }
-    p.trim_start_matches('/').to_string()
+fn clean_path(mount: &str, rel: &str) -> Result<String> {
+    let mount = super::clean_mount_prefix(mount);
+    let combined = if mount.is_empty() {
+        rel.to_string()
+    } else {
+        format!("{mount}/{rel}")
+    };
+    super::sanitize_archive_path(&combined).ok_or_else(|| ParseError::InvalidData {
+        offset: 0,
+        message: format!("unsafe pak entry path `{combined}`"),
+    })
 }
 
 impl PakFile {
@@ -444,7 +460,7 @@ impl PakFile {
                     if at == i32::MIN {
                         continue; // deleted
                     }
-                    let name = clean_path(&mount_point, &format!("{dir}{file}"));
+                    let name = clean_path(&mount_point, &format!("{dir}{file}"))?;
                     let entry = if at >= 0 {
                         let mut e = Cursor::new(&encoded);
                         e.pos = at as usize;
@@ -465,7 +481,7 @@ impl PakFile {
         } else {
             for _ in 0..count.min(index.len()) {
                 let name = c.fstring()?;
-                let name = clean_path(&mount_point, &name);
+                let name = clean_path(&mount_point, &name)?;
                 entries.push(read_entry(&mut c, &footer, name)?);
             }
         }
@@ -508,9 +524,18 @@ impl PakFile {
     }
 
     pub fn read_entry(&self, e: &PakEntry) -> Result<Vec<u8>> {
-        let data_start = e.offset + e.header_size;
+        let data_start =
+            e.offset
+                .checked_add(e.header_size)
+                .ok_or_else(|| ParseError::InvalidData {
+                    offset: e.offset,
+                    message: format!("`{}` data offset overflow", e.name),
+                })?;
         let stored = if e.encrypted {
-            align16(e.compressed_size)
+            align16(e.compressed_size).ok_or_else(|| ParseError::InvalidData {
+                offset: e.offset,
+                message: format!("`{}` encrypted size overflow", e.name),
+            })?
         } else {
             e.compressed_size
         };
@@ -526,7 +551,8 @@ impl PakFile {
             data.truncate(e.size as usize);
             return Ok(data);
         };
-        let mut out = Vec::with_capacity(e.size as usize);
+        const MAX_PAK_ALLOC: usize = 64 * 1024 * 1024;
+        let mut out = Vec::with_capacity((e.size as usize).min(MAX_PAK_ALLOC));
         let block_size = if e.blocks.len() == 1 {
             e.size as usize
         } else {
@@ -540,13 +566,19 @@ impl PakFile {
                         offset: e.offset,
                         message: format!("`{}` block starts inside its header", e.name),
                     })? as usize;
-            let end = (b.end - e.header_size) as usize;
+            let end = b
+                .end
+                .checked_sub(e.header_size)
+                .ok_or_else(|| ParseError::InvalidData {
+                    offset: e.offset,
+                    message: format!("`{}` block ends inside its header", e.name),
+                })? as usize;
             let chunk = data.get(start..end).ok_or(ParseError::UnexpectedEof {
-                offset: data_start + start as u64,
+                offset: data_start.saturating_add(start as u64),
                 needed: end.saturating_sub(start),
                 available: data.len().saturating_sub(start),
             })?;
-            let want = block_size.min(e.size as usize - out.len());
+            let want = block_size.min((e.size as usize).saturating_sub(out.len()));
             out.extend(decompress_named(method, chunk, want)?);
         }
         if out.len() != e.size as usize {

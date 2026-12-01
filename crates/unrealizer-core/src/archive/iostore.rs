@@ -302,11 +302,12 @@ impl IoStore {
         for _ in 0..string_count {
             strings.push(c.fstring()?);
         }
-        let mut mount = mount.replace('\\', "/");
-        while let Some(rest) = mount.strip_prefix("../") {
-            mount = rest.to_string();
-        }
-        let mount = mount.trim_start_matches('/').to_string();
+        let mount = super::clean_mount_prefix(&mount);
+        let mount = if mount.is_empty() || mount.ends_with('/') {
+            mount
+        } else {
+            format!("{mount}/")
+        };
         self.mount_point = mount.clone();
         const NONE: u32 = u32::MAX;
         let name = |i: u32| strings.get(i as usize).map(String::as_str).unwrap_or("");
@@ -329,11 +330,15 @@ impl IoStore {
                 };
                 let toc_index = file[2] as usize;
                 if let Some(&(chunk, _, size)) = self.chunks.get(toc_index) {
-                    self.entries.push(IoEntry {
-                        name: format!("{prefix}{}", name(file[0])),
-                        chunk,
-                        size,
-                    });
+                    if let Some(safe) =
+                        super::sanitize_archive_path(&format!("{prefix}{}", name(file[0])))
+                    {
+                        self.entries.push(IoEntry {
+                            name: safe,
+                            chunk,
+                            size,
+                        });
+                    }
                 }
                 f = file[1];
                 steps += 1;
@@ -394,13 +399,20 @@ impl IoStore {
     }
 
     fn read_range(&self, offset: u64, length: u64) -> Result<Vec<u8>> {
+        const MAX_IO_ALLOC: usize = 64 * 1024 * 1024;
         let bs = self.compression_block_size.max(1) as u64;
-        let mut out = Vec::with_capacity(length as usize);
         if length == 0 {
-            return Ok(out);
+            return Ok(Vec::new());
         }
+        let end = offset
+            .checked_add(length - 1)
+            .ok_or_else(|| ParseError::InvalidData {
+                offset,
+                message: "iostore read range overflow".into(),
+            })?;
+        let mut out = Vec::with_capacity((length as usize).min(MAX_IO_ALLOC));
         let first = (offset / bs) as usize;
-        let last = ((offset + length - 1) / bs) as usize;
+        let last = (end / bs) as usize;
         let mut skip = (offset % bs) as usize;
         for bi in first..=last {
             let b = *self.blocks.get(bi).ok_or(ParseError::IndexOutOfRange {
@@ -409,7 +421,10 @@ impl IoStore {
                 len: self.blocks.len(),
             })?;
             let raw_len = if self.encrypted {
-                align16(b.compressed as u64)
+                align16(b.compressed as u64).ok_or_else(|| ParseError::InvalidData {
+                    offset: b.offset,
+                    message: "iostore compressed block size overflow".into(),
+                })?
             } else {
                 b.compressed as u64
             };
@@ -441,9 +456,19 @@ impl IoStore {
                     })
                 }
             };
-            let want = (length as usize - out.len()).min(data.len().saturating_sub(skip));
-            out.extend_from_slice(&data[skip..skip + want]);
+            let available = data.len().saturating_sub(skip);
+            let want = (length as usize).saturating_sub(out.len()).min(available);
+            if want > 0 {
+                out.extend_from_slice(&data[skip..skip + want]);
+            }
             skip = 0;
+        }
+        if (out.len() as u64) < length {
+            return Err(ParseError::UnexpectedEof {
+                offset,
+                needed: length as usize,
+                available: out.len(),
+            });
         }
         Ok(out)
     }

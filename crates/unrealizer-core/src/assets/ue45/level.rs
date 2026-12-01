@@ -123,16 +123,26 @@ fn import_path(pkg: &Package, index: i32) -> Option<(String, String)> {
 
 pub fn read_level(pkg: &Package, data: &[u8]) -> Result<LevelPlacements> {
     let ctx = Ctx::new(pkg)?;
-    let class = |i: usize| crate::assets::common::export_class_name(pkg, &pkg.exports[i]);
+    let class = |i: usize| {
+        pkg.exports
+            .get(i)
+            .map(|e| crate::assets::common::export_class_name(pkg, e))
+            .unwrap_or_default()
+    };
     let mut cache: HashMap<usize, Option<Props>> = HashMap::new();
     let mut props_of = |i: usize| -> Option<Props> {
+        let e = pkg.exports.get(i)?;
         cache
             .entry(i)
             .or_insert_with(|| {
-                let e = &pkg.exports[i];
+                let off = u64::try_from(e.serial_offset).ok()?;
+                if off > data.len() as u64 {
+                    return None;
+                }
                 let mut r = BinaryReader::new(data);
-                r.seek(e.serial_offset as u64);
-                ctx.read_object_props(&mut r, &class(i)).ok()
+                r.seek(off);
+                let cname = crate::assets::common::export_class_name(pkg, e);
+                ctx.read_object_props(&mut r, &cname).ok()
             })
             .clone()
     };
@@ -163,11 +173,17 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<LevelPlacements> {
         };
         let mut x = local(&props);
         let mut parent = props.get("AttachParent").and_then(Prop::as_object);
+        let mut visited = vec![i];
         for _ in 0..32 {
             let Some(ObjectRef::Export(p)) = parent.map(ObjectRef::from_raw) else {
                 break;
             };
-            let Some(pp) = props_of(p as usize) else {
+            let pi = p as usize;
+            if visited.contains(&pi) {
+                break;
+            }
+            visited.push(pi);
+            let Some(pp) = props_of(pi) else {
                 break;
             };
             x = compose(&local(&pp), &x);
@@ -175,7 +191,11 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<LevelPlacements> {
         }
         // Name placements after their owning actor where there is one.
         let owner = match pkg.exports[i].outer {
-            ObjectRef::Export(o) => pkg.exports[o as usize].object_name.clone(),
+            ObjectRef::Export(o) => pkg
+                .exports
+                .get(o as usize)
+                .map(|e| e.object_name.clone())
+                .unwrap_or_else(|| name.clone()),
             _ => name.clone(),
         };
         let mut actor = IrActor::new(owner, c);
@@ -221,5 +241,151 @@ mod tests {
             }
             assert!((a.draw_scale3d[0] - 2.0).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn read_level_handles_oob_outer_and_attach_cycles() {
+        use crate::package::{
+            EngineGeneration, ExportEntry, ImportEntry, NameTableEntry, PackageHeader,
+        };
+        // Minimal UE4.18 package with two StaticMeshComponent exports whose
+        // AttachParent forms a 2-node cycle and whose outer is out of bounds.
+        let names: Vec<NameTableEntry> = [
+            "None",
+            "StaticMesh",
+            "AttachParent",
+            "RelativeLocation",
+            "ObjectProperty",
+            "StructProperty",
+            "Vector",
+        ]
+        .into_iter()
+        .map(|s| NameTableEntry {
+            name: s.into(),
+            ..Default::default()
+        })
+        .collect();
+        // Build tagged property blobs for export 0 and export 1:
+        // StaticMesh = import 0 (raw -1), AttachParent = export 1/0 (raw 2 / 1),
+        // RelativeLocation = Vector(10, 0, 0).
+        let mut data = Vec::new();
+        let write_fname = |buf: &mut Vec<u8>, idx: i32| {
+            buf.extend_from_slice(&idx.to_le_bytes());
+            buf.extend_from_slice(&0i32.to_le_bytes());
+        };
+        let write_comp = |buf: &mut Vec<u8>, attach_raw: i32| -> i64 {
+            let off = buf.len() as i64;
+            // StaticMesh (ObjectProperty, size 4)
+            write_fname(buf, 1);
+            write_fname(buf, 4);
+            buf.extend_from_slice(&4i32.to_le_bytes());
+            buf.extend_from_slice(&0i32.to_le_bytes());
+            buf.push(0); // HasPropertyGuid = 0
+            buf.extend_from_slice(&(-1i32).to_le_bytes());
+            // AttachParent (ObjectProperty, size 4)
+            write_fname(buf, 2);
+            write_fname(buf, 4);
+            buf.extend_from_slice(&4i32.to_le_bytes());
+            buf.extend_from_slice(&0i32.to_le_bytes());
+            buf.push(0); // HasPropertyGuid = 0
+            buf.extend_from_slice(&attach_raw.to_le_bytes());
+            // RelativeLocation (StructProperty Vector, size 12)
+            write_fname(buf, 3);
+            write_fname(buf, 5);
+            buf.extend_from_slice(&12i32.to_le_bytes());
+            buf.extend_from_slice(&0i32.to_le_bytes());
+            write_fname(buf, 6);
+            buf.extend_from_slice(&[0u8; 16]);
+            buf.push(0); // HasPropertyGuid = 0
+            buf.extend_from_slice(&10.0f32.to_le_bytes());
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+            // None
+            write_fname(buf, 0);
+            off
+        };
+        let off0 = write_comp(&mut data, 2); // AttachParent -> export index 1
+        let off1 = write_comp(&mut data, 1); // AttachParent -> export index 0 (cycle)
+
+        let pkg = Package {
+            header: PackageHeader {
+                tag: crate::package::PACKAGE_FILE_TAG,
+                generation: EngineGeneration::Ue4,
+                version: 514,
+                licensee_version: 0,
+                legacy_file_version: -7,
+                file_version_ue4: 514,
+                file_version_ue5: 0,
+                total_header_size: 0,
+                custom_versions: Vec::new(),
+                folder_name: String::new(),
+                package_flags: 0,
+                name_count: names.len() as i32,
+                name_offset: 0,
+                export_count: 2,
+                export_offset: 0,
+                import_count: 2,
+                import_offset: 0,
+                depends_offset: None,
+                guid: None,
+                generations: Vec::new(),
+                engine_version: None,
+                cooker_version: None,
+                compression_flags: None,
+                compressed_chunks: Vec::new(),
+                bulk_data_start_offset: 0,
+                unversioned: false,
+                soft_object_path_count: 0,
+            },
+            names,
+            imports: vec![
+                ImportEntry {
+                    class_package: "/Script/Engine".into(),
+                    class_name: "StaticMesh".into(),
+                    outer: ObjectRef::Import(1),
+                    object_name: "SM_Box".into(),
+                },
+                ImportEntry {
+                    class_package: "/Script/CoreUObject".into(),
+                    class_name: "Package".into(),
+                    outer: ObjectRef::Null,
+                    object_name: "/Game/SM_Box".into(),
+                },
+                ImportEntry {
+                    class_package: "/Script/CoreUObject".into(),
+                    class_name: "Class".into(),
+                    outer: ObjectRef::Null,
+                    object_name: "StaticMeshComponent".into(),
+                },
+            ],
+            exports: vec![
+                ExportEntry {
+                    class: ObjectRef::Import(2),
+                    super_field: ObjectRef::Null,
+                    archetype: ObjectRef::Null,
+                    outer: ObjectRef::Export(999), // out-of-bounds outer
+                    object_name: "CompA".into(),
+                    flags: 0,
+                    serial_size: off1 - off0,
+                    serial_offset: off0,
+                },
+                ExportEntry {
+                    class: ObjectRef::Import(2),
+                    super_field: ObjectRef::Null,
+                    archetype: ObjectRef::Null,
+                    outer: ObjectRef::Export(999),
+                    object_name: "CompB".into(),
+                    flags: 0,
+                    serial_size: (data.len() as i64) - off1,
+                    serial_offset: off1,
+                },
+            ],
+            reverse_bytes: false,
+        };
+        let lvl = read_level(&pkg, &data).unwrap();
+        assert_eq!(lvl.placements.len(), 2);
+        // CompA composes only once with CompB (10 + 10 = 20), not 32x around the cycle.
+        assert!((lvl.placements[0].actor.location[0] - 20.0).abs() < 1e-4);
+        assert_eq!(lvl.placements[0].actor.name, "CompA");
     }
 }

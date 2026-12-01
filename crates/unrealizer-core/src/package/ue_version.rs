@@ -105,13 +105,13 @@ static DEFAULT: RwLock<Option<UeVersion>> = RwLock::new(None);
 
 /// Sets the engine version assumed for unversioned packages.
 pub fn set_default(v: Option<UeVersion>) {
-    *DEFAULT.write().unwrap() = v;
+    *DEFAULT.write().unwrap_or_else(|e| e.into_inner()) = v;
 }
 
 /// The engine version assumed for unversioned packages: `set_default`,
 /// else `UNREALIZER_UE_VERSION`.
 pub fn default_version() -> Option<UeVersion> {
-    if let Some(v) = *DEFAULT.read().unwrap() {
+    if let Some(v) = *DEFAULT.read().unwrap_or_else(|e| e.into_inner()) {
         return Some(v);
     }
     std::env::var("UNREALIZER_UE_VERSION")

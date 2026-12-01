@@ -309,7 +309,12 @@ fn try_parse(data: &[u8], script: Option<&ScriptObjects>, extra: usize) -> Resul
     let mut positions = vec![0u64; export_count];
     if ue53 {
         for (i, e) in raw_exports.iter().enumerate() {
-            positions[i] = header + e.offset.saturating_sub(0);
+            positions[i] = header
+                .checked_add(e.offset)
+                .ok_or_else(|| ParseError::InvalidData {
+                    offset: s.export_map as u64,
+                    message: format!("zen export `{}` offset overflow", e.name),
+                })?;
         }
     } else {
         // Export bundle entries: (local export index, command), serialize
@@ -324,7 +329,12 @@ fn try_parse(data: &[u8], script: Option<&ScriptObjects>, extra: usize) -> Resul
             if cmd == 1 {
                 if let Some(e) = raw_exports.get(idx) {
                     positions[idx] = at;
-                    at += e.size;
+                    at = at
+                        .checked_add(e.size)
+                        .ok_or_else(|| ParseError::InvalidData {
+                            offset: s.export_bundle_entries as u64,
+                            message: format!("zen export `{}` size overflow", e.name),
+                        })?;
                 }
             }
         }

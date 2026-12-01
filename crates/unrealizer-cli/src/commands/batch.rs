@@ -304,8 +304,14 @@ fn run_archives(
         if opts.check_only {
             rep.status = "readable";
         } else if mesh || texture {
-            let stem = &path[..path.rfind('.').unwrap_or(path.len())];
-            let out = output.join(stem.trim_start_matches('/'));
+            let Some(safe_path) = unrealizer_core::archive::sanitize_archive_path(&path) else {
+                rep.status = "failed";
+                rep.notes.push(format!("unsafe archive path `{path}`"));
+                reports.push(rep);
+                continue;
+            };
+            let stem = &safe_path[..safe_path.rfind('.').unwrap_or(safe_path.len())];
+            let out = output.join(stem);
             let result = catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<PathBuf> {
                 std::fs::create_dir_all(out.parent().unwrap_or(&output))?;
                 if mesh {

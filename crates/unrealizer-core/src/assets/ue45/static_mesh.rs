@@ -154,10 +154,14 @@ fn read_lod<'a>(
         if ctx.at_least(5, 1) {
             r.skip(4)?; // bAffectDistanceFieldLighting
         }
+        let index_count = tris.checked_mul(3).ok_or_else(|| ParseError::InvalidData {
+            offset: r.position(),
+            message: format!("static mesh triangle count {tris} overflows"),
+        })?;
         sections.push(IrMeshSection {
             material_index,
             first_index,
-            index_count: tris * 3,
+            index_count,
         });
     }
     if ctx.at_least(5, 6) {
@@ -321,8 +325,8 @@ pub(crate) fn read_static_vertices(r: &mut BinaryReader, ctx: &Ctx) -> Result<No
         offset: 0,
         message: format!("static mesh {what}: {count} x {size} bytes for {n} vertices"),
     };
-    let mut normals = Vec::with_capacity(n);
-    let mut uvs = Vec::with_capacity(n);
+    let mut normals = Vec::with_capacity(n.min(65_536));
+    let mut uvs = Vec::with_capacity(n.min(65_536));
     if !ctx.at_least(4, 19) {
         let (size, count, bytes) = bulk_array(r)?;
         if count != n || size != tangent_size + uv_size * uv_sets || uv_sets == 0 {
@@ -343,7 +347,10 @@ pub(crate) fn read_static_vertices(r: &mut BinaryReader, ctx: &Ctx) -> Result<No
         normals.push(packed_normal(&bytes[i * size + size / 2..], high, xor));
     }
     let (size, count, bytes) = bulk_array(r)?;
-    if uv_sets == 0 || size != uv_size || count < n * uv_sets {
+    let need_uvs = n
+        .checked_mul(uv_sets)
+        .ok_or_else(|| bad("texture coordinates", size, count))?;
+    if uv_sets == 0 || size != uv_size || count < need_uvs {
         return Err(bad("texture coordinates", size, count));
     }
     for i in 0..n {

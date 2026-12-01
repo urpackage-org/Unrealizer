@@ -201,12 +201,25 @@ fn simple(n: &str) -> PropType {
 
 // ---------------------------------------------------------------- tagged
 
+const MAX_DEPTH: usize = 64;
+
+fn check_depth(r: &BinaryReader, depth: usize, what: &str) -> Result<()> {
+    if depth >= MAX_DEPTH {
+        return Err(ParseError::InvalidData {
+            offset: r.position(),
+            message: format!("{what} nesting exceeds limit ({MAX_DEPTH})"),
+        });
+    }
+    Ok(())
+}
+
 struct TypeNode {
     name: String,
     inner: Vec<TypeNode>,
 }
 
-fn read_type_tree(r: &mut BinaryReader, ctx: &Ctx) -> Result<TypeNode> {
+fn read_type_tree(r: &mut BinaryReader, ctx: &Ctx, depth: usize) -> Result<TypeNode> {
+    check_depth(r, depth, "property type tree")?;
     let name = ctx.name(r)?;
     let n = r.read_i32()?;
     if !(0..=16).contains(&n) {
@@ -217,7 +230,7 @@ fn read_type_tree(r: &mut BinaryReader, ctx: &Ctx) -> Result<TypeNode> {
     }
     let mut inner = Vec::new();
     for _ in 0..n {
-        inner.push(read_type_tree(r, ctx)?);
+        inner.push(read_type_tree(r, ctx, depth + 1)?);
     }
     Ok(TypeNode { name, inner })
 }
@@ -251,6 +264,11 @@ fn node_to_type(n: &TypeNode) -> PropType {
 }
 
 pub fn read_tagged(r: &mut BinaryReader, ctx: &Ctx) -> Result<Props> {
+    read_tagged_at(r, ctx, 0)
+}
+
+fn read_tagged_at(r: &mut BinaryReader, ctx: &Ctx, depth: usize) -> Result<Props> {
+    check_depth(r, depth, "tagged property")?;
     let mut props = Props::default();
     for _ in 0..100_000 {
         let name = ctx.name(r)?;
@@ -261,7 +279,7 @@ pub fn read_tagged(r: &mut BinaryReader, ctx: &Ctx) -> Result<Props> {
         let size;
         let mut bool_value = false;
         if ctx.ue5 >= VER_UE5_PROPERTY_TAG_COMPLETE_TYPE_NAME {
-            ty = node_to_type(&read_type_tree(r, ctx)?);
+            ty = node_to_type(&read_type_tree(r, ctx, depth)?);
             size = r.read_i32()?;
             let flags = r.read_u8()?;
             if flags & 0x01 != 0 {
@@ -330,7 +348,8 @@ pub fn read_tagged(r: &mut BinaryReader, ctx: &Ctx) -> Result<Props> {
             Prop::Bool(bool_value)
         } else {
             let mut sub = BinaryReader::new(r.read_bytes(size as usize)?);
-            read_value(&mut sub, ctx, &ty, Mode::Tagged(size as usize)).unwrap_or(Prop::Opaque)
+            read_value(&mut sub, ctx, &ty, Mode::Tagged(size as usize), depth + 1)
+                .unwrap_or(Prop::Opaque)
         };
         r.seek(start + size as u64);
         props.0.push((name, value));
@@ -344,6 +363,17 @@ pub fn read_tagged(r: &mut BinaryReader, ctx: &Ctx) -> Result<Props> {
 // ----------------------------------------------------------- unversioned
 
 pub fn read_unversioned(r: &mut BinaryReader, ctx: &Ctx, m: &Usmap, class: &str) -> Result<Props> {
+    read_unversioned_at(r, ctx, m, class, 0)
+}
+
+fn read_unversioned_at(
+    r: &mut BinaryReader,
+    ctx: &Ctx,
+    m: &Usmap,
+    class: &str,
+    depth: usize,
+) -> Result<Props> {
+    check_depth(r, depth, "unversioned property")?;
     if m.chain(class).is_empty() {
         return Err(ParseError::Unsupported(format!(
             "the .usmap has no layout for `{class}` (wrong mappings for this game?)"
@@ -364,8 +394,14 @@ pub fn read_unversioned(r: &mut BinaryReader, ctx: &Ctx, m: &Usmap, class: &str)
         }
         total += skip + n;
         frags.push((skip, zeroes, n));
-        if last || frags.len() > 4096 {
+        if last {
             break;
+        }
+        if frags.len() > 4096 {
+            return Err(ParseError::InvalidData {
+                offset: r.position(),
+                message: "unversioned property header exceeds fragment limit".into(),
+            });
         }
     }
     let mask: Vec<bool> = if zero_bits == 0 {
@@ -402,7 +438,7 @@ pub fn read_unversioned(r: &mut BinaryReader, ctx: &Ctx, m: &Usmap, class: &str)
             let value = if is_zero {
                 zero_value(&info.ty)
             } else {
-                read_value(r, ctx, &info.ty, Mode::Unversioned).map_err(|e| {
+                read_value(r, ctx, &info.ty, Mode::Unversioned, depth + 1).map_err(|e| {
                     ParseError::InvalidData {
                         offset: r.position(),
                         message: format!("{class}.{}: {e}", info.name),
@@ -455,7 +491,14 @@ fn count(r: &mut BinaryReader) -> Result<usize> {
     Ok(n as usize)
 }
 
-fn read_value(r: &mut BinaryReader, ctx: &Ctx, ty: &PropType, mode: Mode) -> Result<Prop> {
+fn read_value(
+    r: &mut BinaryReader,
+    ctx: &Ctx,
+    ty: &PropType,
+    mode: Mode,
+    depth: usize,
+) -> Result<Prop> {
+    check_depth(r, depth, "property value")?;
     let tagged = mode != Mode::Unversioned;
     Ok(match ty {
         PropType::Simple(t) => match t.as_str() {
@@ -520,17 +563,19 @@ fn read_value(r: &mut BinaryReader, ctx: &Ctx, ty: &PropType, mode: Mode) -> Res
             if tagged {
                 Prop::Name(ctx.name(r)?)
             } else {
-                let v = read_value(r, ctx, inner, mode)?.as_i64().unwrap_or(0);
+                let v = read_value(r, ctx, inner, mode, depth + 1)?
+                    .as_i64()
+                    .unwrap_or(0);
                 match ctx.mappings.as_ref().and_then(|m| m.enum_name(name, v)) {
                     Some(n) => Prop::Name(n.to_string()),
                     None => Prop::Int(v),
                 }
             }
         }
-        PropType::Struct(s) => read_struct(r, ctx, s, mode)?,
+        PropType::Struct(s) => read_struct(r, ctx, s, mode, depth + 1)?,
         PropType::Optional(inner) => {
             if r.read_i32()? != 0 {
-                read_value(r, ctx, inner, inner_mode(mode))?
+                read_value(r, ctx, inner, inner_mode(mode), depth + 1)?
             } else {
                 Prop::Opaque
             }
@@ -539,7 +584,7 @@ fn read_value(r: &mut BinaryReader, ctx: &Ctx, ty: &PropType, mode: Mode) -> Res
             if matches!(ty, PropType::Set(_)) {
                 let removed = count(r)?;
                 for _ in 0..removed {
-                    read_value(r, ctx, inner, inner_mode(mode))?;
+                    read_value(r, ctx, inner, inner_mode(mode), depth + 1)?;
                 }
             }
             let n = count(r)?;
@@ -568,20 +613,20 @@ fn read_value(r: &mut BinaryReader, ctx: &Ctx, ty: &PropType, mode: Mode) -> Res
             }
             let mut items = Vec::with_capacity(n.min(4096));
             for _ in 0..n {
-                items.push(read_value(r, ctx, &inner, inner_mode(mode))?);
+                items.push(read_value(r, ctx, &inner, inner_mode(mode), depth + 1)?);
             }
             Prop::Array(items)
         }
         PropType::Map(k, v) => {
             let removed = count(r)?;
             for _ in 0..removed {
-                read_value(r, ctx, k, inner_mode(mode))?;
+                read_value(r, ctx, k, inner_mode(mode), depth + 1)?;
             }
             let n = count(r)?;
             let mut items = Vec::with_capacity(n.min(4096));
             for _ in 0..n {
-                let key = read_value(r, ctx, k, inner_mode(mode))?;
-                let val = read_value(r, ctx, v, inner_mode(mode))?;
+                let key = read_value(r, ctx, k, inner_mode(mode), depth + 1)?;
+                let val = read_value(r, ctx, v, inner_mode(mode), depth + 1)?;
                 items.push((key, val));
             }
             Prop::Map(items)
@@ -690,7 +735,14 @@ fn native(name: &str) -> Option<Native> {
     })
 }
 
-fn read_struct(r: &mut BinaryReader, ctx: &Ctx, name: &str, mode: Mode) -> Result<Prop> {
+fn read_struct(
+    r: &mut BinaryReader,
+    ctx: &Ctx,
+    name: &str,
+    mode: Mode,
+    depth: usize,
+) -> Result<Prop> {
+    check_depth(r, depth, "struct")?;
     if let Some(kind) = native(name) {
         let mut vals = Vec::new();
         match kind {
@@ -757,9 +809,9 @@ fn read_struct(r: &mut BinaryReader, ctx: &Ctx, name: &str, mode: Mode) -> Resul
             let m = ctx.mappings.clone().ok_or_else(|| {
                 ParseError::Unsupported("unversioned struct without --usmap".into())
             })?;
-            read_unversioned(r, ctx, &m, name)?
+            read_unversioned_at(r, ctx, &m, name, depth + 1)?
         }
-        _ => read_tagged(r, ctx)?,
+        _ => read_tagged_at(r, ctx, depth + 1)?,
     };
     Ok(Prop::Struct(name.to_string(), props))
 }

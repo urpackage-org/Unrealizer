@@ -520,8 +520,13 @@ fn read_skin_weights(r: &mut BinaryReader, ctx: &Ctx) -> Result<Vec<Vec<(u16, f3
                 .collect(),
         )
     };
-    let stride = max_infl * (bsize + wsize);
-    let mut out = Vec::with_capacity(vertices);
+    let stride = max_infl
+        .checked_mul(bsize + wsize)
+        .ok_or_else(|| ParseError::InvalidData {
+            offset: r.position(),
+            message: "skin weight stride overflow".into(),
+        })?;
+    let mut out = Vec::with_capacity(vertices.min(65_536));
     for i in 0..vertices {
         let (at, k) = if variable {
             let l = *lookup.get(i).ok_or(ParseError::InvalidData {
@@ -530,7 +535,13 @@ fn read_skin_weights(r: &mut BinaryReader, ctx: &Ctx) -> Result<Vec<Vec<(u16, f3
             })?;
             ((l >> 8) as usize, (l & 0xFF) as usize)
         } else {
-            (i * stride, max_infl)
+            let at = i
+                .checked_mul(stride)
+                .ok_or_else(|| ParseError::InvalidData {
+                    offset: r.position(),
+                    message: "skin weight offset overflow".into(),
+                })?;
+            (at, max_infl)
         };
         out.push(read_one(at, k).ok_or(ParseError::InvalidData {
             offset: r.position(),
@@ -559,7 +570,9 @@ fn build(mesh: &mut IrSkeletalMesh, lod: Lod, materials: Vec<i32>) -> Result<()>
         mesh.add_vertex(v);
     }
     for s in &lod.sections {
-        let end = (s.base_vertex as usize + s.vertices as usize).min(n);
+        let end = (s.base_vertex as usize)
+            .saturating_add(s.vertices as usize)
+            .min(n);
         for vi in s.base_vertex as usize..end {
             let Some(w) = lod.weights.get(vi) else {
                 continue;
@@ -585,7 +598,7 @@ fn build(mesh: &mut IrSkeletalMesh, lod: Lod, materials: Vec<i32>) -> Result<()>
         mesh.sections.push(IrMeshSection {
             material_index: s.material,
             first_index: first,
-            index_count: (s.tris * 3).min(ni - first),
+            index_count: s.tris.saturating_mul(3).min(ni - first),
         });
         slots = slots.max(s.material.max(0) as usize + 1);
     }

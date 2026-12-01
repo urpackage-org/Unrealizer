@@ -10,7 +10,13 @@ use std::io::Read;
 
 /// Decompresses one archive block to exactly `out_len` bytes.
 pub fn decompress_named(method: &str, data: &[u8], out_len: usize) -> Result<Vec<u8>> {
+    const MAX_DECOMPRESSED_BLOCK: usize = 64 * 1024 * 1024;
     let fail = |message: String| ParseError::DecompressionFailed { offset: 0, message };
+    if out_len > MAX_DECOMPRESSED_BLOCK {
+        return Err(fail(format!(
+            "decompressed block size {out_len} exceeds limit ({MAX_DECOMPRESSED_BLOCK})"
+        )));
+    }
     let mut out = vec![0u8; out_len];
     match method.to_ascii_lowercase().as_str() {
         "" | "none" => {
@@ -81,5 +87,10 @@ mod tests {
     #[test]
     fn unknown_method_is_an_error() {
         assert!(decompress_named("Bink", b"x", 1).is_err());
+    }
+
+    #[test]
+    fn rejects_oversized_decompression_output() {
+        assert!(decompress_named("Zlib", b"", 128 * 1024 * 1024).is_err());
     }
 }

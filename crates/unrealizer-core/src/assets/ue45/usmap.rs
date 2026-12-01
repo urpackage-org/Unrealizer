@@ -132,21 +132,35 @@ impl Usmap {
             c.bytes(n * 20)?;
             c.u32()?; // net CL
         }
+        const MAX_USMAP_UNCOMPRESSED: usize = 64 * 1024 * 1024;
         let method = c.u8()?;
         let comp = c.u32()? as usize;
         let size = c.u32()? as usize;
+        if size > MAX_USMAP_UNCOMPRESSED {
+            return Err(ParseError::InvalidData {
+                offset: c.pos as u64,
+                message: format!("usmap uncompressed size {size} exceeds limit"),
+            });
+        }
         let raw = c.bytes(comp)?;
         let body = match method {
             0 => raw.to_vec(),
             1 => decompress_named("Oodle", raw, size)?,
             2 => {
-                let mut out = Vec::with_capacity(size);
+                let mut out = Vec::with_capacity(size.min(1024 * 1024));
                 brotli_decompressor::Decompressor::new(raw, 4096)
+                    .take((MAX_USMAP_UNCOMPRESSED + 1) as u64)
                     .read_to_end(&mut out)
                     .map_err(|e| ParseError::DecompressionFailed {
                         offset: 0,
                         message: format!("usmap brotli: {e}"),
                     })?;
+                if out.len() > MAX_USMAP_UNCOMPRESSED {
+                    return Err(ParseError::InvalidData {
+                        offset: c.pos as u64,
+                        message: "usmap brotli stream exceeds size limit".into(),
+                    });
+                }
                 out
             }
             3 => decompress_named("Zstd", raw, size)?,
@@ -205,23 +219,31 @@ impl Usmap {
         fn prop_type(
             c: &mut Cursor,
             name: &dyn Fn(&mut Cursor) -> Result<Option<String>>,
+            depth: usize,
         ) -> Result<PropType> {
+            const MAX_DEPTH: usize = 64;
+            if depth >= MAX_DEPTH {
+                return Err(ParseError::InvalidData {
+                    offset: c.pos as u64,
+                    message: "usmap property type nesting exceeds limit".into(),
+                });
+            }
             let t = c.u8()?;
             Ok(match t {
                 26 => {
-                    let inner = prop_type(c, name)?;
+                    let inner = prop_type(c, name, depth + 1)?;
                     PropType::Enum {
                         inner: Box::new(inner),
                         name: name(c)?.unwrap_or_default(),
                     }
                 }
                 9 => PropType::Struct(name(c)?.unwrap_or_default()),
-                8 => PropType::Array(Box::new(prop_type(c, name)?)),
-                25 => PropType::Set(Box::new(prop_type(c, name)?)),
-                28 => PropType::Optional(Box::new(prop_type(c, name)?)),
+                8 => PropType::Array(Box::new(prop_type(c, name, depth + 1)?)),
+                25 => PropType::Set(Box::new(prop_type(c, name, depth + 1)?)),
+                28 => PropType::Optional(Box::new(prop_type(c, name, depth + 1)?)),
                 24 => {
-                    let k = prop_type(c, name)?;
-                    let v = prop_type(c, name)?;
+                    let k = prop_type(c, name, depth + 1)?;
+                    let v = prop_type(c, name, depth + 1)?;
                     PropType::Map(Box::new(k), Box::new(v))
                 }
                 t => PropType::Simple(
@@ -243,7 +265,7 @@ impl Usmap {
                 let index = c.u16()? as usize;
                 let dim = c.u8()? as usize;
                 let pname = name(&mut c)?.unwrap_or_default();
-                let ty = prop_type(&mut c, &name)?;
+                let ty = prop_type(&mut c, &name, 0)?;
                 for j in 0..dim.max(1) {
                     properties.insert(
                         index + j,
@@ -310,23 +332,26 @@ static LOADED: OnceLock<Mutex<HashMap<PathBuf, Arc<Usmap>>>> = OnceLock::new();
 
 /// Sets the `.usmap` used for unversioned packages (`--usmap`).
 pub fn set_default_path(p: PathBuf) {
-    *DEFAULT_PATH.lock().unwrap() = Some(p);
+    *DEFAULT_PATH.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
 }
 
 /// The `.usmap` from `--usmap` / `UNREALIZER_USMAP`, loaded once.
 pub fn default_mappings() -> Option<Result<Arc<Usmap>>> {
     let path = DEFAULT_PATH
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .clone()
         .or_else(|| std::env::var_os("UNREALIZER_USMAP").map(PathBuf::from))?;
     let cache = LOADED.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(m) = cache.lock().unwrap().get(&path) {
+    if let Some(m) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&path) {
         return Some(Ok(m.clone()));
     }
     let loaded = Usmap::open(&path).map(Arc::new);
     if let Ok(m) = &loaded {
-        cache.lock().unwrap().insert(path, m.clone());
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path, m.clone());
     }
     Some(loaded)
 }

@@ -71,8 +71,8 @@ pub(crate) fn key_required(what: &str) -> ParseError {
     ))
 }
 
-pub(crate) fn align16(n: u64) -> u64 {
-    (n + 15) & !15
+pub(crate) fn align16(n: u64) -> Option<u64> {
+    n.checked_add(15).map(|v| v & !15)
 }
 
 #[cfg(test)]

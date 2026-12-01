@@ -54,7 +54,11 @@ pub fn run_archives(
     let mut written = 0;
     let mut failed = 0;
     for e in wanted {
-        let rel = Path::new(&e.path);
+        let Some(safe) = unrealizer_core::archive::sanitize_archive_path(&e.path) else {
+            eprintln!("skipped unsafe path {}", e.path);
+            continue;
+        };
+        let rel = Path::new(&safe);
         if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
             eprintln!("skipped unsafe path {}", e.path);
             continue;

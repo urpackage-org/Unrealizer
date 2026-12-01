@@ -193,7 +193,7 @@ fn scan_archive(path: &Path, report: &mut FileReport) {
         let first = names[0].as_str();
         let stem = first.rsplit('/').next().unwrap_or(first);
         let how = match kind {
-            "Maps" => "maps from UE4/UE5 archives are not converted yet".to_string(),
+            "Maps" => format!("unrealizer convert --game {p} {first} --to gltf -o {stem}"),
             "Textures" => format!("unrealizer export-texture --game {p} {first} -o {stem}.png"),
             "Other packages" => format!(
                 "unrealizer export-mesh --game {p} {first} -o {stem}.gltf   (or export-texture for a texture)"
@@ -201,6 +201,11 @@ fn scan_archive(path: &Path, report: &mut FileReport) {
             _ => format!("unrealizer export-mesh --game {p} {first} -o {stem}.gltf"),
         };
         report.groups.push(Group { kind, names, how });
+    }
+    if !has_key && g.skipped.iter().any(|(_, msg)| msg.contains("--aes-key")) {
+        report.advice.push(format!(
+            "Some UE4/UE5 archives are encrypted and were skipped. Pass the game's AES key:\n    unrealizer scan {p} --aes-key <KEY>\n  (Unrealizer never guesses or downloads keys.)"
+        ));
     }
     report.advice.push(format!(
         "{} archive(s), {} files, {} packages{}. Packages are named by their path inside the archive (e.g. /Game/Characters/SK_Hero). Cooked files often carry no engine version: add --ue X.Y (4.15 for UT4), and for unversioned UE5 games --usmap <mappings.usmap>. Groups above are guessed from UE naming (SK_, SM_, T_); list everything with:\n    unrealizer unpack {p} --list",

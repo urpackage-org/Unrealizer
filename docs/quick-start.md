@@ -10,8 +10,12 @@ You need your own copy of the game. Unrealizer ships no game content; see
 
 ## 1. Get Unrealizer
 
-**Download** a prebuilt Windows or Linux build from the repository's
-Releases page (once releases are published).
+**Download** a prebuilt build from the
+[Releases](https://github.com/jf1shh/Unrealizer/releases) page. On Windows,
+run the `...-windows-x86_64-setup.exe` installer (no admin prompt; it adds
+`unrealizer` to your PATH and the viewer to the Start menu). On Linux, unpack
+the `...-linux-x86_64.tar.gz` and run `./install.sh` (installs to
+`~/.local/bin`).
 
 **Or build it** with [Rust](https://rustup.rs) installed:
 

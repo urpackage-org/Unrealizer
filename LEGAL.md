@@ -8,8 +8,10 @@ planning something commercial, ask a lawyer.
 
 ## What Unrealizer is
 
+- Free software under the GNU GPL, version 3 or later ([LICENSE](LICENSE)).
+  The license covers Unrealizer's code only, never game content.
 - Original code that reads documented and reverse-engineered file formats,
-  in the tradition of UEViewer, UModel and CUE4Parse.
+  in the tradition of UEViewer (UModel) and CUE4Parse.
 - No textures, models, sounds, maps, scripts or other files from any game
   are included in releases, and none are downloaded by the tool.
 - "Unreal", "Unreal Tournament" and "Unreal Engine" are trademarks of Epic
@@ -72,9 +74,7 @@ These must be done before it is made public or a release is published:
    in a local folder that tests read through an environment variable.
 2. **Make real-sample tests skip when that folder is absent.** Today they
    fail instead (for example `crates/unrealizer-core/tests/mixer_real.rs`).
-3. **Add a `LICENSE` file** for the code. None exists yet; `Cargo.toml` does
-   not declare one either.
-4. **Keep converted files out of git.** As of 2026-12-01 no converted
+3. **Keep converted files out of git.** As of 2026-12-01 no converted
    asset (glTF, bin, TGA, WAV, uasset) is tracked outside `test-assets/`;
    `.gitignore` already excludes stage outputs. Screenshots of renders, like
    `docs/viewer/*.png`, are fine.

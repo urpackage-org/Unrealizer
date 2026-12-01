@@ -41,6 +41,7 @@ cargo run -p unrealizer-cli -- games [<dir>...]                  # Detected game
 cargo run -p unrealizer-cli -- recipe check|gallery ...          # Shareable recipes (docs/recipes/README.md)
 cargo run -p unrealizer-cli -- batch <dir> -o <out-dir> [--check] [--search <dir>]  # Whole install/mod folder -> glTF/PNG/WAV + batch-report.json (docs/batch.md)
 cargo run --release -p unrealizer-viewer -- [folder|package|.gltf]  # 3D viewer GUI (docs/viewer)
+cargo run -p unrealizer-cli -- script extract <Pkg.u> -o <dir>   # UnrealScript source out of a package (docs/unrealscript.md)
 python3 -m unittest discover blender/tests     # Blender add-on (blender/README.md); blender_smoke.py runs it in Blender
 python3 scripts/probe-package.py <package>     # Raw header/tables (does not use our parser)
 scripts/ask_canon.sh "layout question"         # Nexus unreal_canon; verify hits

@@ -12,6 +12,7 @@ use crate::builder::{BuilderEvent, CharacterBuilder};
 use crate::loaders::{self, PackageEntry};
 use crate::print_panel::{PrintAction, PrintPanel};
 use crate::scene::{Scene, ViewMesh};
+use crate::script_editor::ScriptEditor;
 use crate::theme;
 use crate::viewport::Viewport;
 use crate::weapon_builder::WeaponBuilder;
@@ -46,6 +47,13 @@ enum RightTab {
 
 type LoadResult = (LoadRequest, anyhow::Result<ViewMesh>, f32);
 
+/// The top-level workspaces, switched from the menu bar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Workspace {
+    Viewer,
+    Script,
+}
+
 pub struct ViewerApp {
     /// The scene shown in the viewport. Public so embedding tools can drive it.
     pub scene: Scene,
@@ -63,6 +71,9 @@ pub struct ViewerApp {
     thumbnails_for: Option<u64>,
     log: Vec<LogLine>,
     started: Instant,
+    workspace: Workspace,
+    /// The UnrealScript editor workspace.
+    pub script: ScriptEditor,
     print: PrintPanel,
     /// The asset scene while a print preview is shown.
     stashed_scene: Option<Scene>,
@@ -93,10 +104,20 @@ impl ViewerApp {
             thumbnails_for: None,
             log: Vec::new(),
             started: Instant::now(),
+            workspace: Workspace::Viewer,
+            script: ScriptEditor::default(),
             print: PrintPanel::default(),
             stashed_scene: None,
         };
         app.log(LogLevel::Info, "Unrealizer viewer ready".into());
+        if let Some(p) = start
+            .as_ref()
+            .filter(|p| crate::script_editor::is_script_path(p))
+        {
+            app.workspace = Workspace::Script;
+            app.script.open_start(&cc.egui_ctx, p);
+            return app;
+        }
         if let Some(p) = start.filter(|p| p.is_file()) {
             app.tree.reveal(&p);
             app.request_load(&cc.egui_ctx, p, None);
@@ -176,6 +197,9 @@ impl ViewerApp {
                             .strong()
                             .color(theme::TEXT_BRIGHT),
                     );
+                    ui.add_space(12.0);
+                    ui.selectable_value(&mut self.workspace, Workspace::Viewer, "👁 Viewer");
+                    ui.selectable_value(&mut self.workspace, Workspace::Script, "📜 UnrealScript");
                     ui.add_space(12.0);
                     ui.menu_button("File", |ui| {
                         if ui
@@ -657,6 +681,10 @@ impl eframe::App for ViewerApp {
         self.handle_dropped_files(&ctx);
 
         self.menu_bar(ui);
+        if self.workspace == Workspace::Script {
+            egui::CentralPanel::no_frame().show(ui, |ui| self.script.ui(ui));
+            return;
+        }
         self.status_bar(ui);
         self.content_browser(ui);
         self.details(ui);

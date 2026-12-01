@@ -126,6 +126,12 @@ scene.add(head, glam::Mat4::IDENTITY);
 viewport.ui(ui, frame, &scene);
 ```
 
+## UnrealScript workspace
+
+**📜 UnrealScript** in the menu bar switches to the script editor and helper:
+class browser, highlighting, go-to-definition, mod templates and compiling with
+the game's `ucc`. See [../unrealscript.md](../unrealscript.md).
+
 ## Tests
 
 `cargo test -p unrealizer-viewer` covers scene bounds and normals, legacy

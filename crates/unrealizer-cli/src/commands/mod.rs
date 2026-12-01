@@ -16,6 +16,7 @@ pub mod pack_sound;
 pub mod print;
 pub mod recipe;
 pub mod scan;
+pub mod script;
 pub mod support;
 pub mod unpack;
 

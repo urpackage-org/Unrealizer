@@ -19,6 +19,7 @@ pub mod loaders;
 pub mod print_panel;
 pub mod render;
 pub mod scene;
+pub mod script_editor;
 pub mod theme;
 pub mod viewport;
 pub mod weapon_builder;

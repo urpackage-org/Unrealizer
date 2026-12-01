@@ -101,6 +101,18 @@ pub struct IrSocket {
     pub rotation: [f32; 4],
 }
 
+/// UE1/UE2 `ULodMesh` placement: the engine draws a mesh-space vertex at
+/// `RotOrigin * ((v - MeshOrigin) * MeshScale)`. Re-imports into those
+/// engines (`#exec MESH ORIGIN` / `SCALE`) need it to stand the model up the
+/// same way.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LegacyMeshPlacement {
+    pub origin: [f32; 3],
+    /// `FRotator` (pitch, yaw, roll) in 65536-per-turn units.
+    pub rotation: [i32; 3],
+    pub scale: [f32; 3],
+}
+
 /// A skinned mesh bound to a reference skeleton.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrSkeletalMesh {
@@ -119,6 +131,8 @@ pub struct IrSkeletalMesh {
     pub morph_sequences: Vec<IrMorphSequence>,
     /// Attachment points (UE3+ sockets).
     pub sockets: Vec<IrSocket>,
+    /// `MeshOrigin` / `RotOrigin` / `MeshScale` of a UE2 skeletal mesh.
+    pub legacy_placement: Option<LegacyMeshPlacement>,
 }
 
 impl IrSkeletalMesh {
@@ -133,6 +147,7 @@ impl IrSkeletalMesh {
             morph_targets: Vec::new(),
             morph_sequences: Vec::new(),
             sockets: Vec::new(),
+            legacy_placement: None,
         }
     }
 

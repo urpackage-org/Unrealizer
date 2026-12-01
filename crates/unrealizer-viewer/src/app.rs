@@ -6,7 +6,9 @@ use std::time::Instant;
 
 use eframe::egui::{self, Color32, RichText};
 
+use crate::anim::AnimPlayer;
 use crate::browser::{ContentTree, TreeEvent, TreeHighlight};
+use crate::builder::{BuilderEvent, CharacterBuilder};
 use crate::loaders::{self, PackageEntry};
 use crate::print_panel::{PrintAction, PrintPanel};
 use crate::scene::{Scene, ViewMesh};
@@ -34,12 +36,21 @@ struct LoadRequest {
     object: Option<PackageEntry>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RightTab {
+    Details,
+    Builder,
+}
+
 type LoadResult = (LoadRequest, anyhow::Result<ViewMesh>, f32);
 
 pub struct ViewerApp {
     /// The scene shown in the viewport. Public so embedding tools can drive it.
     pub scene: Scene,
     pub viewport: Viewport,
+    pub player: AnimPlayer,
+    pub builder: CharacterBuilder,
+    right_tab: RightTab,
     tree: ContentTree,
     selected: Option<LoadRequest>,
     loading: Option<LoadRequest>,
@@ -66,6 +77,9 @@ impl ViewerApp {
         let mut app = ViewerApp {
             scene: Scene::default(),
             viewport: Viewport::default(),
+            player: AnimPlayer::default(),
+            builder: CharacterBuilder::default(),
+            right_tab: RightTab::Details,
             tree: ContentTree::new(folder),
             selected: None,
             loading: None,
@@ -175,6 +189,11 @@ impl ViewerApp {
                         }
                         if ui.button("Quit").clicked() {
                             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    });
+                    ui.menu_button("Tools", |ui| {
+                        if ui.button("🔨 Character Builder").clicked() {
+                            self.right_tab = RightTab::Builder;
                         }
                     });
                     ui.menu_button("View", |ui| {
@@ -317,19 +336,50 @@ impl ViewerApp {
         self.refresh_thumbnails(&ui.ctx().clone());
         egui::Panel::right("details")
             .resizable(true)
-            .default_size(300.0)
-            .min_size(240.0)
+            .default_size(330.0)
+            .min_size(260.0)
             .frame(theme::panel_frame())
             .show(ui, |ui| {
-                theme::panel_header(ui, "☰", "Details");
+                theme::header_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.right_tab, RightTab::Details, "☰ Details");
+                        ui.selectable_value(
+                            &mut self.right_tab,
+                            RightTab::Builder,
+                            "🔨 Character Builder",
+                        );
+                    });
+                });
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         egui::Frame::new()
                             .inner_margin(egui::Margin::same(8))
-                            .show(ui, |ui| self.details_body(ui));
+                            .show(ui, |ui| match self.right_tab {
+                                RightTab::Details => self.details_body(ui),
+                                RightTab::Builder => self.builder_body(ui),
+                            });
                     });
             });
+    }
+
+    fn builder_body(&mut self, ui: &mut egui::Ui) {
+        let selection = self
+            .selected
+            .as_ref()
+            .map(|s| (s.path.clone(), s.object.clone()));
+        let events = self.builder.ui(
+            ui,
+            selection.as_ref().map(|(p, o)| (p.as_path(), o.as_ref())),
+        );
+        for event in events {
+            match event {
+                BuilderEvent::Show(mesh) => self.scene.set_single(*mesh),
+                BuilderEvent::Info(text) => self.log(LogLevel::Ok, text),
+                BuilderEvent::Error(text) => self.log(LogLevel::Error, text),
+            }
+        }
     }
 
     fn details_body(&mut self, ui: &mut egui::Ui) {
@@ -455,9 +505,23 @@ impl ViewerApp {
         if !mesh.animation_names.is_empty() {
             egui::CollapsingHeader::new(format!("Animations ({})", mesh.animation_names.len()))
                 .default_open(false)
-                .show(ui, |ui| {
-                    for name in &mesh.animation_names {
-                        ui.label(RichText::new(format!("▶ {name}")).size(12.0));
+                .show(ui, |ui| match mesh.skin.as_ref() {
+                    Some(skin) => {
+                        for (i, a) in skin.animations.iter().enumerate() {
+                            let playing = self.player.current == Some(i);
+                            let label = format!("▶ {}  ({:.1}s)", a.name, a.duration);
+                            if ui
+                                .selectable_label(playing, RichText::new(label).size(12.0))
+                                .clicked()
+                            {
+                                self.player.play(i);
+                            }
+                        }
+                    }
+                    None => {
+                        for name in &mesh.animation_names {
+                            ui.label(RichText::new(format!("▶ {name}")).size(12.0));
+                        }
                     }
                 });
         }
@@ -551,6 +615,10 @@ impl eframe::App for ViewerApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_loads();
+        let dt = ctx.input(|i| i.stable_dt).min(0.1);
+        if self.player.tick(dt, &mut self.scene) {
+            ctx.request_repaint();
+        }
         self.handle_dropped_files(&ctx);
 
         self.menu_bar(ui);
@@ -576,6 +644,16 @@ impl eframe::App for ViewerApp {
                         }
                     });
                 });
+                let skin = self
+                    .scene
+                    .models()
+                    .first()
+                    .and_then(|m| m.mesh.skin.clone());
+                if skin.is_some() {
+                    egui::Panel::bottom("transport")
+                        .frame(theme::header_frame())
+                        .show(ui, |ui| self.player.ui(ui, skin.as_deref()));
+                }
                 self.viewport.ui(ui, frame, &self.scene);
             });
         self.print_window(&ctx);

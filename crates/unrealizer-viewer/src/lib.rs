@@ -10,8 +10,10 @@
 //! - [`print_panel::PrintPanel`]: the 3D printing export window
 //! - [`app::ViewerApp`]: the full browser + viewport + details application
 
+pub mod anim;
 pub mod app;
 pub mod browser;
+pub mod builder;
 pub mod camera;
 pub mod loaders;
 pub mod print_panel;

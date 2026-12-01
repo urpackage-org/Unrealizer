@@ -6,6 +6,7 @@ need more than that.
 | Page | Read it when |
 |---|---|
 | [Games and their quirks](../games.md) | You want to know what works for a game, which package versions it uses, and its known traps. Generated from the game catalog in code, so it matches what the tool does. |
+| [Batch conversion and mods](../batch.md) | You want a whole install or mod folder converted, or a community package will not open. |
 | [File types](file-types.md) | You have a file and want to know what it is and which command reads it. |
 | [Troubleshooting](troubleshooting.md) | A file will not open, or the result looks wrong. |
 | [FAQ](faq.md) | Can I share this? Does it work with mods? Why glTF? |

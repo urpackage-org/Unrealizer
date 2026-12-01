@@ -48,12 +48,14 @@ Game content lives in these folders inside the install:
 | UT3 | `UTGame/CookedPC/**/CH_*.upk` | `UTGame/CookedPC/**/WP_*.upk` | `UTGame/CookedPC/Maps/*.ut3` | inside `.upk` | inside `.upk` |
 | UE5 project | `Content/**/*.uasset` | | | | |
 
-Per-game details and known quirks: [docs/games.md](games.md).
+`unrealizer support` shows what converts for each game, and
+`unrealizer support ut2004` (or any game id) lists that game's quirks; the
+same information is on [docs/games.md](games.md).
 
 ## 3. Look before you convert
 
 ```
-unrealizer info  "<path>/Animations/HumanFemaleA.ukx"   # what game/version made it
+unrealizer scan  "<path>/Animations/HumanFemaleA.ukx"   # which game, what is inside, how to convert it
 unrealizer list  "<path>/Animations/HumanFemaleA.ukx"   # every object inside
 unrealizer-viewer "<path>/Animations/HumanFemaleA.ukx"  # browse it in 3D
 ```
@@ -82,7 +84,7 @@ A static mesh, a texture, a sound:
 unrealizer export-mesh    "<UT2004>/StaticMeshes/GeneralStatic.usx" -o out/mesh.gltf
 unrealizer export-texture "<UT2004>/Textures/ServerIcons.utx" -o out/icon.png
 unrealizer export-sound   "<UT2004>/Sounds/PlayerFootSteps.uax" -o out/step.wav
-unrealizer batch          "<UT2004>/Textures" -o out/textures   # every .utx to PNG
+unrealizer batch          "<UT2004>" -o out/ut2004   # a whole install or mod folder, with batch-report.json
 ```
 
 Open the `.gltf` in Blender (File > Import > glTF 2.0) or drag it into a UE5

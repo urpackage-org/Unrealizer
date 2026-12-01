@@ -5,9 +5,10 @@ one, arms from another) across the Unreal games Unrealizer reads, and install
 it into a game or UE5 project.
 
 Status: **prototype** (2026-12-01). The library core works on real UT2004
-characters and rebinds UT2004 geometry onto a UE5 skeleton. Installing into
-UT99 / UT2004 / UT3 / UT4 is planned but blocked on package writers that do
-not exist yet; see [Limits](#limits).
+characters and rebinds UT2004 geometry onto a UE5 skeleton. UT2004 installs
+write the sources UT2004's own `ucc make` turns into a player model (one
+build step, not yet tried in the game); UT99 / UT3 / UT4 installs are still
+blocked; see [Limits](#limits).
 
 ## Quick start
 
@@ -34,6 +35,7 @@ mix, wrap it in a [recipe file](recipes/README.md) and use game paths
 ```
 unrealizer mix recipe.json -o out/                      # glTF + textures + mix-report.json
 unrealizer mix recipe.json -o out/ --install ~/MyProject # also drop it into a UE5 project
+unrealizer mix recipe.json -o out/ --install "<steam>/Unreal Tournament 2004"  # UT2004 sources + build steps
 unrealizer games                                         # list detected installs and what each needs
 ```
 
@@ -75,10 +77,39 @@ Code: `crates/unrealizer-core/src/mixer/` (library) and `games/` (installs).
    with their own material slots and textures. The result is an ordinary
    `CharacterClosure`, so `export::gltf::export_closure` writes it and its
    `report` lists what came from where.
+6. **Weld seams** (`mixer/seam.rs`). A part's *cut* vertices are those whose
+   position a triangle left behind in the source also uses (the neck ring of
+   a head, the shoulder ring of an arm). The part further from the core
+   (hands/feet > head/limbs > torso/hips; then later recipe parts) snaps its
+   cut vertices onto the nearest cut vertex of the part it hangs from, within
+   12% of pelvis-head height, copying position, normal and skin weights so
+   the seam stays closed under animation. Spare vertices on the wider ring
+   then close onto the welded ring. The report gives welded / left-open
+   counts.
+
+## UT2004 install
+
+A raw `.ukx` writer is not the route: a UT2004 `USkeletalMesh` carries
+`FStaticLODModel` render data whose `SkinningData` stream is an undocumented
+engine format (UEViewer skips it too), and a mesh without valid LOD models
+would not render. Instead `games::ut2004::character_files` writes what a
+modder would hand to UT2004's own compiler, which generates that data:
+
+| File | Content |
+|---|---|
+| `<Name>/Models/<Name>.psk` | ActorX mesh (`export::psk`), Y-mirrored like UEViewer's exporter so UnrealEd's import mirror restores it |
+| `<Name>/Classes/<Name>.uc` | `#exec MESH MODELIMPORT`, `ORIGIN`/`SCALE` from the base mesh (`MeshOrigin` 0,0,105, `RotOrigin` yaw -16384, scale 0.44 for HumanFemaleA), `DEFAULTANIM` linking the base's `MeshAnimation` (`HumanFemaleA.BipedFemaleA`), `MESHMAP SETTEXTURE` per slot |
+| `<Name>/Textures/<Tex>.tga` | Skins loaded from extra skin packages (stock `PlayerSkins` skins are referenced, not copied) |
+| `System/<Name>.upl` | Player record: `Mesh=<Name>.<Name>Mesh`, `BodySkin`/`FaceSkin` = slots 0/1, `Species=xGame.SPECIES_Human` |
+
+Then: add `EditPackages=<Name>` to `[Editor.EditorEngine]` in
+`System/UT2004.ini`, run `ucc make` in `System/`, pick the character.
+`mix --install` prints these steps; `apply_install` never edits the ini.
 
 ## Viewer / GUI API
 
-Everything the CLI does is a library call, so the 3D viewer can drive it:
+Everything the CLI does is a library call, so the 3D viewer drives it: see the
+Character Builder panel in [docs/viewer](viewer/README.md#character-builder).
 
 | Call | Use |
 |---|---|
@@ -109,16 +140,24 @@ sit on the right bones, the UE5 rebind takes the A-pose, nothing is mirrored.
 
 ## Limits
 
-- **Installing for instant play is blocked for the classic games.** Each
-  needs a package writer Unrealizer does not have: UT99 `.u` + `.int`,
-  UT2004 `.ukx` + `.utx` + `.upl`, UT3 cooked `.upk` (+ `UTCustomChar.ini`),
-  UT4 cooked `.pak`. `games` reports exactly which file blocks each game.
-  UC2 is Xbox-only, so there is no install to write into.
+- **UT2004 is one build step from playable, and unproven in the game.**
+  The generated `#exec` script, `.upl` keys and PSK mirror follow UEViewer's
+  exporter and the documented import directives, but nobody has run
+  `ucc make` on them yet. Unknowns: whether `DEFAULTANIM` accepts a
+  package-qualified animation from another package, and whether a `.upl`
+  without `Portrait`/`Text` shows cleanly in the menu.
+- **UT99 / UT3 / UT4 installs are blocked.** UT99 player models are vertex
+  meshes (a `.u` writer), UT3 needs a cooked `.upk` (+ `UTCustomChar.ini`),
+  UT4 a cooked `.pak`. `games` reports which file blocks each game. UC2 is
+  Xbox-only, so there is no install to write into.
 - **UE5 projects** get the glTF folder under
   `Content/Unrealizer/Characters/<Name>/`; the editor imports it
   (Interchange). That is not a cooked `.uasset` and not instant play.
-- **Seams are not welded.** Where parts from different characters meet
-  (neck, shoulders, wrists) there can be gaps or overlaps; the report warns.
+- **Seams are welded only where the source mesh was connected.** UT2004
+  characters are often built from separate overlapping pieces (Night's arms,
+  many hands); a piece that was never joined to its neighbour has no cut
+  ring, so nothing is welded and it overlaps as it did in the source. Rings
+  of very different size weld with some stretched triangles.
 - **Only skinned humanoids.** Vertex-animated UE1 meshes (`.3d`) and
   morph targets are not mixed (morph loss is reported). Non-humanoid rigs
   (Krall, Skaarj tails) need `bone_overrides` and may still not fit.

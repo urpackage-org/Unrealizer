@@ -6,7 +6,8 @@ report needs.
 
 ## "unsupported package version" or "failed to parse"
 
-1. `unrealizer info <file>`. If this fails too, the file is not a package
+1. `unrealizer scan <file>`. It explains in plain words why a file can't
+   be read. If `info <file>` fails too, the file is not a package
    Unrealizer understands (or it is damaged). Check the first four bytes:
    Unreal packages start with `C1 83 2A 9E`.
 2. Compare the version it prints with [Games](../games.md). A version outside

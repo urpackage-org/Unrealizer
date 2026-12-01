@@ -2,8 +2,9 @@
 
 Unreal games store almost everything in **packages**: one file holding many
 objects (textures, meshes, sounds, scripts). The extension is a hint about
-what is inside, not a different format. `unrealizer info <file>` tells you
-the engine version; `unrealizer list <file>` shows the objects.
+what is inside, not a different format. `unrealizer scan <file>` tells you
+which game made it and how to convert it; `unrealizer list <file>` shows the
+objects. `unrealizer batch <folder>` converts everything it can in a folder.
 
 ## UE1 and UE2 (UT99, Unreal, UT2004, UC2)
 
@@ -18,6 +19,7 @@ the engine version; `unrealizer list <file>` shows the objects.
 | `.umx` | Music (tracker modules inside a package, UE1/UE2) | `list` |
 | `.ogg` | Music (UT2004, plain Ogg Vorbis) | any audio player |
 | `.ka` | Karma physics data (UE2) | `info` |
+| `.umod` (UE1/UE2), `.ut4mod` | Mod installers bundling packages | `unpack`, then the commands above |
 | `.int`, `.upl`, `.ini` | Text: localization, player lists, config | a text editor |
 | `_d.3d` + `_a.3d` | UE1 vertex-mesh source files (mod tools) | `export-mesh3d` |
 

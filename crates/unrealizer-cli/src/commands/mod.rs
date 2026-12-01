@@ -12,3 +12,15 @@ pub mod info;
 pub mod list;
 pub mod mix;
 pub mod recipe;
+pub mod scan;
+pub mod support;
+pub mod unpack;
+
+/// Open a package for a command, explaining in plain words why it can't be
+/// read (community packages fail in many ways; see `diagnose`).
+pub fn open_package(
+    path: &std::path::Path,
+) -> anyhow::Result<(unrealizer_core::package::Package, Vec<u8>)> {
+    unrealizer_core::diagnose::open_package(path)
+        .map_err(|problem| anyhow::anyhow!("can't open {}: {problem}", path.display()))
+}

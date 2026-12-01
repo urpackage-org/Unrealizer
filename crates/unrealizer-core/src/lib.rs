@@ -20,5 +20,6 @@ pub mod games;
 pub mod ir;
 pub mod mixer;
 pub mod package;
+pub mod recipe_file;
 
 pub use error::{ParseError, Result};

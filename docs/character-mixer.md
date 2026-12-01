@@ -12,7 +12,9 @@ blocked; see [Limits](#limits).
 
 ## Quick start
 
-`recipe.json` (package paths are relative to the recipe file):
+`recipe.json` (package paths are relative to the recipe file). To share a
+mix, wrap it in a [recipe file](recipes/README.md) and use game paths
+(`ut2004:Animations/HumanFemaleA.ukx`) so it builds on anyone's install:
 
 ```json
 {

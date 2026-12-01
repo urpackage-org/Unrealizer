@@ -136,6 +136,9 @@ fn read_moves(r: &mut PkgReader<'_>) -> Result<Vec<RawMotionChunk>> {
 }
 
 fn read_analog_track(r: &mut PkgReader<'_>) -> Result<RawAnalogTrack> {
+    if r.pkg().header.uses_uc1_names() {
+        return read_uc1_analog_track(r);
+    }
     let _flags = r.read_u32()?;
     let quat_count = ensure_count(r.read_array_count()?, "key quat")?;
     let mut key_quat = Vec::with_capacity(quat_count);
@@ -405,6 +408,43 @@ fn read_buf_vector(d: &mut crate::binary::BinaryReader<'_>) -> Result<FVector> {
 
 fn read_buf_quat48(d: &mut crate::binary::BinaryReader<'_>) -> Result<FQuat> {
     Ok(quat48(d.read_u16()?, d.read_u16()?, d.read_u16()?))
+}
+
+/// Unreal Championship packs keys as shorts: quaternions scaled by 16383,
+/// positions by 100 (UEViewer `AnalogTrack::SerializeUC1`).
+fn read_uc1_analog_track(r: &mut PkgReader<'_>) -> Result<RawAnalogTrack> {
+    let _flags = r.read_u32()?;
+    let quat_count = ensure_count(r.read_array_count()?, "key quat")?;
+    let mut key_quat = Vec::with_capacity(quat_count);
+    for _ in 0..quat_count {
+        let s = 1.0 / 16383.0;
+        key_quat.push(FQuat {
+            x: r.read_i16()? as f32 * s,
+            y: r.read_i16()? as f32 * s,
+            z: r.read_i16()? as f32 * s,
+            w: r.read_i16()? as f32 * s,
+        });
+    }
+    let pos_count = ensure_count(r.read_array_count()?, "key pos")?;
+    let mut key_pos = Vec::with_capacity(pos_count);
+    for _ in 0..pos_count {
+        key_pos.push(FVector {
+            x: r.read_i16()? as f32 / 100.0,
+            y: r.read_i16()? as f32 / 100.0,
+            z: r.read_i16()? as f32 / 100.0,
+        });
+    }
+    let time_count = ensure_count(r.read_array_count()?, "key time")?;
+    let mut key_time = Vec::with_capacity(time_count);
+    for _ in 0..time_count {
+        key_time.push(r.read_f32()?);
+    }
+    Ok(RawAnalogTrack {
+        _flags,
+        key_quat,
+        key_pos,
+        key_time,
+    })
 }
 
 fn read_anim_seqs(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<RawAnimSeq>> {

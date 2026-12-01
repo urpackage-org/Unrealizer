@@ -31,9 +31,9 @@ writers that do not exist yet; `unrealizer games` shows what each install
 supports today.
 
 **Can I mix parts of different characters or weapons?**
-Characters: yes, see the [character mixer](../character-mixer.md). Weapons
-and their projectiles: being built; the [recipe format](../recipes/README.md)
-already describes them.
+Yes: see the [character mixer](../character-mixer.md) and the
+[weapon mixer](../weapon-mixer.md), which also pairs a weapon with any
+projectile. Both save [recipes](../recipes/README.md) you can share.
 
 **Is it fast?**
 It is written in Rust and reads packages directly, with no game or editor

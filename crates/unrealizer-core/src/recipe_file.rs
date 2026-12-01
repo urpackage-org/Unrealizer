@@ -28,8 +28,8 @@ pub const RECIPE_FORMAT_VERSION: u32 = 1;
 #[serde(rename_all = "snake_case")]
 pub enum RecipeKind {
     Character,
-    /// Weapon (with projectiles). The body is kept as raw JSON until the
-    /// weapon mixer defines its recipe type.
+    /// Weapon (with projectiles). The body is the weapon mixer's recipe,
+    /// kept here as raw JSON.
     Weapon,
 }
 

@@ -41,6 +41,7 @@
     "region": {
       "enum": ["head", "torso", "hips", "left_arm", "right_arm", "left_hand", "right_hand", "left_leg", "right_leg", "left_foot", "right_foot"]
     },
+    "weaponPart": { "enum": ["body", "barrel", "stock", "scope", "grip", "magazine", "hands"] },
     "character": {
       "type": "object",
       "required": ["name", "base", "sources"],
@@ -74,18 +75,38 @@
       }
     },
     "weapon": {
-      "description": "Draft: the weapon mixer is still being built.",
+      "description": "Weapon mixer recipe; full reference in docs/weapon-mixer.md.",
       "type": "object",
       "required": ["name", "base", "sources"],
       "properties": {
         "name": { "type": "string" },
         "base": { "type": "string" },
+        "parts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["source", "parts"],
+            "properties": {
+              "source": { "type": "string" },
+              "parts": { "type": "array", "items": { "$ref": "#/$defs/weaponPart" } },
+              "scale": { "type": "number" }
+            }
+          }
+        },
+        "remove": { "type": "array", "items": { "$ref": "#/$defs/weaponPart" } },
+        "fire_modes": { "type": "array", "items": { "type": "object" } },
         "sources": {
           "type": "object",
           "additionalProperties": {
             "type": "object",
             "required": ["package"],
-            "properties": { "package": { "$ref": "#/$defs/packagePath" } }
+            "properties": {
+              "package": { "$ref": "#/$defs/packagePath" },
+              "class": { "type": "string" },
+              "asset": { "type": "string" },
+              "view": { "enum": ["first_person", "third_person", "pickup"] },
+              "skins": { "type": "array", "items": { "$ref": "#/$defs/packagePath" } }
+            }
           }
         },
         "projectiles": {

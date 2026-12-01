@@ -13,7 +13,7 @@ unrealizer recipe gallery recipes/ -o recipes/index.html   # gallery page of a f
 
 Examples: [night-merc.recipe.json](examples/night-merc.recipe.json) (UT2004
 character), [rocket-car.recipe.json](examples/rocket-car.recipe.json) (UT99
-weapon with projectiles, draft). Editors that read JSON Schema can validate
+weapon with projectiles). Editors that read JSON Schema can validate
 against [recipe-v1.schema.json](recipe-v1.schema.json).
 
 ## File format (version 1)
@@ -108,39 +108,49 @@ macOS, names are case-sensitive.
 A bare mixer recipe (just the object above, no envelope) still works with
 `mix` and `recipe check`; it is treated as an untitled character.
 
-### Weapon recipes (`kind: "weapon"`) — draft
+### Weapon recipes (`kind: "weapon"`)
 
-The weapon mixer is being built now, so this shape may still change before
-it ships. `recipe check` already validates the envelope and the portability
-of every `package` path in it; `mix` does not build weapons yet.
+`recipe` is the weapon mixer's recipe, unchanged. Full reference:
+[docs/weapon-mixer.md](../weapon-mixer.md).
 
 ```json
 {
   "name": "RocketCAR",
   "base": "car",
-  "parts": [ { "source": "rl", "parts": ["barrel"], "scale": 1.0 } ],
+  "parts": [
+    { "source": "rl", "parts": ["barrel"] },
+    { "source": "gl", "parts": ["stock"], "scale": 1.0 }
+  ],
+  "remove": ["scope"],
   "fire_modes": [
-    { "mode": "primary", "projectile": "rocket", "overrides": { "speed": 1200, "damage": 80 } },
+    { "mode": "primary", "projectile": "rocket", "overrides": { "damage": 120 } },
     { "mode": "alt", "projectile": "grenade" }
   ],
   "sources": {
-    "car": { "package": "ut99:System/UPak.u", "asset": "Car1st" },
-    "rl":  { "package": "ut99:System/UPak.u", "asset": "RL1st", "bone_parts": { "BarrelBone": "barrel" } }
+    "car": { "package": "ut99:System/UPak.u", "class": "CARifle" },
+    "rl":  { "package": "ut99:System/UPak.u", "class": "RocketLauncher" },
+    "gl":  { "package": "ut99:System/UPak.u", "asset": "GL1st" }
   },
   "projectiles": {
     "rocket":  { "package": "ut99:System/UPak.u", "class": "UPakRocket" },
-    "grenade": { "package": "ut99:System/UPak.u", "class": "GLGrenade", "asset": "Grenade" }
+    "grenade": { "package": "ut99:System/UPak.u", "class": "GLGrenade" }
   }
 }
 ```
 
-- Weapon parts: `body`, `barrel`, `stock`, `scope`, `grip`, `magazine`,
-  `hands`. `base` supplies the skeleton, animations and unpicked parts.
-- `fire_modes[].projectile` names an entry in `projectiles`. A projectile
-  names a script `class` (its defaults give mesh, speed, damage, radius,
-  lifespan) and/or a mesh `asset`.
-- `overrides` keys: `speed`, `max_speed`, `damage`, `damage_radius`,
-  `momentum`, `lifespan`, `draw_scale`, `fire_rate`.
+- `base` supplies the skeleton or vertex animation, the fire-mode defaults
+  and every part no pick claims. `parts` picks are applied in order; parts
+  are `body`, `barrel`, `stock`, `scope`, `grip`, `magazine`, `hands`.
+  `scale` multiplies the automatic size match. `remove` drops parts.
+- `sources.<id>`: `package`, plus a weapon script `class` and/or a mesh
+  `asset`. Optional: `view` (`first_person`, `third_person`, `pickup`),
+  `skins`, `forward` / `up` axis overrides (`"+x"`, `"-z"`), `split`
+  (`stock_end`, `barrel_start`, `scope_above`, `low_below`) and
+  `bone_parts` (`{"Bone_Sight": "scope"}`).
+- `fire_modes[].projectile` names an entry in `projectiles`; each projectile
+  has a `package` and a `class` and/or `asset`. `overrides` keys: `speed`,
+  `max_speed`, `damage`, `damage_radius`, `momentum`, `lifespan`,
+  `draw_scale`, `collision_radius`, `fire_rate`, `ammo_per_fire`.
 
 ## Sharing a recipe
 

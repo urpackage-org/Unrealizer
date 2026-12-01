@@ -92,6 +92,9 @@ struct WorkerProblem {
 
 pub fn run(source: &Path, output: &Path, opts: &BatchOptions) -> anyhow::Result<()> {
     let started = Instant::now();
+    if super::ue45::using_game() || has_archives(source) {
+        return run_archives(source, output, opts, started);
+    }
     let files = scan(source)?;
     if files.is_empty() {
         bail!(
@@ -190,6 +193,162 @@ pub fn run(source: &Path, output: &Path, opts: &BatchOptions) -> anyhow::Result<
     std::fs::write(&report_path, serde_json::to_string_pretty(&report)?)
         .with_context(|| format!("failed to write {}", report_path.display()))?;
 
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print_summary(&report, &report_path);
+    }
+    Ok(())
+}
+
+fn has_archives(root: &Path) -> bool {
+    if root.is_file() {
+        return unrealizer_core::archive::vfs::is_archive(root);
+    }
+    let mut stack = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() && depth < 8 {
+                stack.push((p, depth + 1));
+            } else if unrealizer_core::archive::vfs::is_archive(&p) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `batch` over UE4/UE5 archives (`--game`, or a folder holding .pak/.utoc):
+/// every static/skeletal mesh to glTF and every Texture2D to PNG, in
+/// process, mirroring the package paths under `output`.
+fn run_archives(source: &Path, output: &Path, opts: &BatchOptions, started: Instant) -> anyhow::Result<()> {
+    use unrealizer_core::assets::common::export_class_name;
+    let opened;
+    let g = match super::ue45::game()? {
+        Some(g) => g,
+        None => {
+            opened = unrealizer_core::archive::GameFiles::open(&[source.to_path_buf()], super::ue45::key()?)
+                .with_context(|| format!("failed to open the archives under {}", source.display()))?;
+            &opened
+        }
+    };
+    std::fs::create_dir_all(output).with_context(|| format!("failed to create {}", output.display()))?;
+    let output = output
+        .canonicalize()
+        .with_context(|| format!("failed to resolve {}", output.display()))?;
+    let packages = g.packages();
+    eprintln!(
+        "{} {} package(s) in {} archive(s) under {}",
+        if opts.check_only { "Checking" } else { "Converting" },
+        packages.len(),
+        g.archive_count(),
+        source.display()
+    );
+    let total = packages.len();
+    let mut reports = Vec::with_capacity(total);
+    for (n, path) in packages.iter().enumerate() {
+        let mut rep = PackageReport {
+            path: path.to_string(),
+            bytes: 0,
+            status: "nothing-to-convert",
+            engine: Some("UE4/UE5".into()),
+            contents: None,
+            missing_dependencies: Vec::new(),
+            outputs: Vec::new(),
+            problems: Vec::new(),
+            notes: Vec::new(),
+        };
+        let loaded = match catch_unwind(AssertUnwindSafe(|| g.load_package(path))) {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => {
+                rep.status = "unreadable";
+                rep.notes.push(e.to_string());
+                reports.push(rep);
+                continue;
+            }
+            Err(_) => {
+                rep.status = "unreadable";
+                rep.notes.push("the reader crashed on this package".into());
+                reports.push(rep);
+                continue;
+            }
+        };
+        rep.bytes = loaded.data.len() as u64;
+        let classes: Vec<String> = loaded
+            .package
+            .exports
+            .iter()
+            .map(|e| export_class_name(&loaded.package, e))
+            .collect();
+        let mesh = classes.iter().any(|c| c == "StaticMesh" || c == "SkeletalMesh");
+        let texture = classes.iter().any(|c| c == "Texture2D");
+        if opts.check_only {
+            rep.status = "readable";
+        } else if mesh || texture {
+            let stem = &path[..path.rfind('.').unwrap_or(path.len())];
+            let out = output.join(stem.trim_start_matches('/'));
+            let result = catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<PathBuf> {
+                std::fs::create_dir_all(out.parent().unwrap_or(&output))?;
+                if mesh {
+                    let m = super::ue45::read_mesh(&loaded)?;
+                    let gltf = out.with_extension("gltf");
+                    super::export_mesh::write_gltf(&m, &gltf)?;
+                    Ok(gltf)
+                } else {
+                    let t = super::ue45::read_texture(&loaded, None)?;
+                    let png = out.with_extension("png");
+                    std::fs::write(&png, unrealizer_core::export::png::encode_texture_png(&t)?)?;
+                    Ok(png)
+                }
+            }));
+            match result {
+                Ok(Ok(file)) => {
+                    rep.status = "converted";
+                    if let Ok(rel) = file.strip_prefix(&output) {
+                        rep.outputs.push(rel.display().to_string());
+                    }
+                }
+                Ok(Err(e)) => {
+                    rep.status = "failed";
+                    rep.notes.push(format!("{e:#}"));
+                }
+                Err(_) => {
+                    rep.status = "failed";
+                    rep.notes.push("the reader crashed on this package".into());
+                }
+            }
+        }
+        eprintln!("[{:>width$}/{total}] {} {}", n + 1, rep.status, rep.path, width = total.to_string().len());
+        reports.push(rep);
+    }
+    let mut summary = Summary {
+        packages: reports.len(),
+        ..Summary::default()
+    };
+    for p in &reports {
+        summary.files_written += p.outputs.len();
+        match p.status {
+            "converted" => summary.converted += 1,
+            "failed" => summary.failed += 1,
+            "unreadable" => summary.unreadable += 1,
+            "nothing-to-convert" => summary.nothing_to_convert += 1,
+            _ => summary.readable += 1,
+        }
+    }
+    let report = BatchReport {
+        tool_version: env!("CARGO_PKG_VERSION"),
+        source: source.display().to_string(),
+        output: output.display().to_string(),
+        check_only: opts.check_only,
+        seconds: (started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+        summary,
+        packages: reports,
+    };
+    let report_path = output.join("batch-report.json");
+    std::fs::write(&report_path, serde_json::to_string_pretty(&report)?)
+        .with_context(|| format!("failed to write {}", report_path.display()))?;
     if opts.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {

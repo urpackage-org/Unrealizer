@@ -322,7 +322,7 @@ pub fn run(
 /// or a UE1 vertex-animated mesh (`LodMesh` / `Mesh`).
 /// Skin packages a UE2 game keeps next to a mesh package: for
 /// `<install>/Animations/X.ukx`, `<install>/Textures/PlayerSkins.utx`
-/// (characters) or `WeaponSkins.utx` (Weapons.ukx). Empty when not found.
+/// (characters) or `WeaponSkins.utx` (Weapons.ukx), or UC2's `T_CharacterSkins.utx`. Empty when not found.
 fn auto_skins(source: &Path) -> Vec<std::path::PathBuf> {
     let ext = source
         .extension()
@@ -345,9 +345,15 @@ fn auto_skins(source: &Path) -> Vec<std::path::PathBuf> {
     } else {
         "PlayerSkins.utx"
     };
+    // UC2 keeps every character skin in T_CharacterSkins.utx.
     ["Textures", "textures"]
         .iter()
-        .map(|d| root.join(d).join(wanted))
+        .flat_map(|d| {
+            [
+                root.join(d).join(wanted),
+                root.join(d).join("T_CharacterSkins.utx"),
+            ]
+        })
         .filter(|p| p.is_file())
         .take(1)
         .collect()

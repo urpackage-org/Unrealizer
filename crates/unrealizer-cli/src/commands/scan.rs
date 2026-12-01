@@ -295,7 +295,7 @@ pub(crate) fn scan_file(path: &Path) -> anyhow::Result<FileReport> {
             .any(|g| g.kind.starts_with("Characters"))
     {
         report.advice.push(
-            "Character skins usually live in another package (UT2004: Textures/PlayerSkins.utx). `convert` looks for it next to the game folders; add `--skins <file.utx>` if textures come out missing."
+            "Character skins usually live in another package (UT2004: Textures/PlayerSkins.utx, UC2: Textures/T_CharacterSkins.utx). `convert` looks for it next to the game folders; add `--skins <file.utx>` if textures come out missing."
                 .into(),
         );
     }
@@ -519,14 +519,14 @@ mod tests {
     }
 
     #[test]
-    fn scans_a_uc2_package_and_explains_the_gap() {
+    fn scans_a_uc2_package_and_gives_the_command() {
         let r = scan_file(&asset("T_CharacterSkins.utx")).unwrap();
         assert_eq!(
             r.games.first().copied(),
             Some(catalog::info(Title::Uc2).name)
         );
         let tex = r.groups.iter().find(|g| g.kind == "Textures").unwrap();
-        assert!(tex.how.starts_with("not supported yet"));
+        assert!(tex.how.starts_with("unrealizer export-texture"));
     }
 
     #[test]

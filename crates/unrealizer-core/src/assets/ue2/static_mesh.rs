@@ -179,7 +179,7 @@ fn strips_to_lists(sections: &[RawSection], strip: &[u32]) -> (Vec<RawSection>, 
             if a == b || b == c || a == c {
                 continue;
             }
-            if (i - start) % 2 == 0 {
+            if (i - start).is_multiple_of(2) {
                 out.extend([a, b, c]);
             } else {
                 out.extend([b, a, c]);

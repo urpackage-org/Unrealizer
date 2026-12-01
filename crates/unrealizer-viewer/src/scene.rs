@@ -78,6 +78,7 @@ pub enum AssetKind {
     Character,
     StaticMesh,
     VertexMesh,
+    Map,
     Gltf,
 }
 
@@ -87,6 +88,7 @@ impl AssetKind {
             AssetKind::Character => "Skeletal Mesh",
             AssetKind::StaticMesh => "Static Mesh",
             AssetKind::VertexMesh => "Vertex Mesh",
+            AssetKind::Map => "Map",
             AssetKind::Gltf => "glTF Scene",
         }
     }

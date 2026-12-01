@@ -126,6 +126,13 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
         Package::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let generation = pkg.header.generation;
     let source = format!("{generation} · {}", file_label(path));
+    let is_map = pkg
+        .exports
+        .iter()
+        .any(|e| export_class_name(&pkg, e).eq_ignore_ascii_case("Level"));
+    if is_map && object.is_none() {
+        return load_map(path, &pkg, &data, source);
+    }
     let wants_static = object.is_some_and(|o| o.class.eq_ignore_ascii_case("StaticMesh"));
 
     match generation {
@@ -228,6 +235,107 @@ fn imported_texture_packages(path: &Path, pkg: &Package) -> Vec<PathBuf> {
     }
     found.truncate(16);
     found
+}
+
+/// A level: BSP world, terrains and every actor's mesh merged into one
+/// mesh in world space, sharing the map's texture slots (so each texture
+/// uploads once however many actors use it).
+fn load_map(path: &Path, pkg: &Package, data: &[u8], source: String) -> anyhow::Result<ViewMesh> {
+    use unrealizer_core::convert::map::{default_search_dirs, load_map, PackageSearch};
+    use unrealizer_core::ir::math::rotator_axes;
+
+    let mut search = PackageSearch::new(default_search_dirs(path, &[]));
+    let map = load_map(&path.display().to_string(), pkg, data, &mut search)
+        .context("failed to load map")?;
+
+    let mut merged = map.world.clone();
+    merged.name = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| map.world.name.clone());
+    merged.skeleton = Default::default();
+    merged.morph_targets.clear();
+    for terrain in &map.terrains {
+        append_mesh(&mut merged, terrain, Mat4::IDENTITY);
+    }
+    let mut placed = 0;
+    for (actor, mesh) in &map.actors {
+        let Some(mesh) = mesh.and_then(|i| map.placed_meshes.get(i)) else {
+            continue;
+        };
+        let [x, y, z] = rotator_axes(actor.rotation[0], actor.rotation[1], actor.rotation[2]);
+        let scale = Vec3::from(actor.draw_scale3d) * actor.draw_scale;
+        let xf = Mat4::from_translation(Vec3::from(actor.location))
+            * Mat4::from_cols(
+                Vec3::from(x).extend(0.0),
+                Vec3::from(y).extend(0.0),
+                Vec3::from(z).extend(0.0),
+                glam::Vec4::W,
+            )
+            * Mat4::from_scale(scale);
+        append_mesh(&mut merged, mesh, xf);
+        placed += 1;
+    }
+    for v in &mut merged.vertices {
+        v.influences.clear();
+    }
+    let mut view = ViewMesh::from_ir(&merged, AssetKind::Map, source, &map.textures);
+    // Name slots after their textures even when the texture didn't resolve.
+    for (slot, (name, _)) in map.texture_status.iter().enumerate() {
+        if let Some(m) = view.materials.get_mut(slot) {
+            m.name = name.clone();
+        }
+    }
+    tracing::info!(
+        "map {}: {} actors, {} placed meshes, {}/{} textures resolved",
+        view.name,
+        map.actors.len(),
+        placed,
+        map.texture_status.iter().filter(|(_, ok)| *ok).count(),
+        map.texture_status.len()
+    );
+    Ok(view)
+}
+
+/// Append `src` to `dst` transformed by `xf`, keeping its section slots.
+fn append_mesh(
+    dst: &mut unrealizer_core::ir::IrSkeletalMesh,
+    src: &unrealizer_core::ir::IrSkeletalMesh,
+    xf: Mat4,
+) {
+    let base = dst.vertices.len() as u32;
+    let first = dst.indices.len() as u32;
+    let nxf = xf.inverse().transpose();
+    for v in &src.vertices {
+        let mut v = v.clone();
+        v.position = xf.transform_point3(Vec3::from(v.position)).to_array();
+        v.normal = nxf
+            .transform_vector3(Vec3::from(v.normal))
+            .normalize_or(Vec3::Z)
+            .to_array();
+        dst.vertices.push(v);
+    }
+    dst.indices.extend(src.indices.iter().map(|i| i + base));
+    if src.sections.is_empty() {
+        dst.sections.push(unrealizer_core::ir::IrMeshSection {
+            material_index: 0,
+            first_index: first,
+            index_count: src.indices.len() as u32,
+        });
+    } else {
+        dst.sections.extend(
+            src.sections
+                .iter()
+                .map(|s| unrealizer_core::ir::IrMeshSection {
+                    first_index: s.first_index + first,
+                    ..*s
+                }),
+        );
+    }
+    if dst.materials.len() < src.materials.len() {
+        dst.materials
+            .extend_from_slice(&src.materials[dst.materials.len()..]);
+    }
 }
 
 fn load_vertex_mesh(path: &Path) -> anyhow::Result<ViewMesh> {
@@ -494,6 +602,18 @@ mod tests {
         let mesh = load(&path, None).unwrap();
         assert!(mesh.triangle_count() > 0);
         assert_eq!(mesh.normals.len(), mesh.positions.len());
+    }
+
+    #[test]
+    fn loads_ut99_map_as_one_merged_mesh() {
+        let path = asset("ue1/UT-Logo-Map.unr");
+        if !path.exists() {
+            return;
+        }
+        let mesh = load(&path, None).unwrap();
+        assert_eq!(mesh.kind, AssetKind::Map);
+        assert!(mesh.triangle_count() > 0);
+        assert!(mesh.materials.iter().any(|m| m.name.contains("UTLogo")));
     }
 
     #[test]

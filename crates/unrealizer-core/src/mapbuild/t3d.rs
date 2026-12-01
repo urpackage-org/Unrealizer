@@ -18,6 +18,9 @@ use super::{pickup, Csg, ItemKind, MapItem, MapProject, TargetGame};
 /// is what an arbitrary (non-convex, open) mesh needs.
 const PF_SEMISOLID: u32 = 0x20;
 
+/// The engine's own placeholder texture (UT99 and UT2004 both ship it).
+const DEFAULT_TEXTURE: &str = "Engine.DefaultTexture";
+
 /// Polygons above this count in one brush make UnrealEd's CSG slow.
 const BIG_BRUSH: usize = 4000;
 
@@ -90,11 +93,11 @@ fn write_brush(
         let texture = slots
             .get(p.slot)
             .and_then(|s| s.name.as_deref())
-            .filter(|_| texture_names);
+            .filter(|_| texture_names)
+            // UnrealEd's Map Check flags faces without one ("NULL material").
+            .unwrap_or(DEFAULT_TEXTURE);
         let mut head = String::from("          Begin Polygon");
-        if let Some(t) = texture {
-            let _ = write!(head, " Texture={t}");
-        }
+        let _ = write!(head, " Texture={texture}");
         if poly_flags != 0 {
             let _ = write!(head, " Flags={poly_flags}");
         }
@@ -122,6 +125,74 @@ fn write_brush(
 fn rotation_line(item: &MapItem) -> Option<String> {
     let r = item.rotation.map(rot);
     (r != [0, 0, 0]).then(|| format!("    Rotation=(Pitch={},Yaw={},Roll={})", r[0], r[1], r[2]))
+}
+
+/// `xWeaponBase` default CollisionHeight (XGame class defaults).
+const XWEAPONBASE_HEIGHT: f32 = 3.0;
+
+/// Height of the walkable surface under `p` (at or below it), from the
+/// brushes: tops of solid brushes and floors of carved ones. Map pieces and
+/// meshes are ignored.
+fn floor_below(project: &MapProject, cache: &mut PieceCache, p: [f32; 3]) -> Option<f32> {
+    let mut best: Option<f32> = None;
+    for item in &project.items {
+        let ItemKind::Brush { csg, .. } = &item.kind else {
+            continue;
+        };
+        let Ok(g) = item_geometry(item, cache) else {
+            continue;
+        };
+        for poly in &g.geometry.polys {
+            // Outward normal: up for a solid top, down for a carved floor.
+            let walkable = match csg {
+                Csg::Add => poly.normal[2] > 0.7,
+                Csg::Subtract => poly.normal[2] < -0.7,
+            };
+            if !walkable {
+                continue;
+            }
+            let verts: Vec<[f32; 3]> = poly
+                .verts
+                .iter()
+                .map(|v| {
+                    [
+                        v[0] + item.location[0],
+                        v[1] + item.location[1],
+                        v[2] + item.location[2],
+                    ]
+                })
+                .collect();
+            if !inside_xy(&verts, p) {
+                continue;
+            }
+            // Plane height at (x, y): n . (q - v0) = 0.
+            let n = poly.normal;
+            let v0 = verts[0];
+            let z = v0[2] - (n[0] * (p[0] - v0[0]) + n[1] * (p[1] - v0[1])) / n[2];
+            if z <= p[2] + 1.0 && best.is_none_or(|b| z > b) {
+                best = Some(z);
+            }
+        }
+    }
+    best
+}
+
+/// Whether `p`'s X/Y falls inside the convex polygon's X/Y projection.
+fn inside_xy(verts: &[[f32; 3]], p: [f32; 3]) -> bool {
+    let mut sign = 0.0f32;
+    for (i, a) in verts.iter().enumerate() {
+        let b = verts[(i + 1) % verts.len()];
+        let c = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+        if c.abs() < 1e-4 {
+            continue;
+        }
+        if sign == 0.0 {
+            sign = c.signum();
+        } else if c.signum() != sign {
+            return false;
+        }
+    }
+    true
 }
 
 /// Write the whole project as T3D.
@@ -285,7 +356,16 @@ pub fn write(project: &MapProject, cache: &mut PieceCache) -> T3dOutput {
                     .unwrap_or(&class_path)
                     .to_string();
                 let _ = writeln!(out, "Begin Actor Class={class} Name={}", next_name(&class));
-                let _ = writeln!(out, "    Location={}", location(item.location));
+                let mut at = item.location;
+                if class == "xWeaponBase" {
+                    // UnrealEd's Map Check traces 10 units down from a base's
+                    // origin and reports "is floating" on a miss, so stand it
+                    // on the floor below (origin = floor + CollisionHeight 3).
+                    if let Some(floor) = floor_below(project, cache, at) {
+                        at[2] = floor + XWEAPONBASE_HEIGHT;
+                    }
+                }
+                let _ = writeln!(out, "    Location={}", location(at));
                 if let Some(r) = rotation_line(item) {
                     let _ = writeln!(out, "{r}");
                 }
@@ -373,6 +453,11 @@ mod tests {
                 t.matches("End Polygon").count()
             );
             assert!(t.contains("CsgOper=CSG_Subtract"));
+            // Every face names a texture (UnrealEd flags NULL materials).
+            assert_eq!(
+                t.matches("Begin Polygon").count(),
+                t.matches("Begin Polygon Texture=").count()
+            );
             assert_eq!(t.matches("Class=PlayerStart").count(), 4);
             assert_eq!(t.matches("Class=Light ").count(), 4);
             assert_eq!(out.brushes, 3);
@@ -389,6 +474,22 @@ mod tests {
                 }
             }
             assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        }
+    }
+
+    #[test]
+    fn weapon_bases_stand_on_the_floor() {
+        let m = MapProject::starter("DM-Test", TargetGame::Ut2004);
+        let t = write(&m, &mut PieceCache::default()).text;
+        // Starter weapons hover at Z=40 over the carved room's floor (Z=0).
+        let bases: Vec<&str> = t
+            .split("Begin Actor Class=xWeaponBase")
+            .skip(1)
+            .map(|b| b.lines().find(|l| l.contains("Location=")).unwrap())
+            .collect();
+        assert_eq!(bases.len(), 2);
+        for line in bases {
+            assert!(line.ends_with("Z=3.000000)"), "{line}");
         }
     }
 

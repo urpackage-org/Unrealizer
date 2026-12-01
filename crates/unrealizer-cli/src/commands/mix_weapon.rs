@@ -10,24 +10,9 @@ use unrealizer_core::mixer::weapon::{
     WeaponSourceRef, WeaponView,
 };
 
-/// Is this recipe JSON a weapon recipe? A shared recipe file says so
-/// (`"kind": "weapon"`); a bare one has weapon-only keys or part picks
-/// (`"parts": [...]` inside a pick rather than `"regions"`).
-pub fn is_weapon_recipe(value: &serde_json::Value) -> bool {
-    if let Some(kind) = value.get("kind").and_then(|k| k.as_str()) {
-        return kind == "weapon";
-    }
-    value.get("fire_modes").is_some()
-        || value.get("projectiles").is_some()
-        || value
-            .get("parts")
-            .and_then(|p| p.as_array())
-            .is_some_and(|picks| picks.iter().any(|p| p.get("parts").is_some()))
-}
-
+/// Build a weapon recipe whose package paths are already resolved.
 pub fn run(
-    recipe_path: &Path,
-    value: serde_json::Value,
+    recipe: WeaponRecipe,
     output: &Path,
     install: Option<&Path>,
     json: bool,
@@ -35,18 +20,6 @@ pub fn run(
     if install.is_some() {
         bail!("installing weapons into a game is not supported yet; drop --install");
     }
-    // A shared recipe file wraps the recipe in an envelope.
-    let body = match value.get("unrealizer_recipe") {
-        Some(_) => value
-            .get("recipe")
-            .cloned()
-            .context("recipe file has no `recipe`")?,
-        None => value,
-    };
-    let mut recipe: WeaponRecipe = serde_json::from_value(body)
-        .with_context(|| format!("invalid weapon recipe {}", recipe_path.display()))?;
-    recipe.resolve_paths(recipe_path.parent().unwrap_or(Path::new(".")));
-
     let mut sources = HashMap::new();
     for (id, src) in &recipe.sources {
         let w = load_weapon(id, src).with_context(|| {

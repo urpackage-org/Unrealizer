@@ -111,6 +111,37 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
   25 resolve every slot texture. Sockets become bone child nodes.
 - Streamed `.tfc` texture data is reported as unsupported, not guessed.
 
+## Telling the games apart (`unrealizer scan`, 2026-12-01)
+
+- **UC2 packages (version 145-151, licensee 0/1) have no compact index.**
+  Table FName indices, FString lengths and array counts are int32; from 150
+  the import/export `PackageIndex` is int16, and export class/super values
+  are int32 that fit in int16 (UE Viewer `Serialize2X`). With this, `info`
+  and `list` read `K_Female.ukx`, `T_CharacterSkins.utx`, `DM-Praxis.unr`.
+  Object data still fails (from 148 every object starts with a `UseObject`
+  byte; property and texture layouts differ).
+- **UC1 names are `u16 len + chars + NUL + u32 flags`** (version 119,
+  licensee 28/30). Verified on `test-assets/uc1/AdriftML.utx` and all 139
+  packages in UC1's `System/XBoxGame.umd`. UC1 texture mips decode as empty
+  and `HumanMaleA.ukx` animation fails (implausible key quat count); both
+  need UC1 readers.
+- **UMOD (`.umod`, `.ut4mod`, console `.umd`)**: 20-byte trailer `magic
+  0x9FE3C5A3, dir_offset, file_size, version, crc`; compact count, then per
+  file compact name length + name + NUL, `u32 offset, size, flags`. The first
+  stored file is often a package, so test for the trailer before the package
+  tag. Bonus Pack 4 stores both `System\` and `system\`; unpack keeps the
+  first spelling. Checked on `UTBonusPack4.umod` (19 files) and UC1
+  `XBoxGame.umd` (139 files).
+- **UT2004 is not only version 118-128**: its Steam install has 30 `.utx`
+  at version 99 (UT2003 development saves, which our header code calls UE1)
+  and `Sounds/Announcer.uax` at 68. Identify by install folder first. No UE1
+  game wrote 70-99, so 70-99 is reported as UT2003/UT2004.
+- **Unreal II (110/2481)**: tables read, but maps (`compact index ... 5
+  bytes` at offset 782) and textures (negative mip width) do not; U2 object
+  data has its own layout. Characters are Golem `.gem` (`LGEM` magic).
+- **UT99 Bonus Pack 4 `SkeletalChars.u` holds UE1 `SkeletalMesh` exports**
+  (NewXan, WarMachineBoss); our UE1 path reads only LodMesh/Mesh.
+
 ## UE2 (UT2004 / UC2) characters
 
 - **Load characters by name.** In `HumanFemaleA.ukx` the first SkeletalMesh
@@ -146,6 +177,15 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
   so the glTF exporter (which assumes legacy) gives wrong joints for a UE5
   skeleton: checked 2026-12-01, `nf_b_foot_R` lands at glTF y=2.8 m instead
   of 0.18 m.
+
+- **UT2004 player meshes are placed by `ULodMesh` fields, not the skeleton.**
+  HumanFemaleA meshes: `MeshOrigin` (0, 0, 105), `RotOrigin` yaw -16384,
+  `MeshScale` 0.44. Now kept as `IrSkeletalMesh::legacy_placement`; the
+  UT2004 `#exec MESH ORIGIN` takes yaw/pitch/roll as `RotOrigin >> 8`.
+- **No hand-written UE2 skeletal meshes.** `FStaticLODModel::SkinningData`
+  (UEViewer `UnMesh2.h`: "floating stream format") is undocumented, so a
+  playable UT2004 mesh comes from `ucc make` importing a PSK, not from a
+  package writer.
 
 ## UE1 (UT99 / Unreal) vertex meshes
 

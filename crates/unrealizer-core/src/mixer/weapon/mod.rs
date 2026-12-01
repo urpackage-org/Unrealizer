@@ -116,23 +116,6 @@ impl WeaponRecipe {
         }
         out
     }
-
-    /// Make relative package paths relative to `dir` (the recipe's folder).
-    pub fn resolve_paths(&mut self, dir: &Path) {
-        let fix = |p: &mut PathBuf| {
-            if p.is_relative() {
-                *p = dir.join(&*p);
-            }
-        };
-        for s in self.sources.values_mut() {
-            fix(&mut s.package);
-            s.skins.iter_mut().for_each(fix);
-        }
-        for p in self.projectiles.values_mut() {
-            fix(&mut p.package);
-            p.skins.iter_mut().for_each(fix);
-        }
-    }
 }
 
 /// A weapon split into parts, with its frame and muzzle.

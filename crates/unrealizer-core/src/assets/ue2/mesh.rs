@@ -128,6 +128,10 @@ pub(super) fn parse_skeletal_mesh(
             "UE2 SkeletalMesh Version <= 1 (legacy layout) is not yet supported".to_string(),
         ));
     } else {
+        // UC2 (UE2X) adds one int before the LOD models from version 136.
+        if r.pkg().header.uses_int32_indices() && r.version >= 136 {
+            let _f338 = r.read_i32()?;
+        }
         // Modern layout: LODModels, then the base mesh TLazyArrays.
         read_lod_models(&mut r)?;
         let _f224 = read_object_ref(&mut r)?;
@@ -350,6 +354,43 @@ fn read_lod_models(r: &mut PkgReader<'_>) -> Result<()> {
         let _lod_max_influences = r.read_i32()?;
         let _f114 = r.read_i32()?;
         let _f118 = r.read_i32()?;
+        if r.pkg().header.uses_int32_indices() {
+            skip_uc2_lod_tail(r)?;
+        }
+    }
+    Ok(())
+}
+
+/// UC2 (UE2X) extends `FStaticLODModel` with Xbox render data (UEViewer
+/// `UnMesh2.h`, `FUC2Unk1`/`FUC2Unk2`). Licensee 1 packs it into shorts and
+/// bytes; licensee 0 stores every component as an int.
+fn skip_uc2_lod_tail(r: &mut PkgReader<'_>) -> Result<()> {
+    let packed = r.pkg().header.licensee_version == 1;
+    if r.version >= 136 {
+        skip_fixed(r, 1, 36)?; // three FVectors
+    }
+    if r.version >= 127 {
+        let sections = r.read_array_count()?;
+        skip_fixed(r, sections, 18)?; // FSkelMeshSection
+        let shorts = r.read_array_count()?;
+        skip_fixed(r, shorts, 2)?;
+        let _f_bc = r.read_i32()?;
+        skip_fixed(r, 1, 12)?; // f14, f18, f1C
+        let in_gpu_memory = if packed { r.read_i32()? != 0 } else { false };
+        if !in_gpu_memory {
+            let verts = r.read_array_count()?;
+            // Position, normal, two shorts and eight bytes (licensee 1), or
+            // 3 + 3 + 1 + 1 + 8 ints (licensee 0).
+            skip_fixed(r, verts, if packed { 22 } else { 64 })?;
+        }
+        if r.version >= 128 {
+            let groups = r.read_array_count()?;
+            for _ in 0..groups {
+                let _f0 = r.read_u16()?;
+                let n = r.read_array_count()?;
+                skip_fixed(r, n, 2)?;
+            }
+        }
     }
     Ok(())
 }

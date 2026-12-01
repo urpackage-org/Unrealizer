@@ -59,7 +59,11 @@ pub(super) fn parse_animations(
     // UE2+ adds a leading Version field (absent from UE1).
     let _version = r.read_i32()?;
     let ref_bones = read_ref_bones(&mut r, pkg)?;
-    let moves = read_moves(&mut r)?;
+    let moves = if pkg.header.uses_int32_indices() && r.version >= 147 {
+        read_uc2_moves(&mut r)?
+    } else {
+        read_moves(&mut r)?
+    };
     let anim_seqs = read_anim_seqs(&mut r, pkg)?;
 
     let mut sequences = Vec::with_capacity(anim_seqs.len());
@@ -81,6 +85,15 @@ fn read_ref_bones(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<RawNamedBo
             _flags: r.read_u32()?,
             _parent: r.read_i32()?,
         });
+        // UC2 appends a vector (>= 130) and a byte (>= 132) the engine drops.
+        if pkg.header.uses_int32_indices() {
+            if r.version >= 130 {
+                r.read_fvector()?;
+            }
+            if r.version >= 132 {
+                r.read_u8()?;
+            }
+        }
     }
     Ok(out)
 }
@@ -104,6 +117,12 @@ fn read_moves(r: &mut PkgReader<'_>) -> Result<Vec<RawMotionChunk>> {
             anim_tracks.push(read_analog_track(r)?);
         }
         let root_track = read_analog_track(r)?;
+        // UE2.5 "flex" tracks replace the analog tracks when Flags >= 3.
+        let anim_tracks = if _flags >= 3 {
+            read_inline_flex_tracks(r)?
+        } else {
+            anim_tracks
+        };
         out.push(RawMotionChunk {
             track_time,
             _start_bone,
@@ -139,6 +158,253 @@ fn read_analog_track(r: &mut PkgReader<'_>) -> Result<RawAnalogTrack> {
         key_pos,
         key_time,
     })
+}
+
+// ---------------------------------------------------------------------------
+// UE2.5 flex tracks and the UC2 (UE2X) split motion stream
+// ---------------------------------------------------------------------------
+
+/// `FQuatFixed48NoW`: three u16 components, `(v - 32767) / 32767`, W rebuilt.
+fn quat48(x: u16, y: u16, z: u16) -> FQuat {
+    let f = |v: u16| (v as f32 - 32767.0) / 32767.0;
+    quat_no_w(f(x), f(y), f(z))
+}
+
+/// A quaternion stored without W (UEViewer `RESTORE_QUAT_W`).
+fn quat_no_w(x: f32, y: f32, z: f32) -> FQuat {
+    let w = (1.0 - x * x - y * y - z * z).max(0.0).sqrt();
+    FQuat { x, y, z, w }
+}
+
+fn read_quat48(r: &mut PkgReader<'_>) -> Result<FQuat> {
+    Ok(quat48(r.read_u16()?, r.read_u16()?, r.read_u16()?))
+}
+
+fn empty_track() -> RawAnalogTrack {
+    RawAnalogTrack {
+        _flags: 0,
+        key_quat: Vec::new(),
+        key_pos: Vec::new(),
+        key_time: Vec::new(),
+    }
+}
+
+/// UC2 from version 130 replaced type 4 (rotation-only) by type 3.
+fn flex_track_type(r: &PkgReader<'_>, t: i32) -> i32 {
+    if t == 4 && r.pkg().header.uses_int32_indices() && r.version >= 130 {
+        3
+    } else {
+        t
+    }
+}
+
+/// `TArray<FlexTrackBasePtr>` serialized inline (UE2.5, versions < 147).
+fn read_inline_flex_tracks(r: &mut PkgReader<'_>) -> Result<Vec<RawAnalogTrack>> {
+    let count = ensure_count(r.read_array_count()?, "flex tracks")?;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let raw_type = r.read_i32()?;
+        let mut t = empty_track();
+        match flex_track_type(r, raw_type) {
+            0 | 5 | 6 | 7 => {}
+            1 => {
+                t.key_quat
+                    .push(quat_no_w(r.read_f32()?, r.read_f32()?, r.read_f32()?));
+                if r.pkg().header.uses_int32_indices() && r.version >= 130 {
+                    let n = ensure_count(r.read_array_count()?, "key pos")?;
+                    for _ in 0..n {
+                        t.key_pos.push(r.read_fvector()?);
+                    }
+                } else {
+                    t.key_pos.push(r.read_fvector()?);
+                }
+            }
+            3 => {
+                let n = ensure_count(r.read_array_count()?, "key quat")?;
+                for _ in 0..n {
+                    t.key_quat.push(read_quat48(r)?);
+                }
+                let n = ensure_count(r.read_array_count()?, "key pos")?;
+                for _ in 0..n {
+                    t.key_pos.push(r.read_fvector()?);
+                }
+                let n = ensure_count(r.read_array_count()?, "key time")?;
+                for _ in 0..n {
+                    t.key_time.push(r.read_i16()? as f32);
+                }
+            }
+            4 => {
+                let n = ensure_count(r.read_array_count()?, "key quat")?;
+                for _ in 0..n {
+                    t.key_quat.push(read_quat48(r)?);
+                }
+                let n = ensure_count(r.read_array_count()?, "key time")?;
+                for _ in 0..n {
+                    t.key_time.push(r.read_i16()? as f32);
+                }
+                t.key_pos.push(r.read_fvector()?);
+            }
+            other => {
+                return Err(crate::error::ParseError::Unsupported(format!(
+                    "unknown animation flex track type {other}"
+                )))
+            }
+        }
+        out.push(t);
+    }
+    Ok(out)
+}
+
+/// UC2 (version >= 147) moves: a byte buffer holding every key, then the
+/// motion chunk headers, then per track the byte size of each key array
+/// (UEViewer `UMeshAnimation::SerializeUE2XMoves`).
+fn read_uc2_moves(r: &mut PkgReader<'_>) -> Result<Vec<RawMotionChunk>> {
+    let data_size = ensure_count(r.read_i32()?, "animation buffer")?;
+    let external = r.pkg().header.licensee_version == 1 && r.read_i32()? != 0;
+    if external {
+        return Err(crate::error::ParseError::Unsupported(
+            "UC2 animation keys live in an Xbox .xpr file".into(),
+        ));
+    }
+    let buffer = r.read_bytes(data_size)?.to_vec();
+
+    struct Header {
+        track_time: f32,
+        start_bone: i32,
+        flags: u32,
+        anim_tracks: usize,
+        flex_types: Vec<i32>,
+    }
+    let count = ensure_count(r.read_array_count()?, "moves")?;
+    let mut headers = Vec::with_capacity(count);
+    for _ in 0..count {
+        let _root_speed = r.read_fvector()?;
+        let track_time = r.read_f32()?;
+        let start_bone = r.read_i32()?;
+        let flags = r.read_u32()?;
+        if r.version < 149 {
+            let n = r.read_array_count()?;
+            super::skip_fixed(r, n, 4)?;
+        }
+        let anim_tracks = ensure_count(r.read_array_count()?, "anim tracks")?;
+        super::skip_fixed(r, anim_tracks as i32, 4)?; // AnalogTrack: Flags only
+        let _root_flags = r.read_u32()?;
+        let mut flex_types = Vec::new();
+        if flags >= 3 {
+            let n = ensure_count(r.read_array_count()?, "flex tracks")?;
+            for _ in 0..n {
+                let t = r.read_i32()?;
+                flex_types.push(flex_track_type(r, t));
+            }
+        }
+        headers.push(Header {
+            track_time,
+            start_bone,
+            flags,
+            anim_tracks,
+            flex_types,
+        });
+    }
+
+    let mut data = crate::binary::BinaryReader::new(&buffer);
+    let mut out = Vec::with_capacity(headers.len());
+    for h in headers {
+        // Each raw array: its byte size from the package, its items from the buffer.
+        let mut tracks = Vec::with_capacity(h.anim_tracks + h.flex_types.len());
+        for _ in 0..h.anim_tracks {
+            let mut t = empty_track();
+            for _ in 0..r.read_u32()? / 16 {
+                t.key_quat.push(FQuat {
+                    x: data.read_f32()?,
+                    y: data.read_f32()?,
+                    z: data.read_f32()?,
+                    w: data.read_f32()?,
+                });
+            }
+            for _ in 0..r.read_u32()? / 12 {
+                t.key_pos.push(read_buf_vector(&mut data)?);
+            }
+            for _ in 0..r.read_u32()? / 4 {
+                t.key_time.push(data.read_f32()?);
+            }
+            tracks.push(t);
+        }
+        // Root track: three empty array sizes.
+        super::skip_fixed(r, 3, 4)?;
+        for ty in &h.flex_types {
+            let mut t = empty_track();
+            match ty {
+                0 => {}
+                1 => {
+                    r.read_u32()?;
+                    t.key_quat.push(quat_no_w(
+                        data.read_f32()?,
+                        data.read_f32()?,
+                        data.read_f32()?,
+                    ));
+                    for _ in 0..r.read_u32()? / 12 {
+                        t.key_pos.push(read_buf_vector(&mut data)?);
+                    }
+                }
+                3 => {
+                    for _ in 0..r.read_u32()? / 6 {
+                        t.key_quat.push(read_buf_quat48(&mut data)?);
+                    }
+                    for _ in 0..r.read_u32()? / 12 {
+                        t.key_pos.push(read_buf_vector(&mut data)?);
+                    }
+                    for _ in 0..r.read_u32()? / 2 {
+                        t.key_time.push(data.read_i16()? as f32);
+                    }
+                }
+                5 => {
+                    for _ in 0..r.read_u32()? / 6 {
+                        t.key_quat.push(read_buf_quat48(&mut data)?);
+                    }
+                    for _ in 0..r.read_u32()? / 2 {
+                        t.key_time.push(data.read_i16()? as f32);
+                    }
+                }
+                6 => {
+                    r.read_u32()?;
+                    t.key_quat.push(read_buf_quat48(&mut data)?);
+                    r.read_u32()?;
+                    t.key_pos.push(read_buf_vector(&mut data)?);
+                }
+                7 => {
+                    r.read_u32()?;
+                    t.key_quat.push(read_buf_quat48(&mut data)?);
+                }
+                other => {
+                    return Err(crate::error::ParseError::Unsupported(format!(
+                        "unknown UC2 animation track type {other}"
+                    )))
+                }
+            }
+            tracks.push(t);
+        }
+        out.push(RawMotionChunk {
+            track_time: h.track_time,
+            _start_bone: h.start_bone,
+            _flags: h.flags,
+            _bone_indices: Vec::new(),
+            anim_tracks: tracks,
+            _root_track: empty_track(),
+        });
+    }
+    Ok(out)
+}
+
+fn read_buf_vector(d: &mut crate::binary::BinaryReader<'_>) -> Result<FVector> {
+    Ok(FVector {
+        x: d.read_f32()?,
+        y: d.read_f32()?,
+        z: d.read_f32()?,
+    })
+}
+
+fn read_buf_quat48(d: &mut crate::binary::BinaryReader<'_>) -> Result<FQuat> {
+    Ok(quat48(d.read_u16()?, d.read_u16()?, d.read_u16()?))
 }
 
 fn read_anim_seqs(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<RawAnimSeq>> {
@@ -178,6 +444,12 @@ fn read_notifies(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<(f32, Strin
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let time = r.read_f32()?;
+        // UC2 licensee 1 keeps only the notify object.
+        if pkg.header.uses_int32_indices() && pkg.header.licensee_version == 1 {
+            let _notify_obj = read_object_ref(r)?;
+            out.push((time, String::new()));
+            continue;
+        }
         let function = read_fname_text(r, pkg)?;
         // UE2 notifies carry a NotifyObj object reference (version >= 112).
         if r.version >= 112 {

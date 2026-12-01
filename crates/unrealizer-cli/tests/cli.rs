@@ -1149,3 +1149,73 @@ fn export_texture_from_real_ue1_package() {
     let png = std::fs::read(&output).unwrap();
     assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
 }
+
+#[test]
+fn mix_builds_a_weapon_from_a_weapon_recipe() {
+    // Unreal Mission Pack: the CAR with the rocket launcher's barrel, firing
+    // the rocket launcher's rockets and the grenade launcher's grenades.
+    let upak = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue1/UPak.u");
+    let recipe = temp_file("rocket-car.recipe.json");
+    std::fs::write(
+        &recipe,
+        serde_json::to_vec(&serde_json::json!({
+            "name": "RocketCAR",
+            "base": "car",
+            "parts": [{ "source": "rl", "parts": ["barrel"] }],
+            "fire_modes": [
+                { "mode": "primary", "projectile": "rocket", "overrides": { "damage": 120 } },
+                { "mode": "alt", "projectile": "grenade" }
+            ],
+            "sources": {
+                "car": { "package": upak, "class": "CARifle" },
+                "rl": { "package": upak, "class": "RocketLauncher" }
+            },
+            "projectiles": {
+                "rocket": { "package": upak, "class": "UPakRocket" },
+                "grenade": { "package": upak, "class": "GLGrenade" }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let out_dir = temp_file("rocket-car");
+    let _ = std::fs::remove_dir_all(&out_dir);
+    let out = Command::new(bin())
+        .args(["--json", "mix"])
+        .arg(&recipe)
+        .arg("-o")
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary["kind"], "weapon");
+    assert_eq!(summary["parts"]["barrel"], "rl");
+    assert_eq!(summary["fire_modes"][0]["properties"]["damage"], 120.0);
+    for f in [
+        "RocketCAR.gltf",
+        "weapon.json",
+        "projectiles/rocket/rocketL.gltf",
+        "projectiles/grenade/Grenade.gltf",
+    ] {
+        assert!(out_dir.join(f).is_file(), "{f}");
+    }
+
+    let out = Command::new(bin())
+        .args(["--json", "weapon-info"])
+        .arg(&upak)
+        .args(["--class", "RocketLauncher"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let info: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(info["analysis"]["name"], "RL1st");
+    assert_eq!(
+        info["class"]["fire_modes"][0]["projectile_class"],
+        "UPakRocket"
+    );
+}

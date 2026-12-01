@@ -1,5 +1,6 @@
 //! `mix`: build a character from parts of others (recipe JSON) and write it as
-//! glTF, optionally installing it into a game or UE5 project.
+//! glTF, optionally installing it into a game or UE5 project. Weapon recipes
+//! go to [`super::mix_weapon`].
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -22,7 +23,12 @@ pub fn run(
 ) -> anyhow::Result<()> {
     let text = std::fs::read_to_string(recipe_path)
         .with_context(|| format!("failed to read {}", recipe_path.display()))?;
-    let mut recipe: MixRecipe = serde_json::from_str(&text)
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .with_context(|| format!("invalid recipe {}", recipe_path.display()))?;
+    if super::mix_weapon::is_weapon_recipe(&value) {
+        return super::mix_weapon::run(recipe_path, value, output, install, json);
+    }
+    let mut recipe: MixRecipe = serde_json::from_value(value)
         .with_context(|| format!("invalid recipe {}", recipe_path.display()))?;
 
     // Relative package paths are relative to the recipe file.

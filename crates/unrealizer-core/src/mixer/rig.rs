@@ -178,7 +178,7 @@ enum Side {
 
 /// Split a bone name into lowercase words on separators, camelCase humps and
 /// letter/digit boundaries: `b_LeftForeArm` -> `[b, left, fore, arm]`.
-fn tokenize(name: &str) -> Vec<String> {
+pub(crate) fn tokenize(name: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut prev: Option<char> = None;

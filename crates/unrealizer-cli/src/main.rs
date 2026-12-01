@@ -97,9 +97,9 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         mip: usize,
     },
-    /// Build a character from parts of others (see docs/character-mixer.md)
+    /// Build a character or weapon from parts of others (docs/character-mixer.md, docs/weapon-mixer.md)
     Mix {
-        /// Mix recipe JSON: name, base source, region picks, source packages
+        /// Recipe JSON: name, base source, part picks, source packages (weapons: also fire modes + projectiles)
         recipe: PathBuf,
         /// Output folder for the glTF, textures and mix-report.json
         #[arg(short, long)]
@@ -110,6 +110,20 @@ enum Command {
         /// Replace files that already exist in the install
         #[arg(long)]
         overwrite: bool,
+    },
+    /// Show how the weapon mixer splits a weapon into parts, and its fire modes
+    WeaponInfo {
+        /// Package with the weapon mesh or class
+        package: PathBuf,
+        /// Mesh export name
+        #[arg(long)]
+        asset: Option<String>,
+        /// Weapon script class (UE1/UE2: supplies the mesh)
+        #[arg(long)]
+        class: Option<String>,
+        /// Which mesh of the class: first-person, third-person, pickup
+        #[arg(long, default_value = "first-person")]
+        view: String,
     },
     /// List detected game installs (Steam + given folders) and character install support
     Games {
@@ -157,6 +171,23 @@ fn main() -> anyhow::Result<()> {
             install,
             overwrite,
         } => commands::mix::run(&recipe, &output, install.as_deref(), overwrite, cli.json),
+        Command::WeaponInfo {
+            package,
+            asset,
+            class,
+            view,
+        } => {
+            let view = match view.as_str() {
+                "first-person" => unrealizer_core::mixer::weapon::WeaponView::FirstPerson,
+                "third-person" => unrealizer_core::mixer::weapon::WeaponView::ThirdPerson,
+                "pickup" => unrealizer_core::mixer::weapon::WeaponView::Pickup,
+                other => {
+                    eprintln!("unknown --view {other} (first-person, third-person, pickup)");
+                    std::process::exit(2);
+                }
+            };
+            commands::mix_weapon::info(&package, asset.as_deref(), class.as_deref(), view, cli.json)
+        }
         Command::Games { paths } => commands::games::run(&paths, cli.json),
         Command::ExportTexture {
             package,

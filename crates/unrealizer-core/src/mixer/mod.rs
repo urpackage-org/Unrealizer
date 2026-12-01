@@ -18,6 +18,7 @@
 pub mod part;
 pub mod retarget;
 pub mod rig;
+pub mod weapon;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;

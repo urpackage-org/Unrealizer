@@ -7,7 +7,7 @@ must resolve to a ``.md`` file in the `formats` corpus roots that Nexus's
 retrieval probe aimed at those files. ``--out`` must be a new directory (use
 ``.canon_sync/<run>``, git-ignored); it stores ``before_*.json`` rollback
 snapshots and ``result.json``. Run with Nexus's pinned environment:
-``/home/jaredf/Projects/nexus/backend/venv/bin/python``.
+``~/Projects/nexus/backend/venv/bin/python``.
 """
 import hashlib
 import json

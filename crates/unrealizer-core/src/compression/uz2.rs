@@ -11,6 +11,8 @@ use crate::error::{ParseError, Result};
 /// third-party compressors working without letting a bad size allocate
 /// unbounded memory.
 const MAX_CHUNK: usize = 1 << 20;
+/// Maximum total decompressed output size for one `.uz2` stream (512 MiB).
+const MAX_UZ2_TOTAL: usize = 512 << 20;
 
 /// Whether `path` names a `.uz2` file.
 pub fn is_uz2_path(path: &std::path::Path) -> bool {
@@ -21,7 +23,7 @@ pub fn is_uz2_path(path: &std::path::Path) -> bool {
 
 /// Decompress a whole `.uz2` file into the original package bytes.
 pub fn decompress(data: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(data.len().saturating_mul(3));
+    let mut out = Vec::with_capacity(data.len().saturating_mul(3).min(64 << 20));
     let mut pos = 0usize;
     while pos < data.len() {
         let header = data.get(pos..pos + 8).ok_or(ParseError::UnexpectedEof {
@@ -61,6 +63,21 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>> {
                 message: format!(
                     "uz2 chunk decompressed to {} bytes, header says {uncompressed}",
                     block.len()
+                ),
+            });
+        }
+        let next_total =
+            out.len()
+                .checked_add(block.len())
+                .ok_or_else(|| ParseError::DecompressionFailed {
+                    offset: start as u64,
+                    message: "uz2 total decompressed size overflow".into(),
+                })?;
+        if next_total > MAX_UZ2_TOTAL {
+            return Err(ParseError::DecompressionFailed {
+                offset: start as u64,
+                message: format!(
+                    "uz2 decompressed size ({next_total}) exceeds limit ({MAX_UZ2_TOTAL})"
                 ),
             });
         }

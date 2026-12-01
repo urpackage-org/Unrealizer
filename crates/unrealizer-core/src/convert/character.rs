@@ -960,7 +960,13 @@ fn resolve_golem_slots(
             }
             if found.is_none() {
                 if let Some(tname) = tex_name {
+                    let mut fallback_tried_preferred = false;
                     for pkg_name in fallback_pkgs {
+                        if pkg_name == preferred_pkg && !fallback_tried_preferred {
+                            fallback_tried_preferred = true;
+                        } else if pkg_name == preferred_pkg {
+                            continue;
+                        }
                         if let Some(t) =
                             resolve_package_object_texture(pkg_name, None, tname, &mut search)
                         {

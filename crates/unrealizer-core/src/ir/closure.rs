@@ -99,13 +99,62 @@ impl CharacterClosure {
     }
 }
 
+/// Redact the local user's `$HOME` / `$USERPROFILE` prefix with `~` before
+/// recording source paths in exported JSON metadata (`closure.json` / `map.json`).
+pub fn redact_home_path(raw: &str) -> String {
+    for var in ["HOME", "USERPROFILE"] {
+        if let Some(home) = std::env::var_os(var) {
+            if let Some(redacted) = strip_home_prefix(raw, &home.to_string_lossy()) {
+                return redacted;
+            }
+        }
+    }
+    raw.to_string()
+}
+
+fn strip_home_prefix(raw: &str, home: &str) -> Option<String> {
+    let h = home.trim_end_matches(['/', '\\']);
+    if !h.is_empty() && raw.starts_with(h) {
+        let rest = &raw[h.len()..];
+        if rest.is_empty() || rest.starts_with(['/', '\\']) {
+            return Some(format!("~{rest}"));
+        }
+    }
+    None
+}
+
 fn source_description(source: &CharacterSource) -> String {
     match source {
-        CharacterSource::Ue1Package { path, .. } => format!("ue1: {path}"),
-        CharacterSource::Ue2Package { path, .. } => format!("ue2: {path}"),
-        CharacterSource::Ue3Package { path, .. } => format!("ue3: {path}"),
-        CharacterSource::Mixed { name, sources } => format!("mix {name}: {}", sources.join(" + ")),
-        CharacterSource::Ue1VertexMesh { data_path, .. } => format!("ue1_vertex: {data_path}"),
-        CharacterSource::Unreal2Golem { path, .. } => format!("unreal2_golem: {path}"),
+        CharacterSource::Ue1Package { path, .. } => format!("ue1: {}", redact_home_path(path)),
+        CharacterSource::Ue2Package { path, .. } => format!("ue2: {}", redact_home_path(path)),
+        CharacterSource::Ue3Package { path, .. } => format!("ue3: {}", redact_home_path(path)),
+        CharacterSource::Mixed { name, sources } => {
+            let redacted: Vec<String> = sources.iter().map(|s| redact_home_path(s)).collect();
+            format!("mix {name}: {}", redacted.join(" + "))
+        }
+        CharacterSource::Ue1VertexMesh { data_path, .. } => {
+            format!("ue1_vertex: {}", redact_home_path(data_path))
+        }
+        CharacterSource::Unreal2Golem { path, .. } => {
+            format!("unreal2_golem: {}", redact_home_path(path))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_home_prefix;
+
+    #[test]
+    fn strip_home_prefix_handles_trailing_slash() {
+        assert_eq!(
+            strip_home_prefix("/home/user/Games/Aida.gem", "/home/user/").as_deref(),
+            Some("~/Games/Aida.gem")
+        );
+        assert_eq!(
+            strip_home_prefix("C:\\Users\\alice\\A.utx", "C:\\Users\\alice\\").as_deref(),
+            Some("~\\A.utx")
+        );
+        assert_eq!(strip_home_prefix("/home/user2/A", "/home/user/"), None);
     }
 }

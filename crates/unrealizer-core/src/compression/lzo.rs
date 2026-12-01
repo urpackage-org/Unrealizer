@@ -1,9 +1,19 @@
 use crate::error::{ParseError, Result};
 
+const MAX_LZO_UNCOMPRESSED: usize = 256 << 20;
+
 /// Decompresses a raw LZO1X block (the `lzo1x_1`/`lzo1x_999` family used by
 /// UE3's `COMPRESS_LZO`). `expected_size` is the exact decompressed size —
 /// UE3 always knows it up front from the chunk table.
 pub fn decompress(data: &[u8], expected_size: usize) -> Result<Vec<u8>> {
+    if expected_size > MAX_LZO_UNCOMPRESSED {
+        return Err(ParseError::DecompressionFailed {
+            offset: 0,
+            message: format!(
+                "lzo1x expected size {expected_size} exceeds limit ({MAX_LZO_UNCOMPRESSED})"
+            ),
+        });
+    }
     let mut out = vec![0u8; expected_size];
     let n = lzo::decompress_into(data, &mut out).map_err(|e| ParseError::DecompressionFailed {
         offset: 0,

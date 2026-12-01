@@ -25,7 +25,7 @@ struct Group {
 }
 
 #[derive(Serialize)]
-struct FileReport {
+pub(crate) struct FileReport {
     path: String,
     file_kind: FileKind,
     games: Vec<&'static str>,

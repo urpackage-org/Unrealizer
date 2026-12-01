@@ -43,13 +43,21 @@ pub fn run(
         std::fs::create_dir_all(output)
             .with_context(|| format!("failed to create {}", output.display()))?;
         let (mut ok, mut failed) = (0usize, 0usize);
+        let mut used_names = std::collections::HashSet::new();
         for index in sound::sound_exports(&pkg) {
             let name = &pkg.exports[index].object_name;
             let result = sound::read_sound_export(&pkg, index, &raw, ubulk)
                 .map_err(anyhow::Error::from)
                 .and_then(|s| {
                     let ext = if wav { "wav" } else { s.format.extension() };
-                    let dest = output.join(format!("{}.{ext}", s.name));
+                    let base = safe_sound_stem(&s.name);
+                    let mut stem = base.clone();
+                    let mut n = 1usize;
+                    while !used_names.insert(format!("{}.{ext}", stem.to_ascii_lowercase())) {
+                        stem = format!("{base}_{n}");
+                        n += 1;
+                    }
+                    let dest = output.join(format!("{stem}.{ext}"));
                     write_sound(&s, &dest, wav)
                 });
             match result {
@@ -123,18 +131,32 @@ fn write_sound(s: &IrSound, dest: &Path, to_wav: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn safe_sound_stem(name: &str) -> String {
+    unrealizer_core::export::gltf::sanitize_file_stem(name, "sound")
+}
+
 struct TempWorkDir(PathBuf);
 
 impl TempWorkDir {
     fn new(prefix: &str) -> anyhow::Result<Self> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "{prefix}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir(&dir)?;
-        Ok(Self(dir))
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for _ in 0..16 {
+            let dir = std::env::temp_dir().join(format!(
+                "{prefix}-{}-{ts}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        anyhow::bail!("could not create unique temporary directory for {prefix}")
     }
 
     fn path(&self) -> &Path {
@@ -150,9 +172,9 @@ impl Drop for TempWorkDir {
 
 fn transcode_console_to_wav(s: &IrSound) -> anyhow::Result<Vec<u8>> {
     let dir = TempWorkDir::new("unrealizer-console-audio")?;
-    let (in_name, in_bytes) = match s.format {
-        AudioFormat::Msf => ("input.msf", s.data.clone()),
-        AudioFormat::Xma => ("input.wav", audio::wrap_ue3_xma2_to_riff(&s.data)?),
+    let (in_name, in_fmt, in_bytes) = match s.format {
+        AudioFormat::Msf => ("input.msf", "msf", s.data.clone()),
+        AudioFormat::Xma => ("input.wav", "wav", audio::wrap_ue3_xma2_to_riff(&s.data)?),
         other => anyhow::bail!("unsupported console audio format {}", other.extension()),
     };
     let in_path = dir.path().join(in_name);
@@ -160,7 +182,17 @@ fn transcode_console_to_wav(s: &IrSound) -> anyhow::Result<Vec<u8>> {
     std::fs::write(&in_path, &in_bytes)?;
     let status = Command::new("ffmpeg")
         .stdin(std::process::Stdio::null())
-        .args(["-nostdin", "-loglevel", "error", "-y", "-i"])
+        .args([
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-y",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            in_fmt,
+            "-i",
+        ])
         .arg(&in_path)
         .args(["-acodec", "pcm_s16le"])
         .arg(&wav_path)
@@ -187,26 +219,32 @@ fn transcode_console_to_wav(s: &IrSound) -> anyhow::Result<Vec<u8>> {
 /// build), whichever is installed. Neither ships with Unrealizer.
 fn render_tracker(s: &IrSound) -> anyhow::Result<Vec<u8>> {
     let dir = TempWorkDir::new("unrealizer-music")?;
-    let module = dir
-        .path()
-        .join(format!("{}.{}", s.name, s.format.extension()));
+    let module = dir.path().join(format!("input.{}", s.format.extension()));
     std::fs::write(&module, &s.data)?;
-    let wav: PathBuf = dir.path().join(format!("{}.wav", s.name));
-    let rendered = Command::new("openmpt123")
-        .args(["--batch", "--quiet", "--force", "--render"])
+    let wav: PathBuf = dir.path().join("output.wav");
+    let rendered = (Command::new("openmpt123")
+        .stdin(std::process::Stdio::null())
+        .args(["--batch", "--quiet", "--force", "--render", "--"])
         .arg(&module)
         .status()
         .is_ok_and(|st| st.success())
         && std::fs::rename(
-            dir.path().join(format!(
-                "{}.wav",
-                module.file_name().unwrap().to_string_lossy()
-            )),
+            dir.path()
+                .join(format!("input.{}.wav", s.format.extension())),
             &wav,
         )
-        .is_ok()
+        .is_ok())
         || Command::new("ffmpeg")
-            .args(["-loglevel", "error", "-y", "-i"])
+            .stdin(std::process::Stdio::null())
+            .args([
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-y",
+                "-protocol_whitelist",
+                "file",
+                "-i",
+            ])
             .arg(&module)
             .arg(&wav)
             .status()

@@ -403,7 +403,7 @@ pub fn load_map(
             .or_insert_with(|| class_defaults(pkg, data, class, search))
             .clone()
     })?;
-    let mut report = FidelityReport::new(source.to_string(), "gltf");
+    let mut report = FidelityReport::new(crate::ir::closure::redact_home_path(source), "gltf");
     let mut slots = SlotTable::default();
 
     let world = build_world(&level.bsp, pkg, data, search, &mut slots, &mut report);
@@ -508,7 +508,7 @@ pub fn load_linear_map(
         .and_then(|s| s.to_str())
         .unwrap_or("Map");
     let (pkg, level) = crate::assets::linear::read_linear_level(data, stem)?;
-    let mut report = FidelityReport::new(source.to_string(), "gltf");
+    let mut report = FidelityReport::new(crate::ir::closure::redact_home_path(source), "gltf");
     let mut slots = SlotTable::default();
     let world = build_world(&level.bsp, &pkg, &[], search, &mut slots, &mut report);
     report.preserve(format!(
@@ -1032,7 +1032,7 @@ fn load_ue3_map(
     search: &mut PackageSearch,
 ) -> Result<MapClosure> {
     let level = crate::assets::ue3::level::read_level(pkg, data)?;
-    let mut report = FidelityReport::new(source.to_string(), "gltf");
+    let mut report = FidelityReport::new(crate::ir::closure::redact_home_path(source), "gltf");
     let mut slots = Ue3SlotTable::default();
 
     let world = build_ue3_world(&level.bsp, pkg, data, search, &mut slots, &mut report);

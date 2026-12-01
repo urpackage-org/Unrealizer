@@ -80,7 +80,7 @@ pub fn decompress_ue3_chunk(
             })?;
         sizes.push((c as usize, u as usize));
     }
-    let mut out = Vec::with_capacity(sum_u);
+    let mut out = Vec::with_capacity(sum_u.min(16 << 20));
     for (c, u) in sizes {
         let payload = r.read_bytes(c)?;
         out.extend(decompress(codec, payload, u)?);

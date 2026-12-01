@@ -54,21 +54,24 @@ pub fn run(
         }
     };
 
-    let map_name = source
+    let raw_map_name = source
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Map")
         .to_string();
+    let map_name = super::convert::sanitize_output_stem(&raw_map_name);
     std::fs::create_dir_all(output_dir.join("textures"))
         .with_context(|| format!("failed to create {}", output_dir.display()))?;
     let gltf_path = output_dir.join(format!("{map_name}.gltf"));
     let bin_name = format!("{map_name}.bin");
 
-    let world_meshes: Vec<_> = std::iter::once(closure.world.clone())
-        .filter(|m| !m.vertices.is_empty())
-        .chain(closure.terrains.iter().cloned())
-        .collect();
+    let bsp_triangles = closure.world.indices.len() / 3;
     let terrain_triangles: usize = closure.terrains.iter().map(|t| t.indices.len() / 3).sum();
+    let mut world_meshes = Vec::with_capacity(1 + closure.terrains.len());
+    if !closure.world.vertices.is_empty() {
+        world_meshes.push(closure.world);
+    }
+    world_meshes.extend(closure.terrains);
     let doc = export_level_with_lights(
         &map_name,
         &world_meshes,
@@ -85,54 +88,48 @@ pub fn run(
     // Animated textures: glTF has no flipbooks, so each animated slot's
     // material carries its frames in `extras.unrealizer_animation` (frame 0
     // is the base colour texture); the frames are written next to it.
+    let mut tex_alloc = unrealizer_core::export::gltf::TextureFileAllocator::new();
+    let mut texture_files =
+        tex_alloc.alloc_slot_textures(closure.materials.len(), &closure.textures, &[]);
     let mut animations = Vec::new();
-    let mut gltf_json: serde_json::Value =
-        serde_json::from_str(&doc.json).context("glTF document is not JSON")?;
-    for (slot, anim) in closure.texture_animations.iter().enumerate() {
-        let Some(anim) = anim else { continue };
-        let frames: Vec<String> = anim
-            .frames
-            .iter()
-            .map(|f| format!("textures/{}.png", f.name))
-            .collect();
-        let info = serde_json::json!({ "frames": frames, "fps": anim.fps });
-        if let Some(material) = gltf_json["materials"].get_mut(slot) {
-            material["extras"]["unrealizer_animation"] = info.clone();
+    let has_tex_anims = closure.texture_animations.iter().any(Option::is_some);
+    let gltf_text = if has_tex_anims {
+        let mut gltf_json: serde_json::Value =
+            serde_json::from_str(&doc.json).context("glTF document is not JSON")?;
+        for (slot, anim) in closure.texture_animations.iter().enumerate() {
+            let Some(anim) = anim else { continue };
+            let frames: Vec<String> = anim
+                .frames
+                .iter()
+                .map(|f| {
+                    let (file_name, is_new) = tex_alloc.file_name_for(&f.name);
+                    if is_new {
+                        texture_files.push((file_name.clone(), f));
+                    }
+                    format!("textures/{file_name}")
+                })
+                .collect();
+            let info = serde_json::json!({ "frames": frames, "fps": anim.fps });
+            if let Some(material) = gltf_json["materials"].get_mut(slot) {
+                material["extras"]["unrealizer_animation"] = info.clone();
+            }
+            animations.push(serde_json::json!({
+                "texture": closure.textures[slot].as_ref().map(|t| t.name.clone()),
+                "frames": frames,
+                "fps": anim.fps,
+            }));
         }
-        animations.push(serde_json::json!({
-            "texture": closure.textures[slot].as_ref().map(|t| t.name.clone()),
-            "frames": frames,
-            "fps": anim.fps,
-        }));
-    }
-    let gltf_text = if animations.is_empty() {
-        doc.json.clone()
-    } else {
         serde_json::to_string(&gltf_json)?
+    } else {
+        doc.json
     };
     std::fs::write(&gltf_path, &gltf_text)
         .with_context(|| format!("failed to write {}", gltf_path.display()))?;
     std::fs::write(output_dir.join(&bin_name), &doc.bin)?;
 
-    let mut written = std::collections::HashSet::new();
-    let frames = closure
-        .texture_animations
-        .iter()
-        .flatten()
-        .flat_map(|a| a.frames.iter());
-    for texture in closure.textures.iter().flatten().chain(frames) {
-        if written.insert(texture.name.clone()) {
-            let safe_name = Path::new(&texture.name)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .filter(|n| !n.is_empty() && *n != "." && *n != "..")
-                .unwrap_or("texture");
-            let png = encode_texture_png(texture).context("failed to encode texture PNG")?;
-            std::fs::write(
-                output_dir.join("textures").join(format!("{safe_name}.png")),
-                png,
-            )?;
-        }
+    for (file_name, texture) in texture_files {
+        let png = encode_texture_png(texture).context("failed to encode texture PNG")?;
+        std::fs::write(output_dir.join("textures").join(&file_name), png)?;
     }
 
     let resolved = closure.texture_status.iter().filter(|(_, ok)| *ok).count();
@@ -189,10 +186,12 @@ pub fn run(
             val
         })
         .collect();
+    let redacted_source =
+        unrealizer_core::ir::closure::redact_home_path(&source.display().to_string());
     let manifest = serde_json::json!({
-        "source": source.display().to_string(),
+        "source": redacted_source,
         "target": "gltf",
-        "bsp_triangles": closure.world.indices.len() / 3,
+        "bsp_triangles": bsp_triangles,
         "terrain_triangles": terrain_triangles,
         "light_count": lights.len(),
         "lights": lights,
@@ -217,7 +216,7 @@ pub fn run(
             "target": "gltf",
             "status": "ok",
             "output": gltf_path.display().to_string(),
-            "bsp_triangles": closure.world.indices.len() / 3,
+            "bsp_triangles": bsp_triangles,
             "terrain_triangles": terrain_triangles,
             "actors": closure.actors.len(),
             "actors_with_mesh": placed,
@@ -232,7 +231,7 @@ pub fn run(
         println!("  output: {}", gltf_path.display());
         println!(
             "  {} BSP triangles, {} terrain triangles, {} actors ({} with meshes), {} lights, {} texture(s) resolved, {} unresolved",
-            closure.world.indices.len() / 3,
+            bsp_triangles,
             terrain_triangles,
             closure.actors.len(),
             placed,

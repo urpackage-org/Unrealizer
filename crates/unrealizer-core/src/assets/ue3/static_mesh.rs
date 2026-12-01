@@ -7,7 +7,7 @@
 //! `InternalVersion`, a name array (InternalVersion >= 17 below ArVer 593),
 //! then `TArray<FStaticMeshLODModel3>`. Only LOD 0 is read.
 
-use crate::assets::common::{export_reader, PkgReader};
+use crate::assets::common::{export_reader, safe_vec_capacity, PkgReader};
 use crate::error::{ParseError, Result};
 use crate::ir::{IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrVertex};
 use crate::package::{ExportEntry, Package};
@@ -60,7 +60,7 @@ pub fn parse_static_mesh(
             format!("kDOP triangle size {tri_size}, expected 8"),
         ));
     }
-    let mut collision = Vec::with_capacity(tri_count);
+    let mut collision = Vec::with_capacity(safe_vec_capacity(tri_count, r.remaining(), 8));
     for _ in 0..tri_count {
         let v = [r.read_u16()?, r.read_u16()?, r.read_u16()?];
         let _material = r.read_u16()?;
@@ -79,7 +79,7 @@ pub fn parse_static_mesh(
     skip_bulk_data(&mut r)?;
     let section_count = count(&mut r)?;
     let is_ut3_xbox360 = pkg.is_ut3_xbox360();
-    let mut sections = Vec::with_capacity(section_count);
+    let mut sections = Vec::with_capacity(safe_vec_capacity(section_count, r.remaining(), 16));
     for _ in 0..section_count {
         let material = r.read_i32()?;
         let _f10 = r.read_i32()?;
@@ -110,7 +110,7 @@ pub fn parse_static_mesh(
     if elem != 12 {
         return Err(bad(&r, format!("vertex element size {elem}, expected 12")));
     }
-    let mut positions = Vec::with_capacity(n);
+    let mut positions = Vec::with_capacity(safe_vec_capacity(n, r.remaining(), 12));
     for _ in 0..n {
         let v = r.read_fvector()?;
         positions.push([v.x, v.y, v.z]);
@@ -180,7 +180,7 @@ pub fn parse_static_mesh(
     if elem != 2 {
         return Err(bad(&r, format!("index element size {elem}, expected 2")));
     }
-    let mut indices = Vec::with_capacity(index_count);
+    let mut indices = Vec::with_capacity(safe_vec_capacity(index_count, r.remaining(), 2));
     for _ in 0..index_count {
         indices.push(r.read_u16()? as u32);
     }
@@ -372,7 +372,7 @@ fn box_hull(tags: &Tagged<'_>, big_endian: bool) -> Option<ConvexHull> {
 
 fn count(r: &mut PkgReader<'_>) -> Result<usize> {
     let n = r.read_i32()?;
-    if !(0..=50_000_000).contains(&n) {
+    if !(0..=50_000_000).contains(&n) || (n as usize) > r.remaining() {
         return Err(bad(r, format!("implausible array count {n}")));
     }
     Ok(n as usize)

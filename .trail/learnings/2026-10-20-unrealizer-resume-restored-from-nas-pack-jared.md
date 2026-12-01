@@ -8,7 +8,7 @@ cost: { minutes: 1, tokens: 69972 }
 
 ## Decided
 - Owner un-tabled Unrealizer only (2026-10-20); recorded in ~/CLAUDE.md, workflow-tools WORKSPACE.md, memory project-unreal-work-tabled.
-- Restored from NAS pack `/mnt/truenas-nfs/archive/projects/UNREAL/uc2-archive-20261013/packs/Unrealizer.tar.zst` to ~/Projects/Unrealizer (158 MB).
+- Restored from archive pack `Unrealizer.tar.zst` to ~/Projects/Unrealizer (158 MB).
 - Next work = Character E2E Phase C (`convert --to gltf` one folder for MercFemaleA). Branch feat/phase-c-gltf-folder off main; dispatched to Sonnet via nexus-route (brief in session scratchpad).
 - Skins: read PlayerSkins.utx read-only from the live UT2004 install (~/.steam/steam/steamapps/common/Unreal Tournament 2004/Textures/).
 

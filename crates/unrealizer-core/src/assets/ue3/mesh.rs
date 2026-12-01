@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use crate::assets::common::{export_reader, PkgReader};
+use crate::assets::common::{export_reader, safe_vec_capacity, PkgReader};
 use crate::error::{ParseError, Result};
 use crate::ir::{
     IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrSkeleton, IrSocket,
@@ -73,7 +73,7 @@ pub(super) fn parse_skeletal_mesh(
 
     // Materials: TArray<UObject*> (package indices).
     let material_count = read_count(&mut r)?;
-    let mut materials = Vec::with_capacity(material_count);
+    let mut materials = Vec::with_capacity(safe_vec_capacity(material_count, r.remaining(), 4));
     for i in 0..material_count {
         // The slot keeps the UE3 material reference; the closure resolves it
         // to the material's diffuse texture.
@@ -176,7 +176,7 @@ fn rotator_to_quat([pitch, yaw, roll]: [i32; 3]) -> [f32; 4] {
 /// size), then NumChildren and ParentIndex. UE3 has no X-mirror.
 fn read_ref_skeleton(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<RawBone>> {
     let count = read_count(r)?;
-    let mut bones = Vec::with_capacity(count);
+    let mut bones = Vec::with_capacity(safe_vec_capacity(count, r.remaining(), 32));
     for i in 0..count {
         let name = super::read_fname(r, pkg)?;
         let _flags = r.read_u32()?;
@@ -257,7 +257,7 @@ fn read_lod_model(r: &mut PkgReader<'_>) -> Result<LodModel> {
     }
 
     let section_count = read_count(r)?;
-    let mut sections = Vec::with_capacity(section_count);
+    let mut sections = Vec::with_capacity(safe_vec_capacity(section_count, r.remaining(), 8));
     for _ in 0..section_count {
         sections.push(read_section(r)?);
     }
@@ -269,7 +269,7 @@ fn read_lod_model(r: &mut PkgReader<'_>) -> Result<LodModel> {
         )));
     }
     let index_count = read_bulk_count(r, 2)?;
-    let mut indices = Vec::with_capacity(index_count);
+    let mut indices = Vec::with_capacity(safe_vec_capacity(index_count, r.remaining(), 2));
     for _ in 0..index_count {
         indices.push(r.read_u16()? as u32);
     }
@@ -289,7 +289,7 @@ fn read_lod_model(r: &mut PkgReader<'_>) -> Result<LodModel> {
     }
 
     let chunk_count = read_count(r)?;
-    let mut chunks = Vec::with_capacity(chunk_count);
+    let mut chunks = Vec::with_capacity(safe_vec_capacity(chunk_count, r.remaining(), 16));
     for _ in 0..chunk_count {
         chunks.push(read_chunk(r)?);
     }
@@ -375,7 +375,7 @@ fn read_chunk(r: &mut PkgReader<'_>) -> Result<RawChunk> {
     skip_vertices(r, soft, true)?;
 
     let bone_count = read_count(r)?;
-    let mut bones = Vec::with_capacity(bone_count);
+    let mut bones = Vec::with_capacity(safe_vec_capacity(bone_count, r.remaining(), 2));
     for _ in 0..bone_count {
         bones.push(r.read_i16()?);
     }
@@ -432,7 +432,7 @@ fn read_gpu_skin(r: &mut PkgReader<'_>) -> Result<Vec<LodVertex>> {
     let normals: i32 = if version < 494 { 12 } else { 8 };
     let uv_size: i32 = if full_precision { 8 } else { 4 };
     let count = read_bulk_count(r, normals + 8 + 12 + uv_size * num_uv_sets)?;
-    let mut vertices = Vec::with_capacity(count);
+    let mut vertices = Vec::with_capacity(safe_vec_capacity(count, r.remaining(), 16));
     for _ in 0..count {
         let mut pos = None;
         if version < 592 {
@@ -598,7 +598,17 @@ fn build_geometry(mesh: &mut IrSkeletalMesh, lod: &LodModel) -> Result<()> {
 
 fn read_count(r: &mut PkgReader<'_>) -> Result<usize> {
     let count = r.read_i32()?;
-    checked_count(count)
+    let n = checked_count(count)?;
+    if n > r.remaining() {
+        return Err(ParseError::InvalidData {
+            offset: r.pos(),
+            message: format!(
+                "UE3 array count {n} exceeds remaining {} bytes",
+                r.remaining()
+            ),
+        });
+    }
+    Ok(n)
 }
 
 fn checked_count(count: i32) -> Result<usize> {

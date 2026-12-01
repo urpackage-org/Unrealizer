@@ -47,7 +47,15 @@ pub fn run(
                 .with_context(|| format!("failed to decode texture {name:?}"))?
         }
         (None, EngineGeneration::Ue1 | EngineGeneration::Ue2) => {
-            assets::texture::read_texture(&package, &raw).context("failed to read texture")?
+            match assets::texture::read_texture(&package, &raw) {
+                Ok(t) => t,
+                Err(e) => {
+                    if let Some(msg) = procedural_only_message(&package) {
+                        bail!("{msg}");
+                    }
+                    return Err(e).context("failed to read texture");
+                }
+            }
         }
         (None, other) => bail!(
             "texture export for {other} needs an export name or index (see `unrealizer list`)"
@@ -93,6 +101,9 @@ fn export_all(package: &Package, raw: &[u8], dir: &Path) -> anyhow::Result<()> {
     let textures =
         assets::texture::read_all_textures(package, raw).context("failed to read textures")?;
     if textures.is_empty() {
+        if let Some(msg) = procedural_only_message(package) {
+            bail!("{msg}");
+        }
         bail!("no Texture exports found in package");
     }
 
@@ -137,6 +148,38 @@ fn resolve_export(package: &Package, object: &str) -> anyhow::Result<usize> {
         .ok_or_else(|| {
             anyhow!("no export named {object:?} in this package (try `unrealizer list`)")
         })
+}
+
+/// Explain when a UE1/UE2 package holds only runtime-generated effect textures
+/// and zero bitmap `Texture` exports.
+fn procedural_only_message(package: &Package) -> Option<String> {
+    let mut proc_classes = Vec::new();
+    for e in &package.exports {
+        let cname = unrealizer_core::assets::common::export_class_name(package, e);
+        if cname.eq_ignore_ascii_case("Texture") {
+            return None;
+        }
+        if matches!(
+            cname.as_str(),
+            "FireTexture"
+                | "WetTexture"
+                | "WaterTexture"
+                | "WaveTexture"
+                | "IceTexture"
+                | "FractalTexture"
+        ) && !proc_classes.contains(&cname)
+        {
+            proc_classes.push(cname);
+        }
+    }
+    if proc_classes.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "this package holds only runtime effect textures ({}), which have no stored pixel data to export",
+            proc_classes.join(", ")
+        ))
+    }
 }
 
 /// Make an export name filesystem-safe (texture object names are normally

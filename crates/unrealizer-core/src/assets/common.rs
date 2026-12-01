@@ -357,10 +357,10 @@ pub fn read_fbox(r: &mut PkgReader<'_>) -> Result<FBox> {
     r.read_fbox_raw()
 }
 
-/// Read an `FSphere` (center + radius; radius only for version >= 61).
+/// Read an `FSphere` (center + radius; radius only for version > 61).
 pub fn read_fsphere(r: &mut PkgReader<'_>) -> Result<FSphere> {
     let center = r.read_fvector()?;
-    let radius = if r.version >= 61 { r.read_f32()? } else { 0.0 };
+    let radius = if r.version > 61 { r.read_f32()? } else { 0.0 };
     Ok(FSphere { center, radius })
 }
 
@@ -712,5 +712,24 @@ mod tests {
             ..prop_i32
         };
         assert_eq!(prop_compact.as_object(), Some(ObjectRef::from_raw(-5)));
+    }
+
+    #[test]
+    fn fsphere_reads_radius_only_above_version_61() {
+        let mut bytes = Vec::new();
+        for f in [1.0f32, 2.0, 3.0, 9.0] {
+            bytes.extend_from_slice(&f.to_le_bytes());
+        }
+        let ue1_61 = pkg(EngineGeneration::Ue1, 61);
+        let mut r61 = PkgReader::new(&bytes, &ue1_61);
+        let s61 = read_fsphere(&mut r61).unwrap();
+        assert_eq!(r61.pos(), 12);
+        assert_eq!(s61.radius, 0.0);
+
+        let ue1_62 = pkg(EngineGeneration::Ue1, 62);
+        let mut r62 = PkgReader::new(&bytes, &ue1_62);
+        let s62 = read_fsphere(&mut r62).unwrap();
+        assert_eq!(r62.pos(), 16);
+        assert_eq!(s62.radius, 9.0);
     }
 }

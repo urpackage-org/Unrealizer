@@ -316,7 +316,16 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
 
 ## UE1 maps (`.unr`)
 
-- **`ULevel` (v>61) layout**: state frame if `RF_HasStack`, property list,
+- **UE1 v60–61 `UModel` (Unreal Gold campaign maps: 54 of 55 `.unr`)**:
+  `FSphere` omits its `f32` radius at `version <= 61` (12 bytes; radius is
+  `version > 61`), and `UModel` stores 5 compact object refs (`Vectors`,
+  `Points`, `BspNodes`, `BspSurfs`, `Verts`) instead of inline arrays. Each
+  referenced `UDatabase` export starts with `skip_state_frame` + property list +
+  `i32 count, i32 max`: `Vectors`/`Points` store `FVector`s, `BspNodes` stores
+  nodes with `Zone0`/`Zone1` as compact indices (identical to bytes for 0..63),
+  `BspSurfs` stores UE1 surfs, and `Verts` stores `(pVertex, iSide)` compact
+  pairs. Verified on all 54 v60–61 maps in Steam Unreal Gold (2026-11-30).
+- **`ULevel` layout (v60+)**: state frame if `RF_HasStack`, property list,
   `Actors` as a TTransArray (i32 count, i32 max, compact refs), then URL
   (4 FStrings, options array, port i32, valid i32), then the `Model` ref.
 - **`UModel` reading order** after UPrimitive props + bounds: Vectors,

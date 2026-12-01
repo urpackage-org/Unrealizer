@@ -2,9 +2,10 @@
 //! `Model` (BSP) and each actor's transform properties.
 //!
 //! Layout: SurrealEngine `ULevelBase::Load`, `ULevel::Load`, `UModel::Load`
-//! (UE1, package version > 61). The BSP is drawn the way the engine draws
-//! it: one convex polygon per BSP node, `Points[Verts[iVertPool + i].pVertex]`,
-//! mapped by its surface (`FBspSurf`).
+//! (both UE1 <= 61 separate `Vectors`/`BspNodes`/`BspSurfs`/`Verts` objects
+//! and UE1 > 61 / UE2 inline arrays). The BSP is drawn the way the engine
+//! draws it: one convex polygon per BSP node,
+//! `Points[Verts[iVertPool + i].pVertex]`, mapped by its surface (`FBspSurf`).
 
 use crate::assets::common::{
     ensure_count, export_class_name, export_reader, read_fbox, read_fsphere,
@@ -44,15 +45,6 @@ pub fn read_level_with_defaults(
             ),
         });
     }
-    if pkg.header.version <= 61 {
-        return Err(ParseError::NotImplemented {
-            offset: 0,
-            message: format!(
-                "pre-release UE1 levels (version {} <= 61) keep BSP arrays in separate objects; not supported yet",
-                pkg.header.version
-            ),
-        });
-    }
     let level_export = pkg
         .exports
         .iter()
@@ -69,7 +61,7 @@ pub fn read_level_with_defaults(
     // ULevelBase: TTransArray<AActor*> (i32 count, i32 max), URL, then ULevel.
     let count = ensure_count(r.read_i32()?, "actors")?;
     let _max = r.read_i32()?;
-    let mut actor_refs = Vec::with_capacity(count);
+    let mut actor_refs = Vec::with_capacity(count.min(65_536));
     for _ in 0..count {
         actor_refs.push(ObjectRef::from_raw(r.read_compact_index()?));
     }
@@ -89,12 +81,21 @@ pub fn read_level_with_defaults(
         ..Default::default()
     };
     if let ObjectRef::Export(i) = model {
-        let export = &pkg.exports[i as usize];
+        let export = pkg
+            .exports
+            .get(i as usize)
+            .ok_or(ParseError::IndexOutOfRange {
+                offset: 0,
+                index: i as i64,
+                len: pkg.exports.len(),
+            })?;
         level.bsp = read_model_polys(pkg, export, data)?;
     }
     for actor in actor_refs {
         if let ObjectRef::Export(i) = actor {
-            let export = &pkg.exports[i as usize];
+            let Some(export) = pkg.exports.get(i as usize) else {
+                continue;
+            };
             // An actor that fails to parse is skipped rather than failing the
             // whole map; callers see it missing from `actors`.
             if let Ok(a) = read_actor(pkg, export, data, defaults(export.class)) {
@@ -339,7 +340,7 @@ struct BspSurf {
     pan_v: i16,
 }
 
-/// Read a UE1 (version > 61) or UE2 `UModel` and return its node polygons.
+/// Read a UE1 (all versions) or UE2 `UModel` and return its node polygons.
 pub fn read_model_polys(
     pkg: &Package,
     export: &ExportEntry,
@@ -352,11 +353,15 @@ pub fn read_model_polys(
     let _bbox = read_fbox(&mut r)?;
     let _sphere = read_fsphere(&mut r)?;
 
+    if pkg.header.generation == EngineGeneration::Ue1 && pkg.header.version <= 61 {
+        return read_legacy_model_polys(pkg, &mut r, data);
+    }
+
     let vectors = read_vector_array(&mut r)?;
     let points = read_vector_array(&mut r)?;
 
     let node_count = ensure_count(r.read_compact_index()?, "bsp nodes")?;
-    let mut nodes = Vec::with_capacity(node_count);
+    let mut nodes = Vec::with_capacity(node_count.min(65_536));
     let ue2 = pkg.header.generation == EngineGeneration::Ue2;
     for _ in 0..node_count {
         r.skip(16 + 8 + 1)?; // FPlane, ZoneMask (QWORD), NodeFlags
@@ -385,47 +390,156 @@ pub fn read_model_polys(
     }
 
     let surf_count = ensure_count(r.read_compact_index()?, "bsp surfs")?;
-    let mut surfs = Vec::with_capacity(surf_count);
+    let mut surfs = Vec::with_capacity(surf_count.min(65_536));
     for _ in 0..surf_count {
-        let texture = ObjectRef::from_raw(r.read_compact_index()?);
-        let poly_flags = r.read_u32()?;
-        let p_base = r.read_compact_index()?;
-        let v_normal = r.read_compact_index()?;
-        let v_texture_u = r.read_compact_index()?;
-        let v_texture_v = r.read_compact_index()?;
-        let (pan_u, pan_v);
-        if ue2 {
-            // UE2: no iLightMap or panning; Plane and LightMapScale follow.
-            let _i_brush_poly = r.read_compact_index()?;
-            let _actor = r.read_compact_index()?;
-            r.skip(16 + 4)?;
-            (pan_u, pan_v) = (0, 0);
-        } else {
-            let _i_light_map = r.read_compact_index()?;
-            let _i_brush_poly = r.read_compact_index()?;
-            pan_u = r.read_i16()?;
-            pan_v = r.read_i16()?;
-            let _actor = r.read_compact_index()?;
-        }
-        surfs.push(BspSurf {
-            texture,
-            poly_flags,
-            p_base,
-            v_normal,
-            v_texture_u,
-            v_texture_v,
-            pan_u,
-            pan_v,
-        });
+        surfs.push(read_bsp_surf(&mut r, ue2)?);
     }
 
     let vert_count = ensure_count(r.read_compact_index()?, "bsp verts")?;
-    let mut vert_points = Vec::with_capacity(vert_count);
+    let mut vert_points = Vec::with_capacity(vert_count.min(65_536));
     for _ in 0..vert_count {
         vert_points.push(r.read_compact_index()?);
         let _side = r.read_compact_index()?;
     }
 
+    assemble_bsp_polys(&vectors, &points, &nodes, &surfs, &vert_points)
+}
+
+fn read_bsp_surf(r: &mut PkgReader<'_>, ue2: bool) -> Result<BspSurf> {
+    let texture = ObjectRef::from_raw(r.read_compact_index()?);
+    let poly_flags = r.read_u32()?;
+    let p_base = r.read_compact_index()?;
+    let v_normal = r.read_compact_index()?;
+    let v_texture_u = r.read_compact_index()?;
+    let v_texture_v = r.read_compact_index()?;
+    let (pan_u, pan_v);
+    if ue2 {
+        // UE2: no iLightMap or panning; Plane and LightMapScale follow.
+        let _i_brush_poly = r.read_compact_index()?;
+        let _actor = r.read_compact_index()?;
+        r.skip(16 + 4)?;
+        (pan_u, pan_v) = (0, 0);
+    } else {
+        let _i_light_map = r.read_compact_index()?;
+        let _i_brush_poly = r.read_compact_index()?;
+        pan_u = r.read_i16()?;
+        pan_v = r.read_i16()?;
+        let _actor = r.read_compact_index()?;
+    }
+    Ok(BspSurf {
+        texture,
+        poly_flags,
+        p_base,
+        v_normal,
+        v_texture_u,
+        v_texture_v,
+        pan_u,
+        pan_v,
+    })
+}
+
+/// Read a UE1 (version <= 61) `UModel`, where BSP arrays live in five
+/// separate `UDatabase` exports: `Vectors`, `Points`, `BspNodes`, `BspSurfs`,
+/// and `Verts`.
+fn read_legacy_model_polys(
+    pkg: &Package,
+    r: &mut PkgReader<'_>,
+    data: &[u8],
+) -> Result<Vec<IrBspPoly>> {
+    let mut refs = [ObjectRef::Null; 5];
+    for slot in &mut refs {
+        *slot = ObjectRef::from_raw(r.read_compact_index()?);
+    }
+    let resolve = |obj: ObjectRef| -> Result<Option<&ExportEntry>> {
+        match obj {
+            ObjectRef::Null => Ok(None),
+            ObjectRef::Export(i) => {
+                pkg.exports
+                    .get(i as usize)
+                    .map(Some)
+                    .ok_or(ParseError::IndexOutOfRange {
+                        offset: 0,
+                        index: i as i64,
+                        len: pkg.exports.len(),
+                    })
+            }
+            ObjectRef::Import(_) => Ok(None),
+        }
+    };
+    let [Some(vec_exp), Some(pts_exp), Some(nod_exp), Some(srf_exp), Some(vrt_exp)] = [
+        resolve(refs[0])?,
+        resolve(refs[1])?,
+        resolve(refs[2])?,
+        resolve(refs[3])?,
+        resolve(refs[4])?,
+    ] else {
+        return Ok(Vec::new());
+    };
+
+    let open_db = |exp: &ExportEntry, what: &str| -> Result<(PkgReader<'_>, usize)> {
+        let mut dr = export_reader(pkg, exp, data)?;
+        skip_state_frame(&mut dr, exp)?;
+        let _props = read_property_list_ue12(&mut dr, pkg)?;
+        let count = ensure_count(dr.read_i32()?, what)?;
+        let _max = dr.read_i32()?;
+        Ok((dr, count))
+    };
+
+    let read_vecs = |exp: &ExportEntry, what: &str| -> Result<Vec<[f32; 3]>> {
+        let (mut dr, count) = open_db(exp, what)?;
+        let mut out = Vec::with_capacity(count.min(65_536));
+        for _ in 0..count {
+            let v = dr.read_fvector()?;
+            out.push([v.x, v.y, v.z]);
+        }
+        Ok(out)
+    };
+    let vectors = read_vecs(vec_exp, "legacy vectors")?;
+    let points = read_vecs(pts_exp, "legacy points")?;
+
+    let (mut nr, node_count) = open_db(nod_exp, "legacy bsp nodes")?;
+    let mut nodes = Vec::with_capacity(node_count.min(65_536));
+    for _ in 0..node_count {
+        nr.skip(16 + 8 + 1)?; // FPlane, ZoneMask (QWORD), NodeFlags
+        let i_vert_pool = nr.read_compact_index()?;
+        let i_surf = nr.read_compact_index()?;
+        for _ in 0..5 {
+            nr.read_compact_index()?; // iBack, iFront, iPlane, iCollisionBound, iRenderBound
+        }
+        let _zone0 = nr.read_compact_index()?;
+        let _zone1 = nr.read_compact_index()?;
+        let num_vertices = nr.read_u8()?;
+        nr.skip(8)?; // iLeaf[2]
+        nodes.push(BspNode {
+            i_vert_pool,
+            i_surf,
+            num_vertices,
+        });
+    }
+
+    let (mut sr, surf_count) = open_db(srf_exp, "legacy bsp surfs")?;
+    let mut surfs = Vec::with_capacity(surf_count.min(65_536));
+    for _ in 0..surf_count {
+        surfs.push(read_bsp_surf(&mut sr, false)?);
+    }
+
+    let (mut vr, vert_count) = open_db(vrt_exp, "legacy bsp verts")?;
+    let mut vert_points = Vec::with_capacity(vert_count.min(65_536));
+    for _ in 0..vert_count {
+        vert_points.push(vr.read_compact_index()?);
+        let _side = vr.read_compact_index()?;
+    }
+
+    assemble_bsp_polys(&vectors, &points, &nodes, &surfs, &vert_points)
+}
+
+fn assemble_bsp_polys(
+    vectors: &[[f32; 3]],
+    points: &[[f32; 3]],
+    nodes: &[BspNode],
+    surfs: &[BspSurf],
+    vert_points: &[i32],
+) -> Result<Vec<IrBspPoly>> {
     let at = |list: &[[f32; 3]], i: i32, what: &str| -> Result<[f32; 3]> {
         usize::try_from(i)
             .ok()
@@ -437,7 +551,7 @@ pub fn read_model_polys(
     };
 
     let mut polys = Vec::with_capacity(nodes.len());
-    for node in &nodes {
+    for node in nodes {
         if node.num_vertices < 3 {
             continue;
         }
@@ -450,7 +564,13 @@ pub fn read_model_polys(
             })?;
         let mut vertices = Vec::with_capacity(node.num_vertices as usize);
         for k in 0..node.num_vertices as i32 {
-            let vp = node.i_vert_pool + k;
+            let vp = node
+                .i_vert_pool
+                .checked_add(k)
+                .ok_or_else(|| ParseError::InvalidData {
+                    offset: 0,
+                    message: format!("BSP vert pool index {} + {k} overflows", node.i_vert_pool),
+                })?;
             let point = usize::try_from(vp)
                 .ok()
                 .and_then(|i| vert_points.get(i).copied())
@@ -458,16 +578,16 @@ pub fn read_model_polys(
                     offset: 0,
                     message: format!("BSP vert pool index {vp} out of range"),
                 })?;
-            vertices.push(at(&points, point, "point")?);
+            vertices.push(at(points, point, "point")?);
         }
         polys.push(IrBspPoly {
             vertices,
-            normal: at(&vectors, surf.v_normal, "normal")?,
+            normal: at(vectors, surf.v_normal, "normal")?,
             texture: surf.texture,
             poly_flags: surf.poly_flags,
-            base: at(&points, surf.p_base, "base")?,
-            u_vec: at(&vectors, surf.v_texture_u, "texture U")?,
-            v_vec: at(&vectors, surf.v_texture_v, "texture V")?,
+            base: at(points, surf.p_base, "base")?,
+            u_vec: at(vectors, surf.v_texture_u, "texture U")?,
+            v_vec: at(vectors, surf.v_texture_v, "texture V")?,
             pan_u: surf.pan_u as f32,
             pan_v: surf.pan_v as f32,
         });
@@ -477,7 +597,7 @@ pub fn read_model_polys(
 
 fn read_vector_array(r: &mut PkgReader<'_>) -> Result<Vec<[f32; 3]>> {
     let n = ensure_count(r.read_compact_index()?, "vectors")?;
-    let mut out = Vec::with_capacity(n);
+    let mut out = Vec::with_capacity(n.min(65_536));
     for _ in 0..n {
         let v = r.read_fvector()?;
         out.push([v.x, v.y, v.z]);
@@ -515,6 +635,166 @@ mod tests {
         assert_eq!(
             object_array(&uc2),
             vec![(0, ObjectRef::from_raw(-12)), (1, ObjectRef::from_raw(300)),]
+        );
+    }
+
+    #[test]
+    fn reads_ue1_v61_legacy_model_from_separate_objects() {
+        use crate::package::{ImportEntry, NameTableEntry, PackageHeader};
+
+        let names: Vec<NameTableEntry> = [
+            "None", "Model", "Vectors", "BspNodes", "BspSurfs", "Verts", "M0", "V0", "P0", "N0",
+            "S0", "Vt0",
+        ]
+        .into_iter()
+        .map(|s| NameTableEntry {
+            name: s.into(),
+            ..Default::default()
+        })
+        .collect();
+
+        let mut data = Vec::new();
+        let push_ci = |buf: &mut Vec<u8>, v: i32| {
+            // Single-byte compact index for 0..63.
+            buf.push(v as u8);
+        };
+        let push_vec = |buf: &mut Vec<u8>, v: [f32; 3]| {
+            for f in v {
+                buf.extend_from_slice(&f.to_le_bytes());
+            }
+        };
+        let push_db_head = |buf: &mut Vec<u8>, count: i32| -> i64 {
+            let off = buf.len() as i64;
+            push_ci(buf, 0); // None property terminator
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            off
+        };
+
+        // Export 0: Model (FBox 25B + FSphere 12B (no radius at v61) + 5 refs -> exports 1..5).
+        let off_model = data.len() as i64;
+        push_ci(&mut data, 0);
+        data.extend_from_slice(&[0u8; 25 + 12]);
+        for r in [2, 3, 4, 5, 6] {
+            push_ci(&mut data, r);
+        }
+        let end_model = data.len() as i64;
+
+        // Export 1: Vectors (normal, u, v).
+        let off_vecs = push_db_head(&mut data, 3);
+        push_vec(&mut data, [0.0, 0.0, 1.0]);
+        push_vec(&mut data, [1.0, 0.0, 0.0]);
+        push_vec(&mut data, [0.0, 1.0, 0.0]);
+        let end_vecs = data.len() as i64;
+
+        // Export 2: Points (3 triangle corners).
+        let off_pts = push_db_head(&mut data, 3);
+        push_vec(&mut data, [0.0, 0.0, 0.0]);
+        push_vec(&mut data, [64.0, 0.0, 0.0]);
+        push_vec(&mut data, [0.0, 64.0, 0.0]);
+        let end_pts = data.len() as i64;
+
+        // Export 3: BspNodes (1 triangle node).
+        let off_nodes = push_db_head(&mut data, 1);
+        data.extend_from_slice(&[0u8; 16 + 8 + 1]); // Plane, ZoneMask, NodeFlags
+        for ci in [0, 0, -1, -1, -1, -1, -1, 0, 0] {
+            // iVertPool, iSurf, 5 bounds/links, Zone0, Zone1
+            let byte = if ci < 0 {
+                0x80 | ((-ci) as u8)
+            } else {
+                ci as u8
+            };
+            data.push(byte);
+        }
+        data.push(3); // NumVertices
+        data.extend_from_slice(&[0u8; 8]); // Leaf[2]
+        let end_nodes = data.len() as i64;
+
+        // Export 4: BspSurfs (1 surf).
+        let off_surfs = push_db_head(&mut data, 1);
+        push_ci(&mut data, 0); // Texture
+        data.extend_from_slice(&0u32.to_le_bytes()); // PolyFlags
+        for ci in [0, 0, 1, 2, 0, 0] {
+            push_ci(&mut data, ci);
+        }
+        data.extend_from_slice(&0i16.to_le_bytes());
+        data.extend_from_slice(&0i16.to_le_bytes());
+        push_ci(&mut data, 0); // Actor
+        let end_surfs = data.len() as i64;
+
+        // Export 5: Verts (3 entries pointing to points 0, 1, 2).
+        let off_verts = push_db_head(&mut data, 3);
+        for p in [0, 1, 2] {
+            push_ci(&mut data, p);
+            push_ci(&mut data, 0);
+        }
+        let end_verts = data.len() as i64;
+
+        let mk_exp = |class_imp: u32, name: &str, off: i64, end: i64| ExportEntry {
+            class: ObjectRef::Import(class_imp),
+            super_field: ObjectRef::Null,
+            archetype: ObjectRef::Null,
+            outer: ObjectRef::Null,
+            object_name: name.into(),
+            flags: 0,
+            serial_size: end - off,
+            serial_offset: off,
+        };
+        let pkg = Package {
+            header: PackageHeader {
+                tag: crate::package::PACKAGE_FILE_TAG,
+                generation: EngineGeneration::Ue1,
+                version: 61,
+                licensee_version: 0,
+                legacy_file_version: 0,
+                file_version_ue4: 0,
+                file_version_ue5: 0,
+                total_header_size: 0,
+                custom_versions: Vec::new(),
+                folder_name: String::new(),
+                package_flags: 0,
+                name_count: names.len() as i32,
+                name_offset: 0,
+                export_count: 6,
+                export_offset: 0,
+                import_count: 5,
+                import_offset: 0,
+                depends_offset: None,
+                guid: None,
+                generations: Vec::new(),
+                engine_version: None,
+                cooker_version: None,
+                compression_flags: None,
+                compressed_chunks: Vec::new(),
+                bulk_data_start_offset: 0,
+                unversioned: false,
+                soft_object_path_count: 0,
+            },
+            names,
+            imports: ["Model", "Vectors", "BspNodes", "BspSurfs", "Verts"]
+                .into_iter()
+                .map(|c| ImportEntry {
+                    class_package: "Engine".into(),
+                    class_name: "Class".into(),
+                    outer: ObjectRef::Null,
+                    object_name: c.into(),
+                })
+                .collect(),
+            exports: vec![
+                mk_exp(0, "M0", off_model, end_model),
+                mk_exp(1, "V0", off_vecs, end_vecs),
+                mk_exp(1, "P0", off_pts, end_pts),
+                mk_exp(2, "N0", off_nodes, end_nodes),
+                mk_exp(3, "S0", off_surfs, end_surfs),
+                mk_exp(4, "Vt0", off_verts, end_verts),
+            ],
+            reverse_bytes: false,
+        };
+        let polys = read_model_polys(&pkg, &pkg.exports[0], &data).unwrap();
+        assert_eq!(polys.len(), 1);
+        assert_eq!(
+            polys[0].vertices,
+            vec![[0.0, 0.0, 0.0], [64.0, 0.0, 0.0], [0.0, 64.0, 0.0]]
         );
     }
 }

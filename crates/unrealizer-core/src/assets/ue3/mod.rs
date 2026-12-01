@@ -6,6 +6,7 @@
 //! order follows UEViewer `UnMesh3.cpp` / `UnAnim3.cpp` / `UnMeshTypes.h`.
 
 mod anim;
+pub mod level;
 pub mod material;
 pub(crate) mod mesh;
 pub(crate) mod props;

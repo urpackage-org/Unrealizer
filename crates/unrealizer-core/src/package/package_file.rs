@@ -1,6 +1,6 @@
 //! Top-level `Package`: header + name/import/export tables tied together.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::binary::{BinaryReader, Endianness};
 use crate::compression::{self, CompressionCodec};
@@ -24,6 +24,9 @@ pub struct Package {
     /// True when the package tag was byte-swapped, i.e. a big-endian
     /// (console-cooked) UE3 package.
     pub reverse_bytes: bool,
+    /// Directory containing the on-disk package (populated by [`Package::open`]),
+    /// used to locate companion UE3 `.tfc` texture caches.
+    pub source_dir: Option<PathBuf>,
 }
 
 impl Package {
@@ -47,6 +50,7 @@ impl Package {
             imports,
             exports,
             reverse_bytes,
+            source_dir: None,
         })
     }
 
@@ -54,8 +58,21 @@ impl Package {
     /// [`Package::parse`].
     pub fn open(path: &Path) -> std::io::Result<(Self, Vec<u8>)> {
         let data = Self::read_bytes(path)?;
-        let package = Self::parse(&data).map_err(std::io::Error::other)?;
+        let mut package = Self::parse(&data).map_err(std::io::Error::other)?;
+        package.source_dir = path.parent().map(|p| {
+            if p.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                p.to_path_buf()
+            }
+        });
         Ok((package, data))
+    }
+
+    /// True when this package is cooked for UT3 Xbox 360 (`v514`,
+    /// `licensee_version == 0`, big-endian).
+    pub fn is_ut3_xbox360(&self) -> bool {
+        self.reverse_bytes && self.header.version == 514 && self.header.licensee_version == 0
     }
 
     /// Reads a package's bytes from disk. If `path` has a UE4/5-style

@@ -485,6 +485,7 @@ fn try_parse(data: &[u8], script: Option<&ScriptObjects>, extra: usize) -> Resul
             imports,
             exports,
             reverse_bytes: false,
+            source_dir: None,
         },
         name: pkg_name,
         legacy_offset_delta: s.cooked_header_size as i64 - s.header_size as i64,

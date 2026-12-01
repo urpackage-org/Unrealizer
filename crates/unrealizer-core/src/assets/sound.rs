@@ -311,6 +311,7 @@ mod tests {
                 serial_offset: 0,
             }],
             reverse_bytes: false,
+            source_dir: None,
         }
     }
 

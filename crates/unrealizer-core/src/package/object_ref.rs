@@ -17,7 +17,7 @@ impl ObjectRef {
         match value.cmp(&0) {
             Equal => ObjectRef::Null,
             Greater => ObjectRef::Export((value - 1) as u32),
-            Less => ObjectRef::Import((-value - 1) as u32),
+            Less => ObjectRef::Import(value.unsigned_abs() - 1),
         }
     }
 

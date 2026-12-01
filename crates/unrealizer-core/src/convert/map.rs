@@ -18,7 +18,9 @@ use crate::ir::{IrActor, IrBspPoly, IrLevel, IrMeshSection, IrSkeletalMesh, IrTe
 use crate::package::{ObjectRef, Package};
 
 /// File extensions the engine searches for a package name.
-const PACKAGE_EXTENSIONS: [&str; 8] = ["utx", "u", "usx", "ukx", "unr", "ut2", "uax", "upk"];
+const PACKAGE_EXTENSIONS: [&str; 10] = [
+    "utx", "u", "usx", "ukx", "unr", "ut2", "uax", "upk", "xxx", "ut3",
+];
 
 /// Finds and caches packages by name across search directories.
 pub struct PackageSearch {
@@ -32,6 +34,11 @@ impl PackageSearch {
             dirs,
             cache: HashMap::new(),
         }
+    }
+
+    /// Directories searched for companion packages and `.tfc` caches.
+    pub fn dirs(&self) -> &[PathBuf] {
+        &self.dirs
     }
 
     /// Load the package called `name` and hand it over (not cached).
@@ -260,16 +267,27 @@ pub fn load_ue3_static_mesh(
     Ok(closure)
 }
 
-/// Follow UE3 material or texture reference `r` (in `map`) across packages
-/// to the texture `pick` names in each material (diffuse or normal):
-/// `(texture name if one was named, decoded texture)`.
+/// Follow UE3 material or texture reference `r` (a reference inside package
+/// `map`) across packages to the texture `pick` names in each material
+/// (diffuse or normal): `(texture name if one was named, decoded texture)`.
 fn ue3_texture(
     r: ObjectRef,
     map: (&Package, &[u8]),
     search: &mut PackageSearch,
     pick: fn(&Package, &[u8], i32) -> Option<i32>,
 ) -> (Option<String>, Option<IrTexture>) {
-    let mut ctx: Option<String> = None;
+    ue3_texture_in(None, r, map, search, pick)
+}
+
+fn ue3_texture_in(
+    initial_ctx: Option<&str>,
+    r: ObjectRef,
+    map: (&Package, &[u8]),
+    search: &mut PackageSearch,
+    pick: fn(&Package, &[u8], i32) -> Option<i32>,
+) -> (Option<String>, Option<IrTexture>) {
+    let tfc_dirs = search.dirs().to_vec();
+    let mut ctx: Option<String> = initial_ctx.map(str::to_string);
     let mut r = r;
     let mut texture_name = None;
     for _ in 0..8 {
@@ -279,10 +297,18 @@ fn ue3_texture(
         let Some((p, d)) = package_in(owner.as_deref(), map, search) else {
             break;
         };
-        let export = &p.exports[index];
+        let Some(export) = p.exports.get(index) else {
+            break;
+        };
         if export_class_name(p, export).starts_with("Texture") {
             texture_name = Some(export.object_name.clone());
-            return (texture_name, p.texture_by_name(&export.object_name, d).ok());
+            let dir_refs: Vec<&Path> = tfc_dirs.iter().map(PathBuf::as_path).collect();
+            let decoded = if export_class_name(p, export).eq_ignore_ascii_case("Texture2D") {
+                crate::assets::ue3::texture::read_texture_with_tfc(d, p, index, &dir_refs).ok()
+            } else {
+                crate::assets::read_texture(d, p, index).ok()
+            };
+            return (texture_name, decoded);
         }
         match pick(p, d, index as i32 + 1) {
             Some(next) => {
@@ -331,6 +357,9 @@ pub fn load_map(
     data: &[u8],
     search: &mut PackageSearch,
 ) -> Result<MapClosure> {
+    if pkg.header.generation == crate::package::EngineGeneration::Ue3 {
+        return load_ue3_map(source, pkg, data, search);
+    }
     let mut class_memo: HashMap<i32, level::ClassDefaults> = HashMap::new();
     let level = level::read_level_with_defaults(pkg, data, &mut |class| {
         class_memo
@@ -425,6 +454,211 @@ pub fn load_map(
         materials: slots.materials,
         textures: slots.textures,
         texture_animations: slots.animations,
+        texture_status: slots.status,
+        report,
+    })
+}
+
+#[derive(Default)]
+struct Ue3SlotTable {
+    index: HashMap<(Option<String>, i32), usize>,
+    used_names: std::collections::HashSet<String>,
+    materials: Vec<Option<IrMaterial>>,
+    textures: Vec<Option<IrTexture>>,
+    status: Vec<(String, bool)>,
+}
+
+fn sanitize_texture_name(name: &str) -> String {
+    let base: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = base.trim_matches('.').to_string();
+    if trimmed.is_empty() {
+        "texture".to_string()
+    } else {
+        trimmed
+    }
+}
+
+impl Ue3SlotTable {
+    fn unique_name(&mut self, raw: &str, slot: usize) -> String {
+        let safe = sanitize_texture_name(raw);
+        let key = safe.to_ascii_lowercase();
+        if self.used_names.insert(key) {
+            return safe;
+        }
+        let suffixed = format!("{safe}_{slot}");
+        self.used_names.insert(suffixed.to_ascii_lowercase());
+        suffixed
+    }
+
+    fn slot(
+        &mut self,
+        ctx: Option<&str>,
+        mat_ref: ObjectRef,
+        map: (&Package, &[u8]),
+        search: &mut PackageSearch,
+    ) -> usize {
+        let key = (ctx.map(|s| s.to_ascii_lowercase()), mat_ref.to_raw());
+        if let Some(&existing) = self.index.get(&key) {
+            return existing;
+        }
+        let ctx_pkg = package_in(ctx, map, search)
+            .map(|(p, _)| p)
+            .unwrap_or(map.0);
+        let fallback_name = crate::assets::common::object_name(ctx_pkg, mat_ref);
+        let (tex_name, mut resolved) = ue3_texture_in(
+            ctx,
+            mat_ref,
+            map,
+            search,
+            crate::assets::ue3::material::diffuse_texture,
+        );
+        let slot = self.materials.len();
+        if let Some(tex) = resolved.as_mut() {
+            tex.name = self.unique_name(&tex.name, slot);
+        }
+        let label = tex_name.unwrap_or(fallback_name);
+        let mat = translate_legacy_to_pbr(&label, resolved.clone(), None, None, 0, false);
+        self.status.push((label, resolved.is_some()));
+        self.materials.push(Some(mat));
+        self.textures.push(resolved);
+        self.index.insert(key, slot);
+        slot
+    }
+}
+
+fn load_ue3_placed_mesh(
+    pkg: &Package,
+    data: &[u8],
+    mesh_ref: ObjectRef,
+    overrides: &[(u32, ObjectRef)],
+    search: &mut PackageSearch,
+    slots: &mut Ue3SlotTable,
+) -> Option<IrSkeletalMesh> {
+    let map = (pkg, data);
+    let (owner, index) = locate(None, mesh_ref, map, search)?;
+    let (owner_pkg, owner_data) = package_in(owner.as_deref(), map, search)?;
+    let export = owner_pkg.exports.get(index)?;
+    if !export_class_name(owner_pkg, export).eq_ignore_ascii_case("StaticMesh") {
+        return None;
+    }
+    let mut mesh =
+        crate::assets::ue3::static_mesh::parse_static_mesh(owner_pkg, export, owner_data)
+            .ok()?
+            .mesh;
+    let slot_map: Vec<usize> = mesh
+        .materials
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let override_ref = overrides
+                .iter()
+                .find(|&&(slot, _)| slot as usize == i)
+                .map(|&(_, r)| r)
+                .filter(|r| !r.is_null());
+            match override_ref {
+                Some(over) => slots.slot(None, over, map, search),
+                None => slots.slot(
+                    owner.as_deref(),
+                    ObjectRef::from_raw(m.texture_ref),
+                    map,
+                    search,
+                ),
+            }
+        })
+        .collect();
+    for section in &mut mesh.sections {
+        if let Some(&slot) = usize::try_from(section.material_index)
+            .ok()
+            .and_then(|i| slot_map.get(i))
+        {
+            section.material_index = slot as i32;
+        }
+    }
+    Some(mesh)
+}
+
+fn load_ue3_map(
+    source: &str,
+    pkg: &Package,
+    data: &[u8],
+    search: &mut PackageSearch,
+) -> Result<MapClosure> {
+    let level = crate::assets::ue3::level::read_level(pkg, data)?;
+    let mut report = FidelityReport::new(source.to_string(), "gltf");
+    let mut slots = Ue3SlotTable::default();
+    let mut placed_meshes = Vec::new();
+    let mut mesh_index: HashMap<(i32, Vec<(u32, i32)>), Option<usize>> = HashMap::new();
+    let mut actors = Vec::with_capacity(level.actors.len());
+    let mut missing = 0usize;
+
+    for actor in &level.actors {
+        let drawn = match actor.static_mesh.filter(|r| !r.is_null()) {
+            Some(mesh_ref) => {
+                let mut over: Vec<(u32, i32)> =
+                    actor.skins.iter().map(|&(s, r)| (s, r.to_raw())).collect();
+                over.sort_unstable();
+                let key = (mesh_ref.to_raw(), over);
+                let idx = *mesh_index.entry(key).or_insert_with(|| {
+                    let mesh = load_ue3_placed_mesh(
+                        pkg,
+                        data,
+                        mesh_ref,
+                        &actor.skins,
+                        search,
+                        &mut slots,
+                    )?;
+                    placed_meshes.push(mesh);
+                    Some(placed_meshes.len() - 1)
+                });
+                missing += usize::from(idx.is_none());
+                idx
+            }
+            None => None,
+        };
+        actors.push((actor.clone(), drawn));
+    }
+
+    if missing > 0 {
+        report.loss(
+            crate::ir::fidelity::FidelitySeverity::Warning,
+            "actors",
+            format!(
+                "{missing} UE3 static mesh placement(s) could not be read; those actors are empty nodes"
+            ),
+        );
+    }
+    report.preserve(format!(
+        "{} actors, {} placed meshes",
+        level.actors.len(),
+        placed_meshes.len()
+    ));
+    report.loss(
+        crate::ir::fidelity::FidelitySeverity::Info,
+        "bsp",
+        "UE3 level BSP brushes, terrain and lights are not exported yet",
+    );
+    report.defaulted("roughness 0.8");
+    report.defaulted("metallic 0.0");
+
+    let texture_animations = vec![None; slots.materials.len()];
+    Ok(MapClosure {
+        level,
+        world: IrSkeletalMesh::new("World"),
+        terrains: Vec::new(),
+        placed_meshes,
+        actors,
+        materials: slots.materials,
+        textures: slots.textures,
+        texture_animations,
         texture_status: slots.status,
         report,
     })
@@ -1111,7 +1345,11 @@ fn locate(
 ) -> Option<(Option<String>, usize)> {
     match r {
         ObjectRef::Null => None,
-        ObjectRef::Export(i) => Some((ctx.map(str::to_string), i as usize)),
+        ObjectRef::Export(i) => {
+            let (pkg, _) = package_in(ctx, map, search)?;
+            pkg.exports.get(i as usize)?;
+            Some((ctx.map(str::to_string), i as usize))
+        }
         ObjectRef::Import(i) => {
             let (pkg, _) = package_in(ctx, map, search)?;
             let class_name = pkg.imports.get(i as usize)?.class_name.clone();

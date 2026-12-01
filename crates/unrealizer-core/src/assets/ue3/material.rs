@@ -1,0 +1,171 @@
+//! UE3 material -> diffuse texture lookup.
+//!
+//! A `Material`'s `DiffuseColor` input is a tagged struct whose `Expression`
+//! points at a material-expression export; the diffuse texture is the first
+//! `MaterialExpressionTextureSample*` reached by following expression inputs
+//! (`A`, `B`, `Input`, ...). When the graph yields nothing, the material's
+//! `ReferencedTextures` list is searched for a `_D`/`Diffuse` name. A
+//! `MaterialInstanceConstant` prefers a diffuse-looking texture parameter and
+//! otherwise defers to its `Parent`.
+
+use crate::assets::common::{export_class_name, object_name, PkgReader};
+use crate::package::{ObjectRef, Package};
+
+use super::props::{self, PropTag};
+
+const MAX_DEPTH: usize = 8;
+
+/// Object reference of the diffuse texture of material `reference` (an
+/// export of `pkg`), if one can be found.
+pub fn diffuse_texture(pkg: &Package, data: &[u8], reference: i32) -> Option<i32> {
+    diffuse_ref(pkg, data, reference, 0)
+}
+
+fn diffuse_ref(pkg: &Package, data: &[u8], reference: i32, depth: usize) -> Option<i32> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    let export = pkg.exports.get(usize::try_from(reference - 1).ok()?)?;
+    let class = export_class_name(pkg, export);
+    let bytes = export_bytes(pkg, data, reference)?;
+    let tags = tagged(pkg, bytes.get(4..)?)?; // skip NetIndex
+
+    if class.eq_ignore_ascii_case("MaterialInstanceConstant") {
+        let mut parent = None;
+        let mut params = Vec::new();
+        for (tag, payload) in &tags {
+            match tag.name.as_str() {
+                "Parent" => parent = object_value(payload),
+                "TextureParameterValues" => params = texture_parameters(pkg, payload),
+                _ => {}
+            }
+        }
+        let pick = params.iter().find(|(name, tex)| {
+            name.to_ascii_lowercase().contains("diffuse") || looks_diffuse(pkg, *tex)
+        });
+        return pick
+            .map(|(_, tex)| *tex)
+            .or_else(|| parent.and_then(|p| diffuse_ref(pkg, data, p, depth + 1)));
+    }
+
+    let mut referenced = Vec::new();
+    for (tag, payload) in &tags {
+        if tag.name == "DiffuseColor" {
+            if let Some(found) = input_expression(pkg, payload)
+                .and_then(|e| texture_in_expression(pkg, data, e, depth + 1))
+            {
+                return Some(found);
+            }
+        } else if tag.name == "ReferencedTextures" {
+            referenced = obj_array(payload);
+        }
+    }
+    referenced
+        .iter()
+        .copied()
+        .find(|&t| looks_diffuse(pkg, t))
+        .or_else(|| referenced.first().copied())
+}
+
+/// Follow an expression graph to the first texture sample's `Texture`.
+fn texture_in_expression(pkg: &Package, data: &[u8], reference: i32, depth: usize) -> Option<i32> {
+    if depth > MAX_DEPTH || reference <= 0 {
+        return None;
+    }
+    let export = pkg.exports.get((reference - 1) as usize)?;
+    let class = export_class_name(pkg, export);
+    let bytes = export_bytes(pkg, data, reference)?;
+    let tags = tagged(pkg, bytes.get(4..)?)?;
+    if class.starts_with("MaterialExpressionTextureSample") {
+        return tags
+            .iter()
+            .find(|(t, _)| t.name == "Texture")
+            .and_then(|(_, p)| object_value(p))
+            .filter(|&t| t != 0);
+    }
+    tags.iter()
+        .filter(|(t, _)| t.is_type("StructProperty"))
+        .filter_map(|(_, p)| input_expression(pkg, p))
+        .find_map(|e| texture_in_expression(pkg, data, e, depth + 1))
+}
+
+/// The `Expression` object of a tagged `*MaterialInput`/`ExpressionInput`.
+fn input_expression(pkg: &Package, payload: &[u8]) -> Option<i32> {
+    tagged(pkg, payload)?
+        .iter()
+        .find(|(t, _)| t.name == "Expression")
+        .and_then(|(_, p)| object_value(p))
+        .filter(|&e| e > 0)
+}
+
+/// `TArray<FTextureParameterValue>`: count, then one tagged list per element.
+fn texture_parameters(pkg: &Package, payload: &[u8]) -> Vec<(String, i32)> {
+    let mut out = Vec::new();
+    let mut r = PkgReader::new(payload, pkg);
+    let Ok(count) = r.read_i32() else {
+        return out;
+    };
+    for _ in 0..count.clamp(0, 256) {
+        let (mut name, mut value) = (String::new(), 0);
+        loop {
+            let Ok(Some(tag)) = props::read_tag(&mut r, pkg) else {
+                break;
+            };
+            let start = r.pos();
+            if tag.name == "ParameterName" {
+                name = props::read_fname_value(&mut r, pkg, &tag).unwrap_or_default();
+            } else if tag.name == "ParameterValue" {
+                value = r.read_i32().unwrap_or(0);
+            }
+            if r.seek(start).is_err() || props::skip_value(&mut r, &tag).is_err() {
+                return out;
+            }
+        }
+        if value != 0 {
+            out.push((name, value));
+        }
+    }
+    out
+}
+
+fn looks_diffuse(pkg: &Package, reference: i32) -> bool {
+    let name = object_name(pkg, ObjectRef::from_raw(reference)).to_ascii_lowercase();
+    name.ends_with("_d") || name.contains("diffuse") || name.contains("_d_")
+}
+
+fn export_bytes<'a>(pkg: &Package, data: &'a [u8], reference: i32) -> Option<&'a [u8]> {
+    let export = pkg.exports.get(usize::try_from(reference - 1).ok()?)?;
+    let start = export.serial_offset.max(0) as usize;
+    data.get(start..start + export.serial_size.max(0) as usize)
+}
+
+/// Read a tagged property list, returning each tag with its payload bytes.
+fn tagged<'a>(pkg: &Package, bytes: &'a [u8]) -> Option<Vec<(PropTag, &'a [u8])>> {
+    let mut r = PkgReader::new(bytes, pkg);
+    let mut out = Vec::new();
+    while let Some(tag) = props::read_tag(&mut r, pkg).ok()? {
+        let start = r.pos() as usize;
+        let len = if tag.is_type("BoolProperty") {
+            0
+        } else {
+            usize::try_from(tag.size).ok()?
+        };
+        let payload = bytes.get(start..start + len)?;
+        r.seek((start + len) as u64).ok()?;
+        out.push((tag, payload));
+    }
+    Some(out)
+}
+
+fn object_value(payload: &[u8]) -> Option<i32> {
+    Some(i32::from_le_bytes(payload.get(..4)?.try_into().ok()?))
+}
+
+fn obj_array(payload: &[u8]) -> Vec<i32> {
+    payload
+        .get(4..)
+        .unwrap_or_default()
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}

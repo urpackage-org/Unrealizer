@@ -77,6 +77,23 @@ struct RawTrack {
     times: Vec<f32>,
 }
 
+/// Read just an `AnimSet`'s `TrackBoneNames`.
+pub(super) fn track_bone_names(
+    pkg: &Package,
+    animset_export: &ExportEntry,
+    data: &[u8],
+) -> Result<Vec<String>> {
+    let mut r = export_reader(pkg, animset_export, data)?;
+    props::skip_net_index(&mut r)?;
+    while let Some(tag) = props::read_tag(&mut r, pkg)? {
+        if tag.name.eq_ignore_ascii_case("TrackBoneNames") {
+            return props::read_fname_array(&mut r, pkg, &tag);
+        }
+        props::skip_value(&mut r, &tag)?;
+    }
+    Ok(Vec::new())
+}
+
 /// Parse every `UAnimSequence` referenced by a `UAnimSet` export, mapped onto
 /// the given skeleton by bone name.
 pub(super) fn parse_animations(
@@ -388,14 +405,29 @@ fn build_compressed_tracks(
             times.push(frame / rate.max(0.001));
         }
 
+        // Rotation and translation tracks carry their own key counts (one
+        // key for a constant channel); IR tracks share one time array, so
+        // stretch the shorter channel across it.
         seq.tracks.push(IrBoneTrack {
             bone,
             times,
-            rotations,
-            translations,
+            rotations: stretch(rotations, key_count),
+            translations: stretch(translations, key_count),
         });
     }
     Ok(())
+}
+
+/// Resample `keys` to `count` entries by nearest proportional index (empty
+/// stays empty).
+fn stretch<T: Copy>(keys: Vec<T>, count: usize) -> Vec<T> {
+    if keys.is_empty() || keys.len() == count {
+        return keys;
+    }
+    let last = keys.len() - 1;
+    (0..count)
+        .map(|k| keys[(k * last + (count - 1) / 2) / (count - 1).max(1)])
+        .collect()
 }
 
 fn read_mins_ranges(r: &mut PkgReader<'_>) -> Result<([f32; 3], [f32; 3])> {
@@ -561,4 +593,16 @@ fn checked_count(count: i32) -> Result<usize> {
         });
     }
     Ok(count as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stretch;
+
+    #[test]
+    fn stretch_repeats_a_constant_key_and_resamples_longer_runs() {
+        assert_eq!(stretch(vec![7], 3), vec![7, 7, 7]);
+        assert_eq!(stretch(vec![0, 1], 5), vec![0, 0, 1, 1, 1]);
+        assert_eq!(stretch(Vec::<i32>::new(), 4), Vec::<i32>::new());
+    }
 }

@@ -19,6 +19,9 @@ pub use character::IrCharacter;
 pub use closure::CharacterClosure;
 pub use level::{IrActor, IrBspPoly, IrLevel};
 pub use fidelity::{FidelityDecision, FidelityReport, FidelitySeverity};
-pub use mesh::{IrInfluence, IrMeshMaterial, IrMeshSection, IrMorphSequence, IrMorphTarget, IrSkeletalMesh, IrVertex};
+pub use mesh::{
+    IrInfluence, IrMeshMaterial, IrMeshSection, IrMorphSequence, IrMorphTarget, IrSkeletalMesh,
+    IrSocket, IrVertex,
+};
 pub use skeleton::{IrBone, IrSkeleton};
 pub use texture::{IrTexture, IrTextureMip};

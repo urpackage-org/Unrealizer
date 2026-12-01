@@ -42,6 +42,9 @@ fn reads_real_ut3_skeletal_mesh() {
     assert_eq!(mesh.vertices.len(), 7084);
     assert_eq!(mesh.skeleton.bones.len(), 83);
     assert_eq!(mesh.materials.len(), 2);
+    // Two SkeletalMeshSocket exports, each on a bone of this skeleton.
+    assert_eq!(mesh.sockets.len(), 2);
+    assert!(mesh.sockets.iter().all(|s| (s.bone as usize) < 83 && !s.name.is_empty()));
     assert!(!mesh.indices.is_empty() && mesh.indices.len() % 3 == 0);
     let n = mesh.vertices.len() as u32;
     assert!(mesh.indices.iter().all(|&i| i < n));

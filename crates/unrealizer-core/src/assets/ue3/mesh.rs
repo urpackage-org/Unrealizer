@@ -17,7 +17,8 @@ use std::collections::HashMap;
 use crate::assets::common::{export_reader, PkgReader};
 use crate::error::{ParseError, Result};
 use crate::ir::{
-    IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrSkeleton, IrVertex,
+    IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrSkeleton, IrSocket,
+    IrVertex,
 };
 use crate::package::{ExportEntry, Package};
 
@@ -55,10 +56,14 @@ pub(super) fn parse_skeletal_mesh(
     let mut r = export_reader(pkg, export, data)?;
     props::skip_net_index(&mut r)?;
 
-    // UObject::Serialize: script property list (LODInfo, Sockets, ...),
-    // not needed for LOD-0 geometry.
+    // UObject::Serialize: script property list. Only `Sockets` is kept.
+    let mut socket_refs = Vec::new();
     while let Some(tag) = props::read_tag(&mut r, pkg)? {
-        props::skip_value(&mut r, &tag)?;
+        if tag.name.eq_ignore_ascii_case("Sockets") {
+            socket_refs = props::read_obj_array(&mut r, &tag)?;
+        } else {
+            props::skip_value(&mut r, &tag)?;
+        }
     }
 
     // Bounds: FBoxSphereBounds (Origin + BoxExtent + SphereRadius).
@@ -69,9 +74,14 @@ pub(super) fn parse_skeletal_mesh(
     // Materials: TArray<UObject*> (package indices).
     let material_count = read_count(&mut r)?;
     let mut materials = Vec::with_capacity(material_count);
-    for _ in 0..material_count {
-        let _ref = r.read_i32()?;
-        materials.push(IrMeshMaterial::default());
+    for i in 0..material_count {
+        // The slot keeps the UE3 material reference; the closure resolves it
+        // to the material's diffuse texture.
+        materials.push(IrMeshMaterial {
+            texture_ref: r.read_i32()?,
+            skin_index: i as i32,
+            ..Default::default()
+        });
     }
 
     let _mesh_origin = r.read_fvector()?;
@@ -93,8 +103,64 @@ pub(super) fn parse_skeletal_mesh(
     // LOD 0 is the render geometry; later LODs are not read.
     let lod0 = read_lod_model(&mut r)?;
     build_geometry(&mut mesh, &lod0)?;
+    mesh.sockets = socket_refs
+        .iter()
+        .filter_map(|&s| read_socket(pkg, data, s, &mesh.skeleton))
+        .collect();
 
     Ok(mesh)
+}
+
+/// A `SkeletalMeshSocket` export: `SocketName`, `BoneName`,
+/// `RelativeLocation` (FVector) and `RelativeRotation` (FRotator, 65536 units
+/// per turn). Sockets on bones the skeleton lacks are dropped.
+fn read_socket(pkg: &Package, data: &[u8], reference: i32, skeleton: &IrSkeleton) -> Option<IrSocket> {
+    let export = pkg.exports.get(usize::try_from(reference - 1).ok()?)?;
+    let mut r = export_reader(pkg, export, data).ok()?;
+    props::skip_net_index(&mut r).ok()?;
+    let (mut name, mut bone) = (export.object_name.clone(), None);
+    let mut translation = [0.0; 3];
+    let mut rotator = [0i32; 3];
+    while let Some(tag) = props::read_tag(&mut r, pkg).ok()? {
+        let start = r.pos();
+        match tag.name.as_str() {
+            "SocketName" => name = props::read_fname_value(&mut r, pkg, &tag).ok()?,
+            "BoneName" => bone = Some(props::read_fname_value(&mut r, pkg, &tag).ok()?),
+            "RelativeLocation" => {
+                let v = r.read_fvector().ok()?;
+                translation = [v.x, v.y, v.z];
+            }
+            "RelativeRotation" => {
+                for c in &mut rotator {
+                    *c = r.read_i32().ok()?;
+                }
+            }
+            _ => {}
+        }
+        r.seek(start).ok()?;
+        props::skip_value(&mut r, &tag).ok()?;
+    }
+    let bone = skeleton.bone_index(&bone?)?;
+    Some(IrSocket {
+        name,
+        bone: bone as u32,
+        translation,
+        rotation: rotator_to_quat(rotator),
+    })
+}
+
+/// `FRotator` (Pitch, Yaw, Roll) to a quaternion, as UE's `FRotator::Quaternion`.
+fn rotator_to_quat([pitch, yaw, roll]: [i32; 3]) -> [f32; 4] {
+    let half = |v: i32| v as f32 * std::f32::consts::PI / 65536.0;
+    let (sp, cp) = half(pitch).sin_cos();
+    let (sy, cy) = half(yaw).sin_cos();
+    let (sr, cr) = half(roll).sin_cos();
+    [
+        cr * sp * sy - sr * cp * cy,
+        -cr * sp * cy - sr * cp * sy,
+        cr * cp * sy - sr * sp * cy,
+        cr * cp * cy + sr * sp * sy,
+    ]
 }
 
 // ---------------------------------------------------------------------------

@@ -133,6 +133,21 @@ fn build_character_document(character: &IrCharacter, bin_uri: &str) -> (Document
             ..Default::default()
         });
     }
+    // Sockets: child nodes of their bone. Socket rotations are true Unreal
+    // rotations, which map to glTF like the (unflipped) root bone's.
+    for socket in &character.mesh.sockets {
+        let index = nodes.len() as u32;
+        let Some(bone_node) = nodes.get_mut(socket.bone as usize + 1) else {
+            continue;
+        };
+        bone_node.children.get_or_insert_with(Vec::new).push(index);
+        nodes.push(GltfNode {
+            name: Some(socket.name.clone()),
+            translation: Some(transform_position(socket.translation)),
+            rotation: Some(transform_rotation(socket.rotation, true)),
+            ..Default::default()
+        });
+    }
     doc.nodes = nodes;
 
     // Skin.

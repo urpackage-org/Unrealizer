@@ -19,6 +19,12 @@ pub enum CharacterSource {
         package_name: String,
         object_name: Option<String>,
     },
+    /// A UE3 (UT3 / UDK) package.
+    Ue3Package {
+        path: String,
+        package_name: String,
+        object_name: Option<String>,
+    },
     /// A legacy UE1 vertex-mesh pair (*_d.3d + *_a.3d).
     Ue1VertexMesh {
         data_path: String,
@@ -82,6 +88,7 @@ fn source_description(source: &CharacterSource) -> String {
     match source {
         CharacterSource::Ue1Package { path, .. } => format!("ue1: {path}"),
         CharacterSource::Ue2Package { path, .. } => format!("ue2: {path}"),
+        CharacterSource::Ue3Package { path, .. } => format!("ue3: {path}"),
         CharacterSource::Ue1VertexMesh { data_path, .. } => format!("ue1_vertex: {data_path}"),
     }
 }

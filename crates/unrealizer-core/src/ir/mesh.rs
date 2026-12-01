@@ -90,6 +90,17 @@ pub struct IrMeshSection {
     pub index_count: u32,
 }
 
+/// A named attachment point on a bone (UE3+ `SkeletalMeshSocket`: muzzle
+/// flash, weapon hand grip, ...). Offsets are in the bone's local Unreal
+/// space; `rotation` is an Unreal-space quaternion.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrSocket {
+    pub name: String,
+    pub bone: u32,
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+}
+
 /// A skinned mesh bound to a reference skeleton.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrSkeletalMesh {
@@ -106,6 +117,8 @@ pub struct IrSkeletalMesh {
     pub morph_targets: Vec<IrMorphTarget>,
     /// Named frame ranges over `morph_targets` (UE1 vertex animation).
     pub morph_sequences: Vec<IrMorphSequence>,
+    /// Attachment points (UE3+ sockets).
+    pub sockets: Vec<IrSocket>,
 }
 
 impl IrSkeletalMesh {
@@ -119,6 +132,7 @@ impl IrSkeletalMesh {
             skeleton: IrSkeleton::new(),
             morph_targets: Vec::new(),
             morph_sequences: Vec::new(),
+            sockets: Vec::new(),
         }
     }
 

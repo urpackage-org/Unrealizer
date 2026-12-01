@@ -1,7 +1,8 @@
 //! Character closure loading (Phase A/B).
 
 use crate::assets::common::object_name;
-use crate::assets::{ue1, ue2};
+use crate::assets::common::export_class_name;
+use crate::assets::{ue1, ue2, ue3};
 use crate::error::Result;
 use crate::ir::closure::{CharacterClosure, CharacterSource, ClosureManifestEntry};
 use crate::ir::material::translate_legacy_to_pbr;
@@ -43,6 +44,78 @@ pub fn load_ue2_closure(
     }
 
     resolve_slot_textures(&mut closure, pkg, data, skin_packages);
+    Ok(closure)
+}
+
+/// Load a named UE3 skeletal mesh (first one when `mesh_name` is `None`),
+/// every `AnimSet` in the package whose tracks all name bones of the mesh's
+/// skeleton, and each slot's diffuse texture found through its material.
+/// A weapon package holds several meshes (1P, 3P, pickup) and anim sets for
+/// each, plus the 1P arms' sets, which this filter leaves out.
+pub fn load_ue3_closure(
+    source: CharacterSource,
+    pkg: &Package,
+    data: &[u8],
+    mesh_name: Option<&str>,
+) -> Result<CharacterClosure> {
+    let export = pkg
+        .exports
+        .iter()
+        .filter(|e| export_class_name(pkg, e).eq_ignore_ascii_case("SkeletalMesh"))
+        .find(|e| mesh_name.is_none_or(|n| e.object_name.eq_ignore_ascii_case(n)))
+        .ok_or_else(|| crate::error::ParseError::MissingExport {
+            name: mesh_name.unwrap_or("SkeletalMesh").into(),
+        })?;
+    let mesh = ue3::read_skeletal_mesh_export(pkg, export, data)?;
+    let mut character = IrCharacter::new(mesh.name.clone());
+    character.skeleton = mesh.skeleton.clone();
+    character.mesh = mesh;
+    character.sync_mesh_skeleton();
+    let mut closure = CharacterClosure::new(source, character);
+    closure.manifest.entries.push(ClosureManifestEntry {
+        source_name: closure.character.name.clone(),
+        source_class: "SkeletalMesh".into(),
+        required: true,
+        target_name: Some(closure.character.name.clone()),
+        status: "resolved".into(),
+    });
+
+    for set in pkg
+        .exports
+        .iter()
+        .filter(|e| export_class_name(pkg, e).eq_ignore_ascii_case("AnimSet"))
+    {
+        let skeleton = &closure.character.skeleton;
+        let fits = ue3::anim_set_track_bones(pkg, set, data).is_ok_and(|bones| {
+            !bones.is_empty() && bones.iter().all(|b| skeleton.bone_index(b).is_some())
+        });
+        if !fits {
+            continue;
+        }
+        let sequences = ue3::read_anim_set(pkg, set, data, skeleton)?;
+        closure.manifest.entries.push(ClosureManifestEntry {
+            source_name: set.object_name.clone(),
+            source_class: "AnimSet".into(),
+            required: false,
+            target_name: None,
+            status: format!("resolved ({} sequences)", sequences.len()),
+        });
+        closure.character.animations.extend(sequences);
+    }
+    let sockets = &closure.character.mesh.sockets;
+    if !sockets.is_empty() {
+        closure.report.preserve(format!(
+            "{} sockets as bone child nodes: {}",
+            sockets.len(),
+            sockets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
+        ));
+    }
+
+    // Slots hold material references; swap in each material's diffuse texture.
+    for slot in &mut closure.character.mesh.materials {
+        slot.texture_ref = ue3::material::diffuse_texture(pkg, data, slot.texture_ref).unwrap_or(0);
+    }
+    resolve_slot_textures(&mut closure, pkg, data, &[]);
     Ok(closure)
 }
 

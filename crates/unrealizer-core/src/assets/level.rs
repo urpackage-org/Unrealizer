@@ -19,7 +19,7 @@ use crate::package::{EngineGeneration, ExportEntry, ObjectRef, Package};
 /// level's own package).
 pub type ClassDefaults = Vec<(Option<String>, Ue12Property)>;
 
-/// Read the package's `Level` export (UE1 only for now), ignoring class
+/// Read the package's `Level` export (UE1 or UE2), ignoring class
 /// defaults: actors carry only the properties set on the instance.
 pub fn read_level(pkg: &Package, data: &[u8]) -> Result<IrLevel> {
     read_level_with_defaults(pkg, data, &mut |_| Vec::new())
@@ -32,11 +32,11 @@ pub fn read_level_with_defaults(
     data: &[u8],
     defaults: &mut dyn FnMut(ObjectRef) -> ClassDefaults,
 ) -> Result<IrLevel> {
-    if pkg.header.generation != EngineGeneration::Ue1 {
+    if !matches!(pkg.header.generation, EngineGeneration::Ue1 | EngineGeneration::Ue2) {
         return Err(ParseError::NotImplemented {
             offset: 0,
             message: format!(
-                "map conversion is implemented for UE1 levels; this package is {}",
+                "map conversion is implemented for UE1/UE2 levels; this package is {}",
                 pkg.header.generation
             ),
         });
@@ -169,6 +169,10 @@ pub fn read_class_defaults(
     export: &ExportEntry,
     data: &[u8],
 ) -> Option<Vec<Ue12Property>> {
+    // The tail check below is the UE1 `UClass` layout.
+    if pkg.header.generation != EngineGeneration::Ue1 {
+        return None;
+    }
     let start = export.serial_offset.max(0) as usize;
     let end = start.checked_add(export.serial_size.max(0) as usize)?;
     let bytes = data.get(start..end)?;
@@ -258,7 +262,7 @@ struct BspSurf {
     pan_v: i16,
 }
 
-/// Read a UE1 `UModel` (version > 61) and return its drawable node polygons.
+/// Read a UE1 (version > 61) or UE2 `UModel` and return its node polygons.
 pub fn read_model_polys(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Result<Vec<IrBspPoly>> {
     let mut r = export_reader(pkg, export, data)?;
     skip_state_frame(&mut r, export)?;
@@ -272,16 +276,23 @@ pub fn read_model_polys(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Res
 
     let node_count = ensure_count(r.read_compact_index()?, "bsp nodes")?;
     let mut nodes = Vec::with_capacity(node_count);
+    let ue2 = pkg.header.generation == EngineGeneration::Ue2;
     for _ in 0..node_count {
         r.skip(16 + 8 + 1)?; // FPlane, ZoneMask (QWORD), NodeFlags
         let i_vert_pool = r.read_compact_index()?;
         let i_surf = r.read_compact_index()?;
-        for _ in 0..6 {
-            r.read_compact_index()?; // iBack, iFront, iPlane, iCollisionBound, iRenderBound, iZone[0]
+        for _ in 0..5 {
+            r.read_compact_index()?; // iBack, iFront, iPlane, iCollisionBound, iRenderBound
         }
-        r.read_compact_index()?; // iZone[1]
+        if ue2 {
+            r.skip(16)?; // ExclusiveSphereBound
+        }
+        r.skip(2)?; // iZone[2] (bytes)
         let num_vertices = r.read_u8()?;
         r.skip(8)?; // iLeaf[2]
+        if ue2 {
+            r.skip(12)?; // iSection, iFirstVertex, iLightMap
+        }
         nodes.push(BspNode {
             i_vert_pool,
             i_surf,
@@ -298,11 +309,20 @@ pub fn read_model_polys(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Res
         let v_normal = r.read_compact_index()?;
         let v_texture_u = r.read_compact_index()?;
         let v_texture_v = r.read_compact_index()?;
-        let _i_light_map = r.read_compact_index()?;
-        let _i_brush_poly = r.read_compact_index()?;
-        let pan_u = r.read_i16()?;
-        let pan_v = r.read_i16()?;
-        let _actor = r.read_compact_index()?;
+        let (pan_u, pan_v);
+        if ue2 {
+            // UE2: no iLightMap or panning; Plane and LightMapScale follow.
+            let _i_brush_poly = r.read_compact_index()?;
+            let _actor = r.read_compact_index()?;
+            r.skip(16 + 4)?;
+            (pan_u, pan_v) = (0, 0);
+        } else {
+            let _i_light_map = r.read_compact_index()?;
+            let _i_brush_poly = r.read_compact_index()?;
+            pan_u = r.read_i16()?;
+            pan_v = r.read_i16()?;
+            let _actor = r.read_compact_index()?;
+        }
         surfs.push(BspSurf {
             texture,
             poly_flags,

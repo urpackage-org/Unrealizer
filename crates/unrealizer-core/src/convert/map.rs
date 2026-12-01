@@ -143,6 +143,18 @@ pub fn load_map(
                     placed_meshes.len() - 1
                 })
             }
+            // UE2 static mesh actors (`DrawType` 8, `DT_StaticMesh`).
+            _ if actor.static_mesh.is_some()
+                && !actor.hidden
+                && actor.draw_type.is_none_or(|t| t == 8) =>
+            {
+                let mesh_ref = actor.static_mesh.unwrap_or(ObjectRef::Null);
+                *mesh_index.entry((None, mesh_ref.to_raw())).or_insert_with(|| {
+                    let mesh = load_placed_mesh(pkg, data, None, mesh_ref, search, &mut slots)?;
+                    placed_meshes.push(mesh);
+                    Some(placed_meshes.len() - 1)
+                })
+            }
             Some(mesh_ref) if !actor.hidden && actor.draw_type.is_none_or(|t| t == 2) => {
                 let key = (actor.mesh_package.clone(), mesh_ref.to_raw());
                 let drawn = *mesh_index.entry(key).or_insert_with(|| {
@@ -197,33 +209,37 @@ struct SlotTable {
 }
 
 impl SlotTable {
-    /// The slot for `texture` (a reference inside `pkg`) drawn with `flags`.
+    /// The slot for material `r` (a reference inside package `ctx`, `None`
+    /// for the map) drawn with `flags`.
     fn slot(
         &mut self,
-        pkg: &Package,
-        data: &[u8],
-        texture: ObjectRef,
+        ctx: Option<&str>,
+        r: ObjectRef,
         flags: u32,
+        map: (&Package, &[u8]),
         search: &mut PackageSearch,
     ) -> usize {
-        let (package_name, name) = texture_path(pkg, texture);
-        self.slot_with(package_name, name, flags, || {
-            resolve_texture(pkg, data, texture, search)
-        })
-    }
-
-    fn slot_with(
-        &mut self,
-        package_name: String,
-        name: String,
-        flags: u32,
-        resolve: impl FnOnce() -> Option<IrTexture>,
-    ) -> usize {
+        let located = locate(ctx, r, map, search);
+        let (package_name, name) = match &located {
+            Some((owner, i)) => (
+                owner.clone().unwrap_or_default(),
+                package_in(owner.as_deref(), map, search)
+                    .and_then(|(p, _)| p.exports.get(*i))
+                    .map(|e| e.object_name.clone())
+                    .unwrap_or_default(),
+            ),
+            None => match r {
+                ObjectRef::Import(i) => package_in(ctx, map, search)
+                    .and_then(|(p, _)| import_path(p, i))
+                    .unwrap_or_default(),
+                _ => (String::new(), "Untextured".to_string()),
+            },
+        };
         let key = (package_name.to_ascii_lowercase(), name.clone(), flags);
         if let Some(&slot) = self.index.get(&key) {
             return slot;
         }
-        let resolved = resolve();
+        let resolved = located.and_then(|(owner, i)| resolve_material(owner, i, map, search, 0));
         let material = translate_legacy_to_pbr(&name, resolved.clone(), None, None, flags, false);
         let slot = self.materials.len();
         self.status.push((
@@ -241,41 +257,47 @@ impl SlotTable {
     }
 }
 
-/// `(package name, object name)` of a texture reference; the package name is
-/// empty for objects inside `pkg` itself.
-fn texture_path(pkg: &Package, texture: ObjectRef) -> (String, String) {
-    match texture {
-        ObjectRef::Null => (String::new(), "Untextured".to_string()),
-        ObjectRef::Export(i) => (
-            String::new(),
-            pkg.exports
-                .get(i as usize)
-                .map(|e| e.object_name.clone())
-                .unwrap_or_default(),
-        ),
-        ObjectRef::Import(i) => import_path(pkg, i).unwrap_or_default(),
-    }
-}
+/// Material properties followed, in order, to find the texture a UE2
+/// material (`Shader`, `FinalBlend`, `Combiner`, ...) draws with.
+const MATERIAL_TEXTURE_PROPS: [&str; 5] = ["Diffuse", "Material", "Material1", "Texture", "Material2"];
 
-fn resolve_texture(
-    pkg: &Package,
-    data: &[u8],
-    texture: ObjectRef,
+/// The texture behind export `index` of package `owner`: the export itself
+/// when it is a texture, else the first texture reached through
+/// [`MATERIAL_TEXTURE_PROPS`].
+fn resolve_material(
+    owner: Option<String>,
+    index: usize,
+    map: (&Package, &[u8]),
     search: &mut PackageSearch,
+    depth: usize,
 ) -> Option<IrTexture> {
-    match texture {
-        ObjectRef::Null => None,
-        ObjectRef::Export(i) => crate::assets::read_texture(data, pkg, i as usize).ok(),
-        ObjectRef::Import(i) => {
-            let (package_name, name) = import_path(pkg, i)?;
-            let (other, other_data) = search.get(&package_name)?;
-            let index = other.exports.iter().position(|e| {
-                e.object_name.eq_ignore_ascii_case(&name)
-                    && export_class_name(other, e).contains("Texture")
-            })?;
-            crate::assets::read_texture(other_data, other, index).ok()
+    let (pkg, data) = package_in(owner.as_deref(), map, search)?;
+    let export = pkg.exports.get(index)?;
+    if export_class_name(pkg, export).contains("Texture") {
+        return crate::assets::read_texture(data, pkg, index).ok();
+    }
+    if depth >= 4 {
+        return None;
+    }
+    let mut r = crate::assets::common::export_reader(pkg, export, data).ok()?;
+    crate::assets::common::skip_state_frame(&mut r, export).ok()?;
+    let props = crate::assets::common::read_property_list_ue12(&mut r, pkg).ok()?;
+    for name in MATERIAL_TEXTURE_PROPS {
+        let Some(next) = props
+            .iter()
+            .find(|p| p.name == name)
+            .and_then(|p| p.as_object())
+            .filter(|o| !o.is_null())
+        else {
+            continue;
+        };
+        if let Some((o, i)) = locate(owner.as_deref(), next, map, search) {
+            if let Some(t) = resolve_material(o, i, map, search, depth + 1) {
+                return Some(t);
+            }
         }
     }
+    None
 }
 
 /// Fan-triangulate the drawable BSP polygons into one static mesh, one
@@ -304,7 +326,7 @@ fn build_world(
         // Only the flags that change the material split slots.
         let material_flags = poly.poly_flags
             & (poly_flags::MASKED | poly_flags::TRANSLUCENT | poly_flags::TWO_SIDED | 0x40 | 0x20000);
-        let slot = slots.slot(pkg, data, poly.texture, material_flags, search);
+        let slot = slots.slot(None, poly.texture, material_flags, (pkg, data), search);
         let (w, h) = slots.textures[slot]
             .as_ref()
             .and_then(|t| t.base())
@@ -405,26 +427,30 @@ fn package_in<'a>(
 }
 
 /// Follow `r` (a reference inside package `ctx`) to the export it names:
-/// `(owning package, export index)`. Imports are looked up by name in the
-/// package they come from, among exports that pass `want`.
+/// `(owning package, export index)`. An import is looked up in the package
+/// it comes from by name and class.
 fn locate(
     ctx: Option<&str>,
     r: ObjectRef,
     map: (&Package, &[u8]),
     search: &mut PackageSearch,
-    want: impl Fn(&Package, &crate::package::ExportEntry) -> bool,
 ) -> Option<(Option<String>, usize)> {
     match r {
         ObjectRef::Null => None,
         ObjectRef::Export(i) => Some((ctx.map(str::to_string), i as usize)),
         ObjectRef::Import(i) => {
             let (pkg, _) = package_in(ctx, map, search)?;
+            let class_name = pkg.imports.get(i as usize)?.class_name.clone();
             let (package_name, name) = import_path(pkg, i)?;
             let (other, _) = search.get(&package_name)?;
-            let index = other
-                .exports
-                .iter()
-                .position(|e| e.object_name.eq_ignore_ascii_case(&name) && want(other, e))?;
+            let index = other.exports.iter().position(|e| {
+                e.object_name.eq_ignore_ascii_case(&name)
+                    && if class_name.eq_ignore_ascii_case("Class") {
+                        e.class.is_null()
+                    } else {
+                        export_class_name(other, e).eq_ignore_ascii_case(&class_name)
+                    }
+            })?;
             Some((Some(package_name), index))
         }
     }
@@ -443,7 +469,7 @@ fn class_defaults(
     let (mut ctx, mut r) = (None::<String>, class);
     for _ in 0..32 {
         let Some((owner, index)) =
-            locate(ctx.as_deref(), r, (pkg, data), search, |_, e| e.class.is_null())
+            locate(ctx.as_deref(), r, (pkg, data), search)
         else {
             break;
         };
@@ -465,9 +491,9 @@ fn class_defaults(
         .collect()
 }
 
-/// Load the mesh an actor draws (UE1 `LodMesh`/`Mesh`, a reference inside
-/// package `ctx`) as a static frame-0 mesh with its sections moved onto
-/// shared slots.
+/// Load the mesh an actor draws (UE1 `LodMesh`/`Mesh` or UE2 `StaticMesh`,
+/// a reference inside package `ctx`) as a static mesh (frame 0) with its
+/// sections moved onto shared slots.
 fn load_placed_mesh(
     pkg: &Package,
     data: &[u8],
@@ -476,52 +502,30 @@ fn load_placed_mesh(
     search: &mut PackageSearch,
     slots: &mut SlotTable,
 ) -> Option<IrSkeletalMesh> {
-    let (mesh_pkg_name, index) = locate(ctx, mesh_ref, (pkg, data), search, |p, e| {
-        ue1::VERTEX_MESH_CLASSES.contains(&export_class_name(p, e).as_str())
-    })?;
+    let (mesh_pkg_name, index) = locate(ctx, mesh_ref, (pkg, data), search)?;
     let (owner, owner_data) = package_in(mesh_pkg_name.as_deref(), (pkg, data), search)?;
-    let mesh = ue1::read_vertex_mesh_export(owner, &owner.exports[index], owner_data).ok()?;
-    let mut mesh = mesh;
+    let export = &owner.exports[index];
+    let class = export_class_name(owner, export);
+    let mut mesh = if class == "StaticMesh" {
+        crate::assets::ue2::read_static_mesh_export(owner, export, owner_data).ok()?
+    } else if ue1::VERTEX_MESH_CLASSES.contains(&class.as_str()) {
+        ue1::read_vertex_mesh_export(owner, export, owner_data).ok()?
+    } else {
+        return None;
+    };
     mesh.morph_targets.clear();
     mesh.morph_sequences.clear();
     for v in &mut mesh.vertices {
         v.influences.clear();
     }
-    let slot_map: Vec<usize> = match &mesh_pkg_name {
-        None => mesh
-            .materials
-            .iter()
-            .map(|m| slots.slot(pkg, data, ObjectRef::from_raw(m.texture_ref), m.poly_flags, search))
-            .collect(),
-        Some(name) => {
-            // Texture refs index the mesh's own package. Resolve them there
-            // first (holding that package borrowed), then fill the slots.
-            let mut resolved = Vec::new();
-            if let Some((other, other_data)) = search.get(name) {
-                for m in &mesh.materials {
-                    let texture = ObjectRef::from_raw(m.texture_ref);
-                    let (mut package_name, tex_name) = texture_path(other, texture);
-                    if package_name.is_empty() && !texture.is_null() {
-                        package_name = name.clone();
-                    }
-                    let tex = match texture {
-                        ObjectRef::Export(i) => {
-                            crate::assets::read_texture(other_data, other, i as usize).ok()
-                        }
-                        _ => None,
-                    };
-                    resolved.push((package_name, tex_name, m.poly_flags, tex));
-                }
-            }
-            resolved
-                .into_iter()
-                // Imports from the mesh package (rare) stay unresolved.
-                .map(|(package_name, tex_name, flags, tex)| {
-                    slots.slot_with(package_name, tex_name, flags, || tex)
-                })
-                .collect()
-        }
-    };
+    let slot_map: Vec<usize> = mesh
+        .materials
+        .iter()
+        .map(|m| {
+            let r = ObjectRef::from_raw(m.texture_ref);
+            slots.slot(mesh_pkg_name.as_deref(), r, m.poly_flags, (pkg, data), search)
+        })
+        .collect();
     for section in &mut mesh.sections {
         if let Some(&slot) = usize::try_from(section.material_index)
             .ok()

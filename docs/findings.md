@@ -167,6 +167,26 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
   `WaveTexture` and friends (e.g. `BotPack.top3`) are generated at runtime;
   they stay unresolved in `map.json`.
 
+## UE2 maps (`.ut2`)
+
+- **`ULevel` header is the same as UE1** up to the `Model` ref (actors
+  TTransArray, URL, port 7777, valid, model). Checked on CTF-Magma (v127).
+- **UE2 `FBspNode`**: Plane, ZoneMask, NodeFlags, then 7 compacts (iVertPool,
+  iSurf, iBack, iFront, iPlane, iCollisionBound, iRenderBound), then
+  ExclusiveSphereBound (FSphere, 16 bytes), iZone[2] (bytes), NumVertices
+  (byte), iLeaf[2] (i32), then iSection, iFirstVertex, iLightMap (i32).
+- **UE2 `FBspSurf`**: Material, PolyFlags u32, pBase, vNormal, vTextureU,
+  vTextureV, iBrushPoly, Actor (compacts), Plane (16), LightMapScale (f32).
+  No iLightMap and no PanU/PanV (panning is baked into pBase).
+- **UE2 `FVert`** is still two compacts (pVertex, iSide). CTF-Magma: 296
+  vectors, 1288 points, 979 nodes, 343 surfs, 18961 verts.
+- **Map imports carry the class name**, so an import is matched to the
+  export with the same name *and* class (BotPack has a `Palette` and a
+  `FireTexture` both named `bluestuff`).
+- **Negative `DrawScale3D`** is used to mirror static meshes (CTF-Magma);
+  it goes to the glTF node scale as is, and glTF flips winding for a
+  negative-determinant transform just as the engine does.
+
 ## glTF hand-off
 
 - **The Khronos glTF validator must report 0 errors** before calling an

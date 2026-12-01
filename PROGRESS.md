@@ -68,7 +68,13 @@ UT2004 first.
   `../System`, `../StaticMeshes`, plus `--search` dirs. DM-Deck16: 4687
   triangles, 749 actors, 28/28 BSP textures. Pickups and decorations get
   their mesh from class defaults (walked across packages), movers get their
-  brush geometry. DM-Deck16: 71 actors drawn. Next: UT2004 maps.
+  brush geometry. DM-Deck16: 71 actors drawn.
+- **UT2004 maps** (in progress): same command on `.ut2`. UE2 BSP read with
+  its own node/surf layout; `StaticMeshActor`s place their static mesh;
+  `Shader`/`FinalBlend`/`Combiner` materials resolve to their diffuse
+  texture. CTF-Magma: 2037 BSP triangles, 97 static mesh actors placed,
+  Khronos validator 0 errors. Not yet: UE2 class defaults (pickup bases),
+  terrain, `Skins` overrides, emitters.
 
 ## Stage 01 — Foundation: ✅ Complete
 

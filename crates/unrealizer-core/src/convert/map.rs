@@ -455,6 +455,16 @@ impl SlotTable {
         self.index.insert(key, slot);
         slot
     }
+
+    /// A slot for a texture Unrealizer made (a baked terrain blend).
+    fn baked(&mut self, texture: IrTexture) -> usize {
+        let material =
+            translate_legacy_to_pbr(&texture.name, Some(texture.clone()), None, None, 0, false);
+        self.status.push((texture.name.clone(), true));
+        self.materials.push(Some(material));
+        self.textures.push(Some(texture));
+        self.materials.len() - 1
+    }
 }
 
 /// Material properties followed, in order, to find the texture a UE2
@@ -603,8 +613,8 @@ fn build_world(
 ///
 /// Heights come from the G16 `TerrainMap`: vertex `(x, y)` sits at
 /// `Location + ((x - W/2) * Scale.X, (y - H/2) * Scale.Y, (h - 32768) * Scale.Z / 256)`.
-/// glTF has no layer blending, so each quad takes the topmost layer whose
-/// alpha map is over half at that quad; quads hidden in
+/// glTF has no layer blending, so the layers are baked into one texture
+/// spanning the terrain (see [`bake_terrain_layers`]); quads hidden in
 /// `QuadVisibilityBitmap` are left out.
 fn build_terrains(
     pkg: &Package,
@@ -632,7 +642,7 @@ fn build_terrains(
         report.loss_lit(
             crate::ir::fidelity::FidelitySeverity::Info,
             "terrain",
-            "terrain layers are not blended: each quad shows its topmost painted layer",
+            "terrain layers are baked into one texture per terrain (up to 4096 px a side), so close-up layer detail is softer than in game",
         );
     }
     out
@@ -746,41 +756,47 @@ fn build_terrain(
             n
         }
     };
-    let layer_at = |x: usize, y: usize| -> usize {
-        let mut chosen = 0;
-        for (k, (_, _, _, alpha)) in layers.iter().enumerate().skip(1) {
-            let Some((aw, ah, px)) = alpha else { continue };
-            let ax = ((x as f32 + 0.5) / w as f32 * *aw as f32) as usize;
-            let ay = ((y as f32 + 0.5) / h as f32 * *ah as f32) as usize;
-            if px
-                .get((ay.min(ah - 1) * aw + ax.min(aw - 1)) * 4 + 3)
-                .is_some_and(|&a| a > 127)
-            {
-                chosen = k;
-            }
-        }
-        chosen
-    };
+    let layer_textures: Vec<BakeLayer> = layers
+        .iter()
+        .filter_map(|(slot, us, vs, alpha)| {
+            let tex = slots.textures[*slot].as_ref()?.base()?.clone();
+            Some(BakeLayer {
+                texture: tex,
+                uscale: *us,
+                vscale: *vs,
+                alpha: alpha.clone(),
+            })
+        })
+        .collect();
+    if layer_textures.is_empty() {
+        return None;
+    }
+    let baked = bake_terrain_layers(
+        &format!("{}_Blended", export.object_name),
+        &layer_textures,
+        (w, h),
+        &|gx, gy| {
+            [
+                location[0] + (gx - (w / 2) as f32) * scale[0],
+                location[1] + (gy - (h / 2) as f32) * scale[1],
+            ]
+        },
+    )?;
+    let slot = slots.baked(baked);
 
     let mut mesh = IrSkeletalMesh::new(export.object_name.clone());
-    let mut vertex_of: HashMap<(usize, usize, usize), u32> = HashMap::new();
-    let mut runs: Vec<Vec<u32>> = vec![Vec::new(); layers.len()];
+    let mut vertex_of: HashMap<(usize, usize), u32> = HashMap::new();
+    let mut run: Vec<u32> = Vec::new();
     for y in 0..h - 1 {
         for x in 0..w - 1 {
             if !quad_visible(x, y) {
                 continue;
             }
-            let k = layer_at(x, y);
-            let (slot, us, vs, _) = &layers[k];
-            let (tw, th) = slots.textures[*slot]
-                .as_ref()
-                .and_then(|t| t.base())
-                .map(|m| (m.width as f32, m.height as f32))
-                .unwrap_or((256.0, 256.0));
             let mut corner = |cx: usize, cy: usize| -> u32 {
-                *vertex_of.entry((cx, cy, k)).or_insert_with(|| {
+                *vertex_of.entry((cx, cy)).or_insert_with(|| {
                     let p = pos(cx, cy);
-                    let mut v = IrVertex::new(p, [p[0] / (us * tw), p[1] / (vs * th)]);
+                    let uv = [cx as f32 / (w - 1) as f32, cy as f32 / (h - 1) as f32];
+                    let mut v = IrVertex::new(p, uv);
                     let n = normal(cx, cy);
                     let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-6);
                     v.normal = [n[0] / len, n[1] / len, n[2] / len];
@@ -802,25 +818,128 @@ fn build_terrain(
                 let e2 = [p[2][0] - p[0][0], p[2][1] - p[0][1]];
                 let cross_z = e1[0] * e2[1] - e1[1] * e2[0];
                 if cross_z < 0.0 {
-                    runs[k].extend_from_slice(&tri);
+                    run.extend_from_slice(&tri);
                 } else {
-                    runs[k].extend_from_slice(&[tri[0], tri[2], tri[1]]);
+                    run.extend_from_slice(&[tri[0], tri[2], tri[1]]);
                 }
             }
         }
     }
-    for (k, run) in runs.into_iter().enumerate() {
-        if run.is_empty() {
-            continue;
-        }
+    if !run.is_empty() {
         mesh.sections.push(IrMeshSection {
-            material_index: layers[k].0 as i32,
-            first_index: mesh.indices.len() as u32,
+            material_index: slot as i32,
+            first_index: 0,
             index_count: run.len() as u32,
         });
-        mesh.indices.extend(run);
+        mesh.indices = run;
     }
     Some(mesh)
+}
+
+/// One terrain layer for [`bake_terrain_layers`]: its texture (tiled over
+/// the world every `uscale * width` by `vscale * height` units) and its
+/// alpha map `(width, height, rgba)` covering the whole terrain.
+struct BakeLayer {
+    texture: crate::ir::IrTextureMip,
+    uscale: f32,
+    vscale: f32,
+    alpha: Option<(usize, usize, Vec<u8>)>,
+}
+
+/// Bake terrain layers into one texture spanning a `w` x `h` heightmap, the
+/// way UE2 draws them: layer 0 everywhere, then each later layer blended
+/// over by its alpha map. `world(gx, gy)` gives the world XY of heightmap
+/// coordinate `(gx, gy)`; texel `(i, j)` maps to heightmap
+/// `(i / bw * (w - 1), j / bh * (h - 1))`, matching vertex UVs
+/// `(x / (w - 1), y / (h - 1))`. Alpha maps store the weight in alpha, or in
+/// red when alpha is constant (greyscale maps).
+fn bake_terrain_layers(
+    name: &str,
+    layers: &[BakeLayer],
+    (w, h): (usize, usize),
+    world: &dyn Fn(f32, f32) -> [f32; 2],
+) -> Option<IrTexture> {
+    const TEXELS_PER_QUAD: usize = 8;
+    const MAX_SIZE: usize = 4096;
+    let bw = ((w - 1) * TEXELS_PER_QUAD).min(MAX_SIZE);
+    let bh = ((h - 1) * TEXELS_PER_QUAD).min(MAX_SIZE);
+    let weights: Vec<Option<(usize, usize, Vec<f32>)>> = layers
+        .iter()
+        .map(|l| {
+            let (aw, ah, px) = l.alpha.as_ref()?;
+            let constant_alpha = px.chunks_exact(4).all(|p| p[3] == px[3]);
+            let channel = if constant_alpha { 0 } else { 3 };
+            Some((
+                *aw,
+                *ah,
+                px.chunks_exact(4)
+                    .map(|p| p[channel] as f32 / 255.0)
+                    .collect(),
+            ))
+        })
+        .collect();
+    let mut pixels = vec![0u8; bw * bh * 4];
+    for j in 0..bh {
+        let gy = (j as f32 + 0.5) / bh as f32 * (h - 1) as f32;
+        for i in 0..bw {
+            let gx = (i as f32 + 0.5) / bw as f32 * (w - 1) as f32;
+            let [wx, wy] = world(gx, gy);
+            let mut color = [0.0f32; 3];
+            for (k, layer) in layers.iter().enumerate() {
+                let a = if k == 0 {
+                    1.0
+                } else {
+                    match &weights[k] {
+                        Some((aw, ah, wts)) => bilinear(
+                            wts,
+                            *aw,
+                            *ah,
+                            gx / w as f32 * *aw as f32,
+                            gy / h as f32 * *ah as f32,
+                        ),
+                        None => continue,
+                    }
+                };
+                if a <= 0.0 {
+                    continue;
+                }
+                let t = &layer.texture;
+                let (tw, th) = (t.width as usize, t.height as usize);
+                let u = wx / (layer.uscale * tw as f32);
+                let v = wy / (layer.vscale * th as f32);
+                let tx = ((u.rem_euclid(1.0) * tw as f32) as usize).min(tw - 1);
+                let ty = ((v.rem_euclid(1.0) * th as f32) as usize).min(th - 1);
+                let o = (ty * tw + tx) * 4;
+                for c in 0..3 {
+                    color[c] += (t.pixels[o + c] as f32 - color[c]) * a;
+                }
+            }
+            let o = (j * bw + i) * 4;
+            for c in 0..3 {
+                pixels[o + c] = color[c].round().clamp(0.0, 255.0) as u8;
+            }
+            pixels[o + 3] = 255;
+        }
+    }
+    let mut texture = IrTexture::new(name);
+    texture
+        .push_mip(crate::ir::IrTextureMip::new(bw as u32, bh as u32, pixels).ok()?)
+        .ok()?;
+    Some(texture)
+}
+
+/// Bilinear sample of a `w` x `h` grid at `(x, y)` (sample centres on
+/// integers), clamped at the edges.
+fn bilinear(values: &[f32], w: usize, h: usize, x: f32, y: f32) -> f32 {
+    let x = x.clamp(0.0, (w - 1) as f32);
+    let y = y.clamp(0.0, (h - 1) as f32);
+    let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+    let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+    let at = |xx: usize, yy: usize| values.get(yy * w + xx).copied().unwrap_or(0.0);
+    let top = at(x0, y0) + (at(x1, y0) - at(x0, y0)) * fx;
+    let bottom = at(x0, y1) + (at(x1, y1) - at(x0, y1)) * fx;
+    top + (bottom - top) * fy
 }
 
 /// A mover's brush model as a mesh in actor space (pivot at the origin).
@@ -1049,4 +1168,73 @@ pub fn default_search_dirs(map_path: &Path, extra: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
     dirs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::IrTextureMip;
+
+    fn solid(rgb: [u8; 3]) -> IrTextureMip {
+        IrTextureMip::new(2, 2, [rgb[0], rgb[1], rgb[2], 255].repeat(4)).unwrap()
+    }
+
+    #[test]
+    fn terrain_layers_blend_by_alpha_over_the_base_layer() {
+        // 3x3 heightmap; layer 1's alpha map is opaque on the left column,
+        // clear on the right, so the bake fades from layer 1 to layer 0.
+        let mut alpha = Vec::new();
+        for _ in 0..3 {
+            for a in [255u8, 128, 0] {
+                alpha.extend_from_slice(&[0, 0, 0, a]);
+            }
+        }
+        let layers = [
+            BakeLayer {
+                texture: solid([200, 0, 0]),
+                uscale: 1.0,
+                vscale: 1.0,
+                alpha: None,
+            },
+            BakeLayer {
+                texture: solid([0, 0, 100]),
+                uscale: 1.0,
+                vscale: 1.0,
+                alpha: Some((3, 3, alpha)),
+            },
+        ];
+        let t = bake_terrain_layers("T_Blended", &layers, (3, 3), &|x, y| [x, y]).unwrap();
+        let m = t.base().unwrap();
+        assert_eq!((m.width, m.height), (16, 16));
+        let px = |i: usize| &m.pixels[(8 * 16 + i) * 4..(8 * 16 + i) * 4 + 3];
+        // Alpha samples sit on vertices: texel 0 is at x = 0.0625, where
+        // the weight is 1 - 0.0625 * 127/255.
+        assert_eq!(px(0), &[6, 0, 97], "left: mostly layer 1");
+        assert_eq!(px(15), &[194, 0, 3], "right: mostly the base layer");
+        let mid = px(8);
+        assert!(
+            (90..=110).contains(&mid[0]) && (45..=55).contains(&mid[2]),
+            "{mid:?}"
+        );
+    }
+
+    #[test]
+    fn greyscale_alpha_maps_use_red() {
+        let layers = [
+            BakeLayer {
+                texture: solid([0, 0, 0]),
+                uscale: 1.0,
+                vscale: 1.0,
+                alpha: None,
+            },
+            BakeLayer {
+                texture: solid([0, 255, 0]),
+                uscale: 1.0,
+                vscale: 1.0,
+                alpha: Some((1, 1, vec![255, 255, 255, 255])),
+            },
+        ];
+        let t = bake_terrain_layers("T", &layers, (2, 2), &|x, y| [x, y]).unwrap();
+        assert_eq!(&t.base().unwrap().pixels[..4], &[0, 255, 0, 255]);
+    }
 }

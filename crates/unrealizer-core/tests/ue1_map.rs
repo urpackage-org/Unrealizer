@@ -74,6 +74,7 @@ fn exports_level_scene_with_actor_nodes() {
         &map.actors,
         &map.materials,
         &map.textures,
+        &[],
         "map.bin",
         "textures",
     )

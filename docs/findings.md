@@ -130,6 +130,10 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
   extents `X`/`Y`/`Z`). Unrealizer exports these as `UCX_<mesh>_NN` glTF
   nodes (UE4/5 collision prefix) and `MCDCX_<mesh>_NN` ASE objects (UT2004).
   Sphere/capsule elements are not converted yet.
+- UT3 normal maps: the material's `Normal` input (or a `normal`-named MIC
+  parameter, or an `_N` referenced texture). Unreal normal maps are
+  DirectX (Y down): glTF `normalTexture` gets green flipped, and Z rebuilt
+  when the map has only X/Y (blue all 0).
 - Cooked UT3 materials and textures often live in another package
   (`HU_Deco` meshes use `HU_Deco_Materials`, ...): follow the import's
   outermost package to `<Name>.upk` anywhere under `CookedPC/`.
@@ -329,6 +333,21 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
   (`Texture`, `AlphaMap`, `UScale`, `VScale`); `QuadVisibilityBitmap` is a
   DWORD array, one bit per sample, 1 = drawn. `TerrainScale.Z` can be
   negative.
+- **Terrain layers in glTF** (2026-12-01): baked into one texture per
+  terrain, 8 texels per heightmap quad (max 4096 px): layer 0 everywhere,
+  each later layer blended over by its alpha map (one alpha sample per
+  heightmap vertex, bilinear) and tiled every `UScale * width` world units.
+  ONS-Torlan's 6 alpha maps are 128x128 RGBA with the weight in alpha and
+  RGB a constant 127; greyscale maps (constant alpha) use red.
+- **Actor skins**: UE2 `Skins` is a dynamic array (type 9: compact count,
+  compact refs); `Skins[i]` replaces static-mesh material *i*. UE1 follows
+  `UMesh::GetTexture`: `MultiSkins[texture index]`, else the mesh texture
+  unless it is slot 0 or empty, else `Skin`.
+- **Animated textures**: a texture's `AnimNext` chains frames (loop back to
+  the first); `MaxFrameRate` is the speed, 0 = one frame per rendered
+  frame. Exported as extra PNGs listed in `map.json` and in the glTF
+  material's `extras.unrealizer_animation`. DM-Morpheus: `jptrimA`, 2
+  frames at 2 fps.
 - **UE2 class defaults** use the UE1 tail plus up to two trailing FName
   arrays after ClassConfigName (HideCategories, ...). With that, the same
   back-scan finds 10/10 classes in `XPickups.u` and 279/281 in `Engine.u`.

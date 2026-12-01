@@ -131,6 +131,8 @@ pub struct StaticMeshClosure {
     pub collision: Vec<[u32; 3]>,
     /// Simple collision shapes (UE3 `RB_BodySetup` convex hulls and boxes).
     pub hulls: Vec<crate::assets::ue3::static_mesh::ConvexHull>,
+    /// Per slot normal map in glTF convention (UE3 only).
+    pub normal_textures: Vec<Option<IrTexture>>,
 }
 
 /// Load the `StaticMesh` export `name` of `pkg`, following each section's
@@ -170,6 +172,7 @@ pub fn load_static_mesh(
         texture_status: slots.status,
         collision: Vec::new(),
         hulls: Vec::new(),
+        normal_textures: Vec::new(),
     })
 }
 
@@ -223,11 +226,26 @@ pub fn load_ue3_static_mesh(
         texture_status: Vec::new(),
         collision,
         hulls,
+        normal_textures: Vec::new(),
     };
     for slot in &closure.mesh.materials {
         let material_name = object_name(pkg, ObjectRef::from_raw(slot.texture_ref));
-        let (texture_name, resolved) =
-            ue3_diffuse(ObjectRef::from_raw(slot.texture_ref), (pkg, data), search);
+        let material_ref = ObjectRef::from_raw(slot.texture_ref);
+        let (texture_name, resolved) = ue3_texture(
+            material_ref,
+            (pkg, data),
+            search,
+            ue3::material::diffuse_texture,
+        );
+        let (_, normal) = ue3_texture(
+            material_ref,
+            (pkg, data),
+            search,
+            ue3::material::normal_texture,
+        );
+        closure
+            .normal_textures
+            .push(normal.and_then(|n| n.to_gltf_normal()));
         closure.texture_status.push((
             texture_name.unwrap_or_else(|| material_name.clone()),
             resolved.is_some(),
@@ -246,11 +264,13 @@ pub fn load_ue3_static_mesh(
 }
 
 /// Follow UE3 material or texture reference `r` (in `map`) across packages
-/// to a diffuse texture: `(texture name if one was named, decoded texture)`.
-fn ue3_diffuse(
+/// to the texture `pick` names in each material (diffuse or normal):
+/// `(texture name if one was named, decoded texture)`.
+fn ue3_texture(
     r: ObjectRef,
     map: (&Package, &[u8]),
     search: &mut PackageSearch,
+    pick: fn(&Package, &[u8], i32) -> Option<i32>,
 ) -> (Option<String>, Option<IrTexture>) {
     let mut ctx: Option<String> = None;
     let mut r = r;
@@ -267,7 +287,7 @@ fn ue3_diffuse(
             texture_name = Some(export.object_name.clone());
             return (texture_name, p.texture_by_name(&export.object_name, d).ok());
         }
-        match crate::assets::ue3::material::diffuse_texture(p, d, index as i32 + 1) {
+        match pick(p, d, index as i32 + 1) {
             Some(next) => {
                 texture_name = Some(crate::assets::common::object_name(
                     p,

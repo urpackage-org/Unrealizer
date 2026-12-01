@@ -161,7 +161,19 @@ pub fn load_ue3_closure(
         ));
     }
 
-    // Slots hold material references; swap in each material's diffuse texture.
+    // Slots hold material references; swap in each material's diffuse
+    // texture, and keep its normal map.
+    closure.normal_textures = closure
+        .character
+        .mesh
+        .materials
+        .iter()
+        .map(|slot| {
+            let normal = ue3::material::normal_texture(pkg, data, slot.texture_ref)?;
+            let name = object_name(pkg, ObjectRef::from_raw(normal));
+            pkg.texture_by_name(&name, data).ok()?.to_gltf_normal()
+        })
+        .collect();
     for slot in &mut closure.character.mesh.materials {
         slot.texture_ref = ue3::material::diffuse_texture(pkg, data, slot.texture_ref).unwrap_or(0);
     }

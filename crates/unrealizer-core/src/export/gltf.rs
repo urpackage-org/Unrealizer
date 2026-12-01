@@ -59,7 +59,12 @@ pub fn export_closure(
     texture_dir: &str,
 ) -> Result<GltfDocument> {
     let (mut doc, stats) = build_character_document(&closure.character, bin_uri);
-    doc.add_slot_materials(&closure.materials, &closure.textures, texture_dir);
+    doc.add_slot_materials(
+        &closure.materials,
+        &closure.textures,
+        &closure.normal_textures,
+        texture_dir,
+    );
     Ok(doc.finish(stats))
 }
 
@@ -70,6 +75,7 @@ pub fn closure_texture_files(closure: &CharacterClosure) -> Vec<(String, &IrText
     closure
         .textures
         .iter()
+        .chain(&closure.normal_textures)
         .flatten()
         .filter(|tex| seen.insert(tex.name.clone()))
         .map(|tex| (format!("{}.png", tex.name), tex))
@@ -213,6 +219,7 @@ pub fn export_level(
     actors: &[(crate::ir::IrActor, Option<usize>)],
     slot_materials: &[Option<IrMaterial>],
     slot_textures: &[Option<IrTexture>],
+    slot_normals: &[Option<IrTexture>],
     bin_uri: &str,
     texture_dir: &str,
 ) -> Result<GltfDocument> {
@@ -253,7 +260,7 @@ pub fn export_level(
         });
     }
     doc.nodes[0].children = (!children.is_empty()).then_some(children);
-    doc.add_slot_materials(slot_materials, slot_textures, texture_dir);
+    doc.add_slot_materials(slot_materials, slot_textures, slot_normals, texture_dir);
     Ok(doc.finish(stats))
 }
 
@@ -428,6 +435,8 @@ struct GltfMaterial {
     name: String,
     #[serde(rename = "pbrMetallicRoughness")]
     pbr_metallic_roughness: GltfPbrMetallicRoughness,
+    #[serde(rename = "normalTexture", skip_serializing_if = "Option::is_none")]
+    normal_texture: Option<GltfTextureRef>,
     #[serde(rename = "alphaMode")]
     alpha_mode: &'static str,
     #[serde(rename = "doubleSided")]
@@ -928,9 +937,13 @@ impl Document {
         &mut self,
         slot_materials: &[Option<IrMaterial>],
         slot_textures: &[Option<IrTexture>],
+        slot_normals: &[Option<IrTexture>],
         texture_dir: &str,
     ) {
-        let have_textures = slot_textures.iter().any(Option::is_some);
+        let have_textures = slot_textures
+            .iter()
+            .chain(slot_normals)
+            .any(Option::is_some);
         let sampler_index = if have_textures {
             self.samplers.push(GltfSampler {
                 mag_filter: LINEAR,
@@ -961,7 +974,7 @@ impl Document {
                     None => ([1.0, 1.0, 1.0, 1.0], 0.8, 0.0, "OPAQUE", false),
                 };
 
-            let base_color_texture = slot_textures.get(i).and_then(Option::as_ref).map(|tex| {
+            let mut texture_ref = |tex: &IrTexture| {
                 let index = *texture_by_name.entry(tex.name.clone()).or_insert_with(|| {
                     let image_index = self.images.len() as u32;
                     self.images.push(GltfImage {
@@ -975,7 +988,15 @@ impl Document {
                     texture_index
                 });
                 GltfTextureRef { index }
-            });
+            };
+            let base_color_texture = slot_textures
+                .get(i)
+                .and_then(Option::as_ref)
+                .map(&mut texture_ref);
+            let normal_texture = slot_normals
+                .get(i)
+                .and_then(Option::as_ref)
+                .map(&mut texture_ref);
 
             self.materials.push(GltfMaterial {
                 name,
@@ -985,6 +1006,7 @@ impl Document {
                     roughness_factor,
                     metallic_factor,
                 },
+                normal_texture,
                 alpha_mode,
                 double_sided,
             });

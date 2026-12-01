@@ -60,6 +60,7 @@ pub fn run(
         &closure.actors,
         &closure.materials,
         &closure.textures,
+        &[],
         &bin_name,
         "textures",
     )

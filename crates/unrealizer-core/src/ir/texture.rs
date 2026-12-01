@@ -91,7 +91,60 @@ impl IrTexture {
         Ok(())
     }
 
+    /// An Unreal (DirectX, Y-down) tangent-space normal map in glTF's
+    /// convention: green flipped, linear, and Z rebuilt from X/Y when the
+    /// source stores only two channels (blue empty, as in BC5/3Dc maps).
+    /// Only the base mip is kept.
+    pub fn to_gltf_normal(&self) -> Option<IrTexture> {
+        let base = self.base()?;
+        let two_channel = base.pixels.chunks_exact(4).all(|p| p[2] == 0);
+        let pixels = base
+            .pixels
+            .chunks_exact(4)
+            .flat_map(|p| {
+                let z = if two_channel {
+                    let x = p[0] as f32 / 127.5 - 1.0;
+                    let y = p[1] as f32 / 127.5 - 1.0;
+                    let z = (1.0 - x * x - y * y).max(0.0).sqrt();
+                    ((z + 1.0) * 127.5).round() as u8
+                } else {
+                    p[2]
+                };
+                [p[0], 255 - p[1], z, 255]
+            })
+            .collect();
+        let mut out = IrTexture::new(self.name.clone());
+        out.srgb = false;
+        out.push_mip(IrTextureMip::new(base.width, base.height, pixels).ok()?)
+            .ok()?;
+        Some(out)
+    }
+
     pub fn base(&self) -> Option<&IrTextureMip> {
         self.mips.first()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normal_maps_flip_green_and_rebuild_blue_for_two_channel_maps() {
+        let mut t = IrTexture::new("T_N");
+        t.push_mip(IrTextureMip::new(2, 1, vec![128, 64, 255, 255, 255, 128, 0, 0]).unwrap())
+            .unwrap();
+        // Blue present in one texel: a three-channel map, blue kept.
+        let n = t.to_gltf_normal().unwrap();
+        assert!(!n.srgb);
+        assert_eq!(&n.base().unwrap().pixels[..4], &[128, 191, 255, 255]);
+        let mut two = IrTexture::new("T_N2");
+        two.push_mip(IrTextureMip::new(1, 1, vec![128, 128, 0, 0]).unwrap())
+            .unwrap();
+        // A flat (0, 0) normal rebuilds z = 1.
+        assert_eq!(
+            two.to_gltf_normal().unwrap().base().unwrap().pixels,
+            [128, 127, 255, 255]
+        );
     }
 }

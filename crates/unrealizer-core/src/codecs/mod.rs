@@ -2,4 +2,5 @@
 //! canonical IR forms. Texture codecs live in `texture/`; animation codecs
 //! arrive in Stage 04.
 
+pub mod audio;
 pub mod texture;

@@ -99,9 +99,32 @@ enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
-    /// Export the first embedded WAV from a .uax sound package
+    /// Export sounds/music (UAX, UMX, UE3 SoundNodeWave, UE4/5 SoundWave)
     ExportSound {
         package: PathBuf,
+        /// Sound or music object name (default: the first one)
+        object: Option<String>,
+        /// Output file, or folder with --all
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Export every sound and music track into the output folder
+        #[arg(long)]
+        all: bool,
+        /// Decode to WAV (Ogg via built-in decoder; tracker music via openmpt123/ffmpeg)
+        #[arg(long)]
+        wav: bool,
+    },
+    /// Pack WAV/OGG files into a UT99 or UT2004 .uax sound package
+    PackSound {
+        /// Input .wav / .ogg files (object name = file name)
+        inputs: Vec<PathBuf>,
+        /// Target game: ut99 or ut2004
+        #[arg(long)]
+        to: String,
+        /// Optional group (sounds become Package.Group.Name)
+        #[arg(long)]
+        group: Option<String>,
+        /// Output .uax (its file name is the package name)
         #[arg(short, long)]
         output: PathBuf,
     },
@@ -145,9 +168,9 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         mip: usize,
     },
-    /// Build a character from parts of others (see docs/character-mixer.md)
+    /// Build a character or weapon from parts of others (docs/character-mixer.md, docs/weapon-mixer.md)
     Mix {
-        /// Recipe file (*.recipe.json, docs/recipes/README.md) or bare mix recipe JSON
+        /// Recipe file (*.recipe.json, docs/recipes/README.md) or bare mix recipe JSON (character or weapon)
         recipe: PathBuf,
         /// Output folder for the glTF, textures and mix-report.json
         #[arg(short, long)]
@@ -162,6 +185,22 @@ enum Command {
         #[arg(long)]
         overwrite: bool,
     },
+    /// Show how the weapon mixer splits a weapon into parts, and its fire modes
+    WeaponInfo {
+        /// Package with the weapon mesh or class
+        package: PathBuf,
+        /// Mesh export name
+        #[arg(long)]
+        asset: Option<String>,
+        /// Weapon script class (UE1/UE2: supplies the mesh)
+        #[arg(long)]
+        class: Option<String>,
+        /// Which mesh of the class: first-person, third-person, pickup
+        #[arg(long, default_value = "first-person")]
+        view: String,
+    },
+    /// 3D print any character (posed), weapon, mesh, map or mixed character: STL / 3MF / OBJ
+    Print(commands::print::PrintArgs),
     /// Check shareable recipe files, or build a gallery page from a folder of them
     Recipe {
         #[command(subcommand)]
@@ -274,7 +313,19 @@ fn main() -> anyhow::Result<()> {
         Command::Export { package, output } => commands::export::run(&package, &output),
         Command::ExportMesh { package, output } => commands::export_mesh::run(&package, &output),
         Command::ExportMesh3d { data, output } => commands::export_mesh3d::run(&data, &output),
-        Command::ExportSound { package, output } => commands::export_sound::run(&package, &output),
+        Command::ExportSound {
+            package,
+            object,
+            output,
+            all,
+            wav,
+        } => commands::export_sound::run(&package, object.as_deref(), &output, all, wav),
+        Command::PackSound {
+            inputs,
+            to,
+            group,
+            output,
+        } => commands::pack_sound::run(&inputs, &to, group.as_deref(), &output),
         Command::Batch {
             dir,
             output,
@@ -316,6 +367,24 @@ fn main() -> anyhow::Result<()> {
             RecipeAction::Check { files } => commands::recipe::check(&files, cli.json),
             RecipeAction::Gallery { dir, output } => commands::recipe::gallery(&dir, &output),
         },
+        Command::WeaponInfo {
+            package,
+            asset,
+            class,
+            view,
+        } => {
+            let view = match view.as_str() {
+                "first-person" => unrealizer_core::mixer::weapon::WeaponView::FirstPerson,
+                "third-person" => unrealizer_core::mixer::weapon::WeaponView::ThirdPerson,
+                "pickup" => unrealizer_core::mixer::weapon::WeaponView::Pickup,
+                other => {
+                    eprintln!("unknown --view {other} (first-person, third-person, pickup)");
+                    std::process::exit(2);
+                }
+            };
+            commands::mix_weapon::info(&package, asset.as_deref(), class.as_deref(), view, cli.json)
+        }
+        Command::Print(args) => commands::print::run(&args, cli.json),
         Command::Games { paths } => commands::games::run(&paths, cli.json),
         Command::Script(ScriptCommand::Extract { package, output }) => {
             commands::script::extract(&package, &output)

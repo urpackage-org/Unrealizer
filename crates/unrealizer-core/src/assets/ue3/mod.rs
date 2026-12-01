@@ -8,7 +8,8 @@
 mod anim;
 pub mod material;
 mod mesh;
-mod props;
+pub(crate) mod props;
+pub mod static_mesh;
 pub mod texture;
 
 use crate::assets::common::export_class_name;

@@ -166,7 +166,10 @@ mod tests {
         let all: Vec<&TitleInfo> = CATALOG.iter().collect();
         let want = markdown_page(&all);
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/games.md");
-        let have = std::fs::read_to_string(&path).unwrap_or_default();
+        // Git may check the page out with CRLF line endings (Windows CI).
+        let have = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .replace("\r\n", "\n");
         assert!(
             have == want,
             "docs/games.md is stale: run `cargo run -p unrealizer-cli -- support --markdown > docs/games.md`"

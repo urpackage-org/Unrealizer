@@ -124,6 +124,5 @@ ids: `health_vial`, `health_pack`, `health_keg`, `armor_small`, `armor_big`,
   over.
 - Bots need path nodes; Build All builds paths only where `PathNode`s
   exist, which the builder does not place yet.
-- Pre-release UE1 maps (package version 61 and lower, e.g. some Unreal
-  beta maps) and UE4/UE5 maps cannot be used as pieces yet.
+- UE4/UE5 maps cannot be used as pieces yet.
 - The Ripper has no UT2004 equivalent and is left out of UT2004 maps.

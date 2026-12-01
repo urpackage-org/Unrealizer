@@ -55,3 +55,5 @@ UC2 (Xbox) packages use the same extensions once extracted from the disc.
 | `.psk` + `.uc` import script | UT2004 characters, built into a package by the game's own `ucc make` (in progress). |
 | `.uasset` (cooked) | Experimental UE4/UE5 output; UE does not load it as editable source. Import the glTF or PNG instead. |
 | `map.json`, `mix-report.json` | What was converted, what was approximated and what was skipped. |
+
+> **Canon review note (2026-11-30):** The UE4/UE5 table predates PR #56. `.pak` (v1-v11; AES; zlib/gzip/Oodle/zstd/LZ4) and IoStore `.utoc`/`.ucas` archives are read with `--game`. `.ubulk` payloads are read for textures and static meshes. `.umap` static-mesh placements convert to a glTF scene with `convert --to gltf`. Cooked `.uasset` static meshes, skeletal meshes and `Texture2D` export with `export-mesh`/`export-texture`. Unversioned cooked files need `--ue X.Y` (and `--usmap` for unversioned properties). See `docs/ue4-ue5.md`.

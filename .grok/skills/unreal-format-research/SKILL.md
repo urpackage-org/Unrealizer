@@ -17,7 +17,7 @@ real sample, do not debug from their output.
 2. `scripts/ask_canon.sh "specific layout question"` — Nexus `unreal_canon`. A hit is a lead. Recorded non-answers happen (wiki about the wrong engine). Verify against `_config/prior-art.md` (UEViewer for UE1-3, CUE4Parse for UE4/5) and the sample bytes.
 3. Only then change the parser. Update synthetic fixtures to the **real** layout; do not keep a second "pre-validation" path.
 
-`gpu-preflight` before a large GPU job. Canon embeddings are the small nomic model at `:1234`; they do not need the coder model loaded.
+`gpu-preflight` before a large GPU job. Canon embeddings run CPU-only on `127.0.0.1:8081` (`nexus-embeddings.service`); they do not need Lemonade or a GPU chat model loaded.
 
 ## Common mistakes
 

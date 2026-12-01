@@ -51,3 +51,5 @@ C#, GPL-3.0. The definitive reference for UE4/5 formats.
 | Material | `CUE4Parse/UE4/Assets/Exports/Material/` |
 | Oodle decompression | `CUE4Parse/Compression/Oodle.cs` (dynamic linking) |
 | AES decryption | `CUE4Parse/Encryption/Aes/` |
+
+> **Canon review note (2026-11-30):** CUE4Parse is Apache-2.0; FModel, the GUI built on it, is GPL-3.0 (`docs/ue4-ue5.md` has this right). The UEViewer paths here may predate its source reorganisation (package and mesh code moved into subfolders such as `Unreal/UnrealPackage/` and `Unreal/UnrealMesh/`), and `UnMeshBiohazard.cpp` could not be confirmed as a general skeletal-mesh source. Check paths against a current UEViewer checkout before citing them.

@@ -18,6 +18,9 @@ This project uses ICM (Interpretable Context Methodology) for AI-assisted develo
 ```
 cargo build                    # Build all crates
 cargo test                     # Run all tests
+cargo run -p unrealizer-cli -- scan <file|folder>   # Start here: game, contents, exact convert command
+cargo run -p unrealizer-cli -- support [<game>] [--markdown]   # Per-game support + quirks (docs/games.md)
+cargo run -p unrealizer-cli -- unpack <x.umod|.ut4mod|.umd> [-o <dir>]   # UMOD containers (UC1 XBoxGame.umd)
 cargo run -p unrealizer-cli -- info <package>   # Dump package metadata
 cargo run -p unrealizer-cli -- list <package>   # List package exports
 cargo run -p unrealizer-cli -- export <pkg> -o out.gltf  # Character (UE1-3) -> glTF

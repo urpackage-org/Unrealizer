@@ -20,6 +20,17 @@ UT99/UT2004/UT3/UT4 are blocked on their package writers.
 Cooked `.uasset` files are not editor-source. Import the companion PNG in
 UnrealEd. Limits: no UE1/2/3 package writers, no `.tfc`/`.ubulk`, no HDR IR.
 
+## First steps
+
+```
+unrealizer scan <any game file or folder>   # which game, what is inside, the command to convert it
+unrealizer convert <file> --asset <Name>    # character, weapon or map -> glTF folder (skins found automatically)
+unrealizer support                          # what converts for each game; `support ut2004` for quirks
+```
+
+Supported games and per-game quirks: [docs/games.md](docs/games.md) (generated from
+`crates/unrealizer-core/src/games/catalog.rs`).
+
 ## Commands
 
 ```

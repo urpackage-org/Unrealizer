@@ -84,6 +84,19 @@ pub fn run(
         if super::convert_map::is_map(source)? {
             return super::convert_map::run(source, _output, report_path, search, json);
         }
+        let found;
+        let skins = if skins.is_empty() {
+            found = auto_skins(source);
+            for s in &found {
+                eprintln!(
+                    "using skins from {} (pass --skins to choose others)",
+                    s.display()
+                );
+            }
+            &found[..]
+        } else {
+            skins
+        };
         return run_gltf_closure(source, asset, _output, report_path, skins, json);
     }
 
@@ -307,6 +320,39 @@ pub fn run(
 /// `--to gltf`: write one folder (`<asset>.gltf`, `<asset>.bin`,
 /// `textures/<TexName>.png`, `closure.json`) from a UE2 skeletal character
 /// or a UE1 vertex-animated mesh (`LodMesh` / `Mesh`).
+/// Skin packages a UE2 game keeps next to a mesh package: for
+/// `<install>/Animations/X.ukx`, `<install>/Textures/PlayerSkins.utx`
+/// (characters) or `WeaponSkins.utx` (Weapons.ukx). Empty when not found.
+fn auto_skins(source: &Path) -> Vec<std::path::PathBuf> {
+    let ext = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext != "ukx" {
+        return Vec::new();
+    }
+    let Some(root) = source.parent().and_then(Path::parent) else {
+        return Vec::new();
+    };
+    let stem = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let wanted = if stem.contains("weapon") {
+        "WeaponSkins.utx"
+    } else {
+        "PlayerSkins.utx"
+    };
+    ["Textures", "textures"]
+        .iter()
+        .map(|d| root.join(d).join(wanted))
+        .filter(|p| p.is_file())
+        .take(1)
+        .collect()
+}
+
 fn run_gltf_closure(
     source: &Path,
     asset: Option<&str>,
@@ -540,6 +586,18 @@ mod tests {
         assert!(names.contains(&"fbx"));
         assert!(names.contains(&"ue45"));
         assert!(names.contains(&"png"));
+    }
+
+    #[test]
+    fn auto_skins_finds_the_install_skin_package() {
+        let root = std::env::temp_dir().join(format!("autoskins-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Animations")).unwrap();
+        std::fs::create_dir_all(root.join("Textures")).unwrap();
+        std::fs::write(root.join("Textures/PlayerSkins.utx"), b"").unwrap();
+        let found = auto_skins(&root.join("Animations/HumanMaleA.ukx"));
+        assert_eq!(found, vec![root.join("Textures/PlayerSkins.utx")]);
+        assert!(auto_skins(&root.join("Animations/Weapons.ukx")).is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -123,6 +123,32 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
   ArVer 434..614, then float or half UVs), colour stream (ArVer >= 615),
   shadow-volume stream (below 686), NumVerts, bulk u16 indices. Sections with
   NumFaces 0 exist and must not become empty glTF primitives.
+- **UT3 whole-package compression & console packages (`2026-12-01`)**:
+  - Cooked UE3 packages with `PKG_StoreCompressed` (`0x02000000`, `*_SF.upk`,
+    `.ut3` maps, `*_LOC_*.upk`, `Core.u`/`Engine.u`, plus PS3 `.XXX` and Xbox
+    360 `.xxx`) store an uncompressed summary up to `NameOffset` (`105`) and
+    `CompressedChunks` holding `FCompressedChunkHeader` streams (LZO `0x2` on PC,
+    Zlib `0x1` on PS3 with 64 KB blocks, LZX `0x4` on Xbox 360 with 128 KB
+    blocks). `Package::read_bytes` decompresses them and clears
+    `PKG_StoreCompressed`, making 953/953 Steam UT3 PC packages readable.
+  - Console big-endian UE3 headers pack `(licensee << 16) | version` as a single
+    32-bit `u32` (not two `u16`s): PS3 `0x00000200` (`v512`) and Xbox 360
+    `0x00000202` (`v514`).
+  - Xbox 360 `XMemCompress` LZX framing uses big-endian chunk headers (2-byte
+    `u16` compressed length for 32 KB blocks, or `0xFF` + big-endian `u16`
+    uncompressed + `u16` compressed lengths). Big-endian Xbox 360 v514 `FObjectExport`
+    omits `ComponentMap` (68 bytes vs PS3/PC v512 72 bytes); UE3 `.ut3` maps
+    can hold 65–280 `ComponentMap` entries (`implausible` cap raised to `65_536`).
+  - Verified (`2026-12-01`): PS3 `CH_IRONGUARD_MALE_SF.XXX` / `MALE2_SF.XXX`,
+    `CORE.XXX`, `DM-DECK.XXX` and Xbox 360 `CH_IRNM_Blaine_SF.xxx`, `Core.xxx`,
+    `DM-Sanctuary.xxx` open and convert skeletal characters (`1134`/`4453` verts).
+    PS3 inline `Texture2D` mips decode linearly as RSX DXT (`64x64` verified),
+    whereas Xbox 360 `Texture2D` mips are GPU-tiled/padded (`8192` bytes for `64x64`).
+- **UT2004 `.utx` edge cases (`2026-12-01`)**: trailing tiny mips (`1x1`/`2x1`)
+  in DXT textures can be 0 bytes (`Albatross_architecture.utx`,
+  `InterfaceContent.utx`, `MapThumbnails.utx`, `PC_UrbanTex.utx`), and some
+  `Texture` exports (`X_jm-prefabs.utx`) have empty mip chains; skipping empty
+  tail mips and placeholder textures allows all 5 packages to export cleanly.
 - UT3 simple collision lives in the mesh's `RB_BodySetup`:
   `AggGeom` (`KAggregateGeom`) holds `ConvexElems` (tagged structs:
   `VertexData` = FVector array, `FaceTriData` = int triangles, plus cooked

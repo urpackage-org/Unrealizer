@@ -200,8 +200,7 @@ fn base_animation_link(
     else {
         return Ok(None);
     };
-    let data = std::fs::read(&src.package)?;
-    let pkg = Package::parse(&data)?;
+    let (pkg, data) = Package::open(&src.package)?;
     if pkg.header.generation != EngineGeneration::Ue2 {
         return Ok(None);
     }

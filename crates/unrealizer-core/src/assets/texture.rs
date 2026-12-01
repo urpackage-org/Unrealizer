@@ -68,14 +68,26 @@ pub fn read_texture(pkg: &Package, data: &[u8]) -> Result<IrTexture> {
     read_texture_export(pkg, export, data)
 }
 
-/// Read every `UTexture` export in the package, in export order. Each result
-/// is a standalone `IrTexture` (palettes are resolved per texture).
+/// Read every exportable `UTexture` in the package, in export order.
+/// Placeholder textures with zero pixel data (`TEXF_NODATA` or no non-empty
+/// mips) are skipped while real decode errors propagate.
 pub fn read_all_textures(pkg: &Package, data: &[u8]) -> Result<Vec<IrTexture>> {
-    pkg.exports
+    let mut out = Vec::new();
+    for e in pkg
+        .exports
         .iter()
         .filter(|e| export_class_name(pkg, e).eq_ignore_ascii_case("Texture"))
-        .map(|e| read_texture_export(pkg, e, data))
-        .collect()
+    {
+        match read_texture_export(pkg, e, data) {
+            Ok(tex) => out.push(tex),
+            Err(ParseError::InvalidData { message, .. })
+                if message == "texture has no mip levels" => {}
+            Err(ParseError::Unsupported(message))
+                if message.starts_with("texture format 6 for UE2") => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(out)
 }
 
 /// The raw `Format` property byte of a texture export, defaulting to
@@ -195,6 +207,7 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
             None => {
                 let (base_len, base_w, base_h) = raw_mips
                     .get(first_full)
+                    .filter(|(l, _, _)| !l.is_empty())
                     .map(|(l, w, h)| (l.len(), *w, *h))
                     .ok_or(ParseError::InvalidData {
                         offset: 0,
@@ -225,6 +238,11 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
         };
 
         for (indices, width, height) in raw_mips.into_iter().skip(first_full) {
+            // Trailing tiny mips (e.g. 2x1 or 1x1 on DXT textures) are sometimes
+            // stored empty in UT2004 packages; skip them rather than failing.
+            if indices.is_empty() {
+                continue;
+            }
             let pixels = decode_texture_data(
                 format,
                 &indices,
@@ -237,6 +255,12 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
                 height,
                 pixels,
             })?;
+        }
+        if texture.mips.is_empty() {
+            return Err(ParseError::InvalidData {
+                offset: 0,
+                message: "texture has no mip levels".into(),
+            });
         }
     }
 
@@ -447,5 +471,132 @@ mod tests {
         assert_eq!(pal[0], [0, 0, 0, 255]);
         assert_eq!(pal[128], [128, 128, 128, 255]);
         assert_eq!(pal[255], [255, 255, 255, 255]);
+    }
+
+    fn build_ue2_texture_pkg(
+        exports_spec: &[(&str, Vec<(u32, u32, Vec<u8>)>, u8)],
+    ) -> (Package, Vec<u8>) {
+        use crate::binary::BinaryWriter;
+        use crate::package::{
+            ExportEntry, ImportEntry, NameTableEntry, ObjectRef, PackageHeader, PACKAGE_FILE_TAG,
+        };
+
+        let mut names = vec![
+            NameTableEntry {
+                name: "None".into(),
+                ..Default::default()
+            },
+            NameTableEntry {
+                name: "Format".into(),
+                ..Default::default()
+            },
+            NameTableEntry {
+                name: "Texture".into(),
+                ..Default::default()
+            },
+        ];
+        let mut exports = Vec::new();
+        let mut w = BinaryWriter::new();
+
+        for (i, (obj_name, mips, fmt)) in exports_spec.iter().enumerate() {
+            let off = w.position() as i64;
+            // Format ByteProperty (name idx 1, info: Byte=1 | Size1=0 => 0x01)
+            w.write_u8(1); // compact index "Format"
+            w.write_u8(0x01); // ByteProperty, 1 byte
+            w.write_u8(*fmt);
+            w.write_u8(0); // "None" terminator
+
+            // Mip count (compact index, fits in 1 byte < 64)
+            w.write_u8(mips.len() as u8);
+            for (width, height, bytes) in mips {
+                // Lazy count (file_offset + compact count)
+                w.write_i32((w.position() as i32) + 4 + 1 + bytes.len() as i32);
+                w.write_u8(bytes.len() as u8);
+                w.write_bytes(bytes);
+                w.write_i32(*width as i32);
+                w.write_i32(*height as i32);
+                w.write_u8(width.trailing_zeros() as u8);
+                w.write_u8(height.trailing_zeros() as u8);
+            }
+            let size = (w.position() as i64) - off;
+            let _ = names.len();
+            exports.push(ExportEntry {
+                class: ObjectRef::Import(0),
+                super_field: ObjectRef::Null,
+                archetype: ObjectRef::Null,
+                outer: ObjectRef::Null,
+                object_name: (*obj_name).into(),
+                flags: 0,
+                serial_size: size,
+                serial_offset: off,
+            });
+            names.push(NameTableEntry {
+                name: format!("tex_{i}"),
+                ..Default::default()
+            });
+        }
+
+        let pkg = Package {
+            header: PackageHeader {
+                tag: PACKAGE_FILE_TAG,
+                generation: EngineGeneration::Ue2,
+                version: 128,
+                licensee_version: 29,
+                legacy_file_version: 0,
+                file_version_ue4: 0,
+                file_version_ue5: 0,
+                total_header_size: 0,
+                custom_versions: Vec::new(),
+                folder_name: String::new(),
+                package_flags: 0,
+                name_count: names.len() as i32,
+                name_offset: 0,
+                export_count: exports.len() as i32,
+                export_offset: 0,
+                import_count: 1,
+                import_offset: 0,
+                depends_offset: None,
+                guid: None,
+                generations: Vec::new(),
+                engine_version: None,
+                cooker_version: None,
+                compression_flags: None,
+                compressed_chunks: Vec::new(),
+                bulk_data_start_offset: 0,
+                unversioned: false,
+                soft_object_path_count: 0,
+            },
+            names,
+            imports: vec![ImportEntry {
+                class_package: "Core".into(),
+                class_name: "Class".into(),
+                outer: ObjectRef::Null,
+                object_name: "Texture".into(),
+            }],
+            exports,
+            reverse_bytes: false,
+        };
+        (pkg, w.into_bytes())
+    }
+
+    #[test]
+    fn skips_empty_trailing_dxt_mip_and_empty_placeholder_textures() {
+        let valid_dxt1_2x2 = vec![0xFFu8; 8];
+        let (pkg, data) = build_ue2_texture_pkg(&[
+            (
+                "ValidWithEmptyTail",
+                vec![(2, 2, valid_dxt1_2x2), (1, 1, vec![])],
+                TEXF_DXT1,
+            ),
+            ("EmptyPlaceholder", vec![(1, 1, vec![])], TEXF_DXT1),
+        ]);
+
+        let first = read_texture_export(&pkg, &pkg.exports[0], &data).unwrap();
+        assert_eq!(first.mips.len(), 1);
+        assert_eq!(first.mips[0].width, 2);
+
+        let all = read_all_textures(&pkg, &data).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].name, "ValidWithEmptyTail");
     }
 }

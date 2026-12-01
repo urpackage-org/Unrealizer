@@ -1,7 +1,7 @@
 //! Export table deserialization: objects defined (serialized) in this
 //! package.
 
-use crate::binary::BinaryReader;
+use crate::binary::{BinaryReader, Endianness};
 use crate::error::Result;
 use crate::package::compact_index::read_compact_index;
 use crate::package::header::{
@@ -38,22 +38,25 @@ const VERSION_64BIT_OBJECT_FLAGS: i32 = 322;
 /// range covered by `_config/format-versions.md` (241+).
 const VERSION_HAS_ARCHETYPE: i32 = 241;
 
-/// UEViewer: `TMap<FName,int> ComponentMap` dropped at package version 543.
+/// UEViewer: `TMap<FName,int> ComponentMap` dropped at package version 543
+/// (and absent on big-endian UT3 Xbox 360 cooked v514 packages).
 const VERSION_COMPONENT_MAP_REMOVED: i32 = 543;
 const VERSION_EXPORT_FLAGS: i32 = 247;
 const VERSION_NET_OBJECTS_AND_GUID: i32 = 322;
 const VERSION_EXPORT_UNK6C: i32 = 475;
 
-fn skip_ue3_export_tail(r: &mut BinaryReader, version: i32) -> Result<()> {
-    if version < VERSION_COMPONENT_MAP_REMOVED {
+fn skip_ue3_export_tail(r: &mut BinaryReader, version: i32, licensee_version: i32) -> Result<()> {
+    let is_ut3_xbox360 =
+        version == 514 && licensee_version == 0 && r.endianness() == Endianness::Big;
+    if version < VERSION_COMPONENT_MAP_REMOVED && !is_ut3_xbox360 {
         let count = r.read_i32()?;
-        if !(0..=64).contains(&count) {
+        if !(0..=65_536).contains(&count) {
             return Err(crate::error::ParseError::InvalidData {
                 offset: r.position(),
                 message: format!("implausible UE3 ComponentMap count {count}"),
             });
         }
-        r.skip(count as usize * 12)?;
+        r.skip((count as usize) * 12)?;
     }
     if version >= VERSION_EXPORT_FLAGS {
         r.skip(4)?;
@@ -179,7 +182,7 @@ pub fn read_export_table(
                 } else {
                     0
                 };
-                skip_ue3_export_tail(r, header.version)?;
+                skip_ue3_export_tail(r, header.version, header.licensee_version)?;
 
                 exports.push(ExportEntry {
                     class,
@@ -369,5 +372,67 @@ mod tests {
         let header = header_ue1(0, 3);
         let mut r = BinaryReader::new(&bytes);
         assert!(read_export_table(&mut r, &header, &[]).is_err());
+    }
+
+    #[test]
+    fn ue3_handles_large_component_map_and_xbox360_v514_tail() {
+        // Big-endian v514 (UT3 Xbox 360) has no ComponentMap -> 68-byte export entry.
+        let ns = names(&["Core", "TestMesh"]);
+        let mut hdr = header_ue1(0, 1);
+        hdr.generation = EngineGeneration::Ue3;
+        hdr.version = 514;
+        hdr.licensee_version = 0;
+
+        let mut be = Vec::new();
+        let push_i32 = |buf: &mut Vec<u8>, v: i32| buf.extend_from_slice(&v.to_be_bytes());
+        let push_u64 = |buf: &mut Vec<u8>, v: u64| buf.extend_from_slice(&v.to_be_bytes());
+        push_i32(&mut be, -1); // class
+        push_i32(&mut be, 0); // super
+        push_i32(&mut be, 0); // outer
+        push_i32(&mut be, 1); // name_idx ("TestMesh")
+        push_i32(&mut be, 0); // name_number
+        push_i32(&mut be, 0); // archetype
+        push_u64(&mut be, 0); // flags
+        push_i32(&mut be, 128); // serial_size
+        push_i32(&mut be, 500); // serial_offset
+        push_i32(&mut be, 0); // export_flags
+        push_i32(&mut be, 0); // net_count
+        be.extend_from_slice(&[0u8; 16]); // guid
+        push_i32(&mut be, 0); // unk6c
+        assert_eq!(be.len(), 68);
+
+        let mut r = BinaryReader::with_endianness(&be, Endianness::Big);
+        let exports = read_export_table(&mut r, &hdr, &ns).unwrap();
+        assert_eq!(exports.len(), 1);
+        assert_eq!(exports[0].object_name, "TestMesh");
+        assert_eq!(exports[0].serial_offset, 500);
+        assert_eq!(r.remaining(), 0);
+
+        // Little-endian v512 (UT3 PC map) with ComponentMap count > 64 (e.g. 150).
+        let mut hdr_pc = hdr.clone();
+        hdr_pc.version = 512;
+        let mut le = Vec::new();
+        let push_le_i32 = |buf: &mut Vec<u8>, v: i32| buf.extend_from_slice(&v.to_le_bytes());
+        let push_le_u64 = |buf: &mut Vec<u8>, v: u64| buf.extend_from_slice(&v.to_le_bytes());
+        push_le_i32(&mut le, -1);
+        push_le_i32(&mut le, 0);
+        push_le_i32(&mut le, 0);
+        push_le_i32(&mut le, 1);
+        push_le_i32(&mut le, 0);
+        push_le_i32(&mut le, 0);
+        push_le_u64(&mut le, 0);
+        push_le_i32(&mut le, 128);
+        push_le_i32(&mut le, 500);
+        push_le_i32(&mut le, 150); // ComponentMap count > 64
+        le.extend(std::iter::repeat(0u8).take(150 * 12));
+        push_le_i32(&mut le, 0); // export_flags
+        push_le_i32(&mut le, 0); // net_count
+        le.extend_from_slice(&[0u8; 16]);
+        push_le_i32(&mut le, 0);
+
+        let mut r_pc = BinaryReader::new(&le);
+        let exports_pc = read_export_table(&mut r_pc, &hdr_pc, &ns).unwrap();
+        assert_eq!(exports_pc.len(), 1);
+        assert_eq!(r_pc.remaining(), 0);
     }
 }

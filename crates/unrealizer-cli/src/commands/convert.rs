@@ -141,20 +141,12 @@ pub fn run(
 
             // Try to open the package with its raw bytes, because the
             // texture/material readers need the byte stream.
-            let (pkg, raw) = match std::fs::read(source) {
-                Ok(data) => match unrealizer_core::package::Package::parse(&data) {
-                    Ok(p) => (p, data),
-                    Err(_) => {
-                        errors.push(format!("unable to parse package {}", source.display()));
-                        return Err(anyhow::anyhow!(
-                            "unable to parse source package; check that it is a valid Unreal package"
-                        ));
-                    }
-                },
+            let (pkg, raw) = match unrealizer_core::package::Package::open(source) {
+                Ok(pair) => pair,
                 Err(_) => {
-                    errors.push(format!("unable to read source file {}", source.display()));
+                    errors.push(format!("unable to open package {}", source.display()));
                     return Err(anyhow::anyhow!(
-                        "unable to read source file; check the path"
+                        "unable to parse source package; check that it is a valid Unreal package"
                     ));
                 }
             };
@@ -388,10 +380,8 @@ fn run_gltf_closure(
     use unrealizer_core::ir::closure::CharacterSource;
     use unrealizer_core::package::{EngineGeneration, Package};
 
-    let data =
-        std::fs::read(source).with_context(|| format!("failed to read {}", source.display()))?;
-    let pkg =
-        Package::parse(&data).with_context(|| format!("failed to parse {}", source.display()))?;
+    let (pkg, data) =
+        Package::open(source).with_context(|| format!("failed to parse {}", source.display()))?;
     let generation = pkg.header.generation;
     if !matches!(
         generation,
@@ -421,7 +411,7 @@ fn run_gltf_closure(
 
     let skin_data: Vec<Vec<u8>> = skins
         .iter()
-        .map(|p| std::fs::read(p).with_context(|| format!("failed to read {}", p.display())))
+        .map(|p| Package::read_bytes(p).with_context(|| format!("failed to read {}", p.display())))
         .collect::<anyhow::Result<_>>()?;
     let skin_packages: Vec<Package> = skins
         .iter()
@@ -747,10 +737,8 @@ fn run_ut2004_static_mesh(
     let Some(name) = asset else {
         bail!("--to ut2004 needs --asset <StaticMesh name>");
     };
-    let data =
-        std::fs::read(source).with_context(|| format!("failed to read {}", source.display()))?;
-    let pkg =
-        Package::parse(&data).with_context(|| format!("failed to parse {}", source.display()))?;
+    let (pkg, data) =
+        Package::open(source).with_context(|| format!("failed to parse {}", source.display()))?;
     let mut search = PackageSearch::new(default_search_dirs(source, &[]));
     let closure = match pkg.header.generation {
         EngineGeneration::Ue3 => load_ue3_static_mesh(&pkg, &data, name, &mut search),

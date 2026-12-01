@@ -340,8 +340,7 @@ pub fn load_source(id: &str, source: &SourceRef) -> Result<CharacterClosure> {
     use crate::assets::{ue1, ue3};
     use crate::package::{EngineGeneration, Package};
 
-    let data = std::fs::read(&source.package)?;
-    let pkg = Package::parse(&data)?;
+    let (pkg, data) = Package::open(&source.package)?;
     let path = source.package.display().to_string();
     let package_name = source
         .package

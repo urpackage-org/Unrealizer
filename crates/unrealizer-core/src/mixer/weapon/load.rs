@@ -98,9 +98,7 @@ pub struct LoadedWeapon {
 }
 
 pub fn open_package(path: &Path) -> Result<(Package, Vec<u8>)> {
-    let data = std::fs::read(path)?;
-    let pkg = Package::parse(&data)?;
-    Ok((pkg, data))
+    Ok(Package::open(path)?)
 }
 
 fn read_all(paths: &[PathBuf]) -> Result<Vec<(Package, Vec<u8>)>> {

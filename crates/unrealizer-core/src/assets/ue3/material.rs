@@ -73,7 +73,7 @@ fn channel_ref(
         let mut params = Vec::new();
         for (tag, payload) in &tags {
             match tag.name.as_str() {
-                "Parent" => parent = object_value(payload),
+                "Parent" => parent = object_value(pkg, payload),
                 "TextureParameterValues" => params = texture_parameters(pkg, payload),
                 _ => {}
             }
@@ -99,7 +99,7 @@ fn channel_ref(
                 return Some(found);
             }
         } else if tag.name == "ReferencedTextures" {
-            referenced = obj_array(payload);
+            referenced = obj_array(pkg, payload);
         }
     }
     let named = referenced
@@ -125,7 +125,7 @@ fn texture_in_expression(pkg: &Package, data: &[u8], reference: i32, depth: usiz
         return tags
             .iter()
             .find(|(t, _)| t.name == "Texture")
-            .and_then(|(_, p)| object_value(p))
+            .and_then(|(_, p)| object_value(pkg, p))
             .filter(|&t| t != 0);
     }
     tags.iter()
@@ -139,7 +139,7 @@ fn input_expression(pkg: &Package, payload: &[u8]) -> Option<i32> {
     tagged(pkg, payload)?
         .iter()
         .find(|(t, _)| t.name == "Expression")
-        .and_then(|(_, p)| object_value(p))
+        .and_then(|(_, p)| object_value(pkg, p))
         .filter(|&e| e > 0)
 }
 
@@ -206,15 +206,27 @@ pub(super) fn tagged_len<'a>(pkg: &Package, bytes: &'a [u8]) -> Option<(Tagged<'
     Some((out, r.pos() as usize))
 }
 
-fn object_value(payload: &[u8]) -> Option<i32> {
-    Some(i32::from_le_bytes(payload.get(..4)?.try_into().ok()?))
+fn object_value(pkg: &Package, payload: &[u8]) -> Option<i32> {
+    let raw: [u8; 4] = payload.get(..4)?.try_into().ok()?;
+    Some(if pkg.reverse_bytes {
+        i32::from_be_bytes(raw)
+    } else {
+        i32::from_le_bytes(raw)
+    })
 }
 
-fn obj_array(payload: &[u8]) -> Vec<i32> {
+fn obj_array(pkg: &Package, payload: &[u8]) -> Vec<i32> {
     payload
         .get(4..)
         .unwrap_or_default()
         .chunks_exact(4)
-        .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .map(|c| {
+            let raw = [c[0], c[1], c[2], c[3]];
+            if pkg.reverse_bytes {
+                i32::from_be_bytes(raw)
+            } else {
+                i32::from_le_bytes(raw)
+            }
+        })
         .collect()
 }

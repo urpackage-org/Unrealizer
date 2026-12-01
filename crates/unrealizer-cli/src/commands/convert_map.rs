@@ -13,9 +13,7 @@ use unrealizer_core::package::Package;
 
 /// Whether `source` is a map package (holds a `Level` export).
 pub fn is_map(source: &Path) -> anyhow::Result<bool> {
-    let data =
-        std::fs::read(source).with_context(|| format!("failed to read {}", source.display()))?;
-    let Ok(pkg) = Package::parse(&data) else {
+    let Ok((pkg, _data)) = Package::open(source) else {
         return Ok(false);
     };
     Ok(pkg
@@ -31,10 +29,8 @@ pub fn run(
     search: &[PathBuf],
     json: bool,
 ) -> anyhow::Result<()> {
-    let data =
-        std::fs::read(source).with_context(|| format!("failed to read {}", source.display()))?;
-    let pkg =
-        Package::parse(&data).with_context(|| format!("failed to parse {}", source.display()))?;
+    let (pkg, data) =
+        Package::open(source).with_context(|| format!("failed to parse {}", source.display()))?;
     let mut search = PackageSearch::new(default_search_dirs(source, search));
     let closure = load_map(&source.display().to_string(), &pkg, &data, &mut search)
         .context("failed to load map")?;

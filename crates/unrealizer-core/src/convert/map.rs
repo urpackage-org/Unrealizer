@@ -45,11 +45,8 @@ impl PackageSearch {
     pub fn get(&mut self, name: &str) -> Option<&(Package, Vec<u8>)> {
         let key = name.to_ascii_lowercase();
         if !self.cache.contains_key(&key) {
-            let found = find_package_file(&self.dirs, name).and_then(|path| {
-                let data = std::fs::read(path).ok()?;
-                let pkg = Package::parse(&data).ok()?;
-                Some((pkg, data))
-            });
+            let found =
+                find_package_file(&self.dirs, name).and_then(|path| Package::open(&path).ok());
             self.cache.insert(key.clone(), found);
         }
         self.cache.get(&key).and_then(Option::as_ref)

@@ -167,8 +167,7 @@ fn build_minimal_ue4_package() -> Vec<u8> {
 fn build_big_endian_ue3_package() -> Vec<u8> {
     let mut w = BinaryWriter::with_endianness(Endianness::Big);
     w.write_u32(PACKAGE_FILE_TAG); // big-endian tag bytes: 9E 2A 83 C1
-    w.write_u16(500); // version -> UE3
-    w.write_u16(0); // licensee
+    w.write_u32(500); // packed (licensee << 16) | version as one 32-bit word on disk
     w.write_i32(0); // HeadersSize
     write_fstring_fixed(&mut w, "None");
     w.write_u32(0); // package flags

@@ -17,13 +17,13 @@
 //! `_config/prior-art.md`), but is still unverified against real UE3
 //! package samples, none of which exist in `test-assets/` yet.
 
-use crate::binary::BinaryReader;
+use crate::binary::{BinaryReader, Endianness};
 use crate::codecs::texture::{self, TextureFormat};
 use crate::compression::{self, CompressionCodec};
 use crate::error::{ParseError, Result};
 use crate::ir::{IrTexture, IrTextureMip};
 use crate::package::property_tag::PropertyTag;
-use crate::package::{NameTableEntry, Package, PACKAGE_FILE_TAG};
+use crate::package::{NameTableEntry, Package};
 
 /// `BULKDATA_StoreInSeparateFile`: the payload lives in a separate texture
 /// file cache (`.tfc`), not inline in this archive.
@@ -32,6 +32,7 @@ const BULKDATA_COMPRESSED_ZLIB: u32 = 0x02;
 const BULKDATA_COMPRESSED_LZO: u32 = 0x10;
 /// `BULKDATA_Unused`: no payload (e.g. a mip the cooker dropped).
 const BULKDATA_UNUSED: u32 = 0x20;
+const BULKDATA_COMPRESSED_LZX: u32 = 0x80;
 
 const MAX_MIP_LEVELS: i32 = 32;
 
@@ -70,17 +71,8 @@ fn resolve_format(props: &[PropertyTag]) -> Result<TextureFormat> {
             offset: 0,
             message: "Texture2D has no Format property".into(),
         })?;
-    if tag.value.len() == 8 {
-        let idx = i32::from_le_bytes(tag.value[..4].try_into().unwrap());
-        // Name resolved by the caller via the package table is stored in enum_name
-        // when the ByteProperty value is an FName.
-        if let Some(name) = tag.enum_name.as_deref() {
-            if let Some(fmt) = format_from_name(name) {
-                return Ok(fmt);
-            }
-        }
-        let _ = idx;
-    }
+    // When the ByteProperty payload holds an 8-byte FName, `read_cooked_property_list`
+    // has already resolved the enum name from the package name table.
     if let Some(name) = tag.enum_name.as_deref() {
         if let Some(fmt) = format_from_name(name) {
             return Ok(fmt);
@@ -143,7 +135,11 @@ fn read_cooked_property_list(
         } else {
             let bytes = r.read_bytes(size.max(0) as usize)?.to_vec();
             if prop_type == "ByteProperty" && bytes.len() == 8 {
-                let idx = i32::from_le_bytes(bytes[..4].try_into().unwrap());
+                let raw: [u8; 4] = bytes[..4].try_into().unwrap();
+                let idx = match r.endianness() {
+                    Endianness::Little => i32::from_le_bytes(raw),
+                    Endianness::Big => i32::from_be_bytes(raw),
+                };
                 enum_name = names.get(idx.max(0) as usize).map(|n| n.name.clone());
             }
             (bytes, false)
@@ -180,41 +176,35 @@ pub(crate) fn read_bulk_payload(r: &mut BinaryReader) -> Result<Option<Vec<u8>>>
         element_count as usize
     };
     let raw = r.read_bytes(on_disk)?.to_vec();
+    let endianness = r.endianness();
     if flags & BULKDATA_COMPRESSED_LZO != 0 {
-        return decompress_ue3_chunk(&raw, element_count as usize, CompressionCodec::Lzo).map(Some);
+        return compression::decompress_ue3_chunk(
+            &raw,
+            element_count as usize,
+            CompressionCodec::Lzo,
+            endianness,
+        )
+        .map(Some);
     }
     if flags & BULKDATA_COMPRESSED_ZLIB != 0 {
-        return decompress_ue3_chunk(&raw, element_count as usize, CompressionCodec::Zlib)
-            .map(Some);
+        return compression::decompress_ue3_chunk(
+            &raw,
+            element_count as usize,
+            CompressionCodec::Zlib,
+            endianness,
+        )
+        .map(Some);
+    }
+    if flags & BULKDATA_COMPRESSED_LZX != 0 {
+        return compression::decompress_ue3_chunk(
+            &raw,
+            element_count as usize,
+            CompressionCodec::Lzx,
+            endianness,
+        )
+        .map(Some);
     }
     Ok(Some(raw))
-}
-
-/// A compressed UE3 bulk payload: `FCompressedChunkHeader` (tag, block size,
-/// summed sizes), one (compressed, uncompressed) size pair per block, then the
-/// blocks back to back.
-fn decompress_ue3_chunk(data: &[u8], expected: usize, codec: CompressionCodec) -> Result<Vec<u8>> {
-    let mut r = BinaryReader::new(data);
-    let tag = r.read_u32()?;
-    if tag != PACKAGE_FILE_TAG {
-        return compression::decompress(codec, data, expected);
-    }
-    let block_size = r.read_i32()?.max(1) as usize;
-    let _sum_c = r.read_i32()?;
-    let sum_u = r.read_i32()?.max(0) as usize;
-    let blocks = sum_u.div_ceil(block_size).max(1);
-    let mut sizes = Vec::with_capacity(blocks);
-    for _ in 0..blocks {
-        let c = r.read_i32()?.max(0) as usize;
-        let u = r.read_i32()?.max(0) as usize;
-        sizes.push((c, u));
-    }
-    let mut out = Vec::with_capacity(sum_u);
-    for (c, u) in sizes {
-        let payload = r.read_bytes(c)?;
-        out.extend(compression::decompress(codec, payload, u)?);
-    }
-    Ok(out)
 }
 
 fn expected_mip_bytes(format: TextureFormat, width: u32, height: u32) -> usize {
@@ -240,7 +230,12 @@ pub fn read_texture(data: &[u8], package: &Package, export_index: usize) -> Resu
             len: package.exports.len(),
         })?;
 
-    let mut r = BinaryReader::new(data);
+    let endianness = if package.reverse_bytes {
+        Endianness::Big
+    } else {
+        Endianness::Little
+    };
+    let mut r = BinaryReader::with_endianness(data, endianness);
     r.seek(export.serial_offset as u64);
     if package.header.version >= 322 {
         let _net_index = r.read_i32()?;
@@ -279,6 +274,11 @@ pub fn read_texture(data: &[u8], package: &Package, export_index: usize) -> Resu
 
         let expected = expected_mip_bytes(format, width, height);
         if mip_bytes.len() != expected {
+            if package.reverse_bytes && package.header.version == 514 {
+                return Err(ParseError::UnsupportedCompression {
+                    codec: "Xbox 360 GPU-tiled/padded Texture2D (untiling not implemented yet)",
+                });
+            }
             return Err(ParseError::InvalidData {
                 offset: r.position(),
                 message: format!(

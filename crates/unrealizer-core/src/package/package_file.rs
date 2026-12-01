@@ -4,11 +4,16 @@ use std::path::Path;
 
 use crate::binary::{BinaryReader, Endianness};
 use crate::compression::{self, CompressionCodec};
-use crate::error::Result;
+use crate::error::{ParseError, Result};
 use crate::package::export_table::{read_export_table, ExportEntry};
-use crate::package::header::{CompressedChunk, PackageHeader};
+use crate::package::header::{
+    CompressedChunk, EngineGeneration, PackageHeader, PKG_STORE_COMPRESSED,
+};
 use crate::package::import_table::{read_import_table, ImportEntry};
 use crate::package::name_table::{read_name_table, NameTableEntry};
+
+/// Upper bound on total decompressed size for a `PKG_StoreCompressed` UE3 package (512 MiB).
+const MAX_DECOMPRESSED_PACKAGE_SIZE: usize = 512 << 20;
 
 #[derive(Debug, Clone)]
 pub struct Package {
@@ -22,23 +27,12 @@ pub struct Package {
 }
 
 impl Package {
-    /// Parses a package from an in-memory byte buffer.
+    /// Parses a package from an already-flat in-memory byte buffer.
     ///
     /// For UE4/5 packages split into `.uasset` + `.uexp`, pass the two
-    /// files concatenated (see [`Package::open`]): export `SerialOffset`
-    /// values are absolute offsets into the original, unsplit package, which
-    /// is exactly what `.uasset` followed by `.uexp` reconstructs.
-    ///
-    /// Deliberately does *not* attempt automatic whole-package
-    /// decompression for "fully compressed" UE3 packages (where the header
-    /// and tables themselves, not just export payloads, are inside a
-    /// compressed chunk): the embedded header's own compression fields
-    /// describe the compression that produced the bytes we'd be re-parsing,
-    /// which is ambiguous to unwind generically without a confirmed real
-    /// sample to validate against. Per-export decompression (the common
-    /// case — compressed bulk data inside an otherwise plain package) is
-    /// available via [`Package::decompress_chunk`] once a later stage needs
-    /// to materialize a specific export's bytes.
+    /// files concatenated. For UE3 packages stored with `PKG_StoreCompressed`,
+    /// prefer [`Package::open`] / [`Package::read_bytes`] (or call
+    /// [`Package::decompress_if_compressed`] first).
     pub fn parse(data: &[u8]) -> Result<Self> {
         let mut r = BinaryReader::new(data);
         let header = PackageHeader::parse(&mut r)?;
@@ -80,7 +74,117 @@ impl Package {
             let uexp = std::fs::read(&uexp_path)?;
             data.extend_from_slice(&uexp);
         }
-        Ok(data)
+        Self::decompress_if_compressed(data).map_err(std::io::Error::other)
+    }
+
+    /// Reconstructs a flat, uncompressed UE3 package buffer when `data` is
+    /// stored with `PKG_StoreCompressed` and non-empty `compressed_chunks`.
+    /// Uncompressed or non-UE3 packages are returned unchanged without copying.
+    pub fn decompress_if_compressed(data: Vec<u8>) -> Result<Vec<u8>> {
+        let mut r = BinaryReader::new(&data);
+        let Ok((header, patch)) = PackageHeader::parse_with_offsets(&mut r) else {
+            return Ok(data);
+        };
+        let endianness = r.endianness();
+        if header.generation != EngineGeneration::Ue3
+            || (header.package_flags & PKG_STORE_COMPRESSED == 0)
+            || header.compressed_chunks.is_empty()
+        {
+            return Ok(data);
+        }
+
+        let comp_flags = header.compression_flags.unwrap_or(0);
+        let codec = CompressionCodec::from_flags(comp_flags);
+        if codec == CompressionCodec::None && comp_flags != 0 {
+            return Err(ParseError::UnsupportedCompression {
+                codec: "unknown UE3 compression flag",
+            });
+        }
+
+        let mut max_end = 0usize;
+        let mut prefix_end = data.len();
+        for chunk in &header.compressed_chunks {
+            if chunk.uncompressed_offset < 0
+                || chunk.uncompressed_size < 0
+                || chunk.compressed_offset < 0
+                || chunk.compressed_size < 0
+            {
+                return Err(ParseError::InvalidData {
+                    offset: 0,
+                    message: "negative offset or size in UE3 compressed chunk table".into(),
+                });
+            }
+            let uo = chunk.uncompressed_offset as usize;
+            let us = chunk.uncompressed_size as usize;
+            let end = uo.checked_add(us).ok_or(ParseError::InvalidData {
+                offset: 0,
+                message: "UE3 compressed chunk uncompressed range overflows".into(),
+            })?;
+            max_end = max_end.max(end);
+            prefix_end = prefix_end.min(uo);
+        }
+        if max_end > MAX_DECOMPRESSED_PACKAGE_SIZE {
+            return Err(ParseError::InvalidData {
+                offset: 0,
+                message: format!("UE3 decompressed package size {max_end} exceeds 512 MiB cap"),
+            });
+        }
+
+        let mut out = vec![0u8; max_end];
+        let copy_len = prefix_end.min(data.len()).min(out.len());
+        out[..copy_len].copy_from_slice(&data[..copy_len]);
+
+        for chunk in &header.compressed_chunks {
+            let co = chunk.compressed_offset as usize;
+            let cs = chunk.compressed_size as usize;
+            let ce = co.checked_add(cs).ok_or(ParseError::InvalidData {
+                offset: co as u64,
+                message: "UE3 compressed chunk range overflows".into(),
+            })?;
+            let compressed = data.get(co..ce).ok_or(ParseError::UnexpectedEof {
+                offset: co as u64,
+                needed: cs,
+                available: data.len().saturating_sub(co),
+            })?;
+            let us = chunk.uncompressed_size as usize;
+            let decoded = compression::decompress_ue3_chunk(compressed, us, codec, endianness)?;
+            if decoded.len() != us {
+                return Err(ParseError::InvalidData {
+                    offset: co as u64,
+                    message: format!(
+                        "UE3 compressed chunk decoded to {} bytes, header expected {us}",
+                        decoded.len()
+                    ),
+                });
+            }
+            let uo = chunk.uncompressed_offset as usize;
+            out[uo..uo + us].copy_from_slice(&decoded);
+        }
+
+        // Patch the header flags after all chunks have been written so a
+        // chunk covering the prefix region cannot overwrite them.
+        let write_u32 = |buf: &mut [u8], off: usize, val: u32| {
+            if off + 4 <= buf.len() {
+                let bytes = match endianness {
+                    Endianness::Little => val.to_le_bytes(),
+                    Endianness::Big => val.to_be_bytes(),
+                };
+                buf[off..off + 4].copy_from_slice(&bytes);
+            }
+        };
+        write_u32(
+            &mut out,
+            patch.package_flags_offset,
+            header.package_flags & !PKG_STORE_COMPRESSED,
+        );
+        if let Some(off) = patch.compression_flags_offset {
+            write_u32(&mut out, off, 0);
+        }
+        if let Some(off) = patch.compressed_chunk_count_offset {
+            write_u32(&mut out, off, 0);
+        }
+
+        Ok(out)
     }
 
     /// Find an export entry by object name (case-insensitive).
@@ -125,15 +229,27 @@ impl Package {
     /// notes in `compression/mod.rs`, particularly for LZX.
     pub fn decompress_chunk(&self, chunk: &CompressedChunk, file_data: &[u8]) -> Result<Vec<u8>> {
         let codec = CompressionCodec::from_flags(self.header.compression_flags.unwrap_or(0));
-        let start = chunk.compressed_offset as usize;
-        let end = start + chunk.compressed_size.max(0) as usize;
-        let bytes = file_data
-            .get(start..end)
-            .ok_or(crate::error::ParseError::UnexpectedEof {
-                offset: start as u64,
-                needed: chunk.compressed_size.max(0) as usize,
-                available: file_data.len().saturating_sub(start),
+        let start =
+            usize::try_from(chunk.compressed_offset).map_err(|_| ParseError::InvalidData {
+                offset: 0,
+                message: format!(
+                    "negative compressed chunk offset {}",
+                    chunk.compressed_offset
+                ),
             })?;
+        let size = usize::try_from(chunk.compressed_size).map_err(|_| ParseError::InvalidData {
+            offset: start as u64,
+            message: format!("negative compressed chunk size {}", chunk.compressed_size),
+        })?;
+        let end = start.checked_add(size).ok_or(ParseError::InvalidData {
+            offset: start as u64,
+            message: "compressed chunk range overflows".into(),
+        })?;
+        let bytes = file_data.get(start..end).ok_or(ParseError::UnexpectedEof {
+            offset: start as u64,
+            needed: size,
+            available: file_data.len().saturating_sub(start),
+        })?;
         compression::decompress(codec, bytes, chunk.uncompressed_size.max(0) as usize)
     }
 }
@@ -213,5 +329,106 @@ pub(crate) mod tests {
         let mut bytes = build_minimal_ue1_package();
         bytes.truncate(bytes.len() / 2);
         assert!(Package::parse(&bytes).is_err());
+    }
+
+    #[test]
+    fn decompress_if_compressed_round_trips_le_and_be_ue3_packages() {
+        use crate::package::header::PACKAGE_FILE_TAG;
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        for big_endian in [false, true] {
+            let enc_u32 = |v: u32| -> [u8; 4] {
+                if big_endian {
+                    v.to_be_bytes()
+                } else {
+                    v.to_le_bytes()
+                }
+            };
+            let enc_i32 = |v: i32| -> [u8; 4] {
+                if big_endian {
+                    v.to_be_bytes()
+                } else {
+                    v.to_le_bytes()
+                }
+            };
+            let enc_u64 = |v: u64| -> [u8; 8] {
+                if big_endian {
+                    v.to_be_bytes()
+                } else {
+                    v.to_le_bytes()
+                }
+            };
+
+            // Build an uncompressed UE3 body starting at NameOffset: 1 name ("Core", u64 flags = 0).
+            let mut body = Vec::new();
+            body.extend_from_slice(&enc_i32(5)); // "Core\0" FString length
+            body.extend_from_slice(b"Core\0");
+            body.extend_from_slice(&enc_u64(0)); // 64-bit name flags
+
+            let mut zw = ZlibEncoder::new(Vec::new(), Compression::fast());
+            zw.write_all(&body).unwrap();
+            let zbytes = zw.finish().unwrap();
+
+            // Wrap in FCompressedChunkHeader
+            let mut chunk_blob = Vec::new();
+            chunk_blob.extend_from_slice(&enc_u32(PACKAGE_FILE_TAG));
+            chunk_blob.extend_from_slice(&enc_i32(65536));
+            chunk_blob.extend_from_slice(&enc_i32(zbytes.len() as i32));
+            chunk_blob.extend_from_slice(&enc_i32(body.len() as i32));
+            chunk_blob.extend_from_slice(&enc_i32(zbytes.len() as i32));
+            chunk_blob.extend_from_slice(&enc_i32(body.len() as i32));
+            chunk_blob.extend_from_slice(&zbytes);
+
+            let mut hdr = Vec::new();
+            hdr.extend_from_slice(&enc_u32(PACKAGE_FILE_TAG));
+            hdr.extend_from_slice(&enc_u32(512)); // ver=512, lic=0
+            let tot_pos = hdr.len();
+            hdr.extend_from_slice(&enc_i32(0)); // total_header_size placeholder
+            hdr.extend_from_slice(&enc_i32(0)); // folder_name ""
+            hdr.extend_from_slice(&enc_u32(PKG_STORE_COMPRESSED | 0x0008_0000));
+            hdr.extend_from_slice(&enc_i32(1)); // name_count
+            let name_off_pos = hdr.len();
+            hdr.extend_from_slice(&enc_i32(0)); // name_offset
+            hdr.extend_from_slice(&enc_i32(0)); // export_count
+            let exp_off_pos = hdr.len();
+            hdr.extend_from_slice(&enc_i32(0)); // export_offset
+            hdr.extend_from_slice(&enc_i32(0)); // import_count
+            let imp_off_pos = hdr.len();
+            hdr.extend_from_slice(&enc_i32(0)); // import_offset
+            let dep_off_pos = hdr.len();
+            hdr.extend_from_slice(&enc_i32(0)); // depends_offset
+            hdr.extend_from_slice(&[0u8; 16]); // guid
+            hdr.extend_from_slice(&enc_i32(1)); // generation_count
+            hdr.extend_from_slice(&enc_i32(0));
+            hdr.extend_from_slice(&enc_i32(1));
+            hdr.extend_from_slice(&enc_i32(0));
+            hdr.extend_from_slice(&enc_i32(3518));
+            hdr.extend_from_slice(&enc_i32(57));
+            hdr.extend_from_slice(&enc_u32(1)); // COMPRESS_ZLIB
+            hdr.extend_from_slice(&enc_i32(1)); // chunk_count
+            let prefix_len = hdr.len() + 16;
+            hdr.extend_from_slice(&enc_i32(prefix_len as i32)); // uncompressed_offset
+            hdr.extend_from_slice(&enc_i32(body.len() as i32)); // uncompressed_size
+            hdr.extend_from_slice(&enc_i32(prefix_len as i32)); // compressed_offset
+            hdr.extend_from_slice(&enc_i32(chunk_blob.len() as i32)); // compressed_size
+
+            let end_off = (prefix_len + body.len()) as i32;
+            hdr[tot_pos..tot_pos + 4].copy_from_slice(&enc_i32(prefix_len as i32));
+            hdr[name_off_pos..name_off_pos + 4].copy_from_slice(&enc_i32(prefix_len as i32));
+            hdr[exp_off_pos..exp_off_pos + 4].copy_from_slice(&enc_i32(end_off));
+            hdr[imp_off_pos..imp_off_pos + 4].copy_from_slice(&enc_i32(end_off));
+            hdr[dep_off_pos..dep_off_pos + 4].copy_from_slice(&enc_i32(end_off));
+            hdr.extend_from_slice(&chunk_blob);
+
+            let uncompressed = Package::decompress_if_compressed(hdr).unwrap();
+            let parsed = Package::parse(&uncompressed).unwrap();
+            assert_eq!(parsed.reverse_bytes, big_endian);
+            assert_eq!(parsed.header.version, 512);
+            assert_eq!(parsed.names.len(), 1);
+            assert_eq!(parsed.names[0].name, "Core");
+            assert_eq!(parsed.header.compressed_chunks.len(), 0);
+        }
     }
 }

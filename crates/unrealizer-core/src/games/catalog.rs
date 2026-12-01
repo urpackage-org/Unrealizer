@@ -27,6 +27,8 @@ pub enum Title {
     Uc1,
     Uc2,
     Ut3,
+    Ut3Ps3,
+    Ut3Xbox360,
     Udk,
     Ut4,
     Ue5,
@@ -416,6 +418,46 @@ pub static CATALOG: &[TitleInfo] = &[
         ],
     },
     TitleInfo {
+        title: Title::Ut3Ps3,
+        id: "ut3-ps3",
+        name: "Unreal Tournament 3 (PS3)",
+        year: 2007,
+        platform: "PS3",
+        engine: "UE3",
+        versions: "512 (big-endian, zlib)",
+        extensions: &["xxx"],
+        layout: "PS3_GAME/USRDIR/UTGAME/COOKEDPS3/*.XXX",
+        support: &[
+            s(Characters, Works, "zlib-compressed .XXX characters convert to glTF (CH_IRONGUARD_MALE_SF.XXX verified); modular parts are not assembled"),
+            s(Weapons, Partial, "zlib-compressed .XXX packages open; shared skeletal reader, weapon checks pending"),
+            s(Maps, No, "UE3 level reader not started (packages open and list)"),
+            s(StaticMeshes, No, "UE3 static mesh reader not started"),
+            s(Textures, Partial, "inline lower mips decode linearly as RSX DXT; top streamed mips are skipped"),
+            s(Sounds, No, "SoundNodeWave not read yet"),
+        ],
+        quirks: &[],
+    },
+    TitleInfo {
+        title: Title::Ut3Xbox360,
+        id: "ut3-xbox360",
+        name: "Unreal Tournament 3 (Xbox 360)",
+        year: 2008,
+        platform: "Xbox 360",
+        engine: "UE3",
+        versions: "514 (big-endian, LZX)",
+        extensions: &["xxx"],
+        layout: "UTGame/CookedXenon/*.xxx",
+        support: &[
+            s(Characters, Works, "LZX-compressed .xxx characters convert to glTF (CH_IRNM_Blaine_SF.xxx verified); modular parts are not assembled"),
+            s(Weapons, Partial, "LZX-compressed .xxx packages open; shared skeletal reader, weapon checks pending"),
+            s(Maps, No, "UE3 level reader not started (packages open and list)"),
+            s(StaticMeshes, No, "UE3 static mesh reader not started"),
+            s(Textures, No, "Xbox 360 textures are GPU-tiled/padded; untiling not yet implemented"),
+            s(Sounds, No, "SoundNodeWave not read yet"),
+        ],
+        quirks: &[],
+    },
+    TitleInfo {
         title: Title::Udk,
         id: "udk",
         name: "UDK (Unreal Development Kit)",
@@ -494,6 +536,8 @@ pub fn find(id: &str) -> Option<&'static TitleInfo> {
         "ut2k3" | "2003" => "ut2003",
         "u1" | "unrealgold" | "unreal1" => "unreal",
         "u2" => "unreal2",
+        "ut3-ps3" | "ut3ps3" => "ut3-ps3",
+        "ut3-xbox360" | "ut3-360" | "ut3xbox360" => "ut3-xbox360",
         "ue4" => "ut4",
         "ue5project" => "ue5",
         other => other,
@@ -540,8 +584,12 @@ pub fn identify_package(h: &PackageHeader, path: &Path) -> Vec<Title> {
             }
         }
         EngineGeneration::Ue3 => {
-            if v == 512 {
+            if v == 512 && ext == "xxx" {
+                vec![Title::Ut3Ps3, Title::Ut3]
+            } else if v == 512 {
                 vec![Title::Ut3]
+            } else if v == 514 {
+                vec![Title::Ut3Xbox360, Title::Ut3]
             } else if (664..=868).contains(&v) {
                 vec![Title::Udk]
             } else {
@@ -585,6 +633,8 @@ const INSTALL_MARKERS: &[(Title, &[&str])] = &[
     (Title::Unreal2, &["System/Unreal2.exe"]),
     (Title::Unreal, &["System/Unreal.exe", "System/Unreal.ini"]),
     (Title::Uc1, &["System/XBoxGame.umd"]),
+    (Title::Ut3Ps3, &["PS3_GAME/USRDIR/UTGAME/COOKEDPS3"]),
+    (Title::Ut3Xbox360, &["UTGame/CookedXenon"]),
     (
         Title::Ut3,
         &["Binaries/UT3.exe", "UTGame/Config/DefaultEngine.ini"],

@@ -185,6 +185,8 @@ enum Command {
         #[arg(long)]
         overwrite: bool,
     },
+    /// 3D print any character (posed), weapon, mesh, map or mixed character: STL / 3MF / OBJ
+    Print(commands::print::PrintArgs),
     /// Check shareable recipe files, or build a gallery page from a folder of them
     Recipe {
         #[command(subcommand)]
@@ -328,6 +330,7 @@ fn main() -> anyhow::Result<()> {
             RecipeAction::Check { files } => commands::recipe::check(&files, cli.json),
             RecipeAction::Gallery { dir, output } => commands::recipe::gallery(&dir, &output),
         },
+        Command::Print(args) => commands::print::run(&args, cli.json),
         Command::Games { paths } => commands::games::run(&paths, cli.json),
         Command::ExportTexture {
             package,

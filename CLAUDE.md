@@ -33,6 +33,7 @@ cargo run -p unrealizer-cli -- convert <Map.unr> --to gltf [--search <dir>] -o <
 cargo run -p unrealizer-cli -- export-sound <pkg> [obj] -o out.wav  # Sound/Music (UE1-5) -> WAV/OGG/module; --all -o <dir>, --wav
 cargo run -p unrealizer-cli -- pack-sound <a.wav b.ogg> --to ut99|ut2004 -o Pkg.uax  # WAV/OGG -> .uax
 cargo run -p unrealizer-cli -- mix <recipe.json> -o <out-dir> [--install <dir>]  # Character part mixer (docs/character-mixer.md)
+cargo run -p unrealizer-cli -- print <pkg|.gltf|recipe.json> [--anim A --frame N] [--height MM] [--base round] -o out.3mf  # 3D print (docs/3d-printing.md)
 cargo run -p unrealizer-cli -- games [<dir>...]                  # Detected game installs + install support
 cargo run -p unrealizer-cli -- recipe check|gallery ...          # Shareable recipes (docs/recipes/README.md)
 cargo run -p unrealizer-cli -- batch <dir> -o <out-dir> [--check] [--search <dir>]  # Whole install/mod folder -> glTF/PNG/WAV + batch-report.json (docs/batch.md)

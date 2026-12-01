@@ -22,6 +22,9 @@ Post-v1: Nanite, IoStore, ACL, UE3 material graphs.
 Prototype: character part mixer ([docs/character-mixer.md](docs/character-mixer.md)) builds a
 character from regions of others and installs glTF into UE5 projects, or UT2004 sources
 built by the game's `ucc make`; UT99/UT3/UT4 installs are blocked on their package writers.
+3D printing: `unrealizer print` and the viewer's 3D Print window turn any character
+(posed), weapon, mesh, map or mixed character into a watertight STL / 3MF / OBJ
+([docs/3d-printing.md](docs/3d-printing.md)).
 
 Cooked `.uasset` files are not editor-source. Import the companion PNG in
 UnrealEd. Limits: no UE1/2/3 package writers, no `.tfc`/`.ubulk`, no HDR IR.
@@ -65,6 +68,7 @@ cargo run --release -p unrealizer-cli -- batch <install-or-mod-dir> -o out-dir/ 
 cargo run --release -p unrealizer-viewer -- [folder|package|.gltf]  # 3D viewer
 python3 -m unittest discover blender/tests    # Blender add-on CLI layer (blender/README.md)
 cargo run -p unrealizer-cli -- mix <recipe.json> -o out-dir/ [--install <ue5-project>]  # character part mixer (prototype)
+cargo run -p unrealizer-cli -- print <pkg|.gltf|recipe.json> [--anim A --frame N] [--height 120] [--base round] -o out.3mf  # 3D printing
 cargo run -p unrealizer-cli -- games [<install-or-project-dir>...]   # detected installs + character install support
 cargo run -p unrealizer-cli -- recipe check <x.recipe.json>...      # shareable recipe ready to post? (docs/recipes)
 cargo run -p unrealizer-cli -- recipe gallery <dir> -o <dir>/index.html  # static gallery page of a recipe folder

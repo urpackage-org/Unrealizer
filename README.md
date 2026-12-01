@@ -68,6 +68,7 @@ cargo run -p unrealizer-cli -- export <pkg> -o out.gltf
 cargo run -p unrealizer-cli -- export-mesh <pkg> -o out.gltf   # or .fbx
 cargo run --release -p unrealizer-cli -- batch <install-or-mod-dir> -o out-dir/ [--check]  # convert everything, with a report (docs/batch.md)
 cargo run --release -p unrealizer-viewer -- [folder|package|.gltf]  # 3D viewer
+cargo run --release -p unrealizer-cli -- render <asset> --style neon --title "Name" -o shot.png  # showcase render (docs/viewer/photo-mode.md)
 python3 -m unittest discover blender/tests    # Blender add-on CLI layer (blender/README.md)
 cargo run -p unrealizer-cli -- mix <recipe.json> -o out-dir/ [--install <ue5-project>]  # character or weapon part mixer (prototype)
 cargo run -p unrealizer-cli -- weapon-info <pkg> [--class <C>|--asset <Mesh>]   # how a weapon splits into parts

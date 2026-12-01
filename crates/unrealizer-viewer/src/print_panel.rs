@@ -730,5 +730,6 @@ fn preview_mesh(job: &PrintJob, min_wall: f32) -> ViewMesh {
         animation_names: Vec::new(),
         morph_target_count: 0,
         skin: None,
+        spawns: Vec::new(),
     }
 }

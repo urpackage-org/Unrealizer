@@ -282,6 +282,12 @@ impl AnimPlayer {
         self.time = 0.0;
     }
 
+    /// Keep the current selection through a scene edit that did not change
+    /// the posed asset (photo mode standing it in a map, say).
+    pub fn adopt_scene(&mut self, scene: &crate::scene::Scene) {
+        self.scene_revision = Some(scene.revision());
+    }
+
     /// Advance by `dt` seconds and pose model 0. Returns true while playing.
     pub fn tick(&mut self, dt: f32, scene: &mut crate::scene::Scene) -> bool {
         if self.scene_revision != Some(scene.revision()) {

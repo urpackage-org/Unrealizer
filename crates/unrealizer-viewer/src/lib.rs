@@ -6,6 +6,7 @@
 //! - [`scene`]: renderer-agnostic meshes ([`ViewMesh`]) placed in a [`Scene`]
 //! - [`loaders`]: packages, UE1 `.3d` pairs and converted glTF → [`ViewMesh`]
 //! - [`viewport::Viewport`]: an embeddable 3D viewport widget over any [`Scene`]
+//! - [`photo`]: photo mode and scripted showcase renders
 //! - [`theme`]: the editor look, for any egui tool that wants to match it
 //! - [`print_panel::PrintPanel`]: the 3D printing export window
 //! - [`app::ViewerApp`]: the full browser + viewport + details application
@@ -16,6 +17,7 @@ pub mod browser;
 pub mod builder;
 pub mod camera;
 pub mod loaders;
+pub mod photo;
 pub mod print_panel;
 pub mod render;
 pub mod scene;

@@ -87,6 +87,13 @@ mixer from [docs/character-mixer.md](../character-mixer.md) as a panel.
 
 ![MercFemaleB with EgyptFemaleA head and arms, crouching](character-builder.png)
 
+## Photo Mode
+
+The **📷 Photo** tab makes showcase renders: shot presets, poses, styled or
+HDRI backgrounds, a map to stand in, lighting presets, bloom/outline/looks,
+titles and logos, high-res PNG. `unrealizer render` does the same from a
+script. See [photo-mode.md](photo-mode.md).
+
 ## Weapon Builder
 
 The **🔫 Weapon Builder** tab (also under Tools) is the weapon mixer from

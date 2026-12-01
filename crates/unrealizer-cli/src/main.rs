@@ -185,6 +185,9 @@ enum Command {
         #[arg(long)]
         overwrite: bool,
     },
+    /// Showcase render of an asset to PNG: pose, camera shot, background,
+    /// lighting, effects and text (see docs/viewer/photo-mode.md)
+    Render(commands::render::RenderArgs),
     /// Show how the weapon mixer splits a weapon into parts, and its fire modes
     WeaponInfo {
         /// Package with the weapon mesh or class
@@ -386,6 +389,7 @@ fn main() -> anyhow::Result<()> {
         }
         Command::Print(args) => commands::print::run(&args, cli.json),
         Command::Games { paths } => commands::games::run(&paths, cli.json),
+        Command::Render(args) => commands::render::run(&args),
         Command::Script(ScriptCommand::Extract { package, output }) => {
             commands::script::extract(&package, &output)
         }

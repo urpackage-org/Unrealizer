@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use crate::assets::common::export_class_name;
 use crate::assets::{level, ue1};
-use crate::error::Result;
+use crate::error::{ParseError, Result};
 use crate::ir::fidelity::FidelityReport;
 use crate::ir::level::poly_flags;
 use crate::ir::material::{translate_legacy_to_pbr, IrMaterial};
@@ -114,6 +114,53 @@ pub struct MapClosure {
     /// `(texture name, resolved)` per slot, for the manifest.
     pub texture_status: Vec<(String, bool)>,
     pub report: FidelityReport,
+}
+
+/// A standalone static mesh (UE2 `StaticMesh`: weapon pickups, 3rd-person
+/// props) with its slot materials resolved the way a map's are.
+pub struct StaticMeshClosure {
+    pub mesh: IrSkeletalMesh,
+    pub materials: Vec<Option<IrMaterial>>,
+    pub textures: Vec<Option<IrTexture>>,
+    /// `(texture name, resolved)` per slot, for the manifest.
+    pub texture_status: Vec<(String, bool)>,
+}
+
+/// Load the `StaticMesh` export `name` of `pkg`, following each section's
+/// material (Shader, FinalBlend, ...) to a texture in `pkg` or in packages
+/// found through `search`.
+pub fn load_static_mesh(
+    pkg: &Package,
+    data: &[u8],
+    name: &str,
+    search: &mut PackageSearch,
+) -> Result<StaticMeshClosure> {
+    let index = pkg
+        .exports
+        .iter()
+        .position(|e| {
+            e.object_name.eq_ignore_ascii_case(name) && export_class_name(pkg, e) == "StaticMesh"
+        })
+        .ok_or_else(|| ParseError::MissingExport { name: name.into() })?;
+    let mut slots = SlotTable::default();
+    let mesh = load_placed_mesh(
+        pkg,
+        data,
+        None,
+        ObjectRef::Export(index as u32),
+        search,
+        &mut slots,
+    )
+    .ok_or_else(|| ParseError::InvalidData {
+        offset: 0,
+        message: format!("could not read StaticMesh {name}"),
+    })?;
+    Ok(StaticMeshClosure {
+        mesh,
+        materials: slots.materials,
+        textures: slots.textures,
+        texture_status: slots.status,
+    })
 }
 
 /// Load a map package's level and resolve its textures and actor meshes.

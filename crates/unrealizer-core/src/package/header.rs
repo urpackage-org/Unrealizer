@@ -141,6 +141,9 @@ pub struct PackageHeader {
     pub cooker_version: Option<i32>,
     pub compression_flags: Option<u32>,
     pub compressed_chunks: Vec<CompressedChunk>,
+    /// UE4/5 `BulkDataStartOffset`: inline bulk payload offsets
+    /// (`BULKDATA_PayloadAtEndOfFile`) are relative to this. 0 for UE1-3.
+    pub bulk_data_start_offset: i64,
 }
 
 impl PackageHeader {
@@ -258,6 +261,7 @@ impl PackageHeader {
             cooker_version: None,
             compression_flags: None,
             compressed_chunks: Vec::new(),
+            bulk_data_start_offset: 0,
         };
 
         if version < 68 {
@@ -346,6 +350,7 @@ impl PackageHeader {
             cooker_version: None,
             compression_flags: None,
             compressed_chunks: Vec::new(),
+            bulk_data_start_offset: 0,
         };
 
         // Everything below is optional/tail data not required to locate the
@@ -545,6 +550,7 @@ impl PackageHeader {
             cooker_version: None,
             compression_flags: None,
             compressed_chunks: Vec::new(),
+            bulk_data_start_offset: 0,
         };
 
         Self::parse_ue4_5_tail(r, &mut header)?;
@@ -637,7 +643,7 @@ impl PackageHeader {
             r.skip(4)?; // NumTextureAllocations (CUE4Parse; dropped at -7)
         }
         r.skip(4)?; // AssetRegistryDataOffset
-        r.skip(8)?; // BulkDataStartOffset
+        header.bulk_data_start_offset = r.read_i64()?;
         r.skip(4)?; // WorldTileInfoDataOffset
         let chunk_ids = read_bounded_count(r, 4096, "chunk id")?;
         r.skip(chunk_ids * 4)?;

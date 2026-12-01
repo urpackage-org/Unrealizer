@@ -10,3 +10,5 @@ pub mod umod;
 pub use aes_key::AesKey;
 pub use pak::{PakEntry, PakFile};
 pub use iostore::{ChunkId, IoEntry, IoStore};
+pub mod vfs;
+pub use vfs::{GameFiles, LoadedPackage};

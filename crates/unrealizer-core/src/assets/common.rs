@@ -553,6 +553,7 @@ mod tests {
                 cooker_version: None,
                 compression_flags: None,
                 compressed_chunks: Vec::new(),
+                bulk_data_start_offset: 0,
             },
             names: Vec::new(),
             imports: Vec::new(),

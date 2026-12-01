@@ -1,7 +1,7 @@
 //! Character closure loading (Phase A/B).
 
-use crate::assets::common::object_name;
 use crate::assets::common::export_class_name;
+use crate::assets::common::object_name;
 use crate::assets::{ue1, ue2, ue3};
 use crate::error::Result;
 use crate::ir::closure::{CharacterClosure, CharacterSource, ClosureManifestEntry};
@@ -107,7 +107,11 @@ pub fn load_ue3_closure(
         closure.report.preserve(format!(
             "{} sockets as bone child nodes: {}",
             sockets.len(),
-            sockets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
+            sockets
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
 

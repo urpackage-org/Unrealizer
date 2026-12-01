@@ -426,7 +426,11 @@ fn build_terrains(
     report: &mut FidelityReport,
 ) -> Vec<IrSkeletalMesh> {
     let mut out = Vec::new();
-    for export in pkg.exports.iter().filter(|e| export_class_name(pkg, e) == "TerrainInfo") {
+    for export in pkg
+        .exports
+        .iter()
+        .filter(|e| export_class_name(pkg, e) == "TerrainInfo")
+    {
         match build_terrain(pkg, data, export, search, slots) {
             Some(mesh) => out.push(mesh),
             None => report.loss(
@@ -453,7 +457,9 @@ fn build_terrain(
     search: &mut PackageSearch,
     slots: &mut SlotTable,
 ) -> Option<IrSkeletalMesh> {
-    use crate::assets::common::{export_reader, read_property_list_ue12, skip_state_frame, PkgReader};
+    use crate::assets::common::{
+        export_reader, read_property_list_ue12, skip_state_frame, PkgReader,
+    };
     let map = (pkg, data);
     let mut r = export_reader(pkg, export, data).ok()?;
     skip_state_frame(&mut r, export).ok()?;
@@ -462,12 +468,17 @@ fn build_terrain(
     if prop("bHidden").is_some_and(|p| p.bool_value) {
         return None;
     }
-    let scale = prop("TerrainScale").and_then(|p| p.as_vec3()).unwrap_or([64.0; 3]);
-    let location = prop("Location").and_then(|p| p.as_vec3()).unwrap_or([0.0; 3]);
+    let scale = prop("TerrainScale")
+        .and_then(|p| p.as_vec3())
+        .unwrap_or([64.0; 3]);
+    let location = prop("Location")
+        .and_then(|p| p.as_vec3())
+        .unwrap_or([0.0; 3]);
 
     let (owner, index) = locate(None, prop("TerrainMap")?.as_object()?, map, search)?;
     let (hpkg, hdata) = package_in(owner.as_deref(), map, search)?;
-    let (w, h, heights) = crate::assets::texture::read_heightmap(hpkg, &hpkg.exports[index], hdata).ok()?;
+    let (w, h, heights) =
+        crate::assets::texture::read_heightmap(hpkg, &hpkg.exports[index], hdata).ok()?;
     let (w, h) = (w as usize, h as usize);
     if w < 2 || h < 2 {
         return None;
@@ -493,9 +504,14 @@ fn build_terrain(
     layer_props.sort_by_key(|p| p.array_index);
     for lp in layer_props {
         let mut r = PkgReader::new(&lp.value, pkg);
-        let Ok(fields) = read_property_list_ue12(&mut r, pkg) else { continue };
+        let Ok(fields) = read_property_list_ue12(&mut r, pkg) else {
+            continue;
+        };
         let field = |name: &str| fields.iter().find(|f| f.name == name);
-        let Some(texture) = field("Texture").and_then(|f| f.as_object()).filter(|o| !o.is_null()) else {
+        let Some(texture) = field("Texture")
+            .and_then(|f| f.as_object())
+            .filter(|o| !o.is_null())
+        else {
             continue;
         };
         let alpha = field("AlphaMap")
@@ -531,8 +547,16 @@ fn build_terrain(
         let (a, b, c, d) = (pos(x0, y), pos(x1, y), pos(x, y0), pos(x, y1));
         let dx = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
         let dy = [d[0] - c[0], d[1] - c[1], d[2] - c[2]];
-        let n = [dx[1] * dy[2] - dx[2] * dy[1], dx[2] * dy[0] - dx[0] * dy[2], dx[0] * dy[1] - dx[1] * dy[0]];
-        if n[2] < 0.0 { [-n[0], -n[1], -n[2]] } else { n }
+        let n = [
+            dx[1] * dy[2] - dx[2] * dy[1],
+            dx[2] * dy[0] - dx[0] * dy[2],
+            dx[0] * dy[1] - dx[1] * dy[0],
+        ];
+        if n[2] < 0.0 {
+            [-n[0], -n[1], -n[2]]
+        } else {
+            n
+        }
     };
     let layer_at = |x: usize, y: usize| -> usize {
         let mut chosen = 0;
@@ -540,7 +564,10 @@ fn build_terrain(
             let Some((aw, ah, px)) = alpha else { continue };
             let ax = ((x as f32 + 0.5) / w as f32 * *aw as f32) as usize;
             let ay = ((y as f32 + 0.5) / h as f32 * *ah as f32) as usize;
-            if px.get((ay.min(ah - 1) * aw + ax.min(aw - 1)) * 4 + 3).is_some_and(|&a| a > 127) {
+            if px
+                .get((ay.min(ah - 1) * aw + ax.min(aw - 1)) * 4 + 3)
+                .is_some_and(|&a| a > 127)
+            {
                 chosen = k;
             }
         }
@@ -573,7 +600,12 @@ fn build_terrain(
                     (mesh.vertices.len() - 1) as u32
                 })
             };
-            let (a, b, c, d) = (corner(x, y), corner(x + 1, y), corner(x, y + 1), corner(x + 1, y + 1));
+            let (a, b, c, d) = (
+                corner(x, y),
+                corner(x + 1, y),
+                corner(x, y + 1),
+                corner(x + 1, y + 1),
+            );
             // Front faces point up: in Unreal axes `(b - a) x (c - a)` must
             // point against the normal (see `build_world`).
             for tri in [[a, b, d], [a, d, c]] {

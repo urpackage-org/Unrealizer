@@ -1146,10 +1146,16 @@ mod tests {
             doc.bin[off..off + size].to_vec()
         };
         let j = read(prim["JOINTS_0"].as_u64().unwrap(), 8);
-        let joints: Vec<u16> = j.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let joints: Vec<u16> = j
+            .chunks(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
         assert_eq!(joints, vec![1, 2, 3, 4]);
         let w = read(prim["WEIGHTS_0"].as_u64().unwrap(), 16);
-        let weights: Vec<f32> = w.chunks(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let weights: Vec<f32> = w
+            .chunks(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
         assert!((weights.iter().sum::<f32>() - 1.0).abs() < 1e-6);
         assert!((weights[0] - 0.4 / 0.65).abs() < 1e-6);
     }
@@ -1166,7 +1172,12 @@ mod tests {
                 m[2] * v[0] + m[6] * v[1] + m[10] * v[2],
             ]
         };
-        for rotator in [[0, 16384, 0], [4000, -9000, 1200], [16384, 0, 0], [0, 0, -16384]] {
+        for rotator in [
+            [0, 16384, 0],
+            [4000, -9000, 1200],
+            [16384, 0, 0],
+            [0, 0, -16384],
+        ] {
             let axes = crate::ir::math::rotator_axes(rotator[0], rotator[1], rotator[2]);
             let q = rotator_to_gltf_quat(rotator);
             for v in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
@@ -1174,7 +1185,10 @@ mod tests {
                 let want = [u[0], u[2], u[1]];
                 let got = rot_q(q, [v[0], v[2], v[1]]);
                 for k in 0..3 {
-                    assert!((want[k] - got[k]).abs() < 1e-5, "{rotator:?} {v:?}: {got:?} != {want:?}");
+                    assert!(
+                        (want[k] - got[k]).abs() < 1e-5,
+                        "{rotator:?} {v:?}: {got:?} != {want:?}"
+                    );
                 }
             }
         }

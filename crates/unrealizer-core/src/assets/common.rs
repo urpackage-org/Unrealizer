@@ -84,10 +84,7 @@ impl<'a> PkgReader<'a> {
         if pos > self.r.len() as u64 {
             return Err(ParseError::InvalidData {
                 offset: self.r.position(),
-                message: format!(
-                    "seek past end of buffer (0x{pos:X} > 0x{:X})",
-                    self.r.len()
-                ),
+                message: format!("seek past end of buffer (0x{pos:X} > 0x{:X})", self.r.len()),
             });
         }
         self.r.seek(pos);
@@ -96,12 +93,14 @@ impl<'a> PkgReader<'a> {
 
     /// Skip `n` bytes.
     pub fn skip(&mut self, n: u64) -> Result<()> {
-        let target = self.r.position().checked_add(n).ok_or_else(|| {
-            ParseError::InvalidData {
+        let target = self
+            .r
+            .position()
+            .checked_add(n)
+            .ok_or_else(|| ParseError::InvalidData {
                 offset: self.r.position(),
                 message: "skip overflow".to_string(),
-            }
-        })?;
+            })?;
         self.seek(target)
     }
 
@@ -227,15 +226,19 @@ pub fn export_reader<'a>(
 ) -> Result<PkgReader<'a>> {
     let start = export.serial_offset.max(0) as usize;
     let size = export.serial_size.max(0) as usize;
-    let end = start.checked_add(size).ok_or_else(|| ParseError::InvalidData {
-        offset: start as u64,
-        message: "export size overflow".to_string(),
-    })?;
-    let bytes = data.get(start..end).ok_or_else(|| ParseError::UnexpectedEof {
-        offset: start as u64,
-        needed: size,
-        available: data.len().saturating_sub(start),
-    })?;
+    let end = start
+        .checked_add(size)
+        .ok_or_else(|| ParseError::InvalidData {
+            offset: start as u64,
+            message: "export size overflow".to_string(),
+        })?;
+    let bytes = data
+        .get(start..end)
+        .ok_or_else(|| ParseError::UnexpectedEof {
+            offset: start as u64,
+            needed: size,
+            available: data.len().saturating_sub(start),
+        })?;
     Ok(PkgReader::new(bytes, pkg))
 }
 
@@ -296,12 +299,12 @@ pub fn ensure_count(count: i32, what: &str) -> Result<usize> {
 
 /// Skip `count` fixed-size array items of `item_size` bytes.
 pub fn skip_fixed(r: &mut PkgReader<'_>, count: i32, item_size: u64) -> Result<()> {
-    let total = (count as u64).checked_mul(item_size).ok_or_else(|| {
-        ParseError::InvalidData {
+    let total = (count as u64)
+        .checked_mul(item_size)
+        .ok_or_else(|| ParseError::InvalidData {
             offset: r.pos(),
             message: "fixed array size overflow".to_string(),
-        }
-    })?;
+        })?;
     r.skip(total)
 }
 
@@ -414,7 +417,9 @@ impl Ue12Property {
     /// Three little-endian f32s (`Vector`, `Scale` heads, ...).
     pub fn as_vec3(&self) -> Option<[f32; 3]> {
         let f = |i: usize| -> Option<f32> {
-            Some(f32::from_le_bytes(self.value.get(i * 4..i * 4 + 4)?.try_into().ok()?))
+            Some(f32::from_le_bytes(
+                self.value.get(i * 4..i * 4 + 4)?.try_into().ok()?,
+            ))
         };
         Some([f(0)?, f(1)?, f(2)?])
     }
@@ -422,7 +427,9 @@ impl Ue12Property {
     /// `Rotator`: pitch, yaw, roll as i32.
     pub fn as_rotator(&self) -> Option<[i32; 3]> {
         let f = |i: usize| -> Option<i32> {
-            Some(i32::from_le_bytes(self.value.get(i * 4..i * 4 + 4)?.try_into().ok()?))
+            Some(i32::from_le_bytes(
+                self.value.get(i * 4..i * 4 + 4)?.try_into().ok()?,
+            ))
         };
         Some([f(0)?, f(1)?, f(2)?])
     }
@@ -477,7 +484,11 @@ pub fn read_property_list_ue12(r: &mut PkgReader<'_>, pkg: &Package) -> Result<V
         let (value, bool_value) = if type_id == PROP_BOOL {
             (Vec::new(), is_array)
         } else {
-            (r.read_bytes(ensure_count(data_size, "property size")?)?.to_vec(), false)
+            (
+                r.read_bytes(ensure_count(data_size, "property size")?)?
+                    .to_vec(),
+                false,
+            )
         };
         props.push(Ue12Property {
             name,

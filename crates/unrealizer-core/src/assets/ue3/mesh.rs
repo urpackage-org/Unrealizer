@@ -114,7 +114,12 @@ pub(super) fn parse_skeletal_mesh(
 /// A `SkeletalMeshSocket` export: `SocketName`, `BoneName`,
 /// `RelativeLocation` (FVector) and `RelativeRotation` (FRotator, 65536 units
 /// per turn). Sockets on bones the skeleton lacks are dropped.
-fn read_socket(pkg: &Package, data: &[u8], reference: i32, skeleton: &IrSkeleton) -> Option<IrSocket> {
+fn read_socket(
+    pkg: &Package,
+    data: &[u8],
+    reference: i32,
+    skeleton: &IrSkeleton,
+) -> Option<IrSocket> {
     let export = pkg.exports.get(usize::try_from(reference - 1).ok()?)?;
     let mut r = export_reader(pkg, export, data).ok()?;
     props::skip_net_index(&mut r).ok()?;
@@ -193,7 +198,11 @@ fn read_ref_skeleton(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<RawBone
         // UE3 stores non-root bind rotations inverted relative to the UE1/2
         // convention the IR (and UE3 animation keys) use; UEViewer flips W
         // for every bone but the root (USkeletalMesh3::ConvertMesh).
-        let w = if i == 0 { orientation.w } else { -orientation.w };
+        let w = if i == 0 {
+            orientation.w
+        } else {
+            -orientation.w
+        };
         bones.push(RawBone {
             name,
             parent,
@@ -376,11 +385,7 @@ fn read_chunk(r: &mut PkgReader<'_>) -> Result<RawChunk> {
     } else {
         (rigid as i32, soft as i32)
     };
-    let _max_influences = if r.version >= 362 {
-        r.read_i32()?
-    } else {
-        4
-    };
+    let _max_influences = if r.version >= 362 { r.read_i32()? } else { 4 };
 
     Ok(RawChunk {
         first_vertex,

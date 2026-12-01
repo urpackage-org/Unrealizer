@@ -115,7 +115,9 @@ pub(super) fn parse_animations(
         } else if tag.name.eq_ignore_ascii_case("bAnimRotationOnly") {
             let _ = props::read_bool_value(&tag)?;
         } else if tag.name.eq_ignore_ascii_case("UseTranslationBoneNames")
-            || tag.name.eq_ignore_ascii_case("ForceMeshTranslationBoneNames")
+            || tag
+                .name
+                .eq_ignore_ascii_case("ForceMeshTranslationBoneNames")
         {
             let _ = props::read_fname_array(&mut r, pkg, &tag)?;
         } else if tag.name.eq_ignore_ascii_case("PreviewSkelMeshName") {
@@ -171,7 +173,10 @@ fn parse_sequence(
             num_frames = props::read_i32_value(&mut r, &tag)?;
         } else if tag.name.eq_ignore_ascii_case("RateScale") {
             rate_scale = props::read_f32_value(&mut r, &tag)?;
-        } else if tag.name.eq_ignore_ascii_case("TranslationCompressionFormat") {
+        } else if tag
+            .name
+            .eq_ignore_ascii_case("TranslationCompressionFormat")
+        {
             trans_format = acf_from(&props::read_enum_value(&mut r, pkg, &tag)?)?;
         } else if tag.name.eq_ignore_ascii_case("RotationCompressionFormat") {
             rot_format = acf_from(&props::read_enum_value(&mut r, pkg, &tag)?)?;

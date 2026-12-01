@@ -133,7 +133,9 @@ pub(super) fn parse_skeletal_mesh(
         let _collapse_wedge = read_u16_tlazy(&mut r)?;
         let _f1c8 = read_u16_tlazy(&mut r)?;
 
-        build_mesh(export, skeleton, points, wedges, triangles, influences, materials, textures)
+        build_mesh(
+            export, skeleton, points, wedges, triangles, influences, materials, textures,
+        )
     };
 
     // Deferred collision/physics tail (AuthKey, KarmaProps, BoundingSpheres,
@@ -321,13 +323,13 @@ fn read_lod_models(r: &mut PkgReader<'_>) -> Result<()> {
         skip_fixed(r, rigid, 18)?;
         skip_raw_index_buffer(r)?; // SoftIndices
         skip_raw_index_buffer(r)?; // RigidIndices
-        // FSkinVertexStream: Revision, f18, f1C, Verts.
+                                   // FSkinVertexStream: Revision, f18, f1C, Verts.
         let _revision = r.read_i32()?;
         let _f18 = r.read_i32()?;
         let _f1c = r.read_i32()?;
         let verts = r.read_array_count()?;
         skip_fixed(r, verts, 32)?; // FAnimMeshVertex = Pos + Norm + UV(float)
-        // TLazyArrays.
+                                   // TLazyArrays.
         let inf = read_lazy_count(r)?;
         skip_fixed(r, inf, 8)?; // FVertInfluence
         let wedges = read_lazy_count(r)?;
@@ -379,7 +381,11 @@ fn build_mesh(
         }
     }
     for list in &mut per_point {
-        list.sort_by(|a, b| b.weight.partial_cmp(&a.weight).unwrap_or(std::cmp::Ordering::Equal));
+        list.sort_by(|a, b| {
+            b.weight
+                .partial_cmp(&a.weight)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         list.truncate(8);
     }
 

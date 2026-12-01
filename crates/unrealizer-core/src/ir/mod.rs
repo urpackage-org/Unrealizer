@@ -6,22 +6,22 @@ pub mod character;
 pub mod closure;
 pub mod fidelity;
 pub mod level;
-pub mod math;
 pub mod material;
+pub mod math;
 pub mod mesh;
 pub mod skeleton;
 pub mod sound;
 pub mod texture;
 
 pub use animation::{IrAnimNotify, IrAnimSequence, IrBoneTrack};
-pub use sound::{IrSound, TrackerFormat};
 pub use character::IrCharacter;
 pub use closure::CharacterClosure;
-pub use level::{IrActor, IrBspPoly, IrLevel};
 pub use fidelity::{FidelityDecision, FidelityReport, FidelitySeverity};
+pub use level::{IrActor, IrBspPoly, IrLevel};
 pub use mesh::{
     IrInfluence, IrMeshMaterial, IrMeshSection, IrMorphSequence, IrMorphTarget, IrSkeletalMesh,
     IrSocket, IrVertex,
 };
 pub use skeleton::{IrBone, IrSkeleton};
+pub use sound::{IrSound, TrackerFormat};
 pub use texture::{IrTexture, IrTextureMip};

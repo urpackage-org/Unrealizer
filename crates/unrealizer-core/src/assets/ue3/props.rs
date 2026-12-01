@@ -158,7 +158,11 @@ pub fn read_enum_value(r: &mut PkgReader<'_>, pkg: &Package, tag: &PropTag) -> R
 }
 
 /// Read a `TArray<FName>` property.
-pub fn read_fname_array(r: &mut PkgReader<'_>, pkg: &Package, tag: &PropTag) -> Result<Vec<String>> {
+pub fn read_fname_array(
+    r: &mut PkgReader<'_>,
+    pkg: &Package,
+    tag: &PropTag,
+) -> Result<Vec<String>> {
     if !tag.is_type("ArrayProperty") {
         return Err(bad_type(tag, "ArrayProperty"));
     }

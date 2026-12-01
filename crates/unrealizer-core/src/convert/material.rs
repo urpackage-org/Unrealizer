@@ -7,7 +7,7 @@
 use std::ops::Not;
 
 pub use crate::ir::material::{
-    BlendMode, IrMaterial, MaterialDomain, MaterialTextureRole, translate_legacy_to_pbr,
+    translate_legacy_to_pbr, BlendMode, IrMaterial, MaterialDomain, MaterialTextureRole,
 };
 
 /// Basic fidelity summary a converter or GUI can surface to a user.

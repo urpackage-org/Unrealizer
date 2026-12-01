@@ -184,7 +184,8 @@ fn read_bulk_payload(r: &mut BinaryReader) -> Result<Option<Vec<u8>>> {
         return decompress_ue3_chunk(&raw, element_count as usize, CompressionCodec::Lzo).map(Some);
     }
     if flags & BULKDATA_COMPRESSED_ZLIB != 0 {
-        return decompress_ue3_chunk(&raw, element_count as usize, CompressionCodec::Zlib).map(Some);
+        return decompress_ue3_chunk(&raw, element_count as usize, CompressionCodec::Zlib)
+            .map(Some);
     }
     Ok(Some(raw))
 }

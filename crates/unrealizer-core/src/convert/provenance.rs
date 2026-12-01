@@ -45,7 +45,11 @@ impl Provenance {
 
     /// Best-effort provenance from a real parsed package and the name the
     /// convert path routed on.
-    pub fn from_package(source: impl Into<String>, pkg: &crate::package::Package, routed_name: &str) -> Self {
+    pub fn from_package(
+        source: impl Into<String>,
+        pkg: &crate::package::Package,
+        routed_name: &str,
+    ) -> Self {
         let name = routed_name.to_string();
         let engine = Some(pkg.header.generation.to_string());
         let class = pkg

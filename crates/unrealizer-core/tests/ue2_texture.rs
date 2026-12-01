@@ -194,15 +194,7 @@ fn red_dxt1_block() -> [u8; 8] {
 
 fn build_package() -> Vec<u8> {
     let names = [
-        "None",
-        "Engine",
-        "Class",
-        "Texture",
-        "Palette",
-        "MyDxt",
-        "MyP8",
-        "MyPal",
-        "MyGray",
+        "None", "Engine", "Class", "Texture", "Palette", "MyDxt", "MyP8", "MyPal", "MyGray",
         "Format",
     ];
 
@@ -254,7 +246,10 @@ fn build_package() -> Vec<u8> {
 fn reads_ue2_textures_into_ir() {
     let data = build_package();
     let pkg = Package::parse(&data).expect("parse package");
-    assert_eq!(pkg.header.generation, unrealizer_core::package::EngineGeneration::Ue2);
+    assert_eq!(
+        pkg.header.generation,
+        unrealizer_core::package::EngineGeneration::Ue2
+    );
 
     // Only the three Texture exports are read; the UPalette is skipped.
     let textures = ue2::read_all_textures(&pkg, &data).expect("read textures");
@@ -281,7 +276,12 @@ fn reads_ue2_textures_into_ir() {
     let dxt = &textures[0];
     assert_eq!(dxt.name, "MyDxt");
     assert_eq!((dxt.width, dxt.height), (4, 4));
-    assert!(dxt.base().unwrap().pixels.chunks_exact(4).all(|px| px == [255, 0, 0, 255]));
+    assert!(dxt
+        .base()
+        .unwrap()
+        .pixels
+        .chunks_exact(4)
+        .all(|px| px == [255, 0, 0, 255]));
 
     // P8: indices [0,1,2,3] through the palette.
     let p8 = &textures[1];

@@ -77,6 +77,10 @@ pub fn read_anim_set(
 
 /// The `TrackBoneNames` of one `AnimSet` export (the bones its sequences
 /// animate, in track order).
-pub fn anim_set_track_bones(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Result<Vec<String>> {
+pub fn anim_set_track_bones(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+) -> Result<Vec<String>> {
     anim::track_bone_names(pkg, export, data)
 }

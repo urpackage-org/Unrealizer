@@ -1040,9 +1040,13 @@ fn convert_to_gltf_writes_a_ue1_weapon_folder() {
     );
 
     let gltf: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(out_dir.join("GL1st.gltf")).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(out_dir.join("GL1st.gltf")).unwrap())
+            .unwrap();
     assert_eq!(gltf["animations"].as_array().unwrap().len(), 8);
-    assert_eq!(gltf["animations"][0]["channels"][0]["target"]["path"], "weights");
+    assert_eq!(
+        gltf["animations"][0]["channels"][0]["target"]["path"],
+        "weights"
+    );
     assert_eq!(gltf["images"].as_array().unwrap().len(), 4);
     assert!(out_dir.join("textures/JGL1st1.png").is_file());
 }
@@ -1051,7 +1055,8 @@ fn convert_to_gltf_writes_a_ue1_weapon_folder() {
 fn convert_to_gltf_writes_a_ue1_map_folder() {
     // A shipped UT99 map (one room, 19 actors); its textures live in
     // packages that are not in test-assets, so they are reported unresolved.
-    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue1/UT-Logo-Map.unr");
+    let source =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue1/UT-Logo-Map.unr");
     let out_dir = temp_file("logo-map-gltf");
     let _ = std::fs::remove_dir_all(&out_dir);
 
@@ -1062,13 +1067,18 @@ fn convert_to_gltf_writes_a_ue1_map_folder() {
         .arg(&out_dir)
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let summary: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(summary["bsp_triangles"], 37);
     assert_eq!(summary["actors"], 19);
 
     let gltf: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(out_dir.join("UT-Logo-Map.gltf")).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(out_dir.join("UT-Logo-Map.gltf")).unwrap())
+            .unwrap();
     assert_eq!(gltf["nodes"][0]["children"].as_array().unwrap().len(), 20);
     let manifest: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(out_dir.join("map.json")).unwrap()).unwrap();

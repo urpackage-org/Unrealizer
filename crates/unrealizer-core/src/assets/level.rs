@@ -330,6 +330,9 @@ pub fn read_model_polys(
         if ue2 {
             r.skip(16)?; // ExclusiveSphereBound
         }
+        if pkg.header.is_unreal2() {
+            r.skip(16)?; // Unreal II: 16 more bytes (zero in the samples)
+        }
         r.skip(2)?; // iZone[2] (bytes)
         let num_vertices = r.read_u8()?;
         r.skip(8)?; // iLeaf[2]

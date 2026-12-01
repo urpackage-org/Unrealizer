@@ -53,7 +53,8 @@ pub(super) fn parse_static_mesh(
     let _bounds = crate::assets::common::read_fbox(&mut r)?;
     let _sphere = crate::assets::common::read_fsphere(&mut r)?;
 
-    if r.version < 112 {
+    // Unreal II (version 110) already writes the version-112 layout.
+    if r.version < 112 && !pkg.header.is_unreal2() {
         return Err(ParseError::Unsupported(format!(
             "UE2 StaticMesh for package version {} (< 112) is not supported yet",
             r.version

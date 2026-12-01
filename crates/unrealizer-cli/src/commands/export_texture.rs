@@ -2,14 +2,17 @@ use std::path::Path;
 
 use anyhow::{anyhow, bail, Context};
 use unrealizer_core::assets;
+use unrealizer_core::assets::common::export_class_name;
+use unrealizer_core::assets::ue45;
 use unrealizer_core::export::texture as texture_export;
 use unrealizer_core::ir::IrTexture;
 use unrealizer_core::package::{EngineGeneration, Package};
 
 /// Export a texture from a package to PNG/TGA/EXR.
 ///
-/// Without `object`, the first `UTexture` export is exported (UE1/UE2 only;
-/// UE3/UE4/UE5 require an explicit export name or index). With `--all`, every
+/// Without `object`, the first texture export is exported (UE1/UE2/UE4/UE5;
+/// UE3 requires an explicit export name or index). UE4/UE5 mips stored in a
+/// sibling `.ubulk` are read from it. With `--all`, every
 /// texture export is written as `<name>.png` into the `output` directory
 /// (UE1/UE2 only). `--mip` selects which mip level to write (0 = base).
 pub fn run(
@@ -33,6 +36,19 @@ pub fn run(
     }
 
     let texture = match (object, package.header.generation) {
+        (name, EngineGeneration::Ue4 | EngineGeneration::Ue5) => {
+            let export = match name {
+                Some(n) => &package.exports[resolve_export(&package, n)?],
+                None => package
+                    .exports
+                    .iter()
+                    .find(|e| export_class_name(&package, e) == "Texture2D")
+                    .context("no Texture2D export in this package")?,
+            };
+            let ubulk = std::fs::read(package_path.with_extension("ubulk")).ok();
+            ue45::texture::read_texture(&package, export, &raw, ubulk.as_deref())
+                .with_context(|| format!("failed to decode texture {:?}", export.object_name))?
+        }
         (Some(name), _) => {
             let index = resolve_export(&package, name)?;
             assets::read_texture(&raw, &package, index)

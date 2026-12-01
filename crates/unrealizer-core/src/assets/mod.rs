@@ -33,7 +33,14 @@ pub fn read_texture(data: &[u8], package: &Package, export_index: usize) -> Resu
         }
         EngineGeneration::Ue3 => ue3::texture::read_texture(data, package, export_index),
         EngineGeneration::Ue4 | EngineGeneration::Ue5 => {
-            ue4::texture::read_texture(data, package, export_index)
+            let export = package.exports.get(export_index).ok_or(
+                crate::error::ParseError::IndexOutOfRange {
+                    offset: 0,
+                    index: export_index as i64,
+                    len: package.exports.len(),
+                },
+            )?;
+            ue45::texture::read_texture(package, export, data, None)
         }
     }
 }

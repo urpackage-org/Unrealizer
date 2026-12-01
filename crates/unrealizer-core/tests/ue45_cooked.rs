@@ -159,3 +159,26 @@ fn ue418_skeletal_mesh_to_ir() {
         assert!((l - 1.0).abs() < 0.05, "normal {:?}", v.normal);
     }
 }
+
+#[test]
+fn ue51_textures_to_ir() {
+    use unrealizer_core::assets::ue45::texture::read_texture;
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_default(Some(ue(5, 1)));
+    set_default_path(asset("ue5/cooked/Clay/Clay.usmap"));
+    for name in ["T_Default_Material_Grid_M", "T_Sky_Blue"] {
+        let p = asset(&format!("ue5/cooked/Clay/{name}.uasset"));
+        if !p.is_file() {
+            return;
+        }
+        let (pkg, data) = Package::open(&p).unwrap();
+        let e = pkg
+            .exports
+            .iter()
+            .find(|e| export_class_name(&pkg, e) == "Texture2D")
+            .unwrap();
+        let t = read_texture(&pkg, e, &data, None).unwrap();
+        println!("{name}: {} mips, top {}x{}", t.mips.len(), t.mips[0].width, t.mips[0].height);
+        assert!(t.mips[0].width >= 64);
+    }
+}

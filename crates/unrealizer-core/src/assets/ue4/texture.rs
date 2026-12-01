@@ -132,7 +132,7 @@ fn read_bulk_data<'a>(r: &mut BinaryReader<'a>) -> Result<&'a [u8]> {
     }
 }
 
-fn format_from_pixel_format_string(s: &str) -> Option<TextureFormat> {
+pub(crate) fn format_from_pixel_format_string(s: &str) -> Option<TextureFormat> {
     match s {
         "PF_G8" => Some(TextureFormat::G8),
         "PF_B8G8R8A8" | "PF_A8R8G8B8" => Some(TextureFormat::Bgra8),
@@ -173,7 +173,7 @@ fn format_from_pixel_format_string(s: &str) -> Option<TextureFormat> {
     }
 }
 
-fn expected_mip_bytes(format: TextureFormat, width: u32, height: u32) -> usize {
+pub(crate) fn expected_mip_bytes(format: TextureFormat, width: u32, height: u32) -> usize {
     let (w, h) = (width as usize, height as usize);
     match format {
         TextureFormat::G8 => w * h,

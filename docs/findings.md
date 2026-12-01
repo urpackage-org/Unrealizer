@@ -516,6 +516,11 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
 - **UT3 Console Audio (`SoundNodeWave` PS3 `.msf` & Xbox 360 `.xma`, 2026-12-01)**:
   - PS3 `SoundNodeWave` stores Sony MSF (`MSF\x02...`), decoded directly to 16-bit PCM WAV via `ffmpeg`.
   - Xbox 360 `SoundNodeWave` stores a 12-byte big-endian `(fmt_sz, seek_sz, data_sz)` header, big-endian `XMA2WAVEFORMAT` (`fmt_sz >= 44`: version 3 or 4, `num_streams`, `loop_count`, `sample_rate`, `avg_bps`, `block_size`, `samples_encoded`, `block_count`, `channels`), seek table, and raw XMA2 payload. Repacking into a 52-byte little-endian `WAVE_FORMAT_XMA2` (`0x0166`) `RIFF/WAVE` lets `ffmpeg` decode directly to 16-bit PCM WAV. Verified 28/28 voice lines on both PS3 `DM-DECK_LOC_INT.XXX` and Xbox 360 `DM-Deck_LOC_int.xxx`.
+- **Console Linear-Load Maps (UT99 PS2 `.lin`, UT99 Dreamcast `*_DC.DAT`, UC1 Xbox `.lin`, 2026-12-01)**:
+  - Package 0 inside linear-load streams stores its Name, Import, and Export tables sequentially right after the summary header (`Package::parse_sequential`), while export `serial_offset` values remain PC-side offsets unusable inside the stream.
+  - World `UModel` BSP starts with `None` + 41 zero bytes (`FBox` + `FSphere`) followed by `Vectors`, `Points`, `Nodes`, `Surfs`, and `Verts`.
+  - In UT99 PS2 `.lin`, lazy dependency preloads (e.g. `Fire.WetTexture` / `hubeffects`) inject dependency package/class data mid-`FBspSurf` immediately after `Texture` (`ObjectRef`), occasionally on the very last surface (`dom-osiris.lin` surf 209/210). Resyncing requires checking either subsequent surfaces (`min(6, remaining)`) or, when `< 6` remain, matching the immediately following `Verts` header with `nvt >= max_vp` computed from `Nodes`. Verified **54/54** UT99 PS2 `.lin` maps (`dm-deck16.lin` = 4,531 tris / 28/28 textures, `dm-hood.lin` = 2,343 tris / 20/20 textures).
+  - UC1 `.lin` files frame chunks as `[u32 raw_size][u32 comp_size][zlib 0x78 ...]`, store `u16`-length names (`uses_uc1_names()`), and follow UE2 `FBspNode`/`FBspSurf` layouts (`TexPanner`/`Cubemap` material refs included). Verified **32/32** playable UC1 `.lin` maps (`BR-*`, `CTF-*`, `DM-*`, `DOM-*`).
 
 ## glTF hand-off
 

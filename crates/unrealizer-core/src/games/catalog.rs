@@ -249,7 +249,7 @@ pub static CATALOG: &[TitleInfo] = &[
         support: &[
             s(Characters, Works, "BOTPACK.U LodMeshes use Secret Level's triangle strips + bit-15 delta vertex stream; convert to glTF"),
             s(Weapons, Works, "same stripped/compressed LodMesh format in BOTPACK.U"),
-            s(Maps, Partial, "standalone .UNR maps (DM_BARRICADE_DC, DOM_HOOD_DC) convert to glTF; .DAT maps are interleaved linear-load streams (not read yet)"),
+            s(Maps, Partial, "standalone .UNR maps (DM_BARRICADE_DC, DOM_HOOD_DC) and *_DC.DAT linear-load stream world BSP convert to glTF (placed actors inside .DAT omitted)"),
             s(StaticMeshes, No, "UE1 has no static meshes"),
             s(Textures, Partial, ".UTX mipmaps wrap Sega PowerVR PVRT (VQ/Twiddled/Rectangle ARGB1555/RGB565/ARGB4444); palette/YUV/small-VQ are not implemented"),
             s(Sounds, Works, ".U sounds (1-ch RIFF/WAVE Yamaha AICA ADPCM) and standalone VOICE*/*.ADX export to 16-bit PCM WAV"),
@@ -274,7 +274,7 @@ pub static CATALOG: &[TitleInfo] = &[
         support: &[
             s(Characters, Partial, "unpack the .UMD, then convert as UT99; Epic's PS2 ActorX drop is the better source for skeletal bodies"),
             s(Weapons, Partial, "unpack the .UMD, then convert as UT99"),
-            s(Maps, No, ".lin streams are not read yet"),
+            s(Maps, Works, "world BSP in .lin linear-load streams converts to glTF (54/54 maps verified; pass --search <UT99 Textures> for skins, placed actors omitted)"),
             s(StaticMeshes, No, "UE1 has no static meshes"),
             s(Textures, Partial, "standalone packages work after unpack; textures inside .lin need the UT99 project's ps2_textures.py"),
             s(Sounds, Partial, "unpack the .UMD first"),
@@ -350,7 +350,7 @@ pub static CATALOG: &[TitleInfo] = &[
         support: &[
             s(Characters, Works, "unpack XBoxGame.umd, then convert the .ukx (7/7 real packages pass)"),
             s(Weapons, Partial, "unpack XBoxGame.umd (as characters)"),
-            s(Maps, No, "maps live in .lin load streams"),
+            s(Maps, Partial, "world BSP in chunked-zlib .lin linear-load streams converts to glTF (32/32 playable maps verified); placed StaticMeshActors in .lin not yet"),
             s(StaticMeshes, Partial, "open and list"),
             s(Textures, Works, "the top mip is often empty; the first mip with data is exported"),
             s(Sounds, No, "audio is in XACT .xwb/.xsb banks"),

@@ -323,21 +323,21 @@ fn class_tail_ends_at(pkg: &Package, bytes: &[u8], x: usize) -> bool {
     false
 }
 
-struct BspNode {
-    i_vert_pool: i32,
-    i_surf: i32,
-    num_vertices: u8,
+pub(crate) struct BspNode {
+    pub(crate) i_vert_pool: i32,
+    pub(crate) i_surf: i32,
+    pub(crate) num_vertices: u8,
 }
 
-struct BspSurf {
-    texture: ObjectRef,
-    poly_flags: u32,
-    p_base: i32,
-    v_normal: i32,
-    v_texture_u: i32,
-    v_texture_v: i32,
-    pan_u: i16,
-    pan_v: i16,
+pub(crate) struct BspSurf {
+    pub(crate) texture: ObjectRef,
+    pub(crate) poly_flags: u32,
+    pub(crate) p_base: i32,
+    pub(crate) v_normal: i32,
+    pub(crate) v_texture_u: i32,
+    pub(crate) v_texture_v: i32,
+    pub(crate) pan_u: i16,
+    pub(crate) pan_v: i16,
 }
 
 /// Read a UE1 (all versions) or UE2 `UModel` and return its node polygons.
@@ -533,7 +533,7 @@ fn read_legacy_model_polys(
     assemble_bsp_polys(&vectors, &points, &nodes, &surfs, &vert_points)
 }
 
-fn assemble_bsp_polys(
+pub(crate) fn assemble_bsp_polys(
     vectors: &[[f32; 3]],
     points: &[[f32; 3]],
     nodes: &[BspNode],

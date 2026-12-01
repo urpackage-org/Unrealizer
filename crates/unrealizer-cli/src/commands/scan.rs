@@ -245,9 +245,62 @@ pub(crate) fn scan_file(path: &Path) -> anyhow::Result<FileReport> {
             return Ok(report);
         }
         FileKind::LinearLoad => {
-            report.advice.push(
-                "This is a console load stream (.lin or Dreamcast .dat): the bytes a console game read while loading a level. For Unreal Championship, characters are in System/XBoxGame.umd; for UT99 PS2 skins are in PSX2SHIP.UMD; for UT99 Dreamcast use standalone .UNR/.U/.UTX/.PVR/.ADX files.".into(),
-            );
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let Ok(raw) = std::fs::read(path) else {
+                report.advice.push(
+                    "Console linear-load stream (.lin or Dreamcast .dat), but could not read its bytes.".into(),
+                );
+                return Ok(report);
+            };
+            let is_uc1 = unrealizer_core::assets::linear::is_uc1_chunked_zlib(&raw);
+            let summary = unrealizer_core::assets::linear::inspect_linear(&raw);
+            let title = if is_uc1 {
+                Title::Uc1
+            } else if ext == "dat" {
+                Title::Ut99Dreamcast
+            } else {
+                Title::Ut99Ps2
+            };
+            report.games.push(catalog::info(title).name);
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("map");
+            let out_arg = format!("{stem}_map/");
+            let out_quoted = if out_arg.contains(' ') {
+                format!("\"{out_arg}\"")
+            } else {
+                out_arg
+            };
+            match summary {
+                Ok(s) => {
+                    report.engine = Some(s.generation.to_string());
+                    report.version =
+                        Some(format!("{} (licensee {})", s.version, s.licensee_version));
+                    if s.has_level {
+                        report.groups.push(Group {
+                            kind: "Maps",
+                            names: vec![s.level_name.unwrap_or_else(|| stem.to_string())],
+                            how: format!("unrealizer convert {p} --to gltf -o {out_quoted}"),
+                        });
+                        report.advice.push(format!(
+                            "Console linear-load map stream ({} exports in package 0). Convert its BSP to glTF:\n    unrealizer convert {p} --to gltf -o {out_quoted}\n  Pass `--search <textures_dir>` to resolve external textures.",
+                            s.export_count
+                        ));
+                    } else {
+                        report.advice.push(format!(
+                            "Shared console linear-load stream ({} exports in package 0, no Level). For Unreal Championship characters unpack System/XBoxGame.umd; for UT99 PS2 skins unpack PSX2SHIP.UMD.",
+                            s.export_count
+                        ));
+                    }
+                }
+                Err(e) => {
+                    report.advice.push(format!(
+                        "Console linear-load stream (.lin or Dreamcast .dat). Could not inspect Package 0 tables ({e}); try passing a map .lin or unpacking System/XBoxGame.umd / PSX2SHIP.UMD."
+                    ));
+                }
+            }
             return Ok(report);
         }
         FileKind::Pvr => {

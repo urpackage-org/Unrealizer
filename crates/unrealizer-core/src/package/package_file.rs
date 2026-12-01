@@ -54,6 +54,46 @@ impl Package {
         })
     }
 
+    /// Parses a package whose name, import, and export tables immediately
+    /// follow the summary header in sequence (ignoring the header's saved PC
+    /// file offsets), as stored inside console `.lin` and `.dat` linear-load
+    /// streams. Returns `(package, bytes_consumed)`.
+    pub fn parse_sequential(data: &[u8]) -> Result<(Self, usize)> {
+        let mut r = BinaryReader::new(data);
+        let mut header = PackageHeader::parse(&mut r)?;
+        header.name_offset = i32::try_from(r.position()).map_err(|_| ParseError::InvalidData {
+            offset: r.position(),
+            message: "sequential name_offset overflows i32".into(),
+        })?;
+        let names = read_name_table(&mut r, &header)?;
+        header.import_offset =
+            i32::try_from(r.position()).map_err(|_| ParseError::InvalidData {
+                offset: r.position(),
+                message: "sequential import_offset overflows i32".into(),
+            })?;
+        let imports = read_import_table(&mut r, &header, &names)?;
+        header.export_offset =
+            i32::try_from(r.position()).map_err(|_| ParseError::InvalidData {
+                offset: r.position(),
+                message: "sequential export_offset overflows i32".into(),
+            })?;
+        let exports = read_export_table(&mut r, &header, &names)?;
+        let reverse_bytes = r.endianness() == Endianness::Big;
+        let consumed = r.position() as usize;
+
+        Ok((
+            Package {
+                header,
+                names,
+                imports,
+                exports,
+                reverse_bytes,
+                source_dir: None,
+            },
+            consumed,
+        ))
+    }
+
     /// Opens a package from disk: [`Package::read_bytes`] then
     /// [`Package::parse`].
     pub fn open(path: &Path) -> std::io::Result<(Self, Vec<u8>)> {

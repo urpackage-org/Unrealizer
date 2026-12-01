@@ -459,6 +459,43 @@ pub fn load_map(
     })
 }
 
+/// Load a console linear-load map stream (UT99 PS2 `.lin`, UT99 Dreamcast
+/// `*_DC.DAT`, or UC1 Xbox `.lin`): decodes its world BSP and resolves
+/// imported textures via `search`.
+pub fn load_linear_map(
+    source: &str,
+    data: &[u8],
+    search: &mut PackageSearch,
+) -> Result<MapClosure> {
+    let stem = Path::new(source)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Map");
+    let (pkg, level) = crate::assets::linear::read_linear_level(data, stem)?;
+    let mut report = FidelityReport::new(source.to_string(), "gltf");
+    let mut slots = SlotTable::default();
+    let world = build_world(&level.bsp, &pkg, &[], search, &mut slots, &mut report);
+    report.preserve(format!(
+        "{} BSP polygons (linear-load stream; placed actors omitted)",
+        level.bsp.len()
+    ));
+    report.defaulted("roughness 0.8");
+    report.defaulted("metallic 0.0");
+
+    Ok(MapClosure {
+        level,
+        world,
+        terrains: Vec::new(),
+        placed_meshes: Vec::new(),
+        actors: Vec::new(),
+        materials: slots.materials,
+        textures: slots.textures,
+        texture_animations: slots.animations,
+        texture_status: slots.status,
+        report,
+    })
+}
+
 #[derive(Default)]
 struct Ue3SlotTable {
     index: HashMap<(Option<String>, i32), usize>,

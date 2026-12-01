@@ -2,6 +2,7 @@
 
 pub mod common;
 pub mod level;
+pub mod linear;
 pub mod sound;
 pub mod texture;
 pub mod ue1;

@@ -6,21 +6,28 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use unrealizer_core::assets::common::export_class_name;
-use unrealizer_core::convert::map::{default_search_dirs, load_map, PackageSearch};
+use unrealizer_core::convert::map::{
+    default_search_dirs, load_linear_map, load_map, PackageSearch,
+};
 use unrealizer_core::export::encode_texture_png;
 use unrealizer_core::export::gltf::export_level_with_lights;
+use unrealizer_core::games::catalog::{sniff_file, FileKind};
 use unrealizer_core::ir::IrLightKind;
 use unrealizer_core::package::Package;
 
-/// Whether `source` is a map package (holds a `Level` export).
+/// Whether `source` is a map package (holds a `Level` export, or a console
+/// linear-load `.lin`/`.dat` stream whose Package 0 holds a `Level`).
 pub fn is_map(source: &Path) -> anyhow::Result<bool> {
-    let Ok((pkg, _data)) = Package::open(source) else {
-        return Ok(false);
-    };
-    Ok(pkg
-        .exports
-        .iter()
-        .any(|e| export_class_name(&pkg, e).eq_ignore_ascii_case("Level")))
+    if let Ok((pkg, _data)) = Package::open(source) {
+        return Ok(pkg
+            .exports
+            .iter()
+            .any(|e| export_class_name(&pkg, e).eq_ignore_ascii_case("Level")));
+    }
+    if sniff_file(source).ok() == Some(FileKind::LinearLoad) {
+        return Ok(unrealizer_core::assets::linear::has_linear_level(source));
+    }
+    Ok(false)
 }
 
 pub fn run(
@@ -30,11 +37,22 @@ pub fn run(
     search: &[PathBuf],
     json: bool,
 ) -> anyhow::Result<()> {
-    let (pkg, data) =
-        Package::open(source).with_context(|| format!("failed to parse {}", source.display()))?;
     let mut search = PackageSearch::new(default_search_dirs(source, search));
-    let closure = load_map(&source.display().to_string(), &pkg, &data, &mut search)
-        .context("failed to load map")?;
+    let closure = match Package::open(source) {
+        Ok((pkg, data)) => load_map(&source.display().to_string(), &pkg, &data, &mut search)
+            .context("failed to load map")?,
+        Err(open_err) => {
+            if sniff_file(source).ok() == Some(FileKind::LinearLoad) {
+                let raw = std::fs::read(source)
+                    .with_context(|| format!("failed to read {}", source.display()))?;
+                load_linear_map(&source.display().to_string(), &raw, &mut search)
+                    .context("failed to load linear-load map")?
+            } else {
+                return Err(open_err)
+                    .with_context(|| format!("failed to parse {}", source.display()));
+            }
+        }
+    };
 
     let map_name = source
         .file_stem()

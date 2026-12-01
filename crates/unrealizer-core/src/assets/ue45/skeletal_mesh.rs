@@ -93,7 +93,9 @@ pub fn read_skeletal_mesh(
     let lod = if sv < 12 {
         let n = r.read_i32()?;
         if count(&r, n, 8)? == 0 {
-            return Err(ParseError::Unsupported("this SkeletalMesh has no LODs".into()));
+            return Err(ParseError::Unsupported(
+                "this SkeletalMesh has no LODs".into(),
+            ));
         }
         read_lod_presplit(&mut r, &ctx, sv)?
     } else {
@@ -161,7 +163,11 @@ fn read_ref_skeleton(r: &mut BinaryReader, ctx: &Ctx, mesh: &mut IrSkeletalMesh)
         let t = ctx.vector(r)?.map(|v| v as f32);
         let s = ctx.vector(r)?.map(|v| v as f32);
         // The IR keeps the UE1-3 (PSK) convention: child rotations conjugated.
-        b.bind_rotation = if i == 0 { q } else { [-q[0], -q[1], -q[2], q[3]] };
+        b.bind_rotation = if i == 0 {
+            q
+        } else {
+            [-q[0], -q[1], -q[2], q[3]]
+        };
         b.bind_translation = t;
         b.bind_scale = s;
     }
@@ -181,9 +187,15 @@ fn read_multisize_indices(r: &mut BinaryReader) -> Result<Vec<u32>> {
     let size = r.read_u8()?;
     let (_, _, bytes) = bulk_array(r)?;
     Ok(if size == 4 {
-        bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+        bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
     } else {
-        bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]) as u32).collect()
+        bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]) as u32)
+            .collect()
     })
 }
 
@@ -209,7 +221,9 @@ fn skip_fixed_array(r: &mut BinaryReader, elem: usize) -> Result<()> {
 fn read_lod_presplit(r: &mut BinaryReader, ctx: &Ctx, sv: u8) -> Result<Lod> {
     let strip = r.read_bytes(2)?;
     if strip[0] & 2 != 0 {
-        return Err(ParseError::Unsupported("LOD0 of this SkeletalMesh is stripped".into()));
+        return Err(ParseError::Unsupported(
+            "LOD0 of this SkeletalMesh is stripped".into(),
+        ));
     }
     let n = r.read_i32()?;
     let mut sections = Vec::new();
@@ -275,7 +289,9 @@ fn read_lod_presplit(r: &mut BinaryReader, ctx: &Ctx, sv: u8) -> Result<Lod> {
     if size != expect || n != num_vertices {
         return Err(ParseError::InvalidData {
             offset: r.position(),
-            message: format!("skeletal vertices: {n} x {size} bytes, expected {num_vertices} x {expect}"),
+            message: format!(
+                "skeletal vertices: {n} x {size} bytes, expected {num_vertices} x {expect}"
+            ),
         });
     }
     let mut lod = Lod {
@@ -288,18 +304,24 @@ fn read_lod_presplit(r: &mut BinaryReader, ctx: &Ctx, sv: u8) -> Result<Lod> {
     };
     for i in 0..n {
         let v = &bytes[i * size..(i + 1) * size];
-        lod.normals.push(packed_normal(&v[4..8], false, ctx.at_least(4, 20)));
+        lod.normals
+            .push(packed_normal(&v[4..8], false, ctx.at_least(4, 20)));
         let mut o = 8;
         if inline_weights {
-            lod.weights.push(weights_u8(&v[o..o + infl], &v[o + infl..o + 2 * infl]));
+            lod.weights
+                .push(weights_u8(&v[o..o + infl], &v[o + infl..o + 2 * infl]));
             o += infl * 2;
         }
-        lod.positions.push([f32_at(v, o), f32_at(v, o + 4), f32_at(v, o + 8)]);
+        lod.positions
+            .push([f32_at(v, o), f32_at(v, o + 4), f32_at(v, o + 8)]);
         o += 12;
         lod.uvs.push(if full_uvs {
             [f32_at(v, o), f32_at(v, o + 4)]
         } else {
-            [half(u16::from_le_bytes([v[o], v[o + 1]])), half(u16::from_le_bytes([v[o + 2], v[o + 3]]))]
+            [
+                half(u16::from_le_bytes([v[o], v[o + 1]])),
+                half(u16::from_le_bytes([v[o + 2], v[o + 3]])),
+            ]
         });
     }
     if !inline_weights {
@@ -364,11 +386,18 @@ fn read_render_section(r: &mut BinaryReader, ctx: &Ctx) -> Result<Section> {
 
 fn read_sections(r: &mut BinaryReader, ctx: &Ctx) -> Result<Vec<Section>> {
     let n = r.read_i32()?;
-    (0..count(r, n, 40)?).map(|_| read_render_section(r, ctx)).collect()
+    (0..count(r, n, 40)?)
+        .map(|_| read_render_section(r, ctx))
+        .collect()
 }
 
 /// Positions, tangents/UVs and skin weights (shared by both render forms).
-fn read_vertex_buffers(r: &mut BinaryReader, ctx: &Ctx, sections: Vec<Section>, indices: Vec<u32>) -> Result<Lod> {
+fn read_vertex_buffers(
+    r: &mut BinaryReader,
+    ctx: &Ctx,
+    sections: Vec<Section>,
+    indices: Vec<u32>,
+) -> Result<Lod> {
     let positions = read_positions(r)?;
     let (normals, uvs) = read_static_vertices(r, ctx)?;
     let weights = read_skin_weights(r, ctx)?;
@@ -389,7 +418,9 @@ fn read_lod_render_legacy(r: &mut BinaryReader, ctx: &Ctx) -> Result<Lod> {
     skip_i16_array(r)?; // ActiveBoneIndices
     skip_i16_array(r)?; // RequiredBones
     if strip[0] & 2 != 0 || strip[1] & 2 != 0 {
-        return Err(ParseError::Unsupported("LOD0 of this SkeletalMesh is stripped".into()));
+        return Err(ParseError::Unsupported(
+            "LOD0 of this SkeletalMesh is stripped".into(),
+        ));
     }
     read_vertex_buffers(r, ctx, sections, indices)
 }
@@ -400,7 +431,9 @@ fn read_lod_render<'a>(r: &mut BinaryReader<'a>, ctx: &Ctx, files: &BulkFiles<'a
     let inlined = r.read_bool32()?;
     skip_i16_array(r)?; // RequiredBones
     if strip[0] & 2 != 0 || cooked_out {
-        return Err(ParseError::Unsupported("LOD0 of this SkeletalMesh is cooked out".into()));
+        return Err(ParseError::Unsupported(
+            "LOD0 of this SkeletalMesh is cooked out".into(),
+        ));
     }
     let sections = read_sections(r, ctx)?;
     skip_i16_array(r)?; // ActiveBoneIndices
@@ -453,7 +486,9 @@ fn read_skin_weights(r: &mut BinaryReader, ctx: &Ctx) -> Result<Vec<Vec<(u16, f3
         r.skip(4)?; // NumVertices
         let lookup = if lstrip[0] & 2 == 0 {
             let (_, _, l) = bulk_array(r)?;
-            l.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+            l.chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect()
         } else {
             Vec::new()
         };
@@ -470,7 +505,11 @@ fn read_skin_weights(r: &mut BinaryReader, ctx: &Ctx) -> Result<Vec<Vec<(u16, f3
         Some(
             (0..k)
                 .filter_map(|j| {
-                    let bone = if bone16 { u16::from_le_bytes([b[j * 2], b[j * 2 + 1]]) } else { b[j] as u16 };
+                    let bone = if bone16 {
+                        u16::from_le_bytes([b[j * 2], b[j * 2 + 1]])
+                    } else {
+                        b[j] as u16
+                    };
                     let wt = if weight16 {
                         u16::from_le_bytes([w[j * 2], w[j * 2 + 1]]) as f32 / 65535.0
                     } else {
@@ -506,18 +545,25 @@ fn read_skin_weights(r: &mut BinaryReader, ctx: &Ctx) -> Result<Vec<Vec<(u16, f3
 fn build(mesh: &mut IrSkeletalMesh, lod: Lod, materials: Vec<i32>) -> Result<()> {
     let n = lod.positions.len();
     if n == 0 {
-        return Err(ParseError::Unsupported("LOD0 of this SkeletalMesh has no vertices".into()));
+        return Err(ParseError::Unsupported(
+            "LOD0 of this SkeletalMesh has no vertices".into(),
+        ));
     }
     let bones = mesh.skeleton.bones.len();
     for i in 0..n {
-        let mut v = IrVertex::new(lod.positions[i], lod.uvs.get(i).copied().unwrap_or_default());
+        let mut v = IrVertex::new(
+            lod.positions[i],
+            lod.uvs.get(i).copied().unwrap_or_default(),
+        );
         v.normal = lod.normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]);
         mesh.add_vertex(v);
     }
     for s in &lod.sections {
         let end = (s.base_vertex as usize + s.vertices as usize).min(n);
         for vi in s.base_vertex as usize..end {
-            let Some(w) = lod.weights.get(vi) else { continue };
+            let Some(w) = lod.weights.get(vi) else {
+                continue;
+            };
             let total: f32 = w.iter().map(|x| x.1).sum();
             mesh.vertices[vi].influences = w
                 .iter()

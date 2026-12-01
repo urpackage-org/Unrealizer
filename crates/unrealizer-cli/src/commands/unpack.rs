@@ -43,7 +43,11 @@ pub fn run_archives(
             "{} files in {} archive(s){}",
             wanted.len(),
             vfs.archive_count(),
-            if vfs.script_objects.is_some() { ", engine class table loaded" } else { "" }
+            if vfs.script_objects.is_some() {
+                ", engine class table loaded"
+            } else {
+                ""
+            }
         );
         return Ok(());
     }

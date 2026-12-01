@@ -34,7 +34,9 @@ pub fn read_texture(
     }
     let with_mips = !ctx.at_least(5, 3) || r.read_bool32()?;
     if ctx.name(&mut r)? == "None" {
-        return Err(ParseError::Unsupported("texture has no cooked platform data".into()));
+        return Err(ParseError::Unsupported(
+            "texture has no cooked platform data".into(),
+        ));
     }
     r.skip(if ctx.at_least(4, 20) { 8 } else { 4 })?; // SkipOffset
 
@@ -61,7 +63,9 @@ pub fn read_texture(
         r.skip(8)?; // FOptTexturePlatformData
     }
     if packed & (1 << 29) != 0 {
-        return Err(ParseError::Unsupported("UE5.4+ textures with a CPU copy are not supported yet".into()));
+        return Err(ParseError::Unsupported(
+            "UE5.4+ textures with a CPU copy are not supported yet".into(),
+        ));
     }
     r.skip(4)?; // FirstMipToSerialize
     let n = r.read_i32()?;
@@ -82,7 +86,11 @@ pub fn read_texture(
         if !ctx.at_least(5, 0) {
             r.skip(4)?; // bCooked
         }
-        let bytes = if with_mips { read_bulk(&mut r, &files)? } else { None };
+        let bytes = if with_mips {
+            read_bulk(&mut r, &files)?
+        } else {
+            None
+        };
         let w = r.read_i32()?;
         let h = r.read_i32()?;
         if ctx.at_least(4, 20) {
@@ -105,11 +113,18 @@ pub fn read_texture(
         if want != 0 && bytes.len() < want {
             return Err(ParseError::InvalidData {
                 offset: r.position(),
-                message: format!("{w}x{h} {pf} mip has {} bytes, expected {want}", bytes.len()),
+                message: format!(
+                    "{w}x{h} {pf} mip has {} bytes, expected {want}",
+                    bytes.len()
+                ),
             });
         }
         let bytes = if want != 0 { &bytes[..want] } else { bytes };
-        tex.push_mip(IrTextureMip::new(w, h, texture::decode(format, bytes, w, h)?)?)?;
+        tex.push_mip(IrTextureMip::new(
+            w,
+            h,
+            texture::decode(format, bytes, w, h)?,
+        )?)?;
     }
     if tex.mips.is_empty() {
         return Err(ParseError::Unsupported(

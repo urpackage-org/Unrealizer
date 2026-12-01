@@ -414,7 +414,11 @@ fn try_parse(data: &[u8], script: Option<&ScriptObjects>, extra: usize) -> Resul
         // Zen packages are UE5 (UE4.26/4.27 IoStore uses another summary).
         let v = super::ue_version::default_version()
             .filter(|v| v.major >= 5)
-            .unwrap_or(if ue53 { super::ue_version::ue(5, 3) } else { super::ue_version::ue(5, 1) });
+            .unwrap_or(if ue53 {
+                super::ue_version::ue(5, 3)
+            } else {
+                super::ue_version::ue(5, 1)
+            });
         file_version_ue4 = v.file_version_ue4();
         file_version_ue5 = v.file_version_ue5();
     }
@@ -425,7 +429,11 @@ fn try_parse(data: &[u8], script: Option<&ScriptObjects>, extra: usize) -> Resul
     let header = PackageHeader {
         tag: super::PACKAGE_FILE_TAG,
         generation: EngineGeneration::Ue5,
-        version: if file_version_ue5 != 0 { file_version_ue5 } else { file_version_ue4 },
+        version: if file_version_ue5 != 0 {
+            file_version_ue5
+        } else {
+            file_version_ue4
+        },
         licensee_version: licensee,
         legacy_file_version: -8,
         file_version_ue4,
@@ -502,7 +510,10 @@ pub(crate) mod tests {
         let engine_index: u64 = (1 << 62) | 0x99;
         let mut script = batch(&["/Script/Engine", "StaticMesh"]);
         script.extend(2u32.to_le_bytes());
-        for (name, global, outer) in [(0u32, engine_index, NULL_INDEX), (1, class_index, engine_index)] {
+        for (name, global, outer) in [
+            (0u32, engine_index, NULL_INDEX),
+            (1, class_index, engine_index),
+        ] {
             script.extend(name.to_le_bytes());
             script.extend(0u32.to_le_bytes());
             script.extend(global.to_le_bytes());

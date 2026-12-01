@@ -148,7 +148,8 @@ fn command_for(kind: AssetKind, path: &Path, generation: EngineGeneration) -> St
 
 fn has_archives(dir: &Path) -> bool {
     std::fs::read_dir(dir).is_ok_and(|rd| {
-        rd.flatten().any(|e| unrealizer_core::archive::vfs::is_archive(&e.path()))
+        rd.flatten()
+            .any(|e| unrealizer_core::archive::vfs::is_archive(&e.path()))
     })
 }
 

@@ -13,7 +13,9 @@ use unrealizer_core::package::Package;
 static LOCK: Mutex<()> = Mutex::new(());
 
 fn asset(rel: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-assets").join(rel)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-assets")
+        .join(rel)
 }
 
 fn props_of(rel: &str, class: &str) -> Option<String> {
@@ -32,14 +34,21 @@ fn props_of(rel: &str, class: &str) -> Option<String> {
     r.seek(e.serial_offset as u64);
     let props = ctx.read_object_props(&mut r, class).unwrap();
     skip_object_guid(&mut r).unwrap();
-    Some(format!("{props:?} @ {}/{}", r.position() - e.serial_offset as u64, e.serial_size))
+    Some(format!(
+        "{props:?} @ {}/{}",
+        r.position() - e.serial_offset as u64,
+        e.serial_size
+    ))
 }
 
 #[test]
 fn ue418_skeletal_mesh_properties() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     set_default(Some(ue(4, 18)));
-    if let Some(s) = props_of("ue4/cooked/CodeVein/SK_Inner_Female1.uasset", "SkeletalMesh") {
+    if let Some(s) = props_of(
+        "ue4/cooked/CodeVein/SK_Inner_Female1.uasset",
+        "SkeletalMesh",
+    ) {
         println!("{s}");
         assert!(s.contains("Skeleton"), "{s}");
     }
@@ -61,14 +70,21 @@ fn dump_clay_sphere_head() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     set_default(Some(ue(5, 1)));
     let p = asset("ue5/cooked/Clay/Sphere.uasset");
-    if !p.is_file() { return; }
+    if !p.is_file() {
+        return;
+    }
     let (pkg, data) = Package::open(&p).unwrap();
     let e = &pkg.exports[2];
     let s = e.serial_offset as usize;
     println!("{:02x?}", &data[s..s + 48]);
-    let m = unrealizer_core::assets::ue45::usmap::Usmap::open(&asset("ue5/cooked/Clay/Clay.usmap")).unwrap();
+    let m = unrealizer_core::assets::ue45::usmap::Usmap::open(&asset("ue5/cooked/Clay/Clay.usmap"))
+        .unwrap();
     for st in m.chain("StaticMesh") {
-        let mut ps: Vec<_> = st.properties.iter().map(|(i, p)| (*i, p.name.clone(), p.ty.name().to_string())).collect();
+        let mut ps: Vec<_> = st
+            .properties
+            .iter()
+            .map(|(i, p)| (*i, p.name.clone(), p.ty.name().to_string()))
+            .collect();
         ps.sort();
         println!("{} count={} {:?}", st.name, st.property_count, ps);
     }
@@ -92,7 +108,10 @@ fn ue51_static_meshes_to_ir() {
             .find(|e| export_class_name(&pkg, e) == "StaticMesh")
             .unwrap();
         let m = read_static_mesh(&pkg, e, &data, None).unwrap();
-        let max = m.vertices.iter().fold(0f32, |a, v| a.max(v.position[0].abs()));
+        let max = m
+            .vertices
+            .iter()
+            .fold(0f32, |a, v| a.max(v.position[0].abs()));
         println!(
             "{name}: {} verts, {} indices, sections {:?}, |x|max {max}, n0 {:?} uv0 {:?}",
             m.vertices.len(),
@@ -110,11 +129,19 @@ fn ue51_static_meshes_to_ir() {
         if name == "Sphere" {
             // A sphere's normals point away from its centre.
             let c = m.vertices.iter().fold([0f32; 3], |a, v| {
-                [a[0] + v.position[0], a[1] + v.position[1], a[2] + v.position[2]]
+                [
+                    a[0] + v.position[0],
+                    a[1] + v.position[1],
+                    a[2] + v.position[2],
+                ]
             });
             let c = c.map(|x| x / m.vertices.len() as f32);
             for v in &m.vertices {
-                let d = [v.position[0] - c[0], v.position[1] - c[1], v.position[2] - c[2]];
+                let d = [
+                    v.position[0] - c[0],
+                    v.position[1] - c[1],
+                    v.position[2] - c[2],
+                ];
                 let l = d.iter().map(|x| x * x).sum::<f32>().sqrt();
                 let dot = (d[0] * v.normal[0] + d[1] * v.normal[1] + d[2] * v.normal[2]) / l;
                 assert!(dot > 0.95, "normal {:?} at {:?}", v.normal, v.position);
@@ -150,7 +177,11 @@ fn ue418_skeletal_mesh_to_ir() {
     );
     assert!(m.skeleton.bones.len() > 10);
     assert!(m.indices.iter().all(|&i| (i as usize) < m.vertices.len()));
-    let weighted = m.vertices.iter().filter(|v| !v.influences.is_empty()).count();
+    let weighted = m
+        .vertices
+        .iter()
+        .filter(|v| !v.influences.is_empty())
+        .count();
     assert_eq!(weighted, m.vertices.len());
     for v in &m.vertices {
         let s: f32 = v.influences.iter().map(|i| i.weight).sum();
@@ -178,7 +209,12 @@ fn ue51_textures_to_ir() {
             .find(|e| export_class_name(&pkg, e) == "Texture2D")
             .unwrap();
         let t = read_texture(&pkg, e, &data, None).unwrap();
-        println!("{name}: {} mips, top {}x{}", t.mips.len(), t.mips[0].width, t.mips[0].height);
+        println!(
+            "{name}: {} mips, top {}x{}",
+            t.mips.len(),
+            t.mips[0].width,
+            t.mips[0].height
+        );
         assert!(t.mips[0].width >= 64);
     }
 }
@@ -193,14 +229,24 @@ fn ue4_map_static_mesh_placements() {
         return;
     }
     let (pkg, data) = Package::open(&p).unwrap();
-    println!("ue4 {} ue5 {} unversioned {}", pkg.header.file_version_ue4, pkg.header.file_version_ue5, pkg.header.unversioned);
+    println!(
+        "ue4 {} ue5 {} unversioned {}",
+        pkg.header.file_version_ue4, pkg.header.file_version_ue5, pkg.header.unversioned
+    );
     let l = read_level(&pkg, &data).unwrap();
     println!("{} placed, {} skipped", l.placements.len(), l.skipped.len());
     for s in l.skipped.iter().take(5) {
         println!("  skip {s}");
     }
     for pl in l.placements.iter().take(5) {
-        println!("  {} {} {:?} {:?} {:?}", pl.actor.name, pl.mesh_package, pl.actor.location, pl.actor.rotation, pl.actor.draw_scale3d);
+        println!(
+            "  {} {} {:?} {:?} {:?}",
+            pl.actor.name,
+            pl.mesh_package,
+            pl.actor.location,
+            pl.actor.rotation,
+            pl.actor.draw_scale3d
+        );
     }
     assert!(l.placements.len() > 100);
 }

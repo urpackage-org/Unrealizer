@@ -95,7 +95,10 @@ pub(crate) fn material_slots(props: &Props, sections: &[IrMeshSection]) -> Vec<I
             p.as_array()
                 .iter()
                 .map(|m| match m {
-                    Prop::Struct(_, s) => s.get("MaterialInterface").and_then(Prop::as_object).unwrap_or(0),
+                    Prop::Struct(_, s) => s
+                        .get("MaterialInterface")
+                        .and_then(Prop::as_object)
+                        .unwrap_or(0),
                     other => other.as_object().unwrap_or(0),
                 })
                 .collect()
@@ -260,7 +263,13 @@ pub(crate) fn read_positions(r: &mut BinaryReader) -> Result<Vec<[f32; 3]>> {
         });
     }
     Ok((0..count)
-        .map(|i| [f32_at(bytes, i * 12), f32_at(bytes, i * 12 + 4), f32_at(bytes, i * 12 + 8)])
+        .map(|i| {
+            [
+                f32_at(bytes, i * 12),
+                f32_at(bytes, i * 12 + 4),
+                f32_at(bytes, i * 12 + 8),
+            ]
+        })
         .collect())
 }
 
@@ -360,8 +369,14 @@ pub(crate) fn read_indices(r: &mut BinaryReader, ctx: &Ctx) -> Result<Vec<u32>> 
         r.skip(4)?; // bShouldExpandTo32Bit
     }
     Ok(if wide {
-        bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+        bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
     } else {
-        bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]) as u32).collect()
+        bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]) as u32)
+            .collect()
     })
 }

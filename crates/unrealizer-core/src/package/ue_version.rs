@@ -31,7 +31,10 @@ impl std::str::FromStr for UeVersion {
         let t = s.trim().to_ascii_lowercase();
         let t = t.trim_start_matches("ue").trim_start_matches('_');
         let mut it = t.split(['.', '_']);
-        let major: u8 = it.next().and_then(|x| x.parse().ok()).ok_or_else(|| bad(s))?;
+        let major: u8 = it
+            .next()
+            .and_then(|x| x.parse().ok())
+            .ok_or_else(|| bad(s))?;
         let minor: u8 = it.next().unwrap_or("0").parse().map_err(|_| bad(s))?;
         let v = ue(major, minor);
         if !(ue(4, 0)..=ue(5, 9)).contains(&v) {
@@ -111,7 +114,9 @@ pub fn default_version() -> Option<UeVersion> {
     if let Some(v) = *DEFAULT.read().unwrap() {
         return Some(v);
     }
-    std::env::var("UNREALIZER_UE_VERSION").ok().and_then(|s| s.parse().ok())
+    std::env::var("UNREALIZER_UE_VERSION")
+        .ok()
+        .and_then(|s| s.parse().ok())
 }
 
 #[cfg(test)]
@@ -122,7 +127,10 @@ mod tests {
     fn parses_and_maps_versions() {
         let v: UeVersion = "4.18".parse().unwrap();
         assert_eq!(v.file_version_ue4(), 514);
-        assert_eq!("UE5.1".parse::<UeVersion>().unwrap().file_version_ue5(), 1008);
+        assert_eq!(
+            "UE5.1".parse::<UeVersion>().unwrap().file_version_ue5(),
+            1008
+        );
         assert_eq!(UeVersion::from_file_versions(522, 1008), ue(5, 1));
         assert_eq!(UeVersion::from_file_versions(510, 0), ue(4, 15));
         assert!("3.0".parse::<UeVersion>().is_err());

@@ -36,8 +36,16 @@ pub fn read_bulk<'a>(r: &mut BinaryReader<'a>, f: &BulkFiles<'a>) -> Result<Opti
     let at = r.position();
     let flags = r.read_u32()?;
     let wide = flags & SIZE_64BIT != 0;
-    let _count = if wide { r.read_i64()? } else { r.read_i32()? as i64 };
-    let size = if wide { r.read_i64()? } else { r.read_u32()? as i64 };
+    let _count = if wide {
+        r.read_i64()?
+    } else {
+        r.read_i32()? as i64
+    };
+    let size = if wide {
+        r.read_i64()?
+    } else {
+        r.read_u32()? as i64
+    };
     let mut offset = if f.ue4 >= VER_UE4_BULKDATA_AT_LARGE_OFFSETS {
         r.read_i64()?
     } else {
@@ -67,7 +75,10 @@ pub fn read_bulk<'a>(r: &mut BinaryReader<'a>, f: &BulkFiles<'a>) -> Result<Opti
             .and_then(|p| buf.get(p..p.checked_add(size)?))
             .ok_or(ParseError::InvalidData {
                 offset: at,
-                message: format!("bulk payload {pos}+{size} is outside its file ({} bytes)", buf.len()),
+                message: format!(
+                    "bulk payload {pos}+{size} is outside its file ({} bytes)",
+                    buf.len()
+                ),
             })
     };
     if flags & OPTIONAL_PAYLOAD != 0 {

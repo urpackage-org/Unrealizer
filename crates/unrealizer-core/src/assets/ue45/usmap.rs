@@ -160,7 +160,11 @@ impl Usmap {
         let name_count = c.count(1)?;
         let mut names = Vec::with_capacity(name_count);
         for _ in 0..name_count {
-            let len = if version >= 2 { c.u16()? as usize } else { c.u8()? as usize };
+            let len = if version >= 2 {
+                c.u16()? as usize
+            } else {
+                c.u8()? as usize
+            };
             names.push(String::from_utf8_lossy(c.bytes(len)?).into_owned());
         }
         let name = |c: &mut Cursor| -> Result<Option<String>> {
@@ -168,17 +172,25 @@ impl Usmap {
             if i < 0 {
                 return Ok(None);
             }
-            names.get(i as usize).cloned().map(Some).ok_or(ParseError::IndexOutOfRange {
-                offset: c.pos as u64,
-                index: i as i64,
-                len: names.len(),
-            })
+            names
+                .get(i as usize)
+                .cloned()
+                .map(Some)
+                .ok_or(ParseError::IndexOutOfRange {
+                    offset: c.pos as u64,
+                    index: i as i64,
+                    len: names.len(),
+                })
         };
         let mut out = Usmap::default();
         let enum_count = c.u32()?;
         for _ in 0..enum_count {
             let en = name(&mut c)?.unwrap_or_default();
-            let n = if version >= 3 { c.u16()? as usize } else { c.u8()? as usize };
+            let n = if version >= 3 {
+                c.u16()? as usize
+            } else {
+                c.u8()? as usize
+            };
             let mut vals = Vec::with_capacity(n);
             for j in 0..n {
                 if version >= 4 {
@@ -190,7 +202,10 @@ impl Usmap {
             }
             out.enums.entry(en).or_insert(vals);
         }
-        fn prop_type(c: &mut Cursor, name: &dyn Fn(&mut Cursor) -> Result<Option<String>>) -> Result<PropType> {
+        fn prop_type(
+            c: &mut Cursor,
+            name: &dyn Fn(&mut Cursor) -> Result<Option<String>>,
+        ) -> Result<PropType> {
             let t = c.u8()?;
             Ok(match t {
                 26 => {

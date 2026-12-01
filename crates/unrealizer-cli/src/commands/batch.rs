@@ -207,7 +207,9 @@ fn has_archives(root: &Path) -> bool {
     }
     let mut stack = vec![(root.to_path_buf(), 0)];
     while let Some((dir, depth)) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         for e in rd.flatten() {
             let p = e.path();
             if p.is_dir() && depth < 8 {
@@ -223,25 +225,38 @@ fn has_archives(root: &Path) -> bool {
 /// `batch` over UE4/UE5 archives (`--game`, or a folder holding .pak/.utoc):
 /// every static/skeletal mesh to glTF and every Texture2D to PNG, in
 /// process, mirroring the package paths under `output`.
-fn run_archives(source: &Path, output: &Path, opts: &BatchOptions, started: Instant) -> anyhow::Result<()> {
+fn run_archives(
+    source: &Path,
+    output: &Path,
+    opts: &BatchOptions,
+    started: Instant,
+) -> anyhow::Result<()> {
     use unrealizer_core::assets::common::export_class_name;
     let opened;
     let g = match super::ue45::game()? {
         Some(g) => g,
         None => {
-            opened = unrealizer_core::archive::GameFiles::open(&[source.to_path_buf()], super::ue45::key()?)
-                .with_context(|| format!("failed to open the archives under {}", source.display()))?;
+            opened = unrealizer_core::archive::GameFiles::open(
+                &[source.to_path_buf()],
+                super::ue45::key()?,
+            )
+            .with_context(|| format!("failed to open the archives under {}", source.display()))?;
             &opened
         }
     };
-    std::fs::create_dir_all(output).with_context(|| format!("failed to create {}", output.display()))?;
+    std::fs::create_dir_all(output)
+        .with_context(|| format!("failed to create {}", output.display()))?;
     let output = output
         .canonicalize()
         .with_context(|| format!("failed to resolve {}", output.display()))?;
     let packages = g.packages();
     eprintln!(
         "{} {} package(s) in {} archive(s) under {}",
-        if opts.check_only { "Checking" } else { "Converting" },
+        if opts.check_only {
+            "Checking"
+        } else {
+            "Converting"
+        },
         packages.len(),
         g.archive_count(),
         source.display()
@@ -282,7 +297,9 @@ fn run_archives(source: &Path, output: &Path, opts: &BatchOptions, started: Inst
             .iter()
             .map(|e| export_class_name(&loaded.package, e))
             .collect();
-        let mesh = classes.iter().any(|c| c == "StaticMesh" || c == "SkeletalMesh");
+        let mesh = classes
+            .iter()
+            .any(|c| c == "StaticMesh" || c == "SkeletalMesh");
         let texture = classes.iter().any(|c| c == "Texture2D");
         if opts.check_only {
             rep.status = "readable";
@@ -320,7 +337,13 @@ fn run_archives(source: &Path, output: &Path, opts: &BatchOptions, started: Inst
                 }
             }
         }
-        eprintln!("[{:>width$}/{total}] {} {}", n + 1, rep.status, rep.path, width = total.to_string().len());
+        eprintln!(
+            "[{:>width$}/{total}] {} {}",
+            n + 1,
+            rep.status,
+            rep.path,
+            width = total.to_string().len()
+        );
         reports.push(rep);
     }
     let mut summary = Summary {

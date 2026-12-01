@@ -72,7 +72,11 @@ fn compose(parent: &Xform, child: &Xform) -> Xform {
     let rot = rotate_by_axes(&parent.axes, child.t);
     Xform {
         axes: child.axes.map(|row| rotate_by_axes(&parent.axes, row)),
-        t: [rot[0] + parent.t[0], rot[1] + parent.t[1], rot[2] + parent.t[2]],
+        t: [
+            rot[0] + parent.t[0],
+            rot[1] + parent.t[1],
+            rot[2] + parent.t[2],
+        ],
     }
 }
 
@@ -82,7 +86,9 @@ fn to_actor(x: &Xform, actor: &mut IrActor) {
     let s = x.axes.map(len);
     let n = [0, 1, 2].map(|i| x.axes[i].map(|c| if s[i] > 0.0 { c / s[i] } else { 0.0 }));
     let (xa, ya, za) = (n[0], n[1], n[2]);
-    let pitch = xa[2].atan2((xa[0] * xa[0] + xa[1] * xa[1]).sqrt()).to_degrees();
+    let pitch = xa[2]
+        .atan2((xa[0] * xa[0] + xa[1] * xa[1]).sqrt())
+        .to_degrees();
     let yaw = xa[1].atan2(xa[0]).to_degrees();
     let to = |d: f32| (d * DEG_TO_ROT).round() as i32;
     let sy = rotator_axes(to(pitch), to(yaw), 0)[1];
@@ -138,18 +144,21 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<LevelPlacements> {
         }
         let name = pkg.exports[i].object_name.clone();
         if c.contains("Instanced") {
-            out.skipped.push(format!("{name}: instanced meshes are not placed yet"));
+            out.skipped
+                .push(format!("{name}: instanced meshes are not placed yet"));
             continue;
         }
         let Some(props) = props_of(i) else {
-            out.skipped.push(format!("{name}: properties could not be read"));
+            out.skipped
+                .push(format!("{name}: properties could not be read"));
             continue;
         };
         let Some(mesh) = props.get("StaticMesh").and_then(Prop::as_object) else {
             continue; // no mesh set on this instance (class default)
         };
         let Some((mesh_package, mesh_name)) = import_path(pkg, mesh) else {
-            out.skipped.push(format!("{name}: its mesh is not an imported asset"));
+            out.skipped
+                .push(format!("{name}: its mesh is not an imported asset"));
             continue;
         };
         let mut x = local(&props);
@@ -158,7 +167,9 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<LevelPlacements> {
             let Some(ObjectRef::Export(p)) = parent.map(ObjectRef::from_raw) else {
                 break;
             };
-            let Some(pp) = props_of(p as usize) else { break };
+            let Some(pp) = props_of(p as usize) else {
+                break;
+            };
             x = compose(&local(&pp), &x);
             parent = pp.get("AttachParent").and_then(Prop::as_object);
         }
@@ -169,7 +180,11 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<LevelPlacements> {
         };
         let mut actor = IrActor::new(owner, c);
         to_actor(&x, &mut actor);
-        actor.hidden = props.get("bHiddenInGame").and_then(Prop::as_i64).unwrap_or(0) != 0
+        actor.hidden = props
+            .get("bHiddenInGame")
+            .and_then(Prop::as_i64)
+            .unwrap_or(0)
+            != 0
             || props.get("bVisible").and_then(Prop::as_i64) == Some(0);
         out.placements.push(Placement {
             actor,
@@ -186,7 +201,11 @@ mod tests {
 
     #[test]
     fn rotator_round_trips_through_axes() {
-        for (p, y, r) in [(10.0f32, 20.0, 30.0), (-45.0, 170.0, -90.0), (0.0, -90.0, 5.0)] {
+        for (p, y, r) in [
+            (10.0f32, 20.0, 30.0),
+            (-45.0, 170.0, -90.0),
+            (0.0, -90.0, 5.0),
+        ] {
             let to = |d: f32| (d * DEG_TO_ROT).round() as i32;
             let x = Xform {
                 axes: rotator_axes(to(p), to(y), to(r)).map(|row| row.map(|c| c * 2.0)),

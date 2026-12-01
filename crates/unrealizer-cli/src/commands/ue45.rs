@@ -45,9 +45,12 @@ pub fn using_game() -> bool {
 /// Loads `package`: a path inside `--game`, else a file on disk.
 pub fn load(package: &Path) -> Result<LoadedPackage> {
     match game()? {
-        Some(g) => g
-            .load_package(&package.to_string_lossy())
-            .with_context(|| format!("failed to load {} from the game archives", package.display())),
+        Some(g) => g.load_package(&package.to_string_lossy()).with_context(|| {
+            format!(
+                "failed to load {} from the game archives",
+                package.display()
+            )
+        }),
         None => LoadedPackage::open(package)
             .with_context(|| format!("failed to open {}", package.display())),
     }
@@ -62,15 +65,20 @@ fn find<'a>(p: &'a LoadedPackage, classes: &[&str]) -> Option<(&'a ExportEntry, 
 
 /// The package's first StaticMesh or SkeletalMesh.
 pub fn read_mesh(p: &LoadedPackage) -> Result<IrSkeletalMesh> {
-    let (export, class) =
-        find(p, &["StaticMesh", "SkeletalMesh"]).context("no StaticMesh or SkeletalMesh in this package")?;
+    let (export, class) = find(p, &["StaticMesh", "SkeletalMesh"])
+        .context("no StaticMesh or SkeletalMesh in this package")?;
     let bulk = p.bulk.as_deref();
     if class == "SkeletalMesh" {
         ue45::skeletal_mesh::read_skeletal_mesh(&p.package, export, &p.data, bulk)
     } else {
         ue45::static_mesh::read_static_mesh(&p.package, export, &p.data, bulk)
     }
-    .with_context(|| format!("failed to read {class} {} from {}", export.object_name, p.path))
+    .with_context(|| {
+        format!(
+            "failed to read {class} {} from {}",
+            export.object_name, p.path
+        )
+    })
 }
 
 /// The named texture export, or the package's first Texture2D.
@@ -84,10 +92,18 @@ pub fn read_texture(p: &LoadedPackage, name: Option<&str>) -> Result<IrTexture> 
             .find(|(i, e)| e.object_name.eq_ignore_ascii_case(n) || i.to_string() == n)
             .map(|(_, e)| e)
             .with_context(|| format!("no export {n:?} in {}", p.path))?,
-        None => find(p, &["Texture2D"]).context("no Texture2D in this package")?.0,
+        None => {
+            find(p, &["Texture2D"])
+                .context("no Texture2D in this package")?
+                .0
+        }
     };
-    ue45::texture::read_texture(&p.package, export, &p.data, p.bulk.as_deref())
-        .with_context(|| format!("failed to decode texture {} from {}", export.object_name, p.path))
+    ue45::texture::read_texture(&p.package, export, &p.data, p.bulk.as_deref()).with_context(|| {
+        format!(
+            "failed to decode texture {} from {}",
+            export.object_name, p.path
+        )
+    })
 }
 
 /// `convert <x.umap> --to gltf`: the level's placed static meshes as one
@@ -97,7 +113,8 @@ pub fn read_texture(p: &LoadedPackage, name: Option<&str>) -> Result<IrTexture> 
 pub fn convert_map(source: &Path, output: &Path) -> Result<()> {
     use unrealizer_core::assets::ue45::level::read_level;
     let map = load(source)?;
-    let level = read_level(&map.package, &map.data).context("failed to read the map's placements")?;
+    let level =
+        read_level(&map.package, &map.data).context("failed to read the map's placements")?;
     let name = source
         .file_stem()
         .and_then(|s| s.to_str())
@@ -108,7 +125,10 @@ pub fn convert_map(source: &Path, output: &Path) -> Result<()> {
         .then(|| {
             source
                 .ancestors()
-                .find(|a| a.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Content")))
+                .find(|a| {
+                    a.file_name()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("Content"))
+                })
                 .map(Path::to_path_buf)
         })
         .flatten();
@@ -123,7 +143,9 @@ pub fn convert_map(source: &Path, output: &Path) -> Result<()> {
             } else {
                 match (&content_root, p.mesh_package.strip_prefix("/Game/")) {
                     (Some(root), Some(rel)) => load(&root.join(format!("{rel}.uasset"))),
-                    _ => Err(anyhow::anyhow!("no --game given and no Content folder above the map")),
+                    _ => Err(anyhow::anyhow!(
+                        "no --game given and no Content folder above the map"
+                    )),
                 }
             };
             match loaded.and_then(|l| read_mesh(&l)) {
@@ -141,10 +163,20 @@ pub fn convert_map(source: &Path, output: &Path) -> Result<()> {
             actors.push((p.actor.clone(), slot));
         }
     }
-    std::fs::create_dir_all(output).with_context(|| format!("failed to create {}", output.display()))?;
+    std::fs::create_dir_all(output)
+        .with_context(|| format!("failed to create {}", output.display()))?;
     let bin = format!("{name}.bin");
-    let doc = unrealizer_core::export::gltf::export_level(&name, &[], &meshes, &actors, &[], &[], &bin, "textures")
-        .context("failed to build glTF document")?;
+    let doc = unrealizer_core::export::gltf::export_level(
+        &name,
+        &[],
+        &meshes,
+        &actors,
+        &[],
+        &[],
+        &bin,
+        "textures",
+    )
+    .context("failed to build glTF document")?;
     let gltf_path = output.join(format!("{name}.gltf"));
     std::fs::write(&gltf_path, &doc.json)?;
     std::fs::write(output.join(&bin), &doc.bin)?;
@@ -162,7 +194,10 @@ pub fn convert_map(source: &Path, output: &Path) -> Result<()> {
         "missing_meshes": missing,
         "skipped": level.skipped,
     });
-    std::fs::write(output.join("map.json"), serde_json::to_string_pretty(&report)?)?;
+    std::fs::write(
+        output.join("map.json"),
+        serde_json::to_string_pretty(&report)?,
+    )?;
     println!(
         "Exported {}: {} of {} placements with {} meshes ({} meshes missing, {} components skipped)",
         gltf_path.display(),
@@ -173,7 +208,9 @@ pub fn convert_map(source: &Path, output: &Path) -> Result<()> {
         level.skipped.len()
     );
     if !missing.is_empty() && !using_game() {
-        println!("  Meshes live in the game's archives: add --game <Content/Paks folder> to place them.");
+        println!(
+            "  Meshes live in the game's archives: add --game <Content/Paks folder> to place them."
+        );
     }
     Ok(())
 }

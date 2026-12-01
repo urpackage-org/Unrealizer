@@ -96,7 +96,10 @@ impl Props {
     }
     pub fn get_all(&self, name: &str) -> impl Iterator<Item = &Prop> {
         let name = name.to_string();
-        self.0.iter().filter(move |(n, _)| *n == name).map(|(_, p)| p)
+        self.0
+            .iter()
+            .filter(move |(n, _)| *n == name)
+            .map(|(_, p)| p)
     }
 }
 
@@ -220,16 +223,28 @@ fn read_type_tree(r: &mut BinaryReader, ctx: &Ctx) -> Result<TypeNode> {
 }
 
 fn node_to_type(n: &TypeNode) -> PropType {
-    let first = |i: usize| n.inner.get(i).map(node_to_type).unwrap_or_else(|| simple("None"));
+    let first = |i: usize| {
+        n.inner
+            .get(i)
+            .map(node_to_type)
+            .unwrap_or_else(|| simple("None"))
+    };
     match n.name.as_str() {
-        "StructProperty" => PropType::Struct(n.inner.first().map(|x| x.name.clone()).unwrap_or_default()),
+        "StructProperty" => {
+            PropType::Struct(n.inner.first().map(|x| x.name.clone()).unwrap_or_default())
+        }
         "ArrayProperty" => PropType::Array(Box::new(first(0))),
         "SetProperty" => PropType::Set(Box::new(first(0))),
         "OptionalProperty" => PropType::Optional(Box::new(first(0))),
         "MapProperty" => PropType::Map(Box::new(first(0)), Box::new(first(1))),
         "EnumProperty" => PropType::Enum {
             name: n.inner.first().map(|x| x.name.clone()).unwrap_or_default(),
-            inner: Box::new(n.inner.get(1).map(node_to_type).unwrap_or_else(|| simple("ByteProperty"))),
+            inner: Box::new(
+                n.inner
+                    .get(1)
+                    .map(node_to_type)
+                    .unwrap_or_else(|| simple("ByteProperty")),
+            ),
         },
         other => simple(other),
     }
@@ -364,7 +379,9 @@ pub fn read_unversioned(r: &mut BinaryReader, ctx: &Ctx, m: &Usmap, class: &str)
             zero_bits.div_ceil(32) * 4
         };
         let raw = r.read_bytes(bytes)?;
-        (0..zero_bits).map(|i| raw[i / 8] >> (i % 8) & 1 != 0).collect()
+        (0..zero_bits)
+            .map(|i| raw[i / 8] >> (i % 8) & 1 != 0)
+            .collect()
     };
     let mut props = Props::default();
     let (mut index, mut zi) = (0usize, 0usize);
@@ -476,7 +493,8 @@ fn read_value(r: &mut BinaryReader, ctx: &Ctx, ty: &PropType, mode: Mode) -> Res
                 r.read_i32()?;
                 Prop::Name(ctx.name(r)?)
             }
-            "MulticastDelegateProperty" | "MulticastInlineDelegateProperty"
+            "MulticastDelegateProperty"
+            | "MulticastInlineDelegateProperty"
             | "MulticastSparseDelegateProperty" => {
                 let n = count(r)?;
                 for _ in 0..n {
@@ -594,7 +612,11 @@ fn read_soft_path(r: &mut BinaryReader, ctx: &Ctx) -> Result<String> {
         ctx.name(r)?
     };
     let sub = read_fstring_fixed(r)?;
-    Ok(if sub.is_empty() { asset } else { format!("{asset}:{sub}") })
+    Ok(if sub.is_empty() {
+        asset
+    } else {
+        format!("{asset}:{sub}")
+    })
 }
 
 fn read_text(r: &mut BinaryReader, ctx: &Ctx) -> Result<String> {

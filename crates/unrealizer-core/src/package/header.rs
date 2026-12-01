@@ -160,7 +160,10 @@ impl PackageHeader {
                 return v;
             }
         }
-        super::ue_version::UeVersion::from_file_versions(self.file_version_ue4, self.file_version_ue5)
+        super::ue_version::UeVersion::from_file_versions(
+            self.file_version_ue4,
+            self.file_version_ue5,
+        )
     }
 }
 

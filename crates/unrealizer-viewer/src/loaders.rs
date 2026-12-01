@@ -219,7 +219,11 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
 /// A cooked UE4/UE5 static or skeletal mesh (the named export, else the
 /// first mesh). Unversioned files need UNREALIZER_UE_VERSION (and
 /// UNREALIZER_USMAP for unversioned properties).
-fn load_ue45(path: &Path, object: Option<&PackageEntry>, source: String) -> anyhow::Result<ViewMesh> {
+fn load_ue45(
+    path: &Path,
+    object: Option<&PackageEntry>,
+    source: String,
+) -> anyhow::Result<ViewMesh> {
     use unrealizer_core::assets::ue45;
     let p = unrealizer_core::archive::LoadedPackage::open(path)
         .with_context(|| format!("failed to open {}", path.display()))?;
@@ -234,13 +238,24 @@ fn load_ue45(path: &Path, object: Option<&PackageEntry>, source: String) -> anyh
         })
         .with_context(|| format!("no static or skeletal mesh in {}", path.display()))?;
     if export_class_name(&p.package, export) == "SkeletalMesh" {
-        let mesh = ue45::skeletal_mesh::read_skeletal_mesh(&p.package, export, &p.data, p.bulk.as_deref())?;
+        let mesh = ue45::skeletal_mesh::read_skeletal_mesh(
+            &p.package,
+            export,
+            &p.data,
+            p.bulk.as_deref(),
+        )?;
         let mut character = IrCharacter::new(mesh.name.clone());
         character.skeleton = mesh.skeleton.clone();
         character.mesh = mesh;
-        Ok(from_character(&character, AssetKind::Character, source, &[]))
+        Ok(from_character(
+            &character,
+            AssetKind::Character,
+            source,
+            &[],
+        ))
     } else {
-        let mesh = ue45::static_mesh::read_static_mesh(&p.package, export, &p.data, p.bulk.as_deref())?;
+        let mesh =
+            ue45::static_mesh::read_static_mesh(&p.package, export, &p.data, p.bulk.as_deref())?;
         Ok(ViewMesh::from_ir(&mesh, AssetKind::StaticMesh, source, &[]))
     }
 }

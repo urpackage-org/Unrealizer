@@ -98,7 +98,10 @@ fn find_archives(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
 
 pub fn is_archive(p: &Path) -> bool {
     matches!(
-        p.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(),
+        p.extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
         Some("pak") | Some("utoc")
     )
 }
@@ -117,7 +120,11 @@ impl GameFiles {
         }
         // Base archives first, patches (`_P`) last so they override.
         files.sort_by_key(|p| {
-            let s = p.file_stem().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+            let s = p
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_ascii_lowercase();
             (s.ends_with("_p"), p.clone())
         });
         let mut vfs = Self {
@@ -127,7 +134,9 @@ impl GameFiles {
             skipped: Vec::new(),
         };
         for f in files {
-            let is_utoc = f.extension().is_some_and(|e| e.eq_ignore_ascii_case("utoc"));
+            let is_utoc = f
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("utoc"));
             let opened = if is_utoc {
                 IoStore::open(&f, key.clone()).map(Archive::Io)
             } else {
@@ -197,11 +206,17 @@ impl GameFiles {
     /// Finds a file by exact path, case-insensitively, or by `/Game/...`
     /// package path, or by unique path suffix.
     pub fn find(&self, path: &str) -> Option<&VfsEntry> {
-        let p = path.replace('\\', "/").trim_start_matches('/').to_ascii_lowercase();
+        let p = path
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
         if let Some(e) = self.entries.get(&p) {
             return Some(e);
         }
-        let p = p.strip_prefix("game/").map(|r| format!("content/{r}")).unwrap_or(p);
+        let p = p
+            .strip_prefix("game/")
+            .map(|r| format!("content/{r}"))
+            .unwrap_or(p);
         let tail = format!("/{p}");
         let mut hits = self.entries.iter().filter(|(k, _)| k.ends_with(&tail));
         let first = hits.next()?;
@@ -233,7 +248,9 @@ impl GameFiles {
     /// Loads `.uasset`/`.umap` (+ `.uexp`, `.ubulk`) or a zen package.
     pub fn load_package(&self, path: &str) -> Result<LoadedPackage> {
         let mut p = path.to_string();
-        if !p.to_ascii_lowercase().ends_with(".uasset") && !p.to_ascii_lowercase().ends_with(".umap") {
+        if !p.to_ascii_lowercase().ends_with(".uasset")
+            && !p.to_ascii_lowercase().ends_with(".umap")
+        {
             if self.find(&format!("{p}.uasset")).is_some() {
                 p.push_str(".uasset");
             } else {

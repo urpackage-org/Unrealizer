@@ -23,7 +23,10 @@ impl AesKey {
 
     pub fn parse(text: &str) -> Result<Self> {
         let t = text.trim();
-        let hex = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+        let hex = t
+            .strip_prefix("0x")
+            .or_else(|| t.strip_prefix("0X"))
+            .unwrap_or(t);
         let bytes = if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             (0..32)
                 .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
@@ -39,7 +42,9 @@ impl AesKey {
 
     /// The key from `UNREALIZER_AES_KEY`, if set.
     pub fn from_env() -> Option<Result<Self>> {
-        std::env::var("UNREALIZER_AES_KEY").ok().map(|k| Self::parse(&k))
+        std::env::var("UNREALIZER_AES_KEY")
+            .ok()
+            .map(|k| Self::parse(&k))
     }
 
     /// AES-256-ECB decrypt in place. `data.len()` must be a multiple of 16.
@@ -77,7 +82,9 @@ mod tests {
     #[test]
     fn parses_hex_and_base64_forms_of_the_same_key() {
         let b64 = "lNJbw660IOC+kU7cnVQ1oeqrXyhk4J6UAZrCBbcnp94=";
-        let raw = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
         let hex: String = raw.iter().map(|b| format!("{b:02X}")).collect();
         let mut a = [7u8; 16];
         let mut b = [7u8; 16];

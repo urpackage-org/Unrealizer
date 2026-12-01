@@ -381,7 +381,9 @@ impl PakFile {
         let footer = read_footer(source.as_ref())?;
         let mut index = source.read_at(footer.index_offset, footer.index_size as usize)?;
         let decrypt = |buf: &mut Vec<u8>| -> Result<()> {
-            let k = key.as_ref().ok_or_else(|| key_required("this .pak index"))?;
+            let k = key
+                .as_ref()
+                .ok_or_else(|| key_required("this .pak index"))?;
             let len = buf.len() - buf.len() % 16;
             k.decrypt(&mut buf[..len]);
             Ok(())
@@ -531,10 +533,13 @@ impl PakFile {
             e.compression_block_size as usize
         };
         for b in &e.blocks {
-            let start = b.start.checked_sub(e.header_size).ok_or_else(|| ParseError::InvalidData {
-                offset: e.offset,
-                message: format!("`{}` block starts inside its header", e.name),
-            })? as usize;
+            let start =
+                b.start
+                    .checked_sub(e.header_size)
+                    .ok_or_else(|| ParseError::InvalidData {
+                        offset: e.offset,
+                        message: format!("`{}` block starts inside its header", e.name),
+                    })? as usize;
             let end = (b.end - e.header_size) as usize;
             let chunk = data.get(start..end).ok_or(ParseError::UnexpectedEof {
                 offset: data_start + start as u64,

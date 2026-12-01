@@ -184,7 +184,9 @@ impl IoStore {
         if block_entry_size != 12 {
             return Err(ParseError::InvalidData {
                 offset: 36,
-                message: format!("utoc compression block entry size {block_entry_size}, expected 12"),
+                message: format!(
+                    "utoc compression block entry size {block_entry_size}, expected 12"
+                ),
             });
         }
         let need = entry_count
@@ -193,7 +195,9 @@ impl IoStore {
         if need > toc.len() {
             return Err(ParseError::InvalidData {
                 offset: 24,
-                message: format!("utoc claims {entry_count} chunks and {block_count} blocks; file is too small"),
+                message: format!(
+                    "utoc claims {entry_count} chunks and {block_count} blocks; file is too small"
+                ),
             });
         }
         let mut c = Cursor::new(toc);
@@ -356,7 +360,11 @@ impl IoStore {
             .binary_search_by(|e| e.name.as_str().cmp(name))
             .ok()
             .map(|i| &self.entries[i])
-            .or_else(|| self.entries.iter().find(|e| e.name.eq_ignore_ascii_case(name)))
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .find(|e| e.name.eq_ignore_ascii_case(name))
+            })
     }
 
     pub fn has_chunk(&self, id: &ChunkId) -> bool {

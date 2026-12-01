@@ -34,7 +34,8 @@ pub fn decompress_named(method: &str, data: &[u8], out_len: usize) -> Result<Vec
         "zstd" => {
             let mut d = ruzstd::decoding::StreamingDecoder::new(data)
                 .map_err(|e| fail(format!("zstd: {e}")))?;
-            d.read_exact(&mut out).map_err(|e| fail(format!("zstd: {e}")))?;
+            d.read_exact(&mut out)
+                .map_err(|e| fail(format!("zstd: {e}")))?;
         }
         "lz4" => {
             let n = lz4_flex::block::decompress_into(data, &mut out)
@@ -71,7 +72,10 @@ mod tests {
     #[test]
     fn lz4_round_trip() {
         let packed = lz4_flex::block::compress(b"abcabcabcabcabc");
-        assert_eq!(decompress_named("LZ4", &packed, 15).unwrap(), b"abcabcabcabcabc");
+        assert_eq!(
+            decompress_named("LZ4", &packed, 15).unwrap(),
+            b"abcabcabcabcabc"
+        );
     }
 
     #[test]

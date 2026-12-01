@@ -73,6 +73,15 @@ Code: `crates/unrealizer-core/src/mixer/` (library) and `games/` (installs).
    with their own material slots and textures. The result is an ordinary
    `CharacterClosure`, so `export::gltf::export_closure` writes it and its
    `report` lists what came from where.
+6. **Weld seams** (`mixer/seam.rs`). A part's *cut* vertices are those whose
+   position a triangle left behind in the source also uses (the neck ring of
+   a head, the shoulder ring of an arm). The part further from the core
+   (hands/feet > head/limbs > torso/hips; then later recipe parts) snaps its
+   cut vertices onto the nearest cut vertex of the part it hangs from, within
+   12% of pelvis-head height, copying position, normal and skin weights so
+   the seam stays closed under animation. Spare vertices on the wider ring
+   then close onto the welded ring. The report gives welded / left-open
+   counts.
 
 ## Viewer / GUI API
 
@@ -115,8 +124,11 @@ sit on the right bones, the UE5 rebind takes the A-pose, nothing is mirrored.
 - **UE5 projects** get the glTF folder under
   `Content/Unrealizer/Characters/<Name>/`; the editor imports it
   (Interchange). That is not a cooked `.uasset` and not instant play.
-- **Seams are not welded.** Where parts from different characters meet
-  (neck, shoulders, wrists) there can be gaps or overlaps; the report warns.
+- **Seams are welded only where the source mesh was connected.** UT2004
+  characters are often built from separate overlapping pieces (Night's arms,
+  many hands); a piece that was never joined to its neighbour has no cut
+  ring, so nothing is welded and it overlaps as it did in the source. Rings
+  of very different size weld with some stretched triangles.
 - **Only skinned humanoids.** Vertex-animated UE1 meshes (`.3d`) and
   morph targets are not mixed (morph loss is reported). Non-humanoid rigs
   (Krall, Skaarj tails) need `bone_overrides` and may still not fit.

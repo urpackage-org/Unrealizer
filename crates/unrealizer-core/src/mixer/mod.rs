@@ -18,6 +18,7 @@
 pub mod part;
 pub mod retarget;
 pub mod rig;
+pub mod seam;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -169,8 +170,11 @@ pub fn mix(
         character,
     );
     let mut triangles_by_slot: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+    // Which part (index into `order`) each output vertex came from.
+    let mut vertex_part: Vec<usize> = Vec::new();
+    let mut vertex_cut: Vec<bool> = Vec::new();
 
-    for id in &order {
+    for (part_index, id) in order.iter().enumerate() {
         let regions: BTreeSet<BodyRegion> = assignment
             .iter()
             .filter(|(_, s)| *s == id)
@@ -182,7 +186,7 @@ pub fn mix(
         let src = get(id)?;
         let src_ch = &src.character;
         let src_rig = RigMap::build(&src_ch.skeleton, &recipe.overrides(id));
-        let piece = extract_part(&src_ch.mesh, &src_rig, &regions);
+        let (piece, piece_cuts) = part::extract_part_with_cuts(&src_ch.mesh, &src_rig, &regions);
         let region_list = regions
             .iter()
             .map(|r| format!("{r:?}"))
@@ -213,7 +217,9 @@ pub fn mix(
                 None => v.clone(),
             };
             out.character.mesh.vertices.push(v);
+            vertex_part.push(part_index);
         }
+        vertex_cut.extend(piece_cuts);
 
         let mut slot_map: HashMap<i32, usize> = HashMap::new();
         for section in &piece.sections {
@@ -278,14 +284,51 @@ pub fn mix(
     }
     out.character.sync_mesh_skeleton();
 
-    if order.len() > 1 {
+    if vertex_part.iter().any(|&p| p > 0) {
+        let region: Vec<BodyRegion> = out
+            .character
+            .mesh
+            .vertices
+            .iter()
+            .map(|v| {
+                let bone = v.influences.first().map_or(0, |i| i.bone as usize);
+                target.rig.bone_region(bone)
+            })
+            .collect();
+        let height = target_height(&target);
+        let stats = seam::weld_seams(
+            &mut out.character.mesh,
+            &vertex_part,
+            &region,
+            &vertex_cut,
+            SEAM_REACH * height,
+        );
         out.report.note(
-            FidelitySeverity::Warning,
+            FidelitySeverity::Info,
             "mesh",
-            "part borders are not welded; seams may show where regions from different characters meet",
+            format!(
+                "welded {} seam vertices onto neighbouring parts ({} left open: no neighbour within {:.0}% of pelvis-head height)",
+                stats.snapped,
+                stats.unmatched,
+                SEAM_REACH * 100.0
+            ),
         );
     }
     Ok(out)
+}
+
+/// How far (as a fraction of pelvis-to-head height) a border vertex may move
+/// to close a seam. Neck and shoulder rings of humanoid parts land within
+/// a few percent of each other after rebinding; much further means the
+/// parts do not actually meet there.
+const SEAM_REACH: f32 = 0.12;
+
+fn target_height(target: &PosedRig) -> f32 {
+    let at = |c: CanonicalBone| target.rig.landmarks.get(&c).map(|&i| target.positions[i]);
+    match (at(CanonicalBone::Pelvis), at(CanonicalBone::Head)) {
+        (Some(p), Some(h)) => (0..3).map(|k| (p[k] - h[k]).powi(2)).sum::<f32>().sqrt(),
+        _ => 0.0,
+    }
 }
 
 /// Load a source character from disk. UE2 packages load the full closure

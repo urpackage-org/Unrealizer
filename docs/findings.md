@@ -266,10 +266,7 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
 - **UC1 animation keys** are shorts: quaternions / 16383, positions / 100
   (UE Viewer `AnalogTrack::SerializeUC1`). Not yet checked on the
   `XBoxGame.umd` packages.
-- **Golem `.gem`** (`Aida.gem`): `LGEM`, version 1, file size, then five
-  (count, offset) pairs; 48-byte records from offset 128 look like animation
-  entries (30 fps), and a NUL-separated name table sits near the end
-  (`Base`, `IdleWaitBreathe02`, `walkfrwd01`). Not decoded.
+- **Golem `.gem`** (`Aida.gem`): `LGEM` skeletal container — now natively decoded (see "Unreal II Golem (`.gem` / `LGEM`), 2026-12-01" below).
 
 ## UE2 (UT2004 / UC2) characters
 
@@ -520,7 +517,12 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
   - Package 0 inside linear-load streams stores its Name, Import, and Export tables sequentially right after the summary header (`Package::parse_sequential`), while export `serial_offset` values remain PC-side offsets unusable inside the stream.
   - World `UModel` BSP starts with `None` + 41 zero bytes (`FBox` + `FSphere`) followed by `Vectors`, `Points`, `Nodes`, `Surfs`, and `Verts`.
   - In UT99 PS2 `.lin`, lazy dependency preloads (e.g. `Fire.WetTexture` / `hubeffects`) inject dependency package/class data mid-`FBspSurf` immediately after `Texture` (`ObjectRef`), occasionally on the very last surface (`dom-osiris.lin` surf 209/210). Resyncing requires checking either subsequent surfaces (`min(6, remaining)`) or, when `< 6` remain, matching the immediately following `Verts` header with `nvt >= max_vp` computed from `Nodes`. Verified **54/54** UT99 PS2 `.lin` maps (`dm-deck16.lin` = 4,531 tris / 28/28 textures, `dm-hood.lin` = 2,343 tris / 20/20 textures).
-  - UC1 `.lin` files frame chunks as `[u32 raw_size][u32 comp_size][zlib 0x78 ...]`, store `u16`-length names (`uses_uc1_names()`), and follow UE2 `FBspNode`/`FBspSurf` layouts (`TexPanner`/`Cubemap` material refs included). Verified **32/32** playable UC1 `.lin` maps (`BR-*`, `CTF-*`, `DM-*`, `DOM-*`).
+  - **UC1 `.lin` files** frame chunks as `[u32 raw_size][u32 comp_size][zlib 0x78 ...]`, store `u16`-length names (`uses_uc1_names()`), and follow UE2 `FBspNode`/`FBspSurf` layouts (`TexPanner`/`Cubemap` material refs included). Verified **32/32** playable UC1 `.lin` maps (`BR-*`, `CTF-*`, `DM-*`, `DOM-*`).
+- **Unreal II Golem (`.gem` / `LGEM`), 2026-12-01**:
+  - **Container**: 128-byte LE `u32[32]` header (`hdr[0]="LGEM"`, `hdr[1]=1`, `hdr[2]=file_size`), Latin-1 NUL-separated string table (`hdr[3..6]`), 64-byte objects (`hdr[6..8]`), 16-byte imports (`hdr[8..10]`), `u32` value pool (`hdr[10..12]`), and 16-byte typed properties (`hdr[12..14]`: `val_type` 1=int, 2=f32, 3=string, 4=signed 1-based object/import ref; `array_index = type_and_idx >> 16`). All 226 shipped `.gem` files use skeletal `GemBlueprint` → `GemModel` (0 `GemPointFrames` files exist).
+  - **Geometry & Skeleton**: `GemBoneHierarchy` = `BoneCount * 88` bytes (`name_idx`, `parent_idx`, `t[3]`, RH `q[4]`, `s[3]`); `GemBonePoints` = `BoneCount*4` + `PointCount*16` (`pos[3]`, `u16 wc`, `u16 ws`) + `WeightCount*8` (`u32 bone`, `f32 w`) + `NormalCount*16`; `GemVertices` = `VertexCount*10` bytes (`u16 pt, norm, uv, col` at offset 0); `GemTexUVFrames` = `TexUVCount*8` bytes (`f32 u, v`); `GemTriangles` = `80`-byte header (`tri_count = u[0]`) + `tri_count*8` (`u16 mat, v0, v1, v2`, CCW outward in Golem Y-up RH).
+  - **Materials**: `GemMaterials` stores `MaterialCount * 32 + LevelCount * 320` bytes (`mat[i]` `u[0]=slot_name`, `u[2]` `lvl_start=(u[2]>>16)`/`lvl_count=((u[2]>>8)&0xff)`; `lvl[lvl_start]` `u[17]` = texture name string index). Variants also specify `GemBlueprint.Material` (`MattT.<Group>.<Mat>`) and `CommonBlueprint`.
+  - **5-byte Animation Keys (`GemBoneFrames`)**: Payload holds `UsedBoneCount` `u32` string-table indices naming the animated bones (`file.str_at(idx)`), `t_mask`/`r_mask`/`s_mask` (`FrameCount * ceil(ub/8)` bytes), `FrameCount * 16`-byte frame info, `tc*12`-byte translations, `rc*5`-byte rotations, `sc*12`-byte scales. Each 5-byte rotation encodes `[axis_oct_24 | angle_16]` with sign bits `23(X), 22(Y), 21(Z)` and 21-bit octahedral L1 projection (`M=2047`, `a=(v24>>11)&0x3ff`, `b=v24&0x7ff`; fold `(2048-a, 2047-b)` when `a+b>2047`; `iz=2047-ix-iy`) plus angle `ang16 / 65536 * 2*pi` applied as `q_bind * q_delta` (`min |qdot| = 0.9999998` across 913/913 keys vs `ArmorAnimsAimDn_Fr01.FT.psa`), while translation keys add `q_bind`-rotated delta (`max err = 1e-6`).
 
 ## glTF hand-off
 

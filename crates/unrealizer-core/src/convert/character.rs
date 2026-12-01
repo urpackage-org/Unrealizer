@@ -597,3 +597,409 @@ fn scripted_source(pkg: &Package, data: &[u8], name: &str) -> Option<String> {
         .filter(|o| !o.is_null())?;
     Some(object_name(pkg, source))
 }
+
+/// Load an Unreal II Golem `.gem` (`LGEM`) character/weapon/creature closure:
+/// mesh, skeleton, animations (from `source_path`, `extra_gems`, or bounded
+/// companion `*Anims.gem` discovery), and resolved `.utx` slot textures.
+pub fn load_golem_closure(
+    source_path: &std::path::Path,
+    data: &[u8],
+    asset_name: Option<&str>,
+    extra_gems: &[(&std::path::Path, &[u8])],
+    skin_packages: &[(&Package, &[u8])],
+    search_dirs: &[std::path::PathBuf],
+) -> Result<CharacterClosure> {
+    use crate::assets::golem::{self, GolemCharacterData, GolemFile};
+
+    let abs_source = std::fs::canonicalize(source_path).unwrap_or_else(|_| {
+        if source_path.is_relative() {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(source_path))
+                .unwrap_or_else(|_| source_path.to_path_buf())
+        } else {
+            source_path.to_path_buf()
+        }
+    });
+
+    let primary = GolemFile::parse(data)?;
+    let explicit_bytes: Vec<&[u8]> = extra_gems.iter().map(|(_, b)| *b).collect();
+    let mut parsed_extra: Vec<GolemFile<'_>> = Vec::with_capacity(explicit_bytes.len());
+    for bytes in &explicit_bytes {
+        parsed_extra.push(GolemFile::parse(bytes)?);
+    }
+
+    // Bounded companion animation/hierarchy/geometry discovery when `primary` has
+    // unsatisfied imports or no local animations.
+    let has_local_anims = primary
+        .objects
+        .iter()
+        .any(|o| o.class_name == "GemBoneFrames");
+    let imported_scripts = primary.imported_by_class("GemScripts");
+    let mut missing_objects: Vec<(String, String)> = Vec::new();
+    for class_name in [
+        "GemVertices",
+        "GemTriangles",
+        "GemBonePoints",
+        "GemTexUVFrames",
+        "GemMaterials",
+        "GemBoneHierarchy",
+    ] {
+        for name in primary.imported_by_class(class_name) {
+            let already_provided = parsed_extra.iter().any(|gf| {
+                gf.objects.iter().any(|o| {
+                    o.name.eq_ignore_ascii_case(&name)
+                        && o.class_name.eq_ignore_ascii_case(class_name)
+                })
+            });
+            if !already_provided {
+                missing_objects.push((name, class_name.to_string()));
+            }
+        }
+    }
+
+    let need_anims = !has_local_anims && parsed_extra.is_empty() && !imported_scripts.is_empty();
+    let mut companion_buffers: Vec<Vec<u8>> = Vec::new();
+    if need_anims || !missing_objects.is_empty() {
+        companion_buffers = discover_golem_companions(
+            &abs_source,
+            if need_anims { &imported_scripts } else { &[] },
+            &missing_objects,
+        );
+    }
+    let mut companion_parsed: Vec<GolemFile<'_>> =
+        Vec::with_capacity(parsed_extra.len() + companion_buffers.len());
+    for buf in &companion_buffers {
+        if let Ok(gf) = GolemFile::parse(buf) {
+            companion_parsed.push(gf);
+        }
+    }
+    let mut extra_refs: Vec<&GolemFile<'_>> = Vec::new();
+    extra_refs.extend(parsed_extra.iter());
+    extra_refs.extend(companion_parsed.iter());
+
+    let GolemCharacterData {
+        character,
+        material_slots,
+        skeleton_warning,
+        ..
+    } = golem::read_golem_character(&primary, asset_name, &extra_refs)?;
+
+    let source = CharacterSource::Unreal2Golem {
+        path: abs_source.display().to_string(),
+        blueprint: Some(character.name.clone()),
+    };
+    let mut closure = CharacterClosure::new(source, character);
+    if let Some(warn) = skeleton_warning {
+        closure.report.defaulted(warn);
+    }
+    closure.manifest.entries.push(ClosureManifestEntry {
+        source_name: closure.character.name.clone(),
+        source_class: "GemBlueprint".into(),
+        required: true,
+        target_name: Some(closure.character.name.clone()),
+        status: "resolved".into(),
+    });
+    if !closure.character.animations.is_empty() {
+        closure.manifest.entries.push(ClosureManifestEntry {
+            source_name: closure
+                .character
+                .animations
+                .first()
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| "GemBoneFrames".into()),
+            source_class: "GemBoneFrames".into(),
+            required: false,
+            target_name: None,
+            status: format!(
+                "resolved ({} sequences)",
+                closure.character.animations.len()
+            ),
+        });
+    }
+
+    resolve_golem_slots(
+        &mut closure,
+        &abs_source,
+        &material_slots,
+        skin_packages,
+        search_dirs,
+    );
+    Ok(closure)
+}
+
+fn discover_golem_companions(
+    source_path: &std::path::Path,
+    imported_scripts: &[String],
+    imported_objects: &[(String, String)],
+) -> Vec<Vec<u8>> {
+    use crate::assets::golem::GolemFile;
+
+    let Some(parent) = source_path.parent() else {
+        return Vec::new();
+    };
+    let mut dirs = vec![parent.to_path_buf()];
+    if let Some(grand) = parent.parent() {
+        dirs.push(grand.join("Biped"));
+        dirs.push(grand.to_path_buf());
+    }
+
+    let mut candidates = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path == source_path || !path.is_file() {
+                continue;
+            }
+            if !path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gem"))
+            {
+                continue;
+            }
+            if !candidates.contains(&path) {
+                candidates.push(path);
+            }
+        }
+    }
+
+    // Rank candidates matching imported object prefixes or script names first.
+    candidates.sort_by_key(|p| {
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let exact_obj = !stem.is_empty()
+            && imported_objects
+                .iter()
+                .any(|(n, _)| n.to_ascii_lowercase().starts_with(&stem));
+        let exact_script = !stem.is_empty()
+            && imported_scripts.iter().any(|s| {
+                let sl = s.to_ascii_lowercase();
+                sl.starts_with(&stem) || stem.contains(&sl)
+            });
+        let anim_like = stem.contains("anim");
+        let rank = if exact_obj {
+            0u8
+        } else if exact_script {
+            1
+        } else if anim_like {
+            2
+        } else {
+            3
+        };
+        (rank, stem)
+    });
+    candidates.truncate(32);
+
+    let mut remaining_objs: Vec<(String, String)> = imported_objects.to_vec();
+    let mut found_anim = imported_scripts.is_empty();
+    let mut out = Vec::new();
+    for path in candidates {
+        if remaining_objs.is_empty() && found_anim {
+            break;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(gf) = GolemFile::parse(&bytes) else {
+            continue;
+        };
+        let provides_obj = remaining_objs.iter().any(|(name, cls)| {
+            gf.objects.iter().any(|o| {
+                o.name.eq_ignore_ascii_case(name) && o.class_name.eq_ignore_ascii_case(cls)
+            })
+        });
+        let provides_script = !imported_scripts.is_empty()
+            && gf.objects.iter().any(|o| {
+                o.class_name == "GemScripts"
+                    && imported_scripts
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case(&o.name))
+            })
+            && gf.objects.iter().any(|o| o.class_name == "GemBoneFrames");
+        if provides_obj || provides_script {
+            if provides_obj {
+                remaining_objs.retain(|(name, cls)| {
+                    !gf.objects.iter().any(|o| {
+                        o.name.eq_ignore_ascii_case(name) && o.class_name.eq_ignore_ascii_case(cls)
+                    })
+                });
+            }
+            if provides_script {
+                found_anim = true;
+            }
+            out.push(bytes);
+        }
+    }
+    out
+}
+
+fn resolve_golem_slots(
+    closure: &mut CharacterClosure,
+    source_path: &std::path::Path,
+    material_slots: &[crate::assets::golem::GolemMaterialSlot],
+    skin_packages: &[(&Package, &[u8])],
+    search_dirs: &[std::path::PathBuf],
+) {
+    use crate::convert::map::{resolve_package_object_texture, PackageSearch};
+
+    let mut dirs = search_dirs.to_vec();
+    let mut cur = source_path.parent();
+    for _ in 0..5 {
+        let Some(dir) = cur else { break };
+        for sub in ["textures", "Textures"] {
+            let cand = dir.join(sub);
+            if cand.is_dir() && !dirs.contains(&cand) {
+                dirs.push(cand);
+            }
+        }
+        cur = dir.parent();
+    }
+
+    let mut search = PackageSearch::new(dirs);
+    // Inspect only the file name and up to 2 immediate parent directories so user
+    // home folder names do not skew preferred category package selection.
+    let local_scope: String = source_path
+        .components()
+        .rev()
+        .take(3)
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join("/");
+    let preferred_pkg = if local_scope.contains("weapon") {
+        "GlmWeaponsT"
+    } else if local_scope.contains("creature") {
+        "GlmCreaturesT"
+    } else if local_scope.contains("decoration") {
+        "GlmDecorationsT"
+    } else if local_scope.contains("projectile") {
+        "GlmProjectilesT"
+    } else {
+        "GlmCharactersT"
+    };
+    let fallback_pkgs = [
+        preferred_pkg,
+        "MattT",
+        "GlmCharactersT",
+        "GlmCreaturesT",
+        "GlmWeaponsT",
+        "GlmDecorationsT",
+        "GlmProjectilesT",
+        "CharacterFXT",
+        "WeaponFXT",
+        "XMPT",
+        "JamesT",
+        "GrantT",
+        "GraysonT",
+        "MalekythT",
+        "ScottT",
+        "TedT",
+        "ryanT",
+    ];
+
+    let slot_count = closure.character.mesh.materials.len();
+    closure.textures = Vec::with_capacity(slot_count);
+    closure.materials = Vec::with_capacity(slot_count);
+    let mut tex_cache: std::collections::HashMap<(Option<String>, String), Option<IrTexture>> =
+        std::collections::HashMap::new();
+
+    for (i, slot) in closure.character.mesh.materials.iter().enumerate() {
+        let meta = material_slots.get(i);
+        let mat_path = meta.and_then(|m| m.material_path.as_deref());
+        let tex_name = meta.and_then(|m| m.texture_name.as_deref());
+
+        let cache_key = (
+            mat_path.map(str::to_ascii_lowercase),
+            tex_name.unwrap_or("").to_ascii_lowercase(),
+        );
+        let resolved = if let Some(cached) = tex_cache.get(&cache_key) {
+            cached.clone()
+        } else {
+            let mut found = None;
+            // Let explicit `--skins` `.utx` packages override stock textures/materials.
+            if !skin_packages.is_empty() {
+                if let Some(tname) = tex_name {
+                    for &(p, bytes) in skin_packages {
+                        if let Ok(t) = p.texture_by_name(tname, bytes) {
+                            found = Some(t);
+                            break;
+                        }
+                    }
+                }
+                if found.is_none() {
+                    if let Some(obj_name) = mat_path.and_then(|f| f.split('.').next_back()) {
+                        for &(p, bytes) in skin_packages {
+                            if let Ok(t) = p.texture_by_name(obj_name, bytes) {
+                                found = Some(t);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if found.is_none() {
+                if let Some(full) = mat_path {
+                    let parts: Vec<&str> = full.split('.').collect();
+                    if parts.len() >= 2 {
+                        let pkg_name = parts[0];
+                        let obj_name = parts[parts.len() - 1];
+                        let group_name = (parts.len() >= 3).then_some(parts[parts.len() - 2]);
+                        found = resolve_package_object_texture(
+                            pkg_name,
+                            group_name,
+                            obj_name,
+                            &mut search,
+                        );
+                    }
+                }
+            }
+            if found.is_none() {
+                if let Some(tname) = tex_name {
+                    for pkg_name in fallback_pkgs {
+                        if let Some(t) =
+                            resolve_package_object_texture(pkg_name, None, tname, &mut search)
+                        {
+                            found = Some(t);
+                            break;
+                        }
+                    }
+                }
+            }
+            tex_cache.insert(cache_key, found.clone());
+            found
+        };
+
+        let label = mat_path
+            .or(tex_name)
+            .or_else(|| meta.map(|m| m.slot_name.as_str()))
+            .unwrap_or("Untextured")
+            .to_string();
+        let status = if resolved.is_some() {
+            "resolved"
+        } else {
+            "unresolved"
+        };
+        closure.manifest.entries.push(ClosureManifestEntry {
+            source_name: label.clone(),
+            source_class: "Texture".into(),
+            required: false,
+            target_name: resolved.as_ref().map(|t| t.name.clone()),
+            status: status.into(),
+        });
+        let material = translate_legacy_to_pbr(
+            &format!("slot_{i}_{label}"),
+            resolved.clone(),
+            None,
+            None,
+            slot.poly_flags,
+            false,
+        );
+        closure.materials.push(Some(material));
+        closure.textures.push(resolved);
+    }
+}

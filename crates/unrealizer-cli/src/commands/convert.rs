@@ -91,6 +91,11 @@ pub fn run(
         if umap {
             return super::ue45::convert_map(source, _output);
         }
+        if unrealizer_core::games::catalog::sniff_file(source).ok()
+            == Some(unrealizer_core::games::catalog::FileKind::Golem)
+        {
+            return run_gltf_golem(source, asset, _output, report_path, skins, search, json);
+        }
         if asset.is_none() && super::convert_map::is_map(source)? {
             return super::convert_map::run(source, _output, report_path, search, json);
         }
@@ -376,8 +381,6 @@ fn run_gltf_closure(
         load_ue1_skeletal_closure, load_ue1_vertex_closure, load_ue2_closure, load_ue3_closure,
         resolve_ue2_slots_from_search,
     };
-    use unrealizer_core::export::encode_texture_png;
-    use unrealizer_core::export::gltf::{closure_texture_files, export_closure};
     use unrealizer_core::ir::closure::CharacterSource;
     use unrealizer_core::package::{EngineGeneration, Package};
 
@@ -475,27 +478,156 @@ fn run_gltf_closure(
     }
     .context("failed to load mesh closure")?;
 
+    write_gltf_closure_dir(source, asset, &closure, output_dir, report_path, json)
+}
+
+fn run_gltf_golem(
+    source: &Path,
+    asset: Option<&str>,
+    output_dir: &Path,
+    report_path: Option<&Path>,
+    skins: &[std::path::PathBuf],
+    search: &[std::path::PathBuf],
+    json: bool,
+) -> anyhow::Result<()> {
+    use unrealizer_core::convert::character::load_golem_closure;
+    use unrealizer_core::package::Package;
+
+    let raw =
+        std::fs::read(source).with_context(|| format!("failed to read {}", source.display()))?;
+    let abs_source = std::fs::canonicalize(source).unwrap_or_else(|_| {
+        if source.is_relative() {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(source))
+                .unwrap_or_else(|_| source.to_path_buf())
+        } else {
+            source.to_path_buf()
+        }
+    });
+
+    let mut gem_paths = Vec::new();
+    let mut pkg_paths = Vec::new();
+    for p in skins {
+        if unrealizer_core::games::catalog::sniff_file(p).ok()
+            == Some(unrealizer_core::games::catalog::FileKind::Golem)
+        {
+            gem_paths.push(p.clone());
+        } else {
+            pkg_paths.push(p.clone());
+        }
+    }
+
+    let gem_bytes: Vec<(std::path::PathBuf, Vec<u8>)> = gem_paths
+        .iter()
+        .map(|p| {
+            std::fs::read(p)
+                .with_context(|| format!("failed to read {}", p.display()))
+                .map(|b| (p.clone(), b))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    let gem_refs: Vec<(&Path, &[u8])> = gem_bytes
+        .iter()
+        .map(|(p, b)| (p.as_path(), b.as_slice()))
+        .collect();
+
+    let skin_data: Vec<Vec<u8>> = pkg_paths
+        .iter()
+        .map(|p| Package::read_bytes(p).with_context(|| format!("failed to read {}", p.display())))
+        .collect::<anyhow::Result<_>>()?;
+    let skin_packages: Vec<Package> = pkg_paths
+        .iter()
+        .zip(&skin_data)
+        .map(|(p, bytes)| {
+            Package::parse(bytes).with_context(|| format!("failed to parse {}", p.display()))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    let skin_refs: Vec<(&Package, &[u8])> = skin_packages
+        .iter()
+        .zip(&skin_data)
+        .map(|(p, bytes)| (p, bytes.as_slice()))
+        .collect();
+
+    let mut extra_search = search.to_vec();
+    for p in &pkg_paths {
+        if let Some(dir) = p.parent() {
+            let dir_buf = if dir.as_os_str().is_empty() {
+                std::path::PathBuf::from(".")
+            } else {
+                dir.to_path_buf()
+            };
+            if !extra_search.contains(&dir_buf) {
+                extra_search.push(dir_buf);
+            }
+        }
+    }
+    let search_dirs =
+        unrealizer_core::convert::map::default_search_dirs(&abs_source, &extra_search);
+
+    let closure = load_golem_closure(
+        &abs_source,
+        &raw,
+        asset,
+        &gem_refs,
+        &skin_refs,
+        &search_dirs,
+    )
+    .context("failed to load Golem .gem closure")?;
+
+    write_gltf_closure_dir(&abs_source, asset, &closure, output_dir, report_path, json)
+}
+
+fn sanitize_output_stem(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c == '/' || c == '\\' || c == '\0' {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() || trimmed.contains("..") {
+        "asset".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn write_gltf_closure_dir(
+    source: &Path,
+    asset: Option<&str>,
+    closure: &unrealizer_core::ir::CharacterClosure,
+    output_dir: &Path,
+    report_path: Option<&Path>,
+    json: bool,
+) -> anyhow::Result<()> {
+    use unrealizer_core::export::encode_texture_png;
+    use unrealizer_core::export::gltf::{closure_texture_files, export_closure};
+
     std::fs::create_dir_all(output_dir)
         .with_context(|| format!("failed to create {}", output_dir.display()))?;
     let textures_dir = output_dir.join("textures");
     std::fs::create_dir_all(&textures_dir)
         .with_context(|| format!("failed to create {}", textures_dir.display()))?;
 
-    let asset_name = asset
+    let raw_name = asset
         .map(str::to_string)
         .unwrap_or_else(|| closure.character.name.clone());
+    let asset_name = sanitize_output_stem(&raw_name);
     let gltf_path = output_dir.join(format!("{asset_name}.gltf"));
     let bin_name = format!("{asset_name}.bin");
     let bin_path = output_dir.join(&bin_name);
 
     let doc =
-        export_closure(&closure, &bin_name, "textures").context("failed to build glTF document")?;
+        export_closure(closure, &bin_name, "textures").context("failed to build glTF document")?;
     std::fs::write(&gltf_path, &doc.json)
         .with_context(|| format!("failed to write {}", gltf_path.display()))?;
     std::fs::write(&bin_path, &doc.bin)
         .with_context(|| format!("failed to write {}", bin_path.display()))?;
 
-    for (file_name, texture) in closure_texture_files(&closure) {
+    for (file_name, texture) in closure_texture_files(closure) {
         let png = encode_texture_png(texture).context("failed to encode texture PNG")?;
         let png_path = textures_dir.join(&file_name);
         std::fs::write(&png_path, &png)

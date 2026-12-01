@@ -199,6 +199,42 @@ pub fn resolve_material_refs(
         .collect()
 }
 
+/// Resolve an export `obj_name` (and optional `group_name` when path is
+/// `Pkg.Group.Obj`) inside package `pkg_name` (via `search`) to its diffuse
+/// `IrTexture`, following `Shader`/`FinalBlend`/`Combiner` chains into
+/// imported packages when needed.
+pub(crate) fn resolve_package_object_texture(
+    pkg_name: &str,
+    group_name: Option<&str>,
+    obj_name: &str,
+    search: &mut PackageSearch,
+) -> Option<IrTexture> {
+    let key = pkg_name.to_ascii_lowercase();
+    let (pkg, data) = search.take(pkg_name)?;
+    let out = (|| {
+        let index = group_name
+            .and_then(|g| {
+                pkg.exports.iter().position(|e| {
+                    e.object_name.eq_ignore_ascii_case(obj_name)
+                        && crate::assets::common::object_name(&pkg, e.outer).eq_ignore_ascii_case(g)
+                })
+            })
+            .or_else(|| {
+                pkg.exports
+                    .iter()
+                    .position(|e| e.object_name.eq_ignore_ascii_case(obj_name))
+            })?;
+        let (owner, tex_idx) = resolve_material(None, index, (&pkg, &data), search, 0)?;
+        let (tex_pkg, tex_data) = match owner.as_deref() {
+            None => (&pkg, data.as_slice()),
+            Some(name) => search.get(name).map(|(p, d)| (p, d.as_slice()))?,
+        };
+        crate::assets::read_texture(tex_data, tex_pkg, tex_idx).ok()
+    })();
+    search.cache.insert(key, Some((pkg, data)));
+    out
+}
+
 /// Load the UE3 `StaticMesh` export `name` of `pkg` with its kDOP collision
 /// triangles. Each section's material is followed to its diffuse texture,
 /// in `pkg` or, for an import, in the package `search` finds by name.

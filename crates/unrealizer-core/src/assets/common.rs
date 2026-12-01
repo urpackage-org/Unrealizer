@@ -79,6 +79,11 @@ impl<'a> PkgReader<'a> {
         self.r.position()
     }
 
+    /// Bytes remaining from the current position to the end of the buffer.
+    pub fn remaining(&self) -> usize {
+        self.r.remaining()
+    }
+
     /// Seek to an absolute position (error rather than clamp on overrun).
     pub fn seek(&mut self, pos: u64) -> Result<()> {
         if pos > self.r.len() as u64 {
@@ -341,8 +346,20 @@ pub fn ensure_count(count: i32, what: &str) -> Result<usize> {
     Ok(count as usize)
 }
 
+/// Bound a `Vec::with_capacity` hint by both remaining buffer bytes and 1M
+/// items so malformed counts cannot trigger huge eager heap allocations.
+pub fn safe_vec_capacity(count: usize, remaining: usize, min_elem_bytes: usize) -> usize {
+    count.min(remaining / min_elem_bytes.max(1)).min(1_048_576)
+}
+
 /// Skip `count` fixed-size array items of `item_size` bytes.
 pub fn skip_fixed(r: &mut PkgReader<'_>, count: i32, item_size: u64) -> Result<()> {
+    if count < 0 {
+        return Err(ParseError::InvalidData {
+            offset: r.pos(),
+            message: format!("negative fixed array count {count}"),
+        });
+    }
     let total = (count as u64)
         .checked_mul(item_size)
         .ok_or_else(|| ParseError::InvalidData {

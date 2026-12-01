@@ -725,16 +725,15 @@ struct GemPoint {
     weight_start: u16,
 }
 
-fn read_bone_points(
-    file: &GolemFile<'_>,
-    obj: &GolemObject,
-) -> Result<(
+type BonePointsData = (
     Vec<GemPoint>,
     Vec<(u32, f32)>,
     Vec<[f32; 3]>,
     usize,
     GolemRef,
-)> {
+);
+
+fn read_bone_points(file: &GolemFile<'_>, obj: &GolemObject) -> Result<BonePointsData> {
     let data = file.data(obj);
     let bc = file.prop_u32(obj, "BoneCount").unwrap_or(0) as usize;
     let pc = file.prop_u32(obj, "PointCount").unwrap_or(0) as usize;
@@ -902,13 +901,15 @@ struct RawBindBone {
     rotation: [f32; 4],
 }
 
+type ResolvedHierarchy = (IrSkeleton, Vec<RawBindBone>, Option<String>, Option<String>);
+
 fn resolve_hierarchy<'a>(
     bp_file: &'a GolemFile<'a>,
     primary_file: &'a GolemFile<'a>,
     extra_files: &[&'a GolemFile<'a>],
     hier_ref: GolemRef,
     bone_count_hint: usize,
-) -> Result<(IrSkeleton, Vec<RawBindBone>, Option<String>, Option<String>)> {
+) -> Result<ResolvedHierarchy> {
     match hier_ref {
         GolemRef::Object(idx) => {
             if let Some(bh) = bp_file.objects.get(idx) {
@@ -1162,6 +1163,16 @@ fn read_bone_frames(
     if ub == 0 || fc == 0 {
         return Ok(None);
     }
+    const MAX_ANIM_FRAMES: usize = 100_000;
+    if fc > MAX_ANIM_FRAMES {
+        return Err(ParseError::InvalidData {
+            offset: obj.data_range.start as u64,
+            message: format!(
+                "animation `{}` frame count {fc} exceeds limit ({MAX_ANIM_FRAMES})",
+                obj.name
+            ),
+        });
+    }
 
     let mbytes = ub.div_ceil(8);
     let t_mask_off = ub
@@ -1302,8 +1313,8 @@ fn read_bone_frames(
         }
     }
 
-    let times: Vec<f32> = (0..fc).map(|f| f as f32 / rate).collect();
     let mut tracks = Vec::new();
+    let mut times: Option<Vec<f32>> = None;
     for bi in 0..ub {
         let Some(bone_idx) = used_bones[bi] else {
             continue;
@@ -1311,8 +1322,9 @@ fn read_bone_frames(
         if t_keys[bi].is_empty() && r_keys[bi].is_empty() {
             continue;
         }
+        let shared_times = times.get_or_insert_with(|| (0..fc).map(|f| f as f32 / rate).collect());
         let mut track = IrBoneTrack::new(bone_idx);
-        track.times = times.clone();
+        track.times = shared_times.clone();
         if !r_keys[bi].is_empty() {
             track.rotations = sample_rotations(&r_keys[bi], fc)
                 .into_iter()

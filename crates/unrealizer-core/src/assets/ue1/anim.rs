@@ -68,7 +68,11 @@ pub(super) fn parse_animations(
 
 fn read_ref_bones(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<RawNamedBone>> {
     let count = ensure_count(r.read_array_count()?, "ref bones")?;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(crate::assets::common::safe_vec_capacity(
+        count,
+        r.remaining(),
+        9,
+    ));
     for _ in 0..count {
         out.push(RawNamedBone {
             name: read_fname_text(r, pkg)?,
@@ -81,19 +85,31 @@ fn read_ref_bones(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<RawNamedBo
 
 fn read_moves(r: &mut PkgReader<'_>) -> Result<Vec<RawMotionChunk>> {
     let count = ensure_count(r.read_array_count()?, "moves")?;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(crate::assets::common::safe_vec_capacity(
+        count,
+        r.remaining(),
+        28,
+    ));
     for _ in 0..count {
         let _root_speed = r.read_fvector()?;
         let track_time = r.read_f32()?;
         let _start_bone = r.read_i32()?;
         let _flags = r.read_u32()?;
         let bone_count = ensure_count(r.read_array_count()?, "bone indices")?;
-        let mut bone_indices = Vec::with_capacity(bone_count);
+        let mut bone_indices = Vec::with_capacity(crate::assets::common::safe_vec_capacity(
+            bone_count,
+            r.remaining(),
+            4,
+        ));
         for _ in 0..bone_count {
             bone_indices.push(r.read_i32()?);
         }
         let track_count = ensure_count(r.read_array_count()?, "anim tracks")?;
-        let mut anim_tracks = Vec::with_capacity(track_count);
+        let mut anim_tracks = Vec::with_capacity(crate::assets::common::safe_vec_capacity(
+            track_count,
+            r.remaining(),
+            8,
+        ));
         for _ in 0..track_count {
             anim_tracks.push(read_analog_track(r)?);
         }
@@ -113,17 +129,29 @@ fn read_moves(r: &mut PkgReader<'_>) -> Result<Vec<RawMotionChunk>> {
 fn read_analog_track(r: &mut PkgReader<'_>) -> Result<RawAnalogTrack> {
     let _flags = r.read_u32()?;
     let quat_count = ensure_count(r.read_array_count()?, "key quat")?;
-    let mut key_quat = Vec::with_capacity(quat_count);
+    let mut key_quat = Vec::with_capacity(crate::assets::common::safe_vec_capacity(
+        quat_count,
+        r.remaining(),
+        16,
+    ));
     for _ in 0..quat_count {
         key_quat.push(r.read_fquat()?);
     }
     let pos_count = ensure_count(r.read_array_count()?, "key pos")?;
-    let mut key_pos = Vec::with_capacity(pos_count);
+    let mut key_pos = Vec::with_capacity(crate::assets::common::safe_vec_capacity(
+        pos_count,
+        r.remaining(),
+        12,
+    ));
     for _ in 0..pos_count {
         key_pos.push(r.read_fvector()?);
     }
     let time_count = ensure_count(r.read_array_count()?, "key time")?;
-    let mut key_time = Vec::with_capacity(time_count);
+    let mut key_time = Vec::with_capacity(crate::assets::common::safe_vec_capacity(
+        time_count,
+        r.remaining(),
+        4,
+    ));
     for _ in 0..time_count {
         key_time.push(r.read_f32()?);
     }
@@ -137,14 +165,22 @@ fn read_analog_track(r: &mut PkgReader<'_>) -> Result<RawAnalogTrack> {
 
 fn read_anim_seqs(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<RawAnimSeq>> {
     let count = ensure_count(r.read_array_count()?, "anim seqs")?;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(crate::assets::common::safe_vec_capacity(
+        count,
+        r.remaining(),
+        16,
+    ));
     for _ in 0..count {
         let name = read_fname_text(r, pkg)?;
         let _group = read_fname_text(r, pkg)?; // UE1 stores a single group FName
         let start_frame = r.read_i32()?;
         let num_frames = r.read_i32()?;
         let notify_count = ensure_count(r.read_array_count()?, "notifies")?;
-        let mut notifies = Vec::with_capacity(notify_count);
+        let mut notifies = Vec::with_capacity(crate::assets::common::safe_vec_capacity(
+            notify_count,
+            r.remaining(),
+            5,
+        ));
         for _ in 0..notify_count {
             let time = r.read_f32()?;
             let function = read_fname_text(r, pkg)?;

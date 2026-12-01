@@ -195,7 +195,7 @@ fn validate_animations(
     character: &crate::ir::IrCharacter,
 ) -> Result<()> {
     for anim in &character.animations {
-        let duration = anim.num_frames as f32 / anim.rate.max(0.001);
+        let _duration = anim.num_frames as f32 / anim.rate.max(0.001);
         for track in &anim.tracks {
             if track.bone >= character.skeleton.bone_count() {
                 report.error_lit(

@@ -78,7 +78,11 @@ pub(super) fn parse_animations(
 
 fn read_ref_bones(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<RawNamedBone>> {
     let count = ensure_count(r.read_array_count()?, "ref bones")?;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(crate::assets::common::safe_vec_capacity(
+        count,
+        r.remaining(),
+        9,
+    ));
     for _ in 0..count {
         out.push(RawNamedBone {
             name: read_fname_text(r, pkg)?,
@@ -100,19 +104,31 @@ fn read_ref_bones(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<RawNamedBo
 
 fn read_moves(r: &mut PkgReader<'_>) -> Result<Vec<RawMotionChunk>> {
     let count = ensure_count(r.read_array_count()?, "moves")?;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(crate::assets::common::safe_vec_capacity(
+        count,
+        r.remaining(),
+        28,
+    ));
     for _ in 0..count {
         let _root_speed = r.read_fvector()?;
         let track_time = r.read_f32()?;
         let _start_bone = r.read_i32()?;
         let _flags = r.read_u32()?;
         let bone_count = ensure_count(r.read_array_count()?, "bone indices")?;
-        let mut bone_indices = Vec::with_capacity(bone_count);
+        let mut bone_indices = Vec::with_capacity(crate::assets::common::safe_vec_capacity(
+            bone_count,
+            r.remaining(),
+            4,
+        ));
         for _ in 0..bone_count {
             bone_indices.push(r.read_i32()?);
         }
         let track_count = ensure_count(r.read_array_count()?, "anim tracks")?;
-        let mut anim_tracks = Vec::with_capacity(track_count);
+        let mut anim_tracks = Vec::with_capacity(crate::assets::common::safe_vec_capacity(
+            track_count,
+            r.remaining(),
+            8,
+        ));
         for _ in 0..track_count {
             anim_tracks.push(read_analog_track(r)?);
         }
@@ -451,7 +467,11 @@ fn read_uc1_analog_track(r: &mut PkgReader<'_>) -> Result<RawAnalogTrack> {
 
 fn read_anim_seqs(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<RawAnimSeq>> {
     let count = ensure_count(r.read_array_count()?, "anim seqs")?;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(crate::assets::common::safe_vec_capacity(
+        count,
+        r.remaining(),
+        16,
+    ));
     for _ in 0..count {
         // UE2 reads f28 before the sequence name (version >= 115).
         let _f28 = if r.version >= 115 { r.read_f32()? } else { 0.0 };
@@ -474,7 +494,11 @@ fn read_anim_seqs(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<RawAnimSeq
 
 fn read_fname_array(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<String>> {
     let count = ensure_count(r.read_array_count()?, "groups")?;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(crate::assets::common::safe_vec_capacity(
+        count,
+        r.remaining(),
+        1,
+    ));
     for _ in 0..count {
         out.push(read_fname_text(r, pkg)?);
     }
@@ -483,7 +507,11 @@ fn read_fname_array(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<String>>
 
 fn read_notifies(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<(f32, String)>> {
     let count = ensure_count(r.read_array_count()?, "notifies")?;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(crate::assets::common::safe_vec_capacity(
+        count,
+        r.remaining(),
+        5,
+    ));
     for _ in 0..count {
         let time = r.read_f32()?;
         // UC2 licensee 1 keeps only the notify object.

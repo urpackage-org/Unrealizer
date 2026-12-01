@@ -10,7 +10,7 @@ use std::io::Read;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -304,7 +304,7 @@ fn run_archives(
         if opts.check_only {
             rep.status = "readable";
         } else if mesh || texture {
-            let Some(safe_path) = unrealizer_core::archive::sanitize_archive_path(&path) else {
+            let Some(safe_path) = unrealizer_core::archive::sanitize_archive_path(path) else {
                 rep.status = "failed";
                 rep.notes.push(format!("unsafe archive path `{path}`"));
                 reports.push(rep);
@@ -778,6 +778,41 @@ fn print_summary(report: &BatchReport, report_path: &Path) {
 // `batch-package`: the per-package worker (run as a child process).
 // ---------------------------------------------------------------------------
 
+struct TempBatchDir(PathBuf);
+
+impl TempBatchDir {
+    fn new() -> anyhow::Result<Self> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for _ in 0..16 {
+            let dir = std::env::temp_dir().join(format!(
+                "unrealizer-batch-{}-{ts}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        anyhow::bail!("could not create unique temporary batch directory")
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempBatchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Convert everything convertible in one package into `output`, then print a
 /// one-line [`WorkerResult`] JSON. Per-item failures are recorded, not fatal.
 pub fn run_package(source: &Path, output: &Path, search: &[PathBuf]) -> anyhow::Result<()> {
@@ -786,16 +821,21 @@ pub fn run_package(source: &Path, output: &Path, search: &[PathBuf]) -> anyhow::
     let mut result = WorkerResult::default();
 
     // The convert commands read the file again from disk, so a .uz2 gets a
-    // decompressed copy next to the output.
+    // decompressed copy in a RAII temp directory cleaned up on exit/error.
+    let _temp_guard;
     let decompressed = if unrealizer_core::compression::uz2::is_uz2_path(source) {
-        let name = source.file_stem().unwrap_or_default();
-        let path = std::env::temp_dir()
-            .join(format!("unrealizer-batch-{}", std::process::id()))
-            .join(name);
-        std::fs::create_dir_all(path.parent().unwrap())?;
+        let raw_stem = source
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("package");
+        let name = safe_name(raw_stem);
+        let temp_dir = TempBatchDir::new()?;
+        let path = temp_dir.path().join(name);
+        _temp_guard = Some(temp_dir);
         std::fs::write(&path, &raw)?;
         Some(path)
     } else {
+        _temp_guard = None;
         None
     };
     let src = decompressed.as_deref().unwrap_or(source);
@@ -815,9 +855,6 @@ pub fn run_package(source: &Path, output: &Path, search: &[PathBuf]) -> anyhow::
         ));
     }
 
-    if let Some(path) = decompressed {
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
     println!("{}", serde_json::to_string(&result)?);
     Ok(())
 }

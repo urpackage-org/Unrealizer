@@ -210,8 +210,8 @@ fn human_output(
     }
 
     println!(
-        "\n{:<6} {:<14} {:<32} {:<12} {}",
-        "Idx", "Kind", "Object Name", "Class", "Size"
+        "\n{:<6} {:<14} {:<32} {:<12} Size",
+        "Idx", "Kind", "Object Name", "Class"
     );
     for e in exports {
         let size = e

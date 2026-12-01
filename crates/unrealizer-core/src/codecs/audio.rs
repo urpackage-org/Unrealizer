@@ -65,7 +65,10 @@ pub fn parse_wav(bytes: &[u8]) -> Result<WavInfo> {
                 data: body..end,
             });
         }
-        pos = body + size + (size & 1);
+        let Some(next) = body.checked_add(size).and_then(|p| p.checked_add(size & 1)) else {
+            break;
+        };
+        pos = next;
     }
     Err(bad("WAV has no data chunk"))
 }
@@ -149,8 +152,15 @@ pub fn decode_aica_wav(bytes: &[u8]) -> Result<Vec<u8>> {
         *sample as i16
     };
 
+    const MAX_AICA_PCM_BYTES: usize = 256 << 20;
     let data = &bytes[info.data];
-    let mut pcm = Vec::with_capacity(data.len() * 4);
+    let out_bytes = data.len().saturating_mul(4);
+    if out_bytes > MAX_AICA_PCM_BYTES {
+        return Err(bad(format!(
+            "AICA ADPCM decoded size {out_bytes} exceeds limit ({MAX_AICA_PCM_BYTES})"
+        )));
+    }
+    let mut pcm = Vec::with_capacity(out_bytes.min(64 << 20));
     let (mut sample, mut step) = (0i32, 127i32);
     for &b in data {
         let s0 = decode_nibble(b & 0xF, &mut sample, &mut step);

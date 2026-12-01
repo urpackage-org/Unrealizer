@@ -65,13 +65,14 @@ fn describe_target(target: &str) -> Result<&str, String> {
     supported_targets()
         .iter()
         .find_map(|(t, d)| if *t == target { Some(d) } else { None })
-        .map(|d: &&str| *d)
+        .copied()
         .ok_or_else(|| {
             let names = supported_target_names().join(", ");
             format!("unknown target `{target}`; supported: {names}")
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     source: &Path,
     asset: Option<&str>,
@@ -576,23 +577,8 @@ fn run_gltf_golem(
     write_gltf_closure_dir(&abs_source, asset, &closure, output_dir, report_path, json)
 }
 
-fn sanitize_output_stem(name: &str) -> String {
-    let cleaned: String = name
-        .chars()
-        .map(|c| {
-            if c == '/' || c == '\\' || c == '\0' {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim_matches('.');
-    if trimmed.is_empty() || trimmed.contains("..") {
-        "asset".to_string()
-    } else {
-        trimmed.to_string()
-    }
+pub(crate) fn sanitize_output_stem(name: &str) -> String {
+    unrealizer_core::export::gltf::sanitize_file_stem(name, "asset")
 }
 
 fn write_gltf_closure_dir(
@@ -764,12 +750,13 @@ fn run_gltf_static_mesh(
         load_static_mesh(pkg, data, name, &mut search)
     }
     .with_context(|| format!("failed to load StaticMesh {name}"))?;
+    let safe_mesh = sanitize_output_stem(name);
     let mut meshes = vec![closure.mesh.clone()];
     meshes.extend(collision_meshes(&closure, &format!("UCX_{name}")));
     std::fs::create_dir_all(output_dir.join("textures"))
         .with_context(|| format!("failed to create {}", output_dir.display()))?;
-    let gltf_path = output_dir.join(format!("{name}.gltf"));
-    let bin_name = format!("{name}.bin");
+    let gltf_path = output_dir.join(format!("{safe_mesh}.gltf"));
+    let bin_name = format!("{safe_mesh}.bin");
     let doc = export_level(
         name,
         &meshes,
@@ -785,22 +772,13 @@ fn run_gltf_static_mesh(
     std::fs::write(&gltf_path, &doc.json)
         .with_context(|| format!("failed to write {}", gltf_path.display()))?;
     std::fs::write(output_dir.join(&bin_name), &doc.bin)?;
-    let mut written = std::collections::HashSet::new();
-    for texture in closure
-        .textures
-        .iter()
-        .chain(&closure.normal_textures)
-        .flatten()
-    {
-        if written.insert(texture.name.clone()) {
-            let png = encode_texture_png(texture).context("failed to encode texture PNG")?;
-            std::fs::write(
-                output_dir
-                    .join("textures")
-                    .join(format!("{}.png", texture.name)),
-                png,
-            )?;
-        }
+    for (file_name, texture) in unrealizer_core::export::gltf::slot_texture_files(
+        closure.materials.len(),
+        &closure.textures,
+        &closure.normal_textures,
+    ) {
+        let png = encode_texture_png(texture).context("failed to encode texture PNG")?;
+        std::fs::write(output_dir.join("textures").join(&file_name), png)?;
     }
     let resolved = closure.texture_status.iter().filter(|(_, ok)| *ok).count();
     let unresolved = closure.texture_status.len() - resolved;
@@ -929,6 +907,7 @@ fn run_ut2004_static_mesh(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn printer(
     source: &Path,
     target: &str,

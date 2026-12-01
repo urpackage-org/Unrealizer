@@ -1,10 +1,9 @@
 //! Character closure validation tests.
 
 use unrealizer_core::convert::validate_closure;
-use unrealizer_core::error::Result;
 use unrealizer_core::ir::closure::{CharacterClosure, CharacterSource};
 use unrealizer_core::ir::fidelity::FidelitySeverity;
-use unrealizer_core::ir::{IrBone, IrCharacter, IrInfluence, IrSkeletalMesh, IrSkeleton, IrVertex};
+use unrealizer_core::ir::{IrBone, IrCharacter, IrInfluence, IrVertex};
 
 fn make_character(name: &str, bone_count: usize) -> IrCharacter {
     let mut character = IrCharacter::new(name);
@@ -56,7 +55,7 @@ fn rejects_character_with_empty_mesh() {
 
 #[test]
 fn rejects_character_with_empty_skeleton() {
-    let mut character = make_character("NoBones", 0);
+    let character = make_character("NoBones", 0);
     let mut closure = CharacterClosure::new(
         CharacterSource::Ue1Package {
             path: "x.u".into(),
@@ -159,7 +158,7 @@ fn rejects_skeleton_bone_with_invalid_parent() {
 
 #[test]
 fn rejects_missing_required_texture_dependency() {
-    let mut character = make_character("SkinDep", 1);
+    let character = make_character("SkinDep", 1);
     let mut closure = CharacterClosure::new(
         CharacterSource::Ue1Package {
             path: "x.u".into(),
@@ -182,7 +181,7 @@ fn rejects_missing_required_texture_dependency() {
 
 #[test]
 fn records_preservation_for_valid_character() {
-    let mut character = make_character("Preserved", 2);
+    let character = make_character("Preserved", 2);
     let mut closure = CharacterClosure::new(
         CharacterSource::Ue1Package {
             path: "x.u".into(),

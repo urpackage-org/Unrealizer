@@ -68,18 +68,109 @@ pub fn export_closure(
     Ok(doc.finish(stats))
 }
 
+/// Sanitize a texture/asset/sound name into a single safe filename stem with no
+/// path separators, drive letters, URI-unsafe delimiters (`#`, `?`, `%`,
+/// whitespace), control characters, or `.` / `..` segments.
+pub fn sanitize_file_stem(name: &str, fallback: &str) -> String {
+    let mut cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | '\0' | ':' | '#' | '?' | '%' => '_',
+            _ if c.is_control() || c.is_whitespace() => '_',
+            _ => c,
+        })
+        .collect();
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", "_");
+    }
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Sanitize a texture name into a safe filename stem (`texture` fallback).
+pub fn safe_texture_file_stem(name: &str) -> String {
+    sanitize_file_stem(name, "texture")
+}
+
+/// Deterministic, case-insensitive PNG filename allocator shared by glTF writers
+/// and callers writing PNG files to disk.
+#[derive(Debug, Default)]
+pub struct TextureFileAllocator {
+    by_name: HashMap<String, String>,
+    used_stems: std::collections::HashSet<String>,
+}
+
+impl TextureFileAllocator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return `(file_name, is_new)` for `tex_name`, disambiguating
+    /// case-insensitive stem collisions with `_{n}.png` in call order.
+    pub fn file_name_for(&mut self, tex_name: &str) -> (String, bool) {
+        if let Some(existing) = self.by_name.get(tex_name) {
+            return (existing.clone(), false);
+        }
+        let base = safe_texture_file_stem(tex_name);
+        let mut stem = base.clone();
+        let mut suffix = 1usize;
+        while !self.used_stems.insert(stem.to_ascii_lowercase()) {
+            stem = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        let file_name = format!("{stem}.png");
+        self.by_name.insert(tex_name.to_string(), file_name.clone());
+        (file_name, true)
+    }
+
+    /// Collect unique `(file_name, texture)` pairs in the exact slot traversal
+    /// order used by glTF material generation (`0..slot_count`, base then normal).
+    pub fn alloc_slot_textures<'a>(
+        &mut self,
+        slot_count: usize,
+        slot_textures: &'a [Option<IrTexture>],
+        slot_normals: &'a [Option<IrTexture>],
+    ) -> Vec<(String, &'a IrTexture)> {
+        let mut out = Vec::new();
+        for i in 0..slot_count {
+            for tex in [slot_textures.get(i), slot_normals.get(i)]
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let (file_name, is_new) = self.file_name_for(&tex.name);
+                if is_new {
+                    out.push((file_name, tex));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Unique `(file_name, texture)` pairs matching [`export_level`] /
+/// [`export_level_with_lights`] material image URIs.
+pub fn slot_texture_files<'a>(
+    slot_count: usize,
+    slot_textures: &'a [Option<IrTexture>],
+    slot_normals: &'a [Option<IrTexture>],
+) -> Vec<(String, &'a IrTexture)> {
+    TextureFileAllocator::new().alloc_slot_textures(slot_count, slot_textures, slot_normals)
+}
+
 /// The `(file_name, texture)` pairs an `export_closure` caller should write as
-/// PNGs into `texture_dir`, deduplicated by texture name.
+/// PNGs into `texture_dir`, deduplicated by texture name and sanitized against
+/// path traversal and case-insensitive filename collisions.
 pub fn closure_texture_files(closure: &CharacterClosure) -> Vec<(String, &IrTexture)> {
-    let mut seen = std::collections::HashSet::new();
-    closure
-        .textures
-        .iter()
-        .chain(&closure.normal_textures)
-        .flatten()
-        .filter(|tex| seen.insert(tex.name.clone()))
-        .map(|tex| (format!("{}.png", tex.name), tex))
-        .collect()
+    slot_texture_files(
+        closure.materials.len(),
+        &closure.textures,
+        &closure.normal_textures,
+    )
 }
 
 fn build_character_document(character: &IrCharacter, bin_uri: &str) -> (Document, GltfStats) {
@@ -721,10 +812,11 @@ impl Document {
         }
     }
 
-    /// Append bytes and create a buffer view + accessor for them.
-    fn add_accessor(
+    /// Allocate a buffer view and accessor header and reserve `byte_len` bytes
+    /// directly inside `self.bin`, avoiding intermediate per-accessor `Vec<u8>`.
+    fn begin_accessor(
         &mut self,
-        bytes: &[u8],
+        byte_len: usize,
         component_type: u32,
         count: usize,
         kind: &'static str,
@@ -732,12 +824,12 @@ impl Document {
     ) -> u32 {
         self.align4();
         let byte_offset = self.bin.len() as u32;
-        self.bin.extend_from_slice(bytes);
+        self.bin.reserve(byte_len);
         let view = self.buffer_views.len() as u32;
         self.buffer_views.push(GltfBufferView {
             buffer: 0,
             byte_offset,
-            byte_length: bytes.len() as u32,
+            byte_length: byte_len as u32,
             target,
         });
         let accessor = self.accessors.len() as u32;
@@ -754,78 +846,83 @@ impl Document {
     }
 
     fn add_f32_vec_accessor(&mut self, data: &[f32], components: usize, kind: &'static str) -> u32 {
-        let mut bytes = Vec::with_capacity(data.len() * 4);
-        for v in data {
-            bytes.extend_from_slice(&v.to_le_bytes());
-        }
-        self.add_accessor(
-            &bytes,
+        let accessor = self.begin_accessor(
+            data.len() * 4,
             FLOAT,
             data.len() / components,
             kind,
             Some(ARRAY_BUFFER),
-        )
+        );
+        for v in data {
+            self.bin.extend_from_slice(&v.to_le_bytes());
+        }
+        accessor
     }
 
     /// Animation sampler output: same layout as a vertex attribute, but its
     /// buffer view must not carry the ARRAY_BUFFER target.
     fn add_f32_anim_output(&mut self, data: &[f32], components: usize, kind: &'static str) -> u32 {
-        let mut bytes = Vec::with_capacity(data.len() * 4);
+        let accessor =
+            self.begin_accessor(data.len() * 4, FLOAT, data.len() / components, kind, None);
         for v in data {
-            bytes.extend_from_slice(&v.to_le_bytes());
+            self.bin.extend_from_slice(&v.to_le_bytes());
         }
-        self.add_accessor(&bytes, FLOAT, data.len() / components, kind, None)
+        accessor
     }
 
     fn add_u16_vec_accessor(&mut self, data: &[u16], components: usize, kind: &'static str) -> u32 {
-        let mut bytes = Vec::with_capacity(data.len() * 2);
-        for v in data {
-            bytes.extend_from_slice(&v.to_le_bytes());
-        }
-        self.add_accessor(
-            &bytes,
+        let accessor = self.begin_accessor(
+            data.len() * 2,
             UNSIGNED_SHORT,
             data.len() / components,
             kind,
             Some(ARRAY_BUFFER),
-        )
+        );
+        for v in data {
+            self.bin.extend_from_slice(&v.to_le_bytes());
+        }
+        accessor
     }
 
     fn add_u32_scalar_accessor(&mut self, data: &[u32]) -> u32 {
-        let mut bytes = Vec::with_capacity(data.len() * 4);
-        for v in data {
-            bytes.extend_from_slice(&v.to_le_bytes());
-        }
-        self.add_accessor(
-            &bytes,
+        let accessor = self.begin_accessor(
+            data.len() * 4,
             UNSIGNED_INT,
             data.len(),
             "SCALAR",
             Some(ELEMENT_ARRAY_BUFFER),
-        )
+        );
+        for v in data {
+            self.bin.extend_from_slice(&v.to_le_bytes());
+        }
+        accessor
     }
 
     fn add_f32_scalar_accessor(&mut self, data: &[f32]) -> u32 {
-        let mut bytes = Vec::with_capacity(data.len() * 4);
-        for v in data {
-            bytes.extend_from_slice(&v.to_le_bytes());
+        let accessor = self.begin_accessor(data.len() * 4, FLOAT, data.len(), "SCALAR", None);
+        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+        for &v in data {
+            lo = lo.min(v);
+            hi = hi.max(v);
+            self.bin.extend_from_slice(&v.to_le_bytes());
         }
-        let accessor = self.add_accessor(&bytes, FLOAT, data.len(), "SCALAR", None);
         // glTF requires min/max on animation sampler inputs (every scalar
         // float accessor here is one, or a weights output).
-        if let Some(acc) = self.accessors.get_mut(accessor as usize) {
-            acc.min = Some(vec![data.iter().copied().fold(f32::INFINITY, f32::min)]);
-            acc.max = Some(vec![data.iter().copied().fold(f32::NEG_INFINITY, f32::max)]);
+        if !data.is_empty() {
+            if let Some(acc) = self.accessors.get_mut(accessor as usize) {
+                acc.min = Some(vec![lo]);
+                acc.max = Some(vec![hi]);
+            }
         }
         accessor
     }
 
     fn add_f32_matrix_accessor(&mut self, data: &[f32], count: usize, kind: &'static str) -> u32 {
-        let mut bytes = Vec::with_capacity(data.len() * 4);
+        let accessor = self.begin_accessor(data.len() * 4, FLOAT, count, kind, None);
         for v in data {
-            bytes.extend_from_slice(&v.to_le_bytes());
+            self.bin.extend_from_slice(&v.to_le_bytes());
         }
-        self.add_accessor(&bytes, FLOAT, count, kind, None)
+        accessor
     }
 
     fn add_mesh(&mut self, mesh: &IrSkeletalMesh) -> u32 {
@@ -1091,6 +1188,7 @@ impl Document {
         };
 
         let mut texture_by_name: HashMap<String, u32> = HashMap::new();
+        let mut tex_alloc = TextureFileAllocator::new();
         for (i, material) in slot_materials.iter().enumerate() {
             let name = material
                 .as_ref()
@@ -1110,9 +1208,10 @@ impl Document {
 
             let mut texture_ref = |tex: &IrTexture| {
                 let index = *texture_by_name.entry(tex.name.clone()).or_insert_with(|| {
+                    let (file_name, _) = tex_alloc.file_name_for(&tex.name);
                     let image_index = self.images.len() as u32;
                     self.images.push(GltfImage {
-                        uri: format!("{texture_dir}/{}.png", tex.name),
+                        uri: format!("{texture_dir}/{file_name}"),
                     });
                     let texture_index = self.textures.len() as u32;
                     self.textures.push(GltfTexture {

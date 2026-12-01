@@ -350,7 +350,7 @@ pub fn plan_character_install(install: &GameInstall, character: &str) -> Install
             .unwrap_or_default(),
     };
     let build_steps = match install.game {
-        Game::Ut2004 => ut2004::build_steps(&name),
+        Game::Ut2004 => ut2004::build_steps(&install.root, &name),
         _ => Vec::new(),
     };
     InstallPlan {

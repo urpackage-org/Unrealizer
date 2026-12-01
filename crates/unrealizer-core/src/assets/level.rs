@@ -146,13 +146,47 @@ fn apply_actor_prop(a: &mut IrActor, package: Option<&str>, p: &Ue12Property) {
             a.static_mesh_package = package.map(str::to_string);
         }
         "Skin" if local => a.skin = p.as_object().filter(|o| !o.is_null()),
-        "Skins" if local && p.array_index == 0 && a.skin.is_none() => {
-            a.skin = p.as_object().filter(|o| !o.is_null())
+        "Skins" if local => {
+            a.skins = object_array(p);
+            if a.skin.is_none() {
+                a.skin = a.skins.iter().find(|(i, _)| *i == 0).map(|(_, o)| *o);
+            }
+        }
+        "MultiSkins" if local => {
+            if let Some(o) = p.as_object().filter(|o| !o.is_null()) {
+                a.skins.retain(|(i, _)| *i != p.array_index);
+                a.skins.push((p.array_index, o));
+            }
         }
         "DrawType" => a.draw_type = p.as_u8(),
         "bHidden" => a.hidden = p.bool_value,
         _ => {}
     }
+}
+
+/// The non-null entries of an object property as `(slot, object)`: a UE2
+/// dynamic array (type 9: compact count, then compact references) or one
+/// static-array element.
+fn object_array(p: &Ue12Property) -> Vec<(u32, ObjectRef)> {
+    const PROP_ARRAY: u8 = 9;
+    if p.type_id != PROP_ARRAY {
+        return p
+            .as_object()
+            .filter(|o| !o.is_null())
+            .map(|o| vec![(p.array_index, o)])
+            .unwrap_or_default();
+    }
+    let mut r = crate::binary::BinaryReader::new(&p.value);
+    let read = |r: &mut crate::binary::BinaryReader| {
+        crate::package::compact_index::read_compact_index(r).ok()
+    };
+    let Some(count) = read(&mut r) else {
+        return Vec::new();
+    };
+    (0..count.clamp(0, 64) as u32)
+        .map_while(|i| read(&mut r).map(|raw| (i, ObjectRef::from_raw(raw))))
+        .filter(|(_, o)| !o.is_null())
+        .collect()
 }
 
 /// Read a UE1 `Class` export's default properties.

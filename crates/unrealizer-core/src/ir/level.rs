@@ -47,6 +47,9 @@ pub struct IrActor {
     pub static_mesh_package: Option<String>,
     /// `Skin` property, or the first `Skins` entry on UE2.
     pub skin: Option<ObjectRef>,
+    /// Per-slot material overrides: UE1 `MultiSkins[i]`, UE2 `Skins[i]`
+    /// (`(slot, material)`, level package references).
+    pub skins: Vec<(u32, ObjectRef)>,
     /// Raw `DrawType` byte (UE1/UE2 `EDrawType`), when set.
     pub draw_type: Option<u8>,
     pub hidden: bool,
@@ -68,6 +71,7 @@ impl IrActor {
             static_mesh: None,
             static_mesh_package: None,
             skin: None,
+            skins: Vec::new(),
             draw_type: None,
             hidden: false,
         }

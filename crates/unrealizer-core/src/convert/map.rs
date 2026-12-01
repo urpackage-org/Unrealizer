@@ -153,6 +153,7 @@ pub fn load_static_mesh(
         data,
         None,
         ObjectRef::Export(index as u32),
+        &ActorSkins::default(),
         search,
         &mut slots,
     )
@@ -325,7 +326,7 @@ pub fn load_map(
     let terrains = build_terrains(pkg, data, search, &mut slots, &mut report);
 
     let mut placed_meshes = Vec::new();
-    let mut mesh_index: HashMap<(Option<String>, i32), Option<usize>> = HashMap::new();
+    let mut mesh_index: HashMap<(Option<String>, i32, ActorSkins), Option<usize>> = HashMap::new();
     let mut actors = Vec::with_capacity(level.actors.len());
     let mut missing = 0usize;
     for actor in &level.actors {
@@ -344,19 +345,30 @@ pub fn load_map(
                 && actor.draw_type.is_none_or(|t| t == 8) =>
             {
                 let mesh_ref = actor.static_mesh.unwrap_or(ObjectRef::Null);
-                let key = (actor.static_mesh_package.clone(), mesh_ref.to_raw());
+                let skins = ActorSkins {
+                    skin: None,
+                    ..ActorSkins::of(actor)
+                };
+                let key = (
+                    actor.static_mesh_package.clone(),
+                    mesh_ref.to_raw(),
+                    skins.clone(),
+                );
                 *mesh_index.entry(key).or_insert_with(|| {
                     let ctx = actor.static_mesh_package.as_deref();
-                    let mesh = load_placed_mesh(pkg, data, ctx, mesh_ref, search, &mut slots)?;
+                    let mesh =
+                        load_placed_mesh(pkg, data, ctx, mesh_ref, &skins, search, &mut slots)?;
                     placed_meshes.push(mesh);
                     Some(placed_meshes.len() - 1)
                 })
             }
             Some(mesh_ref) if !actor.hidden && actor.draw_type.is_none_or(|t| t == 2) => {
-                let key = (actor.mesh_package.clone(), mesh_ref.to_raw());
+                let skins = ActorSkins::of(actor);
+                let key = (actor.mesh_package.clone(), mesh_ref.to_raw(), skins.clone());
                 let drawn = *mesh_index.entry(key).or_insert_with(|| {
                     let ctx = actor.mesh_package.as_deref();
-                    let mesh = load_placed_mesh(pkg, data, ctx, mesh_ref, search, &mut slots)?;
+                    let mesh =
+                        load_placed_mesh(pkg, data, ctx, mesh_ref, &skins, search, &mut slots)?;
                     placed_meshes.push(mesh);
                     Some(placed_meshes.len() - 1)
                 });
@@ -1046,11 +1058,58 @@ fn class_defaults(
 /// Load the mesh an actor draws (UE1 `LodMesh`/`Mesh` or UE2 `StaticMesh`,
 /// a reference inside package `ctx`) as a static mesh (frame 0) with its
 /// sections moved onto shared slots.
+/// An actor's material overrides (references into the level package).
+#[derive(Default, Clone, PartialEq, Eq, Hash)]
+struct ActorSkins {
+    /// UE1 `Skin`.
+    skin: Option<i32>,
+    /// UE1 `MultiSkins[i]` / UE2 `Skins[i]`.
+    slots: Vec<(u32, i32)>,
+}
+
+impl ActorSkins {
+    fn of(actor: &IrActor) -> Self {
+        let mut slots: Vec<(u32, i32)> =
+            actor.skins.iter().map(|(i, o)| (*i, o.to_raw())).collect();
+        slots.sort();
+        ActorSkins {
+            skin: actor.skin.map(ObjectRef::to_raw),
+            slots,
+        }
+    }
+
+    /// The override for mesh material `index` (texture slot `skin_index`,
+    /// default texture `texture`). UE2 static meshes: `Skins[index]`. UE1
+    /// meshes follow `UMesh::GetTexture`: `MultiSkins[skin_index]`, else the
+    /// mesh texture unless the slot is 0 or empty, else `Skin`.
+    fn texture_for(
+        &self,
+        static_mesh: bool,
+        index: usize,
+        skin_index: i32,
+        texture: i32,
+    ) -> Option<ObjectRef> {
+        let slot = if static_mesh {
+            index as u32
+        } else {
+            u32::try_from(skin_index).ok()?
+        };
+        if let Some((_, r)) = self.slots.iter().find(|(i, _)| *i == slot) {
+            return Some(ObjectRef::from_raw(*r));
+        }
+        if static_mesh || (slot != 0 && texture != 0) {
+            return None;
+        }
+        self.skin.map(ObjectRef::from_raw)
+    }
+}
+
 fn load_placed_mesh(
     pkg: &Package,
     data: &[u8],
     ctx: Option<&str>,
     mesh_ref: ObjectRef,
+    skins: &ActorSkins,
     search: &mut PackageSearch,
     slots: &mut SlotTable,
 ) -> Option<IrSkeletalMesh> {
@@ -1070,19 +1129,23 @@ fn load_placed_mesh(
     for v in &mut mesh.vertices {
         v.influences.clear();
     }
+    let static_mesh = class == "StaticMesh";
     let slot_map: Vec<usize> = mesh
         .materials
         .iter()
-        .map(|m| {
-            let r = ObjectRef::from_raw(m.texture_ref);
-            slots.slot(
-                mesh_pkg_name.as_deref(),
-                r,
-                m.poly_flags,
-                (pkg, data),
-                search,
-            )
-        })
+        .enumerate()
+        .map(
+            |(i, m)| match skins.texture_for(static_mesh, i, m.skin_index, m.texture_ref) {
+                Some(skin) => slots.slot(None, skin, m.poly_flags, (pkg, data), search),
+                None => slots.slot(
+                    mesh_pkg_name.as_deref(),
+                    ObjectRef::from_raw(m.texture_ref),
+                    m.poly_flags,
+                    (pkg, data),
+                    search,
+                ),
+            },
+        )
         .collect();
     for section in &mut mesh.sections {
         if let Some(&slot) = usize::try_from(section.material_index)
@@ -1216,6 +1279,23 @@ mod tests {
             (90..=110).contains(&mid[0]) && (45..=55).contains(&mid[2]),
             "{mid:?}"
         );
+    }
+
+    #[test]
+    fn actor_skins_follow_the_engine_override_rules() {
+        let skins = ActorSkins {
+            skin: Some(5),
+            slots: vec![(1, 7)],
+        };
+        let r = |o: Option<ObjectRef>| o.map(ObjectRef::to_raw);
+        // UE1: MultiSkins wins, Skin fills slot 0 and empty slots only.
+        assert_eq!(r(skins.texture_for(false, 0, 1, 9)), Some(7));
+        assert_eq!(r(skins.texture_for(false, 0, 0, 9)), Some(5));
+        assert_eq!(r(skins.texture_for(false, 0, 2, 0)), Some(5));
+        assert_eq!(r(skins.texture_for(false, 0, 2, 9)), None);
+        // UE2 static mesh: Skins[i] by material index; Skin is not used.
+        assert_eq!(r(skins.texture_for(true, 1, 0, 9)), Some(7));
+        assert_eq!(r(skins.texture_for(true, 0, 0, 9)), None);
     }
 
     #[test]

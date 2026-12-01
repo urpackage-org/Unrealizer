@@ -1,0 +1,75 @@
+//! Real cooked UE4/UE5 assets (UAssetAPI's MIT test set): CodeVein (UE4.18)
+//! and Clay (UE5.1, unversioned + .usmap).
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+use unrealizer_core::assets::common::export_class_name;
+use unrealizer_core::assets::ue45::props::{skip_object_guid, Ctx};
+use unrealizer_core::assets::ue45::usmap::set_default_path;
+use unrealizer_core::binary::BinaryReader;
+use unrealizer_core::package::ue_version::{set_default, ue};
+use unrealizer_core::package::Package;
+
+static LOCK: Mutex<()> = Mutex::new(());
+
+fn asset(rel: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-assets").join(rel)
+}
+
+fn props_of(rel: &str, class: &str) -> Option<String> {
+    let p = asset(rel);
+    if !p.is_file() {
+        return None;
+    }
+    let (pkg, data) = Package::open(&p).unwrap();
+    let ctx = Ctx::new(&pkg).unwrap();
+    let e = pkg
+        .exports
+        .iter()
+        .find(|e| export_class_name(&pkg, e) == class)
+        .unwrap();
+    let mut r = BinaryReader::new(&data);
+    r.seek(e.serial_offset as u64);
+    let props = ctx.read_object_props(&mut r, class).unwrap();
+    skip_object_guid(&mut r).unwrap();
+    Some(format!("{props:?} @ {}/{}", r.position() - e.serial_offset as u64, e.serial_size))
+}
+
+#[test]
+fn ue418_skeletal_mesh_properties() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_default(Some(ue(4, 18)));
+    if let Some(s) = props_of("ue4/cooked/CodeVein/SK_Inner_Female1.uasset", "SkeletalMesh") {
+        println!("{s}");
+        assert!(s.contains("Skeleton"), "{s}");
+    }
+}
+
+#[test]
+fn ue51_unversioned_static_mesh_properties() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_default(Some(ue(5, 1)));
+    set_default_path(asset("ue5/cooked/Clay/Clay.usmap"));
+    if let Some(s) = props_of("ue5/cooked/Clay/Sphere.uasset", "StaticMesh") {
+        println!("{s}");
+        assert!(s.contains("StaticMaterials"), "{s}");
+    }
+}
+
+#[test]
+fn dump_clay_sphere_head() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_default(Some(ue(5, 1)));
+    let p = asset("ue5/cooked/Clay/Sphere.uasset");
+    if !p.is_file() { return; }
+    let (pkg, data) = Package::open(&p).unwrap();
+    let e = &pkg.exports[2];
+    let s = e.serial_offset as usize;
+    println!("{:02x?}", &data[s..s + 48]);
+    let m = unrealizer_core::assets::ue45::usmap::Usmap::open(&asset("ue5/cooked/Clay/Clay.usmap")).unwrap();
+    for st in m.chain("StaticMesh") {
+        let mut ps: Vec<_> = st.properties.iter().map(|(i, p)| (*i, p.name.clone(), p.ty.name().to_string())).collect();
+        ps.sort();
+        println!("{} count={} {:?}", st.name, st.property_count, ps);
+    }
+}

@@ -17,6 +17,16 @@ struct Cli {
     #[arg(long, global = true, hide = true)]
     json: bool,
 
+    /// Engine release for cooked UE4/UE5 files saved without version info
+    /// (e.g. 4.15 for UT4, 4.27, 5.1). Also UNREALIZER_UE_VERSION.
+    #[arg(long = "ue", global = true, value_name = "X.Y")]
+    ue_version: Option<String>,
+
+    /// .usmap mappings for cooked UE5 (and late UE4) games whose properties
+    /// are unversioned. Also UNREALIZER_USMAP.
+    #[arg(long, global = true, value_name = "FILE")]
+    usmap: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -37,7 +47,8 @@ enum Command {
         #[arg(long)]
         markdown: bool,
     },
-    /// Unpack a .umod / .ut4mod / console .umd container into a folder
+    /// Unpack a .umod / .ut4mod / .umd container, or UE4/UE5 .pak / .utoc
+    /// archives (a file or a whole Paks folder), into a folder
     Unpack {
         container: PathBuf,
         #[arg(short, long)]
@@ -45,6 +56,12 @@ enum Command {
         /// Only list the files inside
         #[arg(long)]
         list: bool,
+        /// .pak/.utoc only: keep paths containing this text
+        #[arg(long)]
+        filter: Option<String>,
+        /// AES-256 key for encrypted .pak/.utoc (hex or base64; or set UNREALIZER_AES_KEY)
+        #[arg(long)]
+        aes_key: Option<String>,
     },
     /// Dump package header metadata
     Info { package: PathBuf },
@@ -190,6 +207,14 @@ fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
     let cli = Cli::parse();
+    if let Some(v) = &cli.ue_version {
+        let v: unrealizer_core::package::ue_version::UeVersion =
+            v.parse().map_err(|e: String| anyhow::anyhow!(e))?;
+        unrealizer_core::package::ue_version::set_default(Some(v));
+    }
+    if let Some(p) = &cli.usmap {
+        unrealizer_core::assets::ue45::usmap::set_default_path(p.clone());
+    }
     let Some(command) = cli.command else {
         print_start();
         return Ok(());
@@ -203,6 +228,8 @@ fn main() -> anyhow::Result<()> {
             container,
             output,
             list,
+            filter,
+            aes_key,
         } => {
             let output = output.unwrap_or_else(|| {
                 let stem = container
@@ -211,7 +238,18 @@ fn main() -> anyhow::Result<()> {
                     .unwrap_or("unpacked");
                 PathBuf::from(format!("{stem}_files"))
             });
-            commands::unpack::run(&container, &output, list)
+            if container.is_dir() || unrealizer_core::archive::vfs::is_archive(&container) {
+                let key = commands::unpack::aes_key(aes_key.as_deref())?;
+                commands::unpack::run_archives(
+                    std::slice::from_ref(&container),
+                    &output,
+                    list,
+                    filter.as_deref(),
+                    key,
+                )
+            } else {
+                commands::unpack::run(&container, &output, list)
+            }
         }
         Command::Info { package } => commands::info::run(&package, cli.json),
         Command::List { package } => commands::list::run(&package, cli.json),

@@ -1,0 +1,5 @@
+//! Cooked UE4/UE5 asset readers shared by both engine generations:
+//! properties (tagged and unversioned), `.usmap` mappings, meshes.
+
+pub mod usmap;
+pub mod props;

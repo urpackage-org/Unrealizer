@@ -362,6 +362,9 @@ fn clean_path(mount: &str, rel: &str) -> String {
     while let Some(rest) = p.strip_prefix("../") {
         p = rest.to_string();
     }
+    while p.contains("//") {
+        p = p.replace("//", "/");
+    }
     p.trim_start_matches('/').to_string()
 }
 

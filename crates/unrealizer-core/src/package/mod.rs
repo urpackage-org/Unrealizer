@@ -11,6 +11,7 @@ mod object_ref;
 mod package_file;
 pub mod primitives;
 pub mod property_tag;
+pub mod ue_version;
 pub mod zen;
 
 pub use export_table::ExportEntry;

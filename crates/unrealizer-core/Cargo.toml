@@ -24,5 +24,6 @@ oozextract = "0.5"
 lz4_flex = "0.11"
 ruzstd = "0.9.1"
 base64 = "0.22"
+brotli-decompressor = "4"
 
 [dev-dependencies]

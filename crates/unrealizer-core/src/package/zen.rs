@@ -410,6 +410,14 @@ fn try_parse(data: &[u8], script: Option<&ScriptObjects>, extra: usize) -> Resul
         .collect();
 
     let unversioned = !s.has_versioning;
+    if unversioned {
+        // Zen packages are UE5 (UE4.26/4.27 IoStore uses another summary).
+        let v = super::ue_version::default_version()
+            .filter(|v| v.major >= 5)
+            .unwrap_or(if ue53 { super::ue_version::ue(5, 3) } else { super::ue_version::ue(5, 1) });
+        file_version_ue4 = v.file_version_ue4();
+        file_version_ue5 = v.file_version_ue5();
+    }
     let mut flags = s.flags;
     if unversioned {
         flags |= PKG_UNVERSIONED_PROPERTIES;
@@ -440,6 +448,8 @@ fn try_parse(data: &[u8], script: Option<&ScriptObjects>, extra: usize) -> Resul
         compression_flags: None,
         compressed_chunks: Vec::new(),
         bulk_data_start_offset: 0,
+        soft_object_path_count: 0,
+        unversioned,
     };
     let names = names
         .into_iter()

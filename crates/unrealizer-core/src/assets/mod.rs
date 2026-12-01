@@ -9,6 +9,7 @@ pub mod ue2;
 pub mod ue3;
 pub mod ue4;
 pub mod ue5;
+pub mod ue45;
 
 use crate::error::Result;
 use crate::ir::IrTexture;

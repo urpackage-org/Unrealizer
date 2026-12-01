@@ -37,16 +37,26 @@ pub struct AnimationLink {
     pub animation: String,
 }
 
-/// Steps after the files are in place.
-pub fn build_steps(name: &str) -> Vec<String> {
-    vec![
-        format!(
+/// Steps after the files are in place. The ini step is left out when
+/// `root`'s `System/UT2004.ini` already lists the package.
+pub fn build_steps(root: &Path, name: &str) -> Vec<String> {
+    let ini = std::fs::read(root.join("System").join("UT2004.ini")).unwrap_or_default();
+    let listed = String::from_utf8_lossy(&ini).lines().any(|l| {
+        l.trim()
+            .split_once('=')
+            .is_some_and(|(k, v)| k.trim() == "EditPackages" && v.trim().eq_ignore_ascii_case(name))
+    });
+    let mut steps = Vec::new();
+    if !listed {
+        steps.push(format!(
             "In System/UT2004.ini, under [Editor.EditorEngine], add EditPackages={name} after the last EditPackages= line"
-        ),
+        ));
+    }
+    steps.push(format!(
         "From the System folder run `ucc make` (Windows) or `./ucc-bin make` (Linux); it builds System/{name}.u"
-            .replace("{name}", name),
-        format!("Pick \"{name}\" in the character menu"),
-    ]
+    ));
+    steps.push(format!("Pick \"{name}\" in the character menu"));
+    steps
 }
 
 /// Uncompressed 32-bit TGA, bottom-up rows (the layout every UE2 importer reads).
@@ -523,6 +533,22 @@ mod tests {
         assert!(s.player_skins.is_empty());
         let s = stock_content(&root, None, Some("HumanFemaleA.Nobody"));
         assert_eq!((s.portrait, s.species), (None, None));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn ini_step_is_skipped_once_the_package_is_listed() {
+        let root = std::env::temp_dir().join(format!("unrealizer-ini-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("System")).unwrap();
+        assert_eq!(build_steps(&root, "NightMerc").len(), 3);
+        std::fs::write(
+            root.join("System/UT2004.ini"),
+            "[Editor.EditorEngine]\r\nEditPackages=AssaultBP\r\nEditPackages=NightMerc\r\n",
+        )
+        .unwrap();
+        let steps = build_steps(&root, "NightMerc");
+        assert_eq!(steps.len(), 2);
+        assert!(steps[0].contains("ucc make"));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

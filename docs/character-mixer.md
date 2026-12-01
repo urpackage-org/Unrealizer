@@ -147,8 +147,11 @@ sit on the right bones, the UE5 rebind takes the A-pose, nothing is mirrored.
 
 - **UT2004 builds, but is not yet checked in a match.** On 2026-12-01
   `ucc make` built a Merc/Egypt/Night mix on a real UT2004 install with
-  0 errors and 0 warnings (MODELIMPORT, DEFAULTANIM link and skin imports
-  all accepted). Nobody has yet looked at it in game. The `.upl` has no
+  0 errors and 0 warnings (MODELIMPORT, DEFAULTANIM link and stock skin
+  references all accepted). With stock skins referenced and collapsed seam
+  triangles removed, `NightMerc.u` is 343 KB (28 MB when the skins were
+  copied as TGAs) and the mesh imports without warnings. The DXT import
+  path for non-stock skins has not been run through `ucc` yet. Nobody has yet looked at it in game. The `.upl` has no
   `Text=` (menu biography).
 - **UT99 / UT3 / UT4 installs are blocked.** UT99 player models are vertex
   meshes (a `.u` writer), UT3 needs a cooked `.upk` (+ `UTCustomChar.ini`),

@@ -17,9 +17,9 @@ use crate::package::PACKAGE_FILE_TAG;
 use std::collections::HashMap;
 
 /// Byte offset of the cooked-texture `SkipOffset` i64 inside the export
-/// payload: FName None (8) + strip flags (2) + bCooked (4) + pixel-format
-/// FName (8).
-const COOKED_TEXTURE_SKIP_FIELD: usize = 22;
+/// payload: FName None (8) + object GUID bool (4) + two strip flags (4) +
+/// bCooked (4) + pixel-format FName (8).
+const COOKED_TEXTURE_SKIP_FIELD: usize = 28;
 
 /// Summary versions written: UE4.27 (`LegacyFileVersion` -7, ue4 522,
 /// licensee 0). See `stages/01-foundation/references/ue4-ue5-package-layout.md`.
@@ -202,7 +202,8 @@ fn write_import_entry(
 
 /// Cooked `UTexture2D` export bytes matching `assets::ue4::texture::read_texture`.
 ///
-/// Layout: empty property list (`None`) → strip flags → `bCooked` → one
+/// Layout: empty property list (`None`) → no object GUID → `UTexture` and
+/// `UTexture2D` strip flags → `bCooked` → one
 /// `PF_B8G8R8A8` platform-data entry with inline bulk mips → terminating
 /// `None` pixel-format FName. `SkipOffset` is stored as a payload-relative
 /// position and relocated to an absolute file offset in `write_package`.
@@ -211,7 +212,9 @@ fn serialize_cooked_texture2d(texture: &IrTexture, names: &[String]) -> Result<V
     let pf_idx = name_index(names, "PF_B8G8R8A8");
     let mut w = BinaryWriter::new();
     write_fname(&mut w, none_idx);
-    w.write_u16(0);
+    w.write_i32(0); // UObject: no object GUID
+    w.write_u16(0); // UTexture FStripDataFlags
+    w.write_u16(0); // UTexture2D FStripDataFlags
     w.write_i32(1);
     write_fname(&mut w, pf_idx);
     let skip_pos = w.position();

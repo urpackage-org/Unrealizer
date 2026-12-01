@@ -20,6 +20,7 @@ pub mod render;
 pub mod scan;
 pub mod script;
 pub mod support;
+pub mod ue45;
 pub mod unpack;
 
 /// Open a package for a command, explaining in plain words why it can't be

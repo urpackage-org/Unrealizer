@@ -85,6 +85,12 @@ pub fn run(
     let target_desc = describe_target(target).map_err(|e| anyhow::anyhow!("{e}"))?;
 
     if target == "gltf" {
+        let umap = source
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("umap"));
+        if umap {
+            return super::ue45::convert_map(source, _output);
+        }
         if super::convert_map::is_map(source)? {
             return super::convert_map::run(source, _output, report_path, search, json);
         }

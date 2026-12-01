@@ -8,8 +8,9 @@ use unrealizer_core::package::{EngineGeneration, Package};
 
 /// Export a texture from a package to PNG/TGA/EXR.
 ///
-/// Without `object`, the first `UTexture` export is exported (UE1/UE2 only;
-/// UE3/UE4/UE5 require an explicit export name or index). With `--all`, every
+/// Without `object`, the first texture export is exported (UE1/UE2/UE4/UE5;
+/// UE3 requires an explicit export name or index). UE4/UE5 mips stored in a
+/// sibling `.ubulk` are read from it. With `--all`, every
 /// texture export is written as `<name>.png` into the `output` directory
 /// (UE1/UE2 only). `--mip` selects which mip level to write (0 = base).
 pub fn run(
@@ -19,6 +20,10 @@ pub fn run(
     all: bool,
     mip: usize,
 ) -> anyhow::Result<()> {
+    if super::ue45::using_game() {
+        let texture = super::ue45::read_texture(&super::ue45::load(package_path)?, object)?;
+        return write_mip(&texture, output, mip);
+    }
     let (package, raw) = Package::open(package_path)
         .with_context(|| format!("failed to open {}", package_path.display()))?;
 
@@ -33,6 +38,9 @@ pub fn run(
     }
 
     let texture = match (object, package.header.generation) {
+        (name, EngineGeneration::Ue4 | EngineGeneration::Ue5) => {
+            super::ue45::read_texture(&super::ue45::load(package_path)?, name)?
+        }
         (Some(name), _) => {
             let index = resolve_export(&package, name)?;
             assets::read_texture(&raw, &package, index)
@@ -46,6 +54,11 @@ pub fn run(
         ),
     };
 
+    write_mip(&texture, output, mip)
+}
+
+/// Writes one mip level as PNG/TGA/EXR (by `output`'s extension).
+fn write_mip(texture: &IrTexture, output: &Path, mip: usize) -> anyhow::Result<()> {
     let level = texture.mips.get(mip).ok_or_else(|| {
         anyhow!(
             "mip level {mip} out of range: texture has {} level(s)",

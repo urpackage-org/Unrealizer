@@ -4,6 +4,21 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
+## UE4/UE5 games (2026-12-01, PR #56)
+
+Reads `.pak` v1-v11 and IoStore/zen archives (`--game`, `--aes-key`), and unversioned
+cooked files (`--ue`, `--usmap`). Converts static meshes, skeletal meshes (skeleton and
+skin weights), Texture2D and `.umap` static mesh placements to glTF/PNG, through
+`export-mesh`, `export-texture`, `scan`, `batch`, `convert` and the viewer. Checked on
+repak's 48 sample paks, UE5.1 Clay meshes and textures, a UE4.18 Code Vein skeletal mesh
+and a UE4 Bloodstained map (211 placements). Still open:
+- Animations. There are no real AnimSequence samples yet.
+- Instanced meshes and landscape in maps.
+- Materials.
+- A check on UT4's own paks.
+
+See [docs/ue4-ue5.md](docs/ue4-ue5.md).
+
 ## Resume here (2026-11-29)
 
 Restored from the NAS pack again on 2026-11-29. Phase C is merged (PR #31).

@@ -21,7 +21,7 @@ refreshed by `scripts/sync-test-assets.sh`. Do not copy whole game trees here.
 | UE3 Texture2D `.upk` | UT3 `CookedPC/Textures/` | `ue3/EnvyEditorResources.upk` (5× Texture2D) | tables parse; payload decode still fails |
 | UE3 StaticMesh `.upk` | UT3 `CookedPC/Environments/` | `ue3/UN_SimpleMeshes.upk` | tables parse; mesh reader not started |
 | UE3 skeletal/anim `.upk` | UT3 `CookedPC/Characters/` | `CH_Krall_Cine.upk`, `ue3/CH_AnimHuman_Hero.upk` | Krall skeletal seeks past export |
-| UE4/5 `.uasset` | Engine `Engine/Content/` (needs `.uexp` / IoStore) | empty placeholders | writer round-trips its own cooked textures |
+| UE4/5 `.uasset` | `test-assets/ue5/cooked/Clay` (UE5.1 + `.usmap`), `test-assets/ue4/cooked/CodeVein` (4.18 skeletal), `test-assets/ue4/cooked/Bloodstained` (UE4 map), `test-assets/ue4/pak` (repak v1-v11 paks), all from UAssetAPI/repak MIT test sets | real cooked samples | static/skeletal mesh, texture, map placement and pak tests |
 
 Refresh copies: `scripts/sync-test-assets.sh` (override root with `UNREAL_LIBRARY`).
 

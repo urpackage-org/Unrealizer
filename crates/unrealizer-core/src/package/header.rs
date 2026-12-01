@@ -141,6 +141,30 @@ pub struct PackageHeader {
     pub cooker_version: Option<i32>,
     pub compression_flags: Option<u32>,
     pub compressed_chunks: Vec<CompressedChunk>,
+    /// UE4/5 `BulkDataStartOffset`: inline bulk payload offsets
+    /// (`BULKDATA_PayloadAtEndOfFile`) are relative to this. 0 for UE1-3.
+    pub bulk_data_start_offset: i64,
+    /// UE4/5 package saved without engine versions (cooked `-unversioned`);
+    /// the versions above then come from `ue_version::default_version`.
+    pub unversioned: bool,
+    /// UE5.1+ `SoftObjectPathsCount`: when non-zero, soft object
+    /// properties are indices into the package's soft path list.
+    pub soft_object_path_count: i32,
+}
+
+impl PackageHeader {
+    /// Engine release for version-dependent asset layouts (UE4/5 only).
+    pub fn ue_version(&self) -> super::ue_version::UeVersion {
+        if self.unversioned {
+            if let Some(v) = super::ue_version::default_version() {
+                return v;
+            }
+        }
+        super::ue_version::UeVersion::from_file_versions(
+            self.file_version_ue4,
+            self.file_version_ue5,
+        )
+    }
 }
 
 impl PackageHeader {
@@ -265,6 +289,9 @@ impl PackageHeader {
             cooker_version: None,
             compression_flags: None,
             compressed_chunks: Vec::new(),
+            bulk_data_start_offset: 0,
+            soft_object_path_count: 0,
+            unversioned: false,
         };
 
         if version < 68 {
@@ -353,6 +380,9 @@ impl PackageHeader {
             cooker_version: None,
             compression_flags: None,
             compressed_chunks: Vec::new(),
+            bulk_data_start_offset: 0,
+            soft_object_path_count: 0,
+            unversioned: false,
         };
 
         // Everything below is optional/tail data not required to locate the
@@ -427,13 +457,14 @@ impl PackageHeader {
             let _legacy_ue3_version = r.read_i32()?;
         }
 
-        let file_version_ue4 = r.read_i32()?;
+        let mut unversioned = false;
+        let mut file_version_ue4 = r.read_i32()?;
         // `FileVersionUE5` was inserted here (between FileVersionUE4 and
         // FileVersionLicenseeUE) at legacy_file_version <= -8. Cross-checked
         // against CUE4Parse's FPackageFileSummary.cs — this field was
         // entirely missing in an earlier version of this parser, silently
         // shifting every field after it by 4 bytes for real UE5 packages.
-        let file_version_ue5 = if legacy_file_version <= -8 {
+        let mut file_version_ue5 = if legacy_file_version <= -8 {
             r.read_i32()?
         } else {
             0
@@ -443,10 +474,17 @@ impl PackageHeader {
         // need the engine version from outside the file. Every gate below
         // would read false and silently take the pre-4.0 layout.
         if file_version_ue4 == 0 && file_version_ue5 == 0 {
-            return Err(ParseError::InvalidData {
-                offset: r.position(),
-                message: "unversioned UE4/UE5 package: engine version must be supplied".into(),
-            });
+            let Some(v) = super::ue_version::default_version() else {
+                return Err(ParseError::InvalidData {
+                    offset: r.position(),
+                    message: "unversioned UE4/UE5 package (cooked without version info): \
+                              pass the game's engine version, e.g. --ue 4.18 or --ue 5.1"
+                        .into(),
+                });
+            };
+            file_version_ue4 = v.file_version_ue4();
+            file_version_ue5 = v.file_version_ue5();
+            unversioned = true;
         }
 
         // UE5.4+ moved TotalHeaderSize ahead of the custom versions, behind
@@ -552,6 +590,9 @@ impl PackageHeader {
             cooker_version: None,
             compression_flags: None,
             compressed_chunks: Vec::new(),
+            bulk_data_start_offset: 0,
+            soft_object_path_count: 0,
+            unversioned,
         };
 
         Self::parse_ue4_5_tail(r, &mut header)?;
@@ -569,7 +610,8 @@ impl PackageHeader {
         let editor = header.package_flags & PKG_FILTER_EDITOR_ONLY == 0;
 
         if ue5 >= VER_UE5_ADD_SOFTOBJECTPATH_LIST {
-            r.skip(8)?; // SoftObjectPathsCount, SoftObjectPathsOffset
+            header.soft_object_path_count = r.read_i32()?;
+            r.skip(4)?; // SoftObjectPathsOffset
         }
         if editor && ue4 >= VER_UE4_ADDED_PACKAGE_SUMMARY_LOCALIZATION_ID {
             let _localization_id = read_fstring_fixed(r)?;
@@ -644,7 +686,7 @@ impl PackageHeader {
             r.skip(4)?; // NumTextureAllocations (CUE4Parse; dropped at -7)
         }
         r.skip(4)?; // AssetRegistryDataOffset
-        r.skip(8)?; // BulkDataStartOffset
+        header.bulk_data_start_offset = r.read_i64()?;
         r.skip(4)?; // WorldTileInfoDataOffset
         let chunk_ids = read_bounded_count(r, 4096, "chunk id")?;
         r.skip(chunk_ids * 4)?;

@@ -483,7 +483,7 @@ fn read_gpu_skin(r: &mut PkgReader<'_>) -> Result<Vec<LodVertex>> {
 }
 
 /// IEEE 754 binary16 to f32 (`FMeshUVHalf` components).
-fn half_to_f32(h: u16) -> f32 {
+pub(crate) fn half_to_f32(h: u16) -> f32 {
     let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
     let exp = ((h >> 10) & 0x1F) as i32;
     let frac = (h & 0x3FF) as f32;

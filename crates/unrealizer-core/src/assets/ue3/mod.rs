@@ -7,7 +7,7 @@
 
 mod anim;
 pub mod material;
-mod mesh;
+pub(crate) mod mesh;
 mod props;
 pub mod texture;
 

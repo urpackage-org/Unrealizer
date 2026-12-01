@@ -73,3 +73,52 @@ fn dump_clay_sphere_head() {
         println!("{} count={} {:?}", st.name, st.property_count, ps);
     }
 }
+
+#[test]
+fn ue51_static_meshes_to_ir() {
+    use unrealizer_core::assets::ue45::static_mesh::read_static_mesh;
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_default(Some(ue(5, 1)));
+    set_default_path(asset("ue5/cooked/Clay/Clay.usmap"));
+    for name in ["Sphere", "S_1_Unit_Plane", "SM_SkySphere"] {
+        let p = asset(&format!("ue5/cooked/Clay/{name}.uasset"));
+        if !p.is_file() {
+            return;
+        }
+        let (pkg, data) = Package::open(&p).unwrap();
+        let e = pkg
+            .exports
+            .iter()
+            .find(|e| export_class_name(&pkg, e) == "StaticMesh")
+            .unwrap();
+        let m = read_static_mesh(&pkg, e, &data, None).unwrap();
+        let max = m.vertices.iter().fold(0f32, |a, v| a.max(v.position[0].abs()));
+        println!(
+            "{name}: {} verts, {} indices, sections {:?}, |x|max {max}, n0 {:?} uv0 {:?}",
+            m.vertices.len(),
+            m.indices.len(),
+            m.sections,
+            m.vertices[0].normal,
+            m.vertices[0].uv
+        );
+        assert!(!m.vertices.is_empty() && m.indices.len() % 3 == 0);
+        assert!(m.indices.iter().all(|&i| (i as usize) < m.vertices.len()));
+        for v in &m.vertices {
+            let l = v.normal.iter().map(|c| c * c).sum::<f32>().sqrt();
+            assert!((l - 1.0).abs() < 0.05, "normal {:?}", v.normal);
+        }
+        if name == "Sphere" {
+            // A sphere's normals point away from its centre.
+            let c = m.vertices.iter().fold([0f32; 3], |a, v| {
+                [a[0] + v.position[0], a[1] + v.position[1], a[2] + v.position[2]]
+            });
+            let c = c.map(|x| x / m.vertices.len() as f32);
+            for v in &m.vertices {
+                let d = [v.position[0] - c[0], v.position[1] - c[1], v.position[2] - c[2]];
+                let l = d.iter().map(|x| x * x).sum::<f32>().sqrt();
+                let dot = (d[0] * v.normal[0] + d[1] * v.normal[1] + d[2] * v.normal[2]) / l;
+                assert!(dot > 0.95, "normal {:?} at {:?}", v.normal, v.position);
+            }
+        }
+    }
+}

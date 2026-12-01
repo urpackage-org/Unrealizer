@@ -105,7 +105,6 @@ fn head_swap_between_ut2004_characters() {
 
     let expect = merc_summary.triangle_count - merc_summary.regions[&BodyRegion::Head]
         + egypt_summary.regions[&BodyRegion::Head];
-    assert_eq!(m.character.mesh.indices.len() / 3, expect);
     assert_eq!(m.character.skeleton, merc.character.skeleton);
     assert_eq!(
         m.character.animations.len(),
@@ -126,6 +125,11 @@ fn head_swap_between_ut2004_characters() {
         .filter_map(|t| t.parse().ok())
         .collect();
     assert!(nums[0] >= 10 && nums[1] < nums[0], "{}", weld.message);
+    // Triangles: Merc minus its head plus Egypt's, less the few the weld
+    // collapsed (UT2004's importer would drop those anyway).
+    let collapsed = nums[3];
+    assert!(collapsed < expect / 50, "{}", weld.message);
+    assert_eq!(m.character.mesh.indices.len() / 3, expect - collapsed);
     let head = centroid_on(&m.character, "Bip01 Head");
     let base_head = centroid_on(&merc.character, "Bip01 Head");
     assert!(dist(head, base_head) < 5.0, "{head:?} vs {base_head:?}");

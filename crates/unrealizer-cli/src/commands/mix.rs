@@ -108,7 +108,12 @@ pub fn run(
         let install_payloads: HashMap<PathBuf, Vec<u8>> = match game {
             Game::Ut2004 => {
                 let anim = base_animation_link(&recipe, &closures)?;
-                ut2004::character_files(&mixed, &name, anim.as_ref())
+                let stock = ut2004::stock_content(
+                    root,
+                    source_mesh(&recipe, &recipe.base).as_deref(),
+                    face_mesh(&recipe).as_deref(),
+                );
+                ut2004::character_files(&mixed, &name, anim.as_ref(), &stock)
                     .context("failed to build UT2004 files")?
             }
             Game::Ue5Project => payloads
@@ -161,6 +166,28 @@ pub fn run(
         }
     }
     Ok(())
+}
+
+/// `<Package>.<Mesh>` of the character whose head the mix wears (the last
+/// pick of the head, else the base), to borrow its menu portrait.
+fn face_mesh(recipe: &MixRecipe) -> Option<String> {
+    let id = recipe
+        .parts
+        .iter()
+        .rev()
+        .find(|p| {
+            p.regions
+                .contains(&unrealizer_core::mixer::BodyRegion::Head)
+        })
+        .map_or(&recipe.base, |p| &p.source);
+    source_mesh(recipe, id)
+}
+
+/// `<Package>.<Mesh>` of recipe source `id`.
+fn source_mesh(recipe: &MixRecipe, id: &str) -> Option<String> {
+    let src = recipe.sources.get(id)?;
+    let package = src.package.file_stem()?.to_str()?;
+    Some(format!("{package}.{}", src.asset.as_ref()?))
 }
 
 /// The base character's animation set, for UT2004 to link the new mesh to.

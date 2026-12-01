@@ -278,8 +278,16 @@ spec's UE 5.8 Interchange import.
 
 ## Stage 06 — Audio: ✅ v1 complete (openmpt render / SoundWave writer post-v1)
 
-- `unrealizer export-sound` extracts RIFF WAVE from `.uax` (`AmbOutside.uax`)
-- Tracker detect: `Chizra1.umx` is S3M (`TrackerFormat::detect`)
+- `unrealizer export-sound <pkg> [obj] [--all] [--wav]` (2026-12-01): every
+  `Sound`/`Music` in UE1/UE2 `.uax`/`.umx` (structured read; all 85
+  `AmbOutside.uax`, 4 `PlayerFootSteps.uax`, `Chizra1.umx` → `.s3m`), UE3
+  `SoundNodeWave` (raw WAV or PC Ogg bulk data), UE4/5 `SoundWave` (WAV/Ogg
+  found by signature in the export or `.ubulk`). `--wav` decodes Ogg Vorbis
+  in pure Rust (lewton) and renders tracker music via `openmpt123`/`ffmpeg`.
+- `unrealizer pack-sound <wav|ogg...> --to ut99|ut2004 [--group G] -o Pkg.uax`
+  writes a sound package (v69 / v128) that our reader round-trips byte for byte.
+- Open: in-game check of written `.uax`; real UT3/UE4/UE5 sound samples (none in
+  `test-assets/`); console codecs (XMA, MSF, Xbox ADPCM for UC2) and Bink Audio.
 
 ## Stage 07 — Archives: ✅ v1 complete (IoStore / encrypted PAK post-v1)
 
@@ -289,7 +297,7 @@ spec's UE 5.8 Interchange import.
 ## Stage 08 — Integration: ✅ CLI v1 complete (Tauri GUI / Nanite post-v1)
 
 - CLI: info, list, browse, export, export-mesh, export-mesh3d, export-texture,
-  export-sound, convert, batch, mix, games, weapon-info
+  export-sound, pack-sound, convert, batch, mix, games, weapon-info
 - Character part mixer (prototype, 2026-12-01): `mixer::{summarize, mix}` +
   `games::{detect_installs, plan_character_install, apply_install}`, CLI `mix`
   and `games`. Proven by `tests/mixer_real.rs` (UT2004 head/arm swaps; a UT2004

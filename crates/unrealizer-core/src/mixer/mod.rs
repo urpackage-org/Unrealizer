@@ -305,11 +305,12 @@ pub fn mix(
             &vertex_cut,
             SEAM_REACH * height,
         );
+        let collapsed = seam::drop_collapsed_triangles(&mut out.character.mesh);
         out.report.note(
             FidelitySeverity::Info,
             "mesh",
             format!(
-                "welded {} seam vertices onto neighbouring parts ({} left open: no neighbour within {:.0}% of pelvis-head height)",
+                "welded {} seam vertices onto neighbouring parts ({} left open: no neighbour within {:.0}% of pelvis-head height); removed {collapsed} triangle(s) the weld collapsed",
                 stats.snapped,
                 stats.unmatched,
                 SEAM_REACH * 100.0

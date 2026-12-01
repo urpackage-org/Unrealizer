@@ -287,9 +287,7 @@ pub fn parse_diagnostics(log: &str) -> Vec<Diagnostic> {
         let Ok(line_no) = after[..close].trim().parse::<usize>() else {
             continue;
         };
-        let file_start = line[..uc]
-            .rfind([' ', '\t'])
-            .map_or(0, |p| p + 1);
+        let file_start = line[..uc].rfind([' ', '\t']).map_or(0, |p| p + 1);
         let file = line[file_start..uc + 3].to_string();
         let class = file
             .rsplit(['\\', '/'])

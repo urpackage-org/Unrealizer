@@ -13,6 +13,7 @@ pub mod block;
 pub mod dxt;
 pub mod format;
 pub mod p8;
+pub mod pvr;
 
 pub use format::TextureFormat;
 

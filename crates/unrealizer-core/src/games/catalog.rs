@@ -19,6 +19,7 @@ use crate::package::{EngineGeneration, PackageHeader};
 pub enum Title {
     Unreal,
     Ut99,
+    Ut99Dreamcast,
     Ut99Ps2,
     Ut2003,
     Unreal2,
@@ -214,7 +215,7 @@ pub static CATALOG: &[TitleInfo] = &[
         year: 1998,
         platform: "PC",
         engine: "UE1",
-        versions: "61-69",
+        versions: "60-69",
         extensions: &["u", "unr", "utx", "uax", "umx", "3d"],
         layout: "System/*.u (meshes, classes), Maps/*.unr, Textures/*.utx, Sounds/*.uax, Music/*.umx",
         support: UE1_SHARED,
@@ -232,6 +233,31 @@ pub static CATALOG: &[TitleInfo] = &[
         layout: "System/BotPack.u and UnrealShare.u/UnrealI.u (meshes), Maps/*.unr, Textures/*.utx (skins), Sounds/*.uax; bonus packs ship as .umod",
         support: UE1_SHARED,
         quirks: UE1_QUIRKS,
+    },
+    TitleInfo {
+        title: Title::Ut99Dreamcast,
+        id: "ut99dc",
+        name: "Unreal Tournament (Dreamcast)",
+        year: 2001,
+        platform: "Dreamcast",
+        engine: "UE1",
+        versions: "69",
+        extensions: &["u", "unr", "utx", "pvr", "adx", "dat"],
+        layout: "GD-ROM Track 03/23: BOTPACK.U, DCEXTRA.U, DCTEX.UTX, DCMINITEX.UTX, *.UNR, *.PVR, VOICE*/*.ADX, *.DAT linear streams",
+        support: &[
+            s(Characters, Works, "BOTPACK.U LodMeshes use Secret Level's triangle strips + bit-15 delta vertex stream; convert to glTF"),
+            s(Weapons, Works, "same stripped/compressed LodMesh format in BOTPACK.U"),
+            s(Maps, Partial, "standalone .UNR maps (DM_BARRICADE_DC, DOM_HOOD_DC) convert to glTF; .DAT maps are interleaved linear-load streams (not read yet)"),
+            s(StaticMeshes, No, "UE1 has no static meshes"),
+            s(Textures, Partial, ".UTX mipmaps wrap Sega PowerVR PVRT (VQ/Twiddled/Rectangle ARGB1555/RGB565/ARGB4444); palette/YUV/small-VQ are not implemented"),
+            s(Sounds, Works, ".U sounds (1-ch RIFF/WAVE Yamaha AICA ADPCM) and standalone VOICE*/*.ADX export to 16-bit PCM WAV"),
+        ],
+        quirks: &[
+            q("textures", "Dreamcast .UTX mips store 16-byte PVRT headers (mostly VQ 256x4 codebook + twiddled indices, plus Twiddled ARGB1555/RGB565) with no Format tag on the UTexture.", UNREALIZER_FINDINGS),
+            q("meshes", "Secret Level's DC ULodMesh leaves PC Verts and Faces empty and appends triangle strips, strip vertex indices, u16 bit-15 delta/full31 frame vertices, frame offsets, and strip UVs.", UNREALIZER_FINDINGS),
+            q("sounds", "DCEXTRA.U prepends 4 zero bytes before a RIFF/WAVE header using wFormatTag=0x0020 (Yamaha AICA ADPCM); voice lines are CRI .ADX streams.", UNREALIZER_FINDINGS),
+            q("dat", "ENTRY.DAT starts with UMOD magic 0x9FE3C5A3 and per-file headers; *_DC.DAT maps interleave dependency package headers mid-stream like PS2 .lin.", UNREALIZER_FINDINGS),
+        ],
     },
     TitleInfo {
         title: Title::Ut99Ps2,
@@ -463,6 +489,7 @@ pub fn find(id: &str) -> Option<&'static TitleInfo> {
     let id = id.trim().to_ascii_lowercase();
     let alias = match id.as_str() {
         "ut" | "ut1" | "utgoty" => "ut99",
+        "utdc" | "ut99-dc" | "dreamcast" => "ut99dc",
         "ut2k4" | "2004" => "ut2004",
         "ut2k3" | "2003" => "ut2003",
         "u1" | "unrealgold" | "unreal1" => "unreal",
@@ -527,8 +554,16 @@ pub fn identify_package(h: &PackageHeader, path: &Path) -> Vec<Title> {
 }
 
 /// Files whose presence under a folder identifies an install (or extracted
-/// disc) of a game. Checked in this order, so UT99 wins over Unreal.
+/// disc) of a game. Checked in this order, so console/UT99 markers win cleanly.
 const INSTALL_MARKERS: &[(Title, &[&str])] = &[
+    (
+        Title::Ut99Ps2,
+        &["PSX2SHIP.UMD", "PSX2LINS.UMD", "PSX2GAME.INI"],
+    ),
+    (
+        Title::Ut99Dreamcast,
+        &["UTDC.BIN", "DCTEX.UTX", "DCEXTRA.U"],
+    ),
     (
         Title::Ut99,
         &[
@@ -592,8 +627,12 @@ pub enum FileKind {
     Pak,
     /// UE4/UE5 IoStore container (`.utoc`/`.ucas`).
     IoStore,
-    /// Console linear-load stream (`.lin`).
+    /// Console linear-load stream (`.lin`, Dreamcast `.dat`).
     LinearLoad,
+    /// Sega Dreamcast PowerVR texture (`.pvr`).
+    Pvr,
+    /// CRI `.adx` audio stream (Dreamcast voice lines).
+    Adx,
     /// Karma ragdoll XML (`.ka`).
     Karma,
     /// UE1 vertex mesh pair (`_d.3d` / `_a.3d`).
@@ -612,6 +651,17 @@ pub fn sniff_bytes(head: &[u8], tail: &[u8], path: &Path) -> FileKind {
     let le32 = |b: &[u8]| -> Option<u32> { Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?)) };
     if head.starts_with(b"LGEM") {
         return FileKind::Golem;
+    }
+    if crate::codecs::texture::pvr::is_pvr(head) {
+        return FileKind::Pvr;
+    }
+    if head.len() >= 4 && head[0] == 0x80 && head[1] == 0x00 && ext == "adx" {
+        return FileKind::Adx;
+    }
+    if ext == "dat"
+        && (le32(head) == Some(UMOD_MAGIC) || le32(head) == Some(crate::package::PACKAGE_FILE_TAG))
+    {
+        return FileKind::LinearLoad;
     }
     // Before the package tag: a UMOD's first file is often a package.
     if tail.len() >= 20 && le32(&tail[tail.len() - 20..]) == Some(UMOD_MAGIC) {
@@ -634,6 +684,8 @@ pub fn sniff_bytes(head: &[u8], tail: &[u8], path: &Path) -> FileKind {
     match ext.as_str() {
         "utoc" | "ucas" => FileKind::IoStore,
         "lin" => FileKind::LinearLoad,
+        "pvr" => FileKind::Pvr,
+        "adx" => FileKind::Adx,
         "ka" if head.starts_with(b"<?xml") => FileKind::Karma,
         "3d" => FileKind::Vertex3d,
         "pak" => FileKind::Pak,
@@ -646,7 +698,7 @@ pub fn sniff_file(path: &Path) -> std::io::Result<FileKind> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path)?;
     let len = f.metadata()?.len();
-    let mut head = vec![0u8; 16.min(len as usize)];
+    let mut head = vec![0u8; 64.min(len as usize)];
     f.read_exact(&mut head)?;
     let tail_len = 4096.min(len);
     f.seek(SeekFrom::Start(len - tail_len))?;

@@ -130,7 +130,15 @@ fn read_ue12(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Result<Vec<u8>
     // adds one f32; some `Music` versions add more): try a few offsets and
     // keep the only one whose lazy-array bookkeeping matches.
     for extra in [0u64, 2, 4, 6, 8] {
-        if let Some(payload) = try_lazy_array(&mut r, after_type + extra, export) {
+        if let Some(mut payload) = try_lazy_array(&mut r, after_type + extra, export) {
+            // Dreamcast USound prepends four zero bytes before the embedded RIFF WAVE.
+            if payload.len() >= 16
+                && payload[..4] == [0, 0, 0, 0]
+                && &payload[4..8] == b"RIFF"
+                && &payload[12..16] == b"WAVE"
+            {
+                payload.drain(..4);
+            }
             return Ok(payload);
         }
     }

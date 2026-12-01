@@ -17,7 +17,7 @@ use crate::assets::common::{
     skip_property_list, PkgReader,
 };
 use crate::codecs::texture::{
-    decode_texture_data, resolve_format, TEXF_DXT1, TEXF_P8, TEXF_RGB8, TEXF_RGBA8,
+    decode_texture_data, pvr, resolve_format, TEXF_DXT1, TEXF_P8, TEXF_RGB8, TEXF_RGBA8,
 };
 use crate::error::{ParseError, Result};
 use crate::ir::{IrTexture, IrTextureMip};
@@ -162,57 +162,82 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
         .iter()
         .position(|(bytes, _, _)| !bytes.is_empty())
         .unwrap_or(0);
-    // Resolve the pixel format. When the `Format` property is absent — common
-    // in real UE2/UC2 packages, where the editor omits it and the data size is
-    // the only reliable signal — infer it from the base mip's byte count.
-    let raw_format = match props.format {
-        Some(f) => f,
-        None => {
-            let (base_len, base_w, base_h) = raw_mips
-                .get(first_full)
-                .map(|(l, w, h)| (l.len(), *w, *h))
-                .ok_or(ParseError::InvalidData {
-                    offset: 0,
-                    message: "texture has no mip levels".into(),
-                })?;
-            infer_format(base_len, base_w, base_h).ok_or_else(|| ParseError::InvalidData {
-                offset: 0,
-                message: format!(
-                    "texture has no Format property and its {base_len}-byte base mip \
-                     ({base_w}x{base_h}) doesn't unambiguously match a known pixel format"
-                ),
-            })?
-        }
-    };
-    let format = resolve_format(pkg.header.generation, raw_format)?;
-
-    let palette = match props.palette {
-        Some(ObjectRef::Export(index)) => Some(read_palette_export(pkg, data, index)?),
-        Some(ObjectRef::Import(_)) | Some(ObjectRef::Null) | None => None,
-    };
-    // P8 without a palette: the engine substitutes a default grayscale ramp
-    // at load time (UC2 `UTexture::PostLoad`), so mirror that rather than
-    // failing — a palette-less P8 texture renders as grayscale in-game.
-    let palette = if format == TEXF_P8 && palette.is_none() {
-        Some(grayscale_palette())
-    } else {
-        palette
-    };
-
     let mut texture = IrTexture::new(export.object_name.clone());
-    for (indices, width, height) in raw_mips.into_iter().skip(first_full) {
-        let pixels = decode_texture_data(
-            format,
-            &indices,
-            width as usize,
-            height as usize,
-            palette.as_deref(),
-        )?;
-        texture.push_mip(IrTextureMip {
-            width,
-            height,
-            pixels,
-        })?;
+    if pkg.header.generation == EngineGeneration::Ue1
+        && pkg.header.version == 69
+        && raw_mips
+            .get(first_full)
+            .is_some_and(|(bytes, _, _)| pvr::is_pvr(bytes))
+    {
+        for (mip_idx, (bytes, _, _)) in raw_mips.into_iter().skip(first_full).enumerate() {
+            if bytes.is_empty() {
+                continue;
+            }
+            match pvr::decode_pvr(&bytes) {
+                Ok((width, height, pixels)) => {
+                    texture.push_mip(IrTextureMip {
+                        width,
+                        height,
+                        pixels,
+                    })?;
+                }
+                Err(e) if mip_idx == 0 => return Err(e),
+                // Smaller tail mips (< 2x2 VQ) are optional once mip 0 decodes.
+                Err(_) => break,
+            }
+        }
+    } else {
+        // Resolve the pixel format. When the `Format` property is absent — common
+        // in real UE2/UC2 packages, where the editor omits it and the data size is
+        // the only reliable signal — infer it from the base mip's byte count.
+        let raw_format = match props.format {
+            Some(f) => f,
+            None => {
+                let (base_len, base_w, base_h) = raw_mips
+                    .get(first_full)
+                    .map(|(l, w, h)| (l.len(), *w, *h))
+                    .ok_or(ParseError::InvalidData {
+                        offset: 0,
+                        message: "texture has no mip levels".into(),
+                    })?;
+                infer_format(base_len, base_w, base_h).ok_or_else(|| ParseError::InvalidData {
+                    offset: 0,
+                    message: format!(
+                        "texture has no Format property and its {base_len}-byte base mip \
+                         ({base_w}x{base_h}) doesn't unambiguously match a known pixel format"
+                    ),
+                })?
+            }
+        };
+        let format = resolve_format(pkg.header.generation, raw_format)?;
+
+        let palette = match props.palette {
+            Some(ObjectRef::Export(index)) => Some(read_palette_export(pkg, data, index)?),
+            Some(ObjectRef::Import(_)) | Some(ObjectRef::Null) | None => None,
+        };
+        // P8 without a palette: the engine substitutes a default grayscale ramp
+        // at load time (UC2 `UTexture::PostLoad`), so mirror that rather than
+        // failing — a palette-less P8 texture renders as grayscale in-game.
+        let palette = if format == TEXF_P8 && palette.is_none() {
+            Some(grayscale_palette())
+        } else {
+            palette
+        };
+
+        for (indices, width, height) in raw_mips.into_iter().skip(first_full) {
+            let pixels = decode_texture_data(
+                format,
+                &indices,
+                width as usize,
+                height as usize,
+                palette.as_deref(),
+            )?;
+            texture.push_mip(IrTextureMip {
+                width,
+                height,
+                pixels,
+            })?;
+        }
     }
 
     // UE1-only compressed mipmap copy: after the readable mips, a second

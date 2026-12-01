@@ -1,0 +1,317 @@
+//! UT2004 character install: the files `ucc make` turns into a playable
+//! player model.
+//!
+//! A hand-written `.ukx` would need the engine's `FStaticLODModel` render
+//! data, whose skinning stream format is undocumented (UEViewer does not
+//! decode it either). So instead of writing the package, Unrealizer writes
+//! the sources UT2004's own compiler imports, exactly as a modder would:
+//!
+//! ```text
+//! <Name>/Classes/<Name>.uc      #exec MESH MODELIMPORT / ORIGIN / SCALE /
+//!                               DEFAULTANIM, TEXTURE IMPORT, MESHMAP SETTEXTURE
+//! <Name>/Models/<Name>.psk      the mesh (ActorX)
+//! <Name>/Textures/<Tex>.tga     skins that are not already in the game
+//! System/<Name>.upl             player record (character menu entry)
+//! ```
+//!
+//! After `ucc make` builds `System/<Name>.u`, the character is in the menu.
+//! Animations are not copied: the mesh links the base character's
+//! `MeshAnimation` (e.g. `HumanFemaleA.BipedFemaleA`), which works because a
+//! mixed character keeps its base's skeleton.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+use crate::error::Result;
+use crate::export::psk::export_psk;
+use crate::ir::closure::CharacterClosure;
+use crate::ir::IrTexture;
+
+/// Where the mesh's animations come from: `package` is loaded from
+/// `Animations/<package>.ukx` and `animation` is its `MeshAnimation` export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnimationLink {
+    pub package: String,
+    pub animation: String,
+}
+
+/// Steps after the files are in place.
+pub fn build_steps(name: &str) -> Vec<String> {
+    vec![
+        format!(
+            "In System/UT2004.ini, under [Editor.EditorEngine], add EditPackages={name} after the last EditPackages= line"
+        ),
+        "From the System folder run `ucc make` (Windows) or `./ucc-bin make` (Linux); it builds System/{name}.u"
+            .replace("{name}", name),
+        format!("Pick \"{name}\" in the character menu"),
+    ]
+}
+
+/// Uncompressed 32-bit TGA, bottom-up rows (the layout every UE2 importer reads).
+fn encode_tga(texture: &IrTexture) -> Option<Vec<u8>> {
+    let mip = texture.base()?;
+    let (w, h) = (mip.width as usize, mip.height as usize);
+    if mip.pixels.len() != w * h * 4 || w > u16::MAX as usize || h > u16::MAX as usize {
+        return None;
+    }
+    let mut out = vec![0u8; 18];
+    out[2] = 2; // uncompressed true-colour
+    out[12..14].copy_from_slice(&(w as u16).to_le_bytes());
+    out[14..16].copy_from_slice(&(h as u16).to_le_bytes());
+    out[16] = 32;
+    out[17] = 8; // 8 alpha bits, bottom-left origin
+    for row in (0..h).rev() {
+        for px in mip.pixels[row * w * 4..(row + 1) * w * 4].chunks_exact(4) {
+            out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+        }
+    }
+    Some(out)
+}
+
+/// One mesh slot's texture as the import script names it.
+enum SlotTexture {
+    /// Written as `<Name>/Textures/<tex>.tga` and imported into the package.
+    Imported(String),
+    /// A stock skin the game already has (`PlayerSkins.<tex>`).
+    Stock(String),
+    None,
+}
+
+/// All install files for `closure` as UT2004 character `name` (already
+/// sanitized), keyed by path relative to the UT2004 folder.
+pub fn character_files(
+    closure: &CharacterClosure,
+    name: &str,
+    animation: Option<&AnimationLink>,
+) -> Result<HashMap<PathBuf, Vec<u8>>> {
+    let mesh = &closure.character.mesh;
+    let mesh_name = format!("{name}Mesh");
+    let mut files = HashMap::new();
+
+    let slot_count = mesh.materials.len().max(closure.materials.len());
+    let mut slots = Vec::with_capacity(slot_count);
+    for i in 0..slot_count {
+        let tex = closure.textures.get(i).and_then(Option::as_ref);
+        let named = closure
+            .materials
+            .get(i)
+            .and_then(Option::as_ref)
+            .and_then(|m| m.base_color_map.clone());
+        slots.push(match (tex.and_then(|t| Some((t, encode_tga(t)?))), named) {
+            (Some((t, tga)), _) => {
+                files.insert(
+                    PathBuf::from(format!("{name}/Textures/{}.tga", t.name)),
+                    tga,
+                );
+                SlotTexture::Imported(t.name.clone())
+            }
+            (None, Some(n)) if !n.starts_with('<') => SlotTexture::Stock(n),
+            _ => SlotTexture::None,
+        });
+    }
+    let material_names: Vec<String> = slots
+        .iter()
+        .enumerate()
+        .map(|(i, s)| match s {
+            SlotTexture::Imported(n) | SlotTexture::Stock(n) => n.clone(),
+            SlotTexture::None => format!("material_{i}"),
+        })
+        .collect();
+    files.insert(
+        PathBuf::from(format!("{name}/Models/{name}.psk")),
+        export_psk(mesh, &material_names)?,
+    );
+
+    // Import script.
+    let mut uc = String::new();
+    let _ = writeln!(
+        uc,
+        "// Generated by Unrealizer. Built by `ucc make` into System/{name}.u."
+    );
+    let _ = writeln!(uc, "class {name} extends Object;\n");
+    if let Some(a) = animation {
+        let _ = writeln!(uc, "#exec OBJ LOAD FILE=..\\Animations\\{}.ukx", a.package);
+    }
+    if slots.iter().any(|s| matches!(s, SlotTexture::Stock(_))) {
+        let _ = writeln!(uc, "#exec OBJ LOAD FILE=..\\Textures\\PlayerSkins.utx");
+    }
+    let _ = writeln!(
+        uc,
+        "#exec MESH MODELIMPORT MESH={mesh_name} MODELFILE=Models\\{name}.psk LODSTYLE=10"
+    );
+    let placement = mesh
+        .legacy_placement
+        .unwrap_or(crate::ir::mesh::LegacyMeshPlacement {
+            origin: [0.0; 3],
+            rotation: [0; 3],
+            scale: [1.0; 3],
+        });
+    let [ox, oy, oz] = placement.origin;
+    let [pitch, yaw, roll] = placement.rotation;
+    let _ = writeln!(
+        uc,
+        "#exec MESH ORIGIN MESH={mesh_name} X={ox} Y={oy} Z={oz} YAW={} PITCH={} ROLL={}",
+        yaw >> 8,
+        pitch >> 8,
+        roll >> 8
+    );
+    let [sx, sy, sz] = placement.scale;
+    let _ = writeln!(uc, "#exec MESH SCALE MESH={mesh_name} X={sx} Y={sy} Z={sz}");
+    if let Some(a) = animation {
+        let _ = writeln!(
+            uc,
+            "#exec MESH DEFAULTANIM MESH={mesh_name} ANIM={}.{}",
+            a.package, a.animation
+        );
+    }
+    for (i, s) in slots.iter().enumerate() {
+        let texture = match s {
+            SlotTexture::Imported(t) => {
+                let _ = writeln!(
+                    uc,
+                    "#exec TEXTURE IMPORT NAME={t} FILE=Textures\\{t}.tga GROUP=Skins MIPS=ON"
+                );
+                t.clone()
+            }
+            SlotTexture::Stock(t) => format!("PlayerSkins.{t}"),
+            SlotTexture::None => continue,
+        };
+        let _ = writeln!(
+            uc,
+            "#exec MESHMAP SETTEXTURE MESHMAP={mesh_name} NUM={i} TEXTURE={texture}"
+        );
+    }
+    files.insert(
+        PathBuf::from(format!("{name}/Classes/{name}.uc")),
+        uc.into_bytes(),
+    );
+
+    // Player record. Skins[0]/[1] come from BodySkin/FaceSkin; the other
+    // slots keep the defaults the import script set.
+    let skin_ref = |i: usize| match slots.get(i) {
+        Some(SlotTexture::Imported(t)) => Some(format!("{name}.{t}")),
+        Some(SlotTexture::Stock(t)) => Some(format!("PlayerSkins.{t}")),
+        _ => None,
+    };
+    let female = [&closure.character.name, &mesh.name]
+        .into_iter()
+        .chain(material_names.first())
+        .any(|n| n.contains("Female"));
+    let sex = if female { "Female" } else { "Male" };
+    let mut player = format!(
+        "Player=(DefaultName=\"{name}\",Mesh={name}.{mesh_name},Species=xGame.SPECIES_Human,Sex={sex}"
+    );
+    if let Some(b) = skin_ref(0) {
+        let _ = write!(player, ",BodySkin={b}");
+    }
+    if let Some(f) = skin_ref(1) {
+        let _ = write!(player, ",FaceSkin={f}");
+    }
+    player.push_str(",Menu=\"\")");
+    files.insert(
+        PathBuf::from(format!("System/{name}.upl")),
+        format!("[Public]\r\n{player}\r\n").into_bytes(),
+    );
+    Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::closure::CharacterSource;
+    use crate::ir::material::IrMaterial;
+    use crate::ir::mesh::LegacyMeshPlacement;
+    use crate::ir::{
+        IrBone, IrCharacter, IrInfluence, IrMeshMaterial, IrMeshSection, IrTextureMip, IrVertex,
+    };
+
+    fn closure() -> CharacterClosure {
+        let mut ch = IrCharacter::new("MercFemaleB");
+        ch.skeleton.add_bone(IrBone::new("Bip01", -1));
+        for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            let mut v = IrVertex::new(p, [0.0, 0.0]);
+            v.influences.push(IrInfluence {
+                bone: 0,
+                weight: 1.0,
+            });
+            ch.mesh.add_vertex(v);
+        }
+        ch.mesh.indices = vec![0, 1, 2];
+        ch.mesh.sections = vec![IrMeshSection {
+            material_index: 1,
+            first_index: 0,
+            index_count: 3,
+        }];
+        ch.mesh.materials = vec![IrMeshMaterial::default(); 2];
+        ch.mesh.legacy_placement = Some(LegacyMeshPlacement {
+            origin: [0.0, 0.0, 105.0],
+            rotation: [0, -16384, 0],
+            scale: [0.44; 3],
+        });
+        ch.sync_mesh_skeleton();
+        let mut c = CharacterClosure::new(
+            CharacterSource::Mixed {
+                name: "NightMerc".into(),
+                sources: vec![],
+            },
+            ch,
+        );
+        let mut body = IrMaterial::new("slot_0");
+        body.base_color_map = Some("MercFemaleBBodyA".into());
+        c.materials = vec![Some(body), Some(IrMaterial::new("slot_1"))];
+        let mut face = IrTexture::new("EgyptFemaleAHeadA");
+        face.push_mip(IrTextureMip::new(2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap())
+            .unwrap();
+        c.textures = vec![None, Some(face)];
+        c
+    }
+
+    #[test]
+    fn writes_script_psk_skins_and_player_record() {
+        let anim = AnimationLink {
+            package: "HumanFemaleA".into(),
+            animation: "BipedFemaleA".into(),
+        };
+        let files = character_files(&closure(), "NightMerc", Some(&anim)).unwrap();
+        let mut paths: Vec<String> = files.keys().map(|p| p.display().to_string()).collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                "NightMerc/Classes/NightMerc.uc",
+                "NightMerc/Models/NightMerc.psk",
+                "NightMerc/Textures/EgyptFemaleAHeadA.tga",
+                "System/NightMerc.upl",
+            ]
+        );
+        let uc = String::from_utf8(files[&PathBuf::from("NightMerc/Classes/NightMerc.uc")].clone())
+            .unwrap();
+        for line in [
+            "class NightMerc extends Object;",
+            "#exec OBJ LOAD FILE=..\\Animations\\HumanFemaleA.ukx",
+            "#exec OBJ LOAD FILE=..\\Textures\\PlayerSkins.utx",
+            "#exec MESH MODELIMPORT MESH=NightMercMesh MODELFILE=Models\\NightMerc.psk LODSTYLE=10",
+            "#exec MESH ORIGIN MESH=NightMercMesh X=0 Y=0 Z=105 YAW=-64 PITCH=0 ROLL=0",
+            "#exec MESH SCALE MESH=NightMercMesh X=0.44 Y=0.44 Z=0.44",
+            "#exec MESH DEFAULTANIM MESH=NightMercMesh ANIM=HumanFemaleA.BipedFemaleA",
+            "#exec MESHMAP SETTEXTURE MESHMAP=NightMercMesh NUM=0 TEXTURE=PlayerSkins.MercFemaleBBodyA",
+            "#exec TEXTURE IMPORT NAME=EgyptFemaleAHeadA FILE=Textures\\EgyptFemaleAHeadA.tga GROUP=Skins MIPS=ON",
+            "#exec MESHMAP SETTEXTURE MESHMAP=NightMercMesh NUM=1 TEXTURE=EgyptFemaleAHeadA",
+        ] {
+            assert!(uc.contains(line), "missing `{line}` in\n{uc}");
+        }
+        let upl = String::from_utf8(files[&PathBuf::from("System/NightMerc.upl")].clone()).unwrap();
+        assert!(upl.starts_with(
+            "[Public]\r\nPlayer=(DefaultName=\"NightMerc\",Mesh=NightMerc.NightMercMesh,"
+        ));
+        assert!(upl.contains(
+            "BodySkin=PlayerSkins.MercFemaleBBodyA,FaceSkin=NightMerc.EgyptFemaleAHeadA"
+        ));
+        assert!(upl.contains("Sex=Female"));
+        // TGA: 2x1, BGRA, bottom-up.
+        let tga = &files[&PathBuf::from("NightMerc/Textures/EgyptFemaleAHeadA.tga")];
+        assert_eq!(tga.len(), 18 + 8);
+        assert_eq!(&tga[18..22], &[3, 2, 1, 4]);
+    }
+}

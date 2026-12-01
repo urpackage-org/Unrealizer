@@ -249,8 +249,9 @@ spec's UE 5.8 Interchange import.
 - FBX exporter handles static and skinned meshes from `IrSkeletalMesh`
   (unit-tested both paths)
 - UE3/UE4/UE5 static meshes, collision hulls (kDOP → IR), cooked mesh
-  writer, character→FBX: not started. UE3 `CH_Krall_Cine` skeletal still
-  seeks past the export. See `stages/03-geometry/CONTEXT.md`.
+  writer, character→FBX: not started. Real UT3 (v512) skeletal meshes,
+  animations, textures and sockets convert to glTF: all 27 stock weapon
+  meshes and the `CH_Krall_Cine` meshes (2026-12-01). See `stages/03-geometry/CONTEXT.md`.
 
 ## Stage 04 — Animation: ✅ v1 complete (ACL / UE4 AnimSequence writer post-v1)
 
@@ -283,8 +284,12 @@ spec's UE 5.8 Interchange import.
   `games::{detect_installs, plan_character_install, apply_install}`, CLI `mix`
   and `games`. Proven by `tests/mixer_real.rs` (UT2004 head/arm swaps; a UT2004
   body rebound onto the UE 5.7 skeleton). Installs into UE5 projects as glTF;
-  UT99/UT2004/UT3/UT4 installs are planned but blocked on package writers.
+  UT99/UT3/UT4 installs are planned but blocked on package writers.
   See [docs/character-mixer.md](docs/character-mixer.md).
+- Mixer round 2 (2026-12-01): seams weld along cut rings; `export::psk`
+  (ActorX, read back exactly in `tests/psk_real.rs`); UT2004 installs write
+  PSK + `#exec` import script + skins + `.upl`, built by the game's
+  `ucc make` (not yet run in UT2004).
 - Fidelity notes on `ConvertedPackage`; convert `--report`
 - CI: `cargo test --workspace`
 - GUI: `unrealizer-viewer` (2026-12-01), an egui + wgpu 3D asset viewer with

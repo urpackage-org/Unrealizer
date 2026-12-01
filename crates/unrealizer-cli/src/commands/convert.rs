@@ -91,7 +91,7 @@ pub fn run(
         if umap {
             return super::ue45::convert_map(source, _output);
         }
-        if super::convert_map::is_map(source)? {
+        if asset.is_none() && super::convert_map::is_map(source)? {
             return super::convert_map::run(source, _output, report_path, search, json);
         }
         let found;

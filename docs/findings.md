@@ -142,8 +142,19 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
   - Verified (`2026-12-01`): PS3 `CH_IRONGUARD_MALE_SF.XXX` / `MALE2_SF.XXX`,
     `CORE.XXX`, `DM-DECK.XXX` and Xbox 360 `CH_IRNM_Blaine_SF.xxx`, `Core.xxx`,
     `DM-Sanctuary.xxx` open and convert skeletal characters (`1134`/`4453` verts).
-    PS3 inline `Texture2D` mips decode linearly as RSX DXT (`64x64` verified),
-    whereas Xbox 360 `Texture2D` mips are GPU-tiled/padded (`8192` bytes for `64x64`).
+    PS3 inline `Texture2D` mips decode linearly as RSX DXT (`155` PNGs from
+    `CH_IRONGUARD_MALE_SF.XXX`), and Xbox 360 inline `Texture2D` mips untile
+    cleanly via `XGAddress2DTiledOffset` with 16/32-bit byte swaps (`18/18` PNGs
+    in `CH_IRNM_Blaine_SF.xxx` + `2/2` character textures resolved). Both consoles
+    also ship `Textures.tfc` / `CharTextures.tfc` for full-res streamed mips.
+  - UT3 audio (`2026-12-01`): all 17 `Sounds/INT/*.upk` wave packs export
+    2,036 `.ogg` files (`0` failed); PS3 exports raw Sony `.msf` (`4D 53 46 02`,
+    `28`/`98` files on `DM-DECK_LOC_INT`/`DM-DECK`), Xbox 360 exports raw `.xma`
+    (`18`/`67` files on `DM-Diesel_LOC_int`/`DM-Sanctuary`).
+  - UT3 static meshes (`2026-12-01`): PC `Environments/*.upk` and PS3 v512
+    `DM-DECK.XXX --asset S_EV_FogSheet_01` convert cleanly; Xbox 360 v514
+    `DM-Sanctuary.xxx` hits `implausible array count -1023410176` (`StaticMesh`
+    LOD layout at v514 needs investigation).
 - **UT2004 `.utx` edge cases (`2026-12-01`)**: trailing tiny mips (`1x1`/`2x1`)
   in DXT textures can be 0 bytes (`Albatross_architecture.utx`,
   `InterfaceContent.utx`, `MapThumbnails.utx`, `PC_UrbanTex.utx`), and some

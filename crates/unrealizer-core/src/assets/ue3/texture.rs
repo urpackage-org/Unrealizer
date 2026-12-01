@@ -271,14 +271,23 @@ pub fn read_texture(data: &[u8], package: &Package, export_index: usize) -> Resu
             });
         }
         let (width, height) = (width as u32, height as u32);
+        let mip_bytes = if package.reverse_bytes && package.header.version == 514 {
+            match texture::xbox360::untile_xbox360(format, &mip_bytes, width, height) {
+                Ok(untiled) => untiled,
+                // Small tail mips (<= 16px) can share a packed mip tail.
+                Err(ParseError::InvalidData { .. })
+                    if !mips.is_empty() && (width <= 16 || height <= 16) =>
+                {
+                    break
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            mip_bytes
+        };
 
         let expected = expected_mip_bytes(format, width, height);
         if mip_bytes.len() != expected {
-            if package.reverse_bytes && package.header.version == 514 {
-                return Err(ParseError::UnsupportedCompression {
-                    codec: "Xbox 360 GPU-tiled/padded Texture2D (untiling not implemented yet)",
-                });
-            }
             return Err(ParseError::InvalidData {
                 offset: r.position(),
                 message: format!(

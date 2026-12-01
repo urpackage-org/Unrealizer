@@ -235,12 +235,28 @@ fn body_setup_hulls(pkg: &Package, data: &[u8], reference: i32) -> Vec<ConvexHul
     for (tag, payload) in tagged(pkg, agg).unwrap_or_default() {
         let elements = struct_array(pkg, payload);
         match tag.name.as_str() {
-            "ConvexElems" => hulls.extend(elements.iter().filter_map(|e| convex_hull(e))),
-            "BoxElems" => hulls.extend(elements.iter().filter_map(|e| box_hull(e))),
+            "ConvexElems" => hulls.extend(
+                elements
+                    .iter()
+                    .filter_map(|e| convex_hull(e, pkg.reverse_bytes)),
+            ),
+            "BoxElems" => hulls.extend(
+                elements
+                    .iter()
+                    .filter_map(|e| box_hull(e, pkg.reverse_bytes)),
+            ),
             _ => {}
         }
     }
     hulls
+}
+
+fn read_i32_endian(bytes: [u8; 4], big_endian: bool) -> i32 {
+    if big_endian {
+        i32::from_be_bytes(bytes)
+    } else {
+        i32::from_le_bytes(bytes)
+    }
 }
 
 /// The elements of an array-of-structs payload, each a tagged list.
@@ -248,7 +264,7 @@ fn struct_array<'a>(pkg: &Package, payload: &'a [u8]) -> Vec<Tagged<'a>> {
     let mut out = Vec::new();
     let Some(n) = payload
         .get(..4)
-        .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+        .map(|b| read_i32_endian(b.try_into().unwrap(), pkg.reverse_bytes))
     else {
         return out;
     };
@@ -267,24 +283,38 @@ fn field<'a>(tags: &Tagged<'a>, name: &str) -> Option<&'a [u8]> {
     tags.iter().find(|(t, _)| t.name == name).map(|(_, p)| *p)
 }
 
-fn f32s(bytes: &[u8]) -> Vec<f32> {
+fn f32s(bytes: &[u8], big_endian: bool) -> Vec<f32> {
     bytes
         .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .map(|c| {
+            let raw: [u8; 4] = c.try_into().unwrap();
+            if big_endian {
+                f32::from_be_bytes(raw)
+            } else {
+                f32::from_le_bytes(raw)
+            }
+        })
         .collect()
 }
 
 /// `KConvexElem`: `VertexData` (array of FVector) and `FaceTriData`
 /// (array of int, three per triangle).
-fn convex_hull(tags: &Tagged<'_>) -> Option<ConvexHull> {
-    let vertices: Vec<[f32; 3]> = f32s(field(tags, "VertexData")?.get(4..)?)
+fn convex_hull(tags: &Tagged<'_>, big_endian: bool) -> Option<ConvexHull> {
+    let vertices: Vec<[f32; 3]> = f32s(field(tags, "VertexData")?.get(4..)?, big_endian)
         .chunks_exact(3)
         .map(|c| [c[0], c[1], c[2]])
         .collect();
     let indices: Vec<u32> = field(tags, "FaceTriData")?
         .get(4..)?
         .chunks_exact(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .map(|c| {
+            let raw: [u8; 4] = c.try_into().unwrap();
+            if big_endian {
+                u32::from_be_bytes(raw)
+            } else {
+                u32::from_le_bytes(raw)
+            }
+        })
         .collect();
     let triangles: Vec<[u32; 3]> = indices
         .chunks_exact(3)
@@ -299,12 +329,12 @@ fn convex_hull(tags: &Tagged<'_>) -> Option<ConvexHull> {
 
 /// `KBoxElem`: transform `TM` (FMatrix, rows X/Y/Z axes then origin) and
 /// full extents `X`, `Y`, `Z`.
-fn box_hull(tags: &Tagged<'_>) -> Option<ConvexHull> {
-    let m = f32s(field(tags, "TM")?);
+fn box_hull(tags: &Tagged<'_>, big_endian: bool) -> Option<ConvexHull> {
+    let m = f32s(field(tags, "TM")?, big_endian);
     if m.len() != 16 {
         return None;
     }
-    let extent = |name| field(tags, name).and_then(|p| f32s(p).first().copied());
+    let extent = |name| field(tags, name).and_then(|p| f32s(p, big_endian).first().copied());
     let half = [extent("X")? / 2.0, extent("Y")? / 2.0, extent("Z")? / 2.0];
     let vertices = (0..8)
         .map(|corner| {

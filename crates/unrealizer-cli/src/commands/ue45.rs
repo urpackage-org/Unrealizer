@@ -19,19 +19,23 @@ pub fn set_source(game: Option<PathBuf>, aes_key: Option<String>) {
 
 /// The `--game` archives, mounted on first use.
 pub fn game() -> Result<Option<&'static GameFiles>> {
-    let Some((Some(dir), key)) = SOURCE.get() else {
+    let Some((Some(dir), _)) = SOURCE.get() else {
         return Ok(None);
     };
     if let Some(g) = GAME.get() {
         return Ok(Some(g));
     }
-    let key = super::unpack::aes_key(key.as_deref())?;
-    let g = GameFiles::open(std::slice::from_ref(dir), key)
+    let g = GameFiles::open(std::slice::from_ref(dir), self::key()?)
         .with_context(|| format!("failed to open the archives in {}", dir.display()))?;
     for (p, why) in &g.skipped {
         eprintln!("skipped {}: {why}", p.display());
     }
     Ok(Some(GAME.get_or_init(|| g)))
+}
+
+/// The AES key from `--aes-key` or UNREALIZER_AES_KEY.
+pub fn key() -> Result<Option<unrealizer_core::archive::AesKey>> {
+    super::unpack::aes_key(SOURCE.get().and_then(|(_, k)| k.as_deref()))
 }
 
 pub fn using_game() -> bool {

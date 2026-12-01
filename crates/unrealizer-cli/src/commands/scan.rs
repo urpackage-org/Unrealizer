@@ -36,10 +36,24 @@ struct FileReport {
 }
 
 pub fn run(path: &Path, json: bool) -> anyhow::Result<()> {
-    if path.is_dir() {
+    let report = if path.is_dir() && has_archives(path) {
+        // A Content/Paks folder: one mounted view over all its archives.
+        let mut report = FileReport {
+            path: path.display().to_string(),
+            file_kind: FileKind::Pak,
+            games: Vec::new(),
+            engine: Some("UE4/UE5".into()),
+            version: None,
+            groups: Vec::new(),
+            advice: Vec::new(),
+        };
+        scan_archive(path, &mut report);
+        report
+    } else if path.is_dir() {
         return scan_folder(path, json);
-    }
-    let report = scan_file(path)?;
+    } else {
+        scan_file(path)?
+    };
     if json {
         serde_json::to_writer_pretty(std::io::stdout(), &report)?;
         println!();
@@ -132,6 +146,70 @@ fn command_for(kind: AssetKind, path: &Path, generation: EngineGeneration) -> St
     }
 }
 
+fn has_archives(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|rd| {
+        rd.flatten().any(|e| unrealizer_core::archive::vfs::is_archive(&e.path()))
+    })
+}
+
+/// Opens a .pak/.utoc (or a folder of them) and says what is inside and
+/// how to export it.
+fn scan_archive(path: &Path, report: &mut FileReport) {
+    let p = quote(path);
+    let key = super::ue45::key().ok().flatten();
+    let has_key = key.is_some();
+    let g = match unrealizer_core::archive::GameFiles::open(&[path.to_path_buf()], key) {
+        Ok(g) => g,
+        Err(e) => {
+            let msg = e.to_string();
+            report.advice.push(if msg.contains("key") && !has_key {
+                format!("This UE4/UE5 archive is encrypted. Pass the game's AES key:\n    unrealizer scan {p} --aes-key <KEY>\n  (Unrealizer never guesses or downloads keys.)")
+            } else {
+                format!("This UE4/UE5 archive could not be opened: {msg}")
+            });
+            return;
+        }
+    };
+    let packages = g.packages();
+    let mut groups: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
+    for pkg in &packages {
+        let name = &pkg[..pkg.rfind('.').unwrap_or(pkg.len())];
+        let stem = name.rsplit('/').next().unwrap_or(name);
+        let kind = if pkg.to_ascii_lowercase().ends_with(".umap") {
+            "Maps"
+        } else if stem.starts_with("SK_") {
+            "Skeletal meshes"
+        } else if stem.starts_with("SM_") || stem.starts_with("S_") {
+            "Static meshes"
+        } else if stem.starts_with("T_") {
+            "Textures"
+        } else {
+            "Other packages"
+        };
+        groups.entry(kind).or_default().push(name.to_string());
+    }
+    for (kind, names) in groups {
+        let first = names[0].as_str();
+        let stem = first.rsplit('/').next().unwrap_or(first);
+        let how = match kind {
+            "Maps" => "maps from UE4/UE5 archives are not converted yet".to_string(),
+            "Textures" => format!("unrealizer export-texture --game {p} {first} -o {stem}.png"),
+            "Other packages" => format!(
+                "unrealizer export-mesh --game {p} {first} -o {stem}.gltf   (or export-texture for a texture)"
+            ),
+            _ => format!("unrealizer export-mesh --game {p} {first} -o {stem}.gltf"),
+        };
+        report.groups.push(Group { kind, names, how });
+    }
+    report.advice.push(format!(
+        "{} archive(s), {} files, {} packages{}. Packages are named by their path inside the archive (e.g. /Game/Characters/SK_Hero). Cooked files often carry no engine version: add --ue X.Y (4.15 for UT4), and for unversioned UE5 games --usmap <mappings.usmap>. Groups above are guessed from UE naming (SK_, SM_, T_); list everything with:\n    unrealizer unpack {p} --list",
+        g.archive_count(),
+        g.entries().count(),
+        packages.len(),
+        if g.skipped.is_empty() { String::new() } else { format!(", {} archive(s) skipped", g.skipped.len()) },
+    ));
+}
+
 pub(crate) fn scan_file(path: &Path) -> anyhow::Result<FileReport> {
     let kind = sniff_file(path).with_context(|| format!("cannot read {}", path.display()))?;
     let mut report = FileReport {
@@ -167,10 +245,8 @@ pub(crate) fn scan_file(path: &Path) -> anyhow::Result<FileReport> {
             return Ok(report);
         }
         FileKind::Pak | FileKind::IoStore => {
-            report.games.push(catalog::info(Title::Ut4).name);
-            report.advice.push(
-                "This is a UE4/UE5 archive. Unrealizer does not open real .pak/.utoc archives yet. Extract it with FModel or UnrealPak, then scan the .uasset files.".into(),
-            );
+            report.engine = Some("UE4/UE5".into());
+            scan_archive(path, &mut report);
             return Ok(report);
         }
         FileKind::Karma => {
@@ -416,6 +492,11 @@ fn scan_folder(root: &Path, json: bool) -> anyhow::Result<()> {
         })
         .collect();
     for (ext, f) in &example {
+        if matches!(ext.as_str(), "pak" | "utoc") {
+            if let Some(dir) = f.parent() {
+                rep.examples.push(format!("unrealizer scan {}", quote(dir)));
+            }
+        }
         if matches!(
             ext.as_str(),
             "ukx" | "unr" | "ut2" | "upk" | "umod" | "umd" | "utx"

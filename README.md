@@ -53,3 +53,8 @@ python3 scripts/probe-package.py <package>    # raw tables, not our parser
 
 Agent entry: [AGENTS.md](AGENTS.md). Format research: [CLAUDE.md](CLAUDE.md)
 and `.grok/skills/unreal-format-research/`.
+
+## License
+
+Unrealizer is free software under the [GNU General Public License v3.0 or later](LICENSE).
+It does not include any game assets: you supply files from games you own.

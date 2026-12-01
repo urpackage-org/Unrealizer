@@ -19,14 +19,15 @@
 //! `MeshAnimation` (e.g. `HumanFemaleA.BipedFemaleA`), which works because a
 //! mixed character keeps its base's skeleton.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::error::Result;
 use crate::export::psk::export_psk;
 use crate::ir::closure::CharacterClosure;
 use crate::ir::IrTexture;
+use crate::package::Package;
 
 /// Where the mesh's animations come from: `package` is loaded from
 /// `Animations/<package>.ukx` and `animation` is its `MeshAnimation` export.
@@ -69,58 +70,165 @@ fn encode_tga(texture: &IrTexture) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// What the game already ships, so an install references it instead of
+/// copying it. [`stock_content`] reads it from a UT2004 folder.
+#[derive(Debug, Clone, Default)]
+pub struct StockContent {
+    /// Texture names in `Textures/PlayerSkins.utx`.
+    pub player_skins: HashSet<String>,
+    /// `Portrait=` of a stock player record, for the character menu.
+    pub portrait: Option<String>,
+}
+
+/// Stock skins in `root`, and the portrait of the stock player record whose
+/// `Mesh=` is `portrait_mesh` (`HumanFemaleA.EgyptFemaleA`). Missing or
+/// unreadable files give an empty result.
+pub fn stock_content(root: &Path, portrait_mesh: Option<&str>) -> StockContent {
+    let mut out = StockContent::default();
+    if let Ok(data) = std::fs::read(root.join("Textures").join("PlayerSkins.utx")) {
+        if let Ok(pkg) = Package::parse(&data) {
+            out.player_skins = pkg.exports.iter().map(|e| e.object_name.clone()).collect();
+        }
+    }
+    let (Some(mesh), Ok(dir)) = (portrait_mesh, std::fs::read_dir(root.join("System"))) else {
+        return out;
+    };
+    let mut upls: Vec<PathBuf> = dir
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("upl")))
+        .collect();
+    upls.sort();
+    out.portrait = upls.iter().find_map(|p| {
+        let text = String::from_utf8_lossy(&std::fs::read(p).ok()?).into_owned();
+        text.lines()
+            .filter(|l| l.trim_start().starts_with("Player="))
+            .find(|l| upl_field(l, "Mesh").is_some_and(|m| m.eq_ignore_ascii_case(mesh)))
+            .and_then(|l| upl_field(l, "Portrait"))
+            .map(str::to_string)
+    });
+    out
+}
+
+/// The value of `key=` in a `Player=(...)` record line.
+fn upl_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let body = line.split_once('(')?.1;
+    body.split(',').find_map(|kv| {
+        let (k, v) = kv.split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case(key)
+            .then(|| v.trim().trim_end_matches(')').trim_matches('"'))
+    })
+}
+
 /// One mesh slot's texture as the import script names it.
 enum SlotTexture {
     /// Written as `<Name>/Textures/<tex>.tga` and imported into the package.
-    Imported(String),
+    Imported(String, Vec<u8>),
     /// A stock skin the game already has (`PlayerSkins.<tex>`).
     Stock(String),
     None,
 }
 
+impl SlotTexture {
+    fn is_face(&self) -> bool {
+        match self {
+            SlotTexture::Imported(n, _) | SlotTexture::Stock(n) => {
+                let n = n.to_ascii_lowercase();
+                n.contains("head") || n.contains("face")
+            }
+            SlotTexture::None => false,
+        }
+    }
+}
+
 /// All install files for `closure` as UT2004 character `name` (already
-/// sanitized), keyed by path relative to the UT2004 folder.
+/// sanitized), keyed by path relative to the UT2004 folder. Skins found in
+/// `stock` are referenced; the rest are imported from TGAs.
 pub fn character_files(
     closure: &CharacterClosure,
     name: &str,
     animation: Option<&AnimationLink>,
+    stock: &StockContent,
 ) -> Result<HashMap<PathBuf, Vec<u8>>> {
-    let mesh = &closure.character.mesh;
+    let source_mesh = &closure.character.mesh;
     let mesh_name = format!("{name}Mesh");
     let mut files = HashMap::new();
 
-    let slot_count = mesh.materials.len().max(closure.materials.len());
-    let mut slots = Vec::with_capacity(slot_count);
+    let slot_count = source_mesh.materials.len().max(closure.materials.len());
+    let mut all_slots = Vec::with_capacity(slot_count);
     for i in 0..slot_count {
         let tex = closure.textures.get(i).and_then(Option::as_ref);
         let named = closure
             .materials
             .get(i)
             .and_then(Option::as_ref)
-            .and_then(|m| m.base_color_map.clone());
-        slots.push(match (tex.and_then(|t| Some((t, encode_tga(t)?))), named) {
-            (Some((t, tga)), _) => {
-                files.insert(
-                    PathBuf::from(format!("{name}/Textures/{}.tga", t.name)),
-                    tga,
-                );
-                SlotTexture::Imported(t.name.clone())
-            }
-            (None, Some(n)) if !n.starts_with('<') => SlotTexture::Stock(n),
+            .and_then(|m| m.base_color_map.clone())
+            .or_else(|| tex.map(|t| t.name.clone()));
+        all_slots.push(match (named, tex) {
+            (Some(n), _) if stock.player_skins.contains(&n) => SlotTexture::Stock(n),
+            (_, Some(t)) => match encode_tga(t) {
+                Some(tga) => SlotTexture::Imported(t.name.clone(), tga),
+                None => SlotTexture::None,
+            },
+            (Some(n), None) if !n.starts_with('<') => SlotTexture::Stock(n),
             _ => SlotTexture::None,
         });
+    }
+
+    // Keep only the slots a triangle uses, with the face texture second:
+    // xPawn overwrites Skins[0] and Skins[1] with BodySkin and FaceSkin.
+    let mut used = vec![0u32; slot_count];
+    for s in &source_mesh.sections {
+        if let Some(u) = used.get_mut(s.material_index.max(0) as usize) {
+            *u += s.index_count / 3;
+        }
+    }
+    let mut order: Vec<usize> = (0..slot_count).filter(|&i| used[i] > 0).collect();
+    if let Some(face) = order
+        .iter()
+        .skip(1)
+        .copied()
+        .filter(|&i| all_slots[i].is_face())
+        .max_by_key(|&i| used[i])
+    {
+        if !all_slots[order[0]].is_face() {
+            order.retain(|&i| i != face);
+            order.insert(1, face);
+        }
+    }
+    let mut mesh = source_mesh.clone();
+    for s in &mut mesh.sections {
+        s.material_index = order
+            .iter()
+            .position(|&o| o as i32 == s.material_index)
+            .unwrap_or(0) as i32;
+    }
+    mesh.materials = order
+        .iter()
+        .map(|&o| source_mesh.materials.get(o).cloned().unwrap_or_default())
+        .collect();
+    let mut taken: Vec<Option<SlotTexture>> = all_slots.into_iter().map(Some).collect();
+    let slots: Vec<SlotTexture> = order.iter().map(|&o| taken[o].take().unwrap()).collect();
+
+    for s in &slots {
+        if let SlotTexture::Imported(t, tga) = s {
+            files.insert(
+                PathBuf::from(format!("{name}/Textures/{t}.tga")),
+                tga.clone(),
+            );
+        }
     }
     let material_names: Vec<String> = slots
         .iter()
         .enumerate()
         .map(|(i, s)| match s {
-            SlotTexture::Imported(n) | SlotTexture::Stock(n) => n.clone(),
+            SlotTexture::Imported(n, _) | SlotTexture::Stock(n) => n.clone(),
             SlotTexture::None => format!("material_{i}"),
         })
         .collect();
     files.insert(
         PathBuf::from(format!("{name}/Models/{name}.psk")),
-        export_psk(mesh, &material_names)?,
+        export_psk(&mesh, &material_names)?,
     );
 
     // Import script.
@@ -167,7 +275,7 @@ pub fn character_files(
     }
     for (i, s) in slots.iter().enumerate() {
         let texture = match s {
-            SlotTexture::Imported(t) => {
+            SlotTexture::Imported(t, _) => {
                 let _ = writeln!(
                     uc,
                     "#exec TEXTURE IMPORT NAME={t} FILE=Textures\\{t}.tga GROUP=Skins MIPS=ON"
@@ -190,7 +298,7 @@ pub fn character_files(
     // Player record. Skins[0]/[1] come from BodySkin/FaceSkin; the other
     // slots keep the defaults the import script set.
     let skin_ref = |i: usize| match slots.get(i) {
-        Some(SlotTexture::Imported(t)) => Some(format!("{name}.{t}")),
+        Some(SlotTexture::Imported(t, _)) => Some(format!("{name}.{t}")),
         Some(SlotTexture::Stock(t)) => Some(format!("PlayerSkins.{t}")),
         _ => None,
     };
@@ -207,6 +315,9 @@ pub fn character_files(
     }
     if let Some(f) = skin_ref(1) {
         let _ = write!(player, ",FaceSkin={f}");
+    }
+    if let Some(p) = &stock.portrait {
+        let _ = write!(player, ",Portrait={p}");
     }
     player.push_str(",Menu=\"\")");
     files.insert(
@@ -237,13 +348,22 @@ mod tests {
             });
             ch.mesh.add_vertex(v);
         }
-        ch.mesh.indices = vec![0, 1, 2];
-        ch.mesh.sections = vec![IrMeshSection {
-            material_index: 1,
-            first_index: 0,
-            index_count: 3,
-        }];
-        ch.mesh.materials = vec![IrMeshMaterial::default(); 2];
+        // Slot 0 (Merc body) and slot 2 (Egypt head) are used; slot 1
+        // (Merc's replaced head) is not.
+        ch.mesh.indices = vec![0, 1, 2, 2, 1, 0];
+        ch.mesh.sections = vec![
+            IrMeshSection {
+                material_index: 0,
+                first_index: 0,
+                index_count: 3,
+            },
+            IrMeshSection {
+                material_index: 2,
+                first_index: 3,
+                index_count: 3,
+            },
+        ];
+        ch.mesh.materials = vec![IrMeshMaterial::default(); 3];
         ch.mesh.legacy_placement = Some(LegacyMeshPlacement {
             origin: [0.0, 0.0, 105.0],
             rotation: [0, -16384, 0],
@@ -259,11 +379,13 @@ mod tests {
         );
         let mut body = IrMaterial::new("slot_0");
         body.base_color_map = Some("MercFemaleBBodyA".into());
-        c.materials = vec![Some(body), Some(IrMaterial::new("slot_1"))];
+        let mut merc_head = IrMaterial::new("slot_1");
+        merc_head.base_color_map = Some("MercFemaleBHeadA".into());
+        c.materials = vec![Some(body), Some(merc_head), Some(IrMaterial::new("slot_2"))];
         let mut face = IrTexture::new("EgyptFemaleAHeadA");
         face.push_mip(IrTextureMip::new(2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap())
             .unwrap();
-        c.textures = vec![None, Some(face)];
+        c.textures = vec![None, None, Some(face)];
         c
     }
 
@@ -273,7 +395,11 @@ mod tests {
             package: "HumanFemaleA".into(),
             animation: "BipedFemaleA".into(),
         };
-        let files = character_files(&closure(), "NightMerc", Some(&anim)).unwrap();
+        let stock = StockContent {
+            player_skins: HashSet::new(),
+            portrait: Some("PlayerPictures.cEgyptFemaleA".into()),
+        };
+        let files = character_files(&closure(), "NightMerc", Some(&anim), &stock).unwrap();
         let mut paths: Vec<String> = files.keys().map(|p| p.display().to_string()).collect();
         paths.sort();
         assert_eq!(
@@ -309,9 +435,57 @@ mod tests {
             "BodySkin=PlayerSkins.MercFemaleBBodyA,FaceSkin=NightMerc.EgyptFemaleAHeadA"
         ));
         assert!(upl.contains("Sex=Female"));
+        assert!(upl.contains(",Portrait=PlayerPictures.cEgyptFemaleA,"));
+        assert!(
+            !uc.contains("MercFemaleBHeadA"),
+            "unused slot dropped:\n{uc}"
+        );
         // TGA: 2x1, BGRA, bottom-up.
         let tga = &files[&PathBuf::from("NightMerc/Textures/EgyptFemaleAHeadA.tga")];
         assert_eq!(tga.len(), 18 + 8);
         assert_eq!(&tga[18..22], &[3, 2, 1, 4]);
+    }
+
+    #[test]
+    fn stock_skins_are_referenced_not_imported() {
+        let mut c = closure();
+        // The Egypt head now comes with pixels but is also a stock skin.
+        let stock = StockContent {
+            player_skins: HashSet::from(["EgyptFemaleAHeadA".to_string()]),
+            portrait: None,
+        };
+        c.materials[2].as_mut().unwrap().base_color_map = Some("EgyptFemaleAHeadA".into());
+        let files = character_files(&c, "NightMerc", None, &stock).unwrap();
+        assert!(!files
+            .keys()
+            .any(|p| p.extension().is_some_and(|x| x == "tga")));
+        let uc = String::from_utf8(files[&PathBuf::from("NightMerc/Classes/NightMerc.uc")].clone())
+            .unwrap();
+        assert!(
+            uc.contains("NUM=1 TEXTURE=PlayerSkins.EgyptFemaleAHeadA"),
+            "{uc}"
+        );
+        assert!(!uc.contains("TEXTURE IMPORT"));
+        let upl = String::from_utf8(files[&PathBuf::from("System/NightMerc.upl")].clone()).unwrap();
+        assert!(upl.contains("FaceSkin=PlayerSkins.EgyptFemaleAHeadA"));
+        assert!(!upl.contains("Portrait="));
+    }
+
+    #[test]
+    fn reads_portrait_from_stock_player_records() {
+        let root = std::env::temp_dir().join(format!("unrealizer-upl-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("System")).unwrap();
+        std::fs::write(
+            root.join("System/xplayers.upl"),
+            "[Public]\r\nPlayer=(DefaultName=\"A\",Mesh=HumanFemaleA.MercFemaleB,Portrait=PlayerPictures.cMercFemaleB)\r\n\
+             Player=(DefaultName=\"B\",Mesh=HumanFemaleA.EgyptFemaleA,Portrait=PlayerPictures.cEgyptFemaleA,Menu=\"SP\")\r\n",
+        )
+        .unwrap();
+        let s = stock_content(&root, Some("humanfemalea.egyptfemalea"));
+        assert_eq!(s.portrait.as_deref(), Some("PlayerPictures.cEgyptFemaleA"));
+        assert!(s.player_skins.is_empty());
+        let s = stock_content(&root, Some("HumanFemaleA.MercFemaleB"));
+        assert_eq!(s.portrait.as_deref(), Some("PlayerPictures.cMercFemaleB"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

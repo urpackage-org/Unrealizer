@@ -7,7 +7,7 @@ it into a game or UE5 project.
 Status: **prototype** (2026-12-01). The library core works on real UT2004
 characters and rebinds UT2004 geometry onto a UE5 skeleton. UT2004 installs
 write the sources UT2004's own `ucc make` turns into a player model (one
-build step, not yet tried in the game); UT99 / UT3 / UT4 installs are still
+build step; `ucc make` succeeds on a real install, not yet checked in a match); UT99 / UT3 / UT4 installs are still
 blocked; see [Limits](#limits).
 
 ## Quick start
@@ -99,8 +99,13 @@ modder would hand to UT2004's own compiler, which generates that data:
 |---|---|
 | `<Name>/Models/<Name>.psk` | ActorX mesh (`export::psk`), Y-mirrored like UEViewer's exporter so UnrealEd's import mirror restores it |
 | `<Name>/Classes/<Name>.uc` | `#exec MESH MODELIMPORT`, `ORIGIN`/`SCALE` from the base mesh (`MeshOrigin` 0,0,105, `RotOrigin` yaw -16384, scale 0.44 for HumanFemaleA), `DEFAULTANIM` linking the base's `MeshAnimation` (`HumanFemaleA.BipedFemaleA`), `MESHMAP SETTEXTURE` per slot |
-| `<Name>/Textures/<Tex>.tga` | Skins loaded from extra skin packages (stock `PlayerSkins` skins are referenced, not copied) |
-| `System/<Name>.upl` | Player record: `Mesh=<Name>.<Name>Mesh`, `BodySkin`/`FaceSkin` = slots 0/1, `Species=xGame.SPECIES_Human` |
+| `<Name>/Textures/<Tex>.tga` | Only skins the game does not ship. Any skin found in the install's `Textures/PlayerSkins.utx` is referenced (`PlayerSkins.<Tex>`), not copied, so a mix of stock characters imports no textures and keeps the stock team-colour variants |
+| `System/<Name>.upl` | Player record: `Mesh=<Name>.<Name>Mesh`, `BodySkin`/`FaceSkin` = slots 0/1, `Species=xGame.SPECIES_Human`, and the `Portrait=` of the stock character whose head the mix wears (read from the install's `System/*.upl`) |
+
+Material slots no triangle uses (the base's replaced head) are dropped, and
+the face texture is moved to slot 1, because xPawn overwrites `Skins[0]` and
+`Skins[1]` with `BodySkin` and `FaceSkin`; later slots keep the mesh's own
+textures.
 
 Then: add `EditPackages=<Name>` to `[Editor.EditorEngine]` in
 `System/UT2004.ini`, run `ucc make` in `System/`, pick the character.
@@ -140,12 +145,11 @@ sit on the right bones, the UE5 rebind takes the A-pose, nothing is mirrored.
 
 ## Limits
 
-- **UT2004 is one build step from playable, and unproven in the game.**
-  The generated `#exec` script, `.upl` keys and PSK mirror follow UEViewer's
-  exporter and the documented import directives, but nobody has run
-  `ucc make` on them yet. Unknowns: whether `DEFAULTANIM` accepts a
-  package-qualified animation from another package, and whether a `.upl`
-  without `Portrait`/`Text` shows cleanly in the menu.
+- **UT2004 builds, but is not yet checked in a match.** On 2026-12-01
+  `ucc make` built a Merc/Egypt/Night mix on a real UT2004 install with
+  0 errors and 0 warnings (MODELIMPORT, DEFAULTANIM link and skin imports
+  all accepted). Nobody has yet looked at it in game. The `.upl` has no
+  `Text=` (menu biography).
 - **UT99 / UT3 / UT4 installs are blocked.** UT99 player models are vertex
   meshes (a `.u` writer), UT3 needs a cooked `.upk` (+ `UTCustomChar.ini`),
   UT4 a cooked `.pak`. `games` reports which file blocks each game. UC2 is
@@ -157,7 +161,9 @@ sit on the right bones, the UE5 rebind takes the A-pose, nothing is mirrored.
   characters are often built from separate overlapping pieces (Night's arms,
   many hands); a piece that was never joined to its neighbour has no cut
   ring, so nothing is welded and it overlaps as it did in the source. Rings
-  of very different size weld with some stretched triangles.
+  of very different size weld with some stretched triangles. Triangles the
+  weld collapses (two corners on one point) are removed and counted in the
+  report; UT2004's importer warned on, then dropped, 17 such faces before.
 - **Only skinned humanoids.** Vertex-animated UE1 meshes (`.3d`) and
   morph targets are not mixed (morph loss is reported). Non-humanoid rigs
   (Krall, Skaarj tails) need `bone_overrides` and may still not fit.

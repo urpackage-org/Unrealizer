@@ -133,14 +133,23 @@ fn looks_diffuse(pkg: &Package, reference: i32) -> bool {
     name.ends_with("_d") || name.contains("diffuse") || name.contains("_d_")
 }
 
-fn export_bytes<'a>(pkg: &Package, data: &'a [u8], reference: i32) -> Option<&'a [u8]> {
+pub(super) fn export_bytes<'a>(pkg: &Package, data: &'a [u8], reference: i32) -> Option<&'a [u8]> {
     let export = pkg.exports.get(usize::try_from(reference - 1).ok()?)?;
     let start = export.serial_offset.max(0) as usize;
     data.get(start..start + export.serial_size.max(0) as usize)
 }
 
+/// Tags with their payload bytes.
+pub(super) type Tagged<'a> = Vec<(PropTag, &'a [u8])>;
+
 /// Read a tagged property list, returning each tag with its payload bytes.
-fn tagged<'a>(pkg: &Package, bytes: &'a [u8]) -> Option<Vec<(PropTag, &'a [u8])>> {
+pub(super) fn tagged<'a>(pkg: &Package, bytes: &'a [u8]) -> Option<Tagged<'a>> {
+    tagged_len(pkg, bytes).map(|(tags, _)| tags)
+}
+
+/// [`tagged`] plus the byte length of the list, its "None" terminator
+/// included (for struct elements packed back to back in an array).
+pub(super) fn tagged_len<'a>(pkg: &Package, bytes: &'a [u8]) -> Option<(Tagged<'a>, usize)> {
     let mut r = PkgReader::new(bytes, pkg);
     let mut out = Vec::new();
     while let Some(tag) = props::read_tag(&mut r, pkg).ok()? {
@@ -154,7 +163,7 @@ fn tagged<'a>(pkg: &Package, bytes: &'a [u8]) -> Option<Vec<(PropTag, &'a [u8])>
         r.seek((start + len) as u64).ok()?;
         out.push((tag, payload));
     }
-    Some(out)
+    Some((out, r.pos() as usize))
 }
 
 fn object_value(payload: &[u8]) -> Option<i32> {

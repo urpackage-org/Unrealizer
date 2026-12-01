@@ -11,9 +11,12 @@ use crate::browser::{ContentTree, TreeEvent, TreeHighlight};
 use crate::builder::{BuilderEvent, CharacterBuilder};
 use crate::loaders::{self, PackageEntry};
 use crate::photo::panel::{PhotoEvent, PhotoPanel};
+use crate::print_panel::{PrintAction, PrintPanel};
 use crate::scene::{Scene, ViewMesh};
+use crate::script_editor::ScriptEditor;
 use crate::theme;
 use crate::viewport::Viewport;
+use crate::weapon_builder::WeaponBuilder;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LogLevel {
@@ -41,9 +44,17 @@ enum RightTab {
     Details,
     Builder,
     Photo,
+    Weapons,
 }
 
 type LoadResult = (LoadRequest, anyhow::Result<ViewMesh>, f32);
+
+/// The top-level workspaces, switched from the menu bar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Workspace {
+    Viewer,
+    Script,
+}
 
 pub struct ViewerApp {
     /// The scene shown in the viewport. Public so embedding tools can drive it.
@@ -52,6 +63,7 @@ pub struct ViewerApp {
     pub player: AnimPlayer,
     pub builder: CharacterBuilder,
     pub photo: PhotoPanel,
+    pub weapon_builder: WeaponBuilder,
     right_tab: RightTab,
     tree: ContentTree,
     selected: Option<LoadRequest>,
@@ -62,6 +74,12 @@ pub struct ViewerApp {
     thumbnails_for: Option<u64>,
     log: Vec<LogLine>,
     started: Instant,
+    workspace: Workspace,
+    /// The UnrealScript editor workspace.
+    pub script: ScriptEditor,
+    print: PrintPanel,
+    /// The asset scene while a print preview is shown.
+    stashed_scene: Option<Scene>,
 }
 
 impl ViewerApp {
@@ -79,6 +97,7 @@ impl ViewerApp {
             player: AnimPlayer::default(),
             builder: CharacterBuilder::default(),
             photo: PhotoPanel::default(),
+            weapon_builder: WeaponBuilder::default(),
             right_tab: RightTab::Details,
             tree: ContentTree::new(folder),
             selected: None,
@@ -89,8 +108,20 @@ impl ViewerApp {
             thumbnails_for: None,
             log: Vec::new(),
             started: Instant::now(),
+            workspace: Workspace::Viewer,
+            script: ScriptEditor::default(),
+            print: PrintPanel::default(),
+            stashed_scene: None,
         };
         app.log(LogLevel::Info, "Unrealizer viewer ready".into());
+        if let Some(p) = start
+            .as_ref()
+            .filter(|p| crate::script_editor::is_script_path(p))
+        {
+            app.workspace = Workspace::Script;
+            app.script.open_start(&cc.egui_ctx, p);
+            return app;
+        }
         if let Some(p) = start.filter(|p| p.is_file()) {
             app.tree.reveal(&p);
             app.request_load(&cc.egui_ctx, p, None);
@@ -138,6 +169,7 @@ impl ViewerApp {
             };
             match result {
                 Ok(mesh) => {
+                    self.stashed_scene = None;
                     self.log(
                         LogLevel::Ok,
                         format!(
@@ -170,7 +202,19 @@ impl ViewerApp {
                             .color(theme::TEXT_BRIGHT),
                     );
                     ui.add_space(12.0);
+                    ui.selectable_value(&mut self.workspace, Workspace::Viewer, "👁 Viewer");
+                    ui.selectable_value(&mut self.workspace, Workspace::Script, "📜 UnrealScript");
+                    ui.add_space(12.0);
                     ui.menu_button("File", |ui| {
+                        if ui
+                            .add_enabled(self.selected.is_some(), egui::Button::new("⬇ 3D Print…"))
+                            .on_hover_text(
+                                "Export the open asset for a 3D printer (STL / 3MF / OBJ)",
+                            )
+                            .clicked()
+                        {
+                            self.open_print(ui.ctx());
+                        }
                         if ui.button("Clear viewport").clicked() {
                             self.scene.clear();
                             self.selected = None;
@@ -185,6 +229,9 @@ impl ViewerApp {
                         }
                         if ui.button("📷 Photo Mode").clicked() {
                             self.right_tab = RightTab::Photo;
+                        }
+                        if ui.button("🔫 Weapon Builder").clicked() {
+                            self.right_tab = RightTab::Weapons;
                         }
                     });
                     ui.menu_button("View", |ui| {
@@ -204,6 +251,36 @@ impl ViewerApp {
                     });
                 });
             });
+    }
+
+    fn open_print(&mut self, ctx: &egui::Context) {
+        if let Some(sel) = self.selected.clone() {
+            self.print
+                .open_for(ctx, &sel.path, sel.object.map(|o| o.name));
+        }
+    }
+
+    fn print_window(&mut self, ctx: &egui::Context) {
+        for action in self.print.ui(ctx) {
+            match action {
+                PrintAction::ShowPreview(mesh) => {
+                    if self.stashed_scene.is_none() {
+                        self.stashed_scene = Some(self.scene.clone());
+                    }
+                    self.scene.set_single(*mesh);
+                }
+                PrintAction::RestoreAsset => {
+                    if let Some(s) = self.stashed_scene.take() {
+                        // Its older revision differs from the preview's, so
+                        // the viewport re-uploads it.
+                        self.scene = s;
+                    }
+                }
+                PrintAction::Log(ok, text) => {
+                    self.log(if ok { LogLevel::Ok } else { LogLevel::Error }, text)
+                }
+            }
+        }
     }
 
     fn content_browser(&mut self, ui: &mut egui::Ui) {
@@ -311,6 +388,11 @@ impl ViewerApp {
                             "🔨 Character Builder",
                         );
                         ui.selectable_value(&mut self.right_tab, RightTab::Photo, "📷 Photo");
+                        ui.selectable_value(
+                            &mut self.right_tab,
+                            RightTab::Weapons,
+                            "🔫 Weapon Builder",
+                        );
                     });
                 });
                 egui::ScrollArea::vertical()
@@ -322,6 +404,7 @@ impl ViewerApp {
                                 RightTab::Details => self.details_body(ui),
                                 RightTab::Builder => self.builder_body(ui),
                                 RightTab::Photo => self.photo_body(ui, frame),
+                                RightTab::Weapons => self.weapon_builder_body(ui),
                             });
                     });
             });
@@ -336,9 +419,31 @@ impl ViewerApp {
             ui,
             selection.as_ref().map(|(p, o)| (p.as_path(), o.as_ref())),
         );
+        self.handle_builder_events(events);
+    }
+
+    fn weapon_builder_body(&mut self, ui: &mut egui::Ui) {
+        let selection = self
+            .selected
+            .as_ref()
+            .map(|s| (s.path.clone(), s.object.clone()));
+        let events = self.weapon_builder.ui(
+            ui,
+            selection.as_ref().map(|(p, o)| (p.as_path(), o.as_ref())),
+        );
+        self.handle_builder_events(events);
+    }
+
+    fn handle_builder_events(&mut self, events: Vec<BuilderEvent>) {
         for event in events {
             match event {
                 BuilderEvent::Show(mesh) => self.scene.set_single(*mesh),
+                BuilderEvent::ShowMany(models) => {
+                    self.scene.clear();
+                    for (mesh, transform) in models {
+                        self.scene.add(mesh, transform);
+                    }
+                }
                 BuilderEvent::Info(text) => self.log(LogLevel::Ok, text),
                 BuilderEvent::Error(text) => self.log(LogLevel::Error, text),
             }
@@ -618,6 +723,10 @@ impl eframe::App for ViewerApp {
         self.handle_dropped_files(&ctx);
 
         self.menu_bar(ui);
+        if self.workspace == Workspace::Script {
+            egui::CentralPanel::no_frame().show(ui, |ui| self.script.ui(ui));
+            return;
+        }
         self.status_bar(ui);
         self.content_browser(ui);
         self.details(ui, frame);
@@ -628,7 +737,17 @@ impl eframe::App for ViewerApp {
             .show(ui, |ui| {
                 theme::header_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    self.viewport.toolbar(ui, &self.scene);
+                    ui.horizontal(|ui| {
+                        self.viewport.toolbar(ui, &self.scene);
+                        ui.separator();
+                        if ui
+                            .add_enabled(self.selected.is_some(), egui::Button::new("⬇ 3D Print"))
+                            .on_hover_text("Make a printable STL / 3MF / OBJ of this asset")
+                            .clicked()
+                        {
+                            self.open_print(&ctx);
+                        }
+                    });
                 });
                 let skin = self
                     .scene
@@ -647,6 +766,7 @@ impl eframe::App for ViewerApp {
                         .preview_ui(ui, frame, rect, &self.scene, &self.viewport.camera);
                 }
             });
+        self.print_window(&ctx);
         // Keep the viewport live while a load runs in the background.
         if self.loading.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));

@@ -23,5 +23,5 @@ pub use mesh::{
     IrSocket, IrVertex,
 };
 pub use skeleton::{IrBone, IrSkeleton};
-pub use sound::{IrSound, TrackerFormat};
+pub use sound::{AudioFormat, IrSound};
 pub use texture::{IrTexture, IrTextureMip};

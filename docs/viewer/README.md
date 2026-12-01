@@ -94,6 +94,25 @@ HDRI backgrounds, a map to stand in, lighting presets, bloom/outline/looks,
 titles and logos, high-res PNG. `unrealizer render` does the same from a
 script. See [photo-mode.md](photo-mode.md).
 
+## Weapon Builder
+
+The **🔫 Weapon Builder** tab (also under Tools) is the weapon mixer from
+[docs/weapon-mixer.md](../weapon-mixer.md) as a panel.
+
+1. Select a weapon mesh and press **Add selected mesh**, or type a weapon
+   class (`RocketLauncher`) and press **Add class** to take its mesh and fire
+   modes from the script defaults. The radio button marks the base.
+2. Under **Parts**, choose a source for each part (body, barrel, stock,
+   scope, grip, magazine, hands), or `(none)` to drop it.
+3. Under **Projectiles**, add a mesh or a projectile class. Each fire mode
+   can use the weapon's own projectile or any added one, and override speed,
+   damage, damage radius, lifespan and fire interval.
+4. **Build weapon** shows the mix with the primary projectile at the muzzle.
+5. **Export** writes the weapon glTF, each projectile's glTF, `weapon.json`
+   (parts, sockets, fire modes) and `<name>.recipe.json`.
+
+![CARifle with a RocketLauncher barrel and GL stock, firing UPakRocket](weapon-builder.png)
+
 ## Embedding (character mixer and other tools)
 
 The crate is a library first. The pieces work on their own:
@@ -113,6 +132,12 @@ let head = unrealizer_viewer::loaders::load(head_pkg, Some(&head_entry))?;
 scene.add(head, glam::Mat4::IDENTITY);
 viewport.ui(ui, frame, &scene);
 ```
+
+## UnrealScript workspace
+
+**📜 UnrealScript** in the menu bar switches to the script editor and helper:
+class browser, highlighting, go-to-definition, mod templates and compiling with
+the game's `ucc`. See [../unrealscript.md](../unrealscript.md).
 
 ## Tests
 

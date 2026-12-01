@@ -47,6 +47,10 @@ fn supported_targets() -> &'static [(&'static str, &'static str)] {
         ("fbx", "FBX 7.4 (mesh interchange)"),
         ("png", "PNG texture export"),
         ("ue45", "UE4/UE5-style package (first modern hub writer)"),
+        (
+            "ut2004",
+            "UT2004 static mesh sources (ASE + TGA + #exec script) for `ucc make`; -o is the UT2004 folder",
+        ),
     ]
 }
 
@@ -98,6 +102,9 @@ pub fn run(
             skins
         };
         return run_gltf_closure(source, asset, _output, report_path, skins, json);
+    }
+    if target == "ut2004" {
+        return run_ut2004_static_mesh(source, asset, _output, json);
     }
 
     let warnings: Vec<String> = Vec::new();
@@ -385,10 +392,10 @@ fn run_gltf_closure(
         );
     }
 
-    // A named StaticMesh (UE2 weapon pickups and props) goes out as a plain
-    // textured mesh, materials resolved like a map's.
+    // A named StaticMesh (UE2/UE3 weapon pickups and props) goes out as a
+    // plain textured mesh plus its collision.
     if let Some(name) = asset.filter(|n| {
-        generation == EngineGeneration::Ue2
+        generation != EngineGeneration::Ue1
             && pkg.exports.iter().any(|e| {
                 e.object_name.eq_ignore_ascii_case(n)
                     && unrealizer_core::assets::common::export_class_name(&pkg, e) == "StaticMesh"
@@ -548,8 +555,10 @@ fn run_gltf_closure(
     Ok(())
 }
 
-/// `--to gltf` for a UE2 `StaticMesh`: `<asset>.gltf`, `<asset>.bin`,
-/// `textures/*.png` and `closure.json` (texture manifest).
+/// `--to gltf` for a UE2/UE3 `StaticMesh`: `<asset>.gltf`, `<asset>.bin`,
+/// `textures/*.png` and `closure.json` (texture manifest). Simple collision
+/// shapes (UE3 `RB_BodySetup` hulls), when the source has them, are
+/// `UCX_<asset>_NN` nodes.
 fn run_gltf_static_mesh(
     source: &Path,
     pkg: &unrealizer_core::package::Package,
@@ -558,20 +567,30 @@ fn run_gltf_static_mesh(
     output_dir: &Path,
     json: bool,
 ) -> anyhow::Result<()> {
-    use unrealizer_core::convert::map::{default_search_dirs, load_static_mesh, PackageSearch};
+    use unrealizer_core::convert::map::{
+        collision_meshes, default_search_dirs, load_static_mesh, load_ue3_static_mesh,
+        PackageSearch,
+    };
     use unrealizer_core::export::encode_texture_png;
     use unrealizer_core::export::gltf::export_level;
+    use unrealizer_core::package::EngineGeneration;
 
     let mut search = PackageSearch::new(default_search_dirs(source, &[]));
-    let closure = load_static_mesh(pkg, data, name, &mut search)
-        .with_context(|| format!("failed to load StaticMesh {name}"))?;
+    let closure = if pkg.header.generation == EngineGeneration::Ue3 {
+        load_ue3_static_mesh(pkg, data, name, &mut search)
+    } else {
+        load_static_mesh(pkg, data, name, &mut search)
+    }
+    .with_context(|| format!("failed to load StaticMesh {name}"))?;
+    let mut meshes = vec![closure.mesh.clone()];
+    meshes.extend(collision_meshes(&closure, &format!("UCX_{name}")));
     std::fs::create_dir_all(output_dir.join("textures"))
         .with_context(|| format!("failed to create {}", output_dir.display()))?;
     let gltf_path = output_dir.join(format!("{name}.gltf"));
     let bin_name = format!("{name}.bin");
     let doc = export_level(
         name,
-        std::slice::from_ref(&closure.mesh),
+        &meshes,
         &[],
         &[],
         &closure.materials,
@@ -604,7 +623,12 @@ fn run_gltf_static_mesh(
         .collect();
     serde_json::to_writer_pretty(
         std::fs::File::create(output_dir.join("closure.json"))?,
-        &serde_json::json!({ "static_mesh": name, "textures": textures }),
+        &serde_json::json!({
+            "static_mesh": name,
+            "textures": textures,
+            "collision_triangles": closure.collision.len(),
+            "collision_hulls": closure.hulls.len(),
+        }),
     )?;
     if json {
         let out = serde_json::json!({
@@ -614,6 +638,8 @@ fn run_gltf_static_mesh(
             "status": "ok",
             "output": gltf_path.display().to_string(),
             "vertices": closure.mesh.vertices.len(),
+            "collision_triangles": closure.collision.len(),
+            "collision_hulls": closure.hulls.len(),
             "images_resolved": resolved,
             "images_unresolved": unresolved,
         });
@@ -623,12 +649,96 @@ fn run_gltf_static_mesh(
         println!("\nunrealizer convert --to gltf");
         println!("  output: {}", gltf_path.display());
         println!(
-            "  {} vertices, {} triangles, static mesh, {} image(s) resolved, {} unresolved",
+            "  {} vertices, {} triangles, {} collision triangles, {} collision hull(s), static mesh, {} image(s) resolved, {} unresolved",
             closure.mesh.vertices.len(),
             closure.mesh.indices.len() / 3,
+            closure.collision.len(),
+            closure.hulls.len(),
             resolved,
             unresolved,
         );
+    }
+    Ok(())
+}
+
+/// `--to ut2004` for a UE2/UE3 `StaticMesh`: write the sources `ucc make`
+/// imports into `output` (the UT2004 folder): `<Pkg>/Models/<Mesh>.ase`,
+/// `<Pkg>/Textures/*.tga`, `<Pkg>/Classes/<Pkg>.uc`. The package is
+/// `<Mesh>Pkg`, so its class does not share the mesh's name. Existing files
+/// are left alone.
+fn run_ut2004_static_mesh(
+    source: &Path,
+    asset: Option<&str>,
+    output: &Path,
+    json: bool,
+) -> anyhow::Result<()> {
+    use unrealizer_core::convert::map::{
+        default_search_dirs, load_static_mesh, load_ue3_static_mesh, PackageSearch,
+    };
+    use unrealizer_core::games::{sanitize_name, ut2004};
+    use unrealizer_core::package::{EngineGeneration, Package};
+
+    let Some(name) = asset else {
+        bail!("--to ut2004 needs --asset <StaticMesh name>");
+    };
+    let data =
+        std::fs::read(source).with_context(|| format!("failed to read {}", source.display()))?;
+    let pkg =
+        Package::parse(&data).with_context(|| format!("failed to parse {}", source.display()))?;
+    let mut search = PackageSearch::new(default_search_dirs(source, &[]));
+    let closure = match pkg.header.generation {
+        EngineGeneration::Ue3 => load_ue3_static_mesh(&pkg, &data, name, &mut search),
+        EngineGeneration::Ue2 => load_static_mesh(&pkg, &data, name, &mut search),
+        other => bail!(
+            "--to ut2004 reads UE2/UE3 StaticMesh exports; {} is {other}",
+            source.display()
+        ),
+    }
+    .with_context(|| format!("failed to load StaticMesh {name}"))?;
+    let package = format!("{}Pkg", sanitize_name(name));
+    let files = ut2004::static_mesh_files(&closure, &package);
+    let mut written = Vec::new();
+    let mut skipped = Vec::new();
+    let mut paths: Vec<_> = files.keys().collect();
+    paths.sort();
+    for rel in paths {
+        let dest = output.join(rel);
+        if dest.exists() {
+            skipped.push(dest.display().to_string());
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&dest, &files[rel])
+            .with_context(|| format!("failed to write {}", dest.display()))?;
+        written.push(dest.display().to_string());
+    }
+    let steps = ut2004::static_mesh_build_steps(&package, &sanitize_name(&closure.mesh.name));
+    if json {
+        let out = serde_json::json!({
+            "source": source.display().to_string(),
+            "target": "ut2004",
+            "asset": name,
+            "package": package,
+            "written": written,
+            "skipped_existing": skipped,
+            "build_steps": steps,
+        });
+        serde_json::to_writer_pretty(std::io::stdout(), &out)?;
+        std::io::stdout().write_all(b"\n")?;
+    } else {
+        println!("\nunrealizer convert --to ut2004");
+        for w in &written {
+            println!("  wrote {w}");
+        }
+        for s in &skipped {
+            println!("  kept existing {s}");
+        }
+        println!("\nnext steps:");
+        for (i, s) in steps.iter().enumerate() {
+            println!("  {}. {s}", i + 1);
+        }
     }
     Ok(())
 }

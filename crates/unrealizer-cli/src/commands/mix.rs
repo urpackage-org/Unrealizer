@@ -1,5 +1,6 @@
 //! `mix`: build a character from parts of others (recipe JSON) and write it as
-//! glTF, optionally installing it into a game or UE5 project.
+//! glTF, optionally installing it into a game or UE5 project. Weapon recipes
+//! go to [`super::mix_weapon`].
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -13,7 +14,7 @@ use unrealizer_core::games::{
     sanitize_name, ut2004, Game, GameInstall,
 };
 use unrealizer_core::mixer::{load_source, mix, MixRecipe};
-use unrealizer_core::recipe_file::{resolve_paths, RecipeFile};
+use unrealizer_core::recipe_file::{resolve_paths, RecipeFile, RecipeKind};
 
 pub fn run(
     recipe_path: &Path,
@@ -37,6 +38,12 @@ pub fn run(
     let installs = detect_installs(&default_steam_roots(&home), game_dirs);
     let recipe_dir = recipe_path.parent().unwrap_or(Path::new("."));
     resolve_paths(&mut file, recipe_dir, &installs)?;
+    if file.kind == RecipeKind::Weapon {
+        let recipe = file
+            .weapon()
+            .with_context(|| format!("invalid weapon recipe {}", recipe_path.display()))?;
+        return super::mix_weapon::run(recipe, output, install, json);
+    }
     let recipe = file
         .character()
         .with_context(|| format!("invalid recipe {}", recipe_path.display()))?;
@@ -101,7 +108,12 @@ pub fn run(
         let install_payloads: HashMap<PathBuf, Vec<u8>> = match game {
             Game::Ut2004 => {
                 let anim = base_animation_link(&recipe, &closures)?;
-                ut2004::character_files(&mixed, &name, anim.as_ref())
+                let stock = ut2004::stock_content(
+                    root,
+                    source_mesh(&recipe, &recipe.base).as_deref(),
+                    face_mesh(&recipe).as_deref(),
+                );
+                ut2004::character_files(&mixed, &name, anim.as_ref(), &stock)
                     .context("failed to build UT2004 files")?
             }
             Game::Ue5Project => payloads
@@ -154,6 +166,28 @@ pub fn run(
         }
     }
     Ok(())
+}
+
+/// `<Package>.<Mesh>` of the character whose head the mix wears (the last
+/// pick of the head, else the base), to borrow its menu portrait.
+fn face_mesh(recipe: &MixRecipe) -> Option<String> {
+    let id = recipe
+        .parts
+        .iter()
+        .rev()
+        .find(|p| {
+            p.regions
+                .contains(&unrealizer_core::mixer::BodyRegion::Head)
+        })
+        .map_or(&recipe.base, |p| &p.source);
+    source_mesh(recipe, id)
+}
+
+/// `<Package>.<Mesh>` of recipe source `id`.
+fn source_mesh(recipe: &MixRecipe, id: &str) -> Option<String> {
+    let src = recipe.sources.get(id)?;
+    let package = src.package.file_stem()?.to_str()?;
+    Some(format!("{package}.{}", src.asset.as_ref()?))
 }
 
 /// The base character's animation set, for UT2004 to link the new mesh to.

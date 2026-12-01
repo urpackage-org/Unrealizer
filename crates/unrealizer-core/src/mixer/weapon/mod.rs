@@ -708,9 +708,11 @@ fn follow_carrier(
         let fit = rigid_fit(&rest, &posed);
         let deltas = &mut mesh.morph_targets[k].position_deltas;
         deltas.resize(count, [0.0; 3]);
-        for i in first_new..count {
-            let p = mesh.vertices[i].position;
-            deltas[i] = sub(fit.apply(p), p);
+        for (d, v) in deltas[first_new..]
+            .iter_mut()
+            .zip(&mesh.vertices[first_new..])
+        {
+            *d = sub(fit.apply(v.position), v.position);
         }
     }
 }

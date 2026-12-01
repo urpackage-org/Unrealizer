@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
-use super::math::{add, cross, dot, len, normalize, scale, sub, V3};
+use super::math::{add, cross, dot, scale, sub, V3};
 use crate::ir::{IrSkeletalMesh, IrSkeleton};
 use crate::mixer::rig::tokenize;
 
@@ -250,9 +250,9 @@ impl FrameBox {
     }
 
     fn grow(&mut self, c: V3) {
-        for k in 0..3 {
-            self.min[k] = self.min[k].min(c[k]);
-            self.max[k] = self.max[k].max(c[k]);
+        for (k, v) in c.into_iter().enumerate() {
+            self.min[k] = self.min[k].min(v);
+            self.max[k] = self.max[k].max(v);
         }
     }
 
@@ -532,14 +532,4 @@ pub fn muzzle(boxes: &BTreeMap<WeaponPart, FrameBox>, frame: &WeaponFrame, hint:
         .unwrap_or(frame.extent);
     let c = b.center();
     [b.max[0], c[1], c[2]]
-}
-
-/// Distance helper for tests and callers comparing positions.
-pub fn distance(a: V3, b: V3) -> f32 {
-    len(sub(a, b))
-}
-
-/// Unit vector or the given fallback.
-pub fn unit_or(v: V3, fallback: V3) -> V3 {
-    normalize(v).unwrap_or(fallback)
 }

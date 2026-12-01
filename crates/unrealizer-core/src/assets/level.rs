@@ -14,8 +14,24 @@ use crate::error::{ParseError, Result};
 use crate::ir::{IrActor, IrBspPoly, IrLevel};
 use crate::package::{EngineGeneration, ExportEntry, ObjectRef, Package};
 
-/// Read the package's `Level` export (UE1 only for now).
+/// Default properties of an actor class, root class first, each tagged with
+/// the package whose tables its object references index (`None` for the
+/// level's own package).
+pub type ClassDefaults = Vec<(Option<String>, Ue12Property)>;
+
+/// Read the package's `Level` export (UE1 only for now), ignoring class
+/// defaults: actors carry only the properties set on the instance.
 pub fn read_level(pkg: &Package, data: &[u8]) -> Result<IrLevel> {
+    read_level_with_defaults(pkg, data, &mut |_| Vec::new())
+}
+
+/// Like [`read_level`], with each actor's class defaults (from
+/// `defaults(class ref)`) applied before its instance properties.
+pub fn read_level_with_defaults(
+    pkg: &Package,
+    data: &[u8],
+    defaults: &mut dyn FnMut(ObjectRef) -> ClassDefaults,
+) -> Result<IrLevel> {
     if pkg.header.generation != EngineGeneration::Ue1 {
         return Err(ParseError::NotImplemented {
             offset: 0,
@@ -78,7 +94,7 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<IrLevel> {
             let export = &pkg.exports[i as usize];
             // An actor that fails to parse is skipped rather than failing the
             // whole map; callers see it missing from `actors`.
-            if let Ok(a) = read_actor(pkg, export, data) {
+            if let Ok(a) = read_actor(pkg, export, data, defaults(export.class)) {
                 level.actors.push(a);
             }
         }
@@ -86,38 +102,51 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<IrLevel> {
     Ok(level)
 }
 
-/// Read one actor's class, name and transform/visual properties.
-pub fn read_actor(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Result<IrActor> {
+/// Read one actor's class, name and transform/visual properties: its class
+/// `defaults` (root class first) and then the instance's own properties.
+pub fn read_actor(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+    defaults: ClassDefaults,
+) -> Result<IrActor> {
     let mut r = export_reader(pkg, export, data)?;
     skip_state_frame(&mut r, export)?;
     let props = read_property_list_ue12(&mut r, pkg)?;
-    Ok(actor_from_props(
-        &export.object_name,
-        &export_class_name(pkg, export),
-        &props,
-    ))
+    let mut a = IrActor::new(export.object_name.clone(), export_class_name(pkg, export));
+    for (package, p) in &defaults {
+        apply_actor_prop(&mut a, package.as_deref(), p);
+    }
+    for p in &props {
+        apply_actor_prop(&mut a, None, p);
+    }
+    Ok(a)
 }
 
-fn actor_from_props(name: &str, class: &str, props: &[Ue12Property]) -> IrActor {
-    let mut a = IrActor::new(name, class);
-    for p in props {
-        match p.name.as_str() {
-            "Location" => a.location = p.as_vec3().unwrap_or(a.location),
-            "Rotation" => a.rotation = p.as_rotator().unwrap_or(a.rotation),
-            "DrawScale" => a.draw_scale = p.as_f32().unwrap_or(a.draw_scale),
-            "DrawScale3D" => a.draw_scale3d = p.as_vec3().unwrap_or(a.draw_scale3d),
-            "Mesh" => a.mesh = p.as_object().filter(|o| !o.is_null()),
-            "StaticMesh" => a.static_mesh = p.as_object().filter(|o| !o.is_null()),
-            "Skin" => a.skin = p.as_object().filter(|o| !o.is_null()),
-            "Skins" if p.array_index == 0 && a.skin.is_none() => {
-                a.skin = p.as_object().filter(|o| !o.is_null())
-            }
-            "DrawType" => a.draw_type = p.as_u8(),
-            "bHidden" => a.hidden = p.bool_value,
-            _ => {}
+/// Apply one property; object references other than `Mesh` are kept only
+/// when they index the level's own package (`package` is `None`).
+fn apply_actor_prop(a: &mut IrActor, package: Option<&str>, p: &Ue12Property) {
+    let local = package.is_none();
+    match p.name.as_str() {
+        "Location" => a.location = p.as_vec3().unwrap_or(a.location),
+        "Rotation" => a.rotation = p.as_rotator().unwrap_or(a.rotation),
+        "DrawScale" => a.draw_scale = p.as_f32().unwrap_or(a.draw_scale),
+        "DrawScale3D" => a.draw_scale3d = p.as_vec3().unwrap_or(a.draw_scale3d),
+        "Mesh" => {
+            a.mesh = p.as_object().filter(|o| !o.is_null());
+            a.mesh_package = package.map(str::to_string);
         }
+        "Brush" if local => a.brush = p.as_object().filter(|o| !o.is_null()),
+        "PrePivot" => a.pre_pivot = p.as_vec3().unwrap_or(a.pre_pivot),
+        "StaticMesh" if local => a.static_mesh = p.as_object().filter(|o| !o.is_null()),
+        "Skin" if local => a.skin = p.as_object().filter(|o| !o.is_null()),
+        "Skins" if local && p.array_index == 0 && a.skin.is_none() => {
+            a.skin = p.as_object().filter(|o| !o.is_null())
+        }
+        "DrawType" => a.draw_type = p.as_u8(),
+        "bHidden" => a.hidden = p.bool_value,
+        _ => {}
     }
-    a
 }
 
 /// Read a UE1 `Class` export's default properties.
@@ -230,7 +259,7 @@ struct BspSurf {
 }
 
 /// Read a UE1 `UModel` (version > 61) and return its drawable node polygons.
-fn read_model_polys(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Result<Vec<IrBspPoly>> {
+pub fn read_model_polys(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Result<Vec<IrBspPoly>> {
     let mut r = export_reader(pkg, export, data)?;
     skip_state_frame(&mut r, export)?;
     let _props = read_property_list_ue12(&mut r, pkg)?;

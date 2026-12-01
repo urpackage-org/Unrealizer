@@ -117,37 +117,52 @@ pub fn load_map(
     data: &[u8],
     search: &mut PackageSearch,
 ) -> Result<MapClosure> {
-    let level = level::read_level(pkg, data)?;
+    let mut class_memo: HashMap<i32, level::ClassDefaults> = HashMap::new();
+    let level = level::read_level_with_defaults(pkg, data, &mut |class| {
+        class_memo
+            .entry(class.to_raw())
+            .or_insert_with(|| class_defaults(pkg, data, class, search))
+            .clone()
+    })?;
     let mut report = FidelityReport::new(source.to_string(), "gltf");
     let mut slots = SlotTable::default();
 
     let world = build_world(&level.bsp, pkg, data, search, &mut slots, &mut report);
 
     let mut placed_meshes = Vec::new();
-    let mut mesh_index: HashMap<i32, Option<usize>> = HashMap::new();
+    let mut mesh_index: HashMap<(Option<String>, i32), Option<usize>> = HashMap::new();
     let mut actors = Vec::with_capacity(level.actors.len());
-    let mut no_mesh_default = 0usize;
+    let mut missing = 0usize;
     for actor in &level.actors {
         let drawn = match actor.mesh {
+            // Movers (and other non-CSG brush actors) draw their own brush
+            // model, in coordinates relative to `PrePivot`.
+            _ if actor.draw_type == Some(3) && actor.class != "Brush" && !actor.hidden => {
+                load_brush_model(pkg, data, actor, search, &mut slots).map(|mesh| {
+                    placed_meshes.push(mesh);
+                    placed_meshes.len() - 1
+                })
+            }
             Some(mesh_ref) if !actor.hidden && actor.draw_type.is_none_or(|t| t == 2) => {
-                *mesh_index.entry(mesh_ref.to_raw()).or_insert_with(|| {
-                    let mesh = load_placed_mesh(pkg, data, mesh_ref, search, &mut slots)?;
+                let key = (actor.mesh_package.clone(), mesh_ref.to_raw());
+                let drawn = *mesh_index.entry(key).or_insert_with(|| {
+                    let ctx = actor.mesh_package.as_deref();
+                    let mesh = load_placed_mesh(pkg, data, ctx, mesh_ref, search, &mut slots)?;
                     placed_meshes.push(mesh);
                     Some(placed_meshes.len() - 1)
-                })
+                });
+                missing += usize::from(drawn.is_none());
+                drawn
             }
             _ => None,
         };
-        if drawn.is_none() && actor.mesh.is_none() && is_pickup_or_decoration(&actor.class) {
-            no_mesh_default += 1;
-        }
         actors.push((actor.clone(), drawn));
     }
-    if no_mesh_default > 0 {
-        report.loss_lit(
+    if missing > 0 {
+        report.loss(
             crate::ir::fidelity::FidelitySeverity::Warning,
             "actors",
-            "actors whose mesh comes from class defaults (pickups, decorations) are exported as empty nodes",
+            format!("{missing} actor mesh(es) not found or not readable; those actors are empty nodes"),
         );
     }
     report.preserve(format!(
@@ -169,13 +184,6 @@ pub fn load_map(
         texture_status: slots.status,
         report,
     })
-}
-
-fn is_pickup_or_decoration(class: &str) -> bool {
-    !matches!(
-        class,
-        "Brush" | "Light" | "PathNode" | "PlayerStart" | "ZoneInfo" | "LevelInfo" | "Camera"
-    )
 }
 
 /// Shared material slot list for the whole map, deduplicated by
@@ -358,31 +366,121 @@ fn build_world(
     mesh
 }
 
-/// Load the mesh an actor draws (UE1 `LodMesh`/`Mesh`) as a static frame-0
-/// mesh with its sections moved onto shared slots.
+/// A mover's brush model as a mesh in actor space (pivot at the origin).
+fn load_brush_model(
+    pkg: &Package,
+    data: &[u8],
+    actor: &IrActor,
+    search: &mut PackageSearch,
+    slots: &mut SlotTable,
+) -> Option<IrSkeletalMesh> {
+    let ObjectRef::Export(i) = actor.brush? else {
+        return None;
+    };
+    let polys = level::read_model_polys(pkg, pkg.exports.get(i as usize)?, data).ok()?;
+    let mut scratch = FidelityReport::new(String::new(), "gltf");
+    let mut mesh = build_world(&polys, pkg, data, search, slots, &mut scratch);
+    if mesh.sections.is_empty() {
+        return None;
+    }
+    mesh.name = actor.name.clone();
+    for v in &mut mesh.vertices {
+        for k in 0..3 {
+            v.position[k] -= actor.pre_pivot[k];
+        }
+    }
+    Some(mesh)
+}
+
+/// The package `ctx` names, or the map itself for `None`.
+fn package_in<'a>(
+    ctx: Option<&str>,
+    map: (&'a Package, &'a [u8]),
+    search: &'a mut PackageSearch,
+) -> Option<(&'a Package, &'a [u8])> {
+    match ctx {
+        None => Some(map),
+        Some(name) => search.get(name).map(|(p, d)| (p, d.as_slice())),
+    }
+}
+
+/// Follow `r` (a reference inside package `ctx`) to the export it names:
+/// `(owning package, export index)`. Imports are looked up by name in the
+/// package they come from, among exports that pass `want`.
+fn locate(
+    ctx: Option<&str>,
+    r: ObjectRef,
+    map: (&Package, &[u8]),
+    search: &mut PackageSearch,
+    want: impl Fn(&Package, &crate::package::ExportEntry) -> bool,
+) -> Option<(Option<String>, usize)> {
+    match r {
+        ObjectRef::Null => None,
+        ObjectRef::Export(i) => Some((ctx.map(str::to_string), i as usize)),
+        ObjectRef::Import(i) => {
+            let (pkg, _) = package_in(ctx, map, search)?;
+            let (package_name, name) = import_path(pkg, i)?;
+            let (other, _) = search.get(&package_name)?;
+            let index = other
+                .exports
+                .iter()
+                .position(|e| e.object_name.eq_ignore_ascii_case(&name) && want(other, e))?;
+            Some((Some(package_name), index))
+        }
+    }
+}
+
+/// Default properties of `class` (a reference in the map) and its super
+/// classes, root class first. Classes in packages the search cannot find
+/// end the chain.
+fn class_defaults(
+    pkg: &Package,
+    data: &[u8],
+    class: ObjectRef,
+    search: &mut PackageSearch,
+) -> level::ClassDefaults {
+    let mut chain = Vec::new();
+    let (mut ctx, mut r) = (None::<String>, class);
+    for _ in 0..32 {
+        let Some((owner, index)) =
+            locate(ctx.as_deref(), r, (pkg, data), search, |_, e| e.class.is_null())
+        else {
+            break;
+        };
+        let Some((owner_pkg, owner_data)) = package_in(owner.as_deref(), (pkg, data), search)
+        else {
+            break;
+        };
+        let export = &owner_pkg.exports[index];
+        r = export.super_field;
+        if let Some(props) = level::read_class_defaults(owner_pkg, export, owner_data) {
+            chain.push((owner.clone(), props));
+        }
+        ctx = owner;
+    }
+    chain
+        .into_iter()
+        .rev()
+        .flat_map(|(owner, props)| props.into_iter().map(move |p| (owner.clone(), p)))
+        .collect()
+}
+
+/// Load the mesh an actor draws (UE1 `LodMesh`/`Mesh`, a reference inside
+/// package `ctx`) as a static frame-0 mesh with its sections moved onto
+/// shared slots.
 fn load_placed_mesh(
     pkg: &Package,
     data: &[u8],
+    ctx: Option<&str>,
     mesh_ref: ObjectRef,
     search: &mut PackageSearch,
     slots: &mut SlotTable,
 ) -> Option<IrSkeletalMesh> {
-    let (mesh, mesh_pkg_name) = match mesh_ref {
-        ObjectRef::Export(i) => {
-            let export = pkg.exports.get(i as usize)?;
-            (ue1::read_vertex_mesh_export(pkg, export, data).ok()?, None)
-        }
-        ObjectRef::Import(i) => {
-            let (package_name, name) = import_path(pkg, i)?;
-            let (other, other_data) = search.get(&package_name)?;
-            let export = ue1::find_vertex_mesh(other, Some(&name)).ok()?;
-            (
-                ue1::read_vertex_mesh_export(other, export, other_data).ok()?,
-                Some(package_name),
-            )
-        }
-        ObjectRef::Null => return None,
-    };
+    let (mesh_pkg_name, index) = locate(ctx, mesh_ref, (pkg, data), search, |p, e| {
+        ue1::VERTEX_MESH_CLASSES.contains(&export_class_name(p, e).as_str())
+    })?;
+    let (owner, owner_data) = package_in(mesh_pkg_name.as_deref(), (pkg, data), search)?;
+    let mesh = ue1::read_vertex_mesh_export(owner, &owner.exports[index], owner_data).ok()?;
     let mut mesh = mesh;
     mesh.morph_targets.clear();
     mesh.morph_sequences.clear();
@@ -452,11 +550,30 @@ fn newell_normal(points: &[[f32; 3]]) -> [f32; 3] {
     n
 }
 
-/// Search directories for a map: the map's own folder plus any extras.
+/// Search directories for a map: the extras, the map's own folder, then the
+/// game folders beside it (`Textures`, `System`, `StaticMeshes`, ...).
 pub fn default_search_dirs(map_path: &Path, extra: &[PathBuf]) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = extra.to_vec();
-    if let Some(parent) = map_path.parent() {
-        dirs.push(parent.to_path_buf());
+    let Some(maps_dir) = map_path.parent() else {
+        return dirs;
+    };
+    dirs.push(maps_dir.to_path_buf());
+    // The game folders next to `Maps/` (any letter case, as UT2004 uses
+    // lowercase names on Linux installs).
+    const GAME_DIRS: [&str; 6] = ["Textures", "System", "StaticMeshes", "Animations", "Meshes", "Sounds"];
+    if let Some(Ok(entries)) = maps_dir.parent().map(std::fs::read_dir) {
+        let mut found: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| GAME_DIRS.iter().any(|g| g.eq_ignore_ascii_case(n)))
+            })
+            .collect();
+        found.sort();
+        dirs.extend(found);
     }
     dirs
 }

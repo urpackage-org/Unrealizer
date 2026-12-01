@@ -34,6 +34,13 @@ pub struct IrActor {
     pub draw_scale3d: [f32; 3],
     /// `Mesh` property (UE1 LodMesh / UE2 SkeletalMesh).
     pub mesh: Option<ObjectRef>,
+    /// Package whose tables `mesh` indexes when it came from class
+    /// defaults in another package; `None` for the level's own package.
+    pub mesh_package: Option<String>,
+    /// `Brush` model (movers draw their brush; `DrawType` 3).
+    pub brush: Option<ObjectRef>,
+    /// Brush pivot: model coordinates are relative to it.
+    pub pre_pivot: [f32; 3],
     /// UE2 `StaticMesh` property.
     pub static_mesh: Option<ObjectRef>,
     /// `Skin` property, or the first `Skins` entry on UE2.
@@ -53,6 +60,9 @@ impl IrActor {
             draw_scale: 1.0,
             draw_scale3d: [1.0; 3],
             mesh: None,
+            mesh_package: None,
+            brush: None,
+            pre_pivot: [0.0; 3],
             static_mesh: None,
             skin: None,
             draw_type: None,

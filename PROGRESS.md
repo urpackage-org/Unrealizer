@@ -66,8 +66,9 @@ UT2004 first.
   `Mesh` get the mesh placed (first frame). Textures and meshes in other
   packages are found by name next to the map and in `../Textures`,
   `../System`, `../StaticMeshes`, plus `--search` dirs. DM-Deck16: 4687
-  triangles, 749 actors, 28/28 textures. Next: meshes from class defaults
-  (pickups, decorations), then UT2004 maps.
+  triangles, 749 actors, 28/28 BSP textures. Pickups and decorations get
+  their mesh from class defaults (walked across packages), movers get their
+  brush geometry. DM-Deck16: 71 actors drawn. Next: UT2004 maps.
 
 ## Stage 01 — Foundation: ✅ Complete
 

@@ -88,3 +88,28 @@ fn exports_level_scene_with_actor_nodes() {
     assert!((t[1].as_f64().unwrap() - 0.340).abs() < 1e-3);
     assert!((t[2].as_f64().unwrap() + 9.873).abs() < 1e-3);
 }
+
+/// Pickups take their mesh from class defaults; the defaults list sits at
+/// the end of the class export and must be found by a validated back-scan.
+#[test]
+fn reads_ue1_class_defaults_with_mesh() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue1/UPak.u");
+    let data = std::fs::read(&path).expect("read UPak.u");
+    let pkg = Package::parse(&data).expect("parse");
+    let classes: Vec<_> = pkg
+        .exports
+        .iter()
+        .filter(|e| e.class.is_null() && e.object_name != "None")
+        .collect();
+    let found = classes
+        .iter()
+        .filter(|e| unrealizer_core::assets::level::read_class_defaults(&pkg, e, &data).is_some())
+        .count();
+    assert_eq!(found, classes.len(), "every UPak class has a defaults list");
+
+    let launcher = classes.iter().find(|e| e.object_name == "GrenadeLauncher").unwrap();
+    let props = unrealizer_core::assets::level::read_class_defaults(&pkg, launcher, &data).unwrap();
+    let mesh = props.iter().find(|p| p.name == "Mesh").and_then(|p| p.as_object()).unwrap();
+    let unrealizer_core::package::ObjectRef::Export(i) = mesh else { panic!("mesh is local") };
+    assert_eq!(unrealizer_core::assets::common::export_class_name(&pkg, &pkg.exports[i as usize]), "LodMesh");
+}

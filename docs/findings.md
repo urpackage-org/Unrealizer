@@ -150,7 +150,22 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
   scanning back from the end for a start offset whose list parses to exactly
   the end *and* where the UClass tail (ClassFlags, Guid, Dependencies,
   PackageImports, ClassWithin, ClassConfigName) ends exactly there. A plain
-  back-scan gives many false hits. Found 166 of 278 classes in `UPak.u`.
+  back-scan gives many false hits. Finds all 166 real classes in `UPak.u`
+  (the other 112 Null-class exports are named `None`, not classes) and 358
+  of 360 in UT99 `UnrealShare.u`.
+- **Actor visuals come from the class chain.** Pickups and decorations set
+  `Mesh`/`DrawType` only in class defaults, so the converter walks
+  class -> `super_field` across packages (`Botpack` -> `Engine`), applies
+  defaults root class first, then the instance's own properties. Object refs
+  in defaults index the class's package, not the map. DM-Deck16: 69 pickup
+  and weapon actors placed this way. Instances can override to a sprite
+  (`Barrel0` in DM-Deck16 sets `DrawType=1`), which stays an empty node.
+- **Movers draw their own brush model** (`DrawType` 3, `Brush` property): the
+  brush `Model` has its own built BSP, read with the same node/surf reader,
+  in coordinates relative to `PrePivot`. CSG `Brush` actors are skipped.
+- **Procedural textures have no pixels to export.** `FireTexture`,
+  `WaveTexture` and friends (e.g. `BotPack.top3`) are generated at runtime;
+  they stay unresolved in `map.json`.
 
 ## glTF hand-off
 

@@ -242,15 +242,7 @@ fn single_texture_package(
 
 fn build_package() -> Vec<u8> {
     let names = [
-        "None",
-        "Engine",
-        "Class",
-        "Texture",
-        "Palette",
-        "MyTex",
-        "MyPal",
-        "Format",
-        "Palette",
+        "None", "Engine", "Class", "Texture", "Palette", "MyTex", "MyPal", "Format", "Palette",
     ];
     let tex = texture_data();
     let pal = palette_data();
@@ -339,7 +331,10 @@ fn exports_ue1_p8_texture_to_png() {
     let texture = ue1::read_texture(&pkg, &data).expect("read texture");
 
     let bytes = png::encode_texture_png(&texture).expect("encode PNG");
-    assert_eq!(&bytes[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    assert_eq!(
+        &bytes[..8],
+        &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+    );
 
     let (width, height, pixels) = png::decode_png_rgba(&bytes).expect("decode PNG");
     assert_eq!((width, height), (2, 2));

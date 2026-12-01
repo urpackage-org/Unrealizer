@@ -126,20 +126,29 @@ fn bc1_palette(c0: u16, c1: u16) -> [[u8; 4]; 4] {
         [
             [r0, g0, b0, 255],
             [r1, g1, b1, 255],
-            [((2 * r0 as u16 + r1 as u16) / 3) as u8,
-             ((2 * g0 as u16 + g1 as u16) / 3) as u8,
-             ((2 * b0 as u16 + b1 as u16) / 3) as u8, 255],
-            [((r0 as u16 + 2 * r1 as u16) / 3) as u8,
-             ((g0 as u16 + 2 * g1 as u16) / 3) as u8,
-             ((b0 as u16 + 2 * b1 as u16) / 3) as u8, 255],
+            [
+                ((2 * r0 as u16 + r1 as u16) / 3) as u8,
+                ((2 * g0 as u16 + g1 as u16) / 3) as u8,
+                ((2 * b0 as u16 + b1 as u16) / 3) as u8,
+                255,
+            ],
+            [
+                ((r0 as u16 + 2 * r1 as u16) / 3) as u8,
+                ((g0 as u16 + 2 * g1 as u16) / 3) as u8,
+                ((b0 as u16 + 2 * b1 as u16) / 3) as u8,
+                255,
+            ],
         ]
     } else {
         [
             [r0, g0, b0, 255],
             [r1, g1, b1, 255],
-            [((r0 as u16 + r1 as u16) / 2) as u8,
-             ((g0 as u16 + g1 as u16) / 2) as u8,
-             ((b0 as u16 + b1 as u16) / 2) as u8, 255],
+            [
+                ((r0 as u16 + r1 as u16) / 2) as u8,
+                ((g0 as u16 + g1 as u16) / 2) as u8,
+                ((b0 as u16 + b1 as u16) / 2) as u8,
+                255,
+            ],
             [0, 0, 0, 0],
         ]
     }
@@ -169,7 +178,11 @@ fn bc3_alpha(a0: u8, a1: u8, index: u8) -> u8 {
         2..=5 => {
             // a0 > a1: 6 steps of (a1-a0)/7 between anchors.
             // a0 <= a1: 4 steps of (a1-a0)/5 between anchors.
-            let (k, steps) = if a0 > a1 { (index - 1, 7) } else { (index - 1, 5) };
+            let (k, steps) = if a0 > a1 {
+                (index - 1, 7)
+            } else {
+                (index - 1, 5)
+            };
             (((steps - k) as u16 * a0 as u16 + k as u16 * a1 as u16) / steps as u16) as u8
         }
         6 => 0,
@@ -187,7 +200,11 @@ fn expand_rgb565(c: u16) -> [u8; 3] {
     let r = ((c >> 11) & 0x1F) as u8;
     let g = ((c >> 5) & 0x3F) as u8;
     let b = (c & 0x1F) as u8;
-    [(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)]
+    [
+        (r << 3) | (r >> 2),
+        (g << 2) | (g >> 4),
+        (b << 3) | (b >> 2),
+    ]
 }
 
 #[cfg(test)]

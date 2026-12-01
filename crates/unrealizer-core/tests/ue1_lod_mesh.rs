@@ -7,7 +7,8 @@ use unrealizer_core::ir::IrSkeletalMesh;
 use unrealizer_core::package::Package;
 
 fn upak() -> (Package, Vec<u8>) {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue1/UPak.u");
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue1/UPak.u");
     let data = std::fs::read(&path).expect("read UPak.u");
     let pkg = Package::parse(&data).expect("parse UPak.u");
     (pkg, data)
@@ -48,7 +49,10 @@ fn reads_every_lodmesh_in_upak() {
             .unwrap_or_else(|e| panic!("{}: {e}", export.object_name));
         assert!(!mesh.vertices.is_empty(), "{}", export.object_name);
         assert_eq!(mesh.indices.len() % 3, 0);
-        assert!(mesh.indices.iter().all(|&i| (i as usize) < mesh.vertices.len()));
+        assert!(mesh
+            .indices
+            .iter()
+            .all(|&i| (i as usize) < mesh.vertices.len()));
         for target in &mesh.morph_targets {
             assert_eq!(target.position_deltas.len(), mesh.vertices.len());
         }
@@ -62,18 +66,33 @@ fn reads_every_lodmesh_in_upak() {
             let (mut agree, mut total) = (0usize, 0usize);
             for t in mesh.indices.chunks_exact(3) {
                 let [a, b, c] = [t[0], t[1], t[2]].map(|i| g(mesh.vertices[i as usize].position));
-                let (u, w) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
-                let face = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+                let (u, w) = (
+                    [b[0] - a[0], b[1] - a[1], b[2] - a[2]],
+                    [c[0] - a[0], c[1] - a[1], c[2] - a[2]],
+                );
+                let face = [
+                    u[1] * w[2] - u[2] * w[1],
+                    u[2] * w[0] - u[0] * w[2],
+                    u[0] * w[1] - u[1] * w[0],
+                ];
                 let n = g(mesh.vertices[t[0] as usize].normal);
                 total += 1;
                 if face[0] * n[0] + face[1] * n[1] + face[2] * n[2] > 0.0 {
                     agree += 1;
                 }
             }
-            assert!(agree * 4 >= total * 3, "{}: {agree}/{total} normals agree", export.object_name);
+            assert!(
+                agree * 4 >= total * 3,
+                "{}: {agree}/{total} normals agree",
+                export.object_name
+            );
         }
     }
     // Open meshes (muzzle flashes, sprites) can go either way; solid weapons
     // and pickups dominate.
-    assert!(outward * 4 >= exports.len() * 3, "only {outward} of {} wind outward", exports.len());
+    assert!(
+        outward * 4 >= exports.len() * 3,
+        "only {outward} of {} wind outward",
+        exports.len()
+    );
 }

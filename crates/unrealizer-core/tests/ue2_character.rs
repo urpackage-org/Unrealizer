@@ -77,7 +77,7 @@ fn mesh_data() -> Vec<u8> {
     let mut b = Vec::new();
     // UObject::Serialize property list (empty).
     fname(&mut b, 0); // "None"
-    // UPrimitive: bounding box + sphere.
+                      // UPrimitive: bounding box + sphere.
     fbox(&mut b);
     fsphere(&mut b);
     // ULodMesh::Serialize.
@@ -103,7 +103,7 @@ fn mesh_data() -> Vec<u8> {
     i32(&mut b, 0); // LODMinVerts
     f32(&mut b, 0.0); // LODMorph
     f32(&mut b, 0.0); // LODZDisplace
-    // Version >= 3: impostor fields.
+                      // Version >= 3: impostor fields.
     i32(&mut b, 0); // HasImpostor
     ci(&mut b, 0); // SpriteMaterial
     vec3(&mut b, 0.0, 0.0, 0.0); // ImpLocation
@@ -118,9 +118,9 @@ fn mesh_data() -> Vec<u8> {
     i32(&mut b, 0); // ImpSpaceMode
     i32(&mut b, 0); // ImpDrawMode
     i32(&mut b, 0); // ImpLightMode
-    // Version >= 4.
+                    // Version >= 4.
     f32(&mut b, 0.0); // SkinTesselationFactor
-    // USkeletalMesh fields.
+                      // USkeletalMesh fields.
     ci(&mut b, 0); // Points2
     ci(&mut b, 1); // RefSkeleton: 1 bone
     fname(&mut b, 7); // "Root"
@@ -138,7 +138,7 @@ fn mesh_data() -> Vec<u8> {
     ci(&mut b, 0); // AttachAliases
     ci(&mut b, 0); // AttachBoneNames
     ci(&mut b, 0); // AttachCoords
-    // Version >= 2: LODModels + base mesh TLazyArrays.
+                   // Version >= 2: LODModels + base mesh TLazyArrays.
     ci(&mut b, 0); // LODModels (empty -> use base mesh)
     ci(&mut b, 0); // f224
     tlazy(&mut b, 3); // Points
@@ -174,7 +174,7 @@ fn mesh_data() -> Vec<u8> {
     u16(&mut b, 0);
     tlazy(&mut b, 0); // CollapseWedge
     tlazy(&mut b, 0); // f1C8
-    // Version >= 120: AuthKey.
+                      // Version >= 120: AuthKey.
     u32(&mut b, 0);
     // (Collision/physics tail is deferred and skipped to export end.)
     b
@@ -184,7 +184,7 @@ fn anim_data() -> Vec<u8> {
     let mut b = Vec::new();
     fname(&mut b, 0); // property list (empty)
     i32(&mut b, 0); // UMeshAnimation::Version (UE2+ only)
-    // RefBones: 1 ("Root").
+                    // RefBones: 1 ("Root").
     ci(&mut b, 1);
     fname(&mut b, 7);
     u32(&mut b, 0);
@@ -255,7 +255,7 @@ fn build_package() -> Vec<u8> {
     i32(&mut h, 2); // import count
     let import_offset_pos = h.len();
     u32(&mut h, 0); // import offset (patched)
-    // Tail: guid + generation count.
+                    // Tail: guid + generation count.
     u32(&mut h, 0);
     u32(&mut h, 0);
     u32(&mut h, 0);

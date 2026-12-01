@@ -38,7 +38,10 @@
 
 use crate::binary::BinaryReader;
 use crate::error::{ParseError, Result};
-use crate::ir::{IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrMorphTarget, IrSkeletalMesh, IrSkeleton, IrVertex};
+use crate::ir::{
+    IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrMorphTarget, IrSkeletalMesh, IrSkeleton,
+    IrVertex,
+};
 
 const DATA_HEADER_SIZE: usize = 48;
 const ANIM_HEADER_SIZE: usize = 4;

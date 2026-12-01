@@ -89,7 +89,11 @@ pub fn texture_format(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Resul
 
 /// Read a UE2 terrain heightmap (`TEXF_G16`, 16-bit unsigned heights): the
 /// base mip's width, height and samples, row by row.
-pub fn read_heightmap(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Result<(u32, u32, Vec<u16>)> {
+pub fn read_heightmap(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+) -> Result<(u32, u32, Vec<u16>)> {
     let mut r = export_reader(pkg, export, data)?;
     let _props = read_texture_props(&mut r, pkg)?;
     let _mip_count = ensure_count(r.read_array_count()?, "mipmaps")?;
@@ -101,10 +105,18 @@ pub fn read_heightmap(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Resul
     if bytes.len() != (w * h * 2) as usize {
         return Err(ParseError::InvalidData {
             offset: 0,
-            message: format!("heightmap {}x{} has {} bytes, expected 16-bit samples", w, h, bytes.len()),
+            message: format!(
+                "heightmap {}x{} has {} bytes, expected 16-bit samples",
+                w,
+                h,
+                bytes.len()
+            ),
         });
     }
-    let samples = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let samples = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
     Ok((w, h, samples))
 }
 
@@ -205,7 +217,11 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
         }
     }
 
-    if texture.base().map(|m| m.width == 0 || m.height == 0).unwrap_or(true) {
+    if texture
+        .base()
+        .map(|m| m.width == 0 || m.height == 0)
+        .unwrap_or(true)
+    {
         return Err(ParseError::InvalidData {
             offset: 0,
             message: "texture has no non-empty base mip".into(),

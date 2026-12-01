@@ -19,7 +19,7 @@ pub enum CharacterSource {
         package_name: String,
         object_name: Option<String>,
     },
-    /// A UE3 (UT3) package.
+    /// A UE3 (UT3 / UDK) package.
     Ue3Package {
         path: String,
         package_name: String,

@@ -146,11 +146,7 @@ fn read_anim_seqs(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<RawAnimSeq
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         // UE2 reads f28 before the sequence name (version >= 115).
-        let _f28 = if r.version >= 115 {
-            r.read_f32()?
-        } else {
-            0.0
-        };
+        let _f28 = if r.version >= 115 { r.read_f32()? } else { 0.0 };
         let name = read_fname_text(r, pkg)?;
         let _groups = read_fname_array(r, pkg)?;
         let start_frame = r.read_i32()?;
@@ -234,7 +230,11 @@ fn build_sequence(
         let mut translations = Vec::with_capacity(count);
 
         for k in 0..count {
-            let frame = if key_count == 0 { 0.0 } else { track.key_time[k] };
+            let frame = if key_count == 0 {
+                0.0
+            } else {
+                track.key_time[k]
+            };
             times.push(frame * time_scale / seq.rate.max(0.001));
             if !track.key_quat.is_empty() {
                 let q = track.key_quat[k.min(track.key_quat.len() - 1)];

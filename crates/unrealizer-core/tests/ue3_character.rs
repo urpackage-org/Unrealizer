@@ -99,7 +99,8 @@ fn tag(b: &mut Vec<u8>, name: i32, type_: i32, size: i32, array_index: i32) {
 
 fn prop_bool(b: &mut Vec<u8>, n: &mut Names, name: &str, value: bool) {
     let type_ = n.add("BoolProperty");
-    tag(b, n.add(name), type_, 0, if value { 1 } else { 0 });
+    tag(b, n.add(name), type_, 0, 0);
+    u8(b, value as u8); // BoolValue byte (ArVer >= 673)
 }
 
 fn prop_name(b: &mut Vec<u8>, n: &mut Names, name: &str, value: i32) {
@@ -123,13 +124,15 @@ fn prop_i32(b: &mut Vec<u8>, n: &mut Names, name: &str, value: i32) {
 /// ByteProperty with an enum, stored as an FName (uncooked form).
 fn prop_enum(b: &mut Vec<u8>, n: &mut Names, name: &str, value: &str) {
     let type_ = n.add("ByteProperty");
+    let enum_name = n.add("AnimationCompressionFormat");
     tag(b, n.add(name), type_, 8, 0);
+    fname(b, enum_name); // EnumName (ArVer >= 633)
     fname(b, n.add(value));
 }
 
 fn prop_int_array(b: &mut Vec<u8>, n: &mut Names, name: &str, values: &[i32]) {
     let type_ = n.add("ArrayProperty");
-    tag(b, n.add(name), type_, 4, 0);
+    tag(b, n.add(name), type_, 4 + 4 * values.len() as i32, 0);
     i32(b, values.len() as i32);
     for &v in values {
         i32(b, v);
@@ -138,7 +141,7 @@ fn prop_int_array(b: &mut Vec<u8>, n: &mut Names, name: &str, values: &[i32]) {
 
 fn prop_name_array(b: &mut Vec<u8>, n: &mut Names, name: &str, values: &[i32]) {
     let type_ = n.add("ArrayProperty");
-    tag(b, n.add(name), type_, 8, 0);
+    tag(b, n.add(name), type_, 4 + 8 * values.len() as i32, 0);
     i32(b, values.len() as i32);
     for &v in values {
         fname(b, v);
@@ -147,17 +150,17 @@ fn prop_name_array(b: &mut Vec<u8>, n: &mut Names, name: &str, values: &[i32]) {
 
 fn prop_obj_array(b: &mut Vec<u8>, n: &mut Names, name: &str, values: &[i32]) {
     let type_ = n.add("ArrayProperty");
-    tag(b, n.add(name), type_, 4, 0);
+    tag(b, n.add(name), type_, 4 + 4 * values.len() as i32, 0);
     i32(b, values.len() as i32);
     for &v in values {
         i32(b, v);
     }
 }
 
-/// Empty struct array (e.g. LODInfo); count 0 so the element size is unused.
-fn prop_empty_array(b: &mut Vec<u8>, n: &mut Names, name: &str, size: i32) {
+/// Empty struct array (e.g. LODInfo): the payload is just the zero count.
+fn prop_empty_array(b: &mut Vec<u8>, n: &mut Names, name: &str) {
     let type_ = n.add("ArrayProperty");
-    tag(b, n.add(name), type_, size, 0);
+    tag(b, n.add(name), type_, 4, 0);
     i32(b, 0);
 }
 
@@ -170,10 +173,11 @@ fn mesh_data(n: &mut Names) -> Vec<u8> {
     let bone2 = n.add("Bone2");
 
     let mut b = Vec::new();
+    i32(&mut b, -1); // NetIndex (ArVer >= 322)
 
     // UObject::Serialize property list.
-    prop_empty_array(&mut b, n, "LODInfo", 0);
-    prop_empty_array(&mut b, n, "Sockets", 4);
+    prop_empty_array(&mut b, n, "LODInfo");
+    prop_empty_array(&mut b, n, "Sockets");
     prop_bool(&mut b, n, "bHasVertexColors", false);
     fname(&mut b, 0); // "None"
 
@@ -199,8 +203,6 @@ fn mesh_data(n: &mut Names) -> Vec<u8> {
     u32(&mut b, 0);
     quat(&mut b, 0.0, 0.0, 0.0, 1.0);
     vec3(&mut b, 0.0, 0.0, 0.0);
-    f32(&mut b, 0.0);
-    vec3(&mut b, 0.0, 0.0, 0.0);
     i32(&mut b, 1);
     i32(&mut b, 0);
     // Bone 1: Bone2.
@@ -208,8 +210,6 @@ fn mesh_data(n: &mut Names) -> Vec<u8> {
     u32(&mut b, 0);
     quat(&mut b, 0.0, 0.0, 0.0, 1.0);
     vec3(&mut b, 1.0, 0.0, 0.0);
-    f32(&mut b, 0.0);
-    vec3(&mut b, 0.0, 0.0, 0.0);
     i32(&mut b, 0);
     i32(&mut b, 0);
 
@@ -228,7 +228,8 @@ fn mesh_data(n: &mut Names) -> Vec<u8> {
     u16(&mut b, 2); // NumTriangles (uint16 below version 806)
     u8(&mut b, 0); // unk2 (>= 599)
 
-    // Index buffer: 6 uint16 indices.
+    // Index buffer: bulk TArray of 6 uint16 indices.
+    i32(&mut b, 2); // ElementSize
     i32(&mut b, 6);
     for v in [0u16, 1, 2, 0, 2, 3] {
         u16(&mut b, v);
@@ -259,8 +260,11 @@ fn mesh_data(n: &mut Names) -> Vec<u8> {
     u8(&mut b, 0);
     u8(&mut b, 1);
 
-    // BulkData (FWordBulkData): 4 uint16.
-    i32(&mut b, 4);
+    // BulkData (FWordBulkData): header + 4 inline uint16.
+    u32(&mut b, 0); // flags
+    i32(&mut b, 4); // ElementCount
+    i32(&mut b, 8); // SizeOnDisk
+    i32(&mut b, 0); // OffsetInFile
     for v in [0u16, 1, 2, 3] {
         u16(&mut b, v);
     }
@@ -275,7 +279,8 @@ fn mesh_data(n: &mut Names) -> Vec<u8> {
     vec3(&mut b, 1.0, 1.0, 1.0); // MeshExtension
     vec3(&mut b, 0.0, 0.0, 0.0); // MeshOrigin
 
-    // VertsFloat: 4 x FGPUVert3Float.
+    // VertsFloat: bulk TArray of 4 x FGPUVert3Float (36 bytes each).
+    i32(&mut b, 36); // ElementSize
     i32(&mut b, 4);
     let packed_normal_z = 0xFF0000u32; // (0,0,1)
     for (pos, bone) in [
@@ -297,19 +302,12 @@ fn mesh_data(n: &mut Names) -> Vec<u8> {
         f32(&mut b, pos[1]); // UV v
     }
 
-    // ExtraVertexInfluences (version >= 534), all empty.
-    i32(&mut b, 0); // Influences
-    i32(&mut b, 0); // VertexInfluenceMappingOld
-    i32(&mut b, 0); // Sections
-    i32(&mut b, 0); // Chunks
-    i32(&mut b, 0); // RequiredBones
-    u8(&mut b, 0); // Usage
-
     b
 }
 
 fn animset_data(n: &mut Names, root: i32, bone2: i32, mesh: i32) -> Vec<u8> {
     let mut b = Vec::new();
+    i32(&mut b, -1); // NetIndex (ArVer >= 322)
     prop_bool(&mut b, n, "bAnimRotationOnly", true);
     prop_name_array(&mut b, n, "TrackBoneNames", &[root, bone2]);
     prop_obj_array(&mut b, n, "Sequences", &[3, 4]); // package indices
@@ -322,6 +320,7 @@ fn animset_data(n: &mut Names, root: i32, bone2: i32, mesh: i32) -> Vec<u8> {
 
 fn raw_sequence_data(n: &mut Names, name: &str) -> Vec<u8> {
     let mut b = Vec::new();
+    i32(&mut b, -1); // NetIndex (ArVer >= 322)
     let seq_name = n.add(name);
     prop_name(&mut b, n, "SequenceName", seq_name);
     prop_f32(&mut b, n, "SequenceLength", 1.0);
@@ -352,6 +351,7 @@ fn raw_sequence_data(n: &mut Names, name: &str) -> Vec<u8> {
 
 fn compressed_sequence_data(n: &mut Names, name: &str) -> Vec<u8> {
     let mut b = Vec::new();
+    i32(&mut b, -1); // NetIndex (ArVer >= 322)
     let seq_name = n.add(name);
     prop_name(&mut b, n, "SequenceName", seq_name);
     prop_f32(&mut b, n, "SequenceLength", 1.0);

@@ -315,7 +315,9 @@ fn run_gltf_closure(
     skins: &[std::path::PathBuf],
     json: bool,
 ) -> anyhow::Result<()> {
-    use unrealizer_core::convert::character::{load_ue1_vertex_closure, load_ue2_closure};
+    use unrealizer_core::convert::character::{
+        load_ue1_vertex_closure, load_ue2_closure, load_ue3_closure,
+    };
     use unrealizer_core::export::encode_texture_png;
     use unrealizer_core::export::gltf::{closure_texture_files, export_closure};
     use unrealizer_core::ir::closure::CharacterSource;
@@ -326,9 +328,12 @@ fn run_gltf_closure(
     let pkg =
         Package::parse(&data).with_context(|| format!("failed to parse {}", source.display()))?;
     let generation = pkg.header.generation;
-    if !matches!(generation, EngineGeneration::Ue1 | EngineGeneration::Ue2) {
+    if !matches!(
+        generation,
+        EngineGeneration::Ue1 | EngineGeneration::Ue2 | EngineGeneration::Ue3
+    ) {
         bail!(
-            "gltf conversion is implemented for UE1 vertex meshes and UE2 characters; {} is {}",
+            "gltf conversion is implemented for UE1 vertex meshes and UE2/UE3 skeletal meshes; {} is {}",
             source.display(),
             generation
         );
@@ -368,6 +373,17 @@ fn run_gltf_closure(
             asset,
             &skin_refs,
             &unrealizer_core::convert::map::default_search_dirs(source, &[]),
+        )
+    } else if generation == EngineGeneration::Ue3 {
+        load_ue3_closure(
+            CharacterSource::Ue3Package {
+                path: source.display().to_string(),
+                package_name,
+                object_name: asset.map(String::from),
+            },
+            &pkg,
+            &data,
+            asset,
         )
     } else {
         load_ue2_closure(

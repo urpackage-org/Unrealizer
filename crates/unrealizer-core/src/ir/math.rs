@@ -207,12 +207,21 @@ mod tests {
         let close = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5);
         // Yaw 90 degrees turns +X toward +Y.
         let yaw = rotator_axes(0, 16384, 0);
-        assert!(close(rotate_by_axes(&yaw, [1.0, 0.0, 0.0]), [0.0, 1.0, 0.0]));
+        assert!(close(
+            rotate_by_axes(&yaw, [1.0, 0.0, 0.0]),
+            [0.0, 1.0, 0.0]
+        ));
         // Pitch 90 degrees turns +X toward +Z.
         let pitch = rotator_axes(16384, 0, 0);
-        assert!(close(rotate_by_axes(&pitch, [1.0, 0.0, 0.0]), [0.0, 0.0, 1.0]));
+        assert!(close(
+            rotate_by_axes(&pitch, [1.0, 0.0, 0.0]),
+            [0.0, 0.0, 1.0]
+        ));
         // The identity rotator leaves vectors alone.
         let none = rotator_axes(0, 0, 0);
-        assert!(close(rotate_by_axes(&none, [1.0, 2.0, 3.0]), [1.0, 2.0, 3.0]));
+        assert!(close(
+            rotate_by_axes(&none, [1.0, 2.0, 3.0]),
+            [1.0, 2.0, 3.0]
+        ));
     }
 }

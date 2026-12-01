@@ -654,7 +654,11 @@ mod tests {
 
         let mut r = crate::binary::BinaryReader::new(&bytes);
         let header = crate::package::PackageHeader::parse(&mut r).unwrap();
-        assert_eq!(r.position(), header.name_offset as u64, "summary ends at NameOffset");
+        assert_eq!(
+            r.position(),
+            header.name_offset as u64,
+            "summary ends at NameOffset"
+        );
         assert_eq!(header.legacy_file_version, -7);
         assert_eq!(header.file_version_ue4, 522);
         assert_eq!(header.package_flags, PACKAGE_FLAGS);
@@ -664,7 +668,10 @@ mod tests {
             104 * header.export_count,
             "export table is 104 bytes per export"
         );
-        assert_eq!(header.export_offset - header.import_offset, 28 * header.import_count);
+        assert_eq!(
+            header.export_offset - header.import_offset,
+            28 * header.import_count
+        );
 
         let parsed = crate::package::Package::parse(&bytes).unwrap();
         assert_eq!(parsed.exports[0].object_name, "LayoutTex");

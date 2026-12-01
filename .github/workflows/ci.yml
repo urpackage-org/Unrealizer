@@ -46,7 +46,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build
-        run: cargo build --workspace --all-targets --locked
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo build --workspace --all-targets --locked 2>&1 | tee build.log
 
       - name: Test
         shell: bash
@@ -54,17 +57,18 @@ jobs:
           set -o pipefail
           cargo test --workspace --locked --no-fail-fast 2>&1 | tee test.log
 
-      # Turn each failing test's output into an annotation, so failures show on
+      # Turn build errors and each failing test's output into annotations, so failures show on
       # the PR's Checks tab without opening the raw log.
       - name: Annotate test failures
         if: failure()
         shell: bash
         run: |
-          [ -f test.log ] || exit 0
+          touch build.log test.log
+          sed -i 's/\r$//' build.log test.log
           awk '/^---- .* stdout ----$/ { name = $2; gsub(/::/, " ", name); body = ""; n = 0; next }
                name != "" && /^$/ { printf "::error title=%s::%s\n", name, body; name = ""; next }
                name != "" && n < 15 { gsub(/%/, "%25"); body = body $0 "%0A"; n++ }' test.log
-          grep -E "^error(\[|:)" test.log | head -20 | sed 's/^/::error title=build::/' || true
+          grep -h -A6 -E "^error(\[|:)" build.log test.log | head -60 | awk '{ gsub(/%/, "%25"); b = b $0 "%0A" } END { if (b != "") print "::error title=build::" b }'
 
       # Report-only for now: existing lints would fail every open PR.
       # Switch to `-- -D warnings` once the backlog is cleared.

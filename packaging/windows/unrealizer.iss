@@ -17,7 +17,8 @@ AppId={{6F1B7E2A-3C59-4D8E-9A41-2B7C0E5D9F13}
 AppName=Unrealizer
 AppVersion={#AppVersion}
 AppPublisher=Unrealizer contributors
-AppPublisherURL=https://github.com/jf1shh/Unrealizer
+AppPublisherURL=https://github.com/urpackage/Unrealizer
+LicenseFile=..\..\LICENSE
 DefaultDirName={autopf}\Unrealizer
 DefaultGroupName=Unrealizer
 DisableProgramGroupPage=yes
@@ -41,6 +42,8 @@ Name: "desktopicon"; Description: "Create a desktop shortcut for the viewer"; Gr
 Source: "{#BinDir}\unrealizer.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\unrealizer-viewer.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\LEGAL.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\BRING-YOUR-OWN-GAME-FILES.txt"; DestDir: "{app}"; Flags: ignoreversion isreadme
 
 [Icons]

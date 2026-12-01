@@ -639,10 +639,8 @@ fn gltf_image_rgba(img: gltf::image::Data, name: String) -> Option<ViewImage> {
 mod tests {
     use super::*;
 
-    fn asset(rel: &str) -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-assets")
-            .join(rel)
+    fn asset(rel: &str) -> Option<PathBuf> {
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), rel)
     }
 
     #[test]
@@ -662,10 +660,9 @@ mod tests {
 
     #[test]
     fn loads_ue1_vertex_mesh_sample() {
-        let path = asset("ue1/Marine_d.3d");
-        if !path.exists() {
+        let Some(path) = asset("ue1/Marine_d.3d") else {
             return;
-        }
+        };
         let mesh = load(&path, None).unwrap();
         assert!(mesh.triangle_count() > 0);
         assert_eq!(mesh.normals.len(), mesh.positions.len());
@@ -673,10 +670,9 @@ mod tests {
 
     #[test]
     fn loads_cooked_ue4_skeletal_mesh() {
-        let path = asset("ue4/cooked/CodeVein/SK_Inner_Female1.uasset");
-        if !path.exists() {
+        let Some(path) = asset("ue4/cooked/CodeVein/SK_Inner_Female1.uasset") else {
             return;
-        }
+        };
         use unrealizer_core::package::ue_version::{set_default, ue};
         set_default(Some(ue(4, 18)));
         let view = load(&path, None).unwrap();
@@ -685,10 +681,9 @@ mod tests {
 
     #[test]
     fn loads_ut99_map_as_one_merged_mesh() {
-        let path = asset("ue1/UT-Logo-Map.unr");
-        if !path.exists() {
+        let Some(path) = asset("ue1/UT-Logo-Map.unr") else {
             return;
-        }
+        };
         let mesh = load(&path, None).unwrap();
         assert_eq!(mesh.kind, AssetKind::Map);
         assert!(mesh.triangle_count() > 0);
@@ -697,10 +692,9 @@ mod tests {
 
     #[test]
     fn loads_ue2_static_mesh_sample() {
-        let path = asset("ue2/GeneralStatic.usx");
-        if !path.exists() {
+        let Some(path) = asset("ue2/GeneralStatic.usx") else {
             return;
-        }
+        };
         let mesh = load(&path, None).unwrap();
         assert_eq!(mesh.kind, AssetKind::StaticMesh);
         assert!(mesh.triangle_count() > 0);
@@ -709,13 +703,14 @@ mod tests {
     #[test]
     fn round_trips_a_converted_gltf() {
         // Export a vertex mesh with the core glTF writer, then load it back.
-        let data_path = asset("ue1/Marine_d.3d");
-        if !data_path.exists() {
+        let (Some(data_path), Some(anim_path)) =
+            (asset("ue1/Marine_d.3d"), asset("ue1/Marine_a.3d"))
+        else {
             return;
-        }
+        };
         let direct = load(&data_path, None).unwrap();
         let data = std::fs::read(&data_path).unwrap();
-        let anim = std::fs::read(asset("ue1/Marine_a.3d")).unwrap();
+        let anim = std::fs::read(&anim_path).unwrap();
         let ir = ue1::read_vertex_mesh(&data, &anim).unwrap();
         let doc = unrealizer_core::export::gltf::export_mesh(&ir, "m.bin").unwrap();
         let dir = std::env::temp_dir().join(format!("unrealizer-viewer-{}", std::process::id()));

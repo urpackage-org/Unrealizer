@@ -4,13 +4,14 @@
 
 use unrealizer_core::package::{EngineGeneration, ObjectRef, Package};
 
-fn ue5_sample(file: &str) -> Package {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-assets/ue5")
-        .join(file);
+fn ue5_sample(file: &str) -> Option<Package> {
+    let path = unrealizer_core::test_support::test_asset(
+        env!("CARGO_MANIFEST_DIR"),
+        &format!("ue5/{file}"),
+    )?;
     let bytes =
         std::fs::read(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-    Package::parse(&bytes).unwrap_or_else(|e| panic!("parse {file}: {e}"))
+    Some(Package::parse(&bytes).unwrap_or_else(|e| panic!("parse {file}: {e}")))
 }
 
 fn class_name(pkg: &Package, class: &ObjectRef) -> String {
@@ -22,7 +23,9 @@ fn class_name(pkg: &Package, class: &ObjectRef) -> String {
 
 #[test]
 fn parses_real_ue57_skeleton_package() {
-    let pkg = ue5_sample("female_common_Skeleton.uasset");
+    let Some(pkg) = ue5_sample("female_common_Skeleton.uasset") else {
+        return;
+    };
     let h = &pkg.header;
     assert_eq!(h.generation, EngineGeneration::Ue5);
     assert_eq!(h.legacy_file_version, -9);
@@ -49,7 +52,9 @@ fn parses_real_ue57_skeleton_package() {
 
 #[test]
 fn parses_real_ue57_skeletal_mesh_package() {
-    let pkg = ue5_sample("female_common.uasset");
+    let Some(pkg) = ue5_sample("female_common.uasset") else {
+        return;
+    };
     let h = &pkg.header;
     assert_eq!(h.generation, EngineGeneration::Ue5);
     assert_eq!(h.total_header_size, 7526);
@@ -84,8 +89,12 @@ fn rejects_unversioned_package_instead_of_misparsing() {
     // Zero FileVersionUE4 (offset 12) and FileVersionUE5 (offset 16), as a
     // `-unversioned` cook writes them. The layout then depends on an engine
     // version the file does not carry, so parsing must stop with a clear error.
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-assets/ue5/female_common_Skeleton.uasset");
+    let Some(path) = unrealizer_core::test_support::test_asset(
+        env!("CARGO_MANIFEST_DIR"),
+        "ue5/female_common_Skeleton.uasset",
+    ) else {
+        return;
+    };
     let mut bytes = std::fs::read(&path).unwrap();
     bytes[12..20].fill(0);
     let err = Package::parse(&bytes).expect_err("unversioned package must not parse");

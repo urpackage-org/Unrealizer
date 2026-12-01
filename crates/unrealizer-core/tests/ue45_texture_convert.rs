@@ -7,14 +7,19 @@ use unrealizer_core::assets::ue1;
 use unrealizer_core::convert_texture;
 use unrealizer_core::package::Package;
 
-fn male1_skins() -> Vec<u8> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue1/Male1Skins.utx");
-    std::fs::read(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
+fn male1_skins() -> Option<Vec<u8>> {
+    let path = unrealizer_core::test_support::test_asset(
+        env!("CARGO_MANIFEST_DIR"),
+        "ue1/Male1Skins.utx",
+    )?;
+    Some(std::fs::read(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display())))
 }
 
 #[test]
 fn convert_real_ue1_texture_to_ue45_round_trips_decoded_mips() {
-    let bytes = male1_skins();
+    let Some(bytes) = male1_skins() else {
+        return;
+    };
     let pkg = Package::parse(&bytes).expect("parse Male1Skins.utx");
     let texture = ue1::read_texture(&pkg, &bytes).expect("read first UE1 texture");
     assert!(

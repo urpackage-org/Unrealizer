@@ -596,18 +596,18 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    fn samples() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue4/pak")
+    fn samples() -> Option<PathBuf> {
+        crate::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "ue4/pak")
     }
 
     const KEY: &str = "lNJbw660IOC+kU7cnVQ1oeqrXyhk4J6UAZrCBbcnp94=";
 
     #[test]
     fn reads_every_unrealpak_sample() {
-        let dir = samples();
-        if !dir.is_dir() {
+        let Some(dir) = samples() else {
+            eprintln!("skipping: test-assets/ue4/pak not present");
             return;
-        }
+        };
         let key = AesKey::parse(KEY).unwrap();
         let txt = std::fs::read(dir.join("pack/root/test.txt")).unwrap();
         let png = std::fs::read(dir.join("pack/root/test.png")).unwrap();
@@ -629,7 +629,10 @@ mod tests {
 
     #[test]
     fn encrypted_index_without_key_asks_for_one() {
-        let path = samples().join("packs/pack_v11_encryptindex.pak");
+        let Some(dir) = samples() else {
+            return;
+        };
+        let path = dir.join("packs/pack_v11_encryptindex.pak");
         if !path.is_file() {
             return;
         }

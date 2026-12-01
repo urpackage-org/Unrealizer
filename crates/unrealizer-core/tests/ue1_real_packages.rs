@@ -14,11 +14,12 @@ use unrealizer_core::codecs::texture::TEXF_P8;
 use unrealizer_core::export::png;
 use unrealizer_core::package::{EngineGeneration, Package};
 
-fn asset(name: &str) -> Vec<u8> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-assets/ue1")
-        .join(name);
-    std::fs::read(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
+fn asset(name: &str) -> Option<Vec<u8>> {
+    let path = unrealizer_core::test_support::test_asset(
+        env!("CARGO_MANIFEST_DIR"),
+        &format!("ue1/{name}"),
+    )?;
+    Some(std::fs::read(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display())))
 }
 
 struct Expectation {
@@ -83,7 +84,9 @@ fn parses_real_ue1_packages() {
     ];
 
     for case in cases {
-        let bytes = asset(case.file);
+        let Some(bytes) = asset(case.file) else {
+            return;
+        };
         let pkg = Package::parse(&bytes)
             .unwrap_or_else(|e| panic!("{}: failed to parse: {e}", case.file));
 
@@ -108,7 +111,10 @@ fn parses_real_ue1_packages() {
 fn real_ue1_package_exports_resolve_names() {
     // Male1Skins.utx is a texture package: its exports are UTexture/UPalette
     // objects whose names come from the (null-terminated) name table.
-    let pkg = Package::parse(&asset("Male1Skins.utx")).unwrap();
+    let Some(bytes) = asset("Male1Skins.utx") else {
+        return;
+    };
+    let pkg = Package::parse(&bytes).unwrap();
 
     // Every export's object name must resolve to a non-empty name-table entry.
     for export in &pkg.exports {
@@ -128,7 +134,9 @@ fn real_ue1_package_exports_resolve_names() {
 fn reads_real_ue1_p8_texture_from_male1skins() {
     // Male1Skins.utx ships 7 UPalette + 7 UTexture exports; the first Texture
     // export is `t_blue`, a 256x256 P8 texture with a full mip chain.
-    let bytes = asset("Male1Skins.utx");
+    let Some(bytes) = asset("Male1Skins.utx") else {
+        return;
+    };
     let pkg = Package::parse(&bytes).expect("parse Male1Skins.utx");
     let texture = ue1::read_texture(&pkg, &bytes).expect("read texture");
 
@@ -160,7 +168,9 @@ fn reads_real_ue1_p8_texture_from_male1skins() {
 
 #[test]
 fn exports_real_ue1_texture_to_png_and_round_trips() {
-    let bytes = asset("Male1Skins.utx");
+    let Some(bytes) = asset("Male1Skins.utx") else {
+        return;
+    };
     let pkg = Package::parse(&bytes).expect("parse Male1Skins.utx");
     let texture = ue1::read_texture(&pkg, &bytes).expect("read texture");
 
@@ -185,7 +195,9 @@ fn reads_all_real_ue1_textures() {
     let cases = [("Male1Skins.utx", 7), ("UPak.u", 112)];
     let mut total = 0;
     for (file, expected) in cases {
-        let bytes = asset(file);
+        let Some(bytes) = asset(file) else {
+            return;
+        };
         let pkg = Package::parse(&bytes).unwrap_or_else(|e| panic!("{file}: parse: {e}"));
         let textures = ue1::read_all_textures(&pkg, &bytes)
             .unwrap_or_else(|e| panic!("{file}: read textures: {e}"));

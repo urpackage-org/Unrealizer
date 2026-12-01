@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Build a clean single-commit public repository copy with zero game files,
+# internal developer notes, or local scratch artifacts.
+#
+# Usage: scripts/stage-public-release.sh /tmp/unrealizer-public-stage
+set -euo pipefail
+
+if [[ $# -ne 1 ]]; then
+  printf 'Usage: %s <target-dir>\n' "$0" >&2
+  exit 2
+fi
+
+src="$(cd "$(dirname "$0")/.." && pwd)"
+dest="$1"
+
+if [[ -e "$dest" ]]; then
+  printf 'Refusing to overwrite existing target: %s\n' "$dest" >&2
+  exit 1
+fi
+
+mkdir -p "$dest"
+
+tar -C "$src" -cf - \
+  --exclude='.git' \
+  --exclude='target' \
+  --exclude='dist' \
+  --exclude='test-assets' \
+  --exclude='.trail' \
+  --exclude='.grok' \
+  --exclude='.canon_sync' \
+  --exclude='.unrealizer-scratch' \
+  --exclude='.worktrees' \
+  --exclude='_config' \
+  --exclude='import' \
+  --exclude='stages' \
+  --exclude='shared' \
+  --exclude='AGENTS.md' \
+  --exclude='CLAUDE.md' \
+  --exclude='CONTEXT.md' \
+  --exclude='IDENTITY.md' \
+  --exclude='PROGRESS.md' \
+  --exclude='docs/agents' \
+  --exclude='docs/superpowers' \
+  --exclude='scripts/ask_canon.sh' \
+  --exclude='scripts/stage-public-release.sh' \
+  --exclude='scripts/sync_project_canon.py' \
+  --exclude='scripts/sync-test-assets.sh' \
+  . | tar -C "$dest" -xf -
+
+git -C "$dest" init -q -b main
+git -C "$dest" add -A
+git -C "$dest" -c user.name="Unrealizer contributors" -c user.email="noreply@example.invalid" commit -q -m "Initial public release"
+
+printf 'Staged clean public repository at %s\n' "$dest"

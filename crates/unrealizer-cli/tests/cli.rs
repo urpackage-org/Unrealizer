@@ -489,8 +489,11 @@ fn export_writes_gltf_and_bin() {
 
 #[test]
 fn export_mesh3d_writes_gltf_and_bin() {
-    let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue1");
-    let data = assets.join("Naliskel_d.3d");
+    let Some(data) =
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "ue1/Naliskel_d.3d")
+    else {
+        return;
+    };
     let output = temp_file("naliskel.gltf");
 
     let out = Command::new(bin())
@@ -694,10 +697,8 @@ fn info_and_list_ue5() {
     assert_info_and_list(&path, "UE5", 4, "SkeletalMesh", "MyMesh5");
 }
 
-fn ue5_sample(file: &str) -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-assets/ue5")
-        .join(file)
+fn ue5_sample(file: &str) -> Option<std::path::PathBuf> {
+    unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), &format!("ue5/{file}"))
 }
 
 #[test]
@@ -706,7 +707,9 @@ fn info_and_list_real_ue5_samples() {
         ("female_common_Skeleton.uasset", "Skeleton"),
         ("female_common.uasset", "SkeletalMesh"),
     ] {
-        let path = ue5_sample(file);
+        let Some(path) = ue5_sample(file) else {
+            return;
+        };
         let info = Command::new(bin()).arg("info").arg(&path).output().unwrap();
         assert!(
             info.status.success(),
@@ -989,9 +992,11 @@ fn export_texture_all_rejects_unsupported_generation() {
 
 #[test]
 fn convert_to_gltf_writes_a_character_folder() {
-    let source =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/HumanFemaleA.ukx");
-    assert!(source.exists(), "missing fixture: {}", source.display());
+    let Some(source) =
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "HumanFemaleA.ukx")
+    else {
+        return;
+    };
     let out_dir = temp_file("merc-female-a-gltf");
     let _ = std::fs::remove_dir_all(&out_dir);
 
@@ -1022,7 +1027,11 @@ fn convert_to_gltf_writes_a_character_folder() {
 fn convert_to_gltf_writes_a_ue1_weapon_folder() {
     // UT99-era first-person grenade launcher: a UE1 LodMesh with four
     // textures in the same package and eight vertex-animation sequences.
-    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue1/UPak.u");
+    let Some(source) =
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "ue1/UPak.u")
+    else {
+        return;
+    };
     let out_dir = temp_file("gl1st-gltf");
     let _ = std::fs::remove_dir_all(&out_dir);
 
@@ -1055,8 +1064,12 @@ fn convert_to_gltf_writes_a_ue1_weapon_folder() {
 fn convert_to_gltf_writes_a_ue1_map_folder() {
     // A shipped UT99 map (one room, 19 actors); its textures live in
     // packages that are not in test-assets, so they are reported unresolved.
-    let source =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue1/UT-Logo-Map.unr");
+    let Some(source) = unrealizer_core::test_support::test_asset(
+        env!("CARGO_MANIFEST_DIR"),
+        "ue1/UT-Logo-Map.unr",
+    ) else {
+        return;
+    };
     let out_dir = temp_file("logo-map-gltf");
     let _ = std::fs::remove_dir_all(&out_dir);
 
@@ -1089,8 +1102,12 @@ fn convert_to_gltf_writes_a_ue1_map_folder() {
 fn convert_to_gltf_writes_a_ue2_static_mesh_folder() {
     // A shipped UT2004 static mesh; its texture package is not in
     // test-assets, so the one material slot is reported unresolved.
-    let source =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue2/GeneralStatic.usx");
+    let Some(source) = unrealizer_core::test_support::test_asset(
+        env!("CARGO_MANIFEST_DIR"),
+        "ue2/GeneralStatic.usx",
+    ) else {
+        return;
+    };
     let out_dir = temp_file("static-mesh-gltf");
     let _ = std::fs::remove_dir_all(&out_dir);
 
@@ -1122,8 +1139,12 @@ fn convert_to_gltf_writes_a_ue3_static_mesh_with_collision() {
     // A UT3 (v512) static mesh: 12 render triangles, 12 kDOP collision
     // triangles, and its RB_BodySetup convex hull (8 corners, 12 triangles)
     // as a `UCX_` mesh node.
-    let source =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue3/UN_SimpleMeshes.upk");
+    let Some(source) = unrealizer_core::test_support::test_asset(
+        env!("CARGO_MANIFEST_DIR"),
+        "ue3/UN_SimpleMeshes.upk",
+    ) else {
+        return;
+    };
     let out_dir = temp_file("ue3-static-mesh-gltf");
     let _ = std::fs::remove_dir_all(&out_dir);
 
@@ -1183,9 +1204,11 @@ fn export_texture_from_real_ue1_package() {
     // Texture export is `t_blue`, a 256x256 P8 texture with a 9-level mip
     // chain. This exercises the full read -> decode -> PNG path against
     // engine-written bytes rather than a synthetic fixture.
-    let real = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-assets/ue1/Male1Skins.utx");
-    assert!(real.exists(), "missing real asset: {}", real.display());
+    let Some(real) =
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "ue1/Male1Skins.utx")
+    else {
+        return;
+    };
     let output = temp_file("male1skins.png");
 
     let out = Command::new(bin())
@@ -1214,7 +1237,11 @@ fn export_texture_from_real_ue1_package() {
 fn mix_builds_a_weapon_from_a_weapon_recipe() {
     // Unreal Mission Pack: the CAR with the rocket launcher's barrel, firing
     // the rocket launcher's rockets and the grenade launcher's grenades.
-    let upak = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue1/UPak.u");
+    let Some(upak) =
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "ue1/UPak.u")
+    else {
+        return;
+    };
     let recipe = temp_file("rocket-car.recipe.json");
     std::fs::write(
         &recipe,

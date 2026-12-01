@@ -296,10 +296,12 @@ mod tests {
 
     #[test]
     fn mounts_a_folder_of_paks_and_reads_by_suffix() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue4/pak/packs");
-        if !dir.is_dir() {
+        let Some(dir) =
+            crate::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "ue4/pak/packs")
+        else {
+            eprintln!("skipping: test-assets/ue4/pak/packs not present");
             return;
-        }
+        };
         let key = AesKey::parse("lNJbw660IOC+kU7cnVQ1oeqrXyhk4J6UAZrCBbcnp94=").unwrap();
         let vfs = GameFiles::open(&[dir], Some(key)).unwrap();
         assert!(vfs.archive_count() >= 40);

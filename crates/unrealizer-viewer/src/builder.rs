@@ -501,18 +501,18 @@ impl CharacterBuilder {
 mod tests {
     use super::*;
 
-    fn sample() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/HumanFemaleA.ukx")
+    fn sample() -> Option<PathBuf> {
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "HumanFemaleA.ukx")
     }
 
     #[test]
     fn builds_a_head_swap_and_exports_it() {
-        if !sample().exists() {
+        let Some(sample) = sample() else {
             return;
-        }
+        };
         let mut b = CharacterBuilder::default();
-        b.add_source(&sample(), Some("MercFemaleB")).unwrap();
-        b.add_source(&sample(), Some("EgyptFemaleA")).unwrap();
+        b.add_source(&sample, Some("MercFemaleB")).unwrap();
+        b.add_source(&sample, Some("EgyptFemaleA")).unwrap();
         b.picks.insert(BodyRegion::Head, 1);
         let recipe = b.recipe().unwrap();
         assert_eq!(recipe.base, "s1");
@@ -539,12 +539,12 @@ mod tests {
 
     #[test]
     fn removing_a_source_reindexes_picks() {
-        if !sample().exists() {
+        let Some(sample) = sample() else {
             return;
-        }
+        };
         let mut b = CharacterBuilder::default();
         for a in ["MercFemaleB", "EgyptFemaleA", "NightFemaleA"] {
-            b.add_source(&sample(), Some(a)).unwrap();
+            b.add_source(&sample, Some(a)).unwrap();
         }
         b.picks.insert(BodyRegion::Head, 1);
         b.picks.insert(BodyRegion::LeftArm, 2);

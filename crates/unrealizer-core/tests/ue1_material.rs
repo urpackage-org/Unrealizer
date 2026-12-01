@@ -4,8 +4,11 @@ use unrealizer_core::package::Package;
 
 #[test]
 fn ue1_texture_becomes_pbr_material_with_defaults() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-assets/ue1/Male1Skins.utx");
+    let Some(path) =
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "ue1/Male1Skins.utx")
+    else {
+        return;
+    };
     let bytes = std::fs::read(&path).unwrap();
     let pkg = Package::parse(&bytes).unwrap();
     let tex = ue1::read_texture(&pkg, &bytes).unwrap();

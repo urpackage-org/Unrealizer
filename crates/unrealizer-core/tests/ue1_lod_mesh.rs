@@ -6,12 +6,11 @@ use unrealizer_core::assets::ue1;
 use unrealizer_core::ir::IrSkeletalMesh;
 use unrealizer_core::package::Package;
 
-fn upak() -> (Package, Vec<u8>) {
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/ue1/UPak.u");
+fn upak() -> Option<(Package, Vec<u8>)> {
+    let path = unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "ue1/UPak.u")?;
     let data = std::fs::read(&path).expect("read UPak.u");
     let pkg = Package::parse(&data).expect("parse UPak.u");
-    (pkg, data)
+    Some((pkg, data))
 }
 
 /// Signed volume of the closed surface (divergence theorem). Positive means
@@ -35,7 +34,9 @@ fn signed_volume_gltf(mesh: &IrSkeletalMesh) -> f64 {
 
 #[test]
 fn reads_every_lodmesh_in_upak() {
-    let (pkg, data) = upak();
+    let Some((pkg, data)) = upak() else {
+        return;
+    };
     let exports: Vec<_> = pkg
         .exports
         .iter()

@@ -3,7 +3,7 @@
 //! taller in Unreal units).
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use unrealizer_core::ir::closure::{CharacterClosure, CharacterSource};
 use unrealizer_core::ir::{IrCharacter, IrSkeleton};
@@ -12,27 +12,27 @@ use unrealizer_core::mixer::{
 };
 use unrealizer_core::package::Package;
 
-fn asset(rel: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-assets")
-        .join(rel)
+fn asset(rel: &str) -> Option<PathBuf> {
+    unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), rel)
 }
 
-fn female(asset_name: &str) -> CharacterClosure {
+fn female(asset_name: &str) -> Option<CharacterClosure> {
     let src = SourceRef {
-        package: asset("HumanFemaleA.ukx"),
+        package: asset("HumanFemaleA.ukx")?,
         asset: Some(asset_name.into()),
         ..Default::default()
     };
-    load_source(asset_name, &src).unwrap_or_else(|e| panic!("load {asset_name}: {e}"))
+    Some(load_source(asset_name, &src).unwrap_or_else(|e| panic!("load {asset_name}: {e}")))
 }
 
-fn ue5_skeleton() -> IrSkeleton {
-    let bytes = std::fs::read(asset("ue5/female_common_Skeleton.uasset")).unwrap();
+fn ue5_skeleton() -> Option<IrSkeleton> {
+    let bytes = std::fs::read(asset("ue5/female_common_Skeleton.uasset")?).unwrap();
     let pkg = Package::parse(&bytes).unwrap();
-    unrealizer_core::assets::ue5::skeleton::read_skeleton(&bytes, &pkg, None)
-        .unwrap()
-        .to_ir()
+    Some(
+        unrealizer_core::assets::ue5::skeleton::read_skeleton(&bytes, &pkg, None)
+            .unwrap()
+            .to_ir(),
+    )
 }
 
 fn bone_pos(s: &IrSkeleton, name: &str) -> [f32; 3] {
@@ -66,7 +66,10 @@ fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
 #[test]
 fn every_ut2004_female_is_mixable() {
     for name in ["MercFemaleA", "MercFemaleB", "NightFemaleA", "EgyptFemaleA"] {
-        let s = summarize(&female(name), &HashMap::new());
+        let Some(c) = female(name) else {
+            return;
+        };
+        let s = summarize(&c, &HashMap::new());
         assert!(s.missing_core.is_empty(), "{name}: {:?}", s.missing_core);
         for r in [
             BodyRegion::Head,
@@ -84,8 +87,9 @@ fn every_ut2004_female_is_mixable() {
 
 #[test]
 fn head_swap_between_ut2004_characters() {
-    let merc = female("MercFemaleB");
-    let egypt = female("EgyptFemaleA");
+    let (Some(merc), Some(egypt)) = (female("MercFemaleB"), female("EgyptFemaleA")) else {
+        return;
+    };
     let merc_summary = summarize(&merc, &HashMap::new());
     let egypt_summary = summarize(&egypt, &HashMap::new());
     let recipe = MixRecipe {
@@ -137,8 +141,9 @@ fn head_swap_between_ut2004_characters() {
 
 #[test]
 fn ut2004_body_rebinds_onto_ue5_skeleton() {
-    let merc = female("MercFemaleB");
-    let ue5 = ue5_skeleton();
+    let (Some(merc), Some(ue5)) = (female("MercFemaleB"), ue5_skeleton()) else {
+        return;
+    };
     let mut base = IrCharacter::new("female_common");
     base.skeleton = ue5.clone();
     let base = CharacterClosure::new(

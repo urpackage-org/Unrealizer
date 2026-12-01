@@ -1,9 +1,6 @@
 # Quick start
 
-Unrealizer opens the game files of Unreal-engine games (UT99, UT2004,
-Unreal Championship 2, UT3, the UT4 pre-alpha and UE5 projects) and turns
-characters, weapons, maps, textures and sounds into files that Blender, UE5
-and other tools open: glTF, FBX, PNG, WAV.
+Unrealizer opens the game files of classic Unreal Engine games (Unreal Gold, UT99 PC/PS2/Dreamcast, Unreal Championship 1 & 2, Unreal II, UT2004, and UT3 PC/PS3/Xbox 360) and turns characters, weapons, maps, textures, and sounds into glTF, FBX, PNG, WAV, or UT2004 static meshes. (UE4 and UE5 support is currently paused.)
 
 You need your own copy of the game. Unrealizer ships no game content; see
 [LEGAL.md](../LEGAL.md).
@@ -11,7 +8,7 @@ You need your own copy of the game. Unrealizer ships no game content; see
 ## 1. Get Unrealizer
 
 **Download** a prebuilt build from the
-[Releases](https://github.com/jf1shh/Unrealizer/releases) page. On Windows,
+[Releases](https://github.com/urpackage/Unrealizer/releases) page. On Windows,
 run the `...-windows-x86_64-setup.exe` installer (no admin prompt; it adds
 `unrealizer` to your PATH and the viewer to the Start menu). On Linux, unpack
 the `...-linux-x86_64.tar.gz` and run `./install.sh` (installs to
@@ -20,7 +17,7 @@ the `...-linux-x86_64.tar.gz` and run `./install.sh` (installs to
 **Or build it** with [Rust](https://rustup.rs) installed:
 
 ```
-git clone https://github.com/jf1shh/Unrealizer
+git clone https://github.com/urpackage/Unrealizer
 cd Unrealizer
 cargo build --release
 ```

@@ -369,7 +369,7 @@ mod tests {
         let log = "Analyzing...\n\
             C:\\UT2004\\MyMod\\Classes\\MyGun.uc(42) : Error, Bad or missing expression in 'If'\n\
             Error: C:\\UnrealTournament\\Foo\\Classes\\FooMut.uc(7) : Error, Unrecognized type 'Weapn'\n\
-            /home/u/MyMod/Classes/X.uc(3) : Warning, Unused local 'i'\n\
+            /opt/mods/MyMod/Classes/X.uc(3) : Warning, Unused local 'i'\n\
             Compile aborted due to errors.\n";
         let d = parse_diagnostics(log);
         assert_eq!(d.len(), 3);
@@ -380,7 +380,7 @@ mod tests {
         assert_eq!(d[1].class, "FooMut");
         assert_eq!(d[1].message, "Unrecognized type 'Weapn'");
         assert_eq!(d[2].severity, Severity::Warning);
-        assert_eq!(d[2].file, "/home/u/MyMod/Classes/X.uc");
+        assert_eq!(d[2].file, "/opt/mods/MyMod/Classes/X.uc");
     }
 
     #[test]

@@ -12,10 +12,8 @@ fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_unrealizer"))
 }
 
-fn asset(rel: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-assets")
-        .join(rel)
+fn asset(rel: &str) -> Option<PathBuf> {
+    unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), rel)
 }
 
 fn fresh_dir(name: &str) -> PathBuf {
@@ -27,23 +25,22 @@ fn fresh_dir(name: &str) -> PathBuf {
 
 /// A mod folder with two good packages (one as .uz2), an empty package, a
 /// truncated one, a UMOD archive and a readme saved as .utx.
-fn mock_mod(root: &Path) {
+fn mock_mod(root: &Path) -> Option<()> {
+    let icons = asset("ue2/ServerIcons.utx")?;
+    let steps = asset("ue2/PlayerFootSteps.uax")?;
+    let statics_path = asset("ue2/GeneralStatic.usx")?;
     std::fs::create_dir_all(root.join("Textures")).unwrap();
     std::fs::create_dir_all(root.join("Sounds")).unwrap();
     std::fs::create_dir_all(root.join("System")).unwrap();
-    std::fs::copy(
-        asset("ue2/ServerIcons.utx"),
-        root.join("Textures/ServerIcons.utx"),
-    )
-    .unwrap();
-    let sounds = std::fs::read(asset("ue2/PlayerFootSteps.uax")).unwrap();
+    std::fs::copy(icons, root.join("Textures/ServerIcons.utx")).unwrap();
+    let sounds = std::fs::read(steps).unwrap();
     std::fs::write(
         root.join("Sounds/PlayerFootSteps.uax.uz2"),
         uz2::compress(&sounds),
     )
     .unwrap();
     std::fs::write(root.join("System/Empty.u"), b"").unwrap();
-    let statics = std::fs::read(asset("ue2/GeneralStatic.usx")).unwrap();
+    let statics = std::fs::read(statics_path).unwrap();
     std::fs::write(root.join("Cut.usx"), &statics[..statics.len() / 3]).unwrap();
     let mut umod = vec![0u8; 100];
     umod.extend_from_slice(&0x9FE3_C5A3u32.to_le_bytes());
@@ -54,6 +51,7 @@ fn mock_mod(root: &Path) {
         b"Thanks for downloading my mod!\n".repeat(4),
     )
     .unwrap();
+    Some(())
 }
 
 fn report(out: &Path) -> serde_json::Value {
@@ -74,7 +72,10 @@ fn batch_converts_a_mod_folder_and_explains_bad_files() {
     let root = fresh_dir("mod");
     let src = root.join("MyMod");
     let out = root.join("out");
-    mock_mod(&src);
+    if mock_mod(&src).is_none() {
+        let _ = std::fs::remove_dir_all(&root);
+        return;
+    }
 
     let run = Command::new(bin())
         .args(["batch"])
@@ -121,11 +122,14 @@ fn batch_converts_a_mod_folder_and_explains_bad_files() {
 
 #[test]
 fn batch_check_reads_without_converting() {
+    let Some(alfa) = asset("ue1/AlfaFX.utx") else {
+        return;
+    };
     let root = fresh_dir("check");
     let out = root.join("out");
     let run = Command::new(bin())
         .args(["batch"])
-        .arg(asset("ue1/AlfaFX.utx"))
+        .arg(alfa)
         .arg("-o")
         .arg(&out)
         .arg("--check")

@@ -5,15 +5,17 @@
 
 use unrealizer_core::package::{EngineGeneration, Package};
 
-fn krall_cine() -> Vec<u8> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-assets/CH_Krall_Cine.upk");
-    std::fs::read(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
+fn krall_cine() -> Option<Vec<u8>> {
+    let path =
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "CH_Krall_Cine.upk")?;
+    Some(std::fs::read(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display())))
 }
 
 #[test]
 fn parses_real_ut3_package_tables() {
-    let bytes = krall_cine();
+    let Some(bytes) = krall_cine() else {
+        return;
+    };
     let pkg = Package::parse(&bytes).expect("parse CH_Krall_Cine.upk");
     assert_eq!(pkg.header.generation, EngineGeneration::Ue3);
     assert_eq!(pkg.header.version, 512);
@@ -30,7 +32,9 @@ fn parses_real_ut3_package_tables() {
 
 #[test]
 fn reads_real_ut3_skeletal_mesh() {
-    let bytes = krall_cine();
+    let Some(bytes) = krall_cine() else {
+        return;
+    };
     let pkg = Package::parse(&bytes).unwrap();
     let export = pkg
         .exports
@@ -61,7 +65,9 @@ fn reads_real_ut3_skeletal_mesh() {
 
 #[test]
 fn reads_real_ut3_compressed_animations() {
-    let bytes = krall_cine();
+    let Some(bytes) = krall_cine() else {
+        return;
+    };
     let pkg = Package::parse(&bytes).unwrap();
     let character = unrealizer_core::assets::ue3::read_character(&pkg, &bytes).unwrap();
     // Cine_runs: two Float96NoW-rotation sequences over 89 tracked bones.

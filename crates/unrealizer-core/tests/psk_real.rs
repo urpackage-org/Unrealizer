@@ -30,9 +30,13 @@ fn i(b: &[u8], at: usize) -> i32 {
 
 #[test]
 fn merc_female_a_psk_reads_back_exactly() {
+    let Some(package) =
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "HumanFemaleA.ukx")
+    else {
+        return;
+    };
     let src = SourceRef {
-        package: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-assets/HumanFemaleA.ukx"),
+        package,
         asset: Some("MercFemaleA".into()),
         ..Default::default()
     };

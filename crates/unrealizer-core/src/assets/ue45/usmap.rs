@@ -362,8 +362,13 @@ mod tests {
 
     #[test]
     fn reads_real_usmap_if_present() {
-        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-assets/ue5/cooked/Clay/Clay.usmap");
+        let Some(p) = crate::test_support::test_asset(
+            env!("CARGO_MANIFEST_DIR"),
+            "ue5/cooked/Clay/Clay.usmap",
+        ) else {
+            eprintln!("skipping: Clay.usmap not present");
+            return;
+        };
         if !p.is_file() {
             return;
         }

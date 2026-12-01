@@ -61,20 +61,10 @@ involved before releasing such a mod.
   their code must respect their license (UEViewer is MIT, CUE4Parse is
   GPL-3.0, SurrealEngine is zlib).
 
-## Before the repository goes public
+## Publishing a clean public tree
 
-The repository is private today and keeps real game samples for testing.
-These must be done before it is made public or a release is published:
+Development forks may hold local test fixtures in `test-assets/` that must never be pushed to a public repository:
 
-1. **Remove game files from the repository and its history.** `test-assets/`
-   holds 46 tracked files (about 61 MB) copied from the games. Deleting
-   them in a commit is not enough, because they stay in git history: rewrite
-   history (for example with `git filter-repo --path test-assets
-   --invert-paths`) or publish from a fresh repository, and keep the samples
-   in a local folder that tests read through an environment variable.
-2. **Make real-sample tests skip when that folder is absent.** Today they
-   fail instead (for example `crates/unrealizer-core/tests/mixer_real.rs`).
-3. **Keep converted files out of git.** As of 2026-12-01 no converted
-   asset (glTF, bin, TGA, WAV, uasset) is tracked outside `test-assets/`;
-   `.gitignore` already excludes stage outputs. Screenshots of renders, like
-   `docs/viewer/*.png`, are fine.
+1. **Exclude game files from public history.** Publish from a fresh clean single-commit export that strips `test-assets/`, internal notes, and agent files, then verify with a privacy scan before pushing.
+2. **Real-sample tests skip when fixtures are absent.** All tests reading `test-assets/` use `UNREALIZER_TEST_ASSETS` (or local `../../test-assets`) and skip cleanly when missing, so `cargo test --workspace` passes on clean public checkouts.
+3. **Keep converted files out of git.** No converted asset (glTF, bin, TGA, WAV, uasset) belongs in version control.

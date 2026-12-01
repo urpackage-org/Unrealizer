@@ -3,16 +3,16 @@
 use unrealizer_core::assets::{level, ue2};
 use unrealizer_core::package::Package;
 
-fn asset(name: &str) -> Vec<u8> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-assets")
-        .join(name);
-    std::fs::read(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
+fn asset(name: &str) -> Option<Vec<u8>> {
+    let path = unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), name)?;
+    Some(std::fs::read(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display())))
 }
 
 #[test]
 fn uc2_character_reads_with_animations() {
-    let bytes = asset("K_Female.ukx");
+    let Some(bytes) = asset("K_Female.ukx") else {
+        return;
+    };
     let pkg = Package::parse(&bytes).unwrap();
     let c = ue2::read_character_named(&pkg, &bytes, Some("NF_Body")).unwrap();
     assert_eq!(c.mesh.vertices.len(), 5140);
@@ -26,7 +26,9 @@ fn uc2_character_reads_with_animations() {
 
 #[test]
 fn every_uc2_mesh_in_k_female_reads() {
-    let bytes = asset("K_Female.ukx");
+    let Some(bytes) = asset("K_Female.ukx") else {
+        return;
+    };
     let pkg = Package::parse(&bytes).unwrap();
     let names: Vec<String> = pkg
         .exports
@@ -43,7 +45,9 @@ fn every_uc2_mesh_in_k_female_reads() {
 
 #[test]
 fn uc2_textures_decode() {
-    let bytes = asset("T_CharacterSkins.utx");
+    let Some(bytes) = asset("T_CharacterSkins.utx") else {
+        return;
+    };
     let pkg = Package::parse(&bytes).unwrap();
     let t = pkg.texture_by_name("NF_Body_Diffuse", &bytes).unwrap();
     let base = t.base().unwrap();
@@ -53,7 +57,9 @@ fn uc2_textures_decode() {
 
 #[test]
 fn uc2_map_reads_actors_and_strip_static_meshes() {
-    let bytes = asset("DM-Praxis.unr");
+    let Some(bytes) = asset("DM-Praxis.unr") else {
+        return;
+    };
     let pkg = Package::parse(&bytes).unwrap();
     let lvl = level::read_level(&pkg, &bytes).unwrap();
     assert!(!lvl.bsp.is_empty());
@@ -67,12 +73,16 @@ fn uc2_map_reads_actors_and_strip_static_meshes() {
 
 #[test]
 fn unreal2_textures_static_meshes_and_map() {
-    let bytes = asset("Glands.utx");
+    let Some(bytes) = asset("Glands.utx") else {
+        return;
+    };
     let pkg = Package::parse(&bytes).unwrap();
     let t = pkg.texture_by_name("MetlWall_U06B441_new", &bytes).unwrap();
     assert_eq!(t.base().unwrap().width, 512);
 
-    let bytes = asset("PD_Hell.un2");
+    let Some(bytes) = asset("PD_Hell.un2") else {
+        return;
+    };
     let pkg = Package::parse(&bytes).unwrap();
     let mesh = ue2::read_static_mesh(&pkg, &bytes).unwrap();
     assert!(mesh.vertices.len() > 100);
@@ -83,7 +93,9 @@ fn unreal2_textures_static_meshes_and_map() {
 
 #[test]
 fn uc1_texture_skips_the_empty_top_mip() {
-    let bytes = asset("uc1/AdriftML.utx");
+    let Some(bytes) = asset("uc1/AdriftML.utx") else {
+        return;
+    };
     let pkg = Package::parse(&bytes).unwrap();
     let t = ue2::read_texture(&pkg, &bytes).unwrap();
     let base = t.base().unwrap();

@@ -73,6 +73,7 @@ python3 -m unittest discover blender/tests    # Blender add-on CLI layer (blende
 cargo run -p unrealizer-cli -- mix <recipe.json> -o out-dir/ [--install <ue5-project>]  # character or weapon part mixer (prototype)
 cargo run -p unrealizer-cli -- weapon-info <pkg> [--class <C>|--asset <Mesh>]   # how a weapon splits into parts
 cargo run -p unrealizer-cli -- print <pkg|.gltf|recipe.json> [--anim A --frame N] [--height 120] [--base round] -o out.3mf  # 3D printing
+cargo run -p unrealizer-cli -- build-map <map.json> -o out-dir/ [--game ut99|ut2004]  # map builder: .t3d + glTF (docs/map-builder.md)
 cargo run -p unrealizer-cli -- games [<install-or-project-dir>...]   # detected installs + character install support
 cargo run -p unrealizer-cli -- recipe check <x.recipe.json>...      # shareable recipe ready to post? (docs/recipes)
 cargo run -p unrealizer-cli -- recipe gallery <dir> -o <dir>/index.html  # static gallery page of a recipe folder

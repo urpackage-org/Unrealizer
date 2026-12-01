@@ -185,6 +185,21 @@ enum Command {
         #[arg(long)]
         overwrite: bool,
     },
+    /// Build a map from a map project JSON (see docs/map-builder.md): writes
+    /// an UnrealEd .t3d for UT99/UT2004 and a glTF scene
+    BuildMap {
+        /// Map project JSON (as saved by the viewer's Map Builder)
+        project: Option<PathBuf>,
+        /// Start from the starter arena with this map name instead (e.g. DM-MyMap)
+        #[arg(long, conflicts_with = "project")]
+        starter: Option<String>,
+        /// Target game: ut99 or ut2004 (overrides the project's)
+        #[arg(long)]
+        game: Option<String>,
+        /// Output folder for <Map>.t3d, <Map>.map.json and the glTF scene
+        #[arg(short, long)]
+        output: PathBuf,
+    },
     /// Showcase render of an asset to PNG: pose, camera shot, background,
     /// lighting, effects and text (see docs/viewer/photo-mode.md)
     Render(commands::render::RenderArgs),
@@ -389,6 +404,18 @@ fn main() -> anyhow::Result<()> {
         }
         Command::Print(args) => commands::print::run(&args, cli.json),
         Command::Games { paths } => commands::games::run(&paths, cli.json),
+        Command::BuildMap {
+            project,
+            starter,
+            game,
+            output,
+        } => commands::build_map::run(
+            project.as_deref(),
+            starter.as_deref(),
+            game.as_deref(),
+            &output,
+            cli.json,
+        ),
         Command::Render(args) => commands::render::run(&args),
         Command::Script(ScriptCommand::Extract { package, output }) => {
             commands::script::extract(&package, &output)

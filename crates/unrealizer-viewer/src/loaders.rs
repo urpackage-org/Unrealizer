@@ -412,6 +412,7 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                 base_color: pbr.base_color_factor(),
                 texture,
                 masked: matches!(m.alpha_mode(), gltf::material::AlphaMode::Mask),
+                one_sided: false,
             }
         })
         .collect();

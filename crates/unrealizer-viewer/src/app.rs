@@ -10,6 +10,7 @@ use crate::anim::AnimPlayer;
 use crate::browser::{ContentTree, TreeEvent, TreeHighlight};
 use crate::builder::{BuilderEvent, CharacterBuilder};
 use crate::loaders::{self, PackageEntry};
+use crate::mapbuilder::{MapBuilder, MapEvent};
 use crate::photo::panel::{PhotoEvent, PhotoPanel};
 use crate::print_panel::{PrintAction, PrintPanel};
 use crate::scene::{Scene, ViewMesh};
@@ -43,6 +44,7 @@ struct LoadRequest {
 enum RightTab {
     Details,
     Builder,
+    Map,
     Photo,
     Weapons,
 }
@@ -62,6 +64,9 @@ pub struct ViewerApp {
     pub viewport: Viewport,
     pub player: AnimPlayer,
     pub builder: CharacterBuilder,
+    pub map_builder: MapBuilder,
+    /// The viewport shows the Map Builder's layout (keep the camera on edits).
+    map_shown: bool,
     pub photo: PhotoPanel,
     pub weapon_builder: WeaponBuilder,
     right_tab: RightTab,
@@ -96,6 +101,12 @@ impl ViewerApp {
             viewport: Viewport::default(),
             player: AnimPlayer::default(),
             builder: CharacterBuilder::default(),
+            map_builder: {
+                let mut m = MapBuilder::default();
+                m.refresh();
+                m
+            },
+            map_shown: false,
             photo: PhotoPanel::default(),
             weapon_builder: WeaponBuilder::default(),
             right_tab: RightTab::Details,
@@ -180,7 +191,7 @@ impl ViewerApp {
                             secs * 1000.0
                         ),
                     );
-                    self.scene.set_single(mesh);
+                    self.show_single(mesh);
                 }
                 Err(e) => self.log(LogLevel::Error, format!("{label}: {e:#}")),
             }
@@ -226,6 +237,10 @@ impl ViewerApp {
                     ui.menu_button("Tools", |ui| {
                         if ui.button("🔨 Character Builder").clicked() {
                             self.right_tab = RightTab::Builder;
+                        }
+                        if ui.button("🗺 Map Builder").clicked() {
+                            self.right_tab = RightTab::Map;
+                            self.map_builder.refresh();
                         }
                         if ui.button("📷 Photo Mode").clicked() {
                             self.right_tab = RightTab::Photo;
@@ -387,6 +402,12 @@ impl ViewerApp {
                             RightTab::Builder,
                             "🔨 Character Builder",
                         );
+                        if ui
+                            .selectable_value(&mut self.right_tab, RightTab::Map, "🗺 Map Builder")
+                            .clicked()
+                        {
+                            self.map_builder.refresh();
+                        }
                         ui.selectable_value(&mut self.right_tab, RightTab::Photo, "📷 Photo");
                         ui.selectable_value(
                             &mut self.right_tab,
@@ -403,6 +424,7 @@ impl ViewerApp {
                             .show(ui, |ui| match self.right_tab {
                                 RightTab::Details => self.details_body(ui),
                                 RightTab::Builder => self.builder_body(ui),
+                                RightTab::Map => self.map_body(ui),
                                 RightTab::Photo => self.photo_body(ui, frame),
                                 RightTab::Weapons => self.weapon_builder_body(ui),
                             });
@@ -437,8 +459,10 @@ impl ViewerApp {
     fn handle_builder_events(&mut self, events: Vec<BuilderEvent>) {
         for event in events {
             match event {
-                BuilderEvent::Show(mesh) => self.scene.set_single(*mesh),
+                BuilderEvent::Show(mesh) => self.show_single(*mesh),
                 BuilderEvent::ShowMany(models) => {
+                    self.map_shown = false;
+                    self.viewport.keep_camera = false;
                     self.scene.clear();
                     for (mesh, transform) in models {
                         self.scene.add(mesh, transform);
@@ -446,6 +470,40 @@ impl ViewerApp {
                 }
                 BuilderEvent::Info(text) => self.log(LogLevel::Ok, text),
                 BuilderEvent::Error(text) => self.log(LogLevel::Error, text),
+            }
+        }
+    }
+
+    /// Show one asset; the camera frames it.
+    fn show_single(&mut self, mesh: ViewMesh) {
+        self.map_shown = false;
+        self.viewport.keep_camera = false;
+        self.scene.set_single(mesh);
+    }
+
+    fn map_body(&mut self, ui: &mut egui::Ui) {
+        let selection = self
+            .selected
+            .as_ref()
+            .map(|s| (s.path.clone(), s.object.clone()));
+        let events = self.map_builder.ui(
+            ui,
+            selection.as_ref().map(|(p, o)| (p.as_path(), o.as_ref())),
+        );
+        for event in events {
+            match event {
+                MapEvent::Show(models) => {
+                    // Frame the layout when it first appears, then leave the
+                    // camera where the user put it while they edit.
+                    self.viewport.keep_camera = self.map_shown;
+                    self.map_shown = true;
+                    self.scene.clear();
+                    for (mesh, transform) in models {
+                        self.scene.add_shared(mesh, transform);
+                    }
+                }
+                MapEvent::Info(text) => self.log(LogLevel::Ok, text),
+                MapEvent::Error(text) => self.log(LogLevel::Error, text),
             }
         }
     }

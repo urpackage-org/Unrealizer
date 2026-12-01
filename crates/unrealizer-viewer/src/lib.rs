@@ -17,6 +17,7 @@ pub mod browser;
 pub mod builder;
 pub mod camera;
 pub mod loaders;
+pub mod mapbuilder;
 pub mod photo;
 pub mod print_panel;
 pub mod render;

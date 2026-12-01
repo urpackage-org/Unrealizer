@@ -37,6 +37,7 @@ cargo run -p unrealizer-cli -- pack-sound <a.wav b.ogg> --to ut99|ut2004 -o Pkg.
 cargo run -p unrealizer-cli -- mix <recipe.json> -o <out-dir> [--install <dir>]  # Character part mixer (docs/character-mixer.md); weapon recipes: docs/weapon-mixer.md
 cargo run -p unrealizer-cli -- weapon-info <pkg> [--class <C>|--asset <Mesh>]  # Weapon part split
 cargo run -p unrealizer-cli -- print <pkg|.gltf|recipe.json> [--anim A --frame N] [--height MM] [--base round] -o out.3mf  # 3D print (docs/3d-printing.md)
+cargo run -p unrealizer-cli -- build-map <map.json>|--starter DM-X -o <out-dir> [--game ut99|ut2004]  # Map builder -> UnrealEd .t3d + glTF (docs/map-builder.md)
 cargo run -p unrealizer-cli -- games [<dir>...]                  # Detected game installs + install support
 cargo run -p unrealizer-cli -- recipe check|gallery ...          # Shareable recipes (docs/recipes/README.md)
 cargo run -p unrealizer-cli -- batch <dir> -o <out-dir> [--check] [--search <dir>]  # Whole install/mod folder -> glTF/PNG/WAV + batch-report.json (docs/batch.md)

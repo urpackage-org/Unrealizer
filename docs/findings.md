@@ -300,6 +300,34 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
   folder. Soldier, Commando, FCommando, SGirl and Boss come out fully
   textured. Classes that set `MultiSkins`/`Skin` instead are honoured too.
 
+- **UT99 Dreamcast (`BOTPACK.U`, `DCEXTRA.U`, `DCTEX.UTX`, `DCMINITEX.UTX`,
+  `*.UNR`, `*.PVR`, `*.ADX`)**:
+  - `.UNR` maps (`DM_BARRICADE_DC`, `DOM_HOOD_DC`) are standard UE1 v69 packages
+    and convert directly; `*.DAT` (`ENTRY.DAT`, `DM_DECK16_DC.DAT`) are
+    interleaved linear-load streams (`UMOD` magic at offset 0 for `ENTRY.DAT`,
+    dependency headers injected mid-stream in `*_DC.DAT`).
+  - `.UTX` mipmaps store Sega PowerVR `PVRT` payloads (`VQ`, `VQ+Mipmaps`,
+    `Twiddled`, `Twiddled+Mipmaps`, `Rectangle` in `ARGB1555`, `RGB565`,
+    `ARGB4444`) with no `Format` property on the `UTexture` (`DCTEX.UTX`: 233,
+    `DCMINITEX.UTX`: 23, plus standalone `DCGAME.PVR`).
+  - Secret Level's `ULodMesh` leaves PC `Verts` and `Faces` empty and appends
+    five arrays: `TArray` strips (`mat, flags, first, count`), strip indices
+    (`u16`), compressed frame vertices (`u16` stream: bit 15 = 15-bit signed
+    5-bit delta `(dx, dy, dz)` from previous vertex in the same frame; bit 15
+    = 0 = 31-bit `(w0<<16)|w1` with `X = 10b*2, Y = 11b, Z = 10b`), `u32`
+    frame offsets, and strip `(u8 u, u8 v)` coordinates. Strip indices already
+    address `0..FrameVerts` directly (do not re-add `SpecialVerts`). Verified
+    all 257 meshes in `BOTPACK.U` convert cleanly, and closed-shell signed
+    volumes (`AutoML`, `Trans3loc`, `Flag1M`, `MedBox`) match positive PC
+    volumes.
+  - `DCEXTRA.U` `USound` prepends four zero bytes before a `RIFF/WAVE` header
+    using `wFormatTag = 0x0020` (Yamaha AICA 4-bit ADPCM); voice directories
+    (`VOICE*/`) contain standard CRI `.ADX` streams.
+- **UT99 PlayStation 2 (`PSX2SHIP.UMD`, `PSX2LINS.UMD`)**:
+  - `PSX2SHIP.UMD` is a standard UMOD container with 5 character `.utx` packages
+    (388 textures, row-major P8, no GS swizzle). `PSX2LINS.UMD` holds 57
+    `.lin` linear-load streams (`e0 fc 11 16` prefix).
+
 ## Weapons (UT99 / UT2004), 2026-12-01
 
 - UT2004 1st/3rd-person weapon meshes (`Animations/Weapons.ukx`) reference

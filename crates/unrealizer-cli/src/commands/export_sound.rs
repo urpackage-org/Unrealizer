@@ -18,6 +18,21 @@ pub fn run(
     all: bool,
     wav: bool,
 ) -> anyhow::Result<()> {
+    if sniff_header(package_path, 64).is_some_and(|h| audio::is_adx(&h)) {
+        if all {
+            bail!("--all applies to packages, not standalone .adx streams");
+        }
+        let raw_file = std::fs::read(package_path)
+            .with_context(|| format!("failed to read {}", package_path.display()))?;
+        let wav_bytes = audio::adx_to_wav(&raw_file)
+            .with_context(|| format!("failed to decode {}", package_path.display()))?;
+        let stem = package_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("sound");
+        let s = IrSound::new(stem, "ADX", wav_bytes);
+        return write_sound(&s, output, true);
+    }
     let (pkg, raw) = Package::open(package_path)
         .with_context(|| format!("failed to open {}", package_path.display()))?;
     let ubulk = std::fs::read(package_path.with_extension("ubulk")).ok();
@@ -67,8 +82,24 @@ fn has_ext(path: &Path, ext: &str) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case(ext))
 }
 
+fn sniff_header(path: &Path, len: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; len];
+    let n = f.read(&mut buf).ok()?;
+    buf.truncate(n);
+    Some(buf)
+}
+
 fn write_sound(s: &IrSound, dest: &Path, to_wav: bool) -> anyhow::Result<()> {
-    let bytes = if !to_wav || s.format == AudioFormat::Wav {
+    let bytes = if s.format == AudioFormat::Wav {
+        // Normalize Dreamcast AICA ADPCM WAVs to PCM even without --wav; other WAV tags pass through.
+        if to_wav || audio::is_aica_wav(&s.data) {
+            audio::to_wav(s)?
+        } else {
+            s.data.clone()
+        }
+    } else if !to_wav {
         s.data.clone()
     } else if s.format.is_tracker() {
         render_tracker(s)?

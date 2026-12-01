@@ -2,17 +2,19 @@ use std::path::Path;
 
 use anyhow::{anyhow, bail, Context};
 use unrealizer_core::assets;
+use unrealizer_core::codecs::texture::pvr;
 use unrealizer_core::export::texture as texture_export;
-use unrealizer_core::ir::IrTexture;
+use unrealizer_core::ir::{IrTexture, IrTextureMip};
 use unrealizer_core::package::{EngineGeneration, Package};
 
 /// Export a texture from a package to PNG/TGA/EXR.
 ///
 /// Without `object`, the first texture export is exported (UE1/UE2/UE4/UE5;
 /// UE3 requires an explicit export name or index). UE4/UE5 mips stored in a
-/// sibling `.ubulk` are read from it. With `--all`, every
-/// texture export is written as `<name>.png` into the `output` directory
-/// (UE1/UE2 only). `--mip` selects which mip level to write (0 = base).
+/// sibling `.ubulk` are read from it. Standalone Dreamcast `.pvr` images are
+/// decoded directly. With `--all`, every texture export is written as
+/// `<name>.png` into the `output` directory (UE1/UE2 only). `--mip` selects
+/// which mip level to write (0 = base).
 pub fn run(
     package_path: &Path,
     object: Option<&str>,
@@ -22,6 +24,26 @@ pub fn run(
 ) -> anyhow::Result<()> {
     if super::ue45::using_game() {
         let texture = super::ue45::read_texture(&super::ue45::load(package_path)?, object)?;
+        return write_mip(&texture, output, mip);
+    }
+    if sniff_header(package_path, 64).is_some_and(|h| pvr::is_pvr(&h)) {
+        if all {
+            bail!("--all applies to packages, not standalone .pvr images");
+        }
+        let data = std::fs::read(package_path)
+            .with_context(|| format!("failed to read {}", package_path.display()))?;
+        let (width, height, pixels) = pvr::decode_pvr(&data)
+            .with_context(|| format!("failed to decode {}", package_path.display()))?;
+        let name = package_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("texture");
+        let mut texture = IrTexture::new(name.to_string());
+        texture.push_mip(IrTextureMip {
+            width,
+            height,
+            pixels,
+        })?;
         return write_mip(&texture, output, mip);
     }
     let (package, raw) = Package::open(package_path)
@@ -63,6 +85,15 @@ pub fn run(
     };
 
     write_mip(&texture, output, mip)
+}
+
+fn sniff_header(path: &Path, len: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; len];
+    let n = f.read(&mut buf).ok()?;
+    buf.truncate(n);
+    Some(buf)
 }
 
 /// Writes one mip level as PNG/TGA/EXR (by `output`'s extension).

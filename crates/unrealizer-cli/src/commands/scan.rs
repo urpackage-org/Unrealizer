@@ -246,8 +246,24 @@ pub(crate) fn scan_file(path: &Path) -> anyhow::Result<FileReport> {
         }
         FileKind::LinearLoad => {
             report.advice.push(
-                "This is a console load stream (.lin): the bytes a PS2 or Xbox game read while loading a level. It is not a package. For Unreal Championship, the characters are in System/XBoxGame.umd instead: `unrealizer unpack` that file.".into(),
+                "This is a console load stream (.lin or Dreamcast .dat): the bytes a console game read while loading a level. For Unreal Championship, characters are in System/XBoxGame.umd; for UT99 PS2 skins are in PSX2SHIP.UMD; for UT99 Dreamcast use standalone .UNR/.U/.UTX/.PVR/.ADX files.".into(),
             );
+            return Ok(report);
+        }
+        FileKind::Pvr => {
+            report.games.push(catalog::info(Title::Ut99Dreamcast).name);
+            report.advice.push(format!(
+                "This is a Dreamcast PowerVR texture (.pvr). Export it to PNG:\n    unrealizer export-texture {p} -o {}.png",
+                path.file_stem().and_then(|s| s.to_str()).unwrap_or("texture")
+            ));
+            return Ok(report);
+        }
+        FileKind::Adx => {
+            report.games.push(catalog::info(Title::Ut99Dreamcast).name);
+            report.advice.push(format!(
+                "This is a CRI .adx audio stream. Export it to WAV:\n    unrealizer export-sound {p} -o {}.wav",
+                path.file_stem().and_then(|s| s.to_str()).unwrap_or("sound")
+            ));
             return Ok(report);
         }
         FileKind::Pak | FileKind::IoStore => {
@@ -432,7 +448,10 @@ fn describe_ext(ext: &str) -> Option<&'static str> {
         "uasset" => "UE4/UE5 assets",
         "umod" | "ut4mod" | "umd" => "containers (unpack first)",
         "gem" | "ugx" => "Unreal II Golem models",
-        "lin" => "console load streams",
+        "lin" | "dat" => "console load streams",
+        "pvr" => "Dreamcast PowerVR textures",
+        "adx" => "CRI audio streams",
+        "vgm" => "PS2 audio tracks",
         "pak" | "utoc" => "UE4/UE5 archives",
         "ka" => "Karma ragdolls",
         _ => return None,

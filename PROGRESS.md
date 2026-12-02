@@ -4,6 +4,12 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
+## v0.2.2 release (2026-12-02)
+
+- **Diagnostics, bug reporter, update checker & release helper**: rolling 5-session log files (`log_dir`), `TeeWriter` output log capture, `last-crash.txt` panic hook, PII redaction (`<local path>`, Windows/macOS/Linux homes, secrets), optional 64 KiB asset header snapshot, in-app Bug Reporter dialog + pre-filled GitHub issue URL builder (`app.rs`, `diagnostics.rs`), background `urpackage/Unrealizer` GitHub release checker (`updater.rs`), and deterministic `scripts/release-prep.py` version check/bump/staging helper.
+- **Cross-engine mixer & viewer animation fixes**: outward area-weighted smooth normals welded across UV seams for UE1/UE2/UC2 placeholder normals (`ir/mesh.rs`, `export/gltf.rs`), UE2/UE3 `load_source` sibling texture search & closure loading (`mixer/mod.rs`, `mixer/weapon/load.rs`), and glTF skin + animation track loading with `CubicSpline`/`Step` interpolation and safe zero-quaternion handling (`viewer/src/anim.rs`, `viewer/src/loaders.rs`).
+- **Documentation, screenshots & showcase recipe pack**: refreshed viewer screenshots (`docs/viewer/*.png`), 10 cross-engine showcase mixes (`5` UT2004+UT3 characters, `5` UT99+UT2004+UT3 weapons) with shareable `.recipe.json` files and 1920x1080 renders, plus generated example gallery (`docs/recipes/examples/index.html`).
+
 ## v0.2.1 release (2026-12-02)
 
 - UT2004 & UE2 material graph support (`Shader`, `FinalBlend`, `Combiner`, `ColorModifier`, `ConstantColor`, `FadeColor`, `TexModifier`s, `MaterialSwitch`, `MaterialSequence`, `ScriptedTexture`, `Cubemap`) across cross-package `.utx`/`.usx`/`.ukx` references.

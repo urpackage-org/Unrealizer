@@ -48,10 +48,12 @@ tar -C "$src" -cf - \
   --exclude='scripts/audit_chars_weapons.py' \
   --exclude='scripts/e2e' \
   --exclude='scripts/monitor_release.py' \
+  --exclude='scripts/release-prep.py' \
   --exclude='scripts/run_e2e_suite.py' \
   --exclude='scripts/stage-public-release.sh' \
   --exclude='scripts/sync_project_canon.py' \
   --exclude='scripts/sync-test-assets.sh' \
+  --exclude='scripts/tests' \
   . | tar -C "$dest" -xf -
 
 PUBLIC_AUTHOR_NAME="${PUBLIC_AUTHOR_NAME:-urpackage}"

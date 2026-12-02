@@ -563,8 +563,11 @@ impl ViewportRenderer {
                 cache: None,
             })
         };
-        let mesh_pipeline =
-            make_mesh_pipeline("mesh", wgpu::BlendState::ALPHA_BLENDING, surface_depth.clone());
+        let mesh_pipeline = make_mesh_pipeline(
+            "mesh",
+            wgpu::BlendState::ALPHA_BLENDING,
+            surface_depth.clone(),
+        );
         let alpha_depth = wgpu::DepthStencilState {
             bias: surface_depth.bias,
             ..depth(false, wgpu::CompareFunction::LessEqual)
@@ -999,7 +1002,9 @@ impl ViewportRenderer {
                         if count == 0 {
                             continue;
                         }
-                        if let Some((bind, mode)) = m.materials.get(material).or(m.materials.first()) {
+                        if let Some((bind, mode)) =
+                            m.materials.get(material).or(m.materials.first())
+                        {
                             if matches!(mode, BlendMode::Opaque | BlendMode::Masked) {
                                 pass.set_bind_group(2, bind, &[]);
                                 pass.draw_indexed(start..start + count, 0, 0..1);

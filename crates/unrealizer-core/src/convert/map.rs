@@ -388,12 +388,7 @@ pub fn resolve_ue3_material_export(
     if pkg.header.generation != EngineGeneration::Ue3 {
         return None;
     }
-    let res = resolve_ue3_material_in(
-        None,
-        ObjectRef::Export(index as u32),
-        (pkg, data),
-        search,
-    );
+    let res = resolve_ue3_material_in(None, ObjectRef::Export(index as u32), (pkg, data), search);
     Some(res)
 }
 
@@ -494,7 +489,8 @@ pub(crate) fn resolve_ue3_material_in(
         let Some(pr) = parent_ref else {
             break;
         };
-        let Some(next_loc) = locate(cur_owner.as_deref(), ObjectRef::from_raw(pr), map, search) else {
+        let Some(next_loc) = locate(cur_owner.as_deref(), ObjectRef::from_raw(pr), map, search)
+        else {
             break;
         };
         cur_owner = next_loc.0;
@@ -521,22 +517,23 @@ pub(crate) fn resolve_ue3_material_in(
         merged = h.clone().with_parent(&merged);
     }
 
-    let mut first_tex_for = |pick: fn(&Ue3MaterialInfo) -> Option<i32>| -> (Option<String>, Option<IrTexture>) {
-        for (owner, h) in &hops {
-            if let Some(raw_ref) = pick(h) {
-                let (lbl, tex) = decode_ue3_texture_ref(
-                    owner.as_deref(),
-                    ObjectRef::from_raw(raw_ref),
-                    map,
-                    search,
-                );
-                if tex.is_some() || lbl.is_some() {
-                    return (lbl, tex);
+    let mut first_tex_for =
+        |pick: fn(&Ue3MaterialInfo) -> Option<i32>| -> (Option<String>, Option<IrTexture>) {
+            for (owner, h) in &hops {
+                if let Some(raw_ref) = pick(h) {
+                    let (lbl, tex) = decode_ue3_texture_ref(
+                        owner.as_deref(),
+                        ObjectRef::from_raw(raw_ref),
+                        map,
+                        search,
+                    );
+                    if tex.is_some() || lbl.is_some() {
+                        return (lbl, tex);
+                    }
                 }
             }
-        }
-        (None, None)
-    };
+            (None, None)
+        };
 
     let (diff_label, mut diffuse) = match first_tex_for(|h| h.diffuse_ref) {
         (None, None) => first_tex_for(|h| h.emissive_ref),

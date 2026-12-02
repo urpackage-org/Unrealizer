@@ -121,7 +121,9 @@ pub fn read_material_info_single(
     data: &[u8],
     reference: i32,
 ) -> Option<Ue3MaterialInfo> {
-    let export_idx = usize::try_from(reference).ok().and_then(|u| u.checked_sub(1))?;
+    let export_idx = usize::try_from(reference)
+        .ok()
+        .and_then(|u| u.checked_sub(1))?;
     let export = pkg.exports.get(export_idx)?;
     let class = export_class_name(pkg, export);
     let is_instance = class.eq_ignore_ascii_case("MaterialInstanceConstant")
@@ -349,19 +351,15 @@ impl Channel {
     }
 }
 
-fn pick_instance_param(
-    pkg: &Package,
-    params: &[(String, i32)],
-    channel: Channel,
-) -> Option<i32> {
+fn pick_instance_param(pkg: &Package, params: &[(String, i32)], channel: Channel) -> Option<i32> {
     let matched = match channel {
         Channel::Diffuse => params.iter().find(|(n, tex)| {
             let nl = n.to_ascii_lowercase();
             nl.contains("diffuse") || nl.contains("basecolor") || channel.looks_like(pkg, *tex)
         }),
-        Channel::Normal => params
-            .iter()
-            .find(|(n, tex)| n.to_ascii_lowercase().contains("normal") || channel.looks_like(pkg, *tex)),
+        Channel::Normal => params.iter().find(|(n, tex)| {
+            n.to_ascii_lowercase().contains("normal") || channel.looks_like(pkg, *tex)
+        }),
         Channel::Emissive => params.iter().find(|(n, tex)| {
             let nl = n.to_ascii_lowercase();
             nl.contains("emissive") || nl.contains("glow") || channel.looks_like(pkg, *tex)
@@ -446,7 +444,9 @@ fn channel_ref(
     if depth > MAX_DEPTH {
         return None;
     }
-    let export_idx = usize::try_from(reference).ok().and_then(|u| u.checked_sub(1))?;
+    let export_idx = usize::try_from(reference)
+        .ok()
+        .and_then(|u| u.checked_sub(1))?;
     let export = pkg.exports.get(export_idx)?;
     let class = export_class_name(pkg, export);
     let bytes = export_bytes(pkg, data, reference)?;
@@ -566,7 +566,9 @@ fn texture_parameters(pkg: &Package, payload: &[u8]) -> Vec<(String, i32)> {
 }
 
 pub(super) fn export_bytes<'a>(pkg: &Package, data: &'a [u8], reference: i32) -> Option<&'a [u8]> {
-    let export_idx = usize::try_from(reference).ok().and_then(|u| u.checked_sub(1))?;
+    let export_idx = usize::try_from(reference)
+        .ok()
+        .and_then(|u| u.checked_sub(1))?;
     let export = pkg.exports.get(export_idx)?;
     let start = export.serial_offset.max(0) as usize;
     data.get(start..start + export.serial_size.max(0) as usize)
@@ -703,22 +705,22 @@ mod tests {
     #[test]
     fn reads_blend_two_sided_cutoff_unlit_and_mic_inheritance() {
         let names = vec![
-            "None".into(),                                // 0
-            "Material".into(),                            // 1
-            "MaterialInstanceConstant".into(),            // 2
-            "ByteProperty".into(),                        // 3
-            "BoolProperty".into(),                        // 4
-            "FloatProperty".into(),                       // 5
-            "ObjectProperty".into(),                      // 6
-            "BlendMode".into(),                           // 7
-            "TwoSided".into(),                            // 8
-            "OpacityMaskClipValue".into(),                // 9
-            "LightingModel".into(),                       // 10
-            "Parent".into(),                              // 11
-            "StructProperty".into(),                      // 12
-            "BasePropertyOverrides".into(),               // 13
+            "None".into(),                                  // 0
+            "Material".into(),                              // 1
+            "MaterialInstanceConstant".into(),              // 2
+            "ByteProperty".into(),                          // 3
+            "BoolProperty".into(),                          // 4
+            "FloatProperty".into(),                         // 5
+            "ObjectProperty".into(),                        // 6
+            "BlendMode".into(),                             // 7
+            "TwoSided".into(),                              // 8
+            "OpacityMaskClipValue".into(),                  // 9
+            "LightingModel".into(),                         // 10
+            "Parent".into(),                                // 11
+            "StructProperty".into(),                        // 12
+            "BasePropertyOverrides".into(),                 // 13
             "MaterialInstanceBasePropertyOverrides".into(), // 14
-            "bOverride_BlendMode".into(),                 // 15
+            "bOverride_BlendMode".into(),                   // 15
         ];
 
         // Export 1: Material (Masked, TwoSided, clip=0.25, MLM_Unlit byte 2)
@@ -739,7 +741,7 @@ mod tests {
 
         let mut mic_bytes = vec![0u8; 4]; // NetIndex
         push_tag(&mut mic_bytes, 11, 6, 4, &1i32.to_le_bytes()); // Parent = Export 1
-        // StructProperty carries StructName after array_index.
+                                                                 // StructProperty carries StructName after array_index.
         let mut s_hdr = Vec::new();
         s_hdr.extend_from_slice(&14i32.to_le_bytes());
         s_hdr.extend_from_slice(&0i32.to_le_bytes());

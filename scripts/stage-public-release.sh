@@ -32,6 +32,7 @@ tar -C "$src" -cf - \
   --exclude='.canon_sync' \
   --exclude='.unrealizer-scratch' \
   --exclude='.worktrees' \
+  --exclude='work' \
   --exclude='_config' \
   --exclude='import' \
   --exclude='stages' \
@@ -44,6 +45,10 @@ tar -C "$src" -cf - \
   --exclude='docs/agents' \
   --exclude='docs/superpowers' \
   --exclude='scripts/ask_canon.sh' \
+  --exclude='scripts/audit_chars_weapons.py' \
+  --exclude='scripts/e2e' \
+  --exclude='scripts/monitor_release.py' \
+  --exclude='scripts/run_e2e_suite.py' \
   --exclude='scripts/stage-public-release.sh' \
   --exclude='scripts/sync_project_canon.py' \
   --exclude='scripts/sync-test-assets.sh' \

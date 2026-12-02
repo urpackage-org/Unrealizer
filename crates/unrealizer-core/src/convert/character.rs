@@ -229,7 +229,11 @@ pub fn load_ue3_closure(
             }
             .into(),
         });
-        let norm_tex = closure.normal_textures.get(i).and_then(|n| n.as_ref()).cloned();
+        let norm_tex = closure
+            .normal_textures
+            .get(i)
+            .and_then(|n| n.as_ref())
+            .cloned();
         let mut material = translate_legacy_to_pbr(
             &format!("slot_{i}_{mat_name}"),
             resolved.clone(),

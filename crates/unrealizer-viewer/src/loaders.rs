@@ -834,12 +834,14 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
                     }) {
                         let dirs = unrealizer_core::convert::map::default_search_dirs(path, &[]);
                         let mut search = unrealizer_core::convert::map::PackageSearch::new(dirs);
-                        if let Some(res) = unrealizer_core::convert::map::resolve_ue2_material_export(
-                            &pkg,
-                            &data,
-                            idx,
-                            &mut search,
-                        ) {
+                        if let Some(res) =
+                            unrealizer_core::convert::map::resolve_ue2_material_export(
+                                &pkg,
+                                &data,
+                                idx,
+                                &mut search,
+                            )
+                        {
                             let summary = res.summary.clone();
                             if let Some(tex) = res.diffuse.or(res.emissive) {
                                 let mut vt = view_texture_from_ir(
@@ -1145,17 +1147,10 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
                 Ok(mut c) => {
                     let dirs = unrealizer_core::convert::map::default_search_dirs(path, &[]);
                     unrealizer_core::convert::character::resolve_ue2_slots_from_search(
-                        &mut c,
-                        &pkg,
-                        &data,
-                        &dirs,
+                        &mut c, &pkg, &data, &dirs,
                     );
-                    let mut view = from_character(
-                        &c.character,
-                        AssetKind::Character,
-                        source,
-                        &c.textures,
-                    );
+                    let mut view =
+                        from_character(&c.character, AssetKind::Character, source, &c.textures);
                     view.apply_ir_materials(&c.materials, &c.textures);
                     Ok(view)
                 }
@@ -1183,12 +1178,8 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
                 Ok(mut c) => {
                     let dirs = unrealizer_core::convert::map::default_search_dirs(path, &[]);
                     resolve_ue3_slots_from_search(&mut c, &pkg, &data, &dirs);
-                    let mut view = from_character(
-                        &c.character,
-                        AssetKind::Character,
-                        source,
-                        &c.textures,
-                    );
+                    let mut view =
+                        from_character(&c.character, AssetKind::Character, source, &c.textures);
                     view.apply_ir_materials(&c.materials, &c.textures);
                     Ok(view)
                 }
@@ -1221,7 +1212,12 @@ fn load_ue2_static(
     let mut search = PackageSearch::new(default_search_dirs(path, &[]));
     let closure = load_static_mesh(pkg, data, &sm_export.object_name, &mut search)
         .with_context(|| format!("failed to load StaticMesh {}", sm_export.object_name))?;
-    let mut view = ViewMesh::from_ir(&closure.mesh, AssetKind::StaticMesh, source, &closure.textures);
+    let mut view = ViewMesh::from_ir(
+        &closure.mesh,
+        AssetKind::StaticMesh,
+        source,
+        &closure.textures,
+    );
     view.apply_ir_materials(&closure.materials, &closure.textures);
     Ok(view)
 }

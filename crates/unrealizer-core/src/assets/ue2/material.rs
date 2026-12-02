@@ -372,7 +372,14 @@ fn eval_inner(
 /// A plain `Texture` leaf.
 fn eval_texture(cx: &mut Cx<'_>, obj: &Obj) -> Option<ResolvedUe2Material> {
     let tex = obj.texture.clone()?;
-    let material = translate_legacy_to_pbr(&obj.name, Some(tex.clone()), None, None, cx.poly_flags, false);
+    let material = translate_legacy_to_pbr(
+        &obj.name,
+        Some(tex.clone()),
+        None,
+        None,
+        cx.poly_flags,
+        false,
+    );
     Some(ResolvedUe2Material {
         material,
         diffuse: Some(tex),
@@ -450,7 +457,8 @@ fn eval_shader(
     } else if let Some(glow) = si.as_ref().and_then(|s| s.diffuse.as_ref()) {
         let mask = sim.as_ref().and_then(|m| m.diffuse.as_ref());
         if let Some(tex) = mask_emissive(glow, mask, &obj.name) {
-            res.material.attach_ir_texture(MaterialTextureRole::EmissiveMap, &tex);
+            res.material
+                .attach_ir_texture(MaterialTextureRole::EmissiveMap, &tex);
             res.material.emissive_color = [1.0; 4];
             res.emissive = Some(tex);
             summary += " +SelfIllumination";
@@ -459,7 +467,8 @@ fn eval_shader(
 
     if let Some(op) = o.as_ref().and_then(|o| o.diffuse.as_ref()) {
         if let Some(tex) = composite_opacity(diffuse.as_ref(), op, &obj.name) {
-            res.material.attach_ir_texture(MaterialTextureRole::OpacityMap, op);
+            res.material
+                .attach_ir_texture(MaterialTextureRole::OpacityMap, op);
             diffuse = Some(tex);
             res.opacity_texture = Some(op.clone());
             summary += " +Opacity";
@@ -467,7 +476,8 @@ fn eval_shader(
     }
     let saved_alpha_tint = res.material.base_color_tint[3];
     if let Some(tex) = &diffuse {
-        res.material.attach_ir_texture(MaterialTextureRole::BaseColor, tex);
+        res.material
+            .attach_ir_texture(MaterialTextureRole::BaseColor, tex);
     }
     res.material.base_color_tint[3] = saved_alpha_tint;
     res.diffuse = diffuse;
@@ -559,12 +569,18 @@ fn eval_color_modifier(
     if inner.is_none() {
         res.diffuse = solid_texture(&obj.name, [255; 4]);
         if let Some(t) = &res.diffuse {
-            res.material.attach_ir_texture(MaterialTextureRole::BaseColor, t);
+            res.material
+                .attach_ir_texture(MaterialTextureRole::BaseColor, t);
         }
     }
     let f = |c: u8| c as f32 / 255.0;
     let t = &mut res.material.base_color_tint;
-    *t = [t[0] * f(color[0]), t[1] * f(color[1]), t[2] * f(color[2]), t[3]];
+    *t = [
+        t[0] * f(color[0]),
+        t[1] * f(color[1]),
+        t[2] * f(color[2]),
+        t[3],
+    ];
     if obj.bool("AlphaBlend") {
         t[3] *= f(color[3]);
         set_blend(&mut res.material, BlendMode::Translucent);
@@ -590,7 +606,8 @@ fn eval_constant_color(obj: &Obj, prop: &str) -> Option<ResolvedUe2Material> {
     let mut res = start(obj, None);
     // White texture, color carried by the tint so it is applied exactly once.
     let tex = solid_texture(&obj.name, [255; 4])?;
-    res.material.attach_ir_texture(MaterialTextureRole::BaseColor, &tex);
+    res.material
+        .attach_ir_texture(MaterialTextureRole::BaseColor, &tex);
     res.material.base_color_tint = [
         color[0] as f32 / 255.0,
         color[1] as f32 / 255.0,
@@ -632,14 +649,22 @@ fn eval_combiner(
     let t1 = m1.as_ref().and_then(|m| m.diffuse.as_ref());
     let t2 = m2.as_ref().and_then(|m| m.diffuse.as_ref());
     let tm = mask.as_ref().and_then(|m| m.diffuse.as_ref());
-    let tint1 = m1.as_ref().map(|m| m.material.base_color_tint).unwrap_or([1.0; 4]);
-    let tint2 = m2.as_ref().map(|m| m.material.base_color_tint).unwrap_or([1.0; 4]);
+    let tint1 = m1
+        .as_ref()
+        .map(|m| m.material.base_color_tint)
+        .unwrap_or([1.0; 4]);
+    let tint2 = m2
+        .as_ref()
+        .map(|m| m.material.base_color_tint)
+        .unwrap_or([1.0; 4]);
 
     let (tex, note) = match (t1, t2) {
         (Some(a), Some(b)) => {
             res.material.base_color_tint = [1.0; 4];
             (
-                combine(a, b, tint1, tint2, tm, color_op, alpha_op, invert, gain, &obj.name),
+                combine(
+                    a, b, tint1, tint2, tm, color_op, alpha_op, invert, gain, &obj.name,
+                ),
                 "composited",
             )
         }
@@ -654,7 +679,8 @@ fn eval_combiner(
     res.diffuse = tex;
     let saved_alpha_tint = res.material.base_color_tint[3];
     if let Some(t) = &res.diffuse {
-        res.material.attach_ir_texture(MaterialTextureRole::BaseColor, t);
+        res.material
+            .attach_ir_texture(MaterialTextureRole::BaseColor, t);
     }
     res.material.base_color_tint[3] = saved_alpha_tint;
     res.summary = format!(
@@ -731,7 +757,13 @@ fn scalar_mask(px: &[u8]) -> Vec<f32> {
     let use_alpha = chunks.iter().any(|p| p[3] < 255);
     chunks
         .iter()
-        .map(|p| if use_alpha { p[3] as f32 / 255.0 } else { luminance(p) })
+        .map(|p| {
+            if use_alpha {
+                p[3] as f32 / 255.0
+            } else {
+                luminance(p)
+            }
+        })
         .collect()
 }
 
@@ -756,7 +788,12 @@ pub(crate) fn composite_opacity(
         })
         .collect();
     let rs = resample(&mask_px, ow, oh, w, h);
-    for (dst, m) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(rs.as_chunks::<4>().0) {
+    for (dst, m) in rgba
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(rs.as_chunks::<4>().0)
+    {
         dst[3] = m[0];
     }
     let tex_name = match diffuse {
@@ -772,7 +809,12 @@ fn mask_emissive(glow: &IrTexture, mask: Option<&IrTexture>, name: &str) -> Opti
     let mut out = px.to_vec();
     if let Some((mw, mh, mpx)) = mask.and_then(base_px) {
         let rs = resample(mpx, mw, mh, w, h);
-        for (dst, m) in out.as_chunks_mut::<4>().0.iter_mut().zip(rs.as_chunks::<4>().0) {
+        for (dst, m) in out
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(rs.as_chunks::<4>().0)
+        {
             let l = luminance(m);
             for c in &mut dst[..3] {
                 *c = (*c as f32 * l).round() as u8;
@@ -807,7 +849,9 @@ fn combine(
     let (w, h) = (aw.max(bw), ah.max(bh));
     let p1 = resample(pa, aw, ah, w, h);
     let p2 = resample(pb, bw, bh, w, h);
-    let mask_px = mask.and_then(base_px).map(|(mw, mh, mp)| resample(mp, mw, mh, w, h));
+    let mask_px = mask
+        .and_then(base_px)
+        .map(|(mw, mh, mp)| resample(mp, mw, mh, w, h));
     let mask_scalar = mask_px.as_deref().map(scalar_mask);
 
     let mut out = vec![0u8; w * h * 4];
@@ -825,7 +869,9 @@ fn combine(
         };
         let (c1, a1) = px(&p1, tint1);
         let (c2, a2) = px(&p2, tint2);
-        let m = mask_scalar.as_ref().map(|s| if invert { 1.0 - s[i] } else { s[i] });
+        let m = mask_scalar
+            .as_ref()
+            .map(|s| if invert { 1.0 - s[i] } else { s[i] });
         let mm = m.unwrap_or(1.0);
         let mc = mask_px.as_deref().map(|s| px(s, [1.0; 4]).0);
 
@@ -859,10 +905,10 @@ fn combine(
 mod tests {
     use super::*;
     use crate::codecs::texture::TEXF_RGBA8;
+    use crate::package::EngineGeneration;
     use crate::package::{
         ExportEntry, ImportEntry, NameTableEntry, PackageHeader, PACKAGE_FILE_TAG,
     };
-    use crate::package::EngineGeneration;
 
     /// Compact index for small |values| (< 64).
     fn ci(v: i32) -> u8 {
@@ -894,10 +940,14 @@ mod tests {
         }
 
         fn add(&mut self, class: &str, name: &str, props: Vec<u8>) -> i32 {
-            let ci_idx = self.classes.iter().position(|c| c == class).unwrap_or_else(|| {
-                self.classes.push(class.into());
-                self.classes.len() - 1
-            });
+            let ci_idx = self
+                .classes
+                .iter()
+                .position(|c| c == class)
+                .unwrap_or_else(|| {
+                    self.classes.push(class.into());
+                    self.classes.len() - 1
+                });
             self.exports.push((ci_idx, name.into(), props));
             self.exports.len() as i32 // raw 1-based object ref
         }
@@ -1024,7 +1074,11 @@ mod tests {
     }
 
     impl Ue2PackageResolver for TestResolver {
-        fn resolve_ref(&mut self, _: Option<&str>, _: ObjectRef) -> Option<(Option<String>, usize)> {
+        fn resolve_ref(
+            &mut self,
+            _: Option<&str>,
+            _: ObjectRef,
+        ) -> Option<(Option<String>, usize)> {
             None
         }
         fn get_package(&mut self, _: Option<&str>) -> Option<(&Package, &[u8])> {
@@ -1038,7 +1092,9 @@ mod tests {
     }
 
     fn px0(t: &Option<IrTexture>) -> [u8; 4] {
-        t.as_ref().unwrap().base().unwrap().pixels[..4].try_into().unwrap()
+        t.as_ref().unwrap().base().unwrap().pixels[..4]
+            .try_into()
+            .unwrap()
     }
 
     #[test]
@@ -1061,7 +1117,10 @@ mod tests {
         let mut b = Builder::default();
         let t = b.texture("T", [10, 20, 30, 255], false);
         assert_eq!(
-            run(b, t, crate::ir::material::PF_MASKED).unwrap().material.blend_mode,
+            run(b, t, crate::ir::material::PF_MASKED)
+                .unwrap()
+                .material
+                .blend_mode,
             BlendMode::Masked
         );
     }
@@ -1331,7 +1390,10 @@ mod tests {
         let mut b = Builder::default();
         let p = [b.color("Color1", [0, 0, 255, 255])];
         let c = b.mat("FadeColor", "FC", &p);
-        assert_eq!(run(b, c, 0).unwrap().material.base_color_tint, [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(
+            run(b, c, 0).unwrap().material.base_color_tint,
+            [0.0, 0.0, 1.0, 1.0]
+        );
     }
 
     #[test]

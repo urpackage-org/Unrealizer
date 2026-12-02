@@ -4,6 +4,12 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
+## v0.2.1 release (2026-12-02)
+
+- UT2004 & UE2 material graph support (`Shader`, `FinalBlend`, `Combiner`, `ColorModifier`, `ConstantColor`, `FadeColor`, `TexModifier`s, `MaterialSwitch`, `MaterialSequence`, `ScriptedTexture`, `Cubemap`) across cross-package `.utx`/`.usx`/`.ukx` references.
+- Alpha and texture decoding fixes: DXT5/BC3 alpha interpolation rounding, DXT3/DXT5 opaque color palettes, UE2 `bMasked`/`bAlphaTexture`/`bTwoSided`, and `TEXF_P8` masked/zero-alpha palette handling.
+- 3D viewer & glTF export upgrades: opaque/masked, translucent, additive, and modulate render passes with `alpha_cutoff` and unlit shading, `alphaCutoff`/`doubleSided`/`emissiveTexture` glTF export, plus UE1 `PF_UNLIT`, Unreal II `.gem` shader flags, UT3 material blend/clip/unlit support, and UE4/UE5 `OpacityMaskClipValue`/`MSM_Unlit`/`BasePropertyOverrides`.
+
 ## v0.2.0 release (2026-12-02)
 
 - Full cooked UE4 support (plus early UE5 readers), Blender add-on updates, and `.pak`/`.utoc` tree browsing.

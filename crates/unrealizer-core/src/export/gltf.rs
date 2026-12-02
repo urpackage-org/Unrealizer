@@ -1220,7 +1220,11 @@ impl Document {
                         am,
                         (am == "MASK").then_some(m.alpha_cutoff),
                         m.two_sided,
-                        [m.emissive_color[0], m.emissive_color[1], m.emissive_color[2]],
+                        [
+                            m.emissive_color[0],
+                            m.emissive_color[1],
+                            m.emissive_color[2],
+                        ],
                         m.unlit,
                         m.emissive_map.is_some(),
                     )
@@ -1443,7 +1447,10 @@ mod tests {
 
         assert_eq!(mats[1]["alphaMode"], "OPAQUE");
         assert!(mats[1].get("alphaCutoff").is_none());
-        assert_eq!(mats[1]["emissiveFactor"], serde_json::json!([1.0, 1.0, 1.0]));
+        assert_eq!(
+            mats[1]["emissiveFactor"],
+            serde_json::json!([1.0, 1.0, 1.0])
+        );
         assert!(mats[1]["emissiveTexture"]["index"].is_number());
 
         // Lit shader with separate emissive_map must not reuse base_color_texture as emissiveTexture.

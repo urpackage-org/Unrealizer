@@ -4,20 +4,31 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
-## UE4/UE5 games (2026-12-01, PR #56)
+## v0.2.0 release (2026-12-02)
 
-Reads `.pak` v1-v11 and IoStore/zen archives (`--game`, `--aes-key`), and unversioned
-cooked files (`--ue`, `--usmap`). Converts static meshes, skeletal meshes (skeleton and
-skin weights), Texture2D and `.umap` static mesh placements to glTF/PNG, through
-`export-mesh`, `export-texture`, `scan`, `batch`, `convert` and the viewer. Checked on
-repak's 48 sample paks, UE5.1 Clay meshes and textures, a UE4.18 Code Vein skeletal mesh
-and a UE4 Bloodstained map (211 placements). Still open:
-- Animations. There are no real AnimSequence samples yet.
-- Instanced meshes and landscape in maps.
-- Materials.
-- A check on UT4's own paks.
+- Full cooked UE4 support (plus early UE5 readers), Blender add-on updates, and `.pak`/`.utoc` tree browsing.
+- Desktop viewer upgrade: double-click image/audio/UnrealScript/text viewers and editors, 5 persistent UI themes (`Slate`, `Light`, `Warm Paper`, `High Contrast`, `Unreal Dark`), 7 viewport backdrops + custom color picker, bright studio lighting presets with camera fill light, exposure slider, `Clay` shading mode, and background-adaptive grid/overlays.
+- Full-corpus fixes & E2E verification across all 7 installed Unreal games (`478/478` maps, `426/426` static mesh packages including UC2 `v140`, `416/416` texture packages / `17,088` PNGs including UC2 `TEXF_V8U8`/`TEXF_L6V5U5`/`TEXF_V16U16`/`TEXF_A8`/`TEXF_R5G6B5`, `318/318` audio packages / `13,121` clips, `9/9` workflows, UT3 StaticMesh `print`/`render`, UE4/5 `export-texture --all`, and `1,270` PC characters & weapons).
+
+## UE4/UE5 games (2026-12-01, full UE4 support milestones 1–5)
+
+Reads `.pak` v1-v11 (with natural patch sorting) and IoStore/zen archives (`--game`, `--aes-key`),
+plus unversioned cooked files (`--ue`, `--usmap`, and automatic UT4 `4.16/4.15` hybrid detection).
+Converts static meshes, skeletal meshes, cooked `USkeleton` + `UAnimSequence` (`--anim`),
+`Material`/`MaterialInstanceConstant` PBR parameters & textures, `USoundWave` audio (Ogg/Opus/PCM->WAV),
+and `.umap` levels (`StaticMeshComponent`, `Instanced`/`HISM`/`FoliageInstancedStaticMeshComponent`,
+`SkeletalMeshComponent`, `LandscapeComponent` heightmaps, and punctual/sky lights) across the CLI
+(`convert`, `export-mesh`, `export-texture`, `export-sound`, `scan`, `batch`, `print`, `render`),
+Character Mixer, 3D Viewer (`.pak`/`.utoc` tree browsing, textured meshes, `.umap` preview, UE4/5 menu),
+and Blender add-on. Checked on repak's 48 sample paks, real UT4 `.pak` (`Bio_Rifle_1p` + `Idle_BIO`/`Shoot_BIO`
+verified in Blender 5.3, `Example_Map` 59/60 placements, `CTF-Face` 2,229/2,334 placements + 147 lights),
+UE5.1 Clay meshes and textures, UE4.18 Code Vein (`SK_Inner_Female1`), and Bloodstained (`m01SIP_000_BG.umap`,
+211 placements, 30 lights). Still open: ACL-compressed UE5 `AnimSequence`, World Partition streaming cells,
+and UE5.4+ CPU-copy textures.
 
 See [docs/ue4-ue5.md](docs/ue4-ue5.md).
+
+> **Canon review note (2026-12-01):** Older stage summary lines below stating Stage 03 UE4/UE5 static mesh reading ("not started"), GUI ("no UE4/5 meshes ... yet"), and Stage 05 ("real UT3/UE4/UE5 sound samples") are superseded by the UE4/UE5 milestones above.
 
 ## Resume here (2026-11-29)
 
@@ -64,11 +75,10 @@ Evidence: `stages/03-geometry/output/2026-09-17-character-closure-phase-a.md`,
 
 `blender/unrealizer_import/`: File > Import > Unreal Package runs the CLI and imports the
 glTF with Blender's importer. Routes: `convert --to gltf` (maps, UE1 LodMesh, UE2/UE3
-skeletal; one mesh or all), `export-mesh` (UE2 static), `export-mesh3d` (UE1 `.3d`).
-Verified on the `bpy` 5.3 wheel: `blender/tests/blender_smoke.py` imports 7 samples
-(armatures + actions for UE1/2/3, packed textures on UPak `Car1st`). Not yet tried in
-a desktop Blender UI (file-browser mesh picker) or on Windows. Limits are the CLI's: no
-UE4/5, UE2 skins need `--skins`.
+skeletal, UE4/UE5 `.uasset`/`.umap` + `--game`/`--ue`/`--usmap`/`--aes-key`/`--anim`; one mesh or all),
+`export-mesh` (UE2 static), `export-mesh3d` (UE1 `.3d`). Verified on `blender/tests/test_cli.py`
+(including `Bio_Rifle_1p` + animations and Code Vein `SK_Inner_Female1.uasset`) and the `bpy` 5.3 wheel.
+Limits: UE2 skins need `--skins`; ACL UE5 animations are not supported yet.
 
 ## Map / character / weapon converters (started 2026-11-30)
 

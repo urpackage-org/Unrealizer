@@ -158,6 +158,14 @@ pub fn load_static_mesh(
             e.object_name.eq_ignore_ascii_case(name) && export_class_name(pkg, e) == "StaticMesh"
         })
         .ok_or_else(|| ParseError::MissingExport { name: name.into() })?;
+    // Parse once up front so a broken mesh reports its real reason
+    // (`load_placed_mesh` only says whether it worked).
+    crate::assets::ue2::read_static_mesh_export(pkg, &pkg.exports[index], data).map_err(|e| {
+        ParseError::InvalidData {
+            offset: 0,
+            message: format!("could not read StaticMesh {name}: {e}"),
+        }
+    })?;
     let mut slots = SlotTable::default();
     let mesh = load_placed_mesh(
         pkg,

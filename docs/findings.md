@@ -662,3 +662,21 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
 - **Map StaticMeshes with no vertices are real**: ~200-byte exports (CarBall `rf_hat`, UWBA `tower5`, XMPM `MCDBX_force_col`) have sections but empty vertex/index streams and an empty `RawTriangles` lazy array. They now say "empty static mesh". A mesh with vertices but no triangles, or indices past the vertex stream, is reported as a misread instead of exported.
 - **Early UE2 `FBspNode` has a dead 16-byte `InclusiveSphereBound`** after `ExclusiveSphereBound` (UC2 source `UnModel.cpp`, removed there at v134). Unreal II (v110) and ChaosUT2/DPM v121/29 maps have it; UT2004 v126-128 do not. We skip it for UE2 below v122 (not UC1).
 - **P8 terrain heightmaps (UT2003-era maps)**: `ATerrainInfo::GetHeightmap` returns `256 * byte` for `TEXF_P8` (the palette is ignored; `ConvertHeightmapFormat` does the same when converting to G16). DesertGrave, JunglePass, Orena and Tyhra use them.
+
+## Batch and package search (mod sweep fix, 2026-12-03)
+
+- **A UE1/UE2 class export has a null class reference** (`ClassIndex == 0`
+  means the object is a `UClass`), so its class name reads `<none>`; counting
+  by class name gave `classes: 0` for Alien Swarm `System/AoAI.u` (21 classes,
+  as `script extract` lists). Verified on the real package.
+- **A UE2 `Cubemap` export has no mips of its own**: its `Faces[6]` property
+  points at six ordinary `Texture` exports, which convert by themselves.
+  Reading it as a texture fails with "texture has no mip levels"; this was
+  every `partial` package in the 50-mod sweep (CarBall `CB_GameTex.utx` CB1,
+  `CB_VehicleSkins2.utx` cellcube).
+- **The package version picks the install to borrow stock packages from**:
+  the first 8 bytes are the tag `0x9E2A83C1` and the version word (low 16 bits
+  version, high 16 licensee); 61-69 UT99, 100-129 UT2004 (UT2004 is 128/29),
+  512 UT3. A `.uz2` file has no tag until decompressed.
+- **UT2004 Linux installs use lowercase `maps`** next to capitalised
+  `Textures`/`System`; search-folder matching must ignore case.

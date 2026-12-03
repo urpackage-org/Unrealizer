@@ -552,10 +552,8 @@ mod tests {
             game: Game::Ut2004,
             root: PathBuf::from("/games/UT2004"),
         }];
-        let bad_text = ENVELOPE.replace(
-            "ut2004:Textures/PlayerSkins.utx",
-            "ut2004:../../etc/passwd",
-        );
+        let bad_text =
+            ENVELOPE.replace("ut2004:Textures/PlayerSkins.utx", "ut2004:../../etc/passwd");
         let mut bad = RecipeFile::parse(&bad_text).unwrap();
         assert!(!bad.check().is_empty());
         assert!(resolve_paths(&mut bad, Path::new("."), &installs).is_err());

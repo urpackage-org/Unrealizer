@@ -465,10 +465,7 @@ pub fn mix_weapon(
     let mut groups: Vec<(Placement, Option<WeaponPart>, Vec<WeaponPart>)> = Vec::new();
     for &p in &keep {
         let place = placement(&recipe.base, p);
-        let nudged_part = pick_nudge
-            .get(&p)
-            .filter(|n| !n.is_identity())
-            .map(|_| p);
+        let nudged_part = pick_nudge.get(&p).filter(|n| !n.is_identity()).map(|_| p);
         match groups
             .iter_mut()
             .find(|(g, np, _)| *g == place && *np == nudged_part)
@@ -1178,9 +1175,21 @@ mod tests {
         }]);
         let w = mix_weapon(&r, &sources, &HashMap::new()).unwrap();
         let muzzle = w.sockets.iter().find(|s| s.name == "Muzzle").unwrap();
-        assert!((muzzle.position[0] - 115.0).abs() < 1e-3, "{:?}", muzzle.position);
-        assert!((muzzle.position[1] - 2.0).abs() < 1e-3, "{:?}", muzzle.position);
-        assert!((muzzle.position[2] - (0.5 - 3.0)).abs() < 1e-3, "{:?}", muzzle.position);
+        assert!(
+            (muzzle.position[0] - 115.0).abs() < 1e-3,
+            "{:?}",
+            muzzle.position
+        );
+        assert!(
+            (muzzle.position[1] - 2.0).abs() < 1e-3,
+            "{:?}",
+            muzzle.position
+        );
+        assert!(
+            (muzzle.position[2] - (0.5 - 3.0)).abs() < 1e-3,
+            "{:?}",
+            muzzle.position
+        );
     }
 
     #[test]

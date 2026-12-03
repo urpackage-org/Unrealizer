@@ -1316,3 +1316,97 @@ fn mix_builds_a_weapon_from_a_weapon_recipe() {
         "UPakRocket"
     );
 }
+
+#[test]
+fn mix_installs_character_and_weapon_into_ut2004_folder() {
+    let Some(ukx) =
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "HumanFemaleA.ukx")
+    else {
+        return;
+    };
+    let Some(upak) =
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "ue1/UPak.u")
+    else {
+        return;
+    };
+    let game_dir = temp_file("ut2004-install");
+    let _ = std::fs::remove_dir_all(&game_dir);
+    std::fs::create_dir_all(game_dir.join("System")).unwrap();
+    std::fs::write(game_dir.join("System/UT2004.exe"), b"").unwrap();
+    std::fs::write(
+        game_dir.join("System/UT2004.ini"),
+        b"[Editor.EditorEngine]\r\n",
+    )
+    .unwrap();
+
+    // Character install
+    let char_recipe = temp_file("install-char.recipe.json");
+    std::fs::write(
+        &char_recipe,
+        serde_json::to_vec(&serde_json::json!({
+            "name": "TestMerc",
+            "base": "merc",
+            "sources": { "merc": { "package": ukx, "asset": "MercFemaleB" } },
+            "parts": [{ "source": "merc", "regions": ["head"] }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let char_out = temp_file("install-char-out");
+    let _ = std::fs::remove_dir_all(&char_out);
+    let out = Command::new(bin())
+        .args(["--json", "mix"])
+        .arg(&char_recipe)
+        .arg("-o")
+        .arg(&char_out)
+        .arg("--install")
+        .arg(&game_dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(game_dir.join("TestMerc/Classes/TestMerc.uc").is_file());
+    assert!(game_dir.join("TestMerc/Models/TestMerc.psk").is_file());
+    assert!(game_dir.join("System/TestMerc.upl").is_file());
+
+    // Weapon install
+    let w_recipe = temp_file("install-weapon.recipe.json");
+    std::fs::write(
+        &w_recipe,
+        serde_json::to_vec(&serde_json::json!({
+            "name": "InstallCAR",
+            "base": "car",
+            "fire_modes": [{ "mode": "primary", "overrides": { "damage": 80 } }],
+            "sources": { "car": { "package": upak, "class": "CARifle" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let w_out = temp_file("install-weapon-out");
+    let _ = std::fs::remove_dir_all(&w_out);
+    let out = Command::new(bin())
+        .args(["--json", "mix"])
+        .arg(&w_recipe)
+        .arg("-o")
+        .arg(&w_out)
+        .arg("--install")
+        .arg(&game_dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(game_dir.join("InstallCAR/Classes/InstallCAR.uc").is_file());
+    assert!(game_dir
+        .join("InstallCAR/Classes/InstallCARFire.uc")
+        .is_file());
+    assert!(game_dir
+        .join("InstallCAR/Classes/InstallCARPickup.uc")
+        .is_file());
+    assert!(game_dir.join("InstallCAR/Models/InstallCAR.psk").is_file());
+}

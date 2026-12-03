@@ -6,27 +6,34 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText};
+use unrealizer_core::assets::ue2::mesh_animation_name;
 use unrealizer_core::export::encode_texture_png;
 use unrealizer_core::export::gltf::{closure_texture_files, export_closure};
 use unrealizer_core::games::{
     apply_install, default_steam_roots, detect_installs, identify, plan_character_install,
-    sanitize_name, FileStatus, GameInstall, InstallPlan,
+    sanitize_name, ut2004, FileStatus, Game, GameInstall, InstallPlan,
 };
 use unrealizer_core::ir::CharacterClosure;
 use unrealizer_core::mixer::{
     load_source, mix, summarize, BodyRegion, MixRecipe, PartNudge, PartPick, SourceRef,
     SourceSummary,
 };
-use unrealizer_core::package::Package;
+use unrealizer_core::package::{EngineGeneration, Package};
 use unrealizer_core::recipe_file::{resolve_paths, RecipeFile, RecipeMeta};
 
 use crate::loaders::{self, PackageEntry};
 use crate::presets::{self, PresetEntry};
 use crate::scene::ViewMesh;
 use crate::theme;
+
+pub(crate) struct CompileJob {
+    pub(crate) package: String,
+    pub(crate) rx: Receiver<Result<ut2004::Ut2004CompileOutcome, String>>,
+}
 
 pub(crate) const LIVE_DEBOUNCE: Duration = Duration::from_millis(150);
 
@@ -239,6 +246,8 @@ pub struct CharacterBuilder {
     installs: Option<Vec<GameInstall>>,
     install_pick: Option<usize>,
     extra_install: String,
+    overwrite_install: bool,
+    compile_job: Option<CompileJob>,
 }
 
 impl Default for CharacterBuilder {
@@ -262,6 +271,8 @@ impl Default for CharacterBuilder {
             installs: None,
             install_pick: None,
             extra_install: String::new(),
+            overwrite_install: false,
+            compile_job: None,
         }
     }
 }
@@ -519,10 +530,7 @@ impl CharacterBuilder {
         match self.build() {
             Ok(view) => {
                 if !keep_camera {
-                    let warnings = self
-                        .result
-                        .as_ref()
-                        .map_or(0, |r| r.report.decisions.len());
+                    let warnings = self.result.as_ref().map_or(0, |r| r.report.decisions.len());
                     events.push(BuilderEvent::Info(format!(
                         "Built {}: {} verts, {} tris ({warnings} report notes)",
                         view.name,
@@ -580,20 +588,54 @@ impl CharacterBuilder {
         plan_character_install(install, &sanitize_name(&self.name))
     }
 
-    fn install(&mut self, install: &GameInstall) -> anyhow::Result<Vec<PathBuf>> {
+    fn base_animation_link(&self) -> Option<ut2004::AnimationLink> {
+        let base = self.sources.get(self.base)?;
+        let (pkg, data) = Package::open(&base.reference.package).ok()?;
+        if pkg.header.generation != EngineGeneration::Ue2 {
+            return None;
+        }
+        let mesh = base
+            .reference
+            .asset
+            .clone()
+            .unwrap_or_else(|| base.closure.character.name.clone());
+        let animation = mesh_animation_name(&pkg, &data, &mesh).ok().flatten()?;
+        let package = base
+            .reference
+            .package
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        Some(ut2004::AnimationLink { package, animation })
+    }
+
+    fn install(&mut self, install: &GameInstall, overwrite: bool) -> anyhow::Result<Vec<PathBuf>> {
         let plan = self.plan(install);
-        let dir = plan
-            .files
-            .first()
-            .and_then(|f| f.path.parent())
-            .map(Path::to_path_buf)
-            .unwrap_or_default();
-        let payloads = self
-            .payloads()?
-            .into_iter()
-            .map(|(rel, b)| (dir.join(rel), b))
-            .collect();
-        Ok(apply_install(&plan, &payloads, false)?)
+        let payloads: HashMap<PathBuf, Vec<u8>> = match install.game {
+            Game::Ut2004 => {
+                let anim = self.base_animation_link();
+                let recipe = self
+                    .recipe()
+                    .ok_or_else(|| anyhow::anyhow!("add a source first"))?;
+                let base_mesh = source_mesh(&recipe, &recipe.base);
+                let face = face_mesh(&recipe);
+                let stock =
+                    ut2004::stock_content(&install.root, base_mesh.as_deref(), face.as_deref());
+                let mixed = self
+                    .result
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("build first"))?;
+                ut2004::character_files(mixed, &sanitize_name(&self.name), anim.as_ref(), &stock)?
+            }
+            Game::Ue5Project => self
+                .payloads()?
+                .into_iter()
+                .map(|(rel, b)| (plan.content_dir.join(rel), b))
+                .collect(),
+            _ => HashMap::new(),
+        };
+        Ok(apply_install(&plan, &payloads, overwrite)?)
     }
 
     pub fn ui(
@@ -651,8 +693,9 @@ impl CharacterBuilder {
                                     "Saved recipe to {}",
                                     path.display()
                                 ))),
-                                Err(e) => events
-                                    .push(BuilderEvent::Error(format!("Save failed: {e}"))),
+                                Err(e) => {
+                                    events.push(BuilderEvent::Error(format!("Save failed: {e}")))
+                                }
                             }
                         }
                         Err(e) => events.push(BuilderEvent::Error(format!("Save failed: {e}"))),
@@ -866,63 +909,170 @@ impl CharacterBuilder {
                 }
             });
 
-        egui::CollapsingHeader::new("Install into game")
-            .default_open(true)
-            .show(ui, |ui| {
-                let installs = self.installs.get_or_insert_with(detect_viewer_installs);
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.extra_install)
-                            .hint_text("Game or UE5 project folder")
-                            .desired_width(ui.available_width() - 50.0),
-                    );
-                    if ui.button("Add").clicked() {
-                        let root = PathBuf::from(self.extra_install.trim());
-                        match identify(&root) {
-                            Some(game) => {
-                                installs.push(GameInstall { game, root });
-                                self.install_pick = Some(installs.len() - 1);
-                            }
-                            None => events.push(BuilderEvent::Error(format!(
-                                "{} is not a recognized game install or UE5 project",
-                                root.display()
-                            ))),
+        let name = self.name.clone();
+        let mut installs = self.installs.take().unwrap_or_else(detect_viewer_installs);
+        let mut install_pick = self.install_pick;
+        let mut extra_install = std::mem::take(&mut self.extra_install);
+        let mut overwrite = self.overwrite_install;
+        let mut compile_job = self.compile_job.take();
+        install_panel_ui(
+            ui,
+            "char_install",
+            &name,
+            &mut installs,
+            &mut install_pick,
+            &mut extra_install,
+            &mut overwrite,
+            &mut compile_job,
+            events,
+            plan_character_install,
+            |inst, ow| self.install(inst, ow),
+        );
+        self.installs = Some(installs);
+        self.install_pick = install_pick;
+        self.extra_install = extra_install;
+        self.overwrite_install = overwrite;
+        self.compile_job = compile_job;
+    }
+}
+
+fn source_mesh(recipe: &MixRecipe, id: &str) -> Option<String> {
+    let src = recipe.sources.get(id)?;
+    let package = src.package.file_stem()?.to_str()?;
+    Some(format!("{package}.{}", src.asset.as_ref()?))
+}
+
+fn face_mesh(recipe: &MixRecipe) -> Option<String> {
+    let id = recipe
+        .parts
+        .iter()
+        .rev()
+        .find(|p| p.regions.contains(&BodyRegion::Head))
+        .map_or(&recipe.base, |p| &p.source);
+    source_mesh(recipe, id)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn install_panel_ui(
+    ui: &mut egui::Ui,
+    salt: &str,
+    name: &str,
+    installs: &mut Vec<GameInstall>,
+    install_pick: &mut Option<usize>,
+    extra_install: &mut String,
+    overwrite: &mut bool,
+    compile_job: &mut Option<CompileJob>,
+    events: &mut Vec<BuilderEvent>,
+    plan_fn: fn(&GameInstall, &str) -> InstallPlan,
+    install_fn: impl FnOnce(&GameInstall, bool) -> anyhow::Result<Vec<PathBuf>>,
+) {
+    if let Some(job) = compile_job.as_ref() {
+        match job.rx.try_recv() {
+            Ok(Ok(outcome)) if outcome.success => {
+                events.push(BuilderEvent::Info(format!(
+                    "Compiled {} (patched {} skeletal mesh slot(s))",
+                    outcome.output.display(),
+                    outcome.patched_meshes
+                )));
+                *compile_job = None;
+            }
+            Ok(Ok(outcome)) => {
+                let tail: String = outcome
+                    .log
+                    .lines()
+                    .rev()
+                    .take(8)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                events.push(BuilderEvent::Error(format!("ucc make failed: {tail}")));
+                *compile_job = None;
+            }
+            Ok(Err(e)) => {
+                events.push(BuilderEvent::Error(format!("Compile failed: {e}")));
+                *compile_job = None;
+            }
+            Err(TryRecvError::Empty) => {
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+            }
+            Err(TryRecvError::Disconnected) => {
+                events.push(BuilderEvent::Error(
+                    "Compile worker stopped unexpectedly".into(),
+                ));
+                *compile_job = None;
+            }
+        }
+    }
+
+    egui::CollapsingHeader::new("Install into game")
+        .id_salt((salt, "header"))
+        .default_open(true)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(extra_install)
+                        .hint_text("Game or UE5 project folder")
+                        .desired_width(ui.available_width() - 50.0),
+                );
+                if ui.button("Add").clicked() {
+                    let root = PathBuf::from(extra_install.trim());
+                    match identify(&root) {
+                        Some(game) => {
+                            installs.push(GameInstall { game, root });
+                            *install_pick = Some(installs.len() - 1);
                         }
+                        None => events.push(BuilderEvent::Error(format!(
+                            "{} is not a recognized game install or UE5 project",
+                            root.display()
+                        ))),
                     }
-                });
-                if installs.is_empty() {
-                    ui.label(
-                        RichText::new("No installs detected")
-                            .size(11.0)
-                            .color(theme::text_dim()),
-                    );
-                    return;
                 }
-                for (i, inst) in installs.iter().enumerate() {
-                    ui.radio_value(
-                        &mut self.install_pick,
-                        Some(i),
-                        format!("{} · {}", inst.game.display_name(), inst.root.display()),
-                    );
-                }
-                let Some(inst) = self.install_pick.and_then(|i| installs.get(i)).cloned() else {
-                    return;
+            });
+            if installs.is_empty() {
+                ui.label(
+                    RichText::new("No installs detected")
+                        .size(11.0)
+                        .color(theme::text_dim()),
+                );
+                return;
+            }
+            for (i, inst) in installs.iter().enumerate() {
+                ui.radio_value(
+                    install_pick,
+                    Some(i),
+                    format!("{} · {}", inst.game.display_name(), inst.root.display()),
+                );
+            }
+            let Some(inst) = (*install_pick).and_then(|i| installs.get(i)).cloned() else {
+                return;
+            };
+            let clean_name = sanitize_name(name);
+            let plan = plan_fn(&inst, &clean_name);
+            for f in &plan.files {
+                let (icon, color, why) = match &f.status {
+                    FileStatus::Ready => ("✔", theme::ok(), String::new()),
+                    FileStatus::Blocked(r) => ("⛔", theme::error(), format!(" — {r}")),
                 };
-                let plan = self.plan(&inst);
-                for f in &plan.files {
-                    let (icon, color, why) = match &f.status {
-                        FileStatus::Ready => ("✔", theme::ok(), String::new()),
-                        FileStatus::Blocked(r) => ("⛔", theme::error(), format!(" — {r}")),
-                    };
-                    ui.label(
-                        RichText::new(format!("{icon} {}{why}", f.path.display()))
-                            .size(11.0)
-                            .color(color),
-                    );
-                }
-                for note in &plan.notes {
-                    ui.label(RichText::new(note).size(11.0).color(theme::text_dim()));
-                }
+                ui.label(
+                    RichText::new(format!("{icon} {}{why}", f.path.display()))
+                        .size(11.0)
+                        .color(color),
+                );
+            }
+            for note in &plan.notes {
+                ui.label(RichText::new(note).size(11.0).color(theme::text_dim()));
+            }
+            for (i, step) in plan.build_steps.iter().enumerate() {
+                ui.label(
+                    RichText::new(format!("Next {}: {step}", i + 1))
+                        .size(10.5)
+                        .color(theme::text_dim()),
+                );
+            }
+            ui.checkbox(overwrite, "Overwrite existing");
+            ui.horizontal(|ui| {
                 if ui
                     .add_enabled(plan.is_installable(), egui::Button::new("📥 Install"))
                     .on_disabled_hover_text(
@@ -930,7 +1080,7 @@ impl CharacterBuilder {
                     )
                     .clicked()
                 {
-                    match self.install(&inst) {
+                    match install_fn(&inst, *overwrite) {
                         Ok(files) => events.push(BuilderEvent::Info(format!(
                             "Installed {} file(s) into {}",
                             files.len(),
@@ -941,8 +1091,45 @@ impl CharacterBuilder {
                         }
                     }
                 }
+                if inst.game == Game::Ut2004 {
+                    let uc_ready = plan
+                        .files
+                        .iter()
+                        .filter(|f| f.path.extension().and_then(|e| e.to_str()) == Some("uc"))
+                        .all(|f| inst.root.join(&f.path).is_file());
+                    let busy = compile_job.is_some();
+                    let label = match compile_job.as_ref() {
+                        Some(job) => format!("⏳ Compiling {}...", job.package),
+                        None => "🔨 Compile (ucc make)".into(),
+                    };
+                    if ui
+                        .add_enabled(
+                            plan.is_installable() && uc_ready && !busy,
+                            egui::Button::new(label),
+                        )
+                        .on_hover_text("Compile the installed UnrealScript package via ucc make")
+                        .on_disabled_hover_text(if busy {
+                            "Compile already running"
+                        } else {
+                            "Click Install first to write the .uc scripts"
+                        })
+                        .clicked()
+                    {
+                        let pkg = sanitize_name(name);
+                        let inst_bg = inst.clone();
+                        let pkg_bg = pkg.clone();
+                        let (tx, rx) = mpsc::channel();
+                        std::thread::spawn(move || {
+                            let res = ut2004::compile_package(&inst_bg, &pkg_bg)
+                                .map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(res);
+                        });
+                        *compile_job = Some(CompileJob { package: pkg, rx });
+                        ui.ctx().request_repaint_after(Duration::from_millis(100));
+                    }
+                }
             });
-    }
+        });
 }
 
 #[cfg(test)]

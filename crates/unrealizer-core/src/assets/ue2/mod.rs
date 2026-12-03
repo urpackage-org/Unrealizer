@@ -124,6 +124,15 @@ pub fn read_skeletal_mesh_export(
     Ok(mesh)
 }
 
+/// Locate the `FMeshMaterial.TextureIndex` offsets inside a UE2 `SkeletalMesh`.
+pub fn skeletal_mesh_material_offsets(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+) -> Result<(usize, Vec<(usize, u32, i32)>)> {
+    mesh::skeletal_mesh_material_offsets(pkg, export, data)
+}
+
 /// Read a standalone UE2 `StaticMesh` export (for static-mesh export).
 pub fn read_static_mesh(pkg: &Package, data: &[u8]) -> Result<crate::ir::IrSkeletalMesh> {
     let export = find_export(pkg, "StaticMesh")?;

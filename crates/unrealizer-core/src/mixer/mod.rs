@@ -95,8 +95,10 @@ impl PartNudge {
         } else {
             let s = self.sanitized();
             (
-                s.offset.map(|v| if v == 0.0 { 0.0f32 } else { v }.to_bits()),
-                s.rotation.map(|v| if v == 0.0 { 0.0f32 } else { v }.to_bits()),
+                s.offset
+                    .map(|v| if v == 0.0 { 0.0f32 } else { v }.to_bits()),
+                s.rotation
+                    .map(|v| if v == 0.0 { 0.0f32 } else { v }.to_bits()),
                 s.scale.to_bits(),
             )
         }
@@ -132,7 +134,10 @@ impl PartNudge {
         }
         let rot = s.rotation_matrix();
         let rel = weapon::math::scale(weapon::math::sub(p, pivot), s.scale);
-        weapon::math::add(weapon::math::add(pivot, weapon::math::mul(&rot, rel)), s.offset)
+        weapon::math::add(
+            weapon::math::add(pivot, weapon::math::mul(&rot, rel)),
+            s.offset,
+        )
     }
 
     /// Transform a direction/normal by the rotation matrix and renormalize.
@@ -377,7 +382,10 @@ pub fn mix(
                         BindConvention::detect(src_ch),
                     );
                     Some(Retargeter::new(&source, &target).map_err(|e| {
-                        ParseError::Unsupported(format!("cannot rebind {id} ({}): {e}", src_ch.name))
+                        ParseError::Unsupported(format!(
+                            "cannot rebind {id} ({}): {e}",
+                            src_ch.name
+                        ))
                     })?)
                 });
             }
@@ -766,7 +774,8 @@ mod tests {
         assert!(!json.contains("offset"));
         assert_eq!(serde_json::from_str::<MixRecipe>(&json).unwrap(), r);
 
-        let legacy = r#"{"name":"M","base":"a","parts":[{"source":"b","regions":["head"]}],"sources":{}}"#;
+        let legacy =
+            r#"{"name":"M","base":"a","parts":[{"source":"b","regions":["head"]}],"sources":{}}"#;
         let parsed: MixRecipe = serde_json::from_str(legacy).unwrap();
         assert_eq!(parsed.parts[0].offset, [0.0; 3]);
         assert_eq!(parsed.parts[0].rotation, [0.0; 3]);
@@ -848,13 +857,19 @@ mod tests {
         if !path.exists() {
             return;
         }
-        struct VerGuard(Option<crate::package::ue_version::UeVersion>);
+        struct VerGuard {
+            _lock: std::sync::MutexGuard<'static, ()>,
+            prev: Option<crate::package::ue_version::UeVersion>,
+        }
         impl Drop for VerGuard {
             fn drop(&mut self) {
-                crate::package::ue_version::set_default(self.0);
+                crate::package::ue_version::set_default(self.prev);
             }
         }
-        let _guard = VerGuard(crate::package::ue_version::default_version());
+        let _guard = VerGuard {
+            _lock: crate::package::ue_version::test_lock(),
+            prev: crate::package::ue_version::default_version(),
+        };
         crate::package::ue_version::set_default(Some(crate::package::ue_version::ue(4, 18)));
         let src = SourceRef {
             package: path,

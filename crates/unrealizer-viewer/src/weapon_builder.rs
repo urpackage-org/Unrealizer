@@ -12,19 +12,21 @@ use std::time::Instant;
 
 use eframe::egui::{self, RichText};
 use glam::{Mat4, Vec3};
-use unrealizer_core::games::{sanitize_name, GameInstall};
+use unrealizer_core::games::{
+    apply_install, plan_weapon_install, sanitize_name, ut2004, Game, GameInstall, InstallPlan,
+};
 use unrealizer_core::mixer::weapon::{
-    analyze, load_projectile, load_weapon, mix_weapon, write_weapon_folder, FireModePick,
-    LoadedProjectile, LoadedWeapon, MixedWeapon, ProjectileRef, WeaponAnalysis, WeaponPart,
-    WeaponPartPick, WeaponRecipe, WeaponSourceRef, WeaponView,
+    analyze, load_projectile, load_weapon, mix_weapon, weapon_payloads, write_weapon_folder,
+    FireModePick, LoadedProjectile, LoadedWeapon, MixedWeapon, ProjectileRef, WeaponAnalysis,
+    WeaponPart, WeaponPartPick, WeaponRecipe, WeaponSourceRef, WeaponView,
 };
 use unrealizer_core::mixer::PartNudge;
 use unrealizer_core::package::Package;
 use unrealizer_core::recipe_file::{resolve_paths, RecipeFile, RecipeMeta};
 
 use crate::builder::{
-    detect_viewer_installs, file_stem_label, nudge_editor_ui, recipe_toolbar_ui, BuilderEvent,
-    RecipeBarAction, LIVE_DEBOUNCE,
+    detect_viewer_installs, file_stem_label, install_panel_ui, nudge_editor_ui, recipe_toolbar_ui,
+    BuilderEvent, CompileJob, RecipeBarAction, LIVE_DEBOUNCE,
 };
 use crate::loaders::{self, PackageEntry};
 use crate::presets;
@@ -88,6 +90,10 @@ pub struct WeaponBuilder {
     has_built: bool,
     live_dirty_since: Option<Instant>,
     installs: Option<Vec<GameInstall>>,
+    install_pick: Option<usize>,
+    extra_install: String,
+    overwrite_install: bool,
+    compile_job: Option<CompileJob>,
     result: Option<MixedWeapon>,
     export_dir: String,
 }
@@ -125,6 +131,10 @@ impl Default for WeaponBuilder {
             has_built: false,
             live_dirty_since: None,
             installs: None,
+            install_pick: None,
+            extra_install: String::new(),
+            overwrite_install: false,
+            compile_job: None,
             result: None,
             export_dir: out.display().to_string(),
         }
@@ -484,7 +494,10 @@ impl WeaponBuilder {
         for fm in &recipe.fire_modes {
             let proj_idx = match &fm.projectile {
                 Some(id) => Some(*proj_by_id.get(id).ok_or_else(|| {
-                    anyhow::anyhow!("fire mode `{}` references unknown projectile `{id}`", fm.mode)
+                    anyhow::anyhow!(
+                        "fire mode `{}` references unknown projectile `{id}`",
+                        fm.mode
+                    )
                 })?),
                 None => None,
             };
@@ -629,6 +642,40 @@ impl WeaponBuilder {
         Ok(dir)
     }
 
+    fn plan(&self, install: &GameInstall) -> InstallPlan {
+        plan_weapon_install(install, &sanitize_name(&self.name))
+    }
+
+    fn install(&mut self, install: &GameInstall, overwrite: bool) -> anyhow::Result<Vec<PathBuf>> {
+        let plan = self.plan(install);
+        let name = sanitize_name(&self.name);
+        let payloads: HashMap<PathBuf, Vec<u8>> = match install.game {
+            Game::Ut2004 => {
+                let weapon = self
+                    .result
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("build first"))?;
+                ut2004::weapon_files(weapon, &name)?
+            }
+            Game::Ue5Project => {
+                let recipe = self
+                    .recipe()
+                    .ok_or_else(|| anyhow::anyhow!("add a weapon first"))?;
+                let weapon = self
+                    .result
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("build first"))?;
+                let (_, projectiles) = self.loaded();
+                weapon_payloads(&recipe, weapon, &projectiles)?
+                    .into_iter()
+                    .map(|(rel, b)| (plan.content_dir.join(rel), b))
+                    .collect()
+            }
+            _ => HashMap::new(),
+        };
+        Ok(apply_install(&plan, &payloads, overwrite)?)
+    }
+
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -684,8 +731,9 @@ impl WeaponBuilder {
                                     "Saved recipe to {}",
                                     path.display()
                                 ))),
-                                Err(e) => events
-                                    .push(BuilderEvent::Error(format!("Save failed: {e}"))),
+                                Err(e) => {
+                                    events.push(BuilderEvent::Error(format!("Save failed: {e}")))
+                                }
                             }
                         }
                         Err(e) => events.push(BuilderEvent::Error(format!("Save failed: {e}"))),
@@ -716,10 +764,9 @@ impl WeaponBuilder {
             live_changed |= self.fire_ui(ui);
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                let build = egui::Button::new(
-                    RichText::new("🔨 Build weapon").color(theme::text_bright()),
-                )
-                .fill(theme::accent());
+                let build =
+                    egui::Button::new(RichText::new("🔨 Build weapon").color(theme::text_bright()))
+                        .fill(theme::accent());
                 if ui.add(build).clicked() {
                     self.live_dirty_since = None;
                     self.emit_build(false, &mut events);
@@ -1155,11 +1202,36 @@ impl WeaponBuilder {
                     }
                 }
                 ui.label(
-                    RichText::new("glTF + projectiles + weapon.json (sockets, fire modes). Game install is not supported for weapons yet.")
+                    RichText::new("glTF + projectiles + weapon.json (sockets, fire modes).")
                         .size(10.5)
                         .color(theme::text_dim()),
                 );
             });
+
+        let name = self.name.clone();
+        let mut installs = self.installs.take().unwrap_or_else(detect_viewer_installs);
+        let mut install_pick = self.install_pick;
+        let mut extra_install = std::mem::take(&mut self.extra_install);
+        let mut overwrite = self.overwrite_install;
+        let mut compile_job = self.compile_job.take();
+        install_panel_ui(
+            ui,
+            "weapon_install",
+            &name,
+            &mut installs,
+            &mut install_pick,
+            &mut extra_install,
+            &mut overwrite,
+            &mut compile_job,
+            events,
+            plan_weapon_install,
+            |inst, ow| self.install(inst, ow),
+        );
+        self.installs = Some(installs);
+        self.install_pick = install_pick;
+        self.extra_install = extra_install;
+        self.overwrite_install = overwrite;
+        self.compile_job = compile_job;
     }
 }
 

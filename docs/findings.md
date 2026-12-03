@@ -640,3 +640,22 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
 - **UT2004 `FinalBlend` (`FB_AlphaBlend` / `FB_AlphaModulate_MightNotFogCorrectly` + `AlphaTest` + `ZWrite`) (`assets/ue2/material.rs`)**: `UFinalBlend.ZWrite` defaults to `true` in UE2; when `FrameBufferBlending` is `2` or `3` with `AlphaTest = true` and `ZWrite != false`, `eval_final_blend` maps to `BlendMode::Masked` (preserving `0.5` cutoff when `AlphaRef` is omitted/`0` so DXT5 `alpha == 1` padding is discarded) instead of `BlendMode::Translucent`, fixing depth-sorting bleed-through on cutout hair/clothing (e.g., KOF XIV Model Pack). When `ZWrite = false` or `AlphaTest = false`, it stays `BlendMode::Translucent`.
 - **UT2004 bare `UTexture.bAlphaTexture = true` depth-writing cutout classification (`ir/material.rs`, `viewer/src/scene.rs`)**: In UE2 (`D3DDrv`/`OpenGLDrv`/`UEViewer`), bare `UTexture` exports with `bAlphaTexture = true` keep `ZWrite = true` and alpha-test transparent holes. Mapping every `bAlphaTexture = true` skin unconditionally to `BlendMode::Translucent` (`ZWrite = false`) caused inside-out depth-sorting shredding across mods like *Dead or Alive Dimensions* (all 426 skins use `bAlphaTexture = true`) as well as stock UT2004 skins (`MercMaleBHeadA`, `AlienFemaleBBodyA`, `Hellion_Garrett_head`). `classify_alpha_texture` inspects the base mip's alpha distribution when `bAlphaTexture` is set: all-opaque (`min >= 250`, e.g., `BSQ_Alpha152_Color1_Body`) -> `Opaque`; `>= 50%` of visible texels (`a >= 16`) opaque (`a >= 240`, e.g., cutout hair/fishnets/solid bodies) -> `Masked`; genuine partial-alpha ghosts/decals (`max = 56`, e.g., `BSQ_FameDouglas_Ghost_Costume`) -> `Translucent`.
 - **UT2004 `Combiner` opacity and `CO_Add_With_Mask_Modulation` (`assets/ue2/material.rs`)**: `UCombiner::IsTranslucent()` is unconditionally `false` in UE2 (only a parent `Shader` or `FinalBlend` grants translucency); `eval_combiner` now resets `blend_mode` to `Opaque`, `two_sided` to `false`, and clears `masked`/`alpha_texture`/`two_sided` on the output `IrTexture` so unresolved siblings or env-map specular masks (`BSQ_Zack_Head_Comb`, `BSQ_Zack_Costume4_Comb`) do not turn the mesh invisible or ghost-translucent. `CO_Add_With_Mask_Modulation` (`CombineOperation = 6`, `D3DTOP_MODULATEALPHA_ADDCOLOR`) computes `c1 * mask + c2` (modulating `Material1` env map by `Mask` and adding onto `Material2` diffuse), matching stock UT2004 (`AS_Vehicles_TX.utx`, `AS_FX_TX.utx`) and DOAD (`BSQ_Zack_Costume3_Comb`, `BSQ_Zack_Costume4_Comb`).
+
+## UT2004 top-50 community mod sweep (2026-12-03, v0.3.2)
+
+Full report on the NAS: `/mnt/truenas-nfs/archive/UNREAL/community-mods/ut2004-top50/report/SUMMARY.md`
+(2,453 packages, 15,030 viewer renders, 34/50 mods pass).
+
+- **LOD-only UE2 skeletal meshes (`assets/ue2/mesh.rs`)**: 44 community meshes have an empty base `Points`
+  array and keep geometry only in `LODModels` (UEViewer converts from `LODModels[0]`). We skip LOD geometry,
+  so they load with 0 vertices, and the viewer's renderer then panics on an empty wgpu buffer.
+- **UE2 StaticMesh parse failures (`assets/ue2/static_mesh.rs`, `convert/map.rs`)**: 48 meshes (mostly map
+  `myLevel` meshes, v128/29) fail with "implausible vertex stream array count" or an over-long compact index.
+  `load_static_mesh` drops the real error (`.ok()?`) and reports "could not read StaticMesh".
+- **wgpu limits**: a 2.1 M-triangle map needs a 362 MB `lines` buffer; `max_buffer_size` is 256 MB and the
+  viewer panics. Terrain with a non-G16 heightmap is skipped (17 maps).
+- **Batch (`batch`)**: static-mesh glTFs carry no materials; `--search` is not recursive (a game root finds
+  nothing); `Cubemap` exports count as failed textures ("no mip levels"); "partial" has no reason in the JSON.
+- **Viewer package search**: `default_search_dirs` only looks beside the package, so a mod outside the game
+  folder renders untextured. Stand-alone viewer meshes with pitch/roll `RotOrigin` (Domain 2049 players,
+  UnWheel cars) show lying down or on end.

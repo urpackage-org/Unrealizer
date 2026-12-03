@@ -1197,6 +1197,10 @@ impl ViewerApp {
                         // Its older revision differs from the preview's, so
                         // the viewport re-uploads it.
                         self.scene = s;
+                        // The animation bar reset to the bind pose when the
+                        // preview replaced the asset; match it, or the asset
+                        // comes back frozen mid-animation.
+                        self.scene.set_pose(0, None);
                     }
                 }
                 PrintAction::Log(ok, text) => {

@@ -166,6 +166,11 @@ fn export_package_without_skeletal_mesh_fails_cleanly() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("no SkeletalMesh export found"));
+    // Wrong command for the file: say what it holds and where to look, in
+    // place of the parser's "invalid data at offset 0".
+    assert!(stderr.contains("it holds 1 texture"), "stderr: {stderr}");
+    assert!(stderr.contains("unrealizer scan"), "stderr: {stderr}");
+    assert!(!stderr.contains("invalid data"), "stderr: {stderr}");
 }
 
 // ---------------------------------------------------------------------------

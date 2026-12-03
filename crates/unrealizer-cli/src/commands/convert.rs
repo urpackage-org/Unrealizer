@@ -525,7 +525,8 @@ fn run_gltf_closure(
             closure
         })
     }
-    .context("failed to load mesh closure")?;
+    .context("failed to load mesh closure")
+    .map_err(|e| super::explain_missing_asset(e, source))?;
 
     write_gltf_closure_dir(source, asset, &closure, output_dir, report_path, json)
 }
@@ -797,7 +798,8 @@ fn run_gltf_static_mesh(
     } else {
         load_static_mesh(pkg, data, name, &mut search)
     }
-    .with_context(|| format!("failed to load StaticMesh {name}"))?;
+    .with_context(|| format!("failed to load StaticMesh {name}"))
+    .map_err(|e| super::explain_missing_asset(e, source))?;
     let safe_mesh = sanitize_output_stem(name);
     let mut meshes = vec![closure.mesh.clone()];
     meshes.extend(collision_meshes(&closure, &format!("UCX_{name}")));
@@ -906,7 +908,8 @@ fn run_ut2004_static_mesh(
             source.display()
         ),
     }
-    .with_context(|| format!("failed to load StaticMesh {name}"))?;
+    .with_context(|| format!("failed to load StaticMesh {name}"))
+    .map_err(|e| super::explain_missing_asset(e, source))?;
     let package = format!("{}Pkg", sanitize_name(name));
     let files = ut2004::static_mesh_files(&closure, &package);
     let mut written = Vec::new();

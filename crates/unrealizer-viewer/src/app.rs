@@ -1786,12 +1786,17 @@ impl ViewerApp {
                     .iter()
                     .filter(|m| m.texture.is_none())
                     .count();
+                // Only for the asset as loaded from its file: a print preview
+                // or a builder's mix has flat colours for its own reasons.
                 let from_package = matches!(
                     mesh.kind,
                     crate::scene::AssetKind::Character
                         | crate::scene::AssetKind::StaticMesh
                         | crate::scene::AssetKind::VertexMesh
-                );
+                ) && self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|s| mesh.source.ends_with(file_name(&s.path).as_str()));
                 if untextured > 0 && from_package {
                     let which = if untextured == mesh.materials.len() {
                         "No skin found".to_string()

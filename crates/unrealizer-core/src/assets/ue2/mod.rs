@@ -114,6 +114,16 @@ pub fn read_skeletal_mesh(pkg: &Package, data: &[u8]) -> Result<crate::ir::IrSke
     Ok(mesh)
 }
 
+/// Read one UE2 `SkeletalMesh` export (used by map `SkeletalMeshActor` placements).
+pub fn read_skeletal_mesh_export(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+) -> Result<crate::ir::IrSkeletalMesh> {
+    let (mesh, _) = mesh::parse_skeletal_mesh(pkg, export, data)?;
+    Ok(mesh)
+}
+
 /// Read a standalone UE2 `StaticMesh` export (for static-mesh export).
 pub fn read_static_mesh(pkg: &Package, data: &[u8]) -> Result<crate::ir::IrSkeletalMesh> {
     let export = find_export(pkg, "StaticMesh")?;

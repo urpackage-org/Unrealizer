@@ -1095,7 +1095,14 @@ fn convert_to_gltf_writes_a_ue1_map_folder() {
     let gltf: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(out_dir.join("UT-Logo-Map.gltf")).unwrap())
             .unwrap();
-    assert_eq!(gltf["nodes"][0]["children"].as_array().unwrap().len(), 20);
+    assert_eq!(gltf["nodes"][0]["children"].as_array().unwrap().len(), 21);
+    assert_eq!(
+        gltf["extensions"]["KHR_lights_punctual"]["lights"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     let manifest: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(out_dir.join("map.json")).unwrap()).unwrap();
     assert_eq!(manifest["textures_unresolved"].as_array().unwrap().len(), 4);

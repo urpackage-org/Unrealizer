@@ -331,6 +331,9 @@ pub struct ViewerApp {
     pub map_builder: MapBuilder,
     /// The viewport shows the Map Builder's layout (keep the camera on edits).
     map_shown: bool,
+    /// What was open before the Map Builder took over the viewport; it
+    /// comes back when the user leaves the Map Builder tab.
+    map_stash: Option<(Scene, ActiveView)>,
     pub photo: PhotoPanel,
     pub weapon_builder: WeaponBuilder,
     right_tab: RightTab,
@@ -390,6 +393,7 @@ impl ViewerApp {
                 m
             },
             map_shown: false,
+            map_stash: None,
             photo: PhotoPanel::default(),
             weapon_builder: WeaponBuilder::default(),
             right_tab: RightTab::Details,
@@ -979,6 +983,7 @@ impl ViewerApp {
                         if ui.button("Clear viewport").clicked() {
                             self.active_view.stop_audio();
                             self.active_view = ActiveView::Mesh;
+                            self.leave_map_view();
                             self.scene.clear();
                             self.selected = None;
                         }
@@ -1414,13 +1419,15 @@ impl ViewerApp {
         for event in events {
             match event {
                 BuilderEvent::Show { mesh, keep_camera } => {
+                    self.show_viewport();
                     self.show_single_with_camera(*mesh, keep_camera);
                 }
                 BuilderEvent::ShowMany {
                     models,
                     keep_camera,
                 } => {
-                    self.map_shown = false;
+                    self.show_viewport();
+                    self.leave_map_view();
                     self.viewport.keep_camera = keep_camera;
                     self.scene.clear();
                     for (mesh, transform) in models {
@@ -1439,9 +1446,47 @@ impl ViewerApp {
     }
 
     fn show_single_with_camera(&mut self, mesh: ViewMesh, keep_camera: bool) {
-        self.map_shown = false;
+        self.leave_map_view();
         self.viewport.keep_camera = keep_camera;
         self.scene.set_single(mesh);
+    }
+
+    /// A builder drew something in the viewport: bring it forward if a
+    /// texture, sound or text view was covering it.
+    fn show_viewport(&mut self) {
+        self.active_view.stop_audio();
+        self.active_view = ActiveView::Mesh;
+    }
+
+    /// The viewport is about to show something other than the Map Builder's
+    /// layout, so there is no earlier view left to bring back.
+    fn leave_map_view(&mut self) {
+        self.map_shown = false;
+        self.map_stash = None;
+    }
+
+    /// Leaving the Map Builder tab brings back the asset that was open
+    /// before the map took over the viewport. With nothing to bring back,
+    /// the map stays up.
+    fn restore_after_map(&mut self) {
+        if !self.map_shown || self.right_tab == RightTab::Map {
+            return;
+        }
+        if let Some((scene, view)) = self.map_stash.take() {
+            self.map_shown = false;
+            self.viewport.keep_camera = false;
+            // Its older revision differs from the map's, so the viewport
+            // re-uploads it and the animation bar resets to the bind pose.
+            self.scene = scene;
+            self.scene.set_pose(0, None);
+            // A texture or sound opened since then stays on screen.
+            if matches!(self.active_view, ActiveView::Mesh) {
+                self.active_view = view;
+            }
+            // Frame it now: photo mode, if that is where the user went,
+            // takes over the camera before the viewport would.
+            self.viewport.frame_scene(&self.scene);
+        }
     }
 
     fn map_body(&mut self, ui: &mut egui::Ui) {
@@ -1459,6 +1504,15 @@ impl ViewerApp {
                     // Frame the layout when it first appears, then leave the
                     // camera where the user put it while they edit.
                     self.viewport.keep_camera = self.map_shown;
+                    // The map draws in the viewport, so bring that forward
+                    // if a texture, sound or text view was covering it.
+                    self.active_view.stop_audio();
+                    let view = std::mem::take(&mut self.active_view);
+                    if !self.map_shown
+                        && (!self.scene.models().is_empty() || !matches!(view, ActiveView::Mesh))
+                    {
+                        self.map_stash = Some((self.scene.clone(), view));
+                    }
                     self.map_shown = true;
                     self.scene.clear();
                     for (mesh, transform) in models {
@@ -1926,6 +1980,7 @@ impl eframe::App for ViewerApp {
         let ctx = ui.ctx().clone();
         self.poll_loads(&ctx);
         self.poll_update();
+        self.restore_after_map();
         let dt = ctx.input(|i| i.stable_dt).min(0.1);
         if self.player.tick(dt, &mut self.scene) {
             ctx.request_repaint();

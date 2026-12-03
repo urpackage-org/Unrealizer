@@ -1411,10 +1411,15 @@ impl ViewerApp {
     fn handle_builder_events(&mut self, events: Vec<BuilderEvent>) {
         for event in events {
             match event {
-                BuilderEvent::Show(mesh) => self.show_single(*mesh),
-                BuilderEvent::ShowMany(models) => {
+                BuilderEvent::Show { mesh, keep_camera } => {
+                    self.show_single_with_camera(*mesh, keep_camera);
+                }
+                BuilderEvent::ShowMany {
+                    models,
+                    keep_camera,
+                } => {
                     self.map_shown = false;
-                    self.viewport.keep_camera = false;
+                    self.viewport.keep_camera = keep_camera;
                     self.scene.clear();
                     for (mesh, transform) in models {
                         self.scene.add(mesh, transform);
@@ -1428,8 +1433,12 @@ impl ViewerApp {
 
     /// Show one asset; the camera frames it.
     fn show_single(&mut self, mesh: ViewMesh) {
+        self.show_single_with_camera(mesh, false);
+    }
+
+    fn show_single_with_camera(&mut self, mesh: ViewMesh, keep_camera: bool) {
         self.map_shown = false;
-        self.viewport.keep_camera = false;
+        self.viewport.keep_camera = keep_camera;
         self.scene.set_single(mesh);
     }
 

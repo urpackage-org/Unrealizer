@@ -255,6 +255,21 @@ fn weapon_info_without_asset_or_class_says_what_to_pass() {
     assert!(!stderr.contains("weapon source"), "stderr: {stderr}");
 }
 
+#[test]
+fn print_names_a_scale_it_cannot_read() {
+    let out = Command::new(bin())
+        .arg("print")
+        .arg(temp_file("scale.ukx"))
+        .args(["--scale", "banana"])
+        .output()
+        .unwrap();
+
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--scale banana"), "stderr: {stderr}");
+    assert!(stderr.contains("1:10"), "stderr: {stderr}");
+}
+
 // ---------------------------------------------------------------------------
 // UE1 character fixture (mirrors unrealizer-core/tests/ue1_character.rs)
 // ---------------------------------------------------------------------------

@@ -1347,7 +1347,7 @@ impl ViewerApp {
             .show(ui, |ui| {
                 theme::header_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.selectable_value(&mut self.right_tab, RightTab::Details, "☰ Details");
                         ui.selectable_value(
                             &mut self.right_tab,
@@ -1368,7 +1368,9 @@ impl ViewerApp {
                         );
                     });
                 });
-                egui::ScrollArea::vertical()
+                // Scroll both ways: content wider than the panel must scroll,
+                // not push the panel across the viewport.
+                egui::ScrollArea::both()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         egui::Frame::new()
@@ -1957,7 +1959,7 @@ impl eframe::App for ViewerApp {
                 ActiveView::Mesh => {
                     theme::header_frame().show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let upd = self.viewport.toolbar_with_prefs(
                                 ui,
                                 &self.scene,

@@ -4,6 +4,10 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
+## v0.3.0 release (2026-12-03)
+
+- Version bumped to `0.3.0` with `scripts/release-prep.py bump`; ships the v0.3 refinements (Tracks 1-4) and the feature-freeze polish passes below. Synced to `urpackage/Unrealizer` through `release-prep.py public-sync`.
+
 ## Feature freeze: bug fixes and UI/UX (from 2026-12-03)
 
 No new features after v0.3. First pass (PR #60) came from clicking through the viewer in a live

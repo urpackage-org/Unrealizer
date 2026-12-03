@@ -846,6 +846,9 @@ impl ViewerApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
+            // Open in the middle, clear of the menu bar.
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
             .default_width(640.0)
             .default_height(580.0)
             .show(ctx, |ui| {

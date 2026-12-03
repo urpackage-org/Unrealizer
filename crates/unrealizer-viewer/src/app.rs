@@ -1775,6 +1775,38 @@ impl ViewerApp {
                         });
                     });
                 }
+                // A package opened away from its game shows flat slot colours:
+                // say where the viewer looked for the skin.
+                let untextured = mesh
+                    .materials
+                    .iter()
+                    .filter(|m| m.texture.is_none())
+                    .count();
+                let from_package = matches!(
+                    mesh.kind,
+                    crate::scene::AssetKind::Character
+                        | crate::scene::AssetKind::StaticMesh
+                        | crate::scene::AssetKind::VertexMesh
+                );
+                if untextured > 0 && from_package {
+                    let which = if untextured == mesh.materials.len() {
+                        "No skin found".to_string()
+                    } else {
+                        format!(
+                            "{untextured} of {} slots have no skin",
+                            mesh.materials.len()
+                        )
+                    };
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{which}: it is not in this package, beside it, or in its \
+                             game's texture folders."
+                        ))
+                        .size(11.0)
+                        .color(theme::text_dim()),
+                    );
+                }
             });
 
         if !mesh.bones.is_empty() {

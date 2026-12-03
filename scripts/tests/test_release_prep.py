@@ -213,7 +213,9 @@ class ReleasePrepTests(unittest.TestCase):
             '<a href="https://github.com/urpackage/Unrealizer/releases/tag/v0.2.2">Download v0.2.2</a>\n'
             '<a href="https://github.com/urpackage/Unrealizer/releases/download/v0.2.2/unrealizer-0.2.2-win.zip">zip</a>\n'
             '<a href="https://github.com/other/tool/releases/tag/v9.9.9">Other Tool v9.9.9</a>\n'
-            '<p>Unrealizer v0.2.2 installers</p>\n',
+            '<p>Unrealizer v0.2.2 installers</p>\n'
+            '<div aria-label="Unrealizer v0.2.2 direct downloads">\n'
+            '<a href="https://github.com/urpackage/Unrealizer/releases/download/v0.2.2/SHA256SUMS.txt">sums</a>\n',
             encoding="utf-8",
         )
         (hub / "app.js").write_text(

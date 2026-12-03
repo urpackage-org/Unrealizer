@@ -502,6 +502,16 @@ HUB_HTML_RULES: tuple[tuple[str, str, Any], ...] = (
         r"Unrealizer (\d+\.\d+\.\d+) ",
         lambda v: f"Unrealizer {v} ",
     ),
+    (
+        "checksum URL",
+        r"https://github\.com/urpackage/Unrealizer/releases/download/v(\d+\.\d+\.\d+)/SHA256SUMS\.txt",
+        lambda v: f"https://github.com/urpackage/Unrealizer/releases/download/v{v}/SHA256SUMS.txt",
+    ),
+    (
+        "downloads label",
+        r"Unrealizer v(\d+\.\d+\.\d+) direct downloads",
+        lambda v: f"Unrealizer v{v} direct downloads",
+    ),
 )
 
 HUB_JS_RULES: tuple[tuple[str, str, Any], ...] = (

@@ -195,6 +195,42 @@ fn export_package_without_skeletal_mesh_fails_cleanly() {
     assert!(!stderr.contains("invalid data"), "stderr: {stderr}");
 }
 
+#[test]
+fn print_and_render_without_a_mesh_say_what_the_package_holds() {
+    // UE2 tries a character, then a static mesh; a texture package has neither.
+    let path = temp_file("no-mesh-ue2.utx");
+    std::fs::write(
+        &path,
+        minimal_compact_package(126, false, "Texture", "Skin"),
+    )
+    .unwrap();
+
+    for (command, output) in [("print", "no-mesh.3mf"), ("render", "no-mesh.png")] {
+        let out = Command::new(bin())
+            .arg(command)
+            .arg(&path)
+            .arg("-o")
+            .arg(temp_file(output))
+            .output()
+            .unwrap();
+
+        assert!(!out.status.success(), "{command} succeeded");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("it holds 1 texture"),
+            "{command} stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("unrealizer scan"),
+            "{command} stderr: {stderr}"
+        );
+        assert!(
+            !stderr.contains("invalid data"),
+            "{command} stderr: {stderr}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // UE1 character fixture (mirrors unrealizer-core/tests/ue1_character.rs)
 // ---------------------------------------------------------------------------

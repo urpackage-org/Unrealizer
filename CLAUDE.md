@@ -45,6 +45,7 @@ cargo run -p unrealizer-cli -- batch <dir> -o <out-dir> [--check] [--search <dir
 cargo run --release -p unrealizer-viewer -- [folder|package|.gltf]  # 3D viewer GUI (docs/viewer)
 cargo run --release -p unrealizer-cli -- render <asset> [--recipe r.json] [--style neon] -o shot.png  # Photo-mode render (docs/viewer/photo-mode.md)
 cargo run -p unrealizer-cli -- script extract <Pkg.u> -o <dir>   # UnrealScript source out of a package (docs/unrealscript.md)
+python3 scripts/sweep.py run <install|mod|archive>... --out <dir> && python3 scripts/sweep.py report <dir>  # Batch-test many packages: convert, scripts, renders, checks (docs/sweep.md)
 python3 -m unittest discover blender/tests     # Blender add-on (blender/README.md); blender_smoke.py runs it in Blender
 python3 scripts/probe-package.py <package>     # Raw header/tables (does not use our parser)
 scripts/ask_canon.sh "layout question"         # Nexus unreal_canon; verify hits

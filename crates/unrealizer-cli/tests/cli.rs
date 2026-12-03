@@ -291,6 +291,22 @@ fn mix_and_build_map_say_a_package_is_not_a_recipe() {
     }
 }
 
+#[test]
+fn games_names_a_folder_that_does_not_exist() {
+    let missing = temp_file("no-such-install");
+    let out = Command::new(bin())
+        .arg("games")
+        .arg(&missing)
+        .env("HOME", temp_file("empty-home"))
+        .env("USERPROFILE", temp_file("empty-home"))
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("no-such-install"), "stderr: {stderr}");
+    assert!(stderr.contains("does not exist"), "stderr: {stderr}");
+}
+
 // ---------------------------------------------------------------------------
 // UE1 character fixture (mirrors unrealizer-core/tests/ue1_character.rs)
 // ---------------------------------------------------------------------------

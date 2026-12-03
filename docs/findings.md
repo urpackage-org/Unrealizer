@@ -640,3 +640,21 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
 - **UT2004 `FinalBlend` (`FB_AlphaBlend` / `FB_AlphaModulate_MightNotFogCorrectly` + `AlphaTest` + `ZWrite`) (`assets/ue2/material.rs`)**: `UFinalBlend.ZWrite` defaults to `true` in UE2; when `FrameBufferBlending` is `2` or `3` with `AlphaTest = true` and `ZWrite != false`, `eval_final_blend` maps to `BlendMode::Masked` (preserving `0.5` cutoff when `AlphaRef` is omitted/`0` so DXT5 `alpha == 1` padding is discarded) instead of `BlendMode::Translucent`, fixing depth-sorting bleed-through on cutout hair/clothing (e.g., KOF XIV Model Pack). When `ZWrite = false` or `AlphaTest = false`, it stays `BlendMode::Translucent`.
 - **UT2004 bare `UTexture.bAlphaTexture = true` depth-writing cutout classification (`ir/material.rs`, `viewer/src/scene.rs`)**: In UE2 (`D3DDrv`/`OpenGLDrv`/`UEViewer`), bare `UTexture` exports with `bAlphaTexture = true` keep `ZWrite = true` and alpha-test transparent holes. Mapping every `bAlphaTexture = true` skin unconditionally to `BlendMode::Translucent` (`ZWrite = false`) caused inside-out depth-sorting shredding across mods like *Dead or Alive Dimensions* (all 426 skins use `bAlphaTexture = true`) as well as stock UT2004 skins (`MercMaleBHeadA`, `AlienFemaleBBodyA`, `Hellion_Garrett_head`). `classify_alpha_texture` inspects the base mip's alpha distribution when `bAlphaTexture` is set: all-opaque (`min >= 250`, e.g., `BSQ_Alpha152_Color1_Body`) -> `Opaque`; `>= 50%` of visible texels (`a >= 16`) opaque (`a >= 240`, e.g., cutout hair/fishnets/solid bodies) -> `Masked`; genuine partial-alpha ghosts/decals (`max = 56`, e.g., `BSQ_FameDouglas_Ghost_Costume`) -> `Translucent`.
 - **UT2004 `Combiner` opacity and `CO_Add_With_Mask_Modulation` (`assets/ue2/material.rs`)**: `UCombiner::IsTranslucent()` is unconditionally `false` in UE2 (only a parent `Shader` or `FinalBlend` grants translucency); `eval_combiner` now resets `blend_mode` to `Opaque`, `two_sided` to `false`, and clears `masked`/`alpha_texture`/`two_sided` on the output `IrTexture` so unresolved siblings or env-map specular masks (`BSQ_Zack_Head_Comb`, `BSQ_Zack_Costume4_Comb`) do not turn the mesh invisible or ghost-translucent. `CO_Add_With_Mask_Modulation` (`CombineOperation = 6`, `D3DTOP_MODULATEALPHA_ADDCOLOR`) computes `c1 * mask + c2` (modulating `Material1` env map by `Mask` and adding onto `Material2` diffuse), matching stock UT2004 (`AS_Vehicles_TX.utx`, `AS_FX_TX.utx`) and DOAD (`BSQ_Zack_Costume3_Comb`, `BSQ_Zack_Costume4_Comb`).
+
+## Batch and package search (mod sweep fix, 2026-12-03)
+
+- **A UE1/UE2 class export has a null class reference** (`ClassIndex == 0`
+  means the object is a `UClass`), so its class name reads `<none>`; counting
+  by class name gave `classes: 0` for Alien Swarm `System/AoAI.u` (21 classes,
+  as `script extract` lists). Verified on the real package.
+- **A UE2 `Cubemap` export has no mips of its own**: its `Faces[6]` property
+  points at six ordinary `Texture` exports, which convert by themselves.
+  Reading it as a texture fails with "texture has no mip levels"; this was
+  every `partial` package in the 50-mod sweep (CarBall `CB_GameTex.utx` CB1,
+  `CB_VehicleSkins2.utx` cellcube).
+- **The package version picks the install to borrow stock packages from**:
+  the first 8 bytes are the tag `0x9E2A83C1` and the version word (low 16 bits
+  version, high 16 licensee); 61-69 UT99, 100-129 UT2004 (UT2004 is 128/29),
+  512 UT3. A `.uz2` file has no tag until decompressed.
+- **UT2004 Linux installs use lowercase `maps`** next to capitalised
+  `Textures`/`System`; search-folder matching must ignore case.

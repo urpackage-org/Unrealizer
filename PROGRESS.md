@@ -4,6 +4,17 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
+## Feature freeze: bug fixes and UI/UX (from 2026-12-03)
+
+No new features after v0.3. First pass (PR #60) came from clicking through the viewer in a live
+window (Xvfb + software Vulkan, 1440x900) and probing the CLI with wrong inputs:
+
+- **Viewer layout**: the right panel no longer grows over the viewport (the Weapon Builder tab used to take the whole window); tabs and the viewport toolbar wrap, the recipe row keeps Load / Save / Copy visible, dialogs open centred.
+- **Viewer state**: leaving the Map Builder brings back the asset (or texture) that was open; builders bring the viewport forward over a texture/sound view; the asset returns in the bind pose after a 3D print preview.
+- **Viewer clarity**: package badges come from the header (a UC2 `.unr` is no longer badged UT99); package contents are sorted by name with "N viewable of M exports"; untextured meshes say where the skin was looked for; symbols missing from the bundled fonts were replaced (`tests/ui_glyphs.rs` guards this).
+- **CLI**: `convert --to ue45` fails clearly when there is no texture to write (it used to print `unimplemented_or_partial` and exit 0); wrong-command errors say what the package holds and point at `scan`; piping into `head` no longer panics.
+- **Not checked**: behaviour on a real GPU, and the builders' preset / install / compile flows, which need game installs.
+
 ## v0.3 refinements (`feat/v0.3-refinements`, 2026-12-03)
 
 - **Track 1 — Easier Mixer (`unrealizer-viewer`, `unrealizer-core`)**: part nudges (`offset`/`rotation`/`scale`), 12 embedded showcase presets, portable `.recipe.json` load/save/copy (`<game>:<rel>`), 150ms camera-preserving Live preview, Class selection fix, `WeaponView` selector, and lazy `Retargeter`.

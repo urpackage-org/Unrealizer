@@ -86,6 +86,35 @@ pub fn guess_family(path: &Path) -> &'static str {
     }
 }
 
+/// Which game family a file belongs to. Packages are told apart by their
+/// header, because games share extensions (a UC2 map is a `.unr` too);
+/// everything else, and any package the header does not settle, goes by
+/// extension.
+pub fn file_family(path: &Path) -> &'static str {
+    header_family(path).unwrap_or_else(|| guess_family(path))
+}
+
+/// Game family from the first few hundred bytes of a package (no table reads).
+fn header_family(path: &Path) -> Option<&'static str> {
+    use std::io::Read;
+    use unrealizer_core::games::catalog::{identify_package, Title};
+    if !is_expandable_package(path) {
+        return None;
+    }
+    let mut buf = [0u8; 512];
+    let n = std::fs::File::open(path).ok()?.read(&mut buf).ok()?;
+    let mut r = unrealizer_core::binary::BinaryReader::new(&buf[..n]);
+    let header = unrealizer_core::package::PackageHeader::parse(&mut r).ok()?;
+    Some(match identify_package(&header, path).first()? {
+        Title::Unreal => "Unreal",
+        Title::Ut99 | Title::Ut99Dreamcast | Title::Ut99Ps2 => "UT99",
+        Title::Ut2003 | Title::Ut2004 | Title::Uc1 | Title::Uc2 => "UT2004 / UC2",
+        Title::Unreal2 => "Unreal II",
+        Title::Ut3 | Title::Ut3Ps3 | Title::Ut3Xbox360 | Title::Udk => "UT3",
+        Title::Ut4 | Title::Ue5 => "UE4 / UE5",
+    })
+}
+
 /// True when `path` is a multi-export Unreal package (expandable in the tree).
 pub fn is_expandable_package(path: &Path) -> bool {
     matches!(
@@ -295,7 +324,7 @@ pub struct PackageListing {
 pub fn list_package(path: &Path) -> anyhow::Result<PackageListing> {
     let (pkg, _) =
         Package::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-    let viewable = pkg
+    let mut viewable: Vec<PackageEntry> = pkg
         .exports
         .iter()
         .filter_map(|e| {
@@ -309,6 +338,9 @@ pub fn list_package(path: &Path) -> anyhow::Result<PackageListing> {
                 })
         })
         .collect();
+    // By name, as the tree shows them; export order is save order, which
+    // reads as random.
+    viewable.sort_by_key(|e| e.name.to_ascii_lowercase());
     Ok(PackageListing {
         generation: pkg.header.generation.to_string(),
         export_count: pkg.exports.len(),
@@ -2154,6 +2186,35 @@ mod tests {
         assert!(is_archive(Path::new("Game.PAK")));
         assert!(is_archive(Path::new("Game.utoc")));
         assert!(!is_archive(Path::new("Mesh.uasset")));
+    }
+
+    #[test]
+    fn package_listing_is_sorted_by_name() {
+        let Some(path) = asset("HumanFemaleA.ukx") else {
+            return;
+        };
+        let listing = list_package(&path).unwrap();
+        let names: Vec<String> = listing
+            .viewable
+            .iter()
+            .map(|e| e.name.to_ascii_lowercase())
+            .collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+        assert!(listing.viewable.len() < listing.export_count);
+    }
+
+    #[test]
+    fn package_family_comes_from_the_header_not_the_extension() {
+        // DM-Praxis.unr is an Unreal Championship 2 map; `.unr` alone says UT99.
+        let Some(praxis) = asset("DM-Praxis.unr") else {
+            return;
+        };
+        assert_eq!(file_family(&praxis), "UT2004 / UC2");
+        // Unreadable packages and other files fall back to the extension.
+        assert_eq!(file_family(Path::new("missing/DM-Deck16.unr")), "UT99");
+        assert_eq!(file_family(Path::new("missing/shot.png")), "Image");
     }
 
     #[test]

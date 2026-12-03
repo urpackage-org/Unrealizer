@@ -955,7 +955,7 @@ impl WeaponBuilder {
                             let is_nudged =
                                 self.nudges.get(&part).is_some_and(|n| !n.is_identity());
                             let active = self.active_nudge == Some(part);
-                            let btn_text = if is_nudged { "🎛*" } else { "🎛" };
+                            let btn_text = if is_nudged { "⚙*" } else { "⚙" };
                             if ui
                                 .add_enabled(
                                     chosen != Choice::Removed,

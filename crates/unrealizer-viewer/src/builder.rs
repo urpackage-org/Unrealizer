@@ -135,19 +135,18 @@ pub(crate) fn recipe_toolbar_ui(
                     }
                 });
             }
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(recipe_path)
-                        .hint_text("path/to/mix.recipe.json")
-                        .desired_width((ui.available_width() - 125.0).max(100.0)),
-                );
+            // Buttons first, from the right edge, so the path field takes
+            // whatever is left and the row never outgrows the panel.
+            let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+            let right_to_left = egui::Layout::right_to_left(egui::Align::Center);
+            ui.allocate_ui_with_layout(row, right_to_left, |ui| {
                 let has_path = !recipe_path.trim().is_empty();
                 if ui
-                    .add_enabled(has_path, egui::Button::new("📂 Load"))
-                    .on_hover_text("Load .recipe.json file")
+                    .add_enabled(can_save, egui::Button::new("📋"))
+                    .on_hover_text("Copy portable recipe JSON to clipboard")
                     .clicked()
                 {
-                    action = Some(RecipeBarAction::LoadFile(PathBuf::from(recipe_path.trim())));
+                    action = Some(RecipeBarAction::CopyJson);
                 }
                 if ui
                     .add_enabled(can_save && has_path, egui::Button::new("💾 Save"))
@@ -157,12 +156,17 @@ pub(crate) fn recipe_toolbar_ui(
                     action = Some(RecipeBarAction::SaveFile(PathBuf::from(recipe_path.trim())));
                 }
                 if ui
-                    .add_enabled(can_save, egui::Button::new("📋"))
-                    .on_hover_text("Copy portable recipe JSON to clipboard")
+                    .add_enabled(has_path, egui::Button::new("📂 Load"))
+                    .on_hover_text("Load .recipe.json file")
                     .clicked()
                 {
-                    action = Some(RecipeBarAction::CopyJson);
+                    action = Some(RecipeBarAction::LoadFile(PathBuf::from(recipe_path.trim())));
                 }
+                ui.add(
+                    egui::TextEdit::singleline(recipe_path)
+                        .hint_text("path/to/mix.recipe.json")
+                        .desired_width(ui.available_width()),
+                );
             });
         });
     action
@@ -823,7 +827,7 @@ impl CharacterBuilder {
                                 let is_nudged =
                                     self.nudges.get(&region).is_some_and(|n| !n.is_identity());
                                 let active = self.active_nudge == Some(region);
-                                let btn_text = if is_nudged { "🎛*" } else { "🎛" };
+                                let btn_text = if is_nudged { "⚙*" } else { "⚙" };
                                 if ui
                                     .selectable_label(active, btn_text)
                                     .on_hover_text("Nudge offset, rotation, or scale for this part")

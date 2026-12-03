@@ -150,6 +150,28 @@ fn export_missing_package_fails() {
     assert!(stderr.contains("failed to open"));
 }
 
+/// `unrealizer list pkg | head` closes the pipe early; that must end the
+/// command quietly, not with a "failed printing to stdout" panic.
+#[cfg(unix)]
+#[test]
+fn closed_output_pipe_does_not_panic() {
+    let path = temp_file("pipe.u");
+    std::fs::write(&path, minimal_ue1_package()).unwrap();
+
+    let mut child = Command::new(bin())
+        .arg("list")
+        .arg(&path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take()); // the reader goes away before anything is written
+    let out = child.wait_with_output().unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("panicked"), "stderr: {stderr}");
+}
+
 #[test]
 fn export_package_without_skeletal_mesh_fails_cleanly() {
     let path = temp_file("no-mesh.u");
@@ -166,6 +188,11 @@ fn export_package_without_skeletal_mesh_fails_cleanly() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("no SkeletalMesh export found"));
+    // Wrong command for the file: say what it holds and where to look, in
+    // place of the parser's "invalid data at offset 0".
+    assert!(stderr.contains("it holds 1 texture"), "stderr: {stderr}");
+    assert!(stderr.contains("unrealizer scan"), "stderr: {stderr}");
+    assert!(!stderr.contains("invalid data"), "stderr: {stderr}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1024,6 +1051,36 @@ fn convert_to_gltf_writes_a_character_folder() {
     assert!(out_dir.join("MercFemaleA.gltf").is_file());
     assert!(out_dir.join("MercFemaleA.bin").is_file());
     assert!(out_dir.join("closure.json").is_file());
+}
+
+#[test]
+fn convert_to_ue45_fails_when_the_package_has_no_texture() {
+    // `--to ue45` writes textures only; a character package used to print
+    // "unimplemented_or_partial", write nothing and exit 0.
+    let Some(source) =
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "HumanFemaleA.ukx")
+    else {
+        return;
+    };
+    let out_path = temp_file("merc-female-a-ue45");
+    let _ = std::fs::remove_file(&out_path);
+
+    let out = Command::new(bin())
+        .arg("convert")
+        .arg(&source)
+        .arg("--to")
+        .arg("ue45")
+        .arg("-o")
+        .arg(&out_path)
+        .output()
+        .unwrap();
+
+    assert!(!out.status.success());
+    assert!(!out_path.exists());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("textures only"), "stderr: {stderr}");
+    assert!(stderr.contains("skeletal mesh"), "stderr: {stderr}");
+    assert!(stderr.contains("--to gltf"), "stderr: {stderr}");
 }
 
 #[test]

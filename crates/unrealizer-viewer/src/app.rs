@@ -331,6 +331,9 @@ pub struct ViewerApp {
     pub map_builder: MapBuilder,
     /// The viewport shows the Map Builder's layout (keep the camera on edits).
     map_shown: bool,
+    /// What was open before the Map Builder took over the viewport; it
+    /// comes back when the user leaves the Map Builder tab.
+    map_stash: Option<(Scene, ActiveView)>,
     pub photo: PhotoPanel,
     pub weapon_builder: WeaponBuilder,
     right_tab: RightTab,
@@ -390,6 +393,7 @@ impl ViewerApp {
                 m
             },
             map_shown: false,
+            map_stash: None,
             photo: PhotoPanel::default(),
             weapon_builder: WeaponBuilder::default(),
             right_tab: RightTab::Details,
@@ -436,7 +440,7 @@ impl ViewerApp {
         if app.last_crash.is_some() {
             app.log(
                 LogLevel::Warn,
-                "The previous session crashed. Use Help → Report a Problem… to review and share the details.".into(),
+                "The previous session crashed. Use Help › Report a Problem… to review and share the details.".into(),
             );
         }
         if app.prefs.check_updates_on_startup {
@@ -842,6 +846,9 @@ impl ViewerApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
+            // Open in the middle, clear of the menu bar.
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
             .default_width(640.0)
             .default_height(580.0)
             .show(ctx, |ui| {
@@ -979,6 +986,7 @@ impl ViewerApp {
                         if ui.button("Clear viewport").clicked() {
                             self.active_view.stop_audio();
                             self.active_view = ActiveView::Mesh;
+                            self.leave_map_view();
                             self.scene.clear();
                             self.selected = None;
                         }
@@ -1192,6 +1200,10 @@ impl ViewerApp {
                         // Its older revision differs from the preview's, so
                         // the viewport re-uploads it.
                         self.scene = s;
+                        // The animation bar reset to the bind pose when the
+                        // preview replaced the asset; match it, or the asset
+                        // comes back frozen mid-animation.
+                        self.scene.set_pose(0, None);
                     }
                 }
                 PrintAction::Log(ok, text) => {
@@ -1347,7 +1359,7 @@ impl ViewerApp {
             .show(ui, |ui| {
                 theme::header_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.selectable_value(&mut self.right_tab, RightTab::Details, "☰ Details");
                         ui.selectable_value(
                             &mut self.right_tab,
@@ -1368,7 +1380,9 @@ impl ViewerApp {
                         );
                     });
                 });
-                egui::ScrollArea::vertical()
+                // Scroll both ways: content wider than the panel must scroll,
+                // not push the panel across the viewport.
+                egui::ScrollArea::both()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         egui::Frame::new()
@@ -1412,13 +1426,15 @@ impl ViewerApp {
         for event in events {
             match event {
                 BuilderEvent::Show { mesh, keep_camera } => {
+                    self.show_viewport();
                     self.show_single_with_camera(*mesh, keep_camera);
                 }
                 BuilderEvent::ShowMany {
                     models,
                     keep_camera,
                 } => {
-                    self.map_shown = false;
+                    self.show_viewport();
+                    self.leave_map_view();
                     self.viewport.keep_camera = keep_camera;
                     self.scene.clear();
                     for (mesh, transform) in models {
@@ -1437,9 +1453,47 @@ impl ViewerApp {
     }
 
     fn show_single_with_camera(&mut self, mesh: ViewMesh, keep_camera: bool) {
-        self.map_shown = false;
+        self.leave_map_view();
         self.viewport.keep_camera = keep_camera;
         self.scene.set_single(mesh);
+    }
+
+    /// A builder drew something in the viewport: bring it forward if a
+    /// texture, sound or text view was covering it.
+    fn show_viewport(&mut self) {
+        self.active_view.stop_audio();
+        self.active_view = ActiveView::Mesh;
+    }
+
+    /// The viewport is about to show something other than the Map Builder's
+    /// layout, so there is no earlier view left to bring back.
+    fn leave_map_view(&mut self) {
+        self.map_shown = false;
+        self.map_stash = None;
+    }
+
+    /// Leaving the Map Builder tab brings back the asset that was open
+    /// before the map took over the viewport. With nothing to bring back,
+    /// the map stays up.
+    fn restore_after_map(&mut self) {
+        if !self.map_shown || self.right_tab == RightTab::Map {
+            return;
+        }
+        if let Some((scene, view)) = self.map_stash.take() {
+            self.map_shown = false;
+            self.viewport.keep_camera = false;
+            // Its older revision differs from the map's, so the viewport
+            // re-uploads it and the animation bar resets to the bind pose.
+            self.scene = scene;
+            self.scene.set_pose(0, None);
+            // A texture or sound opened since then stays on screen.
+            if matches!(self.active_view, ActiveView::Mesh) {
+                self.active_view = view;
+            }
+            // Frame it now: photo mode, if that is where the user went,
+            // takes over the camera before the viewport would.
+            self.viewport.frame_scene(&self.scene);
+        }
     }
 
     fn map_body(&mut self, ui: &mut egui::Ui) {
@@ -1457,6 +1511,15 @@ impl ViewerApp {
                     // Frame the layout when it first appears, then leave the
                     // camera where the user put it while they edit.
                     self.viewport.keep_camera = self.map_shown;
+                    // The map draws in the viewport, so bring that forward
+                    // if a texture, sound or text view was covering it.
+                    self.active_view.stop_audio();
+                    let view = std::mem::take(&mut self.active_view);
+                    if !self.map_shown
+                        && (!self.scene.models().is_empty() || !matches!(view, ActiveView::Mesh))
+                    {
+                        self.map_stash = Some((self.scene.clone(), view));
+                    }
                     self.map_shown = true;
                     self.scene.clear();
                     for (mesh, transform) in models {
@@ -1719,6 +1782,43 @@ impl ViewerApp {
                         });
                     });
                 }
+                // A package opened away from its game shows flat slot colours:
+                // say where the viewer looked for the skin.
+                let untextured = mesh
+                    .materials
+                    .iter()
+                    .filter(|m| m.texture.is_none())
+                    .count();
+                // Only for the asset as loaded from its file: a print preview
+                // or a builder's mix has flat colours for its own reasons.
+                let from_package = matches!(
+                    mesh.kind,
+                    crate::scene::AssetKind::Character
+                        | crate::scene::AssetKind::StaticMesh
+                        | crate::scene::AssetKind::VertexMesh
+                ) && self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|s| mesh.source.ends_with(file_name(&s.path).as_str()));
+                if untextured > 0 && from_package {
+                    let which = if untextured == mesh.materials.len() {
+                        "No skin found".to_string()
+                    } else {
+                        format!(
+                            "{untextured} of {} slots have no skin",
+                            mesh.materials.len()
+                        )
+                    };
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{which}: it is not in this package, beside it, or in its \
+                             game's texture folders."
+                        ))
+                        .size(11.0)
+                        .color(theme::text_dim()),
+                    );
+                }
             });
 
         if !mesh.bones.is_empty() {
@@ -1924,6 +2024,7 @@ impl eframe::App for ViewerApp {
         let ctx = ui.ctx().clone();
         self.poll_loads(&ctx);
         self.poll_update();
+        self.restore_after_map();
         let dt = ctx.input(|i| i.stable_dt).min(0.1);
         if self.player.tick(dt, &mut self.scene) {
             ctx.request_repaint();
@@ -1957,7 +2058,7 @@ impl eframe::App for ViewerApp {
                 ActiveView::Mesh => {
                     theme::header_frame().show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let upd = self.viewport.toolbar_with_prefs(
                                 ui,
                                 &self.scene,
@@ -2375,7 +2476,7 @@ fn draw_text_view(
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             let title = if dirty {
-                format!("● {}", txt.name)
+                format!("• {}", txt.name)
             } else {
                 txt.name.clone()
             };

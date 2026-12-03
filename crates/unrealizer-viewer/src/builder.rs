@@ -827,7 +827,7 @@ impl CharacterBuilder {
                                 let is_nudged =
                                     self.nudges.get(&region).is_some_and(|n| !n.is_identity());
                                 let active = self.active_nudge == Some(region);
-                                let btn_text = if is_nudged { "🎛*" } else { "🎛" };
+                                let btn_text = if is_nudged { "⚙*" } else { "⚙" };
                                 if ui
                                     .selectable_label(active, btn_text)
                                     .on_hover_text("Nudge offset, rotation, or scale for this part")

@@ -440,7 +440,7 @@ impl ViewerApp {
         if app.last_crash.is_some() {
             app.log(
                 LogLevel::Warn,
-                "The previous session crashed. Use Help → Report a Problem… to review and share the details.".into(),
+                "The previous session crashed. Use Help › Report a Problem… to review and share the details.".into(),
             );
         }
         if app.prefs.check_updates_on_startup {
@@ -2464,7 +2464,7 @@ fn draw_text_view(
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             let title = if dirty {
-                format!("● {}", txt.name)
+                format!("• {}", txt.name)
             } else {
                 txt.name.clone()
             };

@@ -1363,7 +1363,7 @@ impl ScriptEditor {
                                 title = b.path.as_ref().map(|p| file_name(p)).unwrap_or(title);
                             }
                             if b.dirty() {
-                                title.push_str(" ●");
+                                title.push_str(" •");
                             }
                             if b.read_only() {
                                 title = format!("🔒 {title}");

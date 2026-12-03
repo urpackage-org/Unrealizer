@@ -231,6 +231,30 @@ fn print_and_render_without_a_mesh_say_what_the_package_holds() {
     }
 }
 
+#[test]
+fn weapon_info_without_asset_or_class_says_what_to_pass() {
+    let path = temp_file("weapon-info.usx");
+    std::fs::write(
+        &path,
+        minimal_compact_package(126, false, "StaticMesh", "MyMesh2"),
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .arg("weapon-info")
+        .arg(&path)
+        .output()
+        .unwrap();
+
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--asset"), "stderr: {stderr}");
+    assert!(stderr.contains("--class"), "stderr: {stderr}");
+    assert!(stderr.contains("unrealizer scan"), "stderr: {stderr}");
+    // The mixer's internal source label is not something the user typed.
+    assert!(!stderr.contains("weapon source"), "stderr: {stderr}");
+}
+
 // ---------------------------------------------------------------------------
 // UE1 character fixture (mirrors unrealizer-core/tests/ue1_character.rs)
 // ---------------------------------------------------------------------------

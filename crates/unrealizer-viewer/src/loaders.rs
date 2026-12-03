@@ -259,7 +259,14 @@ pub fn load_from_archive(archive_path: &Path, entry_path: &str) -> anyhow::Resul
         .load_package(entry_path)
         .map_err(|e| anyhow!("failed to open {entry_path}: {e}"))?;
     let source = format!("{} · {entry_path}", file_label(archive_path));
-    load_ue45_loaded(&lp, None, source, |rel| vfs.load_package(rel))
+    let ext_actors: Vec<String> = vfs
+        .external_actor_packages(entry_path)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    load_ue45_loaded_with_actors(&lp, None, source, Some(&ext_actors), |rel| {
+        vfs.load_package(rel)
+    })
 }
 
 fn extension(path: &Path) -> String {
@@ -1254,6 +1261,22 @@ pub fn load_ue45_loaded<F>(
     lp: &unrealizer_core::archive::LoadedPackage,
     object: Option<&PackageEntry>,
     source: String,
+    load_pkg: F,
+) -> anyhow::Result<ViewMesh>
+where
+    F: FnMut(&str) -> unrealizer_core::Result<unrealizer_core::archive::LoadedPackage>,
+{
+    load_ue45_loaded_with_actors(lp, object, source, None, load_pkg)
+}
+
+/// Like [`load_ue45_loaded`], with explicit World Partition `__ExternalActors__`
+/// package paths (`Some(...)` for `.pak`/`.utoc` archives; `None` for loose
+/// disk `.umap`s to walk `__ExternalActors__` on disk).
+pub fn load_ue45_loaded_with_actors<F>(
+    lp: &unrealizer_core::archive::LoadedPackage,
+    object: Option<&PackageEntry>,
+    source: String,
+    external_actors: Option<&[String]>,
     mut load_pkg: F,
 ) -> anyhow::Result<ViewMesh>
 where
@@ -1268,7 +1291,7 @@ where
             .iter()
             .any(|e| export_class_name(&lp.package, e).eq_ignore_ascii_case("Level"));
     if is_map {
-        return load_ue45_map(lp, source, &mut load_pkg);
+        return load_ue45_map(lp, source, external_actors, &mut load_pkg);
     }
 
     let export = lp
@@ -1337,6 +1360,7 @@ fn apply_ue45_materials(
 fn load_ue45_map<F>(
     lp: &unrealizer_core::archive::LoadedPackage,
     source: String,
+    external_actors: Option<&[String]>,
     load_pkg: &mut F,
 ) -> anyhow::Result<ViewMesh>
 where
@@ -1347,8 +1371,31 @@ where
     use unrealizer_core::ir::math::rotator_axes;
     use unrealizer_core::ir::{IrSkeletalMesh, IrTexture};
 
-    let level = ue45::level::read_level(&lp.package, &lp.data)
+    let mut level = ue45::level::read_level(&lp.package, &lp.data)
         .with_context(|| format!("failed to read level {source}"))?;
+    let from_disk = external_actors.is_none();
+    match external_actors {
+        Some(paths) => {
+            for ext_path in paths {
+                if let Ok(ext) = load_pkg(ext_path) {
+                    if let Ok(sub) = ue45::level::read_level(&ext.package, &ext.data) {
+                        level.extend(sub, Some((ext_path, &ext.package)));
+                    }
+                }
+            }
+        }
+        None if !lp.path.is_empty() => {
+            for ext_file in ue45::level::external_actor_files_on_disk(Path::new(&lp.path)) {
+                let label = ext_file.display().to_string();
+                if let Ok(ext) = unrealizer_core::archive::LoadedPackage::open(&ext_file) {
+                    if let Ok(sub) = ue45::level::read_level(&ext.package, &ext.data) {
+                        level.extend(sub, Some((&label, &ext.package)));
+                    }
+                }
+            }
+        }
+        None => {}
+    }
     let map_name = Path::new(&lp.path)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -1364,7 +1411,12 @@ where
                 ue45::texture::read_texture(&lp.package, e, &lp.data, lp.bulk.as_deref()).ok()
             })
         } else if let Some((ref pkg_path, ref obj_name)) = tile.heightmap_package {
-            load_pkg(pkg_path).ok().and_then(|hp| {
+            let loaded = if from_disk && Path::new(pkg_path).is_file() {
+                unrealizer_core::archive::LoadedPackage::open(Path::new(pkg_path)).ok()
+            } else {
+                load_pkg(pkg_path).ok()
+            };
+            loaded.and_then(|hp| {
                 let exp = hp.package.exports.iter().find(|e| {
                     export_class_name(&hp.package, e).eq_ignore_ascii_case("Texture2D")
                         && e.object_name.eq_ignore_ascii_case(obj_name)

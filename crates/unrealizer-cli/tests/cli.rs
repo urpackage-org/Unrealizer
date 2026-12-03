@@ -1027,6 +1027,36 @@ fn convert_to_gltf_writes_a_character_folder() {
 }
 
 #[test]
+fn convert_to_ue45_fails_when_the_package_has_no_texture() {
+    // `--to ue45` writes textures only; a character package used to print
+    // "unimplemented_or_partial", write nothing and exit 0.
+    let Some(source) =
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "HumanFemaleA.ukx")
+    else {
+        return;
+    };
+    let out_path = temp_file("merc-female-a-ue45");
+    let _ = std::fs::remove_file(&out_path);
+
+    let out = Command::new(bin())
+        .arg("convert")
+        .arg(&source)
+        .arg("--to")
+        .arg("ue45")
+        .arg("-o")
+        .arg(&out_path)
+        .output()
+        .unwrap();
+
+    assert!(!out.status.success());
+    assert!(!out_path.exists());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("textures only"), "stderr: {stderr}");
+    assert!(stderr.contains("skeletal mesh"), "stderr: {stderr}");
+    assert!(stderr.contains("--to gltf"), "stderr: {stderr}");
+}
+
+#[test]
 fn convert_to_gltf_writes_a_ue1_weapon_folder() {
     // UT99-era first-person grenade launcher: a UE1 LodMesh with four
     // textures in the same package and eight vertex-animation sequences.

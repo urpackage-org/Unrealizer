@@ -13,6 +13,7 @@ window (Xvfb + software Vulkan, 1440x900) and probing the CLI with wrong inputs:
 - **Viewer state**: leaving the Map Builder brings back the asset (or texture) that was open; builders bring the viewport forward over a texture/sound view; the asset returns in the bind pose after a 3D print preview.
 - **Viewer clarity**: package badges come from the header (a UC2 `.unr` is no longer badged UT99); package contents are sorted by name with "N viewable of M exports"; untextured meshes say where the skin was looked for; symbols missing from the bundled fonts were replaced (`tests/ui_glyphs.rs` guards this).
 - **CLI**: `convert --to ue45` fails clearly when there is no texture to write (it used to print `unimplemented_or_partial` and exit 0); wrong-command errors say what the package holds and point at `scan`; piping into `head` no longer panics.
+- **Second pass**: Photo mode's Save to / Render / recipe rows stay pinned at the bottom of the tab (Render used to sit below the fold at 900 px); `convert` on a map sums up unresolved textures by package (DM-Praxis printed 43 names on one line; `map.json` still lists them all); `print` and `render` on a package with no mesh say what it holds and point at `scan`, like `export` does.
 - **Not checked**: behaviour on a real GPU, and the builders' preset / install / compile flows, which need game installs.
 
 ## v0.3 refinements (`feat/v0.3-refinements`, 2026-12-03)

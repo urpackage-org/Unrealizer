@@ -1380,6 +1380,17 @@ impl ViewerApp {
                         );
                     });
                 });
+                // Photo mode's Render button stays on screen while the
+                // settings above it scroll.
+                if self.right_tab == RightTab::Photo {
+                    egui::Panel::bottom("photo_actions")
+                        .frame(
+                            egui::Frame::new()
+                                .fill(theme::bg_header())
+                                .inner_margin(egui::Margin::same(8)),
+                        )
+                        .show(ui, |ui| self.photo_actions(ui, frame));
+                }
                 // Scroll both ways: content wider than the panel must scroll,
                 // not push the panel across the viewport.
                 egui::ScrollArea::both()
@@ -1391,7 +1402,7 @@ impl ViewerApp {
                                 RightTab::Details => self.details_body(ui),
                                 RightTab::Builder => self.builder_body(ui),
                                 RightTab::Map => self.map_body(ui),
-                                RightTab::Photo => self.photo_body(ui, frame),
+                                RightTab::Photo => self.photo_body(ui),
                                 RightTab::Weapons => self.weapon_builder_body(ui),
                             });
                     });
@@ -1532,10 +1543,15 @@ impl ViewerApp {
         }
     }
 
-    fn photo_body(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
-        let events = self
-            .photo
-            .ui(ui, frame, &mut self.scene, &mut self.viewport, &self.player);
+    fn photo_body(&mut self, ui: &mut egui::Ui) {
+        self.photo
+            .settings_ui(ui, &self.scene, &mut self.viewport, &self.player);
+    }
+
+    fn photo_actions(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
+        let events =
+            self.photo
+                .actions_ui(ui, frame, &self.scene, &mut self.viewport, &self.player);
         self.photo_events(events);
     }
 

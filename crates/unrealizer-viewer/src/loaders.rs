@@ -1193,6 +1193,18 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
                     view.apply_ir_materials(&c.materials, &c.textures);
                     Ok(view)
                 }
+                // Neither kind of mesh: keep the character error in the chain
+                // so callers can tell "nothing here" from a failed read.
+                Err(char_err)
+                    if unrealizer_core::assets::common::find_static_mesh_export(
+                        &pkg,
+                        object.map(|o| o.name.as_str()),
+                    )
+                    .is_none() =>
+                {
+                    Err(anyhow::Error::new(char_err)
+                        .context(format!("no readable mesh in {}", path.display())))
+                }
                 Err(char_err) => {
                     load_ue2_static(path, &pkg, &data, object, source).map_err(|sm_err| {
                         anyhow!("no readable skeletal or static mesh: {char_err}; {sm_err}")
@@ -1221,6 +1233,18 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
                         from_character(&c.character, AssetKind::Character, source, &c.textures);
                     view.apply_ir_materials(&c.materials, &c.textures);
                     Ok(view)
+                }
+                // Neither kind of mesh: keep the character error in the chain
+                // so callers can tell "nothing here" from a failed read.
+                Err(char_err)
+                    if unrealizer_core::assets::common::find_static_mesh_export(
+                        &pkg,
+                        object.map(|o| o.name.as_str()),
+                    )
+                    .is_none() =>
+                {
+                    Err(anyhow::Error::new(char_err)
+                        .context(format!("no readable mesh in {}", path.display())))
                 }
                 Err(char_err) => {
                     load_ue3_static(path, &pkg, &data, object, source).map_err(|sm_err| {

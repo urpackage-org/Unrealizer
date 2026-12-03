@@ -150,6 +150,28 @@ fn export_missing_package_fails() {
     assert!(stderr.contains("failed to open"));
 }
 
+/// `unrealizer list pkg | head` closes the pipe early; that must end the
+/// command quietly, not with a "failed printing to stdout" panic.
+#[cfg(unix)]
+#[test]
+fn closed_output_pipe_does_not_panic() {
+    let path = temp_file("pipe.u");
+    std::fs::write(&path, minimal_ue1_package()).unwrap();
+
+    let mut child = Command::new(bin())
+        .arg("list")
+        .arg(&path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take()); // the reader goes away before anything is written
+    let out = child.wait_with_output().unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("panicked"), "stderr: {stderr}");
+}
+
 #[test]
 fn export_package_without_skeletal_mesh_fails_cleanly() {
     let path = temp_file("no-mesh.u");

@@ -296,6 +296,14 @@ enum RecipeAction {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Rust ignores SIGPIPE, so `unrealizer list pkg | head` would panic with
+    // "failed printing to stdout" once head exits. Restore the default: the
+    // command just ends when its reader goes away.
+    #[cfg(unix)]
+    // SAFETY: called once, before any other thread exists.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     tracing_subscriber::fmt::init();
 
     let cli = Cli::parse();

@@ -67,7 +67,7 @@ def make_fixture(root: Path, ver: str = "0.2.1") -> None:
     (root / "README.md").write_text(
         (
             f'<img src="https://img.shields.io/badge/release-v{ver}-FFB61C?style=for-the-badge" alt="Release v{ver}">\n'
-            f"[GitHub Releases](https://github.com/urpackage/Unrealizer/releases/tag/v{ver})\n"
+            f"[GitHub Releases](https://github.com/urpackage-org/Unrealizer/releases/tag/v{ver})\n"
         ),
         encoding="utf-8",
     )
@@ -210,12 +210,12 @@ class ReleasePrepTests(unittest.TestCase):
         (hub / "index.html").write_text(
             '<span class="section-tag">FLAGSHIP TOOL // UNREALIZER v0.2.2</span>\n'
             '<img src="assets/img/unrealizer-browser.jpg" alt="Unrealizer 0.2.2 Browser">\n'
-            '<a href="https://github.com/urpackage/Unrealizer/releases/tag/v0.2.2">Download v0.2.2</a>\n'
-            '<a href="https://github.com/urpackage/Unrealizer/releases/download/v0.2.2/unrealizer-0.2.2-win.zip">zip</a>\n'
+            '<a href="https://github.com/urpackage-org/Unrealizer/releases/tag/v0.2.2">Download v0.2.2</a>\n'
+            '<a href="https://github.com/urpackage-org/Unrealizer/releases/download/v0.2.2/unrealizer-0.2.2-win.zip">zip</a>\n'
             '<a href="https://github.com/other/tool/releases/tag/v9.9.9">Other Tool v9.9.9</a>\n'
             '<p>Unrealizer v0.2.2 installers</p>\n'
             '<div aria-label="Unrealizer v0.2.2 direct downloads">\n'
-            '<a href="https://github.com/urpackage/Unrealizer/releases/download/v0.2.2/SHA256SUMS.txt">sums</a>\n',
+            '<a href="https://github.com/urpackage-org/Unrealizer/releases/download/v0.2.2/SHA256SUMS.txt">sums</a>\n',
             encoding="utf-8",
         )
         (hub / "app.js").write_text(

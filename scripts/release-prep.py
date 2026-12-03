@@ -718,6 +718,17 @@ def cmd_public_sync(root: Path, target_dir: Path, public_url: str, source_stage:
                 raise RuntimeError(f"forbidden internal paths leaked into {target_dir}: {leaks}")
             if _run_step(["privacy-scan", str(target_dir)], target_dir, "Privacy scan (public sync)") != 0:
                 raise RuntimeError("privacy-scan failed on synced clone")
+            # Set after the scan (privacy-scan flags the clone's own git user.name).
+            # Commits made in this clone must carry the public identity, never the
+            # machine's global git user (that would publish a personal account name).
+            for key, env, default in (
+                ("user.name", "PUBLIC_AUTHOR_NAME", "urpackage"),
+                ("user.email", "PUBLIC_AUTHOR_EMAIL", "308992349+urpackage@users.noreply.github.com"),
+            ):
+                subprocess.run(
+                    ["git", "-C", str(target_dir), "config", key, os.environ.get(env, default)],
+                    check=True,
+                )
         except Exception as exc:
             shutil.rmtree(target_dir, ignore_errors=True)
             print(f"Error: {exc}", file=sys.stderr)

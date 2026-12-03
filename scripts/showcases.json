@@ -1,0 +1,125 @@
+{
+  "schema": 1,
+  "items": [
+    {
+      "slug": "corrupt-merc",
+      "group": "characters",
+      "recipe": "docs/recipes/examples/corrupt-merc.recipe.json",
+      "gltf": "CorruptMerc.gltf",
+      "style": "neon",
+      "shot": "three-quarter",
+      "orbit": 30,
+      "anim": "Idle_Rest",
+      "frame": 10,
+      "title": "Corrupt Merc",
+      "subtitle": "UT2004 + UT3"
+    },
+    {
+      "slug": "krall-jugg",
+      "group": "characters",
+      "recipe": "docs/recipes/examples/krall-jugg.recipe.json",
+      "gltf": "KrallJugg.gltf",
+      "style": "sunset",
+      "shot": "front",
+      "orbit": 88,
+      "anim": "Idle_Rest",
+      "frame": 10,
+      "title": "Krall Juggernaut",
+      "subtitle": "UT2004 + UT3"
+    },
+    {
+      "slug": "ironguard-merc",
+      "group": "characters",
+      "recipe": "docs/recipes/examples/ironguard-merc.recipe.json",
+      "gltf": "IronGuardMerc.gltf",
+      "style": "showcase",
+      "shot": "three-quarter",
+      "orbit": 30,
+      "anim": "Idle_Rest",
+      "frame": 10,
+      "title": "IronGuard Merc",
+      "subtitle": "UT2004 + UT3"
+    },
+    {
+      "slug": "skaarj-corrupt",
+      "group": "characters",
+      "recipe": "docs/recipes/examples/skaarj-corrupt.recipe.json",
+      "gltf": "SkaarjCorrupt.gltf",
+      "style": "vapor",
+      "shot": "three-quarter",
+      "orbit": 30,
+      "anim": "Idle_Rest",
+      "frame": 10,
+      "title": "Skaarj Corrupt",
+      "subtitle": "UT2004 + UT3"
+    },
+    {
+      "slug": "iron-valkyrie",
+      "group": "characters",
+      "recipe": "docs/recipes/examples/iron-valkyrie.recipe.json",
+      "gltf": "IronValkyrie.gltf",
+      "style": "showcase",
+      "shot": "front",
+      "orbit": 115,
+      "anim": "Idle_Rest",
+      "frame": 10,
+      "title": "IronGuard Valkyrie",
+      "subtitle": "UT2004 + UT3"
+    },
+    {
+      "slug": "tri-era-shock",
+      "group": "weapons",
+      "recipe": "docs/recipes/examples/tri-era-shock.recipe.json",
+      "gltf": "TriEraShock.gltf",
+      "style": "neon",
+      "shot": "side",
+      "orbit": 60,
+      "title": "Tri-Era Shock Hybrid",
+      "subtitle": "UT99 + UT2004 + UT3"
+    },
+    {
+      "slug": "flak-leviathan",
+      "group": "weapons",
+      "recipe": "docs/recipes/examples/flak-leviathan.recipe.json",
+      "gltf": "FlakLeviathan.gltf",
+      "style": "sunset",
+      "shot": "side",
+      "orbit": 60,
+      "title": "Flak Leviathan",
+      "subtitle": "UT99 + UT2004 + UT3"
+    },
+    {
+      "slug": "plasma-link-hybrid",
+      "group": "weapons",
+      "recipe": "docs/recipes/examples/plasma-link-hybrid.recipe.json",
+      "gltf": "PlasmaLinkHybrid.gltf",
+      "style": "vapor",
+      "shot": "side",
+      "orbit": 60,
+      "title": "Plasma Link Hybrid",
+      "subtitle": "UT99 + UT2004 + UT3"
+    },
+    {
+      "slug": "stinger-assault",
+      "group": "weapons",
+      "recipe": "docs/recipes/examples/stinger-assault.recipe.json",
+      "gltf": "StingerAssault.gltf",
+      "style": "noir",
+      "shot": "side",
+      "orbit": 120,
+      "title": "Stinger Assault Cannon",
+      "subtitle": "UT99 + UT2004 + UT3"
+    },
+    {
+      "slug": "eightball-minigun",
+      "group": "weapons",
+      "recipe": "docs/recipes/examples/eightball-minigun.recipe.json",
+      "gltf": "EightballMinigun.gltf",
+      "style": "showcase",
+      "shot": "side",
+      "orbit": 60,
+      "title": "Eightball Minigun",
+      "subtitle": "UT99 + UT2004 + UT3"
+    }
+  ]
+}

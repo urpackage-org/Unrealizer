@@ -201,6 +201,91 @@ class ReleasePrepTests(unittest.TestCase):
             2,
         )
 
+    def test_hub_check_and_bump_round_trip(self) -> None:
+        from unittest import mock
+
+        hub = self.tmpdir / "hub"
+        (hub / "assets/img").mkdir(parents=True)
+        (hub / "assets/img/unrealizer-browser.jpg").write_bytes(b"jpg")
+        (hub / "index.html").write_text(
+            '<span class="section-tag">FLAGSHIP TOOL // UNREALIZER v0.2.2</span>\n'
+            '<img src="assets/img/unrealizer-browser.jpg" alt="Unrealizer 0.2.2 Browser">\n'
+            '<a href="https://github.com/urpackage/Unrealizer/releases/tag/v0.2.2">Download v0.2.2</a>\n'
+            '<a href="https://github.com/urpackage/Unrealizer/releases/download/v0.2.2/unrealizer-0.2.2-win.zip">zip</a>\n'
+            '<a href="https://github.com/other/tool/releases/tag/v9.9.9">Other Tool v9.9.9</a>\n'
+            '<p>Unrealizer v0.2.2 installers</p>\n',
+            encoding="utf-8",
+        )
+        (hub / "app.js").write_text(
+            'const s = [{ src: "assets/img/unrealizer-browser.jpg", alt: "Unrealizer 0.2.2 shot" }];\n',
+            encoding="utf-8",
+        )
+        with mock.patch.object(RELEASE_PREP.shutil, "which", return_value=None):
+            self.assertEqual(RELEASE_PREP.cmd_hub_check(hub, expected="0.2.2"), 0)
+            self.assertEqual(RELEASE_PREP.cmd_hub_bump(hub, "0.3.0", dry_run=True), 0)
+            self.assertIn("UNREALIZER v0.2.2", (hub / "index.html").read_text(encoding="utf-8"))
+            self.assertEqual(RELEASE_PREP.cmd_hub_bump(hub, "0.3.0", dry_run=False), 0)
+            html_after = (hub / "index.html").read_text(encoding="utf-8")
+            self.assertIn("unrealizer-0.3.0-win.zip", html_after)
+            # Other repository release links must remain untouched.
+            self.assertIn("other/tool/releases/tag/v9.9.9", html_after)
+            self.assertIn("Unrealizer 0.3.0 shot", (hub / "app.js").read_text(encoding="utf-8"))
+
+            # Missing image breaks hub check.
+            (hub / "assets/img/unrealizer-browser.jpg").unlink()
+            self.assertNotEqual(RELEASE_PREP.cmd_hub_check(hub, expected="0.3.0"), 0)
+
+    def test_tidy_removes_only_matching_entries(self) -> None:
+        fake_root = self.tmpdir / "repo"
+        fake_tmp = self.tmpdir / "tmp"
+        (fake_root / "scripts/__pycache__").mkdir(parents=True)
+        (fake_root / "scripts/__pycache__/x.pyc").write_bytes(b"1")
+        (fake_tmp / "unrealizer-stale-123").mkdir(parents=True)
+        (fake_tmp / "keep-other-dir").mkdir(parents=True)
+        outside = self.tmpdir / "outside"
+        outside.mkdir()
+        (fake_tmp / "unrealizer-link").symlink_to(outside)
+
+        # Outside system tmp without allow_custom_tmp refuses cleanly.
+        self.assertEqual(RELEASE_PREP.cmd_tidy(fake_root, REPO_ROOT, dry_run=True, allow_custom_tmp=False), 2)
+        # Dry run leaves __pycache__ and temp dirs untouched.
+        self.assertEqual(RELEASE_PREP.cmd_tidy(fake_root, fake_tmp, dry_run=True, min_age_secs=0), 0)
+        self.assertTrue((fake_root / "scripts/__pycache__").exists())
+        self.assertTrue((fake_tmp / "unrealizer-stale-123").exists())
+        # Fresh temp entries survive min_age_secs=3600 while repo __pycache__ is cleaned.
+        self.assertEqual(RELEASE_PREP.cmd_tidy(fake_root, fake_tmp, dry_run=False, min_age_secs=3600), 0)
+        self.assertTrue((fake_tmp / "unrealizer-stale-123").exists())
+        self.assertFalse((fake_root / "scripts/__pycache__").exists())
+        # Actual cleanup with min_age_secs=0 removes stale dir, skips symlink & other dirs.
+        self.assertEqual(RELEASE_PREP.cmd_tidy(fake_root, fake_tmp, dry_run=False, min_age_secs=0), 0)
+        self.assertFalse((fake_tmp / "unrealizer-stale-123").exists())
+        self.assertTrue((fake_tmp / "keep-other-dir").exists())
+        self.assertTrue((fake_tmp / "unrealizer-link").is_symlink())
+
+    def test_public_sync_fails_closed_without_scanner_or_on_symlink(self) -> None:
+        from unittest import mock
+
+        repo_dir = self.tmpdir / "repo"
+        make_fixture(repo_dir, "0.2.2")
+        target = self.tmpdir / "pub-out"
+        with mock.patch.object(RELEASE_PREP.shutil, "which", return_value=None):
+            self.assertEqual(RELEASE_PREP.cmd_public_sync(repo_dir, target, "https://example.invalid/repo.git"), 1)
+        stage = self.tmpdir / "bad-stage"
+        stage.mkdir()
+        (stage / "link").symlink_to(self.tmpdir)
+        with mock.patch.object(RELEASE_PREP.shutil, "which", return_value="/bin/true"):
+            self.assertEqual(
+                RELEASE_PREP.cmd_public_sync(repo_dir, target, "https://example.invalid/repo.git", source_stage=stage),
+                1,
+            )
+            self.assertFalse(target.exists())
+
+    def test_stage_exclusions_include_new_workflow_scripts(self) -> None:
+        stage_sh = (REPO_ROOT / "scripts/stage-public-release.sh").read_text(encoding="utf-8")
+        for rel in ("scripts/showcase_build.py", "scripts/showcases.json", "scripts/wait-ci.py"):
+            self.assertIn(rel, RELEASE_PREP.FORBIDDEN_STAGE_PATHS)
+            self.assertIn(f"--exclude='{rel}'", stage_sh)
+
 
 if __name__ == "__main__":
     unittest.main()

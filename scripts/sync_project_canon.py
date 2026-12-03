@@ -148,6 +148,19 @@ def main():
     if args.self_test:
         return self_test()
 
+    import os
+
+    nexus_py = NEXUS / "backend/venv/bin/python"
+    already = os.environ.pop("UNREALIZER_CANON_REEXEC", None)
+    if (
+        not sys.flags.isolated
+        and nexus_py.is_file()
+        and Path(sys.executable).resolve() != nexus_py.resolve()
+        and not already
+    ):
+        os.environ["UNREALIZER_CANON_REEXEC"] = "1"
+        os.execv(str(nexus_py), [str(nexus_py), *sys.argv])
+
     sys.path[:0] = [str(NEXUS / "backend"), str(NEXUS / "backend/scripts")]
     from ingest_unreal_canon import CHUNK_OVERLAP, CHUNK_SIZE, Corpus, build
     from langchain_text_splitters import RecursiveCharacterTextSplitter

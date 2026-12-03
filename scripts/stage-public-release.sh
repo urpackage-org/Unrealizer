@@ -50,10 +50,13 @@ tar -C "$src" -cf - \
   --exclude='scripts/monitor_release.py' \
   --exclude='scripts/release-prep.py' \
   --exclude='scripts/run_e2e_suite.py' \
+  --exclude='scripts/showcase_build.py' \
+  --exclude='scripts/showcases.json' \
   --exclude='scripts/stage-public-release.sh' \
   --exclude='scripts/sync_project_canon.py' \
   --exclude='scripts/sync-test-assets.sh' \
   --exclude='scripts/tests' \
+  --exclude='scripts/wait-ci.py' \
   . | tar -C "$dest" -xf -
 
 PUBLIC_AUTHOR_NAME="${PUBLIC_AUTHOR_NAME:-urpackage}"

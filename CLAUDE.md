@@ -74,6 +74,14 @@ At every milestone (stage audit done, or a user-declared checkpoint), follow
 update the docs, commit on the feature branch, push, and merge to `main`.
 Do not leave finished milestone work unmerged.
 
+### Release & workflow notes
+
+- `python3 scripts/release-prep.py check|bump|verify|stage|public-sync|hub-check|hub-bump|tidy` — deterministic version check/bump, scrubbed public staging, Mod Hub link/privacy checks, and leftover `/tmp` cleanup.
+- `python3 scripts/showcase_build.py check|build|contact-sheet|sync-hub` — rebuilds/checks the 10 cross-engine showcase mixes cleanly inside `TemporaryDirectory`, composites a single 10-tile contact sheet for 1-read review, and exports `1280x720` JPEGs to `urpackage.github.io`.
+- `python3 scripts/wait-ci.py <run-id> ... --repo urpackage/Unrealizer` — quiet workflow poller (prints only state transitions + failed log tails instead of `gh run watch` ANSI redraws).
+- **Cross-platform path tests:** Never compare `PathBuf::from("/a/b")` literals against `.join()` paths or rely on host `Path::is_absolute()` inside OS-parameterized unit tests (fails on Windows CI).
+- **Dual GitHub accounts:** Private `origin` belongs to `jf1shh` while public `urpackage` and `urpackage.github.io` belong to `urpackage`; switch active credentials with `gh auth switch -u <account>` before `git push`.
+
 ---
 
 ## Karpathy Coding Principles

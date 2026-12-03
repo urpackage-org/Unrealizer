@@ -324,7 +324,7 @@ pub struct PackageListing {
 pub fn list_package(path: &Path) -> anyhow::Result<PackageListing> {
     let (pkg, _) =
         Package::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-    let viewable = pkg
+    let mut viewable: Vec<PackageEntry> = pkg
         .exports
         .iter()
         .filter_map(|e| {
@@ -338,6 +338,9 @@ pub fn list_package(path: &Path) -> anyhow::Result<PackageListing> {
                 })
         })
         .collect();
+    // By name, as the tree shows them; export order is save order, which
+    // reads as random.
+    viewable.sort_by_key(|e| e.name.to_ascii_lowercase());
     Ok(PackageListing {
         generation: pkg.header.generation.to_string(),
         export_count: pkg.exports.len(),
@@ -2183,6 +2186,23 @@ mod tests {
         assert!(is_archive(Path::new("Game.PAK")));
         assert!(is_archive(Path::new("Game.utoc")));
         assert!(!is_archive(Path::new("Mesh.uasset")));
+    }
+
+    #[test]
+    fn package_listing_is_sorted_by_name() {
+        let Some(path) = asset("HumanFemaleA.ukx") else {
+            return;
+        };
+        let listing = list_package(&path).unwrap();
+        let names: Vec<String> = listing
+            .viewable
+            .iter()
+            .map(|e| e.name.to_ascii_lowercase())
+            .collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+        assert!(listing.viewable.len() < listing.export_count);
     }
 
     #[test]

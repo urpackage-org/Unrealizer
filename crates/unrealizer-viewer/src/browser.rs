@@ -462,10 +462,21 @@ impl ContentTree {
         }
         match self.listings.get(&entry.path) {
             Some(Ok(listing)) => {
+                // Most exports are not things to look at (animations, bones,
+                // packages), so say how many of them the rows below cover.
+                let counts = if listing.viewable.len() < listing.export_count {
+                    format!(
+                        "{} viewable of {} exports",
+                        listing.viewable.len(),
+                        listing.export_count
+                    )
+                } else {
+                    format!("{} exports", listing.export_count)
+                };
                 dim(
                     ui,
                     depth + 1,
-                    &format!("{} · {} exports", listing.generation, listing.export_count),
+                    &format!("{} · {counts}", listing.generation),
                     theme::text_dim(),
                 );
                 if listing.viewable.is_empty() {

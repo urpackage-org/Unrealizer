@@ -25,7 +25,7 @@ STATE_PATH = MONITOR_DIR / "state.json"
 REPORTS_DIR = MONITOR_DIR / "reports"
 
 HEADERS = {
-    "User-Agent": "UnrealizerReleaseMonitor/1.0 (+https://github.com/urpackage/Unrealizer; Unreal community release monitor)",
+    "User-Agent": "UnrealizerReleaseMonitor/1.0 (+https://github.com/urpackage-org/Unrealizer; Unreal community release monitor)",
     "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
 }
@@ -89,13 +89,13 @@ def snippet(txt: str, limit: int = 200) -> str:
 
 
 def check_github(prev_stats: dict[str, Any]) -> dict[str, Any]:
-    repo_url = "https://api.github.com/repos/urpackage/Unrealizer"
-    rel_url = "https://api.github.com/repos/urpackage/Unrealizer/releases/tags/v0.1.0"
-    issues_url = "https://api.github.com/repos/urpackage/Unrealizer/issues?state=open&per_page=50"
+    repo_url = "https://api.github.com/repos/urpackage-org/Unrealizer"
+    rel_url = "https://api.github.com/repos/urpackage-org/Unrealizer/releases/tags/v0.1.0"
+    issues_url = "https://api.github.com/repos/urpackage-org/Unrealizer/issues?state=open&per_page=50"
     gh_headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
     res: dict[str, Any] = {
-        "name": "GitHub (urpackage/Unrealizer)",
-        "url": "https://github.com/urpackage/Unrealizer/releases/tag/v0.1.0",
+        "name": "GitHub (urpackage-org/Unrealizer)",
+        "url": "https://github.com/urpackage-org/Unrealizer/releases/tag/v0.1.0",
         "status": "ok",
         "stats": {},
         "items": [],

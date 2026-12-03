@@ -479,12 +479,12 @@ HUB_HTML_RULES: tuple[tuple[str, str, Any], ...] = (
     ),
     (
         "release tag URL",
-        r"https://github\.com/urpackage/Unrealizer/releases/tag/v(\d+\.\d+\.\d+)",
-        lambda v: f"https://github.com/urpackage/Unrealizer/releases/tag/v{v}",
+        r"https://github\.com/urpackage-org/Unrealizer/releases/tag/v(\d+\.\d+\.\d+)",
+        lambda v: f"https://github.com/urpackage-org/Unrealizer/releases/tag/v{v}",
     ),
     (
         "download button",
-        r"(https://github\.com/urpackage/Unrealizer/releases/tag/v\d+\.\d+\.\d+\"[^>]*>Download )v(\d+\.\d+\.\d+)",
+        r"(https://github\.com/urpackage-org/Unrealizer/releases/tag/v\d+\.\d+\.\d+\"[^>]*>Download )v(\d+\.\d+\.\d+)",
         None,
     ),
     (
@@ -494,8 +494,8 @@ HUB_HTML_RULES: tuple[tuple[str, str, Any], ...] = (
     ),
     (
         "artifact URL",
-        r"https://github\.com/urpackage/Unrealizer/releases/download/v(\d+\.\d+\.\d+)/unrealizer-(\d+\.\d+\.\d+)-",
-        lambda v: f"https://github.com/urpackage/Unrealizer/releases/download/v{v}/unrealizer-{v}-",
+        r"https://github\.com/urpackage-org/Unrealizer/releases/download/v(\d+\.\d+\.\d+)/unrealizer-(\d+\.\d+\.\d+)-",
+        lambda v: f"https://github.com/urpackage-org/Unrealizer/releases/download/v{v}/unrealizer-{v}-",
     ),
     (
         "alt version",
@@ -504,8 +504,8 @@ HUB_HTML_RULES: tuple[tuple[str, str, Any], ...] = (
     ),
     (
         "checksum URL",
-        r"https://github\.com/urpackage/Unrealizer/releases/download/v(\d+\.\d+\.\d+)/SHA256SUMS\.txt",
-        lambda v: f"https://github.com/urpackage/Unrealizer/releases/download/v{v}/SHA256SUMS.txt",
+        r"https://github\.com/urpackage-org/Unrealizer/releases/download/v(\d+\.\d+\.\d+)/SHA256SUMS\.txt",
+        lambda v: f"https://github.com/urpackage-org/Unrealizer/releases/download/v{v}/SHA256SUMS.txt",
     ),
     (
         "downloads label",
@@ -809,7 +809,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("stage", "Run stage-public-release.sh, verify exclusions, and run privacy scan."),
         ("hub-check", "Verify Mod Hub version tags, image assets, and privacy scan."),
         ("hub-bump", "Update Mod Hub (urpackage.github.io) version strings cleanly."),
-        ("public-sync", "Clone urpackage/Unrealizer main and overlay a clean public stage."),
+        ("public-sync", "Clone urpackage-org/Unrealizer main and overlay a clean public stage."),
         ("tidy", "Clean stale unrealizer-* temp files and script __pycache__ dirs."),
     ):
         sp = sub.add_parser(name, help=help_text)
@@ -848,7 +848,7 @@ def build_parser() -> argparse.ArgumentParser:
             sp.add_argument("--dry-run", action="store_true")
         elif name == "public-sync":
             sp.add_argument("target_dir", type=Path, help="Non-existent directory for synced public repo clone.")
-            sp.add_argument("--public-url", default="https://github.com/urpackage/Unrealizer.git")
+            sp.add_argument("--public-url", default="https://github.com/urpackage-org/Unrealizer.git")
             sp.add_argument("--source-stage", type=Path, default=None)
         elif name == "tidy":
             sp.add_argument("--tmp-root", type=Path, default=Path(tempfile.gettempdir()))

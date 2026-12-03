@@ -203,14 +203,14 @@ class WaitCiTests(unittest.TestCase):
         with mock.patch.object(
             WAIT_CI, "fetch_run", side_effect=[RuntimeError("net blip"), ok_run]
         ), mock.patch.object(WAIT_CI.time, "sleep"):
-            rc = WAIT_CI.main(["100", "--repo", "urpackage/Unrealizer", "--interval", "1"])
+            rc = WAIT_CI.main(["100", "--repo", "urpackage-org/Unrealizer", "--interval", "1"])
         self.assertEqual(rc, 0)
 
     def test_rejects_flag_like_run_id(self) -> None:
         with self.assertRaises(SystemExit) as cm:
-            WAIT_CI.main(["--bad-flag", "--repo", "urpackage/Unrealizer"])
+            WAIT_CI.main(["--bad-flag", "--repo", "urpackage-org/Unrealizer"])
         self.assertEqual(cm.exception.code, 2)
-        self.assertEqual(WAIT_CI.main(["not-numeric", "--repo", "urpackage/Unrealizer"]), 2)
+        self.assertEqual(WAIT_CI.main(["not-numeric", "--repo", "urpackage-org/Unrealizer"]), 2)
 
 
 if __name__ == "__main__":

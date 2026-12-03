@@ -4,6 +4,13 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
+## v0.3 refinements (`feat/v0.3-refinements`, 2026-12-03)
+
+- **Track 1 — Easier Mixer (`unrealizer-viewer`, `unrealizer-core`)**: part nudges (`offset`/`rotation`/`scale`), 12 embedded showcase presets, portable `.recipe.json` load/save/copy (`<game>:<rel>`), 150ms camera-preserving Live preview, Class selection fix, `WeaponView` selector, and lazy `Retargeter`.
+- **Track 4 — Richer UT2004 maps**: terrain `Rotation`/`Inverted`/`EdgeTurnBitmap`/`bHidden`/pan/rotate/axis mapping & corner-aligned `AlphaMap`, Mover brush `poly_flags`, external `Skins`/`MultiSkins`, `SkeletalMeshActor` + `Scale * RotOrigin * (pos - Origin)` baking, and UE1/UE2 `Light` parsing (`ue_light_hsv_to_rgb`).
+- **Track 2 — Playable UT2004/UE5 installs & Weapon Mixer UE4/5 sources**: pure-Rust ActorX `.psa` writer, `#exec ANIM DIGEST ... USERAWINFO VERBOSE`, `weapon_files` (`Fire`/`AltFire`/`Pickup` + `AttachmentClass`), `plan_weapon_install`, UE4/5 weapon loading, reserved-package `ucc make` safety guards, non-blocking Viewer Compile UI (Character + Weapon), verified in sandbox `wine UCC.exe make` E2E builds (`NightMerc.u`, `RocketCAR.u`, `TwinCAR.u`).
+- **Track 3 — Newer UE5 games**: UE5.4+ `FSharedImage` CPU-copy texture alignment & fallback, IoStore `FIoContainerHeader` + Zen `PackageId`/`ImportedPublicExportHashes` import resolution + World Partition `__ExternalActors__`/`_Generated_` map cell loading, and pure-Rust inline ACL `CompressedTracks` decoder (`ue45::acl`).
+
 ## v0.2.2 release (2026-12-02)
 
 - **Diagnostics, bug reporter, update checker & release helper**: rolling 5-session log files (`log_dir`), `TeeWriter` output log capture, `last-crash.txt` panic hook, PII redaction (`<local path>`, Windows/macOS/Linux homes, secrets), optional 64 KiB asset header snapshot, in-app Bug Reporter dialog + pre-filled GitHub issue URL builder (`app.rs`, `diagnostics.rs`), background `urpackage/Unrealizer` GitHub release checker (`updater.rs`), and deterministic `scripts/release-prep.py` version check/bump/staging helper.

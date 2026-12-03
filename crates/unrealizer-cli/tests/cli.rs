@@ -270,6 +270,27 @@ fn print_names_a_scale_it_cannot_read() {
     assert!(stderr.contains("1:10"), "stderr: {stderr}");
 }
 
+#[test]
+fn mix_and_build_map_say_a_package_is_not_a_recipe() {
+    let path = temp_file("not-a-recipe.utx");
+    std::fs::write(&path, minimal_ue1_package()).unwrap();
+
+    for command in ["mix", "build-map"] {
+        let out = Command::new(bin())
+            .arg(command)
+            .arg(&path)
+            .arg("-o")
+            .arg(temp_file("not-a-recipe-out"))
+            .output()
+            .unwrap();
+
+        assert!(!out.status.success(), "{command} succeeded");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(".json"), "{command} stderr: {stderr}");
+        assert!(!stderr.contains("UTF-8"), "{command} stderr: {stderr}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // UE1 character fixture (mirrors unrealizer-core/tests/ue1_character.rs)
 // ---------------------------------------------------------------------------

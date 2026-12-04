@@ -1643,6 +1643,9 @@ def build_ledger(info: dict, packages: list[dict], lists: dict, renders: list[di
                         status, reason = "warn", f"partly converted: {notes}"[:260]
                     else:
                         status, reason = "pass", "" if r else "converted, not rendered"
+                    if status == "fail" and path.lower().endswith(".u"):
+                        # Unreal II System/ParticleRes/*.u: the editor's MyLevel, empty or half-built
+                        status, reason = "skipped", f"level left in a code package (.u), not a playable map: {reason}"[:260]
                     if r and not r.get("error"):
                         extra["render"] = r["png"]
                 else:  # script

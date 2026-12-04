@@ -316,6 +316,9 @@ class RunTests(unittest.TestCase):
             "problems": [{"summary": "Couldn't convert texture Gone.", "technical": "bad mip count 99"},
                          {"summary": "Couldn't convert texture Hollow.", "technical": "texture saved empty: its mips hold no pixel data (nothing to convert)"}],
         }))
+        write(root / "System/Effects.u", j({  # the editor's leftover MyLevel in a code package
+            "exports": [["Level", "MyLevel"]], "contents": {"maps": ["MyLevel"]}, "status": "failed",
+            "notes": ["BSP vert pool index 0 out of range"]}))
         write(root / "Music/Loose.ogg", "OggS....")
         return root
 
@@ -332,9 +335,10 @@ class RunTests(unittest.TestCase):
             ("texture", "Gone"): "fail", ("texture", "Hollow"): "skipped", ("texture", "Flame"): "skipped", ("material", "Shiny"): "skipped",
             ("sound", "Hit"): "pass", ("sound", "Quiet"): "warn", ("music", "Song"): "pass", ("music", "Mute"): "fail",
             ("script", "Foo"): "skipped", ("other", "Font"): "skipped", ("music", "Loose"): "pass",
-            ("texture", "Default__Texture"): "skipped",
+            ("texture", "Default__Texture"): "skipped", ("map", "MyLevel"): "skipped",
         })
-        self.assertEqual(sum(r.get("n", 1) for r in rows), 19)  # 18 exports (2 fonts on one row) + the loose .ogg
+        self.assertIn("not a playable map", got["map", "MyLevel"][1])
+        self.assertEqual(sum(r.get("n", 1) for r in rows), 20)  # 19 exports (2 fonts on one row) + the loose .ogg
         self.assertEqual(got["skeletal_mesh", "Empty"][1], "no triangles")
         self.assertIn("same as the rest pose", got["skeletal_mesh", "Frozen"][1])
         self.assertIn("bad mip count", got["texture", "Gone"][1])
@@ -346,7 +350,8 @@ class RunTests(unittest.TestCase):
         self.assertEqual(r["ledger"]["skeletal_mesh"], {"pass": 1, "warn": 1, "fail": 1})
         ev = sweep.evaluate(r)
         cats = {c for c, _, _ in ev["fails"]}
-        self.assertEqual(cats, {"mesh-bad", "music-bad"})  # the saved-empty mesh is a note, not a failure
+        # the saved-empty mesh is a note, not a failure; Effects.u failed as a package (its level is skipped)
+        self.assertEqual(cats, {"mesh-bad", "music-bad", "package-failed"})
         self.assertTrue(any("saved empty" in w for w in ev["warns"]))
         self.sweep("report", str(self.out))
         self.assertEqual(len((self.out / "assets.jsonl").read_text().splitlines()), len(rows))

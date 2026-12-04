@@ -286,6 +286,44 @@ impl ViewMesh {
         Some(it.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p))))
     }
 
+    /// Bounds to frame the camera on. For maps, far outliers such as a sky
+    /// dome or a distant skybox room are left out: the box spanning the
+    /// middle 90% of vertices on each axis, grown by half its size, clips the
+    /// full bounds.
+    pub fn frame_bounds(&self) -> Option<(Vec3, Vec3)> {
+        let (lo, hi) = self.bounds()?;
+        if self.kind != AssetKind::Map || self.positions.len() < 64 {
+            return Some((lo, hi));
+        }
+        let step = (self.positions.len() / 200_000).max(1);
+        let mut core_lo = Vec3::ZERO;
+        let mut core_hi = Vec3::ZERO;
+        for axis in 0..3 {
+            let mut v: Vec<f32> = self
+                .positions
+                .iter()
+                .step_by(step)
+                .map(|p| p[axis])
+                .filter(|x| x.is_finite())
+                .collect();
+            if v.len() < 2 {
+                return Some((lo, hi));
+            }
+            v.sort_by(f32::total_cmp);
+            let at = |q: f32| v[((v.len() - 1) as f32 * q).round() as usize];
+            let (a, b) = (at(0.05), at(0.95));
+            let pad = (b - a) * 0.5;
+            core_lo[axis] = a - pad;
+            core_hi[axis] = b + pad;
+        }
+        let (flo, fhi) = (lo.max(core_lo), hi.min(core_hi));
+        if flo.cmple(fhi).all() {
+            Some((flo, fhi))
+        } else {
+            Some((lo, hi))
+        }
+    }
+
     /// Replace missing or degenerate normals with smooth area-weighted ones.
     /// Several legacy readers leave the IR default `(0,0,1)` everywhere.
     pub fn repair_normals(&mut self) {
@@ -437,11 +475,24 @@ impl Scene {
 
     /// World-space bounds of the visible models.
     pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
+        self.bounds_with(ViewMesh::bounds)
+    }
+
+    /// Bounds for framing the camera: like [`Scene::bounds`], but maps leave
+    /// out far sky domes and skybox rooms ([`ViewMesh::frame_bounds`]).
+    pub fn frame_bounds(&self) -> Option<(Vec3, Vec3)> {
+        self.bounds_with(ViewMesh::frame_bounds)
+    }
+
+    fn bounds_with(
+        &self,
+        mesh_bounds: fn(&ViewMesh) -> Option<(Vec3, Vec3)>,
+    ) -> Option<(Vec3, Vec3)> {
         self.models
             .iter()
             .filter(|m| m.visible && !m.backdrop)
             .filter_map(|m| {
-                let (lo, hi) = m.mesh.bounds()?;
+                let (lo, hi) = mesh_bounds(&m.mesh)?;
                 let corners = (0..8).map(|i| {
                     Vec3::new(
                         if i & 1 == 0 { lo.x } else { hi.x },
@@ -506,6 +557,52 @@ pub fn slot_color(slot: usize) -> [f32; 4] {
 mod tests {
     use super::*;
     use unrealizer_core::ir::{IrBone, IrMeshSection, IrVertex};
+
+    fn point_mesh(kind: AssetKind, positions: Vec<[f32; 3]>) -> ViewMesh {
+        ViewMesh {
+            name: "m".into(),
+            kind,
+            source: String::new(),
+            normals: vec![[0.0, 0.0, 1.0]; positions.len()],
+            uvs: vec![[0.0; 2]; positions.len()],
+            positions,
+            indices: Vec::new(),
+            sections: Vec::new(),
+            materials: Vec::new(),
+            bones: Vec::new(),
+            animation_names: Vec::new(),
+            morph_target_count: 0,
+            skin: None,
+            spawns: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn map_framing_leaves_out_a_far_sky_dome() {
+        // A 2000-unit arena with a few far sky-dome vertices.
+        let mut pts: Vec<[f32; 3]> = (0..2000)
+            .map(|i| {
+                let f = i as f32;
+                [
+                    (f * 7.0) % 2000.0 - 1000.0,
+                    (f * 13.0) % 2000.0 - 1000.0,
+                    (f * 3.0) % 500.0,
+                ]
+            })
+            .collect();
+        for i in 0..40 {
+            let a = i as f32 * 0.157;
+            pts.push([a.cos() * 200_000.0, a.sin() * 200_000.0, 50_000.0]);
+        }
+        let map = point_mesh(AssetKind::Map, pts.clone());
+        let (lo, hi) = map.frame_bounds().unwrap();
+        assert!(hi.x < 3000.0 && lo.x > -3000.0, "{lo} {hi}");
+        assert!(hi.z < 2000.0, "{hi}");
+        // Full bounds still include the dome, and non-maps frame everything.
+        assert!(map.bounds().unwrap().1.x > 100_000.0);
+        let mesh = point_mesh(AssetKind::StaticMesh, pts);
+        assert!(mesh.frame_bounds().unwrap().1.x > 100_000.0);
+    }
 
     fn triangle_mesh() -> IrSkeletalMesh {
         let mut mesh = IrSkeletalMesh::new("Tri");

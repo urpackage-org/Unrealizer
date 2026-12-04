@@ -35,19 +35,19 @@ New here? Start with the [quick start](docs/quick-start.md), check the [wiki](do
 <table>
   <tr>
     <td width="50%" valign="top">
-      <a href="docs/viewer/content-tree.png"><img src="docs/viewer/content-tree.png" alt="Unrealizer 3D Viewer and Content Browser showing MercFemaleA with skeleton overlay" width="100%"></a>
+      <a href="docs/viewer/content-tree.png"><img src="docs/viewer/content-tree.png" alt="Unrealizer 3D Viewer and Content Browser showing MercFemaleB with skeleton overlay" width="100%"></a>
       <br><strong>3D Asset Browser &amp; Skeleton Inspector</strong><br>
       <sub>Scan installs and inspect meshes, animations, bones, and materials side by side.</sub>
     </td>
     <td width="50%" valign="top">
-      <a href="docs/viewer/character-builder.png"><img src="docs/viewer/character-builder.png" alt="Unrealizer Character Builder swapping head and arm parts between UT2004 characters" width="100%"></a>
+      <a href="docs/viewer/character-builder.png"><img src="docs/viewer/character-builder.png" alt="Corrupt Merc preset mixing UT2004 MercMaleA with UT3 Welding Robot parts" width="100%"></a>
       <br><strong>Character Part Mixer</strong><br>
       <sub>Mix heads, torsos, arms, hands, legs, and feet across packages, then export glTF or recipes (<a href="docs/character-mixer.md">guide</a>).</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="docs/viewer/weapon-builder.png"><img src="docs/viewer/weapon-builder.png" alt="Unrealizer Weapon Builder combining UE1 weapon parts and custom projectiles" width="100%"></a>
+      <a href="docs/viewer/weapon-builder.png"><img src="docs/viewer/weapon-builder.png" alt="Eightball Minigun preset combining UT99, UT2004 and UT3 weapon parts" width="100%"></a>
       <br><strong>Weapon &amp; Projectile Mixer</strong><br>
       <sub>Swap bodies, barrels, stocks, and grips, attach custom projectiles, and tune fire modes (<a href="docs/weapon-mixer.md">guide</a>).</sub>
     </td>
@@ -59,7 +59,7 @@ New here? Start with the [quick start](docs/quick-start.md), check the [wiki](do
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="docs/viewer/photo-mode.png"><img src="docs/viewer/photo-mode.png" alt="Unrealizer Photo Mode rendering a showcase shot with neon rim lighting" width="100%"></a>
+      <a href="docs/viewer/photo-mode.png"><img src="docs/viewer/photo-mode.png" alt="Unrealizer Photo Mode rendering Corrupt Merc with Studio lighting, shadows and ambient occlusion" width="100%"></a>
       <br><strong>Showcase Photo Mode</strong><br>
       <sub>Showcase PNGs from the viewer or CLI, with shadows, ambient occlusion, normal maps and metal/roughness shading in Studio, Neon and other styles (<a href="docs/viewer/photo-mode.md">guide</a>).</sub>
     </td>

@@ -102,7 +102,7 @@ mixer from [docs/character-mixer.md](../character-mixer.md) as a panel.
    **Compile (ucc make)**. It runs in the background and reports in the
    Output Log.
 
-![MercFemaleB with EgyptFemaleA head and arms, crouching](character-builder.png)
+![Corrupt Merc preset: UT2004 MercMaleA with UT3 Welding Robot head and arms](character-builder.png)
 
 ## Map Builder
 
@@ -112,7 +112,7 @@ maps from any game the viewer reads, and place player starts, pickups and
 lights. It exports an UnrealEd `.t3d` for UT99 or UT2004 plus a glTF scene.
 Details and limits: [docs/map-builder.md](../map-builder.md).
 
-![Map Builder with the stairs selected](map-builder.png)
+![Starter map with a UT2004 trophy static mesh added](map-builder.png)
 
 ## Photo Mode
 
@@ -143,7 +143,7 @@ The **🔫 Weapon Builder** tab (also under Tools) is the weapon mixer from
 6. **Install into game** works as above. For UT2004 it writes the weapon,
    fire, alt-fire and pickup classes, the mesh and the animations.
 
-![CARifle with a RocketLauncher barrel and GL stock, firing UPakRocket](weapon-builder.png)
+![Eightball Minigun preset: UT99, UT2004 and UT3 weapon parts, firing RocketMk2](weapon-builder.png)
 
 ## Embedding (character mixer and other tools)
 

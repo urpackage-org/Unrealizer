@@ -55,17 +55,23 @@ jobs:
           set -o pipefail
           cargo build --workspace --all-targets --locked 2>&1 | tee build.log
 
-      - name: Test
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test --workspace --locked --no-fail-fast 2>&1 | tee test.log
+      - uses: taiki-e/install-action@nextest
 
-      # Open the viewer offscreen, render frames and close, on each display and backend,
-      # and check that a lost GPU device restarts it on OpenGL instead of crashing.
-      - name: Viewer startup smoke test (Linux)
-        if: runner.os == 'Linux'
-        run: scripts/viewer-smoke.sh target/debug/unrealizer-viewer
+      # scripts/test-all quick: clippy (report-only), Rust tests per crate via
+      # nextest, the fuzz smoke test, script syntax, and on Linux the viewer
+      # startup smoke test. Failures become annotations and the report goes
+      # to the job summary. fmt has its own job.
+      - name: Test (scripts/test-all quick)
+        shell: bash
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/test_all.py quick --ci -v --skip fmt
+
+      - name: Upload test-all report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-all-${{ runner.os }}
+          path: target/test-all/runs/
+          retention-days: 14
 
       - name: Viewer startup smoke test (Windows)
         if: runner.os == 'Windows'
@@ -81,21 +87,11 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "viewer exited with $($p.ExitCode)" }
           if (-not (Select-String -Path smoke.log -Pattern "Smoke test passed" -Quiet)) { throw "no frames rendered" }
 
-      # Turn build errors and each failing test's output into annotations, so failures show on
-      # the PR's Checks tab without opening the raw log.
-      - name: Annotate test failures
+      # Build errors as annotations; test failures are annotated by test-all.
+      - name: Annotate build errors
         if: failure()
         shell: bash
         run: |
-          touch build.log test.log
-          # Drop CRs and the colour codes CARGO_TERM_COLOR adds.
-          sed -i -e 's/\r$//' -e 's/\x1b\[[0-9;]*m//g' build.log test.log
-          awk '/^---- .* stdout ----$/ { name = $2; gsub(/::/, " ", name); body = ""; n = 0; next }
-               name != "" && /^$/ { printf "::error title=%s::%s\n", name, body; name = ""; next }
-               name != "" && n < 15 { gsub(/%/, "%25"); body = body $0 "%0A"; n++ }' test.log
-          grep -h -A6 -E "^error(\[|:)" build.log test.log | head -60 | awk '{ gsub(/%/, "%25"); b = b $0 "%0A" } END { if (b != "") print "::error title=build::" b }'
-
-      # Report-only for now: existing lints would fail every open PR.
-      # Switch to `-- -D warnings` once the backlog is cleared.
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked
+          touch build.log
+          sed -i -e 's/\r$//' -e 's/\x1b\[[0-9;]*m//g' build.log
+          grep -h -A6 -E "^error(\[|:)" build.log | head -60 | awk '{ gsub(/%/, "%25"); b = b $0 "%0A" } END { if (b != "") print "::error title=build::" b }'

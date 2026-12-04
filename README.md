@@ -213,6 +213,7 @@ cargo run -p unrealizer-cli -- recipe gallery <dir> -o <dir>/index.html
 ```
 
 To run optional tests that read real game packages, set `UNREALIZER_TEST_ASSETS` to your local sample directory before `cargo test --workspace`.
+`scripts/test-all` runs every check in one go and reports what changed since the last run ([testing guide](docs/testing.md)).
 
 ---
 

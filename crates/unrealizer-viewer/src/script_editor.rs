@@ -1044,6 +1044,8 @@ impl ScriptEditor {
 
     fn class_browser(&mut self, ui: &mut egui::Ui) {
         let mut open: Option<(usize, usize)> = None;
+        let mut subclass: Option<String> = None;
+        let can_subclass = self.mod_dir.is_some();
         egui::Panel::left("script_classes")
             .resizable(true)
             .default_size(250.0)
@@ -1052,29 +1054,36 @@ impl ScriptEditor {
             .show(ui, |ui| {
                 theme::panel_header(ui, "🗁", &format!("Classes ({})", self.index.len()));
                 egui::Frame::new().inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.class_filter)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("🔍 Find class"),
-                    );
+                    let find = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.class_filter)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("🔍 Find class"),
+                        )
+                        .on_hover_text("Filter by name. Esc clears it.");
+                    if find.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        self.class_filter.clear();
+                    }
                 });
                 ui.separator();
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     if self.index.is_empty() {
-                        ui.label(
-                            RichText::new(
-                                "No classes yet.\n\nPick your game above and press Load stock classes, \
-                                 or open a mod's Classes folder.",
-                            )
-                            .color(theme::text_dim()),
-                        );
+                        egui::Frame::new().inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+                            ui.label(
+                                RichText::new(
+                                    "No classes yet.\n\nPick your game above and press Load stock classes, \
+                                     or open a mod's Classes folder.",
+                                )
+                                .color(theme::text_dim()),
+                            );
+                        });
                         return;
                     }
                     let filter = self.class_filter.trim().to_ascii_lowercase();
                     if filter.is_empty() {
                         let roots = self.index.roots();
                         for r in roots {
-                            self.class_row(ui, r, 0, &mut open);
+                            self.class_row(ui, r, 0, &mut open, &mut subclass, can_subclass);
                         }
                     } else {
                         let mut hits: Vec<usize> = (0..self.index.len())
@@ -1087,15 +1096,25 @@ impl ScriptEditor {
                         for &i in hits.iter().take(400) {
                             let e = &self.index.classes()[i];
                             let r = ui.selectable_label(false, format!("{}  ", e.name()));
-                            if r.on_hover_text(format!("{}.{} extends {}", e.source.package, e.name(), e.parent().unwrap_or("-"))).clicked() {
+                            let r = r.on_hover_text(format!(
+                                "{}.{} extends {}\n{CLASS_HINT}",
+                                e.source.package,
+                                e.name(),
+                                e.parent().unwrap_or("-")
+                            ));
+                            if r.clicked() {
                                 open = Some((i, e.outline.line));
                             }
+                            class_menu(&r, e.name(), (i, e.outline.line), &mut open, &mut subclass, can_subclass);
                         }
                     }
                 });
             });
         if let Some((c, line)) = open {
             self.open_class(c, line);
+        }
+        if let Some(parent) = subclass {
+            self.new_subclass(&parent);
         }
     }
 
@@ -1105,6 +1124,8 @@ impl ScriptEditor {
         class: usize,
         depth: usize,
         open: &mut Option<(usize, usize)>,
+        subclass: &mut Option<String>,
+        can_subclass: bool,
     ) {
         if depth > 64 {
             return;
@@ -1138,15 +1159,19 @@ impl ScriptEditor {
                 .active
                 .is_some_and(|i| self.buffers[i].class.eq_ignore_ascii_case(&name));
             let r = ui.selectable_label(active, RichText::new(&name).color(theme::text_bright()));
-            let r = r.on_hover_text(format!("{package} · {} subclasses", children.len()));
+            let r = r.on_hover_text(format!(
+                "{package} · {} subclasses\n{CLASS_HINT}",
+                children.len()
+            ));
             if r.clicked() {
                 *open = Some((class, line));
             }
+            class_menu(&r, &name, (class, line), open, subclass, can_subclass);
             ui.label(RichText::new(package).size(10.5).color(theme::text_dim()));
         });
         if expanded {
             for c in children {
-                self.class_row(ui, c, depth + 1, open);
+                self.class_row(ui, c, depth + 1, open, subclass, can_subclass);
             }
         }
     }
@@ -1336,12 +1361,25 @@ impl ScriptEditor {
                                         ))
                                         .size(12.0)
                                         .color(color);
-                                        if ui
+                                        let r = ui
                                             .selectable_label(self.selected_diag == Some(i), text)
-                                            .clicked()
-                                        {
+                                            .on_hover_text(
+                                                "Click to jump to the line. Right-click to copy.",
+                                            );
+                                        if r.clicked() {
                                             open_diag = Some(i);
                                         }
+                                        r.context_menu(|ui| {
+                                            if ui.button("Go to line").clicked() {
+                                                open_diag = Some(i);
+                                            }
+                                            if ui.button("📋 Copy").clicked() {
+                                                ui.ctx().copy_text(format!(
+                                                    "{}.uc:{}: {}",
+                                                    d.class, d.line, d.message
+                                                ));
+                                            }
+                                        });
                                     }
                                 }
                                 BottomTab::Log => {
@@ -1364,6 +1402,7 @@ impl ScriptEditor {
     fn editor_area(&mut self, ui: &mut egui::Ui) {
         // Tabs.
         let mut close = None;
+        let mut close_others = None;
         theme::header_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::ScrollArea::horizontal()
@@ -1392,10 +1431,36 @@ impl ScriptEditor {
                             } else {
                                 b.origin.clone()
                             };
-                            if r.on_hover_text(tip).clicked() {
+                            let r = r.on_hover_text(format!(
+                                "{tip}\nMiddle-click to close. Right-click for more."
+                            ));
+                            if r.clicked() {
                                 self.active = Some(i);
                             }
-                            if ui.small_button("✖").clicked() {
+                            if r.middle_clicked() {
+                                close = Some(i);
+                            }
+                            r.context_menu(|ui| {
+                                if ui.button("Close").clicked() {
+                                    close = Some(i);
+                                }
+                                if ui
+                                    .add_enabled(
+                                        self.buffers.len() > 1,
+                                        egui::Button::new("Close others"),
+                                    )
+                                    .clicked()
+                                {
+                                    close_others = Some(i);
+                                }
+                                if let Some(p) = &b.path {
+                                    ui.separator();
+                                    if ui.button("📋 Copy path").clicked() {
+                                        ui.ctx().copy_text(p.display().to_string());
+                                    }
+                                }
+                            });
+                            if ui.small_button("✖").on_hover_text("Close").clicked() {
                                 close = Some(i);
                             }
                             ui.add_space(6.0);
@@ -1403,6 +1468,23 @@ impl ScriptEditor {
                     });
                 });
         });
+        if let Some(keep) = close_others {
+            // Tabs with unsaved edits stay open so nothing is lost.
+            let mut idx = 0;
+            let mut new_active = 0;
+            let mut kept = 0;
+            self.buffers.retain(|b| {
+                let stay = idx == keep || b.dirty();
+                if idx == keep {
+                    new_active = kept;
+                }
+                kept += usize::from(stay);
+                idx += 1;
+                stay
+            });
+            self.active = Some(new_active);
+            self.highlight.key = 0;
+        }
         if let Some(i) = close {
             self.buffers.remove(i);
             self.active = match self.active {
@@ -1547,7 +1629,7 @@ impl ScriptEditor {
         let Some(mut m) = self.new_mod.take() else {
             return;
         };
-        let mut open = true;
+        let mut open = !escape_pressed(ctx);
         let mut create = false;
         let (classes, system, config) = self.mod_layout(m.package.trim());
         egui::Window::new("New mod")
@@ -1826,6 +1908,48 @@ fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Esc that no text field, menu or list is using: closes the window it is
+/// pressed over, the same as its ×.
+fn escape_pressed(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        && ctx.memory(|m| m.focused().is_none())
+        && !egui::Popup::is_any_open(ctx)
+}
+
+const CLASS_HINT: &str = "Click to open. Right-click for more.";
+
+/// Right-click menu for a class in the class browser.
+fn class_menu(
+    r: &egui::Response,
+    name: &str,
+    target: (usize, usize),
+    open: &mut Option<(usize, usize)>,
+    subclass: &mut Option<String>,
+    can_subclass: bool,
+) {
+    r.context_menu(|ui| {
+        if ui.button("Open").clicked() {
+            *open = Some(target);
+        }
+        let tip = if can_subclass {
+            "Make your own class that extends this one, in your mod."
+        } else {
+            "Create or open a mod first (New mod…)."
+        };
+        if ui
+            .add_enabled(can_subclass, egui::Button::new("➕ Subclass in my mod"))
+            .on_disabled_hover_text(tip)
+            .clicked()
+        {
+            *subclass = Some(name.to_string());
+        }
+        ui.separator();
+        if ui.button("📋 Copy name").clicked() {
+            ui.ctx().copy_text(name.to_string());
+        }
+    });
 }
 
 #[cfg(test)]

@@ -1546,7 +1546,7 @@ def build_ledger(info: dict, packages: list[dict], lists: dict, renders: list[di
         rec = lists.get(path) or {}
         if rec.get("assets") is not None:
             assets, other = rec["assets"], rec["other"]
-        else:  # no export list (paks, or `list` failed): fall back to batch's own contents
+        else:  # no export list (`list` failed): fall back to batch's own contents
             assets = {cls: c.get(key) or [] for cls, key in (
                 ("SkeletalMesh", "skeletal_meshes"), ("LodMesh", "vertex_meshes"), ("StaticMesh", "static_meshes"),
                 ("Texture", "textures"), ("Sound", "sounds"), ("Music", "music"), ("Level", "maps"))}

@@ -113,6 +113,8 @@ pub(crate) fn recipe_toolbar_ui(
                     egui::ComboBox::from_id_salt((salt, "preset_combo"))
                         .selected_text(selected_label)
                         .width((ui.available_width() - 62.0).max(120.0))
+                        // Long titles cut off instead of pushing Load out of view.
+                        .truncate()
                         .show_ui(ui, |ui| {
                             for (i, p) in presets.iter().enumerate() {
                                 let label = if p.games.is_empty() {

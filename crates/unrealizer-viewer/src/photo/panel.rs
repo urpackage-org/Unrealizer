@@ -716,6 +716,7 @@ impl PhotoPanel {
                     color_row(ui, "Outline colour", &mut fx.outline_color);
                 }
                 ui.add(egui::Slider::new(&mut fx.vignette, 0.0..=1.0).text("Vignette"));
+                ui.checkbox(&mut fx.shadows, "Shadows and ambient occlusion");
                 ui.add(egui::Slider::new(&mut fx.ground_shadow, 0.0..=1.0).text("Floor shadow"));
                 ui.add(egui::Slider::new(&mut fx.exposure, -2.0..=2.0).text("Exposure"));
                 ui.add(egui::Slider::new(&mut fx.contrast, 0.5..=1.8).text("Contrast"));

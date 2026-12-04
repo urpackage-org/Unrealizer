@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use bytemuck::Zeroable;
 use eframe::egui_wgpu::{self, wgpu};
 use glam::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
@@ -17,6 +18,12 @@ use crate::scene::{Scene, ViewImage, ViewMesh};
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SAMPLES: u32 = 4;
+
+/// Photo-mode shadow map sizes and how many directions ambient occlusion
+/// looks along (one small depth map each).
+const KEY_SHADOW_RES: u32 = 4096;
+const AO_RES: u32 = 512;
+pub(crate) const AO_DIRS: usize = 32;
 
 /// Viewport shading, matching the Unreal editor's view-mode menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -224,6 +231,8 @@ pub struct RenderOptions {
     pub exposure: f32,
     /// Filmic tone mapping (photo mode); the viewport keeps a plain clamp.
     pub filmic: bool,
+    /// Key-light shadows and ambient occlusion (photo mode captures).
+    pub shadows: bool,
 }
 
 impl Default for RenderOptions {
@@ -236,6 +245,7 @@ impl Default for RenderOptions {
             lighting: LightingPreset::default().rig(),
             exposure: 1.15,
             filmic: false,
+            shadows: false,
         }
     }
 }
@@ -299,6 +309,28 @@ struct FrameUniform {
     rim: [f32; 4],
 }
 
+/// Photo-mode shadows: the key light's shadow map and the ambient
+/// occlusion maps, each an orthographic depth map around the subject.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ShadowUniform {
+    key_view_proj: [f32; 16],
+    ao_view_proj: [[f32; 16]; AO_DIRS],
+    /// xyz = direction towards the sky sample.
+    ao_dir: [[f32; 4]; AO_DIRS],
+    /// x = key shadows on, y = AO direction count (0 = off),
+    /// z = key normal offset (world units), w = AO normal offset.
+    params: [f32; 4],
+    /// x = key shadow texel size in UV, y = AO strength.
+    params2: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct LightUniform {
+    view_proj: [f32; 16],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct ModelUniform {
@@ -335,6 +367,8 @@ struct GpuModel {
     /// Vertex/index buffers, split so each fits `max_buffer_size`. Empty when
     /// the mesh has no drawable triangles.
     parts: Vec<GpuPart>,
+    /// Photo-mode scenery: receives shadows but casts none.
+    backdrop: bool,
     model_bind: wgpu::BindGroup,
     materials: Vec<(wgpu::BindGroup, unrealizer_core::ir::material::BlendMode)>,
     wire: Vec<(wgpu::Buffer, u32)>,
@@ -409,6 +443,15 @@ const CAPTURE_TILE: u32 = 2048;
 pub struct ViewportRenderer {
     frame_buf: wgpu::Buffer,
     frame_bind: wgpu::BindGroup,
+    frame_layout: wgpu::BindGroupLayout,
+    shadow_buf: wgpu::Buffer,
+    shadow_sampler: wgpu::Sampler,
+    /// Full-size maps once a photo capture asked for shadows; 1×1
+    /// stand-ins until then.
+    shadow_maps: ShadowMaps,
+    shadow_pipeline: wgpu::RenderPipeline,
+    light_layout: wgpu::BindGroupLayout,
+    flat_normal: wgpu::TextureView,
     model_layout: wgpu::BindGroupLayout,
     material_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -446,9 +489,34 @@ impl ViewportRenderer {
             count: None,
         };
         let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;
+        let depth_entry = |binding, view_dimension| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Depth,
+                view_dimension,
+                multisampled: false,
+            },
+            count: None,
+        };
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("frame"),
-            entries: &[uniform_entry(0, vf)],
+            entries: &[
+                uniform_entry(0, vf),
+                uniform_entry(1, wgpu::ShaderStages::FRAGMENT),
+                depth_entry(2, wgpu::TextureViewDimension::D2),
+                depth_entry(3, wgpu::TextureViewDimension::D2Array),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+            ],
+        });
+        let light_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("light"),
+            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX)],
         });
         let model_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("model"),
@@ -474,6 +542,16 @@ impl ViewportRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -483,14 +561,30 @@ impl ViewportRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let frame_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("frame"),
-            layout: &frame_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: frame_buf.as_entire_binding(),
-            }],
+        let shadow_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shadow"),
+            size: std::mem::size_of::<ShadowUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shadow"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let shadow_maps = ShadowMaps::new(device, &light_layout, 1, 1);
+        let frame_bind = frame_bind_group(
+            device,
+            &frame_layout,
+            &frame_buf,
+            &shadow_buf,
+            &shadow_maps,
+            &shadow_sampler,
+        );
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("base"),
@@ -510,6 +604,18 @@ impl ViewportRenderer {
                 height: 1,
                 pixels: vec![255; 4],
             },
+            true,
+        );
+        let flat_normal = upload_image(
+            device,
+            queue,
+            &ViewImage {
+                name: "flat-normal".into(),
+                width: 1,
+                height: 1,
+                pixels: vec![128, 128, 255, 255],
+            },
+            false,
         );
 
         let mesh_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -638,6 +744,59 @@ impl ViewportRenderer {
         );
         let _ = &color_target;
 
+        let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("unrealizer-shadow"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shadow.wgsl").into()),
+        });
+        let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shadow"),
+            bind_group_layouts: &[
+                Some(&light_layout),
+                Some(&model_layout),
+                Some(&material_layout),
+            ],
+            ..Default::default()
+        });
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadow"),
+            layout: Some(&shadow_layout),
+            vertex: wgpu::VertexState {
+                module: &shadow_shader,
+                entry_point: Some("vs_shadow"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<MeshVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shadow_shader,
+                entry_point: Some("fs_shadow"),
+                compilation_options: Default::default(),
+                targets: &[],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let line_pipeline_with = |label, depth_state| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
@@ -676,6 +835,13 @@ impl ViewportRenderer {
         ViewportRenderer {
             frame_buf,
             frame_bind,
+            frame_layout,
+            shadow_buf,
+            shadow_sampler,
+            shadow_maps,
+            shadow_pipeline,
+            light_layout,
+            flat_normal,
             model_layout,
             material_layout,
             sampler,
@@ -710,7 +876,12 @@ impl ViewportRenderer {
             .models()
             .iter()
             .filter(|m| m.visible)
-            .map(|m| self.upload_model(device, queue, &m.mesh, m.transform, m.pose.as_deref()))
+            .map(|m| {
+                let mut gpu =
+                    self.upload_model(device, queue, &m.mesh, m.transform, m.pose.as_deref());
+                gpu.backdrop = m.backdrop;
+                gpu
+            })
             .collect();
         self.rebuild_bones(device, scene);
     }
@@ -831,7 +1002,11 @@ impl ViewportRenderer {
                 let view = m
                     .texture
                     .as_ref()
-                    .map(|img| upload_image(device, queue, img));
+                    .map(|img| upload_image(device, queue, img, true));
+                let normal_view = m
+                    .normal_map
+                    .as_ref()
+                    .map(|img| upload_image(device, queue, img, false));
                 let blend_code = match m.blend_mode {
                     unrealizer_core::ir::material::BlendMode::Opaque => 0.0,
                     unrealizer_core::ir::material::BlendMode::Masked => 1.0,
@@ -847,7 +1022,7 @@ impl ViewportRenderer {
                             || m.blend_mode == unrealizer_core::ir::material::BlendMode::Masked)
                             as u32 as f32,
                         m.one_sided as u32 as f32,
-                        0.0,
+                        normal_view.is_some() as u32 as f32,
                     ],
                     params: [blend_code, m.unlit as u32 as f32, m.alpha_cutoff, 0.0],
                 };
@@ -873,6 +1048,12 @@ impl ViewportRenderer {
                         wgpu::BindGroupEntry {
                             binding: 2,
                             resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(
+                                normal_view.as_ref().unwrap_or(&self.flat_normal),
+                            ),
                         },
                     ],
                 });
@@ -915,6 +1096,7 @@ impl ViewportRenderer {
         .collect();
         GpuModel {
             parts,
+            backdrop: false,
             model_bind,
             materials,
             wire: line_buffers(device, &wire),
@@ -992,13 +1174,7 @@ impl ViewportRenderer {
     ) {
         let eye = camera.eye();
         let rig = &options.lighting;
-        // Default key: behind the camera's left shoulder, above.
-        let light = rig.key_world.unwrap_or_else(|| {
-            let l =
-                (eye - camera.target).normalize_or(Vec3::X) + Vec3::new(0.0, 0.0, rig.key_height);
-            Mat4::from_rotation_z(rig.key_yaw).transform_vector3(l)
-        });
-        let light = light.normalize_or(Vec3::Z);
+        let light = key_direction(camera, rig);
         let [kr, kg, kb] = rig.key_color;
         let frame = FrameUniform {
             view_proj: view_proj.to_cols_array(),
@@ -1024,6 +1200,13 @@ impl ViewportRenderer {
             ],
         };
         queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&frame));
+        if !options.shadows {
+            queue.write_buffer(
+                &self.shadow_buf,
+                0,
+                bytemuck::bytes_of(&ShadowUniform::zeroed()),
+            );
+        }
 
         let mut encoder = device.create_command_encoder(&Default::default());
         {
@@ -1158,6 +1341,8 @@ impl ViewportRenderer {
 
     /// Render the scene at any size into premultiplied RGBA8 (transparent
     /// background), in tiles so large shots fit in GPU limits and memory.
+    /// With `options.shadows` the key light's shadow map comes back too,
+    /// so photo mode can cast the shadow onto its painted floor.
     pub fn capture(
         &mut self,
         device: &wgpu::Device,
@@ -1166,10 +1351,18 @@ impl ViewportRenderer {
         camera: &OrbitCamera,
         options: &RenderOptions,
         size: [u32; 2],
-    ) -> Vec<u8> {
+    ) -> Capture {
         let size = [size[0].max(1), size[1].max(1)];
         self.sync_scene(device, queue, scene);
         self.ensure_grid(device, scene, is_light_background(options.background));
+        let key_shadow = if options.shadows && options.mode.draws_surface() {
+            self.render_shadows(device, queue, scene, camera, options)
+        } else {
+            None
+        };
+        let mut options = *options;
+        options.shadows = key_shadow.is_some();
+        let options = &options;
         let full = camera.view_proj(size[0] as f32 / size[1] as f32);
         let tile = CAPTURE_TILE.min(device.limits().max_texture_dimension_2d);
         let mut out = vec![0u8; size[0] as usize * size[1] as usize * 4];
@@ -1193,8 +1386,379 @@ impl ViewportRenderer {
                 }
             }
         }
-        out
+        Capture {
+            pixels: out,
+            key_shadow,
+        }
     }
+
+    /// Full-size shadow maps, created on the first photo capture that
+    /// wants them.
+    fn ensure_shadow_maps(&mut self, device: &wgpu::Device) {
+        if self.shadow_maps.key_res == KEY_SHADOW_RES {
+            return;
+        }
+        self.shadow_maps = ShadowMaps::new(device, &self.light_layout, KEY_SHADOW_RES, AO_RES);
+        self.frame_bind = frame_bind_group(
+            device,
+            &self.frame_layout,
+            &self.frame_buf,
+            &self.shadow_buf,
+            &self.shadow_maps,
+            &self.shadow_sampler,
+        );
+    }
+
+    /// Draw the subject into the key shadow map and the AO maps, fill the
+    /// shadow uniform, and read the key map back.
+    fn render_shadows(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        camera: &OrbitCamera,
+        options: &RenderOptions,
+    ) -> Option<KeyShadow> {
+        let (lo, hi) = scene.bounds()?;
+        self.ensure_shadow_maps(device);
+        let center = (lo + hi) * 0.5;
+        // Posed limbs can leave the bind-pose box; keep a margin.
+        let radius = ((hi - lo).length() * 0.5 * 1.25).max(1.0);
+        let key = key_direction(camera, &options.lighting);
+        // The key map also covers the floor around the subject, where its
+        // shadow lands.
+        let key_vp = light_view_proj(key, center, radius * 2.0);
+        let ao_dirs = ao_directions();
+        let ao_vp: Vec<Mat4> = ao_dirs
+            .iter()
+            .map(|d| light_view_proj(*d, center, radius))
+            .collect();
+
+        let mut uniform = ShadowUniform::zeroed();
+        uniform.key_view_proj = key_vp.to_cols_array();
+        for (i, (vp, d)) in ao_vp.iter().zip(&ao_dirs).enumerate() {
+            uniform.ao_view_proj[i] = vp.to_cols_array();
+            uniform.ao_dir[i] = [d.x, d.y, d.z, 0.0];
+        }
+        let key_texel = radius * 4.0 / KEY_SHADOW_RES as f32;
+        let ao_texel = radius * 2.0 / AO_RES as f32;
+        uniform.params = [1.0, AO_DIRS as f32, key_texel * 1.5, ao_texel * 2.0];
+        uniform.params2 = [1.0 / KEY_SHADOW_RES as f32, 1.0, 0.0, 0.0];
+        queue.write_buffer(&self.shadow_buf, 0, bytemuck::bytes_of(&uniform));
+
+        let views = std::iter::once((&self.shadow_maps.key_view, key_vp))
+            .chain(self.shadow_maps.ao_layers.iter().zip(ao_vp.iter().copied()));
+        let mut encoder = device.create_command_encoder(&Default::default());
+        for (i, (target, vp)) in views.enumerate() {
+            queue.write_buffer(
+                &self.shadow_maps.light_bufs[i],
+                0,
+                bytemuck::bytes_of(&LightUniform {
+                    view_proj: vp.to_cols_array(),
+                }),
+            );
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shadow"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: target,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.shadow_pipeline);
+            pass.set_bind_group(0, &self.shadow_maps.light_binds[i], &[]);
+            self.draw_casters(&mut pass);
+        }
+        queue.submit([encoder.finish()]);
+
+        let depth = read_depth(device, queue, &self.shadow_maps.key_texture, KEY_SHADOW_RES);
+        Some(KeyShadow {
+            view_proj: key_vp,
+            res: KEY_SHADOW_RES,
+            depth,
+        })
+    }
+
+    /// Opaque and masked surfaces of everything but scenery.
+    fn draw_casters(&self, pass: &mut wgpu::RenderPass<'_>) {
+        use unrealizer_core::ir::material::BlendMode;
+        for m in self.models.iter().filter(|m| !m.backdrop) {
+            pass.set_bind_group(1, &m.model_bind, &[]);
+            for p in &m.parts {
+                pass.set_vertex_buffer(0, p.vertices.slice(..));
+                pass.set_index_buffer(p.indices.slice(..), wgpu::IndexFormat::Uint32);
+                for &(material, start, count) in &p.sections {
+                    if count == 0 {
+                        continue;
+                    }
+                    if let Some((bind, mode)) = m.materials.get(material).or(m.materials.first()) {
+                        if matches!(mode, BlendMode::Opaque | BlendMode::Masked) {
+                            pass.set_bind_group(2, bind, &[]);
+                            pass.draw_indexed(start..start + count, 0, 0..1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What [`ViewportRenderer::capture`] returns.
+pub struct Capture {
+    /// Premultiplied RGBA8, sRGB-encoded.
+    pub pixels: Vec<u8>,
+    pub key_shadow: Option<KeyShadow>,
+}
+
+/// The key light's depth map, for shadows on photo mode's painted floor.
+pub struct KeyShadow {
+    pub view_proj: Mat4,
+    pub res: u32,
+    /// Row-major depth, 0 near the light, 1 = nothing.
+    pub depth: Vec<f32>,
+}
+
+impl KeyShadow {
+    /// How lit a world point is (0 shadowed .. 1 lit), with a small PCF.
+    pub fn light_at(&self, p: Vec3, bias: f32) -> f32 {
+        let c = self.view_proj * p.extend(1.0);
+        let n = c.truncate() / c.w;
+        let res = self.res as f32;
+        let (u, v) = ((n.x * 0.5 + 0.5) * res, (0.5 - n.y * 0.5) * res);
+        let mut lit = 0.0;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let (x, y) = (u as i64 + dx, v as i64 + dy);
+                if x < 0 || y < 0 || x >= self.res as i64 || y >= self.res as i64 {
+                    lit += 1.0;
+                    continue;
+                }
+                let d = self.depth[y as usize * self.res as usize + x as usize];
+                if n.z - bias <= d {
+                    lit += 1.0;
+                }
+            }
+        }
+        lit / 9.0
+    }
+}
+
+struct ShadowMaps {
+    key_res: u32,
+    key_texture: wgpu::Texture,
+    key_view: wgpu::TextureView,
+    ao_view: wgpu::TextureView,
+    ao_layers: Vec<wgpu::TextureView>,
+    /// One light uniform per map: the key first, then each AO direction.
+    light_bufs: Vec<wgpu::Buffer>,
+    light_binds: Vec<wgpu::BindGroup>,
+}
+
+impl ShadowMaps {
+    fn new(
+        device: &wgpu::Device,
+        light_layout: &wgpu::BindGroupLayout,
+        key_res: u32,
+        ao_res: u32,
+    ) -> Self {
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC;
+        let make = |label, res, layers| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: res,
+                    height: res,
+                    depth_or_array_layers: layers,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let key_texture = make("key-shadow", key_res, 1);
+        let ao_texture = make("ao-maps", ao_res, AO_DIRS as u32);
+        let ao_view = ao_texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let ao_layers = (0..AO_DIRS as u32)
+            .map(|layer| {
+                ao_texture.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: layer,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let light_bufs: Vec<wgpu::Buffer> = (0..=AO_DIRS)
+            .map(|_| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("light"),
+                    size: std::mem::size_of::<LightUniform>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            })
+            .collect();
+        let light_binds = light_bufs
+            .iter()
+            .map(|buf| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("light"),
+                    layout: light_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buf.as_entire_binding(),
+                    }],
+                })
+            })
+            .collect();
+        ShadowMaps {
+            key_res,
+            key_view: key_texture.create_view(&Default::default()),
+            key_texture,
+            ao_view,
+            ao_layers,
+            light_bufs,
+            light_binds,
+        }
+    }
+}
+
+fn frame_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    frame_buf: &wgpu::Buffer,
+    shadow_buf: &wgpu::Buffer,
+    maps: &ShadowMaps,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("frame"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: frame_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: shadow_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&maps.key_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&maps.ao_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+/// Direction towards the key light (Unreal space). By default it sits
+/// behind the camera's shoulder and above, turned by `key_yaw`.
+pub(crate) fn key_direction(camera: &OrbitCamera, rig: &Lighting) -> Vec3 {
+    let light = rig.key_world.unwrap_or_else(|| {
+        let l = (camera.eye() - camera.target).normalize_or(Vec3::X)
+            + Vec3::new(0.0, 0.0, rig.key_height);
+        Mat4::from_rotation_z(rig.key_yaw).transform_vector3(l)
+    });
+    light.normalize_or(Vec3::Z)
+}
+
+/// Orthographic view-projection looking along `-towards` at a sphere.
+pub(crate) fn light_view_proj(towards: Vec3, center: Vec3, radius: f32) -> Mat4 {
+    let d = towards.normalize_or(Vec3::Z);
+    let up = if d.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z };
+    let eye = center + d * radius * 3.0;
+    let view = Mat4::look_at_rh(eye, center, up);
+    let proj = Mat4::orthographic_rh(-radius, radius, -radius, radius, 0.0, radius * 6.0);
+    proj * view
+}
+
+/// Sky directions for ambient occlusion: evenly spread over the upper
+/// hemisphere (a golden-angle spiral).
+pub(crate) fn ao_directions() -> Vec<Vec3> {
+    let golden = std::f32::consts::PI * (3.0 - 5f32.sqrt());
+    (0..AO_DIRS)
+        .map(|i| {
+            let z = 1.0 - (i as f32 + 0.5) / AO_DIRS as f32 * 0.97;
+            let r = (1.0 - z * z).max(0.0).sqrt();
+            let phi = i as f32 * golden;
+            Vec3::new(r * phi.cos(), r * phi.sin(), z)
+        })
+        .collect()
+}
+
+/// Copy a square Depth32Float texture back to the CPU.
+fn read_depth(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    res: u32,
+) -> Vec<f32> {
+    let row = res * 4;
+    let padded =
+        row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("depth-readback"),
+        size: padded as u64 * res as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::DepthOnly,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(res),
+            },
+        },
+        wgpu::Extent3d {
+            width: res,
+            height: res,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([encoder.finish()]);
+    buffer.map_async(wgpu::MapMode::Read, .., |_| {});
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    let mapped = buffer.get_mapped_range(..).expect("readback buffer mapped");
+    let mut out = Vec::with_capacity((res * res) as usize);
+    for r in 0..res as usize {
+        let start = r * padded as usize;
+        out.extend(
+            mapped[start..start + row as usize]
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+        );
+    }
+    out
 }
 
 /// Clip-space transform that zooms the full frame onto one pixel tile
@@ -1269,6 +1833,7 @@ fn upload_image(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     image: &ViewImage,
+    srgb: bool,
 ) -> wgpu::TextureView {
     let mips = mip_chain(image);
     let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -1281,7 +1846,11 @@ fn upload_image(
         mip_level_count: mips.len() as u32,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        format: if srgb {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        },
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
@@ -1640,6 +2209,68 @@ mod tests {
         assert_eq!(grid_spacing(5.0), 1.0);
         assert_eq!(grid_spacing(200.0), 10.0);
         assert_eq!(grid_spacing(5_000.0), 100.0);
+    }
+
+    #[test]
+    fn ao_directions_cover_the_sky() {
+        let dirs = ao_directions();
+        assert_eq!(dirs.len(), AO_DIRS);
+        for d in &dirs {
+            assert!((d.length() - 1.0).abs() < 1e-4);
+            assert!(d.z > 0.0);
+        }
+        let mean = dirs.iter().copied().sum::<Vec3>() / AO_DIRS as f32;
+        assert!(
+            mean.truncate().length() < 0.1,
+            "spread evenly round: {mean}"
+        );
+    }
+
+    #[test]
+    fn light_view_keeps_the_subject_inside() {
+        for towards in [Vec3::Z, Vec3::new(1.0, 0.3, 0.6), Vec3::new(0.0, -1.0, 0.1)] {
+            let center = Vec3::new(10.0, -5.0, 40.0);
+            let vp = light_view_proj(towards, center, 50.0);
+            for p in [
+                center,
+                center + Vec3::splat(28.0),
+                center - Vec3::splat(28.0),
+            ] {
+                let c = vp * p.extend(1.0);
+                let n = c.truncate() / c.w;
+                assert!(n.x.abs() <= 1.0 && n.y.abs() <= 1.0, "{towards} {p} -> {n}");
+                assert!((0.0..=1.0).contains(&n.z), "{towards} {p} -> {n}");
+            }
+            // Nearer the light means smaller depth.
+            let near = vp * (center + towards.normalize() * 20.0).extend(1.0);
+            let far = vp * (center - towards.normalize() * 20.0).extend(1.0);
+            assert!(near.z / near.w < far.z / far.w);
+        }
+    }
+
+    #[test]
+    fn key_shadow_darkens_only_behind_a_caster() {
+        let vp = light_view_proj(Vec3::Z, Vec3::ZERO, 10.0);
+        let res = 16u32;
+        // A caster over the left half of the map, halfway down.
+        let caster = (vp * Vec3::new(0.0, 0.0, 5.0).extend(1.0)).z;
+        let mut depth = vec![1.0f32; (res * res) as usize];
+        for y in 0..res {
+            for x in 0..res / 2 {
+                depth[(y * res + x) as usize] = caster;
+            }
+        }
+        let shadow = KeyShadow {
+            view_proj: vp,
+            res,
+            depth,
+        };
+        let floor = -5.0;
+        let left = shadow.light_at(Vec3::new(-7.0, 0.0, floor), 0.001);
+        let right = shadow.light_at(Vec3::new(7.0, 0.0, floor), 0.001);
+        assert!(left < 0.01 && right > 0.99, "left {left} right {right}");
+        // Points above the caster stay lit.
+        assert!(shadow.light_at(Vec3::new(-7.0, 0.0, 8.0), 0.001) > 0.99);
     }
 
     #[test]

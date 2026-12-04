@@ -19,6 +19,20 @@ struct Frame {
     rim: vec4<f32>,
 };
 
+const AO_DIRS: u32 = 32u;
+
+// Photo mode only (all zero in the viewport).
+struct Shadow {
+    key_view_proj: mat4x4<f32>,
+    ao_view_proj: array<mat4x4<f32>, 32>,
+    ao_dir: array<vec4<f32>, 32>,
+    // x = key shadows on, y = AO direction count, z = key normal offset,
+    // w = AO normal offset (world units)
+    params: vec4<f32>,
+    // x = key shadow texel (UV), y = AO strength
+    params2: vec4<f32>,
+};
+
 struct Model {
     model: mat4x4<f32>,
     normal_matrix: mat4x4<f32>,
@@ -26,7 +40,7 @@ struct Model {
 
 struct Material {
     base_color: vec4<f32>,
-    // x = has texture, y = masked, z = one-sided (by normal)
+    // x = has texture, y = masked, z = one-sided (by normal), w = has normal map
     flags: vec4<f32>,
     // x = blend_mode (0=opaque, 1=masked, 2=translucent, 3=additive, 4=modulate),
     // y = unlit (0/1), z = alpha_cutoff
@@ -34,10 +48,15 @@ struct Material {
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(1) var<uniform> shadow: Shadow;
+@group(0) @binding(2) var key_map: texture_depth_2d;
+@group(0) @binding(3) var ao_maps: texture_depth_2d_array;
+@group(0) @binding(4) var shadow_cmp: sampler_comparison;
 @group(1) @binding(0) var<uniform> model: Model;
 @group(2) @binding(0) var<uniform> material: Material;
 @group(2) @binding(1) var base_tex: texture_2d<f32>;
 @group(2) @binding(2) var base_sampler: sampler;
+@group(2) @binding(3) var normal_tex: texture_2d<f32>;
 
 struct MeshIn {
     @location(0) position: vec3<f32>,
@@ -70,8 +89,60 @@ fn filmic(x: vec3<f32>) -> vec3<f32> {
     return clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn shadow_uv(clip: vec4<f32>) -> vec3<f32> {
+    let ndc = clip.xyz / clip.w;
+    return vec3<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5, ndc.z);
+}
+
+// Key light visibility, 0 = in shadow, with a soft 4x4 PCF.
+fn key_light(p: vec3<f32>, n: vec3<f32>) -> f32 {
+    let s = shadow_uv(shadow.key_view_proj * vec4<f32>(p + n * shadow.params.z, 1.0));
+    if (s.x <= 0.0 || s.y <= 0.0 || s.x >= 1.0 || s.y >= 1.0 || s.z >= 1.0) {
+        return 1.0;
+    }
+    let texel = shadow.params2.x;
+    var lit = 0.0;
+    for (var y = -1.5; y <= 1.5; y += 1.0) {
+        for (var x = -1.5; x <= 1.5; x += 1.0) {
+            lit += textureSampleCompareLevel(key_map, shadow_cmp, s.xy + vec2<f32>(x, y) * texel, s.z);
+        }
+    }
+    return lit / 16.0;
+}
+
+// Sky visibility: how much of the upper hemisphere the point sees, from
+// one small depth map per direction.
+fn ambient_occlusion(p: vec3<f32>, n: vec3<f32>) -> f32 {
+    let count = u32(shadow.params.y);
+    var seen = 0.0;
+    var total = 0.0;
+    for (var i = 0u; i < count; i++) {
+        let d = shadow.ao_dir[i].xyz;
+        let w = max(dot(n, d), 0.0);
+        if (w <= 0.0) {
+            continue;
+        }
+        let s = shadow_uv(shadow.ao_view_proj[i] * vec4<f32>(p + n * shadow.params.w, 1.0));
+        var v = 1.0;
+        if (s.x > 0.0 && s.y > 0.0 && s.x < 1.0 && s.y < 1.0 && s.z < 1.0) {
+            v = textureSampleCompareLevel(ao_maps, shadow_cmp, s.xy, i32(i), s.z);
+        }
+        seen += v * w;
+        total += w;
+    }
+    // Faces that point down see no sky samples; the ground ambient covers them.
+    let ao = (seen + 0.15) / (total + 0.15);
+    return mix(1.0, ao, shadow.params2.y);
+}
+
 @fragment
 fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    // Screen-space derivatives first, while control flow is uniform.
+    let dp1 = dpdx(in.world);
+    let dp2 = dpdy(in.world);
+    let duv1 = dpdx(in.uv);
+    let duv2 = dpdy(in.uv);
+    let tangent_normal = textureSample(normal_tex, base_sampler, in.uv).xyz * 2.0 - vec3<f32>(1.0);
     var albedo = material.base_color;
     if (material.flags.x > 0.5) {
         albedo = albedo * textureSample(base_tex, base_sampler, in.uv);
@@ -88,6 +159,22 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     }
     if (dot(n, to_eye) < 0.0) {
         n = -n;
+    }
+    let geo_n = n;
+    if (material.flags.w > 0.5) {
+        // Tangent frame from screen derivatives (no stored tangents needed;
+        // mirrored UVs come out right). glTF normal maps are +Y up, and V
+        // runs down the image, so green follows -dV.
+        let dp2perp = cross(dp2, n);
+        let dp1perp = cross(n, dp1);
+        let t = dp2perp * duv1.x + dp1perp * duv2.x;
+        let b = dp2perp * duv1.y + dp1perp * duv2.y;
+        let m = max(dot(t, t), dot(b, b));
+        if (m > 1e-20) {
+            let inv = inverseSqrt(m);
+            let mapped = t * inv * tangent_normal.x - b * inv * tangent_normal.y + n * max(tangent_normal.z, 0.0);
+            n = normalize(mix(n, mapped, select(0.0, 1.0, dot(mapped, mapped) > 1e-8)));
+        }
     }
     let blend = material.params.x;
     let is_translucent = blend > 1.5 && blend < 2.5;
@@ -106,8 +193,14 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
         return vec4<f32>(albedo.rgb, out_alpha);
     }
     let l = normalize(frame.light_dir.xyz);
-    var diffuse = max(dot(n, l), 0.0);
-    var spec = pow(max(dot(n, normalize(l + to_eye)), 0.0), 48.0) * frame.key.w;
+    var shade = 1.0;
+    var ao = 1.0;
+    if (shadow.params.x > 0.5) {
+        shade = key_light(in.world, geo_n);
+        ao = ambient_occlusion(in.world, geo_n);
+    }
+    var diffuse = max(dot(n, l), 0.0) * shade;
+    var spec = pow(max(dot(n, normalize(l + to_eye)), 0.0), 48.0) * frame.key.w * shade;
     let photo = frame.eye.w > 0.5;
     let back_light = frame.eye.w > 1.5;
     var rim = pow(1.0 - max(dot(n, to_eye), 0.0), 3.0);
@@ -125,9 +218,9 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
         rim = step(0.55, rim);
     }
     // Soft camera-axis fill light keeps crevices and dark undersides readable when orbiting.
-    let headlight = max(dot(n, to_eye), 0.0) * frame.ground.w;
+    let headlight = max(dot(n, to_eye), 0.0) * frame.ground.w * ao;
     // Sky/ground hemisphere ambient, like the editor's default lighting.
-    let hemi = mix(frame.ground.rgb, frame.sky.rgb, n.z * 0.5 + 0.5);
+    let hemi = mix(frame.ground.rgb, frame.sky.rgb, n.z * 0.5 + 0.5) * ao;
     if (photo) {
         var lit = albedo.rgb * (hemi + frame.key.rgb * diffuse + vec3<f32>(headlight)) + frame.key.rgb * spec;
         if (back_light) {

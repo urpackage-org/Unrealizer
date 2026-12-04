@@ -87,6 +87,9 @@ pub struct RenderArgs {
     pub outline_color: Option<Rgb>,
     #[arg(long)]
     pub vignette: Option<f32>,
+    /// Turn off key-light shadows and ambient occlusion
+    #[arg(long)]
+    pub no_shadows: bool,
     /// Big title text (bottom left)
     #[arg(long)]
     pub title: Option<String>,
@@ -114,6 +117,9 @@ fn settings(args: &RenderArgs) -> anyhow::Result<PhotoSettings> {
     };
     if let Some(style) = &args.style {
         s.apply_style(style)?;
+    }
+    if args.no_shadows {
+        s.post.shadows = false;
     }
     if let Some(v) = args.width {
         s.width = v;

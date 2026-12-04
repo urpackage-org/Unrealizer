@@ -35,6 +35,10 @@ is the photo camera: drag to orbit, wheel to zoom, RMB+WASD to fly.
   plus a key-light angle. Studio is a three-point rig: key light, soft fill,
   and a back light on the top edges. Renders use a filmic tone curve like
   Unreal's, so bright areas roll off instead of clipping to white.
+- **Shadows**: the key light casts shadows on the subject and onto the
+  floor, and ambient occlusion darkens creases. UT3 and UE4/UE5 normal maps
+  are used. Untick "Shadows and ambient occlusion" (or pass `--no-shadows`)
+  for the flat look.
 - **Effects**: look (Natural, Cinematic, Noir, Vintage, Synthwave, Toon
   cel shading, Retro pixels), bloom, silhouette outline, vignette, floor
   shadow, exposure, contrast, saturation, film grain.
@@ -63,6 +67,7 @@ unrealizer render <package|.gltf|.3d> -o out.png [options]
 | `--map <file.unr>`, `--spawn <n>` | stand in a level |
 | `--light <preset>`, `--look <name>` | lighting and grade |
 | `--bloom`, `--outline`, `--outline-color`, `--vignette` | effects |
+| `--no-shadows` | no key-light shadows or ambient occlusion |
 | `--title`, `--subtitle`, `--logo <png>` | overlays |
 | `--save-recipe r.json` | write the final settings to tweak |
 
@@ -114,10 +119,13 @@ light_from_hdri), `transparent`. A saved recipe also carries
 `photo::PhotoRenderer` draws the scene with the viewport's renderer into
 tiles of at most 2048 px (any size fits in GPU limits), transparent behind
 the subject, then composites on the CPU (`photo/post.rs`): background,
-contact shadow, outline from a distance field of the silhouette, bloom,
+contact shadow, the key light's shadow on the floor, outline from a distance field of the silhouette, bloom,
 grade, vignette, grain, retro pixels, then text (bundled Ubuntu Light, or a
 `font` path per text overlay) and logos. Lighting presets are uniforms in
 the viewport shader (`render::Lighting`); the editor look is the default.
+Before the tiles, the subject is drawn into depth maps: one 4096 px map
+from the key light for shadows, and 32 small maps from sky directions for
+ambient occlusion. Map backdrops receive shadows but cast none.
 
 Known limits: only skeletal poses (vertex-animated UE1 meshes render in
 their reference frame); a map's own lighting and skybox are not used; meshes

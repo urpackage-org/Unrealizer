@@ -461,7 +461,7 @@ def step_scripts(c: Ctx) -> Result:
                 compile(f.read_text(encoding="utf-8"), str(f), "exec")
             except SyntaxError as e:
                 bad.append(f"{f.relative_to(ROOT)}:{e.lineno}: {e.msg}")
-        elif f.suffix == ".sh" and which("bash"):
+        elif f.suffix == ".sh" and which("bash") and not WINDOWS:  # Windows bash is often WSL, which cannot see the path
             p = subprocess.run(["bash", "-n", str(f)], capture_output=True, text=True)
             if p.returncode:
                 bad.append(f"{f.relative_to(ROOT)}: {p.stderr.strip()[:200]}")

@@ -192,9 +192,20 @@ impl TextureViewState {
     }
 }
 
+/// What is playing the current sound.
+enum Playback {
+    /// An external player (`pw-play`, `ffplay`, ...).
+    Child(std::process::Child),
+    /// Windows' built-in `PlaySound`, which plays WAV asynchronously and
+    /// can't be polled, so it counts as playing until the sound's length
+    /// has passed.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    System(std::time::Instant),
+}
+
 struct AudioViewState {
     audio: ViewAudio,
-    child: Option<std::process::Child>,
+    playback: Option<Playback>,
     temp_file: Option<PathBuf>,
 }
 
@@ -202,54 +213,82 @@ impl AudioViewState {
     fn new(audio: ViewAudio) -> Self {
         Self {
             audio,
-            child: None,
+            playback: None,
             temp_file: None,
         }
     }
 
     fn is_playing(&mut self) -> bool {
-        let Some(child) = &mut self.child else {
-            return false;
+        let done = match &mut self.playback {
+            None => return false,
+            Some(Playback::Child(child)) => !matches!(child.try_wait(), Ok(None)),
+            Some(Playback::System(until)) => std::time::Instant::now() >= *until,
         };
-        match child.try_wait() {
-            Ok(Some(_)) | Err(_) => {
-                self.stop();
-                false
-            }
-            Ok(None) => true,
+        if done {
+            self.stop();
         }
+        !done
+    }
+
+    /// The sound as WAV bytes Windows can play, if it can be decoded here.
+    #[cfg(windows)]
+    fn wav_bytes(&self) -> Option<Vec<u8>> {
+        let sound = unrealizer_core::ir::sound::IrSound::new(
+            self.audio.name.clone(),
+            "Sound",
+            self.audio.bytes.clone(),
+        );
+        unrealizer_core::codecs::audio::to_wav(&sound).ok()
+    }
+
+    /// Play through Windows' built-in `PlaySound`; no external player needed.
+    #[cfg(windows)]
+    fn play_system(&mut self) -> Result<bool, String> {
+        let Some(wav) = self.wav_bytes() else {
+            return Ok(false);
+        };
+        let secs = unrealizer_core::codecs::audio::parse_wav(&wav)
+            .map(|i| i.duration_secs())
+            .unwrap_or(0.0);
+        let path = write_temp_audio(&wav, "wav")?;
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives the call;
+        // with SND_FILENAME | SND_ASYNC, PlaySoundW copies what it needs.
+        let ok = unsafe {
+            winmm::PlaySoundW(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                winmm::SND_FILENAME | winmm::SND_ASYNC | winmm::SND_NODEFAULT,
+            )
+        };
+        if ok == 0 {
+            let _ = std::fs::remove_file(&path);
+            return Err("Windows could not play this sound. Use Save Audio to export it.".into());
+        }
+        let until = std::time::Instant::now()
+            + std::time::Duration::from_secs_f64(secs.clamp(0.1, 3600.0) + 0.2);
+        self.playback = Some(Playback::System(until));
+        self.temp_file = Some(path);
+        Ok(true)
     }
 
     fn play(&mut self) -> Result<(), String> {
-        use std::io::Write;
-        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
         self.stop();
+        #[cfg(windows)]
+        if self.play_system()? {
+            return Ok(());
+        }
         let ext = if self.audio.extension.is_empty() {
             "bin"
         } else {
             self.audio.extension.as_str()
         };
-        let pid = std::process::id();
-        let path = loop {
-            let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let candidate = std::env::temp_dir().join(format!("unrealizer-play-{pid}-{seq}.{ext}"));
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
-                Ok(mut f) => {
-                    if let Err(e) = f.write_all(&self.audio.bytes) {
-                        let _ = std::fs::remove_file(&candidate);
-                        return Err(format!("temp write: {e}"));
-                    }
-                    break candidate;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(format!("temp create: {e}")),
-            }
-        };
+        let path = write_temp_audio(&self.audio.bytes, ext)?;
 
         let mut candidates: Vec<(&str, Vec<&str>)> = vec![
             ("pw-play", vec![]),
@@ -272,23 +311,83 @@ impl AudioViewState {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
             if let Ok(child) = cmd.spawn() {
-                self.child = Some(child);
+                self.playback = Some(Playback::Child(child));
                 self.temp_file = Some(path);
                 return Ok(());
             }
         }
         let _ = std::fs::remove_file(&path);
-        Err("No audio player found (install PipeWire `pw-play`, `ffplay`, or `paplay`). Use Save Audio to export.".into())
+        Err(no_player_message(&self.audio.format))
     }
 
     fn stop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        match self.playback.take() {
+            Some(Playback::Child(mut child)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            #[cfg(windows)]
+            Some(Playback::System(_)) => {
+                // SAFETY: a null sound stops whatever PlaySound is playing.
+                unsafe {
+                    winmm::PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0);
+                }
+            }
+            _ => {}
         }
         if let Some(path) = self.temp_file.take() {
             let _ = std::fs::remove_file(path);
         }
+    }
+}
+
+/// Write `bytes` to a fresh temp file for an external player to open.
+fn write_temp_audio(bytes: &[u8], ext: &str) -> Result<PathBuf, String> {
+    use std::io::Write;
+    static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let pid = std::process::id();
+    loop {
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = std::env::temp_dir().join(format!("unrealizer-play-{pid}-{seq}.{ext}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(bytes) {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(format!("temp write: {e}"));
+                }
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("temp create: {e}")),
+        }
+    }
+}
+
+/// What to say when nothing on this system can play the sound.
+fn no_player_message(format: &str) -> String {
+    if cfg!(windows) {
+        format!(
+            "Windows can't play {format} here (only WAV and Ogg sounds play in the viewer). \
+             Install ffplay or mpv to play it, or use Save Audio to export."
+        )
+    } else {
+        "No audio player found (install PipeWire `pw-play`, `ffplay`, or `paplay`). Use Save Audio to export.".into()
+    }
+}
+
+/// The one Windows call the viewer needs for sound: `winmm!PlaySoundW`.
+#[cfg(windows)]
+mod winmm {
+    pub const SND_ASYNC: u32 = 0x0001;
+    pub const SND_NODEFAULT: u32 = 0x0002;
+    pub const SND_FILENAME: u32 = 0x0002_0000;
+    #[link(name = "winmm")]
+    extern "system" {
+        pub fn PlaySoundW(sound: *const u16, module: *mut core::ffi::c_void, flags: u32) -> i32;
     }
 }
 

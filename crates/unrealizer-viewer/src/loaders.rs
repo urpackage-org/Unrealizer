@@ -1090,7 +1090,11 @@ pub fn view_closure(
         &closure.textures,
     );
     view.apply_ir_materials(&closure.materials, &closure.textures);
-    view.apply_slot_maps(&closure.normal_textures, &closure.emissive_textures);
+    view.apply_slot_maps(
+        &closure.materials,
+        &closure.normal_textures,
+        &closure.emissive_textures,
+    );
     view
 }
 
@@ -1218,7 +1222,7 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
                     let mut view =
                         from_character(&c.character, AssetKind::Character, source, &c.textures);
                     view.apply_ir_materials(&c.materials, &c.textures);
-                    view.apply_slot_maps(&c.normal_textures, &c.emissive_textures);
+                    view.apply_slot_maps(&c.materials, &c.normal_textures, &c.emissive_textures);
                     Ok(view)
                 }
                 // Neither kind of mesh: keep the character error in the chain
@@ -1890,7 +1894,9 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                 metal_rough_map: pbr
                     .metallic_roughness_texture()
                     .and_then(|t| image_of(t.texture().source().index())),
-                emissive: m.emissive_factor(),
+                emissive: m
+                    .emissive_factor()
+                    .map(|c| c * m.emissive_strength().unwrap_or(1.0)),
                 emissive_map: m
                     .emissive_texture()
                     .and_then(|t| image_of(t.texture().source().index())),

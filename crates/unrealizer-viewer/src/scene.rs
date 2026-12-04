@@ -299,8 +299,14 @@ impl ViewMesh {
     }
 
     /// Per-slot normal maps (glTF convention) and glow maps, as a
-    /// converted closure carries them.
-    pub fn apply_slot_maps(&mut self, normals: &[Option<IrTexture>], glow: &[Option<IrTexture>]) {
+    /// converted closure carries them. A glow map takes its colour from the
+    /// slot material's `emissive_color`.
+    pub fn apply_slot_maps(
+        &mut self,
+        materials: &[Option<IrMaterial>],
+        normals: &[Option<IrTexture>],
+        glow: &[Option<IrTexture>],
+    ) {
         for (slot, vm) in self.materials.iter_mut().enumerate() {
             if let Some(img) = normals
                 .get(slot)
@@ -314,7 +320,14 @@ impl ViewMesh {
                 .and_then(Option::as_ref)
                 .and_then(ViewImage::from_ir)
             {
-                vm.surface.emissive = [1.0; 3];
+                vm.surface.emissive = match materials.get(slot) {
+                    Some(Some(m)) if m.emissive_color[..3] != [0.0; 3] => [
+                        m.emissive_color[0],
+                        m.emissive_color[1],
+                        m.emissive_color[2],
+                    ],
+                    _ => [1.0; 3],
+                };
                 vm.surface.emissive_map = Some(Arc::new(img));
             }
         }

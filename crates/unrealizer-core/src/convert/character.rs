@@ -244,6 +244,7 @@ pub fn load_ue3_closure(
             info.as_ref().is_some_and(|m| m.two_sided),
         );
         // A separate emissive input on a lit material becomes a glow map.
+        let glow_color = info.as_ref().and_then(|m| m.emissive_color);
         let glow = info
             .as_ref()
             .filter(|m| m.diffuse_ref.is_some() && !m.unlit)
@@ -251,9 +252,11 @@ pub fn load_ue3_closure(
             .map(|r| object_name(pkg, ObjectRef::from_raw(r)))
             .filter(|name| Some(name) != label_ref(&resolved))
             .and_then(|name| resolve_texture(&name, pkg, data, &[]))
-            .and_then(|e| e.ue3_glow(resolved.as_ref()));
+            .and_then(|e| e.ue3_glow(glow_color.is_some()));
         if let Some(g) = glow {
             material.emissive_map = Some(g.name.clone());
+            let [r, gg, b] = glow_color.unwrap_or([1.0; 3]);
+            material.emissive_color = [r, gg, b, 1.0];
             closure.emissive_textures[i] = Some(g);
         }
         if let Some(m) = info {
@@ -326,8 +329,11 @@ pub fn resolve_ue3_slots_from_search(
         } else if let Some(tex) = res.diffuse {
             closure.textures[i] = Some(tex);
         }
-        if mat.emissive_map.is_none() {
+        if mat.emissive_map.is_none() && had_glow.is_some() {
             mat.emissive_map = had_glow;
+            if let Some(Some(local)) = closure.materials.get(i) {
+                mat.emissive_color = local.emissive_color;
+            }
         }
         closure.materials[i] = Some(mat);
     }

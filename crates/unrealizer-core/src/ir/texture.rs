@@ -133,86 +133,33 @@ impl IrTexture {
         self.mips.first()
     }
 
-    /// A glTF emissive map from a UE3 emissive texture. Character materials
-    /// often pack masks in the channels (UT3's Corrupt and Necris skins keep
-    /// the glow in red and other masks in green and blue): then red is the
-    /// glow mask and the colour comes from `diffuse`. A plain colour texture
-    /// is kept as it is. `None` when nothing glows. Only the base mip is kept.
-    pub fn ue3_glow(&self, diffuse: Option<&IrTexture>) -> Option<IrTexture> {
+    /// A glTF emissive map from a UE3 emissive texture. With `red_mask`
+    /// (UT3 character materials, which give the glow a colour parameter)
+    /// only the red channel glows, as grey; green and blue hold other masks
+    /// (reflection) there. Otherwise the texture's colour is kept. `None`
+    /// when nothing glows. Only the base mip is kept.
+    pub fn ue3_glow(&self, red_mask: bool) -> Option<IrTexture> {
         let base = self.base()?;
-        if !base
+        let pixels: Vec<u8> = base
             .pixels
             .chunks_exact(4)
-            .any(|p| p[0].max(p[1]).max(p[2]) > 8)
-        {
+            .flat_map(|p| {
+                if red_mask {
+                    [p[0], p[0], p[0], 255]
+                } else {
+                    [p[0], p[1], p[2], 255]
+                }
+            })
+            .collect();
+        if !pixels.chunks_exact(4).any(|p| p[0].max(p[1]).max(p[2]) > 8) {
             return None;
         }
         let mut out = IrTexture::new(format!("{}_Glow", self.name));
-        if !channels_packed(&base.pixels) {
-            let pixels = base
-                .pixels
-                .chunks_exact(4)
-                .flat_map(|p| [p[0], p[1], p[2], 255])
-                .collect();
-            out.push_mip(IrTextureMip::new(base.width, base.height, pixels).ok()?)
-                .ok()?;
-            return Some(out);
-        }
-        let colour = diffuse.and_then(IrTexture::base);
-        let (w, h) = (base.width as usize, base.height as usize);
-        let mut pixels = Vec::with_capacity(w * h * 4);
-        for y in 0..h {
-            for x in 0..w {
-                let mask = base.pixels[(y * w + x) * 4] as u32;
-                let c = match colour {
-                    Some(c) => {
-                        let cx = x * c.width as usize / w;
-                        let cy = y * c.height as usize / h;
-                        let i = (cy * c.width as usize + cx) * 4;
-                        [c.pixels[i], c.pixels[i + 1], c.pixels[i + 2]]
-                    }
-                    None => [255; 3],
-                };
-                pixels.extend(c.map(|v| (v as u32 * mask / 255) as u8));
-                pixels.push(255);
-            }
-        }
+        out.srgb = self.srgb;
         out.push_mip(IrTextureMip::new(base.width, base.height, pixels).ok()?)
             .ok()?;
         Some(out)
     }
-}
-
-/// Whether green or blue vary on their own, apart from red: separate masks
-/// packed into one texture rather than one colour image.
-fn channels_packed(pixels: &[u8]) -> bool {
-    let n = (pixels.len() / 4) as f64;
-    if n < 1.0 {
-        return false;
-    }
-    let mut sum = [0f64; 3];
-    let mut sq = [0f64; 3];
-    let mut cross = [0f64; 2];
-    for p in pixels.chunks_exact(4) {
-        let v = [p[0] as f64, p[1] as f64, p[2] as f64];
-        for c in 0..3 {
-            sum[c] += v[c];
-            sq[c] += v[c] * v[c];
-        }
-        cross[0] += v[0] * v[1];
-        cross[1] += v[0] * v[2];
-    }
-    let var = |c: usize| (sq[c] / n - (sum[c] / n).powi(2)).max(0.0);
-    let var_r = var(0);
-    (1..3).any(|c| {
-        let var_c = var(c);
-        if var_c < 100.0 {
-            return false;
-        }
-        let cov = cross[c - 1] / n - (sum[0] / n) * (sum[c] / n);
-        let corr = cov / (var_r * var_c).sqrt().max(1e-9);
-        corr < 0.5
-    })
 }
 
 #[cfg(test)]
@@ -245,30 +192,22 @@ mod tests {
     }
 
     #[test]
-    fn packed_ue3_emissive_glows_in_the_skin_colour_under_the_red_mask() {
-        // Red is the glow mask; green and blue are unrelated masks.
-        let e = tex(
-            "E01",
-            2,
-            2,
-            vec![
-                255, 0, 200, 255, 0, 255, 0, 255, 0, 0, 255, 255, 0, 200, 0, 255,
-            ],
-        );
-        let d = tex("D01", 1, 1, vec![40, 160, 220, 255]);
-        let g = e.ue3_glow(Some(&d)).unwrap();
+    fn ut3_character_glow_is_the_red_mask_only() {
+        // Red is the glow mask; green (reflection) and blue are ignored.
+        let e = tex("E01", 2, 1, vec![200, 0, 90, 255, 0, 255, 0, 255]);
+        let g = e.ue3_glow(true).unwrap();
         assert_eq!(g.name, "E01_Glow");
         let px = &g.base().unwrap().pixels;
-        assert_eq!(&px[..4], &[40, 160, 220, 255]);
+        assert_eq!(&px[..4], &[200, 200, 200, 255]);
         assert_eq!(&px[4..8], &[0, 0, 0, 255]);
     }
 
     #[test]
     fn colour_emissive_is_kept_and_black_is_dropped() {
         let e = tex("Lights", 2, 1, vec![255, 128, 0, 255, 0, 0, 0, 255]);
-        let g = e.ue3_glow(None).unwrap();
+        let g = e.ue3_glow(false).unwrap();
         assert_eq!(&g.base().unwrap().pixels[..4], &[255, 128, 0, 255]);
         let black = tex("Off", 1, 1, vec![0, 0, 0, 255]);
-        assert!(black.ue3_glow(None).is_none());
+        assert!(black.ue3_glow(false).is_none());
     }
 }

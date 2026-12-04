@@ -599,9 +599,11 @@ pub(crate) fn resolve_ue3_material_in(
         mat.emissive_color = [1.0; 4];
     }
 
-    let emissive = glow_source.and_then(|e| e.ue3_glow(diffuse.as_ref()));
+    let emissive = glow_source.and_then(|e| e.ue3_glow(merged.emissive_color.is_some()));
     if let Some(glow) = emissive.as_ref() {
         mat.emissive_map = Some(glow.name.clone());
+        let [r, g, b] = merged.emissive_color.unwrap_or([1.0; 3]);
+        mat.emissive_color = [r, g, b, 1.0];
     }
     ResolvedUe3Material {
         material: mat,

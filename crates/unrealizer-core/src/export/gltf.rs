@@ -699,6 +699,8 @@ struct GltfMaterial {
     alpha_cutoff: Option<f32>,
     #[serde(rename = "doubleSided")]
     double_sided: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extensions: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -1333,6 +1335,29 @@ impl Document {
                 (None, None)
             };
 
+            // glTF caps emissiveFactor at 1: brighter (HDR) glow colours,
+            // as UT3 uses, go in KHR_materials_emissive_strength.
+            let mut extensions = None;
+            let emissive_factor = emissive_factor.map(|f| {
+                let peak = f[0].max(f[1]).max(f[2]);
+                if peak > 1.0 {
+                    extensions = Some(serde_json::json!({
+                        "KHR_materials_emissive_strength": { "emissiveStrength": peak }
+                    }));
+                    f.map(|c| c / peak)
+                } else {
+                    f
+                }
+            });
+            if extensions.is_some()
+                && !self
+                    .extensions_used
+                    .iter()
+                    .any(|e| e == "KHR_materials_emissive_strength")
+            {
+                self.extensions_used
+                    .push("KHR_materials_emissive_strength".to_string());
+            }
             self.materials.push(GltfMaterial {
                 name,
                 pbr_metallic_roughness: GltfPbrMetallicRoughness {
@@ -1347,6 +1372,7 @@ impl Document {
                 alpha_mode,
                 alpha_cutoff,
                 double_sided,
+                extensions,
             });
         }
 
@@ -1538,6 +1564,21 @@ mod tests {
             .map(|(f, _)| format!("textures/{f}"))
             .collect();
         assert!(files.iter().any(|f| f == uri), "{uri} not in {files:?}");
+
+        // HDR glow colours (UT3 uses up to 10) go in emissive_strength.
+        closure.materials[0].as_mut().unwrap().emissive_color = [8.0, 2.0, 1.0, 1.0];
+        let doc = export_closure(&closure, "char.bin", "textures").expect("export closure");
+        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        let m0 = &json["materials"][0];
+        assert_eq!(m0["emissiveFactor"], serde_json::json!([1.0, 0.25, 0.125]));
+        assert_eq!(
+            m0["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"],
+            8.0
+        );
+        assert_eq!(
+            json["extensionsUsed"],
+            serde_json::json!(["KHR_materials_emissive_strength"])
+        );
     }
 
     #[test]

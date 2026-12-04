@@ -756,6 +756,7 @@ impl CharacterBuilder {
                         }
                     }
                 }
+                let mut make_base: Option<usize> = None;
                 let mut remove = None;
                 for (i, s) in self.sources.iter().enumerate() {
                     ui.horizontal(|ui| {
@@ -779,17 +780,27 @@ impl CharacterBuilder {
                             ui.with_layout(
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&s.label).color(theme::text_bright()),
+                                    let r = ui
+                                        .add(
+                                            egui::Label::new(
+                                                RichText::new(&s.label).color(theme::text_bright()),
+                                            )
+                                            .truncate()
+                                            .show_tooltip_when_elided(false)
+                                            .sense(egui::Sense::click()),
                                         )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(&s.label);
+                                        .on_hover_text(format!("{}\n{SOURCE_HINT}", s.label));
+                                    source_menu(&r, i == self.base, i, &mut make_base, &mut remove);
                                 },
                             );
                         });
                     });
+                }
+                if let Some(i) = make_base {
+                    if self.base != i {
+                        self.base = i;
+                        live_changed = true;
+                    }
                 }
                 if let Some(i) = remove {
                     self.remove_source(i);
@@ -1164,6 +1175,33 @@ pub(crate) fn install_panel_ui(
                 }
             });
         });
+}
+
+/// Hover text for a source row in the character and weapon builders.
+pub(crate) const SOURCE_HINT: &str = "Double-click to make it the base. Right-click for more.";
+
+/// Double-click and right-click on a builder source row.
+pub(crate) fn source_menu(
+    r: &egui::Response,
+    is_base: bool,
+    i: usize,
+    make_base: &mut Option<usize>,
+    remove: &mut Option<usize>,
+) {
+    if r.double_clicked() {
+        *make_base = Some(i);
+    }
+    r.context_menu(|ui| {
+        if ui
+            .add_enabled(!is_base, egui::Button::new("Use as base"))
+            .clicked()
+        {
+            *make_base = Some(i);
+        }
+        if ui.button("✖ Remove").clicked() {
+            *remove = Some(i);
+        }
+    });
 }
 
 #[cfg(test)]

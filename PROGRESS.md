@@ -4,6 +4,10 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
+## UE1 short palettes (`claude/ue1-short-palette-8fcab7`, 2026-12-03)
+
+- P8 textures whose `UPalette` holds 1-255 colors now convert; missing entries are padded black (see `docs/findings.md`). UT99 build 222 `UMenu.u` and `UWindow.u` go from partial (61 failed menu textures) to fully converted, and all 95 textures match the reference PNGs.
+
 ## Full asset sweep tooling (`test/full-asset-sweep`, 2026-12-03)
 
 - `scripts/sweep.py` now accounts for every export. Each one gets a row in an asset ledger (`ledger/<id>.jsonl`: pass, warn, fail or skipped, with the reason), and `report` adds `MATRIX.md` (game x asset class) and `assets.jsonl`. Test tooling only; the CLI is unchanged.

@@ -66,9 +66,9 @@ fn uc2_map_reads_actors_and_strip_static_meshes() {
     // Actors saved in a state (16-bit code offset) read too.
     assert_eq!(lvl.actors.len(), 1215);
     assert!(lvl.actors.iter().any(|a| a.class == "StaticMeshActor"));
-    // 138 strip indices, 18 degenerate triangles dropped.
+    // NumFaces 138: a 140-index strip, 18 degenerate triangles dropped.
     let mesh = ue2::read_static_mesh(&pkg, &bytes).unwrap();
-    assert_eq!(mesh.indices.len(), 118 * 3);
+    assert_eq!(mesh.indices.len(), 120 * 3);
 }
 
 #[test]

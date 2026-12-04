@@ -885,21 +885,34 @@ impl WeaponBuilder {
                         {
                             changed = true;
                         }
-                        ui.label(RichText::new(&s.label).color(theme::text_bright()))
-                            .on_hover_text(format!(
-                                "forward {}, up {}, muzzle from {}",
-                                s.analysis.frame.forward.label(),
-                                s.analysis.frame.up.label(),
-                                s.analysis.muzzle_from
-                            ));
-                        if s.analysis.vertex_animated {
-                            theme::badge(ui, "vertex", theme::text_dim())
-                                .on_hover_text("UE1 vertex animation");
-                        }
+                        // ✖ and badge first from the right; the name truncates in
+                        // what's left so the row never runs past the panel.
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("✖").on_hover_text("Remove").clicked() {
                                 remove = Some(i);
                             }
+                            if s.analysis.vertex_animated {
+                                theme::badge(ui, "vertex", theme::text_dim())
+                                    .on_hover_text("UE1 vertex animation");
+                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&s.label).color(theme::text_bright()),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(format!(
+                                        "{}\nforward {}, up {}, muzzle from {}",
+                                        s.label,
+                                        s.analysis.frame.forward.label(),
+                                        s.analysis.frame.up.label(),
+                                        s.analysis.muzzle_from
+                                    ));
+                                },
+                            );
                         });
                     });
                 }

@@ -7,7 +7,7 @@ use std::time::Instant;
 use eframe::egui::{self, Color32, RichText};
 
 use crate::anim::AnimPlayer;
-use crate::browser::{ContentTree, TreeEvent, TreeHighlight};
+use crate::browser::{ContentTree, OpenWith, TreeEvent, TreeHighlight};
 use crate::builder::{BuilderEvent, CharacterBuilder};
 use crate::details::{self, DetailsAction};
 use crate::diagnostics::{
@@ -461,6 +461,9 @@ pub struct ViewerApp {
     usmap_path_input: String,
     active_view: ActiveView,
     pending_load: Option<LoadRequest>,
+    /// A tool picked from a Content Browser right-click menu, applied when
+    /// that asset finishes loading.
+    open_with: Option<(LoadRequest, OpenWith)>,
     prefs: ViewerPrefs,
     gpu_adapter: String,
     /// Crash notes from the previous session, if it panicked.
@@ -525,6 +528,7 @@ impl ViewerApp {
                 .unwrap_or_default(),
             active_view: ActiveView::Mesh,
             pending_load: None,
+            open_with: None,
             prefs,
             gpu_adapter: cc
                 .wgpu_render_state
@@ -691,6 +695,11 @@ impl ViewerApp {
                         ),
                     );
                     self.show_single(mesh);
+                    if let Some((req, with)) = self.open_with.take() {
+                        if req == request {
+                            self.apply_open_with(ctx, with);
+                        }
+                    }
                 }
                 Ok(LoadedAsset::Texture(tex)) => {
                     self.active_view.stop_audio();
@@ -748,6 +757,26 @@ impl ViewerApp {
                     );
                 }
                 Err(e) => self.log(LogLevel::Error, format!("{label}: {e:#}")),
+            }
+        }
+    }
+
+    /// Hand the asset that just loaded to the tool picked from the
+    /// Content Browser's right-click menu.
+    fn apply_open_with(&mut self, ctx: &egui::Context, with: OpenWith) {
+        match with {
+            OpenWith::Photo => {
+                // Frame now: Photo Mode starts from the current camera, and
+                // the viewport would only frame the new asset next frame.
+                self.viewport.frame_scene(&self.scene);
+                self.right_tab = RightTab::Photo;
+            }
+            OpenWith::Print => self.open_print(ctx),
+            OpenWith::CharacterBuilder => self.right_tab = RightTab::Builder,
+            OpenWith::WeaponBuilder => self.right_tab = RightTab::Weapons,
+            OpenWith::MapBuilder => {
+                self.right_tab = RightTab::Map;
+                self.map_builder.refresh();
             }
         }
     }
@@ -976,7 +1005,10 @@ impl ViewerApp {
         if !self.report.open {
             return;
         }
-        let mut open = true;
+        // Esc closes it like its ×, unless a text field or menu has it.
+        let mut open = !(ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && ctx.memory(|m| m.focused().is_none())
+            && !egui::Popup::is_any_open(ctx));
         let mut rebuild = false;
         let mut close = false;
         let mut clear_crash = false;
@@ -1400,11 +1432,16 @@ impl ViewerApp {
                                 self.tree.set_root(path);
                             }
                         });
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.tree.filter)
-                                .desired_width(f32::INFINITY)
-                                .hint_text("🔍 Search assets"),
-                        );
+                        let search = ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.tree.filter)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("🔍 Search assets"),
+                            )
+                            .on_hover_text("Filter by name. Esc clears it.");
+                        if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            self.tree.filter.clear();
+                        }
                     });
                 ui.separator();
                 let events = egui::ScrollArea::vertical()
@@ -1420,9 +1457,43 @@ impl ViewerApp {
                     .inner;
                 for event in events {
                     match event {
-                        TreeEvent::Load(path, obj) => self.request_load(&ctx, path, obj),
+                        TreeEvent::Load(path, obj) => {
+                            self.open_with = None;
+                            self.request_load(&ctx, path, obj)
+                        }
+                        TreeEvent::LoadWith(path, obj, with) => {
+                            let req = LoadRequest {
+                                path: path.clone(),
+                                object: obj.clone(),
+                                archive_entry: None,
+                            };
+                            if self.selected.as_ref() == Some(&req)
+                                && self.loading.is_none()
+                                && matches!(self.active_view, ActiveView::Mesh)
+                            {
+                                // Already open: no need to load it again.
+                                self.apply_open_with(&ctx, with);
+                            } else {
+                                self.open_with = Some((req, with));
+                                self.request_load(&ctx, path, obj);
+                            }
+                        }
                         TreeEvent::LoadArchive(archive, entry) => {
+                            self.open_with = None;
                             self.request_load_archive(&ctx, archive, entry)
+                        }
+                        TreeEvent::OpenInScript(path) => {
+                            self.workspace = Workspace::Script;
+                            self.script.open_path(&ctx, &path);
+                        }
+                        TreeEvent::OpenFolder(dir) => {
+                            if let Err(e) = diagnostics::open_folder(&dir) {
+                                self.log(LogLevel::Warn, e);
+                            }
+                        }
+                        TreeEvent::Copy(text) => {
+                            ctx.copy_text(text.clone());
+                            self.log(LogLevel::Info, format!("Copied \"{text}\""));
                         }
                         TreeEvent::Error(e) => self.log(LogLevel::Warn, e),
                     }
@@ -1702,6 +1773,11 @@ impl ViewerApp {
                     for (mesh, transform) in models {
                         self.scene.add_shared(mesh, transform);
                     }
+                }
+                MapEvent::Focus(mesh, transform) => {
+                    let mut one = crate::scene::Scene::default();
+                    one.add_shared(mesh, transform);
+                    self.viewport.frame_scene(&one);
                 }
                 MapEvent::Info(text) => self.log(LogLevel::Ok, text),
                 MapEvent::Error(text) => self.log(LogLevel::Error, text),
@@ -2425,6 +2501,29 @@ impl eframe::App for ViewerApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
+        // Esc steps back one level: a dialog closes itself (see its window),
+        // otherwise the texture view returns to its model, Photo Mode returns
+        // to the Details panel, and the Map Builder drops its selection.
+        let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && ctx.memory(|m| m.focused().is_none())
+            && !egui::Popup::is_any_open(&ctx)
+            && !self.report.open
+            && !self.print.open
+            && self.workspace == Workspace::Viewer;
+        if esc {
+            match &self.active_view {
+                ActiveView::Texture(tv) if tv.back_to.is_some() => {
+                    self.active_view = ActiveView::Mesh;
+                }
+                ActiveView::Mesh if self.right_tab == RightTab::Photo => {
+                    self.right_tab = RightTab::Details;
+                }
+                ActiveView::Mesh if self.right_tab == RightTab::Map => {
+                    self.map_builder.deselect();
+                }
+                _ => {}
+            }
+        }
         self.poll_loads(&ctx);
         self.poll_update();
         self.restore_after_map();
@@ -2506,9 +2605,6 @@ impl eframe::App for ViewerApp {
                 }
                 ActiveView::Texture(tv) => {
                     draw_texture_view(ui, &ctx, tv, &mut logs, &mut back_to_model);
-                    if tv.back_to.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        back_to_model = true;
-                    }
                 }
                 ActiveView::Audio(av) => {
                     if draw_audio_view(ui, av, &mut logs) {

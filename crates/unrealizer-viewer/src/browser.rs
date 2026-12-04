@@ -34,10 +34,25 @@ struct DirEntry {
     family: &'static str,
 }
 
+/// Where an asset opened from a right-click menu goes once it has loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenWith {
+    Photo,
+    Print,
+    CharacterBuilder,
+    WeaponBuilder,
+    MapBuilder,
+}
+
 /// What the tree asks the app to do after a frame.
 pub enum TreeEvent {
     Load(PathBuf, Option<PackageEntry>),
+    /// Load, then hand the asset to a tool.
+    LoadWith(PathBuf, Option<PackageEntry>, OpenWith),
     LoadArchive(PathBuf, String),
+    OpenInScript(PathBuf),
+    OpenFolder(PathBuf),
+    Copy(String),
     Error(String),
 }
 
@@ -53,9 +68,13 @@ enum Action {
     Toggle(PathBuf),
     ToggleRoot(usize),
     SetRoot(PathBuf),
-    Load(PathBuf, Option<PackageEntry>),
-    LoadArchive(PathBuf, String),
+    Refresh(PathBuf),
+    Event(TreeEvent),
 }
+
+/// Hover text for a row: what it is, then what the mouse does with it.
+const OPEN_HINT: &str = "Double-click to open. Right-click for more.";
+const FOLDER_HINT: &str = "Double-click to expand. Right-click for more.";
 
 struct Root {
     label: String,
@@ -211,18 +230,27 @@ impl ContentTree {
                 );
             }
             let icon = if main { "🗁" } else { "🎮" };
-            let r = row(ui, 0, Some(root.open), icon, &root.label, false, None);
+            let tip = format!("{}\n{FOLDER_HINT}", root.path.display());
+            let r = row(ui, 0, Some(root.open), icon, &root.label, false, None, &tip);
             if r.toggled || r.clicked {
                 actions.push(Action::ToggleRoot(i));
             }
-            if !main {
-                r.response.context_menu(|ui| {
-                    if ui.button("Browse from here").clicked() {
-                        actions.push(Action::SetRoot(root.path.clone()));
+            r.response.context_menu(|ui| {
+                let label = if root.open { "Collapse" } else { "Expand" };
+                if ui.button(label).clicked() {
+                    actions.push(Action::ToggleRoot(i));
+                }
+                if main {
+                    if let Some(parent) = root.path.parent() {
+                        if ui.button("⬆ Parent folder").clicked() {
+                            actions.push(Action::SetRoot(parent.to_path_buf()));
+                        }
                     }
-                });
-                r.response.on_hover_text(root.path.display().to_string());
-            }
+                } else if ui.button("Browse from here").clicked() {
+                    actions.push(Action::SetRoot(root.path.clone()));
+                }
+                folder_menu(ui, &root.path, &mut actions);
+            });
             if root.open {
                 self.folder_children(ui, &root.path, 1, &filter, hl, &mut actions);
             }
@@ -247,10 +275,11 @@ impl ContentTree {
                     }
                 }
                 Action::SetRoot(path) => self.set_root(path),
-                Action::Load(path, obj) => events.push(TreeEvent::Load(path, obj)),
-                Action::LoadArchive(archive, entry) => {
-                    events.push(TreeEvent::LoadArchive(archive, entry))
+                Action::Refresh(path) => {
+                    self.dirs.remove(&path);
+                    self.ensure_dir(&path, &mut events);
                 }
+                Action::Event(e) => events.push(e),
             }
         }
         // Roots opened programmatically (startup, set_root) and expanded
@@ -359,6 +388,7 @@ impl ContentTree {
         for entry in entries {
             if entry.is_dir {
                 let open = self.open.contains(&entry.path);
+                let tip = format!("{}\n{FOLDER_HINT}", entry.name);
                 let r = row(
                     ui,
                     depth,
@@ -367,14 +397,22 @@ impl ContentTree {
                     &entry.name,
                     false,
                     None,
+                    &tip,
                 );
                 if r.toggled || r.clicked {
                     actions.push(Action::Toggle(entry.path.clone()));
                 }
                 r.response.context_menu(|ui| {
+                    if ui
+                        .button(if open { "Collapse" } else { "Expand" })
+                        .clicked()
+                    {
+                        actions.push(Action::Toggle(entry.path.clone()));
+                    }
                     if ui.button("Browse from here").clicked() {
                         actions.push(Action::SetRoot(entry.path.clone()));
                     }
+                    folder_menu(ui, &entry.path, actions);
                 });
                 if open {
                     self.folder_children(ui, &entry.path, depth + 1, filter, hl, actions);
@@ -404,10 +442,29 @@ impl ContentTree {
         let family = entry.family;
         if loaders::is_archive(&entry.path) {
             let open = self.open.contains(&entry.path);
-            let r = row(ui, depth, Some(open), "🗄", &entry.name, false, Some(family));
+            let tip = format!("{}\n{FOLDER_HINT}", entry.name);
+            let r = row(
+                ui,
+                depth,
+                Some(open),
+                "🗄",
+                &entry.name,
+                false,
+                Some(family),
+                &tip,
+            );
             if r.toggled || (r.clicked && !r.double_clicked) {
                 actions.push(Action::Toggle(entry.path.clone()));
             }
+            r.response.context_menu(|ui| {
+                if ui
+                    .button(if open { "Collapse" } else { "Expand" })
+                    .clicked()
+                {
+                    actions.push(Action::Toggle(entry.path.clone()));
+                }
+                file_menu(ui, &entry.path, actions);
+            });
             if !open {
                 return;
             }
@@ -436,10 +493,26 @@ impl ContentTree {
                         } else {
                             "📦"
                         };
-                        let r = row(ui, depth + 1, None, icon, vpath, false, None);
+                        let tip = format!("{vpath}\n{OPEN_HINT}");
+                        let r = row(ui, depth + 1, None, icon, vpath, false, None, &tip);
                         if r.clicked || r.double_clicked {
-                            actions.push(Action::LoadArchive(entry.path.clone(), vpath.clone()));
+                            actions.push(Action::Event(TreeEvent::LoadArchive(
+                                entry.path.clone(),
+                                vpath.clone(),
+                            )));
                         }
+                        r.response.context_menu(|ui| {
+                            if ui.button("Open").clicked() {
+                                actions.push(Action::Event(TreeEvent::LoadArchive(
+                                    entry.path.clone(),
+                                    vpath.clone(),
+                                )));
+                            }
+                            ui.separator();
+                            if ui.button("📋 Copy path").clicked() {
+                                actions.push(Action::Event(TreeEvent::Copy(vpath.clone())));
+                            }
+                        });
                     }
                     if total_matches > 500 {
                         dim(
@@ -470,14 +543,40 @@ impl ContentTree {
         } else {
             file_icon(&entry.path)
         };
-        let r = row(ui, depth, open, icon, &entry.name, selected, Some(family));
+        let tip = format!("{}\n{OPEN_HINT}", entry.name);
+        let r = row(
+            ui,
+            depth,
+            open,
+            icon,
+            &entry.name,
+            selected,
+            Some(family),
+            &tip,
+        );
         self.scroll_if_requested(selected, &r.response);
         if r.toggled {
             actions.push(Action::Toggle(entry.path.clone()));
         }
         if r.double_clicked || r.clicked {
-            actions.push(Action::Load(entry.path.clone(), None));
+            actions.push(Action::Event(TreeEvent::Load(entry.path.clone(), None)));
         }
+        r.response.context_menu(|ui| {
+            if ui.button("Open").clicked() {
+                actions.push(Action::Event(TreeEvent::Load(entry.path.clone(), None)));
+            }
+            if let Some(open) = open {
+                let label = if open { "Collapse" } else { "Show contents" };
+                if ui.button(label).clicked() {
+                    actions.push(Action::Toggle(entry.path.clone()));
+                }
+            }
+            if opens_in_script(&entry.path) && ui.button("📜 Open in UnrealScript editor").clicked()
+            {
+                actions.push(Action::Event(TreeEvent::OpenInScript(entry.path.clone())));
+            }
+            file_menu(ui, &entry.path, actions);
+        });
         if open != Some(true) {
             return;
         }
@@ -515,6 +614,7 @@ impl ContentTree {
                     }
                     shown += 1;
                     let sel = hl.path == Some(entry.path.as_path()) && hl.object == Some(obj);
+                    let tip = format!("{} · {}\n{OPEN_HINT}", obj.name, obj.class);
                     let r = row(
                         ui,
                         depth + 1,
@@ -523,12 +623,17 @@ impl ContentTree {
                         &obj.name,
                         sel,
                         None,
+                        &tip,
                     );
                     self.scroll_if_requested(sel, &r.response);
                     if r.clicked || r.double_clicked {
-                        actions.push(Action::Load(entry.path.clone(), Some(obj.clone())));
+                        actions.push(Action::Event(TreeEvent::Load(
+                            entry.path.clone(),
+                            Some(obj.clone()),
+                        )));
                     }
-                    r.response.on_hover_text(&obj.class);
+                    r.response
+                        .context_menu(|ui| object_menu(ui, &entry.path, obj, actions));
                 }
                 if total_matches > 500 {
                     dim(
@@ -593,6 +698,110 @@ struct RowResponse {
     double_clicked: bool,
 }
 
+/// Right-click items every file and folder row shares.
+fn folder_menu(ui: &mut egui::Ui, path: &Path, actions: &mut Vec<Action>) {
+    if ui.button("🔄 Refresh").clicked() {
+        actions.push(Action::Refresh(path.to_path_buf()));
+    }
+    ui.separator();
+    if ui.button("📂 Open in file manager").clicked() {
+        actions.push(Action::Event(TreeEvent::OpenFolder(path.to_path_buf())));
+    }
+    if ui.button("📋 Copy path").clicked() {
+        actions.push(Action::Event(TreeEvent::Copy(path.display().to_string())));
+    }
+}
+
+fn file_menu(ui: &mut egui::Ui, path: &Path, actions: &mut Vec<Action>) {
+    ui.separator();
+    if let Some(dir) = path.parent() {
+        if ui.button("📂 Open containing folder").clicked() {
+            actions.push(Action::Event(TreeEvent::OpenFolder(dir.to_path_buf())));
+        }
+    }
+    if ui.button("📋 Copy path").clicked() {
+        actions.push(Action::Event(TreeEvent::Copy(path.display().to_string())));
+    }
+}
+
+/// Everything you can do with one object inside a package.
+fn object_menu(ui: &mut egui::Ui, package: &Path, obj: &PackageEntry, actions: &mut Vec<Action>) {
+    let load = |with: Option<OpenWith>| match with {
+        None => Action::Event(TreeEvent::Load(package.to_path_buf(), Some(obj.clone()))),
+        Some(w) => Action::Event(TreeEvent::LoadWith(
+            package.to_path_buf(),
+            Some(obj.clone()),
+            w,
+        )),
+    };
+    let open_label = match class_kind(&obj.class) {
+        ClassKind::Script => "📜 Open in UnrealScript editor",
+        ClassKind::Sound => "🔊 Open and play",
+        _ => "Open",
+    };
+    if ui.button(open_label).clicked() {
+        actions.push(load(None));
+    }
+    if class_kind(&obj.class) == ClassKind::Mesh {
+        ui.separator();
+        for (label, with) in [
+            ("📷 Open in Photo Mode", OpenWith::Photo),
+            ("⬇ 3D Print…", OpenWith::Print),
+            ("🔨 Use in Character Builder", OpenWith::CharacterBuilder),
+            ("🔫 Use in Weapon Builder", OpenWith::WeaponBuilder),
+            ("🗺 Use in Map Builder", OpenWith::MapBuilder),
+        ] {
+            if ui.button(label).clicked() {
+                actions.push(load(Some(with)));
+            }
+        }
+    }
+    ui.separator();
+    if ui.button("📋 Copy name").clicked() {
+        actions.push(Action::Event(TreeEvent::Copy(obj.name.clone())));
+    }
+    let package_name = package
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if ui.button("📋 Copy full name").clicked() {
+        actions.push(Action::Event(TreeEvent::Copy(format!(
+            "{}'{package_name}.{}'",
+            obj.class, obj.name
+        ))));
+    }
+    if let Some(dir) = package.parent() {
+        if ui.button("📂 Open containing folder").clicked() {
+            actions.push(Action::Event(TreeEvent::OpenFolder(dir.to_path_buf())));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClassKind {
+    Mesh,
+    Map,
+    Image,
+    Sound,
+    Script,
+}
+
+fn class_kind(class: &str) -> ClassKind {
+    match class_icon(class) {
+        "🗺" => ClassKind::Map,
+        "🖼" | "🎨" => ClassKind::Image,
+        "🔊" => ClassKind::Sound,
+        "📜" => ClassKind::Script,
+        _ => ClassKind::Mesh,
+    }
+}
+
+/// Files the UnrealScript editor can open directly.
+fn opens_in_script(path: &Path) -> bool {
+    matches!(extension(path).as_str(), "u" | "uc")
+}
+
+#[allow(clippy::too_many_arguments)]
 /// One tree row: indent, optional expand arrow, icon + label, optional badge.
 fn row(
     ui: &mut egui::Ui,
@@ -602,6 +811,7 @@ fn row(
     label: &str,
     selected: bool,
     badge: Option<&str>,
+    tip: &str,
 ) -> RowResponse {
     let mut toggled = false;
     let inner = ui.horizontal(|ui| {
@@ -625,7 +835,7 @@ fn row(
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.add(egui::Button::selectable(selected, format!("{icon} {label}")).truncate())
-                    .on_hover_text(label)
+                    .on_hover_text(tip)
             })
             .inner
         })

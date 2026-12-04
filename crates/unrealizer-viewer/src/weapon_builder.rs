@@ -284,7 +284,12 @@ impl WeaponBuilder {
     }
 
     fn load_source_entry(id: String, reference: WeaponSourceRef) -> anyhow::Result<Source> {
-        let weapon = load_weapon(&id, &reference)?;
+        let weapon = load_weapon(&id, &reference).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to load weapon `{id}` from {}: {e:#}",
+                reference.package.display()
+            )
+        })?;
         let analysis = analyze(&weapon.closure, &reference);
         let label = file_stem_label(&weapon.closure.character.name, &reference.package);
         Ok(Source {
@@ -321,7 +326,12 @@ impl WeaponBuilder {
     }
 
     fn load_projectile_entry(id: String, reference: ProjectileRef) -> anyhow::Result<Projectile> {
-        let loaded = load_projectile(&id, &reference)?;
+        let loaded = load_projectile(&id, &reference).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to load projectile `{id}` from {}: {e:#}",
+                reference.package.display()
+            )
+        })?;
         let label = reference
             .class
             .as_deref()

@@ -1100,6 +1100,11 @@ pub fn view_closure(
         &closure.textures,
     );
     view.apply_ir_materials(&closure.materials, &closure.textures);
+    view.apply_slot_maps(
+        &closure.materials,
+        &closure.normal_textures,
+        &closure.emissive_textures,
+    );
     view
 }
 
@@ -1227,6 +1232,7 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
                     let mut view =
                         from_character(&c.character, AssetKind::Character, source, &c.textures);
                     view.apply_ir_materials(&c.materials, &c.textures);
+                    view.apply_slot_maps(&c.materials, &c.normal_textures, &c.emissive_textures);
                     Ok(view)
                 }
                 // Neither kind of mesh: keep the character error in the chain
@@ -1888,9 +1894,23 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
             let texture = pbr
                 .base_color_texture()
                 .and_then(|t| images.get(t.texture().source().index()).cloned().flatten());
+            let image_of = |i: usize| images.get(i).cloned().flatten();
             let normal_map = m
                 .normal_texture()
-                .and_then(|t| images.get(t.texture().source().index()).cloned().flatten());
+                .and_then(|t| image_of(t.texture().source().index()));
+            let surface = crate::scene::Surface {
+                roughness: pbr.roughness_factor(),
+                metallic: pbr.metallic_factor(),
+                metal_rough_map: pbr
+                    .metallic_roughness_texture()
+                    .and_then(|t| image_of(t.texture().source().index())),
+                emissive: m
+                    .emissive_factor()
+                    .map(|c| c * m.emissive_strength().unwrap_or(1.0)),
+                emissive_map: m
+                    .emissive_texture()
+                    .and_then(|t| image_of(t.texture().source().index())),
+            };
             ViewMaterial {
                 name: m
                     .name()
@@ -1914,6 +1934,7 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                 alpha_cutoff: m.alpha_cutoff().unwrap_or(0.5),
                 unlit: false,
                 one_sided: false,
+                surface,
             }
         })
         .collect();

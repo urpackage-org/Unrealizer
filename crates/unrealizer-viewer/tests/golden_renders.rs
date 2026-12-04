@@ -124,7 +124,8 @@ fn material(name: &str, color: [f32; 4]) -> ViewMaterial {
 
 /// A blocky figure that faces +Y like an Unreal mesh: a checker body, arms
 /// held out (they cast shadows), a red visor on the front of the head, a
-/// ribbed normal-mapped chest plate and a masked grille on its back.
+/// ribbed normal-mapped metal chest plate, a masked grille on its back
+/// and a glowing strip on the back of the head.
 fn figure() -> ViewMesh {
     let mut body = material("Body", [1.0; 4]);
     body.texture = Some(image("checker", 64, |x, y| {
@@ -142,6 +143,9 @@ fn figure() -> ViewMesh {
         let g = (128.0 + 100.0 * t) as u8;
         [128, g, 200, 255]
     }));
+    // Polished metal, so the plate reflects the studio sky and floor.
+    plate.surface.metallic = 1.0;
+    plate.surface.roughness = 0.3;
     let mut grille = material("Grille", [0.3, 0.32, 0.35, 1.0]);
     grille.blend_mode = BlendMode::Masked;
     grille.masked = true;
@@ -153,8 +157,15 @@ fn figure() -> ViewMesh {
         };
         [255, 255, 255, a]
     }));
+    // A dark strip whose glow map lights a cyan band, like a UE3 emissive.
+    let mut glow = material("Glow", [0.1, 0.1, 0.1, 1.0]);
+    glow.surface.emissive = [0.2, 1.6, 1.8];
+    glow.surface.emissive_map = Some(image("band", 32, |_, y| {
+        let v = if (8..24).contains(&y) { 255 } else { 0 };
+        [v, v, v, 255]
+    }));
 
-    let mut b = Builder::new(4);
+    let mut b = Builder::new(5);
     // Legs, torso, head, arms (Unreal units, feet on z = 0).
     b.cuboid(0, Vec3::new(-18.0, -8.0, 0.0), Vec3::new(-4.0, 8.0, 80.0));
     b.cuboid(0, Vec3::new(4.0, -8.0, 0.0), Vec3::new(18.0, 8.0, 80.0));
@@ -195,7 +206,14 @@ fn figure() -> ViewMesh {
         Vec3::new(36.0, 0.0, 0.0),
         Vec3::new(0.0, 0.0, 45.0),
     );
-    b.finish(vec![body, visor, plate, grille])
+    // Glow strip on the back (-Y) of the head.
+    b.quad(
+        4,
+        Vec3::new(-9.0, -11.5, 150.0),
+        Vec3::new(18.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 16.0),
+    );
+    b.finish(vec![body, visor, plate, grille, glow])
 }
 
 fn render(style: &str, shot: Shot) -> Option<image::RgbaImage> {
@@ -302,6 +320,12 @@ fn studio_back_hides_the_face() {
     };
     let red = img.pixels().filter(|p| is_visor(p)).count();
     assert!(red < 5, "back shot sees the visor ({red} red pixels)");
+    // The glow strip lights up even though the key light is behind it.
+    let cyan = img
+        .pixels()
+        .filter(|p| p[1] > 170 && p[2] > 170 && (p[0] as u32) + 60 < p[1] as u32)
+        .count();
+    assert!(cyan > 20, "back shot shows no glow ({cyan} cyan pixels)");
     check("studio-back", &img);
 }
 

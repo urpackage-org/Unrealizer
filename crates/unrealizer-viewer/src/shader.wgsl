@@ -45,6 +45,10 @@ struct Material {
     // x = blend_mode (0=opaque, 1=masked, 2=translucent, 3=additive, 4=modulate),
     // y = unlit (0/1), z = alpha_cutoff
     params: vec4<f32>,
+    // x = roughness, y = metalness
+    pbr: vec4<f32>,
+    // rgb = glow colour
+    emissive: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -57,6 +61,8 @@ struct Material {
 @group(2) @binding(1) var base_tex: texture_2d<f32>;
 @group(2) @binding(2) var base_sampler: sampler;
 @group(2) @binding(3) var normal_tex: texture_2d<f32>;
+@group(2) @binding(4) var metal_rough_tex: texture_2d<f32>;
+@group(2) @binding(5) var emissive_tex: texture_2d<f32>;
 
 struct MeshIn {
     @location(0) position: vec3<f32>,
@@ -135,6 +141,16 @@ fn ambient_occlusion(p: vec3<f32>, n: vec3<f32>) -> f32 {
     return mix(1.0, ao, shadow.params2.y);
 }
 
+// Split-sum environment BRDF, Karis' analytic fit (UE4 mobile).
+fn env_brdf(f0: vec3<f32>, rough: f32, nv: f32) -> vec3<f32> {
+    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
+    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let r = rough * c0 + c1;
+    let a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+    let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+    return f0 * ab.x + vec3<f32>(ab.y);
+}
+
 @fragment
 fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     // Screen-space derivatives first, while control flow is uniform.
@@ -143,6 +159,8 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     let duv1 = dpdx(in.uv);
     let duv2 = dpdy(in.uv);
     let tangent_normal = textureSample(normal_tex, base_sampler, in.uv).xyz * 2.0 - vec3<f32>(1.0);
+    let metal_rough = textureSample(metal_rough_tex, base_sampler, in.uv);
+    let glow = material.emissive.rgb * textureSample(emissive_tex, base_sampler, in.uv).rgb;
     var albedo = material.base_color;
     if (material.flags.x > 0.5) {
         albedo = albedo * textureSample(base_tex, base_sampler, in.uv);
@@ -222,7 +240,34 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     // Sky/ground hemisphere ambient, like the editor's default lighting.
     let hemi = mix(frame.ground.rgb, frame.sky.rgb, n.z * 0.5 + 0.5) * ao;
     if (photo) {
-        var lit = albedo.rgb * (hemi + frame.key.rgb * diffuse + vec3<f32>(headlight)) + frame.key.rgb * spec;
+        var lit: vec3<f32>;
+        if (bands > 0.5) {
+            lit = albedo.rgb * (hemi + frame.key.rgb * diffuse + vec3<f32>(headlight)) + frame.key.rgb * spec;
+        } else {
+            // Metal/roughness shading (GGX), with the studio sky and floor
+            // as the environment reflected by smooth and metal surfaces.
+            let rough = clamp(material.pbr.x * metal_rough.g, 0.04, 1.0);
+            let metal = clamp(material.pbr.y * metal_rough.b, 0.0, 1.0);
+            let f0 = mix(vec3<f32>(0.04), albedo.rgb, metal);
+            let nv = max(dot(n, to_eye), 1e-3);
+            let h = normalize(l + to_eye);
+            let nl = max(dot(n, l), 0.0);
+            let nh = max(dot(n, h), 0.0);
+            let a2 = rough * rough * rough * rough;
+            let dd = nh * nh * (a2 - 1.0) + 1.0;
+            let d = a2 / (3.14159265 * dd * dd);
+            let k = (rough + 1.0) * (rough + 1.0) / 8.0;
+            let vis = 1.0 / ((nl * (1.0 - k) + k) * (nv * (1.0 - k) + k) * 4.0);
+            let fr = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - max(dot(h, to_eye), 0.0), 5.0);
+            let spec_scale = frame.key.w / 0.3;
+            let key_spec = d * vis * fr * nl * shade * spec_scale;
+            let r = reflect(-to_eye, n);
+            let horizon = mix(smoothstep(-0.15, 0.25, r.z), r.z * 0.5 + 0.5, rough);
+            let env = mix(frame.ground.rgb, frame.sky.rgb, horizon);
+            let env_spec = env * env_brdf(f0, rough, nv) * ao * 2.0 * spec_scale;
+            let diffuse_color = albedo.rgb * (1.0 - metal);
+            lit = diffuse_color * (hemi + frame.key.rgb * diffuse + vec3<f32>(headlight)) + frame.key.rgb * key_spec + env_spec;
+        }
         if (back_light) {
             // A back light is a lamp like the others: it tints by the
             // surface colour instead of drawing a white halo.
@@ -230,9 +275,10 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
         } else {
             lit += frame.rim.rgb * rim;
         }
+        lit += glow;
         return vec4<f32>(filmic(lit * exposure), out_alpha);
     }
-    let color = (albedo.rgb * (hemi + frame.key.rgb * diffuse + vec3<f32>(headlight)) + vec3<f32>(spec) + frame.rim.rgb * rim) * exposure;
+    let color = (albedo.rgb * (hemi + frame.key.rgb * diffuse + vec3<f32>(headlight)) + vec3<f32>(spec) + frame.rim.rgb * rim + glow) * exposure;
     return vec4<f32>(color, out_alpha);
 }
 

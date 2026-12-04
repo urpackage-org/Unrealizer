@@ -132,6 +132,34 @@ impl IrTexture {
     pub fn base(&self) -> Option<&IrTextureMip> {
         self.mips.first()
     }
+
+    /// A glTF emissive map from a UE3 emissive texture. With `red_mask`
+    /// (UT3 character materials, which give the glow a colour parameter)
+    /// only the red channel glows, as grey; green and blue hold other masks
+    /// (reflection) there. Otherwise the texture's colour is kept. `None`
+    /// when nothing glows. Only the base mip is kept.
+    pub fn ue3_glow(&self, red_mask: bool) -> Option<IrTexture> {
+        let base = self.base()?;
+        let pixels: Vec<u8> = base
+            .pixels
+            .chunks_exact(4)
+            .flat_map(|p| {
+                if red_mask {
+                    [p[0], p[0], p[0], 255]
+                } else {
+                    [p[0], p[1], p[2], 255]
+                }
+            })
+            .collect();
+        if !pixels.chunks_exact(4).any(|p| p[0].max(p[1]).max(p[2]) > 8) {
+            return None;
+        }
+        let mut out = IrTexture::new(format!("{}_Glow", self.name));
+        out.srgb = self.srgb;
+        out.push_mip(IrTextureMip::new(base.width, base.height, pixels).ok()?)
+            .ok()?;
+        Some(out)
+    }
 }
 
 #[cfg(test)]
@@ -155,5 +183,31 @@ mod tests {
             two.to_gltf_normal().unwrap().base().unwrap().pixels,
             [128, 127, 255, 255]
         );
+    }
+
+    fn tex(name: &str, w: u32, h: u32, px: Vec<u8>) -> IrTexture {
+        let mut t = IrTexture::new(name);
+        t.push_mip(IrTextureMip::new(w, h, px).unwrap()).unwrap();
+        t
+    }
+
+    #[test]
+    fn ut3_character_glow_is_the_red_mask_only() {
+        // Red is the glow mask; green (reflection) and blue are ignored.
+        let e = tex("E01", 2, 1, vec![200, 0, 90, 255, 0, 255, 0, 255]);
+        let g = e.ue3_glow(true).unwrap();
+        assert_eq!(g.name, "E01_Glow");
+        let px = &g.base().unwrap().pixels;
+        assert_eq!(&px[..4], &[200, 200, 200, 255]);
+        assert_eq!(&px[4..8], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn colour_emissive_is_kept_and_black_is_dropped() {
+        let e = tex("Lights", 2, 1, vec![255, 128, 0, 255, 0, 0, 0, 255]);
+        let g = e.ue3_glow(false).unwrap();
+        assert_eq!(&g.base().unwrap().pixels[..4], &[255, 128, 0, 255]);
+        let black = tex("Off", 1, 1, vec![0, 0, 0, 255]);
+        assert!(black.ue3_glow(false).is_none());
     }
 }

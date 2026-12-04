@@ -21,7 +21,7 @@ eframe = { version = "0.37", default-features = false, features = ["wgpu", "defa
 egui = { version = "0.37", default-features = false, features = ["monochrome_emoji_fonts"] }
 glam = { version = "0.30", features = ["bytemuck"] }
 bytemuck = { version = "1", features = ["derive"] }
-gltf = { version = "1.4", default-features = false, features = ["import", "utils", "names", "image_jpeg_rayon"] }
+gltf = { version = "1.4", default-features = false, features = ["import", "utils", "names", "image_jpeg_rayon", "KHR_materials_emissive_strength"] }
 image = { version = "0.25", default-features = false, features = ["png", "tga", "jpeg", "hdr", "exr"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

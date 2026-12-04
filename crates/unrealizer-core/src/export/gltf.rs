@@ -63,6 +63,7 @@ pub fn export_closure(
         &closure.materials,
         &closure.textures,
         &closure.normal_textures,
+        &closure.emissive_textures,
         texture_dir,
     );
     Ok(doc.finish(stats))
@@ -135,12 +136,27 @@ impl TextureFileAllocator {
         slot_textures: &'a [Option<IrTexture>],
         slot_normals: &'a [Option<IrTexture>],
     ) -> Vec<(String, &'a IrTexture)> {
+        self.alloc_slot_maps(slot_count, slot_textures, slot_normals, &[])
+    }
+
+    /// [`Self::alloc_slot_textures`] plus glow maps (base, normal, emissive).
+    pub fn alloc_slot_maps<'a>(
+        &mut self,
+        slot_count: usize,
+        slot_textures: &'a [Option<IrTexture>],
+        slot_normals: &'a [Option<IrTexture>],
+        slot_emissive: &'a [Option<IrTexture>],
+    ) -> Vec<(String, &'a IrTexture)> {
         let mut out = Vec::new();
         for i in 0..slot_count {
-            for tex in [slot_textures.get(i), slot_normals.get(i)]
-                .into_iter()
-                .flatten()
-                .flatten()
+            for tex in [
+                slot_textures.get(i),
+                slot_normals.get(i),
+                slot_emissive.get(i),
+            ]
+            .into_iter()
+            .flatten()
+            .flatten()
             {
                 let (file_name, is_new) = self.file_name_for(&tex.name);
                 if is_new {
@@ -166,10 +182,11 @@ pub fn slot_texture_files<'a>(
 /// PNGs into `texture_dir`, deduplicated by texture name and sanitized against
 /// path traversal and case-insensitive filename collisions.
 pub fn closure_texture_files(closure: &CharacterClosure) -> Vec<(String, &IrTexture)> {
-    slot_texture_files(
+    TextureFileAllocator::new().alloc_slot_maps(
         closure.materials.len(),
         &closure.textures,
         &closure.normal_textures,
+        &closure.emissive_textures,
     )
 }
 
@@ -459,7 +476,13 @@ pub fn export_level_with_lights(
     }
 
     doc.nodes[0].children = (!children.is_empty()).then_some(children);
-    doc.add_slot_materials(slot_materials, slot_textures, slot_normals, texture_dir);
+    doc.add_slot_materials(
+        slot_materials,
+        slot_textures,
+        slot_normals,
+        &[],
+        texture_dir,
+    );
     Ok(doc.finish(stats))
 }
 
@@ -676,6 +699,8 @@ struct GltfMaterial {
     alpha_cutoff: Option<f32>,
     #[serde(rename = "doubleSided")]
     double_sided: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extensions: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -1187,11 +1212,13 @@ impl Document {
         slot_materials: &[Option<IrMaterial>],
         slot_textures: &[Option<IrTexture>],
         slot_normals: &[Option<IrTexture>],
+        slot_emissive: &[Option<IrTexture>],
         texture_dir: &str,
     ) {
         let have_textures = slot_textures
             .iter()
             .chain(slot_normals)
+            .chain(slot_emissive)
             .any(Option::is_some);
         let sampler_index = if have_textures {
             self.samplers.push(GltfSampler {
@@ -1278,6 +1305,11 @@ impl Document {
                 .get(i)
                 .and_then(Option::as_ref)
                 .map(&mut texture_ref);
+            let glow_texture = slot_emissive
+                .get(i)
+                .and_then(Option::as_ref)
+                .filter(|_| !unlit)
+                .map(&mut texture_ref);
             let (emissive_texture, emissive_factor) = if unlit {
                 let tex = base_color_texture
                     .as_ref()
@@ -1290,12 +1322,42 @@ impl Document {
                     None
                 };
                 (tex, factor)
+            } else if let Some(tex) = glow_texture {
+                let factor = if emissive_color != [0.0, 0.0, 0.0] {
+                    emissive_color
+                } else {
+                    [1.0, 1.0, 1.0]
+                };
+                (Some(tex), Some(factor))
             } else if emissive_color != [0.0, 0.0, 0.0] && !has_emissive_map {
                 (None, Some(emissive_color))
             } else {
                 (None, None)
             };
 
+            // glTF caps emissiveFactor at 1: brighter (HDR) glow colours,
+            // as UT3 uses, go in KHR_materials_emissive_strength.
+            let mut extensions = None;
+            let emissive_factor = emissive_factor.map(|f| {
+                let peak = f[0].max(f[1]).max(f[2]);
+                if peak > 1.0 {
+                    extensions = Some(serde_json::json!({
+                        "KHR_materials_emissive_strength": { "emissiveStrength": peak }
+                    }));
+                    f.map(|c| c / peak)
+                } else {
+                    f
+                }
+            });
+            if extensions.is_some()
+                && !self
+                    .extensions_used
+                    .iter()
+                    .any(|e| e == "KHR_materials_emissive_strength")
+            {
+                self.extensions_used
+                    .push("KHR_materials_emissive_strength".to_string());
+            }
             self.materials.push(GltfMaterial {
                 name,
                 pbr_metallic_roughness: GltfPbrMetallicRoughness {
@@ -1310,6 +1372,7 @@ impl Document {
                 alpha_mode,
                 alpha_cutoff,
                 double_sided,
+                extensions,
             });
         }
 
@@ -1476,6 +1539,46 @@ mod tests {
         let m0 = &json["materials"][0];
         assert!(m0.get("emissiveTexture").is_none());
         assert!(m0.get("emissiveFactor").is_none());
+    }
+
+    #[test]
+    fn export_closure_writes_glow_maps_as_emissive_textures() {
+        let mut closure = two_slot_closure();
+        let mut glow_mat = IrMaterial::new("Skin");
+        glow_mat.emissive_map = Some("Skin_E_Glow".into());
+        closure.materials = vec![Some(glow_mat), None];
+        closure.emissive_textures = vec![Some(one_pixel_texture("Skin_E_Glow")), None];
+        let doc = export_closure(&closure, "char.bin", "textures").expect("export closure");
+        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        let m0 = &json["materials"][0];
+        let glow = m0["emissiveTexture"]["index"].as_u64().unwrap() as usize;
+        let base = m0["pbrMetallicRoughness"]["baseColorTexture"]["index"]
+            .as_u64()
+            .unwrap() as usize;
+        assert_ne!(glow, base);
+        assert_eq!(m0["emissiveFactor"], serde_json::json!([1.0, 1.0, 1.0]));
+        let source = json["textures"][glow]["source"].as_u64().unwrap() as usize;
+        let uri = json["images"][source]["uri"].as_str().unwrap();
+        let files: Vec<String> = closure_texture_files(&closure)
+            .into_iter()
+            .map(|(f, _)| format!("textures/{f}"))
+            .collect();
+        assert!(files.iter().any(|f| f == uri), "{uri} not in {files:?}");
+
+        // HDR glow colours (UT3 uses up to 10) go in emissive_strength.
+        closure.materials[0].as_mut().unwrap().emissive_color = [8.0, 2.0, 1.0, 1.0];
+        let doc = export_closure(&closure, "char.bin", "textures").expect("export closure");
+        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        let m0 = &json["materials"][0];
+        assert_eq!(m0["emissiveFactor"], serde_json::json!([1.0, 0.25, 0.125]));
+        assert_eq!(
+            m0["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"],
+            8.0
+        );
+        assert_eq!(
+            json["extensionsUsed"],
+            serde_json::json!(["KHR_materials_emissive_strength"])
+        );
     }
 
     #[test]

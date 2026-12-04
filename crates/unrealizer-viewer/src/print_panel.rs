@@ -694,6 +694,7 @@ fn preview_mesh(job: &PrintJob, min_wall: f32) -> ViewMesh {
             alpha_cutoff: 0.5,
             unlit: false,
             one_sided: false,
+            surface: Default::default(),
         })
         .collect();
     materials.push(ViewMaterial {
@@ -706,6 +707,7 @@ fn preview_mesh(job: &PrintJob, min_wall: f32) -> ViewMesh {
         alpha_cutoff: 0.5,
         unlit: false,
         one_sided: false,
+        surface: Default::default(),
     });
 
     // Flat shading: three vertices per triangle.

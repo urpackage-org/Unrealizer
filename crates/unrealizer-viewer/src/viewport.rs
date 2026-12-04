@@ -8,9 +8,7 @@ use glam::Vec3;
 
 use crate::camera::{unreal_to_render, OrbitCamera};
 use crate::prefs::{LookUpdate, ViewerPrefs};
-use crate::render::{
-    is_light_background, BackdropPreset, RenderOptions, ViewMode, ViewportRenderer,
-};
+use crate::render::{BackdropPreset, RenderOptions, ViewMode, ViewportRenderer};
 use crate::scene::Scene;
 use crate::theme;
 
@@ -176,27 +174,31 @@ impl Viewport {
             }
         }
 
-        let overlay_ink = if is_light_background(self.options.background) {
-            Color32::from_rgb(0x18, 0x1C, 0x24)
-        } else {
-            Color32::from_rgb(0xD8, 0xDF, 0xEB)
+        // Overlay text sits on a dark backing plate so it stays readable
+        // over the grid and any backdrop, light or dark.
+        let plate = Color32::from_rgba_unmultiplied(0x10, 0x12, 0x18, 0xB8);
+        let plate_ink = Color32::from_rgb(0xD8, 0xDF, 0xEB);
+        let plated = |pos: Pos2, align: Align2, text: &str, size: f32| {
+            let galley =
+                painter.layout_no_wrap(text.to_owned(), FontId::proportional(size), plate_ink);
+            let r = align.anchor_size(pos, galley.size());
+            painter.rect_filled(r.expand2(Vec2::new(8.0, 4.0)), 4.0, plate);
+            painter.galley(r.min, galley, plate_ink);
         };
         if scene.models().is_empty() {
-            painter.text(
+            plated(
                 rect.center(),
                 Align2::CENTER_CENTER,
                 "Pick a mesh in the Content Browser, or drop a package / .gltf here",
-                FontId::proportional(14.0),
-                overlay_ink,
+                14.0,
             );
         }
         self.draw_axis_gizmo(&painter, rect);
-        painter.text(
-            rect.right_bottom() + Vec2::new(-10.0, -8.0),
+        plated(
+            rect.right_bottom() + Vec2::new(-14.0, -10.0),
             Align2::RIGHT_BOTTOM,
             "LMB orbit · RMB/MMB pan · RMB+WASD fly · wheel zoom · F frame",
-            FontId::proportional(11.0),
-            overlay_ink,
+            11.0,
         );
     }
 

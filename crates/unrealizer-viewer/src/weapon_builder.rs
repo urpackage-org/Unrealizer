@@ -877,6 +877,7 @@ impl WeaponBuilder {
                         }
                     }
                 });
+                let mut make_base: Option<usize> = None;
                 let mut remove = None;
                 // Size rows to what is visible, in case anything above made
                 // this ui wider than the panel.
@@ -906,22 +907,40 @@ impl WeaponBuilder {
                             ui.with_layout(
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&s.label).color(theme::text_bright()),
+                                    let r = ui
+                                        .add(
+                                            egui::Label::new(
+                                                RichText::new(&s.label).color(theme::text_bright()),
+                                            )
+                                            .truncate()
+                                            .show_tooltip_when_elided(false)
+                                            .sense(egui::Sense::click()),
                                         )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(format!(
-                                        "forward {}, up {}, muzzle from {}",
-                                        s.analysis.frame.forward.label(),
-                                        s.analysis.frame.up.label(),
-                                        s.analysis.muzzle_from
-                                    ));
+                                        .on_hover_text(format!(
+                                            "{}\nforward {}, up {}, muzzle from {}\n{}",
+                                            s.label,
+                                            s.analysis.frame.forward.label(),
+                                            s.analysis.frame.up.label(),
+                                            s.analysis.muzzle_from,
+                                            crate::builder::SOURCE_HINT
+                                        ));
+                                    crate::builder::source_menu(
+                                        &r,
+                                        i == self.base,
+                                        i,
+                                        &mut make_base,
+                                        &mut remove,
+                                    );
                                 },
                             );
                         });
                     });
+                }
+                if let Some(i) = make_base {
+                    if self.base != i {
+                        self.base = i;
+                        changed = true;
+                    }
                 }
                 if let Some(i) = remove {
                     self.remove_source(i);

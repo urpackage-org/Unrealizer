@@ -25,6 +25,8 @@ use crate::theme;
 pub enum MapEvent {
     /// Replace the viewport scene with these meshes (world transforms).
     Show(Vec<(Arc<ViewMesh>, Mat4)>),
+    /// Point the camera at one item (double-click in the Items list).
+    Focus(Arc<ViewMesh>, Mat4),
     Info(String),
     Error(String),
 }
@@ -210,6 +212,19 @@ impl MapBuilder {
         self.dirty = true;
     }
 
+    /// Drop the selection (Esc).
+    pub fn deselect(&mut self) {
+        if self.selected.take().is_some() {
+            self.dirty = true;
+        }
+    }
+
+    fn focus_event(&mut self, index: usize) -> Option<MapEvent> {
+        let mesh = self.preview(index).ok()??;
+        let at = Vec3::from(self.project.items[index].location);
+        Some(MapEvent::Focus(mesh, Mat4::from_translation(at)))
+    }
+
     fn add(&mut self, mut item: MapItem) {
         // Drop new things in front of the last selected one, or at the origin.
         if let Some(sel) = self.selected.and_then(|i| self.project.items.get(i)) {
@@ -258,7 +273,7 @@ impl MapBuilder {
         {
             self.dirty = true;
         }
-        self.items_ui(ui);
+        self.items_ui(ui, &mut events);
         self.selected_ui(ui);
         self.export_ui(ui, &mut events);
         if self.dirty {
@@ -534,11 +549,23 @@ impl MapBuilder {
         }
     }
 
-    fn items_ui(&mut self, ui: &mut egui::Ui) {
+    fn items_ui(&mut self, ui: &mut egui::Ui, events: &mut Vec<MapEvent>) {
+        // Delete removes the selected item when no text field has the keys.
+        if let Some(i) = self.selected.filter(|i| *i < self.project.items.len()) {
+            let delete = ui.ctx().memory(|m| m.focused().is_none())
+                && ui.input(|inp| inp.key_pressed(egui::Key::Delete));
+            if delete {
+                self.project.items.remove(i);
+                self.selected = None;
+                self.dirty = true;
+            }
+        }
         egui::CollapsingHeader::new(format!("Items ({})", self.project.items.len()))
             .default_open(true)
             .show(ui, |ui| {
+                // 0 select, 1 duplicate, -1 delete, 2 focus, 3 up, 4 down.
                 let mut action: Option<(usize, i32)> = None;
+                let count = self.project.items.len();
                 for (i, item) in self.project.items.iter().enumerate() {
                     ui.horizontal(|ui| {
                         let icon = match &item.kind {
@@ -552,19 +579,77 @@ impl MapBuilder {
                             ItemKind::Pickup { .. } => "✚",
                         };
                         let sel = self.selected == Some(i);
-                        if ui
-                            .selectable_label(sel, format!("{icon} {}", item.display_name()))
-                            .clicked()
-                        {
-                            action = Some((i, 0));
-                        }
+                        // Buttons first from the right; the name takes what's left.
+                        // Only the selected row shows them, so the list stays
+                        // calm; every row has them on right-click.
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("✖").on_hover_text("Delete").clicked() {
-                                action = Some((i, -1));
+                            if sel {
+                                if ui.small_button("✖").on_hover_text("Delete (Del)").clicked() {
+                                    action = Some((i, -1));
+                                }
+                                if ui
+                                    .small_button("Duplicate")
+                                    .on_hover_text("Add a copy next to it")
+                                    .clicked()
+                                {
+                                    action = Some((i, 1));
+                                }
                             }
-                            if ui.small_button("Copy").on_hover_text("Duplicate").clicked() {
-                                action = Some((i, 1));
-                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    let r = ui
+                                        .add(
+                                            egui::Button::selectable(
+                                                sel,
+                                                format!("{icon} {}", item.display_name()),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(format!(
+                                            "{}\nClick to select. Double-click to look at it. \
+                                             Right-click for more.",
+                                            item.display_name()
+                                        ));
+                                    if r.double_clicked() {
+                                        action = Some((i, 2));
+                                    } else if r.clicked() {
+                                        action = Some((i, 0));
+                                    }
+                                    r.context_menu(|ui| {
+                                        let label = if sel { "Deselect (Esc)" } else { "Select" };
+                                        if ui.button(label).clicked() {
+                                            action = Some((i, 0));
+                                        }
+                                        if ui.button("🔍 Look at it").clicked() {
+                                            action = Some((i, 2));
+                                        }
+                                        ui.separator();
+                                        if ui.button("Duplicate").clicked() {
+                                            action = Some((i, 1));
+                                        }
+                                        if ui
+                                            .add_enabled(i > 0, egui::Button::new("Move up"))
+                                            .clicked()
+                                        {
+                                            action = Some((i, 3));
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                i + 1 < count,
+                                                egui::Button::new("Move down"),
+                                            )
+                                            .clicked()
+                                        {
+                                            action = Some((i, 4));
+                                        }
+                                        ui.separator();
+                                        if ui.button("✖ Delete").clicked() {
+                                            action = Some((i, -1));
+                                        }
+                                    });
+                                },
+                            );
                         });
                     });
                 }
@@ -574,6 +659,23 @@ impl MapBuilder {
                             None
                         } else {
                             Some(i)
+                        };
+                        self.dirty = true;
+                    }
+                    Some((i, 2)) => {
+                        if self.selected != Some(i) {
+                            self.selected = Some(i);
+                            self.dirty = true;
+                        }
+                        events.extend(self.focus_event(i));
+                    }
+                    Some((i, d @ (3 | 4))) => {
+                        let j = if d == 3 { i - 1 } else { i + 1 };
+                        self.project.items.swap(i, j);
+                        self.selected = match self.selected {
+                            Some(s) if s == i => Some(j),
+                            Some(s) if s == j => Some(i),
+                            s => s,
                         };
                         self.dirty = true;
                     }

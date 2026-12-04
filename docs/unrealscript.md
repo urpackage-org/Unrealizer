@@ -11,12 +11,13 @@ or `unrealizer-viewer <folder with Pkg/Classes>`.
 | --- | --- |
 | Game picker | Lists UT99 / UT2004 / UT3 installs found in Steam libraries. Sets the dialect, where new mods go and which compiler runs. |
 | 📚 Load stock classes | Reads the source of every class the game ships (`System/*.u`), the same text `ucc batchexport` writes. |
-| Classes panel | The inheritance tree of everything indexed, or a search. Stock classes open read-only (🔒). |
+| Classes panel | The inheritance tree of everything indexed, or a search (Esc clears it). Stock classes open read-only (🔒). Right-click a class to open it, subclass it in your mod or copy its name. |
+| Tabs | Right-click to close, close the others (tabs with unsaved edits stay) or copy the path. Middle-click closes. |
 | Editor | Dialect-aware highlighting (keywords, modifiers, known classes, names, `#exec`, UE3 `` `macros ``), line numbers, Ctrl+S. **F12 or Ctrl+click** goes to the definition: a class, or a member looked up through the parent chain. |
 | 💡 Helper | Explains the word under the cursor: plain-language notes for ~45 stock classes and ~35 keywords, the parent chain, where a member is declared, an outline of the open class, and "Did you mean" completions. **Subclass in my mod** starts `class MyX extends X;`. |
 | ✨ New mod… | Starters that compile first time: Mutator, Weapon (gun + fire mode + pickup + arena mutator), Character, Game type, for each of UT99 / UT2004 / UT3, including the `.int` / `.upl` / UT3 `.ini` registration files. Existing files are never overwritten. |
 | ✂ Snippets | Loops over players and actors, timers, replication, states, logging, casts, each in the right form for the dialect. |
-| ▶ Compile | Saves, then runs the game's own compiler: `ucc make` (UE1/UE2) or `UT3.com make`. On Linux, UT3 compiles with the Proton build and prefix Steam runs it with. Offers to add `EditPackages=` / `ModPackages=` to the game ini first (backup kept as `.ini.bak`). Errors land in Problems; clicking one jumps to the line and the Helper says what it means and how to fix it. |
+| ▶ Compile | Saves, then runs the game's own compiler: `ucc make` (UE1/UE2) or `UT3.com make`. On Linux, UT3 compiles with the Proton build and prefix Steam runs it with. Offers to add `EditPackages=` / `ModPackages=` to the game ini first (backup kept as `.ini.bak`). Errors land in Problems; clicking one jumps to the line and the Helper says what it means and how to fix it. Right-click a problem to copy it. |
 
 ## Where files go
 

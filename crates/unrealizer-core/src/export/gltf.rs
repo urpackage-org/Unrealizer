@@ -594,6 +594,7 @@ struct GltfRoot {
     nodes: Vec<GltfNode>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     skins: Vec<GltfSkin>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     meshes: Vec<GltfMesh>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     materials: Vec<GltfMaterial>,
@@ -603,9 +604,13 @@ struct GltfRoot {
     images: Vec<GltfImage>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     samplers: Vec<GltfSampler>,
+    // glTF forbids empty arrays: a map with no geometry (a code package such
+    // as SniperTracer.u) has no buffer, views or accessors at all.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     buffers: Vec<GltfBuffer>,
-    #[serde(rename = "bufferViews")]
+    #[serde(rename = "bufferViews", skip_serializing_if = "Vec::is_empty")]
     buffer_views: Vec<GltfBufferView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     accessors: Vec<GltfAccessor>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     animations: Vec<GltfAnimation>,
@@ -1110,9 +1115,15 @@ impl Document {
     fn add_animation(&mut self, seq: &crate::ir::IrAnimSequence, skeleton: &IrSkeleton) {
         let mut samplers = Vec::new();
         let mut channels = Vec::new();
+        // glTF allows one channel per node and path. A second track for the
+        // same bone (duplicate bone names in the source) is dropped.
+        let mut seen = vec![false; skeleton.bone_count()];
 
         for track in &seq.tracks {
             if track.bone >= skeleton.bone_count() || track.times.is_empty() {
+                continue;
+            }
+            if std::mem::replace(&mut seen[track.bone], true) {
                 continue;
             }
             let node = track.bone as u32 + 1;
@@ -1402,10 +1413,14 @@ impl Document {
             textures: self.textures,
             images: self.images,
             samplers: self.samplers,
-            buffers: vec![GltfBuffer {
-                byte_length,
-                uri: self.bin_uri,
-            }],
+            buffers: if byte_length == 0 {
+                Vec::new()
+            } else {
+                vec![GltfBuffer {
+                    byte_length,
+                    uri: self.bin_uri,
+                }]
+            },
             buffer_views: self.buffer_views,
             accessors: self.accessors,
             animations: self.animations,
@@ -1579,6 +1594,52 @@ mod tests {
             json["extensionsUsed"],
             serde_json::json!(["KHR_materials_emissive_strength"])
         );
+    }
+
+    #[test]
+    fn two_tracks_for_one_bone_get_one_channel_per_path() {
+        use crate::ir::{IrAnimSequence, IrBone, IrBoneTrack};
+        let mut character = two_slot_character();
+        character.skeleton.add_bone(IrBone::new("root", -1));
+        character.skeleton.add_bone(IrBone::new("arm", 0));
+        let track = || IrBoneTrack {
+            bone: 1,
+            times: vec![0.0],
+            rotations: vec![[0.0, 0.0, 0.0, 1.0]],
+            translations: vec![[0.0, 0.0, 0.0]],
+        };
+        let mut seq = IrAnimSequence::new("Idle");
+        seq.tracks = vec![track(), track()];
+        character.animations.push(seq);
+        let doc = export_character(&character, "char.bin").unwrap();
+        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        let channels = json["animations"][0]["channels"].as_array().unwrap();
+        let mut targets: Vec<String> = channels.iter().map(|c| c["target"].to_string()).collect();
+        let total = targets.len();
+        targets.sort();
+        targets.dedup();
+        assert_eq!((total, targets.len()), (2, 2), "{channels:?}");
+    }
+
+    #[test]
+    fn level_with_nothing_in_it_writes_no_empty_arrays() {
+        let doc = export_level(
+            "SniperTracer",
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            "s.bin",
+            "textures",
+        )
+        .unwrap();
+        assert!(doc.bin.is_empty());
+        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        for key in ["buffers", "bufferViews", "accessors", "meshes"] {
+            assert!(json.get(key).is_none(), "{key} should be left out: {json}");
+        }
     }
 
     #[test]

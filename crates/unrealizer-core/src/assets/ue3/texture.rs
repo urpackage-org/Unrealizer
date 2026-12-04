@@ -20,7 +20,7 @@ use crate::compression::{self, CompressionCodec};
 use crate::error::{ParseError, Result};
 use crate::ir::{IrTexture, IrTextureMip};
 use crate::package::property_tag::PropertyTag;
-use crate::package::{NameTableEntry, Package};
+use crate::package::{NameTableEntry, ObjectRef, Package, PackageHeader};
 
 /// `BULKDATA_StoreInSeparateFile`: the payload lives in a separate texture
 /// file cache (`.tfc`), not inline in this archive.
@@ -30,6 +30,9 @@ const BULKDATA_COMPRESSED_LZO: u32 = 0x10;
 /// `BULKDATA_Unused`: no payload (e.g. a mip the cooker dropped).
 const BULKDATA_UNUSED: u32 = 0x20;
 const BULKDATA_COMPRESSED_LZX: u32 = 0x80;
+
+/// `PKG_StoreCompressed`: the whole package body is compressed in chunks.
+const PKG_STORE_COMPRESSED: u32 = 0x0200_0000;
 
 const MAX_MIP_LEVELS: i32 = 32;
 /// Maximum byte size allowed for a single streamed `.tfc` mip payload (64 MiB).
@@ -288,6 +291,90 @@ fn find_tfc_file(dirs: &[&Path], tfc_name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Name of the package a cooked texture was copied out of, when UT3's
+/// cooker put it in a map as a forced export (outer chain
+/// `ASC_Base.Materials.BSP.T_Plaster` topped by a `Package` export). With no
+/// `TextureFileCacheName`, its streamed top mips stay in that package
+/// (UEViewer `UTexture2D::LoadBulkTexture`).
+fn source_package_name(package: &Package, export_index: usize) -> Option<&str> {
+    let mut idx = export_index;
+    for _ in 0..64 {
+        match package.exports.get(idx)?.outer {
+            ObjectRef::Export(o) => idx = o as usize,
+            _ => break,
+        }
+    }
+    let top = package.exports.get(idx).filter(|_| idx != export_index)?;
+    let ObjectRef::Import(class) = top.class else {
+        return None;
+    };
+    let class = package.imports.get(class as usize)?;
+    class
+        .object_name
+        .eq_ignore_ascii_case("Package")
+        .then_some(top.object_name.as_str())
+}
+
+/// Finds `name.upk` / `.u` / `.ut3` anywhere under the `Cooked*` folder above
+/// `dirs` (UT3 keeps texture packages in nested `Environments/...` folders).
+/// The per-root file index is built once and cached.
+fn find_source_package(dirs: &[&Path], name: &str) -> Option<PathBuf> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    type Index = Arc<HashMap<String, PathBuf>>;
+    static INDEX: OnceLock<Mutex<HashMap<PathBuf, Index>>> = OnceLock::new();
+
+    let root = dirs.iter().find_map(|d| {
+        d.ancestors().find(|a| {
+            a.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.len() >= 6 && n[..6].eq_ignore_ascii_case("cooked"))
+        })
+    })?;
+    let index = {
+        let mut cache = INDEX.get_or_init(Default::default).lock().ok()?;
+        cache
+            .entry(root.to_path_buf())
+            .or_insert_with(|| {
+                let mut map = HashMap::new();
+                let mut stack = vec![root.to_path_buf()];
+                while let Some(dir) = stack.pop() {
+                    let Ok(entries) = std::fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    for path in entries.flatten().map(|e| e.path()) {
+                        if path.is_dir() {
+                            stack.push(path);
+                            continue;
+                        }
+                        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                        if ["upk", "u", "ut3"]
+                            .iter()
+                            .any(|x| ext.eq_ignore_ascii_case(x))
+                        {
+                            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                                map.entry(stem.to_ascii_lowercase()).or_insert(path);
+                            }
+                        }
+                    }
+                }
+                Arc::new(map)
+            })
+            .clone()
+    };
+    let path = index.get(&name.to_ascii_lowercase())?;
+    // Bulk offsets are file offsets only in packages that are not stored
+    // compressed as a whole; skip the rare compressed one.
+    let mut head = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(64 << 10)
+        .read_to_end(&mut head)
+        .ok()?;
+    let header = PackageHeader::parse(&mut BinaryReader::new(&head)).ok()?;
+    (header.package_flags & PKG_STORE_COMPRESSED == 0).then(|| path.clone())
+}
+
 fn read_external_mip(
     tfc_path: &Path,
     flags: u32,
@@ -402,9 +489,11 @@ pub fn read_texture_with_tfc(
         }
     }
     let tfc_name = resolve_tfc_name(&props, &package.names, endianness);
-    let tfc_path = tfc_name
-        .as_deref()
-        .and_then(|name| find_tfc_file(&tfc_dirs, name));
+    let tfc_path = match tfc_name.as_deref() {
+        Some(name) => find_tfc_file(&tfc_dirs, name),
+        None => source_package_name(package, export_index)
+            .and_then(|name| find_source_package(&tfc_dirs, name)),
+    };
 
     let mip_count = r.read_i32()?;
     if !(0..=MAX_MIP_LEVELS).contains(&mip_count) {
@@ -445,7 +534,8 @@ pub fn read_texture_with_tfc(
                         texture = %export.object_name,
                         mip = mip_index,
                         tfc = tfc_name.as_deref().unwrap_or("<none>"),
-                        "UE3 .tfc file not found; falling back to inline lower mips"
+                        source_package = source_package_name(package, export_index).unwrap_or("<none>"),
+                        "UE3 .tfc or source package not found; falling back to inline lower mips"
                     );
                     external = true;
                     continue;
@@ -458,7 +548,16 @@ pub fn read_texture_with_tfc(
                     offset_in_file,
                     endianness,
                 ) {
-                    Ok(bytes) if !bytes.is_empty() => bytes,
+                    Ok(bytes)
+                        if !bytes.is_empty()
+                            && (is_xbox360
+                                || width <= 0
+                                || height <= 0
+                                || bytes.len()
+                                    == expected_mip_bytes(format, width as u32, height as u32)) =>
+                    {
+                        bytes
+                    }
                     Ok(_) => {
                         external = true;
                         continue;
@@ -691,6 +790,81 @@ mod tests {
 
         let err = read_texture(&data, &package, 0).unwrap_err();
         assert!(matches!(err, ParseError::UnsupportedCompression { .. }));
+    }
+
+    #[test]
+    fn streams_top_mip_from_the_textures_source_package_when_no_tfc_is_named() {
+        // UT3 PC maps hold forced-export copies like `SrcPkg.Materials.Tex0`
+        // with no TextureFileCacheName; the top mip stays in SrcPkg.upk.
+        let ns = names(&["None", "Format", "ByteProperty", "PF_DXT1"]);
+        let mut w = BinaryWriter::new();
+        let offset = w.position();
+        w.write_i32(0); // NetIndex
+        write_fname(&mut w, 1);
+        write_fname(&mut w, 2);
+        w.write_i32(8);
+        w.write_i32(0);
+        write_fname(&mut w, 3);
+        write_fname(&mut w, 0);
+        w.write_u32(0); // empty SourceArt
+        w.write_i32(0);
+        w.write_i32(0);
+        w.write_i32(0);
+
+        let tmp = std::env::temp_dir().join(format!("unrealizer_srcpkg_{}", std::process::id()));
+        let maps = tmp.join("CookedPC").join("Maps");
+        let env = tmp.join("CookedPC").join("Environments").join("test");
+        std::fs::create_dir_all(&maps).unwrap();
+        std::fs::create_dir_all(&env).unwrap();
+        let mut src = crate::package::fixtures::minimal_ue3_package(512, "Texture2D", "Tex0");
+        let mip_offset = src.len();
+        src.extend_from_slice(&[0x11u8; 32]); // 8x8 DXT1
+        std::fs::write(env.join("SrcPkg.upk"), &src).unwrap();
+
+        w.write_i32(2); // mips: one in SrcPkg.upk, one inline
+        w.write_u32(BULKDATA_STORE_IN_SEPARATE_FILE);
+        w.write_i32(32);
+        w.write_i32(32);
+        w.write_i32(mip_offset as i32);
+        w.write_i32(8);
+        w.write_i32(8);
+        w.write_u32(0);
+        w.write_i32(8);
+        w.write_i32(8);
+        w.write_i32(-1);
+        w.write_bytes(&[0u8; 8]);
+        w.write_i32(4);
+        w.write_i32(4);
+
+        let mut header = dummy_header();
+        header.version = 512;
+        let mut texture = dummy_export(offset as usize);
+        texture.outer = ObjectRef::Export(1);
+        let mut group = dummy_export(0);
+        group.object_name = "Materials".into();
+        group.class = ObjectRef::Import(0);
+        group.outer = ObjectRef::Export(2);
+        let mut top = dummy_export(0);
+        top.object_name = "SrcPkg".into();
+        top.class = ObjectRef::Import(0);
+        let package = Package {
+            header,
+            names: ns,
+            imports: vec![crate::package::ImportEntry {
+                class_package: "Core".into(),
+                class_name: "Class".into(),
+                outer: ObjectRef::Null,
+                object_name: "Package".into(),
+            }],
+            exports: vec![texture, group, top],
+            reverse_bytes: false,
+            source_dir: Some(maps),
+        };
+
+        let result = read_texture(&w.into_bytes(), &package, 0);
+        let _ = std::fs::remove_dir_all(&tmp);
+        let texture = result.unwrap();
+        assert_eq!((texture.width, texture.height), (8, 8));
     }
 
     #[test]

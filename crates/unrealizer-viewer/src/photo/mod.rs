@@ -361,14 +361,18 @@ impl LightPreset {
         let base = Lighting::default();
         match self {
             LightPreset::Editor => base,
+            // Three-point studio: warm key from the front left, a dim
+            // camera-side fill, a cool back light on top edges.
             LightPreset::Studio => Lighting {
-                key_yaw: 0.7,
-                key_height: 0.8,
-                key_color: [0.95, 0.92, 0.86],
-                sky: [0.36, 0.38, 0.44],
-                ground: [0.14, 0.13, 0.12],
-                rim: [0.30, 0.36, 0.45],
-                specular: 0.25,
+                key_yaw: 0.9,
+                key_height: 0.9,
+                key_color: [1.55, 1.48, 1.36],
+                sky: [0.26, 0.28, 0.33],
+                ground: [0.09, 0.085, 0.08],
+                rim: [0.55, 0.62, 0.75],
+                specular: 0.3,
+                headlight: 0.1,
+                back_light: true,
                 ..base
             },
             LightPreset::Dramatic => Lighting {
@@ -975,6 +979,7 @@ impl PhotoRenderer {
             background: [0.0; 3],
             lighting,
             exposure: 1.0,
+            filmic: true,
         };
         let raw = self
             .gpu

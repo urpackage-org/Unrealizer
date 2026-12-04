@@ -32,7 +32,9 @@ is the photo camera: drag to orbit, wheel to zoom, RMB+WASD to fly.
   character stands on the floor at a player start, facing its way. **Next**
   steps through the starts; Turn and Nudge fine-tune.
 - **Lighting**: Editor, Studio, Dramatic, Sunset, Neon, Moonlight or Flat,
-  plus a key-light angle.
+  plus a key-light angle. Studio is a three-point rig: key light, soft fill,
+  and a back light on the top edges. Renders use a filmic tone curve like
+  Unreal's, so bright areas roll off instead of clipping to white.
 - **Effects**: look (Natural, Cinematic, Noir, Vintage, Synthwave, Toon
   cel shading, Retro pixels), bloom, silhouette outline, vignette, floor
   shadow, exposure, contrast, saturation, film grain.

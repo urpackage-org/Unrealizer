@@ -5,6 +5,9 @@ struct Frame {
     // xyz = direction towards the key light (render space), w = mode
     // mode: 0 lit, 1 unlit, 2 normals, 3 clay
     light_dir: vec4<f32>,
+    // xyz = camera position, w = photo flags: +1 filmic tone mapping,
+    // +2 back light instead of an all-round rim
+
     eye: vec4<f32>,
     // rgb = key colour x intensity, w = specular strength
     key: vec4<f32>,
@@ -60,6 +63,13 @@ fn vs_mesh(v: MeshIn) -> MeshOut {
     return out;
 }
 
+// Filmic curve (Narkowicz's ACES fit, the shape of Unreal's default tone
+// mapper): highlights roll off instead of clipping to flat white.
+fn filmic(x: vec3<f32>) -> vec3<f32> {
+    let c = max(x, vec3<f32>(0.0));
+    return clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 @fragment
 fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     var albedo = material.base_color;
@@ -98,7 +108,15 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     let l = normalize(frame.light_dir.xyz);
     var diffuse = max(dot(n, l), 0.0);
     var spec = pow(max(dot(n, normalize(l + to_eye)), 0.0), 48.0) * frame.key.w;
+    let photo = frame.eye.w > 0.5;
+    let back_light = frame.eye.w > 1.5;
     var rim = pow(1.0 - max(dot(n, to_eye), 0.0), 3.0);
+    if (back_light) {
+        // Back light: lights edges that face up and away from the camera,
+        // like a studio rim lamp above and behind the subject, not a halo.
+        let rim_dir = normalize(-to_eye + vec3<f32>(0.0, 0.0, 0.7));
+        rim = rim * max(dot(n, rim_dir), 0.0);
+    }
     let bands = frame.sky.w;
     if (bands > 0.5) {
         // Cel shading: hard light bands, a hard highlight and a hard rim.
@@ -110,6 +128,17 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     let headlight = max(dot(n, to_eye), 0.0) * frame.ground.w;
     // Sky/ground hemisphere ambient, like the editor's default lighting.
     let hemi = mix(frame.ground.rgb, frame.sky.rgb, n.z * 0.5 + 0.5);
+    if (photo) {
+        var lit = albedo.rgb * (hemi + frame.key.rgb * diffuse + vec3<f32>(headlight)) + frame.key.rgb * spec;
+        if (back_light) {
+            // A back light is a lamp like the others: it tints by the
+            // surface colour instead of drawing a white halo.
+            lit += albedo.rgb * frame.rim.rgb * rim * 2.0;
+        } else {
+            lit += frame.rim.rgb * rim;
+        }
+        return vec4<f32>(filmic(lit * exposure), out_alpha);
+    }
     let color = (albedo.rgb * (hemi + frame.key.rgb * diffuse + vec3<f32>(headlight)) + vec3<f32>(spec) + frame.rim.rgb * rim) * exposure;
     return vec4<f32>(color, out_alpha);
 }

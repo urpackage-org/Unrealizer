@@ -181,6 +181,7 @@ impl LightingPreset {
                 specular: 0.22,
                 toon_bands: 0.0,
                 headlight: 0.32,
+                back_light: false,
             },
             LightingPreset::SoftEven => Lighting {
                 key_yaw: 0.35,
@@ -193,6 +194,7 @@ impl LightingPreset {
                 specular: 0.12,
                 toon_bands: 0.0,
                 headlight: 0.45,
+                back_light: false,
             },
             LightingPreset::DramaticRim => Lighting {
                 key_yaw: 1.25,
@@ -205,6 +207,7 @@ impl LightingPreset {
                 specular: 0.32,
                 toon_bands: 0.0,
                 headlight: 0.18,
+                back_light: false,
             },
             LightingPreset::ClassicEditor => Lighting::default(),
         }
@@ -219,6 +222,8 @@ pub struct RenderOptions {
     pub background: [f32; 3],
     pub lighting: Lighting,
     pub exposure: f32,
+    /// Filmic tone mapping (photo mode); the viewport keeps a plain clamp.
+    pub filmic: bool,
 }
 
 impl Default for RenderOptions {
@@ -230,6 +235,7 @@ impl Default for RenderOptions {
             background: BackdropPreset::default().linear_rgb(DEFAULT_STUDIO_BG_SRGB),
             lighting: LightingPreset::default().rig(),
             exposure: 1.15,
+            filmic: false,
         }
     }
 }
@@ -258,6 +264,9 @@ pub struct Lighting {
     /// Soft fill light along the camera view direction so crevices and
     /// undersides stay readable while orbiting.
     pub headlight: f32,
+    /// Photo mode only: `rim` is a lamp behind and above the subject that
+    /// lights top and back edges in the surface colour, instead of a halo.
+    pub back_light: bool,
 }
 
 impl Default for Lighting {
@@ -273,6 +282,7 @@ impl Default for Lighting {
             specular: 0.18,
             toon_bands: 0.0,
             headlight: 0.0,
+            back_light: false,
         }
     }
 }
@@ -993,7 +1003,16 @@ impl ViewportRenderer {
         let frame = FrameUniform {
             view_proj: view_proj.to_cols_array(),
             light_dir: [light.x, light.y, light.z, options.mode.shader_mode()],
-            eye: [eye.x, eye.y, eye.z, 1.0],
+            eye: [
+                eye.x,
+                eye.y,
+                eye.z,
+                match (options.filmic, rig.back_light) {
+                    (false, _) => 0.0,
+                    (true, false) => 1.0,
+                    (true, true) => 2.0,
+                },
+            ],
             key: [kr, kg, kb, rig.specular],
             sky: [rig.sky[0], rig.sky[1], rig.sky[2], rig.toon_bands],
             ground: [rig.ground[0], rig.ground[1], rig.ground[2], rig.headlight],

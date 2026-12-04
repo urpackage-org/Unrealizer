@@ -179,6 +179,7 @@ pub fn load_ue3_closure(
     let slot_count = orig_refs.len();
     closure.textures = Vec::with_capacity(slot_count);
     closure.materials = Vec::with_capacity(slot_count);
+    closure.emissive_textures = vec![None; slot_count];
     for (i, &mat_ref) in orig_refs.iter().enumerate() {
         let mat_name = object_name(pkg, ObjectRef::from_raw(mat_ref));
         let info = ue3::material::read_material_info(pkg, data, mat_ref);
@@ -242,6 +243,19 @@ pub fn load_ue3_closure(
             0,
             info.as_ref().is_some_and(|m| m.two_sided),
         );
+        // A separate emissive input on a lit material becomes a glow map.
+        let glow = info
+            .as_ref()
+            .filter(|m| m.diffuse_ref.is_some() && !m.unlit)
+            .and_then(|m| m.emissive_ref)
+            .map(|r| object_name(pkg, ObjectRef::from_raw(r)))
+            .filter(|name| Some(name) != label_ref(&resolved))
+            .and_then(|name| resolve_texture(&name, pkg, data, &[]))
+            .and_then(|e| e.ue3_glow(resolved.as_ref()));
+        if let Some(g) = glow {
+            material.emissive_map = Some(g.name.clone());
+            closure.emissive_textures[i] = Some(g);
+        }
         if let Some(m) = info {
             material.blend_mode = m.blend_mode;
             material.opacity_mask = m.blend_mode == crate::ir::material::BlendMode::Masked;
@@ -255,6 +269,10 @@ pub fn load_ue3_closure(
         closure.textures.push(resolved);
     }
     Ok(closure)
+}
+
+fn label_ref(tex: &Option<IrTexture>) -> Option<&String> {
+    tex.as_ref().map(|t| &t.name)
 }
 
 /// Fill any UE3 skeletal mesh material/texture slots left unresolved (or
@@ -282,6 +300,21 @@ pub fn resolve_ue3_slots_from_search(
                 closure.normal_textures[i] = norm.to_gltf_normal();
             }
         }
+        if closure.emissive_textures.len() < closure.materials.len() {
+            closure
+                .emissive_textures
+                .resize(closure.materials.len(), None);
+        }
+        if let Some(glow) = res.emissive {
+            if i < closure.emissive_textures.len() && closure.emissive_textures[i].is_none() {
+                closure.emissive_textures[i] = Some(glow);
+            }
+        }
+        let had_glow = closure
+            .emissive_textures
+            .get(i)
+            .and_then(Option::as_ref)
+            .map(|g| g.name.clone());
         let mut mat = res.material;
         mat.name = format!("slot_{i}_{}", mat.name);
         if res.diffuse.is_none() && closure.textures.get(i).and_then(Option::as_ref).is_some() {
@@ -292,6 +325,9 @@ pub fn resolve_ue3_slots_from_search(
             }
         } else if let Some(tex) = res.diffuse {
             closure.textures[i] = Some(tex);
+        }
+        if mat.emissive_map.is_none() {
+            mat.emissive_map = had_glow;
         }
         closure.materials[i] = Some(mat);
     }

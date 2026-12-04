@@ -381,6 +381,8 @@ pub struct ResolvedUe3Material {
     pub material: IrMaterial,
     pub diffuse: Option<IrTexture>,
     pub normal: Option<IrTexture>,
+    /// Glow map (see `IrTexture::ue3_glow`), for lit materials only.
+    pub emissive: Option<IrTexture>,
     pub tex_label: Option<String>,
     pub summary: String,
 }
@@ -446,6 +448,7 @@ pub(crate) fn resolve_ue3_material_in(
             material: translate_legacy_to_pbr(&name, None, None, None, 0, false),
             diffuse: None,
             normal: None,
+            emissive: None,
             tex_label: None,
             summary: name,
         };
@@ -485,6 +488,7 @@ pub(crate) fn resolve_ue3_material_in(
                 material: mat,
                 diffuse: tex,
                 normal: None,
+                emissive: None,
                 tex_label: label,
                 summary: format!("Texture '{export_name}'"),
             };
@@ -513,6 +517,7 @@ pub(crate) fn resolve_ue3_material_in(
             material: translate_legacy_to_pbr(&name, None, None, None, 0, false),
             diffuse: None,
             normal: None,
+            emissive: None,
             tex_label: None,
             summary: name,
         };
@@ -543,9 +548,18 @@ pub(crate) fn resolve_ue3_material_in(
             (None, None)
         };
 
-    let (diff_label, mut diffuse) = match first_tex_for(|h| h.diffuse_ref) {
-        (None, None) => first_tex_for(|h| h.emissive_ref),
-        found => found,
+    let (mut diff_label, mut diffuse) = first_tex_for(|h| h.diffuse_ref);
+    let diffuse_from_emissive = diff_label.is_none() && diffuse.is_none();
+    if diffuse_from_emissive {
+        (diff_label, diffuse) = first_tex_for(|h| h.emissive_ref);
+    }
+    let glow_source = if diffuse_from_emissive || merged.unlit {
+        None
+    } else {
+        match first_tex_for(|h| h.emissive_ref) {
+            (label, tex) if label.is_none() || label != diff_label => tex,
+            _ => None,
+        }
     };
     let (_, normal) = first_tex_for(|h| h.normal_ref);
     let (op_label, opacity) = first_tex_for(|h| h.opacity_ref);
@@ -585,10 +599,15 @@ pub(crate) fn resolve_ue3_material_in(
         mat.emissive_color = [1.0; 4];
     }
 
+    let emissive = glow_source.and_then(|e| e.ue3_glow(diffuse.as_ref()));
+    if let Some(glow) = emissive.as_ref() {
+        mat.emissive_map = Some(glow.name.clone());
+    }
     ResolvedUe3Material {
         material: mat,
         diffuse,
         normal,
+        emissive,
         tex_label: diff_label,
         summary: merged.summary,
     }

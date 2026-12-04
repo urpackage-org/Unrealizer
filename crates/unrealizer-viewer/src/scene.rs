@@ -298,6 +298,28 @@ impl ViewMesh {
         }
     }
 
+    /// Per-slot normal maps (glTF convention) and glow maps, as a
+    /// converted closure carries them.
+    pub fn apply_slot_maps(&mut self, normals: &[Option<IrTexture>], glow: &[Option<IrTexture>]) {
+        for (slot, vm) in self.materials.iter_mut().enumerate() {
+            if let Some(img) = normals
+                .get(slot)
+                .and_then(Option::as_ref)
+                .and_then(ViewImage::from_ir)
+            {
+                vm.normal_map = Some(Arc::new(img));
+            }
+            if let Some(img) = glow
+                .get(slot)
+                .and_then(Option::as_ref)
+                .and_then(ViewImage::from_ir)
+            {
+                vm.surface.emissive = [1.0; 3];
+                vm.surface.emissive_map = Some(Arc::new(img));
+            }
+        }
+    }
+
     pub fn triangle_count(&self) -> usize {
         self.indices.len() / 3
     }

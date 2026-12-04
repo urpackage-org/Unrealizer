@@ -1090,6 +1090,7 @@ pub fn view_closure(
         &closure.textures,
     );
     view.apply_ir_materials(&closure.materials, &closure.textures);
+    view.apply_slot_maps(&closure.normal_textures, &closure.emissive_textures);
     view
 }
 
@@ -1217,6 +1218,7 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
                     let mut view =
                         from_character(&c.character, AssetKind::Character, source, &c.textures);
                     view.apply_ir_materials(&c.materials, &c.textures);
+                    view.apply_slot_maps(&c.normal_textures, &c.emissive_textures);
                     Ok(view)
                 }
                 // Neither kind of mesh: keep the character error in the chain

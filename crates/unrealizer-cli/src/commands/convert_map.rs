@@ -125,7 +125,9 @@ pub fn run(
     };
     std::fs::write(&gltf_path, &gltf_text)
         .with_context(|| format!("failed to write {}", gltf_path.display()))?;
-    std::fs::write(output_dir.join(&bin_name), &doc.bin)?;
+    if !doc.bin.is_empty() {
+        std::fs::write(output_dir.join(&bin_name), &doc.bin)?;
+    }
 
     for (file_name, texture) in texture_files {
         let png = encode_texture_png(texture).context("failed to encode texture PNG")?;

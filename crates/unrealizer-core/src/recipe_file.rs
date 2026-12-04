@@ -313,7 +313,16 @@ pub fn resolve_paths(
                 return;
             }
             match installs.iter().find(|i| i.game == game) {
-                Some(install) => install.root.join(rel),
+                Some(install) => {
+                    let path = install.root.join(&rel);
+                    if install.root.is_dir() && !path.exists() {
+                        err = Some(ParseError::Unsupported(missing_game_file(
+                            s, game, &rel, &path,
+                        )));
+                        return;
+                    }
+                    path
+                }
                 None => {
                     err = Some(ParseError::Unsupported(format!(
                         "this recipe needs {} files ({s}), but no {} install was found; pass its folder with --game-dir",
@@ -331,6 +340,31 @@ pub fn resolve_paths(
         *s = resolved.to_string_lossy().into_owned();
     });
     err.map_or(Ok(()), Err)
+}
+
+/// Packages that recipes use but that a stock install of the game lacks,
+/// with where to get them.
+const EXTRA_PACKAGES: &[(&str, &str)] = &[(
+    "upak.u",
+    "UPak.u comes with Unreal Gold (the Return to Na Pali mission pack), not UT99. \
+     Copy it from Unreal Gold's System folder into UT99's System folder",
+)];
+
+fn missing_game_file(spec: &str, game: Game, rel: &Path, path: &Path) -> String {
+    let mut msg = format!(
+        "this recipe needs {spec}, which is not in your {} folder ({})",
+        game.display_name(),
+        path.display()
+    );
+    let file = rel
+        .file_name()
+        .map(|f| f.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if let Some((_, hint)) = EXTRA_PACKAGES.iter().find(|(name, _)| *name == file) {
+        msg.push_str(". ");
+        msg.push_str(hint);
+    }
+    msg
 }
 
 /// Rewrite package and skin paths under any detected `install.root` to
@@ -492,6 +526,30 @@ mod tests {
             mix.sources["night"].skins[0],
             PathBuf::from("/games/UT2004/Textures/PlayerSkins.utx")
         );
+    }
+
+    #[test]
+    fn missing_game_file_names_the_file_and_where_to_get_it() {
+        let root = std::env::temp_dir().join(format!("unz-recipe-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("System")).unwrap();
+        let mut file = RecipeFile::parse(
+            r#"{"unrealizer_recipe":1,"kind":"weapon","meta":{"title":"W","games":["ut99"]},
+                "recipe":{"name":"W","base":"car",
+                  "sources":{"car":{"package":"ut99:System/UPak.u","class":"CARifle"}}}}"#,
+        )
+        .unwrap();
+        let installs = [GameInstall {
+            game: Game::Ut99,
+            root: root.clone(),
+        }];
+        let msg = resolve_paths(&mut file.clone(), Path::new("."), &installs)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("ut99:System/UPak.u"), "{msg}");
+        assert!(msg.contains("Unreal Gold"), "{msg}");
+        std::fs::write(root.join("System/UPak.u"), b"").unwrap();
+        resolve_paths(&mut file, Path::new("."), &installs).unwrap();
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

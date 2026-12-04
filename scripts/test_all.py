@@ -619,13 +619,18 @@ def step_recipes(c: Ctx) -> Result:
         return skip("no game installs found")
     out = c.work / "recipes"
     shutil.rmtree(out, ignore_errors=True)
-    failures, ok = [], 0
+    failures, ok, missing = [], 0, []
     game_dirs = sum((["--game-dir", str(p)] for p in c.games().values()), [])
     for recipe in sorted((ROOT / "docs" / "recipes" / "examples").glob("*.recipe.json")):
         name = recipe.name.removesuffix(".recipe.json")
         dest = out / name
         code = run([str(cli), "mix", str(recipe), "-o", str(dest), *game_dirs], c.logf(f"recipe-{name}"), timeout=600)
         gltfs = list(dest.rglob("*.gltf")) + list(dest.rglob("*.glb"))
+        if code and NEEDS_EXTRA.search(log_text := c.logf(f"recipe-{name}").read_text(errors="replace")):
+            # The install lacks an optional package (UPak.u for rocket-car):
+            # not a bug, so note it instead of failing every run.
+            missing.append(f"{name}: skipped, " + NEEDS_EXTRA.search(log_text).group(1).strip())
+            continue
         if code or not gltfs:
             msg = tail(c.logf(f"recipe-{name}"), 3).replace("\n", " | ")
             failures.append(f"{name}: " + (f"exit {code}: {msg}" if code else "no glTF written"))
@@ -633,7 +638,11 @@ def step_recipes(c: Ctx) -> Result:
             ok += 1
             c.artifacts.setdefault("gltf", []).extend(gltfs)
             c.artifacts.setdefault("recipe-gltf", []).extend(gltfs)
-    return Result("fail" if failures else "pass", f"{ok} recipe(s) mixed, {len(failures)} failed", failures)
+    summary = f"{ok} recipe(s) mixed, {len(failures)} failed" + (f", {len(missing)} skipped" if missing else "")
+    return Result("fail" if failures else "pass", summary, failures, notes=missing)
+
+
+NEEDS_EXTRA = re.compile(r"this recipe needs (\S+, which is not in your .*)")
 
 
 def gltf_validator() -> list[str] | None:

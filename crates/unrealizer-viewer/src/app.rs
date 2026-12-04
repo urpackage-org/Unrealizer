@@ -804,6 +804,21 @@ impl ViewerApp {
             .collect()
     }
 
+    /// Point the UnrealScript workspace at the game of the open package.
+    fn script_follow_selection(&mut self) {
+        use unrealizer_core::games::Game;
+        let Some(sel) = &self.selected else {
+            return;
+        };
+        let game = match loaders::file_family(&sel.path) {
+            "UT99" => Game::Ut99,
+            "UT2004" | "UT2004 / UC2" => Game::Ut2004,
+            "UT3" => Game::Ut3,
+            _ => return,
+        };
+        self.script.follow_game(game);
+    }
+
     /// What the viewer is showing, for the bug report (no pixel or mesh data).
     fn asset_snapshot(&self, probe: Option<String>) -> Option<AssetSnapshot> {
         let sel = self.selected.as_ref()?;
@@ -1068,7 +1083,12 @@ impl ViewerApp {
                     );
                     ui.add_space(12.0);
                     ui.selectable_value(&mut self.workspace, Workspace::Viewer, "👁 Viewer");
-                    ui.selectable_value(&mut self.workspace, Workspace::Script, "📜 UnrealScript");
+                    if ui
+                        .selectable_value(&mut self.workspace, Workspace::Script, "📜 UnrealScript")
+                        .clicked()
+                    {
+                        self.script_follow_selection();
+                    }
                     ui.add_space(12.0);
                     ui.menu_button("File", |ui| {
                         let can_print =

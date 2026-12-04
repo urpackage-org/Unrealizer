@@ -1,15 +1,23 @@
 //! Compiling with the game's own compiler: `ucc make` for UE1/UE2,
-//! `UT3.exe make` for UE3. Unrealizer never ships a compiler; it lays out
+//! `UT3.com make` for UE3. Unrealizer never ships a compiler; it lays out
 //! the mod the way the game expects, registers the package in the game's
 //! ini, runs the tool (through Wine on Linux/macOS, since the Steam builds
 //! are Windows-only) and turns its log into clickable diagnostics.
 //!
 //! The UE1/UE2 layout and `EditPackages` rule are long-documented modding
 //! practice; the UE3 user-folder layout follows UT3's documented mod setup.
-//! None of it has been run against a real install from this code yet.
+//!
+//! UT3 on Linux (checked against the Steam build under Proton Experimental):
+//! the game's sources and ini live in the Proton prefix's `steamuser`
+//! folder, so the compile has to run with that prefix and Proton's own Wine.
+//! System Wine on that prefix runs as `$USER`, reads a different Documents
+//! folder and upgrades the prefix. `UT3.exe` never exits after a commandlet
+//! and prints nothing; the console wrapper `UT3.com` prints the log and exits
+//! 0 on success, 1 on errors.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::games::{Game, GameInstall};
 
@@ -84,6 +92,8 @@ pub struct CompilePlan {
     pub compiler: PathBuf,
     pub launcher: Option<PathBuf>,
     pub args: Vec<String>,
+    /// Extra environment for the launcher (Proton's `WINEPREFIX` and libs).
+    pub env: Vec<(String, String)>,
     pub working_dir: PathBuf,
     /// Plain-language problems that stop the plan from running.
     pub problems: Vec<String>,
@@ -97,10 +107,20 @@ impl CompilePlan {
     /// The command line as the user would type it.
     pub fn command_line(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
-        if let Some(l) = &self.launcher {
-            parts.push(l.display().to_string());
+        let quote = |s: String| {
+            if s.contains(' ') {
+                format!("\"{s}\"")
+            } else {
+                s
+            }
+        };
+        for (k, v) in &self.env {
+            parts.push(format!("{k}={}", quote(v.clone())));
         }
-        parts.push(self.compiler.display().to_string());
+        if let Some(l) = &self.launcher {
+            parts.push(quote(l.display().to_string()));
+        }
+        parts.push(quote(self.compiler.display().to_string()));
         parts.extend(self.args.iter().cloned());
         parts.join(" ")
     }
@@ -115,8 +135,14 @@ pub fn plan(install: &GameInstall, package: &str) -> Result<CompilePlan, String>
     }
     let root = &install.root;
     let mut problems = Vec::new();
+    // UT3 under Proton: use the prefix the game itself runs in.
+    let proton = (install.game == Game::Ut3 && !cfg!(windows))
+        .then(|| proton_for(root))
+        .flatten();
     let launcher = if cfg!(windows) {
         None
+    } else if let Some(p) = &proton {
+        Some(p.wine.clone())
     } else {
         let wine = find_on_path("wine");
         wine.or_else(|| {
@@ -153,21 +179,28 @@ pub fn plan(install: &GameInstall, package: &str) -> Result<CompilePlan, String>
                 compiler,
                 launcher,
                 args: vec!["make".into()],
+                env: Vec::new(),
                 working_dir: system,
                 problems,
             }
         }
         Game::Ut3 => {
-            let user = ut3_user_dir(root).ok_or_else(|| {
+            let user = match &proton {
+                Some(p) => Some(p.prefix.join(UT3_DOCS_IN_PREFIX).join(UT3_USER_REL)),
+                None => ut3_user_dir(root),
+            }
+            .filter(|p| p.is_dir())
+            .ok_or_else(|| {
                 "Couldn't find UT3's user folder (My Games/Unreal Tournament 3/UTGame). Start the game once so it creates it."
                     .to_string()
             })?;
-            let compiler = root.join("Binaries").join("UT3.exe");
+            // UT3.com is the console build: it prints the log and exits.
+            // UT3.exe prints nothing and hangs after the commandlet ends.
+            let binaries = root.join("Binaries");
+            let compiler = find_file(&binaries, &["UT3.com", "ut3.com"])
+                .unwrap_or_else(|| binaries.join("UT3.com"));
             if !compiler.is_file() {
-                problems.push(format!(
-                    "No UT3.exe in {}.",
-                    root.join("Binaries").display()
-                ));
+                problems.push(format!("No UT3.com in {}.", binaries.display()));
             }
             CompilePlan {
                 game: install.game,
@@ -183,7 +216,8 @@ pub fn plan(install: &GameInstall, package: &str) -> Result<CompilePlan, String>
                 compiler,
                 launcher,
                 args: vec!["make".into(), "-unattended".into()],
-                working_dir: root.join("Binaries"),
+                env: proton.as_ref().map(Proton::env).unwrap_or_default(),
+                working_dir: binaries,
                 problems,
             }
         }
@@ -315,11 +349,11 @@ pub fn run(plan: &CompilePlan) -> std::io::Result<CompileResult> {
         }
         None => Command::new(&plan.compiler),
     };
-    let out = cmd
-        .args(&plan.args)
+    cmd.args(&plan.args)
         .current_dir(&plan.working_dir)
         .env("WINEDEBUG", "-all")
-        .output();
+        .envs(plan.env.iter().map(|(k, v)| (k, v)));
+    let out = output_with_timeout(cmd, COMPILE_TIMEOUT);
     let out = match out {
         Ok(o) => o,
         Err(e) => {
@@ -331,10 +365,16 @@ pub fn run(plan: &CompilePlan) -> std::io::Result<CompileResult> {
     };
     let mut log = String::from_utf8_lossy(&out.stdout).into_owned();
     log.push_str(&String::from_utf8_lossy(&out.stderr));
+    if out.timed_out {
+        log.push_str(&format!(
+            "\nUnrealizer stopped the compiler after {} minutes with no exit.\n",
+            COMPILE_TIMEOUT.as_secs() / 60
+        ));
+    }
     let diagnostics = parse_diagnostics(&log);
     let failed_text =
         log.to_ascii_lowercase().contains("failure") || log.contains("Compile aborted");
-    let success = out.status.success()
+    let success = out.success
         && plan.output.is_file()
         && !failed_text
         && !diagnostics.iter().any(|d| d.severity == Severity::Error);
@@ -347,6 +387,87 @@ pub fn run(plan: &CompilePlan) -> std::io::Result<CompileResult> {
         success,
         log,
         diagnostics,
+    })
+}
+
+/// Backstop for a compiler that never exits.
+const COMPILE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+struct RunOutput {
+    success: bool,
+    timed_out: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Run `cmd`, collecting its output, and kill it if it outlives `limit`.
+fn output_with_timeout(mut cmd: Command, limit: Duration) -> std::io::Result<RunOutput> {
+    use std::io::Read;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // Read on threads so a full pipe can't stall the compiler. Wine helpers
+    // (wineserver, a killed child's own children) can keep a pipe open after
+    // the process is gone, so results come back over a channel with a limit.
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let mut chunk = [0u8; 8192];
+                while let Ok(n) = p.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let _ = tx.send(Some(buf.clone()));
+                }
+            }
+            let _ = tx.send(None);
+        });
+        rx
+    };
+    let collect = |rx: std::sync::mpsc::Receiver<Option<Vec<u8>>>, deadline: Instant| {
+        let mut last = Vec::new();
+        while let Ok(Some(buf)) =
+            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            last = buf;
+        }
+        last
+    };
+    let out = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let err = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let start = Instant::now();
+    let (status, timed_out) = loop {
+        if let Some(status) = child.try_wait()? {
+            break (Some(status), false);
+        }
+        if start.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            break (None, true);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    Ok(RunOutput {
+        success: status.is_some_and(|s| s.success()),
+        timed_out,
+        stdout: collect(out, deadline),
+        stderr: collect(err, deadline),
     })
 }
 
@@ -368,7 +489,7 @@ pub fn parse_diagnostics(log: &str) -> Vec<Diagnostic> {
         let Ok(line_no) = after[..close].trim().parse::<usize>() else {
             continue;
         };
-        let file_start = line[..uc].rfind([' ', '\t']).map_or(0, |p| p + 1);
+        let file_start = path_start(&line[..uc]);
         let file = line[file_start..uc + 3].to_string();
         let class = file
             .rsplit(['\\', '/'])
@@ -389,15 +510,40 @@ pub fn parse_diagnostics(log: &str) -> Vec<Diagnostic> {
         } else {
             (Severity::Error, rest.to_string())
         };
-        out.push(Diagnostic {
+        let d = Diagnostic {
             severity,
             file,
             class,
             line: line_no,
             message,
-        });
+        };
+        // UT3 repeats every error in its closing summary.
+        if !out.contains(&d) {
+            out.push(d);
+        }
     }
     out
+}
+
+/// Where the `.uc` path starts in `head` (the line up to `.uc`). Paths can
+/// hold spaces (`Unreal Tournament 3`), so look for a drive letter or a
+/// rooted path first and only fall back to the last space.
+fn path_start(head: &str) -> usize {
+    let b = head.as_bytes();
+    let drive = (0..b.len().saturating_sub(2)).find(|&i| {
+        b[i].is_ascii_alphabetic()
+            && b[i + 1] == b':'
+            && matches!(b[i + 2], b'\\' | b'/')
+            && (i == 0 || b[i - 1].is_ascii_whitespace())
+    });
+    if let Some(i) = drive {
+        return i;
+    }
+    let rooted = (0..b.len()).find(|&i| b[i] == b'/' && (i == 0 || b[i - 1].is_ascii_whitespace()));
+    if let Some(i) = rooted {
+        return i;
+    }
+    head.rfind([' ', '\t']).map_or(0, |p| p + 1)
 }
 
 fn strip_word(rest: &str, rest_lower: &str, word: &str) -> Option<String> {
@@ -420,24 +566,112 @@ fn find_file(dir: &Path, names: &[&str]) -> Option<PathBuf> {
     names.iter().map(|n| dir.join(n)).find(|p| p.is_file())
 }
 
-/// `My Games/Unreal Tournament 3/UTGame`: Windows Documents, or the Proton
-/// prefix next to the Steam library on Linux.
+const UT3_USER_REL: &str = "My Games/Unreal Tournament 3/UTGame";
+const UT3_DOCS_IN_PREFIX: &str = "drive_c/users/steamuser/Documents";
+
+/// The Proton build and prefix Steam runs UT3 with.
+#[derive(Debug, Clone, PartialEq)]
+struct Proton {
+    /// `<Proton>/files` (or `dist` in older builds).
+    files: PathBuf,
+    wine: PathBuf,
+    /// `compatdata/13210/pfx`.
+    prefix: PathBuf,
+}
+
+impl Proton {
+    fn env(&self) -> Vec<(String, String)> {
+        let f = |p: &str| self.files.join(p).display().to_string();
+        vec![
+            ("WINEPREFIX".into(), self.prefix.display().to_string()),
+            (
+                "WINEDLLPATH".into(),
+                format!("{}:{}", f("lib/wine"), f("lib/vkd3d")),
+            ),
+            (
+                "LD_LIBRARY_PATH".into(),
+                format!("{}:{}", f("lib/x86_64-linux-gnu"), f("lib/i386-linux-gnu")),
+            ),
+        ]
+    }
+}
+
+/// Find UT3's Proton prefix next to its Steam library, and the Proton build
+/// it last ran with (from `compatdata/13210/config_info`, else any Proton in
+/// `steamapps/common`).
+fn proton_for(root: &Path) -> Option<Proton> {
+    // <library>/steamapps/common/Unreal Tournament 3 -> <library>/steamapps
+    let steamapps = root.parent()?.parent()?;
+    let compat = steamapps.join("compatdata").join(UT3_STEAM_APP_ID);
+    let prefix = compat.join("pfx");
+    if !prefix.is_dir() {
+        return None;
+    }
+    let wine_in = |files: &Path| {
+        let w = files.join("bin/wine");
+        w.is_file().then_some(w)
+    };
+    let from_config = std::fs::read_to_string(compat.join("config_info"))
+        .ok()
+        .and_then(|t| {
+            t.lines().filter(|l| l.starts_with('/')).find_map(|l| {
+                Path::new(l.trim())
+                    .ancestors()
+                    .find(|a| {
+                        matches!(
+                            a.file_name().and_then(|n| n.to_str()),
+                            Some("files" | "dist")
+                        ) && wine_in(a).is_some()
+                    })
+                    .map(Path::to_path_buf)
+            })
+        });
+    let files = from_config.or_else(|| {
+        let mut dirs: Vec<PathBuf> = std::fs::read_dir(steamapps.join("common"))
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("Proton"))
+            })
+            .collect();
+        dirs.sort();
+        dirs.iter()
+            .rev()
+            .flat_map(|d| [d.join("files"), d.join("dist")])
+            .find(|f| wine_in(f).is_some())
+    })?;
+    Some(Proton {
+        wine: wine_in(&files)?,
+        files,
+        prefix,
+    })
+}
+
+/// `My Games/Unreal Tournament 3/UTGame` outside Proton: Windows Documents,
+/// or the Documents folder of the Wine prefix plain `wine` uses.
 fn ut3_user_dir(root: &Path) -> Option<PathBuf> {
-    let rel = Path::new("My Games/Unreal Tournament 3/UTGame");
     let mut candidates = Vec::new();
     if let Some(profile) = std::env::var_os("USERPROFILE") {
-        candidates.push(PathBuf::from(profile).join("Documents").join(rel));
+        candidates.push(PathBuf::from(profile).join("Documents").join(UT3_USER_REL));
     }
-    // <library>/steamapps/common/Unreal Tournament 3 -> <library>/steamapps/compatdata/13210
-    if let Some(steamapps) = root.parent().and_then(Path::parent) {
-        candidates.push(
-            steamapps
-                .join("compatdata")
-                .join(UT3_STEAM_APP_ID)
-                .join("pfx/drive_c/users/steamuser/Documents")
-                .join(rel),
-        );
+    if !cfg!(windows) {
+        let prefix = std::env::var_os("WINEPREFIX")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".wine")));
+        if let (Some(prefix), Some(user)) = (prefix, std::env::var_os("USER")) {
+            candidates.push(
+                prefix
+                    .join("drive_c/users")
+                    .join(user)
+                    .join("Documents")
+                    .join(UT3_USER_REL),
+            );
+        }
     }
+    let _ = root;
     candidates.into_iter().find(|p| p.is_dir())
 }
 
@@ -462,6 +696,80 @@ mod tests {
         assert_eq!(d[1].message, "Unrecognized type 'Weapn'");
         assert_eq!(d[2].severity, Severity::Warning);
         assert_eq!(d[2].file, "/opt/mods/MyMod/Classes/X.uc");
+    }
+
+    #[test]
+    fn parses_ut3_log_with_spaces_and_summary_repeat() {
+        let log = "Z:\\home\\j\\Steam\\steamapps\\common\\Unreal Tournament 3\\Development\\Src\\TestMut\\Classes\\TestMut.uc(5) : Error, Bad or missing expression in '='\r\n\
+            Compile aborted due to errors.\r\n\
+            Warning/Error Summary\r\n\
+            ---------------------\r\n\
+            Z:\\home\\j\\Steam\\steamapps\\common\\Unreal Tournament 3\\Development\\Src\\TestMut\\Classes\\TestMut.uc(5) : Error, Bad or missing expression in '='\r\n\
+            Failure - 1 error(s), 0 warning(s)\r\n";
+        let d = parse_diagnostics(log);
+        assert_eq!(d.len(), 1);
+        assert!(d[0].file.starts_with("Z:\\home"));
+        assert!(d[0].file.contains("Unreal Tournament 3"));
+        assert_eq!(d[0].class, "TestMut");
+        assert_eq!(d[0].line, 5);
+        assert_eq!(d[0].message, "Bad or missing expression in '='");
+        let d = parse_diagnostics("Error: Z:\\UT3\\Src\\A\\Classes\\B.uc(2) : Error, x\n");
+        assert_eq!(d[0].file, "Z:\\UT3\\Src\\A\\Classes\\B.uc");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plans_ut3_under_proton() {
+        let base = std::env::temp_dir().join(format!("unrealizer-ut3-{}", std::process::id()));
+        let steamapps = base.join("steamapps");
+        let root = steamapps.join("common/Unreal Tournament 3");
+        let proton = steamapps.join("common/Proton - Experimental");
+        let compat = steamapps.join("compatdata").join(UT3_STEAM_APP_ID);
+        let user = compat
+            .join("pfx")
+            .join(UT3_DOCS_IN_PREFIX)
+            .join(UT3_USER_REL);
+        std::fs::create_dir_all(root.join("Binaries")).unwrap();
+        std::fs::create_dir_all(proton.join("files/bin")).unwrap();
+        std::fs::create_dir_all(proton.join("files/share/fonts")).unwrap();
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(root.join("Binaries/UT3.com"), b"").unwrap();
+        std::fs::write(root.join("Binaries/UT3.exe"), b"").unwrap();
+        std::fs::write(proton.join("files/bin/wine"), b"").unwrap();
+        std::fs::write(
+            compat.join("config_info"),
+            format!(
+                "experimental-11.0\n{}/\n",
+                proton.join("files/share/fonts").display()
+            ),
+        )
+        .unwrap();
+        let install = GameInstall {
+            game: Game::Ut3,
+            root: root.clone(),
+        };
+        let p = plan(&install, "MyMod").unwrap();
+        assert_eq!(p.compiler, root.join("Binaries/UT3.com"));
+        assert_eq!(p.launcher, Some(proton.join("files/bin/wine")));
+        assert_eq!(p.classes_dir, user.join("Src/MyMod/Classes"));
+        assert!(p
+            .env
+            .iter()
+            .any(|(k, v)| k == "WINEPREFIX" && Path::new(v) == compat.join("pfx")));
+        assert!(p.can_run(), "{:?}", p.problems);
+        assert!(p.command_line().contains("WINEPREFIX="));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_kills_a_hung_compiler() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo hi; sleep 30"]);
+        let out = output_with_timeout(cmd, Duration::from_millis(300)).unwrap();
+        assert!(out.timed_out);
+        assert!(!out.success);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hi");
     }
 
     #[test]

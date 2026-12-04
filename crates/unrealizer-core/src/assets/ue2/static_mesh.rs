@@ -306,6 +306,18 @@ fn materials_from_props(pkg: &Package, props: &[crate::assets::common::Ue12Prope
         return Vec::new();
     };
     let mut out = Vec::new();
+    if pkg.header.is_unreal2() {
+        // Unreal II writes each FStaticMeshMaterial natively, not as a tagged
+        // list: a one-byte flag (1 in every stock mesh) then the `Material`
+        // compact index.
+        for _ in 0..count.clamp(0, 256) {
+            let (Ok(_flag), Ok(material)) = (r.read_u8(), r.read_compact_index()) else {
+                break;
+            };
+            out.push(material);
+        }
+        return out;
+    }
     for _ in 0..count.clamp(0, 256) {
         let Ok(fields) = crate::assets::common::read_property_list_ue12(&mut r, pkg) else {
             break;
@@ -323,6 +335,26 @@ fn materials_from_props(pkg: &Package, props: &[crate::assets::common::Ue12Prope
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreal2_materials_are_a_flag_byte_then_a_material_index() {
+        let mut pkg =
+            Package::parse(&crate::package::build_minimal_ue1_package()).expect("fixture parses");
+        pkg.header.generation = crate::package::EngineGeneration::Ue2;
+        pkg.header.version = 110;
+        pkg.header.licensee_version = 2481;
+        // Unreal II AtlantisM.usx `Bed`-style list: 2 entries, imports 144 and 3.
+        let prop = crate::assets::common::Ue12Property {
+            name: "Materials".into(),
+            type_id: 9,
+            struct_name: None,
+            array_index: 0,
+            value: vec![0x02, 0x01, 0xd1, 0x02, 0x01, 0x84],
+            bool_value: false,
+            int32_indices: false,
+        };
+        assert_eq!(materials_from_props(&pkg, &[prop]), vec![-145, -4]);
+    }
 
     #[test]
     fn strips_to_lists_handles_strip_and_triangle_list_sections() {

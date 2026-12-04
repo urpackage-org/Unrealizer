@@ -206,6 +206,21 @@ impl ScriptEditor {
         }
     }
 
+    /// Switch to an install of `game` (the game of the package open in the
+    /// viewer), unless work in another game is already open here.
+    pub fn follow_game(&mut self, game: Game) {
+        let current = self.install.and_then(|i| self.installs.get(i));
+        if current.is_some_and(|i| i.game == game)
+            || !self.buffers.is_empty()
+            || !self.index.is_empty()
+        {
+            return;
+        }
+        if let Some(i) = self.installs.iter().position(|x| x.game == game) {
+            self.select_install(Some(i));
+        }
+    }
+
     fn select_install(&mut self, i: Option<usize>) {
         self.install = i;
         if let Some(inst) = i.and_then(|i| self.installs.get(i)) {

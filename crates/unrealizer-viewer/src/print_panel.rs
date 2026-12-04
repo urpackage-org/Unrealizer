@@ -151,8 +151,8 @@ impl PrintPanel {
             .clone()
             .or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
             .unwrap_or_else(|| "print".into());
-        self.output = path
-            .with_file_name(format!("{stem}-print.{}", self.format.extension()))
+        self.output = crate::prefs::user_output_dir("prints")
+            .join(format!("{stem}-print.{}", self.format.extension()))
             .display()
             .to_string();
         self.source = Some(source.clone());
@@ -267,6 +267,9 @@ impl PrintPanel {
         self.busy = Some("Writing the print file…");
         std::thread::spawn(move || {
             let result = (|| {
+                if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(dir)?;
+                }
                 let model = pose::load_posed(&gltf, &pose)?;
                 let (job, mut report) = unrealizer_print::prepare(model, &opts)?;
                 report.files = unrealizer_print::write::write(&job, &out, opts.color)?;

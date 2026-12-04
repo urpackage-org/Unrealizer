@@ -524,6 +524,14 @@ impl ViewerApp {
                 .as_ref()
                 .map(|rs| {
                     let info = rs.adapter.get_info();
+                    tracing::info!(
+                        "GPU: {} ({:?}, {:?}, driver {} {})",
+                        info.name,
+                        info.backend,
+                        info.device_type,
+                        info.driver,
+                        info.driver_info
+                    );
                     format!("{} ({:?})", info.name, info.backend)
                 })
                 .unwrap_or_else(|| "unknown".to_string()),
@@ -804,6 +812,21 @@ impl ViewerApp {
             .collect()
     }
 
+    /// Point the UnrealScript workspace at the game of the open package.
+    fn script_follow_selection(&mut self) {
+        use unrealizer_core::games::Game;
+        let Some(sel) = &self.selected else {
+            return;
+        };
+        let game = match loaders::file_family(&sel.path) {
+            "UT99" => Game::Ut99,
+            "UT2004" | "UT2004 / UC2" => Game::Ut2004,
+            "UT3" => Game::Ut3,
+            _ => return,
+        };
+        self.script.follow_game(game);
+    }
+
     /// What the viewer is showing, for the bug report (no pixel or mesh data).
     fn asset_snapshot(&self, probe: Option<String>) -> Option<AssetSnapshot> {
         let sel = self.selected.as_ref()?;
@@ -1068,7 +1091,12 @@ impl ViewerApp {
                     );
                     ui.add_space(12.0);
                     ui.selectable_value(&mut self.workspace, Workspace::Viewer, "👁 Viewer");
-                    ui.selectable_value(&mut self.workspace, Workspace::Script, "📜 UnrealScript");
+                    if ui
+                        .selectable_value(&mut self.workspace, Workspace::Script, "📜 UnrealScript")
+                        .clicked()
+                    {
+                        self.script_follow_selection();
+                    }
                     ui.add_space(12.0);
                     ui.menu_button("File", |ui| {
                         let can_print =
@@ -1314,10 +1342,14 @@ impl ViewerApp {
 
     fn content_browser(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // Side panels give way on small windows so the 3D view keeps at
+        // least about half the width.
+        let w = ctx.content_rect().width();
         egui::Panel::left("content_browser")
             .resizable(true)
-            .default_size(320.0)
-            .min_size(220.0)
+            .default_size((w * 0.22).clamp(180.0, 320.0))
+            .min_size(160.0)
+            .max_size((w * 0.22).max(160.0))
             .frame(theme::panel_frame())
             .show(ui, |ui| {
                 theme::panel_header(ui, "🗁", "Content Browser");
@@ -1450,10 +1482,12 @@ impl ViewerApp {
 
     fn details(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         self.refresh_thumbnails(&ui.ctx().clone());
+        let w = ui.ctx().content_rect().width();
         egui::Panel::right("details")
             .resizable(true)
-            .default_size(330.0)
-            .min_size(260.0)
+            .default_size((w * 0.23).clamp(200.0, 330.0))
+            .min_size(180.0)
+            .max_size((w * 0.25).max(180.0))
             .frame(theme::panel_frame())
             .show(ui, |ui| {
                 theme::header_frame().show(ui, |ui| {
@@ -2334,9 +2368,10 @@ fn draw_texture_view(
                     } else {
                         clean.as_str()
                     };
-                    let dest = std::env::current_dir()
-                        .unwrap_or_else(|_| std::env::temp_dir())
-                        .join(format!("{stem}.png"));
+                    let dest = crate::prefs::user_output_dir("exports").join(format!("{stem}.png"));
+                    if let Some(dir) = dest.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
                     match image::RgbaImage::from_raw(img.width, img.height, img.pixels.clone()) {
                         Some(buf) => match buf.save(&dest) {
                             Ok(()) => {
@@ -2487,9 +2522,10 @@ fn draw_audio_view(
                 } else {
                     av.audio.extension.as_str()
                 };
-                let dest = std::env::current_dir()
-                    .unwrap_or_else(|_| std::env::temp_dir())
-                    .join(format!("{stem}.{ext}"));
+                let dest = crate::prefs::user_output_dir("exports").join(format!("{stem}.{ext}"));
+                if let Some(dir) = dest.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
                 match std::fs::write(&dest, &av.audio.bytes) {
                     Ok(()) => logs.push((LogLevel::Ok, format!("Saved {}", dest.display()))),
                     Err(e) => logs.push((LogLevel::Error, format!("Save audio failed: {e}"))),

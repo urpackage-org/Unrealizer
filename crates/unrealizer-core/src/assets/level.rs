@@ -139,8 +139,23 @@ fn read_actor_with_light(
     for p in &props {
         apply_actor_prop(&mut a, None, p);
     }
+    if pkg.header.is_unreal2() {
+        a.draw_type = a.draw_type.map(unreal2_draw_type);
+    }
     let light = extract_light(&class, &a, &defaults, &props);
     Ok((a, light))
+}
+
+/// Unreal II's `EDrawType` inserts `DT_Custom` (8, particle systems) before
+/// `DT_StaticMesh`, so from 8 on its values run one past stock UE2. Map them
+/// onto the stock numbering `IrActor::draw_type` uses; `DT_Custom` has no
+/// stock value and nothing Unrealizer draws, so it becomes `DT_None`.
+fn unreal2_draw_type(t: u8) -> u8 {
+    match t {
+        0..=7 => t,
+        8 => 0,
+        _ => t - 1,
+    }
 }
 
 fn prop_float_or_byte(p: &Ue12Property) -> Option<f32> {
@@ -812,6 +827,14 @@ fn read_vector_array(r: &mut PkgReader<'_>) -> Result<Vec<[f32; 3]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreal2_draw_types_map_onto_stock_ue2() {
+        assert_eq!(unreal2_draw_type(2), 2); // DT_Mesh
+        assert_eq!(unreal2_draw_type(8), 0); // DT_Custom -> DT_None
+        assert_eq!(unreal2_draw_type(9), 8); // DT_StaticMesh
+        assert_eq!(unreal2_draw_type(13), 12); // DT_FluidSurface
+    }
 
     #[test]
     fn object_array_decodes_compact_and_int32_dynamic_arrays() {

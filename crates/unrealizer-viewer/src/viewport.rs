@@ -28,7 +28,7 @@ pub struct Viewport {
 impl Viewport {
     /// Frame the scene (UE "F").
     pub fn frame_scene(&mut self, scene: &Scene) {
-        if let Some((lo, hi)) = scene.bounds() {
+        if let Some((lo, hi)) = scene.frame_bounds() {
             self.camera.frame(lo, hi);
         }
     }

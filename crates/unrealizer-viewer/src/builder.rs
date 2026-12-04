@@ -256,7 +256,7 @@ pub struct CharacterBuilder {
 
 impl Default for CharacterBuilder {
     fn default() -> Self {
-        let out = std::env::current_dir().unwrap_or_default().join("mixes");
+        let out = crate::prefs::user_output_dir("mixes");
         let recipe = out.join("MyCharacter.recipe.json");
         CharacterBuilder {
             name: "MyCharacter".into(),

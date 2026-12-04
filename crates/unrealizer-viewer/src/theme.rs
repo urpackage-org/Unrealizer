@@ -267,7 +267,7 @@ pub fn family_color(family: &str) -> Color32 {
     if is_dark() {
         match family {
             "UT99" => Color32::from_rgb(0xB8, 0x86, 0x2E),
-            "UT2004 / UC2" => Color32::from_rgb(0x3E, 0x8E, 0xD0),
+            "UT2004" | "UC2" | "UT2004 / UC2" => Color32::from_rgb(0x3E, 0x8E, 0xD0),
             "UT3" => Color32::from_rgb(0xC0, 0x45, 0x3C),
             "UE4 / UE5" => Color32::from_rgb(0x8A, 0x63, 0xD2),
             "Unreal II" => Color32::from_rgb(0x2F, 0x9E, 0x8F),
@@ -282,7 +282,7 @@ pub fn family_color(family: &str) -> Color32 {
         // Darker saturated ink on light themes so badges stay crisp and readable.
         match family {
             "UT99" => Color32::from_rgb(0x8A, 0x5D, 0x0B),
-            "UT2004 / UC2" => Color32::from_rgb(0x16, 0x62, 0xA3),
+            "UT2004" | "UC2" | "UT2004 / UC2" => Color32::from_rgb(0x16, 0x62, 0xA3),
             "UT3" => Color32::from_rgb(0x9E, 0x26, 0x1E),
             "UE4 / UE5" => Color32::from_rgb(0x63, 0x3A, 0xB0),
             "Unreal II" => Color32::from_rgb(0x11, 0x74, 0x66),

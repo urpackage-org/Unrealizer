@@ -4,6 +4,14 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
+## Full asset sweep tooling (`test/full-asset-sweep`, 2026-12-03)
+
+- `scripts/sweep.py` now accounts for every export. Each one gets a row in an asset ledger (`ledger/<id>.jsonl`: pass, warn, fail or skipped, with the reason), and `report` adds `MATRIX.md` (game x asset class) and `assets.jsonl`. Test tooling only; the CLI is unchanged.
+- New checks: converted glTFs (no triangles, bad bounds, animations without keys, unresolved textures), a pose render of every mesh with a bone animation, tiny renders, transparent textures, silent or very short sounds, and music through `export-sound --all`.
+- New sources: `.umd` containers, Dreamcast GD-ROM `.cue` dumps (read straight from the track files), `--standalone` console disc trees, and loose console files (`.lin` / `.dat` linear maps, `.pvr`, `.adx`). `sweep.py all --sources <json>` runs every game `unrealizer support` lists and reports the ones with no files as not tested.
+- First runs: UT99 PC (274 packages, 719 renders, 3 minutes), UT99 Dreamcast from the 7z disc dump (257 meshes, 79 maps) and UT99 PS2 (388 textures, 56 maps): 0 failed meshes, maps or sounds; 1 Dreamcast `.PVR` did not decode.
+- **Limits**: `render` does not play UE1 vertex animation, so vertex meshes get no pose shot. UE3 `AnimSet` and UE4/UE5 `AnimSequence` packages are listed but not played (no mesh in the package). Texture size is not compared with the package. Paks get their ledger from batch's contents, not from an export list.
+
 ## v0.3.0 release (2026-12-03)
 
 - Version bumped to `0.3.0` with `scripts/release-prep.py bump`; ships the v0.3 refinements (Tracks 1-4) and the feature-freeze polish passes below. Synced to `urpackage/Unrealizer` through `release-prep.py public-sync`.

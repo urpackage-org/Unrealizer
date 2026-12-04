@@ -201,13 +201,11 @@ fn parse_skeletal_mesh_with(
         let _collapse_wedge = read_u16_tlazy(&mut r)?;
         let _f1c8 = read_u16_tlazy(&mut r)?;
 
-        // Some shipped packages strip the editable TLazyArrays (base mesh and
-        // LOD wedges/faces/influences); only LOD render data is left.
-        if wedges.is_empty() || force_lod_geometry {
-            if let Some(lod) = lod0 {
-                (points, wedges, triangles, influences) = lod_render_geometry(&lod);
-            }
-        }
+        (points, wedges, triangles, influences) = pick_geometry(
+            (points, wedges, triangles, influences),
+            lod0.as_ref(),
+            force_lod_geometry,
+        );
 
         build_mesh(
             export, skeleton, points, wedges, triangles, influences, materials, textures,
@@ -547,6 +545,27 @@ type BaseGeometry = (
     Vec<RawInfluence>,
 );
 
+/// The geometry to build the mesh from. Some shipped packages strip the
+/// editable TLazyArrays (base mesh and LOD wedges/faces/influences), so only
+/// LOD render data is left. Others (mod meshes such as Bloodworm's WormBaby
+/// or Unreal4Ever's Default) keep the base geometry but strip its influences,
+/// which leaves a mesh no animation can move: the LOD's weights are used then.
+fn pick_geometry(base: BaseGeometry, lod: Option<&LodRenderData>, force_lod: bool) -> BaseGeometry {
+    let Some(lod) = lod else {
+        return base;
+    };
+    if base.1.is_empty() || force_lod {
+        return lod_render_geometry(lod);
+    }
+    if base.3.is_empty() {
+        let from_lod = lod_render_geometry(lod);
+        if !from_lod.1.is_empty() && !from_lod.3.is_empty() {
+            return from_lod;
+        }
+    }
+    base
+}
+
 /// Rebuild base-mesh style points/wedges/triangles/influences (one point per
 /// render vertex) from LOD render data, as the engine draws it:
 /// smooth sections index the vertices the `SkinningStream` expands to, rigid
@@ -794,6 +813,40 @@ mod tests {
             first_face: first,
             num_faces,
         }
+    }
+
+    #[test]
+    fn base_mesh_without_weights_takes_the_lod_weights() {
+        let lod = LodRenderData {
+            skinning: vec![0x8000_0000 | (65535 << 12) | (2 * 6), 0, 0, 0xFFFF_FFFF],
+            skin_points: vec![vector(1.0, 2.0, 3.0)],
+            smooth_sections: vec![section(0, 0, 0, 1)],
+            rigid_sections: vec![],
+            smooth_indices: vec![0, 0, 0],
+            rigid_indices: vec![],
+            rigid_verts: vec![],
+        };
+        let unweighted = || {
+            let wedge = RawWedge {
+                i_vertex: 0,
+                u: 0.0,
+                v: 0.0,
+            };
+            (
+                vec![vector(9.0, 9.0, 9.0)],
+                vec![wedge],
+                Vec::new(),
+                Vec::new(),
+            )
+        };
+        let (_, wedges, _, influences) = pick_geometry(unweighted(), Some(&lod), false);
+        assert_eq!(wedges.len(), 1);
+        assert_eq!(influences.len(), 1);
+        assert_eq!(influences[0].bone_index, 2);
+        // No LOD to take weights from: keep the base mesh as it is.
+        let (points, _, _, influences) = pick_geometry(unweighted(), None, false);
+        assert_eq!(points, vec![vector(9.0, 9.0, 9.0)]);
+        assert!(influences.is_empty());
     }
 
     #[test]

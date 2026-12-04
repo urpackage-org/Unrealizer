@@ -304,17 +304,21 @@ class RunTests(unittest.TestCase):
         write(root / "Animations/Chars.ukx", j({
             "exports": [["MeshAnimation", "Anims"], ["SkeletalMesh", "Hero"], ["SkeletalMesh", "Frozen"],
                         ["SkeletalMesh", "Empty"], ["StaticMesh", "SavedEmpty"], ["Texture", "Skin"],
-                        ["Texture", "Gone"], ["FireTexture", "Flame"], ["Shader", "Shiny"], ["Sound", "Hit"],
+                        ["Texture", "Gone"], ["Texture", "Hollow"], ["FireTexture", "Flame"], ["Shader", "Shiny"], ["Sound", "Hit"],
                         ["Sound", "Quiet"], ["Music", "Song"], ["Music", "Mute"], ["Class", "Foo"],
                         ["Font", "F"], ["Font", "G"], ["Texture", "Default__Texture"]],
             "contents": {"skeletal_meshes": ["Hero", "Frozen", "Empty"], "static_meshes": ["SavedEmpty"],
-                         "textures": ["Skin", "Gone"], "sounds": ["Hit", "Quiet"], "music": ["Song", "Mute"],
+                         "textures": ["Skin", "Gone", "Hollow"], "sounds": ["Hit", "Quiet"], "music": ["Song", "Mute"],
                          "classes": 1},
             "outputs": {"meshes/Hero/Hero.gltf": "gltf", "meshes/Frozen/Frozen.gltf": "gltf",
                         "meshes/Empty/Empty.gltf": "gltf-empty", "textures/Skin.png": "texture",
                         "sounds/Hit.wav": "tone", "sounds/Quiet.wav": "wav"},
-            "problems": [{"summary": "Couldn't convert texture Gone.", "technical": "bad mip count 99"}],
+            "problems": [{"summary": "Couldn't convert texture Gone.", "technical": "bad mip count 99"},
+                         {"summary": "Couldn't convert texture Hollow.", "technical": "texture saved empty: its mips hold no pixel data (nothing to convert)"}],
         }))
+        write(root / "System/Effects.u", j({  # the editor's leftover MyLevel in a code package
+            "exports": [["Level", "MyLevel"]], "contents": {"maps": ["MyLevel"]}, "status": "failed",
+            "notes": ["BSP vert pool index 0 out of range"]}))
         write(root / "Music/Loose.ogg", "OggS....")
         return root
 
@@ -328,12 +332,13 @@ class RunTests(unittest.TestCase):
         self.assertEqual(status, {
             ("animation", "Anims"): "pass", ("skeletal_mesh", "Hero"): "pass", ("skeletal_mesh", "Frozen"): "warn",
             ("skeletal_mesh", "Empty"): "fail", ("static_mesh", "SavedEmpty"): "skipped", ("texture", "Skin"): "pass",
-            ("texture", "Gone"): "fail", ("texture", "Flame"): "skipped", ("material", "Shiny"): "skipped",
+            ("texture", "Gone"): "fail", ("texture", "Hollow"): "skipped", ("texture", "Flame"): "skipped", ("material", "Shiny"): "skipped",
             ("sound", "Hit"): "pass", ("sound", "Quiet"): "warn", ("music", "Song"): "pass", ("music", "Mute"): "fail",
             ("script", "Foo"): "skipped", ("other", "Font"): "skipped", ("music", "Loose"): "pass",
-            ("texture", "Default__Texture"): "skipped",
+            ("texture", "Default__Texture"): "skipped", ("map", "MyLevel"): "skipped",
         })
-        self.assertEqual(sum(r.get("n", 1) for r in rows), 18)  # 17 exports (2 fonts on one row) + the loose .ogg
+        self.assertIn("not a playable map", got["map", "MyLevel"][1])
+        self.assertEqual(sum(r.get("n", 1) for r in rows), 20)  # 19 exports (2 fonts on one row) + the loose .ogg
         self.assertEqual(got["skeletal_mesh", "Empty"][1], "no triangles")
         self.assertIn("same as the rest pose", got["skeletal_mesh", "Frozen"][1])
         self.assertIn("bad mip count", got["texture", "Gone"][1])
@@ -345,12 +350,13 @@ class RunTests(unittest.TestCase):
         self.assertEqual(r["ledger"]["skeletal_mesh"], {"pass": 1, "warn": 1, "fail": 1})
         ev = sweep.evaluate(r)
         cats = {c for c, _, _ in ev["fails"]}
-        self.assertEqual(cats, {"mesh-bad", "music-bad"})  # the saved-empty mesh is a note, not a failure
+        # the saved-empty mesh is a note, not a failure; Effects.u failed as a package (its level is skipped)
+        self.assertEqual(cats, {"mesh-bad", "music-bad", "package-failed"})
         self.assertTrue(any("saved empty" in w for w in ev["warns"]))
         self.sweep("report", str(self.out))
         self.assertEqual(len((self.out / "assets.jsonl").read_text().splitlines()), len(rows))
         md = (self.out / "MATRIX.md").read_text()
-        self.assertIn("| My Game | 1/1/1/0 | - | - | 0/0/0/1 | 1/0/0/0 | 1/0/1/2 | 0/0/0/1 | 1/1/0/0 | 2/0/1/0 |", md)
+        self.assertIn("| My Game | 1/1/1/0 | - | - | 0/0/0/1 | 1/0/0/0 | 1/0/1/3 | 0/0/0/1 | 1/1/0/0 | 2/0/1/0 |", md)
         self.assertIn("## Failures by cause", md)
 
     def test_ledger_falls_back_to_batch_contents_without_a_list(self) -> None:
@@ -369,6 +375,8 @@ class RunTests(unittest.TestCase):
             "Game/Hero.uasset": {"exports": [["SkeletalMesh", "Hero"]], "out": {"Game/Hero.gltf": "gltf"}},
             "Game/Weapons/Gun.uasset": {"exports": [["StaticMesh", "Gun"]], "out": {"Game/Weapons/Gun.gltf": "gltf"}},
             "Game/Skin.uasset": {"exports": [["Texture2D", "Skin"]], "out": {"Game/Skin.png": "solid"}},
+            "Game/Font.uasset": {"exports": [["Font", "Font"], ["Texture2D", "Font_PageA"], ["Texture2D", "Font_PageB"]],
+                                 "out": {"Game/Font.png": "solid", "Game/Font_Font_PageB.png": "solid"}},
             "Game/Hit.uasset": {"exports": [["SoundWave", "Hit"]], "out": {"Game/Hit.ogg": "ogg"}},
             "Game/Bad.uasset": {"exports": [["SoundWave", "Bad"]], "status": "failed", "notes": ["no readable payload"]},
             "Game/Walk.uasset": {"exports": [["AnimSequence", "Walk"]], "status": "nothing-to-convert"},
@@ -385,6 +393,8 @@ class RunTests(unittest.TestCase):
         self.assertEqual({k: v["status"] for k, v in got.items()}, {
             ("Hero.uasset", "skeletal_mesh", "Hero"): "pass", ("Gun.uasset", "static_mesh", "Gun"): "pass",
             ("Skin.uasset", "texture", "Skin"): "warn", ("Hit.uasset", "sound", "Hit"): "pass",
+            ("Font.uasset", "texture", "Font_PageA"): "warn", ("Font.uasset", "texture", "Font_PageB"): "warn",
+            ("Font.uasset", "other", "Font"): "skipped",
             ("Bad.uasset", "sound", "Bad"): "fail", ("Walk.uasset", "animation", "Walk"): "skipped",
             ("BP.uasset", "material", "M"): "skipped", ("BP.uasset", "other", "Blueprint"): "skipped",
             ("DM-A.umap", "map", "DM-A"): "pass", ("DM-A.umap", "other", "World"): "skipped",

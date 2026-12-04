@@ -39,8 +39,10 @@ embedded textures go into the map's `textures/`.
 From UE4/UE5 archives (`--game <Paks>`), each package writes one file next to
 its path: `<Package>.gltf`, `.png` or the sound. A font package with several
 `Texture2D` pages writes the first as `<Package>.png` and each other page as
-`<Package>_<Page>.png`. A package that only saves empty textures (no pixel
-data in any mip) is reported as "texture saved empty" with nothing to convert.
+`<Package>_<Page>.png`.
+
+A texture saved with no pixel data in any mip (Unreal II `U2.u` sprite frames)
+is reported as "texture saved empty": there is nothing to convert.
 
 ## Statuses
 

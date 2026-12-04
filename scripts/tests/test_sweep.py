@@ -304,16 +304,17 @@ class RunTests(unittest.TestCase):
         write(root / "Animations/Chars.ukx", j({
             "exports": [["MeshAnimation", "Anims"], ["SkeletalMesh", "Hero"], ["SkeletalMesh", "Frozen"],
                         ["SkeletalMesh", "Empty"], ["StaticMesh", "SavedEmpty"], ["Texture", "Skin"],
-                        ["Texture", "Gone"], ["FireTexture", "Flame"], ["Shader", "Shiny"], ["Sound", "Hit"],
+                        ["Texture", "Gone"], ["Texture", "Hollow"], ["FireTexture", "Flame"], ["Shader", "Shiny"], ["Sound", "Hit"],
                         ["Sound", "Quiet"], ["Music", "Song"], ["Music", "Mute"], ["Class", "Foo"],
                         ["Font", "F"], ["Font", "G"], ["Texture", "Default__Texture"]],
             "contents": {"skeletal_meshes": ["Hero", "Frozen", "Empty"], "static_meshes": ["SavedEmpty"],
-                         "textures": ["Skin", "Gone"], "sounds": ["Hit", "Quiet"], "music": ["Song", "Mute"],
+                         "textures": ["Skin", "Gone", "Hollow"], "sounds": ["Hit", "Quiet"], "music": ["Song", "Mute"],
                          "classes": 1},
             "outputs": {"meshes/Hero/Hero.gltf": "gltf", "meshes/Frozen/Frozen.gltf": "gltf",
                         "meshes/Empty/Empty.gltf": "gltf-empty", "textures/Skin.png": "texture",
                         "sounds/Hit.wav": "tone", "sounds/Quiet.wav": "wav"},
-            "problems": [{"summary": "Couldn't convert texture Gone.", "technical": "bad mip count 99"}],
+            "problems": [{"summary": "Couldn't convert texture Gone.", "technical": "bad mip count 99"},
+                         {"summary": "Couldn't convert texture Hollow.", "technical": "texture saved empty: its mips hold no pixel data (nothing to convert)"}],
         }))
         write(root / "Music/Loose.ogg", "OggS....")
         return root
@@ -328,12 +329,12 @@ class RunTests(unittest.TestCase):
         self.assertEqual(status, {
             ("animation", "Anims"): "pass", ("skeletal_mesh", "Hero"): "pass", ("skeletal_mesh", "Frozen"): "warn",
             ("skeletal_mesh", "Empty"): "fail", ("static_mesh", "SavedEmpty"): "skipped", ("texture", "Skin"): "pass",
-            ("texture", "Gone"): "fail", ("texture", "Flame"): "skipped", ("material", "Shiny"): "skipped",
+            ("texture", "Gone"): "fail", ("texture", "Hollow"): "skipped", ("texture", "Flame"): "skipped", ("material", "Shiny"): "skipped",
             ("sound", "Hit"): "pass", ("sound", "Quiet"): "warn", ("music", "Song"): "pass", ("music", "Mute"): "fail",
             ("script", "Foo"): "skipped", ("other", "Font"): "skipped", ("music", "Loose"): "pass",
             ("texture", "Default__Texture"): "skipped",
         })
-        self.assertEqual(sum(r.get("n", 1) for r in rows), 18)  # 17 exports (2 fonts on one row) + the loose .ogg
+        self.assertEqual(sum(r.get("n", 1) for r in rows), 19)  # 18 exports (2 fonts on one row) + the loose .ogg
         self.assertEqual(got["skeletal_mesh", "Empty"][1], "no triangles")
         self.assertIn("same as the rest pose", got["skeletal_mesh", "Frozen"][1])
         self.assertIn("bad mip count", got["texture", "Gone"][1])
@@ -350,7 +351,7 @@ class RunTests(unittest.TestCase):
         self.sweep("report", str(self.out))
         self.assertEqual(len((self.out / "assets.jsonl").read_text().splitlines()), len(rows))
         md = (self.out / "MATRIX.md").read_text()
-        self.assertIn("| My Game | 1/1/1/0 | - | - | 0/0/0/1 | 1/0/0/0 | 1/0/1/2 | 0/0/0/1 | 1/1/0/0 | 2/0/1/0 |", md)
+        self.assertIn("| My Game | 1/1/1/0 | - | - | 0/0/0/1 | 1/0/0/0 | 1/0/1/3 | 0/0/0/1 | 1/1/0/0 | 2/0/1/0 |", md)
         self.assertIn("## Failures by cause", md)
 
     def test_ledger_falls_back_to_batch_contents_without_a_list(self) -> None:

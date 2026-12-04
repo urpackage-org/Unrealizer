@@ -72,6 +72,19 @@ fn uc2_map_reads_actors_and_strip_static_meshes() {
 }
 
 #[test]
+fn uc2_dev_map_reads_bsp_with_dead_sphere() {
+    // A v128 UC2 development map: its BSP nodes still carry the 16-byte
+    // InclusiveSphereBound that UT2004 (also v128) dropped.
+    let Some(bytes) = asset("test_ninjaJumping.unr") else {
+        return;
+    };
+    let pkg = Package::parse(&bytes).unwrap();
+    assert_eq!(pkg.header.version, 128);
+    let lvl = level::read_level(&pkg, &bytes).unwrap();
+    assert!(!lvl.bsp.is_empty());
+}
+
+#[test]
 fn unreal2_textures_static_meshes_and_map() {
     let Some(bytes) = asset("Glands.utx") else {
         return;

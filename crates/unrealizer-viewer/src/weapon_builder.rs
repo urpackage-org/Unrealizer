@@ -818,7 +818,8 @@ impl WeaponBuilder {
         egui::CollapsingHeader::new(format!("Weapons ({})", self.sources.len()))
             .default_open(true)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                // Wraps instead of widening the panel on small windows.
+                ui.horizontal_wrapped(|ui| {
                     let (target, label) = selection_target(selection, "");
                     if ui
                         .add_enabled(target.is_some(), egui::Button::new(label))
@@ -855,7 +856,7 @@ impl WeaponBuilder {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.class_input)
                             .hint_text("Weapon class, e.g. RocketLauncher")
-                            .desired_width(200.0),
+                            .desired_width((ui.available_width() - 80.0).clamp(80.0, 200.0)),
                     );
                     let can = selection.is_some() && !self.class_input.trim().is_empty();
                     if ui
@@ -876,7 +877,11 @@ impl WeaponBuilder {
                     }
                 });
                 let mut remove = None;
+                // Size rows to what is visible, in case anything above made
+                // this ui wider than the panel.
+                let row_w = (ui.clip_rect().right() - ui.cursor().left()).max(120.0);
                 for (i, s) in self.sources.iter().enumerate() {
+                    ui.set_max_width(row_w);
                     ui.horizontal(|ui| {
                         if ui
                             .radio_value(&mut self.base, i, "")
@@ -905,8 +910,7 @@ impl WeaponBuilder {
                                         .truncate(),
                                     )
                                     .on_hover_text(format!(
-                                        "{}\nforward {}, up {}, muzzle from {}",
-                                        s.label,
+                                        "forward {}, up {}, muzzle from {}",
                                         s.analysis.frame.forward.label(),
                                         s.analysis.frame.up.label(),
                                         s.analysis.muzzle_from
@@ -929,6 +933,8 @@ impl WeaponBuilder {
         egui::CollapsingHeader::new("Parts")
             .default_open(true)
             .show(ui, |ui| {
+                // Combos shrink with the panel so ⚙ stays in view.
+                let combo_w = (ui.available_width() - 110.0).clamp(80.0, 142.0);
                 egui::Grid::new("weapon_parts")
                     .num_columns(3)
                     .striped(true)
@@ -951,7 +957,8 @@ impl WeaponBuilder {
                             };
                             egui::ComboBox::from_id_salt(("wpart", part as u8))
                                 .selected_text(text)
-                                .width(142.0)
+                                .width(combo_w)
+                                .truncate()
                                 .show_ui(ui, |ui| {
                                     for (i, s) in self.sources.iter().enumerate() {
                                         let tris = s
@@ -1042,7 +1049,7 @@ impl WeaponBuilder {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.projectile_class_input)
                             .hint_text("Projectile class, e.g. UPakRocket")
-                            .desired_width(200.0),
+                            .desired_width((ui.available_width() - 80.0).clamp(80.0, 200.0)),
                     );
                     let can = selection.is_some() && !self.projectile_class_input.trim().is_empty();
                     if ui
@@ -1119,6 +1126,7 @@ impl WeaponBuilder {
                             .collect()
                     })
                     .unwrap_or_default();
+                let fire_w = ui.available_width().clamp(80.0, 200.0);
                 for (row_index, row) in self.fire.iter_mut().enumerate() {
                     ui.label(
                         RichText::new(&row.mode)
@@ -1138,7 +1146,8 @@ impl WeaponBuilder {
                         .unwrap_or_else(|| own.clone());
                     egui::ComboBox::from_id_salt(("fire", row_index))
                         .selected_text(text)
-                        .width(200.0)
+                        .width(fire_w)
+                        .truncate()
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut row.projectile, None, own);
                             for (i, n) in names.iter().enumerate() {

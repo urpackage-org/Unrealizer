@@ -808,6 +808,8 @@ impl CharacterBuilder {
             egui::CollapsingHeader::new("Body parts")
                 .default_open(true)
                 .show(ui, |ui| {
+                    // Combos shrink with the panel so nothing runs off its edge.
+                    let combo_w = (ui.available_width() - 110.0).clamp(80.0, 136.0);
                     egui::Grid::new("regions")
                         .num_columns(3)
                         .striped(true)
@@ -822,7 +824,8 @@ impl CharacterBuilder {
                                     .map_or("", |s| s.closure.character.name.as_str());
                                 egui::ComboBox::from_id_salt(("region", region as u8))
                                     .selected_text(text)
-                                    .width(136.0)
+                                    .width(combo_w)
+                                    .truncate()
                                     .show_ui(ui, |ui| {
                                         for (i, s) in self.sources.iter().enumerate() {
                                             let tris = s

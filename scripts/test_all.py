@@ -133,6 +133,8 @@ def hash_tree_meta(path: Path | None, limit: int = 200_000) -> str:
     for dirpath, dirs, files in os.walk(path, followlinks=False):
         dirs.sort()
         for name in sorted(files):
+            if name.lower().endswith(".log"):  # games and ucc rewrite their logs on every start
+                continue
             p = Path(dirpath) / name
             with_stat = p.stat() if p.exists() else None
             h.update(f"{p.relative_to(path)}|{with_stat.st_size if with_stat else -1}|"
@@ -339,7 +341,8 @@ def test_env(c: Ctx) -> dict:
     icd = lavapipe_icd()
     if icd and c.args.tier_index >= 1:
         # The golden images come from lavapipe; compare on the same driver.
-        env |= {"UNREALIZER_GOLDEN": "1", "VK_ICD_FILENAMES": icd}
+        # WGPU_BACKEND=vulkan stops wgpu picking a real GPU through GL instead.
+        env |= {"UNREALIZER_GOLDEN": "1", "VK_ICD_FILENAMES": icd, "WGPU_BACKEND": "vulkan"}
     return env
 
 
@@ -666,8 +669,17 @@ def step_gltf(c: Ctx) -> Result:
     failures = [f"{Path(r['file']).relative_to(c.work) if Path(r['file']).is_relative_to(c.work) else r['file']}: "
                 f"{'; '.join(r.get('messages', [])[:2])}" for r in report if r.get("errors")]
     warn = sum(1 for r in report if r.get("warnings"))
+    # Files this run did not validate keep their last result, so they never count as fixed.
+    checked = {failure_file(f) for f in failures} | {
+        str(Path(r["file"]).relative_to(c.work)) if Path(r["file"]).is_relative_to(c.work) else r["file"] for r in report}
+    prev = c.prev.get("steps", {}).get("gltf-validate", {}).get("failures", [])
+    failures += [f for f in prev if failure_file(f) not in checked and (c.work / failure_file(f)).exists()]
     return Result("fail" if failures else "pass", f"{len(report)} file(s), {len(failures)} with errors, {warn} with warnings",
                   failures, {"files": len(report), "errors": len(failures)})
+
+
+def failure_file(failure: str) -> str:
+    return failure.split(": ", 1)[0]
 
 
 def blender_bin() -> str | None:
@@ -698,14 +710,17 @@ def step_blender(c: Ctx) -> Result:
 
 
 def ut2004_overlay(root: Path, dest: Path) -> None:
-    """A throwaway UT2004 install: real folders, files symlinked, ini files copied."""
+    """A throwaway UT2004 install: real folders and symlinked files, except the small
+    files ucc writes in place (ini, log, int, ucl, ...), which are copied so the real
+    install is never written to."""
     shutil.rmtree(dest, ignore_errors=True)
     for dirpath, dirs, files in os.walk(root):
         rel = Path(dirpath).relative_to(root)
         (dest / rel).mkdir(parents=True, exist_ok=True)
         for name in files:
             src, dst = Path(dirpath) / name, dest / rel / name
-            if name.lower().endswith(".ini"):
+            small_text = rel.parts[:1] == ("System",) and not name.lower().endswith((".u", ".dll", ".exe", ".so"))
+            if name.lower().endswith((".ini", ".log")) or (small_text and src.stat().st_size < 4 << 20):
                 shutil.copy2(src, dst)
             else:
                 os.symlink(src, dst)
@@ -780,8 +795,27 @@ def step_mod_sweep(c: Ctx) -> Result:
         return skip("no mod folder (--mods DIR or UNREALIZER_MODS)")
     cli = c.cli()
     root = c.games().get("ut2004")
-    sources = sorted(p for p in mods.iterdir() if not p.name.startswith("."))
-    out = c.work / "mod-sweep"
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import sweep  # noqa: E402
+
+    mod_files = sweep.ARCHIVE_EXT + sweep.UMOD_EXT
+    sources, ignored = [], []
+    for p in sorted(mods.iterdir()):
+        if p.name.startswith("."):
+            continue
+        # Old sweep output folders (results/, ledger/, sweep.json ...) are not mods.
+        if p.is_dir() and not any((p / x).exists() for x in ("results", "ledger", "sweep.json", "units.jsonl")) \
+                and p.name not in ("converted", "shots", "overlay", "work", "results", "ledger", "report-sheets"):
+            sources.append(p)
+        elif p.is_file() and p.suffix.lower() in mod_files:
+            sources.append(p)
+        else:
+            ignored.append(p.name)
+    if not sources:
+        return Result("fail", f"no mods found in {mods}", [f"no mod folders or archives in {mods}"],
+                      notes=[f"ignored: {', '.join(ignored[:20])}"] if ignored else [])
+    # One workspace per mod folder, so pointing --mods somewhere else never resumes the wrong run.
+    out = c.work / "mod-sweep" / hashlib.sha256(str(mods.resolve()).encode()).hexdigest()[:12]
     stamp = out / ".cli-hash"
     cli_hash = hash_file(cli) if cli else ""
     # Same binary as an unfinished run: carry on where it stopped. New binary: start over.
@@ -797,7 +831,8 @@ def step_mod_sweep(c: Ctx) -> Result:
         cmd.append("--resume")
     code = run(cmd, c.logf("mod-sweep"))
     res = sweep_result(c, "mod-sweep", out, code)
-    res.notes.insert(0, f"{len(sources)} mod(s) from {mods}" + (" (resumed)" if resume else ""))
+    res.notes.insert(0, f"{len(sources)} mod(s) from {mods}" + (" (resumed)" if resume else "")
+                     + (f"; not mods, left out: {', '.join(ignored[:10])}" if ignored else ""))
     return res
 
 

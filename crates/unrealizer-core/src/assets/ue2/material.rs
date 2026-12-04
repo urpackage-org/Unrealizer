@@ -508,7 +508,20 @@ fn eval_shader(
         5 => set_blend(&mut res.material, BlendMode::Additive),
         _ if alpha_test => set_blend(&mut res.material, BlendMode::Masked),
         _ if res.opacity_texture.is_some() => set_blend(&mut res.material, BlendMode::Translucent),
-        _ => {}
+        // OB_Normal with no Opacity is opaque in UE2 (`UShader::RequiresSorting`):
+        // the diffuse alpha is a specular mask, so don't inherit the texture's
+        // bAlphaTexture blend. A bMasked diffuse still cuts out.
+        _ => {
+            let masked = res.diffuse.as_ref().is_some_and(|t| t.masked);
+            set_blend(
+                &mut res.material,
+                if masked {
+                    BlendMode::Masked
+                } else {
+                    BlendMode::Opaque
+                },
+            );
+        }
     }
     if ob != 0 {
         summary += &format!(" OutputBlending={ob}");
@@ -1613,6 +1626,35 @@ mod tests {
         let res = run(b, s, 0).unwrap();
         let dtex = res.diffuse.unwrap();
         assert_eq!(dtex.name, "Bark__LeafShader__opacity");
+    }
+
+    #[test]
+    fn shader_ignores_diffuse_alpha_used_as_specular_mask() {
+        // Unreal4Ever weapon shaders: OB_Normal, no Opacity, diffuse with
+        // bAlphaTexture and mid alpha. UE2 draws these opaque.
+        let mut b = Builder::default();
+        let d = b.texture_quad(
+            "Gun",
+            [
+                [10, 20, 30, 40],
+                [10, 20, 30, 90],
+                [10, 20, 30, 140],
+                [10, 20, 30, 0],
+            ],
+            false,
+            true,
+            false,
+        );
+        let p = [b.obj("Diffuse", d)];
+        let s = b.mat("Shader", "GunShine", &p);
+        assert_eq!(run(b, s, 0).unwrap().material.blend_mode, BlendMode::Opaque);
+
+        // A bMasked diffuse keeps its cutout.
+        let mut b = Builder::default();
+        let d = b.texture_quad("Hand", [[1, 2, 3, 255]; 4], true, false, false);
+        let p = [b.obj("Diffuse", d)];
+        let s = b.mat("Shader", "HandShader", &p);
+        assert_eq!(run(b, s, 0).unwrap().material.blend_mode, BlendMode::Masked);
     }
 
     #[test]

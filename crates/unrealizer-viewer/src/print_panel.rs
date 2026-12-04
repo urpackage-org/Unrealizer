@@ -329,7 +329,11 @@ impl PrintPanel {
         if !self.open {
             return actions;
         }
-        let mut open = self.open;
+        // Esc closes the window like its × does.
+        let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && ctx.memory(|m| m.focused().is_none())
+            && !egui::Popup::is_any_open(ctx);
+        let mut open = self.open && !esc;
         egui::Window::new("⬇ 3D Print")
             .open(&mut open)
             .default_width(360.0)

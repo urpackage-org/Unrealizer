@@ -759,11 +759,16 @@ fn subject_facing(scene: &Scene) -> f32 {
         .iter()
         .find(|m| !m.backdrop)
         .map(|m| {
-            let x = m.transform.transform_vector3(Vec3::X);
-            x.y.atan2(x.x)
+            let f = m.transform.transform_vector3(MESH_FORWARD);
+            f.y.atan2(f.x)
         })
-        .unwrap_or(0.0)
+        .unwrap_or(MESH_FORWARD_YAW)
 }
+
+/// Unreal meshes face +Y in their own space (UE2 to UE5 characters and
+/// weapons; the game turns them a quarter to face the actor's +X).
+const MESH_FORWARD: Vec3 = Vec3::Y;
+const MESH_FORWARD_YAW: f32 = std::f32::consts::FRAC_PI_2;
 
 /// The camera for a shot preset, fitted to the subject at `aspect`.
 pub fn shot_camera(scene: &Scene, shot: &CameraShot, aspect: f32) -> OrbitCamera {
@@ -926,7 +931,7 @@ pub fn place_on_map(scene: &mut Scene, map: Arc<ViewMesh>, backdrop: &MapBackdro
     let floor = floor_below(&map, spot + Vec3::Z * 10.0).unwrap_or(spot.z - 40.0);
     let feet = Vec3::new((slo.x + shi.x) * 0.5, (slo.y + shi.y) * 0.5, slo.z);
     let xf = Mat4::from_translation(Vec3::new(spot.x, spot.y, floor) + Vec3::from(backdrop.offset))
-        * Mat4::from_rotation_z(yaw + backdrop.turn.to_radians())
+        * Mat4::from_rotation_z(yaw - MESH_FORWARD_YAW + backdrop.turn.to_radians())
         * Mat4::from_translation(-feet);
     scene.set_transform(0, xf);
     let starts = map.spawns.len();

@@ -809,7 +809,8 @@ impl CharacterBuilder {
                 .default_open(true)
                 .show(ui, |ui| {
                     // Combos shrink with the panel so nothing runs off its edge.
-                    let combo_w = (ui.available_width() - 110.0).clamp(80.0, 136.0);
+                    // 124 covers the widest label ("Right hand"), ⚙ and spacing.
+                    let combo_w = (ui.available_width() - 124.0).clamp(56.0, 136.0);
                     egui::Grid::new("regions")
                         .num_columns(3)
                         .striped(true)
@@ -880,7 +881,8 @@ impl CharacterBuilder {
                 });
 
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            // Wraps so "Live preview" moves under the button in a narrow panel.
+            ui.horizontal_wrapped(|ui| {
                 let build = egui::Button::new(
                     RichText::new("🔨 Build character").color(theme::text_bright()),
                 )
@@ -1042,7 +1044,8 @@ pub(crate) fn install_panel_ui(
                 ui.add(
                     egui::TextEdit::singleline(extra_install)
                         .hint_text("Game or UE5 project folder")
-                        .desired_width(ui.available_width() - 50.0),
+                        // Leave room for Add (about 40 px) plus item spacing.
+                        .desired_width(ui.available_width() - 64.0),
                 );
                 if ui.button("Add").clicked() {
                     let root = PathBuf::from(extra_install.trim());
@@ -1067,11 +1070,14 @@ pub(crate) fn install_panel_ui(
                 return;
             }
             for (i, inst) in installs.iter().enumerate() {
-                ui.radio_value(
-                    install_pick,
-                    Some(i),
-                    format!("{} · {}", inst.game.display_name(), inst.root.display()),
-                );
+                let label = format!("{} · {}", inst.game.display_name(), inst.root.display());
+                ui.scope(|ui| {
+                    // Install paths have long runs with no spaces that word
+                    // wrap cannot break; cut them and show the path on hover.
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    ui.radio_value(install_pick, Some(i), label.as_str())
+                        .on_hover_text(&label);
+                });
             }
             let Some(inst) = (*install_pick).and_then(|i| installs.get(i)).cloned() else {
                 return;

@@ -773,7 +773,8 @@ impl WeaponBuilder {
         if !self.sources.is_empty() {
             live_changed |= self.fire_ui(ui);
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            // Wraps so "Live preview" moves under the button in a narrow panel.
+            ui.horizontal_wrapped(|ui| {
                 let build =
                     egui::Button::new(RichText::new("🔨 Build weapon").color(theme::text_bright()))
                         .fill(theme::accent());
@@ -879,7 +880,9 @@ impl WeaponBuilder {
                 let mut remove = None;
                 // Size rows to what is visible, in case anything above made
                 // this ui wider than the panel.
-                let row_w = (ui.clip_rect().right() - ui.cursor().left()).max(120.0);
+                let row_w = (ui.clip_rect().right() - ui.cursor().left())
+                    .min(ui.available_width())
+                    .max(120.0);
                 for (i, s) in self.sources.iter().enumerate() {
                     ui.set_max_width(row_w);
                     ui.horizontal(|ui| {
@@ -933,8 +936,9 @@ impl WeaponBuilder {
         egui::CollapsingHeader::new("Parts")
             .default_open(true)
             .show(ui, |ui| {
-                // Combos shrink with the panel so ⚙ stays in view.
-                let combo_w = (ui.available_width() - 110.0).clamp(80.0, 142.0);
+                // Combos shrink with the panel so ⚙ stays in view; 118 covers the
+                // widest label ("Magazine"), ⚙ and spacing.
+                let combo_w = (ui.available_width() - 118.0).clamp(56.0, 142.0);
                 egui::Grid::new("weapon_parts")
                     .num_columns(3)
                     .striped(true)
@@ -1195,16 +1199,21 @@ impl WeaponBuilder {
                             .iter()
                             .map(|(k, v)| format!("{k} {v}"))
                             .collect();
-                        ui.label(
-                            RichText::new(format!(
-                                "{}: {} · {}",
-                                m.mode,
-                                m.projectile_class
-                                    .clone()
-                                    .unwrap_or_else(|| "instant hit".into()),
-                                props.join(", ")
-                            ))
-                            .size(11.0),
+                        // Long tokens like "collision_radius" must still
+                        // wrap, or the panel scrolls sideways.
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{}: {} · {}",
+                                    m.mode,
+                                    m.projectile_class
+                                        .clone()
+                                        .unwrap_or_else(|| "instant hit".into()),
+                                    props.join(", ")
+                                ))
+                                .size(11.0),
+                            )
+                            .wrap(),
                         );
                     }
                     for d in &w.closure.report.decisions {

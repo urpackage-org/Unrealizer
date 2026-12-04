@@ -290,6 +290,9 @@ pub fn install_panic_hook() {
             .location()
             .map(|l| format!("{}:{}", l.file(), l.line()))
             .unwrap_or_else(|| "<unknown>".to_string());
+        if crate::gpu_guard::is_gpu_panic(&location, &message) {
+            crate::gpu_guard::mark_gpu_failure();
+        }
         let thread = std::thread::current();
         let backtrace = std::backtrace::Backtrace::force_capture().to_string();
         let block = format_crash_block(

@@ -467,6 +467,8 @@ pub struct ViewerApp {
     update_dismissed: bool,
     /// Short status text and the time (seconds since start) it was set.
     update_status: Option<(String, f32)>,
+    /// Close after this many rendered frames (startup smoke test).
+    smoke_frames: Option<u64>,
 }
 
 impl ViewerApp {
@@ -532,6 +534,12 @@ impl ViewerApp {
                         info.driver,
                         info.driver_info
                     );
+                    // Without this, a lost device only shows up later as a
+                    // confusing "Buffer ... is invalid" panic.
+                    rs.device.set_device_lost_callback(|reason, message| {
+                        crate::gpu_guard::mark_gpu_failure();
+                        tracing::error!("GPU device lost ({reason:?}): {message}");
+                    });
                     format!("{} ({:?})", info.name, info.backend)
                 })
                 .unwrap_or_else(|| "unknown".to_string()),
@@ -542,8 +550,15 @@ impl ViewerApp {
             update_available: None,
             update_dismissed: false,
             update_status: None,
+            smoke_frames: crate::gpu_guard::smoke_frames(),
         };
         app.log(LogLevel::Info, "Unrealizer viewer ready".into());
+        if crate::gpu_guard::is_fallback_session() {
+            app.log(
+                LogLevel::Warn,
+                "The graphics driver stopped responding, so Unrealizer restarted using OpenGL. Help › Report a Problem… has the details.".into(),
+            );
+        }
         if app.last_crash.is_some() {
             app.log(
                 LogLevel::Warn,
@@ -2184,6 +2199,17 @@ impl ViewerApp {
 impl eframe::App for ViewerApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if let Some(n) = self.smoke_frames {
+            ctx.request_repaint();
+            if self.viewport.rendered_frames() >= n {
+                tracing::info!(
+                    "Smoke test passed: {n} frames rendered on {}",
+                    self.gpu_adapter
+                );
+                self.smoke_frames = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
         self.poll_loads(&ctx);
         self.poll_update();
         self.restore_after_map();

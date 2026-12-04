@@ -525,6 +525,17 @@ def build_overlay(dest: Path, game_root: Path | None, mod_roots: list[Path], fol
 # ---------------------------------------------------------------------------
 
 
+def written(path: Path, tries: int = 3) -> bool:
+    """True when another process has just written `path`. NFS can still say "no such file"
+    for a moment after we removed the old one: retry."""
+    for k in range(tries):
+        if path.exists():
+            return True
+        if k < tries - 1:
+            time.sleep(0.5)
+    return False
+
+
 def open_image(path: Path, tries: int = 3):
     """Open and decode an image. A file just written over NFS can read short: retry."""
     for k in range(tries):
@@ -1111,7 +1122,7 @@ class Sweep:
                     png.unlink(missing_ok=True)
                     rc, text, _ = self.run(self.cli + ["render", str(gltf), "-o", str(png), "--width", "640", "--height", "480",
                                                        "--transparent", "--shot", "three-quarter"], a.timeout)
-                    if rc != 0 or not png.exists():
+                    if rc != 0 or not written(png):
                         rec |= {"status": "fail", "reason": "render: " + why(rc, text)}
                     else:
                         rec["render"] = str(png)
@@ -1126,7 +1137,7 @@ class Sweep:
             target = dest.with_suffix(".png" if cls == "texture" else ".wav")
             target.parent.mkdir(parents=True, exist_ok=True)
             rc, text, _ = self.run(self.cli + ["export-texture" if cls == "texture" else "export-sound", str(f), "-o", str(target)], a.timeout)
-            if rc != 0 or not target.exists():
+            if rc != 0 or not written(target):
                 rec |= {"status": "fail", "reason": "export: " + why(rc, text)}
             elif cls == "texture" and HAS_PIL:
                 try:
@@ -1209,7 +1220,7 @@ class Sweep:
                  "rc": rc, "seconds": round(dt, 2)}
             if pose:
                 r["anim"] = pose[0]
-            if rc != 0 or not png.exists():
+            if rc != 0 or not written(png):
                 r["error"] = ("timed out after %ss" % a.timeout) if rc == "timeout" else (log_text[-400:] or f"rc={rc}, no image")
             else:
                 try:

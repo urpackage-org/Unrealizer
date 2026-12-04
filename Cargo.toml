@@ -15,3 +15,21 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 flate2 = "1"
 clap = { version = "4", features = ["derive"] }
+
+# Faster edit-test loop: dependencies are built optimised once (image decoding,
+# compression and wgpu run several times faster in tests), workspace crates
+# stay quick to rebuild, and debug info is trimmed to line tables.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+# Optimised CLI for sweeps and local test runs: like release, but incremental
+# and with parallel codegen, so a rebuild after a small change takes seconds.
+[profile.sweep]
+inherits = "release"
+incremental = true
+codegen-units = 256
+debug = false

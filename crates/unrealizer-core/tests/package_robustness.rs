@@ -7,102 +7,20 @@
 //! in memory against the documented format layout — the same approach as
 //! `synthetic_packages.rs`.
 
-use unrealizer_core::binary::BinaryWriter;
-use unrealizer_core::package::compact_index::write_compact_index;
-use unrealizer_core::package::primitives::write_fstring_compact;
-use unrealizer_core::package::{EngineGeneration, Package, PACKAGE_FILE_TAG};
+use unrealizer_core::package::{EngineGeneration, Package};
 
-/// Builds a minimal UE1/UE2/UE3 package. `is_ue3` selects the UE3 tail
-/// (depends offset, engine/cooker versions, compression flags, chunk count)
-/// plus the 64-bit object flags and archetype field on the export entry.
-///
-/// Table order is header -> imports -> names -> exports; the compact-index
-/// readers seek to each table by absolute offset, so the order is arbitrary.
 fn build_compact_package(
     version: u16,
     is_ue3: bool,
     class_name: &str,
     object_name: &str,
 ) -> Vec<u8> {
-    let names = ["None", "Core", "Class", class_name, object_name];
-
-    let mut w = BinaryWriter::new();
-    w.write_u32(PACKAGE_FILE_TAG);
-    w.write_u16(version);
-    w.write_u16(0); // licensee
-    if is_ue3 {
-        write_fstring_compact(&mut w, "None"); // (pre-validation UE3 layout)
-    }
-    w.write_u32(0); // package flags
-    w.write_i32(names.len() as i32); // name count
-    let name_offset_pos = w.position();
-    w.write_i32(0); // name offset (patched)
-    w.write_i32(1); // export count
-    let export_offset_pos = w.position();
-    w.write_i32(0); // export offset (patched)
-    w.write_i32(1); // import count
-    let import_offset_pos = w.position();
-    w.write_i32(0); // import offset (patched)
-
-    // Tail: UE1/UE2 (>= 68) GUID + generation count; UE3 keeps the
-    // pre-validation depends-offset + guid + generations + engine fields.
-    if is_ue3 {
-        w.write_i32(0); // depends offset
-    }
-    w.write_u32(0); // guid
-    w.write_u32(0);
-    w.write_u32(0);
-    w.write_u32(0);
-    w.write_i32(0); // generation count
-    if is_ue3 {
-        w.write_i32(0); // engine version
-        w.write_i32(0); // cooker version
-        w.write_u32(0); // compression flags
-        w.write_i32(0); // chunk count
-    }
-
-    let import_offset = w.position();
-    write_compact_index(&mut w, 1); // class_package -> "Core"
-    write_compact_index(&mut w, 2); // class_name -> "Class"
-    if is_ue3 {
-        write_compact_index(&mut w, 0); // outer -> null (pre-validation UE3)
-    } else {
-        w.write_i32(0); // outer -> null (plain int32 PackageIndex)
-    }
-    write_compact_index(&mut w, 3); // object_name -> class_name
-
-    let name_offset = w.position();
-    for name in names {
-        write_fstring_compact(&mut w, name);
-        if is_ue3 {
-            w.write_u64(0); // UE3 >= 322: 64-bit object flags
-        } else {
-            w.write_u32(0); // UE1/UE2: 32-bit object flags
-        }
-    }
-
-    let export_offset = w.position();
-    write_compact_index(&mut w, -1); // class -> import 0
-    write_compact_index(&mut w, 0); // super -> null
-    if is_ue3 {
-        write_compact_index(&mut w, 0); // outer -> null (pre-validation UE3)
-    } else {
-        w.write_i32(0); // outer -> null (plain int32 PackageIndex)
-    }
-    write_compact_index(&mut w, 4); // object_name -> object_name
-    if is_ue3 {
-        write_compact_index(&mut w, 0); // archetype (UE3 >= 241)
-        w.write_u64(0); // 64-bit object flags
-    } else {
-        w.write_u32(0); // 32-bit object flags
-    }
-    write_compact_index(&mut w, 0); // serial size (0 -> no serial offset)
-
-    w.patch_bytes(name_offset_pos, &(name_offset as i32).to_le_bytes());
-    w.patch_bytes(export_offset_pos, &(export_offset as i32).to_le_bytes());
-    w.patch_bytes(import_offset_pos, &(import_offset as i32).to_le_bytes());
-
-    w.into_bytes()
+    unrealizer_core::package::fixtures::minimal_compact_package(
+        version,
+        is_ue3,
+        class_name,
+        object_name,
+    )
 }
 
 /// Builds a minimal UE4/UE5 package with the exact version-gated summary,

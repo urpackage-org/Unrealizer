@@ -28,3 +28,55 @@ pub fn test_asset(manifest_dir: &str, rel: &str) -> Option<PathBuf> {
     let candidate = test_assets_dir(manifest_dir)?.join(rel);
     candidate.exists().then_some(candidate)
 }
+
+/// Fuzzing entry points, shared by the cargo-fuzz targets in `fuzz/` and the
+/// stable `fuzz_smoke` test. Each one feeds arbitrary bytes through the same
+/// readers the CLI uses. The contract: any input returns, none panics.
+pub mod fuzz {
+    use crate::assets::{level, sound, texture, ue1, ue2, ue3};
+    use crate::package::{EngineGeneration, Package};
+
+    /// Parse a package, then run every asset reader that applies to its
+    /// engine generation: textures, sounds, meshes and the level.
+    pub fn package(data: &[u8]) {
+        let Ok(pkg) = Package::parse(data) else {
+            return;
+        };
+        let _ = crate::diagnose::export_kinds(&pkg);
+        let _ = crate::diagnose::dependencies(&pkg);
+        let _ = texture::read_all_textures(&pkg, data);
+        for i in sound::sound_exports(&pkg) {
+            let _ = sound::read_sound_export(&pkg, i, data, None);
+        }
+        match pkg.header.generation {
+            EngineGeneration::Ue1 => {
+                let _ = ue1::read_skeletal_mesh(&pkg, data);
+                let _ = level::read_level(&pkg, data);
+            }
+            EngineGeneration::Ue2 => {
+                let _ = ue2::read_skeletal_mesh(&pkg, data);
+                let _ = ue2::read_static_mesh(&pkg, data);
+                let _ = level::read_level(&pkg, data);
+            }
+            EngineGeneration::Ue3 => {
+                let _ = ue3::read_skeletal_mesh(&pkg, data);
+                let _ = ue3::level::read_level(&pkg, data);
+            }
+            EngineGeneration::Ue4 | EngineGeneration::Ue5 => {}
+        }
+    }
+
+    /// Containers and loose console files: UMOD, Golem, linear-load
+    /// streams, PVR textures, ADX/AICA/WAV sounds and `.uz2`.
+    pub fn containers(data: &[u8]) {
+        let _ = crate::archive::umod::read_umod(data);
+        let _ = crate::assets::golem::GolemFile::parse(data);
+        let _ = crate::assets::linear::inspect_linear(data);
+        let _ = crate::assets::linear::decompress_linear(data);
+        let _ = crate::codecs::texture::pvr::decode_pvr(data);
+        let _ = crate::codecs::audio::adx_to_wav(data);
+        let _ = crate::codecs::audio::decode_aica_wav(data);
+        let _ = crate::codecs::audio::parse_wav(data);
+        let _ = crate::compression::uz2::decompress(data);
+    }
+}

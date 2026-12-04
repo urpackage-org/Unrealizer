@@ -707,3 +707,23 @@ UnWheel `hipRoofWall`), which the sweep should score as notes, and 5 "cannot ide
 the PNG was valid on re-read (checked while still being written to NFS). Only two of the 25 were re-checked
 by hand. GitHub note: a `pull_request` CI run can start minutes late; `gh workflow run ci.yml --ref <branch>`
 gives a run on the same commit right away.
+
+## Full asset sweep tooling, 2026-12-03
+
+- A redump Dreamcast GD-ROM (`.cue` with one `.bin` per track) can be read without
+  a disc tool: the high-density area starts at sector 45000, each track file
+  follows the one before it, a MODE1/2352 sector holds 2048 data bytes after a
+  16-byte header, and the ISO 9660 volume descriptor is at sector 45016. File
+  extents in the directory records are absolute sector numbers. UT99 Dreamcast
+  extracted this way gives 864 files (`BOTPACK.U`, 86 `.DAT`, 88 `.PVR`, 325 `.ADX`).
+- `unrealizer batch` does not pick up linear-load streams or loose console files.
+  `scan` says "linear-load map stream" for the ones that hold a map;
+  `convert <file> --to gltf` converts those, and `render` takes the written glTF
+  (`render` on the `.lin` / `.DAT` itself fails on the package tag).
+- `render --anim` plays bone animation only. A UE1 vertex mesh loads with
+  "0 animations", from the package and from its converted glTF alike, though the
+  glTF carries one morph-weight animation per sequence.
+- `batch` exits 1 with "no Unreal packages found" on a folder that holds only
+  loose files (the PS2 disc root, an unpacked `PSX2LINS.UMD`).
+- A full UT99 install takes about 3 minutes through the sweep (batch 131 s, 719
+  renders in under a minute, 8 jobs).

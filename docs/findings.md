@@ -708,6 +708,12 @@ the PNG was valid on re-read (checked while still being written to NFS). Only tw
 by hand. GitHub note: a `pull_request` CI run can start minutes late; `gh workflow run ci.yml --ref <branch>`
 gives a run on the same commit right away.
 
+**The 7 FAILs re-checked (2026-12-04, v0.3.4, offscreen):** all 7 pass with warnings (794 packages, 5,561
+renders, 0 failures). The empty meshes are really empty: UT2004 stores source triangles after the render
+streams (`kDOPNodes[32 B]`, `kDOPCollisionFaces[8 B]`, then `TLazyArray<FStaticMeshTriangle>`, which UEViewer
+skips), and e.g. utxmp `XMPM.MCDBX_force_col` and UnWheel `tower5` have 0 there too. `batch` now records a
+"saved empty" asset as a note, not a problem, so such packages count as fully converted.
+
 ## Full asset sweep tooling, 2026-12-03
 
 - A redump Dreamcast GD-ROM (`.cue` with one `.bin` per track) can be read without

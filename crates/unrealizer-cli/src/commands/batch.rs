@@ -1124,6 +1124,11 @@ fn convert_items(
 fn item(result: &mut WorkerResult, what: &str, f: impl FnOnce() -> anyhow::Result<()>) {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(Ok(())) => {}
+        // The package itself holds an empty asset (e.g. a StaticMesh saved
+        // with no triangles): nothing to convert, so a note, not a problem.
+        Ok(Err(e)) if format!("{e:#}").contains("saved empty") => result.notes.push(format!(
+            "{what} is saved empty in the package (nothing to convert)."
+        )),
         Ok(Err(e)) => result.problems.push(WorkerProblem {
             summary: format!("Couldn't convert {what}."),
             technical: Some(format!("{e:#}")),
@@ -1176,6 +1181,24 @@ mod tests {
         assert_eq!(
             error_text(stderr).unwrap(),
             "failed to load mesh closure / bad bone count"
+        );
+    }
+
+    #[test]
+    fn saved_empty_assets_are_notes_not_problems() {
+        let mut result = WorkerResult::default();
+        item(&mut result, "static mesh Empty", || {
+            anyhow::bail!("empty static mesh: UE2 StaticMesh Empty has no vertices or triangles (saved empty, nothing to convert)")
+        });
+        item(&mut result, "static mesh Broken", || {
+            anyhow::bail!("bad layout")
+        });
+        assert_eq!(result.notes.len(), 1, "{:?}", result.notes);
+        assert!(result.notes[0].contains("static mesh Empty"));
+        assert_eq!(result.problems.len(), 1);
+        assert_eq!(
+            result.problems[0].summary,
+            "Couldn't convert static mesh Broken."
         );
     }
 

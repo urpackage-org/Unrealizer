@@ -177,6 +177,16 @@ impl SlotTexture {
     }
 }
 
+/// A texture name `ucc make` keeps as is: UE2 names hold at most 63
+/// characters (`NAME_SIZE` 64 with the terminator) and longer ones are cut,
+/// which breaks references to the full name (e.g. UT3's
+/// `T_CH_Krall_MHead01_D01_V01_SK1__MI_CH_Krall_MHead01_V01__opacity`).
+fn import_name(raw: &str) -> String {
+    let mut name = super::sanitize_name(raw);
+    name.truncate(63);
+    name
+}
+
 /// All install files for `closure` as UT2004 character `name` (already
 /// sanitized), keyed by path relative to the UT2004 folder. Skins found in
 /// `stock` are referenced; the rest are imported from TGAs.
@@ -203,7 +213,7 @@ pub fn character_files(
         all_slots.push(match (named, tex) {
             (Some(n), _) if stock.player_skins.contains(&n) => SlotTexture::Stock(n),
             (_, Some(t)) => match encode_tga(t) {
-                Some(tga) => SlotTexture::Imported(t.name.clone(), tga),
+                Some(tga) => SlotTexture::Imported(import_name(&t.name), tga),
                 None => SlotTexture::None,
             },
             (Some(n), None) if !n.starts_with('<') => SlotTexture::Stock(n),
@@ -358,7 +368,8 @@ pub fn character_files(
     // Player record. Skins[0]/[1] come from BodySkin/FaceSkin; the other
     // slots keep the defaults the import script set.
     let skin_ref = |i: usize| match slots.get(i) {
-        Some(SlotTexture::Imported(t, _)) => Some(format!("{name}.{t}")),
+        // Imported skins sit in the `Skins` group (`GROUP=Skins` above).
+        Some(SlotTexture::Imported(t, _)) => Some(format!("{name}.Skins.{t}")),
         Some(SlotTexture::Stock(t)) => Some(format!("PlayerSkins.{t}")),
         _ => None,
     };
@@ -885,7 +896,7 @@ mod tests {
             "[Public]\r\nPlayer=(DefaultName=\"NightMerc\",Mesh=NightMerc.NightMercMesh,"
         ));
         assert!(upl.contains(
-            "BodySkin=PlayerSkins.MercFemaleBBodyA,FaceSkin=NightMerc.EgyptFemaleAHeadA"
+            "BodySkin=PlayerSkins.MercFemaleBBodyA,FaceSkin=NightMerc.Skins.EgyptFemaleAHeadA"
         ));
         assert!(upl.contains("Sex=Female"));
         assert!(upl.contains(",Portrait=PlayerPictures.cEgyptFemaleA,"));
@@ -898,6 +909,14 @@ mod tests {
         let tga = &files[&PathBuf::from("NightMerc/Textures/EgyptFemaleAHeadA.tga")];
         assert_eq!(tga.len(), 18 + 8);
         assert_eq!(&tga[18..22], &[3, 2, 1, 4]);
+    }
+
+    #[test]
+    fn imported_skin_names_fit_ue2_names() {
+        let long = "T_CH_Krall_MHead01_D01_V01_SK1__MI_CH_Krall_MHead01_V01__opacity";
+        assert_eq!(long.len(), 64);
+        assert_eq!(import_name(long), &long[..63]);
+        assert_eq!(import_name("Egypt Head.A"), "Egypt_Head_A");
     }
 
     #[test]

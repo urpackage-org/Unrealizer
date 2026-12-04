@@ -110,24 +110,30 @@ pub(crate) fn recipe_toolbar_ui(
                     } else {
                         format!("{} ({games})", cur.title)
                     };
-                    egui::ComboBox::from_id_salt((salt, "preset_combo"))
-                        .selected_text(selected_label)
-                        .width((ui.available_width() - 62.0).max(120.0))
-                        // Long titles cut off instead of pushing Load out of view.
-                        .truncate()
-                        .show_ui(ui, |ui| {
-                            for (i, p) in presets.iter().enumerate() {
-                                let label = if p.games.is_empty() {
-                                    p.title.clone()
-                                } else {
-                                    format!("{} ({})", p.title, p.games.join(", "))
-                                };
-                                let resp = ui.selectable_value(preset_pick, i, label);
-                                if !p.description.is_empty() {
-                                    resp.on_hover_text(&p.description);
+                    // `ComboBox::width` is only a minimum and `truncate` cuts at
+                    // the row's full width, so give the combo its own narrower
+                    // box: long titles are cut there and Load stays in view.
+                    let combo_w = (ui.available_width() - 62.0).max(120.0);
+                    let combo_h = ui.spacing().interact_size.y;
+                    ui.allocate_ui(egui::vec2(combo_w, combo_h), |ui| {
+                        egui::ComboBox::from_id_salt((salt, "preset_combo"))
+                            .selected_text(selected_label)
+                            .width(combo_w)
+                            .truncate()
+                            .show_ui(ui, |ui| {
+                                for (i, p) in presets.iter().enumerate() {
+                                    let label = if p.games.is_empty() {
+                                        p.title.clone()
+                                    } else {
+                                        format!("{} ({})", p.title, p.games.join(", "))
+                                    };
+                                    let resp = ui.selectable_value(preset_pick, i, label);
+                                    if !p.description.is_empty() {
+                                        resp.on_hover_text(&p.description);
+                                    }
                                 }
-                            }
-                        });
+                            });
+                    });
                     if ui
                         .button("Load")
                         .on_hover_text("Load starter recipe from your game installs and build it")
@@ -760,15 +766,28 @@ impl CharacterBuilder {
                         {
                             live_changed = true;
                         }
-                        ui.label(RichText::new(&s.label).color(theme::text_bright()));
-                        if !s.summary.missing_core.is_empty() {
-                            theme::badge(ui, "rig?", theme::warn())
-                                .on_hover_text(format!("Missing {:?}", s.summary.missing_core));
-                        }
+                        // ✖ and badge first from the right; the name truncates in
+                        // what's left so the row never runs past the panel.
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("✖").on_hover_text("Remove").clicked() {
                                 remove = Some(i);
                             }
+                            if !s.summary.missing_core.is_empty() {
+                                theme::badge(ui, "rig?", theme::warn())
+                                    .on_hover_text(format!("Missing {:?}", s.summary.missing_core));
+                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&s.label).color(theme::text_bright()),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&s.label);
+                                },
+                            );
                         });
                     });
                 }

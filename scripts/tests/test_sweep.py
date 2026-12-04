@@ -64,6 +64,22 @@ elif cmd == "batch":
     src, out = Path(args[1]), Path(opt("-o"))
     out.mkdir(parents=True, exist_ok=True)
     files = [src] if src.is_file() else sorted(p for p in src.rglob("*") if p.is_file())
+    if any(f.suffix in (".uasset", ".umap") for f in files):  # a UE4 Paks folder: one file per package, no contents
+        pkgs = []
+        for f in files:
+            spec = json.loads(f.read_text() or "{}")
+            for o, kind in spec.get("out", {}).items():
+                (out / o).parent.mkdir(parents=True, exist_ok=True)
+                if kind == "gltf":
+                    (out / o).write_text(json.dumps(GLTF))
+                elif kind == "ogg":
+                    (out / o).write_bytes(b"OggS....")
+                else:
+                    Image.new("RGBA", (8, 8), (10, 20, 30, 255)).save(out / o)
+            pkgs.append({"path": f.relative_to(src).as_posix(), "status": spec.get("status", "converted"), "engine": "UE4/UE5",
+                         "outputs": list(spec.get("out", {}))} | ({"notes": spec["notes"]} if "notes" in spec else {}))
+        (out / "batch-report.json").write_text(json.dumps({"tool_version": "0.0-stub", "summary": {}, "packages": pkgs}))
+        sys.exit(0)
     if not any(f.suffix.lower() in (".u", ".utx", ".usx", ".ut2", ".ukx") for f in files):
         print(f"Error: no Unreal packages found under {src} (looked for: u, utx)", file=sys.stderr); sys.exit(1)
     pkgs = []
@@ -132,7 +148,7 @@ elif cmd == "unpack":
     (dest / "Textures").mkdir(parents=True, exist_ok=True)
     (dest / "Textures" / "FromUmod.utx").write_text(json.dumps({"outputs": {"textures/A.png": "texture"}}))
 elif cmd == "list":
-    spec = json.loads(Path(args[1]).read_text() or "{}")
+    spec = json.loads((Path(opt("--game", "")) / args[1]).read_text() or "{}")
     if "exports" not in spec:
         sys.exit("Error: stub package has no export list")
     print("WARNING: noise before the JSON")
@@ -345,6 +361,49 @@ class RunTests(unittest.TestCase):
         self.assertEqual(got["ModMeshes.usx", "static_mesh", "White"], "warn")
         self.assertEqual(got["DM-Mod.ut2", "map", "myLevel"], "warn")  # unresolved texture
         self.assertEqual(got["Broken.u", "package", "Broken.u"], "skipped")
+
+    def test_paks_ledger_comes_from_list_and_the_written_file(self) -> None:
+        j = json.dumps
+        paks = self.root / "Paks"
+        for rel, spec in {
+            "Game/Hero.uasset": {"exports": [["SkeletalMesh", "Hero"]], "out": {"Game/Hero.gltf": "gltf"}},
+            "Game/Weapons/Gun.uasset": {"exports": [["StaticMesh", "Gun"]], "out": {"Game/Weapons/Gun.gltf": "gltf"}},
+            "Game/Skin.uasset": {"exports": [["Texture2D", "Skin"]], "out": {"Game/Skin.png": "solid"}},
+            "Game/Hit.uasset": {"exports": [["SoundWave", "Hit"]], "out": {"Game/Hit.ogg": "ogg"}},
+            "Game/Bad.uasset": {"exports": [["SoundWave", "Bad"]], "status": "failed", "notes": ["no readable payload"]},
+            "Game/Walk.uasset": {"exports": [["AnimSequence", "Walk"]], "status": "nothing-to-convert"},
+            "Game/BP.uasset": {"exports": [["Blueprint", "BP"], ["Material", "M"]], "status": "nothing-to-convert"},
+            "Game/Maps/DM-A.umap": {"exports": [["World", "DM-A"], ["Level", "PersistentLevel"], ["StaticMeshActor", "A"]],
+                                    "status": "nothing-to-convert"},
+            "Game/Maps/broken.umap": {"exports": [["World", "broken"]], "status": "nothing-to-convert"},
+        }.items():
+            write(paks / rel, j(spec))
+        self.sweep("run", str(paks), "--out", str(self.out), "--cli", str(self.stub), "--profile", "ue4", "--timeout", "5",
+                   "--game", "UT4")
+        rows = [json.loads(l) for l in (self.out / "ledger/Paks.jsonl").read_text().splitlines()]
+        got = {(Path(r["package"]).name, r["class"], r["object"]): r for r in rows}
+        self.assertEqual({k: v["status"] for k, v in got.items()}, {
+            ("Hero.uasset", "skeletal_mesh", "Hero"): "pass", ("Gun.uasset", "static_mesh", "Gun"): "pass",
+            ("Skin.uasset", "texture", "Skin"): "warn", ("Hit.uasset", "sound", "Hit"): "pass",
+            ("Bad.uasset", "sound", "Bad"): "fail", ("Walk.uasset", "animation", "Walk"): "skipped",
+            ("BP.uasset", "material", "M"): "skipped", ("BP.uasset", "other", "Blueprint"): "skipped",
+            ("DM-A.umap", "map", "DM-A"): "pass", ("DM-A.umap", "other", "World"): "skipped",
+            ("DM-A.umap", "other", "Level"): "skipped", ("DM-A.umap", "other", "StaticMeshActor"): "skipped",
+            ("broken.umap", "map", "broken"): "fail", ("broken.umap", "other", "World"): "skipped",
+        })
+        self.assertIn("no readable payload", got["Bad.uasset", "sound", "Bad"]["reason"])
+        self.assertTrue(got["Gun.uasset", "static_mesh", "Gun"]["weapon"])
+        self.assertTrue(Path(got["Hero.uasset", "skeletal_mesh", "Hero"]["render"]).is_file())
+        self.assertTrue(Path(got["DM-A.umap", "map", "DM-A"]["render"]).is_file())
+        hero = next(a for a in self.calls("render") if "Game/Hero.uasset" in a)
+        self.assertEqual(hero[hero.index("--game") + 1], str(paks))  # meshes are drawn from the archive, with textures
+        r = json.loads((self.out / "results/Paks.json").read_text())
+        ev = sweep.evaluate(r)
+        self.assertEqual({c for c, _, _ in ev["fails"]}, {"package-failed", "pak-sound", "pak-map"})
+        self.sweep("run", str(paks), "--out", str(self.out), "--cli", str(self.stub), "--profile", "ue4", "--timeout", "5",
+                   "--game", "UT4", "--resume")
+        again = [json.loads(l) for l in (self.out / "ledger/Paks.jsonl").read_text().splitlines()]
+        self.assertEqual(again, rows)
 
     def test_all_runs_found_games_and_lists_the_rest(self) -> None:
         dc = write(self.root / "DC/BOTPACK.U", json.dumps({"contents": {"vertex_meshes": ["Hero"]}})).parent

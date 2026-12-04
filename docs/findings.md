@@ -683,7 +683,7 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
 
 ## UT2004 top-50 community mod sweep (2026-12-03, v0.3.2)
 
-Full report on the NAS: `/mnt/truenas-nfs/archive/UNREAL/community-mods/ut2004-top50/report/SUMMARY.md`
+Full report: `report/SUMMARY.md` in that sweep's output folder
 (2,453 packages, 15,030 viewer renders, 34/50 mods pass).
 
 - **LOD-only UE2 skeletal meshes (`assets/ue2/mesh.rs`)**: 44 community meshes have an empty base `Points`

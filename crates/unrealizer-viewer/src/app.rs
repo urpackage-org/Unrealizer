@@ -1349,7 +1349,7 @@ impl ViewerApp {
             .resizable(true)
             .default_size((w * 0.22).clamp(180.0, 320.0))
             .min_size(160.0)
-            .max_size((w * 0.35).max(160.0))
+            .max_size((w * 0.22).max(160.0))
             .frame(theme::panel_frame())
             .show(ui, |ui| {
                 theme::panel_header(ui, "🗁", "Content Browser");
@@ -1487,7 +1487,7 @@ impl ViewerApp {
             .resizable(true)
             .default_size((w * 0.23).clamp(200.0, 330.0))
             .min_size(180.0)
-            .max_size((w * 0.4).max(180.0))
+            .max_size((w * 0.25).max(180.0))
             .frame(theme::panel_frame())
             .show(ui, |ui| {
                 theme::header_frame().show(ui, |ui| {

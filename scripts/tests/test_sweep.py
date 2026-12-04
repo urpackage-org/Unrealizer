@@ -290,7 +290,7 @@ class RunTests(unittest.TestCase):
                         ["SkeletalMesh", "Empty"], ["StaticMesh", "SavedEmpty"], ["Texture", "Skin"],
                         ["Texture", "Gone"], ["FireTexture", "Flame"], ["Shader", "Shiny"], ["Sound", "Hit"],
                         ["Sound", "Quiet"], ["Music", "Song"], ["Music", "Mute"], ["Class", "Foo"],
-                        ["Font", "F"], ["Font", "G"]],
+                        ["Font", "F"], ["Font", "G"], ["Texture", "Default__Texture"]],
             "contents": {"skeletal_meshes": ["Hero", "Frozen", "Empty"], "static_meshes": ["SavedEmpty"],
                          "textures": ["Skin", "Gone"], "sounds": ["Hit", "Quiet"], "music": ["Song", "Mute"],
                          "classes": 1},
@@ -315,8 +315,9 @@ class RunTests(unittest.TestCase):
             ("texture", "Gone"): "fail", ("texture", "Flame"): "skipped", ("material", "Shiny"): "skipped",
             ("sound", "Hit"): "pass", ("sound", "Quiet"): "warn", ("music", "Song"): "pass", ("music", "Mute"): "fail",
             ("script", "Foo"): "skipped", ("other", "Font"): "skipped", ("music", "Loose"): "pass",
+            ("texture", "Default__Texture"): "skipped",
         })
-        self.assertEqual(sum(r.get("n", 1) for r in rows), 17)  # 16 exports (2 fonts on one row) + the loose .ogg
+        self.assertEqual(sum(r.get("n", 1) for r in rows), 18)  # 17 exports (2 fonts on one row) + the loose .ogg
         self.assertEqual(got["skeletal_mesh", "Empty"][1], "no triangles")
         self.assertIn("same as the rest pose", got["skeletal_mesh", "Frozen"][1])
         self.assertIn("bad mip count", got["texture", "Gone"][1])
@@ -333,7 +334,7 @@ class RunTests(unittest.TestCase):
         self.sweep("report", str(self.out))
         self.assertEqual(len((self.out / "assets.jsonl").read_text().splitlines()), len(rows))
         md = (self.out / "MATRIX.md").read_text()
-        self.assertIn("| My Game | 1/1/1/0 | - | - | 0/0/0/1 | 1/0/0/0 | 1/0/1/1 | 0/0/0/1 | 1/1/0/0 | 2/0/1/0 |", md)
+        self.assertIn("| My Game | 1/1/1/0 | - | - | 0/0/0/1 | 1/0/0/0 | 1/0/1/2 | 0/0/0/1 | 1/1/0/0 | 2/0/1/0 |", md)
         self.assertIn("## Failures by cause", md)
 
     def test_ledger_falls_back_to_batch_contents_without_a_list(self) -> None:
@@ -371,6 +372,11 @@ class RunTests(unittest.TestCase):
         self.assertEqual([a for a in dc_batch if a == "--search"], ["--search"])  # only its own folder
         pc_batch = next(a for a in self.calls("batch") if a[1] == str(self.game))
         self.assertEqual(pc_batch[-1], "env:no-game-search=")
+        # a partial re-run keeps the other games' sources and "not tested" lines
+        self.sweep("all", "--only", "ut99dc", "--resume", *common)
+        again = json.loads((self.out / "sweep.json").read_text())
+        self.assertEqual({s["id"] for s in again["sources"]}, {"ut2004", "ut99dc"})
+        self.assertEqual(again["untested"], meta["untested"])
         self.sweep("report", str(self.out))
         md = (self.out / "MATRIX.md").read_text()
         self.assertIn("| UT99DC | - | 1/0/0/0 |", md)
@@ -534,6 +540,16 @@ class HelperTests(unittest.TestCase):
         b = sweep.signature("Error: /c/Bar.usx: export 7 'Wall' implausible count 3")
         self.assertEqual(a, b)
         self.assertEqual(a, "<path>: export <n> <name> implausible count <n>")
+
+    def test_cause_masks_the_assets_own_name(self) -> None:
+        a = sweep.cause({"object": "interior42", "package": "Sounds/IndoorAmbience.uax",
+                         "reason": "convert: invalid data at offset 70: Sound interior42: no audio payload found"})
+        b = sweep.cause({"object": "door8", "package": "Sounds/Other.uax",
+                         "reason": "convert: invalid data at offset 9: Sound door8: no audio payload found"})
+        self.assertEqual(a, b)
+        c = sweep.cause({"object": "Rock.uasset", "package": "Game/Meshes/Rock.uasset",
+                         "reason": "failed: failed to read StaticMesh Rock from /p/Rock.uasset: unsupported: no LOD"})
+        self.assertEqual(c, "failed: failed to read StaticMesh <name> from <path>: unsupported: no LOD")
 
     def test_assign_ids_are_unique_and_stable(self) -> None:
         pairs = sweep.assign_ids([Path("/x/Mod"), Path("/y/Mod"), Path("/z/Pack.zip")], {"/y/Mod": "Mod-old"})

@@ -156,6 +156,8 @@ What the ledger can't check on its own:
   `AnimSet` and UE4/UE5 `AnimSequence` packages hold no mesh, so they are
   `skipped`.
 - A mesh that is saved empty in its package is `skipped`, not failed.
+- `Default__` objects are the engine's class defaults, not assets. They are
+  `skipped`.
 - Weapons are meshes. A mesh counts as a weapon when its package or name
   contains `weapon`, `pickup` or `WP_`, so the weapon column is a rough guide.
 
@@ -165,7 +167,8 @@ What the ledger can't check on its own:
 
 - `MATRIX.md`: one row per game, one column per asset class, each cell
   pass / warn / fail / skipped. Below it: the games that were not tested and
-  why, then failures and warnings grouped by cause.
+  why, then failures and warnings grouped by cause. Asset names are masked
+  in a cause, so the same error on many assets is one line.
 - `assets.jsonl`: every ledger row of every source in one file.
 
 It also writes `REPORT.md` and `summary.json`:

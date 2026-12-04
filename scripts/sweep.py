@@ -1409,6 +1409,9 @@ def build_ledger(info: dict, packages: list[dict], lists: dict, renders: list[di
             ac = ASSET_CLASSES[cls]
             for name in names:
                 low, extra = name.lower(), {}
+                if name.startswith("Default__"):
+                    row(ac, name, "skipped", "class default object, not an asset")
+                    continue
                 if ac in MESH_CLASSES:
                     kind = "static" if ac == "static_mesh" else "mesh"
                     r, ra = rend.get((path, kind, low)), rend.get((path, "mesh-anim", low))
@@ -1634,8 +1637,12 @@ def cmd_all(args) -> int:
     out.mkdir(parents=True, exist_ok=True)
     meta_path = out / "sweep.json"
     meta = json.loads(meta_path.read_text()) if meta_path.exists() else {"sources": []}
-    known = {s["id"] for s in meta["sources"]}
-    meta["sources"] += [{"source": e["source"], "id": e["id"], "game": e["game"]} for e in entries if e["id"] not in known]
+    ran = {e["id"] for e in entries}  # a source that moved keeps its id and gets its new path
+    meta["sources"] = [s for s in meta["sources"] if s["id"] not in ran] + [
+        {"source": e["source"], "id": e["id"], "game": e["game"]} for e in entries]
+    if args.only:  # a partial run keeps what earlier runs said about the other games
+        looked_at = {x.strip() for x in args.only.split(",")}
+        untested = [u for u in meta.get("untested") or [] if u["id"] not in looked_at] + untested
     meta |= {"cli": args.cli, "games": games, "untested": untested}
     meta_path.write_text(json.dumps(meta, indent=1))
     for e in entries:
@@ -1803,6 +1810,17 @@ MATRIX_COLUMNS = (("skeletal_mesh", "Characters / skeletal"), ("vertex_mesh", "V
                   ("map", "Maps"), ("script", "Scripts"), ("package", "Packages"), ("other", "Other"))  # fmt: skip
 
 
+def cause(row: dict) -> str:
+    """A ledger row's reason with the asset's own names masked, so that the same error on
+    a thousand assets groups into one cause."""
+    reason = row["reason"]
+    names = {row["object"], Path(row["object"]).stem, Path(row["package"]).stem}
+    for name in sorted((n for n in names if len(n) >= 3), key=len, reverse=True):
+        reason = re.sub(re.escape(name), "<name>", reason, flags=re.I)
+    reason = re.sub(r"\b(Sound|StaticMesh|SkeletalMesh|texture|Texture|mesh) [A-Za-z0-9_\-]+", r"\1 <name>", reason)
+    return signature(reason)
+
+
 def write_matrix(out: Path, rows: list[tuple[dict, dict | None]], meta: dict) -> dict:
     """assets.jsonl (every ledger row) and MATRIX.md (game x asset class). Returns the counts."""
     games: dict[str, dict[str, dict[str, int]]] = {}
@@ -1824,7 +1842,7 @@ def write_matrix(out: Path, rows: list[tuple[dict, dict | None]], meta: dict) ->
                     d = g.setdefault(cls, {})
                     d[row["status"]] = d.get(row["status"], 0) + n
                 if row["status"] in ("fail", "warn"):
-                    key = (row["status"], row.get("game") or "?", row["class"], signature(row["reason"]))
+                    key = (row["status"], row.get("game") or "?", row["class"], cause(row))
                     reasons[key] += n
                     examples.setdefault(key, f"{row['package']}: {row['object']}")
     names = {g["id"]: g.get("name") or g["id"] for g in meta.get("games") or []}

@@ -23,9 +23,15 @@ pub struct Viewport {
     pub keep_camera: bool,
     renderer: Option<ViewportRenderer>,
     framed_revision: Option<u64>,
+    rendered_frames: u64,
 }
 
 impl Viewport {
+    /// How many frames the 3D view has rendered (the startup smoke test reads this).
+    pub fn rendered_frames(&self) -> u64 {
+        self.rendered_frames
+    }
+
     /// Frame the scene (UE "F").
     pub fn frame_scene(&mut self, scene: &Scene) {
         if let Some((lo, hi)) = scene.frame_bounds() {
@@ -149,10 +155,15 @@ impl Viewport {
         let painter = ui.painter_at(rect);
         match frame.wgpu_render_state() {
             Some(state) if size[0] > 0 && size[1] > 0 => {
+                if self.rendered_frames == 3 && crate::gpu_guard::smoke_lose_device() {
+                    tracing::warn!("Smoke test: destroying the GPU device on purpose");
+                    state.device.destroy();
+                }
                 let renderer = self
                     .renderer
                     .get_or_insert_with(|| ViewportRenderer::new(&state.device, &state.queue));
                 let tex = renderer.render(state, scene, &self.camera, &self.options, size);
+                self.rendered_frames += 1;
                 painter.image(
                     tex,
                     rect,

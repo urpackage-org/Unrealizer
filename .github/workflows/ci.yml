@@ -38,7 +38,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            mesa-vulkan-drivers
+            mesa-vulkan-drivers libxkbcommon-x11-0 libegl1 libgl1-mesa-dri \
+            weston xvfb
           # Software Vulkan is there: compare Photo Mode golden images.
           echo "UNREALIZER_GOLDEN=1" >> "$GITHUB_ENV"
 
@@ -59,6 +60,26 @@ jobs:
         run: |
           set -o pipefail
           cargo test --workspace --locked --no-fail-fast 2>&1 | tee test.log
+
+      # Open the viewer offscreen, render frames and close, on each display and backend,
+      # and check that a lost GPU device restarts it on OpenGL instead of crashing.
+      - name: Viewer startup smoke test (Linux)
+        if: runner.os == 'Linux'
+        run: scripts/viewer-smoke.sh target/debug/unrealizer-viewer
+
+      - name: Viewer startup smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:UNREALIZER_SMOKE_FRAMES = "30"
+          $env:RUST_LOG = "info"
+          $p = Start-Process -FilePath target\debug\unrealizer-viewer.exe -PassThru -NoNewWindow `
+            -RedirectStandardError smoke.log -RedirectStandardOutput smoke.out
+          $null = $p.Handle  # keeps ExitCode readable after exit
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); Get-Content smoke.log; throw "viewer did not close in 120 s" }
+          Get-Content smoke.log
+          if ($p.ExitCode -ne 0) { throw "viewer exited with $($p.ExitCode)" }
+          if (-not (Select-String -Path smoke.log -Pattern "Smoke test passed" -Quiet)) { throw "no frames rendered" }
 
       # Turn build errors and each failing test's output into annotations, so failures show on
       # the PR's Checks tab without opening the raw log.

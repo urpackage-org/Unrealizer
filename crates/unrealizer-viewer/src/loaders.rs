@@ -1878,9 +1878,21 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
             let texture = pbr
                 .base_color_texture()
                 .and_then(|t| images.get(t.texture().source().index()).cloned().flatten());
+            let image_of = |i: usize| images.get(i).cloned().flatten();
             let normal_map = m
                 .normal_texture()
-                .and_then(|t| images.get(t.texture().source().index()).cloned().flatten());
+                .and_then(|t| image_of(t.texture().source().index()));
+            let surface = crate::scene::Surface {
+                roughness: pbr.roughness_factor(),
+                metallic: pbr.metallic_factor(),
+                metal_rough_map: pbr
+                    .metallic_roughness_texture()
+                    .and_then(|t| image_of(t.texture().source().index())),
+                emissive: m.emissive_factor(),
+                emissive_map: m
+                    .emissive_texture()
+                    .and_then(|t| image_of(t.texture().source().index())),
+            };
             ViewMaterial {
                 name: m
                     .name()
@@ -1904,6 +1916,7 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                 alpha_cutoff: m.alpha_cutoff().unwrap_or(0.5),
                 unlit: false,
                 one_sided: false,
+                surface,
             }
         })
         .collect();

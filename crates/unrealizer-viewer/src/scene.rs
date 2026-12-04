@@ -52,6 +52,33 @@ pub struct ViewMaterial {
     /// Hide faces whose normal points away from the camera (map builder
     /// rooms: see inside a carved room from outside it).
     pub one_sided: bool,
+    /// Physically based surface terms (Photo Mode shading, glow everywhere).
+    pub surface: Surface,
+}
+
+/// Roughness, metalness and glow, as glTF's metallic-roughness model has
+/// them. Legacy Unreal materials have none, so they keep the defaults.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Surface {
+    pub roughness: f32,
+    pub metallic: f32,
+    /// glTF packing: roughness in G, metalness in B (linear).
+    pub metal_rough_map: Option<Arc<ViewImage>>,
+    /// Linear glow colour; multiplies `emissive_map` when there is one.
+    pub emissive: [f32; 3],
+    pub emissive_map: Option<Arc<ViewImage>>,
+}
+
+impl Default for Surface {
+    fn default() -> Self {
+        Surface {
+            roughness: 0.7,
+            metallic: 0.0,
+            metal_rough_map: None,
+            emissive: [0.0; 3],
+            emissive_map: None,
+        }
+    }
 }
 
 impl ViewMaterial {
@@ -66,6 +93,7 @@ impl ViewMaterial {
             alpha_cutoff: 0.5,
             unlit: false,
             one_sided: false,
+            surface: Surface::default(),
         }
     }
 }

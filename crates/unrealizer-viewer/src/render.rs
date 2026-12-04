@@ -346,6 +346,10 @@ struct MaterialUniform {
     // x = blend mode (0=opaque, 1=masked, 2=translucent, 3=additive, 4=modulate),
     // y = unlit (0/1), z = alpha_cutoff
     params: [f32; 4],
+    // x = roughness, y = metalness (factors; the map multiplies them)
+    pbr: [f32; 4],
+    // rgb = glow colour (multiplies the glow map)
+    emissive: [f32; 4],
 }
 
 #[repr(C)]
@@ -522,6 +526,16 @@ impl ViewportRenderer {
             label: Some("model"),
             entries: &[uniform_entry(0, vf)],
         });
+        let texture_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
         let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("material"),
             entries: &[
@@ -542,16 +556,9 @@ impl ViewportRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
+                texture_entry(3),
+                texture_entry(4),
+                texture_entry(5),
             ],
         });
 
@@ -1007,6 +1014,17 @@ impl ViewportRenderer {
                     .normal_map
                     .as_ref()
                     .map(|img| upload_image(device, queue, img, false));
+                let metal_rough_view = m
+                    .surface
+                    .metal_rough_map
+                    .as_ref()
+                    .map(|img| upload_image(device, queue, img, false));
+                let emissive_view = m
+                    .surface
+                    .emissive_map
+                    .as_ref()
+                    .map(|img| upload_image(device, queue, img, true));
+                let [er, eg, eb] = m.surface.emissive;
                 let blend_code = match m.blend_mode {
                     unrealizer_core::ir::material::BlendMode::Opaque => 0.0,
                     unrealizer_core::ir::material::BlendMode::Masked => 1.0,
@@ -1025,6 +1043,8 @@ impl ViewportRenderer {
                         normal_view.is_some() as u32 as f32,
                     ],
                     params: [blend_code, m.unlit as u32 as f32, m.alpha_cutoff, 0.0],
+                    pbr: [m.surface.roughness, m.surface.metallic, 0.0, 0.0],
+                    emissive: [er, eg, eb, 0.0],
                 };
                 let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("material"),
@@ -1053,6 +1073,19 @@ impl ViewportRenderer {
                             binding: 3,
                             resource: wgpu::BindingResource::TextureView(
                                 normal_view.as_ref().unwrap_or(&self.flat_normal),
+                            ),
+                        },
+                        // White stand-ins leave the factors as they are.
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::TextureView(
+                                metal_rough_view.as_ref().unwrap_or(&self.white),
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::TextureView(
+                                emissive_view.as_ref().unwrap_or(&self.white),
                             ),
                         },
                     ],

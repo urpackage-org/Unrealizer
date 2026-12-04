@@ -35,6 +35,8 @@ is the photo camera: drag to orbit, wheel to zoom, RMB+WASD to fly.
   plus a key-light angle. Studio is a three-point rig: key light, soft fill,
   and a back light on the top edges. Renders use a filmic tone curve like
   Unreal's, so bright areas roll off instead of clipping to white.
+- **Materials**: glTF roughness, metalness and glow (emissive) factors and
+  maps are used. Smooth and metal parts reflect the studio sky and floor.
 - **Shadows**: the key light casts shadows on the subject and onto the
   floor, and ambient occlusion darkens creases. UT3 and UE4/UE5 normal maps
   are used. Untick "Shadows and ambient occlusion" (or pass `--no-shadows`)
@@ -125,7 +127,9 @@ grade, vignette, grain, retro pixels, then text (bundled Ubuntu Light, or a
 the viewport shader (`render::Lighting`); the editor look is the default.
 Before the tiles, the subject is drawn into depth maps: one 4096 px map
 from the key light for shadows, and 32 small maps from sky directions for
-ambient occlusion. Map backdrops receive shadows but cast none.
+ambient occlusion. Map backdrops receive shadows but cast none. Surfaces
+use GGX highlights and Karis' environment BRDF fit for the sky and floor
+reflections, as in UE4.
 
 Known limits: only skeletal poses (vertex-animated UE1 meshes render in
 their reference frame); a map's own lighting and skybox are not used; meshes

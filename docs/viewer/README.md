@@ -40,8 +40,16 @@ Content Browser: folders → packages → the meshes inside each package.
 - Folders and packages are read the first time you expand them, so a full
   install stays fast. Clicking a package opens its first mesh. Expanding it
   (▶) lists its SkeletalMesh / StaticMesh / LodMesh exports by name.
-- Right-click a folder or install for **Browse from here**. The search box
-  filters file names in expanded folders.
+- Every row works the same way: hover says what it is and what a
+  double-click does, double-click opens it, right-click lists every action.
+- Right-click an object in a package to open it, send a mesh straight to
+  Photo Mode, 3D Print or one of the builders, copy its name or full
+  `Class'Package.Object'` name, or open its folder.
+- Right-click a folder or install to expand it, **Browse from here**,
+  refresh it, open it in the file manager or copy its path. Files add
+  **Open containing folder**, and `.u` / `.uc` files **Open in UnrealScript
+  editor**.
+- The search box filters file names in expanded folders. Esc clears it.
 - Drop a file or folder on the window to open it.
 
 The viewer saves into `Documents/Unrealizer`: `renders`, `mixes`, `maps`,
@@ -80,6 +88,10 @@ double-click runs it, right-click lists every action.
 - **Sounds:** double-click the name to play or stop.
 - Any value, bone or animation name: right-click to copy.
 
+Esc steps back one level. It closes the 3D Print, Report a
+Problem and New mod windows, takes the texture view back to its model,
+leaves Photo Mode for Details, and clears the Map Builder selection.
+
 ## Animation
 
 Characters with animations (UE1/UE2/UE3 skeletal meshes) get a transport bar
@@ -98,6 +110,7 @@ mixer from [docs/character-mixer.md](../character-mixer.md) as a panel.
 1. Select a character in the Content Browser and press **Add** to make it a
    source. Repeat for every character you want to take parts from. The radio
    button marks the base, which supplies the skeleton and animations.
+   Double-click a source to make it the base; right-click to remove it.
 2. Under **Body parts**, choose a source for each region (head, torso, hips,
    arms, hands, legs, feet).
    **Presets & Recipes** holds 12 built-in showcase presets (6 characters,

@@ -138,6 +138,8 @@ MESH_CLASSES = {"skeletal_mesh": "skeletal_meshes", "vertex_mesh": "vertex_meshe
 LEDGER_CLASSES = ("skeletal_mesh", "vertex_mesh", "static_mesh", "animation", "texture", "material",
                   "sound", "music", "map", "script", "package", "other")  # fmt: skip
 STATUSES = ("pass", "warn", "fail", "skipped")
+# Console files that are not packages but that the CLI converts one at a time.
+LOOSE_EXT = {".lin": "map", ".dat": "map", ".pvr": "texture", ".adx": "sound"}
 WEAPON_RE = re.compile(r"weapon|pickup|(^|[_/])wp_", re.I)
 # Games `sweep.py all` reports on when `unrealizer support` can't be asked.
 GAME_IDS = ("unreal", "ut99", "ut99dc", "ut99ps2", "ut2003", "unreal2", "ut2004", "uc1", "uc2",
@@ -974,7 +976,10 @@ class Sweep:
                                  "search_dirs": len(search)})
             info["batch"].append({k2: rec.get(k2) for k2 in ("rc", "seconds", "tail", "search_dirs")})
             if not report.exists():
-                info["notes"].append(f"batch wrote no report for {root} (rc={rec.get('rc')})")
+                if "no Unreal packages found" in (rec.get("tail") or ""):
+                    info["batch"][-1]["empty"] = True  # a root with only loose files is not an error
+                else:
+                    info["notes"].append(f"batch wrote no report for {root} (rc={rec.get('rc')})")
                 continue
             rep = json.loads(report.read_text())
             info.setdefault("tool_version", rep.get("tool_version"))
@@ -1060,6 +1065,89 @@ class Sweep:
         todo = [p for p in packages if (p.get("contents") or {}).get("music") and p.get("status") != "unreadable"]
         with ThreadPoolExecutor(a.jobs) as ex:
             return {r["path"]: r for r in ex.map(one, todo)}
+
+    def run_loose(self, info: dict, packages: list[dict], units: UnitLog) -> list[dict]:
+        """Console files outside packages: linear-load map streams (.lin, Dreamcast .dat) go
+        through `convert --to gltf` and a render of the result, Dreamcast .pvr textures through
+        `export-texture`, .adx sounds through `export-sound`. Returns ledger-ready records."""
+        a = self.args
+        if info["kind"] == "paks":
+            return []
+        out = self.out / "converted" / info["id"] / "_loose"
+        shots = self.out / "shots" / info["id"]
+        handled = {p["abs"] for p in packages}
+        todo = []
+        for k, root in enumerate(Path(r) for r in info["roots"]):
+            for f in iter_files(root, 200000) if root.is_dir() else []:
+                if ext_of(f) in LOOSE_EXT and str(f) not in handled:
+                    rel = f.relative_to(root).as_posix()
+                    todo.append((f, rel if k == 0 else f"_extra/{root.name}/{rel}"))
+
+        def one(item):
+            f, rel = item
+            key = f"loose|{rel}"
+            if key in units.done:
+                return units.done[key]
+            cls = LOOSE_EXT[ext_of(f)]
+            rec = {"key": key, "path": rel, "class": cls, "status": "pass", "reason": ""}
+            dest = out / rel
+
+            def why(rc, text) -> str:
+                return "timed out" if rc == "timeout" else (error_line(text)[-200:] or "no file written")
+
+            if cls == "map":
+                _, text, _ = self.run(self.cli + ["scan", str(f)], a.timeout)
+                if "linear-load" not in text:
+                    return None  # some other .dat or .lin: not an Unreal stream
+                if "map stream" not in text:
+                    return units.add(rec | {"status": "skipped", "reason": "linear-load stream with no map in it"})
+                rc, text, _ = self.run(self.cli + ["convert", str(f), "--to", "gltf", "-o", str(dest)] + self.extra, a.timeout)
+                gltf = next(iter(sorted(dest.glob("*.gltf"))), None) if dest.is_dir() else None
+                if rc != 0 or not gltf:
+                    rec |= {"status": "fail", "reason": "convert: " + why(rc, text)}
+                elif a.render:
+                    shots.mkdir(parents=True, exist_ok=True)
+                    png = shots / (re.sub(r"[\x00/]", "_", rel.replace("/", "__"))[:200] + ".png")
+                    png.unlink(missing_ok=True)
+                    rc, text, _ = self.run(self.cli + ["render", str(gltf), "-o", str(png), "--width", "640", "--height", "480",
+                                                       "--transparent", "--shot", "three-quarter"], a.timeout)
+                    if rc != 0 or not png.exists():
+                        rec |= {"status": "fail", "reason": "render: " + why(rc, text)}
+                    else:
+                        rec["render"] = str(png)
+                        with contextlib.suppress(Exception):
+                            if check_png(png).get("coverage", 1) == 0:
+                                rec |= {"status": "fail", "reason": "blank render"}
+                if rec["status"] == "pass":
+                    unresolved = map_summary(rel, dest / "map.json").get("unresolved")
+                    if unresolved:
+                        rec |= {"status": "warn", "reason": f"{unresolved} unresolved texture(s)"}
+                return units.add(rec)
+            target = dest.with_suffix(".png" if cls == "texture" else ".wav")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            rc, text, _ = self.run(self.cli + ["export-texture" if cls == "texture" else "export-sound", str(f), "-o", str(target)], a.timeout)
+            if rc != 0 or not target.exists():
+                rec |= {"status": "fail", "reason": "export: " + why(rc, text)}
+            elif cls == "texture" and HAS_PIL:
+                try:
+                    note = texture_note(target)
+                except Exception as e:  # noqa: BLE001
+                    rec |= {"status": "fail", "reason": f"PNG unreadable: {e}"[:200]}
+                else:
+                    if note:
+                        rec |= {"status": "warn", "reason": "one solid colour" if note == "solid" else "fully transparent"}
+            elif cls == "sound":
+                bad = sound_problem(target)
+                if bad:
+                    rec |= {"status": "fail", "reason": f"sound {bad}"}
+                else:
+                    note = wav_note(target)
+                    if note:
+                        rec |= {"status": "warn", "reason": "silent (every sample the same)" if note == "silent" else "under 10 ms long"}
+            return units.add(rec)
+
+        with ThreadPoolExecutor(a.jobs) as ex:
+            return [r for r in ex.map(one, todo) if r]
 
     def pkg_arg(self, info: dict, p: dict) -> str:
         if info["kind"] == "paks":
@@ -1191,6 +1279,10 @@ class Sweep:
             result["music"] = [{k: v for k, v in m.items() if k != "key"} for m in music.values()]
             rows = build_ledger(info, packages, lists, result["renders"], gltf, result["scripts"], music,
                                 items, result["maps"], scripts_ran=not a.no_scripts)
+            result["loose"] = [{k: v for k, v in x.items() if k != "key"} for x in self.run_loose(info, packages, units)]
+            rows += [{"game": info.get("game"), "source": sid, "package": x["path"], "class": x["class"],
+                      "object": Path(x["path"]).stem, "status": x["status"], "reason": x["reason"]}
+                     | ({"render": x["render"]} if x.get("render") else {}) for x in result["loose"]]
             rows += loose_music(info, [Path(r) for r in info["roots"]])
             with open(self.out / "ledger" / f"{sid}.jsonl", "w") as f:
                 f.writelines(json.dumps(row) + "\n" for row in rows)
@@ -1577,7 +1669,7 @@ def evaluate(r: dict) -> dict:
     if r.get("error"):
         fails.append(("sweep-error", f"sweep stopped on this source: {r['error']}", r["error"]))
     for b in r.get("batch") or []:
-        if b.get("rc") not in (0, None):
+        if b.get("rc") not in (0, None) and not b.get("empty"):
             fails.append(("batch-exit", f"`unrealizer batch` exited {b['rc']}: {error_line(b.get('tail') or '')[:160]}", b.get("tail") or str(b.get("rc"))))
     for n in r.get("notes") or []:
         if n.startswith(("extract", "nested", "umod", "batch wrote no report")):
@@ -1615,6 +1707,12 @@ def evaluate(r: dict) -> dict:
     for g in r.get("gltf_problems") or []:
         why = g.get("problem") or f"{g['bad_anims']} animation(s) without keys"
         fails.append(("mesh-bad", f"mesh `{g['package']}` {g['asset']}: {why}", why))
+    for x in r.get("loose") or []:
+        if x["status"] == "fail":
+            fails.append((f"loose-{x['class']}", f"{x['class']} file `{x['path']}`: {x['reason']}", x["reason"]))
+    loose_warn = sum(1 for x in r.get("loose") or [] if x["status"] == "warn")
+    if loose_warn:
+        warns.append(f"{loose_warn} loose console file(s) with warnings (see the ledger)")
     for m in r.get("music") or []:
         bad = sorted(k for k, v in (m.get("files") or {}).items() if v)
         if m.get("rc") != 0 or bad or not m.get("files"):
@@ -1866,6 +1964,9 @@ def cmd_sheets(args) -> int:
         for x in (r or {}).get("renders") or []:
             label = f"{r['id']}:{x.get('asset') or Path(x['package']).stem}"
             by_kind.setdefault(x["kind"], []).append((label, x["png"]))
+        for x in (r or {}).get("loose") or []:
+            if x.get("render"):
+                by_kind.setdefault("map", []).append((f"{r['id']}:{Path(x['path']).stem}", x["render"]))
     dest = out / "sheets"
     dest.mkdir(exist_ok=True)
     kinds = args.kinds.split(",") if args.kinds else sorted(by_kind)

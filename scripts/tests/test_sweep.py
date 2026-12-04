@@ -54,6 +54,8 @@ def wav(path, frames, tone=False):
 
 import struct
 if cmd == "scan":
+    if args[1].endswith(".lin"):
+        print("  Console linear-load map stream (9 exports in package 0)." if "dm-" in args[1] else "  Console linear-load stream (.lin or Dreamcast .dat). Could not inspect")
     print("  Packages by game: Unreal Tournament 2004 (3)")
 elif cmd == "games":
     if os.environ.get("STUB_GAME"):
@@ -62,6 +64,8 @@ elif cmd == "batch":
     src, out = Path(args[1]), Path(opt("-o"))
     out.mkdir(parents=True, exist_ok=True)
     files = [src] if src.is_file() else sorted(p for p in src.rglob("*") if p.is_file())
+    if not any(f.suffix.lower() in (".u", ".utx", ".usx", ".ut2", ".ukx") for f in files):
+        print(f"Error: no Unreal packages found under {src} (looked for: u, utx)", file=sys.stderr); sys.exit(1)
     pkgs = []
     for f in files:
         if f.suffix.lower() not in (".u", ".utx", ".usx", ".ut2", ".ukx"):
@@ -133,6 +137,17 @@ elif cmd == "list":
         sys.exit("Error: stub package has no export list")
     print("WARNING: noise before the JSON")
     print(json.dumps({"package": args[1], "exports": [{"index": i, "class": c, "object": o} for i, (c, o) in enumerate(spec["exports"])]}))
+elif cmd == "convert":
+    dest = Path(opt("-o"))
+    if "broken" in args[1]:
+        print("Error: table index 4002069 out of range", file=sys.stderr); sys.exit(1)
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / "map.gltf").write_text(json.dumps(GLTF))
+    (dest / "map.json").write_text(json.dumps({"textures_resolved": 1, "textures_unresolved": []}))
+elif cmd == "export-texture":
+    im = Image.new("RGBA", (8, 8), (10, 20, 30, 255)); im.putpixel((1, 1), (200, 0, 0, 255)); im.save(opt("-o"))
+elif cmd == "export-sound" and "--all" not in args:
+    wav(opt("-o"), 2000, tone=True)
 elif cmd == "export-sound":
     pkg, dest = Path(args[1]), Path(opt("-o"))
     dest.mkdir(parents=True, exist_ok=True)
@@ -360,6 +375,21 @@ class RunTests(unittest.TestCase):
         md = (self.out / "MATRIX.md").read_text()
         self.assertIn("| UT99DC | - | 1/0/0/0 |", md)
         self.assertIn("| UE5 | owner: not in this test |", md)
+
+    def test_loose_console_files_and_a_root_without_packages(self) -> None:
+        disc = self.root / "Disc"
+        for name in ("dm-one.lin", "dm-broken.lin", "entry.lin", "LOGO.PVR", "VOICE/HI.ADX", "notes.dat"):
+            write(disc / name, "x")
+        self.sweep("run", str(disc), "--out", str(self.out), "--cli", str(self.stub), "--standalone", "--profile", "ut99",
+                   "--timeout", "5", "--game", "ut99ps2")
+        rows = [json.loads(l) for l in (self.out / "ledger/Disc.jsonl").read_text().splitlines()]
+        got = {(r["class"], r["package"]): r["status"] for r in rows}
+        self.assertEqual(got, {("map", "dm-one.lin"): "pass", ("map", "dm-broken.lin"): "fail", ("map", "entry.lin"): "skipped",
+                               ("texture", "LOGO.PVR"): "pass", ("sound", "VOICE/HI.ADX"): "pass"})
+        r = json.loads((self.out / "results/Disc.json").read_text())
+        ev = sweep.evaluate(r)  # "no Unreal packages found" is not a failure; the broken stream is
+        self.assertEqual([c for c, _, _ in ev["fails"]], ["loose-map"])
+        self.assertTrue(Path(next(x["render"] for x in rows if x["package"] == "dm-one.lin")).exists())
 
     def test_archive_source_with_backslashes_and_nested_umod(self) -> None:
         arc = self.root / "dl/Cool Mod.zip"

@@ -96,7 +96,11 @@ what would run and stops. `--only` takes a comma list of game ids.
 6. A pose render of every mesh that has a bone animation: the animation with
    the most keys, at its middle (`render --anim <name> --time <t>`). `render`
    does not play UE1 vertex animation, so vertex meshes get no pose shot.
-7. Checks:
+7. Console files outside packages, one CLI call each: linear-load map streams
+   (`.lin`, Dreamcast `.dat`; `scan` says which ones hold a map) go through
+   `convert --to gltf` and a render of the result, Dreamcast `.pvr` textures
+   through `export-texture`, and `.adx` sounds through `export-sound`.
+8. Checks:
    - renders: blank (nothing drawn), mostly white (untextured), magenta
      (missing texture), tiny in the frame, and a pose shot that looks the same
      as the rest pose;
@@ -118,7 +122,8 @@ units. Without `--resume`, the source's old output is cleared first. Every
 render and script has its own `--timeout` (default 300 s), and batch gets
 `--batch-timeout`. A failing or hanging unit is recorded, and the run moves on.
 An error in one source is recorded in its results and does not stop the other
-sources.
+sources. A folder with no packages in it (only loose console files) is not an
+error.
 
 Per-source results go to `<out>/results/<id>.json`, in the same format as the
 2026-12-03 mod sweep.

@@ -1345,7 +1345,15 @@ impl ViewerApp {
         // Side panels give way on small windows so the 3D view keeps at
         // least about half the width.
         let w = ctx.content_rect().width();
-        egui::Panel::left("content_browser")
+        // egui keeps a panel's last width, so a panel squeezed on a small
+        // window would stay narrow after maximizing. A separate id per size
+        // class gives each its own remembered width.
+        let id = if w < 1100.0 {
+            "content_browser_small"
+        } else {
+            "content_browser"
+        };
+        egui::Panel::left(id)
             .resizable(true)
             .default_size((w * 0.22).clamp(180.0, 320.0))
             .min_size(160.0)
@@ -1483,7 +1491,12 @@ impl ViewerApp {
     fn details(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         self.refresh_thumbnails(&ui.ctx().clone());
         let w = ui.ctx().content_rect().width();
-        egui::Panel::right("details")
+        let id = if w < 1100.0 {
+            "details_small"
+        } else {
+            "details"
+        };
+        egui::Panel::right(id)
             .resizable(true)
             .default_size((w * 0.23).clamp(200.0, 330.0))
             .min_size(180.0)

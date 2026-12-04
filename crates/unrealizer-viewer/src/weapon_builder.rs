@@ -284,7 +284,12 @@ impl WeaponBuilder {
     }
 
     fn load_source_entry(id: String, reference: WeaponSourceRef) -> anyhow::Result<Source> {
-        let weapon = load_weapon(&id, &reference)?;
+        let weapon = load_weapon(&id, &reference).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to load weapon `{id}` from {}: {e:#}",
+                reference.package.display()
+            )
+        })?;
         let analysis = analyze(&weapon.closure, &reference);
         let label = file_stem_label(&weapon.closure.character.name, &reference.package);
         Ok(Source {
@@ -321,7 +326,12 @@ impl WeaponBuilder {
     }
 
     fn load_projectile_entry(id: String, reference: ProjectileRef) -> anyhow::Result<Projectile> {
-        let loaded = load_projectile(&id, &reference)?;
+        let loaded = load_projectile(&id, &reference).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to load projectile `{id}` from {}: {e:#}",
+                reference.package.display()
+            )
+        })?;
         let label = reference
             .class
             .as_deref()
@@ -763,7 +773,8 @@ impl WeaponBuilder {
         if !self.sources.is_empty() {
             live_changed |= self.fire_ui(ui);
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            // Wraps so "Live preview" moves under the button in a narrow panel.
+            ui.horizontal_wrapped(|ui| {
                 let build =
                     egui::Button::new(RichText::new("🔨 Build weapon").color(theme::text_bright()))
                         .fill(theme::accent());
@@ -808,7 +819,8 @@ impl WeaponBuilder {
         egui::CollapsingHeader::new(format!("Weapons ({})", self.sources.len()))
             .default_open(true)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                // Wraps instead of widening the panel on small windows.
+                ui.horizontal_wrapped(|ui| {
                     let (target, label) = selection_target(selection, "");
                     if ui
                         .add_enabled(target.is_some(), egui::Button::new(label))
@@ -845,7 +857,7 @@ impl WeaponBuilder {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.class_input)
                             .hint_text("Weapon class, e.g. RocketLauncher")
-                            .desired_width(200.0),
+                            .desired_width((ui.available_width() - 80.0).clamp(80.0, 200.0)),
                     );
                     let can = selection.is_some() && !self.class_input.trim().is_empty();
                     if ui
@@ -866,7 +878,13 @@ impl WeaponBuilder {
                     }
                 });
                 let mut remove = None;
+                // Size rows to what is visible, in case anything above made
+                // this ui wider than the panel.
+                let row_w = (ui.clip_rect().right() - ui.cursor().left())
+                    .min(ui.available_width())
+                    .max(120.0);
                 for (i, s) in self.sources.iter().enumerate() {
+                    ui.set_max_width(row_w);
                     ui.horizontal(|ui| {
                         if ui
                             .radio_value(&mut self.base, i, "")
@@ -875,21 +893,33 @@ impl WeaponBuilder {
                         {
                             changed = true;
                         }
-                        ui.label(RichText::new(&s.label).color(theme::text_bright()))
-                            .on_hover_text(format!(
-                                "forward {}, up {}, muzzle from {}",
-                                s.analysis.frame.forward.label(),
-                                s.analysis.frame.up.label(),
-                                s.analysis.muzzle_from
-                            ));
-                        if s.analysis.vertex_animated {
-                            theme::badge(ui, "vertex", theme::text_dim())
-                                .on_hover_text("UE1 vertex animation");
-                        }
+                        // ✖ and badge first from the right; the name truncates in
+                        // what's left so the row never runs past the panel.
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("✖").on_hover_text("Remove").clicked() {
                                 remove = Some(i);
                             }
+                            if s.analysis.vertex_animated {
+                                theme::badge(ui, "vertex", theme::text_dim())
+                                    .on_hover_text("UE1 vertex animation");
+                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&s.label).color(theme::text_bright()),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(format!(
+                                        "forward {}, up {}, muzzle from {}",
+                                        s.analysis.frame.forward.label(),
+                                        s.analysis.frame.up.label(),
+                                        s.analysis.muzzle_from
+                                    ));
+                                },
+                            );
                         });
                     });
                 }
@@ -906,6 +936,9 @@ impl WeaponBuilder {
         egui::CollapsingHeader::new("Parts")
             .default_open(true)
             .show(ui, |ui| {
+                // Combos shrink with the panel so ⚙ stays in view; 118 covers the
+                // widest label ("Magazine"), ⚙ and spacing.
+                let combo_w = (ui.available_width() - 118.0).clamp(56.0, 142.0);
                 egui::Grid::new("weapon_parts")
                     .num_columns(3)
                     .striped(true)
@@ -928,7 +961,8 @@ impl WeaponBuilder {
                             };
                             egui::ComboBox::from_id_salt(("wpart", part as u8))
                                 .selected_text(text)
-                                .width(142.0)
+                                .width(combo_w)
+                                .truncate()
                                 .show_ui(ui, |ui| {
                                     for (i, s) in self.sources.iter().enumerate() {
                                         let tris = s
@@ -1019,7 +1053,7 @@ impl WeaponBuilder {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.projectile_class_input)
                             .hint_text("Projectile class, e.g. UPakRocket")
-                            .desired_width(200.0),
+                            .desired_width((ui.available_width() - 80.0).clamp(80.0, 200.0)),
                     );
                     let can = selection.is_some() && !self.projectile_class_input.trim().is_empty();
                     if ui
@@ -1096,6 +1130,7 @@ impl WeaponBuilder {
                             .collect()
                     })
                     .unwrap_or_default();
+                let fire_w = ui.available_width().clamp(80.0, 200.0);
                 for (row_index, row) in self.fire.iter_mut().enumerate() {
                     ui.label(
                         RichText::new(&row.mode)
@@ -1115,7 +1150,8 @@ impl WeaponBuilder {
                         .unwrap_or_else(|| own.clone());
                     egui::ComboBox::from_id_salt(("fire", row_index))
                         .selected_text(text)
-                        .width(200.0)
+                        .width(fire_w)
+                        .truncate()
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut row.projectile, None, own);
                             for (i, n) in names.iter().enumerate() {
@@ -1163,16 +1199,21 @@ impl WeaponBuilder {
                             .iter()
                             .map(|(k, v)| format!("{k} {v}"))
                             .collect();
-                        ui.label(
-                            RichText::new(format!(
-                                "{}: {} · {}",
-                                m.mode,
-                                m.projectile_class
-                                    .clone()
-                                    .unwrap_or_else(|| "instant hit".into()),
-                                props.join(", ")
-                            ))
-                            .size(11.0),
+                        // Long tokens like "collision_radius" must still
+                        // wrap, or the panel scrolls sideways.
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{}: {} · {}",
+                                    m.mode,
+                                    m.projectile_class
+                                        .clone()
+                                        .unwrap_or_else(|| "instant hit".into()),
+                                    props.join(", ")
+                                ))
+                                .size(11.0),
+                            )
+                            .wrap(),
                         );
                     }
                     for d in &w.closure.report.decisions {

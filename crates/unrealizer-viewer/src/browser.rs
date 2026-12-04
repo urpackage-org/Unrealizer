@@ -595,13 +595,19 @@ fn row(
             }
             None => ui.add_space(16.0),
         }
-        let r = ui.selectable_label(selected, format!("{icon} {label}"));
-        if let Some(family) = badge {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        // Badge first (right-aligned), then the name in what's left,
+        // truncated so a long file name never runs under the badge.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some(family) = badge {
                 theme::badge(ui, family, theme::family_color(family));
-            });
-        }
-        r
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Button::selectable(selected, format!("{icon} {label}")).truncate())
+                    .on_hover_text(label)
+            })
+            .inner
+        })
+        .inner
     });
     let response = inner.inner;
     RowResponse {

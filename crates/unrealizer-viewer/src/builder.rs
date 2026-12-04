@@ -110,22 +110,30 @@ pub(crate) fn recipe_toolbar_ui(
                     } else {
                         format!("{} ({games})", cur.title)
                     };
-                    egui::ComboBox::from_id_salt((salt, "preset_combo"))
-                        .selected_text(selected_label)
-                        .width((ui.available_width() - 62.0).max(120.0))
-                        .show_ui(ui, |ui| {
-                            for (i, p) in presets.iter().enumerate() {
-                                let label = if p.games.is_empty() {
-                                    p.title.clone()
-                                } else {
-                                    format!("{} ({})", p.title, p.games.join(", "))
-                                };
-                                let resp = ui.selectable_value(preset_pick, i, label);
-                                if !p.description.is_empty() {
-                                    resp.on_hover_text(&p.description);
+                    // `ComboBox::width` is only a minimum and `truncate` cuts at
+                    // the row's full width, so give the combo its own narrower
+                    // box: long titles are cut there and Load stays in view.
+                    let combo_w = (ui.available_width() - 62.0).max(120.0);
+                    let combo_h = ui.spacing().interact_size.y;
+                    ui.allocate_ui(egui::vec2(combo_w, combo_h), |ui| {
+                        egui::ComboBox::from_id_salt((salt, "preset_combo"))
+                            .selected_text(selected_label)
+                            .width(combo_w)
+                            .truncate()
+                            .show_ui(ui, |ui| {
+                                for (i, p) in presets.iter().enumerate() {
+                                    let label = if p.games.is_empty() {
+                                        p.title.clone()
+                                    } else {
+                                        format!("{} ({})", p.title, p.games.join(", "))
+                                    };
+                                    let resp = ui.selectable_value(preset_pick, i, label);
+                                    if !p.description.is_empty() {
+                                        resp.on_hover_text(&p.description);
+                                    }
                                 }
-                            }
-                        });
+                            });
+                    });
                     if ui
                         .button("Load")
                         .on_hover_text("Load starter recipe from your game installs and build it")
@@ -758,15 +766,28 @@ impl CharacterBuilder {
                         {
                             live_changed = true;
                         }
-                        ui.label(RichText::new(&s.label).color(theme::text_bright()));
-                        if !s.summary.missing_core.is_empty() {
-                            theme::badge(ui, "rig?", theme::warn())
-                                .on_hover_text(format!("Missing {:?}", s.summary.missing_core));
-                        }
+                        // ✖ and badge first from the right; the name truncates in
+                        // what's left so the row never runs past the panel.
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("✖").on_hover_text("Remove").clicked() {
                                 remove = Some(i);
                             }
+                            if !s.summary.missing_core.is_empty() {
+                                theme::badge(ui, "rig?", theme::warn())
+                                    .on_hover_text(format!("Missing {:?}", s.summary.missing_core));
+                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&s.label).color(theme::text_bright()),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&s.label);
+                                },
+                            );
                         });
                     });
                 }
@@ -787,6 +808,9 @@ impl CharacterBuilder {
             egui::CollapsingHeader::new("Body parts")
                 .default_open(true)
                 .show(ui, |ui| {
+                    // Combos shrink with the panel so nothing runs off its edge.
+                    // 124 covers the widest label ("Right hand"), ⚙ and spacing.
+                    let combo_w = (ui.available_width() - 124.0).clamp(56.0, 136.0);
                     egui::Grid::new("regions")
                         .num_columns(3)
                         .striped(true)
@@ -801,7 +825,8 @@ impl CharacterBuilder {
                                     .map_or("", |s| s.closure.character.name.as_str());
                                 egui::ComboBox::from_id_salt(("region", region as u8))
                                     .selected_text(text)
-                                    .width(136.0)
+                                    .width(combo_w)
+                                    .truncate()
                                     .show_ui(ui, |ui| {
                                         for (i, s) in self.sources.iter().enumerate() {
                                             let tris = s
@@ -856,7 +881,8 @@ impl CharacterBuilder {
                 });
 
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            // Wraps so "Live preview" moves under the button in a narrow panel.
+            ui.horizontal_wrapped(|ui| {
                 let build = egui::Button::new(
                     RichText::new("🔨 Build character").color(theme::text_bright()),
                 )
@@ -1018,7 +1044,8 @@ pub(crate) fn install_panel_ui(
                 ui.add(
                     egui::TextEdit::singleline(extra_install)
                         .hint_text("Game or UE5 project folder")
-                        .desired_width(ui.available_width() - 50.0),
+                        // Leave room for Add (about 40 px) plus item spacing.
+                        .desired_width(ui.available_width() - 64.0),
                 );
                 if ui.button("Add").clicked() {
                     let root = PathBuf::from(extra_install.trim());
@@ -1043,11 +1070,14 @@ pub(crate) fn install_panel_ui(
                 return;
             }
             for (i, inst) in installs.iter().enumerate() {
-                ui.radio_value(
-                    install_pick,
-                    Some(i),
-                    format!("{} · {}", inst.game.display_name(), inst.root.display()),
-                );
+                let label = format!("{} · {}", inst.game.display_name(), inst.root.display());
+                ui.scope(|ui| {
+                    // Install paths have long runs with no spaces that word
+                    // wrap cannot break; cut them and show the path on hover.
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    ui.radio_value(install_pick, Some(i), label.as_str())
+                        .on_hover_text(&label);
+                });
             }
             let Some(inst) = (*install_pick).and_then(|i| installs.get(i)).cloned() else {
                 return;

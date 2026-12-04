@@ -33,14 +33,21 @@ from PIL import Image
 
 args = sys.argv[1:]
 with open(os.environ["STUB_LOG"], "a") as f:
-    f.write(json.dumps(args) + "\n")
+    f.write(json.dumps(args + ["env:no-game-search=" + os.environ.get("UNREALIZER_NO_GAME_SEARCH", "")]) + "\n")
+as_json = args[0] == "--json"
+if as_json:
+    args = args[1:]
 cmd = args[0]
 
 def opt(name, default=None):
     return args[args.index(name) + 1] if name in args else default
 
-def wav(path, frames):
-    data = b"\0\0" * frames
+GLTF = {"accessors": [{"count": 3, "min": [0, 0, 0], "max": [1, 2, 1]}, {"count": 3}, {"count": 4, "max": [2.0]}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+        "animations": [{"name": "Walk", "samplers": [{"input": 2}], "channels": [{"target": {"path": "rotation"}}]}]}
+
+def wav(path, frames, tone=False):
+    data = (b"\0\0\x10\x20" if tone else b"\0\0\0\0") * (frames // 2)
     fmt = struct.pack("<HHIIHH", 1, 1, 22050, 44100, 2, 16)
     body = b"WAVE" + b"fmt " + struct.pack("<I", 16) + fmt + b"data" + struct.pack("<I", len(data)) + data
     Path(path).write_bytes(b"RIFF" + struct.pack("<I", len(body)) + body)
@@ -49,7 +56,8 @@ import struct
 if cmd == "scan":
     print("  Packages by game: Unreal Tournament 2004 (3)")
 elif cmd == "games":
-    pass
+    if os.environ.get("STUB_GAME"):
+        print(f"Unreal Tournament 2004 at {os.environ['STUB_GAME']}: installable")
 elif cmd == "batch":
     src, out = Path(args[1]), Path(opt("-o"))
     out.mkdir(parents=True, exist_ok=True)
@@ -72,11 +80,18 @@ elif cmd == "batch":
                 wav(p, 100)
             elif kind == "emptywav":
                 wav(p, 0)
+            elif kind == "tone":
+                wav(p, 2000, tone=True)
+            elif kind == "gltf":
+                p.write_text(json.dumps(GLTF))
+            elif kind == "gltf-empty":
+                p.write_text(json.dumps(GLTF | {"meshes": []}))
             elif kind == "mapjson":
                 p.write_text(json.dumps({"textures_resolved": 3, "textures_unresolved": ["Gone.Tex"]}))
             outputs.append(f"{rel}/{o}")
         pkgs.append({"path": rel, "status": spec.get("status", "converted"), "engine": "UE2 v128/29",
-                     "notes": spec.get("notes", []), "contents": spec.get("contents", {}), "outputs": outputs})
+                     "notes": spec.get("notes", []), "contents": spec.get("contents", {}), "outputs": outputs,
+                     "problems": spec.get("problems", [])})
     report = {"tool_version": "0.0-stub", "summary": {"packages": len(pkgs)}, "packages": pkgs}
     (out / "batch-report.json").write_text(json.dumps(report))
     print(f"Converted {len(pkgs)} package(s)")
@@ -90,6 +105,9 @@ elif cmd == "render":
     png, asset = opt("-o"), opt("--asset", "")
     if asset == "Hang":
         time.sleep(30)
+    if asset == "SavedEmpty":
+        print("Error: empty static mesh: UE2 StaticMesh SavedEmpty has no vertices or triangles (saved empty, nothing to convert)", file=sys.stderr)
+        sys.exit(1)
     if asset == "Crash":
         print("thread 'main' (1) panicked at /x/wgpu/buffer.rs:683:36:\nbuffer slice can not be empty\n"
               "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace", file=sys.stderr)
@@ -101,12 +119,28 @@ elif cmd == "render":
         im.paste((250, 250, 250, 255), (0, 0, 40, 20))
     elif asset != "Blank":
         im.paste((120, 60, 30, 255), (0, 0, 40, 20))
+    if "--anim" in args and asset != "Frozen":
+        im.paste((120, 60, 30, 255), (0, 20, 20, 40))  # the pose moves an arm
     im.save(png)
     print(f"Wrote {png}")
 elif cmd == "unpack":
     dest = Path(opt("-o"))
     (dest / "Textures").mkdir(parents=True, exist_ok=True)
     (dest / "Textures" / "FromUmod.utx").write_text(json.dumps({"outputs": {"textures/A.png": "texture"}}))
+elif cmd == "list":
+    spec = json.loads(Path(args[1]).read_text() or "{}")
+    if "exports" not in spec:
+        sys.exit("Error: stub package has no export list")
+    print("WARNING: noise before the JSON")
+    print(json.dumps({"package": args[1], "exports": [{"index": i, "class": c, "object": o} for i, (c, o) in enumerate(spec["exports"])]}))
+elif cmd == "export-sound":
+    pkg, dest = Path(args[1]), Path(opt("-o"))
+    dest.mkdir(parents=True, exist_ok=True)
+    for name in json.loads(pkg.read_text()).get("contents", {}).get("music", []):
+        (dest / f"{name}.it").write_bytes(b"" if name == "Mute" else b"IMPM....")
+    print(f"Exported sounds to {dest}")
+elif cmd == "support":
+    print(json.dumps([{"id": i, "name": i.upper()} for i in ("ut2004", "ut99dc", "ut2003", "ue5")]))
 else:
     sys.exit(f"stub: unknown command {cmd}")
 '''
@@ -207,6 +241,7 @@ class RunTests(unittest.TestCase):
         self.assertTrue(r["finished"])
         self.assertEqual({c: len(self.calls(c)) for c in n}, n)
         self.assertEqual(len(r["renders"]), 9)
+        self.assertTrue((self.out / "ledger/MyMod.jsonl").exists())
         self.run_mod()  # without --resume everything runs again
         self.assertEqual(len(self.calls("batch")), 2)
 
@@ -231,6 +266,100 @@ class RunTests(unittest.TestCase):
         self.assertTrue((self.out / "report-sheets/MyMod-flagged.png").exists())
         self.assertEqual(self.sweep("sheets", str(self.out)), 0)
         self.assertTrue((self.out / "sheets/mesh-01.png").exists())
+
+    def make_asset_mod(self) -> Path:
+        j = json.dumps
+        root = self.root / "Assets"
+        write(root / "Animations/Chars.ukx", j({
+            "exports": [["MeshAnimation", "Anims"], ["SkeletalMesh", "Hero"], ["SkeletalMesh", "Frozen"],
+                        ["SkeletalMesh", "Empty"], ["StaticMesh", "SavedEmpty"], ["Texture", "Skin"],
+                        ["Texture", "Gone"], ["FireTexture", "Flame"], ["Shader", "Shiny"], ["Sound", "Hit"],
+                        ["Sound", "Quiet"], ["Music", "Song"], ["Music", "Mute"], ["Class", "Foo"],
+                        ["Font", "F"], ["Font", "G"]],
+            "contents": {"skeletal_meshes": ["Hero", "Frozen", "Empty"], "static_meshes": ["SavedEmpty"],
+                         "textures": ["Skin", "Gone"], "sounds": ["Hit", "Quiet"], "music": ["Song", "Mute"],
+                         "classes": 1},
+            "outputs": {"meshes/Hero/Hero.gltf": "gltf", "meshes/Frozen/Frozen.gltf": "gltf",
+                        "meshes/Empty/Empty.gltf": "gltf-empty", "textures/Skin.png": "texture",
+                        "sounds/Hit.wav": "tone", "sounds/Quiet.wav": "wav"},
+            "problems": [{"summary": "Couldn't convert texture Gone.", "technical": "bad mip count 99"}],
+        }))
+        write(root / "Music/Loose.ogg", "OggS....")
+        return root
+
+    def test_ledger_has_one_row_per_export(self) -> None:
+        mod = self.make_asset_mod()
+        self.sweep("run", str(mod), "--out", str(self.out), "--cli", str(self.stub), "--game-root", str(self.game),
+                   "--timeout", "5", "--no-inside", "--game", "My Game")
+        rows = [json.loads(l) for l in (self.out / "ledger/Assets.jsonl").read_text().splitlines()]
+        got = {(r["class"], r["object"]): (r["status"], r["reason"]) for r in rows}
+        status = {k: v[0] for k, v in got.items()}
+        self.assertEqual(status, {
+            ("animation", "Anims"): "pass", ("skeletal_mesh", "Hero"): "pass", ("skeletal_mesh", "Frozen"): "warn",
+            ("skeletal_mesh", "Empty"): "fail", ("static_mesh", "SavedEmpty"): "skipped", ("texture", "Skin"): "pass",
+            ("texture", "Gone"): "fail", ("texture", "Flame"): "skipped", ("material", "Shiny"): "skipped",
+            ("sound", "Hit"): "pass", ("sound", "Quiet"): "warn", ("music", "Song"): "pass", ("music", "Mute"): "fail",
+            ("script", "Foo"): "skipped", ("other", "Font"): "skipped", ("music", "Loose"): "pass",
+        })
+        self.assertEqual(sum(r.get("n", 1) for r in rows), 17)  # 16 exports (2 fonts on one row) + the loose .ogg
+        self.assertEqual(got["skeletal_mesh", "Empty"][1], "no triangles")
+        self.assertIn("same as the rest pose", got["skeletal_mesh", "Frozen"][1])
+        self.assertIn("bad mip count", got["texture", "Gone"][1])
+        self.assertIn("silent", got["sound", "Quiet"][1])
+        self.assertTrue(all(r["game"] == "My Game" for r in rows))
+        pose = next(a for a in self.calls("render") if "--anim" in a and "Hero" in a)
+        self.assertEqual(pose[pose.index("--anim") + 1:pose.index("--anim") + 4], ["Walk", "--time", "1.0"])
+        r = json.loads((self.out / "results/Assets.json").read_text())
+        self.assertEqual(r["ledger"]["skeletal_mesh"], {"pass": 1, "warn": 1, "fail": 1})
+        ev = sweep.evaluate(r)
+        cats = {c for c, _, _ in ev["fails"]}
+        self.assertEqual(cats, {"mesh-bad", "music-bad"})  # the saved-empty mesh is a note, not a failure
+        self.assertTrue(any("saved empty" in w for w in ev["warns"]))
+        self.sweep("report", str(self.out))
+        self.assertEqual(len((self.out / "assets.jsonl").read_text().splitlines()), len(rows))
+        md = (self.out / "MATRIX.md").read_text()
+        self.assertIn("| My Game | 1/1/1/0 | - | - | 0/0/0/1 | 1/0/0/0 | 1/0/1/1 | 0/0/0/1 | 1/1/0/0 | 2/0/1/0 |", md)
+        self.assertIn("## Failures by cause", md)
+
+    def test_ledger_falls_back_to_batch_contents_without_a_list(self) -> None:
+        self.run_mod("--no-inside")  # the stub has no export list for these packages
+        rows = [json.loads(l) for l in (self.out / "ledger/MyMod.jsonl").read_text().splitlines()]
+        got = {(Path(r["package"]).name, r["class"], r["object"]): r["status"] for r in rows}
+        self.assertEqual(got["Mod.u", "skeletal_mesh", "Crash"], "fail")
+        self.assertEqual(got["ModMeshes.usx", "static_mesh", "White"], "warn")
+        self.assertEqual(got["DM-Mod.ut2", "map", "myLevel"], "warn")  # unresolved texture
+        self.assertEqual(got["Broken.u", "package", "Broken.u"], "skipped")
+
+    def test_all_runs_found_games_and_lists_the_rest(self) -> None:
+        dc = write(self.root / "DC/BOTPACK.U", json.dumps({"contents": {"vertex_meshes": ["Hero"]}})).parent
+        cfg = write(self.root / "sources.json", json.dumps({
+            "ut99dc": {"path": str(dc), "standalone": True, "profile": "ut99"},
+            "ue5": {"skip": "owner: not in this test"},
+        }))
+        os.environ["STUB_GAME"] = str(self.game)
+        self.addCleanup(os.environ.pop, "STUB_GAME")
+        steam, sweep.STEAM_COMMON = sweep.STEAM_COMMON, self.root / "no-steam"
+        self.addCleanup(setattr, sweep, "STEAM_COMMON", steam)
+        common = ["--out", str(self.out), "--cli", str(self.stub), "--sources", str(cfg), "--timeout", "5"]
+        self.sweep("all", "--list", *common)
+        self.assertFalse(self.out.exists())
+        self.sweep("all", *common)
+        meta = json.loads((self.out / "sweep.json").read_text())
+        self.assertEqual([(s["id"], s["game"]) for s in meta["sources"]], [("ut2004", "ut2004"), ("ut99dc", "ut99dc")])
+        self.assertEqual({u["id"]: u["why"] for u in meta["untested"]},
+                         {"ut2003": "no files found", "ue5": "owner: not in this test"})
+        dc_result = json.loads((self.out / "results/ut99dc.json").read_text())
+        self.assertTrue(dc_result["standalone"])
+        self.assertIsNone(dc_result["game_root"])
+        dc_batch = next(a for a in self.calls("batch") if a[1] == str(dc))
+        self.assertEqual(dc_batch[-1], "env:no-game-search=1")
+        self.assertEqual([a for a in dc_batch if a == "--search"], ["--search"])  # only its own folder
+        pc_batch = next(a for a in self.calls("batch") if a[1] == str(self.game))
+        self.assertEqual(pc_batch[-1], "env:no-game-search=")
+        self.sweep("report", str(self.out))
+        md = (self.out / "MATRIX.md").read_text()
+        self.assertIn("| UT99DC | - | 1/0/0/0 |", md)
+        self.assertIn("| UE5 | owner: not in this test |", md)
 
     def test_archive_source_with_backslashes_and_nested_umod(self) -> None:
         arc = self.root / "dl/Cool Mod.zip"
@@ -291,6 +420,84 @@ class HelperTests(unittest.TestCase):
             self.assertIsNone(sweep.wav_problem(wav("adpcm.wav", 10, fmt_tag=2)))
             self.assertEqual(sweep.wav_problem(wav("empty.wav", 0)), "empty")
             self.assertTrue(sweep.wav_problem(_bytes(t / "x.wav", b"OggS....")).startswith("unreadable"))
+
+    def test_wav_note_and_texture_note(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+
+            def wav(name: str, data: bytes) -> Path:
+                fmt = struct.pack("<HHIIHH", 1, 1, 22050, 44100, 2, 16)
+                body = b"WAVE" + b"fmt " + struct.pack("<I", 16) + fmt + b"data" + struct.pack("<I", len(data)) + data
+                return _bytes(t / name, b"RIFF" + struct.pack("<I", len(body)) + body)
+
+            self.assertEqual(sweep.wav_note(wav("silent.wav", b"\x05\0" * 4000)), "silent")
+            self.assertEqual(sweep.wav_note(wav("short.wav", b"\x01\0\x09\0" * 10)), "short")
+            self.assertIsNone(sweep.wav_note(wav("ok.wav", b"\x01\0\x09\0" * 2000)))
+            self.assertEqual(sweep.sound_problem(_bytes(t / "a.ogg", b"nope")), "unreadable: not an Ogg file")
+            self.assertEqual(sweep.sound_problem(_bytes(t / "b.it", b"")), "empty")
+            if sweep.HAS_PIL:
+                sweep.Image.new("RGBA", (4, 4), (9, 9, 9, 0)).save(t / "clear.png")
+                sweep.Image.new("RGBA", (4, 4), (9, 9, 9, 255)).save(t / "flat.png")
+                self.assertEqual(sweep.texture_note(t / "clear.png"), "transparent")
+                self.assertEqual(sweep.texture_note(t / "flat.png"), "solid")
+
+    def test_gltf_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            g = {"accessors": [{"count": 3, "min": [0, 0, 0], "max": [1, 1, 1]}, {"count": 6}, {"count": 5, "max": [4.0]},
+                               {"count": 0, "max": [0.0]}],
+                 "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+                 "animations": [{"name": "Morph", "samplers": [{"input": 2}], "channels": [{"target": {"path": "weights"}}]},
+                                {"name": "Run", "samplers": [{"input": 2}], "channels": [{"target": {"path": "rotation"}}]},
+                                {"name": "Dead", "samplers": [{"input": 3}], "channels": [{"target": {"path": "rotation"}}]}]}
+            write(t / "a/a.gltf", json.dumps(g))
+            write(t / "a/closure.json", json.dumps({"manifest": {"entries": [
+                {"source_class": "Texture", "source_name": "A", "status": "unresolved"},
+                {"source_class": "Texture", "source_name": "A", "status": "resolved"},
+                {"source_class": "Texture", "source_name": "B", "status": "unresolved"}]}}))
+            self.assertEqual(sweep.gltf_check(t / "a/a.gltf"), {
+                "triangles": 2, "anims": 3, "bad_anims": 1, "bad_anim_names": ["Dead"], "pose": ["Run", 2.0],
+                "unresolved_textures": 1})
+            g["accessors"][0]["max"] = [1, None, 1]
+            write(t / "b.gltf", json.dumps(g))
+            self.assertEqual(sweep.gltf_check(t / "b.gltf")["problem"], "bounds are not numbers")
+            g["accessors"][0]["max"] = [1, 5e6, 1]
+            write(t / "c.gltf", json.dumps(g))
+            self.assertIn("huge", sweep.gltf_check(t / "c.gltf")["problem"])
+            self.assertIn("unreadable", sweep.gltf_check(t / "missing.gltf")["problem"])
+
+    def test_extract_gdrom(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+
+            def record(name: bytes, lba: int, size: int, is_dir: bool = False) -> bytes:
+                rec = bytearray(33 + len(name) + (1 - len(name) % 2))
+                rec[0], rec[32] = len(rec), len(name)
+                struct.pack_into("<I", rec, 2, lba)
+                struct.pack_into("<I", rec, 10, size)
+                rec[25] = 2 if is_dir else 0
+                rec[33:33 + len(name)] = name
+                return bytes(rec)
+
+            base = 45000  # the image is one data track that starts the high-density area
+            sectors = {16: bytearray(2048)}
+            sectors[16][1:6] = b"CD001"
+            sectors[16][156:190] = record(b"\x00", base + 20, 2048, True)
+            sectors[20] = record(b"\x00", base + 20, 2048, True) + record(b"\x01", base + 20, 2048, True) \
+                + record(b"BOTPACK.U;1", base + 21, 5) + record(b"MAPS", base + 22, 2048, True)
+            sectors[21] = b"hello"
+            sectors[22] = record(b"\x00", base + 22, 2048, True) + record(b"\x01", base + 20, 2048, True) \
+                + record(b"DM_DC.UNR;1", base + 23, 2500)
+            sectors[23], sectors[24] = b"A" * 2048, b"B" * 452
+            raw = b"".join(b"\0" * 16 + bytes(sectors.get(i, b"")).ljust(2048, b"\0") + b"\0" * 288 for i in range(25))
+            _bytes(t / "disc (Track 03).bin", raw)
+            cue = write(t / "disc.cue", 'REM SINGLE-DENSITY AREA\nFILE "disc (Track 01).bin" BINARY\n  TRACK 01 MODE1/2352\n'
+                        '    INDEX 01 00:00:00\nREM HIGH-DENSITY AREA\nFILE "disc (Track 03).bin" BINARY\n'
+                        '  TRACK 03 MODE1/2352\n    INDEX 01 00:00:00\n')
+            self.assertIsNone(sweep.extract_gdrom(cue, t / "out"))
+            self.assertEqual((t / "out/BOTPACK.U").read_bytes(), b"hello")
+            self.assertEqual((t / "out/MAPS/DM_DC.UNR").read_bytes(), b"A" * 2048 + b"B" * 452)
+            self.assertIn("not a GD-ROM", sweep.extract_gdrom(write(t / "cd.cue", 'FILE "x.bin" BINARY\n'), t / "o2"))
 
     def test_signature_groups_paths_names_and_numbers(self) -> None:
         a = sweep.signature("Error: /a/b/Foo.utx: export 12 'Rock' implausible count 99")

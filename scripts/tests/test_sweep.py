@@ -370,6 +370,8 @@ class RunTests(unittest.TestCase):
             "Game/Hero.uasset": {"exports": [["SkeletalMesh", "Hero"]], "out": {"Game/Hero.gltf": "gltf"}},
             "Game/Weapons/Gun.uasset": {"exports": [["StaticMesh", "Gun"]], "out": {"Game/Weapons/Gun.gltf": "gltf"}},
             "Game/Skin.uasset": {"exports": [["Texture2D", "Skin"]], "out": {"Game/Skin.png": "solid"}},
+            "Game/Font.uasset": {"exports": [["Font", "Font"], ["Texture2D", "Font_PageA"], ["Texture2D", "Font_PageB"]],
+                                 "out": {"Game/Font.png": "solid", "Game/Font_Font_PageB.png": "solid"}},
             "Game/Hit.uasset": {"exports": [["SoundWave", "Hit"]], "out": {"Game/Hit.ogg": "ogg"}},
             "Game/Bad.uasset": {"exports": [["SoundWave", "Bad"]], "status": "failed", "notes": ["no readable payload"]},
             "Game/Walk.uasset": {"exports": [["AnimSequence", "Walk"]], "status": "nothing-to-convert"},
@@ -386,6 +388,8 @@ class RunTests(unittest.TestCase):
         self.assertEqual({k: v["status"] for k, v in got.items()}, {
             ("Hero.uasset", "skeletal_mesh", "Hero"): "pass", ("Gun.uasset", "static_mesh", "Gun"): "pass",
             ("Skin.uasset", "texture", "Skin"): "warn", ("Hit.uasset", "sound", "Hit"): "pass",
+            ("Font.uasset", "texture", "Font_PageA"): "warn", ("Font.uasset", "texture", "Font_PageB"): "warn",
+            ("Font.uasset", "other", "Font"): "skipped",
             ("Bad.uasset", "sound", "Bad"): "fail", ("Walk.uasset", "animation", "Walk"): "skipped",
             ("BP.uasset", "material", "M"): "skipped", ("BP.uasset", "other", "Blueprint"): "skipped",
             ("DM-A.umap", "map", "DM-A"): "pass", ("DM-A.umap", "other", "World"): "skipped",

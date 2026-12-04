@@ -550,6 +550,11 @@ class HelperTests(unittest.TestCase):
         c = sweep.cause({"object": "Rock.uasset", "package": "Game/Meshes/Rock.uasset",
                          "reason": "failed: failed to read StaticMesh Rock from /p/Rock.uasset: unsupported: no LOD"})
         self.assertEqual(c, "failed: failed to read StaticMesh <name> from <path>: unsupported: no LOD")
+        long = "no audio payload found (" + "x" * 150 + "); streamed data is not supported"
+        d = [sweep.cause({"object": n, "package": "S.uax", "reason": ("convert: invalid data: Sound " + n + ": " + long)[-200:]})
+             for n in ("hit", "a_much_longer_sound_name")]
+        self.assertEqual(d[0], d[1])
+        self.assertTrue(d[0].endswith("streamed data is not supported"))
 
     def test_assign_ids_are_unique_and_stable(self) -> None:
         pairs = sweep.assign_ids([Path("/x/Mod"), Path("/y/Mod"), Path("/z/Pack.zip")], {"/y/Mod": "Mod-old"})

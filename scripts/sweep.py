@@ -1657,7 +1657,7 @@ def cmd_all(args) -> int:
 # ---------------------------------------------------------------------------
 
 
-def signature(msg: str) -> str:
+def signature(msg: str, limit: int | None = 160) -> str:
     """Group identical errors: drop paths, quoted names and numbers."""
     line = error_line(msg) or msg
     line = re.sub(r"^(Error|error):\s*", "", line.strip())
@@ -1665,7 +1665,7 @@ def signature(msg: str) -> str:
     line = re.sub(r"(['\"`])[^'\"`]*\1", "<name>", line)
     line = re.sub(r"0x[0-9a-fA-F]+", "<hex>", line)
     line = re.sub(r"\d+(\.\d+)?", "<n>", line)
-    return line[:160]
+    return line[:limit]
 
 
 def evaluate(r: dict) -> dict:
@@ -1810,6 +1810,9 @@ MATRIX_COLUMNS = (("skeletal_mesh", "Characters / skeletal"), ("vertex_mesh", "V
                   ("map", "Maps"), ("script", "Scripts"), ("package", "Packages"), ("other", "Other"))  # fmt: skip
 
 
+CAUSE_TAIL = 140
+
+
 def cause(row: dict) -> str:
     """A ledger row's reason with the asset's own names masked, so that the same error on
     a thousand assets groups into one cause."""
@@ -1818,7 +1821,9 @@ def cause(row: dict) -> str:
     for name in sorted((n for n in names if len(n) >= 3), key=len, reverse=True):
         reason = re.sub(re.escape(name), "<name>", reason, flags=re.I)
     reason = re.sub(r"\b(Sound|StaticMesh|SkeletalMesh|texture|Texture|mesh) [A-Za-z0-9_\-]+", r"\1 <name>", reason)
-    return signature(reason)
+    sig = signature(reason, None)
+    # The ledger keeps the end of a long error, so the cut start moves with the name's length.
+    return sig if len(sig) <= CAUSE_TAIL else "..." + sig[-CAUSE_TAIL:]
 
 
 def write_matrix(out: Path, rows: list[tuple[dict, dict | None]], meta: dict) -> dict:

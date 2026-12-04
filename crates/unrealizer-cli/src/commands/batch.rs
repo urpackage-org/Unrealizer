@@ -370,7 +370,10 @@ fn run_archives_inner(
                         }
                         os.push(".png");
                         let png = PathBuf::from(os);
-                        std::fs::write(&png, unrealizer_core::export::png::encode_texture_png(&t)?)?;
+                        std::fs::write(
+                            &png,
+                            unrealizer_core::export::png::encode_texture_png(&t)?,
+                        )?;
                         pngs.push(png);
                     }
                     Ok(pngs)

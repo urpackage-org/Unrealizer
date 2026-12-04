@@ -565,11 +565,7 @@ pub fn read_model_polys(
 type ModelBody = (Vec<BspNode>, Vec<BspSurf>, Vec<i32>);
 
 /// BSP nodes, surfaces and vertices of a UE1/UE2 `UModel`.
-fn read_model_body(
-    r: &mut PkgReader<'_>,
-    ue2: bool,
-    dead_sphere: bool,
-) -> Result<ModelBody> {
+fn read_model_body(r: &mut PkgReader<'_>, ue2: bool, dead_sphere: bool) -> Result<ModelBody> {
     let node_count = ensure_count(r.read_compact_index()?, "bsp nodes")?;
     let mut nodes = Vec::with_capacity(node_count.min(65_536));
     for _ in 0..node_count {

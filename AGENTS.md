@@ -6,4 +6,5 @@ Use [CONTEXT.md](CONTEXT.md) to select the relevant stage and
 contracts before implementation. Keep those rules in their existing files.
 
 Close every milestone per [shared/documentation-maintenance.md](shared/documentation-maintenance.md):
-docs, commit, push, merge to `main`.
+docs, commit, push to the public `urpackage-org/Unrealizer` as `urpackage`
+(never `origin`/jf1shh), merge to `main`.

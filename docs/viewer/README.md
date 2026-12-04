@@ -67,6 +67,19 @@ assets look the way they do in UnrealEd.
 
 ![Textured glTF](textured-gltf.png) ![Weapon in Lit Wireframe](weapon-wireframe.png)
 
+## Details panel
+
+Rows in Details act like the Content Browser's: hover says what a row does,
+double-click runs it, right-click lists every action.
+
+- **Materials:** double-click opens the slot's texture in the texture view;
+  right-click also opens its normal, roughness/metal or glow map, saves the
+  texture as PNG, or copies the name. **⬅** or Esc returns to the model.
+- **Source line:** double-click shows the file in the Content Browser;
+  right-click opens its folder or copies the path.
+- **Sounds:** double-click the name to play or stop.
+- Any value, bone or animation name: right-click to copy.
+
 ## Animation
 
 Characters with animations (UE1/UE2/UE3 skeletal meshes) get a transport bar

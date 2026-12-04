@@ -9,6 +9,7 @@ use eframe::egui::{self, Color32, RichText};
 use crate::anim::AnimPlayer;
 use crate::browser::{ContentTree, TreeEvent, TreeHighlight};
 use crate::builder::{BuilderEvent, CharacterBuilder};
+use crate::details::{self, DetailsAction};
 use crate::diagnostics::{
     self, AssetSnapshot, BugReportBundle, BugReportInput, MaterialSummary, MeshSummary, ViewDetails,
 };
@@ -17,7 +18,7 @@ use crate::mapbuilder::{MapBuilder, MapEvent};
 use crate::photo::panel::{PhotoEvent, PhotoPanel};
 use crate::prefs::ViewerPrefs;
 use crate::print_panel::{PrintAction, PrintPanel};
-use crate::scene::{Scene, ViewMesh};
+use crate::scene::{Scene, ViewImage, ViewMesh};
 use crate::script_editor::ScriptEditor;
 use crate::theme;
 use crate::updater::{self, UpdateCheckOutcome, UpdateRelease};
@@ -143,11 +144,15 @@ struct TextureViewState {
     checkerboard: bool,
     handle: Option<egui::TextureHandle>,
     cached_key: Option<(usize, ChannelMode)>,
+    /// Opened from the Details panel over this model: the header offers a
+    /// way back to it, and the scene still holds it.
+    back_to: Option<String>,
 }
 
 impl TextureViewState {
     fn new(tex: ViewTexture) -> Self {
         Self {
+            back_to: None,
             tex,
             mip: 0,
             channel: ChannelMode::Rgba,
@@ -1726,21 +1731,125 @@ impl ViewerApp {
     }
 
     fn details_body(&mut self, ui: &mut egui::Ui) {
+        let mut actions = Vec::new();
+        self.details_items(ui, &mut actions);
+        for action in actions {
+            self.details_action(ui.ctx(), action);
+        }
+    }
+
+    /// Run what the user picked in the Details panel.
+    fn details_action(&mut self, ctx: &egui::Context, action: DetailsAction) {
+        match action {
+            DetailsAction::ViewImage {
+                image,
+                map,
+                material,
+            } => {
+                let model = self
+                    .scene
+                    .models()
+                    .first()
+                    .map(|m| m.mesh.name.clone())
+                    .unwrap_or_default();
+                let tex = ViewTexture {
+                    name: image.name.clone(),
+                    source: format!("{map} of {material} on {model}"),
+                    width: image.width,
+                    height: image.height,
+                    format: "RGBA8 (as the viewer draws it)".into(),
+                    mips: vec![(*image).clone()],
+                    shader_summary: None,
+                };
+                self.active_view.stop_audio();
+                let mut tv = TextureViewState::new(tex);
+                tv.back_to = Some(model);
+                self.active_view = ActiveView::Texture(tv);
+                self.log(
+                    LogLevel::Info,
+                    format!("Viewing {} ({map} of {material})", image.name),
+                );
+            }
+            DetailsAction::SaveImage(image) => {
+                let (lvl, msg) = save_image_png(&image.name, &image);
+                self.log(lvl, msg);
+            }
+            DetailsAction::PlayAnimation(i) => {
+                if !matches!(self.active_view, ActiveView::Mesh) {
+                    self.active_view = ActiveView::Mesh;
+                }
+                self.player.play(i);
+            }
+            DetailsAction::PlayAudio => {
+                if let ActiveView::Audio(av) = &mut self.active_view {
+                    if let Err(e) = av.play() {
+                        self.log(LogLevel::Warn, e);
+                    }
+                }
+            }
+            DetailsAction::StopAudio => {
+                if let ActiveView::Audio(av) = &mut self.active_view {
+                    av.stop();
+                }
+            }
+            DetailsAction::BackToModel => self.active_view = ActiveView::Mesh,
+            DetailsAction::Copy(text) => {
+                ctx.copy_text(text.clone());
+                self.log(LogLevel::Info, format!("Copied \"{text}\""));
+            }
+            DetailsAction::ShowInBrowser => {
+                if let Some(sel) = self.selected.clone() {
+                    // A search filter could hide the row being shown.
+                    self.tree.filter.clear();
+                    self.tree.show_selection(&sel.path, sel.object.is_some());
+                }
+            }
+            DetailsAction::OpenFolder => {
+                if let Some(dir) = self
+                    .selected
+                    .as_ref()
+                    .and_then(|s| s.path.parent())
+                    .map(Path::to_path_buf)
+                {
+                    if let Err(e) = diagnostics::open_folder(&dir) {
+                        self.log(LogLevel::Warn, e);
+                    }
+                }
+            }
+        }
+    }
+
+    fn details_items(&mut self, ui: &mut egui::Ui, actions: &mut Vec<DetailsAction>) {
+        let has_file = self.selected.is_some();
         match &self.active_view {
             ActiveView::Texture(tv) => {
+                if let Some(model) = &tv.back_to {
+                    if ui
+                        .button(format!("⬅ Back to {model}"))
+                        .on_hover_text("Return to the model (Esc)")
+                        .clicked()
+                    {
+                        actions.push(DetailsAction::BackToModel);
+                    }
+                    ui.add_space(4.0);
+                }
                 ui.label(
                     RichText::new(&tv.tex.name)
                         .size(17.0)
                         .strong()
                         .color(theme::text_bright()),
-                );
+                )
+                .context_menu(|ui| {
+                    if ui.button("📋 Copy name").clicked() {
+                        actions.push(DetailsAction::Copy(tv.tex.name.clone()));
+                        ui.close();
+                    }
+                });
                 ui.horizontal(|ui| {
                     theme::badge(ui, "Texture", theme::family_color("Image"));
-                    ui.label(
-                        RichText::new(&tv.tex.source)
-                            .color(theme::text_dim())
-                            .size(11.0),
-                    );
+                    // A map opened from a model is not a file of its own.
+                    let file = has_file && tv.back_to.is_none();
+                    details::source_line(ui, &tv.tex.source, file, actions);
                 });
                 ui.add_space(6.0);
                 egui::Grid::new("tex_stats")
@@ -1748,10 +1857,16 @@ impl ViewerApp {
                     .striped(true)
                     .show(ui, |ui| {
                         ui.label(RichText::new("Dimensions").color(theme::text_dim()));
-                        ui.label(format!("{} × {} px", tv.tex.width, tv.tex.height));
+                        let dims = format!("{} × {} px", tv.tex.width, tv.tex.height);
+                        details::copyable_value(ui, dims.clone(), dims, actions);
                         ui.end_row();
                         ui.label(RichText::new("Format").color(theme::text_dim()));
-                        ui.label(&tv.tex.format);
+                        details::copyable_value(
+                            ui,
+                            tv.tex.format.as_str(),
+                            tv.tex.format.clone(),
+                            actions,
+                        );
                         ui.end_row();
                         ui.label(RichText::new("Mip levels").color(theme::text_dim()));
                         ui.label(tv.tex.mips.len().to_string());
@@ -1768,19 +1883,46 @@ impl ViewerApp {
                 return;
             }
             ActiveView::Audio(av) => {
-                ui.label(
-                    RichText::new(&av.audio.name)
-                        .size(17.0)
-                        .strong()
-                        .color(theme::text_bright()),
-                );
+                let playing = av.playback.is_some();
+                let (resp, ()) = details::clickable_row(ui, "audio_title", true, |ui| {
+                    let icon = if playing { "⏹" } else { "▶" };
+                    ui.label(
+                        RichText::new(format!("{icon} {}", av.audio.name))
+                            .size(17.0)
+                            .strong()
+                            .color(theme::text_bright()),
+                    );
+                });
+                let resp = resp.on_hover_text(if playing {
+                    "Double-click to stop. Right-click for more."
+                } else {
+                    "Double-click to play. Right-click for more."
+                });
+                if resp.double_clicked() {
+                    actions.push(if playing {
+                        DetailsAction::StopAudio
+                    } else {
+                        DetailsAction::PlayAudio
+                    });
+                }
+                resp.context_menu(|ui| {
+                    if playing {
+                        if ui.button("⏹ Stop").clicked() {
+                            actions.push(DetailsAction::StopAudio);
+                            ui.close();
+                        }
+                    } else if ui.button("▶ Play").clicked() {
+                        actions.push(DetailsAction::PlayAudio);
+                        ui.close();
+                    }
+                    if ui.button("📋 Copy name").clicked() {
+                        actions.push(DetailsAction::Copy(av.audio.name.clone()));
+                        ui.close();
+                    }
+                });
                 ui.horizontal(|ui| {
                     theme::badge(ui, "Audio", theme::family_color("Audio"));
-                    ui.label(
-                        RichText::new(&av.audio.source)
-                            .color(theme::text_dim())
-                            .size(11.0),
-                    );
+                    details::source_line(ui, &av.audio.source, has_file, actions);
                 });
                 ui.add_space(6.0);
                 egui::Grid::new("audio_stats")
@@ -1820,11 +1962,7 @@ impl ViewerApp {
                 );
                 ui.horizontal(|ui| {
                     theme::badge(ui, &txt.language, theme::family_color("Config"));
-                    ui.label(
-                        RichText::new(&txt.source)
-                            .color(theme::text_dim())
-                            .size(11.0),
-                    );
+                    details::source_line(ui, &txt.source, has_file, actions);
                 });
                 ui.add_space(6.0);
                 egui::Grid::new("text_stats")
@@ -1862,11 +2000,7 @@ impl ViewerApp {
         );
         ui.horizontal(|ui| {
             theme::badge(ui, mesh.kind.label(), theme::accent_warm());
-            ui.label(
-                RichText::new(&mesh.source)
-                    .color(theme::text_dim())
-                    .size(11.0),
-            );
+            details::source_line(ui, &mesh.source, has_file, actions);
         });
         ui.add_space(6.0);
 
@@ -1879,7 +2013,7 @@ impl ViewerApp {
                     .show(ui, |ui| {
                         let mut row = |k: &str, v: String| {
                             ui.label(RichText::new(k).color(theme::text_dim()));
-                            ui.label(v);
+                            details::copyable_value(ui, v.clone(), v, actions);
                             ui.end_row();
                         };
                         row("Vertices", mesh.positions.len().to_string());
@@ -1905,58 +2039,106 @@ impl ViewerApp {
             .default_open(true)
             .show(ui, |ui| {
                 for (i, mat) in mesh.materials.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        let size = egui::vec2(36.0, 36.0);
-                        match self.thumbnails.get(i).and_then(|t| t.as_ref()) {
-                            Some(tex) => {
-                                ui.add(egui::Image::new((tex.id(), size)).corner_radius(2));
+                    let maps = details::material_maps(mat);
+                    let (resp, ()) =
+                        details::clickable_row(ui, ("material", i), !maps.is_empty(), |ui| {
+                            let size = egui::vec2(36.0, 36.0);
+                            match self.thumbnails.get(i).and_then(|t| t.as_ref()) {
+                                Some(tex) => {
+                                    ui.add(egui::Image::new((tex.id(), size)).corner_radius(2));
+                                }
+                                None => {
+                                    let (rect, _) =
+                                        ui.allocate_exact_size(size, egui::Sense::hover());
+                                    let c = mat.base_color;
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        2.0,
+                                        Color32::from_rgb(
+                                            (c[0] * 255.0) as u8,
+                                            (c[1] * 255.0) as u8,
+                                            (c[2] * 255.0) as u8,
+                                        ),
+                                    );
+                                }
                             }
-                            None => {
-                                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                                let c = mat.base_color;
-                                ui.painter().rect_filled(
-                                    rect,
-                                    2.0,
-                                    Color32::from_rgb(
-                                        (c[0] * 255.0) as u8,
-                                        (c[1] * 255.0) as u8,
-                                        (c[2] * 255.0) as u8,
-                                    ),
-                                );
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(&mat.name).color(theme::text_bright()));
+                                let mut flags = Vec::new();
+                                match mat.blend_mode {
+                                    unrealizer_core::ir::material::BlendMode::Opaque => {}
+                                    unrealizer_core::ir::material::BlendMode::Masked => {
+                                        flags.push(format!("Masked @ {:.2}", mat.alpha_cutoff))
+                                    }
+                                    unrealizer_core::ir::material::BlendMode::Translucent => {
+                                        flags.push("Translucent".into())
+                                    }
+                                    unrealizer_core::ir::material::BlendMode::Additive => {
+                                        flags.push("Additive".into())
+                                    }
+                                    unrealizer_core::ir::material::BlendMode::Modulate => {
+                                        flags.push("Modulate".into())
+                                    }
+                                }
+                                if mat.unlit {
+                                    flags.push("Unlit".into());
+                                }
+                                let detail = match &mat.texture {
+                                    Some(t) => format!("Slot {i} · {}×{}", t.width, t.height),
+                                    None => format!("Slot {i} · no texture"),
+                                };
+                                let detail = if flags.is_empty() {
+                                    detail
+                                } else {
+                                    format!("{detail} · {}", flags.join(", "))
+                                };
+                                ui.label(RichText::new(detail).size(11.0).color(theme::text_dim()));
+                            });
+                        });
+                    let resp = resp.on_hover_text(if maps.is_empty() {
+                        "No texture in this slot. Right-click to copy its name."
+                    } else {
+                        "Double-click to view the texture. Right-click for more."
+                    });
+                    if resp.double_clicked() {
+                        if let Some((map, image)) = maps.first() {
+                            actions.push(DetailsAction::ViewImage {
+                                image: image.clone(),
+                                map,
+                                material: mat.name.clone(),
+                            });
+                        }
+                    }
+                    resp.context_menu(|ui| {
+                        for (map, image) in &maps {
+                            let label = format!(
+                                "🖼 View {} ({}×{})",
+                                map.to_lowercase(),
+                                image.width,
+                                image.height
+                            );
+                            if ui.button(label).clicked() {
+                                actions.push(DetailsAction::ViewImage {
+                                    image: image.clone(),
+                                    map,
+                                    material: mat.name.clone(),
+                                });
+                                ui.close();
                             }
                         }
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(&mat.name).color(theme::text_bright()));
-                            let mut flags = Vec::new();
-                            match mat.blend_mode {
-                                unrealizer_core::ir::material::BlendMode::Opaque => {}
-                                unrealizer_core::ir::material::BlendMode::Masked => {
-                                    flags.push(format!("Masked @ {:.2}", mat.alpha_cutoff))
-                                }
-                                unrealizer_core::ir::material::BlendMode::Translucent => {
-                                    flags.push("Translucent".into())
-                                }
-                                unrealizer_core::ir::material::BlendMode::Additive => {
-                                    flags.push("Additive".into())
-                                }
-                                unrealizer_core::ir::material::BlendMode::Modulate => {
-                                    flags.push("Modulate".into())
-                                }
+                        if let Some((_, image)) = maps.first() {
+                            if ui.button("💾 Save texture as PNG").clicked() {
+                                actions.push(DetailsAction::SaveImage(image.clone()));
+                                ui.close();
                             }
-                            if mat.unlit {
-                                flags.push("Unlit".into());
-                            }
-                            let detail = match &mat.texture {
-                                Some(t) => format!("Slot {i} · {}×{}", t.width, t.height),
-                                None => format!("Slot {i} · no texture"),
-                            };
-                            let detail = if flags.is_empty() {
-                                detail
-                            } else {
-                                format!("{detail} · {}", flags.join(", "))
-                            };
-                            ui.label(RichText::new(detail).size(11.0).color(theme::text_dim()));
-                        });
+                        }
+                        if !maps.is_empty() {
+                            ui.separator();
+                        }
+                        if ui.button("📋 Copy material name").clicked() {
+                            actions.push(DetailsAction::Copy(mat.name.clone()));
+                            ui.close();
+                        }
                     });
                 }
                 // A package opened away from its game shows flat slot colours:
@@ -2018,9 +2200,23 @@ impl ViewerApp {
                         if shown > 2000 || depth > 256 {
                             break;
                         }
-                        ui.horizontal(|ui| {
+                        let bone = &mesh.bones[i];
+                        let (resp, ()) = details::clickable_row(ui, ("bone", i), false, |ui| {
                             ui.add_space(depth as f32 * 10.0);
-                            ui.label(RichText::new(format!("• {}", mesh.bones[i].name)).size(12.0));
+                            ui.label(RichText::new(format!("• {}", bone.name)).size(12.0));
+                        });
+                        let parent = bone
+                            .parent
+                            .and_then(|p| mesh.bones.get(p))
+                            .map_or("none (root)".to_string(), |p| p.name.clone());
+                        resp.on_hover_text(format!(
+                            "Bone {i} · parent: {parent}\nRight-click to copy its name."
+                        ))
+                        .context_menu(|ui| {
+                            if ui.button("📋 Copy bone name").clicked() {
+                                actions.push(DetailsAction::Copy(bone.name.clone()));
+                                ui.close();
+                            }
                         });
                         for &c in children[i].iter().rev() {
                             stack.push((c, depth + 1));
@@ -2037,17 +2233,36 @@ impl ViewerApp {
                         for (i, a) in skin.animations.iter().enumerate() {
                             let playing = self.player.current == Some(i);
                             let label = format!("▶ {}  ({:.1}s)", a.name, a.duration);
-                            if ui
+                            let resp = ui
                                 .selectable_label(playing, RichText::new(label).size(12.0))
-                                .clicked()
-                            {
-                                self.player.play(i);
+                                .on_hover_text("Click to play. Right-click for more.");
+                            if resp.clicked() {
+                                actions.push(DetailsAction::PlayAnimation(i));
                             }
+                            resp.context_menu(|ui| {
+                                if ui.button("▶ Play").clicked() {
+                                    actions.push(DetailsAction::PlayAnimation(i));
+                                    ui.close();
+                                }
+                                if ui.button("📋 Copy name").clicked() {
+                                    actions.push(DetailsAction::Copy(a.name.clone()));
+                                    ui.close();
+                                }
+                            });
                         }
                     }
                     None => {
                         for name in &mesh.animation_names {
-                            ui.label(RichText::new(format!("▶ {name}")).size(12.0));
+                            details::copyable_value(
+                                ui,
+                                RichText::new(format!("▶ {name}")).size(12.0),
+                                name.clone(),
+                                actions,
+                            )
+                            .on_hover_text(
+                                "This model's animations are listed but not playable here. \
+                                 Right-click to copy the name.",
+                            );
                         }
                     }
                 });
@@ -2238,6 +2453,7 @@ impl eframe::App for ViewerApp {
 
         let mut logs: Vec<(LogLevel, String)> = Vec::new();
         let mut open_in_script: Option<PathBuf> = None;
+        let mut back_to_model = false;
         let mut proceed_pending = false;
 
         egui::CentralPanel::no_frame()
@@ -2289,7 +2505,10 @@ impl eframe::App for ViewerApp {
                     }
                 }
                 ActiveView::Texture(tv) => {
-                    draw_texture_view(ui, &ctx, tv, &mut logs);
+                    draw_texture_view(ui, &ctx, tv, &mut logs, &mut back_to_model);
+                    if tv.back_to.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        back_to_model = true;
+                    }
                 }
                 ActiveView::Audio(av) => {
                     if draw_audio_view(ui, av, &mut logs) {
@@ -2316,6 +2535,9 @@ impl eframe::App for ViewerApp {
                 self.spawn_load(&ctx, req);
             }
         }
+        if back_to_model {
+            self.active_view = ActiveView::Mesh;
+        }
         if let Some(p) = open_in_script {
             self.workspace = Workspace::Script;
             self.script.open_path(&ctx, &p);
@@ -2334,11 +2556,22 @@ fn draw_texture_view(
     ctx: &egui::Context,
     tv: &mut TextureViewState,
     logs: &mut Vec<(LogLevel, String)>,
+    go_back: &mut bool,
 ) {
     tv.ensure_handle(ctx);
     theme::header_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
+            if let Some(mesh) = &tv.back_to {
+                if ui
+                    .button(format!("⬅ {mesh}"))
+                    .on_hover_text("Back to the model (Esc)")
+                    .clicked()
+                {
+                    *go_back = true;
+                }
+                ui.separator();
+            }
             ui.label(
                 RichText::new(&tv.tex.name)
                     .strong()
@@ -2388,38 +2621,13 @@ fn draw_texture_view(
                     });
             }
             ui.separator();
-            if ui.button("💾 Save PNG").clicked() {
+            if ui
+                .button("💾 Save PNG")
+                .on_hover_text("Save this mip to the exports folder")
+                .clicked()
+            {
                 if let Some(img) = tv.tex.mips.get(tv.mip) {
-                    let clean: String = tv
-                        .tex
-                        .name
-                        .chars()
-                        .map(|c| {
-                            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                                c
-                            } else {
-                                '_'
-                            }
-                        })
-                        .collect();
-                    let stem = if clean.is_empty() {
-                        "texture"
-                    } else {
-                        clean.as_str()
-                    };
-                    let dest = crate::prefs::user_output_dir("exports").join(format!("{stem}.png"));
-                    if let Some(dir) = dest.parent() {
-                        let _ = std::fs::create_dir_all(dir);
-                    }
-                    match image::RgbaImage::from_raw(img.width, img.height, img.pixels.clone()) {
-                        Some(buf) => match buf.save(&dest) {
-                            Ok(()) => {
-                                logs.push((LogLevel::Ok, format!("Saved {}", dest.display())))
-                            }
-                            Err(e) => logs.push((LogLevel::Error, format!("Save PNG failed: {e}"))),
-                        },
-                        None => logs.push((LogLevel::Error, "Invalid RGBA buffer size".into())),
-                    }
+                    logs.push(save_image_png(&tv.tex.name, img));
                 }
             }
         });
@@ -2511,6 +2719,36 @@ fn draw_texture_view(
         egui::Stroke::new(1.0, theme::border()),
         egui::StrokeKind::Outside,
     );
+}
+
+/// Save an image as PNG in the exports folder; the log line to show.
+fn save_image_png(name: &str, img: &ViewImage) -> (LogLevel, String) {
+    let clean: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem = if clean.is_empty() {
+        "texture"
+    } else {
+        clean.as_str()
+    };
+    let dest = crate::prefs::user_output_dir("exports").join(format!("{stem}.png"));
+    if let Some(dir) = dest.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    match image::RgbaImage::from_raw(img.width, img.height, img.pixels.clone()) {
+        Some(buf) => match buf.save(&dest) {
+            Ok(()) => (LogLevel::Ok, format!("Saved {}", dest.display())),
+            Err(e) => (LogLevel::Error, format!("Save PNG failed: {e}")),
+        },
+        None => (LogLevel::Error, "Invalid RGBA buffer size".into()),
+    }
 }
 
 fn draw_audio_view(

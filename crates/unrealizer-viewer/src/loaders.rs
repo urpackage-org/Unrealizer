@@ -1880,10 +1880,34 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
     let (doc, buffers, images) =
         gltf::import(path).with_context(|| format!("failed to import {}", path.display()))?;
 
+    // Name each image after its texture (its own name, else its file name,
+    // as Unrealizer's exports write them) for the Details panel.
+    let names: Vec<String> = doc
+        .images()
+        .map(|im| {
+            let from_uri = match im.source() {
+                gltf::image::Source::Uri { uri, .. } if !uri.starts_with("data:") => Path::new(uri)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned()),
+                _ => None,
+            };
+            im.name()
+                .filter(|n| !n.is_empty())
+                .map(str::to_string)
+                .or(from_uri)
+                .unwrap_or_else(|| format!("Image {}", im.index()))
+        })
+        .collect();
     let images: Vec<Option<Arc<ViewImage>>> = images
         .into_iter()
         .enumerate()
-        .map(|(i, img)| gltf_image_rgba(img, format!("Image {i}")).map(Arc::new))
+        .map(|(i, img)| {
+            let name = names
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| format!("Image {i}"));
+            gltf_image_rgba(img, name).map(Arc::new)
+        })
         .collect();
 
     let materials: Vec<ViewMaterial> = doc

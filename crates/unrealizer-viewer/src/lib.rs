@@ -16,6 +16,7 @@ pub mod app;
 pub mod browser;
 pub mod builder;
 pub mod camera;
+pub mod details;
 pub mod diagnostics;
 pub mod gpu_guard;
 pub mod loaders;

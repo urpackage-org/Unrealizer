@@ -41,10 +41,8 @@ const CHARACTER_SOURCES: &[(&str, &str)] = &[
 ];
 
 const WEAPON_SOURCES: &[(&str, &str)] = &[
-    (
-        "rocket-car",
-        include_str!("../../../docs/recipes/examples/rocket-car.recipe.json"),
-    ),
+    // First entry is the default pick, so it must load from stock installs.
+    // Rocket CAR needs UPak.u from Unreal Gold and goes last.
     (
         "eightball-minigun",
         include_str!("../../../docs/recipes/examples/eightball-minigun.recipe.json"),
@@ -64,6 +62,10 @@ const WEAPON_SOURCES: &[(&str, &str)] = &[
     (
         "tri-era-shock",
         include_str!("../../../docs/recipes/examples/tri-era-shock.recipe.json"),
+    ),
+    (
+        "rocket-car",
+        include_str!("../../../docs/recipes/examples/rocket-car.recipe.json"),
     ),
 ];
 

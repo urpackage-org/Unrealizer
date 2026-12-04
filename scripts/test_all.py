@@ -44,6 +44,7 @@ LINUX = platform.system() == "Linux"
 EXE = ".exe" if WINDOWS else ""
 TIERS = ("quick", "local", "nas")
 CRATES_DIR = ROOT / "crates"
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 def log(msg: str) -> None:
@@ -69,6 +70,7 @@ def run(cmd: list[str], log_path: Path, env: dict | None = None, cwd: Path = ROO
         start = time.monotonic()
         assert p.stdout
         for line in p.stdout:
+            line = ANSI.sub("", line)  # CARGO_TERM_COLOR=always (CI) colours the output
             f.write(line)
             if VERBOSE:
                 sys.stdout.write(line)
@@ -877,6 +879,9 @@ VERBOSE = False
 
 def main(argv: list[str] | None = None) -> int:
     global VERBOSE
+    for stream in (sys.stdout, sys.stderr):  # Windows consoles default to cp1252
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("tier", nargs="?", default="quick", choices=TIERS)
     ap.add_argument("--only", help="comma list of steps to run (others are left out)")

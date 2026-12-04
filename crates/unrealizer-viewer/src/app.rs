@@ -524,6 +524,14 @@ impl ViewerApp {
                 .as_ref()
                 .map(|rs| {
                     let info = rs.adapter.get_info();
+                    tracing::info!(
+                        "GPU: {} ({:?}, {:?}, driver {} {})",
+                        info.name,
+                        info.backend,
+                        info.device_type,
+                        info.driver,
+                        info.driver_info
+                    );
                     format!("{} ({:?})", info.name, info.backend)
                 })
                 .unwrap_or_else(|| "unknown".to_string()),

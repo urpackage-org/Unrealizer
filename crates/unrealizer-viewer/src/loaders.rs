@@ -524,15 +524,24 @@ fn parse_wav_info(bytes: &[u8]) -> (Option<u32>, Option<u16>, Option<f32>, Vec<f
 }
 
 fn view_audio_from_ir(sound: unrealizer_core::ir::sound::IrSound, source: String) -> ViewAudio {
-    let ext = sound.format.extension().to_string();
+    use unrealizer_core::ir::sound::AudioFormat;
     let format_label = format!("{:?}", sound.format).to_ascii_uppercase();
-    let (sample_rate, channels, duration_secs, waveform) = parse_wav_info(&sound.data);
+    // UE3 sounds are Ogg Vorbis: decode them so they get a waveform and play
+    // (and save) as WAV with any player.
+    let decoded = (sound.format == AudioFormat::Ogg)
+        .then(|| unrealizer_core::codecs::audio::to_wav(&sound).ok())
+        .flatten();
+    let (ext, bytes) = match decoded {
+        Some(wav) => ("wav".to_string(), wav),
+        None => (sound.format.extension().to_string(), sound.data),
+    };
+    let (sample_rate, channels, duration_secs, waveform) = parse_wav_info(&bytes);
     ViewAudio {
         name: sound.name,
         source,
         format: format_label,
         extension: ext,
-        bytes: sound.data,
+        bytes,
         sample_rate,
         channels,
         duration_secs,

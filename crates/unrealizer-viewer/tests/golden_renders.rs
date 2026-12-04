@@ -158,9 +158,21 @@ fn figure() -> ViewMesh {
     // Legs, torso, head, arms (Unreal units, feet on z = 0).
     b.cuboid(0, Vec3::new(-18.0, -8.0, 0.0), Vec3::new(-4.0, 8.0, 80.0));
     b.cuboid(0, Vec3::new(4.0, -8.0, 0.0), Vec3::new(18.0, 8.0, 80.0));
-    b.cuboid(0, Vec3::new(-22.0, -11.0, 80.0), Vec3::new(22.0, 11.0, 140.0));
-    b.cuboid(0, Vec3::new(-11.0, -11.0, 145.0), Vec3::new(11.0, 11.0, 170.0));
-    b.cuboid(0, Vec3::new(-70.0, -6.0, 125.0), Vec3::new(-22.0, 6.0, 137.0));
+    b.cuboid(
+        0,
+        Vec3::new(-22.0, -11.0, 80.0),
+        Vec3::new(22.0, 11.0, 140.0),
+    );
+    b.cuboid(
+        0,
+        Vec3::new(-11.0, -11.0, 145.0),
+        Vec3::new(11.0, 11.0, 170.0),
+    );
+    b.cuboid(
+        0,
+        Vec3::new(-70.0, -6.0, 125.0),
+        Vec3::new(-22.0, 6.0, 137.0),
+    );
     b.cuboid(0, Vec3::new(22.0, -6.0, 125.0), Vec3::new(70.0, 6.0, 137.0));
     // Visor on the front (+Y) of the head.
     b.quad(
@@ -232,7 +244,10 @@ fn check(name: &str, img: &image::RgbaImage) {
         std::fs::create_dir_all(golden_dir()).expect("golden dir");
         img.save(&path).expect("write golden");
         if std::env::var_os("UNREALIZER_GOLDEN_UPDATE").is_none() {
-            panic!("no golden image yet; wrote {}, look at it and commit it", path.display());
+            panic!(
+                "no golden image yet; wrote {}, look at it and commit it",
+                path.display()
+            );
         }
         return;
     }
@@ -275,10 +290,7 @@ fn studio_front_shows_the_face() {
         return;
     };
     // The red visor is on the mesh's +Y side: a front shot must see it.
-    let red = img
-        .pixels()
-        .filter(|p| is_visor(p))
-        .count();
+    let red = img.pixels().filter(|p| is_visor(p)).count();
     assert!(red > 20, "front shot shows no visor ({red} red pixels)");
     check("studio-front", &img);
 }
@@ -288,10 +300,7 @@ fn studio_back_hides_the_face() {
     let Some(img) = render("showcase", Shot::Back) else {
         return;
     };
-    let red = img
-        .pixels()
-        .filter(|p| is_visor(p))
-        .count();
+    let red = img.pixels().filter(|p| is_visor(p)).count();
     assert!(red < 5, "back shot sees the visor ({red} red pixels)");
     check("studio-back", &img);
 }

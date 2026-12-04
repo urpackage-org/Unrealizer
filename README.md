@@ -97,7 +97,7 @@ These 10 mixes combine parts across UT99, UT2004, and UT3 using shareable `.reci
       <sub><a href="docs/recipes/examples/ironguard-merc.recipe.json">ironguard-merc.recipe.json</a></sub>
     </td>
     <td width="50%" valign="top">
-      <a href="docs/showcases/characters/skaarj-corrupt.png"><img src="docs/showcases/characters/skaarj-corrupt.png" alt="Skaarj Corrupt Hybrid mixing UT2004 AlienMaleA, BotA, and UT3 Corrupt Male" width="100%"></a>
+      <a href="docs/showcases/characters/skaarj-corrupt.png"><img src="docs/showcases/characters/skaarj-corrupt.png" alt="Skaarj Corrupt Hybrid mixing UT2004 SkaarjUT2004, BotA, and UT3 Corrupt Male" width="100%"></a>
       <br><strong>Skaarj Corrupt Hybrid (UT2004 + UT3)</strong><br>
       <sub><a href="docs/recipes/examples/skaarj-corrupt.recipe.json">skaarj-corrupt.recipe.json</a></sub>
     </td>

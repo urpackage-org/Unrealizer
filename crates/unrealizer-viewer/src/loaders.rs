@@ -1417,6 +1417,9 @@ where
         ViewMesh::from_ir(&mesh, AssetKind::StaticMesh, source, &res.diffuse_textures)
     };
     apply_ue45_materials(&mut view, &res.materials);
+    for (vm, tex) in view.materials.iter_mut().zip(&res.normal_textures) {
+        vm.normal_map = tex.as_ref().and_then(ViewImage::from_ir).map(Arc::new);
+    }
     Ok(view)
 }
 
@@ -1875,6 +1878,9 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
             let texture = pbr
                 .base_color_texture()
                 .and_then(|t| images.get(t.texture().source().index()).cloned().flatten());
+            let normal_map = m
+                .normal_texture()
+                .and_then(|t| images.get(t.texture().source().index()).cloned().flatten());
             ViewMaterial {
                 name: m
                     .name()
@@ -1882,6 +1888,7 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                     .unwrap_or_else(|| format!("Material {i}")),
                 base_color: pbr.base_color_factor(),
                 texture,
+                normal_map,
                 blend_mode: match m.alpha_mode() {
                     gltf::material::AlphaMode::Opaque => {
                         unrealizer_core::ir::material::BlendMode::Opaque

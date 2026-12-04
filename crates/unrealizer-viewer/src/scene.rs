@@ -42,6 +42,8 @@ pub struct ViewMaterial {
     pub name: String,
     pub base_color: [f32; 4],
     pub texture: Option<Arc<ViewImage>>,
+    /// Tangent-space normal map in glTF's convention (OpenGL, +Y up).
+    pub normal_map: Option<Arc<ViewImage>>,
     /// Cut out texels below `alpha_cutoff` (masked materials).
     pub masked: bool,
     pub blend_mode: BlendMode,
@@ -58,6 +60,7 @@ impl ViewMaterial {
             name: name.into(),
             base_color: slot_color(slot),
             texture: None,
+            normal_map: None,
             masked: false,
             blend_mode: BlendMode::Opaque,
             alpha_cutoff: 0.5,

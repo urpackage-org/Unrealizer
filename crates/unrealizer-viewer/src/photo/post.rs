@@ -13,7 +13,7 @@ use anyhow::Context;
 use glam::{Mat4, Vec3, Vec4};
 
 use super::{Anchor, Background, Look, Overlay, PhotoSettings, Rgb};
-use crate::render::Lighting;
+use crate::render::{KeyShadow, Lighting};
 
 /// A premultiplied RGBA image.
 #[derive(Debug, Clone)]
@@ -611,6 +611,51 @@ pub fn ground_shadow(canvas: &mut Canvas, view_proj: Mat4, bounds: (Vec3, Vec3),
                 * (-2.5 * r2).exp()
                 * (1.0 - smoothstep(1.2, 1.6, r2.sqrt()));
             canvas.blend(x as i32, y as i32, [0.0; 3], a);
+        }
+    }
+}
+
+/// The key light's shadow on the floor plane under the subject, softened
+/// with a blur that widens away from the feet.
+pub fn cast_shadow(
+    canvas: &mut Canvas,
+    view_proj: Mat4,
+    bounds: (Vec3, Vec3),
+    key: &KeyShadow,
+    strength: f32,
+) {
+    let (lo, hi) = bounds;
+    let floor = lo.z;
+    let inv = view_proj.inverse();
+    let (w, h) = (canvas.width as usize, canvas.height as usize);
+    let _ = hi;
+    let bias = 0.002;
+    let mut mask = vec![[0f32; 1]; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let nx = (x as f32 + 0.5) / w as f32 * 2.0 - 1.0;
+            let ny = 1.0 - (y as f32 + 0.5) / h as f32 * 2.0;
+            let near = inv.project_point3(Vec3::new(nx, ny, 0.0));
+            let far = inv.project_point3(Vec3::new(nx, ny, 1.0));
+            let dz = far.z - near.z;
+            if dz.abs() < 1e-6 {
+                continue;
+            }
+            let t = (floor - near.z) / dz;
+            if !(0.0..=1.0).contains(&t) {
+                continue;
+            }
+            let p = near + (far - near) * t;
+            mask[y * w + x][0] = 1.0 - key.light_at(p, bias);
+        }
+    }
+    let radius = (h / 300).max(2);
+    box_blur(&mut mask, w, h, radius);
+    box_blur(&mut mask, w, h, radius);
+    let a = strength.min(1.0) * 0.55;
+    for (i, m) in mask.iter().enumerate() {
+        if m[0] > 0.0 {
+            canvas.blend((i % w) as i32, (i / w) as i32, [0.0; 3], m[0] * a);
         }
     }
 }

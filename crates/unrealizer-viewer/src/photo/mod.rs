@@ -366,12 +366,12 @@ impl LightPreset {
             LightPreset::Studio => Lighting {
                 key_yaw: 0.9,
                 key_height: 0.9,
-                key_color: [1.55, 1.48, 1.36],
-                sky: [0.26, 0.28, 0.33],
-                ground: [0.09, 0.085, 0.08],
+                key_color: [1.4, 1.34, 1.24],
+                sky: [0.32, 0.34, 0.40],
+                ground: [0.11, 0.105, 0.1],
                 rim: [0.55, 0.62, 0.75],
                 specular: 0.3,
-                headlight: 0.1,
+                headlight: 0.16,
                 back_light: true,
                 ..base
             },
@@ -446,6 +446,10 @@ pub struct PostEffects {
     pub grain: f32,
     /// Soft contact shadow under the subject (no map), 0 = off.
     pub ground_shadow: f32,
+    /// Key-light shadows (on the subject and its floor) and ambient
+    /// occlusion.
+    #[serde(default = "yes")]
+    pub shadows: bool,
 }
 
 impl Default for PostEffects {
@@ -462,6 +466,7 @@ impl Default for PostEffects {
             saturation: 1.0,
             grain: 0.0,
             ground_shadow: 0.5,
+            shadows: true,
         }
     }
 }
@@ -754,11 +759,16 @@ fn subject_facing(scene: &Scene) -> f32 {
         .iter()
         .find(|m| !m.backdrop)
         .map(|m| {
-            let x = m.transform.transform_vector3(Vec3::X);
-            x.y.atan2(x.x)
+            let f = m.transform.transform_vector3(MESH_FORWARD);
+            f.y.atan2(f.x)
         })
-        .unwrap_or(0.0)
+        .unwrap_or(MESH_FORWARD_YAW)
 }
+
+/// Unreal meshes face +Y in their own space (UE2 to UE5 characters and
+/// weapons; the game turns them a quarter to face the actor's +X).
+const MESH_FORWARD: Vec3 = Vec3::Y;
+const MESH_FORWARD_YAW: f32 = std::f32::consts::FRAC_PI_2;
 
 /// The camera for a shot preset, fitted to the subject at `aspect`.
 pub fn shot_camera(scene: &Scene, shot: &CameraShot, aspect: f32) -> OrbitCamera {
@@ -921,7 +931,7 @@ pub fn place_on_map(scene: &mut Scene, map: Arc<ViewMesh>, backdrop: &MapBackdro
     let floor = floor_below(&map, spot + Vec3::Z * 10.0).unwrap_or(spot.z - 40.0);
     let feet = Vec3::new((slo.x + shi.x) * 0.5, (slo.y + shi.y) * 0.5, slo.z);
     let xf = Mat4::from_translation(Vec3::new(spot.x, spot.y, floor) + Vec3::from(backdrop.offset))
-        * Mat4::from_rotation_z(yaw + backdrop.turn.to_radians())
+        * Mat4::from_rotation_z(yaw - MESH_FORWARD_YAW + backdrop.turn.to_radians())
         * Mat4::from_translation(-feet);
     scene.set_transform(0, xf);
     let starts = map.spawns.len();
@@ -980,11 +990,12 @@ impl PhotoRenderer {
             lighting,
             exposure: 1.0,
             filmic: true,
+            shadows: settings.post.shadows,
         };
-        let raw = self
+        let capture = self
             .gpu
             .capture(device, queue, scene, camera, &options, [w * ss, h * ss]);
-        let subject = post::Canvas::from_premultiplied(&raw, w * ss, h * ss, ss);
+        let subject = post::Canvas::from_premultiplied(&capture.pixels, w * ss, h * ss, ss);
 
         let view_proj = camera.view_proj(w as f32 / h as f32);
         let mut canvas = post::background(&settings.background, w, h, view_proj, &mut self.cache)?;
@@ -992,6 +1003,15 @@ impl PhotoRenderer {
         if !has_map && settings.post.ground_shadow > 0.0 {
             if let Some(bounds) = scene.bounds() {
                 post::ground_shadow(&mut canvas, view_proj, bounds, settings.post.ground_shadow);
+                if let Some(key) = &capture.key_shadow {
+                    post::cast_shadow(
+                        &mut canvas,
+                        view_proj,
+                        bounds,
+                        key,
+                        settings.post.ground_shadow,
+                    );
+                }
             }
         }
         post::finish(&mut canvas, subject, settings, &mut self.cache)?;

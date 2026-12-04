@@ -231,3 +231,76 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Where the viewer saves its own files by default:
+/// `Documents/Unrealizer/<sub>` (Linux honours `XDG_DOCUMENTS_DIR`), so
+/// saves don't depend on the folder the app was started from. Falls back to
+/// the working directory when no home folder is known.
+pub fn user_output_dir(sub: &str) -> std::path::PathBuf {
+    documents_dir()
+        .map(|d| d.join("Unrealizer"))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+        .join(sub)
+}
+
+fn documents_dir() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)?;
+    if !cfg!(windows) {
+        if let Some(dir) = std::env::var_os("XDG_DOCUMENTS_DIR") {
+            return Some(PathBuf::from(dir));
+        }
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
+        if let Ok(text) = std::fs::read_to_string(config.join("user-dirs.dirs")) {
+            if let Some(dir) = parse_xdg_documents(&text, &home) {
+                return Some(dir);
+            }
+        }
+    }
+    Some(home.join("Documents"))
+}
+
+/// `XDG_DOCUMENTS_DIR="$HOME/Docs"` from a `user-dirs.dirs` file.
+fn parse_xdg_documents(text: &str, home: &std::path::Path) -> Option<std::path::PathBuf> {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("XDG_DOCUMENTS_DIR="))?;
+    let value = line["XDG_DOCUMENTS_DIR=".len()..].trim_matches('"');
+    let path = match value.strip_prefix("$HOME") {
+        Some(rest) => home.join(rest.trim_start_matches('/')),
+        None => std::path::PathBuf::from(value),
+    };
+    // XDG uses $HOME itself to mean "no documents folder".
+    (path != home && !value.is_empty()).then_some(path)
+}
+
+#[cfg(test)]
+mod output_dir_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn reads_the_documents_folder_from_user_dirs() {
+        let home = Path::new("/home/u");
+        let text =
+            "# comment\nXDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOCUMENTS_DIR=\"$HOME/Dokumente\"\n";
+        assert_eq!(
+            parse_xdg_documents(text, home),
+            Some(home.join("Dokumente"))
+        );
+        assert_eq!(
+            parse_xdg_documents("XDG_DOCUMENTS_DIR=\"$HOME/\"", home),
+            None
+        );
+        assert_eq!(
+            parse_xdg_documents("XDG_DOCUMENTS_DIR=\"/data/docs\"", home),
+            Some(Path::new("/data/docs").to_path_buf())
+        );
+        assert!(user_output_dir("renders").ends_with("renders"));
+    }
+}

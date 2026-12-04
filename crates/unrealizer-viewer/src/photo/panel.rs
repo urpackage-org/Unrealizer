@@ -73,8 +73,14 @@ impl Default for PhotoPanel {
             map_starts: 0,
             map_edit: String::new(),
             bg_edit: String::new(),
-            output: "renders/showcase.png".into(),
-            recipe: "renders/showcase.json".into(),
+            output: crate::prefs::user_output_dir("renders")
+                .join("showcase.png")
+                .display()
+                .to_string(),
+            recipe: crate::prefs::user_output_dir("renders")
+                .join("showcase.json")
+                .display()
+                .to_string(),
         }
     }
 }

@@ -44,6 +44,10 @@ Content Browser: folders → packages → the meshes inside each package.
   filters file names in expanded folders.
 - Drop a file or folder on the window to open it.
 
+The viewer saves into `Documents/Unrealizer`: `renders`, `mixes`, `maps`,
+`prints`, and `exports` for saved textures and sounds. Each path can be
+changed before saving.
+
 Expanding a `.pak` or `.utoc` lists its `.uasset` and `.umap` entries. Click
 one to open it.
 

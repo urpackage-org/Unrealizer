@@ -2368,9 +2368,10 @@ fn draw_texture_view(
                     } else {
                         clean.as_str()
                     };
-                    let dest = std::env::current_dir()
-                        .unwrap_or_else(|_| std::env::temp_dir())
-                        .join(format!("{stem}.png"));
+                    let dest = crate::prefs::user_output_dir("exports").join(format!("{stem}.png"));
+                    if let Some(dir) = dest.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
                     match image::RgbaImage::from_raw(img.width, img.height, img.pixels.clone()) {
                         Some(buf) => match buf.save(&dest) {
                             Ok(()) => {
@@ -2521,9 +2522,10 @@ fn draw_audio_view(
                 } else {
                     av.audio.extension.as_str()
                 };
-                let dest = std::env::current_dir()
-                    .unwrap_or_else(|_| std::env::temp_dir())
-                    .join(format!("{stem}.{ext}"));
+                let dest = crate::prefs::user_output_dir("exports").join(format!("{stem}.{ext}"));
+                if let Some(dir) = dest.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
                 match std::fs::write(&dest, &av.audio.bytes) {
                     Ok(()) => logs.push((LogLevel::Ok, format!("Saved {}", dest.display()))),
                     Err(e) => logs.push((LogLevel::Error, format!("Save audio failed: {e}"))),

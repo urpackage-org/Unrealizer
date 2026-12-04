@@ -64,6 +64,22 @@ elif cmd == "batch":
     src, out = Path(args[1]), Path(opt("-o"))
     out.mkdir(parents=True, exist_ok=True)
     files = [src] if src.is_file() else sorted(p for p in src.rglob("*") if p.is_file())
+    if any(f.suffix in (".uasset", ".umap") for f in files):  # a UE4 Paks folder: one file per package, no contents
+        pkgs = []
+        for f in files:
+            spec = json.loads(f.read_text() or "{}")
+            for o, kind in spec.get("out", {}).items():
+                (out / o).parent.mkdir(parents=True, exist_ok=True)
+                if kind == "gltf":
+                    (out / o).write_text(json.dumps(GLTF))
+                elif kind == "ogg":
+                    (out / o).write_bytes(b"OggS....")
+                else:
+                    Image.new("RGBA", (8, 8), (10, 20, 30, 255)).save(out / o)
+            pkgs.append({"path": f.relative_to(src).as_posix(), "status": spec.get("status", "converted"), "engine": "UE4/UE5",
+                         "outputs": list(spec.get("out", {}))} | ({"notes": spec["notes"]} if "notes" in spec else {}))
+        (out / "batch-report.json").write_text(json.dumps({"tool_version": "0.0-stub", "summary": {}, "packages": pkgs}))
+        sys.exit(0)
     if not any(f.suffix.lower() in (".u", ".utx", ".usx", ".ut2", ".ukx") for f in files):
         print(f"Error: no Unreal packages found under {src} (looked for: u, utx)", file=sys.stderr); sys.exit(1)
     pkgs = []
@@ -132,7 +148,7 @@ elif cmd == "unpack":
     (dest / "Textures").mkdir(parents=True, exist_ok=True)
     (dest / "Textures" / "FromUmod.utx").write_text(json.dumps({"outputs": {"textures/A.png": "texture"}}))
 elif cmd == "list":
-    spec = json.loads(Path(args[1]).read_text() or "{}")
+    spec = json.loads((Path(opt("--game", "")) / args[1]).read_text() or "{}")
     if "exports" not in spec:
         sys.exit("Error: stub package has no export list")
     print("WARNING: noise before the JSON")
@@ -290,7 +306,7 @@ class RunTests(unittest.TestCase):
                         ["SkeletalMesh", "Empty"], ["StaticMesh", "SavedEmpty"], ["Texture", "Skin"],
                         ["Texture", "Gone"], ["FireTexture", "Flame"], ["Shader", "Shiny"], ["Sound", "Hit"],
                         ["Sound", "Quiet"], ["Music", "Song"], ["Music", "Mute"], ["Class", "Foo"],
-                        ["Font", "F"], ["Font", "G"]],
+                        ["Font", "F"], ["Font", "G"], ["Texture", "Default__Texture"]],
             "contents": {"skeletal_meshes": ["Hero", "Frozen", "Empty"], "static_meshes": ["SavedEmpty"],
                          "textures": ["Skin", "Gone"], "sounds": ["Hit", "Quiet"], "music": ["Song", "Mute"],
                          "classes": 1},
@@ -315,8 +331,9 @@ class RunTests(unittest.TestCase):
             ("texture", "Gone"): "fail", ("texture", "Flame"): "skipped", ("material", "Shiny"): "skipped",
             ("sound", "Hit"): "pass", ("sound", "Quiet"): "warn", ("music", "Song"): "pass", ("music", "Mute"): "fail",
             ("script", "Foo"): "skipped", ("other", "Font"): "skipped", ("music", "Loose"): "pass",
+            ("texture", "Default__Texture"): "skipped",
         })
-        self.assertEqual(sum(r.get("n", 1) for r in rows), 17)  # 16 exports (2 fonts on one row) + the loose .ogg
+        self.assertEqual(sum(r.get("n", 1) for r in rows), 18)  # 17 exports (2 fonts on one row) + the loose .ogg
         self.assertEqual(got["skeletal_mesh", "Empty"][1], "no triangles")
         self.assertIn("same as the rest pose", got["skeletal_mesh", "Frozen"][1])
         self.assertIn("bad mip count", got["texture", "Gone"][1])
@@ -333,7 +350,7 @@ class RunTests(unittest.TestCase):
         self.sweep("report", str(self.out))
         self.assertEqual(len((self.out / "assets.jsonl").read_text().splitlines()), len(rows))
         md = (self.out / "MATRIX.md").read_text()
-        self.assertIn("| My Game | 1/1/1/0 | - | - | 0/0/0/1 | 1/0/0/0 | 1/0/1/1 | 0/0/0/1 | 1/1/0/0 | 2/0/1/0 |", md)
+        self.assertIn("| My Game | 1/1/1/0 | - | - | 0/0/0/1 | 1/0/0/0 | 1/0/1/2 | 0/0/0/1 | 1/1/0/0 | 2/0/1/0 |", md)
         self.assertIn("## Failures by cause", md)
 
     def test_ledger_falls_back_to_batch_contents_without_a_list(self) -> None:
@@ -344,6 +361,49 @@ class RunTests(unittest.TestCase):
         self.assertEqual(got["ModMeshes.usx", "static_mesh", "White"], "warn")
         self.assertEqual(got["DM-Mod.ut2", "map", "myLevel"], "warn")  # unresolved texture
         self.assertEqual(got["Broken.u", "package", "Broken.u"], "skipped")
+
+    def test_paks_ledger_comes_from_list_and_the_written_file(self) -> None:
+        j = json.dumps
+        paks = self.root / "Paks"
+        for rel, spec in {
+            "Game/Hero.uasset": {"exports": [["SkeletalMesh", "Hero"]], "out": {"Game/Hero.gltf": "gltf"}},
+            "Game/Weapons/Gun.uasset": {"exports": [["StaticMesh", "Gun"]], "out": {"Game/Weapons/Gun.gltf": "gltf"}},
+            "Game/Skin.uasset": {"exports": [["Texture2D", "Skin"]], "out": {"Game/Skin.png": "solid"}},
+            "Game/Hit.uasset": {"exports": [["SoundWave", "Hit"]], "out": {"Game/Hit.ogg": "ogg"}},
+            "Game/Bad.uasset": {"exports": [["SoundWave", "Bad"]], "status": "failed", "notes": ["no readable payload"]},
+            "Game/Walk.uasset": {"exports": [["AnimSequence", "Walk"]], "status": "nothing-to-convert"},
+            "Game/BP.uasset": {"exports": [["Blueprint", "BP"], ["Material", "M"]], "status": "nothing-to-convert"},
+            "Game/Maps/DM-A.umap": {"exports": [["World", "DM-A"], ["Level", "PersistentLevel"], ["StaticMeshActor", "A"]],
+                                    "status": "nothing-to-convert"},
+            "Game/Maps/broken.umap": {"exports": [["World", "broken"]], "status": "nothing-to-convert"},
+        }.items():
+            write(paks / rel, j(spec))
+        self.sweep("run", str(paks), "--out", str(self.out), "--cli", str(self.stub), "--profile", "ue4", "--timeout", "5",
+                   "--game", "UT4")
+        rows = [json.loads(l) for l in (self.out / "ledger/Paks.jsonl").read_text().splitlines()]
+        got = {(Path(r["package"]).name, r["class"], r["object"]): r for r in rows}
+        self.assertEqual({k: v["status"] for k, v in got.items()}, {
+            ("Hero.uasset", "skeletal_mesh", "Hero"): "pass", ("Gun.uasset", "static_mesh", "Gun"): "pass",
+            ("Skin.uasset", "texture", "Skin"): "warn", ("Hit.uasset", "sound", "Hit"): "pass",
+            ("Bad.uasset", "sound", "Bad"): "fail", ("Walk.uasset", "animation", "Walk"): "skipped",
+            ("BP.uasset", "material", "M"): "skipped", ("BP.uasset", "other", "Blueprint"): "skipped",
+            ("DM-A.umap", "map", "DM-A"): "pass", ("DM-A.umap", "other", "World"): "skipped",
+            ("DM-A.umap", "other", "Level"): "skipped", ("DM-A.umap", "other", "StaticMeshActor"): "skipped",
+            ("broken.umap", "map", "broken"): "fail", ("broken.umap", "other", "World"): "skipped",
+        })
+        self.assertIn("no readable payload", got["Bad.uasset", "sound", "Bad"]["reason"])
+        self.assertTrue(got["Gun.uasset", "static_mesh", "Gun"]["weapon"])
+        self.assertTrue(Path(got["Hero.uasset", "skeletal_mesh", "Hero"]["render"]).is_file())
+        self.assertTrue(Path(got["DM-A.umap", "map", "DM-A"]["render"]).is_file())
+        hero = next(a for a in self.calls("render") if "Game/Hero.uasset" in a)
+        self.assertEqual(hero[hero.index("--game") + 1], str(paks))  # meshes are drawn from the archive, with textures
+        r = json.loads((self.out / "results/Paks.json").read_text())
+        ev = sweep.evaluate(r)
+        self.assertEqual({c for c, _, _ in ev["fails"]}, {"package-failed", "pak-sound", "pak-map"})
+        self.sweep("run", str(paks), "--out", str(self.out), "--cli", str(self.stub), "--profile", "ue4", "--timeout", "5",
+                   "--game", "UT4", "--resume")
+        again = [json.loads(l) for l in (self.out / "ledger/Paks.jsonl").read_text().splitlines()]
+        self.assertEqual(again, rows)
 
     def test_all_runs_found_games_and_lists_the_rest(self) -> None:
         dc = write(self.root / "DC/BOTPACK.U", json.dumps({"contents": {"vertex_meshes": ["Hero"]}})).parent
@@ -371,6 +431,11 @@ class RunTests(unittest.TestCase):
         self.assertEqual([a for a in dc_batch if a == "--search"], ["--search"])  # only its own folder
         pc_batch = next(a for a in self.calls("batch") if a[1] == str(self.game))
         self.assertEqual(pc_batch[-1], "env:no-game-search=")
+        # a partial re-run keeps the other games' sources and "not tested" lines
+        self.sweep("all", "--only", "ut99dc", "--resume", *common)
+        again = json.loads((self.out / "sweep.json").read_text())
+        self.assertEqual({s["id"] for s in again["sources"]}, {"ut2004", "ut99dc"})
+        self.assertEqual(again["untested"], meta["untested"])
         self.sweep("report", str(self.out))
         md = (self.out / "MATRIX.md").read_text()
         self.assertIn("| UT99DC | - | 1/0/0/0 |", md)
@@ -534,6 +599,21 @@ class HelperTests(unittest.TestCase):
         b = sweep.signature("Error: /c/Bar.usx: export 7 'Wall' implausible count 3")
         self.assertEqual(a, b)
         self.assertEqual(a, "<path>: export <n> <name> implausible count <n>")
+
+    def test_cause_masks_the_assets_own_name(self) -> None:
+        a = sweep.cause({"object": "interior42", "package": "Sounds/IndoorAmbience.uax",
+                         "reason": "convert: invalid data at offset 70: Sound interior42: no audio payload found"})
+        b = sweep.cause({"object": "door8", "package": "Sounds/Other.uax",
+                         "reason": "convert: invalid data at offset 9: Sound door8: no audio payload found"})
+        self.assertEqual(a, b)
+        c = sweep.cause({"object": "Rock.uasset", "package": "Game/Meshes/Rock.uasset",
+                         "reason": "failed: failed to read StaticMesh Rock from /p/Rock.uasset: unsupported: no LOD"})
+        self.assertEqual(c, "failed: failed to read StaticMesh <name> from <path>: unsupported: no LOD")
+        long = "no audio payload found (" + "x" * 150 + "); streamed data is not supported"
+        d = [sweep.cause({"object": n, "package": "S.uax", "reason": ("convert: invalid data: Sound " + n + ": " + long)[-200:]})
+             for n in ("hit", "a_much_longer_sound_name")]
+        self.assertEqual(d[0], d[1])
+        self.assertTrue(d[0].endswith("streamed data is not supported"))
 
     def test_assign_ids_are_unique_and_stable(self) -> None:
         pairs = sweep.assign_ids([Path("/x/Mod"), Path("/y/Mod"), Path("/z/Pack.zip")], {"/y/Mod": "Mod-old"})

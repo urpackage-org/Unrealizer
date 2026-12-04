@@ -1314,10 +1314,14 @@ impl ViewerApp {
 
     fn content_browser(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // Side panels give way on small windows so the 3D view keeps at
+        // least about half the width.
+        let w = ctx.content_rect().width();
         egui::Panel::left("content_browser")
             .resizable(true)
-            .default_size(320.0)
-            .min_size(220.0)
+            .default_size((w * 0.22).clamp(180.0, 320.0))
+            .min_size(160.0)
+            .max_size((w * 0.35).max(160.0))
             .frame(theme::panel_frame())
             .show(ui, |ui| {
                 theme::panel_header(ui, "🗁", "Content Browser");
@@ -1450,10 +1454,12 @@ impl ViewerApp {
 
     fn details(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         self.refresh_thumbnails(&ui.ctx().clone());
+        let w = ui.ctx().content_rect().width();
         egui::Panel::right("details")
             .resizable(true)
-            .default_size(330.0)
-            .min_size(260.0)
+            .default_size((w * 0.23).clamp(200.0, 330.0))
+            .min_size(180.0)
+            .max_size((w * 0.4).max(180.0))
             .frame(theme::panel_frame())
             .show(ui, |ui| {
                 theme::header_frame().show(ui, |ui| {

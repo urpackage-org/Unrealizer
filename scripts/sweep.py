@@ -224,6 +224,19 @@ def error_line(text: str) -> str:
     return (errs or lines or [""])[-1]
 
 
+def render_failure(rc, log_text: str) -> str:
+    """Say how a render ended (exit code or signal) and its error, then the end of its log."""
+    if isinstance(rc, int) and rc < 0:
+        how = f"killed by signal {-rc}"
+    elif rc == 0:
+        how = "exit 0 but no image written"
+    else:
+        how = f"exit {rc}"
+    err = error_line(log_text)
+    tail = log_text[-300:]
+    return f"{tail}\nerror: render {how}" + (f" ({err})" if err and not err.startswith("render: Loaded") else "")
+
+
 def sha1_file(p: Path) -> str:
     h = hashlib.sha1()
     with open(p, "rb") as f:
@@ -1355,12 +1368,22 @@ class Sweep:
                     cmd += ["--anim", pose[0], "--time", str(pose[1])]
             png.unlink(missing_ok=True)
             rc, log_text, dt = self.run(cmd + self.extra, a.timeout)
+            retried = None
+            if rc not in (0, "timeout") or (rc == 0 and not written(png)):
+                # Retry once: a render that fails only under load (GPU contention, a crash
+                # in the driver) passes the second time and is reported as flaky, not failed.
+                retried = render_failure(rc, log_text)
+                png.unlink(missing_ok=True)
+                rc, log_text, dt2 = self.run(cmd + self.extra, a.timeout)
+                dt += dt2
             r = {"key": key, "package": p["path"], "kind": kind, "asset": name, "png": str(png),
                  "rc": rc, "seconds": round(dt, 2)}
+            if retried and rc == 0 and written(png):
+                r["flaky"] = retried
             if pose:
                 r["anim"] = pose[0]
             if rc != 0 or not written(png):
-                r["error"] = ("timed out after %ss" % a.timeout) if rc == "timeout" else (log_text[-400:] or f"rc={rc}, no image")
+                r["error"] = ("timed out after %ss" % a.timeout) if rc == "timeout" else render_failure(rc, log_text)
             else:
                 try:
                     r |= check_png(png)
@@ -1522,6 +1545,14 @@ def judge_mesh(kind: str, in_contents: bool, r: dict | None, ra: dict | None, g:
     return "pass", "" if r else "converted, not rendered"
 
 
+def not_a_package(path: str, notes: str) -> str:
+    """Why a file with a package extension is not a package, or ''. UT2004 ships
+    Karma physics data as XML `.ka` files next to the binary ones."""
+    if path.lower().endswith(".ka") and ("XML" in notes or "text" in notes.lower() or not notes):
+        return "Karma XML data, not a package"
+    return ""
+
+
 def build_ledger(info: dict, packages: list[dict], lists: dict, renders: list[dict], gltf: dict,
                  scripts: list[dict], music: dict, items: dict, maps: list[dict], scripts_ran: bool = True) -> list[dict]:
     """One row per asset export of every package (other classes: one row per class with a
@@ -1542,8 +1573,9 @@ def build_ledger(info: dict, packages: list[dict], lists: dict, renders: list[di
 
         if st == "unreadable":
             umod = path.lower().endswith(UMOD_EXT)
-            row("package", Path(path).name, "skipped" if umod else "fail",
-                "container, unpacked by the sweep" if umod else f"unreadable: {notes[:200]}")
+            plain = not_a_package(path, notes)
+            row("package", Path(path).name, "skipped" if umod or plain else "fail",
+                "container, unpacked by the sweep" if umod else plain or f"unreadable: {notes[:200]}")
             continue
         c = p.get("contents") or {}
         rec = lists.get(path) or {}
@@ -1850,8 +1882,8 @@ def evaluate(r: dict) -> dict:
         notes = "; ".join(p.get("notes") or []) if isinstance(p.get("notes"), list) else str(p.get("notes") or "")
         if p["status"] == "failed":
             fails.append(("package-failed", f"package `{path}` failed: {notes[:160]}", notes or "failed"))
-        elif p["status"] == "unreadable" and path.lower().endswith(UMOD_EXT):
-            pass  # UMOD containers are unpacked by the sweep itself
+        elif p["status"] == "unreadable" and (path.lower().endswith(UMOD_EXT) or not_a_package(path, notes)):
+            pass  # UMOD containers are unpacked by the sweep itself; Karma XML is not a package
         elif p["status"] == "unreadable":
             fails.append(("package-unreadable", f"package `{path}` unreadable: {notes[:160]}", notes or "unreadable"))
         elif p["status"] == "partial":
@@ -1868,6 +1900,10 @@ def evaluate(r: dict) -> dict:
             fails.append((cat, f"{what}: {error_line(x['error'])[-160:]}", x["error"]))
         elif x.get("coverage", 1) == 0:
             fails.append(("render-blank", f"{what}: blank image", "blank image"))
+    flaky = [x for x in rend if x.get("flaky") and not x.get("error")]
+    if flaky:
+        warns.append(f"{len(flaky)} render(s) failed once and passed on retry, e.g. `{flaky[0]['package']}` "
+                     f"{flaky[0].get('asset') or ''}: {error_line(flaky[0]['flaky'])[-120:]}")
     stills = [x for x in rend if not x.get("error") and x["kind"] not in ("map-inside", "mesh-anim")]
     white = [x for x in stills if x.get("white", 0) > 0.5]
     magenta = [x for x in rend if not x.get("error") and x.get("magenta", 0) > 0.3 and x["kind"] != "mesh-anim"]

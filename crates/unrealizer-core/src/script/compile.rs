@@ -23,8 +23,10 @@ use crate::games::{Game, GameInstall};
 
 use super::Dialect;
 
-/// UT3's Steam app id, for finding its Proton/Wine prefix.
+/// Steam app ids, for finding each game's Proton prefix.
 const UT3_STEAM_APP_ID: &str = "13210";
+const UT2004_STEAM_APP_ID: &str = "13230";
+const UT99_STEAM_APP_ID: &str = "13240";
 
 /// Stock UE1/UE2/UE3 packages that must never be deleted or overwritten by
 /// an Unrealizer compile.
@@ -135,17 +137,30 @@ pub fn plan(install: &GameInstall, package: &str) -> Result<CompilePlan, String>
     }
     let root = &install.root;
     let mut problems = Vec::new();
-    // UT3 under Proton: use the prefix the game itself runs in.
-    let proton = (install.game == Game::Ut3 && !cfg!(windows))
-        .then(|| proton_for(root))
-        .flatten();
+    // UT3 under Proton must use the prefix the game itself runs in. UT99 and
+    // UT2004 keep everything in the install folder, so system Wine is fine;
+    // their Proton build is the fallback when Wine isn't installed.
+    let system_wine = if cfg!(windows) {
+        None
+    } else {
+        find_on_path("wine")
+    };
+    let proton = if cfg!(windows) {
+        None
+    } else {
+        match install.game {
+            Game::Ut3 => proton_for(root, UT3_STEAM_APP_ID),
+            Game::Ut2004 if system_wine.is_none() => proton_for(root, UT2004_STEAM_APP_ID),
+            Game::Ut99 if system_wine.is_none() => proton_for(root, UT99_STEAM_APP_ID),
+            _ => None,
+        }
+    };
     let launcher = if cfg!(windows) {
         None
     } else if let Some(p) = &proton {
         Some(p.wine.clone())
     } else {
-        let wine = find_on_path("wine");
-        wine.or_else(|| {
+        system_wine.or_else(|| {
             problems.push(
                 "Wine is not installed. The Steam versions of these games ship Windows-only compilers, \
                  so Unrealizer runs them through Wine (install the `wine` package)."
@@ -179,7 +194,7 @@ pub fn plan(install: &GameInstall, package: &str) -> Result<CompilePlan, String>
                 compiler,
                 launcher,
                 args: vec!["make".into()],
-                env: Vec::new(),
+                env: proton.as_ref().map(Proton::env).unwrap_or_default(),
                 working_dir: system,
                 problems,
             }
@@ -596,13 +611,13 @@ impl Proton {
     }
 }
 
-/// Find UT3's Proton prefix next to its Steam library, and the Proton build
-/// it last ran with (from `compatdata/13210/config_info`, else any Proton in
-/// `steamapps/common`).
-fn proton_for(root: &Path) -> Option<Proton> {
+/// Find a game's Proton prefix next to its Steam library, and the Proton
+/// build it last ran with (from `compatdata/<app>/config_info`, else any
+/// Proton in `steamapps/common`).
+fn proton_for(root: &Path, app_id: &str) -> Option<Proton> {
     // <library>/steamapps/common/Unreal Tournament 3 -> <library>/steamapps
     let steamapps = root.parent()?.parent()?;
-    let compat = steamapps.join("compatdata").join(UT3_STEAM_APP_ID);
+    let compat = steamapps.join("compatdata").join(app_id);
     let prefix = compat.join("pfx");
     if !prefix.is_dir() {
         return None;

@@ -76,6 +76,8 @@ pub struct ContentTree {
     listing_rx: mpsc::Receiver<ListingResult>,
     pub filter: String,
     pub path_edit: String,
+    /// Scroll the selected row into view the next time it is drawn.
+    scroll_to_selection: std::cell::Cell<bool>,
 }
 
 impl Default for ContentTree {
@@ -93,6 +95,7 @@ impl Default for ContentTree {
             listing_rx,
             filter: String::new(),
             path_edit: String::new(),
+            scroll_to_selection: std::cell::Cell::new(false),
         }
     }
 }
@@ -132,6 +135,23 @@ impl ContentTree {
         match self.roots.first_mut() {
             Some(first) => *first = root,
             None => self.roots.push(root),
+        }
+    }
+
+    /// Expand down to `path` (and into it, when `into_package` is set, so
+    /// an object row inside it shows), then scroll its row into view.
+    pub fn show_selection(&mut self, path: &Path, into_package: bool) {
+        self.reveal(path);
+        if into_package && loaders::is_expandable_package(path) {
+            self.open.insert(path.to_path_buf());
+        }
+        self.scroll_to_selection.set(true);
+    }
+
+    fn scroll_if_requested(&self, selected: bool, response: &egui::Response) {
+        if selected && self.scroll_to_selection.get() {
+            response.scroll_to_me(Some(egui::Align::Center));
+            self.scroll_to_selection.set(false);
         }
     }
 
@@ -451,6 +471,7 @@ impl ContentTree {
             file_icon(&entry.path)
         };
         let r = row(ui, depth, open, icon, &entry.name, selected, Some(family));
+        self.scroll_if_requested(selected, &r.response);
         if r.toggled {
             actions.push(Action::Toggle(entry.path.clone()));
         }
@@ -503,6 +524,7 @@ impl ContentTree {
                         sel,
                         None,
                     );
+                    self.scroll_if_requested(sel, &r.response);
                     if r.clicked || r.double_clicked {
                         actions.push(Action::Load(entry.path.clone(), Some(obj.clone())));
                     }

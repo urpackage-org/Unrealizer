@@ -40,6 +40,8 @@ Under **Add**:
 | **➕ Add <asset> from <package>** | Whatever is selected in the Content Browser: a static mesh, character or decoration from UT99, UT2004, UC2 or UT3, or a whole map. The button shows its name |
 | **👁 Show map in viewport** | Go back to the map after previewing another asset |
 
+Right-clicking a mesh in the Content Browser and choosing **🗺 Use in Map Builder** adds it too (in v0.3.7, press its **➕ Add** button after it).
+
 To use a piece of another map: select the map in the Content Browser, press its **➕ Add** button, then **✂ Add a 2048-unit piece of this map**. It crops a 2048-unit box out of the map's centre; move the crop box under **Selected** (**Crop min** / **Crop max**) to take a different part.
 
 ![A UT2004 static mesh added and selected](img/21-map-builder-mesh.png)

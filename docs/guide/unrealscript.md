@@ -16,9 +16,9 @@ Switch to it with **📜 UnrealScript** in the menu bar or **Ctrl+2**. **👁 Vi
 
 ## Make your first mod, step by step
 
-1. **Pick your game** in the **Game** picker at the top left. It lists the UT99, UT2004 and UT3 installs Unrealizer found. This sets the language dialect, where your mod goes and which compiler runs.
+1. **Pick your game** in the drop-down at the top left (for example **Unreal Tournament 2004**). It lists the UT99, UT2004 and UT3 installs Unrealizer found. This sets the language dialect, where your mod goes and which compiler runs.
 2. Press **📚 Load stock classes**. It reads the source of every class the game ships, so you can browse them and the editor knows every stock name.
-3. Press **✨ New mod…**. Answer **What do you want to make?** (Mutator, Weapon, Character or Game type), then give the **Package** (your mod's name, which becomes `<Package>.u`) and the **Class name**. Use letters, digits and `_` only. Press **Create**.
+3. Press **✨ New mod…**. Answer **What do you want to make?** (Mutator, Weapon, Character or Game type; each shows a one-line description), check the **Game**, then give the **Package** (your mod's name, which becomes `<Package>.u`) and the **Class name**. Use letters, digits and `_` only. **Files:** shows where it will be written. Press **Create**.
 
    ![The New mod dialog](img/24-new-mod.png)
 
@@ -39,7 +39,7 @@ Switch to it with **📜 UnrealScript** in the menu bar or **Ctrl+2**. **👁 Vi
 | **✂ Snippets** | Ready-made code in the right form for your game: loop over players or actors, timers, replication, states, logging, casts |
 | **▶ Compile** | Saves and runs the game's compiler (see above) |
 | **Problems** | Compiler errors with plain-language fixes. Right-click to copy |
-| **📋 Output** | The compiler's full output |
+| **Output** | The compiler's full output (the tab next to **Problems**) |
 
 You can also open a mod directly: `unrealizer-viewer MyMod/Classes/MyMutator.uc`, or a folder holding `<Package>/Classes`. In the viewer's Content Browser, right-click a `.u` or `.uc` file, or a class inside a package, and choose **📜 Open in UnrealScript editor**.
 

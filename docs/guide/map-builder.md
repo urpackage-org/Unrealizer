@@ -36,10 +36,11 @@ Under **Add**:
 | **■ Block**, **Pillar**, **Ramp**, **Stairs** | Solid shapes inside a room |
 | **🏃 Player start** | Where players spawn. A map needs at least one; deathmatch maps usually have 8 or more |
 | **💡 Light** | A light. Without lights the map is pitch black |
-| **➕ Pickup** | Pick an item first: health vial, health pack, big keg, small or big armour, shield belt, damage amp, any stock weapon or its ammo |
-| **➕ Add selected asset** | Whatever is selected in the Content Browser: a static mesh, character or decoration from UT99, UT2004, UC2 or UT3, or a whole map |
+| **➕ Pickup** | Pick the item in the drop-down next to it first: health vial, health pack, big keg, small or big armour, shield belt, damage amp, any stock weapon or its ammo |
+| **➕ Add <asset> from <package>** | Whatever is selected in the Content Browser: a static mesh, character or decoration from UT99, UT2004, UC2 or UT3, or a whole map. The button shows its name |
+| **👁 Show map in viewport** | Go back to the map after previewing another asset |
 
-To use a piece of another map: select the map in the Content Browser, press **➕ Add selected asset**, then **✂ Add a 2048-unit piece of this map**. It crops a 2048-unit box out of the map's centre; move the crop box under **Selected** (**Crop min** / **Crop max**) to take a different part.
+To use a piece of another map: select the map in the Content Browser, press its **➕ Add** button, then **✂ Add a 2048-unit piece of this map**. It crops a 2048-unit box out of the map's centre; move the crop box under **Selected** (**Crop min** / **Crop max**) to take a different part.
 
 ![A UT2004 static mesh added and selected](img/21-map-builder-mesh.png)
 
@@ -55,6 +56,7 @@ To use a piece of another map: select the map in the Content Browser, press **�
 
 Under **Selected**, edit the chosen item:
 
+- **Label**: its name in the Items list. **From** shows the package it came from.
 - **Location** (X, Y, Z). **Snap to 16-unit grid** is on by default, which keeps brushes lined up so they build cleanly.
 - **Rotation °** as Pitch, Yaw and Roll in degrees, and **Scale**.
 - Its own settings: brush size and **CSG** (Carve (subtract) or Solid (add)), **Texture** name, player start **Team** (Any, Red, Blue), light **Brightness**, **Radius**, **Hue** and **Saturation**, or the pickup type.

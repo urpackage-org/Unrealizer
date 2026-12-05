@@ -21,7 +21,7 @@ The character presets are Night Merc (UT2004 only), Corrupt Merc, IronGuard Merc
 
 1. In the Content Browser, click a character, for example `MercMaleA` in UT2004's `Animations/HumanMaleA.ukx`.
 2. In the Character Builder, under **Sources**, press **➕ Add MercMaleA** (the button shows the name of whatever you selected).
-3. Repeat for each character you want parts from. You can also right-click a mesh in the Content Browser and choose **🔨 Use in Character Builder**.
+3. Repeat for each character you want parts from. (Right-clicking a mesh and choosing **🔨 Use in Character Builder** opens the mesh and this tab; you still press **➕ Add** to make it a source.)
 
 The radio button next to each source marks the **base**. The first one you add becomes the base. Double-click another source (or click its radio button) to make it the base instead. **✖** removes a source.
 
@@ -31,7 +31,7 @@ If a source is missing a core body part (for example the builder can't find its 
 
 ### 2. Pick a source for each body part
 
-Under **Body parts**, each region has a drop-down. Leave it on the base, or pick another source. Picking a source for both arms and both hands, for example, gives the base character the other one's arms.
+Under **Body parts**, each region has a drop-down listing every source with how many triangles that part has (for example `NightFemaleA · 320 tris`). Leave it on the base, or pick another source. Picking a source for both arms and both hands, for example, gives the base character the other one's arms.
 
 ### 3. Build
 
@@ -45,11 +45,9 @@ If a borrowed part sits a little off, click the **⚙** next to its region to op
 
 ### 5. Save or share it
 
-Under **Export**:
+**Name**, at the top of the panel, is the character's name. Letters and numbers work best, because games use it as a package name.
 
-- **Name** is the character's name (letters and numbers only work best, because games use it as a package name).
-- **Folder** is where files go (default `Documents/Unrealizer/mixes`).
-- **💾 Export glTF** writes `<Name>.gltf`, its `.bin`, the textures, and `<Name>.recipe.json`.
+Under **Export**, **Folder** is where files go (default `Documents/Unrealizer/mixes`), and **💾 Export glTF** writes `<Name>.gltf`, its `.bin`, the textures, and `<Name>.recipe.json`.
 
 Under **Presets & Recipes**:
 
@@ -61,7 +59,7 @@ Recipes hold no game content, so you can share them freely. See [Recipes](recipe
 
 ### 6. Install it into a game (optional)
 
-Open **Install into game**. It lists the games Unrealizer found; add another game folder or a UE5 project folder by typing its path and pressing **Add**.
+Open **Install into game**. It lists the games Unrealizer found, one radio button each; add another game folder or a UE5 project folder by typing its path in **Game or UE5 project folder** and pressing **Add**.
 
 ![Install into game, showing the detected UT2004 install](img/15-builder-install.png)
 

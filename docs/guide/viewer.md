@@ -38,6 +38,7 @@ The left panel is a tree: folders, then packages, then the objects inside each p
 - **Path bar** at the top: the folder the tree starts from. **⬆** goes up one folder.
 - **Game installs** lists the Unreal games found in your Steam libraries (including extra libraries and Flatpak Steam) and in retail folders such as `C:\UT2004`.
 - Click ▶ to expand a folder or package. Folders and packages are only read when you expand them, so even a full install stays quick.
+- Packages from a known game carry a badge such as **UT2004**. Expanded, a package first says its engine and how many of its objects the viewer can show (for example `UE2 · 8 viewable of 33 exports`).
 - Clicking a package opens its first mesh. Expanding it lists its meshes, textures, sounds and classes by name, each with an icon for its type.
 - The **search box** filters file names in the folders you've expanded. **Ctrl+F** jumps to it, Esc clears it.
 
@@ -74,12 +75,14 @@ The toolbar above the viewport:
 |---|---|
 | **Shading** | **Lit** (normal), **Clay (No Texture)** (plain grey, good for judging shape), **Unlit** (textures without lighting), **Wireframe**, **Lit Wireframe**, **World Normals** (surface directions as colours, for spotting flipped faces) |
 | **Backdrop** | The background colour: Studio Grey, Light Studio, Warm Neutral, Slate Blue, Dark Charcoal, Unreal Black, or Custom Color |
-| **💡** lighting | Model lighting preset: Studio Bright, Soft Inspection, Dramatic Rim, Classic UE |
-| **☀** brightness | How bright the model is lit |
+| **☀ 115%** | How bright the model is lit (drag the number) |
 | **⊞ Grid** | Show or hide the floor grid |
 | **💀 Skeleton** | Show or hide a character's bones |
 | **⛶ Frame** | Fit the asset in view (also **F**) |
 | **⟲ Reset** | Return the camera to where it started |
+| **⬇ 3D Print** | Open the [3D Print](3d-print.md) window for this asset |
+
+The model lighting preset (Studio Bright, Soft Inspection, Dramatic Rim, Classic UE) is in the **View** menu under **Model Lighting**. The bottom-right corner of the viewport repeats the mouse controls, and the status bar at the very bottom shows how many assets are in the scene and the Unrealizer version.
 
 ![Lit Wireframe and the skeleton overlay](img/05-wireframe-skeleton.png)
 
@@ -110,12 +113,18 @@ Rows in Details work like the Content Browser's: hover says what a row does, dou
 
 ![The texture view](img/06-texture-view.png)
 
-Opened from a material, or by double-clicking a texture in the Content Browser. It shows the image at full size with:
+Opened from a material, or by double-clicking a texture in the Content Browser. The toolbar above it has:
 
+- **← <model name>** (or Esc): back to the model. Details also has a **Back to** button.
+- **Fit**, **100%**, **–** and **+**: zoom.
+- **RGBA**, **RGB**, **R**, **G**, **B**, **A**: which colour channels to show. **A** alone shows the transparency mask.
 - **Checker**: show a checkerboard behind transparent parts.
-- **Mip**: pick a smaller copy of the texture (games store several sizes, called mipmaps).
+- **Mip**: pick a smaller copy of the texture (games store several sizes, called mipmaps). Shown when the texture has more than one.
 - **💾 Save PNG**: save the shown size to `Documents/Unrealizer/exports`.
-- **⬅** or Esc: back to the model.
+
+Details lists the texture's size, format and number of mip levels.
+
+> **UT99 texture looks empty?** Many UT99 textures use palette index 0 as "see-through", and some show only the checkerboard in the default **RGBA** view. Click **RGB** to see the picture.
 
 ![A texture package open in the viewer](img/12-texture-package.png)
 
@@ -190,7 +199,7 @@ Esc always steps back one level: it closes the 3D Print, Report a Problem and Ne
 
 ## Report a problem
 
-**Help > 🐞 Report a Problem…** collects what a bug report needs: the app version, your OS and graphics card, the recent log lines and, if you tick it, a snapshot of the open package's header (no game content). Your user name and local paths are replaced automatically. Copy the report, or open a pre-filled GitHub issue.
+**Help > 🐞 Report a Problem…** (or **Report** at the top right of the Output Log) collects what a bug report needs: the app version, your OS and graphics card, the recent log lines and, if you tick it, a snapshot of the open package's header (no game content). Your user name and local paths are replaced automatically, and nothing is sent until you choose to. Fill in **Game & platform** and **What happened**, read the **Report preview**, then press **Open GitHub Issue** or **Copy for ModDB / Discord**.
 
 ![Report a Problem](img/25-report-problem.png)
 

@@ -26,8 +26,10 @@ The weapon presets are Eightball Minigun, Flak Leviathan, Plasma Link Hybrid, St
 
 ### 1. Add weapons
 
+Under **Weapons**:
+
 - Click a weapon mesh in the Content Browser and press **➕ Add mesh <name>**. If you selected a class, the button reads **➕ Add class <name>**.
-- Or select the script package (`.u`) that holds the weapon, type its class (for example `RocketLauncher`) in the **Weapon class** box and press **Add class**.
+- Or select the script package (`.u`) that holds the weapon, type its class (for example `RocketLauncher`) in the **Weapon class, e.g. RocketLauncher** box and press **Add class**.
 
 The drop-down next to the add button picks which model of the weapon to use: **1st person** (what you hold), **3rd person** (what other players see you hold) or **Pickup** (lying on the floor).
 
@@ -39,11 +41,11 @@ Under **Parts**, choose a source for each part, or **(none)** to drop it (a rifl
 
 ### 3. Add projectiles and set fire modes
 
-Under **Projectiles**, add a projectile mesh (selected in the Content Browser) or type a projectile class such as `UPakRocket`.
+Under **Projectiles**, press **➕ Add mesh <name> as projectile** for a mesh selected in the Content Browser, or type a projectile class such as `UPakRocket` and press **Add class**. Each projectile row shows its speed and damage.
 
 ![Projectiles and fire modes](img/17-weapon-projectiles.png)
 
-Under **Fire modes**, each fire mode (primary, alt) can use the weapon's own projectile or any you added, and can override:
+Under **Fire modes**, each fire mode (**primary**, **alt**) has a drop-down: **weapon's own** projectile, or any you added. Tick a setting to override it:
 
 | Setting | Meaning |
 |---|---|
@@ -61,7 +63,7 @@ Press **🔨 Build weapon**. The mix appears with the primary projectile at the 
 
 ### 5. Export
 
-Under **Export**, set the **Name** and **Folder** and press **💾 Export weapon**. It writes:
+Set **Name** at the top of the panel. Under **Export**, pick the **Folder** and press **💾 Export weapon**. **Result**, above it, shows the final fire modes and notes on anything approximated. It writes:
 
 - `<Name>.gltf` with its `.bin` and textures,
 - `projectiles/<id>/` with each projectile's glTF,

@@ -204,9 +204,9 @@ fn selection_target<'a>(
         ),
         Some((path, Some(entry))) => (
             Some((path, Some(entry.name.as_str()), None)),
-            format!("➕ Add mesh {}{suffix}", entry.name),
+            format!("➕ Add model {}{suffix}", entry.name),
         ),
-        _ => (None, format!("➕ Add selected mesh/class{suffix}")),
+        _ => (None, format!("➕ Add selected model or class{suffix}")),
     }
 }
 
@@ -944,7 +944,7 @@ impl WeaponBuilder {
                     if ui
                         .add_enabled(target.is_some(), egui::Button::new(label))
                         .on_disabled_hover_text(
-                            "Pick a weapon mesh or Class in the Content Browser first",
+                            "Pick a weapon model or class in the Content Browser first",
                         )
                         .clicked()
                     {

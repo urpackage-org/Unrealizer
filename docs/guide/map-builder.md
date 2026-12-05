@@ -101,7 +101,7 @@ Both steps are proven: the starter map imports, builds and plays in UT2004, and 
 
 ## Good to know
 
-- **Textures.** Brushes take a texture name you type (for example `Wal2` in UT99). It must exist in the game, and its package should be open in UnrealEd's Texture Browser before you import. Empty means the editor's default texture. Pieces from the same game keep their textures; pieces from another game get the default texture, because their textures aren't in the target game.
+- **Textures.** Brushes take a texture name (for example `Wal2` in UT99). Type it, or click a texture in the Content Browser and press **🖼 Use <name>** under the brush's **Texture**. It must exist in the game, and its package should be open in UnrealEd's Texture Browser before you import. Empty means the editor's default texture. Pieces from the same game keep their textures; pieces from another game get the default texture, because their textures aren't in the target game.
 - **No CSG in the preview.** Overlapping brushes show both surfaces until UnrealEd's **Build All** does the real carving.
 - **Big pieces are slow.** A mesh or map piece becomes one brush; over about 4,000 triangles, Build All takes a long time. Crop pieces smaller.
 - A map piece's carved box shows its walls where the original had sky or windows. Skies, zones and movers aren't copied.

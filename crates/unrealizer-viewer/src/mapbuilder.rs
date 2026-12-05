@@ -291,7 +291,7 @@ impl MapBuilder {
         }
         ui.label(
             RichText::new(
-                "Carve rooms out of solid space, add solid shapes, drop in meshes or \
+                "Carve rooms out of solid space, add solid shapes, drop in models or \
                  pieces of maps from any game, then place starts, pickups and lights.",
             )
             .size(11.0)
@@ -308,7 +308,7 @@ impl MapBuilder {
             self.dirty = true;
         }
         self.items_ui(ui, &mut events);
-        self.selected_ui(ui);
+        self.selected_ui(ui, selection);
         self.export_ui(ui, &mut events);
         if history::settled(&ctx) {
             self.history.record(&self.project);
@@ -766,7 +766,11 @@ impl MapBuilder {
             });
     }
 
-    fn selected_ui(&mut self, ui: &mut egui::Ui) {
+    fn selected_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        selection: Option<(&Path, Option<&PackageEntry>)>,
+    ) {
         let Some(i) = self.selected.filter(|i| *i < self.project.items.len()) else {
             return;
         };
@@ -804,7 +808,7 @@ impl MapBuilder {
                         });
                         ui.end_row();
                     }
-                    kind_ui(ui, &mut item.kind);
+                    kind_ui(ui, &mut item.kind, picked_texture(selection));
                 });
             });
         if snap && item.location != before.location {
@@ -902,7 +906,24 @@ fn vec3_ui(ui: &mut egui::Ui, v: &mut [f32; 3], speed: f32) {
     });
 }
 
-fn kind_ui(ui: &mut egui::Ui, kind: &mut ItemKind) {
+/// The texture selected in the Content Browser, as (name, package file name).
+fn picked_texture<'a>(
+    selection: Option<(&'a Path, Option<&'a PackageEntry>)>,
+) -> Option<(&'a str, String)> {
+    let (path, obj) = selection?;
+    let obj = obj?;
+    let class = obj.class.to_ascii_lowercase();
+    if !class.contains("texture") || class == "texturecube" {
+        return None;
+    }
+    let file = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Some((obj.name.as_str(), file))
+}
+
+fn kind_ui(ui: &mut egui::Ui, kind: &mut ItemKind, picked: Option<(&str, String)>) {
     match kind {
         ItemKind::Brush {
             shape,
@@ -953,16 +974,44 @@ fn kind_ui(ui: &mut egui::Ui, kind: &mut ItemKind) {
             });
             ui.end_row();
             ui.label("Texture");
-            let mut text = texture.clone().unwrap_or_default();
-            if ui
-                .text_edit_singleline(&mut text)
-                .on_hover_text(
-                    "Texture name in the game, e.g. Wal2 (UT99). Empty = editor default.",
-                )
-                .changed()
-            {
-                *texture = (!text.trim().is_empty()).then_some(text);
-            }
+            ui.vertical(|ui| {
+                let mut text = texture.clone().unwrap_or_default();
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut text)
+                            .hint_text("editor default")
+                            .desired_width(160.0),
+                    )
+                    .on_hover_text(
+                        "Texture name in the game, e.g. Wal2 (UT99). Empty = editor default. \
+                         Or click a texture in the Content Browser and press Use.",
+                    )
+                    .changed()
+                {
+                    *texture = (!text.trim().is_empty()).then_some(text);
+                }
+                match picked {
+                    Some((name, file)) => {
+                        if ui
+                            .button(format!("🖼 Use {name}"))
+                            .on_hover_text(format!(
+                                "Put this brush's texture to {name} from {file}. Before you \
+                                 import the map, open {file} in UnrealEd's Texture Browser."
+                            ))
+                            .clicked()
+                        {
+                            *texture = Some(name.to_string());
+                        }
+                    }
+                    None => {
+                        ui.label(
+                            RichText::new("Tip: click a texture in the Content Browser to use it.")
+                                .size(10.5)
+                                .color(theme::text_dim()),
+                        );
+                    }
+                }
+            });
             ui.end_row();
         }
         ItemKind::Mesh {
@@ -1045,6 +1094,26 @@ fn kind_ui(ui: &mut egui::Ui, kind: &mut ItemKind) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_selected_texture_can_be_picked() {
+        let pkg = Path::new("/games/UT99/Textures/GenFluid.utx");
+        let tex = PackageEntry {
+            name: "Wal2".into(),
+            class: "Texture".into(),
+        };
+        let mesh = PackageEntry {
+            name: "Soldier".into(),
+            class: "LodMesh".into(),
+        };
+        assert_eq!(
+            picked_texture(Some((pkg, Some(&tex)))),
+            Some(("Wal2", "GenFluid.utx".to_string()))
+        );
+        assert_eq!(picked_texture(Some((pkg, Some(&mesh)))), None);
+        assert_eq!(picked_texture(Some((pkg, None))), None);
+        assert_eq!(picked_texture(None), None);
+    }
 
     #[test]
     fn starter_previews_every_item() {

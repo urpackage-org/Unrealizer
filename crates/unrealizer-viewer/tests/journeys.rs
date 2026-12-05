@@ -245,14 +245,32 @@ fn mesh_package_folder(tag: &str) -> PathBuf {
     dir
 }
 
+/// Step until `ready` holds (worker threads finish), for up to ~5 s.
+fn wait_for(h: &mut Harness<'_, ViewerApp>, ready: impl Fn(&Harness<'_, ViewerApp>) -> bool) {
+    for _ in 0..500 {
+        if ready(h) {
+            return;
+        }
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Right-click `MyMesh` in the Content Browser and pick `item`, then wait
 /// for the load to finish.
 fn use_mesh_in(h: &mut Harness<'_, ViewerApp>, item: &str) {
+    // Folder and package listings load on worker threads, so wait for the
+    // package row, expand it, then wait for its objects.
+    wait_for(h, |h| {
+        h.get_all_by_label_contains("TriangleMan").next().is_some()
+    });
     if h.query_by_label("⏵").is_some() {
-        // Expand the package to list its objects.
         h.get_by_label("⏵").click();
         settle(h);
     }
+    wait_for(h, |h| {
+        h.get_all_by_label_contains("MyMesh").next().is_some()
+    });
     // The tree row comes first; Details and the builders may name it too.
     h.get_all_by_label_contains("MyMesh")
         .next()

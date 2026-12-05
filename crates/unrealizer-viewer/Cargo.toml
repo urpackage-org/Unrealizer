@@ -31,3 +31,5 @@ epaint_default_fonts = "0.37"
 pollster = "1"
 
 [dev-dependencies]
+# Scripted click-through journeys (tests/journeys.rs), headless.
+egui_kittest = { version = "0.37", features = ["eframe"] }

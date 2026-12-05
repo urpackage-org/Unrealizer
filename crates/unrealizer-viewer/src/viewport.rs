@@ -53,7 +53,7 @@ impl Viewport {
         let mut out = LookUpdate::default();
         ui.horizontal_wrapped(|ui| {
             let prev_mode = self.options.mode;
-            egui::ComboBox::from_id_salt("view_mode")
+            let combo = egui::ComboBox::from_id_salt("view_mode")
                 .selected_text(format!("💡 {}", self.options.mode.label()))
                 .width(135.0)
                 .show_ui(ui, |ui| {
@@ -61,6 +61,7 @@ impl Viewport {
                         ui.selectable_value(&mut self.options.mode, mode, mode.label());
                     }
                 });
+            name_combo(&combo.response, "Shading");
             if self.options.mode != prev_mode {
                 if let Some(p) = &mut prefs {
                     p.view_mode = self.options.mode;
@@ -72,7 +73,7 @@ impl Viewport {
             if let Some(p) = &mut prefs {
                 ui.separator();
                 let prev_bg = p.backdrop;
-                egui::ComboBox::from_id_salt("backdrop_preset")
+                let combo = egui::ComboBox::from_id_salt("backdrop_preset")
                     .selected_text(format!("🖼 {}", p.backdrop.label()))
                     .width(145.0)
                     .show_ui(ui, |ui| {
@@ -80,6 +81,7 @@ impl Viewport {
                             ui.selectable_value(&mut p.backdrop, preset, preset.label());
                         }
                     });
+                name_combo(&combo.response, "Backdrop");
                 if p.backdrop != prev_bg {
                     out.changed = true;
                     out.commit = true;
@@ -276,4 +278,17 @@ impl Viewport {
             );
         }
     }
+}
+
+/// Give a combo box without a visible label a name for screen readers and
+/// the scripted UI tests, and say what it picks on hover.
+pub(crate) fn name_combo(response: &egui::Response, name: &str) {
+    name_widget(response, egui::Role::ComboBox, name);
+    response.clone().on_hover_text(name);
+}
+
+/// Give a widget without a visible label a name for screen readers and
+/// the scripted UI tests.
+pub(crate) fn name_widget(response: &egui::Response, kind: egui::Role, name: &str) {
+    response.widget_info(|| egui::WidgetInfo::labeled(kind, response.enabled(), name));
 }

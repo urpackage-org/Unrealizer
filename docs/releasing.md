@@ -4,7 +4,7 @@ Two GitHub Actions workflows live in `.github/workflows/`:
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `ci.yml` | push to `main`, every PR, by hand | `cargo fmt --check`; build, test and clippy on Ubuntu and Windows |
+| `ci.yml` | push to `main`, every PR, by hand | `cargo fmt --check`; build, test and clippy on Ubuntu and Windows, including the scripted viewer click-throughs (`tests/journeys.rs`), so the release bump can't merge while one fails |
 | `security.yml` | every PR, push to `main` touching Cargo files, weekly | `cargo audit` (RustSec advisories); on same-repo PRs, the Claude security review once a `CLAUDE_API_KEY` repository secret exists |
 | `release.yml` | tags `v*`, PRs touching `packaging/` or the workflow, by hand | release builds for Linux and Windows, packaged and attached to a draft release |
 

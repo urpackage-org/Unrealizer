@@ -84,11 +84,13 @@ impl ViewerPrefs {
             }
         }
         ui.separator();
-        ui.label("Brightness");
-        let slider = ui.add(
-            egui::Slider::new(&mut self.exposure, MIN_EXPOSURE..=MAX_EXPOSURE)
-                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-        );
+        let l = ui.label("Brightness");
+        let slider = ui
+            .add(
+                egui::Slider::new(&mut self.exposure, MIN_EXPOSURE..=MAX_EXPOSURE)
+                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+            )
+            .labelled_by(l.id);
         if slider.changed() {
             out.changed = true;
         }

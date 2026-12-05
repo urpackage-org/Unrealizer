@@ -1,6 +1,6 @@
 # Unrealizer user guide
 
-This guide teaches Unrealizer v0.3.8 from the start. You don't need any modding experience. Each page walks through one part of the program step by step, with a screenshot of what you should see.
+This guide teaches Unrealizer v0.3.9 from the start. You don't need any modding experience. Each page walks through one part of the program step by step, with a screenshot of what you should see.
 
 Unrealizer opens the game files of Unreal games (Unreal, UT99, UT2004, Unreal Championship, Unreal II, UT3, UT4 and Unreal Engine 5 games) and lets you look at their characters, weapons, maps, textures and sounds, save them in formats other programs use, mix parts into new characters and weapons, build maps, render pictures, 3D print figures and write UnrealScript mods.
 

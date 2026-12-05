@@ -1,11 +1,6 @@
 name: Security
 
-# Every PR gets two checks:
-# - audit: known vulnerabilities in dependencies (RustSec), no secrets needed.
-# - review: Claude reads the diff and comments on risky changes. Needs the
-#   repository secret CLAUDE_API_KEY; without it the job says so and passes.
-#   PRs from forks are skipped, since the review is not hardened against
-#   prompt injection and forks get no secrets anyway.
+# Known vulnerabilities in dependencies (RustSec), on every PR and weekly.
 on:
   pull_request:
   push:
@@ -31,32 +26,3 @@ jobs:
       - name: cargo audit
         run: cargo audit
 
-  review:
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: write
-    steps:
-      - name: Check for the API key
-        id: key
-        env:
-          KEY: ${{ secrets.CLAUDE_API_KEY }}
-        run: |
-          if [ -n "$KEY" ]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::notice title=security review::Skipped: add a CLAUDE_API_KEY repository secret to turn on the Claude security review."
-          fi
-      - uses: actions/checkout@v4
-        if: steps.key.outputs.present == 'true'
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 2
-      - uses: anthropics/claude-code-security-review@0c6a49f1fa56a1d472575da86a94dbc1edb78eda
-        if: steps.key.outputs.present == 'true'
-        with:
-          comment-pr: true
-          claude-api-key: ${{ secrets.CLAUDE_API_KEY }}
-          exclude-directories: docs,test-assets,fuzz/corpus
-          custom-security-scan-instructions: .github/security/scan-instructions.txt

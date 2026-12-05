@@ -81,6 +81,8 @@ The `.t3d` is a list of brushes and actors. The game's own editor turns it into 
 4. **File > Save As**, save as `<Map>.unr` (UT99) or `<Map>.ut2` (UT2004) in the game's `Maps` folder.
 5. Start the game. The map is listed under its game type.
 
+To keep building the map in UnrealEd (bots, zones, sky, doors and lifts), see [Moving to Unreal Editor](unreal-editor.md#taking-a-map-to-unrealed).
+
 Both steps are proven: the starter map imports, builds and plays in UT2004, and imports, builds and loads on a UT99 server.
 
 ## Undo and redo

@@ -22,6 +22,7 @@ Unrealizer opens the game files of Unreal games (Unreal, UT99, UT2004, Unreal Ch
 | [Map Builder](map-builder.md) | Lay out a playable UT99 or UT2004 map without learning UnrealEd first |
 | [UnrealScript editor](unrealscript.md) | Read the game's code, start a mod from a template and compile it |
 | [Recipes](recipes.md) | Share a mix as a small file that holds no game content |
+| [Moving to Unreal Editor](unreal-editor.md) | Take a model to Unreal Engine 5 or a map to UnrealEd, and which editor feature matches each Unrealizer tool |
 
 ## Reference
 

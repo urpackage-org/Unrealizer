@@ -92,6 +92,12 @@ Esc steps back one level. It closes the 3D Print, Report a
 Problem and New mod windows, takes the texture view back to its model,
 leaves Photo Mode for Details, and clears the Map Builder selection.
 
+The Map Builder, Character Builder and Weapon Builder keep an undo history
+(100 steps each). **⟲ Undo** and **⟳ Redo** sit at the top of each panel and
+in every right-click menu there; Ctrl+Z undoes, Ctrl+Shift+Z or Ctrl+Y
+redoes. A drag or a typed name is one step. While a text field has focus,
+Ctrl+Z undoes typing in that field instead.
+
 ## Animation
 
 Characters with animations (UE1/UE2/UE3 skeletal meshes) get a transport bar

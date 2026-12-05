@@ -30,7 +30,7 @@ starts with a small starter map you can play with.
    viewport), double-click to point the camera at it, Esc to deselect.
    The selected row shows **Duplicate** and ✖ (or press Delete).
    Right-click any row to select, duplicate, move it up or down, or delete
-   it.
+   it. Ctrl+Z undoes any change, Ctrl+Shift+Z redoes it.
 4. **Selected** edits location (snaps to 16 units by default), rotation in
    degrees, scale, and the item's own settings (brush size and CSG, texture
    name, team, light colour, pickup type, crop box).

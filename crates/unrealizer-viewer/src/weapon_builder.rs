@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use eframe::egui::{self, RichText};
@@ -28,6 +29,7 @@ use crate::builder::{
     detect_viewer_installs, file_stem_label, install_panel_ui, nudge_editor_ui, recipe_toolbar_ui,
     BuilderEvent, CompileJob, RecipeBarAction, LIVE_DEBOUNCE,
 };
+use crate::history::{self, History, Step};
 use crate::loaders::{self, PackageEntry};
 use crate::presets;
 use crate::theme;
@@ -54,6 +56,7 @@ enum Choice {
     Removed,
 }
 
+#[derive(Clone, PartialEq)]
 struct FireRow {
     mode: String,
     /// Index into `projectiles`; `None` = the base weapon's own.
@@ -70,16 +73,44 @@ const TUNABLE: [(&str, &str, f32); 5] = [
     ("fire_rate", "Fire interval", 0.5),
 ];
 
+/// What Undo and Redo bring back in the Weapon Builder.
+#[derive(Clone)]
+struct WeaponState {
+    name: String,
+    sources: Vec<Arc<Source>>,
+    base: usize,
+    picks: BTreeMap<WeaponPart, Choice>,
+    nudges: BTreeMap<WeaponPart, PartNudge>,
+    projectiles: Vec<Arc<Projectile>>,
+    fire: Vec<FireRow>,
+}
+
+fn same_arcs<T>(a: &[Arc<T>], b: &[Arc<T>]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y))
+}
+
+impl PartialEq for WeaponState {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.base == other.base
+            && self.picks == other.picks
+            && self.nudges == other.nudges
+            && self.fire == other.fire
+            && same_arcs(&self.sources, &other.sources)
+            && same_arcs(&self.projectiles, &other.projectiles)
+    }
+}
+
 pub struct WeaponBuilder {
     name: String,
-    sources: Vec<Source>,
+    sources: Vec<Arc<Source>>,
     base: usize,
     /// Part -> choice; absent = base.
     picks: BTreeMap<WeaponPart, Choice>,
     /// Optional per-part spatial adjustments (`offset`, `rotation`, `scale`).
     nudges: BTreeMap<WeaponPart, PartNudge>,
     active_nudge: Option<WeaponPart>,
-    projectiles: Vec<Projectile>,
+    projectiles: Vec<Arc<Projectile>>,
     fire: Vec<FireRow>,
     source_view: WeaponView,
     class_input: String,
@@ -96,6 +127,9 @@ pub struct WeaponBuilder {
     compile_job: Option<CompileJob>,
     result: Option<MixedWeapon>,
     export_dir: String,
+    history: History<WeaponState>,
+    /// Undo or Redo picked from a right-click menu this frame.
+    pending_step: Option<Step>,
 }
 
 impl Default for WeaponBuilder {
@@ -137,6 +171,8 @@ impl Default for WeaponBuilder {
             compile_job: None,
             result: None,
             export_dir: out.display().to_string(),
+            history: History::default(),
+            pending_step: None,
         }
     }
 }
@@ -176,7 +212,7 @@ fn selection_target<'a>(
 
 fn build_weapon_part_picks(
     base: usize,
-    sources: &[Source],
+    sources: &[Arc<Source>],
     picks: &BTreeMap<WeaponPart, Choice>,
     nudges: &BTreeMap<WeaponPart, PartNudge>,
 ) -> (Vec<WeaponPartPick>, Vec<WeaponPart>) {
@@ -278,7 +314,7 @@ impl WeaponBuilder {
             src.analysis.part_triangles.len(),
             src.analysis.muzzle_from
         );
-        self.sources.push(src);
+        self.sources.push(Arc::new(src));
         self.result = None;
         Ok(note)
     }
@@ -320,7 +356,7 @@ impl WeaponBuilder {
             Some(n) => format!("Added projectile {} ({n})", proj.label),
             None => format!("Added projectile {}", proj.label),
         };
-        self.projectiles.push(proj);
+        self.projectiles.push(Arc::new(proj));
         self.result = None;
         Ok(note)
     }
@@ -449,7 +485,7 @@ impl WeaponBuilder {
         let mut src_by_id = HashMap::new();
         for (id, reference) in recipe.sources {
             let idx = loaded_sources.len();
-            loaded_sources.push(Self::load_source_entry(id.clone(), reference)?);
+            loaded_sources.push(Arc::new(Self::load_source_entry(id.clone(), reference)?));
             src_by_id.insert(id, idx);
         }
         let base = *src_by_id
@@ -460,7 +496,10 @@ impl WeaponBuilder {
         let mut proj_by_id = HashMap::new();
         for (id, reference) in recipe.projectiles {
             let idx = loaded_projectiles.len();
-            loaded_projectiles.push(Self::load_projectile_entry(id.clone(), reference)?);
+            loaded_projectiles.push(Arc::new(Self::load_projectile_entry(
+                id.clone(),
+                reference,
+            )?));
             proj_by_id.insert(id, idx);
         }
 
@@ -543,6 +582,46 @@ impl WeaponBuilder {
             "Loaded weapon recipe {title} ({} source(s))",
             self.sources.len()
         ))
+    }
+
+    fn state(&self) -> WeaponState {
+        WeaponState {
+            name: self.name.clone(),
+            sources: self.sources.clone(),
+            base: self.base,
+            picks: self.picks.clone(),
+            nudges: self.nudges.clone(),
+            projectiles: self.projectiles.clone(),
+            fire: self.fire.clone(),
+        }
+    }
+
+    /// Go one step back or forward; rebuilds when live preview is on.
+    pub fn step(&mut self, step: Step, events: &mut Vec<BuilderEvent>) -> bool {
+        let now = self.state();
+        let restored = match step {
+            Step::Undo => self.history.undo(&now),
+            Step::Redo => self.history.redo(&now),
+        };
+        let Some(s) = restored else {
+            return false;
+        };
+        self.name = s.name;
+        self.sources = s.sources;
+        self.base = s.base;
+        self.picks = s.picks;
+        self.nudges = s.nudges;
+        self.projectiles = s.projectiles;
+        self.fire = s.fire;
+        self.active_nudge = self.active_nudge.filter(|_| !self.sources.is_empty());
+        self.result = None;
+        self.live_dirty_since = None;
+        if self.sources.is_empty() {
+            self.has_built = false;
+        } else if self.has_built && self.live_preview {
+            self.emit_build(true, events);
+        }
+        true
     }
 
     fn load_and_build(&mut self, text: &str, dir: &Path, events: &mut Vec<BuilderEvent>) {
@@ -693,6 +772,12 @@ impl WeaponBuilder {
     ) -> Vec<BuilderEvent> {
         let mut events = Vec::new();
         let mut live_changed = false;
+        let ctx = ui.ctx().clone();
+        let now = self.state();
+        let clicked = history::buttons(ui, self.history.can_undo(&now), self.history.can_redo());
+        if let Some(s) = history::shortcut(&ctx).or(clicked) {
+            self.step(s, &mut events);
+        }
         ui.label(
             RichText::new("Mix parts of any loaded weapons and give each fire mode any projectile. The base supplies the animations.")
                 .size(11.0)
@@ -806,6 +891,12 @@ impl WeaponBuilder {
         if self.result.is_some() {
             self.result_ui(ui, &mut events);
         }
+        if let Some(s) = self.pending_step.take() {
+            self.step(s, &mut events);
+        }
+        if history::settled(&ctx) {
+            self.history.record(&self.state());
+        }
         events
     }
 
@@ -879,6 +970,10 @@ impl WeaponBuilder {
                 });
                 let mut make_base: Option<usize> = None;
                 let mut remove = None;
+                let undo_state = (
+                    self.history.can_undo(&self.state()),
+                    self.history.can_redo(),
+                );
                 // Size rows to what is visible, in case anything above made
                 // this ui wider than the panel.
                 let row_w = (ui.clip_rect().right() - ui.cursor().left())
@@ -930,6 +1025,8 @@ impl WeaponBuilder {
                                         i,
                                         &mut make_base,
                                         &mut remove,
+                                        undo_state,
+                                        &mut self.pending_step,
                                     );
                                 },
                             );

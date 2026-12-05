@@ -405,6 +405,19 @@ impl CharacterBuilder {
         Ok(note)
     }
 
+    /// Add a Content Browser pick ("Use in Character Builder"), unless it
+    /// is already a source.
+    pub fn add_from_browser(&mut self, path: &Path, asset: Option<&str>) -> anyhow::Result<String> {
+        if let Some(s) = self
+            .sources
+            .iter()
+            .find(|s| s.reference.package == path && s.reference.asset.as_deref() == asset)
+        {
+            return Ok(format!("{} is already a source", s.label));
+        }
+        self.add_source(path, asset)
+    }
+
     fn next_source_id(&self) -> String {
         let mut n = self.sources.len() + 1;
         loop {

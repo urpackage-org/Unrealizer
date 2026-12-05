@@ -786,10 +786,39 @@ impl ViewerApp {
                 self.right_tab = RightTab::Photo;
             }
             OpenWith::Print => self.open_print(ctx),
-            OpenWith::CharacterBuilder => self.right_tab = RightTab::Builder,
-            OpenWith::WeaponBuilder => self.right_tab = RightTab::Weapons,
+            OpenWith::CharacterBuilder => {
+                self.right_tab = RightTab::Builder;
+                if let Some(sel) = self.selected.clone() {
+                    let asset = sel.object.as_ref().map(|o| o.name.as_str());
+                    let event = match self.builder.add_from_browser(&sel.path, asset) {
+                        Ok(note) => BuilderEvent::Info(note),
+                        Err(e) => BuilderEvent::Error(format!("Character Builder: {e:#}")),
+                    };
+                    self.handle_builder_events(vec![event]);
+                }
+            }
+            OpenWith::WeaponBuilder => {
+                self.right_tab = RightTab::Weapons;
+                if let Some(sel) = self.selected.clone() {
+                    let event = match self
+                        .weapon_builder
+                        .add_from_browser(&sel.path, sel.object.as_ref())
+                    {
+                        Ok(note) => BuilderEvent::Info(note),
+                        Err(e) => BuilderEvent::Error(format!("Weapon Builder: {e:#}")),
+                    };
+                    self.handle_builder_events(vec![event]);
+                }
+            }
             OpenWith::MapBuilder => {
                 self.right_tab = RightTab::Map;
+                if let Some(sel) = self.selected.clone() {
+                    let object = sel.object.as_ref().map(|o| o.name.as_str());
+                    match self.map_builder.add_from_browser(&sel.path, object) {
+                        Ok(note) => self.log(LogLevel::Ok, note),
+                        Err(e) => self.log(LogLevel::Error, e),
+                    }
+                }
                 self.map_builder.refresh();
             }
         }

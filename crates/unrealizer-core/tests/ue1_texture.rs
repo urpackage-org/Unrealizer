@@ -159,6 +159,11 @@ fn texture_data() -> Vec<u8> {
 
 /// UPalette export: empty property list + 256 RGBA colors.
 fn palette_data() -> Vec<u8> {
+    palette_data_with_alpha(&[255, 255, 255, 255])
+}
+
+/// Like [`palette_data`], with the stored alpha of entries 0-3 given.
+fn palette_data_with_alpha(alpha: &[u8; 4]) -> Vec<u8> {
     let mut b = Vec::new();
     fname(&mut b, 0); // empty property list
     ci(&mut b, 256);
@@ -173,7 +178,7 @@ fn palette_data() -> Vec<u8> {
         u8(&mut b, r);
         u8(&mut b, g);
         u8(&mut b, bl);
-        u8(&mut b, a);
+        u8(&mut b, alpha.get(i).copied().unwrap_or(a));
     }
     b
 }
@@ -241,11 +246,14 @@ fn single_texture_package(
 }
 
 fn build_package() -> Vec<u8> {
+    build_package_with_palette(palette_data())
+}
+
+fn build_package_with_palette(pal: Vec<u8>) -> Vec<u8> {
     let names = [
         "None", "Engine", "Class", "Texture", "Palette", "MyTex", "MyPal", "Format", "Palette",
     ];
     let tex = texture_data();
-    let pal = palette_data();
 
     assemble(
         &names,
@@ -322,6 +330,23 @@ fn reads_ue1_p8_texture_into_ir() {
             255, 255, 255, 255, // bottom-right
         ]
     );
+}
+
+#[test]
+fn ue1_p8_ignores_junk_palette_alpha() {
+    // UnrealEd leaves a mix of 0 and stray values in UE1 palette alpha; the
+    // game never reads it, so the texture must not decode as see-through
+    // (UT99 Ancient.utx showed only the checkerboard in the viewer's RGBA).
+    let data = build_package_with_palette(palette_data_with_alpha(&[0, 0, 64, 255]));
+    let pkg = Package::parse(&data).expect("parse package");
+    let texture = ue1::read_texture(&pkg, &data).expect("read texture");
+    let mip = texture.base().unwrap();
+    assert!(
+        mip.pixels.chunks_exact(4).all(|px| px[3] == 255),
+        "every texel opaque: {:?}",
+        mip.pixels
+    );
+    assert_eq!(&mip.pixels[..4], &[255, 0, 0, 255], "colors unchanged");
 }
 
 #[test]

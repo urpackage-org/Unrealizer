@@ -263,10 +263,14 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
             Some(ObjectRef::Import(_)) | Some(ObjectRef::Null) | None => None,
         };
         if let Some(pal) = palette.as_mut() {
-            fix_palette_alpha(
-                pal,
-                props.b_masked && pkg.header.generation == EngineGeneration::Ue2,
-            );
+            if pkg.header.generation == EngineGeneration::Ue1 {
+                ue1_palette_alpha(pal, props.b_masked);
+            } else {
+                fix_palette_alpha(
+                    pal,
+                    props.b_masked && pkg.header.generation == EngineGeneration::Ue2,
+                );
+            }
         }
         // P8 without a palette: the engine substitutes a default grayscale ramp
         // at load time (UC2 `UTexture::PostLoad`), so mirror that rather than
@@ -465,6 +469,22 @@ fn fix_palette_alpha(palette: &mut [[u8; 4]], masked_ue2: bool) {
     }
 }
 
+/// UE1 never reads palette alpha: its blend modes come from PolyFlags, and a
+/// masked texture cuts out palette index 0 alone. The stored alpha is
+/// whatever UnrealEd left there (often a mix of 0 and junk), which made
+/// textures look empty in RGBA. Make every entry opaque, then clear index 0
+/// for a `bMasked` texture.
+fn ue1_palette_alpha(palette: &mut [[u8; 4]], masked: bool) {
+    for c in palette.iter_mut() {
+        c[3] = 255;
+    }
+    if masked {
+        if let Some(c) = palette.first_mut() {
+            c[3] = 0;
+        }
+    }
+}
+
 /// The default 256-entry grayscale ramp the engine substitutes for a
 /// palette-less P8 texture at load time (UC2 `UTexture::PostLoad`).
 fn grayscale_palette() -> Vec<[u8; 4]> {
@@ -475,7 +495,7 @@ fn grayscale_palette() -> Vec<[u8; 4]> {
 /// entries. Real packages can store fewer: UT99 build 222 `UMenu.u` and
 /// `UWindow.u` ship menu textures whose palettes hold 4-5 colors and that the
 /// game loads fine. Missing entries are padded with zeroed `FColor`s (black,
-/// alpha 0) so the usual P8 alpha rules in [`fix_palette_alpha`] apply to
+/// alpha 0) so the usual P8 alpha rules (`ue1_palette_alpha`, [`fix_palette_alpha`]) apply to
 /// them like any stored entry.
 fn read_palette_export(pkg: &Package, data: &[u8], export_index: u32) -> Result<Vec<[u8; 4]>> {
     let export = pkg
@@ -541,6 +561,21 @@ mod tests {
         mixed[5][3] = 0;
         fix_palette_alpha(&mut mixed, false);
         assert_eq!(mixed[5][3], 0);
+    }
+
+    #[test]
+    fn ue1_palette_alpha_is_opaque_except_masked_index_zero() {
+        // UnrealEd leaves junk alpha in UE1 palettes: mostly 0, some not.
+        let mut junk: Vec<[u8; 4]> = (0..=255u8).map(|i| [i, i, i, i % 3]).collect();
+        ue1_palette_alpha(&mut junk, false);
+        assert!(junk.iter().all(|c| c[3] == 255));
+        assert_eq!(junk[7], [7, 7, 7, 255], "colors unchanged");
+
+        let mut masked = vec![[9, 9, 9, 0]; 256];
+        masked[3][3] = 77;
+        ue1_palette_alpha(&mut masked, true);
+        assert_eq!(masked[0][3], 0);
+        assert!(masked[1..].iter().all(|c| c[3] == 255));
     }
 
     #[test]

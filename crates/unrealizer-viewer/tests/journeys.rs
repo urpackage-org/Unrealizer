@@ -235,7 +235,10 @@ fn mesh_package_folder(tag: &str) -> PathBuf {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(
-        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/TriangleMan.ukx"),
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/TriangleMan.ukx"
+        ),
         dir.join("TriangleMan.ukx"),
     )
     .unwrap();
@@ -289,5 +292,8 @@ fn use_in_weapon_builder_adds_the_mesh() {
 fn use_in_map_builder_adds_the_mesh() {
     let mut h = app(Some(mesh_package_folder("map")));
     use_mesh_in(&mut h, "Use in Map Builder");
-    assert!(shows(&h, "Items (16)"), "the mesh joins the 15 starter items");
+    assert!(
+        shows(&h, "Items (16)"),
+        "the mesh joins the 15 starter items"
+    );
 }

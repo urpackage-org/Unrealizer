@@ -245,32 +245,30 @@ fn mesh_package_folder(tag: &str) -> PathBuf {
     dir
 }
 
-/// Step until `ready` holds (worker threads finish), for up to ~5 s.
-fn wait_for(h: &mut Harness<'_, ViewerApp>, ready: impl Fn(&Harness<'_, ViewerApp>) -> bool) {
+/// Right-click `MyMesh` in the Content Browser and pick `item`, then wait
+/// for the load to finish.
+fn use_mesh_in(h: &mut Harness<'_, ViewerApp>, item: &str) {
+    // Folder and package listings load on worker threads: keep expanding
+    // collapsed rows (folder, then package) until the mesh is listed.
     for _ in 0..500 {
-        if ready(h) {
-            return;
+        if h.query_all_by_label_contains("MyMesh").next().is_some() {
+            break;
+        }
+        let clicked = match h.query_all_by_label("⏵").next() {
+            Some(arrow) => {
+                arrow.click();
+                true
+            }
+            None => false,
+        };
+        if clicked {
+            // Let the click land before looking for another arrow.
+            settle(h);
         }
         h.step();
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-}
-
-/// Right-click `MyMesh` in the Content Browser and pick `item`, then wait
-/// for the load to finish.
-fn use_mesh_in(h: &mut Harness<'_, ViewerApp>, item: &str) {
-    // Folder and package listings load on worker threads, so wait for the
-    // package row, expand it, then wait for its objects.
-    wait_for(h, |h| {
-        h.get_all_by_label_contains("TriangleMan").next().is_some()
-    });
-    if h.query_by_label("⏵").is_some() {
-        h.get_by_label("⏵").click();
-        settle(h);
-    }
-    wait_for(h, |h| {
-        h.get_all_by_label_contains("MyMesh").next().is_some()
-    });
+    settle(h);
     // The tree row comes first; Details and the builders may name it too.
     h.get_all_by_label_contains("MyMesh")
         .next()

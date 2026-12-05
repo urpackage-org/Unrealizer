@@ -337,6 +337,26 @@ impl WeaponBuilder {
         })
     }
 
+    /// Add a Content Browser pick ("Use in Weapon Builder"), unless it is
+    /// already a weapon source.
+    pub fn add_from_browser(
+        &mut self,
+        path: &Path,
+        entry: Option<&PackageEntry>,
+    ) -> anyhow::Result<String> {
+        let (Some((path, asset, class)), _) = selection_target(Some((path, entry)), "") else {
+            anyhow::bail!("pick a weapon mesh or Class in the Content Browser first");
+        };
+        if let Some(s) = self.sources.iter().find(|s| {
+            s.reference.package == path
+                && s.reference.asset.as_deref() == asset
+                && s.reference.class.as_deref() == class
+        }) {
+            return Ok(format!("{} is already a weapon source", s.label));
+        }
+        self.add_source(path, asset, class)
+    }
+
     /// Add a projectile from a class or a mesh.
     pub fn add_projectile(
         &mut self,

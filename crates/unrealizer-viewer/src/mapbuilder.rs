@@ -563,6 +563,22 @@ impl MapBuilder {
             });
     }
 
+    /// Add a Content Browser pick ("Use in Map Builder") as a new item.
+    /// Returns the log line: `Ok` for a note, `Err` for a failure.
+    pub fn add_from_browser(
+        &mut self,
+        path: &Path,
+        object: Option<&str>,
+    ) -> Result<String, String> {
+        let mut events = Vec::new();
+        self.add_asset(path, object.map(str::to_string), None, &mut events);
+        match events.pop() {
+            Some(MapEvent::Error(e)) => Err(e),
+            Some(MapEvent::Info(note)) => Ok(note),
+            _ => Ok(String::new()),
+        }
+    }
+
     fn add_asset(
         &mut self,
         path: &Path,

@@ -224,3 +224,92 @@ fn open_a_file_then_frame_and_clear_it() {
     assert!(h.state().scene.models().is_empty(), "File › Clear viewport");
     assert!(shows(&h, "Nothing selected"));
 }
+
+/// A folder holding a tiny UE2 package: one skeletal mesh (`MyMesh`, one
+/// triangle, one bone) and its animation. Built by the synthetic package in
+/// `unrealizer-core/tests/ue2_character.rs`; no game data.
+fn mesh_package_folder(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "unrealizer-journey-pkg-{tag}-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/TriangleMan.ukx"
+        ),
+        dir.join("TriangleMan.ukx"),
+    )
+    .unwrap();
+    dir
+}
+
+/// Right-click `MyMesh` in the Content Browser and pick `item`, then wait
+/// for the load to finish.
+fn use_mesh_in(h: &mut Harness<'_, ViewerApp>, item: &str) {
+    // Folder and package listings load on worker threads: keep expanding
+    // collapsed rows (folder, then package) until the mesh is listed.
+    for _ in 0..500 {
+        if h.query_all_by_label_contains("MyMesh").next().is_some() {
+            break;
+        }
+        let clicked = match h.query_all_by_label("⏵").next() {
+            Some(arrow) => {
+                arrow.click();
+                true
+            }
+            None => false,
+        };
+        if clicked {
+            // Let the click land before looking for another arrow.
+            settle(h);
+        }
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    settle(h);
+    // The tree row comes first; Details and the builders may name it too.
+    h.get_all_by_label_contains("MyMesh")
+        .next()
+        .expect("MyMesh row")
+        .click_secondary();
+    settle(h);
+    h.get_by_label_contains(item).click();
+    for _ in 0..300 {
+        h.step();
+        if !h.state().scene.models().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    settle(h);
+}
+
+#[test]
+fn use_in_character_builder_adds_the_mesh() {
+    let mut h = app(Some(mesh_package_folder("char")));
+    use_mesh_in(&mut h, "Use in Character Builder");
+    assert!(shows(&h, "Sources (1)"), "the mesh is a source");
+
+    // Asking again doesn't add a second copy.
+    use_mesh_in(&mut h, "Use in Character Builder");
+    assert!(shows(&h, "Sources (1)"));
+}
+
+#[test]
+fn use_in_weapon_builder_adds_the_mesh() {
+    let mut h = app(Some(mesh_package_folder("weapon")));
+    use_mesh_in(&mut h, "Use in Weapon Builder");
+    assert!(shows(&h, "Weapons (1)"), "the mesh is a weapon source");
+}
+
+#[test]
+fn use_in_map_builder_adds_the_mesh() {
+    let mut h = app(Some(mesh_package_folder("map")));
+    use_mesh_in(&mut h, "Use in Map Builder");
+    assert!(
+        shows(&h, "Items (16)"),
+        "the mesh joins the 15 starter items"
+    );
+}

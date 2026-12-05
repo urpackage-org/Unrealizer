@@ -1,7 +1,8 @@
 # Unrealizer wiki
 
-Start with the [quick start](../quick-start.md). This wiki is for when you
-need more than that.
+Start with the [user guide](../guide/README.md), which teaches every feature
+step by step, or the shorter [quick start](../quick-start.md). This wiki is for
+specific questions.
 
 | Page | Read it when |
 |---|---|

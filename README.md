@@ -24,7 +24,7 @@ I made Unrealizer for the Unreal community so players, modders, and modelers can
 
 My favorite part is the **Character and Weapon Mixer**. You can take a head from one character, arms from another, or combine weapon barrels, stocks, and projectiles across Unreal games right inside the 3D viewer. Mixes save to tiny `.recipe.json` files that hold only package paths and part picks (`unrealizer recipe check`), so anyone can share cool builds without posting copyrighted game files. I cannot wait to see what the community creates and shares with each other.
 
-New here? Start with the [quick start](docs/quick-start.md), check the [wiki](docs/wiki/README.md), or jump into the [3D viewer guide](docs/viewer/README.md).
+New here? The [user guide](docs/guide/README.md) walks through everything step by step, with screenshots, starting from install. For a short version, read the [quick start](docs/quick-start.md); for answers to specific questions, the [wiki](docs/wiki/README.md).
 
 **Watch & Download:** [YouTube Walkthrough (3:17)](https://youtu.be/OVXuEYosCtg) · [GitHub Releases](https://github.com/urpackage-org/Unrealizer/releases/tag/v0.3.7) · [Nexus Mods](https://www.nexusmods.com/unrealtournament2004/mods/2516) · [ModDB](https://www.moddb.com/games/unreal-tournament-2004/downloads/unrealizer-v010) · [GameBanana](https://gamebanana.com/tools/25223) · [urPackage Mod Hub](https://urpackage.github.io/)
 

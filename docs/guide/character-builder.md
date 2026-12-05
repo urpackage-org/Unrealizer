@@ -21,7 +21,7 @@ The character presets are Night Merc (UT2004 only), Corrupt Merc, IronGuard Merc
 
 1. In the Content Browser, click a character, for example `MercMaleA` in UT2004's `Animations/HumanMaleA.ukx`.
 2. In the Character Builder, under **Sources**, press **➕ Add MercMaleA** (the button shows the name of whatever you selected).
-3. Repeat for each character you want parts from. (Right-clicking a mesh and choosing **🔨 Use in Character Builder** opens the mesh and this tab; you still press **➕ Add** to make it a source.)
+3. Repeat for each character you want parts from. You can also right-click a mesh in the Content Browser and choose **🔨 Use in Character Builder**, which adds it as a source in one step. (In v0.3.7 that only opens the mesh and this tab; press **➕ Add** after it.)
 
 The radio button next to each source marks the **base**. The first one you add becomes the base. Double-click another source (or click its radio button) to make it the base instead. **✖** removes a source.
 

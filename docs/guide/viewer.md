@@ -124,7 +124,7 @@ Opened from a material, or by double-clicking a texture in the Content Browser. 
 
 Details lists the texture's size, format and number of mip levels.
 
-> **UT99 texture looks empty?** Many UT99 textures use palette index 0 as "see-through", and some show only the checkerboard in the default **RGBA** view. Click **RGB** to see the picture.
+> **UT99 texture looks empty in v0.3.7?** Some UT99 textures show only the checkerboard in the default **RGBA** view. Click **RGB** to see the picture. Later versions show them in RGBA.
 
 ![A texture package open in the viewer](img/12-texture-package.png)
 

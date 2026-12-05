@@ -31,6 +31,8 @@ Under **Weapons**:
 - Click a weapon mesh in the Content Browser and press **➕ Add mesh <name>**. If you selected a class, the button reads **➕ Add class <name>**.
 - Or select the script package (`.u`) that holds the weapon, type its class (for example `RocketLauncher`) in the **Weapon class, e.g. RocketLauncher** box and press **Add class**.
 
+You can also right-click a mesh in the Content Browser and choose **🔫 Use in Weapon Builder** (in v0.3.7, press **➕ Add** after it).
+
 The drop-down next to the add button picks which model of the weapon to use: **1st person** (what you hold), **3rd person** (what other players see you hold) or **Pickup** (lying on the floor).
 
 The radio button marks the base. Double-click a source to make it the base.

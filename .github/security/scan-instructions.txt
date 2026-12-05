@@ -1,0 +1,9 @@
+Unrealizer reads game packages and mod archives downloaded from the internet, so treat every byte of a package, archive, recipe or map project as attacker-controlled. Pay extra attention to:
+
+- Package and container readers (crates/unrealizer-core/src/package, archive, compression, codecs, assets): lengths, counts and offsets read from a file used for allocation, slicing or loops without a bound check.
+- Paths taken from packages, archives, recipes or .map.json files and joined onto an output or game folder (unpacking, export, install into a game): "..", absolute paths, drive letters and symlinks that escape the target folder.
+- Install and compile steps that write into a game folder or run ucc / wine (crates/unrealizer-core/src/games, viewer builders): arguments built from file contents, overwriting files outside the mod's own names.
+- The update checker (crates/unrealizer-viewer/src/updater.rs): any URL it opens must stay on the project's GitHub releases.
+- unsafe blocks and FFI.
+
+Panics on malformed input are bugs worth reporting when they can crash the viewer; the fuzz workflow covers the parsers but not the paths above.

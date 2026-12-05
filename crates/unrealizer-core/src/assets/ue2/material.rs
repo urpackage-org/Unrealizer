@@ -438,6 +438,8 @@ fn eval_shader(
     let d = child(cx, owner, obj, "Diffuse", depth);
     let o = child(cx, owner, obj, "Opacity", depth);
     let spec = obj.obj("Specular").is_some();
+    let spec_res = child(cx, owner, obj, "Specular", depth);
+    let spec_mask = child(cx, owner, obj, "SpecularityMask", depth);
     let si = child(cx, owner, obj, "SelfIllumination", depth);
     let sim = child(cx, owner, obj, "SelfIlluminationMask", depth);
 
@@ -471,6 +473,24 @@ fn eval_shader(
             res.material.emissive_color = [1.0; 4];
             res.emissive = Some(tex);
             summary += " +SelfIllumination";
+        }
+    }
+
+    // UE2 adds Specular x SpecularityMask.alpha on top of the lit diffuse,
+    // unlit. Skins with dark diffuse maps and an env-map Specular (chrome,
+    // armour) get most of their brightness from it, so bake it into the glow.
+    if d.is_some() {
+        let spec_tex = spec_res.as_ref().and_then(|s| s.diffuse.as_ref());
+        let mask_tex = spec_mask.as_ref().and_then(|m| m.diffuse.as_ref());
+        if let (Some(st), Some(mt)) = (spec_tex, mask_tex) {
+            let env = spec_res.as_ref().is_some_and(is_env_map);
+            if let Some(tex) = add_specular(res.emissive.as_ref(), st, env, mt, &obj.name) {
+                res.material
+                    .attach_ir_texture(MaterialTextureRole::EmissiveMap, &tex);
+                res.material.emissive_color = [1.0; 4];
+                res.emissive = Some(tex);
+                summary += " +Specular(glow)";
+            }
         }
     }
 
@@ -846,6 +866,77 @@ pub(crate) fn composite_opacity(
     make_tex(&tex_name, w, h, rgba, diffuse.or(Some(opacity)))
 }
 
+/// Whether a resolved material came from a `TexEnvMap` or `Cubemap`.
+fn is_env_map(res: &ResolvedUe2Material) -> bool {
+    ["TexEnvMap", "Cubemap"].iter().any(|c| {
+        res.shader_class.eq_ignore_ascii_case(c) || res.summary.contains(&format!("{c} '"))
+    })
+}
+
+/// Mean RGB of a texture's base mip.
+fn mean_rgb(t: &IrTexture) -> Option<[f32; 3]> {
+    let (w, h, px) = base_px(t)?;
+    let mut sum = [0.0f64; 3];
+    for p in px.as_chunks::<4>().0 {
+        for c in 0..3 {
+            sum[c] += p[c] as f64;
+        }
+    }
+    let n = (w * h) as f64;
+    Some(sum.map(|v| (v / n) as f32))
+}
+
+/// `glow + specular x mask`, at the larger of the glow and mask sizes. An
+/// env map has no UV mapping, so its mean colour stands in for the reflection.
+fn add_specular(
+    glow: Option<&IrTexture>,
+    spec: &IrTexture,
+    env: bool,
+    mask: &IrTexture,
+    name: &str,
+) -> Option<IrTexture> {
+    let (mw, mh, mpx) = base_px(mask)?;
+    let (w, h) = match glow.and_then(base_px) {
+        Some((gw, gh, _)) if gw * gh > mw * mh => (gw, gh),
+        _ => (mw, mh),
+    };
+    // UE2 reads the mask's alpha channel only (DXT1 masks are fully on).
+    let m: Vec<f32> = resample(mpx, mw, mh, w, h)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| p[3] as f32 / 255.0)
+        .collect();
+    let mut out = match glow.and_then(base_px) {
+        Some((gw, gh, gpx)) => resample(gpx, gw, gh, w, h),
+        None => [0, 0, 0, 255].repeat(w * h),
+    };
+    let flat = if env { mean_rgb(spec) } else { None };
+    let spec_px = match flat {
+        Some(_) => Vec::new(),
+        None => {
+            let (sw, sh, spx) = base_px(spec)?;
+            resample(spx, sw, sh, w, h)
+        }
+    };
+    for (i, (dst, k)) in out.as_chunks_mut::<4>().0.iter_mut().zip(&m).enumerate() {
+        for c in 0..3 {
+            let s = match flat {
+                Some(f) => f[c],
+                None => spec_px[i * 4 + c] as f32,
+            };
+            dst[c] = (dst[c] as f32 + s * k).round().min(255.0) as u8;
+        }
+        dst[3] = 255;
+    }
+    let tex_name = format!("{}__{name}__specular", mask.name);
+    make_tex(&tex_name, w, h, out, Some(mask)).map(|mut t| {
+        t.masked = false;
+        t.alpha_texture = false;
+        t
+    })
+}
+
 /// Multiply a glow texture by its mask (when present).
 fn mask_emissive(glow: &IrTexture, mask: Option<&IrTexture>, name: &str) -> Option<IrTexture> {
     let (w, h, px) = base_px(glow)?;
@@ -1159,6 +1250,83 @@ mod tests {
         t.as_ref().unwrap().base().unwrap().pixels[..4]
             .try_into()
             .unwrap()
+    }
+
+    #[test]
+    fn shader_env_specular_is_baked_into_glow() {
+        // Dark diffuse, env-map Specular masked by the mask's alpha (the
+        // Master Chief / Crysis nanosuit skin pattern).
+        let mut b = Builder::default();
+        let d = b.texture("D", [30, 30, 30, 255], false);
+        let face = b.texture_quad(
+            "Env0",
+            [
+                [40, 60, 80, 255],
+                [120, 140, 160, 255],
+                [40, 60, 80, 255],
+                [120, 140, 160, 255],
+            ],
+            false,
+            false,
+            false,
+        );
+        let cp = [b.obj("Faces", face)];
+        let cube = b.mat("Cubemap", "Cube", &cp);
+        let ep = [b.obj("Material", cube)];
+        let env = b.mat("TexEnvMap", "Env", &ep);
+        let m = b.texture_quad(
+            "M",
+            [[0, 0, 0, 255], [0, 0, 0, 0], [0, 0, 0, 255], [0, 0, 0, 0]],
+            false,
+            false,
+            false,
+        );
+        let p = [
+            b.obj("Diffuse", d),
+            b.obj("Specular", env),
+            b.obj("SpecularityMask", m),
+        ];
+        let s = b.mat("Shader", "S", &p);
+        let res = run(b, s, 0).unwrap();
+        assert_eq!(px0(&res.diffuse), [30, 30, 30, 255]);
+        let glow = res.emissive.as_ref().expect("specular glow");
+        let px = &glow.base().unwrap().pixels;
+        // Mean env colour where the mask alpha is 255, nothing where it is 0.
+        assert_eq!(&px[..4], &[80, 100, 120, 255]);
+        assert_eq!(&px[4..8], &[0, 0, 0, 255]);
+        assert_eq!(
+            res.material.emissive_map.as_deref(),
+            Some(glow.name.as_str())
+        );
+        assert_eq!(res.material.blend_mode, BlendMode::Opaque);
+        assert!(res.summary.contains("+Specular"));
+
+        // No SpecularityMask: unchanged, no glow.
+        let mut b = Builder::default();
+        let d = b.texture("D", [30, 30, 30, 255], false);
+        let sp = b.texture("Sp", [200, 200, 200, 255], false);
+        let p = [b.obj("Diffuse", d), b.obj("Specular", sp)];
+        let s = b.mat("Shader", "S", &p);
+        assert!(run(b, s, 0).unwrap().emissive.is_none());
+    }
+
+    #[test]
+    fn shader_specular_adds_to_self_illumination() {
+        let mut b = Builder::default();
+        let d = b.texture("D", [30, 30, 30, 255], false);
+        let sp = b.texture("Sp", [100, 50, 20, 255], false);
+        let m = b.texture("M", [0, 0, 0, 255], false);
+        let si = b.texture("Glow", [10, 20, 30, 255], false);
+        let p = [
+            b.obj("Diffuse", d),
+            b.obj("Specular", sp),
+            b.obj("SpecularityMask", m),
+            b.obj("SelfIllumination", si),
+        ];
+        let s = b.mat("Shader", "S", &p);
+        let res = run(b, s, 0).unwrap();
+        // UE2 reads only the mask's alpha: 255 here, so the full specular adds.
+        assert_eq!(px0(&res.emissive)[..3], [110, 70, 50]);
     }
 
     #[test]

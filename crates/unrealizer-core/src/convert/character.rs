@@ -74,6 +74,12 @@ pub fn resolve_ue2_slots_from_search(
     let found = crate::convert::map::resolve_ue2_material_refs(pkg, data, &refs, &mut search);
     for (&i, resolved) in missing.iter().zip(found) {
         let Some(res) = resolved else { continue };
+        if res.diffuse.is_some() {
+            if closure.emissive_textures.len() <= i {
+                closure.emissive_textures.resize(i + 1, None);
+            }
+            closure.emissive_textures[i] = res.emissive.clone();
+        }
         let Some(texture) = res.diffuse.or(res.emissive) else {
             continue;
         };
@@ -949,6 +955,7 @@ fn resolve_slot_textures(
     closure.textures = Vec::with_capacity(slot_count);
     closure.materials = Vec::with_capacity(slot_count);
     let is_ue2 = pkg.header.generation == crate::package::EngineGeneration::Ue2;
+    closure.emissive_textures = vec![None; slot_count];
 
     for (i, slot) in closure.character.mesh.materials.iter().enumerate() {
         let mut tex_name = object_name(pkg, ObjectRef::from_raw(slot.texture_ref));
@@ -968,6 +975,9 @@ fn resolve_slot_textures(
                     &mut resolver,
                     slot.poly_flags,
                 ) {
+                    if res.diffuse.is_some() {
+                        closure.emissive_textures[i] = res.emissive.clone();
+                    }
                     resolved = res.diffuse.or(res.emissive);
                     if resolved.is_some() {
                         ue2_material = Some(res.material);

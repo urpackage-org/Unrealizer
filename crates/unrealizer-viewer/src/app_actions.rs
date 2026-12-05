@@ -8,8 +8,7 @@ use crate::actions::{self, Action};
 use crate::history::Step;
 use crate::theme;
 
-const DOCS_URL: &str =
-    "https://github.com/urpackage-org/Unrealizer/blob/main/docs/guide/README.md";
+const DOCS_URL: &str = "https://github.com/urpackage-org/Unrealizer/blob/main/docs/guide/README.md";
 pub(super) const SEARCH_ID: &str = "content_browser_search";
 const RECENT_LIMIT: usize = 6;
 

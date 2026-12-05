@@ -498,7 +498,7 @@ impl ViewerApp {
         let folder = match &start {
             Some(p) if p.is_dir() => p.clone(),
             Some(p) => p.parent().map(Path::to_path_buf).unwrap_or_default(),
-            None => default_folder(),
+            None => default_folder(prefs.last_folder.as_deref()),
         };
         let mut viewport = Viewport::default();
         prefs.apply_to_options(&mut viewport.options);
@@ -2470,6 +2470,17 @@ impl ViewerApp {
             });
     }
 
+    /// Keep the Content Browser's folder for the next start.
+    fn remember_folder(&mut self) {
+        let Some(root) = self.tree.root() else {
+            return;
+        };
+        if self.prefs.last_folder.as_deref() != Some(root) && root.is_dir() {
+            self.prefs.last_folder = Some(root.to_path_buf());
+            self.prefs.save();
+        }
+    }
+
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -2555,6 +2566,7 @@ impl eframe::App for ViewerApp {
             .sync(&mut self.scene, &mut self.player, &mut self.viewport);
         self.photo_events(events);
         self.handle_dropped_files(&ctx);
+        self.remember_folder();
 
         self.dispatch_shortcuts(&ctx);
         self.menu_bar(ui);
@@ -3105,12 +3117,63 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-fn default_folder() -> PathBuf {
+/// Where the Content Browser starts: the repo's test assets when run from a
+/// checkout, else the folder used last time, else the working folder when
+/// it was started from a terminal, else the home folder.
+fn default_folder(last: Option<&Path>) -> PathBuf {
     let cwd = std::env::current_dir().unwrap_or_default();
     let assets = cwd.join("test-assets");
     if assets.is_dir() {
-        assets
-    } else {
-        cwd
+        return assets;
+    }
+    if let Some(last) = last.filter(|p| p.is_dir()) {
+        return last.to_path_buf();
+    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf));
+    match crate::prefs::home_dir() {
+        Some(home) if started_from_menu(&cwd, exe_dir.as_deref()) => home,
+        _ => cwd,
+    }
+}
+
+/// A Start menu or desktop shortcut starts the viewer in its own install
+/// folder, the drive root or System32, none of which hold anything to open.
+fn started_from_menu(cwd: &Path, exe_dir: Option<&Path>) -> bool {
+    cwd.as_os_str().is_empty()
+        || cwd.parent().is_none()
+        || exe_dir == Some(cwd)
+        || cwd
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("system32"))
+}
+
+#[cfg(test)]
+mod start_folder_tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_folders_count_as_started_from_menu() {
+        let install = Path::new("/opt/unrealizer/bin");
+        assert!(started_from_menu(install, Some(install)));
+        assert!(started_from_menu(Path::new("/"), None));
+        assert!(started_from_menu(Path::new(""), None));
+        assert!(started_from_menu(
+            Path::new("/c/Windows/System32"),
+            Some(install)
+        ));
+        assert!(!started_from_menu(
+            Path::new("/home/me/mods"),
+            Some(install)
+        ));
+    }
+
+    #[test]
+    fn last_folder_wins_when_it_still_exists() {
+        let dir = std::env::temp_dir();
+        assert_eq!(default_folder(Some(&dir)), dir);
+        let gone = dir.join("unrealizer-no-such-folder-9f2c");
+        assert_ne!(default_folder(Some(&gone)), gone);
     }
 }

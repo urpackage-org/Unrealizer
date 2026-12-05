@@ -15,7 +15,7 @@ Start **Unrealizer Viewer** from the Start menu (Windows) or your app menu (Linu
 | Details and tools | right | Information about the open asset, plus tabs for the builders and Photo Mode |
 | Output Log | bottom | Messages: what loaded, what was saved, what went wrong |
 
-Until you open something, the viewport says **Double-click a character, weapon or map in the Content Browser, or drop a game file / .gltf here**. Under **GAME INSTALLS**, the Content Browser lists every Unreal game it found in your Steam libraries and the usual retail folders (such as `C:\UT2004`). If your game isn't there, drag its folder onto the window, or type its path in the path bar at the top of the Content Browser and press Enter.
+Until you open something, the viewport says **Double-click a character, weapon or map in the Content Browser, or drop a game file / .gltf here**. Under **GAME INSTALLS**, the Content Browser lists every Unreal game it found in your Steam libraries and the usual retail folders (such as `C:\UT2004`). If your game isn't there, drag its folder onto the window, or type its path in the path bar at the top of the Content Browser and press Enter. If no game was found at all, the Content Browser says so under **GAME INSTALLS**. The Content Browser starts in your home folder the first time, and in the folder you used last after that.
 
 ## 2. Find a character
 

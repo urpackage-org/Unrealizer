@@ -74,6 +74,8 @@ enum Action {
 
 /// Hover text for a row: what it is, then what the mouse does with it.
 const OPEN_HINT: &str = "Double-click to open. Right-click for more.";
+const NO_GAMES_HINT: &str = "No Unreal games found yet. Drag your game's folder onto \
+     this window, or type its path in the box at the top and press Enter.";
 const FOLDER_HINT: &str = "Double-click to expand. Right-click for more.";
 
 struct Root {
@@ -254,6 +256,20 @@ impl ContentTree {
             if root.open {
                 self.folder_children(ui, &root.path, 1, &filter, hl, &mut actions);
             }
+        }
+        if self.roots.len() == 1 {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("GAME INSTALLS")
+                    .size(10.5)
+                    .color(theme::text_dim()),
+            );
+            ui.label(RichText::new(NO_GAMES_HINT).color(theme::text_dim()))
+                .on_hover_text(
+                    "Unrealizer looks in your Steam libraries and the usual retail \
+                     folders, such as C:\\UT2004. Disc, GOG and copied installs \
+                     can be anywhere.",
+                );
         }
 
         for action in actions {

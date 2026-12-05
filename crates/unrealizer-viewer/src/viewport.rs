@@ -191,7 +191,7 @@ impl Viewport {
             plated(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                "Pick a mesh in the Content Browser, or drop a package / .gltf here",
+                "Double-click a character, weapon or map in the Content Browser, or drop a game file / .gltf here",
                 14.0,
             );
         }

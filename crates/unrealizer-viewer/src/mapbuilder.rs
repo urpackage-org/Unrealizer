@@ -530,7 +530,7 @@ impl MapBuilder {
                 if ui
                     .add_enabled(can_add, egui::Button::new(label))
                     .on_hover_text(
-                        "A mesh from any game, or a whole map. Pick it in the Content Browser first.",
+                        "A model from any game, or a whole map. Pick it in the Content Browser first.",
                     )
                     .clicked()
                 {

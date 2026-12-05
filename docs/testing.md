@@ -23,6 +23,7 @@ the report says why.
 | `clippy` | quick | warning count; fails only if it goes up |
 | `test:<crate>` | quick | Rust tests of each crate (nextest when installed), including the fuzz smoke test and, with `test-assets/`, the real-sample tests. With lavapipe in the local tier, golden renders are compared too |
 | `scripts` | quick | every Python and shell script parses; `blender/tests` pass |
+| `journeys` | quick | scripted click-throughs of the viewer, headless (no window, no GPU): Map Builder add/undo/redo, Ctrl+K action search, menus, open a file, frame and clear it; the main screen and the action search must name every widget for screen readers |
 | `viewer-smoke` | quick | viewer opens offscreen on Wayland and X11, Vulkan and GL, and survives a lost GPU (Linux, needs weston and Xvfb) |
 | `sweep` | local | `sweep.py` on 4 packages per file type of each installed game (`--sample N`, or `--full-sweep` for everything) |
 | `recipes` | local | every `docs/recipes/examples` recipe mixes and writes a glTF |

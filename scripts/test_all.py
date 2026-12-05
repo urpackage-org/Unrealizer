@@ -484,6 +484,23 @@ def viewer_inputs(c: Ctx) -> list:
     return [hash_sources(RUST_INPUTS + ["scripts/viewer-smoke.sh"])]
 
 
+@step("journeys", "quick", lambda c: [hash_sources(RUST_INPUTS)])
+def step_journeys(c: Ctx) -> Result:
+    """Scripted click-through journeys (crates/unrealizer-viewer/tests/journeys.rs).
+
+    The whole viewer runs headless, with no window and no GPU, so this is safe on a
+    desktop. A release needs these to pass."""
+    lp = c.logf("journeys")
+    code = run(["cargo", "test", "-p", "unrealizer-viewer", "--test", "journeys", "--locked"], lp, timeout=1800)
+    text = lp.read_text(errors="replace")
+    ok = re.findall(r"^test (\S+) \.\.\. ok", text, re.M)
+    bad = re.findall(r"^test (\S+) \.\.\. FAILED", text, re.M)
+    if code and not bad:
+        bad = ["journeys (build or harness error)"]
+    return Result("fail" if bad else "pass", f"{len(ok)} journey(s) passed", bad,
+                  notes=[tail(lp, 40)] if bad else [])
+
+
 @step("viewer-smoke", "quick", viewer_inputs)
 def step_viewer_smoke(c: Ctx) -> Result:
     if not LINUX:

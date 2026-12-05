@@ -318,6 +318,7 @@ impl ViewerApp {
                     .desired_width(f32::INFINITY)
                     .hint_text("🔍 Search actions"),
             );
+            crate::viewport::name_widget(&edit, egui::Role::TextInput, "Search actions");
             if self.palette.focus {
                 edit.request_focus();
                 self.palette.focus = false;

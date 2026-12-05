@@ -324,17 +324,20 @@ impl MapBuilder {
             .default_open(true)
             .show(ui, |ui| {
                 egui::Grid::new("map_props").num_columns(2).show(ui, |ui| {
-                    ui.label("Name");
+                    let l = ui.label("Name");
                     ui.text_edit_singleline(&mut self.project.name)
+                        .labelled_by(l.id)
                         .on_hover_text(
                             "File name; the prefix picks the game type (DM-, CTF-, ...)",
                         );
                     ui.end_row();
-                    ui.label("Title");
-                    ui.text_edit_singleline(&mut self.project.title);
+                    let l = ui.label("Title");
+                    ui.text_edit_singleline(&mut self.project.title)
+                        .labelled_by(l.id);
                     ui.end_row();
-                    ui.label("Author");
-                    ui.text_edit_singleline(&mut self.project.author);
+                    let l = ui.label("Author");
+                    ui.text_edit_singleline(&mut self.project.author)
+                        .labelled_by(l.id);
                     ui.end_row();
                     ui.label("Game");
                     let before = self.project.game;
@@ -367,10 +370,11 @@ impl MapBuilder {
                         self.dirty = true;
                     }
                 });
-                ui.add(
+                let r = ui.add(
                     egui::TextEdit::singleline(&mut self.project_file)
                         .desired_width(ui.available_width()),
                 );
+                crate::viewport::name_widget(&r, egui::Role::TextInput, "Project file");
                 ui.horizontal(|ui| {
                     if ui.button("📂 Open").clicked() {
                         match std::fs::read_to_string(self.project_file.trim())
@@ -491,7 +495,7 @@ impl MapBuilder {
                     }
                 });
                 ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("pickup_pick")
+                    let combo = egui::ComboBox::from_id_salt("pickup_pick")
                         .selected_text(PICKUPS[self.pickup_pick].label)
                         .width(170.0)
                         .show_ui(ui, |ui| {
@@ -499,6 +503,7 @@ impl MapBuilder {
                                 ui.selectable_value(&mut self.pickup_pick, i, p.label);
                             }
                         });
+                    crate::viewport::name_combo(&combo.response, "Pickup to add");
                     if ui.button("➕ Pickup").clicked() {
                         self.add(MapItem::new(
                             ItemKind::Pickup {
@@ -801,11 +806,12 @@ impl MapBuilder {
                     );
                 }
                 ui.horizontal(|ui| {
-                    ui.label("Folder");
+                    let l = ui.label("Folder");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.export_dir)
                             .desired_width(f32::INFINITY),
-                    );
+                    )
+                    .labelled_by(l.id);
                 });
                 let label = format!("🗺 Export {} map (.t3d + glTF)", self.project.game.label());
                 let button = egui::Button::new(RichText::new(label).color(theme::text_bright()))

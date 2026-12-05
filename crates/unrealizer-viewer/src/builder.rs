@@ -59,6 +59,8 @@ pub enum BuilderEvent {
         keep_camera: bool,
     },
     Info(String),
+    /// A file was written: the log links to it and says what to do next.
+    Saved(crate::saved::Saved),
     Error(String),
 }
 
@@ -798,10 +800,13 @@ impl CharacterBuilder {
                                 let _ = std::fs::create_dir_all(parent);
                             }
                             match std::fs::write(&path, json) {
-                                Ok(()) => events.push(BuilderEvent::Info(format!(
-                                    "Saved recipe to {}",
-                                    path.display()
-                                ))),
+                                Ok(()) => events.push(BuilderEvent::Saved(
+                                    crate::saved::Saved::new(
+                                        format!("Saved recipe to {}", path.display()),
+                                        path.clone(),
+                                    )
+                                    .next(crate::saved::NEXT_RECIPE),
+                                )),
                                 Err(e) => {
                                     events.push(BuilderEvent::Error(format!("Save failed: {e}")))
                                 }
@@ -1054,8 +1059,10 @@ impl CharacterBuilder {
                 });
                 if ui.button("💾 Export glTF").clicked() {
                     match self.export() {
-                        Ok(dir) => events
-                            .push(BuilderEvent::Info(format!("Exported to {}", dir.display()))),
+                        Ok(dir) => events.push(BuilderEvent::Saved(
+                            crate::saved::Saved::new(format!("Exported to {}", dir.display()), dir)
+                                .next(crate::saved::NEXT_GLTF),
+                        )),
                         Err(e) => events.push(BuilderEvent::Error(format!("Export failed: {e:#}"))),
                     }
                 }
@@ -1121,11 +1128,17 @@ pub(crate) fn install_panel_ui(
     if let Some(job) = compile_job.as_ref() {
         match job.rx.try_recv() {
             Ok(Ok(outcome)) if outcome.success => {
-                events.push(BuilderEvent::Info(format!(
-                    "Compiled {} (patched {} skeletal mesh slot(s))",
-                    outcome.output.display(),
-                    outcome.patched_meshes
-                )));
+                events.push(BuilderEvent::Saved(
+                    crate::saved::Saved::new(
+                        format!(
+                            "Compiled {} (patched {} skeletal mesh slot(s))",
+                            outcome.output.display(),
+                            outcome.patched_meshes
+                        ),
+                        outcome.output.clone(),
+                    )
+                    .next(crate::saved::NEXT_COMPILED),
+                ));
                 *compile_job = None;
             }
             Ok(Ok(outcome)) => {
@@ -1237,11 +1250,25 @@ pub(crate) fn install_panel_ui(
                     .clicked()
                 {
                     match install_fn(&inst, *overwrite) {
-                        Ok(files) => events.push(BuilderEvent::Info(format!(
-                            "Installed {} file(s) into {}",
-                            files.len(),
-                            inst.root.display()
-                        ))),
+                        Ok(files) => {
+                            let next = if inst.game == Game::Ut2004 {
+                                crate::saved::NEXT_INSTALL_UT2004
+                            } else {
+                                crate::saved::NEXT_INSTALL_UE5
+                            };
+                            let at = files.first().cloned().unwrap_or_else(|| inst.root.clone());
+                            events.push(BuilderEvent::Saved(
+                                crate::saved::Saved::new(
+                                    format!(
+                                        "Installed {} file(s) into {}",
+                                        files.len(),
+                                        inst.root.display()
+                                    ),
+                                    at,
+                                )
+                                .next(next),
+                            ))
+                        }
                         Err(e) => {
                             events.push(BuilderEvent::Error(format!("Install failed: {e:#}")))
                         }

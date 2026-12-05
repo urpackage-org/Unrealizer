@@ -28,6 +28,7 @@ pub mod prefs;
 pub mod presets;
 pub mod print_panel;
 pub mod render;
+pub mod saved;
 pub mod scene;
 pub mod script_editor;
 pub mod theme;

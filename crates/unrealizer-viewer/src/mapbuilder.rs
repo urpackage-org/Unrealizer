@@ -29,6 +29,7 @@ pub enum MapEvent {
     /// Point the camera at one item (double-click in the Items list).
     Focus(Arc<ViewMesh>, Mat4),
     Info(String),
+    Saved(crate::saved::Saved),
     Error(String),
 }
 
@@ -397,9 +398,13 @@ impl MapBuilder {
                             .map_or(Ok(()), std::fs::create_dir_all)
                             .and_then(|_| std::fs::write(&path, self.project.to_json()));
                         match result {
-                            Ok(()) => {
-                                events.push(MapEvent::Info(format!("Saved {}", path.display())))
-                            }
+                            Ok(()) => events.push(MapEvent::Saved(
+                                crate::saved::Saved::new(
+                                    format!("Saved {}", path.display()),
+                                    path.clone(),
+                                )
+                                .next(crate::saved::NEXT_MAP_PROJECT),
+                            )),
                             Err(e) => events.push(MapEvent::Error(format!("Save failed: {e}"))),
                         }
                     }
@@ -835,8 +840,13 @@ impl MapBuilder {
                 if ui.add(button).clicked() {
                     match self.export() {
                         Ok((dir, steps, warnings)) => {
-                            events
-                                .push(MapEvent::Info(format!("Exported map to {}", dir.display())));
+                            events.push(MapEvent::Saved(
+                                crate::saved::Saved::new(
+                                    format!("Exported map to {}", dir.display()),
+                                    dir.clone(),
+                                )
+                                .next(crate::saved::NEXT_MAP),
+                            ));
                             for w in &warnings {
                                 events.push(MapEvent::Error(format!("Map: {w}")));
                             }

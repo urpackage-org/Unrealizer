@@ -313,3 +313,21 @@ fn use_in_map_builder_adds_the_mesh() {
         "the mesh joins the 15 starter items"
     );
 }
+
+#[test]
+fn map_export_log_says_what_to_do_next() {
+    let mut h = app(None);
+    h.get_by_label_contains("Map Builder").click();
+    settle(&mut h);
+    h.get_by_label_contains("Build & export").click();
+    settle(&mut h);
+    // The button sits below the fold of the builder panel.
+    h.get_by_label_contains("Export UT2004 map")
+        .click_accesskit();
+    settle(&mut h);
+    assert!(shows(&h, "Exported map to"), "the export is logged");
+    assert!(
+        shows(&h, "Next: follow the \"To play it\" steps"),
+        "the log line says what to do next"
+    );
+}

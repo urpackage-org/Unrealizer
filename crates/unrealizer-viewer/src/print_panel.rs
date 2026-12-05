@@ -25,6 +25,8 @@ pub enum PrintAction {
     RestoreAsset,
     /// A line for the output log (ok, text).
     Log(bool, String),
+    /// A file was written.
+    Saved(crate::saved::Saved),
 }
 
 enum Msg {
@@ -312,9 +314,12 @@ impl PrintPanel {
                     Ok(report) => {
                         self.error = None;
                         for f in &report.files {
-                            actions.push(PrintAction::Log(
-                                true,
-                                format!("3D print saved: {}", f.display()),
+                            actions.push(PrintAction::Saved(
+                                crate::saved::Saved::new(
+                                    format!("3D print saved: {}", f.display()),
+                                    f.clone(),
+                                )
+                                .next(crate::saved::NEXT_PRINT),
                             ));
                         }
                         self.report = Some(report);

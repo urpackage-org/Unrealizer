@@ -173,6 +173,8 @@ Can't find a command? Press **Ctrl+K** and type part of its name. See [Shortcuts
 
 The strip at the bottom lists what the viewer did: files loaded, saved and exported, and errors in plain words. When something doesn't work, look here first.
 
+When you save or export something, its line says what to do with the file next, for example how to open a glTF in Blender or how to play an exported map. Double-click the line to open the folder, or right-click it to copy the path.
+
 ## Where the viewer saves files
 
 By default into `Documents/Unrealizer/` (on Linux, your XDG documents folder):

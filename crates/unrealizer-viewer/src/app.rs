@@ -47,10 +47,27 @@ impl LogLevel {
     }
 }
 
+/// A line the central views hand back to the Output Log.
+enum ViewLog {
+    Line(LogLevel, String),
+    Saved(crate::saved::Saved),
+}
+
+impl From<Result<crate::saved::Saved, String>> for ViewLog {
+    fn from(r: Result<crate::saved::Saved, String>) -> Self {
+        match r {
+            Ok(saved) => ViewLog::Saved(saved),
+            Err(e) => ViewLog::Line(LogLevel::Error, e),
+        }
+    }
+}
+
 struct LogLine {
     at: f32,
     level: LogLevel,
     text: String,
+    /// A file this line reports as saved: double-click opens its folder.
+    saved: Option<crate::saved::Saved>,
 }
 
 /// State of the "Report a Problem" window. The package header probe and the
@@ -612,7 +629,20 @@ impl ViewerApp {
             LogLevel::Error => tracing::warn!("{text}"),
             _ => tracing::info!("{text}"),
         }
-        self.log.push(LogLine { at, level, text });
+        self.log.push(LogLine {
+            at,
+            level,
+            text,
+            saved: None,
+        });
+    }
+
+    /// Log a saved file, with its folder one double-click away and the next step.
+    fn log_saved(&mut self, saved: crate::saved::Saved) {
+        self.log(LogLevel::Ok, saved.text.clone());
+        if let Some(line) = self.log.last_mut() {
+            line.saved = Some(saved);
+        }
     }
 
     /// Load a file in the background; the viewport keeps running meanwhile.
@@ -1372,6 +1402,7 @@ impl ViewerApp {
                 PrintAction::Log(ok, text) => {
                     self.log(if ok { LogLevel::Ok } else { LogLevel::Error }, text)
                 }
+                PrintAction::Saved(saved) => self.log_saved(saved),
             }
         }
     }
@@ -1678,6 +1709,7 @@ impl ViewerApp {
                     }
                 }
                 BuilderEvent::Info(text) => self.log(LogLevel::Ok, text),
+                BuilderEvent::Saved(saved) => self.log_saved(saved),
                 BuilderEvent::Error(text) => self.log(LogLevel::Error, text),
             }
         }
@@ -1768,6 +1800,7 @@ impl ViewerApp {
                     self.viewport.frame_scene(&one);
                 }
                 MapEvent::Info(text) => self.log(LogLevel::Ok, text),
+                MapEvent::Saved(saved) => self.log_saved(saved),
                 MapEvent::Error(text) => self.log(LogLevel::Error, text),
             }
         }
@@ -1789,6 +1822,7 @@ impl ViewerApp {
         for event in events {
             match event {
                 PhotoEvent::Info(text) => self.log(LogLevel::Ok, text),
+                PhotoEvent::Saved(saved) => self.log_saved(saved),
                 PhotoEvent::Error(text) => self.log(LogLevel::Error, text),
             }
         }
@@ -1834,10 +1868,10 @@ impl ViewerApp {
                     format!("Viewing {} ({map} of {material})", image.name),
                 );
             }
-            DetailsAction::SaveImage(image) => {
-                let (lvl, msg) = save_image_png(&image.name, &image);
-                self.log(lvl, msg);
-            }
+            DetailsAction::SaveImage(image) => match save_image_png(&image.name, &image) {
+                Ok(saved) => self.log_saved(saved),
+                Err(e) => self.log(LogLevel::Error, e),
+            },
             DetailsAction::PlayAnimation(i) => {
                 if !matches!(self.active_view, ActiveView::Mesh) {
                     self.active_view = ActiveView::Mesh;
@@ -2363,6 +2397,7 @@ impl ViewerApp {
 
     fn output_log(&mut self, ui: &mut egui::Ui) {
         let mut want_report = false;
+        let mut open_folder: Option<PathBuf> = None;
         egui::Panel::bottom("output_log")
             .resizable(true)
             .default_size(120.0)
@@ -2403,21 +2438,54 @@ impl ViewerApp {
                                         LogLevel::Warn => ("Warning", theme::warn()),
                                         LogLevel::Error => ("Error", theme::error()),
                                     };
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "[{:>7.2}] LogUnrealizer: {tag}: {}",
-                                            line.at, line.text
-                                        ))
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(color),
-                                    );
+                                    let text = RichText::new(format!(
+                                        "[{:>7.2}] LogUnrealizer: {tag}: {}",
+                                        line.at, line.text
+                                    ))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(color);
+                                    let Some(saved) = &line.saved else {
+                                        ui.label(text);
+                                        continue;
+                                    };
+                                    let r = ui
+                                        .add(egui::Label::new(text).sense(egui::Sense::click()))
+                                        .on_hover_text(
+                                            "Double-click to open the folder. Right-click for more.",
+                                        );
+                                    if r.double_clicked() {
+                                        open_folder = Some(saved.folder());
+                                    }
+                                    r.context_menu(|ui| {
+                                        if ui.button("📂 Open folder").clicked() {
+                                            open_folder = Some(saved.folder());
+                                            ui.close();
+                                        }
+                                        if ui.button("📋 Copy path").clicked() {
+                                            ui.ctx().copy_text(saved.path.display().to_string());
+                                            ui.close();
+                                        }
+                                    });
+                                    if let Some(next) = saved.next {
+                                        ui.label(
+                                            RichText::new(format!("           {next}"))
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(theme::accent_warm()),
+                                        );
+                                    }
                                 }
                             });
                     });
             });
         if want_report {
             self.open_report();
+        }
+        if let Some(dir) = open_folder {
+            if let Err(e) = diagnostics::open_folder(&dir) {
+                self.log(LogLevel::Warn, e);
+            }
         }
     }
 
@@ -2581,7 +2649,7 @@ impl eframe::App for ViewerApp {
         self.details(ui, frame);
         self.output_log(ui);
 
-        let mut logs: Vec<(LogLevel, String)> = Vec::new();
+        let mut logs: Vec<ViewLog> = Vec::new();
         let mut open_in_script: Option<PathBuf> = None;
         let mut back_to_model = false;
         let mut proceed_pending = false;
@@ -2654,8 +2722,11 @@ impl eframe::App for ViewerApp {
                 }
             });
 
-        for (lvl, msg) in logs {
-            self.log(lvl, msg);
+        for item in logs {
+            match item {
+                ViewLog::Line(lvl, msg) => self.log(lvl, msg),
+                ViewLog::Saved(saved) => self.log_saved(saved),
+            }
         }
         if proceed_pending {
             if let Some(req) = self.pending_load.take() {
@@ -2682,7 +2753,7 @@ fn draw_texture_view(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
     tv: &mut TextureViewState,
-    logs: &mut Vec<(LogLevel, String)>,
+    logs: &mut Vec<ViewLog>,
     go_back: &mut bool,
 ) {
     tv.ensure_handle(ctx);
@@ -2754,7 +2825,7 @@ fn draw_texture_view(
                 .clicked()
             {
                 if let Some(img) = tv.tex.mips.get(tv.mip) {
-                    logs.push(save_image_png(&tv.tex.name, img));
+                    logs.push(save_image_png(&tv.tex.name, img).into());
                 }
             }
         });
@@ -2849,7 +2920,7 @@ fn draw_texture_view(
 }
 
 /// Save an image as PNG in the exports folder; the log line to show.
-fn save_image_png(name: &str, img: &ViewImage) -> (LogLevel, String) {
+fn save_image_png(name: &str, img: &ViewImage) -> Result<crate::saved::Saved, String> {
     let clean: String = name
         .chars()
         .map(|c| {
@@ -2871,18 +2942,18 @@ fn save_image_png(name: &str, img: &ViewImage) -> (LogLevel, String) {
     }
     match image::RgbaImage::from_raw(img.width, img.height, img.pixels.clone()) {
         Some(buf) => match buf.save(&dest) {
-            Ok(()) => (LogLevel::Ok, format!("Saved {}", dest.display())),
-            Err(e) => (LogLevel::Error, format!("Save PNG failed: {e}")),
+            Ok(()) => Ok(crate::saved::Saved::new(
+                format!("Saved {}", dest.display()),
+                dest.clone(),
+            )
+            .next(crate::saved::NEXT_TEXTURE)),
+            Err(e) => Err(format!("Save PNG failed: {e}")),
         },
-        None => (LogLevel::Error, "Invalid RGBA buffer size".into()),
+        None => Err("Invalid RGBA buffer size".into()),
     }
 }
 
-fn draw_audio_view(
-    ui: &mut egui::Ui,
-    av: &mut AudioViewState,
-    logs: &mut Vec<(LogLevel, String)>,
-) -> bool {
+fn draw_audio_view(ui: &mut egui::Ui, av: &mut AudioViewState, logs: &mut Vec<ViewLog>) -> bool {
     let playing = av.is_playing();
     theme::header_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -2900,7 +2971,7 @@ fn draw_audio_view(
                 }
             } else if ui.button("▶ Play").clicked() {
                 if let Err(e) = av.play() {
-                    logs.push((LogLevel::Warn, e));
+                    logs.push(ViewLog::Line(LogLevel::Warn, e));
                 }
             }
             if ui.button("💾 Save Audio").clicked() {
@@ -2931,8 +3002,14 @@ fn draw_audio_view(
                     let _ = std::fs::create_dir_all(dir);
                 }
                 match std::fs::write(&dest, &av.audio.bytes) {
-                    Ok(()) => logs.push((LogLevel::Ok, format!("Saved {}", dest.display()))),
-                    Err(e) => logs.push((LogLevel::Error, format!("Save audio failed: {e}"))),
+                    Ok(()) => logs.push(ViewLog::Saved(
+                        crate::saved::Saved::new(format!("Saved {}", dest.display()), dest.clone())
+                            .next(crate::saved::NEXT_SOUND),
+                    )),
+                    Err(e) => logs.push(ViewLog::Line(
+                        LogLevel::Error,
+                        format!("Save audio failed: {e}"),
+                    )),
                 }
             }
         });
@@ -3018,7 +3095,7 @@ fn draw_text_view(
     ctx: &egui::Context,
     txt: &mut ViewText,
     pending_load: &mut Option<LoadRequest>,
-    logs: &mut Vec<(LogLevel, String)>,
+    logs: &mut Vec<ViewLog>,
     open_in_script: &mut Option<PathBuf>,
 ) -> bool {
     let dirty = txt.text != txt.saved;
@@ -3075,11 +3152,14 @@ fn draw_text_view(
             match write_atomic(p, txt.text.as_bytes()) {
                 Ok(()) => {
                     txt.saved = txt.text.clone();
-                    logs.push((LogLevel::Ok, format!("Saved {}", p.display())));
+                    logs.push(ViewLog::Line(
+                        LogLevel::Ok,
+                        format!("Saved {}", p.display()),
+                    ));
                 }
                 Err(e) => {
                     proceed_pending = false;
-                    logs.push((LogLevel::Error, format!("Save failed: {e}")));
+                    logs.push(ViewLog::Line(LogLevel::Error, format!("Save failed: {e}")));
                 }
             }
         }

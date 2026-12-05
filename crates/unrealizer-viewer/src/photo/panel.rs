@@ -22,6 +22,7 @@ const PREVIEW_MAX: f32 = 1280.0;
 
 pub enum PhotoEvent {
     Info(String),
+    Saved(crate::saved::Saved),
     Error(String),
 }
 
@@ -850,11 +851,17 @@ impl PhotoPanel {
         {
             let pose = current_pose(scene, player);
             match self.export(frame, scene, &viewport.camera, pose) {
-                Ok(path) => events.push(PhotoEvent::Info(format!(
-                    "Rendered {} (recipe beside it: {})",
-                    path.display(),
-                    path.with_extension("json").display()
-                ))),
+                Ok(path) => events.push(PhotoEvent::Saved(
+                    crate::saved::Saved::new(
+                        format!(
+                            "Rendered {} (recipe beside it: {})",
+                            path.display(),
+                            path.with_extension("json").display()
+                        ),
+                        path.clone(),
+                    )
+                    .next(crate::saved::NEXT_RENDER),
+                )),
                 Err(e) => events.push(PhotoEvent::Error(format!("Render failed: {e:#}"))),
             }
         }

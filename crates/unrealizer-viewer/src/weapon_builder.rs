@@ -850,10 +850,13 @@ impl WeaponBuilder {
                                 let _ = std::fs::create_dir_all(parent);
                             }
                             match std::fs::write(&path, json) {
-                                Ok(()) => events.push(BuilderEvent::Info(format!(
-                                    "Saved recipe to {}",
-                                    path.display()
-                                ))),
+                                Ok(()) => events.push(BuilderEvent::Saved(
+                                    crate::saved::Saved::new(
+                                        format!("Saved recipe to {}", path.display()),
+                                        path.clone(),
+                                    )
+                                    .next(crate::saved::NEXT_RECIPE),
+                                )),
                                 Err(e) => {
                                     events.push(BuilderEvent::Error(format!("Save failed: {e}")))
                                 }
@@ -1381,8 +1384,10 @@ impl WeaponBuilder {
                 });
                 if ui.button("💾 Export weapon").clicked() {
                     match self.export() {
-                        Ok(dir) => events
-                            .push(BuilderEvent::Info(format!("Exported to {}", dir.display()))),
+                        Ok(dir) => events.push(BuilderEvent::Saved(
+                            crate::saved::Saved::new(format!("Exported to {}", dir.display()), dir)
+                                .next(crate::saved::NEXT_GLTF),
+                        )),
                         Err(e) => events.push(BuilderEvent::Error(format!("Export failed: {e:#}"))),
                     }
                 }

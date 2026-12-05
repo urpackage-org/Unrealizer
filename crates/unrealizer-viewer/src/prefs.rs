@@ -27,6 +27,8 @@ pub struct ViewerPrefs {
     /// Ask GitHub once at startup whether a newer release exists.
     #[serde(default = "default_true")]
     pub check_updates_on_startup: bool,
+    /// The Content Browser's folder when the viewer last ran.
+    pub last_folder: Option<PathBuf>,
 }
 
 fn default_true() -> bool {
@@ -45,6 +47,7 @@ impl Default for ViewerPrefs {
             show_grid: true,
             show_bones: false,
             check_updates_on_startup: true,
+            last_folder: None,
         }
     }
 }
@@ -189,6 +192,7 @@ mod tests {
             show_grid: false,
             show_bones: true,
             check_updates_on_startup: false,
+            last_folder: Some(PathBuf::from("/games/UT2004")),
         };
         let json = serde_json::to_string(&prefs).unwrap();
         let parsed: ViewerPrefs = serde_json::from_str(&json).unwrap();
@@ -245,11 +249,17 @@ pub fn user_output_dir(sub: &str) -> std::path::PathBuf {
         .join(sub)
 }
 
+/// The user's home folder (`HOME`, or `USERPROFILE` on Windows).
+pub fn home_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|h| !h.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
 fn documents_dir() -> Option<std::path::PathBuf> {
     use std::path::PathBuf;
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)?;
+    let home = home_dir()?;
     if !cfg!(windows) {
         if let Some(dir) = std::env::var_os("XDG_DOCUMENTS_DIR") {
             return Some(PathBuf::from(dir));

@@ -14,6 +14,7 @@ use serde::Serialize;
 
 use crate::error::{ParseError, Result};
 
+pub mod unreal_archive;
 pub mod ut2004;
 
 /// A game (or engine project) a character can be installed into.

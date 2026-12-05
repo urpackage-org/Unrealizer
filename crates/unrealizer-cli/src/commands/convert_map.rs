@@ -38,9 +38,13 @@ pub fn run(
     json: bool,
 ) -> anyhow::Result<()> {
     let mut search = PackageSearch::new(default_search_dirs(source, search));
+    let mut game = None;
     let closure = match Package::open(source) {
-        Ok((pkg, data)) => load_map(&source.display().to_string(), &pkg, &data, &mut search)
-            .context("failed to load map")?,
+        Ok((pkg, data)) => {
+            game = unrealizer_core::games::game_for_package_version(pkg.header.version);
+            load_map(&source.display().to_string(), &pkg, &data, &mut search)
+                .context("failed to load map")?
+        }
         Err(open_err) => {
             if sniff_file(source).ok() == Some(FileKind::LinearLoad) {
                 let raw = std::fs::read(source)
@@ -199,6 +203,7 @@ pub fn run(
         "lights": lights,
         "textures_resolved": resolved,
         "textures_unresolved": unresolved,
+        "find_online": find_online(game, &unresolved),
         "texture_animations": animations,
         "actors": actors,
         "report": closure.report,
@@ -243,15 +248,25 @@ pub fn run(
         );
         if !unresolved.is_empty() {
             println!("  {}", unresolved_summary(&unresolved));
+            let links = find_online(game, &unresolved);
+            if !links.is_empty() {
+                println!("  Not on this machine? Look on Unreal Archive:");
+                for (package, url) in links.iter().take(MAX_LINKS) {
+                    println!("    {package}: {url}");
+                }
+                if links.len() > MAX_LINKS {
+                    println!("    ...and {} more in map.json", links.len() - MAX_LINKS);
+                }
+            }
         }
     }
     Ok(())
 }
 
-/// One line on the textures a map could not find. A map can miss dozens,
-/// nearly all from a handful of packages, so name the packages to look for;
-/// every texture name is in `map.json`.
-fn unresolved_summary(unresolved: &[&str]) -> String {
+const MAX_LINKS: usize = 5;
+
+/// Each package named in `unresolved`, once, in first-seen order.
+fn unresolved_packages<'a>(unresolved: &[&'a str]) -> Vec<&'a str> {
     let mut packages: Vec<&str> = Vec::new();
     for name in unresolved {
         if let Some((package, _)) = name.split_once('.') {
@@ -260,6 +275,30 @@ fn unresolved_summary(unresolved: &[&str]) -> String {
             }
         }
     }
+    packages
+}
+
+/// An Unreal Archive link for each package the map's textures come from.
+fn find_online(
+    game: Option<unrealizer_core::games::Game>,
+    unresolved: &[&str],
+) -> std::collections::BTreeMap<String, String> {
+    unresolved_packages(unresolved)
+        .into_iter()
+        .map(|p| {
+            (
+                p.to_string(),
+                unrealizer_core::games::unreal_archive::package_url(game, p),
+            )
+        })
+        .collect()
+}
+
+/// One line on the textures a map could not find. A map can miss dozens,
+/// nearly all from a handful of packages, so name the packages to look for;
+/// every texture name is in `map.json`.
+fn unresolved_summary(unresolved: &[&str]) -> String {
+    let packages = unresolved_packages(unresolved);
     let from = if packages.is_empty() {
         String::new()
     } else {
@@ -274,7 +313,21 @@ fn unresolved_summary(unresolved: &[&str]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::unresolved_summary;
+    use super::{find_online, unresolved_summary};
+    use unrealizer_core::games::Game;
+
+    #[test]
+    fn find_online_links_each_package_once() {
+        let links = find_online(
+            Some(Game::Ut2004),
+            &["T_NK_Tech.Wall01", "t_nk_tech.Wall02", "LooseTexture"],
+        );
+        assert_eq!(links.len(), 1);
+        assert_eq!(
+            links["T_NK_Tech"],
+            "https://unrealarchive.org/unreal-tournament-2004/packages/t_nk_tech/index.html"
+        );
+    }
 
     #[test]
     fn unresolved_summary_names_each_package_once() {

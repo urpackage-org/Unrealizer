@@ -211,3 +211,14 @@ mod tests {
         assert!(black.ue3_glow(false).is_none());
     }
 }
+
+/// A reflected environment added on top of a lit surface, as UE2's
+/// `Shader.Specular` (a `TexEnvMap` cubemap) times `SpecularityMask.alpha`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrReflection {
+    /// The cubemap unwrapped to latitude-longitude (sRGB): `u` follows the
+    /// azimuth `atan2(y, x)`, `v` runs from +Z (top) to -Z, Unreal axes.
+    pub env: IrTexture,
+    /// Reflection strength per texel in R (linear, mesh UVs).
+    pub mask: IrTexture,
+}

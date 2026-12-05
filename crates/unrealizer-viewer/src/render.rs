@@ -346,7 +346,8 @@ struct MaterialUniform {
     // x = blend mode (0=opaque, 1=masked, 2=translucent, 3=additive, 4=modulate),
     // y = unlit (0/1), z = alpha_cutoff
     params: [f32; 4],
-    // x = roughness, y = metalness (factors; the map multiplies them)
+    // x = roughness, y = metalness (factors; the map multiplies them),
+    // z = has an env-map reflection (bindings 6 and 7)
     pbr: [f32; 4],
     // rgb = glow colour (multiplies the glow map)
     emissive: [f32; 4],
@@ -559,6 +560,8 @@ impl ViewportRenderer {
                 texture_entry(3),
                 texture_entry(4),
                 texture_entry(5),
+                texture_entry(6),
+                texture_entry(7),
             ],
         });
 
@@ -1024,6 +1027,17 @@ impl ViewportRenderer {
                     .emissive_map
                     .as_ref()
                     .map(|img| upload_image(device, queue, img, true));
+                let reflection_view = m
+                    .surface
+                    .reflection
+                    .as_ref()
+                    .map(|img| upload_image(device, queue, img, true));
+                let reflection_mask_view = m
+                    .surface
+                    .reflection_mask
+                    .as_ref()
+                    .map(|img| upload_image(device, queue, img, false));
+                let has_reflection = reflection_view.is_some() && reflection_mask_view.is_some();
                 let [er, eg, eb] = m.surface.emissive;
                 let blend_code = match m.blend_mode {
                     unrealizer_core::ir::material::BlendMode::Opaque => 0.0,
@@ -1043,7 +1057,12 @@ impl ViewportRenderer {
                         normal_view.is_some() as u32 as f32,
                     ],
                     params: [blend_code, m.unlit as u32 as f32, m.alpha_cutoff, 0.0],
-                    pbr: [m.surface.roughness, m.surface.metallic, 0.0, 0.0],
+                    pbr: [
+                        m.surface.roughness,
+                        m.surface.metallic,
+                        has_reflection as u32 as f32,
+                        0.0,
+                    ],
                     emissive: [er, eg, eb, 0.0],
                 };
                 let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1086,6 +1105,18 @@ impl ViewportRenderer {
                             binding: 5,
                             resource: wgpu::BindingResource::TextureView(
                                 emissive_view.as_ref().unwrap_or(&self.white),
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::TextureView(
+                                reflection_view.as_ref().unwrap_or(&self.white),
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: wgpu::BindingResource::TextureView(
+                                reflection_mask_view.as_ref().unwrap_or(&self.white),
                             ),
                         },
                     ],

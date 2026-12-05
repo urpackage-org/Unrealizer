@@ -34,7 +34,7 @@ use crate::ir::material::{
     blend_mode_from_poly_flags, translate_legacy_to_pbr, BlendMode, IrMaterial,
     MaterialTextureRole, PF_TWO_SIDED, PF_UNLIT,
 };
-use crate::ir::{IrTexture, IrTextureMip};
+use crate::ir::{IrReflection, IrTexture, IrTextureMip};
 use crate::package::compact_index::read_compact_index;
 use crate::package::{ObjectRef, Package};
 
@@ -59,6 +59,8 @@ pub struct ResolvedUe2Material {
     pub emissive: Option<IrTexture>,
     /// The raw opacity texture of a `Shader`, when one was resolved.
     pub opacity_texture: Option<IrTexture>,
+    /// A `Shader`'s env-map `Specular` and its mask, when both resolved.
+    pub reflection: Option<IrReflection>,
     /// Class name of the top-level object (`Shader`, `Texture`, ...).
     pub shader_class: String,
     /// One-line human-readable description of the resolved chain.
@@ -394,6 +396,7 @@ fn eval_texture(cx: &mut Cx<'_>, obj: &Obj) -> Option<ResolvedUe2Material> {
         diffuse: Some(tex),
         emissive: None,
         opacity_texture: None,
+        reflection: None,
         shader_class: obj.class.clone(),
         summary: format!("Texture '{}'", obj.name),
     })
@@ -415,6 +418,7 @@ fn start(obj: &Obj, base: Option<&ResolvedUe2Material>) -> ResolvedUe2Material {
         diffuse: None,
         emissive: None,
         opacity_texture: None,
+        reflection: None,
         shader_class: String::new(),
         summary: String::new(),
     });
@@ -438,6 +442,11 @@ fn eval_shader(
     let d = child(cx, owner, obj, "Diffuse", depth);
     let o = child(cx, owner, obj, "Opacity", depth);
     let spec = obj.obj("Specular").is_some();
+    let spec_res = child(cx, owner, obj, "Specular", depth);
+    let spec_mask = child(cx, owner, obj, "SpecularityMask", depth);
+    let spec_cube = obj
+        .obj("Specular")
+        .and_then(|r| find_cubemap(cx, owner, r, depth + 1));
     let si = child(cx, owner, obj, "SelfIllumination", depth);
     let sim = child(cx, owner, obj, "SelfIlluminationMask", depth);
 
@@ -449,6 +458,7 @@ fn eval_shader(
     let mut res = start(obj, d.as_ref().or(si.as_ref()).or(o.as_ref()));
     res.emissive = None;
     res.opacity_texture = None;
+    res.reflection = None;
     let mut summary = format!("Shader '{}'", obj.name);
     if let Some(d) = &d {
         summary += &format!(" Diffuse=[{}]", d.summary);
@@ -471,6 +481,31 @@ fn eval_shader(
             res.material.emissive_color = [1.0; 4];
             res.emissive = Some(tex);
             summary += " +SelfIllumination";
+        }
+    }
+
+    // UE2 adds Specular x SpecularityMask.alpha on top of the lit diffuse,
+    // unlit. Skins with dark diffuse maps and an env-map Specular (chrome,
+    // armour) get most of their look from it. An env map becomes a
+    // reflection the renderer samples per view; a plain texture is UV-mapped,
+    // so it goes into the glow.
+    if d.is_some() {
+        let mask_tex = spec_mask.as_ref().and_then(|m| m.diffuse.as_ref());
+        if let (Some(faces), Some(mt)) = (&spec_cube, mask_tex) {
+            if let Some(reflection) = build_reflection(faces, mt, &obj.name) {
+                res.reflection = Some(reflection);
+                summary += " +Specular(env map)";
+            }
+        } else if let (Some(st), Some(mt)) =
+            (spec_res.as_ref().and_then(|s| s.diffuse.as_ref()), mask_tex)
+        {
+            if let Some(tex) = add_specular(res.emissive.as_ref(), st, mt, &obj.name) {
+                res.material
+                    .attach_ir_texture(MaterialTextureRole::EmissiveMap, &tex);
+                res.material.emissive_color = [1.0; 4];
+                res.emissive = Some(tex);
+                summary += " +Specular(glow)";
+            }
         }
     }
 
@@ -681,6 +716,7 @@ fn eval_combiner(
     res.material.emissive_color = [0.0, 0.0, 0.0, 1.0];
     res.emissive = None;
     res.opacity_texture = None;
+    res.reflection = None;
     res.material.emissive_map = None;
     res.material.opacity_map = None;
 
@@ -844,6 +880,174 @@ pub(crate) fn composite_opacity(
         None => format!("{name}__opacity"),
     };
     make_tex(&tex_name, w, h, rgba, diffuse.or(Some(opacity)))
+}
+
+/// The six faces of the `Cubemap` behind `reference` (following
+/// `TexEnvMap` and other `TexModifier`s), in `Faces[]` order.
+fn find_cubemap(
+    cx: &mut Cx<'_>,
+    owner: &Owner,
+    reference: ObjectRef,
+    depth: usize,
+) -> Option<Vec<IrTexture>> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    let (o, i) = locate(cx, owner, reference)?;
+    let obj = load_object(cx, &o, i)?;
+    let class = obj.class.to_ascii_lowercase();
+    if class == "cubemap" {
+        let mut faces = Vec::with_capacity(6);
+        for k in 0..6 {
+            let face = obj
+                .props
+                .iter()
+                .find(|p| {
+                    p.array_index == k
+                        && p.type_id == PROP_OBJECT
+                        && p.name.eq_ignore_ascii_case("Faces")
+                })
+                .and_then(|p| p.as_object())
+                .filter(|r| !r.is_null())?;
+            let res = child_ref(cx, &o, face, depth)?;
+            faces.push(res.diffuse?);
+        }
+        return Some(faces);
+    }
+    let is_modifier = !matches!(
+        class.as_str(),
+        "texture"
+            | "shader"
+            | "finalblend"
+            | "combiner"
+            | "colormodifier"
+            | "constantcolor"
+            | "fadecolor"
+            | "materialswitch"
+            | "materialsequence"
+            | "fallbackmaterial"
+            | "scriptedtexture"
+    );
+    if !is_modifier {
+        return None;
+    }
+    find_cubemap(cx, &o, obj.obj("Material")?, depth + 1)
+}
+
+/// Width of the latitude-longitude reflection texture (height is half).
+const REFLECTION_WIDTH: usize = 512;
+
+/// Unwrap cube `faces` (+X, -X, +Y, -Y, +Z, -Z, looked up with Unreal
+/// world directions as UE2 does) to latitude-longitude, and pair it with
+/// `mask`'s alpha channel (UE2 reads only the alpha; DXT1 masks are fully on).
+fn build_reflection(faces: &[IrTexture], mask: &IrTexture, name: &str) -> Option<IrReflection> {
+    let px: Vec<(usize, usize, &[u8])> = faces.iter().map(base_px).collect::<Option<_>>()?;
+    let (w, h) = (REFLECTION_WIDTH, REFLECTION_WIDTH / 2);
+    let mut env = Vec::with_capacity(w * h * 4);
+    for j in 0..h {
+        let theta = (j as f32 + 0.5) / h as f32 * std::f32::consts::PI;
+        for i in 0..w {
+            let phi = ((i as f32 + 0.5) / w as f32 - 0.5) * std::f32::consts::TAU;
+            let d = [
+                theta.sin() * phi.cos(),
+                theta.sin() * phi.sin(),
+                theta.cos(),
+            ];
+            env.extend(cube_sample(&px, d));
+        }
+    }
+    let first = faces.first()?;
+    let mut env_tex = make_tex(&format!("{name}__reflection"), w, h, env, Some(first))?;
+    env_tex.srgb = true;
+    env_tex.masked = false;
+    env_tex.alpha_texture = false;
+    let (mw, mh, mpx) = base_px(mask)?;
+    let m: Vec<u8> = mpx
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|p| [p[3], p[3], p[3], 255])
+        .collect();
+    let mut mask_tex = make_tex(
+        &format!("{}__{name}__reflect_mask", mask.name),
+        mw,
+        mh,
+        m,
+        None,
+    )?;
+    mask_tex.srgb = false;
+    Some(IrReflection {
+        env: env_tex,
+        mask: mask_tex,
+    })
+}
+
+/// Nearest texel of a cubemap in direction `d` (D3D face layout).
+fn cube_sample(faces: &[(usize, usize, &[u8])], d: [f32; 3]) -> [u8; 4] {
+    let [x, y, z] = d;
+    let (ax, ay, az) = (x.abs(), y.abs(), z.abs());
+    let (face, sc, tc, ma) = if ax >= ay && ax >= az {
+        if x > 0.0 {
+            (0, -z, -y, ax)
+        } else {
+            (1, z, -y, ax)
+        }
+    } else if ay >= az {
+        if y > 0.0 {
+            (2, x, z, ay)
+        } else {
+            (3, x, -z, ay)
+        }
+    } else if z > 0.0 {
+        (4, x, -y, az)
+    } else {
+        (5, -x, -y, az)
+    };
+    let (fw, fh, fp) = faces[face];
+    let u = ((sc / ma + 1.0) * 0.5 * fw as f32).clamp(0.0, fw as f32 - 1.0) as usize;
+    let v = ((tc / ma + 1.0) * 0.5 * fh as f32).clamp(0.0, fh as f32 - 1.0) as usize;
+    let o = (v * fw + u) * 4;
+    [fp[o], fp[o + 1], fp[o + 2], 255]
+}
+
+/// `glow + specular x mask.alpha`, at the larger of the glow and mask sizes.
+fn add_specular(
+    glow: Option<&IrTexture>,
+    spec: &IrTexture,
+    mask: &IrTexture,
+    name: &str,
+) -> Option<IrTexture> {
+    let (mw, mh, mpx) = base_px(mask)?;
+    let (w, h) = match glow.and_then(base_px) {
+        Some((gw, gh, _)) if gw * gh > mw * mh => (gw, gh),
+        _ => (mw, mh),
+    };
+    // UE2 reads the mask's alpha channel only (DXT1 masks are fully on).
+    let m: Vec<f32> = resample(mpx, mw, mh, w, h)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| p[3] as f32 / 255.0)
+        .collect();
+    let mut out = match glow.and_then(base_px) {
+        Some((gw, gh, gpx)) => resample(gpx, gw, gh, w, h),
+        None => [0, 0, 0, 255].repeat(w * h),
+    };
+    let (sw, sh, spx) = base_px(spec)?;
+    let spec_px = resample(spx, sw, sh, w, h);
+    for (i, (dst, k)) in out.as_chunks_mut::<4>().0.iter_mut().zip(&m).enumerate() {
+        for c in 0..3 {
+            let s = spec_px[i * 4 + c] as f32;
+            dst[c] = (dst[c] as f32 + s * k).round().min(255.0) as u8;
+        }
+        dst[3] = 255;
+    }
+    let tex_name = format!("{}__{name}__specular", mask.name);
+    make_tex(&tex_name, w, h, out, Some(mask)).map(|mut t| {
+        t.masked = false;
+        t.alpha_texture = false;
+        t
+    })
 }
 
 /// Multiply a glow texture by its mask (when present).
@@ -1159,6 +1363,98 @@ mod tests {
         t.as_ref().unwrap().base().unwrap().pixels[..4]
             .try_into()
             .unwrap()
+    }
+
+    #[test]
+    fn shader_env_specular_becomes_a_reflection() {
+        // Dark diffuse, env-map Specular masked by the mask's alpha (the
+        // Master Chief / Crysis nanosuit skin pattern).
+        let mut b = Builder::default();
+        let d = b.texture("D", [30, 30, 30, 255], false);
+        let colours = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 0, 255],
+            [255, 255, 255, 255],
+            [10, 10, 10, 255],
+        ];
+        let mut cp = Vec::new();
+        for (k, c) in colours.iter().enumerate() {
+            let f = b.texture(&format!("Env{k}"), *c, false);
+            let mut prop = b.obj("Faces", f);
+            if k > 0 {
+                // Static-array element: array-index flag + index byte.
+                prop[1] |= 0x80;
+                prop.insert(2, k as u8);
+            }
+            cp.push(prop);
+        }
+        let cube = b.mat("Cubemap", "Cube", &cp);
+        let ep = [b.obj("Material", cube)];
+        let env = b.mat("TexEnvMap", "Env", &ep);
+        let m = b.texture_quad(
+            "M",
+            [[0, 0, 0, 255], [0, 0, 0, 0], [0, 0, 0, 255], [0, 0, 0, 0]],
+            false,
+            false,
+            false,
+        );
+        let p = [
+            b.obj("Diffuse", d),
+            b.obj("Specular", env),
+            b.obj("SpecularityMask", m),
+        ];
+        let s = b.mat("Shader", "S", &p);
+        let res = run(b, s, 0).unwrap();
+        assert_eq!(px0(&res.diffuse), [30, 30, 30, 255]);
+        assert!(res.emissive.is_none());
+        assert!(
+            res.summary.contains("+Specular(env map)"),
+            "{}",
+            res.summary
+        );
+        let r = res.reflection.as_ref().expect("reflection");
+        // Mask alpha in R.
+        let mp = &r.mask.base().unwrap().pixels;
+        assert_eq!(&mp[..8], &[255, 255, 255, 255, 0, 0, 0, 255]);
+        // Top row of the unwrap looks up (+Z face, white), bottom down (-Z).
+        let e = r.env.base().unwrap();
+        let (w, h) = (e.width as usize, e.height as usize);
+        assert_eq!(&e.pixels[..3], &[255, 255, 255]);
+        let last = ((h - 1) * w) * 4;
+        assert_eq!(&e.pixels[last..last + 3], &[10, 10, 10]);
+        // The middle row at azimuth 0 looks along +X (red).
+        let mid = ((h / 2) * w + w / 2) * 4;
+        assert_eq!(&e.pixels[mid..mid + 3], &[255, 0, 0]);
+
+        // No SpecularityMask: unchanged, no glow or reflection.
+        let mut b = Builder::default();
+        let d = b.texture("D", [30, 30, 30, 255], false);
+        let sp = b.texture("Sp", [200, 200, 200, 255], false);
+        let p = [b.obj("Diffuse", d), b.obj("Specular", sp)];
+        let s = b.mat("Shader", "S", &p);
+        let res = run(b, s, 0).unwrap();
+        assert!(res.emissive.is_none() && res.reflection.is_none());
+    }
+
+    #[test]
+    fn shader_specular_adds_to_self_illumination() {
+        let mut b = Builder::default();
+        let d = b.texture("D", [30, 30, 30, 255], false);
+        let sp = b.texture("Sp", [100, 50, 20, 255], false);
+        let m = b.texture("M", [0, 0, 0, 255], false);
+        let si = b.texture("Glow", [10, 20, 30, 255], false);
+        let p = [
+            b.obj("Diffuse", d),
+            b.obj("Specular", sp),
+            b.obj("SpecularityMask", m),
+            b.obj("SelfIllumination", si),
+        ];
+        let s = b.mat("Shader", "S", &p);
+        let res = run(b, s, 0).unwrap();
+        // UE2 reads only the mask's alpha: 255 here, so the full specular adds.
+        assert_eq!(px0(&res.emissive)[..3], [110, 70, 50]);
     }
 
     #[test]

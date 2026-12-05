@@ -451,6 +451,8 @@ pub fn mix(
                             .push(src.normal_textures.get(src_slot).cloned().flatten());
                         out.emissive_textures
                             .push(src.emissive_textures.get(src_slot).cloned().flatten());
+                        out.reflections
+                            .push(src.reflections.get(src_slot).cloned().flatten());
                         new
                     });
                 let start = section.first_index as usize;

@@ -1105,6 +1105,7 @@ pub fn view_closure(
         &closure.normal_textures,
         &closure.emissive_textures,
     );
+    view.apply_reflections(&closure.reflections);
     view
 }
 
@@ -1233,6 +1234,7 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
                         from_character(&c.character, AssetKind::Character, source, &c.textures);
                     view.apply_ir_materials(&c.materials, &c.textures);
                     view.apply_slot_maps(&c.materials, &c.normal_textures, &c.emissive_textures);
+                    view.apply_reflections(&c.reflections);
                     Ok(view)
                 }
                 // Neither kind of mesh: keep the character error in the chain
@@ -1990,6 +1992,7 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                 emissive_map: m
                     .emissive_texture()
                     .and_then(|t| image_of(t.texture().source().index())),
+                ..Default::default()
             };
             ViewMaterial {
                 name: m

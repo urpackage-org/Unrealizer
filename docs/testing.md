@@ -29,6 +29,7 @@ the report says why.
 | `recipes` | local | every `docs/recipes/examples` recipe mixes and writes a glTF |
 | `gltf-validate` | local | Khronos validator on the glTF files the sweep and recipes wrote |
 | `blender` | local | recipe glTFs survive Blender import, export and re-import |
+| `utcomp` | local | outlines all 249 classes of [UTComp](https://github.com/Deaod/UTComp) (a large UT2004 mod, pinned commit, fetched once with git) and checks every class chain ends in a stock class |
 | `ucc-compile` | local | UT2004 `ucc make` builds a mixed character in a throwaway copy of the install (Linux, wine) |
 | `fuzz` | local | cargo-fuzz, 120 s per target (`--fuzz-deep-secs`); needs nightly |
 | `mod-sweep` | nas | `sweep.py` over every mod in `--mods` or `$UNREALIZER_MODS` |

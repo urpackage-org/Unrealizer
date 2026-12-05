@@ -752,6 +752,73 @@ def ut2004_overlay(root: Path, dest: Path) -> None:
                 os.symlink(src, dst)
 
 
+# UTComp (github.com/Deaod/UTComp, GPL-3.0) is a large, actively built UT2004 mod:
+# 249 classes that subclass stock and each other. A real-world fixture for the
+# UnrealScript workspace, pinned so a result never changes under us.
+UTCOMP_REPO = "https://github.com/Deaod/UTComp"
+UTCOMP_COMMIT = "8c4a5dea8cd0273d26838ddecf6a2ca7013636ed"
+
+
+def fetch_fixture(c: Ctx, name: str, repo: str, commit: str) -> Path | None:
+    """Shallow clone of `repo` at `commit` under the work folder, kept between runs."""
+    dest = c.work / "fixtures" / name
+    if (dest / ".git").is_dir():
+        head = subprocess.run(["git", "-C", str(dest), "rev-parse", "HEAD"], capture_output=True, text=True)
+        if head.stdout.strip() == commit:
+            return dest
+        shutil.rmtree(dest, ignore_errors=True)
+    if not which("git"):
+        return None
+    dest.mkdir(parents=True, exist_ok=True)
+    lp = c.logf(f"fetch-{name}")
+    for cmd in (["git", "init", "-q"], ["git", "remote", "add", "origin", repo],
+                ["git", "fetch", "-q", "--depth", "1", "origin", commit], ["git", "checkout", "-q", "FETCH_HEAD"]):
+        if run(cmd, lp, cwd=dest, timeout=600) != 0:
+            shutil.rmtree(dest, ignore_errors=True)
+            return None
+    return dest
+
+
+@step("utcomp", "local", lambda c: [cli_inputs(c), UTCOMP_COMMIT])
+def step_utcomp(c: Ctx) -> Result:
+    cli = c.cli()
+    if not cli:
+        return Result("fail", "CLI did not build", ["build"], notes=[tail(c.logf("build-cli"))])
+    src = fetch_fixture(c, "UTComp", UTCOMP_REPO, UTCOMP_COMMIT)
+    if not src:
+        return skip("could not fetch UTComp (needs git and network)")
+    files = sorted((src / "USrc").glob("*.uc"))
+    if not files:
+        return Result("fail", "UTComp has no USrc/*.uc", ["layout"])
+    classes: dict[str, str] = {}
+    bad = []
+    for f in files:
+        p = subprocess.run([str(cli), "script", "outline", str(f)], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=60)
+        first = p.stdout.splitlines()[0] if p.stdout else ""
+        m = re.match(r"\S+\.(\w+)(?: extends (\w+))?", first)
+        if p.returncode or not m:
+            bad.append(f"{f.name}: {(p.stderr or first).strip()[:160]}")
+            continue
+        if m.group(1).lower() != f.stem.lower():
+            bad.append(f"{f.name}: outline names class {m.group(1)}")
+        classes[m.group(1).lower()] = (m.group(2) or "").lower()
+    # Every UTComp class whose parent is also UTComp's must chain back to a stock class.
+    loops = []
+    for cls in classes:
+        seen, cur = set(), cls
+        while cur in classes and cur not in seen:
+            seen.add(cur)
+            cur = classes[cur]
+        if cur in seen:
+            loops.append(cls)
+    bad += [f"{c_}: class chain loops" for c_ in loops]
+    if len(classes) * 10 < len(files) * 9:
+        bad.append(f"only {len(classes)} of {len(files)} classes outlined")
+    return Result("fail" if bad else "pass", f"outlined {len(classes)} of {len(files)} UTComp classes", bad,
+                  metrics={"classes": len(classes)})
+
+
 @step("ucc-compile", "local", lambda c: [cli_inputs(c), hash_sources(["docs/recipes"]),
                                          hash_tree_meta(c.games().get("ut2004"))])
 def step_ucc(c: Ctx) -> Result:

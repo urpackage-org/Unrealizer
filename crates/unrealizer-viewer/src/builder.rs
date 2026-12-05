@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText};
@@ -25,6 +26,7 @@ use unrealizer_core::mixer::{
 use unrealizer_core::package::{EngineGeneration, Package};
 use unrealizer_core::recipe_file::{resolve_paths, RecipeFile, RecipeMeta};
 
+use crate::history::{self, History, Step};
 use crate::loaders::{self, PackageEntry};
 use crate::presets::{self, PresetEntry};
 use crate::scene::ViewMesh;
@@ -239,9 +241,34 @@ pub(crate) fn nudge_editor_ui(
     changed
 }
 
+/// What Undo and Redo bring back in the Character Builder.
+#[derive(Clone)]
+struct MixState {
+    name: String,
+    sources: Vec<Arc<Source>>,
+    base: usize,
+    picks: BTreeMap<BodyRegion, usize>,
+    nudges: BTreeMap<BodyRegion, PartNudge>,
+}
+
+impl PartialEq for MixState {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.base == other.base
+            && self.picks == other.picks
+            && self.nudges == other.nudges
+            && self.sources.len() == other.sources.len()
+            && self
+                .sources
+                .iter()
+                .zip(&other.sources)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+}
+
 pub struct CharacterBuilder {
     name: String,
-    sources: Vec<Source>,
+    sources: Vec<Arc<Source>>,
     base: usize,
     /// Region -> index into `sources`; absent = base.
     picks: BTreeMap<BodyRegion, usize>,
@@ -260,6 +287,7 @@ pub struct CharacterBuilder {
     extra_install: String,
     overwrite_install: bool,
     compile_job: Option<CompileJob>,
+    history: History<MixState>,
 }
 
 impl Default for CharacterBuilder {
@@ -285,6 +313,7 @@ impl Default for CharacterBuilder {
             extra_install: String::new(),
             overwrite_install: false,
             compile_job: None,
+            history: History::default(),
         }
     }
 }
@@ -308,7 +337,7 @@ fn region_label(r: BodyRegion) -> &'static str {
 /// Group identical `(source, nudge)` pairs deterministically for serialization.
 fn build_part_picks(
     base: usize,
-    sources: &[Source],
+    sources: &[Arc<Source>],
     picks: &BTreeMap<BodyRegion, usize>,
     nudges: &BTreeMap<BodyRegion, PartNudge>,
 ) -> Vec<PartPick> {
@@ -371,7 +400,7 @@ impl CharacterBuilder {
                 src.label, src.summary.missing_core
             )
         };
-        self.sources.push(src);
+        self.sources.push(Arc::new(src));
         self.result = None;
         Ok(note)
     }
@@ -463,7 +492,7 @@ impl CharacterBuilder {
         let mut by_id = HashMap::new();
         for (id, reference) in mix_recipe.sources {
             let idx = loaded_sources.len();
-            loaded_sources.push(Self::load_source_entry(id.clone(), reference)?);
+            loaded_sources.push(Arc::new(Self::load_source_entry(id.clone(), reference)?));
             by_id.insert(id, idx);
         }
         let base = *by_id
@@ -509,6 +538,42 @@ impl CharacterBuilder {
             "Loaded recipe {title} ({} source(s))",
             self.sources.len()
         ))
+    }
+
+    fn state(&self) -> MixState {
+        MixState {
+            name: self.name.clone(),
+            sources: self.sources.clone(),
+            base: self.base,
+            picks: self.picks.clone(),
+            nudges: self.nudges.clone(),
+        }
+    }
+
+    /// Go one step back or forward; rebuilds when live preview is on.
+    pub fn step(&mut self, step: Step, events: &mut Vec<BuilderEvent>) -> bool {
+        let now = self.state();
+        let restored = match step {
+            Step::Undo => self.history.undo(&now),
+            Step::Redo => self.history.redo(&now),
+        };
+        let Some(s) = restored else {
+            return false;
+        };
+        self.name = s.name;
+        self.sources = s.sources;
+        self.base = s.base;
+        self.picks = s.picks;
+        self.nudges = s.nudges;
+        self.active_nudge = self.active_nudge.filter(|_| !self.sources.is_empty());
+        self.result = None;
+        self.live_dirty_since = None;
+        if self.sources.is_empty() {
+            self.has_built = false;
+        } else if self.has_built && self.live_preview {
+            self.emit_build(true, events);
+        }
+        true
     }
 
     fn load_and_build(&mut self, text: &str, dir: &Path, events: &mut Vec<BuilderEvent>) {
@@ -657,6 +722,17 @@ impl CharacterBuilder {
     ) -> Vec<BuilderEvent> {
         let mut events = Vec::new();
         let mut live_changed = false;
+        let ctx = ui.ctx().clone();
+        let now = self.state();
+        let clicked = history::buttons(ui, self.history.can_undo(&now), self.history.can_redo());
+        let mut step = history::shortcut(&ctx).or(clicked);
+        if let Some(s) = step.take() {
+            self.step(s, &mut events);
+        }
+        let undo_state = (
+            self.history.can_undo(&self.state()),
+            self.history.can_redo(),
+        );
         ui.label(
             RichText::new("Mix body parts from any loaded characters. The base supplies the skeleton and animations.")
                 .size(11.0)
@@ -790,7 +866,15 @@ impl CharacterBuilder {
                                             .sense(egui::Sense::click()),
                                         )
                                         .on_hover_text(format!("{}\n{SOURCE_HINT}", s.label));
-                                    source_menu(&r, i == self.base, i, &mut make_base, &mut remove);
+                                    source_menu(
+                                        &r,
+                                        i == self.base,
+                                        i,
+                                        &mut make_base,
+                                        &mut remove,
+                                        undo_state,
+                                        &mut step,
+                                    );
                                 },
                             );
                         });
@@ -924,8 +1008,14 @@ impl CharacterBuilder {
             }
         }
 
+        if let Some(s) = step {
+            self.step(s, &mut events);
+        }
         if self.result.is_some() {
             self.output_ui(ui, &mut events);
+        }
+        if history::settled(&ctx) {
+            self.history.record(&self.state());
         }
         events
     }
@@ -1187,6 +1277,8 @@ pub(crate) fn source_menu(
     i: usize,
     make_base: &mut Option<usize>,
     remove: &mut Option<usize>,
+    (can_undo, can_redo): (bool, bool),
+    step: &mut Option<Step>,
 ) {
     if r.double_clicked() {
         *make_base = Some(i);
@@ -1201,6 +1293,8 @@ pub(crate) fn source_menu(
         if ui.button("✖ Remove").clicked() {
             *remove = Some(i);
         }
+        ui.separator();
+        history::menu_items(ui, can_undo, can_redo, step);
     });
 }
 
@@ -1242,6 +1336,27 @@ mod tests {
         assert!(out.join("MyCharacter.gltf").is_file());
         assert!(out.join("MyCharacter.recipe.json").is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_brings_back_a_removed_source_and_its_picks() {
+        let Some(sample) = sample() else {
+            return;
+        };
+        let mut b = CharacterBuilder::default();
+        for a in ["MercFemaleB", "EgyptFemaleA"] {
+            b.add_source(&sample, Some(a)).unwrap();
+        }
+        b.picks.insert(BodyRegion::Head, 1);
+        b.history.record(&b.state());
+        b.remove_source(1);
+        let mut events = Vec::new();
+        assert!(b.step(Step::Undo, &mut events));
+        assert_eq!(b.sources.len(), 2);
+        assert_eq!(b.picks.get(&BodyRegion::Head), Some(&1));
+        assert!(b.step(Step::Redo, &mut events));
+        assert_eq!(b.sources.len(), 1);
+        assert!(b.picks.is_empty());
     }
 
     #[test]

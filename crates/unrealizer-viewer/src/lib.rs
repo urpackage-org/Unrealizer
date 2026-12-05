@@ -19,6 +19,7 @@ pub mod camera;
 pub mod details;
 pub mod diagnostics;
 pub mod gpu_guard;
+pub mod history;
 pub mod loaders;
 pub mod mapbuilder;
 pub mod photo;

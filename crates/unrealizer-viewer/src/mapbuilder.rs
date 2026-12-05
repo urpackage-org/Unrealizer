@@ -17,6 +17,7 @@ use unrealizer_core::mapbuild::{
     TargetGame, PICKUPS,
 };
 
+use crate::history::{self, History, Step};
 use crate::loaders::PackageEntry;
 use crate::scene::{AssetKind, ViewMesh};
 use crate::theme;
@@ -44,6 +45,7 @@ pub struct MapBuilder {
     last_steps: Option<String>,
     last_warnings: Vec<String>,
     dirty: bool,
+    history: History<MapProject>,
 }
 
 impl Default for MapBuilder {
@@ -61,6 +63,7 @@ impl Default for MapBuilder {
             last_steps: None,
             last_warnings: Vec::new(),
             dirty: true,
+            history: History::default(),
         }
     }
 }
@@ -225,6 +228,31 @@ impl MapBuilder {
         Some(MapEvent::Focus(mesh, Mat4::from_translation(at)))
     }
 
+    /// Go one step back or forward in the project's history.
+    pub fn step(&mut self, step: Step) -> bool {
+        let restored = match step {
+            Step::Undo => self.history.undo(&self.project),
+            Step::Redo => self.history.redo(&self.project),
+        };
+        let Some(project) = restored else {
+            return false;
+        };
+        self.project = project;
+        if self.selected.is_some_and(|i| i >= self.project.items.len()) {
+            self.selected = None;
+        }
+        self.dirty = true;
+        true
+    }
+
+    fn can_undo(&self) -> bool {
+        self.history.can_undo(&self.project)
+    }
+
+    fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
     fn add(&mut self, mut item: MapItem) {
         // Drop new things in front of the last selected one, or at the origin.
         if let Some(sel) = self.selected.and_then(|i| self.project.items.get(i)) {
@@ -255,6 +283,11 @@ impl MapBuilder {
         selection: Option<(&Path, Option<&PackageEntry>)>,
     ) -> Vec<MapEvent> {
         let mut events = Vec::new();
+        let ctx = ui.ctx().clone();
+        let clicked = history::buttons(ui, self.can_undo(), self.can_redo());
+        if let Some(step) = history::shortcut(&ctx).or(clicked) {
+            self.step(step);
+        }
         ui.label(
             RichText::new(
                 "Carve rooms out of solid space, add solid shapes, drop in meshes or \
@@ -276,6 +309,9 @@ impl MapBuilder {
         self.items_ui(ui, &mut events);
         self.selected_ui(ui);
         self.export_ui(ui, &mut events);
+        if history::settled(&ctx) {
+            self.history.record(&self.project);
+        }
         if self.dirty {
             self.dirty = false;
             events.push(self.scene_event());
@@ -565,6 +601,8 @@ impl MapBuilder {
             .show(ui, |ui| {
                 // 0 select, 1 duplicate, -1 delete, 2 focus, 3 up, 4 down.
                 let mut action: Option<(usize, i32)> = None;
+                let mut step = None;
+                let (can_undo, can_redo) = (self.can_undo(), self.can_redo());
                 let count = self.project.items.len();
                 for (i, item) in self.project.items.iter().enumerate() {
                     ui.horizontal(|ui| {
@@ -647,6 +685,8 @@ impl MapBuilder {
                                         if ui.button("✖ Delete").clicked() {
                                             action = Some((i, -1));
                                         }
+                                        ui.separator();
+                                        history::menu_items(ui, can_undo, can_redo, &mut step);
                                     });
                                 },
                             );
@@ -692,6 +732,9 @@ impl MapBuilder {
                         self.dirty = true;
                     }
                     None => {}
+                }
+                if let Some(step) = step {
+                    self.step(step);
                 }
                 ui.checkbox(&mut self.snap, "Snap to 16-unit grid");
             });
@@ -981,6 +1024,56 @@ mod tests {
         // The carved room is drawn inside-out in the subtract colour.
         assert_eq!(models[0].0.materials[0].base_color, SUB_COLOR);
         assert!(b.last_warnings.is_empty());
+    }
+
+    fn frame(ctx: &egui::Context, b: &mut MapBuilder, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            b.ui(ui, None);
+        });
+        out.textures_delta.clear();
+    }
+
+    fn ctrl_key(key: egui::Key, shift: bool) -> egui::Event {
+        let mut modifiers = egui::Modifiers::COMMAND;
+        modifiers.shift = shift;
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn ctrl_z_undoes_and_ctrl_shift_z_redoes_an_edit() {
+        let ctx = egui::Context::default();
+        let mut b = MapBuilder::default();
+        let start = b.project.items.len();
+        frame(&ctx, &mut b, vec![]);
+        b.add(MapBuilder::brush(
+            BrushShape::Box {
+                x: 64.0,
+                y: 64.0,
+                z: 64.0,
+            },
+            Csg::Add,
+            0.0,
+        ));
+        frame(&ctx, &mut b, vec![]);
+        assert_eq!(b.project.items.len(), start + 1);
+        frame(&ctx, &mut b, vec![ctrl_key(egui::Key::Z, false)]);
+        assert_eq!(b.project.items.len(), start);
+        assert_eq!(b.selected, None, "selection of a removed item is dropped");
+        frame(&ctx, &mut b, vec![ctrl_key(egui::Key::Z, true)]);
+        assert_eq!(b.project.items.len(), start + 1);
+        frame(&ctx, &mut b, vec![ctrl_key(egui::Key::Z, false)]);
+        frame(&ctx, &mut b, vec![ctrl_key(egui::Key::Y, false)]);
+        assert_eq!(b.project.items.len(), start + 1);
     }
 
     #[test]

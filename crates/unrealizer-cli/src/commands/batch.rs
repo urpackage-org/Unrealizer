@@ -71,6 +71,9 @@ struct PackageReport {
     /// `--search` folders.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     missing_dependencies: Vec<String>,
+    /// Where to find each missing dependency on Unreal Archive.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    find_online: std::collections::BTreeMap<String, String>,
     /// Files written, relative to the batch output folder.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     outputs: Vec<String>,
@@ -299,6 +302,7 @@ fn run_archives_inner(
             engine: Some("UE4/UE5".into()),
             contents: None,
             missing_dependencies: Vec::new(),
+            find_online: Default::default(),
             outputs: Vec::new(),
             problems: Vec::new(),
             notes: Vec::new(),
@@ -519,6 +523,7 @@ fn process(
         engine: None,
         contents: None,
         missing_dependencies: Vec::new(),
+        find_online: Default::default(),
         outputs: Vec::new(),
         problems: Vec::new(),
         notes: Vec::new(),
@@ -588,8 +593,18 @@ fn process(
         })
         .collect();
     if !report.missing_dependencies.is_empty() {
+        report.find_online = report
+            .missing_dependencies
+            .iter()
+            .map(|d| {
+                (
+                    d.clone(),
+                    unrealizer_core::games::unreal_archive::package_url(game, d),
+                )
+            })
+            .collect();
         report.notes.push(
-            "Some packages this one needs weren't found; textures or meshes from them may be missing. Point --search at the game's folders to fix that."
+            "Some packages this one needs weren't found; textures or meshes from them may be missing. Point --search at the game's folders to fix that, or get them from Unreal Archive (links under find_online)."
                 .to_string(),
         );
     }

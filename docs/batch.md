@@ -86,7 +86,11 @@ inside.
 Each readable package is then converted in a child `batch-package` process, so
 a crash or hang on an odd package only costs that package. The report also
 lists `missing_dependencies`: imported packages not found in the scanned or
-`--search` folders (stock `Core`/`Engine` show up there for a lone mod folder).
+`--search` folders (stock `Core`/`Engine` show up there for a lone mod folder),
+and `find_online`: an [Unreal Archive](https://unrealarchive.org) link for each
+one (its package page for UT99, UT2004 and UT3, a site search otherwise).
+`convert` on a map prints the same links for the packages its missing textures
+come from, and lists them all in `map.json`.
 
 ## Sample run
 

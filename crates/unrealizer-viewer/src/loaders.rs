@@ -1739,6 +1739,62 @@ pub(crate) fn imported_texture_packages(path: &Path, pkg: &Package) -> Vec<PathB
     found
 }
 
+/// Packages that `path` takes textures or materials from and that aren't
+/// beside it or in its game's texture folders, with the game it is from.
+/// Shown with Unreal Archive links when a mesh has no skin.
+pub(crate) fn missing_material_packages(
+    path: &Path,
+) -> (Option<unrealizer_core::games::Game>, Vec<String>) {
+    use unrealizer_core::package::ObjectRef;
+    let Ok((pkg, _)) = Package::open(path) else {
+        return (None, Vec::new());
+    };
+    let game = unrealizer_core::games::game_for_package_version(pkg.header.version);
+    let found: Vec<String> = imported_texture_packages(path, &pkg)
+        .iter()
+        .filter_map(|p| p.file_stem())
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let own = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    for import in &pkg.imports {
+        let class = import.class_name.to_ascii_lowercase();
+        let is_material = [
+            "texture", "material", "shader", "blend", "combiner", "panner",
+        ]
+        .iter()
+        .any(|k| class.contains(k));
+        if !is_material {
+            continue;
+        }
+        // Walk out to the top-level package (bounded against loops).
+        let mut root = import;
+        for _ in 0..32 {
+            match root.outer {
+                ObjectRef::Import(i) => match pkg.imports.get(i as usize) {
+                    Some(o) => root = o,
+                    None => break,
+                },
+                _ => break,
+            }
+        }
+        let name = root.object_name.clone();
+        let lower = name.to_ascii_lowercase();
+        if lower == own
+            || found.contains(&lower)
+            || out.iter().any(|o| o.eq_ignore_ascii_case(&name))
+        {
+            continue;
+        }
+        out.push(name);
+    }
+    out.truncate(8);
+    (game, out)
+}
+
 /// A level: BSP world, terrains and every actor's mesh merged into one
 /// mesh in world space, sharing the map's texture slots (so each texture
 /// uploads once however many actors use it).

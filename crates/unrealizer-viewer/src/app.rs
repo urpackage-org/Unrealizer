@@ -485,6 +485,9 @@ pub struct ViewerApp {
     palette: app_actions::Palette,
     /// Actions run lately, newest first (top of the action search).
     recent_actions: Vec<Action>,
+    /// For the "No skin found" note: the file, its game and the texture
+    /// packages it needs that aren't on this machine.
+    missing_skins: Option<(PathBuf, Option<unrealizer_core::games::Game>, Vec<String>)>,
 }
 
 impl ViewerApp {
@@ -570,6 +573,7 @@ impl ViewerApp {
             smoke_frames: crate::gpu_guard::smoke_frames(),
             palette: Default::default(),
             recent_actions: Vec::new(),
+            missing_skins: None,
         };
         app.log(LogLevel::Info, "Unrealizer viewer ready".into());
         if crate::gpu_guard::is_fallback_session() {
@@ -2208,6 +2212,34 @@ impl ViewerApp {
                         .size(11.0)
                         .color(theme::text_dim()),
                     );
+                    if let Some(path) = self.selected.as_ref().map(|s| s.path.clone()) {
+                        if self.missing_skins.as_ref().map(|m| &m.0) != Some(&path) {
+                            let (game, names) = loaders::missing_material_packages(&path);
+                            self.missing_skins = Some((path, game, names));
+                        }
+                    }
+                    if let Some((_, game, names)) = &self.missing_skins {
+                        if !names.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "It may be in one of these. Find them on Unreal Archive:",
+                                )
+                                .size(11.0)
+                                .color(theme::text_dim()),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                for name in names {
+                                    let url = unrealizer_core::games::unreal_archive::package_url(
+                                        *game, name,
+                                    );
+                                    ui.hyperlink_to(name, &url).on_hover_text(format!(
+                                        "Open {url}\nPut the package in the game's Textures \
+                                         folder or beside this file, then open it again."
+                                    ));
+                                }
+                            });
+                        }
+                    }
                 }
             });
 

@@ -92,6 +92,13 @@ Esc steps back one level. It closes the 3D Print, Report a
 Problem and New mod windows, takes the texture view back to its model,
 leaves Photo Mode for Details, and clears the Map Builder selection.
 
+**Ctrl+K** opens the action search: type part of a name ("wire", "map",
+"undo"), move with Up and Down, press Enter to run it. It lists every menu
+command with its shortcut; one that can't run now is greyed out and says
+why on hover. Recently used actions come first. Other shortcuts: Ctrl+1
+Viewer, Ctrl+2 UnrealScript, Ctrl+F Content Browser search, Ctrl+P 3D
+Print, Ctrl+Q Quit.
+
 The Map Builder, Character Builder and Weapon Builder keep an undo history
 (100 steps each). **⟲ Undo** and **⟳ Redo** sit at the top of each panel and
 in every right-click menu there; Ctrl+Z undoes, Ctrl+Shift+Z or Ctrl+Y

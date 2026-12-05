@@ -6,6 +6,10 @@ use std::time::Instant;
 
 use eframe::egui::{self, Color32, RichText};
 
+#[path = "app_actions.rs"]
+mod app_actions;
+
+use crate::actions::Action;
 use crate::anim::AnimPlayer;
 use crate::browser::{ContentTree, OpenWith, TreeEvent, TreeHighlight};
 use crate::builder::{BuilderEvent, CharacterBuilder};
@@ -477,6 +481,10 @@ pub struct ViewerApp {
     update_status: Option<(String, f32)>,
     /// Close after this many rendered frames (startup smoke test).
     smoke_frames: Option<u64>,
+    /// The action search (Ctrl+K).
+    palette: app_actions::Palette,
+    /// Actions run lately, newest first (top of the action search).
+    recent_actions: Vec<Action>,
 }
 
 impl ViewerApp {
@@ -560,6 +568,8 @@ impl ViewerApp {
             update_dismissed: false,
             update_status: None,
             smoke_frames: crate::gpu_guard::smoke_frames(),
+            palette: Default::default(),
+            recent_actions: Vec::new(),
         };
         app.log(LogLevel::Info, "Unrealizer viewer ready".into());
         if crate::gpu_guard::is_fallback_session() {
@@ -1151,82 +1161,37 @@ impl ViewerApp {
                     }
                     ui.add_space(12.0);
                     ui.menu_button("File", |ui| {
-                        let can_print =
-                            self.selected.is_some() && matches!(self.active_view, ActiveView::Mesh);
-                        if ui
-                            .add_enabled(can_print, egui::Button::new("⬇ 3D Print…"))
-                            .on_hover_text(
-                                "Export the open asset for a 3D printer (STL / 3MF / OBJ)",
-                            )
-                            .clicked()
-                        {
-                            self.open_print(ui.ctx());
+                        for a in [Action::Print3d, Action::ClearViewport] {
+                            self.action_menu_item(ui, a);
                         }
-                        if ui.button("Clear viewport").clicked() {
-                            self.active_view.stop_audio();
-                            self.active_view = ActiveView::Mesh;
-                            self.leave_map_view();
-                            self.scene.clear();
-                            self.selected = None;
-                        }
-                        if ui.button("Quit").clicked() {
-                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
+                        ui.separator();
+                        self.action_menu_item(ui, Action::Quit);
                     });
-                    ui.menu_button("Tools", |ui| {
-                        if ui.button("🔨 Character Builder").clicked() {
-                            self.right_tab = RightTab::Builder;
-                        }
-                        if ui.button("🗺 Map Builder").clicked() {
-                            self.right_tab = RightTab::Map;
-                            self.map_builder.refresh();
-                        }
-                        if ui.button("📷 Photo Mode").clicked() {
-                            self.right_tab = RightTab::Photo;
-                        }
-                        if ui.button("🔫 Weapon Builder").clicked() {
-                            self.right_tab = RightTab::Weapons;
-                        }
-                    });
+                    self.action_menu(ui, "Edit");
+                    self.action_menu(ui, "Tools");
                     let mut view_update = crate::prefs::LookUpdate::default();
                     let active_theme = self.prefs.theme;
                     ui.menu_button("View", |ui| {
+                        for a in [Action::FrameAsset, Action::ResetCamera] {
+                            self.action_menu_item(ui, a);
+                        }
+                        ui.separator();
                         ui.label(RichText::new("Shading").color(theme::text_dim()));
                         for mode in crate::render::ViewMode::ALL {
-                            if ui
-                                .radio_value(&mut self.prefs.view_mode, mode, mode.label())
-                                .changed()
-                            {
-                                view_update.changed = true;
-                                view_update.commit = true;
-                            }
+                            self.action_menu_item(ui, Action::Shading(mode));
                         }
                         ui.separator();
                         ui.label(RichText::new("Backdrop").color(theme::text_dim()));
                         for preset in crate::render::BackdropPreset::ALL {
-                            if ui
-                                .radio_value(&mut self.prefs.backdrop, preset, preset.label())
-                                .changed()
-                            {
-                                view_update.changed = true;
-                                view_update.commit = true;
-                            }
+                            self.action_menu_item(ui, Action::Backdrop(preset));
                         }
                         ui.separator();
                         let sub = self.prefs.draw_look_controls(ui, active_theme);
                         view_update.changed |= sub.changed;
                         view_update.commit |= sub.commit;
                         ui.separator();
-                        if ui.checkbox(&mut self.prefs.show_grid, "Grid").changed() {
-                            view_update.changed = true;
-                            view_update.commit = true;
-                        }
-                        if ui
-                            .checkbox(&mut self.prefs.show_bones, "Skeleton")
-                            .changed()
-                        {
-                            view_update.changed = true;
-                            view_update.commit = true;
+                        for a in [Action::ToggleGrid, Action::ToggleSkeleton] {
+                            self.action_menu_item(ui, a);
                         }
                     });
                     if view_update.changed {
@@ -1238,18 +1203,7 @@ impl ViewerApp {
                     ui.menu_button("Theme", |ui| {
                         ui.label(RichText::new("Interface theme").color(theme::text_dim()));
                         for kind in theme::ThemeKind::ALL {
-                            let prev_theme = self.prefs.theme;
-                            if ui
-                                .radio_value(&mut self.prefs.theme, kind, kind.label())
-                                .changed()
-                            {
-                                theme::apply(ui.ctx(), kind);
-                                if self.prefs.backdrop == prev_theme.default_backdrop() {
-                                    self.prefs.backdrop = kind.default_backdrop();
-                                }
-                                self.prefs.apply_to_options(&mut self.viewport.options);
-                                self.prefs.save();
-                            }
+                            self.action_menu_item(ui, Action::Theme(kind));
                         }
                     });
                     let mut apply_ue45 = false;
@@ -1303,19 +1257,16 @@ impl ViewerApp {
                         self.apply_ue45_settings();
                     }
                     ui.menu_button("Help", |ui| {
-                        if ui.button("🐞 Report a Problem…").clicked() {
-                            self.open_report();
-                            ui.close_kind(egui::UiKind::Menu);
-                        }
-                        if ui.button("📂 Open Logs Folder").clicked() {
-                            self.open_logs_folder();
-                            ui.close_kind(egui::UiKind::Menu);
+                        for a in [
+                            Action::SearchActions,
+                            Action::OpenDocs,
+                            Action::ReportProblem,
+                            Action::OpenLogs,
+                        ] {
+                            self.action_menu_item(ui, a);
                         }
                         ui.separator();
-                        if ui.button("🔄 Check for Updates").clicked() {
-                            self.start_update_check(&ui.ctx().clone(), true);
-                            ui.close_kind(egui::UiKind::Menu);
-                        }
+                        self.action_menu_item(ui, Action::CheckUpdates);
                         if ui
                             .checkbox(
                                 &mut self.prefs.check_updates_on_startup,
@@ -1435,10 +1386,14 @@ impl ViewerApp {
                         let search = ui
                             .add(
                                 egui::TextEdit::singleline(&mut self.tree.filter)
+                                    .id(egui::Id::unique(app_actions::SEARCH_ID))
                                     .desired_width(f32::INFINITY)
                                     .hint_text("🔍 Search assets"),
                             )
-                            .on_hover_text("Filter by name. Esc clears it.");
+                            .on_hover_text(format!(
+                                "Filter by name ({}). Esc clears it.",
+                                Action::FindInBrowser.keys_text(&ctx)
+                            ));
                         if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                             self.tree.filter.clear();
                         }
@@ -2509,6 +2464,7 @@ impl eframe::App for ViewerApp {
             && !egui::Popup::is_any_open(&ctx)
             && !self.report.open
             && !self.print.open
+            && !self.palette.open
             && self.workspace == Workspace::Viewer;
         if esc {
             match &self.active_view {
@@ -2539,7 +2495,9 @@ impl eframe::App for ViewerApp {
         self.photo_events(events);
         self.handle_dropped_files(&ctx);
 
+        self.dispatch_shortcuts(&ctx);
         self.menu_bar(ui);
+        self.palette_window(&ctx);
         self.report_window(&ctx);
         if self.workspace == Workspace::Script {
             egui::CentralPanel::no_frame().show(ui, |ui| self.script.ui(ui));

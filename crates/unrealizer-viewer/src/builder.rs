@@ -540,6 +540,14 @@ impl CharacterBuilder {
         ))
     }
 
+    pub fn can_undo(&self) -> bool {
+        self.history.can_undo(&self.state())
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
     fn state(&self) -> MixState {
         MixState {
             name: self.name.clone(),

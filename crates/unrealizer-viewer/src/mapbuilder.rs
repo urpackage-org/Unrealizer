@@ -245,11 +245,11 @@ impl MapBuilder {
         true
     }
 
-    fn can_undo(&self) -> bool {
+    pub fn can_undo(&self) -> bool {
         self.history.can_undo(&self.project)
     }
 
-    fn can_redo(&self) -> bool {
+    pub fn can_redo(&self) -> bool {
         self.history.can_redo()
     }
 

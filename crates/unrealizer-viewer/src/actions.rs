@@ -276,7 +276,7 @@ impl Action {
             Action::OpenDocs => (
                 "Help",
                 "📖 User guide".into(),
-                "Open the viewer guide in your browser",
+                "Open the user guide in your browser",
                 None,
                 None,
             ),

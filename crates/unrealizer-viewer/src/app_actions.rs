@@ -32,7 +32,7 @@ impl ViewerApp {
                 if self.selected.is_some() && matches!(self.active_view, ActiveView::Mesh) {
                     Ok(())
                 } else {
-                    Err("Open a mesh first")
+                    Err("Open a character, weapon or other model first")
                 }
             }
             Action::Undo | Action::Redo => {

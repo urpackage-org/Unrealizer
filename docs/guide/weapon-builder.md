@@ -28,7 +28,7 @@ The weapon presets are Eightball Minigun, Flak Leviathan, Plasma Link Hybrid, St
 
 Under **Weapons**:
 
-- Click a weapon mesh in the Content Browser and press **➕ Add mesh <name>**. If you selected a class, the button reads **➕ Add class <name>**.
+- Click a weapon model in the Content Browser and press **➕ Add model <name>**. If you selected a class, the button reads **➕ Add class <name>**.
 - Or select the script package (`.u`) that holds the weapon, type its class (for example `RocketLauncher`) in the **Weapon class, e.g. RocketLauncher** box and press **Add class**.
 
 You can also right-click a mesh in the Content Browser and choose **🔫 Use in Weapon Builder** (in v0.3.7, press **➕ Add** after it).
@@ -43,7 +43,7 @@ Under **Parts**, choose a source for each part, or **(none)** to drop it (a rifl
 
 ### 3. Add projectiles and set fire modes
 
-Under **Projectiles**, press **➕ Add mesh <name> as projectile** for a mesh selected in the Content Browser, or type a projectile class such as `UPakRocket` and press **Add class**. Each projectile row shows its speed and damage.
+Under **Projectiles**, press **➕ Add model <name> as projectile** for a model selected in the Content Browser, or type a projectile class such as `UPakRocket` and press **Add class**. Each projectile row shows its speed and damage.
 
 ![Projectiles and fire modes](img/17-weapon-projectiles.png)
 

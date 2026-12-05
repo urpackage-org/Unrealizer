@@ -38,7 +38,7 @@ The left panel is a tree: folders, then packages, then the objects inside each p
 - **Path bar** at the top: the folder the tree starts from. **⬆** goes up one folder.
 - **Game installs** lists the Unreal games found in your Steam libraries (including extra libraries and Flatpak Steam) and in retail folders such as `C:\UT2004`.
 - Click ▶ to expand a folder or package. Folders and packages are only read when you expand them, so even a full install stays quick.
-- Packages from a known game carry a badge such as **UT2004**. Expanded, a package first says its engine and how many of its objects the viewer can show (for example `UE2 · 8 viewable of 33 exports`).
+- Packages from a known game carry a badge such as **UT2004**. Expanded, a package first says its engine and how many of its objects the viewer can show (for example `UE2 · 8 of 33 objects can be opened`).
 - Clicking a package opens its first mesh. Expanding it lists its meshes, textures, sounds and classes by name, each with an icon for its type.
 - The **search box** filters file names in the folders you've expanded. **Ctrl+F** jumps to it, Esc clears it.
 

@@ -773,7 +773,7 @@ where
         return Ok(LoadedAsset::Audio(view_audio_from_ir(snd, source)));
     }
     bail!(
-        "{source} has {} exports, none of them a supported mesh, map, texture, material, or sound",
+        "{source} holds {} objects, but none is a model, map, texture, material or sound the viewer can open",
         lp.package.exports.len()
     )
 }
@@ -1067,7 +1067,7 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
         });
     }
     bail!(
-        "{source} has {} exports, none of them a viewable mesh, texture, sound, or script class",
+        "{source} holds {} objects, but none is a model, texture, sound or script class the viewer can open",
         pkg.exports.len()
     )
 }

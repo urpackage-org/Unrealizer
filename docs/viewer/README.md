@@ -165,7 +165,7 @@ script. See [photo-mode.md](photo-mode.md).
 The **🔫 Weapon Builder** tab (also under Tools) is the weapon mixer from
 [docs/weapon-mixer.md](../weapon-mixer.md) as a panel.
 
-1. Select a weapon mesh and press **Add selected mesh**, or type a weapon
+1. Select a weapon mesh and press **Add selected model or class**, or type a weapon
    class (`RocketLauncher`) and press **Add class** to take its mesh and fire
    modes from the script defaults. The radio button marks the base.
 2. Under **Parts**, choose a source for each part (body, barrel, stock,

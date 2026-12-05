@@ -586,12 +586,12 @@ impl ContentTree {
                 // packages), so say how many of them the rows below cover.
                 let counts = if listing.viewable.len() < listing.export_count {
                     format!(
-                        "{} viewable of {} exports",
+                        "{} of {} objects can be opened",
                         listing.viewable.len(),
                         listing.export_count
                     )
                 } else {
-                    format!("{} exports", listing.export_count)
+                    format!("{} objects", listing.export_count)
                 };
                 dim(
                     ui,
@@ -600,7 +600,12 @@ impl ContentTree {
                     theme::text_dim(),
                 );
                 if listing.viewable.is_empty() {
-                    dim(ui, depth + 1, "No viewable exports", theme::text_dim());
+                    dim(
+                        ui,
+                        depth + 1,
+                        "Nothing in here opens in the viewer",
+                        theme::text_dim(),
+                    );
                 }
                 let mut shown = 0usize;
                 let mut total_matches = 0usize;
@@ -614,7 +619,7 @@ impl ContentTree {
                     }
                     shown += 1;
                     let sel = hl.path == Some(entry.path.as_path()) && hl.object == Some(obj);
-                    let tip = format!("{} · {}\n{OPEN_HINT}", obj.name, obj.class);
+                    let tip = object_hint(obj);
                     let r = row(
                         ui,
                         depth + 1,
@@ -645,7 +650,7 @@ impl ContentTree {
                 }
             }
             Some(Err(e)) => dim(ui, depth + 1, e, theme::error()),
-            None => dim(ui, depth + 1, "⏳ Reading exports…", theme::text_dim()),
+            None => dim(ui, depth + 1, "⏳ Reading the package…", theme::text_dim()),
         }
     }
 }
@@ -658,6 +663,27 @@ fn file_icon(path: &Path) -> &'static str {
         "ini" | "int" | "upl" | "t3d" | "json" => "⚙",
         _ => "📄",
     }
+}
+
+/// Hover text for an object row: its name, what it is in plain words, and
+/// what a double-click does with it.
+fn object_hint(obj: &PackageEntry) -> String {
+    let (kind, action) = match class_kind(&obj.class) {
+        ClassKind::Map => ("map", "fly through it"),
+        ClassKind::Image if class_icon(&obj.class) == "🎨" => ("material", "view it"),
+        ClassKind::Image => ("texture", "view it"),
+        ClassKind::Sound => ("sound", "play it"),
+        ClassKind::Script => ("UnrealScript code", "read it in the UnrealScript editor"),
+        ClassKind::Mesh => match obj.class.to_ascii_lowercase().as_str() {
+            "staticmesh" => ("model", "view it"),
+            "skeletalmesh" | "mesh" | "lodmesh" => ("animated model", "view it"),
+            _ => ("model", "view it"),
+        },
+    };
+    format!(
+        "{} · {kind} ({})\nDouble-click to {action}. Right-click for more.",
+        obj.name, obj.class
+    )
 }
 
 fn class_icon(class: &str) -> &'static str {
@@ -965,6 +991,23 @@ fn is_unreal_game(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn object_hints_name_the_kind_and_the_double_click() {
+        let hint = |name: &str, class: &str| {
+            object_hint(&PackageEntry {
+                name: name.into(),
+                class: class.into(),
+            })
+        };
+        let char_hint = hint("MercFemaleA", "SkeletalMesh");
+        assert!(char_hint.starts_with("MercFemaleA · animated model (SkeletalMesh)"));
+        assert!(char_hint.contains("Double-click to view it."));
+        assert!(hint("DM-Deck16", "Level").contains("map (Level)\nDouble-click to fly through it."));
+        assert!(hint("Explo1", "Sound").contains("Double-click to play it."));
+        assert!(hint("Shield", "Shader").contains("material (Shader)"));
+        assert!(hint("xPawn", "Class").contains("UnrealScript editor"));
+    }
 
     #[test]
     fn recognises_unreal_game_folders() {

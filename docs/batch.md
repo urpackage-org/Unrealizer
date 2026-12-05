@@ -18,6 +18,12 @@ root like `~/Games/UT2004` finds `Textures`, `StaticMeshes`, `System` and
 per CPU core); `--timeout <secs>` (default 600) gives up on a package that
 hangs. The global `--json` flag prints the report to stdout as well.
 
+The report starts with `asked` (the settings the run used: `--check`,
+`--search` folders, jobs, timeout) next to `summary` (what it got). Each
+package lists the `sha256` of its file and `output_sha256` for every file it
+wrote, so two runs, or a bug report and your own run, can be matched to the
+exact input and output.
+
 ## What gets converted
 
 The output mirrors the source layout, one folder per package

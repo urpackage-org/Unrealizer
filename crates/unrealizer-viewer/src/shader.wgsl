@@ -45,7 +45,7 @@ struct Material {
     // x = blend_mode (0=opaque, 1=masked, 2=translucent, 3=additive, 4=modulate),
     // y = unlit (0/1), z = alpha_cutoff
     params: vec4<f32>,
-    // x = roughness, y = metalness
+    // x = roughness, y = metalness, z = has an env-map reflection
     pbr: vec4<f32>,
     // rgb = glow colour
     emissive: vec4<f32>,
@@ -63,6 +63,10 @@ struct Material {
 @group(2) @binding(3) var normal_tex: texture_2d<f32>;
 @group(2) @binding(4) var metal_rough_tex: texture_2d<f32>;
 @group(2) @binding(5) var emissive_tex: texture_2d<f32>;
+// UE2 env-map specular: latitude-longitude environment (Unreal axes, +Z up)
+// and its per-texel strength in R.
+@group(2) @binding(6) var reflection_tex: texture_2d<f32>;
+@group(2) @binding(7) var reflection_mask_tex: texture_2d<f32>;
 
 struct MeshIn {
     @location(0) position: vec3<f32>,
@@ -161,6 +165,7 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     let tangent_normal = textureSample(normal_tex, base_sampler, in.uv).xyz * 2.0 - vec3<f32>(1.0);
     let metal_rough = textureSample(metal_rough_tex, base_sampler, in.uv);
     let glow = material.emissive.rgb * textureSample(emissive_tex, base_sampler, in.uv).rgb;
+    let reflect_strength = textureSample(reflection_mask_tex, base_sampler, in.uv).r * material.pbr.z;
     var albedo = material.base_color;
     if (material.flags.x > 0.5) {
         albedo = albedo * textureSample(base_tex, base_sampler, in.uv);
@@ -194,6 +199,11 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
             n = normalize(mix(n, mapped, select(0.0, 1.0, dot(mapped, mapped) > 1e-8)));
         }
     }
+    // UE2 adds Specular x SpecularityMask on top of the lit surface, unlit.
+    // Sampled at mip 0: the ray direction is not continuous across the seam.
+    let rv = reflect(-to_eye, n);
+    let env_uv = vec2<f32>(atan2(rv.y, rv.x) * 0.15915494 + 0.5, acos(clamp(rv.z, -1.0, 1.0)) * 0.31830989);
+    let env_reflection = textureSampleLevel(reflection_tex, base_sampler, env_uv, 0.0).rgb * reflect_strength;
     let blend = material.params.x;
     let is_translucent = blend > 1.5 && blend < 2.5;
     let is_additive = blend > 2.5 && blend < 3.5;
@@ -276,9 +286,13 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
             lit += frame.rim.rgb * rim;
         }
         lit += glow;
+        if (mode < 2.5) {
+            lit += env_reflection;
+        }
         return vec4<f32>(filmic(lit * exposure), out_alpha);
     }
-    let color = (albedo.rgb * (hemi + frame.key.rgb * diffuse + vec3<f32>(headlight)) + vec3<f32>(spec) + frame.rim.rgb * rim + glow) * exposure;
+    let reflection = select(env_reflection, vec3<f32>(0.0), mode > 2.5);
+    let color = (albedo.rgb * (hemi + frame.key.rgb * diffuse + vec3<f32>(headlight)) + vec3<f32>(spec) + frame.rim.rgb * rim + glow + reflection) * exposure;
     return vec4<f32>(color, out_alpha);
 }
 

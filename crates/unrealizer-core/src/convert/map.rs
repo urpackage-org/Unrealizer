@@ -315,6 +315,7 @@ pub(crate) fn resolve_package_object_material(
             diffuse: Some(tex),
             emissive: None,
             opacity_texture: None,
+            reflection: None,
         })
     })();
     search.cache.insert(key, Some((pkg, data)));

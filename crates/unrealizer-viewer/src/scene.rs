@@ -12,7 +12,7 @@ use glam::{Mat4, Vec3};
 
 use crate::anim::{Pose, Skin};
 use unrealizer_core::ir::material::{legacy_blend_mode, BlendMode, IrMaterial, PF_UNLIT};
-use unrealizer_core::ir::{IrSkeletalMesh, IrTexture};
+use unrealizer_core::ir::{IrReflection, IrSkeletalMesh, IrTexture};
 
 /// An RGBA8 image, row-major, top-to-bottom.
 #[derive(Debug, Clone, PartialEq)]
@@ -67,6 +67,11 @@ pub struct Surface {
     /// Linear glow colour; multiplies `emissive_map` when there is one.
     pub emissive: [f32; 3],
     pub emissive_map: Option<Arc<ViewImage>>,
+    /// UE2 env-map specular: a latitude-longitude environment (sRGB) looked
+    /// up by the reflected view ray and added on top, scaled by
+    /// `reflection_mask` (R, mesh UVs).
+    pub reflection: Option<Arc<ViewImage>>,
+    pub reflection_mask: Option<Arc<ViewImage>>,
 }
 
 impl Default for Surface {
@@ -77,6 +82,8 @@ impl Default for Surface {
             metal_rough_map: None,
             emissive: [0.0; 3],
             emissive_map: None,
+            reflection: None,
+            reflection_mask: None,
         }
     }
 }
@@ -294,6 +301,19 @@ impl ViewMesh {
                 vm.masked = ir_mat.blend_mode == BlendMode::Masked;
                 vm.alpha_cutoff = ir_mat.alpha_cutoff;
                 vm.unlit = ir_mat.unlit;
+            }
+        }
+    }
+
+    /// Per-slot env-map reflections, as a converted UE2 closure carries them.
+    pub fn apply_reflections(&mut self, reflections: &[Option<IrReflection>]) {
+        for (vm, r) in self.materials.iter_mut().zip(reflections) {
+            let Some(r) = r else { continue };
+            if let (Some(env), Some(mask)) =
+                (ViewImage::from_ir(&r.env), ViewImage::from_ir(&r.mask))
+            {
+                vm.surface.reflection = Some(Arc::new(env));
+                vm.surface.reflection_mask = Some(Arc::new(mask));
             }
         }
     }

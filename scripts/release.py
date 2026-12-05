@@ -64,6 +64,12 @@ VERSION_FILES: dict[str, list[str]] = {
     "blender/unrealizer_import/blender_manifest.toml": [rf'(^version = ")({VER})(")'],
     "blender/unrealizer_import/__init__.py": [r'("version": \()(\d+, \d+, \d+)(\))'],
     "docs/assets/unrealizer-banner.svg": [rf"(>v)({VER})( // GPL)"],
+    "docs/guide/README.md": [rf"(teaches Unrealizer v)({VER})( )"],
+    "docs/guide/install.md": [
+        rf"(unrealizer-)({VER})(-windows)",
+        rf"(unrealizer-)({VER})(-linux)",
+        rf"(print `unrealizer )({VER})(`)",
+    ],
 }
 
 

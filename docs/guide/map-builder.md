@@ -40,7 +40,7 @@ Under **Add**:
 | **➕ Add <asset> from <package>** | Whatever is selected in the Content Browser: a static mesh, character or decoration from UT99, UT2004, UC2 or UT3, or a whole map. The button shows its name |
 | **👁 Show map in viewport** | Go back to the map after previewing another asset |
 
-Right-clicking a mesh in the Content Browser and choosing **🗺 Use in Map Builder** adds it too (in v0.3.7, press its **➕ Add** button after it).
+Right-clicking a mesh in the Content Browser and choosing **🗺 Use in Map Builder** adds it too.
 
 To use a piece of another map: select the map in the Content Browser, press its **➕ Add** button, then **✂ Add a 2048-unit piece of this map**. It crops a 2048-unit box out of the map's centre; move the crop box under **Selected** (**Crop min** / **Crop max**) to take a different part.
 
@@ -77,7 +77,7 @@ The `.t3d` is a list of brushes and actors. The game's own editor turns it into 
 
 1. Open the game's UnrealEd: `System\UnrealEd.exe` in the game folder. (On Linux, run it with Wine or Proton.)
 2. **File > Import**, pick the `.t3d`, and choose **Import Everything**.
-3. **Build > Build All**. This carves the rooms, lights them and builds bot paths.
+3. **Build > Build All**. This carves the rooms and lights them. It also builds bot paths from any `PathNode`s in the map (see [Good to know](#good-to-know)).
 4. **File > Save As**, save as `<Map>.unr` (UT99) or `<Map>.ut2` (UT2004) in the game's `Maps` folder.
 5. Start the game. The map is listed under its game type.
 

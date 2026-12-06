@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! The asset viewer application: content browser, viewport, details, log.
 
 use std::path::{Path, PathBuf};

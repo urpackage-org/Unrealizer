@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 // Depth-only pass for photo-mode shadow and ambient-occlusion maps.
 
 struct Light {

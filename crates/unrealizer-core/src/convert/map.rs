@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Map conversion: a UE1 level's BSP, textures and actors resolved into
 //! export-ready meshes and materials.
 //!

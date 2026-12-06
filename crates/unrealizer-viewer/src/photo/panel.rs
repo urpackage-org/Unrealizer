@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! The viewer's Photo Mode tab: settings on the right, a live preview over
 //! the viewport (the viewport camera is the photo camera), PNG export.
 

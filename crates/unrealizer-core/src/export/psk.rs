@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! ActorX `.psk` skeletal mesh export: the format UnrealEd (UE2/UE3), UDK,
 //! `ucc` `#exec MESH MODELIMPORT` and the Blender PSK add-on all import.
 //!

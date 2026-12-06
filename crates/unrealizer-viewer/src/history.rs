@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Undo and redo for the builders (Map Builder, Character and Weapon Mixer).
 //!
 //! Each builder hands its editable state to [`History::record`] once a frame.

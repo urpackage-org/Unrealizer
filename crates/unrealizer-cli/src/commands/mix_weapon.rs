@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! `mix` for weapon recipes (see docs/weapon-mixer.md), and `weapon-info`.
 
 use std::collections::HashMap;

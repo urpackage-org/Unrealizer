@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Sound and music IR: the payload bytes exactly as stored in the package,
 //! tagged with the container format detected from their signature.
 //!

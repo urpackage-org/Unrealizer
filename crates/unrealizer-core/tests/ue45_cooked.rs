@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Real cooked UE4/UE5 assets (UAssetAPI's MIT test set): CodeVein (UE4.18)
 //! and Clay (UE5.1, unversioned + .usmap).
 

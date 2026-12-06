@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! End-to-end tests for the shared UE1/UE2 `UTexture` reader against a
 //! synthetic UE2 (version 126, UT2004) package: a DXT1 texture, a P8 texture
 //! with its referenced `UPalette`, and an L8 grayscale texture — the formats

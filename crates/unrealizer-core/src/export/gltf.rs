@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! glTF 2.0 export for characters.
 //!
 //! Produces a `.gltf` JSON document plus a single `.bin` buffer. Coordinate

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! `mix`: build a character from parts of others (recipe JSON) and write it as
 //! glTF, optionally installing it into a game or UE5 project. Weapon recipes
 //! go to [`super::mix_weapon`].

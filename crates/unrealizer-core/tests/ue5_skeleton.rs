@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Phase D3: UE5 `USkeleton` payload read/write.
 //!
 //! The real UE 5.7 editor save `female_common_Skeleton.uasset` must decode

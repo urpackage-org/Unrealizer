@@ -69,4 +69,4 @@ them from the run's summary page to test the installer.
 - Linux builds on `ubuntu-22.04` so the binaries run on distros with glibc 2.35 or newer.
 - The Windows installer installs per user by default (no admin prompt) and offers an
   all-users install. Uninstalling removes the PATH entry it added.
-- Every download carries `LICENSE`, `LEGAL.md`, and `packaging/BRING-YOUR-OWN-GAME-FILES.txt`: no game assets ship with the tool.
+- Every download carries `LICENSE`, `LEGAL.md`, `THIRD-PARTY-LICENSES.txt` (written by `scripts/third_party_licenses.py` during the release build), and `packaging/BRING-YOUR-OWN-GAME-FILES.txt`: no game assets ship with the tool.

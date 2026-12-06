@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Intermediate Representation (IR): canonical in-memory forms for character
 //! and material assets. All readers produce IR; all writers and exporters consume IR.
 

@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 // Validate glTF files with the Khronos validator (npm package `gltf-validator`).
 //   node scripts/gltf-validate.js file.gltf ...            prints one line per file
 //   node scripts/gltf-validate.js --list files.txt --json out.json

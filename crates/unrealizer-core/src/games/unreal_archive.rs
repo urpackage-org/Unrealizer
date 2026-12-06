@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Links to Unreal Archive (unrealarchive.org) for packages that a file
 //! needs but that aren't on this machine. The archive keeps a page per
 //! package name listing the maps, mods and skins that ship it.

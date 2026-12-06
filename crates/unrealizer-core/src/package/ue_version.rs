@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Engine release (`4.18`, `5.1`, ...) for cooked UE4/UE5 content.
 //!
 //! Cooked games are usually saved *unversioned*: the package says nothing

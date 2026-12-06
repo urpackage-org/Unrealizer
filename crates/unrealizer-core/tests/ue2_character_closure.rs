@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Phase A/B: named UT2004 character closure from HumanFemaleA.ukx.
 
 use unrealizer_core::convert::character::load_ue2_closure;

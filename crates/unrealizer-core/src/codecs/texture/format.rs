@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 /// GPU/engine texture formats this crate can decode (and, where noted,
 /// encode) to/from RGBA8.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

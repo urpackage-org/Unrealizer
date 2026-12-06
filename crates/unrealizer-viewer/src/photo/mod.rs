@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Photo mode: showcase renders of a posed asset over a styled backdrop.
 //!
 //! One [`PhotoSettings`] (saved and loaded as a JSON "render recipe") drives

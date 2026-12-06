@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Compiling with the game's own compiler: `ucc make` for UE1/UE2,
 //! `UT3.com make` for UE3. Unrealizer never ships a compiler; it lays out
 //! the mod the way the game expects, registers the package in the game's

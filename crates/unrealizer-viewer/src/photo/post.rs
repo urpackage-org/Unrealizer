@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! CPU compositing for photo mode: backgrounds, contact shadow, outline,
 //! bloom, colour grades, vignette, grain and text/logo overlays.
 //!

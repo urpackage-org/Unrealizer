@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Character closure: the set of assets that must move together for a usable
 //! character, plus a manifest mapping source objects to resolved/required targets.
 

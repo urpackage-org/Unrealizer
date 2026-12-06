@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE4/UE5 archive codecs, selected by the method name a `.pak` footer or a
 //! `.utoc` header lists ("Zlib", "Gzip", "Oodle", "Zstd", "LZ4").
 //!

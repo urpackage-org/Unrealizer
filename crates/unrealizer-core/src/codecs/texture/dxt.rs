@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! DXT (S3 Texture Compression) decoders: DXT1/BC1, DXT3/BC2, DXT5/BC3.
 //! These are the block-compressed formats Unreal Engine 1-3 stored textures
 //! in (`TEXF_DXT1`/`DXT3`/`DXT5`). All three decode to tightly-packed RGBA8.

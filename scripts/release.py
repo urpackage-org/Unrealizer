@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 """Cut an Unrealizer release from start to finish, through the GitHub API.
 
     python3 scripts/release.py run 0.3.6               # does every step, asks before each write

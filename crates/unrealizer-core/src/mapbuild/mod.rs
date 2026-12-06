@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Map builder: a small, newcomer-friendly level description that mixes
 //! simple brushes, meshes and map pieces from any supported Unreal game, and
 //! gameplay actors (player starts, pickups, lights), then writes it out as

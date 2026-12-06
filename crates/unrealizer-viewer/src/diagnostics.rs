@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Persistent logs, panic capture, and the privacy-scrubbed bug reporter.
 //!
 //! Nothing here talks to the network. Reports are built as plain text that the

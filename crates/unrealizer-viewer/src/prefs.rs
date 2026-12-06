@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Persistent user preferences for theme, 3D backdrop, and lighting clarity.
 
 use std::path::{Path, PathBuf};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Texture export to interchange file formats. PNG and TGA go through the
 //! `image` crate; EXR goes through the `exr` crate.
 //!

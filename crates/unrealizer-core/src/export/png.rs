@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! PNG export: encode a decoded `IrTexture`'s base mip as an 8-bit RGBA PNG,
 //! and decode PNGs back for round-trip verification.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Adversarial security, robustness, bounds, path-safety, and privacy tests.
 
 use unrealizer_core::archive::sanitize_archive_path;

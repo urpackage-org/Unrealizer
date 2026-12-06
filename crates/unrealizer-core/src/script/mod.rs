@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UnrealScript tooling: lexing for highlighting, class outlines, a class
 //! index with go-to-definition, source extraction from script packages,
 //! compiling with the game's own `ucc`, plain-language help, and templates.

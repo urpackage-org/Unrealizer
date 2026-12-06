@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! The printable mesh: plain triangles in millimetres, Z up, right-handed
 //! (the convention STL, 3MF and every slicer use).
 

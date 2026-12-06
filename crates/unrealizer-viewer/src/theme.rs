@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Dynamic UI themes for the Unrealizer desktop viewer.
 //!
 //! Ships five curated palettes (`Slate`, `Light`, `WarmPaper`, `HighContrast`,

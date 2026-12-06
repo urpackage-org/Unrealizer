@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Default skins for Unreal Championship 2 meshes.
 //!
 //! UC2 meshes carry no material reference: each character class names its

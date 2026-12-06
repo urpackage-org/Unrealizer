@@ -12,3 +12,4 @@ __pycache__/
 *.pyc
 /node_modules/
 /.release/
+/THIRD-PARTY-LICENSES.txt

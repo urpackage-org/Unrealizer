@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 # Convert one texture to the UE4/UE5 hub and emit a companion PNG for UnrealEd.
 # Usage: scripts/texture-audit.sh <package> [object] [outdir]
 set -euo pipefail

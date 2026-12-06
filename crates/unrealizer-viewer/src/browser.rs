@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Content Browser file tree: folders → packages → meshes inside them,
 //! like the sources panel of the Unreal editor's Content Browser.
 //!

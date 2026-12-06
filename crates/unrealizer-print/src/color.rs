@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Colour for printing: keep full textures (full-colour printers, 3MF/OBJ
 //! viewers) or reduce to a few filament colours (multi-material FDM such as
 //! an AMS or MMU).

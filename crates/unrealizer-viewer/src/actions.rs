@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! The viewer's action list: one entry per thing the user can do from the
 //! menu bar, a keyboard shortcut or the action search (Ctrl+K). Menus,
 //! shortcuts and search all read this list, so a label, hint or shortcut is

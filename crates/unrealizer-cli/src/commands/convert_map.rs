@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! `convert <map> --to gltf`: one folder holding `<Map>.gltf`, `<Map>.bin`,
 //! `textures/*.png` and `map.json` (actors, texture manifest, fidelity).
 

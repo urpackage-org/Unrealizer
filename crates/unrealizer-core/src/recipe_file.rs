@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Shareable recipe files (`*.recipe.json`): a versioned envelope around a
 //! mix recipe so people can post a mix and someone else can rebuild it from
 //! their own game install. Spec: `docs/recipes/README.md`.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Canonical humanoid rig: maps each game's bone names onto one shared set of
 //! body landmarks, and each landmark onto a body region.
 //!

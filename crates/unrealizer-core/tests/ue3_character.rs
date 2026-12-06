@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! End-to-end Phase B3 test: a synthetic UE3 (package version 780, UDK era)
 //! package containing a `USkeletalMesh`, a `UAnimSet`, and two `UAnimSequence`
 //! objects (one raw `ACF_None`, one compressed `ACF_Fixed48NoW` rotation) is

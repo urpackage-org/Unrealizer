@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UT2004 `.uz2` redirect files: a package compressed for download servers.
 //!
 //! The file is a run of chunks, each `[i32 compressed_size][i32

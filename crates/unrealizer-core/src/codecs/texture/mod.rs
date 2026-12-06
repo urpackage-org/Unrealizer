@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Texture codecs. Each codec decodes a source payload to tightly-packed
 //! RGBA8; encoders are added as target-format serialization needs them.
 //!

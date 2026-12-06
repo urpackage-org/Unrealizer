@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE3 `UTexture2D` deserialization.
 //!
 //! Like UE1/2, the property loop runs first (`package::property_tag`),

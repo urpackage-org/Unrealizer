@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE5 zen packages: the `.uasset` form stored in IoStore containers.
 //!
 //! A zen package has no legacy summary, name table or import table.

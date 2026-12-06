@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! End-to-end tests for the UE1 `UTexture` reader: synthetic packages with a
 //! P8 texture (and its referenced `UPalette` export) and a DXT1 texture,
 //! exercising read -> IR -> PNG export for both formats.

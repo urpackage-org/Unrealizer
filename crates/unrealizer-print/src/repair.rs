@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Make a game mesh printable as a surface: weld seams, drop degenerate and
 //! doubled faces, orient every piece consistently outward and close holes.
 //! What this cannot fix (non-manifold edges) is reported, and

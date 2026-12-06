@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Interactive rows for the Details panel.
 //!
 //! Every item listed there follows the same pattern as the Content Browser

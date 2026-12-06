@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! `support`: what Unrealizer can do for each Unreal series game, and the
 //! conversion quirks known for it. `--markdown` prints docs/games.md.
 

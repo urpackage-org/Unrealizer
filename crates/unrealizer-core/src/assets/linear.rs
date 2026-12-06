@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Console linear-load streams (`.lin` for UT99 PS2 / Unreal Championship 1,
 //! and Dreamcast `*_DC.DAT`): a package's serialized header/tables followed by
 //! object bodies recorded in the order the console engine loaded them.

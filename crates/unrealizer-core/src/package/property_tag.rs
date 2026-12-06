@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Generic UE1-3 property serialization: the self-describing `name + type +
 //! size + value` records (glossary: "Property Tag") that make up the
 //! editable fields of every `UObject`, terminated by a property named

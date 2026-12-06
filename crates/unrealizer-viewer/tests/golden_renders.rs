@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Golden-image tests for Photo Mode: a small synthetic figure rendered in
 //! a few shots and styles, compared with saved PNGs in `tests/golden/`.
 //!

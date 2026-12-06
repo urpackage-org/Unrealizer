@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! A class outline: the declaration, variables, functions, states, structs
 //! and enums of one `.uc` file, with line numbers. This is a skim over the
 //! token stream, not a compiler front end, so it stays useful on code that

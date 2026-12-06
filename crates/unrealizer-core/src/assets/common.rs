@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Helpers shared by the UE1/UE2/UE3 character deserializers: a package-aware
 //! reader wrapper (`PkgReader`) that carries the engine generation, package
 //! version and byte order, the UE primitives not already in

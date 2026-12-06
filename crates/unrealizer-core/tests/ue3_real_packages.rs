@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Stage 02: parse a real UT3 package so the UE3 texture path can be
 //! reached. `CH_Krall_Cine.upk` is a cinematic character package: it has
 //! no inline `Texture2D` exports (skins are `Texture2DComposite` plus

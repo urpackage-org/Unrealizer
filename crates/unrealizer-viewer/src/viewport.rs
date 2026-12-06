@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! The 3D viewport widget: camera input, toolbar, axis gizmo.
 //!
 //! Self-contained so other tools (the character part mixer) can embed a

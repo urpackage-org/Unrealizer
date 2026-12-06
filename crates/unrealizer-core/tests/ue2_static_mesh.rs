@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! End-to-end test: a synthetic UE2 (version 128, UT2004) package containing a
 //! `UStaticMesh` is read into IR and exported to FBX 7.4 ASCII.
 //!

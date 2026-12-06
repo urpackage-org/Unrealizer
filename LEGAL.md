@@ -60,6 +60,9 @@ involved before releasing such a mod.
 - Format knowledge from other open projects is welcome with credit; copying
   their code must respect their license (UEViewer is MIT, CUE4Parse is
   GPL-3.0, SurrealEngine is zlib).
+- The Xbox 360 LZX decoder in `crates/unrealizer-core/src/compression/lzxd/`
+  is vendored and adapted from `lzxd` 0.2.7 (`MIT OR Apache-2.0`,
+  Copyright (c) 2020 Lonami).
 
 ## Publishing a clean public tree
 

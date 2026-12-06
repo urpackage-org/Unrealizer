@@ -105,6 +105,10 @@ impl ExportKind {
 
 /// `(export index, kind)` for every export.
 pub fn export_kinds(pkg: &Package) -> Vec<(usize, ExportKind)> {
+    let skip_default_cdo = matches!(
+        pkg.header.generation,
+        EngineGeneration::Ue3 | EngineGeneration::Ue4 | EngineGeneration::Ue5
+    );
     pkg.exports
         .iter()
         .enumerate()
@@ -113,6 +117,8 @@ pub fn export_kinds(pkg: &Package) -> Vec<(usize, ExportKind)> {
             // ClassIndex means `Class`), so its class name reads `<none>`.
             if e.class == ObjectRef::Null && !e.object_name.eq_ignore_ascii_case("None") {
                 (i, ExportKind::Class)
+            } else if skip_default_cdo && e.object_name.starts_with("Default__") {
+                (i, ExportKind::Other)
             } else {
                 (i, ExportKind::of_class(&export_class_name(pkg, e)))
             }
@@ -486,6 +492,23 @@ mod tests {
     }
 
     #[test]
+    fn ue3_default_cdos_are_ignored_in_contents() {
+        let mut pkg = Package::parse(&crate::package::fixtures::minimal_ue3_package(
+            512,
+            "Texture2D",
+            "Default__Texture2D",
+        ))
+        .unwrap();
+        let c = PackageContents::of(&pkg);
+        assert!(c.textures.is_empty());
+        assert_eq!(c.other, 1);
+
+        // UE1/UE2 packages leave `Default__*` untouched.
+        pkg.header.generation = EngineGeneration::Ue1;
+        assert_eq!(PackageContents::of(&pkg).textures, ["Default__Texture2D"]);
+    }
+
+    #[test]
     fn recognises_umod_and_uz() {
         let mut umod = vec![0u8; 64];
         let n = umod.len();
@@ -541,6 +564,19 @@ mod tests {
         );
         let _ = dependencies(&pkg);
         assert!(!c.describe().is_empty());
+
+        let mut ue4_pkg = pkg.clone();
+        ue4_pkg.header.generation = EngineGeneration::Ue4;
+        if let Some(first_tex) = pkg
+            .exports
+            .iter()
+            .find(|e| e.class != crate::package::ObjectRef::Null)
+        {
+            let mut cdo = first_tex.clone();
+            cdo.object_name = "Default__DummyTexture".into();
+            ue4_pkg.exports.push(cdo);
+            assert_eq!(export_kinds(&ue4_pkg).last().unwrap().1, ExportKind::Other);
+        }
     }
 
     #[test]

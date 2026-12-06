@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use crate::assets::common::{export_class_name, export_reader};
+use crate::assets::common::{export_class_name, export_reader, skip_state_frame};
 use crate::error::{ParseError, Result};
 use crate::ir::math::{rotate_by_axes, rotator_axes};
 use crate::ir::{
@@ -57,6 +57,7 @@ pub fn read_vertex_mesh_export(
     let class = export_class_name(pkg, export);
     let lod = !class.eq_ignore_ascii_case("Mesh");
     let mut r = export_reader(pkg, export, data)?;
+    skip_state_frame(&mut r, export)?;
     let base = read_mesh_base(&mut r, pkg, lod)?;
     build_mesh(&export.object_name, &base, lod)
 }

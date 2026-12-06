@@ -188,6 +188,10 @@ fn read_ref_skeleton(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<RawBone
         }
         let _num_children = r.read_i32()?;
         let parent_index = r.read_i32()?;
+        // BoneColor (FColor, default 0xFFFFFFFF) added at UE3 package version 515.
+        if r.version >= 515 {
+            let _bone_color = r.read_u32()?;
+        }
 
         // Root bone is index 0 with a self-referencing (or -1) ParentIndex.
         let parent = if i == 0 || parent_index == i as i32 {
@@ -262,20 +266,9 @@ fn read_lod_model(r: &mut PkgReader<'_>) -> Result<LodModel> {
         sections.push(read_section(r)?);
     }
 
-    // FSkelIndexBuffer3: 16-bit indices, bulk-serialized below version 806.
-    if version >= 806 {
-        return Err(ParseError::Unsupported(format!(
-            "UE3 multi-size skeletal index buffer (package version {version} >= 806)"
-        )));
-    }
-    let index_count = read_bulk_count(r, 2)?;
-    let mut indices = Vec::with_capacity(safe_vec_capacity(index_count, r.remaining(), 2));
-    for _ in 0..index_count {
-        indices.push(r.read_u16()? as u32);
-    }
-    if version < 297 {
-        r.read_i32()?;
-    }
+    // FSkelIndexBuffer3: 16-bit indices below version 806; `FMultisizeIndexContainer`
+    // from version 806 (`f0: i32`, `ItemSize: u8` = 2 or 4).
+    let indices = read_skel_index_buffer(r)?;
 
     if version < 686 {
         let f68 = read_count(r)?; // TArray<uint16>
@@ -328,6 +321,36 @@ fn read_lod_model(r: &mut PkgReader<'_>) -> Result<LodModel> {
 
 const BULKDATA_STORE_IN_SEPARATE_FILE: u32 = 0x01;
 const BULKDATA_UNUSED: u32 = 0x20;
+
+/// `FSkelIndexBuffer3` / `FMultisizeIndexContainer` (UEViewer `UnMesh3.cpp`).
+fn read_skel_index_buffer(r: &mut PkgReader<'_>) -> Result<Vec<u32>> {
+    let version = r.version;
+    let item_size = if version >= 806 {
+        let _f0 = r.read_i32()?;
+        r.read_u8()?
+    } else {
+        2
+    };
+    let indices = if item_size == 2 {
+        let count = read_bulk_count(r, 2)?;
+        let mut out = Vec::with_capacity(safe_vec_capacity(count, r.remaining(), 2));
+        for _ in 0..count {
+            out.push(r.read_u16()? as u32);
+        }
+        out
+    } else {
+        let count = read_bulk_count(r, 4)?;
+        let mut out = Vec::with_capacity(safe_vec_capacity(count, r.remaining(), 4));
+        for _ in 0..count {
+            out.push(r.read_u32()?);
+        }
+        out
+    };
+    if version < 297 {
+        r.read_i32()?;
+    }
+    Ok(indices)
+}
 
 /// `TArray::BulkSerialize` (ArVer >= 453): an `ElementSize` int32 precedes
 /// the usual count. Checks the element size matches `expected`.
@@ -423,15 +446,24 @@ fn read_gpu_skin(r: &mut PkgReader<'_>) -> Result<Vec<LodVertex>> {
         });
     }
     let full_precision = r.read_i32()? != 0;
-    if version >= 592 {
-        let _packed_position = r.read_i32()?;
-        let _mesh_extension = r.read_fvector()?;
-        let _mesh_origin = r.read_fvector()?;
-    }
+    let (use_packed_position, mesh_extension, mesh_origin) = if version >= 592 {
+        let packed = r.read_i32()? != 0;
+        let ext = r.read_fvector()?;
+        let orig = r.read_fvector()?;
+        (packed && r.pkg().reverse_bytes, ext, orig)
+    } else {
+        let zero = crate::package::primitives::FVector {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        (false, zero, zero)
+    };
 
     let normals: i32 = if version < 494 { 12 } else { 8 };
+    let pos_size: i32 = if use_packed_position { 4 } else { 12 };
     let uv_size: i32 = if full_precision { 8 } else { 4 };
-    let count = read_bulk_count(r, normals + 8 + 12 + uv_size * num_uv_sets)?;
+    let count = read_bulk_count(r, normals + 8 + pos_size + uv_size * num_uv_sets)?;
     let mut vertices = Vec::with_capacity(safe_vec_capacity(count, r.remaining(), 16));
     for _ in 0..count {
         let mut pos = None;
@@ -454,6 +486,9 @@ fn read_gpu_skin(r: &mut PkgReader<'_>) -> Result<Vec<LodVertex>> {
         }
         let pos = match pos {
             Some(p) => p,
+            None if use_packed_position => {
+                unpack_gpu_pos(r.read_u32()?, mesh_extension, mesh_origin)
+            }
             None => r.read_fvector()?,
         };
         let mut uv = [0.0f32; 2];
@@ -497,6 +532,22 @@ pub(crate) fn half_to_f32(h: u16) -> f32 {
             }
         }
         _ => sign * (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
+    }
+}
+
+/// `FVectorIntervalFixed32GPU` (`X:11, Y:11, Z:10` signed bitfields).
+fn unpack_gpu_pos(
+    raw: u32,
+    ext: crate::package::primitives::FVector,
+    orig: crate::package::primitives::FVector,
+) -> crate::package::primitives::FVector {
+    let x = ((raw as i32) << 21) >> 21;
+    let y = ((raw as i32) << 10) >> 21;
+    let z = (raw as i32) >> 22;
+    crate::package::primitives::FVector {
+        x: (x as f32 / 1023.0) * ext.x + orig.x,
+        y: (y as f32 / 1023.0) * ext.y + orig.y,
+        z: (z as f32 / 511.0) * ext.z + orig.z,
     }
 }
 
@@ -597,11 +648,12 @@ fn build_geometry(mesh: &mut IrSkeletalMesh, lod: &LodModel) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 fn read_count(r: &mut PkgReader<'_>) -> Result<usize> {
+    let off = r.pos();
     let count = r.read_i32()?;
-    let n = checked_count(count)?;
+    let n = checked_count(off, count)?;
     if n > r.remaining() {
         return Err(ParseError::InvalidData {
-            offset: r.pos(),
+            offset: off,
             message: format!(
                 "UE3 array count {n} exceeds remaining {} bytes",
                 r.remaining()
@@ -611,12 +663,112 @@ fn read_count(r: &mut PkgReader<'_>) -> Result<usize> {
     Ok(n)
 }
 
-fn checked_count(count: i32) -> Result<usize> {
+fn checked_count(offset: u64, count: i32) -> Result<usize> {
     if count < 0 || count > 100_000_000 {
         return Err(ParseError::InvalidData {
-            offset: 0,
+            offset,
             message: format!("implausible UE3 array count {count}"),
         });
     }
     Ok(count as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::package::{EngineGeneration, PackageHeader, PACKAGE_FILE_TAG};
+
+    fn test_pkg(version: i32, reverse_bytes: bool) -> Package {
+        Package {
+            header: PackageHeader {
+                tag: PACKAGE_FILE_TAG,
+                generation: EngineGeneration::Ue3,
+                version,
+                licensee_version: 0,
+                legacy_file_version: 0,
+                file_version_ue4: 0,
+                file_version_ue5: 0,
+                total_header_size: 0,
+                custom_versions: Vec::new(),
+                folder_name: "None".into(),
+                package_flags: 0,
+                name_count: 0,
+                name_offset: 0,
+                export_count: 0,
+                export_offset: 0,
+                import_count: 0,
+                import_offset: 0,
+                depends_offset: None,
+                guid: None,
+                generations: Vec::new(),
+                engine_version: None,
+                cooker_version: None,
+                compression_flags: None,
+                compressed_chunks: Vec::new(),
+                bulk_data_start_offset: 0,
+                soft_object_path_count: 0,
+                unversioned: false,
+            },
+            names: Vec::new(),
+            imports: Vec::new(),
+            exports: Vec::new(),
+            reverse_bytes,
+            source_dir: None,
+        }
+    }
+
+    #[test]
+    fn reads_v806_multi_size_index_buffers_16_and_32_bit() {
+        let pkg = test_pkg(845, false);
+
+        // 2-byte item_size
+        let mut b16 = Vec::new();
+        b16.extend_from_slice(&0i32.to_le_bytes()); // f0
+        b16.push(2); // item_size = 2
+        b16.extend_from_slice(&2i32.to_le_bytes()); // BulkSerialize ElementSize
+        b16.extend_from_slice(&3i32.to_le_bytes()); // count
+        for idx in [10u16, 20, 30] {
+            b16.extend_from_slice(&idx.to_le_bytes());
+        }
+        let mut r16 = PkgReader::new(&b16, &pkg);
+        assert_eq!(read_skel_index_buffer(&mut r16).unwrap(), vec![10, 20, 30]);
+
+        // 4-byte item_size
+        let mut b32 = Vec::new();
+        b32.extend_from_slice(&0i32.to_le_bytes()); // f0
+        b32.push(4); // item_size = 4
+        b32.extend_from_slice(&4i32.to_le_bytes()); // BulkSerialize ElementSize
+        b32.extend_from_slice(&3i32.to_le_bytes()); // count
+        for idx in [100_000u32, 200_000, 300_000] {
+            b32.extend_from_slice(&idx.to_le_bytes());
+        }
+        let mut r32 = PkgReader::new(&b32, &pkg);
+        assert_eq!(
+            read_skel_index_buffer(&mut r32).unwrap(),
+            vec![100_000, 200_000, 300_000]
+        );
+    }
+
+    #[test]
+    fn unpacks_fvector_interval_fixed32_gpu() {
+        let ext = crate::package::primitives::FVector {
+            x: 100.0,
+            y: 200.0,
+            z: 50.0,
+        };
+        let orig = crate::package::primitives::FVector {
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+        };
+        // X = 1023 (bits 0..10), Y = -1023 (bits 11..21), Z = 511 (bits 22..31)
+        let x_bits = 1023u32 & 0x7FF;
+        let y_bits = ((-1023i32) as u32) & 0x7FF;
+        let z_bits = 511u32 & 0x3FF;
+        let raw = x_bits | (y_bits << 11) | (z_bits << 22);
+        let v = unpack_gpu_pos(raw, ext, orig);
+        assert!((v.x - 101.0).abs() < 1e-4);
+        assert!((v.y - (-198.0)).abs() < 1e-4);
+        assert!((v.z - 53.0).abs() < 1e-4);
+    }
 }

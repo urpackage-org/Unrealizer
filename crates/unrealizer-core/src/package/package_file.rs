@@ -115,6 +115,18 @@ impl Package {
         self.reverse_bytes && self.header.version == 514 && self.header.licensee_version == 0
     }
 
+    /// True when this package is a verified big-endian Xbox 360 UE3 package
+    /// (Gears of War 1 `v374`, UT3 `v514`, Gears of War 2 `v533..539`,
+    /// Gears of War 3 `v719`, Gears of War: Judgment `v845` at
+    /// `licensee_version == 0`), avoiding PS3 packages whose linear textures
+    /// would be mis-untiled.
+    pub fn is_xbox360_ue3(&self) -> bool {
+        self.reverse_bytes
+            && self.header.generation == EngineGeneration::Ue3
+            && self.header.licensee_version == 0
+            && matches!(self.header.version, 374 | 514 | 533..=539 | 719 | 845)
+    }
+
     /// Reads a package's bytes from disk. If `path` has a UE4/5-style
     /// companion `.uexp` file (same stem, `.uexp` extension) sitting next to
     /// it, the two are concatenated, matching the format's own offset
@@ -135,9 +147,43 @@ impl Package {
     }
 
     /// Reconstructs a flat, uncompressed UE3 package buffer when `data` is
-    /// stored with `PKG_StoreCompressed` and non-empty `compressed_chunks`.
+    /// wrapped in a whole-file `FCompressedChunkHeader` stream (Gears 2/3/Judgment
+    /// Xbox 360 `Core.xxx`/`Engine.xxx`/`Startup.xxx` appearing as `BE v0/2`)
+    /// or stored with `PKG_StoreCompressed` and non-empty `compressed_chunks`.
     /// Uncompressed or non-UE3 packages are returned unchanged without copying.
-    pub fn decompress_if_compressed(data: Vec<u8>) -> Result<Vec<u8>> {
+    pub fn decompress_if_compressed(mut data: Vec<u8>) -> Result<Vec<u8>> {
+        if let Some((endianness, sum_u, codecs)) = detect_whole_file_chunk_stream(&data) {
+            if sum_u <= 0 || (sum_u as usize) > MAX_DECOMPRESSED_PACKAGE_SIZE {
+                return Err(ParseError::InvalidData {
+                    offset: 12,
+                    message: format!("implausible whole-file UE3 chunk size {sum_u}"),
+                });
+            }
+            let expected = sum_u as usize;
+            let mut first_err = None;
+            let mut unwrapped = None;
+            for codec in codecs {
+                match compression::decompress_ue3_chunk(&data, expected, codec, endianness) {
+                    Ok(decoded) if starts_with_package_tag(&decoded) => {
+                        unwrapped = Some(decoded);
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                }
+            }
+            match unwrapped {
+                Some(decoded) => data = decoded,
+                None => {
+                    return Err(first_err.unwrap_or(ParseError::UnsupportedCompression {
+                        codec: "unknown whole-file UE3 chunk compression",
+                    }));
+                }
+            }
+        }
+
         let mut r = BinaryReader::new(&data);
         let Ok((header, patch)) = PackageHeader::parse_with_offsets(&mut r) else {
             return Ok(data);
@@ -309,6 +355,52 @@ impl Package {
         })?;
         compression::decompress(codec, bytes, chunk.uncompressed_size.max(0) as usize)
     }
+}
+
+fn starts_with_package_tag(data: &[u8]) -> bool {
+    let Some(bytes) = data.get(..4) else {
+        return false;
+    };
+    let raw: [u8; 4] = bytes.try_into().unwrap();
+    u32::from_le_bytes(raw) == crate::package::header::PACKAGE_FILE_TAG
+        || u32::from_be_bytes(raw) == crate::package::header::PACKAGE_FILE_TAG
+}
+
+fn detect_whole_file_chunk_stream(data: &[u8]) -> Option<(Endianness, i32, [CompressionCodec; 3])> {
+    if data.len() < 16 {
+        return None;
+    }
+    let tag_bytes: [u8; 4] = data[0..4].try_into().unwrap();
+    let bsz_bytes: [u8; 4] = data[4..8].try_into().unwrap();
+    let sum_bytes: [u8; 4] = data[12..16].try_into().unwrap();
+    let pkg_tag = crate::package::header::PACKAGE_FILE_TAG;
+    if u32::from_be_bytes(tag_bytes) == pkg_tag
+        && matches!(u32::from_be_bytes(bsz_bytes), 0x10000 | 0x20000)
+    {
+        return Some((
+            Endianness::Big,
+            i32::from_be_bytes(sum_bytes),
+            [
+                CompressionCodec::Lzx,
+                CompressionCodec::Zlib,
+                CompressionCodec::Lzo,
+            ],
+        ));
+    }
+    if u32::from_le_bytes(tag_bytes) == pkg_tag
+        && matches!(u32::from_le_bytes(bsz_bytes), 0x10000 | 0x20000)
+    {
+        return Some((
+            Endianness::Little,
+            i32::from_le_bytes(sum_bytes),
+            [
+                CompressionCodec::Lzo,
+                CompressionCodec::Zlib,
+                CompressionCodec::Lzx,
+            ],
+        ));
+    }
+    None
 }
 
 #[cfg(test)]
@@ -486,6 +578,64 @@ pub(crate) mod tests {
             assert_eq!(parsed.names.len(), 1);
             assert_eq!(parsed.names[0].name, "Core");
             assert_eq!(parsed.header.compressed_chunks.len(), 0);
+        }
+    }
+
+    #[test]
+    fn decompress_if_compressed_unwraps_whole_file_chunk_stream() {
+        use crate::package::header::PACKAGE_FILE_TAG;
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        for big_endian in [false, true] {
+            let enc_u32 = |v: u32| -> [u8; 4] {
+                if big_endian {
+                    v.to_be_bytes()
+                } else {
+                    v.to_le_bytes()
+                }
+            };
+            let enc_i32 = |v: i32| -> [u8; 4] {
+                if big_endian {
+                    v.to_be_bytes()
+                } else {
+                    v.to_le_bytes()
+                }
+            };
+
+            // Minimal valid UE3 package (0 names/exports/imports) wrapped inside a whole-file chunk.
+            let mut pkg = Vec::new();
+            pkg.extend_from_slice(&enc_u32(PACKAGE_FILE_TAG));
+            pkg.extend_from_slice(&enc_u32(512));
+            pkg.extend_from_slice(&enc_i32(64)); // headers_size
+            pkg.extend_from_slice(&enc_i32(0)); // folder_name
+            pkg.extend_from_slice(&enc_u32(0)); // package_flags
+            pkg.extend_from_slice(&enc_i32(0)); // name_count
+            pkg.extend_from_slice(&enc_i32(64)); // name_offset
+            pkg.extend_from_slice(&enc_i32(0)); // export_count
+            pkg.extend_from_slice(&enc_i32(64)); // export_offset
+            pkg.extend_from_slice(&enc_i32(0)); // import_count
+            pkg.extend_from_slice(&enc_i32(64)); // import_offset
+
+            let mut zw = ZlibEncoder::new(Vec::new(), Compression::fast());
+            zw.write_all(&pkg).unwrap();
+            let zbytes = zw.finish().unwrap();
+
+            let mut wrapped = Vec::new();
+            wrapped.extend_from_slice(&enc_u32(PACKAGE_FILE_TAG));
+            wrapped.extend_from_slice(&enc_u32(0x20000)); // block_size -> reads as BE v0/2
+            wrapped.extend_from_slice(&enc_i32(zbytes.len() as i32));
+            wrapped.extend_from_slice(&enc_i32(pkg.len() as i32));
+            wrapped.extend_from_slice(&enc_i32(zbytes.len() as i32));
+            wrapped.extend_from_slice(&enc_i32(pkg.len() as i32));
+            wrapped.extend_from_slice(&zbytes);
+            wrapped.extend_from_slice(&[0u8; 32]); // zero padding as seen in Core.xxx
+
+            let uncompressed = Package::decompress_if_compressed(wrapped).unwrap();
+            let parsed = Package::parse(&uncompressed).unwrap();
+            assert_eq!(parsed.reverse_bytes, big_endian);
+            assert_eq!(parsed.header.version, 512);
         }
     }
 }

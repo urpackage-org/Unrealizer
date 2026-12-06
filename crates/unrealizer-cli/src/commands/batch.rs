@@ -539,8 +539,19 @@ fn scan(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let entries =
-            std::fs::read_dir(&dir).with_context(|| format!("failed to read {}", dir.display()))?;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if dir != root => {
+                eprintln!(
+                    "warning: skipping unreadable directory {}: {e}",
+                    dir.display()
+                );
+                continue;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to read {}", dir.display()));
+            }
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             let Ok(kind) = entry.file_type() else {
@@ -1298,5 +1309,28 @@ mod tests {
         assert_eq!(safe_name("../evil"), ".._evil");
         assert_eq!(safe_name(".."), "unnamed");
         assert_eq!(safe_name(""), "unnamed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_skips_unreadable_subdirectory() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempBatchDir::new().unwrap();
+        let locked = tmp.path().join("Logs");
+        let good = tmp.path().join("Textures");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::create_dir_all(&good).unwrap();
+        let good_pkg = good.join("Test.utx");
+        std::fs::write(&good_pkg, b"").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&locked).is_ok() {
+            // Root or CAP_DAC_OVERRIDE bypasses mode 0000; skip meaningfully.
+            let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+            return;
+        }
+
+        let scanned = scan(tmp.path());
+        let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+        assert_eq!(scanned.unwrap(), vec![good_pkg]);
     }
 }

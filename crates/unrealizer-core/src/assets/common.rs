@@ -386,13 +386,39 @@ pub fn read_fbox(r: &mut PkgReader<'_>) -> Result<FBox> {
     r.read_fbox_raw()
 }
 
-/// Read an `FSphere` (center + radius; radius only for version > 61).
+/// True when the package uses the pre-v45 early UE1 `UObject::Serialize`
+/// layout (unconditional early `FStateFrame` and compact-index Object/Name
+/// properties despite `DataSize = 4`).
+pub fn is_ue1_legacy_uobject(pkg: &Package) -> bool {
+    pkg.header.generation == EngineGeneration::Ue1 && pkg.header.version < 45
+}
+
+/// True when the package appends two `ObjectRef` compact indices (`Parent`
+/// and `Group`) immediately after the `"None"` property terminator (`UE1`
+/// `version < 56`, e.g. `v35..v42` and `v55` `STrooper.utx`).
+pub fn has_ue1_post_none_parent_group(pkg: &Package) -> bool {
+    pkg.header.generation == EngineGeneration::Ue1 && pkg.header.version < 56
+}
+
+/// True when the package writes the 8-byte `UDatabase` `(Num, Max)` header
+/// at the start of every export before `FStateFrame` (UE1 `version < 40`,
+/// e.g. Unreal 0.88 `v35` and `v37`).
+pub fn is_ue1_early_udatabase(pkg: &Package) -> bool {
+    pkg.header.generation == EngineGeneration::Ue1 && pkg.header.version < 40
+}
+
+/// Read an `FSphere` (center + radius; radius for version > 61 or UE1 <= 40).
 pub fn read_fsphere(r: &mut PkgReader<'_>) -> Result<FSphere> {
     let center = r.read_fvector()?;
-    let radius = if r.version > 61 { r.read_f32()? } else { 0.0 };
+    let has_radius =
+        r.version > 61 || (r.pkg().header.generation == EngineGeneration::Ue1 && r.version <= 40);
+    let radius = if has_radius { r.read_f32()? } else { 0.0 };
     Ok(FSphere { center, radius })
 }
 
+const PROP_OBJECT: u8 = 5;
+const PROP_NAME: u8 = 6;
+const PROP_CLASS: u8 = 8;
 const PROP_STRUCT: u8 = 10;
 const PROP_BOOL: u8 = 3;
 const PROP_ARRAY: u8 = 9;
@@ -408,9 +434,15 @@ const PROP_ARRAY: u8 = 9;
 ///   1 Byte, 2 Int, 3 Bool, 4 Float, 5 Object, 6 Name, 7 String, 8 Class,
 ///   9 Array, 10 Struct, 11 Vector, 12 Rotator, 13 Str, 14 Map, 15 FixedArray.
 pub fn skip_property_list(r: &mut PkgReader<'_>, pkg: &Package) -> Result<()> {
+    let legacy_uobj = is_ue1_legacy_uobject(pkg);
+    let post_none_pg = has_ue1_post_none_parent_group(pkg);
     loop {
         let name = r.read_tag_name(pkg)?;
         if name.eq_ignore_ascii_case("none") {
+            if post_none_pg {
+                let _parent = r.read_compact_index()?;
+                let _group = r.read_compact_index()?;
+            }
             return Ok(());
         }
 
@@ -449,9 +481,11 @@ pub fn skip_property_list(r: &mut PkgReader<'_>, pkg: &Package) -> Result<()> {
             }
         }
 
-        // The bool value is stored inside the tag itself; everything else has a
-        // `DataSize`-byte payload.
-        if type_id != PROP_BOOL {
+        // Pre-v45 UE1 declares DataSize=4 for Object/Class/Name properties but
+        // writes a variable-length compact index on disk.
+        if legacy_uobj && matches!(type_id, PROP_OBJECT | PROP_CLASS | PROP_NAME) {
+            r.read_compact_index()?;
+        } else if type_id != PROP_BOOL {
             r.skip(data_size as u64)?;
         }
     }
@@ -527,7 +561,7 @@ pub fn read_property_list_ue12(r: &mut PkgReader<'_>, pkg: &Package) -> Result<V
 /// `struct_arrays` (arrays of tagged-list structs, e.g. StaticMesh
 /// `Materials`) are read by walking their elements, as are UE2 struct values
 /// (both only from v118 on, where structs other than Vector/Rotator/Color
-/// are tagged lists; older saves write them binary).
+/// are tagged lists; older saves and UT2003 pre-release v119/25 write them binary).
 ///
 /// The engine never uses a known property's `DataSize`, and UE2 writes it
 /// too small for containers of tagged lists: `FPropertyTag` counts the
@@ -543,13 +577,21 @@ pub fn read_property_list_ue12_struct_arrays(
     struct_arrays: &[&str],
 ) -> Result<Vec<Ue12Property>> {
     let int32_indices = pkg.header.uses_int32_indices();
+    let is_ut2003_prerelease = pkg.header.version < 120 && pkg.header.licensee_version == 25;
     let tagged_structs = pkg.header.generation == EngineGeneration::Ue2
         && pkg.header.version >= 118
+        && !is_ut2003_prerelease
         && !int32_indices;
+    let legacy_uobj = is_ue1_legacy_uobject(pkg);
+    let post_none_pg = has_ue1_post_none_parent_group(pkg);
     let mut props = Vec::new();
     loop {
         let name = r.read_tag_name(pkg)?;
         if name.eq_ignore_ascii_case("none") {
+            if post_none_pg {
+                let _parent = r.read_compact_index()?;
+                let _group = r.read_compact_index()?;
+            }
             return Ok(props);
         }
         let info = r.read_u8()?;
@@ -591,6 +633,12 @@ pub fn read_property_list_ue12_struct_arrays(
             && struct_arrays.iter().any(|n| n.eq_ignore_ascii_case(&name));
         let (value, bool_value) = if type_id == PROP_BOOL {
             (Vec::new(), is_array)
+        } else if legacy_uobj && matches!(type_id, PROP_OBJECT | PROP_CLASS | PROP_NAME) {
+            let start = r.pos();
+            r.read_compact_index()?;
+            let len = (r.pos() - start) as usize;
+            r.seek(start)?;
+            (r.read_bytes(len)?.to_vec(), false)
         } else {
             let size = ensure_count(data_size, "property size")?;
             let start = r.pos();
@@ -637,8 +685,17 @@ fn walk_tagged_value(r: &mut PkgReader<'_>, pkg: &Package, array: bool) -> Resul
 pub const RF_HAS_STACK: u64 = 0x0200_0000;
 
 /// Skip the UE1/UE2 `FStateFrame` that precedes the properties of an export
-/// with [`RF_HAS_STACK`] (UEViewer / SurrealEngine `UObject::Load`).
+/// with [`RF_HAS_STACK`] (UEViewer / SurrealEngine `UObject::Load`), or the
+/// unconditional pre-v45 UE1 `UObject` prefix (`v < 40` 8-byte `UDatabase`
+/// header + early `FStateFrame`).
 pub fn skip_state_frame(r: &mut PkgReader<'_>, export: &ExportEntry) -> Result<()> {
+    if is_ue1_legacy_uobject(r.pkg()) {
+        if is_ue1_early_udatabase(r.pkg()) {
+            let _num = r.read_i32()?;
+            let _max = r.read_i32()?;
+        }
+        return skip_legacy_state_frame(r);
+    }
     if export.flags & RF_HAS_STACK == 0 {
         return Ok(());
     }
@@ -654,6 +711,18 @@ pub fn skip_state_frame(r: &mut PkgReader<'_>, export: &ExportEntry) -> Result<(
             let _offset = r.read_compact_index()?;
         }
     }
+    Ok(())
+}
+
+/// Skip only the pre-v45 UE1 early `FStateFrame` (after any `< v40` 8-byte
+/// `UDatabase` header has already been read).
+pub fn skip_legacy_state_frame(r: &mut PkgReader<'_>) -> Result<()> {
+    let state_node = r.read_compact_index()?;
+    if state_node != 0 {
+        let _offset = r.read_i32()?;
+    }
+    let _node = r.read_compact_index()?;
+    let _probe_mask = (r.read_u32()?, r.read_u32()?); // QWORD
     Ok(())
 }
 
@@ -737,12 +806,29 @@ mod tests {
         assert_eq!((props[0].value.len(), props[1].value.len()), (8, 7));
         assert_eq!(props[2].as_i32(), Some(9));
 
-        // Before v118 structs are binary: DataSize is used as written.
+        // Before v120 (including v115 and UT2003 927 v119) structs are binary: DataSize is used as written.
         let mut old = p.clone();
         old.header.version = 115;
         let bytes = [3, 0x5A, 4, 2, 0xAA, 0xBB, 5, 0x22, 9, 0, 0, 0, 0];
         let props = read_property_list_ue12(&mut PkgReader::new(&bytes, &old), &old).unwrap();
         assert_eq!((props[0].value.len(), props[1].as_i32()), (2, Some(9)));
+
+        // Binary FStaticMeshMaterial at UT2003 927 (v119/25) must not be walked,
+        // while UC1 (v119/28) and standard v118+ keep tagged structs enabled.
+        let mut v119 = p.clone();
+        v119.header.version = 119;
+        v119.header.licensee_version = 25;
+        let bytes_119 = [1, 0x59, 3, 1, 1, 0x91, 5, 0x22, 9, 0, 0, 0, 0];
+        let props_119 = read_property_list_ue12_struct_arrays(
+            &mut PkgReader::new(&bytes_119, &v119),
+            &v119,
+            &["Materials"],
+        )
+        .unwrap();
+        assert_eq!(
+            (props_119[0].value.len(), props_119[1].as_i32()),
+            (3, Some(9))
+        );
     }
 
     #[test]
@@ -859,5 +945,74 @@ mod tests {
         let s62 = read_fsphere(&mut r62).unwrap();
         assert_eq!(r62.pos(), 16);
         assert_eq!(s62.radius, 9.0);
+
+        let ue1_40 = pkg(EngineGeneration::Ue1, 40);
+        let mut r40 = PkgReader::new(&bytes, &ue1_40);
+        let s40 = read_fsphere(&mut r40).unwrap();
+        assert_eq!(r40.pos(), 16);
+        assert_eq!(s40.radius, 9.0);
+
+        let ue1_42 = pkg(EngineGeneration::Ue1, 42);
+        let mut r42 = PkgReader::new(&bytes, &ue1_42);
+        let s42 = read_fsphere(&mut r42).unwrap();
+        assert_eq!(r42.pos(), 12);
+        assert_eq!(s42.radius, 0.0);
+    }
+
+    #[test]
+    fn ue1_legacy_uobject_prefix_and_compact_object_prop() {
+        let mut p35 = pkg(EngineGeneration::Ue1, 35);
+        p35.names = ["None", "Palette", "Mask"]
+            .into_iter()
+            .map(|s| crate::package::NameTableEntry {
+                name: s.into(),
+                ..Default::default()
+            })
+            .collect();
+        let exp = ExportEntry {
+            class: ObjectRef::Null,
+            super_field: ObjectRef::Null,
+            archetype: ObjectRef::Null,
+            outer: ObjectRef::Null,
+            object_name: "Tex0".into(),
+            flags: 0x000F_0004,
+            serial_size: 0,
+            serial_offset: 0,
+        };
+        // v35: 8B UDatabase(0,0), state_node=-1 + offset=0, node=0, probe_mask=u64::MAX
+        // then Palette(1) type=5 DataSize=4(tag) ci=17, None(0), Parent=0, Group=2(Mask), tail=0xAB
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0i32.to_le_bytes());
+        bytes.extend_from_slice(&0i32.to_le_bytes());
+        bytes.push(0x81); // state_node = -1
+        bytes.extend_from_slice(&0i32.to_le_bytes());
+        bytes.push(0x00); // node = 0
+        bytes.extend_from_slice(&u64::MAX.to_le_bytes());
+        bytes.extend_from_slice(&[1, 0x25, 17, 0, 0, 2, 0xAB]);
+
+        let mut r = PkgReader::new(&bytes, &p35);
+        skip_state_frame(&mut r, &exp).unwrap();
+        let props = read_property_list_ue12(&mut r, &p35).unwrap();
+        assert_eq!(props.len(), 1);
+        assert_eq!(props[0].name, "Palette");
+        assert_eq!(props[0].as_object(), Some(ObjectRef::from_raw(17)));
+        assert_eq!(r.read_u8().unwrap(), 0xAB);
+    }
+
+    #[test]
+    fn ue1_v55_skips_post_none_parent_and_group() {
+        let mut p55 = pkg(EngineGeneration::Ue1, 55);
+        p55.names = ["None"]
+            .into_iter()
+            .map(|s| crate::package::NameTableEntry {
+                name: s.into(),
+                ..Default::default()
+            })
+            .collect();
+        // v55/0 writes None(0) followed by Parent(0) and Group(0) compact indices.
+        let bytes = [0u8, 0u8, 0u8, 0xCCu8];
+        let mut r = PkgReader::new(&bytes, &p55);
+        skip_property_list(&mut r, &p55).unwrap();
+        assert_eq!(r.read_u8().unwrap(), 0xCC);
     }
 }

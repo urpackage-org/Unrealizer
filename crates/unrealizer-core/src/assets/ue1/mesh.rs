@@ -4,12 +4,12 @@
 
 use std::collections::HashMap;
 
-use crate::assets::common::{export_reader, PkgReader};
+use crate::assets::common::{export_reader, safe_vec_capacity, skip_state_frame, PkgReader};
 use crate::error::{ParseError, Result};
 use crate::ir::{
     IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrSkeleton, IrVertex,
 };
-use crate::package::{ExportEntry, Package};
+use crate::package::{EngineGeneration, ExportEntry, Package};
 
 use super::{
     ensure_count, read_fbox, read_fname_text, read_fsphere, read_lazy_count, read_object_ref,
@@ -49,6 +49,23 @@ struct RawBoneInfluence {
     bone_weight: u16,
 }
 
+/// Legend Unreal II 2000 (`v68/7+`, `v69/15+`) inserts an extra compact index
+/// after each `FMeshAnimSeq` group name in both mesh and animation sequences.
+pub(super) fn is_u2_2000_anim_seq(pkg: &Package) -> bool {
+    pkg.header.generation == EngineGeneration::Ue1
+        && ((pkg.header.version == 68 && pkg.header.licensee_version >= 7)
+            || (pkg.header.version == 69 && pkg.header.licensee_version >= 15))
+}
+
+/// Early UE2 `USkeletalMesh` Version `<= 1` stored in UE1-versioned packages:
+/// Unreal II E3A (`v83/635+`) and UTX builds (`v88..=94/4..=14`).
+fn is_early_ue2_skeletal_mesh(pkg: &Package) -> bool {
+    pkg.header.generation == EngineGeneration::Ue1
+        && ((pkg.header.version == 83 && pkg.header.licensee_version >= 635)
+            || (matches!(pkg.header.version, 88..=94)
+                && matches!(pkg.header.licensee_version, 4..=14)))
+}
+
 /// Parse a UE1 `USkeletalMesh` export into IR, returning the mesh and the
 /// package index of its referenced `UMeshAnimation` (0 = none).
 pub(super) fn parse_skeletal_mesh(
@@ -56,7 +73,11 @@ pub(super) fn parse_skeletal_mesh(
     export: &ExportEntry,
     data: &[u8],
 ) -> Result<(IrSkeletalMesh, i32)> {
+    if is_early_ue2_skeletal_mesh(pkg) {
+        return parse_early_ue2_skeletal_mesh(pkg, export, data);
+    }
     let mut r = export_reader(pkg, export, data)?;
+    skip_state_frame(&mut r, export)?;
     let base = read_mesh_base(&mut r, pkg, true)?;
     let textures = base.textures;
     let faces = base.faces;
@@ -68,7 +89,7 @@ pub(super) fn parse_skeletal_mesh(
     let wedge2_count = r.read_array_count()?;
     skip_fixed(&mut r, wedge2_count, 10)?; // FMeshWedge = u16 + 2 * f32 (discarded)
     let points_count = ensure_count(r.read_array_count()?, "points")?;
-    let mut points = Vec::with_capacity(points_count);
+    let mut points = Vec::with_capacity(safe_vec_capacity(points_count, r.remaining(), 12));
     for _ in 0..points_count {
         points.push(r.read_fvector()?);
     }
@@ -89,14 +110,44 @@ pub(super) fn parse_skeletal_mesh(
 
     let skeleton = build_skeleton(bones)?;
     let influences = build_influences(&bone_weight_idx, &bone_weights, points.len())?;
+    let wedge_uvs: Vec<(usize, [f32; 2])> = wedges
+        .iter()
+        .map(|w| {
+            (
+                w.i_vertex as usize + special_verts as usize,
+                [w.u as f32 / 255.0, w.v as f32 / 255.0],
+            )
+        })
+        .collect();
+    let mesh = assemble_skeletal_mesh(
+        &export.object_name,
+        skeleton,
+        &points,
+        &wedge_uvs,
+        &faces,
+        &influences,
+        &materials,
+        &textures,
+    );
+    Ok((mesh, animation_ref))
+}
 
-    // One render vertex per wedge (UEViewer ConvertWedges).
-    let mut mesh = IrSkeletalMesh::new(export.object_name.clone());
+#[allow(clippy::too_many_arguments)]
+fn assemble_skeletal_mesh(
+    name: &str,
+    skeleton: IrSkeleton,
+    points: &[crate::package::primitives::FVector],
+    wedge_uvs: &[(usize, [f32; 2])],
+    faces: &[RawFace],
+    influences: &[Vec<(usize, f32)>],
+    materials: &[RawMaterial],
+    textures: &[i32],
+) -> IrSkeletalMesh {
+    let mut mesh = IrSkeletalMesh::new(name.to_string());
     mesh.skeleton = skeleton;
-    for w in &wedges {
-        let point_index = w.i_vertex as usize + special_verts as usize;
+    for &(point_index, uv) in wedge_uvs {
         let p = points.get(point_index).copied().unwrap_or_default();
-        let mut vertex = IrVertex::new([p.x, p.y, p.z], [w.u as f32 / 255.0, w.v as f32 / 255.0]);
+        let mut vertex = IrVertex::new([p.x, p.y, p.z], uv);
         if let Some(infs) = influences.get(point_index) {
             for &(bone, weight) in infs {
                 vertex.influences.push(IrInfluence {
@@ -111,7 +162,7 @@ pub(super) fn parse_skeletal_mesh(
     // Indices + sections grouped by material slot (mirror flips wedge[0]/[1]).
     let mut by_material: HashMap<u16, Vec<u32>> = HashMap::new();
     let mut order: Vec<u16> = Vec::new();
-    for face in &faces {
+    for face in faces {
         let slot = by_material.entry(face.material_index).or_insert_with(|| {
             order.push(face.material_index);
             Vec::new()
@@ -143,6 +194,103 @@ pub(super) fn parse_skeletal_mesh(
         })
         .collect();
 
+    mesh
+}
+
+/// Early-UE2 `USkeletalMesh` Version `<= 1` (`UpgradeMesh()`): omits `ULodMesh::Version`
+/// and rebuilds skin geometry from `Points2`, float-UV `Wedges`, `Faces`, and weight tables.
+fn parse_early_ue2_skeletal_mesh(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+) -> Result<(IrSkeletalMesh, i32)> {
+    let mut r = export_reader(pkg, export, data)?;
+    skip_state_frame(&mut r, export)?;
+    skip_property_list(&mut r, pkg)?;
+    let _bbox = read_fbox(&mut r)?;
+    let _sphere = read_fsphere(&mut r)?;
+
+    // ULodMesh v0 (no Version int32 before VertexCount).
+    let _vertex_count = r.read_i32()?;
+    let verts_count = r.read_array_count()?;
+    skip_fixed(&mut r, verts_count, 4)?;
+    let tri2_count = r.read_array_count()?;
+    skip_fixed(&mut r, tri2_count, 16)?;
+    let textures = read_object_ref_array(&mut r)?;
+    let _mesh_scale = r.read_fvector()?;
+    let _mesh_origin = r.read_fvector()?;
+    skip_fixed(&mut r, 1, 12)?; // RotOrigin
+    let cpt = r.read_array_count()?;
+    skip_fixed(&mut r, cpt, 2)?;
+    let fl = r.read_array_count()?;
+    skip_fixed(&mut r, fl, 2)?;
+    let faces = read_faces(&mut r)?;
+    let cwt = r.read_array_count()?;
+    skip_fixed(&mut r, cwt, 2)?;
+    let float_wedges = read_float_wedges(&mut r)?;
+    let materials = read_early_ue2_materials(&mut r, pkg.header.version >= 88)?;
+    skip_fixed(&mut r, 6, 4)?; // MeshScaleMax..LODZDisplace
+    if pkg.header.version >= 88 {
+        let sf = r.read_array_count()?;
+        skip_fixed(&mut r, sf, 26)?;
+        let sv = r.read_array_count()?;
+        skip_fixed(&mut r, sv, 2)?;
+    }
+
+    let points_count = ensure_count(r.read_array_count()?, "points2")?;
+    let mut points = Vec::with_capacity(safe_vec_capacity(points_count, r.remaining(), 12));
+    for _ in 0..points_count {
+        let mut p = r.read_fvector()?;
+        p.x = -p.x;
+        points.push(p);
+    }
+    let bones = read_ref_skeleton(&mut r, pkg)?;
+    let skeleton = build_skeleton(bones)?;
+
+    let (animation_ref, influences) = if pkg.header.version == 83 {
+        let bone_weight_idx = read_bone_inf_index_array(&mut r)?;
+        let bone_weights = read_bone_influence_array(&mut r)?;
+        let anim_ref = if r.remaining() > 0 {
+            read_object_ref(&mut r)?
+        } else {
+            0
+        };
+        (
+            anim_ref,
+            build_influences(&bone_weight_idx, &bone_weights, points.len())?,
+        )
+    } else {
+        let anim_ref = read_object_ref(&mut r)?;
+        let _skeletal_depth = r.read_i32()?;
+        let weight_indices = read_vweight_indices(&mut r)?;
+        let bone_influences = read_vbone_influences(&mut r)?;
+        (
+            anim_ref,
+            build_upgrade_influences(&weight_indices, &bone_influences, points.len())?,
+        )
+    };
+
+    // E3A v83/763 writes 0..255 coordinates inside f32 wedge UVs; v88+ writes 0..1.
+    let uv_scale = if pkg.header.version == 83 {
+        1.0 / 255.0
+    } else {
+        1.0
+    };
+    let wedge_uvs: Vec<(usize, [f32; 2])> = float_wedges
+        .into_iter()
+        .map(|(v, u, v_coord)| (v as usize, [u * uv_scale, v_coord * uv_scale]))
+        .collect();
+
+    let mesh = assemble_skeletal_mesh(
+        &export.object_name,
+        skeleton,
+        &points,
+        &wedge_uvs,
+        &faces,
+        &influences,
+        &materials,
+        &textures,
+    );
     Ok((mesh, animation_ref))
 }
 
@@ -196,12 +344,12 @@ pub(super) fn read_mesh_base(r: &mut PkgReader<'_>, pkg: &Package, lod: bool) ->
     let _bounding_sphere = read_fsphere(r)?;
 
     let vert_count = ensure_count(read_lazy_count(r)?, "verts")?;
-    let mut verts = Vec::with_capacity(vert_count);
+    let mut verts = Vec::with_capacity(safe_vec_capacity(vert_count, r.remaining(), 4));
     for _ in 0..vert_count {
         verts.push(r.read_u32()?);
     }
     let tri_count = ensure_count(read_lazy_count(r)?, "tris")?;
-    let mut tris = Vec::with_capacity(tri_count);
+    let mut tris = Vec::with_capacity(safe_vec_capacity(tri_count, r.remaining(), 20));
     for _ in 0..tri_count {
         let i_vertex = [r.read_u16()?, r.read_u16()?, r.read_u16()?];
         let mut uv = [[0u8; 2]; 3];
@@ -292,12 +440,58 @@ pub(super) fn read_mesh_base(r: &mut PkgReader<'_>, pkg: &Package, lod: bool) ->
     // RemapAnimVerts: frames were stored with `old_frame_verts` per frame and
     // need reordering into `frame_verts` per frame (UEViewer RemapVerts).
     if !remap_anim_verts.is_empty() && !base.verts.is_empty() {
-        let frame_verts = base.frame_verts.max(0) as usize;
-        let old = old_frame_verts.max(0) as usize;
-        let mut remapped = Vec::with_capacity(frame_verts * base.anim_frames.max(0) as usize);
-        for frame in 0..base.anim_frames.max(0) as usize {
+        let frame_verts =
+            usize::try_from(base.frame_verts).map_err(|_| ParseError::InvalidData {
+                offset: r.pos(),
+                message: format!("negative frame_verts {}", base.frame_verts),
+            })?;
+        let anim_frames =
+            usize::try_from(base.anim_frames).map_err(|_| ParseError::InvalidData {
+                offset: r.pos(),
+                message: format!("negative anim_frames {}", base.anim_frames),
+            })?;
+        let old = usize::try_from(old_frame_verts).map_err(|_| ParseError::InvalidData {
+            offset: r.pos(),
+            message: format!("negative old_frame_verts {old_frame_verts}"),
+        })?;
+        let total = frame_verts
+            .checked_mul(anim_frames)
+            .filter(|&n| n <= 4_000_000)
+            .ok_or_else(|| ParseError::InvalidData {
+                offset: r.pos(),
+                message: format!(
+                    "implausible RemapAnimVerts dimensions {frame_verts}x{anim_frames}"
+                ),
+            })?;
+        if anim_frames > 0 && frame_verts > remap_anim_verts.len() {
+            return Err(ParseError::InvalidData {
+                offset: r.pos(),
+                message: format!(
+                    "RemapAnimVerts map length {} < frame_verts {frame_verts}",
+                    remap_anim_verts.len()
+                ),
+            });
+        }
+        if anim_frames > 0
+            && frame_verts > 0
+            && (anim_frames - 1)
+                .checked_mul(old)
+                .map_or(true, |last_base| last_base >= base.verts.len())
+        {
+            return Err(ParseError::InvalidData {
+                offset: r.pos(),
+                message: format!(
+                    "RemapAnimVerts frame stride {old}x{anim_frames} exceeds verts ({})",
+                    base.verts.len()
+                ),
+            });
+        }
+        let mut remapped = Vec::with_capacity(total.min(65_536));
+        for frame in 0..anim_frames {
             for k in 0..frame_verts {
-                let src = frame * old + *remap_anim_verts.get(k).unwrap_or(&0) as usize;
+                let src = frame
+                    .saturating_mul(old)
+                    .saturating_add(remap_anim_verts[k] as usize);
                 remapped.push(*base.verts.get(src).ok_or_else(|| ParseError::InvalidData {
                     offset: r.pos(),
                     message: format!("RemapAnimVerts index {src} out of range"),
@@ -515,10 +709,15 @@ fn read_dreamcast_lod_tail(r: &mut PkgReader<'_>, base: &mut MeshBase) -> Result
 
 fn read_anim_seqs(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<RawAnimSeq>> {
     let count = ensure_count(r.read_array_count()?, "anim seqs")?;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(safe_vec_capacity(count, r.remaining(), 14));
+    let u2_2000_extra_seq_byte = is_u2_2000_anim_seq(pkg);
     for _ in 0..count {
         let name = read_fname_text(r, pkg)?;
         let _group = read_fname_text(r, pkg)?; // UE1 stores a single group FName
+        if u2_2000_extra_seq_byte {
+            // Legend Unreal II 2000 prototypes (`v68/7+`, `v69/15+`) write one extra compact index after Group.
+            let _extra = r.read_compact_index()?;
+        }
         let start_frame = r.read_i32()?;
         let num_frames = r.read_i32()?;
         let notify_count = ensure_count(r.read_array_count()?, "notifies")?;
@@ -539,7 +738,7 @@ fn read_anim_seqs(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<RawAnimSeq
 
 fn read_object_ref_array(r: &mut PkgReader<'_>) -> Result<Vec<i32>> {
     let count = ensure_count(r.read_array_count()?, "textures")?;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(safe_vec_capacity(count, r.remaining(), 1));
     for _ in 0..count {
         out.push(read_object_ref(r)?);
     }
@@ -548,7 +747,7 @@ fn read_object_ref_array(r: &mut PkgReader<'_>) -> Result<Vec<i32>> {
 
 fn read_u16_array(r: &mut PkgReader<'_>) -> Result<Vec<u16>> {
     let count = ensure_count(r.read_array_count()?, "u16 array")?;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(safe_vec_capacity(count, r.remaining(), 2));
     for _ in 0..count {
         out.push(r.read_u16()?);
     }
@@ -557,7 +756,7 @@ fn read_u16_array(r: &mut PkgReader<'_>) -> Result<Vec<u16>> {
 
 fn read_faces(r: &mut PkgReader<'_>) -> Result<Vec<RawFace>> {
     let count = ensure_count(r.read_array_count()?, "faces")?;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(safe_vec_capacity(count, r.remaining(), 8));
     for _ in 0..count {
         out.push(RawFace {
             i_wedge: [r.read_u16()?, r.read_u16()?, r.read_u16()?],
@@ -569,7 +768,7 @@ fn read_faces(r: &mut PkgReader<'_>) -> Result<Vec<RawFace>> {
 
 fn read_wedges(r: &mut PkgReader<'_>) -> Result<Vec<RawWedge>> {
     let count = ensure_count(r.read_array_count()?, "wedges")?;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(safe_vec_capacity(count, r.remaining(), 4));
     for _ in 0..count {
         out.push(RawWedge {
             i_vertex: r.read_u16()?,
@@ -582,7 +781,7 @@ fn read_wedges(r: &mut PkgReader<'_>) -> Result<Vec<RawWedge>> {
 
 fn read_materials(r: &mut PkgReader<'_>) -> Result<Vec<RawMaterial>> {
     let count = ensure_count(r.read_array_count()?, "materials")?;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(safe_vec_capacity(count, r.remaining(), 8));
     for _ in 0..count {
         out.push(RawMaterial {
             poly_flags: r.read_u32()?,
@@ -594,7 +793,7 @@ fn read_materials(r: &mut PkgReader<'_>) -> Result<Vec<RawMaterial>> {
 
 fn read_ref_skeleton(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<IrBone>> {
     let count = ensure_count(r.read_array_count()?, "ref skeleton")?;
-    let mut bones = Vec::with_capacity(count);
+    let mut bones = Vec::with_capacity(safe_vec_capacity(count, r.remaining(), 53));
     for i in 0..count {
         let name = read_fname_text(r, pkg)?;
         let _flags = r.read_u32()?;
@@ -623,7 +822,7 @@ fn read_ref_skeleton(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<IrBone>
 
 fn read_bone_inf_index_array(r: &mut PkgReader<'_>) -> Result<Vec<RawBoneInfIndex>> {
     let count = ensure_count(r.read_array_count()?, "bone inf index")?;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(safe_vec_capacity(count, r.remaining(), 8));
     for _ in 0..count {
         out.push(RawBoneInfIndex {
             weight_index: r.read_u16()?,
@@ -637,7 +836,7 @@ fn read_bone_inf_index_array(r: &mut PkgReader<'_>) -> Result<Vec<RawBoneInfInde
 
 fn read_bone_influence_array(r: &mut PkgReader<'_>) -> Result<Vec<RawBoneInfluence>> {
     let count = ensure_count(r.read_array_count()?, "bone influences")?;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(safe_vec_capacity(count, r.remaining(), 4));
     for _ in 0..count {
         out.push(RawBoneInfluence {
             point_index: r.read_u16()?,
@@ -676,6 +875,81 @@ fn build_influences(
             let point = w.point_index as usize;
             if point < point_count {
                 out[point].push((bone, w.bone_weight as f32 / 65535.0));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn read_float_wedges(r: &mut PkgReader<'_>) -> Result<Vec<(u16, f32, f32)>> {
+    let count = ensure_count(r.read_array_count()?, "wedges")?;
+    let mut out = Vec::with_capacity(safe_vec_capacity(count, r.remaining(), 10));
+    for _ in 0..count {
+        out.push((r.read_u16()?, r.read_f32()?, r.read_f32()?));
+    }
+    Ok(out)
+}
+
+fn read_early_ue2_materials(r: &mut PkgReader<'_>, has_pad: bool) -> Result<Vec<RawMaterial>> {
+    let item_size = if has_pad { 12 } else { 8 };
+    let count = ensure_count(r.read_array_count()?, "materials")?;
+    let mut out = Vec::with_capacity(safe_vec_capacity(count, r.remaining(), item_size));
+    for _ in 0..count {
+        let poly_flags = r.read_u32()?;
+        let texture_index = r.read_i32()?;
+        if has_pad {
+            let _pad = r.read_u32()?;
+        }
+        out.push(RawMaterial {
+            poly_flags,
+            texture_index,
+        });
+    }
+    Ok(out)
+}
+
+fn read_vweight_indices(r: &mut PkgReader<'_>) -> Result<Vec<(Vec<u16>, i32)>> {
+    let count = ensure_count(r.read_array_count()?, "weight indices")?;
+    let mut out = Vec::with_capacity(safe_vec_capacity(count, r.remaining(), 5));
+    for _ in 0..count {
+        let indices = read_u16_array(r)?;
+        let start = r.read_i32()?;
+        out.push((indices, start));
+    }
+    Ok(out)
+}
+
+fn read_vbone_influences(r: &mut PkgReader<'_>) -> Result<Vec<(u16, u16)>> {
+    let count = ensure_count(r.read_array_count()?, "bone influences")?;
+    let mut out = Vec::with_capacity(safe_vec_capacity(count, r.remaining(), 4));
+    for _ in 0..count {
+        out.push((r.read_u16()?, r.read_u16()?));
+    }
+    Ok(out)
+}
+
+fn build_upgrade_influences(
+    weight_indices: &[(Vec<u16>, i32)],
+    bone_influences: &[(u16, u16)],
+    point_count: usize,
+) -> Result<Vec<Vec<(usize, f32)>>> {
+    let mut out = vec![Vec::new(); point_count];
+    for (i, (point_indices, start_inf)) in weight_indices.iter().enumerate() {
+        let mut idx = (*start_inf).max(0) as usize;
+        for &point in point_indices {
+            let pt = point as usize;
+            for _ in 0..=i {
+                let &(bone_weight, bone_index) =
+                    bone_influences
+                        .get(idx)
+                        .ok_or_else(|| ParseError::InvalidData {
+                            offset: 0,
+                            message: format!("bone influence index {idx} out of range"),
+                        })?;
+                idx += 1;
+                if pt < point_count {
+                    out[pt].push((bone_index as usize, bone_weight as f32 / 65535.0));
+                }
             }
         }
     }
@@ -878,5 +1152,203 @@ mod tests {
         assert_eq!(out[0][1].0, 1);
         assert!((out[0][0].1 - (32768.0 / 65535.0)).abs() < 1e-4);
         assert!((out[0][1].1 - (32767.0 / 65535.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn u2_2000_v69_anim_seqs_skips_extra_byte_and_rejects_huge_remap() {
+        let mut pkg = dummy_ue1_v69();
+        pkg.header.licensee_version = 127;
+        pkg.names = vec![
+            crate::package::NameTableEntry {
+                name: "All".into(),
+                ..Default::default()
+            },
+            crate::package::NameTableEntry {
+                name: "None".into(),
+                ..Default::default()
+            },
+        ];
+
+        // 1 sequence: Name(0), Group(1), extra(0), StartFrame(0), NumFrames(151), Notifys(0), Rate(30.0)
+        let mut buf = Vec::new();
+        buf.extend(pack_compact_idx(1));
+        buf.extend(pack_compact_idx(0));
+        buf.extend(pack_compact_idx(1));
+        buf.extend(pack_compact_idx(0)); // extra v69/63+ byte
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        buf.extend_from_slice(&151i32.to_le_bytes());
+        buf.extend(pack_compact_idx(0));
+        buf.extend_from_slice(&30.0f32.to_le_bytes());
+        buf.push(0xAA);
+        let mut r = PkgReader::new(&buf, &pkg);
+        let seqs = read_anim_seqs(&mut r, &pkg).unwrap();
+        assert_eq!(seqs.len(), 1);
+        assert_eq!(seqs[0].name, "All");
+        assert_eq!(seqs[0].num_frames, 151);
+        assert_eq!(r.read_u8().unwrap(), 0xAA);
+
+        // Build a synthetic ULodMesh with huge frame_verts/anim_frames inside RemapAnimVerts
+        // and confirm read_mesh_base returns Err(InvalidData) instead of panicking on OOM.
+        let mut mb = Vec::new();
+        mb.extend(pack_compact_idx(1)); // None property (index 1 -> "None")
+        mb.extend_from_slice(&[0u8; 25]); // FBox
+        mb.extend_from_slice(&[0u8; 16]); // FSphere (v > 61)
+        mb.extend_from_slice(&0i32.to_le_bytes()); // verts skip_offset
+        mb.extend(pack_compact_idx(1)); // 1 vert
+        mb.extend_from_slice(&0u32.to_le_bytes());
+        mb.extend_from_slice(&0i32.to_le_bytes()); // tris skip_offset
+        mb.extend(pack_compact_idx(0)); // 0 tris
+        mb.extend(pack_compact_idx(0)); // 0 anim_seqs
+        mb.extend_from_slice(&0i32.to_le_bytes()); // connects skip
+        mb.extend(pack_compact_idx(0));
+        mb.extend_from_slice(&[0u8; 25 + 16]); // FBox + FSphere
+        mb.extend_from_slice(&0i32.to_le_bytes()); // vert_links skip
+        mb.extend(pack_compact_idx(0));
+        mb.extend(pack_compact_idx(0)); // textures
+        mb.extend(pack_compact_idx(0)); // boxes
+        mb.extend(pack_compact_idx(0)); // spheres
+        mb.extend_from_slice(&100_000i32.to_le_bytes()); // frame_verts (huge)
+        mb.extend_from_slice(&100_000i32.to_le_bytes()); // anim_frames (huge)
+        mb.extend_from_slice(&0u32.to_le_bytes()); // and_flags
+        mb.extend_from_slice(&0u32.to_le_bytes()); // or_flags
+        mb.extend_from_slice(&[0u8; 12 + 12 + 12 + 8]); // scale, origin, rot, cur_poly, cur_vert
+        mb.extend(pack_compact_idx(0)); // lod_count (v >= 66)
+        for _ in 0..5 {
+            mb.extend(pack_compact_idx(0)); // collapse_point, face_level, faces, collapse_wedge, wedges
+        }
+        mb.extend(pack_compact_idx(0)); // materials
+        mb.extend(pack_compact_idx(0)); // special_faces
+        mb.extend_from_slice(&[0u8; 8 + 24]); // model_verts, special_verts, 6 f32s
+        mb.extend(pack_compact_idx(1)); // remap_anim_verts = [0]
+        mb.extend_from_slice(&0u16.to_le_bytes());
+        mb.extend_from_slice(&1i32.to_le_bytes()); // old_frame_verts
+        let mut mr = PkgReader::new(&mb, &pkg);
+        let Err(err) = read_mesh_base(&mut mr, &pkg, true) else {
+            panic!("expected implausible RemapAnimVerts error");
+        };
+        assert!(
+            err.to_string()
+                .contains("implausible RemapAnimVerts dimensions"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn parses_early_ue2_skeletal_meshes_v83_and_v94() {
+        let write_vec3 = |buf: &mut Vec<u8>, v: [f32; 3]| {
+            for f in v {
+                buf.extend_from_slice(&f.to_le_bytes());
+            }
+        };
+        let build_pkg = |ver: i32, lic: i32| {
+            let mut p = dummy_ue1_v69();
+            p.header.version = ver;
+            p.header.licensee_version = lic;
+            p.names = ["None", "Root"]
+                .into_iter()
+                .map(|s| crate::package::NameTableEntry {
+                    name: s.into(),
+                    ..Default::default()
+                })
+                .collect();
+            p
+        };
+
+        let build_mesh_bytes = |ver: i32| {
+            let mut buf = Vec::new();
+            buf.push(0); // None prop
+            buf.extend_from_slice(&[0u8; 25 + 16]); // FBox + FSphere (v > 61 = 16B)
+            buf.extend_from_slice(&3i32.to_le_bytes()); // VertexCount
+            buf.push(0); // Verts
+            buf.push(0); // FMeshTri2
+            buf.extend(pack_compact_idx(1)); // Textures len = 1
+            buf.extend(pack_compact_idx(-1));
+            for _ in 0..3 {
+                write_vec3(&mut buf, [1.0, 1.0, 1.0]); // Scale, Origin, RotOrigin
+            }
+            buf.push(0); // CollapsePointThus
+            buf.push(0); // FaceLevel
+            buf.extend(pack_compact_idx(1)); // 1 Face
+            for w in [0u16, 1, 2, 0] {
+                buf.extend_from_slice(&w.to_le_bytes());
+            }
+            buf.push(0); // CollapseWedgeThus
+            buf.extend(pack_compact_idx(3)); // 3 Wedges
+            let uv = if ver == 83 { 255.0f32 } else { 1.0f32 };
+            for i in 0u16..3 {
+                buf.extend_from_slice(&i.to_le_bytes());
+                buf.extend_from_slice(&uv.to_le_bytes());
+                buf.extend_from_slice(&0.0f32.to_le_bytes());
+            }
+            buf.extend(pack_compact_idx(1)); // 1 Material
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&0i32.to_le_bytes());
+            if ver >= 88 {
+                buf.extend_from_slice(&0u32.to_le_bytes());
+            }
+            buf.extend_from_slice(&[0u8; 24]); // MeshScaleMax..LODZDisplace
+            if ver >= 88 {
+                buf.push(0); // SpecialFaces
+                buf.push(0); // SpecialVerts
+            }
+            buf.extend(pack_compact_idx(3)); // Points2
+            write_vec3(&mut buf, [1.0, 2.0, 3.0]);
+            write_vec3(&mut buf, [4.0, 5.0, 6.0]);
+            write_vec3(&mut buf, [7.0, 8.0, 9.0]);
+            buf.extend(pack_compact_idx(1)); // RefSkeleton (1 bone)
+            buf.extend(pack_compact_idx(1)); // "Root"
+            buf.extend_from_slice(&0u32.to_le_bytes()); // Flags
+            buf.extend_from_slice(&[0u8; 16 + 12 + 16 + 8]); // Quat + Pos + Len/Size + Children/Parent
+            if ver == 83 {
+                buf.extend(pack_compact_idx(1)); // BoneWeightIndices
+                buf.extend_from_slice(&0u16.to_le_bytes());
+                buf.extend_from_slice(&3u16.to_le_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                buf.extend(pack_compact_idx(3)); // BoneWeights
+                for pt in 0u16..3 {
+                    buf.extend_from_slice(&pt.to_le_bytes());
+                    buf.extend_from_slice(&u16::MAX.to_le_bytes());
+                }
+                buf.extend(pack_compact_idx(5)); // animation ref
+            } else {
+                buf.extend(pack_compact_idx(5)); // animation ref
+                buf.extend_from_slice(&1i32.to_le_bytes()); // SkeletalDepth
+                buf.extend(pack_compact_idx(1)); // WeightIndices (1 bucket)
+                buf.extend(pack_compact_idx(3)); // 3 points
+                for pt in 0u16..3 {
+                    buf.extend_from_slice(&pt.to_le_bytes());
+                }
+                buf.extend_from_slice(&0i32.to_le_bytes()); // start_bone_inf
+                buf.extend(pack_compact_idx(3)); // BoneInfluences
+                for _ in 0..3 {
+                    buf.extend_from_slice(&u16::MAX.to_le_bytes());
+                    buf.extend_from_slice(&0u16.to_le_bytes());
+                }
+            }
+            buf
+        };
+
+        for (ver, lic) in [(83, 763), (94, 14)] {
+            let pkg = build_pkg(ver, lic);
+            let bytes = build_mesh_bytes(ver);
+            let exp = ExportEntry {
+                class: crate::package::ObjectRef::Null,
+                super_field: crate::package::ObjectRef::Null,
+                archetype: crate::package::ObjectRef::Null,
+                outer: crate::package::ObjectRef::Null,
+                object_name: format!("Skel_{ver}"),
+                flags: 0,
+                serial_size: bytes.len() as i64,
+                serial_offset: 0,
+            };
+            let (mesh, anim_ref) = parse_skeletal_mesh(&pkg, &exp, &bytes).unwrap();
+            assert_eq!(anim_ref, 5);
+            assert_eq!(mesh.vertices.len(), 3);
+            assert_eq!(mesh.vertices[0].position, [-1.0, 2.0, 3.0]);
+            assert!((mesh.vertices[0].uv[0] - 1.0).abs() < 1e-6);
+            assert_eq!(mesh.vertices[0].influences[0].bone, 0);
+            assert!((mesh.vertices[0].influences[0].weight - 1.0).abs() < 1e-5);
+            assert_eq!(mesh.indices, vec![1, 0, 2]);
+        }
     }
 }

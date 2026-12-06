@@ -55,25 +55,33 @@ pub fn read_level_with_defaults(
         })?;
 
     let mut r = export_reader(pkg, level_export, data)?;
-    skip_state_frame(&mut r, level_export)?;
-    let _props = read_property_list_ue12(&mut r, pkg)?;
-
-    // ULevelBase: TTransArray<AActor*> (i32 count, i32 max), URL, then ULevel.
-    let count = ensure_count(r.read_i32()?, "actors")?;
-    let _max = r.read_i32()?;
-    let mut actor_refs = Vec::with_capacity(count.min(65_536));
-    for _ in 0..count {
-        actor_refs.push(ObjectRef::from_raw(r.read_compact_index()?));
+    // ULevelBase: TTransArray<AActor*> (i32 count, i32 max), URL (from v45+), then ULevel.
+    let actor_refs = if crate::assets::common::is_ue1_early_udatabase(pkg) {
+        let count = ensure_count(r.read_i32()?, "actors")?;
+        let _max = r.read_i32()?;
+        crate::assets::common::skip_legacy_state_frame(&mut r)?;
+        let _props = read_property_list_ue12(&mut r, pkg)?;
+        read_actor_refs(&mut r, count)?
+    } else {
+        skip_state_frame(&mut r, level_export)?;
+        let _props = read_property_list_ue12(&mut r, pkg)?;
+        let count = ensure_count(r.read_i32()?, "actors")?;
+        let _max = r.read_i32()?;
+        read_actor_refs(&mut r, count)?
+    };
+    // Pre-v45 UE1 `ULevel` (e.g. Unreal 0.88 / Feb 1998 beta v35..v42) has no FURL;
+    // the Model reference immediately follows the actor list.
+    if !crate::assets::common::is_ue1_legacy_uobject(pkg) {
+        for _ in 0..4 {
+            r.read_fstring()?; // Protocol, Host, Map, Portal
+        }
+        let options = ensure_count(r.read_compact_index()?, "url options")?;
+        for _ in 0..options {
+            r.read_fstring()?;
+        }
+        let _port = r.read_i32()?;
+        let _valid = r.read_i32()?;
     }
-    for _ in 0..4 {
-        r.read_fstring()?; // Protocol, Host, Map, Portal
-    }
-    let options = ensure_count(r.read_compact_index()?, "url options")?;
-    for _ in 0..options {
-        r.read_fstring()?;
-    }
-    let _port = r.read_i32()?;
-    let _valid = r.read_i32()?;
     let model = ObjectRef::from_raw(r.read_compact_index()?);
 
     let mut level = IrLevel {
@@ -108,6 +116,14 @@ pub fn read_level_with_defaults(
         }
     }
     Ok(level)
+}
+
+fn read_actor_refs(r: &mut PkgReader<'_>, count: usize) -> Result<Vec<ObjectRef>> {
+    let mut actor_refs = Vec::with_capacity(count.min(65_536));
+    for _ in 0..count {
+        actor_refs.push(ObjectRef::from_raw(r.read_compact_index()?));
+    }
+    Ok(actor_refs)
 }
 
 /// Read one actor's class, name and transform/visual properties: its class
@@ -544,63 +560,166 @@ pub fn read_model_polys(
     let mut r = export_reader(pkg, export, data)?;
     skip_state_frame(&mut r, export)?;
     let _props = read_property_list_ue12(&mut r, pkg)?;
-    // UPrimitive
-    let _bbox = read_fbox(&mut r)?;
-    let _sphere = read_fsphere(&mut r)?;
+    let after_props = r.pos();
 
     if pkg.header.generation == EngineGeneration::Ue1 && pkg.header.version <= 61 {
+        let _bbox = read_fbox(&mut r)?;
+        let _sphere = read_fsphere(&mut r)?;
         return read_legacy_model_polys(pkg, &mut r, data);
     }
 
-    let vectors = read_vector_array(&mut r)?;
-    let points = read_vector_array(&mut r)?;
-
     let ue2 = pkg.header.generation == EngineGeneration::Ue2;
+    let early_ue2_utx = pkg.header.generation == EngineGeneration::Ue1
+        && matches!(pkg.header.version, 88..=94)
+        && matches!(pkg.header.licensee_version, 4..=14);
+    let ut2003_pre = ue2 && pkg.header.version <= 109 && pkg.header.licensee_version == 25;
+    let u2_e3a_pf2 =
+        pkg.header.generation == EngineGeneration::Ue1 && pkg.header.licensee_version >= 635;
+    let u2_e3a = u2_e3a_pf2 && pkg.header.version >= 83;
+    let u2_2000_surf = pkg.header.generation == EngineGeneration::Ue1
+        && !u2_e3a_pf2
+        && ((pkg.header.version == 68 && pkg.header.licensee_version >= 7)
+            || (pkg.header.version == 69 && pkg.header.licensee_version >= 15));
     // Early UE2 nodes keep a dead 16-byte InclusiveSphereBound after
-    // ExclusiveSphereBound: Unreal II (v110) and UT2003-era saves (ChaosUT2
-    // v121/29 maps), gone by v126 (UT2004). UC1 (v119) is left as before.
-    let dead_sphere = pkg.header.is_unreal2()
+    // ExclusiveSphereBound: Unreal II (v110), E3A (v83/635+), and UT2003-era saves
+    // (v100/25 and ChaosUT2 v121/29), gone by v126 (UT2004). UC1 (v119) stays as before.
+    let dead_sphere = early_ue2_utx
+        || u2_e3a
+        || ut2003_pre
+        || pkg.header.is_unreal2()
         || (ue2 && pkg.header.version < 122 && !pkg.header.uses_uc1_names());
-    let body_start = r.pos();
-    match read_model_body(&mut r, ue2, dead_sphere) {
-        // UC2 development maps (versions 123-132, licensee 0) still carry the
-        // dead sphere that UT2004 (v128) dropped; the version alone cannot
-        // tell them apart, so retry with it when the usual layout fails.
-        Err(e) if ue2 && !dead_sphere => {
-            r.seek(body_start)?;
-            read_model_body(&mut r, ue2, true).map_err(|_| e)
-        }
-        other => other,
-    }
-    .and_then(|(nodes, surfs, vert_points)| {
+    let body = BspLayout {
+        ue2,
+        early_ue2_utx,
+        ut2003_pre,
+        u2_e3a,
+        u2_e3a_pf2,
+        u2_2000_surf,
+        dead_sphere,
+        stripped_uw: false,
+    };
+
+    let read_from_vectors = |r: &mut PkgReader<'_>, layout: BspLayout| -> Result<Vec<IrBspPoly>> {
+        let vectors = read_vector_array(r)?;
+        let points = read_vector_array(r)?;
+        let (nodes, surfs, vert_points) = read_model_body(r, layout)?;
         assemble_bsp_polys(&vectors, &points, &nodes, &surfs, &vert_points)
-    })
+    };
+
+    // UPrimitive + standard vector-array path (kept in a closure so truncated
+    // `v144` Warfare models using 28B FBoxSphereBounds also fall back cleanly).
+    let mut before_vectors = after_props;
+    let primary = (|| -> Result<Vec<IrBspPoly>> {
+        let _bbox = read_fbox(&mut r)?;
+        let _sphere = read_fsphere(&mut r)?;
+        before_vectors = r.pos();
+        read_from_vectors(&mut r, body)
+    })();
+
+    let try_warfare = |r: &mut PkgReader<'_>| -> Result<Vec<IrBspPoly>> {
+        if pkg.header.version >= 144 {
+            r.seek(after_props)?;
+            r.skip(28 + 1)?;
+        } else {
+            r.seek(before_vectors)?;
+            let skip = if pkg.header.version <= 141 { 2 } else { 1 };
+            r.skip(skip)?;
+        }
+        let uw_layout = if pkg.header.version >= 141 {
+            BspLayout {
+                stripped_uw: true,
+                dead_sphere: false,
+                ..body
+            }
+        } else {
+            BspLayout {
+                dead_sphere: true,
+                ..body
+            }
+        };
+        read_from_vectors(r, uw_layout)
+    };
+
+    match primary {
+        Ok(polys) => Ok(polys),
+        // Older `v68/7` maps such as `0WARBASE.UN2` omit the 13-byte surf gap.
+        Err(e) if u2_2000_surf => {
+            r.seek(before_vectors)?;
+            read_from_vectors(
+                &mut r,
+                BspLayout {
+                    u2_2000_surf: false,
+                    ..body
+                },
+            )
+            .map_err(|_| e)
+        }
+        // UC2 development maps (v123..=132, licensee 0) carry the dead sphere
+        // without extra vector header bytes; run this before the Unreal Warfare
+        // retry (`v132..=144`, licensee 0) so v132 UC2 maps are not shadowed.
+        Err(e) if ue2 && !dead_sphere => {
+            r.seek(before_vectors)?;
+            let uc2_res = read_from_vectors(
+                &mut r,
+                BspLayout {
+                    dead_sphere: true,
+                    ..body
+                },
+            );
+            if let Ok(polys) = uc2_res {
+                Ok(polys)
+            } else if (132..=144).contains(&pkg.header.version) && pkg.header.licensee_version == 0
+            {
+                try_warfare(&mut r).map_err(|_| e)
+            } else {
+                Err(e)
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct BspLayout {
+    ue2: bool,
+    early_ue2_utx: bool,
+    ut2003_pre: bool,
+    u2_e3a: bool,
+    u2_e3a_pf2: bool,
+    u2_2000_surf: bool,
+    dead_sphere: bool,
+    stripped_uw: bool,
 }
 
 type ModelBody = (Vec<BspNode>, Vec<BspSurf>, Vec<i32>);
 
 /// BSP nodes, surfaces and vertices of a UE1/UE2 `UModel`.
-fn read_model_body(r: &mut PkgReader<'_>, ue2: bool, dead_sphere: bool) -> Result<ModelBody> {
+fn read_model_body(r: &mut PkgReader<'_>, layout: BspLayout) -> Result<ModelBody> {
     let node_count = ensure_count(r.read_compact_index()?, "bsp nodes")?;
     let mut nodes = Vec::with_capacity(node_count.min(65_536));
+    let ci_tail_count = if layout.stripped_uw { 4 } else { 5 };
     for _ in 0..node_count {
         r.skip(16 + 8 + 1)?; // FPlane, ZoneMask (QWORD), NodeFlags
         let i_vert_pool = r.read_compact_index()?;
         let i_surf = r.read_compact_index()?;
-        for _ in 0..5 {
-            r.read_compact_index()?; // iBack, iFront, iPlane, iCollisionBound, iRenderBound
+        for _ in 0..ci_tail_count {
+            r.read_compact_index()?; // iBack, iFront, iPlane, iCollisionBound[, iRenderBound]
         }
-        if ue2 {
+        if !layout.stripped_uw && (layout.ue2 || layout.early_ue2_utx || layout.u2_e3a) {
             r.skip(16)?; // ExclusiveSphereBound
         }
-        if dead_sphere {
+        if !layout.stripped_uw && layout.dead_sphere {
             r.skip(16)?; // InclusiveSphereBound (zero in the samples)
         }
         r.skip(2)?; // iZone[2] (bytes)
         let num_vertices = r.read_u8()?;
         r.skip(8)?; // iLeaf[2]
-        if ue2 {
-            r.skip(12)?; // iSection, iFirstVertex, iLightMap
+        if !layout.stripped_uw {
+            if layout.ut2003_pre || layout.early_ue2_utx {
+                r.skip(8)?; // iFirstVertex, iLightMap (8B tail)
+            } else if layout.ue2 {
+                r.skip(12)?; // iSection, iFirstVertex, iLightMap
+            }
         }
         nodes.push(BspNode {
             i_vert_pool,
@@ -612,7 +731,7 @@ fn read_model_body(r: &mut PkgReader<'_>, ue2: bool, dead_sphere: bool) -> Resul
     let surf_count = ensure_count(r.read_compact_index()?, "bsp surfs")?;
     let mut surfs = Vec::with_capacity(surf_count.min(65_536));
     for _ in 0..surf_count {
-        surfs.push(read_bsp_surf(r, ue2)?);
+        surfs.push(read_bsp_surf(r, layout)?);
     }
 
     let vert_count = ensure_count(r.read_compact_index()?, "bsp verts")?;
@@ -624,15 +743,45 @@ fn read_model_body(r: &mut PkgReader<'_>, ue2: bool, dead_sphere: bool) -> Resul
     Ok((nodes, surfs, vert_points))
 }
 
-fn read_bsp_surf(r: &mut PkgReader<'_>, ue2: bool) -> Result<BspSurf> {
+fn read_bsp_surf(r: &mut PkgReader<'_>, layout: BspLayout) -> Result<BspSurf> {
     let texture = ObjectRef::from_raw(r.read_compact_index()?);
     let poly_flags = r.read_u32()?;
+    if layout.u2_e3a_pf2 {
+        let _poly_flags2 = r.read_u32()?;
+    }
+    if layout.u2_2000_surf {
+        // Legend Unreal II 2000 (`v68/7+`, `v69/15+`) inserts 13 bytes
+        // between PolyFlags and pBase.
+        r.skip(13)?;
+    }
     let p_base = r.read_compact_index()?;
     let v_normal = r.read_compact_index()?;
     let v_texture_u = r.read_compact_index()?;
     let v_texture_v = r.read_compact_index()?;
     let (pan_u, pan_v);
-    if ue2 {
+    if layout.ut2003_pre {
+        // UT2003 pre-release (`v100..=109/25`): iLightMap, iBrushPoly, Actor, Plane(16).
+        let _i_light_map = r.read_compact_index()?;
+        let _i_brush_poly = r.read_compact_index()?;
+        let _actor = r.read_compact_index()?;
+        r.skip(16)?;
+        (pan_u, pan_v) = (0, 0);
+    } else if layout.u2_e3a {
+        // Unreal II E3A (`v83/635..=763`): iLightMap, iBrushPoly, Actor.
+        let _i_light_map = r.read_compact_index()?;
+        let _i_brush_poly = r.read_compact_index()?;
+        let _actor = r.read_compact_index()?;
+        (pan_u, pan_v) = (0, 0);
+    } else if layout.early_ue2_utx {
+        // Early UE2 UTX (`v88..94`): iBrushPoly, iLightMap, Actor, Plane(16), TArray<int32>.
+        let _i_brush_poly = r.read_compact_index()?;
+        let _i_light_map = r.read_compact_index()?;
+        let _actor = r.read_compact_index()?;
+        r.skip(16)?;
+        let nodes_count = ensure_count(r.read_compact_index()?, "utx surf nodes")?;
+        r.skip(nodes_count as u64 * 4)?;
+        (pan_u, pan_v) = (0, 0);
+    } else if layout.ue2 {
         // UE2: no iLightMap or panning; Plane and LightMapScale follow.
         let _i_brush_poly = r.read_compact_index()?;
         let _actor = r.read_compact_index()?;
@@ -697,11 +846,19 @@ fn read_legacy_model_polys(
 
     let open_db = |exp: &ExportEntry, what: &str| -> Result<(PkgReader<'_>, usize)> {
         let mut dr = export_reader(pkg, exp, data)?;
-        skip_state_frame(&mut dr, exp)?;
-        let _props = read_property_list_ue12(&mut dr, pkg)?;
-        let count = ensure_count(dr.read_i32()?, what)?;
-        let _max = dr.read_i32()?;
-        Ok((dr, count))
+        if crate::assets::common::is_ue1_early_udatabase(pkg) {
+            let count = ensure_count(dr.read_i32()?, what)?;
+            let _max = dr.read_i32()?;
+            crate::assets::common::skip_legacy_state_frame(&mut dr)?;
+            let _props = read_property_list_ue12(&mut dr, pkg)?;
+            Ok((dr, count))
+        } else {
+            skip_state_frame(&mut dr, exp)?;
+            let _props = read_property_list_ue12(&mut dr, pkg)?;
+            let count = ensure_count(dr.read_i32()?, what)?;
+            let _max = dr.read_i32()?;
+            Ok((dr, count))
+        }
     };
 
     let read_vecs = |exp: &ExportEntry, what: &str| -> Result<Vec<[f32; 3]>> {
@@ -738,8 +895,9 @@ fn read_legacy_model_polys(
 
     let (mut sr, surf_count) = open_db(srf_exp, "legacy bsp surfs")?;
     let mut surfs = Vec::with_capacity(surf_count.min(65_536));
+    let legacy_layout = BspLayout::default();
     for _ in 0..surf_count {
-        surfs.push(read_bsp_surf(&mut sr, false)?);
+        surfs.push(read_bsp_surf(&mut sr, legacy_layout)?);
     }
 
     let (mut vr, vert_count) = open_db(vrt_exp, "legacy bsp verts")?;
@@ -1131,5 +1289,355 @@ mod tests {
             polys[0].vertices,
             vec![[0.0, 0.0, 0.0], [64.0, 0.0, 0.0], [0.0, 64.0, 0.0]]
         );
+    }
+
+    #[test]
+    fn reads_u2_2000_v68_and_utx_v94_model_polys() {
+        let push_ci = |buf: &mut Vec<u8>, v: i32| {
+            let neg = v < 0;
+            let mut val = v.unsigned_abs();
+            let mut b0 = (val & 0x3F) as u8;
+            if neg {
+                b0 |= 0x80;
+            }
+            val >>= 6;
+            if val > 0 {
+                b0 |= 0x40;
+            }
+            buf.push(b0);
+            while val > 0 {
+                let mut b = (val & 0x7F) as u8;
+                val >>= 7;
+                if val > 0 {
+                    b |= 0x80;
+                }
+                buf.push(b);
+            }
+        };
+        let mut base_pkg =
+            crate::package::Package::parse(&crate::package::build_minimal_ue1_package()).unwrap();
+        let names = vec![crate::package::NameTableEntry {
+            name: "None".into(),
+            ..Default::default()
+        }];
+        base_pkg.names = names;
+
+        // 1. U2 2000 v68/7 (`u2_2000_surf` = 13 extra bytes between PolyFlags and pBase)
+        let mut d_u2 = Vec::new();
+        push_ci(&mut d_u2, 0); // None property
+        d_u2.extend_from_slice(&[0u8; 25 + 16]); // FBox + FSphere
+        push_ci(&mut d_u2, 3); // 3 vectors
+        for v in [[0.0f32, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for f in v {
+                d_u2.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        push_ci(&mut d_u2, 3); // 3 points
+        for p in [[0.0f32, 0.0, 0.0], [32.0, 0.0, 0.0], [0.0, 32.0, 0.0]] {
+            for f in p {
+                d_u2.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        push_ci(&mut d_u2, 1); // 1 node
+        d_u2.extend_from_slice(&[0u8; 25]);
+        for ci in [0, 0, -1, -1, -1, -1, -1] {
+            push_ci(&mut d_u2, ci);
+        }
+        d_u2.extend_from_slice(&[0, 0, 3]); // iz[2], num_vertices = 3
+        d_u2.extend_from_slice(&[0u8; 8]); // iLeaf[2]
+        push_ci(&mut d_u2, 1); // 1 surf
+        push_ci(&mut d_u2, 0); // tex
+        d_u2.extend_from_slice(&0u32.to_le_bytes());
+        d_u2.extend_from_slice(&[0u8; 13]); // U2 2000 13-byte surf gap
+        for ci in [0, 0, 1, 2, 0, 0] {
+            push_ci(&mut d_u2, ci);
+        }
+        d_u2.extend_from_slice(&[0u8; 4]); // pan
+        push_ci(&mut d_u2, 0); // actor
+        push_ci(&mut d_u2, 3); // 3 verts
+        for p in [0, 1, 2] {
+            push_ci(&mut d_u2, p);
+            push_ci(&mut d_u2, -1);
+        }
+        let mut pkg_u2 = base_pkg.clone();
+        pkg_u2.header.version = 68;
+        pkg_u2.header.licensee_version = 7;
+        let exp_u2 = ExportEntry {
+            class: ObjectRef::Null,
+            super_field: ObjectRef::Null,
+            archetype: ObjectRef::Null,
+            outer: ObjectRef::Null,
+            object_name: "M_U2".into(),
+            flags: 0,
+            serial_size: d_u2.len() as i64,
+            serial_offset: 0,
+        };
+        let polys_u2 = read_model_polys(&pkg_u2, &exp_u2, &d_u2).unwrap();
+        assert_eq!(polys_u2.len(), 1);
+        assert_eq!(polys_u2[0].vertices[1], [32.0, 0.0, 0.0]);
+
+        // 2. UTX v94/14 (`early_ue2_utx`: 2 spheres + 8B tail in node; Plane + TArray<i32> in surf)
+        let mut d_utx = Vec::new();
+        push_ci(&mut d_utx, 0);
+        d_utx.extend_from_slice(&[0u8; 25 + 16]);
+        push_ci(&mut d_utx, 3);
+        for v in [[0.0f32, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for f in v {
+                d_utx.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        push_ci(&mut d_utx, 3);
+        for p in [[0.0f32, 0.0, 0.0], [16.0, 0.0, 0.0], [0.0, 16.0, 0.0]] {
+            for f in p {
+                d_utx.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        push_ci(&mut d_utx, 1); // 1 node
+        d_utx.extend_from_slice(&[0u8; 25]);
+        for ci in [0, 0, -1, -1, -1, -1, -1] {
+            push_ci(&mut d_utx, ci);
+        }
+        d_utx.extend_from_slice(&[0u8; 32]); // Exclusive + Inclusive spheres
+        d_utx.extend_from_slice(&[0, 0, 3]); // iz[2], num_vertices = 3
+        d_utx.extend_from_slice(&[0u8; 8 + 8]); // iLeaf[2] + iFirstVertex/iLightMap
+        push_ci(&mut d_utx, 1); // 1 surf
+        push_ci(&mut d_utx, 0); // tex
+        d_utx.extend_from_slice(&0u32.to_le_bytes());
+        for ci in [0, 0, 1, 2, -1, 0, 0] {
+            push_ci(&mut d_utx, ci); // p_base..actor
+        }
+        d_utx.extend_from_slice(&[0u8; 16]); // FPlane
+        push_ci(&mut d_utx, 1); // TArray<i32> len = 1
+        d_utx.extend_from_slice(&0i32.to_le_bytes());
+        push_ci(&mut d_utx, 3); // 3 verts
+        for p in [0, 1, 2] {
+            push_ci(&mut d_utx, p);
+            push_ci(&mut d_utx, -1);
+        }
+        let mut pkg_utx = base_pkg;
+        pkg_utx.header.version = 94;
+        pkg_utx.header.licensee_version = 14;
+        let exp_utx = ExportEntry {
+            object_name: "M_UTX".into(),
+            serial_size: d_utx.len() as i64,
+            ..exp_u2
+        };
+        let polys_utx = read_model_polys(&pkg_utx, &exp_utx, &d_utx).unwrap();
+        assert_eq!(polys_utx.len(), 1);
+        assert_eq!(polys_utx[0].vertices[1], [16.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn reads_ut2003_prerelease_e3a_and_warfare_prototype_bsp_layouts() {
+        let push_ci = |buf: &mut Vec<u8>, v: i32| {
+            let neg = v < 0;
+            let abs = v.unsigned_abs();
+            let b0 = ((abs & 0x3F) as u8) | if neg { 0x80 } else { 0 };
+            buf.push(b0);
+        };
+        let make_tri = |buf: &mut Vec<u8>, x: f32| {
+            push_ci(buf, 3);
+            for v in [[0.0f32, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+                for f in v {
+                    buf.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+            push_ci(buf, 3);
+            for p in [[0.0f32, 0.0, 0.0], [x, 0.0, 0.0], [0.0, x, 0.0]] {
+                for f in p {
+                    buf.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+        };
+        let make_pkg = |gen: EngineGeneration, version: i32, licensee_version: i32| {
+            let mut pkg =
+                crate::package::Package::parse(&crate::package::build_minimal_ue1_package())
+                    .unwrap();
+            pkg.header.generation = gen;
+            pkg.header.version = version;
+            pkg.header.licensee_version = licensee_version;
+            pkg.names = vec![crate::package::NameTableEntry {
+                name: "None".into(),
+                ..Default::default()
+            }];
+            pkg
+        };
+        let make_exp = |name: &str, len: usize| ExportEntry {
+            class: ObjectRef::Null,
+            super_field: ObjectRef::Null,
+            archetype: ObjectRef::Null,
+            outer: ObjectRef::Null,
+            object_name: name.into(),
+            flags: 0,
+            serial_size: len as i64,
+            serial_offset: 0,
+        };
+
+        // 1. UT2003 pre-release v100/25: 2 spheres + 8B tail in node, iLightMap..Actor+Plane(16) in surf.
+        let mut d_927 = Vec::new();
+        push_ci(&mut d_927, 0);
+        d_927.extend_from_slice(&[0u8; 25 + 16]);
+        make_tri(&mut d_927, 24.0);
+        push_ci(&mut d_927, 1);
+        d_927.extend_from_slice(&[0u8; 25]);
+        for ci in [0, 0, -1, -1, -1, -1, -1] {
+            push_ci(&mut d_927, ci);
+        }
+        d_927.extend_from_slice(&[0u8; 32 + 2]);
+        d_927.push(3);
+        d_927.extend_from_slice(&[0u8; 8 + 8]);
+        push_ci(&mut d_927, 1);
+        push_ci(&mut d_927, 0);
+        d_927.extend_from_slice(&0u32.to_le_bytes());
+        for ci in [0, 0, 1, 2, -1, 0, 0] {
+            push_ci(&mut d_927, ci);
+        }
+        d_927.extend_from_slice(&[0u8; 16]);
+        push_ci(&mut d_927, 3);
+        for p in [0, 1, 2] {
+            push_ci(&mut d_927, p);
+            push_ci(&mut d_927, -1);
+        }
+        let polys_927 = read_model_polys(
+            &make_pkg(EngineGeneration::Ue2, 100, 25),
+            &make_exp("M_927", d_927.len()),
+            &d_927,
+        )
+        .unwrap();
+        assert_eq!(polys_927[0].vertices[1], [24.0, 0.0, 0.0]);
+
+        // 2. Unreal II E3A v83/763: 2 spheres + 0B tail in node, +PolyFlags2(4) + iLightMap..Actor in surf.
+        let mut d_e3a = Vec::new();
+        push_ci(&mut d_e3a, 0);
+        d_e3a.extend_from_slice(&[0u8; 25 + 16]);
+        make_tri(&mut d_e3a, 40.0);
+        push_ci(&mut d_e3a, 1);
+        d_e3a.extend_from_slice(&[0u8; 25]);
+        for ci in [0, 0, -1, -1, -1, -1, -1] {
+            push_ci(&mut d_e3a, ci);
+        }
+        d_e3a.extend_from_slice(&[0u8; 32 + 2]);
+        d_e3a.push(3);
+        d_e3a.extend_from_slice(&[0u8; 8]);
+        push_ci(&mut d_e3a, 1);
+        push_ci(&mut d_e3a, 0);
+        d_e3a.extend_from_slice(&0u32.to_le_bytes());
+        d_e3a.extend_from_slice(&0u32.to_le_bytes());
+        for ci in [0, 0, 1, 2, -1, 0, 0] {
+            push_ci(&mut d_e3a, ci);
+        }
+        push_ci(&mut d_e3a, 3);
+        for p in [0, 1, 2] {
+            push_ci(&mut d_e3a, p);
+            push_ci(&mut d_e3a, -1);
+        }
+        let polys_e3a = read_model_polys(
+            &make_pkg(EngineGeneration::Ue1, 83, 763),
+            &make_exp("M_E3A", d_e3a.len()),
+            &d_e3a,
+        )
+        .unwrap();
+        assert_eq!(polys_e3a[0].vertices[1], [40.0, 0.0, 0.0]);
+
+        // 3. Unreal Warfare v141/0: +2B before Vectors + stripped 6-ci FBspNode (no spheres/tail).
+        let mut d_uw = Vec::new();
+        push_ci(&mut d_uw, 0);
+        d_uw.extend_from_slice(&[0u8; 25 + 16]);
+        d_uw.extend_from_slice(&[0xFF, 0xFF]); // +2B triggers retry when interpreted as large vector count
+        make_tri(&mut d_uw, 48.0);
+        push_ci(&mut d_uw, 1);
+        d_uw.extend_from_slice(&[0u8; 25]);
+        for ci in [0, 0, -1, -1, -1, -1] {
+            push_ci(&mut d_uw, ci);
+        }
+        d_uw.extend_from_slice(&[0u8; 2]);
+        d_uw.push(3);
+        d_uw.extend_from_slice(&[0u8; 8]);
+        push_ci(&mut d_uw, 1);
+        push_ci(&mut d_uw, 0);
+        d_uw.extend_from_slice(&0u32.to_le_bytes());
+        for ci in [0, 0, 1, 2, 0, 0] {
+            push_ci(&mut d_uw, ci);
+        }
+        d_uw.extend_from_slice(&[0u8; 20]);
+        push_ci(&mut d_uw, 3);
+        for p in [0, 1, 2] {
+            push_ci(&mut d_uw, p);
+            push_ci(&mut d_uw, -1);
+        }
+        let polys_uw = read_model_polys(
+            &make_pkg(EngineGeneration::Ue2, 141, 0),
+            &make_exp("M_UW141", d_uw.len()),
+            &d_uw,
+        )
+        .unwrap();
+        assert_eq!(polys_uw[0].vertices[1], [48.0, 0.0, 0.0]);
+
+        // 4. Unreal Warfare v144/0: 28B FBoxSphereBounds + 1B + stripped 6-ci FBspNode.
+        let mut d_uw144 = Vec::new();
+        push_ci(&mut d_uw144, 0);
+        d_uw144.extend_from_slice(&[0u8; 28 + 1]);
+        make_tri(&mut d_uw144, 64.0);
+        push_ci(&mut d_uw144, 1);
+        d_uw144.extend_from_slice(&[0u8; 25]);
+        for ci in [0, 0, -1, -1, -1, -1] {
+            push_ci(&mut d_uw144, ci);
+        }
+        d_uw144.extend_from_slice(&[0u8; 2]);
+        d_uw144.push(3);
+        d_uw144.extend_from_slice(&[0u8; 8]);
+        push_ci(&mut d_uw144, 1);
+        push_ci(&mut d_uw144, 0);
+        d_uw144.extend_from_slice(&0u32.to_le_bytes());
+        for ci in [0, 0, 1, 2, 0, 0] {
+            push_ci(&mut d_uw144, ci);
+        }
+        d_uw144.extend_from_slice(&[0u8; 20]);
+        push_ci(&mut d_uw144, 3);
+        for p in [0, 1, 2] {
+            push_ci(&mut d_uw144, p);
+            push_ci(&mut d_uw144, -1);
+        }
+        let polys_uw144 = read_model_polys(
+            &make_pkg(EngineGeneration::Ue2, 144, 0),
+            &make_exp("M_UW144", d_uw144.len()),
+            &d_uw144,
+        )
+        .unwrap();
+        assert_eq!(polys_uw144[0].vertices[1], [64.0, 0.0, 0.0]);
+
+        // 5. v68/7 without 13B surf gap triggers u2_2000_surf retry fallback.
+        let mut d_68 = Vec::new();
+        push_ci(&mut d_68, 0);
+        d_68.extend_from_slice(&[0u8; 25 + 16]);
+        make_tri(&mut d_68, 12.0);
+        push_ci(&mut d_68, 1);
+        d_68.extend_from_slice(&[0u8; 25]);
+        for ci in [0, 0, -1, -1, -1, -1, -1] {
+            push_ci(&mut d_68, ci);
+        }
+        d_68.extend_from_slice(&[0u8; 2]);
+        d_68.push(3);
+        d_68.extend_from_slice(&[0u8; 8]);
+        push_ci(&mut d_68, 1);
+        push_ci(&mut d_68, 0);
+        d_68.extend_from_slice(&0u32.to_le_bytes());
+        for ci in [0, 0, 1, 2, -1, 0] {
+            push_ci(&mut d_68, ci);
+        }
+        d_68.extend_from_slice(&[0u8; 4]); // pan
+        push_ci(&mut d_68, 0); // actor
+        push_ci(&mut d_68, 3);
+        for p in [0, 1, 2] {
+            push_ci(&mut d_68, p);
+            push_ci(&mut d_68, -1);
+        }
+        let polys_68 = read_model_polys(
+            &make_pkg(EngineGeneration::Ue1, 68, 7),
+            &make_exp("M_68_7", d_68.len()),
+            &d_68,
+        )
+        .unwrap();
+        assert_eq!(polys_68[0].vertices[1], [12.0, 0.0, 0.0]);
     }
 }

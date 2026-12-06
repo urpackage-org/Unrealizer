@@ -508,7 +508,7 @@ pub fn read_texture_with_tfc(
     // otherwise fall back cleanly to the remaining inline mips.
     let mut mips = Vec::with_capacity(mip_count as usize);
     let mut external = false;
-    let is_xbox360 = package.is_ut3_xbox360();
+    let is_xbox360 = package.is_xbox360_ue3();
     for mip_index in 0..mip_count {
         let payload_entry = read_bulk_entry(&mut r)?;
         let width = r.read_i32()?;
@@ -599,6 +599,13 @@ pub fn read_texture_with_tfc(
                     if !mips.is_empty() && (width <= 16 || height <= 16) =>
                 {
                     break
+                }
+                Err(ParseError::InvalidData { ref message, .. })
+                    if !package.is_ut3_xbox360()
+                        && message.contains("is smaller than aligned tile")
+                        && mip_bytes.len() == expected_mip_bytes(format, width, height) =>
+                {
+                    mip_bytes
                 }
                 Err(e) => return Err(e),
             }
@@ -966,5 +973,51 @@ mod tests {
         let fallback_tex = read_texture(&data, &fallback_pkg, 0).unwrap();
         assert_eq!((fallback_tex.width, fallback_tex.height), (4, 4));
         assert_eq!(fallback_tex.mips.len(), 1);
+    }
+
+    #[test]
+    fn untiles_xbox360_textures_beyond_ut3_version_514() {
+        // 0=None 1=Format 2=ByteProperty 3=PF_DXT1
+        let ns = names(&["None", "Format", "ByteProperty", "PF_DXT1"]);
+        let mut w = BinaryWriter::with_endianness(Endianness::Big);
+        let offset = w.position();
+        w.write_i32(0); // NetIndex
+        write_fname(&mut w, 1); // Format
+        write_fname(&mut w, 2); // ByteProperty
+        w.write_i32(8);
+        w.write_i32(0);
+        write_fname(&mut w, 3); // PF_DXT1
+        write_fname(&mut w, 0); // None
+                                // Empty SourceArt bulk
+        w.write_u32(0);
+        w.write_i32(0);
+        w.write_i32(0);
+        w.write_i32(0);
+        // 1 mip: 64x64 Xbox 360 macro-tiled DXT1 occupies 8192 bytes (not 2048)
+        w.write_i32(1);
+        let tiled = vec![0u8; 8192];
+        w.write_u32(0);
+        w.write_i32(tiled.len() as i32);
+        w.write_i32(tiled.len() as i32);
+        w.write_i32(-1);
+        w.write_bytes(&tiled);
+        w.write_i32(64);
+        w.write_i32(64);
+
+        let data = w.into_bytes();
+        let mut header = dummy_header();
+        header.version = 537; // Gears of War 2 Xbox 360
+        let package = Package {
+            header,
+            names: ns,
+            imports: Vec::new(),
+            exports: vec![dummy_export(offset as usize)],
+            reverse_bytes: true,
+            source_dir: None,
+        };
+
+        let tex = read_texture(&data, &package, 0).unwrap();
+        assert_eq!((tex.width, tex.height), (64, 64));
+        assert_eq!(tex.mips.len(), 1);
     }
 }

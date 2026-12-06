@@ -13,11 +13,12 @@
 //! decoded to RGBA8.
 
 use crate::assets::common::{
-    ensure_count, export_class_name, export_reader, read_fname_text, read_lazy_count,
-    skip_property_list, PkgReader,
+    ensure_count, export_class_name, export_reader, has_ue1_post_none_parent_group,
+    read_fname_text, read_lazy_count, skip_property_list, skip_state_frame, PkgReader,
 };
 use crate::codecs::texture::{
-    decode_texture_data, pvr, resolve_format_for_package, TEXF_DXT1, TEXF_P8, TEXF_RGB8, TEXF_RGBA8,
+    decode_texture_data, pvr, resolve_format_for_package, TEXF_DXT1, TEXF_DXT3, TEXF_DXT5, TEXF_P8,
+    TEXF_RGB8, TEXF_RGBA8,
 };
 use crate::error::{ParseError, Result};
 use crate::ir::{IrTexture, IrTextureMip};
@@ -44,6 +45,7 @@ const PROP_FIXED_ARRAY: u8 = 15;
 #[derive(Default)]
 struct TextureProps {
     format: Option<u8>,
+    comp_format: Option<u8>,
     palette: Option<ObjectRef>,
     b_has_comp: bool,
     b_masked: bool,
@@ -103,6 +105,7 @@ pub fn read_all_textures(pkg: &Package, data: &[u8]) -> Result<Vec<IrTexture>> {
 /// on-disk code: UE1 codes 6/7 mean DXT3/DXT5 where UE2 means NODATA/DXT3.
 pub fn texture_format(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Result<u8> {
     let mut r = export_reader(pkg, export, data)?;
+    skip_state_frame(&mut r, export)?;
     Ok(read_texture_props(&mut r, pkg)?.format.unwrap_or(TEXF_P8))
 }
 
@@ -116,6 +119,7 @@ pub fn read_heightmap(
     data: &[u8],
 ) -> Result<(u32, u32, Vec<u16>)> {
     let mut r = export_reader(pkg, export, data)?;
+    skip_state_frame(&mut r, export)?;
     let _props = read_texture_props(&mut r, pkg)?;
     let _mip_count = ensure_count(r.read_array_count()?, "mipmaps")?;
     let data_len = ensure_count(read_lazy_count(&mut r)?, "mip data")?;
@@ -123,13 +127,12 @@ pub fn read_heightmap(
     let width = r.read_i32()?;
     let height = r.read_i32()?;
     let (w, h) = (width.max(0) as u32, height.max(0) as u32);
-    if bytes.len() == (w * h) as usize
-        && read_texture_props(&mut export_reader(pkg, export, data)?, pkg)?
-            .format
-            .unwrap_or(TEXF_P8)
-            == TEXF_P8
-    {
-        return Ok((w, h, bytes.iter().map(|&b| u16::from(b) << 8).collect()));
+    if bytes.len() == (w * h) as usize {
+        let mut r2 = export_reader(pkg, export, data)?;
+        skip_state_frame(&mut r2, export)?;
+        if read_texture_props(&mut r2, pkg)?.format.unwrap_or(TEXF_P8) == TEXF_P8 {
+            return Ok((w, h, bytes.iter().map(|&b| u16::from(b) << 8).collect()));
+        }
     }
     if bytes.len() != (w * h * 2) as usize {
         return Err(ParseError::InvalidData {
@@ -152,6 +155,7 @@ pub fn read_heightmap(
 /// Read one `UTexture` export and its closure into an `IrTexture`.
 pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Result<IrTexture> {
     let mut r = export_reader(pkg, export, data)?;
+    skip_state_frame(&mut r, export)?;
 
     let props = read_texture_props(&mut r, pkg)?;
 
@@ -164,25 +168,18 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
     if pkg.header.is_unreal2() {
         r.read_u8()?;
     }
-    let mip_count = ensure_count(r.read_array_count()?, "mipmaps")?;
-    let mut raw_mips: Vec<(Vec<u8>, u32, u32)> = Vec::with_capacity(mip_count);
-    for _ in 0..mip_count {
-        let data_len = ensure_count(read_lazy_count(&mut r)?, "mip data")?;
-        let indices = r.read_bytes(data_len)?.to_vec();
-        let width = r.read_i32()?;
-        let height = r.read_i32()?;
-        let _ubits = r.read_u8()?;
-        let _vbits = r.read_u8()?;
-
-        let width = u32::try_from(width).map_err(|_| ParseError::InvalidData {
-            offset: 0,
-            message: format!("negative mip width {width}"),
-        })?;
-        let height = u32::try_from(height).map_err(|_| ParseError::InvalidData {
-            offset: 0,
-            message: format!("negative mip height {height}"),
-        })?;
-        raw_mips.push((indices, width, height));
+    let mut raw_mips = read_mip_array(&mut r, "mip")?;
+    let has_ue1_comp = props.b_has_comp && pkg.header.generation == EngineGeneration::Ue1;
+    let mut used_comp_mips = false;
+    // Some UE2-era UE1 builds (`v83/4` UTX 763) store only 1-byte 1x1 stubs in the
+    // uncompressed Mips array and hold all full-res DXT pixels in `CompMips`.
+    if has_ue1_comp
+        && raw_mips
+            .iter()
+            .all(|(bytes, w, h)| bytes.len() <= 1 && *w <= 1 && *h <= 1)
+    {
+        raw_mips = read_mip_array(&mut r, "compressed mip")?;
+        used_comp_mips = true;
     }
 
     // Some packages ship the top mips with no data (UC1 Xbox textures,
@@ -236,7 +233,12 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
         // Resolve the pixel format. When the `Format` property is absent — common
         // in real UE2/UC2 packages, where the editor omits it and the data size is
         // the only reliable signal — infer it from the base mip's byte count.
-        let raw_format = match props.format {
+        let prop_format = if used_comp_mips {
+            props.comp_format.or(props.format)
+        } else {
+            props.format
+        };
+        let raw_format = match prop_format {
             Some(f) => f,
             None => {
                 let (base_len, base_w, base_h) = raw_mips
@@ -283,9 +285,20 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
 
         for (indices, width, height) in raw_mips.into_iter().skip(first_full) {
             // Trailing tiny mips (e.g. 2x1 or 1x1 on DXT textures) are sometimes
-            // stored empty in UT2004 packages; skip them rather than failing.
+            // stored empty (UT2004) or truncated to 1 byte (UE2 prototypes like UTX 763);
+            // skip them once a full mip has already been decoded.
             if indices.is_empty() {
                 continue;
+            }
+            if !texture.mips.is_empty() && (width < 4 || height < 4) {
+                let min_dxt = match format {
+                    TEXF_DXT1 => Some(8),
+                    TEXF_DXT3 | TEXF_DXT5 => Some(16),
+                    _ => None,
+                };
+                if min_dxt.is_some_and(|n| indices.len() < n) {
+                    continue;
+                }
             }
             let pixels = decode_texture_data(
                 format,
@@ -312,13 +325,8 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
     // `TArray<FMipmap>` is serialized when the `bHasComp` property is set
     // (UEViewer `UTexture::Serialize`). The payloads are the same layout, so
     // skip them structurally to keep the reader aligned.
-    if props.b_has_comp && pkg.header.generation == EngineGeneration::Ue1 {
-        let comp_count = ensure_count(r.read_array_count()?, "compressed mipmaps")?;
-        for _ in 0..comp_count {
-            let data_len = ensure_count(read_lazy_count(&mut r)?, "compressed mip data")?;
-            r.read_bytes(data_len)?;
-            r.skip(8 + 2)?; // USize, VSize, UBits, VBits
-        }
+    if has_ue1_comp && !used_comp_mips {
+        let _ = read_mip_array(&mut r, "compressed mip")?;
     }
 
     if texture
@@ -335,15 +343,48 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
     Ok(texture)
 }
 
+fn read_mip_array(r: &mut PkgReader<'_>, label: &str) -> Result<Vec<(Vec<u8>, u32, u32)>> {
+    let mip_count = ensure_count(r.read_array_count()?, &format!("{label}maps"))?;
+    let mut raw_mips = Vec::with_capacity(crate::assets::common::safe_vec_capacity(
+        mip_count,
+        r.remaining(),
+        11,
+    ));
+    for _ in 0..mip_count {
+        let data_len = ensure_count(read_lazy_count(r)?, &format!("{label} data"))?;
+        let indices = r.read_bytes(data_len)?.to_vec();
+        let width = r.read_i32()?;
+        let height = r.read_i32()?;
+        let _ubits = r.read_u8()?;
+        let _vbits = r.read_u8()?;
+
+        let width = u32::try_from(width).map_err(|_| ParseError::InvalidData {
+            offset: 0,
+            message: format!("negative mip width {width}"),
+        })?;
+        let height = u32::try_from(height).map_err(|_| ParseError::InvalidData {
+            offset: 0,
+            message: format!("negative mip height {height}"),
+        })?;
+        raw_mips.push((indices, width, height));
+    }
+    Ok(raw_mips)
+}
+
 /// Parse the script-property tag list, capturing `Format` (byte), `Palette`
 /// (object reference) and `bHasComp` (bool) and skipping everything else with
 /// the correct per-type payload width.
 fn read_texture_props(r: &mut PkgReader<'_>, pkg: &Package) -> Result<TextureProps> {
     let mut props = TextureProps::default();
+    let post_none_pg = has_ue1_post_none_parent_group(pkg);
 
     loop {
         let name = r.read_tag_name(pkg)?;
         if name.eq_ignore_ascii_case("none") {
+            if post_none_pg {
+                let _parent = r.read_compact_index()?;
+                let _group = r.read_compact_index()?;
+            }
             return Ok(props);
         }
 
@@ -364,6 +405,7 @@ fn read_texture_props(r: &mut PkgReader<'_>, pkg: &Package) -> Result<TexturePro
 
         match (type_id, name.as_str()) {
             (PROP_BYTE, "Format") => props.format = Some(r.read_u8()?),
+            (PROP_BYTE, "CompFormat") => props.comp_format = Some(r.read_u8()?),
             (PROP_OBJECT, "Palette") => {
                 props.palette = Some(ObjectRef::from_raw(r.read_compact_index()?))
             }
@@ -507,6 +549,7 @@ fn read_palette_export(pkg: &Package, data: &[u8], export_index: u32) -> Result<
         })?;
 
     let mut r = export_reader(pkg, export, data)?;
+    skip_state_frame(&mut r, export)?;
     skip_property_list(&mut r, pkg)?; // UPalette has no script properties
 
     let count = ensure_count(r.read_array_count()?, "palette colors")?;
@@ -796,5 +839,95 @@ mod tests {
         let all = read_all_textures(&pkg, &data).unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].name, "ValidWithEmptyTail");
+    }
+
+    #[test]
+    fn skips_truncated_sub_4x4_trailing_dxt3_mip() {
+        let valid_dxt3_4x4 = vec![0xAAu8; 16];
+        let (pkg, data) = build_ue2_texture_pkg(&[(
+            "TruncatedTailDxt3",
+            vec![(4, 4, valid_dxt3_4x4), (1, 1, vec![0x00])],
+            TEXF_DXT3,
+        )]);
+
+        let tex = read_texture_export(&pkg, &pkg.exports[0], &data).unwrap();
+        assert_eq!(tex.mips.len(), 1);
+        assert_eq!(tex.mips[0].width, 4);
+    }
+
+    #[test]
+    fn falls_back_to_ue1_comp_mips_when_normal_mips_are_1x1_stubs() {
+        use crate::binary::BinaryWriter;
+        use crate::package::{
+            EngineGeneration, ExportEntry, ImportEntry, NameTableEntry, ObjectRef, Package,
+        };
+
+        let mut pkg = Package::parse(&crate::package::build_minimal_ue1_package()).unwrap();
+        pkg.header.generation = EngineGeneration::Ue1;
+        pkg.header.version = 83;
+        pkg.header.licensee_version = 4;
+        pkg.names = [
+            "None",
+            "bHasComp",
+            "CompFormat",
+            "Texture",
+            "Engine",
+            "Class",
+        ]
+        .into_iter()
+        .map(|n| NameTableEntry {
+            name: n.into(),
+            ..Default::default()
+        })
+        .collect();
+        pkg.imports = vec![ImportEntry {
+            class_package: "Engine".into(),
+            class_name: "Class".into(),
+            outer: ObjectRef::Null,
+            object_name: "Texture".into(),
+        }];
+
+        let mut w = BinaryWriter::new();
+        w.write_u8(1); // bHasComp
+        w.write_u8(0x83); // Bool = true
+        w.write_u8(2); // CompFormat
+        w.write_u8(PROP_BYTE); // ByteProperty (size 1)
+        w.write_u8(crate::codecs::texture::TEXF_DXT1);
+        w.write_u8(0); // None
+
+        // Normal Mips: 1 stub 1x1 mip with 1 byte
+        w.write_u8(1);
+        w.write_i32(0); // lazy skip
+        w.write_u8(1);
+        w.write_u8(0x00);
+        w.write_i32(1);
+        w.write_i32(1);
+        w.write_u8(0);
+        w.write_u8(0);
+
+        // CompMips: 1 valid 4x4 DXT1 mip
+        w.write_u8(1);
+        w.write_i32(0);
+        w.write_u8(8);
+        w.write_bytes(&[0xFFu8; 8]);
+        w.write_i32(4);
+        w.write_i32(4);
+        w.write_u8(2);
+        w.write_u8(2);
+
+        let bytes = w.into_bytes();
+        pkg.exports = vec![ExportEntry {
+            class: ObjectRef::Import(0),
+            super_field: ObjectRef::Null,
+            archetype: ObjectRef::Null,
+            outer: ObjectRef::Null,
+            object_name: "CompTex".into(),
+            flags: 0,
+            serial_size: bytes.len() as i64,
+            serial_offset: 0,
+        }];
+        let tex = read_texture_export(&pkg, &pkg.exports[0], &bytes).unwrap();
+        assert_eq!(tex.mips.len(), 1);
+        assert_eq!((tex.mips[0].width, tex.mips[0].height), (4, 4));
     }
 }

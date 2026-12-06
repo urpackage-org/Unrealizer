@@ -1711,12 +1711,21 @@ pub(crate) fn imported_texture_packages(path: &Path, pkg: &Package) -> Vec<PathB
     let Some(dir) = path.parent() else {
         return Vec::new();
     };
-    let wanted: Vec<String> = pkg
+    let mut wanted: Vec<String> = pkg
         .imports
         .iter()
         .filter(|i| i.class_name.eq_ignore_ascii_case("Package"))
         .map(|i| format!("{}.utx", i.object_name.to_ascii_lowercase()))
         .collect();
+    // UC2 meshes import no skins: the game sets them in code.
+    if pkg.header.is_uc2() {
+        let file = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        wanted.extend(
+            unrealizer_core::assets::ue2::uc2_skins::skin_packages(file)
+                .into_iter()
+                .map(str::to_ascii_lowercase),
+        );
+    }
     let mut found = Vec::new();
     for candidate in [
         dir.to_path_buf(),

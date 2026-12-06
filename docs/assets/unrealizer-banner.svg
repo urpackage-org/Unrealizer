@@ -89,7 +89,7 @@
 
   <!-- Main Wordmark & Subtitle -->
   <g transform="translate(338, 0)">
-    <text x="0" y="106" font-family="ui-monospace, 'JetBrains Mono', Consolas, monospace" font-size="13" font-weight="700" letter-spacing="3.5" fill="#FFB61C">BY urPackage // BUILT FOR THE UNREAL COMMUNITY</text>
+    <text x="0" y="106" font-family="ui-monospace, 'JetBrains Mono', Consolas, monospace" font-size="13" font-weight="700" letter-spacing="3.5" fill="#FFB61C">BY urPackage<tspan font-size="8" dy="-5">™</tspan><tspan dy="5"> // BUILT FOR THE UNREAL COMMUNITY</tspan></text>
     <text x="0" y="176" font-family="Inter, 'Segoe UI', Arial, sans-serif" font-weight="900" font-size="76" letter-spacing="4" fill="url(#wordGold)">UNREALIZER</text>
     <text x="2" y="212" font-family="Inter, 'Segoe UI', Arial, sans-serif" font-weight="600" font-size="16" letter-spacing="2.2" fill="#F2F0EC" fill-opacity="0.88">CLASSIC UNREAL ENGINE CONVERTER  ·  3D VIEWER  ·  CHARACTER &amp; WEAPON MIXER</text>
 

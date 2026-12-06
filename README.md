@@ -217,7 +217,7 @@ To run optional tests that read real game packages, set `UNREALIZER_TEST_ASSETS`
 
 ---
 
-## urPackage links
+## urPackage™ links
 
 More Unreal Engine character packs, trailers, and WIPs from **urPackage**:
 
@@ -232,3 +232,5 @@ More Unreal Engine character packs, trailers, and WIPs from **urPackage**:
 
 Unrealizer is free software under the [GNU General Public License v3.0 or later](LICENSE).
 It ships no game assets: supply files from games you own.
+
+urPackage™ and the “up” badge are trademarks of Jared Fisher. Third-party trademarks are covered in [LEGAL.md](LEGAL.md).

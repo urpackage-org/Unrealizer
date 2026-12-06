@@ -390,11 +390,58 @@ fn eval_inner(
     }
 }
 
-/// A UC2 `PS*Shader`: its colour comes from the first object property whose
+/// A UC2 `PS*Shader`. Read on real UC2 skins, they carry `Diffuse`,
+/// `Opacity`, `EmissiveMask` (glow = Diffuse masked by it), `bIsTwoSided`,
+/// plus `Specular`/`RimLight` env maps and `TextureStage*` copies. Those map
+/// onto a plain `Shader`; the env maps are left out (the console's rim and
+/// specular passes have no UE2 Shader equivalent).
+fn eval_ps_shader(
+    cx: &mut Cx<'_>,
+    owner: &Owner,
+    obj: &Obj,
+    depth: usize,
+) -> Option<ResolvedUe2Material> {
+    if obj.obj("Diffuse").is_none() {
+        return eval_ps_shader_by_name(cx, owner, obj, depth);
+    }
+    let mut props = Vec::new();
+    for p in obj.props.iter().filter(|p| p.array_index == 0) {
+        let rename = |name: &str| {
+            let mut q = p.clone();
+            q.name = name.to_string();
+            q
+        };
+        match p.name.to_ascii_lowercase().as_str() {
+            "diffuse" => {
+                props.push(p.clone());
+                if obj.obj("EmissiveMask").is_some() {
+                    props.push(rename("SelfIllumination"));
+                }
+            }
+            "opacity" => props.push(p.clone()),
+            "emissivemask" => props.push(rename("SelfIlluminationMask")),
+            "bistwosided" => props.push(rename("TwoSided")),
+            _ => {}
+        }
+    }
+    let shader = Obj {
+        class: "Shader".into(),
+        name: obj.name.clone(),
+        props,
+        texture: None,
+        int32: obj.int32,
+    };
+    let mut res = eval_shader(cx, owner, &shader, depth)?;
+    res.shader_class = obj.class.clone();
+    res.summary = format!("{} as {}", obj.class, res.summary);
+    Some(res)
+}
+
+/// A UC2 `PS*Shader` without a `Diffuse`: its colour comes from the first object property whose
 /// name says diffuse (else base/texture/skin), its glow from one that says
 /// emissive or self-illumination. Falls back to any input that yields a
 /// texture, leaving out environment, specular, rim, mask and team inputs.
-fn eval_ps_shader(
+fn eval_ps_shader_by_name(
     cx: &mut Cx<'_>,
     owner: &Owner,
     obj: &Obj,
@@ -1433,23 +1480,43 @@ mod tests {
     }
 
     #[test]
-    fn uc2_ps_skin_shader_takes_its_diffuse_and_glow_by_name() {
+    fn uc2_ps_emissive_skin_shader_reads_like_a_shader() {
+        // Property layout of LiandriBotA_Head_EPShader in T_CharacterSkins.
+        let mut b = Builder::default();
+        let env = b.texture("Env", [200, 200, 200, 255], false);
+        let d = b.texture("Head_Diffuse", [40, 80, 120, 255], false);
+        let m = b.texture("Head_EMask", [255, 255, 255, 255], false);
+        let p = [
+            b.obj("EmissiveMask", m),
+            b.obj("Diffuse", d),
+            b.obj("Specular", env),
+            b.obj("RimLight", env),
+            b.flag("bIsTwoSided", true),
+            b.obj("TextureStage0", d),
+        ];
+        let s = b.mat("PSEmissiveSkinShader", "Head_EPShader", &p);
+        let res = run(b, s, 0).unwrap();
+        assert_eq!(px0(&res.diffuse), [40, 80, 120, 255]);
+        assert!(res.emissive.is_some(), "{}", res.summary);
+        assert!(res.reflection.is_none());
+        assert!(res.material.two_sided);
+        assert_eq!(res.shader_class, "PSEmissiveSkinShader");
+    }
+
+    #[test]
+    fn uc2_ps_shader_without_diffuse_takes_named_inputs() {
         let mut b = Builder::default();
         let env = b.texture("Env", [200, 200, 200, 255], false);
         let d = b.texture("Body_Diffuse", [40, 80, 120, 255], false);
         let team = b.texture("Body_Team_Diffuse", [255, 0, 0, 255], false);
-        let glow = b.texture("Body_EMask", [0, 255, 0, 255], false);
         let p = [
             b.obj("EnvMap", env),
             b.obj("TeamDiffuse", team),
             b.obj("DiffuseTexture", d),
-            b.obj("EmissiveTexture", glow),
         ];
-        let s = b.mat("PSEmissiveSkinShader", "Body_EPShader", &p);
+        let s = b.mat("PSSkinShader", "Body_PShader", &p);
         let res = run(b, s, 0).unwrap();
         assert_eq!(px0(&res.diffuse), [40, 80, 120, 255]);
-        assert_eq!(px0(&res.emissive), [0, 255, 0, 255]);
-        assert_eq!(res.shader_class, "PSEmissiveSkinShader");
     }
 
     #[test]

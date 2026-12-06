@@ -7,9 +7,27 @@
 //! Where several characters share a mesh, the one the mesh is named after
 //! wins. Skins live in `T_CharacterSkins.utx` unless noted.
 
-/// Texture packages that hold the skins in [`default_skins`], in the
-/// game's `Textures` folder.
-pub const SKIN_PACKAGES: [&str; 2] = ["T_CharacterSkins.utx", "T_CinematicSkins.utx"];
+/// Texture packages, in the game's `Textures` folder, that hold the skins
+/// for the meshes in `mesh_package` (a file name such as `K_Weapons.ukx`):
+/// the character skins for every package, plus the one UC2 keeps for that
+/// kind of mesh.
+pub fn skin_packages(mesh_package: &str) -> Vec<&'static str> {
+    let stem = mesh_package
+        .rsplit_once('.')
+        .map_or(mesh_package, |(s, _)| s)
+        .to_ascii_lowercase();
+    let mut out = vec!["T_CharacterSkins.utx", "T_CinematicSkins.utx"];
+    out.extend_from_slice(match stem.as_str() {
+        "k_weapons" => &["T_WeaponSkins.utx"][..],
+        "k_pickups" => &["T_Pickups.utx"],
+        "k_vehicles" => &["T_VehicleSkins.utx"],
+        "k_crab" => &["T_LI_Meshskins.utx"],
+        "k_liandri" => &["T_RaceMeshSkins.utx"],
+        "k_environ" => &["T_NK_MeshSkins.utx", "T_NK_TechSkins.utx"],
+        _ => &[],
+    });
+    out
+}
 
 /// (mesh, skins per material slot). Mesh names are lower case.
 const SKINS: &[(&str, &[&str])] = &[
@@ -61,6 +79,8 @@ const SKINS: &[(&str, &[&str])] = &[
     ("calypso_head", &["NecrisHeadSHader"]),
     ("lauren_body", &["NeF_Body_Lauren_Pshader"]),
     ("lauren_head", &["Necris_Female_Head_PShd"]),
+    ("necris_female_body", &["NeF_Body_Lauren_Pshader"]),
+    ("necris_female_head", &["Necris_Female_Head_PShd"]),
     ("lilith_body", &["Lilith_Body_PShd"]),
     ("lilith_head", &["Lilith_Head_PShd"]),
     ("selket_necris_body", &["Necris_Selket_Body_PShd"]),
@@ -84,6 +104,8 @@ const SKINS: &[(&str, &[&str])] = &[
     // Cinematics (T_CinematicSkins)
     ("sobekrider", &["Cine_Sobek_Body_Diffuse"]),
     ("sobekrider_head", &["Cine_Sobek_Head_Diffuse"]),
+    ("nk_anubisrider", &["Cine_NK_Merc_Anubis_Body_Dif"]),
+    ("nk_anubisrider_head", &["Cine_Anubis_Head_Diffuse"]),
 ];
 
 /// The skin UC2 gives material slot `slot` of `mesh`, if the mesh is one of
@@ -112,6 +134,19 @@ mod tests {
             default_skin("Raptor_Head", 2),
             Some("LiandriBotA_Head_EPShader")
         );
+    }
+
+    #[test]
+    fn weapons_look_in_the_weapon_skins_too() {
+        assert_eq!(
+            skin_packages("K_Weapons.ukx"),
+            [
+                "T_CharacterSkins.utx",
+                "T_CinematicSkins.utx",
+                "T_WeaponSkins.utx"
+            ]
+        );
+        assert_eq!(skin_packages("K_Male.ukx").len(), 2);
     }
 
     #[test]

@@ -368,8 +368,8 @@ pub fn run(
 /// or a UE1 vertex-animated mesh (`LodMesh` / `Mesh`).
 /// Skin packages a UE2 game keeps next to a mesh package: for
 /// `<install>/Animations/X.ukx`, `<install>/Textures/PlayerSkins.utx`
-/// (characters) or `WeaponSkins.utx` (Weapons.ukx), or UC2's `T_CharacterSkins.utx`
-/// and `T_CinematicSkins.utx`. Empty when not found.
+/// (characters) or `WeaponSkins.utx` (Weapons.ukx), or UC2's skin packages
+/// (`uc2_skins::skin_packages`). Empty when not found.
 fn auto_skins(source: &Path) -> Vec<std::path::PathBuf> {
     let ext = source
         .extension()
@@ -401,11 +401,12 @@ fn auto_skins(source: &Path) -> Vec<std::path::PathBuf> {
     if let Some(p) = in_textures(wanted) {
         return vec![p];
     }
-    // UC2 keeps character skins in T_CharacterSkins.utx (cinematic ones in
-    // T_CinematicSkins.utx).
-    unrealizer_core::assets::ue2::uc2_skins::SKIN_PACKAGES
-        .iter()
-        .filter_map(|n| in_textures(n))
+    // UC2 keeps character skins in T_CharacterSkins.utx, cinematic ones in
+    // T_CinematicSkins.utx, and weapon, pickup and vehicle skins apart.
+    let file = source.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    unrealizer_core::assets::ue2::uc2_skins::skin_packages(file)
+        .into_iter()
+        .filter_map(in_textures)
         .collect()
 }
 

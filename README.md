@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/urpackage-org/Unrealizer/releases"><img src="https://img.shields.io/badge/release-v0.3.3-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="Release v0.3.3"></a>
+  <a href="https://github.com/urpackage-org/Unrealizer/releases"><img src="https://img.shields.io/badge/release-v0.3.10-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="Release v0.3.10"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="GPL-3.0 License"></a>
   <a href="docs/games.md"><img src="https://img.shields.io/badge/engines-UE1%20%C2%B7%20UE2%20%C2%B7%20UE3%20%C2%B7%20UE4%20%C2%B7%20UE5%20%2B%20Consoles-22120C?style=for-the-badge&amp;labelColor=090808&amp;color=FFB61C" alt="Engines UE1 UE2 UE3 UE4 UE5 + Consoles"></a>
   <a href="https://github.com/urpackage-org/Unrealizer/releases"><img src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20Linux-22120C?style=for-the-badge&amp;labelColor=090808&amp;color=969CA6" alt="Windows and Linux"></a>
@@ -26,7 +26,7 @@ My favorite part is the **Character and Weapon Mixer**. You can take a head from
 
 New here? Start with the [quick start](docs/quick-start.md), check the [wiki](docs/wiki/README.md), or jump into the [3D viewer guide](docs/viewer/README.md).
 
-**Watch & Download:** [YouTube Walkthrough (3:28)](https://youtu.be/vZRP-dSqHpI) · [GitHub Releases](https://github.com/urpackage-org/Unrealizer/releases/tag/v0.3.3) · [Nexus Mods](https://www.nexusmods.com/unrealtournament2004/mods/2516) · [ModDB](https://www.moddb.com/games/unreal-tournament-2004/downloads/unrealizer-v010) · [GameBanana](https://gamebanana.com/tools/25223) · [urPackage Mod Hub](https://urpackage.github.io/)
+**Watch & Download:** [YouTube Walkthrough (3:17)](https://youtu.be/OVXuEYosCtg) · [GitHub Releases](https://github.com/urpackage-org/Unrealizer/releases/tag/v0.3.10) · [Nexus Mods](https://www.nexusmods.com/unrealtournament2004/mods/2516) · [ModDB](https://www.moddb.com/games/unreal-tournament-2004/downloads/unrealizer-v010) · [GameBanana](https://gamebanana.com/tools/25223) · [urPackage Mod Hub](https://urpackage.github.io/)
 
 ---
 
@@ -148,9 +148,9 @@ Run `unrealizer support` (or read [docs/games.md](docs/games.md)) for the full p
 
 | Era | Titles & Console Editions | Highlights |
 |---|---|---|
-| **UE1** | Unreal Gold, UT99 PC, UT99 PS2 (`.umd`, `.lin`, AICA audio), UT99 Dreamcast (`.u`, `.unr`, `.utx`, `.pvr`, `.adx`, `.dat`) | Vertex & LOD meshes, BSP maps, textures, sounds/music, `.umod`/`.umd` unpacking |
-| **UE2** | Unreal Championship 1, UT2003, UT2004, Unreal II (`.un2`, Golem `.gem`), Unreal Championship 2 (Xbox) | Rigged characters & animations, static meshes (glTF / FBX), maps (terrain, movers, lights), mixer, `.usx` export |
-| **UE3** | Unreal Tournament 3 PC, UT3 PS3 (big-endian `.xxx`, zlib, RSX textures, `.msf` audio), UT3 Xbox 360 (big-endian `.xxx`, LZX, tiled textures, `.xma` audio) | Skeletal meshes, animations, static meshes + collision hulls, BSP/terrain maps, audio, `--to ut2004` |
+| **UE1** | Unreal Gold, UT99 PC, UT99 PS2 (`.umd`, `.lin`, AICA audio), UT99 Dreamcast (`.u`, `.unr`, `.utx`, `.pvr`, `.adx`, `.dat`), pre-release builds (Unreal 0.98, Feb 1998 beta `v35` to `v42`, `v55`) | Vertex & LOD meshes, BSP maps, textures, sounds/music, `.umod`/`.umd` unpacking |
+| **UE2** | Unreal Championship 1, UT2003, UT2004, Unreal II (`.un2`, Golem `.gem`), Unreal Championship 2 (Xbox, default character and prop skins), pre-release builds (UTX build 763, Unreal II 2000 & E3A, UT2003 927, Unreal Warfare) | Rigged characters & animations, static meshes (glTF / FBX), maps (terrain, movers, lights), mixer, `.usx` export |
+| **UE3** | Unreal Tournament 3 PC, UT3 PS3 (big-endian `.xxx`, zlib, RSX textures, `.msf` audio), UT3 Xbox 360 (big-endian `.xxx`, LZX, tiled textures, `.xma` audio), Gears of War 1, 2, 3, & Judgment Xbox 360 (`.xxx`) | Skeletal meshes, animations, static meshes + collision hulls, BSP/terrain maps, audio, `--to ut2004` |
 | **UE4 / UE5** | Status: **UE4 supported**, UE5 cooked content readable | `.pak` v1–v11 & IoStore (`.utoc`/`.ucas`) browsing, AES & `.usmap` support, UT4 auto-detection, static & skeletal meshes, animations (including inline ACL), PBR materials & batch textures, `.umap` scenes + lights (including World Partition cells), Blender & 3D-print ready ([docs/ue4-ue5.md](docs/ue4-ue5.md)) |
 
 ## Extra tools included

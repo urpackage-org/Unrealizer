@@ -121,7 +121,8 @@ ids: `health_vial`, `health_pack`, `health_keg`, `armor_small`, `armor_big`,
   surfaces. The game's **Build All** does the real CSG.
 - Textures: brushes take a texture name you type (it must exist in the
   game, and its package should be open in UnrealEd's Texture Browser before
-  import). Pieces from the same game keep their texture names; pieces from
+  import). When the target game is installed, the panel warns about names
+  missing from its `Textures` folder and offers a close match. Pieces from the same game keep their texture names; pieces from
   another game get the editor default texture, because their textures are
   not in the target game's packages.
 - Meshes and map pieces become one semisolid brush each. Big pieces (over

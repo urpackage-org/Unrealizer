@@ -65,6 +65,9 @@ pub struct ResolvedUe2Material {
     pub shader_class: String,
     /// One-line human-readable description of the resolved chain.
     pub summary: String,
+    /// The surface is solid even under an alpha-blending `FinalBlend`: its
+    /// alpha only masked a reflection (see [`opacity_is_reflection_mask`]).
+    pub opaque: bool,
 }
 
 /// Plug-in point for callers that own package storage. `from_pkg`/`owner` are
@@ -513,6 +516,7 @@ fn eval_texture(cx: &mut Cx<'_>, obj: &Obj) -> Option<ResolvedUe2Material> {
         reflection: None,
         shader_class: obj.class.clone(),
         summary: format!("Texture '{}'", obj.name),
+        opaque: false,
     })
 }
 
@@ -535,6 +539,7 @@ fn start(obj: &Obj, base: Option<&ResolvedUe2Material>) -> ResolvedUe2Material {
         reflection: None,
         shader_class: String::new(),
         summary: String::new(),
+        opaque: false,
     });
     res.material.name = obj.name.clone();
     res.material.source_name = obj.name.clone();
@@ -554,7 +559,12 @@ fn eval_shader(
     depth: usize,
 ) -> Option<ResolvedUe2Material> {
     let d = child(cx, owner, obj, "Diffuse", depth);
-    let o = child(cx, owner, obj, "Opacity", depth);
+    let alpha_is_mask = opacity_is_reflection_mask(cx, owner, obj);
+    let o = if alpha_is_mask {
+        None
+    } else {
+        child(cx, owner, obj, "Opacity", depth)
+    };
     let spec = obj.obj("Specular").is_some();
     let spec_res = child(cx, owner, obj, "Specular", depth);
     let spec_mask = child(cx, owner, obj, "SpecularityMask", depth);
@@ -579,6 +589,11 @@ fn eval_shader(
     }
 
     let mut diffuse = d.as_ref().and_then(|x| x.diffuse.clone());
+    res.opaque = alpha_is_mask;
+    if alpha_is_mask {
+        diffuse = diffuse.as_ref().and_then(opaque_copy);
+        summary += " (Opacity is the reflection mask: solid)";
+    }
     if d.is_none() {
         if let Some(si) = &si {
             // Self-illuminated only: the glow texture is the surface.
@@ -707,6 +722,7 @@ fn eval_final_blend(
     }
     match fb {
         1 | 5 => set_blend(&mut res.material, BlendMode::Modulate),
+        2 | 3 if inner.opaque => {}
         // glTF/viewer have no combined depth-writing alpha-test + blend mode; when
         // alpha testing and depth writes are both active (e.g. hair/clothes cutouts),
         // prefer Masked so depth sorting stays intact over soft edges.
@@ -907,6 +923,67 @@ fn make_tex(
     t.push_mip(IrTextureMip::new(w as u32, h as u32, pixels).ok()?)
         .ok()?;
     Some(t)
+}
+
+/// UC2 (Xbox) skins reuse one texture's alpha for everything. The ShenuCycle
+/// bike's Shader takes `Opacity` from the diffuse texture whose alpha its
+/// `Combiner` already uses as the env-map `Mask`, under an alpha-blend
+/// `FinalBlend`; read as UE2 PC rules, the bike is 70% see-through. When a
+/// UC2 Shader's `Opacity` is the plain texture that its Diffuse Combiner
+/// (Add_With_Mask_Modulation) uses as both base colour and `Mask`, that alpha
+/// is a reflection mask, and the surface is solid.
+fn opacity_is_reflection_mask(cx: &mut Cx<'_>, owner: &Owner, obj: &Obj) -> bool {
+    let uc2 = cx
+        .resolver
+        .get_package(owner.as_deref())
+        .is_some_and(|(p, _)| p.header.is_uc2());
+    if !uc2 {
+        return false;
+    }
+    let (Some(op), Some(dr)) = (obj.obj("Opacity"), obj.obj("Diffuse")) else {
+        return false;
+    };
+    let Some(op_at) = locate(cx, owner, op) else {
+        return false;
+    };
+    let Some((d_owner, d_idx)) = locate(cx, owner, dr) else {
+        return false;
+    };
+    let Some(diffuse) = load_object(cx, &d_owner, d_idx) else {
+        return false;
+    };
+    // CO_Add_With_Mask_Modulation: Material2 + Material1 * Mask.alpha.
+    if !diffuse.class.eq_ignore_ascii_case("Combiner")
+        || diffuse.byte("CombineOperation") != Some(6)
+    {
+        return false;
+    }
+    let same = |cx: &mut Cx<'_>, prop: &str| {
+        diffuse
+            .obj(prop)
+            .and_then(|r| locate(cx, &d_owner, r))
+            .is_some_and(|at| at == op_at)
+    };
+    // The base colour texture masks its own env map and is the Opacity.
+    // An effect whose Opacity is an animated env map (UC2's bio goo) is not.
+    if !(same(cx, "Mask") && same(cx, "Material2")) {
+        return false;
+    }
+    let (o_owner, o_idx) = op_at;
+    load_object(cx, &o_owner, o_idx).is_some_and(|o| o.class.eq_ignore_ascii_case("Texture"))
+}
+
+/// `t` with every alpha set to 255 (and no cut-out).
+fn opaque_copy(t: &IrTexture) -> Option<IrTexture> {
+    let (w, h, px) = base_px(t)?;
+    let mut rgba = px.to_vec();
+    for p in rgba.as_chunks_mut::<4>().0 {
+        p[3] = 255;
+    }
+    let mut out = make_tex(&t.name, w, h, rgba, Some(t))?;
+    out.masked = false;
+    out.alpha_texture = false;
+    Some(out)
 }
 
 fn solid_texture(name: &str, rgba: [u8; 4]) -> Option<IrTexture> {
@@ -1289,6 +1366,8 @@ mod tests {
         names: Vec<String>,
         classes: Vec<String>,
         exports: Vec<(usize, String, Vec<u8>)>,
+        /// Write a UC2 (v140, licensee 0) header instead of UT2004's.
+        uc2: bool,
     }
 
     impl Builder {
@@ -1405,8 +1484,8 @@ mod tests {
                 header: PackageHeader {
                     tag: PACKAGE_FILE_TAG,
                     generation: EngineGeneration::Ue2,
-                    version: 128,
-                    licensee_version: 29,
+                    version: if self.uc2 { 140 } else { 128 },
+                    licensee_version: if self.uc2 { 0 } else { 29 },
                     legacy_file_version: 0,
                     file_version_ue4: 0,
                     file_version_ue5: 0,
@@ -1477,6 +1556,86 @@ mod tests {
         t.as_ref().unwrap().base().unwrap().pixels[..4]
             .try_into()
             .unwrap()
+    }
+
+    /// The ShenuCycle graph: FinalBlend(AlphaBlend) -> Shader(Diffuse =
+    /// Combiner(EnvMap + Diffuse, Mask = Diffuse), Opacity = Diffuse).
+    fn shenu_cycle(uc2: bool) -> ResolvedUe2Material {
+        let mut b = Builder {
+            uc2,
+            ..Default::default()
+        };
+        let d = b.texture("Shenu_Diffuse", [174, 75, 101, 75], false);
+        let env = b.texture("Env", [97, 107, 76, 255], false);
+        let kp = [
+            b.byte("CombineOperation", 6),
+            b.obj("Material1", env),
+            b.obj("Material2", d),
+            b.obj("Mask", d),
+        ];
+        let k = b.mat("Combiner", "Shenu_Combiner", &kp);
+        let sp = [
+            b.obj("Diffuse", k),
+            b.obj("Opacity", d),
+            b.flag("TwoSided", true),
+        ];
+        let s = b.mat("Shader", "Shenu_Shader", &sp);
+        let fp = [b.byte("FrameBufferBlending", 2), b.obj("Material", s)];
+        let f = b.mat("FinalBlend", "Shenu_FinalBlend", &fp);
+        run(b, f, 0).unwrap()
+    }
+
+    #[test]
+    fn uc2_opacity_that_masks_the_env_map_stays_solid() {
+        let res = shenu_cycle(true);
+        assert_eq!(
+            res.material.blend_mode,
+            BlendMode::Opaque,
+            "{}",
+            res.summary
+        );
+        assert_eq!(px0(&res.diffuse)[3], 255);
+        assert!(res.opacity_texture.is_none());
+        assert!(res.material.two_sided);
+    }
+
+    #[test]
+    fn uc2_goo_with_an_env_map_opacity_stays_see_through() {
+        // GooBall: Shader(Diffuse = Combiner(Add, Material2 = Mask = env
+        // map), Opacity = that env map); no FinalBlend.
+        let mut b = Builder {
+            uc2: true,
+            ..Default::default()
+        };
+        let sma = b.texture("SMA", [5, 15, 0, 153], false);
+        let ep = [b.obj("Material", sma)];
+        let env = b.mat("TexEnvMap", "SM", &ep);
+        let goo = b.texture("darkgoo2", [49, 48, 29, 255], false);
+        let kp = [
+            b.byte("CombineOperation", 3),
+            b.byte("AlphaOperation", 2),
+            b.obj("Material1", goo),
+            b.obj("Material2", env),
+            b.obj("Mask", env),
+        ];
+        let k = b.mat("Combiner", "C1", &kp);
+        let sp = [b.obj("Diffuse", k), b.obj("Opacity", env)];
+        let s = b.mat("Shader", "BioSphere_Skin", &sp);
+        let res = run(b, s, 0).unwrap();
+        assert_eq!(
+            res.material.blend_mode,
+            BlendMode::Translucent,
+            "{}",
+            res.summary
+        );
+        assert!(!res.opaque);
+    }
+
+    #[test]
+    fn ut2004_keeps_the_same_graph_see_through() {
+        let res = shenu_cycle(false);
+        assert_eq!(res.material.blend_mode, BlendMode::Translucent);
+        assert_eq!(px0(&res.diffuse)[3], 75);
     }
 
     #[test]

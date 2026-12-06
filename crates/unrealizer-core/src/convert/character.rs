@@ -89,13 +89,24 @@ pub fn resolve_ue2_slots_from_search(
         };
         let slot = &closure.character.mesh.materials[i];
         closure.materials[i] = Some(res.material);
-        closure.manifest.entries.push(ClosureManifestEntry {
+        let entry = ClosureManifestEntry {
             source_name: object_name(pkg, ObjectRef::from_raw(slot.texture_ref)),
             source_class: res.shader_class,
             required: false,
             target_name: Some(texture.name.clone()),
             status: "resolved".into(),
-        });
+        };
+        // The slot's first pass logged it unresolved: replace that line so
+        // the report doesn't count the slot both ways.
+        match closure
+            .manifest
+            .entries
+            .iter_mut()
+            .find(|e| e.status == "unresolved" && e.source_name == entry.source_name)
+        {
+            Some(old) => *old = entry,
+            None => closure.manifest.entries.push(entry),
+        }
         closure.textures[i] = Some(texture);
     }
 }

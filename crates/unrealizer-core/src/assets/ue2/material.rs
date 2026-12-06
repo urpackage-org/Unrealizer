@@ -929,8 +929,9 @@ fn make_tex(
 /// bike's Shader takes `Opacity` from the diffuse texture whose alpha its
 /// `Combiner` already uses as the env-map `Mask`, under an alpha-blend
 /// `FinalBlend`; read as UE2 PC rules, the bike is 70% see-through. When a
-/// UC2 Shader's `Opacity` is the same texture as its Diffuse Combiner's
-/// `Mask`, that alpha is a reflection mask, and the surface is solid.
+/// UC2 Shader's `Opacity` is the plain texture that its Diffuse Combiner
+/// (Add_With_Mask_Modulation) uses as both base colour and `Mask`, that alpha
+/// is a reflection mask, and the surface is solid.
 fn opacity_is_reflection_mask(cx: &mut Cx<'_>, owner: &Owner, obj: &Obj) -> bool {
     let uc2 = cx
         .resolver
@@ -951,13 +952,25 @@ fn opacity_is_reflection_mask(cx: &mut Cx<'_>, owner: &Owner, obj: &Obj) -> bool
     let Some(diffuse) = load_object(cx, &d_owner, d_idx) else {
         return false;
     };
-    if !diffuse.class.eq_ignore_ascii_case("Combiner") {
+    // CO_Add_With_Mask_Modulation: Material2 + Material1 * Mask.alpha.
+    if !diffuse.class.eq_ignore_ascii_case("Combiner")
+        || diffuse.byte("CombineOperation") != Some(6)
+    {
         return false;
     }
-    diffuse
-        .obj("Mask")
-        .and_then(|m| locate(cx, &d_owner, m))
-        .is_some_and(|mask_at| mask_at == op_at)
+    let same = |cx: &mut Cx<'_>, prop: &str| {
+        diffuse
+            .obj(prop)
+            .and_then(|r| locate(cx, &d_owner, r))
+            .is_some_and(|at| at == op_at)
+    };
+    // The base colour texture masks its own env map and is the Opacity.
+    // An effect whose Opacity is an animated env map (UC2's bio goo) is not.
+    if !(same(cx, "Mask") && same(cx, "Material2")) {
+        return false;
+    }
+    let (o_owner, o_idx) = op_at;
+    load_object(cx, &o_owner, o_idx).is_some_and(|o| o.class.eq_ignore_ascii_case("Texture"))
 }
 
 /// `t` with every alpha set to 255 (and no cut-out).
@@ -1584,6 +1597,38 @@ mod tests {
         assert_eq!(px0(&res.diffuse)[3], 255);
         assert!(res.opacity_texture.is_none());
         assert!(res.material.two_sided);
+    }
+
+    #[test]
+    fn uc2_goo_with_an_env_map_opacity_stays_see_through() {
+        // GooBall: Shader(Diffuse = Combiner(Add, Material2 = Mask = env
+        // map), Opacity = that env map); no FinalBlend.
+        let mut b = Builder {
+            uc2: true,
+            ..Default::default()
+        };
+        let sma = b.texture("SMA", [5, 15, 0, 153], false);
+        let ep = [b.obj("Material", sma)];
+        let env = b.mat("TexEnvMap", "SM", &ep);
+        let goo = b.texture("darkgoo2", [49, 48, 29, 255], false);
+        let kp = [
+            b.byte("CombineOperation", 3),
+            b.byte("AlphaOperation", 2),
+            b.obj("Material1", goo),
+            b.obj("Material2", env),
+            b.obj("Mask", env),
+        ];
+        let k = b.mat("Combiner", "C1", &kp);
+        let sp = [b.obj("Diffuse", k), b.obj("Opacity", env)];
+        let s = b.mat("Shader", "BioSphere_Skin", &sp);
+        let res = run(b, s, 0).unwrap();
+        assert_eq!(
+            res.material.blend_mode,
+            BlendMode::Translucent,
+            "{}",
+            res.summary
+        );
+        assert!(!res.opaque);
     }
 
     #[test]

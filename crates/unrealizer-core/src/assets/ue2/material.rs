@@ -454,9 +454,9 @@ fn eval_ps_shader(
     Some(res)
 }
 
-/// A UC2 screen effect, drawn as a faint additive glow of its first texture
-/// input (`Mask`, `Diffuse`, `RemapTexture`, else any), so the surface shows
-/// without hiding what is behind it.
+/// A UC2 screen effect, drawn from its first texture input (`Mask`,
+/// `Diffuse`, `RemapTexture`, else any) so the surface shows without hiding
+/// what is behind it.
 fn eval_ps_effect(
     cx: &mut Cx<'_>,
     owner: &Owner,
@@ -486,10 +486,20 @@ fn eval_ps_effect(
     res.emissive = None;
     res.opacity_texture = None;
     res.reflection = None;
-    set_blend(&mut res.material, BlendMode::Additive);
+    // A distortion (heat haze, the Iron Spirit shell) bends what is behind
+    // it: draw it as faint glass so it never hides the mesh it wraps. A
+    // colour remap (the sniper lens) adds its ramp on top.
+    let how = if obj.class.to_ascii_lowercase().contains("distortion") {
+        set_blend(&mut res.material, BlendMode::Translucent);
+        res.material.base_color_tint[3] = 0.15;
+        "faint glass"
+    } else {
+        set_blend(&mut res.material, BlendMode::Additive);
+        "additive"
+    };
     res.material.two_sided = true;
     res.summary = format!(
-        "{} '{}' (screen effect, drawn additive) {from} -> {}",
+        "{} '{}' (screen effect, drawn {how}) {from} -> {}",
         obj.class, obj.name, inner.summary
     );
     Some(res)
@@ -1700,7 +1710,8 @@ mod tests {
         let e = b.mat("PSDistortionMaterial", "Invis_distort", &p);
         let res = run(b, e, 0).unwrap();
         assert_eq!(px0(&res.diffuse), [90, 90, 120, 255]);
-        assert_eq!(res.material.blend_mode, BlendMode::Additive);
+        assert_eq!(res.material.blend_mode, BlendMode::Translucent);
+        assert!(res.material.base_color_tint[3] < 0.5);
         assert!(res.summary.contains("screen effect"), "{}", res.summary);
     }
 

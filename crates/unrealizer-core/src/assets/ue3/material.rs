@@ -32,6 +32,8 @@ pub struct Ue3MaterialInfo {
     pub normal_ref: Option<i32>,
     pub emissive_ref: Option<i32>,
     pub opacity_ref: Option<i32>,
+    /// Diffuse/albedo tint from `*Diffuse*Color*` / `*BaseColor*` / `*Tint*` vector parameters.
+    pub base_color_tint: Option<[f32; 4]>,
     /// Colour of the emissive map (a `*Emissive*Color*` vector parameter,
     /// HDR). UT3 character materials use the map's red channel as the
     /// glow mask times this colour.
@@ -57,6 +59,7 @@ impl Default for Ue3MaterialInfo {
             normal_ref: None,
             emissive_ref: None,
             opacity_ref: None,
+            base_color_tint: None,
             emissive_color: None,
             parent_ref: None,
             is_instance: false,
@@ -83,6 +86,9 @@ impl Ue3MaterialInfo {
         }
         if self.opacity_ref.is_none() {
             self.opacity_ref = parent.opacity_ref;
+        }
+        if self.base_color_tint.is_none() {
+            self.base_color_tint = parent.base_color_tint;
         }
         if self.emissive_color.is_none() {
             self.emissive_color = parent.emissive_color;
@@ -157,13 +163,31 @@ pub fn read_material_info_single(
                 "Parent" => info.parent_ref = object_value(pkg, payload).filter(|&v| v != 0),
                 "TextureParameterValues" => params = texture_parameters(pkg, payload),
                 "VectorParameterValues" => {
-                    info.emissive_color = vector_parameters(pkg, payload)
-                        .into_iter()
+                    let vparams = vector_parameters(pkg, payload);
+                    info.emissive_color = vparams
+                        .iter()
                         .find(|(n, _)| {
                             let n = n.to_ascii_lowercase();
                             n.contains("emissive") && (n.contains("color") || n.contains("colour"))
                         })
                         .map(|(_, c)| [c[0], c[1], c[2]]);
+                    info.base_color_tint = vparams
+                        .iter()
+                        .find(|(n, _)| {
+                            let nl = n.to_ascii_lowercase();
+                            matches!(
+                                nl.as_str(),
+                                "diffuse"
+                                    | "diffusecolor"
+                                    | "diffuse_color"
+                                    | "basecolor"
+                                    | "base_color"
+                                    | "albedo"
+                                    | "tint"
+                                    | "color"
+                            )
+                        })
+                        .map(|(_, c)| [c[0], c[1], c[2], 1.0]);
                 }
                 "BasePropertyOverrides" => {
                     if let Some(sub) = tagged(pkg, payload) {

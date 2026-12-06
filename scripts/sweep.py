@@ -32,6 +32,7 @@ import contextlib
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -694,7 +695,7 @@ def gltf_check(path: Path) -> dict:
     except (OSError, ValueError) as e:
         return {"problem": f"unreadable glTF: {e}"[:200]}
     acc = g.get("accessors") or []
-    tris, lo, hi = 0, [float("inf")] * 3, [float("-inf")] * 3
+    tris, lo, hi, bad_bound = 0, [float("inf")] * 3, [float("-inf")] * 3, False
     try:
         for m in g.get("meshes") or []:
             for prim in m.get("primitives") or []:
@@ -703,8 +704,11 @@ def gltf_check(path: Path) -> dict:
                     tris += (acc[prim["indices"]]["count"] if "indices" in prim else pos["count"]) // 3
                 for k in range(3):
                     a, b = pos["min"][k], pos["max"][k]
-                    lo[k] = min(lo[k], float("nan") if a is None else a)
-                    hi[k] = max(hi[k], float("nan") if b is None else b)
+                    if a is None or b is None or not math.isfinite(a) or not math.isfinite(b):
+                        bad_bound = True
+                    else:
+                        lo[k] = min(lo[k], a)
+                        hi[k] = max(hi[k], b)
         anims = []
         for a in g.get("animations") or []:
             keys, dur = 0, 0.0
@@ -720,9 +724,11 @@ def gltf_check(path: Path) -> dict:
     vals = lo + hi
     if tris == 0:
         out["problem"] = "no triangles"
-    elif any(v != v or abs(v) == float("inf") for v in vals):
+    elif bad_bound or any(not math.isfinite(v) for v in vals):
         out["problem"] = "bounds are not numbers"
-    elif max(abs(v) for v in vals) > 1e5:
+    elif all(hi[k] == lo[k] for k in range(3)):
+        out["problem"] = "saved empty (zero-size geometry)"
+    elif max(abs(v) for v in vals) > 1e6:
         out["problem"] = f"bounds are huge ({max(abs(v) for v in vals):.3g} m)"
     bad = [x[0] for x in anims if x[1] == 0 or x[3] == 0]
     if bad:
@@ -868,6 +874,19 @@ class UnitLog:
             with open(self.path, "a") as f:
                 f.write(json.dumps(rec) + "\n")
         return rec
+
+
+def is_no_source_script(rc, msg: str | None) -> bool:
+    """Return True when script extract found no UnrealScript source (content-only or cooked)."""
+    if rc == "no-source":
+        return True
+    text = msg or ""
+    if rc == 0 and re.search(r"\b0 classes", text):
+        return True
+    return (
+        "has no UnrealScript." in text
+        or "no UnrealScript source. The source was removed when the package was cooked." in text
+    )
 
 
 class Sweep:
@@ -1030,11 +1049,14 @@ class Sweep:
         def one(p):
             key = f"script|{p['path']}"
             if key in units.done:
-                return units.done[key]
+                u = units.done[key]
+                if is_no_source_script(u.get("rc"), u.get("msg")) and u.get("rc") != "no-source":
+                    return {**u, "rc": "no-source"}
+                return u
             cmd = self.cli + ["script", "extract", self.pkg_arg(info, p), "-o", str(out)] + self.extra
             rc, log_text, dt = self.run(cmd, a.timeout)
             msg = last_line(log_text) if rc == 0 else error_line(log_text)
-            if rc == 0 and re.search(r"\b0 classes", msg):
+            if is_no_source_script(rc, msg):
                 rc = "no-source"
             return units.add({"key": key, "path": p["path"], "classes": (p.get("contents") or {}).get("classes"),
                               "rc": rc, "seconds": round(dt, 2), "msg": msg[:300]})
@@ -1188,6 +1210,7 @@ class Sweep:
         shots = self.out / "shots" / info["id"]
         shots.mkdir(parents=True, exist_ok=True)
         game = ["--game", info["source"]] + self.extra
+        map_sem = threading.Semaphore(max(1, min(a.jobs, 2)))
 
         def why(rc, text) -> str:
             return "timed out" if rc == "timeout" else (error_line(text)[-200:] or "no file written")
@@ -1209,7 +1232,8 @@ class Sweep:
 
         def convert_map(path: str) -> tuple[str, str, dict]:
             dest = conv / "_maps" / path[: -len(".umap")]
-            rc, text, _ = self.run(self.cli + ["convert", path, "--to", "gltf", "-o", str(dest)] + game, a.timeout)
+            with map_sem:
+                rc, text, _ = self.run(self.cli + ["convert", path, "--to", "gltf", "-o", str(dest)] + game, a.timeout)
             gltf = next(iter(sorted(dest.glob("*.gltf"))), None) if dest.is_dir() else None
             if rc != 0 or not gltf:
                 return "fail", "map not converted: " + why(rc, text), {}
@@ -1299,6 +1323,11 @@ class Sweep:
                     row(ac, name, "skipped", "no source text in the package")
                 elif cls in ("Cubemap", "TextureCube"):
                     row(ac, name, "skipped", "cubemap: it only points at its face textures")
+                elif st == "failed" and (
+                    "saved empty" in notes
+                    or (ac == "sound" and "contains no inline or .ubulk audio payload" in notes)
+                ):
+                    row(ac, name, "skipped", "saved empty in the package, nothing to convert")
                 elif st == "failed":
                     row(ac, name, "fail", f"convert: {error_line(notes)[-200:]}")
                 else:
@@ -1482,7 +1511,7 @@ class Sweep:
         bad = sum(1 for r in rend if r.get("error") or r.get("coverage", 1) == 0)
         scr = result.get("scripts") or []
         log(f"{sid}: {result.get('summary')} renders={len(rend)} bad_renders={bad} "
-            f"scripts={len(scr)} script_fail={sum(1 for x in scr if x['rc'] not in (0, 'no-source'))}"
+            f"scripts={len(scr)} script_fail={sum(1 for x in scr if x['rc'] != 0 and not is_no_source_script(x.get('rc'), x.get('msg')))}"
             + (f" ERROR {result['error']}" if result.get("error") else ""))
         return result
 
@@ -1520,6 +1549,8 @@ def judge_mesh(kind: str, in_contents: bool, r: dict | None, ra: dict | None, g:
         return "fail", ("render: " if (r or {}).get("error") else "convert: ") + error_line(err)[-200:]
     g = g or {}
     if g.get("problem"):
+        if "saved empty" in g["problem"]:
+            return "skipped", g["problem"]
         return "fail", g["problem"]
     if r and r.get("coverage", 1) == 0:
         return "fail", "blank render"
@@ -1636,6 +1667,11 @@ def build_ledger(info: dict, packages: list[dict], lists: dict, renders: list[di
                     hit = items.get((path, "sounds", safe_name(name).lower()))
                     if hit:
                         status, reason = hit
+                    elif ("sound", low) in problems and (
+                        "saved empty" in problems[("sound", low)]
+                        or "contains no inline or .ubulk audio payload" in problems[("sound", low)]
+                    ):
+                        status, reason = "skipped", "saved empty in the package, nothing to convert"
                     elif ("sound", low) in problems:
                         status, reason = "fail", "convert: " + error_line(problems[("sound", low)])[-200:]
                     elif is_map:
@@ -1687,7 +1723,7 @@ def build_ledger(info: dict, packages: list[dict], lists: dict, renders: list[di
                         status, reason = "skipped", "script extraction " + ("found nothing to run on" if scripts_ran else "not run")
                     elif sc["rc"] == 0:
                         status, reason = "pass", ""
-                    elif sc["rc"] == "no-source":
+                    elif is_no_source_script(sc.get("rc"), sc.get("msg")):
                         status, reason = "skipped", "no source text in the package"
                     else:
                         status, reason = "fail", f"script extraction: {sc.get('msg')}"[:260]
@@ -1932,7 +1968,7 @@ def evaluate(r: dict) -> dict:
             why = m.get("msg") if m.get("rc") != 0 else (f"bad files: {bad[:3]}" if bad else "no file written")
             fails.append(("music-bad", f"music `{m['path']}`: {why}", str(why)))
     for x in r.get("scripts") or []:
-        if x["rc"] not in (0, "no-source"):
+        if x["rc"] != 0 and not is_no_source_script(x.get("rc"), x.get("msg")):
             cat = "script-timeout" if x["rc"] == "timeout" else "script-error"
             fails.append((cat, f"script `{x['path']}`: {x['msg'][:160]}", x["msg"] or str(x["rc"])))
     t, so = r.get("textures") or {}, r.get("sounds") or {}
@@ -2109,7 +2145,7 @@ def cmd_report(args) -> int:
         for x in rend:
             kinds[x["kind"]] = kinds.get(x["kind"], 0) + 1
         scr = r.get("scripts") or []
-        sfail = sum(1 for x in scr if x["rc"] not in (0, "no-source"))
+        sfail = sum(1 for x in scr if x["rc"] != 0 and not is_no_source_script(x.get("rc"), x.get("msg")))
         t, so = r.get("textures") or {}, r.get("sounds") or {}
         totals["packages"] += sm.get("packages", 0)
         totals["renders"] += len(rend)

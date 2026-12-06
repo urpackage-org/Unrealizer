@@ -130,7 +130,9 @@ pub fn decode(format: TextureFormat, data: &[u8], width: u32, height: u32) -> Re
         | TextureFormat::G8
         | TextureFormat::Rgb8
         | TextureFormat::Rgba8
-        | TextureFormat::Bgra8 => Err(ParseError::UnsupportedCompression {
+        | TextureFormat::Bgra8
+        | TextureFormat::V8U8
+        | TextureFormat::FloatRgba => Err(ParseError::UnsupportedCompression {
             codec: "not a block format; use codecs::texture::decode instead",
         }),
     }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
-use lzxd::{Lzxd, WindowSize, MAX_CHUNK_SIZE};
+use super::lzxd::{Lzxd, WindowSize, MAX_CHUNK_SIZE};
 
 use crate::error::{ParseError, Result};
 
@@ -12,7 +12,25 @@ use crate::error::{ParseError, Result};
 /// size of `min(remaining, 32 KB)`, or a 5-byte header starting with `0xFF`
 /// followed by big-endian `u16` uncompressed and `u16` compressed lengths.
 pub fn decompress(data: &[u8], expected_size: usize, window_size: WindowSize) -> Result<Vec<u8>> {
-    let mut lzxd = Lzxd::new(window_size);
+    match decompress_stream(data, expected_size, window_size, false) {
+        Ok(out) => Ok(out),
+        Err(first_err) => {
+            decompress_stream(data, expected_size, window_size, true).or(Err(first_err))
+        }
+    }
+}
+
+fn decompress_stream(
+    data: &[u8],
+    expected_size: usize,
+    window_size: WindowSize,
+    pad_odd_uncompressed: bool,
+) -> Result<Vec<u8>> {
+    let mut lzxd = if pad_odd_uncompressed {
+        Lzxd::new(window_size)
+    } else {
+        Lzxd::new_xbox360(window_size)
+    };
     let mut out = Vec::with_capacity(expected_size.min(64 << 20));
     let mut pos = 0usize;
 
@@ -103,5 +121,33 @@ mod tests {
     fn chunk_length_past_end_errors_without_panic() {
         let data = [0x0F, 0xFF]; // claims 4095 bytes with none following
         assert!(decompress(&data, 100, default_window_size()).is_err());
+    }
+
+    #[test]
+    fn odd_uncompressed_block_decodes_with_and_without_xbox360_no_pad() {
+        // First chunk: e8=0, kind=Uncompressed(3), size=3, R=(1,1,1), payload="abc" (no pad!).
+        // Second block in same chunk: kind=Uncompressed(3), size=3, R=(1,1,1), payload="def".
+        let mut unpadded = vec![
+            0x00, 0x30, 0x30, 0x00, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, b'a', b'b', b'c', 0x00,
+            0x60, 0x60, 0x00, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, b'd', b'e', b'f',
+        ];
+        let mut framed_unpadded = (unpadded.len() as u16).to_be_bytes().to_vec();
+        framed_unpadded.append(&mut unpadded);
+        assert_eq!(
+            decompress(&framed_unpadded, 6, default_window_size()).unwrap(),
+            b"abcdef"
+        );
+
+        // Same stream with CAB-style 1-byte pad after odd uncompressed block also succeeds via fallback.
+        let mut padded = vec![
+            0x00, 0x30, 0x30, 0x00, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, b'a', b'b', b'c', 0x00,
+            0x00, 0x60, 0x60, 0x00, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, b'd', b'e', b'f', 0x00,
+        ];
+        let mut framed_padded = (padded.len() as u16).to_be_bytes().to_vec();
+        framed_padded.append(&mut padded);
+        assert_eq!(
+            decompress(&framed_padded, 6, default_window_size()).unwrap(),
+            b"abcdef"
+        );
     }
 }

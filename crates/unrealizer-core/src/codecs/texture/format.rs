@@ -13,6 +13,10 @@ pub enum TextureFormat {
     Rgb8,
     Rgba8,
     Bgra8,
+    /// 16-bit signed normal/offset map (`PF_V8U8`, signed dU/dV).
+    V8U8,
+    /// 64-bit IEEE-754 binary16 RGBA (`PF_FloatRGBA`), tone-mapped/clamped to RGBA8.
+    FloatRgba,
     /// S3TC / BC1-3, decode+encode via `texpresso`.
     Dxt1,
     Dxt3,
@@ -48,8 +52,10 @@ impl TextureFormat {
     pub fn uncompressed_bytes_per_pixel(self) -> Option<usize> {
         match self {
             TextureFormat::G8 => Some(1),
+            TextureFormat::V8U8 => Some(2),
             TextureFormat::Rgb8 => Some(3),
             TextureFormat::Rgba8 | TextureFormat::Bgra8 => Some(4),
+            TextureFormat::FloatRgba => Some(8),
             _ => None,
         }
     }

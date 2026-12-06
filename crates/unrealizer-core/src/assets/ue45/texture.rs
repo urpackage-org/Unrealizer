@@ -34,7 +34,9 @@ fn epixel_format_from_u8(v: u8) -> Option<TextureFormat> {
         5 => Some(TextureFormat::Dxt1),       // PF_DXT1
         6 => Some(TextureFormat::Dxt3),       // PF_DXT3
         7 => Some(TextureFormat::Dxt5),       // PF_DXT5
+        10 => Some(TextureFormat::FloatRgba), // PF_FloatRGBA
         23 => Some(TextureFormat::Bc5),       // PF_BC5
+        24 => Some(TextureFormat::V8U8),      // PF_V8U8
         37 => Some(TextureFormat::Rgba8),     // PF_R8G8B8A8
         39 => Some(TextureFormat::Bc4),       // PF_BC4
         45 => Some(TextureFormat::Etc1),      // PF_ETC1
@@ -358,5 +360,14 @@ mod tests {
         let tex = read_texture(&pkg, &export, &data, None).unwrap();
         assert_eq!((tex.width, tex.height), (1, 1));
         assert_eq!(tex.mips[0].pixels, vec![0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn epixel_format_u8_maps_float_rgba_and_v8u8_only() {
+        assert_eq!(epixel_format_from_u8(10), Some(TextureFormat::FloatRgba));
+        assert_eq!(epixel_format_from_u8(23), Some(TextureFormat::Bc5));
+        assert_eq!(epixel_format_from_u8(24), Some(TextureFormat::V8U8));
+        // 12 is PF_ShadowDepth, not PF_V8U8
+        assert_eq!(epixel_format_from_u8(12), None);
     }
 }

@@ -159,6 +159,8 @@ pub fn decode(format: TextureFormat, data: &[u8], width: u32, height: u32) -> Re
         TextureFormat::Rgb8 => decode_rgb8(data, width as usize, height as usize),
         TextureFormat::Rgba8 => decode_uncompressed(data, width, height, [0, 1, 2, 3]),
         TextureFormat::Bgra8 => decode_uncompressed(data, width, height, [2, 1, 0, 3]),
+        TextureFormat::V8U8 => decode_v8u8(data, width as usize, height as usize),
+        TextureFormat::FloatRgba => decode_float_rgba(data, width, height),
         TextureFormat::P8 => Err(ParseError::InvalidData {
             offset: 0,
             message: "P8 needs a palette; call codecs::texture::p8::decode_p8 directly".into(),
@@ -202,6 +204,83 @@ fn decode_uncompressed(
         for (i, &ch) in channel_order.iter().enumerate() {
             dst[i] = src[ch];
         }
+    }
+    Ok(out)
+}
+
+/// Convert an IEEE-754 binary16 half-float bit pattern to `f32`.
+pub(crate) fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) & 1) as u32;
+    let exp = ((bits >> 10) & 0x1F) as u32;
+    let frac = (bits & 0x3FF) as u32;
+    if exp == 0 {
+        if frac == 0 {
+            return f32::from_bits(sign << 31);
+        }
+        let sign_mul = if sign != 0 { -1.0f32 } else { 1.0f32 };
+        return sign_mul * (frac as f32) * 2f32.powi(-24);
+    }
+    if exp == 0x1F {
+        return if frac == 0 {
+            if sign != 0 {
+                f32::NEG_INFINITY
+            } else {
+                f32::INFINITY
+            }
+        } else {
+            f32::NAN
+        };
+    }
+    f32::from_bits((sign << 31) | ((exp + 112) << 23) | (frac << 13))
+}
+
+/// Decode little-endian 64-bit IEEE-754 half-float RGBA (`PF_FloatRGBA`) to RGBA8.
+/// Applies Reinhard tone-mapping when any finite RGB sample exceeds 1.0, then
+/// linear-to-sRGB gamma on RGB and linear clamping on A.
+fn decode_float_rgba(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    let (pixel_count, needed) =
+        checked_byte_len(width as usize, height as usize, 8, data.len(), "FloatRGBA")?;
+    let mut has_hdr = false;
+    for px in data[..needed].chunks_exact(8) {
+        for ch in 0..3 {
+            let v = f16_to_f32(u16::from_le_bytes([px[ch * 2], px[ch * 2 + 1]]));
+            if v.is_finite() && v > 1.0 {
+                has_hdr = true;
+                break;
+            }
+        }
+        if has_hdr {
+            break;
+        }
+    }
+    let mut out = Vec::with_capacity(pixel_count * 4);
+    for px in data[..needed].chunks_exact(8) {
+        for ch in 0..3 {
+            let v = f16_to_f32(u16::from_le_bytes([px[ch * 2], px[ch * 2 + 1]]));
+            let mapped = if v.is_nan() || v <= 0.0 {
+                0.0
+            } else if v.is_infinite() {
+                // Keep +Inf at white (1.0) even when finite samples trigger Reinhard.
+                1.0
+            } else if has_hdr {
+                v / (1.0 + v)
+            } else {
+                v
+            };
+            let srgb = mapped.clamp(0.0, 1.0).powf(1.0 / 2.2);
+            out.push((srgb * 255.0).round() as u8);
+        }
+        let alpha = f16_to_f32(u16::from_le_bytes([px[6], px[7]]));
+        let a_clamped = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            if alpha == f32::INFINITY {
+                1.0
+            } else {
+                0.0
+            }
+        };
+        out.push((a_clamped * 255.0).round() as u8);
     }
     Ok(out)
 }
@@ -522,5 +601,43 @@ mod tests {
         );
         assert!(decode_texture_data(TEXF_L6V5U5, &[0], 1, 1, None).is_err());
         assert!(decode_texture_data(TEXF_A8, &[], 1, 1, None).is_err());
+    }
+
+    #[test]
+    fn f16_conversion_handles_special_values() {
+        assert_eq!(f16_to_f32(0x0000), 0.0);
+        assert_eq!(f16_to_f32(0x3800), 0.5);
+        assert_eq!(f16_to_f32(0x3C00), 1.0);
+        assert_eq!(f16_to_f32(0xBC00), -1.0);
+        assert!((f16_to_f32(0x0001) - 2f32.powi(-24)).abs() < 1e-12);
+        assert_eq!(f16_to_f32(0x7C00), f32::INFINITY);
+        assert_eq!(f16_to_f32(0xFC00), f32::NEG_INFINITY);
+        assert!(f16_to_f32(0x7E00).is_nan());
+    }
+
+    #[test]
+    fn decodes_float_rgba_hdr_and_ldr() {
+        // Pixel 0: (1.0, 0.0, -0.5, 1.0), Pixel 1: (4.0, NaN, +Inf, 0.5)
+        let bits: [u16; 8] = [
+            0x3C00, 0x0000, 0xB800, 0x3C00, // px0
+            0x4400, 0x7E00, 0x7C00, 0x3800, // px1 (4.0 -> HDR triggers Reinhard)
+        ];
+        let mut bytes = Vec::new();
+        for b in bits {
+            bytes.extend_from_slice(&b.to_le_bytes());
+        }
+        let rgba = decode(TextureFormat::FloatRgba, &bytes, 2, 1).unwrap();
+        assert_eq!(rgba.len(), 8);
+        assert_eq!(rgba[3], 255); // alpha 1.0
+        assert_eq!(rgba[7], 128); // alpha 0.5
+        assert_eq!(rgba[2], 0); // negative -> 0
+        assert_eq!(rgba[5], 0); // NaN -> 0
+        assert_eq!(rgba[6], 255); // +Inf stays 255 white even under HDR
+        assert!(rgba[4] > rgba[0]); // HDR 4.0 brighter than 1.0
+        assert!(decode(TextureFormat::FloatRgba, &[0; 7], 1, 1).is_err());
+        assert_eq!(
+            decode(TextureFormat::V8U8, &[0x80, 0x7f], 1, 1).unwrap(),
+            vec![0, 255, 255, 255]
+        );
     }
 }

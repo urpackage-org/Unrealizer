@@ -6,17 +6,21 @@
 //! `UCPawn_*` classes, so a viewer or converter can show the mesh skinned.
 //! Where several characters share a mesh, the one the mesh is named after
 //! wins. Skins live in `T_CharacterSkins.utx` unless noted.
+//!
+//! Meshes with no skin in the game: `RWeapSkaarj` (one invisible triangle),
+//! the camera rigs `Menu_CameraRig` and `20_Camera_Setup`, and the unused
+//! `HUD_WpSwitch` and `Lynx`.
 
 /// Texture packages, in the game's `Textures` folder, that hold the skins
 /// for the meshes in `mesh_package` (a file name such as `K_Weapons.ukx`):
-/// the character skins for every package, plus the one UC2 keeps for that
-/// kind of mesh.
+/// the character skins and effects (`T_FX`) for every package, plus the
+/// one UC2 keeps for that kind of mesh.
 pub fn skin_packages(mesh_package: &str) -> Vec<&'static str> {
     let stem = mesh_package
         .rsplit_once('.')
         .map_or(mesh_package, |(s, _)| s)
         .to_ascii_lowercase();
-    let mut out = vec!["T_CharacterSkins.utx", "T_CinematicSkins.utx"];
+    let mut out = vec!["T_CharacterSkins.utx", "T_CinematicSkins.utx", "T_FX.utx"];
     out.extend_from_slice(match stem.as_str() {
         "k_weapons" => &["T_WeaponSkins.utx"][..],
         "k_pickups" => &["T_Pickups.utx"],
@@ -101,6 +105,39 @@ const SKINS: &[(&str, &[&str])] = &[
     ("windstalker_body", &["Nali_Windstalker_PShd"]),
     ("windstalker_head", &["Nali_Windstalker_PShd"]),
     ("nali_slaughter_model", &["T_NaliSlaughterShader"]),
+    // Skeletal head gibs. The shipped game spawns static `S_FX.*_headshot`
+    // twins instead; these are those twins' materials.
+    ("devastation_headgib", &["LiandriBotB_Head_EPShader"]),
+    ("lauren_headgib", &["Necris_Female_Head_PShd"]),
+    (
+        "nf_selket_headgib",
+        &[
+            "Selkhet_Head_NoHelmet_Shd",
+            "NF_Ahket_HeadGib_Sd",
+            "NF_Ahket_HeadGib_Opac",
+        ],
+    ),
+    (
+        "nm_anubis_headgib",
+        &["NM_Anubis_HeadGib_Sd", "NM_Anubis_HeadGib_Opac"],
+    ),
+    ("sk_headgib", &["Skarrj1_Pshader"]),
+    // Effects (T_FX): the Iron Spirit combo shimmer, Raiden's lightning, the
+    // Skaarj melee blades' energy.
+    ("nf_ironspirit", &["Iron_Spirit_ADistort_PShd"]),
+    ("k_male_iron_spirit", &["Iron_Spirit_ADistort_PShd"]),
+    ("gorge_ironspirit", &["Iron_Spirit_ADistort_PShd"]),
+    ("szalor_ironspirit", &["Iron_Spirit_ADistort_PShd"]),
+    ("raiden_fx", &["FX_Beams_Raiden_Body_Shader"]),
+    ("szalor_melee_blades", &["FX_SMTex_Skaarj_Melee_EPShd"]),
+    ("torg_melee_blades", &["FX_SMTex_Skaarj_Melee_EPShd"]),
+    // Small pickups (T_Pickups); the game draws their static-mesh twins.
+    ("s_pu_adrenaline_small", &["T_PU_Adren_Small_shader"]),
+    ("s_pu_health_small", &["T_PU_Health_EM"]),
+    (
+        "s_pu_shield_super",
+        &["T_Pickups_Shield_Shader", "T_Pickups_Powerup_Invis_distort"],
+    ),
     // Cinematics (T_CinematicSkins)
     ("sobekrider", &["Cine_Sobek_Body_Diffuse"]),
     ("sobekrider_head", &["Cine_Sobek_Head_Diffuse"]),
@@ -143,10 +180,11 @@ mod tests {
             [
                 "T_CharacterSkins.utx",
                 "T_CinematicSkins.utx",
+                "T_FX.utx",
                 "T_WeaponSkins.utx"
             ]
         );
-        assert_eq!(skin_packages("K_Male.ukx").len(), 2);
+        assert_eq!(skin_packages("K_Male.ukx").len(), 3);
     }
 
     #[test]

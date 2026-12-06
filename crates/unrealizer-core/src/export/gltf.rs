@@ -560,9 +560,11 @@ fn rotator_to_gltf_quat(rotation: [i32; 3]) -> [f32; 4] {
 
 fn alpha_mode_for(blend_mode: BlendMode) -> &'static str {
     match blend_mode {
-        BlendMode::Translucent => "BLEND",
+        // glTF has no additive mode: UE2 additive textures carry their
+        // brightness as alpha (`bake_additive_alpha`), so BLEND is closest.
+        BlendMode::Translucent | BlendMode::Additive => "BLEND",
         BlendMode::Masked => "MASK",
-        BlendMode::Opaque | BlendMode::Additive | BlendMode::Modulate => "OPAQUE",
+        BlendMode::Opaque | BlendMode::Modulate => "OPAQUE",
     }
 }
 

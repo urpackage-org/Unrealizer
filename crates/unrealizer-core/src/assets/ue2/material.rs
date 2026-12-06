@@ -149,7 +149,37 @@ pub fn resolve_ue2_material(
         path: HashSet::new(),
         poly_flags,
     };
-    eval(&mut cx, &owner.map(str::to_string), index, 0)
+    let mut res = eval(&mut cx, &owner.map(str::to_string), index, 0)?;
+    if res.material.blend_mode == BlendMode::Additive {
+        bake_additive_alpha(&mut res);
+    }
+    Some(res)
+}
+
+/// An additive surface's base colour with alpha = its brightness, so
+/// formats without additive blending (glTF draws it as BLEND) still show
+/// black as clear and bright as solid. The viewer's additive pass ignores
+/// alpha, so it looks the same there.
+fn bake_additive_alpha(res: &mut ResolvedUe2Material) {
+    let Some(t) = res.diffuse.as_ref() else {
+        return;
+    };
+    let Some((w, h, px)) = base_px(t) else {
+        return;
+    };
+    let mut rgba = px.to_vec();
+    for p in rgba.as_chunks_mut::<4>().0 {
+        let bright = p[0].max(p[1]).max(p[2]) as u16;
+        p[3] = (bright * p[3] as u16 / 255) as u8;
+    }
+    let Some(mut out) = make_tex(&format!("{}__additive", t.name), w, h, rgba, Some(t)) else {
+        return;
+    };
+    out.masked = false;
+    out.alpha_texture = true;
+    res.material
+        .attach_ir_texture(MaterialTextureRole::BaseColor, &out);
+    res.diffuse = Some(out);
 }
 
 struct Cx<'a> {
@@ -729,12 +759,13 @@ fn eval_shader(
     match ob {
         1 => set_blend(&mut res.material, BlendMode::Masked),
         2 | 6 => set_blend(&mut res.material, BlendMode::Modulate),
-        3 => set_blend(&mut res.material, BlendMode::Translucent),
+        // OB_Translucent draws ONE + INVSRCCOLOR ("screen"): black adds
+        // nothing, bright adds light. Additive is the closest mode.
+        3 | 5 => set_blend(&mut res.material, BlendMode::Additive),
         4 => {
             set_blend(&mut res.material, BlendMode::Translucent);
             res.material.base_color_tint[3] = 0.0;
         }
-        5 => set_blend(&mut res.material, BlendMode::Additive),
         _ if alpha_test => set_blend(&mut res.material, BlendMode::Masked),
         _ if res.opacity_texture.is_some() => set_blend(&mut res.material, BlendMode::Translucent),
         // OB_Normal with no Opacity is opaque in UE2 (`UShader::RequiresSorting`):
@@ -792,7 +823,9 @@ fn eval_final_blend(
         // alpha testing and depth writes are both active (e.g. hair/clothes cutouts),
         // prefer Masked so depth sorting stays intact over soft edges.
         2 | 3 if alpha_test && z_write => set_blend(&mut res.material, BlendMode::Masked),
-        2 | 3 => set_blend(&mut res.material, BlendMode::Translucent),
+        2 => set_blend(&mut res.material, BlendMode::Translucent),
+        // FB_Translucent: ONE + INVSRCCOLOR, as Shader OB_Translucent.
+        3 => set_blend(&mut res.material, BlendMode::Additive),
         4 | 6 => set_blend(&mut res.material, BlendMode::Additive),
         7 => {
             set_blend(&mut res.material, BlendMode::Translucent);
@@ -1952,7 +1985,7 @@ mod tests {
         for (ob, mode) in [
             (0, BlendMode::Opaque),
             (2, BlendMode::Modulate),
-            (3, BlendMode::Translucent),
+            (3, BlendMode::Additive),
             (5, BlendMode::Additive),
             (6, BlendMode::Modulate),
         ] {
@@ -1995,11 +2028,37 @@ mod tests {
     }
 
     #[test]
+    fn additive_base_colour_carries_its_brightness_as_alpha() {
+        let mut b = Builder::default();
+        let t = b.texture_quad(
+            "Glow",
+            [
+                [0, 0, 0, 255],
+                [255, 128, 0, 255],
+                [64, 64, 64, 255],
+                [0, 0, 0, 0],
+            ],
+            false,
+            false,
+            false,
+        );
+        let p = [b.obj("Diffuse", t), b.byte("OutputBlending", 3)];
+        let s = b.mat("Shader", "Lightning", &p);
+        let res = run(b, s, 0).unwrap();
+        assert_eq!(res.material.blend_mode, BlendMode::Additive);
+        let px = &res.diffuse.as_ref().unwrap().base().unwrap().pixels;
+        let alphas: Vec<u8> = px.chunks(4).map(|p| p[3]).collect();
+        assert_eq!(&alphas[..4], &[0, 255, 64, 0]);
+        assert_eq!(&px[4..7], &[255, 128, 0], "colour unchanged");
+    }
+
+    #[test]
     fn final_blend_modes() {
         for (fb, mode) in [
             (0, BlendMode::Opaque),
             (1, BlendMode::Modulate),
             (2, BlendMode::Translucent),
+            (3, BlendMode::Additive),
             (4, BlendMode::Additive),
             (6, BlendMode::Additive),
         ] {

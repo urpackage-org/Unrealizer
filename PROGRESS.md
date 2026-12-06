@@ -4,6 +4,14 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
+## Viewer per-slot texture & shader picker (`feat/viewer-material-picker`, 2026-12-06)
+
+- Added per-slot texture, shader, and material choosing and live editing in `unrealizer-viewer` (responding to ModDB user feedback):
+  - **🎨 Pick…** window (`material_picker.rs`) with async candidate package discovery, package/export filters, Textures vs. Shaders/Materials filter, and custom package or image path loading.
+  - **Content Browser right-click** (`browser.rs`) and **2D preview toolbar** (`🎨 Apply to model` in `app.rs`) to apply textures, shaders, materials, loose images, and archive `.uasset` entries straight to any model slot.
+  - **Inline per-slot editor** (`app.rs`): Blend mode (`Opaque`, `Masked`, `Translucent`, `Additive`, `Modulate`), alpha cutoff, RGB tint, `Unlit`, and `Two-sided` toggles, plus per-slot `⟲` and `⟲ Reset all` while preserving camera framing (`viewport.rs`, `scene.rs`).
+- Verified with `cargo test --workspace`, `cargo fmt --check`, and `tests/ui_glyphs.rs`.
+
 ## Prototype and pre-release archive compatibility (`feat/prototype-archive-compat`, 2026-12-06)
 
 - **Unrealizer v0.3.10** published on `urpackage-org/Unrealizer` with Mod Hub (`urpackage.github.io`), profile README (`urpackage/urpackage`), public docs, and local docs synced.

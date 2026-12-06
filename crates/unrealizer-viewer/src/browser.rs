@@ -38,6 +38,12 @@ struct DirEntry {
 pub enum TreeEvent {
     Load(PathBuf, Option<PackageEntry>),
     LoadArchive(PathBuf, String),
+    ApplyMaterial {
+        slot: usize,
+        path: PathBuf,
+        object: Option<PackageEntry>,
+        archive_entry: Option<String>,
+    },
     Error(String),
 }
 
@@ -47,6 +53,7 @@ pub struct TreeHighlight<'a> {
     pub path: Option<&'a Path>,
     pub object: Option<&'a PackageEntry>,
     pub loading: Option<&'a Path>,
+    pub model_slots: &'a [String],
 }
 
 enum Action {
@@ -55,6 +62,12 @@ enum Action {
     SetRoot(PathBuf),
     Load(PathBuf, Option<PackageEntry>),
     LoadArchive(PathBuf, String),
+    ApplyMaterial {
+        slot: usize,
+        path: PathBuf,
+        object: Option<PackageEntry>,
+        archive_entry: Option<String>,
+    },
 }
 
 struct Root {
@@ -231,6 +244,17 @@ impl ContentTree {
                 Action::LoadArchive(archive, entry) => {
                     events.push(TreeEvent::LoadArchive(archive, entry))
                 }
+                Action::ApplyMaterial {
+                    slot,
+                    path,
+                    object,
+                    archive_entry,
+                } => events.push(TreeEvent::ApplyMaterial {
+                    slot,
+                    path,
+                    object,
+                    archive_entry,
+                }),
             }
         }
         // Roots opened programmatically (startup, set_root) and expanded
@@ -420,6 +444,16 @@ impl ContentTree {
                         if r.clicked || r.double_clicked {
                             actions.push(Action::LoadArchive(entry.path.clone(), vpath.clone()));
                         }
+                        if vlower.ends_with(".uasset") {
+                            apply_material_context_menu(&r.response, hl.model_slots, |slot| {
+                                actions.push(Action::ApplyMaterial {
+                                    slot,
+                                    path: entry.path.clone(),
+                                    object: None,
+                                    archive_entry: Some(vpath.clone()),
+                                });
+                            });
+                        }
                     }
                     if total_matches > 500 {
                         dim(
@@ -456,6 +490,16 @@ impl ContentTree {
         }
         if r.double_clicked || r.clicked {
             actions.push(Action::Load(entry.path.clone(), None));
+        }
+        if !is_package && loaders::is_image_file(&entry.path) {
+            apply_material_context_menu(&r.response, hl.model_slots, |slot| {
+                actions.push(Action::ApplyMaterial {
+                    slot,
+                    path: entry.path.clone(),
+                    object: None,
+                    archive_entry: None,
+                });
+            });
         }
         if open != Some(true) {
             return;
@@ -506,6 +550,16 @@ impl ContentTree {
                     if r.clicked || r.double_clicked {
                         actions.push(Action::Load(entry.path.clone(), Some(obj.clone())));
                     }
+                    if loaders::is_material_or_texture_class(&obj.class) {
+                        apply_material_context_menu(&r.response, hl.model_slots, |slot| {
+                            actions.push(Action::ApplyMaterial {
+                                slot,
+                                path: entry.path.clone(),
+                                object: Some(obj.clone()),
+                                archive_entry: None,
+                            });
+                        });
+                    }
                     r.response.on_hover_text(&obj.class);
                 }
                 if total_matches > 500 {
@@ -554,6 +608,8 @@ fn class_icon(class: &str) -> &'static str {
         | "texoscillator"
         | "texenvmap"
         | "variabletexpanner"
+        | "texcoordsource"
+        | "texmatrix"
         | "materialswitch"
         | "materialsequence"
         | "fallbackmaterial"
@@ -562,6 +618,45 @@ fn class_icon(class: &str) -> &'static str {
         "class" => "📜",
         _ => "🏃",
     }
+}
+
+fn apply_material_context_menu(
+    response: &egui::Response,
+    slots: &[String],
+    mut on_pick: impl FnMut(usize),
+) {
+    if slots.is_empty() {
+        return;
+    }
+    response.context_menu(|ui| {
+        if slots.len() <= 6 {
+            for (i, name) in slots.iter().enumerate() {
+                if ui.button(format!("Apply to Slot {i} ({name})")).clicked() {
+                    on_pick(i);
+                }
+            }
+        } else {
+            ui.menu_button("Apply to model slot", |ui| {
+                if slots.len() > 16 {
+                    egui::ScrollArea::vertical()
+                        .max_height(280.0)
+                        .show(ui, |ui| {
+                            for (i, name) in slots.iter().enumerate() {
+                                if ui.button(format!("Slot {i} ({name})")).clicked() {
+                                    on_pick(i);
+                                }
+                            }
+                        });
+                } else {
+                    for (i, name) in slots.iter().enumerate() {
+                        if ui.button(format!("Slot {i} ({name})")).clicked() {
+                            on_pick(i);
+                        }
+                    }
+                }
+            });
+        }
+    });
 }
 
 struct RowResponse {

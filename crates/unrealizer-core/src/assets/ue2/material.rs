@@ -111,7 +111,9 @@ pub fn is_ue2_material_class(class: &str) -> bool {
         "Cubemap",
         "Texture",
     ];
-    CLASSES.iter().any(|c| c.eq_ignore_ascii_case(class)) || is_uc2_ps_shader(class)
+    CLASSES.iter().any(|c| c.eq_ignore_ascii_case(class))
+        || is_uc2_ps_shader(class)
+        || is_uc2_ps_effect(class)
 }
 
 /// UC2's Xbox pixel-shader materials (`PSSkinShader`, `PSEmissiveSkinShader`,
@@ -121,6 +123,17 @@ pub fn is_ue2_material_class(class: &str) -> bool {
 fn is_uc2_ps_shader(class: &str) -> bool {
     let c = class.to_ascii_lowercase();
     c.starts_with("ps") && c.contains("shader")
+}
+
+/// UC2's Xbox screen effects (`PSAdditiveDistortion`, `PSDistortionMaterial`,
+/// `PSColorRemapMaterial`): heat haze, the Iron Spirit shimmer, the sniper
+/// scope's colour remap. They have no colour map of their own; see
+/// [`eval_ps_effect`].
+fn is_uc2_ps_effect(class: &str) -> bool {
+    let c = class.to_ascii_lowercase();
+    c.starts_with("ps")
+        && !c.contains("shader")
+        && (c.contains("distortion") || c.contains("material"))
 }
 
 /// Resolve export `index` of package `owner` into a flattened material.
@@ -361,6 +374,7 @@ fn eval_inner(
         }
         "shader" => eval_shader(cx, owner, &obj, depth),
         c if is_uc2_ps_shader(c) => eval_ps_shader(cx, owner, &obj, depth),
+        c if is_uc2_ps_effect(c) => eval_ps_effect(cx, owner, &obj, depth),
         "finalblend" => eval_final_blend(cx, owner, &obj, depth),
         "combiner" => eval_combiner(cx, owner, &obj, depth),
         "colormodifier" => eval_color_modifier(cx, owner, &obj, depth),
@@ -437,6 +451,47 @@ fn eval_ps_shader(
     let mut res = eval_shader(cx, owner, &shader, depth)?;
     res.shader_class = obj.class.clone();
     res.summary = format!("{} as {}", obj.class, res.summary);
+    Some(res)
+}
+
+/// A UC2 screen effect, drawn as a faint additive glow of its first texture
+/// input (`Mask`, `Diffuse`, `RemapTexture`, else any), so the surface shows
+/// without hiding what is behind it.
+fn eval_ps_effect(
+    cx: &mut Cx<'_>,
+    owner: &Owner,
+    obj: &Obj,
+    depth: usize,
+) -> Option<ResolvedUe2Material> {
+    let inputs: Vec<(String, ObjectRef)> = obj
+        .props
+        .iter()
+        .filter(|p| p.array_index == 0 && p.type_id == PROP_OBJECT)
+        .filter_map(|p| Some((p.name.to_ascii_lowercase(), p.as_object()?)))
+        .filter(|(n, r)| !r.is_null() && !n.starts_with("texturestage"))
+        .collect();
+    let rank = |n: &str| {
+        ["mask", "diffuse", "remap"]
+            .iter()
+            .position(|k| n.contains(k))
+            .unwrap_or(3)
+    };
+    let mut order: Vec<&(String, ObjectRef)> = inputs.iter().collect();
+    order.sort_by_key(|(n, _)| rank(n));
+    let (from, inner) = order.into_iter().find_map(|(n, r)| {
+        let res = child_ref(cx, owner, *r, depth)?;
+        res.diffuse.is_some().then(|| (n.clone(), res))
+    })?;
+    let mut res = start(obj, Some(&inner));
+    res.emissive = None;
+    res.opacity_texture = None;
+    res.reflection = None;
+    set_blend(&mut res.material, BlendMode::Additive);
+    res.material.two_sided = true;
+    res.summary = format!(
+        "{} '{}' (screen effect, drawn additive) {from} -> {}",
+        obj.class, obj.name, inner.summary
+    );
     Some(res)
 }
 
@@ -1629,6 +1684,24 @@ mod tests {
             res.summary
         );
         assert!(!res.opaque);
+    }
+
+    #[test]
+    fn uc2_screen_effect_draws_its_texture_additive() {
+        let mut b = Builder::default();
+        let m = b.texture("Invis_dist_diffuse", [90, 90, 120, 255], false);
+        let rp = [b.obj("Material", m)];
+        let rot = b.mat("TexRotator", "Rot", &rp);
+        let p = [
+            b.obj("DistortionMaterial", rot),
+            b.obj("Mask", m),
+            b.flag("bTwoSided", true),
+        ];
+        let e = b.mat("PSDistortionMaterial", "Invis_distort", &p);
+        let res = run(b, e, 0).unwrap();
+        assert_eq!(px0(&res.diffuse), [90, 90, 120, 255]);
+        assert_eq!(res.material.blend_mode, BlendMode::Additive);
+        assert!(res.summary.contains("screen effect"), "{}", res.summary);
     }
 
     #[test]

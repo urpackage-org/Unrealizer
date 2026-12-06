@@ -106,7 +106,7 @@ scripts/release.sh run 0.3.10             # do it, asking before each push, merg
 1. **Bump**: opens a `release/v<ver>` PR that sets the version in `Cargo.toml`, `Cargo.lock`, the Blender add-on, the README badge and link, and the banner. Waits for CI and squash-merges.
 2. **Tag**: pushes `v<ver>` at `main`, which starts `release.yml`.
 3. **Publish**: the first run writes draft notes to `.release/v<ver>/notes.md` and stops. Edit them, delete the `EDIT` line, rerun. It waits for the draft release's four files (Windows installer, Windows zip, Linux tarball, `SHA256SUMS.txt`), sets the notes and publishes.
-4. **Sites**: opens and merges PRs that move the [Mod Hub](https://urpackage.github.io/) and the profile README to the new version (`--skip-sites` to leave them).
+4. **Sites**: opens and merges PRs that move the [Mod Hub](https://urpackage.net/) and the profile README to the new version (`--skip-sites` to leave them).
 
 Options: `--yes` skips the questions, `--timeout MIN` (default 45) sets how long to wait for CI or the build, `--gh-user` and `--site-user` pick gh accounts, `--notes FILE` uses your own notes.
 

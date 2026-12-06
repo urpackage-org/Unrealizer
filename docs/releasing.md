@@ -34,7 +34,7 @@ says and run the same command again. The steps:
    plus the previous release's Downloads and Links sections) and stops. Edit the summary,
    delete the `EDIT` line, and rerun. It waits for the draft release with all 4 files,
    sets the notes and publishes. `--notes FILE` uses your own file instead.
-4. **Sites.** Opens and merges PRs that move the [Mod Hub](https://urpackage.github.io/)
+4. **Sites.** Opens and merges PRs that move the [Mod Hub](https://urpackage.net/)
    (`index.html`, `app.js`, and check `commissions.html`) and the urpackage profile README
    to the new version. They run as the `urpackage` gh account (`--site-user` to change;
    `--skip-sites` to leave them).

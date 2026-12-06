@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 pub mod batch;
 pub mod browse;
 pub mod build_map;

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 # Start the viewer offscreen on each Linux display/backend pair and check that
 # it renders frames and closes cleanly. Needs weston, Xvfb and Mesa (lavapipe,
 # llvmpipe). Usage: scripts/viewer-smoke.sh [path/to/unrealizer-viewer]

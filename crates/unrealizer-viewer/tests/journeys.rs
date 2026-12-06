@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Scripted click-through journeys: the whole viewer runs headless (no
 //! window, no GPU) and each test clicks, types and presses keys the way a
 //! user would, finding widgets by their label through AccessKit, then

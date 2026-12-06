@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE2 `UMeshAnimation` deserialization (UEViewer `UnAnim2.cpp` /
 //! `UnMesh2.h`): raw per-bone keyframe tracks (`AnalogTrack`), grouped by
 //! `MotionChunk` and sliced into sequences by `FMeshAnimSeq`.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE3 material -> diffuse, normal, opacity, blend mode, two-sided, and unlit lookup.
 //!
 //! A `Material`'s `DiffuseColor`, `Normal`, `EmissiveColor`, `Opacity`, and

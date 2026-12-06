@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! The UnrealScript workspace: a class browser, a highlighted code editor
 //! with go-to-definition, a plain-language helper, mod templates, and
 //! compiling through the game's own `ucc`.

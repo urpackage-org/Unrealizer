@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Package object references. Every "index into this package's object
 //! graph" field (class, outer, super, archetype, ...) uses the same
 //! convention across every engine generation: `0` is null, a positive value

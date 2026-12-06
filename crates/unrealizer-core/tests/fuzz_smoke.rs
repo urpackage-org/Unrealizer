@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Short mutation fuzz of the package and container readers, on stable Rust.
 //!
 //! Seeds: one minimal package per engine generation, plus every file under

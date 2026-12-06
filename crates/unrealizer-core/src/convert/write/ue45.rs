@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE4/UE5-style package writer.
 //!
 //! Serializes a `ConvertedPackage` into a re-parseable UE4/UE5 `.uasset`.

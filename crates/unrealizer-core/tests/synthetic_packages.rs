@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! End-to-end tests against synthetic packages built to match the
 //! documented format layout. No real `.u`/`.upk`/`.uasset` samples exist in
 //! `test-assets/` yet (only UE1 `.3d` meshes and standalone textures — see

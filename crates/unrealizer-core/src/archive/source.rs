@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Random-access byte sources for archives. Real `.pak` / `.ucas` files are
 //! gigabytes, so readers fetch only the ranges they need instead of loading
 //! whole files.

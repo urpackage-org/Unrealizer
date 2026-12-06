@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Character Builder: the part mixer (`unrealizer_core::mixer`) as a panel.
 //!
 //! Add characters from the Content Browser or pick a built-in showcase preset,

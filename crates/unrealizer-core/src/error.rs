@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Library-wide error type. Every parse path returns `Result`; nothing panics on
 //! malformed input. Errors carry the byte offset where parsing failed so callers
 //! can pinpoint the corrupt region of a package.

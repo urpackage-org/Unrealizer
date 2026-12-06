@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! `unrealizer batch` over a mock mod folder built from the sample packages:
 //! good packages convert, a `.uz2` redirect file converts like its package,
 //! and broken or foreign files are reported in plain words without stopping

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 """One entry point for Unrealizer's automated checks, in tiers:
 
   quick  fmt, clippy, Rust tests (only crates whose inputs changed), the fuzz

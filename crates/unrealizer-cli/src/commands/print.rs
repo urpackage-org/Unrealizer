@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! `unrealizer print`: any character, weapon, mesh, map or mixed character
 //! → printable STL / 3MF / OBJ (posed, scaled, repaired, optionally based,
 //! solidified and split). The pipeline lives in `unrealizer-print`.

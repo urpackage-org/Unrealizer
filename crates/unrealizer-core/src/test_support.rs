@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Shared helpers for optional real-game sample tests.
 //!
 //! Public clones exclude `test-assets/` so no copyrighted game files ship in

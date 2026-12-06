@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Cooked UE4/UE5 `UAnimSequence` reader and keyframe decompressor
 //! (UEViewer `UnAnim4.cpp`, `UnMeshTypes.h`):
 //! supports UE4.0–4.11 property-backed streams, UE4.12–4.22 (`SerializeCompressedData`

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 // Mesh + line shaders for the Unrealizer viewport.
 
 struct Frame {

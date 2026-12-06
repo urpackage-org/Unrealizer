@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Convert assets between engines/formats.
 //!
 //! v1: thin dispatcher that validates inputs, calls into the library per target,

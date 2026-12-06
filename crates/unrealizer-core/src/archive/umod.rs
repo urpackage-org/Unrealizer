@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UMOD containers: UT99 bonus packs (`.umod`), UT2004 mods (`.ut4mod`),
 //! and the console `.umd` files (UT99 PS2, Unreal Championship's
 //! `System/XBoxGame.umd`, which holds every UC1 character package).

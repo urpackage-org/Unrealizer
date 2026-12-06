@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Getting UnrealScript source: the `ScriptText` text buffers that UE1/UE2
 //! (and uncooked UE3) script packages carry, and plain `.uc` files on disk.
 //!

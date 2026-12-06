@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 # Run Unrealizer's automated checks on Windows. See docs/testing.md.
 #   scripts\test-all.ps1            quick tier (what CI runs)
 #   scripts\test-all.ps1 local      + games, sweeps, recipes, glTF validator, Blender

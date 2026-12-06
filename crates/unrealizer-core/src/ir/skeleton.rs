@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Canonical skeleton IR: bone names, parent indices, and bind-pose transforms.
 //!
 //! Bind poses are stored in **local space** (relative to the parent bone), the

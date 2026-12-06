@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Split a model into printable parts: by separate pieces, by plane cuts
 //! (with the cut faces capped so every part stays solid), or automatically
 //! so each part fits a printer's build volume.

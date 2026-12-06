@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Game installations: find UT99 / UT2004 / UT3 / UT4 installs and UE5
 //! projects on disk, and plan where a converted character goes inside one.
 //!

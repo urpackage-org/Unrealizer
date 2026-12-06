@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Which brush textures a game install has, so the Map Builder can warn
 //! when a typed texture name is not one of them.
 

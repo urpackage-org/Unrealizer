@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Weapon part mixer: build a weapon from parts (barrel, stock, scope, grip,
 //! magazine, body) of weapons from any supported Unreal game, and pair each
 //! fire mode with any projectile.

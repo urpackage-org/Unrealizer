@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 """Dump Unreal package header/tables from raw bytes.
 
 Independent of unrealizer-core. Use this when `unrealizer info`/`list` fail:

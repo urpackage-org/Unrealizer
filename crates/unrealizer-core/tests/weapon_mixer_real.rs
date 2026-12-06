@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Weapon mixer against real packages in `test-assets/`: the Unreal Mission
 //! Pack's `UPak.u` (UE1 weapons, projectile classes and their meshes) and
 //! UT2004's `Cannons.ukx` (UE2 skeletal turrets) / `EffectMeshes.usx` (a

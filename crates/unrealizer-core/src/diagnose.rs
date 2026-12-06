@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Plain-language diagnosis for package files, aimed at community/mod
 //! content: what a package holds, and when it can't be read, why, in words a
 //! modder can act on (with the parser's technical error kept alongside).

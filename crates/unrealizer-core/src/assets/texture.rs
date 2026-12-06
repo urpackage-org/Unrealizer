@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE1/UE2 `UTexture` deserialization (UEViewer `UnTexture2.cpp`
 //! `UTexture::Serialize`, OldUnreal `UnTex.h` `FMipmap`).
 //!

@@ -176,7 +176,7 @@ Prebuilt downloads are on the [Releases](https://github.com/urpackage-org/Unreal
 - **Windows:** Run `unrealizer-<version>-windows-x86_64-setup.exe`. It installs per user without an admin prompt, adds `unrealizer` to PATH, and creates a Start menu shortcut for the viewer. A standalone `.zip` is available alongside it.
 - **Linux:** Unpack `unrealizer-<version>-linux-x86_64.tar.gz` and run `./install.sh` (installs to `~/.local/bin`; `./install.sh --uninstall` removes it).
 
-Every download includes `LICENSE`, `LEGAL.md`, and `BRING-YOUR-OWN-GAME-FILES.txt`. Building and cutting releases: [docs/releasing.md](docs/releasing.md).
+Every download includes `LICENSE`, `LEGAL.md`, `THIRD-PARTY-LICENSES.txt`, and `BRING-YOUR-OWN-GAME-FILES.txt`. Building and cutting releases: [docs/releasing.md](docs/releasing.md).
 
 ## First steps
 
@@ -230,7 +230,11 @@ More Unreal Engine character packs, trailers, and WIPs from **urPackage**:
 
 ## License
 
+Copyright (C) 2026 Jared Fisher and Unrealizer contributors.
+
 Unrealizer is free software under the [GNU General Public License v3.0 or later](LICENSE).
+Source files carry an `SPDX-License-Identifier` header, and release downloads include
+`THIRD-PARTY-LICENSES.txt` for the open source crates compiled into the binaries.
 It ships no game assets: supply files from games you own.
 
 urPackage™ and the “up” badge are trademarks of Jared Fisher. Third-party trademarks are covered in [LEGAL.md](LEGAL.md).

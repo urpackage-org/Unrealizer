@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Write PCM WAV sounds into a UE1/UE2 sound package (`.uax`).
 //!
 //! The layout mirrors the stock packages the reader was mapped from

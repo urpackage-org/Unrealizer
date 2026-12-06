@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! `script`: UnrealScript source out of `.u` packages, class outlines, and
 //! compiler-error explanations. The GUI editor is in unrealizer-viewer.
 

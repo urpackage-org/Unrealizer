@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE2 `USkeletalMesh` deserialization (UEViewer `UnMesh2.h` /
 //! `UnMesh2.cpp`): float positions and UVs, `FVertInfluence` skinning, and the
 //! embedded reference skeleton. Geometry is built from the base mesh (the path

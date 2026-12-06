@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 """Import Unreal Engine game packages into Blender through the Unrealizer CLI.
 
 File > Import > Unreal Package (Unrealizer) runs `unrealizer` on the chosen

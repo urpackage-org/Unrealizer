@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Cooked UE4/UE5 `Texture2D` (CUE4Parse `UTexture.cs`, `UTexture2D.cs`,
 //! `FTexturePlatformData.cs`, `FTexture2DMipMap.cs`).
 //!

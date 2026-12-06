@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Part mixer against real assets: UT2004 HumanFemaleA meshes mixed with each
 //! other, and a UT2004 body rebound onto a UE5 skeleton (A-pose, Z-up, ~3.4x
 //! taller in Unreal units).

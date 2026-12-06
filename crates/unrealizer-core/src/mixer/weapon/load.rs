@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Loading weapon and projectile meshes from any supported package, by mesh
 //! name or through a script class's defaults.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! `batch <dir>`: convert every package under a game install or mod folder.
 //!
 //! The parent walks the folder, reads each package's header and tables

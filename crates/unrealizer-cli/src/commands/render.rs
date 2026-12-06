@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! `unrealizer render`: scripted showcase renders (the viewer's Photo Mode
 //! without the window). A JSON recipe sets everything; flags override it.
 

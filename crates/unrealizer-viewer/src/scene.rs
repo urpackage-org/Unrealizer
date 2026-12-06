@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Renderer-agnostic scene data the viewport draws.
 //!
 //! Everything here is plain data in canonical Unreal space (Z-up, centimetres,

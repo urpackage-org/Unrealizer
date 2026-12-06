@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Real UT3 Texture2D package.
 
 use unrealizer_core::package::{EngineGeneration, Package};

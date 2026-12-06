@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Closing the seams where parts from different characters meet.
 //!
 //! Each part keeps its own open border where it was cut from its source (the

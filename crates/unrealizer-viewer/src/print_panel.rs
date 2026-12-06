@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! "3D Print" window: a step-by-step flow from the open asset to a printable
 //! file (pose → size → make printable → split → colour & save), with a
 //! preview in the viewport that paints too-thin walls red.

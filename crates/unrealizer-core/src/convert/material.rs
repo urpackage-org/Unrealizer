@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Material conversion helpers for v1: translate legacy fixed-function materials
 //! toward PBR, and report what was resolved vs defaulted.
 //!

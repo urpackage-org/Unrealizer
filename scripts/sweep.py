@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 """Batch-test Unreal game packages through Unrealizer: convert, extract scripts,
 render every mesh and map, check the outputs, and report.
 

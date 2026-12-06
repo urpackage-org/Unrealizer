@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Turn files on disk into [`ViewMesh`]es.
 //!
 //! Source packages go through the same `unrealizer-core` readers the CLI uses,

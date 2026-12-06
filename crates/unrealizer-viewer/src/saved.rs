@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! A file the user just saved. Its Output Log line opens the folder on
 //! double-click and says what to do with the file next.
 

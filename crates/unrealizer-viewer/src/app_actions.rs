@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! What each entry of the action list (`crate::actions`) does in the
 //! viewer, plus the menus and the action search (Ctrl+K) built from it.
 

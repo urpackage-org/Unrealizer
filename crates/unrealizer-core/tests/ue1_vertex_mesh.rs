@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! End-to-end test for the UE1 vertex mesh (`.3d`) reader, using the real
 //! Naliskel and Marine model files from `test-assets/ue1/`. These are shipped
 //! UT99 assets, so this exercises the reader against real bytes rather than a

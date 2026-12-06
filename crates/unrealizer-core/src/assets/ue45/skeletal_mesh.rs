@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Cooked UE4/UE5 `SkeletalMesh`: reference skeleton, material slots and
 //! LOD0 with skin weights (CUE4Parse `USkeletalMesh.cs`,
 //! `FStaticLODModel.cs`, `FSkelMeshSection.cs`, `FSkinWeightVertexBuffer.cs`).

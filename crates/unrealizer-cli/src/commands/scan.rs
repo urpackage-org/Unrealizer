@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! `scan`: point it at any file or folder and it says which game it is from,
 //! what is inside, and the exact command to convert each thing. This is the
 //! first command a newcomer runs.

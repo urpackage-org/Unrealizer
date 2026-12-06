@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE1/UE2 level (map) reading: the `Level` export's actor list, its world
 //! `Model` (BSP) and each actor's transform properties.
 //!

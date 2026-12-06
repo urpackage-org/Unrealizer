@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Synthetic package builders shared by crate tests and the CLI crate.
 //!
 //! These match the generic (non-licensee) layouts the parsers implement.

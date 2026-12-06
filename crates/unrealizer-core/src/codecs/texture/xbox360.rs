@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Xbox 360 (Xenon) GPU texture untiling and byte-order conversion.
 //!
 //! Cooked Xbox 360 UE3 textures store each mip tiled in XDK macro/micro

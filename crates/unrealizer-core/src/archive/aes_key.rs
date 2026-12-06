@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! AES-256 keys for encrypted `.pak` / `.utoc` archives. Unrealizer never
 //! ships keys: the user supplies the game's key (`--aes-key`, or the
 //! `UNREALIZER_AES_KEY` environment variable) as `0x`-prefixed hex, plain

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Real UC2, Unreal II and UC1 packages in test-assets/.
 
 use unrealizer_core::assets::{level, ue2};

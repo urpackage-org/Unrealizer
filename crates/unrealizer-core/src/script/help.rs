@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Plain-language help for newcomers: what a compiler error means and how
 //! to fix it, what a stock class is for, and what a keyword does.
 

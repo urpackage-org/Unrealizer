@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 use unrealizer_core::assets::ue1;
 use unrealizer_core::ir::material::{translate_legacy_to_pbr, BlendMode};
 use unrealizer_core::package::Package;

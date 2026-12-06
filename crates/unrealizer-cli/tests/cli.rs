@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! End-to-end tests for the `unrealizer` binary: command wiring for `info`,
 //! `list`, and `export`, exercised against synthetic packages.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Canonical animation IR: raw, uncompressed per-bone keyframe tracks.
 //!
 //! Per `shared/conversion-rules.md`, animations are always decompressed to raw

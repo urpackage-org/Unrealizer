@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Primitive value types shared across every package format: strings, GUIDs,
 //! and the small math structs (`FVector`, `FRotator`, `FColor`) that appear
 //! throughout property data.

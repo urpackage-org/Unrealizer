@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Map Builder: lay out a map from simple brushes, meshes and map pieces of
 //! any supported Unreal game, plus player starts, pickups and lights, and
 //! export it as an UnrealEd `.t3d` (UT99 / UT2004) and a glTF scene. The

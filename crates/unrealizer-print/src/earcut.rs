@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Polygon-with-holes triangulation (a compact port of mapbox/earcut, ISC
 //! licence), used to cap plane cuts and to fill holes.
 

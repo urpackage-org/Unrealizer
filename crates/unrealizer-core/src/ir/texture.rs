@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Texture IR: the canonical form every engine texture reader produces and
 //! every exporter/serializer consumes. Textures are decoded to tightly-packed
 //! RGBA8 at the reader boundary (per `shared/conversion-rules.md`, source

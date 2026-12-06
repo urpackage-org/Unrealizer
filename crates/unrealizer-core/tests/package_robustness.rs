@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Stage 01 audit coverage: a minimal synthetic package for each engine
 //! generation parses to the right `EngineGeneration`, and no package parser
 //! panics on truncated or corrupted input.

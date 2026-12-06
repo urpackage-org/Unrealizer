@@ -75,6 +75,23 @@ assets look the way they do in UnrealEd.
 
 ![Textured glTF](textured-gltf.png) ![Weapon in Lit Wireframe](weapon-wireframe.png)
 
+## Materials, textures & shaders
+
+Under **Details → Materials**, each slot on an open model can be swapped or
+tuned without reloading or moving the camera:
+
+- **🎨 Pick…** opens a picker window listing nearby texture/material packages
+  (`.utx`, `.upk`, `.ukx`, `.usx`, `.u`, `.uasset`) and lets you filter by
+  Textures vs. Shaders/Materials or load any package or loose image path.
+- **Content Browser right-click** on any texture, shader, material, loose
+  image, or archive `.uasset` offers **Apply to Slot …** directly.
+- **2D preview toolbar**: when inspecting a texture or shader in 2D, use
+  **🎨 Apply to model** to assign it straight onto a slot on the loaded mesh.
+- **Edit** toggles inline per-slot controls for Blend mode (Opaque, Masked +
+  cutoff, Translucent, Additive, Modulate), Tint color, Unlit, and Two-sided.
+- **⟲** (or **⟲ Reset all**) restores any overridden slot back to the model's
+  original material.
+
 ## Details panel
 
 Rows in Details act like the Content Browser's: hover says what a row does,

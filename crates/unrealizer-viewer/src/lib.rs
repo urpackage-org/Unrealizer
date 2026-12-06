@@ -25,6 +25,7 @@ pub mod gpu_guard;
 pub mod history;
 pub mod loaders;
 pub mod mapbuilder;
+pub mod material_picker;
 pub mod photo;
 pub mod prefs;
 pub mod presets;

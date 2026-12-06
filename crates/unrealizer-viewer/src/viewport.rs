@@ -39,6 +39,15 @@ impl Viewport {
         }
     }
 
+    /// Record the scene's updated revision as already framed if `prev_rev`
+    /// was already framed, so the camera stays put across in-place material edits
+    /// without suppressing initial framing for a freshly loaded asset.
+    pub fn keep_camera_across_revision(&mut self, prev_rev: u64, scene: &Scene) {
+        if self.framed_revision == Some(prev_rev) {
+            self.framed_revision = Some(scene.revision());
+        }
+    }
+
     /// Toolbar strip shown above the viewport, UE-style.
     pub fn toolbar(&mut self, ui: &mut egui::Ui, scene: &Scene) {
         let _ = self.toolbar_with_prefs(ui, scene, None);

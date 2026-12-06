@@ -20,7 +20,7 @@ use unrealizer_core::ir::closure::CharacterSource;
 use unrealizer_core::ir::IrCharacter;
 use unrealizer_core::package::{EngineGeneration, Package};
 
-use crate::scene::{AssetKind, ViewBone, ViewImage, ViewMaterial, ViewMesh, ViewSection};
+use crate::scene::{AssetKind, Surface, ViewBone, ViewImage, ViewMaterial, ViewMesh, ViewSection};
 
 /// File extensions the content browser lists.
 pub const BROWSABLE_EXTENSIONS: &[&str] = &[
@@ -63,6 +63,8 @@ const VIEWABLE_CLASSES: &[&str] = &[
     "MaterialSwitch",
     "MaterialSequence",
     "FallbackMaterial",
+    "TexCoordSource",
+    "TexMatrix",
     "ScriptedTexture",
     "Sound",
     "SoundNodeWave",
@@ -70,6 +72,36 @@ const VIEWABLE_CLASSES: &[&str] = &[
     "Music",
     "Class",
 ];
+
+/// True when `class` is a texture export class.
+pub fn is_texture_class(class: &str) -> bool {
+    matches!(
+        class.to_ascii_lowercase().as_str(),
+        "texture" | "texture2d" | "texturecube" | "cubemap"
+    )
+}
+
+/// True when `class` is a UE2/UE3/UE4/UE5 shader or material export class.
+pub fn is_material_class(class: &str) -> bool {
+    unrealizer_core::assets::ue2::material::is_ue2_material_class(class)
+        || matches!(
+            class.to_ascii_lowercase().as_str(),
+            "material" | "materialinstance" | "materialinstanceconstant"
+        )
+}
+
+/// True when `class` can be assigned to a mesh material slot.
+pub fn is_material_or_texture_class(class: &str) -> bool {
+    is_texture_class(class) || is_material_class(class)
+}
+
+/// True when `path` is a loose image file supported by the viewer.
+pub fn is_image_file(path: &Path) -> bool {
+    matches!(
+        extension(path).as_str(),
+        "png" | "tga" | "jpg" | "jpeg" | "hdr" | "exr"
+    )
+}
 
 /// Which game family a file most likely belongs to, from its extension alone.
 pub fn guess_family(path: &Path) -> &'static str {
@@ -611,6 +643,538 @@ fn load_golem(path: &Path, asset: Option<&str>) -> anyhow::Result<ViewMesh> {
     );
     view.apply_ir_materials(&closure.materials, &closure.textures);
     Ok(view)
+}
+
+/// A resolved texture, shader, or material ready to assign to a model slot.
+#[derive(Debug, Clone)]
+pub struct ResolvedSlotMaterial {
+    pub material: ViewMaterial,
+    pub summary: Option<String>,
+}
+
+fn view_material_from_ir_parts(
+    fallback_name: &str,
+    ir_mat: &unrealizer_core::ir::material::IrMaterial,
+    tex: Option<&unrealizer_core::ir::IrTexture>,
+    emissive: Option<&unrealizer_core::ir::IrTexture>,
+    reflection: Option<&unrealizer_core::ir::IrReflection>,
+    summary: Option<String>,
+) -> ResolvedSlotMaterial {
+    use unrealizer_core::ir::material::BlendMode;
+
+    let image = tex.and_then(ViewImage::from_ir).map(Arc::new);
+    let name = if ir_mat.name.is_empty() {
+        fallback_name.to_string()
+    } else {
+        ir_mat.name.clone()
+    };
+    let mut surface = Surface {
+        roughness: ir_mat.roughness,
+        metallic: ir_mat.metallic,
+        ..Surface::default()
+    };
+    if let Some(em_img) = emissive.and_then(ViewImage::from_ir) {
+        surface.emissive = if ir_mat.emissive_color[..3] != [0.0; 3] {
+            [
+                ir_mat.emissive_color[0],
+                ir_mat.emissive_color[1],
+                ir_mat.emissive_color[2],
+            ]
+        } else {
+            [1.0; 3]
+        };
+        surface.emissive_map = Some(Arc::new(em_img));
+    }
+    if let Some(r) = reflection {
+        if let (Some(env), Some(mask)) = (ViewImage::from_ir(&r.env), ViewImage::from_ir(&r.mask)) {
+            surface.reflection = Some(Arc::new(env));
+            surface.reflection_mask = Some(Arc::new(mask));
+        }
+    }
+    ResolvedSlotMaterial {
+        material: ViewMaterial {
+            name,
+            base_color: ir_mat.base_color_tint,
+            texture: image,
+            normal_map: None,
+            masked: ir_mat.blend_mode == BlendMode::Masked,
+            blend_mode: ir_mat.blend_mode,
+            alpha_cutoff: ir_mat.alpha_cutoff,
+            unlit: ir_mat.unlit,
+            one_sided: false,
+            surface,
+        },
+        summary,
+    }
+}
+
+fn view_material_from_legacy_texture(
+    tex: &unrealizer_core::ir::IrTexture,
+    summary: Option<String>,
+) -> anyhow::Result<ResolvedSlotMaterial> {
+    use unrealizer_core::ir::material::{legacy_blend_mode, BlendMode};
+
+    let image = ViewImage::from_ir(tex)
+        .ok_or_else(|| anyhow!("texture {} has no decoded image mips", tex.name))?;
+    let blend_mode = legacy_blend_mode(Some(tex), 0);
+    Ok(ResolvedSlotMaterial {
+        material: ViewMaterial {
+            name: tex.name.clone(),
+            base_color: [1.0; 4],
+            texture: Some(Arc::new(image)),
+            normal_map: None,
+            masked: blend_mode == BlendMode::Masked,
+            blend_mode,
+            alpha_cutoff: 0.5,
+            unlit: false,
+            one_sided: false,
+            surface: Surface::default(),
+        },
+        summary,
+    })
+}
+
+fn load_ue45_slot_material<F>(
+    lp: &unrealizer_core::archive::LoadedPackage,
+    object: Option<&PackageEntry>,
+    mut load_pkg: F,
+) -> anyhow::Result<ResolvedSlotMaterial>
+where
+    F: FnMut(&str) -> unrealizer_core::Result<unrealizer_core::archive::LoadedPackage>,
+{
+    use unrealizer_core::assets::ue45;
+    use unrealizer_core::ir::material::BlendMode;
+
+    let find_by_class = |want_classes: &[&str]| {
+        lp.package.exports.iter().find(|e| {
+            let class = export_class_name(&lp.package, e);
+            want_classes.iter().any(|w| class.eq_ignore_ascii_case(w))
+                && object.is_none_or(|o| e.object_name.eq_ignore_ascii_case(&o.name))
+        })
+    };
+
+    let resolve_mat =
+        |export_name: Option<&str>, load_pkg: &mut F| -> anyhow::Result<ResolvedSlotMaterial> {
+            let res = ue45::material::read_material(lp, export_name, load_pkg)
+                .map_err(|e| anyhow!("failed to read material: {e}"))?;
+            let mut diffuse = None;
+            let mut tex_note: Option<String> = None;
+            if let Some(pkg_path) = &res.diffuse_package {
+                let loaded_tp = if pkg_path.is_empty() {
+                    Ok(None)
+                } else {
+                    load_pkg(pkg_path).map(Some)
+                };
+                match loaded_tp {
+                    Ok(maybe_tp) => {
+                        let tp = maybe_tp.as_ref().unwrap_or(lp);
+                        let target_name = res
+                            .material
+                            .base_color_map
+                            .as_deref()
+                            .map(|n| n.rsplit('.').next().unwrap_or(n));
+                        let found = tp
+                            .package
+                            .exports
+                            .iter()
+                            .find(|e| {
+                                let c = export_class_name(&tp.package, e);
+                                c.eq_ignore_ascii_case("Texture2D")
+                                    && target_name
+                                        .is_some_and(|o| e.object_name.eq_ignore_ascii_case(o))
+                            })
+                            .or_else(|| {
+                                target_name.is_none().then(|| {
+                                    tp.package.exports.iter().find(|e| {
+                                        export_class_name(&tp.package, e)
+                                            .eq_ignore_ascii_case("Texture2D")
+                                    })
+                                })?
+                            });
+                        if let Some(exp) = found {
+                            if let Ok(tex) = ue45::texture::read_texture(
+                                &tp.package,
+                                exp,
+                                &tp.data,
+                                tp.bulk.as_deref(),
+                            ) {
+                                diffuse = Some(tex);
+                            } else {
+                                tex_note = Some("diffuse texture failed to decode".into());
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        tex_note = Some(format!("missing texture package {pkg_path}"));
+                    }
+                }
+            }
+            let m = &res.material;
+            let mut summary = format!(
+                "UE4/5 Material blend={:?} two_sided={} unlit={} clip={:.2}",
+                m.blend_mode, m.two_sided, m.unlit, m.alpha_cutoff
+            );
+            if let Some(note) = tex_note {
+                summary.push_str(&format!(" ({note})"));
+            }
+            Ok(view_material_from_ir_parts(
+                export_name.unwrap_or("Material"),
+                m,
+                diffuse.as_ref(),
+                None,
+                None,
+                Some(summary),
+            ))
+        };
+
+    if let Some(obj) = object {
+        if is_texture_class(&obj.class) {
+            let exp = find_by_class(&["Texture2D", "TextureCube", "Cubemap", "Texture"])
+                .with_context(|| format!("texture {} not found", obj.name))?;
+            let tex = ue45::texture::read_texture(&lp.package, exp, &lp.data, lp.bulk.as_deref())?;
+            let image = ViewImage::from_ir(&tex)
+                .ok_or_else(|| anyhow!("texture {} has no decoded image mips", tex.name))?;
+            return Ok(ResolvedSlotMaterial {
+                material: ViewMaterial {
+                    name: tex.name,
+                    base_color: [1.0; 4],
+                    texture: Some(Arc::new(image)),
+                    normal_map: None,
+                    masked: false,
+                    blend_mode: BlendMode::Opaque,
+                    alpha_cutoff: 0.5,
+                    unlit: false,
+                    one_sided: false,
+                    surface: Surface::default(),
+                },
+                summary: Some(format!("UE4/5 {}", obj.class)),
+            });
+        }
+        if is_material_class(&obj.class) {
+            return resolve_mat(Some(&obj.name), &mut load_pkg);
+        }
+        bail!("{} ({}) is not a texture or material", obj.name, obj.class);
+    }
+
+    if let Some(exp) = find_by_class(&["Texture2D", "TextureCube", "Cubemap", "Texture"]) {
+        let tex = ue45::texture::read_texture(&lp.package, exp, &lp.data, lp.bulk.as_deref())?;
+        let image = ViewImage::from_ir(&tex)
+            .ok_or_else(|| anyhow!("texture {} has no decoded image mips", tex.name))?;
+        return Ok(ResolvedSlotMaterial {
+            material: ViewMaterial {
+                name: tex.name,
+                base_color: [1.0; 4],
+                texture: Some(Arc::new(image)),
+                normal_map: None,
+                masked: false,
+                blend_mode: BlendMode::Opaque,
+                alpha_cutoff: 0.5,
+                unlit: false,
+                one_sided: false,
+                surface: Surface::default(),
+            },
+            summary: Some("UE4/5 Texture".into()),
+        });
+    }
+    if let Some(exp) = find_by_class(&["Material", "MaterialInstanceConstant"]) {
+        let name = exp.object_name.clone();
+        return resolve_mat(Some(&name), &mut load_pkg);
+    }
+    bail!("package has no texture or material export")
+}
+
+/// Load a texture, shader, material, or image file as a [`ViewMaterial`] for a
+/// mesh slot.
+pub fn load_slot_material(
+    path: &Path,
+    object: Option<&PackageEntry>,
+) -> anyhow::Result<ResolvedSlotMaterial> {
+    use unrealizer_core::ir::material::BlendMode;
+
+    if is_image_file(path) {
+        const MAX_IMAGE_DIM: u32 = 4096;
+        let dyn_img = image::open(path)
+            .with_context(|| format!("failed to open image {}", path.display()))?;
+        let dyn_img = if dyn_img.width() > MAX_IMAGE_DIM || dyn_img.height() > MAX_IMAGE_DIM {
+            dyn_img.resize(
+                MAX_IMAGE_DIM,
+                MAX_IMAGE_DIM,
+                image::imageops::FilterType::Triangle,
+            )
+        } else {
+            dyn_img
+        };
+        let rgba = dyn_img.to_rgba8();
+        let (width, height) = rgba.dimensions();
+        let name = file_label(path);
+        return Ok(ResolvedSlotMaterial {
+            material: ViewMaterial {
+                name: name.clone(),
+                base_color: [1.0; 4],
+                texture: Some(Arc::new(ViewImage {
+                    name,
+                    width,
+                    height,
+                    pixels: rgba.into_raw(),
+                })),
+                normal_map: None,
+                masked: false,
+                blend_mode: BlendMode::Opaque,
+                alpha_cutoff: 0.5,
+                unlit: false,
+                one_sided: false,
+                surface: Surface::default(),
+            },
+            summary: Some(format!("Image {}×{}", width, height)),
+        });
+    }
+
+    let (pkg, data) =
+        Package::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let generation = pkg.header.generation;
+    if matches!(generation, EngineGeneration::Ue4 | EngineGeneration::Ue5) {
+        let _serial = ARCHIVE_LOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lp = unrealizer_core::archive::LoadedPackage::open(path)
+            .with_context(|| format!("failed to open {}", path.display()))?;
+        let content_root = path.ancestors().find(|a| {
+            a.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("content"))
+        });
+        return load_ue45_slot_material(&lp, object, |rel| {
+            unrealizer_core::convert::character::open_relative_content_package(content_root, rel)
+        });
+    }
+
+    let (idx, obj_name, obj_class) = if let Some(obj) = object {
+        if !is_material_or_texture_class(&obj.class) {
+            bail!("{} ({}) is not a texture or material", obj.name, obj.class);
+        }
+        let idx = pkg
+            .exports
+            .iter()
+            .position(|e| {
+                e.object_name.eq_ignore_ascii_case(&obj.name)
+                    && export_class_name(&pkg, e).eq_ignore_ascii_case(&obj.class)
+            })
+            .with_context(|| {
+                format!(
+                    "{} ({}) not found in {}",
+                    obj.name,
+                    obj.class,
+                    path.display()
+                )
+            })?;
+        (idx, obj.name.clone(), obj.class.clone())
+    } else {
+        pkg.exports
+            .iter()
+            .enumerate()
+            .find_map(|(i, e)| {
+                let class = export_class_name(&pkg, e);
+                is_texture_class(&class).then(|| (i, e.object_name.clone(), class))
+            })
+            .or_else(|| {
+                pkg.exports.iter().enumerate().find_map(|(i, e)| {
+                    let class = export_class_name(&pkg, e);
+                    is_material_class(&class).then(|| (i, e.object_name.clone(), class))
+                })
+            })
+            .with_context(|| format!("no texture or material export in {}", path.display()))?
+    };
+
+    if generation == EngineGeneration::Ue1 && obj_class.eq_ignore_ascii_case("ScriptedTexture") {
+        use unrealizer_core::assets::common::{
+            export_reader, object_name, read_property_list_ue12, skip_state_frame,
+        };
+        let exp = &pkg.exports[idx];
+        let src_name = (|| -> Option<String> {
+            let mut r = export_reader(&pkg, exp, &data).ok()?;
+            skip_state_frame(&mut r, exp).ok()?;
+            let props = read_property_list_ue12(&mut r, &pkg).ok()?;
+            let src = props
+                .iter()
+                .find(|p| p.name == "SourceTexture")?
+                .as_object()
+                .filter(|o| !o.is_null())?;
+            Some(object_name(&pkg, src))
+        })();
+        if let Some(src_name) = src_name {
+            if let Ok(tex) = pkg.texture_by_name(&src_name, &data) {
+                let mut resolved = view_material_from_legacy_texture(
+                    &tex,
+                    Some(format!("UE1 ScriptedTexture -> {src_name}")),
+                )?;
+                resolved.material.name = obj_name;
+                return Ok(resolved);
+            }
+        }
+    }
+
+    if generation == EngineGeneration::Ue2
+        && unrealizer_core::assets::ue2::material::is_ue2_material_class(&obj_class)
+    {
+        let dirs = unrealizer_core::convert::map::default_search_dirs(path, &[]);
+        let mut search = unrealizer_core::convert::map::PackageSearch::new(dirs);
+        if let Some(res) = unrealizer_core::convert::map::resolve_ue2_material_export(
+            &pkg,
+            &data,
+            idx,
+            &mut search,
+        ) {
+            let tex = res.diffuse.as_ref().or(res.emissive.as_ref());
+            let emissive = if res.diffuse.is_some() {
+                res.emissive.as_ref()
+            } else {
+                None
+            };
+            return Ok(view_material_from_ir_parts(
+                &obj_name,
+                &res.material,
+                tex,
+                emissive,
+                res.reflection.as_ref(),
+                Some(res.summary),
+            ));
+        }
+    }
+
+    if generation == EngineGeneration::Ue3
+        && matches!(
+            obj_class.to_ascii_lowercase().as_str(),
+            "material" | "materialinstance" | "materialinstanceconstant"
+        )
+    {
+        let dirs = unrealizer_core::convert::map::default_search_dirs(path, &[]);
+        let mut search = unrealizer_core::convert::map::PackageSearch::new(dirs);
+        if let Some(res) = unrealizer_core::convert::map::resolve_ue3_material_export(
+            &pkg,
+            &data,
+            idx,
+            &mut search,
+        ) {
+            return Ok(view_material_from_ir_parts(
+                &obj_name,
+                &res.material,
+                res.diffuse.as_ref(),
+                None,
+                None,
+                Some(res.summary),
+            ));
+        }
+    }
+
+    if is_texture_class(&obj_class) {
+        let tex = unrealizer_core::assets::read_texture(&data, &pkg, idx)?;
+        return view_material_from_legacy_texture(&tex, Some(format!("{generation} {obj_class}")));
+    }
+
+    if let Ok(tex) = pkg.texture_by_name(&obj_name, &data) {
+        return view_material_from_legacy_texture(&tex, Some(format!("{generation} {obj_class}")));
+    }
+
+    bail!("could not resolve {obj_name} ({obj_class}) to a displayable material")
+}
+
+/// Load a `.uasset` texture or material from inside a `.pak`/`.utoc` archive
+/// for assignment to a mesh slot.
+pub fn load_slot_material_from_archive(
+    archive_path: &Path,
+    entry_path: &str,
+) -> anyhow::Result<ResolvedSlotMaterial> {
+    use unrealizer_core::package::ue_version;
+
+    let _serial = ARCHIVE_LOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let key = parsed_aes_key()?;
+    let vfs = unrealizer_core::archive::GameFiles::open(&[archive_path.to_path_buf()], key)
+        .map_err(|e| anyhow!("{e}"))?;
+
+    let prev = ue_version::default_version();
+    let _guard = if vfs.detect_ut4() && prev.is_none() {
+        ue_version::set_default(Some(ue_version::UT4));
+        Some(UeVersionGuard {
+            prev,
+            applied: ue_version::UT4,
+        })
+    } else {
+        None
+    };
+    let lp = vfs
+        .load_package(entry_path)
+        .map_err(|e| anyhow!("failed to open {entry_path}: {e}"))?;
+    load_ue45_slot_material(&lp, None, |rel| vfs.load_package(rel))
+}
+
+/// List all texture, shader, and material exports inside a package.
+pub fn list_package_materials(path: &Path) -> anyhow::Result<Vec<PackageEntry>> {
+    let listing = list_package(path)?;
+    Ok(listing
+        .viewable
+        .into_iter()
+        .filter(|e| is_material_or_texture_class(&e.class))
+        .collect())
+}
+
+/// Fast list of nearby texture/material packages for `model_path` without
+/// parsing sibling files. Starts with `model_path` itself (if expandable) and
+/// its imported `.utx` packages, followed by sibling/Textures folder candidates.
+pub fn candidate_material_packages(model_path: &Path) -> Vec<PathBuf> {
+    const MAX_CANDIDATES: usize = 2048;
+    const MAT_EXTS: &[&str] = &["utx", "upk", "ukx", "usx", "u", "uasset"];
+
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let push_unique = |out: &mut Vec<PathBuf>, seen: &mut Vec<PathBuf>, p: PathBuf| {
+        if out.len() >= MAX_CANDIDATES {
+            return;
+        }
+        let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+        if !seen.contains(&canon) {
+            seen.push(canon);
+            out.push(p);
+        }
+    };
+
+    if is_expandable_package(model_path) {
+        push_unique(&mut out, &mut seen, model_path.to_path_buf());
+        if let Ok((pkg, _)) = Package::open(model_path) {
+            for imp in imported_texture_packages(model_path, &pkg) {
+                push_unique(&mut out, &mut seen, imp);
+            }
+        }
+    }
+
+    if let Some(dir) = model_path.parent() {
+        let mut siblings: Vec<PathBuf> = Vec::new();
+        for folder in [
+            dir.to_path_buf(),
+            dir.join("../Textures"),
+            dir.join("../textures"),
+        ] {
+            let Ok(entries) = std::fs::read_dir(&folder) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() && MAT_EXTS.contains(&extension(&p).as_str()) {
+                    siblings.push(p);
+                }
+            }
+        }
+        siblings.sort_by_key(|p| {
+            (
+                file_label(p).to_ascii_lowercase(),
+                p.to_string_lossy().to_ascii_lowercase(),
+            )
+        });
+        for p in siblings {
+            push_unique(&mut out, &mut seen, p);
+            if out.len() >= MAX_CANDIDATES {
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn load_ue45_material_asset<F>(
@@ -2568,5 +3132,48 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_slot_material_supports_png_ue2_textures_and_shaders() {
+        use unrealizer_core::ir::material::BlendMode;
+
+        if let Some(png) = asset("ue1/JMarine7.png") {
+            let mat = load_slot_material(&png, None).unwrap();
+            assert!(mat.material.texture.is_some());
+            assert_eq!(mat.material.blend_mode, BlendMode::Opaque);
+            assert!(!mat.material.masked);
+        }
+
+        if let Some(utx) = asset("ue2/ServerIcons.utx") {
+            let entries = list_package_materials(&utx).unwrap();
+            assert!(!entries.is_empty());
+            let tex_entry = entries
+                .iter()
+                .find(|e| is_texture_class(&e.class))
+                .expect("ServerIcons.utx should have a Texture");
+            let mat = load_slot_material(&utx, Some(tex_entry)).unwrap();
+            assert!(mat.material.texture.is_some());
+            assert_eq!(mat.material.name, tex_entry.name);
+        }
+
+        if let Some(mat_utx) = asset("T_CharacterSkins.utx") {
+            let entries = list_package_materials(&mat_utx).unwrap();
+            let shader_entry = entries
+                .iter()
+                .find(|e| is_material_class(&e.class))
+                .expect("T_CharacterSkins.utx should have a UE2 material export");
+            let mat = load_slot_material(&mat_utx, Some(shader_entry)).unwrap();
+            assert!(
+                mat.summary.is_some(),
+                "resolved UE2 shader should provide a summary"
+            );
+        }
+
+        if let Some(ukx) = asset("HumanFemaleA.ukx") {
+            let candidates = candidate_material_packages(&ukx);
+            assert!(candidates.contains(&ukx));
+            assert!(candidates.len() > 1);
+        }
     }
 }

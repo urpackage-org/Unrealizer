@@ -3,7 +3,7 @@
 //! The asset viewer application: content browser, viewport, details, log.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
 use eframe::egui::{self, Color32, RichText};
@@ -21,10 +21,11 @@ use crate::diagnostics::{
 };
 use crate::loaders::{self, LoadedAsset, PackageEntry, ViewAudio, ViewText, ViewTexture};
 use crate::mapbuilder::{MapBuilder, MapEvent};
+use crate::material_picker::{MaterialPicker, MaterialPickerEvent};
 use crate::photo::panel::{PhotoEvent, PhotoPanel};
 use crate::prefs::ViewerPrefs;
 use crate::print_panel::{PrintAction, PrintPanel};
-use crate::scene::{Scene, ViewImage, ViewMesh};
+use crate::scene::{Scene, Surface, ViewImage, ViewMaterial, ViewMesh};
 use crate::script_editor::ScriptEditor;
 use crate::theme;
 use crate::updater::{self, UpdateCheckOutcome, UpdateRelease};
@@ -425,6 +426,8 @@ impl Drop for AudioViewState {
     }
 }
 
+type StashedMaterials = (Vec<ViewMaterial>, Vec<Option<String>>);
+
 #[derive(Default)]
 enum ActiveView {
     #[default]
@@ -460,7 +463,7 @@ pub struct ViewerApp {
     map_shown: bool,
     /// What was open before the Map Builder took over the viewport; it
     /// comes back when the user leaves the Map Builder tab.
-    map_stash: Option<(Scene, ActiveView)>,
+    map_stash: Option<(Scene, ActiveView, StashedMaterials)>,
     pub photo: PhotoPanel,
     pub weapon_builder: WeaponBuilder,
     right_tab: RightTab,
@@ -470,7 +473,13 @@ pub struct ViewerApp {
     tx: mpsc::Sender<LoadResult>,
     rx: mpsc::Receiver<LoadResult>,
     thumbnails: Vec<Option<egui::TextureHandle>>,
+    thumbnail_ptrs: Vec<Option<usize>>,
     thumbnails_for: Option<u64>,
+    material_picker: MaterialPicker,
+    original_materials: Vec<ViewMaterial>,
+    material_summaries: Vec<Option<String>>,
+    editing_material_slot: Option<usize>,
+    model_path: Option<PathBuf>,
     log: Vec<LogLine>,
     started: Instant,
     workspace: Workspace,
@@ -478,7 +487,7 @@ pub struct ViewerApp {
     pub script: ScriptEditor,
     print: PrintPanel,
     /// The asset scene while a print preview is shown.
-    stashed_scene: Option<Scene>,
+    stashed_scene: Option<(Scene, StashedMaterials)>,
     ue_version_input: String,
     aes_key_input: String,
     usmap_path_input: String,
@@ -542,7 +551,13 @@ impl ViewerApp {
             tx,
             rx,
             thumbnails: Vec::new(),
+            thumbnail_ptrs: Vec::new(),
             thumbnails_for: None,
+            material_picker: MaterialPicker::default(),
+            original_materials: Vec::new(),
+            material_summaries: Vec::new(),
+            editing_material_slot: None,
+            model_path: None,
             log: Vec::new(),
             started: Instant::now(),
             workspace: Workspace::Viewer,
@@ -730,6 +745,10 @@ impl ViewerApp {
                     self.active_view = ActiveView::Mesh;
                     self.workspace = Workspace::Viewer;
                     self.stashed_scene = None;
+                    self.model_path = request
+                        .archive_entry
+                        .is_none()
+                        .then(|| request.path.clone());
                     self.log(
                         LogLevel::Ok,
                         format!(
@@ -1386,15 +1405,26 @@ impl ViewerApp {
             match action {
                 PrintAction::ShowPreview(mesh) => {
                     if self.stashed_scene.is_none() {
-                        self.stashed_scene = Some(self.scene.clone());
+                        self.stashed_scene = Some((
+                            self.scene.clone(),
+                            (
+                                self.original_materials.clone(),
+                                self.material_summaries.clone(),
+                            ),
+                        ));
                     }
                     self.scene.set_single(*mesh);
+                    self.reset_material_state_from_scene();
                 }
                 PrintAction::RestoreAsset => {
-                    if let Some(s) = self.stashed_scene.take() {
+                    if let Some((s, (originals, summaries))) = self.stashed_scene.take() {
                         // Its older revision differs from the preview's, so
                         // the viewport re-uploads it.
                         self.scene = s;
+                        self.original_materials = originals;
+                        self.material_summaries = summaries;
+                        self.editing_material_slot = None;
+                        self.material_picker.invalidate_pending();
                         // The animation bar reset to the bind pose when the
                         // preview replaced the asset; match it, or the asset
                         // comes back frozen mid-animation.
@@ -1465,6 +1495,7 @@ impl ViewerApp {
                         }
                     });
                 ui.separator();
+                let slot_names = self.model_slot_names();
                 let events = egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -1472,6 +1503,7 @@ impl ViewerApp {
                             path: self.selected.as_ref().map(|s| s.path.as_path()),
                             object: self.selected.as_ref().and_then(|s| s.object.as_ref()),
                             loading: self.loading.as_ref().map(|l| l.path.as_path()),
+                            model_slots: &slot_names,
                         };
                         self.tree.ui(ui, hl)
                     })
@@ -1502,6 +1534,16 @@ impl ViewerApp {
                         TreeEvent::LoadArchive(archive, entry) => {
                             self.open_with = None;
                             self.request_load_archive(&ctx, archive, entry)
+                        }
+                        TreeEvent::ApplyMaterial {
+                            slot,
+                            path,
+                            object,
+                            archive_entry,
+                        } => {
+                            self.show_viewport();
+                            self.material_picker
+                                .assign(&ctx, slot, path, object, archive_entry);
                         }
                         TreeEvent::OpenInScript(path) => {
                             self.workspace = Workspace::Script;
@@ -1566,38 +1608,50 @@ impl ViewerApp {
     }
 
     fn refresh_thumbnails(&mut self, ctx: &egui::Context) {
-        if self.thumbnails_for == Some(self.scene.revision()) {
+        let rev = self.scene.revision();
+        if self.thumbnails_for == Some(rev) {
             return;
         }
-        self.thumbnails_for = Some(self.scene.revision());
-        self.thumbnails = self
-            .scene
-            .models()
-            .first()
-            .map(|m| {
-                m.mesh
-                    .materials
-                    .iter()
-                    .map(|mat| {
-                        let img = mat.texture.as_ref()?;
-                        let pixels_ok = (img.width as usize)
-                            .checked_mul(img.height as usize)
-                            .and_then(|n| n.checked_mul(4))
-                            == Some(img.pixels.len());
-                        pixels_ok.then(|| {
-                            ctx.load_texture(
-                                &img.name,
-                                egui::ColorImage::from_rgba_unmultiplied(
-                                    [img.width as usize, img.height as usize],
-                                    &img.pixels,
-                                ),
-                                egui::TextureOptions::LINEAR,
-                            )
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        self.thumbnails_for = Some(rev);
+        let Some(model) = self.scene.models().first() else {
+            self.thumbnails.clear();
+            self.thumbnail_ptrs.clear();
+            return;
+        };
+        let mats = &model.mesh.materials;
+        let mut next_handles = Vec::with_capacity(mats.len());
+        let mut next_ptrs = Vec::with_capacity(mats.len());
+        for (i, mat) in mats.iter().enumerate() {
+            let ptr = mat.texture.as_ref().map(|img| Arc::as_ptr(img) as usize);
+            let same_ptr = self.thumbnail_ptrs.get(i).copied().flatten() == ptr && ptr.is_some();
+            if same_ptr {
+                if let Some(existing) = self.thumbnails.get_mut(i).and_then(Option::take) {
+                    next_handles.push(Some(existing));
+                    next_ptrs.push(ptr);
+                    continue;
+                }
+            }
+            let handle = mat.texture.as_ref().and_then(|img| {
+                let pixels_ok = (img.width as usize)
+                    .checked_mul(img.height as usize)
+                    .and_then(|n| n.checked_mul(4))
+                    == Some(img.pixels.len());
+                pixels_ok.then(|| {
+                    ctx.load_texture(
+                        format!("mat:{rev}:{i}:{}", img.name),
+                        egui::ColorImage::from_rgba_unmultiplied(
+                            [img.width as usize, img.height as usize],
+                            &img.pixels,
+                        ),
+                        egui::TextureOptions::LINEAR,
+                    )
+                })
+            });
+            next_ptrs.push(handle.as_ref().and(ptr));
+            next_handles.push(handle);
+        }
+        self.thumbnails = next_handles;
+        self.thumbnail_ptrs = next_ptrs;
     }
 
     fn details(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
@@ -1709,6 +1763,7 @@ impl ViewerApp {
                     for (mesh, transform) in models {
                         self.scene.add(mesh, transform);
                     }
+                    self.reset_material_state_from_scene();
                 }
                 BuilderEvent::Info(text) => self.log(LogLevel::Ok, text),
                 BuilderEvent::Saved(saved) => self.log_saved(saved),
@@ -1726,6 +1781,72 @@ impl ViewerApp {
         self.leave_map_view();
         self.viewport.keep_camera = keep_camera;
         self.scene.set_single(mesh);
+        self.reset_material_state_from_scene();
+    }
+
+    fn model_slot_names(&self) -> Vec<String> {
+        self.scene
+            .models()
+            .first()
+            .map(|m| {
+                m.mesh
+                    .materials
+                    .iter()
+                    .map(|mat| mat.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn reset_material_state_from_scene(&mut self) {
+        self.original_materials = self
+            .scene
+            .models()
+            .first()
+            .map(|m| m.mesh.materials.clone())
+            .unwrap_or_default();
+        self.material_summaries = vec![None; self.original_materials.len()];
+        self.editing_material_slot = None;
+        self.material_picker.invalidate_pending();
+    }
+
+    fn apply_material_override(
+        &mut self,
+        slot: usize,
+        material: ViewMaterial,
+        summary: Option<String>,
+        source_label: Option<&str>,
+    ) {
+        let prev_rev = self.scene.revision();
+        if self.scene.set_material(0, slot, material) {
+            self.viewport
+                .keep_camera_across_revision(prev_rev, &self.scene);
+            if self.material_summaries.len() <= slot {
+                self.material_summaries.resize(slot + 1, None);
+            }
+            self.material_summaries[slot] = summary;
+            if let Some(src) = source_label {
+                self.log(LogLevel::Ok, format!("Slot {slot}: applied {src}"));
+            }
+        }
+    }
+
+    fn handle_material_picker_events(&mut self, events: Vec<MaterialPickerEvent>) {
+        for event in events {
+            match event {
+                MaterialPickerEvent::Apply {
+                    slot,
+                    material,
+                    summary,
+                    source_label,
+                } => {
+                    self.apply_material_override(slot, material, summary, Some(&source_label));
+                }
+                MaterialPickerEvent::Error(err) => {
+                    self.log(LogLevel::Warn, format!("Material pick failed: {err}"));
+                }
+            }
+        }
     }
 
     /// A builder drew something in the viewport: bring it forward if a
@@ -1749,12 +1870,16 @@ impl ViewerApp {
         if !self.map_shown || self.right_tab == RightTab::Map {
             return;
         }
-        if let Some((scene, view)) = self.map_stash.take() {
+        if let Some((scene, view, (originals, summaries))) = self.map_stash.take() {
             self.map_shown = false;
             self.viewport.keep_camera = false;
             // Its older revision differs from the map's, so the viewport
             // re-uploads it and the animation bar resets to the bind pose.
             self.scene = scene;
+            self.original_materials = originals;
+            self.material_summaries = summaries;
+            self.editing_material_slot = None;
+            self.material_picker.invalidate_pending();
             self.scene.set_pose(0, None);
             // A texture or sound opened since then stays on screen.
             if matches!(self.active_view, ActiveView::Mesh) {
@@ -1788,13 +1913,21 @@ impl ViewerApp {
                     if !self.map_shown
                         && (!self.scene.models().is_empty() || !matches!(view, ActiveView::Mesh))
                     {
-                        self.map_stash = Some((self.scene.clone(), view));
+                        self.map_stash = Some((
+                            self.scene.clone(),
+                            view,
+                            (
+                                self.original_materials.clone(),
+                                self.material_summaries.clone(),
+                            ),
+                        ));
                     }
                     self.map_shown = true;
                     self.scene.clear();
                     for (mesh, transform) in models {
                         self.scene.add_shared(mesh, transform);
                     }
+                    self.reset_material_state_from_scene();
                 }
                 MapEvent::Focus(mesh, transform) => {
                     let mut one = crate::scene::Scene::default();
@@ -2135,10 +2268,61 @@ impl ViewerApp {
                     });
             });
 
-        egui::CollapsingHeader::new(format!("Materials ({})", mesh.materials.len()))
+        let materials = mesh.materials.clone();
+        let from_package = matches!(
+            mesh.kind,
+            crate::scene::AssetKind::Character
+                | crate::scene::AssetKind::StaticMesh
+                | crate::scene::AssetKind::VertexMesh
+        ) && self
+            .selected
+            .as_ref()
+            .is_some_and(|s| mesh.source.ends_with(file_name(&s.path).as_str()));
+        // Drop the Arc<ViewMesh> clone before the Materials UI so in-place edits
+        // (Arc::make_mut) mutate without cloning the mesh geometry.
+        drop(mesh);
+
+        egui::CollapsingHeader::new(format!("Materials ({})", materials.len()))
             .default_open(true)
             .show(ui, |ui| {
-                for (i, mat) in mesh.materials.iter().enumerate() {
+                let any_overridden = materials.iter().enumerate().any(|(i, m)| {
+                    self.original_materials
+                        .get(i)
+                        .is_some_and(|orig| !material_matches(orig, m))
+                });
+                if any_overridden && !self.original_materials.is_empty() {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .small_button("⟲ Reset all")
+                            .on_hover_text("Restore all slots to the model's original materials")
+                            .clicked()
+                        {
+                            let prev_rev = self.scene.revision();
+                            for (i, orig) in self.original_materials.clone().into_iter().enumerate()
+                            {
+                                self.scene.set_material(0, i, orig);
+                            }
+                            self.viewport
+                                .keep_camera_across_revision(prev_rev, &self.scene);
+                            self.material_summaries = vec![None; self.original_materials.len()];
+                            self.editing_material_slot = None;
+                        }
+                    });
+                    ui.add_space(2.0);
+                }
+
+                let ctx = ui.ctx().clone();
+                let picker_model_path = self
+                    .model_path
+                    .as_deref()
+                    .or_else(|| self.selected.as_ref().map(|s| s.path.as_path()))
+                    .map(Path::to_path_buf);
+
+                for (i, mat) in materials.iter().enumerate() {
+                    let is_overridden = self
+                        .original_materials
+                        .get(i)
+                        .is_some_and(|orig| !material_matches(orig, mat));
                     let maps = details::material_maps(mat);
                     let (resp, ()) =
                         details::clickable_row(ui, ("material", i), !maps.is_empty(), |ui| {
@@ -2193,10 +2377,22 @@ impl ViewerApp {
                                     format!("{detail} · {}", flags.join(", "))
                                 };
                                 ui.label(RichText::new(detail).size(11.0).color(theme::text_dim()));
+                                if let Some(summary) =
+                                    self.material_summaries.get(i).and_then(|s| s.as_deref())
+                                {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(summary)
+                                                .size(10.5)
+                                                .color(theme::text_dim()),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
                             });
                         });
                     let resp = resp.on_hover_text(if maps.is_empty() {
-                        "No texture in this slot. Right-click to copy its name."
+                        "No texture in this slot. Right-click for options."
                     } else {
                         "Double-click to view the texture. Right-click for more."
                     });
@@ -2209,7 +2405,20 @@ impl ViewerApp {
                             });
                         }
                     }
+                    let mut pick_from_menu = false;
+                    let mut reset_from_menu = false;
                     resp.context_menu(|ui| {
+                        if ui.button("🎨 Pick texture / shader…").clicked() {
+                            pick_from_menu = true;
+                            ui.close();
+                        }
+                        if is_overridden && ui.button("⟲ Reset to original").clicked() {
+                            reset_from_menu = true;
+                            ui.close();
+                        }
+                        if !maps.is_empty() {
+                            ui.separator();
+                        }
                         for (map, image) in &maps {
                             let label = format!(
                                 "🖼 View {} ({}×{})",
@@ -2232,41 +2441,168 @@ impl ViewerApp {
                                 ui.close();
                             }
                         }
-                        if !maps.is_empty() {
-                            ui.separator();
-                        }
+                        ui.separator();
                         if ui.button("📋 Copy material name").clicked() {
                             actions.push(DetailsAction::Copy(mat.name.clone()));
                             ui.close();
                         }
                     });
+
+                    ui.horizontal(|ui| {
+                        ui.add_space(44.0);
+                        if pick_from_menu
+                            || ui
+                                .small_button("🎨 Pick…")
+                                .on_hover_text("Choose a texture, shader, or image for this slot")
+                                .clicked()
+                        {
+                            self.material_picker.open_for_slot(
+                                &ctx,
+                                i,
+                                picker_model_path.as_deref(),
+                            );
+                        }
+                        let editing = self.editing_material_slot == Some(i);
+                        if ui.selectable_label(editing, "Edit").clicked() {
+                            self.editing_material_slot = (!editing).then_some(i);
+                        }
+                        if is_overridden
+                            && (reset_from_menu
+                                || ui
+                                    .small_button("⟲")
+                                    .on_hover_text("Reset this slot to its original material")
+                                    .clicked())
+                        {
+                            if let Some(orig) = self.original_materials.get(i).cloned() {
+                                let prev_rev = self.scene.revision();
+                                self.scene.set_material(0, i, orig);
+                                self.viewport
+                                    .keep_camera_across_revision(prev_rev, &self.scene);
+                                if let Some(slot_summary) = self.material_summaries.get_mut(i) {
+                                    *slot_summary = None;
+                                }
+                            }
+                        }
+                    });
+
+                    if self.editing_material_slot == Some(i) {
+                        use unrealizer_core::ir::material::BlendMode;
+
+                        let mut blend = mat.blend_mode;
+                        let mut cutoff = mat.alpha_cutoff;
+                        let mut rgb = [mat.base_color[0], mat.base_color[1], mat.base_color[2]];
+                        let mut unlit = mat.unlit;
+                        let mut two_sided = !mat.one_sided;
+                        let mut changed = false;
+
+                        egui::Frame::new()
+                            .fill(theme::bg_deep())
+                            .corner_radius(3.0)
+                            .inner_margin(egui::Margin::same(6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Blend:").size(11.0));
+                                    let blend_label = match blend {
+                                        BlendMode::Opaque => "Opaque",
+                                        BlendMode::Masked => "Masked",
+                                        BlendMode::Translucent => "Translucent",
+                                        BlendMode::Additive => "Additive",
+                                        BlendMode::Modulate => "Modulate",
+                                    };
+                                    let prev = blend;
+                                    egui::ComboBox::from_id_salt(("mat_blend", i))
+                                        .selected_text(blend_label)
+                                        .width(110.0)
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut blend,
+                                                BlendMode::Opaque,
+                                                "Opaque",
+                                            );
+                                            ui.selectable_value(
+                                                &mut blend,
+                                                BlendMode::Masked,
+                                                "Masked",
+                                            );
+                                            ui.selectable_value(
+                                                &mut blend,
+                                                BlendMode::Translucent,
+                                                "Translucent",
+                                            );
+                                            ui.selectable_value(
+                                                &mut blend,
+                                                BlendMode::Additive,
+                                                "Additive",
+                                            );
+                                            ui.selectable_value(
+                                                &mut blend,
+                                                BlendMode::Modulate,
+                                                "Modulate",
+                                            );
+                                        });
+                                    if blend != prev {
+                                        changed = true;
+                                    }
+                                });
+                                if blend == BlendMode::Masked {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("Cutoff:").size(11.0));
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(&mut cutoff, 0.0..=1.0)
+                                                    .fixed_decimals(2),
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    });
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Tint:").size(11.0));
+                                    if ui.color_edit_button_rgb(&mut rgb).changed() {
+                                        changed = true;
+                                    }
+                                    if rgb != [1.0, 1.0, 1.0] && ui.small_button("White").clicked()
+                                    {
+                                        rgb = [1.0, 1.0, 1.0];
+                                        changed = true;
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    if ui.checkbox(&mut unlit, "Unlit").changed() {
+                                        changed = true;
+                                    }
+                                    if ui.checkbox(&mut two_sided, "Two-sided").changed() {
+                                        changed = true;
+                                    }
+                                });
+                            });
+
+                        if changed {
+                            let prev_rev = self.scene.revision();
+                            if self.scene.update_material(0, i, |m| {
+                                m.blend_mode = blend;
+                                m.masked = blend == BlendMode::Masked;
+                                m.alpha_cutoff = cutoff;
+                                m.base_color = [rgb[0], rgb[1], rgb[2], m.base_color[3]];
+                                m.unlit = unlit;
+                                m.one_sided = !two_sided;
+                            }) {
+                                self.viewport
+                                    .keep_camera_across_revision(prev_rev, &self.scene);
+                            }
+                        }
+                    }
                 }
                 // A package opened away from its game shows flat slot colours:
                 // say where the viewer looked for the skin.
-                let untextured = mesh
-                    .materials
-                    .iter()
-                    .filter(|m| m.texture.is_none())
-                    .count();
-                // Only for the asset as loaded from its file: a print preview
-                // or a builder's mix has flat colours for its own reasons.
-                let from_package = matches!(
-                    mesh.kind,
-                    crate::scene::AssetKind::Character
-                        | crate::scene::AssetKind::StaticMesh
-                        | crate::scene::AssetKind::VertexMesh
-                ) && self
-                    .selected
-                    .as_ref()
-                    .is_some_and(|s| mesh.source.ends_with(file_name(&s.path).as_str()));
+                let untextured = materials.iter().filter(|m| m.texture.is_none()).count();
                 if untextured > 0 && from_package {
-                    let which = if untextured == mesh.materials.len() {
+                    let which = if untextured == materials.len() {
                         "No skin found".to_string()
                     } else {
-                        format!(
-                            "{untextured} of {} slots have no skin",
-                            mesh.materials.len()
-                        )
+                        format!("{untextured} of {} slots have no skin", materials.len())
                     };
                     ui.add_space(4.0);
                     ui.label(
@@ -2307,6 +2643,10 @@ impl ViewerApp {
                     }
                 }
             });
+
+        let Some(mesh) = self.scene.models().first().map(|m| m.mesh.clone()) else {
+            return;
+        };
 
         if !mesh.bones.is_empty() {
             egui::CollapsingHeader::new(format!("Skeleton ({})", mesh.bones.len()))
@@ -2607,6 +2947,7 @@ impl eframe::App for ViewerApp {
             && !self.report.open
             && !self.print.open
             && !self.palette.open
+            && !self.material_picker.open
             && self.workspace == Workspace::Viewer;
         if esc {
             match &self.active_view {
@@ -2623,6 +2964,8 @@ impl eframe::App for ViewerApp {
             }
         }
         self.poll_loads(&ctx);
+        let picker_events = self.material_picker.poll(&ctx);
+        self.handle_material_picker_events(picker_events);
         self.poll_update();
         self.restore_after_map();
         let dt = ctx.input(|i| i.stable_dt).min(0.1);
@@ -2655,6 +2998,13 @@ impl eframe::App for ViewerApp {
         let mut open_in_script: Option<PathBuf> = None;
         let mut back_to_model = false;
         let mut proceed_pending = false;
+        let mut apply_to_slot: Option<usize> = None;
+        let model_slots = self.model_slot_names();
+        let can_apply_texture = matches!(
+            &self.active_view,
+            ActiveView::Texture(tv) if tv.back_to.is_none()
+        ) && self.selected.is_some()
+            && !model_slots.is_empty();
 
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::new().fill(theme::bg_deep()))
@@ -2705,7 +3055,14 @@ impl eframe::App for ViewerApp {
                     }
                 }
                 ActiveView::Texture(tv) => {
-                    draw_texture_view(ui, &ctx, tv, &mut logs, &mut back_to_model);
+                    apply_to_slot = draw_texture_view(
+                        ui,
+                        &ctx,
+                        tv,
+                        &mut logs,
+                        &mut back_to_model,
+                        if can_apply_texture { &model_slots } else { &[] },
+                    );
                 }
                 ActiveView::Audio(av) => {
                     if draw_audio_view(ui, av, &mut logs) {
@@ -2730,6 +3087,13 @@ impl eframe::App for ViewerApp {
                 ViewLog::Saved(saved) => self.log_saved(saved),
             }
         }
+        if let Some(slot) = apply_to_slot {
+            if let Some(req) = self.selected.clone() {
+                self.show_viewport();
+                self.material_picker
+                    .assign(&ctx, slot, req.path, req.object, req.archive_entry);
+            }
+        }
         if proceed_pending {
             if let Some(req) = self.pending_load.take() {
                 self.spawn_load(&ctx, req);
@@ -2744,8 +3108,11 @@ impl eframe::App for ViewerApp {
         }
 
         self.print_window(&ctx);
+        let slot_names = self.model_slot_names();
+        let picker_events = self.material_picker.ui(&ctx, &slot_names);
+        self.handle_material_picker_events(picker_events);
         // Keep the viewport live while a load runs in the background.
-        if self.loading.is_some() {
+        if self.loading.is_some() || self.material_picker.is_loading() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
@@ -2757,7 +3124,9 @@ fn draw_texture_view(
     tv: &mut TextureViewState,
     logs: &mut Vec<ViewLog>,
     go_back: &mut bool,
-) {
+    model_slots: &[String],
+) -> Option<usize> {
+    let mut apply_to_slot = None;
     tv.ensure_handle(ctx);
     theme::header_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -2777,6 +3146,17 @@ fn draw_texture_view(
                     .strong()
                     .color(theme::text_bright()),
             );
+            if !model_slots.is_empty() {
+                ui.separator();
+                ui.menu_button("🎨 Apply to model", |ui| {
+                    for (i, name) in model_slots.iter().enumerate() {
+                        if ui.button(format!("Slot {i} ({name})")).clicked() {
+                            apply_to_slot = Some(i);
+                            ui.close();
+                        }
+                    }
+                });
+            }
             ui.separator();
             if ui.button("Fit").clicked() {
                 tv.zoom = 0.0;
@@ -2866,7 +3246,7 @@ fn draw_texture_view(
     }
 
     let Some(handle) = &tv.handle else {
-        return;
+        return apply_to_slot;
     };
     let size_px = handle.size_vec2();
     let scale = if tv.zoom <= 0.0 {
@@ -2919,6 +3299,38 @@ fn draw_texture_view(
         egui::Stroke::new(1.0, theme::border()),
         egui::StrokeKind::Outside,
     );
+    apply_to_slot
+}
+
+fn opt_arc_eq(a: &Option<Arc<ViewImage>>, b: &Option<Arc<ViewImage>>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn surface_matches(a: &Surface, b: &Surface) -> bool {
+    a.roughness == b.roughness
+        && a.metallic == b.metallic
+        && a.emissive == b.emissive
+        && opt_arc_eq(&a.metal_rough_map, &b.metal_rough_map)
+        && opt_arc_eq(&a.emissive_map, &b.emissive_map)
+        && opt_arc_eq(&a.reflection, &b.reflection)
+        && opt_arc_eq(&a.reflection_mask, &b.reflection_mask)
+}
+
+fn material_matches(a: &ViewMaterial, b: &ViewMaterial) -> bool {
+    a.name == b.name
+        && a.base_color == b.base_color
+        && a.masked == b.masked
+        && a.blend_mode == b.blend_mode
+        && a.alpha_cutoff == b.alpha_cutoff
+        && a.unlit == b.unlit
+        && a.one_sided == b.one_sided
+        && opt_arc_eq(&a.texture, &b.texture)
+        && opt_arc_eq(&a.normal_map, &b.normal_map)
+        && surface_matches(&a.surface, &b.surface)
 }
 
 /// Save an image as PNG in the exports folder; the log line to show.

@@ -949,7 +949,7 @@ fn read_folder(folder: &Path) -> std::io::Result<Vec<DirEntry>> {
 }
 
 /// Unreal games in the usual Steam library and retail install locations.
-fn detect_game_installs() -> Vec<(String, PathBuf)> {
+pub(crate) fn detect_game_installs() -> Vec<(String, PathBuf)> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);
@@ -968,7 +968,12 @@ fn detect_game_installs() -> Vec<(String, PathBuf)> {
         r"C:\Program Files (x86)\Steam\steamapps\common",
     ));
     libraries.push(PathBuf::from(r"C:\Program Files\Steam\steamapps\common"));
-    let retail = [r"C:\UT2004", r"C:\UnrealTournament", r"C:\UT3"];
+    let retail = [
+        r"C:\UT2004",
+        r"C:\UnrealTournament2004",
+        r"C:\UnrealTournament",
+        r"C:\UT3",
+    ];
 
     let mut found: Vec<(String, PathBuf)> = Vec::new();
     let mut push = |path: PathBuf| {

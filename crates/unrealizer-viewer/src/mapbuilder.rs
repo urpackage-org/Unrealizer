@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 
 use eframe::egui::{self, RichText};
@@ -12,10 +13,13 @@ use glam::{Mat4, Vec3};
 use unrealizer_core::ir::IrSkeletalMesh;
 use unrealizer_core::mapbuild::geometry::append_polys;
 use unrealizer_core::mapbuild::pieces::export_gltf;
+use unrealizer_core::mapbuild::textures::{unknown_textures, TextureCheck, TextureIndex};
 use unrealizer_core::mapbuild::{
     item_geometry, t3d, BrushShape, CropBox, Csg, ItemKind, MapItem, MapProject, PieceCache,
     TargetGame, PICKUPS,
 };
+
+use unrealizer_core::games::{identify, Game};
 
 use crate::history::{self, History, Step};
 use crate::loaders::PackageEntry;
@@ -47,6 +51,61 @@ pub struct MapBuilder {
     last_warnings: Vec<String>,
     dirty: bool,
     history: History<MapProject>,
+    textures: TextureLookup,
+}
+
+/// The target game's texture names, read once per game in the background.
+#[derive(Default)]
+struct TextureLookup {
+    game: Option<TargetGame>,
+    pending: Option<Receiver<Option<TextureIndex>>>,
+    /// `None` when the game is not installed (nothing to check against).
+    index: Option<Arc<TextureIndex>>,
+}
+
+impl TextureLookup {
+    /// The index for `game`, starting a scan when the game changes.
+    fn get(&mut self, game: TargetGame, ctx: &egui::Context) -> Option<Arc<TextureIndex>> {
+        if self.game != Some(game) {
+            self.game = Some(game);
+            self.index = None;
+            let (tx, rx) = mpsc::channel();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let index = find_install(game)
+                    .map(|root| TextureIndex::scan(&root))
+                    .filter(|ix| !ix.is_empty());
+                let _ = tx.send(index);
+                ctx.request_repaint();
+            });
+            self.pending = Some(rx);
+        }
+        if let Some(rx) = &self.pending {
+            if let Ok(index) = rx.try_recv() {
+                self.index = index.map(Arc::new);
+                self.pending = None;
+            }
+        }
+        self.index.clone()
+    }
+}
+
+/// Where `game` is installed, if Unrealizer can find it.
+fn find_install(game: TargetGame) -> Option<PathBuf> {
+    let want = match game {
+        TargetGame::Ut99 => Game::Ut99,
+        TargetGame::Ut2004 => Game::Ut2004,
+    };
+    crate::builder::detect_viewer_installs()
+        .into_iter()
+        .map(|i| (i.game, i.root))
+        .chain(
+            crate::browser::detect_game_installs()
+                .into_iter()
+                .filter_map(|(_, root)| Some((identify(&root)?, root))),
+        )
+        .find(|(g, _)| *g == want)
+        .map(|(_, root)| root)
 }
 
 impl Default for MapBuilder {
@@ -65,6 +124,7 @@ impl Default for MapBuilder {
             last_warnings: Vec::new(),
             dirty: true,
             history: History::default(),
+            textures: TextureLookup::default(),
         }
     }
 }
@@ -775,6 +835,8 @@ impl MapBuilder {
             return;
         };
         let snap = self.snap;
+        let game = self.project.game;
+        let textures = self.textures.get(game, ui.ctx());
         let item = &mut self.project.items[i];
         let before = item.clone();
         egui::CollapsingHeader::new("Selected")
@@ -808,7 +870,12 @@ impl MapBuilder {
                         });
                         ui.end_row();
                     }
-                    kind_ui(ui, &mut item.kind, picked_texture(selection));
+                    kind_ui(
+                        ui,
+                        &mut item.kind,
+                        picked_texture(selection),
+                        textures.as_deref().map(|ix| (game, ix)),
+                    );
                 });
             });
         if snap && item.location != before.location {
@@ -823,7 +890,11 @@ impl MapBuilder {
         egui::CollapsingHeader::new("Build & export")
             .default_open(true)
             .show(ui, |ui| {
-                for problem in self.project.check() {
+                let mut problems = self.project.check();
+                if let Some(ix) = self.textures.get(self.project.game, ui.ctx()) {
+                    problems.extend(unknown_textures(&self.project, &ix));
+                }
+                for problem in problems {
                     ui.label(
                         RichText::new(format!("⚠ {problem}"))
                             .color(theme::warn())
@@ -906,6 +977,37 @@ fn vec3_ui(ui: &mut egui::Ui, v: &mut [f32; 3], speed: f32) {
     });
 }
 
+/// Warn under the Texture field that the game has no texture by that name,
+/// with a one-click fix when a close name exists.
+fn texture_warning_ui(
+    ui: &mut egui::Ui,
+    texture: &mut Option<String>,
+    name: &str,
+    game: TargetGame,
+    suggestion: Option<String>,
+) {
+    let game = game.label();
+    ui.label(
+        RichText::new(format!("⚠ {game} has no texture named {name}"))
+            .color(theme::warn())
+            .size(10.5),
+    )
+    .on_hover_text(format!(
+        "Not found in {game}'s Textures folder. UnrealEd uses its default texture for \
+         names it can't find. If {name} is in another package, open that package in \
+         UnrealEd's Texture Browser before you import the map."
+    ));
+    if let Some(s) = suggestion {
+        if ui
+            .button(format!("Use {s}"))
+            .on_hover_text(format!("Change the texture to {s}"))
+            .clicked()
+        {
+            *texture = Some(s);
+        }
+    }
+}
+
 /// The texture selected in the Content Browser, as (name, package file name).
 fn picked_texture<'a>(
     selection: Option<(&'a Path, Option<&'a PackageEntry>)>,
@@ -923,7 +1025,12 @@ fn picked_texture<'a>(
     Some((obj.name.as_str(), file))
 }
 
-fn kind_ui(ui: &mut egui::Ui, kind: &mut ItemKind, picked: Option<(&str, String)>) {
+fn kind_ui(
+    ui: &mut egui::Ui,
+    kind: &mut ItemKind,
+    picked: Option<(&str, String)>,
+    textures: Option<(TargetGame, &TextureIndex)>,
+) {
     match kind {
         ItemKind::Brush {
             shape,
@@ -989,6 +1096,11 @@ fn kind_ui(ui: &mut egui::Ui, kind: &mut ItemKind, picked: Option<(&str, String)
                     .changed()
                 {
                     *texture = (!text.trim().is_empty()).then_some(text);
+                }
+                if let (Some(name), Some((game, index))) = (texture.clone(), textures) {
+                    if let TextureCheck::Unknown { suggestion } = index.check(&name) {
+                        texture_warning_ui(ui, texture, &name, game, suggestion);
+                    }
                 }
                 match picked {
                     Some((name, file)) => {
@@ -1175,6 +1287,64 @@ mod tests {
         frame(&ctx, &mut b, vec![ctrl_key(egui::Key::Z, false)]);
         frame(&ctx, &mut b, vec![ctrl_key(egui::Key::Y, false)]);
         assert_eq!(b.project.items.len(), start + 1);
+    }
+
+    #[test]
+    fn unknown_texture_name_warns_and_offers_the_close_one() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut b = MapBuilder::default();
+        let mut ix = TextureIndex::default();
+        ix.add("GenFluid", "Wal2");
+        b.textures = TextureLookup {
+            game: Some(b.project.game),
+            pending: None,
+            index: Some(Arc::new(ix)),
+        };
+        b.add(MapBuilder::brush(
+            BrushShape::Box {
+                x: 64.0,
+                y: 64.0,
+                z: 64.0,
+            },
+            Csg::Add,
+            0.0,
+        ));
+        b.project.items.last_mut().unwrap().kind = ItemKind::Brush {
+            shape: BrushShape::Box {
+                x: 64.0,
+                y: 64.0,
+                z: 64.0,
+            },
+            csg: Csg::Add,
+            texture: Some("Wall2".into()),
+        };
+
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([480.0, 2400.0])
+            .with_accessibility_check(false)
+            .build_ui_state(
+                |ui, b: &mut MapBuilder| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        b.ui(ui, None);
+                    });
+                },
+                b,
+            );
+        h.run_ok();
+        h.get_by_label("⚠ UT2004 has no texture named Wall2");
+        assert!(h
+            .query_by_label_contains(
+                "has no texture named Wall2, so UnrealEd will use its default. Did you mean Wal2?"
+            )
+            .is_some());
+        h.get_by_label("Use Wal2").click();
+        h.run_ok();
+        let ItemKind::Brush { texture, .. } = &h.state().project.items.last().unwrap().kind else {
+            panic!("not a brush");
+        };
+        assert_eq!(texture.as_deref(), Some("Wal2"));
+        assert!(h.query_by_label_contains("has no texture named").is_none());
     }
 
     #[test]

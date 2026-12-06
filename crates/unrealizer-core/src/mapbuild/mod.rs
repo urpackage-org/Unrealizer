@@ -12,6 +12,7 @@
 pub mod geometry;
 pub mod pieces;
 pub mod t3d;
+pub mod textures;
 
 use std::path::PathBuf;
 

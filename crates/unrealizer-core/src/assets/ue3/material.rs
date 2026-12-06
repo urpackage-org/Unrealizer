@@ -30,6 +30,12 @@ pub struct Ue3MaterialInfo {
     pub normal_ref: Option<i32>,
     pub emissive_ref: Option<i32>,
     pub opacity_ref: Option<i32>,
+    /// Diffuse/albedo tint from `*Diffuse*Color*` / `*BaseColor*` / `*Tint*` vector parameters.
+    pub base_color_tint: Option<[f32; 4]>,
+    /// Colour of the emissive map (a `*Emissive*Color*` vector parameter,
+    /// HDR). UT3 character materials use the map's red channel as the
+    /// glow mask times this colour.
+    pub emissive_color: Option<[f32; 3]>,
     pub parent_ref: Option<i32>,
     pub is_instance: bool,
     pub has_blend_override: bool,
@@ -51,6 +57,8 @@ impl Default for Ue3MaterialInfo {
             normal_ref: None,
             emissive_ref: None,
             opacity_ref: None,
+            base_color_tint: None,
+            emissive_color: None,
             parent_ref: None,
             is_instance: false,
             has_blend_override: false,
@@ -76,6 +84,12 @@ impl Ue3MaterialInfo {
         }
         if self.opacity_ref.is_none() {
             self.opacity_ref = parent.opacity_ref;
+        }
+        if self.base_color_tint.is_none() {
+            self.base_color_tint = parent.base_color_tint;
+        }
+        if self.emissive_color.is_none() {
+            self.emissive_color = parent.emissive_color;
         }
         if self.is_instance {
             if !self.has_blend_override {
@@ -146,6 +160,33 @@ pub fn read_material_info_single(
             match tag.name.as_str() {
                 "Parent" => info.parent_ref = object_value(pkg, payload).filter(|&v| v != 0),
                 "TextureParameterValues" => params = texture_parameters(pkg, payload),
+                "VectorParameterValues" => {
+                    let vparams = vector_parameters(pkg, payload);
+                    info.emissive_color = vparams
+                        .iter()
+                        .find(|(n, _)| {
+                            let n = n.to_ascii_lowercase();
+                            n.contains("emissive") && (n.contains("color") || n.contains("colour"))
+                        })
+                        .map(|(_, c)| [c[0], c[1], c[2]]);
+                    info.base_color_tint = vparams
+                        .iter()
+                        .find(|(n, _)| {
+                            let nl = n.to_ascii_lowercase();
+                            matches!(
+                                nl.as_str(),
+                                "diffuse"
+                                    | "diffusecolor"
+                                    | "diffuse_color"
+                                    | "basecolor"
+                                    | "base_color"
+                                    | "albedo"
+                                    | "tint"
+                                    | "color"
+                            )
+                        })
+                        .map(|(_, c)| [c[0], c[1], c[2], 1.0]);
+                }
                 "BasePropertyOverrides" => {
                     if let Some(sub) = tagged(pkg, payload) {
                         let bpo_flag = |k: &str| {
@@ -563,6 +604,60 @@ fn texture_parameters(pkg: &Package, payload: &[u8]) -> Vec<(String, i32)> {
         }
     }
     out
+}
+
+/// `VectorParameterValues` of a material instance: `(name, rgba)` pairs.
+fn vector_parameters(pkg: &Package, payload: &[u8]) -> Vec<(String, [f32; 4])> {
+    let mut out = Vec::new();
+    let mut r = PkgReader::new(payload, pkg);
+    let Ok(count) = r.read_i32() else {
+        return out;
+    };
+    for _ in 0..count.clamp(0, 256) {
+        let (mut name, mut value) = (String::new(), None);
+        loop {
+            let Ok(Some(tag)) = props::read_tag(&mut r, pkg) else {
+                break;
+            };
+            let start = r.pos();
+            if tag.name == "ParameterName" {
+                name = props::read_fname_value(&mut r, pkg, &tag).unwrap_or_default();
+            } else if tag.name == "ParameterValue" {
+                value = linear_color(pkg, &payload[start as usize..], tag.size);
+            }
+            if r.seek(start).is_err() || props::skip_value(&mut r, &tag).is_err() {
+                return out;
+            }
+        }
+        if let Some(v) = value {
+            out.push((name, v));
+        }
+    }
+    out
+}
+
+/// A `LinearColor` struct value: four raw floats, or tagged R/G/B/A.
+fn linear_color(pkg: &Package, bytes: &[u8], size: i32) -> Option<[f32; 4]> {
+    let bytes = bytes.get(..usize::try_from(size).ok()?)?;
+    if bytes.len() == 16 {
+        let mut c = [0f32; 4];
+        for (i, v) in c.iter_mut().enumerate() {
+            *v = f32_value(pkg, &bytes[i * 4..])?;
+        }
+        return Some(c);
+    }
+    let mut c = [0.0, 0.0, 0.0, 1.0];
+    for (tag, p) in tagged(pkg, bytes)? {
+        let i = match tag.name.as_str() {
+            "R" => 0,
+            "G" => 1,
+            "B" => 2,
+            "A" => 3,
+            _ => continue,
+        };
+        c[i] = f32_value(pkg, p)?;
+    }
+    Some(c)
 }
 
 pub(super) fn export_bytes<'a>(pkg: &Package, data: &'a [u8], reference: i32) -> Option<&'a [u8]> {

@@ -292,6 +292,27 @@ fn mix_and_build_map_say_a_package_is_not_a_recipe() {
 }
 
 #[test]
+fn script_extract_says_a_package_has_no_unrealscript() {
+    let path = temp_file("NoScripts.u");
+    std::fs::write(&path, minimal_ue1_package()).unwrap();
+    let out_dir = temp_file("no-scripts-out");
+
+    let out = Command::new(bin())
+        .args(["script", "extract"])
+        .arg(&path)
+        .arg("-o")
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+
+    assert!(!out.status.success(), "extract succeeded");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("has no UnrealScript"), "stderr: {stderr}");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("0 classes"));
+    assert!(!out_dir.exists(), "made an empty output folder");
+}
+
+#[test]
 fn games_names_a_folder_that_does_not_exist() {
     let missing = temp_file("no-such-install");
     let out = Command::new(bin())

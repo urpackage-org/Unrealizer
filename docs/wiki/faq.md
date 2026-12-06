@@ -9,9 +9,11 @@ converted models, textures, sounds or maps: they are still the game
 publisher's assets, whatever format they are in.
 
 **Which games work?**
-UT99, UT2004, Unreal Championship 2 (extracted from the disc), UT3, the UT4
-pre-alpha and UE5 projects, each to a different depth. The
-[games page](../games.md) has the current status per asset type.
+Unreal Gold, UT99 (PC, PS2, Dreamcast), UT2003, Unreal II, UT2004, UC1 and
+UC2 (Xbox, extracted from disc), UT3 (PC, PS3, Xbox 360), Gears of War 1 to 3
+and Judgment (Xbox 360), pre-release UE1 and UE2 prototypes, the UT4 pre-alpha,
+and UE5 projects, each to a different depth. The [games page](../games.md) has
+the current status per asset type.
 
 **Does it read mods and custom packages?**
 Packages built with the game's own editor read like stock ones. Packages

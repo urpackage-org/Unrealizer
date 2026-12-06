@@ -15,7 +15,7 @@
   <a href="https://gamebanana.com/members/808304"><img src="https://img.shields.io/badge/GameBanana-urPackage-FFB61C?style=flat-square&amp;labelColor=19100B" alt="GameBanana"></a>
   <a href="https://www.youtube.com/@urPackage"><img src="https://img.shields.io/badge/YouTube-%40urPackage-FFB61C?style=flat-square&amp;labelColor=19100B" alt="YouTube"></a>
   <a href="https://steamcommunity.com/id/urpackage"><img src="https://img.shields.io/badge/Steam-urPackage-FFB61C?style=flat-square&amp;labelColor=19100B" alt="Steam"></a>
-  <a href="https://urpackage.github.io/"><img src="https://img.shields.io/badge/Mod%20Hub-urpackage.github.io-FFDE80?style=flat-square&amp;labelColor=19100B" alt="Mod Hub"></a>
+  <a href="https://urpackage.net/"><img src="https://img.shields.io/badge/Mod%20Hub-urpackage.net-FFDE80?style=flat-square&amp;labelColor=19100B" alt="Mod Hub"></a>
 </p>
 
 ## Built for the Unreal community
@@ -26,7 +26,7 @@ My favorite part is the **Character and Weapon Mixer**. You can take a head from
 
 New here? The [user guide](docs/guide/README.md) walks through everything step by step, with screenshots, starting from install. For a short version, read the [quick start](docs/quick-start.md); for answers to specific questions, the [wiki](docs/wiki/README.md).
 
-**Watch & Download:** [YouTube Walkthrough (3:17)](https://youtu.be/OVXuEYosCtg) · [GitHub Releases](https://github.com/urpackage-org/Unrealizer/releases/tag/v0.3.10) · [Nexus Mods](https://www.nexusmods.com/unrealtournament2004/mods/2516) · [ModDB](https://www.moddb.com/games/unreal-tournament-2004/downloads/unrealizer-v010) · [GameBanana](https://gamebanana.com/tools/25223) · [urPackage Mod Hub](https://urpackage.github.io/)
+**Watch & Download:** [YouTube Walkthrough (3:17)](https://youtu.be/OVXuEYosCtg) · [GitHub Releases](https://github.com/urpackage-org/Unrealizer/releases/tag/v0.3.10) · [Nexus Mods](https://www.nexusmods.com/unrealtournament2004/mods/2516) · [ModDB](https://www.moddb.com/games/unreal-tournament-2004/downloads/unrealizer-v010) · [GameBanana](https://gamebanana.com/tools/25223) · [urPackage Mod Hub](https://urpackage.net/)
 
 ---
 
@@ -226,7 +226,7 @@ More Unreal Engine character packs, trailers, and WIPs from **urPackage**:
 - **GameBanana:** [gamebanana.com/members/808304](https://gamebanana.com/members/808304)
 - **YouTube:** [@urPackage](https://www.youtube.com/@urPackage)
 - **Steam:** [steamcommunity.com/id/urpackage](https://steamcommunity.com/id/urpackage)
-- **GitHub & Mod Hub:** [github.com/urpackage](https://github.com/urpackage) · [urpackage.github.io](https://urpackage.github.io/)
+- **GitHub & Mod Hub:** [github.com/urpackage](https://github.com/urpackage) · [urpackage.net](https://urpackage.net/)
 
 ## License
 

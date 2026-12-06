@@ -35,7 +35,14 @@ pub fn decompress_ue3_chunk(
     if tag != PACKAGE_FILE_TAG {
         return decompress(codec, data, expected);
     }
-    let block_size_i32 = r.read_i32()?;
+    let block_size_raw = r.read_u32()?;
+    // Early UE3 (e.g. Gears of War 1 Xbox 360 v374) writes `PACKAGE_FILE_TAG` a
+    // second time instead of an explicit chunk size; the default is 128 KiB.
+    let block_size_i32 = if block_size_raw == PACKAGE_FILE_TAG {
+        0x20000
+    } else {
+        block_size_raw as i32
+    };
     if block_size_i32 <= 0 || block_size_i32 > (16 << 20) {
         return Err(ParseError::InvalidData {
             offset: r.position(),
@@ -125,5 +132,29 @@ mod tests {
         let data = b"hello world".to_vec();
         let out = decompress(CompressionCodec::None, &data, 5).unwrap();
         assert_eq!(out, b"hello");
+    }
+
+    #[test]
+    fn ue3_chunk_header_accepts_tag_as_default_block_size() {
+        for endianness in [Endianness::Big, Endianness::Little] {
+            let write_u32 = |buf: &mut Vec<u8>, v: u32| match endianness {
+                Endianness::Big => buf.extend_from_slice(&v.to_be_bytes()),
+                Endianness::Little => buf.extend_from_slice(&v.to_le_bytes()),
+            };
+            let payload = vec![0xABu8; 64];
+            let mut stream = Vec::new();
+            write_u32(&mut stream, PACKAGE_FILE_TAG);
+            write_u32(&mut stream, PACKAGE_FILE_TAG); // legacy default 0x20000 block size
+            write_u32(&mut stream, payload.len() as u32);
+            write_u32(&mut stream, payload.len() as u32);
+            write_u32(&mut stream, payload.len() as u32);
+            write_u32(&mut stream, payload.len() as u32);
+            stream.extend_from_slice(&payload);
+
+            let out =
+                decompress_ue3_chunk(&stream, payload.len(), CompressionCodec::None, endianness)
+                    .unwrap();
+            assert_eq!(out, payload);
+        }
     }
 }

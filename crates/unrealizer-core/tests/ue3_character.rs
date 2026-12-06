@@ -205,13 +205,15 @@ fn mesh_data(n: &mut Names) -> Vec<u8> {
     vec3(&mut b, 0.0, 0.0, 0.0);
     i32(&mut b, 1);
     i32(&mut b, 0);
-    // Bone 1: Bone2.
+    u32(&mut b, 0xFFFF_FFFF); // BoneColor (ArVer >= 515)
+                              // Bone 1: Bone2.
     fname(&mut b, bone2);
     u32(&mut b, 0);
     quat(&mut b, 0.0, 0.0, 0.0, 1.0);
     vec3(&mut b, 1.0, 0.0, 0.0);
     i32(&mut b, 0);
     i32(&mut b, 0);
+    u32(&mut b, 0xFFFF_FFFF); // BoneColor (ArVer >= 515)
 
     // SkeletalDepth.
     i32(&mut b, 2);

@@ -104,6 +104,9 @@ pub fn read_export_table(
                     read_compact_index(r)
                 }
             };
+            // Early UE1 (`version < 55`, e.g. Unreal 0.88/0.99 v35..v42) omits
+            // the int32 `PackageIndex` (`outer`) field.
+            let pre_outer_ver = header.generation == EngineGeneration::Ue1 && header.version < 55;
             for _ in 0..count {
                 let (class, super_field) = if int32 {
                     (r.read_i32()? as i16 as i32, r.read_i32()? as i16 as i32)
@@ -112,11 +115,15 @@ pub fn read_export_table(
                 };
                 let class = ObjectRef::from_raw(class);
                 let super_field = ObjectRef::from_raw(super_field);
-                let outer = ObjectRef::from_raw(if int16_outer {
-                    r.read_i16()? as i32
+                let outer = if pre_outer_ver {
+                    ObjectRef::Null
                 } else {
-                    r.read_i32()?
-                });
+                    ObjectRef::from_raw(if int16_outer {
+                        r.read_i16()? as i32
+                    } else {
+                        r.read_i32()?
+                    })
+                };
                 let name_offset = r.position();
                 let object_name = names
                     .get(index(r)?.max(0) as usize)
@@ -364,6 +371,32 @@ mod tests {
         assert_eq!(exports[0].serial_size, 0);
         assert_eq!(exports[0].serial_offset, 0);
         assert_eq!(r.read_u8().unwrap(), 0xFF);
+    }
+
+    #[test]
+    fn reads_pre55_ue1_export_entries_without_outer() {
+        use crate::package::compact_index::write_compact_index;
+        let ns = names(&["GenFX"]);
+        let mut w = BinaryWriter::new();
+        write_compact_index(&mut w, -2); // class
+        write_compact_index(&mut w, 0); // super
+        write_compact_index(&mut w, 0); // object_name
+        w.write_u32(0x70004);
+        write_compact_index(&mut w, 1047); // serial_size
+        write_compact_index(&mut w, 1854); // serial_offset
+        w.write_u8(0xAA);
+        let bytes = w.into_bytes();
+
+        let mut header = header_ue1(0, 1);
+        header.version = 35;
+        let mut r = BinaryReader::new(&bytes);
+        let exports = read_export_table(&mut r, &header, &ns).unwrap();
+        assert_eq!(exports.len(), 1);
+        assert_eq!(exports[0].outer, ObjectRef::Null);
+        assert_eq!(exports[0].object_name, "GenFX");
+        assert_eq!(exports[0].serial_size, 1047);
+        assert_eq!(exports[0].serial_offset, 1854);
+        assert_eq!(r.read_u8().unwrap(), 0xAA);
     }
 
     #[test]

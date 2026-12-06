@@ -117,16 +117,16 @@ impl Package {
         self.reverse_bytes && self.header.version == 514 && self.header.licensee_version == 0
     }
 
-    /// True when this package is a verified big-endian Xbox 360 UE3 package
-    /// (Gears of War 1 `v374`, UT3 `v514`, Gears of War 2 `v533..539`,
-    /// Gears of War 3 `v719`, Gears of War: Judgment `v845` at
-    /// `licensee_version == 0`), avoiding PS3 packages whose linear textures
-    /// would be mis-untiled.
+    /// True when this package matches a verified big-endian Xbox 360 UE3 title
+    /// allowlist (Gears of War 1 `v374`, UT3 `v514`, Gears of War 2 `v533..=575`,
+    /// Gears of War 3 `v719..=828`, Gears of War: Judgment `v845..=846` at
+    /// `licensee_version == 0`), avoiding PS3 packages (`v512` and intermediate
+    /// versions) whose linear textures would be mis-untiled.
     pub fn is_xbox360_ue3(&self) -> bool {
         self.reverse_bytes
             && self.header.generation == EngineGeneration::Ue3
             && self.header.licensee_version == 0
-            && matches!(self.header.version, 374 | 514 | 533..=539 | 719 | 845)
+            && matches!(self.header.version, 374 | 514 | 533..=575 | 719..=828 | 845..=846)
     }
 
     /// Reads a package's bytes from disk. If `path` has a UE4/5-style

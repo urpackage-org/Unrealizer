@@ -8,6 +8,7 @@
 mod flags;
 mod lzo;
 mod lzx;
+mod lzxd;
 pub mod named;
 pub mod uz2;
 mod zlib;

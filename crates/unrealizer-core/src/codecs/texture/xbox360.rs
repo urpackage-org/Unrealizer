@@ -41,6 +41,22 @@ fn layout_for(format: TextureFormat) -> Option<TileLayout> {
             align_y: 32,
             swap_bytes: 4,
         },
+        TextureFormat::FloatRgba => TileLayout {
+            block_x: 1,
+            block_y: 1,
+            bytes_per_block: 8,
+            align_x: 32,
+            align_y: 32,
+            swap_bytes: 2,
+        },
+        TextureFormat::V8U8 => TileLayout {
+            block_x: 1,
+            block_y: 1,
+            bytes_per_block: 2,
+            align_x: 32,
+            align_y: 32,
+            swap_bytes: 2,
+        },
         TextureFormat::Dxt1 | TextureFormat::Bc4 => TileLayout {
             block_x: 4,
             block_y: 4,
@@ -250,6 +266,48 @@ mod tests {
         assert_eq!(out.len(), 4 * 256);
         assert!(out.iter().all(|&b| b & 1 == 1));
         assert!(untile_xbox360(TextureFormat::G8, &[7u8; 32 * 32], 256, 2).is_err());
+    }
+
+    #[test]
+    fn round_trips_tiled_32x32_v8u8_and_float_rgba_with_16bit_swap() {
+        // 32x32 V8U8 -> 32x32 pixels of 2 bytes = 2048 bytes, padded to 4 KB Xbox surface.
+        let mut linear_v8u8 = vec![0u8; 32 * 32 * 2];
+        for (idx, px) in linear_v8u8.chunks_exact_mut(2).enumerate() {
+            px[0] = (idx & 0xFF) as u8;
+            px[1] = ((idx >> 8) ^ 0xA5) as u8;
+        }
+        let mut tiled_v8u8 = vec![0u8; 4096];
+        for dy in 0..32 {
+            for dx in 0..32 {
+                let swz = get_tiled_offset(dx, dy, 32, 1);
+                let src = &linear_v8u8[(dy * 32 + dx) * 2..(dy * 32 + dx + 1) * 2];
+                let dst = &mut tiled_v8u8[swz * 2..(swz + 1) * 2];
+                dst.copy_from_slice(src);
+                dst.swap(0, 1);
+            }
+        }
+        let out_v8u8 = untile_xbox360(TextureFormat::V8U8, &tiled_v8u8, 32, 32).unwrap();
+        assert_eq!(out_v8u8, linear_v8u8);
+
+        // 32x32 FloatRGBA -> 32x32 pixels of 8 bytes = 8192 bytes, 16-bit half-float swap.
+        let mut linear_f16 = vec![0u8; 32 * 32 * 8];
+        for (idx, half) in linear_f16.chunks_exact_mut(2).enumerate() {
+            half.copy_from_slice(&((idx as u16).wrapping_mul(17)).to_le_bytes());
+        }
+        let mut tiled_f16 = vec![0u8; linear_f16.len()];
+        for dy in 0..32 {
+            for dx in 0..32 {
+                let swz = get_tiled_offset(dx, dy, 32, 3);
+                let src = &linear_f16[(dy * 32 + dx) * 8..(dy * 32 + dx + 1) * 8];
+                let dst = &mut tiled_f16[swz * 8..(swz + 1) * 8];
+                dst.copy_from_slice(src);
+                for pair in dst.chunks_exact_mut(2) {
+                    pair.swap(0, 1);
+                }
+            }
+        }
+        let out_f16 = untile_xbox360(TextureFormat::FloatRgba, &tiled_f16, 32, 32).unwrap();
+        assert_eq!(out_f16, linear_f16);
     }
 
     #[test]

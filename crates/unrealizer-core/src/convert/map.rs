@@ -93,14 +93,21 @@ fn import_path(pkg: &Package, index: u32) -> Option<(String, String)> {
     let import = pkg.imports.get(index as usize)?;
     let mut outer = import.outer;
     let mut top = None;
-    let mut guard = 0;
-    while let ObjectRef::Import(i) = outer {
-        let parent = pkg.imports.get(i as usize)?;
-        top = Some(parent.object_name.clone());
-        outer = parent.outer;
-        guard += 1;
-        if guard > 64 {
-            return None;
+    for _ in 0..64 {
+        match outer {
+            ObjectRef::Import(i) => {
+                let parent = pkg.imports.get(i as usize)?;
+                top = Some(parent.object_name.clone());
+                outer = parent.outer;
+            }
+            // UE3 SeekFree (`_SF.upk`) and cooked `.ut3` packages store external
+            // `Package` outer chains as `Package` exports (`Import -> Export(Package)`).
+            ObjectRef::Export(e) => {
+                let parent = pkg.exports.get(e as usize)?;
+                top = Some(parent.object_name.clone());
+                outer = parent.outer;
+            }
+            ObjectRef::Null => break,
         }
     }
     Some((top?, import.object_name.clone()))
@@ -599,6 +606,9 @@ pub(crate) fn resolve_ue3_material_in(
     mat.opacity_mask = merged.blend_mode == crate::ir::material::BlendMode::Masked;
     mat.alpha_cutoff = merged.alpha_cutoff;
     mat.unlit = merged.unlit;
+    if let Some(tint) = merged.base_color_tint {
+        mat.base_color_tint = tint;
+    }
     if merged.unlit && diffuse.is_some() {
         mat.emissive_color = [1.0; 4];
     }

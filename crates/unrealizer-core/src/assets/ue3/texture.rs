@@ -41,8 +41,8 @@ const MAX_MIP_LEVELS: i32 = 32;
 const MAX_TFC_MIP_BYTES: usize = 64 << 20;
 
 /// UE3 `EPixelFormat` ordinals. See the module doc comment for confidence
-/// level; unmapped values (HDR float formats, render-target-only formats,
-/// signed normal-map formats) return `None`.
+/// level; unmapped values (render-target or platform-specific formats)
+/// return `None`.
 fn format_from_ordinal(ordinal: u8) -> Option<TextureFormat> {
     match ordinal {
         2 => Some(TextureFormat::Bgra8), // PF_A8R8G8B8
@@ -50,7 +50,9 @@ fn format_from_ordinal(ordinal: u8) -> Option<TextureFormat> {
         5 => Some(TextureFormat::Dxt1),
         6 => Some(TextureFormat::Dxt3),
         7 => Some(TextureFormat::Dxt5),
-        24 => Some(TextureFormat::Bc5), // PF_BC5
+        10 => Some(TextureFormat::FloatRgba), // PF_FloatRGBA
+        24 => Some(TextureFormat::Bc5),       // PF_BC5
+        25 => Some(TextureFormat::V8U8),      // PF_V8U8
         _ => None,
     }
 }
@@ -62,6 +64,8 @@ fn format_from_name(name: &str) -> Option<TextureFormat> {
         "PF_DXT1" => Some(TextureFormat::Dxt1),
         "PF_DXT3" => Some(TextureFormat::Dxt3),
         "PF_DXT5" => Some(TextureFormat::Dxt5),
+        "PF_FloatRGBA" => Some(TextureFormat::FloatRgba),
+        "PF_V8U8" => Some(TextureFormat::V8U8),
         "PF_BC5" => Some(TextureFormat::Bc5),
         _ => None,
     }
@@ -87,7 +91,7 @@ fn resolve_format(props: &[PropertyTag]) -> Result<TextureFormat> {
         message: "Format property has no value byte".into(),
     })?;
     format_from_ordinal(ordinal).ok_or(ParseError::UnsupportedCompression {
-        codec: "UE3 EPixelFormat (HDR float / render-target / V8U8 formats aren't decoded)",
+        codec: "UE3 EPixelFormat (unsupported render-target or platform-specific pixel format)",
     })
 }
 
@@ -440,12 +444,18 @@ fn read_external_mip(
 fn expected_mip_bytes(format: TextureFormat, width: u32, height: u32) -> usize {
     let (w, h) = (width as usize, height as usize);
     match format {
-        TextureFormat::G8 => w * h,
-        TextureFormat::Bgra8 => w * h * 4,
-        TextureFormat::Dxt1 | TextureFormat::Bc4 => w.div_ceil(4) * h.div_ceil(4) * 8,
-        TextureFormat::Dxt3 | TextureFormat::Dxt5 | TextureFormat::Bc5 => {
-            w.div_ceil(4) * h.div_ceil(4) * 16
-        }
+        TextureFormat::G8 => w.saturating_mul(h),
+        TextureFormat::Bgra8 => w.saturating_mul(h).saturating_mul(4),
+        TextureFormat::V8U8 => w.saturating_mul(h).saturating_mul(2),
+        TextureFormat::FloatRgba => w.saturating_mul(h).saturating_mul(8),
+        TextureFormat::Dxt1 | TextureFormat::Bc4 => w
+            .div_ceil(4)
+            .saturating_mul(h.div_ceil(4))
+            .saturating_mul(8),
+        TextureFormat::Dxt3 | TextureFormat::Dxt5 | TextureFormat::Bc5 => w
+            .div_ceil(4)
+            .saturating_mul(h.div_ceil(4))
+            .saturating_mul(16),
         _ => 0,
     }
 }
@@ -1021,5 +1031,14 @@ mod tests {
         let tex = read_texture(&data, &package, 0).unwrap();
         assert_eq!((tex.width, tex.height), (64, 64));
         assert_eq!(tex.mips.len(), 1);
+    }
+
+    #[test]
+    fn epixel_format_ordinals_map_float_rgba_and_v8u8_only() {
+        assert_eq!(format_from_ordinal(10), Some(TextureFormat::FloatRgba));
+        assert_eq!(format_from_ordinal(24), Some(TextureFormat::Bc5));
+        assert_eq!(format_from_ordinal(25), Some(TextureFormat::V8U8));
+        // 12 is PF_ShadowDepth, not PF_V8U8
+        assert_eq!(format_from_ordinal(12), None);
     }
 }

@@ -311,13 +311,21 @@ pub fn resolve_ue3_slots_from_search(
     search_dirs: &[std::path::PathBuf],
 ) {
     let mut search = crate::convert::map::PackageSearch::new(search_dirs.to_vec());
-    for (i, slot) in closure.character.mesh.materials.clone().iter().enumerate() {
-        if slot.texture_ref == 0 {
+    let orig_refs: Vec<i32> = closure
+        .character
+        .mesh
+        .materials
+        .iter()
+        .map(|s| s.texture_ref)
+        .collect();
+    for (i, &mat_ref) in orig_refs.iter().enumerate() {
+        if mat_ref == 0 {
             continue;
         }
+        let orig_name = object_name(pkg, ObjectRef::from_raw(mat_ref));
         let res = crate::convert::map::resolve_ue3_material_in(
             None,
-            ObjectRef::from_raw(slot.texture_ref),
+            ObjectRef::from_raw(mat_ref),
             (pkg, data),
             &mut search,
         );
@@ -350,6 +358,34 @@ pub fn resolve_ue3_slots_from_search(
                 mat.base_color_map = Some(local_tex.name.clone());
             }
         } else if let Some(tex) = res.diffuse {
+            let entry = ClosureManifestEntry {
+                source_name: res.tex_label.clone().unwrap_or_else(|| orig_name.clone()),
+                source_class: "Material".into(),
+                required: false,
+                target_name: Some(tex.name.clone()),
+                status: "resolved".into(),
+            };
+            match closure.manifest.entries.iter_mut().find(|e| {
+                e.status == "unresolved"
+                    && e.source_class == "Material"
+                    && (e.source_name == entry.source_name || e.source_name == orig_name)
+            }) {
+                Some(old) => {
+                    old.source_name = entry.source_name;
+                    old.target_name = entry.target_name;
+                    old.status = entry.status;
+                }
+                None => {
+                    // Only append if there wasn't already a matching resolved entry.
+                    if !closure.manifest.entries.iter().any(|e| {
+                        e.status == "resolved"
+                            && e.source_class == "Material"
+                            && e.target_name.as_deref() == Some(tex.name.as_str())
+                    }) {
+                        closure.manifest.entries.push(entry);
+                    }
+                }
+            }
             closure.textures[i] = Some(tex);
         }
         if mat.emissive_map.is_none() && had_glow.is_some() {

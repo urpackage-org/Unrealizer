@@ -2225,12 +2225,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f0f2b6cc4315b56c9feb218f1a26675e64c60b9a2d46c1cca40479ee6bdb3d6"
 
 [[package]]
-name = "lzxd"
-version = "0.2.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c17f346186eccb574ba5581acefc514f0c70a642db4f96e245034a0a158a7168"
-
-[[package]]
 name = "matchers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4043,7 +4037,6 @@ dependencies = [
  "lewton",
  "lz4_flex",
  "lzo",
- "lzxd",
  "oozextract",
  "png 0.17.16",
  "ruzstd",

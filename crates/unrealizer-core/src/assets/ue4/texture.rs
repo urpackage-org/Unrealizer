@@ -139,6 +139,8 @@ pub(crate) fn format_from_pixel_format_string(s: &str) -> Option<TextureFormat> 
         "PF_G8" => Some(TextureFormat::G8),
         "PF_B8G8R8A8" | "PF_A8R8G8B8" => Some(TextureFormat::Bgra8),
         "PF_R8G8B8A8" => Some(TextureFormat::Rgba8),
+        "PF_V8U8" => Some(TextureFormat::V8U8),
+        "PF_FloatRGBA" => Some(TextureFormat::FloatRgba),
         "PF_DXT1" => Some(TextureFormat::Dxt1),
         "PF_DXT3" => Some(TextureFormat::Dxt3),
         "PF_DXT5" => Some(TextureFormat::Dxt5),
@@ -178,18 +180,29 @@ pub(crate) fn format_from_pixel_format_string(s: &str) -> Option<TextureFormat> 
 pub(crate) fn expected_mip_bytes(format: TextureFormat, width: u32, height: u32) -> usize {
     let (w, h) = (width as usize, height as usize);
     match format {
-        TextureFormat::G8 => w * h,
-        TextureFormat::Rgba8 | TextureFormat::Bgra8 => w * h * 4,
-        TextureFormat::Dxt1 | TextureFormat::Bc4 => w.div_ceil(4) * h.div_ceil(4) * 8,
+        TextureFormat::G8 => w.saturating_mul(h),
+        TextureFormat::Rgba8 | TextureFormat::Bgra8 => w.saturating_mul(h).saturating_mul(4),
+        TextureFormat::V8U8 => w.saturating_mul(h).saturating_mul(2),
+        TextureFormat::FloatRgba => w.saturating_mul(h).saturating_mul(8),
+        TextureFormat::Dxt1 | TextureFormat::Bc4 => w
+            .div_ceil(4)
+            .saturating_mul(h.div_ceil(4))
+            .saturating_mul(8),
         TextureFormat::Dxt3
         | TextureFormat::Dxt5
         | TextureFormat::Bc5
         | TextureFormat::Bc6h { .. }
-        | TextureFormat::Bc7 => w.div_ceil(4) * h.div_ceil(4) * 16,
+        | TextureFormat::Bc7 => w
+            .div_ceil(4)
+            .saturating_mul(h.div_ceil(4))
+            .saturating_mul(16),
         TextureFormat::Astc {
             block_width,
             block_height,
-        } => w.div_ceil(block_width as usize) * h.div_ceil(block_height as usize) * 16,
+        } => w
+            .div_ceil(block_width as usize)
+            .saturating_mul(h.div_ceil(block_height as usize))
+            .saturating_mul(16),
         _ => 0, // ETC/PVRTC/etc: not size-validated, coverage from texture2ddecoder varies
     }
 }

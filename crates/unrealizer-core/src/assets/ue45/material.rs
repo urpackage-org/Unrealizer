@@ -58,6 +58,7 @@ enum TexRole {
     Roughness,
     Metallic,
     PackedOrm,
+    Ao,
     Emissive,
     Mask,
     Unknown,
@@ -112,7 +113,13 @@ where
     F: FnMut(&str) -> Result<LoadedPackage>,
 {
     let mut visited: HashSet<(String, String)> = HashSet::new();
-    let mut chain: Vec<(String, Props, Vec<TexCandidate>, bool)> = Vec::new();
+    let mut chain: Vec<(
+        String,
+        Props,
+        Vec<TexCandidate>,
+        Vec<(String, [f32; 4])>,
+        bool,
+    )> = Vec::new();
     let mut owned_packages: Vec<LoadedPackage> = Vec::new();
 
     // First hop uses the caller's `&LoadedPackage`; parents are owned in `owned_packages`.
@@ -174,16 +181,25 @@ where
         let is_base = !class.contains("Instance");
 
         let mut candidates = collect_instance_textures(&pkg_ref.package, &props);
-        if is_base {
+        let base_vectors = if is_base {
             candidates.extend(collect_base_material_textures(pkg_ref, export, &props));
-        }
+            collect_base_material_vector_params(pkg_ref, export, &props)
+        } else {
+            Vec::new()
+        };
         let parent_ref = props
             .get("Parent")
             .and_then(Prop::as_object)
             .map(ObjectRef::from_raw)
             .and_then(|r| resolve_object_package_path(&pkg_ref.package, r));
 
-        chain.push((export.object_name.clone(), props, candidates, is_base));
+        chain.push((
+            export.object_name.clone(),
+            props,
+            candidates,
+            base_vectors,
+            is_base,
+        ));
 
         match parent_ref {
             Some((p_pkg, p_obj)) => {
@@ -195,7 +211,7 @@ where
 
     let root_name = chain
         .first()
-        .map(|(n, _, _, _)| n.clone())
+        .map(|(n, _, _, _, _)| n.clone())
         .unwrap_or_else(|| "Material".to_string());
     let mut mat = IrMaterial::new(root_name.clone());
     mat.source_name = root_name;
@@ -214,15 +230,18 @@ where
     };
 
     // Apply scalar/vector/blend settings parent-first so child overrides win.
-    for (_name, props, _candidates, is_base) in chain.iter().rev() {
+    for (_name, props, _candidates, base_vectors, is_base) in chain.iter().rev() {
         apply_blend_and_two_sided(&mut out.material, props, *is_base);
+        for (vname, vcolor) in base_vectors {
+            apply_named_vector_param(&mut out.material, vname, *vcolor);
+        }
         apply_scalar_and_vector_params(&mut out.material, props);
     }
 
     // Build parameter-name -> role map from base Material wiring so instance overrides
     // with custom parameter names (e.g. "BaseTexture", "Layer1") map to the right slot.
     let mut base_param_roles: HashMap<String, TexRole> = HashMap::new();
-    for (_name, _props, candidates, _is_base) in chain.iter().rev() {
+    for (_name, _props, candidates, _base_vectors, _is_base) in chain.iter().rev() {
         for cand in candidates {
             if let (Some(pname), Some(hint)) = (&cand.param_name, cand.role_hint) {
                 base_param_roles.insert(pname.to_ascii_lowercase(), hint);
@@ -232,7 +251,7 @@ where
 
     // Apply texture candidates child-first because `assign_role` keeps the first match.
     let mut fallback_candidates: Vec<(TexCandidate, usize)> = Vec::new();
-    for (depth, (_name, _props, candidates, _is_base)) in chain.iter().enumerate() {
+    for (depth, (_name, _props, candidates, _base_vectors, _is_base)) in chain.iter().enumerate() {
         for cand in candidates {
             let role = cand
                 .role_hint
@@ -568,6 +587,7 @@ fn collect_base_material_textures(
         ("Normal", TexRole::Normal),
         ("Roughness", TexRole::Roughness),
         ("Metallic", TexRole::Metallic),
+        ("AmbientOcclusion", TexRole::Ao),
         ("EmissiveColor", TexRole::Emissive),
         ("OpacityMask", TexRole::Mask),
         ("Opacity", TexRole::Mask),
@@ -690,6 +710,76 @@ fn collect_base_material_textures(
     out
 }
 
+fn collect_base_material_vector_params(
+    loaded: &LoadedPackage,
+    mat_export: &ExportEntry,
+    mat_props: &Props,
+) -> Vec<(String, [f32; 4])> {
+    let pkg = &loaded.package;
+    let mut out = Vec::new();
+
+    let extract_expr_color = |ep: &Props| -> Option<[f32; 4]> {
+        ep.get("DefaultValue")
+            .or_else(|| ep.get("Constant"))
+            .and_then(extract_rgba)
+    };
+
+    for (input_name, param_alias) in [
+        ("BaseColor", "BaseColor"),
+        ("DiffuseColor", "Diffuse"),
+        ("EmissiveColor", "EmissiveColor"),
+    ] {
+        if let Some(ObjectRef::Export(i)) = mat_props
+            .get(input_name)
+            .and_then(Prop::as_struct)
+            .and_then(|s| s.get("Expression"))
+            .and_then(Prop::as_object)
+            .map(ObjectRef::from_raw)
+        {
+            if let Some(e) = pkg.exports.get(i as usize) {
+                let c = export_class_name(pkg, e);
+                if let Ok(ep) = read_export_props(loaded, e, &c) {
+                    if let Some(color) = extract_expr_color(&ep) {
+                        let name = ep
+                            .get("ParameterName")
+                            .and_then(Prop::as_str)
+                            .unwrap_or(param_alias)
+                            .to_string();
+                        out.push((name, color));
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(m_ref) = pkg
+        .exports
+        .iter()
+        .position(|e| std::ptr::eq(e, mat_export))
+        .map(|i| ObjectRef::Export(i as u32))
+    else {
+        return out;
+    };
+    for e in &pkg.exports {
+        let c = export_class_name(pkg, e);
+        if c != "MaterialExpressionVectorParameter" {
+            continue;
+        }
+        if e.outer != m_ref {
+            continue;
+        }
+        if let Ok(ep) = read_export_props(loaded, e, &c) {
+            if let (Some(name), Some(color)) = (
+                ep.get("ParameterName").and_then(Prop::as_str),
+                extract_expr_color(&ep),
+            ) {
+                out.push((name.to_string(), color));
+            }
+        }
+    }
+    out
+}
+
 fn texture_from_expression(
     pkg: &Package,
     props: &Props,
@@ -704,11 +794,26 @@ fn texture_from_expression(
         .get("ParameterName")
         .and_then(Prop::as_str)
         .map(str::to_string);
+    let hint = role_hint.or_else(|| {
+        props
+            .get("SamplerType")
+            .and_then(Prop::as_str)
+            .and_then(|st| {
+                let su = st.to_ascii_uppercase();
+                if su.contains("NORMAL") {
+                    Some(TexRole::Normal)
+                } else if su.contains("ALPHA") {
+                    Some(TexRole::Mask)
+                } else {
+                    None
+                }
+            })
+    });
     Some(TexCandidate {
         package,
         object,
         param_name,
-        role_hint,
+        role_hint: hint,
     })
 }
 
@@ -835,15 +940,31 @@ fn apply_scalar_and_vector_params(mat: &mut IrMaterial, props: &Props) {
         let Some(color) = s.get("ParameterValue").and_then(extract_rgba) else {
             continue;
         };
-        let key = name.to_ascii_lowercase();
-        if matches!(
-            key.as_str(),
-            "basecolor" | "base_color" | "base color" | "diffuse" | "albedo" | "tint" | "color"
-        ) {
-            mat.base_color_tint = [color[0], color[1], color[2], 1.0];
-        } else if key.contains("emissive") {
-            mat.emissive_color = color;
-        }
+        apply_named_vector_param(mat, name, color);
+    }
+}
+
+fn apply_named_vector_param(mat: &mut IrMaterial, name: &str, color: [f32; 4]) {
+    let key = name.to_ascii_lowercase();
+    if matches!(
+        key.as_str(),
+        "basecolor"
+            | "base_color"
+            | "base color"
+            | "diffuse"
+            | "albedo"
+            | "tint"
+            | "color"
+            | "primarycolor"
+            | "primary color"
+            | "diffusetint"
+            | "basetint"
+            | "paintcolor"
+            | "bodycolor"
+    ) {
+        mat.base_color_tint = [color[0], color[1], color[2], 1.0];
+    } else if key.contains("emissive") {
+        mat.emissive_color = color;
     }
 }
 
@@ -889,7 +1010,7 @@ fn assign_role(out: &mut ResolvedMaterial, cand: &TexCandidate, role: TexRole) {
                 out.mask_package = Some(cand.package.clone());
             }
         }
-        TexRole::Unknown => {}
+        TexRole::Ao | TexRole::Unknown => {}
     }
 }
 
@@ -935,6 +1056,9 @@ fn classify_texture_role(param_name: Option<&str>, tex_name: &str) -> TexRole {
         if pl.contains("opacity") || pl == "mask" {
             return TexRole::Mask;
         }
+        if has_token("ao") || pl.contains("ambientocclusion") || pl.contains("occlusion") {
+            return TexRole::Ao;
+        }
     }
 
     let tl = tex_name.to_ascii_lowercase();
@@ -970,6 +1094,9 @@ fn classify_texture_role(param_name: Option<&str>, tex_name: &str) -> TexRole {
     }
     if has_suffix(&["_orm", "_mrao", "_arm", "_mrs", "_comp"]) {
         return TexRole::PackedOrm;
+    }
+    if has_suffix(&["_ao", "_occ", "_occlusion", "_ambientocclusion"]) {
+        return TexRole::Ao;
     }
     if has_suffix(&["_r", "_rough", "_roughness", "_s", "_spec", "_specular"]) {
         return TexRole::Roughness;
@@ -1022,6 +1149,23 @@ mod tests {
             classify_texture_role(None, "T_Wall_ORM"),
             TexRole::PackedOrm
         );
+        assert_eq!(
+            classify_texture_role(None, "86D_Robot_Legs_AO"),
+            TexRole::Ao
+        );
+        assert_eq!(
+            classify_texture_role(Some("AmbientOcclusion"), "AnyTex"),
+            TexRole::Ao
+        );
+    }
+
+    #[test]
+    fn named_vector_param_applies_diffuse_and_emissive_colors() {
+        let mut mat = IrMaterial::new("Test");
+        apply_named_vector_param(&mut mat, "Color", [0.545, 0.545, 0.545, 1.0]);
+        assert!((mat.base_color_tint[0] - 0.545).abs() < 1e-6);
+        apply_named_vector_param(&mut mat, "EmissiveColor", [0.2, 0.8, 1.0, 1.0]);
+        assert!((mat.emissive_color[1] - 0.8).abs() < 1e-6);
     }
 
     #[test]

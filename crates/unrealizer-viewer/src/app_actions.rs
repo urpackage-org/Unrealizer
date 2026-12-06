@@ -151,6 +151,8 @@ impl ViewerApp {
                 self.leave_map_view();
                 self.scene.clear();
                 self.selected = None;
+                self.model_path = None;
+                self.reset_material_state_from_scene();
             }
             Action::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Action::Undo | Action::Redo => {

@@ -558,6 +558,36 @@ impl Scene {
         }
     }
 
+    /// Replace one material slot on model `model_index`, cloning the mesh only
+    /// if it is shared. Returns `false` when the model or slot is out of range.
+    pub fn set_material(
+        &mut self,
+        model_index: usize,
+        slot: usize,
+        material: ViewMaterial,
+    ) -> bool {
+        self.update_material(model_index, slot, |m| *m = material)
+    }
+
+    /// Mutate one material slot on model `model_index` in place (copy-on-write
+    /// if the mesh is shared) and bump `revision` so the GPU re-uploads it.
+    pub fn update_material<F: FnOnce(&mut ViewMaterial)>(
+        &mut self,
+        model_index: usize,
+        slot: usize,
+        f: F,
+    ) -> bool {
+        let Some(model) = self.models.get_mut(model_index) else {
+            return false;
+        };
+        if slot >= model.mesh.materials.len() {
+            return false;
+        }
+        f(&mut Arc::make_mut(&mut model.mesh).materials[slot]);
+        self.revision += 1;
+        true
+    }
+
     /// World-space bounds of the visible models.
     pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
         self.bounds_with(ViewMesh::bounds)
@@ -843,5 +873,46 @@ mod tests {
             &[None, Some(masked_tex)],
         );
         assert_eq!(view_ab.materials[1].blend_mode, BlendMode::Translucent);
+    }
+
+    #[test]
+    fn set_and_update_material_bump_revision_and_preserve_shared_meshes() {
+        let mut scene = Scene::default();
+        let view = Arc::new(ViewMesh::from_ir(
+            &triangle_mesh(),
+            AssetKind::Character,
+            "test",
+            &[],
+        ));
+        let a = scene.add_shared(Arc::clone(&view), Mat4::IDENTITY);
+        let b = scene.add_shared(Arc::clone(&view), Mat4::IDENTITY);
+        let rev0 = scene.revision();
+
+        assert!(!scene.set_material(99, 0, ViewMaterial::untextured("Nope", 0)));
+        assert!(!scene.set_material(a, 99, ViewMaterial::untextured("Nope", 0)));
+        assert!(!scene.update_material(a, 99, |m| m.unlit = true));
+        assert_eq!(scene.revision(), rev0);
+
+        let mut replacement = ViewMaterial::untextured("CustomSkin", 1);
+        replacement.blend_mode = BlendMode::Masked;
+        replacement.masked = true;
+        assert!(scene.set_material(a, 1, replacement));
+        let rev1 = scene.revision();
+        assert!(rev1 > rev0);
+        assert_eq!(scene.models()[a].mesh.materials[1].name, "CustomSkin");
+        assert!(scene.models()[a].mesh.materials[1].masked);
+        assert_ne!(scene.models()[b].mesh.materials[1].name, "CustomSkin");
+
+        assert!(scene.update_material(b, 0, |m| {
+            m.unlit = true;
+            m.base_color = [0.25, 0.5, 0.75, 1.0];
+        }));
+        assert!(scene.revision() > rev1);
+        assert!(scene.models()[b].mesh.materials[0].unlit);
+        assert_eq!(
+            scene.models()[b].mesh.materials[0].base_color,
+            [0.25, 0.5, 0.75, 1.0]
+        );
+        assert!(!scene.models()[a].mesh.materials[0].unlit);
     }
 }

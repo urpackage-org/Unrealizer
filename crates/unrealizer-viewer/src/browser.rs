@@ -52,6 +52,12 @@ pub enum TreeEvent {
     /// Load, then hand the asset to a tool.
     LoadWith(PathBuf, Option<PackageEntry>, OpenWith),
     LoadArchive(PathBuf, String),
+    ApplyMaterial {
+        slot: usize,
+        path: PathBuf,
+        object: Option<PackageEntry>,
+        archive_entry: Option<String>,
+    },
     OpenInScript(PathBuf),
     OpenFolder(PathBuf),
     Copy(String),
@@ -64,6 +70,7 @@ pub struct TreeHighlight<'a> {
     pub path: Option<&'a Path>,
     pub object: Option<&'a PackageEntry>,
     pub loading: Option<&'a Path>,
+    pub model_slots: &'a [String],
 }
 
 enum Action {
@@ -526,6 +533,16 @@ impl ContentTree {
                                     vpath.clone(),
                                 )));
                             }
+                            if vlower.ends_with(".uasset") {
+                                apply_material_menu(ui, hl.model_slots, |slot| {
+                                    actions.push(Action::Event(TreeEvent::ApplyMaterial {
+                                        slot,
+                                        path: entry.path.clone(),
+                                        object: None,
+                                        archive_entry: Some(vpath.clone()),
+                                    }));
+                                });
+                            }
                             ui.separator();
                             if ui.button("📋 Copy path").clicked() {
                                 actions.push(Action::Event(TreeEvent::Copy(vpath.clone())));
@@ -582,6 +599,16 @@ impl ContentTree {
         r.response.context_menu(|ui| {
             if ui.button("Open").clicked() {
                 actions.push(Action::Event(TreeEvent::Load(entry.path.clone(), None)));
+            }
+            if !is_package && loaders::is_image_file(&entry.path) {
+                apply_material_menu(ui, hl.model_slots, |slot| {
+                    actions.push(Action::Event(TreeEvent::ApplyMaterial {
+                        slot,
+                        path: entry.path.clone(),
+                        object: None,
+                        archive_entry: None,
+                    }));
+                });
             }
             if let Some(open) = open {
                 let label = if open { "Collapse" } else { "Show contents" };
@@ -655,8 +682,9 @@ impl ContentTree {
                             Some(obj.clone()),
                         )));
                     }
-                    r.response
-                        .context_menu(|ui| object_menu(ui, &entry.path, obj, actions));
+                    r.response.context_menu(|ui| {
+                        object_menu(ui, &entry.path, obj, hl.model_slots, actions)
+                    });
                 }
                 if total_matches > 500 {
                     dim(
@@ -725,6 +753,8 @@ fn class_icon(class: &str) -> &'static str {
         | "texoscillator"
         | "texenvmap"
         | "variabletexpanner"
+        | "texcoordsource"
+        | "texmatrix"
         | "materialswitch"
         | "materialsequence"
         | "fallbackmaterial"
@@ -769,7 +799,13 @@ fn file_menu(ui: &mut egui::Ui, path: &Path, actions: &mut Vec<Action>) {
 }
 
 /// Everything you can do with one object inside a package.
-fn object_menu(ui: &mut egui::Ui, package: &Path, obj: &PackageEntry, actions: &mut Vec<Action>) {
+fn object_menu(
+    ui: &mut egui::Ui,
+    package: &Path,
+    obj: &PackageEntry,
+    model_slots: &[String],
+    actions: &mut Vec<Action>,
+) {
     let load = |with: Option<OpenWith>| match with {
         None => Action::Event(TreeEvent::Load(package.to_path_buf(), Some(obj.clone()))),
         Some(w) => Action::Event(TreeEvent::LoadWith(
@@ -785,6 +821,16 @@ fn object_menu(ui: &mut egui::Ui, package: &Path, obj: &PackageEntry, actions: &
     };
     if ui.button(open_label).clicked() {
         actions.push(load(None));
+    }
+    if loaders::is_material_or_texture_class(&obj.class) {
+        apply_material_menu(ui, model_slots, |slot| {
+            actions.push(Action::Event(TreeEvent::ApplyMaterial {
+                slot,
+                path: package.to_path_buf(),
+                object: Some(obj.clone()),
+                archive_entry: None,
+            }));
+        });
     }
     if class_kind(&obj.class) == ClassKind::Mesh {
         ui.separator();
@@ -818,6 +864,44 @@ fn object_menu(ui: &mut egui::Ui, package: &Path, obj: &PackageEntry, actions: &
         if ui.button("📂 Open containing folder").clicked() {
             actions.push(Action::Event(TreeEvent::OpenFolder(dir.to_path_buf())));
         }
+    }
+}
+
+fn apply_material_menu(ui: &mut egui::Ui, slots: &[String], mut on_pick: impl FnMut(usize)) {
+    if slots.is_empty() {
+        return;
+    }
+    if slots.len() <= 6 {
+        ui.separator();
+        for (i, name) in slots.iter().enumerate() {
+            if ui.button(format!("Apply to Slot {i} ({name})")).clicked() {
+                on_pick(i);
+                ui.close();
+            }
+        }
+    } else {
+        ui.separator();
+        ui.menu_button("Apply to model slot", |ui| {
+            if slots.len() > 16 {
+                egui::ScrollArea::vertical()
+                    .max_height(280.0)
+                    .show(ui, |ui| {
+                        for (i, name) in slots.iter().enumerate() {
+                            if ui.button(format!("Slot {i} ({name})")).clicked() {
+                                on_pick(i);
+                                ui.close();
+                            }
+                        }
+                    });
+            } else {
+                for (i, name) in slots.iter().enumerate() {
+                    if ui.button(format!("Slot {i} ({name})")).clicked() {
+                        on_pick(i);
+                        ui.close();
+                    }
+                }
+            }
+        });
     }
 }
 

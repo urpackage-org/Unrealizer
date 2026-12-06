@@ -43,6 +43,27 @@ pub struct PackageScripts {
     pub stripped_classes: Vec<String>,
 }
 
+impl PackageScripts {
+    /// Why there is nothing to show, when the package holds no class source.
+    pub fn empty_reason(&self) -> Option<String> {
+        if !self.sources.is_empty() {
+            return None;
+        }
+        Some(if self.stripped_classes.is_empty() {
+            format!(
+                "{} has no UnrealScript. It holds content only, such as meshes, textures or sounds.",
+                self.package
+            )
+        } else {
+            format!(
+                "{} has {} classes but no UnrealScript source. The source was removed when the package was cooked.",
+                self.package,
+                self.stripped_classes.len()
+            )
+        })
+    }
+}
+
 /// Read every class's `ScriptText` from a compiled script package (`.u`).
 pub fn read_package_scripts(path: &Path) -> std::io::Result<PackageScripts> {
     let (pkg, data) = Package::open(path).map_err(|e| {

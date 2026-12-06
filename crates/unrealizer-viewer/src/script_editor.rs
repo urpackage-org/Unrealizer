@@ -333,13 +333,7 @@ impl ScriptEditor {
         self.spawn_load_with_open(ctx, file_name(path), Some(target), move || {
             match read_package_scripts(&p) {
                 Ok(s) => {
-                    let mut notes = Vec::new();
-                    if s.sources.is_empty() {
-                        notes.push(format!(
-                            "{} has no script source (stripped when cooked).",
-                            s.package
-                        ));
-                    }
+                    let notes = s.empty_reason().into_iter().collect();
                     (s.sources, notes)
                 }
                 Err(e) => (Vec::new(), vec![e.to_string()]),
@@ -405,13 +399,7 @@ impl ScriptEditor {
                 self.spawn_load(ctx, file_name(path), move || {
                     match read_package_scripts(&p) {
                         Ok(s) => {
-                            let mut notes = Vec::new();
-                            if s.sources.is_empty() {
-                                notes.push(format!(
-                                    "{} has no script source (stripped when cooked).",
-                                    s.package
-                                ));
-                            }
+                            let notes = s.empty_reason().into_iter().collect();
                             (s.sources, notes)
                         }
                         Err(e) => (Vec::new(), vec![e.to_string()]),

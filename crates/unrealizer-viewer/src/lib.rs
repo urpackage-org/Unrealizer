@@ -19,6 +19,7 @@ pub mod camera;
 pub mod diagnostics;
 pub mod loaders;
 pub mod mapbuilder;
+pub mod material_picker;
 pub mod photo;
 pub mod prefs;
 pub mod presets;

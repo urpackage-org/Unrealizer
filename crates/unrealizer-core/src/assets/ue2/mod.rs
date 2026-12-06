@@ -10,6 +10,7 @@ mod anim;
 pub mod material;
 mod mesh;
 mod static_mesh;
+pub mod uc2_skins;
 
 // UE1/UE2 share the `UTexture` reader (see `assets::texture`).
 pub use crate::assets::texture::{

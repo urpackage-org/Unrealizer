@@ -108,7 +108,16 @@ pub fn is_ue2_material_class(class: &str) -> bool {
         "Cubemap",
         "Texture",
     ];
-    CLASSES.iter().any(|c| c.eq_ignore_ascii_case(class))
+    CLASSES.iter().any(|c| c.eq_ignore_ascii_case(class)) || is_uc2_ps_shader(class)
+}
+
+/// UC2's Xbox pixel-shader materials (`PSSkinShader`, `PSEmissiveSkinShader`,
+/// `PSTeamSkinShader`, `PSEmissiveShader`, `PSSkinShaderOpacity`). Their
+/// property layout is not documented, so [`eval_ps_shader`] picks the
+/// diffuse and glow inputs by property name.
+fn is_uc2_ps_shader(class: &str) -> bool {
+    let c = class.to_ascii_lowercase();
+    c.starts_with("ps") && c.contains("shader")
 }
 
 /// Resolve export `index` of package `owner` into a flattened material.
@@ -348,6 +357,7 @@ fn eval_inner(
             Some(rewrap(&obj, res))
         }
         "shader" => eval_shader(cx, owner, &obj, depth),
+        c if is_uc2_ps_shader(c) => eval_ps_shader(cx, owner, &obj, depth),
         "finalblend" => eval_final_blend(cx, owner, &obj, depth),
         "combiner" => eval_combiner(cx, owner, &obj, depth),
         "colormodifier" => eval_color_modifier(cx, owner, &obj, depth),
@@ -378,6 +388,63 @@ fn eval_inner(
             Some(rewrap(&obj, res))
         }
     }
+}
+
+/// A UC2 `PS*Shader`: its colour comes from the first object property whose
+/// name says diffuse (else base/texture/skin), its glow from one that says
+/// emissive or self-illumination. Falls back to any input that yields a
+/// texture, leaving out environment, specular, rim, mask and team inputs.
+fn eval_ps_shader(
+    cx: &mut Cx<'_>,
+    owner: &Owner,
+    obj: &Obj,
+    depth: usize,
+) -> Option<ResolvedUe2Material> {
+    let inputs: Vec<(String, ObjectRef)> = obj
+        .props
+        .iter()
+        .filter(|p| p.array_index == 0 && p.type_id == PROP_OBJECT)
+        .filter_map(|p| Some((p.name.to_ascii_lowercase(), p.as_object()?)))
+        .filter(|(_, r)| !r.is_null())
+        .collect();
+    let named = |cx: &mut Cx<'_>, keys: &[&str]| {
+        keys.iter().find_map(|k| {
+            inputs
+                .iter()
+                .filter(|(n, _)| n.contains(k))
+                .find_map(|(n, r)| Some((n.clone(), child_ref(cx, owner, *r, depth)?)))
+        })
+    };
+    let glow = named(cx, &["emissive", "selfillum", "glow"])
+        .filter(|(n, _)| !n.contains("mask"))
+        .map(|(_, r)| r);
+    const SKIP: [&str; 9] = [
+        "env",
+        "spec",
+        "rim",
+        "mask",
+        "team",
+        "normal",
+        "bump",
+        "emissive",
+        "selfillum",
+    ];
+    let (from, diffuse) = named(cx, &["diffuse", "base", "texture", "skin"])
+        .filter(|(n, r)| r.diffuse.is_some() && !SKIP.iter().any(|k| n.contains(k)))
+        .or_else(|| {
+            inputs
+                .iter()
+                .filter(|(n, _)| !SKIP.iter().any(|k| n.contains(k)))
+                .find_map(|(n, r)| {
+                    let res = child_ref(cx, owner, *r, depth)?;
+                    res.diffuse.is_some().then(|| (n.clone(), res))
+                })
+        })
+        .or_else(|| glow.clone().map(|g| ("emissive".into(), g)))?;
+    let mut res = start(obj, Some(&diffuse));
+    res.emissive = glow.and_then(|g| g.diffuse.or(g.emissive));
+    res.summary = format!("{} '{}' {from} -> {}", obj.class, obj.name, diffuse.summary);
+    Some(res)
 }
 
 /// A plain `Texture` leaf.
@@ -1363,6 +1430,38 @@ mod tests {
         t.as_ref().unwrap().base().unwrap().pixels[..4]
             .try_into()
             .unwrap()
+    }
+
+    #[test]
+    fn uc2_ps_skin_shader_takes_its_diffuse_and_glow_by_name() {
+        let mut b = Builder::default();
+        let env = b.texture("Env", [200, 200, 200, 255], false);
+        let d = b.texture("Body_Diffuse", [40, 80, 120, 255], false);
+        let team = b.texture("Body_Team_Diffuse", [255, 0, 0, 255], false);
+        let glow = b.texture("Body_EMask", [0, 255, 0, 255], false);
+        let p = [
+            b.obj("EnvMap", env),
+            b.obj("TeamDiffuse", team),
+            b.obj("DiffuseTexture", d),
+            b.obj("EmissiveTexture", glow),
+        ];
+        let s = b.mat("PSEmissiveSkinShader", "Body_EPShader", &p);
+        let res = run(b, s, 0).unwrap();
+        assert_eq!(px0(&res.diffuse), [40, 80, 120, 255]);
+        assert_eq!(px0(&res.emissive), [0, 255, 0, 255]);
+        assert_eq!(res.shader_class, "PSEmissiveSkinShader");
+    }
+
+    #[test]
+    fn uc2_ps_shader_without_a_diffuse_name_uses_a_plain_input() {
+        let mut b = Builder::default();
+        let spec = b.texture("Spec", [9, 9, 9, 255], false);
+        let d = b.texture("Skin", [70, 60, 50, 255], false);
+        let p = [b.obj("SpecularMap", spec), b.obj("Layer0", d)];
+        let s = b.mat("PSSkinShader", "S", &p);
+        let res = run(b, s, 0).unwrap();
+        assert_eq!(px0(&res.diffuse), [70, 60, 50, 255]);
+        assert!(res.emissive.is_none());
     }
 
     #[test]

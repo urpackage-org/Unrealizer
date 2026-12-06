@@ -994,8 +994,30 @@ fn resolve_slot_textures(
         if resolved.is_none() {
             resolved = resolve_texture(&tex_name, pkg, data, skin_packages);
         }
-        // UC2 meshes keep no skin reference (the character class assigns it),
-        // so try the skin package's `<Mesh>_Diffuse` / `<Mesh>` texture.
+        // UC2 meshes keep no skin reference (the character class assigns it):
+        // use the class's default skin, then the skin package's
+        // `<Mesh>_Diffuse` / `<Mesh>` texture.
+        if resolved.is_none() && pkg.header.is_uc2() {
+            let mesh = &closure.character.mesh.name;
+            if let Some(skin) = ue2::uc2_skins::default_skin(mesh, i) {
+                if let Some(res) =
+                    resolve_named_ue2_material(skin, pkg, data, skin_packages, slot.poly_flags)
+                {
+                    closure
+                        .report
+                        .defaulted(format!("skin {skin} is UC2's default for {mesh}"));
+                    if res.diffuse.is_some() {
+                        closure.emissive_textures[i] = res.emissive.clone();
+                        closure.reflections[i] = res.reflection.clone();
+                    }
+                    resolved = res.diffuse.or(res.emissive);
+                    if resolved.is_some() {
+                        tex_name = skin.to_string();
+                        ue2_material = Some(res.material);
+                    }
+                }
+            }
+        }
         if resolved.is_none() && slot.texture_ref == 0 && i == 0 {
             let mesh = closure.character.mesh.name.clone();
             for candidate in [format!("{mesh}_Diffuse"), mesh] {
@@ -1039,6 +1061,30 @@ fn resolve_slot_textures(
         closure.materials.push(Some(material));
         closure.textures.push(resolved);
     }
+}
+
+/// Resolve a UE2 material by object name from `pkg` or one of `extra`.
+fn resolve_named_ue2_material(
+    name: &str,
+    pkg: &Package,
+    data: &[u8],
+    extra: &[(&Package, &[u8])],
+    poly_flags: u32,
+) -> Option<ue2::material::ResolvedUe2Material> {
+    let find = |p: &Package| {
+        p.exports.iter().position(|e| {
+            e.object_name.eq_ignore_ascii_case(name)
+                && ue2::material::is_ue2_material_class(&export_class_name(p, e))
+        })
+    };
+    let (owner, idx) = find(pkg).map(|i| (None, i)).or_else(|| {
+        extra
+            .iter()
+            .enumerate()
+            .find_map(|(k, (p, _))| Some((Some(format!("extra:{k}")), find(p)?)))
+    })?;
+    let mut resolver = SliceUe2Resolver { pkg, data, extra };
+    ue2::material::resolve_ue2_material(owner.as_deref(), idx, &mut resolver, poly_flags)
 }
 
 fn resolve_texture(

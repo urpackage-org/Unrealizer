@@ -16,8 +16,8 @@ cleared, change the step to `cargo clippy --workspace --all-targets --locked -- 
 One command does it, through the GitHub API, so it doesn't touch your local clone:
 
 ```sh
-scripts/release.sh run 0.3.6 --dry-run   # show the plan
-scripts/release.sh run 0.3.6             # do it, asking before each push, merge or publish
+scripts/release.sh run 0.3.10 --dry-run   # show the plan
+scripts/release.sh run 0.3.10             # do it, asking before each push, merge or publish
 ```
 
 On Windows use `scripts\release.bat` (or `release.ps1`) with the same arguments. It needs
@@ -28,15 +28,16 @@ says and run the same command again. The steps:
 
 1. **Bump.** Opens a `release/v<ver>` PR that sets the version in `Cargo.toml`,
    `Cargo.lock`, the Blender add-on (`__init__.py`, `blender_manifest.toml`), the README
-   badge and release link, and the banner SVG. Waits for CI, then squash-merges.
+   badge and link, and the banner SVG. Waits for CI, then squash-merges.
 2. **Tag.** Pushes `v<ver>` at `main`, which starts `release.yml`.
 3. **Publish.** The first run writes draft notes to `.release/v<ver>/notes.md` (PR list,
    plus the previous release's Downloads and Links sections) and stops. Edit the summary,
    delete the `EDIT` line, and rerun. It waits for the draft release with all 4 files,
    sets the notes and publishes. `--notes FILE` uses your own file instead.
 4. **Sites.** Opens and merges PRs that move the [Mod Hub](https://urpackage.github.io/)
-   and the urpackage profile README to the new version. They run as the `urpackage` gh
-   account (`--site-user` to change; `--skip-sites` to leave them).
+   (`index.html`, `app.js`, and check `commissions.html`) and the urpackage profile README
+   to the new version. They run as the `urpackage` gh account (`--site-user` to change;
+   `--skip-sites` to leave them).
 
 Options: `--yes` skips the questions, `--timeout MIN` sets how long to wait for CI or the
 release build (default 45), `--gh-user` picks the gh account for this repo.
@@ -45,11 +46,11 @@ After the walkthrough video is up, point the README, the release notes, the Mod 
 the profile at it:
 
 ```sh
-scripts/release.sh video 0.3.6 https://youtu.be/<id> 3:17
+scripts/release.sh video 0.3.10 https://youtu.be/<id> 3:17
 ```
 
-Other commands: `check` (local version files agree), `bump 0.3.6` (edit them locally),
-`status 0.3.6` (same as `run --dry-run`), and `tidy-branches` (lists branches whose PR is
+Other commands: `check` (local version files agree), `bump 0.3.10` (edit them locally),
+`status 0.3.10` (same as `run --dry-run`), and `tidy-branches` (lists branches whose PR is
 merged or closed; `--yes` deletes them).
 
 What `release.yml` attaches to the draft:

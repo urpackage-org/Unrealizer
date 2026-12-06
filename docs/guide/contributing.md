@@ -97,8 +97,8 @@ See [sweep](../sweep.md).
 `scripts/release.sh` (Windows: `scripts\release.bat` or `release.ps1`) does it through the GitHub API. It needs Python 3.9+ and a signed-in [`gh`](https://cli.github.com/).
 
 ```sh
-scripts/release.sh run 0.3.8 --dry-run   # show the plan
-scripts/release.sh run 0.3.8             # do it, asking before each push, merge or publish
+scripts/release.sh run 0.3.10 --dry-run   # show the plan
+scripts/release.sh run 0.3.10             # do it, asking before each push, merge or publish
 ```
 
 `run` checks what's already done and skips it, so after a stop, fix the problem and rerun the same command. Its steps:

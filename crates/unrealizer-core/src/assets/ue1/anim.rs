@@ -2,12 +2,13 @@
 //! `UnMesh2.h`): raw per-bone keyframe tracks (`AnalogTrack`), grouped by
 //! `MotionChunk` and sliced into sequences by `FMeshAnimSeq`.
 
-use crate::assets::common::{export_reader, FQuat, PkgReader};
+use crate::assets::common::{export_reader, skip_state_frame, FQuat, PkgReader};
 use crate::error::Result;
 use crate::ir::{IrAnimNotify, IrAnimSequence, IrBoneTrack, IrSkeleton};
 use crate::package::primitives::FVector;
 use crate::package::{ExportEntry, Package};
 
+use super::mesh::is_u2_2000_anim_seq;
 use super::{ensure_count, read_fname_text, skip_property_list};
 
 struct RawNamedBone {
@@ -49,6 +50,7 @@ pub(super) fn parse_animations(
     skeleton: &IrSkeleton,
 ) -> Result<Vec<IrAnimSequence>> {
     let mut r = export_reader(pkg, export, data)?;
+    skip_state_frame(&mut r, export)?;
     skip_property_list(&mut r, pkg)?;
 
     // UE1 UMeshAnimation has no `Version` field (UE2+ only).
@@ -170,9 +172,22 @@ fn read_anim_seqs(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<RawAnimSeq
         r.remaining(),
         16,
     ));
+    let extra_group_ci = is_u2_2000_anim_seq(pkg);
+    let e3a_extra = pkg.header.generation == crate::package::EngineGeneration::Ue1
+        && pkg.header.version == 83
+        && pkg.header.licensee_version >= 635;
     for _ in 0..count {
         let name = read_fname_text(r, pkg)?;
         let _group = read_fname_text(r, pkg)?; // UE1 stores a single group FName
+        if e3a_extra {
+            // Legend U2 E3A (`v83/635+`) writes 5 extra FName compact indices after Group.
+            for _ in 0..5 {
+                let _extra = r.read_compact_index()?;
+            }
+        } else if extra_group_ci {
+            // Legend Unreal II 2000 (`v68/7+`, `v69/15+`) writes one extra FName compact index.
+            let _orig_name = r.read_compact_index()?;
+        }
         let start_frame = r.read_i32()?;
         let num_frames = r.read_i32()?;
         let notify_count = ensure_count(r.read_array_count()?, "notifies")?;
@@ -350,5 +365,63 @@ mod tests {
         assert_eq!(out.tracks.len(), 1);
         assert_eq!(out.tracks[0].times, vec![0.0, 0.1]);
         assert_eq!(out.tracks[0].rotations.len(), 2);
+    }
+
+    #[test]
+    fn reads_u2_2000_anim_seqs_with_extra_name_ci() {
+        let mut pkg = Package::parse(&crate::package::build_minimal_ue1_package()).unwrap();
+        pkg.header.generation = crate::package::EngineGeneration::Ue1;
+        pkg.header.version = 69;
+        pkg.header.licensee_version = 127;
+        pkg.names = ["None", "Walk"]
+            .into_iter()
+            .map(|s| crate::package::NameTableEntry {
+                name: s.into(),
+                ..Default::default()
+            })
+            .collect();
+        // 1 seq: name=1(Walk), group=0(None), extra=1, start=0, num=24, notifies=0, rate=30.0
+        let mut buf = vec![1, 1, 0, 1];
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        buf.extend_from_slice(&24i32.to_le_bytes());
+        buf.push(0);
+        buf.extend_from_slice(&30.0f32.to_le_bytes());
+        buf.push(0xEE);
+
+        let mut r = PkgReader::new(&buf, &pkg);
+        let seqs = read_anim_seqs(&mut r, &pkg).unwrap();
+        assert_eq!(seqs.len(), 1);
+        assert_eq!(seqs[0].name, "Walk");
+        assert_eq!(seqs[0].num_frames, 24);
+        assert_eq!(r.read_u8().unwrap(), 0xEE);
+    }
+
+    #[test]
+    fn reads_u2_e3a_anim_seqs_with_five_extra_name_cis() {
+        let mut pkg = Package::parse(&crate::package::build_minimal_ue1_package()).unwrap();
+        pkg.header.generation = crate::package::EngineGeneration::Ue1;
+        pkg.header.version = 83;
+        pkg.header.licensee_version = 763;
+        pkg.names = ["None", "Base"]
+            .into_iter()
+            .map(|s| crate::package::NameTableEntry {
+                name: s.into(),
+                ..Default::default()
+            })
+            .collect();
+        // 1 seq: name=1(Base), group=0(None), 5 extra cis (1,1,0,0,0), start=0, num=30, notifies=0, rate=30.0
+        let mut buf = vec![1, 1, 0, 1, 1, 0, 0, 0];
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        buf.extend_from_slice(&30i32.to_le_bytes());
+        buf.push(0);
+        buf.extend_from_slice(&30.0f32.to_le_bytes());
+        buf.push(0xAB);
+
+        let mut r = PkgReader::new(&buf, &pkg);
+        let seqs = read_anim_seqs(&mut r, &pkg).unwrap();
+        assert_eq!(seqs.len(), 1);
+        assert_eq!(seqs[0].name, "Base");
+        assert_eq!(seqs[0].num_frames, 30);
+        assert_eq!(r.read_u8().unwrap(), 0xAB);
     }
 }

@@ -28,6 +28,10 @@ const UE3_VERSION_START: i32 = 241;
 
 /// UEViewer: `DependsOffset` was added at package version 415.
 const VERSION_ADDED_DEPENDS_OFFSET: i32 = 415;
+/// UEViewer `UnPackage3.cpp`: `ThumbnailTableOffset` at version 584,
+/// `ImportExportGuidsOffset` + counts at version 623.
+const VERSION_ADDED_THUMBNAIL_TABLE: i32 = 584;
+const VERSION_ADDED_IMPORT_EXPORT_GUIDS: i32 = 623;
 /// UEViewer `UnPackage3.cpp`: `HeadersSize` at version 249, `PackageGroup` at 269.
 const VERSION_ADDED_HEADERS_SIZE: i32 = 249;
 const VERSION_ADDED_PACKAGE_GROUP: i32 = 269;
@@ -441,6 +445,14 @@ impl PackageHeader {
     ) -> Result<()> {
         if is_ue3 && version >= VERSION_ADDED_DEPENDS_OFFSET {
             header.depends_offset = Some(r.read_i32()?);
+        }
+        if is_ue3 && version >= VERSION_ADDED_IMPORT_EXPORT_GUIDS {
+            let _import_export_guids_offset = r.read_i32()?;
+            let _import_guids_count = r.read_i32()?;
+            let _export_guids_count = r.read_i32()?;
+        }
+        if is_ue3 && version >= VERSION_ADDED_THUMBNAIL_TABLE {
+            let _thumbnail_table_offset = r.read_i32()?;
         }
 
         header.guid = Some(FGuid::read(r)?);
@@ -1114,5 +1126,66 @@ mod tests {
         h.generation = EngineGeneration::Ue2;
         h.version = 126; // UT2004
         assert!(!h.is_uc2());
+    }
+
+    #[test]
+    fn parses_ue3_v593_and_v719_v845_compressed_summary_tails() {
+        for (version, expected_chunks) in [(593i32, 0usize), (719, 1), (845, 1)] {
+            let mut bytes = Vec::new();
+            let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_be_bytes());
+            let push_i32 = |buf: &mut Vec<u8>, v: i32| buf.extend_from_slice(&v.to_be_bytes());
+            push_u32(&mut bytes, PACKAGE_FILE_TAG);
+            push_u32(&mut bytes, version as u32); // licensee=0, version=593/719/845
+            push_i32(&mut bytes, 200); // total_header_size
+            push_i32(&mut bytes, 0); // empty folder_name
+            let pkg_flags = if expected_chunks > 0 {
+                PKG_STORE_COMPRESSED | 0x0008_0000
+            } else {
+                0x0008_0000
+            };
+            push_u32(&mut bytes, pkg_flags);
+            push_i32(&mut bytes, 10); // name_count
+            push_i32(&mut bytes, 200); // name_offset
+            push_i32(&mut bytes, 2); // export_count
+            push_i32(&mut bytes, 250); // export_offset
+            push_i32(&mut bytes, 1); // import_count
+            push_i32(&mut bytes, 220); // import_offset
+            push_i32(&mut bytes, 210); // depends_offset
+            if version >= VERSION_ADDED_IMPORT_EXPORT_GUIDS {
+                push_i32(&mut bytes, 200); // import_export_guids_offset
+                push_i32(&mut bytes, 0); // import_guids_count
+                push_i32(&mut bytes, 0); // export_guids_count
+            }
+            if version >= VERSION_ADDED_THUMBNAIL_TABLE {
+                push_i32(&mut bytes, 0); // thumbnail_table_offset
+            }
+            bytes.extend_from_slice(&[0u8; 16]); // guid
+            push_i32(&mut bytes, 1); // generation_count
+            push_i32(&mut bytes, 2);
+            push_i32(&mut bytes, 10);
+            push_i32(&mut bytes, 0);
+            push_i32(&mut bytes, 6772); // engine_version
+            push_i32(&mut bytes, 113); // cooker_version
+            push_u32(&mut bytes, if expected_chunks > 0 { 4 } else { 0 }); // compression_flags (LZX)
+            push_i32(&mut bytes, expected_chunks as i32);
+            if expected_chunks > 0 {
+                push_i32(&mut bytes, 200);
+                push_i32(&mut bytes, 100);
+                push_i32(&mut bytes, 220);
+                push_i32(&mut bytes, 40);
+            }
+
+            let mut r = BinaryReader::new(&bytes);
+            let h = PackageHeader::parse(&mut r).unwrap();
+            assert_eq!(h.generation, EngineGeneration::Ue3);
+            assert_eq!(h.version, version);
+            assert_eq!(h.engine_version, Some(6772));
+            assert_eq!(h.cooker_version, Some(113));
+            assert_eq!(h.compressed_chunks.len(), expected_chunks);
+            if expected_chunks > 0 {
+                assert_eq!(h.compressed_chunks[0].compressed_offset, 220);
+                assert_eq!(h.compressed_chunks[0].compressed_size, 40);
+            }
+        }
     }
 }

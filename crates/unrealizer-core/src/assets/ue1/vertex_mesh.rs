@@ -140,9 +140,13 @@ fn read_frames(anim: &[u8], vertex_count: usize) -> Result<Vec<Vec<[f32; 3]>>> {
         });
     }
 
-    let mut frames = Vec::with_capacity(frame_count.min(1_000_000));
+    let mut frames = Vec::with_capacity(
+        frame_count
+            .min(r.remaining() / frame_size.max(1))
+            .min(1_000_000),
+    );
     for _ in 0..frame_count {
-        let mut positions = Vec::with_capacity(vertex_count);
+        let mut positions = Vec::with_capacity(vertex_count.min(r.remaining() / stride));
         for _ in 0..vertex_count {
             let position = if stride == 4 {
                 decode_packed_vertex(r.read_u32()?)

@@ -55,15 +55,24 @@ pub fn read_import_table(
                     read_compact_index(r)
                 }
             };
+            // Early UE1 (`version < 55`, e.g. Unreal 0.88/0.99 v35..v42) stores
+            // 4 compact-index FNames (ClassPackage, ClassName, PackageName,
+            // ObjectName) with no int32 PackageIndex.
+            let pre_outer_ver = header.generation == EngineGeneration::Ue1 && header.version < 55;
             for _ in 0..count {
                 let offset = r.position();
                 let class_package = resolve_name(names, index(r)?, offset)?;
                 let class_name = resolve_name(names, index(r)?, offset)?;
-                let outer = ObjectRef::from_raw(if int16_outer {
-                    r.read_i16()? as i32
+                let outer = if pre_outer_ver {
+                    let _package_name = resolve_name(names, index(r)?, offset)?;
+                    ObjectRef::Null
                 } else {
-                    r.read_i32()?
-                });
+                    ObjectRef::from_raw(if int16_outer {
+                        r.read_i16()? as i32
+                    } else {
+                        r.read_i32()?
+                    })
+                };
                 let object_name = resolve_name(names, index(r)?, offset)?;
                 imports.push(ImportEntry {
                     class_package,
@@ -192,6 +201,31 @@ mod tests {
         assert_eq!(imports[0].class_name, "Class");
         assert_eq!(imports[0].object_name, "Texture");
         assert_eq!(imports[0].outer, ObjectRef::Null);
+    }
+
+    #[test]
+    fn reads_pre55_ue1_import_entries_with_package_name() {
+        use crate::package::compact_index::write_compact_index;
+        let ns = names(&["Core", "Class", "Engine", "Texture"]);
+
+        let mut w = BinaryWriter::new();
+        write_compact_index(&mut w, 0); // class_package -> "Core"
+        write_compact_index(&mut w, 1); // class_name -> "Class"
+        write_compact_index(&mut w, 2); // package_name -> "Engine"
+        write_compact_index(&mut w, 3); // object_name -> "Texture"
+        w.write_u8(0xAA);
+        let bytes = w.into_bytes();
+
+        let mut header = header_ue1(0, 1);
+        header.version = 35;
+        let mut r = BinaryReader::new(&bytes);
+        let imports = read_import_table(&mut r, &header, &ns).unwrap();
+        assert_eq!(imports.len(), 1);
+        assert_eq!(imports[0].class_package, "Core");
+        assert_eq!(imports[0].class_name, "Class");
+        assert_eq!(imports[0].object_name, "Texture");
+        assert_eq!(imports[0].outer, ObjectRef::Null);
+        assert_eq!(r.read_u8().unwrap(), 0xAA);
     }
 
     #[test]

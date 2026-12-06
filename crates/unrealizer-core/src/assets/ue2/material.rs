@@ -759,8 +759,8 @@ fn eval_shader(
     match ob {
         1 => set_blend(&mut res.material, BlendMode::Masked),
         2 | 6 => set_blend(&mut res.material, BlendMode::Modulate),
-        // OB_Translucent draws ONE + INVSRCCOLOR ("screen"): black adds
-        // nothing, bright adds light. Additive is the closest mode.
+        // OB_Translucent blends ONE, ONE in UE2's D3D renderer
+        // (D3DMaterialState.cpp): additive, like OB_Brighten.
         3 | 5 => set_blend(&mut res.material, BlendMode::Additive),
         4 => {
             set_blend(&mut res.material, BlendMode::Translucent);
@@ -823,9 +823,7 @@ fn eval_final_blend(
         // alpha testing and depth writes are both active (e.g. hair/clothes cutouts),
         // prefer Masked so depth sorting stays intact over soft edges.
         2 | 3 if alpha_test && z_write => set_blend(&mut res.material, BlendMode::Masked),
-        2 => set_blend(&mut res.material, BlendMode::Translucent),
-        // FB_Translucent: ONE + INVSRCCOLOR, as Shader OB_Translucent.
-        3 => set_blend(&mut res.material, BlendMode::Additive),
+        2 | 3 => set_blend(&mut res.material, BlendMode::Translucent),
         4 | 6 => set_blend(&mut res.material, BlendMode::Additive),
         7 => {
             set_blend(&mut res.material, BlendMode::Translucent);
@@ -2058,7 +2056,7 @@ mod tests {
             (0, BlendMode::Opaque),
             (1, BlendMode::Modulate),
             (2, BlendMode::Translucent),
-            (3, BlendMode::Additive),
+            (3, BlendMode::Translucent),
             (4, BlendMode::Additive),
             (6, BlendMode::Additive),
         ] {

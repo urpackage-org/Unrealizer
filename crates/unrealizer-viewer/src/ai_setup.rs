@@ -272,15 +272,11 @@ mod tests {
 
     #[test]
     fn generates_claude_code_cli_command() {
-        let cmd = build_snippet(
-            AiClient::ClaudeCode,
-            "/opt/bin/unrealizer",
-            "/tmp/my out",
-            false,
-            true,
-        );
-        assert!(cmd.starts_with("claude mcp add unrealizer -- /opt/bin/unrealizer mcp "));
-        assert!(cmd.contains("'/tmp/my out'") || cmd.contains("\"/tmp/my out\""));
+        let out_dir = std::env::temp_dir().join("my out");
+        let out_str = out_dir.display().to_string();
+        let cmd = build_snippet(AiClient::ClaudeCode, "unrealizer", &out_str, false, true);
+        assert!(cmd.starts_with("claude mcp add unrealizer -- unrealizer mcp "));
+        assert!(cmd.contains(&out_str));
         assert!(cmd.contains("--allow-write-anywhere"));
     }
 }

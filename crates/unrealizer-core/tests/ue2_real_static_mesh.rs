@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
-//! Real UT2004 StaticMesh packages copied from ~/Projects/Unreal.
+//! Real UT2004 StaticMesh packages staged in local test assets.
 
 use unrealizer_core::assets::ue2;
 use unrealizer_core::export::{fbx, gltf};

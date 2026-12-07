@@ -1,0 +1,68 @@
+{
+  "unrealizer_recipe": 1,
+  "kind": "weapon",
+  "meta": {
+    "title": "Plasma Rail Lance (UT99 + UT2004 + UT3)",
+    "author": "Unrealizer showcases",
+    "description": "UT3 Link Gun receiver paired with UT2004 Translauncher emitter prongs and a UT99 Impact Hammer rear stock.",
+    "games": [
+      "ut99",
+      "ut2004",
+      "ut3"
+    ],
+    "tags": [
+      "cross-engine",
+      "link-gun",
+      "ut99",
+      "ut2004",
+      "ut3"
+    ],
+    "license": "CC0-1.0",
+    "preview": "../../showcases/weapons/plasma-rail-lance.png"
+  },
+  "recipe": {
+    "name": "PlasmaRailLance",
+    "base": "ut3_link",
+    "parts": [
+      {
+        "source": "ut2k4_trans",
+        "parts": [
+          "barrel"
+        ]
+      },
+      {
+        "source": "ut99_impact",
+        "parts": [
+          "stock"
+        ]
+      }
+    ],
+    "fire_modes": [
+      {
+        "mode": "primary",
+        "projectile": "biogel"
+      }
+    ],
+    "sources": {
+      "ut3_link": {
+        "package": "ut3:UTGame/CookedPC/Weapons/WP_LinkGun.upk",
+        "asset": "SK_WP_LinkGun_3P"
+      },
+      "ut2k4_trans": {
+        "package": "ut2004:Animations/NewWeapons2004.ukx",
+        "asset": "NEWTranslauncher_3rd"
+      },
+      "ut99_impact": {
+        "package": "ut99:System/BotPack.u",
+        "class": "ImpactHammer",
+        "view": "third_person"
+      }
+    },
+    "projectiles": {
+      "biogel": {
+        "package": "ut99:System/BotPack.u",
+        "class": "UT_BioGel"
+      }
+    }
+  }
+}

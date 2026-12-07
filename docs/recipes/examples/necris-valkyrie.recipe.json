@@ -1,0 +1,87 @@
+{
+  "unrealizer_recipe": 1,
+  "kind": "character",
+  "meta": {
+    "title": "Necris Valkyrie (UT2004 + UT3)",
+    "author": "Unrealizer showcases",
+    "description": "IronGuard visor helmet, RTeam combat torso, IronGuard armored arms, and EgyptFemale legs built on a MercFemaleC skeleton.",
+    "games": [
+      "ut2004",
+      "ut3"
+    ],
+    "tags": [
+      "cross-engine",
+      "ut2004",
+      "ut3",
+      "female",
+      "lego-mix"
+    ],
+    "license": "CC0-1.0",
+    "preview": "../../showcases/characters/necris-valkyrie.png"
+  },
+  "recipe": {
+    "name": "NecrisValkyrie",
+    "base": "night",
+    "parts": [
+      {
+        "source": "rteam_helm",
+        "regions": [
+          "head"
+        ]
+      },
+      {
+        "source": "rteam_torso",
+        "regions": [
+          "torso"
+        ]
+      },
+      {
+        "source": "irong_arms",
+        "regions": [
+          "left_arm",
+          "right_arm",
+          "left_hand",
+          "right_hand"
+        ]
+      },
+      {
+        "source": "egypt_legs",
+        "regions": [
+          "hips",
+          "left_leg",
+          "right_leg",
+          "left_foot",
+          "right_foot"
+        ]
+      }
+    ],
+    "sources": {
+      "night": {
+        "package": "ut2004:Animations/HumanFemaleA.ukx",
+        "asset": "MercFemaleC",
+        "skins": [
+          "ut2004:Textures/PlayerSkins.utx"
+        ]
+      },
+      "rteam_helm": {
+        "package": "ut3:UTGame/CookedPC/Characters/CH_IronGuard_Female.upk",
+        "asset": "SK_CH_IronG_Female_Helmet02"
+      },
+      "rteam_torso": {
+        "package": "ut3:UTGame/CookedPC/Characters/CH_RTeam_Female.upk",
+        "asset": "SK_CH_RTeam_Female_Torso01"
+      },
+      "irong_arms": {
+        "package": "ut3:UTGame/CookedPC/Characters/CH_IronGuard_Female.upk",
+        "asset": "SK_CH_IronG_Female_Arms"
+      },
+      "egypt_legs": {
+        "package": "ut2004:Animations/HumanFemaleA.ukx",
+        "asset": "EgyptFemaleA",
+        "skins": [
+          "ut2004:Textures/PlayerSkins.utx"
+        ]
+      }
+    }
+  }
+}

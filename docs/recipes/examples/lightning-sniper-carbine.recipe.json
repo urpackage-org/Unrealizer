@@ -1,0 +1,57 @@
+{
+  "unrealizer_recipe": 1,
+  "kind": "weapon",
+  "meta": {
+    "title": "Lightning Sniper Carbine (UT99 + UT2004 + UT3)",
+    "author": "Unrealizer showcases",
+    "description": "Classic UT99 Sniper receiver fitted with a UT2004 Lightning Gun barrel and a sculpted UT3 Sniper Rifle buttstock.",
+    "games": [
+      "ut99",
+      "ut2004",
+      "ut3"
+    ],
+    "tags": [
+      "cross-engine",
+      "lightning-gun",
+      "sniper",
+      "ut99",
+      "ut2004",
+      "ut3"
+    ],
+    "license": "CC0-1.0",
+    "preview": "../../showcases/weapons/lightning-sniper-carbine.png"
+  },
+  "recipe": {
+    "name": "LightningSniperCarbine",
+    "base": "ut99_sniper",
+    "parts": [
+      {
+        "source": "ut2k4_ltg",
+        "parts": [
+          "barrel"
+        ]
+      },
+      {
+        "source": "ut3_sniper",
+        "parts": [
+          "stock"
+        ]
+      }
+    ],
+    "sources": {
+      "ut99_sniper": {
+        "package": "ut99:System/BotPack.u",
+        "class": "SniperRifle",
+        "view": "third_person"
+      },
+      "ut2k4_ltg": {
+        "package": "ut2004:Animations/Weapons.ukx",
+        "asset": "Sniper_3rd"
+      },
+      "ut3_sniper": {
+        "package": "ut3:UTGame/CookedPC/Weapons/WP_SniperRifle.upk",
+        "asset": "SK_WP_SniperRifle_3P_Mid"
+      }
+    }
+  }
+}

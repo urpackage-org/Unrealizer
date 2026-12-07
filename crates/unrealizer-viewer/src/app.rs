@@ -10,6 +10,8 @@ use eframe::egui::{self, Color32, RichText};
 
 #[path = "app_actions.rs"]
 mod app_actions;
+#[path = "app_bridge.rs"]
+mod app_bridge;
 
 use crate::actions::Action;
 use crate::anim::AnimPlayer;
@@ -516,6 +518,14 @@ pub struct ViewerApp {
     /// For the "No skin found" note: the file, its game and the texture
     /// packages it needs that aren't on this machine.
     missing_skins: Option<(PathBuf, Option<unrealizer_core::games::Game>, Vec<String>)>,
+    /// Local token-authenticated TCP bridge for AI agent control (`unrealizer mcp`).
+    bridge: Option<crate::bridge::BridgeServer>,
+    bridge_open_tx: mpsc::Sender<app_bridge::BridgeOpenResult>,
+    bridge_open_rx: mpsc::Receiver<app_bridge::BridgeOpenResult>,
+    bridge_mat_tx: mpsc::Sender<app_bridge::BridgeMatResult>,
+    bridge_mat_rx: mpsc::Receiver<app_bridge::BridgeMatResult>,
+    /// Incremented whenever the active model / material slot table is replaced.
+    model_gen: u64,
 }
 
 impl ViewerApp {
@@ -523,6 +533,8 @@ impl ViewerApp {
         let mut prefs = ViewerPrefs::load();
         theme::apply(&cc.egui_ctx, prefs.theme);
         let (tx, rx) = mpsc::channel();
+        let (bridge_open_tx, bridge_open_rx) = mpsc::channel();
+        let (bridge_mat_tx, bridge_mat_rx) = mpsc::channel();
         let folder = match &start {
             Some(p) if p.is_dir() => p.clone(),
             Some(p) => p.parent().map(Path::to_path_buf).unwrap_or_default(),
@@ -608,6 +620,12 @@ impl ViewerApp {
             palette: Default::default(),
             recent_actions: Vec::new(),
             missing_skins: None,
+            bridge: None,
+            bridge_open_tx,
+            bridge_open_rx,
+            bridge_mat_tx,
+            bridge_mat_rx,
+            model_gen: 0,
         };
         app.log(LogLevel::Info, "Unrealizer viewer ready".into());
         if crate::gpu_guard::is_fallback_session() {
@@ -1799,6 +1817,7 @@ impl ViewerApp {
     }
 
     fn reset_material_state_from_scene(&mut self) {
+        self.model_gen = self.model_gen.wrapping_add(1);
         self.original_materials = self
             .scene
             .models()
@@ -2925,6 +2944,10 @@ impl ViewerApp {
 }
 
 impl eframe::App for ViewerApp {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.poll_bridge(ctx, frame);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if let Some(n) = self.smoke_frames {

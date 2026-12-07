@@ -1,0 +1,1162 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
+//! MCP tool schemas, dispatch, and content formatting across Unrealizer CLI capabilities.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+
+use super::runner::{
+    encode_png_content, next_seq, resolve_output_path, run_unrealizer, write_temp_json, RunOutput,
+    UeGlobalOpts,
+};
+use super::McpConfig;
+
+#[derive(Debug)]
+pub enum ToolDispatchError {
+    UnknownTool(String),
+    InvalidParams(String),
+}
+
+pub(super) fn ro_annotations() -> Value {
+    json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+    })
+}
+
+pub(super) fn write_annotations(idempotent: bool) -> Value {
+    json!({
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": idempotent,
+        "openWorldHint": false
+    })
+}
+
+fn ue_props() -> Value {
+    json!({
+        "ue": { "type": "string", "description": "UE4/UE5 engine version override for versionless cooked packages (e.g. 'ut4', '4.8', '4.27', '5.1')." },
+        "game": { "type": "string", "description": "Path to UE4/UE5 Content/Paks folder, game install, or single .pak/.utoc." },
+        "usmap": { "type": "string", "description": "Path to .usmap mappings file for unversioned UE4/UE5 packages." },
+        "aes_key": { "type": "string", "description": "AES-256 hex or base64 key for encrypted .pak/.utoc archives." }
+    })
+}
+
+fn merge_ue_props(mut obj: serde_json::Map<String, Value>) -> Value {
+    if let Value::Object(ue) = ue_props() {
+        for (k, v) in ue {
+            obj.insert(k, v);
+        }
+    }
+    Value::Object(obj)
+}
+
+pub(super) fn tool_def(
+    name: &str,
+    description: &str,
+    properties: Value,
+    required: &[&str],
+    annotations: Value,
+) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false
+        },
+        "annotations": annotations
+    })
+}
+
+pub fn list_tools() -> Value {
+    let mut tools = vec![
+        tool_def(
+            "unrealizer_games",
+            "Detect Unreal Engine game installs and UE5 projects on this machine and report character install readiness.",
+            json!({
+                "paths": { "type": "array", "items": { "type": "string" }, "description": "Optional extra install or UE5 project folders to inspect." }
+            }),
+            &[],
+            ro_annotations(),
+        ),
+        tool_def(
+            "unrealizer_support",
+            "List supported Unreal Engine games, asset classes, and per-game quirks.",
+            json!({
+                "game": { "type": "string", "description": "Optional game id (unreal, ut99, ut99ps2, ut2003, unreal2, ut2004, uc1, uc2, ut3, udk, ut4, ue5)." },
+                "format": { "type": "string", "enum": ["json", "markdown"], "description": "Output format (default json)." }
+            }),
+            &[],
+            ro_annotations(),
+        ),
+        tool_def(
+            "unrealizer_scan",
+            "Scan any Unreal package, archive (.pak/.utoc/.umod/.umd), .psk/.psa, .gem, .3d, or game folder to identify game, assets, and suggested commands.",
+            merge_ue_props(serde_json::Map::from_iter([(
+                "path".into(),
+                json!({ "type": "string", "description": "Path to file, archive, or folder." }),
+            )])),
+            &["path"],
+            ro_annotations(),
+        ),
+        tool_def(
+            "unrealizer_info",
+            "Inspect package header metadata (tag, engine generation, package/licensee versions, counts, compression).",
+            merge_ue_props(serde_json::Map::from_iter([(
+                "package".into(),
+                json!({ "type": "string", "description": "Path to package file (or in-archive path with `game`)." }),
+            )])),
+            &["package"],
+            ro_annotations(),
+        ),
+        tool_def(
+            "unrealizer_list",
+            "List every export index, class name, and object name inside a package.",
+            merge_ue_props(serde_json::Map::from_iter([(
+                "package".into(),
+                json!({ "type": "string", "description": "Path to package file (or in-archive path with `game`)." }),
+            )])),
+            &["package"],
+            ro_annotations(),
+        ),
+        tool_def(
+            "unrealizer_browse",
+            "Browse structured package metadata and optional per-export details (properties, materials, dimensions, bones).",
+            merge_ue_props(serde_json::Map::from_iter([
+                ("package".into(), json!({ "type": "string", "description": "Path to package file (or in-archive path with `game`)." })),
+                ("object".into(), json!({ "type": "string", "description": "Optional export name or numeric index to inspect in detail." })),
+            ])),
+            &["package"],
+            ro_annotations(),
+        ),
+        tool_def(
+            "unrealizer_weapon_info",
+            "Inspect how Unrealizer splits a weapon mesh/class into body/barrel/stock/scope/grip/magazine/hands parts and fire modes.",
+            merge_ue_props(serde_json::Map::from_iter([
+                ("package".into(), json!({ "type": "string", "description": "Path to package containing the weapon mesh or UnrealScript class." })),
+                ("asset".into(), json!({ "type": "string", "description": "Optional weapon mesh export name." })),
+                ("class".into(), json!({ "type": "string", "description": "Optional UE1/UE2 weapon script class name." })),
+                ("view".into(), json!({ "type": "string", "enum": ["first-person", "third-person", "pickup"], "description": "Mesh view to inspect (default first-person)." })),
+            ])),
+            &["package"],
+            ro_annotations(),
+        ),
+        tool_def(
+            "unrealizer_unpack_list",
+            "List internal files inside a .umod, .ut4mod, .umd, .pak, or .utoc/.ucas archive without extracting them.",
+            merge_ue_props(serde_json::Map::from_iter([
+                ("container".into(), json!({ "type": "string", "description": "Path to .umod/.umd/.pak/.utoc file or Paks directory." })),
+                ("filter".into(), json!({ "type": "string", "description": "Optional substring filter for .pak/.utoc entries." })),
+            ])),
+            &["container"],
+            ro_annotations(),
+        ),
+        tool_def(
+            "unrealizer_script_outline",
+            "List UnrealScript classes, parent classes, variables, functions, and states with line numbers from a .u package or .uc file.",
+            json!({
+                "path": { "type": "string", "description": "Path to a .u package or .uc source file." },
+                "class": { "type": "string", "description": "Optional class name filter when reading a .u package." }
+            }),
+            &["path"],
+            ro_annotations(),
+        ),
+        tool_def(
+            "unrealizer_script_explain",
+            "Translate an UnrealScript compiler (`ucc make`) error message into plain guidance.",
+            json!({
+                "message": { "type": "string", "description": "Raw UnrealScript / ucc make compiler error text." }
+            }),
+            &["message"],
+            ro_annotations(),
+        ),
+        tool_def(
+            "unrealizer_render",
+            "Render a 3D showcase PNG of any package mesh, .3d pair, .gem, .psk, or converted .gltf and return it as an inline PNG image for visual inspection.",
+            merge_ue_props(serde_json::Map::from_iter([
+                ("input".into(), json!({ "type": "string", "description": "Path to package, .3d, .gem, .psk, or .gltf (or in-archive path with `game`)." })),
+                ("output".into(), json!({ "type": "string", "description": "Optional PNG path (relative paths stay inside MCP `--output-dir`)." })),
+                ("asset".into(), json!({ "type": "string", "description": "Optional mesh object name inside package." })),
+                ("recipe_path".into(), json!({ "type": "string", "description": "Optional path to a viewer Photo Mode recipe JSON." })),
+                ("recipe_json".into(), json!({ "type": "object", "description": "Optional inline viewer Photo Mode settings JSON." })),
+                ("style".into(), json!({ "type": "string", "enum": ["showcase", "neon", "sunset", "noir", "comic", "vapor", "retro"] })),
+                ("shot".into(), json!({ "type": "string", "enum": ["front", "three-quarter", "side", "back", "hero", "overhead", "portrait"] })),
+                ("width".into(), json!({ "type": "integer", "minimum": 64, "maximum": 4096 })),
+                ("height".into(), json!({ "type": "integer", "minimum": 64, "maximum": 4096 })),
+                ("supersample".into(), json!({ "type": "integer", "minimum": 1, "maximum": 4 })),
+                ("orbit".into(), json!({ "type": "number" })),
+                ("focal".into(), json!({ "type": "number" })),
+                ("anim".into(), json!({ "type": "string" })),
+                ("frame".into(), json!({ "type": "integer", "minimum": 0 })),
+                ("time".into(), json!({ "type": "number", "minimum": 0 })),
+                ("background".into(), json!({ "type": "string", "description": "Hex color `#rrggbb` or gradient `#top,#bottom`." })),
+                ("light".into(), json!({ "type": "string", "enum": ["editor", "studio", "dramatic", "sunset", "neon", "moonlight", "flat"] })),
+                ("look".into(), json!({ "type": "string", "enum": ["none", "cinematic", "noir", "vintage", "synthwave", "toon", "retro"] })),
+                ("transparent".into(), json!({ "type": "boolean" })),
+                ("title".into(), json!({ "type": "string" })),
+                ("subtitle".into(), json!({ "type": "string" })),
+                ("include_image".into(), json!({ "type": "boolean", "description": "Return inline base64 PNG content block (default true)." })),
+            ])),
+            &["input"],
+            ro_annotations(),
+        ),
+        tool_def(
+            "unrealizer_export_texture",
+            "Export a texture (or all textures) from an Unreal package or .pvr to PNG/TGA/EXR inside `--output-dir`.",
+            merge_ue_props(serde_json::Map::from_iter([
+                ("package".into(), json!({ "type": "string", "description": "Path to package or .pvr file (or in-archive path with `game`)." })),
+                ("object".into(), json!({ "type": "string", "description": "Optional texture export name (required on UE3 unless `all` is true)." })),
+                ("output".into(), json!({ "type": "string", "description": "Output file path (single) or folder (when `all` is true)." })),
+                ("all".into(), json!({ "type": "boolean", "description": "Export all textures into the output directory (default false)." })),
+                ("mip".into(), json!({ "type": "integer", "minimum": 0, "description": "Mip level to export (default 0)." })),
+                ("include_image".into(), json!({ "type": "boolean", "description": "Include inline PNG image for single-file PNG exports (default true)." })),
+            ])),
+            &["package"],
+            write_annotations(true),
+        ),
+        tool_def(
+            "unrealizer_convert",
+            "Convert a character, weapon, static mesh, ActorX .psk, Golem .gem, texture, or map to glTF, ue45, or ut2004.",
+            merge_ue_props(serde_json::Map::from_iter([
+                ("source".into(), json!({ "type": "string", "description": "Source package, .psk, .gem, or archive asset path." })),
+                ("asset".into(), json!({ "type": "string", "description": "Optional object name inside package (required when converting to ut2004)." })),
+                ("to".into(), json!({ "type": "string", "enum": ["gltf", "ue45", "ut2004"], "description": "Target format (default gltf; ut2004 requires `asset`). Use `unrealizer_export_texture` for PNG or CLI `export-mesh` for FBX." })),
+                ("output".into(), json!({ "type": "string", "description": "Optional output path/folder inside `--output-dir`." })),
+                ("skins".into(), json!({ "type": "array", "items": { "type": "string" }, "description": "Extra texture packages or .psa animation files." })),
+                ("search".into(), json!({ "type": "array", "items": { "type": "string" }, "description": "Extra package search folders for maps." })),
+                ("anim".into(), json!({ "type": "array", "items": { "type": "string" }, "description": "UE4/UE5 AnimSequence or ActorX .psa files." })),
+            ])),
+            &["source"],
+            write_annotations(true),
+        ),
+        tool_def(
+            "unrealizer_export_sound",
+            "Export sound effects or music (WAV/OGG/tracker/ADX) from an Unreal package inside `--output-dir`.",
+            merge_ue_props(serde_json::Map::from_iter([
+                ("package".into(), json!({ "type": "string", "description": "Path to sound/music package or .adx file." })),
+                ("object".into(), json!({ "type": "string", "description": "Optional sound object name." })),
+                ("output".into(), json!({ "type": "string", "description": "Output file path (single) or folder (`all: true`)." })),
+                ("all".into(), json!({ "type": "boolean", "description": "Export every sound/music track into output folder." })),
+                ("wav".into(), json!({ "type": "boolean", "description": "Decode Ogg/tracker audio to WAV." })),
+            ])),
+            &["package"],
+            write_annotations(true),
+        ),
+        tool_def(
+            "unrealizer_mix",
+            "Build a mixed character or weapon from parts across Unreal games (via recipe_path or inline recipe_json), optionally rendering an inline preview.",
+            json!({
+                "recipe_path": { "type": "string", "description": "Path to a *.recipe.json or bare mix JSON file." },
+                "recipe_json": { "type": "object", "description": "Inline v1 or bare character/weapon recipe JSON object." },
+                "output": { "type": "string", "description": "Optional output directory inside `--output-dir`." },
+                "game_dirs": { "type": "array", "items": { "type": "string" }, "description": "Extra install folders for `<game>:` paths." },
+                "render_preview": { "type": "boolean", "description": "Render an inline showcase PNG of the resulting .gltf (default false)." },
+                "preview_shot": { "type": "string", "enum": ["front", "three-quarter", "side", "back", "hero", "overhead", "portrait"] },
+                "preview_style": { "type": "string", "enum": ["showcase", "neon", "sunset", "noir", "comic", "vapor", "retro"] },
+                "install": { "type": "string", "description": "Optional game/UE5 install dir (requires server `--allow-install`)." },
+                "overwrite": { "type": "boolean", "description": "Overwrite existing installed files (requires `--allow-install`)." },
+                "compile": { "type": "boolean", "description": "Run ucc make for UT2004 installs (requires `--allow-install`)." }
+            }),
+            &[],
+            write_annotations(true),
+        ),
+        tool_def(
+            "unrealizer_recipe_check",
+            "Validate one or more shareable mixer recipes (`files` paths or inline `recipe_json`) and report sharing issues.",
+            json!({
+                "files": { "type": "array", "items": { "type": "string" }, "description": "Paths to *.recipe.json files." },
+                "recipe_json": { "type": "object", "description": "Inline recipe JSON object to validate." }
+            }),
+            &[],
+            ro_annotations(),
+        ),
+        tool_def(
+            "unrealizer_build_map",
+            "Build an UnrealEd .t3d (for ut99 or ut2004) plus a glTF scene from a starter arena, map project file, or inline `project_json`.",
+            json!({
+                "starter": { "type": "string", "description": "Starter map name (e.g. 'DM-Arena')." },
+                "project_path": { "type": "string", "description": "Path to a .map.json file." },
+                "project_json": { "type": "object", "description": "Inline map builder project JSON object." },
+                "game": { "type": "string", "enum": ["ut99", "ut2004"], "description": "Target game (defaults to ut2004 for starters, or the project file's own game for project_path/project_json)." },
+                "output": { "type": "string", "description": "Optional output directory inside `--output-dir`." }
+            }),
+            &[],
+            write_annotations(true),
+        ),
+        tool_def(
+            "unrealizer_print",
+            "Prepare and export a watertight 3D-printable model (.3mf, .stl, .obj) from a package, .3d, .gltf, or mixer recipe.",
+            merge_ue_props(serde_json::Map::from_iter([
+                ("input".into(), json!({ "type": "string", "description": "Package, *_d.3d, .gltf/.glb, or .recipe.json path." })),
+                ("recipe_json".into(), json!({ "type": "object", "description": "Inline mixer recipe JSON (alternative to `input`)." })),
+                ("output".into(), json!({ "type": "string", "description": "Output .3mf/.stl/.obj path inside `--output-dir`." })),
+                ("asset".into(), json!({ "type": "string" })),
+                ("skins".into(), json!({ "type": "array", "items": { "type": "string" } })),
+                ("search".into(), json!({ "type": "array", "items": { "type": "string" } })),
+                ("anim".into(), json!({ "type": "string" })),
+                ("frame".into(), json!({ "type": "integer", "minimum": 0 })),
+                ("time".into(), json!({ "type": "number", "minimum": 0 })),
+                ("list_anims".into(), json!({ "type": "boolean" })),
+                ("height".into(), json!({ "type": "number" })),
+                ("longest".into(), json!({ "type": "number" })),
+                ("scale".into(), json!({ "type": "string" })),
+                ("base".into(), json!({ "type": "string", "enum": ["round", "square", "none"] })),
+                ("base_height".into(), json!({ "type": "number" })),
+                ("base_size".into(), json!({ "type": "number" })),
+                ("solid".into(), json!({ "type": "string", "enum": ["auto", "always", "never"] })),
+                ("detail".into(), json!({ "type": "number" })),
+                ("thicken".into(), json!({ "type": "number" })),
+                ("min_wall".into(), json!({ "type": "number" })),
+                ("split".into(), json!({ "type": "string", "enum": ["none", "pieces", "fit"] })),
+                ("bed".into(), json!({ "type": "string" })),
+                ("cut".into(), json!({ "type": "array", "items": { "type": "string" } })),
+                ("color".into(), json!({ "type": "string" })),
+            ])),
+            &[],
+            write_annotations(true),
+        ),
+        tool_def(
+            "unrealizer_batch",
+            "Batch check or convert every package under a game install, mod directory, or .pak/.utoc with batch-report.json.",
+            merge_ue_props(serde_json::Map::from_iter([
+                ("dir".into(), json!({ "type": "string", "description": "Game directory, mod folder, .pak/.utoc, or single package." })),
+                ("output".into(), json!({ "type": "string", "description": "Optional output directory inside `--output-dir`." })),
+                ("check".into(), json!({ "type": "boolean", "description": "Verify readability without exporting assets (writes batch-report.json only)." })),
+                ("search".into(), json!({ "type": "array", "items": { "type": "string" } })),
+                ("jobs".into(), json!({ "type": "integer", "minimum": 1 })),
+                ("timeout".into(), json!({ "type": "integer", "minimum": 1 })),
+            ])),
+            &["dir"],
+            write_annotations(true),
+        ),
+        tool_def(
+            "unrealizer_script_extract",
+            "Extract UnrealScript `.uc` source files from a `.u` package into `--output-dir`.",
+            json!({
+                "package": { "type": "string", "description": "Path to .u package." },
+                "output": { "type": "string", "description": "Optional output folder inside `--output-dir`." }
+            }),
+            &["package"],
+            write_annotations(true),
+        ),
+        tool_def(
+            "unrealizer_unpack",
+            "Unpack a .umod, .ut4mod, .umd, .pak, or .utoc/.ucas archive into `--output-dir`.",
+            merge_ue_props(serde_json::Map::from_iter([
+                ("container".into(), json!({ "type": "string", "description": "Path to archive or Paks folder." })),
+                ("output".into(), json!({ "type": "string", "description": "Optional output folder inside `--output-dir`." })),
+                ("filter".into(), json!({ "type": "string", "description": "Optional substring filter for .pak/.utoc entries." })),
+            ])),
+            &["container"],
+            write_annotations(true),
+        ),
+    ];
+    tools.extend(super::viewer_tools::list_viewer_tools());
+    Value::Array(tools)
+}
+
+pub(super) fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolDispatchError> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ToolDispatchError::InvalidParams(format!("missing required string `{key}`")))
+}
+
+pub(super) fn opt_str(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn opt_bool(args: &Value, key: &str) -> bool {
+    args.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn str_array(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn push_flag_str(cmd: &mut Vec<String>, args: &Value, json_key: &str, cli_flag: &str) {
+    if let Some(v) = opt_str(args, json_key) {
+        cmd.push(format!("{cli_flag}={v}"));
+    }
+}
+
+fn push_flag_num(cmd: &mut Vec<String>, args: &Value, json_key: &str, cli_flag: &str) {
+    if let Some(v) = args.get(json_key) {
+        if let Some(i) = v.as_i64() {
+            cmd.push(format!("{cli_flag}={i}"));
+        } else if let Some(u) = v.as_u64() {
+            cmd.push(format!("{cli_flag}={u}"));
+        } else if let Some(f) = v.as_f64() {
+            cmd.push(format!("{cli_flag}={f}"));
+        }
+    }
+}
+
+fn validate_safe_map_name(name: &str) -> Result<(), String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains('\0')
+    {
+        return Err(format!(
+            "unsafe map name `{name}`: cannot be empty or contain path separators or `..`"
+        ));
+    }
+    Ok(())
+}
+
+fn file_stem_or(path: &str, fallback: &str) -> String {
+    Path::new(path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+pub(super) fn ok_text(text: impl Into<String>) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": text.into() }],
+        "isError": false
+    })
+}
+
+pub(super) fn err_text(text: impl Into<String>) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": text.into() }],
+        "isError": true
+    })
+}
+
+fn format_run(out: RunOutput) -> Value {
+    if out.timed_out {
+        return err_text(format!(
+            "command timed out cleanly after limit.\n{}",
+            out.stderr.trim()
+        ));
+    }
+    let body = if !out.stdout.trim().is_empty() {
+        out.stdout.trim().to_string()
+    } else if !out.stderr.trim().is_empty() {
+        out.stderr.trim().to_string()
+    } else {
+        format!("exit code {}", out.status_code)
+    };
+    if out.status_code == 0 {
+        ok_text(body)
+    } else if !out.stderr.trim().is_empty() && !out.stdout.trim().is_empty() {
+        err_text(format!("{}\n{}", out.stdout.trim(), out.stderr.trim()))
+    } else {
+        err_text(body)
+    }
+}
+
+pub fn call_tool(name: &str, args: Value, cfg: &McpConfig) -> Result<Value, ToolDispatchError> {
+    let no_ue = UeGlobalOpts::default();
+    let ue = UeGlobalOpts::from_args(&args);
+
+    match name {
+        "unrealizer_games" => {
+            let mut cmd = vec!["--json".into(), "games".into(), "--".into()];
+            cmd.extend(str_array(&args, "paths"));
+            run_and_format(&cmd, &no_ue, cfg)
+        }
+        "unrealizer_support" => {
+            let markdown = opt_str(&args, "format").as_deref() == Some("markdown");
+            let mut cmd = Vec::new();
+            if !markdown {
+                cmd.push("--json".into());
+            }
+            cmd.push("support".into());
+            if markdown {
+                cmd.push("--markdown".into());
+            }
+            if let Some(g) = opt_str(&args, "game") {
+                cmd.push("--".into());
+                cmd.push(g);
+            }
+            run_and_format(&cmd, &no_ue, cfg)
+        }
+        "unrealizer_scan" => {
+            let path = req_str(&args, "path")?;
+            run_and_format(
+                &["--json".into(), "scan".into(), "--".into(), path.into()],
+                &ue,
+                cfg,
+            )
+        }
+        "unrealizer_info" => {
+            let pkg = req_str(&args, "package")?;
+            run_and_format(
+                &["--json".into(), "info".into(), "--".into(), pkg.into()],
+                &ue,
+                cfg,
+            )
+        }
+        "unrealizer_list" => {
+            let pkg = req_str(&args, "package")?;
+            run_and_format(
+                &["--json".into(), "list".into(), "--".into(), pkg.into()],
+                &ue,
+                cfg,
+            )
+        }
+        "unrealizer_browse" => {
+            let pkg = req_str(&args, "package")?;
+            let mut cmd = vec!["--json".into(), "browse".into()];
+            push_flag_str(&mut cmd, &args, "object", "--object");
+            cmd.push("--".into());
+            cmd.push(pkg.into());
+            run_and_format(&cmd, &ue, cfg)
+        }
+        "unrealizer_weapon_info" => {
+            let pkg = req_str(&args, "package")?;
+            let mut cmd = vec!["--json".into(), "weapon-info".into()];
+            push_flag_str(&mut cmd, &args, "asset", "--asset");
+            push_flag_str(&mut cmd, &args, "class", "--class");
+            push_flag_str(&mut cmd, &args, "view", "--view");
+            cmd.push("--".into());
+            cmd.push(pkg.into());
+            run_and_format(&cmd, &ue, cfg)
+        }
+        "unrealizer_unpack_list" => {
+            let c = req_str(&args, "container")?;
+            let mut cmd = vec!["unpack".into(), "--list".into()];
+            push_flag_str(&mut cmd, &args, "filter", "--filter");
+            cmd.push("--".into());
+            cmd.push(c.into());
+            run_and_format(&cmd, &ue, cfg)
+        }
+        "unrealizer_script_outline" => {
+            let p = req_str(&args, "path")?;
+            let mut cmd = vec!["script".into(), "outline".into()];
+            push_flag_str(&mut cmd, &args, "class", "--class");
+            cmd.push("--".into());
+            cmd.push(p.into());
+            run_and_format(&cmd, &no_ue, cfg)
+        }
+        "unrealizer_script_explain" => {
+            let msg = req_str(&args, "message")?;
+            run_and_format(
+                &["script".into(), "explain".into(), "--".into(), msg.into()],
+                &no_ue,
+                cfg,
+            )
+        }
+        "unrealizer_render" => handle_render(&args, &ue, cfg),
+        "unrealizer_export_texture" => handle_export_texture(&args, &ue, cfg),
+        "unrealizer_convert" => handle_convert(&args, &ue, cfg),
+        "unrealizer_export_sound" => handle_export_sound(&args, &ue, cfg),
+        "unrealizer_mix" => handle_mix(&args, &no_ue, cfg),
+        "unrealizer_recipe_check" => handle_recipe_check(&args, &no_ue, cfg),
+        "unrealizer_build_map" => handle_build_map(&args, &no_ue, cfg),
+        "unrealizer_print" => handle_print(&args, &ue, cfg),
+        "unrealizer_batch" => handle_batch(&args, &ue, cfg),
+        "unrealizer_script_extract" => {
+            let pkg = req_str(&args, "package")?;
+            let stem = file_stem_or(pkg, "scripts");
+            let out_path = match resolve_output_path(
+                cfg,
+                opt_str(&args, "output").as_deref(),
+                &format!("scripts/{stem}"),
+            ) {
+                Ok(p) => p,
+                Err(e) => return Ok(err_text(format!("{e:#}"))),
+            };
+            let cmd = vec![
+                "script".into(),
+                "extract".into(),
+                format!("--output={}", out_path.display()),
+                "--".into(),
+                pkg.into(),
+            ];
+            run_and_format(&cmd, &no_ue, cfg)
+        }
+        "unrealizer_unpack" => {
+            let container = req_str(&args, "container")?;
+            let stem = file_stem_or(container, "unpacked");
+            let out_path = match resolve_output_path(
+                cfg,
+                opt_str(&args, "output").as_deref(),
+                &format!("unpacked/{stem}"),
+            ) {
+                Ok(p) => p,
+                Err(e) => return Ok(err_text(format!("{e:#}"))),
+            };
+            let mut cmd = vec!["unpack".into(), format!("--output={}", out_path.display())];
+            push_flag_str(&mut cmd, &args, "filter", "--filter");
+            cmd.push("--".into());
+            cmd.push(container.into());
+            run_and_format(&cmd, &ue, cfg)
+        }
+        other if other.starts_with("unrealizer_viewer_") => {
+            super::viewer_tools::call_viewer_tool(other, args, cfg)
+        }
+        other => Err(ToolDispatchError::UnknownTool(other.to_string())),
+    }
+}
+
+fn run_and_format(
+    cmd: &[String],
+    ue: &UeGlobalOpts,
+    cfg: &McpConfig,
+) -> Result<Value, ToolDispatchError> {
+    match run_unrealizer(cmd, ue, cfg) {
+        Ok(out) => Ok(format_run(out)),
+        Err(e) => Ok(err_text(format!("{e:#}"))),
+    }
+}
+
+fn handle_render(
+    args: &Value,
+    ue: &UeGlobalOpts,
+    cfg: &McpConfig,
+) -> Result<Value, ToolDispatchError> {
+    let input = req_str(args, "input")?;
+    let include_image = args
+        .get("include_image")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let default_name = format!(
+        "renders/render-{}-{}.png",
+        file_stem_or(input, "mesh"),
+        next_seq()
+    );
+    let out_path = match resolve_output_path(cfg, opt_str(args, "output").as_deref(), &default_name)
+    {
+        Ok(p) => p,
+        Err(e) => return Ok(err_text(format!("{e:#}"))),
+    };
+
+    let mut cmd = vec!["render".into(), format!("--output={}", out_path.display())];
+    push_flag_str(&mut cmd, args, "asset", "--asset");
+    if let Some(recipe_val) = args.get("recipe_json") {
+        match write_temp_json(cfg, "render-recipe", recipe_val) {
+            Ok(p) => {
+                cmd.push(format!("--recipe={}", p.display()));
+            }
+            Err(e) => return Ok(err_text(format!("{e:#}"))),
+        }
+    } else {
+        push_flag_str(&mut cmd, args, "recipe_path", "--recipe");
+    }
+    push_flag_str(&mut cmd, args, "style", "--style");
+    push_flag_str(&mut cmd, args, "shot", "--shot");
+    push_flag_num(&mut cmd, args, "width", "--width");
+    push_flag_num(&mut cmd, args, "height", "--height");
+    push_flag_num(&mut cmd, args, "supersample", "--supersample");
+    push_flag_num(&mut cmd, args, "orbit", "--orbit");
+    push_flag_num(&mut cmd, args, "focal", "--focal");
+    push_flag_str(&mut cmd, args, "anim", "--anim");
+    push_flag_num(&mut cmd, args, "frame", "--frame");
+    push_flag_num(&mut cmd, args, "time", "--time");
+    push_flag_str(&mut cmd, args, "background", "--background");
+    push_flag_str(&mut cmd, args, "light", "--light");
+    push_flag_str(&mut cmd, args, "look", "--look");
+    if opt_bool(args, "transparent") {
+        cmd.push("--transparent".into());
+    }
+    push_flag_str(&mut cmd, args, "title", "--title");
+    push_flag_str(&mut cmd, args, "subtitle", "--subtitle");
+    cmd.push("--".into());
+    cmd.push(input.into());
+
+    let out = match run_unrealizer(&cmd, ue, cfg) {
+        Ok(o) => o,
+        Err(e) => return Ok(err_text(format!("{e:#}"))),
+    };
+    if out.timed_out || out.status_code != 0 {
+        return Ok(format_run(out));
+    }
+
+    let mut content = Vec::new();
+    if include_image {
+        match encode_png_content(&out_path) {
+            Ok(img) => content.push(img),
+            Err(e) => {
+                return Ok(err_text(format!(
+                    "render succeeded but PNG encode failed: {e:#}"
+                )))
+            }
+        }
+    }
+    content.push(json!({
+        "type": "text",
+        "text": format!("Rendered PNG to {}\n{}", out_path.display(), out.stderr.trim())
+    }));
+    Ok(json!({ "content": content, "isError": false }))
+}
+
+fn handle_export_texture(
+    args: &Value,
+    ue: &UeGlobalOpts,
+    cfg: &McpConfig,
+) -> Result<Value, ToolDispatchError> {
+    let pkg = req_str(args, "package")?;
+    let all = opt_bool(args, "all");
+    let include_image = args
+        .get("include_image")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let stem = file_stem_or(pkg, "texture");
+    let default_name = if all {
+        format!("textures/{stem}")
+    } else {
+        format!("textures/{stem}-{}.png", next_seq())
+    };
+    let out_path = match resolve_output_path(cfg, opt_str(args, "output").as_deref(), &default_name)
+    {
+        Ok(p) => p,
+        Err(e) => return Ok(err_text(format!("{e:#}"))),
+    };
+    let mut cmd = vec![
+        "export-texture".into(),
+        format!("--output={}", out_path.display()),
+    ];
+    if all {
+        cmd.push("--all".into());
+    }
+    push_flag_num(&mut cmd, args, "mip", "--mip");
+    cmd.push("--".into());
+    cmd.push(pkg.into());
+    if let Some(obj) = opt_str(args, "object") {
+        cmd.push(obj);
+    }
+
+    let out = match run_unrealizer(&cmd, ue, cfg) {
+        Ok(o) => o,
+        Err(e) => return Ok(err_text(format!("{e:#}"))),
+    };
+    if out.timed_out || out.status_code != 0 {
+        return Ok(format_run(out));
+    }
+    let mut content = Vec::new();
+    let is_png = out_path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+    if !all && include_image && is_png && out_path.is_file() {
+        if let Ok(img) = encode_png_content(&out_path) {
+            content.push(img);
+        }
+    }
+    content.push(json!({
+        "type": "text",
+        "text": format!("Exported texture output to {}\n{}", out_path.display(), out.stdout.trim())
+    }));
+    Ok(json!({ "content": content, "isError": false }))
+}
+
+fn handle_convert(
+    args: &Value,
+    ue: &UeGlobalOpts,
+    cfg: &McpConfig,
+) -> Result<Value, ToolDispatchError> {
+    let source = req_str(args, "source")?;
+    let to = opt_str(args, "to").unwrap_or_else(|| "gltf".into());
+    if !matches!(to.as_str(), "gltf" | "ue45" | "ut2004") {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "invalid `to` target `{to}`: expected `gltf`, `ue45`, or `ut2004`"
+        )));
+    }
+    let stem = file_stem_or(source, "asset");
+    let default_name = format!("converted/{stem}_{to}_{}", next_seq());
+    let out_path = match resolve_output_path(cfg, opt_str(args, "output").as_deref(), &default_name)
+    {
+        Ok(p) => p,
+        Err(e) => return Ok(err_text(format!("{e:#}"))),
+    };
+    let mut cmd = vec![
+        "--json".into(),
+        "convert".into(),
+        format!("--to={to}"),
+        format!("--output={}", out_path.display()),
+    ];
+    push_flag_str(&mut cmd, args, "asset", "--asset");
+    for s in str_array(args, "skins") {
+        cmd.push(format!("--skins={s}"));
+    }
+    for s in str_array(args, "search") {
+        cmd.push(format!("--search={s}"));
+    }
+    for a in str_array(args, "anim") {
+        cmd.push(format!("--anim={a}"));
+    }
+    cmd.push("--".into());
+    cmd.push(source.into());
+    run_and_format(&cmd, ue, cfg)
+}
+
+fn handle_export_sound(
+    args: &Value,
+    ue: &UeGlobalOpts,
+    cfg: &McpConfig,
+) -> Result<Value, ToolDispatchError> {
+    let pkg = req_str(args, "package")?;
+    let all = opt_bool(args, "all");
+    let wav = opt_bool(args, "wav");
+    let stem = file_stem_or(pkg, "sound");
+    let default_name = if all {
+        format!("sounds/{stem}_{}", next_seq())
+    } else if wav {
+        format!("sounds/{stem}_{}.wav", next_seq())
+    } else {
+        format!("sounds/{stem}_{}.ogg", next_seq())
+    };
+    let out_path = match resolve_output_path(cfg, opt_str(args, "output").as_deref(), &default_name)
+    {
+        Ok(p) => p,
+        Err(e) => return Ok(err_text(format!("{e:#}"))),
+    };
+    let mut cmd = vec![
+        "export-sound".into(),
+        format!("--output={}", out_path.display()),
+    ];
+    if all {
+        cmd.push("--all".into());
+    }
+    if wav {
+        cmd.push("--wav".into());
+    }
+    cmd.push("--".into());
+    cmd.push(pkg.into());
+    if let Some(obj) = opt_str(args, "object") {
+        cmd.push(obj);
+    }
+    run_and_format(&cmd, ue, cfg)
+}
+
+fn handle_mix(
+    args: &Value,
+    ue: &UeGlobalOpts,
+    cfg: &McpConfig,
+) -> Result<Value, ToolDispatchError> {
+    let install = opt_str(args, "install");
+    let overwrite = opt_bool(args, "overwrite");
+    let compile = opt_bool(args, "compile");
+    if (install.is_some() || overwrite || compile) && !cfg.allow_install {
+        return Ok(err_text(
+            "installing or compiling mixes into game/UE5 folders is disabled by default; start `unrealizer mcp --allow-install` to permit it",
+        ));
+    }
+
+    let recipe_path: PathBuf = match (args.get("recipe_json"), opt_str(args, "recipe_path")) {
+        (Some(val), _) => match write_temp_json(cfg, "mix-recipe", val) {
+            Ok(p) => p,
+            Err(e) => return Ok(err_text(format!("{e:#}"))),
+        },
+        (None, Some(p)) => PathBuf::from(p),
+        (None, None) => {
+            return Err(ToolDispatchError::InvalidParams(
+                "provide either `recipe_json` or `recipe_path`".into(),
+            ));
+        }
+    };
+
+    let out_path = match resolve_output_path(
+        cfg,
+        opt_str(args, "output").as_deref(),
+        &format!("mixes/mix-{}", next_seq()),
+    ) {
+        Ok(p) => p,
+        Err(e) => return Ok(err_text(format!("{e:#}"))),
+    };
+
+    let mut cmd = vec![
+        "--json".into(),
+        "mix".into(),
+        format!("--output={}", out_path.display()),
+    ];
+    for g in str_array(args, "game_dirs") {
+        cmd.push(format!("--game-dir={g}"));
+    }
+    if let Some(inst) = &install {
+        cmd.push(format!("--install={inst}"));
+    }
+    if overwrite {
+        cmd.push("--overwrite".into());
+    }
+    if compile {
+        cmd.push("--compile".into());
+    }
+    cmd.push("--".into());
+    cmd.push(recipe_path.display().to_string());
+
+    let out = match run_unrealizer(&cmd, ue, cfg) {
+        Ok(o) => o,
+        Err(e) => return Ok(err_text(format!("{e:#}"))),
+    };
+    if out.timed_out || out.status_code != 0 {
+        return Ok(format_run(out));
+    }
+
+    let mut content = Vec::new();
+    if opt_bool(args, "render_preview") {
+        if let Some(gltf) = find_first_gltf(&out_path) {
+            let preview_png = out_path.join("preview.png");
+            let mut rcmd = vec![
+                "render".into(),
+                format!("--output={}", preview_png.display()),
+            ];
+            push_flag_str(&mut rcmd, args, "preview_shot", "--shot");
+            push_flag_str(&mut rcmd, args, "preview_style", "--style");
+            rcmd.push("--".into());
+            rcmd.push(gltf.display().to_string());
+            if let Ok(rout) = run_unrealizer(&rcmd, ue, cfg) {
+                if rout.status_code == 0 && !rout.timed_out {
+                    if let Ok(img) = encode_png_content(&preview_png) {
+                        content.push(img);
+                    }
+                }
+            }
+        }
+    }
+    content.push(json!({
+        "type": "text",
+        "text": out.stdout.trim()
+    }));
+    Ok(json!({ "content": content, "isError": false }))
+}
+
+fn find_first_gltf(dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("gltf"))
+        })
+}
+
+fn handle_recipe_check(
+    args: &Value,
+    ue: &UeGlobalOpts,
+    cfg: &McpConfig,
+) -> Result<Value, ToolDispatchError> {
+    let mut files = str_array(args, "files");
+    if let Some(val) = args.get("recipe_json") {
+        match write_temp_json(cfg, "check-recipe", val) {
+            Ok(p) => files.push(p.display().to_string()),
+            Err(e) => return Ok(err_text(format!("{e:#}"))),
+        }
+    }
+    if files.is_empty() {
+        return Err(ToolDispatchError::InvalidParams(
+            "provide `files` or `recipe_json`".into(),
+        ));
+    }
+    let mut cmd = vec![
+        "--json".into(),
+        "recipe".into(),
+        "check".into(),
+        "--".into(),
+    ];
+    cmd.extend(files);
+    run_and_format(&cmd, ue, cfg)
+}
+
+fn handle_build_map(
+    args: &Value,
+    ue: &UeGlobalOpts,
+    cfg: &McpConfig,
+) -> Result<Value, ToolDispatchError> {
+    let starter = opt_str(args, "starter");
+    if let Some(s) = &starter {
+        if let Err(msg) = validate_safe_map_name(s) {
+            return Ok(err_text(msg));
+        }
+    }
+    let mut validated_name: Option<String> = starter.clone();
+    let project_path: Option<PathBuf> =
+        match (args.get("project_json"), opt_str(args, "project_path")) {
+            (Some(val), _) => {
+                if let Some(name) = val.get("name").and_then(Value::as_str) {
+                    if let Err(msg) = validate_safe_map_name(name) {
+                        return Ok(err_text(msg));
+                    }
+                    validated_name.get_or_insert_with(|| name.trim().to_string());
+                }
+                match write_temp_json(cfg, "map-project", val) {
+                    Ok(p) => Some(p),
+                    Err(e) => return Ok(err_text(format!("{e:#}"))),
+                }
+            }
+            (None, Some(p)) => {
+                if let Ok(text) = std::fs::read_to_string(&p) {
+                    if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                        if let Some(name) = val.get("name").and_then(Value::as_str) {
+                            if let Err(msg) = validate_safe_map_name(name) {
+                                return Ok(err_text(msg));
+                            }
+                            validated_name.get_or_insert_with(|| name.trim().to_string());
+                        }
+                    }
+                }
+                Some(PathBuf::from(p))
+            }
+            (None, None) => None,
+        };
+    if starter.is_none() && project_path.is_none() {
+        return Err(ToolDispatchError::InvalidParams(
+            "provide `starter`, `project_path`, or `project_json`".into(),
+        ));
+    }
+
+    let default_stem = validated_name.as_deref().unwrap_or("map");
+    let out_path = match resolve_output_path(
+        cfg,
+        opt_str(args, "output").as_deref(),
+        &format!("maps/{default_stem}-{}", next_seq()),
+    ) {
+        Ok(p) => p,
+        Err(e) => return Ok(err_text(format!("{e:#}"))),
+    };
+
+    let mut cmd = vec![
+        "--json".into(),
+        "build-map".into(),
+        format!("--output={}", out_path.display()),
+    ];
+    if let Some(s) = &starter {
+        cmd.push(format!("--starter={s}"));
+    } else if let Some(p) = &project_path {
+        cmd.push("--".into());
+        cmd.push(p.display().to_string());
+    }
+
+    // `build-map` reads `--game ut99|ut2004` via global `cli.game`.
+    let mut map_ue = ue.clone();
+    if let Some(g) = opt_str(args, "game") {
+        map_ue.game = Some(g);
+    }
+    run_and_format(&cmd, &map_ue, cfg)
+}
+
+fn handle_print(
+    args: &Value,
+    ue: &UeGlobalOpts,
+    cfg: &McpConfig,
+) -> Result<Value, ToolDispatchError> {
+    let input: PathBuf = match (args.get("recipe_json"), opt_str(args, "input")) {
+        (Some(val), _) => match write_temp_json(cfg, "print-recipe", val) {
+            Ok(p) => p,
+            Err(e) => return Ok(err_text(format!("{e:#}"))),
+        },
+        (None, Some(p)) => PathBuf::from(p),
+        (None, None) => {
+            return Err(ToolDispatchError::InvalidParams(
+                "provide `input` or `recipe_json`".into(),
+            ));
+        }
+    };
+
+    let list_anims = opt_bool(args, "list_anims");
+    let mut cmd = vec!["--json".into(), "print".into()];
+    if list_anims {
+        cmd.push("--list-anims".into());
+    } else {
+        let out_path = match resolve_output_path(
+            cfg,
+            opt_str(args, "output").as_deref(),
+            &format!("print/model-{}.3mf", next_seq()),
+        ) {
+            Ok(p) => p,
+            Err(e) => return Ok(err_text(format!("{e:#}"))),
+        };
+        cmd.push(format!("--output={}", out_path.display()));
+    }
+
+    push_flag_str(&mut cmd, args, "asset", "--asset");
+    for skin in str_array(args, "skins") {
+        if skin.starts_with('-') {
+            return Ok(err_text(format!(
+                "invalid skin `{skin}`: paths in `skins` cannot start with `-`"
+            )));
+        }
+        cmd.push(format!("--skins={skin}"));
+    }
+    for s in str_array(args, "search") {
+        cmd.push(format!("--search={s}"));
+    }
+    push_flag_str(&mut cmd, args, "anim", "--anim");
+    push_flag_num(&mut cmd, args, "frame", "--frame");
+    push_flag_num(&mut cmd, args, "time", "--time");
+    push_flag_num(&mut cmd, args, "height", "--height");
+    push_flag_num(&mut cmd, args, "longest", "--longest");
+    push_flag_str(&mut cmd, args, "scale", "--scale");
+    push_flag_str(&mut cmd, args, "base", "--base");
+    push_flag_num(&mut cmd, args, "base_height", "--base-height");
+    push_flag_num(&mut cmd, args, "base_size", "--base-size");
+    push_flag_str(&mut cmd, args, "solid", "--solid");
+    push_flag_num(&mut cmd, args, "detail", "--detail");
+    push_flag_num(&mut cmd, args, "thicken", "--thicken");
+    push_flag_num(&mut cmd, args, "min_wall", "--min-wall");
+    push_flag_str(&mut cmd, args, "split", "--split");
+    push_flag_str(&mut cmd, args, "bed", "--bed");
+    for c in str_array(args, "cut") {
+        cmd.push(format!("--cut={c}"));
+    }
+    push_flag_str(&mut cmd, args, "color", "--color");
+    cmd.push("--".into());
+    cmd.push(input.display().to_string());
+
+    run_and_format(&cmd, ue, cfg)
+}
+
+fn handle_batch(
+    args: &Value,
+    ue: &UeGlobalOpts,
+    cfg: &McpConfig,
+) -> Result<Value, ToolDispatchError> {
+    let dir = req_str(args, "dir")?;
+    let stem = file_stem_or(dir, "batch");
+    let out_path = match resolve_output_path(
+        cfg,
+        opt_str(args, "output").as_deref(),
+        &format!("batch/{stem}-{}", next_seq()),
+    ) {
+        Ok(p) => p,
+        Err(e) => return Ok(err_text(format!("{e:#}"))),
+    };
+    let mut cmd = vec![
+        "--json".into(),
+        "batch".into(),
+        format!("--output={}", out_path.display()),
+    ];
+    if opt_bool(args, "check") {
+        cmd.push("--check".into());
+    }
+    for s in str_array(args, "search") {
+        cmd.push(format!("--search={s}"));
+    }
+    push_flag_num(&mut cmd, args, "jobs", "--jobs");
+    push_flag_num(&mut cmd, args, "timeout", "--timeout");
+    cmd.push("--".into());
+    cmd.push(dir.into());
+    run_and_format(&cmd, ue, cfg)
+}

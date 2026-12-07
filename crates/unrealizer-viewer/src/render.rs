@@ -1418,6 +1418,22 @@ impl ViewportRenderer {
         options: &RenderOptions,
         size: [u32; 2],
     ) -> Capture {
+        self.capture_with_alpha(device, queue, scene, camera, options, size, 0.0)
+    }
+
+    /// Render the scene into RGBA8 tiles with an explicit backdrop `clear_alpha`
+    /// (`0.0` transparent premultiplied, `1.0` opaque backdrop).
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_with_alpha(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        camera: &OrbitCamera,
+        options: &RenderOptions,
+        size: [u32; 2],
+        clear_alpha: f64,
+    ) -> Capture {
         let size = [size[0].max(1), size[1].max(1)];
         self.sync_scene(device, queue, scene);
         self.ensure_grid(device, scene, is_light_background(options.background));
@@ -1442,7 +1458,7 @@ impl ViewportRenderer {
                 }
                 let t = targets.as_ref().expect("created above");
                 let view_proj = tile_projection(size, [tx, ty, tw, th]) * full;
-                self.encode(device, queue, camera, view_proj, options, t, 0.0);
+                self.encode(device, queue, camera, view_proj, options, t, clear_alpha);
                 let pixels = read_texture(device, queue, &t.resolve_texture, [tw, th]);
                 for row in 0..th as usize {
                     let src = row * tw as usize * 4;

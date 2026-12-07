@@ -5,13 +5,52 @@ use std::path::PathBuf;
 use eframe::egui;
 use unrealizer_viewer::gpu_guard;
 
+struct CliLaunch {
+    start: Option<PathBuf>,
+    no_bridge: bool,
+    bridge_file: Option<PathBuf>,
+}
+
+fn parse_launch_args() -> CliLaunch {
+    let mut start = None;
+    let mut no_bridge = false;
+    let mut bridge_file = None;
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        let s = arg.to_string_lossy();
+        if s == "--no-bridge" {
+            no_bridge = true;
+        } else if let Some(rest) = s.strip_prefix("--bridge-file=") {
+            if !rest.is_empty() {
+                bridge_file = Some(PathBuf::from(rest));
+            }
+        } else if s == "--bridge-file" {
+            if let Some(val) = args.next() {
+                bridge_file = Some(PathBuf::from(val));
+            }
+        } else if start.is_none() {
+            start = Some(PathBuf::from(arg));
+        }
+    }
+    CliLaunch {
+        start,
+        no_bridge,
+        bridge_file,
+    }
+}
+
 fn main() -> eframe::Result<()> {
     unrealizer_viewer::diagnostics::init_logging();
     unrealizer_viewer::diagnostics::install_panic_hook();
-    // Optional argument: a folder to browse or a file to open.
-    let start = std::env::args_os().nth(1).map(PathBuf::from);
+    // Optional argument: a folder to browse or a file to open, plus bridge flags.
+    let launch = parse_launch_args();
+    let launch_retry = CliLaunch {
+        start: launch.start.clone(),
+        no_bridge: launch.no_bridge,
+        bridge_file: launch.bridge_file.clone(),
+    };
 
-    let run = std::panic::catch_unwind(move || run_viewer(start));
+    let run = std::panic::catch_unwind(move || run_viewer(launch_retry));
     match run {
         Ok(result) => result,
         Err(payload) => {
@@ -29,7 +68,7 @@ fn main() -> eframe::Result<()> {
     }
 }
 
-fn run_viewer(start: Option<PathBuf>) -> eframe::Result<()> {
+fn run_viewer(launch: CliLaunch) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Unrealizer")
@@ -41,7 +80,15 @@ fn run_viewer(start: Option<PathBuf>) -> eframe::Result<()> {
     eframe::run_native(
         "Unrealizer",
         options,
-        Box::new(move |cc| Ok(Box::new(unrealizer_viewer::ViewerApp::new(cc, start)))),
+        Box::new(move |cc| {
+            let mut app = unrealizer_viewer::ViewerApp::new(cc, launch.start);
+            if !launch.no_bridge && !unrealizer_viewer::bridge::bridge_disabled_by_env() {
+                if let Err(e) = app.enable_bridge(&cc.egui_ctx, launch.bridge_file) {
+                    tracing::warn!("Live viewer bridge could not start: {e}");
+                }
+            }
+            Ok(Box::new(app))
+        }),
     )
 }
 

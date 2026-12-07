@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
-//! Stage 01: parse the real UE 5.7 editor samples in `test-assets/ue5/`
-//! (LegacyFileVersion -9, ue5 1018). Expected values are from
-//! `stages/01-foundation/references/ue4-ue5-package-layout.md`.
+//! Parse the real UE 5.7 editor samples in `test-assets/ue5/`
+//! (LegacyFileVersion -9, ue5 1018).
 
 use unrealizer_core::package::{EngineGeneration, ObjectRef, Package};
 

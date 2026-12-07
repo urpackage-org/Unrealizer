@@ -24,7 +24,7 @@ use std::collections::HashMap;
 const COOKED_TEXTURE_SKIP_FIELD: usize = 28;
 
 /// Summary versions written: UE4.27 (`LegacyFileVersion` -7, ue4 522,
-/// licensee 0). See `stages/01-foundation/references/ue4-ue5-package-layout.md`.
+/// licensee 0).
 const LEGACY_FILE_VERSION: i32 = -7;
 const LEGACY_UE3_VERSION: i32 = 864;
 const FILE_VERSION_UE4: i32 = 522;
@@ -496,7 +496,7 @@ pub fn materialize_material(
     let source_path: String = source_path.into();
     let fidelity = MaterialFidelity::from(material);
     let mut pkg = ConvertedPackage::new("ue45", &source_path);
-    pkg.note("UE4/UE5 material writer is a v1 target and is not implemented yet. See PROGRESS.md.");
+    pkg.note("UE4/UE5 material writer is a v1 target and is not implemented yet.");
     for n in &fidelity.notes {
         pkg.push_warning(n.clone());
     }

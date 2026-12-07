@@ -4,8 +4,7 @@
 //! and the console `.umd` files (UT99 PS2, Unreal Championship's
 //! `System/XBoxGame.umd`, which holds every UC1 character package).
 //!
-//! Layout (the UC1 and UT99 port projects, `scripts/unumd.py` /
-//! `umod_extract.py`): the last 20 bytes are `u32 magic 0x9FE3C5A3,
+//! Layout: the last 20 bytes are `u32 magic 0x9FE3C5A3,
 //! u32 dir_offset, u32 file_size, u32 version, u32 crc`. At `dir_offset` is a
 //! compact-index count, then per file a compact-index length + name (with
 //! NUL), `u32 offset, u32 size, u32 flags`. Files are stored whole.

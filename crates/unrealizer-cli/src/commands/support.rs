@@ -91,7 +91,7 @@ fn print_detail(t: &TitleInfo) {
     }
     if !t.quirks.is_empty() {
         println!();
-        println!("  Known quirks (from the port projects):");
+        println!("  Known quirks:");
         for q in t.quirks {
             println!("    [{}] {}", q.topic, q.text);
         }

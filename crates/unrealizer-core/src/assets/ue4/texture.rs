@@ -30,8 +30,7 @@
 //!   `SizeZ`.
 //!
 //! Remaining known gaps, still unverified against real `.uasset`/`.uexp`
-//! samples (`test-assets/ue4` and `test-assets/ue5` are empty — see
-//! `shared/test-packages.md`): virtual textures, UE5.4+ CPU-copy platform
+//! samples: virtual textures, UE5.4+ CPU-copy platform
 //! data, compressed (ZLIB/LZO) bulk data, and `PayloadAtEndOfFile` bulk
 //! data that needs a `BulkDataStartOffset` fix-up (this parser doesn't
 //! read that header field yet) all report a clear `UnsupportedCompression`

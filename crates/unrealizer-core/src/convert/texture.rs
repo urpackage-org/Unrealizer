@@ -18,8 +18,7 @@ use crate::error::{ParseError, Result};
 use crate::ir::IrTextureMip;
 
 /// Regenerates a full mip chain from `base` (mip 0) down to a 1x1 level,
-/// using a Lanczos3 downscale filter at each step (`shared/conversion-rules.md`
-/// "Mipmap regen"). Used whenever a target format needs mips the source
+/// using a Lanczos3 downscale filter at each step. Used whenever a target format needs mips the source
 /// didn't provide, or more levels than the source had.
 pub fn generate_mip_chain(base: &IrTextureMip) -> Result<Vec<IrTextureMip>> {
     let mut image =

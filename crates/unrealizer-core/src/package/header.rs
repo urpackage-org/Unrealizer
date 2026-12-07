@@ -7,9 +7,8 @@
 //! format documentation and from UEViewer (UE1-3) / CUE4Parse (UE4-5) — see
 //! `_config/prior-art.md`. The UE1-3 layout has been stable for two decades
 //! and is implemented with high confidence. The UE4/5 summary is read field
-//! by field with the exact version gates listed in
-//! `stages/01-foundation/references/ue4-ue5-package-layout.md`, verified
-//! against the real UE 5.7 editor samples in `test-assets/ue5/` (the summary
+//! by field with the exact version gates of UE4/UE5 FPackageFileSummary,
+//! verified against the real UE 5.7 editor samples in `test-assets/ue5/` (the summary
 //! ends exactly at `NameOffset`). No parse path here panics: counts are
 //! bounded and a corrupt summary produces a clean `ParseError`.
 

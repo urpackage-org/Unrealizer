@@ -2,12 +2,10 @@
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Every Unreal series game in one table: how to recognise its files, what
 //! Unrealizer can do with each kind of asset today, and the conversion quirks
-//! that were learned the hard way in the character-port projects.
+//! learned from real game packages.
 //!
-//! This is the data behind `unrealizer scan` and `unrealizer support`, so a
-//! newcomer gets the same answer the canon would give without reading it.
-//! Quirks cite the project findings file they came from; treat a quirk as a
-//! checked fact for that game, not a rule for every game.
+//! This is the data behind `unrealizer scan` and `unrealizer support`. Treat a
+//! quirk as a checked fact for that game, not a rule for every game.
 
 use std::path::Path;
 
@@ -103,7 +101,7 @@ pub struct Support {
 pub struct Quirk {
     pub topic: &'static str,
     pub text: &'static str,
-    /// Where the fact was found (a findings file in one of the port projects).
+    /// Where the fact was verified (e.g. engine format notes or UE Viewer).
     pub source: &'static str,
 }
 
@@ -141,13 +139,13 @@ const fn q(topic: &'static str, text: &'static str, source: &'static str) -> Qui
     }
 }
 
-const UT99_FINDINGS: &str = "UT99 Characters for UT2004/docs/findings.md";
-const UT3_FINDINGS: &str = "UT3 Characters for UT2004/docs/findings.md";
-const UC1_FINDINGS: &str = "UC1 Characters for UT2004/docs/findings.md";
-const U2_FINDINGS: &str = "U2 Characters for UT2004/docs/findings.md";
-const PACK_FINDINGS: &str = "urPackage-UT2004-Pack/docs/findings.md";
-const ROBOTS_FINDINGS: &str = "UT99 Robots for UT3/docs/findings.md";
-const UNREALIZER_FINDINGS: &str = "Unrealizer/docs/findings.md";
+const UT99_FINDINGS: &str = "UT99 format notes";
+const UT3_FINDINGS: &str = "UT3 / UT2004 format notes";
+const UC1_FINDINGS: &str = "UC1 format notes";
+const U2_FINDINGS: &str = "Unreal II format notes";
+const PACK_FINDINGS: &str = "UT2004 format notes";
+const ROBOTS_FINDINGS: &str = "UT3 editor notes";
+const UNREALIZER_FINDINGS: &str = "Unrealizer format notes";
 const UEVIEWER: &str = "UE Viewer GameDatabase.cpp / UnPackage2.cpp";
 
 const UE1_SHARED: &[Support] = &[
@@ -278,7 +276,7 @@ pub static CATALOG: &[TitleInfo] = &[
             s(Weapons, Partial, "unpack the .UMD, then convert as UT99"),
             s(Maps, Works, "world BSP in .lin linear-load streams converts to glTF (54/54 maps verified; pass --search <UT99 Textures> for skins, placed actors omitted)"),
             s(StaticMeshes, No, "UE1 has no static meshes"),
-            s(Textures, Partial, "standalone packages work after unpack; textures inside .lin need the UT99 project's ps2_textures.py"),
+            s(Textures, Partial, "standalone packages work after unpack; textures embedded inside .lin streams are not extracted directly yet"),
             s(Sounds, Partial, "unpack the .UMD first"),
         ],
         quirks: &[
@@ -868,5 +866,41 @@ mod tests {
             sniff_bytes(b"\x78\x9c", b"", Path::new("common.lin")),
             FileKind::LinearLoad
         );
+    }
+
+    #[test]
+    fn catalog_has_no_local_project_paths() {
+        let forbidden = [
+            "findings.md",
+            "Characters for UT2004",
+            "Robots for UT3",
+            "urPackage-UT2004-Pack",
+            "ps2_textures",
+            "/home/",
+            "/mnt/",
+        ];
+        for t in CATALOG {
+            for q in t.quirks {
+                for pat in forbidden {
+                    assert!(
+                        !q.source.contains(pat),
+                        "{} quirk `{}` source `{}` contains `{pat}`",
+                        t.id,
+                        q.topic,
+                        q.source
+                    );
+                }
+            }
+            for s in t.support {
+                for pat in forbidden {
+                    assert!(
+                        !s.note.contains(pat),
+                        "{} support note `{}` contains `{pat}`",
+                        t.id,
+                        s.note
+                    );
+                }
+            }
+        }
     }
 }

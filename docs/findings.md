@@ -1,19 +1,16 @@
 # Unrealizer findings (hard-won facts)
 
 Facts that cost a debugging session or a real-sample check to learn. Each entry
-says how it was verified. Newest first inside each section. Stage evidence
-lives in `stages/*/output/`; this file is the short form for the Unreal canon
-(`unreal_canon`, corpus `formats`), synced with `scripts/sync_project_canon.py`.
+says how it was verified. Newest first inside each section.
 
 ## UE4 / UE5 packages
 
 - **The summary layout is fully gated by three versions** (`LegacyFileVersion`,
   `FileVersionUE4`, `FileVersionUE5`) plus the editor bit
   (`PackageFlags & 0x8000_0000 == 0`). Guessing table strides breaks on real
-  files; read every field in order. Exact layout and gate table:
-  `stages/01-foundation/references/ue4-ue5-package-layout.md`. Verified
-  2026-10-20: a decoder built from it parsed all 886 `.uasset` files in the NAS
-  `UC2004_UE5` and `Tron2_UE5` projects, with the summary ending exactly at
+  files; read every field in order. Verified
+  2026-10-20: the decoder parsed all 886 `.uasset` files across two UE5 test
+  projects, with the summary ending exactly at
   `NameOffset` and the export table ending exactly at `DependsOffset`.
 - **UE 5.4+ (`LegacyFileVersion` -9, `ue5` >= 1016) moved fields.** `SavedHash`
   (20 bytes) and `TotalHeaderSize` come *before* the custom-version list, and
@@ -37,7 +34,7 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
 - **CUE4Parse reads an older-UE4 `NumTextureAllocations` field** when
   `LegacyFileVersion` > -7. Our reader skips it the same way; unverified on a
   real pre-4.27 file.
-- **No `AnimSequence` exists in either NAS UE5 project** (census 2026-10-20: 114
+- **No `AnimSequence` exists in the tested UE5 sample projects** (census 2026-10-20: 114
   Skeleton, 114 SkeletalMesh, 0 AnimSequence). An AnimSequence reference must
   come from a fresh UE 5.x editor save.
 - **Cooked writer layout (2026-10-20):** we write -7 / ue4 522 / licensee 0,
@@ -708,12 +705,6 @@ the PNG was valid on re-read (checked while still being written to NFS). Only tw
 by hand. GitHub note: a `pull_request` CI run can start minutes late; `gh workflow run ci.yml --ref <branch>`
 gives a run on the same commit right away.
 
-**The 7 FAILs re-checked (2026-12-04, v0.3.4, offscreen):** all 7 pass with warnings (794 packages, 5,561
-renders, 0 failures). The empty meshes are really empty: UT2004 stores source triangles after the render
-streams (`kDOPNodes[32 B]`, `kDOPCollisionFaces[8 B]`, then `TLazyArray<FStaticMeshTriangle>`, which UEViewer
-skips), and e.g. utxmp `XMPM.MCDBX_force_col` and UnWheel `tower5` have 0 there too. `batch` now records a
-"saved empty" asset as a note, not a problem, so such packages count as fully converted.
-
 ## Full asset sweep tooling, 2026-12-03
 
 - A redump Dreamcast GD-ROM (`.cue` with one `.bin` per track) can be read without
@@ -899,7 +890,7 @@ sweep on UC2, Unreal II, UT2004, UT3 Xbox 360, UT99 Dreamcast and UT4.
   - `FPackageFileSummary` tail gates: `VERSION_ADDED_THUMBNAIL_TABLE = 584` (adds `ThumbnailTableOffset` `i32` before `CompressionFlags`) and `VERSION_ADDED_IMPORT_EXPORT_GUIDS = 623` (adds 12 bytes of `GuidCache` / `AdditionalPackagesToCook` metadata), keeping all summary offsets aligned across `v593/0` (UDK), `v719/0` (GoW3), and `v845/0` (GoWJ).
   - Whole-file compressed `.xxx` streams (`Core.xxx` with header version `0`, flags `2`, `EngineVersion == 0` when `CompressionFlags` / `CompressedChunks` sit unparsed behind the version gate): `Package::decompress_if_compressed` unwraps whole-file `FCompressedChunkHeader` streams (`0x9E2A83C1`, LE or BE) before package header re-parse.
   - `USkeletalMesh` UE3 (`ue3/mesh.rs`): `v515+` adds `BoneColor` (`u32`) per `FMeshBone` in `RefSkeleton`; `v806+` (`FMultisizeIndexContainer`) prepends `item_size: u8` (`2` vs `4`) after `f0: i32` before the index bulk array; `packed_flag && reverse_bytes` Xbox 360 GPU vertices (`FVectorIntervalFixed32GPU`) unpack `(11, 11, 10)` normalized XYZ with `MeshOrigin`/`MeshExtension`.
-  - Verified on `gow3` (`Core.xxx`, `DP_COMMON_SF.xxx`, `DP_COMMON_SF_LOC_INT.xxx` -> 2 converted, 1 script-only `nothing_to_convert`, 0 failed; 269 files) and `gowj` (`AIDE_0_SF*`, `AIDE_12_SF.xxx` -> 2 converted, 1 partial on 1 unsupported HDR/V8U8 `physmask` texture, 0 failed; 254 files).
+  - Verified on `gow3` (`Core.xxx`, `DP_COMMON_SF.xxx`, `DP_COMMON_SF_LOC_INT.xxx` -> 2 converted, 1 script-only `nothing_to_convert`, 0 failed; 269 files) and `gowj` (`AIDE_0_SF*`, `AIDE_12_SF.xxx` -> 2 converted, 1 partial on 1 unsupported HDR/V8U8 `physmask` texture [superseded: `PF_V8U8`/`PF_FloatRGBA` now decoded, see Sweep Polish section], 0 failed; 254 files).
 - **Pre-v45 & v55 UE1 `UObject`, `UDatabase`, `ULevel`, & `FSphere` (`Unreal 0.98`, `unreal98-beta.7z`, `STrooper.utx`)**:
   - `version < 45` (`is_ue1_legacy_uobject`): always reads an early `FStateFrame` prefix (omitting the post-v45 `node != 0` guard when `version < 45` / skipping 8-byte `UDatabase` `(Num, Max)` at `version < 40` first), encodes `PROP_OBJECT`/`PROP_CLASS`/`PROP_NAME` values as variable-length compact indices even when `DataSize == 4`, and `ULevel` omits `FURL` so the `UModel` ref immediately follows `actor_refs`.
   - `version <= 40` (`Ue1`): `FSphere` already includes its 4-byte `f32` radius (`16` bytes vs `12` bytes on `v41..=61`).
@@ -925,29 +916,44 @@ sweep on UC2, Unreal II, UT2004, UT3 Xbox 360, UT99 Dreamcast and UT4.
 - **UT3 SeekFree (`_SF.upk`) and cooked `.ut3` `Import -> Export(Package)` outer chains**:
   - UE3 SeekFree packages and `.ut3` maps store external package hierarchies (`CH_IronGuard_Male -> Materials`, `Envy_Effects -> flares -> Materials`) as `Package` **exports** rather than `Import` chains (`Import -> Export -> Export -> Null`). Walking both `ObjectRef::Import` and `ObjectRef::Export` in `convert::map::import_path`, plus updating `closure.manifest.entries` in `resolve_ue3_slots_from_search`, fixes cross-package UT3 `_SF.upk` character materials (`SK_CH_IronG_Male_Boots01`, `SK_CH_Krall_Male_Thighs01`, `SK_CH_RTeam_Male_Thighs03`), `SK_CH_Krall_Crowd_02` manifests, and `WAR-Torlan_Necris.ut3 :: S_VH_Powerups` (`M_VH_UDamage` -> `T_EFX_Sparks_02`).
 - **UT4 / UE45 material role & vector parameter resolution**:
-  - `classify_texture_role` now treats `_ao` / `_occ` / `_occlusion` / `ambientocclusion` as `TexRole::Ao` (never promoted to Diffuse in fallback), and base `Material` resolution reads `MaterialExpressionVectorParameter` (`DefaultValue`) and `Constant3Vector`/`Constant4Vector` colors (fixing `Robot_ut4_SKELMESH` material gray albedo and `SM_DPSDummy` warm orange `M_DPSDummy`).
+  - `classify_texture_role` now treats `_ao` / `_occ` / `_occlusion` / `ambientocclusion` as `TexRole::Ao` (never promoted to Diffuse in fallback), and base `Material` resolution reads `DefaultValue`/`Constant` colors from expressions wired to `BaseColor`/`DiffuseColor`/`EmissiveColor` (covers `Constant3Vector`/`Constant4Vector`) plus `MaterialExpressionVectorParameter` children (fixing `Robot_ut4_SKELMESH` material gray albedo and `SM_DPSDummy` warm orange `M_DPSDummy`).
 - **Sweep ledger & verification notes**:
   - `Unreal II`: `Maps/m01c.un2 :: StaticMesh0` has 4 degenerate vertices at `(0, 0, 0)` (renders blank); `System/ParticleRes/ImpactFX.u` (`v110`, licensee `1585`) remains an unsupported editor stub package. `UT2004`: `AW-Tech.usx` has 0 material/texture imports and `AS_Weapons_SM.usx :: IonCannonStatic` assigns no material slot on the mesh itself (14/19 meshes in `AS_Weapons_SM.usx` already resolve textures).
   - `UT4`: `Vista_01` / `Vista_02` are genuine ~101.6 km / ~163 km space horizon meshes (`gltf_check` bounds cap raised from `1e5` to `1e6` m); empty `SoundWave` stubs (`"contains no inline or .ubulk audio payload"`) count as `skipped`; `run_paks` caps concurrent `.umap` conversions at `min(jobs, 2)` to avoid NFS timeouts (`CTF-Face.umap` 22.3s, `DM-Outpost23.umap` 18.5s).
   - `scripts/sweep.py` classifies `v0.3.10` `script extract` `empty_reason()` outputs (`"has no UnrealScript."` and `"removed when the package was cooked."`) as `no-source` (`skipped`).
   - **13-game full sweep verified (`2026-12-06`)**: `8,933,072` assets across `17,406` packages and `51,861` renders; **0 asset failures** across Unreal, UT99, UT99 Dreamcast, UT99 PS2, UT3 PC, UT3 PS3, UT3 Xbox 360 (`420/420` readable `.xxx`), and UT4 (plus `0` failed packages on UT2004 and UC2, and `0` texture or character failures on UDK).
 
-## Early UE4, Gears of War, ActorX, & Early Prototypes (`feat/nas-prototype-cut-chars`, 2026-12-06)
+## Early UE4, Gears of War, ActorX, & Early Prototypes (prototype & early UE4 sweep, 2026-12-06)
 
 - **Early UE4 (`4.0`–`4.11`, e.g. `ElementalDemo` & `KiteDemo` `ue4=289..451`)**:
   - `FPackageFileSummary`: `VER_UE4_ASSET_REGISTRY_TAGS = 112`, `VER_UE4_SUMMARY_HAS_BULKDATA_OFFSET = 212`, `VER_UE4_WORLD_LEVEL_INFO = 224`, and `VER_UE4_ADDED_CHUNKID_TO_ASSETDATA_AND_UPACKAGE = 278`..`< 326` (`VER_UE4_CHANGED_CHUNKID_TO_BE_AN_ARRAY_OF_CHUNKIDS`), which writes a single `i32 ChunkID` in `ue4=289` before switching to `TArray<i32>` (`DefaultLitSpriteMaterial.uasset` now parses cleanly).
-  - `FPropertyTag`: `VER_UE4_ARRAY_PROPERTY_INNER_TAGS = 282`, `VER_UE4_STRUCT_GUID_IN_PROPERTY_TAG = 441` (omits the 16-byte struct GUID on older tags), `VER_UE4_PROPERTY_GUID_IN_PROPERTY_TAG = 503` (omits `bHasPropertyGuid`), and `VER_UE4_SERIALIZE_TEXT_IN_PROPERTY_TAG = 509` (omits `SetProperty`/`MapProperty` inner tags).
+  - `FPropertyTag`: `VER_UE4_ARRAY_PROPERTY_INNER_TAGS = 282`, `VER_UE4_STRUCT_GUID_IN_PROPERTY_TAG = 441` (omits the 16-byte struct GUID on older tags), `VER_UE4_PROPERTY_GUID_IN_PROPERTY_TAG = 503` (omits `bHasPropertyGuid`), and `VER_UE4_PROPERTY_TAG_SET_MAP_SUPPORT = 509` (omits `SetProperty`/`MapProperty` inner tags).
   - Pre-4.12 `UStaticMesh` omits `bUseHighPrecisionTangentBasis` when `ue4 < 4.12` (`S_1_Unit_Plane.uasset` converts with `--ue 4.8`).
-  - Pre-4.13 `USkeletalMesh` (`sv < 1`) reads `FSkelMeshChunk4` chunks + `bExtraBoneInfluences` (`ue4 >= 334`) and `FMultisizeIndexContainer` (`ue4 >= 283`); `ElementalDemo-WindowsNoEditor.pak` (`--ue 4.8`) goes from `36` converted / `815` failed to **851 converted, 0 failed, 0 unreadable** across `1,744` packages.
+  - Pre-4.13 `USkeletalMesh` (`sv < 1`) reads `FSkelMeshChunk4` chunks, `FMultisizeIndexContainer` (skipping a leading 4-byte `bOldNeedCPUAccess` when `ue4 < 283`), and `FSkeletalMeshVertexBuffer` `bExtraBoneInfluences` when `ue4 >= 334 && sv < 7`; `ElementalDemo-WindowsNoEditor.pak` (`--ue 4.8`) goes from `36` converted / `815` failed to **851 converted, 0 failed, 0 unreadable** across `1,744` packages.
 - **Gears of War 1/3 UE3 (`v373/0`, `v490`, `v689/10`)**:
   - Pre-493 `USkeletalMesh` (`ue3/mesh.rs`) serializes `BulkSerialize TArray<FSoftVertex3>` (fixing `COG_Anya.upk` and `SP_Birds.upk` in `gow1-2007-cn`).
   - Gears 1 (`gow1-2006-09-25`, `gow1-2006-11-11`) whole-file `.xxx` streams write a double `PACKAGE_FILE_TAG` (`0x9E2A83C1` in the `block_size` slot for default `0x20000`), now unwrapped by `Package::decompress_if_compressed`.
   - Xbox 360 untiling (`Package::is_xbox360_ue3()`) now includes Gears 1 `v373/0` (`00_COG_TIMGAD_TEMP.xxx`) and Gears 3 `v689/10` (`GameFramework.xxx`).
 - **ActorX `.psk`/`.psa` & loose `.3d` siblings**:
-  - Added native ActorX `.psk`/`.psa` reader (`assets/psk.rs`) wired into `scan` and `convert --to gltf`, handling original UT2003 ActorX (`tf=1999801`) `VTXW0000` `u16 PointIndex + 2` padding bytes when `points.len() <= 65536`; **all 16/16** NAS `.psk` character files convert cleanly.
+  - Added native ActorX `.psk`/`.psa` reader (`assets/psk.rs`) wired into `scan` and `convert --to gltf`, handling original UT2003 ActorX (`tf=1999801`) `VTXW0000` `u16 PointIndex + 2` padding bytes when `points.len() <= 65536`; **all 18/18** tested `.psk` character files convert cleanly.
   - Loose `.3d` (`export-mesh3d`) now resolves case-insensitive `_d`/`_a`, `*d`/`*a`, and sibling `*_a.3d_nested/` folders (`B1EXP_D.3D`, `8ball3_d.3d`), and `read_frames` (`vertex_mesh.rs`) skips trailing frame alignment padding (`0864v/Models/Kralld.3d`: 254 verts in 1024-byte frames).
 - **Early prototype packages (`UE1 v54/0`, `UC1 v119/29`, `Warfare / Early UE3 v186/0`, `Unreal 0.88 v35`)**:
-  - `version < 54` (`FireEffect13.utx` `v54/0` already carries 32-bit `i32` outer/`PackageIndex` unlike `< 54`).
+  - UE1 `version < 54` omits the import/export `PackageIndex` (outer); `v54+` reads it as `i32` (e.g. Unreal v200's `FireEffect13.utx`, package `v54/0`).
   - `uses_uc1_names()` covers `licensee_version 28..=30` (`UC1 Weapons.ukx` `v119/29`).
   - `is_early_ue3_proto()` (`Ue2`, `v180..=194`, licensee 0, e.g. `Warfare / Early UE3 LE v186/0`) enables `uses_int32_indices()` with 32-byte export records + `ComponentMapCount * 8` (11/11 probed `v186/0` packages open and scan cleanly).
   - **Boundary — `Unreal 0.88 v35`**: `Engine.u` opens cleanly and converts 17 textures & sounds, while 1997 pre-v45 `UMesh` objects use a distinct pre-release binary layout and remain unsupported.
+
+## Weapon & Character Mixer Audit (`feat/v0.3.15-mixer-showcases-and-cuts`, 2026-12-07)
+
+- **Weapon forward-axis detection (`mixer/weapon/parts.rs` & `mod.rs`)**:
+  - `is_muzzle_name` now matches UT3 `MF` (`SK_WP_Stinger_3P_Mid`), `Bio_MF` (`SK_WP_BioRifle_1P`), `tip2`, `muzzleflash`, `muzzleflashsocket`, `barrelend`, and `weaponpoint` while filtering `eject`/`shell`/`casing`; `is_rear_name` detects rear-hand/stock bones (`detect_frame_with_rear`).
+  - Horizontal-axis dominance prefers X/Y over Z whenever `Z <= 1.15 * horiz_max` (fixing `BioRifle_3rd` where a tall side profile slightly exceeded X), removes the blind `_ if a == 0 => true` default so `-X` meshes (`NEWTranslauncher_3rd`) orient forward correctly, and prioritizes `zero_t < 0.38` grip-pivot cues before area tapering on flared wide-muzzle UT99 launchers (`EightHand`/`8Ball3rd`).
+  - `dense_cut_t` trims sparse trailing vertices across an empty gap (such as `Flak_1st` rear floaters) by bucketing into 10 longitudinal bins with a `max(total / 12, 2)` triangle-count threshold, and `joint_anchor_and_diameter` computes single-pass cut-plane bounding-box centers/diameters to blend donor scaling (`0.50..=1.55 * len_scale` for barrel/stock) so thin rails/handles do not blow up joint diameters.
+  - **Sutherland-Hodgman seam plane clipping (`parts::cut_plane_section`, `mod::append_clipped_triangles`)**: centroid-only triangle classification left long triangles (e.g., `SK_WP_ShockRifle_1P` rails, `SK_WP_Stinger_1P` shroud, `SK_WP_RocketLauncher_3P` rear edge, `ImpactHammer` rear fins) poking across `stock_end` / `barrel_start` cut seams. Non-bone geometric triangles now clip cleanly against `stock_cut_t` / `barrel_cut_t` using exact half-space polygon slicing with barycentric normal, UV, influence, and morph-target interpolation, anchored on `cut_plane_section` (excluding `Scope`/`Grip`/`Magazine`/`Hands` so cut sides do not double-emit) with shared per-source material `slot_maps` preventing duplicate material slots.
+- **UT99 & UT3 stock modular quirks (observed during showcase audit)**:
+  - UT99 `BotPack.u` third-person held meshes (`SniperRifle`, `ShockRifle`, `minigun2`, `ImpactHammer`, etc. with `"view": "third_person"`) are closed solid geometry pointing along `+X` with no floating hands, unlike hollow single-sided pickup meshes.
+  - UT3 modular `Thighs` meshes stop at the knees without lower leg/boot skinning (`Boots` meshes carry calf/shin vertices onto `b_LeftLeg`), so full lower-body legs must come from full-character bases (such as UT2004 characters) when assembling cross-engine Lego mixes.
+  - UT3 `SK_CH_Krall_Male_Helmet02` is a hollow brow shell requiring a full head (`SK_CH_Krall_Male_Head02`), and UT3 Krall's hunched posture pitches the head mesh upward (~38 degrees in X) when retargeted onto upright UT2004 rigs unless corrected with a per-part `rotation` nudge (`[-38, 0, 0]`, see `docs/recipes/examples/krall-bio-mercenary.recipe.json`).
+- **1,000-combo stock mixer sweep (observed run, 500 characters + 500 weapons, stock UT99/UT2004/UT3 only)**:
+  - Characters: **499/500 passed (99.8%)**, 1 height outlier (`2.96 m` > `2.95 m` threshold), zero crashes, zero missing textures, `Idle_Rest` present across all mixes, outward normal ratio min `0.9669` / avg `0.9947`.
+  - Weapons: **362/500 strict pass**, 98 flagged only informational `'plasma: the class draws no mesh (sprite or particle projectile)'` from procedural `PlasmaSphere`, 40 compact-aspect (`aspect < 1.5`), **0 crashes, 0 backwards barrels, 0 missing textures**, outward normal ratio min `0.9681` / avg `0.9974`.

@@ -240,6 +240,8 @@ More Unreal Engine character packs, trailers, and WIPs from **urPackage**:
 - **Steam:** [steamcommunity.com/id/urpackage](https://steamcommunity.com/id/urpackage)
 - **GitHub & Mod Hub:** [github.com/urpackage](https://github.com/urpackage) · [urpackage.net](https://urpackage.net/)
 
+urPackage is made by Jared Fisher (jf1shh). Contact: [urpackage@gmail.com](mailto:urpackage@gmail.com).
+
 ## License
 
 Copyright (C) 2026 Jared Fisher and Unrealizer contributors.

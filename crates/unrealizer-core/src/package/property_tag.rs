@@ -17,8 +17,7 @@
 //! `_config/prior-art.md`). UE1/UE2 are reported in some community
 //! documentation to instead use a packed single-byte type/size encoding;
 //! this implementation could not be verified against real UE1/UE2 package
-//! samples (none exist in `test-assets/` — see `shared/test-packages.md`),
-//! so the simpler, explicit-field encoding is used uniformly as a
+//! samples, so the simpler, explicit-field encoding is used uniformly as a
 //! best-effort assumption. This is the primary thing to validate first
 //! once real UE1/UE2 `.u`/`.utx` samples are available: a wrong encoding
 //! here would misread every property in those packages, though it fails

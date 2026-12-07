@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Canonical animation IR: raw, uncompressed per-bone keyframe tracks.
 //!
-//! Per `shared/conversion-rules.md`, animations are always decompressed to raw
+//! Animations are always decompressed to raw
 //! keyframes in IR; re-compression happens only when writing a target package.
 //! Tracks are **local** (parent-relative) transforms, matching Unreal's raw
 //! animation storage and glTF's node animation channels.

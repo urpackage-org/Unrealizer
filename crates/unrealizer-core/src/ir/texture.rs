@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Texture IR: the canonical form every engine texture reader produces and
 //! every exporter/serializer consumes. Textures are decoded to tightly-packed
-//! RGBA8 at the reader boundary (per `shared/conversion-rules.md`, source
+//! RGBA8 at the reader boundary (source
 //! codecs are always decoded before conversion), so the IR never carries
 //! engine-specific palettes or block-compressed payloads.
 

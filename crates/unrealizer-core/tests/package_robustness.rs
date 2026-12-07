@@ -5,7 +5,7 @@
 //! panics on truncated or corrupted input.
 //!
 //! Real `.u`/`.upk`/`.uasset` samples are not checked into `test-assets/`
-//! for UE2-5 yet (see `shared/test-packages.md`), so these fixtures are built
+//! for UE2-5 yet, so these fixtures are built
 //! in memory against the documented format layout — the same approach as
 //! `synthetic_packages.rs`.
 

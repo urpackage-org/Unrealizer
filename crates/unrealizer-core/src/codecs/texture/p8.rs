@@ -42,8 +42,7 @@ pub fn decode_p8(
 }
 
 /// Quantizes RGBA8 pixels to a 256-color palette (median-cut-style, via
-/// `color_quant`'s NeuQuant algorithm — see `shared/conversion-rules.md`
-/// "Any to P8"), returning `(indices, palette)`. Used when a target format
+/// `color_quant`'s NeuQuant algorithm), returning `(indices, palette)`. Used when a target format
 /// needs a P8 texture the source didn't provide.
 pub fn encode_p8(rgba8: &[u8], width: u32, height: u32) -> Result<(Vec<u8>, [[u8; 4]; 256])> {
     let expected = width as usize * height as usize * 4;

@@ -2,9 +2,8 @@
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! End-to-end tests against synthetic packages built to match the
 //! documented format layout. No real `.u`/`.upk`/`.uasset` samples exist in
-//! `test-assets/` yet (only UE1 `.3d` meshes and standalone textures — see
-//! `shared/test-packages.md`), so these fixtures are constructed directly
-//! against the parser's own documented format rather than sourced from real
+//! `test-assets/` yet (only UE1 `.3d` meshes and standalone textures),
+//! so these fixtures are constructed directly against the parser's own documented
 //! game data. They exercise the stage 01 audit criteria this repo defines:
 //! correct header/name/import/export parsing per engine generation, and no
 //! panics on truncated input.

@@ -435,9 +435,49 @@ fn skip_vertices(r: &mut PkgReader<'_>, count: usize, soft: bool) -> Result<()> 
 fn read_gpu_skin(r: &mut PkgReader<'_>) -> Result<Vec<LodVertex>> {
     let version = r.version;
     if version < 493 {
-        return Err(ParseError::Unsupported(format!(
-            "UE3 FSoftVertex3 GPU skin buffer (package version {version} < 493)"
-        )));
+        // Pre-493 UE3 serializes a BulkSerialize TArray<FSoftVertex3> instead
+        // of FSkeletalMeshVertexBuffer3 (UEViewer `UnMesh3.cpp`).
+        let num_uv_sets: usize = if version >= 709 { 4 } else { 1 };
+        let color_bytes: i32 = if version >= 710 { 4 } else { 0 };
+        let stride = 12 + 12 + (num_uv_sets as i32) * 8 + color_bytes + 8;
+        let count = read_bulk_count(r, stride)?;
+        let mut vertices =
+            Vec::with_capacity(safe_vec_capacity(count, r.remaining(), stride as usize));
+        for _ in 0..count {
+            let pos = r.read_fvector()?;
+            let _tangent = r.read_u32()?;
+            let _binormal = r.read_u32()?;
+            let normal = r.read_u32()?;
+            let mut uv = [0.0f32; 2];
+            for i in 0..num_uv_sets {
+                let (u, v) = (r.read_f32()?, r.read_f32()?);
+                if i == 0 {
+                    uv = [u, v];
+                }
+            }
+            if version >= 710 {
+                let _color = r.read_u32()?;
+            }
+            let mut bone_indices = [0u8; 4];
+            let mut bone_weights = [0u8; 4];
+            for b in &mut bone_indices {
+                *b = r.read_u8()?;
+            }
+            for w in &mut bone_weights {
+                *w = r.read_u8()?;
+            }
+            let influences = (0..4)
+                .filter(|&i| bone_weights[i] != 0)
+                .map(|i| (bone_indices[i], bone_weights[i]))
+                .collect();
+            vertices.push(LodVertex {
+                position: [pos.x, pos.y, pos.z],
+                normal: unpack_normal(normal),
+                uv,
+                influences,
+            });
+        }
+        return Ok(vertices);
     }
 
     let num_uv_sets = if version >= 709 { r.read_i32()? } else { 1 };
@@ -666,7 +706,7 @@ fn read_count(r: &mut PkgReader<'_>) -> Result<usize> {
 }
 
 fn checked_count(offset: u64, count: i32) -> Result<usize> {
-    if count < 0 || count > 100_000_000 {
+    if !(0..=100_000_000).contains(&count) {
         return Err(ParseError::InvalidData {
             offset,
             message: format!("implausible UE3 array count {count}"),
@@ -772,5 +812,30 @@ mod tests {
         assert!((v.x - 101.0).abs() < 1e-4);
         assert!((v.y - (-198.0)).abs() < 1e-4);
         assert!((v.z - 53.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn reads_pre_493_soft_vertex_gpu_skin_buffer() {
+        let pkg = test_pkg(490, false);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&40i32.to_le_bytes()); // BulkSerialize ElementSize (FSoftVertex3)
+        buf.extend_from_slice(&1i32.to_le_bytes()); // vertex count
+        for f in [1.0f32, 2.0, 3.0] {
+            buf.extend_from_slice(&f.to_le_bytes()); // pos
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes()); // tangent
+        buf.extend_from_slice(&0u32.to_le_bytes()); // binormal
+        buf.extend_from_slice(&0x00FF_8080u32.to_le_bytes()); // normal ~ (0, 0, +1)
+        buf.extend_from_slice(&0.25f32.to_le_bytes()); // u
+        buf.extend_from_slice(&0.75f32.to_le_bytes()); // v
+        buf.extend_from_slice(&[2, 5, 0, 0]); // bone indices
+        buf.extend_from_slice(&[200, 55, 0, 0]); // bone weights
+
+        let mut r = PkgReader::new(&buf, &pkg);
+        let verts = read_gpu_skin(&mut r).unwrap();
+        assert_eq!(verts.len(), 1);
+        assert_eq!(verts[0].position, [1.0, 2.0, 3.0]);
+        assert_eq!(verts[0].uv, [0.25, 0.75]);
+        assert_eq!(verts[0].influences, vec![(2, 200), (5, 55)]);
     }
 }

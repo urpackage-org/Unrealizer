@@ -118,15 +118,22 @@ impl Package {
     }
 
     /// True when this package matches a verified big-endian Xbox 360 UE3 title
-    /// allowlist (Gears of War 1 `v374`, UT3 `v514`, Gears of War 2 `v533..=575`,
-    /// Gears of War 3 `v719..=828`, Gears of War: Judgment `v845..=846` at
-    /// `licensee_version == 0`), avoiding PS3 packages (`v512` and intermediate
+    /// allowlist (Gears of War 1 `v373..=374`, UT3 `v514`, Gears of War 2
+    /// `v533..=575`, Gears of War 3 `v689/10` and `v719..=828`, Gears of War:
+    /// Judgment `v845..=846`), avoiding PS3 packages (`v512` and intermediate
     /// versions) whose linear textures would be mis-untiled.
     pub fn is_xbox360_ue3(&self) -> bool {
         self.reverse_bytes
             && self.header.generation == EngineGeneration::Ue3
-            && self.header.licensee_version == 0
-            && matches!(self.header.version, 374 | 514 | 533..=575 | 719..=828 | 845..=846)
+            && matches!(
+                (self.header.version, self.header.licensee_version),
+                (373..=374, 0)
+                    | (514, 0)
+                    | (533..=575, 0)
+                    | (689, 10)
+                    | (719..=828, 0)
+                    | (845..=846, 0)
+            )
     }
 
     /// Reads a package's bytes from disk. If `path` has a UE4/5-style
@@ -376,8 +383,12 @@ fn detect_whole_file_chunk_stream(data: &[u8]) -> Option<(Endianness, i32, [Comp
     let bsz_bytes: [u8; 4] = data[4..8].try_into().unwrap();
     let sum_bytes: [u8; 4] = data[12..16].try_into().unwrap();
     let pkg_tag = crate::package::header::PACKAGE_FILE_TAG;
+    let is_block_or_double_tag = |raw: [u8; 4], from: fn([u8; 4]) -> u32| {
+        let v = from(raw);
+        v == pkg_tag || matches!(v, 0x10000 | 0x20000)
+    };
     if u32::from_be_bytes(tag_bytes) == pkg_tag
-        && matches!(u32::from_be_bytes(bsz_bytes), 0x10000 | 0x20000)
+        && is_block_or_double_tag(bsz_bytes, u32::from_be_bytes)
     {
         return Some((
             Endianness::Big,
@@ -390,7 +401,7 @@ fn detect_whole_file_chunk_stream(data: &[u8]) -> Option<(Endianness, i32, [Comp
         ));
     }
     if u32::from_le_bytes(tag_bytes) == pkg_tag
-        && matches!(u32::from_le_bytes(bsz_bytes), 0x10000 | 0x20000)
+        && is_block_or_double_tag(bsz_bytes, u32::from_le_bytes)
     {
         return Some((
             Endianness::Little,
@@ -639,5 +650,53 @@ pub(crate) mod tests {
             assert_eq!(parsed.reverse_bytes, big_endian);
             assert_eq!(parsed.header.version, 512);
         }
+    }
+
+    #[test]
+    fn decompress_if_compressed_unwraps_double_tag_chunk_stream_and_matches_x360_versions() {
+        use crate::package::header::PACKAGE_FILE_TAG;
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        // Inner BE v373/0 Xbox 360 package wrapped in LE double-tag stream.
+        let mut inner = Vec::new();
+        inner.extend_from_slice(&PACKAGE_FILE_TAG.to_be_bytes());
+        inner.extend_from_slice(&373u32.to_be_bytes());
+        inner.extend_from_slice(&64i32.to_be_bytes());
+        inner.extend_from_slice(&0i32.to_be_bytes());
+        inner.extend_from_slice(&0u32.to_be_bytes());
+        inner.extend_from_slice(&0i32.to_be_bytes());
+        inner.extend_from_slice(&64i32.to_be_bytes());
+        inner.extend_from_slice(&0i32.to_be_bytes());
+        inner.extend_from_slice(&64i32.to_be_bytes());
+        inner.extend_from_slice(&0i32.to_be_bytes());
+        inner.extend_from_slice(&64i32.to_be_bytes());
+
+        let mut zw = ZlibEncoder::new(Vec::new(), Compression::fast());
+        zw.write_all(&inner).unwrap();
+        let zbytes = zw.finish().unwrap();
+
+        let mut wrapped = Vec::new();
+        wrapped.extend_from_slice(&PACKAGE_FILE_TAG.to_le_bytes());
+        wrapped.extend_from_slice(&PACKAGE_FILE_TAG.to_le_bytes()); // Gears 1 Xbox 360 double tag
+        wrapped.extend_from_slice(&(zbytes.len() as i32).to_le_bytes());
+        wrapped.extend_from_slice(&(inner.len() as i32).to_le_bytes());
+        wrapped.extend_from_slice(&(zbytes.len() as i32).to_le_bytes());
+        wrapped.extend_from_slice(&(inner.len() as i32).to_le_bytes());
+        wrapped.extend_from_slice(&zbytes);
+
+        let uncompressed = Package::decompress_if_compressed(wrapped).unwrap();
+        let parsed = Package::parse(&uncompressed).unwrap();
+        assert!(parsed.reverse_bytes);
+        assert_eq!(parsed.header.version, 373);
+        assert!(parsed.is_xbox360_ue3());
+
+        let mut p689 = parsed.clone();
+        p689.header.version = 689;
+        p689.header.licensee_version = 10;
+        assert!(p689.is_xbox360_ue3());
+        p689.header.licensee_version = 0;
+        assert!(!p689.is_xbox360_ue3());
     }
 }

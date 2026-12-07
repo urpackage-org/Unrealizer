@@ -99,6 +99,7 @@ pub fn read_export_table(
             // super values fit in int16), and from 150 `PackageIndex` is int16.
             let int32 = header.uses_int32_indices();
             let int16_outer = header.uses_int16_package_index();
+            let proto_ue3 = header.is_early_ue3_proto();
             let index = |r: &mut BinaryReader| -> Result<i32> {
                 if int32 {
                     r.read_i32()
@@ -106,11 +107,13 @@ pub fn read_export_table(
                     read_compact_index(r)
                 }
             };
-            // Early UE1 (`version < 55`, e.g. Unreal 0.88/0.99 v35..v42) omits
+            // Early UE1 (`version < 54`, e.g. Unreal 0.88/0.99 v35..v42) omits
             // the int32 `PackageIndex` (`outer`) field.
-            let pre_outer_ver = header.generation == EngineGeneration::Ue1 && header.version < 55;
+            let pre_outer_ver = header.generation == EngineGeneration::Ue1 && header.version < 54;
             for _ in 0..count {
-                let (class, super_field) = if int32 {
+                let (class, super_field) = if proto_ue3 {
+                    (r.read_i32()?, r.read_i32()?)
+                } else if int32 {
                     (r.read_i32()? as i16 as i32, r.read_i32()? as i16 as i32)
                 } else {
                     (read_compact_index(r)?, read_compact_index(r)?)
@@ -136,11 +139,21 @@ pub fn read_export_table(
                     })?;
                 let flags = r.read_u32()? as u64;
                 let serial_size = index(r)? as i64;
-                let serial_offset = if serial_size != 0 {
+                let serial_offset = if proto_ue3 || serial_size != 0 {
                     index(r)? as i64
                 } else {
                     0
                 };
+                if proto_ue3 {
+                    let cmap = r.read_i32()?;
+                    if !(0..=65_536).contains(&cmap) {
+                        return Err(crate::error::ParseError::InvalidData {
+                            offset: r.position(),
+                            message: format!("implausible early UE3 ComponentMap count {cmap}"),
+                        });
+                    }
+                    r.skip((cmap as usize) * 8)?;
+                }
 
                 exports.push(ExportEntry {
                     class,

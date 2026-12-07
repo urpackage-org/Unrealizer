@@ -145,6 +145,22 @@ pub fn read_property_list_ue4(
     r: &mut BinaryReader,
     names: &[NameTableEntry],
 ) -> Result<Vec<PropertyTag>> {
+    read_property_list_ue4_versioned(r, names, 522)
+}
+
+/// Version-aware UE4 property tag reader supporting early UE4 (< 4.12) packages
+/// where struct GUIDs (`< 441`), array inner tags (`< 282`), property GUIDs
+/// (`< 503`), and set/map tags (`< 509`) were not yet serialized.
+pub fn read_property_list_ue4_versioned(
+    r: &mut BinaryReader,
+    names: &[NameTableEntry],
+    file_version_ue4: i32,
+) -> Result<Vec<PropertyTag>> {
+    const VER_UE4_ARRAY_PROPERTY_INNER_TAGS: i32 = 282;
+    const VER_UE4_STRUCT_GUID_IN_PROPERTY_TAG: i32 = 441;
+    const VER_UE4_PROPERTY_GUID_IN_PROPERTY_TAG: i32 = 503;
+    const VER_UE4_PROPERTY_TAG_SET_MAP_SUPPORT: i32 = 509;
+
     let mut tags = Vec::new();
     loop {
         let name = read_fname_ue4(r, names)?;
@@ -162,7 +178,9 @@ pub fn read_property_list_ue4(
         match prop_type.as_str() {
             "StructProperty" => {
                 struct_name = Some(read_fname_ue4(r, names)?);
-                let _struct_guid = FGuid::read(r)?;
+                if file_version_ue4 >= VER_UE4_STRUCT_GUID_IN_PROPERTY_TAG {
+                    let _struct_guid = FGuid::read(r)?;
+                }
             }
             "BoolProperty" => {
                 bool_value = r.read_u8()? != 0;
@@ -170,10 +188,13 @@ pub fn read_property_list_ue4(
             "ByteProperty" | "EnumProperty" => {
                 enum_name = Some(read_fname_ue4(r, names)?);
             }
-            "ArrayProperty" | "SetProperty" => {
+            "ArrayProperty" if file_version_ue4 >= VER_UE4_ARRAY_PROPERTY_INNER_TAGS => {
                 let _inner_type = read_fname_ue4(r, names)?;
             }
-            "MapProperty" => {
+            "SetProperty" if file_version_ue4 >= VER_UE4_PROPERTY_TAG_SET_MAP_SUPPORT => {
+                let _inner_type = read_fname_ue4(r, names)?;
+            }
+            "MapProperty" if file_version_ue4 >= VER_UE4_PROPERTY_TAG_SET_MAP_SUPPORT => {
                 let _key_type = read_fname_ue4(r, names)?;
                 let _value_type = read_fname_ue4(r, names)?;
             }
@@ -183,7 +204,8 @@ pub fn read_property_list_ue4(
             _ => {}
         }
 
-        let has_property_guid = r.read_u8()? != 0;
+        let has_property_guid =
+            file_version_ue4 >= VER_UE4_PROPERTY_GUID_IN_PROPERTY_TAG && r.read_u8()? != 0;
         if has_property_guid {
             let _property_guid = FGuid::read(r)?;
         }
@@ -419,6 +441,76 @@ mod tests {
         assert_eq!(tags[0].struct_name.as_deref(), Some("Vector"));
         assert_eq!(tags[1].enum_name.as_deref(), Some("ETextureFormat"));
         assert_eq!(tags[1].as_byte(), Some(7));
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn ue4_property_list_versioned_respects_struct_and_property_guid_gates() {
+        // 0=Location 1=StructProperty 2=Vector 3=Size 4=IntProperty 5=None
+        let ns = names(&[
+            "Location",
+            "StructProperty",
+            "Vector",
+            "Size",
+            "IntProperty",
+            "None",
+        ]);
+
+        // Pre-441 (e.g. UE4.7 = 434): neither StructGuid nor HasPropertyGuid.
+        let mut w = BinaryWriter::new();
+        for (idx, val) in [(0, 0), (1, 0), (12, 0)] {
+            w.write_i32(idx);
+            w.write_i32(val);
+        }
+        // rewrite properly: name, type, size, array_index, struct_name, payload
+        let _ = w.into_bytes();
+        let build_stream = |struct_guid: bool, prop_guid: bool| -> Vec<u8> {
+            let mut bw = BinaryWriter::new();
+            bw.write_i32(0);
+            bw.write_i32(0); // Location
+            bw.write_i32(1);
+            bw.write_i32(0); // StructProperty
+            bw.write_i32(12);
+            bw.write_i32(0);
+            bw.write_i32(2);
+            bw.write_i32(0); // Vector
+            if struct_guid {
+                FGuid::default().write(&mut bw);
+            }
+            if prop_guid {
+                bw.write_u8(0);
+            }
+            bw.write_bytes(&[0x11u8; 12]);
+
+            bw.write_i32(3);
+            bw.write_i32(0); // Size
+            bw.write_i32(4);
+            bw.write_i32(0); // IntProperty
+            bw.write_i32(4);
+            bw.write_i32(0);
+            if prop_guid {
+                bw.write_u8(0);
+            }
+            bw.write_i32(99);
+
+            bw.write_i32(5);
+            bw.write_i32(0); // None
+            bw.into_bytes()
+        };
+
+        let bytes_434 = build_stream(false, false);
+        let mut r = BinaryReader::new(&bytes_434);
+        let tags = read_property_list_ue4_versioned(&mut r, &ns, 434).unwrap();
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags[1].as_i32(), Some(99));
+        assert_eq!(r.remaining(), 0);
+
+        // 441..502 (e.g. UE4.8 = 451 / UE4.9 = 482): StructGuid present, no HasPropertyGuid.
+        let bytes_482 = build_stream(true, false);
+        let mut r = BinaryReader::new(&bytes_482);
+        let tags = read_property_list_ue4_versioned(&mut r, &ns, 482).unwrap();
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags[1].as_i32(), Some(99));
         assert_eq!(r.remaining(), 0);
     }
 }

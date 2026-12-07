@@ -27,7 +27,9 @@ pub use object_ref::ObjectRef;
 #[cfg(test)]
 pub use package_file::tests::build_minimal_ue1_package;
 pub use package_file::Package;
-pub use property_tag::{read_property_list, read_property_list_ue4, PropertyTag};
+pub use property_tag::{
+    read_property_list, read_property_list_ue4, read_property_list_ue4_versioned, PropertyTag,
+};
 
 use std::path::Path;
 

@@ -130,17 +130,24 @@ fn read_frames(anim: &[u8], vertex_count: usize) -> Result<Vec<Vec<[f32; 3]>>> {
     if vertex_count == 0 {
         return Ok(Vec::new());
     }
-    // Frame size is a multiple of the base-vertex count; the per-vertex stride
-    // distinguishes the two historical encodings.
-    let stride = frame_size / vertex_count;
-    if frame_size % vertex_count != 0 || (stride != 4 && stride != 8) {
+    // Frame size is at least `vertex_count * stride` (4 = Unreal packed,
+    // 8 = Ion Storm int16); early builds like 0864v pad frames up to a power-of-2
+    // boundary (e.g. 254 * 4 = 1016 padded to 1024).
+    let (stride, frame_pad) = if frame_size == vertex_count * 8 {
+        (8usize, 0usize)
+    } else if frame_size >= vertex_count * 4
+        && frame_size < vertex_count * 8
+        && (frame_size - vertex_count * 4) <= 64
+    {
+        (4usize, frame_size - vertex_count * 4)
+    } else {
         return Err(ParseError::InvalidData {
             offset: ANIM_HEADER_SIZE as u64,
             message: format!(
                 "unrecognized UE1 vertex-mesh animation frame size {frame_size} for {vertex_count} vertices"
             ),
         });
-    }
+    };
 
     let mut frames = Vec::with_capacity(
         frame_count
@@ -160,6 +167,9 @@ fn read_frames(anim: &[u8], vertex_count: usize) -> Result<Vec<Vec<[f32; 3]>>> {
                 [x, y, z]
             };
             positions.push(position);
+        }
+        if frame_pad > 0 {
+            r.skip(frame_pad)?;
         }
         frames.push(positions);
     }
@@ -253,4 +263,34 @@ fn build_mesh(polys: Vec<RawPolygon>, frames: Vec<Vec<[f32; 3]>>) -> IrSkeletalM
     }
 
     mesh
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_padded_frame_size_like_0864v_krall() {
+        // 1 poly, 3 verts; frame_size = 16 (3 * 4 = 12 bytes data + 4 bytes alignment pad,
+        // avoiding 3 * 8 = 24 bytes so the 4-byte padded path runs rather than Deus Ex 8-byte).
+        let mut data = Vec::new();
+        data.extend_from_slice(&1u16.to_le_bytes()); // poly_count
+        data.extend_from_slice(&3u16.to_le_bytes()); // vertex_count
+        data.extend_from_slice(&[0u8; DATA_HEADER_SIZE - 4]);
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&1u16.to_le_bytes());
+        data.extend_from_slice(&2u16.to_le_bytes());
+        data.extend_from_slice(&[0u8; 10]); // flags + uvs + tex
+
+        let mut anim = Vec::new();
+        anim.extend_from_slice(&2u16.to_le_bytes()); // 2 frames
+        anim.extend_from_slice(&16u16.to_le_bytes()); // padded frame_size
+        anim.extend_from_slice(&0x0000_0008u32.to_le_bytes()); // non-zero packed frame 0 vert 0
+        anim.extend_from_slice(&[0u8; 28]);
+
+        let mesh = read_vertex_mesh(&data, &anim).unwrap();
+        assert_eq!(mesh.vertices.len(), 3);
+        assert_ne!(mesh.vertices[0].position[0], 0.0);
+        assert_eq!(mesh.morph_targets.len(), 1);
+    }
 }

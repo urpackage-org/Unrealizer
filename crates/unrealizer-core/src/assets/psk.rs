@@ -1,0 +1,736 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
+//! ActorX `.psk` (skeletal mesh) and `.psa` (skeletal animation) importers.
+//!
+//! Layout mirrors [`crate::export::psk`] and [`crate::export::psa`]
+//! (UEViewer `Exporters/ExportPsk.cpp` / `Psk.h`): 32-byte chunk headers
+//! (`20`-byte id, `type_flag`, `elem_size`, `elem_count`) followed by packed
+//! little-endian records, with Y-axis un-mirroring (`y -> -y` on positions
+//! and translations, `qy/qw -> -qy/-qw` on rotations) and CW-to-CCW face
+//! corner un-swapping (`[w0, w1, w2]` -> `[w1, w0, w2]`).
+
+use std::collections::HashMap;
+
+use crate::binary::BinaryReader;
+use crate::error::{ParseError, Result};
+use crate::ir::{
+    IrAnimSequence, IrBone, IrBoneTrack, IrInfluence, IrMeshMaterial, IrMeshSection,
+    IrSkeletalMesh, IrSkeleton, IrVertex,
+};
+
+const MAX_CHUNK_ITEMS: usize = 16_000_000;
+
+/// Summary of an ActorX `.psk` file for `scan` / diagnostics.
+#[derive(Debug, Clone)]
+pub struct PskSummary {
+    pub point_count: usize,
+    pub wedge_count: usize,
+    pub face_count: usize,
+    pub bone_count: usize,
+    pub materials: Vec<String>,
+}
+
+/// Summary of an ActorX `.psa` file for `scan` / diagnostics.
+#[derive(Debug, Clone)]
+pub struct PsaSummary {
+    pub bone_count: usize,
+    pub sequences: Vec<(String, i32, f32)>,
+}
+
+struct Chunk<'a> {
+    id: String,
+    elem_size: usize,
+    elem_count: usize,
+    data: &'a [u8],
+}
+
+fn read_chunks(bytes: &[u8]) -> Result<Vec<Chunk<'_>>> {
+    let mut r = BinaryReader::new(bytes);
+    let mut chunks = Vec::new();
+    while r.remaining() > 0 {
+        if r.remaining() < 32 {
+            if chunks.is_empty() {
+                return Err(ParseError::UnexpectedEof {
+                    offset: r.position(),
+                    needed: 32,
+                    available: r.remaining(),
+                });
+            }
+            break;
+        }
+        let off = r.position();
+        let raw_id = r.read_bytes(20)?;
+        let id = read_fixed_name(raw_id);
+        let _type_flag = r.read_u32()?;
+        let raw_size = r.read_i32()?;
+        let raw_count = r.read_i32()?;
+        if raw_size < 0 || raw_count < 0 || raw_count as usize > MAX_CHUNK_ITEMS {
+            return Err(ParseError::InvalidData {
+                offset: off,
+                message: format!(
+                    "implausible ActorX chunk `{id}` geometry ({raw_count} x {raw_size})"
+                ),
+            });
+        }
+        let elem_size = raw_size as usize;
+        let elem_count = raw_count as usize;
+        let total = elem_size
+            .checked_mul(elem_count)
+            .ok_or_else(|| ParseError::InvalidData {
+                offset: off,
+                message: format!("ActorX chunk `{id}` byte length overflows"),
+            })?;
+        let data = r.read_bytes(total)?;
+        chunks.push(Chunk {
+            id,
+            elem_size,
+            elem_count,
+            data,
+        });
+    }
+    Ok(chunks)
+}
+
+fn read_fixed_name(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).trim().to_string()
+}
+
+fn find_chunk<'a>(chunks: &'a [Chunk<'a>], id: &str) -> Option<&'a Chunk<'a>> {
+    chunks.iter().find(|c| c.id == id)
+}
+
+fn read_bones_chunk(chunk: &Chunk<'_>) -> Result<IrSkeleton> {
+    if chunk.elem_size < 120 {
+        return Err(ParseError::InvalidData {
+            offset: 0,
+            message: format!(
+                "ActorX bone chunk `{}` element size {} < 120",
+                chunk.id, chunk.elem_size
+            ),
+        });
+    }
+    let mut skel = IrSkeleton::new();
+    for i in 0..chunk.elem_count {
+        let rec = &chunk.data[i * chunk.elem_size..(i + 1) * chunk.elem_size];
+        let mut r = BinaryReader::new(rec);
+        let name = read_fixed_name(r.read_bytes(64)?);
+        let _flags = r.read_u32()?;
+        let _num_children = r.read_i32()?;
+        let parent_raw = r.read_i32()?;
+        let q = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
+        let t = [r.read_f32()?, r.read_f32()?, r.read_f32()?];
+
+        let parent = if i == 0 {
+            -1
+        } else if parent_raw >= 0 && (parent_raw as usize) < i {
+            parent_raw
+        } else {
+            0
+        };
+
+        let mut bone = IrBone::new(name, parent);
+        bone.bind_rotation = [q[0], -q[1], q[2], -q[3]];
+        bone.bind_translation = [t[0], -t[1], t[2]];
+        skel.add_bone(bone);
+    }
+    Ok(skel)
+}
+
+/// Inspect an ActorX `.psk` file without constructing a full mesh.
+pub fn inspect_psk(data: &[u8]) -> Result<PskSummary> {
+    let chunks = read_chunks(data)?;
+    if chunks.first().map(|c| c.id.as_str()) != Some("ACTRHEAD") {
+        return Err(ParseError::InvalidData {
+            offset: 0,
+            message: "missing ACTRHEAD header in .psk file".into(),
+        });
+    }
+    let point_count = find_chunk(&chunks, "PNTS0000").map_or(0, |c| c.elem_count);
+    let wedge_count = find_chunk(&chunks, "VTXW0000").map_or(0, |c| c.elem_count);
+    let face_count = find_chunk(&chunks, "FACE3200")
+        .or_else(|| find_chunk(&chunks, "FACE0000"))
+        .map_or(0, |c| c.elem_count);
+    let bone_count = find_chunk(&chunks, "REFSKELT").map_or(0, |c| c.elem_count);
+    let mut materials = Vec::new();
+    if let Some(matt) = find_chunk(&chunks, "MATT0000") {
+        if matt.elem_size >= 64 {
+            for i in 0..matt.elem_count {
+                let rec = &matt.data[i * matt.elem_size..];
+                materials.push(read_fixed_name(&rec[..64]));
+            }
+        }
+    }
+    Ok(PskSummary {
+        point_count,
+        wedge_count,
+        face_count,
+        bone_count,
+        materials,
+    })
+}
+
+/// Inspect an ActorX `.psa` animation archive.
+pub fn inspect_psa(data: &[u8]) -> Result<PsaSummary> {
+    let chunks = read_chunks(data)?;
+    if chunks.first().map(|c| c.id.as_str()) != Some("ANIMHEAD") {
+        return Err(ParseError::InvalidData {
+            offset: 0,
+            message: "missing ANIMHEAD header in .psa file".into(),
+        });
+    }
+    let bone_count = find_chunk(&chunks, "BONENAMES").map_or(0, |c| c.elem_count);
+    let mut sequences = Vec::new();
+    if let Some(info) = find_chunk(&chunks, "ANIMINFO") {
+        if info.elem_size >= 168 {
+            for i in 0..info.elem_count {
+                let rec = &info.data[i * info.elem_size..(i + 1) * info.elem_size];
+                let mut r = BinaryReader::new(rec);
+                let name = read_fixed_name(r.read_bytes(64)?);
+                let _group = r.read_bytes(64)?;
+                r.skip(24)?; // TotalBones, RootInclude, KeyComp, KeyQuotum, KeyReduction, TrackTime
+                let rate = r.read_f32()?;
+                r.skip(8)?; // StartBone, FirstRawFrame
+                let num_frames = r.read_i32()?;
+                sequences.push((name, num_frames, rate));
+            }
+        }
+    }
+    Ok(PsaSummary {
+        bone_count,
+        sequences,
+    })
+}
+
+/// Read an ActorX `.psk` skeletal mesh into [`IrSkeletalMesh`].
+pub fn read_psk(name: &str, data: &[u8]) -> Result<IrSkeletalMesh> {
+    let chunks = read_chunks(data)?;
+    if chunks.first().map(|c| c.id.as_str()) != Some("ACTRHEAD") {
+        return Err(ParseError::InvalidData {
+            offset: 0,
+            message: "missing ACTRHEAD header in .psk file".into(),
+        });
+    }
+
+    let pnts = find_chunk(&chunks, "PNTS0000").ok_or_else(|| ParseError::InvalidData {
+        offset: 0,
+        message: "missing PNTS0000 chunk in .psk file".into(),
+    })?;
+    if pnts.elem_size < 12 {
+        return Err(ParseError::InvalidData {
+            offset: 0,
+            message: format!("PNTS0000 element size {} < 12", pnts.elem_size),
+        });
+    }
+    let mut points = Vec::with_capacity(pnts.elem_count);
+    for i in 0..pnts.elem_count {
+        let mut r = BinaryReader::new(&pnts.data[i * pnts.elem_size..]);
+        let x = r.read_f32()?;
+        let y = r.read_f32()?;
+        let z = r.read_f32()?;
+        points.push([x, -y, z]);
+    }
+
+    let vtxw = find_chunk(&chunks, "VTXW0000").ok_or_else(|| ParseError::InvalidData {
+        offset: 0,
+        message: "missing VTXW0000 chunk in .psk file".into(),
+    })?;
+    if vtxw.elem_size < 16 {
+        return Err(ParseError::InvalidData {
+            offset: 0,
+            message: format!("VTXW0000 element size {} < 16", vtxw.elem_size),
+        });
+    }
+    struct Wedge {
+        point_idx: usize,
+        uv: [f32; 2],
+    }
+    let mut wedges = Vec::with_capacity(vtxw.elem_count);
+    let u16_point_index = points.len() <= 65_536;
+    for i in 0..vtxw.elem_count {
+        let mut r = BinaryReader::new(&vtxw.data[i * vtxw.elem_size..]);
+        let point_idx = if u16_point_index {
+            let p = r.read_u16()? as usize;
+            r.skip(2)?; // original ActorX VVertex pads uint16 PointIndex with 2 uninitialized bytes
+            p
+        } else {
+            r.read_u32()? as usize
+        };
+        if point_idx >= points.len() {
+            return Err(ParseError::IndexOutOfRange {
+                offset: 0,
+                index: point_idx as i64,
+                len: points.len(),
+            });
+        }
+        let u = r.read_f32()?;
+        let v = r.read_f32()?;
+        wedges.push(Wedge {
+            point_idx,
+            uv: [u, v],
+        });
+    }
+
+    let (faces_chunk, wide_indices) = if let Some(c) = find_chunk(&chunks, "FACE3200") {
+        (c, true)
+    } else if let Some(c) = find_chunk(&chunks, "FACE0000") {
+        (c, false)
+    } else {
+        return Err(ParseError::InvalidData {
+            offset: 0,
+            message: "missing FACE0000/FACE3200 chunk in .psk file".into(),
+        });
+    };
+    let min_face_size = if wide_indices { 18 } else { 12 };
+    if faces_chunk.elem_size < min_face_size {
+        return Err(ParseError::InvalidData {
+            offset: 0,
+            message: format!(
+                "{} element size {} < {min_face_size}",
+                faces_chunk.id, faces_chunk.elem_size
+            ),
+        });
+    }
+
+    let mut tris_by_mat: HashMap<u8, Vec<[u32; 3]>> = HashMap::new();
+    let mut max_mat_index = 0usize;
+    for i in 0..faces_chunk.elem_count {
+        let mut r = BinaryReader::new(&faces_chunk.data[i * faces_chunk.elem_size..]);
+        let w0 = if wide_indices {
+            r.read_u32()?
+        } else {
+            r.read_u16()? as u32
+        };
+        let w1 = if wide_indices {
+            r.read_u32()?
+        } else {
+            r.read_u16()? as u32
+        };
+        let w2 = if wide_indices {
+            r.read_u32()?
+        } else {
+            r.read_u16()? as u32
+        };
+        for w in [w0, w1, w2] {
+            if (w as usize) >= wedges.len() {
+                return Err(ParseError::IndexOutOfRange {
+                    offset: 0,
+                    index: w as i64,
+                    len: wedges.len(),
+                });
+            }
+        }
+        let mat_index = r.read_u8()?;
+        max_mat_index = max_mat_index.max(mat_index as usize + 1);
+        // PSK swaps the first two wedge corners relative to CCW IR.
+        tris_by_mat.entry(mat_index).or_default().push([w1, w0, w2]);
+    }
+
+    let skeleton = match find_chunk(&chunks, "REFSKELT") {
+        Some(c) => read_bones_chunk(c)?,
+        None => IrSkeleton::new(),
+    };
+    let bone_count = skeleton.bones.len();
+
+    let mut point_weights = vec![Vec::<IrInfluence>::new(); points.len()];
+    if let Some(raw_weights) = find_chunk(&chunks, "RAWWEIGHTS") {
+        if raw_weights.elem_size < 12 {
+            return Err(ParseError::InvalidData {
+                offset: 0,
+                message: format!("RAWWEIGHTS element size {} < 12", raw_weights.elem_size),
+            });
+        }
+        for i in 0..raw_weights.elem_count {
+            let mut r = BinaryReader::new(&raw_weights.data[i * raw_weights.elem_size..]);
+            let weight = r.read_f32()?;
+            let point_idx = r.read_i32()?;
+            let bone_idx = r.read_i32()?;
+            if !weight.is_finite() || weight <= 0.0 {
+                continue;
+            }
+            let Ok(p) = usize::try_from(point_idx) else {
+                continue;
+            };
+            let Ok(b) = u32::try_from(bone_idx) else {
+                continue;
+            };
+            if p < points.len() && (b as usize) < bone_count {
+                point_weights[p].push(IrInfluence { bone: b, weight });
+            }
+        }
+        for infs in &mut point_weights {
+            infs.sort_by(|a, b| b.weight.total_cmp(&a.weight));
+            infs.truncate(8);
+            let total: f32 = infs.iter().map(|i| i.weight).sum();
+            if total > 0.0 {
+                for inf in infs.iter_mut() {
+                    inf.weight /= total;
+                }
+            }
+        }
+    }
+
+    let mut mesh = IrSkeletalMesh::new(name);
+    mesh.skeleton = skeleton;
+
+    for w in &wedges {
+        let mut v = IrVertex::new(points[w.point_idx], w.uv);
+        v.influences = point_weights[w.point_idx].clone();
+        mesh.add_vertex(v);
+    }
+
+    let mut mat_keys: Vec<u8> = tris_by_mat.keys().copied().collect();
+    mat_keys.sort_unstable();
+    for mat_idx in mat_keys {
+        let first_index = mesh.indices.len() as u32;
+        let tris = &tris_by_mat[&mat_idx];
+        for &[a, b, c] in tris {
+            mesh.indices.extend_from_slice(&[a, b, c]);
+        }
+        mesh.sections.push(IrMeshSection {
+            material_index: mat_idx as i32,
+            first_index,
+            index_count: (tris.len() * 3) as u32,
+        });
+    }
+
+    compute_smooth_normals(&mut mesh);
+
+    if let Some(matt) = find_chunk(&chunks, "MATT0000") {
+        if matt.elem_size < 88 {
+            return Err(ParseError::InvalidData {
+                offset: 0,
+                message: format!("MATT0000 element size {} < 88", matt.elem_size),
+            });
+        }
+        let slot_count = matt.elem_count.max(max_mat_index);
+        for i in 0..slot_count {
+            if i < matt.elem_count {
+                let mut r = BinaryReader::new(&matt.data[i * matt.elem_size..]);
+                let _mat_name = read_fixed_name(r.read_bytes(64)?);
+                let _tex_index = r.read_i32()?;
+                let poly_flags = r.read_u32()?;
+                mesh.materials.push(IrMeshMaterial {
+                    skin_index: i as i32,
+                    poly_flags,
+                    ..Default::default()
+                });
+            } else {
+                mesh.materials.push(IrMeshMaterial {
+                    skin_index: i as i32,
+                    ..Default::default()
+                });
+            }
+        }
+    } else {
+        for i in 0..max_mat_index.max(1) {
+            mesh.materials.push(IrMeshMaterial {
+                skin_index: i as i32,
+                ..Default::default()
+            });
+        }
+    }
+
+    Ok(mesh)
+}
+
+fn compute_smooth_normals(mesh: &mut IrSkeletalMesh) {
+    let mut acc = vec![[0.0f32; 3]; mesh.vertices.len()];
+    for tri in mesh.indices.as_chunks::<3>().0 {
+        let [a, b, c] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+        let (pa, pb, pc) = (
+            mesh.vertices[a].position,
+            mesh.vertices[b].position,
+            mesh.vertices[c].position,
+        );
+        let e1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+        let e2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+        let n = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        for idx in [a, b, c] {
+            acc[idx][0] += n[0];
+            acc[idx][1] += n[1];
+            acc[idx][2] += n[2];
+        }
+    }
+    for (v, n) in mesh.vertices.iter_mut().zip(acc) {
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        v.normal = if len > 1e-8 {
+            [n[0] / len, n[1] / len, n[2] / len]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+    }
+}
+
+/// Read an ActorX `.psa` animation archive, remapping tracks onto
+/// `target_skeleton` by bone name if given.
+pub fn read_psa(
+    data: &[u8],
+    target_skeleton: Option<&IrSkeleton>,
+) -> Result<(IrSkeleton, Vec<IrAnimSequence>)> {
+    let chunks = read_chunks(data)?;
+    if chunks.first().map(|c| c.id.as_str()) != Some("ANIMHEAD") {
+        return Err(ParseError::InvalidData {
+            offset: 0,
+            message: "missing ANIMHEAD header in .psa file".into(),
+        });
+    }
+    let bones_chunk = find_chunk(&chunks, "BONENAMES").ok_or_else(|| ParseError::InvalidData {
+        offset: 0,
+        message: "missing BONENAMES chunk in .psa file".into(),
+    })?;
+    let psa_skel = read_bones_chunk(bones_chunk)?;
+
+    let info_chunk = find_chunk(&chunks, "ANIMINFO").ok_or_else(|| ParseError::InvalidData {
+        offset: 0,
+        message: "missing ANIMINFO chunk in .psa file".into(),
+    })?;
+    if info_chunk.elem_size < 168 {
+        return Err(ParseError::InvalidData {
+            offset: 0,
+            message: format!("ANIMINFO element size {} < 168", info_chunk.elem_size),
+        });
+    }
+
+    let keys_chunk = find_chunk(&chunks, "ANIMKEYS").ok_or_else(|| ParseError::InvalidData {
+        offset: 0,
+        message: "missing ANIMKEYS chunk in .psa file".into(),
+    })?;
+    if keys_chunk.elem_size < 32 {
+        return Err(ParseError::InvalidData {
+            offset: 0,
+            message: format!("ANIMKEYS element size {} < 32", keys_chunk.elem_size),
+        });
+    }
+
+    let mut keys = Vec::with_capacity(keys_chunk.elem_count);
+    for i in 0..keys_chunk.elem_count {
+        let mut r = BinaryReader::new(&keys_chunk.data[i * keys_chunk.elem_size..]);
+        let p = [r.read_f32()?, r.read_f32()?, r.read_f32()?];
+        let q = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
+        let _time = r.read_f32()?;
+        keys.push(([p[0], -p[1], p[2]], [q[0], -q[1], q[2], -q[3]]));
+    }
+
+    let bone_map: Vec<Option<usize>> = match target_skeleton {
+        Some(target) => psa_skel
+            .bones
+            .iter()
+            .map(|b| target.bone_index(&b.name))
+            .collect(),
+        None => (0..psa_skel.bones.len()).map(Some).collect(),
+    };
+
+    let mut sequences = Vec::with_capacity(info_chunk.elem_count);
+    for i in 0..info_chunk.elem_count {
+        let mut r = BinaryReader::new(&info_chunk.data[i * info_chunk.elem_size..]);
+        let name = read_fixed_name(r.read_bytes(64)?);
+        let _group = r.read_bytes(64)?;
+        let total_bones = r.read_i32()?.max(0) as usize;
+        let _root_include = r.read_i32()?;
+        let _comp_style = r.read_i32()?;
+        let _key_quotum = r.read_i32()?;
+        let _key_reduction = r.read_f32()?;
+        let _track_time = r.read_f32()?;
+        let raw_rate = r.read_f32()?;
+        let rate = if raw_rate.is_finite() && raw_rate > 0.001 {
+            raw_rate
+        } else {
+            30.0
+        };
+        let _start_bone = r.read_i32()?;
+        let first_raw_frame = r.read_i32()?.max(0) as usize;
+        let num_raw_frames = r.read_i32()?.max(0) as usize;
+
+        if total_bones == 0 || num_raw_frames == 0 {
+            continue;
+        }
+        let stride = total_bones;
+        let bone_limit = stride.min(bone_map.len());
+        let max_frames = keys
+            .len()
+            .checked_div(stride)
+            .unwrap_or(0)
+            .saturating_sub(first_raw_frame);
+        let frame_count = num_raw_frames.min(max_frames);
+        let mut track_map: HashMap<usize, IrBoneTrack> = HashMap::new();
+        for f in 0..frame_count {
+            let Some(frame_idx) = first_raw_frame.checked_add(f) else {
+                break;
+            };
+            let Some(frame_base) = frame_idx.checked_mul(stride) else {
+                break;
+            };
+            if frame_base >= keys.len() {
+                break;
+            }
+            let t_sec = f as f32 / rate;
+            for (b, mapped_bone) in bone_map.iter().take(bone_limit).enumerate() {
+                let Some(target_bone) = *mapped_bone else {
+                    continue;
+                };
+                let Some(key_idx) = frame_base.checked_add(b) else {
+                    break;
+                };
+                let Some(&(pos, rot)) = keys.get(key_idx) else {
+                    break;
+                };
+                let tr = track_map
+                    .entry(target_bone)
+                    .or_insert_with(|| IrBoneTrack::new(target_bone));
+                tr.times.push(t_sec);
+                tr.translations.push(pos);
+                tr.rotations.push(rot);
+            }
+        }
+        let mut tracks: Vec<IrBoneTrack> = track_map.into_values().collect();
+        tracks.sort_by_key(|t| t.bone);
+
+        sequences.push(IrAnimSequence {
+            name,
+            rate,
+            num_frames: num_raw_frames as i32,
+            tracks,
+            notifies: Vec::new(),
+        });
+    }
+
+    Ok((psa_skel, sequences))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::export::psa::export_psa;
+    use crate::export::psk::export_psk;
+
+    #[test]
+    fn psk_and_psa_round_trip_with_unreal_mirror_symmetry() {
+        let mut m = IrSkeletalMesh::new("Hero");
+        m.skeleton.add_bone(IrBone::new("root", -1));
+        let q_bind = [0.18257418f32, -0.36514837, 0.5477226, 0.7302967];
+        let mut child = IrBone::new("pelvis", 0);
+        child.bind_translation = [1.0, 2.0, 3.0];
+        child.bind_rotation = q_bind;
+        m.skeleton.add_bone(child);
+
+        for (p, uv) in [
+            ([0.0, 1.0, 0.0], [0.0, 0.0]),
+            ([1.0, 0.0, 0.0], [1.0, 0.0]),
+            ([0.0, 0.0, 1.0], [0.0, 1.0]),
+        ] {
+            let mut v = IrVertex::new(p, uv);
+            v.influences.push(IrInfluence {
+                bone: 1,
+                weight: 1.0,
+            });
+            m.add_vertex(v);
+        }
+        m.indices = vec![0, 1, 2];
+        m.sections = vec![IrMeshSection {
+            material_index: 0,
+            first_index: 0,
+            index_count: 3,
+        }];
+        m.materials = vec![IrMeshMaterial::default()];
+
+        let psk = export_psk(&m, &["SkinMat".into()]).unwrap();
+        let sum = inspect_psk(&psk).unwrap();
+        assert_eq!(sum.point_count, 3);
+        assert_eq!(sum.face_count, 1);
+        assert_eq!(sum.bone_count, 2);
+        assert_eq!(sum.materials, vec!["SkinMat"]);
+
+        let imported = read_psk("Hero", &psk).unwrap();
+        assert_eq!(imported.vertices.len(), 3);
+        assert_eq!(imported.indices, vec![0, 1, 2]);
+        assert_eq!(imported.skeleton.bones.len(), 2);
+        assert_eq!(imported.skeleton.bones[0].parent, -1);
+        assert_eq!(imported.skeleton.bones[1].parent, 0);
+        assert_eq!(imported.skeleton.bones[1].bind_translation, [1.0, 2.0, 3.0]);
+        for (a, b) in imported.skeleton.bones[1]
+            .bind_rotation
+            .iter()
+            .zip(q_bind.iter())
+        {
+            assert!((a - b).abs() < 1e-5, "{a} != {b}");
+        }
+        assert_eq!(imported.vertices[0].position, [0.0, 1.0, 0.0]);
+        assert_eq!(imported.vertices[0].influences.len(), 1);
+        assert_eq!(imported.vertices[0].influences[0].bone, 1);
+
+        // Trailing short padding bytes after valid chunks should not fail import.
+        let mut padded_psk = psk.clone();
+        padded_psk.extend_from_slice(&[0u8; 7]);
+        assert_eq!(read_psk("Hero", &padded_psk).unwrap().vertices.len(), 3);
+
+        let mut tr = IrBoneTrack::new(1);
+        tr.times = vec![0.0, 0.1];
+        tr.translations = vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]];
+        tr.rotations = vec![[0.0, 0.0, 0.0, 1.0], q_bind];
+        let anim = IrAnimSequence {
+            name: "Idle".into(),
+            rate: 10.0,
+            num_frames: 2,
+            tracks: vec![tr],
+            notifies: Vec::new(),
+        };
+        let psa = export_psa(&m.skeleton, &[anim]).unwrap();
+        let psa_sum = inspect_psa(&psa).unwrap();
+        assert_eq!(psa_sum.bone_count, 2);
+        assert_eq!(psa_sum.sequences, vec![("Idle".into(), 2, 10.0)]);
+
+        let (_, seqs) = read_psa(&psa, Some(&imported.skeleton)).unwrap();
+        assert_eq!(seqs.len(), 1);
+        assert_eq!(seqs[0].name, "Idle");
+        let pelvis = seqs[0].tracks.iter().find(|t| t.bone == 1).unwrap();
+        assert_eq!(pelvis.translations[1], [4.0, 5.0, 6.0]);
+        for (a, b) in pelvis.rotations[1].iter().zip(q_bind.iter()) {
+            assert!((a - b).abs() < 1e-5, "{a} != {b}");
+        }
+    }
+
+    #[test]
+    fn malformed_psa_giant_frame_counts_and_cycles_do_not_hang() {
+        fn push_chunk(buf: &mut Vec<u8>, id: &str, elem_size: usize, data: &[u8]) {
+            let mut hdr_id = [0u8; 20];
+            let n = id.len().min(20);
+            hdr_id[..n].copy_from_slice(&id.as_bytes()[..n]);
+            buf.extend_from_slice(&hdr_id);
+            buf.extend_from_slice(&1999801u32.to_le_bytes());
+            buf.extend_from_slice(&(elem_size as u32).to_le_bytes());
+            let count = data.len().checked_div(elem_size).unwrap_or(0);
+            buf.extend_from_slice(&(count as u32).to_le_bytes());
+            buf.extend_from_slice(data);
+        }
+
+        let mut psa = Vec::new();
+        push_chunk(&mut psa, "ANIMHEAD", 0, &[]);
+        let mut bone = vec![0u8; 120];
+        bone[..4].copy_from_slice(b"root");
+        // Self-referential / forward parent index should clamp cleanly to 0 for non-root.
+        bone[68..72].copy_from_slice(&99i32.to_le_bytes());
+        let mut bones = bone.clone();
+        bone[..4].copy_from_slice(b"chld");
+        bones.extend_from_slice(&bone);
+        push_chunk(&mut psa, "BONENAMES", 120, &bones);
+
+        let mut info = vec![0u8; 168];
+        info[..4].copy_from_slice(b"Doom");
+        info[128..132].copy_from_slice(&i32::MAX.to_le_bytes()); // total_bones
+        info[160..164].copy_from_slice(&i32::MAX.to_le_bytes()); // first_raw_frame
+        info[164..168].copy_from_slice(&i32::MAX.to_le_bytes()); // num_raw_frames
+        push_chunk(&mut psa, "ANIMINFO", 168, &info);
+        push_chunk(&mut psa, "ANIMKEYS", 32, &[0u8; 32]);
+
+        let (skel, seqs) = read_psa(&psa, None).unwrap();
+        assert_eq!(skel.bones[0].parent, -1);
+        assert_eq!(skel.bones[1].parent, 0);
+        assert_eq!(seqs.len(), 1);
+        assert!(seqs[0].tracks.is_empty());
+    }
+}

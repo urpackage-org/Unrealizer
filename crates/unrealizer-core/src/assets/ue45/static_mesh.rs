@@ -490,7 +490,11 @@ pub(crate) fn read_static_vertices(r: &mut BinaryReader, ctx: &Ctx) -> Result<No
     }
     let n = r.read_i32()?.max(0) as usize;
     let full_uvs = r.read_bool32()?;
-    let high = r.read_bool32()?; // UE4.12+
+    let high = if ctx.at_least(4, 12) {
+        r.read_bool32()?
+    } else {
+        false
+    };
     if strip[0] & 2 != 0 {
         return Ok((Vec::new(), Vec::new()));
     }

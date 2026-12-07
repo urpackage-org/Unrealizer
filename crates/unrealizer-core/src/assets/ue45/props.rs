@@ -20,7 +20,11 @@ use crate::package::ue_version::{ue, UeVersion};
 use crate::package::Package;
 use std::sync::Arc;
 
+const VER_UE4_ARRAY_PROPERTY_INNER_TAGS: i32 = 282;
+const VER_UE4_STRUCT_GUID_IN_PROPERTY_TAG: i32 = 441;
 const VER_UE4_INNER_ARRAY_TAG_INFO: i32 = 500;
+const VER_UE4_PROPERTY_GUID_IN_PROPERTY_TAG: i32 = 503;
+const VER_UE4_PROPERTY_TAG_SET_MAP_SUPPORT: i32 = 509;
 const VER_UE5_LARGE_WORLD_COORDINATES: i32 = 1004;
 const VER_UE5_FSOFTOBJECTPATH_REMOVE_ASSET_PATH_FNAMES: i32 = 1007;
 const VER_UE5_PROPERTY_TAG_EXTENSION: i32 = 1011;
@@ -313,7 +317,9 @@ fn read_tagged_at(r: &mut BinaryReader, ctx: &Ctx, depth: usize) -> Result<Props
             ty = match t.as_str() {
                 "StructProperty" => {
                     let s = ctx.name(r)?;
-                    r.skip(16)?;
+                    if ctx.ue4 >= VER_UE4_STRUCT_GUID_IN_PROPERTY_TAG {
+                        r.skip(16)?;
+                    }
                     PropType::Struct(s)
                 }
                 "BoolProperty" => {
@@ -328,17 +334,35 @@ fn read_tagged_at(r: &mut BinaryReader, ctx: &Ctx, depth: usize) -> Result<Props
                     name: ctx.name(r)?,
                     inner: Box::new(simple("NameProperty")),
                 },
-                "ArrayProperty" => PropType::Array(Box::new(simple(&ctx.name(r)?))),
-                "SetProperty" => PropType::Set(Box::new(simple(&ctx.name(r)?))),
+                "ArrayProperty" => {
+                    let inner = if ctx.ue4 >= VER_UE4_ARRAY_PROPERTY_INNER_TAGS {
+                        ctx.name(r)?
+                    } else {
+                        String::new()
+                    };
+                    PropType::Array(Box::new(simple(&inner)))
+                }
+                "SetProperty" => {
+                    let inner = if ctx.ue4 >= VER_UE4_PROPERTY_TAG_SET_MAP_SUPPORT {
+                        ctx.name(r)?
+                    } else {
+                        String::new()
+                    };
+                    PropType::Set(Box::new(simple(&inner)))
+                }
                 "OptionalProperty" => PropType::Optional(Box::new(simple(&ctx.name(r)?))),
                 "MapProperty" => {
-                    let k = ctx.name(r)?;
-                    let v = ctx.name(r)?;
-                    PropType::Map(Box::new(simple(&k)), Box::new(simple(&v)))
+                    if ctx.ue4 >= VER_UE4_PROPERTY_TAG_SET_MAP_SUPPORT {
+                        let k = ctx.name(r)?;
+                        let v = ctx.name(r)?;
+                        PropType::Map(Box::new(simple(&k)), Box::new(simple(&v)))
+                    } else {
+                        simple("MapProperty")
+                    }
                 }
                 other => simple(other),
             };
-            if r.read_u8()? != 0 {
+            if ctx.ue4 >= VER_UE4_PROPERTY_GUID_IN_PROPERTY_TAG && r.read_u8()? != 0 {
                 r.skip(16)?; // property guid
             }
             if ctx.ue5 >= VER_UE5_PROPERTY_TAG_EXTENSION {
@@ -610,8 +634,10 @@ fn read_value(
                 ctx.name(r)?;
                 r.read_i64()?; // size + array index
                 let s = ctx.name(r)?;
-                r.skip(16)?;
-                if r.read_u8()? != 0 {
+                if ctx.ue4 >= VER_UE4_STRUCT_GUID_IN_PROPERTY_TAG {
+                    r.skip(16)?;
+                }
+                if ctx.ue4 >= VER_UE4_PROPERTY_GUID_IN_PROPERTY_TAG && r.read_u8()? != 0 {
                     r.skip(16)?;
                 }
                 if ctx.ue5 >= VER_UE5_PROPERTY_TAG_EXTENSION {
@@ -833,4 +859,173 @@ pub fn skip_object_guid(r: &mut BinaryReader) -> Result<()> {
         r.skip(16)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binary::BinaryWriter;
+    use crate::package::primitives::FGuid;
+    use crate::package::{
+        EngineGeneration, NameTableEntry, Package, PackageHeader, PACKAGE_FILE_TAG,
+    };
+
+    fn test_pkg(names: &[&str], file_ver_ue4: i32) -> Package {
+        Package {
+            header: PackageHeader {
+                tag: PACKAGE_FILE_TAG,
+                generation: EngineGeneration::Ue4,
+                version: file_ver_ue4,
+                licensee_version: 0,
+                legacy_file_version: -7,
+                file_version_ue4: file_ver_ue4,
+                file_version_ue5: 0,
+                total_header_size: 0,
+                custom_versions: Vec::new(),
+                folder_name: String::new(),
+                package_flags: 0,
+                name_count: names.len() as i32,
+                name_offset: 0,
+                export_count: 0,
+                export_offset: 0,
+                import_count: 0,
+                import_offset: 0,
+                depends_offset: None,
+                guid: None,
+                generations: Vec::new(),
+                engine_version: None,
+                cooker_version: None,
+                compression_flags: None,
+                compressed_chunks: Vec::new(),
+                bulk_data_start_offset: 0,
+                unversioned: false,
+                soft_object_path_count: 0,
+            },
+            names: names
+                .iter()
+                .map(|s| NameTableEntry {
+                    name: (*s).to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            imports: Vec::new(),
+            exports: Vec::new(),
+            reverse_bytes: false,
+            source_dir: None,
+        }
+    }
+
+    fn write_fname(w: &mut BinaryWriter, idx: i32) {
+        w.write_i32(idx);
+        w.write_i32(0);
+    }
+
+    #[test]
+    fn tagged_props_gate_struct_and_property_guids_by_ue4_version() {
+        // 0=Items 1=ArrayProperty 2=StructProperty 3=MyPair 4=Count 5=IntProperty 6=None
+        let names = [
+            "Items",
+            "ArrayProperty",
+            "StructProperty",
+            "MyPair",
+            "Count",
+            "IntProperty",
+            "None",
+        ];
+
+        let build_payload = |ue4: i32| -> Vec<u8> {
+            let mut w = BinaryWriter::new();
+            // Outer property: Items : ArrayProperty(StructProperty)
+            write_fname(&mut w, 0);
+            write_fname(&mut w, 1);
+
+            let mut arr_payload = BinaryWriter::new();
+            arr_payload.write_i32(1); // count = 1 element
+            if ue4 >= VER_UE4_INNER_ARRAY_TAG_INFO {
+                write_fname(&mut arr_payload, 0); // inner name
+                write_fname(&mut arr_payload, 2); // inner StructProperty
+                arr_payload.write_i32(16); // element payload size (roughly)
+                arr_payload.write_i32(0); // array index
+                write_fname(&mut arr_payload, 3); // struct name MyPair
+                if ue4 >= VER_UE4_STRUCT_GUID_IN_PROPERTY_TAG {
+                    FGuid::default().write(&mut arr_payload);
+                }
+                if ue4 >= VER_UE4_PROPERTY_GUID_IN_PROPERTY_TAG {
+                    arr_payload.write_u8(0); // HasPropertyGuid
+                }
+                // Struct element: Count=42, None
+                write_fname(&mut arr_payload, 4);
+                write_fname(&mut arr_payload, 5);
+                arr_payload.write_i32(4);
+                arr_payload.write_i32(0);
+                if ue4 >= VER_UE4_PROPERTY_GUID_IN_PROPERTY_TAG {
+                    arr_payload.write_u8(0);
+                }
+                arr_payload.write_i32(42);
+                write_fname(&mut arr_payload, 6);
+            } else {
+                // Pre-500 raw struct bytes (1 element, no inner tag)
+                arr_payload.write_i32(42);
+            }
+            let arr_bytes = arr_payload.into_bytes();
+
+            w.write_i32(arr_bytes.len() as i32);
+            w.write_i32(0); // array index
+            if ue4 >= VER_UE4_ARRAY_PROPERTY_INNER_TAGS {
+                write_fname(&mut w, 2); // StructProperty
+            }
+            if ue4 >= VER_UE4_PROPERTY_GUID_IN_PROPERTY_TAG {
+                w.write_u8(0);
+            }
+            w.write_bytes(&arr_bytes);
+
+            // Second property: DirectStruct : StructProperty(MyPair) containing Count=7
+            write_fname(&mut w, 3);
+            write_fname(&mut w, 2);
+            let mut inner_struct = BinaryWriter::new();
+            write_fname(&mut inner_struct, 4);
+            write_fname(&mut inner_struct, 5);
+            inner_struct.write_i32(4);
+            inner_struct.write_i32(0);
+            if ue4 >= VER_UE4_PROPERTY_GUID_IN_PROPERTY_TAG {
+                inner_struct.write_u8(0);
+            }
+            inner_struct.write_i32(7);
+            write_fname(&mut inner_struct, 6);
+            let inner_bytes = inner_struct.into_bytes();
+
+            w.write_i32(inner_bytes.len() as i32);
+            w.write_i32(0);
+            write_fname(&mut w, 3);
+            if ue4 >= VER_UE4_STRUCT_GUID_IN_PROPERTY_TAG {
+                FGuid::default().write(&mut w);
+            }
+            if ue4 >= VER_UE4_PROPERTY_GUID_IN_PROPERTY_TAG {
+                w.write_u8(0);
+            }
+            w.write_bytes(&inner_bytes);
+
+            write_fname(&mut w, 6); // None
+            w.into_bytes()
+        };
+
+        for ue4 in [434, 482, 500, 522] {
+            let pkg = test_pkg(&names, ue4);
+            let ctx = Ctx::new(&pkg).unwrap();
+            let bytes = build_payload(ue4);
+            let mut r = BinaryReader::new(&bytes);
+            let props = read_tagged(&mut r, &ctx).unwrap();
+            assert_eq!(r.remaining(), 0, "unconsumed tail for ue4={ue4}");
+            let s = props.get("MyPair").and_then(Prop::as_struct).unwrap();
+            assert_eq!(s.get("Count").and_then(Prop::as_i64), Some(7));
+            if ue4 >= 500 {
+                let elem = props
+                    .get("Items")
+                    .and_then(|p| p.as_array().first())
+                    .and_then(Prop::as_struct)
+                    .unwrap();
+                assert_eq!(elem.get("Count").and_then(Prop::as_i64), Some(42));
+            }
+        }
+    }
 }

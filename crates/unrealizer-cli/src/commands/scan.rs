@@ -413,6 +413,66 @@ pub(crate) fn scan_file(path: &Path) -> anyhow::Result<FileReport> {
             ));
             return Ok(report);
         }
+        FileKind::Psk => {
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("mesh");
+            report.engine = Some("ActorX".into());
+            match std::fs::read(path)
+                .map_err(anyhow::Error::from)
+                .and_then(|raw| Ok(unrealizer_core::assets::psk::inspect_psk(&raw)?))
+            {
+                Ok(s) => {
+                    report.groups.push(Group {
+                        kind: "Characters",
+                        names: vec![stem.to_string()],
+                        how: format!("unrealizer convert {p} --to gltf -o {stem}_gltf/"),
+                    });
+                    report.advice.push(format!(
+                        "ActorX skeletal mesh (.psk: {} points, {} wedges, {} triangles, {} bones, {} material slot(s)). Convert to glTF:\n    unrealizer convert {p} --to gltf -o {stem}_gltf/\n  Pass `--anim <file.psa>` to attach animations.",
+                        s.point_count,
+                        s.wedge_count,
+                        s.face_count,
+                        s.bone_count,
+                        s.materials.len(),
+                    ));
+                }
+                Err(e) => {
+                    report.advice.push(format!(
+                        "ActorX .psk file, but could not parse chunks ({e})."
+                    ));
+                }
+            }
+            return Ok(report);
+        }
+        FileKind::Psa => {
+            report.engine = Some("ActorX".into());
+            match std::fs::read(path)
+                .map_err(anyhow::Error::from)
+                .and_then(|raw| Ok(unrealizer_core::assets::psk::inspect_psa(&raw)?))
+            {
+                Ok(s) => {
+                    let seq_names: Vec<String> =
+                        s.sequences.iter().map(|(n, _, _)| n.clone()).collect();
+                    if !seq_names.is_empty() {
+                        report.groups.push(Group {
+                            kind: "Animations",
+                            names: seq_names,
+                            how: format!("unrealizer convert <CHARACTER.psk> --anim {p} --to gltf"),
+                        });
+                    }
+                    report.advice.push(format!(
+                        "ActorX animation archive (.psa: {} bones, {} sequence(s)). Pass with a .psk mesh:\n    unrealizer convert <CHARACTER.psk> --anim {p} --to gltf",
+                        s.bone_count,
+                        s.sequences.len(),
+                    ));
+                }
+                Err(e) => {
+                    report.advice.push(format!(
+                        "ActorX .psa file, but could not parse chunks ({e})."
+                    ));
+                }
+            }
+            return Ok(report);
+        }
         FileKind::Unknown => {
             report.advice.push(
                 "This is not an Unreal package or container Unrealizer recognises. Unreal packages start with the bytes C1 83 2A 9E.".into(),

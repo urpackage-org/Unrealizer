@@ -48,6 +48,13 @@ pub(crate) const PKG_UNVERSIONED_PROPERTIES: u32 = 0x2000;
 pub(crate) const PKG_STORE_COMPRESSED: u32 = 0x0200_0000;
 
 // UE4/UE5 object-version gates (`ue4-ue5-package-layout.md`, "Version gates").
+pub(crate) const VER_UE4_ASSET_REGISTRY_TAGS: i32 = 112;
+pub(crate) const VER_UE4_READD_COOKER: i32 = 138;
+pub(crate) const VER_UE4_COOKED_PACKAGE_VERSION_IS_PACKAGE_VERSION: i32 = 142;
+pub(crate) const VER_UE4_SUMMARY_HAS_BULKDATA_OFFSET: i32 = 212;
+pub(crate) const VER_UE4_WORLD_LEVEL_INFO: i32 = 224;
+pub(crate) const VER_UE4_ADDED_CHUNKID_TO_ASSETDATA_AND_UPACKAGE: i32 = 278;
+pub(crate) const VER_UE4_CHANGED_CHUNKID_TO_BE_AN_ARRAY_OF_CHUNKIDS: i32 = 326;
 pub(crate) const VER_UE4_NAME_HASHES_SERIALIZED: i32 = 504;
 pub(crate) const VER_UE4_ENGINE_VERSION_OBJECT: i32 = 336;
 pub(crate) const VER_UE4_LOAD_FOR_EDITOR_GAME: i32 = 365;
@@ -187,12 +194,23 @@ impl PackageHeader {
 
 impl PackageHeader {
     /// Unreal Championship 2 (Xbox, package versions 145-151, licensee 0/1)
-    /// dropped the compact index: table counts, FName indices and FString
-    /// lengths are plain int32 (UEViewer `GameUsesFCompactIndex`, GAME_UE2X).
+    /// and early UE3 prototype packages (`v180..=240`, licensee 0, e.g.
+    /// Warfare v469 / Nov 2004 UE3 v186) dropped compact indices: table
+    /// counts, FName indices and FString lengths are plain int32.
     pub fn uses_int32_indices(&self) -> bool {
-        self.generation == EngineGeneration::Ue2
+        (self.generation == EngineGeneration::Ue2
             && (145..=151).contains(&self.version)
-            && self.licensee_version <= 1
+            && self.licensee_version <= 1)
+            || self.is_early_ue3_proto()
+    }
+
+    /// Early Unreal Engine 3 / Unreal Warfare prototype packages routed to
+    /// `EngineGeneration::Ue2` by `version < 241` (`v180..=194`, licensee 0,
+    /// e.g. `LE v186/0`; `v195+` switches name/export flags to 64-bit).
+    pub fn is_early_ue3_proto(&self) -> bool {
+        self.generation == EngineGeneration::Ue2
+            && (180..=194).contains(&self.version)
+            && self.licensee_version == 0
     }
 
     /// Unreal Championship 2 (UE2X, package versions 135-151, licensee 0/1).
@@ -207,15 +225,15 @@ impl PackageHeader {
 
     /// UC2 from version 150 stores the import/export `PackageIndex` as int16.
     pub fn uses_int16_package_index(&self) -> bool {
-        self.uses_int32_indices() && self.version >= 150
+        self.uses_int32_indices() && self.version >= 150 && !self.is_early_ue3_proto()
     }
 
-    /// Unreal Championship (Xbox, version 119, licensee 28/30) writes names as
+    /// Unreal Championship (Xbox, version 119, licensee 28-30) writes names as
     /// `u16 length + chars + NUL` instead of an FString.
     pub fn uses_uc1_names(&self) -> bool {
         self.generation == EngineGeneration::Ue2
             && self.version == 119
-            && matches!(self.licensee_version, 28 | 30)
+            && matches!(self.licensee_version, 28..=30)
     }
 
     /// Unreal II: The Awakening (version 110, licensee 2481 or 2609).
@@ -528,6 +546,11 @@ impl PackageHeader {
             0
         };
         let file_version_licensee_ue4 = r.read_i32()?;
+        if (VER_UE4_READD_COOKER..VER_UE4_COOKED_PACKAGE_VERSION_IS_PACKAGE_VERSION)
+            .contains(&file_version_ue4)
+        {
+            r.skip(8)?; // deprecated PackageCookedVersion / PackageCookedLicenseeVersion
+        }
         // Unversioned packages (cooked with `-unversioned`) store 0 here and
         // need the engine version from outside the file. Every gate below
         // would read false and silently take the pre-4.0 layout.
@@ -743,11 +766,21 @@ impl PackageHeader {
         if header.legacy_file_version > -7 {
             r.skip(4)?; // NumTextureAllocations (CUE4Parse; dropped at -7)
         }
-        r.skip(4)?; // AssetRegistryDataOffset
-        header.bulk_data_start_offset = r.read_i64()?;
-        r.skip(4)?; // WorldTileInfoDataOffset
-        let chunk_ids = read_bounded_count(r, 4096, "chunk id")?;
-        r.skip(chunk_ids * 4)?;
+        if ue4 >= VER_UE4_ASSET_REGISTRY_TAGS {
+            r.skip(4)?; // AssetRegistryDataOffset
+        }
+        if ue4 >= VER_UE4_SUMMARY_HAS_BULKDATA_OFFSET {
+            header.bulk_data_start_offset = r.read_i64()?;
+        }
+        if ue4 >= VER_UE4_WORLD_LEVEL_INFO {
+            r.skip(4)?; // WorldTileInfoDataOffset
+        }
+        if ue4 >= VER_UE4_CHANGED_CHUNKID_TO_BE_AN_ARRAY_OF_CHUNKIDS {
+            let chunk_ids = read_bounded_count(r, 4096, "chunk id")?;
+            r.skip(chunk_ids * 4)?;
+        } else if ue4 >= VER_UE4_ADDED_CHUNKID_TO_ASSETDATA_AND_UPACKAGE {
+            r.skip(4)?; // single i32 ChunkID before ChunkIDs became TArray<i32>
+        }
         if ue4 >= VER_UE4_PRELOAD_DEPENDENCIES_IN_COOKED_EXPORTS {
             r.skip(8)?; // PreloadDependencyCount, PreloadDependencyOffset
         }
@@ -1189,5 +1222,91 @@ mod tests {
                 assert_eq!(h.compressed_chunks[0].compressed_size, 40);
             }
         }
+    }
+
+    #[test]
+    fn parses_ue4_pre_chunkid_array_v289() {
+        let mut w = BinaryWriter::new();
+        w.write_u32(PACKAGE_FILE_TAG);
+        w.write_i32(-2); // LegacyFileVersion (-2 Enums)
+        w.write_i32(864); // LegacyUE3Version
+        w.write_i32(289); // FileVersionUE4 (Unreal Engine 4.0 prerelease)
+        w.write_i32(0); // FileVersionLicenseeUE4
+        w.write_i32(0); // CustomVersionCount
+        w.write_i32(61356); // TotalHeaderSize
+        w.write_i32(5); // FolderName "None\0"
+        w.write_bytes(b"None\0");
+        w.write_u32(0x100); // PackageFlags
+        w.write_i32(69); // NameCount
+        w.write_i32(145); // NameOffset
+        w.write_i32(7); // ExportCount
+        w.write_i32(1827); // ExportOffset
+        w.write_i32(10); // ImportCount
+        w.write_i32(1547); // ImportOffset
+        w.write_i32(2275); // DependsOffset
+        w.write_i32(61128); // ThumbnailTableOffset
+        FGuid::default().write(&mut w);
+        w.write_i32(1); // GenerationCount
+        w.write_i32(7);
+        w.write_i32(69);
+        w.write_i32(1_776_265); // EngineChangelist (< 336)
+        w.write_u32(0); // CompressionFlags
+        w.write_i32(0); // CompressedChunks
+        w.write_u32(0x09F1_30FE); // PackageSource
+        w.write_i32(0); // AdditionalPackagesToCook
+        w.write_i32(0); // NumTextureAllocations
+        w.write_i32(61178); // AssetRegistryDataOffset
+        w.write_i64(63369); // BulkDataStartOffset
+        w.write_i32(0); // WorldTileInfoDataOffset
+        w.write_i32(-1); // single ChunkID (278..326)
+        let bytes = w.into_bytes();
+        assert_eq!(bytes.len(), 145);
+        let mut r = BinaryReader::new(&bytes);
+        let h = PackageHeader::parse(&mut r).unwrap();
+        assert_eq!(h.generation, EngineGeneration::Ue4);
+        assert_eq!(h.version, 289);
+        assert_eq!(h.name_offset, 145);
+        assert_eq!(h.bulk_data_start_offset, 63369);
+        assert_eq!(r.position(), bytes.len() as u64);
+    }
+
+    #[test]
+    fn recognizes_uc1_v119_licensee_29_and_early_ue3_v186_proto() {
+        let mut uc1 = PackageHeader {
+            tag: PACKAGE_FILE_TAG,
+            generation: EngineGeneration::Ue2,
+            version: 119,
+            licensee_version: 29,
+            legacy_file_version: 0,
+            file_version_ue4: 0,
+            file_version_ue5: 0,
+            total_header_size: 0,
+            custom_versions: Vec::new(),
+            folder_name: String::new(),
+            package_flags: 0,
+            name_count: 0,
+            name_offset: 0,
+            export_count: 0,
+            export_offset: 0,
+            import_count: 0,
+            import_offset: 0,
+            depends_offset: None,
+            guid: None,
+            generations: Vec::new(),
+            engine_version: None,
+            cooker_version: None,
+            compression_flags: None,
+            compressed_chunks: Vec::new(),
+            bulk_data_start_offset: 0,
+            unversioned: false,
+            soft_object_path_count: 0,
+        };
+        assert!(uc1.uses_uc1_names());
+        assert!(!uc1.is_early_ue3_proto());
+
+        uc1.version = 186;
+        uc1.licensee_version = 0;
+        assert!(uc1.is_early_ue3_proto());
+        assert!(uc1.uses_int32_indices());
     }
 }

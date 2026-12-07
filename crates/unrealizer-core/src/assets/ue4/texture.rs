@@ -46,7 +46,7 @@ use crate::codecs::texture::{self, TextureFormat};
 use crate::error::{ParseError, Result};
 use crate::ir::{IrTexture, IrTextureMip};
 use crate::package::primitives::read_fstring_fixed;
-use crate::package::property_tag::{read_fname_ue4, read_property_list_ue4};
+use crate::package::property_tag::{read_fname_ue4, read_property_list_ue4_versioned};
 use crate::package::{EngineGeneration, Package};
 
 // `EBulkDataFlags` bits, verified against CUE4Parse's EBulkDataFlags.cs —
@@ -219,7 +219,8 @@ pub fn read_texture(data: &[u8], package: &Package, export_index: usize) -> Resu
 
     let mut r = BinaryReader::new(data);
     r.seek(export.serial_offset as u64);
-    let _props = read_property_list_ue4(&mut r, &package.names)?;
+    let _props =
+        read_property_list_ue4_versioned(&mut r, &package.names, package.header.file_version_ue4)?;
 
     let _strip_data_flags = r.read_u16()?;
     // `bool` serializes as a 4-byte int in UE4/5 (verified against

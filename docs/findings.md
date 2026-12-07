@@ -930,18 +930,18 @@ sweep on UC2, Unreal II, UT2004, UT3 Xbox 360, UT99 Dreamcast and UT4.
 
 - **Early UE4 (`4.0`–`4.11`, e.g. `ElementalDemo` & `KiteDemo` `ue4=289..451`)**:
   - `FPackageFileSummary`: `VER_UE4_ASSET_REGISTRY_TAGS = 112`, `VER_UE4_SUMMARY_HAS_BULKDATA_OFFSET = 212`, `VER_UE4_WORLD_LEVEL_INFO = 224`, and `VER_UE4_ADDED_CHUNKID_TO_ASSETDATA_AND_UPACKAGE = 278`..`< 326` (`VER_UE4_CHANGED_CHUNKID_TO_BE_AN_ARRAY_OF_CHUNKIDS`), which writes a single `i32 ChunkID` in `ue4=289` before switching to `TArray<i32>` (`DefaultLitSpriteMaterial.uasset` now parses cleanly).
-  - `FPropertyTag`: `VER_UE4_ARRAY_PROPERTY_INNER_TAGS = 282`, `VER_UE4_STRUCT_GUID_IN_PROPERTY_TAG = 441` (omits the 16-byte struct GUID on older tags), `VER_UE4_PROPERTY_GUID_IN_PROPERTY_TAG = 503` (omits `bHasPropertyGuid`), and `VER_UE4_SERIALIZE_TEXT_IN_PROPERTY_TAG = 509` (omits `SetProperty`/`MapProperty` inner tags).
+  - `FPropertyTag`: `VER_UE4_ARRAY_PROPERTY_INNER_TAGS = 282`, `VER_UE4_STRUCT_GUID_IN_PROPERTY_TAG = 441` (omits the 16-byte struct GUID on older tags), `VER_UE4_PROPERTY_GUID_IN_PROPERTY_TAG = 503` (omits `bHasPropertyGuid`), and `VER_UE4_PROPERTY_TAG_SET_MAP_SUPPORT = 509` (omits `SetProperty`/`MapProperty` inner tags).
   - Pre-4.12 `UStaticMesh` omits `bUseHighPrecisionTangentBasis` when `ue4 < 4.12` (`S_1_Unit_Plane.uasset` converts with `--ue 4.8`).
-  - Pre-4.13 `USkeletalMesh` (`sv < 1`) reads `FSkelMeshChunk4` chunks + `bExtraBoneInfluences` (`ue4 >= 334`) and `FMultisizeIndexContainer` (`ue4 >= 283`); `ElementalDemo-WindowsNoEditor.pak` (`--ue 4.8`) goes from `36` converted / `815` failed to **851 converted, 0 failed, 0 unreadable** across `1,744` packages.
+  - Pre-4.13 `USkeletalMesh` (`sv < 1`) reads `FSkelMeshChunk4` chunks, `FMultisizeIndexContainer` (skipping a leading 4-byte `bOldNeedCPUAccess` when `ue4 < 283`), and `FSkeletalMeshVertexBuffer` `bExtraBoneInfluences` when `ue4 >= 334 && sv < 7`; `ElementalDemo-WindowsNoEditor.pak` (`--ue 4.8`) goes from `36` converted / `815` failed to **851 converted, 0 failed, 0 unreadable** across `1,744` packages.
 - **Gears of War 1/3 UE3 (`v373/0`, `v490`, `v689/10`)**:
   - Pre-493 `USkeletalMesh` (`ue3/mesh.rs`) serializes `BulkSerialize TArray<FSoftVertex3>` (fixing `COG_Anya.upk` and `SP_Birds.upk` in `gow1-2007-cn`).
   - Gears 1 (`gow1-2006-09-25`, `gow1-2006-11-11`) whole-file `.xxx` streams write a double `PACKAGE_FILE_TAG` (`0x9E2A83C1` in the `block_size` slot for default `0x20000`), now unwrapped by `Package::decompress_if_compressed`.
   - Xbox 360 untiling (`Package::is_xbox360_ue3()`) now includes Gears 1 `v373/0` (`00_COG_TIMGAD_TEMP.xxx`) and Gears 3 `v689/10` (`GameFramework.xxx`).
 - **ActorX `.psk`/`.psa` & loose `.3d` siblings**:
-  - Added native ActorX `.psk`/`.psa` reader (`assets/psk.rs`) wired into `scan` and `convert --to gltf`, handling original UT2003 ActorX (`tf=1999801`) `VTXW0000` `u16 PointIndex + 2` padding bytes when `points.len() <= 65536`; **all 16/16** NAS `.psk` character files convert cleanly.
+  - Added native ActorX `.psk`/`.psa` reader (`assets/psk.rs`) wired into `scan` and `convert --to gltf`, handling original UT2003 ActorX (`tf=1999801`) `VTXW0000` `u16 PointIndex + 2` padding bytes when `points.len() <= 65536`; **all 18/18** NAS `.psk` character files convert cleanly.
   - Loose `.3d` (`export-mesh3d`) now resolves case-insensitive `_d`/`_a`, `*d`/`*a`, and sibling `*_a.3d_nested/` folders (`B1EXP_D.3D`, `8ball3_d.3d`), and `read_frames` (`vertex_mesh.rs`) skips trailing frame alignment padding (`0864v/Models/Kralld.3d`: 254 verts in 1024-byte frames).
 - **Early prototype packages (`UE1 v54/0`, `UC1 v119/29`, `Warfare / Early UE3 v186/0`, `Unreal 0.88 v35`)**:
-  - `version < 54` (`FireEffect13.utx` `v54/0` already carries 32-bit `i32` outer/`PackageIndex` unlike `< 54`).
+  - UE1 `version < 54` omits the import/export `PackageIndex` (outer); `v54+` reads it as `i32` (e.g. Unreal v200's `FireEffect13.utx`, package `v54/0`).
   - `uses_uc1_names()` covers `licensee_version 28..=30` (`UC1 Weapons.ukx` `v119/29`).
   - `is_early_ue3_proto()` (`Ue2`, `v180..=194`, licensee 0, e.g. `Warfare / Early UE3 LE v186/0`) enables `uses_int32_indices()` with 32-byte export records + `ComponentMapCount * 8` (11/11 probed `v186/0` packages open and scan cleanly).
   - **Boundary — `Unreal 0.88 v35`**: `Engine.u` opens cleanly and converts 17 textures & sounds, while 1997 pre-v45 `UMesh` objects use a distinct pre-release binary layout and remain unsupported.

@@ -558,6 +558,7 @@ mod tests {
             morph_target_count: 0,
             skin: None,
             spawns: Vec::new(),
+            game: None,
         }
     }
 

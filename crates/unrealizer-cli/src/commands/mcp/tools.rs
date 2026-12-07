@@ -185,19 +185,24 @@ pub fn list_tools() -> Value {
                 ("asset".into(), json!({ "type": "string", "description": "Optional mesh object name inside package." })),
                 ("recipe_path".into(), json!({ "type": "string", "description": "Optional path to a viewer Photo Mode recipe JSON." })),
                 ("recipe_json".into(), json!({ "type": "object", "description": "Optional inline viewer Photo Mode settings JSON." })),
-                ("style".into(), json!({ "type": "string", "enum": ["showcase", "neon", "sunset", "noir", "comic", "vapor", "retro"] })),
+                ("style".into(), json!({ "type": "string", "enum": ["showcase", "cinematic", "neon", "sunset", "noir", "comic", "vapor", "retro"] })),
                 ("shot".into(), json!({ "type": "string", "enum": ["front", "three-quarter", "side", "back", "hero", "overhead", "portrait"] })),
                 ("width".into(), json!({ "type": "integer", "minimum": 64, "maximum": 4096 })),
                 ("height".into(), json!({ "type": "integer", "minimum": 64, "maximum": 4096 })),
                 ("supersample".into(), json!({ "type": "integer", "minimum": 1, "maximum": 4 })),
                 ("orbit".into(), json!({ "type": "number" })),
                 ("focal".into(), json!({ "type": "number" })),
+                ("fstop".into(), json!({ "type": "number", "minimum": 1.4, "maximum": 16.0 })),
+                ("no_dof".into(), json!({ "type": "boolean" })),
                 ("anim".into(), json!({ "type": "string" })),
                 ("frame".into(), json!({ "type": "integer", "minimum": 0 })),
                 ("time".into(), json!({ "type": "number", "minimum": 0 })),
                 ("background".into(), json!({ "type": "string", "description": "Hex color `#rrggbb` or gradient `#top,#bottom`." })),
-                ("light".into(), json!({ "type": "string", "enum": ["editor", "studio", "dramatic", "sunset", "neon", "moonlight", "flat"] })),
+                ("light".into(), json!({ "type": "string", "enum": ["editor", "studio", "cinematic-studio", "dramatic", "sunset", "neon", "moonlight", "flat"] })),
                 ("look".into(), json!({ "type": "string", "enum": ["none", "cinematic", "noir", "vintage", "synthwave", "toon", "retro"] })),
+                ("tonemap".into(), json!({ "type": "string", "enum": ["agx", "agx-high", "aces"] })),
+                ("bloom_threshold".into(), json!({ "type": "number", "minimum": 0.1, "maximum": 5.0 })),
+                ("cinematic_materials".into(), json!({ "type": "boolean" })),
                 ("transparent".into(), json!({ "type": "boolean" })),
                 ("title".into(), json!({ "type": "string" })),
                 ("subtitle".into(), json!({ "type": "string" })),
@@ -672,12 +677,25 @@ fn handle_render(
     push_flag_num(&mut cmd, args, "supersample", "--supersample");
     push_flag_num(&mut cmd, args, "orbit", "--orbit");
     push_flag_num(&mut cmd, args, "focal", "--focal");
+    push_flag_num(&mut cmd, args, "fstop", "--fstop");
+    if opt_bool(args, "no_dof") {
+        cmd.push("--no-dof".into());
+    }
     push_flag_str(&mut cmd, args, "anim", "--anim");
     push_flag_num(&mut cmd, args, "frame", "--frame");
     push_flag_num(&mut cmd, args, "time", "--time");
     push_flag_str(&mut cmd, args, "background", "--background");
     push_flag_str(&mut cmd, args, "light", "--light");
     push_flag_str(&mut cmd, args, "look", "--look");
+    push_flag_str(&mut cmd, args, "tonemap", "--tonemap");
+    push_flag_num(&mut cmd, args, "bloom_threshold", "--bloom-threshold");
+    if let Some(enabled) = args.get("cinematic_materials").and_then(Value::as_bool) {
+        cmd.push(if enabled {
+            "--cinematic-materials".into()
+        } else {
+            "--no-cinematic-materials".into()
+        });
+    }
     if opt_bool(args, "transparent") {
         cmd.push("--transparent".into());
     }

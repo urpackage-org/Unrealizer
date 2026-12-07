@@ -14,7 +14,9 @@ use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use anyhow::Context;
 use glam::{Mat4, Vec3, Vec4};
 
+use super::cinematic::{agx_tonemap, ToneMap};
 use super::{Anchor, Background, Look, Overlay, PhotoSettings, Rgb};
+use crate::camera::OrbitCamera;
 use crate::render::{KeyShadow, Lighting};
 
 /// A premultiplied RGBA image.
@@ -100,6 +102,40 @@ impl Canvas {
                 } else {
                     let s = |c: f32| linear_to_srgb(c * inv / a).min(1.0) * a;
                     [s(acc[0]), s(acc[1]), s(acc[2]), a]
+                });
+            }
+        }
+        Canvas {
+            width: ow,
+            height: oh,
+            px,
+        }
+    }
+
+    /// From an `Rgba16Float` HDR GPU capture (premultiplied linear light),
+    /// box-downsampled by `ss` in linear light without clipping above `1.0`.
+    pub fn from_hdr_premultiplied(raw: &[[f32; 4]], width: u32, height: u32, ss: u32) -> Self {
+        let (ow, oh) = (width / ss, height / ss);
+        let inv = 1.0 / (ss * ss) as f32;
+        let mut px = Vec::with_capacity(ow as usize * oh as usize);
+        for y in 0..oh {
+            for x in 0..ow {
+                let mut acc = [0f32; 4];
+                for sy in 0..ss {
+                    let row = ((y * ss + sy) * width + x * ss) as usize;
+                    for sx in 0..ss as usize {
+                        let p = raw[row + sx];
+                        acc[0] += p[0].max(0.0);
+                        acc[1] += p[1].max(0.0);
+                        acc[2] += p[2].max(0.0);
+                        acc[3] += p[3].clamp(0.0, 1.0);
+                    }
+                }
+                let a = (acc[3] * inv).clamp(0.0, 1.0);
+                px.push(if a <= 1e-5 {
+                    [0.0; 4]
+                } else {
+                    [acc[0] * inv, acc[1] * inv, acc[2] * inv, a]
                 });
             }
         }
@@ -484,20 +520,50 @@ pub fn background(
     view_proj: Mat4,
     cache: &mut Cache,
 ) -> anyhow::Result<Canvas> {
+    background_with_space(bg, w, h, view_proj, cache, false)
+}
+
+/// Fill a linear HDR canvas with the background (preserving unclipped HDRIs).
+pub fn background_linear(
+    bg: &Background,
+    w: u32,
+    h: u32,
+    view_proj: Mat4,
+    cache: &mut Cache,
+) -> anyhow::Result<Canvas> {
+    background_with_space(bg, w, h, view_proj, cache, true)
+}
+
+fn background_with_space(
+    bg: &Background,
+    w: u32,
+    h: u32,
+    view_proj: Mat4,
+    cache: &mut Cache,
+    linear: bool,
+) -> anyhow::Result<Canvas> {
     let mut c = Canvas::new(w, h, [0.0; 4]);
+    let to_space = |rgb: [f32; 3]| {
+        if linear {
+            rgb.map(srgb_to_linear)
+        } else {
+            rgb
+        }
+    };
     let opaque = |rgb: [f32; 3]| [rgb[0], rgb[1], rgb[2], 1.0];
     // Dither smooth ramps so 8-bit output doesn't band.
     let ramp = |x: u32, y: u32, rgb: [f32; 3]| {
-        let n = (hash(x, y, 3) - 0.5) / 255.0;
-        opaque(rgb.map(|v| v + n))
+        let n = (hash(x, y, 3) - 0.5) / if linear { 510.0 } else { 255.0 };
+        opaque(rgb.map(|v| (v + n).max(0.0)))
     };
     match bg {
         Background::Transparent => {}
-        Background::Solid { color } => c.px.fill(opaque(color.0)),
+        Background::Solid { color } => c.px.fill(opaque(to_space(color.0))),
         Background::Gradient { top, bottom } => {
+            let (top_c, bot_c) = (to_space(top.0), to_space(bottom.0));
             for y in 0..h {
                 let t = smoothstep(0.0, 1.0, (y as f32 + 0.5) / h as f32);
-                let rgb = mix3(top.0, bottom.0, t);
+                let rgb = mix3(top_c, bot_c, t);
                 for x in 0..w {
                     let i = c.idx(x, y);
                     c.px[i] = ramp(x, y, rgb);
@@ -505,6 +571,7 @@ pub fn background(
             }
         }
         Background::Radial { center, edge } => {
+            let (ctr_c, edge_c) = (to_space(center.0), to_space(edge.0));
             let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.45);
             let scale = 1.0 / (w.max(h) as f32 * 0.62);
             for y in 0..h {
@@ -512,7 +579,7 @@ pub fn background(
                     let (dx, dy) = ((x as f32 - cx) * scale, (y as f32 - cy) * scale);
                     let t = smoothstep(0.0, 1.0, (dx * dx + dy * dy).sqrt());
                     let i = c.idx(x, y);
-                    c.px[i] = ramp(x, y, mix3(center.0, edge.0, t));
+                    c.px[i] = ramp(x, y, mix3(ctr_c, edge_c, t));
                 }
             }
         }
@@ -523,11 +590,17 @@ pub fn background(
             let oy = (img.height() as f32 * scale - h as f32) * 0.5;
             for y in 0..h {
                 for x in 0..w {
-                    let s = sample_image(
+                    let mut s = sample_image(
                         &img,
                         (x as f32 + 0.5 + ox) / scale,
                         (y as f32 + 0.5 + oy) / scale,
                     );
+                    if linear && s[3] > 1e-5 {
+                        let a = s[3];
+                        s[0] = srgb_to_linear(s[0] / a) * a;
+                        s[1] = srgb_to_linear(s[1] / a) * a;
+                        s[2] = srgb_to_linear(s[2] / a) * a;
+                    }
                     let i = c.idx(x, y);
                     c.px[i] = s;
                 }
@@ -557,7 +630,11 @@ pub fn background(
                     let v = d.z.clamp(-1.0, 1.0).acos() / std::f32::consts::PI;
                     let lin = hdri.sample(u, v);
                     let i = c.idx(x, y);
-                    c.px[i] = opaque(lin.map(|l| linear_to_srgb(l * gain).min(1.0)));
+                    c.px[i] = if linear {
+                        opaque(lin.map(|l| (l * gain).max(0.0)))
+                    } else {
+                        opaque(lin.map(|l| linear_to_srgb(l * gain).min(1.0)))
+                    };
                 }
             }
         }
@@ -662,13 +739,276 @@ pub fn cast_shadow(
     }
 }
 
+/// Physical full-frame camera Depth of Field in linear HDR light, using a
+/// 32-tap rotated Vogel disk gather parallelized across CPU cores.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_dof_bokeh(
+    canvas: &mut Canvas,
+    depth_ndc: &[f32],
+    camera: &OrbitCamera,
+    focal_mm: f32,
+    fstop: f32,
+    focus_dist_uu: f32,
+    meters_per_unit: f32,
+) {
+    let (w, h) = (canvas.width as usize, canvas.height as usize);
+    if w == 0 || h == 0 || depth_ndc.len() != w * h {
+        return;
+    }
+    let (near, far) = camera.near_far();
+    let denom = far - near;
+    let eff_mpu = if focus_dist_uu > 1e-3 && focus_dist_uu * meters_per_unit < 0.35 {
+        0.35 / focus_dist_uu
+    } else {
+        meters_per_unit
+    };
+    let f_dist_m = (focus_dist_uu * eff_mpu).max(0.35);
+    let f_m = (focal_mm * 0.001).clamp(0.004, 0.5);
+    let aperture_m = f_m / fstop.clamp(0.7, 22.0);
+    let max_radius = (h as f32 * 0.030).clamp(8.0, 36.0);
+    let coc_scale = (h as f32 / 24.0) * 0.5;
+    let focus_denom_m = (f_dist_m - f_m).max(0.05);
+
+    let mut view_z = vec![0f32; w * h];
+    let mut coc = vec![0f32; w * h];
+    for i in 0..(w * h) {
+        let d = depth_ndc[i].clamp(0.0, 1.0);
+        let z_uu = if d >= 0.999_99 {
+            focus_dist_uu * 100.0
+        } else {
+            (near * far) / (far - d * denom).max(1e-5)
+        };
+        let d_m = (z_uu * eff_mpu).max(0.02);
+        let coc_mm = ((aperture_m * f_m * (d_m - f_dist_m).abs()) / (d_m * focus_denom_m)) * 1000.0;
+        view_z[i] = z_uu;
+        coc[i] = (coc_mm * coc_scale).clamp(0.0, max_radius);
+    }
+
+    const TAPS: usize = 32;
+    const GOLDEN: f32 = 2.399_963_2;
+    let src = &canvas.px;
+    let mut dst = src.clone();
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(h)
+        .max(1);
+    let rows_per_chunk = h.div_ceil(threads);
+
+    std::thread::scope(|s| {
+        for (chunk_idx, out_rows) in dst.chunks_mut(rows_per_chunk * w).enumerate() {
+            let y_start = chunk_idx * rows_per_chunk;
+            let view_z = &view_z;
+            let coc = &coc;
+            s.spawn(move || {
+                let (wi, hi) = (w as i32 - 1, h as i32 - 1);
+                for (dy_local, row) in out_rows.chunks_mut(w).enumerate() {
+                    let y = y_start + dy_local;
+                    for (x, out_px) in row.iter_mut().enumerate() {
+                        let idx = y * w + x;
+                        let center_r = coc[idx];
+                        if center_r < 0.75 {
+                            continue;
+                        }
+                        let cz = view_z[idx];
+                        let depth_tol = cz * 0.08;
+                        let rot = hash(x as u32, y as u32, 19) * std::f32::consts::TAU;
+                        let mut acc = src[idx];
+                        let mut weight_sum = 1.0f32;
+                        for t in 0..TAPS {
+                            let r = ((t as f32 + 0.5) / TAPS as f32).sqrt() * center_r;
+                            let a = t as f32 * GOLDEN + rot;
+                            let sx = (x as f32 + a.cos() * r).round() as i32;
+                            let sy = (y as f32 + a.sin() * r).round() as i32;
+                            let sidx = sy.clamp(0, hi) as usize * w + sx.clamp(0, wi) as usize;
+                            let sz = view_z[sidx];
+                            // Background must never pull in sharp foreground pixels
+                            // (causes silhouette halos): a nearer pixel contributes
+                            // only when its own blur circle reaches this pixel.
+                            if sz + depth_tol < cz && coc[sidx] < r.max(1.0) {
+                                continue;
+                            }
+                            let sp = src[sidx];
+                            acc[0] += sp[0];
+                            acc[1] += sp[1];
+                            acc[2] += sp[2];
+                            acc[3] += sp[3];
+                            weight_sum += 1.0;
+                        }
+                        let inv = 1.0 / weight_sum;
+                        *out_px = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
+                    }
+                }
+            });
+        }
+    });
+    canvas.px = dst;
+}
+
+/// Optical FOG_GLOW bloom in linear HDR space (4-level pyramid before tone mapping).
+pub fn bloom_hdr(canvas: &mut Canvas, strength: f32, threshold: f32) {
+    let (w, h) = (canvas.width as usize, canvas.height as usize);
+    if w < 4 || h < 4 || strength <= 0.0 {
+        return;
+    }
+    let thresh = threshold.max(0.05);
+    let knee = thresh * 0.25;
+
+    let downsample = |src: &[[f32; 3]], sw: usize, sh: usize| -> (Vec<[f32; 3]>, usize, usize) {
+        let (dw, dh) = (sw.div_ceil(2).max(1), sh.div_ceil(2).max(1));
+        let mut out = vec![[0f32; 3]; dw * dh];
+        for y in 0..dh {
+            for x in 0..dw {
+                let mut acc = [0f32; 3];
+                let mut n = 0.0f32;
+                for dy in 0..2 {
+                    let sy = (y * 2 + dy).min(sh - 1);
+                    for dx in 0..2 {
+                        let sx = (x * 2 + dx).min(sw - 1);
+                        let c = src[sy * sw + sx];
+                        acc[0] += c[0];
+                        acc[1] += c[1];
+                        acc[2] += c[2];
+                        n += 1.0;
+                    }
+                }
+                out[y * dw + x] = acc.map(|v| v / n);
+            }
+        }
+        (out, dw, dh)
+    };
+
+    // Level 0 at 1/2 resolution with soft-knee HDR bright pass.
+    let (lw0, lh0) = (w.div_ceil(2).max(1), h.div_ceil(2).max(1));
+    let mut l0 = vec![[0f32; 3]; lw0 * lh0];
+    for y in 0..h {
+        for x in 0..w {
+            let p = canvas.px[y * w + x];
+            let lum = luma([p[0], p[1], p[2]]);
+            let rq = (lum - thresh + knee).clamp(0.0, 2.0 * knee);
+            let soft = rq * rq / (4.0 * knee + 1e-5);
+            let contrib = soft.max(lum - thresh) / lum.max(1e-5);
+            if contrib > 0.0 {
+                let capped = (lum * contrib).min(16.0) / lum.max(1e-5);
+                let dst = &mut l0[(y / 2) * lw0 + x / 2];
+                for k in 0..3 {
+                    dst[k] += (p[k] * capped) * 0.25;
+                }
+            }
+        }
+    }
+
+    let (mut l1, lw1, lh1) = downsample(&l0, lw0, lh0);
+    let (mut l2, lw2, lh2) = downsample(&l1, lw1, lh1);
+    let (mut l3, lw3, lh3) = downsample(&l2, lw2, lh2);
+
+    let blur_r = |height: usize, mul: f32| ((height as f32 * 0.015 * mul).round() as usize).max(1);
+    box_blur(&mut l0, lw0, lh0, blur_r(lh0, 1.0));
+    box_blur(&mut l1, lw1, lh1, blur_r(lh1, 1.4));
+    box_blur(&mut l2, lw2, lh2, blur_r(lh2, 1.8));
+    box_blur(&mut l3, lw3, lh3, blur_r(lh3, 2.2));
+
+    let sample_bilerp = |buf: &[[f32; 3]], bw: usize, bh: usize, x: usize, y: usize| -> [f32; 3] {
+        let sx = ((x as f32 + 0.5) * bw as f32 / w as f32 - 0.5).clamp(0.0, (bw - 1) as f32);
+        let sy = ((y as f32 + 0.5) * bh as f32 / h as f32 - 0.5).clamp(0.0, (bh - 1) as f32);
+        let (x0, fx) = (sx.floor() as usize, sx.fract());
+        let (y0, fy) = (sy.floor() as usize, sy.fract());
+        let (x1, y1) = ((x0 + 1).min(bw - 1), (y0 + 1).min(bh - 1));
+        let top = mix3(buf[y0 * bw + x0], buf[y0 * bw + x1], fx);
+        let bot = mix3(buf[y1 * bw + x0], buf[y1 * bw + x1], fx);
+        mix3(top, bot, fy)
+    };
+
+    let gain = strength * 0.42;
+    for y in 0..h {
+        for x in 0..w {
+            let b0 = sample_bilerp(&l0, lw0, lh0, x, y);
+            let b1 = sample_bilerp(&l1, lw1, lh1, x, y);
+            let b2 = sample_bilerp(&l2, lw2, lh2, x, y);
+            let b3 = sample_bilerp(&l3, lw3, lh3, x, y);
+            let p = &mut canvas.px[y * w + x];
+            let glow = [
+                b0[0] * 0.25 + b1[0] * 0.35 + b2[0] * 0.25 + b3[0] * 0.15,
+                b0[1] * 0.25 + b1[1] * 0.35 + b2[1] * 0.25 + b3[1] * 0.15,
+                b0[2] * 0.25 + b1[2] * 0.35 + b2[2] * 0.25 + b3[2] * 0.15,
+            ];
+            for c in 0..3 {
+                p[c] += glow[c] * gain;
+            }
+            p[3] = p[3].max((luma(glow) * gain).min(1.0)).min(1.0);
+        }
+    }
+}
+
+/// Apply view-transform tone mapping in linear HDR space and encode to sRGB.
+pub fn tonemap_to_srgb(canvas: &mut Canvas, tonemap: ToneMap, exposure: f32) {
+    let gain = 2f32.powf(exposure);
+    for p in canvas.px.iter_mut() {
+        let a = p[3];
+        if a <= 1e-5 {
+            *p = [0.0; 4];
+            continue;
+        }
+        let lin = [
+            (p[0] / a * gain).max(0.0),
+            (p[1] / a * gain).max(0.0),
+            (p[2] / a * gain).max(0.0),
+        ];
+        let srgb = match tonemap {
+            ToneMap::Agx => agx_tonemap(lin, false),
+            ToneMap::AgxHigh => agx_tonemap(lin, true),
+            ToneMap::Aces => lin.map(|c| {
+                let m = ((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14)).clamp(0.0, 1.0);
+                linear_to_srgb(m).clamp(0.0, 1.0)
+            }),
+        };
+        p[0] = srgb[0] * a;
+        p[1] = srgb[1] * a;
+        p[2] = srgb[2] * a;
+    }
+}
+
 /// Everything after the background: outline, subject, bloom, grade,
-/// vignette, grain, retro pixels, overlays.
+/// vignette, grain, retro pixels, overlays (legacy sRGB path).
 pub fn finish(
     canvas: &mut Canvas,
     subject: Canvas,
     settings: &PhotoSettings,
     cache: &mut Cache,
+) -> anyhow::Result<()> {
+    finish_composite_and_grade(canvas, subject, settings, cache, None)
+}
+
+/// Full linear HDR finish: outline, subject, physical DoF bokeh, HDR optical
+/// bloom, AgX/ACES tone map + exposure -> shared look/vignette/grain/overlays.
+#[allow(clippy::too_many_arguments)]
+pub fn finish_hdr(
+    canvas: &mut Canvas,
+    subject: Canvas,
+    depth: Option<&[f32]>,
+    camera: &OrbitCamera,
+    focus_dist_uu: f32,
+    meters_per_unit: f32,
+    settings: &PhotoSettings,
+    cache: &mut Cache,
+) -> anyhow::Result<()> {
+    finish_composite_and_grade(
+        canvas,
+        subject,
+        settings,
+        cache,
+        Some((depth, camera, focus_dist_uu, meters_per_unit)),
+    )
+}
+
+type HdrContext<'a> = (Option<&'a [f32]>, &'a OrbitCamera, f32, f32);
+
+fn finish_composite_and_grade(
+    canvas: &mut Canvas,
+    subject: Canvas,
+    settings: &PhotoSettings,
+    cache: &mut Cache,
+    hdr: Option<HdrContext<'_>>,
 ) -> anyhow::Result<()> {
     let fx = &settings.post;
     let (w, h) = (canvas.width as usize, canvas.height as usize);
@@ -678,20 +1018,47 @@ pub fn finish(
         let inside: Vec<bool> = subject.px.iter().map(|p| p[3] > 0.5).collect();
         let dist = distance_field(&inside, w, h);
         let width = fx.outline * res;
+        let col = if hdr.is_some() {
+            fx.outline_color.0.map(srgb_to_linear)
+        } else {
+            fx.outline_color.0
+        };
         for (i, d) in dist.iter().enumerate() {
             let a = (width + 0.5 - d).clamp(0.0, 1.0);
             if a > 0.0 {
-                canvas.blend((i % w) as i32, (i / w) as i32, fx.outline_color.0, a);
+                canvas.blend((i % w) as i32, (i / w) as i32, col, a);
             }
         }
     }
     canvas.over(&subject);
 
-    if fx.bloom > 0.0 {
+    if let Some((depth_opt, camera, focus_dist_uu, meters_per_unit)) = hdr {
+        if settings.camera.dof.enabled {
+            if let Some(depth) = depth_opt {
+                apply_dof_bokeh(
+                    canvas,
+                    depth,
+                    camera,
+                    super::cinematic::effective_focal_mm(camera),
+                    settings.camera.dof.fstop,
+                    focus_dist_uu,
+                    meters_per_unit,
+                );
+            }
+        }
+        if fx.bloom > 0.0 {
+            bloom_hdr(canvas, fx.bloom, fx.bloom_threshold);
+        }
+        tonemap_to_srgb(canvas, fx.tonemap, fx.exposure);
+    } else if fx.bloom > 0.0 {
         bloom(canvas, fx.bloom, fx.bloom_threshold);
     }
 
-    let gain = 2f32.powf(fx.exposure);
+    let gain = if hdr.is_some() {
+        1.0
+    } else {
+        2f32.powf(fx.exposure)
+    };
     for p in canvas.px.iter_mut() {
         let a = p[3];
         if a <= 1e-5 {
@@ -1101,5 +1468,95 @@ mod tests {
             .filter(|&(x, y)| with_text.get_pixel(x, y) != blank.get_pixel(x, y))
             .count();
         assert!(changed > 50, "text changed only {changed} pixels");
+    }
+
+    #[test]
+    fn hdr_cinematic_finish_applies_dof_bloom_and_agx() {
+        let mut settings = PhotoSettings {
+            width: 80,
+            height: 60,
+            ..Default::default()
+        };
+        settings.apply_style("cinematic").unwrap();
+        let cam = OrbitCamera {
+            target: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            distance: 100.0,
+            fov_y: 0.3,
+        };
+        let mut raw = vec![[0.0f32; 4]; 80 * 60];
+        let mut depth = vec![1.0f32; 80 * 60];
+        // Bright HDR specular highlight at center in focus + blurred far dot.
+        raw[30 * 80 + 40] = [5.0, 4.0, 3.0, 1.0];
+        let (near, far) = cam.near_far();
+        let focus_ndc = (far * (100.0 - near)) / (100.0 * (far - near));
+        depth[30 * 80 + 40] = focus_ndc;
+        raw[10 * 80 + 15] = [6.0, 6.0, 6.0, 1.0];
+
+        let subject = Canvas::from_hdr_premultiplied(&raw, 80, 60, 1);
+        let mut cache = Cache::default();
+        let mut canvas =
+            background_linear(&settings.background, 80, 60, Mat4::IDENTITY, &mut cache).unwrap();
+        finish_hdr(
+            &mut canvas,
+            subject,
+            Some(&depth),
+            &cam,
+            100.0,
+            0.015,
+            &settings,
+            &mut cache,
+        )
+        .unwrap();
+        let img = canvas.to_image();
+        assert_eq!(img.dimensions(), (80, 60));
+        // Highlight halo bled softly into adjacent background pixels.
+        let center_px = img.get_pixel(40, 30).0;
+        let halo_px = img.get_pixel(42, 30).0;
+        let corner_px = img.get_pixel(0, 0).0;
+        assert!(center_px[0] > corner_px[0]);
+        assert!(halo_px[0] > corner_px[0]);
+    }
+
+    #[test]
+    fn dof_macro_scale_keeps_close_focus_sharp_and_blurs_background() {
+        // Focus at 15 UU with 0.01905 m/UU (< 0.35 m) engages symmetric macro scaling.
+        let cam = OrbitCamera {
+            target: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            distance: 15.0,
+            fov_y: 0.4,
+        };
+        let (near, far) = cam.near_far();
+        let focus_ndc = (far * (15.0 - near)) / (15.0 * (far - near));
+
+        let mut canvas = Canvas::new(64, 64, [0.0, 0.0, 0.0, 1.0]);
+        let mut depth = vec![1.0f32; 64 * 64];
+        // Bright sharp in-focus dot at (16, 32)
+        canvas.px[32 * 64 + 16] = [1.0, 1.0, 1.0, 1.0];
+        depth[32 * 64 + 16] = focus_ndc;
+        // Out-of-focus far dot at (48, 32)
+        canvas.px[32 * 64 + 48] = [1.0, 1.0, 1.0, 1.0];
+        depth[32 * 64 + 48] = 1.0;
+
+        apply_dof_bokeh(&mut canvas, &depth, &cam, 85.0, 2.2, 15.0, 0.01905);
+
+        let in_focus = canvas.px[32 * 64 + 16][0];
+        let out_focus = canvas.px[32 * 64 + 48][0];
+        let neighbor_sum: f32 = (26..=38)
+            .flat_map(|y| (42..=54).map(move |x| (x, y)))
+            .filter(|&(x, y)| (x, y) != (48, 32))
+            .map(|(x, y)| canvas.px[y * 64 + x][0])
+            .sum();
+        assert!(
+            in_focus > 0.9,
+            "close focus center should stay sharp, got {in_focus}"
+        );
+        assert!(
+            out_focus < in_focus * 0.6 && neighbor_sum > 0.05,
+            "background dot should blur into neighbors ({out_focus} vs sum {neighbor_sum})"
+        );
     }
 }

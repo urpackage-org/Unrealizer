@@ -5,13 +5,14 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context};
 use clap::Args;
 use unrealizer_viewer::loaders;
 use unrealizer_viewer::photo::{
     self, Anchor, Background, LightPreset, Look, MapBackdrop, Overlay, PhotoRenderer,
-    PhotoSettings, Rgb, Shot,
+    PhotoSettings, Rgb, Shot, ToneMap,
 };
 use unrealizer_viewer::Scene;
 
@@ -28,7 +29,7 @@ pub struct RenderArgs {
     /// Render recipe JSON (the viewer's "Save recipe"); flags below override it
     #[arg(long)]
     pub recipe: Option<PathBuf>,
-    /// One-click look: showcase, neon, sunset, noir, comic, vapor, retro
+    /// One-click look: showcase, cinematic, neon, sunset, noir, comic, vapor, retro
     #[arg(long)]
     pub style: Option<String>,
     #[arg(long)]
@@ -47,6 +48,12 @@ pub struct RenderArgs {
     /// Lens focal length, mm (24 wide … 85 portrait)
     #[arg(long)]
     pub focal: Option<f32>,
+    /// Depth-of-field aperture f-stop (e.g. 2.2); enables DoF
+    #[arg(long)]
+    pub fstop: Option<f32>,
+    /// Disable Depth of Field bokeh even when enabled by a style/recipe
+    #[arg(long)]
+    pub no_dof: bool,
     /// Animation to pose from (default: bind pose)
     #[arg(long)]
     pub anim: Option<String>,
@@ -74,14 +81,26 @@ pub struct RenderArgs {
     /// Which player start in --map
     #[arg(long)]
     pub spawn: Option<usize>,
-    /// editor, studio, dramatic, sunset, neon, moonlight, flat
+    /// editor, studio, cinematic-studio, dramatic, sunset, neon, moonlight, flat
     #[arg(long)]
     pub light: Option<String>,
     /// none, cinematic, noir, vintage, synthwave, toon, retro
     #[arg(long)]
     pub look: Option<String>,
+    /// Linear HDR tone map: agx, agx-high, aces
+    #[arg(long)]
+    pub tonemap: Option<String>,
     #[arg(long)]
     pub bloom: Option<f32>,
+    /// Brightness threshold for bloom extraction (e.g. 1.2 for HDR)
+    #[arg(long)]
+    pub bloom_threshold: Option<f32>,
+    /// Enable skin SSS, hard-surface clearcoat, and glossy cornea shaders
+    #[arg(long)]
+    pub cinematic_materials: bool,
+    /// Disable cinematic character shaders even when enabled by a style/recipe
+    #[arg(long, conflicts_with = "cinematic_materials")]
+    pub no_cinematic_materials: bool,
     /// Outline width in pixels at 1080p
     #[arg(long)]
     pub outline: Option<f32>,
@@ -144,6 +163,13 @@ fn settings(args: &RenderArgs) -> anyhow::Result<PhotoSettings> {
         s.camera.focal_mm = v;
         s.camera.exact = None;
     }
+    if let Some(v) = args.fstop {
+        s.camera.dof.enabled = true;
+        s.camera.dof.fstop = v;
+    }
+    if args.no_dof {
+        s.camera.dof.enabled = false;
+    }
     if let Some(v) = &args.anim {
         s.pose.animation = Some(v.clone());
     }
@@ -195,8 +221,20 @@ fn settings(args: &RenderArgs) -> anyhow::Result<PhotoSettings> {
     if let Some(v) = &args.look {
         s.post.look = parse_enum::<Look>("look", v)?;
     }
+    if let Some(v) = &args.tonemap {
+        s.post.tonemap = parse_enum::<ToneMap>("tonemap", v)?;
+    }
     if let Some(v) = args.bloom {
         s.post.bloom = v;
+    }
+    if let Some(v) = args.bloom_threshold {
+        s.post.bloom_threshold = v;
+    }
+    if args.cinematic_materials {
+        s.post.cinematic_materials = true;
+    }
+    if args.no_cinematic_materials {
+        s.post.cinematic_materials = false;
     }
     if let Some(v) = args.outline {
         s.post.outline = v;
@@ -336,10 +374,31 @@ pub fn run(args: &RenderArgs) -> anyhow::Result<()> {
         );
     }
 
+    let started = Instant::now();
     let (device, queue) = photo::headless_device()?;
     let mut renderer = PhotoRenderer::new(&device, &queue);
     let aspect = settings.width as f32 / settings.height.max(1) as f32;
     let camera = photo::shot_camera(&scene, &settings.camera, aspect);
+    let profile = photo::cinematic::game_profile(&scene);
+    if settings.camera.dof.enabled
+        || settings.post.cinematic_materials
+        || settings.post.tonemap != photo::cinematic::ToneMap::Aces
+    {
+        eprintln!(
+            "Game profile: {} ({:.5} m/UU, tone map: {})",
+            profile.label,
+            profile.meters_per_unit,
+            settings.post.tonemap.label()
+        );
+    }
+    if settings.camera.dof.enabled {
+        let (_, focus_label) =
+            photo::cinematic::auto_focus_distance(&scene, &camera, settings.camera.shot);
+        eprintln!(
+            "DoF f/{:.1} focused on {focus_label}",
+            settings.camera.dof.fstop,
+        );
+    }
     let image = renderer.render(
         &device,
         &queue,
@@ -356,10 +415,11 @@ pub fn run(args: &RenderArgs) -> anyhow::Result<()> {
         .save(&args.output)
         .with_context(|| format!("writing {}", args.output.display()))?;
     eprintln!(
-        "Wrote {} ({}×{})",
+        "Wrote {} ({}×{}, {:.0} ms)",
         args.output.display(),
         image.width(),
-        image.height()
+        image.height(),
+        started.elapsed().as_secs_f64() * 1000.0,
     );
     if let Some(path) = &args.save_recipe {
         settings.save(path)?;

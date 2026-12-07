@@ -32,6 +32,7 @@ pub struct ResolvedMaterial {
     pub mask_package: Option<String>,
     pub(crate) diffuse_object: Option<String>,
     pub(crate) normal_object: Option<String>,
+    pub(crate) emissive_object: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -39,6 +40,7 @@ pub struct ResolvedMeshMaterials {
     pub materials: Vec<IrMaterial>,
     pub diffuse_textures: Vec<Option<IrTexture>>,
     pub normal_textures: Vec<Option<IrTexture>>,
+    pub emissive_textures: Vec<Option<IrTexture>>,
     pub warnings: Vec<String>,
 }
 
@@ -49,6 +51,7 @@ pub struct MaterialCache {
     materials: HashMap<(String, String), ResolvedMaterial>,
     diffuse_textures: HashMap<(String, String), Option<IrTexture>>,
     normal_textures: HashMap<(String, String), Option<IrTexture>>,
+    emissive_textures: HashMap<(String, String), Option<IrTexture>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,6 +230,7 @@ where
         mask_package: None,
         diffuse_object: None,
         normal_object: None,
+        emissive_object: None,
     };
 
     // Apply scalar/vector/blend settings parent-first so child overrides win.
@@ -328,6 +332,7 @@ where
         materials: Vec::with_capacity(mesh.materials.len()),
         diffuse_textures: Vec::with_capacity(mesh.materials.len()),
         normal_textures: Vec::with_capacity(mesh.materials.len()),
+        emissive_textures: Vec::with_capacity(mesh.materials.len()),
         warnings: Vec::new(),
     };
 
@@ -339,6 +344,7 @@ where
             out.materials.push(default_slot_material(slot_idx));
             out.diffuse_textures.push(None);
             out.normal_textures.push(None);
+            out.emissive_textures.push(None);
             continue;
         };
 
@@ -374,6 +380,7 @@ where
                     out.materials.push(fallback);
                     out.diffuse_textures.push(None);
                     out.normal_textures.push(None);
+                    out.emissive_textures.push(None);
                     continue;
                 }
             }
@@ -408,9 +415,24 @@ where
             ir_mat.normal_map = None;
         }
 
+        let emis_tex = load_decoded_texture(
+            resolved.emissive_package.as_deref(),
+            resolved.emissive_object.as_deref(),
+            &mut cache.emissive_textures,
+            load_pkg,
+            &mut out.warnings,
+            false,
+        );
+        if let Some(t) = &emis_tex {
+            ir_mat.emissive_map = Some(t.name.clone());
+        } else if resolved.emissive_package.is_some() {
+            ir_mat.emissive_map = None;
+        }
+
         out.materials.push(ir_mat);
         out.diffuse_textures.push(diff_tex);
         out.normal_textures.push(norm_tex);
+        out.emissive_textures.push(emis_tex);
     }
     out
 }
@@ -1003,6 +1025,7 @@ fn assign_role(out: &mut ResolvedMaterial, cand: &TexCandidate, role: TexRole) {
         TexRole::Emissive => {
             if out.emissive_package.is_none() {
                 out.emissive_package = Some(cand.package.clone());
+                out.emissive_object = Some(cand.object.clone());
             }
         }
         TexRole::Mask => {

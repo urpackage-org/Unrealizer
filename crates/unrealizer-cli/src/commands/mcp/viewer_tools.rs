@@ -34,9 +34,9 @@ pub fn list_viewer_tools() -> Vec<Value> {
         ),
         tool_def(
             "unrealizer_viewer_open",
-            "Load any Unreal package, export object, archive entry, .gltf/.glb, .3d, .gem, texture, audio, or script into a live `unrealizer-viewer` window (auto-launching the viewer if closed).",
+            "Load any Unreal package, export object, archive entry, .recipe.json mix, .gltf/.glb, .3d, .gem, texture, audio, or script into a live `unrealizer-viewer` window (auto-launching the viewer if closed).",
             json!({
-                "path": { "type": "string", "description": "Path to file, package, or .pak/.utoc archive." },
+                "path": { "type": "string", "description": "Path to file, package, .recipe.json, or .pak/.utoc archive." },
                 "object": { "type": "string", "description": "Optional export object name inside the package." },
                 "class": { "type": "string", "description": "Optional export class filter (e.g. 'SkeletalMesh', 'StaticMesh', 'Texture2D')." },
                 "archive_entry": { "type": "string", "description": "Optional virtual asset path inside a .pak/.utoc container." },
@@ -127,6 +127,17 @@ pub fn list_viewer_tools() -> Vec<Value> {
             &[],
             write_annotations(false),
         ),
+        tool_def(
+            "unrealizer_viewer_export",
+            "Export the currently loaded 3D scene from the live `unrealizer-viewer` to a glTF 2.0 folder (preserving all texture/material edits and active pose).",
+            json!({
+                "output": { "type": "string", "description": "Optional output folder inside `--output-dir`." },
+                "name": { "type": "string", "description": "Optional base filename stem for the exported .gltf/.bin." },
+                "overwrite": { "type": "boolean", "description": "Permit overwriting files inside an existing non-empty `output` folder (default false)." }
+            }),
+            &[],
+            write_annotations(false),
+        ),
     ]
 }
 
@@ -143,6 +154,7 @@ pub fn call_viewer_tool(
         "unrealizer_viewer_set_material" => handle_set_material(&args, cfg),
         "unrealizer_viewer_animation" => handle_animation(&args, cfg),
         "unrealizer_viewer_screenshot" => handle_screenshot(&args, cfg),
+        "unrealizer_viewer_export" => handle_export(&args, cfg),
         other => Err(ToolDispatchError::UnknownTool(other.to_string())),
     }
 }
@@ -444,6 +456,32 @@ fn handle_screenshot(args: &Value, cfg: &McpConfig) -> Result<Value, ToolDispatc
         ],
         "isError": false
     }))
+}
+
+fn handle_export(args: &Value, cfg: &McpConfig) -> Result<Value, ToolDispatchError> {
+    let output = strict_opt_str(args, "output")?;
+    let name = strict_opt_str(args, "name")?;
+    let overwrite = strict_opt_bool(args, "overwrite")?.unwrap_or(false);
+    let default_dir = format!("viewer-export-{}", next_seq());
+    let out_dir = match resolve_output_path(cfg, output.as_deref(), &default_dir) {
+        Ok(p) => p,
+        Err(e) => return Ok(err_text(format!("{e:#}"))),
+    };
+    if !overwrite && std::fs::read_dir(&out_dir).is_ok_and(|mut entries| entries.next().is_some()) {
+        return Ok(err_text(format!(
+            "export folder `{}` already exists and is non-empty (pass `overwrite: true` to replace files in it)",
+            out_dir.display()
+        )));
+    }
+    let info = match ensure_live_viewer(false) {
+        Ok(i) => i,
+        Err(e) => return Ok(err_text(e)),
+    };
+    let cmd = BridgeCommand::ExportGltf {
+        output_dir: out_dir.display().to_string(),
+        name,
+    };
+    Ok(send_and_format(&info, cmd, cfg.timeout))
 }
 
 fn send_and_format(info: &BridgeInfo, cmd: BridgeCommand, timeout: Duration) -> Value {

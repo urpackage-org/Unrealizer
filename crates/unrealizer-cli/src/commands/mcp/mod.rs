@@ -6,12 +6,13 @@ use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clap::Args;
+use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 
 pub mod prompts;
 pub mod resources;
 pub mod runner;
+pub mod setup;
 pub mod tools;
 pub mod viewer_tools;
 
@@ -20,6 +21,9 @@ const FALLBACK_PROTOCOL_VERSION: &str = "2024-11-05";
 
 #[derive(Args, Debug, Clone)]
 pub struct McpArgs {
+    #[command(subcommand)]
+    pub action: Option<McpAction>,
+
     /// Directory where MCP tools write exported files, renders, and builds
     /// (defaults to `UNREALIZER_MCP_OUTPUT_DIR` or `<temp_dir>/unrealizer-mcp`).
     #[arg(long, value_name = "DIR")]
@@ -36,6 +40,12 @@ pub struct McpArgs {
     /// Maximum seconds to wait for any single tool call before killing it.
     #[arg(long, default_value_t = 120, value_name = "SECS")]
     pub timeout: u64,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum McpAction {
+    /// Print or safely install MCP configuration for Claude Desktop, Claude Code, Cursor, VS Code, or Antigravity
+    Setup(setup::McpSetupArgs),
 }
 
 #[derive(Debug, Clone)]
@@ -66,7 +76,10 @@ impl From<&McpArgs> for McpConfig {
     }
 }
 
-pub fn run(args: &McpArgs) -> anyhow::Result<()> {
+pub fn run(args: &McpArgs, json_mode: bool) -> anyhow::Result<()> {
+    if let Some(McpAction::Setup(setup_args)) = &args.action {
+        return setup::run(setup_args, json_mode);
+    }
     let cfg = McpConfig::from(args);
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
@@ -217,7 +230,7 @@ pub(crate) fn handle_message(msg: Value, cfg: &McpConfig) -> Option<Value> {
                         "Unrealizer MCP server for inspecting, converting, mixing, map-building, 3D-printing, rendering, and driving the live 3D viewer for Unreal Engine 1-5 assets. \
                         Start with `unrealizer_games` or `unrealizer_scan` on a package/install. \
                         Read `unrealizer://recipes/schema` or `unrealizer://map-builder/schema` before writing mixer recipes or map projects. \
-                        Use `unrealizer_render` for offline showcase PNGs, or drive a live window with `unrealizer_viewer_open`, `unrealizer_viewer_set_material`, `unrealizer_viewer_camera`, `unrealizer_viewer_animation`, and `unrealizer_viewer_screenshot`. \
+                        Use `unrealizer_render` for offline showcase PNGs, or drive a live window with `unrealizer_viewer_open`, `unrealizer_viewer_set_material`, `unrealizer_viewer_camera`, `unrealizer_viewer_animation`, `unrealizer_viewer_screenshot`, and `unrealizer_viewer_export`. \
                         Outputs default to `{}` unless `--allow-write-anywhere` is enabled.",
                         cfg.output_dir.display()
                     )
@@ -341,7 +354,7 @@ mod tests {
         assert_eq!(frames[0]["result"]["protocolVersion"], "2025-03-26");
         assert_eq!(frames[0]["result"]["serverInfo"]["name"], "unrealizer");
         assert_eq!(frames[1]["id"], 2);
-        assert_eq!(frames[2]["result"]["tools"].as_array().unwrap().len(), 28);
+        assert_eq!(frames[2]["result"]["tools"].as_array().unwrap().len(), 29);
         assert_eq!(
             frames[3]["result"]["resources"].as_array().unwrap().len(),
             5

@@ -89,7 +89,7 @@ fn mcp_stdio_round_trip_and_build_map() {
     assert_eq!(frames.len(), 4, "expected 4 JSON-RPC replies");
 
     assert_eq!(frames[0]["result"]["protocolVersion"], "2024-11-05");
-    assert_eq!(frames[1]["result"]["tools"].as_array().unwrap().len(), 28);
+    assert_eq!(frames[1]["result"]["tools"].as_array().unwrap().len(), 29);
 
     assert_eq!(frames[2]["result"]["isError"], false);
     assert!(frames[2]["result"]["content"][0]["text"]
@@ -141,10 +141,11 @@ fn mcp_stdio_talks_to_live_viewer_bridge() {
 
     let expected_token = token.clone();
     let server_thread = std::thread::spawn(move || {
-        // Expect 5 connections:
+        // Expect 8 connections:
         // 1) ping from status, 2) status, 3) ping from screenshot, 4) screenshot,
-        // 5) ping from resources/read, 6) status from resources/read.
-        for _ in 0..6 {
+        // 5) ping from resources/read, 6) status from resources/read,
+        // 7) ping from export, 8) export_gltf.
+        for _ in 0..8 {
             let (mut stream, _) = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -181,6 +182,18 @@ fn mcp_stdio_talks_to_live_viewer_bridge() {
                         }
                     }
                 }),
+                "export_gltf" => {
+                    let out_dir = req["command"]["output_dir"].as_str().unwrap();
+                    assert!(out_dir.contains("exported"));
+                    json!({
+                        "ok": true,
+                        "data": {
+                            "dir": out_dir,
+                            "gltf": format!("{out_dir}/TestMesh.gltf"),
+                            "textures": 1
+                        }
+                    })
+                }
                 other => panic!("unexpected mock bridge command `{other}`"),
             };
             writeln!(stream, "{resp}").unwrap();
@@ -268,6 +281,24 @@ fn mcp_stdio_talks_to_live_viewer_bridge() {
             "method": "resources/read",
             "params": { "uri": "unrealizer://viewer/state" }
         }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "unrealizer_viewer_export",
+                "arguments": { "output": "exported", "name": "TestMesh" }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "unrealizer_viewer_export",
+                "arguments": { "output": "../escape" }
+            }
+        }),
     ];
 
     for req in &requests {
@@ -285,7 +316,7 @@ fn mcp_stdio_talks_to_live_viewer_bridge() {
     assert!(status.success(), "unrealizer mcp exited with {status}");
     server_thread.join().unwrap();
 
-    assert_eq!(frames.len(), 8);
+    assert_eq!(frames.len(), 10);
     assert_eq!(frames[1]["result"]["isError"], false);
     assert!(frames[1]["result"]["content"][0]["text"]
         .as_str()
@@ -318,6 +349,14 @@ fn mcp_stdio_talks_to_live_viewer_bridge() {
         .as_str()
         .unwrap()
         .contains("TestMesh"));
+
+    // Viewer export routes cleanly through bridge and blocks traversal.
+    assert_eq!(frames[8]["result"]["isError"], false);
+    assert!(frames[8]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("TestMesh.gltf"));
+    assert_eq!(frames[9]["result"]["isError"], true);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

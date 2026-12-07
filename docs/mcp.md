@@ -6,6 +6,14 @@ No extra Python or Node runtime is needed — the server runs inside the single 
 
 ---
 
+## A note on AI
+
+AI was used to help build Unrealizer and write the code. I designed what the program does, and I plan to keep maintaining it.
+
+Starting in v0.3.13, you can plug Unrealizer into an AI assistant if you want, or ignore AI completely and just run the 3D viewer and commands yourself. Everything runs locally either way, and you can turn off the live viewer bridge with `--no-bridge`.
+
+---
+
 ## Quick start
 
 Test it from any terminal:

@@ -26,6 +26,12 @@ My favorite part is the **Character and Weapon Mixer**. You can take a head from
 
 New here? The [user guide](docs/guide/README.md) walks through everything step by step, with screenshots, starting from install. For a short version, read the [quick start](docs/quick-start.md); for answers to specific questions, the [wiki](docs/wiki/README.md).
 
+### A note on AI
+
+AI was used to help build Unrealizer and write the code. I designed what the program does, and I plan to keep maintaining it.
+
+Starting in v0.3.13, you can plug Unrealizer into an AI assistant if you want, or ignore AI completely and just run the 3D viewer and commands yourself. Everything runs locally either way, and you can turn off the live viewer bridge with `--no-bridge`.
+
 **Watch & Download:** [YouTube Walkthrough (3:17)](https://youtu.be/OVXuEYosCtg) · [GitHub Releases](https://github.com/urpackage-org/Unrealizer/releases/tag/v0.3.13) · [Nexus Mods](https://www.nexusmods.com/unrealtournament2004/mods/2516) · [ModDB](https://www.moddb.com/games/unreal-tournament-2004/downloads/unrealizer-v010) · [GameBanana](https://gamebanana.com/tools/25223) · [urPackage Mod Hub](https://urpackage.net/)
 
 ---

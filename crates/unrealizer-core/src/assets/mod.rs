@@ -4,6 +4,7 @@ pub mod common;
 pub mod golem;
 pub mod level;
 pub mod linear;
+pub mod psk;
 pub mod sound;
 pub mod texture;
 pub mod ue1;

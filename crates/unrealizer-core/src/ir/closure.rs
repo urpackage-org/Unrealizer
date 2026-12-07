@@ -48,6 +48,8 @@ pub enum CharacterSource {
         path: String,
         blueprint: Option<String>,
     },
+    /// An ActorX `.psk` skeletal mesh (with optional `.psa` animations).
+    ActorXPsk { path: String },
 }
 
 /// A fully-resolved character closure ready for conversion.
@@ -144,6 +146,9 @@ fn source_description(source: &CharacterSource) -> String {
         }
         CharacterSource::Unreal2Golem { path, .. } => {
             format!("unreal2_golem: {}", redact_home_path(path))
+        }
+        CharacterSource::ActorXPsk { path } => {
+            format!("psk: {}", redact_home_path(path))
         }
     }
 }

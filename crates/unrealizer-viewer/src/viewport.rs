@@ -39,6 +39,74 @@ impl Viewport {
         }
     }
 
+    /// Record `scene`'s current revision as already framed so subsequent renders keep the camera.
+    pub fn mark_framed(&mut self, scene: &Scene) {
+        self.framed_revision = Some(scene.revision());
+    }
+
+    /// Capture the current scene using the viewport's active camera and render options into PNG bytes.
+    pub fn capture_png(
+        &mut self,
+        frame: &eframe::Frame,
+        scene: &Scene,
+        size: [u32; 2],
+        transparent: bool,
+    ) -> anyhow::Result<Vec<u8>> {
+        use image::ImageEncoder as _;
+
+        if scene.models().is_empty() {
+            anyhow::bail!("viewport is empty; open a 3D model before capturing a screenshot");
+        }
+        let Some(state) = frame.wgpu_render_state() else {
+            anyhow::bail!("GPU render state unavailable (headless or no active window)");
+        };
+        let w = size[0].clamp(64, 4096);
+        let h = size[1].clamp(64, 4096);
+        const MAX_CAPTURE_PIXELS: u64 = 4_194_304;
+        if (w as u64) * (h as u64) > MAX_CAPTURE_PIXELS {
+            anyhow::bail!(
+                "requested screenshot size {w}×{h} exceeds {MAX_CAPTURE_PIXELS} pixel limit (try 2048×2048 or smaller)"
+            );
+        }
+        if self.framed_revision != Some(scene.revision()) && !self.keep_camera {
+            self.frame_scene(scene);
+            self.framed_revision = Some(scene.revision());
+        }
+        let renderer = self
+            .renderer
+            .get_or_insert_with(|| ViewportRenderer::new(&state.device, &state.queue));
+        let mut capture = renderer.capture_with_alpha(
+            &state.device,
+            &state.queue,
+            scene,
+            &self.camera,
+            &self.options,
+            [w, h],
+            if transparent { 0.0 } else { 1.0 },
+        );
+        for px in capture.pixels.chunks_mut(4) {
+            if !transparent {
+                px[3] = 255;
+            } else {
+                let a = px[3];
+                if a > 0 && a < 255 {
+                    let a32 = a as u32;
+                    for c in &mut px[..3] {
+                        *c = ((*c as u32 * 255 + a32 / 2) / a32).min(255) as u8;
+                    }
+                }
+            }
+        }
+        let mut png_bytes = Vec::new();
+        let encoder = image::codecs::png::PngEncoder::new_with_quality(
+            &mut png_bytes,
+            image::codecs::png::CompressionType::Fast,
+            image::codecs::png::FilterType::Sub,
+        );
+        encoder.write_image(&capture.pixels, w, h, image::ExtendedColorType::Rgba8)?;
+        Ok(png_bytes)
+    }
+
     /// Record the scene's updated revision as already framed if `prev_rev`
     /// was already framed, so the camera stays put across in-place material edits
     /// without suppressing initial framing for a freshly loaded asset.

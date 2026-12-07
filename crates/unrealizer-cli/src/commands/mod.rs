@@ -13,6 +13,7 @@ pub mod export_texture;
 pub mod games;
 pub mod info;
 pub mod list;
+pub mod mcp;
 pub mod mix;
 pub mod mix_weapon;
 pub mod pack_sound;

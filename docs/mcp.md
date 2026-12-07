@@ -1,0 +1,120 @@
+# MCP server for AI assistants (`unrealizer mcp`)
+
+Unrealizer ships a built-in Model Context Protocol (**MCP**) server over stdio so Claude Desktop, Claude Code, Cursor, VS Code, Gemini CLI, and other MCP clients can inspect Unreal packages, convert assets, mix characters and weapons, build `.t3d` + glTF maps, prepare 3D prints, and view rendered PNG previews directly.
+
+No extra Python or Node runtime is needed — the server runs inside the single `unrealizer` executable.
+
+---
+
+## Quick start
+
+Test it from any terminal:
+
+```sh
+unrealizer mcp --output-dir ./mcp-out
+```
+
+Logs go strictly to `stderr` so `stdout` stays clean JSON-RPC 2.0 (`2025-03-26` and `2024-11-05`).
+
+### Client setup
+
+Add this server block to **Claude Desktop** (`claude_desktop_config.json`), **Cursor** (`.cursor/mcp.json`), **VS Code** (`.vscode/mcp.json`), or **Gemini CLI / Antigravity** (`mcp_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "unrealizer": {
+      "command": "unrealizer",
+      "args": ["mcp", "--output-dir", "/path/to/unrealizer-mcp-output"]
+    }
+  }
+}
+```
+
+Or register directly in **Claude Code**:
+
+```sh
+claude mcp add unrealizer -- unrealizer mcp --output-dir ~/unrealizer-mcp-output
+```
+
+---
+
+## Safety options
+
+By default, the MCP server is sandboxed against accidental writes into your game installs:
+
+| Flag / env | Default | Effect |
+|---|---|---|
+| `--output-dir <DIR>` / `UNREALIZER_MCP_OUTPUT_DIR` | `<temp_dir>/unrealizer-mcp` | Directory where renders, exports, mixes, maps, and batch reports are written. Relative `output` paths resolve here. |
+| `--allow-write-anywhere` | `false` | Permits passing absolute `output` paths outside `--output-dir`. Without this flag, `..` traversal or external output paths are rejected. |
+| `--allow-install` | `false` | Allows `unrealizer_mix` to write or run `ucc make` inside detected game / UE5 project folders (`install`, `overwrite`, `compile`). |
+| `--timeout <SECS>` | `120` | Kills any single tool subprocess that runs past this limit. |
+
+---
+
+## Tools (28)
+
+### Inspection & Discovery (read-only)
+
+| Tool | Purpose |
+|---|---|
+| `unrealizer_games` | Detect Steam and local Unreal installs and UE5 projects |
+| `unrealizer_support` | List supported games, asset classes, and known quirks |
+| `unrealizer_scan` | Identify any package, archive, `.psk`/`.psa`, `.gem`, `.3d`, or folder |
+| `unrealizer_info` | Package header metadata (version, licensee, flags, counts) |
+| `unrealizer_list` | List all export indices, classes, and names in a package |
+| `unrealizer_browse` | Structured package metadata + single-export detail |
+| `unrealizer_weapon_info` | Inspect weapon part splits and UnrealScript fire modes |
+| `unrealizer_unpack_list` | List files inside `.umod`, `.umd`, `.pak`, or `.utoc/.ucas` |
+| `unrealizer_script_outline` | List UnrealScript classes, variables, functions, and states |
+| `unrealizer_script_explain` | Translate `ucc make` compiler errors into plain guidance |
+| `unrealizer_recipe_check` | Validate shareable `.recipe.json` files or inline `recipe_json` |
+| `unrealizer_render` | Render a showcase PNG and return an inline `image/png` block for vision models |
+
+### Conversion, Mixing, Mapping & 3D Printing
+
+| Tool | Purpose |
+|---|---|
+| `unrealizer_convert` | Convert assets or maps to `gltf`, `ue45`, or `ut2004` |
+| `unrealizer_export_texture` | Export texture(s) to PNG/TGA/EXR (returns inline PNG for single exports) |
+| `unrealizer_export_sound` | Export audio/music to WAV/OGG/tracker formats |
+| `unrealizer_mix` | Build character or weapon mixes (`recipe_path` or inline `recipe_json`, optional `render_preview`) |
+| `unrealizer_build_map` | Build UT99/UT2004 `.t3d` + glTF arenas from `starter`, `project_path`, or inline `project_json` |
+| `unrealizer_print` | Prepare watertight `.3mf`, `.stl`, or `.obj` 3D prints |
+| `unrealizer_batch` | Check or batch-convert an entire game/mod/pak with `batch-report.json` |
+| `unrealizer_script_extract` | Extract `.uc` source classes from a `.u` package |
+| `unrealizer_unpack` | Extract `.umod`, `.umd`, `.pak`, or `.utoc/.ucas` archives |
+
+### Live 3D Viewer Bridge
+
+Control a running `unrealizer-viewer` window interactively (or auto-launch one on first `unrealizer_viewer_open`):
+
+| Tool | Purpose |
+|---|---|
+| `unrealizer_viewer_status` | Read loaded model, material slots, animation list, camera, render look, and recent logs |
+| `unrealizer_viewer_open` | Open a package, export, `.pak`/`.utoc` entry, `.gltf`, texture, sound, or script in the live viewer |
+| `unrealizer_viewer_camera` | Frame, reset, apply presets (`front`, `back`, `left`, `right`, `top`, `three_quarter`), or set yaw/pitch/distance/FOV |
+| `unrealizer_viewer_view` | Change shading (`lit`, `clay`, `unlit`, `wireframe`, `lit_wireframe`, `normals`), backdrop, lighting, exposure, grid, bones, tool tab, or clear |
+| `unrealizer_viewer_set_material` | Swap any slot's texture/shader/material from a package, archive, or image file, tune PBR/blend properties, or reset |
+| `unrealizer_viewer_animation` | Play, pause, stop, scrub (`time` / `frame`), or adjust speed/looping on skeletal animations |
+| `unrealizer_viewer_screenshot` | Capture the live 3D viewport as an inline `image/png` (optionally save inside `--output-dir` with `.png` / `overwrite`) |
+
+**Bridge security:** `unrealizer-viewer` binds only to `127.0.0.1` on an ephemeral port and writes a per-session 256-bit random token into `<config_dir>/unrealizer/viewer-bridge.json` (`0600` on Unix). Pass `--no-bridge` (or set `UNREALIZER_VIEWER_NO_BRIDGE=1`) when launching `unrealizer-viewer` to disable the bridge, or `--bridge-file <PATH>` / `UNREALIZER_VIEWER_BRIDGE_FILE` to isolate sessions.
+
+---
+
+## Resources & Prompts
+
+**Resources (`resources/read`):**
+- `unrealizer://games` — detected installs and character install status (`application/json`)
+- `unrealizer://support` — structured game support catalog (`application/json`)
+- `unrealizer://recipes/schema` — character & weapon mixer recipe field guide (`text/markdown`)
+- `unrealizer://map-builder/schema` — `.map.json` brush/actor/pickup reference (`text/markdown`)
+- `unrealizer://viewer/state` — live 3D viewer state snapshot (`application/json`)
+
+**Prompts (`prompts/get`):**
+- `kitbash-character`
+- `kitbash-weapon`
+- `inspect-and-convert`
+- `build-arena-map`
+- `live-viewer-lookdev`

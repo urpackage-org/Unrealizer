@@ -4011,6 +4011,7 @@ name = "unrealizer-cli"
 version = "0.3.12"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "libc",
  "serde",
@@ -4069,11 +4070,13 @@ version = "0.3.12"
 dependencies = [
  "ab_glyph",
  "anyhow",
+ "base64 0.22.1",
  "bytemuck",
  "eframe",
  "egui",
  "egui_kittest",
  "epaint_default_fonts",
+ "getrandom",
  "glam",
  "gltf",
  "image 0.25.10",

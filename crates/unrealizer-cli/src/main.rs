@@ -263,6 +263,8 @@ enum Command {
     /// UnrealScript: extract source from .u packages, outline classes, explain errors
     #[command(subcommand)]
     Script(ScriptCommand),
+    /// Run an MCP (Model Context Protocol) stdio server for LLM and AI agent integrations
+    Mcp(commands::mcp::McpArgs),
 }
 
 #[derive(Subcommand)]
@@ -306,9 +308,16 @@ fn main() -> anyhow::Result<()> {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
-    tracing_subscriber::fmt::init();
 
     let cli = Cli::parse();
+    if matches!(cli.command, Some(Command::Mcp(_))) {
+        // Keep MCP stdio stdout strictly reserved for JSON-RPC 2.0 frames.
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .init();
+    } else {
+        tracing_subscriber::fmt().init();
+    }
     if let Some(v) = &cli.ue_version {
         let v: unrealizer_core::package::ue_version::UeVersion =
             v.parse().map_err(|e: String| anyhow::anyhow!(e))?;
@@ -494,6 +503,7 @@ fn main() -> anyhow::Result<()> {
             all,
             mip,
         } => commands::export_texture::run(&package, object.as_deref(), &output, all, mip),
+        Command::Mcp(args) => commands::mcp::run(&args),
     }
 }
 
@@ -535,5 +545,6 @@ mod tests {
             "out",
         ])
         .is_ok());
+        assert!(Cli::try_parse_from(["unrealizer", "mcp", "--timeout", "30"]).is_ok());
     }
 }

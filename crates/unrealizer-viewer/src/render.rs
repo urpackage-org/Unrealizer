@@ -18,6 +18,7 @@ use crate::camera::OrbitCamera;
 use crate::scene::{Scene, ViewImage, ViewMesh};
 
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+const HDR_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SAMPLES: u32 = 4;
 
@@ -157,14 +158,16 @@ pub enum LightingPreset {
     StudioBright,
     SoftEven,
     DramaticRim,
+    CinematicStudio,
     ClassicEditor,
 }
 
 impl LightingPreset {
-    pub const ALL: [LightingPreset; 4] = [
+    pub const ALL: [LightingPreset; 5] = [
         LightingPreset::StudioBright,
         LightingPreset::SoftEven,
         LightingPreset::DramaticRim,
+        LightingPreset::CinematicStudio,
         LightingPreset::ClassicEditor,
     ];
 
@@ -173,6 +176,7 @@ impl LightingPreset {
             LightingPreset::StudioBright => "Studio Bright (Default)",
             LightingPreset::SoftEven => "Soft Inspection",
             LightingPreset::DramaticRim => "Dramatic Rim",
+            LightingPreset::CinematicStudio => "Cinematic Studio",
             LightingPreset::ClassicEditor => "Classic UE",
         }
     }
@@ -191,6 +195,7 @@ impl LightingPreset {
                 toon_bands: 0.0,
                 headlight: 0.32,
                 back_light: false,
+                ..Lighting::default()
             },
             LightingPreset::SoftEven => Lighting {
                 key_yaw: 0.35,
@@ -204,6 +209,7 @@ impl LightingPreset {
                 toon_bands: 0.0,
                 headlight: 0.45,
                 back_light: false,
+                ..Lighting::default()
             },
             LightingPreset::DramaticRim => Lighting {
                 key_yaw: 1.25,
@@ -217,6 +223,28 @@ impl LightingPreset {
                 toon_bands: 0.0,
                 headlight: 0.18,
                 back_light: false,
+                ..Lighting::default()
+            },
+            LightingPreset::CinematicStudio => Lighting {
+                key_yaw: 0.785,
+                key_height: 0.47,
+                key_world: None,
+                key_color: [1.95, 1.84, 1.70],
+                sky: [0.065, 0.070, 0.080],
+                ground: [0.035, 0.035, 0.040],
+                rim: [0.78, 0.90, 1.08],
+                specular: 0.30,
+                toon_bands: 0.0,
+                headlight: 0.0,
+                back_light: true,
+                fill_yaw: -0.90,
+                fill_height: 0.15,
+                fill_color: [0.54, 0.55, 0.57],
+                rim_yaw: -2.45,
+                rim_height: 0.70,
+                key_softness: 0.12,
+                shadow_softness: 12.0,
+                three_point: true,
             },
             LightingPreset::ClassicEditor => Lighting::default(),
         }
@@ -235,6 +263,20 @@ pub struct RenderOptions {
     pub filmic: bool,
     /// Key-light shadows and ambient occlusion (photo mode captures).
     pub shadows: bool,
+    /// Capture linear HDR `Rgba16Float` without inline ACES clamping.
+    pub hdr: bool,
+    /// Enable character shader upgrades (skin SSS, armor clearcoat, glossy eyes).
+    pub cinematic_materials: bool,
+    /// Authoritative meters per Unreal unit for the loaded game profile.
+    pub meters_per_unit: f32,
+    /// Procedural micro-roughness noise weight `(0..1)`.
+    pub procedural_roughness: f32,
+    /// Subsurface scattering scale multiplier.
+    pub sss_scale: f32,
+    /// Clearcoat scale multiplier.
+    pub coat_scale: f32,
+    /// Modulate armor clearcoat & roughness using the UE2 specular mask.
+    pub use_reflection_mask_for_coat: bool,
 }
 
 impl Default for RenderOptions {
@@ -248,6 +290,13 @@ impl Default for RenderOptions {
             exposure: 1.15,
             filmic: false,
             shadows: false,
+            hdr: false,
+            cinematic_materials: false,
+            meters_per_unit: 0.01905,
+            procedural_roughness: 0.55,
+            sss_scale: 1.0,
+            coat_scale: 1.0,
+            use_reflection_mask_for_coat: false,
         }
     }
 }
@@ -279,6 +328,19 @@ pub struct Lighting {
     /// Photo mode only: `rim` is a lamp behind and above the subject that
     /// lights top and back edges in the surface colour, instead of a halo.
     pub back_light: bool,
+    /// Opposite-side fill light yaw/height relative to camera view.
+    pub fill_yaw: f32,
+    pub fill_height: f32,
+    pub fill_color: [f32; 3],
+    /// Behind+above rim light yaw/height relative to camera view.
+    pub rim_yaw: f32,
+    pub rim_height: f32,
+    /// Softbox specular roughness floor for the key area light.
+    pub key_softness: f32,
+    /// Shadow PCF kernel multiplier (`1.0` crisp 4x4, `3.5` soft studio area).
+    pub shadow_softness: f32,
+    /// Enable full positioned 3-point studio area lighting (Key + Fill + Back).
+    pub three_point: bool,
 }
 
 impl Default for Lighting {
@@ -295,6 +357,14 @@ impl Default for Lighting {
             toon_bands: 0.0,
             headlight: 0.0,
             back_light: false,
+            fill_yaw: -0.90,
+            fill_height: 0.15,
+            fill_color: [0.0; 3],
+            rim_yaw: -2.45,
+            rim_height: 0.70,
+            key_softness: 0.0,
+            shadow_softness: 1.0,
+            three_point: false,
         }
     }
 }
@@ -309,6 +379,10 @@ struct FrameUniform {
     sky: [f32; 4],
     ground: [f32; 4],
     rim: [f32; 4],
+    fill_dir: [f32; 4],
+    fill_col: [f32; 4],
+    back_dir: [f32; 4],
+    studio: [f32; 4],
 }
 
 /// Photo-mode shadows: the key light's shadow map and the ambient
@@ -346,13 +420,17 @@ struct MaterialUniform {
     base_color: [f32; 4],
     flags: [f32; 4],
     // x = blend mode (0=opaque, 1=masked, 2=translucent, 3=additive, 4=modulate),
-    // y = unlit (0/1), z = alpha_cutoff
+    // y = unlit (0/1), z = alpha_cutoff, w = has metal_rough_map (0/1)
     params: [f32; 4],
     // x = roughness, y = metalness (factors; the map multiplies them),
-    // z = has an env-map reflection (bindings 6 and 7)
+    // z = has an env-map reflection (bindings 6 and 7), w = class (0..3)
     pbr: [f32; 4],
-    // rgb = glow colour (multiplies the glow map)
+    // rgb = glow colour (multiplies the glow map), w = clearcoat roughness
     emissive: [f32; 4],
+    // rgb = subsurface scattering radius, w = subsurface weight
+    sss: [f32; 4],
+    // x = clearcoat weight, y = dielectric F0, z = micro rough min, w = micro rough max
+    coat: [f32; 4],
 }
 
 #[repr(C)]
@@ -408,6 +486,14 @@ struct Targets {
 
 impl Targets {
     fn new(device: &wgpu::Device, size: [u32; 2]) -> Self {
+        Self::new_with_format(device, size, COLOR_FORMAT)
+    }
+
+    fn new_hdr(device: &wgpu::Device, size: [u32; 2]) -> Self {
+        Self::new_with_format(device, size, HDR_COLOR_FORMAT)
+    }
+
+    fn new_with_format(device: &wgpu::Device, size: [u32; 2], format: wgpu::TextureFormat) -> Self {
         let make = |label, format, samples, usage| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -427,14 +513,13 @@ impl Targets {
         let attach = wgpu::TextureUsages::RENDER_ATTACHMENT;
         let resolve_texture = make(
             "viewport-color",
-            COLOR_FORMAT,
+            format,
             1,
             attach | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
         );
         Targets {
             size,
-            msaa: make("viewport-msaa", COLOR_FORMAT, SAMPLES, attach)
-                .create_view(&Default::default()),
+            msaa: make("viewport-msaa", format, SAMPLES, attach).create_view(&Default::default()),
             depth: make("viewport-depth", DEPTH_FORMAT, SAMPLES, attach)
                 .create_view(&Default::default()),
             resolve: resolve_texture.create_view(&Default::default()),
@@ -457,6 +542,9 @@ pub struct ViewportRenderer {
     /// stand-ins until then.
     shadow_maps: ShadowMaps,
     shadow_pipeline: wgpu::RenderPipeline,
+    camera_depth_pipeline: wgpu::RenderPipeline,
+    camera_depth_buf: wgpu::Buffer,
+    camera_depth_bind: wgpu::BindGroup,
     light_layout: wgpu::BindGroupLayout,
     flat_normal: wgpu::TextureView,
     model_layout: wgpu::BindGroupLayout,
@@ -467,6 +555,10 @@ pub struct ViewportRenderer {
     translucent_pipeline: wgpu::RenderPipeline,
     additive_pipeline: wgpu::RenderPipeline,
     modulate_pipeline: wgpu::RenderPipeline,
+    hdr_mesh_pipeline: wgpu::RenderPipeline,
+    hdr_translucent_pipeline: wgpu::RenderPipeline,
+    hdr_additive_pipeline: wgpu::RenderPipeline,
+    hdr_modulate_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     overlay_pipeline: wgpu::RenderPipeline,
     models: Vec<GpuModel>,
@@ -672,9 +764,9 @@ impl ViewportRenderer {
             ..depth(true, wgpu::CompareFunction::Less)
         };
 
-        let make_mesh_pipeline = |label, blend: wgpu::BlendState, depth_state| {
+        let make_mesh_pipeline = |label, format, blend: wgpu::BlendState, depth_state| {
             let target = [Some(wgpu::ColorTargetState {
-                format: COLOR_FORMAT,
+                format,
                 blend: Some(blend),
                 write_mask: wgpu::ColorWrites::ALL,
             })];
@@ -708,50 +800,80 @@ impl ViewportRenderer {
                 cache: None,
             })
         };
-        let mesh_pipeline = make_mesh_pipeline(
-            "mesh",
-            wgpu::BlendState::ALPHA_BLENDING,
-            surface_depth.clone(),
-        );
+        let additive_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let modulate_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Dst,
+                dst_factor: wgpu::BlendFactor::Src,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
         let alpha_depth = wgpu::DepthStencilState {
             bias: surface_depth.bias,
             ..depth(false, wgpu::CompareFunction::LessEqual)
         };
+        let mesh_pipeline = make_mesh_pipeline(
+            "mesh",
+            COLOR_FORMAT,
+            wgpu::BlendState::ALPHA_BLENDING,
+            surface_depth.clone(),
+        );
         let translucent_pipeline = make_mesh_pipeline(
             "mesh-translucent",
+            COLOR_FORMAT,
             wgpu::BlendState::ALPHA_BLENDING,
             alpha_depth.clone(),
         );
         let additive_pipeline = make_mesh_pipeline(
             "mesh-additive",
-            wgpu::BlendState {
-                color: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::One,
-                    dst_factor: wgpu::BlendFactor::One,
-                    operation: wgpu::BlendOperation::Add,
-                },
-                alpha: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::One,
-                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                    operation: wgpu::BlendOperation::Add,
-                },
-            },
+            COLOR_FORMAT,
+            additive_blend,
             alpha_depth.clone(),
         );
         let modulate_pipeline = make_mesh_pipeline(
             "mesh-modulate",
-            wgpu::BlendState {
-                color: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::Dst,
-                    dst_factor: wgpu::BlendFactor::Src,
-                    operation: wgpu::BlendOperation::Add,
-                },
-                alpha: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::Zero,
-                    dst_factor: wgpu::BlendFactor::One,
-                    operation: wgpu::BlendOperation::Add,
-                },
-            },
+            COLOR_FORMAT,
+            modulate_blend,
+            alpha_depth.clone(),
+        );
+        let hdr_mesh_pipeline = make_mesh_pipeline(
+            "hdr-mesh",
+            HDR_COLOR_FORMAT,
+            wgpu::BlendState::ALPHA_BLENDING,
+            surface_depth,
+        );
+        let hdr_translucent_pipeline = make_mesh_pipeline(
+            "hdr-mesh-translucent",
+            HDR_COLOR_FORMAT,
+            wgpu::BlendState::ALPHA_BLENDING,
+            alpha_depth.clone(),
+        );
+        let hdr_additive_pipeline = make_mesh_pipeline(
+            "hdr-mesh-additive",
+            HDR_COLOR_FORMAT,
+            additive_blend,
+            alpha_depth.clone(),
+        );
+        let hdr_modulate_pipeline = make_mesh_pipeline(
+            "hdr-mesh-modulate",
+            HDR_COLOR_FORMAT,
+            modulate_blend,
             alpha_depth,
         );
         let _ = &color_target;
@@ -769,44 +891,65 @@ impl ViewportRenderer {
             ],
             ..Default::default()
         });
-        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("shadow"),
-            layout: Some(&shadow_layout),
-            vertex: wgpu::VertexState {
-                module: &shadow_shader,
-                entry_point: Some("vs_shadow"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<MeshVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
-                })],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: Default::default(),
-                bias: wgpu::DepthBiasState {
-                    constant: 2,
-                    slope_scale: 2.0,
-                    clamp: 0.0,
+        let make_depth_pipeline = |label, bias| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&shadow_layout),
+                vertex: wgpu::VertexState {
+                    module: &shadow_shader,
+                    entry_point: Some("vs_shadow"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<MeshVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
+                    })],
                 },
-            }),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shadow_shader,
-                entry_point: Some("fs_shadow"),
-                compilation_options: Default::default(),
-                targets: &[],
-            }),
-            multiview_mask: None,
-            cache: None,
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    stencil: Default::default(),
+                    bias,
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shadow_shader,
+                    entry_point: Some("fs_shadow"),
+                    compilation_options: Default::default(),
+                    targets: &[],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let shadow_pipeline = make_depth_pipeline(
+            "shadow",
+            wgpu::DepthBiasState {
+                constant: 2,
+                slope_scale: 2.0,
+                clamp: 0.0,
+            },
+        );
+        let camera_depth_pipeline = make_depth_pipeline("camera-depth", Default::default());
+        let camera_depth_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("camera-depth"),
+            size: std::mem::size_of::<LightUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let camera_depth_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("camera-depth"),
+            layout: &light_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera_depth_buf.as_entire_binding(),
+            }],
         });
 
         let line_pipeline_with = |label, depth_state| {
@@ -852,6 +995,9 @@ impl ViewportRenderer {
             shadow_sampler,
             shadow_maps,
             shadow_pipeline,
+            camera_depth_pipeline,
+            camera_depth_buf,
+            camera_depth_bind,
             light_layout,
             flat_normal,
             model_layout,
@@ -862,6 +1008,10 @@ impl ViewportRenderer {
             translucent_pipeline,
             additive_pipeline,
             modulate_pipeline,
+            hdr_mesh_pipeline,
+            hdr_translucent_pipeline,
+            hdr_additive_pipeline,
+            hdr_modulate_pipeline,
             line_pipeline,
             overlay_pipeline,
             models: Vec::new(),
@@ -1048,6 +1198,8 @@ impl ViewportRenderer {
                     unrealizer_core::ir::material::BlendMode::Additive => 3.0,
                     unrealizer_core::ir::material::BlendMode::Modulate => 4.0,
                 };
+                let profile =
+                    crate::photo::cinematic::classify_material_for_game(m, mesh.game, &mesh.source);
                 let uniform = MaterialUniform {
                     base_color: m.base_color,
                     flags: [
@@ -1058,14 +1210,31 @@ impl ViewportRenderer {
                         m.one_sided as u32 as f32,
                         normal_view.is_some() as u32 as f32,
                     ],
-                    params: [blend_code, m.unlit as u32 as f32, m.alpha_cutoff, 0.0],
+                    params: [
+                        blend_code,
+                        m.unlit as u32 as f32,
+                        m.alpha_cutoff,
+                        metal_rough_view.is_some() as u32 as f32,
+                    ],
                     pbr: [
                         m.surface.roughness,
                         m.surface.metallic,
                         has_reflection as u32 as f32,
-                        0.0,
+                        profile.class.as_code(),
                     ],
-                    emissive: [er, eg, eb, 0.0],
+                    emissive: [er, eg, eb, profile.coat_roughness],
+                    sss: [
+                        profile.sss_radius[0],
+                        profile.sss_radius[1],
+                        profile.sss_radius[2],
+                        profile.sss_weight,
+                    ],
+                    coat: [
+                        profile.coat_weight,
+                        profile.ior_f0,
+                        profile.micro_rough_min,
+                        profile.micro_rough_max,
+                    ],
                 };
                 let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("material"),
@@ -1203,6 +1372,7 @@ impl ViewportRenderer {
             options,
             targets,
             1.0,
+            false,
         );
 
         let mut renderer = state.renderer.write();
@@ -1237,24 +1407,44 @@ impl ViewportRenderer {
         options: &RenderOptions,
         targets: &Targets,
         clear_alpha: f64,
+        hdr: bool,
     ) {
         let eye = camera.eye();
         let rig = &options.lighting;
         let light = key_direction(camera, rig);
+        let fill = relative_light_direction(camera, rig.fill_yaw, rig.fill_height);
+        let back = relative_light_direction(camera, rig.rim_yaw, rig.rim_height);
         let [kr, kg, kb] = rig.key_color;
+        let mut pflags = 0u32;
+        if options.filmic {
+            pflags |= 1;
+        }
+        if rig.back_light {
+            pflags |= 2;
+        }
+        if hdr || options.hdr {
+            pflags |= 4;
+        }
+        if rig.three_point {
+            pflags |= 8;
+        }
+        if options.use_reflection_mask_for_coat && options.cinematic_materials {
+            pflags |= 16;
+        }
+        let studio = if options.cinematic_materials {
+            [
+                options.procedural_roughness.clamp(0.0, 1.0),
+                options.meters_per_unit.max(0.001),
+                options.sss_scale.max(0.0),
+                options.coat_scale.max(0.0),
+            ]
+        } else {
+            [0.0, options.meters_per_unit.max(0.001), 0.0, 0.0]
+        };
         let frame = FrameUniform {
             view_proj: view_proj.to_cols_array(),
             light_dir: [light.x, light.y, light.z, options.mode.shader_mode()],
-            eye: [
-                eye.x,
-                eye.y,
-                eye.z,
-                match (options.filmic, rig.back_light) {
-                    (false, _) => 0.0,
-                    (true, false) => 1.0,
-                    (true, true) => 2.0,
-                },
-            ],
+            eye: [eye.x, eye.y, eye.z, pflags as f32],
             key: [kr, kg, kb, rig.specular],
             sky: [rig.sky[0], rig.sky[1], rig.sky[2], rig.toon_bands],
             ground: [rig.ground[0], rig.ground[1], rig.ground[2], rig.headlight],
@@ -1264,6 +1454,15 @@ impl ViewportRenderer {
                 rig.rim[2],
                 options.exposure.clamp(0.25, 3.0),
             ],
+            fill_dir: [fill.x, fill.y, fill.z, rig.key_softness],
+            fill_col: [
+                rig.fill_color[0],
+                rig.fill_color[1],
+                rig.fill_color[2],
+                0.35,
+            ],
+            back_dir: [back.x, back.y, back.z, (rig.specular / 0.3).max(0.5)],
+            studio,
         };
         queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&frame));
         if !options.shadows {
@@ -1273,6 +1472,22 @@ impl ViewportRenderer {
                 bytemuck::bytes_of(&ShadowUniform::zeroed()),
             );
         }
+
+        let (mesh_pipe, trans_pipe, add_pipe, mod_pipe) = if hdr {
+            (
+                &self.hdr_mesh_pipeline,
+                &self.hdr_translucent_pipeline,
+                &self.hdr_additive_pipeline,
+                &self.hdr_modulate_pipeline,
+            )
+        } else {
+            (
+                &self.mesh_pipeline,
+                &self.translucent_pipeline,
+                &self.additive_pipeline,
+                &self.modulate_pipeline,
+            )
+        };
 
         let mut encoder = device.create_command_encoder(&Default::default());
         {
@@ -1309,7 +1524,7 @@ impl ViewportRenderer {
                 use unrealizer_core::ir::material::BlendMode;
 
                 // Pass 1: opaque and alpha-tested (masked) surfaces write depth.
-                pass.set_pipeline(&self.mesh_pipeline);
+                pass.set_pipeline(mesh_pipe);
                 for (m, p) in self
                     .models
                     .iter()
@@ -1335,9 +1550,9 @@ impl ViewportRenderer {
 
                 // Pass 2: blended (translucent / additive / modulate) surfaces without depth writes.
                 for (pipeline, target_mode) in [
-                    (&self.translucent_pipeline, BlendMode::Translucent),
-                    (&self.additive_pipeline, BlendMode::Additive),
-                    (&self.modulate_pipeline, BlendMode::Modulate),
+                    (trans_pipe, BlendMode::Translucent),
+                    (add_pipe, BlendMode::Additive),
+                    (mod_pipe, BlendMode::Modulate),
                 ] {
                     let mut bound_pipeline = false;
                     for (m, p) in self
@@ -1378,14 +1593,14 @@ impl ViewportRenderer {
                     }
                 }
             }
-            if options.show_grid {
+            if !hdr && options.show_grid {
                 if let Some((buf, count, _, _)) = &self.grid {
                     pass.set_pipeline(&self.line_pipeline);
                     pass.set_vertex_buffer(0, buf.slice(..));
                     pass.draw(0..*count, 0..1);
                 }
             }
-            if options.mode.draws_wire() {
+            if !hdr && options.mode.draws_wire() {
                 pass.set_pipeline(&self.line_pipeline);
                 for m in &self.models {
                     for (buf, count) in &m.wire {
@@ -1394,7 +1609,7 @@ impl ViewportRenderer {
                     }
                 }
             }
-            if options.show_bones {
+            if !hdr && options.show_bones {
                 if let Some((buf, count)) = &self.bones {
                     pass.set_pipeline(&self.overlay_pipeline);
                     pass.set_vertex_buffer(0, buf.slice(..));
@@ -1458,7 +1673,16 @@ impl ViewportRenderer {
                 }
                 let t = targets.as_ref().expect("created above");
                 let view_proj = tile_projection(size, [tx, ty, tw, th]) * full;
-                self.encode(device, queue, camera, view_proj, options, t, clear_alpha);
+                self.encode(
+                    device,
+                    queue,
+                    camera,
+                    view_proj,
+                    options,
+                    t,
+                    clear_alpha,
+                    false,
+                );
                 let pixels = read_texture(device, queue, &t.resolve_texture, [tw, th]);
                 for row in 0..th as usize {
                     let src = row * tw as usize * 4;
@@ -1472,6 +1696,138 @@ impl ViewportRenderer {
             pixels: out,
             key_shadow,
         }
+    }
+
+    /// Render the scene in linear `Rgba16Float` HDR at `size` (`[w * ss, h * ss]`)
+    /// plus an optional single-sample camera `Depth32Float` map at `depth_size`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_hdr(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        camera: &OrbitCamera,
+        options: &RenderOptions,
+        size: [u32; 2],
+        depth_size: Option<[u32; 2]>,
+    ) -> HdrCapture {
+        let size = [size[0].max(1), size[1].max(1)];
+        self.sync_scene(device, queue, scene);
+        self.ensure_grid(device, scene, is_light_background(options.background));
+        let key_shadow = if options.shadows && options.mode.draws_surface() {
+            self.render_shadows(device, queue, scene, camera, options)
+        } else {
+            None
+        };
+        let mut options = *options;
+        options.shadows = key_shadow.is_some();
+        options.hdr = true;
+        let options = &options;
+        let full = camera.view_proj(size[0] as f32 / size[1] as f32);
+        let tile = CAPTURE_TILE.min(device.limits().max_texture_dimension_2d);
+        let mut out = vec![[0f32; 4]; size[0] as usize * size[1] as usize];
+        let mut targets: Option<Targets> = None;
+        for ty in (0..size[1]).step_by(tile as usize) {
+            for tx in (0..size[0]).step_by(tile as usize) {
+                let tw = tile.min(size[0] - tx);
+                let th = tile.min(size[1] - ty);
+                if targets.as_ref().map(|t| t.size) != Some([tw, th]) {
+                    targets = Some(Targets::new_hdr(device, [tw, th]));
+                }
+                let t = targets.as_ref().expect("created above");
+                let view_proj = tile_projection(size, [tx, ty, tw, th]) * full;
+                self.encode(device, queue, camera, view_proj, options, t, 0.0, true);
+                let pixels = read_texture_hdr(device, queue, &t.resolve_texture, [tw, th]);
+                for row in 0..th as usize {
+                    let src = row * tw as usize;
+                    let dst = (ty as usize + row) * size[0] as usize + tx as usize;
+                    out[dst..dst + tw as usize].copy_from_slice(&pixels[src..src + tw as usize]);
+                }
+            }
+        }
+        let depth = depth_size.map(|dsize| self.capture_camera_depth(device, queue, camera, dsize));
+        HdrCapture {
+            pixels: out,
+            depth,
+            key_shadow,
+        }
+    }
+
+    fn capture_camera_depth(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        camera: &OrbitCamera,
+        size: [u32; 2],
+    ) -> Vec<f32> {
+        let size = [size[0].max(1), size[1].max(1)];
+        let full = camera.view_proj(size[0] as f32 / size[1] as f32);
+        let tile = CAPTURE_TILE.min(device.limits().max_texture_dimension_2d);
+        let mut out = vec![1.0f32; size[0] as usize * size[1] as usize];
+        let mut depth_tex: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)> = None;
+
+        for ty in (0..size[1]).step_by(tile as usize) {
+            for tx in (0..size[0]).step_by(tile as usize) {
+                let tw = tile.min(size[0] - tx);
+                let th = tile.min(size[1] - ty);
+                if depth_tex.as_ref().map(|t| (t.0, t.1)) != Some((tw, th)) {
+                    let tex = device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("camera-depth"),
+                        size: wgpu::Extent3d {
+                            width: tw,
+                            height: th,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: DEPTH_FORMAT,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::COPY_SRC,
+                        view_formats: &[],
+                    });
+                    let view = tex.create_view(&Default::default());
+                    depth_tex = Some((tw, th, tex, view));
+                }
+                let (_, _, tex, view) = depth_tex.as_ref().expect("created above");
+                let view_proj = tile_projection(size, [tx, ty, tw, th]) * full;
+                queue.write_buffer(
+                    &self.camera_depth_buf,
+                    0,
+                    bytemuck::bytes_of(&LightUniform {
+                        view_proj: view_proj.to_cols_array(),
+                    }),
+                );
+                let mut encoder = device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("camera-depth"),
+                        color_attachments: &[],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(1.0),
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        ..Default::default()
+                    });
+                    pass.set_pipeline(&self.camera_depth_pipeline);
+                    pass.set_bind_group(0, &self.camera_depth_bind, &[]);
+                    self.draw_casters(&mut pass, true);
+                }
+                queue.submit([encoder.finish()]);
+                let tile_depth = read_depth_rect(device, queue, tex, [tw, th]);
+                for row in 0..th as usize {
+                    let src = row * tw as usize;
+                    let dst = (ty as usize + row) * size[0] as usize + tx as usize;
+                    out[dst..dst + tw as usize]
+                        .copy_from_slice(&tile_depth[src..src + tw as usize]);
+                }
+            }
+        }
+        out
     }
 
     /// Full-size shadow maps, created on the first photo capture that
@@ -1525,7 +1881,12 @@ impl ViewportRenderer {
         let key_texel = radius * 4.0 / KEY_SHADOW_RES as f32;
         let ao_texel = radius * 2.0 / AO_RES as f32;
         uniform.params = [1.0, AO_DIRS as f32, key_texel * 1.5, ao_texel * 2.0];
-        uniform.params2 = [1.0 / KEY_SHADOW_RES as f32, 1.0, 0.0, 0.0];
+        uniform.params2 = [
+            1.0 / KEY_SHADOW_RES as f32,
+            1.0,
+            options.lighting.shadow_softness.max(1.0),
+            0.0,
+        ];
         queue.write_buffer(&self.shadow_buf, 0, bytemuck::bytes_of(&uniform));
 
         let views = std::iter::once((&self.shadow_maps.key_view, key_vp))
@@ -1554,11 +1915,16 @@ impl ViewportRenderer {
             });
             pass.set_pipeline(&self.shadow_pipeline);
             pass.set_bind_group(0, &self.shadow_maps.light_binds[i], &[]);
-            self.draw_casters(&mut pass);
+            self.draw_casters(&mut pass, false);
         }
         queue.submit([encoder.finish()]);
 
-        let depth = read_depth(device, queue, &self.shadow_maps.key_texture, KEY_SHADOW_RES);
+        let depth = read_depth_rect(
+            device,
+            queue,
+            &self.shadow_maps.key_texture,
+            [KEY_SHADOW_RES, KEY_SHADOW_RES],
+        );
         Some(KeyShadow {
             view_proj: key_vp,
             res: KEY_SHADOW_RES,
@@ -1566,10 +1932,14 @@ impl ViewportRenderer {
         })
     }
 
-    /// Opaque and masked surfaces of everything but scenery.
-    fn draw_casters(&self, pass: &mut wgpu::RenderPass<'_>) {
+    /// Opaque and masked surfaces; skips scenery unless `include_backdrop`.
+    fn draw_casters(&self, pass: &mut wgpu::RenderPass<'_>, include_backdrop: bool) {
         use unrealizer_core::ir::material::BlendMode;
-        for m in self.models.iter().filter(|m| !m.backdrop) {
+        for m in self
+            .models
+            .iter()
+            .filter(|m| include_backdrop || !m.backdrop)
+        {
             pass.set_bind_group(1, &m.model_bind, &[]);
             for p in &m.parts {
                 pass.set_vertex_buffer(0, p.vertices.slice(..));
@@ -1594,6 +1964,15 @@ impl ViewportRenderer {
 pub struct Capture {
     /// Premultiplied RGBA8, sRGB-encoded.
     pub pixels: Vec<u8>,
+    pub key_shadow: Option<KeyShadow>,
+}
+
+/// What [`ViewportRenderer::capture_hdr`] returns.
+pub struct HdrCapture {
+    /// Premultiplied linear HDR `[r, g, b, a]` values decoded from `Rgba16Float`.
+    pub pixels: Vec<[f32; 4]>,
+    /// Optional single-sample camera `Depth32Float` (`[0..1]`, `1.0` = far/sky).
+    pub depth: Option<Vec<f32>>,
     pub key_shadow: Option<KeyShadow>,
 }
 
@@ -1754,15 +2133,20 @@ fn frame_bind_group(
     })
 }
 
+/// Direction towards a light placed relative to the camera view ray (Unreal space).
+pub(crate) fn relative_light_direction(camera: &OrbitCamera, yaw: f32, height: f32) -> Vec3 {
+    let l = (camera.eye() - camera.target).normalize_or(Vec3::X) + Vec3::new(0.0, 0.0, height);
+    Mat4::from_rotation_z(yaw)
+        .transform_vector3(l)
+        .normalize_or(Vec3::Z)
+}
+
 /// Direction towards the key light (Unreal space). By default it sits
 /// behind the camera's shoulder and above, turned by `key_yaw`.
 pub(crate) fn key_direction(camera: &OrbitCamera, rig: &Lighting) -> Vec3 {
-    let light = rig.key_world.unwrap_or_else(|| {
-        let l = (camera.eye() - camera.target).normalize_or(Vec3::X)
-            + Vec3::new(0.0, 0.0, rig.key_height);
-        Mat4::from_rotation_z(rig.key_yaw).transform_vector3(l)
-    });
-    light.normalize_or(Vec3::Z)
+    rig.key_world
+        .map(|w| w.normalize_or(Vec3::Z))
+        .unwrap_or_else(|| relative_light_direction(camera, rig.key_yaw, rig.key_height))
 }
 
 /// Orthographic view-projection looking along `-towards` at a sphere.
@@ -1789,19 +2173,21 @@ pub(crate) fn ao_directions() -> Vec<Vec3> {
         .collect()
 }
 
-/// Copy a square Depth32Float texture back to the CPU.
-fn read_depth(
+fn copy_texture_rows(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
-    res: u32,
-) -> Vec<f32> {
-    let row = res * 4;
+    aspect: wgpu::TextureAspect,
+    bytes_per_pixel: u32,
+    size: [u32; 2],
+    mut push_row: impl FnMut(&[u8]),
+) {
+    let row = size[0] * bytes_per_pixel;
     let padded =
         row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("depth-readback"),
-        size: padded as u64 * res as u64,
+        label: Some("texture-readback"),
+        size: padded as u64 * size[1] as u64,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
@@ -1811,19 +2197,19 @@ fn read_depth(
             texture,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::DepthOnly,
+            aspect,
         },
         wgpu::TexelCopyBufferInfo {
             buffer: &buffer,
             layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(padded),
-                rows_per_image: Some(res),
+                rows_per_image: Some(size[1]),
             },
         },
         wgpu::Extent3d {
-            width: res,
-            height: res,
+            width: size[0],
+            height: size[1],
             depth_or_array_layers: 1,
         },
     );
@@ -1831,15 +2217,32 @@ fn read_depth(
     buffer.map_async(wgpu::MapMode::Read, .., |_| {});
     let _ = device.poll(wgpu::PollType::wait_indefinitely());
     let mapped = buffer.get_mapped_range(..).expect("readback buffer mapped");
-    let mut out = Vec::with_capacity((res * res) as usize);
-    for r in 0..res as usize {
+    for r in 0..size[1] as usize {
         let start = r * padded as usize;
-        out.extend(
-            mapped[start..start + row as usize]
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
-        );
+        push_row(&mapped[start..start + row as usize]);
     }
+}
+
+/// Copy a single-sample Depth32Float texture back to the CPU.
+fn read_depth_rect(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    size: [u32; 2],
+) -> Vec<f32> {
+    let mut out = Vec::with_capacity((size[0] * size[1]) as usize);
+    copy_texture_rows(
+        device,
+        queue,
+        texture,
+        wgpu::TextureAspect::DepthOnly,
+        4,
+        size,
+        |row| {
+            let (chunks, _) = row.as_chunks::<4>();
+            out.extend(chunks.iter().map(|&b| f32::from_le_bytes(b)));
+        },
+    );
     out
 }
 
@@ -1867,46 +2270,49 @@ fn read_texture(
     texture: &wgpu::Texture,
     size: [u32; 2],
 ) -> Vec<u8> {
-    let row = size[0] * 4;
-    let padded =
-        row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("capture-readback"),
-        size: padded as u64 * size[1] as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&Default::default());
-    encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(padded),
-                rows_per_image: Some(size[1]),
-            },
-        },
-        wgpu::Extent3d {
-            width: size[0],
-            height: size[1],
-            depth_or_array_layers: 1,
+    let mut out = Vec::with_capacity((size[0] * size[1] * 4) as usize);
+    copy_texture_rows(
+        device,
+        queue,
+        texture,
+        wgpu::TextureAspect::All,
+        4,
+        size,
+        |row| {
+            out.extend_from_slice(row);
         },
     );
-    queue.submit([encoder.finish()]);
-    buffer.map_async(wgpu::MapMode::Read, .., |_| {});
-    let _ = device.poll(wgpu::PollType::wait_indefinitely());
-    let mapped = buffer.get_mapped_range(..).expect("readback buffer mapped");
-    let mut out = Vec::with_capacity((row * size[1]) as usize);
-    for r in 0..size[1] as usize {
-        let start = r * padded as usize;
-        out.extend_from_slice(&mapped[start..start + row as usize]);
-    }
+    out
+}
+
+/// Copy a single-sample `Rgba16Float` texture back to CPU as linear `f32` quads.
+fn read_texture_hdr(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    size: [u32; 2],
+) -> Vec<[f32; 4]> {
+    use crate::photo::cinematic::f16_to_f32;
+    let mut out = Vec::with_capacity((size[0] * size[1]) as usize);
+    copy_texture_rows(
+        device,
+        queue,
+        texture,
+        wgpu::TextureAspect::All,
+        8,
+        size,
+        |row| {
+            let (chunks, _) = row.as_chunks::<8>();
+            out.extend(chunks.iter().map(|px| {
+                [
+                    f16_to_f32(u16::from_le_bytes([px[0], px[1]])),
+                    f16_to_f32(u16::from_le_bytes([px[2], px[3]])),
+                    f16_to_f32(u16::from_le_bytes([px[4], px[5]])),
+                    f16_to_f32(u16::from_le_bytes([px[6], px[7]])).clamp(0.0, 1.0),
+                ]
+            }));
+        },
+    );
     out
 }
 

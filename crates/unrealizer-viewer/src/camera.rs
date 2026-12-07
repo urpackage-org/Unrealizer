@@ -35,6 +35,12 @@ pub fn unreal_to_render() -> Mat4 {
 }
 
 impl OrbitCamera {
+    pub fn near_far(&self) -> (f32, f32) {
+        let near = (self.distance * 0.005).max(0.5);
+        let far = self.distance * 50.0 + 10_000.0;
+        (near, far)
+    }
+
     pub fn eye(&self) -> Vec3 {
         let dir = Vec3::new(
             self.pitch.cos() * self.yaw.cos(),
@@ -49,8 +55,7 @@ impl OrbitCamera {
         let m = unreal_to_render();
         let eye = m.transform_point3(self.eye());
         let target = m.transform_point3(self.target);
-        let near = (self.distance * 0.005).max(0.5);
-        let far = self.distance * 50.0 + 10_000.0;
+        let (near, far) = self.near_far();
         let proj = Mat4::perspective_rh(self.fov_y, aspect.max(0.01), near, far);
         proj * Mat4::look_at_rh(eye, target, Vec3::Z) * m
     }

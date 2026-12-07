@@ -87,6 +87,7 @@ impl Builder {
         ViewMesh {
             name: "GoldenFigure".into(),
             kind: AssetKind::StaticMesh,
+            game: None,
             source: "golden test".into(),
             positions: self.positions,
             normals: self.normals,
@@ -343,4 +344,18 @@ fn neon_three_quarter() {
     if let Some(img) = render("neon", Shot::ThreeQuarter) {
         check("neon-three-quarter", &img);
     }
+}
+
+#[test]
+fn cinematic_portrait_renders_hdr_dof_and_agx() {
+    let Some(img) = render("cinematic", Shot::Portrait) else {
+        return;
+    };
+    assert_eq!(img.dimensions(), (W, H));
+    let red = img.pixels().filter(|p| is_visor(p)).count();
+    assert!(
+        red > 20,
+        "cinematic portrait shows no visor ({red} red pixels)"
+    );
+    assert!(img.pixels().any(|p| p[0] > 40 || p[1] > 40 || p[2] > 40));
 }

@@ -324,6 +324,40 @@ pub fn export_mesh(mesh: &IrSkeletalMesh, bin_uri: &str) -> Result<GltfDocument>
     }))
 }
 
+/// Export a standalone mesh (static or posed) with explicit per-slot materials
+/// and textures as glTF 2.0, referencing `<texture_dir>/<TexName>.png`.
+#[allow(clippy::too_many_arguments)]
+pub fn export_mesh_with_materials(
+    mesh: &IrSkeletalMesh,
+    slot_materials: &[Option<IrMaterial>],
+    slot_textures: &[Option<IrTexture>],
+    slot_normals: &[Option<IrTexture>],
+    slot_emissive: &[Option<IrTexture>],
+    bin_uri: &str,
+    texture_dir: &str,
+) -> Result<GltfDocument> {
+    let mut doc = Document::new(bin_uri);
+    let mesh_index = doc.add_mesh(mesh);
+    doc.nodes.push(GltfNode {
+        name: Some(mesh.name.clone()),
+        mesh: Some(mesh_index),
+        ..Default::default()
+    });
+    doc.add_slot_materials(
+        slot_materials,
+        slot_textures,
+        slot_normals,
+        slot_emissive,
+        texture_dir,
+    );
+    Ok(doc.finish(GltfStats {
+        vertex_count: mesh.vertices.len(),
+        index_count: mesh.indices.len(),
+        bone_count: mesh.skeleton.bone_count(),
+        animation_count: 0,
+    }))
+}
+
 /// Export a level as one glTF scene: a root `Map` node whose children are one
 /// node per entry of `meshes` placed at the origin (index 0 is the world BSP)
 /// and one node per actor, carrying the actor's transform and, when the
@@ -1820,5 +1854,63 @@ mod tests {
         let inner = khr_lights[1]["spot"]["innerConeAngle"].as_f64().unwrap();
         let outer = khr_lights[1]["spot"]["outerConeAngle"].as_f64().unwrap();
         assert!(inner >= 0.0 && inner < outer && outer <= std::f64::consts::FRAC_PI_2);
+    }
+
+    #[test]
+    fn export_mesh_with_materials_writes_slots_and_textures() {
+        let mut mesh = two_slot_character().mesh;
+        mesh.name = "StaticProp".into();
+        let mut mask_mat = IrMaterial::new("LeafMask");
+        mask_mat.base_color_tint = [0.5, 0.75, 1.0, 1.0];
+        mask_mat.blend_mode = BlendMode::Masked;
+        mask_mat.alpha_cutoff = 0.35;
+        mask_mat.two_sided = true;
+
+        let mut glow_mat = IrMaterial::new("UnlitGlow");
+        glow_mat.unlit = true;
+
+        let slot_materials = [Some(mask_mat), Some(glow_mat)];
+        let slot_textures = [
+            Some(one_pixel_texture("LeafTex")),
+            Some(one_pixel_texture("GlowTex")),
+        ];
+        let doc = export_mesh_with_materials(
+            &mesh,
+            &slot_materials,
+            &slot_textures,
+            &[],
+            &[],
+            "prop.bin",
+            "textures",
+        )
+        .expect("export mesh with materials");
+        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        let mats = json["materials"].as_array().unwrap();
+        assert_eq!(mats.len(), 2);
+        assert_eq!(
+            mats[0]["pbrMetallicRoughness"]["baseColorFactor"],
+            serde_json::json!([0.5, 0.75, 1.0, 1.0])
+        );
+        assert_eq!(mats[0]["alphaMode"], "MASK");
+        assert!((mats[0]["alphaCutoff"].as_f64().unwrap() - 0.35).abs() < 1e-6);
+        assert_eq!(mats[0]["doubleSided"], true);
+        assert_eq!(
+            mats[1]["emissiveFactor"],
+            serde_json::json!([1.0, 1.0, 1.0])
+        );
+        assert!(mats[1]["emissiveTexture"]["index"].is_number());
+
+        let expected_files: Vec<String> = TextureFileAllocator::new()
+            .alloc_slot_maps(slot_materials.len(), &slot_textures, &[], &[])
+            .into_iter()
+            .map(|(f, _)| format!("textures/{f}"))
+            .collect();
+        for img in json["images"].as_array().unwrap() {
+            let uri = img["uri"].as_str().unwrap();
+            assert!(
+                expected_files.iter().any(|f| f == uri),
+                "{uri} not in {expected_files:?}"
+            );
+        }
     }
 }

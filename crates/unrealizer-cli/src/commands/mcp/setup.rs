@@ -1,0 +1,443 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
+//! `unrealizer mcp setup`: print or safely install MCP configuration for
+//! Claude Desktop, Claude Code, Cursor, VS Code, or Antigravity.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context};
+use clap::{Args, ValueEnum};
+use serde_json::{json, Map, Value};
+use unrealizer_viewer::ai_setup::{self, AiClient};
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpClient {
+    All,
+    ClaudeDesktop,
+    ClaudeCode,
+    Cursor,
+    Vscode,
+    Antigravity,
+}
+
+impl McpClient {
+    fn to_ai_clients(self) -> Vec<AiClient> {
+        match self {
+            McpClient::All => AiClient::ALL.to_vec(),
+            McpClient::ClaudeDesktop => vec![AiClient::ClaudeDesktop],
+            McpClient::ClaudeCode => vec![AiClient::ClaudeCode],
+            McpClient::Cursor => vec![AiClient::Cursor],
+            McpClient::Vscode => vec![AiClient::VsCode],
+            McpClient::Antigravity => vec![AiClient::Antigravity],
+        }
+    }
+
+    fn slug(client: AiClient) -> &'static str {
+        match client {
+            AiClient::ClaudeDesktop => "claude-desktop",
+            AiClient::Antigravity => "antigravity",
+            AiClient::Cursor => "cursor",
+            AiClient::VsCode => "vscode",
+            AiClient::ClaudeCode => "claude-code",
+        }
+    }
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct McpSetupArgs {
+    /// Which AI assistant to configure (default: all)
+    #[arg(long, value_enum, default_value_t = McpClient::All)]
+    pub client: McpClient,
+
+    /// Directory where MCP tools save exports, renders, and mixes
+    #[arg(long, value_name = "DIR")]
+    pub output_dir: Option<PathBuf>,
+
+    /// Include `--allow-install` in the generated MCP server args
+    #[arg(long)]
+    pub allow_install: bool,
+
+    /// Include `--allow-write-anywhere` in the generated MCP server args
+    #[arg(long)]
+    pub allow_write_anywhere: bool,
+
+    /// Write/merge the Unrealizer entry into the client's config file (creates a `.bak` backup first)
+    #[arg(long)]
+    pub write: bool,
+
+    /// Override the target JSON config file path when using `--write`
+    #[arg(long, value_name = "FILE")]
+    pub config: Option<PathBuf>,
+}
+
+fn current_command_path() -> String {
+    if let Ok(cur) = std::env::current_exe() {
+        if cur.is_file() {
+            return cur.display().to_string();
+        }
+    }
+    "unrealizer".to_string()
+}
+
+fn default_output_dir() -> PathBuf {
+    unrealizer_viewer::prefs::user_output_dir("mcp")
+}
+
+pub fn run(args: &McpSetupArgs, json_mode: bool) -> anyhow::Result<()> {
+    let command = current_command_path();
+    let raw_output_dir = args
+        .output_dir
+        .clone()
+        .unwrap_or_else(default_output_dir)
+        .display()
+        .to_string();
+    let output_dir = ai_setup::absolutize_output_dir(&raw_output_dir);
+
+    if args.write {
+        return run_write(args, &command, &output_dir, json_mode);
+    }
+
+    let clients = args.client.to_ai_clients();
+    if json_mode {
+        let entries: Vec<Value> = clients
+            .iter()
+            .map(|&c| {
+                json!({
+                    "client": McpClient::slug(c),
+                    "label": c.label(),
+                    "config_path": c.config_path().map(|p| p.display().to_string()),
+                    "snippet": ai_setup::build_snippet(
+                        c,
+                        &command,
+                        &output_dir,
+                        args.allow_install,
+                        args.allow_write_anywhere,
+                    ),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "command": command,
+                "output_dir": output_dir,
+                "clients": entries,
+            }))?
+        );
+        return Ok(());
+    }
+
+    println!("Unrealizer MCP setup");
+    println!("  Executable:    {command}");
+    println!("  Output folder: {output_dir}");
+    println!();
+    for c in clients {
+        println!("== {} ==", c.label());
+        println!("Target: {}", c.config_hint());
+        println!(
+            "{}",
+            ai_setup::build_snippet(
+                c,
+                &command,
+                &output_dir,
+                args.allow_install,
+                args.allow_write_anywhere,
+            )
+        );
+        println!();
+    }
+    println!(
+        "Tip: pass `--client <name> --write` (e.g. `unrealizer mcp setup --client cursor --write`) \
+         to merge this entry automatically with a .bak backup."
+    );
+    Ok(())
+}
+
+fn run_write(
+    args: &McpSetupArgs,
+    command: &str,
+    output_dir: &str,
+    json_mode: bool,
+) -> anyhow::Result<()> {
+    let target_client = match args.client {
+        McpClient::All => {
+            bail!("pass a specific `--client` (claude-desktop, antigravity, cursor, vscode) with `--write`");
+        }
+        McpClient::ClaudeCode => {
+            let cmd = ai_setup::build_snippet(
+                AiClient::ClaudeCode,
+                command,
+                output_dir,
+                args.allow_install,
+                args.allow_write_anywhere,
+            );
+            bail!("Claude Code manages its own config; run this command instead:\n  {cmd}");
+        }
+        McpClient::ClaudeDesktop => AiClient::ClaudeDesktop,
+        McpClient::Cursor => AiClient::Cursor,
+        McpClient::Vscode => AiClient::VsCode,
+        McpClient::Antigravity => AiClient::Antigravity,
+    };
+
+    let config_path = match &args.config {
+        Some(p) => p.clone(),
+        None => target_client.config_path().with_context(|| {
+            format!(
+                "could not determine default config path for {}; pass `--config <FILE>`",
+                target_client.label()
+            )
+        })?,
+    };
+
+    let server_args =
+        ai_setup::build_mcp_args(output_dir, args.allow_install, args.allow_write_anywhere);
+    let backup = install_mcp_entry(&config_path, target_client, command, &server_args)?;
+
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "client": McpClient::slug(target_client),
+                "config_path": config_path.display().to_string(),
+                "backup_path": backup.as_ref().map(|p| p.display().to_string()),
+                "output_dir": output_dir,
+            }))?
+        );
+    } else {
+        println!(
+            "Updated {} for {}",
+            config_path.display(),
+            target_client.label()
+        );
+        if let Some(bak) = backup {
+            println!("Backup saved: {}", bak.display());
+        }
+        println!(
+            "Restart {} to pick up Unrealizer's MCP tools.",
+            target_client.label()
+        );
+    }
+    Ok(())
+}
+
+/// Merge `"unrealizer"` into `config_path`'s MCP server map (`"servers"` for
+/// VS Code, `"mcpServers"` for the rest), writing a `<file>.bak` backup if the
+/// file already existed and no `.bak` exists yet. Preserves symlinks and file
+/// permissions. Returns `Some(backup_path)` when a new backup was written.
+pub fn install_mcp_entry(
+    config_path: &Path,
+    client: AiClient,
+    command: &str,
+    server_args: &[String],
+) -> anyhow::Result<Option<PathBuf>> {
+    let existed = config_path.exists();
+    let target_path = if existed {
+        std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf())
+    } else {
+        config_path.to_path_buf()
+    };
+    let existing_perms = if existed {
+        Some(
+            std::fs::metadata(&target_path)
+                .with_context(|| format!("stat existing config {}", target_path.display()))?
+                .permissions(),
+        )
+    } else {
+        None
+    };
+
+    let mut root: Value = if existed {
+        let raw = std::fs::read_to_string(&target_path)
+            .with_context(|| format!("read existing config {}", target_path.display()))?;
+        let trimmed = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw).trim();
+        if trimmed.is_empty() {
+            Value::Object(Map::new())
+        } else {
+            serde_json::from_str(trimmed).with_context(|| {
+                format!(
+                    "existing config {} is not strict JSON (if it uses comments or trailing commas, paste the snippet manually); refusing to overwrite",
+                    target_path.display()
+                )
+            })?
+        }
+    } else {
+        Value::Object(Map::new())
+    };
+
+    let root_obj = root
+        .as_object_mut()
+        .context("config root must be a JSON object")?;
+
+    let (section_key, entry) = match client {
+        AiClient::VsCode => (
+            "servers",
+            json!({
+                "type": "stdio",
+                "command": command,
+                "args": server_args,
+            }),
+        ),
+        _ => (
+            "mcpServers",
+            json!({
+                "command": command,
+                "args": server_args,
+            }),
+        ),
+    };
+
+    let servers_val = root_obj
+        .entry(section_key.to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    let servers_obj = servers_val
+        .as_object_mut()
+        .with_context(|| format!("`{section_key}` in config must be a JSON object"))?;
+    servers_obj.insert("unrealizer".to_string(), entry);
+
+    let backup = if existed {
+        let bak_name = format!(
+            "{}.bak",
+            config_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("mcp.json")
+        );
+        let bak_path = config_path.with_file_name(bak_name);
+        if !bak_path.exists() {
+            std::fs::copy(&target_path, &bak_path)
+                .with_context(|| format!("create backup {}", bak_path.display()))?;
+            if let Some(perms) = &existing_perms {
+                let _ = std::fs::set_permissions(&bak_path, perms.clone());
+            }
+            Some(bak_path)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(parent) = target_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create config folder {}", parent.display()))?;
+    }
+    let formatted = format!("{}\n", serde_json::to_string_pretty(&root)?);
+    let tmp = target_path.with_file_name(format!(
+        ".{}.{}.tmp",
+        target_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("mcp"),
+        std::process::id()
+    ));
+    std::fs::write(&tmp, formatted.as_bytes())
+        .with_context(|| format!("write temp config {}", tmp.display()))?;
+    if let Some(perms) = existing_perms {
+        if let Err(e) = std::fs::set_permissions(&tmp, perms) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e)
+                .with_context(|| format!("preserve permissions on {}", target_path.display()));
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp, &target_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("replace config {}", target_path.display()));
+    }
+    Ok(backup)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!(
+                "unrealizer_mcp_setup_{tag}_{}_{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn install_creates_new_and_preserves_existing_servers_with_backup() {
+        let dir = TempDir::new("merge");
+        let cfg = dir.0.join("nested").join("mcp.json");
+        let args = vec![
+            "mcp".into(),
+            "--output-dir".into(),
+            "/tmp/unrealizer-out".into(),
+        ];
+
+        // Fresh creation.
+        let bak = install_mcp_entry(&cfg, AiClient::Cursor, "unrealizer", &args).unwrap();
+        assert!(bak.is_none());
+        let first: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(first["mcpServers"]["unrealizer"]["command"], "unrealizer");
+
+        // Existing config with another server & custom top-level field.
+        std::fs::write(
+            &cfg,
+            r#"{"theme":"dark","mcpServers":{"other":{"command":"foo","args":["bar"]}}}"#,
+        )
+        .unwrap();
+        let bak = install_mcp_entry(&cfg, AiClient::Cursor, "/bin/unrealizer", &args).unwrap();
+        let bak_path = bak.expect("backup written");
+        assert!(bak_path.is_file());
+        assert!(std::fs::read_to_string(&bak_path)
+            .unwrap()
+            .contains("\"other\""));
+
+        let merged: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(merged["theme"], "dark");
+        assert_eq!(merged["mcpServers"]["other"]["command"], "foo");
+        assert_eq!(
+            merged["mcpServers"]["unrealizer"]["command"],
+            "/bin/unrealizer"
+        );
+    }
+
+    #[test]
+    fn install_uses_servers_key_for_vscode_and_rejects_bad_json() {
+        let dir = TempDir::new("vscode_err");
+        let vscode = dir.0.join("vscode-mcp.json");
+        let args = vec!["mcp".into()];
+        install_mcp_entry(&vscode, AiClient::VsCode, "unrealizer", &args).unwrap();
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&vscode).unwrap()).unwrap();
+        assert_eq!(parsed["servers"]["unrealizer"]["type"], "stdio");
+        assert!(parsed.get("mcpServers").is_none());
+
+        let broken = dir.0.join("broken.json");
+        std::fs::write(&broken, "{not valid json").unwrap();
+        assert!(install_mcp_entry(&broken, AiClient::Antigravity, "unrealizer", &args).is_err());
+
+        // UTF-8 BOM parses cleanly and second run preserves original .bak.
+        let bom_cfg = dir.0.join("bom.json");
+        std::fs::write(
+            &bom_cfg,
+            "\u{FEFF}{\"mcpServers\":{\"orig\":{\"command\":\"x\"}}}",
+        )
+        .unwrap();
+        let first_bak = install_mcp_entry(&bom_cfg, AiClient::Cursor, "unrealizer", &args)
+            .unwrap()
+            .expect("first backup");
+        let second_bak =
+            install_mcp_entry(&bom_cfg, AiClient::Cursor, "unrealizer2", &args).unwrap();
+        assert!(second_bak.is_none());
+        let bak_text = std::fs::read_to_string(first_bak).unwrap();
+        assert!(!bak_text.contains("unrealizer"));
+    }
+}

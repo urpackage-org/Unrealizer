@@ -193,6 +193,11 @@ pub enum BridgeCommand {
         #[serde(default)]
         transparent: Option<bool>,
     },
+    ExportGltf {
+        output_dir: String,
+        #[serde(default)]
+        name: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

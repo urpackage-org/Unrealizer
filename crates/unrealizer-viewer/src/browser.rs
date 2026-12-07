@@ -52,6 +52,12 @@ pub enum TreeEvent {
     /// Load, then hand the asset to a tool.
     LoadWith(PathBuf, Option<PackageEntry>, OpenWith),
     LoadArchive(PathBuf, String),
+    OpenRecipe(PathBuf),
+    QuickExport {
+        path: PathBuf,
+        object: Option<PackageEntry>,
+        archive_entry: Option<String>,
+    },
     ApplyMaterial {
         slot: usize,
         path: PathBuf,
@@ -533,6 +539,13 @@ impl ContentTree {
                                     vpath.clone(),
                                 )));
                             }
+                            if ui.button("💾 Quick export").clicked() {
+                                actions.push(Action::Event(TreeEvent::QuickExport {
+                                    path: entry.path.clone(),
+                                    object: None,
+                                    archive_entry: Some(vpath.clone()),
+                                }));
+                            }
                             if vlower.ends_with(".uasset") {
                                 apply_material_menu(ui, hl.model_slots, |slot| {
                                     actions.push(Action::Event(TreeEvent::ApplyMaterial {
@@ -569,6 +582,7 @@ impl ContentTree {
             return;
         }
         let is_package = loaders::is_expandable_package(&entry.path);
+        let is_recipe = !is_package && loaders::is_recipe_file(&entry.path);
         let open = is_package.then(|| self.open.contains(&entry.path));
         let selected = hl.path == Some(entry.path.as_path()) && hl.object.is_none();
         let icon = if hl.loading == Some(entry.path.as_path()) {
@@ -578,7 +592,14 @@ impl ContentTree {
         } else {
             file_icon(&entry.path)
         };
-        let tip = format!("{}\n{OPEN_HINT}", entry.name);
+        let tip = if is_recipe {
+            format!(
+                "{}\nDouble-click to open in Character/Weapon Builder. Right-click for more.",
+                entry.name
+            )
+        } else {
+            format!("{}\n{OPEN_HINT}", entry.name)
+        };
         let r = row(
             ui,
             depth,
@@ -594,11 +615,32 @@ impl ContentTree {
             actions.push(Action::Toggle(entry.path.clone()));
         }
         if r.double_clicked || r.clicked {
-            actions.push(Action::Event(TreeEvent::Load(entry.path.clone(), None)));
+            let ev = if is_recipe {
+                TreeEvent::OpenRecipe(entry.path.clone())
+            } else {
+                TreeEvent::Load(entry.path.clone(), None)
+            };
+            actions.push(Action::Event(ev));
         }
         r.response.context_menu(|ui| {
-            if ui.button("Open").clicked() {
+            if is_recipe {
+                if ui.button("🔨 Open in Builder").clicked() {
+                    actions.push(Action::Event(TreeEvent::OpenRecipe(entry.path.clone())));
+                }
+                if ui.button("📄 View JSON text").clicked() {
+                    actions.push(Action::Event(TreeEvent::Load(entry.path.clone(), None)));
+                }
+            } else if ui.button("Open").clicked() {
                 actions.push(Action::Event(TreeEvent::Load(entry.path.clone(), None)));
+            }
+            if is_package || is_quick_exportable_file(&entry.path) {
+                if ui.button("💾 Quick export").clicked() {
+                    actions.push(Action::Event(TreeEvent::QuickExport {
+                        path: entry.path.clone(),
+                        object: None,
+                        archive_entry: None,
+                    }));
+                }
             }
             if !is_package && loaders::is_image_file(&entry.path) {
                 apply_material_menu(ui, hl.model_slots, |slot| {
@@ -702,6 +744,9 @@ impl ContentTree {
 }
 
 fn file_icon(path: &Path) -> &'static str {
+    if loaders::is_recipe_file(path) {
+        return "🔨";
+    }
     match extension(path).as_str() {
         "png" | "tga" | "jpg" | "jpeg" | "hdr" | "exr" => "🖼",
         "wav" | "ogg" | "mp3" | "flac" | "opus" => "🔊",
@@ -709,6 +754,26 @@ fn file_icon(path: &Path) -> &'static str {
         "ini" | "int" | "upl" | "t3d" | "json" => "⚙",
         _ => "📄",
     }
+}
+
+fn is_quick_exportable_file(path: &Path) -> bool {
+    matches!(
+        extension(path).as_str(),
+        "3d" | "gem"
+            | "gltf"
+            | "glb"
+            | "png"
+            | "tga"
+            | "jpg"
+            | "jpeg"
+            | "hdr"
+            | "exr"
+            | "wav"
+            | "ogg"
+            | "mp3"
+            | "flac"
+            | "opus"
+    )
 }
 
 /// Hover text for an object row: its name, what it is in plain words, and
@@ -821,6 +886,17 @@ fn object_menu(
     };
     if ui.button(open_label).clicked() {
         actions.push(load(None));
+    }
+    if matches!(
+        class_kind(&obj.class),
+        ClassKind::Mesh | ClassKind::Map | ClassKind::Image | ClassKind::Sound
+    ) && ui.button("💾 Quick export").clicked()
+    {
+        actions.push(Action::Event(TreeEvent::QuickExport {
+            path: package.to_path_buf(),
+            object: Some(obj.clone()),
+            archive_entry: None,
+        }));
     }
     if loaders::is_material_or_texture_class(&obj.class) {
         apply_material_menu(ui, model_slots, |slot| {

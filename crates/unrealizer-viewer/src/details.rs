@@ -34,6 +34,7 @@ pub enum DetailsAction {
     Copy(String),
     ShowInBrowser,
     OpenFolder,
+    ExportGltf,
 }
 
 /// A full-width row that highlights on hover and reports clicks, drawn

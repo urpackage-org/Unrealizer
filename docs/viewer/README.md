@@ -50,7 +50,8 @@ Content Browser: folders → packages → the meshes inside each package.
   **Open containing folder**, and `.u` / `.uc` files **Open in UnrealScript
   editor**.
 - The search box filters file names in expanded folders. Esc clears it.
-- Drop a file or folder on the window to open it.
+- **Drop** a file, `.recipe.json` mix, or folder on the window to open it.
+- **Right-click → Quick export** on any package, export, archive entry, mesh, texture, or audio clip writes ready-to-use files into `Documents/Unrealizer/exports/`.
 
 The viewer saves into `Documents/Unrealizer`: `renders`, `mixes`, `maps`,
 `prints`, and `exports` for saved textures and sounds. Each path can be
@@ -91,6 +92,7 @@ tuned without reloading or moving the camera:
   cutoff, Translucent, Additive, Modulate), Tint color, Unlit, and Two-sided.
 - **⟲** (or **⟲ Reset all**) restores any overridden slot back to the model's
   original material.
+- **💾 Export glTF** (`File › Export glTF` / `Ctrl+E`, viewport toolbar, or Details) saves the open 3D model — including all texture swaps, blend/tint/unlit edits, and the current animation pose — to `Documents/Unrealizer/exports/`.
 
 ## Details panel
 
@@ -145,7 +147,9 @@ mixer from [docs/character-mixer.md](../character-mixer.md) as a panel.
    arms, hands, legs, feet).
    **Presets & Recipes** holds 12 built-in showcase presets (6 characters,
    6 weapons) and **Load**, **Save** and **Copy** for a portable
-   `.recipe.json`. Game paths are stored as `<game>:<path>`.
+   `.recipe.json`. Game paths are stored as `<game>:<path>`. You can also
+   double-click or drop any `.recipe.json` onto the window to open and build it
+   right away.
 3. **Build character** shows the mix in the viewport, ready to animate. Pick
    a region to nudge its part (offset, rotation, scale). Live preview
    rebuilds about 150 ms after you stop dragging and keeps the camera.

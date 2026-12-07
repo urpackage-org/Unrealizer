@@ -526,6 +526,10 @@ pub struct ViewerApp {
     bridge_mat_rx: mpsc::Receiver<app_bridge::BridgeMatResult>,
     /// Incremented whenever the active model / material slot table is replaced.
     model_gen: u64,
+    export_tx: mpsc::Sender<Result<crate::saved::Saved, String>>,
+    export_rx: mpsc::Receiver<Result<crate::saved::Saved, String>>,
+    exporting_count: usize,
+    ai_setup: crate::ai_setup::AiSetupState,
 }
 
 impl ViewerApp {
@@ -535,6 +539,7 @@ impl ViewerApp {
         let (tx, rx) = mpsc::channel();
         let (bridge_open_tx, bridge_open_rx) = mpsc::channel();
         let (bridge_mat_tx, bridge_mat_rx) = mpsc::channel();
+        let (export_tx, export_rx) = mpsc::channel();
         let folder = match &start {
             Some(p) if p.is_dir() => p.clone(),
             Some(p) => p.parent().map(Path::to_path_buf).unwrap_or_default(),
@@ -626,6 +631,10 @@ impl ViewerApp {
             bridge_mat_tx,
             bridge_mat_rx,
             model_gen: 0,
+            export_tx,
+            export_rx,
+            exporting_count: 0,
+            ai_setup: crate::ai_setup::AiSetupState::default(),
         };
         app.log(LogLevel::Info, "Unrealizer viewer ready".into());
         if crate::gpu_guard::is_fallback_session() {
@@ -653,7 +662,11 @@ impl ViewerApp {
         }
         if let Some(p) = start.filter(|p| p.is_file()) {
             app.tree.reveal(&p);
-            app.request_load(&cc.egui_ctx, p, None);
+            if loaders::is_recipe_file(&p) {
+                let _ = app.open_recipe_file(&p);
+            } else {
+                app.request_load(&cc.egui_ctx, p, None);
+            }
         }
         app
     }
@@ -841,6 +854,140 @@ impl ViewerApp {
                 }
                 Err(e) => self.log(LogLevel::Error, format!("{label}: {e:#}")),
             }
+        }
+    }
+
+    fn poll_exports(&mut self) {
+        while let Ok(outcome) = self.export_rx.try_recv() {
+            self.exporting_count = self.exporting_count.saturating_sub(1);
+            match outcome {
+                Ok(saved) => self.log_saved(saved),
+                Err(e) => self.log(LogLevel::Error, e),
+            }
+        }
+    }
+
+    pub(super) fn export_current_scene(&mut self, ctx: &egui::Context) {
+        if self.exporting_count > 0 {
+            self.log(LogLevel::Info, "An export is already in progress…".into());
+            return;
+        }
+        let Some(first) = self
+            .scene
+            .models()
+            .iter()
+            .find(|m| m.visible && !m.backdrop && !m.mesh.positions.is_empty())
+        else {
+            self.log(
+                LogLevel::Warn,
+                "Nothing visible in the viewport to export".into(),
+            );
+            return;
+        };
+        let stem = unrealizer_core::export::gltf::sanitize_file_stem(&first.mesh.name, "model");
+        let dest_dir = crate::prefs::user_output_dir("exports").join(&stem);
+        let scene = self.scene.clone();
+        let tx = self.export_tx.clone();
+        let ctx = ctx.clone();
+        self.exporting_count += 1;
+        std::thread::spawn(move || {
+            let result = crate::export::export_scene_gltf(&scene, &dest_dir, Some(&stem))
+                .map(|summary| {
+                    crate::saved::Saved::new(
+                        format!(
+                            "Exported {stem} ({} tris, {} textures) to {}",
+                            summary.triangle_count,
+                            summary.texture_count,
+                            summary.gltf_path.display()
+                        ),
+                        summary.gltf_path,
+                    )
+                    .next(crate::saved::NEXT_GLTF)
+                })
+                .map_err(|e| format!("Export glTF failed: {e:#}"));
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_quick_export(
+        &mut self,
+        ctx: &egui::Context,
+        path: PathBuf,
+        object: Option<PackageEntry>,
+        archive_entry: Option<String>,
+    ) {
+        let exports_root = crate::prefs::user_output_dir("exports");
+        let label = match (&archive_entry, &object) {
+            (Some(e), _) => format!("{} › {e}", file_name(&path)),
+            (None, Some(o)) => format!("{} › {}", file_name(&path), o.name),
+            (None, None) => file_name(&path),
+        };
+        let tx = self.export_tx.clone();
+        let ctx = ctx.clone();
+        self.exporting_count += 1;
+        std::thread::spawn(move || {
+            let result = crate::export::quick_export_asset(
+                &path,
+                object.as_ref(),
+                archive_entry.as_deref(),
+                &exports_root,
+            )
+            .map_err(|e| format!("Quick export {label}: {e:#}"));
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn open_recipe_file(&mut self, path: &Path) -> Result<String, String> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => {
+                let msg = format!("Read {} failed: {e}", path.display());
+                self.log(LogLevel::Error, msg.clone());
+                return Err(msg);
+            }
+        };
+        let parsed = match unrealizer_core::recipe_file::RecipeFile::parse(&text) {
+            Ok(p) => p,
+            Err(e) => {
+                let msg = format!("Recipe parse failed: {e:#}");
+                self.log(LogLevel::Error, msg.clone());
+                return Err(msg);
+            }
+        };
+        self.active_view.stop_audio();
+        self.stashed_scene = None;
+        self.workspace = Workspace::Viewer;
+        self.active_view = ActiveView::Mesh;
+        self.selected = Some(LoadRequest {
+            path: path.to_path_buf(),
+            object: None,
+            archive_entry: None,
+        });
+        let mut events = Vec::new();
+        match parsed.kind {
+            unrealizer_core::recipe_file::RecipeKind::Character => {
+                self.right_tab = RightTab::Builder;
+                self.builder.open_recipe_file(path, &mut events);
+            }
+            unrealizer_core::recipe_file::RecipeKind::Weapon => {
+                self.right_tab = RightTab::Weapons;
+                self.weapon_builder.open_recipe_file(path, &mut events);
+            }
+        }
+        let err = events.iter().find_map(|ev| match ev {
+            BuilderEvent::Error(e) => Some(e.clone()),
+            _ => None,
+        });
+        let ok_msg = events.iter().find_map(|ev| match ev {
+            BuilderEvent::Info(m) => Some(m.clone()),
+            _ => None,
+        });
+        self.handle_builder_events(events);
+        match err {
+            Some(e) => Err(e),
+            None => Ok(ok_msg.unwrap_or_else(|| format!("Opened {}", file_name(path)))),
         }
     }
 
@@ -1239,6 +1386,152 @@ impl ViewerApp {
         }
     }
 
+    pub(super) fn open_ai_setup(&mut self) {
+        self.ai_setup.open = true;
+        self.ai_setup.copied_at = None;
+    }
+
+    fn ai_setup_window(&mut self, ctx: &egui::Context) {
+        if !self.ai_setup.open {
+            return;
+        }
+        let mut open = !(ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && ctx.memory(|m| m.focused().is_none())
+            && !egui::Popup::is_any_open(ctx));
+        let mut close = false;
+        let mut copy_text: Option<String> = None;
+        let mut open_folder: Option<PathBuf> = None;
+
+        let command = crate::ai_setup::cli_command_path();
+        let snippet = crate::ai_setup::build_snippet(
+            self.ai_setup.client,
+            &command,
+            &self.ai_setup.output_dir,
+            self.ai_setup.allow_install,
+            self.ai_setup.allow_write_anywhere,
+        );
+        let config_path = self.ai_setup.client.config_path();
+        let config_hint = self.ai_setup.client.config_hint();
+
+        egui::Window::new("AI Assistant Setup")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
+            .default_width(600.0)
+            .default_height(460.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    "Connect Unrealizer to an AI assistant over MCP so it can inspect packages, \
+                     mix characters or weapons, render PNGs, and drive this 3D viewer.",
+                );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Assistant:");
+                    for client in crate::ai_setup::AiClient::ALL {
+                        if ui
+                            .selectable_label(self.ai_setup.client == client, client.label())
+                            .clicked()
+                        {
+                            self.ai_setup.client = client;
+                            self.ai_setup.copied_at = None;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Output folder:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.ai_setup.output_dir)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(
+                        &mut self.ai_setup.allow_install,
+                        "Allow installing mixes into game folders",
+                    );
+                    ui.checkbox(
+                        &mut self.ai_setup.allow_write_anywhere,
+                        "Allow saving outside output folder",
+                    )
+                    .on_hover_text("Disables the output-folder sandbox for MCP writes");
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Config location:").color(theme::text_dim()));
+                    ui.add(
+                        egui::Label::new(RichText::new(&config_hint).monospace().size(11.0)).wrap(),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Config to paste (or command to run)").color(theme::text_dim()),
+                );
+                let preview_h = (ui.available_height() - 40.0).max(120.0);
+                egui::ScrollArea::vertical()
+                    .max_height(preview_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mut ro = snippet.as_str();
+                        ui.add(
+                            egui::TextEdit::multiline(&mut ro)
+                                .font(egui::TextStyle::Monospace)
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.button("📋 Copy config").clicked() {
+                        copy_text = Some(snippet.clone());
+                    }
+                    if let Some(dir) = config_path.as_ref().and_then(|p| p.parent()) {
+                        let btn_label = if dir.is_dir() {
+                            "📂 Open config folder"
+                        } else {
+                            "📂 Create & open folder"
+                        };
+                        if ui
+                            .button(btn_label)
+                            .on_hover_text(
+                                "Create or open the folder holding this assistant's config file",
+                            )
+                            .clicked()
+                        {
+                            open_folder = Some(dir.to_path_buf());
+                        }
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                    if self
+                        .ai_setup
+                        .copied_at
+                        .is_some_and(|t| t.elapsed().as_secs_f32() < 3.0)
+                    {
+                        ui.label(RichText::new("Copied!").color(theme::ok()));
+                    }
+                });
+            });
+
+        if let Some(text) = copy_text {
+            ctx.copy_text(text);
+            self.ai_setup.copied_at = Some(Instant::now());
+            ctx.request_repaint_after(std::time::Duration::from_millis(3100));
+        }
+        if let Some(dir) = open_folder {
+            if let Err(e) = std::fs::create_dir_all(&dir)
+                .map_err(|e| format!("create folder {}: {e}", dir.display()))
+                .and_then(|()| diagnostics::open_folder(&dir))
+            {
+                self.log(LogLevel::Warn, e);
+            }
+        }
+        if close || !open {
+            self.ai_setup.open = false;
+        }
+    }
+
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("menu")
             .frame(
@@ -1263,7 +1556,7 @@ impl ViewerApp {
                     }
                     ui.add_space(12.0);
                     ui.menu_button("File", |ui| {
-                        for a in [Action::Print3d, Action::ClearViewport] {
+                        for a in [Action::ExportGltf, Action::Print3d, Action::ClearViewport] {
                             self.action_menu_item(ui, a);
                         }
                         ui.separator();
@@ -1362,6 +1655,7 @@ impl ViewerApp {
                         for a in [
                             Action::SearchActions,
                             Action::OpenDocs,
+                            Action::AiSetup,
                             Action::ReportProblem,
                             Action::OpenLogs,
                         ] {
@@ -1552,6 +1846,17 @@ impl ViewerApp {
                         TreeEvent::LoadArchive(archive, entry) => {
                             self.open_with = None;
                             self.request_load_archive(&ctx, archive, entry)
+                        }
+                        TreeEvent::OpenRecipe(path) => {
+                            self.open_with = None;
+                            let _ = self.open_recipe_file(&path);
+                        }
+                        TreeEvent::QuickExport {
+                            path,
+                            object,
+                            archive_entry,
+                        } => {
+                            self.start_quick_export(&ctx, path, object, archive_entry);
                         }
                         TreeEvent::ApplyMaterial {
                             slot,
@@ -2068,6 +2373,7 @@ impl ViewerApp {
                     }
                 }
             }
+            DetailsAction::ExportGltf => self.export_current_scene(ctx),
         }
     }
 
@@ -2254,6 +2560,16 @@ impl ViewerApp {
             theme::badge(ui, mesh.kind.label(), theme::accent_warm());
             details::source_line(ui, &mesh.source, has_file, actions);
         });
+        ui.add_space(4.0);
+        if ui
+            .button("💾 Export glTF")
+            .on_hover_text(
+                "Export the visible model (with any texture/material edits and current pose) to glTF",
+            )
+            .clicked()
+        {
+            actions.push(DetailsAction::ExportGltf);
+        }
         ui.add_space(6.0);
 
         egui::CollapsingHeader::new("Mesh")
@@ -2861,6 +3177,7 @@ impl ViewerApp {
                 ui.horizontal(|ui| {
                     let text = match &self.loading {
                         Some(l) => format!("Loading {}…", file_name(&l.path)),
+                        None if self.exporting_count > 0 => "Exporting…".to_string(),
                         None => match &self.active_view {
                             ActiveView::Mesh => {
                                 format!("{} asset(s) in scene", self.scene.models().len())
@@ -2933,6 +3250,11 @@ impl ViewerApp {
                 );
             } else if path.is_dir() {
                 self.tree.set_root(path);
+            } else if loaders::is_recipe_file(&path) {
+                if let Some(parent) = path.parent() {
+                    self.tree.set_root(parent.to_path_buf());
+                }
+                let _ = self.open_recipe_file(&path);
             } else {
                 if let Some(parent) = path.parent() {
                     self.tree.set_root(parent.to_path_buf());
@@ -2968,6 +3290,7 @@ impl eframe::App for ViewerApp {
             && ctx.memory(|m| m.focused().is_none())
             && !egui::Popup::is_any_open(&ctx)
             && !self.report.open
+            && !self.ai_setup.open
             && !self.print.open
             && !self.palette.open
             && !self.material_picker.open
@@ -2987,6 +3310,7 @@ impl eframe::App for ViewerApp {
             }
         }
         self.poll_loads(&ctx);
+        self.poll_exports();
         let picker_events = self.material_picker.poll(&ctx);
         self.handle_material_picker_events(picker_events);
         self.poll_update();
@@ -3008,6 +3332,7 @@ impl eframe::App for ViewerApp {
         self.menu_bar(ui);
         self.palette_window(&ctx);
         self.report_window(&ctx);
+        self.ai_setup_window(&ctx);
         if self.workspace == Workspace::Script {
             egui::CentralPanel::no_frame().show(ui, |ui| self.script.ui(ui));
             return;
@@ -3019,6 +3344,7 @@ impl eframe::App for ViewerApp {
 
         let mut logs: Vec<ViewLog> = Vec::new();
         let mut open_in_script: Option<PathBuf> = None;
+        let mut open_recipe: Option<PathBuf> = None;
         let mut back_to_model = false;
         let mut proceed_pending = false;
         let mut apply_to_slot: Option<usize> = None;
@@ -3048,6 +3374,18 @@ impl eframe::App for ViewerApp {
                                 self.prefs.save();
                             }
                             ui.separator();
+                            if ui
+                                .add_enabled(
+                                    !self.scene.models().is_empty(),
+                                    egui::Button::new("💾 Export glTF"),
+                                )
+                                .on_hover_text(
+                                    "Export the current 3D model (with any texture/material edits and pose) to glTF",
+                                )
+                                .clicked()
+                            {
+                                self.export_current_scene(&ctx);
+                            }
                             if ui
                                 .add_enabled(
                                     self.selected.is_some(),
@@ -3100,6 +3438,7 @@ impl eframe::App for ViewerApp {
                         &mut self.pending_load,
                         &mut logs,
                         &mut open_in_script,
+                        &mut open_recipe,
                     );
                 }
             });
@@ -3129,13 +3468,16 @@ impl eframe::App for ViewerApp {
             self.workspace = Workspace::Script;
             self.script.open_path(&ctx, &p);
         }
+        if let Some(p) = open_recipe {
+            let _ = self.open_recipe_file(&p);
+        }
 
         self.print_window(&ctx);
         let slot_names = self.model_slot_names();
         let picker_events = self.material_picker.ui(&ctx, &slot_names);
         self.handle_material_picker_events(picker_events);
-        // Keep the viewport live while a load runs in the background.
-        if self.loading.is_some() || self.material_picker.is_loading() {
+        // Keep the viewport live while a load or export runs in the background.
+        if self.loading.is_some() || self.exporting_count > 0 || self.material_picker.is_loading() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
@@ -3534,6 +3876,7 @@ fn draw_text_view(
     pending_load: &mut Option<LoadRequest>,
     logs: &mut Vec<ViewLog>,
     open_in_script: &mut Option<PathBuf>,
+    open_recipe: &mut Option<PathBuf>,
 ) -> bool {
     let dirty = txt.text != txt.saved;
     let save_shortcut =
@@ -3560,6 +3903,9 @@ fn draw_text_view(
                 do_save = true;
             }
             if let Some(p) = &txt.path {
+                if loaders::is_recipe_file(p) && ui.button("🔨 Open in Builder").clicked() {
+                    *open_recipe = Some(p.clone());
+                }
                 if ui.button("📜 Open in Script Editor").clicked() {
                     *open_in_script = Some(p.clone());
                 }

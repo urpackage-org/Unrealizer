@@ -24,6 +24,7 @@ pub enum Action {
     WeaponBuilder,
     FindInBrowser,
     // File.
+    ExportGltf,
     Print3d,
     ClearViewport,
     Quit,
@@ -39,6 +40,7 @@ pub enum Action {
     Backdrop(BackdropPreset),
     Theme(ThemeKind),
     // Help.
+    AiSetup,
     ReportProblem,
     OpenLogs,
     CheckUpdates,
@@ -76,6 +78,7 @@ impl Action {
             Action::MapBuilder,
             Action::PhotoMode,
             Action::WeaponBuilder,
+            Action::ExportGltf,
             Action::Print3d,
             Action::ClearViewport,
             Action::Quit,
@@ -91,6 +94,7 @@ impl Action {
         out.extend(BackdropPreset::ALL.into_iter().map(Action::Backdrop));
         out.extend(ThemeKind::ALL.into_iter().map(Action::Theme));
         out.extend([
+            Action::AiSetup,
             Action::ReportProblem,
             Action::OpenLogs,
             Action::CheckUpdates,
@@ -168,6 +172,13 @@ impl Action {
                 "🔍 Search assets".into(),
                 "Jump to the Content Browser search box",
                 Some(cmd(Key::F)),
+                None,
+            ),
+            Action::ExportGltf => (
+                "File",
+                "💾 Export glTF".into(),
+                "Export the open 3D model (with any texture and material edits) to glTF",
+                Some(cmd(Key::E)),
                 None,
             ),
             Action::Print3d => (
@@ -251,6 +262,13 @@ impl Action {
                 "Theme",
                 format!("Theme: {}", kind.label()),
                 "Interface colours",
+                None,
+                None,
+            ),
+            Action::AiSetup => (
+                "Help",
+                "⚙ AI Assistant Setup…".into(),
+                "Copy ready-to-use MCP config for Claude, Cursor, VS Code, or Antigravity",
                 None,
                 None,
             ),

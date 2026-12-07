@@ -601,6 +601,21 @@ impl CharacterBuilder {
         true
     }
 
+    /// Read a `.recipe.json` file, replace builder state, and trigger an initial build.
+    pub fn open_recipe_file(&mut self, path: &Path, events: &mut Vec<BuilderEvent>) {
+        self.recipe_path = path.display().to_string();
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                let dir = path.parent().unwrap_or_else(|| Path::new("."));
+                self.load_and_build(&text, dir, events);
+            }
+            Err(e) => events.push(BuilderEvent::Error(format!(
+                "Read {} failed: {e}",
+                path.display()
+            ))),
+        }
+    }
+
     fn load_and_build(&mut self, text: &str, dir: &Path, events: &mut Vec<BuilderEvent>) {
         match self.load_recipe_str(text, dir) {
             Ok(note) => {

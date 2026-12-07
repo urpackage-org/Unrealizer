@@ -302,6 +302,21 @@ impl ViewerApp {
                     ));
                 }
                 let asset_path = PathBuf::from(path.trim());
+                if archive_entry.is_none()
+                    && object.is_none()
+                    && loaders::is_recipe_file(&asset_path)
+                {
+                    if !asset_path.exists() {
+                        return Some(BridgeResponse::err(format!(
+                            "path does not exist: {}",
+                            asset_path.display()
+                        )));
+                    }
+                    return Some(match self.open_recipe_file(&asset_path) {
+                        Ok(_) => BridgeResponse::ok(json!(self.bridge_snapshot())),
+                        Err(e) => BridgeResponse::err(e),
+                    });
+                }
                 let tx = self.bridge_open_tx.clone();
                 let ctx = ctx.clone();
                 let reply_tx = reply.clone();
@@ -465,6 +480,9 @@ impl ViewerApp {
                 height,
                 transparent,
             } => Some(self.handle_bridge_screenshot(frame, width, height, transparent)),
+            BridgeCommand::ExportGltf { output_dir, name } => {
+                Some(self.handle_bridge_export_gltf(&output_dir, name.as_deref()))
+            }
         }
     }
 
@@ -1029,6 +1047,50 @@ impl ViewerApp {
             camera: self.camera_snapshot(),
         };
         BridgeResponse::ok(json!(data))
+    }
+
+    fn handle_bridge_export_gltf(
+        &mut self,
+        output_dir: &str,
+        name: Option<&str>,
+    ) -> BridgeResponse {
+        if !matches!(self.active_view, ActiveView::Mesh) {
+            return BridgeResponse::err(
+                "viewport is not showing a 3D mesh (2D texture/audio/text view is active)",
+            );
+        }
+        match crate::export::export_scene_gltf(&self.scene, std::path::Path::new(output_dir), name)
+        {
+            Ok(summary) => {
+                self.log_saved(
+                    crate::saved::Saved::new(
+                        format!(
+                            "Exported {} ({} tris, {} textures) to {}",
+                            summary
+                                .gltf_path
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("model"),
+                            summary.triangle_count,
+                            summary.texture_count,
+                            summary.gltf_path.display()
+                        ),
+                        summary.gltf_path.clone(),
+                    )
+                    .next(crate::saved::NEXT_GLTF),
+                );
+                BridgeResponse::ok(json!({
+                    "dir": summary.dir.display().to_string(),
+                    "gltf": summary.gltf_path.display().to_string(),
+                    "bin": summary.bin_path.display().to_string(),
+                    "textures": summary.texture_count,
+                    "vertices": summary.vertex_count,
+                    "triangles": summary.triangle_count,
+                    "materials": summary.material_count,
+                }))
+            }
+            Err(e) => BridgeResponse::err(format!("{e:#}")),
+        }
     }
 
     pub(super) fn bridge_snapshot(&self) -> ViewerStateSnapshot {

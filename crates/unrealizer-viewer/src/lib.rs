@@ -14,6 +14,7 @@
 //! - [`app::ViewerApp`]: the full browser + viewport + details application
 
 pub mod actions;
+pub mod ai_setup;
 pub mod anim;
 pub mod app;
 pub mod bridge;
@@ -22,6 +23,7 @@ pub mod builder;
 pub mod camera;
 pub mod details;
 pub mod diagnostics;
+pub mod export;
 pub mod gpu_guard;
 pub mod history;
 pub mod loaders;

@@ -503,7 +503,7 @@ fn main() -> anyhow::Result<()> {
             all,
             mip,
         } => commands::export_texture::run(&package, object.as_deref(), &output, all, mip),
-        Command::Mcp(args) => commands::mcp::run(&args),
+        Command::Mcp(args) => commands::mcp::run(&args, cli.json),
     }
 }
 
@@ -546,5 +546,6 @@ mod tests {
         ])
         .is_ok());
         assert!(Cli::try_parse_from(["unrealizer", "mcp", "--timeout", "30"]).is_ok());
+        assert!(Cli::try_parse_from(["unrealizer", "mcp", "setup", "--client", "cursor"]).is_ok());
     }
 }

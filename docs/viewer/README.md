@@ -42,7 +42,8 @@ Content Browser: folders → packages → the meshes inside each package.
   (▶) lists its SkeletalMesh / StaticMesh / LodMesh exports by name.
 - Right-click a folder or install for **Browse from here**. The search box
   filters file names in expanded folders.
-- Drop a file or folder on the window to open it.
+- **Drop** a file, `.recipe.json` mix, or folder on the window to open it.
+- **Right-click → Quick export** on any package, export, archive entry, mesh, texture, or audio clip writes ready-to-use files into `Documents/Unrealizer/exports/`.
 
 Expanding a `.pak` or `.utoc` lists its `.uasset` and `.umap` entries. Click
 one to open it.
@@ -79,6 +80,7 @@ tuned without reloading or moving the camera:
   cutoff, Translucent, Additive, Modulate), Tint color, Unlit, and Two-sided.
 - **⟲** (or **⟲ Reset all**) restores any overridden slot back to the model's
   original material.
+- **💾 Export glTF** (`File › Export glTF` / `Ctrl+E`, viewport toolbar, or Details) saves the open 3D model — including all texture swaps, blend/tint/unlit edits, and the current animation pose — to `Documents/Unrealizer/exports/`.
 
 ## Animation
 
@@ -102,7 +104,9 @@ mixer from [docs/character-mixer.md](../character-mixer.md) as a panel.
    arms, hands, legs, feet).
    **Presets & Recipes** holds 12 built-in showcase presets (6 characters,
    6 weapons) and **Load**, **Save** and **Copy** for a portable
-   `.recipe.json`. Game paths are stored as `<game>:<path>`.
+   `.recipe.json`. Game paths are stored as `<game>:<path>`. You can also
+   double-click or drop any `.recipe.json` onto the window to open and build it
+   right away.
 3. **Build character** shows the mix in the viewport, ready to animate. Pick
    a region to nudge its part (offset, rotation, scale). Live preview
    rebuilds about 150 ms after you stop dragging and keeps the camera.
@@ -189,6 +193,7 @@ the game's `ucc`. See [../unrealscript.md](../unrealscript.md).
 Under **Help** in the viewer menu bar:
 
 - **Report a Bug...** opens a dialog with your app version, OS/GPU summary, recent redacted log lines, and an optional binary header snapshot of the open package (`<local path>` and usernames are scrubbed automatically). It copies the markdown report or opens a pre-filled GitHub issue.
+- **AI Assistant Setup…** generates and copies ready-to-paste MCP config for Claude Desktop, Antigravity, Cursor, VS Code, or Claude Code.
 - **Check for Updates...** runs a background check against GitHub releases (`urpackage-org/Unrealizer`) when enabled in Help or Settings, and lets you snooze or open the release page.
 - **Session logs** rotate automatically across the last 5 runs in the OS state directory (`viewer-*.log`), plus a `last-crash.txt` file if a panic occurs.
 

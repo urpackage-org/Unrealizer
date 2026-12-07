@@ -1,0 +1,637 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
+//! Export the active 3D viewport scene (preserving live material/texture edits
+//! and animated pose) or quick-export an asset directly from the Content Browser.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, bail, Context};
+use glam::{Mat3, Mat4, Vec3};
+use unrealizer_core::export::encode_texture_png;
+use unrealizer_core::export::gltf::{
+    export_mesh_with_materials, sanitize_file_stem, TextureFileAllocator,
+};
+use unrealizer_core::ir::material::IrMaterial;
+use unrealizer_core::ir::{
+    IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrTexture, IrTextureMip, IrVertex,
+};
+
+use crate::loaders::{self, LoadedAsset, PackageEntry};
+use crate::saved::{Saved, NEXT_GLTF, NEXT_SOUND, NEXT_TEXTURE};
+use crate::scene::{Scene, ViewImage, ViewMaterial};
+
+/// Result summary returned after exporting a viewport [`Scene`] to glTF 2.0.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SceneExportSummary {
+    pub dir: PathBuf,
+    pub gltf_path: PathBuf,
+    pub bin_path: PathBuf,
+    pub texture_count: usize,
+    pub vertex_count: usize,
+    pub triangle_count: usize,
+    pub material_count: usize,
+}
+
+fn view_image_to_ir_unique(
+    img: &ViewImage,
+    slot_tag: &str,
+    seen_images: &mut std::collections::HashMap<String, (u32, u32, Vec<u8>)>,
+) -> Option<IrTexture> {
+    let expected = (img.width as usize)
+        .checked_mul(img.height as usize)
+        .and_then(|n| n.checked_mul(4))?;
+    if img.width == 0 || img.height == 0 || img.pixels.len() != expected {
+        return None;
+    }
+    let mut name = img.name.clone();
+    if let Some((w, h, px)) = seen_images.get(&name) {
+        if *w != img.width || *h != img.height || px.as_slice() != img.pixels.as_slice() {
+            name = format!("{}_{}", img.name, slot_tag);
+            let mut n = 1usize;
+            while let Some((ew, eh, epx)) = seen_images.get(&name) {
+                if *ew == img.width && *eh == img.height && epx.as_slice() == img.pixels.as_slice()
+                {
+                    break;
+                }
+                name = format!("{}_{}_{}", img.name, slot_tag, n);
+                n += 1;
+            }
+        }
+    }
+    seen_images
+        .entry(name.clone())
+        .or_insert_with(|| (img.width, img.height, img.pixels.clone()));
+    let mip = IrTextureMip::new(img.width, img.height, img.pixels.clone()).ok()?;
+    let mut tex = IrTexture::new(name);
+    tex.push_mip(mip).ok()?;
+    Some(tex)
+}
+
+fn view_material_to_ir(
+    mat: &ViewMaterial,
+    diffuse: &Option<IrTexture>,
+    normal: &Option<IrTexture>,
+    emissive: &Option<IrTexture>,
+) -> IrMaterial {
+    let mut ir = IrMaterial::new(mat.name.clone());
+    ir.blend_mode = mat.blend_mode;
+    ir.base_color_tint = mat.base_color;
+    ir.base_color_map = diffuse.as_ref().map(|t| t.name.clone());
+    ir.roughness = mat.surface.roughness;
+    ir.metallic = mat.surface.metallic;
+    ir.normal_map = normal.as_ref().map(|t| t.name.clone());
+    ir.emissive_color = [
+        mat.surface.emissive[0],
+        mat.surface.emissive[1],
+        mat.surface.emissive[2],
+        1.0,
+    ];
+    ir.emissive_map = emissive.as_ref().map(|t| t.name.clone());
+    ir.two_sided = !mat.one_sided;
+    ir.alpha_cutoff = mat.alpha_cutoff;
+    ir.unlit = mat.unlit;
+    ir
+}
+
+/// Export all visible, non-backdrop models in `scene` to `<out_dir>/<stem>.gltf`
+/// (with `.bin` and `textures/*.png`), baking active poses, model transforms,
+/// and all viewer material/texture overrides.
+pub fn export_scene_gltf(
+    scene: &Scene,
+    out_dir: &Path,
+    name_override: Option<&str>,
+) -> anyhow::Result<SceneExportSummary> {
+    let models: Vec<_> = scene
+        .models()
+        .iter()
+        .filter(|m| m.visible && !m.backdrop && !m.mesh.positions.is_empty())
+        .collect();
+    if models.is_empty() {
+        bail!("nothing visible in viewport to export");
+    }
+
+    let raw_name = name_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| models[0].mesh.name.as_str());
+    let stem = sanitize_file_stem(raw_name, "model");
+
+    let mut ir_mesh = IrSkeletalMesh::new(raw_name);
+    let mut slot_materials: Vec<Option<IrMaterial>> = Vec::new();
+    let mut slot_textures: Vec<Option<IrTexture>> = Vec::new();
+    let mut slot_normals: Vec<Option<IrTexture>> = Vec::new();
+    let mut slot_emissive: Vec<Option<IrTexture>> = Vec::new();
+    let mut seen_images: std::collections::HashMap<String, (u32, u32, Vec<u8>)> =
+        std::collections::HashMap::new();
+
+    for model in models {
+        let mesh = &model.mesh;
+        let base_vert = ir_mesh.vertices.len() as u32;
+        let base_slot = slot_materials.len();
+
+        let (src_positions, src_normals) = match &model.pose {
+            Some(pose)
+                if pose.positions.len() == mesh.positions.len()
+                    && pose.normals.len() == mesh.positions.len() =>
+            {
+                (&pose.positions[..], &pose.normals[..])
+            }
+            Some(_) => {
+                tracing::warn!(
+                    "Pose vertex count mismatch for {}; exporting bind pose instead",
+                    mesh.name
+                );
+                (&mesh.positions[..], &mesh.normals[..])
+            }
+            None => (&mesh.positions[..], &mesh.normals[..]),
+        };
+
+        let is_identity = model.transform == Mat4::IDENTITY;
+        let lin = Mat3::from_mat4(model.transform);
+        let det = lin.determinant();
+        let normal_mat = if det.abs() > 1e-6 {
+            lin.inverse().transpose()
+        } else {
+            lin
+        };
+        let flip_winding = !is_identity && det < 0.0;
+
+        for i in 0..mesh.positions.len() {
+            let raw_p = src_positions[i];
+            let raw_n = src_normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]);
+            let uv = mesh.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
+            let (position, normal) = if is_identity {
+                (raw_p, raw_n)
+            } else {
+                let p = model.transform.transform_point3(Vec3::from(raw_p));
+                let n = normal_mat.mul_vec3(Vec3::from(raw_n)).normalize_or_zero();
+                (
+                    p.to_array(),
+                    if n.length_squared() > 0.0 {
+                        n.to_array()
+                    } else {
+                        [0.0, 0.0, 1.0]
+                    },
+                )
+            };
+            let mut v = IrVertex::new(position, uv);
+            v.normal = normal;
+            ir_mesh.vertices.push(v);
+        }
+
+        let start_idx = ir_mesh.indices.len() as u32;
+        if flip_winding {
+            for tri in mesh.indices.chunks_exact(3) {
+                ir_mesh.indices.push(base_vert + tri[0]);
+                ir_mesh.indices.push(base_vert + tri[2]);
+                ir_mesh.indices.push(base_vert + tri[1]);
+            }
+            for rem in mesh.indices.chunks_exact(3).remainder() {
+                ir_mesh.indices.push(base_vert + *rem);
+            }
+        } else {
+            ir_mesh
+                .indices
+                .extend(mesh.indices.iter().map(|&idx| base_vert + idx));
+        }
+
+        let model_slots = mesh.materials.len().max(1);
+        for slot_i in 0..model_slots {
+            if let Some(mat) = mesh.materials.get(slot_i) {
+                let global_slot = base_slot + slot_i;
+                let diff = mat.texture.as_deref().and_then(|img| {
+                    view_image_to_ir_unique(img, &format!("s{global_slot}"), &mut seen_images)
+                });
+                let norm = mat.normal_map.as_deref().and_then(|img| {
+                    view_image_to_ir_unique(img, &format!("s{global_slot}_n"), &mut seen_images)
+                });
+                // Unlit glTF slots reuse base_color_texture as emissiveTexture and
+                // skip separate emissive maps, so keep slot_emissive aligned.
+                let emis = if mat.unlit {
+                    None
+                } else {
+                    mat.surface.emissive_map.as_deref().and_then(|img| {
+                        view_image_to_ir_unique(img, &format!("s{global_slot}_e"), &mut seen_images)
+                    })
+                };
+                let ir_mat = view_material_to_ir(mat, &diff, &norm, &emis);
+                slot_materials.push(Some(ir_mat));
+                slot_textures.push(diff);
+                slot_normals.push(norm);
+                slot_emissive.push(emis);
+            } else {
+                slot_materials.push(None);
+                slot_textures.push(None);
+                slot_normals.push(None);
+                slot_emissive.push(None);
+            }
+            ir_mesh.materials.push(IrMeshMaterial::default());
+        }
+
+        if mesh.sections.is_empty() && !mesh.indices.is_empty() {
+            ir_mesh.sections.push(IrMeshSection {
+                material_index: base_slot as i32,
+                first_index: start_idx,
+                index_count: ir_mesh.indices.len() as u32 - start_idx,
+            });
+        } else {
+            for sec in &mesh.sections {
+                let local_slot = sec.material.min(model_slots - 1);
+                ir_mesh.sections.push(IrMeshSection {
+                    material_index: (base_slot + local_slot) as i32,
+                    first_index: start_idx + sec.first_index,
+                    index_count: sec.index_count,
+                });
+            }
+        }
+    }
+
+    let bin_name = format!("{stem}.bin");
+    let doc = export_mesh_with_materials(
+        &ir_mesh,
+        &slot_materials,
+        &slot_textures,
+        &slot_normals,
+        &slot_emissive,
+        &bin_name,
+        "textures",
+    )
+    .map_err(|e| anyhow!("glTF export failed: {e}"))?;
+
+    std::fs::create_dir_all(out_dir)
+        .with_context(|| format!("create export folder {}", out_dir.display()))?;
+    let gltf_path = out_dir.join(format!("{stem}.gltf"));
+    let bin_path = out_dir.join(&bin_name);
+    std::fs::write(&gltf_path, doc.json.as_bytes())
+        .with_context(|| format!("write {}", gltf_path.display()))?;
+    std::fs::write(&bin_path, &doc.bin).with_context(|| format!("write {}", bin_path.display()))?;
+
+    let tex_files = TextureFileAllocator::new().alloc_slot_maps(
+        slot_materials.len(),
+        &slot_textures,
+        &slot_normals,
+        &slot_emissive,
+    );
+    let texture_count = tex_files.len();
+    if texture_count > 0 {
+        let tex_dir = out_dir.join("textures");
+        std::fs::create_dir_all(&tex_dir)
+            .with_context(|| format!("create texture folder {}", tex_dir.display()))?;
+        for (file_name, tex) in tex_files {
+            let png =
+                encode_texture_png(tex).map_err(|e| anyhow!("encode PNG for {}: {e}", tex.name))?;
+            let dest = tex_dir.join(file_name);
+            std::fs::write(&dest, png).with_context(|| format!("write {}", dest.display()))?;
+        }
+    }
+
+    Ok(SceneExportSummary {
+        dir: out_dir.to_path_buf(),
+        gltf_path,
+        bin_path,
+        texture_count,
+        vertex_count: doc.stats.vertex_count,
+        triangle_count: doc.stats.index_count / 3,
+        material_count: slot_materials.len(),
+    })
+}
+
+fn export_loaded_asset(loaded: LoadedAsset, exports_root: &Path) -> anyhow::Result<Saved> {
+    match loaded {
+        LoadedAsset::Mesh(mesh) => {
+            let stem = sanitize_file_stem(&mesh.name, "model");
+            let mut scene = Scene::default();
+            scene.set_single(mesh);
+            let dest_dir = exports_root.join(&stem);
+            let summary = export_scene_gltf(&scene, &dest_dir, Some(&stem))?;
+            Ok(Saved::new(
+                format!(
+                    "Exported {} ({} tris, {} textures) to {}",
+                    stem,
+                    summary.triangle_count,
+                    summary.texture_count,
+                    summary.gltf_path.display()
+                ),
+                summary.gltf_path,
+            )
+            .next(NEXT_GLTF))
+        }
+        LoadedAsset::Texture(tex) => {
+            let img = tex
+                .mips
+                .first()
+                .ok_or_else(|| anyhow!("texture {} has no decoded mips", tex.name))?;
+            let stem = sanitize_file_stem(&tex.name, "texture");
+            std::fs::create_dir_all(exports_root)
+                .with_context(|| format!("create exports folder {}", exports_root.display()))?;
+            let dest = exports_root.join(format!("{stem}.png"));
+            let buf = image::RgbaImage::from_raw(img.width, img.height, img.pixels.clone())
+                .ok_or_else(|| anyhow!("invalid RGBA buffer for {}", tex.name))?;
+            buf.save(&dest)
+                .with_context(|| format!("write {}", dest.display()))?;
+            Ok(
+                Saved::new(format!("Exported {} to {}", tex.name, dest.display()), dest)
+                    .next(NEXT_TEXTURE),
+            )
+        }
+        LoadedAsset::Audio(audio) => {
+            let stem = sanitize_file_stem(&audio.name, "sound");
+            let ext = if audio.extension.is_empty() {
+                "bin"
+            } else {
+                audio.extension.as_str()
+            };
+            std::fs::create_dir_all(exports_root)
+                .with_context(|| format!("create exports folder {}", exports_root.display()))?;
+            let dest = exports_root.join(format!("{stem}.{ext}"));
+            std::fs::write(&dest, &audio.bytes)
+                .with_context(|| format!("write {}", dest.display()))?;
+            Ok(Saved::new(
+                format!("Exported {} to {}", audio.name, dest.display()),
+                dest,
+            )
+            .next(NEXT_SOUND))
+        }
+        LoadedAsset::Text(_) | LoadedAsset::Script { .. } => {
+            bail!("text and script files can be saved or extracted directly from the Script editor")
+        }
+    }
+}
+
+fn unique_file_name(used: &mut HashSet<String>, stem: &str, ext: &str) -> String {
+    let mut candidate = format!("{stem}.{ext}");
+    let mut n = 1usize;
+    while !used.insert(candidate.to_ascii_lowercase()) {
+        candidate = format!("{stem}_{n}.{ext}");
+        n += 1;
+    }
+    candidate
+}
+
+/// Quick-export a file, package, single package export, or archive entry into
+/// `exports_root` and return a [`Saved`] summary for the Output Log.
+pub fn quick_export_asset(
+    path: &Path,
+    object: Option<&PackageEntry>,
+    archive_entry: Option<&str>,
+    exports_root: &Path,
+) -> anyhow::Result<Saved> {
+    if let Some(entry) = archive_entry {
+        let loaded = loaders::load_asset_from_archive(path, entry)?;
+        return export_loaded_asset(loaded, exports_root);
+    }
+    if object.is_some() {
+        let loaded = loaders::load_asset(path, object)?;
+        return export_loaded_asset(loaded, exports_root);
+    }
+    if loaders::is_expandable_package(path) {
+        if let Ok(listing) = loaders::list_package(path) {
+            let has_mesh_or_map = listing.viewable.iter().any(|e| {
+                matches!(
+                    e.class.to_ascii_lowercase().as_str(),
+                    "skeletalmesh" | "staticmesh" | "lodmesh" | "mesh" | "level"
+                )
+            });
+            let media_entries: Vec<&PackageEntry> = listing
+                .viewable
+                .iter()
+                .filter(|e| {
+                    loaders::is_material_or_texture_class(&e.class)
+                        || matches!(
+                            e.class.to_ascii_lowercase().as_str(),
+                            "sound" | "soundnodewave" | "soundwave" | "music"
+                        )
+                })
+                .collect();
+            if !has_mesh_or_map && media_entries.len() >= 2 {
+                let pkg_stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(|s| sanitize_file_stem(s, "package"))
+                    .unwrap_or_else(|| "package".to_string());
+                let out_dir = exports_root.join(&pkg_stem);
+                std::fs::create_dir_all(&out_dir)
+                    .with_context(|| format!("create export folder {}", out_dir.display()))?;
+                let mut used = HashSet::new();
+                let mut ok = 0usize;
+                let mut tex_count = 0usize;
+                let mut audio_count = 0usize;
+                for entry in media_entries {
+                    let Ok(loaded) = loaders::load_asset(path, Some(entry)) else {
+                        continue;
+                    };
+                    match loaded {
+                        LoadedAsset::Texture(tex) => {
+                            let Some(img) = tex.mips.first() else {
+                                continue;
+                            };
+                            let Some(buf) = image::RgbaImage::from_raw(
+                                img.width,
+                                img.height,
+                                img.pixels.clone(),
+                            ) else {
+                                continue;
+                            };
+                            let stem = sanitize_file_stem(&tex.name, "texture");
+                            let file = unique_file_name(&mut used, &stem, "png");
+                            if buf.save(out_dir.join(file)).is_ok() {
+                                ok += 1;
+                                tex_count += 1;
+                            }
+                        }
+                        LoadedAsset::Audio(audio) => {
+                            let stem = sanitize_file_stem(&audio.name, "sound");
+                            let ext = if audio.extension.is_empty() {
+                                "bin"
+                            } else {
+                                audio.extension.as_str()
+                            };
+                            let file = unique_file_name(&mut used, &stem, ext);
+                            if std::fs::write(out_dir.join(file), &audio.bytes).is_ok() {
+                                ok += 1;
+                                audio_count += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if ok == 0 {
+                    bail!("no textures or sounds in {} could be exported", pkg_stem);
+                }
+                let next = if audio_count > tex_count {
+                    NEXT_SOUND
+                } else {
+                    NEXT_TEXTURE
+                };
+                return Ok(Saved::new(
+                    format!("Exported {ok} asset(s) to {}", out_dir.display()),
+                    out_dir,
+                )
+                .next(next));
+            }
+        }
+    }
+
+    let loaded = loaders::load_asset(path, None)?;
+    export_loaded_asset(loaded, exports_root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use unrealizer_core::ir::material::BlendMode;
+
+    use crate::anim::Pose;
+    use crate::scene::{AssetKind, Surface, ViewMesh, ViewSection};
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!(
+                "unrealizer_viewer_export_{tag}_{}_{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_mesh_with_overrides() -> ViewMesh {
+        let tex = Arc::new(ViewImage {
+            name: "CustomSkin".into(),
+            width: 2,
+            height: 2,
+            pixels: [255, 0, 0, 255].repeat(4),
+        });
+        let mut mat0 = ViewMaterial::untextured("BodyOverride", 0);
+        mat0.texture = Some(tex);
+        mat0.base_color = [0.5, 0.75, 1.0, 1.0];
+        mat0.blend_mode = BlendMode::Masked;
+        mat0.masked = true;
+        mat0.alpha_cutoff = 0.4;
+
+        let mut mat1 = ViewMaterial::untextured("VisorGlow", 1);
+        mat1.unlit = true;
+        mat1.surface = Surface {
+            emissive: [0.2, 0.8, 1.0],
+            ..Surface::default()
+        };
+
+        ViewMesh {
+            name: "TestHero".into(),
+            kind: AssetKind::Character,
+            source: "Test".into(),
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [100.0, 0.0, 0.0],
+                [0.0, 100.0, 0.0],
+                [0.0, 0.0, 50.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
+            indices: vec![0, 1, 2, 1, 2, 3],
+            sections: vec![
+                ViewSection {
+                    material: 0,
+                    first_index: 0,
+                    index_count: 3,
+                },
+                ViewSection {
+                    material: 1,
+                    first_index: 3,
+                    index_count: 3,
+                },
+            ],
+            materials: vec![mat0, mat1],
+            bones: Vec::new(),
+            animation_names: Vec::new(),
+            morph_target_count: 0,
+            skin: None,
+            spawns: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn export_scene_gltf_preserves_material_overrides_and_round_trips() {
+        let dir = TempDir::new("overrides");
+        let mut scene = Scene::default();
+        scene.set_single(test_mesh_with_overrides());
+
+        let summary = export_scene_gltf(&scene, &dir.0, None).expect("export scene");
+        assert!(summary.gltf_path.is_file());
+        assert!(summary.bin_path.is_file());
+        assert_eq!(summary.texture_count, 1);
+        assert_eq!(summary.material_count, 2);
+        assert_eq!(summary.vertex_count, 4);
+        assert_eq!(summary.triangle_count, 2);
+
+        let text = std::fs::read_to_string(&summary.gltf_path).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let mats = json["materials"].as_array().unwrap();
+        assert_eq!(
+            mats[0]["pbrMetallicRoughness"]["baseColorFactor"],
+            serde_json::json!([0.5, 0.75, 1.0, 1.0])
+        );
+        assert_eq!(mats[0]["alphaMode"], "MASK");
+        assert!((mats[0]["alphaCutoff"].as_f64().unwrap() - 0.4).abs() < 1e-6);
+        assert_eq!(
+            mats[1]["emissiveFactor"],
+            serde_json::json!([0.2, 0.8, 1.0])
+        );
+
+        let uri = json["images"][0]["uri"].as_str().unwrap();
+        assert!(dir.0.join(uri).is_file(), "missing texture {uri}");
+
+        let LoadedAsset::Mesh(reloaded) =
+            loaders::load_asset(&summary.gltf_path, None).expect("reload exported glTF")
+        else {
+            panic!("expected mesh asset");
+        };
+        assert_eq!(reloaded.positions.len(), 4);
+        assert_eq!(reloaded.materials.len(), 2);
+        assert!(reloaded.materials[0].texture.is_some());
+        assert_eq!(reloaded.materials[0].blend_mode, BlendMode::Masked);
+    }
+
+    #[test]
+    fn export_scene_gltf_uses_active_pose_and_bakes_transforms() {
+        let dir = TempDir::new("pose_xf");
+        let mut scene = Scene::default();
+        let mesh = test_mesh_with_overrides();
+        let idx = scene.add(mesh, Mat4::from_translation(Vec3::new(10.0, 20.0, 30.0)));
+        scene.set_pose(
+            idx,
+            Some(Pose {
+                positions: vec![
+                    [1.0, 2.0, 3.0],
+                    [2.0, 2.0, 3.0],
+                    [1.0, 5.0, 3.0],
+                    [1.0, 2.0, 9.0],
+                ],
+                normals: vec![[0.0, 1.0, 0.0]; 4],
+                bones: Vec::new(),
+            }),
+        );
+
+        let summary = export_scene_gltf(&scene, &dir.0, Some("PosedHero")).unwrap();
+        let LoadedAsset::Mesh(reloaded) = loaders::load_asset(&summary.gltf_path, None).unwrap()
+        else {
+            panic!("expected mesh asset");
+        };
+        // Pose [1,2,3] + translation [10,20,30] = [11, 22, 33] in Unreal units.
+        let p0 = reloaded.positions[0];
+        assert!((p0[0] - 11.0).abs() < 1e-3, "got {p0:?}");
+        assert!((p0[1] - 22.0).abs() < 1e-3, "got {p0:?}");
+        assert!((p0[2] - 33.0).abs() < 1e-3, "got {p0:?}");
+    }
+}

@@ -26,7 +26,16 @@ Logs go strictly to `stderr` so `stdout` stays clean JSON-RPC 2.0 (`2025-03-26` 
 
 ### Client setup
 
-Add this server block to **Claude Desktop** (`claude_desktop_config.json`), **Cursor** (`.cursor/mcp.json`), **VS Code** (`.vscode/mcp.json`), or **Gemini CLI / Antigravity** (`mcp_config.json`):
+Let Unrealizer generate or safely install your client config (creates a `.bak` backup before editing an existing file):
+
+```sh
+unrealizer mcp setup                             # print ready-to-paste configs for all assistants
+unrealizer mcp setup --client cursor --write     # or claude-desktop, antigravity, vscode
+```
+
+Or open `Help › AI Assistant Setup…` in `unrealizer-viewer` to copy the config block with one click.
+
+To add it manually in **Claude Desktop** (`claude_desktop_config.json`), **Cursor** (`.cursor/mcp.json`), **VS Code** (`.vscode/mcp.json`), or **Gemini CLI / Antigravity** (`mcp_config.json`):
 
 ```json
 {
@@ -60,7 +69,7 @@ By default, the MCP server is sandboxed against accidental writes into your game
 
 ---
 
-## Tools (28)
+## Tools (29)
 
 ### Inspection & Discovery (read-only)
 
@@ -100,12 +109,13 @@ Control a running `unrealizer-viewer` window interactively (or auto-launch one o
 | Tool | Purpose |
 |---|---|
 | `unrealizer_viewer_status` | Read loaded model, material slots, animation list, camera, render look, and recent logs |
-| `unrealizer_viewer_open` | Open a package, export, `.pak`/`.utoc` entry, `.gltf`, texture, sound, or script in the live viewer |
+| `unrealizer_viewer_open` | Open a package, export, `.pak`/`.utoc` entry, `.recipe.json` mix, `.gltf`, texture, sound, or script in the live viewer |
 | `unrealizer_viewer_camera` | Frame, reset, apply presets (`front`, `back`, `left`, `right`, `top`, `three_quarter`), or set yaw/pitch/distance/FOV |
 | `unrealizer_viewer_view` | Change shading (`lit`, `clay`, `unlit`, `wireframe`, `lit_wireframe`, `normals`), backdrop, lighting, exposure, grid, bones, tool tab, or clear |
 | `unrealizer_viewer_set_material` | Swap any slot's texture/shader/material from a package, archive, or image file, tune PBR/blend properties, or reset |
 | `unrealizer_viewer_animation` | Play, pause, stop, scrub (`time` / `frame`), or adjust speed/looping on skeletal animations |
 | `unrealizer_viewer_screenshot` | Capture the live 3D viewport as an inline `image/png` (optionally save inside `--output-dir` with `.png` / `overwrite`) |
+| `unrealizer_viewer_export` | Export the active 3D scene from the live viewer to glTF 2.0 (preserving material/texture edits and pose) |
 
 **Bridge security:** `unrealizer-viewer` binds only to `127.0.0.1` on an ephemeral port and writes a per-session 256-bit random token into `<config_dir>/unrealizer/viewer-bridge.json` (`0600` on Unix). Pass `--no-bridge` (or set `UNREALIZER_VIEWER_NO_BRIDGE=1`) when launching `unrealizer-viewer` to disable the bridge, or `--bridge-file <PATH>` / `UNREALIZER_VIEWER_BRIDGE_FILE` to isolate sessions.
 

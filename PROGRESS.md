@@ -4,6 +4,14 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
+## Weapon seam plane clipping, 12 showcase mixes, & path cleanup (`v0.3.15`, 2026-12-07)
+
+- **Sutherland-Hodgman seam clipping & weapon frame detection (`mixer/weapon/parts.rs`, `mixer/weapon/mod.rs`)**: Added `append_clipped_triangles` half-space polygon slicing along `stock_cut_t` / `barrel_cut_t` (interpolating normals, UVs, influences, and morph targets cleanly while excluding `Scope`/`Grip`/`Magazine`/`Hands`), cut-plane diameter/anchor snapping (`cut_plane_section`, `joint_anchor_and_diameter`), `dense_cut_t` sparse-tail trimming, horizontal-axis preference (`Z <= 1.15 * horiz_max`), and expanded UT3 `MF` / rear-bone matching (`detect_frame_with_rear`).
+- **12 new showcase mixes & 3 Lego breakdowns (`presets.rs`, `docs/recipes/examples/`, `docs/showcases/`, `README.md`)**: Replaced the older 10 showcases with 6 new cross-engine character mixes (`necris-valkyrie`, `iron-commander`, `gold-corrupt-merc`, `cyber-merc-guard`, `heavy-welder-bot`, `krall-bio-mercenary`), 3 Lego-style part breakdown renders, and 6 new tri-era weapon mixes (`tri-era-sniper`, `stinger-rotary-minigun`, `crimson-rocket-cannon`, `plasma-rail-lance`, `lightning-sniper-carbine`, `tactical-assault-shock`) while keeping `night-merc.recipe.json` and `rocket-car.recipe.json` on disk.
+- **Public path cleanup (`ue2_real_static_mesh.rs`, `ue2_character_closure.rs`, `docs/testing.md`, `scripts/test_all.py`)**: Scrubbed local workspace paths from tests and docs, updated `weapon_mixer_real.rs::ue1_three_weapon_mix_with_two_projectiles` for post-clipping triangle bounds, and synced `docs/findings.md` mixer audit notes into `unreal_canon` (sha256 `ecfdf8b5`).
+- **Verified**: `cargo fmt --check`, `cargo test --workspace`, `scripts/release-prep.py check`, Claude `sonnet` code review, `privacy-scan`, and GitHub Actions CI + `release.yml` (`47914585860`).
+- **Released**: Published `urpackage-org/Unrealizer#80` (`6316586`, `v0.3.15` tag + all 4 release assets), Mod Hub `urpackage/urpackage.github.io#31` (`6ac6f33`), and Profile `urpackage/urpackage#14` (`db4caeb`), plus updated local `~/.local/bin/unrealizer*` to `0.3.15`.
+
 ## Viewer one-click glTF export, direct `.recipe.json` opening, Quick Export, & MCP Setup (`v0.3.14`, 2026-12-07)
 
 - **One-click glTF export preserving live material/texture edits (`export_mesh_with_materials`, `viewer/src/export.rs`)**: Added `File › Export glTF` (`Ctrl+E`), viewport toolbar, and Details panel buttons plus the `unrealizer_viewer_export` MCP tool (now **29** tools) so users and agents can export the open 3D model or mix with all live texture swaps, RGB tints, blend modes, unlit/two-sided toggles, and active pose baked cleanly.

@@ -9,8 +9,11 @@
 //! overlays. The GPU draws the scene in tiles at any size with a transparent
 //! background; everything else is CPU compositing in [`post`].
 
+pub mod cinematic;
 pub mod panel;
 pub mod post;
+
+pub use cinematic::{DofSettings, ToneMap};
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -131,6 +134,8 @@ pub struct CameraShot {
     pub zoom: f32,
     /// An exact camera (what the viewer saves); wins over `shot`.
     pub exact: Option<CameraPose>,
+    /// Physical Depth of Field (bokeh), auto-focusing on eyes/head.
+    pub dof: DofSettings,
 }
 
 impl Default for CameraShot {
@@ -142,6 +147,7 @@ impl Default for CameraShot {
             focal_mm: 50.0,
             zoom: 1.0,
             exact: None,
+            dof: DofSettings::default(),
         }
     }
 }
@@ -329,6 +335,7 @@ pub enum LightPreset {
     Editor,
     #[default]
     Studio,
+    CinematicStudio,
     Dramatic,
     Sunset,
     Neon,
@@ -337,9 +344,10 @@ pub enum LightPreset {
 }
 
 impl LightPreset {
-    pub const ALL: [LightPreset; 7] = [
+    pub const ALL: [LightPreset; 8] = [
         LightPreset::Editor,
         LightPreset::Studio,
+        LightPreset::CinematicStudio,
         LightPreset::Dramatic,
         LightPreset::Sunset,
         LightPreset::Neon,
@@ -351,6 +359,7 @@ impl LightPreset {
         match self {
             LightPreset::Editor => "Editor",
             LightPreset::Studio => "Studio",
+            LightPreset::CinematicStudio => "Cinematic studio (3-point)",
             LightPreset::Dramatic => "Dramatic",
             LightPreset::Sunset => "Sunset",
             LightPreset::Neon => "Neon",
@@ -377,6 +386,7 @@ impl LightPreset {
                 back_light: true,
                 ..base
             },
+            LightPreset::CinematicStudio => crate::render::LightingPreset::CinematicStudio.rig(),
             LightPreset::Dramatic => Lighting {
                 key_yaw: 1.6,
                 key_height: 0.5,
@@ -433,9 +443,13 @@ impl LightPreset {
 #[serde(default)]
 pub struct PostEffects {
     pub look: Look,
+    /// Linear HDR view transform (`agx`, `agx-high`, or `aces`).
+    pub tonemap: ToneMap,
+    /// Enable skin SSS, hard-surface clearcoat, and glossy eye cornea shaders.
+    pub cinematic_materials: bool,
     /// Glow around bright areas, 0 = off.
     pub bloom: f32,
-    /// Brightness (0-1) where glow starts.
+    /// Brightness (0-1 in sRGB, or >1.0 in linear HDR) where glow starts.
     pub bloom_threshold: f32,
     /// Silhouette outline width in pixels at 1080p (scales with height).
     pub outline: f32,
@@ -458,6 +472,8 @@ impl Default for PostEffects {
     fn default() -> Self {
         PostEffects {
             look: Look::None,
+            tonemap: ToneMap::Aces,
+            cinematic_materials: false,
             bloom: 0.25,
             bloom_threshold: 0.75,
             outline: 0.0,
@@ -609,9 +625,17 @@ fn one() -> f32 {
 }
 
 /// One-click looks: background, light and effects together. Output size,
-/// camera, pose, map and overlays are left alone.
-pub const STYLES: [&str; 7] = [
-    "showcase", "neon", "sunset", "noir", "comic", "vapor", "retro",
+/// pose, map and overlays are left alone; `"cinematic"` also configures an 85 mm
+/// portrait lens with physical Depth of Field and AgX color management.
+pub const STYLES: [&str; 8] = [
+    "showcase",
+    "cinematic",
+    "neon",
+    "sunset",
+    "noir",
+    "comic",
+    "vapor",
+    "retro",
 ];
 
 impl PhotoSettings {
@@ -632,6 +656,8 @@ impl PhotoSettings {
     /// Apply one of [`STYLES`].
     pub fn apply_style(&mut self, name: &str) -> anyhow::Result<()> {
         let fx = PostEffects::default();
+        self.camera.dof = DofSettings::default();
+        self.camera.focal_mm = 50.0;
         let (background, light, post) = match name {
             "showcase" => (
                 Background::Radial {
@@ -641,6 +667,33 @@ impl PhotoSettings {
                 LightPreset::Studio,
                 fx,
             ),
+            "cinematic" => {
+                self.camera.focal_mm = 85.0;
+                self.camera.exact = None;
+                self.camera.dof = DofSettings {
+                    enabled: true,
+                    fstop: 2.2,
+                    focus_distance: None,
+                    focus_offset: 0.0,
+                };
+                (
+                    Background::Radial {
+                        center: Rgb::hex(0x1d2028),
+                        edge: Rgb::hex(0x08090c),
+                    },
+                    LightPreset::CinematicStudio,
+                    PostEffects {
+                        tonemap: ToneMap::Agx,
+                        cinematic_materials: true,
+                        bloom: 0.15,
+                        bloom_threshold: 2.1,
+                        vignette: 0.28,
+                        exposure: 0.05,
+                        ground_shadow: 0.45,
+                        ..fx
+                    },
+                )
+            }
             "neon" => (
                 Background::Gradient {
                     top: Rgb::hex(0x14092e),
@@ -968,11 +1021,6 @@ impl PhotoRenderer {
         supersample: u32,
     ) -> anyhow::Result<image::RgbaImage> {
         let [w, h] = [size[0].clamp(16, 16384), size[1].clamp(16, 16384)];
-        let mut ss = supersample.clamp(1, 4);
-        while ss > 1 && (w as u64 * h as u64 * (ss * ss) as u64) > MAX_RENDER_PIXELS {
-            ss -= 1;
-        }
-
         let mut lighting = settings.lighting();
         if let Background::Hdri {
             path,
@@ -984,6 +1032,27 @@ impl PhotoRenderer {
             let hdri = self.cache.hdri(path)?;
             hdri.light(&mut lighting, *rotation);
         }
+        let use_hdr = settings.post.tonemap != ToneMap::Aces
+            || settings.camera.dof.enabled
+            || settings.post.cinematic_materials
+            || lighting.three_point;
+
+        let max_pixels = if use_hdr {
+            MAX_RENDER_PIXELS / 2
+        } else {
+            MAX_RENDER_PIXELS
+        };
+        let mut ss = supersample.clamp(1, 4);
+        while ss > 1 && (w as u64 * h as u64 * (ss * ss) as u64) > max_pixels {
+            ss -= 1;
+        }
+
+        let bounds_opt = scene.bounds();
+        let profile = cinematic::game_profile(scene);
+        if lighting.three_point {
+            lighting.shadow_softness *= profile.shadow_softness_mult;
+        }
+
         let options = RenderOptions {
             mode: ViewMode::Lit,
             show_grid: false,
@@ -993,17 +1062,75 @@ impl PhotoRenderer {
             exposure: 1.0,
             filmic: true,
             shadows: settings.post.shadows,
+            hdr: use_hdr,
+            cinematic_materials: settings.post.cinematic_materials,
+            meters_per_unit: profile.meters_per_unit,
+            procedural_roughness: profile.procedural_roughness,
+            sss_scale: profile.sss_scale,
+            coat_scale: profile.coat_scale,
+            use_reflection_mask_for_coat: profile.use_reflection_mask_for_coat,
         };
+        let view_proj = camera.view_proj(w as f32 / h as f32);
+        let has_map = scene.models().iter().any(|m| m.backdrop);
+
+        if use_hdr {
+            let want_depth = settings.camera.dof.enabled;
+            let capture = self.gpu.capture_hdr(
+                device,
+                queue,
+                scene,
+                camera,
+                &options,
+                [w * ss, h * ss],
+                want_depth.then_some([w, h]),
+            );
+            let subject = post::Canvas::from_hdr_premultiplied(&capture.pixels, w * ss, h * ss, ss);
+            let mut canvas =
+                post::background_linear(&settings.background, w, h, view_proj, &mut self.cache)?;
+            if !has_map && settings.post.ground_shadow > 0.0 {
+                if let Some(bounds) = bounds_opt {
+                    post::ground_shadow(
+                        &mut canvas,
+                        view_proj,
+                        bounds,
+                        settings.post.ground_shadow,
+                    );
+                    if let Some(key) = &capture.key_shadow {
+                        post::cast_shadow(
+                            &mut canvas,
+                            view_proj,
+                            bounds,
+                            key,
+                            settings.post.ground_shadow,
+                        );
+                    }
+                }
+            }
+            let (auto_dist, _) =
+                cinematic::auto_focus_distance(scene, camera, settings.camera.shot);
+            let focus_dist = settings.camera.dof.focus_distance.unwrap_or(auto_dist)
+                + settings.camera.dof.focus_offset;
+            post::finish_hdr(
+                &mut canvas,
+                subject,
+                capture.depth.as_deref(),
+                camera,
+                focus_dist.max(camera.near_far().0),
+                profile.meters_per_unit,
+                settings,
+                &mut self.cache,
+            )?;
+            return Ok(canvas.to_image());
+        }
+
         let capture = self
             .gpu
             .capture(device, queue, scene, camera, &options, [w * ss, h * ss]);
         let subject = post::Canvas::from_premultiplied(&capture.pixels, w * ss, h * ss, ss);
 
-        let view_proj = camera.view_proj(w as f32 / h as f32);
         let mut canvas = post::background(&settings.background, w, h, view_proj, &mut self.cache)?;
-        let has_map = scene.models().iter().any(|m| m.backdrop);
         if !has_map && settings.post.ground_shadow > 0.0 {
-            if let Some(bounds) = scene.bounds() {
+            if let Some(bounds) = bounds_opt {
                 post::ground_shadow(&mut canvas, view_proj, bounds, settings.post.ground_shadow);
                 if let Some(key) = &capture.key_shadow {
                     post::cast_shadow(
@@ -1084,6 +1211,13 @@ mod tests {
         for name in STYLES {
             s.apply_style(name).unwrap();
         }
+        // Switching away from cinematic resets portrait lens and DoF.
+        s.apply_style("cinematic").unwrap();
+        assert!(s.camera.dof.enabled);
+        assert_eq!(s.camera.focal_mm, 85.0);
+        s.apply_style("neon").unwrap();
+        assert!(!s.camera.dof.enabled);
+        assert_eq!(s.camera.focal_mm, 50.0);
         assert!(s.apply_style("nope").is_err());
     }
 
@@ -1105,6 +1239,7 @@ mod tests {
             morph_target_count: 0,
             skin: None,
             spawns: vec![],
+            game: None,
         };
         mesh.repair_normals();
         scene.add(mesh, Mat4::IDENTITY);
@@ -1141,6 +1276,7 @@ mod tests {
         let mut map = crate::scene::ViewMesh {
             name: "floor".into(),
             kind: crate::scene::AssetKind::Map,
+            game: None,
             source: String::new(),
             positions: vec![
                 [-100.0, -100.0, 5.0],

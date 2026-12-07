@@ -1410,6 +1410,7 @@ fn lighting_slug_from_rig(rig: &crate::render::Lighting) -> &'static str {
                 LightingPreset::StudioBright => "studio_bright",
                 LightingPreset::SoftEven => "soft_even",
                 LightingPreset::DramaticRim => "dramatic_rim",
+                LightingPreset::CinematicStudio => "cinematic_studio",
                 LightingPreset::ClassicEditor => "classic_editor",
             };
         }
@@ -1422,6 +1423,9 @@ fn parse_lighting(s: &str) -> Option<LightingPreset> {
         "studio_bright" | "studiobright" | "studio" => Some(LightingPreset::StudioBright),
         "soft_even" | "softeven" | "soft" => Some(LightingPreset::SoftEven),
         "dramatic_rim" | "dramaticrim" | "rim" => Some(LightingPreset::DramaticRim),
+        "cinematic_studio" | "cinematicstudio" | "cinematic" => {
+            Some(LightingPreset::CinematicStudio)
+        }
         "classic_editor" | "classiceditor" | "classic" => Some(LightingPreset::ClassicEditor),
         _ => None,
     }

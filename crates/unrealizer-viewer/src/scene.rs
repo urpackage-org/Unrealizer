@@ -150,6 +150,8 @@ impl AssetKind {
 pub struct ViewMesh {
     pub name: String,
     pub kind: AssetKind,
+    /// Detected Unreal Engine title, when loaded from an Unreal package.
+    pub game: Option<unrealizer_core::games::catalog::Title>,
     /// Where it came from, e.g. `UE2 · HumanFemaleA.ukx`.
     pub source: String,
     pub positions: Vec<[f32; 3]>,
@@ -258,6 +260,7 @@ impl ViewMesh {
         let mut out = ViewMesh {
             name: mesh.name.clone(),
             kind,
+            game: None,
             source: source.into(),
             positions,
             normals,
@@ -303,6 +306,19 @@ impl ViewMesh {
                 vm.masked = ir_mat.blend_mode == BlendMode::Masked;
                 vm.alpha_cutoff = ir_mat.alpha_cutoff;
                 vm.unlit = ir_mat.unlit;
+                if (ir_mat.roughness - 0.8).abs() > 1e-4 {
+                    vm.surface.roughness = ir_mat.roughness.clamp(0.04, 1.0);
+                }
+                if ir_mat.metallic > 0.0 {
+                    vm.surface.metallic = ir_mat.metallic.clamp(0.0, 1.0);
+                }
+                if ir_mat.emissive_color[..3] != [0.0; 3] && vm.surface.emissive == [0.0; 3] {
+                    vm.surface.emissive = [
+                        ir_mat.emissive_color[0],
+                        ir_mat.emissive_color[1],
+                        ir_mat.emissive_color[2],
+                    ];
+                }
             }
         }
     }
@@ -677,6 +693,7 @@ mod tests {
         ViewMesh {
             name: "m".into(),
             kind,
+            game: None,
             source: String::new(),
             normals: vec![[0.0, 0.0, 1.0]; positions.len()],
             uvs: vec![[0.0; 2]; positions.len()],
@@ -914,5 +931,31 @@ mod tests {
             [0.25, 0.5, 0.75, 1.0]
         );
         assert!(!scene.models()[a].mesh.materials[0].unlit);
+    }
+
+    #[test]
+    fn apply_slot_maps_wires_normals_emissive_and_fallback_color() {
+        use unrealizer_core::ir::{IrMeshMaterial, IrTextureMip};
+
+        let mut mesh = triangle_mesh();
+        mesh.materials = vec![IrMeshMaterial::default(); 2];
+        let mut view = ViewMesh::from_ir(&mesh, AssetKind::Character, "test", &[]);
+        let mut tex = IrTexture::new("t_map");
+        tex.push_mip(IrTextureMip::new(1, 1, vec![255, 255, 255, 255]).unwrap())
+            .unwrap();
+        let mut mat0 = IrMaterial::new("GlowDefaultColor");
+        mat0.emissive_color = [0.0, 0.0, 0.0, 1.0];
+        let mut mat1 = IrMaterial::new("GlowExplicitColor");
+        mat1.emissive_color = [0.2, 0.8, 1.0, 1.0];
+        view.apply_slot_maps(
+            &[Some(mat0), Some(mat1)],
+            &[Some(tex.clone()), None],
+            &[Some(tex.clone()), Some(tex)],
+        );
+        assert!(view.materials[0].normal_map.is_some());
+        assert!(view.materials[0].surface.emissive_map.is_some());
+        assert_eq!(view.materials[0].surface.emissive, [1.0, 1.0, 1.0]);
+        assert!(view.materials[1].surface.emissive_map.is_some());
+        assert_eq!(view.materials[1].surface.emissive, [0.2, 0.8, 1.0]);
     }
 }

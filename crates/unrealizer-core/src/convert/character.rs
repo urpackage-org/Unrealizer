@@ -455,11 +455,13 @@ where
     closure.materials = vec![None; slots];
     closure.textures = vec![None; slots];
     closure.normal_textures = vec![None; slots];
-    for (i, ((mat, dtex), ntex)) in res
+    closure.emissive_textures = vec![None; slots];
+    for (i, (((mat, dtex), ntex), etex)) in res
         .materials
         .into_iter()
         .zip(res.diffuse_textures)
         .zip(res.normal_textures)
+        .zip(res.emissive_textures)
         .enumerate()
     {
         let status = if dtex.is_some() {
@@ -477,6 +479,7 @@ where
         closure.materials[i] = Some(mat);
         closure.textures[i] = dtex;
         closure.normal_textures[i] = ntex;
+        closure.emissive_textures[i] = etex;
     }
     Ok(closure)
 }

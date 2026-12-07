@@ -9,9 +9,9 @@ use std::sync::{mpsc, Arc};
 use eframe::egui::{self, Color32, RichText};
 
 use super::{
-    clear_backdrop, focal_to_fov, place_on_map, shot_camera, Anchor, Background, CameraShot,
-    LightPreset, Look, MapBackdrop, Overlay, PhotoRenderer, PhotoSettings, PoseChoice, Rgb, Shot,
-    STYLES,
+    cinematic, clear_backdrop, focal_to_fov, place_on_map, shot_camera, Anchor, Background,
+    CameraShot, LightPreset, Look, MapBackdrop, Overlay, PhotoRenderer, PhotoSettings, PoseChoice,
+    Rgb, Shot, ToneMap, STYLES,
 };
 use crate::anim::AnimPlayer;
 use crate::camera::OrbitCamera;
@@ -456,6 +456,10 @@ impl PhotoPanel {
                 let label = format!("{}{}", style[..1].to_uppercase(), &style[1..]);
                 if ui.button(label).clicked() {
                     let _ = self.settings.apply_style(style);
+                    set_fov(
+                        &mut viewport.camera,
+                        focal_to_fov(self.settings.camera.focal_mm),
+                    );
                 }
             }
         });
@@ -528,6 +532,27 @@ impl PhotoPanel {
                 );
                 if s.camera.focal_mm != before {
                     set_fov(&mut viewport.camera, focal_to_fov(s.camera.focal_mm));
+                }
+                ui.checkbox(&mut s.camera.dof.enabled, "Depth of field (bokeh)");
+                if s.camera.dof.enabled {
+                    ui.add(
+                        egui::Slider::new(&mut s.camera.dof.fstop, 1.4..=16.0)
+                            .logarithmic(true)
+                            .custom_formatter(|v, _| format!("f/{v:.1}"))
+                            .text("Aperture"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut s.camera.dof.focus_offset, -50.0..=50.0)
+                            .suffix(" u")
+                            .text("Focus shift"),
+                    );
+                    let (_, label) =
+                        cinematic::auto_focus_distance(scene, &viewport.camera, s.camera.shot);
+                    ui.label(
+                        RichText::new(format!("Auto focus: {label}"))
+                            .size(10.5)
+                            .color(theme::text_dim()),
+                    );
                 }
             });
 
@@ -719,7 +744,27 @@ impl PhotoPanel {
                             ui.selectable_value(&mut fx.look, l, l.label());
                         }
                     });
+                egui::ComboBox::from_id_salt("photo_tonemap")
+                    .selected_text(fx.tonemap.label())
+                    .width(160.0)
+                    .show_ui(ui, |ui| {
+                        for tm in ToneMap::ALL {
+                            ui.selectable_value(&mut fx.tonemap, tm, tm.label());
+                        }
+                    });
+                ui.checkbox(
+                    &mut fx.cinematic_materials,
+                    "Character shaders (SSS / Coat / Eyes)",
+                );
+                let prof = super::cinematic::game_profile(scene);
+                ui.small(format!(
+                    "Game profile: {} ({:.5} m/UU)",
+                    prof.label, prof.meters_per_unit
+                ));
                 ui.add(egui::Slider::new(&mut fx.bloom, 0.0..=1.5).text("Bloom"));
+                ui.add(
+                    egui::Slider::new(&mut fx.bloom_threshold, 0.4..=2.5).text("Bloom threshold"),
+                );
                 ui.add(egui::Slider::new(&mut fx.outline, 0.0..=16.0).text("Outline"));
                 if fx.outline > 0.0 {
                     color_row(ui, "Outline colour", &mut fx.outline_color);

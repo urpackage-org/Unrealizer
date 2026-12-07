@@ -652,6 +652,7 @@ fn load_golem(path: &Path, asset: Option<&str>) -> anyhow::Result<ViewMesh> {
         &closure.textures,
     );
     view.apply_ir_materials(&closure.materials, &closure.textures);
+    view.game = Some(unrealizer_core::games::catalog::Title::Unreal2);
     Ok(view)
 }
 
@@ -1733,6 +1734,9 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
     let (pkg, data) =
         Package::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let generation = pkg.header.generation;
+    let game = unrealizer_core::games::catalog::identify_package(&pkg.header, path)
+        .first()
+        .copied();
     let source = format!("{generation} · {}", file_label(path));
     let is_map = pkg
         .exports
@@ -1740,11 +1744,13 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
         .any(|e| export_class_name(&pkg, e).eq_ignore_ascii_case("Level"));
     let ue45 = matches!(generation, EngineGeneration::Ue4 | EngineGeneration::Ue5);
     if is_map && object.is_none() && !ue45 {
-        return load_map(path, &pkg, &data, source);
+        let mut view = load_map(path, &pkg, &data, source)?;
+        view.game = game;
+        return Ok(view);
     }
     let wants_static = object.is_some_and(|o| o.class.eq_ignore_ascii_case("StaticMesh"));
 
-    match generation {
+    let mut view = match generation {
         EngineGeneration::Ue1 => {
             use unrealizer_core::convert::character::{
                 load_ue1_skeletal_closure, load_ue1_vertex_closure,
@@ -1776,6 +1782,7 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
                 &closure.textures,
             );
             view.apply_ir_materials(&closure.materials, &closure.textures);
+            // UE1 packages have no separate normal/emissive slot maps (`apply_slot_maps` skipped).
             Ok(view)
         }
         EngineGeneration::Ue2 if wants_static => load_ue2_static(path, &pkg, &data, object, source),
@@ -1832,10 +1839,8 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
                 }
             }
         }
+        EngineGeneration::Ue3 if wants_static => load_ue3_static(path, &pkg, &data, object, source),
         EngineGeneration::Ue3 => {
-            if wants_static {
-                return load_ue3_static(path, &pkg, &data, object, source);
-            }
             use unrealizer_core::convert::character::{
                 load_ue3_closure, resolve_ue3_slots_from_search,
             };
@@ -1852,6 +1857,7 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
                     let mut view =
                         from_character(&c.character, AssetKind::Character, source, &c.textures);
                     view.apply_ir_materials(&c.materials, &c.textures);
+                    view.apply_slot_maps(&c.materials, &c.normal_textures, &c.emissive_textures);
                     Ok(view)
                 }
                 // Neither kind of mesh: keep the character error in the chain
@@ -1877,7 +1883,11 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
             }
         }
         EngineGeneration::Ue4 | EngineGeneration::Ue5 => load_ue45(path, object, source),
+    }?;
+    if view.game.is_none() {
+        view.game = game;
     }
+    Ok(view)
 }
 
 fn load_ue2_static(
@@ -1960,6 +1970,11 @@ where
 {
     use unrealizer_core::assets::ue45;
 
+    let game =
+        unrealizer_core::games::catalog::identify_package(&lp.package.header, Path::new(&lp.path))
+            .first()
+            .copied();
+
     let is_map = object.is_none()
         && lp
             .package
@@ -1967,7 +1982,9 @@ where
             .iter()
             .any(|e| export_class_name(&lp.package, e).eq_ignore_ascii_case("Level"));
     if is_map {
-        return load_ue45_map(lp, source, external_actors, &mut load_pkg);
+        let mut view = load_ue45_map(lp, source, external_actors, &mut load_pkg)?;
+        view.game = game;
+        return Ok(view);
     }
 
     let export = lp
@@ -2014,6 +2031,15 @@ where
     for (vm, tex) in view.materials.iter_mut().zip(&res.normal_textures) {
         vm.normal_map = tex.as_ref().and_then(ViewImage::from_ir).map(Arc::new);
     }
+    for (vm, tex) in view.materials.iter_mut().zip(&res.emissive_textures) {
+        if let Some(img) = tex.as_ref().and_then(ViewImage::from_ir) {
+            if vm.surface.emissive == [0.0; 3] {
+                vm.surface.emissive = [1.0; 3];
+            }
+            vm.surface.emissive_map = Some(Arc::new(img));
+        }
+    }
+    view.game = game;
     Ok(view)
 }
 
@@ -2032,6 +2058,19 @@ fn apply_ue45_materials(
             vm.masked = matches!(ir_mat.blend_mode, BlendMode::Masked);
             vm.alpha_cutoff = ir_mat.alpha_cutoff;
             vm.unlit = ir_mat.unlit;
+            if (ir_mat.roughness - 0.8).abs() > 1e-4 {
+                vm.surface.roughness = ir_mat.roughness.clamp(0.04, 1.0);
+            }
+            if ir_mat.metallic > 0.0 {
+                vm.surface.metallic = ir_mat.metallic.clamp(0.0, 1.0);
+            }
+            if ir_mat.emissive_color[..3] != [0.0; 3] {
+                vm.surface.emissive = [
+                    ir_mat.emissive_color[0],
+                    ir_mat.emissive_color[1],
+                    ir_mat.emissive_color[2],
+                ];
+            }
         }
     }
 }
@@ -2506,12 +2545,14 @@ fn load_vertex_mesh(path: &Path) -> anyhow::Result<ViewMesh> {
     let anim = std::fs::read(&anim_path)
         .with_context(|| format!("failed to read {}", anim_path.display()))?;
     let mesh = ue1::read_vertex_mesh(&data, &anim)?;
-    Ok(ViewMesh::from_ir(
+    let mut view = ViewMesh::from_ir(
         &mesh,
         AssetKind::VertexMesh,
         format!("UE1 · {base}_d.3d"),
         &[],
-    ))
+    );
+    view.game = Some(unrealizer_core::games::catalog::Title::Ut99);
+    Ok(view)
 }
 
 /// glTF (Y-up, metres, right-handed) → Unreal (Z-up, cm): swap Y/Z, ×100.
@@ -2631,6 +2672,7 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default(),
         kind: AssetKind::Gltf,
+        game: None,
         source: format!("glTF · {}", file_label(path)),
         positions: Vec::new(),
         normals: Vec::new(),

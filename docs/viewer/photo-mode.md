@@ -14,14 +14,17 @@ Open the **📷 Photo** tab on the right (also under **Tools**). The viewport
 turns into a live preview at the output's aspect ratio. The viewport camera
 is the photo camera: drag to orbit, wheel to zoom, RMB+WASD to fly.
 
-- **Quick looks** (Showcase, Neon, Sunset, Noir, Comic, Vapor, Retro) set the
-  background, lighting and effects in one click. Size, camera, pose, map and
-  text stay as they are.
+- **Quick looks** (Showcase, Cinematic, Neon, Sunset, Noir, Comic, Vapor, Retro) set the
+  background, lighting and effects in one click. **Cinematic** sets an 85 mm portrait
+  camera, 3-point softbox studio lighting, linear HDR AgX tone mapping, f/2.2 Depth of
+  Field focused on the closest eye or head bone, and game-calibrated character shaders. Size,
+  camera, pose, map and text stay as they are.
 - **Output**: 1080p, 1440p, 4K, square, 4:5, story or banner presets, any
   custom size, and 1-4× supersampling for clean edges.
 - **Camera**: Front, Three-quarter, Side, Back, Hero (low angle), Overhead
   and Portrait shots fit the subject to the frame; the lens slider goes from
-  14 mm wide to 200 mm telephoto.
+  14 mm wide to 200 mm telephoto, with optional Depth of Field (f-stop and
+  focus offset from the auto-detected eye/head target).
 - **Pose**: use the animation bar under the viewport. Pick an animation,
   pause, scrub to the frame you want.
 - **Background**: spotlight, gradient, solid colour, a picture, an HDRI
@@ -31,19 +34,23 @@ is the photo camera: drag to orbit, wheel to zoom, RMB+WASD to fly.
 - **Map backdrop**: load a converted level (UT99 `.unr` today) and the
   character stands on the floor at a player start, facing its way. **Next**
   steps through the starts; Turn and Nudge fine-tune.
-- **Lighting**: Editor, Studio, Dramatic, Sunset, Neon, Moonlight or Flat,
-  plus a key-light angle. Studio is a three-point rig: key light, soft fill,
-  and a back light on the top edges. Renders use a filmic tone curve like
-  Unreal's, so bright areas roll off instead of clipping to white.
+- **Lighting**: Editor, Studio, Cinematic Studio (3-point warm key + cool fill +
+  rim softboxes), Dramatic, Sunset, Neon, Moonlight or Flat,
+  plus a key-light angle. Renders support linear HDR AgX Medium-High and High Contrast
+  looks alongside filmic tone mapping so bright highlights roll off cleanly.
 - **Materials**: glTF roughness, metalness and glow (emissive) factors and
-  maps are used. Smooth and metal parts reflect the studio sky and floor.
-- **Shadows**: the key light casts shadows on the subject and onto the
+  maps are used alongside UE3/UE4/UE5 normal & emissive textures and
+  game-calibrated skin SSS, clearcoat, and cornea shaders. Smooth and metal parts reflect
+  the studio sky and floor.
+- **Shadows**: the key light casts softbox shadows on the subject and onto the
   floor, and ambient occlusion darkens creases. UT3 and UE4/UE5 normal maps
   are used. Untick "Shadows and ambient occlusion" (or pass `--no-shadows`)
   for the flat look.
-- **Effects**: look (Natural, Cinematic, Noir, Vintage, Synthwave, Toon
-  cel shading, Retro pixels), bloom, silhouette outline, vignette, floor
-  shadow, exposure, contrast, saturation, film grain.
+- **Effects**: tone map (AgX Medium-High, AgX High, ACES), look (Natural,
+  Cinematic, Noir, Vintage, Synthwave, Toon cel shading, Retro pixels),
+  character shaders (SSS, armor clearcoat, glossy cornea) calibrated per
+  Unreal Engine generation, bloom & bloom threshold, silhouette outline,
+  vignette, floor shadow, exposure, contrast, saturation, film grain.
 - **Text & logos**: titles anywhere on a 3×3 grid with a drop shadow, and
   PNG logos with opacity.
 
@@ -60,16 +67,18 @@ unrealizer render <package|.gltf|.3d> -o out.png [options]
 |---|---|
 | `--asset <Name>` | object inside the package |
 | `--recipe r.json` | start from a saved recipe; flags below override it |
-| `--style <name>` | showcase, neon, sunset, noir, comic, vapor, retro |
+| `--style <name>` | showcase, cinematic, neon, sunset, noir, comic, vapor, retro |
 | `--width`, `--height`, `--supersample` | output size, 1-4× AA |
 | `--shot <name>`, `--orbit <deg>`, `--focal <mm>` | front, three-quarter, side, back, hero, overhead, portrait |
+| `--fstop <f>`, `--no-dof` | depth-of-field aperture (e.g. `2.2`) or disable DoF |
 | `--anim <Name>`, `--time <s>` or `--frame <n>` | pose |
 | `--background "#rrggbb"` or `"#top,#bottom"` | solid or gradient |
 | `--bg-image <file>`, `--hdri <file>`, `--transparent` | other backgrounds |
 | `--map <file.unr>`, `--spawn <n>` | stand in a level |
-| `--light <preset>`, `--look <name>` | lighting and grade |
-| `--bloom`, `--outline`, `--outline-color`, `--vignette` | effects |
+| `--light <preset>`, `--look <name>`, `--tonemap <name>` | lighting, grade, and HDR tone map (`agx`, `agx-high`, `aces`) |
+| `--bloom`, `--bloom-threshold`, `--outline`, `--outline-color`, `--vignette` | effects |
 | `--no-shadows` | no key-light shadows or ambient occlusion |
+| `--cinematic-materials`, `--no-cinematic-materials` | toggle game-calibrated skin SSS, clearcoat, and eye cornea shaders |
 | `--title`, `--subtitle`, `--logo <png>` | overlays |
 | `--save-recipe r.json` | write the final settings to tweak |
 

@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/urpackage-org/Unrealizer/releases"><img src="https://img.shields.io/badge/release-v0.3.14-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="Release v0.3.14"></a>
+  <a href="https://github.com/urpackage-org/Unrealizer/releases"><img src="https://img.shields.io/badge/release-v0.3.15-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="Release v0.3.15"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="GPL-3.0 License"></a>
   <a href="docs/games.md"><img src="https://img.shields.io/badge/engines-UE1%20%C2%B7%20UE2%20%C2%B7%20UE3%20%C2%B7%20UE4%20%C2%B7%20UE5%20%2B%20Consoles-22120C?style=for-the-badge&amp;labelColor=090808&amp;color=FFB61C" alt="Engines UE1 UE2 UE3 UE4 UE5 + Consoles"></a>
   <a href="https://github.com/urpackage-org/Unrealizer/releases"><img src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20Linux-22120C?style=for-the-badge&amp;labelColor=090808&amp;color=969CA6" alt="Windows and Linux"></a>
@@ -35,7 +35,7 @@ AI was used to help build Unrealizer and write the code. I designed what the pro
 
 Starting in v0.3.13, you can plug Unrealizer into an AI assistant if you want, or ignore AI completely and just run the 3D viewer and commands yourself. Everything runs locally either way, and you can turn off the live viewer bridge with `--no-bridge`.
 
-**Watch & Download:** [YouTube Walkthrough (3:17)](https://youtu.be/OVXuEYosCtg) · [GitHub Releases](https://github.com/urpackage-org/Unrealizer/releases/tag/v0.3.14) · [Nexus Mods](https://www.nexusmods.com/unrealtournament2004/mods/2516) · [ModDB](https://www.moddb.com/games/unreal-tournament-2004/downloads/unrealizer-v010) · [GameBanana](https://gamebanana.com/tools/25223) · [urPackage Mod Hub](https://urpackage.net/)
+**Watch & Download:** [YouTube Walkthrough (3:17)](https://youtu.be/OVXuEYosCtg) · [GitHub Releases](https://github.com/urpackage-org/Unrealizer/releases/tag/v0.3.15) · [Nexus Mods](https://www.nexusmods.com/unrealtournament2004/mods/2516) · [ModDB](https://www.moddb.com/games/unreal-tournament-2004/downloads/unrealizer-v010) · [GameBanana](https://gamebanana.com/tools/25223) · [urPackage Mod Hub](https://urpackage.net/)
 
 ---
 
@@ -82,69 +82,102 @@ Starting in v0.3.13, you can plug Unrealizer into an AI assistant if you want, o
 
 ---
 
-## Cross-engine showcase mixes
+## Cross-engine character and weapon mixes
 
-These 10 mixes combine parts across UT99, UT2004, and UT3 using shareable `.recipe.json` files. Open the [example recipe gallery](docs/recipes/examples/index.html) or post your own mixes on [GitHub Discussions](https://github.com/urpackage-org/Unrealizer/discussions).
+These 12 mixes combine parts from UT99, UT2004, and UT3 using shareable `.recipe.json` files. Open the [example recipe gallery](docs/recipes/examples/index.html) or post your own mixes on [GitHub Discussions](https://github.com/urpackage-org/Unrealizer/discussions).
+
+### Characters (6)
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <a href="docs/showcases/characters/corrupt-merc.png"><img src="docs/showcases/characters/corrupt-merc.png" alt="Corrupt Merc mixing UT2004 MercMaleA and UT3 Welding Robot" width="100%"></a>
-      <br><strong>Corrupt Merc (UT2004 + UT3)</strong><br>
-      <sub><a href="docs/recipes/examples/corrupt-merc.recipe.json">corrupt-merc.recipe.json</a></sub>
+      <a href="docs/showcases/characters/necris-valkyrie.png"><img src="docs/showcases/characters/necris-valkyrie.png" alt="Necris Valkyrie combining UT3 IronGuard helmet and arms, UT3 RTeam torso, and UT2004 EgyptFemale legs" width="100%"></a>
+      <br><strong>Necris Valkyrie (UT2004 + UT3)</strong><br>
+      <sub><a href="docs/recipes/examples/necris-valkyrie.recipe.json">necris-valkyrie.recipe.json</a></sub>
     </td>
     <td width="50%" valign="top">
-      <a href="docs/showcases/characters/krall-jugg.png"><img src="docs/showcases/characters/krall-jugg.png" alt="Krall Juggernaut mixing UT2004 JuggMaleA and UT3 Krall Male" width="100%"></a>
-      <br><strong>Krall Juggernaut (UT2004 + UT3)</strong><br>
-      <sub><a href="docs/recipes/examples/krall-jugg.recipe.json">krall-jugg.recipe.json</a></sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <a href="docs/showcases/characters/ironguard-merc.png"><img src="docs/showcases/characters/ironguard-merc.png" alt="IronGuard Merc mixing UT2004 MercMaleC and UT3 IronGuard Male" width="100%"></a>
-      <br><strong>IronGuard Merc (UT2004 + UT3)</strong><br>
-      <sub><a href="docs/recipes/examples/ironguard-merc.recipe.json">ironguard-merc.recipe.json</a></sub>
-    </td>
-    <td width="50%" valign="top">
-      <a href="docs/showcases/characters/skaarj-corrupt.png"><img src="docs/showcases/characters/skaarj-corrupt.png" alt="Skaarj Corrupt Hybrid mixing UT2004 SkaarjUT2004, BotA, and UT3 Corrupt Male" width="100%"></a>
-      <br><strong>Skaarj Corrupt Hybrid (UT2004 + UT3)</strong><br>
-      <sub><a href="docs/recipes/examples/skaarj-corrupt.recipe.json">skaarj-corrupt.recipe.json</a></sub>
+      <a href="docs/showcases/characters/iron-commander.png"><img src="docs/showcases/characters/iron-commander.png" alt="Iron Commander combining UT3 RTeam head and chestplate, UT3 IronGuard arms, and UT2004 EgyptMale boots" width="100%"></a>
+      <br><strong>Iron Commander (UT2004 + UT3)</strong><br>
+      <sub><a href="docs/recipes/examples/iron-commander.recipe.json">iron-commander.recipe.json</a></sub>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="docs/showcases/characters/iron-valkyrie.png"><img src="docs/showcases/characters/iron-valkyrie.png" alt="IronGuard Valkyrie mixing UT2004 EgyptFemaleA, NightFemaleA, and UT3 IronGuard Female" width="100%"></a>
-      <br><strong>IronGuard Valkyrie (UT2004 + UT3)</strong><br>
-      <sub><a href="docs/recipes/examples/iron-valkyrie.recipe.json">iron-valkyrie.recipe.json</a></sub>
+      <a href="docs/showcases/characters/gold-corrupt-merc.png"><img src="docs/showcases/characters/gold-corrupt-merc.png" alt="Gold Corrupt Merc combining UT3 Corrupt head, UT2004 JuggFemale chest armor, UT3 RTeam arms, and UT2004 MercMale legs" width="100%"></a>
+      <br><strong>Gold Corrupt Merc (UT2004 + UT3)</strong><br>
+      <sub><a href="docs/recipes/examples/gold-corrupt-merc.recipe.json">gold-corrupt-merc.recipe.json</a></sub>
     </td>
     <td width="50%" valign="top">
-      <a href="docs/showcases/weapons/tri-era-shock.png"><img src="docs/showcases/weapons/tri-era-shock.png" alt="Tri-Era Shock Hybrid combining UT3 Shock Rifle, UT2004 Link Gun barrel, and UT99 Eightball stock" width="100%"></a>
-      <br><strong>Tri-Era Shock Hybrid (UT99 + UT2004 + UT3)</strong><br>
-      <sub><a href="docs/recipes/examples/tri-era-shock.recipe.json">tri-era-shock.recipe.json</a></sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <a href="docs/showcases/weapons/flak-leviathan.png"><img src="docs/showcases/weapons/flak-leviathan.png" alt="Flak Leviathan combining UT3 Flak Cannon, UT2004 Flak barrel, and UT99 Eightball stock" width="100%"></a>
-      <br><strong>Flak Leviathan (UT99 + UT2004 + UT3)</strong><br>
-      <sub><a href="docs/recipes/examples/flak-leviathan.recipe.json">flak-leviathan.recipe.json</a></sub>
-    </td>
-    <td width="50%" valign="top">
-      <a href="docs/showcases/weapons/plasma-link-hybrid.png"><img src="docs/showcases/weapons/plasma-link-hybrid.png" alt="Plasma Link Hybrid combining UT3 Link Gun, UT2004 New Link Gun barrel, and UT99 Pulse Gun stock" width="100%"></a>
-      <br><strong>Plasma Link Hybrid (UT99 + UT2004 + UT3)</strong><br>
-      <sub><a href="docs/recipes/examples/plasma-link-hybrid.recipe.json">plasma-link-hybrid.recipe.json</a></sub>
+      <a href="docs/showcases/characters/cyber-merc-guard.png"><img src="docs/showcases/characters/cyber-merc-guard.png" alt="Cyber Merc Guard combining UT3 IronGuard helmet, UT3 Necris chestplate, UT3 RTeam arms, and UT2004 NightMale boots" width="100%"></a>
+      <br><strong>Cyber Merc Guard (UT2004 + UT3)</strong><br>
+      <sub><a href="docs/recipes/examples/cyber-merc-guard.recipe.json">cyber-merc-guard.recipe.json</a></sub>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="docs/showcases/weapons/stinger-assault.png"><img src="docs/showcases/weapons/stinger-assault.png" alt="Stinger Assault Cannon combining UT3 Stinger, UT2004 Assault Rifle barrel, and UT99 Eightball stock" width="100%"></a>
-      <br><strong>Stinger Assault Cannon (UT99 + UT2004 + UT3)</strong><br>
-      <sub><a href="docs/recipes/examples/stinger-assault.recipe.json">stinger-assault.recipe.json</a></sub>
+      <a href="docs/showcases/characters/heavy-welder-bot.png"><img src="docs/showcases/characters/heavy-welder-bot.png" alt="Heavy Welder Bot combining UT3 RTeam helmet, UT3 Welding Robot torso, UT3 Corrupt arms, and UT2004 MercMale legs" width="100%"></a>
+      <br><strong>Heavy Welder Bot (UT2004 + UT3)</strong><br>
+      <sub><a href="docs/recipes/examples/heavy-welder-bot.recipe.json">heavy-welder-bot.recipe.json</a></sub>
     </td>
     <td width="50%" valign="top">
-      <a href="docs/showcases/weapons/eightball-minigun.png"><img src="docs/showcases/weapons/eightball-minigun.png" alt="Eightball Minigun combining UT3 Rocket Launcher, UT2004 Minigun barrel, and UT99 Eightball stock" width="100%"></a>
-      <br><strong>Eightball Minigun (UT99 + UT2004 + UT3)</strong><br>
-      <sub><a href="docs/recipes/examples/eightball-minigun.recipe.json">eightball-minigun.recipe.json</a></sub>
+      <a href="docs/showcases/characters/krall-bio-mercenary.png"><img src="docs/showcases/characters/krall-bio-mercenary.png" alt="Krall Bio Mercenary combining UT3 Krall head, UT2004 JuggFemale torso, UT3 Necris arms, and UT2004 AlienMale legs" width="100%"></a>
+      <br><strong>Krall Bio Mercenary (UT2004 + UT3)</strong><br>
+      <sub><a href="docs/recipes/examples/krall-bio-mercenary.recipe.json">krall-bio-mercenary.recipe.json</a></sub>
+    </td>
+  </tr>
+</table>
+
+### Lego-style part breakdowns
+
+Character mixes snap heads, torsos, arms, and legs from separate games onto one skeleton, like Lego pieces on a minifigure.
+
+<p>
+  <a href="docs/showcases/characters/lego-breakdown-necris-valkyrie.png"><img src="docs/showcases/characters/lego-breakdown-necris-valkyrie.png" alt="Lego-style part breakdown for Necris Valkyrie showing UT3 helmet, UT3 torso, UT3 arms, and UT2004 legs assembled" width="100%"></a>
+</p>
+<p>
+  <a href="docs/showcases/characters/lego-breakdown-iron-commander.png"><img src="docs/showcases/characters/lego-breakdown-iron-commander.png" alt="Lego-style part breakdown for Iron Commander showing UT3 head, UT3 torso, UT3 arms, and UT2004 legs assembled" width="100%"></a>
+</p>
+<p>
+  <a href="docs/showcases/characters/lego-breakdown-krall-bio-mercenary.png"><img src="docs/showcases/characters/lego-breakdown-krall-bio-mercenary.png" alt="Lego-style part breakdown for Krall Bio Mercenary showing UT3 Krall head, UT2004 torso, UT3 arms, and UT2004 legs assembled" width="100%"></a>
+</p>
+
+### Weapons (6)
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/showcases/weapons/tri-era-sniper.png"><img src="docs/showcases/weapons/tri-era-sniper.png" alt="Tri-Era Sniper Rifle combining UT3 Sniper receiver, UT2004 Sniper barrel, and UT99 Sniper stock" width="100%"></a>
+      <br><strong>Tri-Era Sniper Rifle (UT99 + UT2004 + UT3)</strong><br>
+      <sub><a href="docs/recipes/examples/tri-era-sniper.recipe.json">tri-era-sniper.recipe.json</a></sub>
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/showcases/weapons/stinger-rotary-minigun.png"><img src="docs/showcases/weapons/stinger-rotary-minigun.png" alt="Stinger Rotary Minigun combining UT3 Stinger body, UT2004 Minigun barrel, and UT99 Shock Rifle stock" width="100%"></a>
+      <br><strong>Stinger Rotary Minigun (UT99 + UT2004 + UT3)</strong><br>
+      <sub><a href="docs/recipes/examples/stinger-rotary-minigun.recipe.json">stinger-rotary-minigun.recipe.json</a></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/showcases/weapons/crimson-rocket-cannon.png"><img src="docs/showcases/weapons/crimson-rocket-cannon.png" alt="Crimson Rocket Cannon combining UT3 Rocket Launcher frame, UT2004 tri-barrel Minigun assembly, and UT99 Minigun rear grip" width="100%"></a>
+      <br><strong>Crimson Rocket Cannon (UT99 + UT2004 + UT3)</strong><br>
+      <sub><a href="docs/recipes/examples/crimson-rocket-cannon.recipe.json">crimson-rocket-cannon.recipe.json</a></sub>
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/showcases/weapons/plasma-rail-lance.png"><img src="docs/showcases/weapons/plasma-rail-lance.png" alt="Plasma Rail Lance combining UT3 Link Gun receiver, UT2004 Translauncher emitter prongs, and UT99 Impact Hammer rear stock" width="100%"></a>
+      <br><strong>Plasma Rail Lance (UT99 + UT2004 + UT3)</strong><br>
+      <sub><a href="docs/recipes/examples/plasma-rail-lance.recipe.json">plasma-rail-lance.recipe.json</a></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/showcases/weapons/lightning-sniper-carbine.png"><img src="docs/showcases/weapons/lightning-sniper-carbine.png" alt="Lightning Sniper Carbine combining UT99 Sniper receiver, UT2004 Lightning Gun barrel, and UT3 Sniper stock" width="100%"></a>
+      <br><strong>Lightning Sniper Carbine (UT99 + UT2004 + UT3)</strong><br>
+      <sub><a href="docs/recipes/examples/lightning-sniper-carbine.recipe.json">lightning-sniper-carbine.recipe.json</a></sub>
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/showcases/weapons/tactical-assault-shock.png"><img src="docs/showcases/weapons/tactical-assault-shock.png" alt="Tactical Assault Shock combining UT2004 Assault Rifle drum receiver, UT3 Shock Rifle barrel, and UT99 Shock Rifle stock" width="100%"></a>
+      <br><strong>Tactical Assault Shock (UT99 + UT2004 + UT3)</strong><br>
+      <sub><a href="docs/recipes/examples/tactical-assault-shock.recipe.json">tactical-assault-shock.recipe.json</a></sub>
     </td>
   </tr>
 </table>

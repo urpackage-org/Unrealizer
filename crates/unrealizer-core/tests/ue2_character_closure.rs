@@ -93,15 +93,17 @@ fn loads_named_merc_female_a_closure() {
 
 #[test]
 fn resolves_skin_textures_when_player_skins_is_present() {
-    // Read HOME at run time: it is not set when compiling on Windows CI.
-    let Some(home) = std::env::var_os("HOME") else {
+    let skins_path = unrealizer_core::test_support::test_asset(
+        env!("CARGO_MANIFEST_DIR"),
+        "ue2/PlayerSkins.utx",
+    )
+    .or_else(|| {
+        std::env::var_os("UNREALIZER_UT2004_DIR")
+            .map(|d| std::path::Path::new(&d).join("Textures/PlayerSkins.utx"))
+    });
+    let Some(skins_path) = skins_path.filter(|p| p.is_file()) else {
         return;
     };
-    let skins_path = std::path::Path::new(&home)
-        .join("Projects/Unreal/Unreal Tournament 2004/Textures/PlayerSkins.utx");
-    if !skins_path.is_file() {
-        return;
-    }
     let Some(mesh_bytes) = human_female() else {
         return;
     };

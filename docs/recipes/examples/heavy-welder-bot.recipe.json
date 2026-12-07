@@ -1,0 +1,87 @@
+{
+  "unrealizer_recipe": 1,
+  "kind": "character",
+  "meta": {
+    "title": "Heavy Welder Bot (UT2004 + UT3)",
+    "author": "Unrealizer showcases",
+    "description": "RTeam tactical helmet, UT3 Welding Robot industrial chassis, Corrupt cyborg arms, and MercMale boots.",
+    "games": [
+      "ut2004",
+      "ut3"
+    ],
+    "tags": [
+      "cross-engine",
+      "ut2004",
+      "ut3",
+      "cyborg",
+      "lego-mix"
+    ],
+    "license": "CC0-1.0",
+    "preview": "../../showcases/characters/heavy-welder-bot.png"
+  },
+  "recipe": {
+    "name": "HeavyWelderBot",
+    "base": "egypt",
+    "parts": [
+      {
+        "source": "rteam_helm",
+        "regions": [
+          "head"
+        ]
+      },
+      {
+        "source": "welder",
+        "regions": [
+          "torso"
+        ]
+      },
+      {
+        "source": "corrupt_arms",
+        "regions": [
+          "left_arm",
+          "right_arm",
+          "left_hand",
+          "right_hand"
+        ]
+      },
+      {
+        "source": "merc_legs",
+        "regions": [
+          "hips",
+          "left_leg",
+          "right_leg",
+          "left_foot",
+          "right_foot"
+        ]
+      }
+    ],
+    "sources": {
+      "egypt": {
+        "package": "ut2004:Animations/HumanMaleA.ukx",
+        "asset": "EgyptMaleB",
+        "skins": [
+          "ut2004:Textures/PlayerSkins.utx"
+        ]
+      },
+      "rteam_helm": {
+        "package": "ut3:UTGame/CookedPC/Characters/CH_RTeam_Male.upk",
+        "asset": "SK_CH_RTeam_Male_HalfHelmet01"
+      },
+      "welder": {
+        "package": "ut3:UTGame/CookedPC/Characters/CH_Corrupt_Cine.upk",
+        "asset": "SK_CH_WeldingRobot"
+      },
+      "corrupt_arms": {
+        "package": "ut3:UTGame/CookedPC/Characters/CH_Corrupt_Male.upk",
+        "asset": "SK_CH_Corrupt_Male_Arms02"
+      },
+      "merc_legs": {
+        "package": "ut2004:Animations/HumanMaleA.ukx",
+        "asset": "MercMaleD",
+        "skins": [
+          "ut2004:Textures/PlayerSkins.utx"
+        ]
+      }
+    }
+  }
+}

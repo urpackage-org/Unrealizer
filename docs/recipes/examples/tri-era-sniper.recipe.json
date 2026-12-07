@@ -1,0 +1,56 @@
+{
+  "unrealizer_recipe": 1,
+  "kind": "weapon",
+  "meta": {
+    "title": "Tri-Era Sniper Rifle (UT99 + UT2004 + UT3)",
+    "author": "Unrealizer showcases",
+    "description": "UT3 Sniper Rifle receiver and optic fitted with a UT2004 Sniper barrel and a UT99 Sniper wood-and-steel stock.",
+    "games": [
+      "ut99",
+      "ut2004",
+      "ut3"
+    ],
+    "tags": [
+      "cross-engine",
+      "sniper",
+      "ut99",
+      "ut2004",
+      "ut3"
+    ],
+    "license": "CC0-1.0",
+    "preview": "../../showcases/weapons/tri-era-sniper.png"
+  },
+  "recipe": {
+    "name": "TriEraSniper",
+    "base": "ut3_sniper",
+    "parts": [
+      {
+        "source": "ut2k4_sniper",
+        "parts": [
+          "barrel"
+        ]
+      },
+      {
+        "source": "ut99_sniper",
+        "parts": [
+          "stock"
+        ]
+      }
+    ],
+    "sources": {
+      "ut3_sniper": {
+        "package": "ut3:UTGame/CookedPC/Weapons/WP_SniperRifle.upk",
+        "asset": "SK_WP_SniperRifle_3P_Mid"
+      },
+      "ut2k4_sniper": {
+        "package": "ut2004:Animations/NewWeapons2004.ukx",
+        "asset": "Sniper3rd"
+      },
+      "ut99_sniper": {
+        "package": "ut99:System/BotPack.u",
+        "class": "SniperRifle",
+        "view": "third_person"
+      }
+    }
+  }
+}

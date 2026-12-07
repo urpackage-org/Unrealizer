@@ -1,0 +1,101 @@
+{
+  "unrealizer_recipe": 1,
+  "kind": "character",
+  "meta": {
+    "title": "Krall Bio Mercenary (UT2004 + UT3)",
+    "author": "Unrealizer showcases",
+    "description": "Bone-armored Krall war head, heavy Juggernaut torso armor, Necris cyber arms, and AlienMale legs on a MercMale skeleton.",
+    "games": [
+      "ut2004",
+      "ut3"
+    ],
+    "tags": [
+      "cross-engine",
+      "ut2004",
+      "ut3",
+      "krall",
+      "lego-mix"
+    ],
+    "license": "CC0-1.0",
+    "preview": "../../showcases/characters/krall-bio-mercenary.png"
+  },
+  "recipe": {
+    "name": "KrallBioMercenary",
+    "base": "merc",
+    "parts": [
+      {
+        "source": "krall_head",
+        "regions": [
+          "head"
+        ],
+        "rotation": [
+          -38.0,
+          0.0,
+          0.0
+        ],
+        "offset": [
+          2.0,
+          0.0,
+          0.0
+        ],
+        "scale": 1.15
+      },
+      {
+        "source": "jugg_torso",
+        "regions": [
+          "torso"
+        ]
+      },
+      {
+        "source": "necris_arms",
+        "regions": [
+          "left_arm",
+          "right_arm",
+          "left_hand",
+          "right_hand"
+        ]
+      },
+      {
+        "source": "alien_legs",
+        "regions": [
+          "hips",
+          "left_leg",
+          "right_leg",
+          "left_foot",
+          "right_foot"
+        ]
+      }
+    ],
+    "sources": {
+      "merc": {
+        "package": "ut2004:Animations/HumanMaleA.ukx",
+        "asset": "MercMaleC",
+        "skins": [
+          "ut2004:Textures/PlayerSkins.utx"
+        ]
+      },
+      "krall_head": {
+        "package": "ut3:UTGame/CookedPC/Characters/CH_Krall_Male.upk",
+        "asset": "SK_CH_Krall_Male_Head02"
+      },
+      "jugg_torso": {
+        "package": "ut2004:Animations/Jugg.ukx",
+        "asset": "JuggFemaleA",
+        "skins": [
+          "ut2004:Textures/PlayerSkins.utx"
+        ]
+      },
+      "necris_arms": {
+        "package": "ut3:UTGame/CookedPC/Characters/CH_Necris_Male1.upk",
+        "asset": "SK_CH_Necris_Male_Arms04"
+      },
+      "alien_legs": {
+        "package": "ut2004:Animations/Aliens.ukx",
+        "asset": "AlienMaleA",
+        "skins": [
+          "ut2004:Textures/PlayerSkins.utx"
+        ]
+      }
+    }
+  }
+}

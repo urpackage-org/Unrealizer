@@ -11,6 +11,7 @@ Current status of the ICM development stages. Every push and PR runs
 - **Content Browser Quick Export (`browser.rs`, `export.rs`)**: Right-click any mesh, texture, sound, package, or archive entry and choose `Quick export` to save glTF, PNG, or audio directly to `Documents/Unrealizer/exports/` in a background thread.
 - **One-step AI Assistant setup & Help link fix (`unrealizer mcp setup`, `ai_setup.rs`, `app_actions.rs`)**: Added `unrealizer mcp setup` (with safe `--write` JSON merge, symlink/permission preservation, UTF-8 BOM handling, and first-run `.bak` backup) and `Help › AI Assistant Setup…` in the viewer, and fixed `Help › User guide` (`DOCS_URL` now points to `docs/viewer/README.md` with a unit test guard).
 - **Verified**: `cargo fmt --check`, `cargo test --workspace`, `release-prep.py check`, Claude Sonnet cross-family review + fixes, and live GPU E2E (`HumanFemaleA.ukx` material override + `TintedMerc.gltf` export + `night-merc.recipe.json` build + `mcp setup --write`).
+- **Released**: Published `urpackage-org/Unrealizer#78` (`v0.3.14` tag + all 4 release assets), Mod Hub `urpackage/urpackage.github.io#29`, and Profile `urpackage/urpackage#13`.
 
 ## Built-in MCP server, live 3D viewer bridge, & AI transparency note (`v0.3.13`, 2026-12-07)
 

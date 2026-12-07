@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE4/UE5 `.pak` archives, versions 1 to 11.
 //!
 //! Layout follows UnrealPak as documented by CUE4Parse (`PakFileReader.cs`)

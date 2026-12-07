@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Brush polygons: generating shapes, placing them, turning meshes into
 //! textured polygons and polygons back into triangle meshes.
 //!

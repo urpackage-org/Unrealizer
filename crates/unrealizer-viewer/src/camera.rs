@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Orbit camera with Unreal editor conventions: Z-up, centimetres,
 //! left-handed world (X forward, Y right).
 

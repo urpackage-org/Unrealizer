@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE1 `USkeletalMesh` deserialization (`SerializeSkelMesh1`, UEViewer
 //! `UnMesh1.cpp`): packed int16 vertices, byte UVs, one weight per vertex, and
 //! the embedded reference skeleton. Applies the UE1 X-mirror at the boundary.

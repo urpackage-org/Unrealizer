@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE1 vertex mesh (`.3d`) deserialization.
 //!
 //! UT99 (and Unreal 1 generally) stores non-skeletal character meshes as a pair

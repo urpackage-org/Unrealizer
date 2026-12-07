@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! The viewer's Photo Mode tab: settings on the right, a live preview over
 //! the viewport (the viewport camera is the photo camera), PNG export.
 
@@ -22,6 +24,7 @@ const PREVIEW_MAX: f32 = 1280.0;
 
 pub enum PhotoEvent {
     Info(String),
+    Saved(crate::saved::Saved),
     Error(String),
 }
 
@@ -73,8 +76,14 @@ impl Default for PhotoPanel {
             map_starts: 0,
             map_edit: String::new(),
             bg_edit: String::new(),
-            output: "renders/showcase.png".into(),
-            recipe: "renders/showcase.json".into(),
+            output: crate::prefs::user_output_dir("renders")
+                .join("showcase.png")
+                .display()
+                .to_string(),
+            recipe: crate::prefs::user_output_dir("renders")
+                .join("showcase.json")
+                .display()
+                .to_string(),
         }
     }
 }
@@ -716,6 +725,7 @@ impl PhotoPanel {
                     color_row(ui, "Outline colour", &mut fx.outline_color);
                 }
                 ui.add(egui::Slider::new(&mut fx.vignette, 0.0..=1.0).text("Vignette"));
+                ui.checkbox(&mut fx.shadows, "Shadows and ambient occlusion");
                 ui.add(egui::Slider::new(&mut fx.ground_shadow, 0.0..=1.0).text("Floor shadow"));
                 ui.add(egui::Slider::new(&mut fx.exposure, -2.0..=2.0).text("Exposure"));
                 ui.add(egui::Slider::new(&mut fx.contrast, 0.5..=1.8).text("Contrast"));
@@ -843,11 +853,17 @@ impl PhotoPanel {
         {
             let pose = current_pose(scene, player);
             match self.export(frame, scene, &viewport.camera, pose) {
-                Ok(path) => events.push(PhotoEvent::Info(format!(
-                    "Rendered {} (recipe beside it: {})",
-                    path.display(),
-                    path.with_extension("json").display()
-                ))),
+                Ok(path) => events.push(PhotoEvent::Saved(
+                    crate::saved::Saved::new(
+                        format!(
+                            "Rendered {} (recipe beside it: {})",
+                            path.display(),
+                            path.with_extension("json").display()
+                        ),
+                        path.clone(),
+                    )
+                    .next(crate::saved::NEXT_RENDER),
+                )),
                 Err(e) => events.push(PhotoEvent::Error(format!("Render failed: {e:#}"))),
             }
         }

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Weapon Builder: the weapon part mixer (`unrealizer_core::mixer::weapon`)
 //! as a panel.
 //!
@@ -8,6 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use eframe::egui::{self, RichText};
@@ -28,6 +31,7 @@ use crate::builder::{
     detect_viewer_installs, file_stem_label, install_panel_ui, nudge_editor_ui, recipe_toolbar_ui,
     BuilderEvent, CompileJob, RecipeBarAction, LIVE_DEBOUNCE,
 };
+use crate::history::{self, History, Step};
 use crate::loaders::{self, PackageEntry};
 use crate::presets;
 use crate::theme;
@@ -54,6 +58,7 @@ enum Choice {
     Removed,
 }
 
+#[derive(Clone, PartialEq)]
 struct FireRow {
     mode: String,
     /// Index into `projectiles`; `None` = the base weapon's own.
@@ -70,16 +75,44 @@ const TUNABLE: [(&str, &str, f32); 5] = [
     ("fire_rate", "Fire interval", 0.5),
 ];
 
+/// What Undo and Redo bring back in the Weapon Builder.
+#[derive(Clone)]
+struct WeaponState {
+    name: String,
+    sources: Vec<Arc<Source>>,
+    base: usize,
+    picks: BTreeMap<WeaponPart, Choice>,
+    nudges: BTreeMap<WeaponPart, PartNudge>,
+    projectiles: Vec<Arc<Projectile>>,
+    fire: Vec<FireRow>,
+}
+
+fn same_arcs<T>(a: &[Arc<T>], b: &[Arc<T>]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y))
+}
+
+impl PartialEq for WeaponState {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.base == other.base
+            && self.picks == other.picks
+            && self.nudges == other.nudges
+            && self.fire == other.fire
+            && same_arcs(&self.sources, &other.sources)
+            && same_arcs(&self.projectiles, &other.projectiles)
+    }
+}
+
 pub struct WeaponBuilder {
     name: String,
-    sources: Vec<Source>,
+    sources: Vec<Arc<Source>>,
     base: usize,
     /// Part -> choice; absent = base.
     picks: BTreeMap<WeaponPart, Choice>,
     /// Optional per-part spatial adjustments (`offset`, `rotation`, `scale`).
     nudges: BTreeMap<WeaponPart, PartNudge>,
     active_nudge: Option<WeaponPart>,
-    projectiles: Vec<Projectile>,
+    projectiles: Vec<Arc<Projectile>>,
     fire: Vec<FireRow>,
     source_view: WeaponView,
     class_input: String,
@@ -96,11 +129,14 @@ pub struct WeaponBuilder {
     compile_job: Option<CompileJob>,
     result: Option<MixedWeapon>,
     export_dir: String,
+    history: History<WeaponState>,
+    /// Undo or Redo picked from a right-click menu this frame.
+    pending_step: Option<Step>,
 }
 
 impl Default for WeaponBuilder {
     fn default() -> Self {
-        let out = std::env::current_dir().unwrap_or_default().join("mixes");
+        let out = crate::prefs::user_output_dir("mixes");
         let recipe = out.join("MyWeapon.recipe.json");
         WeaponBuilder {
             name: "MyWeapon".into(),
@@ -137,6 +173,8 @@ impl Default for WeaponBuilder {
             compile_job: None,
             result: None,
             export_dir: out.display().to_string(),
+            history: History::default(),
+            pending_step: None,
         }
     }
 }
@@ -168,15 +206,15 @@ fn selection_target<'a>(
         ),
         Some((path, Some(entry))) => (
             Some((path, Some(entry.name.as_str()), None)),
-            format!("➕ Add mesh {}{suffix}", entry.name),
+            format!("➕ Add model {}{suffix}", entry.name),
         ),
-        _ => (None, format!("➕ Add selected mesh/class{suffix}")),
+        _ => (None, format!("➕ Add selected model or class{suffix}")),
     }
 }
 
 fn build_weapon_part_picks(
     base: usize,
-    sources: &[Source],
+    sources: &[Arc<Source>],
     picks: &BTreeMap<WeaponPart, Choice>,
     nudges: &BTreeMap<WeaponPart, PartNudge>,
 ) -> (Vec<WeaponPartPick>, Vec<WeaponPart>) {
@@ -278,13 +316,18 @@ impl WeaponBuilder {
             src.analysis.part_triangles.len(),
             src.analysis.muzzle_from
         );
-        self.sources.push(src);
+        self.sources.push(Arc::new(src));
         self.result = None;
         Ok(note)
     }
 
     fn load_source_entry(id: String, reference: WeaponSourceRef) -> anyhow::Result<Source> {
-        let weapon = load_weapon(&id, &reference)?;
+        let weapon = load_weapon(&id, &reference).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to load weapon `{id}` from {}: {e:#}",
+                reference.package.display()
+            )
+        })?;
         let analysis = analyze(&weapon.closure, &reference);
         let label = file_stem_label(&weapon.closure.character.name, &reference.package);
         Ok(Source {
@@ -294,6 +337,26 @@ impl WeaponBuilder {
             weapon,
             analysis,
         })
+    }
+
+    /// Add a Content Browser pick ("Use in Weapon Builder"), unless it is
+    /// already a weapon source.
+    pub fn add_from_browser(
+        &mut self,
+        path: &Path,
+        entry: Option<&PackageEntry>,
+    ) -> anyhow::Result<String> {
+        let (Some((path, asset, class)), _) = selection_target(Some((path, entry)), "") else {
+            anyhow::bail!("pick a weapon mesh or Class in the Content Browser first");
+        };
+        if let Some(s) = self.sources.iter().find(|s| {
+            s.reference.package == path
+                && s.reference.asset.as_deref() == asset
+                && s.reference.class.as_deref() == class
+        }) {
+            return Ok(format!("{} is already a weapon source", s.label));
+        }
+        self.add_source(path, asset, class)
     }
 
     /// Add a projectile from a class or a mesh.
@@ -315,13 +378,18 @@ impl WeaponBuilder {
             Some(n) => format!("Added projectile {} ({n})", proj.label),
             None => format!("Added projectile {}", proj.label),
         };
-        self.projectiles.push(proj);
+        self.projectiles.push(Arc::new(proj));
         self.result = None;
         Ok(note)
     }
 
     fn load_projectile_entry(id: String, reference: ProjectileRef) -> anyhow::Result<Projectile> {
-        let loaded = load_projectile(&id, &reference)?;
+        let loaded = load_projectile(&id, &reference).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to load projectile `{id}` from {}: {e:#}",
+                reference.package.display()
+            )
+        })?;
         let label = reference
             .class
             .as_deref()
@@ -439,7 +507,7 @@ impl WeaponBuilder {
         let mut src_by_id = HashMap::new();
         for (id, reference) in recipe.sources {
             let idx = loaded_sources.len();
-            loaded_sources.push(Self::load_source_entry(id.clone(), reference)?);
+            loaded_sources.push(Arc::new(Self::load_source_entry(id.clone(), reference)?));
             src_by_id.insert(id, idx);
         }
         let base = *src_by_id
@@ -450,7 +518,10 @@ impl WeaponBuilder {
         let mut proj_by_id = HashMap::new();
         for (id, reference) in recipe.projectiles {
             let idx = loaded_projectiles.len();
-            loaded_projectiles.push(Self::load_projectile_entry(id.clone(), reference)?);
+            loaded_projectiles.push(Arc::new(Self::load_projectile_entry(
+                id.clone(),
+                reference,
+            )?));
             proj_by_id.insert(id, idx);
         }
 
@@ -533,6 +604,54 @@ impl WeaponBuilder {
             "Loaded weapon recipe {title} ({} source(s))",
             self.sources.len()
         ))
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.history.can_undo(&self.state())
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
+    fn state(&self) -> WeaponState {
+        WeaponState {
+            name: self.name.clone(),
+            sources: self.sources.clone(),
+            base: self.base,
+            picks: self.picks.clone(),
+            nudges: self.nudges.clone(),
+            projectiles: self.projectiles.clone(),
+            fire: self.fire.clone(),
+        }
+    }
+
+    /// Go one step back or forward; rebuilds when live preview is on.
+    pub fn step(&mut self, step: Step, events: &mut Vec<BuilderEvent>) -> bool {
+        let now = self.state();
+        let restored = match step {
+            Step::Undo => self.history.undo(&now),
+            Step::Redo => self.history.redo(&now),
+        };
+        let Some(s) = restored else {
+            return false;
+        };
+        self.name = s.name;
+        self.sources = s.sources;
+        self.base = s.base;
+        self.picks = s.picks;
+        self.nudges = s.nudges;
+        self.projectiles = s.projectiles;
+        self.fire = s.fire;
+        self.active_nudge = self.active_nudge.filter(|_| !self.sources.is_empty());
+        self.result = None;
+        self.live_dirty_since = None;
+        if self.sources.is_empty() {
+            self.has_built = false;
+        } else if self.has_built && self.live_preview {
+            self.emit_build(true, events);
+        }
+        true
     }
 
     fn load_and_build(&mut self, text: &str, dir: &Path, events: &mut Vec<BuilderEvent>) {
@@ -683,6 +802,12 @@ impl WeaponBuilder {
     ) -> Vec<BuilderEvent> {
         let mut events = Vec::new();
         let mut live_changed = false;
+        let ctx = ui.ctx().clone();
+        let now = self.state();
+        let clicked = history::buttons(ui, self.history.can_undo(&now), self.history.can_redo());
+        if let Some(s) = history::shortcut(&ctx).or(clicked) {
+            self.step(s, &mut events);
+        }
         ui.label(
             RichText::new("Mix parts of any loaded weapons and give each fire mode any projectile. The base supplies the animations.")
                 .size(11.0)
@@ -727,10 +852,13 @@ impl WeaponBuilder {
                                 let _ = std::fs::create_dir_all(parent);
                             }
                             match std::fs::write(&path, json) {
-                                Ok(()) => events.push(BuilderEvent::Info(format!(
-                                    "Saved recipe to {}",
-                                    path.display()
-                                ))),
+                                Ok(()) => events.push(BuilderEvent::Saved(
+                                    crate::saved::Saved::new(
+                                        format!("Saved recipe to {}", path.display()),
+                                        path.clone(),
+                                    )
+                                    .next(crate::saved::NEXT_RECIPE),
+                                )),
                                 Err(e) => {
                                     events.push(BuilderEvent::Error(format!("Save failed: {e}")))
                                 }
@@ -763,7 +891,8 @@ impl WeaponBuilder {
         if !self.sources.is_empty() {
             live_changed |= self.fire_ui(ui);
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            // Wraps so "Live preview" moves under the button in a narrow panel.
+            ui.horizontal_wrapped(|ui| {
                 let build =
                     egui::Button::new(RichText::new("🔨 Build weapon").color(theme::text_bright()))
                         .fill(theme::accent());
@@ -795,6 +924,12 @@ impl WeaponBuilder {
         if self.result.is_some() {
             self.result_ui(ui, &mut events);
         }
+        if let Some(s) = self.pending_step.take() {
+            self.step(s, &mut events);
+        }
+        if history::settled(&ctx) {
+            self.history.record(&self.state());
+        }
         events
     }
 
@@ -808,12 +943,13 @@ impl WeaponBuilder {
         egui::CollapsingHeader::new(format!("Weapons ({})", self.sources.len()))
             .default_open(true)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                // Wraps instead of widening the panel on small windows.
+                ui.horizontal_wrapped(|ui| {
                     let (target, label) = selection_target(selection, "");
                     if ui
                         .add_enabled(target.is_some(), egui::Button::new(label))
                         .on_disabled_hover_text(
-                            "Pick a weapon mesh or Class in the Content Browser first",
+                            "Pick a weapon model or class in the Content Browser first",
                         )
                         .clicked()
                     {
@@ -845,7 +981,7 @@ impl WeaponBuilder {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.class_input)
                             .hint_text("Weapon class, e.g. RocketLauncher")
-                            .desired_width(200.0),
+                            .desired_width((ui.available_width() - 80.0).clamp(80.0, 200.0)),
                     );
                     let can = selection.is_some() && !self.class_input.trim().is_empty();
                     if ui
@@ -865,8 +1001,19 @@ impl WeaponBuilder {
                         }
                     }
                 });
+                let mut make_base: Option<usize> = None;
                 let mut remove = None;
+                let undo_state = (
+                    self.history.can_undo(&self.state()),
+                    self.history.can_redo(),
+                );
+                // Size rows to what is visible, in case anything above made
+                // this ui wider than the panel.
+                let row_w = (ui.clip_rect().right() - ui.cursor().left())
+                    .min(ui.available_width())
+                    .max(120.0);
                 for (i, s) in self.sources.iter().enumerate() {
+                    ui.set_max_width(row_w);
                     ui.horizontal(|ui| {
                         if ui
                             .radio_value(&mut self.base, i, "")
@@ -875,23 +1022,55 @@ impl WeaponBuilder {
                         {
                             changed = true;
                         }
-                        ui.label(RichText::new(&s.label).color(theme::text_bright()))
-                            .on_hover_text(format!(
-                                "forward {}, up {}, muzzle from {}",
-                                s.analysis.frame.forward.label(),
-                                s.analysis.frame.up.label(),
-                                s.analysis.muzzle_from
-                            ));
-                        if s.analysis.vertex_animated {
-                            theme::badge(ui, "vertex", theme::text_dim())
-                                .on_hover_text("UE1 vertex animation");
-                        }
+                        // ✖ and badge first from the right; the name truncates in
+                        // what's left so the row never runs past the panel.
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("✖").on_hover_text("Remove").clicked() {
                                 remove = Some(i);
                             }
+                            if s.analysis.vertex_animated {
+                                theme::badge(ui, "vertex", theme::text_dim())
+                                    .on_hover_text("UE1 vertex animation");
+                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    let r = ui
+                                        .add(
+                                            egui::Label::new(
+                                                RichText::new(&s.label).color(theme::text_bright()),
+                                            )
+                                            .truncate()
+                                            .show_tooltip_when_elided(false)
+                                            .sense(egui::Sense::click()),
+                                        )
+                                        .on_hover_text(format!(
+                                            "{}\nforward {}, up {}, muzzle from {}\n{}",
+                                            s.label,
+                                            s.analysis.frame.forward.label(),
+                                            s.analysis.frame.up.label(),
+                                            s.analysis.muzzle_from,
+                                            crate::builder::SOURCE_HINT
+                                        ));
+                                    crate::builder::source_menu(
+                                        &r,
+                                        i == self.base,
+                                        i,
+                                        &mut make_base,
+                                        &mut remove,
+                                        undo_state,
+                                        &mut self.pending_step,
+                                    );
+                                },
+                            );
                         });
                     });
+                }
+                if let Some(i) = make_base {
+                    if self.base != i {
+                        self.base = i;
+                        changed = true;
+                    }
                 }
                 if let Some(i) = remove {
                     self.remove_source(i);
@@ -906,6 +1085,9 @@ impl WeaponBuilder {
         egui::CollapsingHeader::new("Parts")
             .default_open(true)
             .show(ui, |ui| {
+                // Combos shrink with the panel so ⚙ stays in view; 118 covers the
+                // widest label ("Magazine"), ⚙ and spacing.
+                let combo_w = (ui.available_width() - 118.0).clamp(56.0, 142.0);
                 egui::Grid::new("weapon_parts")
                     .num_columns(3)
                     .striped(true)
@@ -928,7 +1110,8 @@ impl WeaponBuilder {
                             };
                             egui::ComboBox::from_id_salt(("wpart", part as u8))
                                 .selected_text(text)
-                                .width(142.0)
+                                .width(combo_w)
+                                .truncate()
                                 .show_ui(ui, |ui| {
                                     for (i, s) in self.sources.iter().enumerate() {
                                         let tris = s
@@ -1019,7 +1202,7 @@ impl WeaponBuilder {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.projectile_class_input)
                             .hint_text("Projectile class, e.g. UPakRocket")
-                            .desired_width(200.0),
+                            .desired_width((ui.available_width() - 80.0).clamp(80.0, 200.0)),
                     );
                     let can = selection.is_some() && !self.projectile_class_input.trim().is_empty();
                     if ui
@@ -1096,6 +1279,7 @@ impl WeaponBuilder {
                             .collect()
                     })
                     .unwrap_or_default();
+                let fire_w = ui.available_width().clamp(80.0, 200.0);
                 for (row_index, row) in self.fire.iter_mut().enumerate() {
                     ui.label(
                         RichText::new(&row.mode)
@@ -1115,7 +1299,8 @@ impl WeaponBuilder {
                         .unwrap_or_else(|| own.clone());
                     egui::ComboBox::from_id_salt(("fire", row_index))
                         .selected_text(text)
-                        .width(200.0)
+                        .width(fire_w)
+                        .truncate()
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut row.projectile, None, own);
                             for (i, n) in names.iter().enumerate() {
@@ -1163,16 +1348,21 @@ impl WeaponBuilder {
                             .iter()
                             .map(|(k, v)| format!("{k} {v}"))
                             .collect();
-                        ui.label(
-                            RichText::new(format!(
-                                "{}: {} · {}",
-                                m.mode,
-                                m.projectile_class
-                                    .clone()
-                                    .unwrap_or_else(|| "instant hit".into()),
-                                props.join(", ")
-                            ))
-                            .size(11.0),
+                        // Long tokens like "collision_radius" must still
+                        // wrap, or the panel scrolls sideways.
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{}: {} · {}",
+                                    m.mode,
+                                    m.projectile_class
+                                        .clone()
+                                        .unwrap_or_else(|| "instant hit".into()),
+                                    props.join(", ")
+                                ))
+                                .size(11.0),
+                            )
+                            .wrap(),
                         );
                     }
                     for d in &w.closure.report.decisions {
@@ -1196,8 +1386,10 @@ impl WeaponBuilder {
                 });
                 if ui.button("💾 Export weapon").clicked() {
                     match self.export() {
-                        Ok(dir) => events
-                            .push(BuilderEvent::Info(format!("Exported to {}", dir.display()))),
+                        Ok(dir) => events.push(BuilderEvent::Saved(
+                            crate::saved::Saved::new(format!("Exported to {}", dir.display()), dir)
+                                .next(crate::saved::NEXT_GLTF),
+                        )),
                         Err(e) => events.push(BuilderEvent::Error(format!("Export failed: {e:#}"))),
                     }
                 }

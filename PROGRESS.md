@@ -4,6 +4,13 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
+## Built-in MCP server, live 3D viewer bridge, & AI transparency note (`v0.3.13`, 2026-12-07)
+
+- **Unrealizer v0.3.13** published on `urpackage-org/Unrealizer` (`PR #75` merge `2f70543`, release `PR #76` merge `b54d67d`, tag `v0.3.13`, docs `PR #77` merge `2ec01fb`) alongside Mod Hub PR `#26` (`urpackage/urpackage.github.io`, `baecedf`) and profile PR `#12` (`urpackage/urpackage`, `a64e81d`).
+- **Built-in MCP server (`unrealizer mcp`)**: Synchronous stdio JSON-RPC 2.0 (`2025-03-26` / `2024-11-05`) server inside `unrealizer-cli` with **28 tools**, **5 read-only resources**, and **5 prompts** covering game install detection, package/archive scanning, inspection, conversion (`gltf`, `ue45`, `ut2004`), texture/audio extraction, character/weapon mixing (`recipe_json`), map building (`starter` / `project_path` / `project_json`), 3D print prep, UnrealScript outline/explain/extract, archive unpacking, batch checks, and inline PNG previews, with logs strictly on `stderr` and `--output-dir` / `--allow-install` sandboxing.
+- **Live 3D viewer bridge (`unrealizer-viewer` <-> `unrealizer mcp`)**: Loopback `127.0.0.1` TCP bridge secured by a 256-bit `getrandom` session token (`0600` `viewer-bridge.json`, `--no-bridge` / `UNREALIZER_VIEWER_NO_BRIDGE=1` opt-out) wired into `eframe::App::logic` so agents can auto-launch the viewer, open packages/exports/archives, frame/orbit the camera, switch shading/lighting/backdrops/skeleton overlays, swap/tune slot materials (`model_gen` race guard), scrub skeletal animations, and capture inline `image/png` viewport screenshots (capped at 4M pixels, opt-in overwrite).
+- **Review, security audit, & live GPU E2E verification**: Fixed `RUSTSEC-2026-0649` / `RUSTSEC-2026-0650` (`serde_json 1.0.157`), applied Claude Sonnet cross-family review fixes, verified `HumanFemaleA.ukx` (`MercFemaleB`, 2 slots, 89 animations) live on Wayland + AMD Radeon RX 9070 XT with 3 visually inspected screenshots (`initial`, `slate_blue` + bone overlay + frame 5 + slot-0 tint, and `reset`), and added the public AI transparency note to `v0.3.13` release notes, `README.md`, and `docs/mcp.md`.
+
 ## Early UE4, Gears of War 1/3, ActorX `.psk`/`.psa`, & prototype compatibility (`v0.3.12`, 2026-12-06)
 
 - **Unrealizer v0.3.12** published on `urpackage-org/Unrealizer` (`PR #73` merge `88c4171`, `PR #74` merge `930c11b`, tag `v0.3.12`) alongside Mod Hub PR `#25` (`urpackage/urpackage.github.io`) and profile PR `#11` (`urpackage/urpackage`).

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE1 `LodMesh` (UT99-era weapons, pickups and vertex-animated models) read
 //! from a real shipped package: `test-assets/ue1/UPak.u` holds 50 of them.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Rebinds a part's vertices from its source skeleton onto a target skeleton.
 //!
 //! Bone local axes differ between rigs (Biped, UT3, UE mannequin), so the

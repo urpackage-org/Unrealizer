@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Pure-Rust inline ACL (`AnimBoneCompressionCodec_ACL` / `nfrechette::acl`
 //! `compressed_tracks` with `track_type8::qvvf`) animation decompressor.
 //!

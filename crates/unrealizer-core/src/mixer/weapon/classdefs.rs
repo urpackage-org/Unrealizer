@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Script class defaults (`defaultproperties`) of weapon and projectile
 //! classes, merged down the class hierarchy.
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Wall-thickness check: from every face, cast a ray straight into the
 //! material and measure how far it travels before leaving again.
 

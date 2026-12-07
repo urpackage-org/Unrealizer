@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Remesh anything into one watertight, manifold solid by voxelising it.
 //!
 //! Game meshes are built to be seen, not printed: hair cards, floating

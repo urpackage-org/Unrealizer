@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Load a glTF (any Unrealizer conversion or mixer output) and bake one pose
 //! into plain triangles: skinning, morph targets and node animation are all
 //! evaluated at the chosen animation time.

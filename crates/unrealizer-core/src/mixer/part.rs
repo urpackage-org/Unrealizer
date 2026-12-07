@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Splitting a skinned mesh into body-region parts.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};

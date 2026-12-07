@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! A searchable index of classes from any mix of sources (stock packages,
 //! a mod's `Classes/` folder, open editor buffers), with inheritance and
 //! go-to-definition.

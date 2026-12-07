@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Minimal 4x4 matrix math for skeleton bind-pose and export transforms.
 //!
 //! Matrices are stored **column-major** (the convention used by glTF/OpenGL),

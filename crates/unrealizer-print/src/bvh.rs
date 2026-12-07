@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! A small triangle BVH for ray casts (wall thickness), closest-point queries
 //! (colour transfer after remeshing) and overlap tests (intersecting pieces).
 

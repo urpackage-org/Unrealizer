@@ -1,0 +1,335 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
+//! Scripted click-through journeys: the whole viewer runs headless (no
+//! window, no GPU) and each test clicks, types and presses keys the way a
+//! user would, finding widgets by their label through AccessKit, then
+//! checks what the screen says. They run in CI and gate releases through
+//! `scripts/test-all` (step `journeys`).
+//!
+//! Each journey starts the app with a clean preferences folder, so the
+//! update check stays off and nothing on this machine leaks in.
+
+use std::path::PathBuf;
+use std::sync::Once;
+
+use egui::{Key, Modifiers};
+use egui_kittest::kittest::{NodeT, Queryable};
+use egui_kittest::Harness;
+use unrealizer_viewer::ViewerApp;
+
+fn clean_profile() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let dir = std::env::temp_dir().join(format!("unrealizer-journeys-{}", std::process::id()));
+        let config = dir.join("config").join("unrealizer");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(
+            config.join("viewer.json"),
+            r#"{ "check_updates_on_startup": false }"#,
+        )
+        .unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", dir.join("config"));
+        std::env::set_var("APPDATA", dir.join("config"));
+        std::env::set_var("HOME", &dir);
+        std::env::set_var("USERPROFILE", &dir);
+        std::env::set_var("XDG_DOCUMENTS_DIR", dir.join("Documents"));
+    });
+}
+
+fn app(start: Option<PathBuf>) -> Harness<'static, ViewerApp> {
+    start_app(start, false)
+}
+
+/// `check_names`: fail when a widget on screen has no accessible name (the
+/// builders and Photo Mode still have some, so only the main screens check).
+fn start_app(start: Option<PathBuf>, check_names: bool) -> Harness<'static, ViewerApp> {
+    clean_profile();
+    let mut h = Harness::builder()
+        .with_size([1440.0, 900.0])
+        .with_max_steps(400)
+        .with_accessibility_check(check_names)
+        .build_eframe(move |cc| ViewerApp::new(cc, start.clone()));
+    h.run_ok();
+    h
+}
+
+/// Run until the screen settles (loads and live previews may keep it busy).
+fn settle(h: &mut Harness<'_, ViewerApp>) {
+    for _ in 0..20 {
+        h.step();
+    }
+    h.run_ok();
+}
+
+fn shows(h: &Harness<'_, ViewerApp>, text: &str) -> bool {
+    h.query_by_label_contains(text).is_some()
+}
+
+#[test]
+fn main_screen_and_action_search_name_every_widget() {
+    let mut h = start_app(None, true);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    settle(&mut h);
+    h.key_press(Key::Escape);
+    settle(&mut h);
+}
+
+#[test]
+fn map_builder_add_undo_redo() {
+    let mut h = app(None);
+    h.get_by_label_contains("Map Builder").click();
+    settle(&mut h);
+    assert!(shows(&h, "Items (15)"), "starter map has 15 items");
+
+    h.get_by_label_contains("Block").click();
+    settle(&mut h);
+    assert!(shows(&h, "Items (16)"), "Block adds an item");
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    settle(&mut h);
+    assert!(shows(&h, "Items (15)"), "Ctrl+Z takes it back");
+
+    h.get_by_label_contains("Redo").click();
+    settle(&mut h);
+    assert!(shows(&h, "Items (16)"), "Redo brings it back");
+
+    // Esc drops the selection the new block got.
+    h.key_press(Key::Escape);
+    settle(&mut h);
+    assert!(shows(&h, "Items (16)"));
+}
+
+#[test]
+fn action_search_opens_a_tool_and_esc_returns() {
+    let mut h = app(None);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    settle(&mut h);
+    let search = h.get_by_label_contains("Search actions");
+    assert!(search.is_focused(), "the search box takes the keys");
+    search.type_text("photo");
+    settle(&mut h);
+    h.key_press(Key::Enter);
+    settle(&mut h);
+    assert!(
+        h.query_by_label_contains("Search actions").is_none(),
+        "the search closes after running"
+    );
+    assert!(
+        !shows(&h, "Nothing selected"),
+        "Photo Mode replaced Details"
+    );
+
+    h.key_press(Key::Escape);
+    settle(&mut h);
+    assert!(shows(&h, "Nothing selected"), "Esc goes back to Details");
+}
+
+#[test]
+fn action_search_esc_closes_without_running() {
+    let mut h = app(None);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    settle(&mut h);
+    h.get_by_label_contains("Search actions").type_text("map");
+    settle(&mut h);
+    h.key_press(Key::Escape);
+    settle(&mut h);
+    assert!(h.query_by_label_contains("Search actions").is_none());
+    assert!(!shows(&h, "Items (15)"), "nothing ran");
+}
+
+#[test]
+fn edit_menu_greys_out_undo_outside_the_builders() {
+    let mut h = app(None);
+    h.get_by_label("Edit").click();
+    settle(&mut h);
+    let undo = h.get_by_label_contains("Undo");
+    assert!(
+        undo.accesskit_node().is_disabled(),
+        "nothing to undo on Details"
+    );
+    h.key_press(Key::Escape);
+    settle(&mut h);
+
+    h.get_by_label("Tools").click();
+    settle(&mut h);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "🔫 Weapon Builder")
+        .click();
+    settle(&mut h);
+    assert!(shows(&h, "Weapons (0)"), "Tools › Weapon Builder opens it");
+}
+
+/// A one-triangle glTF, so a real file opens without any game data.
+fn triangle_gltf() -> PathBuf {
+    let dir =
+        std::env::temp_dir().join(format!("unrealizer-journey-assets-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut bin = Vec::new();
+    for v in [[0.0f32, 0.0, 0.0], [100.0, 0.0, 0.0], [0.0, 100.0, 0.0]] {
+        for c in v {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    for i in [0u16, 1, 2] {
+        bin.extend_from_slice(&i.to_le_bytes());
+    }
+    bin.extend_from_slice(&[0, 0]);
+    std::fs::write(dir.join("Triangle.bin"), &bin).unwrap();
+    let gltf = r#"{
+      "asset": {"version": "2.0"},
+      "scene": 0,
+      "scenes": [{"nodes": [0]}],
+      "nodes": [{"mesh": 0, "name": "Triangle"}],
+      "meshes": [{"name": "Triangle", "primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+      "buffers": [{"uri": "Triangle.bin", "byteLength": 44}],
+      "bufferViews": [
+        {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+        {"buffer": 0, "byteOffset": 36, "byteLength": 6}
+      ],
+      "accessors": [
+        {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+         "min": [0, 0, 0], "max": [100, 100, 0]},
+        {"bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR"}
+      ]
+    }"#;
+    let path = dir.join("Triangle.gltf");
+    std::fs::write(&path, gltf).unwrap();
+    path
+}
+
+#[test]
+fn open_a_file_then_frame_and_clear_it() {
+    let mut h = app(Some(triangle_gltf()));
+    // The load runs on a worker thread.
+    for _ in 0..200 {
+        h.step();
+        if !h.state().scene.models().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    settle(&mut h);
+    assert_eq!(h.state().scene.models().len(), 1, "the file opened");
+    assert!(shows(&h, "Triangles"), "Details lists the mesh");
+
+    // View › Frame asset is enabled with something on screen.
+    h.get_by_label("View").click();
+    settle(&mut h);
+    let frame = h.get_by_label_contains("Frame asset");
+    assert!(!frame.accesskit_node().is_disabled());
+    frame.click();
+    settle(&mut h);
+
+    h.get_by_label("File").click();
+    settle(&mut h);
+    h.get_by_label_contains("Clear viewport").click();
+    settle(&mut h);
+    assert!(h.state().scene.models().is_empty(), "File › Clear viewport");
+    assert!(shows(&h, "Nothing selected"));
+}
+
+/// A folder holding a tiny UE2 package: one skeletal mesh (`MyMesh`, one
+/// triangle, one bone) and its animation. Built by the synthetic package in
+/// `unrealizer-core/tests/ue2_character.rs`; no game data.
+fn mesh_package_folder(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "unrealizer-journey-pkg-{tag}-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/TriangleMan.ukx"
+        ),
+        dir.join("TriangleMan.ukx"),
+    )
+    .unwrap();
+    dir
+}
+
+/// Right-click `MyMesh` in the Content Browser and pick `item`, then wait
+/// for the load to finish.
+fn use_mesh_in(h: &mut Harness<'_, ViewerApp>, item: &str) {
+    // Folder and package listings load on worker threads: keep expanding
+    // collapsed rows (folder, then package) until the mesh is listed.
+    for _ in 0..500 {
+        if h.query_all_by_label_contains("MyMesh").next().is_some() {
+            break;
+        }
+        let clicked = match h.query_all_by_label("⏵").next() {
+            Some(arrow) => {
+                arrow.click();
+                true
+            }
+            None => false,
+        };
+        if clicked {
+            // Let the click land before looking for another arrow.
+            settle(h);
+        }
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    settle(h);
+    // The tree row comes first; Details and the builders may name it too.
+    h.get_all_by_label_contains("MyMesh")
+        .next()
+        .expect("MyMesh row")
+        .click_secondary();
+    settle(h);
+    h.get_by_label_contains(item).click();
+    for _ in 0..300 {
+        h.step();
+        if !h.state().scene.models().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    settle(h);
+}
+
+#[test]
+fn use_in_character_builder_adds_the_mesh() {
+    let mut h = app(Some(mesh_package_folder("char")));
+    use_mesh_in(&mut h, "Use in Character Builder");
+    assert!(shows(&h, "Sources (1)"), "the mesh is a source");
+
+    // Asking again doesn't add a second copy.
+    use_mesh_in(&mut h, "Use in Character Builder");
+    assert!(shows(&h, "Sources (1)"));
+}
+
+#[test]
+fn use_in_weapon_builder_adds_the_mesh() {
+    let mut h = app(Some(mesh_package_folder("weapon")));
+    use_mesh_in(&mut h, "Use in Weapon Builder");
+    assert!(shows(&h, "Weapons (1)"), "the mesh is a weapon source");
+}
+
+#[test]
+fn use_in_map_builder_adds_the_mesh() {
+    let mut h = app(Some(mesh_package_folder("map")));
+    use_mesh_in(&mut h, "Use in Map Builder");
+    assert!(
+        shows(&h, "Items (16)"),
+        "the mesh joins the 15 starter items"
+    );
+}
+
+#[test]
+fn map_export_log_says_what_to_do_next() {
+    let mut h = app(None);
+    h.get_by_label_contains("Map Builder").click();
+    settle(&mut h);
+    h.get_by_label_contains("Build & export").click();
+    settle(&mut h);
+    // The button sits below the fold of the builder panel.
+    h.get_by_label_contains("Export UT2004 map")
+        .click_accesskit();
+    settle(&mut h);
+    assert!(shows(&h, "Exported map to"), "the export is logged");
+    assert!(
+        shows(&h, "Next: follow the \"To play it\" steps"),
+        "the log line says what to do next"
+    );
+}

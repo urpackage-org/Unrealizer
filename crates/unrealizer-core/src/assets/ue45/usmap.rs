@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! `.usmap` type mappings (the community format written by Dumper-7,
 //! UE4SS and FModel). Cooked UE5 games save properties *unversioned*: no
 //! names or types on disk, just "property #12 of this class is present".

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Texture conversion helpers: mipmap regeneration for now (target-format
 //! re-encoding lives in `codecs::texture`, called directly by asset
 //! serializers once those exist).

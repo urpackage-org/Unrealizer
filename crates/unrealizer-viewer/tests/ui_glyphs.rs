@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Every icon and symbol the viewer draws must exist in egui's bundled
 //! fonts; one that does not shows up as an empty box.
 

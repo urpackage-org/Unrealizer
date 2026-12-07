@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE5 `USkeleton` export payload: lossless read and write.
 //!
 //! Layout verified byte for byte on the real UE 5.7 editor save

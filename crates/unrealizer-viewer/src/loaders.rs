@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Turn files on disk into [`ViewMesh`]es.
 //!
 //! Source packages go through the same `unrealizer-core` readers the CLI uses,
@@ -18,7 +20,7 @@ use unrealizer_core::ir::closure::CharacterSource;
 use unrealizer_core::ir::IrCharacter;
 use unrealizer_core::package::{EngineGeneration, Package};
 
-use crate::scene::{AssetKind, ViewBone, ViewImage, ViewMaterial, ViewMesh, ViewSection};
+use crate::scene::{AssetKind, Surface, ViewBone, ViewImage, ViewMaterial, ViewMesh, ViewSection};
 
 /// File extensions the content browser lists.
 pub const BROWSABLE_EXTENSIONS: &[&str] = &[
@@ -140,7 +142,8 @@ fn header_family(path: &Path) -> Option<&'static str> {
     Some(match identify_package(&header, path).first()? {
         Title::Unreal => "Unreal",
         Title::Ut99 | Title::Ut99Dreamcast | Title::Ut99Ps2 => "UT99",
-        Title::Ut2003 | Title::Ut2004 | Title::Uc1 | Title::Uc2 => "UT2004 / UC2",
+        Title::Ut2003 | Title::Ut2004 => "UT2004",
+        Title::Uc1 | Title::Uc2 => "UC2",
         Title::Unreal2 => "Unreal II",
         Title::Ut3 | Title::Ut3Ps3 | Title::Ut3Xbox360 | Title::Udk => "UT3",
         Title::Ut4 | Title::Ue5 => "UE4 / UE5",
@@ -555,15 +558,24 @@ fn parse_wav_info(bytes: &[u8]) -> (Option<u32>, Option<u16>, Option<f32>, Vec<f
 }
 
 fn view_audio_from_ir(sound: unrealizer_core::ir::sound::IrSound, source: String) -> ViewAudio {
-    let ext = sound.format.extension().to_string();
+    use unrealizer_core::ir::sound::AudioFormat;
     let format_label = format!("{:?}", sound.format).to_ascii_uppercase();
-    let (sample_rate, channels, duration_secs, waveform) = parse_wav_info(&sound.data);
+    // UE3 sounds are Ogg Vorbis: decode them so they get a waveform and play
+    // (and save) as WAV with any player.
+    let decoded = (sound.format == AudioFormat::Ogg)
+        .then(|| unrealizer_core::codecs::audio::to_wav(&sound).ok())
+        .flatten();
+    let (ext, bytes) = match decoded {
+        Some(wav) => ("wav".to_string(), wav),
+        None => (sound.format.extension().to_string(), sound.data),
+    };
+    let (sample_rate, channels, duration_secs, waveform) = parse_wav_info(&bytes);
     ViewAudio {
         name: sound.name,
         source,
         format: format_label,
         extension: ext,
-        bytes: sound.data,
+        bytes,
         sample_rate,
         channels,
         duration_secs,
@@ -644,6 +656,8 @@ fn view_material_from_ir_parts(
     fallback_name: &str,
     ir_mat: &unrealizer_core::ir::material::IrMaterial,
     tex: Option<&unrealizer_core::ir::IrTexture>,
+    emissive: Option<&unrealizer_core::ir::IrTexture>,
+    reflection: Option<&unrealizer_core::ir::IrReflection>,
     summary: Option<String>,
 ) -> ResolvedSlotMaterial {
     use unrealizer_core::ir::material::BlendMode;
@@ -654,16 +668,41 @@ fn view_material_from_ir_parts(
     } else {
         ir_mat.name.clone()
     };
+    let mut surface = Surface {
+        roughness: ir_mat.roughness,
+        metallic: ir_mat.metallic,
+        ..Surface::default()
+    };
+    if let Some(em_img) = emissive.and_then(ViewImage::from_ir) {
+        surface.emissive = if ir_mat.emissive_color[..3] != [0.0; 3] {
+            [
+                ir_mat.emissive_color[0],
+                ir_mat.emissive_color[1],
+                ir_mat.emissive_color[2],
+            ]
+        } else {
+            [1.0; 3]
+        };
+        surface.emissive_map = Some(Arc::new(em_img));
+    }
+    if let Some(r) = reflection {
+        if let (Some(env), Some(mask)) = (ViewImage::from_ir(&r.env), ViewImage::from_ir(&r.mask)) {
+            surface.reflection = Some(Arc::new(env));
+            surface.reflection_mask = Some(Arc::new(mask));
+        }
+    }
     ResolvedSlotMaterial {
         material: ViewMaterial {
             name,
             base_color: ir_mat.base_color_tint,
             texture: image,
+            normal_map: None,
             masked: ir_mat.blend_mode == BlendMode::Masked,
             blend_mode: ir_mat.blend_mode,
             alpha_cutoff: ir_mat.alpha_cutoff,
             unlit: ir_mat.unlit,
             one_sided: false,
+            surface,
         },
         summary,
     }
@@ -683,11 +722,13 @@ fn view_material_from_legacy_texture(
             name: tex.name.clone(),
             base_color: [1.0; 4],
             texture: Some(Arc::new(image)),
+            normal_map: None,
             masked: blend_mode == BlendMode::Masked,
             blend_mode,
             alpha_cutoff: 0.5,
             unlit: false,
             one_sided: false,
+            surface: Surface::default(),
         },
         summary,
     })
@@ -780,6 +821,8 @@ where
                 export_name.unwrap_or("Material"),
                 m,
                 diffuse.as_ref(),
+                None,
+                None,
                 Some(summary),
             ))
         };
@@ -796,11 +839,13 @@ where
                     name: tex.name,
                     base_color: [1.0; 4],
                     texture: Some(Arc::new(image)),
+                    normal_map: None,
                     masked: false,
                     blend_mode: BlendMode::Opaque,
                     alpha_cutoff: 0.5,
                     unlit: false,
                     one_sided: false,
+                    surface: Surface::default(),
                 },
                 summary: Some(format!("UE4/5 {}", obj.class)),
             });
@@ -820,11 +865,13 @@ where
                 name: tex.name,
                 base_color: [1.0; 4],
                 texture: Some(Arc::new(image)),
+                normal_map: None,
                 masked: false,
                 blend_mode: BlendMode::Opaque,
                 alpha_cutoff: 0.5,
                 unlit: false,
                 one_sided: false,
+                surface: Surface::default(),
             },
             summary: Some("UE4/5 Texture".into()),
         });
@@ -870,11 +917,13 @@ pub fn load_slot_material(
                     height,
                     pixels: rgba.into_raw(),
                 })),
+                normal_map: None,
                 masked: false,
                 blend_mode: BlendMode::Opaque,
                 alpha_cutoff: 0.5,
                 unlit: false,
                 one_sided: false,
+                surface: Surface::default(),
             },
             summary: Some(format!("Image {}×{}", width, height)),
         });
@@ -918,7 +967,6 @@ pub fn load_slot_material(
             })?;
         (idx, obj.name.clone(), obj.class.clone())
     } else {
-        // Match load_package_asset priority: first texture export, then first material/shader.
         pkg.exports
             .iter()
             .enumerate()
@@ -975,10 +1023,17 @@ pub fn load_slot_material(
             &mut search,
         ) {
             let tex = res.diffuse.as_ref().or(res.emissive.as_ref());
+            let emissive = if res.diffuse.is_some() {
+                res.emissive.as_ref()
+            } else {
+                None
+            };
             return Ok(view_material_from_ir_parts(
                 &obj_name,
                 &res.material,
                 tex,
+                emissive,
+                res.reflection.as_ref(),
                 Some(res.summary),
             ));
         }
@@ -1002,6 +1057,8 @@ pub fn load_slot_material(
                 &obj_name,
                 &res.material,
                 res.diffuse.as_ref(),
+                None,
+                None,
                 Some(res.summary),
             ));
         }
@@ -1282,7 +1339,7 @@ where
         return Ok(LoadedAsset::Audio(view_audio_from_ir(snd, source)));
     }
     bail!(
-        "{source} has {} exports, none of them a supported mesh, map, texture, material, or sound",
+        "{source} holds {} objects, but none is a model, map, texture, material or sound the viewer can open",
         lp.package.exports.len()
     )
 }
@@ -1576,7 +1633,7 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
         });
     }
     bail!(
-        "{source} has {} exports, none of them a viewable mesh, texture, sound, or script class",
+        "{source} holds {} objects, but none is a model, texture, sound or script class the viewer can open",
         pkg.exports.len()
     )
 }
@@ -1609,6 +1666,12 @@ pub fn view_closure(
         &closure.textures,
     );
     view.apply_ir_materials(&closure.materials, &closure.textures);
+    view.apply_slot_maps(
+        &closure.materials,
+        &closure.normal_textures,
+        &closure.emissive_textures,
+    );
+    view.apply_reflections(&closure.reflections);
     view
 }
 
@@ -1736,6 +1799,8 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
                     let mut view =
                         from_character(&c.character, AssetKind::Character, source, &c.textures);
                     view.apply_ir_materials(&c.materials, &c.textures);
+                    view.apply_slot_maps(&c.materials, &c.normal_textures, &c.emissive_textures);
+                    view.apply_reflections(&c.reflections);
                     Ok(view)
                 }
                 // Neither kind of mesh: keep the character error in the chain
@@ -1936,6 +2001,9 @@ where
         ViewMesh::from_ir(&mesh, AssetKind::StaticMesh, source, &res.diffuse_textures)
     };
     apply_ue45_materials(&mut view, &res.materials);
+    for (vm, tex) in view.materials.iter_mut().zip(&res.normal_textures) {
+        vm.normal_map = tex.as_ref().and_then(ViewImage::from_ir).map(Arc::new);
+    }
     Ok(view)
 }
 
@@ -2209,12 +2277,21 @@ pub(crate) fn imported_texture_packages(path: &Path, pkg: &Package) -> Vec<PathB
     let Some(dir) = path.parent() else {
         return Vec::new();
     };
-    let wanted: Vec<String> = pkg
+    let mut wanted: Vec<String> = pkg
         .imports
         .iter()
         .filter(|i| i.class_name.eq_ignore_ascii_case("Package"))
         .map(|i| format!("{}.utx", i.object_name.to_ascii_lowercase()))
         .collect();
+    // UC2 meshes import no skins: the game sets them in code.
+    if pkg.header.is_uc2() {
+        let file = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        wanted.extend(
+            unrealizer_core::assets::ue2::uc2_skins::skin_packages(file)
+                .into_iter()
+                .map(str::to_ascii_lowercase),
+        );
+    }
     let mut found = Vec::new();
     for candidate in [
         dir.to_path_buf(),
@@ -2237,6 +2314,62 @@ pub(crate) fn imported_texture_packages(path: &Path, pkg: &Package) -> Vec<PathB
     }
     found.truncate(16);
     found
+}
+
+/// Packages that `path` takes textures or materials from and that aren't
+/// beside it or in its game's texture folders, with the game it is from.
+/// Shown with Unreal Archive links when a mesh has no skin.
+pub(crate) fn missing_material_packages(
+    path: &Path,
+) -> (Option<unrealizer_core::games::Game>, Vec<String>) {
+    use unrealizer_core::package::ObjectRef;
+    let Ok((pkg, _)) = Package::open(path) else {
+        return (None, Vec::new());
+    };
+    let game = unrealizer_core::games::game_for_package_version(pkg.header.version);
+    let found: Vec<String> = imported_texture_packages(path, &pkg)
+        .iter()
+        .filter_map(|p| p.file_stem())
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let own = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    for import in &pkg.imports {
+        let class = import.class_name.to_ascii_lowercase();
+        let is_material = [
+            "texture", "material", "shader", "blend", "combiner", "panner",
+        ]
+        .iter()
+        .any(|k| class.contains(k));
+        if !is_material {
+            continue;
+        }
+        // Walk out to the top-level package (bounded against loops).
+        let mut root = import;
+        for _ in 0..32 {
+            match root.outer {
+                ObjectRef::Import(i) => match pkg.imports.get(i as usize) {
+                    Some(o) => root = o,
+                    None => break,
+                },
+                _ => break,
+            }
+        }
+        let name = root.object_name.clone();
+        let lower = name.to_ascii_lowercase();
+        if lower == own
+            || found.contains(&lower)
+            || out.iter().any(|o| o.eq_ignore_ascii_case(&name))
+        {
+            continue;
+        }
+        out.push(name);
+    }
+    out.truncate(8);
+    (game, out)
 }
 
 /// A level: BSP world, terrains and every actor's mesh merged into one
@@ -2380,10 +2513,34 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
     let (doc, buffers, images) =
         gltf::import(path).with_context(|| format!("failed to import {}", path.display()))?;
 
+    // Name each image after its texture (its own name, else its file name,
+    // as Unrealizer's exports write them) for the Details panel.
+    let names: Vec<String> = doc
+        .images()
+        .map(|im| {
+            let from_uri = match im.source() {
+                gltf::image::Source::Uri { uri, .. } if !uri.starts_with("data:") => Path::new(uri)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned()),
+                _ => None,
+            };
+            im.name()
+                .filter(|n| !n.is_empty())
+                .map(str::to_string)
+                .or(from_uri)
+                .unwrap_or_else(|| format!("Image {}", im.index()))
+        })
+        .collect();
     let images: Vec<Option<Arc<ViewImage>>> = images
         .into_iter()
         .enumerate()
-        .map(|(i, img)| gltf_image_rgba(img, format!("Image {i}")).map(Arc::new))
+        .map(|(i, img)| {
+            let name = names
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| format!("Image {i}"));
+            gltf_image_rgba(img, name).map(Arc::new)
+        })
         .collect();
 
     let materials: Vec<ViewMaterial> = doc
@@ -2394,6 +2551,24 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
             let texture = pbr
                 .base_color_texture()
                 .and_then(|t| images.get(t.texture().source().index()).cloned().flatten());
+            let image_of = |i: usize| images.get(i).cloned().flatten();
+            let normal_map = m
+                .normal_texture()
+                .and_then(|t| image_of(t.texture().source().index()));
+            let surface = crate::scene::Surface {
+                roughness: pbr.roughness_factor(),
+                metallic: pbr.metallic_factor(),
+                metal_rough_map: pbr
+                    .metallic_roughness_texture()
+                    .and_then(|t| image_of(t.texture().source().index())),
+                emissive: m
+                    .emissive_factor()
+                    .map(|c| c * m.emissive_strength().unwrap_or(1.0)),
+                emissive_map: m
+                    .emissive_texture()
+                    .and_then(|t| image_of(t.texture().source().index())),
+                ..Default::default()
+            };
             ViewMaterial {
                 name: m
                     .name()
@@ -2401,6 +2576,7 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                     .unwrap_or_else(|| format!("Material {i}")),
                 base_color: pbr.base_color_factor(),
                 texture,
+                normal_map,
                 blend_mode: match m.alpha_mode() {
                     gltf::material::AlphaMode::Opaque => {
                         unrealizer_core::ir::material::BlendMode::Opaque
@@ -2416,6 +2592,7 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                 alpha_cutoff: m.alpha_cutoff().unwrap_or(0.5),
                 unlit: false,
                 one_sided: false,
+                surface,
             }
         })
         .collect();
@@ -2796,7 +2973,7 @@ mod tests {
         let Some(praxis) = asset("DM-Praxis.unr") else {
             return;
         };
-        assert_eq!(file_family(&praxis), "UT2004 / UC2");
+        assert_eq!(file_family(&praxis), "UC2");
         // Unreadable packages and other files fall back to the extension.
         assert_eq!(file_family(Path::new("missing/DM-Deck16.unr")), "UT99");
         assert_eq!(file_family(Path::new("missing/shot.png")), "Image");
@@ -2961,7 +3138,6 @@ mod tests {
     fn load_slot_material_supports_png_ue2_textures_and_shaders() {
         use unrealizer_core::ir::material::BlendMode;
 
-        // Loose PNG image.
         if let Some(png) = asset("ue1/JMarine7.png") {
             let mat = load_slot_material(&png, None).unwrap();
             assert!(mat.material.texture.is_some());
@@ -2969,7 +3145,6 @@ mod tests {
             assert!(!mat.material.masked);
         }
 
-        // UE2 texture package.
         if let Some(utx) = asset("ue2/ServerIcons.utx") {
             let entries = list_package_materials(&utx).unwrap();
             assert!(!entries.is_empty());
@@ -2982,7 +3157,6 @@ mod tests {
             assert_eq!(mat.material.name, tex_entry.name);
         }
 
-        // UE2 shader/material package (Shader / FinalBlend / Combiner / etc.).
         if let Some(mat_utx) = asset("T_CharacterSkins.utx") {
             let entries = list_package_materials(&mat_utx).unwrap();
             let shader_entry = entries
@@ -2996,7 +3170,6 @@ mod tests {
             );
         }
 
-        // Candidate package discovery for a UE2 character package.
         if let Some(ukx) = asset("HumanFemaleA.ukx") {
             let candidates = candidate_material_packages(&ukx);
             assert!(candidates.contains(&ukx));

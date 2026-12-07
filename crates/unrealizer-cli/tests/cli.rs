@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! End-to-end tests for the `unrealizer` binary: command wiring for `info`,
 //! `list`, and `export`, exercised against synthetic packages.
 
@@ -289,6 +291,27 @@ fn mix_and_build_map_say_a_package_is_not_a_recipe() {
         assert!(stderr.contains(".json"), "{command} stderr: {stderr}");
         assert!(!stderr.contains("UTF-8"), "{command} stderr: {stderr}");
     }
+}
+
+#[test]
+fn script_extract_says_a_package_has_no_unrealscript() {
+    let path = temp_file("NoScripts.u");
+    std::fs::write(&path, minimal_ue1_package()).unwrap();
+    let out_dir = temp_file("no-scripts-out");
+
+    let out = Command::new(bin())
+        .args(["script", "extract"])
+        .arg(&path)
+        .arg("-o")
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+
+    assert!(!out.status.success(), "extract succeeded");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("has no UnrealScript"), "stderr: {stderr}");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("0 classes"));
+    assert!(!out_dir.exists(), "made an empty output folder");
 }
 
 #[test]

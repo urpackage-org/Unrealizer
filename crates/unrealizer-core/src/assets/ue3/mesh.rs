@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE3 `USkeletalMesh` deserialization (UEViewer `UnMesh3.cpp` /
 //! `UnMesh3.h`): GPU-vertex-stream LOD geometry plus the embedded reference
 //! skeleton.

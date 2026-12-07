@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Character closure loading (Phase A/B).
 
 use crate::assets::common::export_class_name;
@@ -74,18 +76,39 @@ pub fn resolve_ue2_slots_from_search(
     let found = crate::convert::map::resolve_ue2_material_refs(pkg, data, &refs, &mut search);
     for (&i, resolved) in missing.iter().zip(found) {
         let Some(res) = resolved else { continue };
+        if res.diffuse.is_some() {
+            if closure.emissive_textures.len() <= i {
+                closure.emissive_textures.resize(i + 1, None);
+            }
+            if closure.reflections.len() <= i {
+                closure.reflections.resize(i + 1, None);
+            }
+            closure.emissive_textures[i] = res.emissive.clone();
+            closure.reflections[i] = res.reflection.clone();
+        }
         let Some(texture) = res.diffuse.or(res.emissive) else {
             continue;
         };
         let slot = &closure.character.mesh.materials[i];
         closure.materials[i] = Some(res.material);
-        closure.manifest.entries.push(ClosureManifestEntry {
+        let entry = ClosureManifestEntry {
             source_name: object_name(pkg, ObjectRef::from_raw(slot.texture_ref)),
             source_class: res.shader_class,
             required: false,
             target_name: Some(texture.name.clone()),
             status: "resolved".into(),
-        });
+        };
+        // The slot's first pass logged it unresolved: replace that line so
+        // the report doesn't count the slot both ways.
+        match closure
+            .manifest
+            .entries
+            .iter_mut()
+            .find(|e| e.status == "unresolved" && e.source_name == entry.source_name)
+        {
+            Some(old) => *old = entry,
+            None => closure.manifest.entries.push(entry),
+        }
         closure.textures[i] = Some(texture);
     }
 }
@@ -179,6 +202,7 @@ pub fn load_ue3_closure(
     let slot_count = orig_refs.len();
     closure.textures = Vec::with_capacity(slot_count);
     closure.materials = Vec::with_capacity(slot_count);
+    closure.emissive_textures = vec![None; slot_count];
     for (i, &mat_ref) in orig_refs.iter().enumerate() {
         let mat_name = object_name(pkg, ObjectRef::from_raw(mat_ref));
         let info = ue3::material::read_material_info(pkg, data, mat_ref);
@@ -242,6 +266,22 @@ pub fn load_ue3_closure(
             0,
             info.as_ref().is_some_and(|m| m.two_sided),
         );
+        // A separate emissive input on a lit material becomes a glow map.
+        let glow_color = info.as_ref().and_then(|m| m.emissive_color);
+        let glow = info
+            .as_ref()
+            .filter(|m| m.diffuse_ref.is_some() && !m.unlit)
+            .and_then(|m| m.emissive_ref)
+            .map(|r| object_name(pkg, ObjectRef::from_raw(r)))
+            .filter(|name| Some(name) != label_ref(&resolved))
+            .and_then(|name| resolve_texture(&name, pkg, data, &[]))
+            .and_then(|e| e.ue3_glow(glow_color.is_some()));
+        if let Some(g) = glow {
+            material.emissive_map = Some(g.name.clone());
+            let [r, gg, b] = glow_color.unwrap_or([1.0; 3]);
+            material.emissive_color = [r, gg, b, 1.0];
+            closure.emissive_textures[i] = Some(g);
+        }
         if let Some(m) = info {
             material.blend_mode = m.blend_mode;
             material.opacity_mask = m.blend_mode == crate::ir::material::BlendMode::Masked;
@@ -255,6 +295,10 @@ pub fn load_ue3_closure(
         closure.textures.push(resolved);
     }
     Ok(closure)
+}
+
+fn label_ref(tex: &Option<IrTexture>) -> Option<&String> {
+    tex.as_ref().map(|t| &t.name)
 }
 
 /// Fill any UE3 skeletal mesh material/texture slots left unresolved (or
@@ -290,6 +334,21 @@ pub fn resolve_ue3_slots_from_search(
                 closure.normal_textures[i] = norm.to_gltf_normal();
             }
         }
+        if closure.emissive_textures.len() < closure.materials.len() {
+            closure
+                .emissive_textures
+                .resize(closure.materials.len(), None);
+        }
+        if let Some(glow) = res.emissive {
+            if i < closure.emissive_textures.len() && closure.emissive_textures[i].is_none() {
+                closure.emissive_textures[i] = Some(glow);
+            }
+        }
+        let had_glow = closure
+            .emissive_textures
+            .get(i)
+            .and_then(Option::as_ref)
+            .map(|g| g.name.clone());
         let mut mat = res.material;
         mat.name = format!("slot_{i}_{}", mat.name);
         if res.diffuse.is_none() && closure.textures.get(i).and_then(Option::as_ref).is_some() {
@@ -328,6 +387,12 @@ pub fn resolve_ue3_slots_from_search(
                 }
             }
             closure.textures[i] = Some(tex);
+        }
+        if mat.emissive_map.is_none() && had_glow.is_some() {
+            mat.emissive_map = had_glow;
+            if let Some(Some(local)) = closure.materials.get(i) {
+                mat.emissive_color = local.emissive_color;
+            }
         }
         closure.materials[i] = Some(mat);
     }
@@ -943,6 +1008,8 @@ fn resolve_slot_textures(
     closure.textures = Vec::with_capacity(slot_count);
     closure.materials = Vec::with_capacity(slot_count);
     let is_ue2 = pkg.header.generation == crate::package::EngineGeneration::Ue2;
+    closure.emissive_textures = vec![None; slot_count];
+    closure.reflections = vec![None; slot_count];
 
     for (i, slot) in closure.character.mesh.materials.iter().enumerate() {
         let mut tex_name = object_name(pkg, ObjectRef::from_raw(slot.texture_ref));
@@ -962,6 +1029,10 @@ fn resolve_slot_textures(
                     &mut resolver,
                     slot.poly_flags,
                 ) {
+                    if res.diffuse.is_some() {
+                        closure.emissive_textures[i] = res.emissive.clone();
+                        closure.reflections[i] = res.reflection.clone();
+                    }
                     resolved = res.diffuse.or(res.emissive);
                     if resolved.is_some() {
                         ue2_material = Some(res.material);
@@ -972,8 +1043,30 @@ fn resolve_slot_textures(
         if resolved.is_none() {
             resolved = resolve_texture(&tex_name, pkg, data, skin_packages);
         }
-        // UC2 meshes keep no skin reference (the character class assigns it),
-        // so try the skin package's `<Mesh>_Diffuse` / `<Mesh>` texture.
+        // UC2 meshes keep no skin reference (the character class assigns it):
+        // use the class's default skin, then the skin package's
+        // `<Mesh>_Diffuse` / `<Mesh>` texture.
+        if resolved.is_none() && pkg.header.is_uc2() {
+            let mesh = &closure.character.mesh.name;
+            if let Some(skin) = ue2::uc2_skins::default_skin(mesh, i) {
+                if let Some(res) =
+                    resolve_named_ue2_material(skin, pkg, data, skin_packages, slot.poly_flags)
+                {
+                    closure
+                        .report
+                        .defaulted(format!("skin {skin} is UC2's default for {mesh}"));
+                    if res.diffuse.is_some() {
+                        closure.emissive_textures[i] = res.emissive.clone();
+                        closure.reflections[i] = res.reflection.clone();
+                    }
+                    resolved = res.diffuse.or(res.emissive);
+                    if resolved.is_some() {
+                        tex_name = skin.to_string();
+                        ue2_material = Some(res.material);
+                    }
+                }
+            }
+        }
         if resolved.is_none() && slot.texture_ref == 0 && i == 0 {
             let mesh = closure.character.mesh.name.clone();
             for candidate in [format!("{mesh}_Diffuse"), mesh] {
@@ -1017,6 +1110,30 @@ fn resolve_slot_textures(
         closure.materials.push(Some(material));
         closure.textures.push(resolved);
     }
+}
+
+/// Resolve a UE2 material by object name from `pkg` or one of `extra`.
+fn resolve_named_ue2_material(
+    name: &str,
+    pkg: &Package,
+    data: &[u8],
+    extra: &[(&Package, &[u8])],
+    poly_flags: u32,
+) -> Option<ue2::material::ResolvedUe2Material> {
+    let find = |p: &Package| {
+        p.exports.iter().position(|e| {
+            e.object_name.eq_ignore_ascii_case(name)
+                && ue2::material::is_ue2_material_class(&export_class_name(p, e))
+        })
+    };
+    let (owner, idx) = find(pkg).map(|i| (None, i)).or_else(|| {
+        extra
+            .iter()
+            .enumerate()
+            .find_map(|(k, (p, _))| Some((Some(format!("extra:{k}")), find(p)?)))
+    })?;
+    let mut resolver = SliceUe2Resolver { pkg, data, extra };
+    ue2::material::resolve_ue2_material(owner.as_deref(), idx, &mut resolver, poly_flags)
 }
 
 fn resolve_texture(

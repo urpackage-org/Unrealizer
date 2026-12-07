@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE1 map conversion against a real shipped UT99 level:
 //! `test-assets/ue1/UT-Logo-Map.unr` (v68, one room, 19 actors).
 

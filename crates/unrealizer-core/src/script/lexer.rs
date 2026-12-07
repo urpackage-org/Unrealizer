@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! A forgiving UnrealScript tokenizer. It never fails: unterminated strings
 //! and comments run to the end of the line or file, which is what an editor
 //! wants while the user is mid-typing. Keywords are case-insensitive, as in

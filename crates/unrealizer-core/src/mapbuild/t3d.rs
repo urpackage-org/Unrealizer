@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UnrealEd `.t3d` map text for UT99 (UnrealEd 2) and UT2004 (UnrealEd 3).
 //!
 //! The file is what UnrealEd's own Export writes: a `Begin Map` block of

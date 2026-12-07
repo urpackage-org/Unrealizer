@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Level (map) IR: the world BSP as textured polygons plus the placed actors.
 //! All positions are Unreal units in Unreal axes; exporters convert.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! `batch <dir>`: convert every package under a game install or mod folder.
 //!
 //! The parent walks the folder, reads each package's header and tables
@@ -38,9 +40,69 @@ struct BatchReport {
     source: String,
     output: String,
     check_only: bool,
+    /// What the run was asked to do; `summary` is what it got.
+    asked: Asked,
     seconds: f64,
     summary: Summary,
     packages: Vec<PackageReport>,
+}
+
+/// The settings a run used, so two reports can be compared.
+#[derive(Serialize)]
+struct Asked {
+    check_only: bool,
+    search: Vec<String>,
+    jobs: usize,
+    timeout_seconds: u64,
+}
+
+impl Asked {
+    fn of(opts: &BatchOptions, jobs: usize) -> Self {
+        Asked {
+            check_only: opts.check_only,
+            search: opts
+                .search
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect(),
+            jobs,
+            timeout_seconds: opts.timeout.as_secs(),
+        }
+    }
+}
+
+/// Lower-case hex sha256 of a file, or `None` if it can't be read.
+fn sha256_file(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+
+/// Fill in `output_sha256` for every file a package wrote.
+fn hash_outputs(output: &Path, packages: &mut [PackageReport]) {
+    for p in packages {
+        p.output_sha256 = p
+            .outputs
+            .iter()
+            .filter_map(|rel| Some((rel.clone(), sha256_file(&output.join(rel))?)))
+            .collect();
+    }
 }
 
 #[derive(Serialize, Default)]
@@ -60,6 +122,9 @@ struct PackageReport {
     /// Path relative to the scanned folder.
     path: String,
     bytes: u64,
+    /// sha256 of the package file (absent inside .pak/.utoc archives).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
     /// `converted`, `partial`, `failed`, `unreadable`, `nothing-to-convert`,
     /// or `readable` (with `--check`).
     status: &'static str,
@@ -71,9 +136,15 @@ struct PackageReport {
     /// `--search` folders.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     missing_dependencies: Vec<String>,
+    /// Where to find each missing dependency on Unreal Archive.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    find_online: std::collections::BTreeMap<String, String>,
     /// Files written, relative to the batch output folder.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     outputs: Vec<String>,
+    /// sha256 of each file in `outputs`.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    output_sha256: std::collections::BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     problems: Vec<Problem>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -172,10 +243,11 @@ pub fn run(source: &Path, output: &Path, opts: &BatchOptions) -> anyhow::Result<
         }
     });
 
-    let packages: Vec<PackageReport> = reports
+    let mut packages: Vec<PackageReport> = reports
         .into_iter()
         .map(|m| m.into_inner().unwrap().expect("every package is processed"))
         .collect();
+    hash_outputs(&output, &mut packages);
     let mut summary = Summary {
         packages: packages.len(),
         ..Summary::default()
@@ -196,6 +268,7 @@ pub fn run(source: &Path, output: &Path, opts: &BatchOptions) -> anyhow::Result<
         source: source.display().to_string(),
         output: output.display().to_string(),
         check_only: opts.check_only,
+        asked: Asked::of(opts, jobs),
         seconds: (started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
         summary,
         packages,
@@ -295,11 +368,14 @@ fn run_archives_inner(
         let mut rep = PackageReport {
             path: path.to_string(),
             bytes: 0,
+            sha256: None,
             status: "nothing-to-convert",
             engine: Some("UE4/UE5".into()),
             contents: None,
             missing_dependencies: Vec::new(),
+            find_online: Default::default(),
             outputs: Vec::new(),
+            output_sha256: Default::default(),
             problems: Vec::new(),
             notes: Vec::new(),
         };
@@ -438,9 +514,13 @@ fn run_archives_inner(
         source: source.display().to_string(),
         output: output.display().to_string(),
         check_only: opts.check_only,
+        asked: Asked::of(opts, 1),
         seconds: (started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
         summary,
-        packages: reports,
+        packages: {
+            hash_outputs(&output, &mut reports);
+            reports
+        },
     };
     let report_path = output.join("batch-report.json");
     std::fs::write(&report_path, serde_json::to_string_pretty(&report)?)
@@ -526,11 +606,14 @@ fn process(
     let mut report = PackageReport {
         path: rel.display().to_string(),
         bytes: std::fs::metadata(file).map(|m| m.len()).unwrap_or(0),
+        sha256: sha256_file(file),
         status: "unreadable",
         engine: None,
         contents: None,
         missing_dependencies: Vec::new(),
+        find_online: Default::default(),
         outputs: Vec::new(),
+        output_sha256: Default::default(),
         problems: Vec::new(),
         notes: Vec::new(),
     };
@@ -599,8 +682,18 @@ fn process(
         })
         .collect();
     if !report.missing_dependencies.is_empty() {
+        report.find_online = report
+            .missing_dependencies
+            .iter()
+            .map(|d| {
+                (
+                    d.clone(),
+                    unrealizer_core::games::unreal_archive::package_url(game, d),
+                )
+            })
+            .collect();
         report.notes.push(
-            "Some packages this one needs weren't found; textures or meshes from them may be missing. Point --search at the game's folders to fix that."
+            "Some packages this one needs weren't found; textures or meshes from them may be missing. Point --search at the game's folders to fix that, or get them from Unreal Archive (links under find_online)."
                 .to_string(),
         );
     }
@@ -1135,6 +1228,11 @@ fn convert_items(
 fn item(result: &mut WorkerResult, what: &str, f: impl FnOnce() -> anyhow::Result<()>) {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(Ok(())) => {}
+        // The package itself holds an empty asset (e.g. a StaticMesh saved
+        // with no triangles): nothing to convert, so a note, not a problem.
+        Ok(Err(e)) if format!("{e:#}").contains("saved empty") => result.notes.push(format!(
+            "{what} is saved empty in the package (nothing to convert)."
+        )),
         Ok(Err(e)) => result.problems.push(WorkerProblem {
             summary: format!("Couldn't convert {what}."),
             technical: Some(format!("{e:#}")),
@@ -1187,6 +1285,24 @@ mod tests {
         assert_eq!(
             error_text(stderr).unwrap(),
             "failed to load mesh closure / bad bone count"
+        );
+    }
+
+    #[test]
+    fn saved_empty_assets_are_notes_not_problems() {
+        let mut result = WorkerResult::default();
+        item(&mut result, "static mesh Empty", || {
+            anyhow::bail!("empty static mesh: UE2 StaticMesh Empty has no vertices or triangles (saved empty, nothing to convert)")
+        });
+        item(&mut result, "static mesh Broken", || {
+            anyhow::bail!("bad layout")
+        });
+        assert_eq!(result.notes.len(), 1, "{:?}", result.notes);
+        assert!(result.notes[0].contains("static mesh Empty"));
+        assert_eq!(result.problems.len(), 1);
+        assert_eq!(
+            result.problems[0].summary,
+            "Couldn't convert static mesh Broken."
         );
     }
 

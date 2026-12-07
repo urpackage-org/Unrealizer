@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE3 `UStaticMesh` deserialization (UEViewer `UnMesh3.cpp`
 //! `UStaticMesh3::Serialize` / `FStaticMeshLODModel3`), package versions
 //! 472..685 (UT3 is 512).

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Export formats. glTF 2.0 is the primary universal export, FBX 7.4 the
 //! DCC-interchange alternative; PSK (ActorX) feeds UnrealEd / `ucc` imports
 //! for UE2-UE3 games.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Starter mods and code snippets per dialect. Templates favour subclassing
 //! a stock class and changing a few defaults, since that compiles on the
 //! first try and teaches the pattern; comments say what each hook is for.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Loading meshes and map pieces from game packages, placing every item, and
 //! assembling the whole map as one scene (for glTF and previews).
 

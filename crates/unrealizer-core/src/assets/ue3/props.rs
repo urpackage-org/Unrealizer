@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE3 script property (`FPropertyTag`) reading.
 //!
 //! UE3 objects serialize their UnrealScript-defined fields as a self-describing

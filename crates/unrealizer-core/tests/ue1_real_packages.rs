@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! End-to-end validation of the UE1 package parser against real shipped
 //! game files in `test-assets/ue1/`: a code package (`.u`), a map (`.unr`),
 //! a texture package (`.utx`), a sound package (`.uax`), and a music module

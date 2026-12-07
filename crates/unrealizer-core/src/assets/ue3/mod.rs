@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE3 (UDK / UT3 / late UE3 titles) character deserialization.
 //!
 //! Reads a `USkeletalMesh` (GPU-vertex-stream LOD geometry + embedded

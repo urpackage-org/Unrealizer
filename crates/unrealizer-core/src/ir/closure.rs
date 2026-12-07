@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Character closure: the set of assets that must move together for a usable
 //! character, plus a manifest mapping source objects to resolved/required targets.
 
@@ -64,6 +66,11 @@ pub struct CharacterClosure {
     /// Normal maps (glTF convention, see `IrTexture::to_gltf_normal`), in
     /// slot order; empty when the source has none.
     pub normal_textures: Vec<Option<IrTexture>>,
+    /// Glow (emissive) maps in slot order; empty when the source has none.
+    pub emissive_textures: Vec<Option<IrTexture>>,
+    /// Environment-map reflections (UE2 `Shader.Specular`), in slot order;
+    /// empty when the source has none.
+    pub reflections: Vec<Option<crate::ir::texture::IrReflection>>,
     /// Optional audio assets selected explicitly; empty until audio is in scope.
     pub optional_audio: Vec<String>,
     pub manifest: ClosureManifest,
@@ -94,6 +101,8 @@ impl CharacterClosure {
             textures: Vec::new(),
             materials: Vec::new(),
             normal_textures: Vec::new(),
+            emissive_textures: Vec::new(),
+            reflections: Vec::new(),
             optional_audio: Vec::new(),
             manifest: ClosureManifest {
                 entries: Vec::new(),

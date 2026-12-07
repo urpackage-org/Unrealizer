@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Minimal ZIP writer (deflate, no ZIP64) for 3MF packages.
 
 use std::io::Write;

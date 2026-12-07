@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Small vector helpers and a rigid point-set fit for the weapon mixer.
 
 pub type V3 = [f32; 3];

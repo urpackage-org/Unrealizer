@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 #![warn(clippy::all)]
 
 //! Unrealizer's 3D asset viewer: an Unreal-editor-styled egui + wgpu app.
@@ -11,12 +13,17 @@
 //! - [`print_panel::PrintPanel`]: the 3D printing export window
 //! - [`app::ViewerApp`]: the full browser + viewport + details application
 
+pub mod actions;
 pub mod anim;
 pub mod app;
+pub mod bridge;
 pub mod browser;
 pub mod builder;
 pub mod camera;
+pub mod details;
 pub mod diagnostics;
+pub mod gpu_guard;
+pub mod history;
 pub mod loaders;
 pub mod mapbuilder;
 pub mod material_picker;
@@ -25,6 +32,7 @@ pub mod prefs;
 pub mod presets;
 pub mod print_panel;
 pub mod render;
+pub mod saved;
 pub mod scene;
 pub mod script_editor;
 pub mod theme;

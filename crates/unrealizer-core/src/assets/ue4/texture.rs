@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE4/5 `UTexture2D` deserialization.
 //!
 //! Cross-checked directly against CUE4Parse's `UTexture.cs`,

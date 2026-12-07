@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! End-to-end Phase B1 test: a synthetic UE1 (version 63) package containing a
 //! `USkeletalMesh` + `UMeshAnimation` is read into IR and exported to glTF 2.0.
 //!

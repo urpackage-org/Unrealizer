@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! PSK export of a real UT2004 character, read back with an independent
 //! chunk reader: every wedge must come back at its IR position (after undoing
 //! the Y mirror) with its IR skin weights, and the skeleton must survive.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Target-package construction helpers for the convert path.
 //!
 //! v1 starts with a shared in-memory builder plus a UE4/UE5-style package

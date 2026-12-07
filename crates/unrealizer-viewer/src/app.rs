@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! The asset viewer application: content browser, viewport, details, log.
 
 use std::path::{Path, PathBuf};
@@ -6,9 +8,16 @@ use std::time::Instant;
 
 use eframe::egui::{self, Color32, RichText};
 
+#[path = "app_actions.rs"]
+mod app_actions;
+#[path = "app_bridge.rs"]
+mod app_bridge;
+
+use crate::actions::Action;
 use crate::anim::AnimPlayer;
-use crate::browser::{ContentTree, TreeEvent, TreeHighlight};
+use crate::browser::{ContentTree, OpenWith, TreeEvent, TreeHighlight};
 use crate::builder::{BuilderEvent, CharacterBuilder};
+use crate::details::{self, DetailsAction};
 use crate::diagnostics::{
     self, AssetSnapshot, BugReportBundle, BugReportInput, MaterialSummary, MeshSummary, ViewDetails,
 };
@@ -18,7 +27,7 @@ use crate::material_picker::{MaterialPicker, MaterialPickerEvent};
 use crate::photo::panel::{PhotoEvent, PhotoPanel};
 use crate::prefs::ViewerPrefs;
 use crate::print_panel::{PrintAction, PrintPanel};
-use crate::scene::{Scene, ViewMaterial, ViewMesh};
+use crate::scene::{Scene, Surface, ViewImage, ViewMaterial, ViewMesh};
 use crate::script_editor::ScriptEditor;
 use crate::theme;
 use crate::updater::{self, UpdateCheckOutcome, UpdateRelease};
@@ -43,10 +52,27 @@ impl LogLevel {
     }
 }
 
+/// A line the central views hand back to the Output Log.
+enum ViewLog {
+    Line(LogLevel, String),
+    Saved(crate::saved::Saved),
+}
+
+impl From<Result<crate::saved::Saved, String>> for ViewLog {
+    fn from(r: Result<crate::saved::Saved, String>) -> Self {
+        match r {
+            Ok(saved) => ViewLog::Saved(saved),
+            Err(e) => ViewLog::Line(LogLevel::Error, e),
+        }
+    }
+}
+
 struct LogLine {
     at: f32,
     level: LogLevel,
     text: String,
+    /// A file this line reports as saved: double-click opens its folder.
+    saved: Option<crate::saved::Saved>,
 }
 
 /// State of the "Report a Problem" window. The package header probe and the
@@ -144,11 +170,15 @@ struct TextureViewState {
     checkerboard: bool,
     handle: Option<egui::TextureHandle>,
     cached_key: Option<(usize, ChannelMode)>,
+    /// Opened from the Details panel over this model: the header offers a
+    /// way back to it, and the scene still holds it.
+    back_to: Option<String>,
 }
 
 impl TextureViewState {
     fn new(tex: ViewTexture) -> Self {
         Self {
+            back_to: None,
             tex,
             mip: 0,
             channel: ChannelMode::Rgba,
@@ -193,9 +223,20 @@ impl TextureViewState {
     }
 }
 
+/// What is playing the current sound.
+enum Playback {
+    /// An external player (`pw-play`, `ffplay`, ...).
+    Child(std::process::Child),
+    /// Windows' built-in `PlaySound`, which plays WAV asynchronously and
+    /// can't be polled, so it counts as playing until the sound's length
+    /// has passed.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    System(std::time::Instant),
+}
+
 struct AudioViewState {
     audio: ViewAudio,
-    child: Option<std::process::Child>,
+    playback: Option<Playback>,
     temp_file: Option<PathBuf>,
 }
 
@@ -203,54 +244,82 @@ impl AudioViewState {
     fn new(audio: ViewAudio) -> Self {
         Self {
             audio,
-            child: None,
+            playback: None,
             temp_file: None,
         }
     }
 
     fn is_playing(&mut self) -> bool {
-        let Some(child) = &mut self.child else {
-            return false;
+        let done = match &mut self.playback {
+            None => return false,
+            Some(Playback::Child(child)) => !matches!(child.try_wait(), Ok(None)),
+            Some(Playback::System(until)) => std::time::Instant::now() >= *until,
         };
-        match child.try_wait() {
-            Ok(Some(_)) | Err(_) => {
-                self.stop();
-                false
-            }
-            Ok(None) => true,
+        if done {
+            self.stop();
         }
+        !done
+    }
+
+    /// The sound as WAV bytes Windows can play, if it can be decoded here.
+    #[cfg(windows)]
+    fn wav_bytes(&self) -> Option<Vec<u8>> {
+        let sound = unrealizer_core::ir::sound::IrSound::new(
+            self.audio.name.clone(),
+            "Sound",
+            self.audio.bytes.clone(),
+        );
+        unrealizer_core::codecs::audio::to_wav(&sound).ok()
+    }
+
+    /// Play through Windows' built-in `PlaySound`; no external player needed.
+    #[cfg(windows)]
+    fn play_system(&mut self) -> Result<bool, String> {
+        let Some(wav) = self.wav_bytes() else {
+            return Ok(false);
+        };
+        let secs = unrealizer_core::codecs::audio::parse_wav(&wav)
+            .map(|i| i.duration_secs())
+            .unwrap_or(0.0);
+        let path = write_temp_audio(&wav, "wav")?;
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives the call;
+        // with SND_FILENAME | SND_ASYNC, PlaySoundW copies what it needs.
+        let ok = unsafe {
+            winmm::PlaySoundW(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                winmm::SND_FILENAME | winmm::SND_ASYNC | winmm::SND_NODEFAULT,
+            )
+        };
+        if ok == 0 {
+            let _ = std::fs::remove_file(&path);
+            return Err("Windows could not play this sound. Use Save Audio to export it.".into());
+        }
+        let until = std::time::Instant::now()
+            + std::time::Duration::from_secs_f64(secs.clamp(0.1, 3600.0) + 0.2);
+        self.playback = Some(Playback::System(until));
+        self.temp_file = Some(path);
+        Ok(true)
     }
 
     fn play(&mut self) -> Result<(), String> {
-        use std::io::Write;
-        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
         self.stop();
+        #[cfg(windows)]
+        if self.play_system()? {
+            return Ok(());
+        }
         let ext = if self.audio.extension.is_empty() {
             "bin"
         } else {
             self.audio.extension.as_str()
         };
-        let pid = std::process::id();
-        let path = loop {
-            let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let candidate = std::env::temp_dir().join(format!("unrealizer-play-{pid}-{seq}.{ext}"));
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
-                Ok(mut f) => {
-                    if let Err(e) = f.write_all(&self.audio.bytes) {
-                        let _ = std::fs::remove_file(&candidate);
-                        return Err(format!("temp write: {e}"));
-                    }
-                    break candidate;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(format!("temp create: {e}")),
-            }
-        };
+        let path = write_temp_audio(&self.audio.bytes, ext)?;
 
         let mut candidates: Vec<(&str, Vec<&str>)> = vec![
             ("pw-play", vec![]),
@@ -273,23 +342,83 @@ impl AudioViewState {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
             if let Ok(child) = cmd.spawn() {
-                self.child = Some(child);
+                self.playback = Some(Playback::Child(child));
                 self.temp_file = Some(path);
                 return Ok(());
             }
         }
         let _ = std::fs::remove_file(&path);
-        Err("No audio player found (install PipeWire `pw-play`, `ffplay`, or `paplay`). Use Save Audio to export.".into())
+        Err(no_player_message(&self.audio.format))
     }
 
     fn stop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        match self.playback.take() {
+            Some(Playback::Child(mut child)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            #[cfg(windows)]
+            Some(Playback::System(_)) => {
+                // SAFETY: a null sound stops whatever PlaySound is playing.
+                unsafe {
+                    winmm::PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0);
+                }
+            }
+            _ => {}
         }
         if let Some(path) = self.temp_file.take() {
             let _ = std::fs::remove_file(path);
         }
+    }
+}
+
+/// Write `bytes` to a fresh temp file for an external player to open.
+fn write_temp_audio(bytes: &[u8], ext: &str) -> Result<PathBuf, String> {
+    use std::io::Write;
+    static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let pid = std::process::id();
+    loop {
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = std::env::temp_dir().join(format!("unrealizer-play-{pid}-{seq}.{ext}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(bytes) {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(format!("temp write: {e}"));
+                }
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("temp create: {e}")),
+        }
+    }
+}
+
+/// What to say when nothing on this system can play the sound.
+fn no_player_message(format: &str) -> String {
+    if cfg!(windows) {
+        format!(
+            "Windows can't play {format} here (only WAV and Ogg sounds play in the viewer). \
+             Install ffplay or mpv to play it, or use Save Audio to export."
+        )
+    } else {
+        "No audio player found (install PipeWire `pw-play`, `ffplay`, or `paplay`). Use Save Audio to export.".into()
+    }
+}
+
+/// The one Windows call the viewer needs for sound: `winmm!PlaySoundW`.
+#[cfg(windows)]
+mod winmm {
+    pub const SND_ASYNC: u32 = 0x0001;
+    pub const SND_NODEFAULT: u32 = 0x0002;
+    pub const SND_FILENAME: u32 = 0x0002_0000;
+    #[link(name = "winmm")]
+    extern "system" {
+        pub fn PlaySoundW(sound: *const u16, module: *mut core::ffi::c_void, flags: u32) -> i32;
     }
 }
 
@@ -366,6 +495,9 @@ pub struct ViewerApp {
     usmap_path_input: String,
     active_view: ActiveView,
     pending_load: Option<LoadRequest>,
+    /// A tool picked from a Content Browser right-click menu, applied when
+    /// that asset finishes loading.
+    open_with: Option<(LoadRequest, OpenWith)>,
     prefs: ViewerPrefs,
     gpu_adapter: String,
     /// Crash notes from the previous session, if it panicked.
@@ -377,6 +509,23 @@ pub struct ViewerApp {
     update_dismissed: bool,
     /// Short status text and the time (seconds since start) it was set.
     update_status: Option<(String, f32)>,
+    /// Close after this many rendered frames (startup smoke test).
+    smoke_frames: Option<u64>,
+    /// The action search (Ctrl+K).
+    palette: app_actions::Palette,
+    /// Actions run lately, newest first (top of the action search).
+    recent_actions: Vec<Action>,
+    /// For the "No skin found" note: the file, its game and the texture
+    /// packages it needs that aren't on this machine.
+    missing_skins: Option<(PathBuf, Option<unrealizer_core::games::Game>, Vec<String>)>,
+    /// Local token-authenticated TCP bridge for AI agent control (`unrealizer mcp`).
+    bridge: Option<crate::bridge::BridgeServer>,
+    bridge_open_tx: mpsc::Sender<app_bridge::BridgeOpenResult>,
+    bridge_open_rx: mpsc::Receiver<app_bridge::BridgeOpenResult>,
+    bridge_mat_tx: mpsc::Sender<app_bridge::BridgeMatResult>,
+    bridge_mat_rx: mpsc::Receiver<app_bridge::BridgeMatResult>,
+    /// Incremented whenever the active model / material slot table is replaced.
+    model_gen: u64,
 }
 
 impl ViewerApp {
@@ -384,10 +533,12 @@ impl ViewerApp {
         let mut prefs = ViewerPrefs::load();
         theme::apply(&cc.egui_ctx, prefs.theme);
         let (tx, rx) = mpsc::channel();
+        let (bridge_open_tx, bridge_open_rx) = mpsc::channel();
+        let (bridge_mat_tx, bridge_mat_rx) = mpsc::channel();
         let folder = match &start {
             Some(p) if p.is_dir() => p.clone(),
             Some(p) => p.parent().map(Path::to_path_buf).unwrap_or_default(),
-            None => default_folder(),
+            None => default_folder(prefs.last_folder.as_deref()),
         };
         let mut viewport = Viewport::default();
         prefs.apply_to_options(&mut viewport.options);
@@ -434,12 +585,27 @@ impl ViewerApp {
                 .unwrap_or_default(),
             active_view: ActiveView::Mesh,
             pending_load: None,
+            open_with: None,
             prefs,
             gpu_adapter: cc
                 .wgpu_render_state
                 .as_ref()
                 .map(|rs| {
                     let info = rs.adapter.get_info();
+                    tracing::info!(
+                        "GPU: {} ({:?}, {:?}, driver {} {})",
+                        info.name,
+                        info.backend,
+                        info.device_type,
+                        info.driver,
+                        info.driver_info
+                    );
+                    // Without this, a lost device only shows up later as a
+                    // confusing "Buffer ... is invalid" panic.
+                    rs.device.set_device_lost_callback(|reason, message| {
+                        crate::gpu_guard::mark_gpu_failure();
+                        tracing::error!("GPU device lost ({reason:?}): {message}");
+                    });
                     format!("{} ({:?})", info.name, info.backend)
                 })
                 .unwrap_or_else(|| "unknown".to_string()),
@@ -450,8 +616,24 @@ impl ViewerApp {
             update_available: None,
             update_dismissed: false,
             update_status: None,
+            smoke_frames: crate::gpu_guard::smoke_frames(),
+            palette: Default::default(),
+            recent_actions: Vec::new(),
+            missing_skins: None,
+            bridge: None,
+            bridge_open_tx,
+            bridge_open_rx,
+            bridge_mat_tx,
+            bridge_mat_rx,
+            model_gen: 0,
         };
         app.log(LogLevel::Info, "Unrealizer viewer ready".into());
+        if crate::gpu_guard::is_fallback_session() {
+            app.log(
+                LogLevel::Warn,
+                "The graphics driver stopped responding, so Unrealizer restarted using OpenGL. Help › Report a Problem… has the details.".into(),
+            );
+        }
         if app.last_crash.is_some() {
             app.log(
                 LogLevel::Warn,
@@ -482,7 +664,20 @@ impl ViewerApp {
             LogLevel::Error => tracing::warn!("{text}"),
             _ => tracing::info!("{text}"),
         }
-        self.log.push(LogLine { at, level, text });
+        self.log.push(LogLine {
+            at,
+            level,
+            text,
+            saved: None,
+        });
+    }
+
+    /// Log a saved file, with its folder one double-click away and the next step.
+    fn log_saved(&mut self, saved: crate::saved::Saved) {
+        self.log(LogLevel::Ok, saved.text.clone());
+        if let Some(line) = self.log.last_mut() {
+            line.saved = Some(saved);
+        }
     }
 
     /// Load a file in the background; the viewport keeps running meanwhile.
@@ -583,6 +778,11 @@ impl ViewerApp {
                         ),
                     );
                     self.show_single(mesh);
+                    if let Some((req, with)) = self.open_with.take() {
+                        if req == request {
+                            self.apply_open_with(ctx, with);
+                        }
+                    }
                 }
                 Ok(LoadedAsset::Texture(tex)) => {
                     self.active_view.stop_audio();
@@ -640,6 +840,55 @@ impl ViewerApp {
                     );
                 }
                 Err(e) => self.log(LogLevel::Error, format!("{label}: {e:#}")),
+            }
+        }
+    }
+
+    /// Hand the asset that just loaded to the tool picked from the
+    /// Content Browser's right-click menu.
+    fn apply_open_with(&mut self, ctx: &egui::Context, with: OpenWith) {
+        match with {
+            OpenWith::Photo => {
+                // Frame now: Photo Mode starts from the current camera, and
+                // the viewport would only frame the new asset next frame.
+                self.viewport.frame_scene(&self.scene);
+                self.right_tab = RightTab::Photo;
+            }
+            OpenWith::Print => self.open_print(ctx),
+            OpenWith::CharacterBuilder => {
+                self.right_tab = RightTab::Builder;
+                if let Some(sel) = self.selected.clone() {
+                    let asset = sel.object.as_ref().map(|o| o.name.as_str());
+                    let event = match self.builder.add_from_browser(&sel.path, asset) {
+                        Ok(note) => BuilderEvent::Info(note),
+                        Err(e) => BuilderEvent::Error(format!("Character Builder: {e:#}")),
+                    };
+                    self.handle_builder_events(vec![event]);
+                }
+            }
+            OpenWith::WeaponBuilder => {
+                self.right_tab = RightTab::Weapons;
+                if let Some(sel) = self.selected.clone() {
+                    let event = match self
+                        .weapon_builder
+                        .add_from_browser(&sel.path, sel.object.as_ref())
+                    {
+                        Ok(note) => BuilderEvent::Info(note),
+                        Err(e) => BuilderEvent::Error(format!("Weapon Builder: {e:#}")),
+                    };
+                    self.handle_builder_events(vec![event]);
+                }
+            }
+            OpenWith::MapBuilder => {
+                self.right_tab = RightTab::Map;
+                if let Some(sel) = self.selected.clone() {
+                    let object = sel.object.as_ref().map(|o| o.name.as_str());
+                    match self.map_builder.add_from_browser(&sel.path, object) {
+                        Ok(note) => self.log(LogLevel::Ok, note),
+                        Err(e) => self.log(LogLevel::Error, e),
+                    }
+                }
+                self.map_builder.refresh();
             }
         }
     }
@@ -722,6 +971,21 @@ impl ViewerApp {
             .iter()
             .map(|l| format!("[{:>7.2}] {}: {}", l.at, l.level.tag(), l.text))
             .collect()
+    }
+
+    /// Point the UnrealScript workspace at the game of the open package.
+    fn script_follow_selection(&mut self) {
+        use unrealizer_core::games::Game;
+        let Some(sel) = &self.selected else {
+            return;
+        };
+        let game = match loaders::file_family(&sel.path) {
+            "UT99" => Game::Ut99,
+            "UT2004" | "UT2004 / UC2" => Game::Ut2004,
+            "UT3" => Game::Ut3,
+            _ => return,
+        };
+        self.script.follow_game(game);
     }
 
     /// What the viewer is showing, for the bug report (no pixel or mesh data).
@@ -853,7 +1117,10 @@ impl ViewerApp {
         if !self.report.open {
             return;
         }
-        let mut open = true;
+        // Esc closes it like its ×, unless a text field or menu has it.
+        let mut open = !(ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && ctx.memory(|m| m.focused().is_none())
+            && !egui::Popup::is_any_open(ctx));
         let mut rebuild = false;
         let mut close = false;
         let mut clear_crash = false;
@@ -988,87 +1255,45 @@ impl ViewerApp {
                     );
                     ui.add_space(12.0);
                     ui.selectable_value(&mut self.workspace, Workspace::Viewer, "👁 Viewer");
-                    ui.selectable_value(&mut self.workspace, Workspace::Script, "📜 UnrealScript");
+                    if ui
+                        .selectable_value(&mut self.workspace, Workspace::Script, "📜 UnrealScript")
+                        .clicked()
+                    {
+                        self.script_follow_selection();
+                    }
                     ui.add_space(12.0);
                     ui.menu_button("File", |ui| {
-                        let can_print =
-                            self.selected.is_some() && matches!(self.active_view, ActiveView::Mesh);
-                        if ui
-                            .add_enabled(can_print, egui::Button::new("⬇ 3D Print…"))
-                            .on_hover_text(
-                                "Export the open asset for a 3D printer (STL / 3MF / OBJ)",
-                            )
-                            .clicked()
-                        {
-                            self.open_print(ui.ctx());
+                        for a in [Action::Print3d, Action::ClearViewport] {
+                            self.action_menu_item(ui, a);
                         }
-                        if ui.button("Clear viewport").clicked() {
-                            self.active_view.stop_audio();
-                            self.active_view = ActiveView::Mesh;
-                            self.leave_map_view();
-                            self.scene.clear();
-                            self.selected = None;
-                            self.model_path = None;
-                            self.reset_material_state_from_scene();
-                        }
-                        if ui.button("Quit").clicked() {
-                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
+                        ui.separator();
+                        self.action_menu_item(ui, Action::Quit);
                     });
-                    ui.menu_button("Tools", |ui| {
-                        if ui.button("🔨 Character Builder").clicked() {
-                            self.right_tab = RightTab::Builder;
-                        }
-                        if ui.button("🗺 Map Builder").clicked() {
-                            self.right_tab = RightTab::Map;
-                            self.map_builder.refresh();
-                        }
-                        if ui.button("📷 Photo Mode").clicked() {
-                            self.right_tab = RightTab::Photo;
-                        }
-                        if ui.button("🔫 Weapon Builder").clicked() {
-                            self.right_tab = RightTab::Weapons;
-                        }
-                    });
+                    self.action_menu(ui, "Edit");
+                    self.action_menu(ui, "Tools");
                     let mut view_update = crate::prefs::LookUpdate::default();
                     let active_theme = self.prefs.theme;
                     ui.menu_button("View", |ui| {
+                        for a in [Action::FrameAsset, Action::ResetCamera] {
+                            self.action_menu_item(ui, a);
+                        }
+                        ui.separator();
                         ui.label(RichText::new("Shading").color(theme::text_dim()));
                         for mode in crate::render::ViewMode::ALL {
-                            if ui
-                                .radio_value(&mut self.prefs.view_mode, mode, mode.label())
-                                .changed()
-                            {
-                                view_update.changed = true;
-                                view_update.commit = true;
-                            }
+                            self.action_menu_item(ui, Action::Shading(mode));
                         }
                         ui.separator();
                         ui.label(RichText::new("Backdrop").color(theme::text_dim()));
                         for preset in crate::render::BackdropPreset::ALL {
-                            if ui
-                                .radio_value(&mut self.prefs.backdrop, preset, preset.label())
-                                .changed()
-                            {
-                                view_update.changed = true;
-                                view_update.commit = true;
-                            }
+                            self.action_menu_item(ui, Action::Backdrop(preset));
                         }
                         ui.separator();
                         let sub = self.prefs.draw_look_controls(ui, active_theme);
                         view_update.changed |= sub.changed;
                         view_update.commit |= sub.commit;
                         ui.separator();
-                        if ui.checkbox(&mut self.prefs.show_grid, "Grid").changed() {
-                            view_update.changed = true;
-                            view_update.commit = true;
-                        }
-                        if ui
-                            .checkbox(&mut self.prefs.show_bones, "Skeleton")
-                            .changed()
-                        {
-                            view_update.changed = true;
-                            view_update.commit = true;
+                        for a in [Action::ToggleGrid, Action::ToggleSkeleton] {
+                            self.action_menu_item(ui, a);
                         }
                     });
                     if view_update.changed {
@@ -1080,18 +1305,7 @@ impl ViewerApp {
                     ui.menu_button("Theme", |ui| {
                         ui.label(RichText::new("Interface theme").color(theme::text_dim()));
                         for kind in theme::ThemeKind::ALL {
-                            let prev_theme = self.prefs.theme;
-                            if ui
-                                .radio_value(&mut self.prefs.theme, kind, kind.label())
-                                .changed()
-                            {
-                                theme::apply(ui.ctx(), kind);
-                                if self.prefs.backdrop == prev_theme.default_backdrop() {
-                                    self.prefs.backdrop = kind.default_backdrop();
-                                }
-                                self.prefs.apply_to_options(&mut self.viewport.options);
-                                self.prefs.save();
-                            }
+                            self.action_menu_item(ui, Action::Theme(kind));
                         }
                     });
                     let mut apply_ue45 = false;
@@ -1145,19 +1359,16 @@ impl ViewerApp {
                         self.apply_ue45_settings();
                     }
                     ui.menu_button("Help", |ui| {
-                        if ui.button("🐞 Report a Problem…").clicked() {
-                            self.open_report();
-                            ui.close_kind(egui::UiKind::Menu);
-                        }
-                        if ui.button("📂 Open Logs Folder").clicked() {
-                            self.open_logs_folder();
-                            ui.close_kind(egui::UiKind::Menu);
+                        for a in [
+                            Action::SearchActions,
+                            Action::OpenDocs,
+                            Action::ReportProblem,
+                            Action::OpenLogs,
+                        ] {
+                            self.action_menu_item(ui, a);
                         }
                         ui.separator();
-                        if ui.button("🔄 Check for Updates").clicked() {
-                            self.start_update_check(&ui.ctx().clone(), true);
-                            ui.close_kind(egui::UiKind::Menu);
-                        }
+                        self.action_menu_item(ui, Action::CheckUpdates);
                         if ui
                             .checkbox(
                                 &mut self.prefs.check_updates_on_startup,
@@ -1241,16 +1452,29 @@ impl ViewerApp {
                 PrintAction::Log(ok, text) => {
                     self.log(if ok { LogLevel::Ok } else { LogLevel::Error }, text)
                 }
+                PrintAction::Saved(saved) => self.log_saved(saved),
             }
         }
     }
 
     fn content_browser(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        egui::Panel::left("content_browser")
+        // Side panels give way on small windows so the 3D view keeps at
+        // least about half the width.
+        let w = ctx.content_rect().width();
+        // egui keeps a panel's last width, so a panel squeezed on a small
+        // window would stay narrow after maximizing. A separate id per size
+        // class gives each its own remembered width.
+        let id = if w < 1100.0 {
+            "content_browser_small"
+        } else {
+            "content_browser"
+        };
+        egui::Panel::left(id)
             .resizable(true)
-            .default_size(320.0)
-            .min_size(220.0)
+            .default_size((w * 0.22).clamp(180.0, 320.0))
+            .min_size(160.0)
+            .max_size((w * 0.22).max(160.0))
             .frame(theme::panel_frame())
             .show(ui, |ui| {
                 theme::panel_header(ui, "🗁", "Content Browser");
@@ -1273,11 +1497,20 @@ impl ViewerApp {
                                 self.tree.set_root(path);
                             }
                         });
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.tree.filter)
-                                .desired_width(f32::INFINITY)
-                                .hint_text("🔍 Search assets"),
-                        );
+                        let search = ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.tree.filter)
+                                    .id(egui::Id::unique(app_actions::SEARCH_ID))
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("🔍 Search assets"),
+                            )
+                            .on_hover_text(format!(
+                                "Filter by name ({}). Esc clears it.",
+                                Action::FindInBrowser.keys_text(&ctx)
+                            ));
+                        if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            self.tree.filter.clear();
+                        }
                     });
                 ui.separator();
                 let slot_names = self.model_slot_names();
@@ -1295,8 +1528,29 @@ impl ViewerApp {
                     .inner;
                 for event in events {
                     match event {
-                        TreeEvent::Load(path, obj) => self.request_load(&ctx, path, obj),
+                        TreeEvent::Load(path, obj) => {
+                            self.open_with = None;
+                            self.request_load(&ctx, path, obj)
+                        }
+                        TreeEvent::LoadWith(path, obj, with) => {
+                            let req = LoadRequest {
+                                path: path.clone(),
+                                object: obj.clone(),
+                                archive_entry: None,
+                            };
+                            if self.selected.as_ref() == Some(&req)
+                                && self.loading.is_none()
+                                && matches!(self.active_view, ActiveView::Mesh)
+                            {
+                                // Already open: no need to load it again.
+                                self.apply_open_with(&ctx, with);
+                            } else {
+                                self.open_with = Some((req, with));
+                                self.request_load(&ctx, path, obj);
+                            }
+                        }
                         TreeEvent::LoadArchive(archive, entry) => {
+                            self.open_with = None;
                             self.request_load_archive(&ctx, archive, entry)
                         }
                         TreeEvent::ApplyMaterial {
@@ -1308,6 +1562,19 @@ impl ViewerApp {
                             self.show_viewport();
                             self.material_picker
                                 .assign(&ctx, slot, path, object, archive_entry);
+                        }
+                        TreeEvent::OpenInScript(path) => {
+                            self.workspace = Workspace::Script;
+                            self.script.open_path(&ctx, &path);
+                        }
+                        TreeEvent::OpenFolder(dir) => {
+                            if let Err(e) = diagnostics::open_folder(&dir) {
+                                self.log(LogLevel::Warn, e);
+                            }
+                        }
+                        TreeEvent::Copy(text) => {
+                            ctx.copy_text(text.clone());
+                            self.log(LogLevel::Info, format!("Copied \"{text}\""));
                         }
                         TreeEvent::Error(e) => self.log(LogLevel::Warn, e),
                     }
@@ -1407,10 +1674,17 @@ impl ViewerApp {
 
     fn details(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         self.refresh_thumbnails(&ui.ctx().clone());
-        egui::Panel::right("details")
+        let w = ui.ctx().content_rect().width();
+        let id = if w < 1100.0 {
+            "details_small"
+        } else {
+            "details"
+        };
+        egui::Panel::right(id)
             .resizable(true)
-            .default_size(330.0)
-            .min_size(260.0)
+            .default_size((w * 0.23).clamp(200.0, 330.0))
+            .min_size(180.0)
+            .max_size((w * 0.25).max(180.0))
             .frame(theme::panel_frame())
             .show(ui, |ui| {
                 theme::header_frame().show(ui, |ui| {
@@ -1510,6 +1784,7 @@ impl ViewerApp {
                     self.reset_material_state_from_scene();
                 }
                 BuilderEvent::Info(text) => self.log(LogLevel::Ok, text),
+                BuilderEvent::Saved(saved) => self.log_saved(saved),
                 BuilderEvent::Error(text) => self.log(LogLevel::Error, text),
             }
         }
@@ -1542,6 +1817,7 @@ impl ViewerApp {
     }
 
     fn reset_material_state_from_scene(&mut self) {
+        self.model_gen = self.model_gen.wrapping_add(1);
         self.original_materials = self
             .scene
             .models()
@@ -1672,7 +1948,13 @@ impl ViewerApp {
                     }
                     self.reset_material_state_from_scene();
                 }
+                MapEvent::Focus(mesh, transform) => {
+                    let mut one = crate::scene::Scene::default();
+                    one.add_shared(mesh, transform);
+                    self.viewport.frame_scene(&one);
+                }
                 MapEvent::Info(text) => self.log(LogLevel::Ok, text),
+                MapEvent::Saved(saved) => self.log_saved(saved),
                 MapEvent::Error(text) => self.log(LogLevel::Error, text),
             }
         }
@@ -1694,27 +1976,132 @@ impl ViewerApp {
         for event in events {
             match event {
                 PhotoEvent::Info(text) => self.log(LogLevel::Ok, text),
+                PhotoEvent::Saved(saved) => self.log_saved(saved),
                 PhotoEvent::Error(text) => self.log(LogLevel::Error, text),
             }
         }
     }
 
     fn details_body(&mut self, ui: &mut egui::Ui) {
+        let mut actions = Vec::new();
+        self.details_items(ui, &mut actions);
+        for action in actions {
+            self.details_action(ui.ctx(), action);
+        }
+    }
+
+    /// Run what the user picked in the Details panel.
+    fn details_action(&mut self, ctx: &egui::Context, action: DetailsAction) {
+        match action {
+            DetailsAction::ViewImage {
+                image,
+                map,
+                material,
+            } => {
+                let model = self
+                    .scene
+                    .models()
+                    .first()
+                    .map(|m| m.mesh.name.clone())
+                    .unwrap_or_default();
+                let tex = ViewTexture {
+                    name: image.name.clone(),
+                    source: format!("{map} of {material} on {model}"),
+                    width: image.width,
+                    height: image.height,
+                    format: "RGBA8 (as the viewer draws it)".into(),
+                    mips: vec![(*image).clone()],
+                    shader_summary: None,
+                };
+                self.active_view.stop_audio();
+                let mut tv = TextureViewState::new(tex);
+                tv.back_to = Some(model);
+                self.active_view = ActiveView::Texture(tv);
+                self.log(
+                    LogLevel::Info,
+                    format!("Viewing {} ({map} of {material})", image.name),
+                );
+            }
+            DetailsAction::SaveImage(image) => match save_image_png(&image.name, &image) {
+                Ok(saved) => self.log_saved(saved),
+                Err(e) => self.log(LogLevel::Error, e),
+            },
+            DetailsAction::PlayAnimation(i) => {
+                if !matches!(self.active_view, ActiveView::Mesh) {
+                    self.active_view = ActiveView::Mesh;
+                }
+                self.player.play(i);
+            }
+            DetailsAction::PlayAudio => {
+                if let ActiveView::Audio(av) = &mut self.active_view {
+                    if let Err(e) = av.play() {
+                        self.log(LogLevel::Warn, e);
+                    }
+                }
+            }
+            DetailsAction::StopAudio => {
+                if let ActiveView::Audio(av) = &mut self.active_view {
+                    av.stop();
+                }
+            }
+            DetailsAction::BackToModel => self.active_view = ActiveView::Mesh,
+            DetailsAction::Copy(text) => {
+                ctx.copy_text(text.clone());
+                self.log(LogLevel::Info, format!("Copied \"{text}\""));
+            }
+            DetailsAction::ShowInBrowser => {
+                if let Some(sel) = self.selected.clone() {
+                    // A search filter could hide the row being shown.
+                    self.tree.filter.clear();
+                    self.tree.show_selection(&sel.path, sel.object.is_some());
+                }
+            }
+            DetailsAction::OpenFolder => {
+                if let Some(dir) = self
+                    .selected
+                    .as_ref()
+                    .and_then(|s| s.path.parent())
+                    .map(Path::to_path_buf)
+                {
+                    if let Err(e) = diagnostics::open_folder(&dir) {
+                        self.log(LogLevel::Warn, e);
+                    }
+                }
+            }
+        }
+    }
+
+    fn details_items(&mut self, ui: &mut egui::Ui, actions: &mut Vec<DetailsAction>) {
+        let has_file = self.selected.is_some();
         match &self.active_view {
             ActiveView::Texture(tv) => {
+                if let Some(model) = &tv.back_to {
+                    if ui
+                        .button(format!("⬅ Back to {model}"))
+                        .on_hover_text("Return to the model (Esc)")
+                        .clicked()
+                    {
+                        actions.push(DetailsAction::BackToModel);
+                    }
+                    ui.add_space(4.0);
+                }
                 ui.label(
                     RichText::new(&tv.tex.name)
                         .size(17.0)
                         .strong()
                         .color(theme::text_bright()),
-                );
+                )
+                .context_menu(|ui| {
+                    if ui.button("📋 Copy name").clicked() {
+                        actions.push(DetailsAction::Copy(tv.tex.name.clone()));
+                        ui.close();
+                    }
+                });
                 ui.horizontal(|ui| {
                     theme::badge(ui, "Texture", theme::family_color("Image"));
-                    ui.label(
-                        RichText::new(&tv.tex.source)
-                            .color(theme::text_dim())
-                            .size(11.0),
-                    );
+                    // A map opened from a model is not a file of its own.
+                    let file = has_file && tv.back_to.is_none();
+                    details::source_line(ui, &tv.tex.source, file, actions);
                 });
                 ui.add_space(6.0);
                 egui::Grid::new("tex_stats")
@@ -1722,10 +2109,16 @@ impl ViewerApp {
                     .striped(true)
                     .show(ui, |ui| {
                         ui.label(RichText::new("Dimensions").color(theme::text_dim()));
-                        ui.label(format!("{} × {} px", tv.tex.width, tv.tex.height));
+                        let dims = format!("{} × {} px", tv.tex.width, tv.tex.height);
+                        details::copyable_value(ui, dims.clone(), dims, actions);
                         ui.end_row();
                         ui.label(RichText::new("Format").color(theme::text_dim()));
-                        ui.label(&tv.tex.format);
+                        details::copyable_value(
+                            ui,
+                            tv.tex.format.as_str(),
+                            tv.tex.format.clone(),
+                            actions,
+                        );
                         ui.end_row();
                         ui.label(RichText::new("Mip levels").color(theme::text_dim()));
                         ui.label(tv.tex.mips.len().to_string());
@@ -1742,19 +2135,46 @@ impl ViewerApp {
                 return;
             }
             ActiveView::Audio(av) => {
-                ui.label(
-                    RichText::new(&av.audio.name)
-                        .size(17.0)
-                        .strong()
-                        .color(theme::text_bright()),
-                );
+                let playing = av.playback.is_some();
+                let (resp, ()) = details::clickable_row(ui, "audio_title", true, |ui| {
+                    let icon = if playing { "⏹" } else { "▶" };
+                    ui.label(
+                        RichText::new(format!("{icon} {}", av.audio.name))
+                            .size(17.0)
+                            .strong()
+                            .color(theme::text_bright()),
+                    );
+                });
+                let resp = resp.on_hover_text(if playing {
+                    "Double-click to stop. Right-click for more."
+                } else {
+                    "Double-click to play. Right-click for more."
+                });
+                if resp.double_clicked() {
+                    actions.push(if playing {
+                        DetailsAction::StopAudio
+                    } else {
+                        DetailsAction::PlayAudio
+                    });
+                }
+                resp.context_menu(|ui| {
+                    if playing {
+                        if ui.button("⏹ Stop").clicked() {
+                            actions.push(DetailsAction::StopAudio);
+                            ui.close();
+                        }
+                    } else if ui.button("▶ Play").clicked() {
+                        actions.push(DetailsAction::PlayAudio);
+                        ui.close();
+                    }
+                    if ui.button("📋 Copy name").clicked() {
+                        actions.push(DetailsAction::Copy(av.audio.name.clone()));
+                        ui.close();
+                    }
+                });
                 ui.horizontal(|ui| {
                     theme::badge(ui, "Audio", theme::family_color("Audio"));
-                    ui.label(
-                        RichText::new(&av.audio.source)
-                            .color(theme::text_dim())
-                            .size(11.0),
-                    );
+                    details::source_line(ui, &av.audio.source, has_file, actions);
                 });
                 ui.add_space(6.0);
                 egui::Grid::new("audio_stats")
@@ -1794,11 +2214,7 @@ impl ViewerApp {
                 );
                 ui.horizontal(|ui| {
                     theme::badge(ui, &txt.language, theme::family_color("Config"));
-                    ui.label(
-                        RichText::new(&txt.source)
-                            .color(theme::text_dim())
-                            .size(11.0),
-                    );
+                    details::source_line(ui, &txt.source, has_file, actions);
                 });
                 ui.add_space(6.0);
                 egui::Grid::new("text_stats")
@@ -1836,11 +2252,7 @@ impl ViewerApp {
         );
         ui.horizontal(|ui| {
             theme::badge(ui, mesh.kind.label(), theme::accent_warm());
-            ui.label(
-                RichText::new(&mesh.source)
-                    .color(theme::text_dim())
-                    .size(11.0),
-            );
+            details::source_line(ui, &mesh.source, has_file, actions);
         });
         ui.add_space(6.0);
 
@@ -1853,7 +2265,7 @@ impl ViewerApp {
                     .show(ui, |ui| {
                         let mut row = |k: &str, v: String| {
                             ui.label(RichText::new(k).color(theme::text_dim()));
-                            ui.label(v);
+                            details::copyable_value(ui, v.clone(), v, actions);
                             ui.end_row();
                         };
                         row("Vertices", mesh.positions.len().to_string());
@@ -1930,105 +2342,166 @@ impl ViewerApp {
                         .original_materials
                         .get(i)
                         .is_some_and(|orig| !material_matches(orig, mat));
-                    ui.horizontal(|ui| {
-                        let size = egui::vec2(36.0, 36.0);
-                        match self.thumbnails.get(i).and_then(|t| t.as_ref()) {
-                            Some(tex) => {
-                                ui.add(egui::Image::new((tex.id(), size)).corner_radius(2));
-                            }
-                            None => {
-                                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                                let c = mat.base_color;
-                                ui.painter().rect_filled(
-                                    rect,
-                                    2.0,
-                                    Color32::from_rgb(
-                                        (c[0] * 255.0) as u8,
-                                        (c[1] * 255.0) as u8,
-                                        (c[2] * 255.0) as u8,
-                                    ),
-                                );
-                            }
-                        }
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(&mat.name).color(theme::text_bright()));
-                            let mut flags = Vec::new();
-                            match mat.blend_mode {
-                                unrealizer_core::ir::material::BlendMode::Opaque => {}
-                                unrealizer_core::ir::material::BlendMode::Masked => {
-                                    flags.push(format!("Masked @ {:.2}", mat.alpha_cutoff))
+                    let maps = details::material_maps(mat);
+                    let (resp, ()) =
+                        details::clickable_row(ui, ("material", i), !maps.is_empty(), |ui| {
+                            let size = egui::vec2(36.0, 36.0);
+                            match self.thumbnails.get(i).and_then(|t| t.as_ref()) {
+                                Some(tex) => {
+                                    ui.add(egui::Image::new((tex.id(), size)).corner_radius(2));
                                 }
-                                unrealizer_core::ir::material::BlendMode::Translucent => {
-                                    flags.push("Translucent".into())
-                                }
-                                unrealizer_core::ir::material::BlendMode::Additive => {
-                                    flags.push("Additive".into())
-                                }
-                                unrealizer_core::ir::material::BlendMode::Modulate => {
-                                    flags.push("Modulate".into())
-                                }
-                            }
-                            if mat.unlit {
-                                flags.push("Unlit".into());
-                            }
-                            let detail = match &mat.texture {
-                                Some(t) => format!("Slot {i} · {}×{}", t.width, t.height),
-                                None => format!("Slot {i} · no texture"),
-                            };
-                            let detail = if flags.is_empty() {
-                                detail
-                            } else {
-                                format!("{detail} · {}", flags.join(", "))
-                            };
-                            ui.label(RichText::new(detail).size(11.0).color(theme::text_dim()));
-                            if let Some(summary) =
-                                self.material_summaries.get(i).and_then(|s| s.as_deref())
-                            {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(summary).size(10.5).color(theme::text_dim()),
-                                    )
-                                    .wrap(),
-                                );
-                            }
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .small_button("🎨 Pick…")
-                                    .on_hover_text(
-                                        "Choose a texture, shader, or image for this slot",
-                                    )
-                                    .clicked()
-                                {
-                                    self.material_picker.open_for_slot(
-                                        &ctx,
-                                        i,
-                                        picker_model_path.as_deref(),
+                                None => {
+                                    let (rect, _) =
+                                        ui.allocate_exact_size(size, egui::Sense::hover());
+                                    let c = mat.base_color;
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        2.0,
+                                        Color32::from_rgb(
+                                            (c[0] * 255.0) as u8,
+                                            (c[1] * 255.0) as u8,
+                                            (c[2] * 255.0) as u8,
+                                        ),
                                     );
                                 }
-                                let editing = self.editing_material_slot == Some(i);
-                                if ui.selectable_label(editing, "Edit").clicked() {
-                                    self.editing_material_slot = (!editing).then_some(i);
-                                }
-                                if is_overridden
-                                    && ui
-                                        .small_button("⟲")
-                                        .on_hover_text("Reset this slot to its original material")
-                                        .clicked()
-                                {
-                                    if let Some(orig) = self.original_materials.get(i).cloned() {
-                                        let prev_rev = self.scene.revision();
-                                        self.scene.set_material(0, i, orig);
-                                        self.viewport
-                                            .keep_camera_across_revision(prev_rev, &self.scene);
-                                        if let Some(slot_summary) =
-                                            self.material_summaries.get_mut(i)
-                                        {
-                                            *slot_summary = None;
-                                        }
+                            }
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(&mat.name).color(theme::text_bright()));
+                                let mut flags = Vec::new();
+                                match mat.blend_mode {
+                                    unrealizer_core::ir::material::BlendMode::Opaque => {}
+                                    unrealizer_core::ir::material::BlendMode::Masked => {
+                                        flags.push(format!("Masked @ {:.2}", mat.alpha_cutoff))
                                     }
+                                    unrealizer_core::ir::material::BlendMode::Translucent => {
+                                        flags.push("Translucent".into())
+                                    }
+                                    unrealizer_core::ir::material::BlendMode::Additive => {
+                                        flags.push("Additive".into())
+                                    }
+                                    unrealizer_core::ir::material::BlendMode::Modulate => {
+                                        flags.push("Modulate".into())
+                                    }
+                                }
+                                if mat.unlit {
+                                    flags.push("Unlit".into());
+                                }
+                                let detail = match &mat.texture {
+                                    Some(t) => format!("Slot {i} · {}×{}", t.width, t.height),
+                                    None => format!("Slot {i} · no texture"),
+                                };
+                                let detail = if flags.is_empty() {
+                                    detail
+                                } else {
+                                    format!("{detail} · {}", flags.join(", "))
+                                };
+                                ui.label(RichText::new(detail).size(11.0).color(theme::text_dim()));
+                                if let Some(summary) =
+                                    self.material_summaries.get(i).and_then(|s| s.as_deref())
+                                {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(summary)
+                                                .size(10.5)
+                                                .color(theme::text_dim()),
+                                        )
+                                        .wrap(),
+                                    );
                                 }
                             });
                         });
+                    let resp = resp.on_hover_text(if maps.is_empty() {
+                        "No texture in this slot. Right-click for options."
+                    } else {
+                        "Double-click to view the texture. Right-click for more."
+                    });
+                    if resp.double_clicked() {
+                        if let Some((map, image)) = maps.first() {
+                            actions.push(DetailsAction::ViewImage {
+                                image: image.clone(),
+                                map,
+                                material: mat.name.clone(),
+                            });
+                        }
+                    }
+                    let mut pick_from_menu = false;
+                    let mut reset_from_menu = false;
+                    resp.context_menu(|ui| {
+                        if ui.button("🎨 Pick texture / shader…").clicked() {
+                            pick_from_menu = true;
+                            ui.close();
+                        }
+                        if is_overridden && ui.button("⟲ Reset to original").clicked() {
+                            reset_from_menu = true;
+                            ui.close();
+                        }
+                        if !maps.is_empty() {
+                            ui.separator();
+                        }
+                        for (map, image) in &maps {
+                            let label = format!(
+                                "🖼 View {} ({}×{})",
+                                map.to_lowercase(),
+                                image.width,
+                                image.height
+                            );
+                            if ui.button(label).clicked() {
+                                actions.push(DetailsAction::ViewImage {
+                                    image: image.clone(),
+                                    map,
+                                    material: mat.name.clone(),
+                                });
+                                ui.close();
+                            }
+                        }
+                        if let Some((_, image)) = maps.first() {
+                            if ui.button("💾 Save texture as PNG").clicked() {
+                                actions.push(DetailsAction::SaveImage(image.clone()));
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("📋 Copy material name").clicked() {
+                            actions.push(DetailsAction::Copy(mat.name.clone()));
+                            ui.close();
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.add_space(44.0);
+                        if pick_from_menu
+                            || ui
+                                .small_button("🎨 Pick…")
+                                .on_hover_text("Choose a texture, shader, or image for this slot")
+                                .clicked()
+                        {
+                            self.material_picker.open_for_slot(
+                                &ctx,
+                                i,
+                                picker_model_path.as_deref(),
+                            );
+                        }
+                        let editing = self.editing_material_slot == Some(i);
+                        if ui.selectable_label(editing, "Edit").clicked() {
+                            self.editing_material_slot = (!editing).then_some(i);
+                        }
+                        if is_overridden
+                            && (reset_from_menu
+                                || ui
+                                    .small_button("⟲")
+                                    .on_hover_text("Reset this slot to its original material")
+                                    .clicked())
+                        {
+                            if let Some(orig) = self.original_materials.get(i).cloned() {
+                                let prev_rev = self.scene.revision();
+                                self.scene.set_material(0, i, orig);
+                                self.viewport
+                                    .keep_camera_across_revision(prev_rev, &self.scene);
+                                if let Some(slot_summary) = self.material_summaries.get_mut(i) {
+                                    *slot_summary = None;
+                                }
+                            }
+                        }
                     });
 
                     if self.editing_material_slot == Some(i) {
@@ -2159,6 +2632,34 @@ impl ViewerApp {
                         .size(11.0)
                         .color(theme::text_dim()),
                     );
+                    if let Some(path) = self.selected.as_ref().map(|s| s.path.clone()) {
+                        if self.missing_skins.as_ref().map(|m| &m.0) != Some(&path) {
+                            let (game, names) = loaders::missing_material_packages(&path);
+                            self.missing_skins = Some((path, game, names));
+                        }
+                    }
+                    if let Some((_, game, names)) = &self.missing_skins {
+                        if !names.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "It may be in one of these. Find them on Unreal Archive:",
+                                )
+                                .size(11.0)
+                                .color(theme::text_dim()),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                for name in names {
+                                    let url = unrealizer_core::games::unreal_archive::package_url(
+                                        *game, name,
+                                    );
+                                    ui.hyperlink_to(name, &url).on_hover_text(format!(
+                                        "Open {url}\nPut the package in the game's Textures \
+                                         folder or beside this file, then open it again."
+                                    ));
+                                }
+                            });
+                        }
+                    }
                 }
             });
 
@@ -2186,9 +2687,23 @@ impl ViewerApp {
                         if shown > 2000 || depth > 256 {
                             break;
                         }
-                        ui.horizontal(|ui| {
+                        let bone = &mesh.bones[i];
+                        let (resp, ()) = details::clickable_row(ui, ("bone", i), false, |ui| {
                             ui.add_space(depth as f32 * 10.0);
-                            ui.label(RichText::new(format!("• {}", mesh.bones[i].name)).size(12.0));
+                            ui.label(RichText::new(format!("• {}", bone.name)).size(12.0));
+                        });
+                        let parent = bone
+                            .parent
+                            .and_then(|p| mesh.bones.get(p))
+                            .map_or("none (root)".to_string(), |p| p.name.clone());
+                        resp.on_hover_text(format!(
+                            "Bone {i} · parent: {parent}\nRight-click to copy its name."
+                        ))
+                        .context_menu(|ui| {
+                            if ui.button("📋 Copy bone name").clicked() {
+                                actions.push(DetailsAction::Copy(bone.name.clone()));
+                                ui.close();
+                            }
                         });
                         for &c in children[i].iter().rev() {
                             stack.push((c, depth + 1));
@@ -2205,17 +2720,36 @@ impl ViewerApp {
                         for (i, a) in skin.animations.iter().enumerate() {
                             let playing = self.player.current == Some(i);
                             let label = format!("▶ {}  ({:.1}s)", a.name, a.duration);
-                            if ui
+                            let resp = ui
                                 .selectable_label(playing, RichText::new(label).size(12.0))
-                                .clicked()
-                            {
-                                self.player.play(i);
+                                .on_hover_text("Click to play. Right-click for more.");
+                            if resp.clicked() {
+                                actions.push(DetailsAction::PlayAnimation(i));
                             }
+                            resp.context_menu(|ui| {
+                                if ui.button("▶ Play").clicked() {
+                                    actions.push(DetailsAction::PlayAnimation(i));
+                                    ui.close();
+                                }
+                                if ui.button("📋 Copy name").clicked() {
+                                    actions.push(DetailsAction::Copy(a.name.clone()));
+                                    ui.close();
+                                }
+                            });
                         }
                     }
                     None => {
                         for name in &mesh.animation_names {
-                            ui.label(RichText::new(format!("▶ {name}")).size(12.0));
+                            details::copyable_value(
+                                ui,
+                                RichText::new(format!("▶ {name}")).size(12.0),
+                                name.clone(),
+                                actions,
+                            )
+                            .on_hover_text(
+                                "This model's animations are listed but not playable here. \
+                                 Right-click to copy the name.",
+                            );
                         }
                     }
                 });
@@ -2224,6 +2758,7 @@ impl ViewerApp {
 
     fn output_log(&mut self, ui: &mut egui::Ui) {
         let mut want_report = false;
+        let mut open_folder: Option<PathBuf> = None;
         egui::Panel::bottom("output_log")
             .resizable(true)
             .default_size(120.0)
@@ -2264,21 +2799,54 @@ impl ViewerApp {
                                         LogLevel::Warn => ("Warning", theme::warn()),
                                         LogLevel::Error => ("Error", theme::error()),
                                     };
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "[{:>7.2}] LogUnrealizer: {tag}: {}",
-                                            line.at, line.text
-                                        ))
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(color),
-                                    );
+                                    let text = RichText::new(format!(
+                                        "[{:>7.2}] LogUnrealizer: {tag}: {}",
+                                        line.at, line.text
+                                    ))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(color);
+                                    let Some(saved) = &line.saved else {
+                                        ui.label(text);
+                                        continue;
+                                    };
+                                    let r = ui
+                                        .add(egui::Label::new(text).sense(egui::Sense::click()))
+                                        .on_hover_text(
+                                            "Double-click to open the folder. Right-click for more.",
+                                        );
+                                    if r.double_clicked() {
+                                        open_folder = Some(saved.folder());
+                                    }
+                                    r.context_menu(|ui| {
+                                        if ui.button("📂 Open folder").clicked() {
+                                            open_folder = Some(saved.folder());
+                                            ui.close();
+                                        }
+                                        if ui.button("📋 Copy path").clicked() {
+                                            ui.ctx().copy_text(saved.path.display().to_string());
+                                            ui.close();
+                                        }
+                                    });
+                                    if let Some(next) = saved.next {
+                                        ui.label(
+                                            RichText::new(format!("           {next}"))
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(theme::accent_warm()),
+                                        );
+                                    }
                                 }
                             });
                     });
             });
         if want_report {
             self.open_report();
+        }
+        if let Some(dir) = open_folder {
+            if let Err(e) = diagnostics::open_folder(&dir) {
+                self.log(LogLevel::Warn, e);
+            }
         }
     }
 
@@ -2331,6 +2899,17 @@ impl ViewerApp {
             });
     }
 
+    /// Keep the Content Browser's folder for the next start.
+    fn remember_folder(&mut self) {
+        let Some(root) = self.tree.root() else {
+            return;
+        };
+        if self.prefs.last_folder.as_deref() != Some(root) && root.is_dir() {
+            self.prefs.last_folder = Some(root.to_path_buf());
+            self.prefs.save();
+        }
+    }
+
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -2365,8 +2944,48 @@ impl ViewerApp {
 }
 
 impl eframe::App for ViewerApp {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.poll_bridge(ctx, frame);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if let Some(n) = self.smoke_frames {
+            ctx.request_repaint();
+            if self.viewport.rendered_frames() >= n {
+                tracing::info!(
+                    "Smoke test passed: {n} frames rendered on {}",
+                    self.gpu_adapter
+                );
+                self.smoke_frames = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        // Esc steps back one level: a dialog closes itself (see its window),
+        // otherwise the texture view returns to its model, Photo Mode returns
+        // to the Details panel, and the Map Builder drops its selection.
+        let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && ctx.memory(|m| m.focused().is_none())
+            && !egui::Popup::is_any_open(&ctx)
+            && !self.report.open
+            && !self.print.open
+            && !self.palette.open
+            && !self.material_picker.open
+            && self.workspace == Workspace::Viewer;
+        if esc {
+            match &self.active_view {
+                ActiveView::Texture(tv) if tv.back_to.is_some() => {
+                    self.active_view = ActiveView::Mesh;
+                }
+                ActiveView::Mesh if self.right_tab == RightTab::Photo => {
+                    self.right_tab = RightTab::Details;
+                }
+                ActiveView::Mesh if self.right_tab == RightTab::Map => {
+                    self.map_builder.deselect();
+                }
+                _ => {}
+            }
+        }
         self.poll_loads(&ctx);
         let picker_events = self.material_picker.poll(&ctx);
         self.handle_material_picker_events(picker_events);
@@ -2383,8 +3002,11 @@ impl eframe::App for ViewerApp {
             .sync(&mut self.scene, &mut self.player, &mut self.viewport);
         self.photo_events(events);
         self.handle_dropped_files(&ctx);
+        self.remember_folder();
 
+        self.dispatch_shortcuts(&ctx);
         self.menu_bar(ui);
+        self.palette_window(&ctx);
         self.report_window(&ctx);
         if self.workspace == Workspace::Script {
             egui::CentralPanel::no_frame().show(ui, |ui| self.script.ui(ui));
@@ -2395,12 +3017,17 @@ impl eframe::App for ViewerApp {
         self.details(ui, frame);
         self.output_log(ui);
 
-        let mut logs: Vec<(LogLevel, String)> = Vec::new();
+        let mut logs: Vec<ViewLog> = Vec::new();
         let mut open_in_script: Option<PathBuf> = None;
+        let mut back_to_model = false;
         let mut proceed_pending = false;
         let mut apply_to_slot: Option<usize> = None;
         let model_slots = self.model_slot_names();
-        let can_apply_texture = self.selected.is_some() && !model_slots.is_empty();
+        let can_apply_texture = matches!(
+            &self.active_view,
+            ActiveView::Texture(tv) if tv.back_to.is_none()
+        ) && self.selected.is_some()
+            && !model_slots.is_empty();
 
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::new().fill(theme::bg_deep()))
@@ -2456,6 +3083,7 @@ impl eframe::App for ViewerApp {
                         &ctx,
                         tv,
                         &mut logs,
+                        &mut back_to_model,
                         if can_apply_texture { &model_slots } else { &[] },
                     );
                 }
@@ -2476,8 +3104,11 @@ impl eframe::App for ViewerApp {
                 }
             });
 
-        for (lvl, msg) in logs {
-            self.log(lvl, msg);
+        for item in logs {
+            match item {
+                ViewLog::Line(lvl, msg) => self.log(lvl, msg),
+                ViewLog::Saved(saved) => self.log_saved(saved),
+            }
         }
         if let Some(slot) = apply_to_slot {
             if let Some(req) = self.selected.clone() {
@@ -2490,6 +3121,9 @@ impl eframe::App for ViewerApp {
             if let Some(req) = self.pending_load.take() {
                 self.spawn_load(&ctx, req);
             }
+        }
+        if back_to_model {
+            self.active_view = ActiveView::Mesh;
         }
         if let Some(p) = open_in_script {
             self.workspace = Workspace::Script;
@@ -2511,7 +3145,8 @@ fn draw_texture_view(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
     tv: &mut TextureViewState,
-    logs: &mut Vec<(LogLevel, String)>,
+    logs: &mut Vec<ViewLog>,
+    go_back: &mut bool,
     model_slots: &[String],
 ) -> Option<usize> {
     let mut apply_to_slot = None;
@@ -2519,6 +3154,16 @@ fn draw_texture_view(
     theme::header_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
+            if let Some(mesh) = &tv.back_to {
+                if ui
+                    .button(format!("⬅ {mesh}"))
+                    .on_hover_text("Back to the model (Esc)")
+                    .clicked()
+                {
+                    *go_back = true;
+                }
+                ui.separator();
+            }
             ui.label(
                 RichText::new(&tv.tex.name)
                     .strong()
@@ -2530,7 +3175,7 @@ fn draw_texture_view(
                     for (i, name) in model_slots.iter().enumerate() {
                         if ui.button(format!("Slot {i} ({name})")).clicked() {
                             apply_to_slot = Some(i);
-                            ui.close_kind(egui::UiKind::Menu);
+                            ui.close();
                         }
                     }
                 });
@@ -2579,37 +3224,13 @@ fn draw_texture_view(
                     });
             }
             ui.separator();
-            if ui.button("💾 Save PNG").clicked() {
+            if ui
+                .button("💾 Save PNG")
+                .on_hover_text("Save this mip to the exports folder")
+                .clicked()
+            {
                 if let Some(img) = tv.tex.mips.get(tv.mip) {
-                    let clean: String = tv
-                        .tex
-                        .name
-                        .chars()
-                        .map(|c| {
-                            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                                c
-                            } else {
-                                '_'
-                            }
-                        })
-                        .collect();
-                    let stem = if clean.is_empty() {
-                        "texture"
-                    } else {
-                        clean.as_str()
-                    };
-                    let dest = std::env::current_dir()
-                        .unwrap_or_else(|_| std::env::temp_dir())
-                        .join(format!("{stem}.png"));
-                    match image::RgbaImage::from_raw(img.width, img.height, img.pixels.clone()) {
-                        Some(buf) => match buf.save(&dest) {
-                            Ok(()) => {
-                                logs.push((LogLevel::Ok, format!("Saved {}", dest.display())))
-                            }
-                            Err(e) => logs.push((LogLevel::Error, format!("Save PNG failed: {e}"))),
-                        },
-                        None => logs.push((LogLevel::Error, "Invalid RGBA buffer size".into())),
-                    }
+                    logs.push(save_image_png(&tv.tex.name, img).into());
                 }
             }
         });
@@ -2704,6 +3325,24 @@ fn draw_texture_view(
     apply_to_slot
 }
 
+fn opt_arc_eq(a: &Option<Arc<ViewImage>>, b: &Option<Arc<ViewImage>>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn surface_matches(a: &Surface, b: &Surface) -> bool {
+    a.roughness == b.roughness
+        && a.metallic == b.metallic
+        && a.emissive == b.emissive
+        && opt_arc_eq(&a.metal_rough_map, &b.metal_rough_map)
+        && opt_arc_eq(&a.emissive_map, &b.emissive_map)
+        && opt_arc_eq(&a.reflection, &b.reflection)
+        && opt_arc_eq(&a.reflection_mask, &b.reflection_mask)
+}
+
 fn material_matches(a: &ViewMaterial, b: &ViewMaterial) -> bool {
     a.name == b.name
         && a.base_color == b.base_color
@@ -2712,18 +3351,46 @@ fn material_matches(a: &ViewMaterial, b: &ViewMaterial) -> bool {
         && a.alpha_cutoff == b.alpha_cutoff
         && a.unlit == b.unlit
         && a.one_sided == b.one_sided
-        && match (&a.texture, &b.texture) {
-            (Some(x), Some(y)) => Arc::ptr_eq(x, y),
-            (None, None) => true,
-            _ => false,
-        }
+        && opt_arc_eq(&a.texture, &b.texture)
+        && opt_arc_eq(&a.normal_map, &b.normal_map)
+        && surface_matches(&a.surface, &b.surface)
 }
 
-fn draw_audio_view(
-    ui: &mut egui::Ui,
-    av: &mut AudioViewState,
-    logs: &mut Vec<(LogLevel, String)>,
-) -> bool {
+/// Save an image as PNG in the exports folder; the log line to show.
+fn save_image_png(name: &str, img: &ViewImage) -> Result<crate::saved::Saved, String> {
+    let clean: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem = if clean.is_empty() {
+        "texture"
+    } else {
+        clean.as_str()
+    };
+    let dest = crate::prefs::user_output_dir("exports").join(format!("{stem}.png"));
+    if let Some(dir) = dest.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    match image::RgbaImage::from_raw(img.width, img.height, img.pixels.clone()) {
+        Some(buf) => match buf.save(&dest) {
+            Ok(()) => Ok(crate::saved::Saved::new(
+                format!("Saved {}", dest.display()),
+                dest.clone(),
+            )
+            .next(crate::saved::NEXT_TEXTURE)),
+            Err(e) => Err(format!("Save PNG failed: {e}")),
+        },
+        None => Err("Invalid RGBA buffer size".into()),
+    }
+}
+
+fn draw_audio_view(ui: &mut egui::Ui, av: &mut AudioViewState, logs: &mut Vec<ViewLog>) -> bool {
     let playing = av.is_playing();
     theme::header_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -2741,7 +3408,7 @@ fn draw_audio_view(
                 }
             } else if ui.button("▶ Play").clicked() {
                 if let Err(e) = av.play() {
-                    logs.push((LogLevel::Warn, e));
+                    logs.push(ViewLog::Line(LogLevel::Warn, e));
                 }
             }
             if ui.button("💾 Save Audio").clicked() {
@@ -2767,12 +3434,19 @@ fn draw_audio_view(
                 } else {
                     av.audio.extension.as_str()
                 };
-                let dest = std::env::current_dir()
-                    .unwrap_or_else(|_| std::env::temp_dir())
-                    .join(format!("{stem}.{ext}"));
+                let dest = crate::prefs::user_output_dir("exports").join(format!("{stem}.{ext}"));
+                if let Some(dir) = dest.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
                 match std::fs::write(&dest, &av.audio.bytes) {
-                    Ok(()) => logs.push((LogLevel::Ok, format!("Saved {}", dest.display()))),
-                    Err(e) => logs.push((LogLevel::Error, format!("Save audio failed: {e}"))),
+                    Ok(()) => logs.push(ViewLog::Saved(
+                        crate::saved::Saved::new(format!("Saved {}", dest.display()), dest.clone())
+                            .next(crate::saved::NEXT_SOUND),
+                    )),
+                    Err(e) => logs.push(ViewLog::Line(
+                        LogLevel::Error,
+                        format!("Save audio failed: {e}"),
+                    )),
                 }
             }
         });
@@ -2858,7 +3532,7 @@ fn draw_text_view(
     ctx: &egui::Context,
     txt: &mut ViewText,
     pending_load: &mut Option<LoadRequest>,
-    logs: &mut Vec<(LogLevel, String)>,
+    logs: &mut Vec<ViewLog>,
     open_in_script: &mut Option<PathBuf>,
 ) -> bool {
     let dirty = txt.text != txt.saved;
@@ -2915,11 +3589,14 @@ fn draw_text_view(
             match write_atomic(p, txt.text.as_bytes()) {
                 Ok(()) => {
                     txt.saved = txt.text.clone();
-                    logs.push((LogLevel::Ok, format!("Saved {}", p.display())));
+                    logs.push(ViewLog::Line(
+                        LogLevel::Ok,
+                        format!("Saved {}", p.display()),
+                    ));
                 }
                 Err(e) => {
                     proceed_pending = false;
-                    logs.push((LogLevel::Error, format!("Save failed: {e}")));
+                    logs.push(ViewLog::Line(LogLevel::Error, format!("Save failed: {e}")));
                 }
             }
         }
@@ -2957,12 +3634,63 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-fn default_folder() -> PathBuf {
+/// Where the Content Browser starts: the repo's test assets when run from a
+/// checkout, else the folder used last time, else the working folder when
+/// it was started from a terminal, else the home folder.
+fn default_folder(last: Option<&Path>) -> PathBuf {
     let cwd = std::env::current_dir().unwrap_or_default();
     let assets = cwd.join("test-assets");
     if assets.is_dir() {
-        assets
-    } else {
-        cwd
+        return assets;
+    }
+    if let Some(last) = last.filter(|p| p.is_dir()) {
+        return last.to_path_buf();
+    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf));
+    match crate::prefs::home_dir() {
+        Some(home) if started_from_menu(&cwd, exe_dir.as_deref()) => home,
+        _ => cwd,
+    }
+}
+
+/// A Start menu or desktop shortcut starts the viewer in its own install
+/// folder, the drive root or System32, none of which hold anything to open.
+fn started_from_menu(cwd: &Path, exe_dir: Option<&Path>) -> bool {
+    cwd.as_os_str().is_empty()
+        || cwd.parent().is_none()
+        || exe_dir == Some(cwd)
+        || cwd
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("system32"))
+}
+
+#[cfg(test)]
+mod start_folder_tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_folders_count_as_started_from_menu() {
+        let install = Path::new("/opt/unrealizer/bin");
+        assert!(started_from_menu(install, Some(install)));
+        assert!(started_from_menu(Path::new("/"), None));
+        assert!(started_from_menu(Path::new(""), None));
+        assert!(started_from_menu(
+            Path::new("/c/Windows/System32"),
+            Some(install)
+        ));
+        assert!(!started_from_menu(
+            Path::new("/home/me/mods"),
+            Some(install)
+        ));
+    }
+
+    #[test]
+    fn last_folder_wins_when_it_still_exists() {
+        let dir = std::env::temp_dir();
+        assert_eq!(default_folder(Some(&dir)), dir);
+        let gone = dir.join("unrealizer-no-such-folder-9f2c");
+        assert_ne!(default_folder(Some(&gone)), gone);
     }
 }

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! 3ds Max ASCII Scene Export (`.ase`): the static mesh source format
 //! UT2003/UT2004's UnrealEd and `#exec STATICMESH IMPORT` read.
 //!

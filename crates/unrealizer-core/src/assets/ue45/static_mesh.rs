@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Cooked UE4/UE5 `StaticMesh`: the first LOD that has geometry, as an
 //! [`IrSkeletalMesh`] with no bones (CUE4Parse `UStaticMesh.cs`,
 //! `FStaticMeshRenderData.cs`, `FStaticMeshLODResources.cs`).

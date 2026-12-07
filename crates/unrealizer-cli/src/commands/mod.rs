@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 pub mod batch;
 pub mod browse;
 pub mod build_map;
@@ -11,6 +13,7 @@ pub mod export_texture;
 pub mod games;
 pub mod info;
 pub mod list;
+pub mod mcp;
 pub mod mix;
 pub mod mix_weapon;
 pub mod pack_sound;

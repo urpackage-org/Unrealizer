@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Archive readers: UE4/UE5 `.pak` (v1-v11) and IoStore `.utoc`/`.ucas`,
 //! plus UMOD installers.
 

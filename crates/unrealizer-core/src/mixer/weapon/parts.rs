@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Splitting a weapon mesh into parts (stock, body, barrel, scope, grip,
 //! magazine, and the arms that 1st-person meshes carry) and finding where
 //! each part attaches.

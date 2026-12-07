@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! The 3D viewport widget: camera input, toolbar, axis gizmo.
 //!
 //! Self-contained so other tools (the character part mixer) can embed a
@@ -8,9 +10,7 @@ use glam::Vec3;
 
 use crate::camera::{unreal_to_render, OrbitCamera};
 use crate::prefs::{LookUpdate, ViewerPrefs};
-use crate::render::{
-    is_light_background, BackdropPreset, RenderOptions, ViewMode, ViewportRenderer,
-};
+use crate::render::{BackdropPreset, RenderOptions, ViewMode, ViewportRenderer};
 use crate::scene::Scene;
 use crate::theme;
 
@@ -23,14 +23,88 @@ pub struct Viewport {
     pub keep_camera: bool,
     renderer: Option<ViewportRenderer>,
     framed_revision: Option<u64>,
+    rendered_frames: u64,
 }
 
 impl Viewport {
+    /// How many frames the 3D view has rendered (the startup smoke test reads this).
+    pub fn rendered_frames(&self) -> u64 {
+        self.rendered_frames
+    }
+
     /// Frame the scene (UE "F").
     pub fn frame_scene(&mut self, scene: &Scene) {
-        if let Some((lo, hi)) = scene.bounds() {
+        if let Some((lo, hi)) = scene.frame_bounds() {
             self.camera.frame(lo, hi);
         }
+    }
+
+    /// Record `scene`'s current revision as already framed so subsequent renders keep the camera.
+    pub fn mark_framed(&mut self, scene: &Scene) {
+        self.framed_revision = Some(scene.revision());
+    }
+
+    /// Capture the current scene using the viewport's active camera and render options into PNG bytes.
+    pub fn capture_png(
+        &mut self,
+        frame: &eframe::Frame,
+        scene: &Scene,
+        size: [u32; 2],
+        transparent: bool,
+    ) -> anyhow::Result<Vec<u8>> {
+        use image::ImageEncoder as _;
+
+        if scene.models().is_empty() {
+            anyhow::bail!("viewport is empty; open a 3D model before capturing a screenshot");
+        }
+        let Some(state) = frame.wgpu_render_state() else {
+            anyhow::bail!("GPU render state unavailable (headless or no active window)");
+        };
+        let w = size[0].clamp(64, 4096);
+        let h = size[1].clamp(64, 4096);
+        const MAX_CAPTURE_PIXELS: u64 = 4_194_304;
+        if (w as u64) * (h as u64) > MAX_CAPTURE_PIXELS {
+            anyhow::bail!(
+                "requested screenshot size {w}×{h} exceeds {MAX_CAPTURE_PIXELS} pixel limit (try 2048×2048 or smaller)"
+            );
+        }
+        if self.framed_revision != Some(scene.revision()) && !self.keep_camera {
+            self.frame_scene(scene);
+            self.framed_revision = Some(scene.revision());
+        }
+        let renderer = self
+            .renderer
+            .get_or_insert_with(|| ViewportRenderer::new(&state.device, &state.queue));
+        let mut capture = renderer.capture_with_alpha(
+            &state.device,
+            &state.queue,
+            scene,
+            &self.camera,
+            &self.options,
+            [w, h],
+            if transparent { 0.0 } else { 1.0 },
+        );
+        for px in capture.pixels.chunks_mut(4) {
+            if !transparent {
+                px[3] = 255;
+            } else {
+                let a = px[3];
+                if a > 0 && a < 255 {
+                    let a32 = a as u32;
+                    for c in &mut px[..3] {
+                        *c = ((*c as u32 * 255 + a32 / 2) / a32).min(255) as u8;
+                    }
+                }
+            }
+        }
+        let mut png_bytes = Vec::new();
+        let encoder = image::codecs::png::PngEncoder::new_with_quality(
+            &mut png_bytes,
+            image::codecs::png::CompressionType::Fast,
+            image::codecs::png::FilterType::Sub,
+        );
+        encoder.write_image(&capture.pixels, w, h, image::ExtendedColorType::Rgba8)?;
+        Ok(png_bytes)
     }
 
     /// Record the scene's updated revision as already framed if `prev_rev`
@@ -58,7 +132,7 @@ impl Viewport {
         let mut out = LookUpdate::default();
         ui.horizontal_wrapped(|ui| {
             let prev_mode = self.options.mode;
-            egui::ComboBox::from_id_salt("view_mode")
+            let combo = egui::ComboBox::from_id_salt("view_mode")
                 .selected_text(format!("💡 {}", self.options.mode.label()))
                 .width(135.0)
                 .show_ui(ui, |ui| {
@@ -66,6 +140,7 @@ impl Viewport {
                         ui.selectable_value(&mut self.options.mode, mode, mode.label());
                     }
                 });
+            name_combo(&combo.response, "Shading");
             if self.options.mode != prev_mode {
                 if let Some(p) = &mut prefs {
                     p.view_mode = self.options.mode;
@@ -77,7 +152,7 @@ impl Viewport {
             if let Some(p) = &mut prefs {
                 ui.separator();
                 let prev_bg = p.backdrop;
-                egui::ComboBox::from_id_salt("backdrop_preset")
+                let combo = egui::ComboBox::from_id_salt("backdrop_preset")
                     .selected_text(format!("🖼 {}", p.backdrop.label()))
                     .width(145.0)
                     .show_ui(ui, |ui| {
@@ -85,6 +160,7 @@ impl Viewport {
                             ui.selectable_value(&mut p.backdrop, preset, preset.label());
                         }
                     });
+                name_combo(&combo.response, "Backdrop");
                 if p.backdrop != prev_bg {
                     out.changed = true;
                     out.commit = true;
@@ -158,10 +234,15 @@ impl Viewport {
         let painter = ui.painter_at(rect);
         match frame.wgpu_render_state() {
             Some(state) if size[0] > 0 && size[1] > 0 => {
+                if self.rendered_frames == 3 && crate::gpu_guard::smoke_lose_device() {
+                    tracing::warn!("Smoke test: destroying the GPU device on purpose");
+                    state.device.destroy();
+                }
                 let renderer = self
                     .renderer
                     .get_or_insert_with(|| ViewportRenderer::new(&state.device, &state.queue));
                 let tex = renderer.render(state, scene, &self.camera, &self.options, size);
+                self.rendered_frames += 1;
                 painter.image(
                     tex,
                     rect,
@@ -174,27 +255,31 @@ impl Viewport {
             }
         }
 
-        let overlay_ink = if is_light_background(self.options.background) {
-            Color32::from_rgb(0x18, 0x1C, 0x24)
-        } else {
-            Color32::from_rgb(0xD8, 0xDF, 0xEB)
+        // Overlay text sits on a dark backing plate so it stays readable
+        // over the grid and any backdrop, light or dark.
+        let plate = Color32::from_rgba_unmultiplied(0x10, 0x12, 0x18, 0xB8);
+        let plate_ink = Color32::from_rgb(0xD8, 0xDF, 0xEB);
+        let plated = |pos: Pos2, align: Align2, text: &str, size: f32| {
+            let galley =
+                painter.layout_no_wrap(text.to_owned(), FontId::proportional(size), plate_ink);
+            let r = align.anchor_size(pos, galley.size());
+            painter.rect_filled(r.expand2(Vec2::new(8.0, 4.0)), 4.0, plate);
+            painter.galley(r.min, galley, plate_ink);
         };
         if scene.models().is_empty() {
-            painter.text(
+            plated(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                "Pick a mesh in the Content Browser, or drop a package / .gltf here",
-                FontId::proportional(14.0),
-                overlay_ink,
+                "Double-click a character, weapon or map in the Content Browser, or drop a game file / .gltf here",
+                14.0,
             );
         }
         self.draw_axis_gizmo(&painter, rect);
-        painter.text(
-            rect.right_bottom() + Vec2::new(-10.0, -8.0),
+        plated(
+            rect.right_bottom() + Vec2::new(-14.0, -10.0),
             Align2::RIGHT_BOTTOM,
             "LMB orbit · RMB/MMB pan · RMB+WASD fly · wheel zoom · F frame",
-            FontId::proportional(11.0),
-            overlay_ink,
+            11.0,
         );
     }
 
@@ -272,4 +357,17 @@ impl Viewport {
             );
         }
     }
+}
+
+/// Give a combo box without a visible label a name for screen readers and
+/// the scripted UI tests, and say what it picks on hover.
+pub(crate) fn name_combo(response: &egui::Response, name: &str) {
+    name_widget(response, egui::Role::ComboBox, name);
+    response.clone().on_hover_text(name);
+}
+
+/// Give a widget without a visible label a name for screen readers and
+/// the scripted UI tests.
+pub(crate) fn name_widget(response: &egui::Response, kind: egui::Role, name: &str) {
+    response.widget_info(|| egui::WidgetInfo::labeled(kind, response.enabled(), name));
 }

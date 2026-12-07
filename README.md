@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/urpackage-org/Unrealizer/releases"><img src="https://img.shields.io/badge/release-v0.3.10-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="Release v0.3.10"></a>
+  <a href="https://github.com/urpackage-org/Unrealizer/releases"><img src="https://img.shields.io/badge/release-v0.3.13-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="Release v0.3.13"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="GPL-3.0 License"></a>
   <a href="docs/games.md"><img src="https://img.shields.io/badge/engines-UE1%20%C2%B7%20UE2%20%C2%B7%20UE3%20%C2%B7%20UE4%20%C2%B7%20UE5%20%2B%20Consoles-22120C?style=for-the-badge&amp;labelColor=090808&amp;color=FFB61C" alt="Engines UE1 UE2 UE3 UE4 UE5 + Consoles"></a>
   <a href="https://github.com/urpackage-org/Unrealizer/releases"><img src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20Linux-22120C?style=for-the-badge&amp;labelColor=090808&amp;color=969CA6" alt="Windows and Linux"></a>
@@ -15,7 +15,7 @@
   <a href="https://gamebanana.com/members/808304"><img src="https://img.shields.io/badge/GameBanana-urPackage-FFB61C?style=flat-square&amp;labelColor=19100B" alt="GameBanana"></a>
   <a href="https://www.youtube.com/@urPackage"><img src="https://img.shields.io/badge/YouTube-%40urPackage-FFB61C?style=flat-square&amp;labelColor=19100B" alt="YouTube"></a>
   <a href="https://steamcommunity.com/id/urpackage"><img src="https://img.shields.io/badge/Steam-urPackage-FFB61C?style=flat-square&amp;labelColor=19100B" alt="Steam"></a>
-  <a href="https://urpackage.github.io/"><img src="https://img.shields.io/badge/Mod%20Hub-urpackage.github.io-FFDE80?style=flat-square&amp;labelColor=19100B" alt="Mod Hub"></a>
+  <a href="https://urpackage.net/"><img src="https://img.shields.io/badge/Mod%20Hub-urpackage.net-FFDE80?style=flat-square&amp;labelColor=19100B" alt="Mod Hub"></a>
 </p>
 
 ## Built for the Unreal community
@@ -24,9 +24,15 @@ I made Unrealizer for the Unreal community so players, modders, and modelers can
 
 My favorite part is the **Character and Weapon Mixer**. You can take a head from one character, arms from another, or combine weapon barrels, stocks, and projectiles across Unreal games right inside the 3D viewer. Mixes save to tiny `.recipe.json` files that hold only package paths and part picks (`unrealizer recipe check`), so anyone can share cool builds without posting copyrighted game files. I cannot wait to see what the community creates and shares with each other.
 
-New here? Start with the [quick start](docs/quick-start.md), check the [wiki](docs/wiki/README.md), or jump into the [3D viewer guide](docs/viewer/README.md).
+New here? The [user guide](docs/guide/README.md) walks through everything step by step, with screenshots, starting from install. For a short version, read the [quick start](docs/quick-start.md); for answers to specific questions, the [wiki](docs/wiki/README.md).
 
-**Watch & Download:** [YouTube Walkthrough (3:17)](https://youtu.be/OVXuEYosCtg) · [GitHub Releases](https://github.com/urpackage-org/Unrealizer/releases/tag/v0.3.10) · [Nexus Mods](https://www.nexusmods.com/unrealtournament2004/mods/2516) · [ModDB](https://www.moddb.com/games/unreal-tournament-2004/downloads/unrealizer-v010) · [GameBanana](https://gamebanana.com/tools/25223) · [urPackage Mod Hub](https://urpackage.github.io/)
+### A note on AI
+
+AI was used to help build Unrealizer and write the code. I designed what the program does, and I plan to keep maintaining it.
+
+Starting in v0.3.13, you can plug Unrealizer into an AI assistant if you want, or ignore AI completely and just run the 3D viewer and commands yourself. Everything runs locally either way, and you can turn off the live viewer bridge with `--no-bridge`.
+
+**Watch & Download:** [YouTube Walkthrough (3:17)](https://youtu.be/OVXuEYosCtg) · [GitHub Releases](https://github.com/urpackage-org/Unrealizer/releases/tag/v0.3.13) · [Nexus Mods](https://www.nexusmods.com/unrealtournament2004/mods/2516) · [ModDB](https://www.moddb.com/games/unreal-tournament-2004/downloads/unrealizer-v010) · [GameBanana](https://gamebanana.com/tools/25223) · [urPackage Mod Hub](https://urpackage.net/)
 
 ---
 
@@ -35,19 +41,19 @@ New here? Start with the [quick start](docs/quick-start.md), check the [wiki](do
 <table>
   <tr>
     <td width="50%" valign="top">
-      <a href="docs/viewer/content-tree.png"><img src="docs/viewer/content-tree.png" alt="Unrealizer 3D Viewer and Content Browser showing MercFemaleA with skeleton overlay" width="100%"></a>
+      <a href="docs/viewer/content-tree.png"><img src="docs/viewer/content-tree.png" alt="Unrealizer 3D Viewer and Content Browser showing MercFemaleB with skeleton overlay" width="100%"></a>
       <br><strong>3D Asset Browser &amp; Skeleton Inspector</strong><br>
       <sub>Scan installs and inspect meshes, animations, bones, and materials side by side.</sub>
     </td>
     <td width="50%" valign="top">
-      <a href="docs/viewer/character-builder.png"><img src="docs/viewer/character-builder.png" alt="Unrealizer Character Builder swapping head and arm parts between UT2004 characters" width="100%"></a>
+      <a href="docs/viewer/character-builder.png"><img src="docs/viewer/character-builder.png" alt="Corrupt Merc preset mixing UT2004 MercMaleA with UT3 Welding Robot parts" width="100%"></a>
       <br><strong>Character Part Mixer</strong><br>
       <sub>Mix heads, torsos, arms, hands, legs, and feet across packages, then export glTF or recipes (<a href="docs/character-mixer.md">guide</a>).</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="docs/viewer/weapon-builder.png"><img src="docs/viewer/weapon-builder.png" alt="Unrealizer Weapon Builder combining UE1 weapon parts and custom projectiles" width="100%"></a>
+      <a href="docs/viewer/weapon-builder.png"><img src="docs/viewer/weapon-builder.png" alt="Eightball Minigun preset combining UT99, UT2004 and UT3 weapon parts" width="100%"></a>
       <br><strong>Weapon &amp; Projectile Mixer</strong><br>
       <sub>Swap bodies, barrels, stocks, and grips, attach custom projectiles, and tune fire modes (<a href="docs/weapon-mixer.md">guide</a>).</sub>
     </td>
@@ -59,9 +65,9 @@ New here? Start with the [quick start](docs/quick-start.md), check the [wiki](do
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="docs/viewer/photo-mode.png"><img src="docs/viewer/photo-mode.png" alt="Unrealizer Photo Mode rendering a showcase shot with neon rim lighting" width="100%"></a>
+      <a href="docs/viewer/photo-mode.png"><img src="docs/viewer/photo-mode.png" alt="Unrealizer Photo Mode rendering Corrupt Merc with Studio lighting, shadows and ambient occlusion" width="100%"></a>
       <br><strong>Showcase Photo Mode</strong><br>
-      <sub>Stage turntable shots, neon rim lighting, and crisp showcase PNGs from the viewer or CLI (<a href="docs/viewer/photo-mode.md">guide</a>).</sub>
+      <sub>Showcase PNGs from the viewer or CLI, with shadows, ambient occlusion, normal maps and metal/roughness shading in Studio, Neon and other styles (<a href="docs/viewer/photo-mode.md">guide</a>).</sub>
     </td>
     <td width="50%" valign="top">
       <a href="docs/viewer/unrealscript.png"><img src="docs/viewer/unrealscript.png" alt="Unrealizer UnrealScript workspace showing class tree and syntax-highlighted editor" width="100%"></a>
@@ -97,7 +103,7 @@ These 10 mixes combine parts across UT99, UT2004, and UT3 using shareable `.reci
       <sub><a href="docs/recipes/examples/ironguard-merc.recipe.json">ironguard-merc.recipe.json</a></sub>
     </td>
     <td width="50%" valign="top">
-      <a href="docs/showcases/characters/skaarj-corrupt.png"><img src="docs/showcases/characters/skaarj-corrupt.png" alt="Skaarj Corrupt Hybrid mixing UT2004 AlienMaleA, BotA, and UT3 Corrupt Male" width="100%"></a>
+      <a href="docs/showcases/characters/skaarj-corrupt.png"><img src="docs/showcases/characters/skaarj-corrupt.png" alt="Skaarj Corrupt Hybrid mixing UT2004 SkaarjUT2004, BotA, and UT3 Corrupt Male" width="100%"></a>
       <br><strong>Skaarj Corrupt Hybrid (UT2004 + UT3)</strong><br>
       <sub><a href="docs/recipes/examples/skaarj-corrupt.recipe.json">skaarj-corrupt.recipe.json</a></sub>
     </td>
@@ -163,6 +169,7 @@ Run `unrealizer support` (or read [docs/games.md](docs/games.md)) for the full p
 - **Blender add-on:** Imports packages directly into Blender with skeletons, animations, and textures ([blender/](blender/README.md)).
 - **3D printing:** `unrealizer print` builds watertight STL, 3MF, and OBJ meshes ready for slicers ([docs/3d-printing.md](docs/3d-printing.md)).
 - **Batch export:** `unrealizer batch` converts an entire install or mod folder and generates `batch-report.json` ([docs/batch.md](docs/batch.md)).
+- **Built-in MCP server & live viewer bridge:** `unrealizer mcp` exposes scanning, conversion, character & weapon mixing, map building, 3D printing, inline PNG previews, and live 3D viewer control (camera, materials, animations, screenshots) to Claude, Cursor, VS Code, Gemini, and other MCP clients ([docs/mcp.md](docs/mcp.md)).
 - **Large test sweeps:** `scripts/sweep.py` runs batch conversion, renders, and script extraction over whole installs or mod collections and writes a pass/fail report with contact sheets ([docs/sweep.md](docs/sweep.md)).
 - **Shareable recipes gallery:** `unrealizer recipe check` and `unrealizer recipe gallery` validate mixes and build a static gallery page ([docs/recipes/](docs/recipes/README.md), [built-in examples](docs/recipes/examples/index.html)).
 - **Bug reporter, logs & update checker:** `Help -> Report a Bug...` copies a pre-filled GitHub issue report with local paths redacted and an optional asset header snapshot, alongside rolling 5-session logs and a background release update check.
@@ -176,7 +183,7 @@ Prebuilt downloads are on the [Releases](https://github.com/urpackage-org/Unreal
 - **Windows:** Run `unrealizer-<version>-windows-x86_64-setup.exe`. It installs per user without an admin prompt, adds `unrealizer` to PATH, and creates a Start menu shortcut for the viewer. A standalone `.zip` is available alongside it.
 - **Linux:** Unpack `unrealizer-<version>-linux-x86_64.tar.gz` and run `./install.sh` (installs to `~/.local/bin`; `./install.sh --uninstall` removes it).
 
-Every download includes `LICENSE`, `LEGAL.md`, and `BRING-YOUR-OWN-GAME-FILES.txt`. Building and cutting releases: [docs/releasing.md](docs/releasing.md).
+Every download includes `LICENSE`, `LEGAL.md`, `THIRD-PARTY-LICENSES.txt`, and `BRING-YOUR-OWN-GAME-FILES.txt`. Building and cutting releases: [docs/releasing.md](docs/releasing.md).
 
 ## First steps
 
@@ -210,13 +217,15 @@ cargo run -p unrealizer-cli -- build-map <map.json> -o out-dir/ [--game ut99|ut2
 cargo run -p unrealizer-cli -- games [<install-or-project-dir>...]
 cargo run -p unrealizer-cli -- recipe check <x.recipe.json>...
 cargo run -p unrealizer-cli -- recipe gallery <dir> -o <dir>/index.html
+cargo run -p unrealizer-cli -- mcp --output-dir ./mcp-out
 ```
 
 To run optional tests that read real game packages, set `UNREALIZER_TEST_ASSETS` to your local sample directory before `cargo test --workspace`.
+`scripts/test-all` runs every check in one go and reports what changed since the last run ([testing guide](docs/testing.md)).
 
 ---
 
-## urPackage links
+## urPackage™ links
 
 More Unreal Engine character packs, trailers, and WIPs from **urPackage**:
 
@@ -225,9 +234,15 @@ More Unreal Engine character packs, trailers, and WIPs from **urPackage**:
 - **GameBanana:** [gamebanana.com/members/808304](https://gamebanana.com/members/808304)
 - **YouTube:** [@urPackage](https://www.youtube.com/@urPackage)
 - **Steam:** [steamcommunity.com/id/urpackage](https://steamcommunity.com/id/urpackage)
-- **GitHub & Mod Hub:** [github.com/urpackage](https://github.com/urpackage) · [urpackage.github.io](https://urpackage.github.io/)
+- **GitHub & Mod Hub:** [github.com/urpackage](https://github.com/urpackage) · [urpackage.net](https://urpackage.net/)
 
 ## License
 
+Copyright (C) 2026 Jared Fisher and Unrealizer contributors.
+
 Unrealizer is free software under the [GNU General Public License v3.0 or later](LICENSE).
+Source files carry an `SPDX-License-Identifier` header, and release downloads include
+`THIRD-PARTY-LICENSES.txt` for the open source crates compiled into the binaries.
 It ships no game assets: supply files from games you own.
+
+urPackage™ and the “up” badge are trademarks of Jared Fisher. Third-party trademarks are covered in [LEGAL.md](LEGAL.md).

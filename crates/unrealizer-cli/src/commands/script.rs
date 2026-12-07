@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! `script`: UnrealScript source out of `.u` packages, class outlines, and
 //! compiler-error explanations. The GUI editor is in unrealizer-viewer.
 
@@ -12,6 +14,9 @@ use unrealizer_core::script::Dialect;
 /// (the layout `ucc batchexport` and `ucc make` use).
 pub fn extract(package: &Path, out: &Path) -> anyhow::Result<()> {
     let scripts = read_package_scripts(package)?;
+    if let Some(reason) = scripts.empty_reason() {
+        anyhow::bail!(reason);
+    }
     let dir = out.join(&scripts.package).join("Classes");
     std::fs::create_dir_all(&dir)?;
     for s in &scripts.sources {

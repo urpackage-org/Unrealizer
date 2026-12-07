@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE3 chunk decompression: zlib, LZO1X, and LZX (`ECompressionFlags`).
 //!
 //! Zlib, LZO1X, and LZX (`COMPRESS_ZLIB`, `COMPRESS_LZO`, `COMPRESS_LZX`) have

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Skeletal animation playback: sample IR keyframe tracks and CPU-skin the
 //! mesh. Legacy (UE1-3) quaternions follow the same convention as the bind
 //! pose: every bone except the root stores its rotation inverted (see

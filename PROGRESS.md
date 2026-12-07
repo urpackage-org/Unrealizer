@@ -4,6 +4,15 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
+## Viewer one-click glTF export, direct `.recipe.json` opening, Quick Export, & MCP Setup (`v0.3.14`, 2026-12-07)
+
+- **One-click glTF export preserving live material/texture edits (`export_mesh_with_materials`, `viewer/src/export.rs`)**: Added `File › Export glTF` (`Ctrl+E`), viewport toolbar, and Details panel buttons plus the `unrealizer_viewer_export` MCP tool (now **29** tools) so users and agents can export the open 3D model or mix with all live texture swaps, RGB tints, blend modes, unlit/two-sided toggles, and active pose baked cleanly.
+- **Direct `.recipe.json` opening (`loaders.rs`, `builder.rs`, `weapon_builder.rs`, `app.rs`, `app_bridge.rs`)**: Double-clicking a recipe in the Content Browser, dropping it onto the window, passing it on startup, clicking `Open in Builder` in text view, or passing it to `unrealizer_viewer_open` opens and builds it straight in the Character or Weapon Builder.
+- **Content Browser Quick Export (`browser.rs`, `export.rs`)**: Right-click any mesh, texture, sound, package, or archive entry and choose `Quick export` to save glTF, PNG, or audio directly to `Documents/Unrealizer/exports/` in a background thread.
+- **One-step AI Assistant setup & Help link fix (`unrealizer mcp setup`, `ai_setup.rs`, `app_actions.rs`)**: Added `unrealizer mcp setup` (with safe `--write` JSON merge, symlink/permission preservation, UTF-8 BOM handling, and first-run `.bak` backup) and `Help › AI Assistant Setup…` in the viewer, and fixed `Help › User guide` (`DOCS_URL` now points to `docs/viewer/README.md` with a unit test guard).
+- **Verified**: `cargo fmt --check`, `cargo test --workspace`, `release-prep.py check`, Claude Sonnet cross-family review + fixes, and live GPU E2E (`HumanFemaleA.ukx` material override + `TintedMerc.gltf` export + `night-merc.recipe.json` build + `mcp setup --write`).
+- **Released**: Published `urpackage-org/Unrealizer#78` (`v0.3.14` tag + all 4 release assets), Mod Hub `urpackage/urpackage.github.io#29`, and Profile `urpackage/urpackage#13`.
+
 ## Built-in MCP server, live 3D viewer bridge, & AI transparency note (`v0.3.13`, 2026-12-07)
 
 - **Unrealizer v0.3.13** published on `urpackage-org/Unrealizer` (`PR #75` merge `2f70543`, release `PR #76` merge `b54d67d`, tag `v0.3.13`, docs `PR #77` merge `2ec01fb`) alongside Mod Hub PR `#26` (`urpackage/urpackage.github.io`, `baecedf`) and profile PR `#12` (`urpackage/urpackage`, `a64e81d`).

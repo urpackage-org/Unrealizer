@@ -103,8 +103,18 @@ pub fn is_image_file(path: &Path) -> bool {
     )
 }
 
+/// True when `path` is a character or weapon mixer recipe (`.recipe.json`).
+pub fn is_recipe_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".recipe.json"))
+}
+
 /// Which game family a file most likely belongs to, from its extension alone.
 pub fn guess_family(path: &Path) -> &'static str {
+    if is_recipe_file(path) {
+        return "Recipe";
+    }
     match extension(path).as_str() {
         "unr" | "3d" => "UT99",
         "ukx" | "usx" | "ut2" | "un2" => "UT2004 / UC2",

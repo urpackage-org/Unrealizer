@@ -10,7 +10,8 @@ use crate::actions::{self, Action};
 use crate::history::Step;
 use crate::theme;
 
-const DOCS_URL: &str = "https://github.com/urpackage-org/Unrealizer/blob/main/docs/guide/README.md";
+const DOCS_URL: &str =
+    "https://github.com/urpackage-org/Unrealizer/blob/main/docs/viewer/README.md";
 pub(super) const SEARCH_ID: &str = "content_browser_search";
 const RECENT_LIMIT: usize = 6;
 
@@ -29,6 +30,14 @@ impl ViewerApp {
         let viewer = self.workspace == Workspace::Viewer;
         let in_viewer = |r| if viewer { Ok(()) } else { Err(r) };
         match a {
+            Action::ExportGltf => {
+                in_viewer("Switch to the Viewer first")?;
+                if matches!(self.active_view, ActiveView::Mesh) && !self.scene.models().is_empty() {
+                    Ok(())
+                } else {
+                    Err("Open a 3D model first")
+                }
+            }
             Action::Print3d => {
                 in_viewer("Switch to the Viewer first")?;
                 if self.selected.is_some() && matches!(self.active_view, ActiveView::Mesh) {
@@ -78,6 +87,7 @@ impl ViewerApp {
             | Action::ShowScript
             | Action::Quit
             | Action::Theme(_)
+            | Action::AiSetup
             | Action::ReportProblem
             | Action::OpenLogs
             | Action::CheckUpdates
@@ -144,6 +154,7 @@ impl ViewerApp {
                 self.workspace = Workspace::Viewer;
                 ctx.memory_mut(|m| m.request_focus(egui::Id::unique(SEARCH_ID)));
             }
+            Action::ExportGltf => self.export_current_scene(ctx),
             Action::Print3d => self.open_print(ctx),
             Action::ClearViewport => {
                 self.active_view.stop_audio();
@@ -206,6 +217,7 @@ impl ViewerApp {
                 }
                 look_changed = true;
             }
+            Action::AiSetup => self.open_ai_setup(),
             Action::ReportProblem => self.open_report(),
             Action::OpenLogs => self.open_logs_folder(),
             Action::CheckUpdates => self.start_update_check(ctx, true),
@@ -377,5 +389,29 @@ impl ViewerApp {
             self.palette.open = false;
             self.run_action(ctx, a);
         }
+    }
+}
+
+#[cfg(test)]
+mod docs_tests {
+    use super::DOCS_URL;
+    use std::path::Path;
+
+    #[test]
+    fn docs_url_points_to_existing_repo_file() {
+        let rel = DOCS_URL
+            .split("/blob/main/")
+            .nth(1)
+            .expect("DOCS_URL should point to /blob/main/<path>");
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        assert!(
+            repo_root.join(rel).is_file(),
+            "DOCS_URL target does not exist: {}",
+            repo_root.join(rel).display()
+        );
     }
 }

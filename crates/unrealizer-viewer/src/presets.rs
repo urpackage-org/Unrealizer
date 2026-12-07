@@ -17,57 +17,56 @@ pub struct PresetEntry {
 
 const CHARACTER_SOURCES: &[(&str, &str)] = &[
     (
-        "night-merc",
-        include_str!("../../../docs/recipes/examples/night-merc.recipe.json"),
+        "necris-valkyrie",
+        include_str!("../../../docs/recipes/examples/necris-valkyrie.recipe.json"),
     ),
     (
-        "corrupt-merc",
-        include_str!("../../../docs/recipes/examples/corrupt-merc.recipe.json"),
+        "iron-commander",
+        include_str!("../../../docs/recipes/examples/iron-commander.recipe.json"),
     ),
     (
-        "ironguard-merc",
-        include_str!("../../../docs/recipes/examples/ironguard-merc.recipe.json"),
+        "gold-corrupt-merc",
+        include_str!("../../../docs/recipes/examples/gold-corrupt-merc.recipe.json"),
     ),
     (
-        "iron-valkyrie",
-        include_str!("../../../docs/recipes/examples/iron-valkyrie.recipe.json"),
+        "cyber-merc-guard",
+        include_str!("../../../docs/recipes/examples/cyber-merc-guard.recipe.json"),
     ),
     (
-        "krall-jugg",
-        include_str!("../../../docs/recipes/examples/krall-jugg.recipe.json"),
+        "heavy-welder-bot",
+        include_str!("../../../docs/recipes/examples/heavy-welder-bot.recipe.json"),
     ),
     (
-        "skaarj-corrupt",
-        include_str!("../../../docs/recipes/examples/skaarj-corrupt.recipe.json"),
+        "krall-bio-mercenary",
+        include_str!("../../../docs/recipes/examples/krall-bio-mercenary.recipe.json"),
     ),
 ];
 
 const WEAPON_SOURCES: &[(&str, &str)] = &[
-    // First entry is the default pick, so it must load from stock installs.
-    // Rocket CAR needs UPak.u from Unreal Gold and goes last.
+    // All six stock showcases combine UT99, UT2004, and UT3 assets.
     (
-        "eightball-minigun",
-        include_str!("../../../docs/recipes/examples/eightball-minigun.recipe.json"),
+        "tri-era-sniper",
+        include_str!("../../../docs/recipes/examples/tri-era-sniper.recipe.json"),
     ),
     (
-        "flak-leviathan",
-        include_str!("../../../docs/recipes/examples/flak-leviathan.recipe.json"),
+        "stinger-rotary-minigun",
+        include_str!("../../../docs/recipes/examples/stinger-rotary-minigun.recipe.json"),
     ),
     (
-        "plasma-link-hybrid",
-        include_str!("../../../docs/recipes/examples/plasma-link-hybrid.recipe.json"),
+        "crimson-rocket-cannon",
+        include_str!("../../../docs/recipes/examples/crimson-rocket-cannon.recipe.json"),
     ),
     (
-        "stinger-assault",
-        include_str!("../../../docs/recipes/examples/stinger-assault.recipe.json"),
+        "plasma-rail-lance",
+        include_str!("../../../docs/recipes/examples/plasma-rail-lance.recipe.json"),
     ),
     (
-        "tri-era-shock",
-        include_str!("../../../docs/recipes/examples/tri-era-shock.recipe.json"),
+        "lightning-sniper-carbine",
+        include_str!("../../../docs/recipes/examples/lightning-sniper-carbine.recipe.json"),
     ),
     (
-        "rocket-car",
-        include_str!("../../../docs/recipes/examples/rocket-car.recipe.json"),
+        "tactical-assault-shock",
+        include_str!("../../../docs/recipes/examples/tactical-assault-shock.recipe.json"),
     ),
 ];
 

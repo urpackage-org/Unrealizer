@@ -1,0 +1,57 @@
+{
+  "unrealizer_recipe": 1,
+  "kind": "weapon",
+  "meta": {
+    "title": "Tactical Assault Shock (UT99 + UT2004 + UT3)",
+    "author": "Unrealizer showcases",
+    "description": "UT2004 Assault Rifle drum receiver fitted with a UT3 Shock Rifle long rail barrel and a UT99 Shock Rifle buttstock.",
+    "games": [
+      "ut99",
+      "ut2004",
+      "ut3"
+    ],
+    "tags": [
+      "cross-engine",
+      "assault-rifle",
+      "shock-rifle",
+      "ut99",
+      "ut2004",
+      "ut3"
+    ],
+    "license": "CC0-1.0",
+    "preview": "../../showcases/weapons/tactical-assault-shock.png"
+  },
+  "recipe": {
+    "name": "TacticalAssaultShock",
+    "base": "ut2k4_ar",
+    "parts": [
+      {
+        "source": "ut3_shock",
+        "parts": [
+          "barrel"
+        ]
+      },
+      {
+        "source": "ut99_asmd",
+        "parts": [
+          "stock"
+        ]
+      }
+    ],
+    "sources": {
+      "ut2k4_ar": {
+        "package": "ut2004:Animations/NewWeapons2004.ukx",
+        "asset": "NewAssaultRifle_3rd"
+      },
+      "ut3_shock": {
+        "package": "ut3:UTGame/CookedPC/Weapons/WP_ShockRifle.upk",
+        "asset": "SK_WP_ShockRifle_1P"
+      },
+      "ut99_asmd": {
+        "package": "ut99:System/BotPack.u",
+        "class": "ShockRifle",
+        "view": "third_person"
+      }
+    }
+  }
+}

@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 """Import Unreal Engine game packages into Blender through the Unrealizer CLI.
 
 File > Import > Unreal Package (Unrealizer) runs `unrealizer` on the chosen
@@ -11,7 +9,7 @@ come across as they are in the glTF.
 bl_info = {
     "name": "Unrealizer Importer",
     "author": "Unrealizer contributors",
-    "version": (0, 3, 14),
+    "version": (0, 3, 15),
     "blender": (4, 2, 0),
     "location": "File > Import > Unreal Package (Unrealizer)",
     "description": "Import UT99, UT2004, Unreal II, UT3, UE4 and UE5 characters, weapons, meshes and maps",

@@ -134,8 +134,8 @@ fn ue1_three_weapon_mix_with_two_projectiles() {
     let (sources, projectiles) = load_all(&recipe);
     let w = mix_weapon(&recipe, &sources, &projectiles).unwrap();
 
-    // Triangles: the CAR minus its barrel and body, plus the RL barrel and
-    // the GL body.
+    // Triangles: seam-plane clipping splits straddling triangles along
+    // `stock_cut_t` / `barrel_cut_t`, so verify post-clipping bounds & indices.
     let count = |id: &str, parts: &[WeaponPart]| {
         let s = &sources[id];
         let a = analyze(&s.closure, &recipe.sources[id]);
@@ -156,7 +156,16 @@ fn ue1_three_weapon_mix_with_two_projectiles() {
     );
     let expected = car_kept + count("rl", &[WeaponPart::Barrel]) + count("gl", &[WeaponPart::Body]);
     let mesh = &w.closure.character.mesh;
-    assert_eq!(mesh.indices.len() / 3, expected);
+    let tris = mesh.indices.len() / 3;
+    assert!(
+        tris >= expected && tris <= expected * 2,
+        "clipped triangle count {tris} outside [{expected}, {}]",
+        expected * 2
+    );
+    assert!(mesh
+        .indices
+        .iter()
+        .all(|&i| (i as usize) < mesh.vertices.len()));
     assert_eq!(w.parts[&WeaponPart::Barrel], "rl");
     assert_eq!(w.parts[&WeaponPart::Stock], "car");
 

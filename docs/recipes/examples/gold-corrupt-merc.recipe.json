@@ -1,0 +1,90 @@
+{
+  "unrealizer_recipe": 1,
+  "kind": "character",
+  "meta": {
+    "title": "Gold Corrupt Merc (UT2004 + UT3)",
+    "author": "Unrealizer showcases",
+    "description": "Corrupt cybernetic head, heavy gold Juggernaut pauldrons, RTeam armored sleeves, and MercMale boots.",
+    "games": [
+      "ut2004",
+      "ut3"
+    ],
+    "tags": [
+      "cross-engine",
+      "ut2004",
+      "ut3",
+      "cyborg",
+      "lego-mix"
+    ],
+    "license": "CC0-1.0",
+    "preview": "../../showcases/characters/gold-corrupt-merc.png"
+  },
+  "recipe": {
+    "name": "GoldCorruptMerc",
+    "base": "merc_c",
+    "parts": [
+      {
+        "source": "corrupt_head",
+        "regions": [
+          "head"
+        ]
+      },
+      {
+        "source": "jugg_torso",
+        "regions": [
+          "torso"
+        ]
+      },
+      {
+        "source": "rteam_arms",
+        "regions": [
+          "left_arm",
+          "right_arm",
+          "left_hand",
+          "right_hand"
+        ]
+      },
+      {
+        "source": "merc_legs",
+        "regions": [
+          "hips",
+          "left_leg",
+          "right_leg",
+          "left_foot",
+          "right_foot"
+        ]
+      }
+    ],
+    "sources": {
+      "merc_c": {
+        "package": "ut2004:Animations/HumanMaleA.ukx",
+        "asset": "MercMaleC",
+        "skins": [
+          "ut2004:Textures/PlayerSkins.utx"
+        ]
+      },
+      "corrupt_head": {
+        "package": "ut3:UTGame/CookedPC/Characters/CH_Corrupt_Male.upk",
+        "asset": "SK_CH_Corrupt_Male_Head03"
+      },
+      "jugg_torso": {
+        "package": "ut2004:Animations/Jugg.ukx",
+        "asset": "JuggFemaleB",
+        "skins": [
+          "ut2004:Textures/PlayerSkins.utx"
+        ]
+      },
+      "rteam_arms": {
+        "package": "ut3:UTGame/CookedPC/Characters/CH_RTeam_Male.upk",
+        "asset": "SK_CH_RTeam_Male_Arms03"
+      },
+      "merc_legs": {
+        "package": "ut2004:Animations/HumanMaleA.ukx",
+        "asset": "MercMaleA",
+        "skins": [
+          "ut2004:Textures/PlayerSkins.utx"
+        ]
+      }
+    }
+  }
+}

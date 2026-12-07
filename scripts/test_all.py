@@ -830,7 +830,7 @@ def step_ucc(c: Ctx) -> Result:
     if not WINDOWS and not which("wine"):
         return skip("needs wine to run ucc")
     cli = c.cli()
-    recipe = ROOT / "docs" / "recipes" / "examples" / "corrupt-merc.recipe.json"
+    recipe = ROOT / "docs" / "recipes" / "examples" / "gold-corrupt-merc.recipe.json"
     overlay = c.work / "ut2004-overlay"
     if WINDOWS:
         return skip("overlay uses symlinks; run on Linux")  # Windows symlinks need admin rights
@@ -840,7 +840,7 @@ def step_ucc(c: Ctx) -> Result:
                 "--game-dir", str(root), "--overwrite", "--compile"], lp, timeout=1200)
     built = [p for p in (overlay / "System").glob("*.u") if not p.is_symlink()]
     if code or not built:
-        return Result("fail", "ucc make did not produce a package", [f"corrupt-merc: exit {code}"], notes=[tail(lp, 30)])
+        return Result("fail", "ucc make did not produce a package", [f"gold-corrupt-merc: exit {code}"], notes=[tail(lp, 30)])
     shutil.rmtree(overlay, ignore_errors=True)
     return Result("pass", f"compiled {', '.join(p.name for p in built)} with ucc make in a throwaway overlay")
 

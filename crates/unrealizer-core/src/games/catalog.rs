@@ -697,6 +697,10 @@ pub enum FileKind {
     Karma,
     /// UE1 vertex mesh pair (`_d.3d` / `_a.3d`).
     Vertex3d,
+    /// ActorX skeletal mesh (`.psk`).
+    Psk,
+    /// ActorX skeletal animation archive (`.psa`).
+    Psa,
     Unknown,
 }
 
@@ -709,6 +713,12 @@ pub fn sniff_bytes(head: &[u8], tail: &[u8], path: &Path) -> FileKind {
         .unwrap_or("")
         .to_ascii_lowercase();
     let le32 = |b: &[u8]| -> Option<u32> { Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?)) };
+    if head.starts_with(b"ACTRHEAD") {
+        return FileKind::Psk;
+    }
+    if head.starts_with(b"ANIMHEAD") {
+        return FileKind::Psa;
+    }
     if head.starts_with(b"LGEM") {
         return FileKind::Golem;
     }
@@ -748,6 +758,8 @@ pub fn sniff_bytes(head: &[u8], tail: &[u8], path: &Path) -> FileKind {
         "adx" => FileKind::Adx,
         "ka" if head.starts_with(b"<?xml") => FileKind::Karma,
         "3d" => FileKind::Vertex3d,
+        "psk" | "pskx" => FileKind::Psk,
+        "psa" => FileKind::Psa,
         "pak" => FileKind::Pak,
         _ => FileKind::Unknown,
     }

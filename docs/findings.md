@@ -931,3 +931,23 @@ sweep on UC2, Unreal II, UT2004, UT3 Xbox 360, UT99 Dreamcast and UT4.
   - `UT4`: `Vista_01` / `Vista_02` are genuine ~101.6 km / ~163 km space horizon meshes (`gltf_check` bounds cap raised from `1e5` to `1e6` m); empty `SoundWave` stubs (`"contains no inline or .ubulk audio payload"`) count as `skipped`; `run_paks` caps concurrent `.umap` conversions at `min(jobs, 2)` to avoid NFS timeouts (`CTF-Face.umap` 22.3s, `DM-Outpost23.umap` 18.5s).
   - `scripts/sweep.py` classifies `v0.3.10` `script extract` `empty_reason()` outputs (`"has no UnrealScript."` and `"removed when the package was cooked."`) as `no-source` (`skipped`).
   - **13-game full sweep verified (`2026-12-06`)**: `8,933,072` assets across `17,406` packages and `51,861` renders; **0 asset failures** across Unreal, UT99, UT99 Dreamcast, UT99 PS2, UT3 PC, UT3 PS3, UT3 Xbox 360 (`420/420` readable `.xxx`), and UT4 (plus `0` failed packages on UT2004 and UC2, and `0` texture or character failures on UDK).
+
+## Early UE4, Gears of War, ActorX, & Early Prototypes (`feat/nas-prototype-cut-chars`, 2026-12-06)
+
+- **Early UE4 (`4.0`–`4.11`, e.g. `ElementalDemo` & `KiteDemo` `ue4=289..451`)**:
+  - `FPackageFileSummary`: `VER_UE4_ASSET_REGISTRY_TAGS = 112`, `VER_UE4_SUMMARY_HAS_BULKDATA_OFFSET = 212`, `VER_UE4_WORLD_LEVEL_INFO = 224`, and `VER_UE4_ADDED_CHUNKID_TO_ASSETDATA_AND_UPACKAGE = 278`..`< 326` (`VER_UE4_CHANGED_CHUNKID_TO_BE_AN_ARRAY_OF_CHUNKIDS`), which writes a single `i32 ChunkID` in `ue4=289` before switching to `TArray<i32>` (`DefaultLitSpriteMaterial.uasset` now parses cleanly).
+  - `FPropertyTag`: `VER_UE4_ARRAY_PROPERTY_INNER_TAGS = 282`, `VER_UE4_STRUCT_GUID_IN_PROPERTY_TAG = 441` (omits the 16-byte struct GUID on older tags), `VER_UE4_PROPERTY_GUID_IN_PROPERTY_TAG = 503` (omits `bHasPropertyGuid`), and `VER_UE4_SERIALIZE_TEXT_IN_PROPERTY_TAG = 509` (omits `SetProperty`/`MapProperty` inner tags).
+  - Pre-4.12 `UStaticMesh` omits `bUseHighPrecisionTangentBasis` when `ue4 < 4.12` (`S_1_Unit_Plane.uasset` converts with `--ue 4.8`).
+  - Pre-4.13 `USkeletalMesh` (`sv < 1`) reads `FSkelMeshChunk4` chunks + `bExtraBoneInfluences` (`ue4 >= 334`) and `FMultisizeIndexContainer` (`ue4 >= 283`); `ElementalDemo-WindowsNoEditor.pak` (`--ue 4.8`) goes from `36` converted / `815` failed to **851 converted, 0 failed, 0 unreadable** across `1,744` packages.
+- **Gears of War 1/3 UE3 (`v373/0`, `v490`, `v689/10`)**:
+  - Pre-493 `USkeletalMesh` (`ue3/mesh.rs`) serializes `BulkSerialize TArray<FSoftVertex3>` (fixing `COG_Anya.upk` and `SP_Birds.upk` in `gow1-2007-cn`).
+  - Gears 1 (`gow1-2006-09-25`, `gow1-2006-11-11`) whole-file `.xxx` streams write a double `PACKAGE_FILE_TAG` (`0x9E2A83C1` in the `block_size` slot for default `0x20000`), now unwrapped by `Package::decompress_if_compressed`.
+  - Xbox 360 untiling (`Package::is_xbox360_ue3()`) now includes Gears 1 `v373/0` (`00_COG_TIMGAD_TEMP.xxx`) and Gears 3 `v689/10` (`GameFramework.xxx`).
+- **ActorX `.psk`/`.psa` & loose `.3d` siblings**:
+  - Added native ActorX `.psk`/`.psa` reader (`assets/psk.rs`) wired into `scan` and `convert --to gltf`, handling original UT2003 ActorX (`tf=1999801`) `VTXW0000` `u16 PointIndex + 2` padding bytes when `points.len() <= 65536`; **all 16/16** NAS `.psk` character files convert cleanly.
+  - Loose `.3d` (`export-mesh3d`) now resolves case-insensitive `_d`/`_a`, `*d`/`*a`, and sibling `*_a.3d_nested/` folders (`B1EXP_D.3D`, `8ball3_d.3d`), and `read_frames` (`vertex_mesh.rs`) skips trailing frame alignment padding (`0864v/Models/Kralld.3d`: 254 verts in 1024-byte frames).
+- **Early prototype packages (`UE1 v54/0`, `UC1 v119/29`, `Warfare / Early UE3 v186/0`, `Unreal 0.88 v35`)**:
+  - `version < 54` (`FireEffect13.utx` `v54/0` already carries 32-bit `i32` outer/`PackageIndex` unlike `< 54`).
+  - `uses_uc1_names()` covers `licensee_version 28..=30` (`UC1 Weapons.ukx` `v119/29`).
+  - `is_early_ue3_proto()` (`Ue2`, `v180..=194`, licensee 0, e.g. `Warfare / Early UE3 LE v186/0`) enables `uses_int32_indices()` with 32-byte export records + `ComponentMapCount * 8` (11/11 probed `v186/0` packages open and scan cleanly).
+  - **Boundary — `Unreal 0.88 v35`**: `Engine.u` opens cleanly and converts 17 textures & sounds, while 1997 pre-v45 `UMesh` objects use a distinct pre-release binary layout and remain unsupported.

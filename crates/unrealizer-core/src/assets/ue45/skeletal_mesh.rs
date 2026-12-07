@@ -89,11 +89,6 @@ pub fn read_skeletal_mesh(
     read_ref_skeleton_into(&mut r, &ctx, &mut mesh.skeleton)?;
 
     let sv = skel_ver(&ctx);
-    if sv < 4 {
-        return Err(ParseError::Unsupported(
-            "skeletal meshes cooked before UE4.13 are not supported yet".into(),
-        ));
-    }
     let files = BulkFiles {
         data,
         ubulk,
@@ -214,7 +209,10 @@ pub(crate) fn read_ref_skeleton_into(
 }
 
 /// `FMultisizeIndexContainer`.
-fn read_multisize_indices(r: &mut BinaryReader) -> Result<Vec<u32>> {
+fn read_multisize_indices(r: &mut BinaryReader, ctx: &Ctx) -> Result<Vec<u32>> {
+    if ctx.ue4 < 283 {
+        r.skip(4)?; // bOldNeedCPUAccess (< VER_UE4_KEEP_SKEL_MESH_INDEX_DATA)
+    }
     let size = r.read_u8()?;
     let (_, _, bytes) = bulk_array(r)?;
     Ok(if size == 4 {
@@ -257,15 +255,17 @@ fn read_lod_presplit(r: &mut BinaryReader, ctx: &Ctx, sv: u8) -> Result<Lod> {
         ));
     }
     let n = r.read_i32()?;
+    let mut section_chunks: Vec<i16> = Vec::new();
     let mut sections = Vec::new();
-    for _ in 0..count(r, n, 16)? {
+    for _ in 0..count(r, n, 12)? {
         r.skip(2)?; // FStripDataFlags
         let material = r.read_i16()? as i32;
+        let chunk_index = if sv < 1 { r.read_i16()? } else { -1 };
         let first_index = r.read_i32()?.max(0) as u32;
         let tris = r.read_i32()?.max(0) as u32;
         r.skip(1)?; // TriangleSorting
         if sv < 15 {
-            r.skip(4)?; // bLegacyClothingSection
+            r.skip(4)?; // bLegacyClothingSection / bDisabled
         }
         if sv < 14 {
             r.skip(2)?; // CorrespondClothSectionIndex
@@ -277,9 +277,33 @@ fn read_lod_presplit(r: &mut BinaryReader, ctx: &Ctx, sv: u8) -> Result<Lod> {
         if ctx.at_least(4, 14) {
             r.skip(4)?; // bCastShadow
         }
+        if sv < 1 {
+            section_chunks.push(chunk_index);
+            sections.push(Section {
+                material,
+                first_index,
+                tris,
+                base_vertex: 0,
+                vertices: 0,
+                bone_map: Vec::new(),
+            });
+            continue;
+        }
         let base_vertex = r.read_u32()?;
         let bone_map = read_bone_map(r)?;
-        let vertices = r.read_i32()?.max(0) as u32; // SaveNumVertices (4.13+)
+        let vertices = if sv >= 4 {
+            r.read_i32()?.max(0) as u32 // SaveNumVertices
+        } else {
+            0
+        };
+        let combined_verts = if sv < 2 {
+            let rigid = r.read_i32()?.max(0) as u32;
+            let soft = r.read_i32()?.max(0) as u32;
+            rigid.saturating_add(soft)
+        } else {
+            vertices
+        };
+        let vertices = if sv >= 4 { vertices } else { combined_verts };
         r.skip(4)?; // MaxBoneInfluences
         skip_fixed_array(r, 64)?; // ClothMappingData
         if sv < 14 {
@@ -297,8 +321,40 @@ fn read_lod_presplit(r: &mut BinaryReader, ctx: &Ctx, sv: u8) -> Result<Lod> {
             bone_map,
         });
     }
-    let indices = read_multisize_indices(r)?;
+    let indices = read_multisize_indices(r, ctx)?;
     skip_i16_array(r)?; // ActiveBoneIndices
+    if sv < 1 {
+        let chunk_count = r.read_i32()?;
+        let chunk_n = count(r, chunk_count, 8)?;
+        let mut chunks = Vec::with_capacity(chunk_n);
+        for _ in 0..chunk_n {
+            let cstrip = r.read_bytes(2)?;
+            let base_vertex = if cstrip[0] & 2 == 0 { r.read_u32()? } else { 0 };
+            if cstrip[0] & 1 == 0 {
+                return Err(ParseError::Unsupported(
+                    "uncooked UE4 SkeletalMesh chunk editor vertices are not supported".into(),
+                ));
+            }
+            let bone_map = read_bone_map(r)?;
+            let rigid = r.read_i32()?.max(0) as u32;
+            let soft = r.read_i32()?.max(0) as u32;
+            let _max_infl = r.read_i32()?;
+            if ctx.ue4 >= 254 {
+                skip_fixed_array(r, 64)?; // ClothMappingData
+                skip_fixed_array(r, 12)?; // PhysicalMeshVertices
+                skip_fixed_array(r, 12)?; // PhysicalMeshNormals
+                r.skip(4)?; // CorrespondClothAssetIndex + ClothAssetSubmeshIndex
+            }
+            chunks.push((base_vertex, rigid.saturating_add(soft), bone_map));
+        }
+        for (sec, ci) in sections.iter_mut().zip(section_chunks) {
+            if let Some((bv, vc, bm)) = usize::try_from(ci).ok().and_then(|i| chunks.get(i)) {
+                sec.base_vertex = *bv;
+                sec.vertices = *vc;
+                sec.bone_map = bm.clone();
+            }
+        }
+    }
     r.skip(4)?; // Size
     let num_vertices = r.read_i32()?.max(0) as usize;
     skip_i16_array(r)?; // RequiredBones
@@ -310,7 +366,11 @@ fn read_lod_presplit(r: &mut BinaryReader, ctx: &Ctx, sv: u8) -> Result<Lod> {
     r.skip(2)?;
     let uv_sets = r.read_i32()?.max(1) as usize;
     let full_uvs = r.read_bool32()?;
-    let extra = if sv < 7 { r.read_bool32()? } else { false };
+    let extra = if ctx.ue4 >= 334 && sv < 7 {
+        r.read_bool32()?
+    } else {
+        false
+    };
     r.skip(24)?; // MeshExtension, MeshOrigin
     let infl = if extra { 8 } else { 4 };
     let inline_weights = sv < 7;
@@ -445,7 +505,7 @@ fn read_vertex_buffers(
 fn read_lod_render_legacy(r: &mut BinaryReader, ctx: &Ctx) -> Result<Lod> {
     let strip = r.read_bytes(2)?;
     let sections = read_sections(r, ctx)?;
-    let indices = read_multisize_indices(r)?;
+    let indices = read_multisize_indices(r, ctx)?;
     skip_i16_array(r)?; // ActiveBoneIndices
     skip_i16_array(r)?; // RequiredBones
     if strip[0] & 2 != 0 || strip[1] & 2 != 0 {
@@ -471,7 +531,7 @@ fn read_lod_render<'a>(r: &mut BinaryReader<'a>, ctx: &Ctx, files: &BulkFiles<'a
     r.skip(4)?; // BuffersSize
     let streamed = |r: &mut BinaryReader, sections| -> Result<Lod> {
         r.skip(2)?; // FStripDataFlags
-        let indices = read_multisize_indices(r)?;
+        let indices = read_multisize_indices(r, ctx)?;
         read_vertex_buffers(r, ctx, sections, indices)
     };
     if inlined && !ctx.at_least(5, 8) {

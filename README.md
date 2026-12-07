@@ -18,11 +18,14 @@
   <a href="https://urpackage.net/"><img src="https://img.shields.io/badge/Mod%20Hub-urpackage.net-FFDE80?style=flat-square&amp;labelColor=19100B" alt="Mod Hub"></a>
 </p>
 
-## Built for the Unreal community
+## What Unrealizer does
 
-I made Unrealizer for the Unreal community so players, modders, and modelers can inspect, convert, and kitbash classic Unreal assets in one open-source tool. Point it at game folders you already own ([LEGAL.md](LEGAL.md)), and it exports characters, weapons, maps, textures, and sounds to glTF, FBX, PNG, WAV, 3D-printable STL/3MF, or UT2004 `.usx` packages.
+Open-source asset converter, 3D viewer, and mixer for classic and modern Unreal Engine games. Point it at game folders you own ([LEGAL.md](LEGAL.md)):
 
-My favorite part is the **Character and Weapon Mixer**. You can take a head from one character, arms from another, or combine weapon barrels, stocks, and projectiles across Unreal games right inside the 3D viewer. Mixes save to tiny `.recipe.json` files that hold only package paths and part picks (`unrealizer recipe check`), so anyone can share cool builds without posting copyrighted game files. I cannot wait to see what the community creates and shares with each other.
+- **Convert and export:** Characters, weapons, maps, static meshes, textures, and sounds to glTF 2.0, FBX, PNG, WAV, 3D-printable STL/3MF, or UT2004 `.usx` packages.
+- **3D viewer and material editor:** Browse packages and `.pak`/`.utoc` archives, inspect skeletons and animations, swap textures and shaders per slot, and export edited models to glTF.
+- **Character and Weapon Mixer:** Combine heads, limbs, weapon parts, and projectiles across Unreal games, and save shareable `.recipe.json` files that store only package paths and part picks (`unrealizer recipe check`) with no copyrighted game data.
+- **Map Builder, Photo Mode, and UnrealScript:** Lay out `.t3d` and glTF arenas, render showcase PNGs, and inspect or compile `.uc` scripts.
 
 New here? The [user guide](docs/guide/README.md) walks through everything step by step, with screenshots, starting from install. For a short version, read the [quick start](docs/quick-start.md); for answers to specific questions, the [wiki](docs/wiki/README.md).
 

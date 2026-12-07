@@ -36,16 +36,7 @@ is the photo camera: drag to orbit, wheel to zoom, RMB+WASD to fly.
   steps through the starts; Turn and Nudge fine-tune.
 - **Lighting**: Editor, Studio, Cinematic Studio (3-point warm key + cool fill +
   rim softboxes), Dramatic, Sunset, Neon, Moonlight or Flat,
-  plus a key-light angle. Renders support linear HDR AgX Medium-High and High Contrast
-  looks alongside filmic tone mapping so bright highlights roll off cleanly.
-- **Materials**: glTF roughness, metalness and glow (emissive) factors and
-  maps are used alongside UE3/UE4/UE5 normal & emissive textures and
-  game-calibrated skin SSS, clearcoat, and cornea shaders. Smooth and metal parts reflect
-  the studio sky and floor.
-- **Shadows**: the key light casts softbox shadows on the subject and onto the
-  floor, and ambient occlusion darkens creases. UT3 and UE4/UE5 normal maps
-  are used. Untick "Shadows and ambient occlusion" (or pass `--no-shadows`)
-  for the flat look.
+  plus a key-light angle.
 - **Effects**: tone map (AgX Medium-High, AgX High, ACES), look (Natural,
   Cinematic, Noir, Vintage, Synthwave, Toon cel shading, Retro pixels),
   character shaders (SSS, armor clearcoat, glossy cornea) calibrated per
@@ -77,7 +68,6 @@ unrealizer render <package|.gltf|.3d> -o out.png [options]
 | `--map <file.unr>`, `--spawn <n>` | stand in a level |
 | `--light <preset>`, `--look <name>`, `--tonemap <name>` | lighting, grade, and HDR tone map (`agx`, `agx-high`, `aces`) |
 | `--bloom`, `--bloom-threshold`, `--outline`, `--outline-color`, `--vignette` | effects |
-| `--no-shadows` | no key-light shadows or ambient occlusion |
 | `--cinematic-materials`, `--no-cinematic-materials` | toggle game-calibrated skin SSS, clearcoat, and eye cornea shaders |
 | `--title`, `--subtitle`, `--logo <png>` | overlays |
 | `--save-recipe r.json` | write the final settings to tweak |
@@ -95,7 +85,7 @@ for f in out/*/*.gltf; do unrealizer render "$f" --recipe card.json -o "cards/$(
 The command needs a GPU driver (Vulkan, Metal, DX12 or GL). On a headless
 Linux box Mesa's lavapipe (`mesa-vulkan-drivers`) works.
 
-![The seven quick looks on UT99's Predator](photo-styles.png)
+![The eight quick looks on UT99's Predator](photo-styles.png)
 
 ## Recipe format
 
@@ -130,15 +120,10 @@ light_from_hdri), `transparent`. A saved recipe also carries
 `photo::PhotoRenderer` draws the scene with the viewport's renderer into
 tiles of at most 2048 px (any size fits in GPU limits), transparent behind
 the subject, then composites on the CPU (`photo/post.rs`): background,
-contact shadow, the key light's shadow on the floor, outline from a distance field of the silhouette, bloom,
+contact shadow, outline from a distance field of the silhouette, bloom,
 grade, vignette, grain, retro pixels, then text (bundled Ubuntu Light, or a
 `font` path per text overlay) and logos. Lighting presets are uniforms in
 the viewport shader (`render::Lighting`); the editor look is the default.
-Before the tiles, the subject is drawn into depth maps: one 4096 px map
-from the key light for shadows, and 32 small maps from sky directions for
-ambient occlusion. Map backdrops receive shadows but cast none. Surfaces
-use GGX highlights and Karis' environment BRDF fit for the sky and floor
-reflections, as in UE4.
 
 Known limits: only skeletal poses (vertex-animated UE1 meshes render in
 their reference frame); a map's own lighting and skybox are not used; meshes

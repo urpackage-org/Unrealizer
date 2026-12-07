@@ -3,7 +3,7 @@
 //! Canonical skeletal mesh IR: vertices, indices, sections, and influences.
 //!
 //! Vertices are canonical float32; positions/UVs are never quantized in IR
-//! (quantization happens only at write time, per `shared/conversion-rules.md`).
+//! (quantization happens only at write time).
 //! Influences canonicalize to up to 8 `(bone, weight)` slots.
 
 use super::skeleton::IrSkeleton;

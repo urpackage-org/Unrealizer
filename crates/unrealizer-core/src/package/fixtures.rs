@@ -110,8 +110,7 @@ pub struct Ue45Summary {
     pub depends_offset: i32,
 }
 
-/// `FPackageFileSummary` with every gate of
-/// `stages/01-foundation/references/ue4-ue5-package-layout.md`. The length
+/// `FPackageFileSummary` with every gate for the UE4/UE5 package layout. The length
 /// depends only on the versions and flags, so callers can write it once with
 /// zero offsets to measure it, then rewrite it in place.
 pub fn write_ue4_5_summary(w: &mut BinaryWriter, s: &Ue45Summary) {

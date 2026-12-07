@@ -41,15 +41,15 @@ Where things are: System/*.u (meshes, classes), Maps/*.unr, Textures/*.utx, Soun
 
 Known quirks:
 
-- **mesh**: Packed vertices are X 11, Y 11, Z 10 bits (signed); apply the LodMesh MeshScale from the package (Soldier 0.0625, 0.0625, 0.125). _(source: UT99 Characters for UT2004/docs/findings.md)_
-- **axes**: RotOrigin (0,16384,-16384) means pawn space = (Zm, Xm, Ym): up is +Y and forward is +Z in mesh space. RotOrigin (0,0,0) is already pawn space. _(source: UT99 Characters for UT2004/docs/findings.md)_
-- **mesh**: umodel drops the 3 weapon-triangle verts and splits one vertex per wedge; weld wedges by identical packed values across all frames. _(source: UT99 Characters for UT2004/docs/findings.md)_
-- **weapon**: The weapon triangle (first SpecialVerts of every frame): v0->v1 points along the barrel, v2->v0 points up. _(source: UT99 Characters for UT2004/docs/findings.md)_
-- **skins**: Skin slots: 0 = <set>1, 1 = <set>2, 2 = <set>3, 3 = face <set>4<Name>. Team skins are <slot>T_<n> or <slot>_<n> depending on the set. _(source: UT99 Characters for UT2004/docs/findings.md)_
-- **textures**: Masked texels are palette index 0; the alpha umodel writes for Unreal 1 skins is junk. Two-sided polygons need two faces in a skeletal export. _(source: UT99 Characters for UT2004/docs/findings.md)_
-- **animation**: Vertex animation does convert to bones: per-bone rigid clustering reproduced Soldier's 700 frames at 0.5 UU mean error. _(source: UT99 Characters for UT2004/docs/findings.md)_
+- **mesh**: Packed vertices are X 11, Y 11, Z 10 bits (signed); apply the LodMesh MeshScale from the package (Soldier 0.0625, 0.0625, 0.125). _(source: UT99 format notes)_
+- **axes**: RotOrigin (0,16384,-16384) means pawn space = (Zm, Xm, Ym): up is +Y and forward is +Z in mesh space. RotOrigin (0,0,0) is already pawn space. _(source: UT99 format notes)_
+- **mesh**: umodel drops the 3 weapon-triangle verts and splits one vertex per wedge; weld wedges by identical packed values across all frames. _(source: UT99 format notes)_
+- **weapon**: The weapon triangle (first SpecialVerts of every frame): v0->v1 points along the barrel, v2->v0 points up. _(source: UT99 format notes)_
+- **skins**: Skin slots: 0 = <set>1, 1 = <set>2, 2 = <set>3, 3 = face <set>4<Name>. Team skins are <slot>T_<n> or <slot>_<n> depending on the set. _(source: UT99 format notes)_
+- **textures**: Masked texels are palette index 0; the alpha umodel writes for Unreal 1 skins is junk. Two-sided polygons need two faces in a skeletal export. _(source: UT99 format notes)_
+- **animation**: Vertex animation does convert to bones: per-bone rigid clustering reproduced Soldier's 700 frames at 0.5 UU mean error. _(source: UT99 format notes)_
 - **containers**: UMOD containers mix folder case (System\ and system\ in Bonus Pack 4); `unrealizer unpack` keeps the first spelling so Linux gets one folder. _(source: Unrealizer unpack of UTBonusPack4.umod, 2026-12-01)_
-- **winding**: An axis mapping with determinant -1 mirrors the mesh; check triangle winding against an Epic PSK in a real client, front and back. Blender draws both sides and hides it. _(source: UT99 Characters for UT2004/docs/findings.md)_
+- **winding**: An axis mapping with determinant -1 mirrors the mesh; check triangle winding against an Epic PSK in a real client, front and back. Blender draws both sides and hides it. _(source: UT99 format notes)_
 
 <a id="ut99"></a>
 ## Unreal Tournament (UT99 / GOTY)
@@ -69,15 +69,15 @@ Where things are: System/BotPack.u and UnrealShare.u/UnrealI.u (meshes), Maps/*.
 
 Known quirks:
 
-- **mesh**: Packed vertices are X 11, Y 11, Z 10 bits (signed); apply the LodMesh MeshScale from the package (Soldier 0.0625, 0.0625, 0.125). _(source: UT99 Characters for UT2004/docs/findings.md)_
-- **axes**: RotOrigin (0,16384,-16384) means pawn space = (Zm, Xm, Ym): up is +Y and forward is +Z in mesh space. RotOrigin (0,0,0) is already pawn space. _(source: UT99 Characters for UT2004/docs/findings.md)_
-- **mesh**: umodel drops the 3 weapon-triangle verts and splits one vertex per wedge; weld wedges by identical packed values across all frames. _(source: UT99 Characters for UT2004/docs/findings.md)_
-- **weapon**: The weapon triangle (first SpecialVerts of every frame): v0->v1 points along the barrel, v2->v0 points up. _(source: UT99 Characters for UT2004/docs/findings.md)_
-- **skins**: Skin slots: 0 = <set>1, 1 = <set>2, 2 = <set>3, 3 = face <set>4<Name>. Team skins are <slot>T_<n> or <slot>_<n> depending on the set. _(source: UT99 Characters for UT2004/docs/findings.md)_
-- **textures**: Masked texels are palette index 0; the alpha umodel writes for Unreal 1 skins is junk. Two-sided polygons need two faces in a skeletal export. _(source: UT99 Characters for UT2004/docs/findings.md)_
-- **animation**: Vertex animation does convert to bones: per-bone rigid clustering reproduced Soldier's 700 frames at 0.5 UU mean error. _(source: UT99 Characters for UT2004/docs/findings.md)_
+- **mesh**: Packed vertices are X 11, Y 11, Z 10 bits (signed); apply the LodMesh MeshScale from the package (Soldier 0.0625, 0.0625, 0.125). _(source: UT99 format notes)_
+- **axes**: RotOrigin (0,16384,-16384) means pawn space = (Zm, Xm, Ym): up is +Y and forward is +Z in mesh space. RotOrigin (0,0,0) is already pawn space. _(source: UT99 format notes)_
+- **mesh**: umodel drops the 3 weapon-triangle verts and splits one vertex per wedge; weld wedges by identical packed values across all frames. _(source: UT99 format notes)_
+- **weapon**: The weapon triangle (first SpecialVerts of every frame): v0->v1 points along the barrel, v2->v0 points up. _(source: UT99 format notes)_
+- **skins**: Skin slots: 0 = <set>1, 1 = <set>2, 2 = <set>3, 3 = face <set>4<Name>. Team skins are <slot>T_<n> or <slot>_<n> depending on the set. _(source: UT99 format notes)_
+- **textures**: Masked texels are palette index 0; the alpha umodel writes for Unreal 1 skins is junk. Two-sided polygons need two faces in a skeletal export. _(source: UT99 format notes)_
+- **animation**: Vertex animation does convert to bones: per-bone rigid clustering reproduced Soldier's 700 frames at 0.5 UU mean error. _(source: UT99 format notes)_
 - **containers**: UMOD containers mix folder case (System\ and system\ in Bonus Pack 4); `unrealizer unpack` keeps the first spelling so Linux gets one folder. _(source: Unrealizer unpack of UTBonusPack4.umod, 2026-12-01)_
-- **winding**: An axis mapping with determinant -1 mirrors the mesh; check triangle winding against an Epic PSK in a real client, front and back. Blender draws both sides and hides it. _(source: UT99 Characters for UT2004/docs/findings.md)_
+- **winding**: An axis mapping with determinant -1 mirrors the mesh; check triangle winding against an Epic PSK in a real client, front and back. Blender draws both sides and hides it. _(source: UT99 format notes)_
 
 <a id="ut99dc"></a>
 ## Unreal Tournament (Dreamcast)
@@ -97,10 +97,10 @@ Where things are: GD-ROM Track 03/23: BOTPACK.U, DCEXTRA.U, DCTEX.UTX, DCMINITEX
 
 Known quirks:
 
-- **textures**: Dreamcast .UTX mips store 16-byte PVRT headers (mostly VQ 256x4 codebook + twiddled indices, plus Twiddled ARGB1555/RGB565) with no Format tag on the UTexture. _(source: Unrealizer/docs/findings.md)_
-- **meshes**: Secret Level's DC ULodMesh leaves PC Verts and Faces empty and appends triangle strips, strip vertex indices, u16 bit-15 delta/full31 frame vertices, frame offsets, and strip UVs. _(source: Unrealizer/docs/findings.md)_
-- **sounds**: DCEXTRA.U prepends 4 zero bytes before a RIFF/WAVE header using wFormatTag=0x0020 (Yamaha AICA ADPCM); voice lines are CRI .ADX streams. _(source: Unrealizer/docs/findings.md)_
-- **dat**: ENTRY.DAT starts with UMOD magic 0x9FE3C5A3 and per-file headers; *_DC.DAT maps interleave dependency package headers mid-stream like PS2 .lin. _(source: Unrealizer/docs/findings.md)_
+- **textures**: Dreamcast .UTX mips store 16-byte PVRT headers (mostly VQ 256x4 codebook + twiddled indices, plus Twiddled ARGB1555/RGB565) with no Format tag on the UTexture. _(source: Unrealizer format notes)_
+- **meshes**: Secret Level's DC ULodMesh leaves PC Verts and Faces empty and appends triangle strips, strip vertex indices, u16 bit-15 delta/full31 frame vertices, frame offsets, and strip UVs. _(source: Unrealizer format notes)_
+- **sounds**: DCEXTRA.U prepends 4 zero bytes before a RIFF/WAVE header using wFormatTag=0x0020 (Yamaha AICA ADPCM); voice lines are CRI .ADX streams. _(source: Unrealizer format notes)_
+- **dat**: ENTRY.DAT starts with UMOD magic 0x9FE3C5A3 and per-file headers; *_DC.DAT maps interleave dependency package headers mid-stream like PS2 .lin. _(source: Unrealizer format notes)_
 
 <a id="ut99ps2"></a>
 ## Unreal Tournament (PlayStation 2)
@@ -115,15 +115,15 @@ Where things are: Packages in .UMD containers (same format as .umod); levels as 
 | Weapons | partly | unpack the .UMD, then convert as UT99 |
 | Maps | yes | world BSP in .lin linear-load streams converts to glTF (54/54 maps verified; pass --search <UT99 Textures> for skins, placed actors omitted) |
 | Static meshes | not yet | UE1 has no static meshes |
-| Textures | partly | standalone packages work after unpack; textures inside .lin need the UT99 project's ps2_textures.py |
+| Textures | partly | standalone packages work after unpack; textures embedded inside .lin streams are not extracted directly yet |
 | Sounds | partly | unpack the .UMD first |
 
 Known quirks:
 
-- **textures**: PS2 textures are plain UE1 UTexture: 8-bit indices in row-major order, no GS swizzle; the Palette is a separate object with no CSM1 swap. _(source: UT99 Characters for UT2004/docs/findings.md)_
-- **lin**: A .lin is the bytes the game read while loading a level; export offsets point into the virtual package, not the .lin. common.lin holds Botpack's tables. _(source: UT99 Characters for UT2004/docs/findings.md)_
-- **actorx**: Epic's raw PS2 ActorX files import with no Y mirror; every face uses material 0 and the skin slot is on the wedge; bone names are space-padded to 31 chars. _(source: UT99 Characters for UT2004/docs/findings.md)_
-- **scale**: PS2 bodies stand about 265 units; MESHMAP SCALE 0.3443 gives 91.5 UU. _(source: UT99 Characters for UT2004/docs/findings.md)_
+- **textures**: PS2 textures are plain UE1 UTexture: 8-bit indices in row-major order, no GS swizzle; the Palette is a separate object with no CSM1 swap. _(source: UT99 format notes)_
+- **lin**: A .lin is the bytes the game read while loading a level; export offsets point into the virtual package, not the .lin. common.lin holds Botpack's tables. _(source: UT99 format notes)_
+- **actorx**: Epic's raw PS2 ActorX files import with no Y mirror; every face uses material 0 and the skin slot is on the wedge; bone names are space-padded to 31 chars. _(source: UT99 format notes)_
+- **scale**: PS2 bodies stand about 265 units; MESHMAP SCALE 0.3443 gives 91.5 UU. _(source: UT99 format notes)_
 
 <a id="ut2003"></a>
 ## Unreal Tournament 2003
@@ -143,17 +143,17 @@ Where things are: Same folders as UT2004.
 
 Known quirks:
 
-- **skeleton**: Stock Bip01 sits at pelvis height (about 50-56 UU); all body motion is on the root Bip01 and Bip01 Pelvis is constant. _(source: urPackage-UT2004-Pack/docs/findings.md)_
-- **actorx**: ActorX .psk triangles are clockwise. Child bone local orientation uses the transposed matrix of the quaternion; .psa bone 0 must have ParentIndex 0. _(source: UT3 Characters for UT2004/docs/findings.md)_
-- **actorx**: umodel-exported .psa files carry parent_index 0, zero bind translations and identity rotations on every bone; take the hierarchy and bind pose from the matching .psk. _(source: UT3 Characters for UT2004/docs/findings.md)_
-- **import**: ucc make zeroes FMeshMaterial.TextureIndex on multi-material SkeletalMesh imports (Body maps onto Head); patch the indices back to 0..N-1 after import. _(source: UT3 Characters for UT2004/docs/findings.md)_
-- **ragdoll**: Karma (.ka) bone ids must be lower case: the engine lowercases RefSkeleton names before a case-sensitive lookup. LevelInfo.MaxRagdolls defaults to 4. _(source: UT3 Characters for UT2004/docs/findings.md)_
-- **packages**: Never give a .u and a .uax/.ukx the same package name: packages resolve by name across extensions and shadow each other. _(source: UT3 Characters for UT2004/docs/findings.md)_
-- **menu**: A UPL record with any Menu= value other than "" or "SP" is a lock key on retail 3369: the character shows a question mark and cannot be picked. _(source: UT99 Characters for UT2004/docs/findings.md)_
-- **menu**: Characters are found by DefaultName; a name already used by stock or another pack shadows it. Suffix clashes (for example Name_UT3). _(source: UT99 Characters for UT2004/docs/findings.md)_
-- **team**: SpeciesType.SetTeamSkin only renames Skins[0] to BodySkinName_<team>; the face is tinted only with TeamFace=1. The player-select preview sets only Skins[0] and Skins[1]. _(source: U2 Characters for UT2004/docs/findings.md)_
-- **imports**: Retail 3369 and OldUnreal 3374 ship different XGame defaults (PlayerSounds2.uax exists only in 3374). Check every shipped import against both installs. _(source: UT3 Characters for UT2004/docs/findings.md)_
-- **scale**: Match stock on-screen height: males about 92.4 UU, females 92.0, Skaarj 93.8 in Idle_Rifle. _(source: UT99 Characters for UT2004/docs/findings.md)_
+- **skeleton**: Stock Bip01 sits at pelvis height (about 50-56 UU); all body motion is on the root Bip01 and Bip01 Pelvis is constant. _(source: UT2004 format notes)_
+- **actorx**: ActorX .psk triangles are clockwise. Child bone local orientation uses the transposed matrix of the quaternion; .psa bone 0 must have ParentIndex 0. _(source: UT3 / UT2004 format notes)_
+- **actorx**: umodel-exported .psa files carry parent_index 0, zero bind translations and identity rotations on every bone; take the hierarchy and bind pose from the matching .psk. _(source: UT3 / UT2004 format notes)_
+- **import**: ucc make zeroes FMeshMaterial.TextureIndex on multi-material SkeletalMesh imports (Body maps onto Head); patch the indices back to 0..N-1 after import. _(source: UT3 / UT2004 format notes)_
+- **ragdoll**: Karma (.ka) bone ids must be lower case: the engine lowercases RefSkeleton names before a case-sensitive lookup. LevelInfo.MaxRagdolls defaults to 4. _(source: UT3 / UT2004 format notes)_
+- **packages**: Never give a .u and a .uax/.ukx the same package name: packages resolve by name across extensions and shadow each other. _(source: UT3 / UT2004 format notes)_
+- **menu**: A UPL record with any Menu= value other than "" or "SP" is a lock key on retail 3369: the character shows a question mark and cannot be picked. _(source: UT99 format notes)_
+- **menu**: Characters are found by DefaultName; a name already used by stock or another pack shadows it. Suffix clashes (for example Name_UT3). _(source: UT99 format notes)_
+- **team**: SpeciesType.SetTeamSkin only renames Skins[0] to BodySkinName_<team>; the face is tinted only with TeamFace=1. The player-select preview sets only Skins[0] and Skins[1]. _(source: Unreal II format notes)_
+- **imports**: Retail 3369 and OldUnreal 3374 ship different XGame defaults (PlayerSounds2.uax exists only in 3374). Check every shipped import against both installs. _(source: UT3 / UT2004 format notes)_
+- **scale**: Match stock on-screen height: males about 92.4 UU, females 92.0, Skaarj 93.8 in Idle_Rifle. _(source: UT99 format notes)_
 - **packages**: Not every UT2004 package is version 118-128: 30 textures packages are version 99 and Sounds/Announcer.uax is 68. Tell the game from the install, not the version alone. _(source: Unrealizer scan of the Steam UT2004 install, 2026-12-01)_
 
 <a id="unreal2"></a>
@@ -174,10 +174,10 @@ Where things are: Maps/*.un2, Textures/*.utx, characters in Golem .gem files.
 
 Known quirks:
 
-- **golem**: Pass a real blueprint id to U2GemExport (-id SkaarjLight_Default); id 0 is the shared _Common part and crashes. The mesh-to-animation link is the GemScripts list the body imports. _(source: U2 Characters for UT2004/docs/findings.md)_
-- **axes**: Golem space is Y-up facing +Z, and Golem bones point down local +Z. One constant re-base C = [[0,1,0],[0,0,1],[1,0,0]] plus renaming Merc * to Bip01 * makes stock UT2004 aim and ragdolls work. _(source: U2 Characters for UT2004/docs/findings.md)_
-- **weapon**: Use the LG (Large) stance for rifle and locomotion slots; SM makes stock rifles point straight up. _(source: U2 Characters for UT2004/docs/findings.md)_
-- **materials**: Golem material slot names are unreliable; check slot geometry and the MattT.utx shader order. Shaders use the diffuse alpha as SpecularityMask. _(source: U2 Characters for UT2004/docs/findings.md)_
+- **golem**: Pass a real blueprint id to U2GemExport (-id SkaarjLight_Default); id 0 is the shared _Common part and crashes. The mesh-to-animation link is the GemScripts list the body imports. _(source: Unreal II format notes)_
+- **axes**: Golem space is Y-up facing +Z, and Golem bones point down local +Z. One constant re-base C = [[0,1,0],[0,0,1],[1,0,0]] plus renaming Merc * to Bip01 * makes stock UT2004 aim and ragdolls work. _(source: Unreal II format notes)_
+- **weapon**: Use the LG (Large) stance for rifle and locomotion slots; SM makes stock rifles point straight up. _(source: Unreal II format notes)_
+- **materials**: Golem material slot names are unreliable; check slot geometry and the MattT.utx shader order. Shaders use the diffuse alpha as SpecularityMask. _(source: Unreal II format notes)_
 
 <a id="ut2004"></a>
 ## Unreal Tournament 2004
@@ -197,17 +197,17 @@ Where things are: Animations/*.ukx (characters, weapons), Textures/PlayerSkins.u
 
 Known quirks:
 
-- **skeleton**: Stock Bip01 sits at pelvis height (about 50-56 UU); all body motion is on the root Bip01 and Bip01 Pelvis is constant. _(source: urPackage-UT2004-Pack/docs/findings.md)_
-- **actorx**: ActorX .psk triangles are clockwise. Child bone local orientation uses the transposed matrix of the quaternion; .psa bone 0 must have ParentIndex 0. _(source: UT3 Characters for UT2004/docs/findings.md)_
-- **actorx**: umodel-exported .psa files carry parent_index 0, zero bind translations and identity rotations on every bone; take the hierarchy and bind pose from the matching .psk. _(source: UT3 Characters for UT2004/docs/findings.md)_
-- **import**: ucc make zeroes FMeshMaterial.TextureIndex on multi-material SkeletalMesh imports (Body maps onto Head); patch the indices back to 0..N-1 after import. _(source: UT3 Characters for UT2004/docs/findings.md)_
-- **ragdoll**: Karma (.ka) bone ids must be lower case: the engine lowercases RefSkeleton names before a case-sensitive lookup. LevelInfo.MaxRagdolls defaults to 4. _(source: UT3 Characters for UT2004/docs/findings.md)_
-- **packages**: Never give a .u and a .uax/.ukx the same package name: packages resolve by name across extensions and shadow each other. _(source: UT3 Characters for UT2004/docs/findings.md)_
-- **menu**: A UPL record with any Menu= value other than "" or "SP" is a lock key on retail 3369: the character shows a question mark and cannot be picked. _(source: UT99 Characters for UT2004/docs/findings.md)_
-- **menu**: Characters are found by DefaultName; a name already used by stock or another pack shadows it. Suffix clashes (for example Name_UT3). _(source: UT99 Characters for UT2004/docs/findings.md)_
-- **team**: SpeciesType.SetTeamSkin only renames Skins[0] to BodySkinName_<team>; the face is tinted only with TeamFace=1. The player-select preview sets only Skins[0] and Skins[1]. _(source: U2 Characters for UT2004/docs/findings.md)_
-- **imports**: Retail 3369 and OldUnreal 3374 ship different XGame defaults (PlayerSounds2.uax exists only in 3374). Check every shipped import against both installs. _(source: UT3 Characters for UT2004/docs/findings.md)_
-- **scale**: Match stock on-screen height: males about 92.4 UU, females 92.0, Skaarj 93.8 in Idle_Rifle. _(source: UT99 Characters for UT2004/docs/findings.md)_
+- **skeleton**: Stock Bip01 sits at pelvis height (about 50-56 UU); all body motion is on the root Bip01 and Bip01 Pelvis is constant. _(source: UT2004 format notes)_
+- **actorx**: ActorX .psk triangles are clockwise. Child bone local orientation uses the transposed matrix of the quaternion; .psa bone 0 must have ParentIndex 0. _(source: UT3 / UT2004 format notes)_
+- **actorx**: umodel-exported .psa files carry parent_index 0, zero bind translations and identity rotations on every bone; take the hierarchy and bind pose from the matching .psk. _(source: UT3 / UT2004 format notes)_
+- **import**: ucc make zeroes FMeshMaterial.TextureIndex on multi-material SkeletalMesh imports (Body maps onto Head); patch the indices back to 0..N-1 after import. _(source: UT3 / UT2004 format notes)_
+- **ragdoll**: Karma (.ka) bone ids must be lower case: the engine lowercases RefSkeleton names before a case-sensitive lookup. LevelInfo.MaxRagdolls defaults to 4. _(source: UT3 / UT2004 format notes)_
+- **packages**: Never give a .u and a .uax/.ukx the same package name: packages resolve by name across extensions and shadow each other. _(source: UT3 / UT2004 format notes)_
+- **menu**: A UPL record with any Menu= value other than "" or "SP" is a lock key on retail 3369: the character shows a question mark and cannot be picked. _(source: UT99 format notes)_
+- **menu**: Characters are found by DefaultName; a name already used by stock or another pack shadows it. Suffix clashes (for example Name_UT3). _(source: UT99 format notes)_
+- **team**: SpeciesType.SetTeamSkin only renames Skins[0] to BodySkinName_<team>; the face is tinted only with TeamFace=1. The player-select preview sets only Skins[0] and Skins[1]. _(source: Unreal II format notes)_
+- **imports**: Retail 3369 and OldUnreal 3374 ship different XGame defaults (PlayerSounds2.uax exists only in 3374). Check every shipped import against both installs. _(source: UT3 / UT2004 format notes)_
+- **scale**: Match stock on-screen height: males about 92.4 UU, females 92.0, Skaarj 93.8 in Idle_Rifle. _(source: UT99 format notes)_
 - **packages**: Not every UT2004 package is version 118-128: 30 textures packages are version 99 and Sounds/Announcer.uax is 68. Tell the game from the install, not the version alone. _(source: Unrealizer scan of the Steam UT2004 install, 2026-12-01)_
 
 <a id="uc1"></a>
@@ -228,10 +228,10 @@ Where things are: System/XBoxGame.umd holds 139 whole packages (all characters);
 
 Known quirks:
 
-- **container**: Ignore the .lin streams for characters: System/XBoxGame.umd is a plain UMOD with whole, uncompressed v119 packages. _(source: UC1 Characters for UT2004/docs/findings.md)_
+- **container**: Ignore the .lin streams for characters: System/XBoxGame.umd is a plain UMOD with whole, uncompressed v119 packages. _(source: UC1 format notes)_
 - **names**: Name entries are u16 length + chars + NUL + u32 flags, not an FString. _(source: UE Viewer GameDatabase.cpp / UnPackage2.cpp)_
-- **content**: All 24 UC1 meshes are lower-poly Xbox cuts of the UT2004 meshes; skins are the same art at Xbox resolution, except JuggFemaleBBodyA (yellow) and EgyptFemaleAHeadB. _(source: UC1 Characters for UT2004/docs/findings.md)_
-- **animation**: Each UC1 animation set has 11-15 sequences UT2004 lacks (Death_Impact*, Death_Fly, Slide*, Gesture_Cheer). _(source: UC1 Characters for UT2004/docs/findings.md)_
+- **content**: All 24 UC1 meshes are lower-poly Xbox cuts of the UT2004 meshes; skins are the same art at Xbox resolution, except JuggFemaleBBodyA (yellow) and EgyptFemaleAHeadB. _(source: UC1 format notes)_
+- **animation**: Each UC1 animation set has 11-15 sequences UT2004 lacks (Death_Impact*, Death_Fly, Slide*, Gesture_Cheer). _(source: UC1 format notes)_
 
 <a id="uc2"></a>
 ## Unreal Championship 2: The Liandri Conflict (Xbox)
@@ -255,7 +255,7 @@ Known quirks:
 - **objects**: From version 148 every property tag starts with a UseObject byte; UseObject 1 with object 0 ends the list (None), which is how struct properties end. _(source: UE Viewer GameDatabase.cpp / UnPackage2.cpp)_
 - **animation**: From version 147 animation keys sit in one byte buffer; the package stream holds each key array's byte size. Tracks are UE2.5 flex tracks (packed 48-bit quaternions). _(source: UE Viewer GameDatabase.cpp / UnPackage2.cpp)_
 - **meshes**: Static mesh index buffers are triangle strips and a section's NumFaces counts indices. Actors saved in a state store a 16-bit code offset. _(source: Unrealizer, checked on DM-Praxis.unr)_
-- **tools**: umodel needs -game=uc2 for UC2 packages; -game=ut2 for UT2004, -game=ue1 for UT99, and no -game for UT3. _(source: urPackage-UT2004-Pack/docs/findings.md)_
+- **tools**: umodel needs -game=uc2 for UC2 packages; -game=ut2 for UT2004, -game=ue1 for UT99, and no -game for UT3. _(source: UT2004 format notes)_
 
 <a id="ut3"></a>
 ## Unreal Tournament 3
@@ -275,14 +275,14 @@ Where things are: UTGame/CookedPC/Characters/*.upk, CookedPC/Weapons/WP_*.upk, C
 
 Known quirks:
 
-- **assembly**: UT3 characters are modular: DefaultCustomChar.ini lists the parts; XShoPad expands to both LShoPad and RShoPad. Parts composite into 2048x2048 body and head atlases. _(source: UT3 Characters for UT2004/docs/findings.md)_
-- **materials**: Normal maps are DirectX (-Y): invert green before a tangent-space normal node. Necris and Corrupt _E01 emissives keep the glow in R only; G and B are masks. _(source: UT3 Characters for UT2004/docs/findings.md)_
-- **uv**: Some meshes wrap mirrored UV islands outside [0,1] (Reaper U up to 2.0); sample modulo 1. _(source: UT3 Characters for UT2004/docs/findings.md)_
-- **skeleton**: UT3 cloth and hair bones are unkeyed PhysX bones: give every frame their bind translation, not (0,0,0). _(source: UT3 Characters for UT2004/docs/findings.md)_
-- **import**: UT3 has no import commandlet and exec scripts are fatal; type NEW TextureFactory / SkeletalMeshFactory commands into the editor command bar, creating material instances before meshes so PSK import auto-assigns them. _(source: UT99 Robots for UT3/docs/findings.md)_
-- **import**: After every PSK import check Launch.log for "N active bones": a skinned mesh with 1 active bone has a broken weight table. _(source: UT99 Robots for UT3/docs/findings.md)_
-- **tools**: umodel has no -game=ut3; leave -game out and it detects UT3 (version 512). _(source: UT99 Robots for UT3/docs/findings.md)_
-- **text**: Four DefaultCustomChar.ini entries misspell their description keys (Archane, Blaine, Nocture, Rock); fall back to <name>_description. _(source: UT3 Characters for UT2004/docs/findings.md)_
+- **assembly**: UT3 characters are modular: DefaultCustomChar.ini lists the parts; XShoPad expands to both LShoPad and RShoPad. Parts composite into 2048x2048 body and head atlases. _(source: UT3 / UT2004 format notes)_
+- **materials**: Normal maps are DirectX (-Y): invert green before a tangent-space normal node. Necris and Corrupt _E01 emissives keep the glow in R only; G and B are masks. _(source: UT3 / UT2004 format notes)_
+- **uv**: Some meshes wrap mirrored UV islands outside [0,1] (Reaper U up to 2.0); sample modulo 1. _(source: UT3 / UT2004 format notes)_
+- **skeleton**: UT3 cloth and hair bones are unkeyed PhysX bones: give every frame their bind translation, not (0,0,0). _(source: UT3 / UT2004 format notes)_
+- **import**: UT3 has no import commandlet and exec scripts are fatal; type NEW TextureFactory / SkeletalMeshFactory commands into the editor command bar, creating material instances before meshes so PSK import auto-assigns them. _(source: UT3 editor notes)_
+- **import**: After every PSK import check Launch.log for "N active bones": a skinned mesh with 1 active bone has a broken weight table. _(source: UT3 editor notes)_
+- **tools**: umodel has no -game=ut3; leave -game out and it detects UT3 (version 512). _(source: UT3 editor notes)_
+- **text**: Four DefaultCustomChar.ini entries misspell their description keys (Archane, Blaine, Nocture, Rock); fall back to <name>_description. _(source: UT3 / UT2004 format notes)_
 
 <a id="ut3-ps3"></a>
 ## Unreal Tournament 3 (PS3)
@@ -334,7 +334,7 @@ Where things are: UDKGame/Content and CookedPC.
 
 Known quirks:
 
-- **packages**: UE3 names and FNames are int32 index + number; object flags are 64-bit from version 195. _(source: Unrealizer/docs/findings.md)_
+- **packages**: UE3 names and FNames are int32 index + number; object flags are 64-bit from version 195. _(source: Unrealizer format notes)_
 
 <a id="ut4"></a>
 ## Unreal Tournament (2014-2017 pre-alpha, UE4)
@@ -354,7 +354,7 @@ Where things are: UnrealTournament/Content/Paks/*.pak.
 
 Known quirks:
 
-- **packages**: UT4 archives use a hybrid UE4.16/4.15 layout (pre-split skeletal mesh v5 with UE4.16 export tables) and auto-detect under --game or in the viewer; for loose version-less .uasset files pass --ue ut4 (do not use 4.15, which sets file_version_ue4=510 and misreads 64-bit export tables). _(source: Unrealizer/docs/findings.md)_
+- **packages**: UT4 archives use a hybrid UE4.16/4.15 layout (pre-split skeletal mesh v5 with UE4.16 export tables) and auto-detect under --game or in the viewer; for loose version-less .uasset files pass --ue ut4 (do not use 4.15, which sets file_version_ue4=510 and misreads 64-bit export tables). _(source: Unrealizer format notes)_
 
 <a id="ue5"></a>
 ## Unreal Engine 5 project
@@ -374,4 +374,4 @@ Where things are: <Project>/Content.
 
 Known quirks:
 
-- **import**: The reliable route into UE5 today is glTF: convert the old asset with --to gltf and import the folder with Interchange. _(source: Unrealizer/docs/findings.md)_
+- **import**: The reliable route into UE5 today is glTF: convert the old asset with --to gltf and import the folder with Interchange. _(source: Unrealizer format notes)_

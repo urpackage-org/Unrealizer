@@ -5,7 +5,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 pkg="${1:?Usage: scripts/texture-audit.sh <package> [object] [outdir]}"
 object="${2:-}"
-outdir="${3:-$root/stages/02-textures/output}"
+outdir="${3:-$root/texture-audit-out}"
 mkdir -p "$outdir"
 stem="$(basename "${pkg%.*}")"
 if [[ -n "$object" ]]; then

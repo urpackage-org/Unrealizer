@@ -717,11 +717,11 @@ mod tests {
 
     #[test]
     fn parses_ut3_log_with_spaces_and_summary_repeat() {
-        let log = "Z:\\home\\j\\Steam\\steamapps\\common\\Unreal Tournament 3\\Development\\Src\\TestMut\\Classes\\TestMut.uc(5) : Error, Bad or missing expression in '='\r\n\
+        let log = "Z:\\home\\user\\Steam\\steamapps\\common\\Unreal Tournament 3\\Development\\Src\\TestMut\\Classes\\TestMut.uc(5) : Error, Bad or missing expression in '='\r\n\
             Compile aborted due to errors.\r\n\
             Warning/Error Summary\r\n\
             ---------------------\r\n\
-            Z:\\home\\j\\Steam\\steamapps\\common\\Unreal Tournament 3\\Development\\Src\\TestMut\\Classes\\TestMut.uc(5) : Error, Bad or missing expression in '='\r\n\
+            Z:\\home\\user\\Steam\\steamapps\\common\\Unreal Tournament 3\\Development\\Src\\TestMut\\Classes\\TestMut.uc(5) : Error, Bad or missing expression in '='\r\n\
             Failure - 1 error(s), 0 warning(s)\r\n";
         let d = parse_diagnostics(log);
         assert_eq!(d.len(), 1);

@@ -1,19 +1,16 @@
 # Unrealizer findings (hard-won facts)
 
 Facts that cost a debugging session or a real-sample check to learn. Each entry
-says how it was verified. Newest first inside each section. Stage evidence
-lives in `stages/*/output/`; this file is the short form for the Unreal canon
-(`unreal_canon`, corpus `formats`), synced with `scripts/sync_project_canon.py`.
+says how it was verified. Newest first inside each section.
 
 ## UE4 / UE5 packages
 
 - **The summary layout is fully gated by three versions** (`LegacyFileVersion`,
   `FileVersionUE4`, `FileVersionUE5`) plus the editor bit
   (`PackageFlags & 0x8000_0000 == 0`). Guessing table strides breaks on real
-  files; read every field in order. Exact layout and gate table:
-  `stages/01-foundation/references/ue4-ue5-package-layout.md`. Verified
-  2026-10-20: a decoder built from it parsed all 886 `.uasset` files in the NAS
-  `UC2004_UE5` and `Tron2_UE5` projects, with the summary ending exactly at
+  files; read every field in order. Verified
+  2026-10-20: the decoder parsed all 886 `.uasset` files across two UE5 test
+  projects, with the summary ending exactly at
   `NameOffset` and the export table ending exactly at `DependsOffset`.
 - **UE 5.4+ (`LegacyFileVersion` -9, `ue5` >= 1016) moved fields.** `SavedHash`
   (20 bytes) and `TotalHeaderSize` come *before* the custom-version list, and
@@ -37,7 +34,7 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
 - **CUE4Parse reads an older-UE4 `NumTextureAllocations` field** when
   `LegacyFileVersion` > -7. Our reader skips it the same way; unverified on a
   real pre-4.27 file.
-- **No `AnimSequence` exists in either NAS UE5 project** (census 2026-10-20: 114
+- **No `AnimSequence` exists in the tested UE5 sample projects** (census 2026-10-20: 114
   Skeleton, 114 SkeletalMesh, 0 AnimSequence). An AnimSequence reference must
   come from a fresh UE 5.x editor save.
 - **Cooked writer layout (2026-10-20):** we write -7 / ue4 522 / licensee 0,
@@ -926,7 +923,7 @@ sweep on UC2, Unreal II, UT2004, UT3 Xbox 360, UT99 Dreamcast and UT4.
   - `scripts/sweep.py` classifies `v0.3.10` `script extract` `empty_reason()` outputs (`"has no UnrealScript."` and `"removed when the package was cooked."`) as `no-source` (`skipped`).
   - **13-game full sweep verified (`2026-12-06`)**: `8,933,072` assets across `17,406` packages and `51,861` renders; **0 asset failures** across Unreal, UT99, UT99 Dreamcast, UT99 PS2, UT3 PC, UT3 PS3, UT3 Xbox 360 (`420/420` readable `.xxx`), and UT4 (plus `0` failed packages on UT2004 and UC2, and `0` texture or character failures on UDK).
 
-## Early UE4, Gears of War, ActorX, & Early Prototypes (`feat/nas-prototype-cut-chars`, 2026-12-06)
+## Early UE4, Gears of War, ActorX, & Early Prototypes (prototype & early UE4 sweep, 2026-12-06)
 
 - **Early UE4 (`4.0`–`4.11`, e.g. `ElementalDemo` & `KiteDemo` `ue4=289..451`)**:
   - `FPackageFileSummary`: `VER_UE4_ASSET_REGISTRY_TAGS = 112`, `VER_UE4_SUMMARY_HAS_BULKDATA_OFFSET = 212`, `VER_UE4_WORLD_LEVEL_INFO = 224`, and `VER_UE4_ADDED_CHUNKID_TO_ASSETDATA_AND_UPACKAGE = 278`..`< 326` (`VER_UE4_CHANGED_CHUNKID_TO_BE_AN_ARRAY_OF_CHUNKIDS`), which writes a single `i32 ChunkID` in `ue4=289` before switching to `TArray<i32>` (`DefaultLitSpriteMaterial.uasset` now parses cleanly).
@@ -938,7 +935,7 @@ sweep on UC2, Unreal II, UT2004, UT3 Xbox 360, UT99 Dreamcast and UT4.
   - Gears 1 (`gow1-2006-09-25`, `gow1-2006-11-11`) whole-file `.xxx` streams write a double `PACKAGE_FILE_TAG` (`0x9E2A83C1` in the `block_size` slot for default `0x20000`), now unwrapped by `Package::decompress_if_compressed`.
   - Xbox 360 untiling (`Package::is_xbox360_ue3()`) now includes Gears 1 `v373/0` (`00_COG_TIMGAD_TEMP.xxx`) and Gears 3 `v689/10` (`GameFramework.xxx`).
 - **ActorX `.psk`/`.psa` & loose `.3d` siblings**:
-  - Added native ActorX `.psk`/`.psa` reader (`assets/psk.rs`) wired into `scan` and `convert --to gltf`, handling original UT2003 ActorX (`tf=1999801`) `VTXW0000` `u16 PointIndex + 2` padding bytes when `points.len() <= 65536`; **all 18/18** NAS `.psk` character files convert cleanly.
+  - Added native ActorX `.psk`/`.psa` reader (`assets/psk.rs`) wired into `scan` and `convert --to gltf`, handling original UT2003 ActorX (`tf=1999801`) `VTXW0000` `u16 PointIndex + 2` padding bytes when `points.len() <= 65536`; **all 18/18** tested `.psk` character files convert cleanly.
   - Loose `.3d` (`export-mesh3d`) now resolves case-insensitive `_d`/`_a`, `*d`/`*a`, and sibling `*_a.3d_nested/` folders (`B1EXP_D.3D`, `8ball3_d.3d`), and `read_frames` (`vertex_mesh.rs`) skips trailing frame alignment padding (`0864v/Models/Kralld.3d`: 254 verts in 1024-byte frames).
 - **Early prototype packages (`UE1 v54/0`, `UC1 v119/29`, `Warfare / Early UE3 v186/0`, `Unreal 0.88 v35`)**:
   - UE1 `version < 54` omits the import/export `PackageIndex` (outer); `v54+` reads it as `i32` (e.g. Unreal v200's `FireEffect13.utx`, package `v54/0`).

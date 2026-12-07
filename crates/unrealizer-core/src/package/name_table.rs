@@ -16,8 +16,7 @@ pub struct NameTableEntry {
     pub flags: u64,
     /// UE4/5 only (0 for UE1-3): case-insensitive and case-preserving name
     /// hashes, present in name-table entries since roughly UE4.12. Real
-    /// UE4/5 test content (Lyra, City Sample, Starter Content — see
-    /// `shared/test-packages.md`) postdates that, so this is assumed always
+    /// UE4/5 test content (Lyra, City Sample, Starter Content) postdates that, so this is assumed always
     /// present for the UE4/5 path; pre-4.12 assets are out of scope.
     pub non_case_preserving_hash: u16,
     pub case_preserving_hash: u16,

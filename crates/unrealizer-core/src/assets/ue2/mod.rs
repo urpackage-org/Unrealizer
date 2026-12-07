@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE2 (UT2003 / UT2004) character deserialization.
 //!
 //! Reads the `USkeletalMesh` (float positions/UVs, `FVertInfluence` skinning,
@@ -10,6 +12,7 @@ mod anim;
 pub mod material;
 mod mesh;
 mod static_mesh;
+pub mod uc2_skins;
 
 // UE1/UE2 share the `UTexture` reader (see `assets::texture`).
 pub use crate::assets::texture::{

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 /// UE3 `ECompressionFlags` codec bits (the low 3 bits pick the codec; the
 /// remaining bits are compressor hints — memory/speed bias, "for packaging"
 /// — that don't affect how a decompressor reads the data).

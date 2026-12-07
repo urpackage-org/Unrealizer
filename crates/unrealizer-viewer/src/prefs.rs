@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Persistent user preferences for theme, 3D backdrop, and lighting clarity.
 
 use std::path::{Path, PathBuf};
@@ -27,6 +29,8 @@ pub struct ViewerPrefs {
     /// Ask GitHub once at startup whether a newer release exists.
     #[serde(default = "default_true")]
     pub check_updates_on_startup: bool,
+    /// The Content Browser's folder when the viewer last ran.
+    pub last_folder: Option<PathBuf>,
 }
 
 fn default_true() -> bool {
@@ -45,6 +49,7 @@ impl Default for ViewerPrefs {
             show_grid: true,
             show_bones: false,
             check_updates_on_startup: true,
+            last_folder: None,
         }
     }
 }
@@ -84,11 +89,13 @@ impl ViewerPrefs {
             }
         }
         ui.separator();
-        ui.label("Brightness");
-        let slider = ui.add(
-            egui::Slider::new(&mut self.exposure, MIN_EXPOSURE..=MAX_EXPOSURE)
-                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-        );
+        let l = ui.label("Brightness");
+        let slider = ui
+            .add(
+                egui::Slider::new(&mut self.exposure, MIN_EXPOSURE..=MAX_EXPOSURE)
+                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+            )
+            .labelled_by(l.id);
         if slider.changed() {
             out.changed = true;
         }
@@ -187,6 +194,7 @@ mod tests {
             show_grid: false,
             show_bones: true,
             check_updates_on_startup: false,
+            last_folder: Some(PathBuf::from("/games/UT2004")),
         };
         let json = serde_json::to_string(&prefs).unwrap();
         let parsed: ViewerPrefs = serde_json::from_str(&json).unwrap();
@@ -229,5 +237,84 @@ mod tests {
         assert!((opts.exposure - MAX_EXPOSURE).abs() < 1e-6);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Where the viewer saves its own files by default:
+/// `Documents/Unrealizer/<sub>` (Linux honours `XDG_DOCUMENTS_DIR`), so
+/// saves don't depend on the folder the app was started from. Falls back to
+/// the working directory when no home folder is known.
+pub fn user_output_dir(sub: &str) -> std::path::PathBuf {
+    documents_dir()
+        .map(|d| d.join("Unrealizer"))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+        .join(sub)
+}
+
+/// The user's home folder (`HOME`, or `USERPROFILE` on Windows).
+pub fn home_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|h| !h.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+fn documents_dir() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let home = home_dir()?;
+    if !cfg!(windows) {
+        if let Some(dir) = std::env::var_os("XDG_DOCUMENTS_DIR") {
+            return Some(PathBuf::from(dir));
+        }
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
+        if let Ok(text) = std::fs::read_to_string(config.join("user-dirs.dirs")) {
+            if let Some(dir) = parse_xdg_documents(&text, &home) {
+                return Some(dir);
+            }
+        }
+    }
+    Some(home.join("Documents"))
+}
+
+/// `XDG_DOCUMENTS_DIR="$HOME/Docs"` from a `user-dirs.dirs` file.
+fn parse_xdg_documents(text: &str, home: &std::path::Path) -> Option<std::path::PathBuf> {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("XDG_DOCUMENTS_DIR="))?;
+    let value = line["XDG_DOCUMENTS_DIR=".len()..].trim_matches('"');
+    let path = match value.strip_prefix("$HOME") {
+        Some(rest) => home.join(rest.trim_start_matches('/')),
+        None => std::path::PathBuf::from(value),
+    };
+    // XDG uses $HOME itself to mean "no documents folder".
+    (path != home && !value.is_empty()).then_some(path)
+}
+
+#[cfg(test)]
+mod output_dir_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn reads_the_documents_folder_from_user_dirs() {
+        let home = Path::new("/home/u");
+        let text =
+            "# comment\nXDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOCUMENTS_DIR=\"$HOME/Dokumente\"\n";
+        assert_eq!(
+            parse_xdg_documents(text, home),
+            Some(home.join("Dokumente"))
+        );
+        assert_eq!(
+            parse_xdg_documents("XDG_DOCUMENTS_DIR=\"$HOME/\"", home),
+            None
+        );
+        assert_eq!(
+            parse_xdg_documents("XDG_DOCUMENTS_DIR=\"/data/docs\"", home),
+            Some(Path::new("/data/docs").to_path_buf())
+        );
+        assert!(user_output_dir("renders").ends_with("renders"));
     }
 }

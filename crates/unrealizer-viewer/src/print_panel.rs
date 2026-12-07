@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! "3D Print" window: a step-by-step flow from the open asset to a printable
 //! file (pose → size → make printable → split → colour & save), with a
 //! preview in the viewport that paints too-thin walls red.
@@ -25,6 +27,8 @@ pub enum PrintAction {
     RestoreAsset,
     /// A line for the output log (ok, text).
     Log(bool, String),
+    /// A file was written.
+    Saved(crate::saved::Saved),
 }
 
 enum Msg {
@@ -151,8 +155,8 @@ impl PrintPanel {
             .clone()
             .or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
             .unwrap_or_else(|| "print".into());
-        self.output = path
-            .with_file_name(format!("{stem}-print.{}", self.format.extension()))
+        self.output = crate::prefs::user_output_dir("prints")
+            .join(format!("{stem}-print.{}", self.format.extension()))
             .display()
             .to_string();
         self.source = Some(source.clone());
@@ -267,6 +271,9 @@ impl PrintPanel {
         self.busy = Some("Writing the print file…");
         std::thread::spawn(move || {
             let result = (|| {
+                if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(dir)?;
+                }
                 let model = pose::load_posed(&gltf, &pose)?;
                 let (job, mut report) = unrealizer_print::prepare(model, &opts)?;
                 report.files = unrealizer_print::write::write(&job, &out, opts.color)?;
@@ -309,9 +316,12 @@ impl PrintPanel {
                     Ok(report) => {
                         self.error = None;
                         for f in &report.files {
-                            actions.push(PrintAction::Log(
-                                true,
-                                format!("3D print saved: {}", f.display()),
+                            actions.push(PrintAction::Saved(
+                                crate::saved::Saved::new(
+                                    format!("3D print saved: {}", f.display()),
+                                    f.clone(),
+                                )
+                                .next(crate::saved::NEXT_PRINT),
                             ));
                         }
                         self.report = Some(report);
@@ -326,7 +336,11 @@ impl PrintPanel {
         if !self.open {
             return actions;
         }
-        let mut open = self.open;
+        // Esc closes the window like its × does.
+        let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && ctx.memory(|m| m.focused().is_none())
+            && !egui::Popup::is_any_open(ctx);
+        let mut open = self.open && !esc;
         egui::Window::new("⬇ 3D Print")
             .open(&mut open)
             .default_width(360.0)
@@ -349,7 +363,7 @@ impl PrintPanel {
     fn form(&mut self, ui: &mut egui::Ui, actions: &mut Vec<PrintAction>) {
         let ctx = ui.ctx().clone();
         let Some(source) = &self.source else {
-            ui.label("Open a character, weapon or mesh first, then choose File › 3D Print.");
+            ui.label("Open a character, weapon or other model first, then choose File › 3D Print.");
             return;
         };
         let title = source.asset.clone().unwrap_or_else(|| {
@@ -685,22 +699,26 @@ fn preview_mesh(job: &PrintJob, min_wall: f32) -> ViewMesh {
                 1.0,
             ],
             texture: None,
+            normal_map: None,
             masked: false,
             blend_mode: unrealizer_core::ir::material::BlendMode::Opaque,
             alpha_cutoff: 0.5,
             unlit: false,
             one_sided: false,
+            surface: Default::default(),
         })
         .collect();
     materials.push(ViewMaterial {
         name: "Too thin".into(),
         base_color: [0.9, 0.15, 0.15, 1.0],
         texture: None,
+        normal_map: None,
         masked: false,
         blend_mode: unrealizer_core::ir::material::BlendMode::Opaque,
         alpha_cutoff: 0.5,
         unlit: false,
         one_sided: false,
+        surface: Default::default(),
     });
 
     // Flat shading: three vertices per triangle.

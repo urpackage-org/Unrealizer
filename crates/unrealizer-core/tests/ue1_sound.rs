@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 use unrealizer_core::assets::sound;
 use unrealizer_core::codecs::audio::parse_wav;
 use unrealizer_core::convert::write::uax::{write_uax, UaxSound, UaxTarget};

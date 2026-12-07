@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Map Builder: lay out a map from simple brushes, meshes and map pieces of
 //! any supported Unreal game, plus player starts, pickups and lights, and
 //! export it as an UnrealEd `.t3d` (UT99 / UT2004) and a glTF scene. The
@@ -5,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 
 use eframe::egui::{self, RichText};
@@ -12,11 +15,15 @@ use glam::{Mat4, Vec3};
 use unrealizer_core::ir::IrSkeletalMesh;
 use unrealizer_core::mapbuild::geometry::append_polys;
 use unrealizer_core::mapbuild::pieces::export_gltf;
+use unrealizer_core::mapbuild::textures::{unknown_textures, TextureCheck, TextureIndex};
 use unrealizer_core::mapbuild::{
     item_geometry, t3d, BrushShape, CropBox, Csg, ItemKind, MapItem, MapProject, PieceCache,
     TargetGame, PICKUPS,
 };
 
+use unrealizer_core::games::{identify, Game};
+
+use crate::history::{self, History, Step};
 use crate::loaders::PackageEntry;
 use crate::scene::{AssetKind, ViewMesh};
 use crate::theme;
@@ -25,7 +32,10 @@ use crate::theme;
 pub enum MapEvent {
     /// Replace the viewport scene with these meshes (world transforms).
     Show(Vec<(Arc<ViewMesh>, Mat4)>),
+    /// Point the camera at one item (double-click in the Items list).
+    Focus(Arc<ViewMesh>, Mat4),
     Info(String),
+    Saved(crate::saved::Saved),
     Error(String),
 }
 
@@ -42,11 +52,67 @@ pub struct MapBuilder {
     last_steps: Option<String>,
     last_warnings: Vec<String>,
     dirty: bool,
+    history: History<MapProject>,
+    textures: TextureLookup,
+}
+
+/// The target game's texture names, read once per game in the background.
+#[derive(Default)]
+struct TextureLookup {
+    game: Option<TargetGame>,
+    pending: Option<Receiver<Option<TextureIndex>>>,
+    /// `None` when the game is not installed (nothing to check against).
+    index: Option<Arc<TextureIndex>>,
+}
+
+impl TextureLookup {
+    /// The index for `game`, starting a scan when the game changes.
+    fn get(&mut self, game: TargetGame, ctx: &egui::Context) -> Option<Arc<TextureIndex>> {
+        if self.game != Some(game) {
+            self.game = Some(game);
+            self.index = None;
+            let (tx, rx) = mpsc::channel();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let index = find_install(game)
+                    .map(|root| TextureIndex::scan(&root))
+                    .filter(|ix| !ix.is_empty());
+                let _ = tx.send(index);
+                ctx.request_repaint();
+            });
+            self.pending = Some(rx);
+        }
+        if let Some(rx) = &self.pending {
+            if let Ok(index) = rx.try_recv() {
+                self.index = index.map(Arc::new);
+                self.pending = None;
+            }
+        }
+        self.index.clone()
+    }
+}
+
+/// Where `game` is installed, if Unrealizer can find it.
+fn find_install(game: TargetGame) -> Option<PathBuf> {
+    let want = match game {
+        TargetGame::Ut99 => Game::Ut99,
+        TargetGame::Ut2004 => Game::Ut2004,
+    };
+    crate::builder::detect_viewer_installs()
+        .into_iter()
+        .map(|i| (i.game, i.root))
+        .chain(
+            crate::browser::detect_game_installs()
+                .into_iter()
+                .filter_map(|(_, root)| Some((identify(&root)?, root))),
+        )
+        .find(|(g, _)| *g == want)
+        .map(|(_, root)| root)
 }
 
 impl Default for MapBuilder {
     fn default() -> Self {
-        let out = std::env::current_dir().unwrap_or_default().join("maps");
+        let out = crate::prefs::user_output_dir("maps");
         MapBuilder {
             project: MapProject::starter("DM-MyFirstMap", TargetGame::Ut2004),
             selected: None,
@@ -59,6 +125,8 @@ impl Default for MapBuilder {
             last_steps: None,
             last_warnings: Vec::new(),
             dirty: true,
+            history: History::default(),
+            textures: TextureLookup::default(),
         }
     }
 }
@@ -210,6 +278,44 @@ impl MapBuilder {
         self.dirty = true;
     }
 
+    /// Drop the selection (Esc).
+    pub fn deselect(&mut self) {
+        if self.selected.take().is_some() {
+            self.dirty = true;
+        }
+    }
+
+    fn focus_event(&mut self, index: usize) -> Option<MapEvent> {
+        let mesh = self.preview(index).ok()??;
+        let at = Vec3::from(self.project.items[index].location);
+        Some(MapEvent::Focus(mesh, Mat4::from_translation(at)))
+    }
+
+    /// Go one step back or forward in the project's history.
+    pub fn step(&mut self, step: Step) -> bool {
+        let restored = match step {
+            Step::Undo => self.history.undo(&self.project),
+            Step::Redo => self.history.redo(&self.project),
+        };
+        let Some(project) = restored else {
+            return false;
+        };
+        self.project = project;
+        if self.selected.is_some_and(|i| i >= self.project.items.len()) {
+            self.selected = None;
+        }
+        self.dirty = true;
+        true
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.history.can_undo(&self.project)
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
     fn add(&mut self, mut item: MapItem) {
         // Drop new things in front of the last selected one, or at the origin.
         if let Some(sel) = self.selected.and_then(|i| self.project.items.get(i)) {
@@ -240,9 +346,14 @@ impl MapBuilder {
         selection: Option<(&Path, Option<&PackageEntry>)>,
     ) -> Vec<MapEvent> {
         let mut events = Vec::new();
+        let ctx = ui.ctx().clone();
+        let clicked = history::buttons(ui, self.can_undo(), self.can_redo());
+        if let Some(step) = history::shortcut(&ctx).or(clicked) {
+            self.step(step);
+        }
         ui.label(
             RichText::new(
-                "Carve rooms out of solid space, add solid shapes, drop in meshes or \
+                "Carve rooms out of solid space, add solid shapes, drop in models or \
                  pieces of maps from any game, then place starts, pickups and lights.",
             )
             .size(11.0)
@@ -258,9 +369,12 @@ impl MapBuilder {
         {
             self.dirty = true;
         }
-        self.items_ui(ui);
-        self.selected_ui(ui);
+        self.items_ui(ui, &mut events);
+        self.selected_ui(ui, selection);
         self.export_ui(ui, &mut events);
+        if history::settled(&ctx) {
+            self.history.record(&self.project);
+        }
         if self.dirty {
             self.dirty = false;
             events.push(self.scene_event());
@@ -273,17 +387,20 @@ impl MapBuilder {
             .default_open(true)
             .show(ui, |ui| {
                 egui::Grid::new("map_props").num_columns(2).show(ui, |ui| {
-                    ui.label("Name");
+                    let l = ui.label("Name");
                     ui.text_edit_singleline(&mut self.project.name)
+                        .labelled_by(l.id)
                         .on_hover_text(
                             "File name; the prefix picks the game type (DM-, CTF-, ...)",
                         );
                     ui.end_row();
-                    ui.label("Title");
-                    ui.text_edit_singleline(&mut self.project.title);
+                    let l = ui.label("Title");
+                    ui.text_edit_singleline(&mut self.project.title)
+                        .labelled_by(l.id);
                     ui.end_row();
-                    ui.label("Author");
-                    ui.text_edit_singleline(&mut self.project.author);
+                    let l = ui.label("Author");
+                    ui.text_edit_singleline(&mut self.project.author)
+                        .labelled_by(l.id);
                     ui.end_row();
                     ui.label("Game");
                     let before = self.project.game;
@@ -316,10 +433,11 @@ impl MapBuilder {
                         self.dirty = true;
                     }
                 });
-                ui.add(
+                let r = ui.add(
                     egui::TextEdit::singleline(&mut self.project_file)
                         .desired_width(ui.available_width()),
                 );
+                crate::viewport::name_widget(&r, egui::Role::TextInput, "Project file");
                 ui.horizontal(|ui| {
                     if ui.button("📂 Open").clicked() {
                         match std::fs::read_to_string(self.project_file.trim())
@@ -342,9 +460,13 @@ impl MapBuilder {
                             .map_or(Ok(()), std::fs::create_dir_all)
                             .and_then(|_| std::fs::write(&path, self.project.to_json()));
                         match result {
-                            Ok(()) => {
-                                events.push(MapEvent::Info(format!("Saved {}", path.display())))
-                            }
+                            Ok(()) => events.push(MapEvent::Saved(
+                                crate::saved::Saved::new(
+                                    format!("Saved {}", path.display()),
+                                    path.clone(),
+                                )
+                                .next(crate::saved::NEXT_MAP_PROJECT),
+                            )),
                             Err(e) => events.push(MapEvent::Error(format!("Save failed: {e}"))),
                         }
                     }
@@ -440,7 +562,7 @@ impl MapBuilder {
                     }
                 });
                 ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("pickup_pick")
+                    let combo = egui::ComboBox::from_id_salt("pickup_pick")
                         .selected_text(PICKUPS[self.pickup_pick].label)
                         .width(170.0)
                         .show_ui(ui, |ui| {
@@ -448,6 +570,7 @@ impl MapBuilder {
                                 ui.selectable_value(&mut self.pickup_pick, i, p.label);
                             }
                         });
+                    crate::viewport::name_combo(&combo.response, "Pickup to add");
                     if ui.button("➕ Pickup").clicked() {
                         self.add(MapItem::new(
                             ItemKind::Pickup {
@@ -474,7 +597,7 @@ impl MapBuilder {
                 if ui
                     .add_enabled(can_add, egui::Button::new(label))
                     .on_hover_text(
-                        "A mesh from any game, or a whole map. Pick it in the Content Browser first.",
+                        "A model from any game, or a whole map. Pick it in the Content Browser first.",
                     )
                     .clicked()
                 {
@@ -507,6 +630,22 @@ impl MapBuilder {
             });
     }
 
+    /// Add a Content Browser pick ("Use in Map Builder") as a new item.
+    /// Returns the log line: `Ok` for a note, `Err` for a failure.
+    pub fn add_from_browser(
+        &mut self,
+        path: &Path,
+        object: Option<&str>,
+    ) -> Result<String, String> {
+        let mut events = Vec::new();
+        self.add_asset(path, object.map(str::to_string), None, &mut events);
+        match events.pop() {
+            Some(MapEvent::Error(e)) => Err(e),
+            Some(MapEvent::Info(note)) => Ok(note),
+            _ => Ok(String::new()),
+        }
+    }
+
     fn add_asset(
         &mut self,
         path: &Path,
@@ -534,11 +673,25 @@ impl MapBuilder {
         }
     }
 
-    fn items_ui(&mut self, ui: &mut egui::Ui) {
+    fn items_ui(&mut self, ui: &mut egui::Ui, events: &mut Vec<MapEvent>) {
+        // Delete removes the selected item when no text field has the keys.
+        if let Some(i) = self.selected.filter(|i| *i < self.project.items.len()) {
+            let delete = ui.ctx().memory(|m| m.focused().is_none())
+                && ui.input(|inp| inp.key_pressed(egui::Key::Delete));
+            if delete {
+                self.project.items.remove(i);
+                self.selected = None;
+                self.dirty = true;
+            }
+        }
         egui::CollapsingHeader::new(format!("Items ({})", self.project.items.len()))
             .default_open(true)
             .show(ui, |ui| {
+                // 0 select, 1 duplicate, -1 delete, 2 focus, 3 up, 4 down.
                 let mut action: Option<(usize, i32)> = None;
+                let mut step = None;
+                let (can_undo, can_redo) = (self.can_undo(), self.can_redo());
+                let count = self.project.items.len();
                 for (i, item) in self.project.items.iter().enumerate() {
                     ui.horizontal(|ui| {
                         let icon = match &item.kind {
@@ -552,19 +705,79 @@ impl MapBuilder {
                             ItemKind::Pickup { .. } => "✚",
                         };
                         let sel = self.selected == Some(i);
-                        if ui
-                            .selectable_label(sel, format!("{icon} {}", item.display_name()))
-                            .clicked()
-                        {
-                            action = Some((i, 0));
-                        }
+                        // Buttons first from the right; the name takes what's left.
+                        // Only the selected row shows them, so the list stays
+                        // calm; every row has them on right-click.
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("✖").on_hover_text("Delete").clicked() {
-                                action = Some((i, -1));
+                            if sel {
+                                if ui.small_button("✖").on_hover_text("Delete (Del)").clicked() {
+                                    action = Some((i, -1));
+                                }
+                                if ui
+                                    .small_button("Duplicate")
+                                    .on_hover_text("Add a copy next to it")
+                                    .clicked()
+                                {
+                                    action = Some((i, 1));
+                                }
                             }
-                            if ui.small_button("Copy").on_hover_text("Duplicate").clicked() {
-                                action = Some((i, 1));
-                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    let r = ui
+                                        .add(
+                                            egui::Button::selectable(
+                                                sel,
+                                                format!("{icon} {}", item.display_name()),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(format!(
+                                            "{}\nClick to select. Double-click to look at it. \
+                                             Right-click for more.",
+                                            item.display_name()
+                                        ));
+                                    if r.double_clicked() {
+                                        action = Some((i, 2));
+                                    } else if r.clicked() {
+                                        action = Some((i, 0));
+                                    }
+                                    r.context_menu(|ui| {
+                                        let label = if sel { "Deselect (Esc)" } else { "Select" };
+                                        if ui.button(label).clicked() {
+                                            action = Some((i, 0));
+                                        }
+                                        if ui.button("🔍 Look at it").clicked() {
+                                            action = Some((i, 2));
+                                        }
+                                        ui.separator();
+                                        if ui.button("Duplicate").clicked() {
+                                            action = Some((i, 1));
+                                        }
+                                        if ui
+                                            .add_enabled(i > 0, egui::Button::new("Move up"))
+                                            .clicked()
+                                        {
+                                            action = Some((i, 3));
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                i + 1 < count,
+                                                egui::Button::new("Move down"),
+                                            )
+                                            .clicked()
+                                        {
+                                            action = Some((i, 4));
+                                        }
+                                        ui.separator();
+                                        if ui.button("✖ Delete").clicked() {
+                                            action = Some((i, -1));
+                                        }
+                                        ui.separator();
+                                        history::menu_items(ui, can_undo, can_redo, &mut step);
+                                    });
+                                },
+                            );
                         });
                     });
                 }
@@ -574,6 +787,23 @@ impl MapBuilder {
                             None
                         } else {
                             Some(i)
+                        };
+                        self.dirty = true;
+                    }
+                    Some((i, 2)) => {
+                        if self.selected != Some(i) {
+                            self.selected = Some(i);
+                            self.dirty = true;
+                        }
+                        events.extend(self.focus_event(i));
+                    }
+                    Some((i, d @ (3 | 4))) => {
+                        let j = if d == 3 { i - 1 } else { i + 1 };
+                        self.project.items.swap(i, j);
+                        self.selected = match self.selected {
+                            Some(s) if s == i => Some(j),
+                            Some(s) if s == j => Some(i),
+                            s => s,
                         };
                         self.dirty = true;
                     }
@@ -591,15 +821,24 @@ impl MapBuilder {
                     }
                     None => {}
                 }
+                if let Some(step) = step {
+                    self.step(step);
+                }
                 ui.checkbox(&mut self.snap, "Snap to 16-unit grid");
             });
     }
 
-    fn selected_ui(&mut self, ui: &mut egui::Ui) {
+    fn selected_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        selection: Option<(&Path, Option<&PackageEntry>)>,
+    ) {
         let Some(i) = self.selected.filter(|i| *i < self.project.items.len()) else {
             return;
         };
         let snap = self.snap;
+        let game = self.project.game;
+        let textures = self.textures.get(game, ui.ctx());
         let item = &mut self.project.items[i];
         let before = item.clone();
         egui::CollapsingHeader::new("Selected")
@@ -633,7 +872,12 @@ impl MapBuilder {
                         });
                         ui.end_row();
                     }
-                    kind_ui(ui, &mut item.kind);
+                    kind_ui(
+                        ui,
+                        &mut item.kind,
+                        picked_texture(selection),
+                        textures.as_deref().map(|ix| (game, ix)),
+                    );
                 });
             });
         if snap && item.location != before.location {
@@ -648,7 +892,11 @@ impl MapBuilder {
         egui::CollapsingHeader::new("Build & export")
             .default_open(true)
             .show(ui, |ui| {
-                for problem in self.project.check() {
+                let mut problems = self.project.check();
+                if let Some(ix) = self.textures.get(self.project.game, ui.ctx()) {
+                    problems.extend(unknown_textures(&self.project, &ix));
+                }
+                for problem in problems {
                     ui.label(
                         RichText::new(format!("⚠ {problem}"))
                             .color(theme::warn())
@@ -656,11 +904,12 @@ impl MapBuilder {
                     );
                 }
                 ui.horizontal(|ui| {
-                    ui.label("Folder");
+                    let l = ui.label("Folder");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.export_dir)
                             .desired_width(f32::INFINITY),
-                    );
+                    )
+                    .labelled_by(l.id);
                 });
                 let label = format!("🗺 Export {} map (.t3d + glTF)", self.project.game.label());
                 let button = egui::Button::new(RichText::new(label).color(theme::text_bright()))
@@ -668,8 +917,13 @@ impl MapBuilder {
                 if ui.add(button).clicked() {
                     match self.export() {
                         Ok((dir, steps, warnings)) => {
-                            events
-                                .push(MapEvent::Info(format!("Exported map to {}", dir.display())));
+                            events.push(MapEvent::Saved(
+                                crate::saved::Saved::new(
+                                    format!("Exported map to {}", dir.display()),
+                                    dir.clone(),
+                                )
+                                .next(crate::saved::NEXT_MAP),
+                            ));
                             for w in &warnings {
                                 events.push(MapEvent::Error(format!("Map: {w}")));
                             }
@@ -725,7 +979,60 @@ fn vec3_ui(ui: &mut egui::Ui, v: &mut [f32; 3], speed: f32) {
     });
 }
 
-fn kind_ui(ui: &mut egui::Ui, kind: &mut ItemKind) {
+/// Warn under the Texture field that the game has no texture by that name,
+/// with a one-click fix when a close name exists.
+fn texture_warning_ui(
+    ui: &mut egui::Ui,
+    texture: &mut Option<String>,
+    name: &str,
+    game: TargetGame,
+    suggestion: Option<String>,
+) {
+    let game = game.label();
+    ui.label(
+        RichText::new(format!("⚠ {game} has no texture named {name}"))
+            .color(theme::warn())
+            .size(10.5),
+    )
+    .on_hover_text(format!(
+        "Not found in {game}'s Textures folder. UnrealEd uses its default texture for \
+         names it can't find. If {name} is in another package, open that package in \
+         UnrealEd's Texture Browser before you import the map."
+    ));
+    if let Some(s) = suggestion {
+        if ui
+            .button(format!("Use {s}"))
+            .on_hover_text(format!("Change the texture to {s}"))
+            .clicked()
+        {
+            *texture = Some(s);
+        }
+    }
+}
+
+/// The texture selected in the Content Browser, as (name, package file name).
+fn picked_texture<'a>(
+    selection: Option<(&'a Path, Option<&'a PackageEntry>)>,
+) -> Option<(&'a str, String)> {
+    let (path, obj) = selection?;
+    let obj = obj?;
+    let class = obj.class.to_ascii_lowercase();
+    if !class.contains("texture") || class == "texturecube" {
+        return None;
+    }
+    let file = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Some((obj.name.as_str(), file))
+}
+
+fn kind_ui(
+    ui: &mut egui::Ui,
+    kind: &mut ItemKind,
+    picked: Option<(&str, String)>,
+    textures: Option<(TargetGame, &TextureIndex)>,
+) {
     match kind {
         ItemKind::Brush {
             shape,
@@ -776,16 +1083,49 @@ fn kind_ui(ui: &mut egui::Ui, kind: &mut ItemKind) {
             });
             ui.end_row();
             ui.label("Texture");
-            let mut text = texture.clone().unwrap_or_default();
-            if ui
-                .text_edit_singleline(&mut text)
-                .on_hover_text(
-                    "Texture name in the game, e.g. Wal2 (UT99). Empty = editor default.",
-                )
-                .changed()
-            {
-                *texture = (!text.trim().is_empty()).then_some(text);
-            }
+            ui.vertical(|ui| {
+                let mut text = texture.clone().unwrap_or_default();
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut text)
+                            .hint_text("editor default")
+                            .desired_width(160.0),
+                    )
+                    .on_hover_text(
+                        "Texture name in the game, e.g. Wal2 (UT99). Empty = editor default. \
+                         Or click a texture in the Content Browser and press Use.",
+                    )
+                    .changed()
+                {
+                    *texture = (!text.trim().is_empty()).then_some(text);
+                }
+                if let (Some(name), Some((game, index))) = (texture.clone(), textures) {
+                    if let TextureCheck::Unknown { suggestion } = index.check(&name) {
+                        texture_warning_ui(ui, texture, &name, game, suggestion);
+                    }
+                }
+                match picked {
+                    Some((name, file)) => {
+                        if ui
+                            .button(format!("🖼 Use {name}"))
+                            .on_hover_text(format!(
+                                "Put this brush's texture to {name} from {file}. Before you \
+                                 import the map, open {file} in UnrealEd's Texture Browser."
+                            ))
+                            .clicked()
+                        {
+                            *texture = Some(name.to_string());
+                        }
+                    }
+                    None => {
+                        ui.label(
+                            RichText::new("Tip: click a texture in the Content Browser to use it.")
+                                .size(10.5)
+                                .color(theme::text_dim()),
+                        );
+                    }
+                }
+            });
             ui.end_row();
         }
         ItemKind::Mesh {
@@ -870,6 +1210,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_selected_texture_can_be_picked() {
+        let pkg = Path::new("/games/UT99/Textures/GenFluid.utx");
+        let tex = PackageEntry {
+            name: "Wal2".into(),
+            class: "Texture".into(),
+        };
+        let mesh = PackageEntry {
+            name: "Soldier".into(),
+            class: "LodMesh".into(),
+        };
+        assert_eq!(
+            picked_texture(Some((pkg, Some(&tex)))),
+            Some(("Wal2", "GenFluid.utx".to_string()))
+        );
+        assert_eq!(picked_texture(Some((pkg, Some(&mesh)))), None);
+        assert_eq!(picked_texture(Some((pkg, None))), None);
+        assert_eq!(picked_texture(None), None);
+    }
+
+    #[test]
     fn starter_previews_every_item() {
         let mut b = MapBuilder::default();
         let MapEvent::Show(models) = b.scene_event() else {
@@ -879,6 +1239,114 @@ mod tests {
         // The carved room is drawn inside-out in the subtract colour.
         assert_eq!(models[0].0.materials[0].base_color, SUB_COLOR);
         assert!(b.last_warnings.is_empty());
+    }
+
+    fn frame(ctx: &egui::Context, b: &mut MapBuilder, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            b.ui(ui, None);
+        });
+        out.textures_delta.clear();
+    }
+
+    fn ctrl_key(key: egui::Key, shift: bool) -> egui::Event {
+        let mut modifiers = egui::Modifiers::COMMAND;
+        modifiers.shift = shift;
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn ctrl_z_undoes_and_ctrl_shift_z_redoes_an_edit() {
+        let ctx = egui::Context::default();
+        let mut b = MapBuilder::default();
+        let start = b.project.items.len();
+        frame(&ctx, &mut b, vec![]);
+        b.add(MapBuilder::brush(
+            BrushShape::Box {
+                x: 64.0,
+                y: 64.0,
+                z: 64.0,
+            },
+            Csg::Add,
+            0.0,
+        ));
+        frame(&ctx, &mut b, vec![]);
+        assert_eq!(b.project.items.len(), start + 1);
+        frame(&ctx, &mut b, vec![ctrl_key(egui::Key::Z, false)]);
+        assert_eq!(b.project.items.len(), start);
+        assert_eq!(b.selected, None, "selection of a removed item is dropped");
+        frame(&ctx, &mut b, vec![ctrl_key(egui::Key::Z, true)]);
+        assert_eq!(b.project.items.len(), start + 1);
+        frame(&ctx, &mut b, vec![ctrl_key(egui::Key::Z, false)]);
+        frame(&ctx, &mut b, vec![ctrl_key(egui::Key::Y, false)]);
+        assert_eq!(b.project.items.len(), start + 1);
+    }
+
+    #[test]
+    fn unknown_texture_name_warns_and_offers_the_close_one() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut b = MapBuilder::default();
+        let mut ix = TextureIndex::default();
+        ix.add("GenFluid", "Wal2");
+        b.textures = TextureLookup {
+            game: Some(b.project.game),
+            pending: None,
+            index: Some(Arc::new(ix)),
+        };
+        b.add(MapBuilder::brush(
+            BrushShape::Box {
+                x: 64.0,
+                y: 64.0,
+                z: 64.0,
+            },
+            Csg::Add,
+            0.0,
+        ));
+        b.project.items.last_mut().unwrap().kind = ItemKind::Brush {
+            shape: BrushShape::Box {
+                x: 64.0,
+                y: 64.0,
+                z: 64.0,
+            },
+            csg: Csg::Add,
+            texture: Some("Wall2".into()),
+        };
+
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([480.0, 2400.0])
+            .with_accessibility_check(false)
+            .build_ui_state(
+                |ui, b: &mut MapBuilder| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        b.ui(ui, None);
+                    });
+                },
+                b,
+            );
+        h.run_ok();
+        h.get_by_label("⚠ UT2004 has no texture named Wall2");
+        assert!(h
+            .query_by_label_contains(
+                "has no texture named Wall2, so UnrealEd will use its default. Did you mean Wal2?"
+            )
+            .is_some());
+        h.get_by_label("Use Wal2").click();
+        h.run_ok();
+        let ItemKind::Brush { texture, .. } = &h.state().project.items.last().unwrap().kind else {
+            panic!("not a brush");
+        };
+        assert_eq!(texture.as_deref(), Some("Wal2"));
+        assert!(h.query_by_label_contains("has no texture named").is_none());
     }
 
     #[test]

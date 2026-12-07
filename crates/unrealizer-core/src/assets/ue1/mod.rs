@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE1 (Unreal / UT99 / Deus Ex) character deserialization.
 //!
 //! Reads the `USkeletalMesh` (packed-int16 vertices, one weight per vertex) and

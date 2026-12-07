@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! 3MF: millimetres, one object per part, with colour from the Materials
 //! extension (texture groups, colour groups or a filament palette).
 

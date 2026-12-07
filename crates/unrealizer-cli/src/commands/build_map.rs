@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! `build-map`: turn a map project (brushes, meshes and pieces from any
 //! game, player starts, pickups, lights) into an UnrealEd `.t3d` for UT99 or
 //! UT2004 plus a glTF scene.

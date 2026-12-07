@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Content Browser file tree: folders → packages → meshes inside them,
 //! like the sources panel of the Unreal editor's Content Browser.
 //!
@@ -34,9 +36,21 @@ struct DirEntry {
     family: &'static str,
 }
 
+/// Where an asset opened from a right-click menu goes once it has loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenWith {
+    Photo,
+    Print,
+    CharacterBuilder,
+    WeaponBuilder,
+    MapBuilder,
+}
+
 /// What the tree asks the app to do after a frame.
 pub enum TreeEvent {
     Load(PathBuf, Option<PackageEntry>),
+    /// Load, then hand the asset to a tool.
+    LoadWith(PathBuf, Option<PackageEntry>, OpenWith),
     LoadArchive(PathBuf, String),
     ApplyMaterial {
         slot: usize,
@@ -44,6 +58,9 @@ pub enum TreeEvent {
         object: Option<PackageEntry>,
         archive_entry: Option<String>,
     },
+    OpenInScript(PathBuf),
+    OpenFolder(PathBuf),
+    Copy(String),
     Error(String),
 }
 
@@ -60,15 +77,15 @@ enum Action {
     Toggle(PathBuf),
     ToggleRoot(usize),
     SetRoot(PathBuf),
-    Load(PathBuf, Option<PackageEntry>),
-    LoadArchive(PathBuf, String),
-    ApplyMaterial {
-        slot: usize,
-        path: PathBuf,
-        object: Option<PackageEntry>,
-        archive_entry: Option<String>,
-    },
+    Refresh(PathBuf),
+    Event(TreeEvent),
 }
+
+/// Hover text for a row: what it is, then what the mouse does with it.
+const OPEN_HINT: &str = "Double-click to open. Right-click for more.";
+const NO_GAMES_HINT: &str = "No Unreal games found yet. Drag your game's folder onto \
+     this window, or type its path in the box at the top and press Enter.";
+const FOLDER_HINT: &str = "Double-click to expand. Right-click for more.";
 
 struct Root {
     label: String,
@@ -89,6 +106,8 @@ pub struct ContentTree {
     listing_rx: mpsc::Receiver<ListingResult>,
     pub filter: String,
     pub path_edit: String,
+    /// Scroll the selected row into view the next time it is drawn.
+    scroll_to_selection: std::cell::Cell<bool>,
 }
 
 impl Default for ContentTree {
@@ -106,6 +125,7 @@ impl Default for ContentTree {
             listing_rx,
             filter: String::new(),
             path_edit: String::new(),
+            scroll_to_selection: std::cell::Cell::new(false),
         }
     }
 }
@@ -145,6 +165,23 @@ impl ContentTree {
         match self.roots.first_mut() {
             Some(first) => *first = root,
             None => self.roots.push(root),
+        }
+    }
+
+    /// Expand down to `path` (and into it, when `into_package` is set, so
+    /// an object row inside it shows), then scroll its row into view.
+    pub fn show_selection(&mut self, path: &Path, into_package: bool) {
+        self.reveal(path);
+        if into_package && loaders::is_expandable_package(path) {
+            self.open.insert(path.to_path_buf());
+        }
+        self.scroll_to_selection.set(true);
+    }
+
+    fn scroll_if_requested(&self, selected: bool, response: &egui::Response) {
+        if selected && self.scroll_to_selection.get() {
+            response.scroll_to_me(Some(egui::Align::Center));
+            self.scroll_to_selection.set(false);
         }
     }
 
@@ -204,21 +241,44 @@ impl ContentTree {
                 );
             }
             let icon = if main { "🗁" } else { "🎮" };
-            let r = row(ui, 0, Some(root.open), icon, &root.label, false, None);
+            let tip = format!("{}\n{FOLDER_HINT}", root.path.display());
+            let r = row(ui, 0, Some(root.open), icon, &root.label, false, None, &tip);
             if r.toggled || r.clicked {
                 actions.push(Action::ToggleRoot(i));
             }
-            if !main {
-                r.response.context_menu(|ui| {
-                    if ui.button("Browse from here").clicked() {
-                        actions.push(Action::SetRoot(root.path.clone()));
+            r.response.context_menu(|ui| {
+                let label = if root.open { "Collapse" } else { "Expand" };
+                if ui.button(label).clicked() {
+                    actions.push(Action::ToggleRoot(i));
+                }
+                if main {
+                    if let Some(parent) = root.path.parent() {
+                        if ui.button("⬆ Parent folder").clicked() {
+                            actions.push(Action::SetRoot(parent.to_path_buf()));
+                        }
                     }
-                });
-                r.response.on_hover_text(root.path.display().to_string());
-            }
+                } else if ui.button("Browse from here").clicked() {
+                    actions.push(Action::SetRoot(root.path.clone()));
+                }
+                folder_menu(ui, &root.path, &mut actions);
+            });
             if root.open {
                 self.folder_children(ui, &root.path, 1, &filter, hl, &mut actions);
             }
+        }
+        if self.roots.len() == 1 {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("GAME INSTALLS")
+                    .size(10.5)
+                    .color(theme::text_dim()),
+            );
+            ui.label(RichText::new(NO_GAMES_HINT).color(theme::text_dim()))
+                .on_hover_text(
+                    "Unrealizer looks in your Steam libraries and the usual retail \
+                     folders, such as C:\\UT2004. Disc, GOG and copied installs \
+                     can be anywhere.",
+                );
         }
 
         for action in actions {
@@ -240,21 +300,11 @@ impl ContentTree {
                     }
                 }
                 Action::SetRoot(path) => self.set_root(path),
-                Action::Load(path, obj) => events.push(TreeEvent::Load(path, obj)),
-                Action::LoadArchive(archive, entry) => {
-                    events.push(TreeEvent::LoadArchive(archive, entry))
+                Action::Refresh(path) => {
+                    self.dirs.remove(&path);
+                    self.ensure_dir(&path, &mut events);
                 }
-                Action::ApplyMaterial {
-                    slot,
-                    path,
-                    object,
-                    archive_entry,
-                } => events.push(TreeEvent::ApplyMaterial {
-                    slot,
-                    path,
-                    object,
-                    archive_entry,
-                }),
+                Action::Event(e) => events.push(e),
             }
         }
         // Roots opened programmatically (startup, set_root) and expanded
@@ -363,6 +413,7 @@ impl ContentTree {
         for entry in entries {
             if entry.is_dir {
                 let open = self.open.contains(&entry.path);
+                let tip = format!("{}\n{FOLDER_HINT}", entry.name);
                 let r = row(
                     ui,
                     depth,
@@ -371,14 +422,22 @@ impl ContentTree {
                     &entry.name,
                     false,
                     None,
+                    &tip,
                 );
                 if r.toggled || r.clicked {
                     actions.push(Action::Toggle(entry.path.clone()));
                 }
                 r.response.context_menu(|ui| {
+                    if ui
+                        .button(if open { "Collapse" } else { "Expand" })
+                        .clicked()
+                    {
+                        actions.push(Action::Toggle(entry.path.clone()));
+                    }
                     if ui.button("Browse from here").clicked() {
                         actions.push(Action::SetRoot(entry.path.clone()));
                     }
+                    folder_menu(ui, &entry.path, actions);
                 });
                 if open {
                     self.folder_children(ui, &entry.path, depth + 1, filter, hl, actions);
@@ -408,10 +467,29 @@ impl ContentTree {
         let family = entry.family;
         if loaders::is_archive(&entry.path) {
             let open = self.open.contains(&entry.path);
-            let r = row(ui, depth, Some(open), "🗄", &entry.name, false, Some(family));
+            let tip = format!("{}\n{FOLDER_HINT}", entry.name);
+            let r = row(
+                ui,
+                depth,
+                Some(open),
+                "🗄",
+                &entry.name,
+                false,
+                Some(family),
+                &tip,
+            );
             if r.toggled || (r.clicked && !r.double_clicked) {
                 actions.push(Action::Toggle(entry.path.clone()));
             }
+            r.response.context_menu(|ui| {
+                if ui
+                    .button(if open { "Collapse" } else { "Expand" })
+                    .clicked()
+                {
+                    actions.push(Action::Toggle(entry.path.clone()));
+                }
+                file_menu(ui, &entry.path, actions);
+            });
             if !open {
                 return;
             }
@@ -440,20 +518,36 @@ impl ContentTree {
                         } else {
                             "📦"
                         };
-                        let r = row(ui, depth + 1, None, icon, vpath, false, None);
+                        let tip = format!("{vpath}\n{OPEN_HINT}");
+                        let r = row(ui, depth + 1, None, icon, vpath, false, None, &tip);
                         if r.clicked || r.double_clicked {
-                            actions.push(Action::LoadArchive(entry.path.clone(), vpath.clone()));
+                            actions.push(Action::Event(TreeEvent::LoadArchive(
+                                entry.path.clone(),
+                                vpath.clone(),
+                            )));
                         }
-                        if vlower.ends_with(".uasset") {
-                            apply_material_context_menu(&r.response, hl.model_slots, |slot| {
-                                actions.push(Action::ApplyMaterial {
-                                    slot,
-                                    path: entry.path.clone(),
-                                    object: None,
-                                    archive_entry: Some(vpath.clone()),
+                        r.response.context_menu(|ui| {
+                            if ui.button("Open").clicked() {
+                                actions.push(Action::Event(TreeEvent::LoadArchive(
+                                    entry.path.clone(),
+                                    vpath.clone(),
+                                )));
+                            }
+                            if vlower.ends_with(".uasset") {
+                                apply_material_menu(ui, hl.model_slots, |slot| {
+                                    actions.push(Action::Event(TreeEvent::ApplyMaterial {
+                                        slot,
+                                        path: entry.path.clone(),
+                                        object: None,
+                                        archive_entry: Some(vpath.clone()),
+                                    }));
                                 });
-                            });
-                        }
+                            }
+                            ui.separator();
+                            if ui.button("📋 Copy path").clicked() {
+                                actions.push(Action::Event(TreeEvent::Copy(vpath.clone())));
+                            }
+                        });
                     }
                     if total_matches > 500 {
                         dim(
@@ -484,23 +578,50 @@ impl ContentTree {
         } else {
             file_icon(&entry.path)
         };
-        let r = row(ui, depth, open, icon, &entry.name, selected, Some(family));
+        let tip = format!("{}\n{OPEN_HINT}", entry.name);
+        let r = row(
+            ui,
+            depth,
+            open,
+            icon,
+            &entry.name,
+            selected,
+            Some(family),
+            &tip,
+        );
+        self.scroll_if_requested(selected, &r.response);
         if r.toggled {
             actions.push(Action::Toggle(entry.path.clone()));
         }
         if r.double_clicked || r.clicked {
-            actions.push(Action::Load(entry.path.clone(), None));
+            actions.push(Action::Event(TreeEvent::Load(entry.path.clone(), None)));
         }
-        if !is_package && loaders::is_image_file(&entry.path) {
-            apply_material_context_menu(&r.response, hl.model_slots, |slot| {
-                actions.push(Action::ApplyMaterial {
-                    slot,
-                    path: entry.path.clone(),
-                    object: None,
-                    archive_entry: None,
+        r.response.context_menu(|ui| {
+            if ui.button("Open").clicked() {
+                actions.push(Action::Event(TreeEvent::Load(entry.path.clone(), None)));
+            }
+            if !is_package && loaders::is_image_file(&entry.path) {
+                apply_material_menu(ui, hl.model_slots, |slot| {
+                    actions.push(Action::Event(TreeEvent::ApplyMaterial {
+                        slot,
+                        path: entry.path.clone(),
+                        object: None,
+                        archive_entry: None,
+                    }));
                 });
-            });
-        }
+            }
+            if let Some(open) = open {
+                let label = if open { "Collapse" } else { "Show contents" };
+                if ui.button(label).clicked() {
+                    actions.push(Action::Toggle(entry.path.clone()));
+                }
+            }
+            if opens_in_script(&entry.path) && ui.button("📜 Open in UnrealScript editor").clicked()
+            {
+                actions.push(Action::Event(TreeEvent::OpenInScript(entry.path.clone())));
+            }
+            file_menu(ui, &entry.path, actions);
+        });
         if open != Some(true) {
             return;
         }
@@ -510,12 +631,12 @@ impl ContentTree {
                 // packages), so say how many of them the rows below cover.
                 let counts = if listing.viewable.len() < listing.export_count {
                     format!(
-                        "{} viewable of {} exports",
+                        "{} of {} objects can be opened",
                         listing.viewable.len(),
                         listing.export_count
                     )
                 } else {
-                    format!("{} exports", listing.export_count)
+                    format!("{} objects", listing.export_count)
                 };
                 dim(
                     ui,
@@ -524,7 +645,12 @@ impl ContentTree {
                     theme::text_dim(),
                 );
                 if listing.viewable.is_empty() {
-                    dim(ui, depth + 1, "No viewable exports", theme::text_dim());
+                    dim(
+                        ui,
+                        depth + 1,
+                        "Nothing in here opens in the viewer",
+                        theme::text_dim(),
+                    );
                 }
                 let mut shown = 0usize;
                 let mut total_matches = 0usize;
@@ -538,6 +664,7 @@ impl ContentTree {
                     }
                     shown += 1;
                     let sel = hl.path == Some(entry.path.as_path()) && hl.object == Some(obj);
+                    let tip = object_hint(obj);
                     let r = row(
                         ui,
                         depth + 1,
@@ -546,21 +673,18 @@ impl ContentTree {
                         &obj.name,
                         sel,
                         None,
+                        &tip,
                     );
+                    self.scroll_if_requested(sel, &r.response);
                     if r.clicked || r.double_clicked {
-                        actions.push(Action::Load(entry.path.clone(), Some(obj.clone())));
+                        actions.push(Action::Event(TreeEvent::Load(
+                            entry.path.clone(),
+                            Some(obj.clone()),
+                        )));
                     }
-                    if loaders::is_material_or_texture_class(&obj.class) {
-                        apply_material_context_menu(&r.response, hl.model_slots, |slot| {
-                            actions.push(Action::ApplyMaterial {
-                                slot,
-                                path: entry.path.clone(),
-                                object: Some(obj.clone()),
-                                archive_entry: None,
-                            });
-                        });
-                    }
-                    r.response.on_hover_text(&obj.class);
+                    r.response.context_menu(|ui| {
+                        object_menu(ui, &entry.path, obj, hl.model_slots, actions)
+                    });
                 }
                 if total_matches > 500 {
                     dim(
@@ -572,7 +696,7 @@ impl ContentTree {
                 }
             }
             Some(Err(e)) => dim(ui, depth + 1, e, theme::error()),
-            None => dim(ui, depth + 1, "⏳ Reading exports…", theme::text_dim()),
+            None => dim(ui, depth + 1, "⏳ Reading the package…", theme::text_dim()),
         }
     }
 }
@@ -585,6 +709,27 @@ fn file_icon(path: &Path) -> &'static str {
         "ini" | "int" | "upl" | "t3d" | "json" => "⚙",
         _ => "📄",
     }
+}
+
+/// Hover text for an object row: its name, what it is in plain words, and
+/// what a double-click does with it.
+fn object_hint(obj: &PackageEntry) -> String {
+    let (kind, action) = match class_kind(&obj.class) {
+        ClassKind::Map => ("map", "fly through it"),
+        ClassKind::Image if class_icon(&obj.class) == "🎨" => ("material", "view it"),
+        ClassKind::Image => ("texture", "view it"),
+        ClassKind::Sound => ("sound", "play it"),
+        ClassKind::Script => ("UnrealScript code", "read it in the UnrealScript editor"),
+        ClassKind::Mesh => match obj.class.to_ascii_lowercase().as_str() {
+            "staticmesh" => ("model", "view it"),
+            "skeletalmesh" | "mesh" | "lodmesh" => ("animated model", "view it"),
+            _ => ("model", "view it"),
+        },
+    };
+    format!(
+        "{} · {kind} ({})\nDouble-click to {action}. Right-click for more.",
+        obj.name, obj.class
+    )
 }
 
 fn class_icon(class: &str) -> &'static str {
@@ -620,45 +765,6 @@ fn class_icon(class: &str) -> &'static str {
     }
 }
 
-fn apply_material_context_menu(
-    response: &egui::Response,
-    slots: &[String],
-    mut on_pick: impl FnMut(usize),
-) {
-    if slots.is_empty() {
-        return;
-    }
-    response.context_menu(|ui| {
-        if slots.len() <= 6 {
-            for (i, name) in slots.iter().enumerate() {
-                if ui.button(format!("Apply to Slot {i} ({name})")).clicked() {
-                    on_pick(i);
-                }
-            }
-        } else {
-            ui.menu_button("Apply to model slot", |ui| {
-                if slots.len() > 16 {
-                    egui::ScrollArea::vertical()
-                        .max_height(280.0)
-                        .show(ui, |ui| {
-                            for (i, name) in slots.iter().enumerate() {
-                                if ui.button(format!("Slot {i} ({name})")).clicked() {
-                                    on_pick(i);
-                                }
-                            }
-                        });
-                } else {
-                    for (i, name) in slots.iter().enumerate() {
-                        if ui.button(format!("Slot {i} ({name})")).clicked() {
-                            on_pick(i);
-                        }
-                    }
-                }
-            });
-        }
-    });
-}
-
 struct RowResponse {
     response: egui::Response,
     toggled: bool,
@@ -666,6 +772,164 @@ struct RowResponse {
     double_clicked: bool,
 }
 
+/// Right-click items every file and folder row shares.
+fn folder_menu(ui: &mut egui::Ui, path: &Path, actions: &mut Vec<Action>) {
+    if ui.button("🔄 Refresh").clicked() {
+        actions.push(Action::Refresh(path.to_path_buf()));
+    }
+    ui.separator();
+    if ui.button("📂 Open in file manager").clicked() {
+        actions.push(Action::Event(TreeEvent::OpenFolder(path.to_path_buf())));
+    }
+    if ui.button("📋 Copy path").clicked() {
+        actions.push(Action::Event(TreeEvent::Copy(path.display().to_string())));
+    }
+}
+
+fn file_menu(ui: &mut egui::Ui, path: &Path, actions: &mut Vec<Action>) {
+    ui.separator();
+    if let Some(dir) = path.parent() {
+        if ui.button("📂 Open containing folder").clicked() {
+            actions.push(Action::Event(TreeEvent::OpenFolder(dir.to_path_buf())));
+        }
+    }
+    if ui.button("📋 Copy path").clicked() {
+        actions.push(Action::Event(TreeEvent::Copy(path.display().to_string())));
+    }
+}
+
+/// Everything you can do with one object inside a package.
+fn object_menu(
+    ui: &mut egui::Ui,
+    package: &Path,
+    obj: &PackageEntry,
+    model_slots: &[String],
+    actions: &mut Vec<Action>,
+) {
+    let load = |with: Option<OpenWith>| match with {
+        None => Action::Event(TreeEvent::Load(package.to_path_buf(), Some(obj.clone()))),
+        Some(w) => Action::Event(TreeEvent::LoadWith(
+            package.to_path_buf(),
+            Some(obj.clone()),
+            w,
+        )),
+    };
+    let open_label = match class_kind(&obj.class) {
+        ClassKind::Script => "📜 Open in UnrealScript editor",
+        ClassKind::Sound => "🔊 Open and play",
+        _ => "Open",
+    };
+    if ui.button(open_label).clicked() {
+        actions.push(load(None));
+    }
+    if loaders::is_material_or_texture_class(&obj.class) {
+        apply_material_menu(ui, model_slots, |slot| {
+            actions.push(Action::Event(TreeEvent::ApplyMaterial {
+                slot,
+                path: package.to_path_buf(),
+                object: Some(obj.clone()),
+                archive_entry: None,
+            }));
+        });
+    }
+    if class_kind(&obj.class) == ClassKind::Mesh {
+        ui.separator();
+        for (label, with) in [
+            ("📷 Open in Photo Mode", OpenWith::Photo),
+            ("⬇ 3D Print…", OpenWith::Print),
+            ("🔨 Use in Character Builder", OpenWith::CharacterBuilder),
+            ("🔫 Use in Weapon Builder", OpenWith::WeaponBuilder),
+            ("🗺 Use in Map Builder", OpenWith::MapBuilder),
+        ] {
+            if ui.button(label).clicked() {
+                actions.push(load(Some(with)));
+            }
+        }
+    }
+    ui.separator();
+    if ui.button("📋 Copy name").clicked() {
+        actions.push(Action::Event(TreeEvent::Copy(obj.name.clone())));
+    }
+    let package_name = package
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if ui.button("📋 Copy full name").clicked() {
+        actions.push(Action::Event(TreeEvent::Copy(format!(
+            "{}'{package_name}.{}'",
+            obj.class, obj.name
+        ))));
+    }
+    if let Some(dir) = package.parent() {
+        if ui.button("📂 Open containing folder").clicked() {
+            actions.push(Action::Event(TreeEvent::OpenFolder(dir.to_path_buf())));
+        }
+    }
+}
+
+fn apply_material_menu(ui: &mut egui::Ui, slots: &[String], mut on_pick: impl FnMut(usize)) {
+    if slots.is_empty() {
+        return;
+    }
+    if slots.len() <= 6 {
+        ui.separator();
+        for (i, name) in slots.iter().enumerate() {
+            if ui.button(format!("Apply to Slot {i} ({name})")).clicked() {
+                on_pick(i);
+                ui.close();
+            }
+        }
+    } else {
+        ui.separator();
+        ui.menu_button("Apply to model slot", |ui| {
+            if slots.len() > 16 {
+                egui::ScrollArea::vertical()
+                    .max_height(280.0)
+                    .show(ui, |ui| {
+                        for (i, name) in slots.iter().enumerate() {
+                            if ui.button(format!("Slot {i} ({name})")).clicked() {
+                                on_pick(i);
+                                ui.close();
+                            }
+                        }
+                    });
+            } else {
+                for (i, name) in slots.iter().enumerate() {
+                    if ui.button(format!("Slot {i} ({name})")).clicked() {
+                        on_pick(i);
+                        ui.close();
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClassKind {
+    Mesh,
+    Map,
+    Image,
+    Sound,
+    Script,
+}
+
+fn class_kind(class: &str) -> ClassKind {
+    match class_icon(class) {
+        "🗺" => ClassKind::Map,
+        "🖼" | "🎨" => ClassKind::Image,
+        "🔊" => ClassKind::Sound,
+        "📜" => ClassKind::Script,
+        _ => ClassKind::Mesh,
+    }
+}
+
+/// Files the UnrealScript editor can open directly.
+fn opens_in_script(path: &Path) -> bool {
+    matches!(extension(path).as_str(), "u" | "uc")
+}
+
+#[allow(clippy::too_many_arguments)]
 /// One tree row: indent, optional expand arrow, icon + label, optional badge.
 fn row(
     ui: &mut egui::Ui,
@@ -675,6 +939,7 @@ fn row(
     label: &str,
     selected: bool,
     badge: Option<&str>,
+    tip: &str,
 ) -> RowResponse {
     let mut toggled = false;
     let inner = ui.horizontal(|ui| {
@@ -690,13 +955,19 @@ fn row(
             }
             None => ui.add_space(16.0),
         }
-        let r = ui.selectable_label(selected, format!("{icon} {label}"));
-        if let Some(family) = badge {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        // Badge first (right-aligned), then the name in what's left,
+        // truncated so a long file name never runs under the badge.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some(family) = badge {
                 theme::badge(ui, family, theme::family_color(family));
-            });
-        }
-        r
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Button::selectable(selected, format!("{icon} {label}")).truncate())
+                    .on_hover_text(tip)
+            })
+            .inner
+        })
+        .inner
     });
     let response = inner.inner;
     RowResponse {
@@ -764,7 +1035,7 @@ fn read_folder(folder: &Path) -> std::io::Result<Vec<DirEntry>> {
 }
 
 /// Unreal games in the usual Steam library and retail install locations.
-fn detect_game_installs() -> Vec<(String, PathBuf)> {
+pub(crate) fn detect_game_installs() -> Vec<(String, PathBuf)> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);
@@ -783,7 +1054,12 @@ fn detect_game_installs() -> Vec<(String, PathBuf)> {
         r"C:\Program Files (x86)\Steam\steamapps\common",
     ));
     libraries.push(PathBuf::from(r"C:\Program Files\Steam\steamapps\common"));
-    let retail = [r"C:\UT2004", r"C:\UnrealTournament", r"C:\UT3"];
+    let retail = [
+        r"C:\UT2004",
+        r"C:\UnrealTournament2004",
+        r"C:\UnrealTournament",
+        r"C:\UT3",
+    ];
 
     let mut found: Vec<(String, PathBuf)> = Vec::new();
     let mut push = |path: PathBuf| {
@@ -822,6 +1098,23 @@ fn is_unreal_game(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn object_hints_name_the_kind_and_the_double_click() {
+        let hint = |name: &str, class: &str| {
+            object_hint(&PackageEntry {
+                name: name.into(),
+                class: class.into(),
+            })
+        };
+        let char_hint = hint("MercFemaleA", "SkeletalMesh");
+        assert!(char_hint.starts_with("MercFemaleA · animated model (SkeletalMesh)"));
+        assert!(char_hint.contains("Double-click to view it."));
+        assert!(hint("DM-Deck16", "Level").contains("map (Level)\nDouble-click to fly through it."));
+        assert!(hint("Explo1", "Sound").contains("Double-click to play it."));
+        assert!(hint("Shield", "Shader").contains("material (Shader)"));
+        assert!(hint("xPawn", "Class").contains("UnrealScript editor"));
+    }
 
     #[test]
     fn recognises_unreal_game_folders() {

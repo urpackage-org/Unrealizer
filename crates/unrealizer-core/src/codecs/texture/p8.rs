@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! P8: Unreal's 8-bit paletted texture format (UE1/UE2). Each pixel is a
 //! single byte indexing a 256-entry RGBA palette.
 

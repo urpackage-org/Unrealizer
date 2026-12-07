@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! `unpack`: extract a UMOD container (`.umod`, `.ut4mod`, console `.umd`)
 //! or UE4/UE5 archives (`.pak`, `.utoc`/`.ucas`, or a whole `Paks` folder).
 

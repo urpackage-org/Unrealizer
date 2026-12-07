@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE5 asset deserialization.
 //!
 //! UE5 shares UE4's `UTexture2D` platform-data layout — see

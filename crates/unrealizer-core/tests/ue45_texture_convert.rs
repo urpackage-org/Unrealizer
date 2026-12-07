@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Stage 02 audit: convert a real UE1 texture through the UE4/UE5 hub
 //! writer and read the cooked mips back identically.
 

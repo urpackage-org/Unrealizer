@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Projectiles: a mesh plus the numbers that make it fly and hurt, read from
 //! a projectile class's defaults so any weapon can fire it.
 

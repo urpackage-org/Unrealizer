@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Audio codecs: RIFF WAVE parsing/writing and Ogg Vorbis → PCM decoding.
 
 use crate::error::{ParseError, Result};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Cooked UE4/UE5 `USoundWave` reader (CUE4Parse / UEViewer `UnSound.h`):
 //! supports cooked `FFormatContainer` (`OGG`, `PCM`, `WAV`, `ADPCM`, `OPUS`),
 //! raw uncooked `RawData` bulk payloads, and `FStreamedAudioChunk` reassembly

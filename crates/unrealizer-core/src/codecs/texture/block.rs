@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Block-compressed codec dispatch. Decode wraps `texture2ddecoder` (BC6H,
 //! BC7, ETC1/2, EAC, ASTC, PVRTC — decode-only) and `texpresso` (BC1-5,
 //! decode and encode). Both are real, independently-maintained crates

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Non-blocking "is there a newer release?" check against GitHub.
 //!
 //! The check runs `curl` on a background thread, so there is no new HTTP

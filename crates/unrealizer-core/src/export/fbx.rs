@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! FBX 7.4 ASCII export for meshes.
 //!
 //! Produces a single self-contained `.fbx` text document (no external buffer).

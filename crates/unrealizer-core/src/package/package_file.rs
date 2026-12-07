@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Top-level `Package`: header + name/import/export tables tied together.
 
 use std::path::{Path, PathBuf};

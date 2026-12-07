@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Character part mixer: build a new character from body regions (head, torso,
 //! arms, legs...) of characters from any supported Unreal game.
 //!
@@ -449,6 +451,10 @@ pub fn mix(
                             .push(src.textures.get(src_slot).cloned().flatten());
                         out.normal_textures
                             .push(src.normal_textures.get(src_slot).cloned().flatten());
+                        out.emissive_textures
+                            .push(src.emissive_textures.get(src_slot).cloned().flatten());
+                        out.reflections
+                            .push(src.reflections.get(src_slot).cloned().flatten());
                         new
                     });
                 let start = section.first_index as usize;

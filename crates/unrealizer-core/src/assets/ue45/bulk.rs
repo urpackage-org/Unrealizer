@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE4/UE5 `FByteBulkData`: a header, then the payload inline, later in
 //! the same file, or in the package's `.ubulk` (CUE4Parse
 //! `FByteBulkDataHeader.cs`, `TBulkData.cs`).

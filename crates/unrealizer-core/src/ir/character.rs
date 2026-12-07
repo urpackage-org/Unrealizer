@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Character aggregate root: the set of assets that must convert together to be
 //! a usable character (geometry + skeleton + animation). Materials, textures,
 //! and morph targets attach in later phases.

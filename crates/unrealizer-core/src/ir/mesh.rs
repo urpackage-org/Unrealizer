@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Canonical skeletal mesh IR: vertices, indices, sections, and influences.
 //!
 //! Vertices are canonical float32; positions/UVs are never quantized in IR

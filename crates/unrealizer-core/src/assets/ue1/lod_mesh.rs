@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE1 vertex-animated meshes stored inside packages: `LodMesh` (UT99 weapons,
 //! pickups, decorations and player models) and the older `Mesh` class (Unreal
 //! 1). Both store every animation frame as a full set of packed vertex

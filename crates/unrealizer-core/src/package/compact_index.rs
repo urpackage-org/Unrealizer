@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! `FCompactIndex`: the variable-length signed integer encoding used
 //! throughout UE1-3 packages (name/object references, array counts, string
 //! lengths). Encodes as 1-5 bytes:

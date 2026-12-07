@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE2 `UMeshAnimation` deserialization (UEViewer `UnAnim2.cpp` /
 //! `UnMesh2.h`): raw per-bone keyframe tracks (`AnalogTrack`), grouped by
 //! `MotionChunk` and sliced into sequences by `FMeshAnimSeq`.
@@ -530,6 +532,16 @@ fn read_notifies(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<(f32, Strin
     Ok(out)
 }
 
+/// Mesh bone for animation track `j`. Packages that give two bones the same
+/// name (2K4_NvidiaIntro's Skaarj, SkaarjAnims) would send both tracks to one
+/// bone by name, so the bone at the same index wins when its name matches.
+fn track_bone(skeleton: &IrSkeleton, j: usize, name: &str) -> Option<usize> {
+    match skeleton.bones.get(j) {
+        Some(b) if b.name.eq_ignore_ascii_case(name) => Some(j),
+        _ => skeleton.bone_index(name),
+    }
+}
+
 fn build_sequence(
     seq: &RawAnimSeq,
     motion: &RawMotionChunk,
@@ -561,7 +573,7 @@ fn build_sequence(
         let Some(track) = motion.anim_tracks.get(j) else {
             continue;
         };
-        let Some(bone) = skeleton.bone_index(&ref_bone.name) else {
+        let Some(bone) = track_bone(skeleton, j, &ref_bone.name) else {
             continue;
         };
 
@@ -599,4 +611,23 @@ fn build_sequence(
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::IrBone;
+
+    #[test]
+    fn tracks_for_bones_that_share_a_name_keep_their_own_bone() {
+        let mut skeleton = IrSkeleton::new();
+        skeleton.add_bone(IrBone::new("Bip01", -1));
+        skeleton.add_bone(IrBone::new("Bip01 Spine", 0));
+        skeleton.add_bone(IrBone::new("Bip01 Spine", 1));
+        assert_eq!(track_bone(&skeleton, 1, "Bip01 Spine"), Some(1));
+        assert_eq!(track_bone(&skeleton, 2, "bip01 spine"), Some(2));
+        // Animation bone order differs from the mesh: fall back to the name.
+        assert_eq!(track_bone(&skeleton, 0, "Bip01 Spine"), Some(2));
+        assert_eq!(track_bone(&skeleton, 5, "Nope"), None);
+    }
 }

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Printable file writers: STL (geometry), 3MF (geometry + colour/texture,
 //! one file for all parts) and OBJ (+ MTL + PNG textures).
 

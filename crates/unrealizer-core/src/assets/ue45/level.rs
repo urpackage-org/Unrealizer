@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Cooked UE4/UE5 maps (`.umap`): extracts placed `StaticMeshComponent`s,
 //! `InstancedStaticMeshComponent` / `HISM` / `FoliageInstancedStaticMeshComponent`
 //! instances, `SkeletalMeshComponent`s, `LandscapeComponent` heightmaps, and

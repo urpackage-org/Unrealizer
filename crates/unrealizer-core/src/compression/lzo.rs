@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 use crate::error::{ParseError, Result};
 
 const MAX_LZO_UNCOMPRESSED: usize = 256 << 20;

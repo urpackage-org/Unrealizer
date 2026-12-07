@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Provenance for a converted package: where the source came from, what engine
 //! it was read from, what class and format it carried, and how the convert path
 //! resolved it.

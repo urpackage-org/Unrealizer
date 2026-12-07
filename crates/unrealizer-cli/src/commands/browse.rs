@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Browse a package: structured summary plus per-export metadata.
 //!
 //! This is the human/AI-friendly "what is in this package?" command. The GUI

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Sound and music exports, every engine generation → [`IrSound`].
 //!
 //! | Engine | Class | On-disk layout after the script properties |

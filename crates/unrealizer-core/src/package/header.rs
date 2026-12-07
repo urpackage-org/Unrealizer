@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! `FPackageFileSummary` parsing: the fixed/semi-fixed header block at the
 //! start of every package, gated by engine generation.
 //!

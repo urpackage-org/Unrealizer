@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Character Builder: the part mixer (`unrealizer_core::mixer`) as a panel.
 //!
 //! Add characters from the Content Browser or pick a built-in showcase preset,
@@ -7,6 +9,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText};
@@ -25,6 +28,7 @@ use unrealizer_core::mixer::{
 use unrealizer_core::package::{EngineGeneration, Package};
 use unrealizer_core::recipe_file::{resolve_paths, RecipeFile, RecipeMeta};
 
+use crate::history::{self, History, Step};
 use crate::loaders::{self, PackageEntry};
 use crate::presets::{self, PresetEntry};
 use crate::scene::ViewMesh;
@@ -57,6 +61,8 @@ pub enum BuilderEvent {
         keep_camera: bool,
     },
     Info(String),
+    /// A file was written: the log links to it and says what to do next.
+    Saved(crate::saved::Saved),
     Error(String),
 }
 
@@ -110,22 +116,30 @@ pub(crate) fn recipe_toolbar_ui(
                     } else {
                         format!("{} ({games})", cur.title)
                     };
-                    egui::ComboBox::from_id_salt((salt, "preset_combo"))
-                        .selected_text(selected_label)
-                        .width((ui.available_width() - 62.0).max(120.0))
-                        .show_ui(ui, |ui| {
-                            for (i, p) in presets.iter().enumerate() {
-                                let label = if p.games.is_empty() {
-                                    p.title.clone()
-                                } else {
-                                    format!("{} ({})", p.title, p.games.join(", "))
-                                };
-                                let resp = ui.selectable_value(preset_pick, i, label);
-                                if !p.description.is_empty() {
-                                    resp.on_hover_text(&p.description);
+                    // `ComboBox::width` is only a minimum and `truncate` cuts at
+                    // the row's full width, so give the combo its own narrower
+                    // box: long titles are cut there and Load stays in view.
+                    let combo_w = (ui.available_width() - 62.0).max(120.0);
+                    let combo_h = ui.spacing().interact_size.y;
+                    ui.allocate_ui(egui::vec2(combo_w, combo_h), |ui| {
+                        egui::ComboBox::from_id_salt((salt, "preset_combo"))
+                            .selected_text(selected_label)
+                            .width(combo_w)
+                            .truncate()
+                            .show_ui(ui, |ui| {
+                                for (i, p) in presets.iter().enumerate() {
+                                    let label = if p.games.is_empty() {
+                                        p.title.clone()
+                                    } else {
+                                        format!("{} ({})", p.title, p.games.join(", "))
+                                    };
+                                    let resp = ui.selectable_value(preset_pick, i, label);
+                                    if !p.description.is_empty() {
+                                        resp.on_hover_text(&p.description);
+                                    }
                                 }
-                            }
-                        });
+                            });
+                    });
                     if ui
                         .button("Load")
                         .on_hover_text("Load starter recipe from your game installs and build it")
@@ -231,9 +245,34 @@ pub(crate) fn nudge_editor_ui(
     changed
 }
 
+/// What Undo and Redo bring back in the Character Builder.
+#[derive(Clone)]
+struct MixState {
+    name: String,
+    sources: Vec<Arc<Source>>,
+    base: usize,
+    picks: BTreeMap<BodyRegion, usize>,
+    nudges: BTreeMap<BodyRegion, PartNudge>,
+}
+
+impl PartialEq for MixState {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.base == other.base
+            && self.picks == other.picks
+            && self.nudges == other.nudges
+            && self.sources.len() == other.sources.len()
+            && self
+                .sources
+                .iter()
+                .zip(&other.sources)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+}
+
 pub struct CharacterBuilder {
     name: String,
-    sources: Vec<Source>,
+    sources: Vec<Arc<Source>>,
     base: usize,
     /// Region -> index into `sources`; absent = base.
     picks: BTreeMap<BodyRegion, usize>,
@@ -252,11 +291,12 @@ pub struct CharacterBuilder {
     extra_install: String,
     overwrite_install: bool,
     compile_job: Option<CompileJob>,
+    history: History<MixState>,
 }
 
 impl Default for CharacterBuilder {
     fn default() -> Self {
-        let out = std::env::current_dir().unwrap_or_default().join("mixes");
+        let out = crate::prefs::user_output_dir("mixes");
         let recipe = out.join("MyCharacter.recipe.json");
         CharacterBuilder {
             name: "MyCharacter".into(),
@@ -277,6 +317,7 @@ impl Default for CharacterBuilder {
             extra_install: String::new(),
             overwrite_install: false,
             compile_job: None,
+            history: History::default(),
         }
     }
 }
@@ -300,7 +341,7 @@ fn region_label(r: BodyRegion) -> &'static str {
 /// Group identical `(source, nudge)` pairs deterministically for serialization.
 fn build_part_picks(
     base: usize,
-    sources: &[Source],
+    sources: &[Arc<Source>],
     picks: &BTreeMap<BodyRegion, usize>,
     nudges: &BTreeMap<BodyRegion, PartNudge>,
 ) -> Vec<PartPick> {
@@ -363,9 +404,22 @@ impl CharacterBuilder {
                 src.label, src.summary.missing_core
             )
         };
-        self.sources.push(src);
+        self.sources.push(Arc::new(src));
         self.result = None;
         Ok(note)
+    }
+
+    /// Add a Content Browser pick ("Use in Character Builder"), unless it
+    /// is already a source.
+    pub fn add_from_browser(&mut self, path: &Path, asset: Option<&str>) -> anyhow::Result<String> {
+        if let Some(s) = self
+            .sources
+            .iter()
+            .find(|s| s.reference.package == path && s.reference.asset.as_deref() == asset)
+        {
+            return Ok(format!("{} is already a source", s.label));
+        }
+        self.add_source(path, asset)
     }
 
     fn next_source_id(&self) -> String {
@@ -455,7 +509,7 @@ impl CharacterBuilder {
         let mut by_id = HashMap::new();
         for (id, reference) in mix_recipe.sources {
             let idx = loaded_sources.len();
-            loaded_sources.push(Self::load_source_entry(id.clone(), reference)?);
+            loaded_sources.push(Arc::new(Self::load_source_entry(id.clone(), reference)?));
             by_id.insert(id, idx);
         }
         let base = *by_id
@@ -501,6 +555,50 @@ impl CharacterBuilder {
             "Loaded recipe {title} ({} source(s))",
             self.sources.len()
         ))
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.history.can_undo(&self.state())
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
+    fn state(&self) -> MixState {
+        MixState {
+            name: self.name.clone(),
+            sources: self.sources.clone(),
+            base: self.base,
+            picks: self.picks.clone(),
+            nudges: self.nudges.clone(),
+        }
+    }
+
+    /// Go one step back or forward; rebuilds when live preview is on.
+    pub fn step(&mut self, step: Step, events: &mut Vec<BuilderEvent>) -> bool {
+        let now = self.state();
+        let restored = match step {
+            Step::Undo => self.history.undo(&now),
+            Step::Redo => self.history.redo(&now),
+        };
+        let Some(s) = restored else {
+            return false;
+        };
+        self.name = s.name;
+        self.sources = s.sources;
+        self.base = s.base;
+        self.picks = s.picks;
+        self.nudges = s.nudges;
+        self.active_nudge = self.active_nudge.filter(|_| !self.sources.is_empty());
+        self.result = None;
+        self.live_dirty_since = None;
+        if self.sources.is_empty() {
+            self.has_built = false;
+        } else if self.has_built && self.live_preview {
+            self.emit_build(true, events);
+        }
+        true
     }
 
     fn load_and_build(&mut self, text: &str, dir: &Path, events: &mut Vec<BuilderEvent>) {
@@ -649,6 +747,17 @@ impl CharacterBuilder {
     ) -> Vec<BuilderEvent> {
         let mut events = Vec::new();
         let mut live_changed = false;
+        let ctx = ui.ctx().clone();
+        let now = self.state();
+        let clicked = history::buttons(ui, self.history.can_undo(&now), self.history.can_redo());
+        let mut step = history::shortcut(&ctx).or(clicked);
+        if let Some(s) = step.take() {
+            self.step(s, &mut events);
+        }
+        let undo_state = (
+            self.history.can_undo(&self.state()),
+            self.history.can_redo(),
+        );
         ui.label(
             RichText::new("Mix body parts from any loaded characters. The base supplies the skeleton and animations.")
                 .size(11.0)
@@ -693,10 +802,13 @@ impl CharacterBuilder {
                                 let _ = std::fs::create_dir_all(parent);
                             }
                             match std::fs::write(&path, json) {
-                                Ok(()) => events.push(BuilderEvent::Info(format!(
-                                    "Saved recipe to {}",
-                                    path.display()
-                                ))),
+                                Ok(()) => events.push(BuilderEvent::Saved(
+                                    crate::saved::Saved::new(
+                                        format!("Saved recipe to {}", path.display()),
+                                        path.clone(),
+                                    )
+                                    .next(crate::saved::NEXT_RECIPE),
+                                )),
                                 Err(e) => {
                                     events.push(BuilderEvent::Error(format!("Save failed: {e}")))
                                 }
@@ -748,6 +860,7 @@ impl CharacterBuilder {
                         }
                     }
                 }
+                let mut make_base: Option<usize> = None;
                 let mut remove = None;
                 for (i, s) in self.sources.iter().enumerate() {
                     ui.horizontal(|ui| {
@@ -758,17 +871,48 @@ impl CharacterBuilder {
                         {
                             live_changed = true;
                         }
-                        ui.label(RichText::new(&s.label).color(theme::text_bright()));
-                        if !s.summary.missing_core.is_empty() {
-                            theme::badge(ui, "rig?", theme::warn())
-                                .on_hover_text(format!("Missing {:?}", s.summary.missing_core));
-                        }
+                        // ✖ and badge first from the right; the name truncates in
+                        // what's left so the row never runs past the panel.
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("✖").on_hover_text("Remove").clicked() {
                                 remove = Some(i);
                             }
+                            if !s.summary.missing_core.is_empty() {
+                                theme::badge(ui, "rig?", theme::warn())
+                                    .on_hover_text(format!("Missing {:?}", s.summary.missing_core));
+                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    let r = ui
+                                        .add(
+                                            egui::Label::new(
+                                                RichText::new(&s.label).color(theme::text_bright()),
+                                            )
+                                            .truncate()
+                                            .show_tooltip_when_elided(false)
+                                            .sense(egui::Sense::click()),
+                                        )
+                                        .on_hover_text(format!("{}\n{SOURCE_HINT}", s.label));
+                                    source_menu(
+                                        &r,
+                                        i == self.base,
+                                        i,
+                                        &mut make_base,
+                                        &mut remove,
+                                        undo_state,
+                                        &mut step,
+                                    );
+                                },
+                            );
                         });
                     });
+                }
+                if let Some(i) = make_base {
+                    if self.base != i {
+                        self.base = i;
+                        live_changed = true;
+                    }
                 }
                 if let Some(i) = remove {
                     self.remove_source(i);
@@ -787,6 +931,9 @@ impl CharacterBuilder {
             egui::CollapsingHeader::new("Body parts")
                 .default_open(true)
                 .show(ui, |ui| {
+                    // Combos shrink with the panel so nothing runs off its edge.
+                    // 124 covers the widest label ("Right hand"), ⚙ and spacing.
+                    let combo_w = (ui.available_width() - 124.0).clamp(56.0, 136.0);
                     egui::Grid::new("regions")
                         .num_columns(3)
                         .striped(true)
@@ -801,7 +948,8 @@ impl CharacterBuilder {
                                     .map_or("", |s| s.closure.character.name.as_str());
                                 egui::ComboBox::from_id_salt(("region", region as u8))
                                     .selected_text(text)
-                                    .width(136.0)
+                                    .width(combo_w)
+                                    .truncate()
                                     .show_ui(ui, |ui| {
                                         for (i, s) in self.sources.iter().enumerate() {
                                             let tris = s
@@ -856,7 +1004,8 @@ impl CharacterBuilder {
                 });
 
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            // Wraps so "Live preview" moves under the button in a narrow panel.
+            ui.horizontal_wrapped(|ui| {
                 let build = egui::Button::new(
                     RichText::new("🔨 Build character").color(theme::text_bright()),
                 )
@@ -887,8 +1036,14 @@ impl CharacterBuilder {
             }
         }
 
+        if let Some(s) = step {
+            self.step(s, &mut events);
+        }
         if self.result.is_some() {
             self.output_ui(ui, &mut events);
+        }
+        if history::settled(&ctx) {
+            self.history.record(&self.state());
         }
         events
     }
@@ -906,8 +1061,10 @@ impl CharacterBuilder {
                 });
                 if ui.button("💾 Export glTF").clicked() {
                     match self.export() {
-                        Ok(dir) => events
-                            .push(BuilderEvent::Info(format!("Exported to {}", dir.display()))),
+                        Ok(dir) => events.push(BuilderEvent::Saved(
+                            crate::saved::Saved::new(format!("Exported to {}", dir.display()), dir)
+                                .next(crate::saved::NEXT_GLTF),
+                        )),
                         Err(e) => events.push(BuilderEvent::Error(format!("Export failed: {e:#}"))),
                     }
                 }
@@ -973,11 +1130,17 @@ pub(crate) fn install_panel_ui(
     if let Some(job) = compile_job.as_ref() {
         match job.rx.try_recv() {
             Ok(Ok(outcome)) if outcome.success => {
-                events.push(BuilderEvent::Info(format!(
-                    "Compiled {} (patched {} skeletal mesh slot(s))",
-                    outcome.output.display(),
-                    outcome.patched_meshes
-                )));
+                events.push(BuilderEvent::Saved(
+                    crate::saved::Saved::new(
+                        format!(
+                            "Compiled {} (patched {} skeletal mesh slot(s))",
+                            outcome.output.display(),
+                            outcome.patched_meshes
+                        ),
+                        outcome.output.clone(),
+                    )
+                    .next(crate::saved::NEXT_COMPILED),
+                ));
                 *compile_job = None;
             }
             Ok(Ok(outcome)) => {
@@ -1018,7 +1181,8 @@ pub(crate) fn install_panel_ui(
                 ui.add(
                     egui::TextEdit::singleline(extra_install)
                         .hint_text("Game or UE5 project folder")
-                        .desired_width(ui.available_width() - 50.0),
+                        // Leave room for Add (about 40 px) plus item spacing.
+                        .desired_width(ui.available_width() - 64.0),
                 );
                 if ui.button("Add").clicked() {
                     let root = PathBuf::from(extra_install.trim());
@@ -1043,11 +1207,14 @@ pub(crate) fn install_panel_ui(
                 return;
             }
             for (i, inst) in installs.iter().enumerate() {
-                ui.radio_value(
-                    install_pick,
-                    Some(i),
-                    format!("{} · {}", inst.game.display_name(), inst.root.display()),
-                );
+                let label = format!("{} · {}", inst.game.display_name(), inst.root.display());
+                ui.scope(|ui| {
+                    // Install paths have long runs with no spaces that word
+                    // wrap cannot break; cut them and show the path on hover.
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    ui.radio_value(install_pick, Some(i), label.as_str())
+                        .on_hover_text(&label);
+                });
             }
             let Some(inst) = (*install_pick).and_then(|i| installs.get(i)).cloned() else {
                 return;
@@ -1085,11 +1252,25 @@ pub(crate) fn install_panel_ui(
                     .clicked()
                 {
                     match install_fn(&inst, *overwrite) {
-                        Ok(files) => events.push(BuilderEvent::Info(format!(
-                            "Installed {} file(s) into {}",
-                            files.len(),
-                            inst.root.display()
-                        ))),
+                        Ok(files) => {
+                            let next = if inst.game == Game::Ut2004 {
+                                crate::saved::NEXT_INSTALL_UT2004
+                            } else {
+                                crate::saved::NEXT_INSTALL_UE5
+                            };
+                            let at = files.first().cloned().unwrap_or_else(|| inst.root.clone());
+                            events.push(BuilderEvent::Saved(
+                                crate::saved::Saved::new(
+                                    format!(
+                                        "Installed {} file(s) into {}",
+                                        files.len(),
+                                        inst.root.display()
+                                    ),
+                                    at,
+                                )
+                                .next(next),
+                            ))
+                        }
                         Err(e) => {
                             events.push(BuilderEvent::Error(format!("Install failed: {e:#}")))
                         }
@@ -1136,6 +1317,37 @@ pub(crate) fn install_panel_ui(
         });
 }
 
+/// Hover text for a source row in the character and weapon builders.
+pub(crate) const SOURCE_HINT: &str = "Double-click to make it the base. Right-click for more.";
+
+/// Double-click and right-click on a builder source row.
+pub(crate) fn source_menu(
+    r: &egui::Response,
+    is_base: bool,
+    i: usize,
+    make_base: &mut Option<usize>,
+    remove: &mut Option<usize>,
+    (can_undo, can_redo): (bool, bool),
+    step: &mut Option<Step>,
+) {
+    if r.double_clicked() {
+        *make_base = Some(i);
+    }
+    r.context_menu(|ui| {
+        if ui
+            .add_enabled(!is_base, egui::Button::new("Use as base"))
+            .clicked()
+        {
+            *make_base = Some(i);
+        }
+        if ui.button("✖ Remove").clicked() {
+            *remove = Some(i);
+        }
+        ui.separator();
+        history::menu_items(ui, can_undo, can_redo, step);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1174,6 +1386,27 @@ mod tests {
         assert!(out.join("MyCharacter.gltf").is_file());
         assert!(out.join("MyCharacter.recipe.json").is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_brings_back_a_removed_source_and_its_picks() {
+        let Some(sample) = sample() else {
+            return;
+        };
+        let mut b = CharacterBuilder::default();
+        for a in ["MercFemaleB", "EgyptFemaleA"] {
+            b.add_source(&sample, Some(a)).unwrap();
+        }
+        b.picks.insert(BodyRegion::Head, 1);
+        b.history.record(&b.state());
+        b.remove_source(1);
+        let mut events = Vec::new();
+        assert!(b.step(Step::Undo, &mut events));
+        assert_eq!(b.sources.len(), 2);
+        assert_eq!(b.picks.get(&BodyRegion::Head), Some(&1));
+        assert!(b.step(Step::Redo, &mut events));
+        assert_eq!(b.sources.len(), 1);
+        assert!(b.picks.is_empty());
     }
 
     #[test]

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Cooked UE4/UE5 `Material` and `MaterialInstanceConstant` resolution.
 //!
 //! Resolves material parameter chains (`Parent` -> parent `MaterialInstance*` ->

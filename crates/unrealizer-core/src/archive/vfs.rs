@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! One view over a cooked UE4/UE5 game's archives: every `.pak` and
 //! `.utoc` under a `Content/Paks` folder (or the files given), mounted
 //! together so assets can be found by path and loaded as packages.

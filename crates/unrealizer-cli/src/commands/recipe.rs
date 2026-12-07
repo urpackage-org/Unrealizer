@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! `recipe check` and `recipe gallery`: validate shareable recipe files and
 //! render a folder of them as one static HTML page (docs/recipes/README.md).
 

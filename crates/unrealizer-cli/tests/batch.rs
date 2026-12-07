@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! `unrealizer batch` over a mock mod folder built from the sample packages:
 //! good packages convert, a `.uz2` redirect file converts like its package,
 //! and broken or foreign files are reported in plain words without stopping
@@ -98,6 +100,13 @@ fn batch_converts_a_mod_folder_and_explains_bad_files() {
     assert_eq!(textures["status"], "converted");
     assert_eq!(textures["outputs"].as_array().unwrap().len(), 12);
     assert!(out.join("Textures/ServerIcons.utx/textures").is_dir());
+    // Input and every output carry a sha256, and the report says what was asked.
+    assert_eq!(textures["sha256"].as_str().unwrap().len(), 64);
+    let hashes = textures["output_sha256"].as_object().unwrap();
+    assert_eq!(hashes.len(), 12);
+    assert!(hashes.values().all(|h| h.as_str().unwrap().len() == 64));
+    assert_eq!(r["asked"]["jobs"], 2);
+    assert_eq!(r["asked"]["check_only"], false);
 
     let sounds = package(&r, "Sounds/PlayerFootSteps.uax.uz2");
     assert_eq!(sounds["status"], "converted");

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Package parsing: header, name/import/export tables, and the small
 //! primitive types they're built from.
 

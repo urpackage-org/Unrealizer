@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE4/UE5 object properties, both on-disk forms:
 //!
 //! - **Tagged** (editor saves, most UE4 games): every property carries its

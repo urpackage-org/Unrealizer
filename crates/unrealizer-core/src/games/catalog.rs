@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Every Unreal series game in one table: how to recognise its files, what
 //! Unrealizer can do with each kind of asset today, and the conversion quirks
 //! that were learned the hard way in the character-port projects.

@@ -2,6 +2,8 @@
 name = "unrealizer-print"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "3D printing export for Unrealizer: pose, repair, scale, base, split, STL/3MF/OBJ"
 
 [dependencies]

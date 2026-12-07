@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Renderer-agnostic scene data the viewport draws.
 //!
 //! Everything here is plain data in canonical Unreal space (Z-up, centimetres,
@@ -12,7 +14,7 @@ use glam::{Mat4, Vec3};
 
 use crate::anim::{Pose, Skin};
 use unrealizer_core::ir::material::{legacy_blend_mode, BlendMode, IrMaterial, PF_UNLIT};
-use unrealizer_core::ir::{IrSkeletalMesh, IrTexture};
+use unrealizer_core::ir::{IrReflection, IrSkeletalMesh, IrTexture};
 
 /// An RGBA8 image, row-major, top-to-bottom.
 #[derive(Debug, Clone, PartialEq)]
@@ -42,6 +44,8 @@ pub struct ViewMaterial {
     pub name: String,
     pub base_color: [f32; 4],
     pub texture: Option<Arc<ViewImage>>,
+    /// Tangent-space normal map in glTF's convention (OpenGL, +Y up).
+    pub normal_map: Option<Arc<ViewImage>>,
     /// Cut out texels below `alpha_cutoff` (masked materials).
     pub masked: bool,
     pub blend_mode: BlendMode,
@@ -50,6 +54,40 @@ pub struct ViewMaterial {
     /// Hide faces whose normal points away from the camera (map builder
     /// rooms: see inside a carved room from outside it).
     pub one_sided: bool,
+    /// Physically based surface terms (Photo Mode shading, glow everywhere).
+    pub surface: Surface,
+}
+
+/// Roughness, metalness and glow, as glTF's metallic-roughness model has
+/// them. Legacy Unreal materials have none, so they keep the defaults.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Surface {
+    pub roughness: f32,
+    pub metallic: f32,
+    /// glTF packing: roughness in G, metalness in B (linear).
+    pub metal_rough_map: Option<Arc<ViewImage>>,
+    /// Linear glow colour; multiplies `emissive_map` when there is one.
+    pub emissive: [f32; 3],
+    pub emissive_map: Option<Arc<ViewImage>>,
+    /// UE2 env-map specular: a latitude-longitude environment (sRGB) looked
+    /// up by the reflected view ray and added on top, scaled by
+    /// `reflection_mask` (R, mesh UVs).
+    pub reflection: Option<Arc<ViewImage>>,
+    pub reflection_mask: Option<Arc<ViewImage>>,
+}
+
+impl Default for Surface {
+    fn default() -> Self {
+        Surface {
+            roughness: 0.7,
+            metallic: 0.0,
+            metal_rough_map: None,
+            emissive: [0.0; 3],
+            emissive_map: None,
+            reflection: None,
+            reflection_mask: None,
+        }
+    }
 }
 
 impl ViewMaterial {
@@ -58,11 +96,13 @@ impl ViewMaterial {
             name: name.into(),
             base_color: slot_color(slot),
             texture: None,
+            normal_map: None,
             masked: false,
             blend_mode: BlendMode::Opaque,
             alpha_cutoff: 0.5,
             unlit: false,
             one_sided: false,
+            surface: Surface::default(),
         }
     }
 }
@@ -267,6 +307,54 @@ impl ViewMesh {
         }
     }
 
+    /// Per-slot env-map reflections, as a converted UE2 closure carries them.
+    pub fn apply_reflections(&mut self, reflections: &[Option<IrReflection>]) {
+        for (vm, r) in self.materials.iter_mut().zip(reflections) {
+            let Some(r) = r else { continue };
+            if let (Some(env), Some(mask)) =
+                (ViewImage::from_ir(&r.env), ViewImage::from_ir(&r.mask))
+            {
+                vm.surface.reflection = Some(Arc::new(env));
+                vm.surface.reflection_mask = Some(Arc::new(mask));
+            }
+        }
+    }
+
+    /// Per-slot normal maps (glTF convention) and glow maps, as a
+    /// converted closure carries them. A glow map takes its colour from the
+    /// slot material's `emissive_color`.
+    pub fn apply_slot_maps(
+        &mut self,
+        materials: &[Option<IrMaterial>],
+        normals: &[Option<IrTexture>],
+        glow: &[Option<IrTexture>],
+    ) {
+        for (slot, vm) in self.materials.iter_mut().enumerate() {
+            if let Some(img) = normals
+                .get(slot)
+                .and_then(Option::as_ref)
+                .and_then(ViewImage::from_ir)
+            {
+                vm.normal_map = Some(Arc::new(img));
+            }
+            if let Some(img) = glow
+                .get(slot)
+                .and_then(Option::as_ref)
+                .and_then(ViewImage::from_ir)
+            {
+                vm.surface.emissive = match materials.get(slot) {
+                    Some(Some(m)) if m.emissive_color[..3] != [0.0; 3] => [
+                        m.emissive_color[0],
+                        m.emissive_color[1],
+                        m.emissive_color[2],
+                    ],
+                    _ => [1.0; 3],
+                };
+                vm.surface.emissive_map = Some(Arc::new(img));
+            }
+        }
+    }
+
     pub fn triangle_count(&self) -> usize {
         self.indices.len() / 3
     }
@@ -281,6 +369,44 @@ impl ViewMesh {
         let mut it = points.peekable();
         let first = *it.peek()?;
         Some(it.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p))))
+    }
+
+    /// Bounds to frame the camera on. For maps, far outliers such as a sky
+    /// dome or a distant skybox room are left out: the box spanning the
+    /// middle 90% of vertices on each axis, grown by half its size, clips the
+    /// full bounds.
+    pub fn frame_bounds(&self) -> Option<(Vec3, Vec3)> {
+        let (lo, hi) = self.bounds()?;
+        if self.kind != AssetKind::Map || self.positions.len() < 64 {
+            return Some((lo, hi));
+        }
+        let step = (self.positions.len() / 200_000).max(1);
+        let mut core_lo = Vec3::ZERO;
+        let mut core_hi = Vec3::ZERO;
+        for axis in 0..3 {
+            let mut v: Vec<f32> = self
+                .positions
+                .iter()
+                .step_by(step)
+                .map(|p| p[axis])
+                .filter(|x| x.is_finite())
+                .collect();
+            if v.len() < 2 {
+                return Some((lo, hi));
+            }
+            v.sort_by(f32::total_cmp);
+            let at = |q: f32| v[((v.len() - 1) as f32 * q).round() as usize];
+            let (a, b) = (at(0.05), at(0.95));
+            let pad = (b - a) * 0.5;
+            core_lo[axis] = a - pad;
+            core_hi[axis] = b + pad;
+        }
+        let (flo, fhi) = (lo.max(core_lo), hi.min(core_hi));
+        if flo.cmple(fhi).all() {
+            Some((flo, fhi))
+        } else {
+            Some((lo, hi))
+        }
     }
 
     /// Replace missing or degenerate normals with smooth area-weighted ones.
@@ -464,11 +590,24 @@ impl Scene {
 
     /// World-space bounds of the visible models.
     pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
+        self.bounds_with(ViewMesh::bounds)
+    }
+
+    /// Bounds for framing the camera: like [`Scene::bounds`], but maps leave
+    /// out far sky domes and skybox rooms ([`ViewMesh::frame_bounds`]).
+    pub fn frame_bounds(&self) -> Option<(Vec3, Vec3)> {
+        self.bounds_with(ViewMesh::frame_bounds)
+    }
+
+    fn bounds_with(
+        &self,
+        mesh_bounds: fn(&ViewMesh) -> Option<(Vec3, Vec3)>,
+    ) -> Option<(Vec3, Vec3)> {
         self.models
             .iter()
             .filter(|m| m.visible && !m.backdrop)
             .filter_map(|m| {
-                let (lo, hi) = m.mesh.bounds()?;
+                let (lo, hi) = mesh_bounds(&m.mesh)?;
                 let corners = (0..8).map(|i| {
                     Vec3::new(
                         if i & 1 == 0 { lo.x } else { hi.x },
@@ -533,6 +672,52 @@ pub fn slot_color(slot: usize) -> [f32; 4] {
 mod tests {
     use super::*;
     use unrealizer_core::ir::{IrBone, IrMeshSection, IrVertex};
+
+    fn point_mesh(kind: AssetKind, positions: Vec<[f32; 3]>) -> ViewMesh {
+        ViewMesh {
+            name: "m".into(),
+            kind,
+            source: String::new(),
+            normals: vec![[0.0, 0.0, 1.0]; positions.len()],
+            uvs: vec![[0.0; 2]; positions.len()],
+            positions,
+            indices: Vec::new(),
+            sections: Vec::new(),
+            materials: Vec::new(),
+            bones: Vec::new(),
+            animation_names: Vec::new(),
+            morph_target_count: 0,
+            skin: None,
+            spawns: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn map_framing_leaves_out_a_far_sky_dome() {
+        // A 2000-unit arena with a few far sky-dome vertices.
+        let mut pts: Vec<[f32; 3]> = (0..2000)
+            .map(|i| {
+                let f = i as f32;
+                [
+                    (f * 7.0) % 2000.0 - 1000.0,
+                    (f * 13.0) % 2000.0 - 1000.0,
+                    (f * 3.0) % 500.0,
+                ]
+            })
+            .collect();
+        for i in 0..40 {
+            let a = i as f32 * 0.157;
+            pts.push([a.cos() * 200_000.0, a.sin() * 200_000.0, 50_000.0]);
+        }
+        let map = point_mesh(AssetKind::Map, pts.clone());
+        let (lo, hi) = map.frame_bounds().unwrap();
+        assert!(hi.x < 3000.0 && lo.x > -3000.0, "{lo} {hi}");
+        assert!(hi.z < 2000.0, "{hi}");
+        // Full bounds still include the dome, and non-maps frame everything.
+        assert!(map.bounds().unwrap().1.x > 100_000.0);
+        let mesh = point_mesh(AssetKind::StaticMesh, pts);
+        assert!(mesh.frame_bounds().unwrap().1.x > 100_000.0);
+    }
 
     fn triangle_mesh() -> IrSkeletalMesh {
         let mut mesh = IrSkeletalMesh::new("Tri");
@@ -703,13 +888,11 @@ mod tests {
         let b = scene.add_shared(Arc::clone(&view), Mat4::IDENTITY);
         let rev0 = scene.revision();
 
-        // Out-of-bounds model or slot returns false without bumping revision.
         assert!(!scene.set_material(99, 0, ViewMaterial::untextured("Nope", 0)));
         assert!(!scene.set_material(a, 99, ViewMaterial::untextured("Nope", 0)));
         assert!(!scene.update_material(a, 99, |m| m.unlit = true));
         assert_eq!(scene.revision(), rev0);
 
-        // Replacing a slot updates only the target model via Arc::make_mut.
         let mut replacement = ViewMaterial::untextured("CustomSkin", 1);
         replacement.blend_mode = BlendMode::Masked;
         replacement.masked = true;
@@ -720,7 +903,6 @@ mod tests {
         assert!(scene.models()[a].mesh.materials[1].masked);
         assert_ne!(scene.models()[b].mesh.materials[1].name, "CustomSkin");
 
-        // In-place update bumps revision and mutates only the chosen slot.
         assert!(scene.update_material(b, 0, |m| {
             m.unlit = true;
             m.base_color = [0.25, 0.5, 0.75, 1.0];

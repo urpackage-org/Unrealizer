@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE4.26+/UE5 IoStore containers: a `.utoc` table of contents plus one or
 //! more `.ucas` data partitions (`Name.ucas`, `Name_s1.ucas`, ...).
 //!

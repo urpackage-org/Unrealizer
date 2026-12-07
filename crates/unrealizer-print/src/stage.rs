@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Turn any supported input into a glTF the poser can read: converted glTF
 //! is used as is; game packages, UE1 `.3d` meshes and mixer recipes are
 //! converted with the same core readers the `convert` and `mix` commands use.

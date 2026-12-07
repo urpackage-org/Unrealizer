@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! `mix` for weapon recipes (see docs/weapon-mixer.md), and `weapon-info`.
 
 use std::collections::HashMap;
@@ -141,6 +143,9 @@ pub fn run(
         }
         for path in &installed {
             println!("  installed: {}", path.display());
+        }
+        if let Some(out) = compile_json.get("output").and_then(|o| o.as_str()) {
+            println!("  compiled: {out}");
         }
         for (i, step) in build_steps.iter().enumerate() {
             println!("  next {}: {step}", i + 1);

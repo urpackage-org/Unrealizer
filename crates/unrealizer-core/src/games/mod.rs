@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Game installations: find UT99 / UT2004 / UT3 / UT4 installs and UE5
 //! projects on disk, and plan where a converted character goes inside one.
 //!
@@ -14,6 +16,7 @@ use serde::Serialize;
 
 use crate::error::{ParseError, Result};
 
+pub mod unreal_archive;
 pub mod ut2004;
 
 /// A game (or engine project) a character can be installed into.
@@ -522,7 +525,17 @@ pub fn plan_weapon_install(install: &GameInstall, weapon: &str) -> InstallPlan {
             .unwrap_or_default(),
     };
     let build_steps = match install.game {
-        Game::Ut2004 => ut2004::build_steps(&install.root, &name),
+        Game::Ut2004 => {
+            let mut steps = ut2004::build_steps(&install.root, &name);
+            // The shared steps end with the character menu, which has no
+            // weapons in it.
+            if let Some(last) = steps.last_mut() {
+                *last = format!(
+                    "In an offline match, type `summon {name}.{name}Pickup` in the console, or place {name}Pickup in UnrealEd"
+                );
+            }
+            steps
+        }
         _ => Vec::new(),
     };
     InstallPlan {
@@ -751,6 +764,12 @@ mod tests {
             .files
             .iter()
             .any(|f| f.path == PathBuf::from("Rocket_CAR_/Classes/Rocket_CAR_Fire.uc")));
+        let last = ut2004.build_steps.last().unwrap();
+        assert!(
+            last.contains("summon Rocket_CAR_.Rocket_CAR_Pickup"),
+            "{last}"
+        );
+        assert!(!last.contains("character menu"));
 
         let ue5 = plan_weapon_install(
             &GameInstall {

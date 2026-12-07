@@ -1,0 +1,69 @@
+{
+  "unrealizer_recipe": 1,
+  "kind": "weapon",
+  "meta": {
+    "title": "Stinger Rotary Minigun (UT99 + UT2004 + UT3)",
+    "author": "Unrealizer showcases",
+    "description": "UT3 Stinger rotary body armed with a UT2004 six-barrel Minigun assembly and a classic UT99 Shock Rifle buttstock.",
+    "games": [
+      "ut99",
+      "ut2004",
+      "ut3"
+    ],
+    "tags": [
+      "cross-engine",
+      "minigun",
+      "stinger",
+      "ut99",
+      "ut2004",
+      "ut3"
+    ],
+    "license": "CC0-1.0",
+    "preview": "../../showcases/weapons/stinger-rotary-minigun.png"
+  },
+  "recipe": {
+    "name": "StingerRotaryMinigun",
+    "base": "ut3_stinger",
+    "parts": [
+      {
+        "source": "ut2k4_mini",
+        "parts": [
+          "barrel"
+        ]
+      },
+      {
+        "source": "ut99_asmd",
+        "parts": [
+          "stock"
+        ]
+      }
+    ],
+    "fire_modes": [
+      {
+        "mode": "primary",
+        "projectile": "razor"
+      }
+    ],
+    "sources": {
+      "ut3_stinger": {
+        "package": "ut3:UTGame/CookedPC/Weapons/WP_Stinger.upk",
+        "asset": "SK_WP_Stinger_1P"
+      },
+      "ut2k4_mini": {
+        "package": "ut2004:Animations/Weapons.ukx",
+        "asset": "Minigun_1st"
+      },
+      "ut99_asmd": {
+        "package": "ut99:System/BotPack.u",
+        "class": "ShockRifle",
+        "view": "third_person"
+      }
+    },
+    "projectiles": {
+      "razor": {
+        "package": "ut99:System/BotPack.u",
+        "class": "Razor2"
+      }
+    }
+  }
+}

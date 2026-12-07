@@ -7,7 +7,7 @@ compares with the last run. On Windows use `scripts\test-all.ps1` or
 ```
 scripts/test-all              # quick tier, what CI runs
 scripts/test-all local        # + game installs
-scripts/test-all nas --mods /mnt/nas/ut2004-top50
+scripts/test-all nas --mods /path/to/ut2004-mods
 scripts/test-all --list       # steps of a tier
 scripts/test-all local --only sweep,recipes --force
 ```

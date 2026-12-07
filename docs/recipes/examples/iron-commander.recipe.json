@@ -1,0 +1,87 @@
+{
+  "unrealizer_recipe": 1,
+  "kind": "character",
+  "meta": {
+    "title": "Iron Commander (UT2004 + UT3)",
+    "author": "Unrealizer showcases",
+    "description": "RTeam commander head, RTeam tactical chestplate, IronGuard armored arms, and EgyptMale boots built on a MercMale skeleton.",
+    "games": [
+      "ut2004",
+      "ut3"
+    ],
+    "tags": [
+      "cross-engine",
+      "ut2004",
+      "ut3",
+      "commander",
+      "lego-mix"
+    ],
+    "license": "CC0-1.0",
+    "preview": "../../showcases/characters/iron-commander.png"
+  },
+  "recipe": {
+    "name": "IronCommander",
+    "base": "merc",
+    "parts": [
+      {
+        "source": "rteam_head",
+        "regions": [
+          "head"
+        ]
+      },
+      {
+        "source": "rteam_torso",
+        "regions": [
+          "torso"
+        ]
+      },
+      {
+        "source": "rteam_arms",
+        "regions": [
+          "left_arm",
+          "right_arm",
+          "left_hand",
+          "right_hand"
+        ]
+      },
+      {
+        "source": "egypt_legs",
+        "regions": [
+          "hips",
+          "left_leg",
+          "right_leg",
+          "left_foot",
+          "right_foot"
+        ]
+      }
+    ],
+    "sources": {
+      "merc": {
+        "package": "ut2004:Animations/HumanMaleA.ukx",
+        "asset": "MercMaleB",
+        "skins": [
+          "ut2004:Textures/PlayerSkins.utx"
+        ]
+      },
+      "rteam_head": {
+        "package": "ut3:UTGame/CookedPC/Characters/CH_RTeam_Male.upk",
+        "asset": "SK_CH_RTeam_Male_Head03"
+      },
+      "rteam_torso": {
+        "package": "ut3:UTGame/CookedPC/Characters/CH_RTeam_Male.upk",
+        "asset": "SK_CH_RTeam_Male_Torso02"
+      },
+      "rteam_arms": {
+        "package": "ut3:UTGame/CookedPC/Characters/CH_IronGuard_Male.upk",
+        "asset": "SK_CH_IronG_Male_Arms02"
+      },
+      "egypt_legs": {
+        "package": "ut2004:Animations/HumanMaleA.ukx",
+        "asset": "EgyptMaleA",
+        "skins": [
+          "ut2004:Textures/PlayerSkins.utx"
+        ]
+      }
+    }
+  }
+}

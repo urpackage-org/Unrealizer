@@ -1,0 +1,87 @@
+{
+  "unrealizer_recipe": 1,
+  "kind": "character",
+  "meta": {
+    "title": "Cyber Merc Guard (UT2004 + UT3)",
+    "author": "Unrealizer showcases",
+    "description": "IronGuard helmet, Necris steel chestplate, RTeam cybernetic arms, and heavy NightMale armored boots.",
+    "games": [
+      "ut2004",
+      "ut3"
+    ],
+    "tags": [
+      "cross-engine",
+      "ut2004",
+      "ut3",
+      "ironguard",
+      "lego-mix"
+    ],
+    "license": "CC0-1.0",
+    "preview": "../../showcases/characters/cyber-merc-guard.png"
+  },
+  "recipe": {
+    "name": "CyberMercGuard",
+    "base": "night",
+    "parts": [
+      {
+        "source": "irong_helm",
+        "regions": [
+          "head"
+        ]
+      },
+      {
+        "source": "necris_torso",
+        "regions": [
+          "torso"
+        ]
+      },
+      {
+        "source": "rteam_arms",
+        "regions": [
+          "left_arm",
+          "right_arm",
+          "left_hand",
+          "right_hand"
+        ]
+      },
+      {
+        "source": "night_legs",
+        "regions": [
+          "hips",
+          "left_leg",
+          "right_leg",
+          "left_foot",
+          "right_foot"
+        ]
+      }
+    ],
+    "sources": {
+      "night": {
+        "package": "ut2004:Animations/HumanMaleA.ukx",
+        "asset": "NightMaleA",
+        "skins": [
+          "ut2004:Textures/PlayerSkins.utx"
+        ]
+      },
+      "irong_helm": {
+        "package": "ut3:UTGame/CookedPC/Characters/CH_IronGuard_Male.upk",
+        "asset": "SK_CH_IronG_Male_Helmet01"
+      },
+      "necris_torso": {
+        "package": "ut3:UTGame/CookedPC/Characters/CH_Necris_Male1.upk",
+        "asset": "SK_CH_Necris_Male_Torso02"
+      },
+      "rteam_arms": {
+        "package": "ut3:UTGame/CookedPC/Characters/CH_RTeam_Male.upk",
+        "asset": "SK_CH_RTeam_Male_Arms05"
+      },
+      "night_legs": {
+        "package": "ut2004:Animations/HumanMaleA.ukx",
+        "asset": "NightMaleB",
+        "skins": [
+          "ut2004:Textures/PlayerSkins.utx"
+        ]
+      }
+    }
+  }
+}

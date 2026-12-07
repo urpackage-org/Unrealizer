@@ -168,15 +168,45 @@ pub struct WeaponAnalysis {
     /// Part of every triangle.
     #[serde(skip)]
     pub triangle_parts: Vec<WeaponPart>,
+    /// Per-triangle bone-name override (`None` = geometric split).
+    #[serde(skip)]
+    pub bone_hint: Vec<Option<WeaponPart>>,
+    /// Geometric cut thresholds used for this weapon.
+    #[serde(skip)]
+    pub split: parts::SplitRule,
     /// Triangles per part present.
     pub part_triangles: BTreeMap<WeaponPart, usize>,
     pub boxes: BTreeMap<WeaponPart, FrameBox>,
+    /// Cut-face anchors in frame space (`Barrel`/`Stock` centered on joint slice).
+    #[serde(skip)]
+    pub joint_anchors: BTreeMap<WeaponPart, V3>,
+    /// Cross-section diameters at each part's joint face.
+    #[serde(skip)]
+    pub joint_diams: BTreeMap<WeaponPart, f32>,
     /// Muzzle in mesh space.
     pub muzzle: V3,
     /// Where the muzzle came from (`socket X`, `bone X`, `barrel tip`).
     pub muzzle_from: String,
     /// Vertex-animated (UE1) rather than skinned.
     pub vertex_animated: bool,
+}
+
+impl WeaponAnalysis {
+    fn has_bone_part(&self, part: WeaponPart) -> bool {
+        self.bone_hint.iter().any(|p| *p == Some(part))
+    }
+
+    fn stock_cut_t(&self) -> f32 {
+        let min = self.frame.extent.min[0];
+        let max = self.frame.extent.max[0];
+        min + self.split.stock_end * (max - min)
+    }
+
+    fn barrel_cut_t(&self) -> f32 {
+        let min = self.frame.extent.min[0];
+        let max = self.frame.extent.max[0];
+        min + self.split.barrel_start * (max - min)
+    }
 }
 
 /// Split `closure`'s mesh into parts using `r`'s overrides.
@@ -212,15 +242,85 @@ pub fn analyze(closure: &CharacterClosure, r: &WeaponSourceRef) -> WeaponAnalysi
                 .find(|(_, b)| parts::is_muzzle_name(&b.name))
                 .and_then(|(i, b)| Some((globals.get(i)?.1, format!("bone {}", b.name))))
         });
-    let frame = parts::detect_frame(
+    let rear_hint = {
+        let mut sum = [0.0f32; 3];
+        let mut n = 0usize;
+        for (t, tri) in mesh.indices.chunks_exact(3).enumerate() {
+            if hint.get(t).copied().flatten() == Some(WeaponPart::Hands) {
+                for &vi in tri {
+                    if let Some(v) = mesh.vertices.get(vi as usize) {
+                        sum = math::add(sum, v.position);
+                        n += 1;
+                    }
+                }
+            }
+        }
+        if n > 0 {
+            Some(scale(sum, 1.0 / n as f32))
+        } else {
+            let mut rsum = [0.0f32; 3];
+            let mut rn = 0usize;
+            for (i, b) in ch.skeleton.bones.iter().enumerate() {
+                if !parts::is_muzzle_name(&b.name) && parts::is_rear_name(&b.name) {
+                    if let Some(&(_, pos)) = globals.get(i) {
+                        rsum = math::add(rsum, pos);
+                        rn += 1;
+                    }
+                }
+            }
+            (rn > 0).then(|| scale(rsum, 1.0 / rn as f32))
+        }
+    };
+    let frame = parts::detect_frame_with_rear(
         mesh,
         &hint,
         r.forward,
         r.up,
         muzzle_hint.as_ref().map(|m| m.0),
+        rear_hint,
     );
     let triangle_parts = parts::triangle_parts(mesh, &frame, &hint, &r.split);
     let boxes = parts::part_boxes(mesh, &frame, &triangle_parts);
+    let has_bone = |target: WeaponPart| hint.iter().any(|p| *p == Some(target));
+    let span_t = frame.extent.max[0] - frame.extent.min[0];
+    let stock_cut_t = frame.extent.min[0] + r.split.stock_end * span_t;
+    let barrel_cut_t = frame.extent.min[0] + r.split.barrel_start * span_t;
+    let mut joint_anchors = BTreeMap::new();
+    let mut joint_diams = BTreeMap::new();
+    for p in WeaponPart::ALL {
+        if p == WeaponPart::Hands {
+            continue;
+        }
+        let (mut a, mut d) =
+            parts::joint_anchor_and_diameter(p, mesh, &frame, &triangle_parts, &boxes);
+        let plane_t = match p {
+            WeaponPart::Barrel
+                if !has_bone(WeaponPart::Barrel) && boxes.contains_key(&WeaponPart::Barrel) =>
+            {
+                Some(barrel_cut_t)
+            }
+            WeaponPart::Stock
+                if !has_bone(WeaponPart::Stock) && boxes.contains_key(&WeaponPart::Stock) =>
+            {
+                Some(stock_cut_t)
+            }
+            _ => None,
+        };
+        if let Some(cut_t) = plane_t {
+            if let Some((pa, pd)) =
+                parts::cut_plane_section(mesh, &frame, &hint, &triangle_parts, cut_t)
+            {
+                a = pa;
+                if pd.is_some() {
+                    d = pd;
+                }
+            }
+        }
+        joint_anchors.insert(p, a);
+        if let Some(d) = d {
+            joint_diams.insert(p, d);
+        }
+    }
     let mut part_triangles = BTreeMap::new();
     for p in &triangle_parts {
         *part_triangles.entry(*p).or_insert(0) += 1;
@@ -240,8 +340,12 @@ pub fn analyze(closure: &CharacterClosure, r: &WeaponSourceRef) -> WeaponAnalysi
         name: ch.name.clone(),
         frame,
         triangle_parts,
+        bone_hint: hint,
+        split: r.split,
         part_triangles,
         boxes,
+        joint_anchors,
+        joint_diams,
         muzzle,
         muzzle_from,
         vertex_animated: !mesh.morph_targets.is_empty(),
@@ -402,21 +506,13 @@ pub fn mix_weapon(
         }
     }
     let anchor_of = |an: &WeaponAnalysis, p: WeaponPart| {
-        an.frame.to_mesh(parts::anchor(p, &an.boxes, &an.frame))
+        let local = an
+            .joint_anchors
+            .get(&p)
+            .copied()
+            .unwrap_or_else(|| parts::anchor(p, &an.boxes, &an.frame));
+        an.frame.to_mesh(local)
     };
-    // A donor's part, turned into the base's frame and sized by the two
-    // weapons' lengths, with its anchor moved to `to` (nudge applied separately).
-    let donor = |id: &str, p: WeaponPart, to: V3| {
-        let an = &ans[id];
-        Placement {
-            rot: basis_change(&an.frame.axes(), &base_axes),
-            size: base_an.frame.length() / an.frame.length(),
-            from: anchor_of(an, p),
-            to,
-        }
-    };
-    // Where part `p` attaches: on the base's body, or on a swapped-in body
-    // where that body's own weapon had it (following any Body nudge).
     let body_src = assignment
         .get(&WeaponPart::Body)
         .filter(|s| **s != recipe.base)
@@ -425,6 +521,48 @@ pub fn mix_weapon(
         .get(&WeaponPart::Body)
         .copied()
         .unwrap_or_default();
+    let body_scale_on_base = match &body_src {
+        Some(b) => (base_an.frame.length() / ans[b].frame.length()) * body_nudge.scale,
+        None => body_nudge.scale,
+    };
+    let target_body_an = body_src.as_deref().map_or(base_an, |b| &ans[b]);
+    // A donor's part, turned into the base's frame and sized by blending
+    // weapon length with receiver-joint cross-section fit (nudge applied separately).
+    let donor = |id: &str, p: WeaponPart, to: V3| {
+        let an = &ans[id];
+        let len_scale = base_an.frame.length() / an.frame.length();
+        let size = if p == WeaponPart::Body || p == WeaponPart::Hands {
+            len_scale
+        } else {
+            let target_diam = match p {
+                WeaponPart::Barrel | WeaponPart::Stock => target_body_an
+                    .joint_diams
+                    .get(&p)
+                    .or_else(|| target_body_an.joint_diams.get(&WeaponPart::Body)),
+                _ => target_body_an.joint_diams.get(&WeaponPart::Body),
+            };
+            match (target_diam, an.joint_diams.get(&p)) {
+                (Some(&td), Some(&sd)) if td > 1e-5 && sd > 1e-5 => {
+                    let seam_scale = (td * body_scale_on_base) / sd;
+                    let (w_len, lo_f, hi_f) = match p {
+                        WeaponPart::Barrel | WeaponPart::Stock => (0.45f32, 0.50f32, 1.55f32),
+                        _ => (0.55f32, 0.60f32, 1.45f32),
+                    };
+                    let blended = len_scale.powf(w_len) * seam_scale.powf(1.0 - w_len);
+                    blended.clamp(len_scale * lo_f, len_scale * hi_f)
+                }
+                _ => len_scale,
+            }
+        };
+        Placement {
+            rot: basis_change(&an.frame.axes(), &base_axes),
+            size,
+            from: anchor_of(an, p),
+            to,
+        }
+    };
+    // Where part `p` attaches: on the base's body, or on a swapped-in body
+    // where that body's own weapon had it (following any Body nudge).
     let body_anchor = anchor_of(base_an, WeaponPart::Body);
     let mount = |p: WeaponPart| {
         let raw = match &body_src {
@@ -476,31 +614,93 @@ pub fn mix_weapon(
             None => groups.push((place, nudged_part, vec![p])),
         }
     }
+    let mut slot_maps: HashMap<String, HashMap<usize, usize>> = HashMap::new();
     for (place, nudged_part, group) in &groups {
-        let tris: Vec<usize> = (0..base_an.triangle_parts.len())
-            .filter(|&t| group.contains(&base_an.triangle_parts[t]))
-            .collect();
         let nudge = nudged_part
             .and_then(|p| pick_nudge.get(&p).copied())
             .unwrap_or_default();
         let nudged_pivot = nudged_part.map(&pivot).unwrap_or([0.0; 3]);
-        let remap = append_triangles(&mut out, &base.closure, &tris, &mut by_slot, |v| IrVertex {
-            position: nudge.apply_point(place.apply(v.position), nudged_pivot),
-            normal: nudge.apply_normal(v.normal),
-            ..v.clone()
-        });
-        for (k, target) in base_mesh.morph_targets.iter().enumerate() {
-            let deltas = &mut out.character.mesh.morph_targets[k].position_deltas;
-            deltas.resize(out.character.mesh.vertices.len(), [0.0; 3]);
-            for (src, dst) in remap.iter().enumerate() {
-                if let (Some(d), Some(&delta)) = (dst, target.position_deltas.get(src)) {
-                    let rotated = if nudge.is_identity() {
-                        delta
+        let base_slots = slot_maps.entry(recipe.base.clone()).or_default();
+        let mut emit_base = |parts_slice: &[WeaponPart],
+                             exclude: &[WeaponPart],
+                             clip_min: Option<f32>,
+                             clip_max: Option<f32>| {
+            let emitted = append_clipped_triangles(
+                &mut out,
+                &base.closure,
+                base_an,
+                parts_slice,
+                exclude,
+                clip_min,
+                clip_max,
+                base_slots,
+                &mut by_slot,
+                |v| IrVertex {
+                    position: nudge.apply_point(place.apply(v.position), nudged_pivot),
+                    normal: nudge.apply_normal(mul(&place.rot, v.normal)),
+                    ..v.clone()
+                },
+            );
+            for (k, target) in base_mesh.morph_targets.iter().enumerate() {
+                let deltas = &mut out.character.mesh.morph_targets[k].position_deltas;
+                deltas.resize(out.character.mesh.vertices.len(), [0.0; 3]);
+                for &(dst, src_vi, w) in &emitted {
+                    let mut d = [0.0f32; 3];
+                    for j in 0..3 {
+                        if w[j] > 0.0 {
+                            if let Some(&delta) = target.position_deltas.get(src_vi[j]) {
+                                d = math::add(d, scale(delta, w[j]));
+                            }
+                        }
+                    }
+                    let placed_d = scale(mul(&place.rot, d), place.size);
+                    let transformed = if nudge.is_identity() {
+                        placed_d
                     } else {
-                        scale(mul(&nudge.rotation_matrix(), delta), nudge.scale)
+                        scale(mul(&nudge.rotation_matrix(), placed_d), nudge.scale)
                     };
-                    deltas[*d] = rotated;
+                    deltas[dst] = transformed;
                 }
+            }
+        };
+        if group.contains(&WeaponPart::Body) {
+            let cmin = (!group.contains(&WeaponPart::Stock)
+                && !base_an.has_bone_part(WeaponPart::Stock))
+            .then(|| base_an.stock_cut_t());
+            let cmax = (!group.contains(&WeaponPart::Barrel)
+                && !base_an.has_bone_part(WeaponPart::Barrel))
+            .then(|| base_an.barrel_cut_t());
+            let excl: Vec<WeaponPart> = [WeaponPart::Scope, WeaponPart::Grip, WeaponPart::Magazine]
+                .into_iter()
+                .filter(|p| !group.contains(p))
+                .collect();
+            emit_base(group, &excl, cmin, cmax);
+        } else {
+            for &p in group {
+                let (cmin, cmax, excl): (Option<f32>, Option<f32>, Vec<WeaponPart>) = match p {
+                    WeaponPart::Barrel if !base_an.has_bone_part(WeaponPart::Barrel) => (
+                        Some(base_an.barrel_cut_t()),
+                        None,
+                        vec![
+                            WeaponPart::Stock,
+                            WeaponPart::Scope,
+                            WeaponPart::Grip,
+                            WeaponPart::Magazine,
+                        ],
+                    ),
+                    WeaponPart::Stock if !base_an.has_bone_part(WeaponPart::Stock) => (
+                        None,
+                        Some(base_an.stock_cut_t()),
+                        vec![
+                            WeaponPart::Barrel,
+                            WeaponPart::Scope,
+                            WeaponPart::Grip,
+                            WeaponPart::Magazine,
+                        ],
+                    ),
+                    _ => (None, None, Vec::new()),
+                };
+                emit_base(&[p], &excl, cmin, cmax);
             }
         }
     }
@@ -536,15 +736,13 @@ pub fn mix_weapon(
         let src = get(&pick.source)?;
         let an = &ans[&pick.source];
         let rot = basis_change(&an.frame.axes(), &base_axes);
+        let src_slots = slot_maps.entry(pick.source.clone()).or_default();
         for &part in &pick.parts {
             // A later pick of the same part wins.
             if assignment.get(&part) != Some(&pick.source) {
                 continue;
             }
-            let tris: Vec<usize> = (0..an.triangle_parts.len())
-                .filter(|&t| an.triangle_parts[t] == part)
-                .collect();
-            if tris.is_empty() {
+            if an.part_triangles.get(&part).copied().unwrap_or(0) == 0 {
                 out.report.note(
                     FidelitySeverity::Warning,
                     "mesh",
@@ -555,6 +753,37 @@ pub fn mix_weapon(
                 }
                 continue;
             }
+            let (clip_min_t, clip_max_t, excl): (Option<f32>, Option<f32>, Vec<WeaponPart>) =
+                match part {
+                    WeaponPart::Barrel if !an.has_bone_part(WeaponPart::Barrel) => (
+                        Some(an.barrel_cut_t()),
+                        None,
+                        vec![
+                            WeaponPart::Stock,
+                            WeaponPart::Scope,
+                            WeaponPart::Grip,
+                            WeaponPart::Magazine,
+                        ],
+                    ),
+                    WeaponPart::Stock if !an.has_bone_part(WeaponPart::Stock) => (
+                        None,
+                        Some(an.stock_cut_t()),
+                        vec![
+                            WeaponPart::Barrel,
+                            WeaponPart::Scope,
+                            WeaponPart::Grip,
+                            WeaponPart::Magazine,
+                        ],
+                    ),
+                    WeaponPart::Body => {
+                        let cmin = (!an.has_bone_part(WeaponPart::Stock)).then(|| an.stock_cut_t());
+                        let cmax =
+                            (!an.has_bone_part(WeaponPart::Barrel)).then(|| an.barrel_cut_t());
+                        let excl = vec![WeaponPart::Scope, WeaponPart::Grip, WeaponPart::Magazine];
+                        (cmin, cmax, excl)
+                    }
+                    _ => (None, None, Vec::new()),
+                };
             present.insert(part);
             let place = placement(&pick.source, part);
             let nudge = pick_nudge.get(&part).copied().unwrap_or_default();
@@ -565,12 +794,23 @@ pub fn mix_weapon(
                 Carrier::Vertices(_) => 0,
             };
             let first_new = out.character.mesh.vertices.len();
-            append_triangles(&mut out, &src.closure, &tris, &mut by_slot, |v| IrVertex {
-                position: nudge.apply_point(place.apply(v.position), part_pivot),
-                normal: nudge.apply_normal(mul(&rot, v.normal)),
-                uv: v.uv,
-                influences: vec![IrInfluence { bone, weight: 1.0 }],
-            });
+            append_clipped_triangles(
+                &mut out,
+                &src.closure,
+                an,
+                &[part],
+                &excl,
+                clip_min_t,
+                clip_max_t,
+                src_slots,
+                &mut by_slot,
+                |v| IrVertex {
+                    position: nudge.apply_point(place.apply(v.position), part_pivot),
+                    normal: nudge.apply_normal(mul(&rot, v.normal)),
+                    uv: v.uv,
+                    influences: vec![IrInfluence { bone, weight: 1.0 }],
+                },
+            );
             follow_carrier(&mut out, base_mesh, &carrier, first_new);
             if !src.closure.character.mesh.morph_targets.is_empty()
                 || !src.closure.character.animations.is_empty()
@@ -787,47 +1027,255 @@ fn follow_carrier(
     }
 }
 
-/// Append triangles `tris` of `src` to `out` (vertices through `map`),
-/// adding `src`'s material slots on first use. Returns `src vertex -> out
-/// vertex`.
-fn append_triangles(
+struct ClipVert {
+    position: V3,
+    normal: V3,
+    uv: [f32; 2],
+    t: f32,
+    w: [f32; 3],
+}
+
+fn lerp_clip_vert(a: &ClipVert, b: &ClipVert, u: f32, cut_t: f32) -> ClipVert {
+    let lerp3 = |p: V3, q: V3| {
+        [
+            p[0] + (q[0] - p[0]) * u,
+            p[1] + (q[1] - p[1]) * u,
+            p[2] + (q[2] - p[2]) * u,
+        ]
+    };
+    let nraw = lerp3(a.normal, b.normal);
+    let nlen = (nraw[0] * nraw[0] + nraw[1] * nraw[1] + nraw[2] * nraw[2]).sqrt();
+    let normal = if nlen > 1e-6 {
+        [nraw[0] / nlen, nraw[1] / nlen, nraw[2] / nlen]
+    } else {
+        a.normal
+    };
+    ClipVert {
+        position: lerp3(a.position, b.position),
+        normal,
+        uv: [
+            a.uv[0] + (b.uv[0] - a.uv[0]) * u,
+            a.uv[1] + (b.uv[1] - a.uv[1]) * u,
+        ],
+        t: cut_t,
+        w: lerp3(a.w, b.w),
+    }
+}
+
+fn clip_poly_halfspace(poly: Vec<ClipVert>, cut_t: f32, keep_ge: bool) -> Vec<ClipVert> {
+    if poly.is_empty() {
+        return poly;
+    }
+    let inside = |t: f32| if keep_ge { t >= cut_t } else { t <= cut_t };
+    let intersect = |a: &ClipVert, b: &ClipVert| {
+        let dt = b.t - a.t;
+        let u = if dt.abs() < 1e-6 {
+            0.5
+        } else {
+            ((cut_t - a.t) / dt).clamp(0.0, 1.0)
+        };
+        lerp_clip_vert(a, b, u, cut_t)
+    };
+    let mut out = Vec::with_capacity(poly.len() + 1);
+    let n = poly.len();
+    for i in 0..n {
+        let cur = &poly[i];
+        let prev = &poly[(i + n - 1) % n];
+        let cur_in = inside(cur.t);
+        let prev_in = inside(prev.t);
+        if cur_in != prev_in {
+            out.push(intersect(prev, cur));
+        }
+        if cur_in {
+            out.push(ClipVert {
+                position: cur.position,
+                normal: cur.normal,
+                uv: cur.uv,
+                t: cur.t,
+                w: cur.w,
+            });
+        }
+    }
+    out
+}
+
+fn blend_influences(verts: [&IrVertex; 3], w: [f32; 3]) -> Vec<IrInfluence> {
+    let mut by_bone: Vec<(u32, f32)> = Vec::new();
+    for (j, v) in verts.into_iter().enumerate() {
+        if w[j] <= 1e-6 {
+            continue;
+        }
+        for inf in &v.influences {
+            let bw = inf.weight * w[j];
+            if bw <= 0.0 {
+                continue;
+            }
+            if let Some(entry) = by_bone.iter_mut().find(|(b, _)| *b == inf.bone) {
+                entry.1 += bw;
+            } else {
+                by_bone.push((inf.bone, bw));
+            }
+        }
+    }
+    by_bone.sort_by(|a, b| b.1.total_cmp(&a.1));
+    by_bone.truncate(4);
+    let sum: f32 = by_bone.iter().map(|x| x.1).sum();
+    if sum > 1e-6 {
+        by_bone
+            .into_iter()
+            .map(|(bone, weight)| IrInfluence {
+                bone,
+                weight: weight / sum,
+            })
+            .collect()
+    } else {
+        verts[0].influences.clone()
+    }
+}
+
+fn resolve_weapon_slot(
     out: &mut CharacterClosure,
     src: &CharacterClosure,
-    tris: &[usize],
+    slot_map: &mut HashMap<usize, usize>,
+    src_slot: usize,
+) -> usize {
+    *slot_map.entry(src_slot).or_insert_with(|| {
+        let mesh = &src.character.mesh;
+        let new = out.character.mesh.materials.len();
+        let mut m = mesh.materials.get(src_slot).copied().unwrap_or_default();
+        m.skin_index = new as i32;
+        out.character.mesh.materials.push(m);
+        out.materials
+            .push(src.materials.get(src_slot).cloned().flatten());
+        out.textures
+            .push(src.textures.get(src_slot).cloned().flatten());
+        new
+    })
+}
+
+/// Append triangles of `src` matching `parts_to_emit` (with Sutherland-Hodgman
+/// plane clipping on non-bone geometric triangles when `clip_min_t`/`clip_max_t`
+/// is set). Returns `(out_vertex, src_vertex_indices, barycentric_weights)` for
+/// every newly created output vertex.
+#[allow(clippy::too_many_arguments)]
+fn append_clipped_triangles(
+    out: &mut CharacterClosure,
+    src: &CharacterClosure,
+    an: &WeaponAnalysis,
+    parts_to_emit: &[WeaponPart],
+    exclude_parts: &[WeaponPart],
+    clip_min_t: Option<f32>,
+    clip_max_t: Option<f32>,
+    slot_map: &mut HashMap<usize, usize>,
     by_slot: &mut BTreeMap<usize, Vec<u32>>,
     map: impl Fn(&IrVertex) -> IrVertex,
-) -> Vec<Option<usize>> {
+) -> Vec<(usize, [usize; 3], [f32; 3])> {
     let mesh = &src.character.mesh;
     let tri_slot = crate::mixer::part::triangle_slots(mesh);
     let mut remap = vec![None; mesh.vertices.len()];
-    let mut slot_map: HashMap<usize, usize> = HashMap::new();
-    for &t in tris {
+    let mut emitted = Vec::new();
+    let has_clip = clip_min_t.is_some() || clip_max_t.is_some();
+
+    for t in 0..an.triangle_parts.len() {
+        let part = an.triangle_parts[t];
+        let is_boned = an.bone_hint.get(t).copied().flatten().is_some();
+        if is_boned || !has_clip {
+            if !parts_to_emit.contains(&part) {
+                continue;
+            }
+        } else if part == WeaponPart::Hands || exclude_parts.contains(&part) {
+            continue;
+        }
         let tri = &mesh.indices[t * 3..t * 3 + 3];
         if tri.iter().any(|&i| i as usize >= mesh.vertices.len()) {
             continue;
         }
-        let src_slot = tri_slot[t];
-        let slot = *slot_map.entry(src_slot).or_insert_with(|| {
-            let new = out.character.mesh.materials.len();
-            let mut m = mesh.materials.get(src_slot).copied().unwrap_or_default();
-            m.skin_index = new as i32;
-            out.character.mesh.materials.push(m);
-            out.materials
-                .push(src.materials.get(src_slot).cloned().flatten());
-            out.textures
-                .push(src.textures.get(src_slot).cloned().flatten());
-            new
-        });
-        for &vi in tri {
-            let dst = *remap[vi as usize].get_or_insert_with(|| {
-                out.character
-                    .mesh
-                    .add_vertex(map(&mesh.vertices[vi as usize])) as usize
-            });
-            by_slot.entry(slot).or_default().push(dst as u32);
+        let (vi0, vi1, vi2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        let [v0, v1, v2] = [
+            &mesh.vertices[vi0],
+            &mesh.vertices[vi1],
+            &mesh.vertices[vi2],
+        ];
+        let t0 = an.frame.to_frame(v0.position)[0];
+        let t1 = an.frame.to_frame(v1.position)[0];
+        let t2 = an.frame.to_frame(v2.position)[0];
+        let inside_all = has_clip
+            && !is_boned
+            && clip_min_t.is_none_or(|m| t0 >= m && t1 >= m && t2 >= m)
+            && clip_max_t.is_none_or(|m| t0 <= m && t1 <= m && t2 <= m);
+
+        if is_boned || !has_clip || inside_all {
+            let slot = resolve_weapon_slot(out, src, slot_map, tri_slot[t]);
+            for &vi in &[vi0, vi1, vi2] {
+                let dst = *remap[vi].get_or_insert_with(|| {
+                    let idx = out.character.mesh.add_vertex(map(&mesh.vertices[vi])) as usize;
+                    emitted.push((idx, [vi, vi, vi], [1.0, 0.0, 0.0]));
+                    idx
+                });
+                by_slot.entry(slot).or_default().push(dst as u32);
+            }
+            continue;
+        }
+
+        let mut poly = vec![
+            ClipVert {
+                position: v0.position,
+                normal: v0.normal,
+                uv: v0.uv,
+                t: t0,
+                w: [1.0, 0.0, 0.0],
+            },
+            ClipVert {
+                position: v1.position,
+                normal: v1.normal,
+                uv: v1.uv,
+                t: t1,
+                w: [0.0, 1.0, 0.0],
+            },
+            ClipVert {
+                position: v2.position,
+                normal: v2.normal,
+                uv: v2.uv,
+                t: t2,
+                w: [0.0, 0.0, 1.0],
+            },
+        ];
+        if let Some(m) = clip_min_t {
+            poly = clip_poly_halfspace(poly, m, true);
+        }
+        if let Some(m) = clip_max_t {
+            poly = clip_poly_halfspace(poly, m, false);
+        }
+        if poly.len() < 3 {
+            continue;
+        }
+        let slot = resolve_weapon_slot(out, src, slot_map, tri_slot[t]);
+        let mut poly_dst: Vec<Option<u32>> = vec![None; poly.len()];
+        for k in 1..poly.len() - 1 {
+            let e1 = sub(poly[k].position, poly[0].position);
+            let e2 = sub(poly[k + 1].position, poly[0].position);
+            let c = cross(e1, e2);
+            if c[0] * c[0] + c[1] * c[1] + c[2] * c[2] < 1e-16 {
+                continue;
+            }
+            for &pi in &[0, k, k + 1] {
+                let dst = *poly_dst[pi].get_or_insert_with(|| {
+                    let cv = &poly[pi];
+                    let raw_v = IrVertex {
+                        position: cv.position,
+                        normal: cv.normal,
+                        uv: cv.uv,
+                        influences: blend_influences([v0, v1, v2], cv.w),
+                    };
+                    let idx = out.character.mesh.add_vertex(map(&raw_v)) as usize;
+                    emitted.push((idx, [vi0, vi1, vi2], cv.w));
+                    idx as u32
+                });
+                by_slot.entry(slot).or_default().push(dst);
+            }
         }
     }
-    remap
+    emitted
 }
 
 /// Merge each fire mode's numbers: base weapon class, projectile, overrides.
@@ -1009,6 +1457,10 @@ mod tests {
     /// A rod along +X from 0 to `len`: ten slabs, two triangles each, one
     /// root bone, and optionally one morph frame lifting it by `lift`.
     fn rod(name: &str, len: f32, lift: Option<f32>) -> LoadedWeapon {
+        rod_sized(name, len, 1.0, lift)
+    }
+
+    fn rod_sized(name: &str, len: f32, thick: f32, lift: Option<f32>) -> LoadedWeapon {
         let mut ch = IrCharacter::new(name);
         ch.skeleton.add_bone(IrBone::new("root", -1));
         let mut lifted = Vec::new();
@@ -1016,10 +1468,10 @@ mod tests {
             let (x0, x1) = (len * i as f32 / 10.0, len * (i + 1) as f32 / 10.0);
             let base = ch.mesh.vertices.len() as u32;
             for p in [
-                [x0, -1.0, 0.0],
-                [x1, -1.0, 0.0],
-                [x1, 1.0, 1.0],
-                [x0, 1.0, 1.0],
+                [x0, -thick, 0.0],
+                [x1, -thick, 0.0],
+                [x1, thick, thick],
+                [x0, thick, thick],
             ] {
                 let mut v = IrVertex::new(p, [0.0, 0.0]);
                 v.influences.push(IrInfluence {
@@ -1086,7 +1538,7 @@ mod tests {
     fn swapped_barrel_lands_on_the_base_and_scales_to_its_length() {
         let sources = HashMap::from([
             ("a".to_string(), rod("A", 100.0, None)),
-            ("b".to_string(), rod("B", 50.0, None)),
+            ("b".to_string(), rod_sized("B", 50.0, 0.5, None)),
         ]);
         let r = recipe(vec![WeaponPartPick::new("b", vec![WeaponPart::Barrel])]);
         let w = mix_weapon(&r, &sources, &HashMap::new()).unwrap();
@@ -1101,6 +1553,23 @@ mod tests {
         );
         assert_eq!(w.parts[&WeaponPart::Barrel], "b");
         assert_eq!(w.closure.materials.len(), 2);
+    }
+
+    #[test]
+    fn chunky_donor_barrel_shrinks_toward_receiver_seam() {
+        let sources = HashMap::from([
+            ("a".to_string(), rod_sized("A", 100.0, 1.0, None)),
+            ("b".to_string(), rod_sized("B", 100.0, 3.0, None)),
+        ]);
+        let r = recipe(vec![WeaponPartPick::new("b", vec![WeaponPart::Barrel])]);
+        let w = mix_weapon(&r, &sources, &HashMap::new()).unwrap();
+        let muzzle = w.sockets.iter().find(|s| s.name == "Muzzle").unwrap();
+        // Same weapon length (1.0x), but B is 3x thicker -> seam blend shrinks B toward A's seam.
+        assert!(
+            muzzle.position[0] > 80.0 && muzzle.position[0] < 92.0,
+            "expected barrel shrunk to fit seam, got muzzle {:?}",
+            muzzle.position
+        );
     }
 
     #[test]
@@ -1130,13 +1599,174 @@ mod tests {
             overrides: BTreeMap::from([("fire_rate".to_string(), 0.5)]),
         }];
         let w = mix_weapon(&r, &sources, &HashMap::new()).unwrap();
-        assert_eq!(w.closure.character.mesh.indices.len(), (20 - 5) * 3);
+        let mesh = &w.closure.character.mesh;
+        assert!(!mesh.indices.is_empty());
+        let min_x = mesh
+            .vertices
+            .iter()
+            .map(|v| v.position[0])
+            .fold(f32::MAX, f32::min);
+        let max_x = mesh
+            .vertices
+            .iter()
+            .map(|v| v.position[0])
+            .fold(f32::MIN, f32::max);
+        assert!(
+            min_x >= 25.0 - 1e-4 && min_x <= 25.0 + 1e-4,
+            "expected stock cut flush at x=25, got min_x={min_x}"
+        );
+        assert!((max_x - 100.0).abs() < 1e-3, "max_x={max_x}");
         assert!(!w.parts.contains_key(&WeaponPart::Stock));
         assert_eq!(w.fire_modes[0].properties["fire_rate"], 0.5);
 
         r.fire_modes[0].projectile = Some("nope".into());
         let err = mix_weapon(&r, &sources, &HashMap::new()).unwrap_err();
         assert!(err.to_string().contains("nope"));
+    }
+
+    /// Build a mesh whose triangles span widely across stock (25) and barrel (70) cuts.
+    fn straddling_weapon(name: &str, lift: Option<f32>) -> LoadedWeapon {
+        let mut ch = IrCharacter::new(name);
+        ch.skeleton.add_bone(IrBone::new("root", -1));
+        let mut lifted = Vec::new();
+        // End slabs define the 0..100 extent, while a middle slab stretches x = 5..95.
+        for (x0, x1) in [(0.0f32, 5.0), (5.0, 95.0), (95.0, 100.0)] {
+            let base = ch.mesh.vertices.len() as u32;
+            for p in [
+                [x0, -2.0, 0.0],
+                [x1, -2.0, 0.0],
+                [x1, 2.0, 2.0],
+                [x0, 2.0, 2.0],
+            ] {
+                let mut v = IrVertex::new(p, [0.0, 0.0]);
+                v.normal = [0.0, 0.0, 1.0];
+                v.influences.push(IrInfluence {
+                    bone: 0,
+                    weight: 1.0,
+                });
+                ch.mesh.add_vertex(v);
+                // Delta varies linearly with x so interpolated deltas check out cleanly.
+                lifted.push([0.0, 0.0, lift.unwrap_or(0.0) * (p[0] / 100.0)]);
+            }
+            ch.mesh.indices.extend([0, 1, 2, 0, 2, 3].map(|k| base + k));
+        }
+        ch.mesh.sections.push(IrMeshSection {
+            material_index: 0,
+            first_index: 0,
+            index_count: ch.mesh.indices.len() as u32,
+        });
+        ch.mesh.materials.push(IrMeshMaterial::default());
+        if lift.is_some() {
+            let mut m = IrMorphTarget::new("lift");
+            m.position_deltas = lifted;
+            ch.mesh.morph_targets.push(m);
+        }
+        ch.sync_mesh_skeleton();
+        let mut closure = CharacterClosure::new(
+            CharacterSource::Ue1Package {
+                path: format!("{name}.u"),
+                package_name: name.into(),
+                object_name: None,
+            },
+            ch,
+        );
+        closure.materials = vec![None];
+        closure.textures = vec![None];
+        LoadedWeapon {
+            id: name.into(),
+            closure,
+            class_info: None,
+        }
+    }
+
+    #[test]
+    fn plane_clipping_removes_long_straddling_barrel_and_stock_spikes() {
+        let sources = HashMap::from([
+            ("a".to_string(), straddling_weapon("A", Some(10.0))),
+            ("b".to_string(), straddling_weapon("B", None)),
+            ("c".to_string(), straddling_weapon("C", None)),
+        ]);
+        // Base keeps Body only; swap Stock & Barrel with straddling meshes.
+        let r = recipe(vec![
+            WeaponPartPick::new("b", vec![WeaponPart::Stock]),
+            WeaponPartPick::new("c", vec![WeaponPart::Barrel]),
+        ]);
+        let w = mix_weapon(&r, &sources, &HashMap::new()).unwrap();
+        let mesh = &w.closure.character.mesh;
+        assert!(!mesh.indices.is_empty());
+        for (i, v) in mesh.vertices.iter().enumerate() {
+            let nlen =
+                (v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] + v.normal[2] * v.normal[2])
+                    .sqrt();
+            assert!(
+                (nlen - 1.0).abs() < 1e-4,
+                "vertex {i} non-unit normal {:?}",
+                v.normal
+            );
+            assert!(
+                v.position.iter().all(|c| c.is_finite()),
+                "vertex {i} non-finite {:?}",
+                v.position
+            );
+        }
+        // Section 0 is base Body clipped cleanly to [25, 70] -> never pokes into Stock/Barrel!
+        let s0 = &mesh.sections[0];
+        let mut bmin = f32::MAX;
+        let mut bmax = f32::MIN;
+        for &vi in
+            &mesh.indices[s0.first_index as usize..(s0.first_index + s0.index_count) as usize]
+        {
+            let x = mesh.vertices[vi as usize].position[0];
+            bmin = bmin.min(x);
+            bmax = bmax.max(x);
+        }
+        assert!(
+            bmin >= 25.0 - 1e-4 && bmax <= 70.0 + 1e-4,
+            "body must stay clipped inside [25, 70], got [{bmin}, {bmax}]"
+        );
+        // Morph deltas at the clipped seam vertices (x=25 -> delta.z=2.5, x=70 -> delta.z=7.0).
+        let deltas = &mesh.morph_targets[0].position_deltas;
+        for &vi in
+            &mesh.indices[s0.first_index as usize..(s0.first_index + s0.index_count) as usize]
+        {
+            let i = vi as usize;
+            let x = mesh.vertices[i].position[0];
+            if (x - 25.0).abs() < 1e-3 {
+                assert!(
+                    (deltas[i][2] - 2.5).abs() < 1e-2,
+                    "delta at x=25: {:?}",
+                    deltas[i]
+                );
+            }
+            if (x - 70.0).abs() < 1e-3 {
+                assert!(
+                    (deltas[i][2] - 7.0).abs() < 1e-2,
+                    "delta at x=70: {:?}",
+                    deltas[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shared_slot_map_prevents_duplicate_geometry_or_materials() {
+        let sources = HashMap::from([
+            ("a".to_string(), rod("A", 100.0, None)),
+            ("b".to_string(), straddling_weapon("B", None)),
+        ]);
+        // B supplies both Body and Barrel; A keeps Stock -> B gets 1 material slot & non-overlapping tris.
+        let r = recipe(vec![WeaponPartPick::new(
+            "b",
+            vec![WeaponPart::Body, WeaponPart::Barrel],
+        )]);
+        let w = mix_weapon(&r, &sources, &HashMap::new()).unwrap();
+        let mesh = &w.closure.character.mesh;
+        assert_eq!(mesh.materials.len(), 2, "one slot per source");
+        let barrel_tris: usize = mesh.sections[1..]
+            .iter()
+            .map(|s| s.index_count as usize / 3)
+            .sum();
+        assert!(barrel_tris > 0 && barrel_tris <= 12);
     }
 
     #[test]
@@ -1166,7 +1796,7 @@ mod tests {
     fn weapon_part_nudge_moves_barrel_and_muzzle() {
         let sources = HashMap::from([
             ("a".to_string(), rod("A", 100.0, None)),
-            ("b".to_string(), rod("B", 50.0, None)),
+            ("b".to_string(), rod_sized("B", 50.0, 0.5, None)),
         ]);
         let r = recipe(vec![WeaponPartPick {
             source: "b".into(),

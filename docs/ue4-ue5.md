@@ -39,7 +39,7 @@ The GUI viewer (`unrealizer-viewer`) browses `.pak`/`.utoc` archives and loose `
 |---|---|
 | Archives | `.pak` v1-v11 (AES, zlib/gzip/Oodle/zstd/LZ4), IoStore `.utoc/.ucas` with zen packages. `_P` patch paks override base archives using natural patch order. |
 | Static meshes | LOD0 to glTF/FBX (`read_static_mesh`), from inline data or `.ubulk`, with resolved material slots, PBR parameters, and diffuse/normal maps. |
-| Skeletal meshes | LOD0 with reference skeleton, skin weights, and resolved PBR materials/textures (UE4.13-4.18, 4.19-4.23, and 4.24+ layouts), including UT4 hybrid (`4.16/4.15`). Supported in `convert`, `mix`, `print`, `render`, `viewer`, and Blender. |
+| Skeletal meshes | LOD0 with reference skeleton, skin weights, and resolved PBR materials/textures (UE4.0-4.12, 4.13-4.18, 4.19-4.23, and 4.24+ layouts), including UT4 hybrid (`4.16/4.15`). Supported in `convert`, `mix`, `print`, `render`, `viewer`, and Blender. |
 | Animations | Cooked `USkeleton` + `UAnimSequence` (`--anim`, repeatable) covering UE4.0-4.27+ track formats (`TransferPerTrackData`, `ACF_*`/`AKF_*`) and inline ACL `compressed_tracks` (`AnimBoneCompressionCodec_ACL`, ACL 2.0-2.1 `qvvf`) unified onto glTF keyframe samplers. |
 | Materials & Textures | `Material` and nested `MaterialInstanceConstant` chains resolving base color/normal/emissive/opacity maps, tints, scalars, and blend modes; `Texture2D` (including UE5.4+ `bHasCpuCopy` `FSharedImage` fallback) to PNG/TGA/EXR. |
 | Sounds | Cooked `USoundWave` (`FFormatContainer`, `FStreamedAudioChunk` inline + `.ubulk`) to `.ogg`, `.opus`, ADPCM, or 16-bit PCM `.wav`. |
@@ -58,5 +58,6 @@ The GUI viewer (`unrealizer-viewer`) browses `.pak`/`.utoc` archives and loose `
 - UE5.1 cooked meshes and textures (Clay: Sphere, SM_SkySphere, S_1_Unit_Plane, T_*), with `.usmap`.
 - UE4.18 cooked skeletal mesh (Code Vein `SK_Inner_Female1`): 81 bones, skinned glTF, 0 validator errors; loads cleanly in Mixer and Blender add-on tests.
 - UE4 map (Bloodstained `m01SIP_000_BG.umap`): 211 placements, 30 lights, 0 skipped.
+- Early UE4.8 demos (`ElementalDemo` & `KiteDemo` with `--ue 4.8`): `ElementalDemo` converts 851 packages with 0 failures and `KiteDemo` converts 1,143 packages with 0 failures, alongside `DefaultLitSpriteMaterial.uasset` (`ue4=289`).
 
 Format references: CUE4Parse (Apache-2.0), repak and retoc (MIT/Apache), UAssetAPI (MIT).

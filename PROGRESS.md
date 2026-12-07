@@ -4,6 +4,19 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
+## Early UE4, Gears of War 1/3, ActorX `.psk`/`.psa`, & prototype compatibility (`v0.3.12`, 2026-12-06)
+
+- **Unrealizer v0.3.12** published on `urpackage-org/Unrealizer` (`PR #73` merge `88c4171`, `PR #74` merge `930c11b`, tag `v0.3.12`) alongside Mod Hub PR `#25` (`urpackage/urpackage.github.io`) and profile PR `#11` (`urpackage/urpackage`).
+- **Early UE4 (`4.0`–`4.11`)**: Version-gated `FPackageFileSummary` single-integer `ChunkID` (`278..326`, fixing `ue4=289` `DefaultLitSpriteMaterial.uasset`), `FPropertyTag` (`282`, `441`, `503`, `509`), pre-4.12 `UStaticMesh` `bUseHighPrecisionTangentBasis`, and pre-4.13 `FSkelMeshChunk4` skeletal meshes (`ElementalDemo` `--ue 4.8`: `36` -> `851` converted / `0` failed; `KiteDemo` `--ue 4.8`: `214` -> `1,143` converted / `0` failed; `13,354` UT4 `.pak` files verified readable).
+- **Gears of War 1/3 UE3**: Pre-493 `FSoftVertex3` GPU skin skeletal mesh support (`COG_Anya.upk`, `SP_Birds.upk`), Gears 1 double-tag whole-file `.xxx` compressed stream unwrapping (`0x9E2A83C1` default `0x20000`), and Xbox 360 texture untiling for `(373, 0)` and `(689, 10)` (`0` failed and `0` unreadable packages across all `12/12` tested Gears 1/2/3/Judgment archives, with 3 giant shared game packages partial).
+- **ActorX `.psk`/`.psa` & loose `.3d`**: Native `.psk`/`.psa` importer (`assets/psk.rs`) wired into `scan` and `convert --to gltf`, including 2002/UT2003 `VTXW0000` `u16 PointIndex + 2` pad (`18/18` NAS `.psk` files convert, `2/2` `.psa` archives scan); case-insensitive and `*_a.3d_nested` sibling lookup in `export-mesh3d` plus padded `0864v` frames (`Kralld.3d`; `22/28` tested `.3d` files convert, `B1EXP_D.3D`, `8ball3_d.3d` fixed).
+- **Early prototypes**: `UE1 v54/0` `i32` outer (`FireEffect13.utx`), `UC1 v119/29` package names (`Weapons.ukx`), and `Warfare / Early UE3 LE v180..=194` package tables (`v186/0`, `0` unreadable).
+- **Remaining limits**: `Unreal 0.88 v35` opens and converts textures/sounds while 1997 pre-v45 `UMesh` remains unsupported; 5 `unreal_200` chunk/flak `.3d` files use an unimplemented 3-byte vertex stride (`18`/`21`/`48`/`102` byte frames); 1995–1996 pre-package containers and empty server-only sound stubs do not convert.
+
+## Sweep polish, Xbox 360 LZX, HDR/V8U8 textures, & UT3/UT4 skins (`v0.3.11`, 2026-12-06)
+
+- **Unrealizer v0.3.11** published (`PR #71` merge `64cbaf3`, `PR #72` merge `4fcd05d`, tag `v0.3.11`) with Mod Hub PR `#22` and profile PR `#10`: Xbox 360 unpadded odd-uncompressed LZX (`420/420` UT3 `.xxx`), Gears 3 `v805` untiling, `PF_FloatRGBA`/`PF_V8U8` decoding, UT3 SeekFree outer walking, and UT4 `AO`/vector material resolution. Full 13-game sweep (`8,933,072` assets, `17,406` packages, `51,861` renders): **0 asset failures** across Unreal, UT99 (PC/DC/PS2), UT3 (PC/PS3/X360), and UT4.
+
 ## Viewer per-slot texture & shader picker (`feat/viewer-material-picker`, 2026-12-06)
 
 - Added per-slot texture, shader, and material choosing and live editing in `unrealizer-viewer` (responding to ModDB user feedback):

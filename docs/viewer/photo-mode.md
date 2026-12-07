@@ -85,7 +85,7 @@ for f in out/*/*.gltf; do unrealizer render "$f" --recipe card.json -o "cards/$(
 The command needs a GPU driver (Vulkan, Metal, DX12 or GL). On a headless
 Linux box Mesa's lavapipe (`mesa-vulkan-drivers`) works.
 
-![The seven quick looks on UT99's Predator](photo-styles.png)
+![The eight quick looks on UT99's Predator](photo-styles.png)
 
 ## Recipe format
 

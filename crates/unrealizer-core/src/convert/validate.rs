@@ -153,7 +153,7 @@ fn validate_mesh(
         if sec
             .first_index
             .checked_add(sec.index_count)
-            .map_or(true, |end| end > mesh.indices.len() as u32)
+            .is_none_or(|end| end > mesh.indices.len() as u32)
         {
             report.error_lit(
                 "mesh",

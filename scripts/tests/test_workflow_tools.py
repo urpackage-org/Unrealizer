@@ -37,9 +37,9 @@ WAIT_CI = load_module("wait_ci", "scripts/wait-ci.py")
 class ShowcaseBuildTests(unittest.TestCase):
     def test_real_manifest_is_valid(self) -> None:
         items = SHOWCASE.load_manifest(REPO_ROOT)
-        self.assertEqual(len(items), 10)
+        self.assertEqual(len(items), 12)
         slugs = {i["slug"] for i in items}
-        self.assertEqual(len(slugs), 10)
+        self.assertEqual(len(slugs), 12)
         for i in items:
             self.assertTrue((REPO_ROOT / i["recipe"]).is_file(), i["recipe"])
 

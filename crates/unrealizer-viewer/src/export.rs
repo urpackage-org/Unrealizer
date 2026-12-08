@@ -157,8 +157,7 @@ pub fn export_scene_gltf(
         };
         let flip_winding = !is_identity && det < 0.0;
 
-        for i in 0..mesh.positions.len() {
-            let raw_p = src_positions[i];
+        for (i, &raw_p) in src_positions.iter().enumerate() {
             let raw_n = src_normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]);
             let uv = mesh.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
             let (position, normal) = if is_identity {
@@ -182,13 +181,14 @@ pub fn export_scene_gltf(
 
         let start_idx = ir_mesh.indices.len() as u32;
         if flip_winding {
-            for tri in mesh.indices.chunks_exact(3) {
+            let (tris, rem) = mesh.indices.as_chunks::<3>();
+            for tri in tris {
                 ir_mesh.indices.push(base_vert + tri[0]);
                 ir_mesh.indices.push(base_vert + tri[2]);
                 ir_mesh.indices.push(base_vert + tri[1]);
             }
-            for rem in mesh.indices.chunks_exact(3).remainder() {
-                ir_mesh.indices.push(base_vert + *rem);
+            for r in rem {
+                ir_mesh.indices.push(base_vert + *r);
             }
         } else {
             ir_mesh

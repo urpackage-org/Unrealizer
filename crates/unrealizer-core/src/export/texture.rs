@@ -4,8 +4,8 @@
 //! `image` crate; EXR goes through the `exr` crate.
 //!
 //! EXR export here is a straightforward `u8/255.0` upcast of the RGBA8 IR
-//! to `f32`, not true HDR: `texture2ddecoder`'s BC6H decoder (the one HDR
-//! source format this crate reads) already tonemaps to LDR RGBA8 before
+//! to `f32`, not true HDR: `codecs::texture`'s BC6H decoder (the one HDR
+//! source format this crate reads) already clamps to LDR RGBA8 before
 //! the data ever reaches `IrTexture` (see `codecs::texture::block`'s
 //! module doc comment), so there's no HDR data left to preserve by the
 //! time export runs. Real HDR round-tripping would need a parallel f32 IR

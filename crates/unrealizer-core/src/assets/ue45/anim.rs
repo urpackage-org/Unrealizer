@@ -864,12 +864,16 @@ fn split_serialized_views(
         });
     }
     let track_offsets = serialized[..t_bytes]
-        .chunks_exact(4)
-        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| i32::from_le_bytes(c))
         .collect();
     let scale_offsets = serialized[t_bytes..t_bytes + s_bytes]
-        .chunks_exact(4)
-        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| i32::from_le_bytes(c))
         .collect();
     let byte_stream = serialized[t_bytes + s_bytes..t_bytes + s_bytes + b_count].to_vec();
     Ok((track_offsets, scale_offsets, byte_stream))
@@ -1471,13 +1475,13 @@ fn decode_quat_float32(data: u32) -> [f32; 4] {
     let y = ((data >> 10) & 0x7FF) as i32;
     let z = (data & 0x3FF) as i32;
     let fx = f32::from_bits(
-        ((((x >> 7) & 7) + 123) << 23 | ((x & 0x7F) | 32 * (x & -1024)) << 16) as u32,
+        (((((x >> 7) & 7) + 123) << 23) | (((x & 0x7F) | (32 * (x & -1024))) << 16)) as u32,
     );
     let fy = f32::from_bits(
-        ((((y >> 7) & 7) + 123) << 23 | ((y & 0x7F) | 32 * (y & -1024)) << 16) as u32,
+        (((((y >> 7) & 7) + 123) << 23) | (((y & 0x7F) | (32 * (y & -1024))) << 16)) as u32,
     );
     let fz = f32::from_bits(
-        ((((z >> 6) & 7) + 123) << 23 | ((z & 0x3F) | 32 * (z & -512)) << 17) as u32,
+        (((((z >> 6) & 7) + 123) << 23) | (((z & 0x3F) | (32 * (z & -512))) << 17)) as u32,
     );
     [fx, fy, fz, restore_w(fx, fy, fz)]
 }
@@ -1808,7 +1812,7 @@ mod tests {
     }
 
     fn pad4(buf: &mut Vec<u8>) {
-        while buf.len() % 4 != 0 {
+        while !buf.len().is_multiple_of(4) {
             buf.push(0);
         }
     }
@@ -2047,7 +2051,7 @@ mod tests {
 
         // Truncated streams must return Err, never panic.
         let pkg = dummy_anim_pkg(&["None"], 513);
-        let sample = vec![0u8; 40];
+        let sample = [0u8; 40];
         for len in 0..sample.len() {
             let _ = read_anim_sequence(&pkg, &pkg.exports[0], &sample[..len], &target, None);
         }

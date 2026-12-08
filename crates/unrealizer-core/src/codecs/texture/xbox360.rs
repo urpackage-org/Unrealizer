@@ -179,12 +179,12 @@ pub fn untile_xbox360(
 
     match info.swap_bytes {
         2 => {
-            for pair in dst.chunks_exact_mut(2) {
+            for pair in dst.as_chunks_mut::<2>().0 {
                 pair.swap(0, 1);
             }
         }
         4 => {
-            for word in dst.chunks_exact_mut(4) {
+            for word in dst.as_chunks_mut::<4>().0 {
                 word.reverse();
             }
         }
@@ -213,7 +213,7 @@ mod tests {
     fn round_trips_tiled_128x128_dxt1_and_32x32_bgra8() {
         // 128x128 DXT1 -> 32x32 blocks of 8 bytes = 8192 bytes.
         let mut linear_dxt = vec![0u8; 32 * 32 * 8];
-        for (idx, block) in linear_dxt.chunks_exact_mut(8).enumerate() {
+        for (idx, block) in linear_dxt.as_chunks_mut::<8>().0.iter_mut().enumerate() {
             for (j, b) in block.iter_mut().enumerate() {
                 *b = ((idx * 7 + j) & 0xFF) as u8;
             }
@@ -225,7 +225,7 @@ mod tests {
                 let src = &linear_dxt[(dy * 32 + dx) * 8..(dy * 32 + dx + 1) * 8];
                 let dst = &mut tiled_dxt[swz * 8..(swz + 1) * 8];
                 dst.copy_from_slice(src);
-                for pair in dst.chunks_exact_mut(2) {
+                for pair in dst.as_chunks_mut::<2>().0 {
                     pair.swap(0, 1);
                 }
             }
@@ -235,7 +235,7 @@ mod tests {
 
         // 32x32 BGRA8 -> 32x32 blocks of 4 bytes = 4096 bytes.
         let mut linear_bgra = vec![0u8; 32 * 32 * 4];
-        for (idx, px) in linear_bgra.chunks_exact_mut(4).enumerate() {
+        for (idx, px) in linear_bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             px.copy_from_slice(&(idx as u32).to_le_bytes());
         }
         let mut tiled_bgra = vec![0u8; linear_bgra.len()];
@@ -272,7 +272,7 @@ mod tests {
     fn round_trips_tiled_32x32_v8u8_and_float_rgba_with_16bit_swap() {
         // 32x32 V8U8 -> 32x32 pixels of 2 bytes = 2048 bytes, padded to 4 KB Xbox surface.
         let mut linear_v8u8 = vec![0u8; 32 * 32 * 2];
-        for (idx, px) in linear_v8u8.chunks_exact_mut(2).enumerate() {
+        for (idx, px) in linear_v8u8.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             px[0] = (idx & 0xFF) as u8;
             px[1] = ((idx >> 8) ^ 0xA5) as u8;
         }
@@ -291,7 +291,7 @@ mod tests {
 
         // 32x32 FloatRGBA -> 32x32 pixels of 8 bytes = 8192 bytes, 16-bit half-float swap.
         let mut linear_f16 = vec![0u8; 32 * 32 * 8];
-        for (idx, half) in linear_f16.chunks_exact_mut(2).enumerate() {
+        for (idx, half) in linear_f16.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             half.copy_from_slice(&((idx as u16).wrapping_mul(17)).to_le_bytes());
         }
         let mut tiled_f16 = vec![0u8; linear_f16.len()];
@@ -301,7 +301,7 @@ mod tests {
                 let src = &linear_f16[(dy * 32 + dx) * 8..(dy * 32 + dx + 1) * 8];
                 let dst = &mut tiled_f16[swz * 8..(swz + 1) * 8];
                 dst.copy_from_slice(src);
-                for pair in dst.chunks_exact_mut(2) {
+                for pair in dst.as_chunks_mut::<2>().0 {
                     pair.swap(0, 1);
                 }
             }

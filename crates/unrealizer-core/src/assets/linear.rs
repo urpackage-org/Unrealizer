@@ -72,7 +72,7 @@ pub fn is_uc1_chunked_zlib(raw: &[u8]) -> bool {
     if !(1..=MAX_UC1_RAW_CHUNK).contains(&raw_size) || comp_size < 2 || 8 + comp_size > raw.len() {
         return false;
     }
-    raw[8] == 0x78 && (u16::from_be_bytes([raw[8], raw[9]]) % 31) == 0
+    raw[8] == 0x78 && u16::from_be_bytes([raw[8], raw[9]]).is_multiple_of(31)
 }
 
 /// Decompresses a UC1 chunked zlib `.lin` stream, or returns `raw` borrowed when
@@ -459,6 +459,7 @@ fn try_read_surf_tail(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_surf_resume(
     stream: &[u8],
     pos_after_tail: usize,
@@ -638,9 +639,7 @@ fn try_parse_umodel(
         let Ok(vp) = usize::try_from(node.i_vert_pool) else {
             return None;
         };
-        let Some(end) = vp.checked_add(node.num_vertices as usize) else {
-            return None;
-        };
+        let end = vp.checked_add(node.num_vertices as usize)?;
         if end > vert_points.len() {
             return None;
         }

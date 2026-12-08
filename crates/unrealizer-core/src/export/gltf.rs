@@ -378,6 +378,7 @@ pub fn export_mesh_with_materials(
 /// actor draws a mesh, that mesh. Section `material_index` values index the
 /// shared `slot_materials` / `slot_textures` lists. Actor class and name go
 /// in node `extras`.
+#[allow(clippy::too_many_arguments)]
 pub fn export_level(
     name: &str,
     world_meshes: &[IrSkeletalMesh],
@@ -901,7 +902,7 @@ impl Document {
     }
 
     fn align4(&mut self) {
-        while self.bin.len() % 4 != 0 {
+        while !self.bin.len().is_multiple_of(4) {
             self.bin.push(0);
         }
     }
@@ -1100,7 +1101,7 @@ impl Document {
             let delta_accessor = self.add_f32_vec_accessor(&deltas, 3, "VEC3");
             // glTF requires bounds on every POSITION accessor, targets included.
             let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-            for d in deltas.chunks_exact(3) {
+            for d in deltas.as_chunks::<3>().0 {
                 for k in 0..3 {
                     lo[k] = lo[k].min(d[k]);
                     hi[k] = hi[k].max(d[k]);

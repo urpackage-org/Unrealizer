@@ -5,7 +5,7 @@
 //! raw uncooked `RawData` bulk payloads, and `FStreamedAudioChunk` reassembly
 //! across inline and `.ubulk` chunks.
 
-use super::bulk::{read_bulk, BulkFiles};
+use super::bulk::{read_bulk_status, BulkFiles, BulkPayload};
 use super::props::{skip_object_guid, Ctx, Prop};
 use crate::binary::BinaryReader;
 use crate::error::{ParseError, Result};
@@ -126,6 +126,7 @@ fn try_read_sound_body<'a>(
     }
 
     let mut formats: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut missing_ubulk = false;
     if !b_streaming {
         if b_cooked {
             let count = r.read_i32()?;
@@ -137,15 +138,21 @@ fn try_read_sound_body<'a>(
             }
             for _ in 0..count {
                 let fmt = ctx.name(r)?;
-                if let Some(bytes) = read_bulk(r, files)? {
-                    if !bytes.is_empty() {
+                match read_bulk_status(r, files)? {
+                    BulkPayload::Bytes(bytes) if !bytes.is_empty() => {
                         formats.push((fmt, bytes.to_vec()));
                     }
+                    BulkPayload::MissingExternalFile => missing_ubulk = true,
+                    BulkPayload::Bytes(_) | BulkPayload::Empty => {}
                 }
             }
-        } else if let Some(bytes) = read_bulk(r, files)? {
-            if !bytes.is_empty() {
-                formats.push(("RAW".into(), bytes.to_vec()));
+        } else {
+            match read_bulk_status(r, files)? {
+                BulkPayload::Bytes(bytes) if !bytes.is_empty() => {
+                    formats.push(("RAW".into(), bytes.to_vec()));
+                }
+                BulkPayload::MissingExternalFile => missing_ubulk = true,
+                BulkPayload::Bytes(_) | BulkPayload::Empty => {}
             }
         }
     }
@@ -165,7 +172,14 @@ fn try_read_sound_body<'a>(
         let mut combined = Vec::new();
         for _ in 0..num_chunks {
             let _chunk_cooked = r.read_bool32()?;
-            let bytes = read_bulk(r, files)?;
+            let bytes = match read_bulk_status(r, files)? {
+                BulkPayload::Bytes(b) => Some(b),
+                BulkPayload::MissingExternalFile => {
+                    missing_ubulk = true;
+                    None
+                }
+                BulkPayload::Empty => None,
+            };
             let data_size = if ctx.at_least(4, 4) {
                 r.read_i32()?
             } else {
@@ -191,9 +205,18 @@ fn try_read_sound_body<'a>(
     }
 
     let err_pos = r.position();
-    pick_best_format(formats).ok_or_else(|| ParseError::InvalidData {
-        offset: err_pos,
-        message: "SoundWave contains no inline or .ubulk audio payload".into(),
+    pick_best_format(formats).ok_or_else(|| {
+        if missing_ubulk {
+            ParseError::InvalidData {
+                offset: err_pos,
+                message: "SoundWave payload lives in an external .ubulk file that was not found"
+                    .into(),
+            }
+        } else {
+            ParseError::EmptyAsset(
+                "SoundWave contains no inline or .ubulk audio payload (saved empty)".into(),
+            )
+        }
     })
 }
 
@@ -448,5 +471,34 @@ mod tests {
         for len in 0..data.len() {
             let _ = read_sound_wave(&pkg, &pkg.exports[0], &data[..len], None);
         }
+    }
+
+    #[test]
+    fn distinguishes_empty_soundwave_stub_from_missing_ubulk() {
+        let pkg = dummy_sound_pkg(&["None", "OGG"], 514);
+
+        let mut empty_data = Vec::new();
+        write_fname(&mut empty_data, 0); // empty properties -> None
+        empty_data.extend_from_slice(&0i32.to_le_bytes()); // ObjectGuid absent
+        empty_data.extend_from_slice(&1u32.to_le_bytes()); // bCooked = true
+        empty_data.extend_from_slice(&0i32.to_le_bytes()); // FormatCount = 0
+        empty_data.extend_from_slice(&[0u8; 16]); // CompressedDataGuid
+        let err = read_sound_wave(&pkg, &pkg.exports[0], &empty_data, None).unwrap_err();
+        assert!(matches!(err, ParseError::EmptyAsset(_)), "got: {err:?}");
+
+        let mut ubulk_data = Vec::new();
+        write_fname(&mut ubulk_data, 0); // empty properties -> None
+        ubulk_data.extend_from_slice(&0i32.to_le_bytes()); // ObjectGuid absent
+        ubulk_data.extend_from_slice(&1u32.to_le_bytes()); // bCooked = true
+        ubulk_data.extend_from_slice(&1i32.to_le_bytes()); // FormatCount = 1
+        write_fname(&mut ubulk_data, 1); // Format = "OGG"
+        write_ubulk_ref(&mut ubulk_data, 0, 128);
+        ubulk_data.extend_from_slice(&[0u8; 16]); // CompressedDataGuid
+        let err = read_sound_wave(&pkg, &pkg.exports[0], &ubulk_data, None).unwrap_err();
+        assert!(
+            matches!(err, ParseError::InvalidData { .. }),
+            "got: {err:?}"
+        );
+        assert!(err.to_string().contains(".ubulk"), "got: {err}");
     }
 }

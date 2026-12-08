@@ -193,12 +193,16 @@ fn view_label(view: WeaponView) -> &'static str {
     }
 }
 
+type SelectionTarget<'a> = (Option<(&'a Path, Option<&'a str>, Option<&'a str>)>, String);
+type GroupedWeaponNudges =
+    BTreeMap<(usize, ([u32; 3], [u32; 3], u32)), (PartNudge, Vec<WeaponPart>)>;
+
 /// Resolve Content Browser selection to `(path, asset, class, button_label)`,
 /// routing `Class` entries to `class` instead of `asset`.
 fn selection_target<'a>(
     selection: Option<(&'a Path, Option<&'a PackageEntry>)>,
     suffix: &str,
-) -> (Option<(&'a Path, Option<&'a str>, Option<&'a str>)>, String) {
+) -> SelectionTarget<'a> {
     match selection {
         Some((path, Some(entry))) if entry.class.eq_ignore_ascii_case("Class") => (
             Some((path, None, Some(entry.name.as_str()))),
@@ -218,8 +222,7 @@ fn build_weapon_part_picks(
     picks: &BTreeMap<WeaponPart, Choice>,
     nudges: &BTreeMap<WeaponPart, PartNudge>,
 ) -> (Vec<WeaponPartPick>, Vec<WeaponPart>) {
-    let mut grouped: BTreeMap<(usize, ([u32; 3], [u32; 3], u32)), (PartNudge, Vec<WeaponPart>)> =
-        BTreeMap::new();
+    let mut grouped: GroupedWeaponNudges = BTreeMap::new();
     let mut remove = Vec::new();
     for part in WeaponPart::ALL {
         let choice = picks.get(&part).copied().unwrap_or(Choice::Source(base));
@@ -1534,8 +1537,10 @@ mod tests {
         let Some(upak) = upak() else {
             return;
         };
-        let mut b = WeaponBuilder::default();
-        b.name = "NudgedCar".into();
+        let mut b = WeaponBuilder {
+            name: "NudgedCar".into(),
+            ..Default::default()
+        };
         b.add_source(&upak, Some("Car1st"), None).unwrap();
         b.add_projectile(&upak, None, Some("UPakRocket")).unwrap();
         b.nudges.insert(

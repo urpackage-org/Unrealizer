@@ -96,9 +96,7 @@ pub fn run(
                 );
             }
         };
-        let umap = source
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("umap"));
+        let umap = super::ue45::is_ue45_umap(source);
         if umap {
             warn_ignored_anims();
             return super::ue45::convert_map(source, _output);

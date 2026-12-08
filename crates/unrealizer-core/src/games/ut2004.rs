@@ -80,7 +80,10 @@ fn encode_tga(texture: &IrTexture) -> Option<Vec<u8>> {
     out[16] = 32;
     out[17] = 8; // 8 alpha bits, bottom-left origin
     for row in (0..h).rev() {
-        for px in mip.pixels[row * w * 4..(row + 1) * w * 4].chunks_exact(4) {
+        for px in mip.pixels[row * w * 4..(row + 1) * w * 4]
+            .as_chunks::<4>()
+            .0
+        {
             out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
         }
     }
@@ -346,7 +349,7 @@ pub fn character_files(
             SlotTexture::Imported(t, tga) => {
                 // DXT-compress like the stock skins: DXT1 when the alpha
                 // channel is unused, else DXT5.
-                let opaque = tga[18..].chunks_exact(4).all(|px| px[3] == 255);
+                let opaque = tga[18..].as_chunks::<4>().0.iter().all(|px| px[3] == 255);
                 let dxt = if opaque { "DXT=1 ALPHA=0" } else { "DXT=5" };
                 let _ = writeln!(
                     uc,
@@ -504,7 +507,7 @@ pub fn weapon_files(weapon: &MixedWeapon, name: &str) -> Result<HashMap<PathBuf,
                 }
                 sanitized_by_raw.insert(tex.name.clone(), candidate.clone());
                 if let Some(tga) = encode_tga(tex) {
-                    let opaque = tga[18..].chunks_exact(4).all(|px| px[3] == 255);
+                    let opaque = tga[18..].as_chunks::<4>().0.iter().all(|px| px[3] == 255);
                     let pot = tex
                         .base()
                         .is_some_and(|m| m.width.is_power_of_two() && m.height.is_power_of_two());

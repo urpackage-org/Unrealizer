@@ -338,6 +338,8 @@ fn region_label(r: BodyRegion) -> &'static str {
     }
 }
 
+type GroupedNudges = BTreeMap<(usize, ([u32; 3], [u32; 3], u32)), (PartNudge, Vec<BodyRegion>)>;
+
 /// Group identical `(source, nudge)` pairs deterministically for serialization.
 fn build_part_picks(
     base: usize,
@@ -345,8 +347,7 @@ fn build_part_picks(
     picks: &BTreeMap<BodyRegion, usize>,
     nudges: &BTreeMap<BodyRegion, PartNudge>,
 ) -> Vec<PartPick> {
-    let mut grouped: BTreeMap<(usize, ([u32; 3], [u32; 3], u32)), (PartNudge, Vec<BodyRegion>)> =
-        BTreeMap::new();
+    let mut grouped: GroupedNudges = BTreeMap::new();
     for region in BodyRegion::ALL {
         let src = picks
             .get(&region)
@@ -1447,8 +1448,10 @@ mod tests {
         let Some(sample) = sample() else {
             return;
         };
-        let mut b = CharacterBuilder::default();
-        b.name = "NudgeDemo".into();
+        let mut b = CharacterBuilder {
+            name: "NudgeDemo".into(),
+            ..Default::default()
+        };
         b.add_source(&sample, Some("MercFemaleB")).unwrap();
         b.nudges.insert(
             BodyRegion::Head,

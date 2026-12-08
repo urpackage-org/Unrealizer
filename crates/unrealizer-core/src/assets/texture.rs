@@ -92,6 +92,7 @@ pub fn read_all_textures(pkg: &Package, data: &[u8]) -> Result<Vec<IrTexture>> {
     {
         match read_texture_export(pkg, e, data) {
             Ok(tex) => out.push(tex),
+            Err(ParseError::EmptyAsset(_)) => {}
             Err(ParseError::InvalidData { message, .. })
                 if message == "texture has no mip levels" || message == EMPTY_TEXTURE => {}
             Err(ParseError::Unsupported(message))
@@ -148,7 +149,9 @@ pub fn read_heightmap(
         });
     }
     let samples = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     Ok((w, h, samples))
@@ -195,10 +198,7 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
     // frames, a UT2004 `X_jm-prefabs` brick): the package holds no pixels for
     // this texture at all.
     if raw_mips.iter().all(|(bytes, _, _)| bytes.is_empty()) {
-        return Err(ParseError::InvalidData {
-            offset: 0,
-            message: EMPTY_TEXTURE.into(),
-        });
+        return Err(ParseError::EmptyAsset(EMPTY_TEXTURE.into()));
     }
     let mut texture = IrTexture::new(export.object_name.clone());
     // UE2 ignores surface PolyFlags and uses these texture properties
@@ -632,9 +632,9 @@ mod tests {
         assert_eq!(pal[255], [255, 255, 255, 255]);
     }
 
-    fn build_ue2_texture_pkg(
-        exports_spec: &[(&str, Vec<(u32, u32, Vec<u8>)>, u8)],
-    ) -> (Package, Vec<u8>) {
+    type TextureExportSpec<'a> = (&'a str, Vec<(u32, u32, Vec<u8>)>, u8);
+
+    fn build_ue2_texture_pkg(exports_spec: &[TextureExportSpec<'_>]) -> (Package, Vec<u8>) {
         use crate::binary::BinaryWriter;
         use crate::package::{
             ExportEntry, ImportEntry, NameTableEntry, ObjectRef, PackageHeader, PACKAGE_FILE_TAG,

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE3 `UStaticMesh` deserialization (UEViewer `UnMesh3.cpp`
 //! `UStaticMesh3::Serialize` / `FStaticMeshLODModel3`), package versions
-//! 472..685 (UT3 is 512).
+//! 472..=868 (UT3 is 512, UDK is 868).
 //!
 //! Layout: tagged properties, `Bounds`, `BodySetup`, bulk `kDOPNodes`, bulk
 //! `kDOPTriangles` (v0, v1, v2, material as int16: the collision mesh),
@@ -40,9 +40,9 @@ pub fn parse_static_mesh(
     data: &[u8],
 ) -> Result<Ue3StaticMesh> {
     let version = pkg.header.version;
-    if !(472..686).contains(&version) {
+    if !(472..=868).contains(&version) {
         return Err(ParseError::Unsupported(format!(
-            "UE3 StaticMesh for package version {version} (only 472..685 is implemented)"
+            "UE3 StaticMesh for package version {version} (only 472..=868 is implemented)"
         )));
     }
     let mut r = export_reader(pkg, export, data)?;
@@ -53,6 +53,9 @@ pub fn parse_static_mesh(
 
     r.skip(28)?; // Bounds: FBoxSphereBounds
     let body_setup = r.read_i32()?;
+    if version >= 770 {
+        r.skip(24)?; // FkDOPBounds RootBound (min + max)
+    }
     skip_bulk(&mut r)?; // kDOPNodes
     let tri_size = r.read_i32()?;
     let tri_count = count(&mut r)?;
@@ -72,6 +75,21 @@ pub fn parse_static_mesh(
     if internal_version >= 17 && version < 593 {
         let names = count(&mut r)?;
         r.skip(names as u64 * 8)?;
+    }
+    if version >= 823 {
+        let unk_flag = r.read_i32()?;
+        if unk_flag != 0 {
+            return Err(ParseError::Unsupported(
+                "UE3 StaticMesh with extra unkLod (unkFlag != 0) is not supported yet".into(),
+            ));
+        }
+        let extra_count = count(&mut r)?;
+        let elem_bytes = if version < 829 { 4 } else { 7 }; // i32 vs FStaticMeshUnk5
+        r.skip(extra_count as u64 * elem_bytes)?;
+        let _f74 = r.read_i32()?;
+    }
+    if version >= 859 {
+        let _unk859 = r.read_i32()?;
     }
     if count(&mut r)? == 0 {
         return Err(bad(&r, "static mesh has no LODs".into()));
@@ -100,6 +118,11 @@ pub fn parse_static_mesh(
             // f30: TArray<TArray<int>[2]>-like pairs; count of int pairs.
             let n = count(&mut r)?;
             r.skip(n as u64 * 8)?;
+        }
+        if version >= 618 && !is_ut3_xbox360 && r.read_u8()? != 0 {
+            return Err(ParseError::Unsupported(
+                "UE3 StaticMesh PS3 section payload is not supported yet".into(),
+            ));
         }
         sections.push((material, first_index, num_faces));
     }
@@ -179,13 +202,28 @@ pub fn parse_static_mesh(
     let _num_verts = r.read_i32()?;
     let elem = r.read_i32()?;
     let index_count = count(&mut r)?;
-    if elem != 2 {
-        return Err(bad(&r, format!("index element size {elem}, expected 2")));
-    }
-    let mut indices = Vec::with_capacity(safe_vec_capacity(index_count, r.remaining(), 2));
-    for _ in 0..index_count {
-        indices.push(r.read_u16()? as u32);
-    }
+    let indices = match elem {
+        2 => {
+            let mut out = Vec::with_capacity(safe_vec_capacity(index_count, r.remaining(), 2));
+            for _ in 0..index_count {
+                out.push(r.read_u16()? as u32);
+            }
+            out
+        }
+        4 => {
+            let mut out = Vec::with_capacity(safe_vec_capacity(index_count, r.remaining(), 4));
+            for _ in 0..index_count {
+                out.push(r.read_u32()?);
+            }
+            out
+        }
+        _ => {
+            return Err(bad(
+                &r,
+                format!("index element size {elem}, expected 2 or 4"),
+            ))
+        }
+    };
 
     // Sections become material slots (in section order) over index runs.
     for (slot, &(material, first, faces)) in sections.iter().enumerate() {
@@ -288,9 +326,10 @@ fn field<'a>(tags: &Tagged<'a>, name: &str) -> Option<&'a [u8]> {
 
 fn f32s(bytes: &[u8], big_endian: bool) -> Vec<f32> {
     bytes
-        .chunks_exact(4)
-        .map(|c| {
-            let raw: [u8; 4] = c.try_into().unwrap();
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&raw| {
             if big_endian {
                 f32::from_be_bytes(raw)
             } else {
@@ -304,14 +343,15 @@ fn f32s(bytes: &[u8], big_endian: bool) -> Vec<f32> {
 /// (array of int, three per triangle).
 fn convex_hull(tags: &Tagged<'_>, big_endian: bool) -> Option<ConvexHull> {
     let vertices: Vec<[f32; 3]> = f32s(field(tags, "VertexData")?.get(4..)?, big_endian)
-        .chunks_exact(3)
-        .map(|c| [c[0], c[1], c[2]])
-        .collect();
+        .as_chunks::<3>()
+        .0
+        .to_vec();
     let indices: Vec<u32> = field(tags, "FaceTriData")?
         .get(4..)?
-        .chunks_exact(4)
-        .map(|c| {
-            let raw: [u8; 4] = c.try_into().unwrap();
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&raw| {
             if big_endian {
                 u32::from_be_bytes(raw)
             } else {
@@ -320,8 +360,10 @@ fn convex_hull(tags: &Tagged<'_>, big_endian: bool) -> Option<ConvexHull> {
         })
         .collect();
     let triangles: Vec<[u32; 3]> = indices
-        .chunks_exact(3)
-        .map(|c| [c[0], c[1], c[2]])
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .copied()
         .filter(|t| t.iter().all(|&i| (i as usize) < vertices.len()))
         .collect();
     (!triangles.is_empty()).then_some(ConvexHull {
@@ -562,5 +604,326 @@ mod tests {
         assert_eq!(parsed.mesh.vertices.len(), 3);
         assert_eq!(parsed.mesh.indices, vec![0, 1, 2]);
         assert_eq!(parsed.mesh.sections.len(), 1);
+    }
+
+    #[test]
+    fn parses_udk_v868_static_mesh_with_compact_kdop_and_extra_header() {
+        let mut w = BinaryWriter::with_endianness(Endianness::Little);
+        w.write_i32(0); // NetIndex
+        w.write_i32(0); // "None" terminator (index)
+        w.write_i32(0); // "None" terminator (number)
+        w.write_bytes(&[0u8; 28]); // Bounds: FBoxSphereBounds
+        w.write_i32(0); // BodySetup (null)
+        w.write_bytes(&[0u8; 24]); // FkDOPBounds RootBound (>= 770)
+                                   // kDOPNodes: elem=0, count=0; kDOPTris: elem=8, count=0
+        w.write_i32(0);
+        w.write_i32(0);
+        w.write_i32(8);
+        w.write_i32(0);
+        w.write_i32(18); // InternalVersion (>= 17, but >= 593 so no name array)
+                         // v823+: unkFlag=0, TArray<FStaticMeshUnk5>(0), f74=1; v859+: unk=1
+        w.write_i32(0);
+        w.write_i32(0);
+        w.write_i32(1);
+        w.write_i32(1);
+        w.write_i32(1); // LOD count = 1
+
+        // LOD 0: FUntypedBulkData (unused)
+        w.write_u32(0x20);
+        w.write_i32(0);
+        w.write_i32(0);
+        w.write_i32(0);
+
+        // Sections: count = 1 (with f30 count=0 + 1B has_ps3_data=0)
+        w.write_i32(1);
+        w.write_i32(0); // material
+        w.write_i32(0); // f10
+        w.write_i32(0); // f14
+        w.write_i32(1); // bEnableShadowCasting
+        w.write_i32(0); // first_index
+        w.write_i32(1); // num_faces
+        w.write_i32(0); // first_vertex
+        w.write_i32(2); // last_vertex
+        w.write_i32(0); // index
+        w.write_i32(0); // f30 count = 0
+        w.write_u8(0); // has_ps3_data = 0
+
+        // Vertex stream: 3 FVectors
+        w.write_i32(12);
+        w.write_i32(3);
+        w.write_i32(12);
+        w.write_i32(3);
+        for [x, y, z] in [[0.0f32, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]] {
+            w.write_f32(x);
+            w.write_f32(y);
+            w.write_f32(z);
+        }
+
+        // UV stream: 1 set, half precision, 12B per item (8B normals + 4B UV)
+        w.write_i32(1);
+        w.write_i32(12);
+        w.write_i32(3);
+        w.write_i32(0); // full precision = false
+        w.write_i32(12);
+        w.write_i32(3);
+        for _ in 0..3 {
+            w.write_u32(0x7F7F_807F); // tangent
+            w.write_u32(0xFF00_7F7F); // normal +Z
+            w.write_u16(0);
+            w.write_u16(0);
+        }
+
+        // Color stream (empty, >= 615): item_size=0, NumVerts=0
+        w.write_i32(0);
+        w.write_i32(0);
+        // No ShadowVolumeStream (>= 686)
+
+        // Indices: NumVerts=3, elem=2, count=3
+        w.write_i32(3);
+        w.write_i32(2);
+        w.write_i32(3);
+        w.write_u16(0);
+        w.write_u16(1);
+        w.write_u16(2);
+
+        let data = w.into_bytes();
+        let pkg = Package {
+            header: PackageHeader {
+                tag: PACKAGE_FILE_TAG,
+                generation: EngineGeneration::Ue3,
+                version: 868,
+                licensee_version: 0,
+                legacy_file_version: 0,
+                file_version_ue4: 0,
+                file_version_ue5: 0,
+                total_header_size: 0,
+                custom_versions: Vec::new(),
+                folder_name: "None".into(),
+                package_flags: 0,
+                name_count: 1,
+                name_offset: 0,
+                export_count: 1,
+                export_offset: 0,
+                import_count: 0,
+                import_offset: 0,
+                depends_offset: None,
+                guid: None,
+                generations: Vec::new(),
+                engine_version: None,
+                cooker_version: None,
+                compression_flags: None,
+                compressed_chunks: Vec::new(),
+                bulk_data_start_offset: 0,
+                soft_object_path_count: 0,
+                unversioned: false,
+            },
+            names: vec![NameTableEntry {
+                name: "None".into(),
+                ..Default::default()
+            }],
+            imports: Vec::new(),
+            exports: vec![ExportEntry {
+                class: ObjectRef::Null,
+                super_field: ObjectRef::Null,
+                archetype: ObjectRef::Null,
+                outer: ObjectRef::Null,
+                object_name: "SM_UDK868".into(),
+                flags: 0,
+                serial_size: data.len() as i64,
+                serial_offset: 0,
+            }],
+            reverse_bytes: false,
+            source_dir: None,
+        };
+
+        let parsed = parse_static_mesh(&pkg, &pkg.exports[0], &data).unwrap();
+        assert_eq!(parsed.mesh.vertices.len(), 3);
+        assert_eq!(parsed.mesh.indices, vec![0, 1, 2]);
+        assert_eq!(parsed.mesh.sections.len(), 1);
+    }
+
+    fn build_synthetic_ue3_static_mesh(
+        version: i32,
+        unk_flag: i32,
+        ps3_section_flag: u8,
+        index_elem_size: i32,
+    ) -> (Package, Vec<u8>) {
+        let mut w = BinaryWriter::new();
+        w.write_i32(0); // NetIndex
+        w.write_i32(0); // Property tag None (index 0)
+        w.write_i32(0); // Property tag pad
+
+        w.write_bytes(&[0u8; 28]); // Bounds: FBoxSphereBounds
+        w.write_i32(0); // BodySetup
+        if version >= 770 {
+            w.write_bytes(&[0u8; 24]); // FkDOPBounds RootBound
+        }
+        w.write_i32(0);
+        w.write_i32(0); // kDOPNodes
+        w.write_i32(8);
+        w.write_i32(0); // kDOPTriangles
+        w.write_i32(18); // InternalVersion
+        if version >= 823 {
+            w.write_i32(unk_flag);
+            w.write_i32(1); // 1 extra entry
+            if version < 829 {
+                w.write_i32(0); // 4-byte i32 entry
+            } else {
+                w.write_bytes(&[0u8; 7]); // 7-byte FStaticMeshUnk5
+            }
+            w.write_i32(1); // _f74
+        }
+        if version >= 859 {
+            w.write_i32(1); // _unk859
+        }
+        w.write_i32(1); // LOD count = 1
+
+        // FUntypedBulkData (unused)
+        w.write_u32(0x20);
+        w.write_i32(0);
+        w.write_i32(0);
+        w.write_i32(0);
+
+        // Sections: count = 1
+        w.write_i32(1);
+        w.write_i32(0);
+        w.write_i32(0);
+        w.write_i32(0);
+        if version >= 473 {
+            w.write_i32(1);
+        }
+        w.write_i32(0);
+        w.write_i32(1);
+        w.write_i32(0);
+        w.write_i32(2);
+        if version >= 492 {
+            w.write_i32(0);
+        }
+        if version >= 514 {
+            w.write_i32(0); // f30 count
+        }
+        if version >= 618 {
+            w.write_u8(ps3_section_flag);
+        }
+
+        // Vertices: 3 FVectors
+        w.write_i32(12);
+        w.write_i32(3);
+        w.write_i32(12);
+        w.write_i32(3);
+        for [x, y, z] in [[0.0f32, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]] {
+            w.write_f32(x);
+            w.write_f32(y);
+            w.write_f32(z);
+        }
+
+        // UV stream (12B items, half-precision)
+        w.write_i32(1);
+        w.write_i32(12);
+        w.write_i32(3);
+        w.write_i32(0);
+        w.write_i32(12);
+        w.write_i32(3);
+        for _ in 0..3 {
+            w.write_u32(0x7F7F_807F);
+            w.write_u32(0xFF00_7F7F);
+            w.write_u16(0);
+            w.write_u16(0);
+        }
+
+        if version >= 615 {
+            w.write_i32(0);
+            w.write_i32(0);
+        }
+        if version < 686 {
+            w.write_i32(0); // ShadowVolumeStream item
+            w.write_i32(0); // ShadowVolumeStream n
+            w.write_i32(0); // ShadowVolumeStream bulk elem
+            w.write_i32(0); // ShadowVolumeStream bulk count
+        }
+
+        w.write_i32(3);
+        w.write_i32(index_elem_size);
+        w.write_i32(3);
+        for idx in [0u32, 1, 2] {
+            if index_elem_size == 4 {
+                w.write_u32(idx);
+            } else {
+                w.write_u16(idx as u16);
+            }
+        }
+
+        let data = w.into_bytes();
+        let pkg = Package {
+            header: PackageHeader {
+                tag: PACKAGE_FILE_TAG,
+                generation: EngineGeneration::Ue3,
+                version,
+                licensee_version: 0,
+                legacy_file_version: 0,
+                file_version_ue4: 0,
+                file_version_ue5: 0,
+                total_header_size: 0,
+                custom_versions: Vec::new(),
+                folder_name: "None".into(),
+                package_flags: 0,
+                name_count: 1,
+                name_offset: 0,
+                export_count: 1,
+                export_offset: 0,
+                import_count: 0,
+                import_offset: 0,
+                depends_offset: None,
+                guid: None,
+                generations: Vec::new(),
+                engine_version: None,
+                cooker_version: None,
+                compression_flags: None,
+                compressed_chunks: Vec::new(),
+                bulk_data_start_offset: 0,
+                soft_object_path_count: 0,
+                unversioned: false,
+            },
+            names: vec![NameTableEntry {
+                name: "None".into(),
+                ..Default::default()
+            }],
+            imports: Vec::new(),
+            exports: vec![ExportEntry {
+                class: ObjectRef::Null,
+                super_field: ObjectRef::Null,
+                archetype: ObjectRef::Null,
+                outer: ObjectRef::Null,
+                object_name: "SM_GateTest".into(),
+                flags: 0,
+                serial_size: data.len() as i64,
+                serial_offset: 0,
+            }],
+            reverse_bytes: false,
+            source_dir: None,
+        };
+        (pkg, data)
+    }
+
+    #[test]
+    fn ue3_version_gates_cover_618_to_868_and_u32_indices() {
+        for ver in [618, 770, 823, 829, 859] {
+            let (pkg, data) = build_synthetic_ue3_static_mesh(ver, 0, 0, 4);
+            let parsed = parse_static_mesh(&pkg, &pkg.exports[0], &data)
+                .unwrap_or_else(|e| panic!("version {ver} failed: {e}"));
+            assert_eq!(parsed.mesh.indices, vec![0, 1, 2]);
+        }
+
+        let (pkg_ps3, data_ps3) = build_synthetic_ue3_static_mesh(618, 0, 1, 2);
+        assert!(matches!(
+            parse_static_mesh(&pkg_ps3, &pkg_ps3.exports[0], &data_ps3),
+            Err(ParseError::Unsupported(_))
+        ));
+
+        let (pkg_unk, data_unk) = build_synthetic_ue3_static_mesh(823, 1, 0, 2);
+        assert!(matches!(
+            parse_static_mesh(&pkg_unk, &pkg_unk.exports[0], &data_unk),
+            Err(ParseError::Unsupported(_))
+        ));
     }
 }

@@ -71,12 +71,15 @@ pub fn read_sound_export(
                     let payload = find_payload(bytes)
                         .or_else(|| ubulk.and_then(find_payload))
                         .map(<[u8]>::to_vec)
-                        .ok_or_else(|| ParseError::InvalidData {
-                            offset: export.serial_offset.max(0) as u64,
-                            message: format!(
-                                "{class} {}: {err}; no signature fallback found",
-                                export.object_name
-                            ),
+                        .ok_or_else(|| match err {
+                            ParseError::EmptyAsset(_) => err,
+                            other => ParseError::InvalidData {
+                                offset: export.serial_offset.max(0) as u64,
+                                message: format!(
+                                    "{class} {}: {other}; no signature fallback found",
+                                    export.object_name
+                                ),
+                            },
                         })?;
                     Ok(IrSound::new(export.object_name.clone(), class, payload))
                 }

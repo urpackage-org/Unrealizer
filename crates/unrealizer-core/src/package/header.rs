@@ -235,11 +235,11 @@ impl PackageHeader {
             && matches!(self.licensee_version, 28..=30)
     }
 
-    /// Unreal II: The Awakening (version 110, licensee 2481 or 2609).
+    /// Unreal II: The Awakening (version 110, Legend licensees 1331, 1585, 2481, 2609).
     pub fn is_unreal2(&self) -> bool {
         self.generation == EngineGeneration::Ue2
             && self.version == 110
-            && matches!(self.licensee_version, 2481 | 2609)
+            && matches!(self.licensee_version, 1331 | 1585 | 2481 | 2609)
     }
 
     pub fn parse(r: &mut BinaryReader) -> Result<Self> {
@@ -499,7 +499,7 @@ impl PackageHeader {
                 p.compression_flags_offset = Some(r.position() as usize);
             }
             header.compression_flags = Some(r.read_u32()?);
-            if let Some(p) = patch.as_deref_mut() {
+            if let Some(p) = patch {
                 p.compressed_chunk_count_offset = Some(r.position() as usize);
             }
             let chunk_count = r.read_i32()?;
@@ -1307,5 +1307,47 @@ mod tests {
         uc1.licensee_version = 0;
         assert!(uc1.is_early_ue3_proto());
         assert!(uc1.uses_int32_indices());
+    }
+
+    #[test]
+    fn recognizes_all_unreal2_licensee_builds() {
+        let mut h = PackageHeader {
+            tag: PACKAGE_FILE_TAG,
+            generation: EngineGeneration::Ue2,
+            version: 110,
+            licensee_version: 2481,
+            legacy_file_version: 0,
+            file_version_ue4: 0,
+            file_version_ue5: 0,
+            total_header_size: 0,
+            custom_versions: Vec::new(),
+            folder_name: String::new(),
+            package_flags: 0,
+            name_count: 0,
+            name_offset: 0,
+            export_count: 0,
+            export_offset: 0,
+            import_count: 0,
+            import_offset: 0,
+            depends_offset: None,
+            guid: None,
+            generations: Vec::new(),
+            engine_version: None,
+            cooker_version: None,
+            compression_flags: None,
+            compressed_chunks: Vec::new(),
+            bulk_data_start_offset: 0,
+            unversioned: false,
+            soft_object_path_count: 0,
+        };
+        for lic in [1331, 1585, 2481, 2609] {
+            h.licensee_version = lic;
+            assert!(h.is_unreal2(), "expected v110 lic={lic} to be Unreal II");
+        }
+        h.licensee_version = 0;
+        assert!(!h.is_unreal2());
+        h.licensee_version = 2481;
+        h.version = 128;
+        assert!(!h.is_unreal2());
     }
 }

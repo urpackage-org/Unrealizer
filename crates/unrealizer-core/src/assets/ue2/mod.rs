@@ -132,7 +132,7 @@ pub fn skeletal_mesh_material_offsets(
     pkg: &Package,
     export: &ExportEntry,
     data: &[u8],
-) -> Result<(usize, Vec<(usize, u32, i32)>)> {
+) -> Result<(usize, mesh::MaterialOffsets)> {
     mesh::skeletal_mesh_material_offsets(pkg, export, data)
 }
 

@@ -167,7 +167,9 @@ fn text_buffer_text(bytes: &[u8], generation: EngineGeneration) -> Option<String
         }
         if count < -1 && body.len() == (-(count as i64) as usize) * 2 {
             let units: Vec<u16> = body
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
             return Some(String::from_utf16_lossy(&units[..units.len() - 1]));

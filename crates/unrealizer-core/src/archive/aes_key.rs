@@ -51,7 +51,7 @@ impl AesKey {
 
     /// AES-256-ECB decrypt in place. `data.len()` must be a multiple of 16.
     pub fn decrypt(&self, data: &mut [u8]) {
-        for block in data.chunks_exact_mut(16) {
+        for block in data.as_chunks_mut::<16>().0 {
             self.0.decrypt_block(GenericArray::from_mut_slice(block));
         }
     }

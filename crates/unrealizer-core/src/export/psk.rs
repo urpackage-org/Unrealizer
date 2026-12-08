@@ -93,7 +93,7 @@ pub fn export_psk(mesh: &IrSkeletalMesh, material_names: &[String]) -> Result<Ve
         }
     }
     let mut wedge_slot = vec![0u8; mesh.vertices.len()];
-    for (t, tri) in mesh.indices.chunks_exact(3).enumerate() {
+    for (t, tri) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
         for &w in tri {
             let w = w as usize;
             if w >= mesh.vertices.len() {
@@ -139,7 +139,7 @@ pub fn export_psk(mesh: &IrSkeletalMesh, material_names: &[String]) -> Result<Ve
         if wide { 18 } else { 12 },
         tri_count,
     );
-    for (t, tri) in mesh.indices.chunks_exact(3).enumerate() {
+    for (t, tri) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
         for w in [tri[1], tri[0], tri[2]] {
             if wide {
                 out.extend_from_slice(&w.to_le_bytes());

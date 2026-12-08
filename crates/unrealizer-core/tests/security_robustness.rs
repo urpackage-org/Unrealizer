@@ -148,7 +148,7 @@ fn decompression_bombs_and_integer_overflows_are_rejected() {
 
 #[test]
 fn skip_fixed_rejects_negative_counts_and_golem_handles_i32_min() {
-    let empty_pkg = Package::parse(&vec![0u8; 64]);
+    let empty_pkg = Package::parse(&[0u8; 64]);
     assert!(empty_pkg.is_err());
 
     // Valid UT2004 package to verify PkgReader::skip_fixed(-1) errors cleanly.

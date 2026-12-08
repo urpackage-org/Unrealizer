@@ -242,6 +242,7 @@ cargo run -p unrealizer-cli -- convert <ukx> --to gltf --asset <Mesh> --skins <u
 cargo run -p unrealizer-cli -- convert <upk> --to ut2004 --asset <StaticMesh> -o out-dir/
 cargo run -p unrealizer-cli -- export <pkg> -o out.gltf
 cargo run -p unrealizer-cli -- export-mesh <pkg> -o out.gltf   # or .fbx
+cargo run -p unrealizer-cli -- convert <ukx> --to fbx --asset <Mesh> -o out-dir/   # skinned character, every bone weight + skeletal animations (UE import)
 cargo run -p unrealizer-cli -- unpack <file.umod|file.umd|dir> -o files/
 cargo run --release -p unrealizer-cli -- batch <install-or-mod-dir> -o out-dir/ [--check]
 cargo run --release -p unrealizer-viewer -- [folder|package|.gltf]

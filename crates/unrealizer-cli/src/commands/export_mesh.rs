@@ -77,7 +77,8 @@ pub fn run(package_path: &Path, output: &Path) -> anyhow::Result<()> {
             println!("  buffer: {}", bin_path.display());
         }
         _ => {
-            let fbx = fbx::export_mesh(&mesh).context("failed to build FBX document")?;
+            let fbx = fbx::export_mesh_as(&mesh, fbx::FbxFormat::Binary)
+                .context("failed to build FBX document")?;
             std::fs::write(output, &fbx)
                 .with_context(|| format!("failed to write {}", output.display()))?;
             println!(

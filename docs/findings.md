@@ -971,3 +971,13 @@ sweep on UC2, Unreal II, UT2004, UT3 Xbox 360, UT99 Dreamcast and UT4.
 - **Native linear HDR + AgX studio pipeline (`shader.wgsl`, `render.rs`, `photo/post.rs`)**:
   - Added `Rgba16Float` linear HDR capture (`capture_hdr`), 16-tap rotated Vogel-disk key shadows, 3-point `CinematicStudio` softboxes, wrapped RGB subsurface scatter, GGX + clearcoat + IOR 1.376 cornea shading, AgX curve with Medium-High / High Contrast presets, 4-level HDR bloom, and 32-tap DoF bokeh with foreground silhouette rejection (verified visually across Unreal/UT99 `UPak.u`/`Marine_d.3d`, UT2004 `MercFemaleA`, Unreal II `Aida.gem`, UC2 `K_Female.ukx`, UT3 `CH_Krall_Cine.upk`, and UE4 `--ue 4.18 SK_Inner_Female1.uasset` at ~670–720 ms for `1920x1080` on RX 9070 XT).
 
+## UE1/UE2 Texture & Shader Material Fixes (2026-12-07)
+
+- **UE1/UE2 `TEXF_RGBA8` BGRA byte order (`codecs/texture/mod.rs`)**:
+  - UE1/UE2 uncompressed `TEXF_RGBA8` (format ordinal `5`, Direct3D `D3DFMT_A8R8G8B8`) stores little-endian `[B, G, R, A]` bytes rather than `[R, G, B, A]`. `decode_rgba8` swaps `R` and `B` (`[px[2], px[1], px[0], px[3]]`), fixing the blue channel-swap across classic UT99/Unreal skins (verified against UT99 `Malcom_Face` and full 150-character UT99 Roster renders).
+- **UE2 `Shader` `Specular` (sphere envmaps, cubemaps, and `SpecularityMask` roughness) (`assets/ue2/material.rs`)**:
+  - `Shader.Specular` pointing to a 2D `TexEnvMap` (directly or through `TexModifier` subclasses such as `TexOscillator`, `TexPanner`, `TexRotator`, `TexScaler`, and `TexMatrix`) represents view-space sphere reflection rather than a UV-space glow map. `eval_shader` skips baking 2D `TexEnvMap` `Specular` nodes into `EmissiveMap` via `add_specular` and keeps `Cubemap` `Specular` nodes without a `SpecularityMask` out of the sphere-env branch.
+  - Independently of env-map kind, whenever any `Shader` has both `Specular` and `Diffuse`, `eval_shader` scales `roughness` smoothly from `SpecularityMask` mean alpha (`(0.70 - 0.35 * mean_a).clamp(0.35, 0.70)` instead of flat `0.35`), eliminating over-glossy plastic sheen and rim-glow bleed on skin/cloth (verified on 36 UC2 and 76 UT3 character renders).
+- **Multi-slot species skins in UT2004 `.upl` rosters (tooling note)**:
+  - UT2004 Species scripts sometimes assign a 3rd material slot (`P.Skins[2]`) outside `.upl` (`Nali Windstalker`: `UC2Mats.Nali_Windstalker_Opacity`, `Kraag`/`Szalor`: `UC2Mats.Skarrj2_Pshader`, `Jester`: `UT3Mats_TwinSouls.Jester_Hair_FB`, `Reaper`: `UT3Mats_TwinSouls.Reaper_Hair_FB`). Without applying that slot override, slot 2 renders untextured in standalone studio renders.
+

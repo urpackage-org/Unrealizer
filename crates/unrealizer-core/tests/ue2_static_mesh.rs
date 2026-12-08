@@ -242,8 +242,8 @@ fn exports_ue2_static_mesh_to_fbx() {
     // Geometry present.
     assert!(fbx_text.contains("Vertices"));
     assert!(fbx_text.contains("PolygonVertexIndex"));
-    // Y-up conversion: 100cm Z becomes 1.0 Y.
-    assert!(fbx_text.contains("1,1,0"));
+    // Y-up conversion in Unreal centimetres: (x, y, z) -> (x, z, y), no scaling.
+    assert!(fbx_text.contains("a: 0,0,0,100,0,0,100,0,100,0,0,100\n"));
 }
 
 #[test]

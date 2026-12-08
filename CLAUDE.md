@@ -30,6 +30,7 @@ cargo run -p unrealizer-cli -- --game <Paks> [--ue X.Y] [--usmap F] [--aes-key K
 cargo run -p unrealizer-cli -- export-texture <pkg> [obj] -o out.png  # Texture -> PNG/TGA/EXR
 cargo run -p unrealizer-cli -- convert <src> --to ue45 -o <out>  # Convert
 cargo run -p unrealizer-cli -- convert <src> --asset <Name> --to gltf --skins <PlayerSkins.utx> -o <out-dir>  # UE2 character/weapon or UE1 LodMesh -> one glTF folder
+cargo run -p unrealizer-cli -- convert <src> --asset <Name> --to fbx -o <out-dir>   # UE1-3 skinned character -> binary FBX, every skin weight (no 4-bone cap), bind pose, skeletal takes + <Name>_Anims/<Seq>.fbx (one per animation, for Unreal)
 cargo run -p unrealizer-cli -- convert <pkg> --asset <StaticMesh> --to gltf -o <out-dir>    # UE2/UE3 static mesh (+ UCX_ collision)
 cargo run -p unrealizer-cli -- convert <pkg> --asset <StaticMesh> --to ut2004 -o <UT2004>   # ASE + TGA + #exec script for ucc make
 cargo run -p unrealizer-cli -- convert <Map.unr> --to gltf [--search <dir>] -o <out-dir>  # UT99 map -> glTF scene + map.json
@@ -53,6 +54,10 @@ scripts/ask_canon.sh "layout question"         # Nexus unreal_canon; verify hits
 ~/Projects/nexus/backend/venv/bin/python scripts/sync_project_canon.py --source <abs.md> --query "<probe>" --out .canon_sync/<run>  # Write reviewed notes to the canon
 scripts/texture-audit.sh <package> [object]    # Cooked .uasset + companion PNG
 blender -b --factory-startup --python scripts/blender-gltf-proof.py -- <x.gltf> <out-dir>  # Headless import proof + render
+blender -b --factory-startup --python scripts/blender-fbx-check.py -- <x.fbx> <x.gltf> <out.json> [shot.png]  # FBX vs glTF: positions, bones, weights
+blender -b --factory-startup --python scripts/blender-fbx-anim-check.py -- <x.fbx> <x.gltf> <out.json> [max_actions]  # FBX takes vs glTF animations: skinned vertices at start/mid/end
+RIG_IN=<dir> RIG_OUT=<dir> UnrealEditor-Cmd <P>.uproject -run=pythonscript -script=<abs>/scripts/ue_fbx_skin_dump.py -nullrhi -unattended && python3 scripts/fbx_skin_compare.py <x.fbx> <dump.json>  # UE import keeps every weight; imports <Name>_Anims/*.fbx onto the skeleton too
+python3 scripts/fbx_anim_compare.py <convert-out-dir> <dump.json>   # UE AnimSequences vs the FBX takes (bone positions, length, frames)
 scripts/sync-test-assets.sh                    # Copy curated samples from ~/Projects/Unreal
 ```
 

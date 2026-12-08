@@ -31,12 +31,12 @@ Status: project follows this stage sequentially. Completed items are marked ✅.
 - `export` — characters to glTF (`unrealizer export <pkg> -o out.gltf`)
 - `export-mesh3d` — UE1 `*_d.3d` vertex meshes to glTF
 - `export-mesh` — standalone UE2 StaticMesh to FBX or glTF (`unrealizer export-mesh <pkg> -o out.fbx|out.gltf`)
-- `convert --to fbx` — UE1–UE3 skinned character (package, Unreal II `.gem`, ActorX `.psk`) to one folder: `<Name>.fbx` + `textures/` + `closure.json`. No 4-bone cap; proven in Blender 5.3 and UE 5.9 (`docs/findings.md`)
+- `convert --to fbx` — UE1–UE3 skinned character (package, Unreal II `.gem`, ActorX `.psk`) to one folder: `<Name>.fbx` + `textures/` + `closure.json`. No 4-bone cap; skeletal animations as takes in `<Name>.fbx` plus one `<Name>_Anims/<Seq>.fbx` per animation (Unreal imports one frame rate per file); proven in Blender 5.3 and UE 5.9 (`docs/findings.md`)
 
 ### Follow-ups (documented, not yet done)
 - UE3/UE4/UE5 StaticMesh readers (game/version-specific; need sample assets)
 - Collision hull (kDOP) -> IR colliders
-- FBX character animations and texture links (FBX holds mesh, skeleton, full skin and bind pose; use glTF for animations)
+- FBX texture links and vertex (morph) animations (FBX holds mesh, skeleton, full skin, bind pose and skeletal animations; use glTF for vertex animations)
 
 ## Outputs
 

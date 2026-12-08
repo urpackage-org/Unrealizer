@@ -48,7 +48,7 @@ fn supported_targets() -> &'static [(&'static str, &'static str)] {
         ),
         (
             "fbx",
-            "one-folder FBX character (UE1-UE3: mesh, skeleton, every skin weight, bind pose, slot textures; no animations yet)",
+            "one-folder FBX character (UE1-UE3: mesh, skeleton, every skin weight, bind pose, skeletal animations as takes plus one FBX per animation for Unreal, slot textures)",
         ),
         ("png", "PNG texture export"),
         ("ue45", "UE4/UE5-style package (first modern hub writer)"),
@@ -842,19 +842,69 @@ fn write_gltf_closure_dir(
         let text = unrealizer_core::export::fbx::export_character(
             &closure.character,
             &names,
+            true,
             unrealizer_core::export::fbx::FbxFormat::Binary,
         )
         .context("failed to build FBX document")?;
         std::fs::write(&path, text)
             .with_context(|| format!("failed to write {}", path.display()))?;
-        if !closure.character.animations.is_empty() && !json {
+        let c = &closure.character;
+        let takes = c.animations.iter().filter(|a| !a.tracks.is_empty()).count();
+        // Unreal imports every take of one file at one frame rate; one file
+        // per animation keeps each at its own rate, keys exact.
+        if takes > 0 {
+            let anim_dir = output_dir.join(format!("{asset_name}_Anims"));
+            std::fs::create_dir_all(&anim_dir)
+                .with_context(|| format!("failed to create {}", anim_dir.display()))?;
+            let mut used = std::collections::HashSet::new();
+            // Takes at a rate FBX has no standard mode for (35, 45 fps...):
+            // Unreal must be given that rate at import.
+            let mut custom_rates = serde_json::Map::new();
+            for seq in c.animations.iter().filter(|a| !a.tracks.is_empty()) {
+                let base = sanitize_output_stem(&seq.name);
+                let mut stem = base.clone();
+                let mut n = 2;
+                while !used.insert(stem.to_ascii_lowercase()) {
+                    stem = format!("{base}_{n}");
+                    n += 1;
+                }
+                let bytes = unrealizer_core::export::fbx::export_animation(
+                    c,
+                    seq,
+                    unrealizer_core::export::fbx::FbxFormat::Binary,
+                )
+                .with_context(|| format!("failed to build FBX for animation {}", seq.name))?;
+                let anim_path = anim_dir.join(format!("{stem}.fbx"));
+                std::fs::write(&anim_path, bytes)
+                    .with_context(|| format!("failed to write {}", anim_path.display()))?;
+                if let Some(rate) = unrealizer_core::export::fbx::unreal_import_frame_rate(seq) {
+                    custom_rates.insert(stem, serde_json::json!(rate));
+                }
+            }
+            if !custom_rates.is_empty() {
+                let path = anim_dir.join("unreal_import_rates.json");
+                if !json {
+                    eprintln!(
+                        "  note: {} animation(s) run at a frame rate FBX has no standard mode for; \
+                         set Unreal's \"Custom Bone Animation Sample Rate\" to the rate in {} when importing them",
+                        custom_rates.len(),
+                        path.display()
+                    );
+                }
+                std::fs::write(
+                    &path,
+                    serde_json::to_string_pretty(&serde_json::Value::Object(custom_rates))?,
+                )
+                .with_context(|| format!("failed to write {}", path.display()))?;
+            }
+        }
+        if !c.mesh.morph_sequences.is_empty() && !json {
             eprintln!(
-                "  note: FBX holds the mesh, skeleton and full skin; its {} animation(s) are not written yet (use --to gltf for them)",
-                closure.character.animations.len()
+                "  note: {} vertex animation(s) are not written to FBX (use --to gltf for them)",
+                c.mesh.morph_sequences.len()
             );
         }
-        let c = &closure.character;
-        (path, c.mesh.vertices.len(), c.skeleton.bone_count(), 0)
+        (path, c.mesh.vertices.len(), c.skeleton.bone_count(), takes)
     } else {
         let path = output_dir.join(format!("{asset_name}.gltf"));
         let bin_name = format!("{asset_name}.bin");

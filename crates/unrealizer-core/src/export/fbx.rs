@@ -24,7 +24,7 @@ use std::io::Write as _;
 use crate::error::{ParseError, Result};
 use crate::export::gltf::{rotator_to_gltf_quat, transform_rotation};
 use crate::ir::math::{compose, mat4_inverse, mat4_mul, quat_to_matrix, IDENTITY};
-use crate::ir::{IrCharacter, IrSkeletalMesh, IrSkeleton};
+use crate::ir::{IrAnimSequence, IrBoneTrack, IrCharacter, IrSkeletalMesh, IrSkeleton};
 
 /// How the FBX document is written to bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,28 +47,237 @@ pub fn export_mesh_as(mesh: &IrSkeletalMesh, format: FbxFormat) -> Result<Vec<u8
 }
 
 /// Export a character's skinned mesh, skeleton, full skin weights and bind
-/// pose. `material_names` names the material slots (missing entries become
-/// `Mat<i>`). Animations are not written yet.
+/// pose; with `animations`, also one take (`AnimationStack`) per skeletal
+/// animation. `material_names` names the material slots (missing entries
+/// become `Mat<i>`).
+///
+/// Unreal imports every take of one file at the file's single frame rate, so
+/// a file mixing sequences of different rates loses exact keys there; for
+/// Unreal write the mesh without takes and each sequence with
+/// [`export_animation`].
 pub fn export_character(
     character: &IrCharacter,
     material_names: &[String],
+    animations: bool,
     format: FbxFormat,
 ) -> Result<Vec<u8>> {
     let mesh = &character.mesh;
     let skeleton = is_skinned(mesh, &character.skeleton).then_some(&character.skeleton);
-    // A UE2 RotOrigin tilt stands the model up. glTF puts it on the mesh node;
-    // FBX bakes it into the vertices and every bone's bind transform instead.
-    let upright = mesh
-        .legacy_placement
-        .and_then(|p| p.upright_rotator())
-        .map(|r| quat_to_matrix(rotator_to_gltf_quat(r)));
-    let doc = build_document(mesh, skeleton, upright, material_names)?;
+    let takes: &[IrAnimSequence] = if animations {
+        &character.animations
+    } else {
+        &[]
+    };
+    let doc = build_document(Some(mesh), skeleton, upright(mesh), material_names, takes)?;
     Ok(serialize(&doc, format))
+}
+
+/// Export one animation as its own FBX: the character's skeleton and bind
+/// pose (no mesh) plus one take, with the file frame rate set to the
+/// sequence's own key rate so Unreal samples exactly on the source keys.
+/// This is the layout Unreal's importer expects for animations of an
+/// already-imported skeletal mesh.
+pub fn export_animation(
+    character: &IrCharacter,
+    sequence: &IrAnimSequence,
+    format: FbxFormat,
+) -> Result<Vec<u8>> {
+    let doc = build_document(
+        None,
+        Some(&character.skeleton),
+        upright(&character.mesh),
+        &[],
+        std::slice::from_ref(sequence),
+    )?;
+    Ok(serialize(&doc, format))
+}
+
+/// A UE2 RotOrigin tilt stands the model up. glTF puts it on the mesh node;
+/// FBX bakes it into the vertices and every bone's bind transform instead.
+fn upright(mesh: &IrSkeletalMesh) -> Option<[f32; 16]> {
+    mesh.legacy_placement
+        .and_then(|p| p.upright_rotator())
+        .map(|r| quat_to_matrix(rotator_to_gltf_quat(r)))
 }
 
 fn mesh_document(mesh: &IrSkeletalMesh) -> Result<Vec<Node>> {
     let skeleton = is_skinned(mesh, &mesh.skeleton).then_some(&mesh.skeleton);
-    build_document(mesh, skeleton, None, &[])
+    build_document(Some(mesh), skeleton, None, &[], &[])
+}
+
+/// The frame rate a sequence's keys sit on: its own `rate` when every key
+/// time is a whole frame at it, else the smallest of the key spacing and the
+/// common video rates that fits every key, else 30.
+fn sample_rate(seq: &IrAnimSequence) -> f32 {
+    let times = || seq.tracks.iter().flat_map(|t| t.times.iter().copied());
+    let min_step = seq
+        .tracks
+        .iter()
+        .flat_map(|t| t.times.windows(2).map(|w| w[1] - w[0]))
+        .filter(|d| *d > 1e-6)
+        .fold(f32::INFINITY, f32::min);
+    let fits = |r: f32| {
+        times().all(|t| {
+            let f = f64::from(t) * f64::from(r);
+            (f - f.round()).abs() < 1e-3
+        })
+    };
+    let mut candidates = vec![seq.rate];
+    let mut others = vec![1.0 / min_step, 24.0, 25.0, 30.0, 50.0, 60.0, 120.0];
+    others.retain(|r| r.is_finite() && *r > 0.0);
+    others.sort_by(f32::total_cmp);
+    candidates.extend(others);
+    candidates
+        .into_iter()
+        .filter(|r| r.is_finite() && *r > 0.0)
+        // Snap tiny float noise (e.g. 1/0.033333) to a clean rate.
+        .map(|r| {
+            if (r - r.round()).abs() < 1e-3 {
+                r.round()
+            } else {
+                r
+            }
+        })
+        .find(|&r| fits(r))
+        .unwrap_or(30.0)
+}
+
+/// A track resampled at every frame `0..=frames` of `rate` (lerp for
+/// translation, shortest-path slerp for rotation); `None` when it already has
+/// one key per frame or a single key.
+fn bake_track(track: &IrBoneTrack, rate: f64, frames: usize) -> Option<IrBoneTrack> {
+    let times = &track.times;
+    let on_grid = times.len() == frames + 1
+        && times
+            .iter()
+            .enumerate()
+            .all(|(k, &t)| (f64::from(t) * rate - k as f64).abs() < 1e-3);
+    if times.len() < 2 || on_grid {
+        return None;
+    }
+    let mut out = IrBoneTrack::new(track.bone);
+    for k in 0..=frames {
+        let t = (k as f64 / rate) as f32;
+        let hi = times.partition_point(|&x| x <= t).min(times.len() - 1);
+        let lo = hi.saturating_sub(1);
+        let a = if t <= times[0] {
+            0.0
+        } else if t >= times[times.len() - 1] {
+            1.0
+        } else {
+            ((t - times[lo]) / (times[hi] - times[lo]).max(1e-9)).clamp(0.0, 1.0)
+        };
+        let (lo, hi) = if t <= times[0] { (0, 0) } else { (lo, hi) };
+        let at = |n: usize, i: usize| i.min(n.saturating_sub(1));
+        out.times.push(t);
+        if !track.translations.is_empty() {
+            let n = track.translations.len();
+            let (p0, p1) = (track.translations[at(n, lo)], track.translations[at(n, hi)]);
+            out.translations
+                .push(std::array::from_fn(|i| p0[i] + (p1[i] - p0[i]) * a));
+        }
+        if !track.rotations.is_empty() {
+            let n = track.rotations.len();
+            out.rotations.push(slerp(
+                track.rotations[at(n, lo)],
+                track.rotations[at(n, hi)],
+                a,
+            ));
+        }
+    }
+    Some(out)
+}
+
+fn slerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let a = a.map(f64::from);
+    let mut b = b.map(f64::from);
+    let mut dot: f64 = (0..4).map(|i| a[i] * b[i]).sum();
+    if dot < 0.0 {
+        b = b.map(|v| -v);
+        dot = -dot;
+    }
+    let t = f64::from(t);
+    let (wa, wb) = if dot > 0.9995 {
+        (1.0 - t, t)
+    } else {
+        let theta = dot.min(1.0).acos();
+        let s = theta.sin();
+        (((1.0 - t) * theta).sin() / s, (t * theta).sin() / s)
+    };
+    let q: [f64; 4] = std::array::from_fn(|i| wa * a[i] + wb * b[i]);
+    let len = q.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-12);
+    q.map(|v| (v / len) as f32)
+}
+
+/// FBX `TimeMode` values with a fixed rate. Unreal's importer reads the
+/// rate from `TimeMode` alone: a custom mode (14) comes in at the wrong rate
+/// whatever `CustomFrameRate` says, so only these are written.
+const TIME_MODES: [(f32, i32); 11] = [
+    (24.0, 11),
+    (25.0, 10),
+    (30.0, 6),
+    (48.0, 5),
+    (50.0, 4),
+    (60.0, 3),
+    (72.0, 16),
+    (96.0, 15),
+    (100.0, 2),
+    (120.0, 1),
+    (1000.0, 12),
+];
+
+/// Document frame rate and its `TimeMode` for a set of takes: the standard
+/// rate that the most takes' key rates divide (so their source keys land on
+/// frames; other takes are resampled), lowest first on ties. When no take
+/// fits any standard rate (35, 45, 51 fps...), the most common take rate in
+/// custom mode: exact keys, but Unreal must be told the rate at import (its
+/// importer reads only standard `TimeMode`s; see
+/// [`unreal_import_frame_rate`]). 30 when no take has two keys. Takes whose
+/// tracks hold one key each fit any rate and do not vote.
+fn document_rate(animations: &[IrAnimSequence]) -> (f32, i32) {
+    let rates: Vec<f32> = animations
+        .iter()
+        .filter(|a| a.tracks.iter().any(|t| t.times.len() > 1))
+        .map(sample_rate)
+        .collect();
+    let divides = |std: f32, r: f32| {
+        let k = f64::from(std) / f64::from(r);
+        (k - k.round()).abs() < 1e-4
+    };
+    let mut best = (30.0, 6);
+    let mut best_count = 0;
+    for &(std, mode) in &TIME_MODES {
+        let count = rates.iter().filter(|&&r| divides(std, r)).count();
+        if count > best_count {
+            (best, best_count) = ((std, mode), count);
+        }
+    }
+    if best_count == 0 && !rates.is_empty() {
+        let mut counts: Vec<(f32, usize)> = Vec::new();
+        for &r in &rates {
+            match counts.iter_mut().find(|(c, _)| *c == r) {
+                Some(e) => e.1 += 1,
+                None => counts.push((r, 1)),
+            }
+        }
+        if let Some((r, _)) = counts.into_iter().max_by_key(|&(_, n)| n) {
+            return (r, CUSTOM_TIME_MODE);
+        }
+    }
+    best
+}
+
+/// `TimeMode` eCustom: the rate is `CustomFrameRate`.
+const CUSTOM_TIME_MODE: i32 = 14;
+
+/// The frame rate Unreal must be told when importing [`export_animation`]'s
+/// file for `sequence` ("Custom Bone Animation Sample Rate" in the
+/// Interchange animation pipeline), or `None` when the file uses a standard
+/// rate Unreal reads by itself. Unreal ignores `CustomFrameRate`, so such a
+/// take imported without it comes in at the wrong rate.
+pub fn unreal_import_frame_rate(sequence: &IrAnimSequence) -> Option<f32> {
+    let (rate, mode) = document_rate(std::slice::from_ref(sequence));
+    (mode == CUSTOM_TIME_MODE).then_some(rate)
 }
 
 fn serialize(doc: &[Node], format: FbxFormat) -> Vec<u8> {
@@ -104,6 +313,9 @@ enum Prop {
     Str(String),
     I32s(Vec<i32>),
     F32s(Vec<f32>),
+    /// Written as `f32` in binary (animation key values).
+    F32Raw(Vec<f32>),
+    I64s(Vec<i64>),
 }
 
 #[derive(Debug, Clone)]
@@ -162,18 +374,21 @@ fn p_f32x3(name: &str, v: [f32; 3]) -> Node {
 // ---------------------------------------------------------------------------
 
 fn build_document(
-    mesh: &IrSkeletalMesh,
+    mesh: Option<&IrSkeletalMesh>,
     skeleton: Option<&IrSkeleton>,
     upright: Option<[f32; 16]>,
     material_names: &[String],
+    animations: &[IrAnimSequence],
 ) -> Result<Vec<Node>> {
     let bones = skeleton.map_or(0, |s| s.bone_count());
+    let time_mode = document_rate(animations);
     let globals = skeleton
         .map(|s| bind_globals(s, upright))
         .unwrap_or_default();
-    let clusters = skeleton
-        .map(|s| cluster_weights(mesh, s.bone_count()))
-        .unwrap_or_default();
+    let clusters = match (skeleton, mesh) {
+        (Some(s), Some(m)) => cluster_weights(m, s.bone_count()),
+        _ => Vec::new(),
+    };
     let weighted: Vec<usize> = (0..clusters.len())
         .filter(|&b| !clusters[b].0.is_empty())
         .collect();
@@ -191,22 +406,37 @@ fn build_document(
     let skin = alloc();
     let cluster_ids: Vec<i64> = weighted.iter().map(|_| alloc()).collect();
     let pose = alloc();
-    let materials: Vec<i64> = (0..mesh.materials.len()).map(|_| alloc()).collect();
+    let materials: Vec<i64> = (0..mesh.map_or(0, |m| m.materials.len()))
+        .map(|_| alloc())
+        .collect();
+    let mut property_links: Vec<(i64, i64, &'static str)> = Vec::new();
+    let mut anim = AnimCounts::default();
 
-    let mut objects = vec![
-        geometry_node(geometry, mesh, upright)?,
-        mesh_model_node(mesh_model, &mesh.name),
-    ];
-    let mut links: Vec<(i64, i64)> = vec![(mesh_model, 0), (geometry, mesh_model)];
+    let mut objects = Vec::new();
+    let mut links: Vec<(i64, i64)> = Vec::new();
+    if let Some(mesh) = mesh {
+        objects.push(geometry_node(geometry, mesh, upright)?);
+        objects.push(mesh_model_node(mesh_model, &mesh.name));
+        links.extend([(mesh_model, 0), (geometry, mesh_model)]);
+    }
     if let Some(skeleton) = skeleton {
+        let bind_locals: Vec<[f32; 16]> = skeleton
+            .bones
+            .iter()
+            .enumerate()
+            .map(|(i, bone)| {
+                match (bone.parent >= 0 && (bone.parent as usize) < i)
+                    .then_some(bone.parent as usize)
+                {
+                    Some(p) => mat4_mul(mat4_inverse(globals[p]), globals[i]),
+                    None => globals[i],
+                }
+            })
+            .collect();
         for (i, bone) in skeleton.bones.iter().enumerate() {
             let parent =
                 (bone.parent >= 0 && (bone.parent as usize) < i).then_some(bone.parent as usize);
-            let local = match parent {
-                Some(p) => mat4_mul(mat4_inverse(globals[p]), globals[i]),
-                None => globals[i],
-            };
-            objects.push(bone_model_node(bone_models[i], &bone.name, &local));
+            objects.push(bone_model_node(bone_models[i], &bone.name, &bind_locals[i]));
             objects.push(
                 Node::new(
                     "NodeAttribute",
@@ -221,18 +451,20 @@ fn build_document(
             links.push((bone_models[i], parent.map_or(0, |p| bone_models[p])));
             links.push((bone_attrs[i], bone_models[i]));
         }
-        objects.push(
-            Node::new(
-                "Deformer",
-                vec![Prop::I64(skin), object_name("Skin", "Deformer"), s("Skin")],
-            )
-            .with(vec![
-                leaf("Version", Prop::I32(101)),
-                leaf("Link_DeformAcuracy", Prop::F64(50.0)),
-                leaf("SkinningType", s("Linear")),
-            ]),
-        );
-        links.push((skin, geometry));
+        if mesh.is_some() {
+            objects.push(
+                Node::new(
+                    "Deformer",
+                    vec![Prop::I64(skin), object_name("Skin", "Deformer"), s("Skin")],
+                )
+                .with(vec![
+                    leaf("Version", Prop::I32(101)),
+                    leaf("Link_DeformAcuracy", Prop::F64(50.0)),
+                    leaf("SkinningType", s("Linear")),
+                ]),
+            );
+            links.push((skin, geometry));
+        }
         for (k, &b) in weighted.iter().enumerate() {
             let name = fbx_name(&skeleton.bones[b].name, "Bone");
             let (indexes, weights) = &clusters[b];
@@ -264,7 +496,10 @@ fn build_document(
         let mut pose_nodes = vec![
             leaf("Type", s("BindPose")),
             leaf("Version", Prop::I32(100)),
-            leaf("NbPoseNodes", Prop::I32(1 + bones as i32)),
+            leaf(
+                "NbPoseNodes",
+                Prop::I32(i32::from(mesh.is_some()) + bones as i32),
+            ),
         ];
         let pose_node = |id: i64, m: &[f32; 16]| {
             Node::new("PoseNode", vec![]).with(vec![
@@ -272,7 +507,9 @@ fn build_document(
                 leaf("Matrix", Prop::F32s(m.to_vec())),
             ])
         };
-        pose_nodes.push(pose_node(mesh_model, &IDENTITY));
+        if mesh.is_some() {
+            pose_nodes.push(pose_node(mesh_model, &IDENTITY));
+        }
         for (b, m) in bone_models.iter().zip(&globals) {
             pose_nodes.push(pose_node(*b, m));
         }
@@ -286,6 +523,17 @@ fn build_document(
                 ],
             )
             .with(pose_nodes),
+        );
+        anim = add_animations(
+            &mut objects,
+            &mut links,
+            &mut property_links,
+            &mut next,
+            skeleton,
+            &bone_models,
+            upright,
+            animations,
+            time_mode.0,
         );
     }
     for (i, &id) in materials.iter().enumerate() {
@@ -303,10 +551,16 @@ fn build_document(
     let connections = links
         .into_iter()
         .map(|(child, parent)| Node::new("C", vec![s("OO"), Prop::I64(child), Prop::I64(parent)]))
+        .chain(property_links.into_iter().map(|(child, parent, property)| {
+            Node::new(
+                "C",
+                vec![s("OP"), Prop::I64(child), Prop::I64(parent), s(property)],
+            )
+        }))
         .collect();
     Ok(vec![
         header_node(),
-        global_settings_node(),
+        global_settings_node(time_mode),
         Node::new("Documents", vec![]).with(vec![
             leaf("Count", Prop::I32(1)),
             Node::new("Document", vec![Prop::I64(1000), s(""), s("Scene")]).with(vec![
@@ -316,14 +570,174 @@ fn build_document(
         ]),
         Node::new("References", vec![]),
         definitions_node(
+            mesh.is_some(),
             bones,
             weighted.len(),
-            mesh.materials.len(),
+            materials.len(),
             skeleton.is_some(),
+            &anim,
         ),
         Node::new("Objects", vec![]).with(objects),
         Node::new("Connections", vec![]).with(connections),
     ])
+}
+
+#[derive(Debug, Default)]
+struct AnimCounts {
+    stacks: usize,
+    curve_nodes: usize,
+    curves: usize,
+}
+
+/// FBX time units per second (`KTime`).
+const KTIME_PER_SECOND: f64 = 46_186_158_000.0;
+/// Linear keys, as Blender writes them: interpolation linear (`1 << 2`) plus
+/// its tangent-mode bits, with its matching `KeyAttrDataFloat`.
+const KEY_ATTR_FLAGS: i32 = (1 << 2) | (1 << 8) | (1 << 13) | (1 << 14);
+const KEY_ATTR_DATA: [f32; 4] = [0.0, 0.0, 9.419_963e-30, 0.0];
+
+/// One `AnimationStack` + `AnimationLayer` per sequence; per animated bone a
+/// `T` and/or `R` curve node driving `Lcl Translation` / `Lcl Rotation`, with
+/// one linear `AnimationCurve` per axis. Keys go through the same bone math
+/// as the bind pose (glTF rotation/position mapping, upright tilt on roots),
+/// so frame times and poses match the glTF export.
+#[allow(clippy::too_many_arguments)]
+fn add_animations(
+    objects: &mut Vec<Node>,
+    links: &mut Vec<(i64, i64)>,
+    property_links: &mut Vec<(i64, i64, &'static str)>,
+    next: &mut i64,
+    skeleton: &IrSkeleton,
+    bone_models: &[i64],
+    upright: Option<[f32; 16]>,
+    animations: &[IrAnimSequence],
+    frame_rate: f32,
+) -> AnimCounts {
+    let mut alloc = || {
+        *next += 1;
+        *next
+    };
+    let mut counts = AnimCounts::default();
+    let mut used_names = std::collections::HashSet::new();
+    let rate = f64::from(frame_rate);
+    for (si, seq) in animations.iter().enumerate() {
+        let Some((frames, tracks)) = take_tracks(seq, skeleton, rate) else {
+            continue;
+        };
+        let mut name = fbx_name(&seq.name, &format!("Anim{si}"));
+        let base = name.clone();
+        let mut n = 2;
+        while !used_names.insert(name.clone()) {
+            name = format!("{base}_{n}");
+            n += 1;
+        }
+        let stop = (frames as f64 / rate) as f32;
+        // Keys that sit on a frame of the take's rate are written exactly on
+        // that frame, so float noise never leaves Unreal a sub-frame length.
+        let ktime = |t: f32| {
+            let frame = f64::from(t) * rate;
+            let snapped = if (frame - frame.round()).abs() < 1e-3 {
+                frame.round() / rate
+            } else {
+                f64::from(t)
+            };
+            (snapped * KTIME_PER_SECOND).round() as i64
+        };
+
+        let stack = alloc();
+        let layer = alloc();
+        let time = |p: &str, v: i64| p70(p, "KTime", "Time", "", vec![Prop::I64(v)]);
+        objects.push(
+            Node::new(
+                "AnimationStack",
+                vec![Prop::I64(stack), object_name(&name, "AnimStack"), s("")],
+            )
+            .with(vec![Node::new("Properties70", vec![]).with(vec![
+                time("LocalStart", 0),
+                time("LocalStop", ktime(stop)),
+                time("ReferenceStart", 0),
+                time("ReferenceStop", ktime(stop)),
+            ])]),
+        );
+        objects.push(Node::new(
+            "AnimationLayer",
+            vec![
+                Prop::I64(layer),
+                object_name("BaseLayer", "AnimLayer"),
+                s(""),
+            ],
+        ));
+        links.push((layer, stack));
+        counts.stacks += 1;
+
+        for track in &tracks {
+            let track = track.as_ref();
+            let mut translations = Vec::with_capacity(track.times.len());
+            let mut rotations = Vec::with_capacity(track.times.len());
+            let mut prev = None;
+            for local in key_locals(track, skeleton, upright) {
+                let euler = euler_xyz_near(&local, prev);
+                prev = Some(euler);
+                translations.push([local[12], local[13], local[14]]);
+                rotations.push(euler.map(|a| a as f32));
+            }
+            let times: Vec<i64> = track.times.iter().map(|&t| ktime(t)).collect();
+            let channels = [
+                (
+                    "T",
+                    "Lcl Translation",
+                    !track.translations.is_empty(),
+                    &translations,
+                ),
+                ("R", "Lcl Rotation", !track.rotations.is_empty(), &rotations),
+            ];
+            for (short, property, present, values) in channels {
+                if !present {
+                    continue;
+                }
+                let node = alloc();
+                let axes = ["d|X", "d|Y", "d|Z"];
+                objects.push(
+                    Node::new(
+                        "AnimationCurveNode",
+                        vec![Prop::I64(node), object_name(short, "AnimCurveNode"), s("")],
+                    )
+                    .with(vec![Node::new("Properties70", vec![]).with(
+                        (0..3)
+                            .map(|a| p70(axes[a], "Number", "", "A", vec![Prop::F32(values[0][a])]))
+                            .collect(),
+                    )]),
+                );
+                links.push((node, layer));
+                property_links.push((node, bone_models[track.bone], property));
+                counts.curve_nodes += 1;
+                for (a, axis) in axes.iter().enumerate() {
+                    let curve = alloc();
+                    objects.push(
+                        Node::new(
+                            "AnimationCurve",
+                            vec![Prop::I64(curve), object_name("", "AnimCurve"), s("")],
+                        )
+                        .with(vec![
+                            leaf("Default", Prop::F32(values[0][a])),
+                            leaf("KeyVer", Prop::I32(4008)),
+                            leaf("KeyTime", Prop::I64s(times.clone())),
+                            leaf(
+                                "KeyValueFloat",
+                                Prop::F32Raw(values.iter().map(|v| v[a]).collect()),
+                            ),
+                            leaf("KeyAttrFlags", Prop::I32s(vec![KEY_ATTR_FLAGS])),
+                            leaf("KeyAttrDataFloat", Prop::F32Raw(KEY_ATTR_DATA.to_vec())),
+                            leaf("KeyAttrRefCount", Prop::I32s(vec![times.len() as i32])),
+                        ]),
+                    );
+                    property_links.push((curve, node, axis));
+                    counts.curves += 1;
+                }
+            }
+        }
+    }
+    counts
 }
 
 /// Bone bind transforms in FBX space (column-major, cm): the glTF exporter's
@@ -393,7 +807,7 @@ fn header_node() -> Node {
     ])
 }
 
-fn global_settings_node() -> Node {
+fn global_settings_node((frame_rate, mode): (f32, i32)) -> Node {
     let int = |name: &str, v: i32| p70(name, "int", "Integer", "", vec![Prop::I32(v)]);
     let num = |name: &str, v: f64| p70(name, "double", "Number", "", vec![Prop::F64(v)]);
     Node::new("GlobalSettings", vec![]).with(vec![
@@ -408,20 +822,43 @@ fn global_settings_node() -> Node {
             // 1.0 = centimetres: positions are Unreal units unchanged.
             num("UnitScaleFactor", 1.0),
             num("OriginalUnitScaleFactor", 1.0),
+            // eCustom: keys sit at the source sequences' own frame times.
+            p70("TimeMode", "enum", "", "", vec![Prop::I32(mode)]),
+            num("CustomFrameRate", f64::from(frame_rate)),
         ]),
     ])
 }
 
-fn definitions_node(bones: usize, clusters: usize, materials: usize, skinned: bool) -> Node {
-    let mut types: Vec<(&str, usize)> =
-        vec![("GlobalSettings", 1), ("Model", 1 + bones), ("Geometry", 1)];
+fn definitions_node(
+    has_mesh: bool,
+    bones: usize,
+    clusters: usize,
+    materials: usize,
+    skinned: bool,
+    anim: &AnimCounts,
+) -> Node {
+    let mut types: Vec<(&str, usize)> = vec![
+        ("GlobalSettings", 1),
+        ("Model", usize::from(has_mesh) + bones),
+    ];
+    if has_mesh {
+        types.push(("Geometry", 1));
+    }
     if materials > 0 {
         types.push(("Material", materials));
     }
     if skinned {
         types.push(("NodeAttribute", bones));
-        types.push(("Deformer", 1 + clusters));
+        if has_mesh {
+            types.push(("Deformer", 1 + clusters));
+        }
         types.push(("Pose", 1));
+    }
+    if anim.stacks > 0 {
+        types.push(("AnimationStack", anim.stacks));
+        types.push(("AnimationLayer", anim.stacks));
+        types.push(("AnimationCurveNode", anim.curve_nodes));
+        types.push(("AnimationCurve", anim.curves));
     }
     let total = types.iter().map(|t| t.1).sum::<usize>() as i32;
     let mut children = vec![
@@ -627,12 +1064,13 @@ fn to_ascii(doc: &[Node]) -> String {
 
 fn ascii_node(out: &mut String, node: &Node, depth: usize) {
     let indent = "\t".repeat(depth);
-    if let ([array @ (Prop::I32s(_) | Prop::F32s(_))], true) =
+    if let ([array @ (Prop::I32s(_) | Prop::F32s(_) | Prop::F32Raw(_) | Prop::I64s(_))], true) =
         (node.props.as_slice(), node.children.is_empty())
     {
         let (len, values) = match array {
             Prop::I32s(v) => (v.len(), join(v)),
-            Prop::F32s(v) => (v.len(), join(v)),
+            Prop::F32s(v) | Prop::F32Raw(v) => (v.len(), join(v)),
+            Prop::I64s(v) => (v.len(), join(v)),
             _ => unreachable!(),
         };
         let _ = writeln!(
@@ -655,7 +1093,8 @@ fn ascii_node(out: &mut String, node: &Node, depth: usize) {
                 None => format!("\"{v}\""),
             },
             Prop::I32s(v) => join(v),
-            Prop::F32s(v) => join(v),
+            Prop::F32s(v) | Prop::F32Raw(v) => join(v),
+            Prop::I64s(v) => join(v),
         };
         if i > 0 {
             out.push_str(if matches!(prop, Prop::Str(_)) {
@@ -687,6 +1126,9 @@ const FOOT_ID: &[u8] = b"\xfa\xbc\xab\x09\xd0\xc8\xd4\x66\xb1\x76\xfb\x83\x1c\xf
 const FOOT_MAGIC: &[u8] = b"\xf8\x5a\x8c\x6a\xde\xf5\xd9\x7e\xec\xe9\x0c\xe3\x75\x8f\x29\x0b";
 /// End-of-children marker for FBX < 7500: a node header of zeros.
 const SENTINEL: [u8; 13] = [0; 13];
+/// Nodes that always end with a null record, children or not (Blender does
+/// this; the FBX SDK expects it).
+const ALWAYS_SENTINEL: [&str; 2] = ["AnimationStack", "AnimationLayer"];
 /// Arrays at least this many bytes long are zlib-compressed.
 const COMPRESS_FROM: usize = 128;
 
@@ -751,7 +1193,7 @@ fn binary_node(out: &mut Vec<u8>, node: &Node, is_last: bool) {
             binary_node(out, child, i == last);
         }
         out.extend_from_slice(&SENTINEL);
-    } else if props == 0 && !is_last {
+    } else if (props == 0 && !is_last) || ALWAYS_SENTINEL.contains(&node.name) {
         out.extend_from_slice(&SENTINEL);
     }
     let end = out.len() as u32;
@@ -792,6 +1234,14 @@ fn binary_prop(out: &mut Vec<u8>, prop: &Prop) {
             let raw: Vec<u8> = v.iter().flat_map(|x| f64::from(*x).to_le_bytes()).collect();
             binary_array(out, b'd', v.len(), raw);
         }
+        Prop::F32Raw(v) => {
+            let raw: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+            binary_array(out, b'f', v.len(), raw);
+        }
+        Prop::I64s(v) => {
+            let raw: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+            binary_array(out, b'l', v.len(), raw);
+        }
     }
 }
 
@@ -817,16 +1267,120 @@ fn binary_array(out: &mut Vec<u8>, kind: u8, count: usize, raw: Vec<u8>) {
 
 /// Euler angles (degrees) for FBX `eEulerXYZ`: `R = Rz(z) * Ry(y) * Rx(x)`.
 fn matrix_to_euler_xyz_deg(m: &[f32; 16]) -> [f64; 3] {
+    euler_xyz_near(m, None)
+}
+
+/// [`matrix_to_euler_xyz_deg`] for animation keys: of the two Euler triples
+/// that give the same rotation, each unwrapped by whole turns, pick the one
+/// closest to `prev`, so linear key interpolation never spins a bone the
+/// long way round. At gimbal lock `z` keeps `prev`'s value.
+fn euler_xyz_near(m: &[f32; 16], prev: Option<[f64; 3]>) -> [f64; 3] {
     let at = |r: usize, c: usize| f64::from(m[c * 4 + r]);
-    let sy = (-at(2, 0)).clamp(-1.0, 1.0);
-    let y = sy.asin();
-    let (x, z) = if sy.abs() < 0.999_999 {
-        (at(2, 1).atan2(at(2, 2)), at(1, 0).atan2(at(0, 0)))
+    // atan2 keeps y exact near +-90 degrees, where asin loses precision.
+    let sy = -at(2, 0);
+    let cy = at(0, 0).hypot(at(1, 0));
+    let y = sy.atan2(cy).to_degrees();
+    let first = if cy > 1e-6 {
+        [
+            at(2, 1).atan2(at(2, 2)).to_degrees(),
+            y,
+            at(1, 0).atan2(at(0, 0)).to_degrees(),
+        ]
     } else {
-        // Gimbal lock: only x - z (or x + z) is defined; put it all on x.
-        ((-at(1, 2)).atan2(at(1, 1)), 0.0)
+        // Gimbal lock: only x - z (y = +90) or x + z (y = -90) is defined.
+        let phi = (-at(1, 2)).atan2(at(1, 1)).to_degrees();
+        let z = prev.map_or(0.0, |p| p[2]);
+        [if sy > 0.0 { phi + z } else { phi - z }, y, z]
     };
-    [x.to_degrees(), y.to_degrees(), z.to_degrees()]
+    let Some(prev) = prev else {
+        return first;
+    };
+    let second = [first[0] + 180.0, 180.0 - first[1], first[2] + 180.0];
+    let unwrap = |e: [f64; 3]| {
+        let mut out = e;
+        for (o, p) in out.iter_mut().zip(prev) {
+            *o += 360.0 * ((p - *o) / 360.0).round();
+        }
+        out
+    };
+    let distance = |e: &[f64; 3]| e.iter().zip(prev).map(|(a, b)| (a - b).abs()).sum::<f64>();
+    let (a, b) = (unwrap(first), unwrap(second));
+    if distance(&b) < distance(&a) {
+        b
+    } else {
+        a
+    }
+}
+
+/// The tracks one take writes, one per bone (the first track wins), with
+/// sparse keys baked to every frame (slerp, like the engine) so Unreal, which
+/// samples each frame, never blends Euler angles between two far-apart keys;
+/// plus the take's length in frames: its last key rounded up to a whole
+/// frame, at least one frame and at least 1/30 s (Unreal's minimum length).
+fn take_tracks<'a>(
+    seq: &'a IrAnimSequence,
+    skeleton: &IrSkeleton,
+    rate: f64,
+) -> Option<(usize, Vec<std::borrow::Cow<'a, IrBoneTrack>>)> {
+    let mut seen = vec![false; skeleton.bone_count()];
+    let tracks: Vec<&IrBoneTrack> = seq
+        .tracks
+        .iter()
+        .filter(|t| t.bone < skeleton.bone_count() && !t.times.is_empty())
+        .filter(|t| !std::mem::replace(&mut seen[t.bone], true))
+        .collect();
+    if tracks.is_empty() {
+        return None;
+    }
+    let last = tracks
+        .iter()
+        .flat_map(|t| t.times.iter().copied())
+        .fold(0.0f32, f32::max);
+    let min_frames = (rate / 30.0 - 1e-6).ceil().max(1.0) as usize;
+    let frames = ((f64::from(last) * rate - 1e-3).ceil().max(0.0) as usize).max(min_frames);
+    let tracks = tracks
+        .into_iter()
+        .map(|t| match bake_track(t, rate, frames) {
+            Some(b) => std::borrow::Cow::Owned(b),
+            None => std::borrow::Cow::Borrowed(t),
+        })
+        .collect();
+    Some((frames, tracks))
+}
+
+/// Local bone matrix (FBX space, cm) at each key of `track`; a missing
+/// component keeps the bind value, and root bones get the upright tilt.
+fn key_locals(
+    track: &IrBoneTrack,
+    skeleton: &IrSkeleton,
+    upright: Option<[f32; 16]>,
+) -> Vec<[f32; 16]> {
+    let bone = &skeleton.bones[track.bone];
+    let is_root = !(bone.parent >= 0 && (bone.parent as usize) < track.bone);
+    let pick = |n: usize, k: usize| k.min(n.saturating_sub(1));
+    (0..track.times.len())
+        .map(|k| {
+            let t = track
+                .translations
+                .get(pick(track.translations.len(), k))
+                .copied()
+                .unwrap_or(bone.bind_translation);
+            let q = track
+                .rotations
+                .get(pick(track.rotations.len(), k))
+                .copied()
+                .unwrap_or(bone.bind_rotation);
+            let local = compose(
+                transform_position(&t),
+                transform_rotation(q, track.bone == 0),
+                [1.0, 1.0, 1.0],
+            );
+            match (is_root, upright) {
+                (true, Some(u)) => mat4_mul(u, local),
+                _ => local,
+            }
+        })
+        .collect()
 }
 
 fn apply(m: &[f32; 16], p: [f32; 3]) -> [f32; 3] {
@@ -1142,7 +1696,7 @@ mod tests {
                             None => format!("\"{v}\""),
                         }
                     }
-                    b'i' | b'd' => {
+                    b'i' | b'd' | b'f' | b'l' => {
                         let (n, enc, len) =
                             (u32_at(b, *at), u32_at(b, *at + 4), u32_at(b, *at + 8));
                         *at += 12 + len;
@@ -1161,6 +1715,14 @@ mod tests {
                         let vals: Vec<String> = if kind == b'i' {
                             data.chunks(4)
                                 .map(|c| i32::from_le_bytes(c.try_into().unwrap()).to_string())
+                                .collect()
+                        } else if kind == b'f' {
+                            data.chunks(4)
+                                .map(|c| f32::from_le_bytes(c.try_into().unwrap()).to_string())
+                                .collect()
+                        } else if kind == b'l' {
+                            data.chunks(8)
+                                .map(|c| i64::from_le_bytes(c.try_into().unwrap()).to_string())
                                 .collect()
                         } else {
                             data.chunks(8)
@@ -1221,7 +1783,8 @@ mod tests {
                     None => format!("\"{v}\""),
                 },
                 Prop::I32s(v) => join(v),
-                Prop::F32s(v) => join(v),
+                Prop::F32s(v) | Prop::F32Raw(v) => join(v),
+                Prop::I64s(v) => join(v),
             })
             .collect();
         Read {
@@ -1273,6 +1836,276 @@ mod tests {
         };
         assert_eq!(field("Indexes"), "1,2");
         assert_eq!(field("Weights"), "1,0.5");
+    }
+
+    fn animated_character() -> IrCharacter {
+        let mesh = skinned_mesh();
+        let mut character = IrCharacter::new("Hero");
+        character.skeleton = mesh.skeleton.clone();
+        character.mesh = mesh;
+        let mut walk = crate::ir::IrAnimSequence::new("Walk");
+        // 30 fps, keys on frames 0 and 1: nothing is baked.
+        walk.rate = 30.0;
+        let mut thigh = crate::ir::IrBoneTrack::new(1);
+        thigh.times = vec![0.0, 1.0 / 30.0];
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        // Unreal-space quaternions: identity, then 90 degrees about Unreal Z.
+        thigh.rotations = vec![[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, half, half]];
+        walk.tracks.push(thigh);
+        let mut root = crate::ir::IrBoneTrack::new(0);
+        root.times = vec![0.0, 1.0 / 30.0];
+        root.rotations = vec![[0.0, 0.0, 0.0, 1.0]; 2];
+        root.translations = vec![[0.0, 0.0, 0.0], [0.0, 0.0, 20.0]];
+        walk.tracks.push(root);
+        character.animations.push(walk);
+        // Same name twice: the second take is renamed, not merged.
+        let mut copy = character.animations[0].clone();
+        copy.tracks.truncate(1);
+        character.animations.push(copy);
+        character
+    }
+
+    fn animated_ascii() -> String {
+        String::from_utf8(
+            export_character(&animated_character(), &[], true, FbxFormat::Ascii).unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn writes_one_take_per_animation() {
+        let fbx = animated_ascii();
+        assert!(fbx.contains("\"AnimStack::Walk\", \"\""));
+        assert!(fbx.contains("\"AnimStack::Walk_2\", \"\""));
+        assert_eq!(fbx.matches("\"AnimLayer::BaseLayer\"").count(), 2);
+        // Walk: thigh R + root T + root R; Walk_2: thigh R.
+        assert_eq!(fbx.matches("\"AnimCurveNode::R\"").count(), 3);
+        assert_eq!(fbx.matches("\"AnimCurveNode::T\"").count(), 1);
+        assert_eq!(fbx.matches("\"AnimCurve::\"").count(), 12);
+        assert!(fbx.contains("\"LocalStop\", \"KTime\", \"Time\", \"\",1539538600\n"));
+        assert!(fbx.contains(", \"Lcl Rotation\"\n"));
+        assert!(fbx.contains(", \"Lcl Translation\"\n"));
+        assert!(fbx.contains("\"TimeMode\", \"enum\", \"\", \"\",6\n"));
+        // Root moves 20 cm up Unreal Z = FBX Y; keys at 0 and 0.5 s.
+        let t = fbx.find("\"AnimCurveNode::T\"").unwrap();
+        let values: Vec<&str> = (1..=3)
+            .map(|k| {
+                let at = fbx[t..]
+                    .match_indices("KeyValueFloat")
+                    .nth(k - 1)
+                    .unwrap()
+                    .0;
+                array_after(&fbx[t + at..], "KeyValueFloat")
+            })
+            .collect();
+        assert_eq!(values, ["0,0", "0,20", "0,0"]);
+        assert_eq!(array_after(&fbx[t..], "KeyTime"), "0,1539538600");
+    }
+
+    #[test]
+    fn animation_rotation_uses_the_bind_pose_math() {
+        // Thigh key 1: 90 degrees about Unreal Z is a quarter turn about FBX Y.
+        let fbx = animated_ascii();
+        let r = fbx.find("\"AnimCurveNode::R\"").unwrap();
+        let at = fbx[r..].match_indices("KeyValueFloat").nth(1).unwrap().0;
+        let ys: Vec<f32> = array_after(&fbx[r + at..], "KeyValueFloat")
+            .split(',')
+            .map(|v| v.parse().unwrap())
+            .collect();
+        assert!(
+            ys[0].abs() < 1e-4 && (ys[1].abs() - 90.0).abs() < 1e-3,
+            "{ys:?}"
+        );
+    }
+
+    #[test]
+    fn binary_round_trips_animation_takes() {
+        let bytes = export_character(&animated_character(), &[], true, FbxFormat::Binary).unwrap();
+        let back = read_binary(&bytes);
+        let objects = back.iter().find(|n| n.name == "Objects").unwrap();
+        let stacks = objects
+            .children
+            .iter()
+            .filter(|n| n.name == "AnimationStack");
+        assert_eq!(stacks.count(), 2);
+        let curve = objects
+            .children
+            .iter()
+            .find(|n| n.name == "AnimationCurve")
+            .unwrap();
+        let field = |name: &str| {
+            &curve
+                .children
+                .iter()
+                .find(|c| c.name == name)
+                .unwrap()
+                .props[0]
+        };
+        assert_eq!(field("KeyTime"), "0,1539538600");
+        assert_eq!(field("KeyAttrRefCount"), "2");
+    }
+
+    #[test]
+    fn euler_keys_stay_continuous() {
+        // A turn and a half about each axis in 20 degree steps: no key may
+        // jump more than one step, and every key rebuilds its rotation.
+        for axis in 0..3 {
+            let mut prev = None;
+            for step in 0..=27 {
+                let half = (step as f32 * 20.0).to_radians() / 2.0;
+                let mut q = [0.0, 0.0, 0.0, half.cos()];
+                q[axis] = half.sin();
+                let e = euler_xyz_near(&quat_to_matrix(q), prev);
+                if let Some(p) = prev {
+                    let jump = e
+                        .iter()
+                        .zip(p)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0, f64::max);
+                    assert!(jump < 20.5, "axis {axis} step {step}: {p:?} -> {e:?}");
+                }
+                let [x, y, z] = e.map(f64::to_radians);
+                let rz = [
+                    [z.cos(), -z.sin(), 0.0],
+                    [z.sin(), z.cos(), 0.0],
+                    [0.0, 0.0, 1.0],
+                ];
+                let ry = [
+                    [y.cos(), 0.0, y.sin()],
+                    [0.0, 1.0, 0.0],
+                    [-y.sin(), 0.0, y.cos()],
+                ];
+                let rx = [
+                    [1.0, 0.0, 0.0],
+                    [0.0, x.cos(), -x.sin()],
+                    [0.0, x.sin(), x.cos()],
+                ];
+                let mul = |a: [[f64; 3]; 3], b: [[f64; 3]; 3]| {
+                    let mut o = [[0.0; 3]; 3];
+                    for r in 0..3 {
+                        for c in 0..3 {
+                            o[r][c] = (0..3).map(|k| a[r][k] * b[k][c]).sum();
+                        }
+                    }
+                    o
+                };
+                let back = mul(mul(rz, ry), rx);
+                let m = quat_to_matrix(q);
+                for r in 0..3 {
+                    for c in 0..3 {
+                        assert!((back[r][c] - f64::from(m[c * 4 + r])).abs() < 1e-5);
+                    }
+                }
+                prev = Some(e);
+            }
+        }
+    }
+
+    #[test]
+    fn animation_file_has_skeleton_and_one_take_at_its_own_rate() {
+        let mut character = animated_character();
+        // Keys every 1/20 s although the sequence says 12 fps (UE2 TrackTime
+        // scaling can do this): the keys rule, and 60 is the lowest standard
+        // rate 20 divides.
+        let seq = &mut character.animations[0];
+        seq.rate = 12.0;
+        seq.tracks[0].times = vec![0.0, 0.05, 0.1];
+        seq.tracks[0].rotations = vec![[0.0, 0.0, 0.0, 1.0]; 3];
+        let fbx = String::from_utf8(
+            export_animation(&character, &character.animations[0], FbxFormat::Ascii).unwrap(),
+        )
+        .unwrap();
+        assert!(!fbx.contains("\"Geometry::"));
+        assert!(!fbx.contains("\"Skin\""));
+        assert!(fbx.contains("\"Model::Bip01 L Thigh\", \"LimbNode\""));
+        assert!(fbx.contains("NbPoseNodes: 2"));
+        assert_eq!(fbx.matches("\"AnimationStack\"").count(), 1);
+        assert!(fbx.contains("\"TimeMode\", \"enum\", \"\", \"\",3\n"));
+        assert!(fbx.contains("\"CustomFrameRate\", \"double\", \"Number\", \"\",60\n"));
+    }
+
+    #[test]
+    fn sparse_keys_are_baked_to_every_frame_with_slerp() {
+        let mut t = crate::ir::IrBoneTrack::new(0);
+        t.times = vec![0.0, 0.1];
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        t.rotations = vec![[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, h, h]];
+        t.translations = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
+        let b = bake_track(&t, 30.0, 3).unwrap();
+        assert_eq!(b.times.len(), 4);
+        assert!((b.translations[1][0] - 10.0 / 3.0).abs() < 1e-4);
+        // A third of a 90 degree turn is 30 degrees about Z.
+        let half = 15f32.to_radians();
+        assert!((b.rotations[1][2] - half.sin()).abs() < 1e-5);
+        assert!((b.rotations[1][3] - half.cos()).abs() < 1e-5);
+        // Already one key per frame: left alone.
+        t.times = vec![0.0, 1.0 / 30.0];
+        assert!(bake_track(&t, 30.0, 1).is_none());
+    }
+
+    #[test]
+    fn document_rate_is_a_standard_rate_every_take_divides() {
+        let take = |rate: f32| {
+            let mut seq = crate::ir::IrAnimSequence::new("A");
+            seq.rate = rate;
+            let mut t = crate::ir::IrBoneTrack::new(0);
+            t.times = (0..3).map(|k| k as f32 / rate).collect();
+            seq.tracks.push(t);
+            seq
+        };
+        assert_eq!(
+            document_rate(&[take(15.0), take(30.0), take(7.5)]),
+            (30.0, 6)
+        );
+        assert_eq!(document_rate(&[take(20.0), take(15.0)]), (60.0, 3));
+        // 51 fits no standard rate: the rate most takes fit wins.
+        assert_eq!(
+            document_rate(&[take(51.0), take(15.0), take(45.0)]),
+            (30.0, 6)
+        );
+        // Alone, it keeps its own rate in custom mode.
+        assert_eq!(document_rate(&[take(51.0)]), (51.0, 14));
+        assert_eq!(unreal_import_frame_rate(&take(51.0)), Some(51.0));
+        assert_eq!(unreal_import_frame_rate(&take(15.0)), None);
+        assert_eq!(document_rate(&[]), (30.0, 6));
+        // Single-key takes do not vote.
+        let mut still = take(1.875);
+        still.tracks[0].times.truncate(1);
+        assert_eq!(document_rate(&[take(15.0), still]), (30.0, 6));
+    }
+
+    #[test]
+    fn sample_rate_prefers_the_sequence_rate_when_keys_fit() {
+        let mut seq = crate::ir::IrAnimSequence::new("A");
+        seq.rate = 15.0;
+        let mut t = crate::ir::IrBoneTrack::new(0);
+        t.times = (0..5).map(|k| k as f32 / 15.0).collect();
+        seq.tracks.push(t);
+        assert_eq!(sample_rate(&seq), 15.0);
+        // Keys at 1/45 s do not fit 15 fps: the key spacing wins.
+        seq.tracks[0].times = (0..5).map(|k| k as f32 / 45.0).collect();
+        assert_eq!(sample_rate(&seq), 45.0);
+        // One static key: any rate fits, keep the authored one.
+        seq.tracks[0].times = vec![0.0];
+        assert_eq!(sample_rate(&seq), 15.0);
+    }
+
+    #[test]
+    fn single_key_take_lasts_one_frame() {
+        let mut character = animated_character();
+        let seq = &mut character.animations[1];
+        seq.rate = 30.0;
+        seq.tracks[0].times = vec![0.0];
+        seq.tracks[0].rotations.truncate(1);
+        let fbx = String::from_utf8(
+            export_animation(&character, &character.animations[1], FbxFormat::Ascii).unwrap(),
+        )
+        .unwrap();
+        // 1/30 s in KTime.
+        assert!(
+            fbx.contains("\"LocalStop\", \"KTime\", \"Time\", \"\",1539538600\n"),
+            "{fbx}"
+        );
     }
 
     #[test]

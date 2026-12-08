@@ -50,6 +50,9 @@ pub enum ParseError {
     #[error("not implemented: {message}")]
     NotImplemented { offset: u64, message: String },
 
+    #[error("{0}")]
+    EmptyAsset(String),
+
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }

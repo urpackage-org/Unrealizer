@@ -120,7 +120,7 @@ fn ue51_static_meshes_to_ir() {
             m.vertices[0].normal,
             m.vertices[0].uv
         );
-        assert!(!m.vertices.is_empty() && m.indices.len() % 3 == 0);
+        assert!(!m.vertices.is_empty() && m.indices.len().is_multiple_of(3));
         assert!(m.indices.iter().all(|&i| (i as usize) < m.vertices.len()));
         for v in &m.vertices {
             let l = v.normal.iter().map(|c| c * c).sum::<f32>().sqrt();

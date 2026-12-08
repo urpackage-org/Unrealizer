@@ -189,7 +189,7 @@ fn map_piece(path: &Path, pkg: &Package, data: &[u8]) -> Result<Piece> {
             );
         }
         if d.iter().filter(|k| **k < 0.0).count() % 2 == 1 {
-            for tri in moved.indices.chunks_exact_mut(3) {
+            for tri in moved.indices.as_chunks_mut::<3>().0 {
                 tri.swap(1, 2);
             }
         }

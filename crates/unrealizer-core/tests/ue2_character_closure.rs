@@ -78,11 +78,11 @@ fn loads_named_merc_female_a_closure() {
         .filter_map(|m| m.base_color_map.as_deref())
         .collect();
     assert!(
-        slot_tex.iter().any(|n| *n == "MercFemaleABodyA"),
+        slot_tex.contains(&"MercFemaleABodyA"),
         "slot texture names: {slot_tex:?}"
     );
     assert!(
-        slot_tex.iter().any(|n| *n == "MercFemaleAHeadA"),
+        slot_tex.contains(&"MercFemaleAHeadA"),
         "slot texture names: {slot_tex:?}"
     );
     assert!(
@@ -133,11 +133,11 @@ fn resolves_skin_textures_when_player_skins_is_present() {
         .map(|t| t.name.as_str())
         .collect();
     assert!(
-        resolved.iter().any(|n| *n == "MercFemaleABodyA"),
+        resolved.contains(&"MercFemaleABodyA"),
         "resolved skins: {resolved:?}"
     );
     assert!(
-        resolved.iter().any(|n| *n == "MercFemaleAHeadA"),
+        resolved.contains(&"MercFemaleAHeadA"),
         "resolved skins: {resolved:?}"
     );
 }
@@ -196,11 +196,11 @@ fn merc_female_a_materials_are_pbr_and_list_defaults() {
         .filter_map(|m| m.base_color_map.as_deref())
         .collect();
     assert!(
-        maps.iter().any(|n| *n == "MercFemaleABodyA"),
+        maps.contains(&"MercFemaleABodyA"),
         "base color maps: {maps:?}"
     );
     assert!(
-        maps.iter().any(|n| *n == "MercFemaleAHeadA"),
+        maps.contains(&"MercFemaleAHeadA"),
         "base color maps: {maps:?}"
     );
 

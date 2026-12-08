@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::assets::common::{export_class_name, export_reader, PkgReader};
+use crate::assets::common::{export_class_name, export_reader, safe_vec_capacity, PkgReader};
 use crate::binary::Endianness;
 use crate::error::{ParseError, Result};
 use crate::ir::math::{rotate_by_axes, rotator_axes};
@@ -124,8 +124,14 @@ fn skip_state_frame_ue3(r: &mut PkgReader<'_>, export: &ExportEntry) -> Result<(
     if export.flags & RF_HAS_STACK_UE3 != 0 {
         let node = r.read_i32()?;
         let _state_node = r.read_i32()?;
-        let _probe_mask = (r.read_u32()?, r.read_u32()?);
-        let _latent_action = r.read_i32()?;
+        if r.version >= 691 {
+            // Later UE3 / UDK (ArVer >= 691) shrinks ProbeMask to u32 and LatentAction to u16.
+            let _probe_mask = r.read_u32()?;
+            let _latent_action = r.read_u16()?;
+        } else {
+            let _probe_mask = (r.read_u32()?, r.read_u32()?);
+            let _latent_action = r.read_i32()?;
+        }
         let stack_count = r.read_i32()?;
         if !(0..=256).contains(&stack_count) {
             return Err(ParseError::InvalidData {
@@ -481,7 +487,9 @@ fn read_ue3_fstring(r: &mut PkgReader<'_>) -> Result<String> {
         let byte_len = units * 2;
         let bytes = r.read_bytes(byte_len)?;
         let mut code_units: Vec<u16> = bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| match r.endianness() {
                 Endianness::Little => u16::from_le_bytes([pair[0], pair[1]]),
                 Endianness::Big => u16::from_be_bytes([pair[0], pair[1]]),
@@ -528,7 +536,7 @@ pub fn read_ue3_model_polys(
         });
     }
     let vec_count = read_checked_count(&mut r, 1_000_000, "UModel Vectors")?;
-    let mut vectors = Vec::with_capacity(vec_count);
+    let mut vectors = Vec::with_capacity(safe_vec_capacity(vec_count, r.remaining(), 12));
     for _ in 0..vec_count {
         vectors.push(read_vec3(&mut r)?);
     }
@@ -541,7 +549,7 @@ pub fn read_ue3_model_polys(
         });
     }
     let pt_count = read_checked_count(&mut r, 1_000_000, "UModel Points")?;
-    let mut points = Vec::with_capacity(pt_count);
+    let mut points = Vec::with_capacity(safe_vec_capacity(pt_count, r.remaining(), 12));
     for _ in 0..pt_count {
         points.push(read_vec3(&mut r)?);
     }
@@ -560,7 +568,7 @@ pub fn read_ue3_model_polys(
     }
     let node_count = read_checked_count(&mut r, 1_000_000, "UModel Nodes")?;
     let node_tail = (node_elem - 56) as u64;
-    let mut nodes = Vec::with_capacity(node_count);
+    let mut nodes = Vec::with_capacity(safe_vec_capacity(node_count, r.remaining(), 64));
     for _ in 0..node_count {
         r.skip(16)?; // Plane (FPlane)
         let i_vert_pool = r.read_i32()?;
@@ -588,13 +596,16 @@ pub fn read_ue3_model_polys(
     }
     let _surfs_owner = r.read_i32()?; // TTransArray owner
     let surf_count = read_checked_count(&mut r, 1_000_000, "UModel Surfs")?;
-    if r.remaining() < surf_count.saturating_mul(56) {
+    // UDK / UE3 >= 674 appends 4-byte iLightmassIndex (60B FBspSurf vs 56B).
+    let surf_size: usize = if pkg.header.version >= 674 { 60 } else { 56 };
+    let surf_tail = (surf_size - 24) as u64;
+    if r.remaining() < surf_count.saturating_mul(surf_size) {
         return Err(ParseError::InvalidData {
             offset: r.pos(),
             message: format!("truncated UE3 UModel Surfs table ({surf_count} surfs)"),
         });
     }
-    let mut surfs = Vec::with_capacity(surf_count);
+    let mut surfs = Vec::with_capacity(safe_vec_capacity(surf_count, r.remaining(), surf_size));
     for _ in 0..surf_count {
         let material = ObjectRef::from_raw(r.read_i32()?);
         let poly_flags = r.read_u32()?;
@@ -602,7 +613,7 @@ pub fn read_ue3_model_polys(
         let v_normal = r.read_i32()?;
         let v_texture_u = r.read_i32()?;
         let v_texture_v = r.read_i32()?;
-        r.skip(32)?; // iBrushPoly, Actor, Plane (16), ShadowMapScale, LightingChannels
+        r.skip(surf_tail)?; // iBrushPoly, Actor, Plane (16), ShadowMapScale, LightingChannels[, iLightmassIndex]
         surfs.push(RawSurf {
             material,
             poly_flags,
@@ -622,7 +633,7 @@ pub fn read_ue3_model_polys(
     }
     let vert_count = read_checked_count(&mut r, 5_000_000, "UModel Verts")?;
     let vert_tail = (vert_elem - 4) as u64;
-    let mut vert_points = Vec::with_capacity(vert_count);
+    let mut vert_points = Vec::with_capacity(safe_vec_capacity(vert_count, r.remaining(), 24));
     for _ in 0..vert_count {
         let p_vertex = r.read_i32()?;
         r.skip(vert_tail)?;
@@ -2557,5 +2568,119 @@ mod tests {
             assert_eq!(level.lights[0].location, [400.0, 500.0, 60.0]);
             assert_eq!(level.lights[0].intensity, 7.5);
         }
+    }
+
+    #[test]
+    fn reads_udk_v868_state_frame_and_60b_bsp_surf() {
+        let ns = vec![
+            NameTableEntry {
+                name: "None".into(),
+                ..Default::default()
+            },
+            NameTableEntry {
+                name: "Model".into(),
+                ..Default::default()
+            },
+        ];
+        let imports = vec![];
+        let mut w = BinaryWriter::with_endianness(Endianness::Little);
+
+        // Export 0: UDK v868 Actor with RF_HasStack (node=0, ProbeMask=4B, LatentAction=2B, StackCount=0)
+        w.write_i32(0); // node
+        w.write_i32(0); // state_node
+        w.write_u32(0xFFFF_FFFF); // ProbeMask (4B >= 691)
+        w.write_u16(0); // LatentAction (2B >= 691)
+        w.write_i32(0); // StateStack count = 0
+        w.write_i32(0); // NetIndex
+
+        let state_bytes = w.into_bytes();
+        let pkg = test_pkg(
+            Endianness::Little,
+            868,
+            ns.clone(),
+            imports.clone(),
+            vec![ExportEntry {
+                class: ObjectRef::Null,
+                super_field: ObjectRef::Null,
+                archetype: ObjectRef::Null,
+                outer: ObjectRef::Null,
+                object_name: "UDKActor".into(),
+                flags: RF_HAS_STACK_UE3,
+                serial_size: state_bytes.len() as i64,
+                serial_offset: 0,
+            }],
+        );
+        let mut r = export_reader(&pkg, &pkg.exports[0], &state_bytes).unwrap();
+        skip_state_frame_ue3(&mut r, &pkg.exports[0]).unwrap();
+        assert_eq!(r.remaining(), 0);
+
+        // Export: UDK v868 UModel with 1 quad node and 60-byte FBspSurf
+        let mut mw = BinaryWriter::with_endianness(Endianness::Little);
+        mw.write_i32(0); // NetIndex
+        write_fname(&mut mw, 0); // None terminator
+        mw.write_bytes(&[0u8; 28]); // FBoxSphereBounds
+                                    // Vectors: 1 vector (normal)
+        mw.write_i32(12);
+        mw.write_i32(1);
+        mw.write_f32(0.0);
+        mw.write_f32(0.0);
+        mw.write_f32(1.0);
+        // Points: 3 vertices
+        mw.write_i32(12);
+        mw.write_i32(3);
+        for [x, y, z] in [[0.0f32, 0.0, 0.0], [16.0, 0.0, 0.0], [0.0, 16.0, 0.0]] {
+            mw.write_f32(x);
+            mw.write_f32(y);
+            mw.write_f32(z);
+        }
+        // Nodes: 1 node (64B)
+        mw.write_i32(64);
+        mw.write_i32(1);
+        mw.write_bytes(&[0u8; 16]); // FPlane
+        mw.write_i32(0); // iVertPool
+        mw.write_i32(0); // iSurf
+        mw.write_bytes(&[0u8; 28]); // links/bounds
+        mw.write_u8(0);
+        mw.write_u8(0);
+        mw.write_u8(3); // num_vertices
+        mw.write_u8(0);
+        mw.write_bytes(&[0u8; 8]); // tail
+                                   // Surfs: owner + 1 surf (60B)
+        mw.write_i32(0);
+        mw.write_i32(1);
+        mw.write_i32(0); // material
+        mw.write_u32(0); // poly_flags
+        mw.write_i32(0); // p_base
+        mw.write_i32(0); // v_normal
+        mw.write_i32(0); // v_texture_u
+        mw.write_i32(0); // v_texture_v
+        mw.write_bytes(&[0u8; 36]); // 60 - 24 = 36B tail
+                                    // Verts: 3 verts (24B each)
+        mw.write_i32(24);
+        mw.write_i32(3);
+        for p in 0..3 {
+            mw.write_i32(p);
+            mw.write_bytes(&[0u8; 20]);
+        }
+        let mdata = mw.into_bytes();
+        let mpkg = test_pkg(
+            Endianness::Little,
+            868,
+            ns,
+            imports,
+            vec![ExportEntry {
+                class: ObjectRef::Null,
+                super_field: ObjectRef::Null,
+                archetype: ObjectRef::Null,
+                outer: ObjectRef::Null,
+                object_name: "Model2".into(),
+                flags: 0,
+                serial_size: mdata.len() as i64,
+                serial_offset: 0,
+            }],
+        );
+        let polys = read_ue3_model_polys(&mpkg, &mpkg.exports[0], &mdata).unwrap();
+        assert_eq!(polys.len(), 1);
+        assert_eq!(polys[0].vertices[1], [16.0, 0.0, 0.0]);
     }
 }

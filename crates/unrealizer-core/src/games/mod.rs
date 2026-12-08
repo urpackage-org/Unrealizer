@@ -785,7 +785,7 @@ mod tests {
         assert!(ut2004
             .files
             .iter()
-            .any(|f| f.path == PathBuf::from("Rocket_CAR_/Classes/Rocket_CAR_Fire.uc")));
+            .any(|f| f.path == Path::new("Rocket_CAR_/Classes/Rocket_CAR_Fire.uc")));
         let last = ut2004.build_steps.last().unwrap();
         assert!(
             last.contains("summon Rocket_CAR_.Rocket_CAR_Pickup"),

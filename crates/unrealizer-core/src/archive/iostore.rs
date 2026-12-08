@@ -192,8 +192,8 @@ fn read_pkg_ids_and_entries(
             let byte_len = count.checked_mul(8)?;
             let slice = data.get(start..start.checked_add(byte_len)?)?;
             let mut deps = Vec::with_capacity(count);
-            for chunk in slice.chunks_exact(8) {
-                deps.push(u64::from_le_bytes(chunk.try_into().unwrap()));
+            for chunk in slice.as_chunks::<8>().0 {
+                deps.push(u64::from_le_bytes(*chunk));
             }
             out.insert(pkg_id, deps);
         } else {

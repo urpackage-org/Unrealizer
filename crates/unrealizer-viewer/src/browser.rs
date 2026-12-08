@@ -644,14 +644,14 @@ impl ContentTree {
             } else if ui.button("Open").clicked() {
                 actions.push(Action::Event(TreeEvent::Load(entry.path.clone(), None)));
             }
-            if is_package || is_quick_exportable_file(&entry.path) {
-                if ui.button("💾 Quick export").clicked() {
-                    actions.push(Action::Event(TreeEvent::QuickExport {
-                        path: entry.path.clone(),
-                        object: None,
-                        archive_entry: None,
-                    }));
-                }
+            if (is_package || is_quick_exportable_file(&entry.path))
+                && ui.button("💾 Quick export").clicked()
+            {
+                actions.push(Action::Event(TreeEvent::QuickExport {
+                    path: entry.path.clone(),
+                    object: None,
+                    archive_entry: None,
+                }));
             }
             if !is_package && loaders::is_image_file(&entry.path) {
                 apply_material_menu(ui, hl.model_slots, |slot| {

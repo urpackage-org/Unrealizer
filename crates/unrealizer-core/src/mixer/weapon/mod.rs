@@ -193,7 +193,7 @@ pub struct WeaponAnalysis {
 
 impl WeaponAnalysis {
     fn has_bone_part(&self, part: WeaponPart) -> bool {
-        self.bone_hint.iter().any(|p| *p == Some(part))
+        self.bone_hint.contains(&Some(part))
     }
 
     fn stock_cut_t(&self) -> f32 {
@@ -245,7 +245,7 @@ pub fn analyze(closure: &CharacterClosure, r: &WeaponSourceRef) -> WeaponAnalysi
     let rear_hint = {
         let mut sum = [0.0f32; 3];
         let mut n = 0usize;
-        for (t, tri) in mesh.indices.chunks_exact(3).enumerate() {
+        for (t, tri) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
             if hint.get(t).copied().flatten() == Some(WeaponPart::Hands) {
                 for &vi in tri {
                     if let Some(v) = mesh.vertices.get(vi as usize) {
@@ -281,7 +281,7 @@ pub fn analyze(closure: &CharacterClosure, r: &WeaponSourceRef) -> WeaponAnalysi
     );
     let triangle_parts = parts::triangle_parts(mesh, &frame, &hint, &r.split);
     let boxes = parts::part_boxes(mesh, &frame, &triangle_parts);
-    let has_bone = |target: WeaponPart| hint.iter().any(|p| *p == Some(target));
+    let has_bone = |target: WeaponPart| hint.contains(&Some(target));
     let span_t = frame.extent.max[0] - frame.extent.min[0];
     let stock_cut_t = frame.extent.min[0] + r.split.stock_end * span_t;
     let barrel_cut_t = frame.extent.min[0] + r.split.barrel_start * span_t;
@@ -1176,8 +1176,7 @@ fn append_clipped_triangles(
     let mut emitted = Vec::new();
     let has_clip = clip_min_t.is_some() || clip_max_t.is_some();
 
-    for t in 0..an.triangle_parts.len() {
-        let part = an.triangle_parts[t];
+    for (t, &part) in an.triangle_parts.iter().enumerate() {
         let is_boned = an.bone_hint.get(t).copied().flatten().is_some();
         if is_boned || !has_clip {
             if !parts_to_emit.contains(&part) {
@@ -1612,7 +1611,7 @@ mod tests {
             .map(|v| v.position[0])
             .fold(f32::MIN, f32::max);
         assert!(
-            min_x >= 25.0 - 1e-4 && min_x <= 25.0 + 1e-4,
+            (25.0 - 1e-4..=25.0 + 1e-4).contains(&min_x),
             "expected stock cut flush at x=25, got min_x={min_x}"
         );
         assert!((max_x - 100.0).abs() < 1e-3, "max_x={max_x}");

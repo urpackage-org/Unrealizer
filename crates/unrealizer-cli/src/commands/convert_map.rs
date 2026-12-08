@@ -21,10 +21,18 @@ use unrealizer_core::package::Package;
 /// linear-load `.lin`/`.dat` stream whose Package 0 holds a `Level`).
 pub fn is_map(source: &Path) -> anyhow::Result<bool> {
     if let Ok((pkg, _data)) = Package::open(source) {
-        return Ok(pkg
-            .exports
-            .iter()
-            .any(|e| export_class_name(&pkg, e).eq_ignore_ascii_case("Level")));
+        if matches!(
+            pkg.header.generation,
+            unrealizer_core::package::EngineGeneration::Ue1
+                | unrealizer_core::package::EngineGeneration::Ue2
+                | unrealizer_core::package::EngineGeneration::Ue3
+        ) {
+            return Ok(pkg
+                .exports
+                .iter()
+                .any(|e| export_class_name(&pkg, e).eq_ignore_ascii_case("Level")));
+        }
+        return Ok(false);
     }
     if sniff_file(source).ok() == Some(FileKind::LinearLoad) {
         return Ok(unrealizer_core::assets::linear::has_linear_level(source));

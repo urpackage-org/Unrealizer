@@ -180,12 +180,10 @@ fn reads_ion_storm_stride8_animation() {
     // Base positions are int16 / 256, not 11/11/10 packed.
     let expected = [[1.0, 2.0, 4.0], [-1.0, 0.0, -4.0], [0.0, -2.0, 0.0]];
     for (v, exp) in mesh.vertices.iter().zip(expected) {
-        for k in 0..3 {
+        for (k, (&got, want)) in v.position.iter().zip(exp).enumerate() {
             assert!(
-                (v.position[k] - exp[k]).abs() < 1e-5,
-                "vertex position {k}: {} != {}",
-                v.position[k],
-                exp[k]
+                (got - want).abs() < 1e-5,
+                "vertex position {k}: {got} != {want}"
             );
         }
     }

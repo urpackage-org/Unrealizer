@@ -378,6 +378,12 @@ class RunTests(unittest.TestCase):
             "Game/Font.uasset": {"exports": [["Font", "Font"], ["Texture2D", "Font_PageA"], ["Texture2D", "Font_PageB"]],
                                  "out": {"Game/Font.png": "solid", "Game/Font_Font_PageB.png": "solid"}},
             "Game/Hit.uasset": {"exports": [["SoundWave", "Hit"]], "out": {"Game/Hit.ogg": "ogg"}},
+            "Game/EmptyWave.uasset": {"exports": [["SoundWave", "EmptyWave"]], "status": "nothing-to-convert",
+                                      "notes": ["Game/EmptyWave.uasset is saved empty in the package (nothing to convert)."]},
+            "Game/MixedSounds.uasset": {"exports": [["SoundWave", "EmptyOne"], ["SoundWave", "BrokenTwo"]],
+                                        "status": "failed",
+                                        "notes": ["sound EmptyOne is saved empty in the package (nothing to convert).",
+                                                  "missing .ubulk"]},
             "Game/Bad.uasset": {"exports": [["SoundWave", "Bad"]], "status": "failed", "notes": ["no readable payload"]},
             "Game/Walk.uasset": {"exports": [["AnimSequence", "Walk"]], "status": "nothing-to-convert"},
             "Game/BP.uasset": {"exports": [["Blueprint", "BP"], ["Material", "M"]], "status": "nothing-to-convert"},
@@ -396,11 +402,15 @@ class RunTests(unittest.TestCase):
             ("Font.uasset", "texture", "Font_PageA"): "warn", ("Font.uasset", "texture", "Font_PageB"): "warn",
             ("Font.uasset", "other", "Font"): "skipped",
             ("Bad.uasset", "sound", "Bad"): "fail", ("Walk.uasset", "animation", "Walk"): "skipped",
+            ("EmptyWave.uasset", "sound", "EmptyWave"): "skipped",
+            ("MixedSounds.uasset", "sound", "EmptyOne"): "skipped",
+            ("MixedSounds.uasset", "sound", "BrokenTwo"): "fail",
             ("BP.uasset", "material", "M"): "skipped", ("BP.uasset", "other", "Blueprint"): "skipped",
             ("DM-A.umap", "map", "DM-A"): "pass", ("DM-A.umap", "other", "World"): "skipped",
             ("DM-A.umap", "other", "Level"): "skipped", ("DM-A.umap", "other", "StaticMeshActor"): "skipped",
             ("broken.umap", "map", "broken"): "fail", ("broken.umap", "other", "World"): "skipped",
         })
+        self.assertIn("saved empty", got["EmptyWave.uasset", "sound", "EmptyWave"]["reason"])
         self.assertIn("no readable payload", got["Bad.uasset", "sound", "Bad"]["reason"])
         self.assertTrue(got["Gun.uasset", "static_mesh", "Gun"]["weapon"])
         self.assertTrue(Path(got["Hero.uasset", "skeletal_mesh", "Hero"]["render"]).is_file())
@@ -628,6 +638,56 @@ class HelperTests(unittest.TestCase):
     def test_assign_ids_are_unique_and_stable(self) -> None:
         pairs = sweep.assign_ids([Path("/x/Mod"), Path("/y/Mod"), Path("/z/Pack.zip")], {"/y/Mod": "Mod-old"})
         self.assertEqual([sid for _, sid in pairs], ["Mod", "Mod-old", "Pack"])
+
+    def test_saved_empty_texture_notes_are_skipped_and_empty_u_maps_are_warns(self) -> None:
+        info = {"id": "u2", "game": "unreal2", "kind": "install"}
+        pkgs = [{
+            "path": "System/U2.u",
+            "status": "converted",
+            "notes": ["texture sp1_A00 is saved empty in the package (nothing to convert)."],
+            "contents": {"textures": ["sp1_A00"]},
+        }]
+        lists = {"System/U2.u": {"assets": {"Texture": ["sp1_A00"]}, "other": {}}}
+        rows = sweep.build_ledger(info, pkgs, lists, [], {}, [], {}, {}, [])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "skipped")
+        self.assertIn("saved empty", rows[0]["reason"])
+
+        judged = sweep.evaluate({
+            "finished": "2026-12-08",
+            "packages": [{"path": "System/ParticleRes/ArakBossFX.u", "status": "ok", "notes": []}],
+            "renders": [
+                {
+                    "package": "System/ParticleRes/ArakBossFX.u",
+                    "kind": "map",
+                    "asset": None,
+                    "error": "Error: ArakBossFX has no geometry (0 triangles), so there is nothing to render",
+                },
+                {
+                    "package": "System/ParticleRes/ArakBossFX.u",
+                    "kind": "map-inside",
+                    "asset": None,
+                    "error": "Error: ArakBossFX has no geometry (0 triangles), so there is nothing to render",
+                },
+            ],
+        })
+        self.assertEqual(judged["verdict"], "PASS (warnings)")
+        self.assertEqual(judged["fails"], [])
+        self.assertTrue(any("0 triangles" in w for w in judged["warns"]))
+
+        # Non-ParticleRes .u maps with 0 triangles must still fail so broken BSP isn't hidden.
+        non_particle = sweep.evaluate({
+            "finished": "2026-12-08",
+            "packages": [{"path": "System/SomeOther.u", "status": "ok", "notes": []}],
+            "renders": [{
+                "package": "System/SomeOther.u",
+                "kind": "map",
+                "asset": None,
+                "error": "Error: SomeOther has no geometry (0 triangles), so there is nothing to render",
+            }],
+        })
+        self.assertEqual(non_particle["verdict"], "FAIL")
+        self.assertEqual(len(non_particle["fails"]), 1)
 
 
 def _bytes(p: Path, data: bytes) -> Path:

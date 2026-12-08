@@ -589,7 +589,7 @@ mod tests {
 
     #[test]
     fn natural_patch_sort_orders_numeric_patches_after_base() {
-        let mut paks = vec![
+        let mut paks = [
             PathBuf::from("pakchunk0_10_P.pak"),
             PathBuf::from("pakchunk0_2_P.pak"),
             PathBuf::from("pakchunk0_1_P.pak"),
@@ -623,6 +623,6 @@ mod tests {
         let vfs = GameFiles::open(&[dir], Some(key)).unwrap();
         assert!(vfs.archive_count() >= 40);
         assert!(vfs.skipped.is_empty(), "{:?}", vfs.skipped);
-        assert_eq!(vfs.read("directory/nested.txt").unwrap().is_empty(), false);
+        assert!(!vfs.read("directory/nested.txt").unwrap().is_empty());
     }
 }

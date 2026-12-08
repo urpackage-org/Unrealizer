@@ -95,9 +95,8 @@ pub fn export_psa(skeleton: &IrSkeleton, animations: &[IrAnimSequence]) -> Resul
             .collect();
         for f in 0..frames {
             let t_sec = f as f32 / rate;
-            for b in 0..bone_count {
-                let bone = &skeleton.bones[b];
-                let (pos, quat) = match track_for[b] {
+            for (bone, &tr_opt) in skeleton.bones.iter().zip(&track_for) {
+                let (pos, quat) = match tr_opt {
                     Some(tr) => sample_track(tr, t_sec, bone.bind_translation, bone.bind_rotation),
                     None => (bone.bind_translation, bone.bind_rotation),
                 };

@@ -211,7 +211,7 @@ pub fn smooth_vertex_normals(mesh: &IrSkeletalMesh) -> Vec<[f32; 3]> {
     let mut welded: std::collections::HashMap<[i64; 3], [f32; 3]> =
         std::collections::HashMap::with_capacity(mesh.vertices.len());
     let mut fallback = vec![[0.0f32; 3]; mesh.vertices.len()];
-    for tri in mesh.indices.chunks_exact(3) {
+    for tri in mesh.indices.as_chunks::<3>().0 {
         let [a, b, c] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
         if a.max(b).max(c) >= mesh.vertices.len() {
             continue;

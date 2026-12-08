@@ -472,7 +472,7 @@ mod tests {
         push_le_i32(&mut le, 128);
         push_le_i32(&mut le, 500);
         push_le_i32(&mut le, 150); // ComponentMap count > 64
-        le.extend(std::iter::repeat(0u8).take(150 * 12));
+        le.extend(std::iter::repeat_n(0u8, 150 * 12));
         push_le_i32(&mut le, 0); // export_flags
         push_le_i32(&mut le, 0); // net_count
         le.extend_from_slice(&[0u8; 16]);

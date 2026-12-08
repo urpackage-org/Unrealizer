@@ -1661,11 +1661,13 @@ mod tests {
         assert!(ax[0] > 0.8 && ax[1] < -0.5 && ax[2] > 0.15);
     }
 
+    type LgemObjectSpec = (u32, u32, Vec<u8>, u32, u32, u32, u32);
+
     struct LgemBuilder {
         strings: Vec<String>,
         values: Vec<u32>,
         props: Vec<[u32; 4]>,
-        objects: Vec<(u32, u32, Vec<u8>, u32, u32, u32, u32)>,
+        objects: Vec<LgemObjectSpec>,
     }
 
     impl LgemBuilder {
@@ -1988,7 +1990,7 @@ mod tests {
             for v in [1.0f32, 1.0, 1.0] {
                 buf.extend_from_slice(&v.to_le_bytes());
             }
-            buf.extend_from_slice(&vec![0u8; BONE_RECORD_SIZE - 48]);
+            buf.extend_from_slice(&[0u8; BONE_RECORD_SIZE - 48]);
         };
         let rn = b.intern("Root");
         let cn = b.intern("Gun");
@@ -2034,7 +2036,7 @@ mod tests {
     #[test]
     fn rejects_invalid_or_truncated_lgem_and_i32_min_ref() {
         assert!(GolemFile::parse(b"NOT_LGEM").is_err());
-        assert!(GolemFile::parse(&[b'L', b'G', b'E', b'M']).is_err());
+        assert!(GolemFile::parse(b"LGEM").is_err());
         let mut huge_hdr = vec![0u8; HEADER_SIZE];
         huge_hdr[0..4].copy_from_slice(LGEM_MAGIC);
         huge_hdr[12..16].copy_from_slice(&0xffff_fff0u32.to_le_bytes());

@@ -434,7 +434,7 @@ impl ViewMesh {
             return;
         }
         let mut acc = vec![Vec3::ZERO; self.positions.len()];
-        for tri in self.indices.chunks_exact(3) {
+        for tri in self.indices.as_chunks::<3>().0 {
             let [a, b, c] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
             if a.max(b).max(c) >= self.positions.len() {
                 continue;

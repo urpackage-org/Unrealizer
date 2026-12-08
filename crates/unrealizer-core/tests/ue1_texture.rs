@@ -344,7 +344,7 @@ fn ue1_p8_ignores_junk_palette_alpha() {
     let texture = ue1::read_texture(&pkg, &data).expect("read texture");
     let mip = texture.base().unwrap();
     assert!(
-        mip.pixels.chunks_exact(4).all(|px| px[3] == 255),
+        mip.pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 255),
         "every texel opaque: {:?}",
         mip.pixels
     );
@@ -389,7 +389,12 @@ fn reads_ue1_dxt1_texture_into_ir() {
     assert_eq!(mip.width, 4);
     assert_eq!(mip.height, 4);
     // One opaque-red DXT1 block: every pixel is color0 expanded.
-    assert!(mip.pixels.chunks_exact(4).all(|px| px == [255, 0, 0, 255]));
+    assert!(mip
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|&px| px == [255, 0, 0, 255]));
 }
 
 #[test]
@@ -445,7 +450,12 @@ fn reads_ue1_dxt5_texture_using_ue1_format_codes() {
     let texture = ue1::read_texture(&pkg, &data).expect("read texture");
     let mip = texture.base().unwrap();
     assert_eq!((mip.width, mip.height), (4, 4));
-    assert!(mip.pixels.chunks_exact(4).all(|px| px == [255, 0, 0, 255]));
+    assert!(mip
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|&px| px == [255, 0, 0, 255]));
 }
 
 #[test]

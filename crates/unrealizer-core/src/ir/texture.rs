@@ -108,10 +108,12 @@ impl IrTexture {
     /// Only the base mip is kept.
     pub fn to_gltf_normal(&self) -> Option<IrTexture> {
         let base = self.base()?;
-        let two_channel = base.pixels.chunks_exact(4).all(|p| p[2] == 0);
+        let two_channel = base.pixels.as_chunks::<4>().0.iter().all(|p| p[2] == 0);
         let pixels = base
             .pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|p| {
                 let z = if two_channel {
                     let x = p[0] as f32 / 127.5 - 1.0;
@@ -144,7 +146,9 @@ impl IrTexture {
         let base = self.base()?;
         let pixels: Vec<u8> = base
             .pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|p| {
                 if red_mask {
                     [p[0], p[0], p[0], 255]
@@ -153,7 +157,12 @@ impl IrTexture {
                 }
             })
             .collect();
-        if !pixels.chunks_exact(4).any(|p| p[0].max(p[1]).max(p[2]) > 8) {
+        if !pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[0].max(p[1]).max(p[2]) > 8)
+        {
             return None;
         }
         let mut out = IrTexture::new(format!("{}_Glow", self.name));

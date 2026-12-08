@@ -51,7 +51,7 @@ fn bsp_triangles_face_along_surface_normals_in_gltf() {
     let mesh = &map.world;
     assert_eq!(mesh.indices.len() / 3, 37);
     let g = |v: [f32; 3]| [v[0], v[2], v[1]];
-    for t in mesh.indices.chunks_exact(3) {
+    for t in mesh.indices.as_chunks::<3>().0 {
         let [a, b, c] = [t[0], t[1], t[2]].map(|i| g(mesh.vertices[i as usize].position));
         let (u, w) = (
             [b[0] - a[0], b[1] - a[1], b[2] - a[2]],

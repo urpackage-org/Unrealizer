@@ -158,12 +158,12 @@ fn reads_real_ue1_p8_texture_from_male1skins() {
     // silently reads garbage indices or an all-zero palette).
     assert!(mip.pixels.iter().any(|&p| p != 0), "all-zero pixels");
     assert!(
-        mip.pixels.chunks_exact(4).any(|px| px[3] != 0),
+        mip.pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 0),
         "fully transparent"
     );
     let first = &mip.pixels[..4];
     assert!(
-        mip.pixels.chunks_exact(4).any(|px| px != first),
+        mip.pixels.as_chunks::<4>().0.iter().any(|px| px != first),
         "uniform image"
     );
 }

@@ -575,11 +575,14 @@ pub fn read_model_polys(
         && matches!(pkg.header.version, 88..=94)
         && matches!(pkg.header.licensee_version, 4..=14);
     let ut2003_pre = ue2 && pkg.header.version <= 109 && pkg.header.licensee_version == 25;
-    let u2_e3a_pf2 =
+    let u2_e3a_ue1 =
         pkg.header.generation == EngineGeneration::Ue1 && pkg.header.licensee_version >= 635;
-    let u2_e3a = u2_e3a_pf2 && pkg.header.version >= 83;
+    // Legend Unreal II kept a 4-byte `PolyFlags2` in `FBspSurf` through early UE2
+    // build `v110/lic=1331` (`System/ParticleRes/*.u`), removing it by `lic=1585`.
+    let u2_e3a_pf2 = u2_e3a_ue1 || (pkg.header.is_unreal2() && pkg.header.licensee_version <= 1331);
+    let u2_e3a = u2_e3a_ue1 && pkg.header.version >= 83;
     let u2_2000_surf = pkg.header.generation == EngineGeneration::Ue1
-        && !u2_e3a_pf2
+        && !u2_e3a_ue1
         && ((pkg.header.version == 68 && pkg.header.licensee_version >= 7)
             || (pkg.header.version == 69 && pkg.header.licensee_version >= 15));
     // Early UE2 nodes keep a dead 16-byte InclusiveSphereBound after
@@ -1641,5 +1644,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(polys_68[0].vertices[1], [12.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn unreal2_lic_1331_bsp_surf_skips_poly_flags2() {
+        let pkg = crate::package::Package::parse(&crate::package::build_minimal_ue1_package())
+            .expect("fixture parses");
+        let mut buf = Vec::new();
+        buf.push(0); // texture compact index 0
+        buf.extend_from_slice(&0x1122_3344u32.to_le_bytes()); // PolyFlags
+        buf.extend_from_slice(&0x5566_7788u32.to_le_bytes()); // PolyFlags2
+        buf.extend_from_slice(&[5, 6, 7, 8]); // p_base, v_normal, v_texture_u, v_texture_v
+        buf.extend_from_slice(&[0x80 | 1, 0]); // iBrushPoly (-1), Actor (0)
+        buf.extend_from_slice(&[0u8; 16 + 4]); // Plane(16) + LightMapScale(4)
+
+        let mut r = PkgReader::new(&buf, &pkg);
+        let surf = read_bsp_surf(
+            &mut r,
+            BspLayout {
+                ue2: true,
+                u2_e3a_pf2: true,
+                dead_sphere: true,
+                ..Default::default()
+            },
+        )
+        .expect("read_bsp_surf succeeds");
+        assert_eq!(surf.poly_flags, 0x1122_3344);
+        assert_eq!(
+            (
+                surf.p_base,
+                surf.v_normal,
+                surf.v_texture_u,
+                surf.v_texture_v
+            ),
+            (5, 6, 7, 8)
+        );
+        assert_eq!(r.pos(), buf.len() as u64);
     }
 }

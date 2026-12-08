@@ -570,13 +570,17 @@ pub(crate) fn read_indices(r: &mut BinaryReader, ctx: &Ctx) -> Result<Vec<u32>> 
     }
     Ok(if wide {
         bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
             .collect()
     } else {
         bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]) as u32)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c) as u32)
             .collect()
     })
 }

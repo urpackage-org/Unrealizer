@@ -174,8 +174,8 @@ fn parse_skeletal_mesh_with(
     let skeleton = read_ref_skeleton(&mut r, pkg)?;
     let animation_ref = read_object_ref(&mut r)?;
     let _skeletal_depth = r.read_i32()?;
-    let _weight_indices = read_weight_indices(&mut r)?;
-    let _bone_influences = read_legacy_bone_influences(&mut r)?;
+    read_weight_indices(&mut r)?;
+    read_legacy_bone_influences(&mut r)?;
     let _attach_aliases = read_fname_array(&mut r, pkg)?;
     let _attach_bone_names = read_fname_array(&mut r, pkg)?;
     let attach_coords = r.read_array_count()?;
@@ -329,14 +329,17 @@ fn read_u16_tlazy(r: &mut PkgReader<'_>) -> Result<Vec<u16>> {
     Ok(out)
 }
 
-/// Return `(texture_count, vec![(file_offset_of_texture_index, poly_flags, texture_index)])`
-/// for a UE2 `USkeletalMesh` export (used to patch `ucc make`'s zeroed
-/// `FMeshMaterial.TextureIndex` values back to `0..N-1`).
+/// Per-material slot offset record: `(file_offset_of_texture_index, poly_flags, texture_index)`.
+pub(super) type MaterialOffsets = Vec<(usize, u32, i32)>;
+
+/// Locate the `FMeshMaterial.TextureIndex` byte offsets inside a UE2
+/// `SkeletalMesh` (`(texture_count, MaterialOffsets)`), used to patch
+/// `ucc make`'s zeroed `FMeshMaterial.TextureIndex` values back to `0..N-1`.
 pub(super) fn skeletal_mesh_material_offsets(
     pkg: &Package,
     export: &ExportEntry,
     data: &[u8],
-) -> Result<(usize, Vec<(usize, u32, i32)>)> {
+) -> Result<(usize, MaterialOffsets)> {
     let SkeletalHeader {
         mut r, textures, ..
     } = read_skeletal_mesh_header(pkg, export, data)?;

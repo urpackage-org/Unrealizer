@@ -237,7 +237,7 @@ pub fn classify_alpha_texture(texture: &IrTexture) -> BlendMode {
     let mut min_a = u8::MAX;
     let mut visible = 0u64;
     let mut opaque = 0u64;
-    for px in mip.pixels.chunks_exact(4) {
+    for px in mip.pixels.as_chunks::<4>().0 {
         let a = px[3];
         if a < min_a {
             min_a = a;

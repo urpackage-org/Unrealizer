@@ -118,7 +118,7 @@ pub fn read_f32_value(r: &mut PkgReader<'_>, tag: &PropTag) -> Result<f32> {
     if !tag.is_type("FloatProperty") {
         return Err(bad_type(tag, "FloatProperty"));
     }
-    Ok(r.read_f32()?)
+    r.read_f32()
 }
 
 /// Read an `IntProperty` value.
@@ -126,7 +126,7 @@ pub fn read_i32_value(r: &mut PkgReader<'_>, tag: &PropTag) -> Result<i32> {
     if !tag.is_type("IntProperty") {
         return Err(bad_type(tag, "IntProperty"));
     }
-    Ok(r.read_i32()?)
+    r.read_i32()
 }
 
 /// A `BoolProperty` value is stored in the tag itself.
@@ -213,7 +213,7 @@ pub fn read_u8_array(r: &mut PkgReader<'_>) -> Result<Vec<u8>> {
 }
 
 fn ensure_count(count: i32) -> Result<usize> {
-    if count < 0 || count > 100_000_000 {
+    if !(0..=100_000_000).contains(&count) {
         return Err(ParseError::InvalidData {
             offset: 0,
             message: format!("implausible property array count {count}"),

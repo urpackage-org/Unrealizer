@@ -282,8 +282,10 @@ fn reads_ue2_textures_into_ir() {
         .base()
         .unwrap()
         .pixels
-        .chunks_exact(4)
-        .all(|px| px == [255, 0, 0, 255]));
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|&px| px == [255, 0, 0, 255]));
 
     // P8: indices [0,1,2,3] through the palette.
     let p8 = &textures[1];

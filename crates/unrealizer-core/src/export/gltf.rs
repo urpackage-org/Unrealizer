@@ -561,7 +561,7 @@ fn light_rotator_to_gltf_quat(rotation: [i32; 3]) -> [f32; 4] {
 
 /// An Unreal `FRotator` as a glTF-space quaternion `(x, y, z, w)`: the
 /// Unreal rotation matrix conjugated by the Y/Z axis swap.
-fn rotator_to_gltf_quat(rotation: [i32; 3]) -> [f32; 4] {
+pub(crate) fn rotator_to_gltf_quat(rotation: [i32; 3]) -> [f32; 4] {
     let rows = crate::ir::math::rotator_axes(rotation[0], rotation[1], rotation[2]);
     // Unreal column-vector matrix: M[r][c] = rows[c][r]. Swap Y/Z on both
     // sides (S M S) to get the glTF-space matrix.
@@ -623,7 +623,7 @@ fn transform_position(p: [f32; 3]) -> [f32; 3] {
     [p[0], p[2], p[1]].map(|v| v * UNREAL_TO_GLTF_SCALE)
 }
 
-fn transform_rotation(q: [f32; 4], conjugate_root: bool) -> [f32; 4] {
+pub(crate) fn transform_rotation(q: [f32; 4], conjugate_root: bool) -> [f32; 4] {
     let mut r = [q[0], q[2], q[1], q[3]]; // swap Y/Z
     if conjugate_root {
         r[0] = -r[0];

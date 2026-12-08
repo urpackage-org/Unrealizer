@@ -488,11 +488,6 @@ HUB_HTML_RULES: tuple[tuple[str, str, Any], ...] = (
         None,
     ),
     (
-        "channel blurb",
-        r"Unrealizer v(\d+\.\d+\.\d+) installers",
-        lambda v: f"Unrealizer v{v} installers",
-    ),
-    (
         "artifact URL",
         r"https://github\.com/urpackage-org/Unrealizer/releases/download/v(\d+\.\d+\.\d+)/unrealizer-(\d+\.\d+\.\d+)-",
         lambda v: f"https://github.com/urpackage-org/Unrealizer/releases/download/v{v}/unrealizer-{v}-",

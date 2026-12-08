@@ -365,7 +365,7 @@ pub fn load_posed(path: &Path, pose: &Pose) -> anyhow::Result<Model> {
             let base = mesh.positions.len() as u32;
             mesh.positions.extend(pos.iter().map(|p| gltf_to_print(*p)));
             any_uv |= uvs.is_some();
-            for tri in indices.chunks_exact(3) {
+            for tri in indices.as_chunks::<3>().0 {
                 if tri.iter().any(|&i| i as usize >= pos.len()) {
                     continue;
                 }
@@ -445,12 +445,16 @@ fn to_rgba(img: gltf::image::Data) -> Option<Arc<Image>> {
         Format::R8G8B8A8 => img.pixels,
         Format::R8G8B8 => img
             .pixels
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .flat_map(|p| [p[0], p[1], p[2], 255])
             .collect(),
         Format::R8G8 => img
             .pixels
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .flat_map(|p| [p[0], p[0], p[0], p[1]])
             .collect(),
         Format::R8 => img.pixels.iter().flat_map(|&p| [p, p, p, 255]).collect(),

@@ -587,10 +587,7 @@ fn texture_parameters(pkg: &Package, payload: &[u8]) -> Vec<(String, i32)> {
     };
     for _ in 0..count.clamp(0, 256) {
         let (mut name, mut value) = (String::new(), 0);
-        loop {
-            let Ok(Some(tag)) = props::read_tag(&mut r, pkg) else {
-                break;
-            };
+        while let Ok(Some(tag)) = props::read_tag(&mut r, pkg) {
             let start = r.pos();
             if tag.name == "ParameterName" {
                 name = props::read_fname_value(&mut r, pkg, &tag).unwrap_or_default();
@@ -617,10 +614,7 @@ fn vector_parameters(pkg: &Package, payload: &[u8]) -> Vec<(String, [f32; 4])> {
     };
     for _ in 0..count.clamp(0, 256) {
         let (mut name, mut value) = (String::new(), None);
-        loop {
-            let Ok(Some(tag)) = props::read_tag(&mut r, pkg) else {
-                break;
-            };
+        while let Ok(Some(tag)) = props::read_tag(&mut r, pkg) {
             let start = r.pos();
             if tag.name == "ParameterName" {
                 name = props::read_fname_value(&mut r, pkg, &tag).unwrap_or_default();
@@ -711,7 +705,9 @@ fn obj_array(pkg: &Package, payload: &[u8]) -> Vec<i32> {
     payload
         .get(4..)
         .unwrap_or_default()
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| {
             let raw = [c[0], c[1], c[2], c[3]];
             if pkg.reverse_bytes {

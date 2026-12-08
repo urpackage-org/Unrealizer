@@ -217,13 +217,17 @@ fn read_multisize_indices(r: &mut BinaryReader, ctx: &Ctx) -> Result<Vec<u32>> {
     let (_, _, bytes) = bulk_array(r)?;
     Ok(if size == 4 {
         bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
             .collect()
     } else {
         bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]) as u32)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c) as u32)
             .collect()
     })
 }
@@ -577,8 +581,10 @@ fn read_skin_weights(r: &mut BinaryReader, ctx: &Ctx) -> Result<Vec<Vec<(u16, f3
         r.skip(4)?; // NumVertices
         let lookup = if lstrip[0] & 2 == 0 {
             let (_, _, l) = bulk_array(r)?;
-            l.chunks_exact(4)
-                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            l.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| u32::from_le_bytes(c))
                 .collect()
         } else {
             Vec::new()

@@ -1019,13 +1019,13 @@ fn bake_ue3_terrain_layers(
                 let tx = ((u.rem_euclid(1.0) * tw as f32) as usize).min(tw - 1);
                 let ty = ((v.rem_euclid(1.0) * th as f32) as usize).min(th - 1);
                 let o = (ty * tw + tx) * 4;
-                for c in 0..3 {
-                    color[c] += (t.pixels[o + c] as f32 - color[c]) * a;
+                for (c, slot) in color.iter_mut().enumerate() {
+                    *slot += (t.pixels[o + c] as f32 - *slot) * a;
                 }
             }
             let o = (j * bw + i) * 4;
-            for c in 0..3 {
-                pixels[o + c] = color[c].round().clamp(0.0, 255.0) as u8;
+            for (c, &val) in color.iter().enumerate() {
+                pixels[o + c] = val.round().clamp(0.0, 255.0) as u8;
             }
             pixels[o + 3] = 255;
         }
@@ -1303,8 +1303,9 @@ fn load_ue3_map(
     let world = build_ue3_world(&level.bsp, pkg, data, search, &mut slots, &mut report);
     let terrains = build_ue3_terrains(pkg, data, search, &mut slots, &mut report);
 
+    type MeshOverrideKey = (i32, Vec<(u32, i32)>);
     let mut placed_meshes = Vec::new();
-    let mut mesh_index: HashMap<(i32, Vec<(u32, i32)>), Option<usize>> = HashMap::new();
+    let mut mesh_index: HashMap<MeshOverrideKey, Option<usize>> = HashMap::new();
     let mut actors = Vec::with_capacity(level.actors.len());
     let mut missing = 0usize;
 
@@ -2009,12 +2010,14 @@ fn bake_terrain_layers(
             if *aw == 0 || *ah == 0 {
                 return None;
             }
-            let constant_alpha = px.chunks_exact(4).all(|p| p[3] == px[3]);
+            let constant_alpha = px.as_chunks::<4>().0.iter().all(|p| p[3] == px[3]);
             let channel = if constant_alpha { 0 } else { 3 };
             Some((
                 *aw,
                 *ah,
-                px.chunks_exact(4)
+                px.as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|p| p[channel] as f32 / 255.0)
                     .collect(),
             ))
@@ -2084,13 +2087,13 @@ fn bake_terrain_layers(
                 let tx = ((u.rem_euclid(1.0) * tw as f32) as usize).min(tw - 1);
                 let ty = ((v.rem_euclid(1.0) * th as f32) as usize).min(th - 1);
                 let o = (ty * tw + tx) * 4;
-                for c in 0..3 {
-                    color[c] += (t.pixels[o + c] as f32 - color[c]) * a;
+                for (c, slot) in color.iter_mut().enumerate() {
+                    *slot += (t.pixels[o + c] as f32 - *slot) * a;
                 }
             }
             let o = (j * bw + i) * 4;
-            for c in 0..3 {
-                pixels[o + c] = color[c].round().clamp(0.0, 255.0) as u8;
+            for (c, &val) in color.iter().enumerate() {
+                pixels[o + c] = val.round().clamp(0.0, 255.0) as u8;
             }
             pixels[o + 3] = 255;
         }
@@ -2350,7 +2353,7 @@ fn bake_legacy_mesh_placement(mesh: &mut IrSkeletalMesh) {
         }
     }
     if scale[0] * scale[1] * scale[2] < 0.0 {
-        for tri in mesh.indices.chunks_exact_mut(3) {
+        for tri in mesh.indices.as_chunks_mut::<3>().0 {
             tri.swap(1, 2);
         }
     }
@@ -2548,8 +2551,58 @@ pub fn default_search_dirs(map_path: &Path, extra: &[PathBuf]) -> Vec<PathBuf> {
     dirs
 }
 
-/// The map's own folder, its sibling game folders and any `Cooked*` tree,
-/// appended to `dirs`.
+/// Walk `root` and its subdirectories (skipping hidden and [`NON_PACKAGE_DIRS`]
+/// folders, capped at [`SEARCH_DIR_BUDGET`] directories) and append unseen
+/// folders to `dirs`.
+fn push_subdir_tree(root: &Path, dirs: &mut Vec<PathBuf>) {
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        if visited >= SEARCH_DIR_BUDGET {
+            break;
+        }
+        visited += 1;
+        if !dirs.contains(&dir) {
+            dirs.push(dir.clone());
+        }
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            let mut sub: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                            !n.starts_with('.')
+                                && !NON_PACKAGE_DIRS.iter().any(|s| s.eq_ignore_ascii_case(n))
+                        })
+                })
+                .collect();
+            sub.sort();
+            stack.extend(sub.into_iter().rev());
+        }
+    }
+}
+
+/// Find a child directory matching `target` (ASCII case-insensitive).
+fn find_child_dir_ci(parent: &Path, target: &str) -> Option<PathBuf> {
+    let exact = parent.join(target);
+    if exact.is_dir() {
+        return Some(exact);
+    }
+    std::fs::read_dir(parent)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(target))
+        })
+}
+
+/// The map's own folder, its sibling game folders, any `Cooked*` tree, and any
+/// `Content/` (+ sibling `Engine/Content/`) tree, appended to `dirs`.
 fn local_search_dirs(map_path: &Path, maps_dir: &Path, mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
     dirs.push(maps_dir.to_path_buf());
     // The game folders next to `Maps/` (any letter case, as UT2004 uses
@@ -2576,8 +2629,8 @@ fn local_search_dirs(map_path: &Path, maps_dir: &Path, mut dirs: Vec<PathBuf>) -
         found.sort();
         dirs.extend(found);
     }
-    // UE3 cooked content: every folder under the `Cooked*` ancestor
-    // (`CookedPC/Environments`, `CookedPC/Characters`, ...).
+    // UE3 cooked content: keep the original unbounded walk across every folder
+    // under the `Cooked*` ancestor (`CookedPC/Environments`, `CookedPC/Characters`, ...).
     if let Some(cooked) = map_path.ancestors().find(|a| {
         a.file_name()
             .and_then(|n| n.to_str())
@@ -2596,6 +2649,39 @@ fn local_search_dirs(map_path: &Path, maps_dir: &Path, mut dirs: Vec<PathBuf>) -
                     .collect();
                 sub.sort();
                 stack.extend(sub.into_iter().rev());
+            }
+        }
+    }
+    // UDK / UE3 uncooked layouts: every folder under the map's `Content`
+    // ancestor (`UDKGame/Content/...` or `Engine/Content/...`), plus the
+    // sibling `Engine/Content` tree so game maps resolve stock Engine packages.
+    if let Some(content) = map_path.ancestors().find(|a| {
+        a.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("content"))
+    }) {
+        push_subdir_tree(content, &mut dirs);
+        let direct_root = content
+            .parent()
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+        let fallback_root = if direct_root.is_none() {
+            content
+                .canonicalize()
+                .ok()
+                .map(crate::games::strip_verbatim_prefix)
+                .and_then(|abs| abs.parent().and_then(Path::parent).map(Path::to_path_buf))
+        } else {
+            None
+        };
+        if let Some(install_root) = direct_root.or(fallback_root) {
+            if let Some(engine_dir) = find_child_dir_ci(&install_root, "Engine") {
+                if let Some(engine_content) = find_child_dir_ci(&engine_dir, "Content") {
+                    if engine_content != content {
+                        push_subdir_tree(&engine_content, &mut dirs);
+                    }
+                }
             }
         }
     }
@@ -2642,6 +2728,41 @@ mod tests {
         assert_eq!(
             find_package_file(&dirs, "b"),
             Some(root.join("Mod/StaticMeshes/B.usx"))
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn udk_local_search_dirs_include_content_and_sibling_engine_content() {
+        let root = std::env::temp_dir().join(format!(
+            "unrealizer-udk-search-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let map_path = root.join("UDKGame/Content/Maps/Mobile/EpicCitadel.udk");
+        let env_dir = root.join("UDKGame/Content/Mobile/Environments");
+        let eng_dir = root.join("Engine/Content");
+        std::fs::create_dir_all(map_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&env_dir).unwrap();
+        std::fs::create_dir_all(&eng_dir).unwrap();
+        std::fs::write(&map_path, b"").unwrap();
+        std::fs::write(env_dir.join("CastleArena_Assets.upk"), b"").unwrap();
+        std::fs::write(eng_dir.join("EngineMeshes.upk"), b"").unwrap();
+
+        let dirs = default_search_dirs(&map_path, &[]);
+        assert!(
+            dirs.contains(&env_dir),
+            "missing UDKGame Content subdir: {dirs:?}"
+        );
+        assert!(dirs.contains(&eng_dir), "missing Engine/Content: {dirs:?}");
+        assert_eq!(
+            find_package_file(&dirs, "CastleArena_Assets"),
+            Some(env_dir.join("CastleArena_Assets.upk"))
+        );
+        assert_eq!(
+            find_package_file(&dirs, "EngineMeshes"),
+            Some(eng_dir.join("EngineMeshes.upk"))
         );
         let _ = std::fs::remove_dir_all(root);
     }

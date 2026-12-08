@@ -57,6 +57,39 @@ pub fn using_game() -> bool {
     matches!(SOURCE.get(), Some((Some(_), _)))
 }
 
+/// Whether `path` should route through the UE4/UE5 `.umap` loader.
+/// Peeks only the first 8 bytes on disk (`PACKAGE_FILE_TAG` + signed version
+/// word): UE1–UE3 packages always start with a non-negative package version,
+/// even if the rest of the package is corrupt, whereas UE4/UE5 start with a
+/// negative `LegacyFileVersion`. Avoids reading huge `.umap` files twice.
+pub(crate) fn is_ue45_umap(path: &Path) -> bool {
+    if !path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("umap"))
+    {
+        return false;
+    }
+    if path.is_file() {
+        use std::io::Read;
+        const TAG: u32 = unrealizer_core::package::PACKAGE_FILE_TAG;
+        if let Ok(mut file) = std::fs::File::open(path) {
+            let mut head = [0u8; 8];
+            if file.read_exact(&mut head).is_ok() {
+                let tag = u32::from_le_bytes(head[0..4].try_into().unwrap());
+                if tag == TAG && i32::from_le_bytes(head[4..8].try_into().unwrap()) >= 0 {
+                    return false;
+                }
+                if tag.swap_bytes() == TAG
+                    && i32::from_be_bytes(head[4..8].try_into().unwrap()) >= 0
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 pub fn content_root_for(source: &Path) -> Option<PathBuf> {
     if using_game() {
         return None;
@@ -721,4 +754,64 @@ pub fn convert_map(source: &Path, output: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_ue3_v868_package() -> Vec<u8> {
+        let mut w = Vec::new();
+        w.extend_from_slice(&0x9E2A_83C1u32.to_le_bytes()); // PACKAGE_FILE_TAG
+        w.extend_from_slice(&868u32.to_le_bytes()); // UDK version
+        w.extend_from_slice(&49i32.to_le_bytes()); // HeadersSize
+        w.extend_from_slice(&5i32.to_le_bytes()); // FolderName len
+        w.extend_from_slice(b"None\0");
+        w.extend_from_slice(&0u32.to_le_bytes()); // PackageFlags
+        for _ in 0..3 {
+            w.extend_from_slice(&0i32.to_le_bytes()); // count = 0
+            w.extend_from_slice(&49i32.to_le_bytes()); // offset
+        }
+        w
+    }
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn udk_ue3_umap_is_not_treated_as_ue45() {
+        let dir = std::env::temp_dir().join(format!(
+            "unrealizer-umap-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TempDirGuard(dir.clone());
+
+        let ue3_umap = dir.join("Template_Afternoon.umap");
+        std::fs::write(&ue3_umap, minimal_ue3_v868_package()).unwrap();
+        assert!(
+            !is_ue45_umap(&ue3_umap),
+            "UE3 v868 .umap routes to legacy loader"
+        );
+
+        // Even an 8-byte truncated/corrupt UE3 header stays on the legacy path.
+        let corrupt_ue3 = dir.join("Corrupt_UE3.umap");
+        std::fs::write(&corrupt_ue3, &minimal_ue3_v868_package()[..8]).unwrap();
+        assert!(!is_ue45_umap(&corrupt_ue3));
+
+        // Valid UE4 header: PACKAGE_FILE_TAG + LegacyFileVersion = -7.
+        let ue4_umap = dir.join("Example_Map.umap");
+        let mut ue4_head = Vec::new();
+        ue4_head.extend_from_slice(&unrealizer_core::package::PACKAGE_FILE_TAG.to_le_bytes());
+        ue4_head.extend_from_slice(&(-7i32).to_le_bytes());
+        std::fs::write(&ue4_umap, ue4_head).unwrap();
+        assert!(is_ue45_umap(&ue4_umap), "UE4 .umap routes to ue45 loader");
+        assert!(!is_ue45_umap(&dir.join("ExampleMap.udk")));
+    }
 }

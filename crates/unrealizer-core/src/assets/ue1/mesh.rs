@@ -478,7 +478,7 @@ pub(super) fn read_mesh_base(r: &mut PkgReader<'_>, pkg: &Package, lod: bool) ->
             && frame_verts > 0
             && (anim_frames - 1)
                 .checked_mul(old)
-                .map_or(true, |last_base| last_base >= base.verts.len())
+                .is_none_or(|last_base| last_base >= base.verts.len())
         {
             return Err(ParseError::InvalidData {
                 offset: r.pos(),
@@ -490,10 +490,8 @@ pub(super) fn read_mesh_base(r: &mut PkgReader<'_>, pkg: &Package, lod: bool) ->
         }
         let mut remapped = Vec::with_capacity(total.min(65_536));
         for frame in 0..anim_frames {
-            for k in 0..frame_verts {
-                let src = frame
-                    .saturating_mul(old)
-                    .saturating_add(remap_anim_verts[k] as usize);
+            for &remap in remap_anim_verts.iter().take(frame_verts) {
+                let src = frame.saturating_mul(old).saturating_add(remap as usize);
                 remapped.push(*base.verts.get(src).ok_or_else(|| ParseError::InvalidData {
                     offset: r.pos(),
                     message: format!("RemapAnimVerts index {src} out of range"),

@@ -921,7 +921,7 @@ pub fn apply_pose(scene: &mut Scene, choice: &PoseChoice) -> anyhow::Result<Opti
 /// Highest floor under `p` (straight down), from a map mesh in world space.
 fn floor_below(map: &ViewMesh, p: Vec3) -> Option<f32> {
     let mut best: Option<f32> = None;
-    for tri in map.indices.chunks_exact(3) {
+    for tri in map.indices.as_chunks::<3>().0 {
         let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| {
             map.positions
                 .get(i as usize)

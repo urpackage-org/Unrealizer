@@ -551,14 +551,10 @@ pub fn build_landscape_mesh(tile: &LandscapeTile, heightmap: &IrTexture) -> Opti
     if !(1..=255).contains(&sub_quads) || !(1..=4).contains(&num_subs) {
         return None;
     }
-    let Some(mip) = heightmap.mips.first() else {
-        return None;
-    };
+    let mip = heightmap.mips.first()?;
     let w = mip.width as usize;
     let h = mip.height as usize;
-    let Some(pixel_bytes) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else {
-        return None;
-    };
+    let pixel_bytes = w.checked_mul(h).and_then(|n| n.checked_mul(4))?;
     if w == 0 || h == 0 || mip.pixels.len() < pixel_bytes {
         return None;
     }
@@ -816,9 +812,9 @@ mod tests {
             let mut a = IrActor::new("a", "c");
             to_actor(&x, &mut a);
             let back = rotator_axes(a.rotation[0], a.rotation[1], a.rotation[2]);
-            for i in 0..3 {
-                for j in 0..3 {
-                    assert!((back[i][j] * 2.0 - x.axes[i][j]).abs() < 1e-3);
+            for (back_row, x_row) in back.iter().zip(x.axes) {
+                for (&b, &want) in back_row.iter().zip(&x_row) {
+                    assert!((b * 2.0 - want).abs() < 1e-3);
                 }
             }
             assert!((a.draw_scale3d[0] - 2.0).abs() < 1e-4);
@@ -1258,7 +1254,7 @@ mod tests {
         assert_eq!(lvl.landscapes[0].heightmap_export, Some(5));
 
         // Verify landscape heightmap reconstruction: 3x3 grid, center pixel raised by +128 units (raw16 = 32768 + 16384 = 49152 = 0xC000)
-        let mut rgba = vec![128u8, 0, 128, 128].repeat(9);
+        let mut rgba = [128u8, 0, 128, 128].repeat(9);
         rgba[4 * 4] = 0xC0;
         rgba[4 * 4 + 1] = 0x00;
         let mut tex = IrTexture::new("HM");

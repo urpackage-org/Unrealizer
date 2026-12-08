@@ -68,7 +68,9 @@ fn read_fstring_body(r: &mut BinaryReader, offset: u64, count: i32) -> Result<St
             })?;
         let bytes = r.read_bytes(byte_len)?;
         let mut units: Vec<u16> = bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| match r.endianness() {
                 Endianness::Little => u16::from_le_bytes([pair[0], pair[1]]),
                 Endianness::Big => u16::from_be_bytes([pair[0], pair[1]]),
@@ -213,7 +215,7 @@ fn from_utf16_lossy_with_detailed_surrogates(units: &[u16]) -> String {
     let mut i = 0;
     while i < len {
         let unit = units[i];
-        if unit < 0xD800 || unit > 0xDFFF {
+        if !(0xD800..=0xDFFF).contains(&unit) {
             // Normal BMP code point.
             if let Some(Ok(c)) = char::decode_utf16([unit]).next() {
                 out.push(c);
@@ -221,11 +223,11 @@ fn from_utf16_lossy_with_detailed_surrogates(units: &[u16]) -> String {
             i += 1;
             continue;
         }
-        if unit >= 0xD800 && unit <= 0xDBFF {
+        if (0xD800..=0xDBFF).contains(&unit) {
             // High surrogate: expect a following low surrogate.
             if i + 1 < len {
                 let low = units[i + 1];
-                if low >= 0xDC00 && low <= 0xDFFF {
+                if (0xDC00..=0xDFFF).contains(&low) {
                     let cp = 0x10000 + (((unit as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
                     if let Some(c) = char::from_u32(cp) {
                         out.push(c);
@@ -247,7 +249,6 @@ fn from_utf16_lossy_with_detailed_surrogates(units: &[u16]) -> String {
 }
 
 #[cfg(test)]
-
 mod tests {
     use super::*;
 

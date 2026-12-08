@@ -504,7 +504,7 @@ fn build_package() -> Vec<u8> {
         u32(&mut exports, 0); // object flags (u64)
         u32(&mut exports, 0);
         i32(&mut exports, size as i32); // serial size
-        i32(&mut exports, offset as i32); // serial offset
+        i32(&mut exports, offset); // serial offset
         u32(&mut exports, 0); // ExportFlags
         i32(&mut exports, 0); // NetObjectCount
         exports.extend_from_slice(&[0u8; 16]); // Guid
@@ -513,11 +513,9 @@ fn build_package() -> Vec<u8> {
 
     let mut out = h;
     out[name_count_pos..name_count_pos + 4].copy_from_slice(&(n.list.len() as i32).to_le_bytes());
-    out[name_offset_pos..name_offset_pos + 4].copy_from_slice(&(name_offset as u32).to_le_bytes());
-    out[export_offset_pos..export_offset_pos + 4]
-        .copy_from_slice(&(export_offset as u32).to_le_bytes());
-    out[import_offset_pos..import_offset_pos + 4]
-        .copy_from_slice(&(import_offset as u32).to_le_bytes());
+    out[name_offset_pos..name_offset_pos + 4].copy_from_slice(&name_offset.to_le_bytes());
+    out[export_offset_pos..export_offset_pos + 4].copy_from_slice(&export_offset.to_le_bytes());
+    out[import_offset_pos..import_offset_pos + 4].copy_from_slice(&import_offset.to_le_bytes());
 
     out.extend_from_slice(&imports);
     out.extend_from_slice(&name_table);

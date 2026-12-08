@@ -351,7 +351,7 @@ pub fn read_lazy_count(r: &mut PkgReader<'_>) -> Result<i32> {
 /// Validate an array count and return it as `usize` (rejecting negative or
 /// implausibly large counts on malformed input).
 pub fn ensure_count(count: i32, what: &str) -> Result<usize> {
-    if count < 0 || count > 100_000_000 {
+    if !(0..=100_000_000).contains(&count) {
         return Err(ParseError::InvalidData {
             offset: 0,
             message: format!("implausible {what} array count {count}"),
@@ -563,7 +563,9 @@ pub fn read_property_list_ue12(r: &mut PkgReader<'_>, pkg: &Package) -> Result<V
 /// `struct_arrays` (arrays of tagged-list structs, e.g. StaticMesh
 /// `Materials`) are read by walking their elements, as are UE2 struct values
 /// (both only from v118 on, where structs other than Vector/Rotator/Color
-/// are tagged lists; older saves and UT2003 pre-release v119/25 write them binary).
+/// are tagged lists; older saves, UT2003 pre-release v119/25, and UC1 Xbox
+/// `v119/lic=28..=30` write struct array elements natively as `u8 flag +
+/// CompactIndex` instead of tagged lists).
 ///
 /// The engine never uses a known property's `DataSize`, and UE2 writes it
 /// too small for containers of tagged lists: `FPropertyTag` counts the
@@ -584,6 +586,9 @@ pub fn read_property_list_ue12_struct_arrays(
         && pkg.header.version >= 118
         && !is_ut2003_prerelease
         && !int32_indices;
+    // UC1 Xbox (v119/lic=28..=30) stores struct-array elements natively
+    // (`u8 flag + CompactIndex`), while standalone structs stay tagged lists.
+    let tagged_struct_arrays = tagged_structs && !pkg.header.uses_uc1_names();
     let legacy_uobj = is_ue1_legacy_uobject(pkg);
     let post_none_pg = has_ue1_post_none_parent_group(pkg);
     let mut props = Vec::new();
@@ -631,7 +636,7 @@ pub fn read_property_list_ue12_struct_arrays(
             && tagged_structs
             && !matches!(struct_name.as_deref(), Some("Vector" | "Rotator" | "Color"));
         let struct_array = type_id == PROP_ARRAY
-            && tagged_structs
+            && tagged_struct_arrays
             && struct_arrays.iter().any(|n| n.eq_ignore_ascii_case(&name));
         let (value, bool_value) = if type_id == PROP_BOOL {
             (Vec::new(), is_array)
@@ -1016,5 +1021,38 @@ mod tests {
         let mut r = PkgReader::new(&bytes, &p55);
         skip_property_list(&mut r, &p55).unwrap();
         assert_eq!(r.read_u8().unwrap(), 0xCC);
+    }
+
+    #[test]
+    fn uc1_keeps_tagged_walk_for_standalone_structs_while_skipping_struct_arrays() {
+        let mut uc1 = pkg(EngineGeneration::Ue2, 119);
+        uc1.header.licensee_version = 30;
+        uc1.names = ["None", "CustomBox", "CustomStruct", "InnerRef"]
+            .into_iter()
+            .map(|s| crate::package::NameTableEntry {
+                name: s.into(),
+                ..Default::default()
+            })
+            .collect();
+        // CustomBox (name=1), StructProperty (info = 0x5A: size_type=5, Struct=10),
+        // struct_name = CustomStruct (2), bogus DataSize = 1 (UE2 short count),
+        // tagged list: InnerRef(3), IntProperty(info=0x22: size=4, int=2), [42, 0, 0, 0],
+        // inner None(0), outer None(0), sentinel 0xDD.
+        let bytes = [
+            1u8,  // name = CustomBox
+            0x5A, // array=0, size_type=5 (u8), type=PROP_STRUCT(10)
+            2u8,  // struct_name = CustomStruct
+            1u8,  // bogus DataSize = 1 (smaller than actual 7-byte tagged inner list)
+            3u8,  // inner name = InnerRef
+            0x22, // size_type=2 (4B), PROP_INT(2)
+            42u8, 0u8, 0u8, 0u8, // int32 = 42
+            0u8, // inner None
+            0u8, // outer None
+            0xDD,
+        ];
+        let mut r = PkgReader::new(&bytes, &uc1);
+        let props = read_property_list_ue12_struct_arrays(&mut r, &uc1, &["Materials"]).unwrap();
+        assert_eq!(props.len(), 1);
+        assert_eq!(r.read_u8().unwrap(), 0xDD);
     }
 }

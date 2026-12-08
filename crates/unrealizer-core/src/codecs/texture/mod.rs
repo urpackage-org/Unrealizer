@@ -11,6 +11,7 @@
 //!   strings). Uncompressed formats are handled here; block-compressed
 //!   formats (BC1-7, ETC, ASTC, PVRTC) go to `block`.
 
+pub mod bc6h;
 pub mod block;
 pub mod dxt;
 pub mod format;
@@ -200,7 +201,12 @@ fn decode_uncompressed(
         });
     }
     let mut out = vec![0u8; expected];
-    for (src, dst) in data.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+    for (src, dst) in data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<4>().0)
+    {
         for (i, &ch) in channel_order.iter().enumerate() {
             dst[i] = src[ch];
         }
@@ -241,7 +247,7 @@ fn decode_float_rgba(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
     let (pixel_count, needed) =
         checked_byte_len(width as usize, height as usize, 8, data.len(), "FloatRGBA")?;
     let mut has_hdr = false;
-    for px in data[..needed].chunks_exact(8) {
+    for px in data[..needed].as_chunks::<8>().0 {
         for ch in 0..3 {
             let v = f16_to_f32(u16::from_le_bytes([px[ch * 2], px[ch * 2 + 1]]));
             if v.is_finite() && v > 1.0 {
@@ -254,7 +260,7 @@ fn decode_float_rgba(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
         }
     }
     let mut out = Vec::with_capacity(pixel_count * 4);
-    for px in data[..needed].chunks_exact(8) {
+    for px in data[..needed].as_chunks::<8>().0 {
         for ch in 0..3 {
             let v = f16_to_f32(u16::from_le_bytes([px[ch * 2], px[ch * 2 + 1]]));
             let mapped = if v.is_nan() || v <= 0.0 {
@@ -305,7 +311,7 @@ fn decode_rgb8(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
         });
     }
     let mut rgba = Vec::with_capacity(pixel_count * 4);
-    for px in data[..needed].chunks_exact(3) {
+    for px in data[..needed].as_chunks::<3>().0 {
         rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
     }
     Ok(rgba)
@@ -330,7 +336,7 @@ fn decode_rgba8(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
         });
     }
     let mut rgba = Vec::with_capacity(needed);
-    for px in data[..needed].chunks_exact(4) {
+    for px in data[..needed].as_chunks::<4>().0 {
         rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
     }
     Ok(rgba)
@@ -362,7 +368,7 @@ fn decode_l8(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
 fn decode_g16(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
     let (pixel_count, needed) = checked_byte_len(width, height, 2, data.len(), "G16")?;
     let mut rgba = Vec::with_capacity(pixel_count * 4);
-    for pair in data[..needed].chunks_exact(2) {
+    for pair in data[..needed].as_chunks::<2>().0 {
         let g = (u16::from_le_bytes([pair[0], pair[1]]) >> 8) as u8;
         rgba.extend_from_slice(&[g, g, g, 255]);
     }
@@ -409,7 +415,7 @@ fn decode_a8(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
 fn decode_v8u8(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
     let (pixel_count, needed) = checked_byte_len(width, height, 2, data.len(), "V8U8")?;
     let mut rgba = Vec::with_capacity(pixel_count * 4);
-    for px in data[..needed].chunks_exact(2) {
+    for px in data[..needed].as_chunks::<2>().0 {
         let u = ((px[0] as i8) as i16 + 128) as u8;
         let v = ((px[1] as i8) as i16 + 128) as u8;
         rgba.extend_from_slice(&[u, v, 255, 255]);
@@ -421,7 +427,7 @@ fn decode_v8u8(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
 fn decode_l6v5u5(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
     let (pixel_count, needed) = checked_byte_len(width, height, 2, data.len(), "L6V5U5")?;
     let mut rgba = Vec::with_capacity(pixel_count * 4);
-    for pair in data[..needed].chunks_exact(2) {
+    for pair in data[..needed].as_chunks::<2>().0 {
         let w = u16::from_le_bytes([pair[0], pair[1]]);
         let u5 = ((w as i16) << 11) >> 11;
         let v5 = (((w >> 5) as i16) << 11) >> 11;
@@ -438,7 +444,7 @@ fn decode_l6v5u5(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
 fn decode_v16u16(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
     let (pixel_count, needed) = checked_byte_len(width, height, 4, data.len(), "V16U16")?;
     let mut rgba = Vec::with_capacity(pixel_count * 4);
-    for quad in data[..needed].chunks_exact(4) {
+    for quad in data[..needed].as_chunks::<4>().0 {
         let u = i16::from_le_bytes([quad[0], quad[1]]);
         let v = i16::from_le_bytes([quad[2], quad[3]]);
         let r = ((u >> 8) + 128) as u8;
@@ -452,7 +458,7 @@ fn decode_v16u16(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
 fn decode_r5g6b5(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
     let (pixel_count, needed) = checked_byte_len(width, height, 2, data.len(), "R5G6B5")?;
     let mut rgba = Vec::with_capacity(pixel_count * 4);
-    for pair in data[..needed].chunks_exact(2) {
+    for pair in data[..needed].as_chunks::<2>().0 {
         let w = u16::from_le_bytes([pair[0], pair[1]]);
         let r = (((w >> 11) & 0x1F) as u32 * 255 / 31) as u8;
         let g = (((w >> 5) & 0x3F) as u32 * 255 / 63) as u8;

@@ -356,7 +356,7 @@ fn mesh_box(mesh: &IrSkeletalMesh, keep: impl Fn(usize) -> bool) -> Option<(V3, 
     let mut lo = [f32::MAX; 3];
     let mut hi = [f32::MIN; 3];
     let mut any = false;
-    for (t, tri) in mesh.indices.chunks_exact(3).enumerate() {
+    for (t, tri) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
         if !keep(t) {
             continue;
         }
@@ -385,7 +385,7 @@ fn non_hands_vertices(mesh: &IrSkeletalMesh, tri_hint: &[Option<WeaponPart>]) ->
     let not_hands = |t: usize| tri_hint.get(t).copied().flatten() != Some(WeaponPart::Hands);
     let mut out = Vec::new();
     let mut seen = vec![false; mesh.vertices.len()];
-    for (t, tri) in mesh.indices.chunks_exact(3).enumerate() {
+    for (t, tri) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
         if !not_hands(t) {
             continue;
         }
@@ -504,12 +504,9 @@ pub fn detect_frame_with_rear(
                 // forward or a rear-weighted mesh lacks a grip-pivot bias.
                 if lo[a] <= 0.0 && hi[a] >= 0.0 && zero_t < 0.38 {
                     true
-                } else if (lo[a] <= 0.0 && hi[a] >= 0.0 && zero_t > 0.62 && ap > an * 2.0)
-                    || (an < ap * 0.25 && !(lo[a] <= 0.0 && hi[a] >= 0.0 && zero_t < 0.38))
-                {
-                    false
                 } else {
-                    true
+                    !((lo[a] <= 0.0 && hi[a] >= 0.0 && zero_t > 0.62 && ap > an * 2.0)
+                        || (an < ap * 0.25 && !(lo[a] <= 0.0 && hi[a] >= 0.0 && zero_t < 0.38)))
                 }
             } else if ap < an * 0.45 {
                 true
@@ -537,7 +534,7 @@ pub fn detect_frame_with_rear(
         up,
         extent: FrameBox::empty(),
     };
-    for (t, tri) in mesh.indices.chunks_exact(3).enumerate() {
+    for (t, tri) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
         if !not_hands(t) {
             continue;
         }
@@ -564,7 +561,9 @@ pub fn triangle_bone_parts(
     bones: &[Option<WeaponPart>],
 ) -> Vec<Option<WeaponPart>> {
     mesh.indices
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .map(|tri| {
             let mut weight: BTreeMap<Option<WeaponPart>, f32> = BTreeMap::new();
             for &vi in tri {
@@ -592,7 +591,9 @@ pub fn triangle_parts(
     rule: &SplitRule,
 ) -> Vec<WeaponPart> {
     mesh.indices
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .enumerate()
         .map(|(t, tri)| {
             if let Some(p) = bone_hint.get(t).copied().flatten() {
@@ -617,7 +618,7 @@ pub fn part_boxes(
     parts: &[WeaponPart],
 ) -> BTreeMap<WeaponPart, FrameBox> {
     let mut boxes: BTreeMap<WeaponPart, FrameBox> = BTreeMap::new();
-    for (t, tri) in mesh.indices.chunks_exact(3).enumerate() {
+    for (t, tri) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
         let Some(&part) = parts.get(t) else { continue };
         let b = boxes.entry(part).or_insert_with(FrameBox::empty);
         for &vi in tri {
@@ -678,7 +679,7 @@ fn dense_cut_t(
     let mut tri_min_t = [f32::MAX; BINS];
     let mut tri_max_t = [f32::MIN; BINS];
     let mut total = 0usize;
-    for (t, tri) in mesh.indices.chunks_exact(3).enumerate() {
+    for (t, tri) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
         if parts.get(t) != Some(&target_part) {
             continue;
         }
@@ -754,7 +755,7 @@ fn joint_slice_box_at(
     let band = span * 0.10;
     let mut slice = FrameBox::empty();
     let mut trimmed = FrameBox::empty();
-    for (t, tri) in mesh.indices.chunks_exact(3).enumerate() {
+    for (t, tri) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
         if parts.get(t) != Some(&target_part) {
             continue;
         }
@@ -861,7 +862,7 @@ pub fn cut_plane_section(
     cut_t: f32,
 ) -> Option<(V3, Option<f32>)> {
     let mut box_hs = FrameBox::empty();
-    for (t, tri) in mesh.indices.chunks_exact(3).enumerate() {
+    for (t, tri) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
         if bone_hint.get(t).copied().flatten().is_some() {
             continue;
         }

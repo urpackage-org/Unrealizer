@@ -476,6 +476,13 @@ fn run_archives_inner(
                         }
                     }
                 }
+                Ok(Err(e)) if is_saved_empty_error(&e) => {
+                    rep.status = "nothing-to-convert";
+                    rep.notes.push(format!(
+                        "{} is saved empty in the package (nothing to convert).",
+                        rep.path
+                    ));
+                }
                 Ok(Err(e)) => {
                     rep.status = "failed";
                     rep.notes.push(format!("{e:#}"));
@@ -1224,13 +1231,23 @@ fn convert_items(
     }
 }
 
+fn is_saved_empty_error(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<unrealizer_core::ParseError>(),
+            Some(unrealizer_core::ParseError::EmptyAsset(_))
+        )
+    })
+}
+
 /// Run one conversion; record a failure or a panic as a problem.
 fn item(result: &mut WorkerResult, what: &str, f: impl FnOnce() -> anyhow::Result<()>) {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(Ok(())) => {}
         // The package itself holds an empty asset (e.g. a StaticMesh saved
-        // with no triangles): nothing to convert, so a note, not a problem.
-        Ok(Err(e)) if format!("{e:#}").contains("saved empty") => result.notes.push(format!(
+        // with no triangles or a stripped UE4 SoundWave stub): nothing to
+        // convert, so record a note, not a problem.
+        Ok(Err(e)) if is_saved_empty_error(&e) => result.notes.push(format!(
             "{what} is saved empty in the package (nothing to convert)."
         )),
         Ok(Err(e)) => result.problems.push(WorkerProblem {
@@ -1290,15 +1307,40 @@ mod tests {
 
     #[test]
     fn saved_empty_assets_are_notes_not_problems() {
+        assert!(is_saved_empty_error(&anyhow::Error::new(
+            unrealizer_core::ParseError::EmptyAsset(
+                "empty static mesh: UE2 StaticMesh Empty (saved empty, nothing to convert)".into()
+            )
+        )));
+        assert!(is_saved_empty_error(&anyhow::Error::new(
+            unrealizer_core::ParseError::EmptyAsset(
+                "SoundWave contains no inline or .ubulk audio payload (saved empty)".into()
+            )
+        )));
+        // A plain error whose message happens to mention "saved empty" (e.g. a path) must NOT match.
+        assert!(!is_saved_empty_error(&anyhow::anyhow!(
+            "missing /tmp/saved empty/foo.uasset"
+        )));
+
         let mut result = WorkerResult::default();
         item(&mut result, "static mesh Empty", || {
-            anyhow::bail!("empty static mesh: UE2 StaticMesh Empty has no vertices or triangles (saved empty, nothing to convert)")
+            Err(unrealizer_core::ParseError::EmptyAsset(
+                "empty static mesh: UE2 StaticMesh Empty (saved empty, nothing to convert)".into(),
+            )
+            .into())
+        });
+        item(&mut result, "sound EmptyWave", || {
+            Err(unrealizer_core::ParseError::EmptyAsset(
+                "SoundWave contains no inline or .ubulk audio payload (saved empty)".into(),
+            )
+            .into())
         });
         item(&mut result, "static mesh Broken", || {
             anyhow::bail!("bad layout")
         });
-        assert_eq!(result.notes.len(), 1, "{:?}", result.notes);
+        assert_eq!(result.notes.len(), 2, "{:?}", result.notes);
         assert!(result.notes[0].contains("static mesh Empty"));
+        assert!(result.notes[1].contains("sound EmptyWave"));
         assert_eq!(result.problems.len(), 1);
         assert_eq!(
             result.problems[0].summary,

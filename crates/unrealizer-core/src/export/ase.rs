@@ -68,7 +68,7 @@ fn write_object(s: &mut String, mesh: &IrSkeletalMesh, slots: usize) {
             .ok()
             .filter(|&m| m < slots)
             .unwrap_or(0);
-        for tri in mesh.indices[start.min(end)..end].chunks_exact(3) {
+        for tri in mesh.indices[start.min(end)..end].as_chunks::<3>().0 {
             faces.push(([tri[0], tri[1], tri[2]], slot));
         }
     }

@@ -75,13 +75,15 @@ pub(crate) fn read_name_batch(c: &mut Cursor) -> Result<Vec<String>> {
     c.bytes(count * 8)?; // hashes
     let headers = c.bytes(count * 2)?;
     let mut names = Vec::with_capacity(count);
-    for h in headers.chunks_exact(2) {
+    for h in headers.as_chunks::<2>().0 {
         let utf16 = h[0] & 0x80 != 0;
         let len = (((h[0] & 0x7F) as usize) << 8) | h[1] as usize;
         if utf16 {
             let b = c.bytes(len * 2)?;
             let units: Vec<u16> = b
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|x| u16::from_le_bytes([x[0], x[1]]))
                 .collect();
             names.push(String::from_utf16_lossy(&units));
@@ -782,7 +784,7 @@ pub(crate) mod tests {
         let script = ScriptObjects::parse(&script).unwrap();
         let pkg_id: u64 = 0xDEAD_BEEF_CAFE_0001;
         let pub_hash: u64 = 0x1122_3344_5566_7788;
-        let pkg_import_ref: u64 = (2u64 << 62) | 0; // PackageIndex = 0, HashIndex = 0
+        let pkg_import_ref: u64 = 2u64 << 62; // PackageIndex = 0, HashIndex = 0
 
         // Insert 8-byte ImportedPublicExportHash before ImportMap + replace raw_imports[0] (8 bytes) with pkg_import_ref.
         let old_import_map = u32::from_le_bytes(d[28..32].try_into().unwrap()) as usize;

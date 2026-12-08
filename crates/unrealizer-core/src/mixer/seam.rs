@@ -134,7 +134,7 @@ pub fn drop_collapsed_triangles(mesh: &mut IrSkeletalMesh) -> usize {
     for s in &mut sections {
         let start = indices.len() as u32;
         let range = s.first_index as usize..(s.first_index + s.index_count) as usize;
-        for tri in mesh.indices[range].chunks_exact(3) {
+        for tri in mesh.indices[range].as_chunks::<3>().0 {
             let [a, b, c] = [pos(tri[0]), pos(tri[1]), pos(tri[2])];
             if a != b && b != c && a != c {
                 indices.extend_from_slice(tri);

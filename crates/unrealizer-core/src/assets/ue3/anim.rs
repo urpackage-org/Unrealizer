@@ -327,7 +327,7 @@ fn check_key_count(
     key_bytes: usize,
     is_identity: bool,
 ) -> Result<()> {
-    if keys < 0 || keys > MAX_ANIM_KEYS {
+    if !(0..=MAX_ANIM_KEYS).contains(&keys) {
         return Err(ParseError::InvalidData {
             offset: r.pos(),
             message: format!("implausible UE3 animation key count {keys}"),
@@ -540,7 +540,7 @@ fn read_mins_ranges(r: &mut PkgReader<'_>) -> Result<([f32; 3], [f32; 3])> {
 /// `ReadTimeArray`: key times as byte (NumFrames < 256) or uint16 frames,
 /// aligned to 4 bytes.
 fn read_time_array(r: &mut PkgReader<'_>, num_keys: i32, num_frames: i32) -> Result<Vec<f32>> {
-    if num_keys < 0 || num_keys > MAX_ANIM_KEYS {
+    if !(0..=MAX_ANIM_KEYS).contains(&num_keys) {
         return Err(ParseError::InvalidData {
             offset: r.pos(),
             message: format!("implausible UE3 animation time count {num_keys}"),
@@ -691,19 +691,19 @@ fn decode_quat_float32(data: u32) -> [f32; 4] {
     // 0xFFFFFC00 == -1024 and 0xFFFFFE00 == -512 as i32 (sign extension
     // masks from the reference C++ bit packing).
     let fx = f32::from_bits(
-        ((((x >> 7) & 7) + 123) << 23 | ((x & 0x7F) | 32 * (x & -1024)) << 16) as u32,
+        (((((x >> 7) & 7) + 123) << 23) | (((x & 0x7F) | (32 * (x & -1024))) << 16)) as u32,
     );
     let fy = f32::from_bits(
-        ((((y >> 7) & 7) + 123) << 23 | ((y & 0x7F) | 32 * (y & -1024)) << 16) as u32,
+        (((((y >> 7) & 7) + 123) << 23) | (((y & 0x7F) | (32 * (y & -1024))) << 16)) as u32,
     );
     let fz = f32::from_bits(
-        ((((z >> 6) & 7) + 123) << 23 | ((z & 0x3F) | 32 * (z & -512)) << 17) as u32,
+        (((((z >> 6) & 7) + 123) << 23) | (((z & 0x3F) | (32 * (z & -512))) << 17)) as u32,
     );
     [fx, fy, fz, restore_w(fx, fy, fz)]
 }
 
 fn checked_count(count: i32) -> Result<usize> {
-    if count < 0 || count > 100_000_000 {
+    if !(0..=100_000_000).contains(&count) {
         return Err(ParseError::InvalidData {
             offset: 0,
             message: format!("implausible UE3 array count {count}"),

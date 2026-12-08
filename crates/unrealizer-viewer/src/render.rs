@@ -1131,7 +1131,10 @@ impl ViewportRenderer {
         for s in &mesh.sections {
             let start = indices.len() as u32;
             let end = (s.first_index + s.index_count).min(mesh.indices.len() as u32);
-            for tri in mesh.indices[s.first_index.min(end) as usize..end as usize].chunks_exact(3) {
+            for tri in mesh.indices[s.first_index.min(end) as usize..end as usize]
+                .as_chunks::<3>()
+                .0
+            {
                 if tri.iter().all(|&i| i < vertex_count) {
                     indices.extend_from_slice(tri);
                 }
@@ -2575,7 +2578,7 @@ fn wire_vertices(mesh: &ViewMesh, transform: Mat4, pose: Option<&Pose>) -> Vec<L
             .to_array()
     };
     let mut out = Vec::with_capacity(mesh.indices.len() * 2);
-    for tri in mesh.indices.chunks_exact(3) {
+    for tri in mesh.indices.as_chunks::<3>().0 {
         if tri.iter().any(|&i| i >= n) {
             continue;
         }

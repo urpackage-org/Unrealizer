@@ -24,7 +24,9 @@ fn signed_volume_gltf(mesh: &IrSkeletalMesh) -> f64 {
         [v[0] as f64, v[2] as f64, v[1] as f64] // glTF axes
     };
     mesh.indices
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .map(|t| {
             let (a, b, c) = (p(t[0]), p(t[1]), p(t[2]));
             (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
@@ -67,7 +69,7 @@ fn reads_every_lodmesh_in_upak() {
             // Smooth normals agree with the face winding in glTF space.
             let g = |v: [f32; 3]| [v[0], v[2], v[1]];
             let (mut agree, mut total) = (0usize, 0usize);
-            for t in mesh.indices.chunks_exact(3) {
+            for t in mesh.indices.as_chunks::<3>().0 {
                 let [a, b, c] = [t[0], t[1], t[2]].map(|i| g(mesh.vertices[i as usize].position));
                 let (u, w) = (
                     [b[0] - a[0], b[1] - a[1], b[2] - a[2]],

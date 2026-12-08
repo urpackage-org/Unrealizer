@@ -55,12 +55,14 @@ pub struct DecodedAcl {
     pub tracks: Vec<IrBoneTrack>,
 }
 
+pub(crate) type AclTrackSamples = (Option<Vec<[f32; 3]>>, Option<Vec<[f32; 4]>>);
+
 /// Decoded per-ACL-track vectors before skeleton remapping.
 pub(crate) struct RawAclClip {
     pub num_samples: usize,
     pub sample_rate: f32,
     /// One entry per ACL track: `(translations, rotations)`.
-    pub tracks: Vec<(Option<Vec<[f32; 3]>>, Option<Vec<[f32; 4]>>)>,
+    pub tracks: Vec<AclTrackSamples>,
 }
 
 /// Decompress inline ACL `compressed_tracks` bytes and map them through
@@ -849,8 +851,10 @@ mod tests {
         const_data: Vec<u8>,
         clip_ranges: Vec<u8>,
         seg_starts: Vec<u32>,
-        segments: Vec<(u32, Vec<u8>, Vec<u8>, Vec<u8>)>, // (pose_bits, fmts, ranges, anim)
+        segments: Vec<SynthSegment>, // (pose_bits, fmts, ranges, anim)
     }
+
+    type SynthSegment = (u32, Vec<u8>, Vec<u8>, Vec<u8>);
 
     fn build_synth_acl(c: SynthClip<'_>) -> Vec<u8> {
         let misc = ((c.trans_fmt as u32 & 1) << 3)

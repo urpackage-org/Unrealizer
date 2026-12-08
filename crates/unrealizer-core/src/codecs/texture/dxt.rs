@@ -238,7 +238,11 @@ mod tests {
         assert_eq!(rgba.len(), 4 * 4 * 4);
         assert_eq!(&rgba[..4], &[255, 0, 0, 255]);
         // Every pixel identical.
-        assert!(rgba.chunks_exact(4).all(|px| px == [255, 0, 0, 255]));
+        assert!(rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|&px| px == [255, 0, 0, 255]));
     }
 
     #[test]
@@ -249,7 +253,7 @@ mod tests {
         block[4..8].fill(0xFF); // all 16 indices 3
         let rgba = decode_dxt1(&block, 4, 4).unwrap();
         // Indices 0-2 map to opaque black, index 3 to transparent black.
-        assert!(rgba.chunks_exact(4).all(|px| px == [0, 0, 0, 0]));
+        assert!(rgba.as_chunks::<4>().0.iter().all(|&px| px == [0, 0, 0, 0]));
         assert_eq!(rgba.len(), 4 * 4 * 4);
     }
 
@@ -334,6 +338,10 @@ mod tests {
         let block = opaque_block(0xF800, 0x07E0);
         let rgba = decode_dxt1(&block, 3, 2).unwrap();
         assert_eq!(rgba.len(), 3 * 2 * 4);
-        assert!(rgba.chunks_exact(4).all(|px| px == [255, 0, 0, 255]));
+        assert!(rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|&px| px == [255, 0, 0, 255]));
     }
 }

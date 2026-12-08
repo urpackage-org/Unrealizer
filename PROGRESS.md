@@ -4,7 +4,7 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
-## Deep-Test Fuzz, Unreal II, UDK v868, UC1 & UT4 NAS Sweep Fixes (post-v0.3.17, 2026-12-08)
+## Deep-Test Fuzz, Unreal II, UDK v868, UC1 & UT4 NAS Sweep Fixes (`v0.3.18`, 2026-12-08)
 
 - **Pure-Rust BC6H decoder, ASTC validator & Clippy cleanup (`codecs/texture/bc6h.rs`, `block.rs`, workspace)**: Replaced `texture2ddecoder` BC6H with a pure-Rust BC6H decoder (no panics/abort on fuzz inputs), enforced ASTC §C.2.24 bounds and §C.2.23 void-extent HDR finite-value guards, and resolved all 356 workspace `clippy -D warnings` lints.
 - **Unreal II Legend licensees & empty-asset sweeps (`ue2/static_mesh.rs`, `assets/level.rs`, `scripts/sweep.py`, `scripts/showcases.json`)**: Recognized Unreal II `v110` licensees `1331 | 1585 | 2481 | 2609`, handled `lic=1331` `FBspSurf` 4-byte `PolyFlags2` and `lic=1585` `parse_static_mesh_u2_early` (`ImpactFX.u :: StaticMesh1`), guarded zero-extent static meshes, and updated `scripts/showcases.json` + `sweep.py` (`ut2004` + `unreal2` local sweep: `1,322` packages, `10,080` renders, `0` failures).
@@ -12,6 +12,7 @@ Current status of the ICM development stages. Every push and PR runs
 - **UC1 Xbox `StaticMesh` (`common.rs`, `ue2/static_mesh.rs`)**: Skipped the 24-byte quantization header and read UC1 `v119/lic=28..=30` `FStaticMeshMaterial` (`u8 flag + CompactIndex`) natively while preserving standalone tagged struct walks (NAS `uc1` sweep: `116/116` static meshes `94/22/0/0`, `207` renders, `0` failures; remaining expected failures are `16` Xbox XACT `.uax` soundbank stubs and `System/MenuLevel.lin`).
 - **Typed `EmptyAsset` & missing `.ubulk` distinction (`error.rs`, `ue45/{bulk,sound}.rs`, `assets/sound.rs`, `texture.rs`, `commands/batch.rs`, `scripts/sweep.py`)**: Added `ParseError::EmptyAsset` and `BulkPayload::MissingExternalFile` so lost external `.ubulk` files remain errors while stripped `SoundWave` stubs skip cleanly across `.pak` and loose batching (NAS `ut4` sweep: `PASS (warnings)`, `6251/0/0/0/7103` packages, `0` failures; 8-game NAS sweep total: `7 PASS (warnings)`, `1 FAIL`).
 - **Verified**: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo build --release -p unrealizer-cli`, `PROPTEST_CASES=2000` release proptests, 60s `fuzz_texture` (1,258,621 runs, 0 crashes), `blender/tests` (13 OK), `scripts/tests` (43 OK), `showcase_build.py check`, independent Claude `sonnet` reviews, Claude `opus` canon review (`submit-with-note`), and `unreal_canon` sync (`sha256 caf11a18`, UDK probe rank #1; UC1 Xbox probe ranked below UC2 `engine_native`).
+- **Released**: Published `urpackage-org/Unrealizer#88` (`0a8739b`), version bump PR `#89` (`4b15ea9`), `v0.3.18` tag + all 4 release assets (`https://github.com/urpackage-org/Unrealizer/releases/tag/v0.3.18`, `release.yml` `#48119686779`), Mod Hub (`urpackage.github.io` / `urpackage.net` PR `#36` `56d2346`, Pages deploy `#48121567087`), and `urpackage` profile (`urpackage/urpackage#17` `ecc658f`).
 
 ## Security, Windows, Parser & Automated Testing Audit (`v0.3.17`, 2026-12-08)
 

@@ -102,12 +102,16 @@ fn parse_scale(s: &str) -> anyhow::Result<f32> {
     };
     if let Some((a, b)) = s.split_once(':') {
         let (a, b) = (number(a)?, number(b)?);
-        if b <= 0.0 {
-            bail!("scale denominator must be positive");
+        if !a.is_finite() || a <= 0.0 || !b.is_finite() || b <= 0.0 {
+            bail!("scale ratio values must be positive");
         }
         return Ok(a / b);
     }
-    number(s)
+    let factor = number(s)?;
+    if !factor.is_finite() || factor <= 0.0 {
+        bail!("scale factor must be positive");
+    }
+    Ok(factor)
 }
 
 fn parse_bed(s: &str) -> anyhow::Result<[f32; 3]> {
@@ -116,6 +120,9 @@ fn parse_bed(s: &str) -> anyhow::Result<[f32; 3]> {
         .map(|p| p.trim().parse::<f32>())
         .collect::<Result<_, _>>()
         .with_context(|| format!("bed must look like 220x220x250, got `{s}`"))?;
+    if v.iter().any(|x| !x.is_finite() || *x <= 0.0) {
+        bail!("bed dimensions must be positive numbers, got `{s}`");
+    }
     match v.as_slice() {
         [x, y, z] => Ok([*x, *y, *z]),
         [s] => Ok([*s; 3]),
@@ -133,7 +140,11 @@ fn parse_cut(s: &str) -> anyhow::Result<(usize, f32)> {
         "z" => 2,
         other => bail!("cut axis must be x, y or z, got `{other}`"),
     };
-    Ok((axis, at.trim().parse()?))
+    let val: f32 = at.trim().parse()?;
+    if !val.is_finite() {
+        bail!("cut height must be a finite number, got `{s}`");
+    }
+    Ok((axis, val))
 }
 
 fn parse_color(s: &str) -> anyhow::Result<ColorMode> {
@@ -148,14 +159,34 @@ fn parse_color(s: &str) -> anyhow::Result<ColorMode> {
     })
 }
 
+fn check_positive(flag: &str, v: f32) -> anyhow::Result<f32> {
+    if !v.is_finite() || v <= 0.0 {
+        bail!("{flag} must be a positive number, got {v}");
+    }
+    Ok(v)
+}
+
+fn check_non_negative(flag: &str, v: f32) -> anyhow::Result<f32> {
+    if !v.is_finite() || v < 0.0 {
+        bail!("{flag} must be a non-negative number, got {v}");
+    }
+    Ok(v)
+}
+
 fn options(a: &PrintArgs) -> anyhow::Result<PrintOptions> {
     let size = match (a.height, a.longest, &a.scale) {
-        (Some(h), _, _) => Size::HeightMm(h),
-        (_, Some(l), _) => Size::LongestMm(l),
+        (Some(h), _, _) => Size::HeightMm(check_positive("--height", h)?),
+        (_, Some(l), _) => Size::LongestMm(check_positive("--longest", l)?),
         // glTF metres × 1000 = mm, and 1 UU = 1 cm = 10 mm.
         (_, _, Some(s)) => Size::Factor(parse_scale(s)?),
         _ => Size::HeightMm(100.0),
     };
+    let detail = a
+        .detail
+        .map(|d| check_positive("--detail", d))
+        .transpose()?;
+    let thicken = check_non_negative("--thicken", a.thicken)?;
+    let min_wall = check_non_negative("--min-wall", a.min_wall)?;
     let mut split = match a.split.as_str() {
         "pieces" => Split::Pieces,
         "fit" => Split::FitBed(parse_bed(&a.bed)?),
@@ -177,11 +208,11 @@ fn options(a: &PrintArgs) -> anyhow::Result<PrintOptions> {
             _ => SolidMode::Auto,
         },
         solid_options: unrealizer_print::SolidOptions {
-            voxel_mm: a.detail,
-            thicken_mm: a.thicken.max(0.0),
+            voxel_mm: detail,
+            thicken_mm: thicken,
             ..Default::default()
         },
-        min_wall_mm: a.min_wall,
+        min_wall_mm: min_wall,
         base: match a.base.as_deref() {
             Some("round") | Some("square") => Some(BaseOptions {
                 shape: if a.base.as_deref() == Some("square") {
@@ -375,5 +406,24 @@ fn yes(b: bool) -> &'static str {
         "yes"
     } else {
         "no"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn print_flag_parsers_reject_zero_negative_and_nan() {
+        assert!(parse_bed("0x200x200").is_err());
+        assert!(parse_bed("-10x200x200").is_err());
+        assert!(parse_bed("NaNx200x200").is_err());
+        assert!(parse_scale("0").is_err());
+        assert!(parse_scale("1:0").is_err());
+        assert!(parse_scale("NaN").is_err());
+        assert!(parse_cut("z=NaN").is_err());
+        assert!(check_positive("--detail", 0.0).is_err());
+        assert!(check_positive("--detail", -1.0).is_err());
+        assert!(check_positive("--detail", f32::NAN).is_err());
     }
 }

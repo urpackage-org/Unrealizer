@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/urpackage-org/Unrealizer/releases"><img src="https://img.shields.io/badge/release-v0.3.16-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="Release v0.3.16"></a>
+  <a href="https://github.com/urpackage-org/Unrealizer/releases"><img src="https://img.shields.io/badge/release-v0.3.17-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="Release v0.3.17"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="GPL-3.0 License"></a>
   <a href="docs/games.md"><img src="https://img.shields.io/badge/engines-UE1%20%C2%B7%20UE2%20%C2%B7%20UE3%20%C2%B7%20UE4%20%C2%B7%20UE5%20%2B%20Consoles-22120C?style=for-the-badge&amp;labelColor=090808&amp;color=FFB61C" alt="Engines UE1 UE2 UE3 UE4 UE5 + Consoles"></a>
   <a href="https://github.com/urpackage-org/Unrealizer/releases"><img src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20Linux-22120C?style=for-the-badge&amp;labelColor=090808&amp;color=969CA6" alt="Windows and Linux"></a>
@@ -35,7 +35,7 @@ AI was used to help build Unrealizer and write the code. I designed what the pro
 
 Starting in v0.3.13, you can plug Unrealizer into an AI assistant if you want, or ignore AI completely and just run the 3D viewer and commands yourself. Everything runs locally either way, and you can turn off the live viewer bridge with `--no-bridge`.
 
-**Watch & Download:** [YouTube Walkthrough (3:17)](https://youtu.be/OVXuEYosCtg) · [GitHub Releases](https://github.com/urpackage-org/Unrealizer/releases/tag/v0.3.16) · [Nexus Mods](https://www.nexusmods.com/unrealtournament2004/mods/2516) · [ModDB](https://www.moddb.com/games/unreal-tournament-2004/downloads/unrealizer-v010) · [GameBanana](https://gamebanana.com/tools/25223) · [urPackage Mod Hub](https://urpackage.net/)
+**Watch & Download:** [YouTube Walkthrough (3:17)](https://youtu.be/OVXuEYosCtg) · [GitHub Releases](https://github.com/urpackage-org/Unrealizer/releases/tag/v0.3.17) · [Nexus Mods](https://www.nexusmods.com/unrealtournament2004/mods/2516) · [ModDB](https://www.moddb.com/games/unreal-tournament-2004/downloads/unrealizer-v010) · [GameBanana](https://gamebanana.com/tools/25223) · [urPackage Mod Hub](https://urpackage.net/)
 
 ---
 

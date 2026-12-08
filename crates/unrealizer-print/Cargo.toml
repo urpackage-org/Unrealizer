@@ -16,3 +16,6 @@ gltf = { version = "1.4", default-features = false, features = ["import", "utils
 image = { version = "0.25", default-features = false, features = ["png", "tga"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[dev-dependencies]
+proptest = "1"

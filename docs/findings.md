@@ -981,3 +981,17 @@ sweep on UC2, Unreal II, UT2004, UT3 Xbox 360, UT99 Dreamcast and UT4.
 - **Multi-slot species skins in UT2004 `.upl` rosters (tooling note)**:
   - UT2004 Species scripts sometimes assign a 3rd material slot (`P.Skins[2]`) outside `.upl` (`Nali Windstalker`: `UC2Mats.Nali_Windstalker_Opacity`, `Kraag`/`Szalor`: `UC2Mats.Skarrj2_Pshader`, `Jester`: `UT3Mats_TwinSouls.Jester_Hair_FB`, `Reaper`: `UT3Mats_TwinSouls.Reaper_Hair_FB`). Without applying that slot override, slot 2 renders untextured in standalone studio renders.
 
+## Security, Windows, Parser & Automated Testing Audit (2026-12-08)
+
+- **AMD Windows parallel `wgpu` headless device deadlock (`golden_renders.rs`)**:
+  - Spawning separate `wgpu::Instance` / headless `Device` contexts concurrently across parallel Rust test threads on AMD Radeon Windows hung at 100% CPU (`16,832` CPU-seconds in one observed test run before forced termination), while `--test-threads=1` passed in ~3 seconds. Sharing a single `OnceLock<Result<Mutex<(Device, Queue)>, String>>` serializes `golden_renders` renders cleanly across parallel test threads on Windows.
+- **Windows `canonicalize()` verbatim `\\?\` prefix (`games/mod.rs`, `browser.rs`, `diagnostics.rs`)**:
+  - `std::fs::canonicalize()` returns `\\?\C:\...` (or `\\?\UNC\server\share`) verbatim prefixes on Windows, which surfaced in `unrealizer games` output and breaks `explorer.exe` launches. Strip `\\?\` / `\\?\UNC\` via `strip_verbatim_prefix` before display or shell handoff.
+- **Viewer animation state & worker-thread recovery (`anim.rs`, `app.rs`, `app_bridge.rs`)**:
+  - Material edits bump `Scene::revision()` and stopped `AnimPlayer` unless `player.adopt_scene(&scene)` runs alongside camera preservation (in `apply_material_override`, material edit/reset handlers, and `handle_bridge_animation` before `tick(0.0)`), whereas `reset_material_state_from_scene()` intentionally calls `player.stop()` before `adopt_scene(&scene)` when replacing the active mesh.
+  - Background loader/export/material/print/script worker threads wrap execution in `std::panic::catch_unwind` so uncaught worker panics return error results over their channels instead of leaving `loading`, `bridge_opening`, `exporting_count`, or `busy` flags permanently wedged.
+- **Malformed package & third-party texture decoder bounds (`ue3/anim.rs`, `ue45/skeletal_mesh.rs`, `ue45/static_mesh.rs`, `codecs/texture/block.rs`)**:
+  - `texture2ddecoder 0.1.2` can panic on shift/subtract overflow in debug builds (`bc6.rs`, `astc.rs`) on malformed block bytes; wrap calls in `std::panic::catch_unwind` and validate compressed byte length + ASTC block size (`4..=12`) before allocating output pixel buffers.
+  - Validate UE3 `Acf::Identity` track key counts against `num_frames` and remaining reader bytes, reject `FSkinWeightVertexBuffer` `stride == 0` with `vertices > 0` / buffer overflow before vertex loops, and reject UE4/UE5 `PositionVertexBuffer` `size != 12` whenever bulk `count > 0`, regardless of header `n`.
+
+

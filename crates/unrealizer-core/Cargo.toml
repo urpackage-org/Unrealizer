@@ -27,3 +27,4 @@ brotli-decompressor = "4"
 lewton = "0.10"
 
 [dev-dependencies]
+proptest = "1"

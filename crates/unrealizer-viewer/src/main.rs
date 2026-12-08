@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 use std::path::PathBuf;
 
 use eframe::egui;

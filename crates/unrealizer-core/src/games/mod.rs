@@ -167,12 +167,34 @@ pub fn steam_library_folders(steam_root: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Strip Windows `\\?\` verbatim UNC prefixes added by `std::fs::canonicalize`.
+pub fn strip_verbatim_str(s: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        std::borrow::Cow::Owned(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        std::borrow::Cow::Borrowed(rest)
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
+/// Strip Windows `\\?\` verbatim UNC prefixes from a [`PathBuf`].
+pub fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path;
+    };
+    match strip_verbatim_str(s) {
+        std::borrow::Cow::Borrowed(trimmed) if trimmed.len() == s.len() => path,
+        cow => PathBuf::from(cow.as_ref()),
+    }
+}
+
 /// Find installs in every Steam library under `steam_roots`, and identify each
 /// directory in `extra` (non-Steam installs, UE5 projects) directly.
 pub fn detect_installs(steam_roots: &[PathBuf], extra: &[PathBuf]) -> Vec<GameInstall> {
     let mut found: Vec<GameInstall> = Vec::new();
     let mut push = |game: Game, root: PathBuf| {
-        let root = root.canonicalize().unwrap_or(root);
+        let root = strip_verbatim_prefix(root.canonicalize().unwrap_or(root));
         if !found.iter().any(|f| f.root == root) {
             found.push(GameInstall { game, root });
         }
@@ -792,5 +814,18 @@ mod tests {
             "PulseRifle",
         );
         assert!(!ut99.is_installable());
+    }
+
+    #[test]
+    fn strip_verbatim_str_handles_win_drives_unc_and_unix() {
+        assert_eq!(
+            strip_verbatim_str(r"\\?\C:\Program Files (x86)\UT2004"),
+            r"C:\Program Files (x86)\UT2004"
+        );
+        assert_eq!(
+            strip_verbatim_str(r"\\?\UNC\nas\share\UT2004"),
+            r"\\nas\share\UT2004"
+        );
+        assert_eq!(strip_verbatim_str("/srv/games/UT2004"), "/srv/games/UT2004");
     }
 }

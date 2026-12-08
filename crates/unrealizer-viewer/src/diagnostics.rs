@@ -840,8 +840,9 @@ fn build_issue_url(os: &str, version: &str, game: &str, summary: &str, repro: &s
 
 /// Open `path` in the system file manager (created if missing).
 pub fn open_folder(path: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(path)
-        .map_err(|e| format!("could not create {}: {e}", path.display()))?;
+    let clean = unrealizer_core::games::strip_verbatim_prefix(path.to_path_buf());
+    std::fs::create_dir_all(&clean)
+        .map_err(|e| format!("could not create {}: {e}", clean.display()))?;
     #[cfg(windows)]
     let mut cmd = {
         use std::os::windows::process::CommandExt;
@@ -853,13 +854,13 @@ pub fn open_folder(path: &Path) -> Result<(), String> {
     let mut cmd = std::process::Command::new("open");
     #[cfg(not(any(windows, target_os = "macos")))]
     let mut cmd = std::process::Command::new("xdg-open");
-    cmd.arg(path)
+    cmd.arg(&clean)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("could not open {}: {e}", path.display()))?;
+        .map_err(|e| format!("could not open {}: {e}", clean.display()))?;
     // Reap the helper so it does not linger as a zombie.
     let _ = std::thread::Builder::new()
         .name("open-folder".into())

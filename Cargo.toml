@@ -1,9 +1,10 @@
 [workspace]
 resolver = "2"
 members = ["crates/unrealizer-core", "crates/unrealizer-cli", "crates/unrealizer-viewer", "crates/unrealizer-print"]
+exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.3.16"
+version = "0.3.17"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/urpackage-org/Unrealizer"
 edition = "2021"

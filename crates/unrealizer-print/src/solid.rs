@@ -43,17 +43,37 @@ const MAX_VOXELS: u64 = 160_000_000;
 pub fn voxel_size(mesh: &Mesh, opts: &SolidOptions) -> f32 {
     let (lo, hi) = mesh.bounds().unwrap_or((Vec3::ZERO, Vec3::ONE));
     let ext = (hi - lo).max(Vec3::splat(1e-3));
+    if !ext.is_finite() {
+        return 0.12;
+    }
+    let thicken = if opts.thicken_mm.is_finite() && opts.thicken_mm > 0.0 {
+        opts.thicken_mm.min(1e6)
+    } else {
+        0.0
+    };
     let mut v = opts
         .voxel_mm
-        .unwrap_or_else(|| (ext.max_element() / 400.0).max(0.12));
-    loop {
-        let pad = 3.0 + opts.thicken_mm / v;
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or_else(|| (ext.max_element() / 400.0).max(0.12))
+        .clamp(1e-4, 1e6);
+    for _ in 0..256 {
+        let pad = 3.0 + thicken / v;
         let n = (ext / v + Vec3::splat(2.0 * pad + 1.0)).ceil();
-        if (n.x as u64) * (n.y as u64) * (n.z as u64) <= MAX_VOXELS {
+        if n.is_finite()
+            && (n.x as u64)
+                .saturating_mul(n.y as u64)
+                .saturating_mul(n.z as u64)
+                <= MAX_VOXELS
+        {
             return v;
         }
-        v *= 1.25;
+        let next = v * 1.25;
+        if !next.is_finite() {
+            return v;
+        }
+        v = next;
     }
+    v
 }
 
 struct Grid {
@@ -85,29 +105,51 @@ impl Grid {
 /// colours sampled from `materials` (UVs cannot survive remeshing).
 pub fn solidify(mesh: &Mesh, materials: &[Material], opts: &SolidOptions) -> Mesh {
     let v = voxel_size(mesh, opts);
+    if !v.is_finite() || v <= 0.0 {
+        return Mesh::default();
+    }
     let Some((lo, hi)) = mesh.bounds() else {
         return Mesh::default();
     };
-    let pad = 3 + (opts.thicken_mm / v).ceil() as u32;
-    let n = ((hi - lo) / v).ceil().as_uvec3() + UVec3::splat(2 * pad + 1);
+    let thicken = if opts.thicken_mm.is_finite() && opts.thicken_mm > 0.0 {
+        opts.thicken_mm
+    } else {
+        0.0
+    };
+    let pad = 3 + (thicken / v).ceil().clamp(0.0, 1024.0) as u32;
+    let ext_cells = ((hi - lo) / v).ceil();
+    if !ext_cells.is_finite() {
+        return Mesh::default();
+    }
+    let n = ext_cells
+        .as_uvec3()
+        .saturating_add(UVec3::splat(2 * pad + 1))
+        .max(UVec3::ONE);
+    let total_cells = (n.x as u64)
+        .saturating_mul(n.y as u64)
+        .saturating_mul(n.z as u64);
+    if total_cells == 0 || total_cells > MAX_VOXELS {
+        return Mesh::default();
+    }
     let origin = lo - Vec3::splat(pad as f32 * v);
     let mut g = Grid {
         n,
         origin,
         v,
-        cells: vec![EMPTY; n.x as usize * n.y as usize * n.z as usize],
+        cells: vec![EMPTY; total_cells as usize],
     };
 
     // 1. Mark every voxel a triangle passes through.
     let step = v / 3.0;
+    let max_idx = n.saturating_sub(UVec3::ONE);
     for t in 0..mesh.triangles.len() {
         let (a, b, c) = (mesh.corner(t, 0), mesh.corner(t, 1), mesh.corner(t, 2));
         let longest = (b - a).length().max((c - a).length()).max((c - b).length());
-        let m = ((longest / step).ceil() as u32).max(1);
+        let m = ((longest / step).ceil() as u32).clamp(1, 4096);
         for i in 0..=m {
             for j in 0..=(m - i) {
                 let p = a + (b - a) * (i as f32 / m as f32) + (c - a) * (j as f32 / m as f32);
-                let q = ((p - origin) / v).floor().as_uvec3().min(n - UVec3::ONE);
+                let q = ((p - origin) / v).floor().as_uvec3().min(max_idx);
                 let k = g.idx(q.x, q.y, q.z);
                 g.cells[k] = SURFACE;
             }
@@ -450,5 +492,33 @@ mod tests {
         );
         let s = analyze(&out);
         assert!(s.watertight, "{s:?}");
+    }
+
+    #[test]
+    fn invalid_voxel_or_thicken_values_do_not_hang_or_underflow() {
+        let mut a = split_cube(false);
+        weld(&mut a, 1e-4);
+        a.transform(|p| p * 5.0);
+        for voxel_mm in [Some(0.0), Some(-1.0), Some(f32::NAN)] {
+            let v = voxel_size(
+                &a,
+                &SolidOptions {
+                    voxel_mm,
+                    thicken_mm: f32::NAN,
+                    ..Default::default()
+                },
+            );
+            assert!(v.is_finite() && v > 0.0);
+        }
+        let out = solidify(
+            &a,
+            &[Material::solid("m", [1.0; 4])],
+            &SolidOptions {
+                voxel_mm: Some(0.0),
+                thicken_mm: -2.0,
+                ..Default::default()
+            },
+        );
+        assert!(!out.triangles.is_empty());
     }
 }

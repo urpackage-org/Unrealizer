@@ -382,10 +382,21 @@ impl ContentTree {
         let tx = self.listing_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let payload = if is_archive {
-                ListingPayload::Archive(loaders::list_archive(&p).map_err(|e| format!("{e:#}")))
-            } else {
-                ListingPayload::Package(loaders::list_package(&p).map_err(|e| format!("{e:#}")))
+            let payload = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if is_archive {
+                    ListingPayload::Archive(loaders::list_archive(&p).map_err(|e| format!("{e:#}")))
+                } else {
+                    ListingPayload::Package(loaders::list_package(&p).map_err(|e| format!("{e:#}")))
+                }
+            })) {
+                Ok(pl) => pl,
+                Err(_) => {
+                    if is_archive {
+                        ListingPayload::Archive(Err("internal panic while listing entries".into()))
+                    } else {
+                        ListingPayload::Package(Err("internal panic while listing entries".into()))
+                    }
+                }
             };
             let _ = tx.send(ListingResult {
                 gen,
@@ -1139,7 +1150,9 @@ pub(crate) fn detect_game_installs() -> Vec<(String, PathBuf)> {
 
     let mut found: Vec<(String, PathBuf)> = Vec::new();
     let mut push = |path: PathBuf| {
-        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+        let canonical = unrealizer_core::games::strip_verbatim_prefix(
+            path.canonicalize().unwrap_or_else(|_| path.clone()),
+        );
         if found.iter().all(|(_, p)| p != &canonical) {
             found.push((file_label(&path), canonical));
         }

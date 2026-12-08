@@ -53,13 +53,14 @@ pub fn run(
     std::fs::create_dir_all(output)
         .with_context(|| format!("failed to create {}", output.display()))?;
 
+    let safe_name = unrealizer_core::export::gltf::sanitize_file_stem(&project.name, "Map");
     let mut cache = PieceCache::default();
     let t3d_out = t3d::write(&project, &mut cache);
-    let t3d_name = format!("{}.t3d", project.name);
+    let t3d_name = format!("{safe_name}.t3d");
     std::fs::write(output.join(&t3d_name), &t3d_out.text)?;
     if starter.is_some() {
         std::fs::write(
-            output.join(format!("{}.map.json", project.name)),
+            output.join(format!("{safe_name}.map.json")),
             project.to_json(),
         )?;
     }
@@ -101,4 +102,29 @@ pub fn run(
         println!("\nTo play it:\n{steps}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_map_sanitizes_malicious_starter_names() {
+        let root =
+            std::env::temp_dir().join(format!("unrealizer-build-map-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (idx, bad) in ["../../pwn", r"C:\pwn", "DM:Test?"].iter().enumerate() {
+            let out = root.join(format!("case-{idx}"));
+            run(None, Some(bad), Some("ut2004"), &out, true).expect("build-map succeeds");
+            let entries: Vec<String> = std::fs::read_dir(&out)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(entries.iter().any(|n| n.ends_with(".t3d")));
+            assert!(entries.iter().any(|n| n.ends_with(".map.json")));
+        }
+        assert!(!root.join("pwn.t3d").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

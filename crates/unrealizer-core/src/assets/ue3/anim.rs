@@ -299,6 +299,58 @@ fn build_raw_tracks(
 // Compressed keyframes
 // ---------------------------------------------------------------------------
 
+const MAX_ANIM_KEYS: i32 = 250_000;
+
+fn trans_key_bytes(fmt: Acf) -> usize {
+    match fmt {
+        Acf::None | Acf::Float96NoW => 12,
+        Acf::Fixed48NoW => 6,
+        Acf::IntervalFixed32NoW => 4,
+        _ => 0,
+    }
+}
+
+fn rot_key_bytes(fmt: Acf) -> usize {
+    match fmt {
+        Acf::None => 16,
+        Acf::Float96NoW => 12,
+        Acf::Fixed48NoW => 6,
+        Acf::Fixed32NoW | Acf::IntervalFixed32NoW | Acf::Float32NoW => 4,
+        _ => 0,
+    }
+}
+
+fn check_key_count(
+    r: &PkgReader<'_>,
+    keys: i32,
+    num_frames: i32,
+    key_bytes: usize,
+    is_identity: bool,
+) -> Result<()> {
+    if keys < 0 || keys > MAX_ANIM_KEYS {
+        return Err(ParseError::InvalidData {
+            offset: r.pos(),
+            message: format!("implausible UE3 animation key count {keys}"),
+        });
+    }
+    if is_identity && keys > num_frames.clamp(1, 16_384) {
+        return Err(ParseError::InvalidData {
+            offset: r.pos(),
+            message: format!("implausible identity UE3 animation key count {keys}"),
+        });
+    }
+    let need = (keys as u64).saturating_mul(key_bytes as u64);
+    let avail = r.reader().remaining() as u64;
+    if need > avail {
+        return Err(ParseError::UnexpectedEof {
+            offset: r.pos(),
+            needed: need as usize,
+            available: avail as usize,
+        });
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_compressed_tracks(
     seq: &mut IrAnimSequence,
@@ -345,6 +397,12 @@ fn build_compressed_tracks(
         let mut rot_times = Vec::new();
 
         // Translation keys.
+        if trans_keys < 0 || rot_keys < 0 {
+            return Err(ParseError::InvalidData {
+                offset: r.pos(),
+                message: format!("negative UE3 animation key count ({trans_keys}, {rot_keys})"),
+            });
+        }
         if trans_keys > 0 {
             r.seek(trans_offset.max(0) as u64)?;
             let mut fmt = trans_format;
@@ -355,8 +413,19 @@ fn build_compressed_tracks(
             if fmt == Acf::IntervalFixed32NoW {
                 mins_ranges = Some(read_mins_ranges(&mut r)?);
             }
-            for _ in 0..trans_keys {
-                translations.push(decode_vec(&mut r, fmt, mins_ranges)?);
+            check_key_count(
+                &r,
+                trans_keys,
+                num_frames,
+                trans_key_bytes(fmt),
+                fmt == Acf::Identity,
+            )?;
+            if fmt == Acf::Identity {
+                translations.resize(trans_keys as usize, [0.0, 0.0, 0.0]);
+            } else {
+                for _ in 0..trans_keys {
+                    translations.push(decode_vec(&mut r, fmt, mins_ranges)?);
+                }
             }
             align4(&mut r)?;
             if has_time_tracks {
@@ -377,8 +446,19 @@ fn build_compressed_tracks(
             if rot_keys > 1 && (fmt == Acf::IntervalFixed32NoW || r.version < 761) {
                 mins_ranges = Some(read_mins_ranges(&mut r)?);
             }
-            for _ in 0..rot_keys {
-                rotations.push(decode_quat(&mut r, fmt, mins_ranges)?);
+            check_key_count(
+                &r,
+                rot_keys,
+                num_frames,
+                rot_key_bytes(fmt),
+                fmt == Acf::Identity,
+            )?;
+            if fmt == Acf::Identity {
+                rotations.resize(rot_keys as usize, [0.0, 0.0, 0.0, 1.0]);
+            } else {
+                for _ in 0..rot_keys {
+                    rotations.push(decode_quat(&mut r, fmt, mins_ranges)?);
+                }
             }
             align4(&mut r)?;
             if has_time_tracks {
@@ -460,10 +540,26 @@ fn read_mins_ranges(r: &mut PkgReader<'_>) -> Result<([f32; 3], [f32; 3])> {
 /// `ReadTimeArray`: key times as byte (NumFrames < 256) or uint16 frames,
 /// aligned to 4 bytes.
 fn read_time_array(r: &mut PkgReader<'_>, num_keys: i32, num_frames: i32) -> Result<Vec<f32>> {
-    let mut out = Vec::with_capacity(num_keys.max(0) as usize);
-    if num_keys <= 1 {
-        return Ok(out);
+    if num_keys < 0 || num_keys > MAX_ANIM_KEYS {
+        return Err(ParseError::InvalidData {
+            offset: r.pos(),
+            message: format!("implausible UE3 animation time count {num_keys}"),
+        });
     }
+    if num_keys <= 1 {
+        return Ok(Vec::new());
+    }
+    let elem_bytes = if num_frames < 256 { 1u64 } else { 2u64 };
+    let need = (num_keys as u64).saturating_mul(elem_bytes);
+    let avail = r.reader().remaining() as u64;
+    if need > avail {
+        return Err(ParseError::UnexpectedEof {
+            offset: r.pos(),
+            needed: need as usize,
+            available: avail as usize,
+        });
+    }
+    let mut out = Vec::with_capacity(num_keys as usize);
     for _ in 0..num_keys {
         let frame = if num_frames < 256 {
             r.read_u8()? as f32
@@ -618,12 +714,60 @@ fn checked_count(count: i32) -> Result<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::stretch;
+    use super::*;
+    use crate::package::{EngineGeneration, Package, PackageHeader, PACKAGE_FILE_TAG};
 
     #[test]
     fn stretch_repeats_a_constant_key_and_resamples_longer_runs() {
         assert_eq!(stretch(vec![7], 3), vec![7, 7, 7]);
         assert_eq!(stretch(vec![0, 1], 5), vec![0, 0, 1, 1, 1]);
         assert_eq!(stretch(Vec::<i32>::new(), 4), Vec::<i32>::new());
+    }
+
+    #[test]
+    fn check_key_count_and_read_time_array_reject_huge_or_truncated_counts() {
+        let pkg = Package {
+            header: PackageHeader {
+                tag: PACKAGE_FILE_TAG,
+                generation: EngineGeneration::Ue3,
+                version: 700,
+                licensee_version: 0,
+                legacy_file_version: 0,
+                file_version_ue4: 0,
+                file_version_ue5: 0,
+                total_header_size: 0,
+                custom_versions: Vec::new(),
+                folder_name: String::new(),
+                package_flags: 0,
+                name_count: 0,
+                name_offset: 0,
+                export_count: 0,
+                export_offset: 0,
+                import_count: 0,
+                import_offset: 0,
+                depends_offset: None,
+                guid: None,
+                generations: Vec::new(),
+                engine_version: None,
+                cooker_version: None,
+                compression_flags: None,
+                compressed_chunks: Vec::new(),
+                bulk_data_start_offset: 0,
+                unversioned: false,
+                soft_object_path_count: 0,
+            },
+            names: Vec::new(),
+            imports: Vec::new(),
+            exports: Vec::new(),
+            reverse_bytes: false,
+            source_dir: None,
+        };
+        let bytes = [0u8; 8];
+        let mut r = PkgReader::new(&bytes, &pkg);
+        assert!(check_key_count(&r, i32::MAX, 30, 0, true).is_err());
+        assert!(check_key_count(&r, 1000, 30, 0, true).is_err());
+        assert!(check_key_count(&r, 100, 30, 12, false).is_err());
+        assert!(read_time_array(&mut r, 100_000, 30).is_err());
+        assert!(read_time_array(&mut r, i32::MAX, 30).is_err());
     }
 }

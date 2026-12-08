@@ -479,13 +479,27 @@ impl AnimPlayer {
             return false;
         };
         if self.playing {
-            self.time += dt * self.speed;
-            if self.time > anim.duration {
-                if self.looping {
-                    self.time %= anim.duration;
-                } else {
-                    self.time = anim.duration;
-                    self.playing = false;
+            let safe_dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+            let safe_speed = if self.speed.is_finite() && self.speed >= 0.0 {
+                self.speed
+            } else {
+                0.0
+            };
+            if anim.duration <= 0.0 || !anim.duration.is_finite() {
+                self.time = 0.0;
+                self.playing = false;
+            } else {
+                self.time += safe_dt * safe_speed;
+                if self.time > anim.duration {
+                    if self.looping {
+                        self.time %= anim.duration;
+                    } else {
+                        self.time = anim.duration;
+                        self.playing = false;
+                    }
+                }
+                if !self.time.is_finite() || self.time < 0.0 {
+                    self.time = 0.0;
                 }
             }
         }
@@ -799,5 +813,75 @@ mod tests {
             &[[0.0, 0.0, 1.0]],
         );
         assert!((step_pose.positions[0][0] - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn player_adopt_scene_keeps_playback_across_material_edit_and_guards_bad_speed() {
+        use crate::scene::{AssetKind, Scene, ViewMaterial, ViewMesh, ViewSection};
+
+        let mut scene = Scene::default();
+        let mesh = ViewMesh {
+            name: "Rig".into(),
+            kind: AssetKind::Character,
+            game: None,
+            source: String::new(),
+            positions: vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            uvs: vec![[0.0, 0.0]; 3],
+            indices: vec![0, 1, 2],
+            sections: vec![ViewSection {
+                first_index: 0,
+                index_count: 3,
+                material: 0,
+            }],
+            materials: vec![ViewMaterial::untextured("Mat", 0)],
+            bones: vec![crate::scene::ViewBone {
+                name: "Root".into(),
+                parent: None,
+                position: Vec3::ZERO,
+            }],
+            animation_names: vec!["Idle".into()],
+            morph_target_count: 0,
+            skin: Some(std::sync::Arc::new(
+                Skin::from_gltf(
+                    vec![None],
+                    vec![(Vec3::ZERO, Quat::IDENTITY, Vec3::ONE)],
+                    vec![Mat4::IDENTITY],
+                    vec![vec![(0, 1.0)]; 3],
+                    vec![ViewAnimation::from_raw_tracks(
+                        "Idle".into(),
+                        vec![Some(RawTrack {
+                            rot_times: vec![0.0, 1.0],
+                            rotations: vec![Quat::IDENTITY, Quat::from_rotation_z(0.5)],
+                            rot_step: false,
+                            trans_times: Vec::new(),
+                            translations: Vec::new(),
+                            trans_step: false,
+                        })],
+                    )],
+                )
+                .unwrap(),
+            )),
+            spawns: Vec::new(),
+        };
+        scene.set_single(mesh);
+        let mut player = AnimPlayer::default();
+        player.adopt_scene(&scene);
+        player.play(0);
+        assert!(player.tick(0.25, &mut scene));
+
+        // Simulate a material edit bumping scene revision + adopt_scene keeping animation alive.
+        assert!(scene.update_material(0, 0, |m| m.unlit = true));
+        player.adopt_scene(&scene);
+        assert!(player.tick(0.1, &mut scene));
+        assert_eq!(player.current, Some(0));
+
+        // NaN or negative speed must never produce NaN playback time.
+        player.speed = f32::NAN;
+        player.tick(0.1, &mut scene);
+        assert!(player.time.is_finite());
+        player.speed = -2.0;
+        player.tick(0.1, &mut scene);
+        assert!(player.time.is_finite() && player.time >= 0.0);
     }
 }

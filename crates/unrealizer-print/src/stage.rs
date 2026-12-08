@@ -296,22 +296,59 @@ fn stage_vertex_mesh(path: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
     Ok(gltf)
 }
 
-fn stage_recipe(path: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
-    use unrealizer_core::mixer::{load_source, mix, MixRecipe};
+fn parse_and_resolve_recipe(
+    path: &Path,
+) -> anyhow::Result<unrealizer_core::recipe_file::RecipeFile> {
+    use unrealizer_core::games::{default_steam_roots, detect_installs};
+    use unrealizer_core::recipe_file::{resolve_paths, RecipeFile};
+
     let text = std::fs::read_to_string(path)?;
-    let mut recipe: MixRecipe = serde_json::from_str(&text)
-        .with_context(|| format!("invalid recipe {}", path.display()))?;
+    let mut file =
+        RecipeFile::parse(&text).with_context(|| format!("invalid recipe {}", path.display()))?;
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let installs = detect_installs(&default_steam_roots(&home), &[]);
     let recipe_dir = path.parent().unwrap_or(Path::new("."));
-    for src in recipe.sources.values_mut() {
-        if src.package.is_relative() {
-            src.package = recipe_dir.join(&src.package);
+    resolve_paths(&mut file, recipe_dir, &installs)?;
+    Ok(file)
+}
+
+fn stage_recipe(path: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
+    use unrealizer_core::mixer::weapon::{
+        load_projectile, load_weapon, mix_weapon, write_weapon_folder,
+    };
+    use unrealizer_core::mixer::{load_source, mix};
+    use unrealizer_core::recipe_file::RecipeKind;
+
+    let file = parse_and_resolve_recipe(path)?;
+    if file.kind == RecipeKind::Weapon {
+        let recipe = file
+            .weapon()
+            .with_context(|| format!("invalid weapon recipe {}", path.display()))?;
+        let mut sources = HashMap::new();
+        for (id, src) in &recipe.sources {
+            sources.insert(id.clone(), load_weapon(id, src)?);
         }
-        for skin in &mut src.skins {
-            if skin.is_relative() {
-                *skin = recipe_dir.join(&*skin);
-            }
+        let mut projectiles = HashMap::new();
+        for (id, p) in &recipe.projectiles {
+            projectiles.insert(id.clone(), load_projectile(id, p)?);
         }
+        let weapon = mix_weapon(&recipe, &sources, &projectiles).context("weapon mix failed")?;
+        std::fs::create_dir_all(dir)?;
+        let written = write_weapon_folder(dir, &recipe, &weapon, &projectiles)?;
+        return written
+            .into_iter()
+            .find(|p| {
+                p.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gltf"))
+            })
+            .ok_or_else(|| anyhow::anyhow!("weapon mix produced no glTF"));
     }
+    let recipe = file
+        .character()
+        .with_context(|| format!("invalid recipe {}", path.display()))?;
     let mut closures = HashMap::new();
     for (id, src) in &recipe.sources {
         closures.insert(id.clone(), load_source(id, src)?);
@@ -354,4 +391,44 @@ fn imported_texture_packages(path: &Path, pkg: &Package) -> Vec<PathBuf> {
     }
     found.truncate(16);
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unrealizer_core::recipe_file::RecipeKind;
+
+    #[test]
+    fn stage_recipe_parses_v1_envelope_and_resolves_relative_paths() {
+        let root =
+            std::env::temp_dir().join(format!("unrealizer-print-stage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let recipe_path = root.join("hero.recipe.json");
+        std::fs::write(
+            &recipe_path,
+            r#"{
+  "unrealizer_recipe": 1,
+  "kind": "character",
+  "recipe": {
+    "name": "TestHero",
+    "base": "body",
+    "sources": {
+      "body": { "package": "Animations/Human.ukx", "mesh": "Merc" }
+    }
+  }
+}"#,
+        )
+        .unwrap();
+
+        let parsed = parse_and_resolve_recipe(&recipe_path).unwrap();
+        assert_eq!(parsed.kind, RecipeKind::Character);
+        let ch = parsed.character().unwrap();
+        assert_eq!(ch.name, "TestHero");
+        assert_eq!(
+            ch.sources["body"].package,
+            root.join("Animations/Human.ukx")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

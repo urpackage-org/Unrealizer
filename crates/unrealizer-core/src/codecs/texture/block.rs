@@ -53,6 +53,36 @@ fn texture2ddecoder_err(e: &'static str) -> ParseError {
     }
 }
 
+fn decode_t2d<F>(w: usize, h: usize, needed: usize, data: &[u8], decoder: F) -> Result<Vec<u8>>
+where
+    F: FnOnce(&[u8], usize, usize, &mut [u32]) -> std::result::Result<(), &'static str>,
+{
+    if data.len() < needed {
+        return Err(ParseError::UnexpectedEof {
+            offset: 0,
+            needed,
+            available: data.len(),
+        });
+    }
+    let pixels = w.checked_mul(h).ok_or(ParseError::InvalidData {
+        offset: 0,
+        message: format!("texture dimensions overflow {w}x{h}"),
+    })?;
+    let mut px = vec![0u32; pixels];
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        decoder(data, w, h, &mut px)
+    })) {
+        Ok(res) => res.map_err(texture2ddecoder_err)?,
+        Err(_) => {
+            return Err(ParseError::DecompressionFailed {
+                offset: 0,
+                message: "texture2ddecoder panicked on corrupt block data".into(),
+            });
+        }
+    }
+    Ok(unpack_bgra_u32(&px))
+}
+
 pub fn decode(format: TextureFormat, data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
     check_dimensions(width, height)?;
     let (w, h) = (width as usize, height as usize);
@@ -65,65 +95,58 @@ pub fn decode(format: TextureFormat, data: &[u8], width: u32, height: u32) -> Re
         TextureFormat::Bc5 => decode_texpresso(TexpressoFormat::Bc5, data, w, h),
 
         TextureFormat::Bc6h { signed } => {
-            let mut px = vec![0u32; w * h];
-            texture2ddecoder::decode_bc6(data, w, h, &mut px, signed)
-                .map_err(texture2ddecoder_err)?;
-            Ok(unpack_bgra_u32(&px))
+            let needed = w.div_ceil(4) * h.div_ceil(4) * 16;
+            decode_t2d(w, h, needed, data, |d, w, h, px| {
+                texture2ddecoder::decode_bc6(d, w, h, px, signed)
+            })
         }
         TextureFormat::Bc7 => {
-            let mut px = vec![0u32; w * h];
-            texture2ddecoder::decode_bc7(data, w, h, &mut px).map_err(texture2ddecoder_err)?;
-            Ok(unpack_bgra_u32(&px))
+            let needed = w.div_ceil(4) * h.div_ceil(4) * 16;
+            decode_t2d(w, h, needed, data, texture2ddecoder::decode_bc7)
         }
         TextureFormat::Etc1 => {
-            let mut px = vec![0u32; w * h];
-            texture2ddecoder::decode_etc1(data, w, h, &mut px).map_err(texture2ddecoder_err)?;
-            Ok(unpack_bgra_u32(&px))
+            let needed = w.div_ceil(4) * h.div_ceil(4) * 8;
+            decode_t2d(w, h, needed, data, texture2ddecoder::decode_etc1)
         }
         TextureFormat::Etc2Rgb => {
-            let mut px = vec![0u32; w * h];
-            texture2ddecoder::decode_etc2_rgb(data, w, h, &mut px).map_err(texture2ddecoder_err)?;
-            Ok(unpack_bgra_u32(&px))
+            let needed = w.div_ceil(4) * h.div_ceil(4) * 8;
+            decode_t2d(w, h, needed, data, texture2ddecoder::decode_etc2_rgb)
         }
         TextureFormat::Etc2Rgba1 => {
-            let mut px = vec![0u32; w * h];
-            texture2ddecoder::decode_etc2_rgba1(data, w, h, &mut px)
-                .map_err(texture2ddecoder_err)?;
-            Ok(unpack_bgra_u32(&px))
+            let needed = w.div_ceil(4) * h.div_ceil(4) * 8;
+            decode_t2d(w, h, needed, data, texture2ddecoder::decode_etc2_rgba1)
         }
         TextureFormat::Etc2Rgba8 => {
-            let mut px = vec![0u32; w * h];
-            texture2ddecoder::decode_etc2_rgba8(data, w, h, &mut px)
-                .map_err(texture2ddecoder_err)?;
-            Ok(unpack_bgra_u32(&px))
+            let needed = w.div_ceil(4) * h.div_ceil(4) * 16;
+            decode_t2d(w, h, needed, data, texture2ddecoder::decode_etc2_rgba8)
         }
         TextureFormat::Astc {
             block_width,
             block_height,
         } => {
-            let mut px = vec![0u32; w * h];
-            texture2ddecoder::decode_astc(
-                data,
-                w,
-                h,
-                block_width as usize,
-                block_height as usize,
-                &mut px,
-            )
-            .map_err(texture2ddecoder_err)?;
-            Ok(unpack_bgra_u32(&px))
+            if !(4..=12).contains(&block_width) || !(4..=12).contains(&block_height) {
+                return Err(ParseError::InvalidData {
+                    offset: 0,
+                    message: format!("invalid ASTC block size {block_width}x{block_height}"),
+                });
+            }
+            let (bw, bh) = (block_width as usize, block_height as usize);
+            let needed = w.div_ceil(bw) * h.div_ceil(bh) * 16;
+            decode_t2d(w, h, needed, data, |d, w, h, px| {
+                texture2ddecoder::decode_astc(d, w, h, bw, bh, px)
+            })
         }
         TextureFormat::Pvrtc2Bpp => {
-            let mut px = vec![0u32; w * h];
-            texture2ddecoder::decode_pvrtc(data, w, h, &mut px, true)
-                .map_err(texture2ddecoder_err)?;
-            Ok(unpack_bgra_u32(&px))
+            let needed = (w * h).div_ceil(4).max(8);
+            decode_t2d(w, h, needed, data, |d, w, h, px| {
+                texture2ddecoder::decode_pvrtc(d, w, h, px, true)
+            })
         }
         TextureFormat::Pvrtc4Bpp => {
-            let mut px = vec![0u32; w * h];
-            texture2ddecoder::decode_pvrtc(data, w, h, &mut px, false)
-                .map_err(texture2ddecoder_err)?;
-            Ok(unpack_bgra_u32(&px))
+            let needed = (w * h).div_ceil(2).max(8);
+            decode_t2d(w, h, needed, data, |d, w, h, px| {
+                texture2ddecoder::decode_pvrtc(d, w, h, px, false)
+            })
         }
 
         TextureFormat::P8
@@ -260,5 +283,22 @@ mod tests {
     fn unsupported_encode_target_reports_clear_error() {
         let rgba = solid_rgba(4, 4, [1, 2, 3, 4]);
         assert!(encode(TextureFormat::Bc7, &rgba, 4, 4).is_err());
+    }
+
+    #[test]
+    fn truncated_texture2ddecoder_and_zero_astc_block_fail_fast_without_oom() {
+        assert!(decode(TextureFormat::Bc7, &[0u8; 4], 16384, 16384).is_err());
+        assert!(decode(
+            TextureFormat::Astc {
+                block_width: 0,
+                block_height: 4,
+            },
+            &[0u8; 16],
+            4,
+            4,
+        )
+        .is_err());
+        // Third-party decoder panics on corrupt blocks must convert to Err, not unwind.
+        assert!(decode_t2d(4, 4, 0, &[0u8; 4], |_, _, _, _| panic!("corrupt block")).is_err());
     }
 }

@@ -86,6 +86,7 @@ impl ViewerApp {
 
     pub(super) fn poll_bridge(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         while let Ok(done) = self.bridge_open_rx.try_recv() {
+            self.bridge_opening = false;
             if Instant::now() >= done.deadline {
                 let _ = done.reply.send(BridgeResponse::err(
                     "viewer open timed out before finishing",
@@ -143,6 +144,7 @@ impl ViewerApp {
                         .update_material(0, done.slot, |m| apply_material_patch(m, &done.patch));
                     self.viewport
                         .keep_camera_across_revision(prev_rev, &self.scene);
+                    self.player.adopt_scene(&self.scene);
                     match self.material_slot_snapshot(done.slot) {
                         Some(snap) => BridgeResponse::ok(json!(snap)),
                         None => BridgeResponse::err("active model slot is no longer valid"),
@@ -296,7 +298,7 @@ impl ViewerApp {
                         "viewer has unsaved edits in text view; save or discard first",
                     ));
                 }
-                if self.loading.is_some() {
+                if self.loading.is_some() || self.bridge_opening {
                     return Some(BridgeResponse::err(
                         "viewer is currently loading another asset; retry once finished",
                     ));
@@ -317,6 +319,7 @@ impl ViewerApp {
                         Err(e) => BridgeResponse::err(e),
                     });
                 }
+                self.bridge_opening = true;
                 let tx = self.bridge_open_tx.clone();
                 let ctx = ctx.clone();
                 let reply_tx = reply.clone();
@@ -386,7 +389,7 @@ impl ViewerApp {
                             },
                             Err(e) => BridgeOpenResult {
                                 request: LoadRequest {
-                                    path: PathBuf::new(),
+                                    path: asset_path,
                                     object: None,
                                     archive_entry,
                                 },
@@ -401,6 +404,7 @@ impl ViewerApp {
                     })
                     .is_err()
                 {
+                    self.bridge_opening = false;
                     return Some(BridgeResponse::err(
                         "failed to spawn loader thread for viewer open",
                     ));
@@ -786,6 +790,7 @@ impl ViewerApp {
                 .update_material(0, slot, |m| apply_material_patch(m, &patch));
             self.viewport
                 .keep_camera_across_revision(prev_rev, &self.scene);
+            self.player.adopt_scene(&self.scene);
             ctx.request_repaint();
             return Some(
                 self.material_slot_snapshot(slot)
@@ -875,6 +880,7 @@ impl ViewerApp {
             .update_material(0, slot, |m| apply_material_patch(m, &patch));
         self.viewport
             .keep_camera_across_revision(prev_rev, &self.scene);
+        self.player.adopt_scene(&self.scene);
         ctx.request_repaint();
         Some(
             self.material_slot_snapshot(slot)
@@ -922,6 +928,7 @@ impl ViewerApp {
 
         if stop == Some(true) {
             self.player.stop();
+            self.player.adopt_scene(&self.scene);
             self.player.tick(0.0, &mut self.scene);
             ctx.request_repaint();
             return BridgeResponse::ok(json!(self.anim_player_snapshot()));
@@ -1003,6 +1010,7 @@ impl ViewerApp {
             };
         }
 
+        self.player.adopt_scene(&self.scene);
         self.player.tick(0.0, &mut self.scene);
         ctx.request_repaint();
         BridgeResponse::ok(json!(self.anim_player_snapshot()))

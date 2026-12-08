@@ -260,21 +260,31 @@ pub fn split_pieces(mesh: &Mesh) -> Vec<Mesh> {
 /// axis is cut into equal slabs. Returns the parts and whether every cut
 /// could be capped.
 pub fn split_to_fit(mesh: &Mesh, bed: Vec3, cap_material: u32) -> (Vec<Mesh>, bool) {
+    const MAX_SPLIT_PARTS: usize = 64;
     let mut parts = vec![mesh.clone()];
     let mut capped = true;
     for axis in [2usize, 0, 1] {
+        let total = parts.len();
         let mut next = Vec::new();
-        for part in parts {
+        for (idx, part) in parts.into_iter().enumerate() {
             let Some((lo, hi)) = part.bounds() else {
                 continue;
             };
             let size = hi[axis] - lo[axis];
             let limit = bed[axis] * 0.95;
-            if size <= limit {
+            if !limit.is_finite() || limit <= 0.0 || !size.is_finite() || size <= limit {
                 next.push(part);
                 continue;
             }
-            let n = (size / limit).ceil() as usize;
+            let reserved_for_rest = total - idx - 1;
+            let budget = MAX_SPLIT_PARTS
+                .saturating_sub(next.len().saturating_add(reserved_for_rest))
+                .max(1);
+            let n = ((size / limit).ceil() as usize).clamp(1, budget);
+            if n <= 1 {
+                next.push(part);
+                continue;
+            }
             let mut rest = part;
             for k in 1..n {
                 let at = lo[axis] + size * k as f32 / n as f32;
@@ -343,6 +353,16 @@ mod tests {
         assert_eq!(parts.len(), 3);
         for p in &parts {
             assert!(analyze(p).watertight);
+        }
+    }
+
+    #[test]
+    fn split_to_fit_ignores_zero_negative_and_nan_beds_without_hanging() {
+        let m = cube(10.0);
+        for bed in [Vec3::ZERO, Vec3::splat(-5.0), Vec3::splat(f32::NAN)] {
+            let (parts, ok) = split_to_fit(&m, bed, 0);
+            assert!(ok);
+            assert_eq!(parts.len(), 1);
         }
     }
 }

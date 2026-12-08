@@ -72,13 +72,14 @@ pub fn export_closure(
 }
 
 /// Sanitize a texture/asset/sound name into a single safe filename stem with no
-/// path separators, drive letters, URI-unsafe delimiters (`#`, `?`, `%`,
-/// whitespace), control characters, or `.` / `..` segments.
+/// path separators, drive letters, Windows-illegal or DOS-reserved names,
+/// URI-unsafe delimiters (`#`, `?`, `%`, whitespace), control characters, or
+/// `.` / `..` segments.
 pub fn sanitize_file_stem(name: &str, fallback: &str) -> String {
     let mut cleaned: String = name
         .chars()
         .map(|c| match c {
-            '/' | '\\' | '\0' | ':' | '#' | '?' | '%' => '_',
+            '/' | '\\' | '\0' | ':' | '#' | '?' | '%' | '<' | '>' | '"' | '|' | '*' => '_',
             _ if c.is_control() || c.is_whitespace() => '_',
             _ => c,
         })
@@ -88,10 +89,23 @@ pub fn sanitize_file_stem(name: &str, fallback: &str) -> String {
     }
     let trimmed = cleaned.trim_matches('.');
     if trimmed.is_empty() {
-        fallback.to_string()
+        return fallback.to_string();
+    }
+    let head = trimmed.split('.').next().unwrap_or("");
+    if is_windows_reserved_name(head) {
+        format!("_{trimmed}")
     } else {
         trimmed.to_string()
     }
+}
+
+fn is_windows_reserved_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || matches!(
+            upper.as_bytes(),
+            [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
+        )
 }
 
 /// Sanitize a texture name into a safe filename stem (`texture` fallback).
@@ -1912,5 +1926,21 @@ mod tests {
                 "{uri} not in {expected_files:?}"
             );
         }
+    }
+
+    #[test]
+    fn sanitize_file_stem_blocks_traversal_windows_illegal_and_dos_names() {
+        assert_eq!(
+            sanitize_file_stem("../../etc/passwd", "x"),
+            "____etc_passwd"
+        );
+        assert_eq!(sanitize_file_stem(r"C:\evil\name", "x"), "C__evil_name");
+        assert_eq!(sanitize_file_stem("a<b>c*d?e|f\"", "x"), "a_b_c_d_e_f_");
+        assert_eq!(sanitize_file_stem("CON", "x"), "_CON");
+        assert_eq!(sanitize_file_stem("nul.txt", "x"), "_nul.txt");
+        assert_eq!(sanitize_file_stem("COM1", "x"), "_COM1");
+        assert_eq!(sanitize_file_stem("lpt9", "x"), "_lpt9");
+        assert_eq!(sanitize_file_stem("...", "fallback"), "_");
+        assert_eq!(sanitize_file_stem(".", "fallback"), "fallback");
     }
 }

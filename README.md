@@ -15,6 +15,7 @@
   <a href="https://gamebanana.com/members/808304"><img src="https://img.shields.io/badge/GameBanana-urPackage-FFB61C?style=flat-square&amp;labelColor=19100B" alt="GameBanana"></a>
   <a href="https://www.youtube.com/@urPackage"><img src="https://img.shields.io/badge/YouTube-%40urPackage-FFB61C?style=flat-square&amp;labelColor=19100B" alt="YouTube"></a>
   <a href="https://steamcommunity.com/id/urpackage"><img src="https://img.shields.io/badge/Steam-urPackage-FFB61C?style=flat-square&amp;labelColor=19100B" alt="Steam"></a>
+  <a href="https://dev.epicgames.com/community/profile/2zz21/jfishh"><img src="https://img.shields.io/badge/Epic%20Dev-jfishh-FFB61C?style=flat-square&amp;labelColor=19100B" alt="Epic Developer Community"></a>
   <a href="https://urpackage.net/"><img src="https://img.shields.io/badge/Mod%20Hub-urpackage.net-FFDE80?style=flat-square&amp;labelColor=19100B" alt="Mod Hub"></a>
 </p>
 
@@ -271,6 +272,8 @@ More Unreal Engine character packs, trailers, and WIPs from **urPackage**:
 - **GameBanana:** [gamebanana.com/members/808304](https://gamebanana.com/members/808304)
 - **YouTube:** [@urPackage](https://www.youtube.com/@urPackage)
 - **Steam:** [steamcommunity.com/id/urpackage](https://steamcommunity.com/id/urpackage)
+- **Epic Developer Community:** [dev.epicgames.com/community/profile/2zz21/jfishh](https://dev.epicgames.com/community/profile/2zz21/jfishh)
+- **Epic Forums (Unrealizer):** [forums.unrealengine.com](https://forums.unrealengine.com/t/unrealizer-free-open-source-tool-to-bring-classic-ut-assets-into-ue5-as-gltf/2879313)
 - **GitHub & Mod Hub:** [github.com/urpackage](https://github.com/urpackage) · [urpackage.net](https://urpackage.net/)
 
 urPackage is made by Jared Fisher (jf1shh). Contact: [urpackage@gmail.com](mailto:urpackage@gmail.com).

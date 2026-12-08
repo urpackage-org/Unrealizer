@@ -29,6 +29,8 @@ The programs are in `target/release/`: `unrealizer` and `unrealizer-viewer` (`.e
 
 Docs worth reading before changing a format: [findings](../findings.md) (format facts and how each was verified) and [games](../games.md), which is generated from `crates/unrealizer-core/src/games/catalog.rs` by `unrealizer support --markdown`. Edit the catalog, not the page.
 
+If your change follows another project's format code, name it in a source comment and add it to [CREDITS.md](../../CREDITS.md). Adapted code also needs its license notice in `third-party/` ([LEGAL.md](../../LEGAL.md) explains).
+
 ## Run the tests
 
 ```

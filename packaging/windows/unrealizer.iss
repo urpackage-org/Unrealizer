@@ -44,6 +44,7 @@ Source: "{#BinDir}\unrealizer-viewer.exe"; DestDir: "{app}"; Flags: ignoreversio
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LEGAL.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\CREDITS.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\THIRD-PARTY-LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\BRING-YOUR-OWN-GAME-FILES.txt"; DestDir: "{app}"; Flags: ignoreversion isreadme
 

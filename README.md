@@ -219,7 +219,7 @@ Prebuilt downloads are on the [Releases](https://github.com/urpackage-org/Unreal
 - **Windows:** Run `unrealizer-<version>-windows-x86_64-setup.exe`. It installs per user without an admin prompt, adds `unrealizer` to PATH, and creates a Start menu shortcut for the viewer. A standalone `.zip` is available alongside it.
 - **Linux:** Unpack `unrealizer-<version>-linux-x86_64.tar.gz` and run `./install.sh` (installs to `~/.local/bin`; `./install.sh --uninstall` removes it).
 
-Every download includes `LICENSE`, `LEGAL.md`, `THIRD-PARTY-LICENSES.txt`, and `BRING-YOUR-OWN-GAME-FILES.txt`. Building and cutting releases: [docs/releasing.md](docs/releasing.md).
+Every download includes `LICENSE`, `LEGAL.md`, `CREDITS.md`, `THIRD-PARTY-LICENSES.txt`, and `BRING-YOUR-OWN-GAME-FILES.txt`. Building and cutting releases: [docs/releasing.md](docs/releasing.md).
 
 ## First steps
 
@@ -274,6 +274,12 @@ More Unreal Engine character packs, trailers, and WIPs from **urPackage**:
 - **GitHub & Mod Hub:** [github.com/urpackage](https://github.com/urpackage) · [urpackage.net](https://urpackage.net/)
 
 urPackage is made by Jared Fisher (jf1shh). Contact: [urpackage@gmail.com](mailto:urpackage@gmail.com).
+
+## Credits
+
+Unrealizer's format readers draw on UE Viewer (UModel), SurrealEngine,
+CUE4Parse, FModel, repak, OldUnreal, the Unreal Wiki and others. Full list,
+with licenses: [CREDITS.md](CREDITS.md).
 
 ## License
 

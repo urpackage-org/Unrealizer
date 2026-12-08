@@ -15,6 +15,7 @@ specific questions.
 | [Character mixer](../character-mixer.md) | How mixing works and its limits. |
 | [3D viewer](../viewer/README.md) | Using `unrealizer-viewer`. |
 | [Bring your own game files](../../LEGAL.md) | What you may and may not distribute. |
+| [Credits](../../CREDITS.md) | The projects and research Unrealizer builds on. |
 
 ## For contributors
 

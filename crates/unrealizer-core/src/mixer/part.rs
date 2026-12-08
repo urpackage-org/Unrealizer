@@ -12,7 +12,9 @@ use crate::ir::{IrMeshSection, IrSkeletalMesh};
 /// [`BodyRegion::ALL`].
 pub fn triangle_regions(mesh: &IrSkeletalMesh, rig: &RigMap) -> Vec<BodyRegion> {
     mesh.indices
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .map(|tri| {
             let mut weight: BTreeMap<BodyRegion, f32> = BTreeMap::new();
             for &vi in tri {
@@ -88,7 +90,7 @@ pub fn extract_part_with_cuts(
 
     let key = |p: [f32; 3]| p.map(f32::to_bits);
     let mut left_behind: HashSet<[u32; 3]> = HashSet::new();
-    for (t, tri) in mesh.indices.chunks_exact(3).enumerate() {
+    for (t, tri) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
         if !regions.contains(&tri_region[t]) {
             for &vi in tri {
                 if let Some(v) = mesh.vertices.get(vi as usize) {
@@ -100,7 +102,7 @@ pub fn extract_part_with_cuts(
 
     let mut remap = vec![u32::MAX; mesh.vertices.len()];
     let mut by_slot: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
-    for (t, tri) in mesh.indices.chunks_exact(3).enumerate() {
+    for (t, tri) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
         if !regions.contains(&tri_region[t])
             || tri.iter().any(|&vi| vi as usize >= mesh.vertices.len())
         {

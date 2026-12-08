@@ -305,7 +305,7 @@ pub fn encode(job: &PrintJob, color: ColorMode) -> anyhow::Result<Vec<u8>> {
 fn average(img: &crate::model::Image) -> [u8; 3] {
     let mut acc = [0u64; 3];
     let n = (img.rgba.len() / 4).max(1) as u64;
-    for p in img.rgba.chunks_exact(4) {
+    for p in img.rgba.as_chunks::<4>().0 {
         for i in 0..3 {
             acc[i] += p[i] as u64;
         }

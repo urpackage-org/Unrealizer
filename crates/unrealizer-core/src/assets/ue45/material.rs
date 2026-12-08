@@ -115,14 +115,15 @@ pub fn read_material<F>(
 where
     F: FnMut(&str) -> Result<LoadedPackage>,
 {
-    let mut visited: HashSet<(String, String)> = HashSet::new();
-    let mut chain: Vec<(
+    type MaterialChainEntry = (
         String,
         Props,
         Vec<TexCandidate>,
         Vec<(String, [f32; 4])>,
         bool,
-    )> = Vec::new();
+    );
+    let mut visited: HashSet<(String, String)> = HashSet::new();
+    let mut chain: Vec<MaterialChainEntry> = Vec::new();
     let mut owned_packages: Vec<LoadedPackage> = Vec::new();
 
     // First hop uses the caller's `&LoadedPackage`; parents are owned in `owned_packages`.

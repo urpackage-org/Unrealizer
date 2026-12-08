@@ -261,7 +261,7 @@ fn run_in(a: &PrintArgs, json: bool, work: &Path) -> anyhow::Result<()> {
             super::ue45::export_textured_gltf(&a.input, a.asset.as_deref(), &[], &dir, false)?;
             find_gltf(&dir)?
         }
-    } else if ext == "umap" {
+    } else if super::ue45::is_ue45_umap(&a.input) {
         let dir = work.join("map");
         super::ue45::convert_map(&a.input, &dir).context("failed to convert the map")?;
         find_gltf(&dir)?

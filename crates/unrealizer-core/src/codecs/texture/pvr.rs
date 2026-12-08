@@ -90,8 +90,8 @@ pub fn decode_pvr(data: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
         DATA_SMALL_VQ => {
             let entries = match w {
                 ..=16 => 16,
-                ..=32 => 32,
-                ..=64 => 128,
+                17..=32 => 32,
+                33..=64 => 128,
                 _ => 256,
             };
             decode_vq(payload, w, h, pixel_fmt, false, entries, base + 16)?
@@ -99,7 +99,7 @@ pub fn decode_pvr(data: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
         DATA_SMALL_VQ_MIPS => {
             let entries = match w {
                 ..=16 => 16,
-                ..=32 => 64,
+                17..=32 => 64,
                 _ => 256,
             };
             decode_vq(payload, w, h, pixel_fmt, true, entries, base + 16)?
@@ -190,7 +190,11 @@ fn decode_twiddled_or_linear(
     twiddled: bool,
     offset: usize,
 ) -> Result<Vec<u8>> {
-    if twiddled && (!w.min(h).is_power_of_two() || w % w.min(h) != 0 || h % w.min(h) != 0) {
+    if twiddled
+        && (!w.min(h).is_power_of_two()
+            || !w.is_multiple_of(w.min(h))
+            || !h.is_multiple_of(w.min(h)))
+    {
         return Err(ParseError::InvalidData {
             offset: offset as u64,
             message: format!("twiddled PVRT dimensions {w}x{h} must tile square powers of two"),
@@ -238,7 +242,10 @@ fn decode_vq(
     }
     let bw = w / 2;
     let bh = h / 2;
-    if !bw.min(bh).is_power_of_two() || bw % bw.min(bh) != 0 || bh % bw.min(bh) != 0 {
+    if !bw.min(bh).is_power_of_two()
+        || !bw.is_multiple_of(bw.min(bh))
+        || !bh.is_multiple_of(bw.min(bh))
+    {
         return Err(ParseError::InvalidData {
             offset: offset as u64,
             message: format!("VQ PVRT block grid {bw}x{bh} must tile square powers of two"),

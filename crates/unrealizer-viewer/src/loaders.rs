@@ -2891,7 +2891,11 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                     gltf::animation::util::ReadOutputs::Rotations(r) => {
                         let raw: Vec<[f32; 4]> = r.into_f32().collect();
                         let mut rots: Vec<glam::Quat> = if is_cubic {
-                            raw.chunks_exact(3).map(|c| safe_quat(c[1])).collect()
+                            raw.as_chunks::<3>()
+                                .0
+                                .iter()
+                                .map(|c| safe_quat(c[1]))
+                                .collect()
                         } else {
                             raw.into_iter().map(safe_quat).collect()
                         };
@@ -2908,7 +2912,11 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                     gltf::animation::util::ReadOutputs::Translations(t) => {
                         let raw: Vec<[f32; 3]> = t.collect();
                         let mut trans: Vec<Vec3> = if is_cubic {
-                            raw.chunks_exact(3).map(|c| Vec3::from(c[1])).collect()
+                            raw.as_chunks::<3>()
+                                .0
+                                .iter()
+                                .map(|c| Vec3::from(c[1]))
+                                .collect()
                         } else {
                             raw.into_iter().map(Vec3::from).collect()
                         };
@@ -2960,13 +2968,17 @@ fn gltf_image_rgba(img: gltf::image::Data, name: String) -> Option<ViewImage> {
         Format::R8G8B8A8 => img.pixels,
         Format::R8G8B8 => img
             .pixels
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .flat_map(|c| [c[0], c[1], c[2], 255])
             .collect(),
         Format::R8 => img.pixels.iter().flat_map(|&v| [v, v, v, 255]).collect(),
         Format::R8G8 => img
             .pixels
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .flat_map(|c| [c[0], c[0], c[0], c[1]])
             .collect(),
         _ => return None,

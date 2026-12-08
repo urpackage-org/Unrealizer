@@ -110,7 +110,7 @@ fn name_index(names: &[String], name: &str) -> i32 {
 
 fn rgba8_to_bgra8(pixels: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(pixels.len());
-    for chunk in pixels.chunks_exact(4) {
+    for chunk in pixels.as_chunks::<4>().0 {
         out.extend_from_slice(&[chunk[2], chunk[1], chunk[0], chunk[3]]);
     }
     out
@@ -147,6 +147,7 @@ fn write_name_table(w: &mut BinaryWriter, names: &[String]) {
 
 /// Writes one ue4 522 `FObjectExport` with a zero `SerialOffset` and
 /// returns that field's position for backpatching.
+#[allow(clippy::too_many_arguments)]
 fn write_export_entry(
     w: &mut BinaryWriter,
     class_raw: i32,
@@ -442,8 +443,8 @@ pub fn write_package(pkg: &ConvertedPackage) -> Result<Vec<u8>> {
             .copied()
             .unwrap_or(class_import_idx);
 
-        let class_raw = -(class_import_idx as i32) - 1;
-        let super_raw = -(super_import_idx as i32) - 1;
+        let class_raw = -class_import_idx - 1;
+        let super_raw = -super_import_idx - 1;
         let archetype_raw = 0;
         let outer_raw = 0;
         let object_name_idx = name_to_idx.get(object_name).copied().unwrap_or(0);

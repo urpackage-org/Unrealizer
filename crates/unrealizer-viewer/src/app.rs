@@ -146,7 +146,7 @@ impl ChannelMode {
             return rgba.to_vec();
         }
         let mut out = Vec::with_capacity(rgba.len());
-        for px in rgba.chunks_exact(4) {
+        for px in rgba.as_chunks::<4>().0 {
             match self {
                 ChannelMode::Rgba => unreachable!(),
                 ChannelMode::Rgb => out.extend_from_slice(&[px[0], px[1], px[2], 255]),

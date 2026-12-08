@@ -54,8 +54,16 @@ pub(super) fn parse_static_mesh(
     let props =
         crate::assets::common::read_property_list_ue12_struct_arrays(&mut r, pkg, &["Materials"])?;
     let section_materials = materials_from_props(pkg, &props);
-    let _bounds = crate::assets::common::read_fbox(&mut r)?;
+    let bounds = crate::assets::common::read_fbox(&mut r)?;
     let _sphere = crate::assets::common::read_fsphere(&mut r)?;
+
+    // Pre-retail Unreal II builds (`v110`, licensee `1585`, e.g.
+    // `ParticleRes/ImpactFX.u`) use the pre-v112 inline StaticMesh layout: no
+    // second `FBox`, inline section material ref, and interleaved 32-byte
+    // vertices (position, normal, UV).
+    if pkg.header.is_unreal2() && pkg.header.licensee_version == 1585 {
+        return parse_static_mesh_u2_early(export, &mut r, bounds, &section_materials);
+    }
 
     // Unreal II (version 110) already writes the version-112 layout.
     if r.version < 112 && !pkg.header.is_unreal2() {
@@ -85,6 +93,12 @@ pub(super) fn parse_static_mesh(
     // Serialized a second time (UPrimitive field duplicated in the stream).
     let _bounds2 = crate::assets::common::read_fbox(&mut r)?;
 
+    if pkg.header.uses_uc1_names() {
+        // Unreal Championship 1 (Xbox, v119/lic=28..=30) writes 24 bytes of
+        // quantization floats (VectorBase + VectorScale) before VertexStream.
+        r.skip(24)?;
+    }
+
     if pkg.header.is_uc2() {
         // UC2 adds a quantization header (`is_uc2` guarantees version >= 135):
         // f120, VectorScale, four ints (>= 135) and VectorBase (>= 137).
@@ -104,7 +118,11 @@ pub(super) fn parse_static_mesh(
 
     // Vertex stream: TArray<FStaticMeshVertex> + Revision.
     let vertex_count = ensure_count(r.read_array_count()?, "vertex stream")?;
-    let mut vertices = Vec::with_capacity(vertex_count);
+    let mut vertices = Vec::with_capacity(crate::assets::common::safe_vec_capacity(
+        vertex_count,
+        r.remaining(),
+        24,
+    ));
     for _ in 0..vertex_count {
         let position = r.read_fvector()?;
         let normal = r.read_fvector()?;
@@ -122,10 +140,18 @@ pub(super) fn parse_static_mesh(
 
     // UV streams: one TArray<FMeshUVFloat> + two ints per set.
     let uv_set_count = ensure_count(r.read_array_count()?, "UV streams")?;
-    let mut uvs: Vec<Vec<[f32; 2]>> = Vec::with_capacity(uv_set_count);
+    let mut uvs: Vec<Vec<[f32; 2]>> = Vec::with_capacity(crate::assets::common::safe_vec_capacity(
+        uv_set_count,
+        r.remaining(),
+        8,
+    ));
     for _ in 0..uv_set_count {
         let count = ensure_count(r.read_array_count()?, "UV stream")?;
-        let mut set = Vec::with_capacity(count);
+        let mut set = Vec::with_capacity(crate::assets::common::safe_vec_capacity(
+            count,
+            r.remaining(),
+            8,
+        ));
         for _ in 0..count {
             let u = r.read_f32()?;
             let v = r.read_f32()?;
@@ -153,6 +179,7 @@ pub(super) fn parse_static_mesh(
     };
     let mut mesh = build_mesh(
         export,
+        bounds,
         &sections,
         &vertices,
         uvs.first().map(|v| &**v),
@@ -163,6 +190,72 @@ pub(super) fn parse_static_mesh(
         .map(|i| IrMeshMaterial {
             poly_flags: 0,
             texture_ref: section_materials.get(i).copied().unwrap_or(0),
+            skin_index: i as i32,
+        })
+        .collect();
+    Ok(mesh)
+}
+
+/// Parses the pre-retail Unreal II (`v110`, `licensee == 1585`, e.g. `ImpactFX.u`)
+/// inline `UStaticMesh` layout: no second `FBox`, inline section material
+/// compact index, and 32-byte interleaved vertex stream `(pos, normal, uv)`.
+fn parse_static_mesh_u2_early(
+    export: &ExportEntry,
+    r: &mut PkgReader<'_>,
+    bounds: crate::assets::common::FBox,
+    section_materials: &[i32],
+) -> Result<IrSkeletalMesh> {
+    let section_count = ensure_count(r.read_array_count()?, "sections")?;
+    let mut sections = Vec::with_capacity(section_count.min(1024));
+    let mut inline_materials = Vec::with_capacity(section_count.min(1024));
+    for _ in 0..section_count {
+        let first_index = r.read_u16()? as u32;
+        let _first_vertex = r.read_u16()?;
+        let _last_vertex = r.read_u16()?;
+        let num_faces = r.read_u16()? as u32;
+        let is_strip = r.read_i32()? != 0;
+        let inline_mat = r.read_compact_index()?;
+        sections.push(RawSection {
+            is_strip,
+            first_index,
+            num_faces,
+        });
+        inline_materials.push(inline_mat);
+    }
+
+    let vertex_count = ensure_count(r.read_array_count()?, "vertex stream")?;
+    let cap = crate::assets::common::safe_vec_capacity(vertex_count, r.remaining(), 32);
+    let mut vertices = Vec::with_capacity(cap);
+    let mut uvs = Vec::with_capacity(cap);
+    for _ in 0..vertex_count {
+        let position = r.read_fvector()?;
+        let normal = r.read_fvector()?;
+        let u = r.read_f32()?;
+        let v = r.read_f32()?;
+        vertices.push(RawVertex {
+            position: [position.x, position.y, position.z],
+            normal: [normal.x, normal.y, normal.z],
+        });
+        uvs.push([u, v]);
+    }
+    let _vertex_revision = r.read_i32()?;
+
+    let indices = read_index_stream(r)?;
+    let (sections, indices) = if sections.iter().any(|s| s.is_strip) {
+        strips_to_lists(&sections, &indices)
+    } else {
+        (sections, indices)
+    };
+    let mut mesh = build_mesh(export, bounds, &sections, &vertices, Some(&uvs), &indices)?;
+    mesh.materials = (0..sections.len())
+        .map(|i| IrMeshMaterial {
+            poly_flags: 0,
+            texture_ref: inline_materials
+                .get(i)
+                .copied()
+                .filter(|&m| m != 0)
+                .or_else(|| section_materials.get(i).copied())
+                .unwrap_or(0),
             skin_index: i as i32,
         })
         .collect();
@@ -219,7 +312,11 @@ fn skip_color_stream(r: &mut PkgReader<'_>) -> Result<()> {
 
 fn read_index_stream(r: &mut PkgReader<'_>) -> Result<Vec<u32>> {
     let count = ensure_count(r.read_array_count()?, "index stream")?;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(crate::assets::common::safe_vec_capacity(
+        count,
+        r.remaining(),
+        2,
+    ));
     for _ in 0..count {
         out.push(r.read_u16()? as u32);
     }
@@ -229,6 +326,7 @@ fn read_index_stream(r: &mut PkgReader<'_>) -> Result<Vec<u32>> {
 
 fn build_mesh(
     export: &ExportEntry,
+    bounds: crate::assets::common::FBox,
     sections: &[RawSection],
     vertices: &[RawVertex],
     uvs: Option<&[[f32; 2]]>,
@@ -263,13 +361,28 @@ fn build_mesh(
     mesh.indices = indices.to_vec();
 
     if mesh.vertices.is_empty() {
-        return Err(ParseError::InvalidData {
-            offset: 0,
-            message: format!(
-                "empty static mesh: UE2 StaticMesh {} has no vertices or triangles (saved empty, nothing to convert)",
-                export.object_name
-            ),
-        });
+        return Err(ParseError::EmptyAsset(format!(
+            "empty static mesh: UE2 StaticMesh {} has no vertices or triangles (saved empty, nothing to convert)",
+            export.object_name
+        )));
+    }
+    if bounds.is_valid != 0 {
+        let dx = (bounds.max.x - bounds.min.x).abs();
+        let dy = (bounds.max.y - bounds.min.y).abs();
+        let dz = (bounds.max.z - bounds.min.z).abs();
+        if dx <= 1e-6 && dy <= 1e-6 && dz <= 1e-6 {
+            let all_collapsed = vertices.iter().all(|v| {
+                (v.position[0] - bounds.min.x).abs() <= 1e-5
+                    && (v.position[1] - bounds.min.y).abs() <= 1e-5
+                    && (v.position[2] - bounds.min.z).abs() <= 1e-5
+            });
+            if all_collapsed {
+                return Err(ParseError::EmptyAsset(format!(
+                    "empty static mesh: UE2 StaticMesh {} has zero-size geometry (saved empty, nothing to convert)",
+                    export.object_name
+                )));
+            }
+        }
     }
     // A misread layout can still "succeed" (e.g. 31 vertices and no
     // triangles); report that instead of exporting a broken mesh.
@@ -308,10 +421,9 @@ fn materials_from_props(pkg: &Package, props: &[crate::assets::common::Ue12Prope
         return Vec::new();
     };
     let mut out = Vec::new();
-    if pkg.header.is_unreal2() {
-        // Unreal II writes each FStaticMeshMaterial natively, not as a tagged
-        // list: a one-byte flag (1 in every stock mesh) then the `Material`
-        // compact index.
+    if pkg.header.is_unreal2() || pkg.header.uses_uc1_names() {
+        // Unreal II and UC1 Xbox write each FStaticMeshMaterial natively, not
+        // as a tagged list: a one-byte flag then the `Material` compact index.
         for _ in 0..count.clamp(0, 256) {
             let (Ok(_flag), Ok(material)) = (r.read_u8(), r.read_compact_index()) else {
                 break;
@@ -394,5 +506,253 @@ mod tests {
         let (out_secs, out_idx) = strips_to_lists(&sections, &[1, 2, 0, 3]);
         assert_eq!(out_secs[0].num_faces, 2);
         assert_eq!(out_idx, vec![1, 2, 0, 0, 2, 3]);
+    }
+
+    #[test]
+    fn early_unreal2_static_mesh_reads_inline_sections_and_interleaved_vertices() {
+        let mut pkg =
+            Package::parse(&crate::package::build_minimal_ue1_package()).expect("fixture parses");
+        pkg.header.generation = crate::package::EngineGeneration::Ue2;
+        pkg.header.version = 110;
+        pkg.header.licensee_version = 1585;
+        pkg.names = vec![crate::package::NameTableEntry {
+            name: "None".into(),
+            ..Default::default()
+        }];
+
+        let mut data = Vec::new();
+        data.push(0); // None property terminator
+        data.extend_from_slice(&[0u8; 25 + 16]); // FBox + FSphere
+        data.push(1); // 1 section
+        data.extend_from_slice(&0u16.to_le_bytes()); // first_index
+        data.extend_from_slice(&0u16.to_le_bytes()); // first_vertex
+        data.extend_from_slice(&2u16.to_le_bytes()); // last_vertex
+        data.extend_from_slice(&1u16.to_le_bytes()); // num_faces
+        data.extend_from_slice(&0i32.to_le_bytes()); // is_strip = false
+        data.push(5); // inline_mat compact index = 5
+
+        data.push(3); // 3 vertices
+        for (px, u) in [(0.0f32, 0.0f32), (1.0, 0.5), (0.0, 1.0)] {
+            for f in [px, 0.0, 0.0, 0.0, 0.0, 1.0, u, 0.25] {
+                data.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        data.extend_from_slice(&1i32.to_le_bytes()); // vertex revision
+
+        data.push(3); // 3 indices
+        for idx in [0u16, 1, 2] {
+            data.extend_from_slice(&idx.to_le_bytes());
+        }
+        data.extend_from_slice(&1i32.to_le_bytes()); // index revision
+
+        let export = ExportEntry {
+            class: crate::package::ObjectRef::Null,
+            super_field: crate::package::ObjectRef::Null,
+            archetype: crate::package::ObjectRef::Null,
+            outer: crate::package::ObjectRef::Null,
+            object_name: "StaticMesh1".into(),
+            flags: 0,
+            serial_size: data.len() as i64,
+            serial_offset: 0,
+        };
+        let mesh = parse_static_mesh(&pkg, &export, &data).expect("v110/1585 StaticMesh parses");
+        assert_eq!(mesh.vertices.len(), 3);
+        assert_eq!(mesh.indices, vec![0, 1, 2]);
+        assert!((mesh.vertices[1].uv[0] - 0.5).abs() < 1e-6);
+        assert_eq!(mesh.materials[0].texture_ref, 5);
+    }
+
+    #[test]
+    fn build_mesh_flags_zero_extent_bounds_only_when_box_and_vertices_both_collapse() {
+        let export = ExportEntry {
+            class: crate::package::ObjectRef::Null,
+            super_field: crate::package::ObjectRef::Null,
+            archetype: crate::package::ObjectRef::Null,
+            outer: crate::package::ObjectRef::Null,
+            object_name: "StaticMesh0".into(),
+            flags: 0,
+            serial_size: 0,
+            serial_offset: 0,
+        };
+        let secs = [RawSection {
+            is_strip: false,
+            first_index: 0,
+            num_faces: 1,
+        }];
+        let mk_vert = || RawVertex {
+            position: [0.0; 3],
+            normal: [0.0, 0.0, 1.0],
+        };
+        let zeros = [mk_vert(), mk_vert(), mk_vert()];
+        let zero_box = crate::assets::common::FBox {
+            min: crate::package::primitives::FVector {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            max: crate::package::primitives::FVector {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            is_valid: 1,
+        };
+        let err = build_mesh(&export, zero_box, &secs, &zeros, None, &[0, 1, 2])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("saved empty"), "got: {err}");
+
+        // Non-zero FBox with collapsed vertices must NOT masquerade as "saved empty".
+        let nonzero_box = crate::assets::common::FBox {
+            min: crate::package::primitives::FVector {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            max: crate::package::primitives::FVector {
+                x: 10.0,
+                y: 10.0,
+                z: 10.0,
+            },
+            is_valid: 1,
+        };
+        assert!(build_mesh(&export, nonzero_box, &secs, &zeros, None, &[0, 1, 2]).is_ok());
+    }
+
+    #[test]
+    fn uc1_xbox_static_mesh_skips_24_byte_quantization_header() {
+        let mut pkg =
+            Package::parse(&crate::package::build_minimal_ue1_package()).expect("fixture parses");
+        pkg.header.generation = crate::package::EngineGeneration::Ue2;
+        pkg.header.version = 119;
+        pkg.header.licensee_version = 30;
+        pkg.names = vec![crate::package::NameTableEntry {
+            name: "None".into(),
+            ..Default::default()
+        }];
+
+        let mut data = Vec::new();
+        data.push(0); // None property terminator
+        data.extend_from_slice(&[0u8; 25 + 16]); // FBox + FSphere
+        data.push(1); // 1 section
+        data.extend_from_slice(&0i32.to_le_bytes()); // is_strip = false
+        data.extend_from_slice(&0u16.to_le_bytes()); // first_index
+        data.extend_from_slice(&0u16.to_le_bytes()); // first_vertex
+        data.extend_from_slice(&2u16.to_le_bytes()); // last_vertex
+        data.extend_from_slice(&0u16.to_le_bytes()); // f_e
+        data.extend_from_slice(&1u16.to_le_bytes()); // num_faces
+        data.extend_from_slice(&[0u8; 25]); // bounds2
+        data.extend_from_slice(&[0u8; 24]); // UC1 quantization floats
+
+        data.push(3); // 3 vertices
+        for pos in [[0.0f32, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]] {
+            for f in [pos[0], pos[1], pos[2], 0.0, 0.0, 1.0] {
+                data.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        data.extend_from_slice(&4i32.to_le_bytes()); // vertex revision
+        data.push(0);
+        data.extend_from_slice(&4i32.to_le_bytes()); // color stream empty + rev
+        data.push(0);
+        data.extend_from_slice(&4i32.to_le_bytes()); // alpha stream empty + rev
+        data.push(0); // uv_set_count = 0
+        data.push(3); // 3 indices
+        for idx in [0u16, 1, 2] {
+            data.extend_from_slice(&idx.to_le_bytes());
+        }
+        data.extend_from_slice(&4i32.to_le_bytes()); // index1 revision
+        data.push(0);
+        data.extend_from_slice(&4i32.to_le_bytes()); // index2 stream empty + rev
+        data.push(0); // f108 collision ref
+
+        let export = ExportEntry {
+            class: crate::package::ObjectRef::Null,
+            super_field: crate::package::ObjectRef::Null,
+            archetype: crate::package::ObjectRef::Null,
+            outer: crate::package::ObjectRef::Null,
+            object_name: "Bars_01".into(),
+            flags: 0,
+            serial_size: data.len() as i64,
+            serial_offset: 0,
+        };
+        let mesh = parse_static_mesh(&pkg, &export, &data).expect("UC1 StaticMesh parses");
+        assert_eq!(mesh.vertices.len(), 3);
+        assert_eq!(mesh.indices, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn uc1_xbox_static_mesh_reads_binary_materials_without_tagged_walk_drift() {
+        let mut pkg =
+            Package::parse(&crate::package::build_minimal_ue1_package()).expect("fixture parses");
+        pkg.header.generation = crate::package::EngineGeneration::Ue2;
+        pkg.header.version = 119;
+        pkg.header.licensee_version = 30;
+        pkg.names = vec![
+            crate::package::NameTableEntry {
+                name: "None".into(),
+                ..Default::default()
+            },
+            crate::package::NameTableEntry {
+                name: "Materials".into(),
+                ..Default::default()
+            },
+        ];
+
+        // Materials ArrayProperty (type=9, size-encoding=5 -> u8 DataSize):
+        // 3 native entries: [01 95, 01 87, 01 89] (count=3 + 6 bytes = 7 bytes)
+        // CompactIndex 0x95 = -(0x15) = -21, 0x87 = -7, 0x89 = -9.
+        let mut data = Vec::new();
+        data.push(0x01); // name index 1 ("Materials")
+        data.push((5 << 4) | 9); // info: size_type=5 (1-byte size), type_id=9 (ArrayProperty)
+        data.push(7); // DataSize = 7
+        data.extend_from_slice(&[3, 0x01, 0x95, 0x01, 0x87, 0x01, 0x89]);
+        data.push(0); // None property terminator
+        data.extend_from_slice(&[0u8; 25 + 16]); // FBox + FSphere
+        data.push(3); // 3 sections (one per material)
+        for _ in 0..3 {
+            data.extend_from_slice(&0i32.to_le_bytes()); // is_strip = false
+            data.extend_from_slice(&0u16.to_le_bytes()); // first_index
+            data.extend_from_slice(&0u16.to_le_bytes()); // first_vertex
+            data.extend_from_slice(&2u16.to_le_bytes()); // last_vertex
+            data.extend_from_slice(&0u16.to_le_bytes()); // f_e
+            data.extend_from_slice(&1u16.to_le_bytes()); // num_faces
+        }
+        data.extend_from_slice(&[0u8; 25]); // bounds2
+        data.extend_from_slice(&[0u8; 24]); // UC1 quantization floats
+
+        data.push(3); // 3 vertices
+        for pos in [[0.0f32, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]] {
+            for f in [pos[0], pos[1], pos[2], 0.0, 0.0, 1.0] {
+                data.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        data.extend_from_slice(&4i32.to_le_bytes()); // vertex revision
+        data.push(0);
+        data.extend_from_slice(&4i32.to_le_bytes()); // color stream empty + rev
+        data.push(0);
+        data.extend_from_slice(&4i32.to_le_bytes()); // alpha stream empty + rev
+        data.push(0); // uv_set_count = 0
+        data.push(3); // 3 indices
+        for idx in [0u16, 1, 2] {
+            data.extend_from_slice(&idx.to_le_bytes());
+        }
+        data.extend_from_slice(&4i32.to_le_bytes()); // index1 revision
+        data.push(0);
+        data.extend_from_slice(&4i32.to_le_bytes()); // index2 stream empty + rev
+        data.push(0); // f108 collision ref
+
+        let export = ExportEntry {
+            class: crate::package::ObjectRef::Null,
+            super_field: crate::package::ObjectRef::Null,
+            archetype: crate::package::ObjectRef::Null,
+            outer: crate::package::ObjectRef::Null,
+            object_name: "MonitorA".into(),
+            flags: 0,
+            serial_size: data.len() as i64,
+            serial_offset: 0,
+        };
+        let mesh = parse_static_mesh(&pkg, &export, &data).expect("UC1 binary Materials parses");
+        let mat_refs: Vec<i32> = mesh.materials.iter().map(|m| m.texture_ref).collect();
+        assert_eq!(mat_refs, vec![-21, -7, -9]);
     }
 }

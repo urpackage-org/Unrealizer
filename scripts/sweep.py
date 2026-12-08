@@ -1287,7 +1287,8 @@ class Sweep:
             key = f"pak|{path}"
             if key in units.done:
                 return units.done[key]
-            notes = "; ".join(p.get("notes") or []) if isinstance(p.get("notes"), list) else str(p.get("notes") or "")
+            note_list = [str(n) for n in (p.get("notes") or [])] if isinstance(p.get("notes"), list) else ([str(p["notes"])] if p.get("notes") else [])
+            notes = "; ".join(note_list)
             rows: list[dict] = []
 
             def row(cls: str, obj: str, status: str, reason: str = "", **extra) -> None:
@@ -1296,6 +1297,25 @@ class Sweep:
             rc, text, _ = self.run(self.cli + ["--json", "list", path] + game, a.timeout)
             exports = (parse_exports(text) if rc == 0 else None) or []
             is_map = path.lower().endswith(".umap")
+            convertible_exports = sum(
+                1 for cls, nm in exports
+                if ASSET_CLASSES.get(cls) in ("skeletal_mesh", "vertex_mesh", "static_mesh", "texture", "sound")
+                and not nm.startswith("Default__")
+            )
+
+            def is_empty_note_for(asset_name: str, ac: str) -> bool:
+                if any(re.match(rf"^(?:static mesh|mesh|texture|sound) {re.escape(asset_name)} is saved empty\b", n, re.I) for n in note_list):
+                    return True
+                return (
+                    st == "nothing-to-convert"
+                    and convertible_exports <= 1
+                    and any(
+                        n.startswith(f"{path} is saved empty")
+                        or (ac == "sound" and "contains no inline or .ubulk audio payload" in n and "saved empty" in n)
+                        for n in note_list
+                    )
+                )
+
             outs = [] if is_map else list(p.get("outputs") or [])
             # batch writes one file per package, or one per page for a font
             # package with several textures (in export order).
@@ -1323,10 +1343,7 @@ class Sweep:
                     row(ac, name, "skipped", "no source text in the package")
                 elif cls in ("Cubemap", "TextureCube"):
                     row(ac, name, "skipped", "cubemap: it only points at its face textures")
-                elif st == "failed" and (
-                    "saved empty" in notes
-                    or (ac == "sound" and "contains no inline or .ubulk audio payload" in notes)
-                ):
+                elif st in ("failed", "nothing-to-convert") and is_empty_note_for(name, ac):
                     row(ac, name, "skipped", "saved empty in the package, nothing to convert")
                 elif st == "failed":
                     row(ac, name, "fail", f"convert: {error_line(notes)[-200:]}")
@@ -1529,12 +1546,16 @@ def parse_exports(out: str) -> list[tuple[str, str]] | None:
 
 
 def item_problems(p: dict) -> dict[tuple[str, str], str]:
-    """Batch's per-item failures: {('texture'|'sound'|'mesh'|'static mesh', lower name): why}."""
+    """Batch's per-item failures and saved-empty notes: {('texture'|'sound'|'mesh'|'static mesh', lower name): why}."""
     out = {}
     for pr in p.get("problems") or []:
         m = re.search(r"convert(?:ing)? (static mesh|mesh|texture|sound) (.+?)\.(?: This is|$)", pr.get("summary") or "")
         if m:
             out[(m.group(1), m.group(2).lower())] = (pr.get("technical") or pr.get("summary") or "")[:300]
+    for note in p.get("notes") or []:
+        m = re.match(r"^(static mesh|mesh|texture|sound) (.+?) is saved empty\b", str(note), re.I)
+        if m:
+            out.setdefault((m.group(1).lower(), m.group(2).lower()), str(note)[:300])
     return out
 
 
@@ -1926,13 +1947,24 @@ def evaluate(r: dict) -> dict:
             fails.append(("package-unreadable", f"package `{path}` unreadable: {notes[:160]}", notes or "unreadable"))
         elif p["status"] == "partial":
             warns.append(f"`{path}` partly converted: {notes[:160]}")
+    pkg_status = {p["path"]: p["status"] for p in (r.get("packages") or [])}
     rend = r.get("renders") or []
     saved_empty = 0
+    empty_u_maps = 0
     for x in rend:
         pose = x["kind"] == "mesh-anim"
         what = f"{'animation pose' if pose else 'render'} `{x['package']}` {x.get('asset') or x['kind']}"
         if x.get("error") and "saved empty" in x["error"]:
             saved_empty += 1  # the package itself holds an empty mesh: a note, not a failure
+        elif (
+            x.get("error")
+            and x["kind"] in ("map", "map-inside")
+            and x["package"].lower().endswith(".u")
+            and "particleres" in x["package"].lower().replace("\\", "/").split("/")
+            and pkg_status.get(x["package"]) != "failed"
+            and "has no geometry (0 triangles)" in x["error"]
+        ):
+            empty_u_maps += 1  # code/particle .u package holding an empty editor MyLevel
         elif x.get("error"):
             cat = "render-timeout" if x.get("rc") == "timeout" else ("anim-render-error" if pose else "render-error")
             fails.append((cat, f"{what}: {error_line(x['error'])[-160:]}", x["error"]))
@@ -1984,6 +2016,8 @@ def evaluate(r: dict) -> dict:
         warns.append(f"{len(frozen)} animation pose render(s) look the same as the rest pose, e.g. `{frozen[0]['package']}` {frozen[0].get('asset')} ({frozen[0].get('anim')})")
     if saved_empty:
         warns.append(f"{saved_empty} mesh(es) are saved empty in their package (nothing to convert)")
+    if empty_u_maps:
+        warns.append(f"{empty_u_maps} code package(s) (.u) hold an empty map (0 triangles, nothing to render)")
     if so.get("silent") or so.get("short"):
         warns.append(f"{so.get('silent', 0)} silent and {so.get('short', 0)} very short (under 10 ms) sounds")
     if t.get("transparent"):

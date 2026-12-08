@@ -101,10 +101,8 @@ impl FidelityReport {
             field: None,
             message: message_str.clone(),
         });
-        if severity == FidelitySeverity::Lossy {
-            if !self.dropped.contains(&message_str) {
-                self.dropped.push(message_str);
-            }
+        if severity == FidelitySeverity::Lossy && !self.dropped.contains(&message_str) {
+            self.dropped.push(message_str);
         }
     }
 

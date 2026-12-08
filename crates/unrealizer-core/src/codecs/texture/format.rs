@@ -24,8 +24,8 @@ pub enum TextureFormat {
     /// BC4/5, decode+encode via `texpresso`.
     Bc4,
     Bc5,
-    /// BC6H (HDR), decode-only via `texture2ddecoder` (already tonemapped
-    /// to LDR RGBA8 by that crate — see `block.rs`).
+    /// BC6H (HDR), decode-only via pure-Rust `codecs::texture::bc6h`
+    /// (already tonemapped/clamped to LDR RGBA8 — see `block.rs`).
     Bc6h {
         signed: bool,
     },

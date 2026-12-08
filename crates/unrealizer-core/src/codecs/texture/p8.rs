@@ -60,12 +60,12 @@ pub fn encode_p8(rgba8: &[u8], width: u32, height: u32) -> Result<(Vec<u8>, [[u8
     let palette_rgba = quant.color_map_rgba();
 
     let mut palette = [[0u8, 0, 0, 255]; 256];
-    for (slot, chunk) in palette.iter_mut().zip(palette_rgba.chunks_exact(4)) {
-        slot.copy_from_slice(chunk);
+    for (slot, chunk) in palette.iter_mut().zip(palette_rgba.as_chunks::<4>().0) {
+        *slot = *chunk;
     }
 
     let mut indices = Vec::with_capacity(width as usize * height as usize);
-    for pixel in rgba8.chunks_exact(4) {
+    for pixel in rgba8.as_chunks::<4>().0 {
         indices.push(quant.index_of(pixel) as u8);
     }
 
@@ -115,7 +115,7 @@ mod tests {
 
         // Every decoded pixel should land close to one of the two original
         // colors, not somewhere in between.
-        for chunk in decoded.chunks_exact(4) {
+        for &chunk in decoded.as_chunks::<4>().0 {
             let near_red = chunk[0] > 200 && chunk[1] < 55;
             let near_green = chunk[1] > 200 && chunk[0] < 55;
             assert!(

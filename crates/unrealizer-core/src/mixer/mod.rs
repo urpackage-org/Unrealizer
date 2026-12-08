@@ -334,11 +334,11 @@ pub fn mix(
     let mut source_slot_map: HashMap<(String, usize), usize> = HashMap::new();
     let mut piece_index = 0usize;
 
+    type NudgeGroupMap =
+        BTreeMap<(bool, ([u32; 3], [u32; 3], u32)), (PartNudge, BTreeSet<BodyRegion>)>;
+
     for id in &order {
-        let mut by_nudge: BTreeMap<
-            (bool, ([u32; 3], [u32; 3], u32)),
-            (PartNudge, BTreeSet<BodyRegion>),
-        > = BTreeMap::new();
+        let mut by_nudge: NudgeGroupMap = BTreeMap::new();
         for (&r, s) in &assignment {
             if s == id {
                 let n = nudges.get(&r).copied().unwrap_or_default().sanitized();
@@ -408,8 +408,8 @@ pub fn mix(
                 let n = verts.len() as f32;
                 let mut sum = [0.0f32; 3];
                 for v in &verts {
-                    for k in 0..3 {
-                        sum[k] += v.position[k];
+                    for (slot, &pos) in sum.iter_mut().zip(&v.position) {
+                        *slot += pos;
                     }
                 }
                 let centroid = [sum[0] / n, sum[1] / n, sum[2] / n];

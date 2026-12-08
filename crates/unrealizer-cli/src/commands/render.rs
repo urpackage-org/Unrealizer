@@ -355,6 +355,15 @@ pub fn run(args: &RenderArgs) -> anyhow::Result<()> {
             subject.name
         );
     }
+    if subject
+        .bounds()
+        .is_some_and(|(lo, hi)| (hi - lo).length_squared() <= 1e-12)
+    {
+        bail!(
+            "{} has zero-size geometry (all vertices at one point, nothing to render)",
+            subject.name
+        );
+    }
     scene.set_single(subject);
     if let Some(anim) = photo::apply_pose(&mut scene, &settings.pose)? {
         eprintln!("Posed from {anim}");

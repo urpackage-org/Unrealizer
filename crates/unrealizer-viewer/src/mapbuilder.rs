@@ -1367,8 +1367,10 @@ mod tests {
         std::fs::create_dir_all(&export_root).unwrap();
 
         for bad in ["../../pwn", r"C:\pwn", "DM:Test?"] {
-            let mut b = MapBuilder::default();
-            b.export_dir = export_root.display().to_string();
+            let mut b = MapBuilder {
+                export_dir: export_root.display().to_string(),
+                ..Default::default()
+            };
             b.project.name = bad.into();
             let (dir, _, _) = b.export().expect("sanitized export succeeds");
             assert!(

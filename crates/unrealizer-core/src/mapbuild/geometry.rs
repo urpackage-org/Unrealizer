@@ -404,14 +404,14 @@ pub fn mesh_polys(
         });
     };
     if mesh.sections.is_empty() {
-        for tri in mesh.indices.chunks_exact(3) {
+        for tri in mesh.indices.as_chunks::<3>().0 {
             emit(tri, 0);
         }
     } else {
         for s in &mesh.sections {
             let start = s.first_index as usize;
             let end = (start + s.index_count as usize).min(mesh.indices.len());
-            for tri in mesh.indices[start..end].chunks_exact(3) {
+            for tri in mesh.indices[start..end].as_chunks::<3>().0 {
                 emit(tri, s.material_index.max(0) as usize);
             }
         }

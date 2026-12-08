@@ -54,7 +54,7 @@ fn reads_real_ut3_skeletal_mesh() {
         .sockets
         .iter()
         .all(|s| (s.bone as usize) < 83 && !s.name.is_empty()));
-    assert!(!mesh.indices.is_empty() && mesh.indices.len() % 3 == 0);
+    assert!(!mesh.indices.is_empty() && mesh.indices.len().is_multiple_of(3));
     let n = mesh.vertices.len() as u32;
     assert!(mesh.indices.iter().all(|&i| i < n));
     // Every vertex is skinned to a real bone with weights summing to ~1.

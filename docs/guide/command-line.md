@@ -28,7 +28,7 @@ unrealizer scan <any game file or folder>
 | [`info`](#info) | Package header details |
 | [`list`](#list) | Every object in a package |
 | [`browse`](#browse) | Summary of a package plus details of one object |
-| [`convert`](#convert) | Character, weapon, static mesh or map to glTF; static mesh to UT2004 |
+| [`convert`](#convert) | Character, weapon, static mesh or map to glTF; character to FBX; static mesh to UT2004 |
 | [`export`](#export) | Character to glTF (older form of `convert`) |
 | [`export-mesh`](#export-mesh) | Static mesh to glTF or FBX |
 | [`export-mesh3d`](#export-mesh3d) | UE1 `_d.3d` + `_a.3d` vertex mesh to glTF |
@@ -113,7 +113,7 @@ A structured summary of a package. `--object` shows one export in detail (proper
 ### convert
 
 ```
-unrealizer convert <SOURCE> [--asset <NAME>] [--to gltf|ut2004|ue45] [-o <OUTPUT>] [options]
+unrealizer convert <SOURCE> [--asset <NAME>] [--to gltf|fbx|ut2004|ue45] [-o <OUTPUT>] [options]
 ```
 
 The main conversion command. With no `--asset`, it picks the asset from the package.
@@ -122,6 +122,7 @@ The main conversion command. With no `--asset`, it picks the asset from the pack
 |---|---|
 | `--asset <NAME>` | Which object to convert. Packages often hold several characters; name the one you want |
 | `--to gltf` | Default. Characters and weapons become one folder with the mesh, skeleton, animations and textures. Maps become a glTF scene plus `map.json` |
+| `--to fbx` | A UE1–UE3 skinned character as binary FBX: mesh, skeleton, bind pose and every skin weight (glTF keeps only 4 per vertex), with its animations as takes. Each animation is also written alone to `<Name>_Anims/<Animation>.fbx`, which is what you import into Unreal Engine 5 (see [Unreal Editor](unreal-editor.md#keeping-every-skin-weight-fbx)) |
 | `--to ut2004` | A static mesh (from UT3, for example) as UT2004 sources: ASE mesh, TGA textures and an `#exec` script for `ucc make`. `-o` is the UT2004 folder |
 | `--to ue45` | Experimental UE4/UE5-style package. UE doesn't load it as editable source; import the glTF instead |
 | `-o <OUTPUT>` | Output folder. Default: a folder named after the asset, in the current folder |
@@ -135,6 +136,9 @@ Examples:
 ```
 # A UT2004 character with skins
 unrealizer convert "<UT2004>/Animations/HumanFemaleA.ukx" --asset MercFemaleA --skins "<UT2004>/Textures/PlayerSkins.utx" -o out/MercFemaleA
+
+# The same character as FBX for Unreal Engine 5, with every skin weight and its animations
+unrealizer convert "<UT2004>/Animations/HumanFemaleA.ukx" --asset MercFemaleA --to fbx -o out/MercFemaleA-fbx
 
 # A UT99 map with its textures and meshes
 unrealizer convert "<UT99>/Maps/DM-Deck16][.unr" --search "<UT99>" -o out/Deck16

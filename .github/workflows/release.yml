@@ -73,7 +73,7 @@ jobs:
           name=unrealizer-${{ steps.version.outputs.version }}-linux-x86_64
           mkdir -p dist/$name
           cp target/${{ matrix.target }}/release/unrealizer target/${{ matrix.target }}/release/unrealizer-viewer dist/$name/
-          cp packaging/linux/install.sh packaging/linux/unrealizer-viewer.desktop README.md LICENSE LEGAL.md THIRD-PARTY-LICENSES.txt dist/$name/
+          cp packaging/linux/install.sh packaging/linux/unrealizer-viewer.desktop README.md LICENSE LEGAL.md CREDITS.md THIRD-PARTY-LICENSES.txt dist/$name/
           cp packaging/BRING-YOUR-OWN-GAME-FILES.txt dist/$name/
           chmod +x dist/$name/install.sh
           tar -C dist -czf dist/$name.tar.gz $name
@@ -86,7 +86,7 @@ jobs:
           $name = "unrealizer-${{ steps.version.outputs.version }}-windows-x86_64"
           $stage = "dist/$name"
           New-Item -ItemType Directory -Force $stage | Out-Null
-          Copy-Item target/${{ matrix.target }}/release/unrealizer.exe, target/${{ matrix.target }}/release/unrealizer-viewer.exe, README.md, LICENSE, LEGAL.md, THIRD-PARTY-LICENSES.txt, packaging/BRING-YOUR-OWN-GAME-FILES.txt $stage
+          Copy-Item target/${{ matrix.target }}/release/unrealizer.exe, target/${{ matrix.target }}/release/unrealizer-viewer.exe, README.md, LICENSE, LEGAL.md, CREDITS.md, THIRD-PARTY-LICENSES.txt, packaging/BRING-YOUR-OWN-GAME-FILES.txt $stage
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/$name.zip"
 
       - name: Package (Windows installer)

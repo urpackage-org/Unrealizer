@@ -19,6 +19,92 @@ import sys
 ROOTS = ("unrealizer-cli", "unrealizer-viewer")
 LICENSE_PREFIXES = ("license", "licence", "copying", "notice", "copyright", "unlicense")
 
+# Code vendored into or adapted for Unrealizer's own crates (see CREDITS.md).
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+INCLUDED = (
+    ("lzxd 0.2.7 (vendored, modified)", "https://github.com/Lonami/lzxd",
+     "crates/unrealizer-core/src/compression/lzxd/LICENSE-MIT"),
+    ("UE Viewer (format code adapted)", "https://github.com/gildor2/UEViewer",
+     "third-party/UEViewer-LICENSE.txt"),
+    ("Animation Compression Library (decoder adapted)", "https://github.com/nfrechette/acl",
+     "third-party/ACL-LICENSE.txt"),
+)
+
+
+MIT_TEXT = """Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+"""
+
+BSD3_TEXT = """Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+3. Neither the name of the copyright holder nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+"""
+
+
+def find_apache_text(packages):
+    """Full Apache-2.0 text, taken from a shipped crate that bundles it."""
+    for p in packages:
+        folder = os.path.dirname(p["manifest_path"])
+        for entry in ("LICENSE-APACHE", "LICENSE-APACHE.md", "LICENSE-APACHE-2.0"):
+            path = os.path.join(folder, entry)
+            if os.path.isfile(path):
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+                if "Apache License" in text and "Version 2.0" in text:
+                    return text.rstrip() + "\n"
+    return None
+
+
+def write_standard_license(out, package, apache_text):
+    """For a crate that ships no license file: its authors plus the standard text."""
+    license = package.get("license") or ""
+    authors = ", ".join(a.split(" <")[0] for a in package.get("authors") or [])
+    holder = authors or f"the {package['name']} authors"
+    out.write("This crate's package includes no license file; the standard text follows.\n\n")
+    options = [x.strip("() ") for x in license.replace("/", " OR ").split(" OR ")]
+    if "MIT" in options:
+        out.write(f"Copyright (c) {holder}\n\n{MIT_TEXT}\n")
+    elif "BSD-3-Clause" in options:
+        out.write(f"Copyright (c) {holder}\n\n{BSD3_TEXT}\n")
+    elif "Apache-2.0" in options and apache_text:
+        out.write(f"Copyright (c) {holder}\n\n{apache_text}\n")
+    else:
+        out.write(f"License: {license}. Authors: {holder}.\n\n")
+
 
 def license_files(manifest_path, declared):
     folder = os.path.dirname(manifest_path)
@@ -72,6 +158,7 @@ def main():
         key=lambda p: (p["name"], p["version"]),
     )
 
+    apache_text = find_apache_text(shipped)
     missing = []
     with open(args.out, "w", encoding="utf-8", newline="\n") as out:
         out.write("Third-party software in Unrealizer\n")
@@ -93,18 +180,22 @@ def main():
             files = license_files(p["manifest_path"], p.get("license_file"))
             if not files:
                 missing.append(f"{p['name']} {p['version']}")
-                out.write(
-                    "No license file is included in this crate's package. Its license is\n"
-                    f"{p.get('license')}; the standard text of that license applies.\n"
-                )
+                write_standard_license(out, p, apache_text)
             for path in files:
                 out.write(f"--- {os.path.basename(path)} ---\n")
                 with open(path, encoding="utf-8", errors="replace") as fh:
                     out.write(fh.read().rstrip() + "\n\n")
+        out.write("\n" + "=" * 78 + "\n")
+        out.write("Code from other projects included in Unrealizer's own crates\n")
+        out.write("=" * 78 + "\n")
+        for name, source, rel in INCLUDED:
+            out.write(f"\n{name}\nSource: {source}\n\n")
+            with open(os.path.join(ROOT, rel), encoding="utf-8") as fh:
+                out.write(fh.read().rstrip() + "\n")
 
     print(f"wrote {args.out}: {len(shipped)} crates, {len(missing)} without a bundled license file")
     for name in missing:
-        print(f"  no license file: {name}", file=sys.stderr)
+        print(f"  no license file (standard text used): {name}", file=sys.stderr)
 
 
 if __name__ == "__main__":

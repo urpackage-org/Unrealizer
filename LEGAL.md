@@ -14,9 +14,16 @@ planning something commercial, ask a lawyer.
   in the tradition of UEViewer (UModel) and CUE4Parse.
 - No textures, models, sounds, maps, scripts or other files from any game
   are included in releases, and none are downloaded by the tool.
-- "Unreal", "Unreal Tournament" and "Unreal Engine" are trademarks of Epic
-  Games, Inc. Unrealizer is a community project, not made, endorsed or
-  supported by Epic Games or any other publisher.
+- Unreal, Unreal Tournament, Unreal Championship, Unreal Engine and Gears of
+  War are trademarks or registered trademarks of Epic Games, Inc. or
+  Microsoft Corporation in the United States and elsewhere. Xbox is a
+  trademark of Microsoft, PlayStation of Sony Interactive Entertainment,
+  Dreamcast of Sega, and Oodle of Epic Games Tools. Other names belong to
+  their owners and are used only to say which files Unrealizer reads.
+  Unrealizer is a community project, not made, endorsed or supported by
+  Epic Games or any other publisher.
+- Credits for the projects and research Unrealizer builds on are in
+  [CREDITS.md](CREDITS.md).
 
 ## What you need
 
@@ -59,7 +66,9 @@ involved before releasing such a mod.
   not present, so anyone can build and test without owning every game.
 - Format knowledge from other open projects is welcome with credit; copying
   their code must respect their license (UEViewer is MIT, CUE4Parse is
-  GPL-3.0, SurrealEngine is zlib).
+  Apache-2.0, FModel is GPL-3.0, SurrealEngine is zlib). Add the project to
+  [CREDITS.md](CREDITS.md), and if you adapt code, put its license notice
+  in `third-party/` and list it in `scripts/third_party_licenses.py`.
 - The Xbox 360 LZX decoder in `crates/unrealizer-core/src/compression/lzxd/`
   is vendored and adapted from `lzxd` 0.2.7 (`MIT OR Apache-2.0`,
   Copyright (c) 2020 Lonami).

@@ -4,7 +4,7 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
-## Unreleased: Skinned-Character FBX Export + Animations (`feat/fbx-skeletal`, 2026-12-08)
+## Skinned-Character FBX Export + Skeletal Animations (`v0.3.19`, 2026-12-08)
 
 - **`convert --to fbx` (`export/fbx.rs`, `commands/convert.rs`)**: UE1–UE3 skinned characters (packages, Unreal II `.gem`, ActorX `.psk`) now write one folder with a binary FBX 7.4 (`<Name>.fbx`), `textures/` and `closure.json`. The FBX carries real bone names, the bind pose (`LimbNode` + `BindPose` + cluster `TransformLink`/`Transform`), and every skin influence with no 4-bone cap, in Unreal centimetres (`UnitScaleFactor` 1). UE2 upright tilt is baked in; UE2 meshes get smooth fallback normals. No texture links or vertex (morph) animations yet.
 - **Skeletal animations in FBX**: `<Name>.fbx` carries one take (`AnimationStack`) per animation, and `<Name>_Anims/<Seq>.fbx` holds each animation alone (skeleton + bind pose + one take), the layout Unreal needs because it imports every take of a file at one frame rate. Keys are baked to every frame (slerp), each file uses the lowest standard FBX `TimeMode` its keys fit (UE ignores `CustomFrameRate`), takes are whole frames and at least 1/30 s. Takes at rates no standard mode fits (35, 45, 51 fps) keep their own rate in custom mode and are listed in `<Name>_Anims/unreal_import_rates.json` for the import's "Custom Bone Animation Sample Rate".

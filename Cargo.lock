@@ -4153,7 +4153,7 @@ checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "unrealizer-cli"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4171,7 +4171,7 @@ dependencies = [
 
 [[package]]
 name = "unrealizer-core"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -4197,7 +4197,7 @@ dependencies = [
 
 [[package]]
 name = "unrealizer-print"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "anyhow",
  "flate2",
@@ -4213,7 +4213,7 @@ dependencies = [
 
 [[package]]
 name = "unrealizer-viewer"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "ab_glyph",
  "anyhow",

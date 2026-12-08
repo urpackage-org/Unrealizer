@@ -4,7 +4,7 @@ Two GitHub Actions workflows live in `.github/workflows/`:
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `ci.yml` | push to `main`, every PR, by hand | `cargo fmt --check`; build, test and clippy on Ubuntu and Windows |
+| `ci.yml` | push to `main`, every PR, by hand | `cargo fmt --check`, `cargo-deny`, and build, test and clippy on Ubuntu and Windows |
 | `release.yml` | tags `v*`, PRs touching `packaging/` or the workflow, by hand | release builds for Linux and Windows, packaged and attached to a draft release |
 
 Clippy is report-only in CI for now because `main` still has lint warnings. Once they are

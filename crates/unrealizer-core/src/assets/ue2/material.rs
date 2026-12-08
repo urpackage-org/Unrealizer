@@ -682,16 +682,24 @@ fn eval_shader(
 
     // UE2 adds Specular x SpecularityMask.alpha on top of the lit diffuse,
     // unlit. Skins with dark diffuse maps and an env-map Specular (chrome,
-    // armour) get most of their look from it. An env map becomes a
-    // reflection the renderer samples per view; a plain texture is UV-mapped,
-    // so it goes into the glow.
+    // armour) get most of their look from it. A 6-face Cubemap becomes a
+    // reflection the renderer samples per view; a 2D view-space TexEnvMap
+    // sphere-map is skipped rather than baked as glowing UV seams, and a
+    // plain UV texture goes into the glow.
+    let mask_tex = spec_mask.as_ref().and_then(|m| m.diffuse.as_ref());
     if d.is_some() {
-        let mask_tex = spec_mask.as_ref().and_then(|m| m.diffuse.as_ref());
-        if let (Some(faces), Some(mt)) = (&spec_cube, mask_tex) {
-            if let Some(reflection) = build_reflection(faces, mt, &obj.name) {
-                res.reflection = Some(reflection);
-                summary += " +Specular(env map)";
+        if let Some(faces) = &spec_cube {
+            if let Some(mt) = mask_tex {
+                if let Some(reflection) = build_reflection(faces, mt, &obj.name) {
+                    res.reflection = Some(reflection);
+                    summary += " +Specular(env map)";
+                }
             }
+        } else if obj
+            .obj("Specular")
+            .is_some_and(|r| is_env_map(cx, owner, r, depth + 1))
+        {
+            summary += " +Specular(sphere env)";
         } else if let (Some(st), Some(mt)) =
             (spec_res.as_ref().and_then(|s| s.diffuse.as_ref()), mask_tex)
         {
@@ -764,8 +772,13 @@ fn eval_shader(
         res.material.two_sided = true;
         summary += " TwoSided";
     }
-    if spec {
-        res.material.roughness = 0.35;
+    if spec && d.is_some() {
+        // Blend smoothly between matte (0.70 at alpha=0) and glossy (0.35 at alpha=1)
+        // so sparse SpecularityMasks keep cloth and skin matte while opaque trim shines.
+        res.material.roughness = match mask_tex.and_then(mean_alpha_norm) {
+            Some(mean_a) => (0.70 - 0.35 * mean_a).clamp(0.35, 0.70),
+            None => 0.35,
+        };
         summary += " Specular";
     }
     res.summary = summary;
@@ -1140,6 +1153,57 @@ pub(crate) fn composite_opacity(
     make_tex(&tex_name, w, h, rgba, diffuse.or(Some(opacity)))
 }
 
+fn is_tex_modifier_class(class: &str) -> bool {
+    !matches!(
+        class,
+        "texture"
+            | "shader"
+            | "finalblend"
+            | "combiner"
+            | "colormodifier"
+            | "constantcolor"
+            | "fadecolor"
+            | "materialswitch"
+            | "materialsequence"
+            | "fallbackmaterial"
+            | "scriptedtexture"
+            | "cubemap"
+    )
+}
+
+/// True when `reference` resolves to a 2D view-space `TexEnvMap` (sphere map).
+fn is_env_map(cx: &mut Cx<'_>, owner: &Owner, reference: ObjectRef, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    let Some((o, i)) = locate(cx, owner, reference) else {
+        return false;
+    };
+    let Some(obj) = load_object(cx, &o, i) else {
+        return false;
+    };
+    let class = obj.class.to_ascii_lowercase();
+    if class == "texenvmap" {
+        return true;
+    }
+    if !is_tex_modifier_class(class.as_str()) {
+        return false;
+    }
+    obj.obj("Material")
+        .is_some_and(|inner| is_env_map(cx, &o, inner, depth + 1))
+}
+
+/// Mean normalized alpha (`0.0..=1.0`) of `tex`'s base mip.
+fn mean_alpha_norm(tex: &IrTexture) -> Option<f32> {
+    let (_, _, px) = base_px(tex)?;
+    let (chunks, _) = px.as_chunks::<4>();
+    if chunks.is_empty() {
+        return None;
+    }
+    let sum: u64 = chunks.iter().map(|c| c[3] as u64).sum();
+    Some(sum as f32 / (chunks.len() as f32 * 255.0))
+}
+
 /// The six faces of the `Cubemap` behind `reference` (following
 /// `TexEnvMap` and other `TexModifier`s), in `Faces[]` order.
 fn find_cubemap(
@@ -1172,21 +1236,7 @@ fn find_cubemap(
         }
         return Some(faces);
     }
-    let is_modifier = !matches!(
-        class.as_str(),
-        "texture"
-            | "shader"
-            | "finalblend"
-            | "combiner"
-            | "colormodifier"
-            | "constantcolor"
-            | "fadecolor"
-            | "materialswitch"
-            | "materialsequence"
-            | "fallbackmaterial"
-            | "scriptedtexture"
-    );
-    if !is_modifier {
+    if !is_tex_modifier_class(class.as_str()) {
         return None;
     }
     find_cubemap(cx, &o, obj.obj("Material")?, depth + 1)
@@ -1489,7 +1539,10 @@ mod tests {
             }
             b.push(self.name("None"));
             b.push(ci(1)); // mip count
-            let bytes: Vec<u8> = pixels.iter().flatten().copied().collect();
+            let bytes: Vec<u8> = pixels
+                .iter()
+                .flat_map(|[r, g, b, a]| [*b, *g, *r, *a])
+                .collect();
             b.extend(0i32.to_le_bytes()); // lazy skip pos
             b.push(ci(bytes.len() as i32));
             b.extend(&bytes);
@@ -2516,5 +2569,81 @@ mod tests {
         let fpx = &fdiffuse.base().unwrap().pixels;
         assert_eq!(fpx[3], 255);
         assert_eq!(fpx[7], 0);
+    }
+
+    #[test]
+    fn shader_sphere_envmap_skips_emissive_and_scales_sparse_mask_roughness() {
+        let mut b = Builder::default();
+        let d = b.texture("D", [120, 40, 30, 255], false);
+        let env_tex = b.texture("RimEnv", [255, 180, 90, 255], false);
+        let env_props = [b.obj("Material", env_tex)];
+        let env = b.mat("TexEnvMap", "EnvMap", &env_props);
+        let osc_props = [b.obj("Material", env)];
+        let osc = b.mat("TexOscillator", "OscEnv", &osc_props);
+        let mask = b.texture_quad(
+            "Mask",
+            [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 64]],
+            false,
+            false,
+            false,
+        );
+        let p = [
+            b.obj("Diffuse", d),
+            b.obj("Specular", osc),
+            b.obj("SpecularityMask", mask),
+        ];
+        let s = b.mat("Shader", "S", &p);
+        let res = run(b, s, 0).unwrap();
+        assert!(res.emissive.is_none());
+        assert!(
+            res.summary.contains("+Specular(sphere env)"),
+            "{}",
+            res.summary
+        );
+        assert!(
+            (res.material.roughness - 0.678).abs() < 0.01,
+            "roughness={}",
+            res.material.roughness
+        );
+
+        // Opaque mask (mean alpha 1.0) stays at glossy 0.35.
+        let mut b2 = Builder::default();
+        let d2 = b2.texture("D", [120, 40, 30, 255], false);
+        let m2 = b2.texture("MaskOpaque", [0, 0, 0, 255], false);
+        let e2 = b2.texture("RimEnv", [255, 180, 90, 255], false);
+        let ep2 = [b2.obj("Material", e2)];
+        let env2 = b2.mat("TexEnvMap", "EnvMap", &ep2);
+        let p2 = [
+            b2.obj("Diffuse", d2),
+            b2.obj("Specular", env2),
+            b2.obj("SpecularityMask", m2),
+        ];
+        let s2 = b2.mat("Shader", "SOpaque", &p2);
+        let res2 = run(b2, s2, 0).unwrap();
+        assert!((res2.material.roughness - 0.35).abs() < 1e-5);
+    }
+
+    #[test]
+    fn shader_cubemap_without_mask_does_not_mislabel_sphere_env() {
+        let mut b = Builder::default();
+        let d = b.texture("D", [30, 30, 30, 255], false);
+        let mut cp = Vec::new();
+        for k in 0..6u8 {
+            let f = b.texture(&format!("Face{k}"), [10, 20, 30, 255], false);
+            let mut prop = b.obj("Faces", f);
+            if k > 0 {
+                prop[1] |= 0x80;
+                prop.insert(2, k);
+            }
+            cp.push(prop);
+        }
+        let cube = b.mat("Cubemap", "Cube", &cp);
+        let ep = [b.obj("Material", cube)];
+        let env = b.mat("TexEnvMap", "Env", &ep);
+        let p = [b.obj("Diffuse", d), b.obj("Specular", env)];
+        let s = b.mat("Shader", "S", &p);
+        let res = run(b, s, 0).unwrap();
+        assert!(res.reflection.is_none());
+        assert!(!res.summary.contains("sphere env"), "{}", res.summary);
     }
 }

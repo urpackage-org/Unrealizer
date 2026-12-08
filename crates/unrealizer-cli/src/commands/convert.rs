@@ -46,7 +46,10 @@ fn supported_targets() -> &'static [(&'static str, &'static str)] {
             "gltf",
             "one-folder glTF character (UE2 closure: mesh, skeleton, anims, slot textures)",
         ),
-        ("fbx", "FBX 7.4 (mesh interchange)"),
+        (
+            "fbx",
+            "one-folder FBX character (UE1-UE3: mesh, skeleton, every skin weight, bind pose, slot textures; no animations yet)",
+        ),
         ("png", "PNG texture export"),
         ("ue45", "UE4/UE5-style package (first modern hub writer)"),
         (
@@ -88,7 +91,13 @@ pub fn run(
 ) -> anyhow::Result<()> {
     let target_desc = describe_target(target).map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    if target == "gltf" {
+    if target == "gltf" || target == "fbx" {
+        // FBX shares the character routes; it carries every skin influence
+        // (glTF stops at 4 per vertex in Unreal's importer).
+        let fbx = target == "fbx";
+        let fbx_unsupported = |what: &str| {
+            anyhow::anyhow!("--to fbx writes UE1-UE3 skinned characters (packages, Unreal II .gem, ActorX .psk); {what} is not supported yet: use --to gltf")
+        };
         let warn_ignored_anims = || {
             if !anims.is_empty() {
                 eprintln!(
@@ -98,6 +107,9 @@ pub fn run(
         };
         let umap = super::ue45::is_ue45_umap(source);
         if umap {
+            if fbx {
+                return Err(fbx_unsupported("a UE4/UE5 map"));
+            }
             warn_ignored_anims();
             return super::ue45::convert_map(source, _output);
         }
@@ -105,7 +117,7 @@ pub fn run(
             unrealizer_core::games::catalog::sniff_file(source).ok(),
             Some(unrealizer_core::games::catalog::FileKind::Psk)
         ) {
-            return run_gltf_psk(source, asset, _output, report_path, skins, anims, json);
+            return run_gltf_psk(source, asset, _output, report_path, skins, anims, json, fbx);
         }
         if matches!(
             unrealizer_core::games::catalog::sniff_file(source).ok(),
@@ -116,6 +128,14 @@ pub fn run(
                 source.display(),
                 source.display()
             );
+        }
+        if fbx
+            && (super::ue45::using_game()
+                || source
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("uasset")))
+        {
+            return Err(fbx_unsupported("a UE4/UE5 asset"));
         }
         if super::ue45::using_game() {
             let loaded = super::ue45::load(source)?;
@@ -143,9 +163,21 @@ pub fn run(
         if unrealizer_core::games::catalog::sniff_file(source).ok()
             == Some(unrealizer_core::games::catalog::FileKind::Golem)
         {
-            return run_gltf_golem(source, asset, _output, report_path, skins, search, json);
+            return run_gltf_golem(
+                source,
+                asset,
+                _output,
+                report_path,
+                skins,
+                search,
+                json,
+                fbx,
+            );
         }
         if asset.is_none() && super::convert_map::is_map(source)? {
+            if fbx {
+                return Err(fbx_unsupported("a map"));
+            }
             return super::convert_map::run(source, _output, report_path, search, json);
         }
         let found;
@@ -161,7 +193,16 @@ pub fn run(
         } else {
             skins
         };
-        return run_gltf_closure(source, asset, _output, report_path, skins, search, json);
+        return run_gltf_closure(
+            source,
+            asset,
+            _output,
+            report_path,
+            skins,
+            search,
+            json,
+            fbx,
+        );
     }
     if target == "ut2004" {
         if !anims.is_empty() {
@@ -185,9 +226,6 @@ pub fn run(
         Vec<String>,
         Option<ConvertedPackage>,
     ) = match target {
-        "fbx" => {
-            bail!("fbx conversion is exposed via `export-mesh` for standalone meshes; use `unrealizer export-mesh --help`")
-        }
         "png" => {
             bail!("png texture export is exposed via `export-texture`; use `unrealizer export-texture --help`")
         }
@@ -426,6 +464,7 @@ fn auto_skins(source: &Path) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_gltf_closure(
     source: &Path,
     asset: Option<&str>,
@@ -434,6 +473,7 @@ fn run_gltf_closure(
     skins: &[std::path::PathBuf],
     search: &[std::path::PathBuf],
     json: bool,
+    fbx: bool,
 ) -> anyhow::Result<()> {
     use unrealizer_core::convert::character::{
         load_ue1_skeletal_closure, load_ue1_vertex_closure, load_ue2_closure, load_ue3_closure,
@@ -446,6 +486,9 @@ fn run_gltf_closure(
         Package::open(source).with_context(|| format!("failed to parse {}", source.display()))?;
     let generation = pkg.header.generation;
     if matches!(generation, EngineGeneration::Ue4 | EngineGeneration::Ue5) {
+        if fbx {
+            bail!("--to fbx does not write UE4/UE5 meshes yet: use --to gltf");
+        }
         return super::ue45::export_textured_gltf(source, asset, &[], output_dir, json);
     }
     if !matches!(
@@ -463,6 +506,9 @@ fn run_gltf_closure(
     // either when named explicitly with `--asset`, or when the package has no
     // SkeletalMesh exports (e.g., `.usx` files without `--asset`).
     if let Some((name, extra_count)) = pick_gltf_static_mesh(&pkg, asset) {
+        if fbx {
+            bail!("{name} is a StaticMesh: write it as FBX with `unrealizer export-mesh <pkg> -o out.fbx`");
+        }
         if !skins.is_empty() && !json {
             eprintln!("  note: --skin is ignored when exporting a StaticMesh");
         }
@@ -550,9 +596,10 @@ fn run_gltf_closure(
     .context("failed to load mesh closure")
     .map_err(|e| super::explain_missing_asset(e, source))?;
 
-    write_gltf_closure_dir(source, asset, &closure, output_dir, report_path, json)
+    write_gltf_closure_dir(source, asset, &closure, output_dir, report_path, json, fbx)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_gltf_golem(
     source: &Path,
     asset: Option<&str>,
@@ -561,6 +608,7 @@ fn run_gltf_golem(
     skins: &[std::path::PathBuf],
     search: &[std::path::PathBuf],
     json: bool,
+    fbx: bool,
 ) -> anyhow::Result<()> {
     use unrealizer_core::convert::character::load_golem_closure;
     use unrealizer_core::package::Package;
@@ -645,9 +693,18 @@ fn run_gltf_golem(
     )
     .context("failed to load Golem .gem closure")?;
 
-    write_gltf_closure_dir(&abs_source, asset, &closure, output_dir, report_path, json)
+    write_gltf_closure_dir(
+        &abs_source,
+        asset,
+        &closure,
+        output_dir,
+        report_path,
+        json,
+        fbx,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_gltf_psk(
     source: &Path,
     asset: Option<&str>,
@@ -656,6 +713,7 @@ fn run_gltf_psk(
     skins: &[std::path::PathBuf],
     anims: &[std::path::PathBuf],
     json: bool,
+    fbx: bool,
 ) -> anyhow::Result<()> {
     use unrealizer_core::assets::psk::{read_psa, read_psk};
     use unrealizer_core::games::catalog::{sniff_file, FileKind};
@@ -730,13 +788,23 @@ fn run_gltf_psk(
     closure.textures = vec![None; slot_count];
     closure.materials = vec![None; slot_count];
 
-    write_gltf_closure_dir(&abs_source, asset, &closure, output_dir, report_path, json)
+    write_gltf_closure_dir(
+        &abs_source,
+        asset,
+        &closure,
+        output_dir,
+        report_path,
+        json,
+        fbx,
+    )
 }
 
 pub(crate) fn sanitize_output_stem(name: &str) -> String {
     unrealizer_core::export::gltf::sanitize_file_stem(name, "asset")
 }
 
+/// One folder per character: `<Name>.gltf` + `.bin` (or `<Name>.fbx` when
+/// `fbx`), `textures/*.png` and `closure.json`.
 fn write_gltf_closure_dir(
     source: &Path,
     asset: Option<&str>,
@@ -744,6 +812,7 @@ fn write_gltf_closure_dir(
     output_dir: &Path,
     report_path: Option<&Path>,
     json: bool,
+    fbx: bool,
 ) -> anyhow::Result<()> {
     use unrealizer_core::export::encode_texture_png;
     use unrealizer_core::export::gltf::{closure_texture_files, export_closure};
@@ -758,16 +827,47 @@ fn write_gltf_closure_dir(
         .map(str::to_string)
         .unwrap_or_else(|| closure.character.name.clone());
     let asset_name = sanitize_output_stem(&raw_name);
-    let gltf_path = output_dir.join(format!("{asset_name}.gltf"));
-    let bin_name = format!("{asset_name}.bin");
-    let bin_path = output_dir.join(&bin_name);
-
-    let doc =
-        export_closure(closure, &bin_name, "textures").context("failed to build glTF document")?;
-    std::fs::write(&gltf_path, &doc.json)
-        .with_context(|| format!("failed to write {}", gltf_path.display()))?;
-    std::fs::write(&bin_path, &doc.bin)
-        .with_context(|| format!("failed to write {}", bin_path.display()))?;
+    let target = if fbx { "fbx" } else { "gltf" };
+    let (gltf_path, vertex_count, bone_count, animation_count) = if fbx {
+        let path = output_dir.join(format!("{asset_name}.fbx"));
+        let names: Vec<String> = closure
+            .materials
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                m.as_ref()
+                    .map_or_else(|| format!("Mat{i}"), |m| m.name.clone())
+            })
+            .collect();
+        let text = unrealizer_core::export::fbx::export_character(
+            &closure.character,
+            &names,
+            unrealizer_core::export::fbx::FbxFormat::Binary,
+        )
+        .context("failed to build FBX document")?;
+        std::fs::write(&path, text)
+            .with_context(|| format!("failed to write {}", path.display()))?;
+        if !closure.character.animations.is_empty() && !json {
+            eprintln!(
+                "  note: FBX holds the mesh, skeleton and full skin; its {} animation(s) are not written yet (use --to gltf for them)",
+                closure.character.animations.len()
+            );
+        }
+        let c = &closure.character;
+        (path, c.mesh.vertices.len(), c.skeleton.bone_count(), 0)
+    } else {
+        let path = output_dir.join(format!("{asset_name}.gltf"));
+        let bin_name = format!("{asset_name}.bin");
+        let bin_path = output_dir.join(&bin_name);
+        let doc = export_closure(closure, &bin_name, "textures")
+            .context("failed to build glTF document")?;
+        std::fs::write(&path, &doc.json)
+            .with_context(|| format!("failed to write {}", path.display()))?;
+        std::fs::write(&bin_path, &doc.bin)
+            .with_context(|| format!("failed to write {}", bin_path.display()))?;
+        let st = &doc.stats;
+        (path, st.vertex_count, st.bone_count, st.animation_count)
+    };
 
     for (file_name, texture) in closure_texture_files(closure) {
         let png = encode_texture_png(texture).context("failed to encode texture PNG")?;
@@ -789,13 +889,13 @@ fn write_gltf_closure_dir(
     if json {
         let out = serde_json::json!({
             "source": source.display().to_string(),
-            "target": "gltf",
+            "target": target,
             "asset": asset,
             "status": "ok",
             "output": gltf_path.display().to_string(),
-            "vertices": doc.stats.vertex_count,
-            "bones": doc.stats.bone_count,
-            "animations": doc.stats.animation_count,
+            "vertices": vertex_count,
+            "bones": bone_count,
+            "animations": animation_count,
             "materials": closure.materials.len(),
             "images_resolved": resolved,
             "images_unresolved": unresolved,
@@ -803,13 +903,13 @@ fn write_gltf_closure_dir(
         serde_json::to_writer_pretty(std::io::stdout(), &out)?;
         std::io::stdout().write_all(b"\n")?;
     } else {
-        println!("\nunrealizer convert --to gltf");
+        println!("\nunrealizer convert --to {target}");
         println!("  output: {}", gltf_path.display());
         println!(
             "  {} vertices, {} bones, {} animation(s), {} material(s), {} image(s) resolved, {} unresolved",
-            doc.stats.vertex_count,
-            doc.stats.bone_count,
-            doc.stats.animation_count,
+            vertex_count,
+            bone_count,
+            animation_count,
             closure.materials.len(),
             resolved,
             unresolved,
@@ -819,7 +919,7 @@ fn write_gltf_closure_dir(
     if let Some(report_path) = report_path {
         let report = serde_json::json!({
             "source": source.display().to_string(),
-            "target": "gltf",
+            "target": target,
             "asset": asset,
             "manifest": closure.manifest,
             "report": closure.report,

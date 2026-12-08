@@ -25,17 +25,18 @@ Status: project follows this stage sequentially. Completed items are marked ✅.
 8. ✅ Handle vertex format conversion between all engine versions (canonical float32 IR)
 9. ⏳ Implement collision geometry generation (convex hull decomposition) — UE2/UE3 raw kDOP preserved on-disk but not yet converted to IR colliders
 10. ✅ Populate IrSkeletalMesh (static meshes reuse it influence-less; standalone `IrStaticMesh` deferred)
-11. ✅ Export to glTF 2.0 (characters, `.3d`) and FBX 7.4 ASCII (static + skinned meshes)
+11. ✅ Export to glTF 2.0 (characters, `.3d`) and FBX 7.4 binary/ASCII (static meshes; skinned characters with skeleton, bind pose and every skin weight)
 
 ### CLI
 - `export` — characters to glTF (`unrealizer export <pkg> -o out.gltf`)
 - `export-mesh3d` — UE1 `*_d.3d` vertex meshes to glTF
 - `export-mesh` — standalone UE2 StaticMesh to FBX or glTF (`unrealizer export-mesh <pkg> -o out.fbx|out.gltf`)
+- `convert --to fbx` — UE1–UE3 skinned character (package, Unreal II `.gem`, ActorX `.psk`) to one folder: `<Name>.fbx` + `textures/` + `closure.json`. No 4-bone cap; proven in Blender 5.3 and UE 5.9 (`docs/findings.md`)
 
 ### Follow-ups (documented, not yet done)
 - UE3/UE4/UE5 StaticMesh readers (game/version-specific; need sample assets)
 - Collision hull (kDOP) -> IR colliders
-- FBX export for characters (`export-mesh` is static only for now)
+- FBX character animations and texture links (FBX holds mesh, skeleton, full skin and bind pose; use glTF for animations)
 
 ## Outputs
 

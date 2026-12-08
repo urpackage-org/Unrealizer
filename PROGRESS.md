@@ -4,6 +4,12 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
+## Unreleased: Skinned-Character FBX Export (`feat/fbx-skeletal`, 2026-12-08)
+
+- **`convert --to fbx` (`export/fbx.rs`, `commands/convert.rs`)**: UE1–UE3 skinned characters (packages, Unreal II `.gem`, ActorX `.psk`) now write one folder with a binary FBX 7.4 (`<Name>.fbx`), `textures/` and `closure.json`. The FBX carries real bone names, the bind pose (`LimbNode` + `BindPose` + cluster `TransformLink`/`Transform`), and every skin influence with no 4-bone cap, in Unreal centimetres (`UnitScaleFactor` 1). UE2 upright tilt is baked in; UE2 meshes get smooth fallback normals. No animations or texture links yet.
+- **Writer rebuilt as a node tree** with binary and ASCII output; `export-mesh -o x.fbx` now writes binary (Blender refuses ASCII FBX) in centimetres (was metres).
+- **Verified**: 9 FBX unit tests (binary read-back, every weight kept, Euler round trip, cluster inverse bind); `cargo test --workspace` (904 passed), `cargo clippy --workspace --all-targets`, `cargo fmt --check`; Blender 5.3 `scripts/blender-fbx-check.py` on 10 characters (positions ≤1 µm, bones ≤2 µm, weights match glTF); UE 5.9 headless import + `scripts/fbx_skin_compare.py` on the same 10 (every vertex, 0 lost influences across 116 vertices with 5–7 bones, max weight diff 1.5e-5, bones ≤0.00002 cm).
+
 ## Deep-Test Fuzz, Unreal II, UDK v868, UC1 & UT4 NAS Sweep Fixes (`v0.3.18`, 2026-12-08)
 
 - **Pure-Rust BC6H decoder, ASTC validator & Clippy cleanup (`codecs/texture/bc6h.rs`, `block.rs`, workspace)**: Replaced `texture2ddecoder` BC6H with a pure-Rust BC6H decoder (no panics/abort on fuzz inputs), enforced ASTC §C.2.24 bounds and §C.2.23 void-extent HDR finite-value guards, and resolved all 356 workspace `clippy -D warnings` lints.

@@ -446,7 +446,10 @@ pub(crate) fn read_positions(r: &mut BinaryReader) -> Result<Vec<[f32; 3]>> {
     r.skip(4)?; // Stride
     let n = r.read_i32()?;
     let (size, count, bytes) = bulk_array(r)?;
-    if n > 0 && (count != n as usize || size != 12) {
+    if (n > 0 && count != n as usize)
+        || (count > 0 && size != 12)
+        || bytes.len() < count.saturating_mul(12)
+    {
         return Err(ParseError::InvalidData {
             offset: r.position(),
             message: format!("position buffer: {count} x {size} bytes for {n} vertices"),
@@ -576,4 +579,23 @@ pub(crate) fn read_indices(r: &mut BinaryReader, ctx: &Ctx) -> Result<Vec<u32>> 
             .map(|c| u16::from_le_bytes([c[0], c[1]]) as u32)
             .collect()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binary::BinaryWriter;
+
+    #[test]
+    fn read_positions_rejects_mismatched_stride_when_header_vertex_count_is_zero() {
+        let mut w = BinaryWriter::new();
+        w.write_i32(12); // Stride
+        w.write_i32(0); // n = 0
+        w.write_i32(4); // bulk element size = 4 (!= 12)
+        w.write_i32(4); // bulk count = 4
+        w.write_bytes(&[0u8; 16]);
+        let bytes = w.into_bytes();
+        let mut r = BinaryReader::new(&bytes);
+        assert!(read_positions(&mut r).is_err());
+    }
 }

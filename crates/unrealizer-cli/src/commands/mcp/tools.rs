@@ -382,6 +382,10 @@ pub(super) fn opt_str(args: &Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+fn opt_json<'a>(args: &'a Value, key: &str) -> Option<&'a Value> {
+    args.get(key).filter(|v| !v.is_null())
+}
+
 fn opt_bool(args: &Value, key: &str) -> bool {
     args.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
@@ -660,7 +664,7 @@ fn handle_render(
 
     let mut cmd = vec!["render".into(), format!("--output={}", out_path.display())];
     push_flag_str(&mut cmd, args, "asset", "--asset");
-    if let Some(recipe_val) = args.get("recipe_json") {
+    if let Some(recipe_val) = opt_json(args, "recipe_json") {
         match write_temp_json(cfg, "render-recipe", recipe_val) {
             Ok(p) => {
                 cmd.push(format!("--recipe={}", p.display()));
@@ -882,7 +886,7 @@ fn handle_mix(
         ));
     }
 
-    let recipe_path: PathBuf = match (args.get("recipe_json"), opt_str(args, "recipe_path")) {
+    let recipe_path: PathBuf = match (opt_json(args, "recipe_json"), opt_str(args, "recipe_path")) {
         (Some(val), _) => match write_temp_json(cfg, "mix-recipe", val) {
             Ok(p) => p,
             Err(e) => return Ok(err_text(format!("{e:#}"))),
@@ -977,7 +981,7 @@ fn handle_recipe_check(
     cfg: &McpConfig,
 ) -> Result<Value, ToolDispatchError> {
     let mut files = str_array(args, "files");
-    if let Some(val) = args.get("recipe_json") {
+    if let Some(val) = opt_json(args, "recipe_json") {
         match write_temp_json(cfg, "check-recipe", val) {
             Ok(p) => files.push(p.display().to_string()),
             Err(e) => return Ok(err_text(format!("{e:#}"))),
@@ -1010,35 +1014,37 @@ fn handle_build_map(
         }
     }
     let mut validated_name: Option<String> = starter.clone();
-    let project_path: Option<PathBuf> =
-        match (args.get("project_json"), opt_str(args, "project_path")) {
-            (Some(val), _) => {
-                if let Some(name) = val.get("name").and_then(Value::as_str) {
-                    if let Err(msg) = validate_safe_map_name(name) {
-                        return Ok(err_text(msg));
-                    }
-                    validated_name.get_or_insert_with(|| name.trim().to_string());
+    let project_path: Option<PathBuf> = match (
+        opt_json(args, "project_json"),
+        opt_str(args, "project_path"),
+    ) {
+        (Some(val), _) => {
+            if let Some(name) = val.get("name").and_then(Value::as_str) {
+                if let Err(msg) = validate_safe_map_name(name) {
+                    return Ok(err_text(msg));
                 }
-                match write_temp_json(cfg, "map-project", val) {
-                    Ok(p) => Some(p),
-                    Err(e) => return Ok(err_text(format!("{e:#}"))),
-                }
+                validated_name.get_or_insert_with(|| name.trim().to_string());
             }
-            (None, Some(p)) => {
-                if let Ok(text) = std::fs::read_to_string(&p) {
-                    if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                        if let Some(name) = val.get("name").and_then(Value::as_str) {
-                            if let Err(msg) = validate_safe_map_name(name) {
-                                return Ok(err_text(msg));
-                            }
-                            validated_name.get_or_insert_with(|| name.trim().to_string());
+            match write_temp_json(cfg, "map-project", val) {
+                Ok(p) => Some(p),
+                Err(e) => return Ok(err_text(format!("{e:#}"))),
+            }
+        }
+        (None, Some(p)) => {
+            if let Ok(text) = std::fs::read_to_string(&p) {
+                if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                    if let Some(name) = val.get("name").and_then(Value::as_str) {
+                        if let Err(msg) = validate_safe_map_name(name) {
+                            return Ok(err_text(msg));
                         }
+                        validated_name.get_or_insert_with(|| name.trim().to_string());
                     }
                 }
-                Some(PathBuf::from(p))
             }
-            (None, None) => None,
-        };
+            Some(PathBuf::from(p))
+        }
+        (None, None) => None,
+    };
     if starter.is_none() && project_path.is_none() {
         return Err(ToolDispatchError::InvalidParams(
             "provide `starter`, `project_path`, or `project_json`".into(),
@@ -1080,7 +1086,7 @@ fn handle_print(
     ue: &UeGlobalOpts,
     cfg: &McpConfig,
 ) -> Result<Value, ToolDispatchError> {
-    let input: PathBuf = match (args.get("recipe_json"), opt_str(args, "input")) {
+    let input: PathBuf = match (opt_json(args, "recipe_json"), opt_str(args, "input")) {
         (Some(val), _) => match write_temp_json(cfg, "print-recipe", val) {
             Ok(p) => p,
             Err(e) => return Ok(err_text(format!("{e:#}"))),
@@ -1177,4 +1183,26 @@ fn handle_batch(
     cmd.push("--".into());
     cmd.push(dir.into());
     run_and_format(&cmd, ue, cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opt_json_treats_explicit_null_as_absent_so_path_fallbacks_work() {
+        let args = json!({
+            "recipe_json": null,
+            "project_json": null,
+            "recipe_path": "hero.recipe.json"
+        });
+        assert!(opt_json(&args, "recipe_json").is_none());
+        assert!(opt_json(&args, "project_json").is_none());
+        assert_eq!(
+            opt_str(&args, "recipe_path").as_deref(),
+            Some("hero.recipe.json")
+        );
+        let obj = json!({ "recipe_json": { "name": "Ok" } });
+        assert!(opt_json(&obj, "recipe_json").is_some());
+    }
 }

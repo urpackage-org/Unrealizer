@@ -617,7 +617,37 @@ fn read_skin_weights(r: &mut BinaryReader, ctx: &Ctx) -> Result<Vec<Vec<(u16, f3
             offset: r.position(),
             message: "skin weight stride overflow".into(),
         })?;
-    let mut out = Vec::with_capacity(vertices.min(65_536));
+    if variable {
+        if vertices > lookup.len() {
+            return Err(ParseError::InvalidData {
+                offset: r.position(),
+                message: "skin weight lookup is short".into(),
+            });
+        }
+    } else if vertices > 0 {
+        if stride == 0 {
+            return Err(ParseError::InvalidData {
+                offset: r.position(),
+                message: "skin weights have zero stride for non-empty vertices".into(),
+            });
+        }
+        let need = vertices
+            .checked_mul(stride)
+            .ok_or_else(|| ParseError::InvalidData {
+                offset: r.position(),
+                message: "skin weight offset overflow".into(),
+            })?;
+        if need > bytes.len() {
+            return Err(ParseError::InvalidData {
+                offset: r.position(),
+                message: format!(
+                    "skin weight buffer ({} bytes) too small for {vertices} vertices",
+                    bytes.len()
+                ),
+            });
+        }
+    }
+    let mut out = Vec::with_capacity(vertices);
     for i in 0..vertices {
         let (at, k) = if variable {
             let l = *lookup.get(i).ok_or(ParseError::InvalidData {
@@ -626,13 +656,7 @@ fn read_skin_weights(r: &mut BinaryReader, ctx: &Ctx) -> Result<Vec<Vec<(u16, f3
             })?;
             ((l >> 8) as usize, (l & 0xFF) as usize)
         } else {
-            let at = i
-                .checked_mul(stride)
-                .ok_or_else(|| ParseError::InvalidData {
-                    offset: r.position(),
-                    message: "skin weight offset overflow".into(),
-                })?;
-            (at, max_infl)
+            (i * stride, max_infl)
         };
         out.push(read_one(at, k).ok_or(ParseError::InvalidData {
             offset: r.position(),
@@ -701,4 +725,77 @@ fn build(mesh: &mut IrSkeletalMesh, lod: Lod, materials: Vec<i32>) -> Result<()>
         })
         .collect();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assets::ue45::props::Ctx;
+    use crate::binary::BinaryWriter;
+    use crate::package::ue_version::UeVersion;
+    use crate::package::{EngineGeneration, Package, PackageHeader, PACKAGE_FILE_TAG};
+
+    #[test]
+    fn read_skin_weights_rejects_zero_stride_and_huge_vertices() {
+        let pkg = Package {
+            header: PackageHeader {
+                tag: PACKAGE_FILE_TAG,
+                generation: EngineGeneration::Ue4,
+                version: 518,
+                licensee_version: 0,
+                legacy_file_version: -7,
+                file_version_ue4: 518,
+                file_version_ue5: 0,
+                total_header_size: 0,
+                custom_versions: Vec::new(),
+                folder_name: String::new(),
+                package_flags: 0,
+                name_count: 0,
+                name_offset: 0,
+                export_count: 0,
+                export_offset: 0,
+                import_count: 0,
+                import_offset: 0,
+                depends_offset: None,
+                guid: None,
+                generations: Vec::new(),
+                engine_version: None,
+                cooker_version: None,
+                compression_flags: None,
+                compressed_chunks: Vec::new(),
+                bulk_data_start_offset: 0,
+                unversioned: false,
+                soft_object_path_count: 0,
+            },
+            names: Vec::new(),
+            imports: Vec::new(),
+            exports: Vec::new(),
+            reverse_bytes: false,
+            source_dir: None,
+        };
+        let ctx = Ctx {
+            pkg: &pkg,
+            ver: UeVersion::from_file_versions(518, 0),
+            ue4: 26,
+            ue5: 0,
+            unversioned_props: false,
+            mappings: None,
+        };
+        let mut w = BinaryWriter::new();
+        w.write_bytes(&[0, 0]); // strip flags: not stripped
+        w.write_u32(0); // variable = false
+        w.write_u32(0); // max_infl = 0 -> stride = 0
+        w.write_u32(1); // num_bones
+        w.write_u32(u32::MAX); // bogus vertices
+        w.write_u32(0); // bone16 = false
+                        // weights bulk_array: 0 x 0
+        w.write_i32(1);
+        w.write_i32(0);
+        // lookup strip flags: stripped
+        w.write_bytes(&[2, 0]);
+        w.write_u32(0);
+        let bytes = w.into_bytes();
+        let mut r = BinaryReader::new(&bytes);
+        assert!(read_skin_weights(&mut r, &ctx).is_err());
+    }
 }

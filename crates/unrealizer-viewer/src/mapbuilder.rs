@@ -455,8 +455,7 @@ impl MapBuilder {
                     }
                     if ui.button("💾 Save").clicked() {
                         let path = PathBuf::from(self.project_file.trim());
-                        let result = path
-                            .parent()
+                        let result = crate::prefs::non_empty_parent(&path)
                             .map_or(Ok(()), std::fs::create_dir_all)
                             .and_then(|_| std::fs::write(&path, self.project.to_json()));
                         match result {
@@ -949,13 +948,15 @@ impl MapBuilder {
 
     /// Write `<folder>/<Map>/<Map>.t3d`, `<Map>.map.json` and `gltf/`.
     fn export(&mut self) -> anyhow::Result<(PathBuf, String, Vec<String>)> {
-        let dir = PathBuf::from(self.export_dir.trim()).join(&self.project.name);
+        let safe_name =
+            unrealizer_core::export::gltf::sanitize_file_stem(&self.project.name, "Map");
+        let dir = PathBuf::from(self.export_dir.trim()).join(&safe_name);
         std::fs::create_dir_all(&dir)?;
         let out = t3d::write(&self.project, &mut self.cache);
-        let t3d_name = format!("{}.t3d", self.project.name);
+        let t3d_name = format!("{safe_name}.t3d");
         std::fs::write(dir.join(&t3d_name), &out.text)?;
         std::fs::write(
-            dir.join(format!("{}.map.json", self.project.name)),
+            dir.join(format!("{safe_name}.map.json")),
             self.project.to_json(),
         )?;
         export_gltf(&self.project, &mut self.cache, &dir.join("gltf"))?;
@@ -1353,5 +1354,32 @@ mod tests {
     fn white_light_is_white() {
         assert_eq!(hue_rgb(0, 255), [1.0, 1.0, 1.0]);
         assert_eq!(hue_rgb(0, 0), [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn export_sanitizes_traversal_and_illegal_map_names() {
+        let root = std::env::temp_dir().join(format!(
+            "unrealizer-mapbuilder-export-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let export_root = root.join("exports");
+        std::fs::create_dir_all(&export_root).unwrap();
+
+        for bad in ["../../pwn", r"C:\pwn", "DM:Test?"] {
+            let mut b = MapBuilder::default();
+            b.export_dir = export_root.display().to_string();
+            b.project.name = bad.into();
+            let (dir, _, _) = b.export().expect("sanitized export succeeds");
+            assert!(
+                dir.starts_with(&export_root),
+                "map export escaped root for {bad}: {}",
+                dir.display()
+            );
+            let stem = dir.file_name().unwrap().to_str().unwrap();
+            assert!(dir.join(format!("{stem}.t3d")).is_file());
+            assert!(dir.join(format!("{stem}.map.json")).is_file());
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

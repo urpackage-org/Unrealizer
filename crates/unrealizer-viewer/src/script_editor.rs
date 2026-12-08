@@ -303,7 +303,14 @@ impl ScriptEditor {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let (sources, notes) = work();
+            let (sources, notes) =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+                    Ok(pair) => pair,
+                    Err(_) => (
+                        Vec::new(),
+                        vec!["Internal panic while reading scripts".into()],
+                    ),
+                };
             let _ = tx.send(Job::Classes {
                 label,
                 sources,
@@ -579,8 +586,7 @@ impl ScriptEditor {
             b.text.clone()
         };
         let bytes = encode_script_bytes(text, b.utf8);
-        let result = path
-            .parent()
+        let result = crate::prefs::non_empty_parent(&path)
             .map_or(Ok(()), std::fs::create_dir_all)
             .and_then(|_| write_atomic_file(&path, &bytes));
         match result {
@@ -820,7 +826,12 @@ impl ScriptEditor {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = compile::run(&plan).map_err(|e| format!("Couldn't run the compiler: {e}"));
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                compile::run(&plan).map_err(|e| format!("Couldn't run the compiler: {e}"))
+            })) {
+                Ok(r) => r,
+                Err(_) => Err("Internal panic while running the compiler".into()),
+            };
             let _ = tx.send(Job::Compiled(result));
             ctx.request_repaint();
         });

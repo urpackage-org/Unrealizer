@@ -14,7 +14,7 @@
 //! and look at every changed image before committing it.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use glam::{Mat4, Vec3};
 use unrealizer_core::ir::material::BlendMode;
@@ -220,16 +220,24 @@ fn figure() -> ViewMesh {
 }
 
 fn render(style: &str, shot: Shot) -> Option<image::RgbaImage> {
-    let (device, queue) = match photo::headless_device() {
-        Ok(d) => d,
+    static GPU: OnceLock<Result<Mutex<(eframe::wgpu::Device, eframe::wgpu::Queue)>, String>> =
+        OnceLock::new();
+    let gpu = GPU.get_or_init(|| {
+        photo::headless_device()
+            .map(Mutex::new)
+            .map_err(|e| format!("{e:#}"))
+    });
+    let guard = match gpu {
+        Ok(m) => m.lock().unwrap_or_else(|e| e.into_inner()),
         Err(e) => {
             if std::env::var_os("UNREALIZER_GOLDEN").is_some() {
-                panic!("UNREALIZER_GOLDEN is set but there is no GPU adapter: {e:#}");
+                panic!("UNREALIZER_GOLDEN is set but there is no GPU adapter: {e}");
             }
-            eprintln!("skipping golden render: no GPU adapter ({e:#})");
+            eprintln!("skipping golden render: no GPU adapter ({e})");
             return None;
         }
     };
+    let (ref device, ref queue) = *guard;
     let mut scene = Scene::default();
     scene.add(figure(), Mat4::IDENTITY);
     let mut settings = PhotoSettings::default();
@@ -239,10 +247,10 @@ fn render(style: &str, shot: Shot) -> Option<image::RgbaImage> {
     settings.supersample = 2;
     settings.camera.shot = shot;
     let camera = photo::shot_camera(&scene, &settings.camera, W as f32 / H as f32);
-    let mut renderer = PhotoRenderer::new(&device, &queue);
+    let mut renderer = PhotoRenderer::new(device, queue);
     Some(
         renderer
-            .render(&device, &queue, &scene, &settings, &camera, [W, H], 2)
+            .render(device, queue, &scene, &settings, &camera, [W, H], 2)
             .expect("render"),
     )
 }

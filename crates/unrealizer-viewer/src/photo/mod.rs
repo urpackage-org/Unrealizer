@@ -1020,7 +1020,6 @@ impl PhotoRenderer {
         size: [u32; 2],
         supersample: u32,
     ) -> anyhow::Result<image::RgbaImage> {
-        let [w, h] = [size[0].clamp(16, 16384), size[1].clamp(16, 16384)];
         let mut lighting = settings.lighting();
         if let Background::Hdri {
             path,
@@ -1042,9 +1041,14 @@ impl PhotoRenderer {
         } else {
             MAX_RENDER_PIXELS
         };
-        let mut ss = supersample.clamp(1, 4);
-        while ss > 1 && (w as u64 * h as u64 * (ss * ss) as u64) > max_pixels {
-            ss -= 1;
+        let ([w, h], ss, downscaled) = clamp_render_dimensions(size, supersample, max_pixels);
+        if downscaled {
+            tracing::warn!(
+                "clamped photo render size {}x{} -> {w}x{h} (max {} pixels)",
+                size[0],
+                size[1],
+                max_pixels
+            );
         }
 
         let bounds_opt = scene.bounds();
@@ -1169,6 +1173,31 @@ pub fn headless_device() -> anyhow::Result<(wgpu::Device, wgpu::Queue)> {
     }))
     .context("could not open the GPU device")?;
     Ok((device, queue))
+}
+
+/// Fit output dimensions and supersampling within `max_pixels` without OOM.
+fn clamp_render_dimensions(
+    size: [u32; 2],
+    supersample: u32,
+    max_pixels: u64,
+) -> ([u32; 2], u32, bool) {
+    let mut w = size[0].clamp(16, 16384);
+    let mut h = size[1].clamp(16, 16384);
+    let mut ss = supersample.clamp(1, 4);
+    while ss > 1 && (w as u64 * h as u64 * (ss * ss) as u64) > max_pixels {
+        ss -= 1;
+    }
+    let pixels = (w as u64) * (h as u64);
+    if pixels <= max_pixels {
+        return ([w, h], ss, false);
+    }
+    let scale = (max_pixels as f64 / pixels as f64).sqrt();
+    w = ((w as f64 * scale).floor() as u32).max(16);
+    h = ((h as f64 * scale).floor() as u32).max(16);
+    if (w as u64) * (h as u64) > max_pixels {
+        h = ((max_pixels / w as u64) as u32).max(16);
+    }
+    ([w, h], 1, true)
 }
 
 #[cfg(test)]
@@ -1300,5 +1329,19 @@ mod tests {
         map.normals = vec![[0.0, 0.0, 1.0]; 6];
         assert_eq!(floor_below(&map, Vec3::new(0.0, 0.0, 100.0)), Some(5.0));
         assert_eq!(floor_below(&map, Vec3::new(500.0, 0.0, 100.0)), None);
+    }
+
+    #[test]
+    fn clamp_render_dimensions_downscales_16k_under_hdr_budget() {
+        let max_hdr = MAX_RENDER_PIXELS / 2;
+        let ([w, h], ss, downscaled) = clamp_render_dimensions([16384, 16384], 4, max_hdr);
+        assert!(downscaled);
+        assert_eq!(ss, 1);
+        assert!((w as u64) * (h as u64) <= max_hdr);
+
+        let ([ok_w, ok_h], ok_ss, ok_down) = clamp_render_dimensions([1920, 1080], 2, max_hdr);
+        assert!(!ok_down);
+        assert_eq!([ok_w, ok_h], [1920, 1080]);
+        assert_eq!(ok_ss, 2);
     }
 }

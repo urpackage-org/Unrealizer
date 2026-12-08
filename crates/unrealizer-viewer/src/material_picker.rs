@@ -163,7 +163,10 @@ impl MaterialPicker {
                 let tx = self.cand_tx.clone();
                 let ctx = ctx.clone();
                 std::thread::spawn(move || {
-                    let packages = loaders::candidate_material_packages(&path);
+                    let packages = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        loaders::candidate_material_packages(&path)
+                    }))
+                    .unwrap_or_default();
                     let _ = tx.send(CandidateResult { gen, packages });
                     ctx.request_repaint();
                 });
@@ -201,11 +204,16 @@ impl MaterialPicker {
         let tx = self.apply_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let res = match archive_entry {
-                Some(entry) => loaders::load_slot_material_from_archive(&path, &entry),
-                None => loaders::load_slot_material(&path, object.as_ref()),
-            }
-            .map_err(|e| format!("{e:#}"));
+            let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                match archive_entry {
+                    Some(entry) => loaders::load_slot_material_from_archive(&path, &entry),
+                    None => loaders::load_slot_material(&path, object.as_ref()),
+                }
+                .map_err(|e| format!("{e:#}"))
+            })) {
+                Ok(r) => r,
+                Err(_) => Err("internal panic while loading material".into()),
+            };
             let _ = tx.send(ApplyResult {
                 scope_gen,
                 slot_gen,
@@ -301,7 +309,12 @@ impl MaterialPicker {
         let tx = self.list_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = loaders::list_package_materials(&path_buf).map_err(|e| format!("{e:#}"));
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                loaders::list_package_materials(&path_buf).map_err(|e| format!("{e:#}"))
+            })) {
+                Ok(r) => r,
+                Err(_) => Err("internal panic while listing package materials".into()),
+            };
             let _ = tx.send(ListResult {
                 path: path_buf,
                 result,

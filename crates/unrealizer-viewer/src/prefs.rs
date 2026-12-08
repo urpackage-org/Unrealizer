@@ -63,6 +63,46 @@ pub struct LookUpdate {
     pub commit: bool,
 }
 
+/// Base config directory (`%APPDATA%` -> `%USERPROFILE%\AppData\Roaming` ->
+/// `XDG_CONFIG_HOME` -> `$HOME/.config` on Windows; XDG / HOME on Unix).
+pub(crate) fn config_base_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .filter(|v| !v.is_empty())
+                    .map(|p| PathBuf::from(p).join("AppData").join("Roaming"))
+            })
+            .or_else(|| {
+                std::env::var_os("XDG_CONFIG_HOME")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+            })
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".config"))
+            })
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".config"))
+            })
+    }
+}
+
+/// Parent directory only when non-empty (so bare relative filenames do not
+/// pass `""` to `std::fs::create_dir_all`, which fails with `ENOENT`).
+pub(crate) fn non_empty_parent(path: &Path) -> Option<&Path> {
+    path.parent().filter(|p| !p.as_os_str().is_empty())
+}
+
 impl ViewerPrefs {
     /// Clamp numeric values and apply these preferences onto a viewport's [`RenderOptions`].
     pub fn apply_to_options(&mut self, opts: &mut RenderOptions) {
@@ -126,20 +166,7 @@ impl ViewerPrefs {
     }
 
     pub fn config_path() -> Option<PathBuf> {
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(|h| PathBuf::from(h).join(".config"))
-            })
-            .or_else(|| {
-                std::env::var_os("APPDATA")
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-            })?;
-        Some(base.join("unrealizer").join("viewer.json"))
+        Some(config_base_dir()?.join("unrealizer").join("viewer.json"))
     }
 
     pub fn load_from(path: &Path) -> Self {
@@ -152,14 +179,21 @@ impl ViewerPrefs {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = non_empty_parent(path) {
             std::fs::create_dir_all(parent)?;
         }
         let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        std::fs::write(&tmp, json)?;
-        std::fs::rename(&tmp, path)
+        if let Err(e) = std::fs::write(&tmp, json) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Load saved preferences, or return clean studio defaults on missing/bad JSON.
@@ -316,5 +350,14 @@ mod output_dir_tests {
             Some(Path::new("/data/docs").to_path_buf())
         );
         assert!(user_output_dir("renders").ends_with("renders"));
+    }
+
+    #[test]
+    fn non_empty_parent_skips_bare_filename() {
+        assert_eq!(non_empty_parent(Path::new("viewer-bridge.json")), None);
+        assert_eq!(
+            non_empty_parent(Path::new("nested/viewer-bridge.json")),
+            Some(Path::new("nested"))
+        );
     }
 }

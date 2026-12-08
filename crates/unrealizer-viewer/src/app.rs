@@ -341,6 +341,11 @@ impl AudioViewState {
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
             if let Ok(child) = cmd.spawn() {
                 self.playback = Some(Playback::Child(child));
                 self.temp_file = Some(path);
@@ -522,6 +527,7 @@ pub struct ViewerApp {
     bridge: Option<crate::bridge::BridgeServer>,
     bridge_open_tx: mpsc::Sender<app_bridge::BridgeOpenResult>,
     bridge_open_rx: mpsc::Receiver<app_bridge::BridgeOpenResult>,
+    bridge_opening: bool,
     bridge_mat_tx: mpsc::Sender<app_bridge::BridgeMatResult>,
     bridge_mat_rx: mpsc::Receiver<app_bridge::BridgeMatResult>,
     /// Incremented whenever the active model / material slot table is replaced.
@@ -628,6 +634,7 @@ impl ViewerApp {
             bridge: None,
             bridge_open_tx,
             bridge_open_rx,
+            bridge_opening: false,
             bridge_mat_tx,
             bridge_mat_rx,
             model_gen: 0,
@@ -748,9 +755,14 @@ impl ViewerApp {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let t = Instant::now();
-            let result = match &request.archive_entry {
-                Some(entry) => loaders::load_asset_from_archive(&request.path, entry),
-                None => loaders::load_asset(&request.path, request.object.as_ref()),
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                match &request.archive_entry {
+                    Some(entry) => loaders::load_asset_from_archive(&request.path, entry),
+                    None => loaders::load_asset(&request.path, request.object.as_ref()),
+                }
+            })) {
+                Ok(r) => r,
+                Err(_) => Err(anyhow::anyhow!("internal loader panic while opening asset")),
             };
             let _ = tx.send((request, result, t.elapsed().as_secs_f32()));
             ctx.request_repaint();
@@ -891,20 +903,25 @@ impl ViewerApp {
         let ctx = ctx.clone();
         self.exporting_count += 1;
         std::thread::spawn(move || {
-            let result = crate::export::export_scene_gltf(&scene, &dest_dir, Some(&stem))
-                .map(|summary| {
-                    crate::saved::Saved::new(
-                        format!(
-                            "Exported {stem} ({} tris, {} textures) to {}",
-                            summary.triangle_count,
-                            summary.texture_count,
-                            summary.gltf_path.display()
-                        ),
-                        summary.gltf_path,
-                    )
-                    .next(crate::saved::NEXT_GLTF)
-                })
-                .map_err(|e| format!("Export glTF failed: {e:#}"));
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::export::export_scene_gltf(&scene, &dest_dir, Some(&stem))
+                    .map(|summary| {
+                        crate::saved::Saved::new(
+                            format!(
+                                "Exported {stem} ({} tris, {} textures) to {}",
+                                summary.triangle_count,
+                                summary.texture_count,
+                                summary.gltf_path.display()
+                            ),
+                            summary.gltf_path,
+                        )
+                        .next(crate::saved::NEXT_GLTF)
+                    })
+                    .map_err(|e| format!("Export glTF failed: {e:#}"))
+            })) {
+                Ok(r) => r,
+                Err(_) => Err("Export glTF panicked internally".into()),
+            };
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -927,13 +944,18 @@ impl ViewerApp {
         let ctx = ctx.clone();
         self.exporting_count += 1;
         std::thread::spawn(move || {
-            let result = crate::export::quick_export_asset(
-                &path,
-                object.as_ref(),
-                archive_entry.as_deref(),
-                &exports_root,
-            )
-            .map_err(|e| format!("Quick export {label}: {e:#}"));
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::export::quick_export_asset(
+                    &path,
+                    object.as_ref(),
+                    archive_entry.as_deref(),
+                    &exports_root,
+                )
+                .map_err(|e| format!("Quick export {label}: {e:#}"))
+            })) {
+                Ok(r) => r,
+                Err(_) => Err(format!("Quick export {label}: internal worker panic")),
+            };
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -2123,6 +2145,8 @@ impl ViewerApp {
 
     fn reset_material_state_from_scene(&mut self) {
         self.model_gen = self.model_gen.wrapping_add(1);
+        self.player.stop();
+        self.player.adopt_scene(&self.scene);
         self.original_materials = self
             .scene
             .models()
@@ -2145,6 +2169,7 @@ impl ViewerApp {
         if self.scene.set_material(0, slot, material) {
             self.viewport
                 .keep_camera_across_revision(prev_rev, &self.scene);
+            self.player.adopt_scene(&self.scene);
             if self.material_summaries.len() <= slot {
                 self.material_summaries.resize(slot + 1, None);
             }
@@ -2639,6 +2664,7 @@ impl ViewerApp {
                             }
                             self.viewport
                                 .keep_camera_across_revision(prev_rev, &self.scene);
+                            self.player.adopt_scene(&self.scene);
                             self.material_summaries = vec![None; self.original_materials.len()];
                             self.editing_material_slot = None;
                         }
@@ -2813,6 +2839,7 @@ impl ViewerApp {
                                 self.scene.set_material(0, i, orig);
                                 self.viewport
                                     .keep_camera_across_revision(prev_rev, &self.scene);
+                                self.player.adopt_scene(&self.scene);
                                 if let Some(slot_summary) = self.material_summaries.get_mut(i) {
                                     *slot_summary = None;
                                 }
@@ -2926,6 +2953,7 @@ impl ViewerApp {
                             }) {
                                 self.viewport
                                     .keep_camera_across_revision(prev_rev, &self.scene);
+                                self.player.adopt_scene(&self.scene);
                             }
                         }
                     }

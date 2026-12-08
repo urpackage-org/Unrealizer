@@ -8,8 +8,11 @@ edition = "2021"
 cargo-fuzz = true
 
 [dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+glam = "0.30"
 libfuzzer-sys = "0.4"
 unrealizer-core = { path = "../crates/unrealizer-core" }
+unrealizer-print = { path = "../crates/unrealizer-print" }
 
 # Not part of the main workspace: cargo-fuzz needs nightly.
 [workspace]
@@ -24,6 +27,27 @@ bench = false
 [[bin]]
 name = "containers"
 path = "fuzz_targets/containers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ue45_mesh"
+path = "fuzz_targets/fuzz_ue45_mesh.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_texture"
+path = "fuzz_targets/fuzz_texture.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_print"
+path = "fuzz_targets/fuzz_print.rs"
 test = false
 doc = false
 bench = false

@@ -37,31 +37,11 @@ pub fn default_bridge_file() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os(BRIDGE_FILE_ENV).filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(p));
     }
-    let config_dir = if cfg!(windows) {
-        std::env::var_os("APPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("XDG_CONFIG_HOME")
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_absolute())
-            })
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(|h| PathBuf::from(h).join(".config"))
-            })?
-    } else {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(|h| PathBuf::from(h).join(".config"))
-            })?
-    };
-    Some(config_dir.join("unrealizer").join("viewer-bridge.json"))
+    Some(
+        crate::prefs::config_base_dir()?
+            .join("unrealizer")
+            .join("viewer-bridge.json"),
+    )
 }
 
 /// True when `UNREALIZER_VIEWER_NO_BRIDGE` disables starting the bridge server.
@@ -368,7 +348,7 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Atomically write [`BridgeInfo`] to disk (`0o600` + `create_new` on Unix).
 pub fn write_bridge_info(path: &Path, info: &BridgeInfo) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = crate::prefs::non_empty_parent(path) {
         std::fs::create_dir_all(parent)?;
     }
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -401,11 +381,31 @@ pub fn write_bridge_info(path: &Path, info: &BridgeInfo) -> std::io::Result<()> 
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    if let Err(e) = rename_with_win_retry(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
     Ok(())
+}
+
+fn rename_with_win_retry(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        for attempt in 0..5 {
+            match std::fs::rename(tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if attempt < 4
+                        && (e.kind() == ErrorKind::PermissionDenied
+                            || e.raw_os_error() == Some(32)) =>
+                {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    std::fs::rename(tmp, path)
 }
 
 /// Delete `path` only if it still belongs to `(pid, token)`.

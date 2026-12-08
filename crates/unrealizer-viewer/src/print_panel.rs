@@ -181,10 +181,15 @@ impl PrintPanel {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = unrealizer_print::stage::to_gltf(&source, &work).and_then(|g| {
-                let anims = pose::list_animations(&g)?;
-                Ok((g, anims))
-            });
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                unrealizer_print::stage::to_gltf(&source, &work).and_then(|g| {
+                    let anims = pose::list_animations(&g)?;
+                    Ok((g, anims))
+                })
+            })) {
+                Ok(r) => r,
+                Err(_) => Err(anyhow::anyhow!("internal print worker panic")),
+            };
             let _ = tx.send(Msg::Staged(source.path.clone(), result));
             ctx.request_repaint();
         });
@@ -250,11 +255,14 @@ impl PrintPanel {
         let ctx = ctx.clone();
         self.busy = Some("Building the printable model…");
         std::thread::spawn(move || {
-            let result = (|| {
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let model = pose::load_posed(&gltf, &pose)?;
                 let (job, report) = unrealizer_print::prepare(model, &opts)?;
                 Ok((preview_mesh(&job, opts.min_wall_mm), Box::new(report)))
-            })();
+            })) {
+                Ok(r) => r,
+                Err(_) => Err(anyhow::anyhow!("internal print preview panic")),
+            };
             let _ = tx.send(Msg::Preview(result));
             ctx.request_repaint();
         });
@@ -270,7 +278,7 @@ impl PrintPanel {
         let ctx = ctx.clone();
         self.busy = Some("Writing the print file…");
         std::thread::spawn(move || {
-            let result = (|| {
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
                     std::fs::create_dir_all(dir)?;
                 }
@@ -278,7 +286,10 @@ impl PrintPanel {
                 let (job, mut report) = unrealizer_print::prepare(model, &opts)?;
                 report.files = unrealizer_print::write::write(&job, &out, opts.color)?;
                 Ok(report)
-            })();
+            })) {
+                Ok(r) => r,
+                Err(_) => Err(anyhow::anyhow!("internal print export panic")),
+            };
             let _ = tx.send(Msg::Exported(result));
             ctx.request_repaint();
         });

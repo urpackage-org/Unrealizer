@@ -4,6 +4,12 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
+## UE1/UE2 `TEXF_RGBA8` BGRA & Shader Envmap Specular Fix (`fix/ue2-rgba8-and-envmap-specular`, 2026-12-07)
+
+- **UE1/UE2 `TEXF_RGBA8` byte swap (`crates/unrealizer-core/src/codecs/texture/mod.rs`)**: Fixed `decode_rgba8` to swap `[B, G, R, A]` (`D3DFMT_A8R8G8B8`) bytes into `[R, G, B, A]` (`decodes_ue_rgba8_from_bgra_bytes`), fixing blue-swapped classic UT99/Unreal skin textures.
+- **UE2 `Shader` sphere envmap & `SpecularityMask` roughness (`crates/unrealizer-core/src/assets/ue2/material.rs`)**: Prevented `TexEnvMap` `Specular` nodes (including `TexModifier` chains) from baking into `EmissiveMap`, stopped maskless cubemaps from hitting the sphere-env branch, and smoothly blended roughness from `SpecularityMask` mean alpha (`(0.70 - 0.35 * mean_a).clamp(0.35, 0.70)`) when diffuse is present (`shader_sphere_envmap_skips_emissive_and_scales_sparse_mask_roughness`, `shader_cubemap_without_mask_does_not_mislabel_sphere_env`).
+- **Verified**: `cargo fmt --check`, `cargo test --workspace` (0 failures), two independent Claude `sonnet` cross-family reviews, release binary rebuild + full 263-character re-render across `Hebeny` (1), `UC2 Pack` (36), `UT3 Pack` (76), and `UT99 Roster` (150) with visual contact-sheet inspection.
+
 ## Cinematic rendering & per-engine accuracy (`v0.3.16`, 2026-12-07)
 
 - **Native GPU cinematic portrait pipeline (`photo/cinematic.rs`, `shader.wgsl`, `render.rs`, `photo/post.rs`)**: Added `Rgba16Float` linear HDR rendering, `CinematicStudio` 3-point softbox lighting with 16-tap Vogel-disk key shadows, AgX / AgX High tone mapping, 4-level HDR bloom, 85 mm f/2.2 Depth of Field with auto closest-eye / head-bone focus and symmetric macro scaling for small props, wrapped subsurface skin scattering, clearcoat armor, and glossy IOR 1.376 cornea shading (`--style cinematic` + Photo Mode UI controls + `--tonemap`/`--fstop`/`--bloom-threshold`/`--cinematic-materials` CLI & MCP flags).

@@ -311,7 +311,7 @@ fn decode_rgb8(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
     Ok(rgba)
 }
 
-/// Copy tightly-packed 32-bit RGBA (validating the length).
+/// Decode 32-bit `TEXF_RGBA8` (`D3DFMT_A8R8G8B8`, little-endian BGRA) into RGBA8.
 fn decode_rgba8(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
     let needed = width
         .checked_mul(height)
@@ -329,7 +329,11 @@ fn decode_rgba8(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
             ),
         });
     }
-    Ok(data[..needed].to_vec())
+    let mut rgba = Vec::with_capacity(needed);
+    for px in data[..needed].chunks_exact(4) {
+        rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    }
+    Ok(rgba)
 }
 
 /// Expand 8-bit grayscale to RGBA8 (each byte becomes a gray RGB with alpha).
@@ -639,5 +643,13 @@ mod tests {
             decode(TextureFormat::V8U8, &[0x80, 0x7f], 1, 1).unwrap(),
             vec![0, 255, 255, 255]
         );
+    }
+
+    #[test]
+    fn decodes_ue_rgba8_from_bgra_bytes() {
+        // UE1/UE2 TEXF_RGBA8 (D3DFMT_A8R8G8B8) stores little-endian [B, G, R, A].
+        let bgra = [0x10u8, 0x40, 0xC0, 0xFF, 0x80, 0x20, 0x00, 0xAA];
+        let rgba = decode_texture_data(TEXF_RGBA8, &bgra, 2, 1, None).unwrap();
+        assert_eq!(rgba, vec![0xC0, 0x40, 0x10, 0xFF, 0x00, 0x20, 0x80, 0xAA]);
     }
 }

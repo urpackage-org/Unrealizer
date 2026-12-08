@@ -34,6 +34,15 @@ UnrealEd is a Windows program. On Linux, run it with Wine or Proton, the same wa
 
 If you made a mix in the Character Builder, **Install into game** with a UE5 project folder does steps 1 and 2 for you: it puts the glTF in `Content/Unrealizer/Characters/<Name>/`, and the editor imports it when you open the project.
 
+### Keeping every skin weight (FBX)
+
+glTF stores at most 4 bone weights per vertex, so a few vertices on detailed characters lose a little of their skinning. FBX keeps them all.
+
+1. Convert the character to FBX: `unrealizer convert <package> --asset <Name> --to fbx -o <folder>` (see the [command line](command-line.md#convert)). You get `<Name>.fbx` and a `<Name>_Anims` folder with one FBX per animation.
+2. Import `<Name>.fbx` into UE5. Turn off **Import Animations** for this file; it holds every animation as a take, and UE5 imports all takes in a file at one frame rate.
+3. Import the files in `<Name>_Anims` with **Import Only Animations** on, and pick the character's Skeleton.
+4. If `<Name>_Anims` has an `unreal_import_rates.json`, the animations it lists run at an unusual frame rate (35, 45 or 51 fps). Import each with **Custom Bone Animation Sample Rate** set to the number listed, or UE5 plays it at the wrong speed.
+
 ## Taking a map to UnrealEd
 
 The [Map Builder](map-builder.md#6-make-it-playable-in-the-game) writes a `.t3d` file, UnrealEd's own text format for brushes and actors.

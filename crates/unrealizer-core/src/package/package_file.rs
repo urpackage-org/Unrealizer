@@ -246,6 +246,9 @@ impl Package {
         let copy_len = prefix_end.min(data.len()).min(out.len());
         out[..copy_len].copy_from_slice(&data[..copy_len]);
 
+        // Chunks decode independently: spread them over the CPU cores, each
+        // straight into its own (disjoint) part of `out`.
+        let mut jobs = Vec::with_capacity(header.compressed_chunks.len());
         for chunk in &header.compressed_chunks {
             let co = chunk.compressed_offset as usize;
             let cs = chunk.compressed_size as usize;
@@ -258,20 +261,14 @@ impl Package {
                 needed: cs,
                 available: data.len().saturating_sub(co),
             })?;
-            let us = chunk.uncompressed_size as usize;
-            let decoded = compression::decompress_ue3_chunk(compressed, us, codec, endianness)?;
-            if decoded.len() != us {
-                return Err(ParseError::InvalidData {
-                    offset: co as u64,
-                    message: format!(
-                        "UE3 compressed chunk decoded to {} bytes, header expected {us}",
-                        decoded.len()
-                    ),
-                });
-            }
-            let uo = chunk.uncompressed_offset as usize;
-            out[uo..uo + us].copy_from_slice(&decoded);
+            jobs.push((
+                compressed,
+                co,
+                chunk.uncompressed_offset as usize,
+                chunk.uncompressed_size as usize,
+            ));
         }
+        decode_chunks(&jobs, &mut out, codec, endianness)?;
 
         // Patch the header flags after all chunks have been written so a
         // chunk covering the prefix region cannot overwrite them.
@@ -416,6 +413,84 @@ fn detect_whole_file_chunk_stream(data: &[u8]) -> Option<(Endianness, i32, [Comp
     None
 }
 
+/// Decode UE3 package chunks `(compressed, compressed offset, uncompressed
+/// offset, uncompressed size)` into `out`, in parallel when their output
+/// ranges do not overlap. The first failing chunk in table order is the
+/// error, as when they were decoded one by one.
+fn decode_chunks(
+    jobs: &[(&[u8], usize, usize, usize)],
+    out: &mut [u8],
+    codec: CompressionCodec,
+    endianness: Endianness,
+) -> Result<()> {
+    let decode_one = |&(compressed, co, _, us): &(&[u8], usize, usize, usize)| {
+        let decoded = compression::decompress_ue3_chunk(compressed, us, codec, endianness)?;
+        if decoded.len() != us {
+            return Err(ParseError::InvalidData {
+                offset: co as u64,
+                message: format!(
+                    "UE3 compressed chunk decoded to {} bytes, header expected {us}",
+                    decoded.len()
+                ),
+            });
+        }
+        Ok(decoded)
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    // Output ranges in offset order; any overlap keeps the sequential path
+    // (a later chunk then overwrites an earlier one, as before).
+    let mut order: Vec<usize> = (0..jobs.len()).collect();
+    order.sort_by_key(|&i| jobs[i].2);
+    let disjoint = order
+        .windows(2)
+        .all(|w| jobs[w[0]].2 + jobs[w[0]].3 <= jobs[w[1]].2);
+    if threads < 2 || jobs.len() < 2 || !disjoint {
+        for job in jobs {
+            let decoded = decode_one(job)?;
+            out[job.2..job.2 + job.3].copy_from_slice(&decoded);
+        }
+        return Ok(());
+    }
+    // Hand each chunk its own slice of `out`.
+    let mut slots: Vec<Option<&mut [u8]>> = (0..jobs.len()).map(|_| None).collect();
+    let mut rest = out;
+    let mut base = 0usize;
+    for &i in &order {
+        let (_, _, uo, us) = jobs[i];
+        let tail = std::mem::take(&mut rest);
+        let (_, from) = tail.split_at_mut(uo - base);
+        let (mine, after) = from.split_at_mut(us);
+        slots[i] = Some(mine);
+        rest = after;
+        base = uo + us;
+    }
+    let slots: Vec<std::sync::Mutex<Option<&mut [u8]>>> =
+        slots.into_iter().map(std::sync::Mutex::new).collect();
+    let errors: Vec<std::sync::Mutex<Option<ParseError>>> =
+        jobs.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..threads.min(jobs.len()) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(job) = jobs.get(i) else { break };
+                match decode_one(job) {
+                    Ok(decoded) => {
+                        if let Some(dst) = slots[i].lock().unwrap().take() {
+                            dst.copy_from_slice(&decoded);
+                        }
+                    }
+                    Err(e) => *errors[i].lock().unwrap() = Some(e),
+                }
+            });
+        }
+    });
+    match errors.into_iter().find_map(|e| e.into_inner().unwrap()) {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -491,6 +566,77 @@ pub(crate) mod tests {
         let mut bytes = build_minimal_ue1_package();
         bytes.truncate(bytes.len() / 2);
         assert!(Package::parse(&bytes).is_err());
+    }
+
+    #[test]
+    fn decode_chunks_fills_each_range_and_reports_the_first_bad_chunk() {
+        use crate::package::header::PACKAGE_FILE_TAG;
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let blob = |body: &[u8]| {
+            let mut zw = ZlibEncoder::new(Vec::new(), Compression::fast());
+            zw.write_all(body).unwrap();
+            let z = zw.finish().unwrap();
+            let mut out = Vec::new();
+            for v in [
+                PACKAGE_FILE_TAG as i32,
+                65536,
+                z.len() as i32,
+                body.len() as i32,
+            ] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out.extend_from_slice(&(z.len() as i32).to_le_bytes());
+            out.extend_from_slice(&(body.len() as i32).to_le_bytes());
+            out.extend_from_slice(&z);
+            out
+        };
+        let bodies: Vec<Vec<u8>> = (0..6u8)
+            .map(|k| (0..1000 + k as usize * 37).map(|i| (i as u8) ^ k).collect())
+            .collect();
+        let blobs: Vec<Vec<u8>> = bodies.iter().map(|b| blob(b)).collect();
+        // Table order differs from output order.
+        let mut offsets = vec![0usize; bodies.len()];
+        let mut at = 16;
+        for i in [3, 0, 5, 1, 4, 2] {
+            offsets[i] = at;
+            at += bodies[i].len();
+        }
+        let jobs: Vec<(&[u8], usize, usize, usize)> = blobs
+            .iter()
+            .zip(&bodies)
+            .enumerate()
+            .map(|(i, (z, b))| (z.as_slice(), i, offsets[i], b.len()))
+            .collect();
+        let mut out = vec![0xAAu8; at];
+        decode_chunks(&jobs, &mut out, CompressionCodec::Zlib, Endianness::Little).unwrap();
+        assert!(out[..16].iter().all(|&b| b == 0xAA));
+        for (i, body) in bodies.iter().enumerate() {
+            assert_eq!(
+                &out[offsets[i]..offsets[i] + body.len()],
+                &body[..],
+                "chunk {i}"
+            );
+        }
+
+        // Chunks 2 and 4 are broken: the error names chunk 2's offset.
+        let broken = b"not zlib at all".to_vec();
+        let mut bad = jobs.clone();
+        bad[2].0 = &broken;
+        bad[4].0 = &broken;
+        let err = decode_chunks(&bad, &mut out, CompressionCodec::Zlib, Endianness::Little);
+        let first = decode_chunks(
+            &bad[2..3],
+            &mut out,
+            CompressionCodec::Zlib,
+            Endianness::Little,
+        );
+        assert_eq!(
+            format!("{:?}", err.unwrap_err()),
+            format!("{:?}", first.unwrap_err())
+        );
     }
 
     #[test]

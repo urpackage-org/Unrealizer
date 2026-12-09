@@ -417,13 +417,13 @@ pub(crate) fn resolve_package_object_material(
                     .position(|e| e.object_name.eq_ignore_ascii_case(obj_name))
             })?;
         if pkg.header.generation == EngineGeneration::Ue2 {
-            if let Some(res) = resolve_ue2_material_export(pkg, &data, index, search) {
+            if let Some(res) = resolve_ue2_material_export(pkg, data, index, search) {
                 if res.diffuse.is_some() || res.emissive.is_some() {
                     return Some(res);
                 }
             }
         }
-        let (owner, tex_idx) = resolve_material(None, index, (pkg, &data), search, 0)?;
+        let (owner, tex_idx) = resolve_material(None, index, (pkg, data), search, 0)?;
         let (tex_pkg, tex_data) = match owner.as_deref() {
             None => (pkg, data.as_slice()),
             Some(name) => search.get(name).map(|(p, d)| (p, d.as_slice()))?,

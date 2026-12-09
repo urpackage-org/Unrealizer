@@ -814,7 +814,6 @@ fn write_gltf_closure_dir(
     json: bool,
     fbx: bool,
 ) -> anyhow::Result<()> {
-    use unrealizer_core::export::encode_texture_png;
     use unrealizer_core::export::gltf::{closure_texture_files, export_closure};
 
     std::fs::create_dir_all(output_dir)
@@ -919,12 +918,11 @@ fn write_gltf_closure_dir(
         (path, st.vertex_count, st.bone_count, st.animation_count)
     };
 
-    for (file_name, texture) in closure_texture_files(closure) {
-        let png = encode_texture_png(texture).context("failed to encode texture PNG")?;
-        let png_path = textures_dir.join(&file_name);
-        std::fs::write(&png_path, &png)
-            .with_context(|| format!("failed to write {}", png_path.display()))?;
-    }
+    let pngs: Vec<_> = closure_texture_files(closure)
+        .into_iter()
+        .map(|(file_name, texture)| (textures_dir.join(file_name), texture))
+        .collect();
+    super::write_texture_pngs(&pngs)?;
 
     let resolved = closure.textures.iter().filter(|t| t.is_some()).count();
     let unresolved = closure.textures.len() - resolved;
@@ -1044,7 +1042,6 @@ pub(crate) fn write_gltf_static_mesh(
     unrealizer_core::convert::map::StaticMeshClosure,
 )> {
     use unrealizer_core::convert::map::{collision_meshes, load_static_mesh, load_ue3_static_mesh};
-    use unrealizer_core::export::encode_texture_png;
     use unrealizer_core::export::gltf::export_level;
     use unrealizer_core::package::EngineGeneration;
 
@@ -1077,14 +1074,15 @@ pub(crate) fn write_gltf_static_mesh(
     std::fs::write(&gltf_path, &doc.json)
         .with_context(|| format!("failed to write {}", gltf_path.display()))?;
     std::fs::write(output_dir.join(&bin_name), &doc.bin)?;
-    for (file_name, texture) in unrealizer_core::export::gltf::slot_texture_files(
+    let pngs: Vec<_> = unrealizer_core::export::gltf::slot_texture_files(
         closure.materials.len(),
         &closure.textures,
         &closure.normal_textures,
-    ) {
-        let png = encode_texture_png(texture).context("failed to encode texture PNG")?;
-        std::fs::write(output_dir.join("textures").join(&file_name), png)?;
-    }
+    )
+    .into_iter()
+    .map(|(file_name, texture)| (output_dir.join("textures").join(file_name), texture))
+    .collect();
+    super::write_texture_pngs(&pngs)?;
     Ok((gltf_path, closure))
 }
 

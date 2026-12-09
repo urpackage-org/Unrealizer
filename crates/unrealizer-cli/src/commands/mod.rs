@@ -97,3 +97,54 @@ pub(crate) fn write_json(file: std::fs::File, value: &impl serde::Serialize) -> 
     out.flush()?;
     Ok(())
 }
+
+static ONE_THREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keep this process's own work on one thread: a batch worker runs beside
+/// one worker per core already.
+pub(crate) fn use_one_thread() {
+    ONE_THREAD.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Encode `textures` as PNGs and write each to its path, on all cores. The
+/// first failure in list order is the error.
+pub(crate) fn write_texture_pngs(
+    textures: &[(std::path::PathBuf, &unrealizer_core::ir::IrTexture)],
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let write = |(path, texture): &(std::path::PathBuf, &unrealizer_core::ir::IrTexture)| {
+        let png = unrealizer_core::export::encode_texture_png(texture)
+            .context("failed to encode texture PNG")?;
+        std::fs::write(path, png).with_context(|| format!("failed to write {}", path.display()))
+    };
+    let threads = if ONE_THREAD.load(Ordering::Relaxed) {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, |n| n.get())
+    }
+    .min(textures.len());
+    if threads < 2 {
+        return textures.iter().try_for_each(write);
+    }
+    let next = AtomicUsize::new(0);
+    let results: Vec<std::sync::Mutex<Option<anyhow::Error>>> = textures
+        .iter()
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = textures.get(i) else { break };
+                if let Err(e) = write(item) {
+                    *results[i].lock().unwrap() = Some(e);
+                }
+            });
+        }
+    });
+    match results.into_iter().find_map(|r| r.into_inner().unwrap()) {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}

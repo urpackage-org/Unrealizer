@@ -18,7 +18,7 @@ use rayon::prelude::*;
 use super::cinematic::{agx_tonemap, ToneMap};
 use super::{Anchor, Background, Look, Overlay, PhotoSettings, Rgb};
 use crate::camera::OrbitCamera;
-use crate::render::{KeyShadow, Lighting};
+use crate::render::Lighting;
 
 /// A premultiplied RGBA image.
 #[derive(Debug, Clone)]
@@ -745,40 +745,25 @@ pub fn ground_shadow(canvas: &mut Canvas, view_proj: Mat4, bounds: (Vec3, Vec3),
     }
 }
 
+/// Depth bias for the floor's key shadow lookups.
+pub const CAST_SHADOW_BIAS: f32 = 0.002;
+
 /// The key light's shadow on the floor plane under the subject, softened
-/// with a blur that widens away from the feet.
-pub fn cast_shadow(
-    canvas: &mut Canvas,
-    view_proj: Mat4,
-    bounds: (Vec3, Vec3),
-    key: &KeyShadow,
-    strength: f32,
-) {
-    let (lo, hi) = bounds;
-    let floor = lo.z;
-    let inv = view_proj.inverse();
+/// with a blur that widens away from the feet. `shadowed` holds, per canvas
+/// pixel, how many of the 9 shadow map taps at the floor point are blocked
+/// ([`crate::render::ViewportRenderer::floor_shadow`]).
+pub fn cast_shadow(canvas: &mut Canvas, shadowed: &[u8], strength: f32) {
     let (w, h) = (canvas.width as usize, canvas.height as usize);
-    let _ = hi;
-    let bias = 0.002;
-    let mut mask = vec![[0f32; 1]; w * h];
-    par_rows(&mut mask, w, |y, row| {
-        for (x, m) in row.iter_mut().enumerate() {
-            let nx = (x as f32 + 0.5) / w as f32 * 2.0 - 1.0;
-            let ny = 1.0 - (y as f32 + 0.5) / h as f32 * 2.0;
-            let near = inv.project_point3(Vec3::new(nx, ny, 0.0));
-            let far = inv.project_point3(Vec3::new(nx, ny, 1.0));
-            let dz = far.z - near.z;
-            if dz.abs() < 1e-6 {
-                continue;
-            }
-            let t = (floor - near.z) / dz;
-            if !(0.0..=1.0).contains(&t) {
-                continue;
-            }
-            let p = near + (far - near) * t;
-            m[0] = 1.0 - key.light_at(p, bias);
-        }
-    });
+    if shadowed.len() != w * h {
+        return;
+    }
+    let mut mask: Vec<[f32; 1]> = shadowed
+        .par_iter()
+        .map(|&s| {
+            let lit = (9 - s.min(9)) as f32;
+            [1.0 - lit / 9.0]
+        })
+        .collect();
     let radius = (h / 300).max(2);
     box_blur(&mut mask, w, h, radius);
     box_blur(&mut mask, w, h, radius);

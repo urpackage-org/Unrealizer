@@ -44,6 +44,7 @@ pub struct PackageSearch {
 #[derive(Default)]
 struct Shared {
     packages: HashMap<(Vec<PathBuf>, String), Option<SharedPackage>>,
+    files: HashMap<PathBuf, SharedPackage>,
     textures: HashMap<(usize, usize), Option<IrTexture>>,
 }
 
@@ -56,6 +57,35 @@ static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
 pub fn share_search_results() {
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
     shared.get_or_insert_with(Shared::default);
+}
+
+/// Open the package file at `path`. With [`share_search_results`] on, each
+/// file is read once per process, however many searches and skin lists
+/// name it: a batch worker used to read the 109 MB UT2004 PlayerSkins.utx
+/// again for every mesh of a package.
+pub fn open_shared(path: &Path) -> std::io::Result<SharedPackage> {
+    // Searches and skin lists may spell the same file differently.
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    {
+        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        match shared.as_ref() {
+            None => {
+                drop(shared);
+                return Package::open(path).map(Arc::new);
+            }
+            Some(s) => {
+                if let Some(hit) = s.files.get(&key) {
+                    return Ok(hit.clone());
+                }
+            }
+        }
+    }
+    let package = Arc::new(Package::open(path)?);
+    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = shared.as_mut() {
+        s.files.insert(key, package.clone());
+    }
+    Ok(package)
 }
 
 /// Decode texture export `index` of `package` (a package [`PackageSearch`]
@@ -125,11 +155,7 @@ impl PackageSearch {
     }
 
     fn open(&self, name: &str, key: &str) -> Option<SharedPackage> {
-        let load = || {
-            find_package_file(&self.dirs, name)
-                .and_then(|path| Package::open(&path).ok())
-                .map(Arc::new)
-        };
+        let load = || find_package_file(&self.dirs, name).and_then(|path| open_shared(&path).ok());
         let shared_key = (self.dirs.clone(), key.to_string());
         {
             let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());

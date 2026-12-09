@@ -532,7 +532,7 @@ impl Targets {
 }
 
 /// Largest tile [`ViewportRenderer::capture`] renders in one pass.
-const CAPTURE_TILE: u32 = 2048;
+pub(crate) const CAPTURE_TILE: u32 = 2048;
 
 /// GPU state for one viewport.
 pub struct ViewportRenderer {
@@ -575,9 +575,8 @@ pub struct ViewportRenderer {
     /// AO directions are fixed in world space, so the maps only change with
     /// the geometry.
     ao_revision: Option<(u64, u64)>,
-    /// Whether [`Self::capture`] reads the key shadow map back to the CPU
-    /// (64 MB at 4096²). Photo mode turns it off when nothing uses it.
-    read_key_shadow: bool,
+    /// Photo mode's floor cast shadow pass, made on first use.
+    floor_shadow: Option<crate::floor_shadow::FloorShadowPass>,
     targets: Option<Targets>,
     texture_id: Option<eframe::egui::TextureId>,
     /// What the live viewport texture shows now; an unchanged frame is not
@@ -1085,7 +1084,7 @@ impl ViewportRenderer {
             scene_revision: None,
             pose_revision: None,
             ao_revision: None,
-            read_key_shadow: true,
+            floor_shadow: None,
             targets: None,
             texture_id: None,
             last_frame: None,
@@ -1093,10 +1092,35 @@ impl ViewportRenderer {
         }
     }
 
-    /// Choose whether captures read the key shadow map back
-    /// ([`KeyShadow::depth`] is empty when off).
-    pub fn set_read_key_shadow(&mut self, on: bool) {
-        self.read_key_shadow = on;
+    /// How shadowed photo mode's painted floor is at each pixel of a `size`
+    /// image seen through `view_proj`: the number of the 3×3 key shadow map
+    /// taps around the floor point that are blocked (0 lit ..= 9), row-major.
+    /// Reads the key shadow map of the last capture that returned `key`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn floor_shadow(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        key: &KeyShadow,
+        view_proj: Mat4,
+        floor_z: f32,
+        bias: f32,
+        size: [u32; 2],
+    ) -> Vec<u8> {
+        let pass = self
+            .floor_shadow
+            .get_or_insert_with(|| crate::floor_shadow::FloorShadowPass::new(device));
+        pass.counts(
+            device,
+            queue,
+            &self.shadow_maps.key_view,
+            key.view_proj,
+            key.res,
+            view_proj,
+            floor_z,
+            bias,
+            size,
+        )
     }
 
     fn sync_scene(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene) {
@@ -2053,20 +2077,9 @@ impl ViewportRenderer {
         }
         queue.submit([encoder.finish()]);
 
-        let depth = if self.read_key_shadow {
-            read_depth_rect(
-                device,
-                queue,
-                &self.shadow_maps.key_texture,
-                [KEY_SHADOW_RES, KEY_SHADOW_RES],
-            )
-        } else {
-            Vec::new()
-        };
         Some(KeyShadow {
             view_proj: key_vp,
             res: KEY_SHADOW_RES,
-            depth,
         })
     }
 
@@ -2114,46 +2127,15 @@ pub struct HdrCapture {
     pub key_shadow: Option<KeyShadow>,
 }
 
-/// The key light's depth map, for shadows on photo mode's painted floor.
+/// The key light's shadow map as drawn by the last capture. It stays on the
+/// GPU; [`ViewportRenderer::floor_shadow`] reads it for photo mode's floor.
 pub struct KeyShadow {
     pub view_proj: Mat4,
     pub res: u32,
-    /// Row-major depth, 0 near the light, 1 = nothing. Empty when the
-    /// renderer was told not to read it back.
-    pub depth: Vec<f32>,
-}
-
-impl KeyShadow {
-    /// How lit a world point is (0 shadowed .. 1 lit), with a small PCF.
-    pub fn light_at(&self, p: Vec3, bias: f32) -> f32 {
-        if self.depth.is_empty() {
-            return 1.0;
-        }
-        let c = self.view_proj * p.extend(1.0);
-        let n = c.truncate() / c.w;
-        let res = self.res as f32;
-        let (u, v) = ((n.x * 0.5 + 0.5) * res, (0.5 - n.y * 0.5) * res);
-        let mut lit = 0.0;
-        for dy in -1..=1 {
-            for dx in -1..=1 {
-                let (x, y) = (u as i64 + dx, v as i64 + dy);
-                if x < 0 || y < 0 || x >= self.res as i64 || y >= self.res as i64 {
-                    lit += 1.0;
-                    continue;
-                }
-                let d = self.depth[y as usize * self.res as usize + x as usize];
-                if n.z - bias <= d {
-                    lit += 1.0;
-                }
-            }
-        }
-        lit / 9.0
-    }
 }
 
 struct ShadowMaps {
     key_res: u32,
-    key_texture: wgpu::Texture,
     key_view: wgpu::TextureView,
     ao_view: wgpu::TextureView,
     ao_layers: Vec<wgpu::TextureView>,
@@ -2230,7 +2212,6 @@ impl ShadowMaps {
         ShadowMaps {
             key_res,
             key_view: key_texture.create_view(&Default::default()),
-            key_texture,
             ao_view,
             ao_layers,
             light_bufs,
@@ -2315,7 +2296,7 @@ pub(crate) fn ao_directions() -> Vec<Vec3> {
         .collect()
 }
 
-fn copy_texture_rows(
+pub(crate) fn copy_texture_rows(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
@@ -2876,31 +2857,6 @@ mod tests {
             let far = vp * (center - towards.normalize() * 20.0).extend(1.0);
             assert!(near.z / near.w < far.z / far.w);
         }
-    }
-
-    #[test]
-    fn key_shadow_darkens_only_behind_a_caster() {
-        let vp = light_view_proj(Vec3::Z, Vec3::ZERO, 10.0);
-        let res = 16u32;
-        // A caster over the left half of the map, halfway down.
-        let caster = (vp * Vec3::new(0.0, 0.0, 5.0).extend(1.0)).z;
-        let mut depth = vec![1.0f32; (res * res) as usize];
-        for y in 0..res {
-            for x in 0..res / 2 {
-                depth[(y * res + x) as usize] = caster;
-            }
-        }
-        let shadow = KeyShadow {
-            view_proj: vp,
-            res,
-            depth,
-        };
-        let floor = -5.0;
-        let left = shadow.light_at(Vec3::new(-7.0, 0.0, floor), 0.001);
-        let right = shadow.light_at(Vec3::new(7.0, 0.0, floor), 0.001);
-        assert!(left < 0.01 && right > 0.99, "left {left} right {right}");
-        // Points above the caster stay lit.
-        assert!(shadow.light_at(Vec3::new(-7.0, 0.0, 8.0), 0.001) > 0.99);
     }
 
     #[test]

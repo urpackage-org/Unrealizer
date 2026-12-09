@@ -1076,10 +1076,6 @@ impl PhotoRenderer {
         };
         let view_proj = camera.view_proj(w as f32 / h as f32);
         let has_map = scene.models().iter().any(|m| m.backdrop);
-        // The key shadow map only comes back to the CPU for the painted
-        // floor's cast shadow.
-        self.gpu
-            .set_read_key_shadow(!has_map && settings.post.ground_shadow > 0.0);
 
         if use_hdr {
             let want_depth = settings.camera.dof.enabled;
@@ -1104,13 +1100,16 @@ impl PhotoRenderer {
                         settings.post.ground_shadow,
                     );
                     if let Some(key) = &capture.key_shadow {
-                        post::cast_shadow(
-                            &mut canvas,
-                            view_proj,
-                            bounds,
+                        let shadowed = self.gpu.floor_shadow(
+                            device,
+                            queue,
                             key,
-                            settings.post.ground_shadow,
+                            view_proj,
+                            bounds.0.z,
+                            post::CAST_SHADOW_BIAS,
+                            [w, h],
                         );
+                        post::cast_shadow(&mut canvas, &shadowed, settings.post.ground_shadow);
                     }
                 }
             }
@@ -1141,13 +1140,16 @@ impl PhotoRenderer {
             if let Some(bounds) = bounds_opt {
                 post::ground_shadow(&mut canvas, view_proj, bounds, settings.post.ground_shadow);
                 if let Some(key) = &capture.key_shadow {
-                    post::cast_shadow(
-                        &mut canvas,
-                        view_proj,
-                        bounds,
+                    let shadowed = self.gpu.floor_shadow(
+                        device,
+                        queue,
                         key,
-                        settings.post.ground_shadow,
+                        view_proj,
+                        bounds.0.z,
+                        post::CAST_SHADOW_BIAS,
+                        [w, h],
                     );
+                    post::cast_shadow(&mut canvas, &shadowed, settings.post.ground_shadow);
                 }
             }
         }

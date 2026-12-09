@@ -22,6 +22,9 @@ serde_json = "1"
 sha2 = "0.10"
 tracing.workspace = true
 tracing-subscriber.workspace = true
+# Batch workers spent more time in the kernel mapping fresh pages than
+# converting; mimalloc reuses freed memory instead.
+mimalloc = { version = "0.1", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

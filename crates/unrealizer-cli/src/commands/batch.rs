@@ -1041,6 +1041,7 @@ pub fn run_package(source: &Path, output: &Path, search: &[PathBuf]) -> anyhow::
     // This worker converts every mesh of one package and then exits: let
     // them share the skin packages and textures they all look up.
     unrealizer_core::convert::map::share_search_results();
+    super::use_one_thread();
     let (pkg, raw) = diagnose::open_package(source).map_err(|p| anyhow::anyhow!("{p}"))?;
     let contents = PackageContents::of(&pkg);
     let mut result = WorkerResult::default();

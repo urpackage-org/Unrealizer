@@ -11,7 +11,6 @@ use unrealizer_core::assets::common::export_class_name;
 use unrealizer_core::convert::map::{
     default_search_dirs, load_linear_map, load_map, PackageSearch,
 };
-use unrealizer_core::export::encode_texture_png;
 use unrealizer_core::export::gltf::export_level_with_lights;
 use unrealizer_core::games::catalog::{sniff_file, FileKind};
 use unrealizer_core::ir::IrLightKind;
@@ -143,10 +142,11 @@ pub fn run(
         std::fs::write(output_dir.join(&bin_name), &doc.bin)?;
     }
 
-    for (file_name, texture) in texture_files {
-        let png = encode_texture_png(texture).context("failed to encode texture PNG")?;
-        std::fs::write(output_dir.join("textures").join(&file_name), png)?;
-    }
+    let pngs: Vec<_> = texture_files
+        .into_iter()
+        .map(|(file_name, texture)| (output_dir.join("textures").join(file_name), texture))
+        .collect();
+    super::write_texture_pngs(&pngs)?;
 
     let resolved = closure.texture_status.iter().filter(|(_, ok)| *ok).count();
     let unresolved: Vec<&str> = closure

@@ -86,6 +86,12 @@ pub trait Ue2PackageResolver {
 
     /// The parsed package and its raw bytes for `owner`.
     fn get_package(&mut self, owner: Option<&str>) -> Option<(&Package, &[u8])>;
+
+    /// The decoded `Texture` export `index` of `owner`. Resolvers may cache it.
+    fn texture(&mut self, owner: Option<&str>, index: usize) -> Option<IrTexture> {
+        let (pkg, data) = self.get_package(owner)?;
+        read_texture_export(pkg, pkg.exports.get(index)?, data).ok()
+    }
 }
 
 /// Whether `class` is a UE2 material class this resolver understands.
@@ -293,7 +299,7 @@ fn load_object(cx: &mut Cx<'_>, owner: &Owner, index: usize) -> Option<Obj> {
         class,
     };
     if obj.class.eq_ignore_ascii_case("Texture") {
-        obj.texture = Some(read_texture_export(pkg, export, data).ok()?);
+        obj.texture = Some(cx.resolver.texture(owner.as_deref(), index)?);
         return Some(obj);
     }
     let mut r = export_reader(pkg, export, data).ok()?;
@@ -355,7 +361,7 @@ fn eval_inner(
     let obj = load_object(cx, owner, index)?;
     let class = obj.class.to_ascii_lowercase();
     match class.as_str() {
-        "texture" => eval_texture(cx, &obj),
+        "texture" => eval_texture(cx, obj),
         "cubemap" => {
             let face = obj
                 .props
@@ -565,8 +571,8 @@ fn eval_ps_shader_by_name(
 }
 
 /// A plain `Texture` leaf.
-fn eval_texture(cx: &mut Cx<'_>, obj: &Obj) -> Option<ResolvedUe2Material> {
-    let tex = obj.texture.clone()?;
+fn eval_texture(cx: &mut Cx<'_>, obj: Obj) -> Option<ResolvedUe2Material> {
+    let tex = obj.texture?;
     let material = translate_legacy_to_pbr(
         &obj.name,
         Some(tex.clone()),
@@ -581,8 +587,8 @@ fn eval_texture(cx: &mut Cx<'_>, obj: &Obj) -> Option<ResolvedUe2Material> {
         emissive: None,
         opacity_texture: None,
         reflection: None,
-        shader_class: obj.class.clone(),
         summary: format!("Texture '{}'", obj.name),
+        shader_class: obj.class,
         opaque: false,
     })
 }

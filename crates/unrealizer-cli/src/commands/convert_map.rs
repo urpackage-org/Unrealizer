@@ -218,12 +218,12 @@ pub fn run(
         "actors": actors,
         "report": closure.report,
     });
-    serde_json::to_writer_pretty(
+    super::write_json(
         std::fs::File::create(output_dir.join("map.json"))?,
         &manifest,
     )?;
     if let Some(report_path) = report_path {
-        serde_json::to_writer_pretty(std::fs::File::create(report_path)?, &manifest)?;
+        super::write_json(std::fs::File::create(report_path)?, &manifest)?;
     }
 
     let placed = closure.actors.iter().filter(|(_, m)| m.is_some()).count();

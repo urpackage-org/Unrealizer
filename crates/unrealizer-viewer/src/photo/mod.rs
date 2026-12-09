@@ -1076,6 +1076,10 @@ impl PhotoRenderer {
         };
         let view_proj = camera.view_proj(w as f32 / h as f32);
         let has_map = scene.models().iter().any(|m| m.backdrop);
+        // The key shadow map only comes back to the CPU for the painted
+        // floor's cast shadow.
+        self.gpu
+            .set_read_key_shadow(!has_map && settings.post.ground_shadow > 0.0);
 
         if use_hdr {
             let want_depth = settings.camera.dof.enabled;

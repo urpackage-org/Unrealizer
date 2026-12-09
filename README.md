@@ -260,7 +260,7 @@ cargo run -p unrealizer-cli -- mcp --output-dir ./mcp-out
 ```
 
 To run optional tests that read real game packages, set `UNREALIZER_TEST_ASSETS` to your local sample directory before `cargo test --workspace`.
-`scripts/test-all` runs every check in one go and reports what changed since the last run ([testing guide](docs/testing.md)).
+`scripts/test-all` runs every check in one go and reports what changed since the last run ([testing guide](docs/testing.md)). Speed work and how to measure it: [docs/performance.md](docs/performance.md).
 
 ---
 

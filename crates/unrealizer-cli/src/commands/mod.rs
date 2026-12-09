@@ -87,3 +87,13 @@ pub fn explain_missing_asset(err: anyhow::Error, source: &std::path::Path) -> an
         source.display()
     )
 }
+
+/// Write `value` as pretty JSON through a buffer: straight to a `File`,
+/// every small token became its own write call.
+pub(crate) fn write_json(file: std::fs::File, value: &impl serde::Serialize) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut out = std::io::BufWriter::new(file);
+    serde_json::to_writer_pretty(&mut out, value)?;
+    out.flush()?;
+    Ok(())
+}

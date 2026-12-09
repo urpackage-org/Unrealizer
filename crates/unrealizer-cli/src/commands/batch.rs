@@ -1038,6 +1038,9 @@ impl Drop for TempBatchDir {
 /// Convert everything convertible in one package into `output`, then print a
 /// one-line [`WorkerResult`] JSON. Per-item failures are recorded, not fatal.
 pub fn run_package(source: &Path, output: &Path, search: &[PathBuf]) -> anyhow::Result<()> {
+    // This worker converts every mesh of one package and then exits: let
+    // them share the skin packages and textures they all look up.
+    unrealizer_core::convert::map::share_search_results();
     let (pkg, raw) = diagnose::open_package(source).map_err(|p| anyhow::anyhow!("{p}"))?;
     let contents = PackageContents::of(&pkg);
     let mut result = WorkerResult::default();

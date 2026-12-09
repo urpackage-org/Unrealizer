@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use crate::assets::common::export_class_name;
 use crate::assets::ue2::material::{
@@ -27,10 +28,64 @@ const PACKAGE_EXTENSIONS: [&str; 10] = [
     "utx", "u", "usx", "ukx", "unr", "ut2", "uax", "upk", "xxx", "ut3",
 ];
 
+/// A parsed package and its raw bytes, shared between searches.
+pub type SharedPackage = Arc<(Package, Vec<u8>)>;
+
 /// Finds and caches packages by name across search directories.
 pub struct PackageSearch {
     dirs: Vec<PathBuf>,
-    cache: HashMap<String, Option<(Package, Vec<u8>)>>,
+    cache: HashMap<String, Option<SharedPackage>>,
+}
+
+/// Packages and decoded textures kept for the whole process once
+/// [`share_search_results`] is on: a batch worker converts every mesh of a
+/// package with its own search, and each one used to read and decode the
+/// same skin packages again.
+#[derive(Default)]
+struct Shared {
+    packages: HashMap<(Vec<PathBuf>, String), Option<SharedPackage>>,
+    textures: HashMap<(usize, usize), Option<IrTexture>>,
+}
+
+static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
+
+/// Keep every package a [`PackageSearch`] opens, and every texture the
+/// material resolver decodes from one, until the process ends. For
+/// short-lived processes that convert many assets of one package; a
+/// long-running viewer should leave it off.
+pub fn share_search_results() {
+    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    shared.get_or_insert_with(Shared::default);
+}
+
+/// Decode texture export `index` of `package` (a package [`PackageSearch`]
+/// opened), from the shared cache when [`share_search_results`] is on.
+pub(crate) fn shared_texture(
+    package: &SharedPackage,
+    index: usize,
+    decode: impl FnOnce() -> Option<IrTexture>,
+) -> Option<IrTexture> {
+    let key = (Arc::as_ptr(package) as usize, index);
+    {
+        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        match shared.as_ref() {
+            None => {
+                drop(shared);
+                return decode();
+            }
+            Some(s) => {
+                if let Some(hit) = s.textures.get(&key) {
+                    return hit.clone();
+                }
+            }
+        }
+    }
+    let texture = decode();
+    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = shared.as_mut() {
+        s.textures.insert(key, texture.clone());
+    }
+    texture
 }
 
 impl PackageSearch {
@@ -46,22 +101,56 @@ impl PackageSearch {
         &self.dirs
     }
 
-    /// Load the package called `name` and hand it over (not cached).
-    pub fn take(&mut self, name: &str) -> Option<(Package, Vec<u8>)> {
-        self.get(name)?;
+    /// Load the package called `name` and hand it over (no longer cached
+    /// by this search).
+    pub fn take(&mut self, name: &str) -> Option<SharedPackage> {
+        self.get_shared(name)?;
         self.cache.remove(&name.to_ascii_lowercase()).flatten()
     }
 
     /// Load (once) the package called `name`, or `None` when no search
     /// directory holds it or it fails to parse.
     pub fn get(&mut self, name: &str) -> Option<&(Package, Vec<u8>)> {
+        self.get_shared(name).map(|p| &**p)
+    }
+
+    /// [`Self::get`], as the shared handle.
+    pub fn get_shared(&mut self, name: &str) -> Option<&SharedPackage> {
         let key = name.to_ascii_lowercase();
         if !self.cache.contains_key(&key) {
-            let found =
-                find_package_file(&self.dirs, name).and_then(|path| Package::open(&path).ok());
+            let found = self.open(name, &key);
             self.cache.insert(key.clone(), found);
         }
         self.cache.get(&key).and_then(Option::as_ref)
+    }
+
+    fn open(&self, name: &str, key: &str) -> Option<SharedPackage> {
+        let load = || {
+            find_package_file(&self.dirs, name)
+                .and_then(|path| Package::open(&path).ok())
+                .map(Arc::new)
+        };
+        let shared_key = (self.dirs.clone(), key.to_string());
+        {
+            let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+            match shared.as_ref() {
+                None => {
+                    drop(shared);
+                    return load();
+                }
+                Some(s) => {
+                    if let Some(hit) = s.packages.get(&shared_key) {
+                        return hit.clone();
+                    }
+                }
+            }
+        }
+        let found = load();
+        let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = shared.as_mut() {
+            s.packages.insert(shared_key, found.clone());
+        }
+        found
     }
 }
 
@@ -217,6 +306,29 @@ impl Ue2PackageResolver for MapUe2Resolver<'_> {
     fn get_package(&mut self, owner: Option<&str>) -> Option<(&Package, &[u8])> {
         package_in(owner, self.map, self.search)
     }
+
+    fn texture(&mut self, owner: Option<&str>, index: usize) -> Option<IrTexture> {
+        texture_in(owner, index, self.map, self.search)
+    }
+}
+
+/// Decode texture export `index` of `owner` (`None` = the map), through the
+/// shared cache for searched packages (see [`share_search_results`]).
+fn texture_in(
+    owner: Option<&str>,
+    index: usize,
+    map: (&Package, &[u8]),
+    search: &mut PackageSearch,
+) -> Option<IrTexture> {
+    match owner {
+        None => crate::assets::read_texture(map.1, map.0, index).ok(),
+        Some(name) => {
+            let package = search.get_shared(name)?.clone();
+            shared_texture(&package, index, || {
+                crate::assets::read_texture(&package.1, &package.0, index).ok()
+            })
+        }
+    }
 }
 
 /// Resolve a single UE2 material/shader/texture export in `pkg` using
@@ -289,13 +401,14 @@ pub(crate) fn resolve_package_object_material(
     search: &mut PackageSearch,
 ) -> Option<ResolvedUe2Material> {
     let key = pkg_name.to_ascii_lowercase();
-    let (pkg, data) = search.take(pkg_name)?;
+    let shared = search.take(pkg_name)?;
+    let (pkg, data) = (&shared.0, &shared.1);
     let out = (|| {
         let index = group_name
             .and_then(|g| {
                 pkg.exports.iter().position(|e| {
                     e.object_name.eq_ignore_ascii_case(obj_name)
-                        && crate::assets::common::object_name(&pkg, e.outer).eq_ignore_ascii_case(g)
+                        && crate::assets::common::object_name(pkg, e.outer).eq_ignore_ascii_case(g)
                 })
             })
             .or_else(|| {
@@ -304,15 +417,15 @@ pub(crate) fn resolve_package_object_material(
                     .position(|e| e.object_name.eq_ignore_ascii_case(obj_name))
             })?;
         if pkg.header.generation == EngineGeneration::Ue2 {
-            if let Some(res) = resolve_ue2_material_export(&pkg, &data, index, search) {
+            if let Some(res) = resolve_ue2_material_export(pkg, &data, index, search) {
                 if res.diffuse.is_some() || res.emissive.is_some() {
                     return Some(res);
                 }
             }
         }
-        let (owner, tex_idx) = resolve_material(None, index, (&pkg, &data), search, 0)?;
+        let (owner, tex_idx) = resolve_material(None, index, (pkg, &data), search, 0)?;
         let (tex_pkg, tex_data) = match owner.as_deref() {
-            None => (&pkg, data.as_slice()),
+            None => (pkg, data.as_slice()),
             Some(name) => search.get(name).map(|(p, d)| (p, d.as_slice()))?,
         };
         let tex = crate::assets::read_texture(tex_data, tex_pkg, tex_idx).ok()?;
@@ -328,7 +441,7 @@ pub(crate) fn resolve_package_object_material(
             opaque: false,
         })
     })();
-    search.cache.insert(key, Some((pkg, data)));
+    search.cache.insert(key, Some(shared));
     out
 }
 
@@ -1459,10 +1572,9 @@ impl SlotTable {
                 (tex, res.material)
             }
             None => {
-                let resolved = texture_at.clone().and_then(|(owner, i)| {
-                    let (p, d) = package_in(owner.as_deref(), map, search)?;
-                    crate::assets::read_texture(d, p, i).ok()
-                });
+                let resolved = texture_at
+                    .clone()
+                    .and_then(|(owner, i)| texture_in(owner.as_deref(), i, map, search));
                 let material =
                     translate_legacy_to_pbr(&name, resolved.clone(), None, None, flags, false);
                 (resolved, material)
@@ -1553,12 +1665,14 @@ fn texture_animation(
     search: &mut PackageSearch,
 ) -> Option<TextureAnimation> {
     const MAX_FRAMES: usize = 64;
-    let mut frames = Vec::new();
+    // Walk the AnimNext chain first: most textures have none, and decoding
+    // their pixels here only to drop them doubled the texture work of a map.
+    let mut chain = Vec::new();
     let mut fps = 0.0;
     let mut at = (owner, index);
     let mut seen = std::collections::HashSet::new();
     while seen.insert((at.0.as_ref().map(|s| s.to_ascii_lowercase()), at.1))
-        && frames.len() < MAX_FRAMES
+        && chain.len() < MAX_FRAMES
     {
         let Some((pkg, data)) = package_in(at.0.as_deref(), map, search) else {
             break;
@@ -1575,17 +1689,14 @@ fn texture_animation(
         let Ok(props) = crate::assets::common::read_property_list_ue12(&mut r, pkg) else {
             break;
         };
-        if frames.is_empty() {
+        if chain.is_empty() {
             fps = props
                 .iter()
                 .find(|p| p.name == "MaxFrameRate")
                 .and_then(|p| p.as_f32())
                 .unwrap_or(0.0);
         }
-        let Ok(tex) = crate::assets::read_texture(data, pkg, at.1) else {
-            break;
-        };
-        frames.push(tex);
+        chain.push(at.clone());
         let next = props
             .iter()
             .find(|p| p.name == "AnimNext")
@@ -1595,6 +1706,16 @@ fn texture_animation(
             Some(loc) => at = loc,
             None => break,
         }
+    }
+    if chain.len() < 2 {
+        return None;
+    }
+    let mut frames = Vec::new();
+    for (owner, i) in chain {
+        let Some(tex) = texture_in(owner.as_deref(), i, map, search) else {
+            break;
+        };
+        frames.push(tex);
     }
     (frames.len() > 1).then_some(TextureAnimation { frames, fps })
 }

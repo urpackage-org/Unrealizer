@@ -407,7 +407,7 @@ pub fn run(
     }
 
     if let Some(report_path) = report_path {
-        serde_json::to_writer_pretty(
+        super::write_json(
             std::fs::File::create(report_path)
                 .with_context(|| format!("failed to create report {}", report_path.display()))?,
             &report_obj,
@@ -930,7 +930,7 @@ fn write_gltf_closure_dir(
     let unresolved = closure.textures.len() - resolved;
 
     let closure_json_path = output_dir.join("closure.json");
-    serde_json::to_writer_pretty(
+    super::write_json(
         std::fs::File::create(&closure_json_path)
             .with_context(|| format!("failed to create {}", closure_json_path.display()))?,
         &serde_json::json!({ "manifest": closure.manifest, "report": closure.report }),
@@ -974,7 +974,7 @@ fn write_gltf_closure_dir(
             "manifest": closure.manifest,
             "report": closure.report,
         });
-        serde_json::to_writer_pretty(
+        super::write_json(
             std::fs::File::create(report_path)
                 .with_context(|| format!("failed to create report {}", report_path.display()))?,
             &report,
@@ -1113,7 +1113,7 @@ fn run_gltf_static_mesh(
         .iter()
         .map(|(n, ok)| serde_json::json!({ "texture": n, "resolved": ok }))
         .collect();
-    serde_json::to_writer_pretty(
+    super::write_json(
         std::fs::File::create(output_dir.join("closure.json"))?,
         &serde_json::json!({
             "static_mesh": name,

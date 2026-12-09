@@ -54,8 +54,7 @@ Unrealizer is built on [egui](https://github.com/emilk/egui) and
 [lz4_flex](https://github.com/PSeitz/lz4_flex) and
 [brotli-decompressor](https://github.com/dropbox/rust-brotli-decompressor) (compression),
 [aes](https://github.com/RustCrypto/block-ciphers), [glam](https://github.com/bitshifter/glam-rs),
-[clap](https://github.com/clap-rs/clap), [serde](https://github.com/serde-rs/serde) and
-[mimalloc](https://github.com/microsoft/mimalloc) (the command line's memory allocator).
+[clap](https://github.com/clap-rs/clap) and [serde](https://github.com/serde-rs/serde).
 The viewer's fonts (Ubuntu Light, Hack, Noto Emoji, emoji-icon-font) come with egui. Full list:
 `Cargo.lock` and `THIRD-PARTY-LICENSES.txt`.
 

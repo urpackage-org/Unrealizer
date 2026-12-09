@@ -6,9 +6,6 @@ use clap::{Parser, Subcommand};
 
 mod commands;
 
-#[global_allocator]
-static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
 #[derive(Parser)]
 #[command(
     name = "unrealizer",

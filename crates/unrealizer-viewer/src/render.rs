@@ -6,7 +6,8 @@
 //! resolved texture is handed to egui as an image, so the viewport is an
 //! ordinary widget that can live in any panel (the part mixer embeds one too).
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 
 use bytemuck::Zeroable;
 use eframe::egui_wgpu::{self, wgpu};
@@ -456,7 +457,9 @@ struct GpuModel {
     backdrop: bool,
     model_bind: wgpu::BindGroup,
     materials: Vec<(wgpu::BindGroup, unrealizer_core::ir::material::BlendMode)>,
-    wire: Vec<(wgpu::Buffer, u32)>,
+    /// Wireframe lines, built the first time a frame shows them and dropped
+    /// when the pose changes (big maps never pay for them otherwise).
+    wire: Option<Vec<(wgpu::Buffer, u32)>>,
 }
 
 struct GpuPart {
@@ -564,10 +567,71 @@ pub struct ViewportRenderer {
     models: Vec<GpuModel>,
     grid: Option<(wgpu::Buffer, u32, f32, bool)>,
     bones: Option<(wgpu::Buffer, u32)>,
+    /// The bone lines are out of date; rebuilt only when shown.
+    bones_stale: bool,
     scene_revision: Option<u64>,
     pose_revision: Option<u64>,
+    /// Scene and pose revisions the ambient occlusion maps were drawn for.
+    /// AO directions are fixed in world space, so the maps only change with
+    /// the geometry.
+    ao_revision: Option<(u64, u64)>,
+    /// Whether [`Self::capture`] reads the key shadow map back to the CPU
+    /// (64 MB at 4096²). Photo mode turns it off when nothing uses it.
+    read_key_shadow: bool,
     targets: Option<Targets>,
     texture_id: Option<eframe::egui::TextureId>,
+    /// What the live viewport texture shows now; an unchanged frame is not
+    /// drawn again.
+    last_frame: Option<FrameKey>,
+    /// Uploaded textures, so a scene edit (moving a part, hiding a model,
+    /// changing one material) does not rebuild every texture and mip chain.
+    textures: TextureCache,
+}
+
+/// GPU copies of [`ViewImage`]s, keyed by the image's `Arc` address and
+/// colour space. The `Weak` guards against a freed address being reused.
+#[derive(Default)]
+struct TextureCache {
+    entries: HashMap<(usize, bool), (Weak<ViewImage>, wgpu::TextureView)>,
+    /// Keys looked up since the last [`TextureCache::prune`].
+    used: Vec<(usize, bool)>,
+}
+
+impl TextureCache {
+    fn get(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        image: &Arc<ViewImage>,
+        srgb: bool,
+    ) -> wgpu::TextureView {
+        let key = (Arc::as_ptr(image) as usize, srgb);
+        self.used.push(key);
+        if let Some((weak, view)) = self.entries.get(&key) {
+            if weak.upgrade().is_some_and(|live| Arc::ptr_eq(&live, image)) {
+                return view.clone();
+            }
+        }
+        let view = upload_image(device, queue, image, srgb);
+        self.entries
+            .insert(key, (Arc::downgrade(image), view.clone()));
+        view
+    }
+
+    /// Drop every texture the last scene sync did not use.
+    fn prune(&mut self) {
+        let used: std::collections::HashSet<_> = self.used.drain(..).collect();
+        self.entries.retain(|k, _| used.contains(k));
+    }
+}
+
+/// Everything a live viewport frame depends on.
+#[derive(Clone, PartialEq)]
+struct FrameKey {
+    scene: (u64, u64),
+    camera: OrbitCamera,
+    options: RenderOptions,
+    size: [u32; 2],
 }
 
 impl ViewportRenderer {
@@ -1017,35 +1081,55 @@ impl ViewportRenderer {
             models: Vec::new(),
             grid: None,
             bones: None,
+            bones_stale: true,
             scene_revision: None,
             pose_revision: None,
+            ao_revision: None,
+            read_key_shadow: true,
             targets: None,
             texture_id: None,
+            last_frame: None,
+            textures: TextureCache::default(),
         }
+    }
+
+    /// Choose whether captures read the key shadow map back
+    /// ([`KeyShadow::depth`] is empty when off).
+    pub fn set_read_key_shadow(&mut self, on: bool) {
+        self.read_key_shadow = on;
     }
 
     fn sync_scene(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene) {
         if self.scene_revision == Some(scene.revision()) {
             if self.pose_revision != Some(scene.pose_revision()) {
                 self.pose_revision = Some(scene.pose_revision());
-                self.update_poses(device, queue, scene);
+                self.update_poses(queue, scene);
             }
             return;
         }
         self.scene_revision = Some(scene.revision());
         self.pose_revision = Some(scene.pose_revision());
+        let mut textures = std::mem::take(&mut self.textures);
         self.models = scene
             .models()
             .iter()
             .filter(|m| m.visible)
             .map(|m| {
-                let mut gpu =
-                    self.upload_model(device, queue, &m.mesh, m.transform, m.pose.as_deref());
+                let mut gpu = self.upload_model(
+                    device,
+                    queue,
+                    &mut textures,
+                    &m.mesh,
+                    m.transform,
+                    m.pose.as_deref(),
+                );
                 gpu.backdrop = m.backdrop;
                 gpu
             })
             .collect();
-        self.rebuild_bones(device, scene);
+        textures.prune();
+        self.textures = textures;
+        self.bones_stale = true;
     }
 
     fn ensure_grid(&mut self, device: &wgpu::Device, scene: &Scene, light_bg: bool) {
@@ -1075,6 +1159,26 @@ impl ViewportRenderer {
         }
     }
 
+    /// Build the wireframe and bone lines a frame with `options` shows, if
+    /// they are missing or out of date.
+    fn ensure_overlays(&mut self, device: &wgpu::Device, scene: &Scene, options: &RenderOptions) {
+        if options.mode.draws_wire() {
+            let visible = scene.models().iter().filter(|m| m.visible);
+            for (gpu, m) in self.models.iter_mut().zip(visible) {
+                if gpu.wire.is_none() {
+                    gpu.wire = Some(line_buffers(
+                        device,
+                        &wire_vertices(&m.mesh, m.transform, m.pose.as_deref()),
+                    ));
+                }
+            }
+        }
+        if options.show_bones && self.bones_stale {
+            self.rebuild_bones(device, scene);
+            self.bones_stale = false;
+        }
+    }
+
     fn rebuild_bones(&mut self, device: &wgpu::Device, scene: &Scene) {
         let mut bone_lines = Vec::new();
         for m in scene.models().iter().filter(|m| m.visible) {
@@ -1093,7 +1197,7 @@ impl ViewportRenderer {
     }
 
     /// Animation frame: rewrite vertex data in place, rebuild line overlays.
-    fn update_poses(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene) {
+    fn update_poses(&mut self, queue: &wgpu::Queue, scene: &Scene) {
         let visible = scene.models().iter().filter(|m| m.visible);
         for (gpu, m) in self.models.iter_mut().zip(visible) {
             let vertices = mesh_vertices(&m.mesh, m.pose.as_deref());
@@ -1107,18 +1211,16 @@ impl ViewportRenderer {
                     }
                 }
             }
-            gpu.wire = line_buffers(
-                device,
-                &wire_vertices(&m.mesh, m.transform, m.pose.as_deref()),
-            );
+            gpu.wire = None;
         }
-        self.rebuild_bones(device, scene);
+        self.bones_stale = true;
     }
 
     fn upload_model(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        textures: &mut TextureCache,
         mesh: &ViewMesh,
         transform: Mat4,
         pose: Option<&Pose>,
@@ -1167,31 +1269,31 @@ impl ViewportRenderer {
                 let view = m
                     .texture
                     .as_ref()
-                    .map(|img| upload_image(device, queue, img, true));
+                    .map(|img| textures.get(device, queue, img, true));
                 let normal_view = m
                     .normal_map
                     .as_ref()
-                    .map(|img| upload_image(device, queue, img, false));
+                    .map(|img| textures.get(device, queue, img, false));
                 let metal_rough_view = m
                     .surface
                     .metal_rough_map
                     .as_ref()
-                    .map(|img| upload_image(device, queue, img, false));
+                    .map(|img| textures.get(device, queue, img, false));
                 let emissive_view = m
                     .surface
                     .emissive_map
                     .as_ref()
-                    .map(|img| upload_image(device, queue, img, true));
+                    .map(|img| textures.get(device, queue, img, true));
                 let reflection_view = m
                     .surface
                     .reflection
                     .as_ref()
-                    .map(|img| upload_image(device, queue, img, true));
+                    .map(|img| textures.get(device, queue, img, true));
                 let reflection_mask_view = m
                     .surface
                     .reflection_mask
                     .as_ref()
-                    .map(|img| upload_image(device, queue, img, false));
+                    .map(|img| textures.get(device, queue, img, false));
                 let has_reflection = reflection_view.is_some() && reflection_mask_view.is_some();
                 let [er, eg, eb] = m.surface.emissive;
                 let blend_code = match m.blend_mode {
@@ -1299,7 +1401,6 @@ impl ViewportRenderer {
             })
             .collect();
 
-        let wire = wire_vertices(mesh, transform, pose);
         let parts = split_parts(
             vertices.len(),
             indices,
@@ -1337,7 +1438,7 @@ impl ViewportRenderer {
             backdrop: false,
             model_bind,
             materials,
-            wire: line_buffers(device, &wire),
+            wire: None,
         }
     }
 
@@ -1363,20 +1464,33 @@ impl ViewportRenderer {
         let size = [size[0].clamp(1, 8192), size[1].clamp(1, 8192)];
         self.sync_scene(device, queue, scene);
         self.ensure_grid(device, scene, is_light_background(options.background));
+        self.ensure_overlays(device, scene, options);
         let resized = self.ensure_targets(device, size);
 
-        let aspect = size[0] as f32 / size[1] as f32;
+        // egui repaints on every mouse move over any panel; only draw the 3D
+        // view again when something it shows has changed.
+        let key = FrameKey {
+            scene: (scene.revision(), scene.pose_revision()),
+            camera: *camera,
+            options: *options,
+            size,
+        };
+        if resized || self.texture_id.is_none() || self.last_frame.as_ref() != Some(&key) {
+            let aspect = size[0] as f32 / size[1] as f32;
+            let targets = self.targets.as_ref().expect("targets created above");
+            self.encode(
+                device,
+                queue,
+                camera,
+                camera.view_proj(aspect),
+                options,
+                targets,
+                1.0,
+                false,
+            );
+            self.last_frame = Some(key);
+        }
         let targets = self.targets.as_ref().expect("targets created above");
-        self.encode(
-            device,
-            queue,
-            camera,
-            camera.view_proj(aspect),
-            options,
-            targets,
-            1.0,
-            false,
-        );
 
         let mut renderer = state.renderer.write();
         match self.texture_id {
@@ -1606,7 +1720,7 @@ impl ViewportRenderer {
             if !hdr && options.mode.draws_wire() {
                 pass.set_pipeline(&self.line_pipeline);
                 for m in &self.models {
-                    for (buf, count) in &m.wire {
+                    for (buf, count) in m.wire.iter().flatten() {
                         pass.set_vertex_buffer(0, buf.slice(..));
                         pass.draw(0..*count, 0..1);
                     }
@@ -1655,6 +1769,7 @@ impl ViewportRenderer {
         let size = [size[0].max(1), size[1].max(1)];
         self.sync_scene(device, queue, scene);
         self.ensure_grid(device, scene, is_light_background(options.background));
+        self.ensure_overlays(device, scene, options);
         let key_shadow = if options.shadows && options.mode.draws_surface() {
             self.render_shadows(device, queue, scene, camera, options)
         } else {
@@ -1717,6 +1832,7 @@ impl ViewportRenderer {
         let size = [size[0].max(1), size[1].max(1)];
         self.sync_scene(device, queue, scene);
         self.ensure_grid(device, scene, is_light_background(options.background));
+        self.ensure_overlays(device, scene, options);
         let key_shadow = if options.shadows && options.mode.draws_surface() {
             self.render_shadows(device, queue, scene, camera, options)
         } else {
@@ -1840,6 +1956,7 @@ impl ViewportRenderer {
             return;
         }
         self.shadow_maps = ShadowMaps::new(device, &self.light_layout, KEY_SHADOW_RES, AO_RES);
+        self.ao_revision = None;
         self.frame_bind = frame_bind_group(
             device,
             &self.frame_layout,
@@ -1892,8 +2009,22 @@ impl ViewportRenderer {
         ];
         queue.write_buffer(&self.shadow_buf, 0, bytemuck::bytes_of(&uniform));
 
-        let views = std::iter::once((&self.shadow_maps.key_view, key_vp))
-            .chain(self.shadow_maps.ao_layers.iter().zip(ao_vp.iter().copied()));
+        // The AO maps only depend on the geometry (and its bounds), so they
+        // are kept while the scene and pose stay the same.
+        let ao_revision = (scene.revision(), scene.pose_revision());
+        let ao_passes = if self.ao_revision == Some(ao_revision) {
+            0
+        } else {
+            AO_DIRS
+        };
+        self.ao_revision = Some(ao_revision);
+        let views = std::iter::once((&self.shadow_maps.key_view, key_vp)).chain(
+            self.shadow_maps
+                .ao_layers
+                .iter()
+                .zip(ao_vp.iter().copied())
+                .take(ao_passes),
+        );
         let mut encoder = device.create_command_encoder(&Default::default());
         for (i, (target, vp)) in views.enumerate() {
             queue.write_buffer(
@@ -1922,12 +2053,16 @@ impl ViewportRenderer {
         }
         queue.submit([encoder.finish()]);
 
-        let depth = read_depth_rect(
-            device,
-            queue,
-            &self.shadow_maps.key_texture,
-            [KEY_SHADOW_RES, KEY_SHADOW_RES],
-        );
+        let depth = if self.read_key_shadow {
+            read_depth_rect(
+                device,
+                queue,
+                &self.shadow_maps.key_texture,
+                [KEY_SHADOW_RES, KEY_SHADOW_RES],
+            )
+        } else {
+            Vec::new()
+        };
         Some(KeyShadow {
             view_proj: key_vp,
             res: KEY_SHADOW_RES,
@@ -1983,13 +2118,17 @@ pub struct HdrCapture {
 pub struct KeyShadow {
     pub view_proj: Mat4,
     pub res: u32,
-    /// Row-major depth, 0 near the light, 1 = nothing.
+    /// Row-major depth, 0 near the light, 1 = nothing. Empty when the
+    /// renderer was told not to read it back.
     pub depth: Vec<f32>,
 }
 
 impl KeyShadow {
     /// How lit a world point is (0 shadowed .. 1 lit), with a small PCF.
     pub fn light_at(&self, p: Vec3, bias: f32) -> f32 {
+        if self.depth.is_empty() {
+            return 1.0;
+        }
         let c = self.view_proj * p.extend(1.0);
         let n = c.truncate() / c.w;
         let res = self.res as f32;

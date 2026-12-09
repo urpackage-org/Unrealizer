@@ -21,6 +21,12 @@ use crate::viewport::Viewport;
 
 /// Longest side of the live preview, in pixels.
 const PREVIEW_MAX: f32 = 1280.0;
+/// While the camera or a setting keeps changing, the preview is drawn at
+/// this fraction of its size (a quarter of the pixels), so orbiting and
+/// slider drags stay smooth.
+const DRAFT_SCALE: f32 = 0.5;
+/// How long nothing must change before the full-size preview is drawn.
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
 
 pub enum PhotoEvent {
     Info(String),
@@ -49,6 +55,8 @@ pub struct PhotoPanel {
     preview: Option<egui::TextureHandle>,
     preview_key: Option<PreviewKey>,
     preview_error: Option<String>,
+    /// When the shot (camera, settings or scene) last changed.
+    preview_changed_at: Option<std::time::Instant>,
     map: Option<(PathBuf, Arc<ViewMesh>)>,
     map_rx: Option<mpsc::Receiver<MapLoad>>,
     placed: Option<MapBackdrop>,
@@ -70,6 +78,7 @@ impl Default for PhotoPanel {
             preview: None,
             preview_key: None,
             preview_error: None,
+            preview_changed_at: None,
             map: None,
             map_rx: None,
             placed: None,
@@ -300,27 +309,56 @@ impl PhotoPanel {
         let shown = egui::Rect::from_center_size(room.center(), fit);
         let ppp = ui.ctx().pixels_per_point();
         let scale = (PREVIEW_MAX / (fit.x.max(fit.y) * ppp)).min(1.0) * ppp;
-        let size = [
-            (fit.x * scale).round().max(16.0) as u32,
-            (fit.y * scale).round().max(16.0) as u32,
-        ];
-        let key = PreviewKey {
+        let full = [fit.x * scale, fit.y * scale];
+        let mut key = PreviewKey {
             settings: self.settings.clone(),
             camera: *camera,
             scene: (scene.revision(), scene.pose_revision()),
-            size,
+            size: full.map(|v| v.round().max(16.0) as u32),
         };
+        // A new shot soon after the last one means the user is dragging (the
+        // camera or a slider): draw a smaller draft, then the full size once
+        // nothing has changed for SETTLE.
+        let now = std::time::Instant::now();
+        let last = self.preview_key.as_ref();
+        let shot_changed = last.is_none_or(|k| {
+            k.settings != key.settings || k.camera != key.camera || k.scene != key.scene
+        });
+        let since_change = self.preview_changed_at.map(|t| now.duration_since(t));
+        let moving = since_change.is_some_and(|d| d < SETTLE);
+        if shot_changed {
+            if moving {
+                key.size = full.map(|v| (v * DRAFT_SCALE).round().max(16.0) as u32);
+                ui.ctx().request_repaint_after(SETTLE);
+            }
+        } else if let (true, Some(k), Some(d)) = (moving, last, since_change) {
+            // Keep the draft on screen until the shot settles.
+            key.size = k.size;
+            ui.ctx().request_repaint_after(SETTLE - d);
+        }
         if self.preview_key.as_ref() != Some(&key) {
             let settings = self.settings.clone();
+            let started = std::time::Instant::now();
             let result = self.renderer(state).render(
                 &state.device,
                 &state.queue,
                 scene,
                 &settings,
                 camera,
-                size,
+                key.size,
                 1,
             );
+            tracing::debug!(
+                "photo preview {}x{} in {:?}",
+                key.size[0],
+                key.size[1],
+                started.elapsed()
+            );
+            if shot_changed {
+                // Timed from the end of the render, so a machine slower than
+                // SETTLE per frame still gets drafts while dragging.
+                self.preview_changed_at = Some(std::time::Instant::now());
+            }
             match result {
                 Ok(img) => {
                     let color = egui::ColorImage::from_rgba_unmultiplied(

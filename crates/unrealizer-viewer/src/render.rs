@@ -453,6 +453,11 @@ struct GpuModel {
     /// Vertex/index buffers, split so each fits `max_buffer_size`. Empty when
     /// the mesh has no drawable triangles.
     parts: Vec<GpuPart>,
+    /// The mesh and pose the vertex buffers hold, so a scene edit that keeps
+    /// them (moving, hiding or re-skinning another part) reuses the buffers.
+    mesh: Weak<ViewMesh>,
+    pose: Option<Weak<Pose>>,
+    transform: Mat4,
     /// Photo-mode scenery: receives shadows but casts none.
     backdrop: bool,
     model_bind: wgpu::BindGroup,
@@ -469,6 +474,21 @@ struct GpuPart {
     /// Source vertex of each GPU vertex when the mesh was split; `None` when
     /// the part holds every vertex in order.
     remap: Option<Vec<u32>>,
+}
+
+impl GpuModel {
+    /// Whether the vertex buffers hold `mesh` in `pose`.
+    fn holds(&self, mesh: &Arc<ViewMesh>, pose: Option<&Arc<Pose>>) -> bool {
+        fn same<T>(weak: &Weak<T>, arc: &Arc<T>) -> bool {
+            weak.upgrade().is_some_and(|w| Arc::ptr_eq(&w, arc))
+        }
+        same(&self.mesh, mesh)
+            && match (&self.pose, pose) {
+                (None, None) => true,
+                (Some(w), Some(p)) => same(w, p),
+                _ => false,
+            }
+    }
 }
 
 /// CPU side of a [`GpuPart`].
@@ -765,23 +785,23 @@ impl ViewportRenderer {
         let white = upload_image(
             device,
             queue,
-            &ViewImage {
+            &Arc::new(ViewImage {
                 name: "white".into(),
                 width: 1,
                 height: 1,
                 pixels: vec![255; 4],
-            },
+            }),
             true,
         );
         let flat_normal = upload_image(
             device,
             queue,
-            &ViewImage {
+            &Arc::new(ViewImage {
                 name: "flat-normal".into(),
                 width: 1,
                 height: 1,
                 pixels: vec![128, 128, 255, 255],
-            },
+            }),
             false,
         );
 
@@ -1134,18 +1154,31 @@ impl ViewportRenderer {
         self.scene_revision = Some(scene.revision());
         self.pose_revision = Some(scene.pose_revision());
         let mut textures = std::mem::take(&mut self.textures);
+        // Buffers of the models drawn so far, for reuse by any model that
+        // still shows the same mesh in the same pose.
+        let started = std::time::Instant::now();
+        let mut reused = 0usize;
+        let mut old: Vec<Option<GpuModel>> = std::mem::take(&mut self.models)
+            .into_iter()
+            .map(Some)
+            .collect();
         self.models = scene
             .models()
             .iter()
             .filter(|m| m.visible)
             .map(|m| {
+                let reuse = old
+                    .iter_mut()
+                    .find_map(|slot| slot.take_if(|g| g.holds(&m.mesh, m.pose.as_ref())));
+                reused += reuse.is_some() as usize;
                 let mut gpu = self.upload_model(
                     device,
                     queue,
                     &mut textures,
                     &m.mesh,
                     m.transform,
-                    m.pose.as_deref(),
+                    m.pose.as_ref(),
+                    reuse,
                 );
                 gpu.backdrop = m.backdrop;
                 gpu
@@ -1154,6 +1187,11 @@ impl ViewportRenderer {
         textures.prune();
         self.textures = textures;
         self.bones_stale = true;
+        tracing::debug!(
+            "scene sync: {} models ({reused} kept on the GPU) in {:?}",
+            self.models.len(),
+            started.elapsed()
+        );
     }
 
     fn ensure_grid(&mut self, device: &wgpu::Device, scene: &Scene, light_bg: bool) {
@@ -1235,38 +1273,38 @@ impl ViewportRenderer {
                     }
                 }
             }
+            gpu.pose = m.pose.as_ref().map(Arc::downgrade);
             gpu.wire = None;
         }
         self.bones_stale = true;
     }
 
+    /// Upload `mesh` (or take `reuse`'s vertex and index buffers, which hold
+    /// the same mesh and pose) with fresh transform and material bindings.
+    /// Materials are always rebuilt: an edit changes them in place.
+    #[allow(clippy::too_many_arguments)]
     fn upload_model(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         textures: &mut TextureCache,
-        mesh: &ViewMesh,
+        mesh_arc: &Arc<ViewMesh>,
         transform: Mat4,
-        pose: Option<&Pose>,
+        pose_arc: Option<&Arc<Pose>>,
+        reuse: Option<GpuModel>,
     ) -> GpuModel {
-        let vertices = mesh_vertices(mesh, pose);
-        let vertex_count = vertices.len() as u32;
-        // Drop out-of-range triangles rather than fault on a bad reader.
-        let mut indices = Vec::with_capacity(mesh.indices.len());
-        let mut sections = Vec::new();
-        for s in &mesh.sections {
-            let start = indices.len() as u32;
-            let end = (s.first_index + s.index_count).min(mesh.indices.len() as u32);
-            for tri in mesh.indices[s.first_index.min(end) as usize..end as usize]
-                .as_chunks::<3>()
-                .0
-            {
-                if tri.iter().all(|&i| i < vertex_count) {
-                    indices.extend_from_slice(tri);
-                }
+        let mesh: &ViewMesh = mesh_arc;
+        let (parts, wire) = match reuse {
+            Some(old) => {
+                // The wireframe is in world space.
+                let wire = old.wire.filter(|_| old.transform == transform);
+                (old.parts, wire)
             }
-            sections.push((s.material, start, indices.len() as u32 - start));
-        }
+            None => (
+                self.upload_geometry(device, mesh, pose_arc.map(|p| &**p)),
+                None,
+            ),
+        };
 
         let model_uniform = ModelUniform {
             model: transform.to_cols_array(),
@@ -1425,7 +1463,44 @@ impl ViewportRenderer {
             })
             .collect();
 
-        let parts = split_parts(
+        GpuModel {
+            parts,
+            mesh: Arc::downgrade(mesh_arc),
+            pose: pose_arc.map(Arc::downgrade),
+            transform,
+            backdrop: false,
+            model_bind,
+            materials,
+            wire,
+        }
+    }
+
+    /// Vertex and index buffers for `mesh` in `pose`.
+    fn upload_geometry(
+        &self,
+        device: &wgpu::Device,
+        mesh: &ViewMesh,
+        pose: Option<&Pose>,
+    ) -> Vec<GpuPart> {
+        let vertices = mesh_vertices(mesh, pose);
+        let vertex_count = vertices.len() as u32;
+        // Drop out-of-range triangles rather than fault on a bad reader.
+        let mut indices = Vec::with_capacity(mesh.indices.len());
+        let mut sections = Vec::new();
+        for s in &mesh.sections {
+            let start = indices.len() as u32;
+            let end = (s.first_index + s.index_count).min(mesh.indices.len() as u32);
+            for tri in mesh.indices[s.first_index.min(end) as usize..end as usize]
+                .as_chunks::<3>()
+                .0
+            {
+                if tri.iter().all(|&i| i < vertex_count) {
+                    indices.extend_from_slice(tri);
+                }
+            }
+            sections.push((s.material, start, indices.len() as u32 - start));
+        }
+        split_parts(
             vertices.len(),
             indices,
             sections,
@@ -1456,14 +1531,7 @@ impl ViewportRenderer {
                 remap: part.remap,
             }
         })
-        .collect();
-        GpuModel {
-            parts,
-            backdrop: false,
-            model_bind,
-            materials,
-            wire: None,
-        }
+        .collect()
     }
 
     fn ensure_targets(&mut self, device: &wgpu::Device, size: [u32; 2]) -> bool {
@@ -2443,10 +2511,10 @@ fn read_texture_hdr(
 fn upload_image(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    image: &ViewImage,
+    image: &Arc<ViewImage>,
     srgb: bool,
 ) -> wgpu::TextureView {
-    let mips = mip_chain(image);
+    let mips = take_mips(image);
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(&image.name),
         size: wgpu::Extent3d {
@@ -2489,7 +2557,10 @@ fn upload_image(
     texture.create_view(&Default::default())
 }
 
-pub(crate) fn mip_chain(image: &ViewImage) -> Vec<(u32, u32, Arc<[u8]>)> {
+pub(crate) type MipChain = Vec<(u32, u32, Arc<[u8]>)>;
+
+pub(crate) fn mip_chain(image: &ViewImage) -> MipChain {
+    use rayon::prelude::*;
     let (mut w, mut h) = (image.width.max(1), image.height.max(1));
     let expected = (w * h * 4) as usize;
     let base: Arc<[u8]> = if image.pixels.len() == expected {
@@ -2504,22 +2575,103 @@ pub(crate) fn mip_chain(image: &ViewImage) -> Vec<(u32, u32, Arc<[u8]>)> {
         w = (pw / 2).max(1);
         h = (ph / 2).max(1);
         let mut next = vec![0u8; (w * h * 4) as usize];
-        for y in 0..h {
-            for x in 0..w {
+        // A 2×2 box filter; an odd last row or column repeats its edge.
+        let row = |y: u32, out: &mut [u8]| {
+            let r0 = &prev[(y * 2 * pw * 4) as usize..][..(pw * 4) as usize];
+            let r1 = &prev[((y * 2 + 1).min(ph - 1) * pw * 4) as usize..][..(pw * 4) as usize];
+            for x in 0..w as usize {
+                let a = x * 8;
+                let b = ((x * 2 + 1).min(pw as usize - 1)) * 4;
                 for c in 0..4 {
-                    let mut sum = 0u32;
-                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                        let sx = (x * 2 + dx).min(pw - 1);
-                        let sy = (y * 2 + dy).min(ph - 1);
-                        sum += prev[((sy * pw + sx) * 4 + c) as usize] as u32;
-                    }
-                    next[((y * w + x) * 4 + c) as usize] = (sum / 4) as u8;
+                    let sum =
+                        r0[a + c] as u32 + r0[b + c] as u32 + r1[a + c] as u32 + r1[b + c] as u32;
+                    out[x * 4 + c] = (sum / 4) as u8;
                 }
+            }
+        };
+        let stride = (w * 4) as usize;
+        if w * h >= 64 * 1024 {
+            next.par_chunks_mut(stride)
+                .enumerate()
+                .for_each(|(y, out)| row(y as u32, out));
+        } else {
+            for (y, out) in next.chunks_mut(stride).enumerate() {
+                row(y as u32, out);
             }
         }
         chain.push((w, h, next.into()));
     }
     chain
+}
+
+/// Mip chains built ahead of time by [`prepare_textures`], waiting for
+/// their upload. Keyed like [`TextureCache`].
+type PreparedMips = HashMap<usize, (Weak<ViewImage>, Arc<MipChain>)>;
+
+fn prepared_mips() -> &'static std::sync::Mutex<PreparedMips> {
+    static PREPARED: std::sync::OnceLock<std::sync::Mutex<PreparedMips>> =
+        std::sync::OnceLock::new();
+    PREPARED.get_or_init(Default::default)
+}
+
+/// Build the mip chains of `mesh`'s textures now, on all cores, so its
+/// first draw only copies them to the GPU. Call it on the thread that
+/// loaded the mesh to keep the work off the UI thread.
+pub fn prepare_textures(mesh: &ViewMesh) {
+    let mut images: Vec<&Arc<ViewImage>> = Vec::new();
+    for m in &mesh.materials {
+        let s = &m.surface;
+        for img in [
+            m.texture.as_ref(),
+            m.normal_map.as_ref(),
+            s.metal_rough_map.as_ref(),
+            s.emissive_map.as_ref(),
+            s.reflection.as_ref(),
+            s.reflection_mask.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !images.iter().any(|i| Arc::ptr_eq(i, img)) {
+                images.push(img);
+            }
+        }
+    }
+    prepare_images(&images);
+}
+
+fn prepare_images(images: &[&Arc<ViewImage>]) {
+    use rayon::prelude::*;
+    let built: Vec<_> = images
+        .par_iter()
+        .map(|img| {
+            (
+                Arc::as_ptr(img) as usize,
+                (Arc::downgrade(img), Arc::new(mip_chain(img))),
+            )
+        })
+        .collect();
+    let mut prepared = prepared_mips().lock().unwrap_or_else(|e| e.into_inner());
+    // Forget chains of meshes that were dropped before they were drawn.
+    prepared.retain(|_, (weak, _)| weak.strong_count() > 0);
+    prepared.extend(built);
+}
+
+/// The mip chain of `image`: prepared ahead of time if possible.
+fn take_mips(image: &Arc<ViewImage>) -> Arc<MipChain> {
+    let key = Arc::as_ptr(image) as usize;
+    let ready = {
+        let mut prepared = prepared_mips().lock().unwrap_or_else(|e| e.into_inner());
+        if prepared.is_empty() {
+            None
+        } else {
+            prepared
+                .remove(&key)
+                .filter(|(weak, _)| weak.upgrade().is_some_and(|w| Arc::ptr_eq(&w, image)))
+                .map(|(_, chain)| chain)
+        }
+    };
+    ready.unwrap_or_else(|| Arc::new(mip_chain(image)))
 }
 
 /// Grid spacing (cm) for a scene of the given extent: 1, 10, 100, ...
@@ -2857,6 +3009,62 @@ mod tests {
             let far = vp * (center - towards.normalize() * 20.0).extend(1.0);
             assert!(near.z / near.w < far.z / far.w);
         }
+    }
+
+    #[test]
+    fn mip_chain_matches_a_plain_box_filter() {
+        // Odd sizes repeat the last row or column; big ones take the
+        // parallel path.
+        for (w, h) in [(7u32, 5u32), (1, 9), (513, 257)] {
+            let pixels: Vec<u8> = (0..w * h * 4).map(|i| (i * 37 % 251) as u8).collect();
+            let img = ViewImage {
+                name: "t".into(),
+                width: w,
+                height: h,
+                pixels: pixels.clone(),
+            };
+            let chain = mip_chain(&img);
+            let (mut pw, mut ph, mut prev) = (w, h, pixels);
+            for (cw, ch, got) in chain.iter().skip(1) {
+                let (nw, nh) = ((pw / 2).max(1), (ph / 2).max(1));
+                let mut want = vec![0u8; (nw * nh * 4) as usize];
+                for y in 0..nh {
+                    for x in 0..nw {
+                        for c in 0..4 {
+                            let mut sum = 0u32;
+                            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                                let sx = (x * 2 + dx).min(pw - 1);
+                                let sy = (y * 2 + dy).min(ph - 1);
+                                sum += prev[((sy * pw + sx) * 4 + c) as usize] as u32;
+                            }
+                            want[((y * nw + x) * 4 + c) as usize] = (sum / 4) as u8;
+                        }
+                    }
+                }
+                assert_eq!((*cw, *ch), (nw, nh));
+                assert_eq!(&got[..], &want[..], "{w}x{h} level {nw}x{nh}");
+                (pw, ph, prev) = (nw, nh, want);
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_mips_are_used_once_then_rebuilt() {
+        let img = Arc::new(ViewImage {
+            name: "p".into(),
+            width: 4,
+            height: 4,
+            pixels: vec![90; 64],
+        });
+        prepare_images(&[&img]);
+        let first = take_mips(&img);
+        let again = take_mips(&img);
+        assert_eq!(first.len(), 3);
+        assert!(
+            !Arc::ptr_eq(&first, &again),
+            "a prepared chain is handed out once"
+        );
+        assert_eq!(first[2].2[..], again[2].2[..]);
     }
 
     #[test]

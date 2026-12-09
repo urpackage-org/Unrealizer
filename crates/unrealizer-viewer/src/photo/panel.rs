@@ -285,6 +285,9 @@ impl PhotoPanel {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = crate::loaders::load(&path, None);
+            if let Ok(mesh) = &result {
+                crate::render::prepare_textures(mesh);
+            }
             let _ = tx.send((path, result));
             ctx.request_repaint();
         });

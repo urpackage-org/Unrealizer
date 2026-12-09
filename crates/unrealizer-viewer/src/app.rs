@@ -764,6 +764,11 @@ impl ViewerApp {
                 Ok(r) => r,
                 Err(_) => Err(anyhow::anyhow!("internal loader panic while opening asset")),
             };
+            // Texture mip chains are built here rather than on the UI
+            // thread at the first draw.
+            if let Ok(LoadedAsset::Mesh(mesh)) = &result {
+                crate::render::prepare_textures(mesh);
+            }
             let _ = tx.send((request, result, t.elapsed().as_secs_f32()));
             ctx.request_repaint();
         });

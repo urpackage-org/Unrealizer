@@ -520,21 +520,17 @@ fn run_gltf_closure(
         return run_gltf_static_mesh(source, &pkg, &data, name, output_dir, search, json);
     }
 
-    let skin_data: Vec<Vec<u8>> = skins
+    // Shared with the search packages (one read per batch worker).
+    let skin_packages: Vec<unrealizer_core::convert::map::SharedPackage> = skins
         .iter()
-        .map(|p| Package::read_bytes(p).with_context(|| format!("failed to read {}", p.display())))
-        .collect::<anyhow::Result<_>>()?;
-    let skin_packages: Vec<Package> = skins
-        .iter()
-        .zip(&skin_data)
-        .map(|(p, bytes)| {
-            Package::parse(bytes).with_context(|| format!("failed to parse {}", p.display()))
+        .map(|p| {
+            unrealizer_core::convert::map::open_shared(p)
+                .with_context(|| format!("failed to parse {}", p.display()))
         })
         .collect::<anyhow::Result<_>>()?;
     let skin_refs: Vec<(&Package, &[u8])> = skin_packages
         .iter()
-        .zip(&skin_data)
-        .map(|(p, bytes)| (p, bytes.as_slice()))
+        .map(|s| (&s.0, s.1.as_slice()))
         .collect();
 
     let package_name = source

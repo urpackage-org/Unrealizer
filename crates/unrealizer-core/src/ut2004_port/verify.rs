@@ -489,6 +489,34 @@ pub(crate) fn classify_bone(name: &str) -> Option<(&'static str, char)> {
     Some((part, side))
 }
 
+/// Best guess whether a character is female, from its name (UT99 `SGirl`,
+/// `FCommando`, `TFemale*`; UC2 heroines; anything with "fem"/"girl"/"woman")
+/// or UC2's female `nf_b_*` skeleton.
+pub(crate) fn guess_female(name: &str, skeleton: &crate::ir::IrSkeleton) -> bool {
+    let n = name.to_ascii_lowercase();
+    skeleton
+        .bones
+        .iter()
+        .any(|b| b.name.to_ascii_lowercase().starts_with("nf_b_"))
+        || [
+            "fem",
+            "female",
+            "girl",
+            "woman",
+            "fcommando",
+            "ariel",
+            "kana",
+            "lauren",
+            "aida",
+            "hebeny",
+            "jester",
+            "visse",
+            "akasha",
+        ]
+        .iter()
+        .any(|k| n.contains(k))
+}
+
 pub(crate) fn find_joint(rig: &Rig<'_>, role: &str) -> Option<usize> {
     if role == "weapon" {
         return rig
@@ -1095,18 +1123,7 @@ pub(crate) fn pick_stock_archetype(
     ];
 
     let subj_lower = subject.name.to_ascii_lowercase();
-    let has_nf_female_bones = subject
-        .skeleton
-        .bones
-        .iter()
-        .any(|b| b.name.to_ascii_lowercase().starts_with("nf_b_"));
-    let subj_is_female = has_nf_female_bones
-        || [
-            "fem", "female", "girl", "woman", "ariel", "kana", "lauren", "aida", "hebeny",
-            "jester", "visse", "akasha",
-        ]
-        .iter()
-        .any(|k| subj_lower.contains(k));
+    let subj_is_female = guess_female(&subject.name, &subject.skeleton);
     let subj_is_skaarj = ["skaarj", "krall", "bargest", "cerberus", "tosc"]
         .iter()
         .any(|k| subj_lower.contains(k));

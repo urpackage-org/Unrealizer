@@ -267,12 +267,16 @@ pub fn synthesize_vehicle_driving(
     let r_pelv_pos = stock_rig.bone_pawn(&rg, r_pelvis);
     let height_ratio = (subj_h / stock_h.max(1.0)).clamp(0.5, 2.0);
 
-    // 1. Lower the subject's root slightly (matching stock's seated pelvis drop,
-    //    clamped to [-10, 0] UU) so the character sits naturally in the cockpit
-    //    without tilting the head backward toward the sky.
+    // 1. Lower the subject's root so its pelvis sits at stock's seated height
+    //    above the floor (height-scaled). The vehicle attaches the pawn by its
+    //    origin, so a pelvis left near standing height floats over the seat.
     let sg_init = fk(&subject_rig.parents, &locals);
     let s_pelv_init = subject_rig.bone_pawn(&sg_init, s_pelvis);
-    let raw_pelv_dz = (r_pelv_pos[2] - s_pelv_init[2]).clamp(-10.0, 0.0);
+    let floor = |pts: &[V3]| pts.iter().map(|p| p[2]).fold(f32::MAX, f32::min);
+    let s_floor = floor(&subject_rig.skin_pawn(&sg_init, 1));
+    let r_floor = floor(&stock_rig.skin_pawn(&stock_rig.bind_global, 1));
+    let seat_z = s_floor + (r_pelv_pos[2] - r_floor) * height_ratio;
+    let raw_pelv_dz = (seat_z - s_pelv_init[2]).clamp(-80.0, 0.0);
     let pelv_shift_mesh = pawn_delta_to_mesh(subject_rig, [0.0, 0.0, raw_pelv_dz]);
     locals[0].1 = add(locals[0].1, pelv_shift_mesh);
 
@@ -646,6 +650,55 @@ pub fn retime_sequence(seq: &mut IrAnimSequence, k: f32) {
     for n in &mut seq.notifies {
         n.time /= k;
     }
+}
+
+/// Move a seated clip (`Vehicle_Driving`) up or down so the pelvis sits at
+/// stock's seated height above the floor, scaled by body height. The vehicle
+/// attaches the pawn by its origin, so a pelvis left too high floats over the
+/// seat and one too low sinks through it. `subject_idle` gives the floor.
+/// Returns the shift applied (UU, pawn Z).
+pub fn seat_pelvis_height(
+    subject_rig: &Rig<'_>,
+    seq: &mut IrAnimSequence,
+    subject_idle: Option<&IrAnimSequence>,
+    subj_h: f32,
+    stock_rig: &Rig<'_>,
+    stock_seq: &IrAnimSequence,
+    stock_h: f32,
+) -> Option<f32> {
+    let s_pelvis = find_joint(subject_rig, "pelvis")?;
+    let r_pelvis = find_joint(stock_rig, "pelvis")?;
+    let floor = |pts: &[V3]| pts.iter().map(|p| p[2]).fold(f32::MAX, f32::min);
+    let s_floor = floor(&subject_rig.skin_pawn(&subject_rig.globals_at(subject_idle, 0.0), 1));
+    let r_floor = floor(&stock_rig.skin_pawn(&stock_rig.bind_global, 1));
+    let rg = stock_rig.globals_at(Some(stock_seq), 0.0);
+    let ratio = (subj_h / stock_h.max(1.0)).clamp(0.5, 2.0);
+    let seat_z = s_floor + (stock_rig.bone_pawn(&rg, r_pelvis)[2] - r_floor) * ratio;
+    let sg = subject_rig.globals_at(Some(seq), 0.0);
+    let dz = seat_z - subject_rig.bone_pawn(&sg, s_pelvis)[2];
+    if dz.abs() < 0.5 {
+        return Some(0.0);
+    }
+    let shift = pawn_delta_to_mesh(subject_rig, [0.0, 0.0, dz]);
+    let root = (0..subject_rig.parents.len()).find(|&i| subject_rig.parents[i] < 0)?;
+    match seq.tracks.iter_mut().find(|t| t.bone == root) {
+        Some(tr) if !tr.translations.is_empty() => {
+            for t in &mut tr.translations {
+                *t = add(*t, shift);
+            }
+        }
+        _ => {
+            let bind = subject_rig.bind_local[root];
+            seq.tracks.retain(|t| t.bone != root);
+            seq.tracks.push(IrBoneTrack {
+                bone: root,
+                times: vec![0.0],
+                rotations: vec![bind.0],
+                translations: vec![add(bind.1, shift)],
+            });
+        }
+    }
+    Some(dz)
 }
 
 /// Zero-phase Gaussian smoothing of upper-body rotation/translation tracks to

@@ -26,13 +26,14 @@ use super::calibrate::{
 };
 use super::motion::{
     align_weapon_hold, detect_footstep_notifies, match_locomotion_gait_rate, planted_foot_speed,
-    retime_sequence, smooth_upper_body_sequence, synthesize_hit_flinch, synthesize_vehicle_driving,
+    retime_sequence, seat_pelvis_height, smooth_upper_body_sequence, synthesize_hit_flinch,
+    synthesize_vehicle_driving,
 };
 use super::pose::{bounds, floor_z, Rig};
 use super::upl::{audit_upl, parse_upl, UplAudit};
 use super::verify::{
-    pick_stock_archetype, same_rig_family, verify_character_against_stock, CheckStatus,
-    PortVerifyReport, VerifyThresholds,
+    guess_female, pick_stock_archetype, same_rig_family, verify_character_against_stock,
+    CheckStatus, PortVerifyReport, VerifyThresholds,
 };
 
 #[derive(Debug, Clone)]
@@ -641,6 +642,63 @@ pub fn port_bundle_to_ut2004(
         }
     }
 
+    // 5d2. Seat height: whatever its source, Vehicle_Driving puts the pelvis at
+    // stock's seated height above the floor so the driver sits on the seat.
+    if !uses_stock_anim_link && opts.synthesize_vehicle_seat {
+        if let Some((_, ref stock_ch)) = stock_match {
+            if let Some(stock_seq) = stock_ch
+                .animations
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case("Vehicle_Driving"))
+            {
+                let mesh_snap = bundle.closure.character.mesh.clone();
+                let subj_rig = Rig::new(&mesh_snap);
+                let stock_rig = Rig::new(&stock_ch.mesh);
+                let anims = &bundle.closure.character.animations;
+                let idle = anims
+                    .iter()
+                    .find(|a| a.name.eq_ignore_ascii_case("Idle_Rest"))
+                    .cloned();
+                let idle_h = |rig: &Rig<'_>, seq: Option<&crate::ir::IrAnimSequence>| {
+                    let pts = rig.skin_pawn(&rig.globals_at(seq, 0.0), 1);
+                    let (lo, hi) = bounds(&pts);
+                    (hi[2] - lo[2]).max(1.0)
+                };
+                let subj_h = idle_h(&subj_rig, idle.as_ref());
+                let stock_h = idle_h(
+                    &stock_rig,
+                    stock_ch
+                        .animations
+                        .iter()
+                        .find(|a| a.name.eq_ignore_ascii_case("Idle_Rest")),
+                );
+                if let Some(seq) = bundle
+                    .closure
+                    .character
+                    .animations
+                    .iter_mut()
+                    .find(|a| a.name.eq_ignore_ascii_case("Vehicle_Driving"))
+                {
+                    if let Some(dz) = seat_pelvis_height(
+                        &subj_rig,
+                        seq,
+                        idle.as_ref(),
+                        subj_h,
+                        &stock_rig,
+                        stock_seq,
+                        stock_h,
+                    ) {
+                        if dz.abs() >= 0.5 {
+                            notes.push(format!(
+                                "moved Vehicle_Driving {dz:+.1} UU so the pelvis sits at stock seat height"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 5e. Weapon-hold clips: put both hands where stock holds them, frame by
     // frame (gun hand from the pelvis, support hand from the gun hand, scaled
     // by body height), keeping the rest of the body's motion.
@@ -864,6 +922,17 @@ pub fn port_bundle_to_ut2004(
                 &format!("DefaultName=\"{package_name}\""),
                 &format!("DefaultName=\"{display_name}\""),
             );
+            *upl_bytes = text.into_bytes();
+        }
+    }
+    // Sex: the generic writer only looks for "Female" in names; use the port's
+    // fuller guess (UT99 SGirl/FCommando, UC1 *Fem*, UC2 heroines).
+    if guess_female(
+        &bundle.closure.character.name,
+        &bundle.closure.character.mesh.skeleton,
+    ) {
+        if let Some(upl_bytes) = files.get_mut(&upl_path) {
+            let text = String::from_utf8_lossy(upl_bytes).replace("Sex=Male", "Sex=Female");
             *upl_bytes = text.into_bytes();
         }
     }

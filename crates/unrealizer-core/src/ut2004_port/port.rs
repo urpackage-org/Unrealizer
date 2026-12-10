@@ -26,7 +26,7 @@ use super::calibrate::{
 };
 use super::motion::{
     align_weapon_hold, detect_footstep_notifies, match_locomotion_gait_rate,
-    smooth_upper_body_sequence, synthesize_vehicle_driving,
+    smooth_upper_body_sequence, synthesize_hit_flinch, synthesize_vehicle_driving,
 };
 use super::pose::{bounds, floor_z, Rig};
 use super::upl::{audit_upl, parse_upl, UplAudit};
@@ -120,6 +120,111 @@ const WEAPON_HOLD_CLIPS: &[&str] = &[
     "Rifle_Burst",
     "Biggun_Burst",
 ];
+
+/// Stock UT2004 core slots filled from the character's own similar clips when
+/// the source has no exact match: `(slot, hold_first_frame, candidates)`.
+/// First candidate present (case-insensitive) wins.
+const CORE_SLOT_FILLS: &[(&str, bool, &[&str])] = &[
+    ("TurnL", false, &["TurnLg", "TurnSm", "Turn", "WalkL"]),
+    ("TurnR", false, &["TurnLg", "TurnSm", "Turn", "WalkR"]),
+    ("Rifle_Aimed", true, &["Aim_Straight_Rif", "Idle_Rifle"]),
+    (
+        "Rifle_Burst",
+        false,
+        &["Fire_Rif", "Rifle_Aimed", "Idle_Rifle"],
+    ),
+    ("Biggun_Aimed", true, &["Rifle_Aimed", "Idle_Biggun"]),
+    ("Biggun_Burst", false, &["Rifle_Burst", "Idle_Biggun"]),
+    (
+        "Crouch_Aimed",
+        true,
+        &["crouch_idle_ready_rif", "Duck", "Crouch"],
+    ),
+    ("Crouch_Burst", true, &["Crouch_Aimed"]),
+    ("WallDodgeF", false, &["DodgeF"]),
+    ("WallDodgeB", false, &["DodgeB"]),
+    ("WallDodgeL", false, &["DodgeL"]),
+    ("WallDodgeR", false, &["DodgeR"]),
+    (
+        "DoubleJumpF",
+        false,
+        &["Dbl_Jump_Fwd_Up_Rif", "Flip", "DodgeF"],
+    ),
+    ("DoubleJumpB", false, &["Dbl_Jump_Bwd_Up_Rif", "DodgeB"]),
+    ("DoubleJumpL", false, &["Dbl_Jump_Lt_Up_Rif", "DodgeL"]),
+    ("DoubleJumpR", false, &["Dbl_Jump_Rt_Up_Rif", "DodgeR"]),
+    ("Weapon_Switch", false, &["Cockgun", "CockgunL"]),
+    ("HitF", false, &["GutHit", "Hitreaction"]),
+    ("HitB", false, &["HeadHit", "Hit_Head", "Hitreaction"]),
+    ("HitL", false, &["LeftHit", "Hitreaction"]),
+    ("HitR", false, &["RightHit", "Hitreaction"]),
+];
+
+/// Fill missing stock UT2004 core slots from the character's own clips
+/// (`CORE_SLOT_FILLS`), then synthesize hit flinches for rigs that still have
+/// none. Returns the names of the slots added.
+fn fill_core_slots(character: &mut crate::ir::IrCharacter) -> Vec<String> {
+    let mut added = Vec::new();
+    for &(slot, hold, cands) in CORE_SLOT_FILLS {
+        let anims = &character.animations;
+        if anims.iter().any(|a| a.name.eq_ignore_ascii_case(slot)) {
+            continue;
+        }
+        let Some(src) = cands
+            .iter()
+            .find_map(|c| anims.iter().find(|a| a.name.eq_ignore_ascii_case(c)))
+        else {
+            continue;
+        };
+        let mut seq = src.clone();
+        seq.name = slot.to_string();
+        if hold {
+            let rig = Rig::new(&character.mesh);
+            let locals = rig.locals_at(src, 0.0);
+            seq.num_frames = 1;
+            seq.notifies.clear();
+            seq.tracks = locals
+                .iter()
+                .enumerate()
+                .map(|(b, l)| crate::ir::IrBoneTrack {
+                    bone: b,
+                    times: vec![0.0],
+                    rotations: vec![l.0],
+                    translations: vec![l.1],
+                })
+                .collect();
+        }
+        character.animations.push(seq);
+        added.push(slot.to_string());
+    }
+    let base = character
+        .animations
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("Idle_Rifle"))
+        .cloned();
+    if let Some(base) = base {
+        for (slot, dir) in [
+            ("HitF", [-1.0, 0.0, 0.0]),
+            ("HitB", [1.0, 0.0, 0.0]),
+            ("HitL", [0.0, 1.0, 0.0]),
+            ("HitR", [0.0, -1.0, 0.0]),
+        ] {
+            if character
+                .animations
+                .iter()
+                .any(|a| a.name.eq_ignore_ascii_case(slot))
+            {
+                continue;
+            }
+            let rig = Rig::new(&character.mesh);
+            if let Some(seq) = synthesize_hit_flinch(&rig, &base, slot, dir) {
+                character.animations.push(seq);
+                added.push(format!("{slot} (synthesized flinch)"));
+            }
+        }
+    }
+    added
+}
 
 const GROUNDED_CLIPS: &[&str] = &[
     "Idle_Rest",
@@ -415,6 +520,19 @@ pub fn port_bundle_to_ut2004(
         if notifies_added > 0 {
             notes.push(format!(
                 "detected {notifies_added} real foot-landing AnimNotify_Script event(s)"
+            ));
+        }
+    }
+
+    // 5c2. Fill missing stock core slots (turns, aim/burst, wall dodges, double
+    // jumps, weapon switch, hit reactions) from the character's own clips.
+    if !uses_stock_anim_link {
+        let added = fill_core_slots(&mut bundle.closure.character);
+        if !added.is_empty() {
+            notes.push(format!(
+                "filled {} missing stock core slots: {}",
+                added.len(),
+                added.join(", ")
             ));
         }
     }

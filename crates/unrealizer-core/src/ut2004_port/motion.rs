@@ -519,6 +519,81 @@ pub fn align_weapon_hold(
     })
 }
 
+/// Synthesize a short hit flinch (`HitF`/`HitB`/`HitL`/`HitR`) from the first
+/// frame of `base`: the upper spine bends away from the hit and back over
+/// `0.4 s`. Used for rigs whose source game has no hit reactions (UT3).
+///
+/// `dir` is the pawn-space direction the hit pushes the chest toward
+/// (`HitF` = `[-1, 0, 0]`, back).
+pub fn synthesize_hit_flinch(
+    rig: &Rig<'_>,
+    base: &IrAnimSequence,
+    name: &str,
+    dir: V3,
+) -> Option<IrAnimSequence> {
+    // Upper spine: first ancestor of the head whose name mentions "spine".
+    let head = find_joint(rig, "head")?;
+    let mut cur = rig.parents.get(head).copied().unwrap_or(-1);
+    let mut spine = None;
+    for _ in 0..6 {
+        if cur < 0 {
+            break;
+        }
+        let n = rig.mesh.skeleton.bones[cur as usize]
+            .name
+            .to_ascii_lowercase();
+        if n.contains("spine") {
+            spine = Some(cur as usize);
+            break;
+        }
+        cur = rig.parents[cur as usize];
+    }
+    let spine = spine?;
+    // Bend axis: up x push direction (rotating "up" toward `dir`).
+    let axis = normalize(cross([0.0, 0.0, 1.0], dir))?;
+    const FRAMES: i32 = 12;
+    const RATE: f32 = 30.0;
+    const MAX_DEG: f32 = 22.0;
+    let base_locals = rig.locals_at(base, 0.0);
+    let bone_count = rig.mesh.skeleton.bones.len();
+    let mut tracks: Vec<IrBoneTrack> = (0..bone_count)
+        .map(|b| IrBoneTrack {
+            bone: b,
+            times: Vec::new(),
+            translations: Vec::new(),
+            rotations: Vec::new(),
+        })
+        .collect();
+    for f in 0..FRAMES {
+        let t = f as f32 / (FRAMES - 1) as f32;
+        // Fast hit, slower recovery.
+        let w = if t < 0.25 {
+            t / 0.25
+        } else {
+            1.0 - (t - 0.25) / 0.75
+        };
+        let ang = (MAX_DEG * w).to_radians();
+        let (sh, ch) = (ang * 0.5).sin_cos();
+        let r: Q = [axis[0] * sh, axis[1] * sh, axis[2] * sh, ch];
+        let mut locals = base_locals.clone();
+        let g = fk(&rig.parents, &locals);
+        let w_new = qnorm(qmul(r, rig.bone_rot_pawn(&g, spine)));
+        locals[spine].0 = pawn_orient_to_local_ue2(rig, &g, spine, w_new);
+        for (b, tr) in tracks.iter_mut().enumerate() {
+            tr.times.push(f as f32 / RATE);
+            tr.rotations.push(qnorm(locals[b].0));
+            tr.translations.push(locals[b].1);
+        }
+    }
+    Some(IrAnimSequence {
+        name: name.to_string(),
+        rate: RATE,
+        num_frames: FRAMES,
+        tracks,
+        notifies: Vec::new(),
+    })
+}
+
 /// Zero-phase Gaussian smoothing of upper-body rotation/translation tracks to
 /// eliminate high-frequency mocap wobble (e.g. Unreal II's >7 Hz shake) while
 /// leaving leg bones strictly untouched so planted feet never slide.
@@ -618,7 +693,7 @@ pub fn smooth_upper_body_sequence(
 /// Detect real left and right foot-strike timings on a grounded locomotion clip
 /// (`RunF/B/L/R`, `WalkF/B/L/R`, `CrouchF/B/L/R`) from the lowest foot-bone
 /// stance troughs and emit UT2004 `PlayFootStepLeft` / `PlayFootStepRight`
-/// notifies (normalized time `0.0..1.0`).
+/// notifies (time in seconds, like every IR notify).
 pub fn detect_footstep_notifies(rig: &Rig<'_>, seq: &IrAnimSequence) -> Vec<IrAnimNotify> {
     let frames = seq.num_frames.max(0) as usize;
     if frames < 4 {
@@ -643,7 +718,8 @@ pub fn detect_footstep_notifies(rig: &Rig<'_>, seq: &IrAnimSequence) -> Vec<IrAn
         if (max_v - *min_v) < 1.5 {
             return None;
         }
-        Some(min_i as f32 / frames as f32)
+        // IR notify times are seconds.
+        Some(min_i as f32 / frames as f32 * seq.num_frames as f32 / seq.rate.max(0.001))
     };
 
     let mut out = Vec::new();

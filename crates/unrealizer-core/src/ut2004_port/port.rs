@@ -119,6 +119,8 @@ const WEAPON_HOLD_CLIPS: &[&str] = &[
     "Biggun_Aimed",
     "Rifle_Burst",
     "Biggun_Burst",
+    "Crouch_Aimed",
+    "Crouch_Burst",
 ];
 
 /// Stock UT2004 core slots filled from the character's own similar clips when
@@ -639,59 +641,58 @@ pub fn port_bundle_to_ut2004(
         }
     }
 
-    // 5e. Weapon-stance clips whose hands miss the stock grip (`weapons` FAIL):
-    // move both hands onto the stock grip with arm IK, keeping the body motion.
+    // 5e. Weapon-hold clips: put both hands where stock holds them, frame by
+    // frame (gun hand from the pelvis, support hand from the gun hand, scaled
+    // by body height), keeping the rest of the body's motion.
     if !uses_stock_anim_link && opts.align_weapon_hold {
         if let Some((_, ref stock_ch)) = stock_match {
-            let subj_rig = Rig::new(&bundle.closure.character.mesh);
+            let mesh_snap = bundle.closure.character.mesh.clone();
+            let subj_rig = Rig::new(&mesh_snap);
             let stock_rig = Rig::new(&stock_ch.mesh);
-            let weapons_fail = verify_character_against_stock(
-                &package_name,
-                &subj_rig,
-                &bundle.closure.character.animations,
-                "stock",
-                &stock_rig,
-                &stock_ch.animations,
-                &VerifyThresholds::default(),
-            )
-            .checks
-            .iter()
-            .any(|c| c.name == "weapons" && c.status == CheckStatus::Fail);
-            if weapons_fail {
-                let mut aligned = Vec::new();
-                for clip in WEAPON_HOLD_CLIPS {
-                    let Some(stock_seq) = stock_ch
-                        .animations
-                        .iter()
-                        .find(|a| a.name.eq_ignore_ascii_case(clip))
-                    else {
-                        continue;
-                    };
-                    let Some(idx) = bundle
-                        .closure
-                        .character
-                        .animations
-                        .iter()
-                        .position(|a| a.name.eq_ignore_ascii_case(clip))
-                    else {
-                        continue;
-                    };
-                    let seq = &bundle.closure.character.animations[idx];
-                    if let Some(new_seq) = align_weapon_hold(&subj_rig, seq, &stock_rig, stock_seq)
-                    {
-                        aligned.push((idx, new_seq));
-                    }
+            let idle_h = |rig: &Rig<'_>, anims: &[crate::ir::IrAnimSequence]| {
+                let idle = anims
+                    .iter()
+                    .find(|a| a.name.eq_ignore_ascii_case("Idle_Rest"));
+                let pts = rig.skin_pawn(&rig.globals_at(idle, 0.0), 1);
+                let (lo, hi) = bounds(&pts);
+                (hi[2] - lo[2]).max(1.0)
+            };
+            let subj_h = idle_h(&subj_rig, &bundle.closure.character.animations);
+            let stock_h = idle_h(&stock_rig, &stock_ch.animations);
+            let mut aligned = Vec::new();
+            for clip in WEAPON_HOLD_CLIPS {
+                let Some(stock_seq) = stock_ch
+                    .animations
+                    .iter()
+                    .find(|a| a.name.eq_ignore_ascii_case(clip))
+                else {
+                    continue;
+                };
+                let Some(idx) = bundle
+                    .closure
+                    .character
+                    .animations
+                    .iter()
+                    .position(|a| a.name.eq_ignore_ascii_case(clip))
+                else {
+                    continue;
+                };
+                let seq = &bundle.closure.character.animations[idx];
+                if let Some(new_seq) =
+                    align_weapon_hold(&subj_rig, seq, subj_h, &stock_rig, stock_seq, stock_h)
+                {
+                    aligned.push((idx, new_seq));
                 }
-                if !aligned.is_empty() {
-                    let names: Vec<String> = aligned.iter().map(|(_, s)| s.name.clone()).collect();
-                    for (idx, new_seq) in aligned {
-                        bundle.closure.character.animations[idx] = new_seq;
-                    }
-                    notes.push(format!(
-                        "moved both hands onto the stock UT2004 weapon grip via arm IK on {}",
-                        names.join(", ")
-                    ));
+            }
+            if !aligned.is_empty() {
+                let names: Vec<String> = aligned.iter().map(|(_, s)| s.name.clone()).collect();
+                for (idx, new_seq) in aligned {
+                    bundle.closure.character.animations[idx] = new_seq;
                 }
+                notes.push(format!(
+                    "put both hands on the stock UT2004 weapon hold (arm IK, frame by frame) on {}",
+                    names.join(", ")
+                ));
             }
         }
     }

@@ -22,19 +22,25 @@
 
 pub mod adapters;
 pub mod calibrate;
+pub mod motion;
 pub mod port;
 pub mod pose;
 pub mod upl;
 pub mod verify;
 
 pub use adapters::{
-    detect_ue2_source_game, load_uc1_source, load_uc2_source, load_ue2_port_source,
-    merge_head_closure_into_body, unique_animation_names, AttachTag, PortSourceBundle, SourceGame,
+    detect_ue2_source_game, load_port_source, load_uc1_source, load_uc2_source,
+    load_ue2_port_source, load_unreal2_source, load_ut3_source, merge_head_closure_into_body,
+    unique_animation_names, AttachTag, PortSourceBundle, SourceGame,
 };
 pub use calibrate::{
     audit_quat_continuity, enforce_quat_continuity_and_seams, floor_grounded_sequence,
     lowercase_karma_bone_ids, solve_scale_and_floor, solve_weapon_and_akimbo_basis,
     QuatAuditReport, ScaleFloorSolution, WeaponBasisSolution,
+};
+pub use motion::{
+    detect_footstep_notifies, match_locomotion_gait_rate, qswing, smooth_upper_body_sequence,
+    solve_two_bone_ik_in_place, synthesize_vehicle_driving,
 };
 pub use port::{port_bundle_to_ut2004, PortCalibrationSummary, PortOptions, PortOutput};
 pub use pose::{bounds, fk, floor_z, PawnXf, Rig, Xf, Q, V3};

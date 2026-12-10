@@ -11,8 +11,8 @@ use anyhow::Context;
 
 use unrealizer_core::games::{default_steam_roots, detect_installs, Game};
 use unrealizer_core::ut2004_port::{
-    load_uc1_source, load_uc2_source, load_ue2_port_source, port_bundle_to_ut2004, CheckStatus,
-    PortOptions,
+    load_port_source, load_uc1_source, load_uc2_source, load_unreal2_source, load_ut3_source,
+    port_bundle_to_ut2004, CheckStatus, PortOptions,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -33,11 +33,15 @@ pub fn run(
     let bundle = match from.map(|s| s.to_ascii_lowercase()).as_deref() {
         Some("uc1") => load_uc1_source(source, package_in_umod, asset, skins)?,
         Some("uc2") => load_uc2_source(source, asset, head, no_auto_head, skins)?,
+        Some("unreal2") | Some("u2") => load_unreal2_source(source, asset, skins)?,
+        Some("ut3") => load_ut3_source(source, asset)?,
         None | Some("auto") => {
-            load_ue2_port_source(source, package_in_umod, asset, head, no_auto_head, skins)?
+            load_port_source(source, package_in_umod, asset, head, no_auto_head, skins)?
         }
         Some(other) => {
-            anyhow::bail!("unsupported --from `{other}` (Phase 2 supports: auto, uc1, uc2)")
+            anyhow::bail!(
+                "unsupported --from `{other}` (supported: auto, uc1, uc2, unreal2/u2, ut3)"
+            )
         }
     };
 

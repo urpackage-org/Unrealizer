@@ -15,12 +15,13 @@ use serde::Serialize;
 use crate::archive::umod::read_umod;
 use crate::assets::common::export_class_name;
 use crate::assets::ue2;
-use crate::convert::character::load_ue2_closure;
+use crate::convert::character::{load_golem_closure, load_ue2_closure, load_ue3_closure};
 use crate::error::{ParseError, Result};
 use crate::ir::closure::{CharacterClosure, CharacterSource};
-use crate::ir::{IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrVertex};
+use crate::ir::{IrBone, IrBoneTrack, IrInfluence, IrMeshMaterial, IrMeshSection, IrVertex};
 use crate::package::{EngineGeneration, Package};
 
+use super::pose::Q_IDENTITY;
 use super::verify::classify_bone;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -28,6 +29,8 @@ use super::verify::classify_bone;
 pub enum SourceGame {
     Uc1,
     Uc2,
+    Unreal2,
+    Ut3,
     Ue2Generic,
 }
 
@@ -764,6 +767,391 @@ pub fn unique_animation_names(
     unique
 }
 
+/// Load an Unreal II / U2XMP Golem `.gem` character (plus optional companion
+/// `*Anims.gem` and `.utx` texture packages via `extra_paths`), normalize
+/// `Merc *` bones onto UT2004's `Bip01 *` naming convention, and alias U2
+/// rifle (`LG`) / locomotion clips onto UT2004 core `xPawn` slots.
+pub fn load_unreal2_source(
+    source_path: &Path,
+    asset_name: Option<&str>,
+    extra_paths: &[std::path::PathBuf],
+) -> Result<PortSourceBundle> {
+    let data = std::fs::read(source_path)?;
+
+    let mut gem_buffers: Vec<(std::path::PathBuf, Vec<u8>)> = Vec::new();
+    let mut utx_buffers: Vec<Vec<u8>> = Vec::new();
+    for p in extra_paths {
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if let Ok(b) = std::fs::read(p) {
+            if ext == "gem" {
+                gem_buffers.push((p.clone(), b));
+            } else {
+                utx_buffers.push(b);
+            }
+        }
+    }
+    let extra_gems: Vec<(&Path, &[u8])> = gem_buffers
+        .iter()
+        .map(|(p, b)| (p.as_path(), b.as_slice()))
+        .collect();
+    let parsed_skins: Vec<(Package, &[u8])> = utx_buffers
+        .iter()
+        .filter_map(|b| Package::parse(b).ok().map(|p| (p, b.as_slice())))
+        .collect();
+    let skin_refs: Vec<(&Package, &[u8])> = parsed_skins.iter().map(|(p, b)| (p, *b)).collect();
+
+    let search_dirs: Vec<std::path::PathBuf> = source_path
+        .parent()
+        .map(|p| vec![p.to_path_buf()])
+        .unwrap_or_default();
+
+    let mut closure = load_golem_closure(
+        source_path,
+        &data,
+        asset_name,
+        &extra_gems,
+        &skin_refs,
+        &search_dirs,
+    )?;
+
+    let mut notes = Vec::new();
+
+    // Rename Golem `Merc *` bones to UT2004 `Bip01 *` so stock xPawn aim twists
+    // and stock Karma ragdolls (`Human.ka`) resolve natively.
+    let renamed = rename_golem_merc_to_bip01(&mut closure.character);
+    if renamed > 0 {
+        notes.push(format!(
+            "renamed {renamed} Unreal II Golem bone(s) onto UT2004 Bip01 / Bone_weapon naming"
+        ));
+    }
+
+    // Alias U2 LG (Large/rifle) & story animations onto UT2004 core slots.
+    let aliased = alias_unreal2_ut2004_slots(&mut closure.character.animations);
+    if aliased > 0 {
+        notes.push(format!(
+            "mapped {aliased} UT2004 core animation slot(s) from Unreal II clips (LG stance preferred)"
+        ));
+    }
+
+    Ok(PortSourceBundle {
+        game: SourceGame::Unreal2,
+        closure,
+        attach_tags: Vec::new(),
+        notes,
+    })
+}
+
+fn rename_golem_merc_to_bip01(character: &mut crate::ir::IrCharacter) -> usize {
+    let mut renamed = 0usize;
+    let mut has_weapon_bone = character
+        .skeleton
+        .bones
+        .iter()
+        .any(|b| b.name.eq_ignore_ascii_case("Bone_weapon"));
+
+    for bone in &mut character.skeleton.bones {
+        let lower = bone.name.to_ascii_lowercase();
+        if lower == "merc" {
+            bone.name = "Bip01".into();
+            renamed += 1;
+        } else if let Some(rest) = bone
+            .name
+            .strip_prefix("Merc ")
+            .or_else(|| bone.name.strip_prefix("merc "))
+        {
+            bone.name = format!("Bip01 {rest}");
+            renamed += 1;
+        } else if !has_weapon_bone
+            && (lower == "handpointr01" || lower == "weaponpoint" || lower == "weaponattach")
+        {
+            bone.name = "Bone_weapon".into();
+            has_weapon_bone = true;
+            renamed += 1;
+        }
+    }
+    if renamed > 0 {
+        character.sync_mesh_skeleton();
+    }
+    renamed
+}
+
+/// Alias Unreal II Golem animation clip names (preferring `LG` rifle stance
+/// over `SM` pistol stance) onto UT2004 `xPawn` slots.
+fn alias_unreal2_ut2004_slots(anims: &mut Vec<crate::ir::IrAnimSequence>) -> usize {
+    const U2_SLOTS: &[(&str, &[&str])] = &[
+        (
+            "Idle_Rest",
+            &["IdleWaitBreath01LG", "IdleWaitBreath01", "Idle", "Stand"],
+        ),
+        (
+            "Idle_Rifle",
+            &["IdleWaitBreath01LG", "IdleFireLG", "IdleLG", "Idle"],
+        ),
+        ("Idle_Biggun", &["IdleWaitBreath01LG", "IdleLG", "Idle"]),
+        ("RunF", &["RunFrwdLG", "RunFwdLG", "RunF", "RunFrwd"]),
+        ("RunB", &["RunBackLG", "RunBwdLG", "RunB", "RunBack"]),
+        ("RunL", &["RunLeftLG", "RunL", "RunLeft"]),
+        ("RunR", &["RunRghtLG", "RunRightLG", "RunR", "RunRght"]),
+        (
+            "WalkF",
+            &[
+                "WalkFrwdLG",
+                "WalkFwdLG",
+                "WalkF",
+                "WalkLookFrwd",
+                "WalkFrwd",
+            ],
+        ),
+        ("WalkB", &["WalkBackLG", "WalkBwdLG", "WalkB", "WalkBack"]),
+        (
+            "WalkL",
+            &["WalkLeftLG", "WalkL", "WalkLookLeft", "WalkLeft"],
+        ),
+        (
+            "WalkR",
+            &[
+                "WalkRghtLG",
+                "WalkRightLG",
+                "WalkR",
+                "WalkLookRght",
+                "WalkRght",
+            ],
+        ),
+        ("Crouch", &["CrouchIdleLG", "CrouchLG", "Duck", "Stoop"]),
+        (
+            "CrouchF",
+            &["CrouchWalkFrwdLG", "CrouchFrwdLG", "DuckWalkFrwd"],
+        ),
+        ("Jump_Takeoff", &["JumpStartLG", "JumpUpLG", "JumpStart"]),
+        ("Jump_Mid", &["JumpMidLG", "JumpFallLG", "JumpMid"]),
+        ("Jump_Land", &["JumpLandLG", "LandLG", "JumpLand"]),
+        ("DodgeF", &["DodgeFrwdLG", "JumpStartLG", "RunFrwdLG"]),
+        ("DodgeB", &["DodgeBackLG", "JumpStartLG", "RunBackLG"]),
+        ("DodgeL", &["DodgeLeftLG", "RunLeftLG"]),
+        ("DodgeR", &["DodgeRghtLG", "RunRghtLG"]),
+    ];
+
+    let existing: HashSet<String> = anims.iter().map(|a| a.name.to_ascii_lowercase()).collect();
+    let mut to_add = Vec::new();
+    for &(slot, patterns) in U2_SLOTS {
+        if existing.contains(&slot.to_ascii_lowercase()) {
+            continue;
+        }
+        // First try exact case-insensitive match, then substring match (for
+        // character-prefixed story clips like `Aidawalklookfrwd`).
+        let found = patterns
+            .iter()
+            .find_map(|pat| anims.iter().find(|a| a.name.eq_ignore_ascii_case(pat)))
+            .or_else(|| {
+                patterns.iter().find_map(|pat| {
+                    let pl = pat.to_ascii_lowercase();
+                    anims
+                        .iter()
+                        .find(|a| a.name.to_ascii_lowercase().contains(&pl))
+                })
+            });
+        if let Some(src) = found {
+            let mut seq = src.clone();
+            seq.name = slot.to_string();
+            to_add.push(seq);
+        }
+    }
+    let added = to_add.len();
+    anims.extend(to_add);
+    added
+}
+
+/// UT2004 required alias leaf bones appended onto native UT3 `b_*` skeletons
+/// (`(ut2004_alias, &[ut3_parent_candidates])`). Preserves 100% of original UT3
+/// vertex weights while enabling stock UT2004 headshots, hitboxes, and sockets.
+const UT3_TO_UT2004_ALIAS_BONES: &[(&str, &[&str])] = &[
+    ("Bip01", &["b_Hips", "b_Root"]),
+    ("bip01 Spine", &["b_Spine", "b_Spine1"]),
+    ("Bip01 Head", &["b_Head"]),
+    ("head", &["b_Head"]),
+    ("spine", &["b_Spine", "b_Spine1"]),
+    ("lfarm", &["b_LeftForeArm"]),
+    ("rfarm", &["b_RightForeArm"]),
+    ("lthigh", &["b_LeftLegUpper", "b_LeftThigh"]),
+    ("rthigh", &["b_RightLegUpper", "b_RightThigh"]),
+    ("lhand", &["b_LeftHand"]),
+    ("rhand", &["b_RightHand"]),
+    ("lfoot", &["b_LeftAnkle", "b_LeftFoot"]),
+    ("rfoot", &["b_RightAnkle", "b_RightFoot"]),
+    ("Bone_weapon", &["b_RightWeapon", "b_RightHand"]),
+    ("bip01 l hand", &["b_LeftHand"]),
+    ("bip01 r hand", &["b_RightHand"]),
+];
+
+/// Load a UT3 (UE3 v512 PC / PS3 / Xbox 360) character from `.upk` / `.xxx`,
+/// append UT2004's 16 required alias leaf bones onto its `b_*` rig, and
+/// initialize any unkeyed PhysX cloth/hair bones on every animation sequence
+/// to their exact `.psk` bind translation (never `(0,0,0)`).
+pub fn load_ut3_source(source_path: &Path, mesh_name: Option<&str>) -> Result<PortSourceBundle> {
+    let raw = std::fs::read(source_path)?;
+    let data = Package::decompress_if_compressed(raw)?;
+    let pkg = Package::parse(&data)?;
+    let pkg_stem = source_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("UT3Package")
+        .to_string();
+    let source = CharacterSource::Ue3Package {
+        path: source_path.display().to_string(),
+        package_name: pkg_stem,
+        object_name: mesh_name.map(String::from),
+    };
+    let mut closure = load_ue3_closure(source, &pkg, &data, mesh_name)?;
+    let mut notes = Vec::new();
+
+    // Append UT2004 alias leaf bones cleanly onto the UT3 skeleton.
+    let added_aliases = append_ut2004_alias_bones(&mut closure.character);
+    if added_aliases > 0 {
+        notes.push(format!(
+            "appended {added_aliases} UT2004 alias leaf bone(s) onto UT3 skeleton (preserving original UT3 weights)"
+        ));
+    }
+
+    // Ensure unkeyed PhysX cloth/hair bones carry their exact bind translation
+    // on every sequence instead of collapsing to (0,0,0) in UE2 ActorX import.
+    let cloth_tracks = initialize_unkeyed_ut3_cloth_bones(&mut closure.character);
+    if cloth_tracks > 0 {
+        notes.push(format!(
+            "initialized {cloth_tracks} unkeyed UT3 cloth/hair bone track(s) to bind translation"
+        ));
+    }
+
+    Ok(PortSourceBundle {
+        game: SourceGame::Ut3,
+        closure,
+        attach_tags: Vec::new(),
+        notes,
+    })
+}
+
+fn append_ut2004_alias_bones(character: &mut crate::ir::IrCharacter) -> usize {
+    let mut added = 0usize;
+    for &(alias, parents) in UT3_TO_UT2004_ALIAS_BONES {
+        if character
+            .skeleton
+            .bones
+            .iter()
+            .any(|b| b.name.eq_ignore_ascii_case(alias))
+        {
+            continue;
+        }
+        let parent_idx = parents.iter().find_map(|p| {
+            character
+                .skeleton
+                .bones
+                .iter()
+                .position(|b| b.name.eq_ignore_ascii_case(p))
+        });
+        if let Some(p_idx) = parent_idx {
+            character.skeleton.bones.push(IrBone {
+                name: alias.into(),
+                parent: p_idx as i32,
+                bind_translation: [0.0; 3],
+                bind_rotation: Q_IDENTITY,
+                bind_scale: [1.0; 3],
+            });
+            added += 1;
+        }
+    }
+    if added > 0 {
+        character.sync_mesh_skeleton();
+    }
+    added
+}
+
+fn initialize_unkeyed_ut3_cloth_bones(character: &mut crate::ir::IrCharacter) -> usize {
+    let cloth_bones: Vec<(usize, [f32; 3], [f32; 4])> = character
+        .skeleton
+        .bones
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| {
+            let n = b.name.to_ascii_lowercase();
+            n.contains("cloth") || n.contains("hair") || n.contains("flap") || n.contains("skirt")
+        })
+        .map(|(i, b)| (i, b.bind_translation, b.bind_rotation))
+        .collect();
+    if cloth_bones.is_empty() {
+        return 0;
+    }
+
+    let mut added = 0usize;
+    for seq in &mut character.animations {
+        let keyed: HashSet<usize> = seq.tracks.iter().map(|t| t.bone).collect();
+        let frames = seq.num_frames.max(1) as usize;
+        let rate = seq.rate.max(0.001);
+        for &(b_idx, bind_t, bind_q) in &cloth_bones {
+            if keyed.contains(&b_idx) {
+                continue;
+            }
+            let times = (0..frames).map(|f| f as f32 / rate).collect();
+            seq.tracks.push(IrBoneTrack {
+                bone: b_idx,
+                times,
+                translations: vec![bind_t; frames],
+                rotations: vec![bind_q; frames],
+            });
+            added += 1;
+        }
+    }
+    added
+}
+
+/// Auto-detect and load any supported source character (UC1, UC2, Unreal II
+/// `.gem`, or UT3 `.upk`/`.xxx`) into a normalized [`PortSourceBundle`].
+pub fn load_port_source(
+    source_path: &Path,
+    package_in_umod: Option<&str>,
+    body_mesh: Option<&str>,
+    head_mesh: Option<&str>,
+    no_auto_head: bool,
+    extra_skin_paths: &[std::path::PathBuf],
+) -> Result<PortSourceBundle> {
+    let ext = source_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "gem" {
+        return load_unreal2_source(source_path, body_mesh, extra_skin_paths);
+    }
+    if ext == "upk" || ext == "xxx" {
+        return load_ut3_source(source_path, body_mesh);
+    }
+    if ext == "umd" || ext == "umod" {
+        return load_uc1_source(source_path, package_in_umod, body_mesh, extra_skin_paths);
+    }
+    let bytes = std::fs::read(source_path)?;
+    let data = Package::decompress_if_compressed(bytes)?;
+    let pkg = Package::parse(&data)?;
+    if pkg.header.generation == EngineGeneration::Ue3 {
+        return load_ut3_source(source_path, body_mesh);
+    }
+    match detect_ue2_source_game(&pkg) {
+        SourceGame::Uc2 => load_uc2_source(
+            source_path,
+            body_mesh,
+            head_mesh,
+            no_auto_head,
+            extra_skin_paths,
+        ),
+        SourceGame::Uc1 | SourceGame::Ue2Generic => {
+            load_uc1_source(source_path, package_in_umod, body_mesh, extra_skin_paths)
+        }
+        SourceGame::Unreal2 => load_unreal2_source(source_path, body_mesh, extra_skin_paths),
+        SourceGame::Ut3 => load_ut3_source(source_path, body_mesh),
+    }
+}
+
 /// Load any UE2 character package automatically dispatching UC1 vs UC2 vs generic UE2.
 pub fn load_ue2_port_source(
     source_path: &Path,
@@ -791,7 +1179,7 @@ pub fn load_ue2_port_source(
             no_auto_head,
             extra_skin_paths,
         ),
-        SourceGame::Uc1 | SourceGame::Ue2Generic => {
+        SourceGame::Uc1 | SourceGame::Ue2Generic | SourceGame::Unreal2 | SourceGame::Ut3 => {
             load_uc1_source(source_path, package_in_umod, body_mesh, extra_skin_paths)
         }
     }

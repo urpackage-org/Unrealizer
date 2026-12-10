@@ -467,7 +467,7 @@ pub(crate) fn classify_bone(name: &str) -> Option<(&'static str, char)> {
     Some((part, side))
 }
 
-fn find_joint(rig: &Rig<'_>, role: &str) -> Option<usize> {
+pub(crate) fn find_joint(rig: &Rig<'_>, role: &str) -> Option<usize> {
     if role == "weapon" {
         return rig
             .bone_any(WEAPON_NAMES)

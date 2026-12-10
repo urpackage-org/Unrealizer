@@ -1,0 +1,648 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
+//! Shared UT2004 motion solvers: coordinate-independent two-bone IK,
+//! `Vehicle_Driving` seated pose synthesis, zero-phase upper-body mocap
+//! smoothing, foot-landing notify detection, and locomotion gait rate matching.
+//!
+//! Because every solver works directly in pawn space from FK joint positions
+//! (`B - A`, `C - B`), the math is completely independent of each source rig's
+//! local bone-axis convention (Biped `+X`, Golem `+Z`, UT3 `b_*`, UC2 `nf_b_*`).
+
+use std::collections::HashSet;
+
+use crate::ir::{IrAnimNotify, IrAnimSequence, IrBoneTrack};
+
+use super::pose::{
+    add, cross, dot, fk, len, normalize, qconj, qdot, qmul, qnorm, scale, sub, Rig, Xf, Q,
+    Q_IDENTITY, V3,
+};
+use super::verify::find_joint;
+
+/// Shortest-arc quaternion rotating unit vector `from` onto unit vector `to`.
+pub fn qswing(from: V3, to: V3) -> Q {
+    let Some(f) = normalize(from) else {
+        return Q_IDENTITY;
+    };
+    let Some(t) = normalize(to) else {
+        return Q_IDENTITY;
+    };
+    let c = dot(f, t).clamp(-1.0, 1.0);
+    if c > 0.99999 {
+        return Q_IDENTITY;
+    }
+    if c < -0.99999 {
+        // 180-degree rotation around any axis perpendicular to `f`.
+        let helper = if f[0].abs() < 0.9 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let ax = normalize(cross(f, helper)).unwrap_or([0.0, 0.0, 1.0]);
+        return [ax[0], ax[1], ax[2], 0.0];
+    }
+    let ax = cross(f, t);
+    qnorm([ax[0], ax[1], ax[2], 1.0 + c])
+}
+
+/// Convert a desired pawn-space bone orientation `w_pawn_desired` back into the
+/// stored UE2 local quaternion for bone `bone_idx` (accounting for `PawnXf.rot`,
+/// parent global orientation, and UE2's non-root conjugation convention).
+fn pawn_orient_to_local_ue2(
+    rig: &Rig<'_>,
+    globals: &[Xf],
+    bone_idx: usize,
+    w_pawn_desired: Q,
+) -> Q {
+    // Mesh-space desired orientation: G_des = conj(PawnXf.rot) * W_pawn_des.
+    let g_des = qnorm(qmul(qconj(rig.to_pawn.rot), w_pawn_desired));
+    if bone_idx == 0 {
+        return g_des;
+    }
+    let parent = rig.parents.get(bone_idx).copied().unwrap_or(-1);
+    let g_parent = if parent >= 0 && (parent as usize) < globals.len() {
+        globals[parent as usize].q
+    } else {
+        Q_IDENTITY
+    };
+    // UE2 FK: G_child = G_parent * conj(q_local) => q_local = conj(conj(G_parent) * G_des).
+    let local_unconj = qnorm(qmul(qconj(g_parent), g_des));
+    qconj(local_unconj)
+}
+
+/// Coordinate-independent analytical two-bone IK solver operating directly on a
+/// posed UE2 `locals` array (`(Q, V3)` per bone) in pawn space.
+///
+/// Adjusts `upper_idx` and `mid_idx` so `end_idx` lands on `target_pawn` (clamped
+/// to `[|L1 - L2| + eps, L1 + L2 - eps]`) with the bend plane facing `pole_dir_pawn`.
+/// Returns the final distance `|end_pawn - target_pawn|` in UU.
+pub fn solve_two_bone_ik_in_place(
+    rig: &Rig<'_>,
+    locals: &mut [(Q, V3)],
+    upper_idx: usize,
+    mid_idx: usize,
+    end_idx: usize,
+    target_pawn: V3,
+    pole_dir_pawn: V3,
+) -> f32 {
+    let g0 = fk(&rig.parents, locals);
+    let a = rig.bone_pawn(&g0, upper_idx);
+    let b = rig.bone_pawn(&g0, mid_idx);
+    let c = rig.bone_pawn(&g0, end_idx);
+    let w_end_orig = rig.bone_rot_pawn(&g0, end_idx);
+
+    let l1 = len(sub(b, a));
+    let l2 = len(sub(c, b));
+    if l1 < 1e-4 || l2 < 1e-4 {
+        return len(sub(c, target_pawn));
+    }
+
+    let to_target = sub(target_pawn, a);
+    let raw_d = len(to_target);
+    let Some(u) = normalize(to_target) else {
+        return len(sub(c, target_pawn));
+    };
+
+    let min_reach = (l1 - l2).abs() + 1e-3 * (l1 + l2);
+    let max_reach = (l1 + l2) * 0.998;
+    let d = raw_d.clamp(min_reach, max_reach);
+    let t_clamped = add(a, scale(u, d));
+
+    // Bend-plane perpendicular vector `v` aligned toward `pole_dir_pawn`.
+    let pole_proj = sub(pole_dir_pawn, scale(u, dot(pole_dir_pawn, u)));
+    let v = normalize(pole_proj).unwrap_or_else(|| {
+        let helper = if u[2].abs() < 0.9 {
+            [0.0, 0.0, 1.0]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        normalize(cross(u, helper)).unwrap_or([1.0, 0.0, 0.0])
+    });
+
+    // Law of cosines for exact mid-joint position B_des.
+    let cos_alpha = ((l1 * l1 + d * d - l2 * l2) / (2.0 * l1 * d)).clamp(-1.0, 1.0);
+    let sin_alpha = (1.0 - cos_alpha * cos_alpha).max(0.0).sqrt();
+    let b_des = add(add(a, scale(u, l1 * cos_alpha)), scale(v, l1 * sin_alpha));
+
+    // 1. Swing upper bone so B -> B_des.
+    let r1 = qswing(sub(b, a), sub(b_des, a));
+    let w_upper_new = qnorm(qmul(r1, rig.bone_rot_pawn(&g0, upper_idx)));
+    locals[upper_idx].0 = pawn_orient_to_local_ue2(rig, &g0, upper_idx, w_upper_new);
+
+    // Re-evaluate FK after upper rotation so mid/end positions are exact.
+    let g1 = fk(&rig.parents, locals);
+    let b1 = rig.bone_pawn(&g1, mid_idx);
+    let c1 = rig.bone_pawn(&g1, end_idx);
+
+    // 2. Swing mid bone so C1 -> t_clamped.
+    let r2 = qswing(sub(c1, b1), sub(t_clamped, b1));
+    let w_mid_new = qnorm(qmul(r2, rig.bone_rot_pawn(&g1, mid_idx)));
+    locals[mid_idx].0 = pawn_orient_to_local_ue2(rig, &g1, mid_idx, w_mid_new);
+
+    // 3. Preserve the end effector's original pawn-space orientation so feet
+    //    stay level on pedals and wrists do not twist wildly with limb swing.
+    let g2 = fk(&rig.parents, locals);
+    locals[end_idx].0 = pawn_orient_to_local_ue2(rig, &g2, end_idx, w_end_orig);
+
+    len(sub(rig.bone_pawn(&g2, end_idx), target_pawn))
+}
+
+/// Trace `(upper, mid, end)` limb chain indices by walking parent pointers from
+/// `end_idx` through `mid_idx` (`mid = parent(end)` or known knee/elbow joint)
+/// up to `upper = parent(mid)`.
+fn limb_chain(rig: &Rig<'_>, mid_role: &str, end_role: &str) -> Option<(usize, usize, usize)> {
+    let mid = find_joint(rig, mid_role)?;
+    let end = find_joint(rig, end_role)?;
+    let upper = rig.parents.get(mid).copied()?;
+    if upper < 0 {
+        return None;
+    }
+    let upper = upper as usize;
+    // Verify `end` is a descendant of `mid` (handles rigs with wrist/twist bones).
+    let mut cur = end;
+    let mut reached_mid = false;
+    for _ in 0..8 {
+        if cur == mid {
+            reached_mid = true;
+            break;
+        }
+        let p = rig.parents.get(cur).copied().unwrap_or(-1);
+        if p < 0 {
+            break;
+        }
+        cur = p as usize;
+    }
+    reached_mid.then_some((upper, mid, end))
+}
+
+/// Synthesize a mathematically exact seated `Vehicle_Driving` clip for
+/// `subject_rig` from `stock_rig`'s `Vehicle_Driving` pose using coordinate-
+/// independent two-bone IK on both arms and both legs.
+///
+/// Starts from `subject_rig`'s idle/rest pose, matches stock's seated limb
+/// positions relative to the pelvis (scaled by `subj_h / stock_h`), and solves
+/// exact hands/knees/feet targets so Onslaught/Assault vehicle seats pass cleanly.
+pub fn synthesize_vehicle_driving(
+    subject_rig: &Rig<'_>,
+    subject_idle: Option<&IrAnimSequence>,
+    subj_h: f32,
+    stock_rig: &Rig<'_>,
+    stock_vehicle: &IrAnimSequence,
+    stock_h: f32,
+) -> Option<IrAnimSequence> {
+    let s_pelvis = find_joint(subject_rig, "pelvis")?;
+    let r_pelvis = find_joint(stock_rig, "pelvis")?;
+
+    let mut locals = match subject_idle {
+        Some(seq) => subject_rig.locals_at(seq, 0.0),
+        None => subject_rig.bind_local.clone(),
+    };
+    let sg0 = fk(&subject_rig.parents, &locals);
+    let rg = stock_rig.globals_at(Some(stock_vehicle), 0.0);
+
+    let s_pelv_pos = subject_rig.bone_pawn(&sg0, s_pelvis);
+    let r_pelv_pos = stock_rig.bone_pawn(&rg, r_pelvis);
+    let height_ratio = (subj_h / stock_h.max(1.0)).clamp(0.5, 2.0);
+
+    // Helper: map a stock joint's pelvis-relative vector into subject pawn space.
+    let map_target = |role: &str| -> Option<V3> {
+        let rb = find_joint(stock_rig, role)?;
+        let rel = sub(stock_rig.bone_pawn(&rg, rb), r_pelv_pos);
+        Some(add(s_pelv_pos, scale(rel, height_ratio)))
+    };
+
+    // Infer subject pawn forward direction from stock seat feet (pelvis -> feet
+    // sits forward+down in UT2004 Vehicle_Driving).
+    let seat_fwd_hint = map_target("rfoot")
+        .map(|f| {
+            let d = sub(f, s_pelv_pos);
+            normalize([d[0], d[1], 0.0]).unwrap_or([1.0, 0.0, 0.0])
+        })
+        .unwrap_or([1.0, 0.0, 0.0]);
+
+    // Solve both legs (knees bend toward stock knee / forward).
+    for (knee_role, foot_role) in [("rknee", "rfoot"), ("lknee", "lfoot")] {
+        if let (Some((u, m, e)), Some(foot_target)) = (
+            limb_chain(subject_rig, knee_role, foot_role),
+            map_target(foot_role),
+        ) {
+            let pole = map_target(knee_role)
+                .map(|k| sub(k, subject_rig.bone_pawn(&sg0, u)))
+                .unwrap_or(add(seat_fwd_hint, [0.0, 0.0, 0.2]));
+            solve_two_bone_ik_in_place(subject_rig, &mut locals, u, m, e, foot_target, pole);
+        }
+    }
+
+    // Solve both arms (elbows bend toward stock elbow / outward-down).
+    for (elbow_role, hand_role, side_y) in
+        [("relbow", "rhand", 1.0f32), ("lelbow", "lhand", -1.0f32)]
+    {
+        if let (Some((u, m, e)), Some(hand_target)) = (
+            limb_chain(subject_rig, elbow_role, hand_role),
+            map_target(hand_role),
+        ) {
+            let sg_cur = fk(&subject_rig.parents, &locals);
+            let pole = map_target(elbow_role)
+                .map(|el| sub(el, subject_rig.bone_pawn(&sg_cur, u)))
+                .unwrap_or([0.0, side_y, -0.6]);
+            solve_two_bone_ik_in_place(subject_rig, &mut locals, u, m, e, hand_target, pole);
+        }
+    }
+
+    let bone_count = subject_rig.mesh.skeleton.bones.len();
+    let tracks = (0..bone_count)
+        .map(|b| IrBoneTrack {
+            bone: b,
+            times: vec![0.0],
+            translations: vec![locals[b].1],
+            rotations: vec![qnorm(locals[b].0)],
+        })
+        .collect();
+
+    Some(IrAnimSequence {
+        name: "Vehicle_Driving".into(),
+        rate: 30.0,
+        num_frames: 1,
+        tracks,
+        notifies: Vec::new(),
+    })
+}
+
+/// Zero-phase Gaussian smoothing of upper-body rotation/translation tracks to
+/// eliminate high-frequency mocap wobble (e.g. Unreal II's >7 Hz shake) while
+/// leaving leg bones strictly untouched so planted feet never slide.
+///
+/// `sigma_frames` controls smoothing width (`0.8..1.6` typical); `is_loop`
+/// wraps the kernel circularly so looping clips never develop an endpoint seam.
+pub fn smooth_upper_body_sequence(
+    rig: &Rig<'_>,
+    seq: &mut IrAnimSequence,
+    sigma_frames: f32,
+    is_loop: bool,
+) -> usize {
+    if sigma_frames <= 0.05 {
+        return 0;
+    }
+    let anchored_bones: HashSet<usize> = rig
+        .mesh
+        .skeleton
+        .bones
+        .iter()
+        .enumerate()
+        .filter(|(i, b)| {
+            if *i == 0 {
+                return true;
+            }
+            let n = b.name.to_ascii_lowercase();
+            [
+                "pelvis", "hips", "hip", "thigh", "calf", "foot", "toe", "ankle", "shin", "knee",
+                "leg",
+            ]
+            .iter()
+            .any(|k| n.contains(k))
+        })
+        .map(|(i, _)| i)
+        .collect();
+
+    let radius = (sigma_frames * 2.5).ceil() as isize;
+    let kernel: Vec<f32> = (-radius..=radius)
+        .map(|k| (-0.5 * (k as f32 / sigma_frames).powi(2)).exp())
+        .collect();
+
+    let mut smoothed = 0usize;
+    for tr in &mut seq.tracks {
+        if anchored_bones.contains(&tr.bone) {
+            continue;
+        }
+        let n = tr.rotations.len();
+        if n >= 5 {
+            let orig = tr.rotations.clone();
+            for i in 0..n {
+                let mut acc = [0.0f32; 4];
+                let qref = orig[i];
+                for (ki, &w) in kernel.iter().enumerate() {
+                    let off = ki as isize - radius;
+                    let idx = if is_loop {
+                        (i as isize + off).rem_euclid(n as isize) as usize
+                    } else {
+                        (i as isize + off).clamp(0, n as isize - 1) as usize
+                    };
+                    let mut q = orig[idx];
+                    if qdot(qref, q) < 0.0 {
+                        q = [-q[0], -q[1], -q[2], -q[3]];
+                    }
+                    for c in 0..4 {
+                        acc[c] += q[c] * w;
+                    }
+                }
+                tr.rotations[i] = qnorm(acc);
+            }
+            smoothed += 1;
+        }
+        // Smooth root/upper-body translations gently too (skip root if 1 key).
+        let tn = tr.translations.len();
+        if tn >= 5 && tr.bone > 0 {
+            let orig_t = tr.translations.clone();
+            let wsum: f32 = kernel.iter().sum();
+            for i in 0..tn {
+                let mut acc = [0.0f32; 3];
+                for (ki, &w) in kernel.iter().enumerate() {
+                    let off = ki as isize - radius;
+                    let idx = if is_loop {
+                        (i as isize + off).rem_euclid(tn as isize) as usize
+                    } else {
+                        (i as isize + off).clamp(0, tn as isize - 1) as usize
+                    };
+                    for c in 0..3 {
+                        acc[c] += orig_t[idx][c] * (w / wsum);
+                    }
+                }
+                tr.translations[i] = acc;
+            }
+        }
+    }
+    smoothed
+}
+
+/// Detect real left and right foot-strike timings on a grounded locomotion clip
+/// (`RunF/B/L/R`, `WalkF/B/L/R`, `CrouchF/B/L/R`) from the lowest foot-bone
+/// stance troughs and emit UT2004 `PlayFootStepLeft` / `PlayFootStepRight`
+/// notifies (normalized time `0.0..1.0`).
+pub fn detect_footstep_notifies(rig: &Rig<'_>, seq: &IrAnimSequence) -> Vec<IrAnimNotify> {
+    let frames = seq.num_frames.max(0) as usize;
+    if frames < 4 {
+        return Vec::new();
+    }
+    let (Some(lf), Some(rf)) = (find_joint(rig, "lfoot"), find_joint(rig, "rfoot")) else {
+        return Vec::new();
+    };
+
+    let mut lz = Vec::with_capacity(frames);
+    let mut rz = Vec::with_capacity(frames);
+    for f in 0..frames {
+        let g = rig.globals_at(Some(seq), f as f32);
+        lz.push(rig.bone_pawn(&g, lf)[2]);
+        rz.push(rig.bone_pawn(&g, rf)[2]);
+    }
+
+    let find_strike = |zs: &[f32]| -> Option<f32> {
+        let (min_i, min_v) = zs.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1))?;
+        let max_v = zs.iter().copied().fold(f32::MIN, f32::max);
+        // Require real vertical lift (> 1.5 UU) so static clips don't emit steps.
+        if (max_v - *min_v) < 1.5 {
+            return None;
+        }
+        Some(min_i as f32 / frames as f32)
+    };
+
+    let mut out = Vec::new();
+    if let Some(t) = find_strike(&lz) {
+        out.push(IrAnimNotify {
+            time: t,
+            function: "PlayFootStepLeft".into(),
+        });
+    }
+    if let Some(t) = find_strike(&rz) {
+        out.push(IrAnimNotify {
+            time: t,
+            function: "PlayFootStepRight".into(),
+        });
+    }
+    out.sort_by(|a, b| a.time.total_cmp(&b.time));
+    out
+}
+
+/// Measure planted-foot horizontal travel speed (UU/s) over a cyclic locomotion
+/// sequence and optionally rescale `seq.rate` and `tr.times` so planted feet
+/// match UT2004's pawn movement speed (`440 UU/s` run, `176 UU/s` walk/crouch)
+/// without sliding. Returns `(measured_speed_uu_s, applied_rate_scale)`.
+pub fn match_locomotion_gait_rate(
+    rig: &Rig<'_>,
+    seq: &mut IrAnimSequence,
+    target_speed_uu_s: f32,
+) -> Option<(f32, f32)> {
+    let frames = seq.num_frames.max(0) as usize;
+    if frames < 4 || target_speed_uu_s <= 1.0 {
+        return None;
+    }
+    let (Some(lf), Some(rf)) = (find_joint(rig, "lfoot"), find_joint(rig, "rfoot")) else {
+        return None;
+    };
+
+    let rate = seq.rate.max(0.001);
+    let mut lpos = Vec::with_capacity(frames);
+    let mut rpos = Vec::with_capacity(frames);
+    for f in 0..frames {
+        let g = rig.globals_at(Some(seq), f as f32);
+        lpos.push(rig.bone_pawn(&g, lf));
+        rpos.push(rig.bone_pawn(&g, rf));
+    }
+
+    // Estimate planted-foot speed from the lower foot on each frame transition.
+    let mut speed_sum = 0.0f32;
+    let mut samples = 0usize;
+    for f in 0..frames {
+        let next = (f + 1) % frames;
+        let (a, b) = if lpos[f][2] <= rpos[f][2] {
+            (lpos[f], lpos[next])
+        } else {
+            (rpos[f], rpos[next])
+        };
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let horiz = (dx * dx + dy * dy).sqrt() * rate;
+        if horiz.is_finite() && horiz > 5.0 {
+            speed_sum += horiz;
+            samples += 1;
+        }
+    }
+    if samples == 0 {
+        return None;
+    }
+    let measured = speed_sum / samples as f32;
+    // Clamp rate correction to a conservative [0.55, 1.85] band so atypical
+    // source clips never explode into cartoon speed.
+    let factor = (target_speed_uu_s / measured).clamp(0.55, 1.85);
+    if (factor - 1.0).abs() < 0.05 {
+        return Some((measured, 1.0));
+    }
+    seq.rate = (seq.rate * factor).max(1.0);
+    for tr in &mut seq.tracks {
+        for t in &mut tr.times {
+            *t /= factor;
+        }
+    }
+    Some((measured, factor))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{IrBone, IrSkeletalMesh};
+
+    fn make_two_bone_arm_mesh() -> IrSkeletalMesh {
+        let mut m = IrSkeletalMesh::new("ArmTest");
+        // Bone 0: Pelvis at origin
+        m.skeleton.bones.push(IrBone {
+            name: "Bip01 Pelvis".into(),
+            parent: -1,
+            bind_translation: [0.0, 0.0, 50.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        // Bone 1: UpperArm at (0, 10, 20)
+        m.skeleton.bones.push(IrBone {
+            name: "Bip01 R UpperArm".into(),
+            parent: 0,
+            bind_translation: [0.0, 10.0, 20.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        // Bone 2: Forearm +15 along +X
+        m.skeleton.bones.push(IrBone {
+            name: "Bip01 R Forearm".into(),
+            parent: 1,
+            bind_translation: [15.0, 0.0, 0.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        // Bone 3: Hand +15 along +X
+        m.skeleton.bones.push(IrBone {
+            name: "Bip01 R Hand".into(),
+            parent: 2,
+            bind_translation: [15.0, 0.0, 0.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        m
+    }
+
+    #[test]
+    fn two_bone_ik_hits_reachable_target_and_preserves_end_orientation() {
+        let mesh = make_two_bone_arm_mesh();
+        let rig = Rig::new(&mesh);
+        let mut locals = rig.bind_local.clone();
+        let orig_hand_rot = rig.bone_rot_pawn(&rig.bind_global, 3);
+        // Shoulder sits at (0, 10, 70); arm reach is 30 UU. Put target 20 UU forward-down.
+        let target = [16.0, 14.0, 58.0];
+        let err = solve_two_bone_ik_in_place(&rig, &mut locals, 1, 2, 3, target, [0.0, 1.0, -1.0]);
+        assert!(err < 1e-2, "IK error too large: {err}");
+        let g = fk(&rig.parents, &locals);
+        let end_p = rig.bone_pawn(&g, 3);
+        assert!(len(sub(end_p, target)) < 1e-2, "got {end_p:?}");
+        // End effector must keep its original world orientation (no unwanted wrist/ankle twist).
+        assert!(super::super::pose::qangle_deg(rig.bone_rot_pawn(&g, 3), orig_hand_rot) < 1e-2);
+    }
+
+    #[test]
+    fn footstep_detector_and_gait_matcher_handle_cyclic_foot_motion() {
+        let mut m = IrSkeletalMesh::new("WalkTest");
+        m.skeleton.bones.push(IrBone {
+            name: "Bip01 Pelvis".into(),
+            parent: -1,
+            bind_translation: [0.0, 0.0, 48.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        m.skeleton.bones.push(IrBone {
+            name: "Bip01 L Foot".into(),
+            parent: 0,
+            bind_translation: [0.0, -8.0, -44.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        m.skeleton.bones.push(IrBone {
+            name: "Bip01 R Foot".into(),
+            parent: 0,
+            bind_translation: [0.0, 8.0, -44.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        let rig = Rig::new(&m);
+        let frames = 8usize;
+        let rate = 20.0f32;
+        let times: Vec<f32> = (0..frames).map(|f| f as f32 / rate).collect();
+        let l_trans: Vec<V3> = (0..frames)
+            .map(|f| {
+                let ang = std::f32::consts::TAU * f as f32 / frames as f32;
+                [10.0 * ang.cos(), -8.0, -44.0 + 4.0 * (1.0 - ang.sin())]
+            })
+            .collect();
+        let r_trans: Vec<V3> = (0..frames)
+            .map(|f| {
+                let ang = std::f32::consts::TAU * f as f32 / frames as f32 + std::f32::consts::PI;
+                [10.0 * ang.cos(), 8.0, -44.0 + 4.0 * (1.0 - ang.sin())]
+            })
+            .collect();
+        let mut seq = IrAnimSequence {
+            name: "RunF".into(),
+            rate,
+            num_frames: frames as i32,
+            tracks: vec![
+                IrBoneTrack {
+                    bone: 1,
+                    times: times.clone(),
+                    translations: l_trans,
+                    rotations: vec![Q_IDENTITY; frames],
+                },
+                IrBoneTrack {
+                    bone: 2,
+                    times,
+                    translations: r_trans,
+                    rotations: vec![Q_IDENTITY; frames],
+                },
+            ],
+            notifies: vec![],
+        };
+        let notifies = detect_footstep_notifies(&rig, &seq);
+        assert_eq!(notifies.len(), 2);
+        assert!(notifies.iter().any(|n| n.function == "PlayFootStepLeft"));
+        assert!(notifies.iter().any(|n| n.function == "PlayFootStepRight"));
+
+        let (measured, factor) = match_locomotion_gait_rate(&rig, &mut seq, 440.0).unwrap();
+        assert!(measured > 10.0);
+        assert!(factor > 1.0);
+    }
+
+    #[test]
+    fn upper_body_smoothing_dampens_high_freq_jitter_without_touching_legs() {
+        let mut m = make_two_bone_arm_mesh();
+        m.skeleton.bones.push(IrBone {
+            name: "Bip01 L Calf".into(),
+            parent: 0,
+            bind_translation: [0.0, -8.0, -25.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        let rig = Rig::new(&m);
+        let q_a = qnorm([0.0, 0.25, 0.0, 0.968]);
+        let q_b = qnorm([0.0, -0.25, 0.0, 0.968]);
+        let mut seq = IrAnimSequence {
+            name: "WalkF".into(),
+            rate: 30.0,
+            num_frames: 6,
+            tracks: vec![
+                IrBoneTrack {
+                    bone: 1, // UpperArm: should be smoothed
+                    times: (0..6).map(|i| i as f32 / 30.0).collect(),
+                    translations: vec![[0.0, 10.0, 20.0]; 6],
+                    rotations: vec![q_a, q_b, q_a, q_b, q_a, q_b],
+                },
+                IrBoneTrack {
+                    bone: 4, // Calf: must stay untouched
+                    times: (0..6).map(|i| i as f32 / 30.0).collect(),
+                    translations: vec![[0.0, -8.0, -25.0]; 6],
+                    rotations: vec![q_a, q_b, q_a, q_b, q_a, q_b],
+                },
+            ],
+            notifies: vec![],
+        };
+
+        let smoothed = smooth_upper_body_sequence(&rig, &mut seq, 1.2, true);
+        assert_eq!(smoothed, 1);
+        // UpperArm jitter amplitude must shrink significantly.
+        assert!(seq.tracks[0].rotations[0][1].abs() < 0.15);
+        // Calf must remain byte-for-byte identical.
+        assert_eq!(seq.tracks[1].rotations[0], q_a);
+        assert_eq!(seq.tracks[1].rotations[1], q_b);
+    }
+}

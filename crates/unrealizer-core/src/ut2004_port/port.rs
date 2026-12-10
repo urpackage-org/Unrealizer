@@ -24,11 +24,15 @@ use super::calibrate::{
     floor_grounded_sequence, solve_scale_and_floor, solve_weapon_and_akimbo_basis, QuatAuditReport,
     ScaleFloorSolution, WeaponBasisSolution,
 };
+use super::motion::{
+    detect_footstep_notifies, match_locomotion_gait_rate, smooth_upper_body_sequence,
+    synthesize_vehicle_driving,
+};
 use super::pose::{bounds, floor_z, Rig};
 use super::upl::{audit_upl, parse_upl, UplAudit};
 use super::verify::{
-    pick_stock_archetype, same_rig_family, verify_character_against_stock, PortVerifyReport,
-    VerifyThresholds,
+    pick_stock_archetype, same_rig_family, verify_character_against_stock, CheckStatus,
+    PortVerifyReport, VerifyThresholds,
 };
 
 #[derive(Debug, Clone)]
@@ -49,6 +53,18 @@ pub struct PortOptions {
     pub floor_grounded_clips: bool,
     /// Align `Bone_weapon` basis to stock reference on Biped-family rigs (default `true`).
     pub align_weapon_basis: bool,
+    /// Synthesize a two-bone IK seated `Vehicle_Driving` clip from stock UT2004
+    /// when missing or far off stock seats (default `true`).
+    pub synthesize_vehicle_seat: bool,
+    /// Detect real foot landings to populate UT2004 `PlayFootStepLeft`/`Right`
+    /// notifies on locomotion loops (default `true`).
+    pub detect_footsteps: bool,
+    /// Match locomotion clip playback rates to UT2004 pawn speeds (`440`/`176` UU/s)
+    /// to reduce foot slide (default `true`).
+    pub match_gait_rate: bool,
+    /// Apply zero-phase upper-body mocap smoothing (automatically enabled for
+    /// Unreal II Golem rigs; default `false` for clean hand-keyed rigs).
+    pub smooth_upper_body: bool,
 }
 
 impl PortOptions {
@@ -61,6 +77,10 @@ impl PortOptions {
             fix_quat_continuity: true,
             floor_grounded_clips: true,
             align_weapon_basis: true,
+            synthesize_vehicle_seat: true,
+            detect_footsteps: true,
+            match_gait_rate: true,
+            smooth_upper_body: false,
         }
     }
 }
@@ -254,6 +274,149 @@ pub fn port_bundle_to_ut2004(
         }
     }
 
+    // 5b. Smooth noisy upper-body mocap tracks (enabled automatically for
+    // Unreal II Golem sets or explicitly via `opts.smooth_upper_body`).
+    if (opts.smooth_upper_body || bundle.game == SourceGame::Unreal2)
+        && !bundle.closure.character.animations.is_empty()
+    {
+        let mesh_snap = bundle.closure.character.mesh.clone();
+        let cal_rig = Rig::new(&mesh_snap);
+        let loops = default_loop_sequences();
+        let mut tracks_smoothed = 0usize;
+        for seq in &mut bundle.closure.character.animations {
+            let is_loop = loops.contains(&seq.name.to_ascii_lowercase());
+            tracks_smoothed += smooth_upper_body_sequence(&cal_rig, seq, 1.0, is_loop);
+        }
+        if tracks_smoothed > 0 {
+            notes.push(format!(
+                "applied zero-phase upper-body smoothing across {tracks_smoothed} track(s) (legs preserved)"
+            ));
+        }
+    }
+
+    // 5c. Match locomotion gait rates to UT2004 pawn speeds (440 run / 176 walk)
+    // and populate real footstep notifies on locomotion cycles.
+    if !bundle.closure.character.animations.is_empty()
+        && (opts.match_gait_rate || opts.detect_footsteps)
+    {
+        let mesh_snap = bundle.closure.character.mesh.clone();
+        let cal_rig = Rig::new(&mesh_snap);
+        let mut gait_adjusted = 0usize;
+        let mut notifies_added = 0usize;
+        for seq in &mut bundle.closure.character.animations {
+            let lower = seq.name.to_ascii_lowercase();
+            let target_speed = match lower.as_str() {
+                "runf" | "runb" | "runl" | "runr" => Some(440.0f32),
+                "walkf" | "walkb" | "walkl" | "walkr" | "crouchf" | "crouchb" | "crouchl"
+                | "crouchr" => Some(176.0f32),
+                _ => None,
+            };
+            if let Some(speed) = target_speed {
+                if opts.match_gait_rate {
+                    if let Some((_, factor)) = match_locomotion_gait_rate(&cal_rig, seq, speed) {
+                        if (factor - 1.0).abs() >= 0.05 {
+                            gait_adjusted += 1;
+                        }
+                    }
+                }
+                if opts.detect_footsteps && seq.notifies.is_empty() {
+                    let steps = detect_footstep_notifies(&cal_rig, seq);
+                    if !steps.is_empty() {
+                        notifies_added += steps.len();
+                        seq.notifies = steps;
+                    }
+                }
+            }
+        }
+        if gait_adjusted > 0 {
+            notes.push(format!(
+                "matched locomotion gait speed on {gait_adjusted} clip(s) to UT2004 speeds (440/176 UU/s)"
+            ));
+        }
+        if notifies_added > 0 {
+            notes.push(format!(
+                "detected {notifies_added} real foot-landing AnimNotify_Script event(s)"
+            ));
+        }
+    }
+
+    // 5d. Synthesize two-bone IK seated Vehicle_Driving pose from stock UT2004
+    // when missing or when an unseated placeholder fails the vehicle check.
+    if opts.synthesize_vehicle_seat {
+        if let Some((_, ref stock_ch)) = stock_match {
+            if let Some(stock_veh) = stock_ch
+                .animations
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case("Vehicle_Driving"))
+            {
+                let subj_rig = Rig::new(&bundle.closure.character.mesh);
+                let stock_rig = Rig::new(&stock_ch.mesh);
+                let needs_ik = {
+                    let pre = verify_character_against_stock(
+                        &package_name,
+                        &subj_rig,
+                        &bundle.closure.character.animations,
+                        "stock",
+                        &stock_rig,
+                        &stock_ch.animations,
+                        &VerifyThresholds::default(),
+                    );
+                    pre.checks
+                        .iter()
+                        .find(|c| c.name == "vehicles")
+                        .is_some_and(|c| c.status == CheckStatus::Fail)
+                };
+                if needs_ik {
+                    let s_idle = bundle
+                        .closure
+                        .character
+                        .animations
+                        .iter()
+                        .find(|a| a.name.eq_ignore_ascii_case("Idle_Rifle"))
+                        .or_else(|| {
+                            bundle
+                                .closure
+                                .character
+                                .animations
+                                .iter()
+                                .find(|a| a.name.eq_ignore_ascii_case("Idle_Rest"))
+                        });
+                    let stock_pts = stock_rig.skin_pawn(
+                        &stock_rig.globals_at(
+                            stock_ch
+                                .animations
+                                .iter()
+                                .find(|a| a.name.eq_ignore_ascii_case("Idle_Rifle")),
+                            0.0,
+                        ),
+                        1,
+                    );
+                    let (_, shi) = bounds(&stock_pts);
+                    let stock_h = (shi[2] - floor_z(&stock_pts)).max(1.0);
+                    if let Some(veh_seq) = synthesize_vehicle_driving(
+                        &subj_rig, s_idle, target_h, &stock_rig, stock_veh, stock_h,
+                    ) {
+                        if let Some(existing) = bundle
+                            .closure
+                            .character
+                            .animations
+                            .iter_mut()
+                            .find(|a| a.name.eq_ignore_ascii_case("Vehicle_Driving"))
+                        {
+                            *existing = veh_seq;
+                        } else {
+                            bundle.closure.character.animations.push(veh_seq);
+                        }
+                        notes.push(
+                            "synthesized seated Vehicle_Driving pose via two-bone IK against stock UT2004"
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     // 6. Avoid DefaultName collisions against stock UT2004 UPL entries.
     let stock_names = opts
         .ut2004_root
@@ -265,6 +428,8 @@ pub fn port_bundle_to_ut2004(
         let suffix = match bundle.game {
             SourceGame::Uc1 => "_UC1",
             SourceGame::Uc2 => "_UC2",
+            SourceGame::Unreal2 => "_U2",
+            SourceGame::Ut3 => "_UT3",
             SourceGame::Ue2Generic => "_Port",
         };
         display_name = format!("{package_name}{suffix}");

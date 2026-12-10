@@ -290,9 +290,9 @@ enum Command {
     },
     /// Port a character mathematically into UT2004 build sources (.psk/.psa/.tga/.uc/.upl)
     PortUt2004 {
-        /// Source character package (.ukx) or container (UC1 XBoxGame.umd)
+        /// Source character package (.ukx, .gem, .upk, .xxx) or container (UC1 XBoxGame.umd)
         source: PathBuf,
-        /// Source game adapter: auto, uc1, uc2 (default: auto)
+        /// Source game adapter: auto, uc1, uc2, unreal2 (u2), ut3 (default: auto)
         #[arg(long)]
         from: Option<String>,
         /// Internal package name when reading from a UMOD/UMD container (e.g. HumanFemaleA.ukx)

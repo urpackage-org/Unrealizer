@@ -185,3 +185,73 @@ fn real_uc2_k_female_ports_with_head_merge_skins_and_exact_calibration() {
         "missing UC2 akimbo ATTACHNAME in:\n{uc}"
     );
 }
+
+#[test]
+fn real_unreal2_aida_gem_ports_with_calibration_and_smoothing() {
+    let Some(gem_path) =
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "Aida.gem")
+    else {
+        return;
+    };
+
+    let bundle = unrealizer_core::ut2004_port::load_unreal2_source(&gem_path, Some("Aida"), &[])
+        .expect("load_unreal2_source");
+    assert_eq!(
+        bundle.game,
+        unrealizer_core::ut2004_port::SourceGame::Unreal2
+    );
+    assert!(!bundle.closure.character.mesh.vertices.is_empty());
+    assert!(!bundle.closure.character.animations.is_empty());
+
+    let mut opts = unrealizer_core::ut2004_port::PortOptions::new("AidaU2Test");
+    opts.target_height_override = Some(92.0);
+    opts.target_floor_override = Some(-46.39);
+
+    let out =
+        unrealizer_core::ut2004_port::port_bundle_to_ut2004(bundle, &opts).expect("port Aida.gem");
+    assert!((out.summary.scale_floor.measured_floor_z - (-46.39)).abs() < 1e-2);
+    assert!(out.summary.upl_audit.menu_lock_errors.is_empty());
+    assert!(out.summary.upl_audit.duplicate_names.is_empty());
+    assert!(out
+        .files
+        .contains_key(std::path::Path::new("AidaU2Test/Models/AidaU2Test.psk")));
+    assert!(out
+        .files
+        .contains_key(std::path::Path::new("AidaU2Test/Models/AidaU2Test.psa")));
+}
+
+#[test]
+fn real_ut3_krall_upk_ports_with_ut2004_alias_bones_and_exact_scale() {
+    let Some(upk_path) =
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "CH_Krall_Cine.upk")
+    else {
+        return;
+    };
+
+    let bundle =
+        unrealizer_core::ut2004_port::load_ut3_source(&upk_path, None).expect("load_ut3_source");
+    assert_eq!(bundle.game, unrealizer_core::ut2004_port::SourceGame::Ut3);
+    assert!(
+        bundle
+            .closure
+            .character
+            .skeleton
+            .bones
+            .iter()
+            .any(|b| b.name.eq_ignore_ascii_case("Bip01 Head")),
+        "expected UT2004 alias leaf bone Bip01 Head on UT3 Krall"
+    );
+
+    let mut opts = unrealizer_core::ut2004_port::PortOptions::new("KrallUT3Test");
+    opts.target_height_override = Some(93.8);
+    opts.target_floor_override = Some(-45.62);
+
+    let out = unrealizer_core::ut2004_port::port_bundle_to_ut2004(bundle, &opts)
+        .expect("port CH_Krall_Cine.upk");
+    assert!((out.summary.scale_floor.measured_floor_z - (-45.62)).abs() < 1e-2);
+    assert!(out.summary.upl_audit.menu_lock_errors.is_empty());
+    assert!(out.summary.upl_audit.duplicate_names.is_empty());
+    assert!(out
+        .files
+        .contains_key(std::path::Path::new("KrallUT3Test/Models/KrallUT3Test.psk")));
+}

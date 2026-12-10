@@ -201,12 +201,13 @@ Run `unrealizer support` (or read [docs/games.md](docs/games.md)) for the full p
 - **Customizable 3D viewer & quick asset inspector:** Switch between 5 UI themes (`Slate`, `Light`, `Warm Paper`, `High Contrast`, `Unreal Dark`), 7 viewport backdrops + custom color picker, studio lighting presets, brightness slider, and Clay shading mode; export the live 3D scene (with custom textures, tints, blend tweaks, and active pose) to glTF (`Ctrl+E`); double-click or drop `.recipe.json` files to build mixes immediately; right-click any package, mesh, texture, or sound for **Quick export**; or double-click images, audio, UnrealScript, and text right inside the browser.
 
 - **Mixer in the viewer:** 12 built-in presets, per-part nudges, recipe load/save/copy, and UE4/UE5 weapons as donors.
+- **UT2004 character porting & verification:** `unrealizer port-ut2004` mathematically ports characters from UT99, UC1, UC2, Unreal II, and UT3 into calibrated UT2004 build sources (with optional `--compile` via `ucc make`, automatic `FMeshMaterial.TextureIndex` patching, and `unrealizer verify-ut2004` binary auditing — [docs/ut2004-porting.md](docs/ut2004-porting.md)).
 - **UT2004 installs:** mixed characters and weapons install with meshes and `.psa` animations. The viewer or `mix --install ... --compile` builds them with `ucc make`.
 
 - **Blender add-on:** Imports packages directly into Blender with skeletons, animations, and textures ([blender/](blender/README.md)).
 - **3D printing:** `unrealizer print` builds watertight STL, 3MF, and OBJ meshes ready for slicers ([docs/3d-printing.md](docs/3d-printing.md)).
 - **Batch export:** `unrealizer batch` converts an entire install or mod folder and generates `batch-report.json` ([docs/batch.md](docs/batch.md)).
-- **Built-in MCP server & live viewer bridge:** `unrealizer mcp` (easy config via `unrealizer mcp setup` or `Help -> AI Assistant Setup...`) exposes 29 tools for scanning, conversion, character & weapon mixing, map building, 3D printing, inline PNG previews, and live 3D viewer control (open packages or `.recipe.json` mixes, camera, materials, animations, screenshots, and glTF export) to Claude, Cursor, VS Code, Gemini, and other MCP clients ([docs/mcp.md](docs/mcp.md)).
+- **Built-in MCP server & live viewer bridge:** `unrealizer mcp` (easy config via `unrealizer mcp setup` or `Help -> AI Assistant Setup...`) exposes 31 tools for scanning, conversion, mathematical UT2004 character porting and verification, character & weapon mixing, map building, 3D printing, inline PNG previews, and live 3D viewer control (open packages or `.recipe.json` mixes, camera, materials, animations, screenshots, and glTF export) to Claude, Cursor, VS Code, Gemini, and other MCP clients ([docs/mcp.md](docs/mcp.md)).
 - **Large test sweeps:** `scripts/sweep.py` runs batch conversion, renders, and script extraction over whole installs or mod collections and writes a pass/fail report with contact sheets ([docs/sweep.md](docs/sweep.md)).
 - **Shareable recipes gallery:** `unrealizer recipe check` and `unrealizer recipe gallery` validate mixes and build a static gallery page ([docs/recipes/](docs/recipes/README.md), [built-in examples](docs/recipes/examples/index.html)).
 - **Bug reporter, logs & update checker:** `Help -> Report a Bug...` copies a pre-filled GitHub issue report with local paths redacted and an optional asset header snapshot, alongside rolling 5-session logs and a background release update check.
@@ -255,6 +256,8 @@ cargo run -p unrealizer-cli -- build-map <map.json> -o out-dir/ [--game ut99|ut2
 cargo run -p unrealizer-cli -- games [<install-or-project-dir>...]
 cargo run -p unrealizer-cli -- recipe check <x.recipe.json>...
 cargo run -p unrealizer-cli -- recipe gallery <dir> -o <dir>/index.html
+cargo run -p unrealizer-cli -- port-ut2004 <pkg|.gem|.upk|.umd> [--asset A] [--skins S] [--anim-pkg P] [--compile] -o out-dir/
+cargo run -p unrealizer-cli -- verify-ut2004 <built.ukx|built.u> [--mesh M] [--upl U] [--strict]
 cargo run -p unrealizer-cli -- mcp setup
 cargo run -p unrealizer-cli -- mcp --output-dir ./mcp-out
 ```

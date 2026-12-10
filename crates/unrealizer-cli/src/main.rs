@@ -290,15 +290,15 @@ enum Command {
     },
     /// Port a character mathematically into UT2004 build sources (.psk/.psa/.tga/.uc/.upl)
     PortUt2004 {
-        /// Source character package (.ukx, .gem, .upk, .xxx) or container (UC1 XBoxGame.umd)
+        /// Source character package (.u, .ukx, .gem, .upk, .xxx) or container (UC1 XBoxGame.umd)
         source: PathBuf,
-        /// Source game adapter: auto, uc1, uc2, unreal2 (u2), ut3 (default: auto)
+        /// Source game adapter: auto, ut99 (ue1), uc1, uc2, unreal2 (u2), ut3 (default: auto)
         #[arg(long)]
         from: Option<String>,
         /// Internal package name when reading from a UMOD/UMD container (e.g. HumanFemaleA.ukx)
         #[arg(long)]
         package: Option<String>,
-        /// Body SkeletalMesh name inside the source package (default: first SkeletalMesh)
+        /// Body SkeletalMesh or LodMesh name inside the source package (default: first character mesh)
         #[arg(long)]
         asset: Option<String>,
         /// Companion Head SkeletalMesh name to merge (UC2 auto-pairs *_Body with *_Head by default)
@@ -310,16 +310,22 @@ enum Command {
         /// Target UT2004 character & package name (default: source mesh name)
         #[arg(long)]
         name: Option<String>,
-        /// Extra skin texture packages (e.g. T_CharacterSkins.utx, PlayerSkins.utx)
+        /// Extra skin texture packages (e.g. T_CharacterSkins.utx, PlayerSkins.utx, Male1Skins.utx)
         #[arg(long)]
         skins: Vec<PathBuf>,
+        /// Extra animation packages (e.g. UT3 CH_AnimHuman.upk / CH_AnimKrall.upk, Unreal II *Anims.gem)
+        #[arg(long = "anim-pkg")]
+        anim_pkgs: Vec<PathBuf>,
         /// Path to an installed UT2004 folder for live stock baseline calibration (auto-detected if omitted)
         #[arg(long)]
         ut2004: Option<PathBuf>,
-        /// Output directory for staged UT2004 sources and port_report.json
-        #[arg(short, long)]
+        /// Output directory where UT2004 build sources and port_report.json are written
+        #[arg(short, long, default_value = "ut2004_port_out")]
         output: PathBuf,
-        /// Exit with code 1 if pre-compile mathematical verification fails
+        /// Stage directly into the UT2004 install, run `ucc make`, patch FMeshMaterial indices, and verify the built .u binary
+        #[arg(long)]
+        compile: bool,
+        /// Exit with code 1 if any mathematical verification check fails
         #[arg(long)]
         strict: bool,
     },
@@ -589,8 +595,10 @@ fn main() -> anyhow::Result<()> {
             no_auto_head,
             name,
             skins,
+            anim_pkgs,
             ut2004,
             output,
+            compile,
             strict,
         } => commands::port_ut2004::run(
             &source,
@@ -601,8 +609,10 @@ fn main() -> anyhow::Result<()> {
             no_auto_head,
             name.as_deref(),
             &skins,
+            &anim_pkgs,
             ut2004.as_deref(),
             &output,
+            compile,
             strict,
             cli.json,
         ),

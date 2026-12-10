@@ -171,8 +171,16 @@ pub fn port_bundle_to_ut2004(
         )
     };
 
+    // When linking a stock UT2004 MeshAnimation directly via `#exec MESH DEFAULTANIM`
+    // (e.g. UT99 vertex meshes auto-rigged onto a stock UT2004 Biped), the stock
+    // animation package is immutable on disk — skip mutating animations in memory
+    // so pre-compile verification reflects the true in-game stock animations.
+    let uses_stock_anim_link = bundle.stock_anim_link.is_some();
+
     // 2. Enforce quaternion unit length & eliminate antipodal sign flips.
-    let quat_audit = if opts.fix_quat_continuity && !bundle.closure.character.animations.is_empty()
+    let quat_audit = if !uses_stock_anim_link
+        && opts.fix_quat_continuity
+        && !bundle.closure.character.animations.is_empty()
     {
         let loops = default_loop_sequences();
         Some(enforce_quat_continuity_and_seams(
@@ -215,10 +223,13 @@ pub fn port_bundle_to_ut2004(
     )?;
     bundle.closure.character.mesh.legacy_placement = Some(scale_floor.placement());
 
-    // 4. Anchor grounded locomotion/idle sequences so feet never float or sink.
+    // 4. Floor grounded locomotion/idle sequences so feet never float or sink.
     let mut grounded_clips_shifted = 0usize;
     let mut max_clip_floor_shift_uu = 0.0f32;
-    if opts.floor_grounded_clips && !bundle.closure.character.animations.is_empty() {
+    if !uses_stock_anim_link
+        && opts.floor_grounded_clips
+        && !bundle.closure.character.animations.is_empty()
+    {
         let mesh_snapshot = bundle.closure.character.mesh.clone();
         let cal_rig = Rig::new(&mesh_snapshot);
         for seq in &mut bundle.closure.character.animations {
@@ -237,7 +248,7 @@ pub fn port_bundle_to_ut2004(
 
     // 5. Align Bone_weapon basis on Biped-family rigs against stock reference.
     let mut weapon_basis = None;
-    if opts.align_weapon_basis {
+    if !uses_stock_anim_link && opts.align_weapon_basis {
         if let Some((_, ref stock_ch)) = stock_match {
             let subj_rig = Rig::new(&bundle.closure.character.mesh);
             let stock_rig = Rig::new(&stock_ch.mesh);
@@ -276,7 +287,8 @@ pub fn port_bundle_to_ut2004(
 
     // 5b. Smooth noisy upper-body mocap tracks (enabled automatically for
     // Unreal II Golem sets or explicitly via `opts.smooth_upper_body`).
-    if (opts.smooth_upper_body || bundle.game == SourceGame::Unreal2)
+    if !uses_stock_anim_link
+        && (opts.smooth_upper_body || bundle.game == SourceGame::Unreal2)
         && !bundle.closure.character.animations.is_empty()
     {
         let mesh_snap = bundle.closure.character.mesh.clone();
@@ -296,7 +308,8 @@ pub fn port_bundle_to_ut2004(
 
     // 5c. Match locomotion gait rates to UT2004 pawn speeds (440 run / 176 walk)
     // and populate real footstep notifies on locomotion cycles.
-    if !bundle.closure.character.animations.is_empty()
+    if !uses_stock_anim_link
+        && !bundle.closure.character.animations.is_empty()
         && (opts.match_gait_rate || opts.detect_footsteps)
     {
         let mesh_snap = bundle.closure.character.mesh.clone();
@@ -342,7 +355,7 @@ pub fn port_bundle_to_ut2004(
 
     // 5d. Synthesize two-bone IK seated Vehicle_Driving pose from stock UT2004
     // when missing or when an unseated placeholder fails the vehicle check.
-    if opts.synthesize_vehicle_seat {
+    if !uses_stock_anim_link && opts.synthesize_vehicle_seat {
         if let Some((_, ref stock_ch)) = stock_match {
             if let Some(stock_veh) = stock_ch
                 .animations
@@ -426,6 +439,7 @@ pub fn port_bundle_to_ut2004(
     let mut display_name = package_name.clone();
     if stock_names.contains(&display_name.to_ascii_lowercase()) {
         let suffix = match bundle.game {
+            SourceGame::Ut99 => "_UT99",
             SourceGame::Uc1 => "_UC1",
             SourceGame::Uc2 => "_UC2",
             SourceGame::Unreal2 => "_U2",
@@ -467,7 +481,12 @@ pub fn port_bundle_to_ut2004(
             "PlayerPictures.cMercMaleAD".into()
         });
     }
-    let mut files = character_files(&bundle.closure, &package_name, None, &stock_info)?;
+    let mut files = character_files(
+        &bundle.closure,
+        &package_name,
+        bundle.stock_anim_link.as_ref(),
+        &stock_info,
+    )?;
 
     // Inject calibrated `#exec MESH ATTACHNAME` directives immediately after
     // `#exec MESH MODELIMPORT` (always before any future `defaultproperties`).

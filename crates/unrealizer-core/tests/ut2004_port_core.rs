@@ -228,8 +228,8 @@ fn real_ut3_krall_upk_ports_with_ut2004_alias_bones_and_exact_scale() {
         return;
     };
 
-    let bundle =
-        unrealizer_core::ut2004_port::load_ut3_source(&upk_path, None).expect("load_ut3_source");
+    let bundle = unrealizer_core::ut2004_port::load_ut3_source(&upk_path, None, &[])
+        .expect("load_ut3_source");
     assert_eq!(bundle.game, unrealizer_core::ut2004_port::SourceGame::Ut3);
     assert!(
         bundle
@@ -254,4 +254,41 @@ fn real_ut3_krall_upk_ports_with_ut2004_alias_bones_and_exact_scale() {
     assert!(out
         .files
         .contains_key(std::path::Path::new("KrallUT3Test/Models/KrallUT3Test.psk")));
+}
+
+#[test]
+fn real_ut99_upak_marine_auto_rigs_and_calibrates_onto_ut2004_biped() {
+    let Some(upak_path) =
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "ue1/UPak.u")
+    else {
+        return;
+    };
+
+    let bundle =
+        unrealizer_core::ut2004_port::load_ut99_source(&upak_path, Some("marine"), &[], None)
+            .expect("load_ut99_source");
+    assert_eq!(bundle.game, unrealizer_core::ut2004_port::SourceGame::Ut99);
+    assert!(!bundle.closure.character.mesh.vertices.is_empty());
+    assert!(
+        bundle
+            .closure
+            .character
+            .mesh
+            .vertices
+            .iter()
+            .all(|v| !v.influences.is_empty()),
+        "every UT99 vertex must be skinned onto the donor UT2004 skeleton"
+    );
+
+    let mut opts = unrealizer_core::ut2004_port::PortOptions::new("MarineUT99Test");
+    opts.target_height_override = Some(88.67);
+    opts.target_floor_override = Some(-44.95);
+
+    let out = unrealizer_core::ut2004_port::port_bundle_to_ut2004(bundle, &opts)
+        .expect("port UPak.u marine");
+    assert!((out.summary.scale_floor.measured_floor_z - (-44.95)).abs() < 1e-2);
+    assert!(out.summary.upl_audit.menu_lock_errors.is_empty());
+    assert!(out.files.contains_key(std::path::Path::new(
+        "MarineUT99Test/Models/MarineUT99Test.psk"
+    )));
 }

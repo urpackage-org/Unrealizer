@@ -361,6 +361,42 @@ pub fn list_tools() -> Value {
             &["container"],
             write_annotations(true),
         ),
+        tool_def(
+            "unrealizer_verify_ut2004",
+            "Mathematically verify a built UT2004 character package (.ukx/.u) against stock UT2004 (height, floor grounding, weapon sockets, vehicle seating, animation continuity, FMeshMaterial slots, retail 3369 imports, and .upl roster).",
+            json!({
+                "package": { "type": "string", "description": "Path to built UT2004 character package (.ukx or .u)." },
+                "mesh": { "type": "string", "description": "Optional SkeletalMesh name inside the package (default: first mesh)." },
+                "anim": { "type": "string", "description": "Optional external animation set (Package.MeshAnimation)." },
+                "ut2004": { "type": "string", "description": "Optional UT2004 install root (auto-detected if omitted)." },
+                "search": { "type": "array", "items": { "type": "string" }, "description": "Optional extra search folders for sibling animation packages." },
+                "upl": { "type": "string", "description": "Optional .upl roster file to audit." },
+                "strict": { "type": "boolean", "description": "Fail the call if any check fails." }
+            }),
+            &["package"],
+            ro_annotations(),
+        ),
+        tool_def(
+            "unrealizer_port_ut2004",
+            "Port a character from UT99/UE1, UC1, UC2, Unreal II (.gem), or UT3 (.upk/.xxx) mathematically into calibrated UT2004 build sources (.psk/.psa/.tga/.uc/.upl) with proof report.",
+            json!({
+                "source": { "type": "string", "description": "Path to source character package (.u, .ukx, .gem, .upk, .xxx) or UC1 XBoxGame.umd." },
+                "from": { "type": "string", "enum": ["auto", "ut99", "ue1", "uc1", "uc2", "unreal2", "u2", "ut3"], "description": "Optional source game adapter override (default auto)." },
+                "package": { "type": "string", "description": "Internal package name when reading from a UMOD/UMD container." },
+                "asset": { "type": "string", "description": "Optional body mesh name inside the source package." },
+                "head": { "type": "string", "description": "Optional companion UC2 head mesh name." },
+                "no_auto_head": { "type": "boolean", "description": "Disable UC2 *_Body/*_Head auto-pairing." },
+                "name": { "type": "string", "description": "Optional target UT2004 character/package name." },
+                "skins": { "type": "array", "items": { "type": "string" }, "description": "Optional extra skin texture packages." },
+                "anim_pkgs": { "type": "array", "items": { "type": "string" }, "description": "Optional external animation packages (e.g. UT3 CH_AnimHuman.upk, Unreal II *Anims.gem)." },
+                "ut2004": { "type": "string", "description": "Optional UT2004 install root for live stock calibration." },
+                "output": { "type": "string", "description": "Optional output folder inside `--output-dir`." },
+                "compile": { "type": "boolean", "description": "Stage into UT2004 install, run ucc make, patch FMeshMaterial indices, and verify binary .u (requires `--allow-install`)." },
+                "strict": { "type": "boolean", "description": "Fail the call if any mathematical check fails." }
+            }),
+            &["source"],
+            write_annotations(true),
+        ),
     ];
     tools.extend(super::viewer_tools::list_viewer_tools());
     Value::Array(tools)
@@ -621,6 +657,72 @@ pub fn call_tool(name: &str, args: Value, cfg: &McpConfig) -> Result<Value, Tool
             push_flag_str(&mut cmd, &args, "filter", "--filter");
             cmd.push("--".into());
             cmd.push(container.into());
+            run_and_format(&cmd, &ue, cfg)
+        }
+        "unrealizer_verify_ut2004" => {
+            let pkg = req_str(&args, "package")?;
+            let mut cmd = vec!["--json".into(), "verify-ut2004".into()];
+            push_flag_str(&mut cmd, &args, "mesh", "--mesh");
+            push_flag_str(&mut cmd, &args, "anim", "--anim");
+            push_flag_str(&mut cmd, &args, "ut2004", "--ut2004");
+            push_flag_str(&mut cmd, &args, "upl", "--upl");
+            for s in str_array(&args, "search") {
+                cmd.push(format!("--search={s}"));
+            }
+            if opt_bool(&args, "strict") {
+                cmd.push("--strict".into());
+            }
+            cmd.push("--".into());
+            cmd.push(pkg.into());
+            run_and_format(&cmd, &ue, cfg)
+        }
+        "unrealizer_port_ut2004" => {
+            let source = req_str(&args, "source")?;
+            let compile = opt_bool(&args, "compile");
+            if compile && !cfg.allow_install {
+                return Ok(err_text(
+                    "compiling into a UT2004 install is disabled by default; start `unrealizer mcp --allow-install` to permit it",
+                ));
+            }
+            let stem = opt_str(&args, "name")
+                .or_else(|| opt_str(&args, "asset"))
+                .unwrap_or_else(|| file_stem_or(source, "port"));
+            let out_path = match resolve_output_path(
+                cfg,
+                opt_str(&args, "output").as_deref(),
+                &format!("ut2004-ports/{stem}_{}", next_seq()),
+            ) {
+                Ok(p) => p,
+                Err(e) => return Ok(err_text(format!("{e:#}"))),
+            };
+            let mut cmd = vec![
+                "--json".into(),
+                "port-ut2004".into(),
+                format!("--output={}", out_path.display()),
+            ];
+            push_flag_str(&mut cmd, &args, "from", "--from");
+            push_flag_str(&mut cmd, &args, "package", "--package");
+            push_flag_str(&mut cmd, &args, "asset", "--asset");
+            push_flag_str(&mut cmd, &args, "head", "--head");
+            if opt_bool(&args, "no_auto_head") {
+                cmd.push("--no-auto-head".into());
+            }
+            push_flag_str(&mut cmd, &args, "name", "--name");
+            for s in str_array(&args, "skins") {
+                cmd.push(format!("--skins={s}"));
+            }
+            for a in str_array(&args, "anim_pkgs") {
+                cmd.push(format!("--anim-pkg={a}"));
+            }
+            push_flag_str(&mut cmd, &args, "ut2004", "--ut2004");
+            if compile {
+                cmd.push("--compile".into());
+            }
+            if opt_bool(&args, "strict") {
+                cmd.push("--strict".into());
+            }
+            cmd.push("--".into());
+            cmd.push(source.into());
             run_and_format(&cmd, &ue, cfg)
         }
         other if other.starts_with("unrealizer_viewer_") => {

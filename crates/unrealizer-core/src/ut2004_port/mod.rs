@@ -26,6 +26,7 @@ pub mod motion;
 pub mod port;
 pub mod pose;
 pub mod upl;
+pub mod ut99;
 pub mod verify;
 
 pub use adapters::{
@@ -45,6 +46,7 @@ pub use motion::{
 pub use port::{port_bundle_to_ut2004, PortCalibrationSummary, PortOptions, PortOutput};
 pub use pose::{bounds, fk, floor_z, PawnXf, Rig, Xf, Q, V3};
 pub use upl::{audit_upl, parse_upl, PlayerRecord, UplAudit};
+pub use ut99::{load_ut99_source, skin_vertex_mesh_to_skeleton};
 pub use verify::{
     check_retail_3369_imports, verify_character_against_stock, verify_package_against_install,
     verify_skeletal_mesh_materials, CheckItem, CheckStatus, ImportAudit, MaterialRoutingAudit,

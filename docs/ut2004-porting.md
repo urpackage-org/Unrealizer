@@ -72,7 +72,7 @@ When a UT2004 install is detected (or passed via `--ut2004 <DIR>`), `port-ut2004
 4. **Weapon basis calibration:** Aligns `Bone_weapon` barrel aim (`dot -> 1.000`) on Biped-family rigs.
 5. **Two-bone IK vehicle seating:** Synthesizes `Vehicle_Driving` directly in pawn space when missing or unseated, keeping hands and feet level on controls and pedals.
 6. **Gait speed and footstep notifies:** Matches locomotion cycle rates to UT2004 speeds (`440 UU/s` run, `176 UU/s` walk/crouch) and inserts `PlayFootStepLeft` / `PlayFootStepRight` notifies at real foot-landing frames.
-7. **Retail 3369 `.upl` safety:** Prevents stock roster name collisions (auto-suffixing `_UT99`, `_UC1`, `_UC2`, `_U2`, `_UT3`) and ensures zero retail menu-lock keys (`BotUse`, `Menu="SP"`, `Voice=`, `FavoriteWeapon=`).
+7. **Retail 3369 `.upl` safety:** Prevents stock roster name collisions (auto-suffixing `_UT99`, `_UC1`, `_UC2`, `_U2`, `_UT3`), checks required fields and duplicate names, and rejects non-empty `Menu=` lock values other than `""` or `"SP"` that hide characters behind a question mark on retail 3369.
 
 ---
 

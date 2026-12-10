@@ -40,8 +40,8 @@ pub use calibrate::{
     QuatAuditReport, ScaleFloorSolution, WeaponBasisSolution,
 };
 pub use motion::{
-    detect_footstep_notifies, match_locomotion_gait_rate, qswing, smooth_upper_body_sequence,
-    solve_two_bone_ik_in_place, synthesize_vehicle_driving,
+    align_weapon_hold, detect_footstep_notifies, match_locomotion_gait_rate, qswing,
+    smooth_upper_body_sequence, solve_two_bone_ik_in_place, synthesize_vehicle_driving,
 };
 pub use port::{port_bundle_to_ut2004, PortCalibrationSummary, PortOptions, PortOutput};
 pub use pose::{bounds, fk, floor_z, PawnXf, Rig, Xf, Q, V3};

@@ -427,6 +427,89 @@ pub fn synthesize_vehicle_driving(
     })
 }
 
+/// Move both hands of a weapon-stance clip (`Idle_Rifle`, `Rifle_Aimed`, ...) onto
+/// the stock UT2004 grip.
+///
+/// At frame 0 each hand's offset to the stock grip (shoulder-relative, scaled by
+/// arm length) is measured; every frame then adds that same offset to the clip's own
+/// hand position and solves two-bone arm IK, keeping the elbow's bend plane and
+/// the hand's orientation (so weapon aim is unchanged). Legs, spine and head keep
+/// the source animation.
+pub fn align_weapon_hold(
+    subject_rig: &Rig<'_>,
+    seq: &IrAnimSequence,
+    stock_rig: &Rig<'_>,
+    stock_seq: &IrAnimSequence,
+) -> Option<IrAnimSequence> {
+    let sg0 = subject_rig.globals_at(Some(seq), 0.0);
+    let rg0 = stock_rig.globals_at(Some(stock_seq), 0.0);
+
+    // Hand target relative to the shoulder, scaled by arm length, so bulky or
+    // long-armed rigs get the stock grip without over-reaching.
+    let arm_len = |rig: &Rig<'_>, (u, m, e): (usize, usize, usize)| {
+        let g = &rig.bind_global;
+        len(sub(g[m].t, g[u].t)) + len(sub(g[e].t, g[m].t))
+    };
+    let mut arms = Vec::new();
+    for (elbow_role, hand_role) in [("relbow", "rhand"), ("lelbow", "lhand")] {
+        let (u, m, e) = limb_chain(subject_rig, elbow_role, hand_role)?;
+        let (ru, rm, re) = limb_chain(stock_rig, elbow_role, hand_role)?;
+        let k = arm_len(subject_rig, (u, m, e)) / arm_len(stock_rig, (ru, rm, re)).max(1e-3);
+        let stock_rel = scale(
+            sub(stock_rig.bone_pawn(&rg0, re), stock_rig.bone_pawn(&rg0, ru)),
+            k,
+        );
+        let target = add(subject_rig.bone_pawn(&sg0, u), stock_rel);
+        let offset = sub(target, subject_rig.bone_pawn(&sg0, e));
+        arms.push((u, m, e, offset));
+    }
+
+    let frames = seq.num_frames.max(1);
+    let rate = seq.rate.max(0.001);
+    let bone_count = subject_rig.mesh.skeleton.bones.len();
+    let mut tracks: Vec<IrBoneTrack> = (0..bone_count)
+        .map(|b| IrBoneTrack {
+            bone: b,
+            times: Vec::with_capacity(frames as usize),
+            translations: Vec::with_capacity(frames as usize),
+            rotations: Vec::with_capacity(frames as usize),
+        })
+        .collect();
+    for f in 0..frames {
+        let mut locals = subject_rig.locals_at(seq, f as f32);
+        for &(u, m, e, offset) in &arms {
+            let g = fk(&subject_rig.parents, &locals);
+            let sh = subject_rig.bone_pawn(&g, u);
+            let el = subject_rig.bone_pawn(&g, m);
+            let ha = subject_rig.bone_pawn(&g, e);
+            let pole = sub(el, scale(add(sh, ha), 0.5));
+            solve_two_bone_ik_opts(
+                subject_rig,
+                &mut locals,
+                u,
+                m,
+                e,
+                add(ha, offset),
+                pole,
+                true,
+            );
+        }
+        for (b, tr) in tracks.iter_mut().enumerate() {
+            tr.times.push(f as f32 / rate);
+            tr.rotations.push(qnorm(locals[b].0));
+            tr.translations.push(locals[b].1);
+        }
+    }
+
+    Some(IrAnimSequence {
+        name: seq.name.clone(),
+        rate: seq.rate,
+        num_frames: seq.num_frames,
+        tracks,
+        notifies: seq.notifies.clone(),
+    })
+}
+
 /// Zero-phase Gaussian smoothing of upper-body rotation/translation tracks to
 /// eliminate high-frequency mocap wobble (e.g. Unreal II's >7 Hz shake) while
 /// leaving leg bones strictly untouched so planted feet never slide.

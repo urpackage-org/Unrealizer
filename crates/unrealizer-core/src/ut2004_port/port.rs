@@ -25,8 +25,8 @@ use super::calibrate::{
     solve_weapon_and_akimbo_basis, QuatAuditReport, ScaleFloorSolution, WeaponBasisSolution,
 };
 use super::motion::{
-    detect_footstep_notifies, match_locomotion_gait_rate, smooth_upper_body_sequence,
-    synthesize_vehicle_driving,
+    align_weapon_hold, detect_footstep_notifies, match_locomotion_gait_rate,
+    smooth_upper_body_sequence, synthesize_vehicle_driving,
 };
 use super::pose::{bounds, floor_z, Rig};
 use super::upl::{audit_upl, parse_upl, UplAudit};
@@ -62,6 +62,9 @@ pub struct PortOptions {
     /// Match locomotion clip playback rates to UT2004 pawn speeds (`440`/`176` UU/s)
     /// to reduce foot slide (default `true`).
     pub match_gait_rate: bool,
+    /// Move both hands of weapon-stance clips onto the stock UT2004 grip when the
+    /// `weapons` check fails (default `true`).
+    pub align_weapon_hold: bool,
     /// Apply zero-phase upper-body mocap smoothing (automatically enabled for
     /// Unreal II Golem rigs; default `false` for clean hand-keyed rigs).
     pub smooth_upper_body: bool,
@@ -80,6 +83,7 @@ impl PortOptions {
             synthesize_vehicle_seat: true,
             detect_footsteps: true,
             match_gait_rate: true,
+            align_weapon_hold: true,
             smooth_upper_body: false,
         }
     }
@@ -106,6 +110,16 @@ pub struct PortOutput {
     pub summary: PortCalibrationSummary,
     pub files: HashMap<PathBuf, Vec<u8>>,
 }
+
+/// Upper-body weapon-stance clips re-gripped by `align_weapon_hold`.
+const WEAPON_HOLD_CLIPS: &[&str] = &[
+    "Idle_Rifle",
+    "Idle_Biggun",
+    "Rifle_Aimed",
+    "Biggun_Aimed",
+    "Rifle_Burst",
+    "Biggun_Burst",
+];
 
 const GROUNDED_CLIPS: &[&str] = &[
     "Idle_Rest",
@@ -466,6 +480,63 @@ pub fn port_bundle_to_ut2004(
                                 .into(),
                         );
                     }
+                }
+            }
+        }
+    }
+
+    // 5e. Weapon-stance clips whose hands miss the stock grip (`weapons` FAIL):
+    // move both hands onto the stock grip with arm IK, keeping the body motion.
+    if !uses_stock_anim_link && opts.align_weapon_hold {
+        if let Some((_, ref stock_ch)) = stock_match {
+            let subj_rig = Rig::new(&bundle.closure.character.mesh);
+            let stock_rig = Rig::new(&stock_ch.mesh);
+            let weapons_fail = verify_character_against_stock(
+                &package_name,
+                &subj_rig,
+                &bundle.closure.character.animations,
+                "stock",
+                &stock_rig,
+                &stock_ch.animations,
+                &VerifyThresholds::default(),
+            )
+            .checks
+            .iter()
+            .any(|c| c.name == "weapons" && c.status == CheckStatus::Fail);
+            if weapons_fail {
+                let mut aligned = Vec::new();
+                for clip in WEAPON_HOLD_CLIPS {
+                    let Some(stock_seq) = stock_ch
+                        .animations
+                        .iter()
+                        .find(|a| a.name.eq_ignore_ascii_case(clip))
+                    else {
+                        continue;
+                    };
+                    let Some(idx) = bundle
+                        .closure
+                        .character
+                        .animations
+                        .iter()
+                        .position(|a| a.name.eq_ignore_ascii_case(clip))
+                    else {
+                        continue;
+                    };
+                    let seq = &bundle.closure.character.animations[idx];
+                    if let Some(new_seq) = align_weapon_hold(&subj_rig, seq, &stock_rig, stock_seq)
+                    {
+                        aligned.push((idx, new_seq));
+                    }
+                }
+                if !aligned.is_empty() {
+                    let names: Vec<String> = aligned.iter().map(|(_, s)| s.name.clone()).collect();
+                    for (idx, new_seq) in aligned {
+                        bundle.closure.character.animations[idx] = new_seq;
+                    }
+                    notes.push(format!(
+                        "moved both hands onto the stock UT2004 weapon grip via arm IK on {}",
+                        names.join(", ")
+                    ));
                 }
             }
         }

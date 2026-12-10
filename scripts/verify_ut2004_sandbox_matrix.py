@@ -369,8 +369,8 @@ def run_port_compile(
         cmd += ["--skins", str(sk)]
     for ap in case.get("anim_pkgs", []):
         cmd += ["--anim-pkg", str(ap)]
-    for tx in case.get("textures", []):
-        cmd += ["--texture", str(tx)]
+    if case.get("head"):
+        cmd += ["--head", case["head"]]
 
     res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if res.returncode != 0:
@@ -606,7 +606,7 @@ def main() -> int:
     ap.add_argument(
         "--cases-json",
         type=Path,
-        help="JSON list of extra cases (label, name, from, source, asset, skins, anim_pkgs, textures)",
+        help="JSON list of extra cases (label, name, from, source, asset, head, skins, anim_pkgs)",
     )
     ap.add_argument(
         "--only-extra",

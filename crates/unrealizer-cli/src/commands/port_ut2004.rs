@@ -14,49 +14,11 @@ use serde::Serialize;
 use unrealizer_core::games::ut2004::compile_package;
 use unrealizer_core::games::{default_steam_roots, detect_installs, Game, GameInstall};
 use unrealizer_core::ut2004_port::{
-    load_port_source, load_uc1_source, load_uc2_source, load_unreal2_source, load_ut3_source,
-    load_ut99_source, port_bundle_to_ut2004, verify_package_against_install, CheckStatus,
-    PortCalibrationSummary, PortOptions, PortVerifyReport,
+    load_port_source, load_uc1_source, load_uc2_source, load_unreal2_source,
+    load_ut3_source_with_head, load_ut99_source, port_bundle_to_ut2004,
+    verify_package_against_install, CheckStatus, PortCalibrationSummary, PortOptions,
+    PortVerifyReport,
 };
-
-/// Fill one material slot from `SLOT=TextureName`, searching the source package
-/// first and then each `--skins` package.
-fn apply_slot_texture(
-    slots: &mut Vec<Option<unrealizer_core::ir::texture::IrTexture>>,
-    spec: &str,
-    source: &Path,
-    skins: &[PathBuf],
-) -> anyhow::Result<()> {
-    let (slot, tex_name) = spec
-        .split_once('=')
-        .with_context(|| format!("--texture `{spec}`: expected SLOT=TextureName"))?;
-    let slot: usize = slot
-        .trim()
-        .parse()
-        .with_context(|| format!("--texture `{spec}`: slot must be a number"))?;
-    let tex_name = tex_name.trim();
-    for pkg_path in std::iter::once(source).chain(skins.iter().map(PathBuf::as_path)) {
-        let Ok(raw) = std::fs::read(pkg_path) else {
-            continue;
-        };
-        let Ok(data) = unrealizer_core::package::Package::decompress_if_compressed(raw) else {
-            continue;
-        };
-        let Ok(pkg) = unrealizer_core::package::Package::parse(&data) else {
-            continue;
-        };
-        if let Ok(tex) = pkg.texture_by_name(tex_name, &data) {
-            if slots.len() <= slot {
-                slots.resize(slot + 1, None);
-            }
-            slots[slot] = Some(tex);
-            return Ok(());
-        }
-    }
-    anyhow::bail!(
-        "--texture `{spec}`: texture `{tex_name}` not found in the source or --skins packages"
-    )
-}
 
 #[derive(Serialize)]
 struct CompileSummary {
@@ -88,7 +50,6 @@ pub fn run(
     name: Option<&str>,
     skins: &[PathBuf],
     anim_pkgs: &[PathBuf],
-    textures: &[String],
     ut2004: Option<&Path>,
     output: &Path,
     compile: bool,
@@ -102,14 +63,14 @@ pub fn run(
     extra_paths.extend_from_slice(skins);
     extra_paths.extend_from_slice(anim_pkgs);
 
-    let mut bundle = match from.map(|s| s.to_ascii_lowercase()).as_deref() {
+    let bundle = match from.map(|s| s.to_ascii_lowercase()).as_deref() {
         Some("ut99") | Some("ue1") => {
             load_ut99_source(source, asset, &extra_paths, ut2004_root.as_deref())?
         }
         Some("uc1") => load_uc1_source(source, package_in_umod, asset, &extra_paths)?,
         Some("uc2") => load_uc2_source(source, asset, head, no_auto_head, &extra_paths)?,
         Some("unreal2") | Some("u2") => load_unreal2_source(source, asset, &extra_paths)?,
-        Some("ut3") => load_ut3_source(source, asset, &extra_paths)?,
+        Some("ut3") => load_ut3_source_with_head(source, asset, head, &extra_paths)?,
         None | Some("auto") => load_port_source(
             source,
             package_in_umod,
@@ -125,10 +86,6 @@ pub fn run(
             )
         }
     };
-
-    for spec in textures {
-        apply_slot_texture(&mut bundle.closure.textures, spec, source, skins)?;
-    }
 
     let char_name = name
         .map(String::from)

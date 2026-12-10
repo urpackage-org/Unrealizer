@@ -31,8 +31,8 @@ pub mod verify;
 
 pub use adapters::{
     detect_ue2_source_game, load_port_source, load_uc1_source, load_uc2_source,
-    load_ue2_port_source, load_unreal2_source, load_ut3_source, merge_head_closure_into_body,
-    unique_animation_names, AttachTag, PortSourceBundle, SourceGame,
+    load_ue2_port_source, load_unreal2_source, load_ut3_source, load_ut3_source_with_head,
+    merge_head_closure_into_body, unique_animation_names, AttachTag, PortSourceBundle, SourceGame,
 };
 pub use calibrate::{
     audit_quat_continuity, enforce_quat_continuity_and_seams, floor_grounded_sequence,

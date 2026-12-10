@@ -1336,6 +1336,18 @@ pub fn load_ut3_source(
     mesh_name: Option<&str>,
     extra_paths: &[std::path::PathBuf],
 ) -> Result<PortSourceBundle> {
+    load_ut3_source_with_head(source_path, mesh_name, None, extra_paths)
+}
+
+/// [`load_ut3_source`] plus an optional companion head SkeletalMesh from the same
+/// package (UT3 custom characters split into `*_Torso` + `*_Head` parts, each with
+/// its own material), merged as slot 1 so UT2004 gets `BodySkin` + `FaceSkin`.
+pub fn load_ut3_source_with_head(
+    source_path: &Path,
+    mesh_name: Option<&str>,
+    head_name: Option<&str>,
+    extra_paths: &[std::path::PathBuf],
+) -> Result<PortSourceBundle> {
     let raw = std::fs::read(source_path)?;
     let data = Package::decompress_if_compressed(raw)?;
     let pkg = Package::parse(&data)?;
@@ -1346,11 +1358,23 @@ pub fn load_ut3_source(
         .to_string();
     let source = CharacterSource::Ue3Package {
         path: source_path.display().to_string(),
-        package_name: pkg_stem,
+        package_name: pkg_stem.clone(),
         object_name: mesh_name.map(String::from),
     };
     let mut closure = load_ue3_closure(source, &pkg, &data, mesh_name)?;
     let mut notes = Vec::new();
+    if let Some(head) = head_name {
+        let head_source = CharacterSource::Ue3Package {
+            path: source_path.display().to_string(),
+            package_name: pkg_stem,
+            object_name: Some(head.to_string()),
+        };
+        let head_closure = load_ue3_closure(head_source, &pkg, &data, Some(head))?;
+        let added = merge_head_closure_into_body(&mut closure, &head_closure);
+        notes.push(format!(
+            "merged UT3 head part `{head}` as skin slot 1 ({added} head-only bone(s))"
+        ));
+    }
 
     // Resolve any missing UT3 diffuse textures (e.g. `CH_Krall_Cine.upk`
     // importing body textures stored in sibling `CH_Krall_Male.upk`) from

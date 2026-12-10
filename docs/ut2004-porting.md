@@ -60,14 +60,13 @@ unrealizer port-ut2004 "<UT3>/UTGame/CookedPC/Characters/CH_Krall_Cine.upk" \
 
 UT3 ports merge compatible external `AnimSet` packages (`--anim-pkg`), map UT3 gameplay sequences onto UT2004 `xPawn` slots, append UT2004's 16 required alias leaf bones without altering original UT3 vertex weights, and pin unkeyed PhysX cloth and hair tracks to their exact `.psk` bind translation so UE2 ActorX never collapses them to `(0,0,0)`.
 
-If a UT3 mesh's material is a placeholder (common for custom-character `MasterMesh` exports, where UT3 builds the body texture at runtime), pick the texture yourself with `--texture SLOT=TextureName`. It is looked up in the source package first, then in any `--skins` packages. A one-material mesh reuses its body skin as `FaceSkin`, which the UT2004 player record needs.
+UT3 custom characters often split into parts that each carry their own material (for example `*_Torso` with the body texture and `*_Head` with the head texture). Port the body part with `--asset` and add the head part with `--head`; it is merged as skin slot 1 (`FaceSkin`). A mesh that still has only one material reuses its body skin as `FaceSkin`, which the UT2004 player record needs.
 
 **UT99 Boss (Xan):** the PC `BotPack.u :: Boss` vertex mesh has no matching PS2 skeleton or UV layout, so the automatic UT99 path gives poor deformation. Port a hand-rigged UT3 version instead, for example the Xan Mk I from the "UT99 Robots for UT3" pack, which keeps its UT3 weights and plays UT3's human animations:
 
 ```sh
-unrealizer port-ut2004 CH_UT.upk --from ut3 --asset SK_CH_XanMk1_MasterMesh \
-  --anim-pkg "<UT3>/UTGame/CookedPC/Characters/CH_AnimHuman.upk" \
-  --texture 0=T_CH_XanMk1_MBody01_D01_V01_SK1 --name XanBoss -o ./out/XanBoss
+unrealizer port-ut2004 CH_UT.upk --from ut3 --asset SK_CH_XanMk1_Torso --head SK_CH_XanMk1_Head \
+  --anim-pkg "<UT3>/UTGame/CookedPC/Characters/CH_AnimHuman.upk" --name XanBoss -o ./out/XanBoss
 ```
 
 ---
@@ -127,6 +126,6 @@ Run the end-to-end verification matrix across UT99, UC1/UE2, UC2, Unreal II, and
 python3 scripts/verify_ut2004_sandbox_matrix.py [--ut99-roster] [--cases-json extra.json [--only-extra]] [--keep-sandbox]
 ```
 
-`--ut99-roster` adds the PC UT99 SGirl, Commando, FCommando and Boss meshes. `--cases-json` adds your own cases (a JSON list of objects with `label`, `name`, `from`, `source`, `asset`, `skins`, `anim_pkgs`, `textures`), and `--only-extra` runs just those.
+`--ut99-roster` adds the PC UT99 SGirl, Commando, FCommando and Boss meshes. `--cases-json` adds your own cases (a JSON list of objects with `label`, `name`, `from`, `source`, `asset`, `head`, `skins`, `anim_pkgs`), and `--only-extra` runs just those.
 
 The harness compiles all five ports via `port-ut2004 --compile`, checks all 8 binary metrics (including `foot_slide`), renders a 5x3 visual contact sheet (`Idle_Rifle`, `RunF`, `Vehicle_Driving`) directly from the compiled `.u` binaries, and boots a live retail-3369 UT2004 dedicated server (`wine UCC.exe server`) with a probe mutator verifying `.upl` roster visibility, `DynamicLoadObject` mesh/skin/species loads, live `xPawn.Setup`, and animation playback.

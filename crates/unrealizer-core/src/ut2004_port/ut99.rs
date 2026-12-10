@@ -116,14 +116,40 @@ pub fn load_ut99_source(
         });
     }
 
-    // Vertex-animated UE1 character (`LodMesh` / `Mesh`): sample motion frames
-    // for rigid-island attachment, extract clean upright `Wave[0]` bind frame,
-    // align to stock UT2004 donor scale/orientation WITHOUT distorting any
-    // low-poly vertex positions, fit the 26 UT2004 Biped bones directly onto
-    // UT99's own limbs, skin with deterministic parent-child capsules, and
-    // retarget stock UT2004 Biped animations onto the fitted UT99 skeleton.
+    // Vertex-animated UE1 character (`LodMesh` / `Mesh`):
+    // 1) First, if Epic's matching PS2 UT99 skeletal reference (`.psk` + `.psa`)
+    //    is available (passed via `--anim-pkg` or auto-discovered), pose the PS2
+    //    mesh at a shared UT99 animation frame, transfer Epic's artist-authored
+    //    PS2 bone weights via slot + UV + posed-3D matching, inverse-skin
+    //    (`LBS^-1`) the PC vertices into PS2's clean A-pose bind pose, and attach
+    //    all authentic PS2 UT99 skeletal animations directly onto the PC mesh!
+    // 2) Otherwise fall back to standalone PS2-calibrated Biped fitting.
     let mut closure =
         load_ue1_vertex_closure(source, &pkg, &data, mesh_name, &extra_refs, &search_dirs)?;
+
+    if let Some((psk_path, psa_path)) =
+        find_ps2_reference_pair(&closure.character.name, source_path, extra_paths)
+    {
+        if let Some(note) =
+            transfer_ps2_rig_to_pc_ut99(&mut closure.character, &psk_path, &psa_path)
+        {
+            notes.push(note);
+            let aliased = alias_ut99_ut2004_slots(&mut closure.character.animations);
+            if aliased > 0 {
+                notes.push(format!(
+                    "mapped {aliased} UT2004 core animation slot(s) from PS2 UT99 sequences"
+                ));
+            }
+            return Ok(PortSourceBundle {
+                game: SourceGame::Ut99,
+                closure,
+                attach_tags: Vec::new(),
+                stock_anim_link: None,
+                notes,
+            });
+        }
+    }
+
     let sampled_frames = sample_vertex_frames(&closure.character, 24);
     let chosen_frame = bake_neutral_standing_frame(&mut closure.character);
     if let Some(ref seq_name) = chosen_frame {
@@ -1834,6 +1860,1933 @@ fn fit_and_retarget_ut99_biped(
     Some((weighted, fitted_skel, retargeted_anims))
 }
 
+/// Locate a matching PS2 UT99 skeletal reference pair `(psk, psa)` for a PC UT99
+/// vertex mesh (explicitly passed via `--anim-pkg` or auto-discovered from the
+/// local PS2 UT99 skeletal asset folder).
+fn find_ps2_reference_pair(
+    char_name: &str,
+    source_path: &Path,
+    extra_paths: &[PathBuf],
+) -> Option<(PathBuf, PathBuf)> {
+    // 1. Explicit `.psk` + `.psa` passed via `--anim-pkg` / `--skins`.
+    let explicit_psk = extra_paths
+        .iter()
+        .find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("psk")) && p.is_file())
+        .cloned();
+    let explicit_psa = extra_paths
+        .iter()
+        .find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("psa")) && p.is_file())
+        .cloned();
+    if let (Some(psk), Some(psa)) = (explicit_psk, explicit_psa) {
+        return Some((psk, psa));
+    }
+
+    // 2. Match known UT99 humanoid archetypes (`BotPack.u` models) to Epic's
+    //    PS2 UT99 skeletal reference meshes. (Non-BotPack UE1 meshes like
+    //    `UPak.u :: marine` stay on the standalone UT2004 Biped fitter.)
+    let low = char_name.to_ascii_lowercase();
+    let (psk_name, psa_name): (&str, &str) = if low == "fcommando" {
+        ("ut_ps2_fem_commando.psk", "ut_ps2_fem.psa")
+    } else if low == "commando" {
+        ("ut_ps2_male_commando.psk", "ut_ps2_male.psa")
+    } else if low == "sgirl" {
+        ("ut_ps2_fem_soldier.psk", "ut_ps2_fem.psa")
+    } else if low == "soldier" || low == "boss" || low == "xan" {
+        ("ut_ps2_male.psk", "ut_ps2_male.psa")
+    } else if low == "tskm" || low.contains("skaarj") {
+        ("ut_ps2_male_skaarj.psk", "ut_ps2_skaarj.psa")
+    } else {
+        return None;
+    };
+
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(env_dir) = std::env::var("UNREALIZER_UT99_PS2_DIR") {
+        dirs.push(PathBuf::from(env_dir));
+    }
+    if let Some(parent) = source_path.parent() {
+        dirs.push(parent.to_path_buf());
+        if let Some(grand) = parent.parent() {
+            dirs.push(grand.join("ps2_skeletal"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        dirs.push(
+            PathBuf::from(home)
+                .join("Projects/UT99 Characters for UT2004/work/01_extract/ps2_skeletal/src"),
+        );
+    }
+
+    let find_ci = |dir: &Path, target: &str| -> Option<PathBuf> {
+        std::fs::read_dir(dir).ok()?.flatten().find_map(|ent| {
+            let p = ent.path();
+            (p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(target)))
+            .then_some(p)
+        })
+    };
+
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        if let (Some(psk), Some(psa)) = (find_ci(&dir, psk_name), find_ci(&dir, psa_name)) {
+            return Some((psk, psa));
+        }
+    }
+    None
+}
+
+fn quat_to_mat3(q: Q) -> [[f32; 3]; 3] {
+    let [x, y, z, w] = qnorm(q);
+    [
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y - z * w),
+            2.0 * (x * z + y * w),
+        ],
+        [
+            2.0 * (x * y + z * w),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z - x * w),
+        ],
+        [
+            2.0 * (x * z - y * w),
+            2.0 * (y * z + x * w),
+            1.0 - 2.0 * (x * x + y * y),
+        ],
+    ]
+}
+
+fn mat3_mul_v3(m: &[[f32; 3]; 3], v: V3) -> V3 {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+/// Closest point to 2D point `p` on 2D triangle `(a, b, c)`: returns
+/// `(barycentric [w0, w1, w2], squared_2d_distance)`.
+fn closest_pt_uv_tri(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> ([f32; 3], f32) {
+    let ab = [b[0] - a[0], b[1] - a[1]];
+    let ac = [c[0] - a[0], c[1] - a[1]];
+    let ap = [p[0] - a[0], p[1] - a[1]];
+    let d1 = ab[0] * ap[0] + ab[1] * ap[1];
+    let d2 = ac[0] * ap[0] + ac[1] * ap[1];
+    let eval = |w: [f32; 3]| -> ([f32; 3], f32) {
+        let qx = w[0] * a[0] + w[1] * b[0] + w[2] * c[0];
+        let qy = w[0] * a[1] + w[1] * b[1] + w[2] * c[1];
+        (w, (p[0] - qx).powi(2) + (p[1] - qy).powi(2))
+    };
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return eval([1.0, 0.0, 0.0]);
+    }
+    let bp = [p[0] - b[0], p[1] - b[1]];
+    let d3 = ab[0] * bp[0] + ab[1] * bp[1];
+    let d4 = ac[0] * bp[0] + ac[1] * bp[1];
+    if d3 >= 0.0 && d4 <= d3 {
+        return eval([0.0, 1.0, 0.0]);
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3).max(1e-12);
+        return eval([1.0 - v, v, 0.0]);
+    }
+    let cp = [p[0] - c[0], p[1] - c[1]];
+    let d5 = ab[0] * cp[0] + ab[1] * cp[1];
+    let d6 = ac[0] * cp[0] + ac[1] * cp[1];
+    if d6 >= 0.0 && d5 <= d6 {
+        return eval([0.0, 0.0, 1.0]);
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6).max(1e-12);
+        return eval([1.0 - w, 0.0, w]);
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6)).max(1e-12);
+        return eval([0.0, 1.0 - w, w]);
+    }
+    let denom = va + vb + vc;
+    if !denom.is_finite() || denom <= 1e-12 {
+        // Degenerate zero-area UV triangle: return closest vertex with valid barycentrics.
+        let da = (p[0] - a[0]).powi(2) + (p[1] - a[1]).powi(2);
+        let db = (p[0] - b[0]).powi(2) + (p[1] - b[1]).powi(2);
+        let dc = (p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2);
+        return if da <= db && da <= dc {
+            ([1.0, 0.0, 0.0], da)
+        } else if db <= dc {
+            ([0.0, 1.0, 0.0], db)
+        } else {
+            ([0.0, 0.0, 1.0], dc)
+        };
+    }
+    let v = (vb / denom).clamp(0.0, 1.0);
+    let w = (vc / denom).clamp(0.0, 1.0 - v);
+    eval([1.0 - v - w, v, w])
+}
+
+/// Solve exact 3D rigid alignment `(R, t)` with `det(R) = +1` minimizing
+/// `sum_i w_i * || (R * p_i + t) - q_i ||^2` via Horn's unit-quaternion method
+/// (4x4 symmetric Jacobi eigensolver — branch-free, never reflects, never blows up).
+fn fit_rigid_horn(pairs: &[(V3, V3, f32)]) -> Option<([[f32; 3]; 3], V3)> {
+    let mut wsum = 0.0f32;
+    let mut valid_count = 0usize;
+    let mut pbar = [0.0f32; 3];
+    let mut qbar = [0.0f32; 3];
+    for &(p, q, w) in pairs {
+        if !w.is_finite()
+            || w <= 0.0
+            || !p.iter().all(|x| x.is_finite())
+            || !q.iter().all(|x| x.is_finite())
+        {
+            continue;
+        }
+        wsum += w;
+        valid_count += 1;
+        for k in 0..3 {
+            pbar[k] += w * p[k];
+            qbar[k] += w * q[k];
+        }
+    }
+    if !wsum.is_finite() || wsum < 1e-4 || valid_count < 3 {
+        return None;
+    }
+    for k in 0..3 {
+        pbar[k] /= wsum;
+        qbar[k] /= wsum;
+    }
+    // Cross-covariance S = sum_i w_i * (p_i - pbar) * (q_i - qbar)^T
+    let mut s = [[0.0f64; 3]; 3];
+    let mut spread = 0.0f64;
+    for &(p, q, w) in pairs {
+        if !w.is_finite()
+            || w <= 0.0
+            || !p.iter().all(|x| x.is_finite())
+            || !q.iter().all(|x| x.is_finite())
+        {
+            continue;
+        }
+        let wf = w as f64;
+        let dp = [
+            (p[0] - pbar[0]) as f64,
+            (p[1] - pbar[1]) as f64,
+            (p[2] - pbar[2]) as f64,
+        ];
+        let dq = [
+            (q[0] - qbar[0]) as f64,
+            (q[1] - qbar[1]) as f64,
+            (q[2] - qbar[2]) as f64,
+        ];
+        spread += wf * (dp[0] * dp[0] + dp[1] * dp[1] + dp[2] * dp[2]);
+        for r in 0..3 {
+            for c in 0..3 {
+                s[r][c] += wf * dp[r] * dq[c];
+            }
+        }
+    }
+    if !spread.is_finite() || spread < 1e-3 {
+        return None;
+    }
+    let (sxx, sxy, sxz) = (s[0][0], s[0][1], s[0][2]);
+    let (syx, syy, syz) = (s[1][0], s[1][1], s[1][2]);
+    let (szx, szy, szz) = (s[2][0], s[2][1], s[2][2]);
+
+    // Horn's 4x4 symmetric matrix N (quaternion ordering [w, x, y, z]).
+    let mut a = [
+        [sxx + syy + szz, syz - szy, szx - sxz, sxy - syx],
+        [syz - szy, sxx - syy - szz, sxy + syx, szx + sxz],
+        [szx - sxz, sxy + syx, -sxx + syy - szz, syz + szy],
+        [sxy - syx, szx + sxz, syz + szy, -sxx - syy + szz],
+    ];
+    let mut v = [
+        [1.0f64, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    // 20 Jacobi sweeps -> machine precision for 4x4 symmetric matrix.
+    for _ in 0..20 {
+        for p in 0..4 {
+            for q in (p + 1)..4 {
+                let apq = a[p][q];
+                if apq.abs() < 1e-12 {
+                    continue;
+                }
+                let tau = (a[q][q] - a[p][p]) / (2.0 * apq);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                } else {
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let sn = t * c;
+                let app = a[p][p] - t * apq;
+                let aqq = a[q][q] + t * apq;
+                a[p][p] = app;
+                a[q][q] = aqq;
+                a[p][q] = 0.0;
+                a[q][p] = 0.0;
+                #[allow(clippy::needless_range_loop)]
+                for r in 0..4 {
+                    if r != p && r != q {
+                        let arp = a[r][p];
+                        let arq = a[r][q];
+                        a[r][p] = c * arp - sn * arq;
+                        a[p][r] = a[r][p];
+                        a[r][q] = sn * arp + c * arq;
+                        a[q][r] = a[r][q];
+                    }
+                }
+                for vr in &mut v {
+                    let vrp = vr[p];
+                    let vrq = vr[q];
+                    vr[p] = c * vrp - sn * vrq;
+                    vr[q] = sn * vrp + c * vrq;
+                }
+            }
+        }
+    }
+    let mut best_col = 0usize;
+    let mut best_ev = a[0][0];
+    for (c, row) in a.iter().enumerate().skip(1) {
+        if row[c] > best_ev {
+            best_ev = row[c];
+            best_col = c;
+        }
+    }
+    // Convert [w, x, y, z] eigenvector to our Q = [x, y, z, w].
+    let q_horn: Q = qnorm([
+        v[1][best_col] as f32,
+        v[2][best_col] as f32,
+        v[3][best_col] as f32,
+        v[0][best_col] as f32,
+    ]);
+    let r = quat_to_mat3(q_horn);
+    let t = sub(qbar, mat3_mul_v3(&r, pbar));
+    if !t.iter().all(|x| x.is_finite()) || !r.iter().flatten().all(|x| x.is_finite()) {
+        return None;
+    }
+    Some((r, t))
+}
+
+fn find_ut3_boss_rig_psk() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("UNREALIZER_UT99_BOSS_RIG") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let cand = PathBuf::from(home).join(
+            "Projects/UT99 Robots for UT3/work/01_extract/psk_tga/CH_UT/SkeletalMesh3/SK_CH_XanMk1_MasterMesh.psk",
+        );
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Transfer Jared's hand-painted symmetric UT3 XanMk1 rig (`SK_CH_XanMk1_MasterMesh.psk`)
+/// onto PC `BotPack.u :: Boss` while driving it with Epic's PS2 `ut_ps2_male.PSK` +
+/// `ut_ps2_male.PSA` skeleton & animations! Every UT3 `b_*` bone maps 1-to-1 onto
+/// `Bip01 *` and every limb pivot/axis is swing-anchored directly onto `ut_ps2_male`.
+fn transfer_boss_via_ut3_rig(
+    character: &mut IrCharacter,
+    ps2_mesh: &crate::ir::IrSkeletalMesh,
+    ps2_anims: &[crate::ir::IrAnimSequence],
+    ut3_psk_path: &Path,
+) -> Option<String> {
+    let ut3_bytes = std::fs::read(ut3_psk_path).ok()?;
+    let ut3_mesh = crate::assets::psk::read_psk("XanMk1_UT3", &ut3_bytes).ok()?;
+    if ut3_mesh.vertices.is_empty() || ut3_mesh.skeleton.bones.is_empty() {
+        return None;
+    }
+
+    let n_ps2_b = ps2_mesh.skeleton.bones.len();
+    let n_ut3_b = ut3_mesh.skeleton.bones.len();
+    let find_ps2 = |name: &str| -> Option<usize> {
+        ps2_mesh
+            .skeleton
+            .bones
+            .iter()
+            .position(|b| b.name.eq_ignore_ascii_case(name))
+    };
+    let find_ut3 = |name: &str| -> Option<usize> {
+        ut3_mesh
+            .skeleton
+            .bones
+            .iter()
+            .position(|b| b.name.eq_ignore_ascii_case(name))
+    };
+
+    // Exact 1-to-1 UT3 `b_*` -> PS2 `Bip01 *` bone mapping.
+    const BONE_MAP: &[(&str, &str)] = &[
+        ("b_Root", "Bip01"),
+        ("b_Hips", "Bip01 Pelvis"),
+        ("b_Spine", "Bip01 Spine"),
+        ("b_Spine1", "Bip01 Spine1"),
+        ("b_Spine2", "Bip01 Spine2"),
+        ("b_Neck", "Bip01 Neck"),
+        ("b_Head", "Bip01 Head"),
+        ("b_LeftClav", "Bip01 L Clavicle"),
+        ("b_RightClav", "Bip01 R Clavicle"),
+        ("b_LeftArm", "Bip01 L UpperArm"),
+        ("b_RightArm", "Bip01 R UpperArm"),
+        ("b_LeftArmRoll", "Bip01 L UpperArm"),
+        ("b_RightArmRoll", "Bip01 R UpperArm"),
+        ("b_LeftForeArm", "Bip01 L Forearm"),
+        ("b_RightForeArm", "Bip01 R Forearm"),
+        ("b_LeftForeArmRoll", "Bip01 L Forearm"),
+        ("b_RightForeArmRoll", "Bip01 R Forearm"),
+        ("b_LeftHand", "Bip01 L Hand"),
+        ("b_RightHand", "Bip01 R Hand"),
+        ("b_LeftLegUpper", "Bip01 L Thigh"),
+        ("b_RightLegUpper", "Bip01 R Thigh"),
+        ("b_LeftLegUpperRoll", "Bip01 L Thigh"),
+        ("b_RightLegUpperRoll", "Bip01 R Thigh"),
+        ("b_LeftLeg", "Bip01 L Calf"),
+        ("b_RightLeg", "Bip01 R Calf"),
+        ("b_LeftAnkle", "Bip01 L Foot"),
+        ("b_RightAnkle", "Bip01 R Foot"),
+        ("b_LeftToe", "Bip01 L Foot"),
+        ("b_RightToe", "Bip01 R Foot"),
+    ];
+    let mut ut3_to_ps2: Vec<Option<usize>> = vec![None; n_ut3_b];
+    for &(un, pn) in BONE_MAP {
+        if let (Some(ui), Some(pi)) = (find_ut3(un), find_ps2(pn)) {
+            ut3_to_ps2[ui] = Some(pi);
+        }
+    }
+    // Fill any remaining UT3 bone by walking up its parent chain.
+    for ub in 0..n_ut3_b {
+        if ut3_to_ps2[ub].is_some() {
+            continue;
+        }
+        let mut cur = ub;
+        while ut3_mesh.skeleton.bones[cur].parent >= 0 {
+            let p = ut3_mesh.skeleton.bones[cur].parent as usize;
+            if p == cur || p >= n_ut3_b {
+                break;
+            }
+            cur = p;
+            if let Some(pi) = ut3_to_ps2[cur] {
+                ut3_to_ps2[ub] = Some(pi);
+                break;
+            }
+        }
+    }
+
+    let ut3_rig = Rig::new(&ut3_mesh);
+    let ps2_rig = Rig::new(ps2_mesh);
+    let g_ut3 = ut3_rig.globals_at(None, 0.0);
+    let g_ps2 = ps2_rig.globals_at(None, 0.0);
+
+    let ut3_pts_raw: Vec<V3> = ut3_mesh.vertices.iter().map(|v| v.position).collect();
+    let ps2_pts_raw: Vec<V3> = ps2_mesh.vertices.iter().map(|v| v.position).collect();
+    let (umn, umx) = bounds(&ut3_pts_raw);
+    let (pmn, pmx) = bounds(&ps2_pts_raw);
+    let ut3_h = (umx[2] - umn[2]).max(1e-3);
+    let ps2_h = (pmx[2] - pmn[2]).max(1e-3);
+    let scl_u2p = ps2_h / ut3_h;
+
+    // Re-anchor every UT3 bone onto its PS2 `Bip01 *` joint pivot & limb direction!
+    let ident: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let mut bone_xf: Vec<([[f32; 3]; 3], V3)> = vec![(ident, [0.0, 0.0, 0.0]); n_ut3_b];
+    // Directed limb chains (parent -> child) whose bone axis gets swing-aligned.
+    const LIMB_DIRS: &[(&str, &str, &str, &str)] = &[
+        (
+            "b_LeftArm",
+            "b_LeftForeArm",
+            "Bip01 L UpperArm",
+            "Bip01 L Forearm",
+        ),
+        (
+            "b_RightArm",
+            "b_RightForeArm",
+            "Bip01 R UpperArm",
+            "Bip01 R Forearm",
+        ),
+        (
+            "b_LeftForeArm",
+            "b_LeftHand",
+            "Bip01 L Forearm",
+            "Bip01 L Hand",
+        ),
+        (
+            "b_RightForeArm",
+            "b_RightHand",
+            "Bip01 R Forearm",
+            "Bip01 R Hand",
+        ),
+        (
+            "b_LeftLegUpper",
+            "b_LeftLeg",
+            "Bip01 L Thigh",
+            "Bip01 L Calf",
+        ),
+        (
+            "b_RightLegUpper",
+            "b_RightLeg",
+            "Bip01 R Thigh",
+            "Bip01 R Calf",
+        ),
+        ("b_LeftLeg", "b_LeftAnkle", "Bip01 L Calf", "Bip01 L Foot"),
+        ("b_RightLeg", "b_RightAnkle", "Bip01 R Calf", "Bip01 R Foot"),
+    ];
+    let mut bone_rot: Vec<[[f32; 3]; 3]> = vec![ident; n_ut3_b];
+    for &(ua, ub, pa, pb) in LIMB_DIRS {
+        if let (Some(uia), Some(uib), Some(pia), Some(pib)) =
+            (find_ut3(ua), find_ut3(ub), find_ps2(pa), find_ps2(pb))
+        {
+            let du = sub(g_ut3[uib].t, g_ut3[uia].t);
+            let dp = sub(g_ps2[pib].t, g_ps2[pia].t);
+            if let (Some(nu), Some(np)) = (normalize(du), normalize(dp)) {
+                bone_rot[uia] = quat_to_mat3(qswing(nu, np));
+            }
+        }
+    }
+    // Inherit limb rotation onto roll / end bones (hands follow forearm, feet follow calf).
+    for &(child, parent) in &[
+        ("b_LeftArmRoll", "b_LeftArm"),
+        ("b_RightArmRoll", "b_RightArm"),
+        ("b_LeftForeArmRoll", "b_LeftForeArm"),
+        ("b_RightForeArmRoll", "b_RightForeArm"),
+        ("b_LeftHand", "b_LeftForeArm"),
+        ("b_RightHand", "b_RightForeArm"),
+        ("b_LeftLegUpperRoll", "b_LeftLegUpper"),
+        ("b_RightLegUpperRoll", "b_RightLegUpper"),
+        ("b_LeftAnkle", "b_LeftLeg"),
+        ("b_RightAnkle", "b_RightLeg"),
+        ("b_LeftToe", "b_LeftLeg"),
+        ("b_RightToe", "b_RightLeg"),
+    ] {
+        if let (Some(ci), Some(pi)) = (find_ut3(child), find_ut3(parent)) {
+            bone_rot[ci] = bone_rot[pi];
+        }
+    }
+    for ub in 0..n_ut3_b {
+        if let Some(pb) = ut3_to_ps2[ub] {
+            let u0 = scale(g_ut3[ub].t, scl_u2p);
+            let p0 = g_ps2[pb].t;
+            let r = bone_rot[ub];
+            let t = sub(p0, mat3_mul_v3(&r, u0));
+            bone_xf[ub] = (r, t);
+        }
+    }
+
+    // Compute `ut3_on_ps2` bind-pose vertex positions AND mapped `Bip01 *` weights.
+    let n_ut3_v = ut3_mesh.vertices.len();
+    let mut ut3_scaled: Vec<V3> = Vec::with_capacity(n_ut3_v);
+    let mut ut3_on_ps2: Vec<V3> = Vec::with_capacity(n_ut3_v);
+    let mut ut3_mapped_infs: Vec<Vec<IrInfluence>> = Vec::with_capacity(n_ut3_v);
+    for v in &ut3_mesh.vertices {
+        let ps = scale(v.position, scl_u2p);
+        ut3_scaled.push(ps);
+        let mut acc = [0.0f32; 3];
+        let mut wsum = 0.0f32;
+        let mut bmap: HashMap<u32, f32> = HashMap::new();
+        for inf in &v.influences {
+            let ub = inf.bone as usize;
+            if ub < n_ut3_b && inf.weight > 0.0 {
+                let (r, t) = &bone_xf[ub];
+                acc = add(acc, scale(add(mat3_mul_v3(r, ps), *t), inf.weight));
+                wsum += inf.weight;
+                if let Some(pb) = ut3_to_ps2[ub] {
+                    *bmap.entry(pb as u32).or_insert(0.0) += inf.weight;
+                }
+            }
+        }
+        ut3_on_ps2.push(if wsum > 1e-5 {
+            scale(acc, 1.0 / wsum)
+        } else {
+            ps
+        });
+        let mut infs: Vec<IrInfluence> = bmap
+            .into_iter()
+            .map(|(bone, weight)| IrInfluence { bone, weight })
+            .collect();
+        infs.sort_by(|a, b| b.weight.total_cmp(&a.weight));
+        infs.truncate(4);
+        let s: f32 = infs.iter().map(|i| i.weight).sum();
+        if s > 1e-5 {
+            for i in &mut infs {
+                i.weight /= s;
+            }
+        } else {
+            infs = vec![IrInfluence {
+                bone: 0,
+                weight: 1.0,
+            }];
+        }
+        ut3_mapped_infs.push(infs);
+    }
+
+    // Sample PC `Boss` in `Taunt1[0]` (upright open-arm pose closely matching UT3 XanMk1!).
+    let n_pc = character.mesh.vertices.len();
+    let pc_pose_idx = ["Taunt1", "Victory1", "StillSmFr", "StillLgFr"]
+        .iter()
+        .find_map(|nm| {
+            character
+                .mesh
+                .morph_sequences
+                .iter()
+                .position(|s| s.name.eq_ignore_ascii_case(nm))
+        });
+    let mut pc_pts0: Vec<V3> = character.mesh.vertices.iter().map(|v| v.position).collect();
+    if let Some(si) = pc_pose_idx {
+        let frame_idx = character.mesh.morph_sequences[si].start_frame as usize;
+        if frame_idx > 0 {
+            if let Some(mt) = character.mesh.morph_targets.get(frame_idx - 1) {
+                if mt.position_deltas.len() == n_pc {
+                    for (p, d) in pc_pts0.iter_mut().zip(mt.position_deltas.iter()) {
+                        p[0] += d[0];
+                        p[1] += d[1];
+                        p[2] += d[2];
+                    }
+                }
+            }
+        }
+    }
+
+    // Align `pc_pts0` onto `ut3_scaled` (same height, centroid, optimal yaw).
+    let (pcmn, pcmx) = bounds(&pc_pts0);
+    let (usmn, _) = bounds(&ut3_scaled);
+    let pc_h0 = (pcmx[2] - pcmn[2]).max(1e-3);
+    let scl_pc = ps2_h / pc_h0;
+    let mut pcx = 0.0f32;
+    let mut pcy = 0.0f32;
+    for p in &pc_pts0 {
+        pcx += p[0];
+        pcy += p[1];
+    }
+    pcx /= n_pc as f32;
+    pcy /= n_pc as f32;
+    let mut ucx = 0.0f32;
+    let mut ucy = 0.0f32;
+    for p in &ut3_scaled {
+        ucx += p[0];
+        ucy += p[1];
+    }
+    ucx /= n_ut3_v as f32;
+    ucy /= n_ut3_v as f32;
+
+    let align_pc = |yaw_deg: f32| -> Vec<V3> {
+        let (sn, cs) = yaw_deg.to_radians().sin_cos();
+        pc_pts0
+            .iter()
+            .map(|p| {
+                let dx = (p[0] - pcx) * scl_pc;
+                let dy = (p[1] - pcy) * scl_pc;
+                let dz = (p[2] - pcmn[2]) * scl_pc;
+                [
+                    dx * cs - dy * sn + ucx,
+                    dx * sn + dy * cs + ucy,
+                    dz + usmn[2],
+                ]
+            })
+            .collect()
+    };
+    let yaw_score = |yaw_deg: f32| -> f32 {
+        let pts = align_pc(yaw_deg);
+        let mut ds: Vec<f32> = pts
+            .iter()
+            .enumerate()
+            .map(|(vi, &p)| {
+                let uv = character.mesh.vertices[vi].uv;
+                ut3_scaled
+                    .iter()
+                    .enumerate()
+                    .map(|(qi, &q)| {
+                        let d3 = len(sub(p, q)) / ps2_h;
+                        let quv = ut3_mesh.vertices[qi].uv;
+                        let duv = (uv[0] - quv[0]).hypot(uv[1] - quv[1]);
+                        d3 + 0.35 * duv
+                    })
+                    .fold(f32::INFINITY, f32::min)
+            })
+            .collect();
+        ds.sort_by(|a, b| a.total_cmp(b));
+        ds[ds.len() / 2] * ps2_h
+    };
+    // The coarse body shape is nearly front/back symmetric, so the fit alone can
+    // pick a yaw 180 deg off (Boss then faces backwards, arms swapped). Every PC
+    // BotPack mesh shares one native facing: Soldier, SGirl, Commando and FCommando
+    // all fit PS2 space at 72-73 deg, and the UT3 rig faces the same way as PS2.
+    // So keep the search within 90 deg of that measured facing.
+    const BOTPACK_TO_PS2_YAW_DEG: f32 = 72.0;
+    let near_botpack_facing = |y: f32| -> bool {
+        let d = (y - BOTPACK_TO_PS2_YAW_DEG).rem_euclid(360.0);
+        d <= 90.0 || d >= 270.0
+    };
+    let mut best_yaw = 0.0f32;
+    let mut best_sc = f32::INFINITY;
+    for step in 0..24 {
+        let y = step as f32 * 15.0;
+        if !near_botpack_facing(y) {
+            continue;
+        }
+        let sc = yaw_score(y);
+        if sc < best_sc {
+            best_sc = sc;
+            best_yaw = y;
+        }
+    }
+    let coarse = best_yaw;
+    for d in -15..=15 {
+        if d == 0 {
+            continue;
+        }
+        let y = coarse + d as f32;
+        let sc = yaw_score(y);
+        if sc < best_sc {
+            best_sc = sc;
+            best_yaw = y;
+        }
+    }
+    let pc_aligned = align_pc(best_yaw);
+    let best_d3_med = {
+        let mut ds: Vec<f32> = pc_aligned
+            .iter()
+            .map(|&p| {
+                ut3_scaled
+                    .iter()
+                    .map(|&q| len(sub(p, q)))
+                    .fold(f32::INFINITY, f32::min)
+            })
+            .collect();
+        ds.sort_by(|a, b| a.total_cmp(b));
+        ds[ds.len() / 2]
+    };
+    if !best_d3_med.is_finite() || best_d3_med > 0.12 * ps2_h {
+        return None;
+    }
+    // Weld coincident PC seam vertices so split-UV wedges share identical weights & bind positions.
+    let mut weld_of = vec![0usize; n_pc];
+    let mut weld_members: Vec<Vec<usize>> = Vec::new();
+    let mut weld_pos0: Vec<V3> = Vec::new();
+    for (vi, &p) in pc_aligned.iter().enumerate() {
+        if let Some((wi, _)) = weld_pos0
+            .iter()
+            .enumerate()
+            .find(|(_, &q)| len(sub(p, q)) < 0.05)
+        {
+            weld_of[vi] = wi;
+            weld_members[wi].push(vi);
+        } else {
+            weld_of[vi] = weld_pos0.len();
+            weld_pos0.push(p);
+            weld_members.push(vec![vi]);
+        }
+    }
+    let nw = weld_pos0.len();
+    let mut weld_infs: Vec<Vec<IrInfluence>> = Vec::with_capacity(nw);
+    let mut weld_target: Vec<V3> = Vec::with_capacity(nw);
+    let mut weld_dist: Vec<f32> = Vec::with_capacity(nw);
+    for (wi, &p) in weld_pos0.iter().enumerate() {
+        let members = &weld_members[wi];
+        let (best_q, _best_d) = ut3_scaled
+            .iter()
+            .enumerate()
+            .map(|(qi, &q)| {
+                let d3 = len(sub(p, q));
+                let quv = ut3_mesh.vertices[qi].uv;
+                let duv = members
+                    .iter()
+                    .map(|&vi| {
+                        let uv = character.mesh.vertices[vi].uv;
+                        (uv[0] - quv[0]).hypot(uv[1] - quv[1])
+                    })
+                    .fold(f32::INFINITY, f32::min);
+                (qi, d3 + 0.20 * ps2_h * duv)
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap_or((0, f32::INFINITY));
+        weld_infs.push(ut3_mapped_infs[best_q].clone());
+        weld_target.push(ut3_on_ps2[best_q]);
+        weld_dist.push(len(sub(p, ut3_scaled[best_q])));
+    }
+
+    // Fit per-bone Horn Procrustes `pc_aligned -> ut3_on_ps2` and blend directly
+    // onto `ut3_on_ps2` for tight 3D matches so Boss keeps exact symmetric joints!
+    let mut bone_proc: Vec<Option<([[f32; 3]; 3], V3)>> = vec![None; n_ps2_b];
+    for (b, slot) in bone_proc.iter_mut().enumerate() {
+        let mut pairs: Vec<(V3, V3, f32)> = Vec::new();
+        for u in 0..nw {
+            if let Some(inf) = weld_infs[u].iter().find(|i| i.bone as usize == b) {
+                if inf.weight >= 0.30 {
+                    let conf = 1.0 / (weld_dist[u] / ps2_h + 0.02).powi(2);
+                    pairs.push((weld_pos0[u], weld_target[u], inf.weight * conf));
+                }
+            }
+        }
+        if pairs.len() >= 4 {
+            *slot = fit_rigid_horn(&pairs);
+        }
+    }
+    let global_pairs: Vec<(V3, V3, f32)> = (0..nw)
+        .map(|u| {
+            (
+                weld_pos0[u],
+                weld_target[u],
+                1.0 / (weld_dist[u] / ps2_h + 0.02).powi(2),
+            )
+        })
+        .collect();
+    let fallback_rt = fit_rigid_horn(&global_pairs).unwrap_or((ident, [0.0, 0.0, 0.0]));
+    let mut bone_rt: Vec<([[f32; 3]; 3], V3)> = Vec::with_capacity(n_ps2_b);
+    for b in 0..n_ps2_b {
+        if let Some(rt) = bone_proc[b] {
+            bone_rt.push(rt);
+        } else {
+            let mut cur = b;
+            let mut found = None;
+            while ps2_mesh.skeleton.bones[cur].parent >= 0 {
+                let p = ps2_mesh.skeleton.bones[cur].parent as usize;
+                if p == cur || p >= n_ps2_b {
+                    break;
+                }
+                cur = p;
+                if let Some(rt) = bone_proc[cur] {
+                    found = Some(rt);
+                    break;
+                }
+            }
+            bone_rt.push(found.unwrap_or(fallback_rt));
+        }
+    }
+
+    let mut weld_bind: Vec<V3> = Vec::with_capacity(nw);
+    for u in 0..nw {
+        let mut p_proc = [0.0f32; 3];
+        for inf in &weld_infs[u] {
+            let (rb, tb) = &bone_rt[inf.bone as usize];
+            p_proc = add(
+                p_proc,
+                scale(add(mat3_mul_v3(rb, weld_pos0[u]), *tb), inf.weight),
+            );
+        }
+        // Tight match onto Jared's manually rigged XanMk1 mesh -> blend smoothly
+        // onto the exact swing-anchored `ut3_on_ps2` vertex!
+        let d_norm = weld_dist[u] / ps2_h;
+        if d_norm < 0.06 {
+            let alpha = (1.0 - d_norm / 0.06).clamp(0.0, 1.0);
+            let alpha = alpha * alpha * (3.0 - 2.0 * alpha);
+            weld_bind.push(add(
+                scale(weld_target[u], alpha),
+                scale(p_proc, 1.0 - alpha),
+            ));
+        } else {
+            weld_bind.push(p_proc);
+        }
+    }
+
+    for (vi, v) in character.mesh.vertices.iter_mut().enumerate() {
+        let wi = weld_of[vi];
+        v.position = weld_bind[wi];
+        v.influences = weld_infs[wi].clone();
+    }
+    character.mesh.morph_targets.clear();
+    character.mesh.morph_sequences.clear();
+    character.skeleton = ps2_mesh.skeleton.clone();
+    character.sync_mesh_skeleton();
+    character.mesh.legacy_placement = None;
+    character.animations = ps2_anims.to_vec();
+    character.mesh.ensure_smooth_normals();
+
+    Some(format!(
+        "transferred manual UT3 XanMk1 rig (`SK_CH_XanMk1_MasterMesh`) onto PS2 UT99 `ut_ps2_male` skeleton (yaw {:.0} deg, median fit {:.1}% H, {} sequences)",
+        best_yaw,
+        100.0 * best_d3_med / ps2_h,
+        ps2_anims.len()
+    ))
+}
+
+/// Pose Epic's matching PS2 UT99 skeletal mesh into the exact same UT99
+/// animation frame as the PC vertex mesh, transfer Epic's artist-authored PS2
+/// skin weights via slot + UV + posed-3D matching, inverse-skin (`LBS^-1`)
+/// every PC vertex back into PS2's clean A-pose bind pose, and attach the full
+/// PS2 UT99 skeleton + animations directly onto the PC mesh.
+fn transfer_ps2_rig_to_pc_ut99(
+    character: &mut IrCharacter,
+    psk_path: &Path,
+    psa_path: &Path,
+) -> Option<String> {
+    let psk_bytes = std::fs::read(psk_path).ok()?;
+    let psa_bytes = std::fs::read(psa_path).ok()?;
+    let psk_stem = psk_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("ut_ps2");
+    let ps2_mesh = crate::assets::psk::read_psk(psk_stem, &psk_bytes).ok()?;
+    let (_, ps2_anims) = crate::assets::psk::read_psa(&psa_bytes, Some(&ps2_mesh.skeleton)).ok()?;
+    if ps2_mesh.vertices.is_empty()
+        || ps2_mesh.skeleton.bones.is_empty()
+        || ps2_anims.is_empty()
+        || character.mesh.vertices.is_empty()
+    {
+        return None;
+    }
+
+    // For PC `Boss` / `Xan`, prefer the manually rigged UT3 XanMk1 reference
+    // (`SK_CH_XanMk1_MasterMesh.psk`) mapped 1-to-1 onto Epic's PS2 `ut_ps2_male`
+    // skeleton & animations when present!
+    let mesh_lower_is_boss = matches!(
+        character.name.to_ascii_lowercase().as_str(),
+        "boss" | "xan" | "tboss"
+    );
+    if mesh_lower_is_boss {
+        if let Some(ut3_boss_psk) = find_ut3_boss_rig_psk() {
+            if let Some(note) =
+                transfer_boss_via_ut3_rig(character, &ps2_mesh, &ps2_anims, &ut3_boss_psk)
+            {
+                return Some(note);
+            }
+        }
+    }
+
+    // 1. Collect shared UT99 sequences present in BOTH the PC vertex mesh and
+    //    the PS2 `.psa`. For shared-UV-atlas models (`Soldier`/`SGirl`/
+    //    `Commando`/`FCommando`), `StillSmFr` is ideal; for single-atlas 3D
+    //    matching (`Boss`), put upright open-arm `Taunt1` / `WalkLg` FIRST so
+    //    upper arms & forearms hang cleanly separated at the sides!
+    const SHARED_SEQS_UV: &[(&str, &str)] = &[
+        ("StillSmFr", "StillSmFr"),
+        ("StillLgFr", "StillLgFr"),
+        ("StillFrRp", "StillFrRp"),
+        ("Breath1", "Breath1L"),
+        ("Breath2", "Breath2L"),
+        ("WalkLg", "WalkLg"),
+        ("WalkSm", "WalkSm"),
+        ("RunLg", "RunLg"),
+        ("RunSm", "RunSm"),
+        ("DuckWlkL", "DuckWlkL"),
+        ("Taunt1", "Taunt1"),
+        ("Victory1", "Victory1"),
+        ("Flip", "Flip"),
+    ];
+    const SHARED_SEQS_3D: &[(&str, &str)] = &[
+        ("Taunt1", "Taunt1"),
+        ("WalkLg", "WalkLg"),
+        ("WalkSm", "WalkSm"),
+        ("StillLgFr", "StillLgFr"),
+        ("StillSmFr", "StillSmFr"),
+        ("RunLg", "RunLg"),
+        ("RunSm", "RunSm"),
+        ("Breath1", "Breath1L"),
+        ("Victory1", "Victory1"),
+    ];
+    let seq_table = if mesh_lower_is_boss {
+        SHARED_SEQS_3D
+    } else {
+        SHARED_SEQS_UV
+    };
+    let mut matched_pairs: Vec<(usize, usize, String)> = Vec::new();
+    for &(pc_n, psa_n) in seq_table {
+        if let (Some(pi), Some(si)) = (
+            character
+                .mesh
+                .morph_sequences
+                .iter()
+                .position(|s| s.name.eq_ignore_ascii_case(pc_n)),
+            ps2_anims
+                .iter()
+                .position(|a| a.name.eq_ignore_ascii_case(psa_n)),
+        ) {
+            matched_pairs.push((pi, si, format!("{pc_n}/{psa_n}")));
+            if matched_pairs.len() >= 6 {
+                break;
+            }
+        }
+    }
+    if matched_pairs.is_empty() {
+        return None;
+    }
+
+    let n_pc = character.mesh.vertices.len();
+    let n_ps2 = ps2_mesh.vertices.len();
+    let n_bones = ps2_mesh.skeleton.bones.len();
+    let ps2_rig = Rig::new(&ps2_mesh);
+    let g_bind = ps2_rig.globals_at(None, 0.0);
+
+    let sample_pc_frame = |pc_seq_idx: usize, frac: f32| -> Vec<V3> {
+        let seq = &character.mesh.morph_sequences[pc_seq_idx];
+        let nf = seq.num_frames.max(1) as usize;
+        let off = ((frac * (nf.saturating_sub(1)) as f32).round() as usize).min(nf - 1);
+        let frame_idx = seq.start_frame as usize + off;
+        let mut pts: Vec<V3> = character.mesh.vertices.iter().map(|v| v.position).collect();
+        if frame_idx > 0 {
+            if let Some(mt) = character.mesh.morph_targets.get(frame_idx - 1) {
+                if mt.position_deltas.len() == n_pc {
+                    for (p, d) in pts.iter_mut().zip(mt.position_deltas.iter()) {
+                        p[0] += d[0];
+                        p[1] += d[1];
+                        p[2] += d[2];
+                    }
+                }
+            }
+        }
+        pts
+    };
+
+    type Affine3 = ([[f32; 3]; 3], V3);
+    let pose_ps2_frame = |psa_seq_idx: usize, frac: f32| -> (Vec<V3>, Vec<Affine3>) {
+        let seq = &ps2_anims[psa_seq_idx];
+        let rate = if seq.rate > 0.0 { seq.rate } else { 30.0 };
+        let dur = (seq.num_frames.saturating_sub(1) as f32 / rate).max(0.0);
+        let t_sec = frac * dur;
+        let g_pose = ps2_rig.globals_at(Some(seq), t_sec);
+        let mut bm = Vec::with_capacity(n_bones);
+        for b in 0..n_bones {
+            let qd = qnorm(qmul(g_pose[b].q, qconj(g_bind[b].q)));
+            let r = quat_to_mat3(qd);
+            let t = sub(g_pose[b].t, mat3_mul_v3(&r, g_bind[b].t));
+            bm.push((r, t));
+        }
+        let mut posed = Vec::with_capacity(n_ps2);
+        for v in &ps2_mesh.vertices {
+            if v.influences.is_empty() {
+                posed.push(v.position);
+                continue;
+            }
+            let mut acc = [0.0f32; 3];
+            let mut wsum = 0.0f32;
+            for inf in &v.influences {
+                let bi = inf.bone as usize;
+                if bi < n_bones && inf.weight > 0.0 {
+                    let (r, t) = &bm[bi];
+                    let tp = add(mat3_mul_v3(r, v.position), *t);
+                    acc = add(acc, scale(tp, inf.weight));
+                    wsum += inf.weight;
+                }
+            }
+            posed.push(if wsum > 1e-5 {
+                scale(acc, 1.0 / wsum)
+            } else {
+                v.position
+            });
+        }
+        (posed, bm)
+    };
+
+    // 2. Sample primary shared pose (`StillSmFr[0]`) and find exact facing yaw
+    //    using UV + 3D cost so front/back symmetry NEVER flips 180 degrees!
+    let (pc0_seq, ps0_seq, ref matched_label) = matched_pairs[0];
+    let pc_posed0 = sample_pc_frame(pc0_seq, 0.0);
+    let (ps2_posed0, _bone_mats0) = pose_ps2_frame(ps0_seq, 0.0);
+
+    let (pc_min0, pc_max0) = bounds(&pc_posed0);
+    let (ps_min0, ps_max0) = bounds(&ps2_posed0);
+    let pc_h0 = (pc_max0[2] - pc_min0[2]).max(1e-3);
+    let ps_h = (ps_max0[2] - ps_min0[2]).max(1e-3);
+    let scl = ps_h / pc_h0;
+
+    let align_frame = |pc_f: &[V3], ps_f: &[V3], yaw_deg: f32| -> Vec<V3> {
+        let (pmn, _) = bounds(pc_f);
+        let (smn, _) = bounds(ps_f);
+        let mut pcx = 0.0f32;
+        let mut pcy = 0.0f32;
+        for p in pc_f {
+            pcx += p[0];
+            pcy += p[1];
+        }
+        pcx /= pc_f.len() as f32;
+        pcy /= pc_f.len() as f32;
+        let mut scx = 0.0f32;
+        let mut scy = 0.0f32;
+        for p in ps_f {
+            scx += p[0];
+            scy += p[1];
+        }
+        scx /= ps_f.len() as f32;
+        scy /= ps_f.len() as f32;
+        let (s, c) = yaw_deg.to_radians().sin_cos();
+        pc_f.iter()
+            .map(|p| {
+                let dx = (p[0] - pcx) * scl;
+                let dy = (p[1] - pcy) * scl;
+                let dz = (p[2] - pmn[2]) * scl;
+                [dx * c - dy * s + scx, dx * s + dy * c + scy, dz + smn[2]]
+            })
+            .collect()
+    };
+
+    let pc_slot = vertex_slots(&character.mesh);
+    let ps2_slot = vertex_slots(&ps2_mesh);
+    let mut ps2_by_slot: HashMap<i32, Vec<usize>> = HashMap::new();
+    for (qi, &sl) in ps2_slot.iter().enumerate() {
+        ps2_by_slot.entry(sl).or_default().push(qi);
+    }
+    let shared_uv_atlas = ps2_by_slot.len() >= 3 && !mesh_lower_is_boss;
+
+    // For single-atlas PS2 models like `ut_ps2_male_xan.PSK` whose UV atlas
+    // does NOT match PC `BossSkins.utx`, score yaw purely on 3D geometry across
+    // `StillSmFr` + a locomotion pose (so front/back never flips 180 deg!).
+    let extra_yaw_pair: Option<(Vec<V3>, Vec<V3>)> = if !shared_uv_atlas && matched_pairs.len() >= 2
+    {
+        let (pci1, psi1, _) = matched_pairs
+            .iter()
+            .find(|(_, _, lbl)| {
+                lbl.to_ascii_lowercase().contains("run")
+                    || lbl.to_ascii_lowercase().contains("walk")
+            })
+            .unwrap_or(&matched_pairs[1]);
+        Some((sample_pc_frame(*pci1, 0.25), pose_ps2_frame(*psi1, 0.25).0))
+    } else {
+        None
+    };
+
+    let yaw_uv_score = |yaw_deg: f32| -> f32 {
+        let pts = align_frame(&pc_posed0, &ps2_posed0, yaw_deg);
+        let mut ds: Vec<f32> = pts
+            .iter()
+            .enumerate()
+            .map(|(vi, &p)| {
+                let uv = character.mesh.vertices[vi].uv;
+                ps2_posed0
+                    .iter()
+                    .enumerate()
+                    .map(|(qi, &q)| {
+                        let d3 = len(sub(p, q)) / ps_h;
+                        if shared_uv_atlas {
+                            let quv = ps2_mesh.vertices[qi].uv;
+                            let duv = (uv[0] - quv[0]).hypot(uv[1] - quv[1]);
+                            d3 + 0.50 * duv
+                        } else {
+                            d3
+                        }
+                    })
+                    .fold(f32::INFINITY, f32::min)
+            })
+            .collect();
+        ds.sort_by(|a, b| a.total_cmp(b));
+        let mut score = ds[ds.len() / 2];
+        if let Some((ref pc1, ref ps1)) = extra_yaw_pair {
+            let pts1 = align_frame(pc1, ps1, yaw_deg);
+            let mut ds1: Vec<f32> = pts1
+                .iter()
+                .map(|&p| {
+                    ps1.iter()
+                        .map(|&q| len(sub(p, q)) / ps_h)
+                        .fold(f32::INFINITY, f32::min)
+                })
+                .collect();
+            ds1.sort_by(|a, b| a.total_cmp(b));
+            score += ds1[ds1.len() / 2];
+        }
+        score
+    };
+
+    let mut best_yaw = 0.0f32;
+    let mut best_score = f32::INFINITY;
+    for step in 0..24 {
+        let yaw = step as f32 * 15.0;
+        let sc = yaw_uv_score(yaw);
+        if sc < best_score {
+            best_score = sc;
+            best_yaw = yaw;
+        }
+    }
+    let coarse = best_yaw;
+    for delta in -15..=15 {
+        if delta == 0 {
+            continue;
+        }
+        let yaw = coarse + delta as f32;
+        let sc = yaw_uv_score(yaw);
+        if sc < best_score {
+            best_score = sc;
+            best_yaw = yaw;
+        }
+    }
+
+    // 3. Build multi-frame aligned trajectories ONLY across shared frames whose
+    //    posed 3D shape genuinely matches PS2, and gate the primary pose so a
+    //    wildly mismatched custom mesh cleanly falls back to standalone Biped!
+    let mut pc_frames: Vec<Vec<V3>> = Vec::new();
+    let mut ps2_frames: Vec<Vec<V3>> = Vec::new();
+    let frame_median_dist = |pca: &[V3], psf: &[V3]| -> f32 {
+        let mut ds: Vec<f32> = pca
+            .iter()
+            .map(|&p| {
+                psf.iter()
+                    .map(|&q| len(sub(p, q)))
+                    .fold(f32::INFINITY, f32::min)
+            })
+            .collect();
+        ds.sort_by(|a, b| a.total_cmp(b));
+        ds[ds.len() / 2]
+    };
+    let pc_aligned0 = align_frame(&pc_posed0, &ps2_posed0, best_yaw);
+    let best_med = frame_median_dist(&pc_aligned0, &ps2_posed0);
+    if !best_med.is_finite() || best_med > 0.14 * ps_h {
+        return None;
+    }
+    pc_frames.push(pc_aligned0);
+    ps2_frames.push(ps2_posed0.clone());
+
+    let frame_thresh = if shared_uv_atlas {
+        0.055 * ps_h
+    } else {
+        0.085 * ps_h
+    };
+    for &(pci, psi, _) in matched_pairs.iter().skip(1) {
+        for &ph in &[0.0f32, 0.5] {
+            let pcf = sample_pc_frame(pci, ph);
+            let (psf, _) = pose_ps2_frame(psi, ph);
+            let pca = align_frame(&pcf, &psf, best_yaw);
+            if frame_median_dist(&pca, &psf) <= frame_thresh {
+                pc_frames.push(pca);
+                ps2_frames.push(psf);
+            }
+        }
+    }
+    let pc_aligned = &pc_frames[0];
+
+    // Collapse PS2 leaf/prop bones for ultra-low-poly PC vertex meshes:
+    //   - `Finger*` / `Nub` / `Hand` -> `Forearm` (PC mitten hands have 3 tris)
+    //   - `Toe*` -> `Foot` (PC boots are rigid 3-tri blocks; bent toes create
+    //     a trailing "shark fin" behind the hip in `RunF`!)
+    //   - `Bone_L_shoulder` / `Bone_R_shoulder` -> `Bip01 L/R UpperArm` (PS2
+    //     pauldron prop bones are siblings of `UpperArm` under `Clavicle`, so
+    //     IK moving `UpperArm` tears the shoulder pad away from the bicep!)
+    // The full PS2 skeleton still retains every bone for UT2004 sockets.
+    let find_bone_ci = |needle: &str| -> Option<u32> {
+        let nl = needle.to_ascii_lowercase();
+        ps2_mesh
+            .skeleton
+            .bones
+            .iter()
+            .position(|b| b.name.to_ascii_lowercase() == nl)
+            .map(|i| i as u32)
+    };
+    let l_upper_idx = find_bone_ci("bip01 l upperarm");
+    let r_upper_idx = find_bone_ci("bip01 r upperarm");
+    let mut bone_collapse: Vec<u32> = (0..n_bones as u32).collect();
+    for (b, slot) in bone_collapse.iter_mut().enumerate() {
+        let nl = ps2_mesh.skeleton.bones[b].name.to_ascii_lowercase();
+        if nl.contains("l_shoulder") || nl.contains("l shoulder") {
+            if let Some(lu) = l_upper_idx {
+                *slot = lu;
+            }
+        } else if nl.contains("r_shoulder") || nl.contains("r shoulder") {
+            if let Some(ru) = r_upper_idx {
+                *slot = ru;
+            }
+        } else if nl.contains("toe") {
+            let mut cur = b;
+            while ps2_mesh.skeleton.bones[cur].parent >= 0 {
+                let p = ps2_mesh.skeleton.bones[cur].parent as usize;
+                if p == cur || p >= n_bones {
+                    break;
+                }
+                cur = p;
+                let pl = ps2_mesh.skeleton.bones[cur].name.to_ascii_lowercase();
+                if pl.contains("foot") || !pl.contains("toe") {
+                    *slot = cur as u32;
+                    break;
+                }
+            }
+        } else if nl.contains("finger") || nl.contains("nub") || nl.contains("hand") {
+            let mut cur = b;
+            while ps2_mesh.skeleton.bones[cur].parent >= 0 {
+                let p = ps2_mesh.skeleton.bones[cur].parent as usize;
+                if p == cur || p >= n_bones {
+                    break;
+                }
+                cur = p;
+                let pl = ps2_mesh.skeleton.bones[cur].name.to_ascii_lowercase();
+                if pl.contains("forearm")
+                    || (!pl.contains("finger") && !pl.contains("nub") && !pl.contains("hand"))
+                {
+                    *slot = cur as u32;
+                    break;
+                }
+            }
+        }
+    }
+
+    // 4. Weld coincident PC seam vertices (within 0.05 UU in frame 0) so
+    //    split-UV vertices at the exact same 3D corner ALWAYS share identical
+    //    weights & bind positions (zero seam tearing!).
+    let mut weld_of = vec![0usize; n_pc];
+    let mut weld_members: Vec<Vec<usize>> = Vec::new();
+    let mut weld_pos0: Vec<V3> = Vec::new();
+    for (vi, &p) in pc_aligned.iter().enumerate() {
+        if let Some((wi, _)) = weld_pos0
+            .iter()
+            .enumerate()
+            .find(|(_, &q)| len(sub(p, q)) < 0.05)
+        {
+            weld_of[vi] = wi;
+            weld_members[wi].push(vi);
+        } else {
+            let wi = weld_pos0.len();
+            weld_of[vi] = wi;
+            weld_pos0.push(p);
+            weld_members.push(vec![vi]);
+        }
+    }
+
+    // 5. Auto-map each PC material slot to its matching PS2 slot via posed 3D + UV cost.
+    let mut pc_to_ps2_slot: HashMap<i32, i32> = HashMap::new();
+    let mut unique_pc_slots: Vec<i32> = pc_slot.clone();
+    unique_pc_slots.sort_unstable();
+    unique_pc_slots.dedup();
+    for &sl_pc in &unique_pc_slots {
+        let pc_idxs: Vec<usize> = pc_slot
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &s)| (s == sl_pc).then_some(i))
+            .collect();
+        if pc_idxs.is_empty() {
+            continue;
+        }
+        let mut best_sl = sl_pc;
+        let mut best_s = f32::INFINITY;
+        for (&sl_ps2, q_idxs) in &ps2_by_slot {
+            if q_idxs.is_empty() {
+                continue;
+            }
+            let mut costs: Vec<f32> = pc_idxs
+                .iter()
+                .map(|&vi| {
+                    let p = pc_aligned[vi];
+                    let uv = character.mesh.vertices[vi].uv;
+                    q_idxs
+                        .iter()
+                        .map(|&qi| {
+                            let d3 = len(sub(p, ps2_posed0[qi])) / ps_h;
+                            let quv = ps2_mesh.vertices[qi].uv;
+                            let duv = (uv[0] - quv[0]).hypot(uv[1] - quv[1]);
+                            d3 + 0.35 * duv
+                        })
+                        .fold(f32::INFINITY, f32::min)
+                })
+                .collect();
+            costs.sort_by(|a, b| a.total_cmp(b));
+            let med = costs[costs.len() / 2];
+            if med < best_s {
+                best_s = med;
+                best_sl = sl_ps2;
+            }
+        }
+        pc_to_ps2_slot.insert(sl_pc, best_sl);
+    }
+
+    // 6. Transfer Epic's artist-authored PS2 skin weights AND PS2 bind-pose
+    //    surface points per WELDED 3D vertex!
+    //    - When PC & PS2 share the exact 4-slot UV atlas (`ps2_by_slot.len() >= 3`:
+    //      Soldier, SGirl, Commando, FCommando), perform exact **2D UV-triangle
+    //      barycentric correspondence** (with 3D multi-frame + Left/Right
+    //      hemisphere tie-breaker for mirrored arm/leg UVs). Every matched PC
+    //      body vertex lands at its exact barycentric position on PS2's upright
+    //      bind surface (0 deg elbow lift, 0 deg hunch, 0 deg arm droop!), while
+    //      PC-only geometry (`duv >= 0.03`, e.g. Commando antenna / SGirl ponytail)
+    //      rides rigidly via per-bone Horn Procrustes!
+    //    - When PS2 has a single repacked atlas (`ut_ps2_male_xan` for Boss),
+    //      match via multi-frame 3D trajectory + L/R hemisphere guard + per-bone
+    //      Horn Procrustes (with 1-ring joint anchoring so limb cylinders never drift).
+    let bone_side: Vec<i8> = ps2_mesh
+        .skeleton
+        .bones
+        .iter()
+        .map(|b| {
+            let nl = b.name.to_ascii_lowercase();
+            if nl.contains(" l ") || nl.contains("_l_") {
+                -1
+            } else if nl.contains(" r ") || nl.contains("_r_") {
+                1
+            } else {
+                0
+            }
+        })
+        .collect();
+    // PS2 bind X sign for left vs right side (in PS2 space Left is +X, Right is -X).
+    let ps2_mid_x = {
+        let mut sx = 0.0f32;
+        for v in &ps2_mesh.vertices {
+            sx += v.position[0];
+        }
+        sx / n_ps2.max(1) as f32
+    };
+    let ps2_l_sign: f32 = {
+        let mut s = 0.0f32;
+        for (b, &sd) in bone_side.iter().enumerate() {
+            if sd == -1 {
+                s += g_bind[b].t[0] - ps2_mid_x;
+            } else if sd == 1 {
+                s -= g_bind[b].t[0] - ps2_mid_x;
+            }
+        }
+        if s >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        }
+    };
+    let ps2_vert_side: Vec<i8> = ps2_mesh
+        .vertices
+        .iter()
+        .map(|v| {
+            v.influences
+                .iter()
+                .max_by(|a, b| a.weight.total_cmp(&b.weight))
+                .and_then(|i| bone_side.get(i.bone as usize).copied())
+                .unwrap_or(0)
+        })
+        .collect();
+
+    // Group PS2 triangles by material slot for exact barycentric UV lookup.
+    let mut ps2_tris_by_slot: HashMap<i32, Vec<[usize; 3]>> = HashMap::new();
+    for sec in &ps2_mesh.sections {
+        let sl = sec.material_index;
+        let start = sec.first_index as usize;
+        let end = (start + sec.index_count as usize).min(ps2_mesh.indices.len());
+        for tri in ps2_mesh.indices[start..end].as_chunks::<3>().0 {
+            let q = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+            if q[0] < n_ps2 && q[1] < n_ps2 && q[2] < n_ps2 {
+                ps2_tris_by_slot.entry(sl).or_default().push(q);
+            }
+        }
+    }
+
+    let all_ps2: Vec<usize> = (0..n_ps2).collect();
+    let n_fr = pc_frames.len().max(1) as f32;
+    let nw = weld_members.len();
+    let mut weld_infs: Vec<Vec<IrInfluence>> = Vec::with_capacity(nw);
+    let mut weld_target_bind: Vec<V3> = Vec::with_capacity(nw);
+    let mut weld_target_bone: Vec<usize> = Vec::with_capacity(nw);
+    let mut weld_target_raw_bone: Vec<usize> = Vec::with_capacity(nw);
+    let mut weld_uv_dist: Vec<f32> = Vec::with_capacity(nw);
+    let mut weld_match_err: Vec<f32> = Vec::with_capacity(nw);
+
+    for members in &weld_members {
+        let rep = members[0];
+        // Average lateral coordinate across locomotion/neutral frames (skipping
+        // `StillSmFr[0]` when other matched frames exist, since hands cross near
+        // the centerline in `StillSmFr[0]`) -> rock-solid L/R side even for Boss!
+        let side_frames = if pc_frames.len() > 1 {
+            &pc_frames[1..]
+        } else {
+            &pc_frames[..]
+        };
+        let avg_x: f32 =
+            side_frames.iter().map(|f| f[rep][0]).sum::<f32>() / side_frames.len().max(1) as f32;
+        let lat = (avg_x - ps2_mid_x) * ps2_l_sign;
+        let side_thresh = if shared_uv_atlas {
+            0.04 * ps_h
+        } else {
+            0.015 * ps_h
+        };
+        let pc_side: i8 = if lat > side_thresh {
+            -1 // Left
+        } else if lat < -side_thresh {
+            1 // Right
+        } else {
+            0
+        };
+
+        if shared_uv_atlas {
+            // Exact 2D UV-triangle barycentric correspondence on mapped material slots!
+            let mut best_cost = f32::INFINITY;
+            let mut best_duv = f32::INFINITY;
+            let mut best_tri = [0usize; 3];
+            let mut best_bary = [1.0f32, 0.0, 0.0];
+
+            for &vi in members {
+                let uv = character.mesh.vertices[vi].uv;
+                let mapped_sl = pc_to_ps2_slot.get(&pc_slot[vi]).copied().unwrap_or(0);
+                let Some(tris) = ps2_tris_by_slot.get(&mapped_sl) else {
+                    continue;
+                };
+                for &t in tris {
+                    let (bary, duv2) = closest_pt_uv_tri(
+                        uv,
+                        ps2_mesh.vertices[t[0]].uv,
+                        ps2_mesh.vertices[t[1]].uv,
+                        ps2_mesh.vertices[t[2]].uv,
+                    );
+                    let duv = duv2.sqrt();
+                    if duv > best_cost {
+                        continue;
+                    }
+                    let mut d_sum = 0.0f32;
+                    for k in 0..pc_frames.len() {
+                        let q_pos = add(
+                            add(
+                                scale(ps2_frames[k][t[0]], bary[0]),
+                                scale(ps2_frames[k][t[1]], bary[1]),
+                            ),
+                            scale(ps2_frames[k][t[2]], bary[2]),
+                        );
+                        d_sum += len(sub(pc_frames[k][rep], q_pos)) / ps_h;
+                    }
+                    let d_traj = d_sum / n_fr;
+                    // Majority side of this PS2 triangle
+                    let ts_sum = ps2_vert_side[t[0]] + ps2_vert_side[t[1]] + ps2_vert_side[t[2]];
+                    let ts = ts_sum.signum();
+                    let side_pen = if pc_side != 0 && ts != 0 && pc_side != ts {
+                        0.35
+                    } else {
+                        0.0
+                    };
+                    let cost = duv + 0.55 * d_traj + side_pen;
+                    if cost.is_finite() && cost < best_cost {
+                        best_cost = cost;
+                        best_duv = duv;
+                        best_tri = t;
+                        best_bary = bary;
+                    }
+                }
+            }
+
+            // If no mapped-slot triangle matched (e.g. empty slot), fall back
+            // to nearest PS2 vertex in 3D instead of defaulting to vertex 0.
+            if !best_cost.is_finite() {
+                if let Some((qi, d3)) = all_ps2
+                    .iter()
+                    .map(|&qi| (qi, len(sub(pc_frames[0][rep], ps2_frames[0][qi])) / ps_h))
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                {
+                    best_tri = [qi, qi, qi];
+                    best_bary = [1.0, 0.0, 0.0];
+                    best_duv = 1.0;
+                    best_cost = d3;
+                }
+            }
+
+            let tgt_bind = add(
+                add(
+                    scale(ps2_mesh.vertices[best_tri[0]].position, best_bary[0]),
+                    scale(ps2_mesh.vertices[best_tri[1]].position, best_bary[1]),
+                ),
+                scale(ps2_mesh.vertices[best_tri[2]].position, best_bary[2]),
+            );
+            let mut bone_w: HashMap<u32, f32> = HashMap::new();
+            let mut raw_bone_w: HashMap<u32, f32> = HashMap::new();
+            for j in 0..3 {
+                let bj = best_bary[j];
+                if bj <= 1e-6 {
+                    continue;
+                }
+                for inf in &ps2_mesh.vertices[best_tri[j]].influences {
+                    if (inf.bone as usize) < n_bones && inf.weight > 0.0 {
+                        *raw_bone_w.entry(inf.bone).or_insert(0.0) += bj * inf.weight;
+                        let mapped_bone = bone_collapse[inf.bone as usize];
+                        *bone_w.entry(mapped_bone).or_insert(0.0) += bj * inf.weight;
+                    }
+                }
+            }
+            let raw_dom_b = raw_bone_w
+                .into_iter()
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(b, _)| b as usize)
+                .unwrap_or(0);
+            let mut infs: Vec<IrInfluence> = bone_w
+                .into_iter()
+                .map(|(bone, weight)| IrInfluence { bone, weight })
+                .collect();
+            infs.sort_by(|a, b| b.weight.total_cmp(&a.weight));
+            infs.truncate(4);
+            let sum: f32 = infs.iter().map(|i| i.weight).sum();
+            if sum > 1e-6 {
+                for i in &mut infs {
+                    i.weight /= sum;
+                }
+            } else {
+                infs = vec![IrInfluence {
+                    bone: 0,
+                    weight: 1.0,
+                }];
+            }
+            let dom_b = infs[0].bone as usize;
+            weld_infs.push(infs);
+            weld_target_bind.push(tgt_bind);
+            weld_target_bone.push(dom_b);
+            weld_target_raw_bone.push(raw_dom_b);
+            weld_uv_dist.push(best_duv);
+            weld_match_err.push(best_cost);
+        } else {
+            // Single-atlas PS2 model (e.g. Xan/Boss): multi-frame 3D trajectory
+            // across StillSmFr + Walk/Run/Taunt naturally separates L vs R limbs
+            // (never force bind-pose `pc_side`, which mislabels cross-chest hands!).
+            let mut scored: Vec<(f32, usize)> = all_ps2
+                .iter()
+                .map(|&qi| {
+                    let mut d_sum = 0.0f32;
+                    for k in 0..pc_frames.len() {
+                        d_sum += len(sub(pc_frames[k][rep], ps2_frames[k][qi])) / ps_h;
+                    }
+                    let d_traj = d_sum / n_fr;
+                    (d_traj, qi)
+                })
+                .collect();
+            scored.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+            let best_cost = scored.first().map(|x| x.0).unwrap_or(1.0);
+            let raw_dom_b = scored
+                .first()
+                .and_then(|&(_, qi)| {
+                    ps2_mesh.vertices[qi]
+                        .influences
+                        .iter()
+                        .max_by(|a, b| a.weight.total_cmp(&b.weight))
+                        .map(|i| i.bone as usize)
+                })
+                .unwrap_or(0);
+            let mut bone_w: HashMap<u32, f32> = HashMap::new();
+            let mut tgt_acc = [0.0f32; 3];
+            let mut tgt_w = 0.0f32;
+            let take_k = 3.min(scored.len());
+            for &(c, qi) in scored.iter().take(take_k) {
+                let kw = 1.0 / (c + 0.005).powi(2);
+                tgt_acc = add(tgt_acc, scale(ps2_mesh.vertices[qi].position, kw));
+                tgt_w += kw;
+                for inf in &ps2_mesh.vertices[qi].influences {
+                    if (inf.bone as usize) < n_bones && inf.weight > 0.0 {
+                        let mapped_bone = bone_collapse[inf.bone as usize];
+                        *bone_w.entry(mapped_bone).or_insert(0.0) += kw * inf.weight;
+                    }
+                }
+            }
+            let mut infs: Vec<IrInfluence> = bone_w
+                .into_iter()
+                .map(|(bone, weight)| IrInfluence { bone, weight })
+                .collect();
+            infs.sort_by(|a, b| b.weight.total_cmp(&a.weight));
+            infs.truncate(4);
+            let sum: f32 = infs.iter().map(|i| i.weight).sum();
+            if sum > 1e-6 {
+                for i in &mut infs {
+                    i.weight /= sum;
+                }
+            } else {
+                infs = vec![IrInfluence {
+                    bone: 0,
+                    weight: 1.0,
+                }];
+            }
+            let tgt_bind = if tgt_w > 1e-6 {
+                scale(tgt_acc, 1.0 / tgt_w)
+            } else {
+                ps2_mesh.vertices[0].position
+            };
+            let dom_b = infs[0].bone as usize;
+            weld_infs.push(infs);
+            weld_target_bind.push(tgt_bind);
+            weld_target_bone.push(dom_b);
+            weld_target_raw_bone.push(raw_dom_b);
+            weld_uv_dist.push(1.0); // Force Procrustes for single-atlas Boss
+            weld_match_err.push(best_cost);
+        }
+    }
+
+    // 7. Skeleton-tree adjacency cleanup + Per-Bone Horn Rigid Procrustes!
+    //    First clean any tiny cross-limb islands (`tree_dist >= 4` or L-vs-R),
+    //    then fit an exact `SO(3)` rigid transform `(R_b, t_b)` for each bone
+    //    mapping `weld_pos0[u] -> weld_target_bind[u]` directly into the
+    //    upright PS2 bind pose — ZERO hunch, ZERO `LBS^-1` pose mismatch, and
+    //    100% rigid preservation of original PC mesh geometry!
+    let mut skel_adj: Vec<Vec<usize>> = vec![Vec::new(); n_bones];
+    for (b, bone) in ps2_mesh.skeleton.bones.iter().enumerate() {
+        if bone.parent >= 0 && (bone.parent as usize) < n_bones && bone.parent as usize != b {
+            let p = bone.parent as usize;
+            skel_adj[b].push(p);
+            skel_adj[p].push(b);
+        }
+    }
+    let mut bone_dist = vec![vec![99usize; n_bones]; n_bones];
+    for (src, dist_row) in bone_dist.iter_mut().enumerate() {
+        dist_row[src] = 0;
+        let mut q = VecDeque::new();
+        q.push_back(src);
+        while let Some(u) = q.pop_front() {
+            let nd = dist_row[u] + 1;
+            for &nb in &skel_adj[u] {
+                if nd < dist_row[nb] {
+                    dist_row[nb] = nd;
+                    q.push_back(nb);
+                }
+            }
+        }
+    }
+
+    let mut w_adj: Vec<Vec<(usize, f32)>> = vec![Vec::new(); nw];
+    for tri in character.mesh.indices.as_chunks::<3>().0 {
+        let a = weld_of[tri[0] as usize];
+        let b = weld_of[tri[1] as usize];
+        let c = weld_of[tri[2] as usize];
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            if u != v && !w_adj[u].iter().any(|&(nb, _)| nb == v) {
+                let d0 = len(sub(weld_pos0[u], weld_pos0[v]));
+                w_adj[u].push((v, d0));
+                w_adj[v].push((u, d0));
+            }
+        }
+    }
+
+    let is_incompat = |b1: usize, b2: usize| -> bool {
+        let opp_side = bone_side[b1] != 0 && bone_side[b2] != 0 && bone_side[b1] != bone_side[b2];
+        bone_dist[b1][b2] >= 4 || opp_side
+    };
+
+    // Pass A: Heal tiny incompatible bone-island clusters (<= 8 verts).
+    for _ in 0..4 {
+        let dom_bone: Vec<usize> = weld_infs
+            .iter()
+            .map(|infs| infs.first().map(|i| i.bone as usize).unwrap_or(0))
+            .collect();
+        let mut visited = vec![false; nw];
+        let mut changed = false;
+        for start in 0..nw {
+            if visited[start] {
+                continue;
+            }
+            let b0 = dom_bone[start];
+            let mut comp = Vec::new();
+            let mut q = VecDeque::new();
+            visited[start] = true;
+            q.push_back(start);
+            while let Some(u) = q.pop_front() {
+                comp.push(u);
+                for &(nb, _) in &w_adj[u] {
+                    if !visited[nb]
+                        && !is_incompat(dom_bone[nb], b0)
+                        && bone_dist[dom_bone[nb]][b0] <= 1
+                    {
+                        visited[nb] = true;
+                        q.push_back(nb);
+                    }
+                }
+            }
+            if comp.len() > 8 {
+                continue;
+            }
+            let comp_set: HashSet<usize> = comp.iter().copied().collect();
+            let mut boundary_nbs: Vec<usize> = Vec::new();
+            for &u in &comp {
+                for &(nb, _) in &w_adj[u] {
+                    if !comp_set.contains(&nb) {
+                        boundary_nbs.push(nb);
+                    }
+                }
+            }
+            if boundary_nbs.is_empty()
+                || !boundary_nbs.iter().any(|&nb| is_incompat(dom_bone[nb], b0))
+            {
+                continue;
+            }
+            // Pick majority boundary neighbor.
+            if let Some(&nb_best) = boundary_nbs.iter().max_by_key(|&&nb| {
+                let bn = dom_bone[nb];
+                boundary_nbs.iter().filter(|&&m| dom_bone[m] == bn).count()
+            }) {
+                let new_infs = weld_infs[nb_best].clone();
+                for &u in &comp {
+                    weld_infs[u] = new_infs.clone();
+                }
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Solve per-bone Horn rigid Procrustes `(R_b, t_b)`: `weld_pos0 -> weld_target_bind`!
+    // Give 3x weight to vertices whose UN-COLLAPSED PS2 bone equals `b` while
+    // retaining collapsed neighbors so thin cylinders (`FCommando` arms) never
+    // become under-constrained!
+    let mut bone_procrustes: Vec<Option<Affine3>> = vec![None; n_bones];
+    for (b, slot) in bone_procrustes.iter_mut().enumerate() {
+        let mut pairs: Vec<(V3, V3, f32)> = Vec::new();
+        for u in 0..nw {
+            if weld_target_bone[u] != b {
+                continue;
+            }
+            if let Some(inf) = weld_infs[u].iter().find(|i| i.bone as usize == b) {
+                if inf.weight >= 0.30 {
+                    let conf = 1.0 / (weld_match_err[u] + 0.02).powi(2);
+                    let raw_boost = if weld_target_raw_bone[u] == b {
+                        3.0
+                    } else {
+                        1.0
+                    };
+                    pairs.push((
+                        weld_pos0[u],
+                        weld_target_bind[u],
+                        inf.weight * conf * raw_boost,
+                    ));
+                }
+            }
+        }
+        if pairs.len() >= 4 {
+            *slot = fit_rigid_horn(&pairs);
+        }
+    }
+    // Global fallback rigid transform (for any tiny bone whose whole ancestor chain had < 4 verts).
+    let global_pairs: Vec<(V3, V3, f32)> = (0..nw)
+        .map(|u| {
+            let conf = 1.0 / (weld_match_err[u] + 0.02).powi(2);
+            (weld_pos0[u], weld_target_bind[u], conf)
+        })
+        .collect();
+    let fallback_rt: Affine3 = fit_rigid_horn(&global_pairs).unwrap_or((
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        [0.0, 0.0, 0.0],
+    ));
+    let mut bone_rt: Vec<Affine3> = Vec::with_capacity(n_bones);
+    for b in 0..n_bones {
+        if let Some(rt) = bone_procrustes[b] {
+            bone_rt.push(rt);
+        } else {
+            let mut cur = b;
+            let mut found = None;
+            while ps2_mesh.skeleton.bones[cur].parent >= 0 {
+                let p = ps2_mesh.skeleton.bones[cur].parent as usize;
+                if p == cur || p >= n_bones {
+                    break;
+                }
+                cur = p;
+                if let Some(rt) = bone_procrustes[cur] {
+                    found = Some(rt);
+                    break;
+                }
+            }
+            bone_rt.push(found.unwrap_or(fallback_rt));
+        }
+    }
+
+    let apply_procrustes = |p0: V3, infs: &[IrInfluence]| -> V3 {
+        let mut acc = [0.0f32; 3];
+        for inf in infs {
+            let (rb, tb) = &bone_rt[inf.bone as usize];
+            let tp = add(mat3_mul_v3(rb, p0), *tb);
+            acc = add(acc, scale(tp, inf.weight));
+        }
+        acc
+    };
+
+    let mut weld_bind: Vec<V3> = (0..nw)
+        .map(|u| {
+            let p_proc = apply_procrustes(weld_pos0[u], &weld_infs[u]);
+            // On shared-UV-atlas characters (`Soldier`, `SGirl`, `Commando`,
+            // `FCommando`), vertices with an exact UV-triangle match (`duv < 0.035`)
+            // sit directly on PS2's upright barycentric bind surface (eliminating
+            // ANY 1D cylinder drift on Male/Female UpperArm/Forearm!), while PC-only
+            // extras (`duv >= 0.035`, e.g. Commando antenna / SGirl ponytail) ride
+            // rigidly via Horn Procrustes!
+            if shared_uv_atlas
+                && weld_uv_dist[u] < 0.035
+                && weld_target_bone[u] == weld_infs[u][0].bone as usize
+            {
+                let alpha = (1.0 - (weld_uv_dist[u] / 0.035)).clamp(0.0, 1.0);
+                let alpha = alpha * alpha * (3.0 - 2.0 * alpha); // smoothstep
+                add(
+                    scale(weld_target_bind[u], alpha),
+                    scale(p_proc, 1.0 - alpha),
+                )
+            } else {
+                p_proc
+            }
+        })
+        .collect();
+
+    // Pass B: Per-vertex edge-stretch & skeleton-incompatibility cleanup
+    //         using the exact Horn Procrustes bone transforms!
+    for _ in 0..6 {
+        let mut changed = false;
+        for u in 0..nw {
+            if w_adj[u].is_empty() {
+                continue;
+            }
+            let b_u = weld_infs[u].first().map(|i| i.bone as usize).unwrap_or(0);
+            let edge_err = |pos_u: V3, bone_u: usize| -> (f32, bool) {
+                let mut sum_err = 0.0f32;
+                let mut bad = false;
+                for &(nb, d0) in &w_adj[u] {
+                    let d1 = len(sub(pos_u, weld_bind[nb]));
+                    let b_nb = weld_infs[nb].first().map(|i| i.bone as usize).unwrap_or(0);
+                    let inc = is_incompat(bone_u, b_nb);
+                    sum_err += (d1 - d0).abs()
+                        + if inc {
+                            15.0 * bone_dist[bone_u][b_nb].max(4) as f32
+                        } else {
+                            0.0
+                        };
+                    if d1 > (d0 * 1.50).max(d0 + 5.0) || inc {
+                        bad = true;
+                    }
+                }
+                (sum_err, bad)
+            };
+            let (cur_err, is_bad) = edge_err(weld_bind[u], b_u);
+            if !is_bad {
+                continue;
+            }
+            let mut best_err = cur_err;
+            let mut best_cand: Option<(Vec<IrInfluence>, V3)> = None;
+            for &(nb, _) in &w_adj[u] {
+                let cand_infs = &weld_infs[nb];
+                let b_c = cand_infs.first().map(|i| i.bone as usize).unwrap_or(0);
+                let cand_pos = apply_procrustes(weld_pos0[u], cand_infs);
+                let (e, _) = edge_err(cand_pos, b_c);
+                if e + 0.5 < best_err {
+                    best_err = e;
+                    best_cand = Some((cand_infs.clone(), cand_pos));
+                }
+            }
+            if let Some((ci, cp)) = best_cand {
+                weld_infs[u] = ci;
+                weld_bind[u] = cp;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    for (vi, &wi) in weld_of.iter().enumerate() {
+        character.mesh.vertices[vi].position = weld_bind[wi];
+        character.mesh.vertices[vi].influences = weld_infs[wi].clone();
+    }
+
+    character.mesh.morph_targets.clear();
+    character.mesh.morph_sequences.clear();
+    character.mesh.legacy_placement = None;
+    character.skeleton = ps2_mesh.skeleton;
+    character.sync_mesh_skeleton();
+    character.animations = ps2_anims;
+    character.mesh.ensure_smooth_normals();
+
+    Some(format!(
+        "transferred PS2 UT99 skeleton & artist weights from `{psk_stem}` via {} shared poses (primary `{matched_label}`, yaw {best_yaw:.0} deg, median fit {:.1}% H, {} sequences)",
+        pc_frames.len(),
+        (best_med / ps_h) * 100.0,
+        character.animations.len()
+    ))
+}
+
+fn vertex_slots(mesh: &crate::ir::IrSkeletalMesh) -> Vec<i32> {
+    let mut slots = vec![0i32; mesh.vertices.len()];
+    for sec in &mesh.sections {
+        let start = sec.first_index as usize;
+        let end = (start + sec.index_count as usize).min(mesh.indices.len());
+        for &idx in &mesh.indices[start..end] {
+            if let Some(s) = slots.get_mut(idx as usize) {
+                *s = sec.material_index;
+            }
+        }
+    }
+    slots
+}
+
 /// Load Epic's native PS2 UT99 skeletal ActorX `.psk` (+ `.psa` & UT99 `.utx` skins).
 fn load_ut99_ps2_psk_source(
     source_path: &Path,
@@ -1967,7 +3920,8 @@ fn load_ut99_ps2_psk_source(
         let Ok(pkg) = Package::parse(&bytes) else {
             continue;
         };
-        // Find the first 4-part UT99 skin prefix (`<base>1`..`<base>4*`, e.g. `blkt`).
+        // Find the first 4-part (or 3-part, e.g. FCommandoSkins `daco1/daco2/daco4`)
+        // UT99 skin prefix in the `.utx`.
         let mut tex_names: Vec<(usize, String)> = pkg
             .exports
             .iter()
@@ -1976,27 +3930,31 @@ fn load_ut99_ps2_psk_source(
             .map(|(i, e)| (i, e.object_name.clone()))
             .collect();
         tex_names.sort_by(|a, b| a.1.cmp(&b.1));
-        let base_opt = tex_names.iter().find_map(|(_, nm)| {
-            let low = nm.to_ascii_lowercase();
-            let base = low.strip_suffix('1')?;
-            if base.len() < 3 || base.contains('_') {
-                return None;
-            }
-            let has2 = tex_names
-                .iter()
-                .any(|(_, x)| x.eq_ignore_ascii_case(&format!("{base}2")));
-            let has3 = tex_names
-                .iter()
-                .any(|(_, x)| x.eq_ignore_ascii_case(&format!("{base}3")));
-            let has4 = tex_names
-                .iter()
-                .any(|(_, x)| x.to_ascii_lowercase().starts_with(&format!("{base}4")));
-            (has2 && has3 && has4).then(|| base.to_string())
-        });
+        let find_base = |require_slot3: bool| -> Option<String> {
+            tex_names.iter().find_map(|(_, nm)| {
+                let low = nm.to_ascii_lowercase();
+                let base = low.strip_suffix('1')?;
+                if base.len() < 3 || base.contains('_') {
+                    return None;
+                }
+                let has2 = tex_names
+                    .iter()
+                    .any(|(_, x)| x.eq_ignore_ascii_case(&format!("{base}2")));
+                let has3 = tex_names
+                    .iter()
+                    .any(|(_, x)| x.eq_ignore_ascii_case(&format!("{base}3")));
+                let has4 = tex_names
+                    .iter()
+                    .any(|(_, x)| x.to_ascii_lowercase().starts_with(&format!("{base}4")));
+                (has2 && has4 && (!require_slot3 || has3)).then(|| base.to_string())
+            })
+        };
+        let base_opt = find_base(true).or_else(|| find_base(false));
         if let Some(base) = base_opt {
             for slot in 0..n_slots {
                 let target_num = slot + 1;
                 let exact = format!("{base}{target_num}");
+                let fallback1 = format!("{base}1");
                 let exp_idx = tex_names
                     .iter()
                     .find(|(_, x)| x.eq_ignore_ascii_case(&exact))
@@ -2004,6 +3962,13 @@ fn load_ut99_ps2_psk_source(
                         tex_names
                             .iter()
                             .find(|(_, x)| x.to_ascii_lowercase().starts_with(&exact))
+                    })
+                    .or_else(|| {
+                        // 3-part UT99 skins (e.g. FCommandoSkins `daco1/2/4`) omit `<base>3`;
+                        // reuse `<base>1` for arms/upper-body slot 2.
+                        tex_names
+                            .iter()
+                            .find(|(_, x)| x.eq_ignore_ascii_case(&fallback1))
                     })
                     .map(|&(i, _)| i);
                 if let Some(ei) = exp_idx {

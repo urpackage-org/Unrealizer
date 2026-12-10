@@ -127,6 +127,9 @@ fn solve_two_bone_ik_opts(
 
     let min_reach = (l1 - l2).abs() + 1e-3 * (l1 + l2);
     let max_reach = (l1 + l2) * 0.998;
+    if !(min_reach < max_reach && raw_d.is_finite()) {
+        return len(sub(c, target_pawn));
+    }
     let d = raw_d.clamp(min_reach, max_reach);
     let t_clamped = add(a, scale(u, d));
 
@@ -314,23 +317,32 @@ pub fn synthesize_vehicle_driving(
             let leg_len = (len(sub(knee_pos, hip_pos)) + len(sub(foot_pos, knee_pos))).max(20.0);
             // Symmetric pedal target: forward ~0.62*L, downward ~0.50*L, slight outward stance
             // so knees sit cleanly bent AND comfortably below chest/hand level even on hunched rigs.
-            let mut rel = add(
-                add(
-                    scale(seat_fwd_hint, 0.62 * leg_len),
-                    scale(side_axis, lat_sign * (0.09 * leg_len)),
+            // Prefer the stock seated foot (height-scaled, pelvis-relative) so feet land
+            // on UT2004's own pedal spot; fall back to the generic pedal target.
+            let mut rel = match map_from_pelvis(foot_role) {
+                Some(stock_foot) => sub(stock_foot, hip_pos),
+                None => add(
+                    add(
+                        scale(seat_fwd_hint, 0.62 * leg_len),
+                        scale(side_axis, lat_sign * (0.09 * leg_len)),
+                    ),
+                    [0.0, 0.0, -0.50 * leg_len],
                 ),
-                [0.0, 0.0, -0.50 * leg_len],
-            );
+            };
             let max_seated_reach = 0.88 * leg_len;
             let d = len(rel);
             if d > max_seated_reach {
                 rel = scale(rel, max_seated_reach / d);
             }
             let foot_target = add(hip_pos, rel);
-            let pole = add(
-                add(scale(seat_fwd_hint, 14.0), scale(side_axis, lat_sign * 4.0)),
-                [0.0, 0.0, 1.0],
-            );
+            // Bend toward the stock seated knee (direction from the hip-foot midpoint).
+            let pole = match map_from_pelvis(knee_role) {
+                Some(stock_knee) => sub(stock_knee, scale(add(hip_pos, foot_target), 0.5)),
+                None => add(
+                    add(scale(seat_fwd_hint, 14.0), scale(side_axis, lat_sign * 4.0)),
+                    [0.0, 0.0, 1.0],
+                ),
+            };
             solve_two_bone_ik_in_place(subject_rig, &mut locals, u, m, e, foot_target, pole);
             let sg_after = fk(&subject_rig.parents, &locals);
             max_knee_z = max_knee_z.max(subject_rig.bone_pawn(&sg_after, m)[2]);

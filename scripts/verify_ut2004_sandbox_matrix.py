@@ -13,6 +13,7 @@ isolated symlinked UT2004 sandbox — never writing into a live Steam install:
 from __future__ import annotations
 
 import argparse
+import tempfile
 import json
 import os
 import shutil
@@ -29,7 +30,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 PROBE_UC_TEMPLATE = r"""class UnrealizerPortProbe extends Mutator;
 
-var string Targets[8];
+var string Targets[16];
 var int TargetCount;
 var bool bRan;
 
@@ -559,6 +560,27 @@ def run_engine_soak(sandbox: Path, display_names: list[str]) -> dict[str, Any]:
     }
 
 
+def ut99_roster_cases() -> list[dict[str, Any]]:
+    ut99 = STEAM_COMMON / "Unreal Tournament"
+    if not (ut99 / "System/BotPack.u").is_file():
+        return []
+    cases = []
+    for asset in ("SGirl", "Commando", "FCommando", "Boss"):
+        skins = ut99 / f"Textures/{asset}Skins.utx"
+        cases.append(
+            {
+                "label": f"UT99 {asset}",
+                "name": f"UT99{asset}SB",
+                "from": "ut99",
+                "source": ut99 / "System/BotPack.u",
+                "asset": asset,
+                "skins": [skins] if skins.is_file() else [],
+                "anim_pkgs": [],
+            }
+        )
+    return cases
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--bin", default=None, help="Path to unrealizer binary")
@@ -566,18 +588,25 @@ def main() -> int:
     ap.add_argument(
         "--sandbox",
         type=Path,
-        default=Path.home() / ".hermes/cache/scratch/ut2004_full_matrix_sb",
+        default=Path(tempfile.gettempdir()) / "unrealizer_ut2004_matrix_sb",
     )
     ap.add_argument(
         "--render-out",
         type=Path,
-        default=Path.home() / ".hermes/cache/scratch/ut2004_full_matrix_renders",
+        default=Path(tempfile.gettempdir()) / "unrealizer_ut2004_matrix_renders",
     )
     ap.add_argument("--keep-sandbox", action="store_true")
+    ap.add_argument(
+        "--ut99-roster",
+        action="store_true",
+        help="Also port the PC UT99 SGirl, Commando, FCommando and Boss meshes",
+    )
     args = ap.parse_args()
 
     bin_path = find_unrealizer_bin(args.bin)
     cases = default_cases()
+    if args.ut99_roster:
+        cases += ut99_roster_cases()
     if not cases:
         raise SystemExit("No test character assets found on this machine.")
 

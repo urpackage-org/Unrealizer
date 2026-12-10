@@ -66,8 +66,11 @@ UT3 custom characters often split into parts that each carry their own material 
 
 ```sh
 unrealizer port-ut2004 CH_UT.upk --from ut3 --asset SK_CH_XanMk1_Torso --head SK_CH_XanMk1_Head \
-  --anim-pkg "<UT3>/UTGame/CookedPC/Characters/CH_AnimHuman.upk" --name XanBoss -o ./out/XanBoss
+  --anim-pkg "<UT3>/UTGame/CookedPC/Characters/CH_AnimHuman.upk" --name XanBoss --keep-source-grip -o ./out/XanBoss
 ```
+
+`--keep-source-grip` keeps Xan's own UT3 rifle hold. The automatic stock-grip fix raises his arms while
+his big shoulder pads stay on the collarbone, which looks squashed.
 
 ---
 

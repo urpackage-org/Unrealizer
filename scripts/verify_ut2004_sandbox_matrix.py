@@ -371,6 +371,8 @@ def run_port_compile(
         cmd += ["--anim-pkg", str(ap)]
     if case.get("head"):
         cmd += ["--head", case["head"]]
+    if case.get("keep_source_grip"):
+        cmd += ["--keep-source-grip"]
 
     res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if res.returncode != 0:
@@ -606,7 +608,7 @@ def main() -> int:
     ap.add_argument(
         "--cases-json",
         type=Path,
-        help="JSON list of extra cases (label, name, from, source, asset, head, skins, anim_pkgs)",
+        help="JSON list of extra cases (label, name, from, source, asset, head, keep_source_grip, skins, anim_pkgs)",
     )
     ap.add_argument(
         "--only-extra",

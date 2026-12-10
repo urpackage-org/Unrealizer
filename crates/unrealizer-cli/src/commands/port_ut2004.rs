@@ -54,6 +54,7 @@ pub fn run(
     output: &Path,
     compile: bool,
     strict: bool,
+    keep_source_grip: bool,
     json: bool,
 ) -> anyhow::Result<()> {
     let ut2004_install = resolve_ut2004_install_optional(ut2004)?;
@@ -93,6 +94,7 @@ pub fn run(
 
     let mut opts = PortOptions::new(char_name);
     opts.ut2004_root = ut2004_root.clone();
+    opts.align_weapon_hold = !keep_source_grip;
 
     let result = port_bundle_to_ut2004(bundle, &opts)?;
 

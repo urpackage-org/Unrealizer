@@ -328,6 +328,9 @@ enum Command {
         /// Exit with code 1 if any mathematical verification check fails
         #[arg(long)]
         strict: bool,
+        /// Keep the source's own hand pose in rifle stance clips instead of moving the hands onto the stock UT2004 grip
+        #[arg(long)]
+        keep_source_grip: bool,
     },
 }
 
@@ -600,6 +603,7 @@ fn main() -> anyhow::Result<()> {
             output,
             compile,
             strict,
+            keep_source_grip,
         } => commands::port_ut2004::run(
             &source,
             from.as_deref(),
@@ -614,6 +618,7 @@ fn main() -> anyhow::Result<()> {
             &output,
             compile,
             strict,
+            keep_source_grip,
             cli.json,
         ),
     }

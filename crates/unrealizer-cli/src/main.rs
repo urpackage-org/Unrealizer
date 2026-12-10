@@ -265,6 +265,29 @@ enum Command {
     Script(ScriptCommand),
     /// Run an MCP (Model Context Protocol) stdio server for LLM and AI agent integrations
     Mcp(commands::mcp::McpArgs),
+    /// Verify a built UT2004 character package mathematically against stock UT2004
+    VerifyUt2004 {
+        /// Built UT2004 character package (.ukx or .u)
+        package: PathBuf,
+        /// SkeletalMesh export name inside the package (default: first mesh)
+        #[arg(long)]
+        mesh: Option<String>,
+        /// External animation set (Package.MeshAnimation) when not embedded
+        #[arg(long)]
+        anim: Option<String>,
+        /// Path to an installed UT2004 folder (auto-detected if omitted)
+        #[arg(long)]
+        ut2004: Option<PathBuf>,
+        /// Extra folders to search for external animation or sibling pack packages
+        #[arg(long)]
+        search: Vec<PathBuf>,
+        /// Optional .upl roster file to check for retail 3369 lock keys and name clashes
+        #[arg(long)]
+        upl: Option<PathBuf>,
+        /// Exit with code 1 if any check fails
+        #[arg(long)]
+        strict: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -504,6 +527,24 @@ fn main() -> anyhow::Result<()> {
             mip,
         } => commands::export_texture::run(&package, object.as_deref(), &output, all, mip),
         Command::Mcp(args) => commands::mcp::run(&args, cli.json),
+        Command::VerifyUt2004 {
+            package,
+            mesh,
+            anim,
+            ut2004,
+            search,
+            upl,
+            strict,
+        } => commands::verify_ut2004::run(
+            &package,
+            mesh.as_deref(),
+            anim.as_deref(),
+            ut2004.as_deref(),
+            &search,
+            upl.as_deref(),
+            strict,
+            cli.json,
+        ),
     }
 }
 
@@ -547,5 +588,14 @@ mod tests {
         .is_ok());
         assert!(Cli::try_parse_from(["unrealizer", "mcp", "--timeout", "30"]).is_ok());
         assert!(Cli::try_parse_from(["unrealizer", "mcp", "setup", "--client", "cursor"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "unrealizer",
+            "verify-ut2004",
+            "Char.ukx",
+            "--mesh",
+            "Hero",
+            "--strict",
+        ])
+        .is_ok());
     }
 }

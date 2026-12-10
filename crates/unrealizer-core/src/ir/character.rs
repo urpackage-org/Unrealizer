@@ -19,6 +19,10 @@ pub struct IrCharacter {
     pub skeleton: IrSkeleton,
     pub mesh: IrSkeletalMesh,
     pub animations: Vec<IrAnimSequence>,
+    /// UE2: the mesh's default `MeshAnimation` when it lives in another
+    /// package (an import), as `Package.Object`. `animations` is empty then;
+    /// callers load the set with `assets::ue2::read_animation_set`.
+    pub external_animation: Option<String>,
     /// Optional source metadata carried through the convert path.
     pub source: Option<crate::ir::closure::CharacterSource>,
 }
@@ -31,6 +35,7 @@ impl IrCharacter {
             name,
             skeleton: IrSkeleton::new(),
             animations: Vec::new(),
+            external_animation: None,
             source: None,
         }
     }

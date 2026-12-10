@@ -25,6 +25,7 @@ pub mod script;
 pub mod support;
 pub mod ue45;
 pub mod unpack;
+pub mod verify_ut2004;
 
 /// Open a package for a command, explaining in plain words why it can't be
 /// read (community packages fail in many ways; see `diagnose`). When `--game`

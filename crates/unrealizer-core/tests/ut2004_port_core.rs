@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
+//! Integration tests for `unrealizer_core::ut2004_port` on real UE2 packages.
+
+use unrealizer_core::assets::ue2;
+use unrealizer_core::package::Package;
+use unrealizer_core::ut2004_port::calibrate::default_loop_sequences;
+use unrealizer_core::ut2004_port::{
+    audit_quat_continuity, bounds, enforce_quat_continuity_and_seams, floor_z,
+    solve_scale_and_floor, solve_weapon_and_akimbo_basis, verify_character_against_stock,
+    verify_skeletal_mesh_materials, CheckStatus, Rig, VerifyThresholds,
+};
+
+fn human_female() -> Option<Vec<u8>> {
+    let path =
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "HumanFemaleA.ukx")?;
+    Some(std::fs::read(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display())))
+}
+
+#[test]
+fn real_ue2_humanfemalea_calibrates_and_self_verifies() {
+    let Some(bytes) = human_female() else {
+        return;
+    };
+    let pkg = Package::parse(&bytes).expect("parse HumanFemaleA.ukx");
+    let mut character = ue2::read_character(&pkg, &bytes).expect("read character");
+    assert!(character.external_animation.is_none());
+
+    // Read animations explicitly via read_animation_set and confirm count parity.
+    let anim_name = ue2::mesh_animation_name(&pkg, &bytes, &character.name)
+        .expect("mesh_animation_name")
+        .expect("embedded MeshAnimation");
+    let anim_set = ue2::read_animation_set(&pkg, &bytes, &anim_name, &character.skeleton)
+        .expect("read_animation_set");
+    assert_eq!(anim_set.len(), character.animations.len());
+
+    // Binary FMeshMaterial routing check must pass on stock HumanFemaleA.
+    let mat_audit = verify_skeletal_mesh_materials(&bytes).expect("verify materials");
+    assert!(mat_audit.meshes_checked >= 1);
+    assert!(
+        mat_audit.broken_meshes.is_empty(),
+        "unexpected broken materials: {:?}",
+        mat_audit.broken_meshes
+    );
+
+    // Solve scale & floor against target 92.0 UU / -44.0 UU floor and verify exact hit.
+    let idle = character
+        .animations
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("Idle_Rifle"));
+    let sol = solve_scale_and_floor(&character.mesh, idle, 92.0, -44.0, [0, 0, 0])
+        .expect("solve_scale_and_floor");
+    let cal_rig = Rig::with_placement(&character.mesh, Some(sol.placement()));
+    let pts = cal_rig.skin_pawn(&cal_rig.globals_at(idle, 0.0), 1);
+    let (_, hi) = bounds(&pts);
+    let lo_z = floor_z(&pts);
+    assert!((lo_z - (-44.0)).abs() < 1e-2, "floor_z {lo_z}");
+    assert!(
+        ((hi[2] - lo_z) - 92.0).abs() < 1e-2,
+        "height {}",
+        hi[2] - lo_z
+    );
+
+    // Weapon basis self-check yields unity barrel dot.
+    let raw_rig = Rig::new(&character.mesh);
+    let wb = solve_weapon_and_akimbo_basis(&raw_rig, idle, &raw_rig, idle).expect("weapon basis");
+    assert!((wb.barrel_dot_before - 1.0).abs() < 1e-4);
+    assert!((wb.barrel_dot_after - 1.0).abs() < 1e-4);
+
+    // Enforce quat continuity eliminates all flips.
+    let loops = default_loop_sequences();
+    enforce_quat_continuity_and_seams(&mut character.animations, &loops, false);
+    let after = audit_quat_continuity(&character.animations, &loops);
+    assert_eq!(after.flips_found, 0);
+
+    // Self-verification against itself passes cleanly.
+    let report = verify_character_against_stock(
+        &character.name,
+        &raw_rig,
+        &character.animations,
+        &character.name,
+        &raw_rig,
+        &character.animations,
+        &VerifyThresholds::default(),
+    );
+    assert_eq!(report.overall, CheckStatus::Pass, "{report:#?}");
+}

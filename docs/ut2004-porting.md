@@ -67,12 +67,12 @@ UT3 ports merge compatible external `AnimSet` packages (`--anim-pkg`), map UT3 g
 When a UT2004 install is detected (or passed via `--ut2004 <DIR>`), `port-ut2004` measures the closest stock archetype (`HumanMaleA.MercMaleD`, `HumanFemaleA.MercFemaleA`, `SkaarjAnims.Skaarj2`, `Jugg.JuggMaleA`, or `Bot.BotA`) and runs:
 
 1. **Quarter-turn facing alignment:** Compares the character's horizontal left-to-right body axis against stock UT2004 and snaps `RotOrigin.Yaw` in 90-degree increments so the character always faces `+X` forward.
-2. **Exact scale and floor grounding:** Solves `MESH SCALE` and `MESH ORIGIN` so standing height and foot-sole Z match the stock archetype (`0.0%` height delta, `0.00 UU` idle floor drift), and anchors grounded run/walk/crouch loops to the floor.
+2. **Scale and floor grounding:** Solves `MESH SCALE` and `MESH ORIGIN` so standing height and foot-sole Z match the stock archetype, and anchors grounded run/walk/crouch loops to the floor.
 3. **Quaternion continuity and loop seams:** Normalizes non-unit rotations and removes antipodal sign flips (`dot < 0`) so UE2 quaternion slerp never twists limbs backwards mid-clip.
 4. **Weapon basis calibration:** Aligns `Bone_weapon` barrel aim (`dot -> 1.000`) on Biped-family rigs.
 5. **Two-bone IK vehicle seating:** Synthesizes `Vehicle_Driving` directly in pawn space when missing or unseated, keeping hands and feet level on controls and pedals.
 6. **Gait speed and footstep notifies:** Matches locomotion cycle rates to UT2004 speeds (`440 UU/s` run, `176 UU/s` walk/crouch) and inserts `PlayFootStepLeft` / `PlayFootStepRight` notifies at real foot-landing frames.
-7. **Retail 3369 `.upl` safety:** Prevents stock roster name collisions (auto-suffixing `_UT99`, `_UC1`, `_UC2`, `_U2`, `_UT3`), checks required fields and duplicate names, and rejects non-empty `Menu=` lock values other than `""` or `"SP"` that hide characters behind a question mark on retail 3369.
+7. **Retail 3369 `.upl` safety:** Prevents stock roster name collisions (auto-suffixing `_UT99`, `_UC1`, `_UC2`, `_U2`, `_UT3`), checks required fields and duplicate names, and flags any `Menu=` value other than `""` or `"SP"` (non-standard `Menu=` values hide characters behind a question mark on retail 3369; `port-ut2004` emits an empty `Menu=""` by default). Note: `--anim-pkg` accepts both external UT3 `AnimSet` `.upk` files and companion Unreal II `*Anims.gem` files.
 
 ---
 

@@ -17,6 +17,7 @@ pub mod mcp;
 pub mod mix;
 pub mod mix_weapon;
 pub mod pack_sound;
+pub mod port_ut2004;
 pub mod print;
 pub mod recipe;
 pub mod render;

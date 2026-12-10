@@ -288,6 +288,41 @@ enum Command {
         #[arg(long)]
         strict: bool,
     },
+    /// Port a character mathematically into UT2004 build sources (.psk/.psa/.tga/.uc/.upl)
+    PortUt2004 {
+        /// Source character package (.ukx) or container (UC1 XBoxGame.umd)
+        source: PathBuf,
+        /// Source game adapter: auto, uc1, uc2 (default: auto)
+        #[arg(long)]
+        from: Option<String>,
+        /// Internal package name when reading from a UMOD/UMD container (e.g. HumanFemaleA.ukx)
+        #[arg(long)]
+        package: Option<String>,
+        /// Body SkeletalMesh name inside the source package (default: first SkeletalMesh)
+        #[arg(long)]
+        asset: Option<String>,
+        /// Companion Head SkeletalMesh name to merge (UC2 auto-pairs *_Body with *_Head by default)
+        #[arg(long)]
+        head: Option<String>,
+        /// Do not auto-merge a companion UC2 *_Head mesh
+        #[arg(long)]
+        no_auto_head: bool,
+        /// Target UT2004 character & package name (default: source mesh name)
+        #[arg(long)]
+        name: Option<String>,
+        /// Extra skin texture packages (e.g. T_CharacterSkins.utx, PlayerSkins.utx)
+        #[arg(long)]
+        skins: Vec<PathBuf>,
+        /// Path to an installed UT2004 folder for live stock baseline calibration (auto-detected if omitted)
+        #[arg(long)]
+        ut2004: Option<PathBuf>,
+        /// Output directory for staged UT2004 sources and port_report.json
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Exit with code 1 if pre-compile mathematical verification fails
+        #[arg(long)]
+        strict: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -545,6 +580,32 @@ fn main() -> anyhow::Result<()> {
             strict,
             cli.json,
         ),
+        Command::PortUt2004 {
+            source,
+            from,
+            package,
+            asset,
+            head,
+            no_auto_head,
+            name,
+            skins,
+            ut2004,
+            output,
+            strict,
+        } => commands::port_ut2004::run(
+            &source,
+            from.as_deref(),
+            package.as_deref(),
+            asset.as_deref(),
+            head.as_deref(),
+            no_auto_head,
+            name.as_deref(),
+            &skins,
+            ut2004.as_deref(),
+            &output,
+            strict,
+            cli.json,
+        ),
     }
 }
 
@@ -595,6 +656,18 @@ mod tests {
             "--mesh",
             "Hero",
             "--strict",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "unrealizer",
+            "port-ut2004",
+            "K_Female.ukx",
+            "--asset",
+            "lauren_body",
+            "--name",
+            "LaurenUC2",
+            "-o",
+            "out",
         ])
         .is_ok());
     }

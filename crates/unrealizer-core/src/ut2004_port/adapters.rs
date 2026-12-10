@@ -1,0 +1,895 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
+//! Per-game source adapters for porting characters into UT2004.
+//!
+//! Phase 2 implements the UC1 (Xbox UE2 v119) and UC2 (Xbox UE2.5 v140–151)
+//! adapters, normalizing each game's container, mesh-splitting, skin-lookup,
+//! socket, and animation quirks into a clean [`PortSourceBundle`] consumed by
+//! the shared UT2004 mathematical calibration engine.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use serde::Serialize;
+
+use crate::archive::umod::read_umod;
+use crate::assets::common::export_class_name;
+use crate::assets::ue2;
+use crate::convert::character::load_ue2_closure;
+use crate::error::{ParseError, Result};
+use crate::ir::closure::{CharacterClosure, CharacterSource};
+use crate::ir::{IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrVertex};
+use crate::package::{EngineGeneration, Package};
+
+use super::verify::classify_bone;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceGame {
+    Uc1,
+    Uc2,
+    Ue2Generic,
+}
+
+/// An `#exec MESH ATTACHNAME` directive emitted into the generated `.uc`
+/// import script (e.g. UC2 left-hand akimbo socket override).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AttachTag {
+    pub bone: String,
+    pub tag: String,
+}
+
+/// Normalized source character ready for shared UT2004 mathematical calibration.
+pub struct PortSourceBundle {
+    pub game: SourceGame,
+    pub closure: CharacterClosure,
+    pub attach_tags: Vec<AttachTag>,
+    pub notes: Vec<String>,
+}
+
+/// Classify a parsed UE2 package as UC1, UC2, or generic UE2.
+pub fn detect_ue2_source_game(pkg: &Package) -> SourceGame {
+    if pkg.header.generation == EngineGeneration::Ue2
+        && (pkg.header.version >= 140 || pkg.header.uses_int32_indices())
+    {
+        SourceGame::Uc2
+    } else if pkg.header.generation == EngineGeneration::Ue2
+        && pkg.header.version == 119
+        && matches!(pkg.header.licensee_version, 28..=30)
+    {
+        SourceGame::Uc1
+    } else {
+        SourceGame::Ue2Generic
+    }
+}
+
+/// Load a UC1 character from either a loose `.ukx` package or directly from
+/// `XBoxGame.umd` (plain UMOD container holding whole v119 packages).
+///
+/// When `source_path` is a `.umd` / `.umod`, `package_in_umod` selects the
+/// internal `.ukx` (e.g. `HumanFemaleA.ukx`); if omitted, the first `.ukx`
+/// containing `mesh_name` (or the first character `.ukx`) is chosen, and
+/// `PlayerSkins.utx` inside the same container is loaded automatically.
+pub fn load_uc1_source(
+    source_path: &Path,
+    package_in_umod: Option<&str>,
+    mesh_name: Option<&str>,
+    extra_skin_paths: &[std::path::PathBuf],
+) -> Result<PortSourceBundle> {
+    let ext = source_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let mut owned_skins: Vec<Vec<u8>> = Vec::new();
+    for p in extra_skin_paths {
+        if let Ok(b) = std::fs::read(p) {
+            owned_skins.push(b);
+        }
+    }
+
+    let (pkg_bytes, source_label, pkg_stem, notes) = if ext == "umd" || ext == "umod" {
+        let umod_bytes = std::fs::read(source_path)?;
+        let archive = read_umod(&umod_bytes)?;
+        let mut notes = vec![format!(
+            "unpacked in-memory from UMOD container {} ({} entries)",
+            source_path.display(),
+            archive.entries.len()
+        )];
+
+        let slice_entry = |entry: &crate::archive::umod::UmodEntry| -> Result<Vec<u8>> {
+            let start = entry.offset as usize;
+            let end = start.saturating_add(entry.size as usize);
+            umod_bytes
+                .get(start..end)
+                .map(|s| s.to_vec())
+                .ok_or_else(|| ParseError::InvalidData {
+                    offset: entry.offset as u64,
+                    message: format!("UMOD entry {} out of bounds", entry.name),
+                })
+        };
+
+        // Auto-load PlayerSkins.utx from the same UMOD if present.
+        if let Some(skin_entry) = archive.entries.iter().find(|e| {
+            e.name
+                .replace('\\', "/")
+                .rsplit('/')
+                .next()
+                .is_some_and(|f| f.eq_ignore_ascii_case("PlayerSkins.utx"))
+        }) {
+            if let Ok(sb) = slice_entry(skin_entry) {
+                owned_skins.push(sb);
+                notes.push(format!("auto-loaded {} from container", skin_entry.name));
+            }
+        }
+
+        let target_entry = if let Some(wanted) = package_in_umod {
+            archive
+                .entries
+                .iter()
+                .find(|e| {
+                    let norm = e.name.replace('\\', "/");
+                    norm.eq_ignore_ascii_case(wanted)
+                        || norm
+                            .rsplit('/')
+                            .next()
+                            .is_some_and(|f| f.eq_ignore_ascii_case(wanted))
+                })
+                .ok_or_else(|| {
+                    ParseError::Unsupported(format!(
+                        "package {wanted} not found inside {}",
+                        source_path.display()
+                    ))
+                })?
+        } else if let Some(wanted_mesh) = mesh_name {
+            archive
+                .entries
+                .iter()
+                .filter(|e| e.name.to_ascii_lowercase().ends_with(".ukx"))
+                .find(|e| {
+                    slice_entry(e)
+                        .ok()
+                        .and_then(|b| Package::parse(&b).ok())
+                        .is_some_and(|p| {
+                            p.exports.iter().any(|ex| {
+                                ex.object_name.eq_ignore_ascii_case(wanted_mesh)
+                                    && export_class_name(&p, ex)
+                                        .eq_ignore_ascii_case("SkeletalMesh")
+                            })
+                        })
+                })
+                .ok_or_else(|| {
+                    ParseError::Unsupported(format!(
+                        "no .ukx inside {} contains SkeletalMesh {wanted_mesh}",
+                        source_path.display()
+                    ))
+                })?
+        } else {
+            archive
+                .entries
+                .iter()
+                .find(|e| e.name.to_ascii_lowercase().ends_with(".ukx"))
+                .ok_or_else(|| {
+                    ParseError::Unsupported(format!(
+                        "no .ukx character package found inside {}",
+                        source_path.display()
+                    ))
+                })?
+        };
+        let bytes = slice_entry(target_entry)?;
+        let label = format!("{}::{}", source_path.display(), target_entry.name);
+        let stem = target_entry
+            .name
+            .replace('\\', "/")
+            .rsplit('/')
+            .next()
+            .unwrap_or(&target_entry.name)
+            .split('.')
+            .next()
+            .unwrap_or("UC1Package")
+            .to_string();
+        (bytes, label, stem, notes)
+    } else {
+        let bytes = std::fs::read(source_path)?;
+        // Auto-pick sibling PlayerSkins.utx if no skins were passed.
+        if owned_skins.is_empty() {
+            if let Some(parent) = source_path.parent() {
+                for cand in [
+                    parent.join("PlayerSkins.utx"),
+                    parent.join("..").join("Textures").join("PlayerSkins.utx"),
+                ] {
+                    if cand.is_file() {
+                        if let Ok(b) = std::fs::read(&cand) {
+                            owned_skins.push(b);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let stem = source_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("UC1Package")
+            .to_string();
+        (bytes, source_path.display().to_string(), stem, Vec::new())
+    };
+
+    let pkg = Package::parse(&pkg_bytes)?;
+    let parsed_skins: Vec<(Package, &[u8])> = owned_skins
+        .iter()
+        .filter_map(|b| Package::parse(b).ok().map(|p| (p, b.as_slice())))
+        .collect();
+    let skin_refs: Vec<(&Package, &[u8])> = parsed_skins.iter().map(|(p, b)| (p, *b)).collect();
+
+    let source = CharacterSource::Ue2Package {
+        path: source_label,
+        package_name: pkg_stem,
+        object_name: mesh_name.map(String::from),
+    };
+    let closure = load_ue2_closure(source, &pkg, &pkg_bytes, mesh_name, &skin_refs)?;
+
+    Ok(PortSourceBundle {
+        game: SourceGame::Uc1,
+        closure,
+        attach_tags: Vec::new(),
+        notes,
+    })
+}
+
+/// Known UC2 `Body -> Head` default pairings when `--head` is not passed
+/// explicitly (case-insensitive).
+fn default_uc2_head_for_body(body: &str, available_meshes: &[String]) -> Option<String> {
+    let lower = body.to_ascii_lowercase();
+    let explicit: Option<&str> = match lower.as_str() {
+        "nf_body" => Some("NF_Head_Selket"),
+        "nm_body" => Some("NM_Head_Anubis"),
+        _ => None,
+    };
+    if let Some(name) = explicit {
+        if let Some(found) = available_meshes
+            .iter()
+            .find(|m| m.eq_ignore_ascii_case(name))
+        {
+            return Some(found.clone());
+        }
+    }
+    if let Some(stem) = lower.strip_suffix("_body") {
+        let want = format!("{stem}_head");
+        if let Some(found) = available_meshes
+            .iter()
+            .find(|m| m.eq_ignore_ascii_case(&want))
+        {
+            return Some(found.clone());
+        }
+    }
+    None
+}
+
+/// Load a UC2 character from a `.ukx` package, optionally merging its split
+/// `*_Head` mesh onto the `*_Body` skeleton (Body -> slot 0, Head -> slot 1),
+/// resolving `T_CharacterSkins.utx` automatically, detecting the real left-hand
+/// bone for UT2004 akimbo Assault Rifles, and overlaying secondary hair tracks
+/// onto menu idle animations when present.
+pub fn load_uc2_source(
+    source_path: &Path,
+    body_mesh: Option<&str>,
+    head_mesh: Option<&str>,
+    no_auto_head: bool,
+    extra_skin_paths: &[std::path::PathBuf],
+) -> Result<PortSourceBundle> {
+    let pkg_bytes = std::fs::read(source_path)?;
+    let pkg = Package::parse(&pkg_bytes)?;
+
+    let mut owned_skins: Vec<Vec<u8>> = Vec::new();
+    for p in extra_skin_paths {
+        if let Ok(b) = std::fs::read(p) {
+            owned_skins.push(b);
+        }
+    }
+    let mut notes = Vec::new();
+    // Auto-discover sibling T_CharacterSkins.utx if none supplied.
+    if owned_skins.is_empty() {
+        if let Some(parent) = source_path.parent() {
+            for cand in [
+                parent.join("T_CharacterSkins.utx"),
+                parent
+                    .join("..")
+                    .join("Textures")
+                    .join("T_CharacterSkins.utx"),
+            ] {
+                if cand.is_file() {
+                    if let Ok(b) = std::fs::read(&cand) {
+                        notes.push(format!("auto-loaded UC2 skins from {}", cand.display()));
+                        owned_skins.push(b);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let parsed_skins: Vec<(Package, &[u8])> = owned_skins
+        .iter()
+        .filter_map(|b| Package::parse(b).ok().map(|p| (p, b.as_slice())))
+        .collect();
+    let skin_refs: Vec<(&Package, &[u8])> = parsed_skins.iter().map(|(p, b)| (p, *b)).collect();
+
+    let available_meshes: Vec<String> = pkg
+        .exports
+        .iter()
+        .filter(|e| export_class_name(&pkg, e).eq_ignore_ascii_case("SkeletalMesh"))
+        .map(|e| e.object_name.clone())
+        .collect();
+
+    let pkg_stem = source_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("UC2Package")
+        .to_string();
+    let source = CharacterSource::Ue2Package {
+        path: source_path.display().to_string(),
+        package_name: pkg_stem.clone(),
+        object_name: body_mesh.map(String::from),
+    };
+    let mut closure = load_ue2_closure(source, &pkg, &pkg_bytes, body_mesh, &skin_refs)?;
+
+    // Merge companion head mesh if explicitly requested or auto-matched.
+    let chosen_head = if let Some(h) = head_mesh {
+        Some(h.to_string())
+    } else if !no_auto_head {
+        default_uc2_head_for_body(&closure.character.name, &available_meshes)
+    } else {
+        None
+    };
+
+    if let Some(head_name) = chosen_head {
+        if !head_name.eq_ignore_ascii_case(&closure.character.name) {
+            let head_source = CharacterSource::Ue2Package {
+                path: source_path.display().to_string(),
+                package_name: pkg_stem,
+                object_name: Some(head_name.clone()),
+            };
+            let head_closure =
+                load_ue2_closure(head_source, &pkg, &pkg_bytes, Some(&head_name), &skin_refs)?;
+            let added_verts = head_closure.character.mesh.vertices.len();
+            let added_bones = merge_head_closure_into_body(&mut closure, &head_closure);
+            notes.push(format!(
+                "merged UC2 head mesh {head_name} (+{added_verts} verts, +{added_bones} head-only bones -> slot 1)"
+            ));
+        }
+    }
+
+    // UC2 akimbo left-hand socket override: bind `#exec MESH ATTACHNAME` onto
+    // the real left-hand bone so UT2004 AssaultRifle OffhandActor never binds
+    // onto a zero-weight helper bone.
+    let mut attach_tags = Vec::new();
+    if let Some(lhand_bone) = find_uc2_real_left_hand(&closure.character.skeleton.bones) {
+        if !lhand_bone.eq_ignore_ascii_case("bip01 l hand") {
+            attach_tags.push(AttachTag {
+                bone: lhand_bone.clone(),
+                tag: "bip01 l hand".into(),
+            });
+            notes.push(format!(
+                "bound akimbo socket TAG=\"bip01 l hand\" onto real UC2 bone \"{lhand_bone}\""
+            ));
+        }
+    }
+
+    // Merge the UC2 family's shared *_Common MeshAnimation (e.g. Female_Common,
+    // male_common, Skaarj_Common, Nali_Common) so characters linked to a
+    // *_Specific set keep full locomotion, jump, weapon, and combat sequences.
+    let merged_common = merge_uc2_common_animations(&pkg, &pkg_bytes, &mut closure.character);
+    if merged_common > 0 {
+        notes.push(format!(
+            "merged {merged_common} base sequence(s) from UC2 family *_Common set"
+        ));
+    }
+
+    // Alias UC2 sequence names onto UT2004's core xPawn animation slots.
+    let aliased = alias_uc2_ut2004_slots(&mut closure.character.animations);
+    if aliased > 0 {
+        notes.push(format!(
+            "mapped {aliased} UT2004 core animation slot(s) from UC2 sequences"
+        ));
+    }
+
+    // Overlay secondary b_hair* animation tracks onto Idle_Rest AFTER *_Common
+    // merge and slot aliasing so Idle_Rest is guaranteed to exist when present
+    // (prevents frozen horizontal cable hair in UT2004 SpinnyWeap).
+    if let Some(hair_count) = overlay_uc2_menu_hair(&mut closure.character) {
+        notes.push(format!(
+            "overlaid {hair_count} secondary b_hair* tracks onto Idle_Rest for character-select preview"
+        ));
+    }
+
+    Ok(PortSourceBundle {
+        game: SourceGame::Uc2,
+        closure,
+        attach_tags,
+        notes,
+    })
+}
+
+/// Merge a UC2 head closure onto a body closure sharing the same base skeleton.
+///
+/// Body keeps slot `0..B` (typically slot 0); head geometry is appended onto
+/// slot `B..` (slot 1 for standard 1-slot UC2 bodies), matching UT2004's
+/// `Skins[0] = BodySkin`, `Skins[1] = FaceSkin` layout. Returns the number of
+/// extra head-only bones appended to the body skeleton.
+pub fn merge_head_closure_into_body(body: &mut CharacterClosure, head: &CharacterClosure) -> usize {
+    let mut bone_map: HashMap<String, u32> = body
+        .character
+        .skeleton
+        .bones
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.name.to_ascii_lowercase(), i as u32))
+        .collect();
+
+    let mut head_to_body_bone: Vec<u32> = Vec::with_capacity(head.character.skeleton.bones.len());
+    let mut added_bones = 0usize;
+    for hb in &head.character.skeleton.bones {
+        let key = hb.name.to_ascii_lowercase();
+        if let Some(&idx) = bone_map.get(&key) {
+            head_to_body_bone.push(idx);
+        } else {
+            let parent_idx = if hb.parent >= 0 {
+                head_to_body_bone
+                    .get(hb.parent as usize)
+                    .copied()
+                    .map(|p| p as i32)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let new_idx = body.character.skeleton.bones.len() as u32;
+            body.character.skeleton.bones.push(IrBone {
+                name: hb.name.clone(),
+                parent: parent_idx,
+                bind_translation: hb.bind_translation,
+                bind_rotation: hb.bind_rotation,
+                bind_scale: hb.bind_scale,
+            });
+            bone_map.insert(key, new_idx);
+            head_to_body_bone.push(new_idx);
+            added_bones += 1;
+        }
+    }
+
+    let base_vert = body.character.mesh.vertices.len() as u32;
+    let base_index = body.character.mesh.indices.len() as u32;
+    let base_mat = body.character.mesh.materials.len().max(1) as i32;
+
+    for v in &head.character.mesh.vertices {
+        let influences = v
+            .influences
+            .iter()
+            .map(|inf| IrInfluence {
+                bone: head_to_body_bone
+                    .get(inf.bone as usize)
+                    .copied()
+                    .unwrap_or(0),
+                weight: inf.weight,
+            })
+            .collect();
+        body.character.mesh.vertices.push(IrVertex {
+            position: v.position,
+            normal: v.normal,
+            uv: v.uv,
+            influences,
+        });
+    }
+
+    for &idx in &head.character.mesh.indices {
+        body.character.mesh.indices.push(base_vert + idx);
+    }
+
+    let head_mat_count = head.character.mesh.materials.len().max(1);
+    for m_idx in 0..head_mat_count {
+        let mat = head
+            .character
+            .mesh
+            .materials
+            .get(m_idx)
+            .cloned()
+            .unwrap_or(IrMeshMaterial {
+                poly_flags: 0,
+                texture_ref: 0,
+                skin_index: base_mat + m_idx as i32,
+            });
+        body.character.mesh.materials.push(IrMeshMaterial {
+            skin_index: base_mat + m_idx as i32,
+            ..mat
+        });
+        body.materials
+            .push(head.materials.get(m_idx).cloned().flatten());
+        body.textures
+            .push(head.textures.get(m_idx).cloned().flatten());
+    }
+
+    // If the body had geometry without explicit sections, preserve all body
+    // triangles on slot 0 before appending the head's sections.
+    if body.character.mesh.sections.is_empty() && base_index > 0 {
+        body.character.mesh.sections.push(IrMeshSection {
+            material_index: 0,
+            first_index: 0,
+            index_count: base_index,
+        });
+    }
+
+    if head.character.mesh.sections.is_empty() && !head.character.mesh.indices.is_empty() {
+        body.character.mesh.sections.push(IrMeshSection {
+            material_index: base_mat,
+            first_index: base_index,
+            index_count: head.character.mesh.indices.len() as u32,
+        });
+    } else {
+        for s in &head.character.mesh.sections {
+            body.character.mesh.sections.push(IrMeshSection {
+                material_index: base_mat + s.material_index.max(0),
+                first_index: base_index + s.first_index,
+                index_count: s.index_count,
+            });
+        }
+    }
+
+    body.character.sync_mesh_skeleton();
+    added_bones
+}
+
+fn find_uc2_real_left_hand(bones: &[IrBone]) -> Option<String> {
+    // Prefer UC2's real skinned left-hand bones over zero-weight helper aliases.
+    for preferred in ["nf_b_hand_l", "sk_b_hand_l", "lefthand", "b_armal_hand"] {
+        if let Some(b) = bones
+            .iter()
+            .find(|b| b.name.eq_ignore_ascii_case(preferred))
+        {
+            return Some(b.name.clone());
+        }
+    }
+    bones
+        .iter()
+        .find(|b| classify_bone(&b.name) == Some(("hand", 'l')))
+        .map(|b| b.name.clone())
+}
+
+fn overlay_uc2_menu_hair(character: &mut crate::ir::IrCharacter) -> Option<usize> {
+    let hair_bones: HashSet<usize> = character
+        .skeleton
+        .bones
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.name.to_ascii_lowercase().starts_with("b_hair"))
+        .map(|(i, _)| i)
+        .collect();
+    if hair_bones.is_empty() {
+        return None;
+    }
+    let hair_src = character
+        .animations
+        .iter()
+        .find(|a| a.name.to_ascii_lowercase().contains("tentaclehair"))?
+        .clone();
+    let idle = character
+        .animations
+        .iter_mut()
+        .find(|a| a.name.eq_ignore_ascii_case("Idle_Rest"))?;
+
+    let mut overlaid = 0usize;
+    for tr in &hair_src.tracks {
+        if !hair_bones.contains(&tr.bone) {
+            continue;
+        }
+        if let Some(dst) = idle.tracks.iter_mut().find(|t| t.bone == tr.bone) {
+            *dst = tr.clone();
+        } else {
+            idle.tracks.push(tr.clone());
+        }
+        overlaid += 1;
+    }
+    (overlaid > 0).then_some(overlaid)
+}
+
+fn merge_uc2_common_animations(
+    pkg: &Package,
+    data: &[u8],
+    character: &mut crate::ir::IrCharacter,
+) -> usize {
+    let common_export = pkg
+        .exports
+        .iter()
+        .find(|e| {
+            export_class_name(pkg, e).eq_ignore_ascii_case("MeshAnimation")
+                && e.object_name.to_ascii_lowercase().ends_with("_common")
+        })
+        .map(|e| e.object_name.clone());
+    let Some(common_name) = common_export else {
+        return 0;
+    };
+    let Ok(common_seqs) = ue2::read_animation_set(pkg, data, &common_name, &character.skeleton)
+    else {
+        return 0;
+    };
+    let existing: HashSet<String> = character
+        .animations
+        .iter()
+        .map(|a| a.name.to_ascii_lowercase())
+        .collect();
+    let mut added = 0usize;
+    for seq in common_seqs {
+        if !existing.contains(&seq.name.to_ascii_lowercase()) {
+            character.animations.push(seq);
+            added += 1;
+        }
+    }
+    added
+}
+
+/// Authoritative UC2 -> UT2004 core `xPawn` animation slot mapping
+/// (`(ut2004_slot, rate_scale, &[uc2_source_candidates...])`).
+const UC2_TO_UT2004_SLOTS: &[(&str, f32, &[&str])] = &[
+    (
+        "Idle_Rest",
+        1.0,
+        &["Idle_Ready_Rif", "idle_ready", "Idle_Ready_Race"],
+    ),
+    ("Idle_Rifle", 1.0, &["Idle_Ready_Rif", "idle_ready"]),
+    ("Idle_Biggun", 1.0, &["Idle_Ready_Rif", "idle_ready"]),
+    ("Rifle_Aimed", 1.0, &["Aim_Straight_Rif", "Idle_Ready_Rif"]),
+    (
+        "Rifle_Burst",
+        1.0,
+        &["Fire_Straight_Rif", "Aim_Straight_Rif"],
+    ),
+    ("Biggun_Aimed", 1.0, &["Aim_Straight_Rif", "Idle_Ready_Rif"]),
+    (
+        "Biggun_Burst",
+        1.0,
+        &["Fire_Straight_Rif", "Aim_Straight_Rif"],
+    ),
+    ("RunF", 1.0, &["Run_Fwd_Rif", "run_fwd", "Run_Fwd_Race"]),
+    ("RunB", 1.0, &["Run_Bwd_Rif", "run_bwd", "Run_Bwd_Race"]),
+    ("RunL", 1.0, &["Run_Lt_Rif", "Run_Lt_Race"]),
+    ("RunR", 1.0, &["Run_Rt_Rif", "Run_Rt_Race"]),
+    ("WalkF", 0.55, &["Run_Fwd_Rif", "run_fwd", "Run_Fwd_Race"]),
+    ("WalkB", 0.55, &["Run_Bwd_Rif", "run_bwd", "Run_Bwd_Race"]),
+    ("WalkL", 0.55, &["Run_Lt_Rif", "Run_Lt_Race"]),
+    ("WalkR", 0.55, &["Run_Rt_Rif", "Run_Rt_Race"]),
+    (
+        "Crouch",
+        1.0,
+        &["Crouch_Idle_Rif", "Crouch_Rif", "Idle_Ready_Rif"],
+    ),
+    (
+        "CrouchF",
+        0.65,
+        &["Crouch_Run_Fwd_Rif", "Run_Fwd_Rif", "Run_Fwd_Race"],
+    ),
+    (
+        "CrouchB",
+        0.65,
+        &["Crouch_Run_Bwd_Rif", "Run_Bwd_Rif", "Run_Bwd_Race"],
+    ),
+    (
+        "CrouchL",
+        0.65,
+        &["Crouch_Run_Lt_Rif", "Run_Lt_Rif", "Run_Lt_Race"],
+    ),
+    (
+        "CrouchR",
+        0.65,
+        &["Crouch_Run_Rt_Rif", "Run_Rt_Rif", "Run_Rt_Race"],
+    ),
+    ("TurnL", 1.0, &["Run_Lt_Rif", "Run_Lt_Race", "Run_Fwd_Rif"]),
+    ("TurnR", 1.0, &["Run_Rt_Rif", "Run_Rt_Race", "Run_Fwd_Rif"]),
+    ("Jump_Takeoff", 1.0, &["Jump_Up_Race", "Jump_Fwd_Up_Race"]),
+    ("Jump_Mid", 1.0, &["Jump_Down_Race", "Jump_Fwd_Down_Race"]),
+    ("Jump_Land", 1.0, &["Jump_Land_Race", "Jump_Fwd_Land_Race"]),
+    ("DodgeF", 1.0, &["Jump_Fwd_Up_Race", "Dodge_Fwd_Up_Race"]),
+    ("DodgeB", 1.0, &["Jump_Bwd_Up_Race", "Dodge_Bwd_Up_Race"]),
+    (
+        "DodgeL",
+        1.0,
+        &["Jump_Lt_Up_Race", "Dodge_Lt_Up_Race", "Jump_Fwd_Up_Race"],
+    ),
+    (
+        "DodgeR",
+        1.0,
+        &["Jump_Rt_Up_Race", "Dodge_Rt_Up_Race", "Jump_Fwd_Up_Race"],
+    ),
+    (
+        "Weapon_Switch",
+        1.0,
+        &["Wpnswitch_Rif2Rif", "Wpnswitch_Rif2Race"],
+    ),
+    ("Hit_Head", 1.0, &["Hitreaction", "Hitreaction_Hold"]),
+    (
+        "Vehicle_Driving",
+        1.0,
+        &["Bike_Idle", "Idle_Ready_Race", "Idle_Ready_Rif"],
+    ),
+];
+
+fn alias_uc2_ut2004_slots(anims: &mut Vec<crate::ir::IrAnimSequence>) -> usize {
+    let mut added = 0usize;
+    let existing: HashSet<String> = anims.iter().map(|a| a.name.to_ascii_lowercase()).collect();
+    let mut to_add = Vec::new();
+    for &(slot, rate_scale, candidates) in UC2_TO_UT2004_SLOTS {
+        if existing.contains(&slot.to_ascii_lowercase()) {
+            continue;
+        }
+        let found = candidates
+            .iter()
+            .find_map(|cand| anims.iter().find(|a| a.name.eq_ignore_ascii_case(cand)));
+        if let Some(src) = found {
+            let mut seq = src.clone();
+            seq.name = slot.to_string();
+            if (rate_scale - 1.0).abs() > 1e-4 {
+                // `tr.times` are stored in seconds and sampled at `frame / seq.rate`.
+                // Scaling `rate` by `k` and dividing `times` by `k` keeps the exact
+                // same frame count while playing at `k`x cadence (no freeze/clip).
+                seq.rate = (seq.rate * rate_scale).max(1.0);
+                for tr in &mut seq.tracks {
+                    for t in &mut tr.times {
+                        *t /= rate_scale;
+                    }
+                }
+            }
+            to_add.push(seq);
+            added += 1;
+        }
+    }
+    anims.extend(to_add);
+    added
+}
+
+/// Diff a UC1 (or UE2) character's sequence names against a stock UT2004
+/// baseline animation set, returning the extra sequences unique to the source.
+pub fn unique_animation_names(
+    source_anims: &[crate::ir::IrAnimSequence],
+    stock_anims: &[crate::ir::IrAnimSequence],
+) -> Vec<String> {
+    let stock: HashSet<String> = stock_anims
+        .iter()
+        .map(|a| a.name.to_ascii_lowercase())
+        .collect();
+    let mut unique: Vec<String> = source_anims
+        .iter()
+        .filter(|a| !stock.contains(&a.name.to_ascii_lowercase()))
+        .map(|a| a.name.clone())
+        .collect();
+    unique.sort();
+    unique
+}
+
+/// Load any UE2 character package automatically dispatching UC1 vs UC2 vs generic UE2.
+pub fn load_ue2_port_source(
+    source_path: &Path,
+    package_in_umod: Option<&str>,
+    body_mesh: Option<&str>,
+    head_mesh: Option<&str>,
+    no_auto_head: bool,
+    extra_skin_paths: &[std::path::PathBuf],
+) -> Result<PortSourceBundle> {
+    let ext = source_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "umd" || ext == "umod" {
+        return load_uc1_source(source_path, package_in_umod, body_mesh, extra_skin_paths);
+    }
+    let bytes = std::fs::read(source_path)?;
+    let pkg = Package::parse(&bytes)?;
+    match detect_ue2_source_game(&pkg) {
+        SourceGame::Uc2 => load_uc2_source(
+            source_path,
+            body_mesh,
+            head_mesh,
+            no_auto_head,
+            extra_skin_paths,
+        ),
+        SourceGame::Uc1 | SourceGame::Ue2Generic => {
+            load_uc1_source(source_path, package_in_umod, body_mesh, extra_skin_paths)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::IrCharacter;
+    use crate::ut2004_port::pose::Q_IDENTITY;
+
+    #[test]
+    fn merge_head_closure_maps_shared_bones_and_adds_head_only_bones() {
+        let mut body_ch = IrCharacter::new("NF_Body");
+        body_ch.skeleton.bones.push(IrBone {
+            name: "Bip01".into(),
+            parent: -1,
+            bind_translation: [0.0; 3],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        body_ch.skeleton.bones.push(IrBone {
+            name: "Head".into(),
+            parent: 0,
+            bind_translation: [0.0, 0.0, 70.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        body_ch.mesh.vertices.push(IrVertex {
+            position: [0.0, 0.0, 40.0],
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.0, 0.0],
+            influences: vec![IrInfluence {
+                bone: 0,
+                weight: 1.0,
+            }],
+        });
+        body_ch.mesh.materials.push(IrMeshMaterial {
+            poly_flags: 0,
+            texture_ref: 0,
+            skin_index: 0,
+        });
+        body_ch.sync_mesh_skeleton();
+
+        let mut head_ch = IrCharacter::new("NF_Head");
+        head_ch.skeleton.bones.push(IrBone {
+            name: "Head".into(),
+            parent: -1,
+            bind_translation: [0.0, 0.0, 70.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        head_ch.skeleton.bones.push(IrBone {
+            name: "b_hair_01".into(),
+            parent: 0,
+            bind_translation: [0.0, -5.0, 75.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        head_ch.mesh.vertices.push(IrVertex {
+            position: [0.0, 0.0, 80.0],
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.5, 0.5],
+            influences: vec![IrInfluence {
+                bone: 1, // b_hair_01 -> should remap to index 2 in body!
+                weight: 1.0,
+            }],
+        });
+        head_ch.mesh.indices = vec![0, 0, 0];
+        head_ch.sync_mesh_skeleton();
+
+        let mut body = CharacterClosure::new(
+            CharacterSource::Ue2Package {
+                path: "test".into(),
+                package_name: "K_Female".into(),
+                object_name: Some("NF_Body".into()),
+            },
+            body_ch,
+        );
+        let head = CharacterClosure::new(
+            CharacterSource::Ue2Package {
+                path: "test".into(),
+                package_name: "K_Female".into(),
+                object_name: Some("NF_Head".into()),
+            },
+            head_ch,
+        );
+
+        let added = merge_head_closure_into_body(&mut body, &head);
+        assert_eq!(added, 1);
+        assert_eq!(body.character.skeleton.bones.len(), 3);
+        assert_eq!(body.character.skeleton.bones[2].name, "b_hair_01");
+        assert_eq!(body.character.skeleton.bones[2].parent, 1);
+        assert_eq!(body.character.mesh.vertices[1].influences[0].bone, 2);
+        assert_eq!(body.character.mesh.materials.len(), 2);
+        assert_eq!(
+            body.character.mesh.sections.last().unwrap().material_index,
+            1
+        );
+    }
+}

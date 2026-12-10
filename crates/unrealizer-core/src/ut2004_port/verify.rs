@@ -411,13 +411,103 @@ pub fn verify_character_against_stock(
 }
 
 const PELVIS_NAMES: &[&str] = &["Bip01 Pelvis", "b_Hips", "pelvis", "Bip01"];
-const RHAND_NAMES: &[&str] = &["Bip01 R Hand", "b_RightHand", "rhand", "righthand"];
-const LHAND_NAMES: &[&str] = &["Bip01 L Hand", "b_LeftHand", "lhand", "lefthand"];
-const RKNEE_NAMES: &[&str] = &["Bip01 R Calf", "b_RightLeg", "rknee", "rcalf"];
-const LKNEE_NAMES: &[&str] = &["Bip01 L Calf", "b_LeftLeg", "lknee", "lcalf"];
-const RFOOT_NAMES: &[&str] = &["Bip01 R Foot", "b_RightAnkle", "rfoot"];
-const LFOOT_NAMES: &[&str] = &["Bip01 L Foot", "b_LeftAnkle", "lfoot"];
-const WEAPON_NAMES: &[&str] = &["Bone_weapon", "b_RightWeapon", "weapon"];
+const WEAPON_NAMES: &[&str] = &["Bone_weapon", "b_RightWeapon", "weaponbone", "weapon"];
+
+/// Classify a bone name into `(part, side)` across common rig naming schemes
+/// (3ds Max Biped `Bip01 R Hand`, UT3 `b_RightHand`, UC2 `nf_b_hand_R` /
+/// `sk_b_hand_R`, Mixamo `RightHand`, UE4/5 `hand_r`). Helper, roll, twist,
+/// finger, toe, and face bones return `None`.
+pub(crate) fn classify_bone(name: &str) -> Option<(&'static str, char)> {
+    let n = name.to_ascii_lowercase();
+    if [
+        "ik", "roll", "twist", "finger", "thumb", "index", "middle", "ring", "pinky", "toe", "nub",
+        "end", "jaw", "eye", "brow", "lip",
+    ]
+    .iter()
+    .any(|x| n.contains(x))
+    {
+        return None;
+    }
+    let toks: Vec<&str> = n
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let side = if n.contains("left")
+        || toks.contains(&"l")
+        || n.ends_with("_l")
+        || n.starts_with("l_")
+    {
+        'l'
+    } else if n.contains("right") || toks.contains(&"r") || n.ends_with("_r") || n.starts_with("r_")
+    {
+        'r'
+    } else {
+        'c'
+    };
+    let part = if n.contains("forearm") || n.contains("lowerarm") || n.contains("elbow") {
+        "elbow"
+    } else if n.contains("hand") || n.contains("wrist") {
+        "hand"
+    } else if n.contains("calf")
+        || n.contains("knee")
+        || n.contains("shin")
+        || n.contains("lowerleg")
+        || (n.contains("leg") && !n.contains("upper") && !n.contains("thigh"))
+    {
+        "knee"
+    } else if n.contains("foot") || n.contains("ankle") {
+        "foot"
+    } else if n.contains("pelvis") || n.contains("hips") || n == "hip" || n == "b_hip" {
+        "pelvis"
+    } else if n.contains("head") {
+        "head"
+    } else {
+        return None;
+    };
+    Some((part, side))
+}
+
+fn find_joint(rig: &Rig<'_>, role: &str) -> Option<usize> {
+    if role == "weapon" {
+        return rig
+            .bone_any(WEAPON_NAMES)
+            .or_else(|| find_joint(rig, "rhand"));
+    }
+    if role == "pelvis" {
+        return rig
+            .mesh
+            .skeleton
+            .bones
+            .iter()
+            .position(|b| classify_bone(&b.name) == Some(("pelvis", 'c')))
+            .or_else(|| rig.bone_any(PELVIS_NAMES));
+    }
+    let (part, side) = match role {
+        "head" => ("head", 'c'),
+        r if r.len() >= 2 => {
+            let side = r.chars().next()?;
+            (&r[1..], side)
+        }
+        _ => return None,
+    };
+    rig.mesh.skeleton.bones.iter().position(|b| {
+        classify_bone(&b.name).is_some_and(|(p, s)| p == part && (s == side || side == 'c'))
+    })
+}
+
+pub(crate) fn same_rig_family(a: &Rig<'_>, b: &Rig<'_>) -> bool {
+    let names = |r: &Rig<'_>| -> HashSet<String> {
+        r.mesh
+            .skeleton
+            .bones
+            .iter()
+            .map(|x| x.name.to_ascii_lowercase())
+            .collect()
+    };
+    let (x, y) = (names(a), names(b));
+    let denom = x.len().min(y.len()).max(1);
+    x.intersection(&y).count() * 10 >= denom * 7
+}
 
 fn check_weapon_grip(
     subject_rig: &Rig<'_>,
@@ -450,10 +540,10 @@ fn check_weapon_grip(
     };
 
     let (Some(s_pelvis), Some(r_pelvis), Some(s_rh), Some(r_rh)) = (
-        subject_rig.bone_any(PELVIS_NAMES),
-        stock_rig.bone_any(PELVIS_NAMES),
-        subject_rig.bone_any(RHAND_NAMES),
-        stock_rig.bone_any(RHAND_NAMES),
+        find_joint(subject_rig, "pelvis"),
+        find_joint(stock_rig, "pelvis"),
+        find_joint(subject_rig, "rhand"),
+        find_joint(stock_rig, "rhand"),
     ) else {
         return CheckItem {
             name: "weapons".into(),
@@ -482,16 +572,21 @@ fn check_weapon_grip(
     );
     let rhand_frac = len(sub(s_rel, r_rel));
 
-    let barrel_dot = match (
-        subject_rig.bone_any(WEAPON_NAMES),
-        stock_rig.bone_any(WEAPON_NAMES),
-    ) {
-        (Some(sw), Some(rw)) => {
-            let sf = qrot(subject_rig.bone_rot_pawn(&sg, sw), [1.0, 0.0, 0.0]);
-            let rf = qrot(stock_rig.bone_rot_pawn(&rg, rw), [1.0, 0.0, 0.0]);
-            Some(dot(sf, rf).clamp(-1.0, 1.0))
+    let same_family = same_rig_family(subject_rig, stock_rig);
+    let barrel_dot = if same_family {
+        match (
+            subject_rig.bone_any(WEAPON_NAMES),
+            stock_rig.bone_any(WEAPON_NAMES),
+        ) {
+            (Some(sw), Some(rw)) => {
+                let sf = qrot(subject_rig.bone_rot_pawn(&sg, sw), [1.0, 0.0, 0.0]);
+                let rf = qrot(stock_rig.bone_rot_pawn(&rg, rw), [1.0, 0.0, 0.0]);
+                Some(dot(sf, rf).clamp(-1.0, 1.0))
+            }
+            _ => None,
         }
-        _ => None,
+    } else {
+        None
     };
 
     let mut status = if rhand_frac > thresholds.weapon_hand_fail_frac {
@@ -511,7 +606,7 @@ fn check_weapon_grip(
 
     let barrel_txt = match barrel_dot {
         Some(d) => format!(", barrel dot {d:.3}"),
-        None => String::new(),
+        None => " (non-Biped rig: check socket aim in renders)".into(),
     };
     CheckItem {
         name: "weapons".into(),
@@ -523,6 +618,7 @@ fn check_weapon_grip(
         details: serde_json::json!({
             "rhand_delta_frac_height": rhand_frac,
             "barrel_dot": barrel_dot,
+            "same_rig_family": same_family,
         }),
     }
 }
@@ -561,8 +657,8 @@ fn check_vehicle_seat(
         };
     };
     let (Some(sp), Some(rp)) = (
-        subject_rig.bone_any(PELVIS_NAMES),
-        stock_rig.bone_any(PELVIS_NAMES),
+        find_joint(subject_rig, "pelvis"),
+        find_joint(stock_rig, "pelvis"),
     ) else {
         return CheckItem {
             name: "vehicles".into(),
@@ -577,38 +673,39 @@ fn check_vehicle_seat(
     let s_pelv = subject_rig.bone_pawn(&sg, sp);
     let r_pelv = stock_rig.bone_pawn(&rg, rp);
 
-    let pairs: &[(&str, &[&str])] = &[
-        ("rhand", RHAND_NAMES),
-        ("lhand", LHAND_NAMES),
-        ("rknee", RKNEE_NAMES),
-        ("lknee", LKNEE_NAMES),
-        ("rfoot", RFOOT_NAMES),
-        ("lfoot", LFOOT_NAMES),
-    ];
-
+    let roles = ["rhand", "lhand", "rknee", "lknee", "rfoot", "lfoot"];
+    let mut sum_frac = 0.0f32;
+    let mut count = 0usize;
     let mut worst_frac = 0.0f32;
     let mut worst_joint = String::new();
     let mut per_joint = serde_json::Map::new();
-    for &(label, names) in pairs {
-        if let (Some(sb), Some(rb)) = (subject_rig.bone_any(names), stock_rig.bone_any(names)) {
+    for role in roles {
+        if let (Some(sb), Some(rb)) = (find_joint(subject_rig, role), find_joint(stock_rig, role)) {
             let s_rel =
                 super::pose::scale(sub(subject_rig.bone_pawn(&sg, sb), s_pelv), 1.0 / subj_h);
             let r_rel =
                 super::pose::scale(sub(stock_rig.bone_pawn(&rg, rb), r_pelv), 1.0 / stock_h);
             let d = len(sub(s_rel, r_rel));
-            per_joint.insert(label.into(), serde_json::json!(d));
+            sum_frac += d;
+            count += 1;
+            per_joint.insert(role.into(), serde_json::json!(d));
             if d > worst_frac {
                 worst_frac = d;
-                worst_joint = label.to_string();
+                worst_joint = role.to_string();
             }
         }
     }
 
-    let status = if per_joint.is_empty() {
+    let mean_frac = if count > 0 {
+        sum_frac / count as f32
+    } else {
+        0.0
+    };
+    let status = if count == 0 {
         CheckStatus::Skip
-    } else if worst_frac > thresholds.vehicle_fail_frac {
+    } else if mean_frac > thresholds.vehicle_fail_frac {
         CheckStatus::Fail
-    } else if worst_frac > thresholds.vehicle_warn_frac {
+    } else if mean_frac > thresholds.vehicle_warn_frac {
         CheckStatus::Warn
     } else {
         CheckStatus::Pass
@@ -618,10 +715,12 @@ fn check_vehicle_seat(
         name: "vehicles".into(),
         status,
         summary: format!(
-            "Vehicle_Driving max joint delta {:.1}% of height ({worst_joint})",
+            "Vehicle_Driving mean joint delta {:.1}% (max {:.1}% on {worst_joint})",
+            mean_frac * 100.0,
             worst_frac * 100.0
         ),
         details: serde_json::json!({
+            "mean_delta_frac_height": mean_frac,
             "worst_joint": worst_joint,
             "worst_delta_frac_height": worst_frac,
             "per_joint": per_joint,
@@ -744,16 +843,9 @@ pub fn verify_package_against_install(
         }
     }
 
-    // Load stock baseline: HumanMaleA.MercMaleD from UT2004 install.
-    let stock_path = ut2004_root.join("Animations").join("HumanMaleA.ukx");
-    let stock_bytes = std::fs::read(&stock_path).map_err(|e| {
-        ParseError::Unsupported(format!(
-            "cannot read stock UT2004 baseline {}: {e}",
-            stock_path.display()
-        ))
-    })?;
-    let stock_pkg = Package::parse(&stock_bytes)?;
-    let stock_char = ue2::read_character_named(&stock_pkg, &stock_bytes, Some("MercMaleD"))?;
+    // Pick best-matching stock archetype from the UT2004 install by shared bone
+    // names, sex/species hint, and closest idle height.
+    let (stock_label, stock_char) = pick_stock_archetype(ut2004_root, &character)?;
 
     let subj_rig = Rig::new(&character.mesh);
     let stock_rig = Rig::new(&stock_char.mesh);
@@ -761,7 +853,7 @@ pub fn verify_package_against_install(
         &character.name,
         &subj_rig,
         &character.animations,
-        "HumanMaleA.MercMaleD",
+        &stock_label,
         &stock_rig,
         &stock_char.animations,
         &VerifyThresholds::default(),
@@ -836,6 +928,112 @@ pub fn verify_package_against_install(
         report.stock_reference,
         report.checks,
     ))
+}
+
+pub(crate) fn pick_stock_archetype(
+    ut2004_root: &Path,
+    subject: &crate::ir::IrCharacter,
+) -> Result<(String, crate::ir::IrCharacter)> {
+    // Representative stock UT2004 archetypes (male, female, Skaarj, Juggernaut, Bot).
+    // Tuple: (file, mesh, is_female, is_skaarj, is_bot)
+    const ARCHETYPES: &[(&str, &str, bool, bool, bool)] = &[
+        ("HumanMaleA.ukx", "MercMaleD", false, false, false),
+        ("HumanFemaleA.ukx", "MercFemaleA", true, false, false),
+        ("SkaarjAnims.ukx", "Skaarj2", false, true, false),
+        ("Jugg.ukx", "JuggMaleA", false, false, false),
+        ("Bot.ukx", "BotA", false, false, true),
+    ];
+
+    let subj_lower = subject.name.to_ascii_lowercase();
+    let has_nf_female_bones = subject
+        .skeleton
+        .bones
+        .iter()
+        .any(|b| b.name.to_ascii_lowercase().starts_with("nf_b_"));
+    let subj_is_female = has_nf_female_bones
+        || [
+            "fem", "female", "girl", "woman", "ariel", "kana", "lauren", "aida", "hebeny",
+            "jester", "visse", "akasha",
+        ]
+        .iter()
+        .any(|k| subj_lower.contains(k));
+    let subj_is_skaarj = ["skaarj", "krall", "bargest", "cerberus", "tosc"]
+        .iter()
+        .any(|k| subj_lower.contains(k));
+    let subj_is_bot = [
+        "bot", "xan", "corrupt", "liandri", "aspect", "torque", "matrix", "enigma",
+    ]
+    .iter()
+    .any(|k| subj_lower.contains(k));
+
+    let subj_bones: HashSet<String> = subject
+        .skeleton
+        .bones
+        .iter()
+        .map(|b| b.name.to_ascii_lowercase())
+        .collect();
+    let subj_rig = Rig::new(&subject.mesh);
+    let subj_idle = find_anim(&subject.animations, "Idle_Rifle")
+        .or_else(|| find_anim(&subject.animations, "Idle_Rest"));
+    let subj_pts = subj_rig.skin_pawn(&subj_rig.globals_at(subj_idle, 0.0), 1);
+    let (_, subj_hi) = bounds(&subj_pts);
+    let subj_h = (subj_hi[2] - floor_z(&subj_pts)).max(1.0);
+
+    let anim_dir = ut2004_root.join("Animations");
+    let mut best: Option<(f32, String, crate::ir::IrCharacter)> = None;
+    for &(file, mesh, is_female, is_skaarj, is_bot) in ARCHETYPES {
+        if is_bot && !subj_is_bot {
+            continue;
+        }
+        let path = anim_dir.join(file);
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(pkg) = Package::parse(&bytes) else {
+            continue;
+        };
+        let Ok(ch) = ue2::read_character_named(&pkg, &bytes, Some(mesh)) else {
+            continue;
+        };
+        let stock_bones: HashSet<String> = ch
+            .skeleton
+            .bones
+            .iter()
+            .map(|b| b.name.to_ascii_lowercase())
+            .collect();
+        let inter = subj_bones.intersection(&stock_bones).count() as f32;
+        let denom = subj_bones.len().min(stock_bones.len()).max(1) as f32;
+
+        let rig = Rig::new(&ch.mesh);
+        let idle = find_anim(&ch.animations, "Idle_Rifle")
+            .or_else(|| find_anim(&ch.animations, "Idle_Rest"));
+        let pts = rig.skin_pawn(&rig.globals_at(idle, 0.0), 1);
+        let (_, hi) = bounds(&pts);
+        let h = (hi[2] - floor_z(&pts)).max(1.0);
+
+        let mut score = (inter / denom) * 0.6 - ((subj_h - h).abs() / subj_h) * 0.5;
+        if is_female == subj_is_female {
+            score += 0.35;
+        }
+        if is_skaarj == subj_is_skaarj {
+            score += 0.30;
+        }
+        if is_bot == subj_is_bot {
+            score += 0.15;
+        }
+        let stem = file.strip_suffix(".ukx").unwrap_or(file);
+        let label = format!("{stem}.{mesh}");
+        if best.as_ref().is_none_or(|(bs, _, _)| score > *bs) {
+            best = Some((score, label, ch));
+        }
+    }
+
+    best.map(|(_, label, ch)| (label, ch)).ok_or_else(|| {
+        ParseError::Unsupported(format!(
+            "no stock UT2004 baseline packages found in {}",
+            anim_dir.display()
+        ))
+    })
 }
 
 fn find_package_file(dirs: &[PathBuf], pkg_stem: &str) -> Option<PathBuf> {

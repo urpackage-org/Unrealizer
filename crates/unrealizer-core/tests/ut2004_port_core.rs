@@ -85,3 +85,103 @@ fn real_ue2_humanfemalea_calibrates_and_self_verifies() {
     );
     assert_eq!(report.overall, CheckStatus::Pass, "{report:#?}");
 }
+
+#[test]
+fn real_uc2_k_female_ports_with_head_merge_skins_and_exact_calibration() {
+    let Some(ukx_path) =
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "K_Female.ukx")
+    else {
+        return;
+    };
+    let Some(skins_path) = unrealizer_core::test_support::test_asset(
+        env!("CARGO_MANIFEST_DIR"),
+        "T_CharacterSkins.utx",
+    ) else {
+        return;
+    };
+
+    let bundle = unrealizer_core::ut2004_port::load_uc2_source(
+        &ukx_path,
+        Some("lauren_body"),
+        None,
+        false,
+        &[skins_path],
+    )
+    .expect("load_uc2_source");
+
+    assert_eq!(bundle.game, unrealizer_core::ut2004_port::SourceGame::Uc2);
+    // Body + auto-paired lauren_head merged onto >=2 raw slots (compacted to Body=0, Head=1 in .uc).
+    assert!(bundle.closure.character.mesh.materials.len() >= 2);
+    assert!(
+        bundle
+            .closure
+            .textures
+            .iter()
+            .filter(|t| t.is_some())
+            .count()
+            >= 2,
+        "both Body and Head textures should resolve from T_CharacterSkins.utx"
+    );
+    assert!(
+        bundle
+            .attach_tags
+            .iter()
+            .any(|t| t.tag.eq_ignore_ascii_case("bip01 l hand")),
+        "expected UC2 akimbo left-hand ATTACHNAME tag: {:?}",
+        bundle.attach_tags
+    );
+
+    let mut opts = unrealizer_core::ut2004_port::PortOptions::new("LaurenUC2Test");
+    opts.target_height_override = Some(92.0);
+    opts.target_floor_override = Some(-44.95);
+
+    let out = unrealizer_core::ut2004_port::port_bundle_to_ut2004(bundle, &opts)
+        .expect("port_bundle_to_ut2004");
+
+    assert!((out.summary.scale_floor.measured_floor_z - (-44.95)).abs() < 1e-2);
+    let q = out.summary.quat_audit.as_ref().expect("quat_audit");
+    assert!(
+        q.sequences_checked >= 200,
+        "got {} seqs",
+        q.sequences_checked
+    );
+    assert!(
+        out.summary.upl_audit.is_clean(),
+        "{:?}",
+        out.summary.upl_audit
+    );
+
+    // Verify all expected UT2004 build files were generated.
+    assert!(out.files.contains_key(std::path::Path::new(
+        "LaurenUC2Test/Models/LaurenUC2Test.psk"
+    )));
+    assert!(out.files.contains_key(std::path::Path::new(
+        "LaurenUC2Test/Models/LaurenUC2Test.psa"
+    )));
+    assert!(out
+        .files
+        .contains_key(std::path::Path::new("System/LaurenUC2Test.upl")));
+    assert!(out
+        .files
+        .contains_key(std::path::Path::new("port_report.json")));
+
+    let uc = String::from_utf8_lossy(
+        out.files
+            .get(std::path::Path::new(
+                "LaurenUC2Test/Classes/LaurenUC2Test.uc",
+            ))
+            .expect("generated .uc"),
+    );
+    assert!(
+        uc.contains("#exec MESH ORIGIN"),
+        "missing calibrated MESH ORIGIN in:\n{uc}"
+    );
+    assert!(
+        uc.contains("#exec MESH SCALE"),
+        "missing calibrated MESH SCALE in:\n{uc}"
+    );
+    assert!(
+        uc.contains("TAG=\"bip01 l hand\""),
+        "missing UC2 akimbo ATTACHNAME in:\n{uc}"
+    );
+}

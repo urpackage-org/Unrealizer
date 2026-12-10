@@ -306,14 +306,13 @@ pub fn character_files(
         uc,
         "#exec MESH MODELIMPORT MESH={mesh_name} MODELFILE=Models\\{name}.psk LODSTYLE=10"
     );
-    if !emit_psa {
-        let placement = mesh
-            .legacy_placement
-            .unwrap_or(crate::ir::mesh::LegacyMeshPlacement {
-                origin: [0.0; 3],
-                rotation: [0; 3],
-                scale: [1.0; 3],
-            });
+    if let Some(placement) = mesh.legacy_placement.or_else(|| {
+        (!emit_psa).then_some(crate::ir::mesh::LegacyMeshPlacement {
+            origin: [0.0; 3],
+            rotation: [0; 3],
+            scale: [1.0; 3],
+        })
+    }) {
         let [ox, oy, oz] = placement.origin;
         let [pitch, yaw, roll] = placement.rotation;
         let _ = writeln!(

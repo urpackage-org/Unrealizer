@@ -389,7 +389,10 @@ pub fn character_files(
     if let Some(b) = skin_ref(0) {
         let _ = write!(player, ",BodySkin={b}");
     }
-    if let Some(f) = skin_ref(1) {
+    // One-material meshes (e.g. a UT3 MasterMesh) still need a FaceSkin: xUtil
+    // rejects a record without one, so reuse the body skin.
+    let face = skin_ref(1).or_else(|| if slots.len() == 1 { skin_ref(0) } else { None });
+    if let Some(f) = face {
         let _ = write!(player, ",FaceSkin={f}");
     }
     if let Some(p) = &stock.portrait {

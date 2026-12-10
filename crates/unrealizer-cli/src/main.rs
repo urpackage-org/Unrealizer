@@ -316,6 +316,9 @@ enum Command {
         /// Extra animation packages (e.g. UT3 CH_AnimHuman.upk / CH_AnimKrall.upk, Unreal II *Anims.gem)
         #[arg(long = "anim-pkg")]
         anim_pkgs: Vec<PathBuf>,
+        /// Material slot texture override `SLOT=TextureName`, looked up in the source then --skins packages (repeatable; e.g. a UT3 MasterMesh whose material is a placeholder)
+        #[arg(long = "texture", value_name = "SLOT=NAME")]
+        textures: Vec<String>,
         /// Path to an installed UT2004 folder for live stock baseline calibration (auto-detected if omitted)
         #[arg(long)]
         ut2004: Option<PathBuf>,
@@ -596,6 +599,7 @@ fn main() -> anyhow::Result<()> {
             name,
             skins,
             anim_pkgs,
+            textures,
             ut2004,
             output,
             compile,
@@ -610,6 +614,7 @@ fn main() -> anyhow::Result<()> {
             name.as_deref(),
             &skins,
             &anim_pkgs,
+            &textures,
             ut2004.as_deref(),
             &output,
             compile,

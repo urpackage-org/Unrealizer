@@ -369,6 +369,8 @@ def run_port_compile(
         cmd += ["--skins", str(sk)]
     for ap in case.get("anim_pkgs", []):
         cmd += ["--anim-pkg", str(ap)]
+    for tx in case.get("textures", []):
+        cmd += ["--texture", str(tx)]
 
     res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if res.returncode != 0:
@@ -601,12 +603,24 @@ def main() -> int:
         action="store_true",
         help="Also port the PC UT99 SGirl, Commando, FCommando and Boss meshes",
     )
+    ap.add_argument(
+        "--cases-json",
+        type=Path,
+        help="JSON list of extra cases (label, name, from, source, asset, skins, anim_pkgs, textures)",
+    )
+    ap.add_argument(
+        "--only-extra",
+        action="store_true",
+        help="Run only the --cases-json cases (skip the built-in matrix)",
+    )
     args = ap.parse_args()
 
     bin_path = find_unrealizer_bin(args.bin)
-    cases = default_cases()
-    if args.ut99_roster:
+    cases = [] if args.only_extra else default_cases()
+    if args.ut99_roster and not args.only_extra:
         cases += ut99_roster_cases()
+    if args.cases_json:
+        cases += json.loads(args.cases_json.read_text(encoding="utf-8"))
     if not cases:
         raise SystemExit("No test character assets found on this machine.")
 

@@ -401,6 +401,15 @@ pub fn synthesize_vehicle_driving(
                 scale(side_axis, lat_sign * hand_lat),
             );
             hand_target[2] = hand_z;
+            // Hunched rigs: take the stock wheel grip (height-scaled, pelvis-relative)
+            // instead, only nudged far enough forward to clear the snout.
+            if is_hunched {
+                if let Some(stock_hand) = map_from_pelvis(hand_role) {
+                    let fwd = dot(sub(stock_hand, s_pelv_pos), seat_fwd_hint);
+                    let push = (head_fwd_pelv + 6.0 - fwd).max(0.0);
+                    hand_target = add(stock_hand, scale(seat_fwd_hint, push));
+                }
+            }
             let pole = add(scale(side_axis, lat_sign * 10.0), [0.0, 0.0, -14.0]);
             // Keep bind wrist alignment along forearm (preserve_end_orient = false)
             // so hands don't droop sharply downward when arms swing forward!

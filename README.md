@@ -256,7 +256,7 @@ cargo run -p unrealizer-cli -- build-map <map.json> -o out-dir/ [--game ut99|ut2
 cargo run -p unrealizer-cli -- games [<install-or-project-dir>...]
 cargo run -p unrealizer-cli -- recipe check <x.recipe.json>...
 cargo run -p unrealizer-cli -- recipe gallery <dir> -o <dir>/index.html
-cargo run -p unrealizer-cli -- port-ut2004 <pkg|.gem|.upk|.umd> [--asset A] [--skins S] [--anim-pkg P] [--compile] -o out-dir/
+cargo run -p unrealizer-cli -- port-ut2004 <pkg|.gem|.upk|.umd> [--asset A] [--skins S] [--anim-pkg P] [--keep-source-grip] [--compile] -o out-dir/
 cargo run -p unrealizer-cli -- verify-ut2004 <built.ukx|built.u> [--mesh M] [--upl U] [--strict]
 cargo run -p unrealizer-cli -- mcp setup
 cargo run -p unrealizer-cli -- mcp --output-dir ./mcp-out

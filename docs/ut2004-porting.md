@@ -82,8 +82,12 @@ When a UT2004 install is detected (or passed via `--ut2004 <DIR>`), `port-ut2004
 2. **Scale and floor grounding:** Solves `MESH SCALE` and `MESH ORIGIN` so standing height and foot-sole Z match the stock archetype, and anchors grounded run/walk/crouch loops to the floor.
 3. **Quaternion continuity and loop seams:** Normalizes non-unit rotations and removes antipodal sign flips (`dot < 0`) so UE2 quaternion slerp never twists limbs backwards mid-clip.
 4. **Weapon basis calibration:** Aligns `Bone_weapon` barrel aim (`dot -> 1.000`) on Biped-family rigs.
-5. **Two-bone IK vehicle seating:** Synthesizes `Vehicle_Driving` directly in pawn space when missing or unseated, keeping hands and feet level on controls and pedals.
-6. **Gait speed and footstep notifies:** Matches locomotion cycle rates to UT2004 speeds (`440 UU/s` run, `176 UU/s` walk/crouch) and inserts `PlayFootStepLeft` / `PlayFootStepRight` notifies at real foot-landing frames.
+5. **Two-bone IK vehicle seating:** Synthesizes `Vehicle_Driving` directly in pawn space when missing or unseated, keeping hands and feet level on controls and pedals. Every seated clip (source or synthesized) is then moved so the pelvis sits at stock's seated height above the floor, scaled by body height, so the driver sits on the seat instead of floating over it.
+6. **Gait speed and footstep notifies:** Matches locomotion cycle rates to UT2004 speeds (`440 UU/s` run, `176 UU/s` walk/crouch) and inserts `PlayFootStepLeft` / `PlayFootStepRight` notifies at real foot-landing frames. Notifies are written as `#exec ANIM NOTIFY` lines **after** `#exec ANIM DIGEST` (before it, ucc drops them silently).
+6a. **Core slot fill:** Stock moves the character lacks (`TurnL/R`, `Rifle_Aimed/Burst`, `Biggun_*`, `Crouch_Aimed/Burst`, `WallDodge*`, `DoubleJump*`, `Weapon_Switch`, `Hit*`) are filled from the character's own nearest clip; hits with no source get a short synthesized flinch. Swim clips are not invented (UC2 has none).
+6b. **Stock timing parity:** Run/walk/crouch loops are retimed so planted-foot speed matches the stock archetype (no foot slide), and dodges, jumps, hits and weapon switch are retimed to within 10% of stock length.
+6c. **Per-frame weapon hold:** In the hold clips (`Idle_Rifle`, `Idle_Biggun`, `*_Aimed`, `*_Burst`, `Crouch_*`) the gun hand and support hand are solved by two-bone IK to where the stock archetype holds the gun, frame by frame, scaled by height, with the elbow pole aimed at stock's elbow. `--keep-source-grip` turns this off (used for Xan Boss, whose UT3 shoulder pads ride up under the stock grip).
+6d. **Player sex:** `.upl` `Sex=Female` is set from the same name/skeleton guess used to pick the stock archetype (catches UT99 `SGirl`/`FCommando`, UC1 `*Fem*`, UC2 heroines).
 7. **Retail 3369 `.upl` safety:** Prevents stock roster name collisions (auto-suffixing `_UT99`, `_UC1`, `_UC2`, `_U2`, `_UT3`), checks required fields and duplicate names, and flags any `Menu=` value other than `""` or `"SP"` (non-standard `Menu=` values hide characters behind a question mark on retail 3369; `port-ut2004` emits an empty `Menu=""` by default). Note: `--anim-pkg` accepts both external UT3 `AnimSet` `.upk` files and companion Unreal II `*Anims.gem` files.
 
 ---
@@ -132,3 +136,13 @@ python3 scripts/verify_ut2004_sandbox_matrix.py [--ut99-roster] [--cases-json ex
 `--ut99-roster` adds the PC UT99 SGirl, Commando, FCommando and Boss meshes. `--cases-json` adds your own cases (a JSON list of objects with `label`, `name`, `from`, `source`, `asset`, `head`, `skins`, `anim_pkgs`), and `--only-extra` runs just those.
 
 The harness compiles all five ports via `port-ut2004 --compile`, checks all 8 binary metrics (including `foot_slide`), renders a 5x3 visual contact sheet (`Idle_Rifle`, `RunF`, `Vehicle_Driving`) directly from the compiled `.u` binaries, and boots a live retail-3369 UT2004 dedicated server (`wine UCC.exe server`) with a probe mutator verifying `.upl` roster visibility, `DynamicLoadObject` mesh/skin/species loads, live `xPawn.Setup`, and animation playback.
+
+---
+
+## Status (2026-12-10, local only)
+
+Checked against the porting checklist (`~/Projects/ut2004-port-check`, `portcheck check` with a `[reference]` table pinning each port to its `stock_baseline`), 11-character sandbox:
+
+- timing PASS 10/11 (UC2 Lauren: no swim clips in the source); scale PASS 11/11; ground 9 pass, 2 warn; vehicles 1 pass, 8 warn (6.9-8.1% of height, knees); weapons within 4% of stock except Xan Boss (kept own grip by choice).
+- Retail 3369 soak: 11/11 load and animate.
+- Not done (stopped by owner 2026-12-10): red/blue/green/gold team skins (portcheck wants `{BodySkin}_0..3`), UC2 Lauren swim, lining up the release packs against these ports.

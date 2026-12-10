@@ -25,8 +25,8 @@ use super::calibrate::{
     solve_weapon_and_akimbo_basis, QuatAuditReport, ScaleFloorSolution, WeaponBasisSolution,
 };
 use super::motion::{
-    align_weapon_hold, detect_footstep_notifies, match_locomotion_gait_rate,
-    smooth_upper_body_sequence, synthesize_hit_flinch, synthesize_vehicle_driving,
+    align_weapon_hold, detect_footstep_notifies, match_locomotion_gait_rate, planted_foot_speed,
+    retime_sequence, smooth_upper_body_sequence, synthesize_hit_flinch, synthesize_vehicle_driving,
 };
 use super::pose::{bounds, floor_z, Rig};
 use super::upl::{audit_upl, parse_upl, UplAudit};
@@ -225,6 +225,42 @@ fn fill_core_slots(character: &mut crate::ir::IrCharacter) -> Vec<String> {
     }
     added
 }
+
+/// Locomotion loops the engine moves at fixed pawn speeds: matched to stock by
+/// planted-foot speed so feet don't slide.
+const STOCK_SPEED_LOOPS: &[&str] = &[
+    "RunF", "RunB", "RunL", "RunR", "WalkF", "WalkB", "WalkL", "WalkR", "CrouchF", "CrouchB",
+    "CrouchL", "CrouchR",
+];
+
+/// One-shots whose length is tied to gameplay timing: matched to stock length.
+const STOCK_LENGTH_CLIPS: &[&str] = &[
+    "Weapon_Switch",
+    "Rifle_Burst",
+    "Biggun_Burst",
+    "Crouch_Burst",
+    "Jump_Takeoff",
+    "Jump_Land",
+    "DodgeF",
+    "DodgeB",
+    "DodgeL",
+    "DodgeR",
+    "DoubleJumpF",
+    "DoubleJumpB",
+    "DoubleJumpL",
+    "DoubleJumpR",
+    "WallDodgeF",
+    "WallDodgeB",
+    "WallDodgeL",
+    "WallDodgeR",
+    "TurnL",
+    "TurnR",
+    "HitF",
+    "HitB",
+    "HitL",
+    "HitR",
+    "Hit_Head",
+];
 
 const GROUNDED_CLIPS: &[&str] = &[
     "Idle_Rest",
@@ -656,6 +692,73 @@ pub fn port_bundle_to_ut2004(
                         names.join(", ")
                     ));
                 }
+            }
+        }
+    }
+
+    // 5f. Stock timing parity: locomotion loops get stock planted-foot speed,
+    // gameplay one-shots get stock length (pose of every frame unchanged).
+    if !uses_stock_anim_link && opts.match_gait_rate {
+        if let Some((_, ref stock_ch)) = stock_match {
+            let mesh_snap = bundle.closure.character.mesh.clone();
+            let subj_rig = Rig::new(&mesh_snap);
+            let stock_rig = Rig::new(&stock_ch.mesh);
+            let mut retimed = Vec::new();
+            for seq in &mut bundle.closure.character.animations {
+                // Frame count the PSA writer will emit (it also counts keys
+                // past `num_frames`), so lengths here match the built package.
+                let rate = seq.rate.max(0.001);
+                let key_frames = seq
+                    .tracks
+                    .iter()
+                    .map(|t| {
+                        let by_time = t
+                            .times
+                            .last()
+                            .filter(|x| x.is_finite() && **x >= 0.0)
+                            .map_or(1, |x| (x * rate - 1e-3).ceil().max(0.0) as i32 + 1);
+                        by_time.max(t.times.len() as i32)
+                    })
+                    .max()
+                    .unwrap_or(1);
+                seq.num_frames = seq.num_frames.max(key_frames).max(1);
+                let Some(stock_seq) = stock_ch
+                    .animations
+                    .iter()
+                    .find(|a| a.name.eq_ignore_ascii_case(&seq.name))
+                else {
+                    continue;
+                };
+                let is = |list: &[&str]| list.iter().any(|n| n.eq_ignore_ascii_case(&seq.name));
+                let k = if is(STOCK_SPEED_LOOPS) {
+                    match (
+                        planted_foot_speed(&subj_rig, seq),
+                        planted_foot_speed(&stock_rig, stock_seq),
+                    ) {
+                        (Some(v), Some(rv)) if v > 1.0 && rv > 1.0 => rv / v,
+                        _ => continue,
+                    }
+                } else if is(STOCK_LENGTH_CLIPS) {
+                    let d = seq.num_frames as f32 / seq.rate.max(0.001);
+                    let rd = stock_seq.num_frames as f32 / stock_seq.rate.max(0.001);
+                    if d <= 0.0 || rd <= 0.0 {
+                        continue;
+                    }
+                    d / rd
+                } else {
+                    continue;
+                };
+                if (k - 1.0).abs() > 0.01 {
+                    retime_sequence(seq, k);
+                    retimed.push(format!("{} x{k:.2}", seq.name));
+                }
+            }
+            if !retimed.is_empty() {
+                notes.push(format!(
+                    "matched stock timing (foot speed / length) on {} clip(s): {}",
+                    retimed.len(),
+                    retimed.join(", ")
+                ));
             }
         }
     }

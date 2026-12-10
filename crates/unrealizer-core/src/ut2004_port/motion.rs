@@ -594,6 +594,64 @@ pub fn synthesize_hit_flinch(
     })
 }
 
+/// Ground speed of the planted foot over one locomotion cycle (UU/s): the
+/// median horizontal speed of the lower foot over 32 even samples, counting
+/// only samples where that foot is within 3 UU of the cycle floor. Same
+/// measure as the owner's `portcheck` timing item, so stock and port compare
+/// like for like.
+pub fn planted_foot_speed(rig: &Rig<'_>, seq: &IrAnimSequence) -> Option<f32> {
+    let (lf, rf) = (find_joint(rig, "lfoot")?, find_joint(rig, "rfoot")?);
+    const N: usize = 32;
+    let dur = seq.num_frames as f32 / seq.rate.max(0.001);
+    if dur <= 0.0 || seq.num_frames < 2 {
+        return None;
+    }
+    let last = (seq.num_frames - 1) as f32;
+    let pos: Vec<(V3, V3)> = (0..=N)
+        .map(|k| {
+            let g = rig.globals_at(Some(seq), last * k as f32 / N as f32);
+            (rig.bone_pawn(&g, lf), rig.bone_pawn(&g, rf))
+        })
+        .collect();
+    let floor = pos
+        .iter()
+        .map(|(l, r)| l[2].min(r[2]))
+        .fold(f32::MAX, f32::min);
+    let dt = dur / N as f32;
+    let mut speeds = Vec::new();
+    for k in 0..N {
+        let (l0, r0) = pos[k];
+        let (l1, r1) = pos[k + 1];
+        let (a0, a1) = if l0[2] <= r0[2] { (l0, l1) } else { (r0, r1) };
+        if a0[2] - floor > 3.0 {
+            continue;
+        }
+        speeds.push(((a1[0] - a0[0]).powi(2) + (a1[1] - a0[1]).powi(2)).sqrt() / dt);
+    }
+    if speeds.is_empty() {
+        return None;
+    }
+    speeds.sort_by(f32::total_cmp);
+    Some(speeds[speeds.len() / 2])
+}
+
+/// Play `seq` `k` times faster (`k > 1` shortens it): scales the rate and every
+/// key and notify time, so each frame's pose is unchanged.
+pub fn retime_sequence(seq: &mut IrAnimSequence, k: f32) {
+    if !(k.is_finite() && k > 0.0) {
+        return;
+    }
+    seq.rate *= k;
+    for tr in &mut seq.tracks {
+        for t in &mut tr.times {
+            *t /= k;
+        }
+    }
+    for n in &mut seq.notifies {
+        n.time /= k;
+    }
+}
+
 /// Zero-phase Gaussian smoothing of upper-body rotation/translation tracks to
 /// eliminate high-frequency mocap wobble (e.g. Unreal II's >7 Hz shake) while
 /// leaving leg bones strictly untouched so planted feet never slide.

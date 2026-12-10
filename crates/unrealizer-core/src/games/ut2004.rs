@@ -338,6 +338,23 @@ pub fn character_files(
             "#exec ANIM IMPORT ANIM={anim_name} ANIMFILE=Models\\{name}.psa COMPRESS=1 IMPORTSEQS=1"
         );
         let _ = writeln!(uc, "#exec ANIM DIGEST ANIM={anim_name} USERAWINFO VERBOSE");
+        // Notifies (footsteps, sounds) go after DIGEST (ucc drops them before it).
+        // IR times are seconds; `ANIM NOTIFY` takes 0..1 of the sequence.
+        for seq in &closure.character.animations {
+            let dur = seq.num_frames as f32 / seq.rate.max(0.001);
+            for n in &seq.notifies {
+                if dur <= 0.0 || n.function.is_empty() || n.function.contains(char::is_whitespace) {
+                    continue;
+                }
+                let _ = writeln!(
+                    uc,
+                    "#exec ANIM NOTIFY ANIM={anim_name} SEQ={} TIME={:.4} FUNCTION={}",
+                    seq.name,
+                    (n.time / dur).clamp(0.0, 1.0),
+                    n.function
+                );
+            }
+        }
         let _ = writeln!(
             uc,
             "#exec MESH DEFAULTANIM MESH={mesh_name} ANIM={anim_name}"

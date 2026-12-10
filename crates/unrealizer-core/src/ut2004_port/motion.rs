@@ -76,6 +76,28 @@ fn pawn_orient_to_local_ue2(
 /// to `[|L1 - L2| + eps, L1 + L2 - eps]`) with the bend plane facing `pole_dir_pawn`.
 /// Returns the final distance `|end_pawn - target_pawn|` in UU.
 pub fn solve_two_bone_ik_in_place(
+    rig: &Rig,
+    locals: &mut [(Q, V3)],
+    upper_idx: usize,
+    mid_idx: usize,
+    end_idx: usize,
+    target_pawn: V3,
+    pole_pawn: V3,
+) -> f32 {
+    solve_two_bone_ik_opts(
+        rig,
+        locals,
+        upper_idx,
+        mid_idx,
+        end_idx,
+        target_pawn,
+        pole_pawn,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_two_bone_ik_opts(
     rig: &Rig<'_>,
     locals: &mut [(Q, V3)],
     upper_idx: usize,
@@ -83,6 +105,7 @@ pub fn solve_two_bone_ik_in_place(
     end_idx: usize,
     target_pawn: V3,
     pole_dir_pawn: V3,
+    preserve_end_orient: bool,
 ) -> f32 {
     let g0 = fk(&rig.parents, locals);
     let a = rig.bone_pawn(&g0, upper_idx);
@@ -138,10 +161,10 @@ pub fn solve_two_bone_ik_in_place(
     let w_mid_new = qnorm(qmul(r2, rig.bone_rot_pawn(&g1, mid_idx)));
     locals[mid_idx].0 = pawn_orient_to_local_ue2(rig, &g1, mid_idx, w_mid_new);
 
-    // 3. Preserve the end effector's original pawn-space orientation so feet
-    //    stay level on pedals and wrists do not twist wildly with limb swing.
     let g2 = fk(&rig.parents, locals);
-    locals[end_idx].0 = pawn_orient_to_local_ue2(rig, &g2, end_idx, w_end_orig);
+    if preserve_end_orient {
+        locals[end_idx].0 = pawn_orient_to_local_ue2(rig, &g2, end_idx, w_end_orig);
+    }
 
     len(sub(rig.bone_pawn(&g2, end_idx), target_pawn))
 }
@@ -243,7 +266,7 @@ pub fn synthesize_vehicle_driving(
 
     // 1. Lower the subject's root slightly (matching stock's seated pelvis drop,
     //    clamped to [-10, 0] UU) so the character sits naturally in the cockpit
-    //    without sinking below the seat/camera frame.
+    //    without tilting the head backward toward the sky.
     let sg_init = fk(&subject_rig.parents, &locals);
     let s_pelv_init = subject_rig.bone_pawn(&sg_init, s_pelvis);
     let raw_pelv_dz = (r_pelv_pos[2] - s_pelv_init[2]).clamp(-10.0, 0.0);
@@ -260,52 +283,116 @@ pub fn synthesize_vehicle_driving(
         Some(add(s_pelv_pos, scale(rel, height_ratio)))
     };
 
-    // Infer subject pawn forward direction from stock seat feet (pelvis -> feet
-    // sits forward+down in UT2004 Vehicle_Driving).
-    let seat_fwd_hint = map_from_pelvis("rfoot")
-        .map(|f| {
-            let d = sub(f, s_pelv_pos);
+    // Infer subject pawn forward direction from the MIDPOINT of BOTH stock feet
+    // (using only `rfoot` skews the forward axis ~22 deg right and pushes the
+    // right hand backward across the chest!).
+    let seat_fwd_hint = match (map_from_pelvis("lfoot"), map_from_pelvis("rfoot")) {
+        (Some(lf), Some(rf)) => {
+            let mid = scale(add(lf, rf), 0.5);
+            let d = sub(mid, s_pelv_pos);
             normalize([d[0], d[1], 0.0]).unwrap_or([1.0, 0.0, 0.0])
-        })
-        .unwrap_or([1.0, 0.0, 0.0]);
+        }
+        _ => [1.0, 0.0, 0.0],
+    };
+    let side_axis = [-seat_fwd_hint[1], seat_fwd_hint[0], 0.0];
 
-    // 2. Solve both legs (knees bend forward & slightly outward toward pedals).
-    for (knee_role, foot_role, side_y) in [("rknee", "rfoot", 1.0f32), ("lknee", "lfoot", -1.0f32)]
-    {
-        if let (Some((u, m, e)), Some(foot_target)) = (
-            limb_chain(subject_rig, knee_role, foot_role),
-            map_from_pelvis(foot_role),
-        ) {
+    // 2. Solve both legs symmetrically toward comfortable seated pedal targets
+    //    (knees cleanly bent ~95-110 deg AND clearly below chest/hand height so
+    //    hunched rigs like UT3 Krall never deep-squat into their own elbows).
+    let mut max_knee_z = s_pelv_pos[2];
+    for (knee_role, foot_role) in [("rknee", "rfoot"), ("lknee", "lfoot")] {
+        if let Some((u, m, e)) = limb_chain(subject_rig, knee_role, foot_role) {
             let sg_cur = fk(&subject_rig.parents, &locals);
             let hip_pos = subject_rig.bone_pawn(&sg_cur, u);
-            let pole = map_from_pelvis(knee_role)
-                .map(|k| add(sub(k, hip_pos), [4.0, side_y * 2.0, 2.0]))
-                .unwrap_or(add(seat_fwd_hint, [0.0, side_y * 0.15, 0.15]));
+            let knee_pos = subject_rig.bone_pawn(&sg_cur, m);
+            let foot_pos = subject_rig.bone_pawn(&sg_cur, e);
+            let lat_sign = if dot(sub(hip_pos, s_pelv_pos), side_axis) >= 0.0 {
+                1.0
+            } else {
+                -1.0
+            };
+            let leg_len = (len(sub(knee_pos, hip_pos)) + len(sub(foot_pos, knee_pos))).max(20.0);
+            // Symmetric pedal target: forward ~0.62*L, downward ~0.50*L, slight outward stance
+            // so knees sit cleanly bent AND comfortably below chest/hand level even on hunched rigs.
+            let mut rel = add(
+                add(
+                    scale(seat_fwd_hint, 0.62 * leg_len),
+                    scale(side_axis, lat_sign * (0.09 * leg_len)),
+                ),
+                [0.0, 0.0, -0.50 * leg_len],
+            );
+            let max_seated_reach = 0.88 * leg_len;
+            let d = len(rel);
+            if d > max_seated_reach {
+                rel = scale(rel, max_seated_reach / d);
+            }
+            let foot_target = add(hip_pos, rel);
+            let pole = add(
+                add(scale(seat_fwd_hint, 14.0), scale(side_axis, lat_sign * 4.0)),
+                [0.0, 0.0, 1.0],
+            );
             solve_two_bone_ik_in_place(subject_rig, &mut locals, u, m, e, foot_target, pole);
+            let sg_after = fk(&subject_rig.parents, &locals);
+            max_knee_z = max_knee_z.max(subject_rig.bone_pawn(&sg_after, m)[2]);
         }
     }
 
-    // 3. Solve both arms toward stock's pelvis-relative steering-wheel grip,
-    //    ensuring hands reach cleanly FORWARD of the shoulders (never pulled
-    //    back into the chest or up into the snout on hunched rigs).
-    for (elbow_role, hand_role, side_y) in
-        [("relbow", "rhand", 1.0f32), ("lelbow", "lhand", -1.0f32)]
-    {
-        if let (Some((u, m, e)), Some(mut hand_target)) = (
-            limb_chain(subject_rig, elbow_role, hand_role),
-            map_from_pelvis(hand_role),
-        ) {
+    // 3. Solve BOTH arms to a 100% MIRROR-SYMMETRIC two-handed steering-wheel
+    //    grip clearly ahead of shoulders & hunched snouts and comfortably above knees.
+    let head_fwd_pelv = find_joint(subject_rig, "head")
+        .map(|hb| {
+            dot(
+                sub(subject_rig.bone_pawn(&sg0, hb), s_pelv_pos),
+                seat_fwd_hint,
+            )
+        })
+        .unwrap_or(0.0);
+    for (elbow_role, hand_role) in [("relbow", "rhand"), ("lelbow", "lhand")] {
+        if let Some((u, m, e)) = limb_chain(subject_rig, elbow_role, hand_role) {
             let sg_cur = fk(&subject_rig.parents, &locals);
             let sh_pos = subject_rig.bone_pawn(&sg_cur, u);
-            let fwd_reach = dot(sub(hand_target, sh_pos), seat_fwd_hint);
-            if fwd_reach < 14.0 {
-                hand_target = add(hand_target, scale(seat_fwd_hint, 14.0 - fwd_reach));
-            }
-            hand_target[2] = hand_target[2].min(sh_pos[2] - 2.0);
-            let pole = map_from_pelvis(elbow_role)
-                .map(|el| add(sub(el, sh_pos), [0.0, side_y * 6.0, -8.0]))
-                .unwrap_or([0.0, side_y, -0.8]);
-            solve_two_bone_ik_in_place(subject_rig, &mut locals, u, m, e, hand_target, pole);
+            let el_pos = subject_rig.bone_pawn(&sg_cur, m);
+            let ha_pos = subject_rig.bone_pawn(&sg_cur, e);
+            let lat_sign = if dot(sub(sh_pos, s_pelv_pos), side_axis) >= 0.0 {
+                1.0
+            } else {
+                -1.0
+            };
+            let arm_len = (len(sub(el_pos, sh_pos)) + len(sub(ha_pos, el_pos))).max(16.0);
+            let sh_fwd = dot(sub(sh_pos, s_pelv_pos), seat_fwd_hint);
+            let is_hunched = head_fwd_pelv > sh_fwd + 4.0;
+            // Place both hands symmetrically on the steering wheel: clearly forward
+            // of shoulders AND well ahead of hunched snouts (UT3 Krall) & below jaw height.
+            let hand_fwd = if is_hunched {
+                (sh_fwd + 0.88 * arm_len)
+                    .max(head_fwd_pelv + 16.0)
+                    .min(sh_fwd + 0.96 * arm_len)
+            } else {
+                (sh_fwd + 0.82 * arm_len)
+                    .max(head_fwd_pelv + 12.0)
+                    .min(sh_fwd + 0.94 * arm_len)
+            };
+            let hand_lat = (dot(sub(sh_pos, s_pelv_pos), side_axis).abs() * 0.94).max(10.5);
+            let hand_z = if is_hunched {
+                (sh_pos[2] - 0.26 * arm_len)
+                    .max(s_pelv_pos[2] + 8.0)
+                    .max(max_knee_z + 6.0)
+                    .min(sh_pos[2] - 6.0)
+            } else {
+                (sh_pos[2] - 0.14 * arm_len)
+                    .max(s_pelv_pos[2] + 10.0)
+                    .max(max_knee_z + 10.0)
+                    .min(sh_pos[2] - 1.5)
+            };
+            let mut hand_target = add(
+                add(s_pelv_pos, scale(seat_fwd_hint, hand_fwd)),
+                scale(side_axis, lat_sign * hand_lat),
+            );
+            hand_target[2] = hand_z;
+            let pole = add(scale(side_axis, lat_sign * 10.0), [0.0, 0.0, -14.0]);
+            // Keep bind wrist alignment along forearm (preserve_end_orient = false)
+            // so hands don't droop sharply downward when arms swing forward!
+            solve_two_bone_ik_opts(subject_rig, &mut locals, u, m, e, hand_target, pole, false);
         }
     }
 

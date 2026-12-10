@@ -277,6 +277,24 @@ def default_cases() -> list[dict[str, Any]]:
                 "anim_pkgs": [],
             }
         )
+    ps2_male = Path.home() / "Projects/UT99 Characters for UT2004/work/01_extract/ps2_skeletal/src/ut_ps2_male.PSK"
+    ps2_male_psa = ps2_male.with_name("ut_ps2_male.PSA")
+    soldier_skins = next(
+        (p for p in [ut99 / "Textures/Soldierskins.utx", ut99 / "Textures/SoldierSkins.utx"] if p.is_file()),
+        None,
+    )
+    if ps2_male.is_file() and ps2_male_psa.is_file() and soldier_skins is not None:
+        cases.append(
+            {
+                "label": "UT99 PS2 Male",
+                "name": "UT99PS2MaleSB",
+                "from": "ut99",
+                "source": ps2_male,
+                "asset": None,
+                "skins": [soldier_skins],
+                "anim_pkgs": [ps2_male_psa],
+            }
+        )
     if (assets / "HumanFemaleA.ukx").is_file():
         cases.append(
             {

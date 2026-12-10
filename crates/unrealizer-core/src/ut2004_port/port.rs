@@ -432,20 +432,9 @@ pub fn port_bundle_to_ut2004(
                         .is_some_and(|c| c.status == CheckStatus::Fail)
                 };
                 if needs_ik {
-                    let s_idle = bundle
-                        .closure
-                        .character
-                        .animations
-                        .iter()
-                        .find(|a| a.name.eq_ignore_ascii_case("Idle_Rifle"))
-                        .or_else(|| {
-                            bundle
-                                .closure
-                                .character
-                                .animations
-                                .iter()
-                                .find(|a| a.name.eq_ignore_ascii_case("Idle_Rest"))
-                        });
+                    // Start seated Vehicle_Driving IK from the character's own
+                    // 100% symmetric, square-shouldered bind pose (`None`) so
+                    // rifle-stance torso twist never folds one arm across the chest!
                     let stock_pts = stock_rig.skin_pawn(
                         &stock_rig.globals_at(
                             stock_ch
@@ -459,7 +448,7 @@ pub fn port_bundle_to_ut2004(
                     let (_, shi) = bounds(&stock_pts);
                     let stock_h = (shi[2] - floor_z(&stock_pts)).max(1.0);
                     if let Some(veh_seq) = synthesize_vehicle_driving(
-                        &subj_rig, s_idle, target_h, &stock_rig, stock_veh, stock_h,
+                        &subj_rig, None, target_h, &stock_rig, stock_veh, stock_h,
                     ) {
                         if let Some(existing) = bundle
                             .closure

@@ -47,6 +47,7 @@ pub struct MapBuilder {
     previews: HashMap<String, Arc<ViewMesh>>,
     project_file: String,
     export_dir: String,
+    picker: crate::file_dialog::InlinePicker,
     snap: bool,
     pickup_pick: usize,
     last_steps: Option<String>,
@@ -120,6 +121,7 @@ impl Default for MapBuilder {
             previews: HashMap::new(),
             project_file: out.join("DM-MyFirstMap.map.json").display().to_string(),
             export_dir: out.display().to_string(),
+            picker: crate::file_dialog::InlinePicker::default(),
             snap: true,
             pickup_pick: 0,
             last_steps: None,
@@ -904,6 +906,13 @@ impl MapBuilder {
                 }
                 ui.horizontal(|ui| {
                     let l = ui.label("Folder");
+                    self.picker.pick_folder_button(
+                        ui,
+                        1,
+                        &mut self.export_dir,
+                        "Choose Map Export Folder",
+                        "Choose an export folder",
+                    );
                     ui.add(
                         egui::TextEdit::singleline(&mut self.export_dir)
                             .desired_width(f32::INFINITY),

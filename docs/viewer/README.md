@@ -1,9 +1,9 @@
 # Unrealizer viewer
 
 `crates/unrealizer-viewer` is a 3D asset viewer with an Unreal Engine 5
-editor look: Content Browser on the left, viewport in the middle, Details on
-the right, Output Log at the bottom. It uses egui/eframe on wgpu (Vulkan,
-Metal, DX12 or GL).
+editor look: Content Browser on the left, Welcome Home screen and 3D viewport
+in the middle, Details and builders on the right, and a collapsible Activity Log
+at the bottom. It uses egui/eframe on wgpu (Vulkan, Metal, DX12 or GL).
 
 ```
 cargo run --release -p unrealizer-viewer                       # browse ./test-assets
@@ -34,16 +34,18 @@ Content Browser: folders → packages → the meshes inside each package.
 
 ![Content Browser tree](content-tree.png)
 
-- The top root is the folder from the path bar (⬆ goes up a level).
+- The top root is the folder from the path bar (`⬆` goes up a level, `📂` opens a system folder picker; `File › Open File…` (`Ctrl+O`) and `File › Open Folder…` (`Ctrl+Shift+O`) also use native OS dialogs, and `File › Recent Files` lists recently opened assets).
+- **Welcome Home screen**: when nothing is open, the center view shows quick **Open File…** / **Open Folder…** buttons, clickable cards for detected **Game installs**, and your **Recent files**.
 - **Game installs** lists Unreal games found in the usual Steam libraries
   (Linux, Flatpak, macOS, Windows) and retail folders such as `C:\UT2004`.
 - Folders and packages are read the first time you expand them, so a full
   install stays fast. Clicking a package opens its first mesh. Expanding it
-  (▶) lists its SkeletalMesh / StaticMesh / LodMesh exports by name.
+  (▶) lists its viewable SkeletalMesh / StaticMesh / LodMesh exports by name.
 - Right-click a folder or install for **Browse from here**. The search box
-  filters file names in expanded folders.
+  searches across the current folder and closed subfolders (with quick
+  **All · Models · Maps · Textures · Audio** category filter buttons).
 - **Drop** a file, `.recipe.json` mix, or folder on the window to open it.
-- **Right-click → Quick export** on any package, export, archive entry, mesh, texture, or audio clip writes ready-to-use files into `Documents/Unrealizer/exports/`.
+- **Right-click → Quick export** on any package, export, archive entry, mesh, texture, or audio clip writes ready-to-use files into `Documents/Unrealizer/exports/`. Saves pop up a toast banner with an **Open folder** button; the bottom **Activity Log** stays tucked behind **📋 Log** in the status bar until you need it.
 
 Expanding a `.pak` or `.utoc` lists its `.uasset` and `.umap` entries. Click
 one to open it.
@@ -80,7 +82,8 @@ tuned without reloading or moving the camera:
   cutoff, Translucent, Additive, Modulate), Tint color, Unlit, and Two-sided.
 - **⟲** (or **⟲ Reset all**) restores any overridden slot back to the model's
   original material.
-- **💾 Export glTF** (`File › Export glTF` / `Ctrl+E`, viewport toolbar, or Details) saves the open 3D model — including all texture swaps, blend/tint/unlit edits, and the current animation pose — to `Documents/Unrealizer/exports/`.
+- **💾 Export 3D Model** (`File › Export 3D Model (glTF)` / `Ctrl+E`, or the viewport toolbar) saves the open 3D model — including all texture swaps, blend/tint/unlit edits, and the current animation pose — to `Documents/Unrealizer/exports/`.
+- **Text Size** (`View › Text Size`, or `Ctrl+=` / `Ctrl+-` / `Ctrl+0`) scales interface text and buttons between 85% and 140% and remembers your setting.
 
 ## Animation
 

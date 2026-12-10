@@ -14,6 +14,17 @@ use crate::theme::ThemeKind;
 
 pub const MIN_EXPOSURE: f32 = 0.5;
 pub const MAX_EXPOSURE: f32 = 2.5;
+pub const MIN_UI_SCALE: f32 = 0.85;
+pub const MAX_UI_SCALE: f32 = 1.40;
+pub const MAX_RECENT_FILES: usize = 8;
+
+/// Preset UI text sizes shown in `View > Text Size`.
+pub const UI_SCALE_PRESETS: &[(&str, f32)] = &[
+    ("Small (90%)", 0.90),
+    ("Normal (100%)", 1.00),
+    ("Large (115%)", 1.15),
+    ("Extra Large (130%)", 1.30),
+];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -26,6 +37,15 @@ pub struct ViewerPrefs {
     pub view_mode: ViewMode,
     pub show_grid: bool,
     pub show_bones: bool,
+    /// Show the bottom Activity / Output Log panel (hidden by default for a cleaner view).
+    #[serde(default)]
+    pub show_output_log: bool,
+    /// UI zoom / text size multiplier (0.85..=1.40).
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
+    /// Recently opened files, newest first.
+    #[serde(default)]
+    pub recent_files: Vec<PathBuf>,
     /// Ask GitHub once at startup whether a newer release exists.
     #[serde(default = "default_true")]
     pub check_updates_on_startup: bool,
@@ -35,6 +55,10 @@ pub struct ViewerPrefs {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_ui_scale() -> f32 {
+    1.0
 }
 
 impl Default for ViewerPrefs {
@@ -48,6 +72,9 @@ impl Default for ViewerPrefs {
             view_mode: ViewMode::Lit,
             show_grid: true,
             show_bones: false,
+            show_output_log: false,
+            ui_scale: 1.0,
+            recent_files: Vec::new(),
             check_updates_on_startup: true,
             last_folder: None,
         }
@@ -107,12 +134,28 @@ impl ViewerPrefs {
     /// Clamp numeric values and apply these preferences onto a viewport's [`RenderOptions`].
     pub fn apply_to_options(&mut self, opts: &mut RenderOptions) {
         self.exposure = self.exposure.clamp(MIN_EXPOSURE, MAX_EXPOSURE);
+        self.ui_scale = self.ui_scale.clamp(MIN_UI_SCALE, MAX_UI_SCALE);
         opts.mode = self.view_mode;
         opts.show_grid = self.show_grid;
         opts.show_bones = self.show_bones;
         opts.background = self.backdrop.linear_rgb(self.custom_bg_srgb);
         opts.lighting = self.lighting.rig();
         opts.exposure = self.exposure;
+    }
+
+    /// Record a recently opened file (newest first, deduplicated, capped).
+    pub fn push_recent(&mut self, path: &Path) {
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        self.recent_files.retain(|p| p != path);
+        self.recent_files.insert(0, path.to_path_buf());
+        self.recent_files.truncate(MAX_RECENT_FILES);
+    }
+
+    /// Remove all entries from the recent files list.
+    pub fn clear_recent(&mut self) {
+        self.recent_files.clear();
     }
 
     /// Draw shared Model Lighting, Brightness, Custom Backdrop, and Reset Look controls.
@@ -175,6 +218,8 @@ impl ViewerPrefs {
         };
         let mut prefs: Self = serde_json::from_str(&raw).unwrap_or_default();
         prefs.exposure = prefs.exposure.clamp(MIN_EXPOSURE, MAX_EXPOSURE);
+        prefs.ui_scale = prefs.ui_scale.clamp(MIN_UI_SCALE, MAX_UI_SCALE);
+        prefs.recent_files.truncate(MAX_RECENT_FILES);
         prefs
     }
 
@@ -227,6 +272,9 @@ mod tests {
             view_mode: ViewMode::Clay,
             show_grid: false,
             show_bones: true,
+            show_output_log: true,
+            ui_scale: 1.15,
+            recent_files: vec![PathBuf::from("/games/UT2004/Animations/HumanFemaleA.ukx")],
             check_updates_on_startup: false,
             last_folder: Some(PathBuf::from("/games/UT2004")),
         };
@@ -234,17 +282,37 @@ mod tests {
         let parsed: ViewerPrefs = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, prefs);
         assert!(!parsed.check_updates_on_startup);
+        assert!(parsed.show_output_log);
+        assert!((parsed.ui_scale - 1.15).abs() < 1e-6);
 
         let partial: ViewerPrefs = serde_json::from_str(r#"{"theme":"WarmPaper"}"#).unwrap();
         assert_eq!(partial.theme, ThemeKind::WarmPaper);
         assert_eq!(partial.backdrop, BackdropPreset::StudioGrey);
         assert_eq!(partial.lighting, LightingPreset::StudioBright);
+        assert!(!partial.show_output_log);
+        assert!((partial.ui_scale - 1.0).abs() < 1e-6);
+        assert!(partial.recent_files.is_empty());
         // Old prefs files without the field keep update checks on.
         assert!(partial.check_updates_on_startup);
         assert!(ViewerPrefs::default().check_updates_on_startup);
         let off: ViewerPrefs =
             serde_json::from_str(r#"{"check_updates_on_startup":false}"#).unwrap();
         assert!(!off.check_updates_on_startup);
+    }
+
+    #[test]
+    fn recent_files_dedupes_newest_first_and_caps() {
+        let mut prefs = ViewerPrefs::default();
+        for i in 0..12 {
+            prefs.push_recent(Path::new(&format!("pkg_{i}.ukx")));
+        }
+        assert_eq!(prefs.recent_files.len(), MAX_RECENT_FILES);
+        assert_eq!(prefs.recent_files[0], PathBuf::from("pkg_11.ukx"));
+        prefs.push_recent(Path::new("pkg_5.ukx"));
+        assert_eq!(prefs.recent_files[0], PathBuf::from("pkg_5.ukx"));
+        assert_eq!(prefs.recent_files.len(), MAX_RECENT_FILES);
+        prefs.clear_recent();
+        assert!(prefs.recent_files.is_empty());
     }
 
     #[test]

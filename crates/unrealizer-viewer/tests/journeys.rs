@@ -333,3 +333,93 @@ fn map_export_log_says_what_to_do_next() {
         "the log line says what to do next"
     );
 }
+
+#[test]
+fn home_screen_and_collapsible_activity_log_work() {
+    let mut h = app(None);
+    assert!(
+        shows(&h, "Welcome to Unrealizer"),
+        "Home screen greets the user when nothing is open"
+    );
+    assert!(
+        shows(&h, "Open File"),
+        "Home screen exposes a primary Open File button"
+    );
+    assert!(
+        !shows(&h, "Activity Log"),
+        "Activity Log is hidden by default to maximize viewport space"
+    );
+
+    h.get_by_label("📋 Log").click();
+    settle(&mut h);
+    assert!(
+        shows(&h, "Activity Log"),
+        "Clicking the status-bar Log button opens the Activity Log"
+    );
+
+    h.get_by_label("📋 Log").click();
+    settle(&mut h);
+    assert!(
+        !shows(&h, "Activity Log"),
+        "Clicking Log again collapses the Activity Log"
+    );
+}
+
+#[test]
+fn browser_deep_search_finds_file_in_closed_subfolder() {
+    let dir = std::env::temp_dir().join(format!(
+        "unrealizer-journey-deepsearch-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sub = dir.join("HiddenCharacters");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::copy(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/TriangleMan.ukx"
+        ),
+        sub.join("TriangleMan.ukx"),
+    )
+    .unwrap();
+
+    let mut h = app(Some(dir.clone()));
+    let search = h.get_by_label("Search assets");
+    search.click();
+    search.type_text("triangle");
+    // Allow the 180 ms search debounce + background walk to complete.
+    for _ in 0..80 {
+        h.step();
+        if shows(&h, "TriangleMan.ukx") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    settle(&mut h);
+    assert!(
+        shows(&h, "TriangleMan.ukx"),
+        "Subfolder search finds TriangleMan.ukx without manually expanding HiddenCharacters"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn right_tabs_remain_reachable_at_narrow_width_and_large_text_size() {
+    clean_profile();
+    let mut h = Harness::builder()
+        .with_size([1000.0, 700.0])
+        .with_max_steps(400)
+        .with_accessibility_check(false)
+        .build_eframe(|cc| {
+            let mut app = ViewerApp::new(cc, None);
+            app.set_ui_scale(&cc.egui_ctx, 1.30);
+            app
+        });
+    h.run_ok();
+    h.get_by_label("Photo Mode").click();
+    settle(&mut h);
+    assert!(
+        !shows(&h, "Nothing selected"),
+        "Photo Mode tab stays clickable at 1000x700 and 130% Text Size"
+    );
+}

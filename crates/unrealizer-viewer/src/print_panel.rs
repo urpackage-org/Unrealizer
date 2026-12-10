@@ -90,6 +90,7 @@ pub struct PrintPanel {
     error: Option<String>,
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
+    picker: crate::file_dialog::InlinePicker,
 }
 
 impl Default for PrintPanel {
@@ -125,6 +126,7 @@ impl Default for PrintPanel {
             error: None,
             tx,
             rx,
+            picker: crate::file_dialog::InlinePicker::default(),
         }
     }
 }
@@ -569,7 +571,17 @@ impl PrintPanel {
                 .display()
                 .to_string();
         }
-        ui.add(egui::TextEdit::singleline(&mut self.output).desired_width(f32::INFINITY));
+        ui.horizontal(|ui| {
+            self.picker.save_file_button(
+                ui,
+                1,
+                &mut self.output,
+                "Save 3D Print Model",
+                crate::file_dialog::PRINT_FILTERS,
+                "Choose where to save the printable model",
+            );
+            ui.add(egui::TextEdit::singleline(&mut self.output).desired_width(f32::INFINITY));
+        });
 
         ui.add_space(8.0);
         ui.horizontal(|ui| {

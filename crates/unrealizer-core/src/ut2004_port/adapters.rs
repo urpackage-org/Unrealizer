@@ -889,25 +889,93 @@ fn rename_golem_merc_to_bip01(character: &mut crate::ir::IrCharacter) -> usize {
 }
 
 /// Alias Unreal II Golem animation clip names (preferring `LG` rifle stance
-/// over `SM` pistol stance) onto UT2004 `xPawn` slots.
+/// over `SM` pistol stance, matching the verified `U2ArmorAnims` parity map)
+/// onto UT2004 `xPawn` slots.
 fn alias_unreal2_ut2004_slots(anims: &mut Vec<crate::ir::IrAnimSequence>) -> usize {
     const U2_SLOTS: &[(&str, &[&str])] = &[
         (
             "Idle_Rest",
-            &["IdleWaitBreath01LG", "IdleWaitBreath01", "Idle", "Stand"],
+            &[
+                "IdleWait-IdleWaitBreathe01.LG",
+                "IdleWait-IdleWaitFlex01",
+                "IdleWaitBreath01LG",
+                "IdleWaitBreath01",
+                "Idle",
+                "Stand",
+            ],
         ),
         (
             "Idle_Rifle",
-            &["IdleWaitBreath01LG", "IdleFireLG", "IdleLG", "Idle"],
+            &[
+                "Still_FrRp01.LG",
+                "AimFrwd_Fr01.LG",
+                "IdleWait-IdleWaitBreathe01.LG",
+                "IdleWaitBreath01LG",
+                "IdleFireLG",
+                "IdleLG",
+                "Idle",
+            ],
         ),
-        ("Idle_Biggun", &["IdleWaitBreath01LG", "IdleLG", "Idle"]),
-        ("RunF", &["RunFrwdLG", "RunFwdLG", "RunF", "RunFrwd"]),
-        ("RunB", &["RunBackLG", "RunBwdLG", "RunB", "RunBack"]),
-        ("RunL", &["RunLeftLG", "RunL", "RunLeft"]),
-        ("RunR", &["RunRghtLG", "RunRightLG", "RunR", "RunRght"]),
+        (
+            "Idle_Biggun",
+            &[
+                "AimFrwd_Fr01.SH",
+                "AimFrwd_Fr01.LG",
+                "Still_FrRp01.LG",
+                "IdleWait-IdleWaitBreathe01.LG",
+            ],
+        ),
+        (
+            "Idle_Character01",
+            &[
+                "IdleWait-IdleWaitFlex01",
+                "IdleWait-IdleWaitLook01.LG",
+                "IdleWait-IdleWaitBreathe01.LG",
+            ],
+        ),
+        (
+            "idle_chat",
+            &["IdleChat-IdleChat01.LG", "IdleWait-IdleWaitBreathe01.LG"],
+        ),
+        ("Rifle_Aimed", &["AimFrwd_Fr01.LG", "Still_FrRp01.LG"]),
+        ("Rifle_Burst", &["AimFrwd_Fr01.LG", "Still_FrRp01.LG"]),
+        ("Biggun_Aimed", &["AimFrwd_Fr01.SH", "AimFrwd_Fr01.LG"]),
+        ("Biggun_Burst", &["AimFrwd_Fr01.SH", "AimFrwd_Fr01.LG"]),
+        (
+            "RunF",
+            &[
+                "RunFrwd_Fr01.LG",
+                "RunFrwdLG",
+                "RunFwdLG",
+                "RunF",
+                "RunFrwd",
+            ],
+        ),
+        (
+            "RunB",
+            &[
+                "RunBack_Fr01.LG",
+                "RunBackLG",
+                "RunBwdLG",
+                "RunB",
+                "RunBack",
+            ],
+        ),
+        ("RunL", &["RunLeft_Fr01.LG", "RunLeftLG", "RunL", "RunLeft"]),
+        (
+            "RunR",
+            &[
+                "RunRght_Fr01.LG",
+                "RunRghtLG",
+                "RunRightLG",
+                "RunR",
+                "RunRght",
+            ],
+        ),
         (
             "WalkF",
             &[
+                "WalkFrwd_Fr01.LG",
                 "WalkFrwdLG",
                 "WalkFwdLG",
                 "WalkF",
@@ -915,14 +983,33 @@ fn alias_unreal2_ut2004_slots(anims: &mut Vec<crate::ir::IrAnimSequence>) -> usi
                 "WalkFrwd",
             ],
         ),
-        ("WalkB", &["WalkBackLG", "WalkBwdLG", "WalkB", "WalkBack"]),
+        (
+            "WalkB",
+            &[
+                "RunBackHalf01.LG",
+                "WalkBack_Fr01.LG",
+                "WalkBackLG",
+                "WalkBwdLG",
+                "WalkB",
+                "WalkBack",
+            ],
+        ),
         (
             "WalkL",
-            &["WalkLeftLG", "WalkL", "WalkLookLeft", "WalkLeft"],
+            &[
+                "RunLeftHalf_Fr01.LG",
+                "WalkLeft_Fr01.LG",
+                "WalkLeftLG",
+                "WalkL",
+                "WalkLookLeft",
+                "WalkLeft",
+            ],
         ),
         (
             "WalkR",
             &[
+                "RunRghtHalf_Fr01.LG",
+                "WalkRght_Fr01.LG",
                 "WalkRghtLG",
                 "WalkRightLG",
                 "WalkR",
@@ -930,18 +1017,120 @@ fn alias_unreal2_ut2004_slots(anims: &mut Vec<crate::ir::IrAnimSequence>) -> usi
                 "WalkRght",
             ],
         ),
-        ("Crouch", &["CrouchIdleLG", "CrouchLG", "Duck", "Stoop"]),
+        (
+            "Crouch",
+            &[
+                "DuckIdle-DuckBreathe_Fr01.LG",
+                "DuckIdle-DuckIdle_Fr01.LG",
+                "CrouchIdleLG",
+                "CrouchLG",
+                "Duck",
+                "Stoop",
+            ],
+        ),
         (
             "CrouchF",
-            &["CrouchWalkFrwdLG", "CrouchFrwdLG", "DuckWalkFrwd"],
+            &[
+                "DuckWalk_Fr01.LG",
+                "CrouchWalkFrwdLG",
+                "CrouchFrwdLG",
+                "DuckWalkFrwd",
+            ],
         ),
-        ("Jump_Takeoff", &["JumpStartLG", "JumpUpLG", "JumpStart"]),
-        ("Jump_Mid", &["JumpMidLG", "JumpFallLG", "JumpMid"]),
-        ("Jump_Land", &["JumpLandLG", "LandLG", "JumpLand"]),
-        ("DodgeF", &["DodgeFrwdLG", "JumpStartLG", "RunFrwdLG"]),
-        ("DodgeB", &["DodgeBackLG", "JumpStartLG", "RunBackLG"]),
-        ("DodgeL", &["DodgeLeftLG", "RunLeftLG"]),
-        ("DodgeR", &["DodgeRghtLG", "RunRghtLG"]),
+        ("CrouchB", &["DuckWalk_Fr01.LG"]),
+        ("CrouchL", &["DuckWalk_Fr01.LG"]),
+        ("CrouchR", &["DuckWalk_Fr01.LG"]),
+        (
+            "Jump_Takeoff",
+            &[
+                "Jump_Fr01.LG",
+                "JumpStartFrwd01.SS",
+                "Jump01.LG",
+                "JumpStartLG",
+                "JumpStart",
+            ],
+        ),
+        (
+            "Jump_Mid",
+            &[
+                "JumpNone01.FT",
+                "JumpFrwd01.FT",
+                "Jump01.LG",
+                "JumpMidLG",
+                "JumpMid",
+            ],
+        ),
+        (
+            "Jump_Land",
+            &[
+                "Land_Fr01.LG",
+                "LandFrwd01.SS",
+                "JumpLandLG",
+                "LandLG",
+                "JumpLand",
+            ],
+        ),
+        (
+            "DodgeF",
+            &[
+                "DodgeFrwd_Fr01.LG",
+                "FlipFrwd01.LG",
+                "DodgeFrwdLG",
+                "Jump_Fr01.LG",
+            ],
+        ),
+        (
+            "DodgeB",
+            &[
+                "DodgeBack_Fr01.LG",
+                "FlipBack01.LG",
+                "DodgeBackLG",
+                "Jump_Fr01.LG",
+            ],
+        ),
+        (
+            "DodgeL",
+            &[
+                "DodgeLeft_Fr01.LG",
+                "FlipLeft01.LG",
+                "DodgeLeftLG",
+                "RunLeft_Fr01.LG",
+            ],
+        ),
+        (
+            "DodgeR",
+            &[
+                "DodgeRght_Fr01.LG",
+                "FlipRght01.LG",
+                "DodgeRghtLG",
+                "RunRght_Fr01.LG",
+            ],
+        ),
+        ("DoubleJumpF", &["FlipFrwd01.LG", "DodgeFrwd_Fr01.LG"]),
+        ("DoubleJumpB", &["FlipBack01.LG", "DodgeBack_Fr01.LG"]),
+        ("DoubleJumpL", &["FlipLeft01.LG", "DodgeLeft_Fr01.LG"]),
+        ("DoubleJumpR", &["FlipRght01.LG", "DodgeRght_Fr01.LG"]),
+        ("WallDodgeF", &["DodgeFrwd_Fr01.LG", "FlipFrwd01.LG"]),
+        ("WallDodgeB", &["DodgeBack_Fr01.LG", "FlipBack01.LG"]),
+        ("WallDodgeL", &["DodgeLeft_Fr01.LG", "FlipLeft01.LG"]),
+        ("WallDodgeR", &["DodgeRght_Fr01.LG", "FlipRght01.LG"]),
+        ("TurnL", &["Turn_Fr01.LG", "RunLeft_Fr01.LG"]),
+        ("TurnR", &["Turn_Fr01.LG", "RunRght_Fr01.LG"]),
+        ("Swim_Tread", &["IdleSwim-Tread_Fr01.LG", "Swim_Fr01.LG"]),
+        ("SwimF", &["Swim_Fr01.LG"]),
+        ("SwimB", &["Swim_Fr01.LG"]),
+        ("SwimL", &["Swim_Fr01.LG"]),
+        ("SwimR", &["Swim_Fr01.LG"]),
+        ("Weapon_Switch", &["LoadGun01.LG"]),
+        ("DeathF", &["Death-DeathFoldF01"]),
+        ("DeathB", &["Death-DeathMidHitB01"]),
+        ("DeathL", &["Death-DeathFallL01"]),
+        ("DeathR", &["Death-DeathSpinF01"]),
+        ("Hit_Head", &["HitHead01.LG"]),
+        ("HitF", &["HitGut01.LG"]),
+        ("HitB", &["HitGut01.LG"]),
+        ("HitL", &["HitLeft01.LG"]),
+        ("HitR", &["HitRght01.LG"]),
     ];
 
     let existing: HashSet<String> = anims.iter().map(|a| a.name.to_ascii_lowercase()).collect();
@@ -1133,46 +1322,121 @@ pub fn load_ut3_source(
     })
 }
 
-/// Alias UT3 gameplay `AnimSequence` names onto UT2004 core `xPawn` slots.
+/// Alias UT3 gameplay `AnimSequence` names onto UT2004 core `xPawn` slots
+/// (matching the verified `UT3HumanAnims` / `UT3KrallAnims` parity maps).
 fn alias_ut3_ut2004_slots(anims: &mut Vec<crate::ir::IrAnimSequence>) -> usize {
     const UT3_SLOTS: &[(&str, &[&str])] = &[
         (
             "Idle_Rest",
             &[
                 "Idle_Ready_Rif",
-                "Idle_Ready_Stinger",
-                "Idle_Ready_Pist",
+                "Idle_Ready_Sti",
+                "Idle_Ready_Pis",
                 "Idle_Ready",
             ],
         ),
         (
             "Idle_Rifle",
-            &["Idle_Ready_Rif", "Idle_Ready_Stinger", "Idle_Ready"],
+            &["Idle_Ready_Rif", "Idle_Ready_Sti", "Idle_Ready"],
         ),
         (
             "Idle_Biggun",
-            &["Idle_Ready_Stinger", "Idle_Ready_Rif", "Idle_Ready"],
+            &[
+                "Idle_Ready_Sti",
+                "Idle_Ready_Red",
+                "Idle_Ready_Rif",
+                "Idle_Ready",
+            ],
         ),
-        ("RunF", &["Run_Fwd_Rif", "Run_Fwd_Stinger", "Run_Fwd"]),
-        ("RunB", &["Run_Bwd_Rif", "Run_Bwd_Stinger", "Run_Bwd"]),
-        ("RunL", &["Run_Lt_Rif", "Run_Lt_Stinger", "Run_Lt"]),
-        ("RunR", &["Run_Rt_Rif", "Run_Rt_Stinger", "Run_Rt"]),
+        (
+            "Idle_Character01",
+            &[
+                "CC_Human_Male_Idle",
+                "CC_Krall_Male_Idle",
+                "CC_Human_Female_Idle",
+                "Idle_Ready_Rif",
+            ],
+        ),
+        ("idle_chat", &["Idle_Ready_Pis", "Idle_Ready_Rif"]),
+        ("Rifle_Aimed", &["Idle_Ready_Rif"]),
+        ("Rifle_Burst", &["Idle_Ready_Rif"]),
+        ("Biggun_Aimed", &["Idle_Ready_Sti", "Idle_Ready_Rif"]),
+        ("Biggun_Burst", &["Idle_Ready_Sti", "Idle_Ready_Rif"]),
+        ("RunF", &["Run_Fwd_Rif", "Run_Fwd_Sti", "Run_Fwd"]),
+        ("RunB", &["Run_Bwd_Rif", "Run_Bwd_Sti", "Run_Bwd"]),
+        ("RunL", &["Run_Lt_Rif", "Run_Lt_Sti", "Run_Lt"]),
+        ("RunR", &["Run_Rt_Rif", "Run_Rt_Sti", "Run_Rt"]),
         ("WalkF", &["Walk_Fwd_Rif", "Run_Fwd_Rif"]),
         ("WalkB", &["Walk_Bwd_Rif", "Run_Bwd_Rif"]),
         ("WalkL", &["Walk_Lt_Rif", "Run_Lt_Rif"]),
         ("WalkR", &["Walk_Rt_Rif", "Run_Rt_Rif"]),
         (
             "Crouch",
-            &["Crouch_Idle_Rif", "Crouch_Idle_Stinger", "Crouch_Idle"],
+            &[
+                "Crouch_Idle_Ready_Rif",
+                "Crouch_Idle_Rif",
+                "Crouch_Idle_Sti",
+                "Crouch_Idle",
+            ],
         ),
         ("CrouchF", &["Crouch_Fwd_Rif", "Crouch_Fwd"]),
-        ("Jump_Takeoff", &["Jump_Start_Rif", "Jump_Start"]),
-        ("Jump_Mid", &["Jump_Mid_Rif", "Jump_Mid", "Jump_Apex_Rif"]),
-        ("Jump_Land", &["Jump_Land_Rif", "Jump_Land"]),
-        ("DodgeF", &["Dodge_Fwd_Rif", "Jump_Start_Rif"]),
-        ("DodgeB", &["Dodge_Bwd_Rif", "Jump_Start_Rif"]),
-        ("DodgeL", &["Dodge_Lt_Rif", "Run_Lt_Rif"]),
-        ("DodgeR", &["Dodge_Rt_Rif", "Run_Rt_Rif"]),
+        ("CrouchB", &["Crouch_Bwd_Rif", "Crouch_Fwd_Rif"]),
+        ("CrouchL", &["Crouch_Lt_Rif", "Crouch_Fwd_Rif"]),
+        ("CrouchR", &["Crouch_Rt_Rif", "Crouch_Fwd_Rif"]),
+        (
+            "Jump_Takeoff",
+            &["Jump_Idle_Up_Rif", "Jump_Start_Rif", "Jump_Start"],
+        ),
+        (
+            "Jump_Mid",
+            &["Jump_Idle_Down_Rif", "Jump_Mid_Rif", "Jump_Apex_Rif"],
+        ),
+        (
+            "Jump_Land",
+            &["Jump_Idle_Land_Rif", "Jump_Land_Rif", "Jump_Land"],
+        ),
+        (
+            "DodgeF",
+            &["Dbl_Jump_Idle_Up_Rif", "Jump_Idle_Up_Rif", "Dodge_Fwd_Rif"],
+        ),
+        (
+            "DodgeB",
+            &["Dbl_Jump_Idle_Up_Rif", "Jump_Idle_Up_Rif", "Dodge_Bwd_Rif"],
+        ),
+        (
+            "DodgeL",
+            &[
+                "Dbl_Jump_Idle_Up_Rif",
+                "Jump_Idle_Up_Rif",
+                "Dodge_Lt_Rif",
+                "Run_Lt_Rif",
+            ],
+        ),
+        (
+            "DodgeR",
+            &[
+                "Dbl_Jump_Idle_Up_Rif",
+                "Jump_Idle_Up_Rif",
+                "Dodge_Rt_Rif",
+                "Run_Rt_Rif",
+            ],
+        ),
+        ("DoubleJumpF", &["Dbl_Jump_Idle_Up_Rif", "Jump_Idle_Up_Rif"]),
+        ("DoubleJumpB", &["Dbl_Jump_Idle_Up_Rif", "Jump_Idle_Up_Rif"]),
+        ("DoubleJumpL", &["Dbl_Jump_Idle_Up_Rif", "Jump_Idle_Up_Rif"]),
+        ("DoubleJumpR", &["Dbl_Jump_Idle_Up_Rif", "Jump_Idle_Up_Rif"]),
+        ("WallDodgeF", &["Jump_Idle_Up_Rif", "Dbl_Jump_Idle_Up_Rif"]),
+        ("WallDodgeB", &["Jump_Idle_Up_Rif", "Dbl_Jump_Idle_Up_Rif"]),
+        ("WallDodgeL", &["Jump_Idle_Up_Rif", "Dbl_Jump_Idle_Up_Rif"]),
+        ("WallDodgeR", &["Jump_Idle_Up_Rif", "Dbl_Jump_Idle_Up_Rif"]),
+        ("TurnL", &["Run_Lt_Rif"]),
+        ("TurnR", &["Run_Rt_Rif"]),
+        ("Swim_Tread", &["Swim_Idle_Rif", "Idle_Ready_Rif"]),
+        ("SwimF", &["Swim_Fwd_Rif", "Run_Fwd_Rif"]),
+        ("SwimB", &["Swim_Bwd_Rif", "Run_Bwd_Rif"]),
+        ("SwimL", &["Swim_Lt_Rif", "Run_Lt_Rif"]),
+        ("SwimR", &["Swim_Rt_Rif", "Run_Rt_Rif"]),
+        ("Weapon_Switch", &["Weap_Switch_Rif", "Idle_Ready_Rif"]),
     ];
 
     let existing: HashSet<String> = anims.iter().map(|a| a.name.to_ascii_lowercase()).collect();

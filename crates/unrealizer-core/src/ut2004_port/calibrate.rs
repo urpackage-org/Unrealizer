@@ -17,6 +17,7 @@ use super::pose::{
     add, bounds, dot, floor_z, qangle_deg, qconj, qdot, qmul, qnorm, qrot, rotator_quat, sub, Rig,
     Q, V3,
 };
+use super::verify::find_joint;
 
 /// Default UT2004 looping sequence names (lowercase) checked for wrap-around
 /// quaternion hemisphere continuity and seam angles.
@@ -268,6 +269,72 @@ impl ScaleFloorSolution {
             rotation: self.rotation,
             scale: self.scale,
         }
+    }
+}
+
+/// Measure the horizontal `left -> right` body axis (shoulders via elbow
+/// parents, plus knees and feet) of `subject` vs `stock` in pawn space, and
+/// return a 90°-snapped Unreal yaw delta (`±16384` or `32768`) whenever the
+/// character is turned sideways or backwards relative to stock UT2004's `+X`
+/// forward / `+Y` right facing.
+pub fn solve_facing_yaw_snap(
+    subj_rig: &Rig<'_>,
+    subj_idle: Option<&IrAnimSequence>,
+    stock_rig: &Rig<'_>,
+    stock_idle: Option<&IrAnimSequence>,
+) -> Option<i32> {
+    let lr_vec = |rig: &Rig<'_>, seq: Option<&IrAnimSequence>| -> Option<[f32; 2]> {
+        let g = rig.globals_at(seq, 0.0);
+        let mut sx = 0.0f32;
+        let mut sy = 0.0f32;
+        let mut count = 0usize;
+        // Prefer upper-arm / hip pairs (parents of elbow and knee) plus feet
+        // and knees directly — all resolved by `find_joint` across every rig.
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for (l_role, r_role) in [("lelbow", "relbow"), ("lknee", "rknee"), ("lfoot", "rfoot")] {
+            if let (Some(li), Some(ri)) = (find_joint(rig, l_role), find_joint(rig, r_role)) {
+                pairs.push((li, ri));
+                let lp = rig.parents[li];
+                let rp = rig.parents[ri];
+                if lp >= 0 && rp >= 0 && lp != rp {
+                    pairs.push((lp as usize, rp as usize));
+                }
+            }
+        }
+        for (li, ri) in pairs {
+            let d = sub(rig.bone_pawn(&g, ri), rig.bone_pawn(&g, li));
+            let hlen = (d[0] * d[0] + d[1] * d[1]).sqrt();
+            if hlen > 1e-3 {
+                sx += d[0] / hlen;
+                sy += d[1] / hlen;
+                count += 1;
+            }
+        }
+        if count == 0 || (sx * sx + sy * sy) < 1e-4 {
+            return None;
+        }
+        Some([sx, sy])
+    };
+
+    let v_subj = lr_vec(subj_rig, subj_idle)?;
+    let v_stock = lr_vec(stock_rig, stock_idle)?;
+    let ang_subj = v_subj[1].atan2(v_subj[0]);
+    let ang_stock = v_stock[1].atan2(v_stock[0]);
+    let mut delta = ang_stock - ang_subj;
+    while delta > std::f32::consts::PI {
+        delta -= std::f32::consts::TAU;
+    }
+    while delta <= -std::f32::consts::PI {
+        delta += std::f32::consts::TAU;
+    }
+    let quarters = (delta / std::f32::consts::FRAC_PI_2).round() as i32;
+    let q_mod = quarters.rem_euclid(4);
+    match q_mod {
+        0 => None,
+        1 => Some(16384),
+        2 => Some(32768),
+        3 => Some(-16384),
+        _ => None,
     }
 }
 
@@ -790,5 +857,66 @@ mod tests {
         let utf8_out = lowercase_karma_bone_ids(utf8_xml);
         assert!(utf8_out.contains(r#"note="café — 日本語""#));
         assert!(utf8_out.contains(r#"<PART id="b_hips" label="é"/>"#));
+    }
+
+    #[test]
+    fn facing_yaw_snap_detects_quarter_and_half_turns() {
+        let make_lr_mesh = |rot: [i32; 3]| {
+            let mut m = IrSkeletalMesh::new("FacingTest");
+            m.skeleton.bones.push(IrBone {
+                name: "Bip01".into(),
+                parent: -1,
+                bind_translation: [0.0, 0.0, 48.0],
+                bind_rotation: [0.0, 0.0, 0.0, 1.0],
+                bind_scale: [1.0; 3],
+            });
+            m.skeleton.bones.push(IrBone {
+                name: "Bip01 L Foot".into(),
+                parent: 0,
+                bind_translation: [0.0, -10.0, -48.0],
+                bind_rotation: [0.0, 0.0, 0.0, 1.0],
+                bind_scale: [1.0; 3],
+            });
+            m.skeleton.bones.push(IrBone {
+                name: "Bip01 R Foot".into(),
+                parent: 0,
+                bind_translation: [0.0, 10.0, -48.0],
+                bind_rotation: [0.0, 0.0, 0.0, 1.0],
+                bind_scale: [1.0; 3],
+            });
+            m.legacy_placement = Some(LegacyMeshPlacement {
+                origin: [0.0; 3],
+                rotation: rot,
+                scale: [1.0; 3],
+            });
+            m
+        };
+        let stock = make_lr_mesh([0, 0, 0]);
+        let stock_rig = Rig::new(&stock);
+
+        // Already facing +X -> None
+        let aligned = make_lr_mesh([0, 0, 0]);
+        assert_eq!(
+            solve_facing_yaw_snap(&Rig::new(&aligned), None, &stock_rig, None),
+            None
+        );
+        // Rotated +90 deg -> needs -90 deg (-16384)
+        let turned_pos90 = make_lr_mesh([0, 16384, 0]);
+        assert_eq!(
+            solve_facing_yaw_snap(&Rig::new(&turned_pos90), None, &stock_rig, None),
+            Some(-16384)
+        );
+        // Rotated -90 deg -> needs +90 deg (+16384)
+        let turned_neg90 = make_lr_mesh([0, -16384, 0]);
+        assert_eq!(
+            solve_facing_yaw_snap(&Rig::new(&turned_neg90), None, &stock_rig, None),
+            Some(16384)
+        );
+        // Rotated 180 deg -> needs 180 deg (32768)
+        let turned_180 = make_lr_mesh([0, 32768, 0]);
+        assert_eq!(
+            solve_facing_yaw_snap(&Rig::new(&turned_180), None, &stock_rig, None),
+            Some(32768)
+        );
     }
 }

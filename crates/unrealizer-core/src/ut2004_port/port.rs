@@ -21,8 +21,8 @@ use crate::games::ut2004::{character_files, stock_content};
 use super::adapters::{AttachTag, PortSourceBundle, SourceGame};
 use super::calibrate::{
     apply_leaf_bone_basis_pre_mult, default_loop_sequences, enforce_quat_continuity_and_seams,
-    floor_grounded_sequence, solve_scale_and_floor, solve_weapon_and_akimbo_basis, QuatAuditReport,
-    ScaleFloorSolution, WeaponBasisSolution,
+    floor_grounded_sequence, solve_facing_yaw_snap, solve_scale_and_floor,
+    solve_weapon_and_akimbo_basis, QuatAuditReport, ScaleFloorSolution, WeaponBasisSolution,
 };
 use super::motion::{
     detect_footstep_notifies, match_locomotion_gait_rate, smooth_upper_body_sequence,
@@ -191,6 +191,58 @@ pub fn port_bundle_to_ut2004(
     } else {
         None
     };
+
+    // 2b. Auto-align horizontal facing yaw in 90-degree increments against the
+    // stock UT2004 archetype so characters from any engine face +X forward.
+    if !uses_stock_anim_link {
+        if let Some((_, ref stock_ch)) = stock_match {
+            let subj_rig = Rig::new(&bundle.closure.character.mesh);
+            let stock_rig = Rig::new(&stock_ch.mesh);
+            let s_idle = bundle
+                .closure
+                .character
+                .animations
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case("Idle_Rifle"))
+                .or_else(|| {
+                    bundle
+                        .closure
+                        .character
+                        .animations
+                        .iter()
+                        .find(|a| a.name.eq_ignore_ascii_case("Idle_Rest"))
+                });
+            let st_idle = stock_ch
+                .animations
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case("Idle_Rifle"))
+                .or_else(|| {
+                    stock_ch
+                        .animations
+                        .iter()
+                        .find(|a| a.name.eq_ignore_ascii_case("Idle_Rest"))
+                });
+            if let Some(yaw_delta) = solve_facing_yaw_snap(&subj_rig, s_idle, &stock_rig, st_idle) {
+                let mut lp = bundle.closure.character.mesh.legacy_placement.unwrap_or(
+                    crate::ir::mesh::LegacyMeshPlacement {
+                        origin: [0.0; 3],
+                        rotation: [0; 3],
+                        scale: [1.0; 3],
+                    },
+                );
+                let mut new_yaw = (lp.rotation[1] + yaw_delta).rem_euclid(65536);
+                if new_yaw > 32768 {
+                    new_yaw -= 65536;
+                }
+                lp.rotation[1] = new_yaw;
+                bundle.closure.character.mesh.legacy_placement = Some(lp);
+                notes.push(format!(
+                    "auto-aligned horizontal facing yaw by {:+.0} deg to match UT2004 +X forward",
+                    yaw_delta as f32 * 360.0 / 65536.0
+                ));
+            }
+        }
+    }
 
     // 3. Solve exact MESH SCALE and MESH ORIGIN for target standing height & floor.
     let idle_idx = bundle

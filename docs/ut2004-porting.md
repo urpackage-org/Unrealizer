@@ -102,8 +102,19 @@ unrealizer verify-ut2004 "<UT2004>/Animations/MyPack.ukx" \
 | `weapons` | Right-hand hold position and `Bone_weapon` barrel aim dot product (on Biped rigs) |
 | `vehicles` | Mean and worst joint deltas in `Vehicle_Driving` against stock UT2004 |
 | `animations` | Core UT2004 slot coverage, antipodal quaternion sign flips, and loop seams |
+| `foot_slide` | Median planted stance-foot backward ground speed during `RunF` vs UT2004's `440 UU/s` pawn run speed |
 | `fmesh_materials` | Binary `FMeshMaterial.TextureIndex` validity on multi-material meshes (`.ukx`/`.u`) |
 | `retail_3369_imports` | Static import scan rejecting OldUnreal-only dependencies (`PlayerSounds2`, etc.) |
 | `upl` | Quoted-comma `.upl` parser checking missing fields, duplicates, retail locks, and stock name clashes |
 
 Pass `--json` before either command (`unrealizer --json verify-ut2004 ...` or `unrealizer --json port-ut2004 ...`) for machine-readable output, or call `unrealizer_verify_ut2004` / `unrealizer_port_ut2004` through the [MCP server](mcp.md).
+
+## Full 5-game visual + retail-3369 engine soak test (sandbox)
+
+Run the end-to-end verification matrix across UT99, UC1/UE2, UC2, Unreal II, and UT3 in an isolated sandbox (never touching the live Steam install):
+
+```sh
+python3 scripts/verify_ut2004_sandbox_matrix.py
+```
+
+The harness compiles all five ports via `port-ut2004 --compile`, checks all 8 binary metrics (including `foot_slide`), renders a 5x3 visual contact sheet (`Idle_Rifle`, `RunF`, `Vehicle_Driving`) directly from the compiled `.u` binaries, and boots a live retail-3369 UT2004 dedicated server (`wine UCC.exe server`) with a probe mutator verifying `.upl` roster visibility, `DynamicLoadObject` mesh/skin/species loads, live `xPawn.Setup`, and animation playback.

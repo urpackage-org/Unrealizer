@@ -497,6 +497,14 @@ pub fn merge_head_closure_into_body(body: &mut CharacterClosure, head: &Characte
         body.character.mesh.indices.push(base_vert + idx);
     }
 
+    // Pad body material/texture arrays so appended head slots stay 1:1 with
+    // `body.character.mesh.materials`.
+    if body.materials.len() < base_mat as usize {
+        body.materials.resize(base_mat as usize, None);
+    }
+    if body.textures.len() < base_mat as usize {
+        body.textures.resize(base_mat as usize, None);
+    }
     let head_mat_count = head.character.mesh.materials.len().max(1);
     for m_idx in 0..head_mat_count {
         let mat = head
@@ -828,6 +836,41 @@ pub fn load_unreal2_source(
 
     let mut notes = Vec::new();
 
+    // Auto-pair Unreal II `*Body.gem` with sibling `*Head.gem` in the same
+    // directory (e.g. `MarineLightBody.gem` + `MarineLightHead.gem`) so U2
+    // modular marines ship with their head mesh and face textures attached.
+    if let Some(stem) = source_path.file_stem().and_then(|s| s.to_str()) {
+        let lower_stem = stem.to_ascii_lowercase();
+        if let Some(prefix_len) = lower_stem.strip_suffix("body").map(str::len) {
+            let head_cand = source_path
+                .parent()
+                .map(|d| d.join(format!("{}Head.gem", &stem[..prefix_len])));
+            if let Some(head_path) = head_cand.filter(|p| p.is_file()) {
+                if let Ok(head_bytes) = std::fs::read(&head_path) {
+                    if let Ok(head_closure) = load_golem_closure(
+                        &head_path,
+                        &head_bytes,
+                        None,
+                        &[],
+                        &skin_refs,
+                        &search_dirs,
+                    ) {
+                        let added_verts = mount_u2_head_onto_body(&mut closure, &head_closure);
+                        if added_verts > 0 {
+                            notes.push(format!(
+                                "auto-mounted Unreal II head {} (+{added_verts} verts onto head bone)",
+                                head_path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("Head.gem")
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Rename Golem `Merc *` bones to UT2004 `Bip01 *` so stock xPawn aim twists
     // and stock Karma ragdolls (`Human.ka`) resolve natively.
     let renamed = rename_golem_merc_to_bip01(&mut closure.character);
@@ -852,6 +895,104 @@ pub fn load_unreal2_source(
         stock_anim_link: None,
         notes,
     })
+}
+
+/// Mount a modular Unreal II Golem `*Head.gem` onto a body closure.
+///
+/// Golem head parts are stored in body axes centered at the head bone origin
+/// `(0, 0, 0)`. Translate every head vertex by `+bind_global[head_bone].t` and
+/// weight all head vertices 100% onto the body's `Merc Head` / `Bip01 Head`
+/// bone so the head sits cleanly on the neck and follows every body animation.
+fn mount_u2_head_onto_body(body: &mut CharacterClosure, head: &CharacterClosure) -> usize {
+    let head_bone = body.character.skeleton.bones.iter().position(|b| {
+        let n = b.name.to_ascii_lowercase();
+        (n.ends_with(" head") || n == "head") && !n.contains("nub")
+    });
+    let Some(head_bone_idx) = head_bone else {
+        return 0;
+    };
+    let rig = super::pose::Rig::new(&body.character.mesh);
+    let head_pos = rig.bind_global[head_bone_idx].t;
+
+    let base_vert = body.character.mesh.vertices.len() as u32;
+    let base_index = body.character.mesh.indices.len() as u32;
+    let base_mat = body.character.mesh.materials.len() as i32;
+
+    if body.character.mesh.sections.is_empty() && base_index > 0 {
+        body.character.mesh.sections.push(IrMeshSection {
+            material_index: 0,
+            first_index: 0,
+            index_count: base_index,
+        });
+    }
+
+    for v in &head.character.mesh.vertices {
+        let mut nv = v.clone();
+        nv.position = [
+            v.position[0] + head_pos[0],
+            v.position[1] + head_pos[1],
+            v.position[2] + head_pos[2],
+        ];
+        nv.influences = vec![IrInfluence {
+            bone: head_bone_idx as u32,
+            weight: 1.0,
+        }];
+        body.character.mesh.vertices.push(nv);
+    }
+
+    for &idx in &head.character.mesh.indices {
+        body.character.mesh.indices.push(base_vert + idx);
+    }
+
+    // Pad body material/texture arrays so appended head slots stay 1:1 with
+    // `body.character.mesh.materials`.
+    if body.materials.len() < base_mat as usize {
+        body.materials.resize(base_mat as usize, None);
+    }
+    if body.textures.len() < base_mat as usize {
+        body.textures.resize(base_mat as usize, None);
+    }
+    let head_mat_count = head.character.mesh.materials.len().max(1);
+    for m_idx in 0..head_mat_count {
+        let mat = head
+            .character
+            .mesh
+            .materials
+            .get(m_idx)
+            .cloned()
+            .unwrap_or(IrMeshMaterial {
+                poly_flags: 0,
+                texture_ref: 0,
+                skin_index: base_mat + m_idx as i32,
+            });
+        body.character.mesh.materials.push(IrMeshMaterial {
+            skin_index: base_mat + m_idx as i32,
+            ..mat
+        });
+        body.materials
+            .push(head.materials.get(m_idx).cloned().flatten());
+        body.textures
+            .push(head.textures.get(m_idx).cloned().flatten());
+    }
+
+    if head.character.mesh.sections.is_empty() && !head.character.mesh.indices.is_empty() {
+        body.character.mesh.sections.push(IrMeshSection {
+            material_index: base_mat,
+            first_index: base_index,
+            index_count: head.character.mesh.indices.len() as u32,
+        });
+    } else {
+        for s in &head.character.mesh.sections {
+            body.character.mesh.sections.push(IrMeshSection {
+                material_index: base_mat + s.material_index.max(0),
+                first_index: base_index + s.first_index,
+                index_count: s.index_count,
+            });
+        }
+    }
+
+    body.character.sync_mesh_skeleton();
+    head.character.mesh.vertices.len()
 }
 
 fn rename_golem_merc_to_bip01(character: &mut crate::ir::IrCharacter) -> usize {
@@ -1210,6 +1351,145 @@ pub fn load_ut3_source(
     };
     let mut closure = load_ue3_closure(source, &pkg, &data, mesh_name)?;
     let mut notes = Vec::new();
+
+    // Resolve any missing UT3 diffuse textures (e.g. `CH_Krall_Cine.upk`
+    // importing body textures stored in sibling `CH_Krall_Male.upk`) from
+    // extra `.upk` paths and same-prefix sibling `.upk` files.
+    let missing_slots: Vec<usize> = closure
+        .textures
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| t.is_none().then_some(i))
+        .collect();
+    if !missing_slots.is_empty() {
+        let mut tex_pkg_paths: Vec<std::path::PathBuf> = extra_paths.to_vec();
+        if let Some(parent) = source_path.parent() {
+            // Prefix like "ch_krall" from "CH_Krall_Cine".
+            let stem_low = source_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let parts: Vec<&str> = stem_low.split('_').collect();
+            let prefix = if parts.len() >= 2 {
+                format!("{}_{}", parts[0], parts[1])
+            } else {
+                stem_low.clone()
+            };
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                for ent in entries.flatten() {
+                    let p = ent.path();
+                    if p == source_path || !p.is_file() {
+                        continue;
+                    }
+                    let ext_ok = p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                        e.eq_ignore_ascii_case("upk") || e.eq_ignore_ascii_case("xxx")
+                    });
+                    let name_ok = p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
+                        let sl = s.to_ascii_lowercase();
+                        !prefix.is_empty()
+                            && sl.starts_with(&prefix)
+                            && !sl.contains("_anim")
+                            && !sl.ends_with("_sf")
+                    });
+                    if ext_ok && name_ok && !tex_pkg_paths.contains(&p) {
+                        tex_pkg_paths.push(p);
+                    }
+                }
+            }
+        }
+        // Keep extra_paths first in user order; sort discovered siblings deterministically.
+        if tex_pkg_paths.len() > extra_paths.len() {
+            tex_pkg_paths[extra_paths.len()..].sort();
+        }
+        let mut resolved_ext_tex = 0usize;
+        for tp in &tex_pkg_paths {
+            if closure.textures.iter().all(Option::is_some) {
+                break;
+            }
+            let Ok(raw) = std::fs::read(tp) else { continue };
+            let Ok(edata) = Package::decompress_if_compressed(raw) else {
+                continue;
+            };
+            let Ok(epkg) = Package::parse(&edata) else {
+                continue;
+            };
+            if epkg.header.generation != EngineGeneration::Ue3 {
+                continue;
+            }
+            for &slot_i in &missing_slots {
+                if closure.textures[slot_i].is_some() {
+                    continue;
+                }
+                let mat_ref = closure
+                    .character
+                    .mesh
+                    .materials
+                    .get(slot_i)
+                    .map(|m| m.texture_ref)
+                    .unwrap_or(0);
+                // Try direct diffuse texture name from local material, or look up
+                // the imported material by name inside the sibling package.
+                let mat_name = crate::assets::common::object_name(
+                    &pkg,
+                    crate::package::ObjectRef::from_raw(mat_ref),
+                );
+                let local_diff = ue3::material::read_material_info(&pkg, &data, mat_ref)
+                    .and_then(|m| m.diffuse_ref.or(m.emissive_ref))
+                    .map(|r| {
+                        crate::assets::common::object_name(
+                            &pkg,
+                            crate::package::ObjectRef::from_raw(r),
+                        )
+                    })
+                    .or_else(|| {
+                        ue3::material::diffuse_texture(&pkg, &data, mat_ref).map(|r| {
+                            crate::assets::common::object_name(
+                                &pkg,
+                                crate::package::ObjectRef::from_raw(r),
+                            )
+                        })
+                    });
+                let found_tex = local_diff
+                    .as_deref()
+                    .and_then(|tn| epkg.texture_by_name(tn, &edata).ok())
+                    .or_else(|| {
+                        // Look up Material / MIC export in sibling package matching `mat_name`.
+                        let exp_idx = epkg
+                            .exports
+                            .iter()
+                            .position(|e| e.object_name.eq_ignore_ascii_case(&mat_name))?;
+                        let eref = (exp_idx as i32) + 1;
+                        let dn = ue3::material::read_material_info(&epkg, &edata, eref)
+                            .and_then(|m| m.diffuse_ref.or(m.emissive_ref))
+                            .map(|r| {
+                                crate::assets::common::object_name(
+                                    &epkg,
+                                    crate::package::ObjectRef::from_raw(r),
+                                )
+                            })
+                            .or_else(|| {
+                                ue3::material::diffuse_texture(&epkg, &edata, eref).map(|r| {
+                                    crate::assets::common::object_name(
+                                        &epkg,
+                                        crate::package::ObjectRef::from_raw(r),
+                                    )
+                                })
+                            })?;
+                        epkg.texture_by_name(&dn, &edata).ok()
+                    });
+                if let Some(tex) = found_tex {
+                    closure.textures[slot_i] = Some(tex);
+                    resolved_ext_tex += 1;
+                }
+            }
+        }
+        if resolved_ext_tex > 0 {
+            notes.push(format!(
+                "resolved {resolved_ext_tex} external UT3 diffuse texture(s) from sibling package(s)"
+            ));
+        }
+    }
 
     // Load animations from external UT3 AnimSet packages (e.g. CH_AnimHuman.upk,
     // CH_AnimKrall.upk, CH_AnimCorrupt.upk) passed via --anim-pkg / --skins.

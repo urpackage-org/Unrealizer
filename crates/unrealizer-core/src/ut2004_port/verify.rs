@@ -102,6 +102,9 @@ pub struct VerifyThresholds {
     /// Allowed vehicle seat joint delta as fraction of height (0.06 / 0.12).
     pub vehicle_warn_frac: f32,
     pub vehicle_fail_frac: f32,
+    /// Allowed `RunF` planted-foot speed deviation from UT2004's `440 UU/s` run speed.
+    pub foot_slide_warn_uu_s: f32,
+    pub foot_slide_fail_uu_s: f32,
 }
 
 impl Default for VerifyThresholds {
@@ -119,6 +122,8 @@ impl Default for VerifyThresholds {
             weapon_barrel_fail_dot: 0.70,
             vehicle_warn_frac: 0.06,
             vehicle_fail_frac: 0.12,
+            foot_slide_warn_uu_s: 160.0,
+            foot_slide_fail_uu_s: 320.0,
         }
     }
 }
@@ -407,6 +412,15 @@ pub fn verify_character_against_stock(
     // 5. Animation continuity, loop seams & core slot coverage.
     checks.push(check_animation_hygiene(subject_anims));
 
+    // 6. Locomotion foot-slide check (planted foot speed during RunF vs UT2004 440 UU/s).
+    checks.push(check_foot_slide(
+        subject_rig,
+        subject_anims,
+        stock_rig,
+        stock_anims,
+        thresholds,
+    ));
+
     PortVerifyReport::from_checks(subject_name.to_string(), stock_name.to_string(), checks)
 }
 
@@ -444,7 +458,11 @@ pub(crate) fn classify_bone(name: &str) -> Option<(&'static str, char)> {
     } else {
         'c'
     };
-    let part = if n.contains("forearm") || n.contains("lowerarm") || n.contains("elbow") {
+    let part = if n.contains("forearm")
+        || n.contains("lowerarm")
+        || n.contains("armlower")
+        || n.contains("elbow")
+    {
         "elbow"
     } else if n.contains("hand") || n.contains("wrist") {
         "hand"
@@ -452,7 +470,11 @@ pub(crate) fn classify_bone(name: &str) -> Option<(&'static str, char)> {
         || n.contains("knee")
         || n.contains("shin")
         || n.contains("lowerleg")
-        || (n.contains("leg") && !n.contains("upper") && !n.contains("thigh"))
+        || n.contains("leglower")
+        || (n.contains("leg")
+            && !n.contains("upper")
+            && !n.contains("thigh")
+            && !n.contains("cannon"))
     {
         "knee"
     } else if n.contains("foot") || n.contains("ankle") {
@@ -490,9 +512,26 @@ pub(crate) fn find_joint(rig: &Rig<'_>, role: &str) -> Option<usize> {
         }
         _ => return None,
     };
-    rig.mesh.skeleton.bones.iter().position(|b| {
-        classify_bone(&b.name).is_some_and(|(p, s)| p == part && (s == side || side == 'c'))
-    })
+    // Collect all candidate bones matching `(part, side)` and prefer real
+    // skinned / non-leaf-alias bones over appended zero-weight aliases (e.g.
+    // UT3 appended `lhand`/`rhand`/`lfarm`/`rfarm`).
+    let mut best: Option<(usize, u8)> = None;
+    for (idx, b) in rig.mesh.skeleton.bones.iter().enumerate() {
+        if !classify_bone(&b.name).is_some_and(|(p, s)| p == part && (s == side || side == 'c')) {
+            continue;
+        }
+        let has_children = rig.parents.contains(&(idx as i32));
+        let has_weights = rig.mesh.vertices.iter().any(|v| {
+            v.influences
+                .iter()
+                .any(|inf| inf.bone as usize == idx && inf.weight > 0.01)
+        });
+        let score = (u8::from(has_weights) * 2) + u8::from(has_children);
+        if best.is_none_or(|(_, s)| score > s) {
+            best = Some((idx, score));
+        }
+    }
+    best.map(|(i, _)| i)
 }
 
 pub(crate) fn same_rig_family(a: &Rig<'_>, b: &Rig<'_>) -> bool {
@@ -795,6 +834,117 @@ fn check_animation_hygiene(anims: &[IrAnimSequence]) -> CheckItem {
             "non_unit_quats": quat.non_unit_fixed,
             "max_loop_seam_deg": quat.max_seam_deg,
             "worst_seam_sequence": quat.worst_seam_sequence,
+        }),
+    }
+}
+
+/// Measure the median backward ground speed (`-dX/dt` in pawn space, UU/s) of
+/// the planted stance foot during `RunF` and compare it to UT2004's `440 UU/s`
+/// pawn run speed. Catches frozen-foot loops ("moonwalking") and badly mistimed
+/// run playback rates.
+fn measure_planted_run_speed(rig: &Rig<'_>, seq: &IrAnimSequence) -> Option<(f32, usize)> {
+    let n = seq.num_frames.max(0) as usize;
+    if n < 4 || seq.rate <= 0.001 {
+        return None;
+    }
+    let lf = find_joint(rig, "lfoot")?;
+    let rf = find_joint(rig, "rfoot")?;
+
+    let mut lpos = Vec::with_capacity(n);
+    let mut rpos = Vec::with_capacity(n);
+    for f in 0..n {
+        let g = rig.globals_at(Some(seq), f as f32);
+        lpos.push(rig.bone_pawn(&g, lf));
+        rpos.push(rig.bone_pawn(&g, rf));
+    }
+    let lmin_z = lpos.iter().map(|p| p[2]).fold(f32::INFINITY, f32::min);
+    let rmin_z = rpos.iter().map(|p| p[2]).fold(f32::INFINITY, f32::min);
+
+    let mut speeds = Vec::new();
+    let plant_band = 3.0f32;
+    for f in 0..n {
+        let f_next = (f + 1) % n;
+        let l_planted = lpos[f][2] <= lmin_z + plant_band && lpos[f_next][2] <= lmin_z + plant_band;
+        let r_planted = rpos[f][2] <= rmin_z + plant_band && rpos[f_next][2] <= rmin_z + plant_band;
+        // Prefer whichever foot is lower (true stance foot).
+        if l_planted && (!r_planted || lpos[f][2] <= rpos[f][2]) {
+            let v_back = -(lpos[f_next][0] - lpos[f][0]) * seq.rate;
+            if v_back.is_finite() {
+                speeds.push(v_back);
+            }
+        } else if r_planted {
+            let v_back = -(rpos[f_next][0] - rpos[f][0]) * seq.rate;
+            if v_back.is_finite() {
+                speeds.push(v_back);
+            }
+        }
+    }
+    if speeds.is_empty() {
+        return None;
+    }
+    speeds.sort_by(f32::total_cmp);
+    let median = speeds[speeds.len() / 2];
+    Some((median, speeds.len()))
+}
+
+fn check_foot_slide(
+    subject_rig: &Rig<'_>,
+    subject_anims: &[IrAnimSequence],
+    stock_rig: &Rig<'_>,
+    stock_anims: &[IrAnimSequence],
+    thresholds: &VerifyThresholds,
+) -> CheckItem {
+    const UT2004_RUN_SPEED: f32 = 440.0;
+    let Some(s_run) = find_anim(subject_anims, "RunF") else {
+        return CheckItem {
+            name: "foot_slide".into(),
+            status: CheckStatus::Skip,
+            summary: "RunF missing".into(),
+            details: serde_json::json!({ "skipped": true }),
+        };
+    };
+    let Some((subj_speed, sample_count)) = measure_planted_run_speed(subject_rig, s_run) else {
+        return CheckItem {
+            name: "foot_slide".into(),
+            status: CheckStatus::Skip,
+            summary: "RunF has too few frames or missing foot joints".into(),
+            details: serde_json::json!({ "skipped": true }),
+        };
+    };
+    let stock_speed = find_anim(stock_anims, "RunF")
+        .and_then(|st| measure_planted_run_speed(stock_rig, st))
+        .map(|(v, _)| v);
+
+    let slide_err = (subj_speed - UT2004_RUN_SPEED).abs();
+    let status = if subj_speed < 40.0 || slide_err > thresholds.foot_slide_fail_uu_s {
+        CheckStatus::Fail
+    } else if slide_err > thresholds.foot_slide_warn_uu_s {
+        CheckStatus::Warn
+    } else {
+        CheckStatus::Pass
+    };
+
+    let summary = match stock_speed {
+        Some(st) => format!(
+            "RunF planted foot {:.0} UU/s vs 440 UU/s target (slide {:.0} UU/s; stock {:.0} UU/s)",
+            subj_speed, slide_err, st
+        ),
+        None => format!(
+            "RunF planted foot {:.0} UU/s vs 440 UU/s target (slide {:.0} UU/s)",
+            subj_speed, slide_err
+        ),
+    };
+
+    CheckItem {
+        name: "foot_slide".into(),
+        status,
+        summary,
+        details: serde_json::json!({
+            "planted_speed_uu_s": subj_speed,
+            "target_speed_uu_s": UT2004_RUN_SPEED,
+            "slide_error_uu_s": slide_err,
+            "stock_planted_speed_uu_s": stock_speed,
+            "stance_samples": sample_count,
         }),
     }
 }
@@ -1119,5 +1269,99 @@ mod tests {
             &VerifyThresholds::default(),
         );
         assert_eq!(report.overall, CheckStatus::Pass, "{report:#?}");
+    }
+
+    #[test]
+    fn foot_slide_passes_on_matched_stride_and_fails_on_frozen_feet() {
+        let mut mesh = IrSkeletalMesh::new("StrideTest");
+        mesh.skeleton.bones.push(IrBone {
+            name: "Bip01".into(),
+            parent: -1,
+            bind_translation: [0.0, 0.0, 48.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        mesh.skeleton.bones.push(IrBone {
+            name: "Bip01 L Foot".into(),
+            parent: 0,
+            bind_translation: [0.0, -8.0, -48.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        mesh.skeleton.bones.push(IrBone {
+            name: "Bip01 R Foot".into(),
+            parent: 0,
+            bind_translation: [0.0, 8.0, -48.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        let rig = Rig::new(&mesh);
+        let rate = 20.0f32;
+        let frames = 8usize;
+        let times: Vec<f32> = (0..frames).map(|f| f as f32 / rate).collect();
+
+        // Matched stride: planted foot sweeps backward at 440 UU/s = 22 UU/frame @ 20 fps.
+        let l_good = vec![
+            [33.0, -8.0, -48.0],
+            [11.0, -8.0, -48.0],
+            [-11.0, -8.0, -48.0],
+            [-33.0, -8.0, -48.0],
+            [-11.0, -8.0, -40.0],
+            [11.0, -8.0, -38.0],
+            [22.0, -8.0, -40.0],
+            [33.0, -8.0, -42.0],
+        ];
+        let r_good: Vec<[f32; 3]> = (0..frames)
+            .map(|f| {
+                let p = l_good[(f + 4) % frames];
+                [p[0], 8.0, p[2]]
+            })
+            .collect();
+        let good_seq = IrAnimSequence {
+            name: "RunF".into(),
+            rate,
+            num_frames: frames as i32,
+            tracks: vec![
+                crate::ir::IrBoneTrack {
+                    bone: 1,
+                    times: times.clone(),
+                    translations: l_good,
+                    rotations: vec![Q_IDENTITY; frames],
+                },
+                crate::ir::IrBoneTrack {
+                    bone: 2,
+                    times: times.clone(),
+                    translations: r_good,
+                    rotations: vec![Q_IDENTITY; frames],
+                },
+            ],
+            notifies: vec![],
+        };
+        let good = check_foot_slide(&rig, &[good_seq], &rig, &[], &VerifyThresholds::default());
+        assert_eq!(good.status, CheckStatus::Pass, "{good:?}");
+
+        // Frozen feet (0 UU/s) must Fail.
+        let frozen_seq = IrAnimSequence {
+            name: "RunF".into(),
+            rate,
+            num_frames: frames as i32,
+            tracks: vec![
+                crate::ir::IrBoneTrack {
+                    bone: 1,
+                    times: times.clone(),
+                    translations: vec![[0.0, -8.0, -48.0]; frames],
+                    rotations: vec![Q_IDENTITY; frames],
+                },
+                crate::ir::IrBoneTrack {
+                    bone: 2,
+                    times,
+                    translations: vec![[0.0, 8.0, -48.0]; frames],
+                    rotations: vec![Q_IDENTITY; frames],
+                },
+            ],
+            notifies: vec![],
+        };
+        let bad = check_foot_slide(&rig, &[frozen_seq], &rig, &[], &VerifyThresholds::default());
+        assert_eq!(bad.status, CheckStatus::Fail, "{bad:?}");
     }
 }

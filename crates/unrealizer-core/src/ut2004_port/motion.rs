@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use crate::ir::{IrAnimNotify, IrAnimSequence, IrBoneTrack};
 
 use super::pose::{
-    add, cross, dot, fk, len, normalize, qconj, qdot, qmul, qnorm, scale, sub, Rig, Xf, Q,
+    add, cross, dot, fk, len, normalize, qconj, qdot, qmul, qnorm, qrot, scale, sub, Rig, Xf, Q,
     Q_IDENTITY, V3,
 };
 use super::verify::find_joint;
@@ -148,16 +148,34 @@ pub fn solve_two_bone_ik_in_place(
 
 /// Trace `(upper, mid, end)` limb chain indices by walking parent pointers from
 /// `end_idx` through `mid_idx` (`mid = parent(end)` or known knee/elbow joint)
-/// up to `upper = parent(mid)`.
+/// up to the first non-twist/roll ancestor `upper`.
 fn limb_chain(rig: &Rig<'_>, mid_role: &str, end_role: &str) -> Option<(usize, usize, usize)> {
     let mid = find_joint(rig, mid_role)?;
     let end = find_joint(rig, end_role)?;
-    let upper = rig.parents.get(mid).copied()?;
-    if upper < 0 {
+    // Walk up from `mid` skipping any roll/twist helper bone to find `upper`.
+    let mut upper_i32 = rig.parents.get(mid).copied()?;
+    for _ in 0..4 {
+        if upper_i32 < 0 {
+            return None;
+        }
+        let nm = rig
+            .mesh
+            .skeleton
+            .bones
+            .get(upper_i32 as usize)
+            .map(|b| b.name.to_ascii_lowercase())
+            .unwrap_or_default();
+        if nm.contains("twist") || nm.contains("roll") {
+            upper_i32 = rig.parents.get(upper_i32 as usize).copied().unwrap_or(-1);
+        } else {
+            break;
+        }
+    }
+    if upper_i32 < 0 {
         return None;
     }
-    let upper = upper as usize;
-    // Verify `end` is a descendant of `mid` (handles rigs with wrist/twist bones).
+    let upper = upper_i32 as usize;
+    // Verify `end` is a descendant of `mid` (handles rigs with wrist/twist/cannon bones).
     let mut cur = end;
     let mut reached_mid = false;
     for _ in 0..8 {
@@ -174,13 +192,36 @@ fn limb_chain(rig: &Rig<'_>, mid_role: &str, end_role: &str) -> Option<(usize, u
     reached_mid.then_some((upper, mid, end))
 }
 
+/// Convert a pawn-space translation delta `dp_pawn` into mesh-space translation.
+fn pawn_delta_to_mesh(rig: &Rig<'_>, dp_pawn: V3) -> V3 {
+    let unrot = qrot(qconj(rig.to_pawn.rot), dp_pawn);
+    let sx = if rig.to_pawn.scale[0].abs() > 1e-6 {
+        rig.to_pawn.scale[0]
+    } else {
+        1.0
+    };
+    let sy = if rig.to_pawn.scale[1].abs() > 1e-6 {
+        rig.to_pawn.scale[1]
+    } else {
+        1.0
+    };
+    let sz = if rig.to_pawn.scale[2].abs() > 1e-6 {
+        rig.to_pawn.scale[2]
+    } else {
+        1.0
+    };
+    [unrot[0] / sx, unrot[1] / sy, unrot[2] / sz]
+}
+
 /// Synthesize a mathematically exact seated `Vehicle_Driving` clip for
 /// `subject_rig` from `stock_rig`'s `Vehicle_Driving` pose using coordinate-
 /// independent two-bone IK on both arms and both legs.
 ///
-/// Starts from `subject_rig`'s idle/rest pose, matches stock's seated limb
-/// positions relative to the pelvis (scaled by `subj_h / stock_h`), and solves
-/// exact hands/knees/feet targets so Onslaught/Assault vehicle seats pass cleanly.
+/// Lowers the subject's pelvis to match stock's seated cockpit height, solves
+/// seated leg targets relative to the pelvis (with forward/downward knee poles
+/// safe for both plantigrade and digitigrade rigs), and solves arm/hand targets
+/// relative to the shoulder midpoint so hands reach cleanly forward onto the
+/// steering wheel instead of pulling back into the chest.
 pub fn synthesize_vehicle_driving(
     subject_rig: &Rig<'_>,
     subject_idle: Option<&IrAnimSequence>,
@@ -196,15 +237,24 @@ pub fn synthesize_vehicle_driving(
         Some(seq) => subject_rig.locals_at(seq, 0.0),
         None => subject_rig.bind_local.clone(),
     };
-    let sg0 = fk(&subject_rig.parents, &locals);
     let rg = stock_rig.globals_at(Some(stock_vehicle), 0.0);
-
-    let s_pelv_pos = subject_rig.bone_pawn(&sg0, s_pelvis);
     let r_pelv_pos = stock_rig.bone_pawn(&rg, r_pelvis);
     let height_ratio = (subj_h / stock_h.max(1.0)).clamp(0.5, 2.0);
 
+    // 1. Lower the subject's root slightly (matching stock's seated pelvis drop,
+    //    clamped to [-10, 0] UU) so the character sits naturally in the cockpit
+    //    without sinking below the seat/camera frame.
+    let sg_init = fk(&subject_rig.parents, &locals);
+    let s_pelv_init = subject_rig.bone_pawn(&sg_init, s_pelvis);
+    let raw_pelv_dz = (r_pelv_pos[2] - s_pelv_init[2]).clamp(-10.0, 0.0);
+    let pelv_shift_mesh = pawn_delta_to_mesh(subject_rig, [0.0, 0.0, raw_pelv_dz]);
+    locals[0].1 = add(locals[0].1, pelv_shift_mesh);
+
+    let sg0 = fk(&subject_rig.parents, &locals);
+    let s_pelv_pos = subject_rig.bone_pawn(&sg0, s_pelvis);
+
     // Helper: map a stock joint's pelvis-relative vector into subject pawn space.
-    let map_target = |role: &str| -> Option<V3> {
+    let map_from_pelvis = |role: &str| -> Option<V3> {
         let rb = find_joint(stock_rig, role)?;
         let rel = sub(stock_rig.bone_pawn(&rg, rb), r_pelv_pos);
         Some(add(s_pelv_pos, scale(rel, height_ratio)))
@@ -212,38 +262,49 @@ pub fn synthesize_vehicle_driving(
 
     // Infer subject pawn forward direction from stock seat feet (pelvis -> feet
     // sits forward+down in UT2004 Vehicle_Driving).
-    let seat_fwd_hint = map_target("rfoot")
+    let seat_fwd_hint = map_from_pelvis("rfoot")
         .map(|f| {
             let d = sub(f, s_pelv_pos);
             normalize([d[0], d[1], 0.0]).unwrap_or([1.0, 0.0, 0.0])
         })
         .unwrap_or([1.0, 0.0, 0.0]);
 
-    // Solve both legs (knees bend toward stock knee / forward).
-    for (knee_role, foot_role) in [("rknee", "rfoot"), ("lknee", "lfoot")] {
+    // 2. Solve both legs (knees bend forward & slightly outward toward pedals).
+    for (knee_role, foot_role, side_y) in [("rknee", "rfoot", 1.0f32), ("lknee", "lfoot", -1.0f32)]
+    {
         if let (Some((u, m, e)), Some(foot_target)) = (
             limb_chain(subject_rig, knee_role, foot_role),
-            map_target(foot_role),
+            map_from_pelvis(foot_role),
         ) {
-            let pole = map_target(knee_role)
-                .map(|k| sub(k, subject_rig.bone_pawn(&sg0, u)))
-                .unwrap_or(add(seat_fwd_hint, [0.0, 0.0, 0.2]));
+            let sg_cur = fk(&subject_rig.parents, &locals);
+            let hip_pos = subject_rig.bone_pawn(&sg_cur, u);
+            let pole = map_from_pelvis(knee_role)
+                .map(|k| add(sub(k, hip_pos), [4.0, side_y * 2.0, 2.0]))
+                .unwrap_or(add(seat_fwd_hint, [0.0, side_y * 0.15, 0.15]));
             solve_two_bone_ik_in_place(subject_rig, &mut locals, u, m, e, foot_target, pole);
         }
     }
 
-    // Solve both arms (elbows bend toward stock elbow / outward-down).
+    // 3. Solve both arms toward stock's pelvis-relative steering-wheel grip,
+    //    ensuring hands reach cleanly FORWARD of the shoulders (never pulled
+    //    back into the chest or up into the snout on hunched rigs).
     for (elbow_role, hand_role, side_y) in
         [("relbow", "rhand", 1.0f32), ("lelbow", "lhand", -1.0f32)]
     {
-        if let (Some((u, m, e)), Some(hand_target)) = (
+        if let (Some((u, m, e)), Some(mut hand_target)) = (
             limb_chain(subject_rig, elbow_role, hand_role),
-            map_target(hand_role),
+            map_from_pelvis(hand_role),
         ) {
             let sg_cur = fk(&subject_rig.parents, &locals);
-            let pole = map_target(elbow_role)
-                .map(|el| sub(el, subject_rig.bone_pawn(&sg_cur, u)))
-                .unwrap_or([0.0, side_y, -0.6]);
+            let sh_pos = subject_rig.bone_pawn(&sg_cur, u);
+            let fwd_reach = dot(sub(hand_target, sh_pos), seat_fwd_hint);
+            if fwd_reach < 14.0 {
+                hand_target = add(hand_target, scale(seat_fwd_hint, 14.0 - fwd_reach));
+            }
+            hand_target[2] = hand_target[2].min(sh_pos[2] - 2.0);
+            let pole = map_from_pelvis(elbow_role)
+                .map(|el| add(sub(el, sh_pos), [0.0, side_y * 6.0, -8.0]))
+                .unwrap_or([0.0, side_y, -0.8]);
             solve_two_bone_ik_in_place(subject_rig, &mut locals, u, m, e, hand_target, pole);
         }
     }
@@ -437,28 +498,38 @@ pub fn match_locomotion_gait_rate(
         rpos.push(rig.bone_pawn(&g, rf));
     }
 
-    // Estimate planted-foot speed from the lower foot on each frame transition.
-    let mut speed_sum = 0.0f32;
-    let mut samples = 0usize;
+    // Measure planted-foot speed using the exact stance-band median used by
+    // `verify::check_foot_slide` (only frames where the lower foot stays within
+    // 3 UU of its cycle floor), preventing over-speeding from slow transition frames.
+    let lmin_z = lpos.iter().map(|p| p[2]).fold(f32::INFINITY, f32::min);
+    let rmin_z = rpos.iter().map(|p| p[2]).fold(f32::INFINITY, f32::min);
+    let plant_band = 3.0f32;
+    let mut planted_speeds = Vec::new();
     for f in 0..frames {
         let next = (f + 1) % frames;
-        let (a, b) = if lpos[f][2] <= rpos[f][2] {
-            (lpos[f], lpos[next])
+        let l_pl = lpos[f][2] <= lmin_z + plant_band && lpos[next][2] <= lmin_z + plant_band;
+        let r_pl = rpos[f][2] <= rmin_z + plant_band && rpos[next][2] <= rmin_z + plant_band;
+        let pair = if l_pl && (!r_pl || lpos[f][2] <= rpos[f][2]) {
+            Some((lpos[f], lpos[next]))
+        } else if r_pl {
+            Some((rpos[f], rpos[next]))
         } else {
-            (rpos[f], rpos[next])
+            None
         };
-        let dx = b[0] - a[0];
-        let dy = b[1] - a[1];
-        let horiz = (dx * dx + dy * dy).sqrt() * rate;
-        if horiz.is_finite() && horiz > 5.0 {
-            speed_sum += horiz;
-            samples += 1;
+        if let Some((a, b)) = pair {
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            let horiz = (dx * dx + dy * dy).sqrt() * rate;
+            if horiz.is_finite() && horiz > 5.0 {
+                planted_speeds.push(horiz);
+            }
         }
     }
-    if samples == 0 {
+    if planted_speeds.is_empty() {
         return None;
     }
-    let measured = speed_sum / samples as f32;
+    planted_speeds.sort_by(f32::total_cmp);
+    let measured = planted_speeds[planted_speeds.len() / 2];
     // Clamp rate correction to a conservative [0.55, 1.85] band so atypical
     // source clips never explode into cartoon speed.
     let factor = (target_speed_uu_s / measured).clamp(0.55, 1.85);

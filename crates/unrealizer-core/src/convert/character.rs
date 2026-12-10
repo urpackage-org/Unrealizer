@@ -62,54 +62,71 @@ pub fn resolve_ue2_slots_from_search(
     let missing: Vec<usize> = (0..closure.textures.len())
         .filter(|&i| closure.textures[i].is_none())
         .collect();
-    if missing.is_empty() {
-        return;
+    if !missing.is_empty() {
+        let refs: Vec<(i32, u32)> = missing
+            .iter()
+            .map(|&i| {
+                let m = &closure.character.mesh.materials[i];
+                (m.texture_ref, m.poly_flags)
+            })
+            .collect();
+        let mut search = crate::convert::map::PackageSearch::new(search_dirs.to_vec());
+        let found = crate::convert::map::resolve_ue2_material_refs(pkg, data, &refs, &mut search);
+        for (&i, resolved) in missing.iter().zip(found) {
+            let Some(res) = resolved else { continue };
+            if res.diffuse.is_some() {
+                if closure.emissive_textures.len() <= i {
+                    closure.emissive_textures.resize(i + 1, None);
+                }
+                if closure.reflections.len() <= i {
+                    closure.reflections.resize(i + 1, None);
+                }
+                closure.emissive_textures[i] = res.emissive.clone();
+                closure.reflections[i] = res.reflection.clone();
+            }
+            let Some(texture) = res.diffuse.or(res.emissive) else {
+                continue;
+            };
+            let slot = &closure.character.mesh.materials[i];
+            closure.materials[i] = Some(res.material);
+            let entry = ClosureManifestEntry {
+                source_name: object_name(pkg, ObjectRef::from_raw(slot.texture_ref)),
+                source_class: res.shader_class,
+                required: false,
+                target_name: Some(texture.name.clone()),
+                status: "resolved".into(),
+            };
+            // The slot's first pass logged it unresolved: replace that line so
+            // the report doesn't count the slot both ways.
+            match closure
+                .manifest
+                .entries
+                .iter_mut()
+                .find(|e| e.status == "unresolved" && e.source_name == entry.source_name)
+            {
+                Some(old) => *old = entry,
+                None => closure.manifest.entries.push(entry),
+            }
+            closure.textures[i] = Some(texture);
+        }
     }
-    let refs: Vec<(i32, u32)> = missing
-        .iter()
-        .map(|&i| {
-            let m = &closure.character.mesh.materials[i];
-            (m.texture_ref, m.poly_flags)
-        })
-        .collect();
-    let mut search = crate::convert::map::PackageSearch::new(search_dirs.to_vec());
-    let found = crate::convert::map::resolve_ue2_material_refs(pkg, data, &refs, &mut search);
-    for (&i, resolved) in missing.iter().zip(found) {
-        let Some(res) = resolved else { continue };
-        if res.diffuse.is_some() {
-            if closure.emissive_textures.len() <= i {
-                closure.emissive_textures.resize(i + 1, None);
+
+    // If the mesh links an external MeshAnimation (e.g. `#exec MESH DEFAULTANIM
+    // ANIM=HumanMaleA.BipedMaleA`), resolve it from `search_dirs` so renders
+    // and viewer previews can play its animations automatically.
+    if closure.character.animations.is_empty() {
+        if let Some(ref ext) = closure.character.external_animation {
+            if let Some((anim_pkg, anim_name)) = ext.split_once('.') {
+                let mut search = crate::convert::map::PackageSearch::new(search_dirs.to_vec());
+                if let Some((apkg, adata)) = search.get(anim_pkg) {
+                    if let Ok(seqs) =
+                        ue2::read_animation_set(apkg, adata, anim_name, &closure.character.skeleton)
+                    {
+                        closure.character.animations = seqs;
+                    }
+                }
             }
-            if closure.reflections.len() <= i {
-                closure.reflections.resize(i + 1, None);
-            }
-            closure.emissive_textures[i] = res.emissive.clone();
-            closure.reflections[i] = res.reflection.clone();
         }
-        let Some(texture) = res.diffuse.or(res.emissive) else {
-            continue;
-        };
-        let slot = &closure.character.mesh.materials[i];
-        closure.materials[i] = Some(res.material);
-        let entry = ClosureManifestEntry {
-            source_name: object_name(pkg, ObjectRef::from_raw(slot.texture_ref)),
-            source_class: res.shader_class,
-            required: false,
-            target_name: Some(texture.name.clone()),
-            status: "resolved".into(),
-        };
-        // The slot's first pass logged it unresolved: replace that line so
-        // the report doesn't count the slot both ways.
-        match closure
-            .manifest
-            .entries
-            .iter_mut()
-            .find(|e| e.status == "unresolved" && e.source_name == entry.source_name)
-        {
-            Some(old) => *old = entry,
-            None => closure.manifest.entries.push(entry),
-        }
-        closure.textures[i] = Some(texture);
     }
 }
 

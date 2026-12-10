@@ -111,35 +111,51 @@ pub fn load_ut99_source(
     let mut closure =
         load_ue1_vertex_closure(source, &pkg, &data, mesh_name, &extra_refs, &search_dirs)?;
     let chosen_frame = bake_neutral_standing_frame(&mut closure.character);
-    if let Some(seq_name) = chosen_frame {
+    if let Some(ref seq_name) = chosen_frame {
         notes.push(format!(
             "extracted UT99 standing bind pose from vertex sequence `{seq_name}`"
         ));
     }
 
-    let (donor_skeleton, donor_bind_pts, donor_anims, donor_placement, anim_link, donor_label) =
-        load_donor_ut2004_rig(&closure.character.name, ut2004_root);
-    align_vertex_mesh_to_donor(
-        &mut closure.character,
-        &donor_bind_pts,
-        donor_placement.as_ref(),
-    );
-    let weighted = skin_vertex_mesh_to_skeleton(&mut closure.character, &donor_skeleton);
+    let donor = load_donor_ut2004_rig(&closure.character.name, ut2004_root);
+    // Match the UT99 standing vertex frame (`StillSmFr`/`StillFrRp` = rifle at
+    // chest, `Breath*` = relaxed idle) to the donor UT2004 rig's corresponding
+    // pose so arms/shoulders align and skin onto the exact posed donor bones
+    // before inverse-skinning back into UT2004's T-pose bind space.
+    let match_anim_name = match chosen_frame.as_deref() {
+        Some(s) if s.to_ascii_lowercase().contains("breath") => "Idle_Rest",
+        _ => "Idle_Rifle",
+    };
+    let match_seq = donor
+        .anims
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(match_anim_name));
+    let align_pts: Vec<V3> = match (&donor.mesh, match_seq) {
+        (Some(dmesh), Some(seq)) => {
+            let drig = Rig::with_placement(dmesh, None);
+            let dg = drig.globals_at(Some(seq), 0.0);
+            drig.skin_pawn(&dg, 1)
+        }
+        _ => donor.bind_pts.clone(),
+    };
+    align_vertex_mesh_to_donor(&mut closure.character, &align_pts, donor.placement.as_ref());
+    let weighted = skin_vertex_mesh_to_pose(&mut closure.character, &donor.skeleton, match_seq);
 
-    closure.character.skeleton = donor_skeleton;
+    closure.character.skeleton = donor.skeleton;
     closure.character.sync_mesh_skeleton();
-    closure.character.animations = donor_anims;
-    closure.character.mesh.legacy_placement = donor_placement;
+    closure.character.animations = donor.anims;
+    closure.character.mesh.legacy_placement = donor.placement;
 
     notes.push(format!(
-        "auto-rigged UT99 vertex mesh ({weighted} vertices) onto {donor_label} skeleton"
+        "auto-rigged UT99 vertex mesh ({weighted} vertices) onto {} skeleton",
+        donor.label
     ));
 
     Ok(PortSourceBundle {
         game: SourceGame::Ut99,
         closure,
         attach_tags: Vec::new(),
-        stock_anim_link: anim_link,
+        stock_anim_link: donor.anim_link,
         notes,
     })
 }
@@ -148,11 +164,15 @@ pub fn load_ut99_source(
 /// `StillFrRp`, `Still`, `Breath`, `Walk`) onto the base vertex array and drop
 /// vertex morph targets so the mesh exports as a clean skeletal `.psk`.
 fn bake_neutral_standing_frame(character: &mut IrCharacter) -> Option<String> {
+    // Prefer relaxed standing poses (`Breath1`/`Breath2`/`Breath`/`Still`) where
+    // arms sit cleanly away from the chest before rifle-at-chest `StillSmFr`.
     const PREFERRED: &[&str] = &[
+        "Breath1",
+        "Breath2",
+        "Breath",
+        "Still",
         "StillSmFr",
         "StillFrRp",
-        "Still",
-        "Breath",
         "WalkSm",
         "Walk",
         "All",
@@ -247,20 +267,20 @@ fn pick_donor_spec(name: &str) -> DonorSpec {
     }
 }
 
+struct DonorRig {
+    skeleton: IrSkeleton,
+    mesh: Option<crate::ir::IrSkeletalMesh>,
+    bind_pts: Vec<V3>,
+    anims: Vec<IrAnimSequence>,
+    placement: Option<LegacyMeshPlacement>,
+    anim_link: Option<AnimationLink>,
+    label: String,
+}
+
 /// Load a stock UT2004 donor skeleton, bind-pose vertices, and animations from
 /// `ut2004_root`, falling back to a clean procedural UT2004 Biped skeleton when
 /// running offline without a UT2004 install.
-fn load_donor_ut2004_rig(
-    char_name: &str,
-    ut2004_root: Option<&Path>,
-) -> (
-    IrSkeleton,
-    Vec<V3>,
-    Vec<IrAnimSequence>,
-    Option<LegacyMeshPlacement>,
-    Option<AnimationLink>,
-    String,
-) {
+fn load_donor_ut2004_rig(char_name: &str, ut2004_root: Option<&Path>) -> DonorRig {
     let spec = pick_donor_spec(char_name);
     if let Some(root) = ut2004_root {
         let ukx_path = root.join("Animations").join(spec.ukx);
@@ -268,19 +288,21 @@ fn load_donor_ut2004_rig(
             if let Ok(pkg) = Package::parse(&bytes) {
                 if let Ok(ch) = ue2::read_character_named(&pkg, &bytes, Some(spec.mesh)) {
                     let bind_pts: Vec<V3> = ch.mesh.vertices.iter().map(|v| v.position).collect();
+                    let placement = ch.mesh.legacy_placement;
                     let link = AnimationLink {
                         package: spec.anim_pkg.into(),
                         animation: spec.anim_name.into(),
                     };
                     let label = format!("{}.{}", spec.anim_pkg, spec.mesh);
-                    return (
-                        ch.skeleton,
+                    return DonorRig {
+                        skeleton: ch.skeleton,
+                        mesh: Some(ch.mesh),
                         bind_pts,
-                        ch.animations,
-                        ch.mesh.legacy_placement,
-                        Some(link),
+                        anims: ch.animations,
+                        placement,
+                        anim_link: Some(link),
                         label,
-                    );
+                    };
                 }
             }
         }
@@ -295,14 +317,15 @@ fn load_donor_ut2004_rig(
         [-10.0, -14.0, 90.0],
         [10.0, 14.0, 90.0],
     ];
-    (
-        skel,
-        pts,
-        Vec::new(),
-        None,
-        None,
-        "procedural UT2004 Biped (offline)".into(),
-    )
+    DonorRig {
+        skeleton: skel,
+        mesh: None,
+        bind_pts: pts,
+        anims: Vec::new(),
+        placement: None,
+        anim_link: None,
+        label: "procedural UT2004 Biped (offline)".into(),
+    }
 }
 
 fn procedural_ut2004_biped() -> IrSkeleton {
@@ -499,24 +522,40 @@ pub fn skin_vertex_mesh_to_skeleton(
     character: &mut IrCharacter,
     donor_skeleton: &IrSkeleton,
 ) -> usize {
+    skin_vertex_mesh_to_pose(character, donor_skeleton, None)
+}
+
+/// Skin `character.mesh` against `donor_skeleton` evaluated in `match_pose`
+/// (frame 0) and inverse-skin vertices from `match_pose` back into the donor's
+/// bind pose when `match_pose` is supplied.
+pub fn skin_vertex_mesh_to_pose(
+    character: &mut IrCharacter,
+    donor_skeleton: &IrSkeleton,
+    match_pose: Option<&IrAnimSequence>,
+) -> usize {
     let mut temp_mesh = crate::ir::IrSkeletalMesh::new("donor");
     temp_mesh.skeleton = donor_skeleton.clone();
     let donor_rig = Rig::new(&temp_mesh);
+    let skin_globals = match match_pose {
+        Some(seq) => donor_rig.globals_at(Some(seq), 0.0),
+        None => donor_rig.bind_global.clone(),
+    };
 
-    // Measure pelvis center & lateral axis sign so left/right limb isolation
-    // works regardless of whether left is +Y or -Y on the donor skeleton.
+    // Measure pelvis center & actual horizontal lateral vector `left - right`
+    // so left/right limb isolation works cleanly in any mesh-space yaw (e.g.
+    // UT2004 HumanMaleA faces +Y in raw mesh space so lateral is X, not Y).
     let mut segments: Vec<(usize, LimbZone, V3, V3)> = Vec::new();
     let mut pelvis_pos = [0.0f32; 3];
-    let mut left_y_sum = 0.0f32;
+    let mut left_sum = [0.0f32; 3];
     let mut left_count = 0usize;
-    let mut right_y_sum = 0.0f32;
+    let mut right_sum = [0.0f32; 3];
     let mut right_count = 0usize;
 
     for (idx, bone) in donor_skeleton.bones.iter().enumerate() {
         let Some(zone) = classify_deform_bone(&bone.name) else {
             continue;
         };
-        let pos = donor_rig.bind_global[idx].t;
+        let pos = skin_globals[idx].t;
         if bone.name.to_ascii_lowercase().contains("pelvis")
             || bone.name.eq_ignore_ascii_case("bip01")
         {
@@ -524,11 +563,15 @@ pub fn skin_vertex_mesh_to_skeleton(
         }
         match zone {
             LimbZone::LeftArm | LimbZone::LeftLeg => {
-                left_y_sum += pos[1];
+                left_sum[0] += pos[0];
+                left_sum[1] += pos[1];
+                left_sum[2] += pos[2];
                 left_count += 1;
             }
             LimbZone::RightArm | LimbZone::RightLeg => {
-                right_y_sum += pos[1];
+                right_sum[0] += pos[0];
+                right_sum[1] += pos[1];
+                right_sum[2] += pos[2];
                 right_count += 1;
             }
             LimbZone::Core => {}
@@ -539,11 +582,11 @@ pub fn skin_vertex_mesh_to_skeleton(
             .iter()
             .enumerate()
             .find(|(_, cb)| cb.parent == idx as i32 && classify_deform_bone(&cb.name).is_some())
-            .map(|(ci, _)| donor_rig.bind_global[ci].t);
+            .map(|(ci, _)| skin_globals[ci].t);
         let (a, b) = if let Some(cp) = child_pos {
             (pos, cp)
-        } else if bone.parent >= 0 && (bone.parent as usize) < donor_rig.bind_global.len() {
-            let pp = donor_rig.bind_global[bone.parent as usize].t;
+        } else if bone.parent >= 0 && (bone.parent as usize) < skin_globals.len() {
+            let pp = skin_globals[bone.parent as usize].t;
             // Extend slightly past leaf joint so hands/feet/head wrap cleanly.
             let tip = [
                 pos[0] + (pos[0] - pp[0]) * 0.25,
@@ -560,26 +603,48 @@ pub fn skin_vertex_mesh_to_skeleton(
     // Fallback: if skeleton has non-standard bone names, use all bones as Core.
     if segments.is_empty() {
         for (idx, _) in donor_skeleton.bones.iter().enumerate() {
-            let p = donor_rig.bind_global[idx].t;
+            let p = skin_globals[idx].t;
             segments.push((idx, LimbZone::Core, p, p));
         }
     }
 
-    let left_sign = if left_count > 0 && right_count > 0 {
-        if left_y_sum / left_count as f32 >= right_y_sum / right_count as f32 {
-            1.0f32
+    let lat_axis: V3 = if left_count > 0 && right_count > 0 {
+        let lmean = scale(left_sum, 1.0 / left_count as f32);
+        let rmean = scale(right_sum, 1.0 / right_count as f32);
+        let diff = [lmean[0] - rmean[0], lmean[1] - rmean[1], 0.0];
+        let l = len(diff);
+        if l > 1e-4 {
+            scale(diff, 1.0 / l)
         } else {
-            -1.0f32
+            [0.0, -1.0, 0.0]
         }
     } else {
-        -1.0f32
+        [0.0, -1.0, 0.0]
     };
+
+    // Measure shoulder half-width (distance from pelvis to UpperArm along lat_axis)
+    // so torso vertices never grab Forearm/Hand weights and outer arm vertices
+    // never stay half-glued to Spine2 when unfolding into T-pose.
+    let shoulder_half_w = donor_skeleton
+        .bones
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| {
+            let n = b.name.to_ascii_lowercase();
+            n.contains("upperarm") || n.contains("shoulder")
+        })
+        .map(|(idx, _)| dot(sub(skin_globals[idx].t, pelvis_pos), lat_axis).abs())
+        .fold(0.0f32, f32::max);
+
+    let is_relaxed_pose =
+        match_pose.is_none_or(|seq| !seq.name.to_ascii_lowercase().contains("rifle"));
 
     let eps = 1.5f32;
     let mut weighted = 0usize;
     for v in &mut character.mesh.vertices {
         let p = v.position;
-        let dy_signed = (p[1] - pelvis_pos[1]) * left_sign;
+        let lat_signed = dot(sub(p, pelvis_pos), lat_axis);
+        let lat_abs = lat_signed.abs();
         let mut scored: Vec<(usize, f32)> = segments
             .iter()
             .map(|&(bone_idx, zone, a, b)| {
@@ -587,13 +652,28 @@ pub fn skin_vertex_mesh_to_skeleton(
                 // Penalize cross-side limb bleed so left vertices never attach to
                 // right legs/arms and vice versa.
                 match zone {
-                    LimbZone::LeftArm | LimbZone::LeftLeg if dy_signed < -1.0 => {
+                    LimbZone::LeftArm | LimbZone::LeftLeg if lat_signed < -1.0 => {
                         d += 30.0;
                     }
-                    LimbZone::RightArm | LimbZone::RightLeg if dy_signed > 1.0 => {
+                    LimbZone::RightArm | LimbZone::RightLeg if lat_signed > 1.0 => {
                         d += 30.0;
                     }
                     _ => {}
+                }
+                // Only apply torso-vs-outer-arm lateral separation on relaxed
+                // poses where arms sit outside the torso (not rifle-at-chest poses).
+                if is_relaxed_pose && shoulder_half_w > 4.0 && p[2] > pelvis_pos[2] + 4.0 {
+                    if zone == LimbZone::Core && lat_abs > shoulder_half_w * 0.92 {
+                        d += 22.0;
+                    }
+                    if matches!(zone, LimbZone::LeftArm | LimbZone::RightArm)
+                        && lat_abs < shoulder_half_w * 0.60
+                    {
+                        let bn = donor_skeleton.bones[bone_idx].name.to_ascii_lowercase();
+                        if !bn.contains("clavicle") {
+                            d += 22.0;
+                        }
+                    }
                 }
                 // Penalize attaching vertices far below pelvis to arms, or high
                 // torso vertices to legs.
@@ -634,6 +714,41 @@ pub fn skin_vertex_mesh_to_skeleton(
             }]
         };
         weighted += 1;
+    }
+
+    // If skinned against a posed donor frame (e.g. Idle_Rifle), inverse-skin
+    // vertices back into the donor's bind pose so the exported `.psk` rests in
+    // UT2004's clean T/A-pose and reproduces the UT99 pose when animated.
+    if match_pose.is_some() {
+        let to_bind: Vec<super::pose::Xf> = donor_rig
+            .bind_global
+            .iter()
+            .zip(skin_globals.iter())
+            .map(|(b, p)| b.mul(&p.inverse()))
+            .collect();
+        for v in &mut character.mesh.vertices {
+            let mut bp = [0.0f32; 3];
+            let mut bn = [0.0f32; 3];
+            let mut wsum = 0.0f32;
+            for inf in &v.influences {
+                let bi = inf.bone as usize;
+                if let Some(xf) = to_bind.get(bi) {
+                    let tp = xf.apply(v.position);
+                    let tn = qrot(xf.q, v.normal);
+                    bp[0] += tp[0] * inf.weight;
+                    bp[1] += tp[1] * inf.weight;
+                    bp[2] += tp[2] * inf.weight;
+                    bn[0] += tn[0] * inf.weight;
+                    bn[1] += tn[1] * inf.weight;
+                    bn[2] += tn[2] * inf.weight;
+                    wsum += inf.weight;
+                }
+            }
+            if wsum > 1e-6 {
+                v.position = scale(bp, 1.0 / wsum);
+                v.normal = scale(bn, 1.0 / wsum);
+            }
+        }
     }
 
     // Ensure normals stay valid unit vectors after alignment.

@@ -75,6 +75,16 @@ struct LogLine {
     saved: Option<crate::saved::Saved>,
 }
 
+struct Toast {
+    created_at: f32,
+    level: LogLevel,
+    text: String,
+    saved: Option<crate::saved::Saved>,
+}
+
+const TOAST_ACTION_SECS: f32 = 12.0;
+const MAX_TOASTS: usize = 2;
+
 /// State of the "Report a Problem" window. The package header probe and the
 /// built report are cached, so the disk is only read when the window opens.
 #[derive(Default)]
@@ -536,12 +546,19 @@ pub struct ViewerApp {
     export_rx: mpsc::Receiver<Result<crate::saved::Saved, String>>,
     exporting_count: usize,
     ai_setup: crate::ai_setup::AiSetupState,
+    file_picker: crate::file_dialog::FilePicker,
+    toasts: Vec<Toast>,
+    pub(super) unread_log_alerts: usize,
 }
 
 impl ViewerApp {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> Self {
         let mut prefs = ViewerPrefs::load();
         theme::apply(&cc.egui_ctx, prefs.theme);
+        // Disable egui's unclamped built-in Ctrl+Plus/Minus zoom so Text Size
+        // stays clamped and persisted through `ViewerPrefs::ui_scale`.
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        cc.egui_ctx.set_zoom_factor(prefs.ui_scale);
         let (tx, rx) = mpsc::channel();
         let (bridge_open_tx, bridge_open_rx) = mpsc::channel();
         let (bridge_mat_tx, bridge_mat_rx) = mpsc::channel();
@@ -642,6 +659,9 @@ impl ViewerApp {
             export_rx,
             exporting_count: 0,
             ai_setup: crate::ai_setup::AiSetupState::default(),
+            file_picker: crate::file_dialog::FilePicker::default(),
+            toasts: Vec::new(),
+            unread_log_alerts: 0,
         };
         app.log(LogLevel::Info, "Unrealizer viewer ready".into());
         if crate::gpu_guard::is_fallback_session() {
@@ -684,6 +704,10 @@ impl ViewerApp {
             LogLevel::Error => tracing::warn!("{text}"),
             _ => tracing::info!("{text}"),
         }
+        if !self.prefs.show_output_log && matches!(level, LogLevel::Warn | LogLevel::Error) {
+            self.unread_log_alerts = self.unread_log_alerts.saturating_add(1);
+            self.push_toast(level, text.clone(), None);
+        }
         self.log.push(LogLine {
             at,
             level,
@@ -694,9 +718,134 @@ impl ViewerApp {
 
     /// Log a saved file, with its folder one double-click away and the next step.
     fn log_saved(&mut self, saved: crate::saved::Saved) {
-        self.log(LogLevel::Ok, saved.text.clone());
-        if let Some(line) = self.log.last_mut() {
-            line.saved = Some(saved);
+        self.push_toast(LogLevel::Ok, saved.text.clone(), Some(saved.clone()));
+        let at = self.started.elapsed().as_secs_f32();
+        tracing::info!("{}", saved.text);
+        self.log.push(LogLine {
+            at,
+            level: LogLevel::Ok,
+            text: saved.text.clone(),
+            saved: Some(saved),
+        });
+    }
+
+    fn push_toast(&mut self, level: LogLevel, text: String, saved: Option<crate::saved::Saved>) {
+        self.toasts.push(Toast {
+            created_at: self.started.elapsed().as_secs_f32(),
+            level,
+            text,
+            saved,
+        });
+        while self.toasts.len() > MAX_TOASTS {
+            // Prefer evicting non-saved alerts so "Saved — Open folder" stays clickable.
+            if let Some(idx) = self.toasts.iter().position(|t| t.saved.is_none()) {
+                self.toasts.remove(idx);
+            } else {
+                self.toasts.remove(0);
+            }
+        }
+    }
+
+    pub fn set_ui_scale(&mut self, ctx: &egui::Context, scale: f32) {
+        let clamped = scale.clamp(crate::prefs::MIN_UI_SCALE, crate::prefs::MAX_UI_SCALE);
+        self.prefs.ui_scale = (clamped * 100.0).round() / 100.0;
+        ctx.set_zoom_factor(self.prefs.ui_scale);
+        self.prefs.save();
+    }
+
+    pub(super) fn open_file_dialog(&mut self, ctx: &egui::Context) {
+        let start = self.tree.root().map(Path::to_path_buf);
+        self.file_picker.pick_file(
+            ctx,
+            crate::file_dialog::DialogKind::OpenFile,
+            "Open Unreal Asset or Package",
+            start.as_deref(),
+            crate::file_dialog::UNREAL_ASSET_FILTERS,
+        );
+    }
+
+    pub(super) fn open_folder_dialog(&mut self, ctx: &egui::Context) {
+        let start = self.tree.root().map(Path::to_path_buf);
+        self.file_picker.pick_folder(
+            ctx,
+            crate::file_dialog::DialogKind::OpenFolder,
+            "Open Game or Asset Folder",
+            start.as_deref(),
+        );
+    }
+
+    fn open_path(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if !path.exists() {
+            let removed = self.prefs.recent_files.iter().any(|p| p == &path);
+            if removed {
+                self.prefs.recent_files.retain(|p| p != &path);
+                self.prefs.save();
+            }
+            self.log(
+                LogLevel::Warn,
+                format!(
+                    "Could not find {} — it may have been moved or disconnected",
+                    path.display()
+                ),
+            );
+            return;
+        }
+        if path.is_dir() {
+            self.workspace = Workspace::Viewer;
+            self.tree.set_root(path);
+        } else if crate::script_editor::is_script_path(&path) {
+            if let Some(parent) = path.parent() {
+                self.tree.set_root(parent.to_path_buf());
+            }
+            self.workspace = Workspace::Script;
+            self.script.open_path(ctx, &path);
+            self.record_recent(&path);
+        } else if loaders::is_recipe_file(&path) {
+            if let Some(parent) = path.parent() {
+                self.tree.set_root(parent.to_path_buf());
+            }
+            if self.open_recipe_file(&path).is_ok() {
+                self.record_recent(&path);
+            }
+        } else {
+            if let Some(parent) = path.parent() {
+                self.tree.set_root(parent.to_path_buf());
+            }
+            self.workspace = Workspace::Viewer;
+            self.request_load(ctx, path, None);
+        }
+    }
+
+    fn record_recent(&mut self, path: &Path) {
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        if self.prefs.recent_files.first().map(PathBuf::as_path) == Some(path) {
+            return;
+        }
+        self.prefs.push_recent(path);
+        self.prefs.save();
+    }
+
+    fn poll_file_picker(&mut self, ctx: &egui::Context) {
+        let Some(outcome) = self.file_picker.poll() else {
+            return;
+        };
+        match outcome {
+            crate::file_dialog::DialogOutcome::Picked(kind, path) => match kind {
+                crate::file_dialog::DialogKind::OpenFile => self.open_path(ctx, path),
+                crate::file_dialog::DialogKind::OpenFolder => {
+                    self.workspace = Workspace::Viewer;
+                    self.tree.set_root(path);
+                }
+                crate::file_dialog::DialogKind::UsmapFile => {
+                    self.usmap_path_input = path.display().to_string();
+                    self.apply_ue45_settings();
+                }
+            },
+            crate::file_dialog::DialogOutcome::Failed(err) => {
+                self.log(LogLevel::Warn, err);
+            }
         }
     }
 
@@ -812,12 +961,15 @@ impl ViewerApp {
                         if req == request {
                             self.apply_open_with(ctx, with);
                         }
+                    } else {
+                        self.record_recent(&request.path);
                     }
                 }
                 Ok(LoadedAsset::Texture(tex)) => {
                     self.active_view.stop_audio();
                     self.stashed_scene = None;
                     self.workspace = Workspace::Viewer;
+                    self.record_recent(&request.path);
                     self.log(
                         LogLevel::Ok,
                         format!(
@@ -834,6 +986,7 @@ impl ViewerApp {
                     self.active_view.stop_audio();
                     self.stashed_scene = None;
                     self.workspace = Workspace::Viewer;
+                    self.record_recent(&request.path);
                     self.log(
                         LogLevel::Ok,
                         format!(
@@ -849,6 +1002,7 @@ impl ViewerApp {
                     self.active_view.stop_audio();
                     self.stashed_scene = None;
                     self.workspace = Workspace::Viewer;
+                    self.record_recent(&request.path);
                     self.log(
                         LogLevel::Ok,
                         format!(
@@ -1583,6 +1737,45 @@ impl ViewerApp {
                     }
                     ui.add_space(12.0);
                     ui.menu_button("File", |ui| {
+                        for a in [Action::OpenFile, Action::OpenFolder] {
+                            self.action_menu_item(ui, a);
+                        }
+                        let recent_snapshot = self.prefs.recent_files.clone();
+                        let mut open_recent: Option<PathBuf> = None;
+                        let mut clear_recent = false;
+                        ui.menu_button("Recent Files", |ui| {
+                            if recent_snapshot.is_empty() {
+                                ui.label(
+                                    RichText::new("No recent files yet").color(theme::text_dim()),
+                                );
+                            } else {
+                                for p in &recent_snapshot {
+                                    let label = file_name(p);
+                                    if ui
+                                        .button(label)
+                                        .on_hover_text(p.display().to_string())
+                                        .clicked()
+                                    {
+                                        open_recent = Some(p.clone());
+                                        ui.close();
+                                    }
+                                }
+                                ui.separator();
+                                if ui.button("Clear Recent Files").clicked() {
+                                    clear_recent = true;
+                                    ui.close();
+                                }
+                            }
+                        });
+                        if let Some(p) = open_recent {
+                            let ctx = ui.ctx().clone();
+                            self.open_path(&ctx, p);
+                        }
+                        if clear_recent {
+                            self.prefs.clear_recent();
+                            self.prefs.save();
+                        }
+                        ui.separator();
                         for a in [Action::ExportGltf, Action::Print3d, Action::ClearViewport] {
                             self.action_menu_item(ui, a);
                         }
@@ -1593,6 +1786,7 @@ impl ViewerApp {
                     self.action_menu(ui, "Tools");
                     let mut view_update = crate::prefs::LookUpdate::default();
                     let active_theme = self.prefs.theme;
+                    let mut picked_scale: Option<f32> = None;
                     ui.menu_button("View", |ui| {
                         for a in [Action::FrameAsset, Action::ResetCamera] {
                             self.action_menu_item(ui, a);
@@ -1612,10 +1806,35 @@ impl ViewerApp {
                         view_update.changed |= sub.changed;
                         view_update.commit |= sub.commit;
                         ui.separator();
-                        for a in [Action::ToggleGrid, Action::ToggleSkeleton] {
+                        ui.menu_button(
+                            format!("Text Size ({:.0}%)", self.prefs.ui_scale * 100.0),
+                            |ui| {
+                                for &(label, scale) in crate::prefs::UI_SCALE_PRESETS {
+                                    let active = (self.prefs.ui_scale - scale).abs() < 0.03;
+                                    if ui.selectable_label(active, label).clicked() {
+                                        picked_scale = Some(scale);
+                                        ui.close();
+                                    }
+                                }
+                                ui.separator();
+                                for a in [Action::ZoomIn, Action::ZoomOut, Action::ZoomReset] {
+                                    self.action_menu_item(ui, a);
+                                }
+                            },
+                        );
+                        ui.separator();
+                        for a in [
+                            Action::ToggleGrid,
+                            Action::ToggleSkeleton,
+                            Action::ToggleOutputLog,
+                        ] {
                             self.action_menu_item(ui, a);
                         }
                     });
+                    if let Some(scale) = picked_scale {
+                        let ctx = ui.ctx().clone();
+                        self.set_ui_scale(&ctx, scale);
+                    }
                     if view_update.changed {
                         self.prefs.apply_to_options(&mut self.viewport.options);
                     }
@@ -1666,9 +1885,26 @@ impl ViewerApp {
                             ui.label(".usmap:");
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.usmap_path_input)
-                                    .desired_width(240.0)
+                                    .desired_width(210.0)
                                     .hint_text("path/to/mappings.usmap (optional)"),
                             );
+                            if ui
+                                .add_enabled(!self.file_picker.is_busy(), egui::Button::new("📂"))
+                                .on_hover_text("Browse for a .usmap mappings file")
+                                .clicked()
+                            {
+                                let ctx = ui.ctx().clone();
+                                let start =
+                                    crate::file_dialog::existing_dir_hint(&self.usmap_path_input);
+                                self.file_picker.pick_file(
+                                    &ctx,
+                                    crate::file_dialog::DialogKind::UsmapFile,
+                                    "Select UE4/UE5 .usmap Mappings File",
+                                    start.as_deref(),
+                                    crate::file_dialog::USMAP_FILTERS,
+                                );
+                                ui.close_kind(egui::UiKind::Menu);
+                            }
                         });
                         if ui.button("Apply").clicked() {
                             apply_ue45 = true;
@@ -1808,6 +2044,13 @@ impl ViewerApp {
                                     self.tree.set_root(parent.to_path_buf());
                                 }
                             }
+                            if ui
+                                .add_enabled(!self.file_picker.is_busy(), egui::Button::new("📂"))
+                                .on_hover_text("Choose a folder to browse (Ctrl+Shift+O)")
+                                .clicked()
+                            {
+                                self.open_folder_dialog(&ctx);
+                            }
                             let edit = ui.add(
                                 egui::TextEdit::singleline(&mut self.tree.path_edit)
                                     .desired_width(f32::INFINITY)
@@ -1818,20 +2061,53 @@ impl ViewerApp {
                                 self.tree.set_root(path);
                             }
                         });
-                        let search = ui
-                            .add(
-                                egui::TextEdit::singleline(&mut self.tree.filter)
-                                    .id(egui::Id::unique(app_actions::SEARCH_ID))
-                                    .desired_width(f32::INFINITY)
-                                    .hint_text("🔍 Search assets"),
-                            )
-                            .on_hover_text(format!(
-                                "Filter by name ({}). Esc clears it.",
-                                Action::FindInBrowser.keys_text(&ctx)
-                            ));
-                        if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                            self.tree.filter.clear();
-                        }
+                        let has_query = !self.tree.filter.is_empty();
+                        ui.horizontal(|ui| {
+                            let clear_w = if has_query { 26.0 } else { 0.0 };
+                            let search = ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.tree.filter)
+                                        .id(egui::Id::unique(app_actions::SEARCH_ID))
+                                        .desired_width((ui.available_width() - clear_w).max(60.0))
+                                        .hint_text("🔍 Search this folder & subfolders"),
+                                )
+                                .on_hover_text(format!(
+                                    "Search files across this folder and subfolders ({}). Esc clears it.",
+                                    Action::FindInBrowser.keys_text(&ctx)
+                                ));
+                            crate::viewport::name_widget(
+                                &search,
+                                egui::Role::TextInput,
+                                "Search assets",
+                            );
+                            if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            {
+                                self.tree.filter.clear();
+                            }
+                            if has_query
+                                && ui
+                                    .small_button("×")
+                                    .on_hover_text("Clear search")
+                                    .clicked()
+                            {
+                                self.tree.filter.clear();
+                            }
+                        });
+                        ui.add_space(2.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            ui.spacing_mut().button_padding = egui::vec2(5.0, 1.0);
+                            for kind in crate::browser::AssetFilter::ALL {
+                                let selected = self.tree.asset_filter == kind;
+                                if ui
+                                    .selectable_label(selected, RichText::new(kind.label()).size(11.0))
+                                    .on_hover_text(kind.hint())
+                                    .clicked()
+                                {
+                                    self.tree.asset_filter = kind;
+                                }
+                            }
+                        });
                     });
                 ui.separator();
                 let slot_names = self.model_slot_names();
@@ -2014,32 +2290,57 @@ impl ViewerApp {
         };
         egui::Panel::right(id)
             .resizable(true)
-            .default_size((w * 0.23).clamp(200.0, 330.0))
+            .default_size((w * 0.24).clamp(220.0, 340.0))
             .min_size(180.0)
-            .max_size((w * 0.25).max(180.0))
+            .max_size((w * 0.28).max(200.0))
             .frame(theme::panel_frame())
             .show(ui, |ui| {
                 theme::header_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(&mut self.right_tab, RightTab::Details, "☰ Details");
-                        ui.selectable_value(
-                            &mut self.right_tab,
-                            RightTab::Builder,
-                            "🔨 Character Builder",
-                        );
-                        if ui
-                            .selectable_value(&mut self.right_tab, RightTab::Map, "🗺 Map Builder")
-                            .clicked()
-                        {
-                            self.map_builder.refresh();
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        ui.spacing_mut().button_padding = egui::vec2(5.0, 2.0);
+                        let tabs = [
+                            (
+                                RightTab::Details,
+                                "Details",
+                                "Details",
+                                "Details — inspect asset stats and materials",
+                            ),
+                            (
+                                RightTab::Builder,
+                                "Character",
+                                "Character Builder",
+                                "Character Builder — mix body parts across games",
+                            ),
+                            (
+                                RightTab::Weapons,
+                                "Weapon",
+                                "Weapon Builder",
+                                "Weapon Builder — mix weapon parts and projectiles",
+                            ),
+                            (
+                                RightTab::Map,
+                                "Map",
+                                "Map Builder",
+                                "Map Builder — lay out a map for UT99 or UT2004",
+                            ),
+                            (
+                                RightTab::Photo,
+                                "Photo",
+                                "Photo Mode",
+                                "Photo Mode — render a studio showcase picture",
+                            ),
+                        ];
+                        for (tab, short_label, access_name, tip) in tabs {
+                            let r = ui
+                                .selectable_value(&mut self.right_tab, tab, short_label)
+                                .on_hover_text(tip);
+                            crate::viewport::name_widget(&r, egui::Role::Button, access_name);
+                            if r.clicked() && tab == RightTab::Map {
+                                self.map_builder.refresh();
+                            }
                         }
-                        ui.selectable_value(&mut self.right_tab, RightTab::Photo, "📷 Photo");
-                        ui.selectable_value(
-                            &mut self.right_tab,
-                            RightTab::Weapons,
-                            "🔫 Weapon Builder",
-                        );
                     });
                 });
                 // Photo mode's Render button stays on screen while the
@@ -2590,16 +2891,6 @@ impl ViewerApp {
             theme::badge(ui, mesh.kind.label(), theme::accent_warm());
             details::source_line(ui, &mesh.source, has_file, actions);
         });
-        ui.add_space(4.0);
-        if ui
-            .button("💾 Export glTF")
-            .on_hover_text(
-                "Export the visible model (with any texture/material edits and current pose) to glTF",
-            )
-            .clicked()
-        {
-            actions.push(DetailsAction::ExportGltf);
-        }
         ui.add_space(6.0);
 
         egui::CollapsingHeader::new("Mesh")
@@ -2626,7 +2917,7 @@ impl ViewerApp {
                         if let Some((lo, hi)) = mesh.bounds() {
                             let s = hi - lo;
                             row(
-                                "Bounds (uu)",
+                                "Size (Unreal units)",
                                 format!("{:.0} × {:.0} × {:.0}", s.x, s.y, s.z),
                             );
                         }
@@ -3106,7 +3397,11 @@ impl ViewerApp {
     }
 
     fn output_log(&mut self, ui: &mut egui::Ui) {
+        if !self.prefs.show_output_log {
+            return;
+        }
         let mut want_report = false;
+        let mut hide_log = false;
         let mut open_folder: Option<PathBuf> = None;
         egui::Panel::bottom("output_log")
             .resizable(true)
@@ -3119,11 +3414,18 @@ impl ViewerApp {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("📋").color(theme::accent_warm()));
                         ui.label(
-                            RichText::new("Output Log")
+                            RichText::new("Activity Log")
                                 .color(theme::text_bright())
                                 .strong(),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("Hide Activity Log")
+                                .clicked()
+                            {
+                                hide_log = true;
+                            }
                             if ui
                                 .small_button("🐞 Report")
                                 .on_hover_text("Report a problem (nothing is sent automatically)")
@@ -3189,6 +3491,10 @@ impl ViewerApp {
                             });
                     });
             });
+        if hide_log {
+            self.prefs.show_output_log = false;
+            self.prefs.save();
+        }
         if want_report {
             self.open_report();
         }
@@ -3200,6 +3506,7 @@ impl ViewerApp {
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let mut toggle_log = false;
         egui::Panel::bottom("status")
             .frame(
                 egui::Frame::new()
@@ -3208,6 +3515,21 @@ impl ViewerApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    let log_label = if !self.prefs.show_output_log && self.unread_log_alerts > 0 {
+                        RichText::new(format!("📋 Log ({})", self.unread_log_alerts))
+                            .size(11.0)
+                            .color(theme::warn())
+                    } else {
+                        RichText::new("📋 Log").size(11.0).color(theme::text_dim())
+                    };
+                    if ui
+                        .selectable_label(self.prefs.show_output_log, log_label)
+                        .on_hover_text("Show or hide the Activity Log")
+                        .clicked()
+                    {
+                        toggle_log = true;
+                    }
+                    ui.separator();
                     let text = match &self.loading {
                         Some(l) => format!("Loading {}…", file_name(&l.path)),
                         None if self.exporting_count > 0 => "Exporting…".to_string(),
@@ -3247,6 +3569,13 @@ impl ViewerApp {
                     });
                 });
             });
+        if toggle_log {
+            self.prefs.show_output_log = !self.prefs.show_output_log;
+            if self.prefs.show_output_log {
+                self.unread_log_alerts = 0;
+            }
+            self.prefs.save();
+        }
     }
 
     /// Keep the Content Browser's folder for the next start.
@@ -3281,21 +3610,309 @@ impl ViewerApp {
                     LogLevel::Ok,
                     format!("Photo background: {}", path.display()),
                 );
-            } else if path.is_dir() {
-                self.tree.set_root(path);
-            } else if loaders::is_recipe_file(&path) {
-                if let Some(parent) = path.parent() {
-                    self.tree.set_root(parent.to_path_buf());
-                }
-                let _ = self.open_recipe_file(&path);
             } else {
-                if let Some(parent) = path.parent() {
-                    self.tree.set_root(parent.to_path_buf());
-                }
-                self.request_load(ctx, path, None);
+                self.open_path(ctx, path);
             }
         }
     }
+
+    fn draw_toasts(&mut self, ctx: &egui::Context) {
+        let now = self.started.elapsed().as_secs_f32();
+        if self.toasts.is_empty() {
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+
+        let mut dismiss: Option<usize> = None;
+        let mut open_folder: Option<PathBuf> = None;
+        let mut open_log = false;
+
+        let area = egui::Area::new(egui::Id::unique("viewer_toasts"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -34.0))
+            .show(ctx, |ui| {
+                ui.set_max_width((ctx.content_rect().width() * 0.58).clamp(300.0, 620.0));
+                for (i, toast) in self.toasts.iter().enumerate() {
+                    let (accent, icon) = match toast.level {
+                        LogLevel::Ok => (theme::ok(), "💾"),
+                        LogLevel::Warn => (theme::warn(), "⚠"),
+                        LogLevel::Error => (theme::error(), "⚠"),
+                        LogLevel::Info => (theme::accent(), "📋"),
+                    };
+                    egui::Frame::new()
+                        .fill(theme::bg_header())
+                        .stroke(egui::Stroke::new(1.2, accent))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(icon).color(accent));
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(&toast.text)
+                                            .color(theme::text_bright())
+                                            .size(12.5),
+                                    );
+                                    if let Some(next) = toast.saved.as_ref().and_then(|s| s.next) {
+                                        ui.label(
+                                            RichText::new(next)
+                                                .color(theme::accent_warm())
+                                                .size(11.5),
+                                        );
+                                    }
+                                    ui.horizontal(|ui| {
+                                        if let Some(saved) = &toast.saved {
+                                            if ui
+                                                .small_button("📂 Open folder")
+                                                .on_hover_text(
+                                                    "Open the saved folder in your file manager",
+                                                )
+                                                .clicked()
+                                            {
+                                                open_folder = Some(saved.folder());
+                                                dismiss = Some(i);
+                                            }
+                                        }
+                                        if matches!(toast.level, LogLevel::Warn | LogLevel::Error)
+                                            && !self.prefs.show_output_log
+                                            && ui
+                                                .small_button("📋 View log")
+                                                .on_hover_text("Open the Activity Log")
+                                                .clicked()
+                                        {
+                                            open_log = true;
+                                            dismiss = Some(i);
+                                        }
+                                    });
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::TOP),
+                                    |ui| {
+                                        if ui
+                                            .small_button("×")
+                                            .on_hover_text("Dismiss notification")
+                                            .clicked()
+                                        {
+                                            dismiss = Some(i);
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+            });
+
+        // Pause auto-expiry while the user hovers over the toast so they can click its button.
+        let hovering = ctx.rect_contains_pointer(area.response.layer_id, area.response.rect);
+        if hovering {
+            for t in &mut self.toasts {
+                t.created_at = now;
+            }
+        }
+        if let Some(idx) = dismiss {
+            if idx < self.toasts.len() {
+                self.toasts.remove(idx);
+            }
+        }
+        if !hovering {
+            self.toasts
+                .retain(|t| now - t.created_at < TOAST_ACTION_SECS);
+        }
+        if open_log {
+            self.prefs.show_output_log = true;
+            self.unread_log_alerts = 0;
+            self.prefs.save();
+        }
+        if let Some(dir) = open_folder {
+            if let Err(e) = diagnostics::open_folder(&dir) {
+                self.log(LogLevel::Warn, e);
+            }
+        }
+    }
+}
+
+enum HomeAction {
+    OpenFile,
+    OpenFolder,
+    OpenGame(PathBuf),
+    OpenRecent(PathBuf),
+    ClearRecent,
+}
+
+fn draw_home_screen(
+    ui: &mut egui::Ui,
+    games: &[(String, PathBuf)],
+    recent: &[PathBuf],
+    picker_busy: bool,
+) -> Option<HomeAction> {
+    let mut action = None;
+    let avail = ui.available_size();
+    let card_w = (avail.x - 48.0).clamp(280.0, 560.0);
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                let top_pad = ((avail.y - 360.0) * 0.35).clamp(24.0, 96.0);
+                ui.add_space(top_pad);
+                egui::Frame::new()
+                    .fill(theme::bg_panel())
+                    .stroke(egui::Stroke::new(1.0, theme::border()))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(22))
+                    .show(ui, |ui| {
+                        ui.set_width(card_w);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("⚡ Welcome to Unrealizer")
+                                    .size(20.0)
+                                    .strong()
+                                    .color(theme::text_bright()),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "Explore 3D characters, weapons, maps, textures, and sounds from Unreal Engine games.",
+                                )
+                                .color(theme::text_dim()),
+                            );
+                            ui.add_space(14.0);
+
+                            ui.horizontal_wrapped(|ui| {
+                                let open_file_keys = Action::OpenFile.keys_text(ui.ctx());
+                                let open_folder_keys = Action::OpenFolder.keys_text(ui.ctx());
+                                let open_file = ui
+                                    .add_enabled(
+                                        !picker_busy,
+                                        egui::Button::new(
+                                            RichText::new("📂 Open File…")
+                                                .strong()
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(theme::accent())
+                                        .min_size(egui::vec2(130.0, 32.0)),
+                                    )
+                                    .on_hover_text(format!(
+                                        "Pick a game package, 3D model, texture, sound, or recipe ({open_file_keys})",
+                                    ));
+                                if open_file.clicked() {
+                                    action = Some(HomeAction::OpenFile);
+                                }
+                                let open_folder = ui
+                                    .add_enabled(
+                                        !picker_busy,
+                                        egui::Button::new("🗁 Open Folder…")
+                                            .min_size(egui::vec2(130.0, 32.0)),
+                                    )
+                                    .on_hover_text(format!(
+                                        "Pick a game or asset folder to browse on the left ({open_folder_keys})",
+                                    ));
+                                if open_folder.clicked() {
+                                    action = Some(HomeAction::OpenFolder);
+                                }
+                            });
+
+                            ui.add_space(14.0);
+                            ui.separator();
+                            ui.add_space(8.0);
+
+                            ui.label(
+                                RichText::new("YOUR DETECTED GAMES")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(theme::text_dim()),
+                            );
+                            ui.add_space(4.0);
+                            if games.is_empty() {
+                                ui.label(
+                                    RichText::new(
+                                        "No Unreal games detected automatically yet. Click Open Folder above or drop any game folder onto this window.",
+                                    )
+                                    .color(theme::text_dim()),
+                                );
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    for (label, path) in games {
+                                        if ui
+                                            .button(format!("🎮 {label}"))
+                                            .on_hover_text(format!(
+                                                "Browse {label}\n{}",
+                                                path.display()
+                                            ))
+                                            .clicked()
+                                        {
+                                            action = Some(HomeAction::OpenGame(path.clone()));
+                                        }
+                                    }
+                                });
+                            }
+
+                            let recent_rows: Vec<&PathBuf> = recent.iter().take(5).collect();
+                            if !recent_rows.is_empty() {
+                                ui.add_space(12.0);
+                                ui.separator();
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("RECENT FILES")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(theme::text_dim()),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .small_button("Clear")
+                                                .on_hover_text("Clear recent files list")
+                                                .clicked()
+                                            {
+                                                action = Some(HomeAction::ClearRecent);
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(2.0);
+                                for path in recent_rows {
+                                    let name = file_name(path);
+                                    let parent = path
+                                        .parent()
+                                        .and_then(|p| p.file_name())
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_default();
+                                    let label = if parent.is_empty() {
+                                        format!("📦 {name}")
+                                    } else {
+                                        format!("📦 {name}  ·  {parent}")
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Button::selectable(false, label)
+                                                .truncate()
+                                                .min_size(egui::vec2(ui.available_width(), 22.0)),
+                                        )
+                                        .on_hover_text(path.display().to_string())
+                                        .clicked()
+                                    {
+                                        action = Some(HomeAction::OpenRecent(path.clone()));
+                                    }
+                                }
+                            }
+
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new(
+                                    "Tip: Drag & drop any game file here, or press Ctrl+K to search all commands.",
+                                )
+                                .size(11.5)
+                                .color(theme::text_dim()),
+                            );
+                        });
+                    });
+            });
+        });
+    action
 }
 
 impl eframe::App for ViewerApp {
@@ -3344,6 +3961,7 @@ impl eframe::App for ViewerApp {
         }
         self.poll_loads(&ctx);
         self.poll_exports();
+        self.poll_file_picker(&ctx);
         let picker_events = self.material_picker.poll(&ctx);
         self.handle_material_picker_events(picker_events);
         self.poll_update();
@@ -3388,6 +4006,26 @@ impl eframe::App for ViewerApp {
         ) && self.selected.is_some()
             && !model_slots.is_empty();
 
+        let mut home_action: Option<HomeAction> = None;
+        let show_home = matches!(self.active_view, ActiveView::Mesh)
+            && self.right_tab == RightTab::Details
+            && self.scene.models().is_empty()
+            && !self.photo.is_active()
+            && !self.map_shown
+            && self.loading.is_none()
+            && self.smoke_frames.is_none();
+        let home_games = if show_home {
+            self.tree.game_installs()
+        } else {
+            Vec::new()
+        };
+        let home_recent = if show_home {
+            self.prefs.recent_files.clone()
+        } else {
+            Vec::new()
+        };
+        let picker_busy = self.file_picker.is_busy();
+
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::new().fill(theme::bg_deep()))
             .show(ui, |ui| match &mut self.active_view {
@@ -3410,11 +4048,12 @@ impl eframe::App for ViewerApp {
                             if ui
                                 .add_enabled(
                                     !self.scene.models().is_empty(),
-                                    egui::Button::new("💾 Export glTF"),
+                                    egui::Button::new("💾 Export 3D Model"),
                                 )
                                 .on_hover_text(
-                                    "Export the current 3D model (with any texture/material edits and pose) to glTF",
+                                    "Save this 3D model as glTF (includes any texture swaps and current pose)",
                                 )
+                                .on_disabled_hover_text("Open a 3D model first to export it")
                                 .clicked()
                             {
                                 self.export_current_scene(&ctx);
@@ -3425,27 +4064,39 @@ impl eframe::App for ViewerApp {
                                     egui::Button::new("⬇ 3D Print"),
                                 )
                                 .on_hover_text("Make a printable STL / 3MF / OBJ of this asset")
+                                .on_disabled_hover_text(
+                                    "Open a 3D model first to prepare it for 3D printing",
+                                )
                                 .clicked()
                             {
                                 self.open_print(&ctx);
                             }
                         });
                     });
-                    let skin = self
-                        .scene
-                        .models()
-                        .first()
-                        .and_then(|m| m.mesh.skin.clone());
-                    if skin.is_some() {
-                        egui::Panel::bottom("transport")
-                            .frame(theme::header_frame())
-                            .show(ui, |ui| self.player.ui(ui, skin.as_deref()));
-                    }
-                    let rect = ui.available_rect_before_wrap();
-                    self.viewport.ui(ui, frame, &self.scene);
-                    if self.photo.is_active() {
-                        self.photo
-                            .preview_ui(ui, frame, rect, &self.scene, &self.viewport.camera);
+                    if show_home {
+                        home_action = draw_home_screen(ui, &home_games, &home_recent, picker_busy);
+                    } else {
+                        let skin = self
+                            .scene
+                            .models()
+                            .first()
+                            .and_then(|m| m.mesh.skin.clone());
+                        if skin.is_some() {
+                            egui::Panel::bottom("transport")
+                                .frame(theme::header_frame())
+                                .show(ui, |ui| self.player.ui(ui, skin.as_deref()));
+                        }
+                        let rect = ui.available_rect_before_wrap();
+                        self.viewport.ui(ui, frame, &self.scene);
+                        if self.photo.is_active() {
+                            self.photo.preview_ui(
+                                ui,
+                                frame,
+                                rect,
+                                &self.scene,
+                                &self.viewport.camera,
+                            );
+                        }
                     }
                 }
                 ActiveView::Texture(tv) => {
@@ -3504,7 +4155,20 @@ impl eframe::App for ViewerApp {
         if let Some(p) = open_recipe {
             let _ = self.open_recipe_file(&p);
         }
+        if let Some(act) = home_action {
+            match act {
+                HomeAction::OpenFile => self.open_file_dialog(&ctx),
+                HomeAction::OpenFolder => self.open_folder_dialog(&ctx),
+                HomeAction::OpenGame(dir) => self.tree.open_game_install(dir),
+                HomeAction::OpenRecent(path) => self.open_path(&ctx, path),
+                HomeAction::ClearRecent => {
+                    self.prefs.clear_recent();
+                    self.prefs.save();
+                }
+            }
+        }
 
+        self.draw_toasts(&ctx);
         self.print_window(&ctx);
         let slot_names = self.model_slot_names();
         let picker_events = self.material_picker.ui(&ctx, &slot_names);

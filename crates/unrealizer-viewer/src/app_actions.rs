@@ -71,7 +71,9 @@ impl ViewerApp {
                     Ok(())
                 }
             }
-            Action::ClearViewport
+            Action::OpenFile
+            | Action::OpenFolder
+            | Action::ClearViewport
             | Action::ShowDetails
             | Action::CharacterBuilder
             | Action::MapBuilder
@@ -80,6 +82,10 @@ impl ViewerApp {
             | Action::FindInBrowser
             | Action::ToggleGrid
             | Action::ToggleSkeleton
+            | Action::ToggleOutputLog
+            | Action::ZoomIn
+            | Action::ZoomOut
+            | Action::ZoomReset
             | Action::Shading(_)
             | Action::Backdrop(_) => Ok(()),
             Action::SearchActions
@@ -102,6 +108,7 @@ impl ViewerApp {
             Action::ShowScript => self.workspace == Workspace::Script,
             Action::ToggleGrid => self.prefs.show_grid,
             Action::ToggleSkeleton => self.prefs.show_bones,
+            Action::ToggleOutputLog => self.prefs.show_output_log,
             Action::Shading(m) => self.prefs.view_mode == m,
             Action::Backdrop(b) => self.prefs.backdrop == b,
             Action::Theme(t) => self.prefs.theme == t,
@@ -154,6 +161,8 @@ impl ViewerApp {
                 self.workspace = Workspace::Viewer;
                 ctx.memory_mut(|m| m.request_focus(egui::Id::unique(SEARCH_ID)));
             }
+            Action::OpenFile => self.open_file_dialog(ctx),
+            Action::OpenFolder => self.open_folder_dialog(ctx),
             Action::ExportGltf => self.export_current_scene(ctx),
             Action::Print3d => self.open_print(ctx),
             Action::ClearViewport => {
@@ -200,6 +209,24 @@ impl ViewerApp {
                 self.prefs.show_bones = !self.prefs.show_bones;
                 look_changed = true;
             }
+            Action::ToggleOutputLog => {
+                self.prefs.show_output_log = !self.prefs.show_output_log;
+                if self.prefs.show_output_log {
+                    self.unread_log_alerts = 0;
+                }
+                self.prefs.save();
+            }
+            Action::ZoomIn => {
+                let next = (self.prefs.ui_scale + 0.10).min(crate::prefs::MAX_UI_SCALE);
+                self.set_ui_scale(ctx, next);
+            }
+            Action::ZoomOut => {
+                let next = (self.prefs.ui_scale - 0.10).max(crate::prefs::MIN_UI_SCALE);
+                self.set_ui_scale(ctx, next);
+            }
+            Action::ZoomReset => {
+                self.set_ui_scale(ctx, 1.0);
+            }
             Action::Shading(m) => {
                 self.prefs.view_mode = m;
                 look_changed = true;
@@ -237,19 +264,40 @@ impl ViewerApp {
             return;
         }
         let script = self.workspace == Workspace::Script;
-        let hit = Action::all().into_iter().find(|a| {
-            if script
-                && !matches!(
-                    a,
-                    Action::SearchActions | Action::ShowViewer | Action::ShowScript | Action::Quit
-                )
-            {
-                return false;
-            }
-            a.info()
-                .shortcut
-                .is_some_and(|s| ctx.input_mut(|i| i.consume_shortcut(&s)))
+        // Check shortcuts with more modifiers first so Ctrl+Shift+O wins over Ctrl+O.
+        let mut candidates = Action::all();
+        candidates.sort_by_key(|a| {
+            std::cmp::Reverse(a.info().shortcut.map_or(0u8, |s| {
+                let m = s.modifiers;
+                u8::from(m.alt) + u8::from(m.ctrl) + u8::from(m.shift) + u8::from(m.command)
+            }))
         });
+        let hit = candidates
+            .into_iter()
+            .find(|a| {
+                if script
+                    && !matches!(
+                        a,
+                        Action::SearchActions
+                            | Action::ShowViewer
+                            | Action::ShowScript
+                            | Action::Quit
+                            | Action::ZoomIn
+                            | Action::ZoomOut
+                            | Action::ZoomReset
+                    )
+                {
+                    return false;
+                }
+                a.info()
+                    .shortcut
+                    .is_some_and(|s| ctx.input_mut(|i| i.consume_shortcut(&s)))
+            })
+            .or_else(|| {
+                let plus = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Plus);
+                ctx.input_mut(|i| i.consume_shortcut(&plus))
+                    .then_some(Action::ZoomIn)
+            });
         if let Some(a) = hit {
             self.run_action(ctx, a);
         }
@@ -261,16 +309,14 @@ impl ViewerApp {
         let info = a.info();
         let state = self.action_state(a);
         let keys = a.keys_text(ui.ctx());
-        let r = match self.action_checked(a) {
-            Some(on) => ui.add_enabled(
-                state.is_ok(),
-                egui::Button::selectable(on, info.label).shortcut_text(keys),
-            ),
-            None => ui.add_enabled(
-                state.is_ok(),
-                egui::Button::new(info.label).shortcut_text(keys),
-            ),
+        let mut btn = match self.action_checked(a) {
+            Some(on) => egui::Button::selectable(on, info.label),
+            None => egui::Button::new(info.label),
         };
+        if !keys.is_empty() {
+            btn = btn.shortcut_text(keys);
+        }
+        let r = ui.add_enabled(state.is_ok(), btn);
         let r = r.on_hover_text(info.hint);
         let r = match state {
             Err(why) => r.on_disabled_hover_text(why),

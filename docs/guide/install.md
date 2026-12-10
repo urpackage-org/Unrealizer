@@ -10,23 +10,23 @@ Both come in every download. You also need at least one Unreal game installed (S
 ## Windows
 
 1. Open the [latest release](https://github.com/urpackage-org/Unrealizer/releases/latest).
-2. Under **Assets**, download `unrealizer-0.3.20-windows-x86_64-setup.exe`.
+2. Under **Assets**, download `unrealizer-0.3.21-windows-x86_64-setup.exe`.
 3. Run it. It installs for your user only, so Windows doesn't ask for an administrator password. If Windows SmartScreen warns that the app is unrecognised, click **More info**, then **Run anyway**.
 4. The installer offers two options: **Add the unrealizer command to PATH** (leave it ticked, so `unrealizer` works in a terminal) and **Create a desktop shortcut for the viewer**.
 5. Start **Unrealizer Viewer** from the Start menu.
 
 To remove it, use **Uninstall Unrealizer** in the Start menu folder, or Windows Settings > Apps.
 
-Prefer no installer? Download `unrealizer-0.3.20-windows-x86_64.zip` instead, unzip it anywhere and double-click `unrealizer-viewer.exe`.
+Prefer no installer? Download `unrealizer-0.3.21-windows-x86_64.zip` instead, unzip it anywhere and double-click `unrealizer-viewer.exe`.
 
 ## Linux
 
-1. Download `unrealizer-0.3.20-linux-x86_64.tar.gz` from the [latest release](https://github.com/urpackage-org/Unrealizer/releases/latest).
+1. Download `unrealizer-0.3.21-linux-x86_64.tar.gz` from the [latest release](https://github.com/urpackage-org/Unrealizer/releases/latest).
 2. Unpack it and run the installer from a terminal:
 
    ```sh
-   tar xzf unrealizer-0.3.20-linux-x86_64.tar.gz
-   cd unrealizer-0.3.20-linux-x86_64
+   tar xzf unrealizer-0.3.21-linux-x86_64.tar.gz
+   cd unrealizer-0.3.21-linux-x86_64
    ./install.sh
    ```
 
@@ -50,7 +50,7 @@ Open a terminal (on Windows, PowerShell) and type:
 unrealizer --version
 ```
 
-It should print `unrealizer 0.3.20`. Then:
+It should print `unrealizer 0.3.21`. Then:
 
 ```
 unrealizer games

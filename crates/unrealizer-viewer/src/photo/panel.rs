@@ -74,6 +74,7 @@ pub struct PhotoPanel {
     bg_edit: String,
     output: String,
     recipe: String,
+    picker: crate::file_dialog::InlinePicker,
 }
 
 impl Default for PhotoPanel {
@@ -103,6 +104,7 @@ impl Default for PhotoPanel {
                 .join("showcase.json")
                 .display()
                 .to_string(),
+            picker: crate::file_dialog::InlinePicker::default(),
         }
     }
 }
@@ -1001,6 +1003,14 @@ impl PhotoPanel {
         let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
             ui.label("Save to");
+            self.picker.save_file_button(
+                ui,
+                1,
+                &mut self.output,
+                "Save Showcase Render",
+                crate::file_dialog::IMAGE_FILTERS,
+                "Choose where to save the rendered PNG",
+            );
             ui.add(egui::TextEdit::singleline(&mut self.output).desired_width(f32::INFINITY));
         });
         let can = !scene.models().is_empty();

@@ -129,6 +129,7 @@ pub struct WeaponBuilder {
     compile_job: Option<CompileJob>,
     result: Option<MixedWeapon>,
     export_dir: String,
+    picker: crate::file_dialog::InlinePicker,
     history: History<WeaponState>,
     /// Undo or Redo picked from a right-click menu this frame.
     pending_step: Option<Step>,
@@ -173,6 +174,7 @@ impl Default for WeaponBuilder {
             compile_job: None,
             result: None,
             export_dir: out.display().to_string(),
+            picker: crate::file_dialog::InlinePicker::default(),
             history: History::default(),
             pending_step: None,
         }
@@ -1397,6 +1399,13 @@ impl WeaponBuilder {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Folder");
+                    self.picker.pick_folder_button(
+                        ui,
+                        1,
+                        &mut self.export_dir,
+                        "Choose Weapon Export Folder",
+                        "Choose an export folder",
+                    );
                     ui.add(
                         egui::TextEdit::singleline(&mut self.export_dir)
                             .desired_width(f32::INFINITY),
@@ -1424,6 +1433,7 @@ impl WeaponBuilder {
         let mut extra_install = std::mem::take(&mut self.extra_install);
         let mut overwrite = self.overwrite_install;
         let mut compile_job = self.compile_job.take();
+        let mut picker = std::mem::take(&mut self.picker);
         install_panel_ui(
             ui,
             "weapon_install",
@@ -1433,10 +1443,12 @@ impl WeaponBuilder {
             &mut extra_install,
             &mut overwrite,
             &mut compile_job,
+            &mut picker,
             events,
             plan_weapon_install,
             |inst, ow| self.install(inst, ow),
         );
+        self.picker = picker;
         self.installs = Some(installs);
         self.install_pick = install_pick;
         self.extra_install = extra_install;

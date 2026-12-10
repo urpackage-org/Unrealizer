@@ -291,6 +291,7 @@ pub struct CharacterBuilder {
     extra_install: String,
     overwrite_install: bool,
     compile_job: Option<CompileJob>,
+    picker: crate::file_dialog::InlinePicker,
     history: History<MixState>,
 }
 
@@ -317,6 +318,7 @@ impl Default for CharacterBuilder {
             extra_install: String::new(),
             overwrite_install: false,
             compile_job: None,
+            picker: crate::file_dialog::InlinePicker::default(),
             history: History::default(),
         }
     }
@@ -1070,12 +1072,19 @@ impl CharacterBuilder {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Folder");
+                    self.picker.pick_folder_button(
+                        ui,
+                        1,
+                        &mut self.export_dir,
+                        "Choose Character Export Folder",
+                        "Choose an export folder",
+                    );
                     ui.add(
                         egui::TextEdit::singleline(&mut self.export_dir)
                             .desired_width(f32::INFINITY),
                     );
                 });
-                if ui.button("💾 Export glTF").clicked() {
+                if ui.button("💾 Export 3D Model").clicked() {
                     match self.export() {
                         Ok(dir) => events.push(BuilderEvent::Saved(
                             crate::saved::Saved::new(format!("Exported to {}", dir.display()), dir)
@@ -1092,6 +1101,7 @@ impl CharacterBuilder {
         let mut extra_install = std::mem::take(&mut self.extra_install);
         let mut overwrite = self.overwrite_install;
         let mut compile_job = self.compile_job.take();
+        let mut picker = std::mem::take(&mut self.picker);
         install_panel_ui(
             ui,
             "char_install",
@@ -1101,10 +1111,12 @@ impl CharacterBuilder {
             &mut extra_install,
             &mut overwrite,
             &mut compile_job,
+            &mut picker,
             events,
             plan_character_install,
             |inst, ow| self.install(inst, ow),
         );
+        self.picker = picker;
         self.installs = Some(installs);
         self.install_pick = install_pick;
         self.extra_install = extra_install;
@@ -1139,6 +1151,7 @@ pub(crate) fn install_panel_ui(
     extra_install: &mut String,
     overwrite: &mut bool,
     compile_job: &mut Option<CompileJob>,
+    picker: &mut crate::file_dialog::InlinePicker,
     events: &mut Vec<BuilderEvent>,
     plan_fn: fn(&GameInstall, &str) -> InstallPlan,
     install_fn: impl FnOnce(&GameInstall, bool) -> anyhow::Result<Vec<PathBuf>>,
@@ -1194,11 +1207,18 @@ pub(crate) fn install_panel_ui(
         .default_open(true)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
+                picker.pick_folder_button(
+                    ui,
+                    2,
+                    extra_install,
+                    "Choose Game or UE5 Project Folder",
+                    "Browse for a game install or UE5 project folder",
+                );
                 ui.add(
                     egui::TextEdit::singleline(extra_install)
                         .hint_text("Game or UE5 project folder")
                         // Leave room for Add (about 40 px) plus item spacing.
-                        .desired_width(ui.available_width() - 64.0),
+                        .desired_width((ui.available_width() - 56.0).max(80.0)),
                 );
                 if ui.button("Add").clicked() {
                     let root = PathBuf::from(extra_install.trim());

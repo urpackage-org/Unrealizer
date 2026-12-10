@@ -171,7 +171,9 @@ impl Viewport {
                     let sub = p.draw_look_controls(ui, p.theme);
                     out.changed |= sub.changed;
                     out.commit |= sub.commit;
-                });
+                })
+                .response
+                .on_hover_text("Adjust model lighting and brightness");
             }
 
             ui.separator();
@@ -278,7 +280,7 @@ impl Viewport {
         plated(
             rect.right_bottom() + Vec2::new(-14.0, -10.0),
             Align2::RIGHT_BOTTOM,
-            "LMB orbit · RMB/MMB pan · RMB+WASD fly · wheel zoom · F frame",
+            "Left-drag rotate · Right-drag pan · Scroll zoom · F center",
             11.0,
         );
     }

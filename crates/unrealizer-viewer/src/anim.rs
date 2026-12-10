@@ -528,7 +528,7 @@ impl AnimPlayer {
             let label = self
                 .current
                 .and_then(|i| skin.animations.get(i))
-                .map_or("Bind pose", |a| a.name.as_str());
+                .map_or("Default stance", |a| a.name.as_str());
             let mut pick = None;
             egui::ComboBox::from_id_salt("anim_pick")
                 .selected_text(format!("🏃 {label}"))
@@ -536,7 +536,8 @@ impl AnimPlayer {
                 .height(360.0)
                 .show_ui(ui, |ui| {
                     if ui
-                        .selectable_label(self.current.is_none(), "Bind pose")
+                        .selectable_label(self.current.is_none(), "Default stance")
+                        .on_hover_text("Reset to the character's resting bind pose")
                         .clicked()
                     {
                         self.stop();
@@ -571,7 +572,7 @@ impl AnimPlayer {
             }
             if ui
                 .add_enabled(has_anim, egui::Button::new("⏹"))
-                .on_hover_text("Stop (bind pose)")
+                .on_hover_text("Stop (default stance)")
                 .clicked()
             {
                 self.stop();

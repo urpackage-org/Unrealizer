@@ -8,7 +8,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText};
 
@@ -16,6 +18,117 @@ use crate::loaders::{self, PackageEntry, PackageListing};
 use crate::theme;
 
 const INDENT: f32 = 14.0;
+const DEEP_SEARCH_MAX_DEPTH: usize = 5;
+const DEEP_SEARCH_MAX_HITS: usize = 150;
+const DEEP_SEARCH_MAX_VISITED_DIRS: usize = 4_000;
+const DEEP_SEARCH_DEBOUNCE: Duration = Duration::from_millis(180);
+
+/// Quick category filter chips in the Content Browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AssetFilter {
+    #[default]
+    All,
+    Models,
+    Maps,
+    Textures,
+    Audio,
+}
+
+impl AssetFilter {
+    pub const ALL: [AssetFilter; 5] = [
+        AssetFilter::All,
+        AssetFilter::Models,
+        AssetFilter::Maps,
+        AssetFilter::Textures,
+        AssetFilter::Audio,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AssetFilter::All => "All",
+            AssetFilter::Models => "Models",
+            AssetFilter::Maps => "Maps",
+            AssetFilter::Textures => "Textures",
+            AssetFilter::Audio => "Audio",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            AssetFilter::All => "Show every supported file type",
+            AssetFilter::Models => "Characters, weapons, static meshes, recipes, and 3D models",
+            AssetFilter::Maps => "Game levels and maps (.unr, .ut2, .ut3, .umap)",
+            AssetFilter::Textures => "Texture packages and image files (.utx, .png, .tga, .dds)",
+            AssetFilter::Audio => "Sound effects and music (.uax, .umx, .wav, .ogg)",
+        }
+    }
+
+    pub fn matches_file(self, path: &Path) -> bool {
+        if self == AssetFilter::All {
+            return true;
+        }
+        if loaders::is_recipe_file(path) {
+            return self == AssetFilter::Models;
+        }
+        let ext = extension(path);
+        // Multi-asset packages & archives can hold any asset kind; keep them visible.
+        if matches!(
+            ext.as_str(),
+            "upk" | "xxx" | "pak" | "utoc" | "umod" | "ut4mod" | "umd" | "uasset"
+        ) {
+            return true;
+        }
+        match self {
+            AssetFilter::All => true,
+            AssetFilter::Models => matches!(
+                ext.as_str(),
+                "ukx" | "usx" | "u" | "gltf" | "glb" | "psk" | "psa" | "gem" | "3d"
+            ),
+            AssetFilter::Maps => {
+                matches!(
+                    ext.as_str(),
+                    "unr" | "ut2" | "ut3" | "un2" | "umap" | "lin" | "dat"
+                )
+            }
+            AssetFilter::Textures => matches!(
+                ext.as_str(),
+                "utx" | "png" | "tga" | "jpg" | "jpeg" | "dds" | "pvr" | "hdr" | "exr"
+            ),
+            AssetFilter::Audio => {
+                matches!(
+                    ext.as_str(),
+                    "uax" | "umx" | "wav" | "ogg" | "mp3" | "flac" | "opus" | "adx"
+                )
+            }
+        }
+    }
+
+    fn matches_class(self, kind: ClassKind) -> bool {
+        match self {
+            AssetFilter::All => true,
+            AssetFilter::Models => kind == ClassKind::Mesh,
+            AssetFilter::Maps => kind == ClassKind::Map,
+            AssetFilter::Textures => kind == ClassKind::Image,
+            AssetFilter::Audio => kind == ClassKind::Sound,
+        }
+    }
+}
+
+type SearchKey = (String, AssetFilter, Vec<PathBuf>);
+
+#[derive(Debug, Clone)]
+struct SearchHit {
+    path: PathBuf,
+    name: String,
+    rel_dir: String,
+    family: &'static str,
+}
+
+struct SearchResult {
+    gen: u64,
+    hits: Vec<SearchHit>,
+    truncated: bool,
+}
 
 enum ListingPayload {
     Archive(Result<loaders::ArchiveListing, String>),
@@ -83,6 +196,7 @@ enum Action {
     Toggle(PathBuf),
     ToggleRoot(usize),
     SetRoot(PathBuf),
+    Reveal(PathBuf),
     Refresh(PathBuf),
     Event(TreeEvent),
 }
@@ -111,14 +225,25 @@ pub struct ContentTree {
     listing_tx: mpsc::Sender<ListingResult>,
     listing_rx: mpsc::Receiver<ListingResult>,
     pub filter: String,
+    pub asset_filter: AssetFilter,
     pub path_edit: String,
     /// Scroll the selected row into view the next time it is drawn.
     scroll_to_selection: std::cell::Cell<bool>,
+    /// Background subfolder search state (active when `filter.trim().len() >= 2`).
+    search_gen: Arc<AtomicU64>,
+    search_key: Option<SearchKey>,
+    search_debounce: Option<(SearchKey, Instant)>,
+    search_hits: Vec<SearchHit>,
+    search_truncated: bool,
+    search_in_flight: bool,
+    search_tx: mpsc::Sender<SearchResult>,
+    search_rx: mpsc::Receiver<SearchResult>,
 }
 
 impl Default for ContentTree {
     fn default() -> Self {
         let (listing_tx, listing_rx) = mpsc::channel();
+        let (search_tx, search_rx) = mpsc::channel();
         Self {
             roots: Vec::new(),
             open: HashSet::new(),
@@ -130,8 +255,17 @@ impl Default for ContentTree {
             listing_tx,
             listing_rx,
             filter: String::new(),
+            asset_filter: AssetFilter::All,
             path_edit: String::new(),
             scroll_to_selection: std::cell::Cell::new(false),
+            search_gen: Arc::new(AtomicU64::new(0)),
+            search_key: None,
+            search_debounce: None,
+            search_hits: Vec::new(),
+            search_truncated: false,
+            search_in_flight: false,
+            search_tx,
+            search_rx,
         }
     }
 }
@@ -156,10 +290,25 @@ impl ContentTree {
         self.roots.first().map(|r| r.path.as_path())
     }
 
+    /// Detected Unreal game installs (label + folder path), excluding the active browse root.
+    pub fn game_installs(&self) -> Vec<(String, PathBuf)> {
+        self.roots
+            .iter()
+            .skip(1)
+            .map(|r| (r.label.clone(), r.path.clone()))
+            .collect()
+    }
+
+    /// Switch the main browser root directly to a detected game install folder.
+    pub fn open_game_install(&mut self, path: PathBuf) {
+        self.set_root(path);
+    }
+
     /// Point the main root at `folder` (path bar, ⬆, drag and drop).
     pub fn set_root(&mut self, folder: PathBuf) {
         self.path_edit = folder.display().to_string();
         self.dirs.remove(&folder); // re-read on navigation
+        self.search_key = None; // refresh subfolder search for the new root
         let root = Root {
             label: folder
                 .file_name()
@@ -230,12 +379,173 @@ impl ContentTree {
         }
     }
 
+    fn poll_search(&mut self) {
+        let cur_gen = self.search_gen.load(Ordering::Relaxed);
+        while let Ok(res) = self.search_rx.try_recv() {
+            if res.gen != cur_gen {
+                continue;
+            }
+            self.search_hits = res.hits;
+            self.search_truncated = res.truncated;
+            self.search_in_flight = false;
+        }
+    }
+
+    fn sync_deep_search(&mut self, ctx: &egui::Context, filter: &str) {
+        let trimmed = filter.trim();
+        if trimmed.len() < 2 {
+            if self.search_key.is_some()
+                || self.search_debounce.is_some()
+                || self.search_in_flight
+                || !self.search_hits.is_empty()
+            {
+                // Bump gen so any in-flight worker cancels and cannot refill hits.
+                self.search_gen.fetch_add(1, Ordering::Relaxed);
+                self.search_key = None;
+                self.search_debounce = None;
+                self.search_hits.clear();
+                self.search_truncated = false;
+                self.search_in_flight = false;
+            }
+            return;
+        }
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Some(first) = self.roots.first() {
+            roots.push(first.path.clone());
+        }
+        for r in self.roots.iter().skip(1) {
+            if r.open && !roots.contains(&r.path) {
+                roots.push(r.path.clone());
+            }
+        }
+        let key = (trimmed.to_string(), self.asset_filter, roots.clone());
+        if self.search_key.as_ref() == Some(&key) {
+            return;
+        }
+        // Debounce rapid keystrokes so typing a word launches one walk, not N.
+        let now = Instant::now();
+        match &self.search_debounce {
+            Some((pending_key, started_at)) if *pending_key == key => {
+                if let Some(rem) = DEEP_SEARCH_DEBOUNCE.checked_sub(now.duration_since(*started_at))
+                {
+                    ctx.request_repaint_after(rem);
+                    return;
+                }
+            }
+            _ => {
+                self.search_debounce = Some((key, now));
+                self.search_hits.clear();
+                self.search_truncated = false;
+                self.search_in_flight = true;
+                ctx.request_repaint_after(DEEP_SEARCH_DEBOUNCE);
+                return;
+            }
+        }
+        self.search_debounce = None;
+        self.search_key = Some(key);
+        let gen = self.search_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        self.search_hits.clear();
+        self.search_truncated = false;
+        self.search_in_flight = true;
+        let query = trimmed.to_string();
+        let asset_filter = self.asset_filter;
+        let tx = self.search_tx.clone();
+        let ctx = ctx.clone();
+        let cancel = Arc::clone(&self.search_gen);
+        std::thread::spawn(move || {
+            let (hits, truncated) =
+                search_folders(&roots, &query, asset_filter, Some((&cancel, gen)));
+            if cancel.load(Ordering::Relaxed) == gen {
+                let _ = tx.send(SearchResult {
+                    gen,
+                    hits,
+                    truncated,
+                });
+                ctx.request_repaint();
+            }
+        });
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, hl: TreeHighlight<'_>) -> Vec<TreeEvent> {
         let mut events = Vec::new();
         self.poll_listings(&mut events);
+        self.poll_search();
         let ctx = ui.ctx().clone();
         let mut actions = Vec::new();
         let filter = self.filter.to_ascii_lowercase();
+        self.sync_deep_search(&ctx, &filter);
+        if filter.trim().len() >= 2 {
+            let header = if self.search_in_flight {
+                "SEARCHING SUBFOLDERS…".to_string()
+            } else if self.search_truncated {
+                format!("MATCHES ({}+)", self.search_hits.len())
+            } else {
+                format!("MATCHES ({})", self.search_hits.len())
+            };
+            ui.label(RichText::new(header).size(10.5).color(theme::text_dim()));
+            if self.search_hits.is_empty() && !self.search_in_flight {
+                dim(
+                    ui,
+                    0,
+                    "No matching files in this folder or its subfolders",
+                    theme::text_dim(),
+                );
+            }
+            for hit in &self.search_hits {
+                let is_recipe = loaders::is_recipe_file(&hit.path);
+                let is_pkg = loaders::is_expandable_package(&hit.path);
+                let icon = if hl.loading == Some(hit.path.as_path()) {
+                    "⏳"
+                } else if is_pkg {
+                    "📦"
+                } else if loaders::is_archive(&hit.path) {
+                    "🗄"
+                } else {
+                    file_icon(&hit.path)
+                };
+                let selected = hl.path == Some(hit.path.as_path()) && hl.object.is_none();
+                let label = if hit.rel_dir.is_empty() {
+                    hit.name.clone()
+                } else {
+                    format!("{}  ·  {}", hit.name, hit.rel_dir)
+                };
+                let tip = format!("{}\n{OPEN_HINT}", hit.path.display());
+                let r = row(ui, 0, None, icon, &label, selected, Some(hit.family), &tip);
+                if r.clicked || r.double_clicked {
+                    let ev = if is_recipe {
+                        TreeEvent::OpenRecipe(hit.path.clone())
+                    } else {
+                        TreeEvent::Load(hit.path.clone(), None)
+                    };
+                    actions.push(Action::Event(ev));
+                }
+                r.response.context_menu(|ui| {
+                    if is_recipe {
+                        if ui.button("🔨 Open in Builder").clicked() {
+                            actions.push(Action::Event(TreeEvent::OpenRecipe(hit.path.clone())));
+                        }
+                    } else if ui.button("Open").clicked() {
+                        actions.push(Action::Event(TreeEvent::Load(hit.path.clone(), None)));
+                    }
+                    if ui.button("🔍 Reveal in folder tree").clicked() {
+                        actions.push(Action::Reveal(hit.path.clone()));
+                    }
+                    if (is_pkg || is_quick_exportable_file(&hit.path))
+                        && ui.button("💾 Quick export").clicked()
+                    {
+                        actions.push(Action::Event(TreeEvent::QuickExport {
+                            path: hit.path.clone(),
+                            object: None,
+                            archive_entry: None,
+                        }));
+                    }
+                    file_menu(ui, &hit.path, &mut actions);
+                });
+            }
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(2.0);
+        }
         for (i, root) in self.roots.iter().enumerate() {
             let main = i == 0;
             if i == 1 {
@@ -306,6 +616,10 @@ impl ContentTree {
                     }
                 }
                 Action::SetRoot(path) => self.set_root(path),
+                Action::Reveal(path) => {
+                    self.filter.clear();
+                    self.reveal(&path);
+                }
                 Action::Refresh(path) => {
                     self.dirs.remove(&path);
                     self.ensure_dir(&path, &mut events);
@@ -464,6 +778,9 @@ impl ContentTree {
             let expanded = self.open.contains(&entry.path)
                 && (loaders::is_archive(&entry.path)
                     || loaders::is_expandable_package(&entry.path));
+            if !expanded && !self.asset_filter.matches_file(&entry.path) {
+                continue;
+            }
             if !expanded && !filter.is_empty() && !entry.name.to_ascii_lowercase().contains(filter)
             {
                 continue;
@@ -680,23 +997,23 @@ impl ContentTree {
         }
         match self.listings.get(&entry.path) {
             Some(Ok(listing)) => {
-                // Most exports are not things to look at (animations, bones,
-                // packages), so say how many of them the rows below cover.
-                let counts = if listing.viewable.len() < listing.export_count {
-                    format!(
-                        "{} of {} objects can be opened",
-                        listing.viewable.len(),
-                        listing.export_count
-                    )
-                } else {
-                    format!("{} objects", listing.export_count)
-                };
-                dim(
-                    ui,
-                    depth + 1,
-                    &format!("{} · {counts}", listing.generation),
-                    theme::text_dim(),
+                let hidden = listing.export_count.saturating_sub(listing.viewable.len());
+                let summary = format!(
+                    "{} · {} viewable",
+                    listing.generation,
+                    listing.viewable.len()
                 );
+                ui.horizontal(|ui| {
+                    ui.add_space((depth + 1) as f32 * INDENT + 18.0);
+                    let lbl = ui.label(RichText::new(summary).size(11.0).color(theme::text_dim()));
+                    if hidden > 0 {
+                        lbl.on_hover_text(format!(
+                            "{} viewable item(s); {} internal engine helper object(s) hidden",
+                            listing.viewable.len(),
+                            hidden
+                        ));
+                    }
+                });
                 if listing.viewable.is_empty() {
                     dim(
                         ui,
@@ -708,6 +1025,9 @@ impl ContentTree {
                 let mut shown = 0usize;
                 let mut total_matches = 0usize;
                 for obj in &listing.viewable {
+                    if !self.asset_filter.matches_class(class_kind(&obj.class)) {
+                        continue;
+                    }
                     if !filter.is_empty() && !obj.name.to_ascii_lowercase().contains(filter) {
                         continue;
                     }
@@ -1085,6 +1405,94 @@ fn file_label(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+fn search_folders(
+    roots: &[PathBuf],
+    query_lower: &str,
+    asset_filter: AssetFilter,
+    cancel: Option<(&AtomicU64, u64)>,
+) -> (Vec<SearchHit>, bool) {
+    let mut hits = Vec::new();
+    let mut truncated = false;
+    let mut visited_dirs = 0usize;
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let mut stack: Vec<(PathBuf, usize)> = vec![(root.clone(), 0)];
+        while let Some((dir, depth)) = stack.pop() {
+            if cancel.is_some_and(|(gen_atom, gen)| gen_atom.load(Ordering::Relaxed) != gen) {
+                return (Vec::new(), false);
+            }
+            if visited_dirs >= DEEP_SEARCH_MAX_VISITED_DIRS {
+                truncated = true;
+                break;
+            }
+            visited_dirs += 1;
+            let Ok(entries) = read_folder(&dir) else {
+                continue;
+            };
+            for entry in entries {
+                if entry.is_dir {
+                    // Never follow symlinks / Windows directory junctions to avoid cycles.
+                    let is_symlink = std::fs::symlink_metadata(&entry.path)
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false);
+                    if !is_symlink
+                        && depth < DEEP_SEARCH_MAX_DEPTH
+                        && !matches!(
+                            entry.name.as_str(),
+                            "target" | "node_modules" | "__pycache__"
+                        )
+                    {
+                        stack.push((entry.path, depth + 1));
+                    }
+                    continue;
+                }
+                if !asset_filter.matches_file(&entry.path) {
+                    continue;
+                }
+                if !entry.name.to_ascii_lowercase().contains(query_lower) {
+                    continue;
+                }
+                if !seen_paths.insert(entry.path.clone()) {
+                    continue;
+                }
+                let rel_dir = entry
+                    .path
+                    .parent()
+                    .and_then(|p| p.strip_prefix(root).ok())
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                hits.push(SearchHit {
+                    path: entry.path,
+                    name: entry.name,
+                    rel_dir,
+                    family: entry.family,
+                });
+                if hits.len() >= DEEP_SEARCH_MAX_HITS {
+                    truncated = true;
+                    break;
+                }
+            }
+            if truncated {
+                break;
+            }
+        }
+        if truncated {
+            break;
+        }
+    }
+    hits.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.rel_dir.cmp(&b.rel_dir))
+    });
+    (hits, truncated)
+}
+
 fn read_folder(folder: &Path) -> std::io::Result<Vec<DirEntry>> {
     let mut entries: Vec<DirEntry> = std::fs::read_dir(folder)?
         .filter_map(|e| e.ok())
@@ -1247,5 +1655,46 @@ mod tests {
             .open
             .contains(Path::new("/games/UT2004/Animations/Sub")));
         assert!(!tree.open.contains(Path::new("/games/UT2004")));
+    }
+
+    #[test]
+    fn asset_filter_classifies_common_extensions() {
+        assert!(AssetFilter::Models.matches_file(Path::new("HumanFemaleA.ukx")));
+        assert!(AssetFilter::Models.matches_file(Path::new("night-merc.recipe.json")));
+        assert!(!AssetFilter::Models.matches_file(Path::new("DM-Deck17.ut2")));
+        assert!(AssetFilter::Maps.matches_file(Path::new("DM-Deck17.ut2")));
+        assert!(AssetFilter::Textures.matches_file(Path::new("PlayerSkins.utx")));
+        assert!(AssetFilter::Audio.matches_file(Path::new("Announcer.uax")));
+        // Multi-asset packages stay visible across category filters.
+        assert!(AssetFilter::Models.matches_file(Path::new("CH_IronGuard.upk")));
+        assert!(AssetFilter::Textures.matches_file(Path::new("CH_IronGuard.upk")));
+    }
+
+    #[test]
+    fn deep_search_finds_files_inside_closed_subfolders() {
+        let dir = std::env::temp_dir().join(format!("unrealizer-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Animations")).unwrap();
+        std::fs::create_dir_all(dir.join("Maps")).unwrap();
+        std::fs::write(dir.join("Animations").join("HumanFemaleA.ukx"), b"").unwrap();
+        std::fs::write(dir.join("Maps").join("DM-Deck17.ut2"), b"").unwrap();
+
+        let (hits, truncated) =
+            search_folders(std::slice::from_ref(&dir), "human", AssetFilter::All, None);
+        assert!(!truncated);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "HumanFemaleA.ukx");
+        assert_eq!(hits[0].rel_dir, "Animations");
+
+        let (map_hits, _) =
+            search_folders(std::slice::from_ref(&dir), "human", AssetFilter::Maps, None);
+        assert!(map_hits.is_empty());
+
+        let (deck_hits, _) =
+            search_folders(std::slice::from_ref(&dir), "deck", AssetFilter::Maps, None);
+        assert_eq!(deck_hits.len(), 1);
+        assert_eq!(deck_hits[0].name, "DM-Deck17.ut2");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -4,6 +4,13 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
+## UT2004 Character Port Parity (local only, `feat/ut2004-port-core`, stopped 2026-12-10)
+
+- **Goal (owner)**: port characters from UT99, UC1, UC2, Unreal II and UT3 into UT2004 with measured 1:1 stock parity, so the release packs can be rebuilt with it. Not public; nothing pushed.
+- **Done**: stock core-slot fill (turns, aim/burst, crouch aim, wall/double jump, weapon switch, hits with synthesized flinches); footstep `#exec ANIM NOTIFY` after `ANIM DIGEST`; stock timing parity (planted-foot speed on loco loops, one-shot lengths within 10%); per-frame two-bone weapon hold to the stock grip (`--keep-source-grip` opt-out, used for Xan Boss); seat height on `Vehicle_Driving`; `Sex=Female` from the shared female guess. Guide: `docs/ut2004-porting.md` (Status section); facts: `docs/findings.md`.
+- **Measured (portcheck, pinned references, 11-character sandbox)**: timing 10/11 pass (UC2 Lauren has no swim clips), scale 11/11, weapons within 4% of stock (Xan Boss by choice), retail 3369 soak 11/11.
+- **Open**: team skins (`{BodySkin}_0..3`; source vs tint undecided), UC2 Lauren swim, release-pack line-up, vehicles warn (knees 7-8% of height).
+
 ## Viewer UX Polish Pass: Native File Pickers, Home Screen, Deep Search, Toasts & Text Size (`v0.3.21`, 2026-12-09)
 
 - **Native OS file & folder pickers (`file_dialog.rs`, `actions.rs`, `app.rs`, `builder.rs`, `weapon_builder.rs`, `mapbuilder.rs`, `photo/panel.rs`, `print_panel.rs`)**: Added non-blocking `rfd 0.18` native pickers (Windows Explorer, Linux XDG desktop portal, macOS Finder) wrapped in `catch_unwind` across `File › Open File…` (`Ctrl+O`), `File › Open Folder…` (`Ctrl+Shift+O`), the Content Browser path bar, UE4/5 `.usmap`, Character/Weapon/Map Builder export and game-install folders, Photo Mode render output, and 3D Print save path.

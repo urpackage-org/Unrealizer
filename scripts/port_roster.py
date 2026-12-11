@@ -37,7 +37,7 @@ PLAYER_RAG = ("Player/PlayerRagdoll.gem", "PlayerRagdoll")
 FEM_RAG = ("MercFemLight/MercFemLightRagdoll.gem", "MercFemLightRagdoll")
 
 
-def u2(pack: str, src: str, asset: str | None, anims: str, rag: tuple[str, str] | None) -> dict:
+def u2(pack: str, src: str, asset: str | None, anims: str | None, rag: tuple[str, str] | None) -> dict:
     return {"pack": pack, "source": src, "asset": asset, "anims": anims, "ragdoll": rag}
 
 
@@ -67,9 +67,11 @@ UNREAL2: dict[str, dict] = {
     "U2ColonistMaleSB": u2("ColonistMale", "Colonists/ColonistMale.gem", "ColonistMale", ARMOR, PLAYER_RAG),
     "U2AidaSB": u2("Aida", "Aida/Aida.gem", "Aida", FEM, FEM_RAG),
     "U2IsaakSB": u2("Isaak", "Isaak/Isaak.gem", "Isaak", ARMOR, PLAYER_RAG),
-    "U2KaiSB": u2("Kai", "Kai/KaiClothed.gem", "KaiClothed", ARMOR, PLAYER_RAG),
+    # Kai and Tosc: their bodies are not the Armor biped's; copying its
+    # clips folds them up, so they keep their own (world-space retarget: TODO).
+    "U2KaiSB": u2("Kai", "Kai/KaiClothed.gem", "KaiClothed", None, PLAYER_RAG),
     "U2NebanSB": u2("Neban", "Neban/Neban.gem", "Neban", ARMOR, PLAYER_RAG),
-    "U2ToscSB": u2("Tosc", "Tosc/Tosc.gem", "Tosc", ARMOR, None),
+    "U2ToscSB": u2("Tosc", "Tosc/Tosc.gem", "Tosc", None, None),
     "U2DaltonSB": u2("Dalton", "Player/PlayerGame.gem", "PlayerGame", ARMOR, PLAYER_RAG),
     "U2DaltonAtlantisSB": u2("DaltonAtlantis", "Player/PlayerAtlantis.gem", "PlayerAtlantis", ARMOR, PLAYER_RAG),
     "U2DrMeyerSB": u2("DrMeyer", "Colonists/ColonistMale.gem", "ScientistMaleMeyer", ARMOR, PLAYER_RAG),
@@ -136,8 +138,9 @@ def main() -> int:
                    "--skins", str(U2_XMP / "Textures/CharactersT.utx"), "--name", port]
         else:
             cmd = [str(a.bin), "--json", "port-ut2004", str(U2_CHARS / c["source"]), "--from", "unreal2",
-                   "--anim-pkg", str(U2_CHARS / c["anims"]), "--skins", str(U2_GAME / "textures/GlmCharactersT.utx"),
-                   "--name", port]
+                   "--skins", str(U2_GAME / "textures/GlmCharactersT.utx"), "--name", port]
+            if c["anims"]:
+                cmd += ["--anim-pkg", str(U2_CHARS / c["anims"])]
         if c["asset"]:
             cmd += ["--asset", c["asset"]]
         # U2 never gave its story characters team colours; the pack derives

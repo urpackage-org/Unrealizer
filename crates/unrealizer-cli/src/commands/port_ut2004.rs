@@ -95,6 +95,7 @@ pub fn run(
     let mut opts = PortOptions::new(char_name);
     opts.ut2004_root = ut2004_root.clone();
     opts.align_weapon_hold = !keep_source_grip;
+    opts.team_search_paths = team_search_paths(source, skins);
 
     let result = port_bundle_to_ut2004(bundle, &opts)?;
 
@@ -239,6 +240,44 @@ pub fn run(
         }
     }
     Ok(())
+}
+
+/// Packages that may hold team skins: the source, the `--skins` packages, and
+/// same-prefix sibling packages of the source (UT3 `CH_Krall_Cine.upk` keeps
+/// its red/blue art in `CH_Krall_Male.upk`).
+fn team_search_paths(source: &Path, skins: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = vec![source.to_path_buf()];
+    out.extend(skins.iter().cloned());
+    let stem = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let parts: Vec<&str> = stem.split('_').collect();
+    if parts.len() >= 2 {
+        let prefix = format!("{}_{}", parts[0], parts[1]);
+        let mut siblings: Vec<PathBuf> = source
+            .parent()
+            .and_then(|d| std::fs::read_dir(d).ok())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("upk"))
+                    && p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
+                        let s = s.to_ascii_lowercase();
+                        s.starts_with(&prefix) && !s.contains("_anim") && !s.ends_with("_sf")
+                    })
+                    && !out.contains(p)
+            })
+            .collect();
+        siblings.sort();
+        out.extend(siblings);
+    }
+    out
 }
 
 fn print_verify_block(label: &str, ver: &PortVerifyReport) {

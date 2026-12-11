@@ -25,6 +25,7 @@ pub mod calibrate;
 pub mod motion;
 pub mod port;
 pub mod pose;
+pub mod team;
 pub mod upl;
 pub mod ut99;
 pub mod verify;

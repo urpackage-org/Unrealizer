@@ -43,7 +43,8 @@ function PostBeginPlay()
 function Timer()
 {
     local array<xUtil.PlayerRecord> Recs;
-    local int i, j, Passed, Failed;
+    local int i, j, t, Passed, Failed, TeamOK;
+    local Material TeamBody, TeamFace;
     local bool bFound;
     local xUtil.PlayerRecord R;
     local Mesh M;
@@ -147,6 +148,27 @@ function Timer()
             continue;
         }
 
+        // Team skins: SpeciesType.SetTeamSkin must put <BodySkin>_<t> (and
+        // <FaceSkin>_<t> with TeamFace=1) on the pawn for red, blue, green, gold.
+        TeamOK = 0;
+        for (t = 0; t < 4; t++)
+        {
+            TeamBody = Material(DynamicLoadObject(R.BodySkinName $ "_" $ t, class'Material', true));
+            TeamFace = None;
+            if (R.TeamFace)
+                TeamFace = Material(DynamicLoadObject(R.FaceSkinName $ "_" $ t, class'Material', true));
+            R.Species.static.SetTeamSkin(P, R, t);
+            if (TeamBody != None && P.Skins[0] == TeamBody && (!R.TeamFace || (TeamFace != None && P.Skins[1] == TeamFace)))
+                TeamOK++;
+        }
+        if (TeamOK != 4)
+        {
+            Log("[UPORT_SOAK] FAIL name=" $ Targets[i] $ " reason=team_skins ok=" $ TeamOK $ "/4 teamface=" $ R.TeamFace);
+            P.Destroy();
+            Failed++;
+            continue;
+        }
+
         P.LoopAnim('Idle_Rifle', 1.0, 0.0);
         P.LoopAnim('RunF', 1.0, 0.0);
         P.LoopAnim('Vehicle_Driving', 1.0, 0.0);
@@ -154,7 +176,7 @@ function Timer()
         Log("[UPORT_SOAK] PASS name=" $ Targets[i]
             $ " mesh=" $ R.MeshName
             $ " skins=" $ P.Skins.Length
-            $ " idle=1 runf=1 veh=1");
+            $ " idle=1 runf=1 veh=1 teams=4 teamface=" $ R.TeamFace);
         P.Destroy();
         Passed++;
     }
@@ -254,6 +276,19 @@ def make_sandbox(live_ut2004: Path, sandbox: Path) -> None:
             (sandbox / "System" / item.name).symlink_to(item)
 
 
+def ci_file(folder: Path, name: str) -> Path | None:
+    """`folder/name` matched case-insensitively (Steam Linux keeps UT99's
+    mixed-case names, e.g. `Soldierskins.utx`, `commandoskins.utx`)."""
+    exact = folder / name
+    if exact.is_file():
+        return exact
+    if folder.is_dir():
+        for p in folder.iterdir():
+            if p.name.lower() == name.lower() and p.is_file():
+                return p
+    return None
+
+
 def default_cases() -> list[dict[str, Any]]:
     ut99 = STEAM_COMMON / "Unreal Tournament"
     u2 = STEAM_COMMON / "Unreal II The Awakening"
@@ -274,7 +309,7 @@ def default_cases() -> list[dict[str, Any]]:
                 "from": "ut99",
                 "source": ut99 / "System/BotPack.u",
                 "asset": "Soldier",
-                "skins": [ut99 / "Textures/SoldierSkins.utx"],
+                "skins": [p for p in [ci_file(ut99 / "Textures", "SoldierSkins.utx")] if p],
                 "anim_pkgs": [],
             }
         )
@@ -570,7 +605,7 @@ def ut99_roster_cases() -> list[dict[str, Any]]:
         return []
     cases = []
     for asset in ("SGirl", "Commando", "FCommando", "Boss"):
-        skins = ut99 / f"Textures/{asset}Skins.utx"
+        skins = ci_file(ut99 / "Textures", f"{asset}Skins.utx")
         cases.append(
             {
                 "label": f"UT99 {asset}",
@@ -578,7 +613,7 @@ def ut99_roster_cases() -> list[dict[str, Any]]:
                 "from": "ut99",
                 "source": ut99 / "System/BotPack.u",
                 "asset": asset,
-                "skins": [skins] if skins.is_file() else [],
+                "skins": [skins] if skins else [],
                 "anim_pkgs": [],
             }
         )

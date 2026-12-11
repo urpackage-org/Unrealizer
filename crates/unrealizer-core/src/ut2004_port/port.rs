@@ -16,7 +16,9 @@ use serde::Serialize;
 
 use crate::error::Result;
 use crate::games::sanitize_name;
-use crate::games::ut2004::{character_files, stock_content};
+use crate::games::ut2004::{
+    character_files_with_team, slot_texture_names, stock_content, SlotTeamSkins,
+};
 
 use super::adapters::{AttachTag, PortSourceBundle, SourceGame};
 use super::calibrate::{
@@ -30,6 +32,7 @@ use super::motion::{
     synthesize_vehicle_driving,
 };
 use super::pose::{bounds, floor_z, Rig};
+use super::team::{resolve_team_skin, TeamSkinReport, TextureSearch};
 use super::upl::{audit_upl, parse_upl, UplAudit};
 use super::verify::{
     guess_female, pick_stock_archetype, same_rig_family, verify_character_against_stock,
@@ -69,6 +72,9 @@ pub struct PortOptions {
     /// Apply zero-phase upper-body mocap smoothing (automatically enabled for
     /// Unreal II Golem rigs; default `false` for clean hand-keyed rigs).
     pub smooth_upper_body: bool,
+    /// Packages searched for team skins (red, blue, green, gold): the source,
+    /// its skin and sibling packages, and UT2004 `PlayerSkins.utx`.
+    pub team_search_paths: Vec<PathBuf>,
 }
 
 impl PortOptions {
@@ -86,6 +92,7 @@ impl PortOptions {
             match_gait_rate: true,
             align_weapon_hold: true,
             smooth_upper_body: false,
+            team_search_paths: Vec::new(),
         }
     }
 }
@@ -105,6 +112,8 @@ pub struct PortCalibrationSummary {
     pub upl_audit: UplAudit,
     pub notes: Vec<String>,
     pub verification: Option<PortVerifyReport>,
+    /// Team skins written for skins 0 and 1, and how each was made.
+    pub team_skins: Vec<TeamSkinReport>,
 }
 
 pub struct PortOutput {
@@ -873,11 +882,45 @@ pub fn port_bundle_to_ut2004(
             "PlayerPictures.cMercMaleAD".into()
         });
     }
-    let mut files = character_files(
+    // Team skins for every skinned slot; the writer keeps the first two.
+    let mut team_paths = opts.team_search_paths.clone();
+    if let Some(root) = opts.ut2004_root.as_deref() {
+        team_paths.push(root.join("Textures").join("PlayerSkins.utx"));
+    }
+    let search = TextureSearch::new(team_paths);
+    let mut team = Vec::new();
+    let mut team_skins = Vec::new();
+    for (slot, name) in slot_texture_names(&bundle.closure).into_iter().enumerate() {
+        let Some(name) = name.filter(|n| !n.starts_with('<')) else {
+            continue;
+        };
+        let own = bundle.closure.textures.get(slot).and_then(Option::as_ref);
+        if let Some(t) = resolve_team_skin(&name, own, &search) {
+            if !team_skins
+                .iter()
+                .any(|r: &TeamSkinReport| r.slot_texture.eq_ignore_ascii_case(&name))
+            {
+                team_skins.push(t.report);
+            }
+            team.push(SlotTeamSkins {
+                slot,
+                teams: t.teams,
+                neutral: t.neutral,
+            });
+        }
+    }
+    if team.is_empty() {
+        notes.push(
+            "no team skins found in the source; red/blue/green/gold fall back to the neutral skin"
+                .into(),
+        );
+    }
+    let mut files = character_files_with_team(
         &bundle.closure,
         &package_name,
         bundle.stock_anim_link.as_ref(),
         &stock_info,
+        &team,
     )?;
 
     // Inject calibrated `#exec MESH ATTACHNAME` directives immediately after
@@ -971,6 +1014,7 @@ pub fn port_bundle_to_ut2004(
         upl_audit,
         notes,
         verification,
+        team_skins,
     };
 
     if let Ok(json_bytes) = serde_json::to_vec_pretty(&summary) {

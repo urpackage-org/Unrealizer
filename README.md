@@ -16,7 +16,15 @@
   <a href="https://www.youtube.com/@urPackage"><img src="https://img.shields.io/badge/YouTube-%40urPackage-FFB61C?style=flat-square&amp;labelColor=19100B" alt="YouTube"></a>
   <a href="https://steamcommunity.com/id/urpackage"><img src="https://img.shields.io/badge/Steam-urPackage-FFB61C?style=flat-square&amp;labelColor=19100B" alt="Steam"></a>
   <a href="https://dev.epicgames.com/community/profile/2zz21/jfishh"><img src="https://img.shields.io/badge/Epic%20Dev-jfishh-FFB61C?style=flat-square&amp;labelColor=19100B" alt="Epic Developer Community"></a>
+  <a href="https://x.com/urPackage"><img src="https://img.shields.io/badge/X-%40urPackage-FFB61C?style=flat-square&amp;labelColor=19100B" alt="X"></a>
+  <a href="https://bsky.app/profile/urpackage.bsky.social"><img src="https://img.shields.io/badge/Bluesky-urpackage.bsky.social-FFB61C?style=flat-square&amp;labelColor=19100B" alt="Bluesky"></a>
   <a href="https://urpackage.net/"><img src="https://img.shields.io/badge/Mod%20Hub-urpackage.net-FFDE80?style=flat-square&amp;labelColor=19100B" alt="Mod Hub"></a>
+</p>
+
+<p align="center">
+  <a href="https://ko-fi.com/urpackage"><img src="https://img.shields.io/badge/Ko--fi-Tip%20urPackage-FFB61C?style=for-the-badge&amp;logo=kofi&amp;logoColor=090808&amp;labelColor=FFB61C&amp;color=19100B" alt="Tip urPackage on Ko-fi"></a>
+  <a href="https://www.patreon.com/c/urPackage"><img src="https://img.shields.io/badge/Patreon-Support%20urPackage-FFB61C?style=for-the-badge&amp;logo=patreon&amp;logoColor=090808&amp;labelColor=FFB61C&amp;color=19100B" alt="Support urPackage on Patreon"></a>
+  <br><sub>Unrealizer is free and stays free. Tips are voluntary.</sub>
 </p>
 
 ## What Unrealizer does

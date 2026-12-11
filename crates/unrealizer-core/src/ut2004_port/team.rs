@@ -81,9 +81,12 @@ pub struct TeamSkin {
 }
 
 /// Looks textures up by name across packages, opening each package once.
+/// An opened package and its file bytes.
+type OpenPackage = (Package, Vec<u8>);
+
 pub struct TextureSearch {
     paths: Vec<PathBuf>,
-    open: RefCell<Vec<Option<(Package, Vec<u8>)>>>,
+    open: RefCell<Vec<Option<OpenPackage>>>,
 }
 
 impl TextureSearch {
@@ -306,9 +309,11 @@ fn region_fraction(red: &IrTexture, blue: &IrTexture) -> f32 {
     }
     let n = (w * h) as usize;
     let inside = r
-        .chunks_exact(4)
-        .zip(b.chunks_exact(4))
-        .filter(|(p, q)| region_weight(p, q) >= 0.5)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0.iter())
+        .filter(|(p, q)| region_weight(*p, *q) >= 0.5)
         .count();
     inside as f32 / n.max(1) as f32
 }
@@ -349,7 +354,7 @@ pub fn hsv_to_rgb([h, s, v]: [f32; 3]) -> [f32; 3] {
 /// Saturation- and region-weighted circular mean hue of `px`.
 fn mean_hue(px: &[u8], weight: &[f32]) -> f32 {
     let (mut sx, mut sy) = (0.0f64, 0.0f64);
-    for (p, &w) in px.chunks_exact(4).zip(weight) {
+    for (p, &w) in px.as_chunks::<4>().0.iter().zip(weight) {
         let [h, s, _] = rgb_to_hsv([
             p[0] as f32 / 255.0,
             p[1] as f32 / 255.0,
@@ -365,7 +370,7 @@ fn mean_hue(px: &[u8], weight: &[f32]) -> f32 {
 /// Rotate the hue of `px` by `deg` inside the region, keeping S, V and alpha.
 fn rotate_hue(px: &[u8], weight: &[f32], deg: f32) -> Vec<u8> {
     let mut out = px.to_vec();
-    for (o, &w) in out.chunks_exact_mut(4).zip(weight) {
+    for (o, &w) in out.as_chunks_mut::<4>().0.iter_mut().zip(weight) {
         if w <= 0.0 {
             continue;
         }
@@ -397,8 +402,10 @@ pub fn derive_green_gold(
         return None;
     }
     let weight: Vec<f32> = r
-        .chunks_exact(4)
-        .zip(b.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0.iter())
         .map(|(p, q)| region_weight(p, q))
         .collect();
     let region = weight.iter().filter(|&&x| x >= 0.5).count() as f32 / weight.len().max(1) as f32;
@@ -429,14 +436,16 @@ pub fn uc2_team_shader(team: &IrTexture, neutral: Option<&IrTexture>) -> ([IrTex
         }
     };
     let sel: Vec<f32> = px
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| (128.0 * p[3] as f32 / 255.0).min(1.0))
         .collect();
     let region = sel.iter().filter(|&&s| s >= 0.5).count() as f32 / sel.len().max(1) as f32;
     let teams = std::array::from_fn(|t| {
         let c = UC2_TEAM_COLORS[t];
         let mut out = Vec::with_capacity(px.len());
-        for (i, p) in px.chunks_exact(4).enumerate() {
+        for (i, p) in px.as_chunks::<4>().0.iter().enumerate() {
             let s = sel[i];
             for k in 0..3 {
                 let base = p[k] as f32;
@@ -500,7 +509,15 @@ mod tests {
             derive_green_gold(&tex(paint(0.0)), &tex(paint(240.0))).unwrap();
         let (want_g, want_y) = (paint(GREEN_HUE), paint(GOLD_HUE));
         for (got, want) in [(&green, &want_g), (&gold, &want_y)] {
-            for (a, b) in got.base().unwrap().pixels.chunks_exact(4).zip(want) {
+            for (a, b) in got
+                .base()
+                .unwrap()
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(want)
+            {
                 for c in 0..4 {
                     assert!((a[c] as i32 - b[c] as i32).abs() <= 1, "{a:?} vs {b:?}");
                 }

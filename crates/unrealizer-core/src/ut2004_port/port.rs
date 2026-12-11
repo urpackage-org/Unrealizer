@@ -27,9 +27,9 @@ use super::calibrate::{
     solve_weapon_and_akimbo_basis, QuatAuditReport, ScaleFloorSolution, WeaponBasisSolution,
 };
 use super::motion::{
-    align_weapon_hold, detect_footstep_notifies, match_locomotion_gait_rate, planted_foot_speed,
-    retarget_stock_clip, retime_sequence, seat_pelvis_height, smooth_upper_body_sequence,
-    synthesize_hit_flinch, synthesize_vehicle_driving,
+    align_vehicle_seat, align_weapon_hold, detect_footstep_notifies, match_locomotion_gait_rate,
+    planted_foot_speed, retarget_stock_clip, retime_sequence, seat_pelvis_height,
+    smooth_upper_body_sequence, synthesize_hit_flinch, synthesize_vehicle_driving,
 };
 use super::pose::{bounds, floor_z, Rig};
 use super::team::{resolve_team_skin, TeamSkinReport, TextureSearch};
@@ -705,6 +705,49 @@ pub fn port_bundle_to_ut2004(
                         }
                         notes.push(
                             "synthesized seated Vehicle_Driving pose via two-bone IK against stock UT2004"
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 5d1. Seat pose: hands, knees and feet of Vehicle_Driving land where
+    // stock's are (pelvis-relative, scaled by Idle_Rest height), frame by frame.
+    if !uses_stock_anim_link && opts.synthesize_vehicle_seat {
+        if let Some((_, ref stock_ch)) = stock_match {
+            if let Some(stock_seq) = stock_ch
+                .animations
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case("Vehicle_Driving"))
+            {
+                let mesh_snap = bundle.closure.character.mesh.clone();
+                let subj_rig = Rig::new(&mesh_snap);
+                let stock_rig = Rig::new(&stock_ch.mesh);
+                let idle_h = |rig: &Rig<'_>, anims: &[crate::ir::IrAnimSequence]| {
+                    let idle = anims
+                        .iter()
+                        .find(|a| a.name.eq_ignore_ascii_case("Idle_Rest"));
+                    let pts = rig.skin_pawn(&rig.globals_at(idle, 0.0), 1);
+                    let (lo, hi) = bounds(&pts);
+                    (hi[2] - lo[2]).max(1.0)
+                };
+                let subj_h = idle_h(&subj_rig, &bundle.closure.character.animations);
+                let stock_h = idle_h(&stock_rig, &stock_ch.animations);
+                if let Some(seq) = bundle
+                    .closure
+                    .character
+                    .animations
+                    .iter_mut()
+                    .find(|a| a.name.eq_ignore_ascii_case("Vehicle_Driving"))
+                {
+                    if let Some(aligned) =
+                        align_vehicle_seat(&subj_rig, seq, subj_h, &stock_rig, stock_seq, stock_h)
+                    {
+                        *seq = aligned;
+                        notes.push(
+                            "matched Vehicle_Driving hands, knees and feet to stock UT2004 (pelvis-relative, height-scaled)"
                                 .into(),
                         );
                     }

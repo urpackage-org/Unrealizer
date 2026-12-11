@@ -440,6 +440,200 @@ pub fn synthesize_vehicle_driving(
     })
 }
 
+/// Put the hands, knees and feet of a seated clip (`Vehicle_Driving`) where
+/// stock UT2004 has them, frame by frame.
+///
+/// The output has stock's frame count and rate; each frame starts from the
+/// subject clip at the same fraction. Targets are stock's joint positions
+/// relative to the pelvis, scaled by body height (`subj_h / stock_h`), the
+/// same measure the owner's `portcheck` vehicles item uses. Each leg picks the
+/// knee/foot placement (on its real bone lengths) with the smallest summed
+/// distance to stock's knee and foot; each hand lands on stock's grip with the
+/// elbow bent toward stock's elbow. On hunched rigs (head ahead of the
+/// shoulders) a hand is only pushed forward far enough to clear the snout.
+/// Pelvis, spine and head keep the subject clip.
+pub fn align_vehicle_seat(
+    subject_rig: &Rig<'_>,
+    seq: &IrAnimSequence,
+    subj_h: f32,
+    stock_rig: &Rig<'_>,
+    stock_seq: &IrAnimSequence,
+    stock_h: f32,
+) -> Option<IrAnimSequence> {
+    let s_pelvis = find_joint(subject_rig, "pelvis")?;
+    let r_pelvis = find_joint(stock_rig, "pelvis")?;
+    let k = subj_h / stock_h.max(1.0);
+    let frames = stock_seq.num_frames.max(1);
+    let rate = if stock_seq.rate > 0.0 {
+        stock_seq.rate
+    } else {
+        30.0
+    };
+    let r_last = (frames - 1) as f32;
+    let s_last = (seq.num_frames.max(1) - 1) as f32;
+    let bone_count = subject_rig.mesh.skeleton.bones.len();
+    let mut tracks: Vec<IrBoneTrack> = (0..bone_count)
+        .map(|b| IrBoneTrack {
+            bone: b,
+            times: Vec::with_capacity(frames as usize),
+            translations: Vec::with_capacity(frames as usize),
+            rotations: Vec::with_capacity(frames as usize),
+        })
+        .collect();
+    let mut any = false;
+    for f in 0..frames {
+        let frac = if r_last > 0.0 { f as f32 / r_last } else { 0.0 };
+        let mut locals = subject_rig.locals_at(seq, s_last * frac);
+        let rg = stock_rig.globals_at(Some(stock_seq), r_last * frac);
+        let r_pc = stock_rig.bone_pawn(&rg, r_pelvis);
+        let g = fk(&subject_rig.parents, &locals);
+        let pc = subject_rig.bone_pawn(&g, s_pelvis);
+        let target = |role: &str| -> Option<V3> {
+            let rb = find_joint(stock_rig, role)?;
+            Some(add(pc, scale(sub(stock_rig.bone_pawn(&rg, rb), r_pc), k)))
+        };
+
+        // Legs: search knee directions between "thigh points at stock's knee"
+        // and "foot exactly on stock's foot"; keep the lowest knee + foot error.
+        for (knee_role, foot_role) in [("rknee", "rfoot"), ("lknee", "lfoot")] {
+            let (Some((u, m, e)), Some(kt), Some(ft)) = (
+                limb_chain(subject_rig, knee_role, foot_role),
+                target(knee_role),
+                target(foot_role),
+            ) else {
+                continue;
+            };
+            let g = fk(&subject_rig.parents, &locals);
+            let h = subject_rig.bone_pawn(&g, u);
+            // Digitigrade legs (UT3 Krall) have a hock between knee and foot:
+            // aim the thigh straight at stock's knee, then bend knee and hock
+            // so the foot lands exactly on stock's foot.
+            if let Some(hock) = leg_hock(subject_rig, &g, m, e) {
+                let r = qswing(sub(subject_rig.bone_pawn(&g, m), h), sub(kt, h));
+                let w = qnorm(qmul(r, subject_rig.bone_rot_pawn(&g, u)));
+                locals[u].0 = pawn_orient_to_local_ue2(subject_rig, &g, u, w);
+                let g = fk(&subject_rig.parents, &locals);
+                let kn = subject_rig.bone_pawn(&g, m);
+                let pole = sub(
+                    subject_rig.bone_pawn(&g, hock),
+                    scale(add(kn, subject_rig.bone_pawn(&g, e)), 0.5),
+                );
+                solve_two_bone_ik_opts(subject_rig, &mut locals, m, hock, e, ft, pole, true);
+                any = true;
+                continue;
+            }
+            let l1 = len(sub(subject_rig.bone_pawn(&g, m), h));
+            let l2 = len(sub(
+                subject_rig.bone_pawn(&g, e),
+                subject_rig.bone_pawn(&g, m),
+            ));
+            if l1 < 1e-3 || l2 < 1e-3 {
+                continue;
+            }
+            // Knee when the foot is solved exactly onto `ft` (pole = stock knee).
+            let mut probe = locals.clone();
+            let pole = sub(kt, scale(add(h, ft), 0.5));
+            solve_two_bone_ik_opts(subject_rig, &mut probe, u, m, e, ft, pole, true);
+            let gp = fk(&subject_rig.parents, &probe);
+            let kb = subject_rig.bone_pawn(&gp, m);
+            let (Some(da), Some(db)) = (normalize(sub(kt, h)), normalize(sub(kb, h))) else {
+                continue;
+            };
+            let mut best: Option<(f32, V3, V3)> = None;
+            for i in 0..=20 {
+                let t = i as f32 / 20.0;
+                let Some(dir) = normalize(add(scale(da, 1.0 - t), scale(db, t))) else {
+                    continue;
+                };
+                let kn = add(h, scale(dir, l1));
+                let Some(sd) = normalize(sub(ft, kn)) else {
+                    continue;
+                };
+                let fo = add(kn, scale(sd, l2));
+                let cost = len(sub(kn, kt)) + len(sub(fo, ft));
+                if best.is_none_or(|b| cost < b.0) {
+                    best = Some((cost, kn, fo));
+                }
+            }
+            if let Some((_, kn, fo)) = best {
+                let pole = sub(kn, scale(add(h, fo), 0.5));
+                solve_two_bone_ik_opts(subject_rig, &mut locals, u, m, e, fo, pole, true);
+                any = true;
+            }
+        }
+
+        // Arms: hands on stock's grip, elbows bent toward stock's elbows.
+        let g = fk(&subject_rig.parents, &locals);
+        let fwd = match (target("lfoot"), target("rfoot")) {
+            (Some(a), Some(b)) => {
+                let d = sub(scale(add(a, b), 0.5), pc);
+                normalize([d[0], d[1], 0.0]).unwrap_or([1.0, 0.0, 0.0])
+            }
+            _ => [1.0, 0.0, 0.0],
+        };
+        let head_fwd = find_joint(subject_rig, "head")
+            .map(|hb| dot(sub(subject_rig.bone_pawn(&g, hb), pc), fwd));
+        for (elbow_role, hand_role) in [("relbow", "rhand"), ("lelbow", "lhand")] {
+            let (Some((u, m, e)), Some(mut ht)) = (
+                limb_chain(subject_rig, elbow_role, hand_role),
+                target(hand_role),
+            ) else {
+                continue;
+            };
+            let g = fk(&subject_rig.parents, &locals);
+            let sh = subject_rig.bone_pawn(&g, u);
+            let sh_fwd = dot(sub(sh, pc), fwd);
+            if let Some(hf) = head_fwd.filter(|hf| *hf > sh_fwd + 4.0) {
+                let push = (hf + 6.0 - dot(sub(ht, pc), fwd)).max(0.0);
+                ht = add(ht, scale(fwd, push));
+            }
+            let elbow = target(elbow_role)
+                .unwrap_or_else(|| add(scale(add(sh, ht), 0.5), [0.0, 0.0, -14.0]));
+            let pole = sub(elbow, scale(add(sh, ht), 0.5));
+            solve_two_bone_ik_opts(subject_rig, &mut locals, u, m, e, ht, pole, false);
+            any = true;
+        }
+
+        for (b, tr) in tracks.iter_mut().enumerate() {
+            tr.times.push(f as f32 / rate);
+            tr.rotations.push(qnorm(locals[b].0));
+            tr.translations.push(locals[b].1);
+        }
+    }
+    if !any {
+        return None;
+    }
+    Some(IrAnimSequence {
+        name: seq.name.clone(),
+        rate,
+        num_frames: frames,
+        tracks,
+        notifies: seq.notifies.clone(),
+    })
+}
+
+/// The hock of a digitigrade leg: the bone between `knee` and `foot` farthest
+/// from the knee-foot line, if it bends the leg by more than 1 UU.
+fn leg_hock(rig: &Rig<'_>, g: &[Xf], knee: usize, foot: usize) -> Option<usize> {
+    let kp = rig.bone_pawn(g, knee);
+    let fp = rig.bone_pawn(g, foot);
+    let axis = normalize(sub(fp, kp))?;
+    let mut best: Option<(f32, usize)> = None;
+    let mut cur = rig.parents.get(foot).copied().unwrap_or(-1);
+    while cur >= 0 && cur as usize != knee {
+        let p = sub(rig.bone_pawn(g, cur as usize), kp);
+        let off = len(sub(p, scale(axis, dot(p, axis))));
+        if off > 1.0 && best.is_none_or(|b| off > b.0) {
+            best = Some((off, cur as usize));
+        }
+        cur = rig.parents[cur as usize];
+    }
+    if cur < 0 {
+        return None;
+    }
+    best.map(|b| b.1)
+}
+
 /// Put both hands of a weapon-hold clip (`Idle_Rifle`, `Rifle_Aimed`, ...) where
 /// stock UT2004 holds them, frame by frame.
 ///
@@ -919,179 +1113,6 @@ pub fn match_locomotion_gait_rate(
     Some((measured, factor))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ir::{IrBone, IrSkeletalMesh};
-
-    fn make_two_bone_arm_mesh() -> IrSkeletalMesh {
-        let mut m = IrSkeletalMesh::new("ArmTest");
-        // Bone 0: Pelvis at origin
-        m.skeleton.bones.push(IrBone {
-            name: "Bip01 Pelvis".into(),
-            parent: -1,
-            bind_translation: [0.0, 0.0, 50.0],
-            bind_rotation: Q_IDENTITY,
-            bind_scale: [1.0; 3],
-        });
-        // Bone 1: UpperArm at (0, 10, 20)
-        m.skeleton.bones.push(IrBone {
-            name: "Bip01 R UpperArm".into(),
-            parent: 0,
-            bind_translation: [0.0, 10.0, 20.0],
-            bind_rotation: Q_IDENTITY,
-            bind_scale: [1.0; 3],
-        });
-        // Bone 2: Forearm +15 along +X
-        m.skeleton.bones.push(IrBone {
-            name: "Bip01 R Forearm".into(),
-            parent: 1,
-            bind_translation: [15.0, 0.0, 0.0],
-            bind_rotation: Q_IDENTITY,
-            bind_scale: [1.0; 3],
-        });
-        // Bone 3: Hand +15 along +X
-        m.skeleton.bones.push(IrBone {
-            name: "Bip01 R Hand".into(),
-            parent: 2,
-            bind_translation: [15.0, 0.0, 0.0],
-            bind_rotation: Q_IDENTITY,
-            bind_scale: [1.0; 3],
-        });
-        m
-    }
-
-    #[test]
-    fn two_bone_ik_hits_reachable_target_and_preserves_end_orientation() {
-        let mesh = make_two_bone_arm_mesh();
-        let rig = Rig::new(&mesh);
-        let mut locals = rig.bind_local.clone();
-        let orig_hand_rot = rig.bone_rot_pawn(&rig.bind_global, 3);
-        // Shoulder sits at (0, 10, 70); arm reach is 30 UU. Put target 20 UU forward-down.
-        let target = [16.0, 14.0, 58.0];
-        let err = solve_two_bone_ik_in_place(&rig, &mut locals, 1, 2, 3, target, [0.0, 1.0, -1.0]);
-        assert!(err < 1e-2, "IK error too large: {err}");
-        let g = fk(&rig.parents, &locals);
-        let end_p = rig.bone_pawn(&g, 3);
-        assert!(len(sub(end_p, target)) < 1e-2, "got {end_p:?}");
-        // End effector must keep its original world orientation (no unwanted wrist/ankle twist).
-        assert!(super::super::pose::qangle_deg(rig.bone_rot_pawn(&g, 3), orig_hand_rot) < 1e-2);
-    }
-
-    #[test]
-    fn footstep_detector_and_gait_matcher_handle_cyclic_foot_motion() {
-        let mut m = IrSkeletalMesh::new("WalkTest");
-        m.skeleton.bones.push(IrBone {
-            name: "Bip01 Pelvis".into(),
-            parent: -1,
-            bind_translation: [0.0, 0.0, 48.0],
-            bind_rotation: Q_IDENTITY,
-            bind_scale: [1.0; 3],
-        });
-        m.skeleton.bones.push(IrBone {
-            name: "Bip01 L Foot".into(),
-            parent: 0,
-            bind_translation: [0.0, -8.0, -44.0],
-            bind_rotation: Q_IDENTITY,
-            bind_scale: [1.0; 3],
-        });
-        m.skeleton.bones.push(IrBone {
-            name: "Bip01 R Foot".into(),
-            parent: 0,
-            bind_translation: [0.0, 8.0, -44.0],
-            bind_rotation: Q_IDENTITY,
-            bind_scale: [1.0; 3],
-        });
-        let rig = Rig::new(&m);
-        let frames = 8usize;
-        let rate = 20.0f32;
-        let times: Vec<f32> = (0..frames).map(|f| f as f32 / rate).collect();
-        let l_trans: Vec<V3> = (0..frames)
-            .map(|f| {
-                let ang = std::f32::consts::TAU * f as f32 / frames as f32;
-                [10.0 * ang.cos(), -8.0, -44.0 + 4.0 * (1.0 - ang.sin())]
-            })
-            .collect();
-        let r_trans: Vec<V3> = (0..frames)
-            .map(|f| {
-                let ang = std::f32::consts::TAU * f as f32 / frames as f32 + std::f32::consts::PI;
-                [10.0 * ang.cos(), 8.0, -44.0 + 4.0 * (1.0 - ang.sin())]
-            })
-            .collect();
-        let mut seq = IrAnimSequence {
-            name: "RunF".into(),
-            rate,
-            num_frames: frames as i32,
-            tracks: vec![
-                IrBoneTrack {
-                    bone: 1,
-                    times: times.clone(),
-                    translations: l_trans,
-                    rotations: vec![Q_IDENTITY; frames],
-                },
-                IrBoneTrack {
-                    bone: 2,
-                    times,
-                    translations: r_trans,
-                    rotations: vec![Q_IDENTITY; frames],
-                },
-            ],
-            notifies: vec![],
-        };
-        let notifies = detect_footstep_notifies(&rig, &seq);
-        assert_eq!(notifies.len(), 2);
-        assert!(notifies.iter().any(|n| n.function == "PlayFootStepLeft"));
-        assert!(notifies.iter().any(|n| n.function == "PlayFootStepRight"));
-
-        let (measured, factor) = match_locomotion_gait_rate(&rig, &mut seq, 440.0).unwrap();
-        assert!(measured > 10.0);
-        assert!(factor > 1.0);
-    }
-
-    #[test]
-    fn upper_body_smoothing_dampens_high_freq_jitter_without_touching_legs() {
-        let mut m = make_two_bone_arm_mesh();
-        m.skeleton.bones.push(IrBone {
-            name: "Bip01 L Calf".into(),
-            parent: 0,
-            bind_translation: [0.0, -8.0, -25.0],
-            bind_rotation: Q_IDENTITY,
-            bind_scale: [1.0; 3],
-        });
-        let rig = Rig::new(&m);
-        let q_a = qnorm([0.0, 0.25, 0.0, 0.968]);
-        let q_b = qnorm([0.0, -0.25, 0.0, 0.968]);
-        let mut seq = IrAnimSequence {
-            name: "WalkF".into(),
-            rate: 30.0,
-            num_frames: 6,
-            tracks: vec![
-                IrBoneTrack {
-                    bone: 1, // UpperArm: should be smoothed
-                    times: (0..6).map(|i| i as f32 / 30.0).collect(),
-                    translations: vec![[0.0, 10.0, 20.0]; 6],
-                    rotations: vec![q_a, q_b, q_a, q_b, q_a, q_b],
-                },
-                IrBoneTrack {
-                    bone: 4, // Calf: must stay untouched
-                    times: (0..6).map(|i| i as f32 / 30.0).collect(),
-                    translations: vec![[0.0, -8.0, -25.0]; 6],
-                    rotations: vec![q_a, q_b, q_a, q_b, q_a, q_b],
-                },
-            ],
-            notifies: vec![],
-        };
-
-        let smoothed = smooth_upper_body_sequence(&rig, &mut seq, 1.2, true);
-        assert_eq!(smoothed, 1);
-        // UpperArm jitter amplitude must shrink significantly.
-        assert!(seq.tracks[0].rotations[0][1].abs() < 0.15);
-        // Calf must remain byte-for-byte identical.
-        assert_eq!(seq.tracks[1].rotations[0], q_a);
-        assert_eq!(seq.tracks[1].rotations[1], q_b);
-    }
-}
-
 /// A stock UT2004 clip moved onto another skeleton, and how closely it follows.
 pub struct RetargetedClip {
     pub seq: IrAnimSequence,
@@ -1169,7 +1190,8 @@ pub fn retarget_stock_clip(
     let sh = find_joint(subject_rig, "head")?;
     let rh = find_joint(stock_rig, "head")?;
     let spine = chain_between(subject_rig, sp, sh)?;
-    let limbs: Vec<((usize, usize, usize), (usize, usize, usize))> = [
+    type Chain = (usize, usize, usize);
+    let limbs: Vec<(Chain, Chain)> = [
         ("lelbow", "lhand"),
         ("relbow", "rhand"),
         ("lknee", "lfoot"),
@@ -1308,4 +1330,219 @@ pub fn retarget_stock_clip(
         seq,
         max_segment_error_deg: max_err,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{IrBone, IrSkeletalMesh};
+
+    fn make_two_bone_arm_mesh() -> IrSkeletalMesh {
+        let mut m = IrSkeletalMesh::new("ArmTest");
+        // Bone 0: Pelvis at origin
+        m.skeleton.bones.push(IrBone {
+            name: "Bip01 Pelvis".into(),
+            parent: -1,
+            bind_translation: [0.0, 0.0, 50.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        // Bone 1: UpperArm at (0, 10, 20)
+        m.skeleton.bones.push(IrBone {
+            name: "Bip01 R UpperArm".into(),
+            parent: 0,
+            bind_translation: [0.0, 10.0, 20.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        // Bone 2: Forearm +15 along +X
+        m.skeleton.bones.push(IrBone {
+            name: "Bip01 R Forearm".into(),
+            parent: 1,
+            bind_translation: [15.0, 0.0, 0.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        // Bone 3: Hand +15 along +X
+        m.skeleton.bones.push(IrBone {
+            name: "Bip01 R Hand".into(),
+            parent: 2,
+            bind_translation: [15.0, 0.0, 0.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        m
+    }
+
+    #[test]
+    fn two_bone_ik_hits_reachable_target_and_preserves_end_orientation() {
+        let mesh = make_two_bone_arm_mesh();
+        let rig = Rig::new(&mesh);
+        let mut locals = rig.bind_local.clone();
+        let orig_hand_rot = rig.bone_rot_pawn(&rig.bind_global, 3);
+        // Shoulder sits at (0, 10, 70); arm reach is 30 UU. Put target 20 UU forward-down.
+        let target = [16.0, 14.0, 58.0];
+        let err = solve_two_bone_ik_in_place(&rig, &mut locals, 1, 2, 3, target, [0.0, 1.0, -1.0]);
+        assert!(err < 1e-2, "IK error too large: {err}");
+        let g = fk(&rig.parents, &locals);
+        let end_p = rig.bone_pawn(&g, 3);
+        assert!(len(sub(end_p, target)) < 1e-2, "got {end_p:?}");
+        // End effector must keep its original world orientation (no unwanted wrist/ankle twist).
+        assert!(super::super::pose::qangle_deg(rig.bone_rot_pawn(&g, 3), orig_hand_rot) < 1e-2);
+    }
+
+    #[test]
+    fn leg_hock_finds_digitigrade_joint_only() {
+        let bone = |name: &str, parent: i32, t: V3| IrBone {
+            name: name.into(),
+            parent,
+            bind_translation: t,
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        };
+        let mut m = IrSkeletalMesh::new("LegTest");
+        m.skeleton.bones.push(bone("b_Hips", -1, [0.0, 0.0, 50.0]));
+        m.skeleton
+            .bones
+            .push(bone("b_LeftLegUpper", 0, [0.0, 6.0, 0.0]));
+        m.skeleton
+            .bones
+            .push(bone("b_LeftLeg", 1, [6.0, 0.0, -16.0]));
+        m.skeleton
+            .bones
+            .push(bone("b_LeftLegCannon", 2, [-8.0, 0.0, -14.0]));
+        m.skeleton
+            .bones
+            .push(bone("b_LeftFoot", 3, [2.0, 0.0, -12.0]));
+        // Straight shin: knee -> foot with a zero-offset helper in between.
+        m.skeleton
+            .bones
+            .push(bone("b_RightLegUpper", 0, [0.0, -6.0, 0.0]));
+        m.skeleton
+            .bones
+            .push(bone("b_RightLeg", 5, [0.0, 0.0, -20.0]));
+        m.skeleton
+            .bones
+            .push(bone("b_RightShinHelper", 6, [0.0, 0.0, -10.0]));
+        m.skeleton
+            .bones
+            .push(bone("b_RightFoot", 7, [0.0, 0.0, -10.0]));
+        let rig = Rig::new(&m);
+        let g = rig.bind_global.clone();
+        assert_eq!(leg_hock(&rig, &g, 2, 4), Some(3));
+        assert_eq!(leg_hock(&rig, &g, 6, 8), None);
+    }
+
+    #[test]
+    fn footstep_detector_and_gait_matcher_handle_cyclic_foot_motion() {
+        let mut m = IrSkeletalMesh::new("WalkTest");
+        m.skeleton.bones.push(IrBone {
+            name: "Bip01 Pelvis".into(),
+            parent: -1,
+            bind_translation: [0.0, 0.0, 48.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        m.skeleton.bones.push(IrBone {
+            name: "Bip01 L Foot".into(),
+            parent: 0,
+            bind_translation: [0.0, -8.0, -44.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        m.skeleton.bones.push(IrBone {
+            name: "Bip01 R Foot".into(),
+            parent: 0,
+            bind_translation: [0.0, 8.0, -44.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        let rig = Rig::new(&m);
+        let frames = 8usize;
+        let rate = 20.0f32;
+        let times: Vec<f32> = (0..frames).map(|f| f as f32 / rate).collect();
+        let l_trans: Vec<V3> = (0..frames)
+            .map(|f| {
+                let ang = std::f32::consts::TAU * f as f32 / frames as f32;
+                [10.0 * ang.cos(), -8.0, -44.0 + 4.0 * (1.0 - ang.sin())]
+            })
+            .collect();
+        let r_trans: Vec<V3> = (0..frames)
+            .map(|f| {
+                let ang = std::f32::consts::TAU * f as f32 / frames as f32 + std::f32::consts::PI;
+                [10.0 * ang.cos(), 8.0, -44.0 + 4.0 * (1.0 - ang.sin())]
+            })
+            .collect();
+        let mut seq = IrAnimSequence {
+            name: "RunF".into(),
+            rate,
+            num_frames: frames as i32,
+            tracks: vec![
+                IrBoneTrack {
+                    bone: 1,
+                    times: times.clone(),
+                    translations: l_trans,
+                    rotations: vec![Q_IDENTITY; frames],
+                },
+                IrBoneTrack {
+                    bone: 2,
+                    times,
+                    translations: r_trans,
+                    rotations: vec![Q_IDENTITY; frames],
+                },
+            ],
+            notifies: vec![],
+        };
+        let notifies = detect_footstep_notifies(&rig, &seq);
+        assert_eq!(notifies.len(), 2);
+        assert!(notifies.iter().any(|n| n.function == "PlayFootStepLeft"));
+        assert!(notifies.iter().any(|n| n.function == "PlayFootStepRight"));
+
+        let (measured, factor) = match_locomotion_gait_rate(&rig, &mut seq, 440.0).unwrap();
+        assert!(measured > 10.0);
+        assert!(factor > 1.0);
+    }
+
+    #[test]
+    fn upper_body_smoothing_dampens_high_freq_jitter_without_touching_legs() {
+        let mut m = make_two_bone_arm_mesh();
+        m.skeleton.bones.push(IrBone {
+            name: "Bip01 L Calf".into(),
+            parent: 0,
+            bind_translation: [0.0, -8.0, -25.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        let rig = Rig::new(&m);
+        let q_a = qnorm([0.0, 0.25, 0.0, 0.968]);
+        let q_b = qnorm([0.0, -0.25, 0.0, 0.968]);
+        let mut seq = IrAnimSequence {
+            name: "WalkF".into(),
+            rate: 30.0,
+            num_frames: 6,
+            tracks: vec![
+                IrBoneTrack {
+                    bone: 1, // UpperArm: should be smoothed
+                    times: (0..6).map(|i| i as f32 / 30.0).collect(),
+                    translations: vec![[0.0, 10.0, 20.0]; 6],
+                    rotations: vec![q_a, q_b, q_a, q_b, q_a, q_b],
+                },
+                IrBoneTrack {
+                    bone: 4, // Calf: must stay untouched
+                    times: (0..6).map(|i| i as f32 / 30.0).collect(),
+                    translations: vec![[0.0, -8.0, -25.0]; 6],
+                    rotations: vec![q_a, q_b, q_a, q_b, q_a, q_b],
+                },
+            ],
+            notifies: vec![],
+        };
+
+        let smoothed = smooth_upper_body_sequence(&rig, &mut seq, 1.2, true);
+        assert_eq!(smoothed, 1);
+        // UpperArm jitter amplitude must shrink significantly.
+        assert!(seq.tracks[0].rotations[0][1].abs() < 0.15);
+        // Calf must remain byte-for-byte identical.
+        assert_eq!(seq.tracks[1].rotations[0], q_a);
+        assert_eq!(seq.tracks[1].rotations[1], q_b);
+    }
 }

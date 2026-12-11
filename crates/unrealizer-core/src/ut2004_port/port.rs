@@ -1258,10 +1258,20 @@ pub fn port_bundle_to_ut2004(
         files.extend(vb.files);
         notes.extend(vb.notes);
     }
+    // Own ragdoll from the source game's, fitted to the port (`ka.rs`).
+    let own_ragdoll = match opts
+        .voice
+        .as_ref()
+        .and_then(|v| v.fx.as_ref())
+        .and_then(|f| f.ragdoll_source.as_ref())
+    {
+        Some(src) => build_own_ragdoll(&mut files, &package_name, &upl_path, src, &mut notes)?,
+        None => false,
+    };
     // Ragdoll: one whose bones the mesh has. On death the engine builds the
     // record's (or species') Karma skeleton and closes the game if a bone is
     // missing (UC2 / UT3 skeletons have none of stock Male2's Bip01 bones).
-    if let Some(root) = opts.ut2004_root.as_deref() {
+    if let (false, Some(root)) = (own_ragdoll, opts.ut2004_root.as_deref()) {
         let rags = super::ragdoll::installed(root);
         if let (false, Some(upl_bytes)) = (rags.is_empty(), files.get_mut(&upl_path)) {
             let text = String::from_utf8_lossy(upl_bytes).into_owned();
@@ -1400,4 +1410,86 @@ fn idle_h(rig: &Rig<'_>, anims: &[crate::ir::IrAnimSequence]) -> f32 {
     let pts = rig.skin_pawn(&rig.globals_at(idle, 0.0), 1);
     let (lo, hi) = bounds(&pts);
     (hi[2] - lo[2]).max(1.0)
+}
+
+/// Write `KarmaData/<Pkg>.ka` from `src` and point the record at it.
+fn build_own_ragdoll(
+    files: &mut HashMap<PathBuf, Vec<u8>>,
+    pkg: &str,
+    upl_path: &Path,
+    src: &super::voice::RagdollSource,
+    notes: &mut Vec<String>,
+) -> Result<bool> {
+    let bad = |m: String| crate::ParseError::InvalidData {
+        offset: 0,
+        message: m,
+    };
+    let is_ka = src
+        .ka
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("ka"));
+    let doc = if is_ka {
+        let text = std::fs::read(&src.ka)
+            .map_err(|e| bad(format!("ragdoll source {}: {e}", src.ka.display())))?;
+        super::ka::parse(&String::from_utf8_lossy(&text))
+    } else {
+        // A UE3 package: its PhysicsAsset.
+        let (pkg, data) = crate::package::Package::open(&src.ka)?;
+        crate::assets::ue3::physics::read_all(&pkg, &data)
+            .iter()
+            .filter(|pa| pa.name.eq_ignore_ascii_case(&src.asset))
+            .map(super::ka::from_physics_asset)
+            .collect()
+    };
+    let asset = super::ka::find_asset(&doc, &src.asset)
+        .ok_or_else(|| bad(format!("no ragdoll {} in {}", src.asset, src.ka.display())))?;
+    let psk = files
+        .get(&PathBuf::from(format!("{pkg}/Models/{pkg}.psk")))
+        .ok_or_else(|| bad("port has no .psk".into()))?;
+    let bones = super::ka::psk_bones(psk);
+    let uc = files
+        .get(&PathBuf::from(format!("{pkg}/Classes/{pkg}.uc")))
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .unwrap_or_default();
+    let mesh_scale = uc
+        .lines()
+        .find(|l| l.starts_with("#exec MESH SCALE"))
+        .and_then(|l| l.split(" X=").nth(1))
+        .and_then(|v| v.split_whitespace().next())
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(1.0);
+    let fitted = super::ka::fit(
+        &bones,
+        &super::ka::FitRequest {
+            source: Some(asset),
+            chains: src.chains.clone(),
+            name: pkg.to_string(),
+            mesh_scale,
+        },
+    )
+    .map_err(bad)?;
+    notes.extend(fitted.notes);
+    notes.push(format!(
+        "ragdoll {pkg} (KarmaData/{pkg}.ka): {} parts from {} {}",
+        fitted.parts,
+        src.ka.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
+        src.asset
+    ));
+    files.insert(
+        PathBuf::from(format!("KarmaData/{pkg}.ka")),
+        super::ka::write_file(std::slice::from_ref(&fitted.asset)).into_bytes(),
+    );
+    if let Some(upl) = files.get_mut(upl_path) {
+        let t = String::from_utf8_lossy(upl).into_owned();
+        let t = match t
+            .split("Ragdoll=")
+            .nth(1)
+            .and_then(|r| r.split([',', ')']).next())
+        {
+            Some(old) => t.replace(&format!("Ragdoll={old}"), &format!("Ragdoll={pkg}")),
+            None => t.replace(",Menu=", &format!(",Ragdoll={pkg},Menu=")),
+        };
+        *upl = t.into_bytes();
+    }
+    Ok(true)
 }

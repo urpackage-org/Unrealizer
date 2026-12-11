@@ -114,10 +114,20 @@ pub fn run(
     };
     std::fs::create_dir_all(stage_root)
         .with_context(|| format!("creating output dir {}", stage_root.display()))?;
+    let stage_real = stage_root.canonicalize()?;
     for (rel, bytes) in &result.files {
         let dest = stage_root.join(rel);
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
+            // A folder linked elsewhere (a sandbox's `KarmaData` -> the real
+            // install) would put the file outside the stage root.
+            if !parent.canonicalize()?.starts_with(&stage_real) {
+                anyhow::bail!(
+                    "refusing to write {}: its folder links outside {}",
+                    dest.display(),
+                    stage_root.display()
+                );
+            }
         }
         std::fs::write(&dest, bytes).with_context(|| format!("writing {}", dest.display()))?;
     }

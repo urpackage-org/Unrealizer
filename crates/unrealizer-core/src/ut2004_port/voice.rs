@@ -77,6 +77,18 @@ pub struct VoiceSpec {
     pub fx: Option<FxSpec>,
 }
 
+/// The source game's ragdoll for a port's own `.ka`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RagdollSource {
+    /// The source game's `.ka` file.
+    pub ka: PathBuf,
+    /// Asset in it (e.g. UC2 `Lauren`, UC1 `Female2`).
+    pub asset: String,
+    /// First bone of each extra chain that flops on death (hair, cloth).
+    #[serde(default)]
+    pub chains: Vec<String>,
+}
+
 /// Character effect code: statements added to the port species' `Setup`,
 /// running the effect classes of an existing UT2004 package (a release
 /// pack's FX package); classes that only work for the pack's own mesh are
@@ -86,6 +98,9 @@ pub struct FxSpec {
     /// Code packages the effects live in; `#exec OBJ LOAD`ed by the port.
     #[serde(default)]
     pub packages: Vec<FxPackage>,
+    /// Build the port its own ragdoll from the source game's (`ka.rs`).
+    #[serde(default)]
+    pub ragdoll_source: Option<RagdollSource>,
     /// Karma ragdoll the pack's record uses (`Ragdoll=` in its `.upl`); the
     /// stock one does not fit a source skeleton and crashes Karma on death.
     #[serde(default)]

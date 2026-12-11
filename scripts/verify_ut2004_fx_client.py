@@ -50,6 +50,9 @@ var int Phase, Shot;
 var PlayerController PC;
 var int GibsBefore, GibParity;
 var string PendingShot;
+var int ShotOf;
+var float Span[16];
+var vector DeathLoc[16];
 
 function PostBeginPlay()
 {
@@ -138,6 +141,7 @@ function Timer()
     local xPawn P;
     local int i, j;
     local vector Loc;
+    local rotator Rot;
 
     PC = Level.GetLocalPlayerController();
     if (PC == None || PC.Pawn == None)
@@ -155,6 +159,54 @@ function Timer()
         SetTimer(0.3, false);
         return;
     }
+    // From phase 10: one death at a time (UT2004 keeps 4 ragdolls and drops
+    // the oldest), checked and photographed close up 2.5 s later.
+    if (Phase >= 10 && (Phase % 2) == 0)
+    {
+        if (Phase == 10)
+            Log("[UFX] GIBS spawned=" $ (CountClass(class'Gib') - GibsBefore));
+        ShotOf = -1;
+        for (i = 0; i < Pawns.Length && ShotOf < 0; i++)
+            if (Pawns[i] != None && !Pawns[i].bDeleteMe && Pawns[i].Health > 0)
+            {
+                Log("[UFX] DIE who=" $ Targets[i] $ " ragdoll=" $ Pawns[i].RagdollOverride);
+                Span[i] = VSize(Pawns[i].GetBoneCoords(Pawns[i].HeadBone).Origin - Pawns[i].GetBoneCoords(Pawns[i].RootBone).Origin);
+                DeathLoc[i] = Pawns[i].Location;
+                ShotOf = i;
+                // Watch it from behind: a dying body nobody sees is removed.
+                PC.SetViewTarget(Pawns[i]);
+                PC.ClientSetViewTarget(Pawns[i]);
+                PC.bBehindView = true;
+                PC.ClientSetBehindView(true);
+                Pawns[i].Died(None, class'DamTypeShockBeam', Pawns[i].Location);
+            }
+        if (ShotOf < 0)
+        {
+            Log("[UFX] DONE");
+            return;
+        }
+        Phase++;
+        SetTimer(2.5, false);
+        return;
+    }
+    if (Phase >= 10)
+    {
+        i = ShotOf;
+        if (Pawns[i] == None || Pawns[i].bDeleteMe)
+            Log("[UFX] DEATH who=" $ Targets[i] $ " gone");
+        else
+        {
+            Log("[UFX] DEATH who=" $ Targets[i] $ " state=" $ Pawns[i].GetStateName()
+                $ " ragdoll=" $ (Pawns[i].Physics == PHYS_KarmaRagdoll)
+                $ " span=" $ Span[i] $ " now=" $ VSize(Pawns[i].GetBoneCoords(Pawns[i].HeadBone).Origin - Pawns[i].GetBoneCoords(Pawns[i].RootBone).Origin)
+                $ " moved=" $ VSize(Pawns[i].Location - DeathLoc[i])
+                $ " kids=" $ Kids(Pawns[i]));
+            PendingShot = "ragdoll_" $ Targets[i];
+        }
+        Phase++;
+        SetTimer(0.6, false);
+        return;
+    }
     switch (Phase)
     {
     case 0:
@@ -166,7 +218,7 @@ function Timer()
                 if (Recs[j].DefaultName ~= Targets[i])
                 {
                     R = Recs[j];
-                    Loc = PC.Pawn.Location + vector(PC.Pawn.Rotation) * 400 + vect(0, 1, 0) * 140 * (i - Targets.Length / 2) + vect(0, 0, 40);
+                    Loc = PC.Pawn.Location + vector(PC.Pawn.Rotation) * (400 + 130 * (i / 6)) + vect(0, 1, 0) * 110 * (i % 6 - 3) + vect(0, 0, 40);
                     P = Spawn(class'xPawn',,, Loc, PC.Pawn.Rotation + rot(0, 32768, 0));
                     if (P == None)
                         P = Spawn(class'xPawn',,, PC.Pawn.Location + vect(0, 0, 300) + vect(0, 1, 0) * 140 * i);
@@ -242,30 +294,14 @@ function Timer()
             if (Pawns[i] != None && (i % 2) == GibParity)
                 Pawns[i].ChunkUp(Pawns[i].Rotation, 1.0);
         break;
-    case 10:
-        Log("[UFX] GIBS spawned=" $ (CountClass(class'Gib') - GibsBefore));
-        for (i = 0; i < Pawns.Length; i++)
-            if (Pawns[i] != None && !Pawns[i].bDeleteMe && Pawns[i].Health > 0)
-            {
-                Log("[UFX] DIE who=" $ Targets[i] $ " ragdoll=" $ Pawns[i].RagdollOverride $ " skel=" $ Pawns[i].Species.static.GetRagSkelName(Pawns[i].GetMeshName()) $ " mesh=" $ Pawns[i].GetMeshName());
-                Pawns[i].Died(None, class'DamTypeShockBeam', Pawns[i].Location);
-            }
-        break;
-    case 12:
-        for (i = 0; i < Pawns.Length; i++)
-            if (Pawns[i] != None && !Pawns[i].bDeleteMe)
-                Log("[UFX] DEATH who=" $ Targets[i] $ " state=" $ Pawns[i].GetStateName()
-                    $ " ragdoll=" $ (Pawns[i].Physics == PHYS_KarmaRagdoll) $ " kids=" $ Kids(Pawns[i]));
-        Log("[UFX] DONE");
-        break;
     }
     Phase++;
-    if (Phase <= 12)
-        SetTimer(0.6, false);
+    SetTimer(0.6, false);
 }
 
 defaultproperties
 {
+    ShotOf=-1
 __TARGETS__
 }
 '''
@@ -340,7 +376,7 @@ def start_xvfb() -> tuple[subprocess.Popen, str]:
     raise SystemExit("no Xvfb display")
 
 
-def run_client(disp: str, timeout_s: int = 240) -> str:
+def run_client(disp: str, timeout_s: int = 480) -> str:
     sys_dir = RUN_SB / "System"
     shots = RUN_SB / "ScreenShots"
     shutil.rmtree(shots, ignore_errors=True)

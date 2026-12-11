@@ -11,6 +11,7 @@ mod anim;
 pub mod level;
 pub mod material;
 pub(crate) mod mesh;
+pub mod physics;
 pub(crate) mod props;
 pub mod static_mesh;
 pub mod texture;

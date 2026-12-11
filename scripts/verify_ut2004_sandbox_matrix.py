@@ -436,7 +436,8 @@ def make_sandbox(live_ut2004: Path, sandbox: Path) -> None:
 
     # Match standard UT2004 subdirectories case-insensitively (Linux Steam
     # installs ship lowercase `maps/` while UT2004.ini expects `Maps`).
-    # Keep Animations and Textures as real local directories populated with
+    # Keep Animations, Textures and KarmaData (ports write their own ragdoll
+    # `.ka`) as real local directories populated with
     # per-file symlinks so nothing can write new files through a directory link
     # into the live Steam install.
     existing_dirs = {p.name.lower(): p for p in live_ut2004.iterdir() if p.is_dir()}
@@ -457,7 +458,7 @@ def make_sandbox(live_ut2004: Path, sandbox: Path) -> None:
         if src is None:
             continue
         dst = sandbox / folder
-        if folder in ("Animations", "Textures"):
+        if folder in ("Animations", "Textures", "KarmaData"):
             dst.mkdir(parents=True, exist_ok=True)
             for item in src.iterdir():
                 (dst / item.name).symlink_to(item)

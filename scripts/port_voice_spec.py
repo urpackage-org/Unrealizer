@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -84,6 +85,58 @@ FX = {
 # UT99 pack species add only a gib group (and team-skin code, not effects).
 UT99_GIBS = {"UT99SoldierSB": "Human", "UT99PS2MaleSB": "Human", "UT99SGirlSB": "Human",
              "UT99CommandoSB": "Human", "UT99FCommandoSB": "Human", "UT99BossSB": "Bot", "XanBossSB": "Bot"}
+
+# Each port's own ragdoll: the source game's ragdoll asset (fitted to the port
+# by Unrealizer) and the hair / cloth chains that should flop on death.
+UC2_KA = HOME / "Projects/UC2 Characters for UT2004/unreal_championship_2_source/UC2004/KarmaData/RagDolls.ka"
+UC1_KA_ARCHIVE = Path("/mnt/truenas/archive/UNREAL/preservation-archive/12-console-and-os-ports/"
+                      "ia-unreal-championship-xbox-redump/"
+                      "Unreal Championship (USA, Europe) (En,Fr,De,Es,It) (Extracted Redump).7z")
+UC1_KA = HOME / ".cache/unrealizer/uc1_karma/Human.ka"
+STOCK_KA = HOME / ".local/share/Steam/steamapps/common/Unreal Tournament 2004/KarmaData/Human.ka"
+PONYTAIL = ["Bip01 Ponytail1"]
+UT3_CHARS = HOME / ".local/share/Steam/steamapps/common/Unreal Tournament 3/UTGame/CookedPC/Characters"
+RAGDOLLS = {
+    # UC2: its own RagDolls.ka; UC2 gives Raiden the male (Anubis) ragdoll,
+    # which has no loincloth, so the loincloth chains are added.
+    "UC2LaurenSB": (UC2_KA, "Lauren", []),
+    "UC2RaidenSB": (UC2_KA, "Anubis", ["FrontLoin", "RearLoin"]),
+    # UC1: its own Human.ka from the disc (UT2003-era shapes).
+    "UC1FemSB": (UC1_KA, "Female2", PONYTAIL),
+    # UT3: the PhysicsAsset of the skeleton the character uses (Krall's has
+    # its cloth flaps; Xan uses the human male skeleton).
+    "UT3KrallSB": (UT3_CHARS / "CH_AnimKrall.upk", "SK_CH_AnimKrall_Male01_Physics", []),
+    "XanBossSB": (UT3_CHARS / "CH_AnimHuman.upk", "SK_CH_BaseMale_Physics", []),
+    # Unreal II's own ragdolls are Golem `.gem` files (not decoded yet):
+    # UT2004's own human ragdoll, fitted, until they are.
+    "U2MarineSB": (STOCK_KA, "Male2", []),
+    # UT99 had no ragdolls: UT2004's own human ragdoll, fitted, plus ponytails.
+    "UT99SoldierSB": (STOCK_KA, "Male2", []),
+    "UT99PS2MaleSB": (STOCK_KA, "Male2", []),
+    "UT99CommandoSB": (STOCK_KA, "Male2", []),
+    "UT99BossSB": (STOCK_KA, "Male2", []),
+    "UT99SGirlSB": (STOCK_KA, "Female2", PONYTAIL),
+    "UT99FCommandoSB": (STOCK_KA, "Female2", PONYTAIL),
+}
+
+
+def uc1_ka() -> Path:
+    """UC1's Human.ka, extracted once from the Xbox disc archive on the NAS."""
+    if not UC1_KA.is_file():
+        UC1_KA.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["7z", "e", "-y", f"-o{UC1_KA.parent}", str(UC1_KA_ARCHIVE), "*/Human.ka"],
+                       check=True, capture_output=True)
+    return UC1_KA
+
+
+def ragdoll_source(port: str) -> dict | None:
+    if port not in RAGDOLLS:
+        return None
+    ka, asset, chains = RAGDOLLS[port]
+    if ka == UC1_KA:
+        ka = uc1_ka()
+    return {"ka": str(ka), "asset": asset, "chains": chains}
+
 
 # Setup statements that are body/skin/pose wiring, not effects.
 NOT_FX = re.compile(r"\brec\.|\bP\.(FireRootBone|RootBone|HeadBone|SpineBone\d|PrePivot)\b|PoseState|UTComp|PrepareSkins|"
@@ -352,6 +405,10 @@ def build(name: str, install: Path) -> dict:
     if fx and fx.get("footsteps"):
         for n in fx["footsteps"]:
             spec.sounds[n] = {"package": str(UT99_BOTPACK), "object": n.split("_", 1)[1], "role": "step"}
+    rag = ragdoll_source(name)
+    if rag:
+        fx = fx or {"packages": [], "note": ""}
+        fx["ragdoll_source"] = rag
     if fx:
         out["fx"] = {k: v for k, v in fx.items() if k != "note"}
         out["source"]["fx"] = fx["note"]

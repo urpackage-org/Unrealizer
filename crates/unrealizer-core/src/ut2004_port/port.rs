@@ -1424,11 +1424,28 @@ fn build_own_ragdoll(
         offset: 0,
         message: m,
     };
+    let ext = |e: &str| {
+        src.ka
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case(e))
+    };
+    let psk_bones = files
+        .get(&PathBuf::from(format!("{pkg}/Models/{pkg}.psk")))
+        .map(|b| super::ka::psk_bones(b))
+        .unwrap_or_default();
     let is_ka = src
         .ka
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("ka"));
-    let doc = if is_ka {
+    let doc = if ext("gem") {
+        // Unreal II: a GemRagdoll for the port's own (Golem) skeleton.
+        let raw = std::fs::read(&src.ka)
+            .map_err(|e| bad(format!("ragdoll source {}: {e}", src.ka.display())))?;
+        let mut a = super::ka::from_golem_ragdoll(&raw, &psk_bones).map_err(bad)?;
+        a.attrs.retain(|(k, _)| k != "id");
+        a.attrs.insert(0, ("id".into(), src.asset.clone()));
+        vec![a]
+    } else if is_ka {
         let text = std::fs::read(&src.ka)
             .map_err(|e| bad(format!("ragdoll source {}: {e}", src.ka.display())))?;
         super::ka::parse(&String::from_utf8_lossy(&text))

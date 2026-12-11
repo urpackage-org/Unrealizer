@@ -95,6 +95,7 @@ UC1_KA_ARCHIVE = Path("/mnt/truenas/archive/UNREAL/preservation-archive/12-conso
 UC1_KA = HOME / ".cache/unrealizer/uc1_karma/Human.ka"
 STOCK_KA = HOME / ".local/share/Steam/steamapps/common/Unreal Tournament 2004/KarmaData/Human.ka"
 PONYTAIL = ["Bip01 Ponytail1"]
+U2_CHARS = HOME / ".local/share/Steam/steamapps/common/Unreal II The Awakening/Meshes/Characters"
 UT3_CHARS = HOME / ".local/share/Steam/steamapps/common/Unreal Tournament 3/UTGame/CookedPC/Characters"
 RAGDOLLS = {
     # UC2: its own RagDolls.ka; UC2 gives Raiden the male (Anubis) ragdoll,
@@ -107,9 +108,9 @@ RAGDOLLS = {
     # its cloth flaps; Xan uses the human male skeleton).
     "UT3KrallSB": (UT3_CHARS / "CH_AnimKrall.upk", "SK_CH_AnimKrall_Male01_Physics", []),
     "XanBossSB": (UT3_CHARS / "CH_AnimHuman.upk", "SK_CH_BaseMale_Physics", []),
-    # Unreal II's own ragdolls are Golem `.gem` files (not decoded yet):
-    # UT2004's own human ragdoll, fitted, until they are.
-    "U2MarineSB": (STOCK_KA, "Male2", []),
+    # Unreal II gave Marines no ragdoll; they share the player's skeleton
+    # (same bones, ArmorAnims), so they get the player's Golem ragdoll.
+    "U2MarineSB": (U2_CHARS / "Player/PlayerRagdoll.gem", "PlayerRagdoll", []),
     # UT99 had no ragdolls: UT2004's own human ragdoll, fitted, plus ponytails.
     "UT99SoldierSB": (STOCK_KA, "Male2", []),
     "UT99PS2MaleSB": (STOCK_KA, "Male2", []),

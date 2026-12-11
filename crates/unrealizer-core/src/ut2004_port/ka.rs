@@ -364,6 +364,331 @@ pub fn from_physics_asset(pa: &crate::assets::ue3::physics::PhysicsAsset) -> Ele
     asset
 }
 
+/// An Unreal II Golem ragdoll (`GemRagdoll` in a `.gem`) as a `.ka` source
+/// asset for the port skeleton `bones` (Karma units at import scale 1).
+///
+/// The object holds `SolidCount` 128-byte solids then `JointCount`
+/// 160-byte joints. Solid `i` belongs to the `i`-th bone of the skeleton
+/// whose name starts like the root's (`Merc *`, renamed `Bip01 *` by the
+/// port; hand points and extra bones have none). Solid: type (0 none,
+/// 1 box, 4 capsule), flags, id, position, rotation (x, y, z, w), scale,
+/// mass, half sizes (capsule: x and y radii, half length along local Z).
+/// Joint: type (3 = hinge), flags, id, position and rotation in the child
+/// solid (hinge axis = rotated X), scale, low / high limit in degrees, two
+/// unused limits, ..., child id and parent id (1-based) at words 27 / 28.
+/// Golem bone-local vectors map to engine bone-local ones as (x, z, y)
+/// (the port's `.psk` holds (x, -z, y), mirrored in Y); that mirror turns
+/// rotation senses round, which cancels Golem's own hinge sign (its knee
+/// rest bend lies outside its limits with the plain right-hand rule).
+pub fn from_golem_ragdoll(raw: &[u8], bones: &[PskBone]) -> Result<Elem, String> {
+    use crate::assets::golem::GolemFile;
+    let file = GolemFile::parse(raw).map_err(|e| e.to_string())?;
+    let obj = file
+        .objects
+        .iter()
+        .find(|o| o.class_name == "GemRagdoll")
+        .ok_or("no GemRagdoll object")?;
+    let d = file.data(obj);
+    let solids = file.prop_u32(obj, "SolidCount").unwrap_or(0) as usize;
+    let joints = file.prop_u32(obj, "JointCount").unwrap_or(0) as usize;
+    if d.len() < solids * 128 + joints * 160 {
+        return Err("GemRagdoll data is shorter than its solids and joints".into());
+    }
+    let word = |b: &[u8], k: usize| i32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap());
+    let flt =
+        |b: &[u8], k: usize| f32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap()) as f64;
+    let prefix = bones
+        .first()
+        .and_then(|b| b.name.split_whitespace().next())
+        .unwrap_or("")
+        .to_string();
+    let sk = Skel::new(bones);
+    let solid_bone: Vec<usize> = (0..bones.len())
+        .filter(|&i| bones[i].name.split_whitespace().next() == Some(prefix.as_str()))
+        .collect();
+    if solid_bone.len() != solids {
+        return Err(format!(
+            "{solids} ragdoll solids but {} `{prefix} *` bones on the port",
+            solid_bone.len()
+        ));
+    }
+    let g2e = |v: [f64; 3]| [v[0], v[2], v[1]];
+    let qrot = |q: [f64; 4], v: [f64; 3]| mv(qmat(q), v);
+    let k = ME_SCALE;
+    let mut asset = Elem::new(
+        "ASSET",
+        &[
+            ("id", "GemRagdoll"),
+            ("graphic", ""),
+            ("scale", "0.02"),
+            ("mass_scale", "1"),
+            ("length_scale", "1"),
+        ],
+    );
+    struct Solid {
+        bone: usize,
+        mass: f64,
+    }
+    let mut shaped: Vec<Solid> = Vec::new();
+    for i in 0..solids {
+        let r = &d[i * 128..(i + 1) * 128];
+        let ty = word(r, 0);
+        if ty == 0 {
+            continue;
+        }
+        let pos = g2e([flt(r, 3), flt(r, 4), flt(r, 5)]);
+        let q = [flt(r, 6), flt(r, 7), flt(r, 8), flt(r, 9)];
+        let half = [flt(r, 14), flt(r, 15), flt(r, 16)];
+        let (ax, ay, az) = (
+            g2e(qrot(q, [1.0, 0.0, 0.0])),
+            g2e(qrot(q, [0.0, 1.0, 0.0])),
+            g2e(qrot(q, [0.0, 0.0, 1.0])),
+        );
+        let name = bones[solid_bone[i]].name.to_ascii_lowercase();
+        // The (x, z, y) map is a mirror: flip one axis to stay right-handed.
+        let tm = |rows: [[f64; 3]; 3]| {
+            let mut v = Vec::new();
+            for a in rows {
+                v.extend([a[0], a[1], a[2], 0.0]);
+            }
+            v.extend([pos[0] * k, pos[1] * k, pos[2] * k, 1.0]);
+            fmt(&v)
+        };
+        let (ty_name, kids, vol, ext) = match ty {
+            4 => {
+                let rad = (half[0] + half[1]) / 2.0 * k;
+                let h = 2.0 * half[2] * k;
+                (
+                    "sphyl",
+                    vec![
+                        Elem::leaf("RADIUS", fmt(&[rad])),
+                        Elem::leaf("HEIGHT", fmt(&[h])),
+                        Elem::leaf("TM", tm([ax, scl(ay, -1.0), az])),
+                    ],
+                    std::f64::consts::PI * rad * rad * (h + 4.0 / 3.0 * rad),
+                    rad + h / 2.0,
+                )
+            }
+            _ => {
+                // Box: Golem half sizes on its X, Y, Z; Karma DIMS are full.
+                let dims = [2.0 * half[0] * k, 2.0 * half[1] * k, 2.0 * half[2] * k];
+                (
+                    "box",
+                    vec![
+                        Elem::leaf("DIMS", fmt(&dims)),
+                        Elem::leaf("TM", tm([ax, scl(ay, -1.0), az])),
+                    ],
+                    dims.iter().product(),
+                    len(dims.map(|v| v / 2.0)),
+                )
+            }
+        };
+        let mut g = Elem::new("GEOMETRY", &[("id", &name)]);
+        let mut p = Elem::new(
+            "PRIMITIVE",
+            &[("id", &format!("{name}_1")), ("type", ty_name)],
+        );
+        p.children = kids;
+        g.children.push(p);
+        asset.children.push(g);
+        let mass = flt(r, 13).max(1e-3);
+        let _ = vol;
+        let mut m = Elem::new(
+            "MODEL",
+            &[
+                ("id", &name),
+                ("type", "dynamics_and_geometry"),
+                ("geometry", &name),
+            ],
+        );
+        let mut dy = Elem::new("DYNAMICS", &[]);
+        dy.children = vec![
+            Elem::leaf("MASS", fmt(&[mass])),
+            Elem::leaf("DENSITY", "1".into()),
+            Elem::leaf("MASS_OFFSET", fmt(&scl(pos, k))),
+            Elem::leaf(
+                "INERTIA",
+                fmt(&[
+                    0.4 * mass * ext * ext,
+                    0.0,
+                    0.0,
+                    0.4 * mass * ext * ext,
+                    0.0,
+                    0.4 * mass * ext * ext,
+                ]),
+            ),
+            Elem::leaf("LIN_DAMP", "0".into()),
+            Elem::leaf("ANG_DAMP", "0".into()),
+            Elem::leaf("FAST_SPIN", "0,1,0".into()),
+            Elem::leaf("USE_FAST_SPIN", "0".into()),
+        ];
+        m.children.push(dy);
+        asset.children.push(m);
+        shaped.push(Solid {
+            bone: solid_bone[i],
+            mass,
+        });
+    }
+    // Shapeless solids between two shaped ones (spine, spine2, clavicles)
+    // stay as bodies without geometry, so every physics bone's parent bone
+    // is physics too (UT2004 folds the body over at a gap).
+    let under = |anc: usize, mut b: usize| {
+        while b != 0 {
+            b = sk.parent[b];
+            if b == anc {
+                return true;
+            }
+        }
+        false
+    };
+    let shaped_bones: Vec<usize> = shaped.iter().map(|s| s.bone).collect();
+    for i in 0..solids {
+        let r = &d[i * 128..(i + 1) * 128];
+        let b = solid_bone[i];
+        if word(r, 0) != 0
+            || !shaped_bones.iter().any(|&s| under(s, b))
+            || !shaped_bones.iter().any(|&s| under(b, s))
+        {
+            continue;
+        }
+        let name = bones[b].name.to_ascii_lowercase();
+        let mass = flt(r, 13).max(1e-3);
+        let ext: f64 = 0.05;
+        let mut m = Elem::new("MODEL", &[("id", &name), ("type", "dynamics_only")]);
+        let mut dy = Elem::new("DYNAMICS", &[]);
+        dy.children = vec![
+            Elem::leaf("MASS", fmt(&[mass])),
+            Elem::leaf("DENSITY", "1".into()),
+            Elem::leaf("MASS_OFFSET", "0,0,0".into()),
+            Elem::leaf(
+                "INERTIA",
+                fmt(&[
+                    0.4 * mass * ext * ext,
+                    0.0,
+                    0.0,
+                    0.4 * mass * ext * ext,
+                    0.0,
+                    0.4 * mass * ext * ext,
+                ]),
+            ),
+            Elem::leaf("LIN_DAMP", "0".into()),
+            Elem::leaf("ANG_DAMP", "0".into()),
+            Elem::leaf("FAST_SPIN", "0,1,0".into()),
+            Elem::leaf("USE_FAST_SPIN", "0".into()),
+        ];
+        m.children.push(dy);
+        asset.children.push(m);
+        shaped.push(Solid { bone: b, mass });
+    }
+    shaped.sort_by_key(|s| s.bone);
+    // Parts touch only the world: U2's capsules overlap their neighbours
+    // (the two thighs, upper arms and chest).
+    for (a, sa) in shaped.iter().enumerate() {
+        for sb in &shaped[..a] {
+            let (n1, n2) = (
+                bones[sa.bone].name.to_ascii_lowercase(),
+                bones[sb.bone].name.to_ascii_lowercase(),
+            );
+            asset
+                .children
+                .push(Elem::new("NO_COLLISION", &[("part1", &n1), ("part2", &n2)]));
+        }
+    }
+    // Masses relative, summing to 1 like UT2004's own ragdolls.
+    let total: f64 = shaped.iter().map(|s| s.mass).sum::<f64>().max(1e-9);
+    for e in asset.children.iter_mut().filter(|e| e.tag == "MODEL") {
+        if let Some(dy) = e.child_mut("DYNAMICS") {
+            for c in dy.children.iter_mut() {
+                if c.tag == "MASS" || c.tag == "INERTIA" {
+                    c.text = fmt(&c.nums().iter().map(|v| v / total).collect::<Vec<_>>());
+                }
+            }
+        }
+    }
+    let is_shaped = |b: usize| shaped.iter().any(|s| s.bone == b);
+    let shaped_parent = |mut b: usize| -> Option<usize> {
+        while b != 0 {
+            b = sk.parent[b];
+            if is_shaped(b) {
+                return Some(b);
+            }
+        }
+        None
+    };
+    for s in &shaped {
+        let id = bones[s.bone].name.to_ascii_lowercase();
+        let mut p = Elem::new("PART", &[("id", &id), ("model", &id)]);
+        if let Some(pb) = shaped_parent(s.bone) {
+            p.set_attr("parent", &bones[pb].name.to_ascii_lowercase());
+        }
+        p.children
+            .push(Elem::leaf("TM", "1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1".into()));
+        asset.children.push(p);
+    }
+    for j in 0..joints {
+        let r = &d[solids * 128 + j * 160..solids * 128 + (j + 1) * 160];
+        let child = word(r, 27) - 1;
+        let Some(&cb) = usize::try_from(child).ok().and_then(|c| solid_bone.get(c)) else {
+            continue;
+        };
+        let Some(pb) = is_shaped(cb).then(|| shaped_parent(cb)).flatten() else {
+            continue;
+        };
+        let (c, pn) = (
+            bones[cb].name.to_ascii_lowercase(),
+            bones[pb].name.to_ascii_lowercase(),
+        );
+        let q = [flt(r, 6), flt(r, 7), flt(r, 8), flt(r, 9)];
+        let pos = scl(g2e([flt(r, 3), flt(r, 4), flt(r, 5)]), k);
+        let axis = g2e(qrot(q, [1.0, 0.0, 0.0]));
+        let orth = g2e(qrot(q, [0.0, 1.0, 0.0]));
+        // Parent side from the skeleton the ragdoll was made for (the port's
+        // own, at import scale 1).
+        let rel = sk.rel(cb, pb);
+        let pos2 = add(scl(sk.offset(cb, pb), k), mv(rel, pos));
+        let mut je = Elem::new("JOINT", &[("id", &c), ("part1", &c), ("part2", &pn)]);
+        let common = |je: &mut Elem| {
+            je.children.extend([
+                Elem::leaf("POS1", fmt(&pos)),
+                Elem::leaf("POS2", fmt(&pos2)),
+                Elem::leaf("PRIMARY_AXIS1", fmt(&axis)),
+                Elem::leaf("PRIMARY_AXIS2", fmt(&mv(rel, axis))),
+                Elem::leaf("ORTHOGONAL_AXIS1", fmt(&orth)),
+                Elem::leaf("ORTHOGONAL_AXIS2", fmt(&mv(rel, orth))),
+            ])
+        };
+        if word(r, 0) == 3 {
+            je.set_attr("type", "hinge");
+            je.children = vec![
+                Elem::leaf("HIGH_LIMIT", fmt(&[flt(r, 14).to_radians()])),
+                Elem::leaf("LOW_LIMIT", fmt(&[flt(r, 13).to_radians()])),
+                Elem::leaf("HIGH_STIFFNESS", "1000".into()),
+                Elem::leaf("LOW_STIFFNESS", "1000".into()),
+                Elem::leaf("LIMITED", "1".into()),
+                Elem::leaf("MOTORIZED", "0".into()),
+                Elem::leaf("DES_VEL", "1".into()),
+                Elem::leaf("MAX_FORCE", "1000".into()),
+            ];
+        } else {
+            je.set_attr("type", "skeletal");
+            je.children = vec![
+                Elem::leaf("CONE_TYPE", "2".into()),
+                Elem::leaf("CONE_HALF_ANGLE_X", fmt(&[0.5])),
+                Elem::leaf("CONE_HALF_ANGLE_Y", fmt(&[0.5])),
+                Elem::leaf("CONE_STIFFNESS", "1000".into()),
+                Elem::leaf("CONE_DAMPING", "1".into()),
+                Elem::leaf("TWIST_TYPE", "2".into()),
+                Elem::leaf("TWIST_HALF_ANGLE", fmt(&[0.3])),
+                Elem::leaf("TWIST_STIFFNESS", "1000".into()),
+                Elem::leaf("TWIST_DAMPING", "1".into()),
+            ];
+        }
+        common(&mut je);
+        asset.children.push(je);
+    }
+    Ok(asset)
+}
+
 /// A reference-skeleton bone as stored in a `.psk` (`VJointPos`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PskBone {

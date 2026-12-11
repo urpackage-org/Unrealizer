@@ -60,6 +60,20 @@ function PostBeginPlay()
     SetTimer(3.0, false);
 }
 
+function string Pose(Pawn P)
+{
+    local vector Pel;
+    Pel = P.GetBoneCoords('Bip01 Pelvis').Origin;
+    if (Pel == vect(0,0,0))
+        return "";
+    return " pose head=" $ (P.GetBoneCoords('Bip01 Head').Origin - Pel)
+        $ " lfoot=" $ (P.GetBoneCoords('Bip01 L Foot').Origin - Pel)
+        $ " rfoot=" $ (P.GetBoneCoords('Bip01 R Foot').Origin - Pel)
+        $ " lhand=" $ (P.GetBoneCoords('Bip01 L Hand').Origin - Pel)
+        $ " lelbow=" $ (P.GetBoneCoords('Bip01 L Forearm').Origin - Pel)
+        $ " lknee=" $ (P.GetBoneCoords('Bip01 L Calf').Origin - Pel);
+}
+
 function string Kids(xPawn P)
 {
     local Actor A;
@@ -169,7 +183,7 @@ function Timer()
         for (i = 0; i < Pawns.Length && ShotOf < 0; i++)
             if (Pawns[i] != None && !Pawns[i].bDeleteMe && Pawns[i].Health > 0)
             {
-                Log("[UFX] DIE who=" $ Targets[i] $ " ragdoll=" $ Pawns[i].RagdollOverride);
+                Log("[UFX] DIE who=" $ Targets[i] $ " ragdoll=" $ Pawns[i].RagdollOverride $ Pose(Pawns[i]));
                 Span[i] = VSize(Pawns[i].GetBoneCoords(Pawns[i].HeadBone).Origin - Pawns[i].GetBoneCoords(Pawns[i].RootBone).Origin);
                 DeathLoc[i] = Pawns[i].Location;
                 ShotOf = i;
@@ -200,7 +214,7 @@ function Timer()
                 $ " ragdoll=" $ (Pawns[i].Physics == PHYS_KarmaRagdoll)
                 $ " span=" $ Span[i] $ " now=" $ VSize(Pawns[i].GetBoneCoords(Pawns[i].HeadBone).Origin - Pawns[i].GetBoneCoords(Pawns[i].RootBone).Origin)
                 $ " moved=" $ VSize(Pawns[i].Location - DeathLoc[i])
-                $ " kids=" $ Kids(Pawns[i]));
+                $ " kids=" $ Kids(Pawns[i]) $ Pose(Pawns[i]));
             PendingShot = "ragdoll_" $ Targets[i];
         }
         Phase++;

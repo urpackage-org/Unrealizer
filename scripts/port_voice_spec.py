@@ -235,6 +235,9 @@ def fx_spec(port: str) -> dict | None:
             if re.match(r"\s*GibGroup\s*=", l) and port != "UC1FemSB":  # Egypt gibs; UC1 mercs gib as stock
                 defaults["GibGroup"] = l.strip()
     setup = [st for st in setup if not NOT_FX.search(st)]
+    # A `local` written mid-function (UnrealScript wants them first).
+    local_decls += [st for st in setup if re.match(r"\s*local\s", st)]
+    setup = [st for st in setup if not re.match(r"\s*local\s", st)]
     text = "\n".join(setup)
     locals_kept = []
     for d in local_decls:

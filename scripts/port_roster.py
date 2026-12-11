@@ -165,6 +165,8 @@ def main() -> int:
         except json.JSONDecodeError:
             res = {}
         entry["ok"] = r.returncode == 0
+        if entry["ok"] and a.ut2004 and a.compile and not (a.ut2004 / "System" / f"{port}.u").exists():
+            entry["ok"], r = False, subprocess.CompletedProcess([], 1, "", "compile failed: see System/UCC.log")
         notes = res.get("notes", [])
         entry["warnings"] = [n for n in notes if n.lower().startswith("warning")]
         entry["ragdoll"] = next((n for n in notes if n.startswith("ragdoll ")), None)

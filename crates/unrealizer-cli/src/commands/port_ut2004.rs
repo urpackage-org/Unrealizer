@@ -14,8 +14,8 @@ use serde::Serialize;
 use unrealizer_core::games::ut2004::compile_package;
 use unrealizer_core::games::{default_steam_roots, detect_installs, Game, GameInstall};
 use unrealizer_core::ut2004_port::{
-    load_port_source, load_uc1_source, load_uc2_source, load_unreal2_source,
-    load_ut3_source_with_head, load_ut99_source, port_bundle_to_ut2004,
+    compare_compiled_to_ir, load_port_source, load_uc1_source, load_uc2_source,
+    load_unreal2_source, load_ut3_source_with_head, load_ut99_source, port_bundle_to_ut2004,
     verify_package_against_install, CheckStatus, PortCalibrationSummary, PortOptions,
     PortVerifyReport,
 };
@@ -140,7 +140,18 @@ pub fn run(
                 &install.root,
                 &[],
             ) {
-                Ok(rep) => (Some(rep), None),
+                Ok(mut rep) => {
+                    match compare_compiled_to_ir(
+                        &outcome.output,
+                        Some(&mesh_name),
+                        &install.root,
+                        &result.character,
+                    ) {
+                        Ok(item) => rep.checks.push(item),
+                        Err(e) => eprintln!("compiled read-back skipped: {e}"),
+                    }
+                    (Some(rep), None)
+                }
                 Err(e) => (None, Some(e.to_string())),
             }
         } else {

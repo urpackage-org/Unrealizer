@@ -43,6 +43,10 @@ pub enum SourceGame {
 pub struct AttachTag {
     pub bone: String,
     pub tag: String,
+    /// Optional `YAW/PITCH/ROLL` (0..255 = 0..360 degrees) of the socket in
+    /// the bone's frame.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rot: Option<(i32, i32, i32)>,
 }
 
 /// Normalized source character ready for shared UT2004 mathematical calibration.
@@ -380,6 +384,7 @@ pub fn load_uc2_source(
             attach_tags.push(AttachTag {
                 bone: lhand_bone.clone(),
                 tag: "bip01 l hand".into(),
+                rot: None,
             });
             notes.push(format!(
                 "bound akimbo socket TAG=\"bip01 l hand\" onto real UC2 bone \"{lhand_bone}\""

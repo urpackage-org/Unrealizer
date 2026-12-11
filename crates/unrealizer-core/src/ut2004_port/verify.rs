@@ -981,13 +981,16 @@ fn check_foot_slide(
 /// resolves its embedded or external `MeshAnimation`, loads stock UT2004
 /// `HumanMaleA.MercMaleD` as live baseline, and runs all geometric, binary
 /// `FMeshMaterial`, and static retail 3369 import checks.
-pub fn verify_package_against_install(
+/// Load a compiled UT2004 character package (mesh plus its animation set,
+/// following an external `MeshAnimation` reference through `Animations/` and
+/// `System/`). Returns the character, the package bytes and the search dirs.
+fn load_compiled_character(
     pkg_path: &Path,
     mesh_name: Option<&str>,
     anim_override: Option<&str>,
     ut2004_root: &Path,
     extra_search_dirs: &[PathBuf],
-) -> Result<PortVerifyReport> {
+) -> Result<(crate::ir::IrCharacter, Vec<u8>, Vec<PathBuf>)> {
     let pkg_bytes = std::fs::read(pkg_path)?;
     let pkg = Package::parse(&pkg_bytes)?;
     let mut character = ue2::read_character_named(&pkg, &pkg_bytes, mesh_name)?;
@@ -1020,6 +1023,95 @@ pub fn verify_package_against_install(
             }
         }
     }
+    Ok((character, pkg_bytes, search_dirs))
+}
+
+/// Read a compiled port back and compare every animation frame with what was
+/// written: per clip, the largest pawn-space joint position error (UU) and
+/// joint orientation error (degrees) over all bones and frames. Catches any
+/// precision `ucc`'s import, `COMPRESS=1` or `ANIM DIGEST` costs.
+pub fn compare_compiled_to_ir(
+    pkg_path: &Path,
+    mesh_name: Option<&str>,
+    ut2004_root: &Path,
+    written: &crate::ir::IrCharacter,
+) -> Result<CheckItem> {
+    let (compiled, _, _) = load_compiled_character(pkg_path, mesh_name, None, ut2004_root, &[])?;
+    let c_rig = Rig::new(&compiled.mesh);
+    let w_rig = Rig::new(&written.mesh);
+    let bones = c_rig.parents.len().min(w_rig.parents.len());
+    let mut per_clip = serde_json::Map::new();
+    let (mut worst_pos, mut worst_deg) = (0.0f32, 0.0f32);
+    let mut worst_clip = String::new();
+    let mut missing = Vec::new();
+    for w in &written.animations {
+        let Some(c) = compiled
+            .animations
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(&w.name))
+        else {
+            missing.push(w.name.clone());
+            continue;
+        };
+        let n = c.num_frames.max(1);
+        let (cl, wl) = ((n - 1) as f32, (w.num_frames.max(1) - 1) as f32);
+        let (mut pos, mut deg) = (0.0f32, 0.0f32);
+        for f in 0..n {
+            let u = if cl > 0.0 { f as f32 / cl } else { 0.0 };
+            let cg = c_rig.globals_at(Some(c), f as f32);
+            let wg = w_rig.globals_at(Some(w), wl * u);
+            for b in 0..bones {
+                pos = pos.max(len(sub(c_rig.bone_pawn(&cg, b), w_rig.bone_pawn(&wg, b))));
+                deg = deg.max(super::pose::qangle_deg(
+                    c_rig.bone_rot_pawn(&cg, b),
+                    w_rig.bone_rot_pawn(&wg, b),
+                ));
+            }
+        }
+        per_clip.insert(
+            w.name.clone(),
+            serde_json::json!({"max_pos_uu": pos, "max_deg": deg, "frames": n, "written_frames": w.num_frames}),
+        );
+        if pos.max(deg * 0.1) > worst_pos.max(worst_deg * 0.1) {
+            worst_clip = w.name.clone();
+        }
+        worst_pos = worst_pos.max(pos);
+        worst_deg = worst_deg.max(deg);
+    }
+    let status = if !missing.is_empty() || worst_pos > 1.0 || worst_deg > 2.0 {
+        CheckStatus::Fail
+    } else if worst_pos > 0.5 || worst_deg > 1.0 {
+        // Below this is ucc's own key rounding (measured 0.07-0.22 UU and
+        // 0.09-0.38 deg on the 11-port matrix): invisible in game.
+        CheckStatus::Warn
+    } else {
+        CheckStatus::Pass
+    };
+    Ok(CheckItem {
+        name: "compiled_roundtrip".into(),
+        status,
+        summary: format!(
+            "compiled vs written: max joint {worst_pos:.3} UU, {worst_deg:.3} deg (worst {worst_clip}); {} clip(s) missing",
+            missing.len()
+        ),
+        details: serde_json::json!({"clips": per_clip, "missing": missing}),
+    })
+}
+
+pub fn verify_package_against_install(
+    pkg_path: &Path,
+    mesh_name: Option<&str>,
+    anim_override: Option<&str>,
+    ut2004_root: &Path,
+    extra_search_dirs: &[PathBuf],
+) -> Result<PortVerifyReport> {
+    let (character, pkg_bytes, search_dirs) = load_compiled_character(
+        pkg_path,
+        mesh_name,
+        anim_override,
+        ut2004_root,
+        extra_search_dirs,
+    )?;
 
     // Pick best-matching stock archetype from the UT2004 install by shared bone
     // names, sex/species hint, and closest idle height.

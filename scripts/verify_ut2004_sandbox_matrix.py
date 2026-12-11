@@ -32,12 +32,116 @@ PROBE_UC_TEMPLATE = r"""class UnrealizerPortProbe extends Mutator;
 
 var string Targets[16];
 var int TargetCount;
+var string StockMeshes[8];
+var int StockCount;
 var bool bRan;
+var bool bSockPhase;
+var array<xPawn> SockPawns;
+var array<string> SockWho;
+var string Verdict;
 
 function PostBeginPlay()
 {
     Super.PostBeginPlay();
     SetTimer(0.5, false);
+}
+
+// Attach points UT2004 gameplay asks for by name: the gun (righthand), the
+// off-hand gun, and the hit/gib/effect points. Logs whether AttachToBone
+// finds each one and its bone frame in pawn space at Idle_Rifle frame 0.
+// Hold a pawn still in Idle_Rifle frame 0 (no physics, movement or torso
+// twist animation) so its skeleton is measured a tick later.
+function PoseForSockets(xPawn P, string Who)
+{
+    P.SetPhysics(PHYS_None);
+    // Held pawns must not block the next spawn at the same spot.
+    P.SetCollision(false, false, false);
+    P.bPhysicsAnimUpdate = false;
+    P.bDoTorsoTwist = false;
+    P.AnimBlendToAlpha(1, 0.0, 0.0);
+    P.PlayAnim('Idle_Rifle', 1.0, 0.0);
+    P.FreezeAnimAt(0.0);
+    SockPawns[SockPawns.Length] = P;
+    SockWho[SockWho.Length] = Who;
+}
+
+function LogSockets(xPawn P, string Who)
+{
+    local array<name> Tags;
+    local int k;
+    local Actor A;
+    local bool bOk;
+    local coords C;
+    local vector O, X, Y, Z, AO, AX, AY, AZ;
+
+    Tags[0] = 'righthand'; Tags[1] = 'bip01 l hand'; Tags[2] = 'head'; Tags[3] = 'spine';
+    Tags[4] = 'lthigh'; Tags[5] = 'rthigh'; Tags[6] = 'lfarm'; Tags[7] = 'rfarm';
+    Tags[8] = 'lfoot'; Tags[9] = 'rfoot'; Tags[10] = 'lshoulder'; Tags[11] = 'rshoulder';
+    for (k = 0; k < Tags.Length; k++)
+    {
+        A = Spawn(class'UnrealizerSockMarker',,, P.Location);
+        bOk = A != None && P.AttachToBone(A, Tags[k]);
+        C = P.GetBoneCoords(Tags[k]);
+        O = (C.Origin - P.Location) << P.Rotation;
+        X = C.XAxis << P.Rotation;
+        Y = C.YAxis << P.Rotation;
+        Z = C.ZAxis << P.Rotation;
+        if (bOk)
+        {
+            GetAxes(A.Rotation, AX, AY, AZ);
+            AX = AX << P.Rotation;
+            AY = AY << P.Rotation;
+            AZ = AZ << P.Rotation;
+            AO = (A.Location - P.Location) << P.Rotation;
+            Log("[UPORT_SOCKA] who=" $ Who $ " tag=" $ Tags[k]
+                $ " O=(" $ AO.X $ "," $ AO.Y $ "," $ AO.Z $ ")"
+                $ " X=(" $ AX.X $ "," $ AX.Y $ "," $ AX.Z $ ")"
+                $ " Y=(" $ AY.X $ "," $ AY.Y $ "," $ AY.Z $ ")"
+                $ " Z=(" $ AZ.X $ "," $ AZ.Y $ "," $ AZ.Z $ ")");
+        }
+        Log("[UPORT_SOCK] who=" $ Who $ " tag=" $ Tags[k] $ " attach=" $ bOk
+            $ " O=(" $ O.X $ "," $ O.Y $ "," $ O.Z $ ")"
+            $ " X=(" $ X.X $ "," $ X.Y $ "," $ X.Z $ ")"
+            $ " Y=(" $ Y.X $ "," $ Y.Y $ "," $ Y.Z $ ")"
+            $ " Z=(" $ Z.X $ "," $ Z.Y $ "," $ Z.Z $ ")");
+        if (A != None)
+        {
+            if (bOk)
+                P.DetachFromBone(A);
+            A.Destroy();
+        }
+    }
+}
+
+// Bone frames of the stock Biped bones, to find which bone each tag uses.
+function LogBones(xPawn P, string Who)
+{
+    local array<name> B;
+    local int k;
+    local coords C;
+    local vector O, X, Y, Z;
+
+    B[0] = 'Bip01 Head'; B[1] = 'Bip01 Neck'; B[2] = 'Bip01 Spine'; B[3] = 'Bip01 Spine1';
+    B[4] = 'Bip01 Spine2'; B[5] = 'Bip01 Pelvis'; B[6] = 'Bip01 L Thigh'; B[7] = 'Bip01 R Thigh';
+    B[8] = 'Bip01 L Calf'; B[9] = 'Bip01 R Calf'; B[10] = 'Bip01 L Foot'; B[11] = 'Bip01 R Foot';
+    B[12] = 'Bip01 L UpperArm'; B[13] = 'Bip01 R UpperArm'; B[14] = 'Bip01 L Forearm'; B[15] = 'Bip01 R Forearm';
+    B[16] = 'Bip01 L Clavicle'; B[17] = 'Bip01 R Clavicle'; B[18] = 'Bip01 R Hand'; B[19] = 'Bip01 L Hand';
+    B[20] = 'Bone_weapon'; B[21] = 'Bip01 L Toe0'; B[22] = 'Bip01 R Toe0'; B[23] = 'Bip01';
+    B[24] = 'Bip01 Spine3'; B[25] = 'Bip01 Head1'; B[26] = 'Bone_weapon2';
+    B[27] = 'ut_righthand'; B[28] = 'ut_head'; B[29] = 'ut_lfoot'; B[30] = 'ut_rfoot';
+    for (k = 0; k < B.Length; k++)
+    {
+        C = P.GetBoneCoords(B[k]);
+        O = (C.Origin - P.Location) << P.Rotation;
+        X = C.XAxis << P.Rotation;
+        Y = C.YAxis << P.Rotation;
+        Z = C.ZAxis << P.Rotation;
+        Log("[UPORT_BONE] who=" $ Who $ " bone=" $ B[k]
+            $ " O=(" $ O.X $ "," $ O.Y $ "," $ O.Z $ ")"
+            $ " X=(" $ X.X $ "," $ X.Y $ "," $ X.Z $ ")"
+            $ " Y=(" $ Y.X $ "," $ Y.Y $ "," $ Y.Z $ ")"
+            $ " Z=(" $ Z.X $ "," $ Z.Y $ "," $ Z.Z $ ")");
+    }
 }
 
 function Timer()
@@ -55,6 +159,20 @@ function Timer()
     local vector SpawnLoc;
     local rotator SpawnRot;
 
+    if (bSockPhase)
+    {
+        for (i = 0; i < SockPawns.Length; i++)
+        {
+            if (SockPawns[i] == None)
+                continue;
+            LogSockets(SockPawns[i], SockWho[i]);
+            LogBones(SockPawns[i], SockWho[i]);
+            SockPawns[i].Destroy();
+        }
+        Log(Verdict);
+        ConsoleCommand("exit");
+        return;
+    }
     if (bRan)
         return;
     bRan = true;
@@ -177,16 +295,39 @@ function Timer()
             $ " mesh=" $ R.MeshName
             $ " skins=" $ P.Skins.Length
             $ " idle=1 runf=1 veh=1 teams=4 teamface=" $ R.TeamFace);
-        P.Destroy();
+        PoseForSockets(P, Targets[i]);
         Passed++;
     }
 
-    if (Failed == 0 && Passed == TargetCount)
-        Log("[UPORT_SOAK] VERDICT=PASS passed=" $ Passed $ "/" $ TargetCount);
-    else
-        Log("[UPORT_SOAK] VERDICT=FAIL passed=" $ Passed $ "/" $ TargetCount $ " failed=" $ Failed);
+    // Stock reference pawns, for the same socket readout.
+    for (i = 0; i < StockCount; i++)
+    {
+        for (j = 0; j < Recs.Length; j++)
+        {
+            if (Recs[j].MeshName ~= StockMeshes[i])
+            {
+                P = Spawn(class'xPawn',,, SpawnLoc + vect(0, 0, 20) + vect(0, 80, 0) * (i + 1), SpawnRot);
+                if (P == None)
+                    P = Spawn(class'xPawn',,, SpawnLoc + vect(0, 0, 64), SpawnRot);
+                if (P != None)
+                {
+                    P.Setup(Recs[j], true);
+                    PoseForSockets(P, "stock:" $ StockMeshes[i]);
+                }
+                break;
+            }
+        }
+    }
 
-    ConsoleCommand("exit");
+    if (Failed == 0 && Passed == TargetCount)
+        Verdict = "[UPORT_SOAK] VERDICT=PASS passed=" $ Passed $ "/" $ TargetCount;
+    else
+        Verdict = "[UPORT_SOAK] VERDICT=FAIL passed=" $ Passed $ "/" $ TargetCount $ " failed=" $ Failed;
+
+    // Measure the attach points a few ticks later, once the held poses are
+    // in the skeletons.
+    bSockPhase = true;
+    SetTimer(0.3, false);
 }
 
 defaultproperties
@@ -506,13 +647,35 @@ def render_contact_sheet(
     return sheet_path
 
 
-def run_engine_soak(sandbox: Path, display_names: list[str]) -> dict[str, Any]:
+SOCK_MARKER_UC = """class UnrealizerSockMarker extends Actor;
+
+defaultproperties
+{
+    DrawType=DT_None
+    bHidden=true
+    bHardAttach=true
+    bCollideActors=false
+    bBlockActors=false
+    bBlockPlayers=false
+    RemoteRole=ROLE_None
+}
+"""
+
+
+def run_engine_soak(
+    sandbox: Path, display_names: list[str], stock_meshes: list[str] | None = None
+) -> dict[str, Any]:
     probe_dir = sandbox / "UnrealizerPortProbe/Classes"
     probe_dir.mkdir(parents=True, exist_ok=True)
+    (probe_dir / "UnrealizerSockMarker.uc").write_text(SOCK_MARKER_UC, encoding="utf-8")
 
     defaults = [f'    TargetCount={len(display_names)}']
     for i, nm in enumerate(display_names):
         defaults.append(f'    Targets({i})="{nm}"')
+    stock_meshes = sorted(set(m for m in (stock_meshes or []) if m))[:8]
+    defaults.append(f"    StockCount={len(stock_meshes)}")
+    for i, m in enumerate(stock_meshes):
+        defaults.append(f'    StockMeshes({i})="{m}"')
     uc = PROBE_UC_TEMPLATE.replace("__TARGET_DEFAULTS__", "\n".join(defaults))
     (probe_dir / "UnrealizerPortProbe.uc").write_text(uc, encoding="utf-8")
 
@@ -538,7 +701,9 @@ def run_engine_soak(sandbox: Path, display_names: list[str]) -> dict[str, Any]:
     env = os.environ.copy()
     env.setdefault("WINEDEBUG", "-all")
 
-    # 1. Compile the probe mutator inside the sandbox.
+    # 1. Compile the probe mutator inside the sandbox (fresh: ucc make skips
+    # packages whose .u already exists).
+    (sandbox / "System/UnrealizerPortProbe.u").unlink(missing_ok=True)
     mk = subprocess.run(
         ["wine", "UCC.exe", "make"],
         cwd=sandbox / "System",
@@ -595,6 +760,11 @@ def run_engine_soak(sandbox: Path, display_names: list[str]) -> dict[str, Any]:
         "passes": passes,
         "fails": fails,
         "bad_log_lines": bad_log_lines,
+        "sockets": [l.split("[UPORT_SOCK] ", 1)[1].strip() for l in log_text.splitlines() if "[UPORT_SOCK] " in l],
+        "socket_attachments": [
+            l.split("[UPORT_SOCKA] ", 1)[1].strip() for l in log_text.splitlines() if "[UPORT_SOCKA] " in l
+        ],
+        "stock_bones": [l.split("[UPORT_BONE] ", 1)[1].strip() for l in log_text.splitlines() if "[UPORT_BONE] " in l],
         "soak_log_tail": log_text.splitlines()[-25:],
     }
 
@@ -650,7 +820,26 @@ def main() -> int:
         action="store_true",
         help="Run only the --cases-json cases (skip the built-in matrix)",
     )
+    ap.add_argument(
+        "--soak-only",
+        action="store_true",
+        help="Re-run only the live soak on the kept sandbox, using the cases in the last matrix_report.json",
+    )
     args = ap.parse_args()
+
+    if args.soak_only:
+        report_path = args.render_out / "matrix_report.json"
+        summary = json.loads(report_path.read_text(encoding="utf-8"))
+        soak = run_engine_soak(
+            args.sandbox,
+            [c["display_name"] for c in summary["cases"]],
+            [c.get("stock_baseline") for c in summary["cases"]],
+        )
+        summary["engine_soak"] = soak
+        report_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        print(f"      {soak['verdict']}")
+        print(f"Report saved -> {report_path}")
+        return 0 if "VERDICT=PASS" in soak["verdict"] else 1
 
     bin_path = find_unrealizer_bin(args.bin)
     cases = [] if args.only_extra else default_cases()
@@ -692,7 +881,11 @@ def main() -> int:
         print(f"      Contact sheet saved -> {sheet}")
 
         print("[3/3] Running live retail-3369 UT2004 engine soak test...", flush=True)
-        soak = run_engine_soak(args.sandbox, display_names)
+        soak = run_engine_soak(
+            args.sandbox,
+            display_names,
+            [c.get("stock_baseline") for c in summary["cases"]],
+        )
         summary["engine_soak"] = soak
         for line in soak["passes"]:
             print(f"      {line}")

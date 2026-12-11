@@ -27,17 +27,17 @@ use super::calibrate::{
     solve_weapon_and_akimbo_basis, QuatAuditReport, ScaleFloorSolution, WeaponBasisSolution,
 };
 use super::motion::{
-    align_vehicle_seat, align_weapon_hold, detect_footstep_notifies, match_locomotion_gait_rate,
-    match_stock_floor_track, planted_foot_speed, retarget_stock_clip, retime_sequence,
-    seat_pelvis_height, smooth_upper_body_sequence, synthesize_hit_flinch,
+    add_stock_sockets, align_vehicle_seat, align_weapon_hold, detect_footstep_notifies,
+    match_locomotion_gait_rate, match_stock_floor_track, planted_foot_speed, retarget_stock_clip,
+    retime_sequence, seat_pelvis_height, smooth_upper_body_sequence, synthesize_hit_flinch,
     synthesize_vehicle_driving,
 };
 use super::pose::{bounds, floor_z, Rig};
 use super::team::{resolve_team_skin, TeamSkinReport, TextureSearch};
 use super::upl::{audit_upl, parse_upl, UplAudit};
 use super::verify::{
-    guess_female, pick_stock_archetype, same_rig_family, verify_character_against_stock,
-    CheckStatus, PortVerifyReport, VerifyThresholds,
+    find_joint, guess_female, pick_stock_archetype, same_rig_family,
+    verify_character_against_stock, CheckStatus, PortVerifyReport, VerifyThresholds,
 };
 
 #[derive(Debug, Clone)]
@@ -120,6 +120,9 @@ pub struct PortCalibrationSummary {
 pub struct PortOutput {
     pub summary: PortCalibrationSummary,
     pub files: HashMap<PathBuf, Vec<u8>>,
+    /// The final calibrated character the files were written from (for the
+    /// compiled read-back check).
+    pub character: crate::ir::IrCharacter,
 }
 
 /// Upper-body weapon-stance clips re-gripped by `align_weapon_hold`.
@@ -841,16 +844,33 @@ pub fn port_bundle_to_ut2004(
             let mesh_snap = bundle.closure.character.mesh.clone();
             let subj_rig = Rig::new(&mesh_snap);
             let stock_rig = Rig::new(&stock_ch.mesh);
-            let idle_h = |rig: &Rig<'_>, anims: &[crate::ir::IrAnimSequence]| {
-                let idle = anims
-                    .iter()
-                    .find(|a| a.name.eq_ignore_ascii_case("Idle_Rest"));
-                let pts = rig.skin_pawn(&rig.globals_at(idle, 0.0), 1);
-                let (lo, hi) = bounds(&pts);
-                (hi[2] - lo[2]).max(1.0)
-            };
             let subj_h = idle_h(&subj_rig, &bundle.closure.character.animations);
             let stock_h = idle_h(&stock_rig, &stock_ch.animations);
+            // Shared gun-hand reference: Idle_Rifle frame 0 on both rigs.
+            let hand_ref = match (
+                find_joint(&subj_rig, "rhand"),
+                find_joint(&stock_rig, "rhand"),
+            ) {
+                (Some(sh), Some(rh)) => {
+                    let idle = |anims: &[crate::ir::IrAnimSequence]| {
+                        anims
+                            .iter()
+                            .find(|a| a.name.eq_ignore_ascii_case("Idle_Rifle"))
+                            .cloned()
+                    };
+                    match (
+                        idle(&bundle.closure.character.animations),
+                        idle(&stock_ch.animations),
+                    ) {
+                        (Some(si), Some(ri)) => Some((
+                            subj_rig.bone_rot_pawn(&subj_rig.globals_at(Some(&si), 0.0), sh),
+                            stock_rig.bone_rot_pawn(&stock_rig.globals_at(Some(&ri), 0.0), rh),
+                        )),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
             let mut aligned = Vec::new();
             for clip in WEAPON_HOLD_CLIPS {
                 let Some(stock_seq) = stock_ch
@@ -870,9 +890,9 @@ pub fn port_bundle_to_ut2004(
                     continue;
                 };
                 let seq = &bundle.closure.character.animations[idx];
-                if let Some(new_seq) =
-                    align_weapon_hold(&subj_rig, seq, subj_h, &stock_rig, stock_seq, stock_h)
-                {
+                if let Some(new_seq) = align_weapon_hold(
+                    &subj_rig, seq, subj_h, &stock_rig, stock_seq, stock_h, hand_ref,
+                ) {
                     aligned.push((idx, new_seq));
                 }
             }
@@ -1044,6 +1064,47 @@ pub fn port_bundle_to_ut2004(
             "PlayerPictures.cMercMaleAD".into()
         });
     }
+    // 5g. Gameplay attach points: every tag UT2004 script asks for
+    // (`righthand` for the third-person gun, `head` for headshots, gib and
+    // blood spots) on a helper bone matching stock's frame.
+    if !uses_stock_anim_link {
+        if let Some((_, ref stock_ch)) = stock_match {
+            let stock_mesh = stock_ch.mesh.clone();
+            let stock_rig = Rig::new(&stock_mesh);
+            let stock_idle = stock_ch
+                .animations
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case("Idle_Rifle"));
+            if let Some(stock_idle) = stock_idle {
+                let subj_h = {
+                    let m = bundle.closure.character.mesh.clone();
+                    idle_h(&Rig::new(&m), &bundle.closure.character.animations)
+                };
+                let stock_h = idle_h(&stock_rig, &stock_ch.animations);
+                let sockets = add_stock_sockets(
+                    &mut bundle.closure.character,
+                    &stock_rig,
+                    stock_idle,
+                    subj_h,
+                    stock_h,
+                );
+                if !sockets.is_empty() {
+                    notes.push(format!(
+                        "added the stock UT2004 attach points {} (gun, headshot, gib and effect spots)",
+                        sockets.iter().map(|s| s.tag.as_str()).collect::<Vec<_>>().join(", ")
+                    ));
+                }
+                for s in sockets {
+                    bundle.attach_tags.push(AttachTag {
+                        bone: s.bone,
+                        tag: s.tag,
+                        rot: s.rot,
+                    });
+                }
+            }
+        }
+    }
+
     // Team skins for every skinned slot; the writer keeps the first two.
     let mut team_paths = opts.team_search_paths.clone();
     if let Some(root) = opts.ut2004_root.as_deref() {
@@ -1096,8 +1157,12 @@ pub fn port_bundle_to_ut2004(
             for tag in &bundle.attach_tags {
                 let _ = writeln!(
                     attach_block,
-                    "#exec MESH ATTACHNAME MESH={mesh_name} BONE=\"{}\" TAG=\"{}\"",
-                    tag.bone, tag.tag
+                    "#exec MESH ATTACHNAME MESH={mesh_name} BONE=\"{}\" TAG=\"{}\"{}",
+                    tag.bone,
+                    tag.tag,
+                    tag.rot
+                        .map(|(y, p, r)| format!(" YAW={y} PITCH={p} ROLL={r} X=0 Y=0 Z=0"))
+                        .unwrap_or_default()
                 );
             }
             let updated = if let Some(pos) = uc_text.find("#exec MESH MODELIMPORT") {
@@ -1183,7 +1248,11 @@ pub fn port_bundle_to_ut2004(
         files.insert(PathBuf::from("port_report.json"), json_bytes);
     }
 
-    Ok(PortOutput { summary, files })
+    Ok(PortOutput {
+        summary,
+        files,
+        character: bundle.closure.character,
+    })
 }
 
 fn load_stock_upl_names(ut2004_root: &Path) -> HashSet<String> {
@@ -1201,4 +1270,14 @@ fn load_stock_upl_names(ut2004_root: &Path) -> HashSet<String> {
         }
     }
     names
+}
+
+/// Standing height (UU) of a rig at Idle_Rest frame 0 (bind pose if absent).
+fn idle_h(rig: &Rig<'_>, anims: &[crate::ir::IrAnimSequence]) -> f32 {
+    let idle = anims
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("Idle_Rest"));
+    let pts = rig.skin_pawn(&rig.globals_at(idle, 0.0), 1);
+    let (lo, hi) = bounds(&pts);
+    (hi[2] - lo[2]).max(1.0)
 }

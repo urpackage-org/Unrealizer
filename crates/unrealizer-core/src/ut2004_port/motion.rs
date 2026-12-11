@@ -451,7 +451,9 @@ pub fn synthesize_vehicle_driving(
 /// distance to stock's knee and foot; each hand lands on stock's grip with the
 /// elbow bent toward stock's elbow. On hunched rigs (head ahead of the
 /// shoulders) a hand is only pushed forward far enough to clear the snout.
-/// Pelvis, spine and head keep the subject clip.
+/// The pelvis may tilt (up to 12 degrees pitch, 6 roll) when that brings
+/// the knees and feet closer to stock's; spine, chest and head keep the
+/// subject clip's orientation.
 pub fn align_vehicle_seat(
     subject_rig: &Rig<'_>,
     seq: &IrAnimSequence,
@@ -493,77 +495,99 @@ pub fn align_vehicle_seat(
             Some(add(pc, scale(sub(stock_rig.bone_pawn(&rg, rb), r_pc), k)))
         };
 
-        // Legs: search knee directions between "thigh points at stock's knee"
-        // and "foot exactly on stock's foot"; keep the lowest knee + foot error.
-        for (knee_role, foot_role) in [("rknee", "rfoot"), ("lknee", "lfoot")] {
-            let (Some((u, m, e)), Some(kt), Some(ft)) = (
-                limb_chain(subject_rig, knee_role, foot_role),
-                target(knee_role),
-                target(foot_role),
-            ) else {
-                continue;
-            };
-            let g = fk(&subject_rig.parents, &locals);
-            let h = subject_rig.bone_pawn(&g, u);
-            // Digitigrade legs (UT3 Krall) have a hock between knee and foot:
-            // aim the thigh straight at stock's knee, then bend knee and hock
-            // so the foot lands exactly on stock's foot.
-            if let Some(hock) = leg_hock(subject_rig, &g, m, e) {
-                let r = qswing(sub(subject_rig.bone_pawn(&g, m), h), sub(kt, h));
-                let w = qnorm(qmul(r, subject_rig.bone_rot_pawn(&g, u)));
-                locals[u].0 = pawn_orient_to_local_ue2(subject_rig, &g, u, w);
-                let g = fk(&subject_rig.parents, &locals);
-                let kn = subject_rig.bone_pawn(&g, m);
-                let pole = sub(
-                    subject_rig.bone_pawn(&g, hock),
-                    scale(add(kn, subject_rig.bone_pawn(&g, e)), 0.5),
-                );
-                solve_two_bone_ik_opts(subject_rig, &mut locals, m, hock, e, ft, pole, true);
-                any = true;
-                continue;
-            }
-            let l1 = len(sub(subject_rig.bone_pawn(&g, m), h));
-            let l2 = len(sub(
-                subject_rig.bone_pawn(&g, e),
-                subject_rig.bone_pawn(&g, m),
-            ));
-            if l1 < 1e-3 || l2 < 1e-3 {
-                continue;
-            }
-            // Knee when the foot is solved exactly onto `ft` (pole = stock knee).
-            let mut probe = locals.clone();
-            let pole = sub(kt, scale(add(h, ft), 0.5));
-            solve_two_bone_ik_opts(subject_rig, &mut probe, u, m, e, ft, pole, true);
-            let gp = fk(&subject_rig.parents, &probe);
-            let kb = subject_rig.bone_pawn(&gp, m);
-            let (Some(da), Some(db)) = (normalize(sub(kt, h)), normalize(sub(kb, h))) else {
-                continue;
-            };
-            let mut best: Option<(f32, V3, V3)> = None;
-            for i in 0..=20 {
-                let t = i as f32 / 20.0;
-                let Some(dir) = normalize(add(scale(da, 1.0 - t), scale(db, t))) else {
+        let leg_roles = [("rknee", "rfoot"), ("lknee", "lfoot")];
+        let solve_legs = |locals: &mut Vec<(Q, V3)>| -> bool {
+            let mut hit = false;
+            // Legs: search knee directions between "thigh points at stock's knee"
+            // and "foot exactly on stock's foot"; keep the lowest knee + foot error.
+            for (knee_role, foot_role) in [("rknee", "rfoot"), ("lknee", "lfoot")] {
+                let (Some((u, m, e)), Some(kt), Some(ft)) = (
+                    limb_chain(subject_rig, knee_role, foot_role),
+                    target(knee_role),
+                    target(foot_role),
+                ) else {
                     continue;
                 };
-                let kn = add(h, scale(dir, l1));
-                let Some(sd) = normalize(sub(ft, kn)) else {
+                let g = fk(&subject_rig.parents, locals);
+                let h = subject_rig.bone_pawn(&g, u);
+                // Digitigrade legs (UT3 Krall) have a hock between knee and foot:
+                // aim the thigh straight at stock's knee, then bend knee and hock
+                // so the foot lands exactly on stock's foot.
+                if let Some(hock) = leg_hock(subject_rig, &g, m, e) {
+                    let r = qswing(sub(subject_rig.bone_pawn(&g, m), h), sub(kt, h));
+                    let w = qnorm(qmul(r, subject_rig.bone_rot_pawn(&g, u)));
+                    locals[u].0 = pawn_orient_to_local_ue2(subject_rig, &g, u, w);
+                    let g = fk(&subject_rig.parents, locals);
+                    let kn = subject_rig.bone_pawn(&g, m);
+                    let pole = sub(
+                        subject_rig.bone_pawn(&g, hock),
+                        scale(add(kn, subject_rig.bone_pawn(&g, e)), 0.5),
+                    );
+                    solve_two_bone_ik_opts(subject_rig, locals, m, hock, e, ft, pole, true);
+                    hit = true;
+                    continue;
+                }
+                let l1 = len(sub(subject_rig.bone_pawn(&g, m), h));
+                let l2 = len(sub(
+                    subject_rig.bone_pawn(&g, e),
+                    subject_rig.bone_pawn(&g, m),
+                ));
+                if l1 < 1e-3 || l2 < 1e-3 {
+                    continue;
+                }
+                // Knee when the foot is solved exactly onto `ft` (pole = stock knee).
+                let mut probe = locals.clone();
+                let pole = sub(kt, scale(add(h, ft), 0.5));
+                solve_two_bone_ik_opts(subject_rig, &mut probe, u, m, e, ft, pole, true);
+                let gp = fk(&subject_rig.parents, &probe);
+                let kb = subject_rig.bone_pawn(&gp, m);
+                let (Some(da), Some(db)) = (normalize(sub(kt, h)), normalize(sub(kb, h))) else {
                     continue;
                 };
-                let fo = add(kn, scale(sd, l2));
-                let cost = len(sub(kn, kt)) + len(sub(fo, ft));
-                if best.is_none_or(|b| cost < b.0) {
-                    best = Some((cost, kn, fo));
+                let mut best: Option<(f32, V3, V3)> = None;
+                for i in 0..=20 {
+                    let t = i as f32 / 20.0;
+                    let Some(dir) = normalize(add(scale(da, 1.0 - t), scale(db, t))) else {
+                        continue;
+                    };
+                    let kn = add(h, scale(dir, l1));
+                    let Some(sd) = normalize(sub(ft, kn)) else {
+                        continue;
+                    };
+                    let fo = add(kn, scale(sd, l2));
+                    let cost = len(sub(kn, kt)) + len(sub(fo, ft));
+                    if best.is_none_or(|b| cost < b.0) {
+                        best = Some((cost, kn, fo));
+                    }
+                }
+                if let Some((_, kn, fo)) = best {
+                    let pole = sub(kn, scale(add(h, fo), 0.5));
+                    solve_two_bone_ik_opts(subject_rig, locals, u, m, e, fo, pole, true);
+                    hit = true;
                 }
             }
-            if let Some((_, kn, fo)) = best {
-                let pole = sub(kn, scale(add(h, fo), 0.5));
-                solve_two_bone_ik_opts(subject_rig, &mut locals, u, m, e, fo, pole, true);
-                any = true;
+            hit
+        };
+        // Summed knee + foot distance to stock's (pelvis-relative, scaled).
+        let leg_cost = |locals: &Vec<(Q, V3)>| -> f32 {
+            let g = fk(&subject_rig.parents, locals);
+            let mut c = 0.0;
+            for (knee_role, foot_role) in leg_roles {
+                if let (Some((_, m, e)), Some(kt), Some(ft)) = (
+                    limb_chain(subject_rig, knee_role, foot_role),
+                    target(knee_role),
+                    target(foot_role),
+                ) {
+                    c += len(sub(subject_rig.bone_pawn(&g, m), kt))
+                        + len(sub(subject_rig.bone_pawn(&g, e), ft));
+                }
             }
-        }
-
-        // Arms: hands on stock's grip, elbows bent toward stock's elbows.
-        let g = fk(&subject_rig.parents, &locals);
+            c
+        };
+        // Whole body: tilt the pelvis (pitch about the side axis, roll about
+        // forward) so the hips sit where stock's legs can reach on this rig's
+        // own bone lengths; the spine keeps its pawn orientation, so chest,
+        // arms and head do not move with it. The untilted pose wins ties.
         let fwd = match (target("lfoot"), target("rfoot")) {
             (Some(a), Some(b)) => {
                 let d = sub(scale(add(a, b), 0.5), pc);
@@ -571,6 +595,43 @@ pub fn align_vehicle_seat(
             }
             _ => [1.0, 0.0, 0.0],
         };
+        let side = normalize(cross([0.0, 0.0, 1.0], fwd)).unwrap_or([0.0, 1.0, 0.0]);
+        let base = locals.clone();
+        let p_rot0 = subject_rig.bone_rot_pawn(&g, s_pelvis);
+        let spine = find_joint(subject_rig, "head")
+            .and_then(|h| chain_between(subject_rig, s_pelvis, h))
+            .and_then(|c| c.first().copied())
+            .filter(|&b| subject_rig.parents[b] == s_pelvis as i32);
+        let spine_rot0 = spine.map(|b| subject_rig.bone_rot_pawn(&g, b));
+        let mut best: Option<(f32, Vec<(Q, V3)>)> = None;
+        let mut legs_hit = false;
+        for (pitch, roll) in std::iter::once((0.0f32, 0.0f32)).chain(
+            (-8..=8)
+                .flat_map(|p| (-2..=2).map(move |r| (p as f32 * 1.5, r as f32 * 3.0)))
+                .filter(|&(p, r)| p != 0.0 || r != 0.0),
+        ) {
+            let mut l = base.clone();
+            if pitch != 0.0 || roll != 0.0 {
+                let delta = qmul(q_axis_deg(side, pitch), q_axis_deg(fwd, roll));
+                apply_orient_delta(subject_rig, &mut l, s_pelvis, p_rot0, delta);
+                if let (Some(b), Some(r0)) = (spine, spine_rot0) {
+                    let g = fk(&subject_rig.parents, &l);
+                    l[b].0 = pawn_orient_to_local_ue2(subject_rig, &g, b, r0);
+                }
+            }
+            legs_hit |= solve_legs(&mut l);
+            let c = leg_cost(&l);
+            if best.as_ref().is_none_or(|b| c < b.0 - 1e-3) {
+                best = Some((c, l));
+            }
+        }
+        if let Some((_, l)) = best {
+            locals = l;
+        }
+        any |= legs_hit;
+
+        // Arms: hands on stock's grip, elbows bent toward stock's elbows.
+        let g = fk(&subject_rig.parents, &locals);
         let head_fwd = find_joint(subject_rig, "head")
             .map(|hb| dot(sub(subject_rig.bone_pawn(&g, hb), pc), fwd));
         for (elbow_role, hand_role) in [("relbow", "rhand"), ("lelbow", "lhand")] {
@@ -612,6 +673,13 @@ pub fn align_vehicle_seat(
     })
 }
 
+/// Rotation of `deg` degrees about unit `axis`.
+fn q_axis_deg(axis: V3, deg: f32) -> Q {
+    let h = deg.to_radians() * 0.5;
+    let s = h.sin();
+    [axis[0] * s, axis[1] * s, axis[2] * s, h.cos()]
+}
+
 /// The hock of a digitigrade leg: the bone between `knee` and `foot` farthest
 /// from the knee-foot line, if it bends the leg by more than 1 UU.
 fn leg_hock(rig: &Rig<'_>, g: &[Xf], knee: usize, foot: usize) -> Option<usize> {
@@ -642,6 +710,22 @@ fn leg_hock(rig: &Rig<'_>, g: &[Xf], knee: usize, foot: usize) -> Option<usize> 
 /// on stock's (scale clamped to 0..3). Only vertical root translation changes.
 /// Returns the largest shift applied (UU).
 pub fn match_stock_floor_track(
+    rig: &Rig<'_>,
+    seq: &mut IrAnimSequence,
+    stock_rig: &Rig<'_>,
+    stock_seq: &IrAnimSequence,
+) -> Option<f32> {
+    // Root keys interpolate linearly while the body's lowest point does not,
+    // so a single pass leaves a little error between keys; three passes
+    // converge the sampled minimum and mean onto stock's.
+    let mut total = 0.0f32;
+    for _ in 0..3 {
+        total += floor_track_pass(rig, seq, stock_rig, stock_seq)?;
+    }
+    Some(total)
+}
+
+fn floor_track_pass(
     rig: &Rig<'_>,
     seq: &mut IrAnimSequence,
     stock_rig: &Rig<'_>,
@@ -702,6 +786,164 @@ pub fn match_stock_floor_track(
     Some(max_dz)
 }
 
+/// One UT2004 gameplay attach point (`#exec MESH ATTACHNAME`) built for a port.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StockSocket {
+    /// Name UT2004 script asks for (`righthand`, `head`, `lfoot`, ...).
+    pub tag: String,
+    /// Helper bone added to the port for it.
+    pub bone: String,
+    /// `ATTACHNAME` YAW/PITCH/ROLL bytes, as stock uses for this tag.
+    pub rot: Option<(i32, i32, i32)>,
+}
+
+/// UT2004's attach points on stock Biped meshes, measured live (`GetBoneCoords`
+/// on stock pawns equals these bones' frames exactly): tag, stock bone, the
+/// port joint it sits on, and the `ATTACHNAME` rotator. `righthand` carries the
+/// third-person gun (`xPawn.GetWeaponBoneFor`); `head` places the headshot
+/// zone (`Pawn.HeadBone`, offset along its X axis); the rest place blood,
+/// gibs and the speed-combo trails.
+/// (tag, stock bone, port joint role, `ATTACHNAME` yaw/pitch/roll).
+type SocketRow = (
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<(i32, i32, i32)>,
+);
+
+const STOCK_SOCKETS: &[SocketRow] = &[
+    ("righthand", "Bone_weapon", "rhand", Some((128, 64, 64))),
+    ("head", "Bip01 Head", "head", None),
+    ("spine", "Bip01 Spine", "spine", None),
+    ("lthigh", "Bip01 L Calf", "lknee", None),
+    ("rthigh", "Bip01 R Calf", "rknee", None),
+    ("lfarm", "Bip01 L Forearm", "lelbow", None),
+    ("rfarm", "Bip01 R Forearm", "relbow", None),
+    ("lfoot", "Bip01 L Foot", "lfoot", None),
+    ("rfoot", "Bip01 R Foot", "rfoot", None),
+    ("lshoulder", "Bip01 L Clavicle", "lclav", None),
+    ("rshoulder", "Bip01 R Clavicle", "rclav", None),
+];
+
+/// Give a port every UT2004 attach point stock has, each on a new leaf bone
+/// whose pawn-space frame at Idle_Rifle frame 0 equals the stock bone's
+/// (`righthand`: placed where stock's `Bone_weapon` sits from stock's gun
+/// hand, scaled by body height). Tags the port's own skeleton already
+/// answers by bone name are left alone. Returns the sockets to emit.
+pub fn add_stock_sockets(
+    ch: &mut crate::ir::IrCharacter,
+    stock_rig: &Rig<'_>,
+    stock_idle: &IrAnimSequence,
+    subj_h: f32,
+    stock_h: f32,
+) -> Vec<StockSocket> {
+    let k = subj_h / stock_h.max(1.0);
+    let idle = ch
+        .animations
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("Idle_Rifle"))
+        .cloned();
+    let mesh0 = ch.mesh.clone();
+    let rig = Rig::new(&mesh0);
+    let g = rig.globals_at(idle.as_ref(), 0.0);
+    let rg = stock_rig.globals_at(Some(stock_idle), 0.0);
+    let port_joint = |role: &str| -> Option<usize> {
+        match role {
+            "spine" => {
+                let p = find_joint(&rig, "pelvis")?;
+                let h = find_joint(&rig, "head")?;
+                chain_between(&rig, p, h)?.first().copied()
+            }
+            "lclav" | "rclav" => {
+                let side = &role[..1];
+                let (upper, _, _) =
+                    limb_chain(&rig, &format!("{side}elbow"), &format!("{side}hand"))?;
+                let p = rig.parents[upper];
+                (p >= 0).then_some(p as usize)
+            }
+            r => find_joint(&rig, r),
+        }
+    };
+    let mut plan = Vec::new();
+    for &(tag, stock_bone, role, rot) in STOCK_SOCKETS {
+        if rig.bone(tag).is_some() {
+            continue;
+        }
+        let (Some(rb), Some(pb)) = (stock_rig.bone(stock_bone), port_joint(role)) else {
+            continue;
+        };
+        let want_rot = stock_rig.bone_rot_pawn(&rg, rb);
+        let want_pos = if tag == "righthand" {
+            let Some(rh) = find_joint(stock_rig, "rhand") else {
+                continue;
+            };
+            let off = sub(stock_rig.bone_pawn(&rg, rb), stock_rig.bone_pawn(&rg, rh));
+            add(rig.bone_pawn(&g, pb), scale(off, k))
+        } else {
+            rig.bone_pawn(&g, pb)
+        };
+        plan.push((tag, pb, want_rot, want_pos, rot));
+    }
+    if plan.is_empty() {
+        return Vec::new();
+    }
+    let first_new = ch.skeleton.bones.len();
+    for (tag, pb, ..) in &plan {
+        ch.skeleton.bones.push(crate::ir::IrBone {
+            name: format!("ut_{}", tag.replace(' ', "_")),
+            parent: *pb as i32,
+            bind_translation: [0.0; 3],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+    }
+    ch.sync_mesh_skeleton();
+    let mesh1 = ch.mesh.clone();
+    let rig1 = Rig::new(&mesh1);
+    let mut locals = match idle.as_ref() {
+        Some(s) => rig1.locals_at(s, 0.0),
+        None => rig1.bind_local.clone(),
+    };
+    let mut out = Vec::new();
+    for (i, (tag, _, want_rot, want_pos, rot)) in plan.iter().enumerate() {
+        let b = first_new + i;
+        let g = fk(&rig1.parents, &locals);
+        locals[b].0 = pawn_orient_to_local_ue2(&rig1, &g, b, *want_rot);
+        // Translation: pawn position is affine in the local offset; solve it.
+        let at = |locals: &mut Vec<(Q, V3)>, t: V3| {
+            locals[b].1 = t;
+            rig1.bone_pawn(&fk(&rig1.parents, locals), b)
+        };
+        let p0 = at(&mut locals, [0.0; 3]);
+        let cols = [
+            sub(at(&mut locals, [1.0, 0.0, 0.0]), p0),
+            sub(at(&mut locals, [0.0, 1.0, 0.0]), p0),
+            sub(at(&mut locals, [0.0, 0.0, 1.0]), p0),
+        ];
+        let rhs = sub(*want_pos, p0);
+        let det = dot(cols[0], cross(cols[1], cols[2]));
+        let t = if det.abs() > 1e-9 {
+            [
+                dot(rhs, cross(cols[1], cols[2])) / det,
+                dot(cols[0], cross(rhs, cols[2])) / det,
+                dot(cols[0], cross(cols[1], rhs)) / det,
+            ]
+        } else {
+            [0.0; 3]
+        };
+        locals[b].1 = t;
+        ch.skeleton.bones[b].bind_rotation = qnorm(locals[b].0);
+        ch.skeleton.bones[b].bind_translation = t;
+        out.push(StockSocket {
+            tag: tag.to_string(),
+            bone: ch.skeleton.bones[b].name.clone(),
+            rot: *rot,
+        });
+    }
+    ch.sync_mesh_skeleton();
+    out
+}
+
 /// Put both hands of a weapon-hold clip (`Idle_Rifle`, `Rifle_Aimed`, ...) where
 /// stock UT2004 holds them, frame by frame.
 ///
@@ -712,6 +954,7 @@ pub fn match_stock_floor_track(
 /// orientation. This is the same measure the owner's `portcheck` weapons item
 /// uses, so a port lands on stock by construction. Legs, spine and head keep
 /// the source animation.
+#[allow(clippy::too_many_arguments)]
 pub fn align_weapon_hold(
     subject_rig: &Rig<'_>,
     seq: &IrAnimSequence,
@@ -719,6 +962,7 @@ pub fn align_weapon_hold(
     stock_rig: &Rig<'_>,
     stock_seq: &IrAnimSequence,
     stock_h: f32,
+    hand_ref: Option<(Q, Q)>,
 ) -> Option<IrAnimSequence> {
     let s_pelvis = find_joint(subject_rig, "pelvis")?;
     let r_pelvis = find_joint(stock_rig, "pelvis")?;
@@ -730,10 +974,17 @@ pub fn align_weapon_hold(
     let r_sup_el = find_joint(stock_rig, "lelbow")?;
     let k = subj_h / stock_h.max(1.0);
 
-    let frames = seq.num_frames.max(1);
-    let rate = seq.rate.max(0.001);
-    let r_last = (stock_seq.num_frames.max(1) - 1) as f32;
-    let last = (frames - 1).max(1) as f32;
+    // Stock's frame count and rate, so every stock frame (and every sample a
+    // checker takes) lands on a solved key instead of between two.
+    let frames = stock_seq.num_frames.max(1);
+    let rate = if stock_seq.rate > 0.0 {
+        stock_seq.rate
+    } else {
+        seq.rate.max(0.001)
+    };
+    let r_last = (frames - 1) as f32;
+    let s_last = (seq.num_frames.max(1) - 1) as f32;
+    let last = r_last.max(1.0);
     let bone_count = subject_rig.mesh.skeleton.bones.len();
     let mut tracks: Vec<IrBoneTrack> = (0..bone_count)
         .map(|b| IrBoneTrack {
@@ -744,7 +995,7 @@ pub fn align_weapon_hold(
         })
         .collect();
     for f in 0..frames {
-        let mut locals = subject_rig.locals_at(seq, f as f32);
+        let mut locals = subject_rig.locals_at(seq, s_last * f as f32 / last);
         let rg = stock_rig.globals_at(Some(stock_seq), r_last * f as f32 / last);
         let r_pc = stock_rig.bone_pawn(&rg, r_pelvis);
         let r_gh = stock_rig.bone_pawn(&rg, r_gun);
@@ -765,6 +1016,16 @@ pub fn align_weapon_hold(
             let pole = sub(elbow, scale(add(sh, target), 0.5));
             solve_two_bone_ik_opts(subject_rig, &mut locals, u, m, e, target, pole, true);
         }
+        // Gun hand turns the way stock's does, from a shared reference pose
+        // (`hand_ref` = (subject, stock) gun-hand pawn orientation at
+        // Idle_Rifle frame 0), so a gun socket fixed to the hand points where
+        // stock's points on every frame.
+        if let Some((s_ref, r_ref)) = hand_ref {
+            let g = fk(&subject_rig.parents, &locals);
+            let r_now = stock_rig.bone_rot_pawn(&rg, r_gun);
+            let w = qnorm(qmul(qmul(r_now, qconj(r_ref)), s_ref));
+            locals[gun_e].0 = pawn_orient_to_local_ue2(subject_rig, &g, gun_e, w);
+        }
         for (b, tr) in tracks.iter_mut().enumerate() {
             tr.times.push(f as f32 / rate);
             tr.rotations.push(qnorm(locals[b].0));
@@ -774,10 +1035,21 @@ pub fn align_weapon_hold(
 
     Some(IrAnimSequence {
         name: seq.name.clone(),
-        rate: seq.rate,
-        num_frames: seq.num_frames,
+        rate,
+        num_frames: frames,
         tracks,
-        notifies: seq.notifies.clone(),
+        notifies: {
+            // Same moment of the clip after resampling (times are seconds).
+            let old = seq.num_frames.max(1) as f32 / seq.rate.max(0.001);
+            let new = frames as f32 / rate;
+            seq.notifies
+                .iter()
+                .map(|n| IrAnimNotify {
+                    time: n.time * new / old.max(1e-6),
+                    ..n.clone()
+                })
+                .collect()
+        },
     })
 }
 
@@ -1457,6 +1729,50 @@ mod tests {
         assert!(len(sub(end_p, target)) < 1e-2, "got {end_p:?}");
         // End effector must keep its original world orientation (no unwanted wrist/ankle twist).
         assert!(super::super::pose::qangle_deg(rig.bone_rot_pawn(&g, 3), orig_hand_rot) < 1e-2);
+    }
+
+    #[test]
+    fn stock_gun_socket_copies_stock_bone_weapon_frame() {
+        let subject = make_two_bone_arm_mesh();
+        let mut stock = make_two_bone_arm_mesh();
+        stock.skeleton.bones[2].bind_rotation = q_axis_deg([0.0, 0.0, 1.0], 30.0);
+        stock.skeleton.bones.push(IrBone {
+            name: "Bone_weapon".into(),
+            parent: 3,
+            bind_translation: [4.0, -2.0, 3.0],
+            bind_rotation: q_axis_deg([1.0, 0.0, 0.0], 50.0),
+            bind_scale: [1.0; 3],
+        });
+        let mut ch = crate::ir::IrCharacter {
+            name: "Subject".into(),
+            skeleton: subject.skeleton.clone(),
+            mesh: subject,
+            animations: Vec::new(),
+            external_animation: None,
+            source: None,
+        };
+        let idle = IrAnimSequence {
+            name: "Idle_Rifle".into(),
+            rate: 30.0,
+            num_frames: 1,
+            tracks: Vec::new(),
+            notifies: Vec::new(),
+        };
+        let stock_rig = Rig::new(&stock);
+        let sockets = add_stock_sockets(&mut ch, &stock_rig, &idle, 2.0, 1.0);
+        // Gun socket plus `rfarm` (the forearm exists on both rigs).
+        let tags: Vec<&str> = sockets.iter().map(|s| s.tag.as_str()).collect();
+        assert_eq!(tags, ["righthand", "rfarm"]);
+        assert_eq!(sockets[0].rot, Some((128, 64, 64)));
+        let rig = Rig::new(&ch.mesh);
+        let b = rig.bone(&sockets[0].bone).unwrap();
+        let g = rig.bind_global.clone();
+        let rg = stock_rig.bind_global.clone();
+        let want_rot = stock_rig.bone_rot_pawn(&rg, 4);
+        assert!(super::super::pose::qangle_deg(rig.bone_rot_pawn(&g, b), want_rot) < 1e-2);
+        let off = sub(stock_rig.bone_pawn(&rg, 4), stock_rig.bone_pawn(&rg, 3));
+        let want_pos = add(rig.bone_pawn(&g, 3), scale(off, 2.0));
+        assert!(len(sub(rig.bone_pawn(&g, b), want_pos)) < 1e-3);
     }
 
     #[test]

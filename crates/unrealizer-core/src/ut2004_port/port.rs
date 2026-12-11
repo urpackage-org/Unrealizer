@@ -29,8 +29,8 @@ use super::calibrate::{
 use super::motion::{
     add_stock_sockets, align_vehicle_seat, align_weapon_hold, detect_footstep_notifies,
     match_locomotion_gait_rate, match_stock_floor_track, planted_foot_speed, retarget_stock_clip,
-    retime_sequence, seat_pelvis_height, smooth_upper_body_sequence, synthesize_hit_flinch,
-    synthesize_vehicle_driving,
+    retarget_stock_clip_delta, retarget_stock_limbs_delta, retime_sequence, seat_pelvis_height,
+    shared_bones, smooth_upper_body_sequence, synthesize_hit_flinch, synthesize_vehicle_driving,
 };
 use super::pose::{bounds, floor_z, Rig};
 use super::team::{resolve_team_skin, TeamSkinReport, TextureSearch};
@@ -660,6 +660,12 @@ pub fn port_bundle_to_ut2004(
         }
     }
 
+    // Set in 5c3 for a stock-named skeleton on a body that isn't stock's
+    // shape (head well below the top: Unreal II's hunched Kai, Tosc's
+    // carapace): it keeps stock's seat moved bone for bone, and the IK seat
+    // steps (5d, 5d1), made for human legs and arms, are skipped.
+    let mut own_shape_seat = false;
+
     // 5c3. Moves the source game has no clip for at all (UC2 has no swimming):
     // stock UT2004's clip moved onto the character's skeleton, pose for pose.
     if !uses_stock_anim_link {
@@ -684,15 +690,49 @@ pub fn port_bundle_to_ut2004(
                 idle_h(&subj_rig, s_idle.as_ref()),
                 idle_h(&stock_rig, r_idle.as_ref()),
             );
+            let biped_named = shared_bones(&subj_rig, &stock_rig).len() >= 10;
+            let head_frac = |rig: &Rig<'_>, seq: Option<&crate::ir::IrAnimSequence>| {
+                let g = rig.globals_at(seq, 0.0);
+                let (lo, hi) = bounds(&rig.skin_pawn(&g, 1));
+                find_joint(rig, "head")
+                    .map(|h| (rig.bone_pawn(&g, h)[2] - lo[2]) / (hi[2] - lo[2]).max(1.0))
+            };
+            own_shape_seat = biped_named
+                && matches!(
+                    (head_frac(&subj_rig, s_idle.as_ref()), head_frac(&stock_rig, r_idle.as_ref())),
+                    (Some(a), Some(b)) if a < b - 0.1
+                );
+            if own_shape_seat {
+                bundle
+                    .closure
+                    .character
+                    .animations
+                    .retain(|a| !a.name.eq_ignore_ascii_case("Vehicle_Driving"));
+            }
             let mut added = Vec::new();
-            for slot in STOCK_RETARGET_SLOTS {
+            let seat: &[&str] = if own_shape_seat {
+                &["Vehicle_Driving"]
+            } else {
+                &[]
+            };
+            for slot in STOCK_RETARGET_SLOTS.iter().chain(seat) {
                 if find(&bundle.closure.character.animations, slot).is_some() {
                     continue;
                 }
                 let Some(stock_seq) = find(&stock_ch.animations, slot) else {
                     continue;
                 };
-                if let Some(r) = retarget_stock_clip(
+                // A skeleton named like stock's (Unreal II's Biped rigs) takes
+                // stock's motion bone for bone and keeps its own posture;
+                // others get their limbs swung to stock's directions.
+                let retarget = if own_shape_seat && *slot == "Vehicle_Driving" {
+                    retarget_stock_limbs_delta
+                } else if biped_named {
+                    retarget_stock_clip_delta
+                } else {
+                    retarget_stock_clip
+                };
+                if let Some(r) = retarget(
                     &subj_rig,
                     s_idle.as_ref(),
                     subj_h,
@@ -701,11 +741,23 @@ pub fn port_bundle_to_ut2004(
                     &stock_seq,
                     stock_h,
                 ) {
-                    added.push(format!(
-                        "{slot} (max {:.2} deg off stock)",
-                        r.max_segment_error_deg
-                    ));
-                    bundle.closure.character.animations.push(r.seq);
+                    added.push(if biped_named {
+                        slot.to_string()
+                    } else {
+                        format!("{slot} (max {:.2} deg off stock)", r.max_segment_error_deg)
+                    });
+                    let mut seq = r.seq;
+                    // Crouching folds a human's knees; a differently built
+                    // body sinks through the floor instead. Keep its lowest
+                    // point on stock's, frame by frame.
+                    // The seat moves only the limbs; lower the body until its
+                    // lowest point sits where stock's does.
+                    if own_shape_seat && (slot.starts_with("Crouch") || *slot == "Vehicle_Driving")
+                    {
+                        let _ =
+                            match_stock_floor_track(&subj_rig, &mut seq, &stock_rig, &stock_seq);
+                    }
+                    bundle.closure.character.animations.push(seq);
                 }
             }
             if !added.is_empty() {
@@ -730,7 +782,7 @@ pub fn port_bundle_to_ut2004(
 
     // 5d. Synthesize two-bone IK seated Vehicle_Driving pose from stock UT2004
     // when missing or when an unseated placeholder fails the vehicle check.
-    if !uses_stock_anim_link && opts.synthesize_vehicle_seat {
+    if !uses_stock_anim_link && opts.synthesize_vehicle_seat && !own_shape_seat {
         if let Some((_, ref stock_ch)) = stock_match {
             if let Some(stock_veh) = stock_ch
                 .animations
@@ -796,7 +848,7 @@ pub fn port_bundle_to_ut2004(
 
     // 5d1. Seat pose: hands, knees and feet of Vehicle_Driving land where
     // stock's are (pelvis-relative, scaled by Idle_Rest height), frame by frame.
-    if !uses_stock_anim_link && opts.synthesize_vehicle_seat {
+    if !uses_stock_anim_link && opts.synthesize_vehicle_seat && !own_shape_seat {
         if let Some((_, ref stock_ch)) = stock_match {
             if let Some(stock_seq) = stock_ch
                 .animations
@@ -839,7 +891,7 @@ pub fn port_bundle_to_ut2004(
 
     // 5d2. Seat height: whatever its source, Vehicle_Driving puts the pelvis at
     // stock's seated height above the floor so the driver sits on the seat.
-    if !uses_stock_anim_link && opts.synthesize_vehicle_seat {
+    if !uses_stock_anim_link && opts.synthesize_vehicle_seat && !own_shape_seat {
         if let Some((_, ref stock_ch)) = stock_match {
             if let Some(stock_seq) = stock_ch
                 .animations

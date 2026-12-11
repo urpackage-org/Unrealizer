@@ -8,7 +8,7 @@
 //! (`B - A`, `C - B`), the math is completely independent of each source rig's
 //! local bone-axis convention (Biped `+X`, Golem `+Z`, UT3 `b_*`, UC2 `nf_b_*`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::ir::{IrAnimNotify, IrAnimSequence, IrBoneTrack};
 
@@ -1690,6 +1690,16 @@ pub fn retarget_stock_clip(
         keys.push(l);
     }
 
+    Some(RetargetedClip {
+        seq: clip_from_keys(stock_seq, &keys, nb),
+        max_segment_error_deg: max_err,
+    })
+}
+
+/// One clip from per-frame local keys, on `stock_seq`'s frames, rate and
+/// notifies (same frames as stock, so its footstep and sound events fit).
+fn clip_from_keys(stock_seq: &IrAnimSequence, keys: &[Vec<(Q, V3)>], nb: usize) -> IrAnimSequence {
+    let n = keys.len();
     let rate = stock_seq.rate.max(0.001);
     let mut seq = IrAnimSequence::new(stock_seq.name.clone());
     seq.rate = stock_seq.rate;
@@ -1713,11 +1723,165 @@ pub fn retarget_stock_clip(
             translations: keys.iter().map(|k| k[b].1).collect(),
         })
         .collect();
-    // Same frames as stock, so stock's footstep and sound events fit as is.
     seq.notifies = stock_seq.notifies.clone();
+    seq
+}
+
+/// Bones two rigs share by name (case-insensitive), subject index -> stock
+/// index. Toes are left out: their rest frames differ most between bodies
+/// (Unreal II's digitigrade Tosc).
+pub fn shared_bones(subject_rig: &Rig<'_>, stock_rig: &Rig<'_>) -> Vec<(usize, usize)> {
+    let stock: HashMap<String, usize> = stock_rig
+        .mesh
+        .skeleton
+        .bones
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.name.to_ascii_lowercase(), i))
+        .collect();
+    subject_rig
+        .mesh
+        .skeleton
+        .bones
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| {
+            let n = b.name.to_ascii_lowercase();
+            (!n.contains("toe")).then(|| stock.get(&n).map(|&j| (i, j)))?
+        })
+        .collect()
+}
+
+/// Move stock clip `stock_seq` onto a body that shares stock's bone names but
+/// not its shape (Unreal II's Kai and Tosc: Biped skeletons on hunched,
+/// long-armed or digitigrade bodies). Each shared bone takes stock's change
+/// of world orientation from its standing pose, applied on top of the
+/// subject's own standing pose; the pelvis moves by stock's height-scaled
+/// change. Bones stock lacks keep their standing pose. Unlike
+/// [`retarget_stock_clip`], segments are not swung to point where stock's
+/// do, so a body keeps its own proportions and posture.
+pub fn retarget_stock_clip_delta(
+    subject_rig: &Rig<'_>,
+    subject_base: Option<&IrAnimSequence>,
+    subj_h: f32,
+    stock_rig: &Rig<'_>,
+    stock_base: Option<&IrAnimSequence>,
+    stock_seq: &IrAnimSequence,
+    stock_h: f32,
+) -> Option<RetargetedClip> {
+    delta_retarget(
+        subject_rig,
+        subject_base,
+        subj_h,
+        stock_rig,
+        stock_base,
+        stock_seq,
+        stock_h,
+        false,
+    )
+}
+
+/// [`retarget_stock_clip_delta`] for limbs only: pelvis, spine, neck and
+/// head keep the standing pose and the body does not move. Stock's seat
+/// leans the torso back, which tips a hunched body over; with this its arms
+/// and legs take the seated pose and the torso stays upright (lower it onto
+/// the seat afterwards).
+pub fn retarget_stock_limbs_delta(
+    subject_rig: &Rig<'_>,
+    subject_base: Option<&IrAnimSequence>,
+    subj_h: f32,
+    stock_rig: &Rig<'_>,
+    stock_base: Option<&IrAnimSequence>,
+    stock_seq: &IrAnimSequence,
+    stock_h: f32,
+) -> Option<RetargetedClip> {
+    delta_retarget(
+        subject_rig,
+        subject_base,
+        subj_h,
+        stock_rig,
+        stock_base,
+        stock_seq,
+        stock_h,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn delta_retarget(
+    subject_rig: &Rig<'_>,
+    subject_base: Option<&IrAnimSequence>,
+    subj_h: f32,
+    stock_rig: &Rig<'_>,
+    stock_base: Option<&IrAnimSequence>,
+    stock_seq: &IrAnimSequence,
+    stock_h: f32,
+    limbs_only: bool,
+) -> Option<RetargetedClip> {
+    let sp = find_joint(subject_rig, "pelvis")?;
+    let rp = find_joint(stock_rig, "pelvis")?;
+    let mut pairs = shared_bones(subject_rig, stock_rig);
+    if limbs_only {
+        let names = &subject_rig.mesh.skeleton.bones;
+        pairs.retain(|&(i, _)| {
+            let n = names[i].name.to_ascii_lowercase();
+            [" l ", " r "].iter().any(|s| n.contains(s))
+        });
+    }
+    if pairs.len() < 10 {
+        return None;
+    }
+    // Parents before children.
+    let depth = |mut i: i32| {
+        let mut d = 0;
+        while i >= 0 && d < 256 {
+            i = subject_rig.parents.get(i as usize).copied().unwrap_or(-1);
+            d += 1;
+        }
+        d
+    };
+    pairs.sort_by_key(|&(i, _)| depth(i as i32));
+    let ratio = if limbs_only { 0.0 } else { 1.0 } * (subj_h / stock_h.max(1.0)).clamp(0.25, 4.0);
+    let s_locals0 = match subject_base {
+        Some(s) => subject_rig.locals_at(s, 0.0),
+        None => subject_rig.bind_local.clone(),
+    };
+    let s0 = fk(&subject_rig.parents, &s_locals0);
+    let r0 = stock_rig.globals_at(stock_base, 0.0);
+    let n = stock_seq.num_frames.max(1) as usize;
+    let nb = s_locals0.len();
+    let mut keys = Vec::with_capacity(n);
+    for f in 0..n {
+        let rg = stock_rig.globals_at(Some(stock_seq), f as f32);
+        let mut l = s_locals0.clone();
+        for &(i, j) in &pairs {
+            let delta = qnorm(qmul(
+                stock_rig.bone_rot_pawn(&rg, j),
+                qconj(stock_rig.bone_rot_pawn(&r0, j)),
+            ));
+            apply_orient_delta(
+                subject_rig,
+                &mut l,
+                i,
+                subject_rig.bone_rot_pawn(&s0, i),
+                delta,
+            );
+        }
+        let g = fk(&subject_rig.parents, &l);
+        let want = add(
+            subject_rig.bone_pawn(&s0, sp),
+            scale(
+                sub(stock_rig.bone_pawn(&rg, rp), stock_rig.bone_pawn(&r0, rp)),
+                ratio,
+            ),
+        );
+        let d = sub(want, subject_rig.bone_pawn(&g, sp));
+        l[0].1 = add(l[0].1, pawn_delta_to_mesh(subject_rig, d));
+        keys.push(l);
+    }
     Some(RetargetedClip {
-        seq,
-        max_segment_error_deg: max_err,
+        seq: clip_from_keys(stock_seq, &keys, nb),
+        max_segment_error_deg: 0.0,
     })
 }
 

@@ -50,7 +50,7 @@ var int Phase, Shot;
 var PlayerController PC;
 var int GibsBefore, GibParity;
 var string PendingShot;
-var int ShotOf;
+var int ShotOf, Orbit, Views;
 var float Span[16];
 var vector DeathLoc[16];
 
@@ -208,6 +208,25 @@ function Timer()
         i = ShotOf;
         if (Pawns[i] == None || Pawns[i].bDeleteMe)
             Log("[UFX] DEATH who=" $ Targets[i] $ " gone");
+        else if (Orbit > 0)
+        {
+            // Extra close-ups: both sides across the body, then from above.
+            // A body at rest de-resolves 3.5 s later; hold it for the photos.
+            Pawns[i].LifeSpan = 20;
+            Rot = rotator(Pawns[i].GetBoneCoords('Bip01 Head').Origin - Pawns[i].GetBoneCoords('Bip01 Pelvis').Origin);
+            Rot.Pitch = -3000;
+            Rot.Roll = 0;
+            if (Orbit == 1)
+                Rot.Yaw += 16384;
+            else if (Orbit == 2)
+                Rot.Yaw -= 16384;
+            else
+                Rot.Pitch = -15000;
+            PC.SetRotation(Rot);
+            PC.ClientSetRotation(Rot);
+            PC.CameraDist = 3.5;
+            PendingShot = "ragdoll_" $ Targets[i] $ "_view" $ Orbit;
+        }
         else
         {
             Log("[UFX] DEATH who=" $ Targets[i] $ " state=" $ Pawns[i].GetStateName()
@@ -216,8 +235,16 @@ function Timer()
                 $ " moved=" $ VSize(Pawns[i].Location - DeathLoc[i])
                 $ " kids=" $ Kids(Pawns[i]) $ Pose(Pawns[i]));
             PendingShot = "ragdoll_" $ Targets[i];
+            if (Views > 1)
+                Pawns[i].LifeSpan = 20;
         }
-        Phase++;
+        Orbit++;
+        if (Orbit >= Views || Pawns[i] == None || Pawns[i].bDeleteMe)
+        {
+            Orbit = 0;
+            PC.CameraDist = PC.default.CameraDist;
+            Phase++;
+        }
         SetTimer(0.6, false);
         return;
     }
@@ -348,11 +375,11 @@ def build_run_sandbox() -> None:
         link_tree(MATRIX_SB / d, RUN_SB / d)
 
 
-def compile_probe(names: list[str], gib_parity: int = 0) -> None:
+def compile_probe(names: list[str], gib_parity: int = 0, views: int = 1) -> None:
     d = MATRIX_SB / "UnrealizerFxProbe/Classes"
     d.mkdir(parents=True, exist_ok=True)
     targets = "\n".join(f'    Targets({i})="{n}"' for i, n in enumerate(names))
-    (d / "UnrealizerFxProbe.uc").write_text(PROBE.replace("__TARGETS__", targets + f"\n    GibParity={gib_parity}"))
+    (d / "UnrealizerFxProbe.uc").write_text(PROBE.replace("__TARGETS__", targets + f"\n    GibParity={gib_parity}\n    Views={views}"))
     ini = MATRIX_SB / "System/UT2004.ini"
     lines = [l for l in ini.read_text(encoding="latin-1").splitlines() if l.strip() != "EditPackages=UnrealizerFxProbe"]
     last = max(i for i, l in enumerate(lines) if l.startswith("EditPackages="))
@@ -428,6 +455,8 @@ def main() -> int:
     ap.add_argument("--names", default="")
     ap.add_argument("--gib-odd", action="store_true",
                     help="gib the odd-numbered ports and kill the even ones (second pass)")
+    ap.add_argument("--orbit", action="store_true",
+                    help="three extra close-ups of each ragdoll (both sides, above)")
     ap.add_argument("--out", type=Path, default=Path("/tmp/unrealizer_ut2004_fx_client"))
     a = ap.parse_args()
     if not (MATRIX_SB / "System").is_dir():
@@ -435,7 +464,7 @@ def main() -> int:
     names = [n for n in a.names.split(",") if n] or sorted(
         p.stem for p in (MATRIX_SB / "System").glob("*SB.upl"))
     build_run_sandbox()
-    compile_probe(names, 1 if a.gib_odd else 0)
+    compile_probe(names, 1 if a.gib_odd else 0, 4 if a.orbit else 1)
     x, disp = start_xvfb()
     try:
         log = run_client(disp)

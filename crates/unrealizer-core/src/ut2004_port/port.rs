@@ -28,8 +28,9 @@ use super::calibrate::{
 };
 use super::motion::{
     align_vehicle_seat, align_weapon_hold, detect_footstep_notifies, match_locomotion_gait_rate,
-    planted_foot_speed, retarget_stock_clip, retime_sequence, seat_pelvis_height,
-    smooth_upper_body_sequence, synthesize_hit_flinch, synthesize_vehicle_driving,
+    match_stock_floor_track, planted_foot_speed, retarget_stock_clip, retime_sequence,
+    seat_pelvis_height, smooth_upper_body_sequence, synthesize_hit_flinch,
+    synthesize_vehicle_driving,
 };
 use super::pose::{bounds, floor_z, Rig};
 use super::team::{resolve_team_skin, TeamSkinReport, TextureSearch};
@@ -276,6 +277,25 @@ const STOCK_LENGTH_CLIPS: &[&str] = &[
     "HitL",
     "HitR",
     "Hit_Head",
+];
+
+/// Clips whose lowest point follows stock's frame by frame (step 5e2): the
+/// standing, walking, running and turning loops. Crouch clips are left out
+/// (crouch height depends on leg length even in stock).
+const STOCK_FOOTING_CLIPS: &[&str] = &[
+    "Idle_Rest",
+    "Idle_Rifle",
+    "Idle_Biggun",
+    "RunF",
+    "RunB",
+    "RunL",
+    "RunR",
+    "WalkF",
+    "WalkB",
+    "WalkL",
+    "WalkR",
+    "TurnL",
+    "TurnR",
 ];
 
 const GROUNDED_CLIPS: &[&str] = &[
@@ -864,6 +884,43 @@ pub fn port_bundle_to_ut2004(
                 notes.push(format!(
                     "put both hands on the stock UT2004 weapon hold (arm IK, frame by frame) on {}",
                     names.join(", ")
+                ));
+            }
+        }
+    }
+
+    // 5e2. Footing: idle, walk, run and turn clips keep their lowest point
+    // where stock's is at the same moment of the clip (before timing, so the
+    // planted-foot speed below sees the final footing).
+    if !uses_stock_anim_link && opts.floor_grounded_clips {
+        if let Some((_, ref stock_ch)) = stock_match {
+            let mesh_snap = bundle.closure.character.mesh.clone();
+            let subj_rig = Rig::new(&mesh_snap);
+            let stock_rig = Rig::new(&stock_ch.mesh);
+            let mut moved = Vec::new();
+            for seq in &mut bundle.closure.character.animations {
+                if !STOCK_FOOTING_CLIPS
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(&seq.name))
+                {
+                    continue;
+                }
+                let Some(stock_seq) = stock_ch
+                    .animations
+                    .iter()
+                    .find(|a| a.name.eq_ignore_ascii_case(&seq.name))
+                else {
+                    continue;
+                };
+                if let Some(dz) = match_stock_floor_track(&subj_rig, seq, &stock_rig, stock_seq) {
+                    moved.push(format!("{} {dz:.1}", seq.name));
+                }
+            }
+            if !moved.is_empty() {
+                notes.push(format!(
+                    "matched stock footing frame by frame on {} clip(s) (max shift UU): {}",
+                    moved.len(),
+                    moved.join(", ")
                 ));
             }
         }

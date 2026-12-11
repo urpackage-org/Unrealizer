@@ -97,6 +97,27 @@ def items(report: dict) -> dict[str, tuple[str, str]]:
     return out
 
 
+def gap(item: str, summary: str) -> float | None:
+    """Distance to stock (lower is closer) read from a portcheck summary, used
+    to rank a port against its pack when both get the same status. None when
+    the item has no measured gap (scale: any height in the stock range is
+    right; team skins: a colour count)."""
+    nums = lambda pat: [float(x) for x in re.findall(pat, summary)]
+    if item == "ground":
+        v = nums(r"([\d.]+) UU")
+        return max(v) if v else None
+    if item == "weapons":
+        v = nums(r"up to ([\d.]+)%")
+        return sum(v) if v else None
+    if item == "vehicles":
+        v = nums(r"is ([\d.]+)% of height")
+        return v[0] if v else None
+    if item == "timing":
+        v = nums(r"slide in (\d+) of") + nums(r"(\d+) gameplay one-shots differ")
+        return sum(v) if v else None
+    return None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--matrix", type=Path, required=True)
@@ -115,6 +136,12 @@ def main() -> int:
             continue
         port = items(run_portcheck(a.portcheck, ports_toml(a.sandbox, pkg, case.get("stock_baseline")),
                                    a.out / "runs" / pkg))
+        # The sandbox Sounds folder is the whole install, so portcheck's sound
+        # item would measure stock and other packs. A port with no sound
+        # package of its own plays its species' stock sounds.
+        if not any(f.name.lower().startswith(pkg.lower()) for f in (a.sandbox / "Sounds").glob("*.uax")):
+            port["sound"] = ("pass", "No sound package of its own: plays stock UT2004 species sounds, "
+                                     "so loudness is stock (0 dB). No character voice yet.")
         rel = items(run_portcheck(a.portcheck, with_only(pack_toml(pack), char),
                                   a.out / "runs" / f"{pack}-{re.sub(r'\W+', '_', char)}"))
         if not rel:
@@ -144,9 +171,14 @@ def main() -> int:
             if k in ("blender", "modes", "materials", "sound", "roster", "utcomp"):
                 continue
             pr, qr = rank[p[0] if p else None], rank[q[0] if q else None]
+            if pr == qr and p and q:
+                pg, qg = gap(k, p[1]), gap(k, q[1])
+                if pg is not None and qg is not None and abs(pg - qg) >= 0.05:
+                    pr, qr = (1, 0) if pg < qg else (0, 1)
             tally["port better" if pr > qr else "release better" if qr > pr else "same"] += 1
         md.append("")
-    md[3:3] = [f"Measured items (scale, ground, weapons, vehicles, timing, team skins): "
+    md[3:3] = [f"Measured items (scale, ground, weapons, vehicles, timing, team skins; same status is "
+               f"ranked by the measured gap to stock): "
                f"port better {tally['port better']}, release better {tally['release better']}, "
                f"same {tally['same']}.", ""]
     (a.out / "lineup.md").write_text("\n".join(md))

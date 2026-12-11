@@ -634,6 +634,74 @@ fn leg_hock(rig: &Rig<'_>, g: &[Xf], knee: usize, foot: usize) -> Option<usize> 
     best.map(|b| b.1)
 }
 
+/// Make a clip's footing match stock's: the lowest point of the skinned body
+/// (0.2th percentile vertex, every 3rd vertex) over the clip gets stock's
+/// lowest value and stock's average, so both of the owner's `portcheck`
+/// ground measures equal stock's. Phase-free: the clip keeps its own bob,
+/// moved so its minimum sits on stock's and scaled about it so its mean lands
+/// on stock's (scale clamped to 0..3). Only vertical root translation changes.
+/// Returns the largest shift applied (UU).
+pub fn match_stock_floor_track(
+    rig: &Rig<'_>,
+    seq: &mut IrAnimSequence,
+    stock_rig: &Rig<'_>,
+    stock_seq: &IrAnimSequence,
+) -> Option<f32> {
+    use super::pose::floor_z;
+    let root = (0..rig.parents.len()).find(|&i| rig.parents[i] < 0)?;
+    let frames = seq.num_frames.max(1);
+    let rate = seq.rate.max(0.001);
+    let mut times = Vec::with_capacity(frames as usize);
+    let mut rots = Vec::with_capacity(frames as usize);
+    let mut trans = Vec::with_capacity(frames as usize);
+    let floor_at = |r: &Rig<'_>, q: &IrAnimSequence, frame: f32| {
+        floor_z(&r.skin_pawn(&r.globals_at(Some(q), frame), 3))
+    };
+    // Same 16 even samples portcheck takes.
+    let stats = |r: &Rig<'_>, q: &IrAnimSequence| {
+        let l = (q.num_frames.max(1) - 1) as f32;
+        let v: Vec<f32> = (0..16)
+            .map(|k| floor_at(r, q, l * k as f32 / 15.0))
+            .collect();
+        (
+            v.iter().cloned().fold(f32::MAX, f32::min),
+            v.iter().sum::<f32>() / v.len() as f32,
+        )
+    };
+    let (smin, smean) = stats(rig, seq);
+    let (rmin, rmean) = stats(stock_rig, stock_seq);
+    if !(smin.is_finite() && rmin.is_finite()) {
+        return None;
+    }
+    let k = if smean - smin > 1e-3 {
+        ((rmean - rmin) / (smean - smin)).clamp(0.0, 3.0)
+    } else {
+        1.0
+    };
+    let mut max_dz = 0.0f32;
+    for f in 0..frames {
+        let locals = rig.locals_at(seq, f as f32);
+        let g = fk(&rig.parents, &locals);
+        let lo = floor_z(&rig.skin_pawn(&g, 3));
+        let dz = rmin + k * (lo - smin) - lo;
+        if !dz.is_finite() {
+            return None;
+        }
+        max_dz = max_dz.max(dz.abs());
+        times.push(f as f32 / rate);
+        rots.push(locals[root].0);
+        trans.push(add(locals[root].1, pawn_delta_to_mesh(rig, [0.0, 0.0, dz])));
+    }
+    seq.tracks.retain(|t| t.bone != root);
+    seq.tracks.push(IrBoneTrack {
+        bone: root,
+        times,
+        rotations: rots,
+        translations: trans,
+    });
+    Some(max_dz)
+}
+
 /// Put both hands of a weapon-hold clip (`Idle_Rifle`, `Rifle_Aimed`, ...) where
 /// stock UT2004 holds them, frame by frame.
 ///

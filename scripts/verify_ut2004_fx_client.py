@@ -515,10 +515,73 @@ def compile_probe(names: list[str], gib_parity: int = 0, views: int = 1, src: st
     if not out.is_file():
         log = (MATRIX_SB / "System/UCC.log").read_text(errors="replace")
         raise SystemExit("probe compile failed:\n" + "\n".join(l for l in log.splitlines() if "Error" in l)[:2000])
-    q = RUN_SB / "System/UnrealizerFxProbe.u"
-    if q.exists() or q.is_symlink():
-        q.unlink()
-    shutil.copy2(out, q)
+    for sb in (RUN_SB, WIN_SB):
+        q = sb / "System/UnrealizerFxProbe.u"
+        if not q.parent.is_dir():
+            continue
+        if q.exists() or q.is_symlink():
+            q.unlink()
+        shutil.copy2(out, q)
+
+
+WIN_SB = Path("/tmp/unrealizer_ut2004_fx_win")
+
+
+def build_win_sandbox() -> None:
+    """The retail Windows client (`UT2004.exe`, D3D under wine), as players
+    run it (Steam/Proton). It culls back faces where the 3374 GL client draws
+    some meshes from both sides, so an inside-out mesh shows here."""
+    if WIN_SB.exists():
+        shutil.rmtree(WIN_SB)
+    (WIN_SB / "System").mkdir(parents=True)
+    for q in (MATRIX_SB / "System").iterdir():
+        if q.name in ("UT2004.log", "UCC.log") or q.suffix.lower() == ".log":
+            continue
+        dst = WIN_SB / "System" / q.name
+        # Anything the client writes (ini, its own binaries' state) is a copy,
+        # so nothing reaches the install the sandbox links to.
+        if q.suffix.lower() in (".ini", ".exe", ".dll"):
+            shutil.copy2(q.resolve(), dst)
+        else:
+            dst.symlink_to(q.resolve() if q.is_symlink() else q)
+    ini = WIN_SB / "System/UT2004.ini"
+    t = ini.read_text(encoding="latin-1")
+    t = re.sub(r"(?m)^StartupFullscreen=.*$", "StartupFullscreen=False", t)
+    t = re.sub(r"(?m)^WindowedViewportX=.*$", "WindowedViewportX=1280", t)
+    t = re.sub(r"(?m)^WindowedViewportY=.*$", "WindowedViewportY=720", t)
+    ini.write_text(t, encoding="latin-1")
+    for d in DIRS:
+        link_tree(MATRIX_SB / d, WIN_SB / d)
+
+
+def run_win_client(disp: str, timeout_s: int, opts: str) -> str:
+    sys_dir = WIN_SB / "System"
+    shots = WIN_SB / "ScreenShots"
+    shutil.rmtree(shots, ignore_errors=True)
+    shots.mkdir()
+    log = sys_dir / "UT2004.log"
+    url = f"{MAP}?Mutator=UnrealizerFxProbe.UnrealizerFxProbe?quickstart=1?numplay=1{opts}"
+    env = dict(os.environ, DISPLAY=disp, WINEDEBUG="-all")
+    env.pop("WAYLAND_DISPLAY", None)
+    with (sys_dir / "UT2004_client.out").open("wb") as sink:
+        proc = subprocess.Popen(["wine", "UT2004.exe", url, "-windowed", "-nosound"],
+                                cwd=sys_dir, env=env, stdout=sink, stderr=subprocess.STDOUT,
+                                start_new_session=True)
+    try:
+        end = time.time() + timeout_s
+        while time.time() < end and proc.poll() is None:
+            if log.is_file() and "[UFX] DONE" in log.read_text(errors="replace"):
+                time.sleep(2)
+                break
+            time.sleep(1)
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, 15)
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, 9)
+    return log.read_text(errors="replace") if log.is_file() else ""
 
 
 def start_xvfb() -> tuple[subprocess.Popen, str]:
@@ -584,6 +647,8 @@ def main() -> int:
                     help="damage type of the probe's kills (XWeapons.DamTypeLinkShaft skeletizes)")
     ap.add_argument("--bots", type=int, default=0, metavar="ROUNDS",
                     help="instead: a team match of bots playing as the ports; photograph each bot ROUNDS times")
+    ap.add_argument("--windows", action="store_true",
+                    help="run the retail Windows client (D3D under wine) instead of the 3374 GL client")
     ap.add_argument("--out", type=Path, default=Path("/tmp/unrealizer_ut2004_fx_client"))
     ap.add_argument("--sandbox", type=Path, default=Path("/tmp/unrealizer_ut2004_matrix_sb"),
                     help="UT2004 sandbox holding the compiled ports (e.g. a port_roster --ut2004 folder)")
@@ -594,15 +659,21 @@ def main() -> int:
     names = [n for n in a.names.split(",") if n] or sorted(
         p.stem for p in (MATRIX_SB / "System").glob("*SB.upl"))
     build_run_sandbox()
+    if a.windows:
+        build_win_sandbox()
     if a.bots:
         compile_probe(names, 0, a.bots, BOT_PROBE)
     else:
         compile_probe(names, 1 if a.gib_odd else 0, 4 if a.orbit else 1, death=a.death)
     x, disp = start_xvfb()
     try:
-        log = (run_client(disp, 600, "?Game=XGame.xTeamGame?SpectatorOnly=1?NumBots=0?MinPlayers=0"
-                          "?bAutoNumBots=false?GoalScore=0?TimeLimit=0")
-               if a.bots else run_client(disp))
+        bot_opts = ("?Game=XGame.xTeamGame?SpectatorOnly=1?NumBots=0?MinPlayers=0"
+                    "?bAutoNumBots=false?GoalScore=0?TimeLimit=0")
+        if a.windows:
+            log = run_win_client(disp, 900, bot_opts if a.bots else
+                                 "?Game=XGame.xDeathMatch?NumBots=0?MinPlayers=1?bAutoNumBots=false")
+        else:
+            log = run_client(disp, 600, bot_opts) if a.bots else run_client(disp)
     finally:
         # SIGTERM so Xvfb removes its /tmp/.X<n>-lock (SIGKILL leaves it and
         # the display range fills up over many runs).
@@ -610,7 +681,7 @@ def main() -> int:
         x.wait(10)
     a.out.mkdir(parents=True, exist_ok=True)
     (a.out / "UT2004.log").write_text(log)
-    shots = sorted((RUN_SB / "ScreenShots").glob("*"))
+    shots = sorted(((WIN_SB if a.windows else RUN_SB) / "ScreenShots").glob("*"))
     for s in shots:
         shutil.copy2(s, a.out / s.name)
     lines = [l.split("[UFX] ", 1)[1].strip() for l in log.splitlines() if "[UFX] " in l]

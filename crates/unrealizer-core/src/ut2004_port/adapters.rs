@@ -920,6 +920,12 @@ pub fn load_unreal2_source(
         }
     }
 
+    // Golem is Y-up; the loader swaps Y and Z (a mirror), so its triangles
+    // reach the IR wound the other way from UE2 meshes. Blender draws both
+    // sides and hides it; UT2004 culls back faces and the body draws inside
+    // out. Wind them like an Epic .psk (the U2 pack's own meshes, U2XMP).
+    flip_winding(&mut closure.character.mesh.indices);
+
     // Rename Golem `Merc *` bones to UT2004 `Bip01 *` so stock xPawn aim twists
     // and stock Karma ragdolls (`Human.ka`) resolve natively.
     let renamed = rename_golem_merc_to_bip01(&mut closure.character);
@@ -1991,11 +1997,25 @@ pub fn load_ue2_port_source(
     }
 }
 
+/// Reverse every triangle's winding (swap its last two corners).
+fn flip_winding(indices: &mut [u32]) {
+    for t in indices.chunks_exact_mut(3) {
+        t.swap(1, 2);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ir::IrCharacter;
     use crate::ut2004_port::pose::Q_IDENTITY;
+
+    #[test]
+    fn flip_winding_reverses_each_triangle() {
+        let mut idx = vec![0, 1, 2, 3, 4, 5];
+        flip_winding(&mut idx);
+        assert_eq!(idx, vec![0, 2, 1, 3, 5, 4]);
+    }
 
     #[test]
     fn merge_head_closure_maps_shared_bones_and_adds_head_only_bones() {

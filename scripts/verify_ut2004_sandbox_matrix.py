@@ -676,6 +676,9 @@ def main() -> int:
                 {
                     "label": case["label"],
                     "display_name": res["display_name"],
+                    "package_name": res.get("package_name"),
+                    "stock_baseline": res.get("stock_baseline"),
+                    "team_skins": [t.get("method") for t in res.get("team_skins", [])],
                     "compile_ok": bool((res.get("compile") or {}).get("success")),
                     "checks": checks,
                 }

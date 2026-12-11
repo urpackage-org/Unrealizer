@@ -139,10 +139,33 @@ The harness compiles all five ports via `port-ut2004 --compile`, checks all 8 bi
 
 ---
 
-## Status (2026-12-10, local only)
+## Team skins
 
-Checked against the porting checklist (`~/Projects/ut2004-port-check`, `portcheck check` with a `[reference]` table pinning each port to its `stock_baseline`), 11-character sandbox:
+Every port gets `<BodySkin>_0..3` (red, blue, green, gold) and, when the face slot has team art, `<FaceSkin>_0..3` plus `TeamFace=1` (`ut2004_port/team.rs`). Team-coloured slots are moved to skins 0 and 1, because UT2004's `SpeciesType.SetTeamSkin` only swaps those two. Each game keeps its own method:
 
-- timing PASS 10/11 (UC2 Lauren: no swim clips in the source); scale PASS 11/11; ground 9 pass, 2 warn; vehicles 1 pass, 8 warn (6.9-8.1% of height, knees); weapons within 4% of stock except Xan Boss (kept own grip by choice).
-- Retail 3369 soak: 11/11 load and animate.
-- Not done (stopped by owner 2026-12-10): red/blue/green/gold team skins (portcheck wants `{BodySkin}_0..3`), UC2 Lauren swim, lining up the release packs against these ports.
+| source | how |
+|---|---|
+| UT99 `<skin>T_0..3`, Unreal II `<stem>_Red/_Blue/_Green/_Gold` | the game's own four textures |
+| UT3 `_VRed_`/`_VBlue_`, UT2004/UC1 `<skin>_0/_1` | red and blue as shipped; green and gold are the red art hue-rotated inside the red-vs-blue region to 120 and 60 degrees (UC2 `TeamInfo` hues). This is how UT99 built its own four (checked: 5-10/255 mean error vs UT99's real green and gold) |
+| UC2 `<stem>_Team` | UC2 `TeamSkinShader.psh`: `lerp(team, team * c0, saturate(128 * team.a))` with UC2 `TeamInfo` colours, alpha from the neutral skin. The shader's self-illumination from the same selector is not carried over |
+
+`port_report.json` lists `team_skins` (method, sources, region share, hue rotation). The sandbox soak calls `SetTeamSkin` for all four teams and checks the pawn's skins.
+
+## Moves the source has none of
+
+If a source has no clip at all for a stock slot (UC2 has no swimming), `SwimF/B/L/R` and `Swim_Tread` are stock's clips moved onto the character's skeleton (`motion.rs::retarget_stock_clip`): pelvis and spine take stock's change of orientation and height-scaled move, spine and arm/leg segments point where stock's do, head/hands/feet take stock's orientation change. The port notes the largest segment angle off stock (UC2 Lauren: 0.36 deg).
+
+## Release packs vs ports
+
+`scripts/release_lineup.py --matrix <matrix_report.json> --sandbox <sandbox> --out <dir>` runs `portcheck` once per port and once per matching release-pack character and writes a side-by-side table. Last run: [ut2004-port-lineup.md](ut2004-port-lineup.md).
+
+---
+
+## Status (2026-12-11, local only)
+
+Checked against the porting checklist (`~/Projects/ut2004-port-check`, `portcheck check` with a `[reference]` pin per port), 11-character sandbox:
+
+- timing PASS on every port (Lauren's swim now filled); scale PASS 11/11; team skins PASS (all four colours, live `SetTeamSkin` check 11/11); weapons within 4% of stock except Xan Boss (kept own grip by choice); vehicles WARN 7-8% of height (knees).
+- Retail 3369 soak: 11/11 load, animate and switch team skins.
+- Against the release packs (9 pairs, measured items): ports better on 24, release better on 7, same on 23. Ports win on timing (no foot slide, stock one-shot lengths), weapon hold and ground; the release packs still win on the vehicle seat pose (2.8-5.1% vs the ports' 6.9-8.0%).
+- Open: vehicle seat pose to release-pack level; UC1 has no matching release character for the stock-merc test asset; U2 pack has no MarineLight (compared with MarineMedium).

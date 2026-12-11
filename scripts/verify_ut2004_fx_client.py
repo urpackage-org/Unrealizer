@@ -53,6 +53,7 @@ var string PendingShot;
 var int ShotOf, Orbit, Views;
 var float Span[16];
 var vector DeathLoc[16];
+var class<DamageType> DeathType;
 
 function PostBeginPlay()
 {
@@ -192,7 +193,7 @@ function Timer()
                 PC.ClientSetViewTarget(Pawns[i]);
                 PC.bBehindView = true;
                 PC.ClientSetBehindView(true);
-                Pawns[i].Died(None, class'DamTypeShockBeam', Pawns[i].Location);
+                Pawns[i].Died(None, DeathType, Pawns[i].Location);
             }
         if (ShotOf < 0)
         {
@@ -348,6 +349,125 @@ __TARGETS__
 '''
 
 
+BOT_PROBE = r'''class UnrealizerFxProbe extends Mutator;
+
+// --bots: a team match of bots playing as the ports. The local player
+// spectates; the camera follows each bot in turn and photographs it.
+var array<string> Targets;
+var int GibParity, Views;
+var PlayerController PC;
+var int Step, Cam, Shot, Round;
+var bool bShotPending;
+
+function PostBeginPlay()
+{
+    Super.PostBeginPlay();
+    SetTimer(4.0, false);
+}
+
+function Bot NthBot(int n)
+{
+    local Controller C;
+    local int i;
+    for (C = Level.ControllerList; C != None; C = C.NextController)
+        if (Bot(C) != None && C.Pawn != None)
+        {
+            if (i == n)
+                return Bot(C);
+            i++;
+        }
+    return None;
+}
+
+function int CountBots()
+{
+    local Controller C;
+    local int i;
+    for (C = Level.ControllerList; C != None; C = C.NextController)
+        if (Bot(C) != None)
+            i++;
+    return i;
+}
+
+function LogBots(string Tag)
+{
+    local Controller C;
+    local string W;
+    for (C = Level.ControllerList; C != None; C = C.NextController)
+        if (Bot(C) != None)
+        {
+            W = "none";
+            if (C.Pawn != None && C.Pawn.Weapon != None)
+                W = string(C.Pawn.Weapon.Class.Name);
+            Log("[UFX] " $ Tag $ " who=" $ C.PlayerReplicationInfo.CharacterName $ " team="
+                $ C.GetTeamNum() $ " kills=" $ C.PlayerReplicationInfo.Kills
+                $ " deaths=" $ int(C.PlayerReplicationInfo.Deaths) $ " alive=" $ (C.Pawn != None)
+                $ " weapon=" $ W $ " state=" $ C.GetStateName());
+        }
+}
+
+function Timer()
+{
+    local int i;
+    local Bot B;
+    local name Seq;
+    local float Frame, Rate;
+    if (Step == 0)
+    {
+        PC = Level.GetLocalPlayerController();
+        for (i = 0; i < Targets.Length; i++)
+            DeathMatch(Level.Game).AddBot(Targets[i]);
+        Log("[UFX] ADDED " $ CountBots());
+        Step = 1;
+        SetTimer(1.5, true);
+        return;
+    }
+    Step++;
+    if (bShotPending)
+    {
+        Log("[UFX] SHOT " $ Shot);
+        Shot++;
+        PC.ConsoleCommand("shot");
+        bShotPending = false;
+        return;
+    }
+    // Let them play for a while before the first photo.
+    if (Step < 12)
+        return;
+    if (Cam >= CountBots())
+    {
+        Cam = 0;
+        Round++;
+        LogBots("ROUND" $ Round);
+        if (Round >= Views)
+        {
+            Log("[UFX] DONE");
+            SetTimer(0, false);
+            return;
+        }
+    }
+    B = NthBot(Cam);
+    Cam++;
+    if (B == None)
+        return;
+    PC.SetViewTarget(B.Pawn);
+    PC.bBehindView = true;
+    PC.ClientSetViewTarget(B.Pawn);
+    PC.ClientSetBehindView(true);
+    B.Pawn.GetAnimParams(0, Seq, Frame, Rate);
+    Log("[UFX] VIEW " $ Shot $ " who=" $ B.PlayerReplicationInfo.CharacterName $ " team=" $ B.GetTeamNum()
+        $ " weapon=" $ B.Pawn.Weapon.Class.Name $ " speed=" $ int(VSize(B.Pawn.Velocity))
+        $ " phys=" $ B.Pawn.Physics $ " anim=" $ Seq);
+    bShotPending = true;
+}
+
+defaultproperties
+{
+__TARGETS__
+}
+'''
+
+
 def link_tree(src: Path, dst: Path) -> None:
     dst.mkdir(parents=True, exist_ok=True)
     if not src.is_dir():
@@ -375,11 +495,13 @@ def build_run_sandbox() -> None:
         link_tree(MATRIX_SB / d, RUN_SB / d)
 
 
-def compile_probe(names: list[str], gib_parity: int = 0, views: int = 1) -> None:
+def compile_probe(names: list[str], gib_parity: int = 0, views: int = 1, src: str = PROBE,
+                  death: str = "XWeapons.DamTypeShockBeam") -> None:
     d = MATRIX_SB / "UnrealizerFxProbe/Classes"
     d.mkdir(parents=True, exist_ok=True)
     targets = "\n".join(f'    Targets({i})="{n}"' for i, n in enumerate(names))
-    (d / "UnrealizerFxProbe.uc").write_text(PROBE.replace("__TARGETS__", targets + f"\n    GibParity={gib_parity}\n    Views={views}"))
+    (d / "UnrealizerFxProbe.uc").write_text(src.replace("__TARGETS__", targets + f"\n    GibParity={gib_parity}\n    Views={views}"
+                    + (f"\n    DeathType=Class'{death}'" if src is PROBE else "")))
     ini = MATRIX_SB / "System/UT2004.ini"
     lines = [l for l in ini.read_text(encoding="latin-1").splitlines() if l.strip() != "EditPackages=UnrealizerFxProbe"]
     last = max(i for i, l in enumerate(lines) if l.startswith("EditPackages="))
@@ -417,7 +539,8 @@ def start_xvfb() -> tuple[subprocess.Popen, str]:
     raise SystemExit("no Xvfb display")
 
 
-def run_client(disp: str, timeout_s: int = 480) -> str:
+def run_client(disp: str, timeout_s: int = 480,
+               opts: str = "?Game=XGame.xDeathMatch?NumBots=0?MinPlayers=1?bAutoNumBots=false") -> str:
     sys_dir = RUN_SB / "System"
     shots = RUN_SB / "ScreenShots"
     shutil.rmtree(shots, ignore_errors=True)
@@ -425,8 +548,7 @@ def run_client(disp: str, timeout_s: int = 480) -> str:
     log = sys_dir / "UT2004.log"
     if log.exists() or log.is_symlink():
         log.unlink()
-    url = (f"{MAP}?Game=XGame.xDeathMatch?Mutator=UnrealizerFxProbe.UnrealizerFxProbe"
-           "?quickstart=1?numplay=1?NumBots=0?MinPlayers=1?bAutoNumBots=false")
+    url = f"{MAP}?Mutator=UnrealizerFxProbe.UnrealizerFxProbe?quickstart=1?numplay=1{opts}"
     env = dict(os.environ, DISPLAY=disp, SDL_VIDEODRIVER="x11")
     env.pop("WAYLAND_DISPLAY", None)
     with (sys_dir / "UT2004_client.out").open("wb") as sink:
@@ -458,6 +580,10 @@ def main() -> int:
                     help="gib the odd-numbered ports and kill the even ones (second pass)")
     ap.add_argument("--orbit", action="store_true",
                     help="three extra close-ups of each ragdoll (both sides, above)")
+    ap.add_argument("--death", default="XWeapons.DamTypeShockBeam",
+                    help="damage type of the probe's kills (XWeapons.DamTypeLinkShaft skeletizes)")
+    ap.add_argument("--bots", type=int, default=0, metavar="ROUNDS",
+                    help="instead: a team match of bots playing as the ports; photograph each bot ROUNDS times")
     ap.add_argument("--out", type=Path, default=Path("/tmp/unrealizer_ut2004_fx_client"))
     ap.add_argument("--sandbox", type=Path, default=Path("/tmp/unrealizer_ut2004_matrix_sb"),
                     help="UT2004 sandbox holding the compiled ports (e.g. a port_roster --ut2004 folder)")
@@ -468,10 +594,15 @@ def main() -> int:
     names = [n for n in a.names.split(",") if n] or sorted(
         p.stem for p in (MATRIX_SB / "System").glob("*SB.upl"))
     build_run_sandbox()
-    compile_probe(names, 1 if a.gib_odd else 0, 4 if a.orbit else 1)
+    if a.bots:
+        compile_probe(names, 0, a.bots, BOT_PROBE)
+    else:
+        compile_probe(names, 1 if a.gib_odd else 0, 4 if a.orbit else 1, death=a.death)
     x, disp = start_xvfb()
     try:
-        log = run_client(disp)
+        log = (run_client(disp, 600, "?Game=XGame.xTeamGame?SpectatorOnly=1?NumBots=0?MinPlayers=0"
+                          "?bAutoNumBots=false?GoalScore=0?TimeLimit=0")
+               if a.bots else run_client(disp))
     finally:
         # SIGTERM so Xvfb removes its /tmp/.X<n>-lock (SIGKILL leaves it and
         # the display range fills up over many runs).

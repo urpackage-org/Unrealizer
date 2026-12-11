@@ -777,6 +777,42 @@ pub fn port_bundle_to_ut2004(
                     late.join(", ")
                 ));
             }
+            // The rest of stock's set (directional jumps, taunts, gestures,
+            // idles): xPawn plays them by name, and a missing one leaves the
+            // body frozen in its last pose. The seat is step 5d's.
+            let mut rest = Vec::new();
+            for stock_seq in &stock_ch.animations {
+                let slot = stock_seq.name.as_str();
+                if slot.to_ascii_lowercase().starts_with("vehicle")
+                    || find(&bundle.closure.character.animations, slot).is_some()
+                {
+                    continue;
+                }
+                let retarget = if biped_named {
+                    retarget_stock_clip_delta
+                } else {
+                    retarget_stock_clip
+                };
+                if let Some(r) = retarget(
+                    &subj_rig,
+                    s_idle.as_ref(),
+                    subj_h,
+                    &stock_rig,
+                    r_idle.as_ref(),
+                    stock_seq,
+                    stock_h,
+                ) {
+                    rest.push(slot.to_string());
+                    bundle.closure.character.animations.push(r.seq);
+                }
+            }
+            if !rest.is_empty() {
+                notes.push(format!(
+                    "moved {} more stock UT2004 clip(s) for the full animation set: {}",
+                    rest.len(),
+                    rest.join(", ")
+                ));
+            }
         }
     }
 

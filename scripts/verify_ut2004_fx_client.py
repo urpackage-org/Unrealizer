@@ -451,6 +451,7 @@ def run_client(disp: str, timeout_s: int = 480) -> str:
 
 
 def main() -> int:
+    global MATRIX_SB
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--names", default="")
     ap.add_argument("--gib-odd", action="store_true",
@@ -458,7 +459,10 @@ def main() -> int:
     ap.add_argument("--orbit", action="store_true",
                     help="three extra close-ups of each ragdoll (both sides, above)")
     ap.add_argument("--out", type=Path, default=Path("/tmp/unrealizer_ut2004_fx_client"))
+    ap.add_argument("--sandbox", type=Path, default=Path("/tmp/unrealizer_ut2004_matrix_sb"),
+                    help="UT2004 sandbox holding the compiled ports (e.g. a port_roster --ut2004 folder)")
     a = ap.parse_args()
+    MATRIX_SB = a.sandbox
     if not (MATRIX_SB / "System").is_dir():
         raise SystemExit(f"run verify_ut2004_sandbox_matrix.py --keep-sandbox first ({MATRIX_SB})")
     names = [n for n in a.names.split(",") if n] or sorted(
@@ -469,7 +473,10 @@ def main() -> int:
     try:
         log = run_client(disp)
     finally:
-        x.kill()
+        # SIGTERM so Xvfb removes its /tmp/.X<n>-lock (SIGKILL leaves it and
+        # the display range fills up over many runs).
+        x.terminate()
+        x.wait(10)
     a.out.mkdir(parents=True, exist_ok=True)
     (a.out / "UT2004.log").write_text(log)
     shots = sorted((RUN_SB / "ScreenShots").glob("*"))

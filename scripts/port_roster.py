@@ -71,7 +71,7 @@ UNREAL2: dict[str, dict] = {
     # clips folds them up, so they keep their own (world-space retarget: TODO).
     "U2KaiSB": u2("Kai", "Kai/KaiClothed.gem", "KaiClothed", None, PLAYER_RAG),
     "U2NebanSB": u2("Neban", "Neban/Neban.gem", "Neban", ARMOR, PLAYER_RAG),
-    "U2ToscSB": u2("Tosc", "Tosc/Tosc.gem", "Tosc", None, None),
+    "U2ToscSB": u2("Tosc", "Tosc/Tosc.gem", "Tosc", None, PLAYER_RAG),
     "U2DaltonSB": u2("Dalton", "Player/PlayerGame.gem", "PlayerGame", ARMOR, PLAYER_RAG),
     "U2DaltonAtlantisSB": u2("DaltonAtlantis", "Player/PlayerAtlantis.gem", "PlayerAtlantis", ARMOR, PLAYER_RAG),
     "U2DrMeyerSB": u2("DrMeyer", "Colonists/ColonistMale.gem", "ScientistMaleMeyer", ARMOR, PLAYER_RAG),
@@ -91,7 +91,7 @@ def pack_records(upl: Path) -> dict[str, dict[str, str]]:
     for line in upl.read_bytes().decode("latin-1").splitlines():
         m = re.search(r"Mesh=\w+\.(\w+)", line)
         if m:
-            out[m.group(1)] = dict(re.findall(r"(\w+)=([^,)]*)", line))
+            out[m.group(1)] = dict(re.findall(r"(\w+)=([^,)]*)", line), _line=line)
     return out
 
 
@@ -111,11 +111,26 @@ def register_u2(port: str, c: dict, rec: dict[str, str]) -> None:
         pvs.RAGDOLLS.pop(port, None)
 
 
+def release_record(upl: Path, rec: dict[str, str]) -> None:
+    """Give a port's player record the pack's display name, portrait and
+    description (`Text`), so the menu shows what the release pack showed."""
+    line = upl.read_text(encoding="latin-1")
+    name = re.search(r'DefaultName=("[^"]*")', rec["_line"]).group(1)
+    text = re.search(r'Text="([^"]*)"', rec["_line"])
+    line = re.sub(r'DefaultName="[^"]*"', f"DefaultName={name}", line)
+    if rec.get("Portrait"):
+        line = re.sub(r"Portrait=[^,)]*", f'Portrait={rec["Portrait"]}', line)
+    if text and "Text=" not in line:
+        line = line.replace(",Menu=", f',Text="{text.group(1)}",Menu=', 1)
+    upl.write_text(line, encoding="latin-1")
+
+
 def write_portcheck_config(path: Path, sandbox: Path, report: dict[str, dict]) -> None:
     """A portcheck pack config for the sandbox, each port pinned to the stock
     mesh Unrealizer fitted it to (without a pin portcheck guesses one by rig,
     e.g. Bot.BotA for a non-Biped skeleton, and grades against the wrong body)."""
-    ok = sorted(n for n, e in report.items() if e.get("ok"))
+    ok = sorted(e.get("package", n) for n, e in report.items() if e.get("ok"))
+    base = {e.get("package", n): e.get("stock_baseline") for n, e in report.items()}
     lines = [
         f'name = "Unrealizer ports in {sandbox.name}"',
         f'search = [{json.dumps(str(sandbox / "System"))}, {json.dumps(str(sandbox / "KarmaData"))}]',
@@ -125,7 +140,7 @@ def write_portcheck_config(path: Path, sandbox: Path, report: dict[str, dict]) -
         "",
         "[reference]",
     ]
-    lines += [f'"{n}.{n}Mesh" = "{report[n]["stock_baseline"]}"' for n in ok if report[n].get("stock_baseline")]
+    lines += [f'"{n}.{n}Mesh" = "{base[n]}"' for n in ok if base.get(n)]
     path.write_text("\n".join(lines) + "\n")
 
 
@@ -137,6 +152,8 @@ def main() -> int:
     ap.add_argument("--bin", type=Path, default=HERE.parent / "target/release/unrealizer")
     ap.add_argument("--ut2004", type=Path, help="write into this UT2004 folder (a sandbox) instead of --out")
     ap.add_argument("--compile", action="store_true", help="with --ut2004: build the .u packages there")
+    ap.add_argument("--release", action="store_true",
+                    help="release names: no SB suffix; the pack's display name, portrait and description")
     ap.add_argument("--install", type=Path, default=pvs.LIVE, help="UT2004 install to read stock sounds from")
     a = ap.parse_args()
     roster = ROSTERS[a.roster]
@@ -150,13 +167,15 @@ def main() -> int:
         if only and port not in only:
             continue
         rec = recs.get(c["pack"]) or recs.get(c["pack"].removesuffix("Beard"))
-        entry: dict = {"source": c.get("source") or c["xmp"], "asset": c["asset"], "pack": c["pack"]}
+        # Release builds drop the sandbox `SB` suffix from package names.
+        name = port.removesuffix("SB") if a.release else port
+        entry: dict = {"package": name, "source": c.get("source") or c["xmp"], "asset": c["asset"], "pack": c["pack"]}
         if "xmp" in c:
             cmd = [str(a.bin), "--json", "port-ut2004", str(U2_XMP / c["xmp"]),
-                   "--skins", str(U2_XMP / "Textures/CharactersT.utx"), "--name", port]
+                   "--skins", str(U2_XMP / "Textures/CharactersT.utx"), "--name", name]
         else:
             cmd = [str(a.bin), "--json", "port-ut2004", str(U2_CHARS / c["source"]), "--from", "unreal2",
-                   "--skins", str(U2_GAME / "textures/GlmCharactersT.utx"), "--name", port]
+                   "--skins", str(U2_GAME / "textures/GlmCharactersT.utx"), "--name", name]
             if c["anims"]:
                 cmd += ["--anim-pkg", str(U2_CHARS / c["anims"])]
         if c["asset"]:
@@ -167,26 +186,26 @@ def main() -> int:
         if story.is_dir():
             cmd += ["--team-skins", str(story)]
         if rec:
-            register_u2(port, c, rec)
-            spec = pvs.build(port, a.install)
+            register_u2(name, c, rec)
+            spec = pvs.build(name, a.install)
             if c["ragdoll"] and "source" in c and spec.get("fx", {}).get("ragdoll_source"):
                 spec["fx"]["ragdoll_source"]["skeleton"] = str(U2_CHARS / c["source"])
-            (specs / f"{port}.json").write_text(json.dumps(spec, indent=1))
-            cmd += ["--voice", str(specs / f"{port}.json")]
+            (specs / f"{name}.json").write_text(json.dumps(spec, indent=1))
+            cmd += ["--voice", str(specs / f"{name}.json")]
             entry["missing_sounds"] = len(spec["source"].get("missing", []))
         else:
             entry["note"] = f"no {c['pack']} record in the pack's .upl: stock voice"
         if a.ut2004:
             cmd += ["--ut2004", str(a.ut2004)] + (["--compile"] if a.compile else [])
         else:
-            cmd += ["-o", str(a.out / port)]
+            cmd += ["-o", str(a.out / name)]
         r = subprocess.run(cmd, capture_output=True, text=True)
         try:
             res = json.loads(r.stdout)
         except json.JSONDecodeError:
             res = {}
         entry["ok"] = r.returncode == 0
-        if entry["ok"] and a.ut2004 and a.compile and not (a.ut2004 / "System" / f"{port}.u").exists():
+        if entry["ok"] and a.ut2004 and a.compile and not (a.ut2004 / "System" / f"{name}.u").exists():
             entry["ok"], r = False, subprocess.CompletedProcess([], 1, "", "compile failed: see System/UCC.log")
         notes = res.get("notes", [])
         entry["stock_baseline"] = res.get("stock_baseline")
@@ -194,7 +213,9 @@ def main() -> int:
             # Keep each port's own report; the sandbox's port_report.json
             # only holds the last one.
             (rpath.parent / "port_reports").mkdir(parents=True, exist_ok=True)
-            (rpath.parent / "port_reports" / f"{port}.json").write_text(json.dumps(res, indent=1) + "\n")
+            (rpath.parent / "port_reports" / f"{name}.json").write_text(json.dumps(res, indent=1) + "\n")
+        if a.release and entry["ok"] and rec and a.ut2004:
+            release_record(a.ut2004 / "System" / f"{name}.upl", rec)
         entry["warnings"] = [n for n in notes if n.lower().startswith("warning")]
         entry["ragdoll"] = next((n for n in notes if n.startswith("ragdoll ")), None)
         if not entry["ok"]:

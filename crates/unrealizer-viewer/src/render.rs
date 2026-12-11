@@ -455,8 +455,13 @@ struct GpuModel {
     /// Photo-mode scenery: receives shadows but casts none.
     backdrop: bool,
     model_bind: wgpu::BindGroup,
+    model_buf: wgpu::Buffer,
     materials: Vec<(wgpu::BindGroup, unrealizer_core::ir::material::BlendMode)>,
     wire: Vec<(wgpu::Buffer, u32)>,
+    /// What the vertex buffers and model uniform hold now, so a pose update
+    /// only rewrites models that changed.
+    uploaded_pose: Option<Arc<Pose>>,
+    uploaded_transform: Mat4,
 }
 
 struct GpuPart {
@@ -1040,7 +1045,7 @@ impl ViewportRenderer {
             .filter(|m| m.visible)
             .map(|m| {
                 let mut gpu =
-                    self.upload_model(device, queue, &m.mesh, m.transform, m.pose.as_deref());
+                    self.upload_model(device, queue, &m.mesh, m.transform, m.pose.as_ref());
                 gpu.backdrop = m.backdrop;
                 gpu
             })
@@ -1096,6 +1101,31 @@ impl ViewportRenderer {
     fn update_poses(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene) {
         let visible = scene.models().iter().filter(|m| m.visible);
         for (gpu, m) in self.models.iter_mut().zip(visible) {
+            let same_pose = match (&gpu.uploaded_pose, &m.pose) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            };
+            let same_transform = gpu.uploaded_transform == m.transform;
+            if same_pose && same_transform {
+                continue;
+            }
+            if !same_transform {
+                let model_uniform = ModelUniform {
+                    model: m.transform.to_cols_array(),
+                    normal_matrix: m.transform.inverse().transpose().to_cols_array(),
+                };
+                queue.write_buffer(&gpu.model_buf, 0, bytemuck::bytes_of(&model_uniform));
+                gpu.uploaded_transform = m.transform;
+            }
+            if same_pose {
+                gpu.wire = line_buffers(
+                    device,
+                    &wire_vertices(&m.mesh, m.transform, m.pose.as_deref()),
+                );
+                continue;
+            }
+            gpu.uploaded_pose = m.pose.clone();
             let vertices = mesh_vertices(&m.mesh, m.pose.as_deref());
             for part in &gpu.parts {
                 match &part.remap {
@@ -1121,8 +1151,10 @@ impl ViewportRenderer {
         queue: &wgpu::Queue,
         mesh: &ViewMesh,
         transform: Mat4,
-        pose: Option<&Pose>,
+        pose_arc: Option<&Arc<Pose>>,
     ) -> GpuModel {
+        let pose = pose_arc.map(|p| p.as_ref());
+        let pose_arc = pose_arc.cloned();
         let vertices = mesh_vertices(mesh, pose);
         let vertex_count = vertices.len() as u32;
         // Drop out-of-range triangles rather than fault on a bad reader.
@@ -1149,7 +1181,7 @@ impl ViewportRenderer {
         let model_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("model"),
             contents: bytemuck::bytes_of(&model_uniform),
-            usage: wgpu::BufferUsages::UNIFORM,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let model_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("model"),
@@ -1336,8 +1368,11 @@ impl ViewportRenderer {
             parts,
             backdrop: false,
             model_bind,
+            model_buf,
             materials,
             wire: line_buffers(device, &wire),
+            uploaded_pose: pose_arc,
+            uploaded_transform: transform,
         }
     }
 

@@ -47,6 +47,7 @@ cargo run --release -p unrealizer-viewer -- [folder|package|.gltf]  # 3D viewer 
 cargo run --release -p unrealizer-cli -- render <asset> [--recipe r.json] [--style neon] -o shot.png  # Photo-mode render (docs/viewer/photo-mode.md)
 cargo run --release -p unrealizer-cli -- movie matinee|import <map> [-o out.movie.json]   # Map cutscenes (UE2 Matinee, UE1 InterpolationPoint paths) -> shot files (docs/movie.md)
 cargo run --release -p unrealizer-cli -- movie preset orbit|dolly|flythrough <asset|map> -o x.movie.json [--render x.mp4]   # Shot templates
+cargo run --release -p unrealizer-cli -- movie duel <map> --a <char.ukx> --a-asset X --a-weapon minigun --b ... --b-weapon shock -o duel.movie.json [--render duel.mp4]   # Two-fighter action scene: acting, weapons, effects, sound
 cargo run --release -p unrealizer-cli -- movie render <x.movie.json> -o out.mp4 [--draft] | movie frame <x.movie.json> -t S -o f.png   # Film a shot file / check one moment
 cargo run -p unrealizer-cli -- script extract <Pkg.u> -o <dir>   # UnrealScript source out of a package (docs/unrealscript.md)
 python3 scripts/sweep.py run <install|mod|archive>... --out <dir> && python3 scripts/sweep.py report <dir>  # Batch-test many packages: convert, scripts, renders, checks (docs/sweep.md)

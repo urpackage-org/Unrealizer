@@ -45,6 +45,47 @@ pub enum MovieCommand {
     },
     /// Make a shot file from a template: orbit, dolly or flythrough
     Preset(PresetArgs),
+    /// A two-character duel scene in a map: acting, weapons, effects,
+    /// sound and five camera setups
+    Duel(DuelArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct DuelArgs {
+    /// Map to fight in
+    pub map: PathBuf,
+    /// First fighter's package (e.g. HumanFemaleA.ukx)
+    #[arg(long)]
+    pub a: PathBuf,
+    #[arg(long)]
+    pub a_asset: Option<String>,
+    /// minigun, shock, link, rocket, flak, assault or sniper
+    #[arg(long, default_value = "minigun")]
+    pub a_weapon: String,
+    /// Second fighter's package (default: the first one's)
+    #[arg(long)]
+    pub b: Option<PathBuf>,
+    #[arg(long)]
+    pub b_asset: Option<String>,
+    #[arg(long, default_value = "shock")]
+    pub b_weapon: String,
+    /// Music file (.ogg .mp3 .wav); default: the map's own UT2004 track if found
+    #[arg(long)]
+    pub music: Option<PathBuf>,
+    /// No music
+    #[arg(long)]
+    pub no_music: bool,
+    /// Player starts to use, e.g. 3,7 (default: picked)
+    #[arg(long, value_delimiter = ',')]
+    pub spawns: Vec<usize>,
+    /// Shot file to write
+    #[arg(short, long)]
+    pub output: PathBuf,
+    /// Also render it to this video
+    #[arg(long)]
+    pub render: Option<PathBuf>,
+    #[arg(long)]
+    pub draft: bool,
 }
 
 #[derive(Args, Debug)]
@@ -146,6 +187,7 @@ pub fn run(cmd: &MovieCommand) -> anyhow::Result<()> {
             height,
         } => frame(movie, *time, output, *width, *height),
         MovieCommand::Preset(args) => preset(args),
+        MovieCommand::Duel(args) => duel(args),
     }
 }
 
@@ -404,7 +446,11 @@ fn preset(args: &PresetArgs) -> anyhow::Result<()> {
         presets::Template::Orbit | presets::Template::Dolly => {
             let mesh = loader(&input, args.asset.as_deref())
                 .map_err(|e| super::explain_missing_asset(e, &args.input))?;
-            let height = mesh.bounds().map_or(180.0, |(lo, hi)| hi.z - lo.z);
+            let mut height = mesh.bounds().map_or(180.0, |(lo, hi)| hi.z - lo.z);
+            if args.map.is_some() {
+                // Placed in a map, the actor is drawn at the game's own size.
+                height *= mesh.skin.as_ref().map_or(1.0, |s| s.game_scale);
+            }
             let asset = args.asset.as_deref().or(Some(mesh.name.as_str()));
             let mut m = if template == presets::Template::Orbit {
                 presets::orbit(
@@ -443,6 +489,68 @@ fn preset(args: &PresetArgs) -> anyhow::Result<()> {
             shift_cameras_to_spawn(&mut m)?;
             m.save(&args.output)?;
         }
+        render_with(
+            &m,
+            &Output::from_path(out),
+            &RenderOptions {
+                draft: args.draft,
+                ..Default::default()
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn duel(args: &DuelArgs) -> anyhow::Result<()> {
+    use unrealizer_viewer::movie::scenario;
+    let map = std::fs::canonicalize(&args.map).unwrap_or_else(|_| args.map.clone());
+    let mesh = loader(&map, None)?;
+    let abs = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let a_src = abs(&args.a);
+    let b_src = abs(args.b.as_deref().unwrap_or(&args.a));
+    let spec = scenario::DuelSpec {
+        map: map.clone(),
+        a: scenario::ut2004_fighter(&a_src, args.a_asset.as_deref(), &args.a_weapon),
+        b: scenario::ut2004_fighter(&b_src, args.b_asset.as_deref(), &args.b_weapon),
+        music: if args.no_music {
+            None
+        } else {
+            args.music
+                .as_deref()
+                .map(abs)
+                .or_else(|| scenario::map_music(&map))
+        },
+        spawns: match args.spawns.as_slice() {
+            [a, b] => Some((*a, *b)),
+            [] => None,
+            _ => bail!("--spawns takes two numbers, e.g. 3,7"),
+        },
+    };
+    let mut spec = spec;
+    for f in [&mut spec.a, &mut spec.b] {
+        if let Ok(mesh) = loader(&f.source, f.asset.as_deref()) {
+            let scale = mesh.skin.as_ref().map_or(1.0, |s| s.game_scale);
+            f.height = mesh.bounds().map_or(0.0, |(lo, hi)| hi.z - lo.z) * scale;
+        }
+    }
+    if spec.a.weapon.is_none() {
+        eprintln!(
+            "No Weapons.ukx next to {}: fighting bare-handed",
+            a_src.display()
+        );
+    }
+    let m = scenario::duel(&spec, &mesh)?;
+    m.save(&args.output)?;
+    eprintln!(
+        "Wrote {} ({:.1}s){}",
+        args.output.display(),
+        m.duration(),
+        m.music
+            .as_ref()
+            .map(|x| format!(", music {}", x.sound.file.display()))
+            .unwrap_or_default()
+    );
+    if let Some(out) = &args.render {
         render_with(
             &m,
             &Output::from_path(out),

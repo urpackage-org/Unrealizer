@@ -21,6 +21,10 @@ unrealizer movie preset orbit HumanFemaleA.ukx --asset HumanFemaleA --anim Idle_
 unrealizer movie preset dolly MercFemaleA.ukx --map DM-Rankin.ut2 --spawn 2 -o dolly.movie.json
 unrealizer movie preset flythrough DM-Rankin.ut2 -o fly.movie.json
 
+# A shoot-out: two fighters, weapons, effects, music and five camera angles
+unrealizer movie duel DM-Rankin.ut2 --a Animations/Jugg.ukx --a-asset JuggMaleA --a-weapon minigun \
+  --b Animations/HumanFemaleA.ukx --b-asset MercFemaleA --b-weapon shock -o duel.movie.json --render duel.mp4
+
 # Check one moment before filming the whole thing
 unrealizer movie frame inferno.movie.json -t 12.5 -o check.png
 ```
@@ -42,6 +46,18 @@ Open a map or character, then the **Movie** tab:
   camera key at the playhead; *Key here* deletes it.
 - **Export video**: Draft 720p, YouTube 1080p 30/60, Master 4K. Export runs in
   the background with progress and Cancel.
+- **Action scene** (a UT2004 map is open): pick two fighters (stock UT2004
+  characters are filled in), their weapons and the music (the map's own track),
+  then *Make a duel*.
+- **Cast**: every character in the movie. Click one to pick it, then at the
+  playhead **M** sends it running to the viewport's centre and **G** makes it fire
+  at the nearest fighter. Right-click for walk, go down, cheer, taunt, face
+  someone, give a weapon, remove. *Add Fighter 1 at the view's centre* drops in a
+  new character.
+- **Music**: pick any `.ogg`/`.mp3`/`.wav`, *Use this music* or *No music*.
+- **Preview** (**P**, or double-click a cast member): renders the playhead's frame
+  as the export will look. The viewport itself only shows the camera moves;
+  characters, weapons and effects show in the preview and the export.
 - **Esc** stops playback, then returns to the Details tab.
 
 ## Shot file
@@ -80,6 +96,54 @@ Open a map or character, then the **Movie** tab:
 - `photo` takes any Photo mode recipe setting for full control of the look.
 - Relative paths are relative to the shot file.
 
+### Acting
+
+```json
+{ "id": "jugg", "source": "Animations/Jugg.ukx", "asset": "JuggMaleA", "position": [-580, -596, 0],
+  "face": "merc",
+  "weapon": { "source": "Animations/Weapons.ukx", "asset": "Minigun_3rd" },
+  "moves": [ { "start": 3, "to": [408, 207, 0], "gait": "run" },
+             { "start": 8, "to_actor": "merc", "stop_short": 150, "gait": "walk" } ],
+  "fire":  [ { "start": 4.4, "duration": 2, "rate": 14, "kind": "tracer", "target": "merc",
+               "sound": { "file": "Sounds/WeaponSounds.uax", "object": "BMiniGunFire" } } ],
+  "anims": [ { "start": 7.6, "name": "gesture_cheer" },
+             { "start": 6.45, "name": "DeathB", "hold": true } ] }
+```
+
+- `moves`: `to` is an offset from where the actor starts; `to_actor` runs at
+  another actor and stops `stop_short` units away. `gait` is `run` (440 u/s,
+  UT2004's GroundSpeed), `walk` or `crouch` (40% of that); `speed` overrides it.
+  The actor turns towards where it goes at 540°/s, plays RunF/WalkF/CrouchF while
+  moving and its idle when still, and stands on the map floor.
+- `face`: whom to turn to when not moving.
+- `weapon`: a mesh held on the `righthand` socket (UT2004 `Bone_weapon`), with
+  `offset`/`rot`/`scale` tweaks; `hold` (`rifle`/`biggun`) picks the aim and fire
+  animations (default from the name).
+- `fire`: bursts of `rate` shots a second. `kind` is `tracer`, `beam` or `bolt`;
+  `color` overrides the weapon colour; aim at `target` (an actor) or `at` (a
+  point), scattered by `spread` units. Each shot draws a muzzle flash, the shot
+  and impact sparks, and plays the upper-body fire animation.
+- `anims`: `upper: true` plays on the upper body only; `hold: true` keeps the last
+  frame (deaths); `end` stops early. `footsteps: false` silences the actor.
+- In a map, characters are drawn at the size the game draws them (UE2 `MeshScale`,
+  about 90 units tall); `*_3rd` weapons follow the character's scale.
+
+### Sound
+
+```json
+"music":  { "file": "Music/KR-Rankin.ogg", "volume": 0.55, "start": 0, "offset": 0,
+            "fade_in": 0.5, "fade_out": 1.5 },
+"sounds": [ { "t": 4.4, "file": "Sounds/WeaponSounds.uax", "object": "BMiniGunFire", "actor": "jugg" } ],
+"footstep": { "file": "Sounds/PlayerSounds.uax", "object": "BFootstepRock1" }
+```
+
+- A sound is any file ffmpeg reads, or a sound inside a package (`object`).
+- Sounds tied to an `actor` (cues, shots, footsteps) pan with the camera and fade
+  with distance. Footsteps default to UT2004's `PlayerSounds.uax` when found next
+  to the map or the characters.
+- The mix is 48 kHz stereo: AAC in `.mp4`, Opus in `.webm`, PCM in `.mov`, and
+  `audio.wav` beside a PNG frame folder. `.gif` has none.
+
 ## Matinee and camera paths
 
 - **UE2 (UT2004, UC2, Unreal II)**: every `SceneManager` with its `ActionMoveCamera`
@@ -100,7 +164,9 @@ Open a map or character, then the **Movie** tab:
   white.
 - Movers and Matinee-driven actors stay put.
 - Camera roll is ignored.
-- No audio track yet: add music in a video editor.
+- Deaths are animations, not ragdolls; the viewport does not show the acting
+  (use Preview).
+- The duel only knows UT2004's own weapons and sound package names.
 
 ## MCP
 

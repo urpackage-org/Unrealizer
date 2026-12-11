@@ -8,10 +8,15 @@
 //! the MCP tools, presets and the Matinee importer. Everything is in Unreal
 //! space (Z up, Unreal units) and seconds.
 
+pub mod acting;
+pub mod audio;
+pub mod cast;
+pub mod fx;
 pub mod matinee;
 pub mod panel;
 pub mod presets;
 pub mod render;
+pub mod scenario;
 
 use std::path::{Path, PathBuf};
 
@@ -52,6 +57,16 @@ pub struct Movie {
     /// Colour over the frame: 0 clear, 1 solid.
     pub fade: Vec<FadeKey>,
     pub titles: Vec<Title>,
+    /// Background music, mixed under everything else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub music: Option<Music>,
+    /// One-off sounds (voice lines, stingers) at a time, optionally placed
+    /// on an actor so they pan and fade with distance.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sounds: Vec<SoundCue>,
+    /// Sound for a footstep; empty uses the game's own when it can be found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub footstep: Option<SoundRef>,
     /// Where the movie came from (Matinee import, preset), for display.
     pub source: Option<String>,
 }
@@ -74,6 +89,9 @@ impl Default for Movie {
             cuts: Vec::new(),
             fade: Vec::new(),
             titles: Vec::new(),
+            music: None,
+            sounds: Vec::new(),
+            footstep: None,
             source: None,
         }
     }
@@ -95,7 +113,27 @@ pub struct Actor {
     pub scale: f32,
     /// Stand on this player start of the map instead of `position`.
     pub spawn: Option<usize>,
+    /// Animations that play on top of walking and idling (see
+    /// [`acting`]): gestures, taunts, hits, deaths.
     pub anims: Vec<AnimClip>,
+    /// Walk or run somewhere at a time; the right animation plays itself.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub moves: Vec<Move>,
+    /// Turn to face this actor when standing still (and while firing at it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub face: Option<String>,
+    /// Standing animation; default `Idle_Rifle`/`Idle_Biggun` with a weapon,
+    /// else `Idle_Rest`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle: Option<String>,
+    /// A weapon held in the hand.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weapon: Option<WeaponSpec>,
+    /// Bursts of fire from the weapon (or the hand without one).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fire: Vec<Fire>,
+    /// Play footstep sounds while walking or running.
+    pub footsteps: bool,
 }
 
 impl Default for Actor {
@@ -109,8 +147,239 @@ impl Default for Actor {
             scale: 1.0,
             spawn: None,
             anims: Vec::new(),
+            moves: Vec::new(),
+            face: None,
+            idle: None,
+            weapon: None,
+            fire: Vec::new(),
+            footsteps: true,
         }
     }
+}
+
+/// How an actor gets somewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Gait {
+    #[default]
+    Run,
+    Walk,
+    Crouch,
+}
+
+impl Gait {
+    /// UT2004 speeds: `GroundSpeed` 440, walking and crouching at 40 %.
+    pub fn speed(self) -> f32 {
+        match self {
+            Gait::Run => 440.0,
+            Gait::Walk | Gait::Crouch => 176.0,
+        }
+    }
+
+    pub fn anim(self) -> &'static str {
+        match self {
+            Gait::Run => "RunF",
+            Gait::Walk => "WalkF",
+            Gait::Crouch => "CrouchF",
+        }
+    }
+}
+
+/// Go to `to` (offset from where the actor started, Unreal units) or up to
+/// another actor, starting at `start` seconds (or when the previous move
+/// ends, if later).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Move {
+    pub start: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<[f32; 3]>,
+    /// Walk up to this actor instead, stopping `stop_short` units away.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_actor: Option<String>,
+    pub stop_short: f32,
+    pub gait: Gait,
+    /// Units per second; default from the gait.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f32>,
+}
+
+impl Default for Move {
+    fn default() -> Self {
+        Move {
+            start: 0.0,
+            to: None,
+            to_actor: None,
+            stop_short: 150.0,
+            gait: Gait::Run,
+            speed: None,
+        }
+    }
+}
+
+/// A weapon mesh attached to a bone (UT2004: a `*_3rd` mesh on `righthand`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WeaponSpec {
+    pub source: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset: Option<String>,
+    pub bone: String,
+    /// Extra offset in the bone's frame, Unreal units.
+    pub offset: [f32; 3],
+    /// Extra turn in the bone's frame: pitch, yaw, roll degrees.
+    pub rot: [f32; 3],
+    pub scale: f32,
+    /// `rifle` or `biggun` (which UT2004 aim and fire animations to use);
+    /// default from the weapon's name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hold: Option<String>,
+}
+
+impl Default for WeaponSpec {
+    fn default() -> Self {
+        WeaponSpec {
+            source: PathBuf::new(),
+            asset: None,
+            bone: "righthand".into(),
+            offset: [0.0; 3],
+            rot: [0.0; 3],
+            scale: 1.0,
+            hold: None,
+        }
+    }
+}
+
+impl WeaponSpec {
+    /// True for the heavy weapons UT2004 holds at the hip.
+    pub fn is_biggun(&self) -> bool {
+        if let Some(h) = &self.hold {
+            return h.eq_ignore_ascii_case("biggun");
+        }
+        let name = self
+            .asset
+            .clone()
+            .unwrap_or_else(|| self.source.to_string_lossy().into_owned())
+            .to_ascii_lowercase();
+        [
+            "minigun",
+            "flak",
+            "rocket",
+            "redeemer",
+            "painter",
+            "ballauncher",
+        ]
+        .iter()
+        .any(|k| name.contains(k))
+    }
+}
+
+/// What a shot looks like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FireKind {
+    /// Bullets: muzzle flash, a fast tracer, sparks (minigun, assault rifle).
+    #[default]
+    Tracer,
+    /// An instant beam (shock rifle, link gun, lightning gun).
+    Beam,
+    /// A slower glowing bolt (rockets, flak, bio).
+    Bolt,
+}
+
+/// A burst of fire.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Fire {
+    pub start: f32,
+    pub duration: f32,
+    /// Shots per second.
+    pub rate: f32,
+    pub kind: FireKind,
+    /// Linear colour; default from the kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<[f32; 3]>,
+    /// Aim at this actor's chest...
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// ...or at this point; neither: straight ahead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<[f32; 3]>,
+    /// Scatter around the aim point, Unreal units.
+    pub spread: f32,
+    /// Played once per shot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sound: Option<SoundRef>,
+}
+
+impl Default for Fire {
+    fn default() -> Self {
+        Fire {
+            start: 0.0,
+            duration: 1.0,
+            rate: 8.0,
+            kind: FireKind::Tracer,
+            color: None,
+            target: None,
+            at: None,
+            spread: 24.0,
+            sound: None,
+        }
+    }
+}
+
+impl Fire {
+    pub fn color(&self) -> [f32; 3] {
+        self.color.unwrap_or(match self.kind {
+            FireKind::Tracer => [1.0, 0.75, 0.35],
+            FireKind::Beam => [0.55, 0.35, 1.0],
+            FireKind::Bolt => [1.0, 0.45, 0.15],
+        })
+    }
+
+    /// Shot times of the burst.
+    pub fn shots(&self) -> Vec<f32> {
+        let n = (self.duration * self.rate).floor().max(1.0) as usize;
+        let gap = 1.0 / self.rate.max(0.1);
+        (0..n).map(|i| self.start + i as f32 * gap).collect()
+    }
+}
+
+/// A sound: a file (.wav .ogg .mp3 ...) or an object inside a package
+/// (`.uax`, `.u`, `.umx`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SoundRef {
+    pub file: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object: Option<String>,
+    /// 0..1 and up; default 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Music {
+    #[serde(flatten)]
+    pub sound: SoundRef,
+    /// Movie time the music starts.
+    pub start: f32,
+    /// Seconds into the track at `start`.
+    pub offset: f32,
+    pub fade_in: f32,
+    pub fade_out: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SoundCue {
+    pub t: f32,
+    #[serde(flatten)]
+    pub sound: SoundRef,
+    /// Place the sound on this actor (pan and distance).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
 }
 
 /// Play `name` from `start` until the next clip starts.
@@ -124,6 +393,16 @@ pub struct AnimClip {
     pub looping: bool,
     /// Seconds into the animation at `start`.
     pub offset: f32,
+    /// Stop here (looping clips); default: a looping clip runs until the
+    /// next full-body clip, a one-shot until it ends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end: Option<f32>,
+    /// Keep the last frame after a one-shot ends (deaths, poses).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hold: bool,
+    /// Upper body only (from the spine up); the legs keep walking.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub upper: bool,
 }
 
 impl Default for AnimClip {
@@ -134,6 +413,9 @@ impl Default for AnimClip {
             rate: 1.0,
             looping: true,
             offset: 0.0,
+            end: None,
+            hold: false,
+            upper: false,
         }
     }
 }
@@ -307,6 +589,23 @@ impl Movie {
         }
         for a in &mut m.actors {
             fix(&mut a.source);
+            if let Some(w) = a.weapon.as_mut() {
+                fix(&mut w.source);
+            }
+            for f in &mut a.fire {
+                if let Some(s) = f.sound.as_mut() {
+                    fix(&mut s.file);
+                }
+            }
+        }
+        if let Some(music) = m.music.as_mut() {
+            fix(&mut music.sound.file);
+        }
+        for c in &mut m.sounds {
+            fix(&mut c.sound.file);
+        }
+        if let Some(f) = m.footstep.as_mut() {
+            fix(&mut f.file);
         }
         m.normalize();
         Ok(m)
@@ -328,6 +627,8 @@ impl Movie {
         }
         for a in &mut self.actors {
             a.anims.sort_by(|x, y| by_t(x.start, y.start));
+            a.moves.sort_by(|x, y| by_t(x.start, y.start));
+            a.fire.sort_by(|x, y| by_t(x.start, y.start));
         }
         self.cuts.sort_by(|a, b| by_t(a.t, b.t));
         self.fade.sort_by(|a, b| by_t(a.t, b.t));
@@ -350,6 +651,11 @@ impl Movie {
         }
         for t in &self.titles {
             end = end.max(t.end);
+        }
+        for a in &self.actors {
+            for f in &a.fire {
+                end = end.max(f.start + f.duration);
+            }
         }
         if end <= 0.0 {
             5.0

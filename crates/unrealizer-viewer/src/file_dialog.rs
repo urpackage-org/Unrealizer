@@ -240,6 +240,33 @@ impl InlinePicker {
         }
         updated
     }
+
+    /// Like [`Self::save_file_button`] but picks an existing file to open.
+    pub fn open_file_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        slot: u64,
+        target: &mut String,
+        title: &str,
+        filters: &[(&str, &[&str])],
+        tip: &str,
+    ) -> bool {
+        let mut updated = false;
+        let frame_nr = ui.ctx().cumulative_frame_nr();
+        if let Some(path) = self.take_ready(slot, frame_nr) {
+            *target = path.display().to_string();
+            updated = true;
+        }
+        let btn = ui
+            .add_enabled(self.pending.is_none(), egui::Button::new("📂"))
+            .on_hover_text(tip);
+        if btn.clicked() {
+            let start = existing_dir_hint(target);
+            let rx = spawn_pick_file(ui.ctx().clone(), title, start.as_deref(), filters);
+            self.pending = Some((slot, rx));
+        }
+        updated
+    }
 }
 
 /// Resolve an existing directory to start the OS dialog in from a path string

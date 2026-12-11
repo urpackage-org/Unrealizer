@@ -96,6 +96,7 @@ pub struct MoviePanel {
     export: ExportPreset,
     job: Option<ExportJob>,
     picker: crate::file_dialog::InlinePicker,
+    cast: super::cast::CastTools,
 }
 
 impl Default for MoviePanel {
@@ -118,6 +119,7 @@ impl Default for MoviePanel {
             export: ExportPreset::Hd1080p30,
             job: None,
             picker: crate::file_dialog::InlinePicker::default(),
+            cast: super::cast::CastTools::default(),
         }
     }
 }
@@ -302,7 +304,9 @@ impl MoviePanel {
         self.playing = true;
     }
 
-    /// Keyboard: Space plays/pauses, Home rewinds, K drops a camera key.
+    /// Keyboard: Space plays/pauses, Home rewinds, K drops a camera key,
+    /// M sends the picked actor to the view's centre, G makes it fire,
+    /// P previews the moment.
     pub fn shortcuts(
         &mut self,
         ctx: &egui::Context,
@@ -313,13 +317,35 @@ impl MoviePanel {
         if !self.active || ctx.egui_wants_keyboard_input() {
             return events;
         }
-        let (space, home, k) = ctx.input(|i| {
+        let (space, home, k, m, f, p) = ctx.input(|i| {
+            let plain = |key| i.key_pressed(key) && i.modifiers.is_none();
             (
                 i.key_pressed(egui::Key::Space),
                 i.key_pressed(egui::Key::Home),
-                i.key_pressed(egui::Key::K) && i.modifiers.is_none(),
+                plain(egui::Key::K),
+                plain(egui::Key::M),
+                plain(egui::Key::G),
+                plain(egui::Key::P),
             )
         });
+        let picked = self.cast.selected;
+        if let (Some(movie), Some(i)) = (self.movie.as_mut(), picked) {
+            let msg = if m {
+                super::cast::move_here(movie, i, self.time, super::Gait::Run, scene, viewport)
+            } else if f {
+                super::cast::fire(movie, i, self.time, scene)
+            } else {
+                None
+            };
+            if let Some(msg) = msg {
+                events.push(MovieEvent::Info(msg));
+            }
+        }
+        if p {
+            if let Some(movie) = &self.movie {
+                self.cast.preview(movie, self.time);
+            }
+        }
         if space {
             self.toggle_play();
         }
@@ -616,6 +642,8 @@ impl MoviePanel {
             {
                 self.add_key(scene, viewport, &mut events);
             }
+            ui.add_space(8.0);
+            self.cast_section(ui, scene, viewport, source, &mut events);
             return events;
         };
         if let Some(m) = &self.movie {
@@ -713,6 +741,8 @@ impl MoviePanel {
         ui.add_space(8.0);
         self.file_row(ui, &mut events);
         ui.add_space(8.0);
+        self.cast_section(ui, scene, viewport, source, &mut events);
+        ui.add_space(8.0);
 
         // ── Export ─────────────────────────────────────────────────────
         ui.label(RichText::new("Export video").strong());
@@ -758,6 +788,43 @@ impl MoviePanel {
             self.start_export(&mut events);
         }
         events
+    }
+
+    fn cast_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        scene: &Scene,
+        viewport: &Viewport,
+        source: Option<&Path>,
+        events: &mut Vec<MovieEvent>,
+    ) {
+        let out = self.cast.ui(
+            ui,
+            &mut self.movie,
+            self.time,
+            scene,
+            viewport,
+            source,
+            events,
+        );
+        if let Some(m) = out.new_movie {
+            if let Some(path) = &m.map {
+                let p = path
+                    .with_extension("")
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned());
+                if let Some(name) = p {
+                    let dir = crate::prefs::user_output_dir("movies");
+                    self.file = dir
+                        .join(format!("duel-{name}.movie.json"))
+                        .display()
+                        .to_string();
+                    self.output = dir.join(format!("duel-{name}.mp4")).display().to_string();
+                }
+            }
+            self.set_movie(m, events, "Duel");
+            self.playing = true;
+        }
     }
 
     fn file_row(&mut self, ui: &mut egui::Ui, events: &mut Vec<MovieEvent>) {

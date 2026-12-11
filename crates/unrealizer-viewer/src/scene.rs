@@ -567,6 +567,17 @@ impl Scene {
         }
     }
 
+    /// Move a model without a full re-upload (animation-rate motion): the
+    /// renderer rewrites only that model's transform.
+    pub fn move_model(&mut self, index: usize, transform: Mat4) {
+        if let Some(m) = self.models.get_mut(index) {
+            if m.transform != transform {
+                m.transform = transform;
+                self.pose_revision += 1;
+            }
+        }
+    }
+
     pub fn remove(&mut self, index: usize) {
         if index < self.models.len() {
             self.models.remove(index);

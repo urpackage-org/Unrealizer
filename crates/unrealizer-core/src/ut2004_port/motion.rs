@@ -954,6 +954,46 @@ pub fn add_stock_sockets(
 /// orientation. This is the same measure the owner's `portcheck` weapons item
 /// uses, so a port lands on stock by construction. Legs, spine and head keep
 /// the source animation.
+/// When `target` is out of the arm's reach (shoulder `upper`, elbow `mid`,
+/// hand `end`), swing the clavicle (the shoulder's parent) just far enough
+/// that the shoulder comes within reach, as a person reaches across a gun.
+fn reach_with_clavicle(
+    rig: &Rig<'_>,
+    locals: &mut [(Q, V3)],
+    upper: usize,
+    mid: usize,
+    end: usize,
+    target: V3,
+) {
+    let clav = rig.parents[upper];
+    if clav < 0 {
+        return;
+    }
+    let clav = clav as usize;
+    for _ in 0..4 {
+        let g = fk(&rig.parents, locals);
+        let sh = rig.bone_pawn(&g, upper);
+        let reach = len(sub(rig.bone_pawn(&g, mid), sh))
+            + len(sub(rig.bone_pawn(&g, end), rig.bone_pawn(&g, mid)));
+        let d = len(sub(target, sh));
+        let short = d - reach * 0.995;
+        if short <= 0.01 {
+            return;
+        }
+        let Some(dir) = normalize(sub(target, sh)) else {
+            return;
+        };
+        let cp = rig.bone_pawn(&g, clav);
+        let want = add(sh, scale(dir, short));
+        let delta = qswing(sub(sh, cp), sub(want, cp));
+        let base = rig.bone_rot_pawn(&g, clav);
+        apply_orient_delta(rig, locals, clav, base, delta);
+    }
+}
+
+/// Keys per stock frame in the solved weapon-hold clips.
+const HOLD_KEYS_PER_FRAME: i32 = 4;
+
 #[allow(clippy::too_many_arguments)]
 pub fn align_weapon_hold(
     subject_rig: &Rig<'_>,
@@ -974,15 +1014,19 @@ pub fn align_weapon_hold(
     let r_sup_el = find_joint(stock_rig, "lelbow")?;
     let k = subj_h / stock_h.max(1.0);
 
-    // Stock's frame count and rate, so every stock frame (and every sample a
-    // checker takes) lands on a solved key instead of between two.
-    let frames = stock_seq.num_frames.max(1);
+    // Stock's timing with HOLD_KEYS_PER_FRAME keys per stock frame: key `g`
+    // plays at stock frame `g / HOLD_KEYS_PER_FRAME` (UE2 plays frame `k` at
+    // `k / rate`), so every stock key is a solved key and the hands follow
+    // stock's path between keys too, not this rig's own interpolation.
+    // Same length in seconds; keys past stock's last frame hold its pose.
+    let r_frames = stock_seq.num_frames.max(1);
+    let frames = r_frames * HOLD_KEYS_PER_FRAME;
     let rate = if stock_seq.rate > 0.0 {
         stock_seq.rate
     } else {
         seq.rate.max(0.001)
-    };
-    let r_last = (frames - 1) as f32;
+    } * HOLD_KEYS_PER_FRAME as f32;
+    let r_last = (r_frames - 1) as f32;
     let s_last = (seq.num_frames.max(1) - 1) as f32;
     let last = r_last.max(1.0);
     let bone_count = subject_rig.mesh.skeleton.bones.len();
@@ -995,8 +1039,9 @@ pub fn align_weapon_hold(
         })
         .collect();
     for f in 0..frames {
-        let mut locals = subject_rig.locals_at(seq, s_last * f as f32 / last);
-        let rg = stock_rig.globals_at(Some(stock_seq), r_last * f as f32 / last);
+        let r_at = (f as f32 / HOLD_KEYS_PER_FRAME as f32).min(r_last);
+        let mut locals = subject_rig.locals_at(seq, s_last * r_at / last);
+        let rg = stock_rig.globals_at(Some(stock_seq), r_at);
         let r_pc = stock_rig.bone_pawn(&rg, r_pelvis);
         let r_gh = stock_rig.bone_pawn(&rg, r_gun);
         let r_sh = stock_rig.bone_pawn(&rg, r_sup);
@@ -1011,6 +1056,7 @@ pub fn align_weapon_hold(
             (gun_u, gun_m, gun_e, gun_target, gun_elbow),
             (sup_u, sup_m, sup_e, sup_target, sup_elbow),
         ] {
+            reach_with_clavicle(subject_rig, &mut locals, u, m, e, target);
             let g = fk(&subject_rig.parents, &locals);
             let sh = subject_rig.bone_pawn(&g, u);
             let pole = sub(elbow, scale(add(sh, target), 0.5));

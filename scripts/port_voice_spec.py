@@ -57,11 +57,175 @@ PORTS = {
     "U2MarineSB": (U2 / "U2Voice_M21Marine.uc", ("uc", U2 / "U2SG_M21Marine.uc"), None,
                    "MarineMedium's voice (U2 pack has no MarineLight)"),
     "UC2LaurenSB": (UC2 / "Voice_UC2_Lauren.uc", ("uc", UC2 / "SoundGroup_UC2_Lauren.uc"), None, ""),
+    "UC2RaidenSB": (UC2 / "Voice_UC2_Raiden.uc", ("uc", UC2 / "SoundGroup_UC2_Raiden.uc"), None, ""),
     "UC1FemSB": (None, ("uc", UC1 / "UC1EgyptFemaleSoundGroup.uc"), "XGame.MercFemaleVoice",
                  "UC1 kept the stock female merc voice; its pain/death set is UC1's (4 more lines than stock)"),
 }
 
 RANK = ["voice", "death", "pain", "jump", "dodge", "land", "gasp", "drown", "body"]
+
+# Character effect code per port: the release pack's species class for that
+# character (its Setup is where the pack wires footsteps, jump/landing
+# particles, breath, gibs, spawn-in and body FX), the code packages it uses,
+# and the pack mesh (string checks on it are pointed at the port mesh).
+LIVE_UT2004 = HOME / ".local/share/Steam/steamapps/common/Unreal Tournament 2004"
+UT99_BOTPACK = HOME / ".local/share/Steam/steamapps/common/Unreal Tournament/System/BotPack.u"
+UC2_CLS = HOME / "Projects/UC2 Characters for UT2004/work/04_script/Classes"
+UT3_EFF = UT3 / "02_efforts/UT3Efforts/Classes"
+UT3_GORE = UT3 / "02_gore_fx/UT3GoreFX/Classes"
+U2_GORE = HOME / "Projects/U2 Characters for UT2004/work/02_gore_fx/U2GoreFX/Classes"
+FX = {
+    "UC2LaurenSB": ("SPECIES_UC2_Lauren", [("UC2Chars", UC2_CLS)], "K_Female.Lauren_Female"),
+    "UC2RaidenSB": ("SPECIES_UC2_Raiden", [("UC2Chars", UC2_CLS)], "K_Male.Raiden_Male"),
+    "UT3KrallSB": ("SpeciesUT3Krall", [("UT3Efforts", UT3_EFF), ("UT3GoreFX", UT3_GORE)], "UT3Chars_Krall.Scythe_UT3"),
+    "U2MarineSB": ("SpeciesU2_M21Marine", [("U2CharFX", U2), ("U2GoreFX", U2_GORE)], "U2Chars_Marine.MarineMedium"),
+    "UC1FemSB": ("SPECIES_UC1Egypt", [("UC1Chars", UC1)], ""),
+}
+# UT99 pack species add only a gib group (and team-skin code, not effects).
+UT99_GIBS = {"UT99SoldierSB": "Human", "UT99PS2MaleSB": "Human", "UT99SGirlSB": "Human",
+             "UT99CommandoSB": "Human", "UT99FCommandoSB": "Human", "UT99BossSB": "Bot", "XanBossSB": "Bot"}
+
+# Setup statements that are body/skin/pose wiring, not effects.
+NOT_FX = re.compile(r"\brec\.|\bP\.(FireRootBone|RootBone|HeadBone|SpineBone\d|PrePivot)\b|PoseState|UTComp|PrepareSkins|"
+                    r"RestoreRecord|TeamRecord|ApplyExtraSkins|\bSkins\[", re.I)
+GATE = re.compile(r"string\(\s*\w+(?:\.\w+)?\.Mesh\s*\)|string\(\s*Mesh\s*\)", re.I)
+
+
+def strip_comments(t: str) -> str:
+    t = re.sub(r"/\*.*?\*/", "", t, flags=re.S)
+    return re.sub(r"//[^\n]*", "", t)
+
+
+def find_class(name: str, dirs: list[Path]) -> Path | None:
+    name = name.split(".")[-1].lower()
+    for d in dirs:
+        for p in d.glob("*.uc"):
+            if p.stem.lower() == name:
+                return p
+    return None
+
+
+def functions(text: str) -> dict[str, tuple[str, str]]:
+    """name(lower) -> (header, body) of every function in a class."""
+    out = {}
+    for m in re.finditer(r"((?:\w+\s+)*function\s+(?:\w+\s+)?(\w+)\s*\([^)]*\))\s*\{", text):
+        i, depth = m.end(), 1
+        while i < len(text) and depth:
+            depth += {"{": 1, "}": -1}.get(text[i], 0)
+            i += 1
+        out[m.group(2).lower()] = (m.group(1), text[m.end():i - 1])
+    return out
+
+
+def statements(body: str) -> list[str]:
+    out, cur, depth = [], "", 0
+    for ch in body:
+        cur += ch
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                out.append(cur.strip()); cur = ""
+        elif ch == ";" and depth == 0:
+            out.append(cur.strip()); cur = ""
+    if cur.strip():
+        out.append(cur.strip())
+    merged: list[str] = []
+    for st in out:
+        if st and merged and re.match(r"else\b", st):
+            merged[-1] += "\n" + st
+        elif st:
+            merged.append(st)
+    return merged
+
+
+def fx_spec(port: str) -> dict | None:
+    if port in UT99_GIBS:
+        # UT99 TournamentPlayer.FootStepping: one of Footstep1-3 at random on
+        # any floor (BotPack.FemaleSounds stone02/04/05 for every player class).
+        return {"packages": [{"name": "UT99Chars"}],
+                "species_defaults": [f'GibGroup="UT99Chars.UT99GibGroup_{UT99_GIBS[port]}"'],
+                "footsteps": ["UT99_stone02", "UT99_stone04", "UT99_stone05"],
+                "note": "UT99 pack gib group; footsteps from UT99 TournamentPlayer (not in the pack)"}
+    if port not in FX:
+        return None
+    leaf, pkgs, pack_mesh = FX[port]
+    dirs = [d for _, d in pkgs]
+    chain, name = [], leaf
+    while (p := find_class(name, dirs)) is not None:
+        t = strip_comments(p.read_text(errors="replace"))
+        chain.insert(0, (p, t))
+        m = re.search(r"class\s+\w+\s+extends\s+([\w.]+)", t, re.I)
+        name = m.group(1) if m else ""
+    funcs: dict[str, tuple[str, str]] = {}
+    for _, t in chain:
+        funcs.update(functions(t))
+    setup, local_decls, defaults = [], [], {}
+    for _, t in chain:
+        f = functions(t).get("setup")
+        if f:
+            body = f[1]
+            local_decls += re.findall(r"^\s*local\s+[^;]+;", body, re.M)
+            body = re.sub(r"^\s*local\s+[^;]+;", "", body, flags=re.M)
+            for st in statements(body):
+                if re.search(r"super\.Setup|^return\b", st, re.I):
+                    continue
+                call = re.fullmatch(r"(?:class'\w+'\.static\.)?(\w+)\(\s*P\s*\);", st)
+                if call and call.group(1).lower() in funcs and call.group(1).lower() != "setup":
+                    setup += [x for x in statements(funcs[call.group(1).lower()][1])]
+                else:
+                    setup.append(st)
+        m = re.search(r"defaultproperties\s*\{(.*)\}", t, re.S | re.I)
+        for l in (m.group(1).splitlines() if m else []):
+            if re.match(r"\s*GibGroup\s*=", l) and port != "UC1FemSB":  # Egypt gibs; UC1 mercs gib as stock
+                defaults["GibGroup"] = l.strip()
+    setup = [st for st in setup if not NOT_FX.search(st)]
+    text = "\n".join(setup)
+    locals_kept = []
+    for d in local_decls:
+        m = re.match(r"\s*local\s+([\w.]+)\s+([^;]+);", d)
+        if m:
+            names = [n.strip() for n in m.group(2).split(",")]
+            used = [n for n in names if re.search(rf"\b{re.escape(n)}\b", text)]
+            if used:
+                locals_kept.append(f"local {m.group(1)} {', '.join(used)};")
+    # Classes the kept code reaches; copy the ones that check the pack mesh.
+    classes = {p.stem.lower(): p for d in dirs for p in d.glob("*.uc")}
+    seen, todo = set(), [w.lower() for w in re.findall(r"[A-Za-z_]\w*", text + " ".join(locals_kept))]
+    while todo:
+        w = todo.pop()
+        if w in seen or w not in classes:
+            continue
+        seen.add(w)
+        todo += [x.lower() for x in re.findall(r"[A-Za-z_]\w*", strip_comments(classes[w].read_text(errors="replace")))]
+    copy, replace = [], []
+    for w in sorted(seen):
+        t = classes[w].read_text(errors="replace")
+        if not GATE.search(strip_comments(t)):
+            continue
+        pkg = next(n for n, d in pkgs if classes[w].parent == d)
+        copy.append({"file": str(classes[w]), "package": pkg})
+        for m in re.finditer(r'Left\(\s*string\(\s*[\w.]*Mesh\s*\)\s*,\s*\d+\s*\)\s*~=\s*"([^"]*)"', t):
+            replace.append([m.group(0), "true" if pack_mesh.lower().startswith(m.group(1).lower()) else "false"])
+    if pack_mesh:
+        replace.append([f'"{pack_mesh}"', '"%MESH%"'])
+    return {"packages": [{"name": n} for n, _ in pkgs],
+            "species_defaults": list(defaults.values()), "locals": locals_kept, "setup": setup,
+            "copy": copy, "replace": replace, "ragdoll": pack_ragdoll(pack_mesh, leaf),
+            "note": f"from {leaf} (release pack)"}
+
+
+def pack_ragdoll(mesh: str, species: str) -> str | None:
+    """`Ragdoll=` of the installed pack record using this mesh (or species)."""
+    key = mesh or species
+    for upl in sorted((LIVE_UT2004 / "System").glob("*.upl")):
+        for line in upl.read_text(errors="replace").splitlines():
+            if key and key.lower() in line.lower():
+                m = re.search(r"Ragdoll=([\w.]+)", line, re.I)
+                return m.group(1) if m else None
+    return None
+
 
 REF = re.compile(r"Sound'([^']+)'")
 
@@ -184,6 +348,13 @@ def build(name: str, install: Path) -> dict:
     }
     if base:
         out["voice_base"] = base
+    fx = fx_spec(name)
+    if fx and fx.get("footsteps"):
+        for n in fx["footsteps"]:
+            spec.sounds[n] = {"package": str(UT99_BOTPACK), "object": n.split("_", 1)[1], "role": "step"}
+    if fx:
+        out["fx"] = {k: v for k, v in fx.items() if k != "note"}
+        out["source"]["fx"] = fx["note"]
     if spec.missing:
         out["source"]["missing"] = sorted(set(spec.missing))
     return out

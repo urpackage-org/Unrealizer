@@ -71,6 +71,128 @@ pub struct VoiceSpec {
     /// `Pain` and `Death`, to sound names (one picked at random).
     #[serde(default)]
     pub efforts: BTreeMap<String, Vec<String>>,
+    /// Effects the character's code drives (footsteps, jump/landing
+    /// particles, breath, gibs, spawn-in, body FX), hooked into its species.
+    #[serde(default)]
+    pub fx: Option<FxSpec>,
+}
+
+/// Character effect code: statements added to the port species' `Setup`,
+/// running the effect classes of an existing UT2004 package (a release
+/// pack's FX package); classes that only work for the pack's own mesh are
+/// copied into the port package and pointed at the port's mesh.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FxSpec {
+    /// Code packages the effects live in; `#exec OBJ LOAD`ed by the port.
+    #[serde(default)]
+    pub packages: Vec<FxPackage>,
+    /// Karma ragdoll the pack's record uses (`Ragdoll=` in its `.upl`); the
+    /// stock one does not fit a source skeleton and crashes Karma on death.
+    #[serde(default)]
+    pub ragdoll: Option<String>,
+    /// Extra species `defaultproperties` lines (e.g. `GibGroup="Pkg.Group"`).
+    #[serde(default)]
+    pub species_defaults: Vec<String>,
+    /// `local` declarations for `Setup`.
+    #[serde(default)]
+    pub locals: Vec<String>,
+    /// Statements run in `Setup` after the stock species' own.
+    #[serde(default)]
+    pub setup: Vec<String>,
+    /// Classes to copy into the port package (renamed `<Pkg>_<Name>`).
+    #[serde(default)]
+    pub copy: Vec<FxCopy>,
+    /// Footstep sounds (spec sound names or `Sound'..'` references) for
+    /// every surface, picked at random per step: for games whose footsteps
+    /// do not depend on the floor (UT99 plays one of three on any surface).
+    #[serde(default)]
+    pub footsteps: Vec<String>,
+    /// Exact text replacements on copied classes and setup, after renaming
+    /// (`%MESH%` = the port mesh, `%PKG%` = the port package).
+    #[serde(default)]
+    pub replace: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FxPackage {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FxCopy {
+    pub file: PathBuf,
+    /// Package the class was built into (its imported resources live there).
+    pub package: String,
+}
+
+/// Rewrite UnrealScript `text` for the port: copied classes renamed. Other
+/// classes stay bare names: `ucc` finds them in the `OBJ LOAD`ed packages
+/// (it rejects package-qualified types in declarations).
+fn fx_rewrite(text: &str, copied: &BTreeMap<String, String>) -> String {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut i = 0;
+    let mut in_str = false;
+    while i < b.len() {
+        let c = b[i] as char;
+        if c == '"' {
+            in_str = !in_str;
+        }
+        if !in_str && (c.is_ascii_alphabetic() || c == '_') {
+            let start = i;
+            while i < b.len() && ((b[i] as char).is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let word = &text[start..i];
+            let prev = text[..start].chars().next_back();
+            let key = word.to_ascii_lowercase();
+            if prev == Some('.') {
+                out.push_str(word);
+            } else if let Some(new) = copied.get(&key) {
+                out.push_str(new);
+            } else {
+                out.push_str(word);
+            }
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// Port-package copy of one FX class: renamed, resources it imported
+/// pointed at its original package (their `#exec ... IMPORT` dropped).
+fn fx_copy_class(src: &str, source_pkg: &str, copied: &BTreeMap<String, String>) -> String {
+    let mut imported: Vec<(String, Option<String>)> = Vec::new();
+    let mut kept = String::new();
+    for line in src.lines() {
+        let t = line.trim_start().to_ascii_lowercase();
+        if t.starts_with("#exec") && t.contains(" import ") {
+            let field = |k: &str| {
+                line.split_whitespace()
+                    .find_map(|w| {
+                        w.strip_prefix(k)
+                            .or_else(|| w.strip_prefix(&k.to_ascii_lowercase()))
+                    })
+                    .map(str::to_string)
+            };
+            if let Some(n) = field("NAME=") {
+                imported.push((n, field("GROUP=")));
+            }
+            continue;
+        }
+        kept.push_str(line);
+        kept.push('\n');
+    }
+    for (n, g) in &imported {
+        let full = match g {
+            Some(g) => format!("{source_pkg}.{g}.{n}"),
+            None => format!("{source_pkg}.{n}"),
+        };
+        kept = kept.replace(&format!("'{n}'"), &format!("'{full}'"));
+    }
+    fx_rewrite(&kept, copied)
 }
 
 impl VoiceSpec {
@@ -102,6 +224,7 @@ const STOCK_ROLE_SOURCES: &[(&str, &str, Option<&str>)] = &[
     ("death", "NewDeath", None),
     ("jump", "PlayerSounds", Some("JumpSounds")),
     ("body", "PlayerSounds", Some("ImpactSounds")),
+    ("step", "PlayerSounds", Some("BFootsteps")),
 ];
 
 /// Which stock role a pack role is levelled against.
@@ -407,6 +530,7 @@ fn group_for(role: &str) -> &'static str {
         "drown" => "Drown",
         "dodge" => "Dodge",
         "body" => "Body",
+        "step" => "Step",
         _ => "Misc",
     }
 }
@@ -583,10 +707,99 @@ pub fn build_voice(
         }
     ));
 
-    // Species: the stock one, with our voice and sound group.
+    // Species: the stock one, with our voice and sound group (and the
+    // character's effect code, when the spec has it).
     let species_cls = format!("{pkg}Species");
+    let mesh = format!("{pkg}.{pkg}Mesh");
+    let (mut fx_vars, mut fx_locals_extra) = (String::new(), String::new());
+    let (mut fx_head, mut fx_setup, mut fx_defaults) =
+        (String::new(), String::new(), String::new());
+    if let Some(fx) = &spec.fx {
+        for p in &fx.packages {
+            let _ = writeln!(fx_head, "#exec OBJ LOAD FILE={}.u", p.name);
+        }
+        let copied: BTreeMap<String, String> = fx
+            .copy
+            .iter()
+            .filter_map(|c| c.file.file_stem().and_then(|x| x.to_str()))
+            .map(|n| (n.to_ascii_lowercase(), format!("{pkg}_{n}")))
+            .collect();
+        let apply = |t: String| -> String {
+            fx.replace.iter().fold(t, |acc, (a, b)| {
+                acc.replace(a, &b.replace("%MESH%", &mesh).replace("%PKG%", pkg))
+            })
+        };
+        for c in &fx.copy {
+            let src = std::fs::read_to_string(&c.file)
+                .map_err(|e| bad(format!("{}: {e}", c.file.display())))?;
+            let name = c.file.file_stem().and_then(|x| x.to_str()).unwrap_or("Fx");
+            let body = apply(fx_copy_class(&src, &c.package, &copied));
+            let mut head = String::new();
+            for p in &fx.packages {
+                let _ = writeln!(head, "#exec OBJ LOAD FILE={}.u", p.name);
+            }
+            files.insert(
+                PathBuf::from(format!("{pkg}/Classes/{pkg}_{name}.uc")),
+                format!(
+                    "// Generated by Unrealizer port-ut2004 from {} ({}), for {mesh}.\n{head}{body}",
+                    c.file.display(),
+                    c.package
+                )
+                .into_bytes(),
+            );
+        }
+        let rw = |t: &str| apply(fx_rewrite(t, &copied));
+        for l in &fx.locals {
+            let _ = writeln!(fx_setup, "    {}", rw(l.trim()));
+        }
+        fx_setup.push_str("    if (!Super.Setup(P, rec))\n        return false;\n");
+        for l in &fx.setup {
+            let _ = writeln!(fx_setup, "    {}", rw(l.trim_end()));
+        }
+        let steps: Vec<String> = fx
+            .footsteps
+            .iter()
+            .filter_map(|n| {
+                refs.get(n)
+                    .cloned()
+                    .or_else(|| n.starts_with("Sound'").then(|| n.clone()))
+            })
+            .collect();
+        if !steps.is_empty() {
+            fx_vars.push_str("var Sound Footsteps;\n");
+            fx_setup.push_str(
+                "    for (i = 0; i < 11; i++)\n        P.SoundFootsteps[i] = default.Footsteps;\n",
+            );
+            fx_locals_extra.push_str("    local int i;\n");
+            fx_defaults.push_str("    Begin Object Class=SoundGroup Name=PortFootsteps\n");
+            for (i, r) in steps.iter().enumerate() {
+                let _ = writeln!(fx_defaults, "        Sounds({i})={r}");
+            }
+            fx_defaults.push_str("    End Object\n    Footsteps=SoundGroup'PortFootsteps'\n");
+        }
+        for l in &fx.species_defaults {
+            let _ = writeln!(fx_defaults, "    {}", rw(l.trim()));
+        }
+        notes.push(format!(
+            "character effects: {} setup statement(s) from {}; {} class(es) copied for this mesh",
+            fx.setup.len(),
+            fx.packages
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            fx.copy.len()
+        ));
+    }
+    let setup_fn = if spec.fx.is_some() {
+        format!(
+            "{fx_vars}\nsimulated static function bool Setup(xPawn P, xUtil.PlayerRecord rec)\n{{\n{fx_locals_extra}{fx_setup}    return true;\n}}\n"
+        )
+    } else {
+        String::new()
+    };
     let sp = format!(
-        "// Generated by Unrealizer port-ut2004: {species} with this port's voice.\nclass {species_cls} extends {species} abstract;\n\ndefaultproperties\n{{\n    MaleVoice=\"{pkg}.{voice_cls}\"\n    FemaleVoice=\"{pkg}.{voice_cls}\"\n    MaleSoundGroup=\"{pkg}.{group_cls}\"\n    FemaleSoundGroup=\"{pkg}.{group_cls}\"\n}}\n"
+        "// Generated by Unrealizer port-ut2004: {species} with this port's voice.\nclass {species_cls} extends {species} abstract;\n\n{fx_head}{setup_fn}\ndefaultproperties\n{{\n    MaleVoice=\"{pkg}.{voice_cls}\"\n    FemaleVoice=\"{pkg}.{voice_cls}\"\n    MaleSoundGroup=\"{pkg}.{group_cls}\"\n    FemaleSoundGroup=\"{pkg}.{group_cls}\"\n{fx_defaults}}}\n"
     );
     files.insert(
         PathBuf::from(format!("{pkg}/Classes/{species_cls}.uc")),
@@ -664,6 +877,7 @@ mod tests {
             sounds,
             voice: vec!["AckSound(0)=@M1gotit".into(), "numAcks=1".into()],
             voice_base: None,
+            fx: None,
             efforts: [
                 ("Death".to_string(), vec!["M1death".to_string()]),
                 (
@@ -688,6 +902,24 @@ mod tests {
         assert!(g.contains("#exec OBJ LOAD FILE=PlayerSounds.uax"));
         assert!(g.contains("case 0: return Sound'PlayerSounds.Final.GaspAlienMale';"));
         assert_eq!(b.species, "PortX.PortXSpecies");
+
+        // Floor-independent footsteps: one random group on every surface.
+        let mut spec = spec;
+        spec.fx = Some(
+            serde_json::from_str(
+                r#"{"packages":[{"name":"FxPkg"}],"footsteps":["M1gotit","Sound'A.B'"],"ragdoll":"Rag1"}"#,
+            )
+            .unwrap(),
+        );
+        let b = build_voice(&spec, "PortX", "xGame.SPECIES_Merc", false, None).unwrap();
+        let sp =
+            String::from_utf8(b.files[&PathBuf::from("PortX/Classes/PortXSpecies.uc")].clone())
+                .unwrap();
+        assert!(sp.contains("#exec OBJ LOAD FILE=FxPkg.u"));
+        assert!(sp.contains("P.SoundFootsteps[i] = default.Footsteps;"));
+        assert!(sp.contains("Sounds(0)=Sound'PortX.Voice.M1gotit'"));
+        assert!(sp.contains("Sounds(1)=Sound'A.B'"));
+        assert!(sp.contains("Footsteps=SoundGroup'PortFootsteps'"));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

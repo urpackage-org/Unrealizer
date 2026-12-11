@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""Make every character effect happen in a real UT2004 client and check it.
+
+  python3 scripts/verify_ut2004_fx_client.py [--names UC2LaurenSB,UC2RaidenSB,...] [--out DIR]
+
+Runs after `verify_ut2004_sandbox_matrix.py --voices ... --keep-sandbox`. The
+dedicated-server soak cannot see effects: character effect code (UC2 double-
+jump bursts, breath, Raiden's lightning body; UT3 footstep rhythm and FX
+controller) only spawns on machines that draw, so this runs the OldUnreal
+3374 Linux client (`ut2004-bin`) on a private Xvfb display:
+
+  - run sandbox `/tmp/unrealizer_ut2004_fx_run`: per-file links to the 3374
+    install, plus the matrix sandbox's ports and the packs' packages it uses;
+  - probe mutator `UnrealizerFxProbe` (compiled with the matrix sandbox's
+    retail UCC) spawns each port, then logs and photographs: effect helpers
+    after Setup, a real double jump (`xPawn.DoDoubleJump`), the spawn-in
+    effect (`PlayTeleportEffect`), footstep sounds, gibs (`ChunkUp`) and a
+    death (`Died`), each with the actors it spawned.
+
+Writes <out>/fx_report.json, <out>/UT2004.log and screenshots. Never touches
+the live install or ~/Games/ut2004-3374 (links only; ini files are copies).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+CLIENT = HOME / "Games/ut2004-3374"
+LIVE = HOME / ".local/share/Steam/steamapps/common/Unreal Tournament 2004"
+MATRIX_SB = Path("/tmp/unrealizer_ut2004_matrix_sb")
+RUN_SB = Path("/tmp/unrealizer_ut2004_fx_run")
+MAP = "DM-Antalus"
+DIRS = ["Animations", "Textures", "Sounds", "StaticMeshes", "Maps", "Music", "KarmaData", "Speech",
+        "ForceFeedback", "Help", "Web", "Prefabs"]
+
+PROBE = r'''class UnrealizerFxProbe extends Mutator;
+
+var array<string> Targets;
+var array<xPawn> Pawns;
+var int Phase, Shot;
+var PlayerController PC;
+var int GibsBefore, GibParity;
+var string PendingShot;
+
+function PostBeginPlay()
+{
+    Super.PostBeginPlay();
+    SetTimer(3.0, false);
+}
+
+function string Kids(xPawn P)
+{
+    local Actor A;
+    local string S;
+    foreach P.ChildActors(class'Actor', A)
+        if (!A.bDeleteMe && A != P)
+            S = S $ string(A.Class) $ ";";
+    foreach DynamicActors(class'Actor', A)
+        if (!A.bDeleteMe && A.Base == P && A.Owner != P && A != P)
+            S = S $ string(A.Class) $ "@;";
+    return S;
+}
+
+function int CountClass(class<Actor> C)
+{
+    local Actor A;
+    local int N;
+    foreach DynamicActors(C, A)
+        if (!A.bDeleteMe)
+            N++;
+    return N;
+}
+
+function string Emitters(xPawn P, float Radius)
+{
+    local Emitter E;
+    local string S;
+    foreach DynamicActors(class'Emitter', E)
+        if (!E.bDeleteMe && (E.Owner == P || E.Base == P
+            || (E.Owner == None && VSize(E.Location - P.Location) < Radius)))
+            S = S $ string(E.Class) $ ";";
+    return S;
+}
+
+// Effect actors on P that drew a frame lately (Actor.LastRenderTime).
+function string Drawn(xPawn P)
+{
+    local Actor A;
+    local string S;
+    foreach DynamicActors(class'Actor', A)
+        if (!A.bDeleteMe && A.Owner == P && A.DrawType == DT_Mesh)
+            S = S $ string(A.Class.Name) $ "(mesh=" $ A.Mesh $ " hidden=" $ A.bHidden
+                $ " scale=" $ A.DrawScale $ "/" $ P.DrawScale
+                $ " drawn=" $ (Level.TimeSeconds - A.LastRenderTime < 0.25) $ ");";
+    return S;
+}
+
+function Look(xPawn P, string Name)
+{
+    local rotator R;
+    // Bring the port in front of the player's camera, facing it.
+    R = PC.Rotation;
+    R.Pitch = 0;
+    P.SetPhysics(PHYS_None);
+    P.SetCollision(false, false, false);
+    P.SetLocation(PC.Pawn.Location + vector(R) * 150 + (vect(0, 0, 1) cross vector(R)) * 60 * ((Shot % 2) * 2 - 1));
+    P.SetRotation(R + rot(0, 32768, 0));
+    PC.SetRotation(R);
+    PC.ClientSetRotation(R);
+    if (PC.Pawn.Weapon != None)
+        PC.Pawn.Weapon.bHidden = true;
+    PendingShot = Name;
+}
+
+function TakeShot()
+{
+    if (PendingShot == "")
+        return;
+    Log("[UFX] SHOT " $ Shot $ " " $ PendingShot);
+    Shot++;
+    PC.ConsoleCommand("shot");
+    PendingShot = "";
+}
+
+function Timer()
+{
+    local array<xUtil.PlayerRecord> Recs;
+    local xUtil.PlayerRecord R;
+    local xPawn P;
+    local int i, j;
+    local vector Loc;
+
+    PC = Level.GetLocalPlayerController();
+    if (PC == None || PC.Pawn == None)
+    {
+        SetTimer(1.0, false);
+        return;
+    }
+    // A shot set up last step: the camera has moved and drawn a frame since.
+    if (PendingShot != "")
+    {
+        for (i = 0; i < Pawns.Length; i++)
+            if (Pawns[i] != None && InStr(Caps(Targets[i]), "RAIDEN") >= 0)
+                Log("[UFX] DRAWN who=" $ Targets[i] $ " " $ Drawn(Pawns[i]));
+        TakeShot();
+        SetTimer(0.3, false);
+        return;
+    }
+    switch (Phase)
+    {
+    case 0:
+        class'xUtil'.static.GetPlayerList(Recs);
+        for (i = 0; i < Targets.Length; i++)
+        {
+            P = None;
+            for (j = 0; j < Recs.Length; j++)
+                if (Recs[j].DefaultName ~= Targets[i])
+                {
+                    R = Recs[j];
+                    Loc = PC.Pawn.Location + vector(PC.Pawn.Rotation) * 400 + vect(0, 1, 0) * 140 * (i - Targets.Length / 2) + vect(0, 0, 40);
+                    P = Spawn(class'xPawn',,, Loc, PC.Pawn.Rotation + rot(0, 32768, 0));
+                    if (P == None)
+                        P = Spawn(class'xPawn',,, PC.Pawn.Location + vect(0, 0, 300) + vect(0, 1, 0) * 140 * i);
+                    if (P != None)
+                        P.Setup(R, true);
+                    break;
+                }
+            Pawns[i] = P;
+            Log("[UFX] SPAWN who=" $ Targets[i] $ " ok=" $ (P != None) $ " species=" $ R.Species);
+        }
+        break;
+    case 1:
+        for (i = 0; i < Pawns.Length; i++)
+            if (Pawns[i] != None)
+                Log("[UFX] SETUP who=" $ Targets[i] $ " gib=" $ Pawns[i].GibGroupClass
+                    $ " step0=" $ Pawns[i].SoundFootsteps[0] $ " step3=" $ Pawns[i].SoundFootsteps[3]
+                    $ " rag=" $ Pawns[i].RagImpactSounds.Length $ " trans0=" $ Pawns[i].TransEffects[0]
+                    $ " sg=" $ Pawns[i].SoundGroupClass $ " kids=" $ Kids(Pawns[i]));
+        break;
+    case 2: case 3: case 4: case 5:
+        // Raiden's lightning shell: alternate between every Raiden spawned
+        // (the port, and the release pack's for comparison when named).
+        j = 0;
+        for (i = 0; i < Pawns.Length; i++)
+            if (Pawns[i] != None && InStr(Caps(Targets[i]), "RAIDEN") >= 0)
+                j++;
+        if (j > 0)
+        {
+            j = Phase % j;
+            for (i = 0; i < Pawns.Length; i++)
+                if (Pawns[i] != None && InStr(Caps(Targets[i]), "RAIDEN") >= 0 && j-- == 0)
+                {
+                    Log("[UFX] RAIDEN who=" $ Targets[i] $ " kids=" $ Kids(Pawns[i]));
+                    Look(Pawns[i], "raiden_" $ Targets[i] $ "_" $ Phase);
+                }
+        }
+        break;
+    case 6:
+        for (i = 0; i < Pawns.Length; i++)
+            if (Pawns[i] != None)
+            {
+                Pawns[i].SetPhysics(PHYS_Falling);
+                j = Pawns[i].MultiJumpRemaining;
+                Pawns[i].DoDoubleJump(false);
+                if (Pawns[i].MultiJumpRemaining == j)
+                    Pawns[i].MultiJumpRemaining = j - 1;
+            }
+        break;
+    case 7:
+        for (i = 0; i < Pawns.Length; i++)
+            if (Pawns[i] != None)
+            {
+                Log("[UFX] DOUBLEJUMP who=" $ Targets[i] $ " emitters=" $ Emitters(Pawns[i], 60) $ " kids=" $ Kids(Pawns[i]));
+                if (InStr(Caps(Targets[i]), "RAIDEN") >= 0)
+                    Look(Pawns[i], "doublejump_" $ Targets[i]);
+            }
+        break;
+    case 8:
+        for (i = 0; i < Pawns.Length; i++)
+            if (Pawns[i] != None)
+            {
+                Pawns[i].SetPhysics(PHYS_None);
+                Pawns[i].PlayTeleportEffect(true, true);
+                Pawns[i].FootStepping(0);
+            }
+        break;
+    case 9:
+        for (i = 0; i < Pawns.Length; i++)
+            if (Pawns[i] != None)
+                Log("[UFX] SPAWNIN who=" $ Targets[i] $ " emitters=" $ Emitters(Pawns[i], 60));
+        GibsBefore = CountClass(class'Gib');
+        for (i = 0; i < Pawns.Length; i++)
+            if (Pawns[i] != None && (i % 2) == GibParity)
+                Pawns[i].ChunkUp(Pawns[i].Rotation, 1.0);
+        break;
+    case 10:
+        Log("[UFX] GIBS spawned=" $ (CountClass(class'Gib') - GibsBefore));
+        for (i = 0; i < Pawns.Length; i++)
+            if (Pawns[i] != None && !Pawns[i].bDeleteMe && Pawns[i].Health > 0)
+            {
+                Log("[UFX] DIE who=" $ Targets[i] $ " ragdoll=" $ Pawns[i].RagdollOverride $ " skel=" $ Pawns[i].Species.static.GetRagSkelName(Pawns[i].GetMeshName()) $ " mesh=" $ Pawns[i].GetMeshName());
+                Pawns[i].Died(None, class'DamTypeShockBeam', Pawns[i].Location);
+            }
+        break;
+    case 12:
+        for (i = 0; i < Pawns.Length; i++)
+            if (Pawns[i] != None && !Pawns[i].bDeleteMe)
+                Log("[UFX] DEATH who=" $ Targets[i] $ " state=" $ Pawns[i].GetStateName()
+                    $ " ragdoll=" $ (Pawns[i].Physics == PHYS_KarmaRagdoll) $ " kids=" $ Kids(Pawns[i]));
+        Log("[UFX] DONE");
+        break;
+    }
+    Phase++;
+    if (Phase <= 12)
+        SetTimer(0.6, false);
+}
+
+defaultproperties
+{
+__TARGETS__
+}
+'''
+
+
+def link_tree(src: Path, dst: Path) -> None:
+    dst.mkdir(parents=True, exist_ok=True)
+    if not src.is_dir():
+        return
+    for p in src.iterdir():
+        q = dst / p.name
+        if q.exists() or q.is_symlink():
+            continue
+        q.symlink_to(p.resolve() if p.is_symlink() else p)
+
+
+def build_run_sandbox() -> None:
+    if RUN_SB.exists():
+        shutil.rmtree(RUN_SB)
+    RUN_SB.mkdir()
+    # System: the 3374 client first (binaries, stock .u), then anything the
+    # matrix sandbox has that the client lacks (packs and ports).
+    # Copied, not linked: the client finds its folders (and writes its log,
+    # ini and cdkey) next to the real path of its binary.
+    shutil.copytree(CLIENT / "System", RUN_SB / "System", symlinks=False,
+                    ignore=shutil.ignore_patterns("UT2004.log", "cdkey"))
+    link_tree(MATRIX_SB / "System", RUN_SB / "System")
+    for d in DIRS:
+        link_tree(CLIENT / d, RUN_SB / d)
+        link_tree(MATRIX_SB / d, RUN_SB / d)
+
+
+def compile_probe(names: list[str], gib_parity: int = 0) -> None:
+    d = MATRIX_SB / "UnrealizerFxProbe/Classes"
+    d.mkdir(parents=True, exist_ok=True)
+    targets = "\n".join(f'    Targets({i})="{n}"' for i, n in enumerate(names))
+    (d / "UnrealizerFxProbe.uc").write_text(PROBE.replace("__TARGETS__", targets + f"\n    GibParity={gib_parity}"))
+    ini = MATRIX_SB / "System/UT2004.ini"
+    lines = [l for l in ini.read_text(encoding="latin-1").splitlines() if l.strip() != "EditPackages=UnrealizerFxProbe"]
+    last = max(i for i, l in enumerate(lines) if l.startswith("EditPackages="))
+    lines.insert(last + 1, "EditPackages=UnrealizerFxProbe")
+    ini.write_text("\r\n".join(lines) + "\r\n", encoding="latin-1")
+    out = MATRIX_SB / "System/UnrealizerFxProbe.u"
+    out.unlink(missing_ok=True)
+    env = dict(os.environ, WINEDEBUG="-all")
+    r = subprocess.run(["wine", "UCC.exe", "make"], cwd=MATRIX_SB / "System", env=env,
+                       capture_output=True, text=True, timeout=300)
+    if not out.is_file():
+        log = (MATRIX_SB / "System/UCC.log").read_text(errors="replace")
+        raise SystemExit("probe compile failed:\n" + "\n".join(l for l in log.splitlines() if "Error" in l)[:2000])
+    q = RUN_SB / "System/UnrealizerFxProbe.u"
+    if q.exists() or q.is_symlink():
+        q.unlink()
+    shutil.copy2(out, q)
+
+
+def start_xvfb() -> tuple[subprocess.Popen, str]:
+    for n in range(140, 180):
+        if Path(f"/tmp/.X11-unix/X{n}").exists() or Path(f"/tmp/.X{n}-lock").exists():
+            continue
+        disp = f":{n}"
+        x = subprocess.Popen(["Xvfb", disp, "-screen", "0", "1280x720x24", "-ac"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        env = dict(os.environ, DISPLAY=disp)
+        for _ in range(40):
+            if x.poll() is not None:
+                break
+            if subprocess.run(["xdpyinfo"], env=env, capture_output=True).returncode == 0:
+                return x, disp
+            time.sleep(0.25)
+        x.kill()
+    raise SystemExit("no Xvfb display")
+
+
+def run_client(disp: str, timeout_s: int = 240) -> str:
+    sys_dir = RUN_SB / "System"
+    shots = RUN_SB / "ScreenShots"
+    shutil.rmtree(shots, ignore_errors=True)
+    shots.mkdir()
+    log = sys_dir / "UT2004.log"
+    if log.exists() or log.is_symlink():
+        log.unlink()
+    url = (f"{MAP}?Game=XGame.xDeathMatch?Mutator=UnrealizerFxProbe.UnrealizerFxProbe"
+           "?quickstart=1?numplay=1?NumBots=0?MinPlayers=1?bAutoNumBots=false")
+    env = dict(os.environ, DISPLAY=disp, SDL_VIDEODRIVER="x11")
+    env.pop("WAYLAND_DISPLAY", None)
+    with (sys_dir / "UT2004_client.out").open("wb") as sink:
+        proc = subprocess.Popen(["./ut2004-bin", url, "-windowed", "-nohomedir", "-nosound"],
+                                cwd=sys_dir, env=env, stdout=sink, stderr=subprocess.STDOUT,
+                                start_new_session=True)
+    try:
+        end = time.time() + timeout_s
+        while time.time() < end and proc.poll() is None:
+            if log.is_file() and "[UFX] DONE" in log.read_text(errors="replace"):
+                time.sleep(2)
+                break
+            time.sleep(1)
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    return log.read_text(errors="replace") if log.is_file() else ""
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--names", default="")
+    ap.add_argument("--gib-odd", action="store_true",
+                    help="gib the odd-numbered ports and kill the even ones (second pass)")
+    ap.add_argument("--out", type=Path, default=Path("/tmp/unrealizer_ut2004_fx_client"))
+    a = ap.parse_args()
+    if not (MATRIX_SB / "System").is_dir():
+        raise SystemExit(f"run verify_ut2004_sandbox_matrix.py --keep-sandbox first ({MATRIX_SB})")
+    names = [n for n in a.names.split(",") if n] or sorted(
+        p.stem for p in (MATRIX_SB / "System").glob("*SB.upl"))
+    build_run_sandbox()
+    compile_probe(names, 1 if a.gib_odd else 0)
+    x, disp = start_xvfb()
+    try:
+        log = run_client(disp)
+    finally:
+        x.kill()
+    a.out.mkdir(parents=True, exist_ok=True)
+    (a.out / "UT2004.log").write_text(log)
+    shots = sorted((RUN_SB / "ScreenShots").glob("*"))
+    for s in shots:
+        shutil.copy2(s, a.out / s.name)
+    lines = [l.split("[UFX] ", 1)[1].strip() for l in log.splitlines() if "[UFX] " in l]
+    bad = [l for l in log.splitlines() if re.search(r"Accessed None|Critical:|Failed to load", l)
+           and any(n in l for n in names + ["UC2", "UT3", "U2", "UC1", "UT99"])]
+    rep = {"names": names, "done": "DONE" in lines, "lines": lines, "bad_log_lines": bad[:40],
+           "screenshots": [s.name for s in shots]}
+    (a.out / "fx_report.json").write_text(json.dumps(rep, indent=1))
+    print(json.dumps({"done": rep["done"], "lines": len(lines), "bad": len(bad), "shots": len(shots)}))
+    return 0 if rep["done"] and not bad else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -162,6 +162,20 @@ If a source has no clip at all for a stock slot (UC2 has no swimming), `SwimF/B/
 
 The port gets `<Pkg>Voice`, `<Pkg>SoundGroup` (the species' stock group with the spec's sounds on top) and `<Pkg>Species`, and its `.upl` gets `Species=<Pkg>.<Pkg>Species` and `Voice="<Pkg>.<Pkg>Voice"`. Sounds from the packs' packages are copied into the port's `.u` (group = role) and levelled per clip to the stock median of their role; stock sounds the pack points at stay references. Mapping: UT99 Soldier/PS2 Male -> Male Two, SGirl -> Female Two, Commando -> Male One, FCommando -> Female One, Boss and UT3 Xan -> Boss (UT3 has no Xan voice set), Krall -> Krall Scythe, U2 Marine -> M21 Marine (MarineMedium), UC2 Lauren -> Lauren.
 
+## Port effects
+
+The same spec carries an `fx` block: the code-driven effects each game's release pack wires in its species `Setup`, so the port triggers them the way the pack (and the source game) does. `port_voice_spec.py` reads the pack species chain (base to leaf), keeps the effect statements (helpers spawned on the pawn, footsteps by floor, spawn-in / de-res effects, body-impact sounds, gib group) and drops the ones about the pack's own mesh, skins or records. Classes that test the pack's mesh by name (UC2 `UC2MotionEffects`, `UC2RaidenBodyFX`, `UC2Footsteps`) are copied into the port as `<Pkg>_<Class>` with the test pointing at the port's mesh; the rest are used from the pack's `.u` (`#exec OBJ LOAD`). The species gets a static `Setup` that runs these lines after `Super.Setup`.
+
+- UC2 (Lauren, Raiden): per-surface footsteps, double-jump bursts on hands and feet, landing puffs, cold breath (Raiden), Raiden's pulsing lightning shell (`K_Male.Raiden_FX`, animated by the owner), UC2 head gibs.
+- UT3 Krall: UT3 spawn-in and de-res, body-impact sounds, footstep rhythm (`UT3FootstepCadence`), the FX controller, Krall gibs.
+- U2 Marine: per-surface U2 footsteps, U2 spawn effect, body impacts, U2 gibs.
+- UC1: `UC1PawnFX` (UC1 death moves and de-res).
+- UT99 (the pack only sets gibs): footsteps from UT99's own `TournamentPlayer.FootStepping`, one of `BotPack.FemaleSounds` stone02/04/05 at random on every floor, levelled to stock's step loudness (`footsteps` in the spec).
+
+Ragdoll: on death the engine builds the record's `Ragdoll=` (or the species' default, `Male2` / `Female2` / `Bot2`) from `KarmaData/*.ka`; if the mesh lacks its bones, retail UT2004 asserts in `KInitSkeletonKarma` and closes. The port reads every installed `.ka` (`ragdoll.rs`; bones are the `<MODEL id>`s) and writes the first that fits: the pack's (`fx.ragdoll`), then the species default, then any other (UC2 Lauren `UC2Lauren`, Raiden `UC2Anubis`, Krall `UT3Krall`, Xan `UT3Human`, the female ports `Female2`). With none it says so in the notes.
+
+Live check: `scripts/verify_ut2004_fx_client.py` (after the matrix with `--keep-sandbox`) runs the OldUnreal 3374 Linux client on a private Xvfb display (effects only spawn where the game draws, so the dedicated-server soak cannot see them), spawns every port and logs and photographs: helpers after `Setup`, a real double jump, the spawn-in effect, gibs and a death. `--gib-odd` kills the other half. `--names Raiden,UC2RaidenSB` puts the pack's Raiden beside the port's.
+
 ## Release packs vs ports
 
 `scripts/release_lineup.py --matrix <matrix_report.json> --sandbox <sandbox> --out <dir>` runs `portcheck` once per port and once per matching release-pack character and writes a side-by-side table. Last run: [ut2004-port-lineup.md](ut2004-port-lineup.md).
@@ -170,7 +184,7 @@ The port gets `<Pkg>Voice`, `<Pkg>SoundGroup` (the species' stock group with the
 
 ## Status (2026-12-11, local only)
 
-Checked against the porting checklist (`~/Projects/ut2004-port-check`, `portcheck check` with a `[reference]` pin per port), 11-character sandbox:
+Checked against the porting checklist (`~/Projects/ut2004-port-check`, `portcheck check` with a `[reference]` pin per port), 12-character sandbox (UC2 Raiden added 2026-12-11):
 
 - timing PASS on every port (Lauren's swim now filled); scale PASS 11/11; team skins PASS (all four colours, live `SetTeamSkin` check 11/11); weapons within 4% of stock on every port (Xan Boss on the stock grip since 2026-12-11); vehicles PASS on every port (0.3-2.5% of height; UT3 Krall 5.4%, hands kept clear of the snout).
 - Retail 3369 soak: 11/11 load, animate and switch team skins.
@@ -184,4 +198,5 @@ Checked against the porting checklist (`~/Projects/ut2004-port-check`, `portchec
   4. Seat: the pelvis may tilt (12 degrees pitch, 6 roll) when that brings knees and feet closer to stock's; spine keeps its orientation. Vehicles 0.2-1.9% of height (was 0.3-2.5%); Krall 5.3%.
   5. Compiled read-back (`verify.rs::compare_compiled_to_ir`, `compiled_roundtrip` check after every compile): ucc's import and digest move a joint at most 0.22 UU and 0.38 degrees on the matrix. That is the floor; pass is set at 0.5 UU / 1 degree.
 - Support hand: 0% of height off its stock place on the gun on every port (was 0-7%, Xan worst). Two causes: the same between-key error as the gun hand (fixed by the stock frame count), and arms too short to reach (Marine): `motion.rs::reach_with_clavicle` swings the clavicle toward the target first when it is beyond 99.5% of arm reach.
+- Effects (2026-12-11, owner "extra fx like Raiden lightning and jumping particles and breathing etc all linked code"): every port runs its game's effect code (see "Port effects"). Live 3374 client, 12 ports: all helpers spawn; double jump fires UC2's bursts (Necris for Lauren, Raiden's for Raiden; UT3 Krall's dodge burst); spawn-in uses each game's effect (UT3 `UT3TransOutRed`, U2 `U2SpawnEffectRed`); 48 gibs; all 12 die with no crash. Raiden's lightning shell draws and pulses on the port exactly as on the pack's Raiden (same mesh, both `LastRenderTime` live, same on/off timing). Retail soak 12/12; lineup better 43 / worse 0 / same 17.
 - Open: UC1 has no matching release character for the stock-merc test asset; U2 pack has no MarineLight (compared with MarineMedium).

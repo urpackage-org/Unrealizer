@@ -36,6 +36,7 @@ PAIRS: dict[str, tuple[str, str, str]] = {
     "UT3KrallSB": ("ut3", "Scythe", "port is the cinematic Krall; any pack Krall shares the rig"),
     "U2MarineSB": ("u2", "MarineMedium", "the U2 pack has no MarineLight; MarineMedium is nearest"),
     "UC2LaurenSB": ("uc2", "Lauren UC2", ""),
+    "UC2RaidenSB": ("uc2", "Raiden", ""),
 }
 
 UC2_INSTALL = HOME / "Projects/UC2 Characters for UT2004/work/05_package/install"
@@ -64,7 +65,7 @@ def with_only(toml: str, name: str) -> str:
 # Groups `port-ut2004 --voice` files sounds under, and their portcheck role.
 VOICE_GROUP_ROLES = [("Voice", "voice"), ("Pain", "pain"), ("Death", "death"), ("Jump", "jump"),
                      ("Land", "land"), ("Gasp", "gasp"), ("Drown", "drown"), ("Dodge", "dodge"),
-                     ("Body", "body")]
+                     ("Body", "body"), ("Step", "step")]
 
 
 def ports_toml(sandbox: Path, pkg: str, baseline: str | None) -> str:

@@ -234,8 +234,11 @@ pub fn resolve_team_skin(
             },
         });
     }
+    // UC2 names it `<stem>_Team` (Necris) or `<stem>_Team_Diffuse` (Raiden).
     let team_name = uc2_team_name(name);
-    let team = search.find(&team_name)?;
+    let team = search
+        .find(&team_name)
+        .or_else(|| search.find(&format!("{team_name}_Diffuse")))?;
     let neutral_in = neutral;
     let neutral = neutral_or_search(name, neutral, search);
     let ([r, b, g, y], region) = uc2_team_shader(&team, neutral.as_ref().or(neutral_in));

@@ -1,7 +1,7 @@
 # Unrealizer ports vs release packs
 
 Each row is one porting-checklist item; status from `portcheck check`, one character per run.
-Measured items (scale, ground, weapons, vehicles, timing, team skins; same status is ranked by the measured gap to stock): port better 38, release better 0, same 16.
+Measured items (scale, ground, weapons, vehicles, timing, team skins; same status is ranked by the measured gap to stock): port better 43, release better 0, same 17.
 
 
 ## UT99SoldierSB vs ut99: Malcom
@@ -62,7 +62,7 @@ _PS2 male mesh with the Soldier skins._
 | item | port | release pack |
 |---|---|---|
 | scale | **pass** Idle height 89.1 UU; stock range 84.9-106.0 UU. | **warn** Idle height 107.6 UU; stock range 84.9-106.0 UU. Taller than every stock character: needs Jared's visual OK. |
-| ground | **pass** Idle feet 0.2 UU above the stock floor. Worst anim: TurnL is 1.8 UU off stock (lowest point or average footing). | **warn** Idle feet 3.5 UU below the stock floor. Worst anim: RunL is 8.0 UU off stock (lowest point or average footing). |
+| ground | **pass** Idle feet 0.2 UU above the stock floor. Worst anim: RunF is 1.7 UU off stock (lowest point or average footing). | **warn** Idle feet 3.5 UU below the stock floor. Worst anim: RunL is 8.0 UU off stock (lowest point or average footing). |
 | weapons | **review** Gun hand sits up to 0% of height from stock, support hand up to 0% from its stock place on the gun (worst: Biggun_Burst). Gun direction comes from socket coords: check the renders or a live run. | **fail** Gun hand sits up to 22% of height from stock, support hand up to 26% from its stock place on the gun (worst: Biggun_Aimed). Gun direction comes from socket coords: check the renders or a live run. |
 | vehicles | **pass** Seat pose (Vehicle_Driving) is 1.8% of height from stock on average (worst frame); worst joint rknee. | **pass** Seat pose (Vehicle_Driving) is 3.6% of height from stock on average (worst frame); worst joint rfoot. |
 | timing | **pass** 57 pack animations compared. Feet slide in 0 of the movement loops; 0 gameplay one-shots differ from stock length by more than 10%. | **fail** 80 pack animations compared. Feet slide in 10 of the movement loops; 15 gameplay one-shots differ from stock length by more than 10%. 12 anims lack stock notifies (footstep or sound events). |
@@ -79,9 +79,9 @@ _PS2 male mesh with the Soldier skins._
 | item | port | release pack |
 |---|---|---|
 | scale | **pass** Idle height 92.4 UU; stock range 84.9-106.0 UU. | **pass** Idle height 103.0 UU; stock range 84.9-106.0 UU. |
-| ground | **pass** Idle feet 1.1 UU below the stock floor. Worst anim: TurnL is 1.0 UU off stock (lowest point or average footing). | **warn** Idle feet 2.5 UU below the stock floor. Worst anim: TurnL is 2.0 UU off stock (lowest point or average footing). |
+| ground | **pass** Idle feet 1.1 UU below the stock floor. Worst anim: RunB is 1.5 UU off stock (lowest point or average footing). | **warn** Idle feet 2.5 UU below the stock floor. Worst anim: TurnL is 2.0 UU off stock (lowest point or average footing). |
 | weapons | **review** Gun hand sits up to 0% of height from stock, support hand up to 0% from its stock place on the gun (worst: Idle_Biggun). Gun direction comes from socket coords: check the renders or a live run. | **review** Gun hand sits up to 5% of height from stock, support hand up to 4% from its stock place on the gun (worst: Crouch_Aimed). Gun direction comes from socket coords: check the renders or a live run. |
-| vehicles | **pass** Seat pose (Vehicle_Driving) is 0.2% of height from stock on average (worst frame); worst joint rfoot. | **pass** Seat pose (Vehicle_Driving) is 5.1% of height from stock on average (worst frame); worst joint lfoot. |
+| vehicles | **pass** Seat pose (Vehicle_Driving) is 0.2% of height from stock on average (worst frame); worst joint lfoot. | **pass** Seat pose (Vehicle_Driving) is 5.1% of height from stock on average (worst frame); worst joint lfoot. |
 | timing | **pass** 57 pack animations compared. Feet slide in 0 of the movement loops; 0 gameplay one-shots differ from stock length by more than 10%. | **warn** 84 pack animations compared. Feet slide in 2 of the movement loops; 0 gameplay one-shots differ from stock length by more than 10%. 12 anims lack stock notifies (footstep or sound events). |
 | team_skins | **pass** Body skin has 4 of 4 team colours (red, blue, green, gold). | **pass** Body skin has 4 of 4 team colours (red, blue, green, gold). |
 | materials | **review** Look at the Blender renders next to the source art; numbers list each skin's material chain and size. | **review** Look at the Blender renders next to the source art; numbers list each skin's material chain and size. |
@@ -161,6 +161,23 @@ _the U2 pack has no MarineLight; MarineMedium is nearest._
 | materials | **review** Look at the Blender renders next to the source art; numbers list each skin's material chain and size. | **review** Look at the Blender renders next to the source art; numbers list each skin's material chain and size. |
 | utcomp | **pass** Skins are plain textures, which UTComp's bright skins can use directly. | **review** Skins are wrapped materials; the pack has UTComp support code (UC2Chars.UC2UTCompSupport, UC2Chars.UC2UTCompMaterials). Confirm with the live UTComp run. |
 | sound | **pass** Median -10.5 dBFS vs stock death -10.4 dBFS (-0.1 dB); 0 of 4 clips off by more than 4 dB. / Median -10.0 dBFS vs stock jump -10.0 dBFS (+0.0 dB); 0 of 1 clips off by more than 4 dB. / Median -10.1 dBFS vs stock jump -10 | **fail** Median -14.5 dBFS vs stock jump -10.0 dBFS (-4.5 dB); 9 of 17 clips off by more than 4 dB. / Median -20.7 dBFS vs stock jump -10.0 dBFS (-10.7 dB); 13 of 15 clips off by more than 4 dB. / Median -24.8 dBFS vs stock step  |
+| roster | **pass** Mesh, skins, portrait, species and voice all resolve. | **pass** Mesh, skins, portrait, species and voice all resolve. |
+| modes | **review** Needs in-game screenshots of every game mode for Jared (add a `live.modes` command to automate). | **review** Needs in-game screenshots of every game mode for Jared (add a `live.modes` command to automate). |
+| blender | **fail** No Blender renders yet. Run `portcheck render` first, then look at them before any in-game test. | **fail** No Blender renders yet. Run `portcheck render` first, then look at them before any in-game test. |
+
+## UC2RaidenSB vs uc2: Raiden
+
+| item | port | release pack |
+|---|---|---|
+| scale | **pass** Idle height 89.0 UU; stock range 84.9-106.0 UU. | **warn** Idle height 82.6 UU; stock range 84.9-106.0 UU. |
+| ground | **pass** Idle feet 0.6 UU above the stock floor. Worst anim: RunB is 0.4 UU off stock (lowest point or average footing). | **fail** Idle feet 7.1 UU above the stock floor. Worst anim: RunF is 12.2 UU off stock (lowest point or average footing). |
+| weapons | **warn** Gun hand sits up to 12% of height from stock, support hand up to 6% from its stock place on the gun (worst: Rifle_Aimed). Gun direction comes from socket coords: check the renders or a live run. | **fail** Gun hand sits up to 45% of height from stock, support hand up to 44% from its stock place on the gun (worst: Rifle_Aimed). Gun direction comes from socket coords: check the renders or a live run. |
+| vehicles | **warn** Seat pose (Vehicle_Driving) is 9.7% of height from stock on average (worst frame); worst joint rhand. | **fail** Seat pose (Vehicle_Driving) is 64.3% of height from stock on average (worst frame); worst joint lfoot. |
+| timing | **pass** 51 pack animations compared. Feet slide in 0 of the movement loops; 0 gameplay one-shots differ from stock length by more than 10%. | **fail** 82 pack animations compared. Feet slide in 9 of the movement loops; 16 gameplay one-shots differ from stock length by more than 10%. 12 anims lack stock notifies (footstep or sound events). |
+| team_skins | **pass** Body skin has 4 of 4 team colours (red, blue, green, gold). | **pass** Body skin has 4 of 4 team colours (red, blue, green, gold). |
+| materials | **review** Look at the Blender renders next to the source art; numbers list each skin's material chain and size. | **review** Look at the Blender renders next to the source art; numbers list each skin's material chain and size. |
+| utcomp | **pass** Skins are plain textures, which UTComp's bright skins can use directly. | **review** Skins are wrapped materials; the pack has UTComp support code (UC2Chars.UC2UTCompSupport, UC2Chars.UC2UTCompMaterials). Confirm with the live UTComp run. |
+| sound | **pass** Median -10.6 dBFS vs stock death -10.4 dBFS (-0.2 dB); 0 of 5 clips off by more than 4 dB. / Median -9.8 dBFS vs stock jump -10.0 dBFS (+0.2 dB); 0 of 1 clips off by more than 4 dB. / Median -10.0 dBFS vs stock jump -10. | **fail** Median -14.5 dBFS vs stock jump -10.0 dBFS (-4.5 dB); 9 of 17 clips off by more than 4 dB. / Median -20.7 dBFS vs stock jump -10.0 dBFS (-10.7 dB); 13 of 15 clips off by more than 4 dB. / Median -24.8 dBFS vs stock step  |
 | roster | **pass** Mesh, skins, portrait, species and voice all resolve. | **pass** Mesh, skins, portrait, species and voice all resolve. |
 | modes | **review** Needs in-game screenshots of every game mode for Jared (add a `live.modes` command to automate). | **review** Needs in-game screenshots of every game mode for Jared (add a `live.modes` command to automate). |
 | blender | **fail** No Blender renders yet. Run `portcheck render` first, then look at them before any in-game test. | **fail** No Blender renders yet. Run `portcheck render` first, then look at them before any in-game test. |

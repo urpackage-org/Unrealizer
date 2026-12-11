@@ -1209,6 +1209,16 @@ pub fn port_bundle_to_ut2004(
             *upl_bytes = text.into_bytes();
         }
     }
+    let base_species = files
+        .get(&upl_path)
+        .and_then(|b| {
+            String::from_utf8_lossy(b)
+                .split("Species=")
+                .nth(1)
+                .and_then(|t| t.split(',').next())
+                .map(str::to_ascii_lowercase)
+        })
+        .unwrap_or_default();
     // Own voice: sounds into the package, voice pack, sound group and a
     // species subclass that carries them; the record points at both.
     if let Some(spec) = &opts.voice {
@@ -1247,6 +1257,74 @@ pub fn port_bundle_to_ut2004(
         }
         files.extend(vb.files);
         notes.extend(vb.notes);
+    }
+    // Ragdoll: one whose bones the mesh has. On death the engine builds the
+    // record's (or species') Karma skeleton and closes the game if a bone is
+    // missing (UC2 / UT3 skeletons have none of stock Male2's Bip01 bones).
+    if let Some(root) = opts.ut2004_root.as_deref() {
+        let rags = super::ragdoll::installed(root);
+        if let (false, Some(upl_bytes)) = (rags.is_empty(), files.get_mut(&upl_path)) {
+            let text = String::from_utf8_lossy(upl_bytes).into_owned();
+            let current = text
+                .split("Ragdoll=")
+                .nth(1)
+                .and_then(|t| t.split([',', ')']).next())
+                .map(str::to_string);
+            let pack = opts
+                .voice
+                .as_ref()
+                .and_then(|v| v.fx.as_ref())
+                .and_then(|f| f.ragdoll.clone());
+            let default = if base_species.ends_with("species_bot") {
+                "Bot2"
+            } else if text.contains("Sex=Female") {
+                "Female2"
+            } else {
+                "Male2"
+            };
+            let mut prefer: Vec<&str> = current
+                .iter()
+                .chain(pack.iter())
+                .map(String::as_str)
+                .collect();
+            prefer.extend([default, "Female2", "Male2"]);
+            let bones: Vec<String> = bundle
+                .closure
+                .character
+                .mesh
+                .skeleton
+                .bones
+                .iter()
+                .map(|b| b.name.clone())
+                .collect();
+            match super::ragdoll::choose(&rags, &bones, &prefer) {
+                // A male record with no Ragdoll= already gets Male2 / Bot2.
+                Some(r) if current.is_none() && r.name == default && default != "Female2" => {}
+                Some(r) if current.as_deref() != Some(r.name.as_str()) => {
+                    let new = match &current {
+                        Some(c) => text.replace(&format!("Ragdoll={c}"), &format!("Ragdoll={}", r.name)),
+                        None => text.replace(",Menu=", &format!(",Ragdoll={},Menu=", r.name)),
+                    };
+                    *upl_bytes = new.into_bytes();
+                    notes.push(format!(
+                        "ragdoll {} ({}): the mesh has every bone it drives",
+                        r.name, r.file
+                    ));
+                }
+                Some(_) => {}
+                None => notes.push(format!(
+                    "warning: no installed Karma ragdoll fits this skeleton ({}); UT2004 closes when this character dies",
+                    prefer
+                        .iter()
+                        .map(|p| format!(
+                            "{p} lacks {}",
+                            super::ragdoll::missing(&rags, &bones, p).join("/")
+                        ))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                )),
+            }
+        }
     }
     let upl_recs = files
         .get(&upl_path)

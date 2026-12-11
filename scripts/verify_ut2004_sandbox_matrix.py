@@ -36,6 +36,7 @@ var string StockMeshes[8];
 var int StockCount;
 var bool bRan;
 var bool bSockPhase;
+var bool bFxPhase;
 var array<xPawn> SockPawns;
 var array<string> SockWho;
 var string Verdict;
@@ -160,6 +161,22 @@ function LogVoice(xPawn P, xUtil.PlayerRecord R, string Who)
     Log(Line);
 }
 
+function LogFx(xPawn P, string Who, string Tag)
+{
+    local Actor A;
+    local string Kids;
+
+    foreach P.ChildActors(class'Actor', A)
+        if (!A.bDeleteMe)
+            Kids = Kids $ string(A.Class.Name) $ ";";
+    foreach P.BasedActors(class'Actor', A)
+        if (!A.bDeleteMe && A.Owner != P)
+            Kids = Kids $ string(A.Class.Name) $ "@;";
+    Log(Tag $ " who=" $ Who $ " gib=" $ P.GibGroupClass $ " step0=" $ P.SoundFootsteps[0]
+        $ " step3=" $ P.SoundFootsteps[3] $ " rag=" $ P.RagImpactSounds.Length
+        $ " trans0=" $ P.TransEffects[0] $ " jumps=" $ P.MultiJumpRemaining $ " kids=" $ Kids);
+}
+
 function Timer()
 {
     local array<xUtil.PlayerRecord> Recs;
@@ -175,6 +192,20 @@ function Timer()
     local vector SpawnLoc;
     local rotator SpawnRot;
 
+    if (bFxPhase)
+    {
+        // What the character's effect code spawned for the double jump.
+        for (i = 0; i < SockPawns.Length; i++)
+        {
+            if (SockPawns[i] == None)
+                continue;
+            LogFx(SockPawns[i], SockWho[i], "[UPORT_FXJUMP]");
+            SockPawns[i].Destroy();
+        }
+        Log(Verdict);
+        ConsoleCommand("exit");
+        return;
+    }
     if (bSockPhase)
     {
         for (i = 0; i < SockPawns.Length; i++)
@@ -183,10 +214,23 @@ function Timer()
                 continue;
             LogSockets(SockPawns[i], SockWho[i]);
             LogBones(SockPawns[i], SockWho[i]);
-            SockPawns[i].Destroy();
+            if (Left(SockWho[i], 6) ~= "stock:")
+            {
+                SockPawns[i].Destroy();
+                continue;
+            }
+            // Effects wired at Setup, then a real double jump (as xPawn does it).
+            LogFx(SockPawns[i], SockWho[i], "[UPORT_FX]");
+            SockPawns[i].StopAnimating();
+            SockPawns[i].bPhysicsAnimUpdate = true;
+            SockPawns[i].SetPhysics(PHYS_Falling);
+            j = SockPawns[i].MultiJumpRemaining;
+            SockPawns[i].DoDoubleJump(false);
+            if (SockPawns[i].MultiJumpRemaining == j)
+                SockPawns[i].MultiJumpRemaining = j - 1;
         }
-        Log(Verdict);
-        ConsoleCommand("exit");
+        bFxPhase = true;
+        SetTimer(0.4, false);
         return;
     }
     if (bRan)
@@ -783,6 +827,8 @@ def run_engine_soak(
         "socket_attachments": [
             l.split("[UPORT_SOCKA] ", 1)[1].strip() for l in log_text.splitlines() if "[UPORT_SOCKA] " in l
         ],
+        "fx": [l.split("[UPORT_FX] ", 1)[1].strip() for l in log_text.splitlines() if "[UPORT_FX] " in l],
+        "fx_jump": [l.split("[UPORT_FXJUMP] ", 1)[1].strip() for l in log_text.splitlines() if "[UPORT_FXJUMP] " in l],
         "voices": [l.split("[UPORT_VOICE] ", 1)[1].strip() for l in log_text.splitlines() if "[UPORT_VOICE] " in l],
         "stock_bones": [l.split("[UPORT_BONE] ", 1)[1].strip() for l in log_text.splitlines() if "[UPORT_BONE] " in l],
         "soak_log_tail": log_text.splitlines()[-25:],

@@ -1097,3 +1097,15 @@ sweep on UC2, Unreal II, UT2004, UT3 Xbox 360, UT99 Dreamcast and UT4.
   - Pack classes reuse one sound in two roles (UT99 Boss death also its drown). File it under the stronger role (voice > death > pain > jump > dodge > land > gasp > drown > body) so its level target and `portcheck` role are right.
   - A failed port leaves its source folder in the sandbox `EditPackages`, so the next port's `ucc make` fails on the old error. Fix the first failure before reading later ones.
   - U2's voice packs have no acknowledgements (`AckSound` empty in the U2 pack too); that is faithful, not a gap.
+
+## Port effects and ragdolls in the live client (2026-12-11)
+
+- Character effect code (UC2 `UC2MotionEffects`, `UC2ColdBreath`, `UC2RaidenBodyFX`, UT3 `UT3CharFXController`) only spawns where the game draws. A `ucc server` soak never shows it; use the OldUnreal 3374 Linux client (`~/Games/ut2004-3374/System/ut2004-bin`) on Xvfb.
+- `ut2004-bin` finds its folders and writes `UT2004.log`, `UT2004.ini` and `cdkey` next to the real path of the binary, so a sandbox of symlinks to the install writes into the install. Copy `System/` (51 MB without `.u`) and link the rest.
+- Karma ragdolls: `KarmaData/*.ka` is XML. Each `<ASSET id>` names its bones as `<MODEL id="bone" geometry="shape">`; `<GEOMETRY>` ids are shapes and can be shared (UC2 `armLower`), so they are not bones.
+- A ragdoll whose bones the mesh lacks closes retail UT2004 on death: `Assertion failed: inst->KPhysRootIndex != INDEX_NONE` in `KSkeletal.cpp` (UC2 skeleton with stock `Male2`), or `((McdModelID)body->model)->mData` in `KDynStep.cpp` one tick later (UT3 skeleton with `Bot2`). The log first says "Not All Physics Parts Have Graphics Bones (skeleton 'X')".
+- `SPECIES_Merc.GetRagSkelName` only returns the female skeleton for mesh names with "Gitty"/"Ophelia" (and `SpeciesType` for "Female"); a port mesh named `<Pkg>Mesh` gets `Male2` even when female. Set `Ragdoll=` in the record.
+- UC2's team art for Raiden is `<stem>_Team_Diffuse`, not `<stem>_Team` (Necris).
+- UT99 `TournamentPlayer.FootStepping` plays one of `Footstep1-3` (`BotPack.FemaleSounds.(All).stone02/04/05` for every class) at random on any floor, radius 1000; the UT99 pack did not carry it over.
+- UT3 `UT3FootstepCadence` clears `SoundFootsteps[]` and plays steps itself from the run rhythm; `SoundFootsteps[0]=None` on a UT3 pawn is by design.
+- Raiden's lightning shell (`K_Male.Raiden_FX`, `bAnimByOwner`) pulses on 0.5-1.5 s and off 1.5-2.5 s; check with `Actor.LastRenderTime`, not a single screenshot.

@@ -846,7 +846,13 @@ pub fn load_unreal2_source(
     // modular marines ship with their head mesh and face textures attached.
     if let Some(stem) = source_path.file_stem().and_then(|s| s.to_str()) {
         let lower_stem = stem.to_ascii_lowercase();
-        if let Some(prefix_len) = lower_stem.strip_suffix("body").map(str::len) {
+        // Story/colonist bodies have no `Body` suffix (`ColonistFemale.gem` +
+        // `ColonistFemaleHead.gem`; `ColonistMale.gem` + the head its
+        // blueprint names, e.g. `ColonistMaleHeadMeyer.gem`).
+        let prefix_len = lower_stem
+            .strip_suffix("body")
+            .map_or(lower_stem.len(), str::len);
+        {
             let head_cand = source_path
                 .parent()
                 .map(|d| d.join(format!("{}Head.gem", &stem[..prefix_len])));

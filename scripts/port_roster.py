@@ -111,6 +111,24 @@ def register_u2(port: str, c: dict, rec: dict[str, str]) -> None:
         pvs.RAGDOLLS.pop(port, None)
 
 
+def write_portcheck_config(path: Path, sandbox: Path, report: dict[str, dict]) -> None:
+    """A portcheck pack config for the sandbox, each port pinned to the stock
+    mesh Unrealizer fitted it to (without a pin portcheck guesses one by rig,
+    e.g. Bot.BotA for a non-Biped skeleton, and grades against the wrong body)."""
+    ok = sorted(n for n, e in report.items() if e.get("ok"))
+    lines = [
+        f'name = "Unrealizer ports in {sandbox.name}"',
+        f'search = [{json.dumps(str(sandbox / "System"))}, {json.dumps(str(sandbox / "KarmaData"))}]',
+        "upl = [" + ",".join(json.dumps(str(sandbox / "System" / f"{n}.upl")) for n in ok) + "]",
+        # Voices and effort sounds are embedded in each port's .u.
+        "sounds = [" + ",".join(json.dumps(str(sandbox / "System" / f"{n}.u")) for n in ok) + "]",
+        "",
+        "[reference]",
+    ]
+    lines += [f'"{n}.{n}Mesh" = "{report[n]["stock_baseline"]}"' for n in ok if report[n].get("stock_baseline")]
+    path.write_text("\n".join(lines) + "\n")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("roster", choices=sorted(ROSTERS))
@@ -171,6 +189,12 @@ def main() -> int:
         if entry["ok"] and a.ut2004 and a.compile and not (a.ut2004 / "System" / f"{port}.u").exists():
             entry["ok"], r = False, subprocess.CompletedProcess([], 1, "", "compile failed: see System/UCC.log")
         notes = res.get("notes", [])
+        entry["stock_baseline"] = res.get("stock_baseline")
+        if res:
+            # Keep each port's own report; the sandbox's port_report.json
+            # only holds the last one.
+            (rpath.parent / "port_reports").mkdir(parents=True, exist_ok=True)
+            (rpath.parent / "port_reports" / f"{port}.json").write_text(json.dumps(res, indent=1) + "\n")
         entry["warnings"] = [n for n in notes if n.lower().startswith("warning")]
         entry["ragdoll"] = next((n for n in notes if n.startswith("ragdoll ")), None)
         if not entry["ok"]:
@@ -179,6 +203,8 @@ def main() -> int:
         flag = "ok  " if entry["ok"] and not entry["warnings"] else ("WARN" if entry["ok"] else "FAIL")
         print(f"{port:22s} {flag} {entry.get('error', '; '.join(entry['warnings']))[:150]}")
     rpath.write_text(json.dumps(report, indent=1) + "\n")
+    if a.ut2004:
+        write_portcheck_config(rpath.parent / "portcheck.toml", a.ut2004, report)
     ran = [e for n, e in report.items() if not only or n in only]
     good = sum(e["ok"] for e in ran)
     print(f"DONE: {good} of {len(ran)} ported -> {a.ut2004 or a.out}")

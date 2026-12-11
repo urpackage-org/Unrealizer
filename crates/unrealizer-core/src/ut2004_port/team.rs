@@ -182,6 +182,15 @@ fn schemes(name: &str) -> Vec<[String; 4]> {
     }
     // `<name>_Red` .. `<name>_Gold` (Unreal II, and hand-made team skins).
     out.push(std::array::from_fn(|t| format!("{name}_{}", TEAM_NAMES[t])));
+    // Unreal II `MarineMediumUpper` -> `MarineMediumUpperRed`.
+    out.push(std::array::from_fn(|t| format!("{name}{}", TEAM_NAMES[t])));
+    // Unreal II `MercFemHeavyTorso_Default` -> `MercFemHeavyTorsoRed_Default`.
+    if low.ends_with("_default") && low.len() > "_default".len() {
+        let stem = &name[..name.len() - "_default".len()];
+        out.push(std::array::from_fn(|t| {
+            format!("{stem}{}_Default", TEAM_NAMES[t])
+        }));
+    }
     // Unreal II `<stem>_Blue` / `<stem>Blue` / `<stem>_Default`.
     for suffix in ["Default", "Red", "Blue", "Green", "Gold"] {
         for sep in ["_", ""] {
@@ -616,6 +625,23 @@ mod tests {
             uc2_team_name("Necris_Female_Head"),
             "Necris_Female_Head_Team"
         );
+    }
+
+    #[test]
+    fn unreal2_colour_before_default_and_plain_suffix() {
+        let want = |a: &str, b: &str, c: &str, d: &str| [a, b, c, d].map(String::from);
+        assert!(schemes("MarineMediumUpper").contains(&want(
+            "MarineMediumUpperRed",
+            "MarineMediumUpperBlue",
+            "MarineMediumUpperGreen",
+            "MarineMediumUpperGold"
+        )));
+        assert!(schemes("MercFemHeavyTorso_Default").contains(&want(
+            "MercFemHeavyTorsoRed_Default",
+            "MercFemHeavyTorsoBlue_Default",
+            "MercFemHeavyTorsoGreen_Default",
+            "MercFemHeavyTorsoGold_Default"
+        )));
     }
 
     #[test]

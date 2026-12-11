@@ -1111,7 +1111,8 @@ pub fn synthesize_hit_flinch(
     name: &str,
     dir: V3,
 ) -> Option<IrAnimSequence> {
-    // Upper spine: first ancestor of the head whose name mentions "spine".
+    // Upper spine: first ancestor of the head whose name mentions "spine"
+    // (or "chest": Unreal II's Neban has `NeBan Chest`, no spine bones).
     let head = find_joint(rig, "head")?;
     let mut cur = rig.parents.get(head).copied().unwrap_or(-1);
     let mut spine = None;
@@ -1122,7 +1123,7 @@ pub fn synthesize_hit_flinch(
         let n = rig.mesh.skeleton.bones[cur as usize]
             .name
             .to_ascii_lowercase();
-        if n.contains("spine") {
+        if n.contains("spine") || n.contains("chest") {
             spine = Some(cur as usize);
             break;
         }
@@ -1712,6 +1713,8 @@ pub fn retarget_stock_clip(
             translations: keys.iter().map(|k| k[b].1).collect(),
         })
         .collect();
+    // Same frames as stock, so stock's footstep and sound events fit as is.
+    seq.notifies = stock_seq.notifies.clone();
     Some(RetargetedClip {
         seq,
         max_segment_error_deg: max_err,

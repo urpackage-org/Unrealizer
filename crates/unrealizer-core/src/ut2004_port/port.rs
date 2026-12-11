@@ -179,9 +179,54 @@ const CORE_SLOT_FILLS: &[(&str, bool, &[&str])] = &[
     ("HitR", false, &["RightHit", "Hitreaction"]),
 ];
 
-/// Stock UT2004 slots with no stand-in among a source's own clips; a port
-/// missing one gets stock's clip retargeted onto its skeleton.
-const STOCK_RETARGET_SLOTS: &[&str] = &["SwimF", "SwimB", "SwimL", "SwimR", "Swim_Tread"];
+/// Stock UT2004 slots a port must have. Any still missing after the
+/// character's own clips and stand-ins (`CORE_SLOT_FILLS`) gets stock's clip
+/// retargeted onto its skeleton, pose for pose (UC2 has no swimming; U2XMP
+/// rigs have no `Jump_Land`; U2 story rigs and Skaarj miss some loops). The
+/// later steps (weapon hold, footing, timing) then treat it like any clip.
+const STOCK_RETARGET_SLOTS: &[&str] = &[
+    "Idle_Rest",
+    "Idle_Rifle",
+    "Idle_Biggun",
+    "RunF",
+    "RunB",
+    "RunL",
+    "RunR",
+    "WalkF",
+    "WalkB",
+    "WalkL",
+    "WalkR",
+    "Crouch",
+    "CrouchF",
+    "CrouchB",
+    "CrouchL",
+    "CrouchR",
+    "TurnL",
+    "TurnR",
+    "Crouch_TurnL",
+    "Crouch_TurnR",
+    "Jump_Takeoff",
+    "Jump_Mid",
+    "Jump_Land",
+    "DodgeF",
+    "DodgeB",
+    "DodgeL",
+    "DodgeR",
+    "DoubleJumpF",
+    "DoubleJumpB",
+    "DoubleJumpL",
+    "DoubleJumpR",
+    "WallDodgeF",
+    "WallDodgeB",
+    "WallDodgeL",
+    "WallDodgeR",
+    "Weapon_Switch",
+    "SwimF",
+    "SwimB",
+    "SwimL",
+    "SwimR",
+    "Swim_Tread",
+];
 
 /// Fill missing stock UT2004 core slots from the character's own clips
 /// (`CORE_SLOT_FILLS`), then synthesize hit flinches for rigs that still have
@@ -668,6 +713,16 @@ pub fn port_bundle_to_ut2004(
                     "moved {} stock UT2004 clip(s) the source has none of onto the skeleton: {}",
                     added.len(),
                     added.join(", ")
+                ));
+            }
+            // Stand-ins that needed a moved clip (`Crouch_Aimed` from
+            // `Crouch`, `Biggun_Aimed` from `Rifle_Aimed`) can fill now.
+            let late = fill_core_slots(&mut bundle.closure.character);
+            if !late.is_empty() {
+                notes.push(format!(
+                    "filled {} more core slots from the moved clips: {}",
+                    late.len(),
+                    late.join(", ")
                 ));
             }
         }

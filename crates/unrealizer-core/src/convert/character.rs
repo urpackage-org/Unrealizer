@@ -1617,7 +1617,12 @@ fn resolve_golem_slots(
                 }
             }
             if found.is_none() {
-                if let Some(tname) = tex_name {
+                // Unreal II ships some skins only as `<name>_Default`
+                // (`ScientistBody` -> `ScientistBody_Default`).
+                let names = tex_name
+                    .map(|t| vec![t.to_string(), format!("{t}_Default")])
+                    .unwrap_or_default();
+                'names: for tname in &names {
                     let mut fallback_tried_preferred = false;
                     for pkg_name in fallback_pkgs {
                         if pkg_name == preferred_pkg && !fallback_tried_preferred {
@@ -1630,7 +1635,7 @@ fn resolve_golem_slots(
                         {
                             if let Some(tex) = res.diffuse.or(res.emissive) {
                                 found = Some((tex, Some(res.material)));
-                                break;
+                                break 'names;
                             }
                         }
                     }

@@ -446,13 +446,30 @@ pub(crate) fn classify_bone(name: &str) -> Option<(&'static str, char)> {
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|t| !t.is_empty())
         .collect();
+    // Unreal II Neban: `NeBan RHand`, `NeBan LForeArm` (side glued to part).
+    let glued = |c: char| {
+        toks.iter().any(|t| {
+            t.strip_prefix(c).is_some_and(|rest| {
+                [
+                    "hand", "forearm", "upperarm", "clavicle", "thigh", "calf", "foot",
+                ]
+                .iter()
+                .any(|p| rest.starts_with(p))
+            })
+        })
+    };
     let side = if n.contains("left")
+        || glued('l')
         || toks.contains(&"l")
         || n.ends_with("_l")
         || n.starts_with("l_")
     {
         'l'
-    } else if n.contains("right") || toks.contains(&"r") || n.ends_with("_r") || n.starts_with("r_")
+    } else if n.contains("right")
+        || glued('r')
+        || toks.contains(&"r")
+        || n.ends_with("_r")
+        || n.starts_with("r_")
     {
         'r'
     } else {
@@ -1321,6 +1338,14 @@ mod tests {
     use super::*;
     use crate::ir::{IrBone, IrInfluence, IrSkeletalMesh, IrVertex};
     use crate::ut2004_port::pose::Q_IDENTITY;
+
+    #[test]
+    fn classify_side_glued_to_part() {
+        assert_eq!(classify_bone("NeBan RHand"), Some(("hand", 'r')));
+        assert_eq!(classify_bone("NeBan LForeArm"), Some(("elbow", 'l')));
+        assert_eq!(classify_bone("Bip01 L Hand"), Some(("hand", 'l')));
+        assert_eq!(classify_bone("NeBan LFinger01"), None);
+    }
 
     #[test]
     fn identical_rig_passes_all_geometric_checks() {

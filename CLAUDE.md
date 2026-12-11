@@ -45,6 +45,9 @@ cargo run -p unrealizer-cli -- recipe check|gallery ...          # Shareable rec
 cargo run -p unrealizer-cli -- batch <dir> -o <out-dir> [--check] [--search <dir>]  # Whole install/mod folder -> glTF/PNG/WAV + batch-report.json (docs/batch.md)
 cargo run --release -p unrealizer-viewer -- [folder|package|.gltf]  # 3D viewer GUI (docs/viewer)
 cargo run --release -p unrealizer-cli -- render <asset> [--recipe r.json] [--style neon] -o shot.png  # Photo-mode render (docs/viewer/photo-mode.md)
+cargo run --release -p unrealizer-cli -- movie matinee|import <map> [-o out.movie.json]   # Map cutscenes (UE2 Matinee, UE1 InterpolationPoint paths) -> shot files (docs/movie.md)
+cargo run --release -p unrealizer-cli -- movie preset orbit|dolly|flythrough <asset|map> -o x.movie.json [--render x.mp4]   # Shot templates
+cargo run --release -p unrealizer-cli -- movie render <x.movie.json> -o out.mp4 [--draft] | movie frame <x.movie.json> -t S -o f.png   # Film a shot file / check one moment
 cargo run -p unrealizer-cli -- script extract <Pkg.u> -o <dir>   # UnrealScript source out of a package (docs/unrealscript.md)
 python3 scripts/sweep.py run <install|mod|archive>... --out <dir> && python3 scripts/sweep.py report <dir>  # Batch-test many packages: convert, scripts, renders, checks (docs/sweep.md)
 python3 scripts/sweep.py all --out <dir> [--sources sources.json]   # Every supported game: asset ledger + MATRIX.md (docs/sweep.md)

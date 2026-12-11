@@ -69,7 +69,7 @@ By default, the MCP server is sandboxed against accidental writes into your game
 
 ---
 
-## Tools (31)
+## Tools (34)
 
 ### Inspection & Discovery (read-only)
 
@@ -103,6 +103,14 @@ By default, the MCP server is sandboxed against accidental writes into your game
 | `unrealizer_batch` | Check or batch-convert an entire game/mod/pak with `batch-report.json` |
 | `unrealizer_script_extract` | Extract `.uc` source classes from a `.u` package |
 | `unrealizer_unpack` | Extract `.umod`, `.umd`, `.pak`, or `.utoc/.ucas` archives |
+
+### Movies
+
+| Tool | Purpose |
+|---|---|
+| `unrealizer_movie_import_matinee` | List a map's Matinee cutscenes, or turn them into `.movie.json` shot files |
+| `unrealizer_movie_frame` | Render one moment of a shot file and return an inline PNG |
+| `unrealizer_movie_render` | Film a shot file to `.mp4`/`.mov`/`.webm`/`.gif` or PNG frames (see [movie.md](movie.md)) |
 
 ### Live 3D Viewer Bridge
 

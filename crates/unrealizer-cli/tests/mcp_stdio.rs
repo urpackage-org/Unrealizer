@@ -90,7 +90,7 @@ fn mcp_stdio_round_trip_and_build_map() {
 
     assert_eq!(frames[0]["result"]["protocolVersion"], "2024-11-05");
     let tools = frames[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 31);
+    assert_eq!(tools.len(), 34);
     assert!(tools
         .iter()
         .any(|t| t["name"] == "unrealizer_verify_ut2004"));

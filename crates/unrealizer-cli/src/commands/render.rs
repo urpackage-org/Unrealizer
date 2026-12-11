@@ -299,7 +299,10 @@ fn load_ue45_game_mesh(
     )
 }
 
-fn load_subject(input: &Path, asset: Option<&str>) -> anyhow::Result<unrealizer_viewer::ViewMesh> {
+pub(crate) fn load_subject(
+    input: &Path,
+    asset: Option<&str>,
+) -> anyhow::Result<unrealizer_viewer::ViewMesh> {
     if input
         .extension()
         .and_then(|e| e.to_str())

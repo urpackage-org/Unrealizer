@@ -1169,6 +1169,7 @@ impl ViewerApp {
             RightTab::Builder => "character_builder",
             RightTab::Map => "map_builder",
             RightTab::Photo => "photo_mode",
+            RightTab::Movie => "movie_mode",
             RightTab::Weapons => "weapon_builder",
         }
         .to_string();

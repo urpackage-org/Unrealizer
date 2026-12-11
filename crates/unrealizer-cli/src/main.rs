@@ -234,6 +234,9 @@ enum Command {
     /// Showcase render of an asset to PNG: pose, camera shot, background,
     /// lighting, effects and text (see docs/viewer/photo-mode.md)
     Render(commands::render::RenderArgs),
+    /// Movies: Matinee scenes from maps, shot files, video renders (docs/movie.md)
+    #[command(subcommand)]
+    Movie(commands::movie::MovieCommand),
     /// Show how the weapon mixer splits a weapon into parts, and its fire modes
     WeaponInfo {
         /// Package with the weapon mesh or class
@@ -589,6 +592,7 @@ fn main() -> anyhow::Result<()> {
             cli.json,
         ),
         Command::Render(args) => commands::render::run(&args),
+        Command::Movie(cmd) => commands::movie::run(&cmd),
         Command::Script(ScriptCommand::Extract { package, output }) => {
             commands::script::extract(&package, &output)
         }

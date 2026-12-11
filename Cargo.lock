@@ -4269,6 +4269,7 @@ dependencies = [
  "gltf",
  "image 0.25.10",
  "pollster",
+ "rayon",
  "rfd",
  "serde",
  "serde_json",

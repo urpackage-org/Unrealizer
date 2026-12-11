@@ -66,11 +66,12 @@ UT3 custom characters often split into parts that each carry their own material 
 
 ```sh
 unrealizer port-ut2004 CH_UT.upk --from ut3 --asset SK_CH_XanMk1_Torso --head SK_CH_XanMk1_Head \
-  --anim-pkg "<UT3>/UTGame/CookedPC/Characters/CH_AnimHuman.upk" --name XanBoss --keep-source-grip -o ./out/XanBoss
+  --anim-pkg "<UT3>/UTGame/CookedPC/Characters/CH_AnimHuman.upk" --name XanBoss -o ./out/XanBoss
 ```
 
-`--keep-source-grip` keeps Xan's own UT3 rifle hold. The automatic stock-grip fix raises his arms while
-his big shoulder pads stay on the collarbone, which looks squashed.
+Xan uses the automatic stock grip (owner, 2026-12-11: "Go with the closer to stock"), 1% of height from
+stock against the release pack's 15%. `--keep-source-grip` keeps his own UT3 rifle hold instead; it was the
+earlier choice because the stock grip raises his arms while his shoulder pads stay on the collarbone.
 
 ---
 
@@ -86,7 +87,7 @@ When a UT2004 install is detected (or passed via `--ut2004 <DIR>`), `port-ut2004
 6. **Gait speed and footstep notifies:** Matches locomotion cycle rates to UT2004 speeds (`440 UU/s` run, `176 UU/s` walk/crouch) and inserts `PlayFootStepLeft` / `PlayFootStepRight` notifies at real foot-landing frames. Notifies are written as `#exec ANIM NOTIFY` lines **after** `#exec ANIM DIGEST` (before it, ucc drops them silently).
 6a. **Core slot fill:** Stock moves the character lacks (`TurnL/R`, `Rifle_Aimed/Burst`, `Biggun_*`, `Crouch_Aimed/Burst`, `WallDodge*`, `DoubleJump*`, `Weapon_Switch`, `Hit*`) are filled from the character's own nearest clip; hits with no source get a short synthesized flinch. Swim clips are not invented (UC2 has none).
 6b. **Stock timing parity:** Run/walk/crouch loops are retimed so planted-foot speed matches the stock archetype (no foot slide), and dodges, jumps, hits and weapon switch are retimed to within 10% of stock length.
-6c. **Per-frame weapon hold:** In the hold clips (`Idle_Rifle`, `Idle_Biggun`, `*_Aimed`, `*_Burst`, `Crouch_*`) the gun hand and support hand are solved by two-bone IK to where the stock archetype holds the gun, frame by frame, scaled by height, with the elbow pole aimed at stock's elbow. `--keep-source-grip` turns this off (used for Xan Boss, whose UT3 shoulder pads ride up under the stock grip).
+6c. **Per-frame weapon hold:** In the hold clips (`Idle_Rifle`, `Idle_Biggun`, `*_Aimed`, `*_Burst`, `Crouch_*`) the gun hand and support hand are solved by two-bone IK to where the stock archetype holds the gun, frame by frame, scaled by height, with the elbow pole aimed at stock's elbow. `--keep-source-grip` turns this off (Xan Boss used it until 2026-12-11; his UT3 shoulder pads ride up a little under the stock grip).
 6d. **Player sex:** `.upl` `Sex=Female` is set from the same name/skeleton guess used to pick the stock archetype (catches UT99 `SGirl`/`FCommando`, UC1 `*Fem*`, UC2 heroines).
 7. **Retail 3369 `.upl` safety:** Prevents stock roster name collisions (auto-suffixing `_UT99`, `_UC1`, `_UC2`, `_U2`, `_UT3`), checks required fields and duplicate names, and flags any `Menu=` value other than `""` or `"SP"` (non-standard `Menu=` values hide characters behind a question mark on retail 3369; `port-ut2004` emits an empty `Menu=""` by default). Note: `--anim-pkg` accepts both external UT3 `AnimSet` `.upk` files and companion Unreal II `*Anims.gem` files.
 
@@ -165,9 +166,9 @@ If a source has no clip at all for a stock slot (UC2 has no swimming), `SwimF/B/
 
 Checked against the porting checklist (`~/Projects/ut2004-port-check`, `portcheck check` with a `[reference]` pin per port), 11-character sandbox:
 
-- timing PASS on every port (Lauren's swim now filled); scale PASS 11/11; team skins PASS (all four colours, live `SetTeamSkin` check 11/11); weapons within 4% of stock except Xan Boss (kept own grip by choice); vehicles PASS on every port (0.3-2.5% of height; UT3 Krall 5.4%, hands kept clear of the snout).
+- timing PASS on every port (Lauren's swim now filled); scale PASS 11/11; team skins PASS (all four colours, live `SetTeamSkin` check 11/11); weapons within 4% of stock on every port (Xan Boss on the stock grip since 2026-12-11); vehicles PASS on every port (0.3-2.5% of height; UT3 Krall 5.4%, hands kept clear of the snout).
 - Retail 3369 soak: 11/11 load, animate and switch team skins.
-- Against the release packs (9 pairs plus a Xan stock-grip variant; same status ranked by the measured gap to stock): ports better on 41, release better on 1, same on 18. The 18 ties are exact by the checklist's own rule: scale (any idle height inside the stock range passes) and team skins (4 of 4 colours on both). The one release win is Xan Boss's weapon hold, kept on Xan's own grip by owner choice (23%/30% vs the pack's 15%/22%); with the stock grip it is 1% (`XanGripSB` row).
+- Against the release packs (9 pairs; same status ranked by the measured gap to stock): ports better on 38, release better on 0, same on 16. The 16 ties are exact by the checklist's own rule: scale (any idle height inside the stock range passes) and team skins (4 of 4 colours on both). Xan Boss moved to the stock grip (owner, 2026-12-11): weapon hold 0-1% of height vs the pack's 15%/22%.
 - Footing: idle, walk, run and turn clips get stock's lowest point and stock's average footing (`motion.rs::match_stock_floor_track`, step 5e2, phase-free: the clip's own bob is moved and scaled), so `portcheck` ground is at most 1.9 UU on every port (packs 2.2-8.8).
 - Sound: ports carry no sound package; they play their species' stock UT2004 sounds, so loudness is stock. The lineup marks that pass instead of measuring the sandbox's whole Sounds folder. Ports have no character voice of their own yet.
-- Open: Xan Boss grip (owner choice); character voices; UC1 has no matching release character for the stock-merc test asset; U2 pack has no MarineLight (compared with MarineMedium).
+- Open: character voices; UC1 has no matching release character for the stock-merc test asset; U2 pack has no MarineLight (compared with MarineMedium).

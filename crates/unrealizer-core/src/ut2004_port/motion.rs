@@ -13,8 +13,8 @@ use std::collections::HashSet;
 use crate::ir::{IrAnimNotify, IrAnimSequence, IrBoneTrack};
 
 use super::pose::{
-    add, cross, dot, fk, len, normalize, qconj, qdot, qmul, qnorm, qrot, scale, sub, Rig, Xf, Q,
-    Q_IDENTITY, V3,
+    add, cross, dot, fk, len, normalize, qangle_deg, qconj, qdot, qmul, qnorm, qrot, qslerp, scale,
+    sub, Rig, Xf, Q, Q_IDENTITY, V3,
 };
 use super::verify::find_joint;
 
@@ -1090,4 +1090,222 @@ mod tests {
         assert_eq!(seq.tracks[1].rotations[0], q_a);
         assert_eq!(seq.tracks[1].rotations[1], q_b);
     }
+}
+
+/// A stock UT2004 clip moved onto another skeleton, and how closely it follows.
+pub struct RetargetedClip {
+    pub seq: IrAnimSequence,
+    /// Largest angle (degrees), over every frame, between a mapped limb or
+    /// spine segment on the subject and the same segment on stock.
+    pub max_segment_error_deg: f32,
+}
+
+/// Swing bone `b` (about its own origin) so the pawn-space direction from
+/// `from` to `to` becomes `want`; `frac` of the way.
+fn swing_bone_toward(
+    rig: &Rig<'_>,
+    locals: &mut [(Q, V3)],
+    b: usize,
+    from: usize,
+    to: usize,
+    want: V3,
+    frac: f32,
+) {
+    let g = fk(&rig.parents, locals);
+    let cur = sub(rig.bone_pawn(&g, to), rig.bone_pawn(&g, from));
+    let q = qslerp(Q_IDENTITY, qswing(cur, want), frac.clamp(0.0, 1.0));
+    let w = qnorm(qmul(q, rig.bone_rot_pawn(&g, b)));
+    locals[b].0 = pawn_orient_to_local_ue2(rig, &g, b, w);
+}
+
+/// Set bone `b`'s pawn-space orientation to `stock_delta * subject_base`.
+fn apply_orient_delta(rig: &Rig<'_>, locals: &mut [(Q, V3)], b: usize, base: Q, delta: Q) {
+    let g = fk(&rig.parents, locals);
+    locals[b].0 = pawn_orient_to_local_ue2(rig, &g, b, qnorm(qmul(delta, base)));
+}
+
+/// The spine: ancestors of `top` (exclusive) that are not `bottom` or one of
+/// its ancestors, bottom first. Covers spines parented to the pelvis and
+/// spines that branch from a root above it.
+fn chain_between(rig: &Rig<'_>, bottom: usize, top: usize) -> Option<Vec<usize>> {
+    let ancestors = |mut i: i32| {
+        let mut v = Vec::new();
+        while i >= 0 && v.len() < 64 {
+            v.push(i as usize);
+            i = rig.parents.get(i as usize).copied().unwrap_or(-1);
+        }
+        v
+    };
+    let below: HashSet<usize> = ancestors(bottom as i32).into_iter().collect();
+    let mut out: Vec<usize> = ancestors(*rig.parents.get(top)?)
+        .into_iter()
+        .take_while(|b| !below.contains(b))
+        .collect();
+    out.reverse();
+    Some(out)
+}
+
+/// Move stock clip `stock_seq` onto `subject_rig`, pose for pose.
+///
+/// Both rigs start from their own standing pose (`subject_base`, `stock_base`
+/// at frame 0). Per frame: the pelvis takes stock's change of orientation and
+/// its height-scaled change of position; the spine (pelvis to head), upper and
+/// lower arms and legs are swung so each segment points where stock's does;
+/// head, hands and feet take stock's change of orientation. Unmapped bones
+/// (fingers, clavicles, extras) keep the standing pose. Different bind poses
+/// and bone lengths are fine because only directions and orientation changes
+/// are copied.
+pub fn retarget_stock_clip(
+    subject_rig: &Rig<'_>,
+    subject_base: Option<&IrAnimSequence>,
+    subj_h: f32,
+    stock_rig: &Rig<'_>,
+    stock_base: Option<&IrAnimSequence>,
+    stock_seq: &IrAnimSequence,
+    stock_h: f32,
+) -> Option<RetargetedClip> {
+    let sp = find_joint(subject_rig, "pelvis")?;
+    let rp = find_joint(stock_rig, "pelvis")?;
+    let sh = find_joint(subject_rig, "head")?;
+    let rh = find_joint(stock_rig, "head")?;
+    let spine = chain_between(subject_rig, sp, sh)?;
+    let limbs: Vec<((usize, usize, usize), (usize, usize, usize))> = [
+        ("lelbow", "lhand"),
+        ("relbow", "rhand"),
+        ("lknee", "lfoot"),
+        ("rknee", "rfoot"),
+    ]
+    .iter()
+    .filter_map(|(m, e)| Some((limb_chain(subject_rig, m, e)?, limb_chain(stock_rig, m, e)?)))
+    .collect();
+    if limbs.len() < 4 {
+        return None;
+    }
+    let ratio = (subj_h / stock_h.max(1.0)).clamp(0.25, 4.0);
+    let s_locals0 = match subject_base {
+        Some(s) => subject_rig.locals_at(s, 0.0),
+        None => subject_rig.bind_local.clone(),
+    };
+    let s0 = fk(&subject_rig.parents, &s_locals0);
+    let r0 = stock_rig.globals_at(stock_base, 0.0);
+    let rot0 = |rig: &Rig<'_>, g: &[Xf], b: usize| rig.bone_rot_pawn(g, b);
+    let ends: Vec<(usize, usize)> = std::iter::once((sh, rh))
+        .chain(limbs.iter().map(|(s, r)| (s.2, r.2)))
+        .collect();
+
+    let n = stock_seq.num_frames.max(1) as usize;
+    let nb = s_locals0.len();
+    let mut keys: Vec<Vec<(Q, V3)>> = Vec::with_capacity(n);
+    let mut max_err = 0.0f32;
+    for f in 0..n {
+        let rg = stock_rig.globals_at(Some(stock_seq), f as f32);
+        let r_dir =
+            |a: usize, b: usize| sub(stock_rig.bone_pawn(&rg, b), stock_rig.bone_pawn(&rg, a));
+        let delta = |b: usize| {
+            qnorm(qmul(
+                rot0(stock_rig, &rg, b),
+                qconj(rot0(stock_rig, &r0, b)),
+            ))
+        };
+        let mut l = s_locals0.clone();
+
+        // Pelvis orientation and position.
+        apply_orient_delta(
+            subject_rig,
+            &mut l,
+            sp,
+            rot0(subject_rig, &s0, sp),
+            delta(rp),
+        );
+        let g = fk(&subject_rig.parents, &l);
+        let want = add(
+            subject_rig.bone_pawn(&s0, sp),
+            scale(
+                sub(stock_rig.bone_pawn(&rg, rp), stock_rig.bone_pawn(&r0, rp)),
+                ratio,
+            ),
+        );
+        let d = sub(want, subject_rig.bone_pawn(&g, sp));
+        l[0].1 = add(l[0].1, pawn_delta_to_mesh(subject_rig, d));
+
+        // Spine: share the pelvis-to-head swing over the spine bones.
+        // The spine turns with the pelvis first (some rigs, e.g. UC2's
+        // `nf_b_spine01`, hang the spine off the root instead of the pelvis).
+        if let Some(&b0) = spine.first() {
+            apply_orient_delta(
+                subject_rig,
+                &mut l,
+                b0,
+                rot0(subject_rig, &s0, b0),
+                delta(rp),
+            );
+        }
+        // Each bone turns about its own origin, not the pelvis, so a few
+        // passes converge on the stock direction.
+        let k = spine.len();
+        for _ in 0..8 {
+            for (i, &b) in spine.iter().enumerate() {
+                swing_bone_toward(
+                    subject_rig,
+                    &mut l,
+                    b,
+                    sp,
+                    sh,
+                    r_dir(rp, rh),
+                    1.0 / (k - i) as f32,
+                );
+            }
+        }
+        // Limbs: upper then lower segment.
+        for &((su, sm, se), (ru, rm, re)) in &limbs {
+            swing_bone_toward(subject_rig, &mut l, su, su, sm, r_dir(ru, rm), 1.0);
+            swing_bone_toward(subject_rig, &mut l, sm, sm, se, r_dir(rm, re), 1.0);
+        }
+        // Head, hands, feet orientation.
+        for &(s, r) in &ends {
+            apply_orient_delta(subject_rig, &mut l, s, rot0(subject_rig, &s0, s), delta(r));
+        }
+
+        // Measure: every mapped segment's direction against stock.
+        let g = fk(&subject_rig.parents, &l);
+        let s_dir =
+            |a: usize, b: usize| sub(subject_rig.bone_pawn(&g, b), subject_rig.bone_pawn(&g, a));
+        let mut segs = vec![(s_dir(sp, sh), r_dir(rp, rh))];
+        for &((su, sm, se), (ru, rm, re)) in &limbs {
+            segs.push((s_dir(su, sm), r_dir(ru, rm)));
+            segs.push((s_dir(sm, se), r_dir(rm, re)));
+        }
+        for (a, b) in segs {
+            max_err = max_err.max(qangle_deg(Q_IDENTITY, qswing(a, b)));
+        }
+        keys.push(l);
+    }
+
+    let rate = stock_seq.rate.max(0.001);
+    let mut seq = IrAnimSequence::new(stock_seq.name.clone());
+    seq.rate = stock_seq.rate;
+    seq.num_frames = n as i32;
+    seq.tracks = (0..nb)
+        .map(|b| IrBoneTrack {
+            bone: b,
+            times: (0..n).map(|f| f as f32 / rate).collect(),
+            // Keep each key on the same hemisphere as the previous one.
+            rotations: keys
+                .iter()
+                .scan(None::<Q>, |prev, k| {
+                    let mut q = k[b].0;
+                    if prev.is_some_and(|p| qdot(p, q) < 0.0) {
+                        q = [-q[0], -q[1], -q[2], -q[3]];
+                    }
+                    *prev = Some(q);
+                    Some(q)
+                })
+                .collect(),
+            translations: keys.iter().map(|k| k[b].1).collect(),
+        })
+        .collect();
+    Some(RetargetedClip {
+        seq,
+        max_segment_error_deg: max_err,
+    })
 }

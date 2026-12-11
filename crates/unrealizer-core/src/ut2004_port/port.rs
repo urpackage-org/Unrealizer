@@ -28,8 +28,8 @@ use super::calibrate::{
 };
 use super::motion::{
     align_weapon_hold, detect_footstep_notifies, match_locomotion_gait_rate, planted_foot_speed,
-    retime_sequence, seat_pelvis_height, smooth_upper_body_sequence, synthesize_hit_flinch,
-    synthesize_vehicle_driving,
+    retarget_stock_clip, retime_sequence, seat_pelvis_height, smooth_upper_body_sequence,
+    synthesize_hit_flinch, synthesize_vehicle_driving,
 };
 use super::pose::{bounds, floor_z, Rig};
 use super::team::{resolve_team_skin, TeamSkinReport, TextureSearch};
@@ -171,6 +171,10 @@ const CORE_SLOT_FILLS: &[(&str, bool, &[&str])] = &[
     ("HitL", false, &["LeftHit", "Hitreaction"]),
     ("HitR", false, &["RightHit", "Hitreaction"]),
 ];
+
+/// Stock UT2004 slots with no stand-in among a source's own clips; a port
+/// missing one gets stock's clip retargeted onto its skeleton.
+const STOCK_RETARGET_SLOTS: &[&str] = &["SwimF", "SwimB", "SwimL", "SwimR", "Swim_Tread"];
 
 /// Fill missing stock UT2004 core slots from the character's own clips
 /// (`CORE_SLOT_FILLS`), then synthesize hit flinches for rigs that still have
@@ -582,6 +586,64 @@ pub fn port_bundle_to_ut2004(
                 added.len(),
                 added.join(", ")
             ));
+        }
+    }
+
+    // 5c3. Moves the source game has no clip for at all (UC2 has no swimming):
+    // stock UT2004's clip moved onto the character's skeleton, pose for pose.
+    if !uses_stock_anim_link {
+        if let Some((_, ref stock_ch)) = stock_match {
+            let find = |anims: &[crate::ir::IrAnimSequence], n: &str| {
+                anims
+                    .iter()
+                    .find(|a| a.name.eq_ignore_ascii_case(n))
+                    .cloned()
+            };
+            let idle_h = |rig: &Rig<'_>, seq: Option<&crate::ir::IrAnimSequence>| {
+                let pts = rig.skin_pawn(&rig.globals_at(seq, 0.0), 1);
+                let (lo, hi) = bounds(&pts);
+                (hi[2] - lo[2]).max(1.0)
+            };
+            let mesh_snap = bundle.closure.character.mesh.clone();
+            let subj_rig = Rig::new(&mesh_snap);
+            let stock_rig = Rig::new(&stock_ch.mesh);
+            let s_idle = find(&bundle.closure.character.animations, "Idle_Rest");
+            let r_idle = find(&stock_ch.animations, "Idle_Rest");
+            let (subj_h, stock_h) = (
+                idle_h(&subj_rig, s_idle.as_ref()),
+                idle_h(&stock_rig, r_idle.as_ref()),
+            );
+            let mut added = Vec::new();
+            for slot in STOCK_RETARGET_SLOTS {
+                if find(&bundle.closure.character.animations, slot).is_some() {
+                    continue;
+                }
+                let Some(stock_seq) = find(&stock_ch.animations, slot) else {
+                    continue;
+                };
+                if let Some(r) = retarget_stock_clip(
+                    &subj_rig,
+                    s_idle.as_ref(),
+                    subj_h,
+                    &stock_rig,
+                    r_idle.as_ref(),
+                    &stock_seq,
+                    stock_h,
+                ) {
+                    added.push(format!(
+                        "{slot} (max {:.2} deg off stock)",
+                        r.max_segment_error_deg
+                    ));
+                    bundle.closure.character.animations.push(r.seq);
+                }
+            }
+            if !added.is_empty() {
+                notes.push(format!(
+                    "moved {} stock UT2004 clip(s) the source has none of onto the skeleton: {}",
+                    added.len(),
+                    added.join(", ")
+                ));
+            }
         }
     }
 

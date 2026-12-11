@@ -76,6 +76,8 @@ pub struct PortOptions {
     /// Packages searched for team skins (red, blue, green, gold): the source,
     /// its skin and sibling packages, and UT2004 `PlayerSkins.utx`.
     pub team_search_paths: Vec<PathBuf>,
+    /// The port's own voice and effort sounds (default: the species' stock ones).
+    pub voice: Option<super::voice::VoiceSpec>,
 }
 
 impl PortOptions {
@@ -94,6 +96,7 @@ impl PortOptions {
             align_weapon_hold: true,
             smooth_upper_body: false,
             team_search_paths: Vec::new(),
+            voice: None,
         }
     }
 }
@@ -1205,6 +1208,45 @@ pub fn port_bundle_to_ut2004(
             let text = String::from_utf8_lossy(upl_bytes).replace("Sex=Male", "Sex=Female");
             *upl_bytes = text.into_bytes();
         }
+    }
+    // Own voice: sounds into the package, voice pack, sound group and a
+    // species subclass that carries them; the record points at both.
+    if let Some(spec) = &opts.voice {
+        let upl_text = files
+            .get(&upl_path)
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+        let species = upl_text
+            .split("Species=")
+            .nth(1)
+            .and_then(|t| t.split(',').next())
+            .unwrap_or("xGame.SPECIES_Merc")
+            .to_string();
+        let female = upl_text.contains("Sex=Female");
+        let vb = super::voice::build_voice(
+            spec,
+            &package_name,
+            &species,
+            female,
+            opts.ut2004_root.as_deref(),
+        )?;
+        let uc_path = PathBuf::from(format!("{package_name}/Classes/{package_name}.uc"));
+        if let Some(uc_bytes) = files.get_mut(&uc_path) {
+            let text = String::from_utf8_lossy(uc_bytes).into_owned();
+            let at = text.find(";\n").map(|i| i + 2).unwrap_or(text.len());
+            *uc_bytes = format!("{}{}{}", &text[..at], vb.imports, &text[at..]).into_bytes();
+        }
+        if let Some(upl_bytes) = files.get_mut(&upl_path) {
+            let text = String::from_utf8_lossy(upl_bytes)
+                .replace(
+                    &format!("Species={species},"),
+                    &format!("Species={},", vb.species),
+                )
+                .replace(",Menu=", &format!(",Voice=\"{}\",Menu=", vb.voice_class));
+            *upl_bytes = text.into_bytes();
+        }
+        files.extend(vb.files);
+        notes.extend(vb.notes);
     }
     let upl_recs = files
         .get(&upl_path)

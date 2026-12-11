@@ -144,6 +144,22 @@ function LogBones(xPawn P, string Who)
     }
 }
 
+function LogVoice(xPawn P, xUtil.PlayerRecord R, string Who)
+{
+    local class<TeamVoicePack> V;
+    local string Line;
+
+    Line = "[UPORT_VOICE] who=" $ Who $ " rec_voice=" $ R.VoiceClassName $ " group=" $ P.SoundGroupClass;
+    if (P.SoundGroupClass != None)
+        Line = Line $ " pain=" $ P.SoundGroupClass.static.GetHitSound() $ " death=" $ P.SoundGroupClass.static.GetDeathSound();
+    if (R.VoiceClassName != "")
+        V = class<TeamVoicePack>(DynamicLoadObject(R.VoiceClassName, class'Class', true));
+    Line = Line $ " voice=" $ V;
+    if (V != None)
+        Line = Line $ " taunt=" $ V.default.TauntSound[0] $ " ack=" $ V.default.AckSound[0];
+    Log(Line);
+}
+
 function Timer()
 {
     local array<xUtil.PlayerRecord> Recs;
@@ -248,6 +264,7 @@ function Timer()
         }
 
         P.Setup(R, true);
+        LogVoice(P, R, Targets[i]);
         if (P.Mesh == None || P.Skins.Length < 2 || P.Skins[0] == None || P.Skins[1] == None)
         {
             Log("[UPORT_SOAK] FAIL name=" $ Targets[i] $ " reason=setup_missing_mesh_or_skins");
@@ -549,6 +566,8 @@ def run_port_compile(
         cmd += ["--head", case["head"]]
     if case.get("keep_source_grip"):
         cmd += ["--keep-source-grip"]
+    if case.get("voice"):
+        cmd += ["--voice", str(case["voice"])]
 
     res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if res.returncode != 0:
@@ -764,6 +783,7 @@ def run_engine_soak(
         "socket_attachments": [
             l.split("[UPORT_SOCKA] ", 1)[1].strip() for l in log_text.splitlines() if "[UPORT_SOCKA] " in l
         ],
+        "voices": [l.split("[UPORT_VOICE] ", 1)[1].strip() for l in log_text.splitlines() if "[UPORT_VOICE] " in l],
         "stock_bones": [l.split("[UPORT_BONE] ", 1)[1].strip() for l in log_text.splitlines() if "[UPORT_BONE] " in l],
         "soak_log_tail": log_text.splitlines()[-25:],
     }
@@ -805,6 +825,11 @@ def main() -> int:
         default=Path(tempfile.gettempdir()) / "unrealizer_ut2004_matrix_renders",
     )
     ap.add_argument("--keep-sandbox", action="store_true")
+    ap.add_argument(
+        "--voices",
+        type=Path,
+        help="Folder of voice specs (scripts/port_voice_spec.py); <name>.json gives that port its own voice",
+    )
     ap.add_argument(
         "--ut99-roster",
         action="store_true",
@@ -849,6 +874,11 @@ def main() -> int:
         cases += json.loads(args.cases_json.read_text(encoding="utf-8"))
     if not cases:
         raise SystemExit("No test character assets found on this machine.")
+    if args.voices:
+        for c in cases:
+            v = args.voices / f"{c['name']}.json"
+            if v.is_file():
+                c["voice"] = v
 
     make_sandbox(args.ut2004, args.sandbox)
     summary: dict[str, Any] = {"cases": [], "contact_sheet": None, "engine_soak": None}

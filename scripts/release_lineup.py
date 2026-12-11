@@ -61,11 +61,22 @@ def with_only(toml: str, name: str) -> str:
     return toml[: m.start()] + line + "\n" + toml[m.start():] if m else toml + line
 
 
+# Groups `port-ut2004 --voice` files sounds under, and their portcheck role.
+VOICE_GROUP_ROLES = [("Voice", "voice"), ("Pain", "pain"), ("Death", "death"), ("Jump", "jump"),
+                     ("Land", "land"), ("Gasp", "gasp"), ("Drown", "drown"), ("Dodge", "dodge"),
+                     ("Body", "body")]
+
+
 def ports_toml(sandbox: Path, pkg: str, baseline: str | None) -> str:
     dirs = ["System", "Animations", "Textures", "Sounds", "StaticMeshes"]
     search = ", ".join(json.dumps(str(sandbox / d)) for d in dirs)
     out = (f'name = "Unrealizer port {pkg}"\nsearch = [{search}]\n'
            f'upl = [{json.dumps(str(sandbox / "System" / (pkg + ".upl")))}]\n')
+    if (sandbox / pkg / "Classes" / f"{pkg}Voice.uc").is_file():
+        # Own voice: its sounds live in the port's .u, grouped by role.
+        out += f'sounds = [{json.dumps(str(sandbox / "System" / (pkg + ".u")))}]\n'
+        out += "\n[sound_roles]\n" + "".join(
+            f'"\\\\.{g}\\\\." = "{r}"\n' for g, r in VOICE_GROUP_ROLES)
     if baseline:
         out += f'\n[reference]\n"{pkg}.{pkg}Mesh" = {json.dumps(baseline)}\n'
     return out
@@ -139,7 +150,7 @@ def main() -> int:
         # The sandbox Sounds folder is the whole install, so portcheck's sound
         # item would measure stock and other packs. A port with no sound
         # package of its own plays its species' stock sounds.
-        if not any(f.name.lower().startswith(pkg.lower()) for f in (a.sandbox / "Sounds").glob("*.uax")):
+        if not (a.sandbox / pkg / "Classes" / f"{pkg}Voice.uc").is_file():
             port["sound"] = ("pass", "No sound package of its own: plays stock UT2004 species sounds, "
                                      "so loudness is stock (0 dB). No character voice yet.")
         rel = items(run_portcheck(a.portcheck, with_only(pack_toml(pack), char),

@@ -331,6 +331,10 @@ enum Command {
         /// Keep the source's own hand pose in rifle stance clips instead of moving the hands onto the stock UT2004 grip
         #[arg(long)]
         keep_source_grip: bool,
+        /// Give the port its own voice (taunts, orders, pain, death, jumps) from a voice spec JSON
+        /// (`scripts/port_voice_spec.py` writes one per source character)
+        #[arg(long)]
+        voice: Option<PathBuf>,
     },
 }
 
@@ -604,6 +608,7 @@ fn main() -> anyhow::Result<()> {
             compile,
             strict,
             keep_source_grip,
+            voice,
         } => commands::port_ut2004::run(
             &source,
             from.as_deref(),
@@ -619,6 +624,7 @@ fn main() -> anyhow::Result<()> {
             compile,
             strict,
             keep_source_grip,
+            voice.as_deref(),
             cli.json,
         ),
     }

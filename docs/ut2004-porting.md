@@ -156,6 +156,12 @@ Every port gets `<BodySkin>_0..3` (red, blue, green, gold) and, when the face sl
 
 If a source has no clip at all for a stock slot (UC2 has no swimming), `SwimF/B/L/R` and `Swim_Tread` are stock's clips moved onto the character's skeleton (`motion.rs::retarget_stock_clip`): pelvis and spine take stock's change of orientation and height-scaled move, spine and arm/leg segments point where stock's do, head/hands/feet take stock's orientation change. The port notes the largest segment angle off stock (UC2 Lauren: 0.36 deg).
 
+## Port voices
+
+`python3 scripts/port_voice_spec.py --out <dir>` writes one voice spec per lineup port from the release packs' own voice and sound-group classes (UT99: `UT99Voice_*` + `voice_map.json`; UT3: `Voice_UT3_*` + `Effort*`; UC2: `Voice_UC2_*` + `SoundGroup_UC2_*`; U2: `U2Voice_*` + `U2SG_*`; UC1: stock female merc voice + UC1's fuller pain/death list). Then `port-ut2004 ... --voice <dir>/<Name>.json`; the sandbox matrix takes `--voices <dir>`.
+
+The port gets `<Pkg>Voice`, `<Pkg>SoundGroup` (the species' stock group with the spec's sounds on top) and `<Pkg>Species`, and its `.upl` gets `Species=<Pkg>.<Pkg>Species` and `Voice="<Pkg>.<Pkg>Voice"`. Sounds from the packs' packages are copied into the port's `.u` (group = role) and levelled per clip to the stock median of their role; stock sounds the pack points at stay references. Mapping: UT99 Soldier/PS2 Male -> Male Two, SGirl -> Female Two, Commando -> Male One, FCommando -> Female One, Boss and UT3 Xan -> Boss (UT3 has no Xan voice set), Krall -> Krall Scythe, U2 Marine -> M21 Marine (MarineMedium), UC2 Lauren -> Lauren.
+
 ## Release packs vs ports
 
 `scripts/release_lineup.py --matrix <matrix_report.json> --sandbox <sandbox> --out <dir>` runs `portcheck` once per port and once per matching release-pack character and writes a side-by-side table. Last run: [ut2004-port-lineup.md](ut2004-port-lineup.md).
@@ -170,12 +176,12 @@ Checked against the porting checklist (`~/Projects/ut2004-port-check`, `portchec
 - Retail 3369 soak: 11/11 load, animate and switch team skins.
 - Against the release packs (9 pairs; same status ranked by the measured gap to stock): ports better on 38, release better on 0, same on 16. The 16 ties are exact by the checklist's own rule: scale (any idle height inside the stock range passes) and team skins (4 of 4 colours on both). Xan Boss moved to the stock grip (owner, 2026-12-11): weapon hold 0-1% of height vs the pack's 15%/22%.
 - Footing: idle, walk, run and turn clips get stock's lowest point and stock's average footing (`motion.rs::match_stock_floor_track`, step 5e2, phase-free: the clip's own bob is moved and scaled), so `portcheck` ground is at most 1.9 UU on every port (packs 2.2-8.8).
-- Sound: ports carry no sound package; they play their species' stock UT2004 sounds, so loudness is stock. The lineup marks that pass instead of measuring the sandbox's whole Sounds folder. Ports have no character voice of their own yet.
+- Sound: every port has its own voice (taunts, orders, acks) and effort sounds (pain, death, jumps, landings) from its source game, as the release packs mapped them, built into the port's own `.u` and levelled to stock UT2004 loudness per role. `portcheck` sound PASS on all 9 lineup ports, every role within 0.4 dB of stock (see "Port voices" below). Live probe: all 11 load their voice class and play their own pain and death sounds.
 - Precision pass (2026-12-11, owner "all 5"):
   1. Weapon-hold clips take stock's frame count and rate, so every stock sample lands on a solved key: gun hand 0% of height from stock on every port (was up to 4% between keys). Footing runs three passes.
   2. Gameplay attach points: ports get every tag UT2004 script asks for (`righthand` gun, `head` headshot zone, `spine`, `lthigh`/`rthigh`, `lfarm`/`rfarm`, `lfoot`/`rfoot`, `lshoulder`/`rshoulder`) as `ut_*` helper bones whose frame equals the stock bone's at Idle_Rifle frame 0 (`motion.rs::add_stock_sockets`, step 5g; `righthand` uses stock's `128,64,64` rotator). Before this the ports had none, so the third-person gun fell back to the mesh root. The gun hand turns the way stock's does on every hold frame. Live check (probe holds each pawn in Idle_Rifle frame 0 and reads the tags a tick later): all 11 ports attach all 12 tags; gun socket 0.0 degrees from stock on every port.
   3. `portcheck` samples every frame (max of both clips' frame counts, at least 16) and vehicles reports the worst frame.
   4. Seat: the pelvis may tilt (12 degrees pitch, 6 roll) when that brings knees and feet closer to stock's; spine keeps its orientation. Vehicles 0.2-1.9% of height (was 0.3-2.5%); Krall 5.3%.
   5. Compiled read-back (`verify.rs::compare_compiled_to_ir`, `compiled_roundtrip` check after every compile): ucc's import and digest move a joint at most 0.22 UU and 0.38 degrees on the matrix. That is the floor; pass is set at 0.5 UU / 1 degree.
-- Still open on weapons: the support hand is 0-7% of height off its stock place on the gun where the port's arms are too short to reach it (Xan 7%).
-- Open: character voices; UC1 has no matching release character for the stock-merc test asset; U2 pack has no MarineLight (compared with MarineMedium).
+- Support hand: 0% of height off its stock place on the gun on every port (was 0-7%, Xan worst). Two causes: the same between-key error as the gun hand (fixed by the stock frame count), and arms too short to reach (Marine): `motion.rs::reach_with_clavicle` swings the clavicle toward the target first when it is beyond 99.5% of arm reach.
+- Open: UC1 has no matching release character for the stock-merc test asset; U2 pack has no MarineLight (compared with MarineMedium).

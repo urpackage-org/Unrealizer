@@ -29,6 +29,7 @@ pub mod team;
 pub mod upl;
 pub mod ut99;
 pub mod verify;
+pub mod voice;
 
 pub use adapters::{
     detect_ue2_source_game, load_port_source, load_uc1_source, load_uc2_source,

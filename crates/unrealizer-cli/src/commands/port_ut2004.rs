@@ -55,6 +55,7 @@ pub fn run(
     compile: bool,
     strict: bool,
     keep_source_grip: bool,
+    voice: Option<&Path>,
     json: bool,
 ) -> anyhow::Result<()> {
     let ut2004_install = resolve_ut2004_install_optional(ut2004)?;
@@ -96,6 +97,9 @@ pub fn run(
     opts.ut2004_root = ut2004_root.clone();
     opts.align_weapon_hold = !keep_source_grip;
     opts.team_search_paths = team_search_paths(source, skins);
+    opts.voice = voice
+        .map(unrealizer_core::ut2004_port::voice::VoiceSpec::load)
+        .transpose()?;
 
     let result = port_bundle_to_ut2004(bundle, &opts)?;
 

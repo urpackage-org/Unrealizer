@@ -87,6 +87,10 @@ pub struct RagdollSource {
     /// First bone of each extra chain that flops on death (hair, cloth).
     #[serde(default)]
     pub chains: Vec<String>,
+    /// Unreal II: the `.gem` with the skeleton the ragdoll was made for
+    /// (default: the ragdoll's own file, if it holds one).
+    #[serde(default)]
+    pub skeleton: Option<PathBuf>,
 }
 
 /// Character effect code: statements added to the port species' `Setup`,

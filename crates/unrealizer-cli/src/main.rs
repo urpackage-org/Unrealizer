@@ -288,6 +288,32 @@ enum Command {
         #[arg(long)]
         strict: bool,
     },
+    /// UT2004 Karma ragdoll (.ka) for a .psk skeleton, fitted from a source game's own ragdoll
+    Ragdoll {
+        /// Source ragdoll: UT2004/UC2 .ka, UE3 package (PhysicsAsset) or Unreal II .gem (GemRagdoll)
+        source: PathBuf,
+        /// Ragdoll asset in the source (e.g. Male2, SK_CH_BaseMale_Physics, SkaarjLightRagdoll)
+        #[arg(long)]
+        asset: String,
+        /// Skeleton to fit it to (ActorX .psk)
+        #[arg(long)]
+        psk: PathBuf,
+        /// Name of the new ragdoll (the UPL's Ragdoll=)
+        #[arg(long)]
+        name: String,
+        /// The mesh's import scale (#exec MESH / MESHMAP SCALE)
+        #[arg(long, default_value_t = 1.0)]
+        mesh_scale: f64,
+        /// Unreal II: .gem with the skeleton the ragdoll was made for (default: the ragdoll's own file)
+        #[arg(long)]
+        skeleton: Option<PathBuf>,
+        /// First bone of an extra chain that flops on death (hair, cloth); repeatable
+        #[arg(long)]
+        chain: Vec<String>,
+        /// Output .ka (an existing file keeps its other ragdolls)
+        #[arg(short, long)]
+        output: PathBuf,
+    },
     /// Port a character mathematically into UT2004 build sources (.psk/.psa/.tga/.uc/.upl)
     PortUt2004 {
         /// Source character package (.u, .ukx, .gem, .upk, .xxx) or container (UC1 XBoxGame.umd)
@@ -313,6 +339,9 @@ enum Command {
         /// Extra skin texture packages (e.g. T_CharacterSkins.utx, PlayerSkins.utx, Male1Skins.utx)
         #[arg(long)]
         skins: Vec<PathBuf>,
+        /// Folder of team skins as images, `<SlotTexture>_Red|Blue|Green|Gold.png` (or `.tga`), for a character the source game has none for
+        #[arg(long = "team-skins")]
+        team_skins: Option<PathBuf>,
         /// Extra animation packages (e.g. UT3 CH_AnimHuman.upk / CH_AnimKrall.upk, Unreal II *Anims.gem)
         #[arg(long = "anim-pkg")]
         anim_pkgs: Vec<PathBuf>,
@@ -593,6 +622,26 @@ fn main() -> anyhow::Result<()> {
             strict,
             cli.json,
         ),
+        Command::Ragdoll {
+            source,
+            asset,
+            psk,
+            name,
+            mesh_scale,
+            skeleton,
+            chain,
+            output,
+        } => commands::ragdoll::run(
+            &source,
+            &asset,
+            &psk,
+            &name,
+            mesh_scale,
+            skeleton.as_deref(),
+            &chain,
+            &output,
+            cli.json,
+        ),
         Command::PortUt2004 {
             source,
             from,
@@ -602,6 +651,7 @@ fn main() -> anyhow::Result<()> {
             no_auto_head,
             name,
             skins,
+            team_skins,
             anim_pkgs,
             ut2004,
             output,
@@ -618,6 +668,7 @@ fn main() -> anyhow::Result<()> {
             no_auto_head,
             name.as_deref(),
             &skins,
+            team_skins.as_deref(),
             &anim_pkgs,
             ut2004.as_deref(),
             &output,

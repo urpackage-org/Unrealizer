@@ -850,12 +850,49 @@ pub fn load_unreal2_source(
             let head_cand = source_path
                 .parent()
                 .map(|d| d.join(format!("{}Head.gem", &stem[..prefix_len])));
+            // The body variant names its own head (`AttachBlueprint` on
+            // `Merc Head`, e.g. `MarineLight_HawkDefault` ->
+            // `zMarineLightHeadDefaultHawk`); without one, the head file's first.
+            let own_head = asset_name.and_then(|n| u2_attached_head(&data, n));
+            // That head may live in a sibling helmet file (`*Helm.gem`).
+            let has_bp = |p: &Path, h: &str| {
+                std::fs::read(p).is_ok_and(|b| {
+                    crate::assets::golem::GolemFile::parse(&b).is_ok_and(|f| {
+                        f.objects.iter().any(|o| {
+                            o.class_name == "GemBlueprint" && o.name.eq_ignore_ascii_case(h)
+                        })
+                    })
+                })
+            };
+            let head_cand = match (&own_head, source_path.parent()) {
+                (Some(h), Some(dir)) if !head_cand.as_deref().is_some_and(|p| has_bp(p, h)) => {
+                    std::fs::read_dir(dir)
+                        .ok()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|e| e.ok().map(|e| e.path()))
+                        .filter(|p| {
+                            p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gem"))
+                                && p != source_path
+                        })
+                        .find(|p| has_bp(p, h))
+                        .or(head_cand)
+                }
+                _ => head_cand,
+            };
             if let Some(head_path) = head_cand.filter(|p| p.is_file()) {
                 if let Ok(head_bytes) = std::fs::read(&head_path) {
+                    let head_bp = own_head.as_deref().filter(|h| {
+                        crate::assets::golem::GolemFile::parse(&head_bytes).is_ok_and(|f| {
+                            f.objects.iter().any(|o| {
+                                o.class_name == "GemBlueprint" && o.name.eq_ignore_ascii_case(h)
+                            })
+                        })
+                    });
                     if let Ok(head_closure) = load_golem_closure(
                         &head_path,
                         &head_bytes,
-                        None,
+                        head_bp,
                         &[],
                         &skin_refs,
                         &search_dirs,
@@ -863,11 +900,12 @@ pub fn load_unreal2_source(
                         let added_verts = mount_u2_head_onto_body(&mut closure, &head_closure);
                         if added_verts > 0 {
                             notes.push(format!(
-                                "auto-mounted Unreal II head {} (+{added_verts} verts onto head bone)",
+                                "auto-mounted Unreal II head {}{} (+{added_verts} verts onto head bone)",
                                 head_path
                                     .file_name()
                                     .and_then(|n| n.to_str())
-                                    .unwrap_or("Head.gem")
+                                    .unwrap_or("Head.gem"),
+                                head_bp.map(|h| format!(" {h}")).unwrap_or_default()
                             ));
                         }
                     }
@@ -900,6 +938,28 @@ pub fn load_unreal2_source(
         stock_anim_link: None,
         notes,
     })
+}
+
+/// The head blueprint an Unreal II body blueprint attaches on its head bone
+/// (`AttachBlueprint` with `AttachNode` `Merc Head`), by name.
+fn u2_attached_head(data: &[u8], blueprint: &str) -> Option<String> {
+    use crate::assets::golem::{GolemFile, GolemRef};
+    let f = GolemFile::parse(data).ok()?;
+    let bp = f
+        .objects
+        .iter()
+        .find(|o| o.class_name == "GemBlueprint" && o.name.eq_ignore_ascii_case(blueprint))?;
+    if !f
+        .prop_str(bp, "AttachNode")
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with("head"))
+    {
+        return None;
+    }
+    match f.prop_ref(bp, "AttachBlueprint")? {
+        GolemRef::Import(i) => Some(f.imports.get(i)?.name.clone()),
+        GolemRef::Object(i) => Some(f.objects.get(i)?.name.clone()),
+        GolemRef::Null => None,
+    }
 }
 
 /// Mount a modular Unreal II Golem `*Head.gem` onto a body closure.

@@ -1265,7 +1265,46 @@ pub fn port_bundle_to_ut2004(
         .and_then(|v| v.fx.as_ref())
         .and_then(|f| f.ragdoll_source.as_ref())
     {
-        Some(src) => build_own_ragdoll(&mut files, &package_name, &upl_path, src, &mut notes)?,
+        Some(src) => match build_own_ragdoll(&mut files, &package_name, &upl_path, src, &mut notes)
+        {
+            Ok(b) => b,
+            Err(e) => {
+                // Build one from the skeleton (a stock one fits a skeleton
+                // the source game's own ragdoll does not even less).
+                let psk = files
+                    .get(&PathBuf::from(format!(
+                        "{package_name}/Models/{package_name}.psk"
+                    )))
+                    .cloned()
+                    .unwrap_or_default();
+                match super::ka::auto_ragdoll(
+                    &super::ka::psk_bones(&psk),
+                    &package_name,
+                    port_mesh_scale(&files, &package_name),
+                ) {
+                    Ok(fitted) => {
+                        notes.push(format!(
+                            "the source game's ragdoll does not fit this skeleton ({e})"
+                        ));
+                        write_ragdoll(
+                            &mut files,
+                            &package_name,
+                            &upl_path,
+                            fitted,
+                            "its own skeleton",
+                            &mut notes,
+                        );
+                        true
+                    }
+                    Err(e2) => {
+                        notes.push(format!(
+                            "warning: the source game's ragdoll does not fit this skeleton ({e}) and none could be built ({e2})"
+                        ));
+                        false
+                    }
+                }
+            }
+        },
         None => false,
     };
     // Ragdoll: one whose bones the mesh has. On death the engine builds the
@@ -1312,7 +1351,9 @@ pub fn port_bundle_to_ut2004(
                 Some(r) if current.is_none() && r.name == default && default != "Female2" => {}
                 Some(r) if current.as_deref() != Some(r.name.as_str()) => {
                     let new = match &current {
-                        Some(c) => text.replace(&format!("Ragdoll={c}"), &format!("Ragdoll={}", r.name)),
+                        Some(c) => {
+                            text.replace(&format!("Ragdoll={c}"), &format!("Ragdoll={}", r.name))
+                        }
                         None => text.replace(",Menu=", &format!(",Ragdoll={},Menu=", r.name)),
                     };
                     *upl_bytes = new.into_bytes();
@@ -1322,17 +1363,39 @@ pub fn port_bundle_to_ut2004(
                     ));
                 }
                 Some(_) => {}
-                None => notes.push(format!(
-                    "warning: no installed Karma ragdoll fits this skeleton ({}); UT2004 closes when this character dies",
-                    prefer
+                None => {
+                    // A stock ragdoll with a bone the mesh lacks closes the
+                    // game on death: build one from the skeleton instead.
+                    let why = prefer
                         .iter()
-                        .map(|p| format!(
-                            "{p} lacks {}",
-                            super::ragdoll::missing(&rags, &bones, p).join("/")
-                        ))
+                        .map(|p| {
+                            format!(
+                                "{p} lacks {}",
+                                super::ragdoll::missing(&rags, &bones, p).join("/")
+                            )
+                        })
                         .collect::<Vec<_>>()
-                        .join("; ")
-                )),
+                        .join("; ");
+                    let psk = files
+                        .get(&PathBuf::from(format!(
+                            "{package_name}/Models/{package_name}.psk"
+                        )))
+                        .cloned()
+                        .unwrap_or_default();
+                    match super::ka::auto_ragdoll(
+                        &super::ka::psk_bones(&psk),
+                        &package_name,
+                        port_mesh_scale(&files, &package_name),
+                    ) {
+                        Ok(fitted) => {
+                            notes.push(format!("no installed Karma ragdoll fits this skeleton ({why})"));
+                            write_ragdoll(&mut files, &package_name, &upl_path, fitted, "its own skeleton", &mut notes);
+                        }
+                        Err(e) => notes.push(format!(
+                            "warning: no installed Karma ragdoll fits this skeleton ({why}) and none could be built ({e}); UT2004 closes when this character dies"
+                        )),
+                    }
+                }
             }
         }
     }
@@ -1412,14 +1475,15 @@ fn idle_h(rig: &Rig<'_>, anims: &[crate::ir::IrAnimSequence]) -> f32 {
     (hi[2] - lo[2]).max(1.0)
 }
 
-/// Write `KarmaData/<Pkg>.ka` from `src` and point the record at it.
-fn build_own_ragdoll(
-    files: &mut HashMap<PathBuf, Vec<u8>>,
-    pkg: &str,
-    upl_path: &Path,
+/// A ragdoll asset named `name` for the skeleton of `psk` (imported at
+/// `mesh_scale`) from the source game's ragdoll `src`: a UT2004 / UC2 `.ka`,
+/// a UE3 package's PhysicsAsset or an Unreal II `.gem` GemRagdoll.
+pub fn fit_ragdoll(
     src: &super::voice::RagdollSource,
-    notes: &mut Vec<String>,
-) -> Result<bool> {
+    psk: &[u8],
+    mesh_scale: f64,
+    name: &str,
+) -> Result<super::ka::Fitted> {
     let bad = |m: String| crate::ParseError::InvalidData {
         offset: 0,
         message: m,
@@ -1429,23 +1493,22 @@ fn build_own_ragdoll(
             .extension()
             .is_some_and(|x| x.eq_ignore_ascii_case(e))
     };
-    let psk_bones = files
-        .get(&PathBuf::from(format!("{pkg}/Models/{pkg}.psk")))
-        .map(|b| super::ka::psk_bones(b))
-        .unwrap_or_default();
-    let is_ka = src
-        .ka
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("ka"));
+    let bones = super::ka::psk_bones(psk);
     let doc = if ext("gem") {
         // Unreal II: a GemRagdoll for the port's own (Golem) skeleton.
         let raw = std::fs::read(&src.ka)
             .map_err(|e| bad(format!("ragdoll source {}: {e}", src.ka.display())))?;
-        let mut a = super::ka::from_golem_ragdoll(&raw, &psk_bones).map_err(bad)?;
+        let skel = match &src.skeleton {
+            Some(p) => std::fs::read(p)
+                .ok()
+                .and_then(|b| crate::assets::golem::golem_bind_bones(&b)),
+            None => crate::assets::golem::golem_bind_bones(&raw),
+        };
+        let mut a = super::ka::from_golem_ragdoll(&raw, skel.as_deref(), &bones).map_err(bad)?;
         a.attrs.retain(|(k, _)| k != "id");
         a.attrs.insert(0, ("id".into(), src.asset.clone()));
         vec![a]
-    } else if is_ka {
+    } else if ext("ka") {
         let text = std::fs::read(&src.ka)
             .map_err(|e| bad(format!("ragdoll source {}: {e}", src.ka.display())))?;
         super::ka::parse(&String::from_utf8_lossy(&text))
@@ -1460,37 +1523,70 @@ fn build_own_ragdoll(
     };
     let asset = super::ka::find_asset(&doc, &src.asset)
         .ok_or_else(|| bad(format!("no ragdoll {} in {}", src.asset, src.ka.display())))?;
-    let psk = files
-        .get(&PathBuf::from(format!("{pkg}/Models/{pkg}.psk")))
-        .ok_or_else(|| bad("port has no .psk".into()))?;
-    let bones = super::ka::psk_bones(psk);
-    let uc = files
+    super::ka::fit(
+        &bones,
+        &super::ka::FitRequest {
+            source: Some(asset),
+            chains: src.chains.clone(),
+            name: name.to_string(),
+            mesh_scale,
+        },
+    )
+    .map_err(bad)
+}
+
+/// The port mesh's import scale (`#exec MESH SCALE` in its class).
+fn port_mesh_scale(files: &HashMap<PathBuf, Vec<u8>>, pkg: &str) -> f64 {
+    files
         .get(&PathBuf::from(format!("{pkg}/Classes/{pkg}.uc")))
         .map(|b| String::from_utf8_lossy(b).into_owned())
-        .unwrap_or_default();
-    let mesh_scale = uc
+        .unwrap_or_default()
         .lines()
         .find(|l| l.starts_with("#exec MESH SCALE"))
         .and_then(|l| l.split(" X=").nth(1))
         .and_then(|v| v.split_whitespace().next())
         .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(1.0);
-    let fitted = super::ka::fit(
-        &bones,
-        &super::ka::FitRequest {
-            source: Some(asset),
-            chains: src.chains.clone(),
-            name: pkg.to_string(),
-            mesh_scale,
-        },
-    )
-    .map_err(bad)?;
-    notes.extend(fitted.notes);
-    notes.push(format!(
-        "ragdoll {pkg} (KarmaData/{pkg}.ka): {} parts from {} {}",
-        fitted.parts,
+        .unwrap_or(1.0)
+}
+
+/// Write `KarmaData/<Pkg>.ka` from `src` and point the record at it.
+fn build_own_ragdoll(
+    files: &mut HashMap<PathBuf, Vec<u8>>,
+    pkg: &str,
+    upl_path: &Path,
+    src: &super::voice::RagdollSource,
+    notes: &mut Vec<String>,
+) -> Result<bool> {
+    let psk = files
+        .get(&PathBuf::from(format!("{pkg}/Models/{pkg}.psk")))
+        .ok_or_else(|| crate::ParseError::InvalidData {
+            offset: 0,
+            message: "port has no .psk".into(),
+        })?;
+    let fitted = fit_ragdoll(src, psk, port_mesh_scale(files, pkg), pkg)?;
+    let from = format!(
+        "{} {}",
         src.ka.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
         src.asset
+    );
+    write_ragdoll(files, pkg, upl_path, fitted, &from, notes);
+    Ok(true)
+}
+
+/// Write a fitted ragdoll as `KarmaData/<Pkg>.ka` and set the record's
+/// `Ragdoll=` to it.
+fn write_ragdoll(
+    files: &mut HashMap<PathBuf, Vec<u8>>,
+    pkg: &str,
+    upl_path: &Path,
+    fitted: super::ka::Fitted,
+    from: &str,
+    notes: &mut Vec<String>,
+) {
+    notes.extend(fitted.notes);
+    notes.push(format!(
+        "ragdoll {pkg} (KarmaData/{pkg}.ka): {} parts from {from}",
+        fitted.parts
     ));
     files.insert(
         PathBuf::from(format!("KarmaData/{pkg}.ka")),
@@ -1508,5 +1604,4 @@ fn build_own_ragdoll(
         };
         *upl = t.into_bytes();
     }
-    Ok(true)
 }

@@ -104,10 +104,38 @@ impl TextureSearch {
         Some((pkg, data))
     }
 
-    /// The first texture export named `name` (case-insensitive) that decodes.
+    /// `<dir>/<name>.png` or `.tga` (case-insensitive), as a texture.
+    fn find_image(dir: &Path, name: &str) -> Option<IrTexture> {
+        let file = std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(name))
+                    && p.extension().and_then(|x| x.to_str()).is_some_and(|x| {
+                        x.eq_ignore_ascii_case("png") || x.eq_ignore_ascii_case("tga")
+                    })
+            })?;
+        let img = image::open(&file).ok()?.to_rgba8();
+        let mut t = IrTexture::new(name);
+        t.push_mip(IrTextureMip::new(img.width(), img.height(), img.into_raw()).ok()?)
+            .ok()?;
+        Some(t)
+    }
+
+    /// The first texture export named `name` (case-insensitive) that decodes;
+    /// a search folder gives `<name>.png` / `.tga` instead.
     pub fn find(&self, name: &str) -> Option<IrTexture> {
         let mut open = self.open.borrow_mut();
         for (i, path) in self.paths.iter().enumerate() {
+            if path.is_dir() {
+                if let Some(t) = Self::find_image(path, name) {
+                    return Some(t);
+                }
+                continue;
+            }
             if open[i].is_none() {
                 open[i] = Self::load(path);
             }
@@ -152,6 +180,8 @@ fn schemes(name: &str) -> Vec<[String; 4]> {
             replace_ci(name, "_V01", &format!("_V{}", TEAM_NAMES[t])).unwrap_or_default()
         }));
     }
+    // `<name>_Red` .. `<name>_Gold` (Unreal II, and hand-made team skins).
+    out.push(std::array::from_fn(|t| format!("{name}_{}", TEAM_NAMES[t])));
     // Unreal II `<stem>_Blue` / `<stem>Blue` / `<stem>_Default`.
     for suffix in ["Default", "Red", "Blue", "Green", "Gold"] {
         for sep in ["_", ""] {
@@ -161,6 +191,23 @@ fn schemes(name: &str) -> Vec<[String; 4]> {
                 out.push(std::array::from_fn(|t| {
                     format!("{stem}{sep}{}", TEAM_NAMES[t])
                 }));
+            }
+        }
+    }
+    // Unreal II XMP: the blue class `<Cls>A_<Part>_Blue` and the red class
+    // `<Cls>B_<Part>_Red` share one UV layout, so each is the other's team.
+    for (own, color) in [("A_", "_blue"), ("B_", "_red")] {
+        if let Some(stem) = low.strip_suffix(color) {
+            if let Some(i) = stem.find(&own.to_ascii_lowercase()) {
+                let (cls, part) = (&name[..i], &name[i + 2..stem.len()]);
+                if !cls.is_empty() && !part.is_empty() {
+                    out.push([
+                        format!("{cls}B_{part}_Red"),
+                        format!("{cls}A_{part}_Blue"),
+                        format!("{cls}_{part}_Green"),
+                        format!("{cls}_{part}_Gold"),
+                    ]);
+                }
             }
         }
     }
@@ -569,5 +616,17 @@ mod tests {
             uc2_team_name("Necris_Female_Head"),
             "Necris_Female_Head_Team"
         );
+    }
+
+    #[test]
+    fn xmp_blue_and_red_classes_are_each_others_team() {
+        let want = [
+            "RangerB_Body_Red".to_string(),
+            "RangerA_Body_Blue".to_string(),
+            "Ranger_Body_Green".to_string(),
+            "Ranger_Body_Gold".to_string(),
+        ];
+        assert!(schemes("RangerA_Body_Blue").contains(&want));
+        assert!(schemes("RangerB_Body_Red").contains(&want));
     }
 }

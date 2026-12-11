@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Port a whole game's character roster to UT2004 in one command.
+
+  python3 scripts/port_roster.py unreal2 --out <dir> [--only U2MarineHawkSB,...] [--ut2004 <sandbox> --compile]
+
+For each character the roster names its source file and variant, animation
+set and the game's own ragdoll; the voice, sounds and effect code come from
+the release pack's classes (`port_voice_spec.py`), keyed by the pack's
+`xplayers*.upl` record. Writes `<out>/specs/<Name>.json`, one
+`port-ut2004` output per character (or, with `--ut2004 DIR --compile`,
+straight into a UT2004 sandbox) and `<out>/roster_report.json` with each
+port's result and Unrealizer's notes. Never writes into the source games.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import port_voice_spec as pvs  # noqa: E402
+
+HOME = Path.home()
+U2_GAME = HOME / ".local/share/Steam/steamapps/common/Unreal II The Awakening"
+U2_CHARS = U2_GAME / "Meshes/Characters"
+U2_XMP = Path("/mnt/truenas/archive/projects/UNREAL/UNREAL2SE/U2XMP")
+U2_PACK = HOME / "Projects/U2 Characters for UT2004"
+U2_UPL = U2_PACK / "work/05_package/dist/System/xplayersU2Chars.upl"
+
+ARMOR, HEAVY, FEM, SKAARJ = (f"Biped/{a}.gem" for a in ("ArmorAnims", "HeavyArmorAnims", "MercFemAnims", "SkaarjAnims"))
+PLAYER_RAG = ("Player/PlayerRagdoll.gem", "PlayerRagdoll")
+FEM_RAG = ("MercFemLight/MercFemLightRagdoll.gem", "MercFemLightRagdoll")
+
+
+def u2(pack: str, src: str, asset: str | None, anims: str, rag: tuple[str, str] | None) -> dict:
+    return {"pack": pack, "source": src, "asset": asset, "anims": anims, "ragdoll": rag}
+
+
+# Port name -> what makes it. `pack` is the U2 pack character whose voice,
+# sounds and effects the port takes. Ragdolls: U2's own where it shipped one
+# (Izanagi, Merc Fem, Skaarj), else the player's (women: the light Merc Fem's).
+UNREAL2: dict[str, dict] = {
+    **{f"U2Marine{n}SB": u2(f"Marine{n}", "MarineLight/MarineLightBody.gem", f"MarineLight_{n}Default", ARMOR, PLAYER_RAG)
+       for n in ("Butch", "Hawk", "Hurst", "Kovacs", "ORiley", "Razzrezz", "Rhinehart", "Ricardo")},
+    "U2MarineMediumSB": u2("MarineMedium", "MarineMedium/MarineMediumBody.gem", "MarineMedium_Default", ARMOR, PLAYER_RAG),
+    "U2MarineHeavySB": u2("MarineHeavy", "MarineHeavy/MarineHeavyBody.gem", "MarineHeavy_Default", HEAVY, PLAYER_RAG),
+    "U2MercJapLightSB": u2("MercJapLight", "MercJapLight/MercJapLightBody.gem", None, ARMOR,
+                           ("MercJapLight/MercJapLightRagdoll.gem", "MercJapLightRagdoll")),
+    "U2MercJapMediumSB": u2("MercJapMediumBeard", "MercJapMedium/MercJapMediumBody.gem", "MercJapMedium_HeadDefault", ARMOR,
+                            ("MercJapMedium/MercJapMediumRagdoll.gem", "MercJapMediumRagdoll")),
+    "U2MercJapHeavySB": u2("MercJapHeavy", "MercJapHeavy/MercJapHeavyBody.gem", "MercJapHeavy_Default", HEAVY,
+                           ("MercJapHeavy/MercJapHeavyRagdoll.gem", "MercJapHeavyRagdoll")),
+    "U2MercFemLightSB": u2("MercFemLight", "MercFemLight/MercFemLightBody.gem", None, FEM, FEM_RAG),
+    "U2MercFemMediumSB": u2("MercFemMedium", "MercFemMedium/MercFemMediumBody.gem", "MercFemMedium_Default", FEM,
+                            ("MercFemMedium/MercFemMediumRagdoll.gem", "MercFemMediumRagdoll")),
+    "U2MercFemHeavySB": u2("MercFemHeavy", "MercFemHeavy/MercFemHeavyBody.gem", "MercFemHeavy_Default", HEAVY,
+                           ("MercJapHeavy/MercJapHeavyRagdoll.gem", "MercJapHeavyRagdoll")),
+    **{f"U2Skaarj{n}SB": u2(f"Skaarj{n}", f"Skaarj{n}/Skaarj{n}.gem", None, SKAARJ,
+                            (f"Skaarj{n}/Skaarj{n}.gem", f"Skaarj{n}Ragdoll"))
+       for n in ("Light", "Medium", "Heavy")},
+    "U2ColonistFemaleSB": u2("ColonistFemale", "Colonists/ColonistFemale.gem", "ColonistFemale", ARMOR, FEM_RAG),
+    "U2ColonistMaleSB": u2("ColonistMale", "Colonists/ColonistMale.gem", "ColonistMale", ARMOR, PLAYER_RAG),
+    "U2AidaSB": u2("Aida", "Aida/Aida.gem", "Aida", FEM, FEM_RAG),
+    "U2IsaakSB": u2("Isaak", "Isaak/Isaak.gem", "Isaak", ARMOR, PLAYER_RAG),
+    "U2KaiSB": u2("Kai", "Kai/KaiClothed.gem", "KaiClothed", ARMOR, PLAYER_RAG),
+    "U2NebanSB": u2("Neban", "Neban/Neban.gem", "Neban", ARMOR, PLAYER_RAG),
+    "U2ToscSB": u2("Tosc", "Tosc/Tosc.gem", "Tosc", ARMOR, None),
+    "U2DaltonSB": u2("Dalton", "Player/PlayerGame.gem", "PlayerGame", ARMOR, PLAYER_RAG),
+    "U2DaltonAtlantisSB": u2("DaltonAtlantis", "Player/PlayerAtlantis.gem", "PlayerAtlantis", ARMOR, PLAYER_RAG),
+    "U2DrMeyerSB": u2("DrMeyer", "Colonists/ColonistMale.gem", "ScientistMaleMeyer", ARMOR, PLAYER_RAG),
+    "U2HawkinsSB": u2("Hawkins", "SectorCommander/SectorCommander.gem", "SectorCommander", ARMOR, PLAYER_RAG),
+    # U2XMP (Special Edition) classes: UT2004-style meshes with their own
+    # animations; A is the blue team's model, B the red's.
+    **{f"U2{c}{t}SB": {"pack": f"{c}{t}", "xmp": f"Animations/{c}.ukx", "asset": f"{c}{t}", "ragdoll": None}
+       for c in ("Ranger", "Tech", "Gunner") for t in "AB"},
+}
+
+ROSTERS = {"unreal2": UNREAL2}
+
+
+def pack_records(upl: Path) -> dict[str, dict[str, str]]:
+    """The pack's player records by mesh name (`U2Chars_X.<Mesh>`)."""
+    out = {}
+    for line in upl.read_bytes().decode("latin-1").splitlines():
+        m = re.search(r"Mesh=\w+\.(\w+)", line)
+        if m:
+            out[m.group(1)] = dict(re.findall(r"(\w+)=([^,)]*)", line))
+    return out
+
+
+def register_u2(port: str, c: dict, rec: dict[str, str]) -> None:
+    """Teach port_voice_spec this port: voice, sound group, effects, ragdoll."""
+    voice = rec["Voice"].split(".")[-1]  # U2Voice_M21Marine
+    species = rec["species"].split(".")[-1]  # SpeciesU2_M21Marine
+    sg = pvs.U2 / f"U2SG_{voice.removeprefix('U2Voice_')}.uc"
+    if not sg.exists():
+        sg = pvs.U2 / f"U2SG_{species.removeprefix('SpeciesU2_')}.uc"
+    pvs.PORTS[port] = (pvs.U2 / f"{voice}.uc", ("uc", sg), None, f"U2 pack {c['pack']}'s voice")
+    pvs.FX[port] = (species, [("U2CharFX", pvs.U2), ("U2GoreFX", pvs.U2_GORE)], rec["Mesh"])
+    if c["ragdoll"]:
+        gem, asset = c["ragdoll"]
+        pvs.RAGDOLLS[port] = (U2_CHARS / gem, asset, [])
+    else:
+        pvs.RAGDOLLS.pop(port, None)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("roster", choices=sorted(ROSTERS))
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--only", default="", help="comma-separated port names")
+    ap.add_argument("--bin", type=Path, default=HERE.parent / "target/release/unrealizer")
+    ap.add_argument("--ut2004", type=Path, help="write into this UT2004 folder (a sandbox) instead of --out")
+    ap.add_argument("--compile", action="store_true", help="with --ut2004: build the .u packages there")
+    ap.add_argument("--install", type=Path, default=pvs.LIVE, help="UT2004 install to read stock sounds from")
+    a = ap.parse_args()
+    roster = ROSTERS[a.roster]
+    only = {n for n in a.only.split(",") if n}
+    recs = pack_records(U2_UPL)
+    specs = a.out / "specs"
+    specs.mkdir(parents=True, exist_ok=True)
+    rpath = a.out / "roster_report.json"
+    report: dict[str, dict] = json.loads(rpath.read_text()) if only and rpath.exists() else {}
+    for port, c in roster.items():
+        if only and port not in only:
+            continue
+        rec = recs.get(c["pack"]) or recs.get(c["pack"].removesuffix("Beard"))
+        entry: dict = {"source": c.get("source") or c["xmp"], "asset": c["asset"], "pack": c["pack"]}
+        if "xmp" in c:
+            cmd = [str(a.bin), "--json", "port-ut2004", str(U2_XMP / c["xmp"]),
+                   "--skins", str(U2_XMP / "Textures/CharactersT.utx"), "--name", port]
+        else:
+            cmd = [str(a.bin), "--json", "port-ut2004", str(U2_CHARS / c["source"]), "--from", "unreal2",
+                   "--anim-pkg", str(U2_CHARS / c["anims"]), "--skins", str(U2_GAME / "textures/GlmCharactersT.utx"),
+                   "--name", port]
+        if c["asset"]:
+            cmd += ["--asset", c["asset"]]
+        # U2 never gave its story characters team colours; the pack derives
+        # them (provenance-labelled) from U2's own team hues.
+        story = U2_PACK / "work/01b_derived/Story" / c["pack"]
+        if story.is_dir():
+            cmd += ["--team-skins", str(story)]
+        if rec:
+            register_u2(port, c, rec)
+            spec = pvs.build(port, a.install)
+            if c["ragdoll"] and "source" in c and spec.get("fx", {}).get("ragdoll_source"):
+                spec["fx"]["ragdoll_source"]["skeleton"] = str(U2_CHARS / c["source"])
+            (specs / f"{port}.json").write_text(json.dumps(spec, indent=1))
+            cmd += ["--voice", str(specs / f"{port}.json")]
+            entry["missing_sounds"] = len(spec["source"].get("missing", []))
+        else:
+            entry["note"] = f"no {c['pack']} record in the pack's .upl: stock voice"
+        if a.ut2004:
+            cmd += ["--ut2004", str(a.ut2004)] + (["--compile"] if a.compile else [])
+        else:
+            cmd += ["-o", str(a.out / port)]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        try:
+            res = json.loads(r.stdout)
+        except json.JSONDecodeError:
+            res = {}
+        entry["ok"] = r.returncode == 0
+        notes = res.get("notes", [])
+        entry["warnings"] = [n for n in notes if n.lower().startswith("warning")]
+        entry["ragdoll"] = next((n for n in notes if n.startswith("ragdoll ")), None)
+        if not entry["ok"]:
+            entry["error"] = (r.stderr or r.stdout).strip()[-400:]
+        report[port] = entry
+        flag = "ok  " if entry["ok"] and not entry["warnings"] else ("WARN" if entry["ok"] else "FAIL")
+        print(f"{port:22s} {flag} {entry.get('error', '; '.join(entry['warnings']))[:150]}")
+    rpath.write_text(json.dumps(report, indent=1) + "\n")
+    ran = [e for n, e in report.items() if not only or n in only]
+    good = sum(e["ok"] for e in ran)
+    print(f"DONE: {good} of {len(ran)} ported -> {a.ut2004 or a.out}")
+    return 0 if good == len(ran) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

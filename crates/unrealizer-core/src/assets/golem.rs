@@ -1106,6 +1106,28 @@ fn synthetic_skeleton(count: usize) -> IrSkeleton {
     skel
 }
 
+/// Bones of the first `GemBoneHierarchy` in a `.gem`: name, parent (-1 =
+/// root) and the raw Golem bind translation and rotation (x, y, z, w) in
+/// the parent's frame.
+/// One bind bone: name, parent index, position, rotation quaternion.
+pub type BindBone = (String, i32, [f32; 3], [f32; 4]);
+
+pub fn golem_bind_bones(raw: &[u8]) -> Option<Vec<BindBone>> {
+    let file = GolemFile::parse(raw).ok()?;
+    let obj = file
+        .objects
+        .iter()
+        .find(|o| o.class_name == "GemBoneHierarchy")?;
+    let (skel, poses) = read_bone_hierarchy(&file, obj).ok()?;
+    Some(
+        skel.bones
+            .iter()
+            .zip(poses)
+            .map(|(b, p)| (b.name.clone(), b.parent, p.translation, p.rotation))
+            .collect(),
+    )
+}
+
 fn read_bone_hierarchy(
     file: &GolemFile<'_>,
     obj: &GolemObject,

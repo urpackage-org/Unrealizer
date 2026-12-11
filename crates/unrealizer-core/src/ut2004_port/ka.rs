@@ -364,6 +364,181 @@ pub fn from_physics_asset(pa: &crate::assets::ue3::physics::PhysicsAsset) -> Ele
     asset
 }
 
+/// A Golem skeleton bone: name, parent (-1 = root) and bind translation and
+/// rotation (x, y, z, w) in the parent's Golem frame.
+pub type GolemBindBone = (String, i32, [f32; 3], [f32; 4]);
+
+/// A bone name without its skeleton prefix (`Bip01 L Thigh` -> `l thigh`).
+fn bone_suffix(name: &str) -> Option<String> {
+    name.split_once(' ')
+        .map(|(_, s)| s.trim().to_ascii_lowercase())
+}
+
+/// Biped role of each Golem ragdoll solid from the solid tree alone (the
+/// file holds no names). Every U2 ragdoll is one template: root, pelvis,
+/// spine (spine1, both thighs, then any tail), spine1, spine2, neck (head,
+/// both clavicles), head (its nub, then any ponytail), clavicle-upper arm-
+/// forearm-hand (fingers), thigh-calf-foot-toe.
+fn golem_solid_roles(parent: &[i32]) -> Vec<Option<String>> {
+    let n = parent.len();
+    let kids = |p: usize| -> Vec<usize> { (0..n).filter(|&c| parent[c] == p as i32).collect() };
+    let mut role: Vec<Option<String>> = vec![None; n];
+    let walk = |role: &mut Vec<Option<String>>, start: usize, names: &[String]| {
+        let mut at = Some(start);
+        for nm in names {
+            let Some(i) = at else { break };
+            role[i] = Some(nm.clone());
+            at = kids(i).first().copied();
+        }
+        at
+    };
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let chain = |base: &str, first: &str, n: usize| {
+        (0..n)
+            .map(|k| {
+                if k == 0 {
+                    first.to_string()
+                } else {
+                    format!("{base}{k}")
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let Some(root) = (0..n).find(|&i| parent[i] < 0) else {
+        return role;
+    };
+    let Some(spine) = walk(
+        &mut role,
+        kids(root).first().copied().unwrap_or(root),
+        &s(&["pelvis"]),
+    ) else {
+        return role;
+    };
+    let sk = kids(spine);
+    let Some(neck) = walk(&mut role, spine, &s(&["spine", "spine1", "spine2"])) else {
+        return role;
+    };
+    role[neck] = Some("neck".into());
+    for (side, &t) in ["l", "r"].iter().zip(sk.iter().skip(1)) {
+        let leg = [
+            format!("{side} thigh"),
+            format!("{side} calf"),
+            format!("{side} foot"),
+            format!("{side} toe0"),
+        ];
+        walk(&mut role, t, &leg);
+    }
+    if let Some(&t) = sk.get(3) {
+        walk(&mut role, t, &chain("tail", "tail", 8));
+    }
+    let nk = kids(neck);
+    if let Some(&h) = nk.first() {
+        role[h] = Some("head".into());
+        for &pt in kids(h).iter().skip(1).take(1) {
+            walk(&mut role, pt, &chain("ponytail1", "ponytail1", 8));
+        }
+    }
+    for (side, &c) in ["l", "r"].iter().zip(nk.iter().skip(1)) {
+        let arm = [
+            format!("{side} clavicle"),
+            format!("{side} upperarm"),
+            format!("{side} forearm"),
+            format!("{side} hand"),
+        ];
+        walk(&mut role, c, &arm);
+    }
+    role
+}
+
+fn det(m: [[f64; 3]; 3]) -> f64 {
+    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+}
+
+/// Per port bone, the rotation (or mirror) taking Golem bone-local vectors
+/// to the port's engine-space bone-local ones. With the Golem skeleton the
+/// ragdoll was made for: `T_b^T M G_b`, where `G_b` / `T_b` are the bone's
+/// bind frames in Golem and engine world and `M` is the signed axis
+/// permutation between the two worlds that best matches the bone
+/// directions; ports re-base Golem bones (which point down +Z) in their own
+/// way, even bone by bone. Without one: Unrealizer's own map, (x, z, y).
+fn golem_axes(skeleton: Option<&[GolemBindBone]>, sk: &Skel) -> Vec<M3> {
+    let own: M3 = [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]];
+    let n = sk.names.len();
+    let Some(g) = skeleton else {
+        return vec![own; n];
+    };
+    // Golem world bind frames.
+    let mut gr: Vec<M3> = Vec::with_capacity(g.len());
+    let mut gt: Vec<[f64; 3]> = Vec::with_capacity(g.len());
+    for (i, b) in g.iter().enumerate() {
+        let r = qmat(b.3.map(|v| v as f64));
+        let t = b.2.map(|v| v as f64);
+        match usize::try_from(b.1).ok().filter(|&p| p < i) {
+            Some(p) => {
+                gr.push(mm(gr[p], r));
+                gt.push(add(gt[p], mv(gr[p], t)));
+            }
+            None => {
+                gr.push(r);
+                gt.push(t);
+            }
+        }
+    }
+    let gi: HashMap<String, usize> = g
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| bone_suffix(&b.0).map(|s| (s, i)))
+        .collect();
+    let matched: Vec<Option<usize>> = sk
+        .names
+        .iter()
+        .map(|nm| bone_suffix(nm).and_then(|s| gi.get(&s).copied()))
+        .collect();
+    let mut dirs = Vec::new();
+    for i in 1..n {
+        let p = sk.parent[i];
+        let (Some(a), Some(b)) = (matched[i], matched[p]) else {
+            continue;
+        };
+        let (dg, de) = (sub(gt[a], gt[b]), sub(sk.world_t[i], sk.world_t[p]));
+        if len(dg) > 0.5 && len(de) > 1e-3 {
+            dirs.push((scl(dg, 1.0 / len(dg)), scl(de, 1.0 / len(de))));
+        }
+    }
+    if dirs.len() < 3 {
+        return vec![own; n];
+    }
+    let mut best = (f64::MIN, own);
+    for perm in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        for sign in 0..8 {
+            let mut m = [[0.0; 3]; 3];
+            for r in 0..3 {
+                m[r][perm[r]] = if sign >> r & 1 == 1 { -1.0 } else { 1.0 };
+            }
+            let score: f64 = dirs.iter().map(|(a, b)| dot(mv(m, *a), *b)).sum();
+            if score > best.0 {
+                best = (score, m);
+            }
+        }
+    }
+    let m = best.1;
+    (0..n)
+        .map(|i| match matched[i] {
+            Some(a) => mm(tr(sk.world_r[i]), mm(m, gr[a])),
+            None => own,
+        })
+        .collect()
+}
+
 /// An Unreal II Golem ragdoll (`GemRagdoll` in a `.gem`) as a `.ka` source
 /// asset for the port skeleton `bones` (Karma units at import scale 1).
 ///
@@ -380,7 +555,11 @@ pub fn from_physics_asset(pa: &crate::assets::ue3::physics::PhysicsAsset) -> Ele
 /// (the port's `.psk` holds (x, -z, y), mirrored in Y); that mirror turns
 /// rotation senses round, which cancels Golem's own hinge sign (its knee
 /// rest bend lies outside its limits with the plain right-hand rule).
-pub fn from_golem_ragdoll(raw: &[u8], bones: &[PskBone]) -> Result<Elem, String> {
+pub fn from_golem_ragdoll(
+    raw: &[u8],
+    skeleton: Option<&[GolemBindBone]>,
+    bones: &[PskBone],
+) -> Result<Elem, String> {
     use crate::assets::golem::GolemFile;
     let file = GolemFile::parse(raw).map_err(|e| e.to_string())?;
     let obj = file
@@ -397,22 +576,31 @@ pub fn from_golem_ragdoll(raw: &[u8], bones: &[PskBone]) -> Result<Elem, String>
     let word = |b: &[u8], k: usize| i32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap());
     let flt =
         |b: &[u8], k: usize| f32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap()) as f64;
-    let prefix = bones
-        .first()
-        .and_then(|b| b.name.split_whitespace().next())
-        .unwrap_or("")
-        .to_string();
     let sk = Skel::new(bones);
-    let solid_bone: Vec<usize> = (0..bones.len())
-        .filter(|&i| bones[i].name.split_whitespace().next() == Some(prefix.as_str()))
-        .collect();
-    if solid_bone.len() != solids {
-        return Err(format!(
-            "{solids} ragdoll solids but {} `{prefix} *` bones on the port",
-            solid_bone.len()
-        ));
+    // Solid ids are consecutive from the first one's; joints give the tree.
+    let id0 = if solids > 0 { word(&d[..128], 2) } else { 0 };
+    let mut parent = vec![-1i32; solids];
+    for j in 0..joints {
+        let r = &d[solids * 128 + j * 160..solids * 128 + (j + 1) * 160];
+        let (c, p) = (word(r, 27) - id0, word(r, 28) - id0);
+        if (0..solids as i32).contains(&c) && (0..solids as i32).contains(&p) {
+            parent[c as usize] = p;
+        }
     }
-    let g2e = |v: [f64; 3]| [v[0], v[2], v[1]];
+    let by_suffix: HashMap<String, usize> = bones
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| bone_suffix(&b.name).map(|s| (s, i)))
+        .collect();
+    let solid_bone: Vec<Option<usize>> = golem_solid_roles(&parent)
+        .into_iter()
+        .map(|r| r.and_then(|r| by_suffix.get(&r).copied()))
+        .collect();
+    if solid_bone.iter().flatten().count() < 3 {
+        return Err("the ragdoll's body parts match no bones of this skeleton".into());
+    }
+    let maps = golem_axes(skeleton, &sk);
+    let mirror = maps.first().is_some_and(|m| det(*m) < 0.0);
     let qrot = |q: [f64; 4], v: [f64; 3]| mv(qmat(q), v);
     let k = ME_SCALE;
     let mut asset = Elem::new(
@@ -436,6 +624,10 @@ pub fn from_golem_ragdoll(raw: &[u8], bones: &[PskBone]) -> Result<Elem, String>
         if ty == 0 {
             continue;
         }
+        let Some(bone) = solid_bone[i] else {
+            continue;
+        };
+        let g2e = |v: [f64; 3]| mv(maps[bone], v);
         let pos = g2e([flt(r, 3), flt(r, 4), flt(r, 5)]);
         let q = [flt(r, 6), flt(r, 7), flt(r, 8), flt(r, 9)];
         let half = [flt(r, 14), flt(r, 15), flt(r, 16)];
@@ -444,7 +636,9 @@ pub fn from_golem_ragdoll(raw: &[u8], bones: &[PskBone]) -> Result<Elem, String>
             g2e(qrot(q, [0.0, 1.0, 0.0])),
             g2e(qrot(q, [0.0, 0.0, 1.0])),
         );
-        let name = bones[solid_bone[i]].name.to_ascii_lowercase();
+        let name = bones[bone].name.to_ascii_lowercase();
+        // A mirror map turns the frame left-handed: flip one axis back.
+        let ay = if mirror { scl(ay, -1.0) } else { ay };
         // The (x, z, y) map is a mirror: flip one axis to stay right-handed.
         let tm = |rows: [[f64; 3]; 3]| {
             let mut v = Vec::new();
@@ -463,7 +657,7 @@ pub fn from_golem_ragdoll(raw: &[u8], bones: &[PskBone]) -> Result<Elem, String>
                     vec![
                         Elem::leaf("RADIUS", fmt(&[rad])),
                         Elem::leaf("HEIGHT", fmt(&[h])),
-                        Elem::leaf("TM", tm([ax, scl(ay, -1.0), az])),
+                        Elem::leaf("TM", tm([ax, ay, az])),
                     ],
                     std::f64::consts::PI * rad * rad * (h + 4.0 / 3.0 * rad),
                     rad + h / 2.0,
@@ -476,7 +670,7 @@ pub fn from_golem_ragdoll(raw: &[u8], bones: &[PskBone]) -> Result<Elem, String>
                     "box",
                     vec![
                         Elem::leaf("DIMS", fmt(&dims)),
-                        Elem::leaf("TM", tm([ax, scl(ay, -1.0), az])),
+                        Elem::leaf("TM", tm([ax, ay, az])),
                     ],
                     dims.iter().product(),
                     len(dims.map(|v| v / 2.0)),
@@ -524,10 +718,7 @@ pub fn from_golem_ragdoll(raw: &[u8], bones: &[PskBone]) -> Result<Elem, String>
         ];
         m.children.push(dy);
         asset.children.push(m);
-        shaped.push(Solid {
-            bone: solid_bone[i],
-            mass,
-        });
+        shaped.push(Solid { bone, mass });
     }
     // Shapeless solids between two shaped ones (spine, spine2, clavicles)
     // stay as bodies without geometry, so every physics bone's parent bone
@@ -544,7 +735,9 @@ pub fn from_golem_ragdoll(raw: &[u8], bones: &[PskBone]) -> Result<Elem, String>
     let shaped_bones: Vec<usize> = shaped.iter().map(|s| s.bone).collect();
     for i in 0..solids {
         let r = &d[i * 128..(i + 1) * 128];
-        let b = solid_bone[i];
+        let Some(b) = solid_bone[i] else {
+            continue;
+        };
         if word(r, 0) != 0
             || !shaped_bones.iter().any(|&s| under(s, b))
             || !shaped_bones.iter().any(|&s| under(b, s))
@@ -627,8 +820,11 @@ pub fn from_golem_ragdoll(raw: &[u8], bones: &[PskBone]) -> Result<Elem, String>
     }
     for j in 0..joints {
         let r = &d[solids * 128 + j * 160..solids * 128 + (j + 1) * 160];
-        let child = word(r, 27) - 1;
-        let Some(&cb) = usize::try_from(child).ok().and_then(|c| solid_bone.get(c)) else {
+        let child = word(r, 27) - id0;
+        let Some(cb) = usize::try_from(child)
+            .ok()
+            .and_then(|c| solid_bone.get(c).copied().flatten())
+        else {
             continue;
         };
         let Some(pb) = is_shaped(cb).then(|| shaped_parent(cb)).flatten() else {
@@ -639,6 +835,7 @@ pub fn from_golem_ragdoll(raw: &[u8], bones: &[PskBone]) -> Result<Elem, String>
             bones[pb].name.to_ascii_lowercase(),
         );
         let q = [flt(r, 6), flt(r, 7), flt(r, 8), flt(r, 9)];
+        let g2e = |v: [f64; 3]| mv(maps[cb], v);
         let pos = scl(g2e([flt(r, 3), flt(r, 4), flt(r, 5)]), k);
         let axis = g2e(qrot(q, [1.0, 0.0, 0.0]));
         let orth = g2e(qrot(q, [0.0, 1.0, 0.0]));
@@ -658,10 +855,17 @@ pub fn from_golem_ragdoll(raw: &[u8], bones: &[PskBone]) -> Result<Elem, String>
             ])
         };
         if word(r, 0) == 3 {
+            // A mirror map reverses rotation senses, which cancels Golem's
+            // own (left-handed) hinge sense; a proper rotation keeps it.
+            let (lo, hi) = if mirror {
+                (flt(r, 13), flt(r, 14))
+            } else {
+                (-flt(r, 14), -flt(r, 13))
+            };
             je.set_attr("type", "hinge");
             je.children = vec![
-                Elem::leaf("HIGH_LIMIT", fmt(&[flt(r, 14).to_radians()])),
-                Elem::leaf("LOW_LIMIT", fmt(&[flt(r, 13).to_radians()])),
+                Elem::leaf("HIGH_LIMIT", fmt(&[hi.to_radians()])),
+                Elem::leaf("LOW_LIMIT", fmt(&[lo.to_radians()])),
                 Elem::leaf("HIGH_STIFFNESS", "1000".into()),
                 Elem::leaf("LOW_STIFFNESS", "1000".into()),
                 Elem::leaf("LIMITED", "1".into()),
@@ -773,6 +977,10 @@ fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     std::array::from_fn(|i| a[i] - b[i])
 }
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
 fn scl(a: [f64; 3], s: f64) -> [f64; 3] {
     a.map(|v| v * s)
 }
@@ -1221,6 +1429,126 @@ fn part_tm(sk: &Skel, b: usize, k: f64) -> String {
 
 /// One capsule body on bone `b` (to its child, or along its own offset for
 /// the last bone), jointed to `parent` with a loose cone.
+/// A ragdoll from the skeleton alone, for a port that neither its source
+/// game's ragdoll nor an installed one fits: a capsule on each main bone
+/// (no nubs, ends, fingers, toes, face, attach or helper bones, none shorter
+/// than 4% of the body) jointed to its nearest kept ancestor by a cone.
+/// Parts touch only the world. Keeps UT2004 from closing on death.
+pub fn auto_ragdoll(bones: &[PskBone], name: &str, mesh_scale: f64) -> Result<Fitted, String> {
+    let n = bones.len();
+    if n < 3 {
+        return Err("too few bones".into());
+    }
+    let sk = Skel::new(bones);
+    let k = ME_SCALE * mesh_scale;
+    let skip = |nm: &str| {
+        let l = nm.to_ascii_lowercase();
+        [
+            "nub", "end", "dummy", "finger", "thumb", "toe", "eye", "brow", "jaw", "chin", "lip",
+            "point", "weapon", "attach", "probe", "belt", "socket", "twist", "helper",
+        ]
+        .iter()
+        .any(|s| l.contains(s))
+    };
+    let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+    for t in &sk.world_t {
+        for i in 0..3 {
+            lo[i] = lo[i].min(t[i]);
+            hi[i] = hi[i].max(t[i]);
+        }
+    }
+    let size = len(sub(hi, lo)).max(1e-3);
+    // Each bone's segment: to its longest child, or (a leaf) 0.8 of its own.
+    let child_of: Vec<Option<usize>> = (0..n)
+        .map(|b| {
+            (1..n)
+                .filter(|&c| sk.parent[c] == b && c != b)
+                .max_by(|&x, &y| len(sk.local_t[x]).total_cmp(&len(sk.local_t[y])))
+        })
+        .collect();
+    let seg: Vec<f64> = (0..n)
+        .map(|b| match child_of[b] {
+            Some(c) => len(sk.local_t[c]),
+            None => 0.8 * len(sk.local_t[b]),
+        })
+        .collect();
+    let keep: Vec<bool> = (0..n)
+        .map(|b| !skip(&sk.names[b]) && seg[b] >= 0.04 * size)
+        .collect();
+    let kept_parent = |mut b: usize| -> Option<usize> {
+        while b != 0 {
+            b = sk.parent[b];
+            if keep[b] {
+                return Some(b);
+            }
+        }
+        None
+    };
+    let parts: Vec<usize> = (0..n).filter(|&b| keep[b]).collect();
+    if parts.len() < 3 {
+        return Err("fewer than 3 bones long enough for a body".into());
+    }
+    let root = parts[0];
+    let mut asset = Elem::new(
+        "ASSET",
+        &[
+            ("id", name),
+            ("graphic", &format!("{name}.psk")),
+            ("scale", &format!("{k:.7}")),
+            ("mass_scale", "1"),
+            ("length_scale", "1"),
+        ],
+    );
+    for &b in &parts {
+        let p = kept_parent(b).unwrap_or(root);
+        add_chain_body(
+            &mut asset,
+            &sk,
+            b,
+            if b == root { b } else { p },
+            child_of[b],
+            k,
+        );
+    }
+    // The first body is the root: no parent, no joint.
+    let rname = sk.names[root].to_ascii_lowercase();
+    asset
+        .children
+        .retain(|e| !(e.tag == "JOINT" && e.attr("id") == Some(rname.as_str())));
+    for e in asset.children.iter_mut() {
+        if e.tag == "PART" && e.attr("id") == Some(rname.as_str()) {
+            e.attrs.retain(|(a, _)| a != "parent");
+        }
+    }
+    for (i, &a) in parts.iter().enumerate() {
+        for &b in &parts[..i] {
+            let (n1, n2) = (
+                sk.names[a].to_ascii_lowercase(),
+                sk.names[b].to_ascii_lowercase(),
+            );
+            asset
+                .children
+                .push(Elem::new("NO_COLLISION", &[("part1", &n1), ("part2", &n2)]));
+        }
+    }
+    asset.children.sort_by_key(|e| match e.tag.as_str() {
+        "GEOMETRY" => 0,
+        "MODEL" => 1,
+        "PART" => 2,
+        "NO_COLLISION" => 3,
+        _ => 4,
+    });
+    Ok(Fitted {
+        notes: vec![format!(
+            "ragdoll: built from the skeleton ({} capsules, cone joints)",
+            parts.len()
+        )],
+        parts: parts.len(),
+        chain_parts: 0,
+        asset,
+    })
+}
+
 fn add_chain_body(
     asset: &mut Elem,
     sk: &Skel,
@@ -1476,5 +1804,30 @@ mod tests {
         assert!(a.children.iter().any(|c| c.tag == "NO_COLLISION"
             && c.attr("part1") == Some("b_cloth_1")
             && c.attr("part2") == Some("b_leg")));
+    }
+
+    #[test]
+    fn auto_ragdoll_skips_small_and_helper_bones() {
+        let bones = vec![
+            bone("Root", 0, [0.0, 0.0, 0.0]),
+            bone("Spine", 0, [0.0, 0.0, 40.0]),
+            bone("Head", 1, [0.0, 0.0, 40.0]),
+            bone("HeadNub", 2, [0.0, 0.0, 20.0]),
+            bone("LLeg", 0, [10.0, 0.0, -45.0]),
+            bone("LFoot", 4, [0.0, 0.0, -45.0]),
+            bone("LToe", 5, [5.0, 0.0, 0.0]),
+        ];
+        let f = auto_ragdoll(&bones, "T", 1.0).unwrap();
+        let parts: Vec<_> = f
+            .asset
+            .children
+            .iter()
+            .filter(|e| e.tag == "PART")
+            .map(|e| e.attr("id").unwrap().to_string())
+            .collect();
+        assert_eq!(parts, ["root", "spine", "head", "lleg"]);
+        // The root body has no parent and no joint; every other one has both.
+        let joints = f.asset.children.iter().filter(|e| e.tag == "JOINT").count();
+        assert_eq!(joints, 3);
     }
 }

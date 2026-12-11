@@ -49,6 +49,7 @@ pub fn run(
     no_auto_head: bool,
     name: Option<&str>,
     skins: &[PathBuf],
+    team_skins: Option<&Path>,
     anim_pkgs: &[PathBuf],
     ut2004: Option<&Path>,
     output: &Path,
@@ -97,6 +98,8 @@ pub fn run(
     opts.ut2004_root = ut2004_root.clone();
     opts.align_weapon_hold = !keep_source_grip;
     opts.team_search_paths = team_search_paths(source, skins);
+    opts.team_search_paths
+        .splice(0..0, team_skins.map(Path::to_path_buf));
     opts.voice = voice
         .map(unrealizer_core::ut2004_port::voice::VoiceSpec::load)
         .transpose()?;

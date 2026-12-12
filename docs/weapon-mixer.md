@@ -1,5 +1,7 @@
 # Weapon part mixer
 
+> **In testing.** This works on the files we've tried, but it hasn't been confirmed perfect. Check the results before you rely on them, and please [report problems](https://github.com/urpackage-org/Unrealizer/issues).
+
 Build a new weapon from parts of other weapons (the body of one, the barrel
 of another, a third one's stock) and pair it with any projectile, across the
 Unreal games Unrealizer reads. It is the weapon counterpart of the

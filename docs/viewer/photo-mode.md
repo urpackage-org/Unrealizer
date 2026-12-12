@@ -1,5 +1,7 @@
 # Photo Mode and `unrealizer render`
 
+> **In testing.** This works on the files we've tried, but it hasn't been confirmed perfect. Check the results before you rely on them, and please [report problems](https://github.com/urpackage-org/Unrealizer/issues).
+
 Showcase renders of anything the viewer opens: a pose, a framed shot, a
 styled backdrop, lighting, post effects and a title or logo, saved as a PNG
 up to 16384 px wide. The viewer's **📷 Photo** tab and the `render` command

@@ -1,5 +1,7 @@
 # Batch conversion and mod packages
 
+> **In testing.** This works on the files we've tried, but it hasn't been confirmed perfect. Check the results before you rely on them, and please [report problems](https://github.com/urpackage-org/Unrealizer/issues).
+
 `unrealizer batch` converts every package under a game install, a mod folder,
 or a single file, and writes `batch-report.json` saying what happened to each.
 

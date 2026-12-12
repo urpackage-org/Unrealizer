@@ -168,6 +168,8 @@ def main() -> int:
     a.out.mkdir(parents=True, exist_ok=True)
     (a.out / "lineup.json").write_text(json.dumps(rows, indent=1))
     md = ["# Unrealizer ports vs release packs", "",
+          "> **Still in testing.** These numbers come from automated checks on a small set of characters. "
+          "Ports can still have problems the checks don't catch.", "",
           "Each row is one porting-checklist item; status from `portcheck check`, one character per run.", ""]
     tally = {"port better": 0, "release better": 0, "same": 0}
     rank = {"fail": 0, "warn": 1, "review": 2, "pass": 3, "skip": 2, None: -1}

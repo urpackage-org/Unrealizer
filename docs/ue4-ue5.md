@@ -1,5 +1,7 @@
 # UE4 and UE5 games
 
+> **In testing.** This works on the files we've tried, but it hasn't been confirmed perfect. Check the results before you rely on them, and please [report problems](https://github.com/urpackage-org/Unrealizer/issues).
+
 Unrealizer reads cooked UE4 and UE5 games (UT4, and other UE4/UE5 titles) straight from
 their archives or loose `.uasset`/`.umap` files and converts meshes, animations,
 materials/textures, sounds, and map layouts across the CLI, 3D Print, Character Mixer,

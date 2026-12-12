@@ -1,5 +1,7 @@
 # Blender add-on
 
+> **In testing.** This works on the files we've tried, but it hasn't been confirmed perfect. Check the results before you rely on them, and please [report problems](https://github.com/urpackage-org/Unrealizer/issues).
+
 The add-on adds **File > Import > Unreal Package (Unrealizer)** to Blender. Pick a game file and it comes in with its skeleton, every animation as an action, and textures. Behind the scenes it runs the `unrealizer` command on the file and hands the result to Blender's own glTF importer.
 
 It needs Blender 4.2 or newer and the `unrealizer` command from an [Unrealizer install](install.md).

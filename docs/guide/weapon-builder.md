@@ -1,5 +1,7 @@
 # Weapon Builder
 
+> **In testing.** This works on the files we've tried, but it hasn't been confirmed perfect. Check the results before you rely on them, and please [report problems](https://github.com/urpackage-org/Unrealizer/issues).
+
 The Weapon Builder combines parts of different weapons (the body of one, the barrel of another, a third one's stock) and lets each fire mode shoot any projectile, with its own speed and damage. Weapons can come from UT99, UT2004, UT3, UT4 and UE5 games. You can save the result as a glTF, share it as a [recipe](recipes.md), or install it into UT2004 or a UE5 project.
 
 ## The parts of a weapon

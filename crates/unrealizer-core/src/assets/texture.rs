@@ -182,10 +182,12 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
     let mut used_comp_mips = false;
     // Some UE2-era UE1 packages (`v83/4`) store only 1-byte 1x1 stubs in the
     // uncompressed Mips array and hold all full-res DXT pixels in `CompMips`.
+    // Others (`v83/763`) keep a zero-filled full-size base mip there instead;
+    // it decodes to solid transparent black, so the pixels are in `CompMips`.
     if has_ue1_comp
         && raw_mips
             .iter()
-            .all(|(bytes, w, h)| bytes.len() <= 1 && *w <= 1 && *h <= 1)
+            .all(|(bytes, w, h)| (bytes.len() <= 1 && *w <= 1 && *h <= 1) || is_blank(bytes))
     {
         raw_mips = read_mip_array(&mut r, "compressed mip")?;
         used_comp_mips = true;
@@ -347,6 +349,11 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
     }
 
     Ok(texture)
+}
+
+/// A mip whose every byte is zero.
+fn is_blank(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| b == 0)
 }
 
 fn read_mip_array(r: &mut PkgReader<'_>, label: &str) -> Result<Vec<(Vec<u8>, u32, u32)>> {
@@ -863,6 +870,25 @@ mod tests {
 
     #[test]
     fn falls_back_to_ue1_comp_mips_when_normal_mips_are_1x1_stubs() {
+        let tex = read_ue1_comp_texture(1, vec![0x00]);
+        assert_eq!(tex.mips.len(), 1);
+        assert_eq!((tex.mips[0].width, tex.mips[0].height), (4, 4));
+    }
+
+    #[test]
+    fn falls_back_to_ue1_comp_mips_when_normal_mips_are_zero_filled() {
+        // A full-size base mip of zeros (8 bytes = one 4x4 DXT1 block).
+        let tex = read_ue1_comp_texture(4, vec![0x00; 8]);
+        assert_eq!(tex.mips.len(), 1);
+        assert_eq!(tex.mips[0].pixels[..4], [255, 255, 255, 255]);
+        // A base mip with pixels is kept.
+        let tex = read_ue1_comp_texture(4, vec![0x00, 0xF8, 0x00, 0xF8, 0, 0, 0, 0]);
+        assert_eq!(tex.mips[0].pixels[..4], [255, 0, 0, 255]);
+    }
+
+    /// A UE1 `v83` texture with `bHasComp`: one normal mip (`size` square,
+    /// `normal` bytes, DXT1) and one all-white 4x4 DXT1 compressed mip.
+    fn read_ue1_comp_texture(size: i32, normal: Vec<u8>) -> IrTexture {
         use crate::binary::BinaryWriter;
         use crate::package::{
             EngineGeneration, ExportEntry, ImportEntry, NameTableEntry, ObjectRef, Package,
@@ -879,6 +905,7 @@ mod tests {
             "Texture",
             "Engine",
             "Class",
+            "Format",
         ]
         .into_iter()
         .map(|n| NameTableEntry {
@@ -899,15 +926,18 @@ mod tests {
         w.write_u8(2); // CompFormat
         w.write_u8(PROP_BYTE); // ByteProperty (size 1)
         w.write_u8(crate::codecs::texture::TEXF_DXT1);
+        w.write_u8(6); // Format
+        w.write_u8(PROP_BYTE);
+        w.write_u8(crate::codecs::texture::TEXF_DXT1);
         w.write_u8(0); // None
 
-        // Normal Mips: 1 stub 1x1 mip with 1 byte
+        // Normal Mips: one mip
         w.write_u8(1);
         w.write_i32(0); // lazy skip
-        w.write_u8(1);
-        w.write_u8(0x00);
-        w.write_i32(1);
-        w.write_i32(1);
+        w.write_u8(normal.len() as u8);
+        w.write_bytes(&normal);
+        w.write_i32(size);
+        w.write_i32(size);
         w.write_u8(0);
         w.write_u8(0);
 
@@ -915,7 +945,7 @@ mod tests {
         w.write_u8(1);
         w.write_i32(0);
         w.write_u8(8);
-        w.write_bytes(&[0xFFu8; 8]);
+        w.write_bytes(&[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]);
         w.write_i32(4);
         w.write_i32(4);
         w.write_u8(2);
@@ -932,8 +962,6 @@ mod tests {
             serial_size: bytes.len() as i64,
             serial_offset: 0,
         }];
-        let tex = read_texture_export(&pkg, &pkg.exports[0], &bytes).unwrap();
-        assert_eq!(tex.mips.len(), 1);
-        assert_eq!((tex.mips[0].width, tex.mips[0].height), (4, 4));
+        read_texture_export(&pkg, &pkg.exports[0], &bytes).unwrap()
     }
 }

@@ -57,7 +57,7 @@ pub fn read_import_table(
                     read_compact_index(r)
                 }
             };
-            // Early UE1 (`version < 54`, e.g. Unreal 0.88/0.99 v35..v42) stores
+            // Early UE1 (`version < 54`, e.g. v35..v42) stores
             // 4 compact-index FNames (ClassPackage, ClassName, PackageName,
             // ObjectName) with no int32 PackageIndex; v54+ (e.g. Unreal v200
             // FireEffect13.utx) uses int32 PackageIndex.

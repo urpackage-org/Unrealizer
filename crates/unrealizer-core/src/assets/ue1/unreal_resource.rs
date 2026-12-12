@@ -4,7 +4,7 @@
 //! demos and editor betas), which predates the "Unrealfile" and the package.
 //!
 //! Layout, read back to front (every field checked against the real files;
-//! the 0.82 source's `UnResTyp.h` is a later, wider relative):
+//! the later `v35` resource type table is a wider relative):
 //!
 //! ```text
 //! "Unreal Resource\0"
@@ -61,8 +61,8 @@ pub const RES_PALETTE: u8 = 7;
 pub const RES_MESH: u8 = 14;
 pub const RES_MESH_MAP: u8 = 32;
 
-/// Name of a resource type number. 1-35 are the 0.82 source's
-/// `EResourceType` (the numbers did not move); 15 is `SVECTORS` in the
+/// Name of a resource type number. 1-35 match the later
+/// `v35` `EResourceType` table (the numbers did not move); 15 is `SVECTORS` in the
 /// September 1995 executable.
 pub fn type_name(type_id: u8) -> &'static str {
     match type_id {

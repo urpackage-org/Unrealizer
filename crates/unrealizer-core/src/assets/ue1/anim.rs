@@ -10,7 +10,7 @@ use crate::ir::{IrAnimNotify, IrAnimSequence, IrBoneTrack, IrSkeleton};
 use crate::package::primitives::FVector;
 use crate::package::{ExportEntry, Package};
 
-use super::mesh::is_u2_2000_anim_seq;
+use super::mesh::is_ue1_extra_ci_anim_seq;
 use super::{ensure_count, read_fname_text, skip_property_list};
 
 struct RawNamedBone {
@@ -174,20 +174,20 @@ fn read_anim_seqs(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<RawAnimSeq
         r.remaining(),
         16,
     ));
-    let extra_group_ci = is_u2_2000_anim_seq(pkg);
-    let e3a_extra = pkg.header.generation == crate::package::EngineGeneration::Ue1
+    let extra_group_ci = is_ue1_extra_ci_anim_seq(pkg);
+    let lic635_extra = pkg.header.generation == crate::package::EngineGeneration::Ue1
         && pkg.header.version == 83
         && pkg.header.licensee_version >= 635;
     for _ in 0..count {
         let name = read_fname_text(r, pkg)?;
         let _group = read_fname_text(r, pkg)?; // UE1 stores a single group FName
-        if e3a_extra {
-            // Legend U2 E3A (`v83/635+`) writes 5 extra FName compact indices after Group.
+        if lic635_extra {
+            // UE1 v83 licensee 635+ packages writes 5 extra FName compact indices after Group.
             for _ in 0..5 {
                 let _extra = r.read_compact_index()?;
             }
         } else if extra_group_ci {
-            // Legend Unreal II 2000 (`v68/7+`, `v69/15+`) writes one extra FName compact index.
+            // UE1 packages (`v68/7+`, `v69/15+`) writes one extra FName compact index.
             let _orig_name = r.read_compact_index()?;
         }
         let start_frame = r.read_i32()?;
@@ -370,7 +370,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_u2_2000_anim_seqs_with_extra_name_ci() {
+    fn reads_ue1_extra_ci_anim_seqs_with_extra_name_ci() {
         let mut pkg = Package::parse(&crate::package::build_minimal_ue1_package()).unwrap();
         pkg.header.generation = crate::package::EngineGeneration::Ue1;
         pkg.header.version = 69;
@@ -399,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_u2_e3a_anim_seqs_with_five_extra_name_cis() {
+    fn reads_ue1_lic635_anim_seqs_with_five_extra_name_cis() {
         let mut pkg = Package::parse(&crate::package::build_minimal_ue1_package()).unwrap();
         pkg.header.generation = crate::package::EngineGeneration::Ue1;
         pkg.header.version = 83;

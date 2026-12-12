@@ -396,8 +396,8 @@ pub fn is_ue1_legacy_uobject(pkg: &Package) -> bool {
 }
 
 /// True when every export carries the early `FStateFrame` whether or not
-/// `RF_HasStack` is set: Unreal 1998 v200 `UObject::Serialize` reads it when
-/// `(Flags & RF_HasStack) || Ar.Ver() < 47` (March 1998 `UnrealI.u` is `v45`).
+/// `RF_HasStack` is set: UE1 v200 `UObject::Serialize` reads it when
+/// `(Flags & RF_HasStack) || Ar.Ver() < 47` (`v45` packages are affected).
 fn has_ue1_unconditional_state_frame(pkg: &Package) -> bool {
     pkg.header.generation == EngineGeneration::Ue1 && pkg.header.version < 47
 }
@@ -411,7 +411,7 @@ pub fn has_ue1_post_none_parent_group(pkg: &Package) -> bool {
 
 /// True when the package writes the 8-byte `UDatabase` `(Num, Max)` header
 /// at the start of every export before `FStateFrame` (UE1 `version < 40`,
-/// e.g. Unreal 0.88 `v35` and `v37`).
+/// e.g. `v35` and `v37`).
 pub fn is_ue1_early_udatabase(pkg: &Package) -> bool {
     pkg.header.generation == EngineGeneration::Ue1 && pkg.header.version < 40
 }

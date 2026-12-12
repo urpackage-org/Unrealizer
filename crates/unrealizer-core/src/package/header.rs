@@ -193,8 +193,8 @@ impl PackageHeader {
 
 impl PackageHeader {
     /// Unreal Championship 2 (Xbox, package versions 145-151, licensee 0/1)
-    /// and early UE3 prototype packages (`v180..=240`, licensee 0, e.g.
-    /// Warfare v469 / Nov 2004 UE3 v186) dropped compact indices: table
+    /// and early UE3 packages (`v180..=240`, licensee 0, e.g. v186)
+    /// dropped compact indices: table
     /// counts, FName indices and FString lengths are plain int32.
     pub fn uses_int32_indices(&self) -> bool {
         (self.generation == EngineGeneration::Ue2
@@ -203,7 +203,7 @@ impl PackageHeader {
             || self.is_early_ue3_proto()
     }
 
-    /// Early Unreal Engine 3 / Unreal Warfare prototype packages routed to
+    /// Early Unreal Engine 3 packages routed to
     /// `EngineGeneration::Ue2` by `version < 241` (`v180..=194`, licensee 0,
     /// e.g. `LE v186/0`; `v195+` switches name/export flags to 64-bit).
     pub fn is_early_ue3_proto(&self) -> bool {
@@ -235,7 +235,7 @@ impl PackageHeader {
             && matches!(self.licensee_version, 28..=30)
     }
 
-    /// Unreal II: The Awakening (version 110, Legend licensees 1331, 1585, 2481, 2609).
+    /// Unreal II: The Awakening (version 110, licensees 1331, 1585, 2481, 2609).
     pub fn is_unreal2(&self) -> bool {
         self.generation == EngineGeneration::Ue2
             && self.version == 110

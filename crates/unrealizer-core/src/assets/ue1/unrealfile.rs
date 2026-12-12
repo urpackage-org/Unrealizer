@@ -3,13 +3,13 @@
 //! `Mesh` and `Texture` objects of the 1997 alpha "Unrealfile" container
 //! (`package::unrealfile`). A mesh is a small header object pointing at one
 //! database object per array (`MeshVerts`, `MeshTris`, `MeshAnimSeqs`, an
-//! `Array` of 16 texture slots, ...); the records are the ones Unreal 0.88
-//! (`v35`) later inlined into the mesh export, so the result is the same
+//! `Array` of 16 texture slots, ...); the records are the ones `v35`
+//! packages later inlined into the mesh export, so the result is the same
 //! [`MeshBase`] the package reader builds.
 //!
-//! Field order: 0.86 source `UnMesh.h` `UMesh::SerializeHeader` and `UnObj.h`
-//! `UTexture::SerializeHeader`. The headers grew between builds without a
-//! reliable file-version bump (0.874d ships a `v25` `SBase.utx` with the
+//! Field order was worked out from the alpha package files. The mesh and
+//! texture headers grew between builds without a
+//! reliable file-version bump (a `v25` `SBase.utx` ships with the
 //! `v27`/`v30` headers), so the layout is picked by header size and the
 //! fields are read from the end of the header, where they never moved.
 
@@ -59,8 +59,8 @@ pub(super) fn read_mesh_base(pkg: &Package, export: &ExportEntry, data: &[u8]) -
     let header = object.header(data)?;
     // From `Verts` to the end: 8 object refs, FrameVerts, AnimFrames,
     // AndFlags, OrFlags, Scale, Origin, RotOrigin, CurPoly, CurVertex.
-    // `FRotation` is 3 x u16 in 0.864v - 0.866q and 3 x i32 from the July
-    // 1997 0.86 source on (149-byte header, `FIN1.unr`).
+    // `FRotation` is 3 x u16 in the earliest files and 3 x i32 from the later
+    // v23+ files on (149-byte header, `FIN1.unr`).
     let (tail, wide_rotation) = match header.len() {
         143 => (86, false),
         149 | 151 | 169 => (92, true),
@@ -151,8 +151,8 @@ pub(crate) fn read_texture(export: &ExportEntry, data: &[u8]) -> Result<IrTextur
     let file = Unrealfile::parse(data)?;
     let object = file.export_object(export)?;
     let header = object.header(data)?;
-    // The palette reference follows `Num, Max` (0.864v - 0.866q) or the four
-    // sub-texture references added after them (July 1997 0.86 source on).
+    // The palette reference follows `Num, Max` (earliest files) or the four
+    // sub-texture references added after them (later files).
     let palette_at = match header.len() {
         138 => 24,
         154 => 40,
@@ -187,8 +187,8 @@ pub(crate) fn read_texture(export: &ExportEntry, data: &[u8]) -> Result<IrTextur
         .collect();
     palette.resize(256, [0, 0, 0, 255]);
 
-    // Mips are stored largest-first in 0.871d and smallest-first before and
-    // after it; the offset table covers both.
+    // Mips are stored largest-first in `v25` files and smallest-first before and
+    // after them; the offset table covers both.
     let pixels = object.data(data)?;
     let mut texture = IrTexture::new(export.object_name.clone());
     for level in 0..MAX_MIPS {

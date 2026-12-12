@@ -97,7 +97,7 @@ pub(super) fn parse_skeletal_mesh(
     mesh.materials = materials;
     mesh.skeleton = build_skeleton(bones)?;
     if pkg.header.is_early_ue3_proto() {
-        // v469 still draws through `Origin`/`RotOrigin` like UE2 (the ActorX
+        // Early UE3 still draws through `Origin`/`RotOrigin` like UE2 (the ActorX
         // meshes lie on their back with roll/pitch set): keep it so views
         // and exports stand the model up.
         mesh.legacy_placement = Some(crate::ir::mesh::LegacyMeshPlacement {

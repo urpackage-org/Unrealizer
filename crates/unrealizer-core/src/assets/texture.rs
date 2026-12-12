@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! UE1/UE2 `UTexture` deserialization (UEViewer `UnTexture2.cpp`
-//! `UTexture::Serialize`, OldUnreal `UnTex.h` `FMipmap`).
+//! `UTexture::Serialize`, `FMipmap`).
 //!
 //! Both generations serialize a texture export as a script-property tag list
 //! followed by the native mip array; the only structural difference is that
@@ -180,7 +180,7 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
     let mut raw_mips = read_mip_array(&mut r, "mip")?;
     let has_ue1_comp = props.b_has_comp && pkg.header.generation == EngineGeneration::Ue1;
     let mut used_comp_mips = false;
-    // Some UE2-era UE1 builds (`v83/4` UTX 763) store only 1-byte 1x1 stubs in the
+    // Some UE2-era UE1 packages (`v83/4`) store only 1-byte 1x1 stubs in the
     // uncompressed Mips array and hold all full-res DXT pixels in `CompMips`.
     if has_ue1_comp
         && raw_mips
@@ -291,7 +291,7 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
 
         for (indices, width, height) in raw_mips.into_iter().skip(first_full) {
             // Trailing tiny mips (e.g. 2x1 or 1x1 on DXT textures) are sometimes
-            // stored empty (UT2004) or truncated to 1 byte (UE2 prototypes like UTX 763);
+            // stored empty (UT2004) or truncated to 1 byte (UE2-era v83-94 licensee 4-14 packages);
             // skip them once a full mip has already been decoded.
             if indices.is_empty() {
                 continue;

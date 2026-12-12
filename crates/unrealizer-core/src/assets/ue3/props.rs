@@ -84,8 +84,8 @@ pub fn read_tag(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Option<PropTag>>
     }))
 }
 
-/// Early UE3 (`v180..=194`, the Nov 2004 v469 source drop) still writes the
-/// UE2 `FPropertyTag` (`UnClass.cpp`): name, an info byte (type in bits 0-3,
+/// Early UE3 (`v180..=194`) still writes the
+/// UE2 `FPropertyTag`: name, an info byte (type in bits 0-3,
 /// size class in bits 4-6, array flag / bool value in bit 7), the struct
 /// name for structs, then an optional size and a packed array index. The
 /// payloads themselves already use UE3 rules (int32 array counts, tagged

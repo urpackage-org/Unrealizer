@@ -1018,7 +1018,7 @@ mod tests {
 
         let data = w.into_bytes();
         let mut header = dummy_header();
-        header.version = 537; // Gears of War 2 Xbox 360
+        header.version = 537; // UE3 Xbox 360
         let package = Package {
             header,
             names: ns,

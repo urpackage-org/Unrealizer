@@ -125,7 +125,7 @@ RAGDOLLS = {
 
 
 def uc1_ka() -> Path:
-    """UC1's Human.ka, extracted once from the Xbox disc archive on the NAS."""
+    """UC1's Human.ka, extracted once from your own UC1 Xbox disc."""
     if not UC1_KA.is_file():
         UC1_KA.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["7z", "e", "-y", f"-o{UC1_KA.parent}", str(UC1_KA_ARCHIVE), "*/Human.ka"],

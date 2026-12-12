@@ -42,9 +42,9 @@ UE1 has no static meshes; its decorations are vertex meshes and convert as chara
 
 **UT3.** Characters are `CH_*.upk` and weapons `WP_*.upk` under `UTGame/CookedPC`. Normal maps and glow are read. Textures whose biggest sizes are stored in shared `.tfc` files come out smaller or are reported. UT3's script source isn't shipped; use Epic's released source for the UnrealScript editor.
 
-**Unreal Championship 2 and console versions.** Extract the files from your own disc first; Unrealizer reads the extracted packages (`.xxx` for UT3 and Gears of War Xbox 360, `.umd` for UT99 PS2). UC2 characters, gibs, effects, and small pickups pick up their default skins automatically when the game's texture folder is present.
+**Unreal Championship 2 and console versions.** Extract the files from your own disc first; Unrealizer reads the extracted packages (`.xxx` for UT3 and other UE3 Xbox 360 games, `.umd` for UT99 PS2). UC2 characters, gibs, effects, and small pickups pick up their default skins automatically when the game's texture folder is present.
 
-**Prototypes and pre-release builds.** Unrealizer also opens early prototype packages, including Unreal 0.98, the Feb 1998 beta (`v35` to `v42`, `v55`), UTX build 763, Unreal II 2000 and E3A, UT2003 build 927, Unreal Warfare, and Gears of War 1, 2, 3, and Judgment Xbox 360 `.xxx` files.
+**Pre-release package versions (in testing).** Unrealizer also opens some early package versions: UE1 `v23` to `v55`, UE1-layout `v69` to `v94`, UE2 `v100` to `v194`, and more UE3 PC and Xbox 360 `.xxx` versions from `v373`.
 
 ## UE4 and UE5 games
 

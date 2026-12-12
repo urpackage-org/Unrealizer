@@ -12,6 +12,7 @@ pub mod eca;
 mod lod_mesh;
 pub mod loose_model;
 mod mesh;
+pub mod unreal_resource;
 mod vertex_mesh;
 
 // UE1/UE2 share the `UTexture` reader (the format-code mapping and the
@@ -20,7 +21,7 @@ pub use crate::assets::texture::{
     read_all_textures, read_texture, read_texture_export, texture_format,
 };
 pub use lod_mesh::{find_vertex_mesh, read_vertex_mesh_export, VERTEX_MESH_CLASSES};
-pub use loose_model::{is_loose_model_path, load_loose_model, LooseModel};
+pub use loose_model::{is_loose_model_path, load_loose_asset, load_loose_model, LooseModel};
 pub use vertex_mesh::read_vertex_mesh;
 
 pub(super) use crate::assets::common::{

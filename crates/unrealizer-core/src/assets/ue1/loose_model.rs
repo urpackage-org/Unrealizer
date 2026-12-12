@@ -225,7 +225,7 @@ fn base_name(path: &str) -> &str {
 }
 
 /// Case-insensitive lookup of `name` in `dir`.
-fn find_ci(dir: &Path, name: &str) -> Option<PathBuf> {
+pub(super) fn find_ci(dir: &Path, name: &str) -> Option<PathBuf> {
     let dir = if dir.as_os_str().is_empty() {
         Path::new(".")
     } else {
@@ -353,7 +353,8 @@ pub fn animation_path(data_path: &Path) -> Option<PathBuf> {
     has_underscore_d.map(|base| data_path.with_file_name(format!("{base}_a.3d")))
 }
 
-/// Whether `path` is an import script (`.mac`) or a `.3d` this module opens.
+/// Whether `path` is an import script (`.mac`), a `.3d` this module opens, or
+/// a 1995 "Unreal Resource" file.
 pub fn is_loose_model_path(path: &Path) -> bool {
     match path
         .extension()
@@ -363,7 +364,7 @@ pub fn is_loose_model_path(path: &Path) -> bool {
     {
         Some("mac") => true,
         Some("3d") => pair_paths(path).is_some(),
-        _ => false,
+        _ => super::unreal_resource::is_unreal_resource_path(path),
     }
 }
 
@@ -519,7 +520,7 @@ fn load_skin(script_dir: &Path, script: &ImportScript, name: &str) -> Option<IrT
 /// Bake the script's placement into the mesh, as the engine draws it and as
 /// the package reader does: `RotOrigin * ((v - MeshOrigin) * MeshScale)` on
 /// the raw packed integers. Triangles are re-wound like the package reader's.
-fn place(mesh: &mut IrSkeletalMesh, sm: &ScriptMesh) {
+pub(super) fn place(mesh: &mut IrSkeletalMesh, sm: &ScriptMesh) {
     let axes = rotator_axes(sm.rotation[0], sm.rotation[1], sm.rotation[2]);
     let scale = sm.scale.unwrap_or([1.0; 3]);
     // `read_vertex_mesh` positions are the packed integers over (8, 8, 4).
@@ -572,6 +573,15 @@ fn place(mesh: &mut IrSkeletalMesh, sm: &ScriptMesh) {
 
 /// Open a loose model from a `.3d` file (either half) or an import script.
 pub fn load_loose_model(path: &Path) -> Result<LooseModel> {
+    load_loose_asset(path, None)
+}
+
+/// [`load_loose_model`], naming the mesh wanted from a 1995 "Unreal Resource"
+/// file (which holds several).
+pub fn load_loose_asset(path: &Path, asset: Option<&str>) -> Result<LooseModel> {
+    if super::unreal_resource::is_unreal_resource_path(path) {
+        return super::unreal_resource::load_resource_model(path, asset);
+    }
     let is_script = path
         .extension()
         .and_then(|e| e.to_str())

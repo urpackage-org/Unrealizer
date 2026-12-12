@@ -35,6 +35,7 @@ cargo run -p unrealizer-cli -- convert <pkg> --asset <StaticMesh> --to gltf -o <
 cargo run -p unrealizer-cli -- convert <pkg> --asset <StaticMesh> --to ut2004 -o <UT2004>   # ASE + TGA + #exec script for ucc make
 cargo run -p unrealizer-cli -- convert <Map.unr> --to gltf [--search <dir>] -o <out-dir>  # UT99 map -> glTF scene + map.json
 cargo run -p unrealizer-cli -- convert <X.mac|DATAnn.3d|X_d.3d> --to gltf -o <out-dir>   # Loose UE1 vertex mesh (1995-98 dev files): import script gives names, moves and PCX skins; also render/scan/viewer
+cargo run -p unrealizer-cli -- convert <1995 UNREAL.UNR> --asset <Dragon> --to gltf -o <out-dir>   # 1995 "Unreal Resource" tech-demo file: models + skins; also list/info/scan/render/export-texture
 cargo run -p unrealizer-cli -- export-sound <pkg> [obj] -o out.wav  # Sound/Music (UE1-5) -> WAV/OGG/module; --all -o <dir>, --wav
 cargo run -p unrealizer-cli -- pack-sound <a.wav b.ogg> --to ut99|ut2004 -o Pkg.uax  # WAV/OGG -> .uax
 cargo run -p unrealizer-cli -- mix <recipe.json> -o <out-dir> [--install <dir>]  # Character part mixer (docs/character-mixer.md); weapon recipes: docs/weapon-mixer.md

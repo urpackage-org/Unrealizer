@@ -815,7 +815,7 @@ fn run_gltf_loose_model(
     use unrealizer_core::ir::closure::CharacterSource;
     use unrealizer_core::ir::{CharacterClosure, IrCharacter};
 
-    let model = unrealizer_core::assets::ue1::load_loose_model(source)
+    let model = unrealizer_core::assets::ue1::load_loose_asset(source, asset)
         .with_context(|| format!("failed to open UE1 vertex mesh {}", source.display()))?;
     let abs = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let mut character = IrCharacter::new(model.mesh.name.clone());

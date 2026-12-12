@@ -696,6 +696,8 @@ pub enum FileKind {
     Karma,
     /// UE1 vertex mesh pair (`_d.3d` / `_a.3d`).
     Vertex3d,
+    /// 1995 "Unreal Resource" container (tech-demo `.UNR`).
+    UnrealResource,
     /// ActorX skeletal mesh (`.psk`).
     Psk,
     /// ActorX skeletal animation archive (`.psa`).
@@ -720,6 +722,9 @@ pub fn sniff_bytes(head: &[u8], tail: &[u8], path: &Path) -> FileKind {
     }
     if head.starts_with(b"LGEM") {
         return FileKind::Golem;
+    }
+    if crate::assets::ue1::unreal_resource::is_unreal_resource(head) {
+        return FileKind::UnrealResource;
     }
     if crate::codecs::texture::pvr::is_pvr(head) {
         return FileKind::Pvr;

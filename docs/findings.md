@@ -1223,3 +1223,74 @@ Mesh-bearing pre-release packages on the NAS archive (`unpacked-installers/01-un
 - **Name collisions**: 0.88 packages give a Class, Mesh, Palette and Texture the same name
   (`Krall`, `BigMan1`). `Package::texture_by_name` now prefers an export whose class ends in
   `Texture`, so mesh skins resolve to the texture, not the palette or class.
+
+## 1995 "Unreal Resource" container: the monster tech demo models (2026-12-11)
+
+The Sept-Dec 1995 demos and editor betas save `.UNR` files that begin and end with the text
+`Unreal Resource\0`. It is neither a `0x9E2A83C1` package nor the 1997 `Unrealfile` (that one
+is header-first with length-prefixed names; this one is trailer-first with 16-byte names, so
+the two share nothing but the idea). The 0.82 source (`UnResTyp.h`, `RES_FILE_VERSION 9`,
+tag `Unreal Resource\x1A`) is a wider descendant: same section markers and type numbers,
+`DWORD` counts and a bigger trailer. Every 1995 file is version 1. Reader:
+`assets/ue1/unreal_resource.rs`.
+
+**What each 1995 build holds** (`prototype-unpack-2026-12-11/` on the NAS):
+
+| Build | File | Resources | Models | Rest |
+|---|---|---|---|---|
+| Monster tech demo (1995-09-27) | `UNREAL.UNR` | 102 | **Dragon, Woman, Gargoyle, Wizard** (+ mesh maps `RedDragon`, `PWoman`, `Gargoyle`, `JWizard`, 7 skins) | level `TestLev`, 10 classes (`Root`, `Camera`, `Pawn`, `Light`, `Player`, `Monster`, `Woman`, `Dragon`, `Gargoyle`, `Wizard`), 8 other textures |
+| | `GRAPHICS.UNR` | 19 | none | `Default` palette, 9 textures (editor icons, 3 font sheets), 3 fonts, 5 lookup buffers |
+| Editor pre-alpha (1995-11-23) | `UNREAL.UNR`, `BIGLEVEL.UNR` | 196 each | none | one level, 3 classes, 8 textures |
+| | `GRAPHICS.UNR` | 21 | none | palette, 10 textures, 4 fonts |
+| Dec 5 1995 demo (carved from the installer) | 4 level files | 150-378 | none | one level each, 3 classes, 20-29 textures |
+| | graphics file | 21 | none | same as November's |
+
+The November build ships `DRAGON.MAC`, `WOMAN.MAC`, `GARG.MAC`, `WIZARD.MAC`, but not the
+`\UNREAL\MODELS\*.3D` and `.PCX` files they import, so the September demo is the only 1995
+build with the creatures in it. Those macros match the September binary field for field
+(origins, `YAW=64`, scales, texture slots), which is how the layout below was confirmed.
+
+**Layout** (all little-endian; back to front):
+
+- File: `"Unreal Resource\0"`, `[REFERENCED NAMES]` (`char[16]` + `u16` each),
+  `[IMPORTED RESOURCES]`, `[EXPORTED RESOURCE DATA]` (blobs), `[EXPORTED RESOURCE HEADERS]`
+  (type-specific headers, back to back in table order), `[EXPORTED RESOURCE TABLE]`,
+  `[SUMMARY]` + 72-byte trailer.
+- Trailer: `u16 version (1), resources, imports, names; u32 names_offset, imports_offset,
+  headers_offset, table_offset; 32 zero bytes; "Unreal Resource\0"`.
+- Table entry, 54 bytes: `char name[16]; u16 index; u8 type; u8 0xFF; 6 zero; u32 header_size;
+  8 zero; u32 data_offset; u32 data_size; 8 zero`. Resources refer to each other by `index`.
+- Type numbers are the 0.82 `EResourceType` (5 Texture, 6 Font, 7 Palette, 10 Class, 14 Mesh,
+  17 BspNodes, 20 Polys, 21 Model, 22 Level, 32 MeshMap ...); 15, gone by 0.82, is the
+  integer vector list (`SVECTORS` in the September exe, next to `FVECTORS` = 16).
+- **Texture**, 68-byte header: `u16 width, height`, rest unused here. Data is
+  `width * height` palette indices; no mips and no palette of its own. All textures use the
+  one `Default` palette in `GRAPHICS.UNR` (256 x `r, g, b, 0`; `PCX ... REMAP=ON` remapped
+  skins to it at import), so the reader takes the palette from the file itself or from the
+  `GRAPHICS.UNR` beside it, and falls back to greys.
+- **Mesh**, 122-byte header: `u16 tris, max_tris, verts, max_verts, frames, max_frames, seqs,
+  max_seqs (96)`; 8 zero; `i32 origin[3]`; `u16 pitch, yaw, roll`; `i16 bound[8]` (min xyz 0,
+  max xyz 0, raw packed units); 64 unused (uninitialised in Wizard). Data:
+  `max_tris` x 16-byte triangle (identical to the `.3d` polygon: `u16 v[3], u8 type, u8 color,
+  u8 uv[3][2], u8 texture, u8 flags`), then `max_frames * max_verts` x `u32` packed
+  X11/Y11/Z10, then one 16-byte bound per frame, then `max_seqs` x 40 bytes
+  (`u16 number, start, frames, rate`, 32 unused). So a mesh is the `.3d` pair plus the import
+  script baked in, and is read by rebuilding the pair in memory.
+- **MeshMap**, 24-byte header: `u16 mesh index, u16 slots (16), u16 0xFFFF, u16 0,
+  f32 scale[3], u32 0`; data `u16 texture index[16]` (`0xFFFF` empty). Scale and skins live
+  here, origin and rotation in the mesh; placement is the usual
+  `RotOrigin * ((raw - Origin) * Scale)`.
+- Sequences have numbers, not names (the name table holds only `Untitled`): 1 = frames 0-15,
+  2 = frames 16-31, which November's macros call `Walk` and `Fly`. They cover 32 of the
+  Dragon's 135 frames, so the reader adds an `All` sequence over every frame.
+- Triangle `type` 1 (flat, texture slot 0, `color` set: 42 on the Wizard, 6 on the Dragon)
+  has no skin and renders plain; `color` on textured triangles is a modeller's group number,
+  not a palette index.
+- Type 3 is masked (claws, teeth, wing edges, hair). Measured over the skins: type 3
+  triangles sample the background fill 7-34% of the time, type 0 about 3% or less. The fill is
+  palette index 0 (black) on some skins and the palette's reserved bright-cyan run 240-245
+  on others, so the reader clears both, only for type 3 triangles (they get their own
+  material slot). Which index the 1995 renderer keyed on is not known; this is inferred.
+
+Not read: the level (`Level`/`Model`/`BspNodes`/`Polys` ...), classes, fonts and buffers are
+listed only.

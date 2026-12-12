@@ -497,18 +497,18 @@ mod tests {
         assert_eq!(default_skin_name("Other", 0), None);
     }
 
-    const PROTO_SYSTEM: &str = "UNREAL/prototype-unpack-2026-12-11/utx-build-763/UTX-Build/System";
-
-    /// Every player body in the real build reads as a humanoid with sane
-    /// skinning, and its animation set maps onto it (skips when the NAS
-    /// sample is not mounted).
+    /// Every player body in the real sample reads as a humanoid with sane
+    /// skinning, and its animation set maps onto it (skips when the private
+    /// archive map has no samples).
     #[test]
-    fn reads_real_build_763_player_bodies() {
-        let Some(system) = crate::test_support::archive_path(PROTO_SYSTEM) else {
+    fn reads_real_ue2_v94_player_bodies() {
+        let (Some(path), Some(anims)) = (
+            crate::test_support::archive_sample("ue2-v94/players"),
+            crate::test_support::archive_sample("ue2-v94/player-anims"),
+        ) else {
             return;
         };
-        let path = system.join("XPlayers_rc.u");
-        let anims = system.join("XPlayerAnims_rc.u");
+        let (path, anims) = (path.path, anims.path);
         let (Ok(data), Ok(anim_data)) = (std::fs::read(&path), std::fs::read(&anims)) else {
             return;
         };

@@ -123,9 +123,8 @@ impl Package {
     }
 
     /// True when this package matches a verified big-endian Xbox 360 UE3 title
-    /// allowlist (Gears of War 1 `v373..=374`, UT3 `v514`, Gears of War 2
-    /// `v533..=575`, Gears of War 3 `v689/10` and `v719..=828`, Gears of War:
-    /// Judgment `v845..=846`), avoiding PS3 packages (`v512` and intermediate
+    /// allowlist (`v373..=374`, `v514`, `v533..=575`, `v689/10`,
+    /// `v719..=828` and `v845..=846`), avoiding PS3 packages (`v512` and intermediate
     /// versions) whose linear textures would be mis-untiled.
     pub fn is_xbox360_ue3(&self) -> bool {
         self.reverse_bytes
@@ -161,7 +160,7 @@ impl Package {
     }
 
     /// Reconstructs a flat, uncompressed UE3 package buffer when `data` is
-    /// wrapped in a whole-file `FCompressedChunkHeader` stream (Gears 2/3/Judgment
+    /// wrapped in a whole-file `FCompressedChunkHeader` stream (later
     /// Xbox 360 `Core.xxx`/`Engine.xxx`/`Startup.xxx` appearing as `BE v0/2`)
     /// or stored with `PKG_StoreCompressed` and non-empty `compressed_chunks`.
     /// Uncompressed or non-UE3 packages are returned unchanged without copying.
@@ -315,7 +314,7 @@ impl Package {
     /// with the raw package bytes.
     pub fn texture_by_name(&self, name: &str, raw: &[u8]) -> Result<crate::ir::texture::IrTexture> {
         let named = |e: &ExportEntry| e.object_name.eq_ignore_ascii_case(name);
-        // One name can cover several classes (Unreal 0.88 has a Class, Mesh,
+        // One name can cover several classes (`v35` has a Class, Mesh,
         // Texture and Palette all named `Krall`): prefer the texture.
         let idx = self
             .exports
@@ -839,7 +838,7 @@ pub(crate) mod tests {
 
         let mut wrapped = Vec::new();
         wrapped.extend_from_slice(&PACKAGE_FILE_TAG.to_le_bytes());
-        wrapped.extend_from_slice(&PACKAGE_FILE_TAG.to_le_bytes()); // Gears 1 Xbox 360 double tag
+        wrapped.extend_from_slice(&PACKAGE_FILE_TAG.to_le_bytes()); // Xbox 360 double tag
         wrapped.extend_from_slice(&(zbytes.len() as i32).to_le_bytes());
         wrapped.extend_from_slice(&(inner.len() as i32).to_le_bytes());
         wrapped.extend_from_slice(&(zbytes.len() as i32).to_le_bytes());

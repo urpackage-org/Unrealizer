@@ -131,9 +131,9 @@ fn read_frames(anim: &[u8], vertex_count: usize) -> Result<Vec<Vec<[f32; 3]>>> {
         return Ok(Vec::new());
     }
     // Frame size is at least `vertex_count * stride` (4 = Unreal packed,
-    // 8 = Ion Storm int16); early builds like 0864v pad frames up to a power-of-2
+    // 8 = Ion Storm int16); early packages pad frames up to a power-of-2
     // boundary (e.g. 254 * 4 = 1016 padded to 1024).
-    // Some May-1997 alpha files (queen, pupae, heart) write `vertex_count * 3`
+    // Some pre-v35 Unrealfile-container files (queen, pupae, heart) write `vertex_count * 3`
     // as the frame size but still store 4 bytes per vertex: trust the payload.
     let (stride, frame_pad) = if frame_size == vertex_count * 3
         && r.remaining() == frame_count * vertex_count * 4
@@ -277,7 +277,7 @@ mod tests {
 
     #[test]
     fn reads_alpha_file_whose_frame_size_says_three_bytes_per_vertex() {
-        // 1997.05.22 alpha `queen_a.3d`: header frame size 438 * 3, payload 438 * 4.
+        // pre-v35 `queen_a.3d`: header frame size 438 * 3, payload 438 * 4.
         let mut data = Vec::new();
         data.extend_from_slice(&1u16.to_le_bytes());
         data.extend_from_slice(&3u16.to_le_bytes());
@@ -294,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_padded_frame_size_like_0864v_krall() {
+    fn reads_padded_frame_size_like_early_krall() {
         // 1 poly, 3 verts; frame_size = 16 (3 * 4 = 12 bytes data + 4 bytes alignment pad,
         // avoiding 3 * 8 = 24 bytes so the 4-byte padded path runs rather than Deus Ex 8-byte).
         let mut data = Vec::new();

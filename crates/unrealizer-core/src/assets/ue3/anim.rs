@@ -195,7 +195,7 @@ fn parse_sequence(
     // older packages keep it as a script property, skipped above) then the
     // compressed byte stream.
     // Early UE3 (v180..=194) has only `TLazyArray<FRawAnimSequenceTrack>`,
-    // with KeyTimes in seconds (v469 `UnSkeletalAnim.h`).
+    // with KeyTimes in seconds.
     let early = pkg.header.is_early_ue3_proto();
     let mut raw_tracks = if early {
         let _seek_pos = r.read_i32()?;

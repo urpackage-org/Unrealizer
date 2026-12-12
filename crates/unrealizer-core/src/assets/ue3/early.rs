@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
-//! Earliest UE3: the Nov 2004 v469 source drop and the content shipped with
-//! it (package versions 180..=194, licensee 0; `Header::is_early_ue3_proto`).
-//! The package tables still look like UE2, so these packages are routed as
-//! `EngineGeneration::Ue2`, but objects serialize the v469 way (engine source
-//! `UnSkeletalMesh.h`, `UnTex.cpp`, `UnSkeletalAnim.h`, `GPackageFileVersion
-//! = 186`): int32 array counts and names, UE2-style property tags (see
+//! Earliest UE3 packages (package versions 180..=194, licensee 0;
+//! `Header::is_early_ue3_proto`). The package tables still look like UE2, so
+//! these packages are routed as `EngineGeneration::Ue2`, but objects are
+//! stored the early UE3 way, as observed in the files: int32 array counts and
+//! names, UE2-style property tags (see
 //! `props::read_tag`), and no `NetIndex`.
 //!
 //! This module holds the two native layouts that differ from later UE3:
@@ -49,7 +48,7 @@ fn lazy_count(r: &mut PkgReader<'_>, elem_bytes: usize) -> Result<usize> {
 
 /// Read every `FStaticLODModel` and build `mesh` geometry from LOD 0.
 ///
-/// v469 `FStaticLODModel` order: Sections, IndexBuffer, SoftVertices,
+/// Early UE3 `FStaticLODModel` order: Sections, IndexBuffer, SoftVertices,
 /// RigidVertices, ShadowIndices, ActiveBoneIndices, ShadowTriangleDoubleSided,
 /// Edges, then the raw `TLazyArray`s Influences, Wedges, Faces, Points. The
 /// raw arrays carry every float weight with global bone indices (the data
@@ -152,7 +151,7 @@ pub(super) fn read_lod_models(r: &mut PkgReader<'_>, mesh: &mut IrSkeletalMesh) 
     Ok(())
 }
 
-/// v469 `UTexture2D`: property tags, `UTexture::SourceArt` (`TLazyArray<BYTE>`),
+/// Early UE3 `UTexture2D`: property tags, `UTexture::SourceArt` (`TLazyArray<BYTE>`),
 /// then `FStaticTexture2D`: SizeX, SizeY, Format (`EPixelFormat` as int32),
 /// NumMips, and per mip `TLazyArray<BYTE>` Data, SizeX, SizeY.
 pub fn read_texture2d(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Result<IrTexture> {

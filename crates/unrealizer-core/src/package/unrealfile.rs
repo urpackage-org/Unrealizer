@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
-//! The 1997 Unreal alpha "Unrealfile" container (builds 0.864v - 0.874d,
-//! file versions 23 - 30), which predates the `0x9E2A83C1` package tag.
+//! The 1997 Unreal alpha "Unrealfile" container (file versions 23 - 30), which predates the `0x9E2A83C1` package tag.
 //!
-//! Layout from the 0.86 engine source (`UnLinker.h` `FUnrealfileSummary`,
-//! `UnObj.cpp` `UObjectBase <<`, `UnName.h` `FNameEntry <<`), all
-//! little-endian:
+//! Layout as observed in the alpha package files, all little-endian:
 //!
 //! ```text
 //! summary   char Tag[32] = "Unrealfile\x1A", i32 Version, i32 NumObjects,
@@ -37,7 +34,7 @@ pub const UNREALFILE_SIGNATURE: &[u8] = b"Unrealfile\x1a";
 pub const UNREALFILE_TAG: u32 = u32::from_le_bytes(*b"Unre");
 
 /// First file version whose object entries carry the object's package name
-/// (0.871d, `v25`; no `v24` sample exists).
+/// (`v25`; no `v24` sample exists).
 const VERSION_OBJECT_PACKAGE: i32 = 25;
 
 /// One entry of the object table.

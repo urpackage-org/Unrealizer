@@ -1,45 +1,37 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
-//! Unreal Warfare v2227 characters saved at package version 106: skeletal
-//! meshes in the legacy layout (mesh `Version` 1) and their animation sets.
-//! Reads the owner's NAS archive in place and skips cleanly when it is not
-//! mounted (or `UNREALIZER_TEST_ASSETS` is set empty, as in a clean checkout).
+//! UE2 package version 106 skeletal meshes in the legacy mesh `Version` 1
+//! layout, with their animation sets. Samples come from a private archive
+//! (`UNREALIZER_ARCHIVE` + `UNREALIZER_ARCHIVE_MAP`); the tests skip cleanly
+//! without it.
 
 use unrealizer_core::assets::ue2;
 use unrealizer_core::package::Package;
 
-const ROOT: &str = "UNREAL/prototype-unpack-2026-12-11/uw-v2227/Animations";
-
-fn nas(file: &str) -> Option<(Package, Vec<u8>)> {
-    if std::env::var_os("UNREALIZER_TEST_ASSETS").is_some_and(|v| v.is_empty()) {
-        return None;
-    }
-    let data = std::fs::read(unrealizer_core::test_support::archive_path(ROOT)?.join(file)).ok()?;
-    let pkg = Package::parse(&data).expect("parse Unreal Warfare package");
-    Some((pkg, data))
+/// Load the package behind `key`, plus the mesh name the map attaches to it.
+fn sample(key: &str) -> Option<(Package, Vec<u8>, Option<String>)> {
+    let s = unrealizer_core::test_support::archive_sample(key)?;
+    let data = std::fs::read(s.path).ok()?;
+    let pkg = Package::parse(&data).expect("parse package");
+    Some((pkg, data, s.asset))
 }
 
-/// (package, mesh, render vertices, triangles, animations)
-const V106: [(&str, &str, usize, usize, usize); 5] = [
-    ("COGSniper.ukx", "CogSniperMesh", 2561, 2686, 52),
-    ("COGSpecOps.ukx", "COGSpecOpsMesh", 2561, 2686, 52),
-    (
-        "GeistLankySoldiers.ukx",
-        "GeistReanimatorMesh",
-        2036,
-        2502,
-        40,
-    ),
-    ("GeistLankySoldiers.ukx", "GeistSpecOpsMesh", 2038, 2502, 40),
-    ("GeistDeadeye.ukx", "GeistDeadeyeMesh", 2038, 2502, 40),
+/// (key, render vertices, triangles, animations)
+const V106: [(&str, usize, usize, usize); 5] = [
+    ("ue2-v106/mesh-1", 2561, 2686, 52),
+    ("ue2-v106/mesh-2", 2561, 2686, 52),
+    ("ue2-v106/mesh-3", 2036, 2502, 40),
+    ("ue2-v106/mesh-4", 2038, 2502, 40),
+    ("ue2-v106/mesh-5", 2038, 2502, 40),
 ];
 
 #[test]
 fn package_v106_legacy_skeletal_meshes_read() {
-    for (file, name, vertices, triangles, animations) in V106 {
-        let Some((pkg, data)) = nas(file) else {
+    for (file, vertices, triangles, animations) in V106 {
+        let Some((pkg, data, name)) = sample(file) else {
             return;
         };
+        let name = name.as_deref().expect("map names the mesh");
         assert_eq!(pkg.header.version, 106, "{file}");
         let ch = ue2::read_character_named(&pkg, &data, Some(name))
             .unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -84,12 +76,12 @@ fn package_v106_legacy_skeletal_meshes_read() {
 #[test]
 fn package_v117_neighbours_still_read() {
     for (file, meshes) in [
-        ("COGStandardSoldiers.ukx", 1usize),
-        ("COGHeavySoldiers.ukx", 1),
-        ("GeistStandardSoldiers.ukx", 1),
-        ("GeistHeavySoldiers.ukx", 1),
+        ("ue2-v117/mesh-1", 1usize),
+        ("ue2-v117/mesh-2", 1),
+        ("ue2-v117/mesh-3", 1),
+        ("ue2-v117/mesh-4", 1),
     ] {
-        let Some((pkg, data)) = nas(file) else {
+        let Some((pkg, data, _)) = sample(file) else {
             return;
         };
         assert_eq!(pkg.header.version, 117, "{file}");

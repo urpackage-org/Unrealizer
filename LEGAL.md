@@ -14,9 +14,9 @@ planning something commercial, ask a lawyer.
   in the tradition of UEViewer (UModel) and CUE4Parse.
 - No textures, models, sounds, maps, scripts or other files from any game
   are included in releases, and none are downloaded by the tool.
-- Unreal, Unreal Tournament, Unreal Championship, Unreal Engine and Gears of
-  War are trademarks or registered trademarks of Epic Games, Inc. or
-  Microsoft Corporation in the United States and elsewhere. Xbox is a
+- Unreal, Unreal Tournament, Unreal Championship and Unreal
+  Engine are trademarks or registered trademarks of Epic Games, Inc. in the
+  United States and elsewhere. Xbox is a
   trademark of Microsoft, PlayStation of Sony Interactive Entertainment,
   Dreamcast of Sega, and Oodle of Epic Games Tools. Other names belong to
   their owners and are used only to say which files Unrealizer reads.

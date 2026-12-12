@@ -39,7 +39,7 @@ pub fn decompress_ue3_chunk(
         return decompress(codec, data, expected);
     }
     let block_size_raw = r.read_u32()?;
-    // Early UE3 (e.g. Gears of War 1 Xbox 360 v374) writes `PACKAGE_FILE_TAG` a
+    // Early UE3 (Xbox 360 v373..=374) writes `PACKAGE_FILE_TAG` a
     // second time instead of an explicit chunk size; the default is 128 KiB.
     let block_size_i32 = if block_size_raw == PACKAGE_FILE_TAG {
         0x20000

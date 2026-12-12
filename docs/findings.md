@@ -1425,3 +1425,16 @@ listed only.
   for display only (`from_character_turned`); exports and `legacy_placement` are unchanged.
 - UT4's Damien mesh sits in a misspelled folder:
   `UnrealTournament/Content/EpicInternal/Teams/BlackLegion/Char_DamianPA/BL_DamienPA_SKELMESH.uasset`.
+
+## Unreal Warfare package v106 skeletal meshes: legacy mesh `Version` 1 (2026-12-12, `feat/proto-uw106`)
+
+- **What**: five Unreal Warfare v2227 characters were saved at package version 106 (licensee 0), before the others were re-saved at 117: `COGSniper.ukx` `CogSniperMesh`, `COGSpecOps.ukx` `COGSpecOpsMesh`, `GeistLankySoldiers.ukx` `GeistReanimatorMesh` + `GeistSpecOpsMesh`, `GeistDeadeye.ukx` `GeistDeadeyeMesh`. Their `ULodMesh.InternalVersion` is **1**; every UT2003+ mesh is 2 or more. The gates are on that mesh version, not on the package version. Source of truth: `ULodMesh::Serialize` / `USkeletalMesh::Serialize` / `USkeletalMesh::ReconstructRawMesh` in the v2227 source (`Engine/Src/UnLodMesh.cpp`, `UnSkeletalMesh.cpp`, `UnSkeletalTools.cpp`), checked byte for byte: all five mesh exports and all four `MeshAnimation` exports parse to their exact last byte.
+- **Gates (`crates/unrealizer-core/src/assets/ue2/mesh.rs`)**, all `InternalVersion < 2`:
+  1. `ULodMesh`: a dummy `TArray<FMeshTri>` (20 bytes each, empty here) sits between `Verts` and the texture list.
+  2. `ULodMesh`: a `TArray<u16> CollapsePointThus` (one per point) sits between `RotOrigin` and `FaceLevel`.
+  3. `USkeletalMesh`: after `TagCoords` come `TArray<FLODMeshSection>` smooth sections, the same for static sections (9 `u16` = 18 bytes each) and a `TArray<u16>` collapse remap. There are **no** `LODModels`, no `DefaultRefMesh` reference and no raw `TLazyArray`s.
+  4. Geometry is the mesh's own data, rebuilt as the engine does on load: `Points` (float `FVector`s), `ULodMesh.Wedges` (`u16` point + float UV, 10 bytes), `ULodMesh.Faces` (3 `u16` wedges + `u16` material, 8 bytes), in stored order, no mirror.
+  5. Weights come from `MultiBlends` + `Weights`: entry `m` of `MultiBlends` lists the points with `m + 1` influences and where their run starts in `Weights` (`u16 BoneWeight`, `u16 BoneIndex`). Single-influence points weigh 1.0 whatever is stored; the rest weigh `BoneWeight / 65535`; a bone index outside the skeleton becomes bone 0 with weight 0; only the first 7 entries are used.
+- **No new animation gate**: `UMeshAnimation` at v106 already read through the existing `FMeshAnimNotify` (`NotifyObject` from 112) and `FMeshAnimSeq` (`Bookmark` float from 115) gates. `AuthenticationKey` (120) and the collision tail (124/125) are absent, so the mesh ends right after the collapse remap.
+- **Results**: `CogSniperMesh` and `COGSpecOpsMesh` are byte-identical (2561 render vertices, 1425 points, 2686 faces, 68 bones, 52 animations, 4 materials); the three Geist meshes are near-copies (2036/2038/2038 vertices, 2502 faces, 68 bones, 40 animations, 6 materials). Every material resolves from `../Textures`. The four v117 packages produce the same glTF buffers and JSON as before the change.
+- **Tests**: `crates/unrealizer-core/tests/ue2_uw106_mesh.rs` (NAS, skips when not mounted) and `assets::ue2::mesh::tests::unwinds_legacy_weights`.

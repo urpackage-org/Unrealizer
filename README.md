@@ -22,9 +22,8 @@
 </p>
 
 <p align="center">
-  <a href="https://ko-fi.com/urpackage"><img src="https://img.shields.io/badge/Ko--fi-Tip%20urPackage-FFB61C?style=for-the-badge&amp;logo=kofi&amp;logoColor=090808&amp;labelColor=FFB61C&amp;color=19100B" alt="Tip urPackage on Ko-fi"></a>
-  <a href="https://www.patreon.com/c/urPackage"><img src="https://img.shields.io/badge/Patreon-Support%20urPackage-FFB61C?style=for-the-badge&amp;logo=patreon&amp;logoColor=090808&amp;labelColor=FFB61C&amp;color=19100B" alt="Support urPackage on Patreon"></a>
-  <br><sub>Unrealizer is free and stays free. Tips are voluntary.</sub>
+  <a href="https://urpackage.net/support.html"><img src="https://img.shields.io/badge/Support-urPackage-FFB61C?style=for-the-badge&amp;labelColor=FFB61C&amp;color=19100B" alt="Support urPackage"></a>
+  <br><sub>Unrealizer is free and stays free. Support is voluntary.</sub>
 </p>
 
 ## What Unrealizer does
@@ -224,7 +223,7 @@ Run `unrealizer support` (or read [docs/games.md](docs/games.md)) for the full p
 - **Large test sweeps:** `scripts/sweep.py` runs batch conversion, renders, and script extraction over whole official game installs and writes a pass/fail report with contact sheets ([docs/sweep.md](docs/sweep.md)).
 - **Shareable recipes gallery:** `unrealizer recipe check` and `unrealizer recipe gallery` validate mixes and build a static gallery page ([docs/recipes/](docs/recipes/README.md), [built-in examples](docs/recipes/examples/index.html)).
 - **Update check:** the viewer asks GitHub for a newer release when it starts. Turn it off with **Help > Check for updates on startup**.
-- **Bug reporter, logs & update checker:** `Help -> Report a Bug...` copies a pre-filled GitHub issue report with local paths redacted and an optional asset header snapshot, alongside rolling 5-session logs and a background release update check.
+- **Bug reporter, logs & update checker:** **Help > Report a Problem…** copies a pre-filled GitHub issue report with local paths redacted and an optional asset header snapshot, alongside rolling 5-session logs and a background release update check.
 
 ---
 
@@ -241,8 +240,8 @@ Everything is still in testing. Here is how much testing each part has had:
 | 3D viewer and Photo mode | In testing | Automated UI tests and regular use. |
 | Character and weapon mixer | In testing | The showcase mixes are rebuilt and checked each release. Other combinations can come out wrong. |
 | UT2004 installs (`mix --install`) | In testing | Automated checks, plus in-game checks on some characters and weapons. |
-| UT2004 character porting | New, in testing | About a dozen characters, checked by automated measurements and in game. Not perfect yet. |
-| Movie mode | New, in testing | A few sample scenes. |
+| UT2004 character porting | New, in testing | About a dozen characters, checked by automated measurements and in game. Not perfect yet. Not in a release yet: build from source. |
+| Movie mode | New, in testing | A few sample scenes. Not in a release yet: build from source. |
 | Map builder, UnrealScript, 3D printing, batch, Blender add-on, MCP server | In testing | Automated tests on sample files. |
 
 ## Install

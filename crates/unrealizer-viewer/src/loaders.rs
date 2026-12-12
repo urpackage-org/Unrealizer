@@ -1796,7 +1796,17 @@ fn from_character_turned(
     view.skin =
         crate::anim::Skin::from_ir(&character.mesh, &character.skeleton, &character.animations)
             .map(|skin| Arc::new(skin.with_base(base)));
+    if character.animations.is_empty() {
+        name_vertex_animations(&mut view);
+    }
     view
+}
+
+/// List a vertex mesh's frame sequences as its animations.
+fn name_vertex_animations(view: &mut ViewMesh) {
+    if let Some(skin) = &view.skin {
+        view.animation_names = skin.animations.iter().map(|a| a.name.clone()).collect();
+    }
 }
 
 fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<ViewMesh> {
@@ -2707,6 +2717,8 @@ fn load_vertex_mesh(path: &Path, asset: Option<&str>) -> anyhow::Result<ViewMesh
         &model.slot_textures,
     );
     view.game = Some(unrealizer_core::games::catalog::Title::Ut99);
+    view.skin = crate::anim::Skin::from_ir(&mesh, &mesh.skeleton, &[]).map(Arc::new);
+    name_vertex_animations(&mut view);
     Ok(view)
 }
 

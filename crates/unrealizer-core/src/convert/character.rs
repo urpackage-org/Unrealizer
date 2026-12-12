@@ -874,10 +874,29 @@ fn finish_ue1_skins(
         wanted.sort();
         wanted.dedup();
         loaded.extend(wanted.iter().filter_map(|name| search.take(name)));
+    } else {
+        // The mesh's own texture list can point into another package
+        // (a shared skin in the game's script package).
+        let mut wanted: Vec<String> = closure
+            .character
+            .mesh
+            .materials
+            .iter()
+            .filter_map(|slot| match ObjectRef::from_raw(slot.texture_ref) {
+                ObjectRef::Import(i) => top_package(pkg, i),
+                _ => None,
+            })
+            .collect();
+        wanted.sort();
+        wanted.dedup();
+        let mut search = crate::convert::map::PackageSearch::new(search_dirs.to_vec());
+        loaded.extend(wanted.iter().filter_map(|name| search.take(name)));
     }
     let mut packages: Vec<(&Package, &[u8])> = extra_packages.to_vec();
     packages.extend(loaded.iter().map(|l| (&l.0, l.1.as_slice())));
     resolve_slot_textures(closure, pkg, data, &packages);
+
+    apply_script_skins(closure, pkg, data, &packages);
 
     // UT99 player classes name their skin instead (`DefaultSkinName`,
     // e.g. "SoldierSkins.blkt"); the game script picks `<skin><n>` per slot.
@@ -903,6 +922,85 @@ fn finish_ue1_skins(
                 apply_default_skin(closure, skin_pkg, skin_data, base, &class);
             }
         }
+    }
+}
+
+/// Fill unresolved slots from the script of the class that imports this
+/// mesh (`#exec MESH MODELIMPORT MESH=<mesh>` in its `ScriptText`): its
+/// `MESHMAP SETTEXTURE` lines, then the skins it assigns in code
+/// (`Skins[0] = Texture'BugSkin';`). Critters in package version 94 are
+/// skinned only that way.
+fn apply_script_skins(
+    closure: &mut CharacterClosure,
+    pkg: &Package,
+    data: &[u8],
+    packages: &[(&Package, &[u8])],
+) {
+    if closure.textures.iter().all(Option::is_some) {
+        return;
+    }
+    let mesh = closure.character.mesh.name.clone();
+    let found = pkg.exports.iter().find_map(|e| {
+        if !e.object_name.eq_ignore_ascii_case("ScriptText")
+            || !export_class_name(pkg, e).eq_ignore_ascii_case("TextBuffer")
+        {
+            return None;
+        }
+        let ObjectRef::Export(owner) = e.outer else {
+            return None;
+        };
+        let start = usize::try_from(e.serial_offset).ok()?;
+        let bytes = data.get(start..start.checked_add(usize::try_from(e.serial_size).ok()?)?)?;
+        let text = crate::script::source::text_buffer_text(bytes, pkg.header.generation)?;
+        let script = ue1::parse_import_script(&text);
+        let sm = script
+            .meshes
+            .into_iter()
+            .find(|m| m.name.eq_ignore_ascii_case(&mesh))?;
+        let mut skins = sm.skins;
+        skins.reverse(); // a later SETTEXTURE replaces an earlier one
+        skins.extend(ue1::script_code_skins(&text));
+        Some((pkg.exports.get(owner as usize)?.object_name.clone(), skins))
+    });
+    let Some((class, skins)) = found else {
+        return;
+    };
+    let mut resolved = 0;
+    for i in 0..closure.textures.len() {
+        if closure.textures[i].is_some() {
+            continue;
+        }
+        let slot = &closure.character.mesh.materials[i];
+        let (skin_index, flags) = (slot.skin_index, slot.poly_flags);
+        let Some(texture) = skins
+            .iter()
+            .find(|(n, _)| i64::from(*n) == i64::from(skin_index))
+            .and_then(|(_, name)| resolve_texture(name, pkg, data, packages))
+        else {
+            continue;
+        };
+        closure.materials[i] = Some(translate_legacy_to_pbr(
+            &texture.name.clone(),
+            Some(texture.clone()),
+            None,
+            None,
+            flags,
+            false,
+        ));
+        // Slot entries are the manifest's last `textures.len()` lines.
+        let line = closure.manifest.entries.len() + i - closure.textures.len();
+        if let Some(entry) = closure.manifest.entries.get_mut(line) {
+            entry.source_name = texture.name.clone();
+            entry.target_name = Some(texture.name.clone());
+            entry.status = "resolved".into();
+        }
+        closure.textures[i] = Some(texture);
+        resolved += 1;
+    }
+    if resolved > 0 {
+        closure
+            .report
+            .preserve(format!("{resolved} slot(s) skinned from the {class} class script"));
     }
 }
 

@@ -737,15 +737,36 @@ fn run_gltf_psk(
     let character = load_psk_character(source, asset, &psa_paths)
         .with_context(|| format!("failed to read ActorX .psk {}", source.display()))?;
 
-    let slot_count = character.mesh.materials.len();
+    // A `.psk` names materials only; its skins come from the class script
+    // that imports it, when one sits beside the model folder.
+    let textures =
+        unrealizer_core::assets::ue1::psk_script_skins(&abs_source, &character.mesh);
     let mut closure = CharacterClosure::new(
         CharacterSource::ActorXPsk {
             path: abs_source.display().to_string(),
         },
         character,
     );
-    closure.textures = vec![None; slot_count];
-    closure.materials = vec![None; slot_count];
+    closure.materials = closure
+        .character
+        .mesh
+        .materials
+        .iter()
+        .zip(&textures)
+        .map(|(slot, tex)| {
+            tex.as_ref().map(|t| {
+                unrealizer_core::ir::material::translate_legacy_to_pbr(
+                    &t.name,
+                    Some(t.clone()),
+                    None,
+                    None,
+                    slot.poly_flags,
+                    false,
+                )
+            })
+        })
+        .collect();
+    closure.textures = textures;
 
     write_gltf_closure_dir(
         &abs_source,

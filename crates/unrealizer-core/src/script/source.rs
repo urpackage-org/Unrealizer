@@ -147,7 +147,7 @@ pub fn read_package_scripts(path: &Path) -> std::io::Result<PackageScripts> {
 /// `Text` is always the last field and runs to the end of the export, so
 /// instead of modelling every header we look for the string length prefix
 /// that ends exactly at the export end, after at least `Pos` and `Top`.
-fn text_buffer_text(bytes: &[u8], generation: EngineGeneration) -> Option<String> {
+pub(crate) fn text_buffer_text(bytes: &[u8], generation: EngineGeneration) -> Option<String> {
     let compact = matches!(generation, EngineGeneration::Ue1 | EngineGeneration::Ue2);
     let search = bytes.len().min(96);
     for at in 8..search {

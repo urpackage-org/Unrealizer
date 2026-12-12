@@ -117,8 +117,8 @@ pub struct LegacyMeshPlacement {
 
 impl LegacyMeshPlacement {
     /// The tilt part of `RotOrigin` (pitch and roll, yaw dropped) when it is not
-    /// zero: what stands a mesh up whose mesh space is not Z-up (UnWheel cars
-    /// use roll 16384). Yaw only turns the model about Z, so stand-alone
+    /// zero: what stands a mesh up whose mesh space is not Z-up (for example
+    /// roll 16384). Yaw only turns the model about Z, so stand-alone
     /// views and exports leave it, `MeshOrigin` and `MeshScale` out as before.
     pub fn upright_rotator(&self) -> Option<[i32; 3]> {
         let [pitch, _, roll] = self.rotation;
@@ -271,7 +271,7 @@ mod tests {
         // Stock UT2004 characters: yaw only, nothing to stand up.
         assert_eq!(placement([0, -16384, 0]).upright_rotator(), None);
         assert_eq!(placement([65536, -16384, 0]).upright_rotator(), None);
-        // UnWheel FormulaCar.
+        // A car mesh with roll 16384.
         assert_eq!(
             placement([0, -16384, 16384]).upright_rotator(),
             Some([0, 0, 16384])

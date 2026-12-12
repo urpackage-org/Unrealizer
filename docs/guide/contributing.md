@@ -49,8 +49,7 @@ The tiers:
 | Tier | Adds |
 |---|---|
 | `quick` | `cargo fmt --check`, clippy (fails only if warnings go up), every crate's tests, Python and shell scripts parse, `blender/tests`, `journeys` (scripted click-throughs of the viewer with no window or GPU), `viewer-smoke` (opens the viewer offscreen on Wayland and X11, Vulkan and GL, and survives a lost GPU) |
-| `local` | `sweep` over a sample of each installed game, `recipes` (every example recipe builds), `gltf-validate`, `blender` round trip, `utcomp` (outlines a large real UT2004 mod), `ucc-compile` (UT2004 `ucc make` builds a mix, under wine), `fuzz` |
-| `nas` | `mod-sweep` over a folder of mods (`--mods <dir>` or `UNREALIZER_MODS`) |
+| `local` | `sweep` over a sample of each installed game, `recipes` (every example recipe builds), `gltf-validate`, `blender` round trip, `ucc-compile` (UT2004 `ucc make` builds a mix, under wine), `fuzz` |
 
 Add game folders the runner doesn't find with `UNREALIZER_GAMES=ut99=/games/UT99:ut3=/games/UT3`. Game files never leave your machine. Full details: [testing guide](../testing.md).
 
@@ -74,9 +73,9 @@ UNREALIZER_TEST_ASSETS=~/unreal-samples cargo test --workspace
 
 `crates/unrealizer-core/tests/fuzz_smoke.rs` mutates seed packages for 3 seconds in every test run (`UNREALIZER_FUZZ_SECS`, `UNREALIZER_FUZZ_SEED`). Longer runs: `cargo +nightly fuzz run --fuzz-dir fuzz package`.
 
-### Sweeps over whole games and mod collections
+### Sweeps over whole games
 
-`scripts/sweep.py` converts, extracts scripts and renders every asset in installs, mod folders or mod archives, and writes a pass/warn/fail report with contact sheets for review by eye:
+`scripts/sweep.py` converts, extracts scripts and renders every asset in official game installs and archives, and writes a pass/warn/fail report with contact sheets for review by eye:
 
 ```
 python3 scripts/sweep.py run "<UT2004>" --out sweep-out

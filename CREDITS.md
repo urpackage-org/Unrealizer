@@ -70,7 +70,6 @@ Vogel-disk sampling and Dave Hoskins's hash functions.
 - [Blender](https://www.blender.org/) for the import add-on and checking exports.
 - [Khronos glTF Validator](https://github.com/KhronosGroup/glTF-Validator) for every glTF test.
 - [Unreal Archive](https://unrealarchive.org/) for the missing-package links.
-- [UTComp](https://github.com/Deaod/UTComp) (GPL-3.0) as a real-world UnrealScript test.
 - The [Unreal Wiki](https://wiki.beyondunreal.com/) and the BeyondUnreal, OldUnreal,
   ModDB, Nexus Mods and GameBanana communities for decades of format notes and mods.
 

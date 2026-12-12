@@ -1216,6 +1216,174 @@ pub fn planted_foot_speed(rig: &Rig<'_>, seq: &IrAnimSequence) -> Option<f32> {
     Some(speeds[speeds.len() / 2])
 }
 
+/// Mean horizontal velocity of the planted foot over a locomotion cycle in
+/// pawn space (per second), with how steadily it points one way (0..=1) and
+/// how many of 32 samples had a foot down. The body travels the opposite
+/// way. The planted band is the lowest 15% of the feet's height range, so
+/// this also works before the mesh is scaled to UT2004 units.
+pub fn planted_foot_drift(rig: &Rig<'_>, seq: &IrAnimSequence) -> Option<([f32; 2], f32, usize)> {
+    let (lf, rf) = (find_joint(rig, "lfoot")?, find_joint(rig, "rfoot")?);
+    const N: usize = 32;
+    if seq.num_frames < 4 {
+        return None;
+    }
+    let last = (seq.num_frames - 1) as f32;
+    let dur = seq.num_frames as f32 / seq.rate.max(0.001);
+    let pos: Vec<(V3, V3)> = (0..=N)
+        .map(|k| {
+            let g = rig.globals_at(Some(seq), last * k as f32 / N as f32);
+            (rig.bone_pawn(&g, lf), rig.bone_pawn(&g, rf))
+        })
+        .collect();
+    let zs = pos.iter().flat_map(|(l, r)| [l[2], r[2]]);
+    let (lo, hi) = zs.fold((f32::MAX, f32::MIN), |(a, b), z| (a.min(z), b.max(z)));
+    let band = lo + (hi - lo) * 0.15;
+    let dt = dur / N as f32;
+    let (mut sum, mut speed, mut n) = ([0.0f32; 2], 0.0f32, 0usize);
+    for k in 0..N {
+        let ((l0, r0), (l1, r1)) = (pos[k], pos[k + 1]);
+        let (a0, a1) = if l0[2] <= r0[2] { (l0, l1) } else { (r0, r1) };
+        if a0[2] > band {
+            continue;
+        }
+        let v = [(a1[0] - a0[0]) / dt, (a1[1] - a0[1]) / dt];
+        sum = [sum[0] + v[0], sum[1] + v[1]];
+        speed += v[0].hypot(v[1]);
+        n += 1;
+    }
+    if n == 0 || speed <= 0.0 {
+        return None;
+    }
+    let mean = [sum[0] / n as f32, sum[1] / n as f32];
+    Some((mean, mean[0].hypot(mean[1]) / (speed / n as f32), n))
+}
+
+/// Which way the trunk faces over a clip, in degrees about the vertical:
+/// the circular mean, over every frame, of the hip line and the shoulder
+/// line (left minus right, a quarter turn on). The number carries each
+/// skeleton's own offsets, so compare it with another clip of the same
+/// skeleton, not across skeletons.
+pub fn trunk_yaw_deg(rig: &Rig<'_>, seq: &IrAnimSequence) -> Option<f32> {
+    let side = |role: &str| {
+        let j = find_joint(rig, role)?;
+        let p = *rig.parents.get(j)?;
+        (p >= 0).then_some(p as usize)
+    };
+    let lines: Vec<(usize, usize)> = [("lknee", "rknee"), ("lelbow", "relbow")]
+        .iter()
+        .filter_map(|(l, r)| Some((side(l)?, side(r)?)))
+        .filter(|(l, r)| l != r)
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let (mut sx, mut sy) = (0.0f32, 0.0f32);
+    for f in 0..seq.num_frames.max(1) {
+        let g = rig.globals_at(Some(seq), f as f32);
+        for &(l, r) in &lines {
+            let d = sub(rig.bone_pawn(&g, l), rig.bone_pawn(&g, r));
+            let h = d[0].hypot(d[1]);
+            if h > 1e-4 {
+                sx += -d[1] / h;
+                sy += d[0] / h;
+            }
+        }
+    }
+    (sx.hypot(sy) > 1e-3).then(|| sy.atan2(sx).to_degrees())
+}
+
+/// How much the limbs move over a clip: for the head, hands, elbows, knees
+/// and feet, the diagonal of the box each sweeps relative to the pelvis,
+/// summed, over the body's reach (the farthest of them from the pelvis in
+/// the first frame). A held pose scores 0; a stock run about 3.
+pub fn limb_sweep(rig: &Rig<'_>, seq: &IrAnimSequence) -> Option<f32> {
+    let pelvis = find_joint(rig, "pelvis")?;
+    let joints: Vec<usize> = [
+        "head", "lhand", "rhand", "lelbow", "relbow", "lknee", "rknee", "lfoot", "rfoot",
+    ]
+    .iter()
+    .filter_map(|r| find_joint(rig, r))
+    .collect();
+    if joints.len() < 5 {
+        return None;
+    }
+    let mut lo = vec![[f32::MAX; 3]; joints.len()];
+    let mut hi = vec![[f32::MIN; 3]; joints.len()];
+    let mut reach = 0.0f32;
+    for f in 0..seq.num_frames.max(1) {
+        let g = rig.globals_at(Some(seq), f as f32);
+        let pc = rig.bone_pawn(&g, pelvis);
+        for (k, &j) in joints.iter().enumerate() {
+            let d = sub(rig.bone_pawn(&g, j), pc);
+            if f == 0 {
+                reach = reach.max((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt());
+            }
+            for a in 0..3 {
+                lo[k][a] = lo[k][a].min(d[a]);
+                hi[k][a] = hi[k][a].max(d[a]);
+            }
+        }
+    }
+    let total: f32 = lo
+        .iter()
+        .zip(&hi)
+        .map(|(l, h)| (0..3).map(|a| (h[a] - l[a]).powi(2)).sum::<f32>().sqrt())
+        .sum();
+    (reach > 1e-3).then(|| total / reach)
+}
+
+/// Why source clip `seq` cannot stand in the UT2004 slot it is named for,
+/// judged against stock's clip of that name (`None`: it fits).
+///
+/// * A held pose where stock's clip moves a lot (Unreal II's dodges are two-frame
+///   poses its engine blends; UT2004 plays the clip and the body freezes).
+/// * A movement loop (`is_loop`) whose trunk is turned more than 35 degrees
+///   from where stock's points, each measured against its own `RunF`
+///   (Unreal II strafes turn the whole body and its engine twists the chest
+///   back; UT2004 does not, so the gun points off to the side).
+/// * A timed one-shot (`is_timed`) more than twice or under half stock's
+///   length: fitting it would play it at a blur or a crawl.
+pub fn unfit_for_stock_slot(
+    rig: &Rig<'_>,
+    seq: &IrAnimSequence,
+    run_f: Option<&IrAnimSequence>,
+    stock_rig: &Rig<'_>,
+    stock_seq: &IrAnimSequence,
+    stock_run_f: Option<&IrAnimSequence>,
+    is_loop: bool,
+    is_timed: bool,
+) -> Option<String> {
+    if let (Some(a), Some(b)) = (limb_sweep(rig, seq), limb_sweep(stock_rig, stock_seq)) {
+        // Stock's aim and burst clips barely move either (under 1); a
+        // dodge sweeps about 4.
+        if b > 1.5 && a < 0.25 * b {
+            return Some("a held pose".into());
+        }
+    }
+    if is_loop {
+        if let (Some(a), Some(a0), Some(b), Some(b0)) = (
+            trunk_yaw_deg(rig, seq),
+            run_f.and_then(|r| trunk_yaw_deg(rig, r)),
+            trunk_yaw_deg(stock_rig, stock_seq),
+            stock_run_f.and_then(|r| trunk_yaw_deg(stock_rig, r)),
+        ) {
+            let d = ((a - a0) - (b - b0) + 540.0).rem_euclid(360.0) - 180.0;
+            if d.abs() > 35.0 {
+                return Some(format!("body turned {d:+.0} deg"));
+            }
+        }
+    }
+    if is_timed && seq.num_frames > 2 && stock_seq.num_frames > 2 {
+        let d = seq.num_frames as f32 / seq.rate.max(0.001);
+        let rd = stock_seq.num_frames as f32 / stock_seq.rate.max(0.001);
+        let k = d / rd.max(1e-3);
+        if !(0.5..=2.0).contains(&k) {
+            return Some(format!("{k:.1}x stock's length"));
+        }
+    }
+    None
+}
+
 /// Play `seq` `k` times faster (`k > 1` shortens it): scales the rate and every
 /// key and notify time, so each frame's pose is unchanged.
 pub fn retime_sequence(seq: &mut IrAnimSequence, k: f32) {

@@ -358,6 +358,7 @@ var int GibParity, Views;
 var PlayerController PC;
 var int Step, Cam, Shot, Round;
 var bool bShotPending;
+var int Hold, Held;
 
 function PostBeginPlay()
 {
@@ -429,6 +430,13 @@ function Timer()
         Shot++;
         PC.ConsoleCommand("shot");
         bShotPending = false;
+        Held = 0;
+        return;
+    }
+    // --record: stay on each bot a while so the video shows it moving.
+    if (Held < Hold)
+    {
+        Held++;
         return;
     }
     // Let them play for a while before the first photo.
@@ -468,6 +476,210 @@ __TARGETS__
 '''
 
 
+LINEUP_PROBE = r'''class UnrealizerFxProbe extends Mutator;
+
+// --lineup: stock references (Natron, Sphinx) and the ports stand in a row and
+// play the same animation together, one after another, while the camera
+// (the hidden player) films them three-quarter and then from the side.
+var array<string> Targets;
+var array<name> Anims;
+var int GibParity, Views, Hold;
+var array<xPawn> Row;
+var array<Actor> Guns;
+var PlayerController PC;
+var int Step, Cur, Pass;
+var vector Base, Fwd, Rt;
+var float Dist;
+
+function PostBeginPlay()
+{
+    Super.PostBeginPlay();
+    SetTimer(3.0, false);
+}
+
+function Place()
+{
+    local rotator R, Face;
+    local int i;
+    // The player is the camera: far back with a narrow lens, so every body
+    // is seen from the same side. The row turns instead: facing the
+    // camera, side on, then tipped forward (seen from above, forward = up).
+    R = rotator(-Fwd);
+    PC.SetRotation(R);
+    PC.ClientSetRotation(R);
+    PC.DefaultFOV = 36000 / Dist;
+    PC.DesiredFOV = 36000 / Dist;
+    PC.FOVAngle = 36000 / Dist;
+    Face = rotator(Fwd);
+    if (Pass == 1)
+        Face = rotator(Rt);
+    else if (Pass == 2)
+    {
+        Face = rotator(-Fwd);
+        Face.Pitch = 16384;
+    }
+    for (i = 0; i < Row.Length; i++)
+        if (Row[i] != None)
+            Row[i].SetRotation(Face);
+}
+
+function PlayAll(name A)
+{
+    local int i;
+    for (i = 0; i < Row.Length; i++)
+        if (Row[i] != None)
+        {
+            if (Row[i].HasAnim(A))
+                Row[i].LoopAnim(A, 1.0, 0.1);
+            else
+            {
+                Row[i].LoopAnim('Idle_Rest', 1.0, 0.1);
+                Log("[UFX] MISSING who=" $ Targets[i] $ " anim=" $ A);
+            }
+        }
+}
+
+function Timer()
+{
+    local array<xUtil.PlayerRecord> Recs;
+    local xPawn P;
+    local int i, j;
+    local rotator Face, Try;
+    local name A;
+    local vector Start, Cam, D, Mid, Side;
+    local int h, y;
+    local bool bFound;
+    local float Far;
+
+    if (Step == 0)
+    {
+        PC = Level.GetLocalPlayerController();
+        if (PC == None)
+        {
+            SetTimer(1.0, false);
+            return;
+        }
+        // The player watches as a spectator (no body to fall or be shot).
+        PC.bCollideWorld = false;
+        PC.SetCollision(false, false, false);
+        // A clear line through open air: up from the start, then level, far
+        // enough for a narrow lens (every body seen from the same side).
+        Start = PC.Location;
+        for (Dist = 1500; Dist >= 700 && !bFound; Dist -= 400)
+        {
+            Far = Dist;
+            for (h = 200; h <= 1400 && !bFound; h += 200)
+            {
+                Cam = Start + vect(0, 0, 1) * h;
+                if (!FastTrace(Cam, Start))
+                    break;
+                for (y = 0; y < 65536 && !bFound; y += 4096)
+                {
+                    Try.Yaw = y;
+                    D = vector(Try);
+                    Mid = Cam + D * Dist;
+                    Side = (vect(0, 0, 1) cross D) * 320;
+                    bFound = FastTrace(Mid, Cam) && FastTrace(Mid + Side, Cam) && FastTrace(Mid - Side, Cam)
+                        && FastTrace(Mid + vect(0, 0, 130), Cam) && FastTrace(Mid - vect(0, 0, 130), Cam)
+                        && FastTrace(Mid + Side, Mid - Side);
+                }
+            }
+        }
+        Dist = Far;
+        if (!bFound)
+        {
+            Log("[UFX] NOSPACE");
+            Dist = 700;
+            Cam = Start;
+            D = vector(PC.Rotation);
+            D.Z = 0;
+            D = Normal(D);
+        }
+        Log("[UFX] STAGE dist=" $ Dist $ " cam=" $ Cam);
+        PC.SetLocation(Cam);
+        Fwd = -D;
+        Rt = vect(0, 0, 1) cross Fwd;
+        Base = Cam - Fwd * Dist + Rt * (36 * (Targets.Length - 1));
+        // The row starts out facing the camera.
+        Face = rotator(Fwd);
+        class'xUtil'.static.GetPlayerList(Recs);
+        for (i = 0; i < Targets.Length; i++)
+        {
+            P = None;
+            for (j = 0; j < Recs.Length; j++)
+                if (Recs[j].DefaultName ~= Targets[i])
+                {
+                    P = Spawn(class'xPawn',,, Base - Rt * (72 * i), Face);
+                    if (P != None)
+                    {
+                        P.Setup(Recs[j], true);
+                        P.SetPhysics(PHYS_None);
+                        P.SetCollision(false, false, false);
+                        P.bCollideWorld = false;
+                        Guns[i] = Spawn(class'XWeapons.AssaultAttachment', P);
+                        if (Guns[i] != None)
+                            P.AttachToBone(Guns[i], 'righthand');
+                    }
+                    break;
+                }
+            Row[i] = P;
+            Log("[UFX] SPAWN who=" $ Targets[i] $ " ok=" $ (P != None));
+        }
+        Step = 1;
+        SetTimer(2.0, false);
+        return;
+    }
+    if (Step == 1)
+    {
+        // Landed: freeze in place and stop the engine choosing animations.
+        for (i = 0; i < Row.Length; i++)
+            if (Row[i] != None)
+            {
+                Row[i].SetPhysics(PHYS_None);
+                Row[i].bPhysicsAnimUpdate = false;
+            }
+        Place();
+        Cur = 0;
+        Step = 2;
+    }
+    if (Row[0] == None)
+    {
+        Log("[UFX] DONE");
+        PC.ConsoleCommand("exit");
+        return;
+    }
+    while (Cur < Anims.Length && !Row[0].HasAnim(Anims[Cur]))
+        Cur++;
+    if (Cur >= Anims.Length)
+    {
+        Pass++;
+        Cur = 0;
+        if (Pass >= Views)
+        {
+            Log("[UFX] DONE");
+            // The log is written in blocks; leaving closes it for the runner.
+            PC.ConsoleCommand("exit");
+            return;
+        }
+        Place();
+        while (Cur < Anims.Length && !Row[0].HasAnim(Anims[Cur]))
+            Cur++;
+    }
+    A = Anims[Cur];
+    PlayAll(A);
+    PC.ClientMessage(string(A));
+    Log("[UFX] ANIM pass=" $ Pass $ " t=" $ Level.TimeSeconds $ " anim=" $ A);
+    Cur++;
+    SetTimer(2.4, false);
+}
+
+defaultproperties
+{
+__TARGETS__
+}
+'''
+
+
 def link_tree(src: Path, dst: Path) -> None:
     dst.mkdir(parents=True, exist_ok=True)
     if not src.is_dir():
@@ -490,18 +702,25 @@ def build_run_sandbox() -> None:
     shutil.copytree(CLIENT / "System", RUN_SB / "System", symlinks=False,
                     ignore=shutil.ignore_patterns("UT2004.log", "cdkey"))
     link_tree(MATRIX_SB / "System", RUN_SB / "System")
+    # Fill the 1280x720 display so the photos and films are full size.
+    ini = RUN_SB / "System/UT2004.ini"
+    t = ini.read_text(encoding="latin-1")
+    t = re.sub(r"(?m)^WindowedViewportX=.*$", "WindowedViewportX=1280", t)
+    t = re.sub(r"(?m)^WindowedViewportY=.*$", "WindowedViewportY=720", t)
+    ini.write_text(t, encoding="latin-1")
     for d in DIRS:
         link_tree(CLIENT / d, RUN_SB / d)
         link_tree(MATRIX_SB / d, RUN_SB / d)
 
 
 def compile_probe(names: list[str], gib_parity: int = 0, views: int = 1, src: str = PROBE,
-                  death: str = "XWeapons.DamTypeShockBeam") -> None:
+                  death: str = "XWeapons.DamTypeShockBeam", hold: int = 0) -> None:
     d = MATRIX_SB / "UnrealizerFxProbe/Classes"
     d.mkdir(parents=True, exist_ok=True)
     targets = "\n".join(f'    Targets({i})="{n}"' for i, n in enumerate(names))
     (d / "UnrealizerFxProbe.uc").write_text(src.replace("__TARGETS__", targets + f"\n    GibParity={gib_parity}\n    Views={views}"
-                    + (f"\n    DeathType=Class'{death}'" if src is PROBE else "")))
+                    + (f"\n    DeathType=Class'{death}'" if src is PROBE else f"\n    Hold={hold}")
+                    .replace("__TARGETS__", "")))
     ini = MATRIX_SB / "System/UT2004.ini"
     lines = [l for l in ini.read_text(encoding="latin-1").splitlines() if l.strip() != "EditPackages=UnrealizerFxProbe"]
     last = max(i for i, l in enumerate(lines) if l.startswith("EditPackages="))
@@ -560,7 +779,7 @@ def run_win_client(disp: str, timeout_s: int, opts: str) -> str:
     shutil.rmtree(shots, ignore_errors=True)
     shots.mkdir()
     log = sys_dir / "UT2004.log"
-    url = f"{MAP}?Mutator=UnrealizerFxProbe.UnrealizerFxProbe?quickstart=1?numplay=1{opts}"
+    url = f"{level}?Mutator=UnrealizerFxProbe.UnrealizerFxProbe?quickstart=1?numplay=1{opts}"
     env = dict(os.environ, DISPLAY=disp, WINEDEBUG="-all")
     env.pop("WAYLAND_DISPLAY", None)
     with (sys_dir / "UT2004_client.out").open("wb") as sink:
@@ -603,7 +822,8 @@ def start_xvfb() -> tuple[subprocess.Popen, str]:
 
 
 def run_client(disp: str, timeout_s: int = 480,
-               opts: str = "?Game=XGame.xDeathMatch?NumBots=0?MinPlayers=1?bAutoNumBots=false") -> str:
+               opts: str = "?Game=XGame.xDeathMatch?NumBots=0?MinPlayers=1?bAutoNumBots=false",
+               record: Path | None = None, start_tag: str = "[UFX] ADDED", level: str = MAP) -> str:
     sys_dir = RUN_SB / "System"
     shots = RUN_SB / "ScreenShots"
     shutil.rmtree(shots, ignore_errors=True)
@@ -611,21 +831,32 @@ def run_client(disp: str, timeout_s: int = 480,
     log = sys_dir / "UT2004.log"
     if log.exists() or log.is_symlink():
         log.unlink()
-    url = f"{MAP}?Mutator=UnrealizerFxProbe.UnrealizerFxProbe?quickstart=1?numplay=1{opts}"
+    url = f"{level}?Mutator=UnrealizerFxProbe.UnrealizerFxProbe?quickstart=1?numplay=1{opts}"
     env = dict(os.environ, DISPLAY=disp, SDL_VIDEODRIVER="x11")
     env.pop("WAYLAND_DISPLAY", None)
     with (sys_dir / "UT2004_client.out").open("wb") as sink:
         proc = subprocess.Popen(["./ut2004-bin", url, "-windowed", "-nohomedir", "-nosound"],
                                 cwd=sys_dir, env=env, stdout=sink, stderr=subprocess.STDOUT,
                                 start_new_session=True)
+    rec = None
     try:
         end = time.time() + timeout_s
         while time.time() < end and proc.poll() is None:
-            if log.is_file() and "[UFX] DONE" in log.read_text(errors="replace"):
+            text = log.read_text(errors="replace") if log.is_file() else ""
+            if record and rec is None and (not start_tag or start_tag in text):
+                # The match is on: film the display (what the spectator sees).
+                rec = subprocess.Popen(["ffmpeg", "-loglevel", "error", "-y", "-f", "x11grab",
+                                        "-framerate", "30", "-video_size", "1280x720", "-i", disp,
+                                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                                        "-pix_fmt", "yuv420p", str(record)],
+                                       stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+            if "[UFX] DONE" in text:
                 time.sleep(2)
                 break
             time.sleep(1)
     finally:
+        if rec is not None:
+            rec.communicate(b"q", timeout=30)
         if proc.poll() is None:
             proc.terminate()
             try:
@@ -647,6 +878,11 @@ def main() -> int:
                     help="damage type of the probe's kills (XWeapons.DamTypeLinkShaft skeletizes)")
     ap.add_argument("--bots", type=int, default=0, metavar="ROUNDS",
                     help="instead: a team match of bots playing as the ports; photograph each bot ROUNDS times")
+    ap.add_argument("--lineup", type=Path, metavar="NAMES_TXT",
+                    help="instead: stock Natron and Sphinx beside the ports, all playing each animation "
+                         "named in NAMES_TXT (one per line; stock's own set is kept), filmed to <out>/lineup.mp4")
+    ap.add_argument("--record", type=int, default=0, metavar="SECONDS",
+                    help="with --bots: film the match to <out>/match.mp4, holding the camera SECONDS on each bot")
     ap.add_argument("--windows", action="store_true",
                     help="run the retail Windows client (D3D under wine) instead of the 3374 GL client")
     ap.add_argument("--out", type=Path, default=Path("/tmp/unrealizer_ut2004_fx_client"))
@@ -661,19 +897,32 @@ def main() -> int:
     build_run_sandbox()
     if a.windows:
         build_win_sandbox()
-    if a.bots:
-        compile_probe(names, 0, a.bots, BOT_PROBE)
+    if a.lineup:
+        anims = [l.strip() for l in a.lineup.read_text().splitlines() if l.strip()]
+        names = ["Natron", "Sphinx"] + names
+        src = LINEUP_PROBE.replace("__TARGETS__", "\n".join(
+            f"    Anims({i})={n}" for i, n in enumerate(anims)) + "\n__TARGETS__")
+        compile_probe(names, 0, 3, src)
+    elif a.bots:
+        compile_probe(names, 0, a.bots, BOT_PROBE, hold=int(a.record / 1.5))
     else:
         compile_probe(names, 1 if a.gib_odd else 0, 4 if a.orbit else 1, death=a.death)
     x, disp = start_xvfb()
     try:
         bot_opts = ("?Game=XGame.xTeamGame?SpectatorOnly=1?NumBots=0?MinPlayers=0"
                     "?bAutoNumBots=false?GoalScore=0?TimeLimit=0")
-        if a.windows:
+        if a.lineup:
+            a.out.mkdir(parents=True, exist_ok=True)
+            log = run_client(disp, 1800, "?Game=XGame.xDeathMatch?NumBots=0?MinPlayers=0?bAutoNumBots=false?SpectatorOnly=1",
+                             a.out / "lineup.mp4", start_tag="", level="CTF-FaceClassic")
+        elif a.windows:
             log = run_win_client(disp, 900, bot_opts if a.bots else
                                  "?Game=XGame.xDeathMatch?NumBots=0?MinPlayers=1?bAutoNumBots=false")
         else:
-            log = run_client(disp, 600, bot_opts) if a.bots else run_client(disp)
+            a.out.mkdir(parents=True, exist_ok=True)
+            log = (run_client(disp, 600 + a.bots * len(names) * a.record, bot_opts,
+                              a.out / "match.mp4" if a.record else None)
+                   if a.bots else run_client(disp))
     finally:
         # SIGTERM so Xvfb removes its /tmp/.X<n>-lock (SIGKILL leaves it and
         # the display range fills up over many runs).

@@ -1080,17 +1080,33 @@ fn rename_golem_merc_to_bip01(character: &mut crate::ir::IrCharacter) -> usize {
         .iter()
         .any(|b| b.name.eq_ignore_ascii_case("Bone_weapon"));
 
+    // Every Biped bone carries the root's name: `Merc *` on the light and
+    // medium bodies, `MercHeavy *` on heavy armour, `Skaarj *` on the Skaarj.
+    let root = character
+        .skeleton
+        .bones
+        .first()
+        .map(|b| b.name.to_ascii_lowercase())
+        .filter(|root| {
+            root != "bip01"
+                && ["pelvis", "spine", "head", "l thigh", "r thigh"].iter().all(|part| {
+                    character
+                        .skeleton
+                        .bones
+                        .iter()
+                        .any(|b| b.name.to_ascii_lowercase() == format!("{root} {part}"))
+                })
+        })
+        .unwrap_or_else(|| "merc".into());
+    let prefix = format!("{root} ");
+
     for bone in &mut character.skeleton.bones {
         let lower = bone.name.to_ascii_lowercase();
-        if lower == "merc" {
+        if lower == root {
             bone.name = "Bip01".into();
             renamed += 1;
-        } else if let Some(rest) = bone
-            .name
-            .strip_prefix("Merc ")
-            .or_else(|| bone.name.strip_prefix("merc "))
-        {
-            bone.name = format!("Bip01 {rest}");
+        } else if lower.starts_with(&prefix) {
+            bone.name = format!("Bip01 {}", &bone.name[prefix.len()..]);
             renamed += 1;
         } else if !has_weapon_bone
             && (lower == "handpointr01" || lower == "weaponpoint" || lower == "weaponattach")
@@ -1951,8 +1967,13 @@ pub fn load_port_source(
         SourceGame::Uc2 => {
             load_uc2_source(source_path, body_mesh, head_mesh, no_auto_head, extra_paths)
         }
-        SourceGame::Uc1 | SourceGame::Ue2Generic => {
-            load_uc1_source(source_path, package_in_umod, body_mesh, extra_paths)
+        SourceGame::Uc1 => load_uc1_source(source_path, package_in_umod, body_mesh, extra_paths),
+        // Any other UE2 character package (U2XMP, a UT2004 mod) reads the
+        // same way but is not UC1.
+        SourceGame::Ue2Generic => {
+            let mut bundle = load_uc1_source(source_path, package_in_umod, body_mesh, extra_paths)?;
+            bundle.game = SourceGame::Ue2Generic;
+            Ok(bundle)
         }
         SourceGame::Ut99 => load_ut99_source(source_path, body_mesh, extra_paths, ut2004_root),
         SourceGame::Unreal2 => load_unreal2_source(source_path, body_mesh, extra_paths),
@@ -2015,6 +2036,28 @@ mod tests {
         let mut idx = vec![0, 1, 2, 3, 4, 5];
         flip_winding(&mut idx);
         assert_eq!(idx, vec![0, 2, 1, 3, 5, 4]);
+    }
+
+    #[test]
+    fn golem_rename_takes_the_prefix_from_the_root_bone() {
+        for root in ["Merc", "MercHeavy", "Skaarj"] {
+            let mut ch = IrCharacter::new("Body");
+            let parts = ["", " Pelvis", " Spine", " Head", " L Thigh", " R Thigh", " R Hand"];
+            for (i, part) in parts.iter().enumerate() {
+                ch.skeleton.bones.push(IrBone {
+                    name: format!("{root}{part}"),
+                    parent: i as i32 - 1,
+                    bind_translation: [0.0; 3],
+                    bind_rotation: Q_IDENTITY,
+                    bind_scale: [1.0; 3],
+                });
+            }
+            assert_eq!(rename_golem_merc_to_bip01(&mut ch), parts.len(), "{root}");
+            let names: Vec<&str> = ch.skeleton.bones.iter().map(|b| b.name.as_str()).collect();
+            assert_eq!(names[0], "Bip01");
+            assert_eq!(names[2], "Bip01 Spine");
+            assert_eq!(names[6], "Bip01 R Hand");
+        }
     }
 
     #[test]

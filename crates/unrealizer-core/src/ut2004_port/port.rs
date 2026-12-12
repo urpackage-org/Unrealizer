@@ -23,7 +23,8 @@ use crate::games::ut2004::{
 use super::adapters::{AttachTag, PortSourceBundle, SourceGame};
 use super::calibrate::{
     apply_leaf_bone_basis_pre_mult, default_loop_sequences, enforce_quat_continuity_and_seams,
-    floor_grounded_sequence, solve_facing_yaw_snap, solve_scale_and_floor,
+    floor_grounded_sequence, solve_facing_yaw_from_gait, solve_facing_yaw_snap,
+    solve_scale_and_floor,
     solve_weapon_and_akimbo_basis, QuatAuditReport, ScaleFloorSolution, WeaponBasisSolution,
 };
 use super::motion::{
@@ -31,6 +32,7 @@ use super::motion::{
     match_locomotion_gait_rate, match_stock_floor_track, planted_foot_speed, retarget_stock_clip,
     retarget_stock_clip_delta, retarget_stock_limbs_delta, retime_sequence, seat_pelvis_height,
     shared_bones, smooth_upper_body_sequence, synthesize_hit_flinch, synthesize_vehicle_driving,
+    unfit_for_stock_slot,
 };
 use super::pose::{bounds, floor_z, Rig};
 use super::team::{resolve_team_skin, TeamSkinReport, TextureSearch};
@@ -464,7 +466,18 @@ pub fn port_bundle_to_ut2004(
                         .iter()
                         .find(|a| a.name.eq_ignore_ascii_case("Idle_Rest"))
                 });
-            if let Some(yaw_delta) = solve_facing_yaw_snap(&subj_rig, s_idle, &stock_rig, st_idle) {
+            // The forward run says which way is forward when its feet are
+            // clear about it; the idle stance otherwise.
+            let run_f = bundle
+                .closure
+                .character
+                .animations
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case("RunF"));
+            let yaw = run_f
+                .and_then(|r| solve_facing_yaw_from_gait(&subj_rig, r))
+                .unwrap_or_else(|| solve_facing_yaw_snap(&subj_rig, s_idle, &stock_rig, st_idle));
+            if let Some(yaw_delta) = yaw {
                 let mut lp = bundle.closure.character.mesh.legacy_placement.unwrap_or(
                     crate::ir::mesh::LegacyMeshPlacement {
                         origin: [0.0; 3],
@@ -600,6 +613,48 @@ pub fn port_bundle_to_ut2004(
         }
     }
 
+    // 5b2. Unreal II clips that cannot stand in their UT2004 slot give way to
+    // stock's clip moved onto the skeleton (5c3). Its engine twists the chest
+    // to the aim and blends held poses; UT2004 plays each clip as it is. Here:
+    // movement loops whose stride would need over 1.5x or under 0.67x speed
+    // to keep the feet from sliding (a patrol walk at 2x is a waddle). Other
+    // UE2 games' sets get the same test (U2XMP's long strides at half pace).
+    let mut unfit: Vec<(String, String)> = Vec::new();
+    // Movement loops that ended up being stock's clip on this skeleton.
+    let mut stock_loops: Vec<String> = Vec::new();
+    let replace_unfit = !uses_stock_anim_link
+        && matches!(bundle.game, SourceGame::Unreal2 | SourceGame::Ue2Generic);
+    if replace_unfit {
+        if let Some((_, ref stock_ch)) = stock_match {
+            let subj_rig = Rig::new(&bundle.closure.character.mesh);
+            let stock_rig = Rig::new(&stock_ch.mesh);
+            for seq in &bundle.closure.character.animations {
+                if !STOCK_SPEED_LOOPS
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(&seq.name))
+                {
+                    continue;
+                }
+                let Some(stock_seq) = stock_ch
+                    .animations
+                    .iter()
+                    .find(|a| a.name.eq_ignore_ascii_case(&seq.name))
+                else {
+                    continue;
+                };
+                if let (Some(v), Some(rv)) = (
+                    planted_foot_speed(&subj_rig, seq),
+                    planted_foot_speed(&stock_rig, stock_seq),
+                ) {
+                    let k = rv / v.max(1e-3);
+                    if v > 1.0 && rv > 1.0 && !(0.67..=1.5).contains(&k) {
+                        unfit.push((seq.name.clone(), format!("stride needs {k:.1}x speed")));
+                    }
+                }
+            }
+        }
+    }
+
     // 5c. Match locomotion gait rates to UT2004 pawn speeds (440 run / 176 walk)
     // and populate real footstep notifies on locomotion cycles.
     if !uses_stock_anim_link
@@ -709,6 +764,50 @@ pub fn port_bundle_to_ut2004(
                     .animations
                     .retain(|a| !a.name.eq_ignore_ascii_case("Vehicle_Driving"));
             }
+            // 5b2 continued, now that 5c2's stand-ins exist: held poses,
+            // turned bodies and one-shots far off stock's length. The unfit
+            // clips step aside for stock's below, and come back if stock's
+            // cannot be moved onto this skeleton.
+            let mut set_aside = Vec::new();
+            if replace_unfit {
+                let run_f = find(&bundle.closure.character.animations, "RunF");
+                let stock_run_f = find(&stock_ch.animations, "RunF");
+                let is = |list: &[&str], n: &str| list.iter().any(|x| x.eq_ignore_ascii_case(n));
+                for seq in &bundle.closure.character.animations {
+                    if unfit.iter().any(|(n, _)| n.eq_ignore_ascii_case(&seq.name)) {
+                        continue;
+                    }
+                    let Some(stock_seq) = stock_ch
+                        .animations
+                        .iter()
+                        .find(|a| a.name.eq_ignore_ascii_case(&seq.name))
+                    else {
+                        continue;
+                    };
+                    if seq.name.to_ascii_lowercase().starts_with("vehicle") {
+                        continue;
+                    }
+                    if let Some(why) = unfit_for_stock_slot(
+                        &subj_rig,
+                        seq,
+                        run_f.as_ref(),
+                        &stock_rig,
+                        stock_seq,
+                        stock_run_f.as_ref(),
+                        is(STOCK_SPEED_LOOPS, &seq.name),
+                        is(STOCK_LENGTH_CLIPS, &seq.name),
+                    ) {
+                        unfit.push((seq.name.clone(), why));
+                    }
+                }
+                bundle.closure.character.animations.retain(|a| {
+                    let out = unfit.iter().any(|(n, _)| n.eq_ignore_ascii_case(&a.name));
+                    if out {
+                        set_aside.push(a.clone());
+                    }
+                    !out
+                });
+            }
             let mut added = Vec::new();
             let seat: &[&str] = if own_shape_seat {
                 &["Vehicle_Driving"]
@@ -757,7 +856,37 @@ pub fn port_bundle_to_ut2004(
                         let _ =
                             match_stock_floor_track(&subj_rig, &mut seq, &stock_rig, &stock_seq);
                     }
+                    if replace_unfit {
+                        stock_loops.push(slot.to_string());
+                    }
                     bundle.closure.character.animations.push(seq);
+                }
+            }
+            // The own-shape seat has to sit like stock's all the same. Where
+            // it does not (heavy armour whose shoulders stand above the
+            // head), the usual seat (5d) is built instead.
+            if own_shape_seat {
+                let seat_fails = verify_character_against_stock(
+                    &package_name,
+                    &subj_rig,
+                    &bundle.closure.character.animations,
+                    "stock",
+                    &stock_rig,
+                    &stock_ch.animations,
+                    &VerifyThresholds::default(),
+                )
+                .checks
+                .iter()
+                .find(|c| c.name == "vehicles")
+                .is_some_and(|c| c.status == CheckStatus::Fail);
+                if seat_fails {
+                    own_shape_seat = false;
+                    bundle
+                        .closure
+                        .character
+                        .animations
+                        .retain(|a| !a.name.eq_ignore_ascii_case("Vehicle_Driving"));
+                    added.retain(|a| !a.starts_with("Vehicle_Driving"));
                 }
             }
             if !added.is_empty() {
@@ -812,6 +941,32 @@ pub fn port_bundle_to_ut2004(
                     rest.len(),
                     rest.join(", ")
                 ));
+            }
+            if !unfit.is_empty() {
+                let mut kept = Vec::new();
+                for seq in set_aside {
+                    if find(&bundle.closure.character.animations, &seq.name).is_none() {
+                        kept.push(seq.name.clone());
+                        bundle.closure.character.animations.push(seq);
+                    }
+                }
+                notes.push(format!(
+                    "{} source clip(s) did not fit their UT2004 slot and gave way to stock's: {}",
+                    unfit.len() - kept.len(),
+                    unfit
+                        .iter()
+                        .filter(|(n, _)| !kept.contains(n))
+                        .map(|(n, why)| format!("{n} ({why})"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+                if !kept.is_empty() {
+                    notes.push(format!(
+                        "kept {} unfit source clip(s) stock's could not replace: {}",
+                        kept.len(),
+                        kept.join(", ")
+                    ));
+                }
             }
         }
     }
@@ -1143,6 +1298,22 @@ pub fn port_bundle_to_ut2004(
                     d / rd
                 } else {
                     continue;
+                };
+                // A stock loop moved onto a body with shorter legs (heavy
+                // armour) takes a shorter stride: split the gap between
+                // stepping faster and letting the feet slide, and never step
+                // past 1.5x stock's pace.
+                let k = if is(STOCK_SPEED_LOOPS)
+                    && stock_loops.iter().any(|n| n.eq_ignore_ascii_case(&seq.name))
+                {
+                    // Up to a quarter faster or slower it simply keeps pace.
+                    if k >= 1.0 {
+                        k.sqrt().max(k.min(1.25)).min(1.5)
+                    } else {
+                        k.sqrt().min(k.max(0.8)).max(0.67)
+                    }
+                } else {
+                    k
                 };
                 if (k - 1.0).abs() > 0.01 {
                     retime_sequence(seq, k);

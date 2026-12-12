@@ -1128,3 +1128,30 @@ sweep on UC2, Unreal II, UT2004, UT3 Xbox 360, UT99 Dreamcast and UT4.
 - A U2XMP class mesh uses stock Biped bone names, so the record leaves `Ragdoll=` empty and gets the species default (`Male2`); its deaths ragdoll fine.
 - `scripts/verify_ut2004_fx_client.py --bots ROUNDS` runs a team match of bots as the ports (local player spectates) and photographs each one; `--death <DamageType>` picks the probe's kill type.
 - Unreal II Golem meshes reached the IR wound the other way from UE2 meshes (the loader's Y/Z swap is a mirror). Blender, the photo renderer (`cull_mode: None`) and the OldUnreal 3374 GL client draw both sides, so every check passed; retail UT2004 (D3D, Steam/Proton) culls back faces and drew 30 of 36 U2 ports inside out. The Golem port adapter now reverses each triangle. Measure winding by the signed enclosed volume in corner order against a stock mesh (stock about -0.14 of the bounding box; flipped U2 ports +0.05 to +0.10); the U2 pack's own meshes and U2XMP match stock. portcheck's `faces` item does this. The Steam `UT2004.exe` hangs under plain wine without the Steam client, so the D3D client cannot run offscreen here.
+
+## Unreal II ports moving like stock (2026-12-11)
+
+Owner playtest of the U2 pack: "stiff, waddling, some facing sideways". Four causes, all in how Unreal II clips fill UT2004 slots:
+
+- Unreal II dodge and wall-dodge clips are 2-frame held poses (U2 blends poses in code). In UT2004 they play as a freeze. Measure: limb sweep (box each pose joint sweeps relative to the pelvis, summed, over reach) under a quarter of stock's where stock's is over 1.5.
+- U2 locomotion loops are authored for other ground speeds: matching stock's foot speed retimed `RunB` 2.2-8x, `WalkF` 2.3x, `WalkL/R` 0.6x, and one-shots were squeezed (`Jump_Takeoff` 3.3x, `Weapon_Switch` 2x). Past about 1.5x a loop reads as a waddle.
+- U2 strafe clips turn the whole trunk 40-65 degrees (U2 twists the chest toward the aim in code; UT2004 does not), so a strafing port runs sideways-on.
+- Heavy armour (`MercHeavy *` bones) and Skaarj (`Skaarj *` bones) got no facing turn and no `Bip01` rename: the rename only knew the `Merc ` prefix, and the idle-based quarter-turn snap fails on a bladed idle stance. They moved sideways and had no `Bip01 Spine` for the fire channel.
+
+Fixes in `ut2004_port`:
+
+- Facing comes from the forward run first (`solve_facing_yaw_from_gait`): the planted foot of `RunF` slides straight back, whatever the stance. The idle snap is the fallback.
+- `rename_golem_merc_to_bip01` takes the prefix from the root bone's own name.
+- For `SourceGame::Unreal2` and `Ue2Generic` (U2XMP), a source clip that cannot fit its UT2004 slot (`motion::unfit_for_stock_slot`: held pose, trunk turned over 35 degrees, stride needing under 0.67x or over 1.5x speed, timed one-shot under half or over twice stock's length) is set aside and stock's clip is retargeted onto the skeleton instead; if stock cannot be retargeted the source clip stays. The port report lists each swap and why.
+- A stock loop moved onto a short-legged body (heavy armour) still needs 1.6-3.4x speed to keep its feet planted. Its retime is the full `k` up to 1.25x, then `sqrt(k)`, capped at 1.5x (and the mirror below 1): past a quarter, half the gap goes to step rate and half to foot slide. portcheck's `timing` item reports the slide; that is the trade, not a bug.
+- `load_port_source` labelled every non-UC1 UE2 package (U2XMP is v126 licensee 0) as `SourceGame::Uc1`; it now says `Ue2Generic`, which is what the clip test keys on.
+
+Measuring facing (hard-won):
+
+- Knee line and hip-origin facing are both unreliable. Stock UT2004's left hip sits 26 degrees ahead of its right in every clip, so compare a clip's trunk yaw with the same skeleton's own `RunF`, never with zero or with another skeleton.
+- A perspective three-quarter shot makes a straight row look turned. Film facing from far away with a narrow lens (1500 UU, about 24 degrees) from the front, the side and above.
+
+Test tooling:
+
+- `scripts/verify_ut2004_fx_client.py --lineup ANIMS.txt --names A,B,...` stands stock Natron and Sphinx beside the named ports in open air on `CTF-FaceClassic`, loops each listed animation on all of them (2.4 s each, name on screen), three passes (front, side, top-down), and films it to `lineup.mp4`. The local player is a spectator (a pawn falls or gets shot). The client log is block-buffered, so the probe quits the game itself when done.
+- `--bots N --record SECONDS` films a bot match, holding the camera on each bot.

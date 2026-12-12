@@ -338,6 +338,31 @@ pub fn solve_facing_yaw_snap(
     }
 }
 
+/// Facing from the forward run: in `RunF` the planted foot moves straight
+/// back under the body, whatever the stance. Returns the quarter-turn yaw
+/// (Unreal units, `None` = already faces +X) when the feet give a clear
+/// answer: at least 6 planted samples moving steadily one way within 25
+/// degrees of an axis. An aiming idle is bladed (Unreal II's heavy armour
+/// and Skaarj stand 65 to 80 degrees off their run), which
+/// [`solve_facing_yaw_snap`] rounds to the wrong quarter.
+pub fn solve_facing_yaw_from_gait(rig: &Rig<'_>, run_f: &IrAnimSequence) -> Option<Option<i32>> {
+    let (back, steady, n) = super::motion::planted_foot_drift(rig, run_f)?;
+    if n < 6 || steady < 0.6 {
+        return None;
+    }
+    let fwd = (-back[1]).atan2(-back[0]).to_degrees();
+    let quarters = (-fwd / 90.0).round();
+    if (fwd + quarters * 90.0).abs() > 25.0 {
+        return None;
+    }
+    Some(match (quarters as i32).rem_euclid(4) {
+        1 => Some(16384),
+        2 => Some(32768),
+        3 => Some(-16384),
+        _ => None,
+    })
+}
+
 /// Solve exact uniform `MESH SCALE` and `MESH ORIGIN` (keeping `rotation` as
 /// `RotOrigin`) so that `mesh` posed in `idle_seq` frame 0 (or bind pose when
 /// `None`) stands exactly `target_height` UU tall with its feet at

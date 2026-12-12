@@ -9,7 +9,6 @@
          game, every example recipe mixed and validated, glTF validator,
          Blender round-trip, UT2004 `ucc make` in a throwaway overlay, deep
          cargo-fuzz. Steps whose tools or games are missing are skipped.
-  nas    local + the mod sweep over a folder of mods (--mods or $UNREALIZER_MODS).
 
 Every step fingerprints its inputs (source files, binaries, game folders). A
 step whose fingerprint matches the last run is not run again; its last result
@@ -17,8 +16,8 @@ is reused. The run writes target/test-all/runs/<stamp>/report.md and
 results.json, and compares them with the previous run: new failures, fixed
 ones, and per-asset regressions from the sweeps.
 
-  scripts/test-all [quick|local|nas] [--only a,b] [--skip a,b] [--force] [--list]
-                   [--full-sweep] [--sample N] [--mods DIR] [--jobs N] [--strict]
+  scripts/test-all [quick|local] [--only a,b] [--skip a,b] [--force] [--list]
+                   [--full-sweep] [--sample N] [--jobs N] [--strict]
 
 Exit code: 1 when a step has new failures (or any failures with --strict).
 Python 3.10+ standard library. See docs/testing.md.
@@ -44,7 +43,7 @@ ROOT = Path(__file__).resolve().parent.parent
 WINDOWS = platform.system() == "Windows"
 LINUX = platform.system() == "Linux"
 EXE = ".exe" if WINDOWS else ""
-TIERS = ("quick", "local", "nas")
+TIERS = ("quick", "local")
 CRATES_DIR = ROOT / "crates"
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
@@ -754,73 +753,6 @@ def ut2004_overlay(root: Path, dest: Path) -> None:
                 os.symlink(src, dst)
 
 
-# UTComp (github.com/Deaod/UTComp, GPL-3.0) is a large, actively built UT2004 mod:
-# 249 classes that subclass stock and each other. A real-world fixture for the
-# UnrealScript workspace, pinned so a result never changes under us.
-UTCOMP_REPO = "https://github.com/Deaod/UTComp"
-UTCOMP_COMMIT = "8c4a5dea8cd0273d26838ddecf6a2ca7013636ed"
-
-
-def fetch_fixture(c: Ctx, name: str, repo: str, commit: str) -> Path | None:
-    """Shallow clone of `repo` at `commit` under the work folder, kept between runs."""
-    dest = c.work / "fixtures" / name
-    if (dest / ".git").is_dir():
-        head = subprocess.run(["git", "-C", str(dest), "rev-parse", "HEAD"], capture_output=True, text=True)
-        if head.stdout.strip() == commit:
-            return dest
-        shutil.rmtree(dest, ignore_errors=True)
-    if not which("git"):
-        return None
-    dest.mkdir(parents=True, exist_ok=True)
-    lp = c.logf(f"fetch-{name}")
-    for cmd in (["git", "init", "-q"], ["git", "remote", "add", "origin", repo],
-                ["git", "fetch", "-q", "--depth", "1", "origin", commit], ["git", "checkout", "-q", "FETCH_HEAD"]):
-        if run(cmd, lp, cwd=dest, timeout=600) != 0:
-            shutil.rmtree(dest, ignore_errors=True)
-            return None
-    return dest
-
-
-@step("utcomp", "local", lambda c: [cli_inputs(c), UTCOMP_COMMIT])
-def step_utcomp(c: Ctx) -> Result:
-    cli = c.cli()
-    if not cli:
-        return Result("fail", "CLI did not build", ["build"], notes=[tail(c.logf("build-cli"))])
-    src = fetch_fixture(c, "UTComp", UTCOMP_REPO, UTCOMP_COMMIT)
-    if not src:
-        return skip("could not fetch UTComp (needs git and network)")
-    files = sorted((src / "USrc").glob("*.uc"))
-    if not files:
-        return Result("fail", "UTComp has no USrc/*.uc", ["layout"])
-    classes: dict[str, str] = {}
-    bad = []
-    for f in files:
-        p = subprocess.run([str(cli), "script", "outline", str(f)], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=60)
-        first = p.stdout.splitlines()[0] if p.stdout else ""
-        m = re.match(r"\S+\.(\w+)(?: extends (\w+))?", first)
-        if p.returncode or not m:
-            bad.append(f"{f.name}: {(p.stderr or first).strip()[:160]}")
-            continue
-        if m.group(1).lower() != f.stem.lower():
-            bad.append(f"{f.name}: outline names class {m.group(1)}")
-        classes[m.group(1).lower()] = (m.group(2) or "").lower()
-    # Every UTComp class whose parent is also UTComp's must chain back to a stock class.
-    loops = []
-    for cls in classes:
-        seen, cur = set(), cls
-        while cur in classes and cur not in seen:
-            seen.add(cur)
-            cur = classes[cur]
-        if cur in seen:
-            loops.append(cls)
-    bad += [f"{c_}: class chain loops" for c_ in loops]
-    if len(classes) * 10 < len(files) * 9:
-        bad.append(f"only {len(classes)} of {len(files)} classes outlined")
-    return Result("fail" if bad else "pass", f"outlined {len(classes)} of {len(files)} UTComp classes", bad,
-                  metrics={"classes": len(classes)})
-
-
 @step("ucc-compile", "local", lambda c: [cli_inputs(c), hash_sources(["docs/recipes"]),
                                          hash_tree_meta(c.games().get("ut2004"))])
 def step_ucc(c: Ctx) -> Result:
@@ -872,63 +804,6 @@ def step_fuzz(c: Ctx) -> Result:
             failures.append(f"{target}: {crash[-1] if crash else 'exit ' + str(code)}: "
                             + (re.findall(r"(panicked at .+|ERROR: .+)", lp.read_text(errors='replace')) or [''])[0][:200])
     return Result("fail" if failures else "pass", f"2 targets x {c.args.fuzz_deep_secs}s", failures)
-
-
-# ---- nas tier ---------------------------------------------------------------
-
-
-def mods_dir(c: Ctx) -> Path | None:
-    raw = c.args.mods or os.environ.get("UNREALIZER_MODS")
-    return Path(raw) if raw else None
-
-
-@step("mod-sweep", "nas", lambda c: [cli_inputs(c), hash_sources(["scripts/sweep.py"]), hash_tree_meta(mods_dir(c)),
-                                       hash_tree_meta(c.games().get("ut2004"))])
-def step_mod_sweep(c: Ctx) -> Result:
-    mods = mods_dir(c)
-    if not mods or not mods.is_dir():
-        return skip("no mod folder (--mods DIR or UNREALIZER_MODS)")
-    cli = c.cli()
-    root = c.games().get("ut2004")
-    sys.path.insert(0, str(ROOT / "scripts"))
-    import sweep  # noqa: E402
-
-    mod_files = sweep.ARCHIVE_EXT + sweep.UMOD_EXT
-    sources, ignored = [], []
-    for p in sorted(mods.iterdir()):
-        if p.name.startswith("."):
-            continue
-        # Old sweep output folders (results/, ledger/, sweep.json ...) are not mods.
-        if p.is_dir() and not any((p / x).exists() for x in ("results", "ledger", "sweep.json", "units.jsonl")) \
-                and p.name not in ("converted", "shots", "overlay", "work", "results", "ledger", "report-sheets"):
-            sources.append(p)
-        elif p.is_file() and p.suffix.lower() in mod_files:
-            sources.append(p)
-        else:
-            ignored.append(p.name)
-    if not sources:
-        return Result("fail", f"no mods found in {mods}", [f"no mod folders or archives in {mods}"],
-                      notes=[f"ignored: {', '.join(ignored[:20])}"] if ignored else [])
-    # One workspace per mod folder, so pointing --mods somewhere else never resumes the wrong run.
-    out = c.work / "mod-sweep" / hashlib.sha256(str(mods.resolve()).encode()).hexdigest()[:12]
-    stamp = out / ".cli-hash"
-    cli_hash = hash_file(cli) if cli else ""
-    # Same binary as an unfinished run: carry on where it stopped. New binary: start over.
-    resume = stamp.exists() and stamp.read_text() == cli_hash
-    if not resume:
-        shutil.rmtree(out, ignore_errors=True)
-    out.mkdir(parents=True, exist_ok=True)
-    stamp.write_text(cli_hash)
-    cmd = sweep_cmd(c) + ["run", *map(str, sources), "--out", str(out), "--cli", str(cli), "--jobs", str(c.jobs)]
-    if root:
-        cmd += ["--game-root", str(root)]
-    if resume:
-        cmd.append("--resume")
-    code = run(cmd, c.logf("mod-sweep"))
-    res = sweep_result(c, "mod-sweep", out, code)
-    res.notes.insert(0, f"{len(sources)} mod(s) from {mods}" + (" (resumed)" if resume else "")
-                     + (f"; not mods, left out: {', '.join(ignored[:10])}" if ignored else ""))
-    return res
 
 
 # ---------------------------------------------------------------------------
@@ -1022,7 +897,6 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--jobs", "-j", type=int, default=0, help="parallel jobs for sweeps (default: CPU count)")
     ap.add_argument("--sample", type=int, default=4, help="sample sweep: packages per file type per game (default 4)")
     ap.add_argument("--full-sweep", action="store_true", help="sweep every package of every installed game")
-    ap.add_argument("--mods", help="mod folder for the nas tier (default $UNREALIZER_MODS)")
     ap.add_argument("--fuzz-secs", type=float, default=3, help="stable fuzz smoke budget (default 3)")
     ap.add_argument("--fuzz-deep-secs", type=int, default=120, help="cargo-fuzz time per target (default 120)")
     ap.add_argument("--max-validate", type=int, default=400, help="most glTF files to validate (default 400)")

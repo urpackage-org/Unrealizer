@@ -233,7 +233,10 @@ mod tests {
     #[test]
     #[ignore]
     fn dump_ut3_krall() {
-        let p = std::path::Path::new(env!("HOME")).join(
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let p = std::path::Path::new(&home).join(
             ".local/share/Steam/steamapps/common/Unreal Tournament 3/UTGame/CookedPC/Characters/CH_AnimKrall.upk",
         );
         let (pkg, data) = crate::package::Package::open(&p).unwrap();

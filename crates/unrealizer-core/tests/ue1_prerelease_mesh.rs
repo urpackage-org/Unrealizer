@@ -11,7 +11,7 @@ use unrealizer_core::assets::common::export_class_name;
 use unrealizer_core::assets::ue1;
 use unrealizer_core::package::Package;
 
-const ROOT: &str = "/mnt/truenas-nfs/archive/UNREAL/unpacked-installers/01-unreal-1995-1998";
+const ROOT: &str = "UNREAL/unpacked-installers/01-unreal-1995-1998";
 const U088: &str =
     "ia-unreal-1997-11-18-88/Unreal_1997_11_18_88/Unreal_1997_11_18_88_nested/app/System";
 const MARCH98: &str = "datadungeon-unreal_1998/distributions/unsorted/u1/U1/Unreal Dev files/Unreal_Dev_Misc_nested/March1998/UnrealI.u";
@@ -20,7 +20,7 @@ fn nas(rel: &str) -> Option<(Package, Vec<u8>)> {
     if std::env::var_os("UNREALIZER_TEST_ASSETS").is_some_and(|v| v.is_empty()) {
         return None;
     }
-    let path = PathBuf::from(ROOT).join(rel);
+    let path = unrealizer_core::test_support::archive_path(ROOT)?.join(rel);
     let data = std::fs::read(&path).ok()?;
     let pkg = Package::parse(&data).expect("parse pre-release package");
     Some((pkg, data))

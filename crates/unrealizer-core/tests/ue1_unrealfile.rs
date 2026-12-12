@@ -12,7 +12,8 @@ use unrealizer_core::assets::ue1;
 use unrealizer_core::package::unrealfile::UNREALFILE_TAG;
 use unrealizer_core::package::{ObjectRef, Package};
 
-const ROOT: &str = "/mnt/truenas-nfs/archive/UNREAL/unpacked-installers/01-unreal-1995-1998/datadungeon-unreal_1998/distributions";
+const ROOT: &str =
+    "UNREAL/unpacked-installers/01-unreal-1995-1998/datadungeon-unreal_1998/distributions";
 const V0864: &str = "1997-05-24_microsoft_windows_v0.864v_prototype/unreal0864v/app";
 const V0866: &str =
     "1997-06-17_microsoft_windows_v0.866q_prototype/repacks/0.866q_17-6-1997/Unreal0866q_nested/app";
@@ -29,7 +30,7 @@ fn nas(rel: &str) -> Option<(Package, Vec<u8>)> {
     if std::env::var_os("UNREALIZER_TEST_ASSETS").is_some_and(|v| v.is_empty()) {
         return None;
     }
-    let path = PathBuf::from(ROOT).join(rel);
+    let path = unrealizer_core::test_support::archive_path(ROOT)?.join(rel);
     let data = std::fs::read(&path).ok()?;
     let pkg = Package::parse(&data).expect("parse Unrealfile package");
     assert_eq!(pkg.header.tag, UNREALFILE_TAG);
@@ -97,7 +98,7 @@ fn read_tree(dir: &str) -> Option<(usize, usize, usize)> {
             }
         }
     }
-    let root = PathBuf::from(ROOT);
+    let root = unrealizer_core::test_support::archive_path(ROOT)?;
     let mut files = Vec::new();
     walk(&root.join(dir), &mut files);
     let mut totals = (0, 0, 0);

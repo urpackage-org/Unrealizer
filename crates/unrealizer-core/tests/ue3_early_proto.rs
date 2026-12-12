@@ -8,15 +8,15 @@ use unrealizer_core::convert::character::load_ue3_closure;
 use unrealizer_core::ir::closure::CharacterSource;
 use unrealizer_core::package::Package;
 
-const NAS: &str =
-    "/mnt/truenas-nfs/archive/UNREAL/prototype-unpack-2026-12-11/ue3-v469/UnrealEngine3v469";
+const NAS: &str = "UNREAL/prototype-unpack-2026-12-11/ue3-v469/UnrealEngine3v469";
 
 fn sample(rel: &str) -> Option<Vec<u8>> {
     let local = unrealizer_core::test_support::test_asset(
         env!("CARGO_MANIFEST_DIR"),
         &format!("ue3-v469/{rel}"),
     );
-    let path = local.unwrap_or_else(|| std::path::Path::new(NAS).join(rel));
+    let path =
+        local.or_else(|| unrealizer_core::test_support::archive_path(NAS).map(|r| r.join(rel)))?;
     std::fs::read(path).ok()
 }
 

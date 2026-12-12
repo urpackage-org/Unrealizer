@@ -497,16 +497,18 @@ mod tests {
         assert_eq!(default_skin_name("Other", 0), None);
     }
 
-    const PROTO_SYSTEM: &str =
-        "/mnt/truenas-nfs/archive/UNREAL/prototype-unpack-2026-12-11/utx-build-763/UTX-Build/System";
+    const PROTO_SYSTEM: &str = "UNREAL/prototype-unpack-2026-12-11/utx-build-763/UTX-Build/System";
 
     /// Every player body in the real build reads as a humanoid with sane
     /// skinning, and its animation set maps onto it (skips when the NAS
     /// sample is not mounted).
     #[test]
     fn reads_real_build_763_player_bodies() {
-        let path = std::path::Path::new(PROTO_SYSTEM).join("XPlayers_rc.u");
-        let anims = std::path::Path::new(PROTO_SYSTEM).join("XPlayerAnims_rc.u");
+        let Some(system) = crate::test_support::archive_path(PROTO_SYSTEM) else {
+            return;
+        };
+        let path = system.join("XPlayers_rc.u");
+        let anims = system.join("XPlayerAnims_rc.u");
         let (Ok(data), Ok(anim_data)) = (std::fs::read(&path), std::fs::read(&anims)) else {
             return;
         };

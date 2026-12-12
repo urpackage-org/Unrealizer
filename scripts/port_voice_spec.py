@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -89,7 +90,9 @@ UT99_GIBS = {"UT99SoldierSB": "Human", "UT99PS2MaleSB": "Human", "UT99SGirlSB": 
 # Each port's own ragdoll: the source game's ragdoll asset (fitted to the port
 # by Unrealizer) and the hair / cloth chains that should flop on death.
 UC2_KA = HOME / "Projects/UC2 Characters for UT2004/unreal_championship_2_source/UC2004/KarmaData/RagDolls.ka"
-UC1_KA_ARCHIVE = Path("/mnt/truenas/archive/UNREAL/preservation-archive/12-console-and-os-ports/"
+# Archive of original game builds: set UNREALIZER_ARCHIVE, or link it at test-assets/archive.
+ARCHIVE = Path(os.environ.get("UNREALIZER_ARCHIVE") or Path(__file__).resolve().parents[1] / "test-assets/archive")
+UC1_KA_ARCHIVE = (ARCHIVE / "UNREAL/preservation-archive/12-console-and-os-ports/"
                       "ia-unreal-championship-xbox-redump/"
                       "Unreal Championship (USA, Europe) (En,Fr,De,Es,It) (Extracted Redump).7z")
 UC1_KA = HOME / ".cache/unrealizer/uc1_karma/Human.ka"

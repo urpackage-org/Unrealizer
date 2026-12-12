@@ -12,14 +12,14 @@ use unrealizer_core::assets::ue1::unreal_resource::{
 };
 use unrealizer_core::assets::ue1::{is_loose_model_path, load_loose_asset};
 
-const ROOT: &str = "/mnt/truenas-nfs/archive/UNREAL/prototype-unpack-2026-12-11";
+const ROOT: &str = "UNREAL/prototype-unpack-2026-12-11";
 const MONSTER: &str = "u1-1995-monster-tech-demo/ROR-UNRM.RAR_x";
 
 fn nas(rel: &str) -> Option<PathBuf> {
     if std::env::var_os("UNREALIZER_TEST_ASSETS").is_some_and(|v| v.is_empty()) {
         return None;
     }
-    let path = PathBuf::from(ROOT).join(rel);
+    let path = unrealizer_core::test_support::archive_path(ROOT)?.join(rel);
     path.is_file().then_some(path)
 }
 

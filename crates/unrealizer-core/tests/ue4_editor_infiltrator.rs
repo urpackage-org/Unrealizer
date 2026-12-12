@@ -11,12 +11,13 @@ use unrealizer_core::assets::common::export_class_name;
 use unrealizer_core::assets::ue45::{skeletal_mesh::read_skeletal_mesh, texture::read_texture};
 use unrealizer_core::package::Package;
 
-const NAS: &str = "/mnt/truenas-nfs/archive/UNREAL/prototype-unpack-2026-12-11/infiltrator-UE4_4-26/InfiltratorDemo/Content/Character";
+const NAS: &str =
+    "UNREAL/prototype-unpack-2026-12-11/infiltrator-UE4_4-26/InfiltratorDemo/Content/Character";
 
 fn sample(rel: &str) -> Option<PathBuf> {
     let root = std::env::var_os("UNREALIZER_INFILTRATOR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(NAS));
+        .or_else(|| unrealizer_core::test_support::archive_path(NAS))?;
     let p = root.join(rel);
     p.is_file().then_some(p)
 }

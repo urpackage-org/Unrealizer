@@ -10,14 +10,13 @@ use std::path::PathBuf;
 use unrealizer_core::assets::ue2;
 use unrealizer_core::package::Package;
 
-const ROOT: &str =
-    "/mnt/truenas-nfs/archive/UNREAL/prototype-unpack-2026-12-11/uw-v2227/Animations";
+const ROOT: &str = "UNREAL/prototype-unpack-2026-12-11/uw-v2227/Animations";
 
 fn nas(file: &str) -> Option<(Package, Vec<u8>)> {
     if std::env::var_os("UNREALIZER_TEST_ASSETS").is_some_and(|v| v.is_empty()) {
         return None;
     }
-    let data = std::fs::read(PathBuf::from(ROOT).join(file)).ok()?;
+    let data = std::fs::read(unrealizer_core::test_support::archive_path(ROOT)?.join(file)).ok()?;
     let pkg = Package::parse(&data).expect("parse Unreal Warfare package");
     Some((pkg, data))
 }

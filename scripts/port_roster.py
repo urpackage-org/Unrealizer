@@ -29,7 +29,7 @@ import port_voice_spec as pvs  # noqa: E402
 HOME = Path.home()
 U2_GAME = HOME / ".local/share/Steam/steamapps/common/Unreal II The Awakening"
 U2_CHARS = U2_GAME / "Meshes/Characters"
-U2_XMP = Path("/mnt/truenas/archive/projects/UNREAL/UNREAL2SE/U2XMP")
+U2_XMP = pvs.ARCHIVE / "projects/UNREAL/UNREAL2SE/U2XMP"
 U2_PACK = HOME / "Projects/U2 Characters for UT2004"
 U2_UPL = U2_PACK / "work/05_package/dist/System/xplayersU2Chars.upl"
 

@@ -1,9 +1,8 @@
 # Sweep: batch-test many packages
 
-`scripts/sweep.py` runs Unrealizer over whole game installs, mod folders and mod
+`scripts/sweep.py` runs Unrealizer over whole official game installs and
 archives, then reports what broke. It is test tooling: it only calls the
-`unrealizer` CLI. It grew out of a run over the top 50 UT2004 mods (2,453
-packages, 15,030 renders). It also keeps an asset ledger: one row for every
+`unrealizer` CLI. Our own test runs use official game packages only. It also keeps an asset ledger: one row for every
 export of every package, so a run can say what happened to each asset.
 
 ```
@@ -130,8 +129,7 @@ An error in one source is recorded in its results and does not stop the other
 sources. A folder with no packages in it (only loose console files) is not an
 error.
 
-Per-source results go to `<out>/results/<id>.json`, in the same format as the
-2026-12-03 mod sweep.
+Per-source results go to `<out>/results/<id>.json`.
 
 ## Asset ledger
 

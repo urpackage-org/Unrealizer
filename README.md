@@ -213,7 +213,7 @@ Run `unrealizer support` (or read [docs/games.md](docs/games.md)) for the full p
 - **3D printing:** `unrealizer print` builds watertight STL, 3MF, and OBJ meshes ready for slicers ([docs/3d-printing.md](docs/3d-printing.md)).
 - **Batch export:** `unrealizer batch` converts an entire install or mod folder and generates `batch-report.json` ([docs/batch.md](docs/batch.md)).
 - **Built-in MCP server & live viewer bridge:** `unrealizer mcp` (easy config via `unrealizer mcp setup` or `Help -> AI Assistant Setup...`) exposes 31 tools for scanning, conversion, mathematical UT2004 character porting and verification, character & weapon mixing, map building, 3D printing, inline PNG previews, and live 3D viewer control (open packages or `.recipe.json` mixes, camera, materials, animations, screenshots, and glTF export) to Claude, Cursor, VS Code, Gemini, and other MCP clients ([docs/mcp.md](docs/mcp.md)).
-- **Large test sweeps:** `scripts/sweep.py` runs batch conversion, renders, and script extraction over whole installs or mod collections and writes a pass/fail report with contact sheets ([docs/sweep.md](docs/sweep.md)).
+- **Large test sweeps:** `scripts/sweep.py` runs batch conversion, renders, and script extraction over whole official game installs and writes a pass/fail report with contact sheets ([docs/sweep.md](docs/sweep.md)).
 - **Shareable recipes gallery:** `unrealizer recipe check` and `unrealizer recipe gallery` validate mixes and build a static gallery page ([docs/recipes/](docs/recipes/README.md), [built-in examples](docs/recipes/examples/index.html)).
 - **Bug reporter, logs & update checker:** `Help -> Report a Bug...` copies a pre-filled GitHub issue report with local paths redacted and an optional asset header snapshot, alongside rolling 5-session logs and a background release update check.
 
@@ -225,7 +225,7 @@ Everything is still in testing. Here is how much testing each part has had:
 
 | Feature | Status | Tested so far |
 | --- | --- | --- |
-| Converting characters, weapons, textures and sounds (UE1-UE3) | In testing | Run over every supported game install and the top 50 UT2004 mods. Some packages still convert wrong. |
+| Converting characters, weapons, textures and sounds (UE1-UE3) | In testing | Run over every supported official game install. Some packages still convert wrong. |
 | Maps and static meshes (UE1-UE3) | In testing | Stock maps from the supported games. Not every map feature carries over. |
 | UE4 / UE5 games | In testing | UT4 and the UE4/UE5 games in our test sweeps. Many UE4/UE5 games change the format, so some won't read. |
 | Pre-release and prototype builds | New, in testing | Only the specific builds named in [docs/games.md](docs/games.md). |

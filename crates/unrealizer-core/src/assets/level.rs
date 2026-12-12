@@ -587,7 +587,7 @@ pub fn read_model_polys(
             || (pkg.header.version == 69 && pkg.header.licensee_version >= 15));
     // Early UE2 nodes keep a dead 16-byte InclusiveSphereBound after
     // ExclusiveSphereBound: Unreal II (v110), E3A (v83/635+), and UT2003-era saves
-    // (v100/25 and ChaosUT2 v121/29), gone by v126 (UT2004). UC1 (v119) stays as before.
+    // (v100/25 and v121/29), gone by v126 (UT2004). UC1 (v119) stays as before.
     let dead_sphere = early_ue2_utx
         || u2_e3a
         || ut2003_pre

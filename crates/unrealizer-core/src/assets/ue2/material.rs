@@ -1831,8 +1831,8 @@ mod tests {
 
     #[test]
     fn shader_env_specular_becomes_a_reflection() {
-        // Dark diffuse, env-map Specular masked by the mask's alpha (the
-        // Master Chief / Crysis nanosuit skin pattern).
+        // Dark diffuse, env-map Specular masked by the mask's alpha (a
+        // common armour skin pattern).
         let mut b = Builder::default();
         let d = b.texture("D", [30, 30, 30, 255], false);
         let colours = [

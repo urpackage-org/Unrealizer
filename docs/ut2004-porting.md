@@ -106,7 +106,7 @@ unrealizer port-ut2004 "<UT99>/System/BotPack.u" \
   --name UT99Soldier --ut2004 "<UT2004>" --compile --strict
 ```
 
-You can also run the standalone verifier on any existing UT2004 character `.ukx` or `.u` package (including community mods or your own packs):
+You can also run the standalone verifier on any existing UT2004 character `.ukx` or `.u` package (including your own packs):
 
 ```sh
 unrealizer verify-ut2004 "<UT2004>/Animations/MyPack.ukx" \

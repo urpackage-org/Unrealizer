@@ -86,18 +86,31 @@ pub(super) fn parse_skeletal_mesh(
         });
     }
 
-    let _mesh_origin = r.read_fvector()?;
-    let _rot_origin = r.read_frotator()?;
+    let mesh_origin = r.read_fvector()?;
+    let rot_origin = r.read_frotator()?;
 
     // RefSkeleton + SkeletalDepth.
     let bones = read_ref_skeleton(&mut r, pkg)?;
     let _skeletal_depth = r.read_i32()?;
 
-    // LODModels.
-    let lod_count = read_count(&mut r)?;
     let mut mesh = IrSkeletalMesh::new(export.object_name.clone());
     mesh.materials = materials;
     mesh.skeleton = build_skeleton(bones)?;
+    if pkg.header.is_early_ue3_proto() {
+        // v469 still draws through `Origin`/`RotOrigin` like UE2 (the ActorX
+        // meshes lie on their back with roll/pitch set): keep it so views
+        // and exports stand the model up.
+        mesh.legacy_placement = Some(crate::ir::mesh::LegacyMeshPlacement {
+            origin: [mesh_origin.x, mesh_origin.y, mesh_origin.z],
+            rotation: [rot_origin.pitch, rot_origin.yaw, rot_origin.roll],
+            scale: [1.0; 3],
+        });
+        super::early::read_lod_models(&mut r, &mut mesh)?;
+        return Ok(mesh);
+    }
+
+    // LODModels.
+    let lod_count = read_count(&mut r)?;
 
     if lod_count == 0 {
         return Ok(mesh);

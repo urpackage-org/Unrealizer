@@ -53,6 +53,10 @@ pub fn read_character_named(
     data: &[u8],
     mesh_name: Option<&str>,
 ) -> Result<IrCharacter> {
+    // Early UE3 (v180..=194) has UE2 package tables but UE3 objects.
+    if pkg.header.is_early_ue3_proto() {
+        return crate::assets::ue3::read_character_named(pkg, data, mesh_name);
+    }
     let mesh_export = if let Some(name) = mesh_name {
         pkg.exports
             .iter()

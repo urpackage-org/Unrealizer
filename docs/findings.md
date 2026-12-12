@@ -291,6 +291,37 @@ says how it was verified. Newest first inside each section.
 
 ## UE2 (UT2004 / UC2) characters
 
+- **UTX build 763 (Nov 2001 UT2003/UC prototype, v94 lic 14) bodies are
+  `Deca*` objects, not `USkeletalMesh` (2026-12-11).** Layout read from
+  `Engine.dll` `DecaSkin/DecaMesh/DecaAnim::Serialize` + `ImportDecaModel`
+  (Ghidra), checked by parsing all 96 `ecaSkin`, 48 `ecaMesh` and 29 `ecaAnim`
+  exports to their exact end and rendering all 24 bodies. Reader:
+  `assets/ue1/eca.rs`.
+  - `ecaSkin`: props, i32 NumPoints, i32 NumWedges, TArray bones (FName,
+    i32 flags, 4×i16 quat /16383, 3×i16 pos /100, i32, i16 parent, u16),
+    TArray sections (u16, i32, u16 material, TArray<u16> wedge indices,
+    i32 count, i32 kind 2=list 3=strip, i32), TArray 3x4-float inverse binds,
+    TArray points (pos, normal floats), TArray influences (u16 point, u16
+    bone, f32 weight), i32, TArray wedges (f32 u, f32 v, u16 point), TArray
+    point faces (14 bytes), TArray edges (26 bytes on disk, 28 in memory).
+  - Bones keep the UE2 rule (root unconjugated, children conjugated): the
+    inverse binds match only that way. The importer already flipped the PSK
+    Y axis (quat x,-y,z,-w; pos and points -y; wedge swap), so data is engine
+    space as-is. Strip triangles swap corners on odd steps; stored order then
+    matches the stored normals.
+  - `ecaMesh`: UPrimitive (box, sphere), TArray<obj> skin LODs (best first),
+    obj DefaultAnim, obj anim, FVector origin, FVector scale, 3×i32 rotator,
+    TArray<obj>, TArray of 100-byte weapon attachments (i32, bone, tag,
+    floats), obj last skin. The anim link is an import into XPlayerAnims_rc.
+  - `ecaAnim`: props, TArray bones (same struct; last u16 = byte offset of the
+    bone inside a key record, flags bit0 = no position, bit1 = no rotation),
+    TArray sequences (u16 first key, u16 keys, f32 rate, TArray<f32> key times
+    as 0..1 fractions plus a loop sentinel, FName name, FName group, f32
+    frames), TArray<u8> key records, i32 record size.
+  - Skins: no texture refs in the mesh; the `XPlayers.u` classes use
+    `PlayerSkins.<Name>BodyA` (slot 0) and `<Name>HeadA` / `HeadB` (slot 1).
+    mBotC and mJuggFemaleB have a third slot with no named skin.
+
 - **Load characters by name.** In `HumanFemaleA.ukx` the first SkeletalMesh
   export is `MercFemaleB` (31 bones); the tracer `MercFemaleA` has 39 bones,
   89 anims (`BipedFemaleA`), 2490 verts, 2 slots. Unnamed loads give the wrong

@@ -36,6 +36,7 @@ pub const BROWSABLE_EXTENSIONS: &[&str] = &[
 /// Export classes the viewer can open from inside a package.
 const VIEWABLE_CLASSES: &[&str] = &[
     "SkeletalMesh",
+    "ecaMesh", // UTX build 763 prototype player bodies
     "StaticMesh",
     "LodMesh",
     "Mesh",

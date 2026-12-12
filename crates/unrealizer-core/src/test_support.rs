@@ -47,6 +47,90 @@ pub fn archive_path(rel: &str) -> Option<PathBuf> {
     candidate.exists().then_some(candidate)
 }
 
+/// A sample resolved through the private archive map.
+#[derive(Debug, Clone)]
+pub struct ArchiveSample {
+    /// Existing file or folder inside the archive root.
+    pub path: PathBuf,
+    /// Optional export/asset name the map attaches to the sample.
+    pub asset: Option<String>,
+}
+
+type ArchiveMap = std::collections::HashMap<String, (String, Option<String>)>;
+
+/// Parse the archive map: `{ "key": "rel/path" }` or
+/// `{ "key": { "path": "rel/path", "asset": "Name" } }`.
+fn parse_archive_map(text: &str) -> ArchiveMap {
+    let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(text) else {
+        return ArchiveMap::new();
+    };
+    let mut map = ArchiveMap::new();
+    for (key, value) in obj {
+        match value {
+            serde_json::Value::String(path) => {
+                map.insert(key, (path, None));
+            }
+            serde_json::Value::Object(o) => {
+                if let Some(path) = o.get("path").and_then(|p| p.as_str()) {
+                    let asset = o.get("asset").and_then(|a| a.as_str()).map(str::to_owned);
+                    map.insert(key, (path.to_owned(), asset));
+                }
+            }
+            _ => {}
+        }
+    }
+    map
+}
+
+fn archive_map() -> &'static ArchiveMap {
+    static MAP: std::sync::OnceLock<ArchiveMap> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        let path = match std::env::var_os("UNREALIZER_ARCHIVE_MAP") {
+            Some(raw) if raw.is_empty() => return ArchiveMap::new(),
+            Some(raw) => PathBuf::from(raw),
+            None => {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/archive-map.json")
+            }
+        };
+        std::fs::read_to_string(path)
+            .map(|text| parse_archive_map(&text))
+            .unwrap_or_default()
+    })
+}
+
+/// Resolve a neutral sample key (such as `ue2-v106/mesh-1`) through the
+/// private archive map.
+///
+/// The map is a local JSON file that is never part of the public repository:
+/// it names the real files in the archive. Set `UNREALIZER_ARCHIVE_MAP` to
+/// its path, or place it at `test-assets/archive-map.json`. Returns `None`
+/// (so the test skips) when the map, the key or the file is missing, or when
+/// `UNREALIZER_TEST_ASSETS` or `UNREALIZER_ARCHIVE` is set empty.
+pub fn archive_sample(key: &str) -> Option<ArchiveSample> {
+    if std::env::var_os("UNREALIZER_TEST_ASSETS").is_some_and(|v| v.is_empty()) {
+        return None;
+    }
+    let (rel, asset) = archive_map().get(key)?;
+    Some(ArchiveSample {
+        path: archive_path(rel)?,
+        asset: asset.clone(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_archive_map;
+
+    #[test]
+    fn archive_map_accepts_both_entry_forms() {
+        let map = parse_archive_map(r#"{"a":"x/y","b":{"path":"z","asset":"N"},"c":3}"#);
+        assert_eq!(map["a"], ("x/y".to_owned(), None));
+        assert_eq!(map["b"], ("z".to_owned(), Some("N".to_owned())));
+        assert!(!map.contains_key("c"));
+        assert!(parse_archive_map("not json").is_empty());
+    }
+}
+
 /// Fuzzing entry points, shared by the cargo-fuzz targets in `fuzz/` and the
 /// stable `fuzz_smoke` test. Each one feeds arbitrary bytes through the same
 /// readers the CLI uses. The contract: any input returns, none panics.

@@ -10,8 +10,8 @@ publisher's assets, whatever format they are in.
 
 **Which games work?**
 Unreal Gold, UT99 (PC, PS2, Dreamcast), UT2003, Unreal II, UT2004, UC1 and
-UC2 (Xbox, extracted from disc), UT3 (PC, PS3, Xbox 360), Gears of War 1 to 3
-and Judgment (Xbox 360), pre-release UE1 and UE2 prototypes, the UT4 pre-alpha,
+UC2 (Xbox, extracted from disc), UT3 (PC, PS3, Xbox 360), other UE3 Xbox 360
+packages, some pre-release UE1 and UE2 package versions, the UT4 pre-alpha,
 and UE5 projects, each to a different depth. The [games page](../games.md) has
 the current status per asset type.
 

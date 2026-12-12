@@ -196,7 +196,7 @@ fn parse_skeletal_mesh_with(
     skip_fixed(&mut r, attach_coords, 48)?; // FCoords = 4 * FVector
 
     let mut mesh = if version < 2 {
-        // Legacy layout (Unreal Warfare package v106, mesh Version 1): no LOD
+        // Legacy layout (UE2 package v106, mesh Version 1): no LOD
         // models or raw TLazyArrays. Dummy smooth/static `FLODMeshSection`
         // arrays and a collapse remap close the mesh, and the geometry is
         // Points + ULodMesh Wedges/Faces + the legacy weights (the engine's
@@ -672,7 +672,7 @@ fn lod_render_geometry(lod: &LodRenderData) -> BaseGeometry {
     let mut triangles = Vec::new();
     let mut influences = Vec::new();
 
-    // SkinningStream (UnSkeletalTools CreateSkinningStream): per wedge either
+    // Skinning data, as observed in the files: per wedge either
     // 0xFnnnnnnn = copy the n/6-th stored vertex, then U, V; or influence
     // dwords [bit31 store flag | (count-1) << 28 | weight*65535 << 12 |
     // bone*6], then U, V. Each non-copy wedge consumes the next SkinPoint.

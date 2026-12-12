@@ -51,16 +51,16 @@ struct RawBoneInfluence {
     bone_weight: u16,
 }
 
-/// Legend Unreal II 2000 (`v68/7+`, `v69/15+`) inserts an extra compact index
+/// UE1 packages (`v68/7+`, `v69/15+`) insert an extra compact index
 /// after each `FMeshAnimSeq` group name in both mesh and animation sequences.
-pub(super) fn is_u2_2000_anim_seq(pkg: &Package) -> bool {
+pub(super) fn is_ue1_extra_ci_anim_seq(pkg: &Package) -> bool {
     pkg.header.generation == EngineGeneration::Ue1
         && ((pkg.header.version == 68 && pkg.header.licensee_version >= 7)
             || (pkg.header.version == 69 && pkg.header.licensee_version >= 15))
 }
 
 /// Early UE2 `USkeletalMesh` Version `<= 1` stored in UE1-versioned packages:
-/// Unreal II E3A (`v83/635+`) and UTX builds (`v88..=94/4..=14`).
+/// UE1 v83 licensee 635+ and UE2-era v88..=94 licensee 4..=14 packages.
 fn is_early_ue2_skeletal_mesh(pkg: &Package) -> bool {
     pkg.header.generation == EngineGeneration::Ue1
         && ((pkg.header.version == 83 && pkg.header.licensee_version >= 635)
@@ -272,7 +272,7 @@ fn parse_early_ue2_skeletal_mesh(
         )
     };
 
-    // E3A v83/763 writes 0..255 coordinates inside f32 wedge UVs; v88+ writes 0..1.
+    // UE1 v83 licensee 635+ writes 0..255 coordinates inside f32 wedge UVs; v88+ writes 0..1.
     let uv_scale = if pkg.header.version == 83 {
         1.0 / 255.0
     } else {
@@ -517,13 +517,13 @@ pub(super) fn read_mesh_base(r: &mut PkgReader<'_>, pkg: &Package, lod: bool) ->
     Ok(base)
 }
 
-/// Unreal 0.88 (Nov 1997, `v35`) `UMesh`, before the retail layout that `v42`
-/// (0.98 / Feb 1998 beta) already uses. No `v36..=41` mesh samples exist.
+/// UE1 `v35` `UMesh`, before the retail layout that `v42`
+/// (v35..v42 packages) already uses. No `v36..=41` mesh samples exist.
 fn is_early_1997_mesh(pkg: &Package) -> bool {
     pkg.header.generation == EngineGeneration::Ue1 && pkg.header.version < 42
 }
 
-/// Unreal 0.88 `UMesh` body after `UPrimitive`: the 0.86 per-object databases
+/// UE1 `v35` `UMesh` body after `UPrimitive`: the Unrealfile per-object databases
 /// (`UMeshVerts`, `UMeshTris`, ...) inlined as plain `TArray`s. `FMeshTri` is
 /// 16 bytes (`iVertex[3]`, `Type`, `Color`, `Tex[3]`, `TextureNum`, `Flags`),
 /// `FMeshAnimSeq` is `Name, u16 StartFrame, u16 NumFrames, u16 StartNotify,
@@ -595,7 +595,7 @@ fn read_early_1997_mesh(r: &mut PkgReader<'_>, pkg: &Package) -> Result<MeshBase
     })
 }
 
-/// One 16-byte 1997 `FMeshTri` (0.86 Unrealfile and 0.88 `v35`), or `None`
+/// One 16-byte 1997 `FMeshTri` (Unrealfile and `v35`), or `None`
 /// for the `.3d` weapon placeholder triangle.
 pub(super) fn read_early_1997_tri(r: &mut PkgReader<'_>) -> Result<Option<RawTri>> {
     use crate::ir::material::{PF_MASKED, PF_TRANSLUCENT, PF_TWO_SIDED};
@@ -823,12 +823,12 @@ fn read_dreamcast_lod_tail(r: &mut PkgReader<'_>, base: &mut MeshBase) -> Result
 fn read_anim_seqs(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<RawAnimSeq>> {
     let count = ensure_count(r.read_array_count()?, "anim seqs")?;
     let mut out = Vec::with_capacity(safe_vec_capacity(count, r.remaining(), 14));
-    let u2_2000_extra_seq_byte = is_u2_2000_anim_seq(pkg);
+    let ue1_extra_seq_byte = is_ue1_extra_ci_anim_seq(pkg);
     for _ in 0..count {
         let name = read_fname_text(r, pkg)?;
         let _group = read_fname_text(r, pkg)?; // UE1 stores a single group FName
-        if u2_2000_extra_seq_byte {
-            // Legend Unreal II 2000 prototypes (`v68/7+`, `v69/15+`) write one extra compact index after Group.
+        if ue1_extra_seq_byte {
+            // UE1 packages (`v68/7+`, `v69/15+`) write one extra compact index after Group.
             let _extra = r.read_compact_index()?;
         }
         let start_frame = r.read_i32()?;
@@ -1358,7 +1358,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2000_v69_anim_seqs_skips_extra_byte_and_rejects_huge_remap() {
+    fn ue1_v69_anim_seqs_skips_extra_byte_and_rejects_huge_remap() {
         let mut pkg = dummy_ue1_v69();
         pkg.header.licensee_version = 127;
         pkg.names = vec![

@@ -94,7 +94,15 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        // Don't follow symlinked folders: a local test-assets/archive link can
+        // point at a whole game archive and load gigabytes of seeds.
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() && path.is_dir() {
+            continue;
+        }
+        if kind.is_dir() {
             walk(&path, out);
         } else {
             out.push(path);

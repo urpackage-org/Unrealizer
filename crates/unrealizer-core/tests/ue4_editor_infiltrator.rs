@@ -2,22 +2,22 @@
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Uncooked (editor) UE4.12 assets from Epic's Infiltrator demo, as shipped in
 //! its UE4.26 project: SkeletalMesh LOD0 with editor-only data, and texture
-//! sources (ZLIB bulk holding a PNG). Read from the NAS archive, or
-//! `UNREALIZER_INFILTRATOR` (the project's `Content/Character`); skipped when
-//! neither is present.
+//! sources (ZLIB bulk holding a PNG). Read from `UNREALIZER_INFILTRATOR` (the
+//! project's `Content/Character`) or from a private archive
+//! (`UNREALIZER_ARCHIVE` + `UNREALIZER_ARCHIVE_MAP`, key `ue4-editor/character`);
+//! skipped when neither is present.
 
 use std::path::PathBuf;
 use unrealizer_core::assets::common::export_class_name;
 use unrealizer_core::assets::ue45::{skeletal_mesh::read_skeletal_mesh, texture::read_texture};
 use unrealizer_core::package::Package;
 
-const NAS: &str =
-    "UNREAL/prototype-unpack-2026-12-11/infiltrator-UE4_4-26/InfiltratorDemo/Content/Character";
-
 fn sample(rel: &str) -> Option<PathBuf> {
     let root = std::env::var_os("UNREALIZER_INFILTRATOR")
         .map(PathBuf::from)
-        .or_else(|| unrealizer_core::test_support::archive_path(NAS))?;
+        .or_else(|| {
+            unrealizer_core::test_support::archive_sample("ue4-editor/character").map(|s| s.path)
+        })?;
     let p = root.join(rel);
     p.is_file().then_some(p)
 }

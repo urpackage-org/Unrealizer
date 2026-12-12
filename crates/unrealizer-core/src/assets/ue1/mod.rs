@@ -89,7 +89,7 @@ pub fn read_character_named(
     data: &[u8],
     mesh_name: Option<&str>,
 ) -> Result<IrCharacter> {
-    // UTX build 763 prototype bodies (`ecaMesh`) have their own reader.
+    // UE2-era v83-94 licensee 4-14 player bodies (`ecaMesh`) have their own reader.
     let is_eca = |e: &ExportEntry| {
         eca::is_mesh(pkg, e) && mesh_name.is_none_or(|n| e.object_name.eq_ignore_ascii_case(n))
     };

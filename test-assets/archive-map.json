@@ -1,0 +1,82 @@
+{
+ "ue1-v35/a": "UNREAL/unpacked-installers/01-unreal-1995-1998/ia-unreal-1997-11-18-88/Unreal_1997_11_18_88/Unreal_1997_11_18_88_nested/app/System/UnrealI.u",
+ "ue1-v35/engine": "UNREAL/unpacked-installers/01-unreal-1995-1998/ia-unreal-1997-11-18-88/Unreal_1997_11_18_88/Unreal_1997_11_18_88_nested/app/System/Engine.u",
+ "ue1-v45/a": "UNREAL/unpacked-installers/01-unreal-1995-1998/datadungeon-unreal_1998/distributions/unsorted/u1/U1/Unreal Dev files/Unreal_Dev_Misc_nested/March1998/UnrealI.u",
+ "unrealres-1/models": {
+  "path": "UNREAL/prototype-unpack-2026-12-11/u1-1995-monster-tech-demo/ROR-UNRM.RAR_x",
+  "asset": "RedDragon"
+ },
+ "unrealres-1/level-1": "UNREAL/prototype-unpack-2026-12-11/u1-1995-11-23/expanded/UNREAL.UNR",
+ "unrealres-1/level-2": "UNREAL/prototype-unpack-2026-12-11/u1-1995-11-23/expanded/BIGLEVEL.UNR",
+ "unrealres-1/level-3": "UNREAL/prototype-unpack-2026-12-11/u1-1995-11-23/expanded/GRAPHICS.UNR",
+ "unrealres-1/carved-1": "UNREAL/prototype-unpack-2026-12-11/u1-1995-12-05/carved/0012_0011f15a.bin",
+ "unrealres-1/carved-2": "UNREAL/prototype-unpack-2026-12-11/u1-1995-12-05/carved/0017_00188323.bin",
+ "unrealres-1/carved-3": "UNREAL/prototype-unpack-2026-12-11/u1-1995-12-05/carved/0023_00238dc6.bin",
+ "unrealres-1/carved-4": "UNREAL/prototype-unpack-2026-12-11/u1-1995-12-05/carved/0025_002ab70a.bin",
+ "unrealres-1/carved-5": "UNREAL/prototype-unpack-2026-12-11/u1-1995-12-05/carved/0027_0033704b.bin",
+ "unrealfile-v23/ucx": {
+  "path": "UNREAL/unpacked-installers/01-unreal-1995-1998/datadungeon-unreal_1998/distributions/1997-05-24_microsoft_windows_v0.864v_prototype/unreal0864v/app/System/Unreal.ucx",
+  "asset": "Krall"
+ },
+ "unrealfile-v23/tree": "UNREAL/unpacked-installers/01-unreal-1995-1998/datadungeon-unreal_1998/distributions/1997-05-24_microsoft_windows_v0.864v_prototype/unreal0864v/app",
+ "unrealfile-v23/tree-2": "UNREAL/unpacked-installers/01-unreal-1995-1998/datadungeon-unreal_1998/distributions/1997-06-17_microsoft_windows_v0.866q_prototype/repacks/0.866q_17-6-1997/Unreal0866q_nested/app",
+ "unrealfile-v23/tree-3": "UNREAL/unpacked-installers/01-unreal-1995-1998/datadungeon-unreal_1998/distributions/unsorted/u1/U1/Unreal 1997.05.16. Alpha Build",
+ "unrealfile-v23/tree-4": "UNREAL/unpacked-installers/01-unreal-1995-1998/datadungeon-unreal_1998/distributions/unsorted/u1/U1/Unreal 1997.05.22. Alpha Build/maps/TestMaps864n_nested",
+ "unrealfile-v23/tree-5": "UNREAL/unpacked-installers/01-unreal-1995-1998/datadungeon-unreal_1998/distributions/unsorted/u1/U1/Unreal 1997.06.26. Alpha Build/MileStone5Customl_nested/Unreal",
+ "unrealfile-v25/ucx": "UNREAL/unpacked-installers/01-unreal-1995-1998/datadungeon-unreal_1998/distributions/1997-08-03_microsoft_windows_v0.871d_prototype/0.871d_3-8-1997/Unreal0871d_nested/app/System/Unreal.ucx",
+ "unrealfile-v25/tree": "UNREAL/unpacked-installers/01-unreal-1995-1998/datadungeon-unreal_1998/distributions/1997-08-03_microsoft_windows_v0.871d_prototype/0.871d_3-8-1997/Unreal0871d_nested/app",
+ "unrealfile-v30/ucx": {
+  "path": "UNREAL/unpacked-installers/01-unreal-1995-1998/datadungeon-unreal_1998/distributions/1997-09-08_microsoft_windows_v0.874d_prototype/0.874d_8-9-1997/Unreal0874d_nested/app/System/Unreal.ucx",
+  "asset": "Nali"
+ },
+ "unrealfile-v25/utx": "UNREAL/unpacked-installers/01-unreal-1995-1998/datadungeon-unreal_1998/distributions/1997-09-08_microsoft_windows_v0.874d_prototype/0.874d_8-9-1997/Unreal0874d_nested/app/Textures/SBase.utx",
+ "unrealfile-v27/unr": "UNREAL/unpacked-installers/01-unreal-1995-1998/datadungeon-unreal_1998/distributions/1997-09-08_microsoft_windows_v0.874d_prototype/0.874d_8-9-1997/Unreal0874d_nested/app/Maps/Break.unr",
+ "unrealfile-v30/tree": "UNREAL/unpacked-installers/01-unreal-1995-1998/datadungeon-unreal_1998/distributions/1997-09-08_microsoft_windows_v0.874d_prototype/0.874d_8-9-1997/Unreal0874d_nested/app",
+ "ue2-v106/mesh-1": {
+  "path": "UNREAL/prototype-unpack-2026-12-11/uw-v2227/Animations/COGSniper.ukx",
+  "asset": "CogSniperMesh"
+ },
+ "ue2-v106/mesh-2": {
+  "path": "UNREAL/prototype-unpack-2026-12-11/uw-v2227/Animations/COGSpecOps.ukx",
+  "asset": "COGSpecOpsMesh"
+ },
+ "ue2-v106/mesh-3": {
+  "path": "UNREAL/prototype-unpack-2026-12-11/uw-v2227/Animations/GeistLankySoldiers.ukx",
+  "asset": "GeistReanimatorMesh"
+ },
+ "ue2-v106/mesh-4": {
+  "path": "UNREAL/prototype-unpack-2026-12-11/uw-v2227/Animations/GeistLankySoldiers.ukx",
+  "asset": "GeistSpecOpsMesh"
+ },
+ "ue2-v106/mesh-5": {
+  "path": "UNREAL/prototype-unpack-2026-12-11/uw-v2227/Animations/GeistDeadeye.ukx",
+  "asset": "GeistDeadeyeMesh"
+ },
+ "ue2-v117/mesh-1": "UNREAL/prototype-unpack-2026-12-11/uw-v2227/Animations/COGStandardSoldiers.ukx",
+ "ue2-v117/mesh-2": "UNREAL/prototype-unpack-2026-12-11/uw-v2227/Animations/COGHeavySoldiers.ukx",
+ "ue2-v117/mesh-3": "UNREAL/prototype-unpack-2026-12-11/uw-v2227/Animations/GeistStandardSoldiers.ukx",
+ "ue2-v117/mesh-4": "UNREAL/prototype-unpack-2026-12-11/uw-v2227/Animations/GeistHeavySoldiers.ukx",
+ "ue3-v180/mesh-1": {
+  "path": "UNREAL/prototype-unpack-2026-12-11/ue3-v469/UnrealEngine3v469/DemoGame/Content/Packages/Geist_Wretch.upk",
+  "asset": "Wretch"
+ },
+ "ue3-v180/mesh-2": {
+  "path": "UNREAL/prototype-unpack-2026-12-11/ue3-v469/UnrealEngine3v469/DemoGame/Content/Packages/COG_Grunt.upk",
+  "asset": "COG_Grunt_AMesh"
+ },
+ "ue3-v180/mesh-3": {
+  "path": "UNREAL/prototype-unpack-2026-12-11/ue3-v469/UnrealEngine3v469/UTGame/Content/Characters/Sobek.upk",
+  "asset": "S_Characters_Sobek_Model_Body"
+ },
+ "ue3-v180/mesh-4": {
+  "path": "UNREAL/prototype-unpack-2026-12-11/ue3-v469/UnrealEngine3v469/UTGame/Content/Characters/Sobek.upk",
+  "asset": "S_Characters_Sobek_Model_Head"
+ },
+ "ue3-v180/mesh-5": {
+  "path": "UNREAL/prototype-unpack-2026-12-11/ue3-v469/UnrealEngine3v469/UTGame/Content/TempPackages/COG_Grunt_Jetpack.upk",
+  "asset": "COG_Grunt_Jetpack_AMesh"
+ },
+ "ue4-editor/character": "UNREAL/prototype-unpack-2026-12-11/infiltrator-UE4_4-26/InfiltratorDemo/Content/Character",
+ "ue2-v94/players": "UNREAL/prototype-unpack-2026-12-11/utx-build-763/UTX-Build/System/XPlayers_rc.u",
+ "ue2-v94/player-anims": "UNREAL/prototype-unpack-2026-12-11/utx-build-763/UTX-Build/System/XPlayerAnims_rc.u"
+}

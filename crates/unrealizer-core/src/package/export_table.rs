@@ -107,7 +107,7 @@ pub fn read_export_table(
                     read_compact_index(r)
                 }
             };
-            // Early UE1 (`version < 54`, e.g. Unreal 0.88/0.99 v35..v42) omits
+            // Early UE1 (`version < 54`, e.g. v35..v42) omits
             // the int32 `PackageIndex` (`outer`) field.
             let pre_outer_ver = header.generation == EngineGeneration::Ue1 && header.version < 54;
             for _ in 0..count {

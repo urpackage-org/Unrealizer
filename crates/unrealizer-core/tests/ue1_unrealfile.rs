@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
-//! 1997 Unreal alpha "Unrealfile" packages (0.864v - 0.874d, file versions
-//! 23 - 30): every `Mesh` and `Texture` object reads. Reads the owner's NAS
-//! archive in place and skips cleanly when it is not mounted (or
-//! `UNREALIZER_TEST_ASSETS` is set empty, as in a clean checkout).
+//! Early "Unrealfile" packages (file versions 23 - 30): every `Mesh` and
+//! `Texture` object reads. Samples come from a private archive
+//! (`UNREALIZER_ARCHIVE` + `UNREALIZER_ARCHIVE_MAP`); the tests skip cleanly
+//! without it.
 
 use std::path::PathBuf;
 
@@ -12,35 +12,22 @@ use unrealizer_core::assets::ue1;
 use unrealizer_core::package::unrealfile::UNREALFILE_TAG;
 use unrealizer_core::package::{ObjectRef, Package};
 
-const ROOT: &str =
-    "UNREAL/unpacked-installers/01-unreal-1995-1998/datadungeon-unreal_1998/distributions";
-const V0864: &str = "1997-05-24_microsoft_windows_v0.864v_prototype/unreal0864v/app";
-const V0866: &str =
-    "1997-06-17_microsoft_windows_v0.866q_prototype/repacks/0.866q_17-6-1997/Unreal0866q_nested/app";
-const V0871: &str =
-    "1997-08-03_microsoft_windows_v0.871d_prototype/0.871d_3-8-1997/Unreal0871d_nested/app";
-const V0874: &str =
-    "1997-09-08_microsoft_windows_v0.874d_prototype/0.874d_8-9-1997/Unreal0874d_nested/app";
-const MAY16: &str = "unsorted/u1/U1/Unreal 1997.05.16. Alpha Build";
-const MAY22: &str = "unsorted/u1/U1/Unreal 1997.05.22. Alpha Build/maps/TestMaps864n_nested";
-const JUNE26: &str =
-    "unsorted/u1/U1/Unreal 1997.06.26. Alpha Build/MileStone5Customl_nested/Unreal";
-
-fn nas(rel: &str) -> Option<(Package, Vec<u8>)> {
-    if std::env::var_os("UNREALIZER_TEST_ASSETS").is_some_and(|v| v.is_empty()) {
-        return None;
-    }
-    let path = unrealizer_core::test_support::archive_path(ROOT)?.join(rel);
-    let data = std::fs::read(&path).ok()?;
+fn load(path: &std::path::Path) -> Option<(Package, Vec<u8>)> {
+    let data = std::fs::read(path).ok()?;
     let pkg = Package::parse(&data).expect("parse Unrealfile package");
     assert_eq!(pkg.header.tag, UNREALFILE_TAG);
     Some((pkg, data))
 }
 
+fn sample(key: &str) -> Option<(Package, Vec<u8>)> {
+    load(&unrealizer_core::test_support::archive_sample(key)?.path)
+}
+
 /// Every `Mesh` and `Texture` object reads into well-formed IR; returns
 /// `(file version, meshes, textures)`.
-fn read_everything(rel: &str) -> Option<(i32, usize, usize)> {
-    let (pkg, data) = nas(rel)?;
+fn read_everything(path: &std::path::Path) -> Option<(i32, usize, usize)> {
+    let rel = path.file_name()?.to_str()?;
+    let (pkg, data) = load(path)?;
     let of_class = |class: &'static str| {
         let pkg = &pkg;
         pkg.exports
@@ -66,7 +53,7 @@ fn read_everything(rel: &str) -> Option<(i32, usize, usize)> {
             );
         }
         // Every skin slot points at a texture of this file (or nothing);
-        // 0.874d also uses procedural `FireTexture`s.
+        // later files also use procedural `FireTexture`s.
         for slot in &mesh.materials {
             if let ObjectRef::Export(i) = ObjectRef::from_raw(slot.texture_ref) {
                 assert!(export_class_name(&pkg, &pkg.exports[i as usize]).ends_with("Texture"));
@@ -87,7 +74,7 @@ fn read_everything(rel: &str) -> Option<(i32, usize, usize)> {
 
 /// Read every Unrealfile under `dir` (any extension); returns
 /// `(files, meshes, textures)`.
-fn read_tree(dir: &str) -> Option<(usize, usize, usize)> {
+fn read_tree(key: &str) -> Option<(usize, usize, usize)> {
     fn walk(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
@@ -98,9 +85,9 @@ fn read_tree(dir: &str) -> Option<(usize, usize, usize)> {
             }
         }
     }
-    let root = unrealizer_core::test_support::archive_path(ROOT)?;
+    let root = unrealizer_core::test_support::archive_sample(key)?.path;
     let mut files = Vec::new();
-    walk(&root.join(dir), &mut files);
+    walk(&root, &mut files);
     let mut totals = (0, 0, 0);
     for path in files {
         let mut magic = [0u8; 11];
@@ -110,23 +97,26 @@ fn read_tree(dir: &str) -> Option<(usize, usize, usize)> {
         if !is_unrealfile {
             continue;
         }
-        let rel = path.strip_prefix(&root).unwrap().to_str().unwrap();
-        let (_, meshes, textures) = read_everything(rel)?;
+        let (_, meshes, textures) = read_everything(&path)?;
         totals = (totals.0 + 1, totals.1 + meshes, totals.2 + textures);
     }
     (totals.0 > 0).then_some(totals)
 }
 
 #[test]
-fn unreal_0864v_v23_reads() {
-    let Some(counts) = read_everything(&format!("{V0864}/System/Unreal.ucx")) else {
+fn unrealfile_v23_reads() {
+    let Some(s) = unrealizer_core::test_support::archive_sample("unrealfile-v23/ucx") else {
+        return;
+    };
+    let name = s.asset.expect("map names the mesh");
+    let Some(counts) = read_everything(&s.path) else {
         return;
     };
     assert_eq!(counts, (23, 60, 71));
 
-    let (pkg, data) = nas(&format!("{V0864}/System/Unreal.ucx")).unwrap();
-    let krall = ue1::find_vertex_mesh(&pkg, Some("Krall")).unwrap();
-    let mesh = ue1::read_vertex_mesh_export(&pkg, krall, &data).unwrap();
+    let (pkg, data) = sample("unrealfile-v23/ucx").unwrap();
+    let mesh_export = ue1::find_vertex_mesh(&pkg, Some(&name)).unwrap();
+    let mesh = ue1::read_vertex_mesh_export(&pkg, mesh_export, &data).unwrap();
     assert_eq!(mesh.morph_targets.len(), 427); // 428 frames
     assert_eq!(mesh.morph_sequences.len(), 20);
     assert!(mesh.morph_sequences.iter().any(|s| s.name == "Walk"));
@@ -139,66 +129,75 @@ fn unreal_0864v_v23_reads() {
         }
     }
     assert!(hi[2] - lo[2] > hi[0] - lo[0] && hi[2] - lo[2] > hi[1] - lo[1]);
-    // Texture slot 1 is the Texture named Krall, 256x256 with 9 mips; slot 0
+    // Texture slot 1 is the Texture named like the mesh, 256x256 with 9 mips; slot 0
     // is empty (the engine draws it with the actor's `Skin`).
     let slot = |index| mesh.materials.iter().find(|m| m.skin_index == index);
     let skin = ObjectRef::from_raw(slot(1).unwrap().texture_ref);
-    assert_eq!(object_name(&pkg, skin), "Krall");
+    assert_eq!(object_name(&pkg, skin), name);
     assert_eq!(slot(0).unwrap().texture_ref, 0);
-    let texture = pkg.texture_by_name("Krall", &data).unwrap();
+    let texture = pkg.texture_by_name(&name, &data).unwrap();
     assert_eq!((texture.width, texture.height), (256, 256));
     assert_eq!(texture.mips.len(), 9);
 
     // Maps and the texture packages embed their own copies of the meshes.
-    assert_eq!(read_tree(V0864), Some((6, 91, 160)));
+    assert_eq!(read_tree("unrealfile-v23/tree"), Some((6, 91, 160)));
 }
 
 #[test]
-fn unreal_0866q_and_alpha_builds_v23_read() {
-    for (dir, expected) in [
-        (V0866, (4, 120, 162)),
-        (MAY16, (40, 518, 1037)),
-        (MAY22, (4, 32, 81)),
-        (JUNE26, (4, 65, 108)),
+fn unrealfile_v23_trees_read() {
+    for (key, expected) in [
+        ("unrealfile-v23/tree-2", (4, 120, 162)),
+        ("unrealfile-v23/tree-3", (40, 518, 1037)),
+        ("unrealfile-v23/tree-4", (4, 32, 81)),
+        ("unrealfile-v23/tree-5", (4, 65, 108)),
     ] {
-        let Some(counts) = read_tree(dir) else {
+        let Some(counts) = read_tree(key) else {
             return;
         };
-        assert_eq!(counts, expected, "{dir}");
+        assert_eq!(counts, expected, "{key}");
     }
 }
 
 #[test]
-fn unreal_0871d_v25_reads() {
-    let file = format!("{V0871}/System/Unreal.ucx");
-    let Some(counts) = read_everything(&file) else {
+fn unrealfile_v25_reads() {
+    let Some(s) = unrealizer_core::test_support::archive_sample("unrealfile-v25/ucx") else {
+        return;
+    };
+    let Some(counts) = read_everything(&s.path) else {
         return;
     };
     assert_eq!(counts, (25, 133, 135));
-    assert_eq!(read_tree(V0871), Some((8, 387, 587)));
+    assert_eq!(read_tree("unrealfile-v25/tree"), Some((8, 387, 587)));
 }
 
 #[test]
-fn unreal_0874d_v25_v27_v30_read() {
-    for (file, expected) in [
-        ("System/Unreal.ucx", (30, 217, 173)),
-        ("Textures/SBase.utx", (25, 0, 17)), // v25 with the v27 headers
-        ("Maps/Break.unr", (27, 120, 88)),
+fn unrealfile_v25_v27_v30_read() {
+    for (key, expected) in [
+        ("unrealfile-v30/ucx", (30, 217, 173)),
+        ("unrealfile-v25/utx", (25, 0, 17)), // v25 with the v27 headers
+        ("unrealfile-v27/unr", (27, 120, 88)),
     ] {
-        let Some(counts) = read_everything(&format!("{V0874}/{file}")) else {
+        let Some(s) = unrealizer_core::test_support::archive_sample(key) else {
             return;
         };
-        assert_eq!(counts, expected, "{file}");
+        let Some(counts) = read_everything(&s.path) else {
+            return;
+        };
+        assert_eq!(counts, expected, "{key}");
     }
-    assert_eq!(read_tree(V0874), Some((9, 751, 593)));
+    assert_eq!(read_tree("unrealfile-v30/tree"), Some((9, 751, 593)));
 
-    let (pkg, data) = nas(&format!("{V0874}/System/Unreal.ucx")).unwrap();
-    let nali = ue1::find_vertex_mesh(&pkg, Some("Nali")).unwrap();
-    let mesh = ue1::read_vertex_mesh_export(&pkg, nali, &data).unwrap();
+    let Some(s) = unrealizer_core::test_support::archive_sample("unrealfile-v30/ucx") else {
+        return;
+    };
+    let name = s.asset.expect("map names the mesh");
+    let (pkg, data) = sample("unrealfile-v30/ucx").unwrap();
+    let mesh_export = ue1::find_vertex_mesh(&pkg, Some(&name)).unwrap();
+    let mesh = ue1::read_vertex_mesh_export(&pkg, mesh_export, &data).unwrap();
     assert_eq!(mesh.morph_targets.len(), 410); // 411 frames
     assert_eq!(mesh.morph_sequences.len(), 14);
     let skin = mesh.materials.iter().find(|m| m.skin_index == 1).unwrap();
     let skin = ObjectRef::from_raw(skin.texture_ref);
-    assert_eq!(object_name(&pkg, skin), "JNali1");
-    assert!(pkg.texture_by_name("JNali1", &data).is_ok());
+    let skin_name = object_name(&pkg, skin);
+    assert!(pkg.texture_by_name(&skin_name, &data).is_ok());
 }

@@ -26,12 +26,12 @@ objects. `unrealizer batch <folder>` converts everything it can in a folder.
 
 UC2 (Xbox) packages use the same extensions once extracted from the disc.
 
-## UE3 (UT3, Gears of War Xbox 360)
+## UE3 (UT3 and other UE3 games)
 
 | Extension | Holds | Read with |
 |---|---|---|
 | `.upk` | Any content: characters (`CH_*`), weapons (`WP_*`), textures, sounds | `list`, `convert --asset <Name>` |
-| `.xxx` | Cooked console packages (UT3 PS3/Xbox 360, Gears of War 1 to 3 and Judgment Xbox 360) | `list`, `convert --asset <Name>`, `batch` |
+| `.xxx` | Cooked console packages (UT3 PS3/Xbox 360 and other UE3 Xbox 360 games) | `list`, `convert --asset <Name>`, `batch` |
 | `.ut3` | A map | `convert <map> --to gltf --search <game folder>` |
 | `.tfc` | Streamed texture mips, shared by many packages | not read yet: textures that keep their top mips here come out smaller or are reported unsupported |
 | `.u` | Script classes | `list` |

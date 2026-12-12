@@ -40,7 +40,7 @@ pub const TEXF_DXT3: u8 = 7;
 pub const TEXF_DXT5: u8 = 8;
 pub const TEXF_L8: u8 = 9; // 8-bit grayscale
 pub const TEXF_G16: u8 = 10; // 16-bit grayscale (UE2 height/gradient maps)
-                             // UC2 `ETextureFormat` (`Engine/Inc/UnRenderResource.h:334-340`). Note that
+                             // UC2 texture format codes, as observed in UC2 packages. Note that
                              // generic UE2/Tribes assigns codes 12-14 differently (`CxV8U8`, `DXT5N`, `3DC`),
                              // so `resolve_format_for_package` only accepts these on `is_uc2()` headers.
 pub const TEXF_V8U8: u8 = 12; // 16-bit signed dU/dV bump map

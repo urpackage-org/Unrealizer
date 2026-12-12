@@ -5,6 +5,30 @@ says how it was verified. Newest first inside each section.
 
 ## UE4 / UE5 packages
 
+- **Uncooked UE4.12 skeletal meshes are the cooked 4.12 layout plus three
+  editor-only fields** (2026-12-11, Infiltrator demo saves, file version 504,
+  `PackageFlags` without `0x8000_0000`, only 2 custom versions so
+  `FSkeletalMeshCustomVersion` is 0): each `FMeshBoneInfo` carries an
+  `ExportName` FString (ver >= 370, not filter-editor-only; also true for
+  `USkeleton`), each `FSkelMeshChunk` carries `RigidVertices` (61 bytes each)
+  and `SoftVertices` (76 bytes: pos, 3 packed normals, 4 UVs, colour, 8 bones
+  + 8 weights) when its strip flags keep editor data, and `RawPointIndices`
+  (bulk) sits between `RequiredBones` and `MeshToImportVertexMap`. The render
+  `FSkeletalMeshVertexBuffer` is still serialized, so skipping those three gives
+  LOD0. Symptom before the fix: "table index 1818578944 out of range" (FString
+  bytes read as an FName). Verified on all 5 character meshes: counts match
+  between render and glTF, all weights sum to 1.
+- **Uncooked texture sources are ZLIB bulk holding a PNG with red/blue
+  swapped** (2026-12-11, same project): `Source` struct props give
+  `SizeX/SizeY/Format/bPNGCompressed`; after `UTexture`'s strip flags comes an
+  `FByteBulkData` with flags 3 (end of file + ZLIB) whose payload is a UE4
+  `FCompressedChunkInfo` stream (`i64` tag, block 131072, sizes, pairs). The
+  inflated PNG for `TSF_BGRA8` stores BGRA bytes as RGBA: skin came out blue
+  until R/B were swapped; normal maps average (127,129,243) after the swap.
+  These characters use layered materials (`*_MaterialMask01`, `*_Detail`,
+  `*_Var`, `*_Shade` channel packs) with no diffuse, so only heads, hair,
+  lashes and decals carry colour.
+
 - **The summary layout is fully gated by three versions** (`LegacyFileVersion`,
   `FileVersionUE4`, `FileVersionUE5`) plus the editor bit
   (`PackageFlags & 0x8000_0000 == 0`). Guessing table strides breaks on real
@@ -266,6 +290,37 @@ says how it was verified. Newest first inside each section.
 - **Golem `.gem`** (`Aida.gem`): `LGEM` skeletal container — now natively decoded (see "Unreal II Golem (`.gem` / `LGEM`), 2026-12-01" below).
 
 ## UE2 (UT2004 / UC2) characters
+
+- **UTX build 763 (Nov 2001 UT2003/UC prototype, v94 lic 14) bodies are
+  `Deca*` objects, not `USkeletalMesh` (2026-12-11).** Layout read from
+  `Engine.dll` `DecaSkin/DecaMesh/DecaAnim::Serialize` + `ImportDecaModel`
+  (Ghidra), checked by parsing all 96 `ecaSkin`, 48 `ecaMesh` and 29 `ecaAnim`
+  exports to their exact end and rendering all 24 bodies. Reader:
+  `assets/ue1/eca.rs`.
+  - `ecaSkin`: props, i32 NumPoints, i32 NumWedges, TArray bones (FName,
+    i32 flags, 4×i16 quat /16383, 3×i16 pos /100, i32, i16 parent, u16),
+    TArray sections (u16, i32, u16 material, TArray<u16> wedge indices,
+    i32 count, i32 kind 2=list 3=strip, i32), TArray 3x4-float inverse binds,
+    TArray points (pos, normal floats), TArray influences (u16 point, u16
+    bone, f32 weight), i32, TArray wedges (f32 u, f32 v, u16 point), TArray
+    point faces (14 bytes), TArray edges (26 bytes on disk, 28 in memory).
+  - Bones keep the UE2 rule (root unconjugated, children conjugated): the
+    inverse binds match only that way. The importer already flipped the PSK
+    Y axis (quat x,-y,z,-w; pos and points -y; wedge swap), so data is engine
+    space as-is. Strip triangles swap corners on odd steps; stored order then
+    matches the stored normals.
+  - `ecaMesh`: UPrimitive (box, sphere), TArray<obj> skin LODs (best first),
+    obj DefaultAnim, obj anim, FVector origin, FVector scale, 3×i32 rotator,
+    TArray<obj>, TArray of 100-byte weapon attachments (i32, bone, tag,
+    floats), obj last skin. The anim link is an import into XPlayerAnims_rc.
+  - `ecaAnim`: props, TArray bones (same struct; last u16 = byte offset of the
+    bone inside a key record, flags bit0 = no position, bit1 = no rotation),
+    TArray sequences (u16 first key, u16 keys, f32 rate, TArray<f32> key times
+    as 0..1 fractions plus a loop sentinel, FName name, FName group, f32
+    frames), TArray<u8> key records, i32 record size.
+  - Skins: no texture refs in the mesh; the `XPlayers.u` classes use
+    `PlayerSkins.<Name>BodyA` (slot 0) and `<Name>HeadA` / `HeadB` (slot 1).
+    mBotC and mJuggFemaleB have a third slot with no named skin.
 
 - **Load characters by name.** In `HumanFemaleA.ukx` the first SkeletalMesh
   export is `MercFemaleB` (31 bones); the tracer `MercFemaleA` has 39 bones,
@@ -1032,3 +1087,452 @@ sweep on UC2, Unreal II, UT2004, UT3 Xbox 360, UT99 Dreamcast and UT4.
 - **Blender import**: actions come in as `Armature|<take>|BaseLayer`, and the importer shifts keys by `anim_offset` (default 1 frame); pass `anim_offset=0.0` to compare. The scene fps comes from the file. Bones an action does not key keep the last pose set, so reset the pose before each action.
 - **Euler keys**: extract Y with `atan2(-m20, hypot(m00, m10))`; `asin` gives 89.98 at 90°. Pick between the two equivalent triples, each unwrapped by whole turns, whichever is nearest the previous key, so linear keys never spin the long way.
 - **Results**: Blender 5.3, all-in-one FBX vs glTF, 8 characters and 763 actions: within 0.02 mm, except the 3 odd-rate takes that file resamples. UE 5.9, per-animation files, 11 characters: all 763 imported, lengths and frame counts match, bones within 0.05 mm apart from the 5 gimbal-snap animations; skin unchanged (0 influences lost, weights within 1.5e-5).
+
+## Mathematical UT2004 character porting (`ut2004_port`, `port-ut2004`, `verify-ut2004`) (2026-12-09)
+
+- **Shared UE2 FK & archetype-matched calibration (`ut2004_port/{pose,calibrate,verify}.rs`)**:
+  - UE2 `USkeletalMesh` / `.psk` / `.psa` bind and animation rotations conjugate every non-root bone (`i > 0`) while keeping bone `0` un-conjugated (`fk`), and `ULodMesh` placement applies `(rot(p) - origin) * scale` (`PawnXf`). Solving scale and floor Z directly against live stock UT2004 archetypes (`HumanMaleA.MercMaleD`, `HumanFemaleA.MercFemaleA`, `SkaarjAnims.Skaarj2`, `Jugg.JuggMaleA`, `Bot.BotA`) lands height within `0.0%` and idle floor drift at `0.00 UU`.
+  - Cross-rig bone classification (`classify_bone` / `find_joint`) spans Biped (`Bip01 *`), UT3 (`b_*`), UC2 (`nf_b_*`/`sk_b_*`), Mixamo, and UE4/5 (`hand_r`). Biped-only `Bone_weapon` `barrel_dot` checks are gated to `same_rig_family` (`>= 80%` bone name overlap) so non-Biped rigs do not false-fail.
+- **Coordinate-independent motion solvers (`ut2004_port/motion.rs`)**:
+  - Two-bone analytic IK (`solve_two_bone_ik_in_place`) solves directly in pawn space from FK joint vectors (`B - A`, `C - B`) with shortest-arc swing quaternions (`qswing`), then restores the end effector's original pawn-space orientation so wrists and feet stay level on controls/pedals across Biped, Golem, UT3, and UC2 bone axes.
+  - Zero-phase upper-body Gaussian smoothing (`smooth_upper_body_sequence`) explicitly skips root (`bone 0`), pelvis/hips, and all leg bones so planted feet never slide while noisy Unreal II Golem mocap upper-body jitter is smoothed.
+- **Per-game UT2004 adapters (`ut2004_port/{adapters,ut99}.rs`)**:
+  - **UC1 / UC2**: Unpacks UC1 v119 packages directly in memory from `XBoxGame.umd`; auto-pairs UC2 `*_Body` + `*_Head` onto UT2004's 2-slot layout (`Body=0`, `Head=1`), merges `*_Common` animations, overlays `b_hair*` cable-hair tracks onto `Idle_Rest` for menu display, and emits real left-hand akimbo `#exec MESH ATTACHNAME TAG="bip01 l hand"`. Note on `assets/ue2/anim.rs`: UC2 flex tracks (types 3/5) omit `KeyTime` on uniform-sampled tracks (`key_time.is_empty()` while `key_quat.len() == num_frames`); `build_sequence` must distribute keys across the sequence span rather than collapsing to 1 frame (fixing 305/310 frozen UC2 sequences on `K_Female.ukx`).
+  - **Unreal II (`.gem`)**: `assets/golem.rs` already converts Golem Y-up RH into Unreal Z-up IR (current shipped behavior; do not double-rotate); `load_unreal2_source` auto-mounts sibling `*Head.gem` parts onto the body's head bone (`+bind_global[head].t`, 100% head-bone weight — Golem heads are stored in body axes at the head origin), loads companion `*Anims.gem` via `--anim-pkg`, renames `Merc *` onto `Bip01 *` (renaming only the first weapon attach point to `Bone_weapon` to prevent duplicates), and maps full `U2ArmorAnims` parity slots (`Still_FrRp01.LG` for `Idle_Rifle`, `AimFrwd_Fr01.SH` for `Idle_Biggun`, `DuckIdle-DuckBreathe_Fr01.LG`, `Jump_Fr01.LG`/`JumpNone01.FT`/`Land_Fr01.LG`, `Dodge*_Fr01.LG`, `Flip*01.LG`, `Turn_Fr01.LG`, `Swim_Fr01.LG`). Both Unreal II Golem and UT3 meshes face `+Y` in raw mesh space and need `solve_facing_yaw_snap` (`-90°` yaw = `-16384`) to match UT2004's `+X` forward pawn axis.
+  - **UT3 (`.upk`/`.xxx`)**: Resolves missing diffuse textures from sibling same-prefix `.upk` packages (e.g. `CH_Krall_Male.upk` for `CH_Krall_Cine.upk`), merges external UT3 `AnimSet` packages via `--anim-pkg` (requiring `>= 4` overlapping skeleton bones), maps full `UT3HumanAnims`/`UT3KrallAnims` slots (`Idle_Ready_Rif`, `Crouch_Idle_Ready_Rif`, `Jump_Idle_Up/Down/Land_Rif`, `Dbl_Jump_Idle_Up_Rif` for dodges/double-jumps, `Run_*_Rif`, `Crouch_*_Rif`), appends UT2004's 16 required alias leaf bones onto native `b_*` rigs without touching weights, and initializes unkeyed PhysX cloth/hair tracks to `.psk` bind translation so UE2 ActorX never collapses them to `(0,0,0)`.
+  - **UT99 / UE1 (`.u`)**: Handles both Bonus Pack 4 `SkeletalMesh` and `LodMesh`/`Mesh` vertex-animated characters. For vertex meshes, rotates vertices by the inverse of the donor UT2004 rig's `legacy_placement.rotation` (e.g. `yaw = -16384`) before height/sole alignment and anatomical bone-segment skinning, preserves the donor's `legacy_placement`, and links the stock UT2004 `MeshAnimation` (`#exec MESH DEFAULTANIM`) without mutating stock animations in memory (`resolve_ue2_slots_from_search` also resolves external `MeshAnimation` automatically so `unrealizer render` and viewer previews animate linked characters). Word-boundary matching is required when filtering deform bones so `"ear"` never filters `"forearm"`.
+- **Compile, foot-slide, visual contact sheet, & live retail-3369 soak (`port-ut2004 --compile`, `scripts/verify_ut2004_sandbox_matrix.py`, MCP tools; 2026-12-09 build snapshot)**:
+  - `--compile` validates `System/` on the target UT2004 folder, invokes `games::ut2004::compile_package` (`ucc make` + binary `FMeshMaterial.TextureIndex` sequential slot patcher), and runs `verify_package_against_install` on the built `.u` binary (`8` package checks without `--upl` including `foot_slide`, `9` with `--upl`; `--strict` fails if post-compile verification errors or fails). `foot_slide` measures median planted stance-foot backward ground speed during `RunF` against UT2004's `440 UU/s` pawn run speed (stock `MercMaleD = 462 UU/s`, `MercFemaleA = 357 UU/s`), reporting the residual `|planted_speed - 440|` as slide; all 6 ported test characters pass `foot_slide` (`328–440 UU/s` planted foot speed; `0–112 UU/s` slide residual).
+  - `scripts/verify_ut2004_sandbox_matrix.py` automates all 6 ports (`UT99 Soldier`, `UT99 PS2 Male`, `UC1/UE2 Fem`, `UC2 Lauren`, `U2 MarineLight`, `UT3 Krall`) in a marker-guarded sandbox, renders a 6x3 compiled-`.u` contact sheet (`Idle_Rifle`, `RunF`, `Vehicle_Driving`), and boots a live retail-3369 UT2004 dedicated server (`wine UCC.exe server` + `UnrealizerPortProbe` mutator, noting `xUtil.PlayerRecord.Portrait` and `.Species` are already object/class refs, not strings, and Steam Linux ships lowercase `maps/`). Measured 2026-12-09 sandbox soak: `6/6 PASS` (`UT99SoldierSB`, `UT99PS2MaleSB`, `UC1FemSB`, `UC2LaurenSB`, `U2MarineSB`, `UT3KrallSB`) with zero roster locks, zero `DynamicLoadObject` errors, and live `xPawn.Setup` + animation playback verified. Both `unrealizer_verify_ut2004` (read-only) and `unrealizer_port_ut2004` (write, `--compile` gated by `--allow-install`) are exposed via MCP (31 tools total as of 2026-12-09).
+- **PS2 UT99 skeletal reference rigging, native PS2 ActorX `.PSK`/`.PSA` support, & symmetric `Vehicle_Driving` IK (`assets/psk.rs`, `ut2004_port/{ut99,motion,port}.rs`) (2026-12-09)**:
+  - **2000-era PS2 ActorX `.PSK` wedge material slots (`assets/psk.rs`)**: In the 2000-era PS2 UT99 ActorX skeletal sample set (`ut_ps2_male.PSK`, `ut_ps2_fem_soldier.PSK`, etc., `5` `MATT0000` entries), every `FACE0000` record writes `material_index = 0` while the real per-slot material ID lives on each `VTXW0000` wedge (`wedge.mat_index`), with `MATT[0]` and `MATT[1]` both referencing `texture_index = 0` and `MATT[2..=4]` referencing `texture_index = 1..=3` (4 UT99 slots `0..3`: chest, legs, arms/pauldrons, head/face). When all faces report `0` and wedges carry non-zero material indices, `read_psk` remaps each face via `MATT0000[wedge.mat_index].texture_index` and deduplicates `mesh.materials` in `texture_index` order so all 4 UT99 skin slots resolve cleanly.
+  - **PS2-to-PC UT99 skeleton, artist weight & `.PSA` animation transfer (`ut2004_port/ut99.rs`)**: When porting PC UT99 `BotPack.u` vertex meshes (`Soldier`, `SGirl`, `Commando`, `FCommando`, `Boss`), `transfer_ps2_rig_to_pc_ut99` automatically locates Epic's matching PS2 UT99 `.PSK` + `.PSA` pair (`ut_ps2_male`, `ut_ps2_fem_soldier`, `ut_ps2_male_commando`, `ut_ps2_fem_commando`) and transfers the native 47/51-bone PS2 skeleton, artist skin weights, and full 66–68 clip PS2 `.PSA` animation library (mapped to 31 UT2004 core slots -> 98–100 sequences) onto the PC vertex mesh instead of falling back to generic UT2004 Biped retargeting (non-BotPack UE1 meshes like `UPak.u :: marine` still use `fit_and_retarget_ut99_biped`). Key mathematical findings:
+    - Naive single-frame `LBS^-1(StillSmFr[0])` unposing bakes a ~25° forward spine hunch and ~19 UU head drop into the PC bind pose because PC `StillSmFr[0]` leans forward relative to PS2 `StillSmFr[0]`.
+    - Because PC and PS2 `Soldier`, `SGirl`, `Commando`, and `FCommando` share the exact same 4-slot UV texture atlas (median UV distance `0.0062–0.0066`), matching each welded PC vertex via exact **2D UV-triangle barycentric correspondence** (`closest_pt_uv_tri`) with multi-frame 3D trajectory + Left/Right hemisphere tie-breaking maps body vertices directly onto PS2's upright symmetric bind surface (0.0° hunch, pixel-for-pixel pose parity with native PS2 renders across `Idle_Rifle`, `RunF`, `Vehicle_Driving`), while PC-only extras (`duv >= 0.035`, e.g. Commando antenna / SGirl ponytail) and non-shared-atlas `Boss` (`Taunt1/Taunt1` upright open-arm primary pose) are placed rigidly via per-bone **Horn unit-quaternion Procrustes** (`fit_rigid_horn`, 4x4 Jacobi eigensolver, guaranteed `det(R) = +1`).
+    - On ~300-vertex PC meshes, collapsing PS2 leaf/prop weights (`Finger*`/`Nub`/`Hand -> Forearm`, `Toe* -> Foot`, and `Bone_L/R_shoulder -> Bip01 L/R UpperArm`, which is a `Clavicle` sibling of `UpperArm` on PS2 rigs) plus a skeleton-tree adjacency guard (`tree_dist >= 4 || L-vs-R`, preserving `Spine2 <-> UpperArm` at `tree_dist == 3`) eliminates wrist paddles, trailing-boot fins, shoulder-pauldron detachment under `Vehicle_Driving` IK, and cross-hand bleed while retaining the full PS2 skeleton for UT2004 weapon sockets.
+  - **PS2 UT99 artist region boundaries & standalone Biped fallback (`ut2004_port/ut99.rs`)**: Parsing `ut_ps2_male.PSK` (499v, 47b, H=265.8) and `ut_ps2_fem_soldier.PSK` (513v, 51b, H=250.0) provides artist-authored region boundaries for standalone UE1 `LodMesh` characters without a PS2 counterpart (`UPak.u :: marine`, custom mods): `Head >= 0.87 H`, `Spine2 0.74..0.87 H`, `Spine1 0.64..0.74 H`, `Pelvis 0.51..0.64 H` (`|lat| <= 0.10 H`), and arms outside `|lat| >= 0.122 H` below the armpit with hands at `z >= 0.41 H` (plus a connected-tip pass for forward-pointing fingertips in `Wave[0]` and a topological arm-to-leg edge barrier preventing arm-to-leg/hip triangles). `load_ut99_source` also natively loads PS2 `.PSK` + `.PSA` files with case-insensitive Linux `.psa`/`.utx` discovery (`Soldierskins.utx`) and 31-slot UT99-to-UT2004 sequence aliasing (`UT99SoldierSB` & `UT99PS2MaleSB`: both 100 sequences, `0.00 UU` idle floor delta, `4.4%` of height `Idle_Rifle` right-hand delta, `328 UU/s` planted run speed / `112 UU/s` slide residual `PASS`, and `6/6 PASS` live retail-3369 soak).
+  - **Symmetric `Vehicle_Driving` IK without wrist droop (`ut2004_port/{motion,port}.rs`)**: Starting `synthesize_vehicle_driving` from symmetric bind pose (`None` instead of twisted `Idle_Rifle`), computing `seat_fwd_hint` from the midpoint of both stock feet `0.5 * (lfoot + rfoot) - pelvis` (instead of `rfoot` alone, which skewed the forward axis ~22° right and pushed the right hand across the chest), keeping neutral wrist orientation along forearms (`preserve_end_orient = false` for hands while keeping feet level on pedals), and giving hunched rigs (`head_fwd > sh_fwd + 4 UU`, e.g. UT3 Krall) lower seated knees (`foot_drop = -0.50 * leg_len`) and forward/below-jaw steering targets removed downward wrist droop and snout/hand overlap on the 6x3 compiled-`.u` contact sheet across UC2 Lauren, U2 MarineLight, and UT3 Krall.
+- **UT2004 port follow-ups: seated pose, Boss rig transfer, roster matrix (`ut2004_port/{motion,ut99}.rs`, `scripts/verify_ut2004_sandbox_matrix.py`) (2026-12-10)**:
+  - The synthesized `Vehicle_Driving` pose used a fixed pedal target (`0.62 L` forward, `0.50 L` down), which put feet ~35% of height away from stock `MercMaleD`: the `vehicles` check FAILed on every IK-synthesized port (PS2/PC UT99, UC2, Unreal II, UT3), including the 2026-12-09 commits. Using the height-scaled stock seated foot as the IK target and the stock knee as the bend direction brings all of them to WARN (7-10% mean joint delta); only UT3 Krall still FAILs (hands pushed ahead of the snout on purpose).
+  - `transfer_boss_via_ut3_rig` set `character.mesh.skeleton` but not `character.skeleton`, so the written `.psa` had one `root` bone and the compiled Boss stood frozen. Set `character.skeleton` + `sync_mesh_skeleton()` like the other transfer paths.
+  - PC Boss vs UT3 `XanMk1` is nearly front/back symmetric in coarse shape, so the yaw fit picked 249 deg (Boss faced backwards, arms swapped). Every PC BotPack mesh fits PS2 space at 72-73 deg (Soldier, SGirl, Commando, FCommando) and the UT3 rig faces the same way as PS2 (left hand +X, toes +Z in glTF), so the search is limited to 90 deg around 72 deg; Boss now fits at 68 deg and faces forward.
+  - `verify_ut2004_sandbox_matrix.py --ut99-roster` adds PC SGirl, Commando, FCommando and Boss (probe holds up to 16 targets); 2026-12-10 run: `10/10 PASS` live retail-3369 soak. Still open: `weapons` FAIL (right hand 15-24% of height off stock `Idle_Rifle`) on U2 MarineLight, UT3 Krall, SGirl and FCommando.
+- **UT99 Boss via the UT3 Xan Mk I rig (`port-ut2004 --from ut3 --head`, `games/ut2004.rs`) (2026-12-10)**:
+  - Owner review: the PC `BotPack.u :: Boss` transfer onto the PS2 `ut_ps2_male` skeleton (UT3 XanMk1 weights mapped bone-by-bone, Horn fit at ~4.3% of height) was "an absolute mess". Removed that path (`transfer_boss_via_ut3_rig`). PC Boss UVs do not match the UT3 MasterMesh (median nearest-UV distance 0.022) and no PC vertex frame matches its bind pose (best median 2% of height, frame 364), so vertex-level weight copying from the PC mesh is not exact.
+  - Working route: port the owner's hand-rigged UT3 `SK_CH_XanMk1_MasterMesh` (445 verts, 52 bones, `CH_UT.upk` from "UT99 Robots for UT3" v1.1) through the UT3 adapter with `CH_AnimHuman.upk`. It keeps every UT3 weight, appends the 16 UT2004 alias bones, and maps 45 core slots from 313 UT3 sequences. Side-by-side renders (UT3 sequence vs compiled UT2004 slot: idle, four runs, crouch, jump up/land, swim, IK seat) match pose for pose.
+  - Texturing: the MasterMesh's single material is a placeholder (UT3 composites skins at runtime). The real parts are `SK_CH_XanMk1_Torso` (375 verts, `MBody01` texture) and `SK_CH_XanMk1_Head` (70 verts, `MHead01` texture), which add up to the 445-vert MasterMesh with the same skeleton. Owner review of a body-texture-only head: "change it so he's textured correctly". `port-ut2004 --from ut3` now takes `--head` (`load_ut3_source_with_head`, reusing `merge_head_closure_into_body`), so Torso + Head give `BodySkin` + `FaceSkin` and the visor/face matches the UT3 renders.
+  - A one-material mesh wrote a `.upl` record without `FaceSkin`, and the live soak failed with `face=False`. `games/ut2004.rs` now reuses the body skin as `FaceSkin` when there is only one slot.
+- **Weapon grip alignment (`ut2004_port/{motion,port}.rs::align_weapon_hold`) (2026-12-10)**:
+  - PS2 UT99 female (SGirl, FCommando), Unreal II MarineLight, UT3 Krall and the UT3 Xan Mk I Boss failed `weapons` (right hand 13-24% of height away from stock `Idle_Rifle`); renders showed hands on hips or hanging instead of a rifle grip.
+  - When `weapons` FAILs, the port now re-grips the six weapon-stance clips (`Idle_Rifle`, `Idle_Biggun`, `Rifle_Aimed`, `Biggun_Aimed`, `Rifle_Burst`, `Biggun_Burst`, where stock has them): at frame 0 each hand's offset to the stock grip is measured relative to the shoulder and scaled by arm length, then added every frame with two-bone arm IK (elbow plane and hand orientation kept). A first try with pelvis-relative, height-scaled targets over-reached (FCommando's arm stuck straight out, Boss's hands at head height). Result: no `weapons` FAIL left (WARN 6-12% on SGirl, FCommando, Krall, UC2 Lauren), `11/11 PASS` live soak.
+- **Hunched-rig seated grip (`motion.rs::synthesize_vehicle_driving`) (2026-12-10)**: UT3 Krall failed `vehicles` (hands 22-23% of height off stock) because hunched rigs pushed hands ahead of the snout plus 0.88-0.96 arm length. Hunched rigs now use the stock wheel grip (pelvis-relative, same mapping as the feet) pushed forward only enough to clear the head by 6 uu. Krall hands 9-11%, `vehicles` WARN 8.0%; matrix has zero FAILs, `11/11 PASS` live soak.
+- **`--keep-source-grip` for the Xan Mk I Boss (2026-12-10)**: owner review of old vs new grip preferred Xan's own UT3 rifle hold. UT3 `b_*ShoulderPad` bones hang off `b_*Clav`, not the upper arm, so the grip IK lifts the arm while the pad mesh stays put and the shoulders look shrugged and squashed. `port-ut2004 --keep-source-grip` (`PortOptions::align_weapon_hold = false`) skips the re-grip; the Boss recipe and matrix case use it. Krall's small pads don't show the problem.
+- **Missing stock core slots filled (`port.rs::fill_core_slots`) (2026-12-10)**: portcheck's timing item listed missing core anims on every port (UT99: TurnL/R, Rifle/Biggun Aimed+Burst, Crouch_Aimed/Burst, WallDodge*, DoubleJump*, Weapon_Switch, Hit*; UT3: Crouch_Aimed/Burst + Hit*). The port now fills each from the character's own nearest clip (`CORE_SLOT_FILLS`: UT99 TurnLg, Cockgun, GutHit/HeadHit/LeftHit/RightHit, Flip, Dodge*; UT3 crouch_idle_ready_rif; UC2 Aim_Straight_Rif, Dbl_Jump_*_Up_Rif, Hitreaction); aim poses hold frame 0. UT3 has no hit reactions, so Hit* is a synthesized 0.4 s upper-spine flinch (`motion.rs::synthesize_hit_flinch`, labelled in port notes). Left open: UC2 Lauren has no swim clips.
+- **Footstep notifies need `#exec ANIM NOTIFY` AFTER `ANIM DIGEST` (2026-12-10)**: placed between `ANIM IMPORT` and `ANIM DIGEST`, `#exec ANIM NOTIFY ANIM=.. SEQ=.. TIME=0..1 FUNCTION=PlayFootStepLeft` compiles without error but stores nothing (digest rebuilds the sequences). After DIGEST it works (same as the UT3 pack's `build_ut3_packages.py`); the built .u then carries `PlayFootStepLeft/Right`. `games/ut2004.rs::character_files` now writes every IR notify that way, and `detect_footstep_notifies` returns seconds like every IR notify (was 0..1). Pinned portcheck: timing PASS on 10 of 11 (only UC2 Lauren: no swim clips).
+- **Stock timing parity (`port.rs` step 5f, `motion.rs::{planted_foot_speed,retime_sequence}`) (2026-12-10)**: locomotion loops (Run/Walk/Crouch F/B/L/R) are retimed so planted-foot speed equals the matched stock clip's (same 32-sample lower-foot median as portcheck), and gameplay one-shots (Weapon_Switch, *_Burst, Jump_Takeoff/Land, Dodge*, DoubleJump*, WallDodge*, TurnL/R, Hit*) to stock length; poses per frame are unchanged. Frame counts are normalized to what the PSA writer emits first, and the writer's `ceil(t*rate)` now has a 1e-3 tolerance (retimed last keys landed a hair past a whole frame and added a frame). With portcheck pinned to each port's own stock baseline: 0 sliding loops and 0 off-length one-shots on all 11; left: UC2 Lauren has no swim clips.
+- **portcheck reference choice**: unpinned, portcheck picks the "closest" stock body by bone names, gender and height, which can land on an odd set (UT99 SGirl -> XanRobots.XanM02, Soldier -> Bot.BotA), and stock sets disagree on lengths (Crouch_Burst 0.15 s vs 0.53 s). portcheck now takes an optional `[reference]` table (`Pkg.Mesh`/`Pkg` -> stock `Pkg.Mesh`) to measure against the same stock character the port was built on.
+- **Weapon hold = stock, frame by frame (`motion.rs::align_weapon_hold`, rewritten 2026-12-10)**: the earlier frame-0 offset grip still left portcheck's weapons item at FAIL (gun hand 13-22% of height off, support hand 9-42%), because portcheck samples every hold clip (Idle/Aimed/Burst for Rifle and Biggun, plus Crouch_Aimed) at t=0 and t=0.5. The pass now runs on all eight hold clips whenever a stock clip exists: per frame, the matching stock frame gives the gun hand relative to the pelvis and the support hand relative to the gun hand, scaled by Idle_Rest body height, reached with arm IK whose pole points at the stock elbow (without that, UC2 Lauren and FCommando kept splayed source elbows). Pinned portcheck: gun hand 2-4%, support hand 4% on all ports (REVIEW, since gun direction on non-Biped rigs needs renders); Xan Boss keeps his source grip by owner choice (`--keep-source-grip`, FAIL by design).
+- **Seat height and player sex (2026-12-10, found in portcheck's Blender sheets)**: every synthesized or source `Vehicle_Driving` floated well above the stock seat (UT99, UT3, U2, UC2), because the pelvis-relative `vehicles` check can't see absolute height and the synth only lowered the root by at most 10 UU. `motion.rs::seat_pelvis_height` now moves each port's seated clip so the pelvis sits at stock's seated height above the floor (height-scaled), for synthesized and source seats alike; renders now sit on the seat. Separately, the generic `.upl` writer only marked `Sex=Female` when a name contained "Female", so UT99 SGirl/FCommando and UC1 "Fem" were male (wrong voices/stock baseline). `verify::guess_female` is now shared by the stock-archetype pick and the `.upl` patch (adds "fcommando").
+- **portcheck render showed white parts**: its Blender sheets only textured slots 0/1 (BodySkin/FaceSkin), so multi-skin UT99 meshes and the U2 head rendered white though they are textured in game. Fixed in ut2004-port-check (unset slots use the mesh's own material).
+- **Team skins, four colours from each game's own art (`ut2004_port/team.rs`) (2026-12-11)**: UT2004 `SpeciesType.SetTeamSkin` swaps only `Skins[0]` to `<BodySkin>_<team>` and, with `TeamFace=1`, `Skins[1]` to `<FaceSkin>_<team>`. UT99 ships `<skin>T_0..3` and Unreal II `_Red/_Blue/_Green/_Gold` (used as is). UT3 (`_VRed_`/`_VBlue_`) and UT2004/UC1 (`_0`/`_1`) ship only red and blue: measured on UT99's `Blkt1T_0..3` and `cmdo4t_0..3`, green and gold are the red painting with only the hue changed (same S and V; blue alone is repainted, e.g. Blkt1 blue V 0.27 vs 0.19), so green/gold = red hue-rotated inside the red-vs-blue region; vs UT99's real green/gold that gives 5-10/255 mean error (deriving from blue: 10-24). UC2 bakes `TeamSkinShader.psh` with its `TeamInfo.uc` colours (red 200,0,0; blue 0,0,200; green 0,255,0; gold 255,255,0). UT99 Commando's team parts are slots 3/4 (`cmdo3t_*`, `cmdo4t_*`), so team slots are moved to skins 0/1. Steam Linux keeps UT99 skin packages mixed-case (`Soldierskins.utx`, `commandoskins.utx`): the sandbox matrix had silently ported Soldier and Commando without their skin package.
+- **Swim from stock onto another skeleton (`motion.rs::retarget_stock_clip`) (2026-12-11)**: UC2 has no swim clips. Copying stock's segment directions per frame gives 0-0.36 deg off stock. UC2's `nf_b_spine01` hangs off `nf_b_top`, not `nf_b_hips`, so the spine must take the pelvis's orientation change itself (else the chest keeps standing roll and the head tucks); spine bones turn about their own origins, so the pelvis-to-head direction needs ~8 passes to converge.
+- **Release packs vs Unrealizer ports (`scripts/release_lineup.py`, `docs/ut2004-port-lineup.md`) (2026-12-11)**: 9 pairs, measured items: ports better 24, release 7, same 23. Release packs still have the better seat pose (Vehicle_Driving 2.8-5.1% of height vs ports 6.9-8.0%).
+- **Seat pose to stock, frame by frame (`motion.rs::align_vehicle_seat`) (2026-12-11)**: ports sat 6.9-8.1% of height off stock in `Vehicle_Driving` (knees worst) because the IK synth only ran when the core `vehicles` check FAILed (WARN kept the old pose), hands used a generic wheel heuristic, and the knee was only a bend direction. `align_vehicle_seat` now runs on every seated clip: stock frame count and rate, targets = stock joints minus stock pelvis times `subj_h/stock_h` (Idle_Rest heights, same as `portcheck`), per leg a 21-step search between "thigh at stock knee" and "foot on stock foot" for the lowest knee+foot error, hands on stock's grip with the elbow pole at stock's elbow (hunched rigs pushed only to clear the snout). Digitigrade legs (Krall: `LegUpper > Leg > LegCannon > Foot`) aim the thigh at stock's knee and solve knee+hock two-bone IK to the foot (knees 14% -> 6%). Result: 0.3-2.5% on 8 ports, Krall 5.4%; every port beats its release pack (2.8-12.3%); lineup ports better 26 / release 1 / same 27; retail soak 11/11.
+- **Footing to stock, phase-free (`motion.rs::match_stock_floor_track`, port step 5e2) (2026-12-11)**: `portcheck` ground compares each idle/walk/run/turn clip's lowest skinned point (0.2th percentile vertex, stride 3, 16 even samples) and its mean against the pinned stock clip. Matching stock's lowest point frame by frame at the same clip fraction fixed ground but broke the core `foot_slide` check on U2 (RunF planted speed 321 -> 83 UU/s): stock and port cycles are not in phase, so the planted frames moved. The phase-free version keeps the clip's own bob: per keyframe `dz = rmin + k*(lo - smin) - lo` with `k = (rmean - rmin)/(smean - smin)` clamped 0..3, applied to the root before timing (step 5f) so planted-foot speed sees the final footing. Ground at most 1.9 UU on all ports (packs 2.2-8.8) (Xan RunF 6.9 -> 1.9), U2 foot_slide back to 321 UU/s. Ports use stock species sounds (no `.uax` of their own); `release_lineup.py` now ranks same-status items by the measured gap and marks port sound as stock.
+- **Xan Boss on the stock grip (2026-12-11)**: owner picked "the closer to stock 1%" over Xan's own UT3 rifle hold (`--keep-source-grip`, chosen 2026-12-10 because the shoulder pads ride up). Weapon hold 0-1% of height (was 23%/30%; pack 15%/22%). Lineup: ports better 38, release 0, same 16; matrix has zero FAIL lines; soak 11/11.
+- **Ports had no gameplay attach tags (2026-12-11)**: UT2004 attaches the third-person gun with `AttachToBone(ThirdPersonActor, 'righthand')` (`xPawn.GetWeaponBoneFor`), places headshots from `GetBoneCoords(HeadBone='head')` and blood/gibs/speed trails on `spine`, `lthigh`... Our ports emitted none (only UC2's `bip01 l hand`), so `AttachToBone` failed and the gun fell back to the root. Live probe on stock pawns: each tag's frame equals a Biped bone exactly (`righthand`=Bone_weapon, `head`=Bip01 Head, `spine`=bip01 Spine, `lthigh`/`rthigh`=L/R **Calf**, `lfarm`/`rfarm`=Forearm, `lfoot`/`rfoot`=Foot, `lshoulder`/`rshoulder`=**Clavicle**). Fix: `motion.rs::add_stock_sockets` adds `ut_<tag>` leaf bones with stock's frame at Idle_Rifle frame 0 and emits `ATTACHNAME` (righthand with stock's `YAW=128 PITCH=64 ROLL=64`). 11/11 ports now attach all 12 tags; gun frame 0.0 degrees from stock.
+- **Live bone readout trap (2026-12-11)**: `GetBoneCoords` right after `PlayAnim`+`FreezeAnimAt` in the same tick returns the stale skeleton (stock MercMaleD read a one-foot-raised pose). Hold the pawn (`SetPhysics(PHYS_None)`, `bPhysicsAnimUpdate=false`, `bDoTorsoTwist=false`, `SetCollision(false,false,false)` so it doesn't block the next spawn) and read a timer tick later. `ucc make` also skips a package whose `.u` exists: delete the probe `.u` before rebuilding.
+- **Between-key error (2026-12-11)**: weapon residuals were ~1e-7 at clip start but 2-4% mid-clip because the solved clip kept the source frame count while stock's sample fell between keys. Output stock's frame count and rate on stock-matched clips.
+- **Compiled read-back (`verify.rs::compare_compiled_to_ir`) (2026-12-11)**: `ucc` `ANIM IMPORT COMPRESS=1` + `ANIM DIGEST USERAWINFO` moves a joint at most 0.07-0.22 UU and 0.09-0.38 degrees vs the written PSA (worst on long clips). That is the floor for any port.
+- **Seat whole-body (2026-12-11)**: tilting the pelvis (search 12 deg pitch, 6 roll; spine held) before the leg solve cuts seat error where leg proportions differ: Marine 0.9 to 0.2%, Lauren UT99 1.7 to 0.8%, Blake 2.5 to 1.8%.
+- **Port voices (`ut2004_port/voice.rs`, `port-ut2004 --voice <spec.json>`, `scripts/port_voice_spec.py`) (2026-12-11)**: a voice spec lists sounds (WAV or `package`+`object`), the `xVoicePack` defaultproperties (`@Name` = a spec sound) and effort sounds per `ESoundType`. The port gets `<Pkg>Voice`, `<Pkg>SoundGroup` (extends the species' stock group, Rand-switch `GetSound`/`GetHitSound`/`GetDeathSound` overrides so unlisted efforts stay stock) and `<Pkg>Species` (extends the port's stock species), sounds imported into the port's own `.u` under a group named for the role. Every clip is levelled to the median active RMS (50 ms windows above -50 dBFS, `portcheck`'s measure) of stock clips in its role, measured from the install each run, with a 3 ms look-ahead limiter at -0.3 dBFS.
+  - The `.upl` key is `Voice="Pkg.Class"` (parsed into `PlayerRecord.VoiceClassName`). `VoiceClass=` is silently ignored and the port falls back to the species voice.
+  - A class that names a stock sound (`Sound'NewDeath.FemaleMerc.fm_death02'`) needs `#exec OBJ LOAD FILE=NewDeath.uax` in that class, or `ucc make` stops with "Can't find Sound".
+  - `SpeciesType.LoadResources` gives the voice class to the PRI only; a probe pawn with no PRI has none, so read `rec.VoiceClassName` and `DynamicLoadObject` it to check it loads.
+  - Pack classes reuse one sound in two roles (UT99 Boss death also its drown). File it under the stronger role (voice > death > pain > jump > dodge > land > gasp > drown > body) so its level target and `portcheck` role are right.
+  - A failed port leaves its source folder in the sandbox `EditPackages`, so the next port's `ucc make` fails on the old error. Fix the first failure before reading later ones.
+  - U2's voice packs have no acknowledgements (`AckSound` empty in the U2 pack too); that is faithful, not a gap.
+
+## Port effects and ragdolls in the live client (2026-12-11)
+
+- Character effect code (UC2 `UC2MotionEffects`, `UC2ColdBreath`, `UC2RaidenBodyFX`, UT3 `UT3CharFXController`) only spawns where the game draws. A `ucc server` soak never shows it; use the OldUnreal 3374 Linux client (`~/Games/ut2004-3374/System/ut2004-bin`) on Xvfb.
+- `ut2004-bin` finds its folders and writes `UT2004.log`, `UT2004.ini` and `cdkey` next to the real path of the binary, so a sandbox of symlinks to the install writes into the install. Copy `System/` (51 MB without `.u`) and link the rest.
+- Karma ragdolls: `KarmaData/*.ka` is XML. Each `<ASSET id>` names its bones as `<MODEL id="bone" geometry="shape">`; `<GEOMETRY>` ids are shapes and can be shared (UC2 `armLower`), so they are not bones.
+- A ragdoll whose bones the mesh lacks closes retail UT2004 on death: `Assertion failed: inst->KPhysRootIndex != INDEX_NONE` in `KSkeletal.cpp` (UC2 skeleton with stock `Male2`), or `((McdModelID)body->model)->mData` in `KDynStep.cpp` one tick later (UT3 skeleton with `Bot2`). The log first says "Not All Physics Parts Have Graphics Bones (skeleton 'X')".
+- `SPECIES_Merc.GetRagSkelName` only returns the female skeleton for mesh names with "Gitty"/"Ophelia" (and `SpeciesType` for "Female"); a port mesh named `<Pkg>Mesh` gets `Male2` even when female. Set `Ragdoll=` in the record.
+- UC2's team art for Raiden is `<stem>_Team_Diffuse`, not `<stem>_Team` (Necris).
+- UT99 `TournamentPlayer.FootStepping` plays one of `Footstep1-3` (`BotPack.FemaleSounds.(All).stone02/04/05` for every class) at random on any floor, radius 1000; the UT99 pack did not carry it over.
+- UT3 `UT3FootstepCadence` clears `SoundFootsteps[]` and plays steps itself from the run rhythm; `SoundFootsteps[0]=None` on a UT3 pawn is by design.
+- Raiden's lightning shell (`K_Male.Raiden_FX`, `bAnimByOwner`) pulses on 0.5-1.5 s and off 1.5-2.5 s; check with `Actor.LastRenderTime`, not a single screenshot.
+- UT2004 keeps about 4 Karma ragdolls; a fifth death drops the oldest to a plain dying pose (`Physics != PHYS_KarmaRagdoll`). Test ragdolls one death at a time.
+- `.ka` joints and shapes are in engine bone space. ActorX `.psk` files are Y-mirrored against it (ucc's import mirrors them back): mirror the psk bones (`S R S`, `S = diag(1,-1,1)`; positions `(x,-y,z)`) before comparing or fitting. Checked: UC2 `RagDolls.ka` `Anubis` against the Raiden port's mirrored bones matches every `POS2` and `PRIMARY_AXIS2 = rel * PRIMARY_AXIS1` within 0.1 degrees (orthogonal axes within 5); unmirrored, every off-axis offset has the wrong sign.
+- UE3 `PhysicsAsset` (cooked UT3): `BodySetup` / `ConstraintSetup` are object arrays of `RB_BodySetup` (`BoneName`, `AggGeom` with `SphereElems` / `SphylElems` / `BoxElems`, each `TM` + `Radius` / `Length` / `X,Y,Z`) and `RB_ConstraintSetup` (`ConstraintBone1` = child, `ConstraintBone2` = parent, `Pos1/2`, `PriAxis1/2`, `SecAxis1/2`, `bSwingLimited`, `bTwistLimited`, `Swing1/2LimitAngle`, `TwistLimitAngle` in degrees; defaults left out: axes X/Y, limits 45). Shapes are in Unreal units; `Pos1/2` already x0.02 (Karma units at scale 1). Each `TM` row in the tagged struct is stored W first (W, X, Y, Z): read straight, a Krall leg capsule sits at the bone origin with a garbage axis; rotated, it lies along the bone 14.25 UU out. (`static_mesh.rs::box_hull` reads `KBoxElem.TM` straight and may have the same problem.)
+- UT3 Krall's PhysicsAsset has 32 bodies, 11 of them `b_cloth_*` flaps (boxes, 90-degree swing); every UT3 animation leaves those bones still because UT3 moved them with physics.
+- UC1's own `Human.ka` (Xbox disc) differs from UT2004's: `Female`/`Female2` at scale 0.0096 (15 parts, no ponytail), `Male`/`Male2` at 0.0086.
+- Unreal II ragdolls: a `GemRagdoll` object (`SolidCount`, `JointCount`) in e.g. `Meshes/Characters/Player/PlayerRagdoll.gem`; data = solids x 128 B then joints x 160 B. Solid words: 0 type (0 none, 1 box, 4 capsule), 1 flags, 2 id (1-based), 3-5 position, 6-9 rotation (x,y,z,w), 10-12 scale, 13 mass (relative: 100 pelvis, 90 / 75 torso, 25 / 20 / 16.7 leg), 14-16 half sizes (capsule: x and y radius, half length along local Z). Joint words: 0 type (3 hinge), 1 flags, 2 id, 3-5 position and 6-9 rotation in the child (hinge axis = rotated X), 10-12 scale, 13 / 14 low / high limit in degrees (relative to the bind pose), 15-16 FLT_MAX, 27 child id, 28 parent id. No names in the file, and ids start anywhere (1, 145): subtract the first solid's id. Every U2 ragdoll (player, 5 Merc, 3 Skaarj: 66 or 75 solids) is one biped template, so each solid's role comes from the joint tree alone: root -> pelvis -> spine; spine's children spine1, L thigh, R thigh, then any tail; spine1 -> spine2 -> neck; neck's children head, L clavicle, R clavicle; head's first child its nub, then any ponytail; clavicle -> upperarm -> forearm -> hand (fingers); thigh -> calf -> foot -> toe0. Skaarj add a tail (5 solids) and a ponytail. Matching by index breaks on Skaarj. Golem bone-local `(x,y,z)` is `(x,-z,y)` in the port's `.psk` and `(x,z,y)` in engine space. Read with the right-hand rule in engine space, the knee's 11.5-degree rest bend falls inside its 0-90 limit. Marines (`MarineLight*Body.gem`) have no `Ragdoll` in U2; their skeleton is the player's (`PlayerGame.gem`) bone for bone (head offset 9.49 vs 7.50).
+- A UT2004 ragdoll whose physics bones have a non-physics bone between them (U2: pelvis -> `Spine` -> spine1 -> `Spine2` -> neck) folds over on death: the head ends 17 UU from the pelvis instead of 33, lying along the legs, the same with hinges or cones and with or without self-collision. Keeping the in-between bones as `dynamics_only` bodies with their own joints fixes it (32.6 of 32.9). Stock `Male2` keeps every spine bone as a part for the same reason.
+- Unreal II bone axes are not one fixed permutation per game: the U2 pack re-bases bones per animation set, so Skaarj knees bent backwards with the Marine's map. Map each bone separately, `L_b = T_b^T * M * G_b` (`G_b` the Golem world bind frame from the ragdoll's skeleton `GemBoneHierarchy`, `T_b` the port's engine-space world frame, `M` the best signed permutation Golem world -> engine world found from bone directions); a mirror (`det < 0`) negates the part TM's Y row and keeps the limits, otherwise hinge limits become `(-high, -low)`. Check: turn each knee and elbow hinge to the middle of its limits and compare the foot / hand motion against stock `Male2` fitted to the same mesh (`scripts/check_ragdoll_bends.py`; symmetric limits have no wrong way). Marine, Hawk and Skaarj match stock.
+- Unreal II body variants name their own head: the body `GemBlueprint` (e.g. `MarineLight_HawkDefault`) has `AttachBlueprint` (import ref -> `zMarineLightHeadDefaultHawk`), `AttachNode` `Merc Head`, `AttachAxes` `zxy`, `OriginScale`, `OriginTranslateY`. The head file's first blueprint is the wrong head for most variants; helmet variants point into `*Helm.gem`.
+- U2's own ragdolls: separate files for Player, MercFemLight/Medium, MercJapHeavy/Light/Medium; embedded in `SkaarjHeavy/Light/Medium.gem`; none for Marines, MercFemHeavy or story characters. `Biped/*AnimsRagdoll.gem` hold scripts, not ragdolls. Neban's skeleton (`NeBan *` bones, coat flaps) fits none of them nor any stock ragdoll.
+- U2XMP's A (blue) and B (red) class meshes share one UV layout: `<Cls>B_<Part>_Red` and `<Cls>A_<Part>_Blue` are each other's team skins.
+
+## Bots playing the U2 ports (2026-12-11)
+
+- A skeletizing death (`DamageType.bSkeletize`, e.g. link gun kills) runs `xPawn.PlayDying` -> `LinkMesh(SkeletonMesh)` (the species' stock skeleton, from `SpeciesType.Setup`), then `BodyEffect.Destroyed` -> `PlayDyingAnimation` ragdolls that skeleton with `RagdollOverride`. A port's own ragdoll names bones the stock skeleton lacks: `Not All Physics Parts Have Graphics Bones` then `Assertion failed: inst->KPhysRootIndex != INDEX_NONE` (`KSkeletal.cpp`). The probe's `DamTypeShockBeam` deaths never hit it; a bot match did. Ports now set `P.SkeletonMesh = None` in the species `Setup` when `RagdollOverride` is their own (`voice.rs`); with no skeleton mesh the death keeps the body and only overlays the material.
+- `xPawn` plays a directional jump set on every jump: `Jump{F,B,L,R}_{Takeoff,Mid,Land}` (stock `HumanMaleA` has all 12). A port without them logs `PlayAnim: Sequence 'JumpF_Mid' not found` and freezes mid-air. `port-ut2004` now retargets every stock clip the port still lacks after its own clips and stand-ins (taunts, gestures, idles too; not `Vehicle*`, which step 5d seats). portcheck lists the 12 as core.
+- A U2XMP class mesh uses stock Biped bone names, so the record leaves `Ragdoll=` empty and gets the species default (`Male2`); its deaths ragdoll fine.
+- `scripts/verify_ut2004_fx_client.py --bots ROUNDS` runs a team match of bots as the ports (local player spectates) and photographs each one; `--death <DamageType>` picks the probe's kill type.
+- Unreal II Golem meshes reached the IR wound the other way from UE2 meshes (the loader's Y/Z swap is a mirror). Blender, the photo renderer (`cull_mode: None`) and the OldUnreal 3374 GL client draw both sides, so every check passed; retail UT2004 (D3D, Steam/Proton) culls back faces and drew 30 of 36 U2 ports inside out. The Golem port adapter now reverses each triangle. Measure winding by the signed enclosed volume in corner order against a stock mesh (stock about -0.14 of the bounding box; flipped U2 ports +0.05 to +0.10); the U2 pack's own meshes and U2XMP match stock. portcheck's `faces` item does this. The Steam `UT2004.exe` hangs under plain wine without the Steam client, so the D3D client cannot run offscreen here.
+
+## Unreal II ports moving like stock (2026-12-11)
+
+Owner playtest of the U2 pack: "stiff, waddling, some facing sideways". Four causes, all in how Unreal II clips fill UT2004 slots:
+
+- Unreal II dodge and wall-dodge clips are 2-frame held poses (U2 blends poses in code). In UT2004 they play as a freeze. Measure: limb sweep (box each pose joint sweeps relative to the pelvis, summed, over reach) under a quarter of stock's where stock's is over 1.5.
+- U2 locomotion loops are authored for other ground speeds: matching stock's foot speed retimed `RunB` 2.2-8x, `WalkF` 2.3x, `WalkL/R` 0.6x, and one-shots were squeezed (`Jump_Takeoff` 3.3x, `Weapon_Switch` 2x). Past about 1.5x a loop reads as a waddle.
+- U2 strafe clips turn the whole trunk 40-65 degrees (U2 twists the chest toward the aim in code; UT2004 does not), so a strafing port runs sideways-on.
+- Heavy armour (`MercHeavy *` bones) and Skaarj (`Skaarj *` bones) got no facing turn and no `Bip01` rename: the rename only knew the `Merc ` prefix, and the idle-based quarter-turn snap fails on a bladed idle stance. They moved sideways and had no `Bip01 Spine` for the fire channel.
+
+Fixes in `ut2004_port`:
+
+- Facing comes from the forward run first (`solve_facing_yaw_from_gait`): the planted foot of `RunF` slides straight back, whatever the stance. The idle snap is the fallback.
+- `rename_golem_merc_to_bip01` takes the prefix from the root bone's own name.
+- For `SourceGame::Unreal2` and `Ue2Generic` (U2XMP), a source clip that cannot fit its UT2004 slot (`motion::unfit_for_stock_slot`: held pose, trunk turned over 35 degrees, stride needing under 0.67x or over 1.5x speed, timed one-shot under half or over twice stock's length) is set aside and stock's clip is retargeted onto the skeleton instead; if stock cannot be retargeted the source clip stays. The port report lists each swap and why.
+- A stock loop moved onto a short-legged body (heavy armour) still needs 1.6-3.4x speed to keep its feet planted. Its retime is the full `k` up to 1.25x, then `sqrt(k)`, capped at 1.5x (and the mirror below 1): past a quarter, half the gap goes to step rate and half to foot slide. portcheck's `timing` item reports the slide; that is the trade, not a bug.
+- `load_port_source` labelled every non-UC1 UE2 package (U2XMP is v126 licensee 0) as `SourceGame::Uc1`; it now says `Ue2Generic`, which is what the clip test keys on.
+
+Measuring facing (hard-won):
+
+- Knee line and hip-origin facing are both unreliable. Stock UT2004's left hip sits 26 degrees ahead of its right in every clip, so compare a clip's trunk yaw with the same skeleton's own `RunF`, never with zero or with another skeleton.
+- A perspective three-quarter shot makes a straight row look turned. Film facing from far away with a narrow lens (1500 UU, about 24 degrees) from the front, the side and above.
+
+Test tooling:
+
+- `scripts/verify_ut2004_fx_client.py --lineup ANIMS.txt --names A,B,...` stands stock Natron and Sphinx beside the named ports in open air on `CTF-FaceClassic`, loops each listed animation on all of them (2.4 s each, name on screen), three passes (front, side, top-down), and films it to `lineup.mp4`. The local player is a spectator (a pawn falls or gets shot). The client log is block-buffered, so the probe quits the game itself when done.
+- `--bots N --record SECONDS` films a bot match, holding the camera on each bot.
+
+## Unreal II ports in real movement (2026-12-12, in progress)
+
+Clip checks on standing pawns passed while the game looked wrong. A live
+test (`verify_ut2004_fx_client.py --walk`) spawns stock Natron beside the
+ports as real pawns (AIController, PHYS_Walking, treadmill) and logs bone
+sockets every frame. What it showed on build 4:
+
+- Neban (`NeBan *` bones) and Aida (`Aida2` root) keep no `Bip01`,
+  `Bip01 Head`, `Bip01 Spine1/2` names, so xPawn's `SetTwistLook` and head
+  turn do nothing: the upper body never twists or aims (stiff).
+- Heavy armour and Skaarj (renamed to Bip01) twist the right way but bend
+  the wrong way for aim pitch (look up leans the shoulders down): their
+  spine bones' local axes differ from the stock biped's, and UT2004 turns
+  those bones in bone-local space.
+- Neban's hips and shoulders sit about 90 degrees off stock in every move;
+  its source has no forward run, so the gait facing solve never runs and the
+  idle snap rounds to no turn.
+- Heavy armour's body runs turned 60-75 degrees from stock in RunF/RunL/RunR.
+- The "unfit clip" rule swapped most Unreal II run, walk and crouch clips
+  for stock UT2004 clips; the owner wants Unreal II's own motion 1:1.
+- Unreal II picks walk/run clips by speed from `WalkingAnims[i].MinSpeed`
+  (`AnimationControllerBase.GetWalkingAnimType`, U2.u) and plays them
+  through the Golem agent (`MeshAgent*` natives); slot names in GlmLib.dll:
+  SlotRunFrwd=RunFrwd, SlotRunBack=RunBack_Fr, SlotRunLeft/Rght=RunLeft/Rght_Fr,
+  SlotWalkFrwd=WalkFrwd_Fr, SlotCrouchMove=DuckWalk_Fr, SlotTurn=Turn_Fr,
+  SlotAimUp/Dn=AimUp_Fr/AimDn_Fr.
+
+## Movie mode: Matinee and camera paths (2026-12-11)
+
+- UE2 `SceneManager.Actions` is an object array of `ActionMoveCamera` / `ActionPause`. Action i's path runs from action i-1's `IntPoint` to its own; Bezier control points are `prev + prev.StartControlPoint` and `point + EndControlPoint` (defaults (800,800,0) / (-800,-800,0)), with action i's `PathStyle`. `bConstantPathVelocity` makes `Duration = length / PathVelocity`. Scene time advances by `dt * GameSpeed * SceneSpeed`.
+- Sub actions run Waiting -> Running -> Ending -> Expired from `Delay` for `Duration`; a range `Min` of 0 means "start from the current value". `SubActionFade` drives the screen flash, `SubActionCameraShake` adds a random offset each frame.
+- Stock UT2004 flybys (CTF-Face3 `flyby`, 26 actions, 116 s; DM-Inferno `flyby`, 45 actions, 77.6 s) have no `SubActionOrientation` at all: the authored `InterpolationPoint` rotations are the aim. Defaulting to orientation None leaves the camera staring one way for the whole flyby; default to Interpolate.
+- Rotator pitch is stored wrapped (65536 per turn): 351 degrees means looking 9 degrees down. Normalise to -180..180 before clamping, or the camera reads as looking straight up.
+- UE1 has no Matinee. `SpecialEvent` state `PlayerPath` sets `PHYS_Interpolating`, `PhysRate = 1`, `PhysAlpha = 0` and targets the `InterpolationPoint` with `Position == 0` and the event's tag; points link by `Position` +-1, and the last links back to 0. `RateModifier`, `FovModifier`, `GameSpeedModifier`, `bSkipNextPath`, `bEndOfPath` live on each point (`InterpolationPoint.uc`); the motion itself is native. Unrealizer takes each leg as `1 / RateModifier` seconds (rate lerped across the leg) on a Catmull-Rom curve; the Unreal Wiki says the real curve is pulled towards the points without touching them, so timing and shape are close, not exact. `CityIntro.unr` tag `Path`: 64 points, about 95 s, ending on the UT logo.
+- Photo mode's CPU post (bloom 200 ms, tonemap 90 ms, DoF 87 ms per 1080p frame) was the movie bottleneck, not the GPU; row-parallel box blur, bloom and tonemap took the cinematic look from 2.2 to 5.2 frames a second with identical output.
+
+## Movie mode: acting, weapons, sound (2026-12-11)
+
+- **UE2 character meshes are drawn at `MeshScale`, not raw size.** UT2004 `.ukx`
+  skeletal meshes are about 220-240 units tall raw; the `ULodMesh` `MeshScale`
+  (0.36 for JuggMaleA, 0.44 for MercFemaleA) brings them to about 86-97 units,
+  matching a pawn's 44-unit collision half-height (player starts sit 47 units above
+  the floor). Stand-alone views and exports keep raw size; anything placed in a map
+  (movies, scenes) must apply it. Unrealizer keeps it in `Skin::game_scale`.
+- **`*_3rd` weapon meshes are built to the raw character size**: held on the raw
+  character they look right; give them the character's scale, not their own.
+- **`righthand` is an attach alias.** UT2004 characters have no bone named
+  `righthand`; the weapon bone is `Bone_weapon` (child of `Bip01 R Hand`). Its X
+  axis runs down the forearm, so a `*_3rd` mesh needs a quarter-turn pitch
+  (rotation about Y by +90°) to lie in the grip with the barrel forward.
+- **`Gesture_Taunt02` turns the character around** (a back-to-camera taunt); use
+  `gesture_cheer` for a victory beat that faces the camera.
+- `Weapons.ukx` holds `Minigun_3rd` (muzzle bone "Bone Flash"), `ShockRifle_3rd`,
+  `LinkGun_3rd`, `RocketLauncher_3rd`, `Flak_3rd`, `AssaultRifle_3rd`,
+  `Sniper_3rd`. Fire sounds are in `Sounds/WeaponSounds.uax` (`BMiniGunFire`,
+  `BShockRifleFire`, `BLinkGunFire`, `BRocketLauncherFire`, `BFlakCannonFire`,
+  `BAssaultRifleFire`, `BSniperRifleFire`); footsteps are `PlayerSounds.uax`
+  `BFootstepRock1-6`. Each stock map's music is `Music/KR-<MapName>.ogg`.
+- UT2004 GroundSpeed is 440 u/s; walking and crouching move at 40% of it.
+- Duel staging in multi-level maps: a straight clear line between two player
+  starts can still cross a pit, so check the floor only along the stretch each
+  fighter actually walks.
+
+## Loose 1995-97 dev models: `.3d` + `.mac` + PCX skins (2026-12-11)
+
+- Epic's 1995-96 model folders name the pair `DATAnn.3D` / `ANIVnn.3D` (also `DATA_WOM` / `ANIV_WOM`, `DATA_DRG`); the bytes are the usual `_d.3d` / `_a.3d` layout. Frames carry 4-16 bytes of padding after `vertex_count * 4`.
+- The import script next to them (`.mac`, same words as later `#exec` lines) holds everything else: `MESH IMPORT MESH= ANIVFILE= DATAFILE=`, `MESH ORIGIN X Y Z YAW PITCH ROLL` (256 per turn), `MESH SEQUENCE SEQ= STARTFRAME= NUMFRAMES=`, `MESHMAP NEW MESHMAP= MESH=` (the meshmap name differs from the mesh: `PWoman` / `Woman`), `MESHMAP SCALE`, `TEXTURE IMPORT NAME= FILE= PALETTE= FLAGS=` and `MESHMAP SETTEXTURE NUM= TEXTURE=`. `NUM` is the polygon's texture byte in the data file (Woman uses 5 and 8). Paths are DOS (`\UNREAL\MODELS\X.PCX`); only the file name matters, matched without case.
+- Skins are 8-bit RLE PCX with the 256-colour palette in the last 769 bytes (`0x0C` marker). `PALETTE=Other` borrows that skin's palette; `FLAGS=2` is masked (index 0 see-through).
+- Placement is `RotOrigin * ((raw - MeshOrigin) * MeshScale)` on the raw packed integers, the same as a compiled package. Checked: `Marine_d.3d` with UPak's own `#exec` lines (`Z=-5 YAW=200`, scale 0.28 / 0.28 / 0.57) lands on the `UPak.u` `marine` LodMesh (bounds within 0.05, same signed volume). `read_vertex_mesh` positions are the integers over (8, 8, 4) and its triangles are wound the other way from the package reader's.
+- `YAW=64` is the rule for Epic's own models from 1995 through retail; a placed mesh faces +X. The viewer's front is +Y (where UE2 rigged characters face), so scripted loose models are turned a quarter for display only; exports stay in engine space like package exports.
+- Three May 1997 alpha `_a.3d` files (`queen`, `pupae`, `heart`, plus props) write `vertex_count * 3` as the frame size but store 4 bytes per vertex.
+- Source gaps, not reader bugs: `GUN1.PCX`, `tap_d.3D` and a `Fireball1` texture import are missing from the dev folder; `QUAD.MAC` names an animation file for a different mesh (440-byte frames, 137 vertices); `flag2` / `flag3` are truncated.
+
+## Pre-release Unreal 1 meshes: 0.88 `v35` and March 1998 `v45` (2026-12-11)
+
+Mesh-bearing pre-release packages on the NAS archive (`unpacked-installers/01-unreal-1995-1998`, plus `unreal98-beta.7z` and `Unreal.098.1997.11.03.zip` in `preservation-archive`):
+
+| Version | Build | Mesh packages | Status |
+|---|---|---|---|
+| `v35` | 0.88 (1997-11-18) | `UnrealI.u` (257 Mesh), `Engine.u` (19) | new layout below; all read |
+| `v42` | 0.98 (1997-11-03), 0.99 beta (1998-02), `AUQA.u` (1997.05.16 "Unreal97" variant) | `UnrealI.u` (322), `AUQA.u` (1) | already read: retail `UMesh` layout |
+| `v45` | March 1998 dev build | `UnrealI.u` (329) | read after the state-frame fix below |
+| `Unrealfile` | 0.864v, 0.866q, 0.871d, 0.874d, 1997.05.16/05.22/06.26 | `Unreal.ucx`, `*.unr`, `Unreal.gfx` | not a `0x9E2A83C1` package; read since the section below |
+
+- **`UObject` state frame (`v < 47`)**: Unreal v200 `UObject::Serialize` reads the
+  `FStateFrame` when `(Flags & RF_HasStack) || Ar.Ver() < 47`, and below `v51` it is
+  `OldClass` (compact), `iOldNode` (`i32`, only if `OldClass != 0`), `v<52` extra class
+  (compact), `ProbeMask` (`u64`). Unrealizer applied this only below `v45`, so every `v45`
+  export (meshes and textures alike) misparsed. `skip_state_frame` now uses the legacy
+  frame for `v < 47`; March 1998 `UnrealI.u` went from 0 textures / 0 meshes to 329 meshes,
+  882 PNGs, 417 sounds in one `batch`.
+- **0.88 `UMesh` (`v35`, gated `v < 42`; no `v36..41` mesh samples exist)**: after
+  `UPrimitive` (`FBox` + 16-byte `FPlane` at `v <= 40`) come the 0.86 per-object databases
+  inlined as plain compact-count `TArray`s, no lazy skip offsets:
+  `Verts` (`u32` packed X11/Y11/Z10, `FrameVerts * AnimFrames`), `Tris` (16 bytes:
+  `u16 iVertex[3], u8 Type, u8 Color, u8 Tex[3][2], u8 TextureNum, u8 Flags`),
+  `AnimSeqs` (`FName, u16 StartFrame, u16 NumFrames, u16 StartNotify, u16 NumNotifys, f32 Rate`),
+  `Connects` (8 bytes), a per-frame `FBox` array (`AnimFrames` x 25, replaces the
+  retail bounding box/sphere pair and `BoundingBoxes`/`BoundingSpheres`), `VertLinks` (`i32`),
+  `Textures` (object refs, 16 slots), `Notifys` (`f32 Time, FName Function`), then the retail
+  scalars (`FrameVerts, AnimFrames, AndFlags, OrFlags, Scale, Origin, RotOrigin, CurPoly, CurVertex`).
+  `Type` follows 0.867z `EMeshTriFlags` (2 transparent, 3 masked); `Type 8` is the `.3d`
+  weapon placeholder triangle and is dropped.
+- **Skins**: `GetTexture(TextureNum, Owner)` uses the actor's `Skin` for slot 0 and
+  `Textures[TextureNum]` otherwise. Some 0.88 meshes leave the used slot empty and relied on
+  the class `Skin` (Chameleon, Manta, Tentacle; Warlord/Pupae second slot), so those render
+  untextured from the mesh alone. All 259 `v35` textures decode.
+- **Name collisions**: 0.88 packages give a Class, Mesh, Palette and Texture the same name
+  (`Krall`, `BigMan1`). `Package::texture_by_name` now prefers an export whose class ends in
+  `Texture`, so mesh skins resolve to the texture, not the palette or class.
+
+## Earliest UE3 (v469 source drop content, package v180..=183) skeletal meshes (2026-12-11, `feat/proto-ue3-early`)
+
+Ground truth: the 2004-11-22 v469 engine source (`GPackageFileVersion = 186`, `GPackageFileMinVersion = 178`). Samples: `DemoGame` `COG_Grunt.upk` (v183), `Geist_Wretch.upk` (v180), `UTGame` `Sobek.upk` (v182), `COG_Grunt_Jetpack.upk` (v180).
+
+- Package tables are UE2-shaped (still routed as `Ue2` via `is_early_ue3_proto()`), but objects serialize UE3-style: `TArray`/`FString` counts, `FName` (`NAME_INDEX` = `INT`, no number) and `UObject*` are all plain int32. No `NetIndex` before the property list (that is v322).
+- `FPropertyTag` is still the UE2 packed form (info byte: type bits 0-3, size class 4-6, array/bool bit 7; struct name for structs; packed array index). Payloads follow UE3 rules: `ArrayProperty` = int32 count + items; structs are tagged except `Vector`/`Rotator`/`Color` (binary). `props::read_tag` maps the UE2 tag onto `PropTag`, so the UE3 material/anim readers work unchanged.
+- The only `Ar.Ver()` gate in `USkeletalMesh::Serialize` is `< 180` (an extra `URB_BodySetup*` after `Bounds`). Native tail: `Bounds` (7 floats), `Materials`, `Origin`, `RotOrigin`, `RefSkeleton` (`FMeshBone` with the full 32-byte `VJointPos`, i.e. `< 224`; non-root W flip like later UE3), `SkeletalDepth`, `LODModels`.
+- `FStaticLODModel`: `Sections` (9 x u16, `TotalWedges` not serialized, + `TArray<u16>`), `FRawIndexBuffer` (`TArray<u16>` + u32 Size), `SoftVertices` (40 B), `RigidVertices` (33 B), `ShadowIndices`, `ActiveBoneIndices`, `ShadowTriangleDoubleSided`, `Edges` (16 B), then `TLazyArray` (int32 seek + array) `Influences` (8 B), `Wedges` (10 B), `Faces` (8 B: 3 wedges + material), `Points`. Geometry is built from the raw arrays (float weights, global bones).
+- `RotOrigin` is still applied like UE2: the ActorX bodies carry `yaw -16384, roll 16384` and lie on their back without it, so it goes into `legacy_placement`. Sobek's head and the jetpack store `RotOrigin = 0` (attachments), so they render in their raw orientation.
+- `UTexture2D`: tags, `SourceArt` `TLazyArray<BYTE>`, then `SizeX`, `SizeY`, `Format` (int32 `EPixelFormat`, same ordinals as later UE3 for A8R8G8B8/G8/DXT1/3/5), `NumMips`, per mip `TLazyArray<BYTE>` + `SizeX` + `SizeY`.
+- `UAnimSequence`: tags (`SequenceName`, `SequenceLength`, `NumFrames`, `RateScale`), then `TLazyArray<FRawAnimSequenceTrack>` (`PosKeys`, `RotKeys`, `KeyTimes` in seconds); no compressed stream. Sobek's AnimSet animates 3 finger bones the mesh lacks, so early-UE3 AnimSets are accepted when the root track matches.
+- Result: all 5 meshes convert/render with textures; Grunt 84 and Sobek 160 animations; Wretch and the jetpack ship no AnimSet.
+
+## Viewer facing, posed stills and loose PSK (2026-12-11)
+
+- **UE1 package vertex meshes face +X** once `RotOrigin` is baked (the `lod_mesh` reader does this), like scripted loose models. The viewer's front is +Y, so the viewer turns them a quarter for display only (`loaders::turn_vertex_mesh`); exports stay in engine space. Checked on Unreal 0.88 `UnrealI.u` (Krall, Female, Male, Nali, Queen, Skaarjw, Slith, Warlord, BigMan, Cow) and `UPak.u` `marine`: all face the camera now.
+- **UE1 skeletal meshes keep no placement** (`ue1/mesh.rs` skips `RotOrigin`), so the Legend-2000 Unreal II `MeshU2Player` and `AraknidMPMesh` open showing their backs. Not changed: `legacy_placement` feeds the UT2004 port path.
+- **Coda (UDK demo game) cast**: `MarekFull`, `GenFull`, `LouFull`, `VivianFull` are stored lying down (`b_Hips` bind rotation differs from stock UT3 by a quarter turn; `RotOrigin` is yaw only, `Origin.z = -56.5`). Every animation keys `b_Hips` absolutely, so any move stands them up. The other "cast" names (Conor, Brezerker, Boomer, Klipsch, Regal, Silhouette, SteelTear) are swords and axes, and `Mule_M` is a horse.
+- **`render --anim` framed the reference pose**, so a posed body far from it (Coda) rendered as an empty frame. `photo::apply_pose` now bakes the pose into the still's mesh (`Scene::bake_pose`), so framing, floor and shadows follow the posed body.
+- **Loose `.psk` files** were offered by the viewer's file dialog and browser but had no loader (`bad package tag`). `assets::psk::load_psk_character` (mesh + the same-named `.psa`) now serves both `convert` and the viewer; a lone `.psa` opens its `.psk` or says which file it needs. No textures: a `.psk` names materials only.
+
+## 1997 alpha "Unrealfile" container: 0.864v to 0.874d, file versions 23 to 30 (2026-12-11)
+
+The May to September 1997 alpha builds save every package (`Unreal.ucx`, `Unreal.gfx`,
+`Unreal.tab`, `*.unr`, `*.utx`) in the pre-`0x9E2A83C1` "Unrealfile" container. Ground truth is
+the 0.86 engine source on the NAS (`Unreal Sources/Full_0.86_7-1997_nested/Src`: `Inc/UnLinker.h`
+`FUnrealfileSummary` and `ULinkerLoad`, `Engine/UnObj.cpp` `UObjectBase <<`, `Inc/UnName.h`
+`FNameEntry <<`, `Inc/UnMesh.h`, `Inc/UnObj.h` `UTexture`/`UPalette`); that tree is file version
+23. The other 0.86-era trees (`Full_0.86b`, `[v0.86x]`, `[v0.867]`, the 05.22 `src_pass` zip)
+extracted with zero-byte headers, so versions 25, 27 and 30 were worked out from the sample
+bytes. Reader: `package/unrealfile.rs` (container, hooked into `Package::parse`) and
+`assets/ue1/unrealfile.rs` (`Mesh`, `Texture`).
+
+**Container** (little-endian, no compact indices):
+
+| Part | Layout |
+|---|---|
+| Summary | `char Tag[32]` = `"Unrealfile\x1A"` NUL-padded, `i32 Version`, `i32 NumObjects`, `i32 NumNames`, `u32 NamesOffset`, `u32 ObjectsOffset`, `u32 NumDependencies`, then that many NUL-terminated file names (always 0 in the samples) |
+| Name entry | NUL-terminated string (max 32), `u32 Flags` |
+| Object entry | `u16 Name`, `u16 Package` (**version >= 25 only**: the object's package, e.g. `UnGame`), `u16 Class`, `u32 Flags`, `u32 HeaderOffset`; if `HeaderOffset != 0`: `u32 CRC` (0 from v25), `u32 DataOffset`, `u32 HeaderSize`, `u32 DataSize`; if the class is `Class`: 14 more bytes (`u32 ParentClass`, `u16 PackageName`, `u32 ClassFlags`, `u32 ResThisHeaderSize`) |
+
+- A name reference is a `u16` (0 = None, else index + 1). An object reference is a `u32`
+  (0 = null, else index + 1) into the one object table.
+- There is no separate import table: an entry with `HeaderOffset == 0` is an import, found by
+  name and class in an already loaded file. Only 0.874d `UnRender.ucx`, `UnRenTab.ucx` and
+  `SBase.utx` have any; every other sample (maps included) carries its own copy of each class,
+  mesh and texture it uses.
+- The class is stored by name, not by reference.
+- Every object is two byte ranges: a **header** (`SerializeHeader`: execution stack, then the
+  class's scalar fields and object references) and **data** (`SerializeData`: the element array
+  of a `UDatabase` class). They are not adjacent; a database's data usually sits just before
+  its header. The object table is the last thing in the file and ends exactly at EOF in all 75
+  samples.
+- `Package` mapping: exports are the non-import objects in file order (`serial_offset` =
+  header offset, `serial_size` = header + data size); each distinct class name becomes a
+  synthetic `Class` import so `export_class_name` works; `header.tag` is `"Unre"`, generation
+  UE1, `header.version` the file version. Object readers re-parse the table from the raw bytes
+  (`Unrealfile::parse`) to get the header/data split.
+
+**Object headers grew between builds without a reliable version bump** (0.874d ships a `v25`
+`SBase.utx` with the `v27`/`v30` headers), so the readers pick the layout by header size and
+read fields from the end of the header, where the order never changed:
+
+| Build | File version | `UDatabase` header | `Mesh` header | `Texture` header |
+|---|---|---|---|---|
+| 0.864v, 0.866q, 05.16/05.22/06.26 alphas | 23 | 24: stack 16 (`u32 Link.Class`, `u32 Script`, `u64 ProbeMask`), `i32 Num`, `i32 Max` | 143 | 138 |
+| July 1997 0.86 source layout (`FIN1.unr` in the 05.16 folder's `other variants`) | 23 | 24 | 149 | 154 |
+| 0.871d | 25 | 26: 18-byte stack, `Num`, `Max` | 151 | 164 |
+| 0.874d | 25, 27, 30 | 36: `Num`, `Max`, 8 zero, `ProbeMask`, `Num`, `Max`, 4 zero | 169 | 183 |
+
+- **`Mesh` header tail** (86 bytes in the 143-byte header, else 92): eight object refs `Verts` (`MeshVerts`),
+  `Tris` (`MeshTris`), `AnimSeqs` (`MeshAnimSeqs`), `Connects`, `Bounds`, `VertLinks`,
+  `Textures` (`Array` of 16 refs), `Notifys`; then `i32 FrameVerts`, `i32 AnimFrames`,
+  `u32 AndFlags`, `u32 OrFlags`, `FVector Scale`, `FVector Origin`, `FRotation RotOrigin`
+  (**3 x `u16` in the 143-byte header, 3 x `i32` in all later ones**), `i32 CurPoly`, `i32 CurVertex`. Before the tail:
+  the stack and `UPrimitive`'s `FBoundingBox` (`Min`, `Max`, `u8 IsValid`) plus a 16-byte sphere.
+- **Database records** are the same in every build and the same as the arrays 0.88 (`v35`)
+  inlines: `MeshVerts` `u32` (X11/Y11/Z10), `MeshTris` 16 bytes, `MeshAnimSeqs` 14 bytes
+  (`u16 Name, u16 StartFrame, u16 NumFrames, u16 StartNotify, u16 NumNotifys, f32 Rate`),
+  `MeshVertConnects` 8, `Bounds` 25, `MeshAnimNotifys` 6 (`f32 Time, u16 Function`),
+  `Palette` 4 (`R, G, B, RemapIndex`). The element count is `DataSize / record size`.
+- **`Texture` header tail** (78 bytes): `u8 UBits, u8 VBits, i32 USize, i32 VSize,
+  i32 ColorBytes` (0 in v23/0.871d, 1 in 0.874d; always 8-bit indices), `u32 CameraCaps`,
+  `FColor MipZero, MinColor, MaxColor`, `u32 MipOffset[12]`. The `Palette` ref is at byte 24
+  (138-byte header, right after `Num, Max`), 40 (154), 42 (164) or 48 (183), after the four
+  sub-texture refs (`BumpMap, DetailTexture, MacroTexture, AnimNext`) the later layouts added.
+- **Mips share one data block.** `MipOffset[i]` is the byte offset of mip `i`
+  (`max(USize >> i, 1) x max(VSize >> i, 1)`). v23 and 0.874d store the smallest mip first
+  (mip 0 last); 0.871d stores mip 0 first. v23 ends at 1x1 and marks unused slots `0xFFFFFFFF`;
+  later builds always fill 12 slots, repeating 1x1.
+
+**Skins**: `UMesh::GetTexture(Count, Owner)` returns the actor's `Skin` for slot 0 and
+`Textures[Count]` otherwise, so creature skins sit in slot 1 and a few stray slot-0 triangles
+(1 of 497 on Krall, 2 of 676 on the Skaarj) have no texture of their own.
+
+**Results** (`tests/ue1_unrealfile.rs` reads every `Mesh` and `Texture` object of every
+Unrealfile under each folder; maps and texture packages carry their own copies, so the totals
+count duplicates):
+
+| Build | File versions | Packages | Meshes read | Textures read |
+|---|---|---|---|---|
+| 0.864v (1997-05-24) | 23 | 6 | 91 (`Unreal.ucx` 60) | 160 (71) |
+| 0.866q (1997-06-17) | 23 | 4 | 120 (60) | 162 (71) |
+| 1997.05.16 alpha folder | 23 | 40 | 518 | 1037 |
+| 1997.05.22 alpha test maps | 23 | 4 | 32 | 81 |
+| 1997.06.26 alpha | 23 | 4 | 65 (61) | 108 (73) |
+| 0.871d (1997-08-03) | 25 | 8 | 387 (133) | 587 (135) |
+| 0.874d (1997-09-08) | 25, 27, 30 | 9 | 751 (217) | 593 (173) |
+
+- Offscreen renders of all 24 creature/player meshes of 0.864v `Unreal.ucx` and all 34 of
+  0.874d are upright, intact and skinned, except `Queen` and `Turret` in 0.864v and `Turret` in
+  0.874d, whose `Textures` slots are empty (the skin came from the actor class).
+- In 0.864v most characters are a single reference frame (`Male`, `Female`, `Merc`, `Nali`,
+  `Cow`...); `Skaarj` (335 frames), `Krall` (428), `BigMan` (411), `Titan` (305), `Gasbag`,
+  `Manta`, `Tentacle`, `Woman` and `Dragon` are animated. By 0.874d all are (`Female` 498).
+- **Not read**: levels (`Level`/`Model` BSP objects; `convert <map>.unr` reports it and
+  `batch` marks the map failed, while `--asset <Mesh>` works on a map), `Sound`, `Font`, scripts
+  and class default properties (so class `Skin` fallbacks are not resolved), and the procedural
+  `FireTexture`/`WaterTexture` objects of 0.874d. `.gfx` and `.tab` files open when named but
+  are not picked up by folder walks (`.ucx` is).
+
+
+## 1995 "Unreal Resource" container: the monster tech demo models (2026-12-11)
+
+The Sept-Dec 1995 demos and editor betas save `.UNR` files that begin and end with the text
+`Unreal Resource\0`. It is neither a `0x9E2A83C1` package nor the 1997 `Unrealfile` (that one
+is header-first with length-prefixed names; this one is trailer-first with 16-byte names, so
+the two share nothing but the idea). The 0.82 source (`UnResTyp.h`, `RES_FILE_VERSION 9`,
+tag `Unreal Resource\x1A`) is a wider descendant: same section markers and type numbers,
+`DWORD` counts and a bigger trailer. Every 1995 file is version 1. Reader:
+`assets/ue1/unreal_resource.rs`.
+
+**What each 1995 build holds** (`prototype-unpack-2026-12-11/` on the NAS):
+
+| Build | File | Resources | Models | Rest |
+|---|---|---|---|---|
+| Monster tech demo (1995-09-27) | `UNREAL.UNR` | 102 | **Dragon, Woman, Gargoyle, Wizard** (+ mesh maps `RedDragon`, `PWoman`, `Gargoyle`, `JWizard`, 7 skins) | level `TestLev`, 10 classes (`Root`, `Camera`, `Pawn`, `Light`, `Player`, `Monster`, `Woman`, `Dragon`, `Gargoyle`, `Wizard`), 8 other textures |
+| | `GRAPHICS.UNR` | 19 | none | `Default` palette, 9 textures (editor icons, 3 font sheets), 3 fonts, 5 lookup buffers |
+| Editor pre-alpha (1995-11-23) | `UNREAL.UNR`, `BIGLEVEL.UNR` | 196 each | none | one level, 3 classes, 8 textures |
+| | `GRAPHICS.UNR` | 21 | none | palette, 10 textures, 4 fonts |
+| Dec 5 1995 demo (carved from the installer) | 4 level files | 150-378 | none | one level each, 3 classes, 20-29 textures |
+| | graphics file | 21 | none | same as November's |
+
+The November build ships `DRAGON.MAC`, `WOMAN.MAC`, `GARG.MAC`, `WIZARD.MAC`, but not the
+`\UNREAL\MODELS\*.3D` and `.PCX` files they import, so the September demo is the only 1995
+build with the creatures in it. Those macros match the September binary field for field
+(origins, `YAW=64`, scales, texture slots), which is how the layout below was confirmed.
+
+**Layout** (all little-endian; back to front):
+
+- File: `"Unreal Resource\0"`, `[REFERENCED NAMES]` (`char[16]` + `u16` each),
+  `[IMPORTED RESOURCES]`, `[EXPORTED RESOURCE DATA]` (blobs), `[EXPORTED RESOURCE HEADERS]`
+  (type-specific headers, back to back in table order), `[EXPORTED RESOURCE TABLE]`,
+  `[SUMMARY]` + 72-byte trailer.
+- Trailer: `u16 version (1), resources, imports, names; u32 names_offset, imports_offset,
+  headers_offset, table_offset; 32 zero bytes; "Unreal Resource\0"`.
+- Table entry, 54 bytes: `char name[16]; u16 index; u8 type; u8 0xFF; 6 zero; u32 header_size;
+  8 zero; u32 data_offset; u32 data_size; 8 zero`. Resources refer to each other by `index`.
+- Type numbers are the 0.82 `EResourceType` (5 Texture, 6 Font, 7 Palette, 10 Class, 14 Mesh,
+  17 BspNodes, 20 Polys, 21 Model, 22 Level, 32 MeshMap ...); 15, gone by 0.82, is the
+  integer vector list (`SVECTORS` in the September exe, next to `FVECTORS` = 16).
+- **Texture**, 68-byte header: `u16 width, height`, rest unused here. Data is
+  `width * height` palette indices; no mips and no palette of its own. All textures use the
+  one `Default` palette in `GRAPHICS.UNR` (256 x `r, g, b, 0`; `PCX ... REMAP=ON` remapped
+  skins to it at import), so the reader takes the palette from the file itself or from the
+  `GRAPHICS.UNR` beside it, and falls back to greys.
+- **Mesh**, 122-byte header: `u16 tris, max_tris, verts, max_verts, frames, max_frames, seqs,
+  max_seqs (96)`; 8 zero; `i32 origin[3]`; `u16 pitch, yaw, roll`; `i16 bound[8]` (min xyz 0,
+  max xyz 0, raw packed units); 64 unused (uninitialised in Wizard). Data:
+  `max_tris` x 16-byte triangle (identical to the `.3d` polygon: `u16 v[3], u8 type, u8 color,
+  u8 uv[3][2], u8 texture, u8 flags`), then `max_frames * max_verts` x `u32` packed
+  X11/Y11/Z10, then one 16-byte bound per frame, then `max_seqs` x 40 bytes
+  (`u16 number, start, frames, rate`, 32 unused). So a mesh is the `.3d` pair plus the import
+  script baked in, and is read by rebuilding the pair in memory.
+- **MeshMap**, 24-byte header: `u16 mesh index, u16 slots (16), u16 0xFFFF, u16 0,
+  f32 scale[3], u32 0`; data `u16 texture index[16]` (`0xFFFF` empty). Scale and skins live
+  here, origin and rotation in the mesh; placement is the usual
+  `RotOrigin * ((raw - Origin) * Scale)`.
+- Sequences have numbers, not names (the name table holds only `Untitled`): 1 = frames 0-15,
+  2 = frames 16-31, which November's macros call `Walk` and `Fly`. They cover 32 of the
+  Dragon's 135 frames, so the reader adds an `All` sequence over every frame.
+- Triangle `type` 1 (flat, texture slot 0, `color` set: 42 on the Wizard, 6 on the Dragon)
+  has no skin and renders plain; `color` on textured triangles is a modeller's group number,
+  not a palette index.
+- Type 3 is masked (claws, teeth, wing edges, hair). Measured over the skins: type 3
+  triangles sample the background fill 7-34% of the time, type 0 about 3% or less. The fill is
+  palette index 0 (black) on some skins and the palette's reserved bright-cyan run 240-245
+  on others, so the reader clears both, only for type 3 triangles (they get their own
+  material slot). Which index the 1995 renderer keyed on is not known; this is inferred.
+
+Not read: the level (`Level`/`Model`/`BspNodes`/`Polys` ...), classes, fonts and buffers are
+listed only.
+
+## UE1-era rigged meshes face away; UT4 Damien's folder (2026-12-12)
+
+- Rigged meshes in UE1-era packages (Unreal II E3 2001 v697 `U2PawnsAssets.u`, Legend 2000 alpha) are stored
+  facing -Y. Their `RotOrigin` is the stock yaw -16384 (Tosc: -15360), but the early reader keeps no placement,
+  so the viewer showed all 17 E3 characters from behind. The viewer now gives UE1 rigged meshes a half turn
+  for display only (`from_character_turned`); exports and `legacy_placement` are unchanged.
+- UT4's Damien mesh sits in a misspelled folder:
+  `UnrealTournament/Content/EpicInternal/Teams/BlackLegion/Char_DamianPA/BL_DamienPA_SKELMESH.uasset`.
+
+## Unreal Warfare package v106 skeletal meshes: legacy mesh `Version` 1 (2026-12-12, `feat/proto-uw106`)
+
+- **What**: five Unreal Warfare v2227 characters were saved at package version 106 (licensee 0), before the others were re-saved at 117: `COGSniper.ukx` `CogSniperMesh`, `COGSpecOps.ukx` `COGSpecOpsMesh`, `GeistLankySoldiers.ukx` `GeistReanimatorMesh` + `GeistSpecOpsMesh`, `GeistDeadeye.ukx` `GeistDeadeyeMesh`. Their `ULodMesh.InternalVersion` is **1**; every UT2003+ mesh is 2 or more. The gates are on that mesh version, not on the package version. Source of truth: `ULodMesh::Serialize` / `USkeletalMesh::Serialize` / `USkeletalMesh::ReconstructRawMesh` in the v2227 source (`Engine/Src/UnLodMesh.cpp`, `UnSkeletalMesh.cpp`, `UnSkeletalTools.cpp`), checked byte for byte: all five mesh exports and all four `MeshAnimation` exports parse to their exact last byte.
+- **Gates (`crates/unrealizer-core/src/assets/ue2/mesh.rs`)**, all `InternalVersion < 2`:
+  1. `ULodMesh`: a dummy `TArray<FMeshTri>` (20 bytes each, empty here) sits between `Verts` and the texture list.
+  2. `ULodMesh`: a `TArray<u16> CollapsePointThus` (one per point) sits between `RotOrigin` and `FaceLevel`.
+  3. `USkeletalMesh`: after `TagCoords` come `TArray<FLODMeshSection>` smooth sections, the same for static sections (9 `u16` = 18 bytes each) and a `TArray<u16>` collapse remap. There are **no** `LODModels`, no `DefaultRefMesh` reference and no raw `TLazyArray`s.
+  4. Geometry is the mesh's own data, rebuilt as the engine does on load: `Points` (float `FVector`s), `ULodMesh.Wedges` (`u16` point + float UV, 10 bytes), `ULodMesh.Faces` (3 `u16` wedges + `u16` material, 8 bytes), in stored order, no mirror.
+  5. Weights come from `MultiBlends` + `Weights`: entry `m` of `MultiBlends` lists the points with `m + 1` influences and where their run starts in `Weights` (`u16 BoneWeight`, `u16 BoneIndex`). Single-influence points weigh 1.0 whatever is stored; the rest weigh `BoneWeight / 65535`; a bone index outside the skeleton becomes bone 0 with weight 0; only the first 7 entries are used.
+- **No new animation gate**: `UMeshAnimation` at v106 already read through the existing `FMeshAnimNotify` (`NotifyObject` from 112) and `FMeshAnimSeq` (`Bookmark` float from 115) gates. `AuthenticationKey` (120) and the collision tail (124/125) are absent, so the mesh ends right after the collapse remap.
+- **Results**: `CogSniperMesh` and `COGSpecOpsMesh` are byte-identical (2561 render vertices, 1425 points, 2686 faces, 68 bones, 52 animations, 4 materials); the three Geist meshes are near-copies (2036/2038/2038 vertices, 2502 faces, 68 bones, 40 animations, 6 materials). Every material resolves from `../Textures`. The four v117 packages produce the same glTF buffers and JSON as before the change.
+- **Tests**: `crates/unrealizer-core/tests/ue2_uw106_mesh.rs` (NAS, skips when not mounted) and `assets::ue2::mesh::tests::unwinds_legacy_weights`.

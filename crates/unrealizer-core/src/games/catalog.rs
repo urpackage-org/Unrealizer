@@ -207,6 +207,7 @@ const UT2_QUIRKS: &[Quirk] = &[
     q("imports", "Retail 3369 and OldUnreal 3374 ship different XGame defaults (PlayerSounds2.uax exists only in 3374). Check every shipped import against both installs.", UT3_FINDINGS),
     q("scale", "Match stock on-screen height: males about 92.4 UU, females 92.0, Skaarj 93.8 in Idle_Rifle.", UT99_FINDINGS),
     q("packages", "Not every UT2004 package is version 118-128: 30 textures packages are version 99 and Sounds/Announcer.uax is 68. Tell the game from the install, not the version alone.", "Unrealizer scan of the Steam UT2004 install, 2026-12-01"),
+    q("prototype", "The Nov 2001 UTX build 763 (version 94, licensee 14) stores player bodies as ecaMesh/ecaSkin/ecaAnim (XPlayers_rc.u, XPlayerAnims_rc.u), not SkeletalMesh. convert/render take the ecaMesh name (mBotD); skins come from PlayerSkins.utx by name (<Name>BodyA, <Name>HeadA).", UNREALIZER_FINDINGS),
 ];
 
 pub static CATALOG: &[TitleInfo] = &[
@@ -695,6 +696,8 @@ pub enum FileKind {
     Karma,
     /// UE1 vertex mesh pair (`_d.3d` / `_a.3d`).
     Vertex3d,
+    /// 1995 "Unreal Resource" container (tech-demo `.UNR`).
+    UnrealResource,
     /// ActorX skeletal mesh (`.psk`).
     Psk,
     /// ActorX skeletal animation archive (`.psa`).
@@ -719,6 +722,12 @@ pub fn sniff_bytes(head: &[u8], tail: &[u8], path: &Path) -> FileKind {
     }
     if head.starts_with(b"LGEM") {
         return FileKind::Golem;
+    }
+    if crate::package::unrealfile::Unrealfile::is_unrealfile(head) {
+        return FileKind::Package;
+    }
+    if crate::assets::ue1::unreal_resource::is_unreal_resource(head) {
+        return FileKind::UnrealResource;
     }
     if crate::codecs::texture::pvr::is_pvr(head) {
         return FileKind::Pvr;

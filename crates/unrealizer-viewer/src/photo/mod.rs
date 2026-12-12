@@ -823,7 +823,7 @@ fn subject_facing(scene: &Scene) -> f32 {
 /// Unreal meshes face +Y in their own space (UE2 to UE5 characters and
 /// weapons; the game turns them a quarter to face the actor's +X).
 const MESH_FORWARD: Vec3 = Vec3::Y;
-const MESH_FORWARD_YAW: f32 = std::f32::consts::FRAC_PI_2;
+pub(crate) const MESH_FORWARD_YAW: f32 = std::f32::consts::FRAC_PI_2;
 
 /// The camera for a shot preset, fitted to the subject at `aspect`.
 pub fn shot_camera(scene: &Scene, shot: &CameraShot, aspect: f32) -> OrbitCamera {
@@ -911,15 +911,15 @@ pub fn apply_pose(scene: &mut Scene, choice: &PoseChoice) -> anyhow::Result<Opti
         _ => choice.time,
     }
     .clamp(0.0, anim.duration);
-    scene.set_pose(
-        0,
-        Some(skin.pose(anim, time, &mesh.positions, &mesh.normals)),
-    );
+    // A still has no further skinning: bake the pose into the mesh so framing,
+    // floor and shadows follow the posed body (a reference pose can lie far
+    // from every animated one, as the Coda UDK cast's does).
+    scene.bake_pose(0, skin.pose(anim, time, &mesh.positions, &mesh.normals));
     Ok(Some(anim.name.clone()))
 }
 
 /// Highest floor under `p` (straight down), from a map mesh in world space.
-fn floor_below(map: &ViewMesh, p: Vec3) -> Option<f32> {
+pub fn floor_below(map: &ViewMesh, p: Vec3) -> Option<f32> {
     let mut best: Option<f32> = None;
     for tri in map.indices.as_chunks::<3>().0 {
         let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| {

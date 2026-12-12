@@ -53,6 +53,10 @@ pub fn read_character_named(
     data: &[u8],
     mesh_name: Option<&str>,
 ) -> Result<IrCharacter> {
+    // Early UE3 (v180..=194) has UE2 package tables but UE3 objects.
+    if pkg.header.is_early_ue3_proto() {
+        return crate::assets::ue3::read_character_named(pkg, data, mesh_name);
+    }
     let mesh_export = if let Some(name) = mesh_name {
         pkg.exports
             .iter()
@@ -85,9 +89,48 @@ pub fn read_character_named(
                     anim::parse_animations(pkg, anim_export, data, &character.skeleton)?;
             }
         }
+    } else if animation_ref < 0 {
+        character.external_animation = import_path(pkg, -animation_ref - 1);
     }
 
     Ok(character)
+}
+
+/// Read a named `UMeshAnimation` export and map its tracks onto `skeleton` by
+/// bone name. UT2004 species link animation sets to meshes at run time
+/// (`LinkSkelAnim`), so a set often lives in a different package from the mesh.
+pub fn read_animation_set(
+    pkg: &Package,
+    data: &[u8],
+    name: &str,
+    skeleton: &crate::ir::IrSkeleton,
+) -> Result<Vec<crate::ir::IrAnimSequence>> {
+    let export = pkg
+        .exports
+        .iter()
+        .find(|e| {
+            e.object_name.eq_ignore_ascii_case(name)
+                && export_class_name(pkg, e).eq_ignore_ascii_case("MeshAnimation")
+        })
+        .ok_or_else(|| ParseError::InvalidData {
+            offset: 0,
+            message: format!("no MeshAnimation export named {name}"),
+        })?;
+    anim::parse_animations(pkg, export, data, skeleton)
+}
+
+/// `Package.Object` path of an import (outermost package first).
+fn import_path(pkg: &Package, index: i32) -> Option<String> {
+    let imp = pkg.imports.get(index as usize)?;
+    let mut parts = vec![imp.object_name.clone()];
+    let mut outer = imp.outer;
+    while let crate::package::ObjectRef::Import(i) = outer {
+        let o = pkg.imports.get(i as usize)?;
+        parts.push(o.object_name.clone());
+        outer = o.outer;
+    }
+    parts.reverse();
+    Some(parts.join("."))
 }
 
 /// Name of the `MeshAnimation` export a skeletal mesh links to (its default

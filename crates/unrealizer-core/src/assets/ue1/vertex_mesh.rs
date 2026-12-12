@@ -133,7 +133,13 @@ fn read_frames(anim: &[u8], vertex_count: usize) -> Result<Vec<Vec<[f32; 3]>>> {
     // Frame size is at least `vertex_count * stride` (4 = Unreal packed,
     // 8 = Ion Storm int16); early builds like 0864v pad frames up to a power-of-2
     // boundary (e.g. 254 * 4 = 1016 padded to 1024).
-    let (stride, frame_pad) = if frame_size == vertex_count * 8 {
+    // Some May-1997 alpha files (queen, pupae, heart) write `vertex_count * 3`
+    // as the frame size but still store 4 bytes per vertex: trust the payload.
+    let (stride, frame_pad) = if frame_size == vertex_count * 3
+        && r.remaining() == frame_count * vertex_count * 4
+    {
+        (4usize, 0usize)
+    } else if frame_size == vertex_count * 8 {
         (8usize, 0usize)
     } else if frame_size >= vertex_count * 4
         && frame_size < vertex_count * 8
@@ -268,6 +274,24 @@ fn build_mesh(polys: Vec<RawPolygon>, frames: Vec<Vec<[f32; 3]>>) -> IrSkeletalM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_alpha_file_whose_frame_size_says_three_bytes_per_vertex() {
+        // 1997.05.22 alpha `queen_a.3d`: header frame size 438 * 3, payload 438 * 4.
+        let mut data = Vec::new();
+        data.extend_from_slice(&1u16.to_le_bytes());
+        data.extend_from_slice(&3u16.to_le_bytes());
+        data.extend_from_slice(&[0u8; DATA_HEADER_SIZE - 4]);
+        data.extend_from_slice(&[0, 0, 1, 0, 2, 0]);
+        data.extend_from_slice(&[0u8; 10]);
+        let mut anim = Vec::new();
+        anim.extend_from_slice(&1u16.to_le_bytes());
+        anim.extend_from_slice(&9u16.to_le_bytes());
+        anim.extend_from_slice(&[0u8; 8]);
+        anim.extend_from_slice(&0x0000_0008u32.to_le_bytes()); // third vertex, X = 1
+        let mesh = read_vertex_mesh(&data, &anim).unwrap();
+        assert_eq!(mesh.vertices[2].position[0], 1.0);
+    }
 
     #[test]
     fn reads_padded_frame_size_like_0864v_krall() {

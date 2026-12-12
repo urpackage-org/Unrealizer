@@ -192,6 +192,41 @@ fn import_name(raw: &str) -> String {
     name
 }
 
+/// Red, blue, green and gold skins for one mesh slot (UT2004 team order).
+/// `neutral` replaces a stock `PlayerSkins` reference, which cannot take new
+/// `_<team>` siblings, with an imported copy.
+pub struct SlotTeamSkins {
+    pub slot: usize,
+    pub teams: [IrTexture; 4],
+    pub neutral: Option<IrTexture>,
+}
+
+/// The skin name of each mesh slot, as [`character_files`] resolves it.
+pub fn slot_texture_names(closure: &CharacterClosure) -> Vec<Option<String>> {
+    let slot_count = closure
+        .character
+        .mesh
+        .materials
+        .len()
+        .max(closure.materials.len());
+    (0..slot_count)
+        .map(|i| {
+            closure
+                .materials
+                .get(i)
+                .and_then(Option::as_ref)
+                .and_then(|m| m.base_color_map.clone())
+                .or_else(|| {
+                    closure
+                        .textures
+                        .get(i)
+                        .and_then(Option::as_ref)
+                        .map(|t| t.name.clone())
+                })
+        })
+        .collect()
+}
+
 /// All install files for `closure` as UT2004 character `name` (already
 /// sanitized), keyed by path relative to the UT2004 folder. Skins found in
 /// `stock` are referenced; the rest are imported from TGAs.
@@ -201,20 +236,43 @@ pub fn character_files(
     animation: Option<&AnimationLink>,
     stock: &StockContent,
 ) -> Result<HashMap<PathBuf, Vec<u8>>> {
+    character_files_with_team(closure, name, animation, stock, &[])
+}
+
+/// [`character_files`] plus team skins. Slots with team skins move to the
+/// front (UT2004 team-colours only `Skins[0]`, and `Skins[1]` with
+/// `TeamFace=1`); each gets `<skin>_0..3` imported beside it.
+pub fn character_files_with_team(
+    closure: &CharacterClosure,
+    name: &str,
+    animation: Option<&AnimationLink>,
+    stock: &StockContent,
+    team: &[SlotTeamSkins],
+) -> Result<HashMap<PathBuf, Vec<u8>>> {
     let source_mesh = &closure.character.mesh;
     let mesh_name = format!("{name}Mesh");
     let mut files = HashMap::new();
 
-    let slot_count = source_mesh.materials.len().max(closure.materials.len());
+    let names = slot_texture_names(closure);
+    let slot_count = names.len();
+    let team_of = |i: usize| team.iter().find(|t| t.slot == i);
     let mut all_slots = Vec::with_capacity(slot_count);
-    for i in 0..slot_count {
-        let tex = closure.textures.get(i).and_then(Option::as_ref);
-        let named = closure
-            .materials
+    for (i, named) in names.into_iter().enumerate() {
+        let tex = closure
+            .textures
             .get(i)
             .and_then(Option::as_ref)
-            .and_then(|m| m.base_color_map.clone())
-            .or_else(|| tex.map(|t| t.name.clone()));
+            .or_else(|| team_of(i).and_then(|t| t.neutral.as_ref()));
+        // A team-coloured slot is imported so its `_<team>` skins sit beside it;
+        // the base keeps two characters of room for the `_N` suffix.
+        if let (Some(t), Some(_)) = (tex, team_of(i)) {
+            if let Some(tga) = encode_tga(t) {
+                let mut n = import_name(&t.name);
+                n.truncate(61);
+                all_slots.push(SlotTexture::Imported(n, tga));
+                continue;
+            }
+        }
         all_slots.push(match (named, tex) {
             (Some(n), _) if stock.player_skins.contains(&n) => SlotTexture::Stock(n),
             (_, Some(t)) => match encode_tga(t) {
@@ -247,6 +305,13 @@ pub fn character_files(
             order.insert(1, face);
         }
     }
+    // Team-coloured slots first, in their current order.
+    if order.iter().any(|&i| team_of(i).is_some()) {
+        let (mut teamed, rest): (Vec<usize>, Vec<usize>) =
+            order.iter().partition(|&&i| team_of(i).is_some());
+        teamed.extend(rest);
+        order = teamed;
+    }
     let mut mesh = source_mesh.clone();
     for s in &mut mesh.sections {
         s.material_index = order
@@ -260,6 +325,24 @@ pub fn character_files(
         .collect();
     let mut taken: Vec<Option<SlotTexture>> = all_slots.into_iter().map(Some).collect();
     let slots: Vec<SlotTexture> = order.iter().map(|&o| taken[o].take().unwrap()).collect();
+    // `(final slot, base name, team TGAs)` for skins 0 and 1.
+    let mut team_tgas: Vec<(usize, String, Vec<Vec<u8>>)> = Vec::new();
+    for (pos, &o) in order.iter().enumerate().take(2) {
+        if let (Some(t), SlotTexture::Imported(base, _)) = (team_of(o), &slots[pos]) {
+            let tgas: Option<Vec<Vec<u8>>> = t.teams.iter().map(encode_tga).collect();
+            if let Some(tgas) = tgas {
+                team_tgas.push((pos, base.clone(), tgas));
+            }
+        }
+    }
+    for (_, base, tgas) in &team_tgas {
+        for (k, tga) in tgas.iter().enumerate() {
+            files.insert(
+                PathBuf::from(format!("{name}/Textures/{base}_{k}.tga")),
+                tga.clone(),
+            );
+        }
+    }
 
     for s in &slots {
         if let SlotTexture::Imported(t, tga) = s {
@@ -306,14 +389,13 @@ pub fn character_files(
         uc,
         "#exec MESH MODELIMPORT MESH={mesh_name} MODELFILE=Models\\{name}.psk LODSTYLE=10"
     );
-    if !emit_psa {
-        let placement = mesh
-            .legacy_placement
-            .unwrap_or(crate::ir::mesh::LegacyMeshPlacement {
-                origin: [0.0; 3],
-                rotation: [0; 3],
-                scale: [1.0; 3],
-            });
+    if let Some(placement) = mesh.legacy_placement.or_else(|| {
+        (!emit_psa).then_some(crate::ir::mesh::LegacyMeshPlacement {
+            origin: [0.0; 3],
+            rotation: [0; 3],
+            scale: [1.0; 3],
+        })
+    }) {
         let [ox, oy, oz] = placement.origin;
         let [pitch, yaw, roll] = placement.rotation;
         let _ = writeln!(
@@ -339,22 +421,47 @@ pub fn character_files(
             "#exec ANIM IMPORT ANIM={anim_name} ANIMFILE=Models\\{name}.psa COMPRESS=1 IMPORTSEQS=1"
         );
         let _ = writeln!(uc, "#exec ANIM DIGEST ANIM={anim_name} USERAWINFO VERBOSE");
+        // Notifies (footsteps, sounds) go after DIGEST (ucc drops them before it).
+        // IR times are seconds; `ANIM NOTIFY` takes 0..1 of the sequence.
+        for seq in &closure.character.animations {
+            let dur = seq.num_frames as f32 / seq.rate.max(0.001);
+            for n in &seq.notifies {
+                if dur <= 0.0 || n.function.is_empty() || n.function.contains(char::is_whitespace) {
+                    continue;
+                }
+                let _ = writeln!(
+                    uc,
+                    "#exec ANIM NOTIFY ANIM={anim_name} SEQ={} TIME={:.4} FUNCTION={}",
+                    seq.name,
+                    (n.time / dur).clamp(0.0, 1.0),
+                    n.function
+                );
+            }
+        }
         let _ = writeln!(
             uc,
             "#exec MESH DEFAULTANIM MESH={mesh_name} ANIM={anim_name}"
         );
     }
+    // DXT-compress like the stock skins: DXT1 when the alpha channel is
+    // unused, else DXT5.
+    let import_line = |uc: &mut String, t: &str, tga: &[u8]| {
+        let opaque = tga[18..].as_chunks::<4>().0.iter().all(|px| px[3] == 255);
+        let dxt = if opaque { "DXT=1 ALPHA=0" } else { "DXT=5" };
+        let _ = writeln!(
+            uc,
+            "#exec TEXTURE IMPORT NAME={t} FILE=Textures\\{t}.tga GROUP=Skins MIPS=ON {dxt}"
+        );
+    };
+    for (_, base, tgas) in &team_tgas {
+        for (k, tga) in tgas.iter().enumerate() {
+            import_line(&mut uc, &format!("{base}_{k}"), tga);
+        }
+    }
     for (i, s) in slots.iter().enumerate() {
         let texture = match s {
             SlotTexture::Imported(t, tga) => {
-                // DXT-compress like the stock skins: DXT1 when the alpha
-                // channel is unused, else DXT5.
-                let opaque = tga[18..].as_chunks::<4>().0.iter().all(|px| px[3] == 255);
-                let dxt = if opaque { "DXT=1 ALPHA=0" } else { "DXT=5" };
-                let _ = writeln!(
-                    uc,
-                    "#exec TEXTURE IMPORT NAME={t} FILE=Textures\\{t}.tga GROUP=Skins MIPS=ON {dxt}"
-                );
+                import_line(&mut uc, t, tga);
                 t.clone()
             }
             SlotTexture::Stock(t) => format!("PlayerSkins.{t}"),
@@ -390,11 +497,17 @@ pub fn character_files(
     if let Some(b) = skin_ref(0) {
         let _ = write!(player, ",BodySkin={b}");
     }
-    if let Some(f) = skin_ref(1) {
+    // One-material meshes (e.g. a UT3 MasterMesh) still need a FaceSkin: xUtil
+    // rejects a record without one, so reuse the body skin.
+    let face = skin_ref(1).or_else(|| if slots.len() == 1 { skin_ref(0) } else { None });
+    if let Some(f) = face {
         let _ = write!(player, ",FaceSkin={f}");
     }
     if let Some(p) = &stock.portrait {
         let _ = write!(player, ",Portrait={p}");
+    }
+    if team_tgas.iter().any(|(pos, _, _)| *pos == 1) {
+        player.push_str(",TeamFace=1");
     }
     player.push_str(",Menu=\"\")");
     files.insert(

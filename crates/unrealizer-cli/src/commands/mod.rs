@@ -16,8 +16,11 @@ pub mod list;
 pub mod mcp;
 pub mod mix;
 pub mod mix_weapon;
+pub mod movie;
 pub mod pack_sound;
+pub mod port_ut2004;
 pub mod print;
+pub mod ragdoll;
 pub mod recipe;
 pub mod render;
 pub mod scan;
@@ -25,6 +28,7 @@ pub mod script;
 pub mod support;
 pub mod ue45;
 pub mod unpack;
+pub mod verify_ut2004;
 
 /// Open a package for a command, explaining in plain words why it can't be
 /// read (community packages fail in many ways; see `diagnose`). When `--game`
@@ -38,6 +42,21 @@ pub fn open_package(
     }
     unrealizer_core::diagnose::open_package(path)
         .map_err(|problem| anyhow::anyhow!("can't open {}: {problem}", path.display()))
+}
+
+/// The table of a 1995 "Unreal Resource" file, or `None` when `path` is
+/// anything else (a package, or unreadable: the package path reports that).
+pub fn open_unreal_resource(
+    path: &std::path::Path,
+) -> anyhow::Result<Option<unrealizer_core::assets::ue1::unreal_resource::ResourceFile>> {
+    use unrealizer_core::assets::ue1::unreal_resource;
+    if !unreal_resource::is_unreal_resource_path(path) {
+        return Ok(None);
+    }
+    let data = std::fs::read(path)?;
+    unreal_resource::ResourceFile::parse(&data)
+        .map(Some)
+        .map_err(|e| anyhow::anyhow!("can't open {}: {e}", path.display()))
 }
 
 /// Text of a recipe or map project. A package handed to `mix` or `build-map`

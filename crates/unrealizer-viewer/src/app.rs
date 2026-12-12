@@ -115,6 +115,7 @@ enum RightTab {
     Builder,
     Map,
     Photo,
+    Movie,
     Weapons,
 }
 
@@ -482,6 +483,7 @@ pub struct ViewerApp {
     /// comes back when the user leaves the Map Builder tab.
     map_stash: Option<(Scene, ActiveView, StashedMaterials)>,
     pub photo: PhotoPanel,
+    pub movie: crate::movie::panel::MoviePanel,
     pub weapon_builder: WeaponBuilder,
     right_tab: RightTab,
     tree: ContentTree,
@@ -583,6 +585,7 @@ impl ViewerApp {
             map_shown: false,
             map_stash: None,
             photo: PhotoPanel::default(),
+            movie: crate::movie::panel::MoviePanel::default(),
             weapon_builder: WeaponBuilder::default(),
             right_tab: RightTab::Details,
             tree: ContentTree::new(folder),
@@ -2331,6 +2334,12 @@ impl ViewerApp {
                                 "Photo Mode",
                                 "Photo Mode — render a studio showcase picture",
                             ),
+                            (
+                                RightTab::Movie,
+                                "Movie",
+                                "Movie Mode",
+                                "Movie Mode — play Matinee scenes, build camera shots, export a video",
+                            ),
                         ];
                         for (tab, short_label, access_name, tip) in tabs {
                             let r = ui
@@ -2366,6 +2375,7 @@ impl ViewerApp {
                                 RightTab::Builder => self.builder_body(ui),
                                 RightTab::Map => self.map_body(ui),
                                 RightTab::Photo => self.photo_body(ui),
+                                RightTab::Movie => self.movie_body(ui),
                                 RightTab::Weapons => self.weapon_builder_body(ui),
                             });
                     });
@@ -2606,6 +2616,35 @@ impl ViewerApp {
             self.photo
                 .actions_ui(ui, frame, &self.scene, &mut self.viewport, &self.player);
         self.photo_events(events);
+    }
+
+    fn movie_body(&mut self, ui: &mut egui::Ui) {
+        let path = self.selected.as_ref().map(|s| s.path.clone());
+        let object = self
+            .selected
+            .as_ref()
+            .and_then(|s| s.object.as_ref())
+            .map(|o| o.name.clone());
+        let events = self.movie.ui(
+            ui,
+            &self.scene,
+            &self.viewport,
+            path.as_deref(),
+            object.as_deref(),
+        );
+        self.movie_events(ui.ctx(), events);
+    }
+
+    fn movie_events(&mut self, ctx: &egui::Context, events: Vec<crate::movie::panel::MovieEvent>) {
+        use crate::movie::panel::MovieEvent;
+        for event in events {
+            match event {
+                MovieEvent::Info(text) => self.log(LogLevel::Ok, text),
+                MovieEvent::Saved(saved) => self.log_saved(saved),
+                MovieEvent::Error(text) => self.log(LogLevel::Error, text),
+                MovieEvent::Open(path) => self.open_path(ctx, path),
+            }
+        }
     }
 
     fn photo_events(&mut self, events: Vec<PhotoEvent>) {
@@ -3953,6 +3992,11 @@ impl eframe::App for ViewerApp {
                 ActiveView::Mesh if self.right_tab == RightTab::Photo => {
                     self.right_tab = RightTab::Details;
                 }
+                ActiveView::Mesh if self.right_tab == RightTab::Movie => {
+                    if !self.movie.escape() {
+                        self.right_tab = RightTab::Details;
+                    }
+                }
                 ActiveView::Mesh if self.right_tab == RightTab::Map => {
                     self.map_builder.deselect();
                 }
@@ -3976,6 +4020,14 @@ impl eframe::App for ViewerApp {
             .photo
             .sync(&mut self.scene, &mut self.player, &mut self.viewport);
         self.photo_events(events);
+        self.movie
+            .set_active(self.right_tab == RightTab::Movie, &mut self.viewport);
+        let source = self.selected.as_ref().map(|s| s.path.clone());
+        let mut events =
+            self.movie
+                .sync(&ctx, &self.scene, source.as_deref(), &mut self.viewport, dt);
+        events.extend(self.movie.shortcuts(&ctx, &self.scene, &self.viewport));
+        self.movie_events(&ctx, events);
         self.handle_dropped_files(&ctx);
         self.remember_folder();
 

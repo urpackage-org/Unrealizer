@@ -803,6 +803,13 @@ pub fn load_map(
     if pkg.header.generation == crate::package::EngineGeneration::Ue3 {
         return load_ue3_map(source, pkg, data, search);
     }
+    if crate::package::unrealfile::Unrealfile::is_unrealfile(data) {
+        return Err(ParseError::Unsupported(
+            "1997 alpha (Unrealfile) levels are not read; the meshes and textures inside are \
+             (use --asset <Mesh>)"
+                .into(),
+        ));
+    }
     let mut class_memo: HashMap<i32, level::ClassDefaults> = HashMap::new();
     let level = level::read_level_with_defaults(pkg, data, &mut |class| {
         class_memo

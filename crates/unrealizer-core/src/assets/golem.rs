@@ -613,19 +613,39 @@ pub fn read_golem_character(
     character.skeleton = hierarchy;
     character.mesh = mesh;
 
-    let bone_map: HashMap<String, usize> = character
+    let mut bone_map: HashMap<String, usize> = character
         .skeleton
         .bones
         .iter()
         .enumerate()
         .map(|(i, b)| (b.name.to_ascii_lowercase(), i))
         .collect();
+    // Unreal II rigs share one biped template under different prefixes
+    // (`Aida Pelvis`, `Merc Pelvis`): `*<suffix>` keys let a shared
+    // animation set (ArmorAnims) drive a story character's skeleton.
+    let mut by_suffix: HashMap<String, Option<usize>> = HashMap::new();
+    for (i, b) in character.skeleton.bones.iter().enumerate() {
+        if let Some((_, suf)) = b.name.split_once(' ') {
+            by_suffix
+                .entry(format!("*{}", suf.to_ascii_lowercase()))
+                .and_modify(|v| *v = None)
+                .or_insert(Some(i));
+        }
+    }
+    bone_map.extend(by_suffix.into_iter().filter_map(|(k, v)| Some((k, v?))));
 
     // Decode animations from the primary file, or fall back to companion files.
+    // Companion files add the clips the primary lacks (a story character
+    // ships a few scripted clips; the shared biped set has the rest).
     let mut animations = collect_animations(file, &bone_map, &raw_bind_poses)?;
-    if animations.is_empty() {
-        for extra in extra_files {
-            animations.extend(collect_animations(extra, &bone_map, &raw_bind_poses)?);
+    for extra in extra_files {
+        for a in collect_animations(extra, &bone_map, &raw_bind_poses)? {
+            if !animations
+                .iter()
+                .any(|b| b.name.eq_ignore_ascii_case(&a.name))
+            {
+                animations.push(a);
+            }
         }
     }
     character.animations = animations;
@@ -1106,6 +1126,28 @@ fn synthetic_skeleton(count: usize) -> IrSkeleton {
     skel
 }
 
+/// Bones of the first `GemBoneHierarchy` in a `.gem`: name, parent (-1 =
+/// root) and the raw Golem bind translation and rotation (x, y, z, w) in
+/// the parent's frame.
+/// One bind bone: name, parent index, position, rotation quaternion.
+pub type BindBone = (String, i32, [f32; 3], [f32; 4]);
+
+pub fn golem_bind_bones(raw: &[u8]) -> Option<Vec<BindBone>> {
+    let file = GolemFile::parse(raw).ok()?;
+    let obj = file
+        .objects
+        .iter()
+        .find(|o| o.class_name == "GemBoneHierarchy")?;
+    let (skel, poses) = read_bone_hierarchy(&file, obj).ok()?;
+    Some(
+        skel.bones
+            .iter()
+            .zip(poses)
+            .map(|(b, p)| (b.name.clone(), b.parent, p.translation, p.rotation))
+            .collect(),
+    )
+}
+
 fn read_bone_hierarchy(
     file: &GolemFile<'_>,
     obj: &GolemObject,
@@ -1327,12 +1369,21 @@ fn read_bone_frames(
     // UsedBoneCount entries hold string-table indices naming target skeleton bones.
     let mut used_bones: Vec<Option<usize>> = Vec::with_capacity(ub);
     let mut matched_exact = 0usize;
+    let mut by_suffix = 0usize;
     let mut root_renamed = false;
     for bi in 0..ub {
         let str_idx = read_u32_le(data, bi * 4)?;
         let bname = file.str_at(str_idx);
-        if let Some(&idx) = bone_map.get(&bname.to_ascii_lowercase()) {
+        let low = bname.to_ascii_lowercase();
+        if let Some(&idx) = bone_map.get(&low) {
             matched_exact += 1;
+            used_bones.push(Some(idx));
+        } else if let Some(&idx) = low
+            .split_once(' ')
+            .and_then(|(_, suf)| bone_map.get(&format!("*{suf}")))
+        {
+            matched_exact += 1;
+            by_suffix += 1;
             used_bones.push(Some(idx));
         } else if bi == 0 && !bind_poses.is_empty() {
             root_renamed = true;
@@ -1341,7 +1392,12 @@ fn read_bone_frames(
             used_bones.push(None);
         }
     }
-    if matched_exact == 0 || matched_exact * 2 < ub || (root_renamed && matched_exact + 1 < ub) {
+    // A renamed root alone must match every other bone, unless the clip
+    // is a shared biped set matched by suffix (the story rig lacks fingers).
+    if matched_exact == 0
+        || matched_exact * 2 < ub
+        || (root_renamed && by_suffix * 2 < ub && matched_exact + 1 < ub)
+    {
         return Ok(None);
     }
 

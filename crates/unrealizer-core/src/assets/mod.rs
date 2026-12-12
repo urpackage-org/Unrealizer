@@ -6,6 +6,7 @@ pub mod common;
 pub mod golem;
 pub mod level;
 pub mod linear;
+pub mod matinee;
 pub mod psk;
 pub mod sound;
 pub mod texture;
@@ -34,6 +35,11 @@ pub fn read_texture(data: &[u8], package: &Package, export_index: usize) -> Resu
                     len: package.exports.len(),
                 },
             )?;
+            if package.header.is_early_ue3_proto()
+                && common::export_class_name(package, export).eq_ignore_ascii_case("Texture2D")
+            {
+                return ue3::early::read_texture2d(package, export, data);
+            }
             texture::read_texture_export(package, export, data)
         }
         EngineGeneration::Ue3 => ue3::texture::read_texture(data, package, export_index),

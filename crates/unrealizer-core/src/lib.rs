@@ -27,5 +27,6 @@ pub mod recipe_file;
 pub mod script;
 #[doc(hidden)]
 pub mod test_support;
+pub mod ut2004_port;
 
 pub use error::{ParseError, Result};

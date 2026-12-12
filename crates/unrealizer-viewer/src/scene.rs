@@ -501,6 +501,22 @@ impl Scene {
         }
     }
 
+    /// Make `pose` the mesh of model `index` itself (for stills): bounds, and
+    /// so framing and the floor, then follow the posed body.
+    pub fn bake_pose(&mut self, index: usize, pose: Pose) {
+        let Some(m) = self.models.get_mut(index) else {
+            return;
+        };
+        let mesh = Arc::make_mut(&mut m.mesh);
+        mesh.positions = pose.positions;
+        mesh.normals = pose.normals;
+        for (bone, p) in mesh.bones.iter_mut().zip(pose.bones) {
+            bone.position = p;
+        }
+        m.pose = None;
+        self.revision += 1;
+    }
+
     pub fn clear(&mut self) {
         self.models.clear();
         self.revision += 1;
@@ -564,6 +580,17 @@ impl Scene {
         if let Some(m) = self.models.get_mut(index) {
             m.transform = transform;
             self.revision += 1;
+        }
+    }
+
+    /// Move a model without a full re-upload (animation-rate motion): the
+    /// renderer rewrites only that model's transform.
+    pub fn move_model(&mut self, index: usize, transform: Mat4) {
+        if let Some(m) = self.models.get_mut(index) {
+            if m.transform != transform {
+                m.transform = transform;
+                self.pose_revision += 1;
+            }
         }
     }
 
@@ -799,6 +826,29 @@ mod tests {
         assert_eq!(hi.x, 10.0);
         scene.remove(a);
         assert_eq!(scene.models().len(), 1);
+    }
+
+    #[test]
+    fn baked_pose_moves_the_bounds() {
+        let mut scene = Scene::default();
+        let view = ViewMesh::from_ir(&triangle_mesh(), AssetKind::Character, "test", &[]);
+        let n = view.positions.len();
+        scene.add(view, Mat4::IDENTITY);
+        scene.set_pose(0, None);
+        let rev = scene.revision();
+        scene.bake_pose(
+            0,
+            Pose {
+                positions: vec![[0.0, 0.0, 500.0]; n],
+                normals: vec![[0.0, 0.0, 1.0]; n],
+                bones: Vec::new(),
+            },
+        );
+        assert!(scene.revision() > rev);
+        assert!(scene.models()[0].pose.is_none());
+        let model = &scene.models()[0];
+        assert!(model.mesh.positions.iter().all(|p| p[2] == 500.0));
+        assert_eq!(scene.bounds().unwrap().1.z, 500.0);
     }
 
     #[test]

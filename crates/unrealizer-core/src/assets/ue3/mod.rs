@@ -8,9 +8,11 @@
 //! order follows UEViewer `UnMesh3.cpp` / `UnAnim3.cpp` / `UnMeshTypes.h`.
 
 mod anim;
+pub mod early;
 pub mod level;
 pub mod material;
 pub(crate) mod mesh;
+pub mod physics;
 pub(crate) mod props;
 pub mod static_mesh;
 pub mod texture;
@@ -37,7 +39,26 @@ fn find_export<'a>(pkg: &'a Package, class: &str) -> Result<&'a ExportEntry> {
 /// skeleton) plus any animations referenced by an `AnimSet` in the package.
 /// `data` is the raw package byte stream the export offsets index into.
 pub fn read_character(pkg: &Package, data: &[u8]) -> Result<IrCharacter> {
-    let mesh_export = find_export(pkg, "SkeletalMesh")?;
+    read_character_named(pkg, data, None)
+}
+
+/// [`read_character`], optionally selecting a skeletal-mesh export by name.
+pub fn read_character_named(
+    pkg: &Package,
+    data: &[u8],
+    mesh_name: Option<&str>,
+) -> Result<IrCharacter> {
+    let mesh_export = match mesh_name {
+        Some(name) => pkg
+            .exports
+            .iter()
+            .find(|e| {
+                e.object_name.eq_ignore_ascii_case(name)
+                    && export_class_name(pkg, e).eq_ignore_ascii_case("SkeletalMesh")
+            })
+            .ok_or_else(|| ParseError::MissingExport { name: name.into() })?,
+        None => find_export(pkg, "SkeletalMesh")?,
+    };
     let mesh = mesh::parse_skeletal_mesh(pkg, mesh_export, data)?;
 
     let mut character = IrCharacter::new(mesh.name.clone());

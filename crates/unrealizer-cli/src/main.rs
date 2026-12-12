@@ -124,7 +124,7 @@ enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
-    /// Export a UE1 vertex mesh (*_d.3d + *_a.3d) to glTF 2.0
+    /// Export a UE1 vertex mesh (*_d.3d + *_a.3d, 1995 DATAnn.3d + ANIVnn.3d, or its .mac import script) to glTF 2.0
     ExportMesh3d {
         data: PathBuf,
         #[arg(short, long)]
@@ -234,6 +234,9 @@ enum Command {
     /// Showcase render of an asset to PNG: pose, camera shot, background,
     /// lighting, effects and text (see docs/viewer/photo-mode.md)
     Render(commands::render::RenderArgs),
+    /// Movies: Matinee scenes from maps, shot files, video renders (docs/movie.md)
+    #[command(subcommand)]
+    Movie(commands::movie::MovieCommand),
     /// Show how the weapon mixer splits a weapon into parts, and its fire modes
     WeaponInfo {
         /// Package with the weapon mesh or class
@@ -265,6 +268,106 @@ enum Command {
     Script(ScriptCommand),
     /// Run an MCP (Model Context Protocol) stdio server for LLM and AI agent integrations
     Mcp(commands::mcp::McpArgs),
+    /// Verify a built UT2004 character package mathematically against stock UT2004
+    VerifyUt2004 {
+        /// Built UT2004 character package (.ukx or .u)
+        package: PathBuf,
+        /// SkeletalMesh export name inside the package (default: first mesh)
+        #[arg(long)]
+        mesh: Option<String>,
+        /// External animation set (Package.MeshAnimation) when not embedded
+        #[arg(long)]
+        anim: Option<String>,
+        /// Path to an installed UT2004 folder (auto-detected if omitted)
+        #[arg(long)]
+        ut2004: Option<PathBuf>,
+        /// Extra folders to search for external animation or sibling pack packages
+        #[arg(long)]
+        search: Vec<PathBuf>,
+        /// Optional .upl roster file to check for retail 3369 lock keys and name clashes
+        #[arg(long)]
+        upl: Option<PathBuf>,
+        /// Exit with code 1 if any check fails
+        #[arg(long)]
+        strict: bool,
+    },
+    /// UT2004 Karma ragdoll (.ka) for a .psk skeleton, fitted from a source game's own ragdoll
+    Ragdoll {
+        /// Source ragdoll: UT2004/UC2 .ka, UE3 package (PhysicsAsset) or Unreal II .gem (GemRagdoll)
+        source: PathBuf,
+        /// Ragdoll asset in the source (e.g. Male2, SK_CH_BaseMale_Physics, SkaarjLightRagdoll)
+        #[arg(long)]
+        asset: String,
+        /// Skeleton to fit it to (ActorX .psk)
+        #[arg(long)]
+        psk: PathBuf,
+        /// Name of the new ragdoll (the UPL's Ragdoll=)
+        #[arg(long)]
+        name: String,
+        /// The mesh's import scale (#exec MESH / MESHMAP SCALE)
+        #[arg(long, default_value_t = 1.0)]
+        mesh_scale: f64,
+        /// Unreal II: .gem with the skeleton the ragdoll was made for (default: the ragdoll's own file)
+        #[arg(long)]
+        skeleton: Option<PathBuf>,
+        /// First bone of an extra chain that flops on death (hair, cloth); repeatable
+        #[arg(long)]
+        chain: Vec<String>,
+        /// Output .ka (an existing file keeps its other ragdolls)
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Port a character mathematically into UT2004 build sources (.psk/.psa/.tga/.uc/.upl)
+    PortUt2004 {
+        /// Source character package (.u, .ukx, .gem, .upk, .xxx) or container (UC1 XBoxGame.umd)
+        source: PathBuf,
+        /// Source game adapter: auto, ut99 (ue1), uc1, uc2, unreal2 (u2), ut3 (default: auto)
+        #[arg(long)]
+        from: Option<String>,
+        /// Internal package name when reading from a UMOD/UMD container (e.g. HumanFemaleA.ukx)
+        #[arg(long)]
+        package: Option<String>,
+        /// Body SkeletalMesh or LodMesh name inside the source package (default: first character mesh)
+        #[arg(long)]
+        asset: Option<String>,
+        /// Companion Head SkeletalMesh name to merge (UC2 auto-pairs *_Body with *_Head by default)
+        #[arg(long)]
+        head: Option<String>,
+        /// Do not auto-merge a companion UC2 *_Head mesh
+        #[arg(long)]
+        no_auto_head: bool,
+        /// Target UT2004 character & package name (default: source mesh name)
+        #[arg(long)]
+        name: Option<String>,
+        /// Extra skin texture packages (e.g. T_CharacterSkins.utx, PlayerSkins.utx, Male1Skins.utx)
+        #[arg(long)]
+        skins: Vec<PathBuf>,
+        /// Folder of team skins as images, `<SlotTexture>_Red|Blue|Green|Gold.png` (or `.tga`), for a character the source game has none for
+        #[arg(long = "team-skins")]
+        team_skins: Option<PathBuf>,
+        /// Extra animation packages (e.g. UT3 CH_AnimHuman.upk / CH_AnimKrall.upk, Unreal II *Anims.gem)
+        #[arg(long = "anim-pkg")]
+        anim_pkgs: Vec<PathBuf>,
+        /// Path to an installed UT2004 folder for live stock baseline calibration (auto-detected if omitted)
+        #[arg(long)]
+        ut2004: Option<PathBuf>,
+        /// Output directory where UT2004 build sources and port_report.json are written
+        #[arg(short, long, default_value = "ut2004_port_out")]
+        output: PathBuf,
+        /// Stage directly into the UT2004 install, run `ucc make`, patch FMeshMaterial indices, and verify the built .u binary
+        #[arg(long)]
+        compile: bool,
+        /// Exit with code 1 if any mathematical verification check fails
+        #[arg(long)]
+        strict: bool,
+        /// Keep the source's own hand pose in rifle stance clips instead of moving the hands onto the stock UT2004 grip
+        #[arg(long)]
+        keep_source_grip: bool,
+        /// Give the port its own voice (taunts, orders, pain, death, jumps) from a voice spec JSON
+        /// (`scripts/port_voice_spec.py` writes one per source character)
+        #[arg(long)]
+        voice: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -300,6 +403,18 @@ enum RecipeAction {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Clap's derive parser and the larger commands keep big values on the
+    // stack; Windows gives the main thread only 1 MiB, which overflows. Run
+    // on a thread with the same 8 MiB stack Linux gives by default.
+    std::thread::Builder::new()
+        .name("main".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(real_main)?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+fn real_main() -> anyhow::Result<()> {
     // Rust ignores SIGPIPE, so `unrealizer list pkg | head` would panic with
     // "failed printing to stdout" once head exits. Restore the default: the
     // command just ends when its reader goes away.
@@ -489,6 +604,7 @@ fn main() -> anyhow::Result<()> {
             cli.json,
         ),
         Command::Render(args) => commands::render::run(&args),
+        Command::Movie(cmd) => commands::movie::run(&cmd),
         Command::Script(ScriptCommand::Extract { package, output }) => {
             commands::script::extract(&package, &output)
         }
@@ -504,6 +620,80 @@ fn main() -> anyhow::Result<()> {
             mip,
         } => commands::export_texture::run(&package, object.as_deref(), &output, all, mip),
         Command::Mcp(args) => commands::mcp::run(&args, cli.json),
+        Command::VerifyUt2004 {
+            package,
+            mesh,
+            anim,
+            ut2004,
+            search,
+            upl,
+            strict,
+        } => commands::verify_ut2004::run(
+            &package,
+            mesh.as_deref(),
+            anim.as_deref(),
+            ut2004.as_deref(),
+            &search,
+            upl.as_deref(),
+            strict,
+            cli.json,
+        ),
+        Command::Ragdoll {
+            source,
+            asset,
+            psk,
+            name,
+            mesh_scale,
+            skeleton,
+            chain,
+            output,
+        } => commands::ragdoll::run(
+            &source,
+            &asset,
+            &psk,
+            &name,
+            mesh_scale,
+            skeleton.as_deref(),
+            &chain,
+            &output,
+            cli.json,
+        ),
+        Command::PortUt2004 {
+            source,
+            from,
+            package,
+            asset,
+            head,
+            no_auto_head,
+            name,
+            skins,
+            team_skins,
+            anim_pkgs,
+            ut2004,
+            output,
+            compile,
+            strict,
+            keep_source_grip,
+            voice,
+        } => commands::port_ut2004::run(
+            &source,
+            from.as_deref(),
+            package.as_deref(),
+            asset.as_deref(),
+            head.as_deref(),
+            no_auto_head,
+            name.as_deref(),
+            &skins,
+            team_skins.as_deref(),
+            &anim_pkgs,
+            ut2004.as_deref(),
+            &output,
+            compile,
+            strict,
+            keep_source_grip,
+            voice.as_deref(),
+            cli.json,
+        ),
     }
 }
 
@@ -547,5 +737,26 @@ mod tests {
         .is_ok());
         assert!(Cli::try_parse_from(["unrealizer", "mcp", "--timeout", "30"]).is_ok());
         assert!(Cli::try_parse_from(["unrealizer", "mcp", "setup", "--client", "cursor"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "unrealizer",
+            "verify-ut2004",
+            "Char.ukx",
+            "--mesh",
+            "Hero",
+            "--strict",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "unrealizer",
+            "port-ut2004",
+            "K_Female.ukx",
+            "--asset",
+            "lauren_body",
+            "--name",
+            "LaurenUC2",
+            "-o",
+            "out",
+        ])
+        .is_ok());
     }
 }

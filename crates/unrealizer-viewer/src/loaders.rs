@@ -25,9 +25,9 @@ use crate::scene::{AssetKind, Surface, ViewBone, ViewImage, ViewMaterial, ViewMe
 /// File extensions the content browser lists.
 pub const BROWSABLE_EXTENSIONS: &[&str] = &[
     // Unreal packages & archives
-    "u", "ukx", "usx", "utx", "uax", "umx", "unr", "ut2", "un2", "upk", "udk", "ut3", "xxx",
+    "u", "ucx", "ukx", "usx", "utx", "uax", "umx", "unr", "ut2", "un2", "upk", "udk", "ut3", "xxx",
     "uasset", "umap", "pak", "utoc", "uz", "uz2", "gem", // 3D
-    "gltf", "glb", "3d", // Images
+    "gltf", "glb", "3d", "mac", // Images
     "png", "tga", "jpg", "jpeg", "hdr", "exr", // Audio
     "wav", "ogg", "mp3", "flac", "opus", // Scripts & configs
     "uc", "uci", "ini", "int", "upl", "t3d", "json",
@@ -36,6 +36,7 @@ pub const BROWSABLE_EXTENSIONS: &[&str] = &[
 /// Export classes the viewer can open from inside a package.
 const VIEWABLE_CLASSES: &[&str] = &[
     "SkeletalMesh",
+    "ecaMesh", // UTX build 763 prototype player bodies
     "StaticMesh",
     "LodMesh",
     "Mesh",
@@ -116,7 +117,7 @@ pub fn guess_family(path: &Path) -> &'static str {
         return "Recipe";
     }
     match extension(path).as_str() {
-        "unr" | "3d" => "UT99",
+        "unr" | "3d" | "mac" => "UT99",
         "ukx" | "usx" | "ut2" | "un2" => "UT2004 / UC2",
         "upk" | "udk" | "ut3" | "xxx" => "UT3",
         "uasset" | "umap" | "pak" | "utoc" => "UE4 / UE5",
@@ -164,7 +165,8 @@ fn header_family(path: &Path) -> Option<&'static str> {
 pub fn is_expandable_package(path: &Path) -> bool {
     matches!(
         extension(path).as_str(),
-        "u" | "ukx"
+        "u" | "ucx"
+            | "ukx"
             | "usx"
             | "utx"
             | "uax"
@@ -367,6 +369,9 @@ pub struct PackageListing {
 
 /// List the exports of a package that the viewer can display.
 pub fn list_package(path: &Path) -> anyhow::Result<PackageListing> {
+    if ue1::unreal_resource::is_unreal_resource_path(path) {
+        return list_unreal_resource(path);
+    }
     let (pkg, _) =
         Package::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let mut viewable: Vec<PackageEntry> = pkg
@@ -421,11 +426,15 @@ pub fn load_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<
         "png" | "tga" | "jpg" | "jpeg" | "hdr" | "exr" => load_image_asset(path, &ext),
         "wav" | "ogg" | "mp3" | "flac" | "opus" => load_audio_file_asset(path, &ext),
         "gltf" | "glb" => Ok(LoadedAsset::Mesh(load_gltf(path)?)),
-        "3d" => Ok(LoadedAsset::Mesh(load_vertex_mesh(path)?)),
+        "3d" | "mac" => Ok(LoadedAsset::Mesh(load_vertex_mesh(path, None)?)),
+        "psk" | "psa" => Ok(LoadedAsset::Mesh(load_psk(path)?)),
         "gem" => Ok(LoadedAsset::Mesh(load_golem(
             path,
             object.map(|o| o.name.as_str()),
         )?)),
+        _ if ue1::unreal_resource::is_unreal_resource_path(path) => {
+            load_unreal_resource_asset(path, object)
+        }
         _ => load_package_asset(path, object),
     }
 }
@@ -654,6 +663,44 @@ fn load_golem(path: &Path, asset: Option<&str>) -> anyhow::Result<ViewMesh> {
     view.apply_ir_materials(&closure.materials, &closure.textures);
     view.game = Some(unrealizer_core::games::catalog::Title::Unreal2);
     Ok(view)
+}
+
+/// A loose ActorX `.psk` mesh with the `.psa` animations next to it. A `.psa`
+/// opens the `.psk` of the same name.
+fn load_psk(path: &Path) -> anyhow::Result<ViewMesh> {
+    let mesh_path = if extension(path) == "psa" {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let sibling = format!("{stem}.psk");
+        path.parent()
+            .and_then(|dir| std::fs::read_dir(dir).ok())
+            .and_then(|entries| {
+                entries.flatten().map(|e| e.path()).find(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&sibling))
+                })
+            })
+            .ok_or_else(|| {
+                anyhow!(
+                    "{} holds animations only; open it with its mesh ({sibling}) in the same folder",
+                    path.display()
+                )
+            })?
+    } else {
+        path.to_path_buf()
+    };
+    let character = unrealizer_core::assets::psk::load_psk_character(&mesh_path, None, &[])
+        .with_context(|| format!("failed to open ActorX mesh {}", mesh_path.display()))?;
+    let slots = vec![None; character.mesh.materials.len()];
+    Ok(from_character(
+        &character,
+        AssetKind::Character,
+        format!("ActorX · {}", file_label(&mesh_path)),
+        &slots,
+    ))
 }
 
 /// A resolved texture, shader, or material ready to assign to a model slot.
@@ -1653,8 +1700,12 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
 pub fn load(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<ViewMesh> {
     match extension(path).as_str() {
         "gltf" | "glb" => load_gltf(path),
-        "3d" => load_vertex_mesh(path),
+        "3d" | "mac" => load_vertex_mesh(path, None),
+        "psk" | "psa" => load_psk(path),
         "gem" => load_golem(path, object.map(|o| o.name.as_str())),
+        _ if ue1::unreal_resource::is_unreal_resource_path(path) => {
+            load_vertex_mesh(path, object.map(|o| o.name.as_str()))
+        }
         _ => load_package(path, object),
     }
 }
@@ -1692,6 +1743,19 @@ fn from_character(
     source: String,
     textures: &[Option<unrealizer_core::ir::IrTexture>],
 ) -> ViewMesh {
+    from_character_turned(character, kind, source, textures, false)
+}
+
+/// `half_turn` spins the model about Z for display: rigged meshes in UE1-era
+/// packages (Unreal II 2000-2001 builds) are stored facing -Y, away from the
+/// viewer's front.
+fn from_character_turned(
+    character: &IrCharacter,
+    kind: AssetKind,
+    source: String,
+    textures: &[Option<unrealizer_core::ir::IrTexture>],
+    half_turn: bool,
+) -> ViewMesh {
     let mut view = ViewMesh::from_ir(&character.mesh, kind, source, textures);
     view.animation_names = character
         .animations
@@ -1713,6 +1777,11 @@ fn from_character(
                 glam::Vec4::W,
             )
         });
+    let base = if half_turn {
+        Mat4::from_rotation_z(std::f32::consts::PI) * base
+    } else {
+        base
+    };
     if base != Mat4::IDENTITY {
         for p in &mut view.positions {
             *p = base.transform_point3(Vec3::from(*p)).to_array();
@@ -1769,17 +1838,24 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
             };
             let dirs = unrealizer_core::convert::map::default_search_dirs(path, &[]);
             let obj_name = object.map(|o| o.name.as_str());
-            let closure = if ue1::has_skeletal_mesh(&pkg, obj_name) {
+            let skeletal = ue1::has_skeletal_mesh(&pkg, obj_name);
+            let mut closure = if skeletal {
                 load_ue1_skeletal_closure(src, &pkg, &data, obj_name, &skin_refs, &dirs)
             } else {
                 load_ue1_vertex_closure(src, &pkg, &data, obj_name, &skin_refs, &dirs)
             }
             .with_context(|| format!("no readable mesh in {}", path.display()))?;
-            let mut view = from_character(
+            if !skeletal {
+                // A vertex mesh comes placed as the engine draws it (`RotOrigin`
+                // baked in), facing +X.
+                turn_vertex_mesh(&mut closure.character.mesh, quarter_turn);
+            }
+            let mut view = from_character_turned(
                 &closure.character,
                 AssetKind::Character,
                 source,
                 &closure.textures,
+                skeletal,
             );
             view.apply_ir_materials(&closure.materials, &closure.textures);
             // UE1 packages have no separate normal/emissive slot maps (`apply_slot_maps` skipped).
@@ -2532,24 +2608,103 @@ fn append_mesh(
     }
 }
 
-fn load_vertex_mesh(path: &Path) -> anyhow::Result<ViewMesh> {
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-    let base = stem
-        .strip_suffix("_d")
-        .or_else(|| stem.strip_suffix("_a"))
-        .ok_or_else(|| anyhow!("expected a *_d.3d or *_a.3d file"))?;
-    let data_path: PathBuf = path.with_file_name(format!("{base}_d.3d"));
-    let anim_path: PathBuf = path.with_file_name(format!("{base}_a.3d"));
-    let data = std::fs::read(&data_path)
-        .with_context(|| format!("failed to read {}", data_path.display()))?;
-    let anim = std::fs::read(&anim_path)
-        .with_context(|| format!("failed to read {}", anim_path.display()))?;
-    let mesh = ue1::read_vertex_mesh(&data, &anim)?;
+/// Engine front (+X) to the viewer's front (+Y), where rigged characters
+/// face. Display only: exports stay in engine space.
+fn quarter_turn(p: &mut [f32; 3]) {
+    *p = [-p[1], p[0], p[2]];
+}
+
+/// Turn a UE1 vertex mesh (bind frame, normals and every animation frame).
+fn turn_vertex_mesh(mesh: &mut unrealizer_core::ir::IrSkeletalMesh, turn: fn(&mut [f32; 3])) {
+    mesh.vertices.iter_mut().for_each(|v| {
+        turn(&mut v.position);
+        turn(&mut v.normal);
+    });
+    for t in &mut mesh.morph_targets {
+        t.position_deltas.iter_mut().for_each(turn);
+    }
+}
+
+/// Models and textures of a 1995 "Unreal Resource" file.
+fn list_unreal_resource(path: &Path) -> anyhow::Result<PackageListing> {
+    use ue1::unreal_resource::{type_name, ResourceFile, RES_MESH, RES_TEXTURE};
+    let data = std::fs::read(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let file =
+        ResourceFile::parse(&data).with_context(|| format!("failed to open {}", path.display()))?;
+    let mut viewable: Vec<PackageEntry> = file
+        .resources
+        .iter()
+        .filter(|r| matches!(r.type_id, RES_MESH | RES_TEXTURE))
+        .map(|r| PackageEntry {
+            name: r.name.clone(),
+            class: type_name(r.type_id).to_string(),
+        })
+        .collect();
+    viewable.sort_by_key(|e| e.name.to_ascii_lowercase());
+    Ok(PackageListing {
+        generation: "Unreal Resource (1995)".into(),
+        export_count: file.resources.len(),
+        viewable,
+    })
+}
+
+/// One model or texture of a 1995 "Unreal Resource" file.
+fn load_unreal_resource_asset(
+    path: &Path,
+    object: Option<&PackageEntry>,
+) -> anyhow::Result<LoadedAsset> {
+    let Some(entry) = object.filter(|o| o.class == "Texture") else {
+        let name = object.map(|o| o.name.as_str());
+        return Ok(LoadedAsset::Mesh(load_vertex_mesh(path, name)?));
+    };
+    let mut textures = ue1::unreal_resource::load_resource_textures(path, Some(&entry.name))
+        .with_context(|| format!("failed to read {} from {}", entry.name, path.display()))?;
+    let tex = textures.remove(0);
+    Ok(LoadedAsset::Texture(ViewTexture {
+        name: tex.name.clone(),
+        source: format!("Unreal Resource (1995) · {}", file_label(path)),
+        width: tex.width,
+        height: tex.height,
+        format: "P8".into(),
+        mips: tex
+            .mips
+            .into_iter()
+            .map(|m| ViewImage {
+                name: tex.name.clone(),
+                width: m.width,
+                height: m.height,
+                pixels: m.pixels,
+            })
+            .collect(),
+        shader_summary: None,
+    }))
+}
+
+fn load_vertex_mesh(path: &Path, asset: Option<&str>) -> anyhow::Result<ViewMesh> {
+    let model = ue1::load_loose_asset(path, asset)
+        .with_context(|| format!("failed to open UE1 vertex mesh {}", path.display()))?;
+    let label = model
+        .script
+        .as_ref()
+        .unwrap_or(&model.data_path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut mesh = model.mesh;
+    // A scripted model is placed as the engine draws it, facing +X. With no
+    // script, assume Epic's usual `MESH ORIGIN ... YAW=64` (another quarter
+    // turn) so the model does not show its back.
+    let turn: fn(&mut [f32; 3]) = if model.script.is_some() {
+        quarter_turn
+    } else {
+        |p| *p = [-p[0], -p[1], p[2]]
+    };
+    turn_vertex_mesh(&mut mesh, turn);
     let mut view = ViewMesh::from_ir(
         &mesh,
         AssetKind::VertexMesh,
-        format!("UE1 · {base}_d.3d"),
-        &[],
+        format!("UE1 · {label}"),
+        &model.slot_textures,
     );
     view.game = Some(unrealizer_core::games::catalog::Title::Ut99);
     Ok(view)
@@ -3124,7 +3279,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(back.positions.len(), direct.positions.len());
+        // A script-less pair is shown turned half way round to face the
+        // viewer (see `load_vertex_mesh`); the export keeps the raw mesh.
         let (lo_a, hi_a) = direct.bounds().unwrap();
+        let (lo_a, hi_a) = (
+            Vec3::new(-hi_a.x, -hi_a.y, lo_a.z),
+            Vec3::new(-lo_a.x, -lo_a.y, hi_a.z),
+        );
         let (lo_b, hi_b) = back.bounds().unwrap();
         assert!((lo_a - lo_b).length() < 0.1 && (hi_a - hi_b).length() < 0.1);
     }
@@ -3153,6 +3314,50 @@ mod tests {
         let pose = skin.pose(&skin.animations[0], 0.1, &back.positions, &back.normals);
         assert_eq!(pose.positions.len(), back.positions.len());
         assert!(pose.positions.iter().flatten().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn loads_a_loose_psk_and_explains_a_lone_psa() {
+        use unrealizer_core::ir::{
+            IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrSkeleton,
+            IrVertex,
+        };
+        let mut sk = IrSkeleton::new();
+        sk.add_bone(IrBone::new("Root", -1));
+        let mut mesh = IrSkeletalMesh::new("Body");
+        for p in [[0.0, 0.0, 0.0], [0.0, 0.0, 10.0], [10.0, 0.0, 0.0]] {
+            let mut v = IrVertex::new(p, [0.0, 0.0]);
+            v.influences.push(IrInfluence {
+                bone: 0,
+                weight: 1.0,
+            });
+            mesh.add_vertex(v);
+        }
+        mesh.indices = vec![0, 1, 2];
+        mesh.sections.push(IrMeshSection {
+            material_index: 0,
+            first_index: 0,
+            index_count: 3,
+        });
+        mesh.materials.push(IrMeshMaterial::default());
+        mesh.skeleton = sk;
+        let bytes = unrealizer_core::export::psk::export_psk(&mesh, &["Skin".into()]).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("unrealizer-psk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let psk = dir.join("Body.PSK");
+        std::fs::write(&psk, bytes).unwrap();
+        let lone = dir.join("Solo.psa");
+        std::fs::write(&lone, b"ANIMHEAD").unwrap();
+
+        let view = load(&psk, None).unwrap();
+        let lone_error = load(&lone, None).unwrap_err().to_string();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(view.triangle_count(), 1);
+        assert_eq!(view.bones.len(), 1);
+        assert_eq!(view.kind, AssetKind::Character);
+        assert!(lone_error.contains("Solo.psk"), "{lone_error}");
     }
 
     #[test]

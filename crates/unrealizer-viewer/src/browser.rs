@@ -82,7 +82,7 @@ impl AssetFilter {
             AssetFilter::All => true,
             AssetFilter::Models => matches!(
                 ext.as_str(),
-                "ukx" | "usx" | "u" | "gltf" | "glb" | "psk" | "psa" | "gem" | "3d"
+                "ukx" | "usx" | "u" | "ucx" | "gltf" | "glb" | "psk" | "psa" | "gem" | "3d" | "mac"
             ),
             AssetFilter::Maps => {
                 matches!(
@@ -1090,7 +1090,8 @@ fn file_icon(path: &Path) -> &'static str {
 fn is_quick_exportable_file(path: &Path) -> bool {
     matches!(
         extension(path).as_str(),
-        "3d" | "gem"
+        "3d" | "mac"
+            | "gem"
             | "gltf"
             | "glb"
             | "png"
@@ -1493,6 +1494,18 @@ fn search_folders(
     (hits, truncated)
 }
 
+/// Whether a `.mac` import script imports a mesh the viewer can open.
+fn mac_imports_mesh(path: &Path) -> bool {
+    std::fs::read(path).is_ok_and(|b| {
+        b.len() < 256 * 1024
+            && !unrealizer_core::assets::ue1::loose_model::parse_import_script(
+                &String::from_utf8_lossy(&b),
+            )
+            .meshes
+            .is_empty()
+    })
+}
+
 fn read_folder(folder: &Path) -> std::io::Result<Vec<DirEntry>> {
     let mut entries: Vec<DirEntry> = std::fs::read_dir(folder)?
         .filter_map(|e| e.ok())
@@ -1504,9 +1517,12 @@ fn read_folder(folder: &Path) -> std::io::Result<Vec<DirEntry>> {
             }
             let is_dir = path.is_dir();
             let ext = extension(&path);
-            // Show only the *_d.3d half of UE1 vertex-mesh pairs.
+            // Show only the data half of UE1 vertex-mesh pairs (`*_d.3d`,
+            // 1995-96 `DATAnn.3d`), and only scripts that import a mesh.
+            let lower = name.to_ascii_lowercase();
             let browsable = loaders::BROWSABLE_EXTENSIONS.contains(&ext.as_str())
-                && !(ext == "3d" && name.to_ascii_lowercase().ends_with("_a.3d"));
+                && !(ext == "3d" && (lower.ends_with("_a.3d") || lower.starts_with("aniv")))
+                && !(ext == "mac" && !mac_imports_mesh(&path));
             (is_dir || browsable).then(|| DirEntry {
                 family: if is_dir {
                     ""

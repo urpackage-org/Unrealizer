@@ -74,7 +74,7 @@ mod tests {
                 total_header_size: 0,
                 custom_versions: Vec::new(),
                 folder_name: String::new(),
-                package_flags: 0,
+                package_flags: 0x8000_0000, // PKG_FilterEditorOnly: cooked
                 name_count: names.len() as i32,
                 name_offset: 0,
                 export_count: 1,

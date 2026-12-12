@@ -31,6 +31,22 @@ pub fn test_asset(manifest_dir: &str, rel: &str) -> Option<PathBuf> {
     candidate.exists().then_some(candidate)
 }
 
+/// Locate a file or folder in a local archive of original game builds.
+///
+/// Prototype and pre-release builds are too large (and not ours) to copy into
+/// `test-assets/`, so their tests read an archive in place. Set
+/// `UNREALIZER_ARCHIVE` to the archive root, or link it at
+/// `test-assets/archive`; the tests skip cleanly when neither exists.
+pub fn archive_path(rel: &str) -> Option<PathBuf> {
+    let root = match std::env::var_os("UNREALIZER_ARCHIVE") {
+        Some(raw) if raw.is_empty() => return None,
+        Some(raw) => PathBuf::from(raw),
+        None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/archive"),
+    };
+    let candidate = root.join(rel);
+    candidate.exists().then_some(candidate)
+}
+
 /// Fuzzing entry points, shared by the cargo-fuzz targets in `fuzz/` and the
 /// stable `fuzz_smoke` test. Each one feeds arbitrary bytes through the same
 /// readers the CLI uses. The contract: any input returns, none panics.

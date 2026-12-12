@@ -3,24 +3,39 @@
 use std::path::Path;
 
 use std::io::Write;
+use unrealizer_core::assets::ue1::unreal_resource;
 use unrealizer_core::package::{ObjectRef, Package};
 
 pub fn run(package_path: &Path, json: bool) -> anyhow::Result<()> {
-    let (package, _raw) = super::open_package(package_path)?;
+    let exports: Vec<ListEntry> = if let Some(file) = super::open_unreal_resource(package_path)? {
+        // 1995 "Unreal Resource" file: its resource table.
+        file.resources
+            .iter()
+            .enumerate()
+            .map(|(index, r)| ListEntry {
+                index,
+                class: unreal_resource::type_name(r.type_id).to_string(),
+                object: r.name.clone(),
+            })
+            .collect()
+    } else {
+        let (package, _raw) = super::open_package(package_path)?;
+        package
+            .exports
+            .iter()
+            .enumerate()
+            .map(|(i, export)| ListEntry {
+                index: i,
+                class: resolve_class_name(&package, export.class),
+                object: export.object_name.clone(),
+            })
+            .collect()
+    };
 
     if json {
         let out = ListJson {
             package: package_path.display().to_string(),
-            exports: package
-                .exports
-                .iter()
-                .enumerate()
-                .map(|(i, export)| ListEntry {
-                    index: i,
-                    class: resolve_class_name(&package, export.class),
-                    object: export.object_name.clone(),
-                })
-                .collect(),
+            exports,
         };
         let mut out_handle = std::io::stdout();
         serde_json::to_writer_pretty(&mut out_handle, &out)?;
@@ -29,9 +44,8 @@ pub fn run(package_path: &Path, json: bool) -> anyhow::Result<()> {
     }
 
     println!("{:<6} {:<32} Object Name", "Index", "Class");
-    for (i, export) in package.exports.iter().enumerate() {
-        let class_name = resolve_class_name(&package, export.class);
-        println!("{:<6} {:<32} {}", i, class_name, export.object_name);
+    for e in &exports {
+        println!("{:<6} {:<32} {}", e.index, e.class, e.object);
     }
 
     Ok(())

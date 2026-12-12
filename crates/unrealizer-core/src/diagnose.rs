@@ -16,7 +16,8 @@ use crate::package::{EngineGeneration, ObjectRef, Package, PackageHeader, PACKAG
 /// File extensions that hold (or wrap) Unreal packages, lower case.
 pub const PACKAGE_EXTENSIONS: &[&str] = &[
     // UE1/UE2: code, textures, sounds, music, static meshes, characters, maps
-    "u", "utx", "uax", "umx", "usx", "ukx", "unr", "ut2", "un2", "uvx", "upx",
+    // (`ucx`: 1997 Unreal alpha classes and characters)
+    "u", "ucx", "utx", "uax", "umx", "usx", "ukx", "unr", "ut2", "un2", "uvx", "upx",
     // Redirect-server compressed packages
     "uz", "uz2", // UE3
     "upk", "udk", "ut3", "xxx", // UE4/UE5

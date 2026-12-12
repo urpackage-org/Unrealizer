@@ -41,7 +41,7 @@ pub fn to_gltf(source: &Source, work_dir: &Path) -> anyhow::Result<PathBuf> {
     match ext(path).as_str() {
         "gltf" | "glb" => return Ok(path.clone()),
         "json" => return stage_recipe(path, work_dir),
-        "3d" => return stage_vertex_mesh(path, work_dir),
+        "3d" | "mac" => return stage_vertex_mesh(path, work_dir),
         "gem" => return stage_golem(path, source.asset.as_deref(), &source.skins, work_dir),
         _ => {}
     }
@@ -275,14 +275,8 @@ fn stage_golem(
 }
 
 fn stage_vertex_mesh(path: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-    let base = stem
-        .strip_suffix("_d")
-        .or_else(|| stem.strip_suffix("_a"))
-        .ok_or_else(|| anyhow::anyhow!("expected a *_d.3d or *_a.3d file"))?;
-    let data = std::fs::read(path.with_file_name(format!("{base}_d.3d")))?;
-    let anim = std::fs::read(path.with_file_name(format!("{base}_a.3d")))?;
-    let mesh = ue1::read_vertex_mesh(&data, &anim)?;
+    let mesh = ue1::load_loose_model(path)?.mesh;
+    let base = unrealizer_core::export::gltf::sanitize_file_stem(&mesh.name, "mesh");
     let mut character = IrCharacter::new(mesh.name.clone());
     character.skeleton = mesh.skeleton.clone();
     character.mesh = mesh;

@@ -160,6 +160,9 @@ pub fn run(
             return super::ue45::export_textured_gltf(source, asset, anims, _output, json);
         }
         warn_ignored_anims();
+        if unrealizer_core::assets::ue1::is_loose_model_path(source) {
+            return run_gltf_loose_model(source, asset, _output, report_path, json, fbx);
+        }
         if unrealizer_core::games::catalog::sniff_file(source).ok()
             == Some(unrealizer_core::games::catalog::FileKind::Golem)
         {
@@ -711,13 +714,11 @@ fn run_gltf_psk(
     json: bool,
     fbx: bool,
 ) -> anyhow::Result<()> {
-    use unrealizer_core::assets::psk::{read_psa, read_psk};
+    use unrealizer_core::assets::psk::load_psk_character;
     use unrealizer_core::games::catalog::{sniff_file, FileKind};
     use unrealizer_core::ir::closure::CharacterSource;
-    use unrealizer_core::ir::{CharacterClosure, IrCharacter};
+    use unrealizer_core::ir::CharacterClosure;
 
-    let raw =
-        std::fs::read(source).with_context(|| format!("failed to read {}", source.display()))?;
     let abs_source = std::fs::canonicalize(source).unwrap_or_else(|_| {
         if source.is_relative() {
             std::env::current_dir()
@@ -727,52 +728,14 @@ fn run_gltf_psk(
             source.to_path_buf()
         }
     });
-    let stem = source
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("ActorXMesh");
-    let mesh_name = asset.unwrap_or(stem);
-    let mesh = read_psk(mesh_name, &raw)
-        .with_context(|| format!("failed to parse ActorX .psk {}", source.display()))?;
-
-    let mut character = IrCharacter::new(mesh.name.clone());
-    character.skeleton = mesh.skeleton.clone();
-    character.mesh = mesh;
-    character.sync_mesh_skeleton();
-
     let mut psa_paths: Vec<std::path::PathBuf> = anims.to_vec();
     for p in skins {
         if sniff_file(p).ok() == Some(FileKind::Psa) && !psa_paths.contains(p) {
             psa_paths.push(p.clone());
         }
     }
-    if psa_paths.is_empty() {
-        let dir = match source.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => std::path::Path::new("."),
-        };
-        let sibling_exact = format!("{stem}.psa");
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_file()
-                    && p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.eq_ignore_ascii_case(&sibling_exact))
-                {
-                    psa_paths.push(p);
-                }
-            }
-        }
-    }
-
-    for psa_path in &psa_paths {
-        let psa_raw = std::fs::read(psa_path)
-            .with_context(|| format!("failed to read {}", psa_path.display()))?;
-        let (_, seqs) = read_psa(&psa_raw, Some(&character.skeleton))
-            .with_context(|| format!("failed to parse ActorX .psa {}", psa_path.display()))?;
-        character.animations.extend(seqs);
-    }
+    let character = load_psk_character(source, asset, &psa_paths)
+        .with_context(|| format!("failed to read ActorX .psk {}", source.display()))?;
 
     let slot_count = character.mesh.materials.len();
     let mut closure = CharacterClosure::new(
@@ -786,6 +749,74 @@ fn run_gltf_psk(
 
     write_gltf_closure_dir(
         &abs_source,
+        asset,
+        &closure,
+        output_dir,
+        report_path,
+        json,
+        fbx,
+    )
+}
+
+/// A loose UE1 vertex mesh (`.3d` pair or `.mac` import script) with the
+/// script's PCX skins, as one glTF folder.
+fn run_gltf_loose_model(
+    source: &Path,
+    asset: Option<&str>,
+    output_dir: &Path,
+    report_path: Option<&Path>,
+    json: bool,
+    fbx: bool,
+) -> anyhow::Result<()> {
+    use unrealizer_core::ir::closure::CharacterSource;
+    use unrealizer_core::ir::{CharacterClosure, IrCharacter};
+
+    let model = unrealizer_core::assets::ue1::load_loose_asset(source, asset)
+        .with_context(|| format!("failed to open UE1 vertex mesh {}", source.display()))?;
+    let abs = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut character = IrCharacter::new(model.mesh.name.clone());
+    character.skeleton = model.mesh.skeleton.clone();
+    character.mesh = model.mesh;
+    character.sync_mesh_skeleton();
+    let slot_count = character.mesh.materials.len();
+    let mut closure = CharacterClosure::new(
+        CharacterSource::Ue1VertexMesh {
+            data_path: abs(&model.data_path).display().to_string(),
+            anim_path: model
+                .anim_path
+                .as_deref()
+                .map(|p| abs(p).display().to_string())
+                .unwrap_or_default(),
+            object_name: asset.map(str::to_string),
+        },
+        character,
+    );
+    closure.textures = model.slot_textures;
+    closure.textures.resize(slot_count, None);
+    closure.materials = closure
+        .character
+        .mesh
+        .materials
+        .iter()
+        .zip(&closure.textures)
+        .enumerate()
+        .map(|(i, (slot, tex))| {
+            let name = tex
+                .as_ref()
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| format!("Skin{i}"));
+            Some(unrealizer_core::ir::material::translate_legacy_to_pbr(
+                &name,
+                tex.clone(),
+                None,
+                None,
+                slot.poly_flags,
+                false,
+            ))
+        })
+        .collect();
+    write_gltf_closure_dir(
+        &abs(source),
         asset,
         &closure,
         output_dir,

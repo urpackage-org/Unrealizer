@@ -31,6 +31,7 @@ pub mod history;
 pub mod loaders;
 pub mod mapbuilder;
 pub mod material_picker;
+pub mod movie;
 pub mod photo;
 pub mod prefs;
 pub mod presets;

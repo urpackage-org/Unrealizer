@@ -24,6 +24,7 @@ use crate::codecs::texture::{
 };
 use crate::error::{ParseError, Result};
 use crate::ir::{IrTexture, IrTextureMip};
+use crate::package::unrealfile::Unrealfile;
 use crate::package::{EngineGeneration, ExportEntry, ObjectRef, Package};
 
 // UE1/UE2 `EPropType` ids (`info & 0xF`), mirrored from `common::skip_property_list`.
@@ -159,6 +160,9 @@ pub fn read_heightmap(
 
 /// Read one `UTexture` export and its closure into an `IrTexture`.
 pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Result<IrTexture> {
+    if Unrealfile::is_unrealfile(data) {
+        return crate::assets::ue1::unrealfile::read_texture(export, data);
+    }
     let mut r = export_reader(pkg, export, data)?;
     skip_state_frame(&mut r, export)?;
 

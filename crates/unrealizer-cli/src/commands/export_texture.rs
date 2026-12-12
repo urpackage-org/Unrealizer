@@ -324,10 +324,18 @@ fn resolve_export(package: &Package, object: &str) -> anyhow::Result<usize> {
             return Ok(index);
         }
     }
+    // One name can cover a Class, Mesh, Palette and Texture (1997 Unreal
+    // alphas): prefer the texture.
+    let named = |e: &unrealizer_core::package::ExportEntry| e.object_name == object;
     package
         .exports
         .iter()
-        .position(|e| e.object_name == object)
+        .position(|e| {
+            named(e)
+                && unrealizer_core::assets::common::export_class_name(package, e)
+                    .ends_with("Texture")
+        })
+        .or_else(|| package.exports.iter().position(named))
         .ok_or_else(|| {
             anyhow!("no export named {object:?} in this package (try `unrealizer list`)")
         })

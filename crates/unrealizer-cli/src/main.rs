@@ -268,7 +268,7 @@ enum Command {
     Script(ScriptCommand),
     /// Run an MCP (Model Context Protocol) stdio server for LLM and AI agent integrations
     Mcp(commands::mcp::McpArgs),
-    /// Verify a built UT2004 character package mathematically against stock UT2004
+    /// Verify a built UT2004 character package against stock UT2004 (still in testing)
     VerifyUt2004 {
         /// Built UT2004 character package (.ukx or .u)
         package: PathBuf,
@@ -317,7 +317,8 @@ enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
-    /// Port a character mathematically into UT2004 build sources (.psk/.psa/.tga/.uc/.upl)
+    /// Port a character into UT2004 build sources (.psk/.psa/.tga/.uc/.upl).
+    /// Still in testing: check each port in game before you share it
     PortUt2004 {
         /// Source character package (.u, .ukx, .gem, .upk, .xxx) or container (UC1 XBoxGame.umd)
         source: PathBuf,

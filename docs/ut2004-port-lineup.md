@@ -1,5 +1,7 @@
 # Unrealizer ports vs release packs
 
+> **Still in testing.** These numbers come from automated checks on a small set of characters. Ports can still have problems the checks don't catch.
+
 Each row is one porting-checklist item; status from `portcheck check`, one character per run.
 Measured items (scale, ground, weapons, vehicles, timing, team skins; same status is ranked by the measured gap to stock): port better 43, release better 0, same 17.
 

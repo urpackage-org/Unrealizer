@@ -25,7 +25,7 @@ use crate::scene::{AssetKind, Surface, ViewBone, ViewImage, ViewMaterial, ViewMe
 /// File extensions the content browser lists.
 pub const BROWSABLE_EXTENSIONS: &[&str] = &[
     // Unreal packages & archives
-    "u", "ukx", "usx", "utx", "uax", "umx", "unr", "ut2", "un2", "upk", "udk", "ut3", "xxx",
+    "u", "ucx", "ukx", "usx", "utx", "uax", "umx", "unr", "ut2", "un2", "upk", "udk", "ut3", "xxx",
     "uasset", "umap", "pak", "utoc", "uz", "uz2", "gem", // 3D
     "gltf", "glb", "3d", "mac", // Images
     "png", "tga", "jpg", "jpeg", "hdr", "exr", // Audio
@@ -165,7 +165,8 @@ fn header_family(path: &Path) -> Option<&'static str> {
 pub fn is_expandable_package(path: &Path) -> bool {
     matches!(
         extension(path).as_str(),
-        "u" | "ukx"
+        "u" | "ucx"
+            | "ukx"
             | "usx"
             | "utx"
             | "uax"

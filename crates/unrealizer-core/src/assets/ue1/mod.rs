@@ -12,6 +12,7 @@ pub mod eca;
 mod lod_mesh;
 pub mod loose_model;
 mod mesh;
+pub(crate) mod unrealfile;
 mod vertex_mesh;
 
 // UE1/UE2 share the `UTexture` reader (the format-code mapping and the

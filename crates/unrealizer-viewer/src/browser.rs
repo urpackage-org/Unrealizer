@@ -82,7 +82,7 @@ impl AssetFilter {
             AssetFilter::All => true,
             AssetFilter::Models => matches!(
                 ext.as_str(),
-                "ukx" | "usx" | "u" | "gltf" | "glb" | "psk" | "psa" | "gem" | "3d" | "mac"
+                "ukx" | "usx" | "u" | "ucx" | "gltf" | "glb" | "psk" | "psa" | "gem" | "3d" | "mac"
             ),
             AssetFilter::Maps => {
                 matches!(

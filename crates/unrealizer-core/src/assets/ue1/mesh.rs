@@ -530,8 +530,6 @@ fn is_early_1997_mesh(pkg: &Package) -> bool {
 /// u16 NumNotifys, f32 Rate`, a per-frame `FBox` array replaces the bounding
 /// box/sphere pair, and the `FMeshAnimNotify` array follows `Textures`.
 fn read_early_1997_mesh(r: &mut PkgReader<'_>, pkg: &Package) -> Result<MeshBase> {
-    use crate::ir::material::{PF_MASKED, PF_TRANSLUCENT, PF_TWO_SIDED};
-
     let vert_count = ensure_count(r.read_array_count()?, "verts")?;
     let mut verts = Vec::with_capacity(safe_vec_capacity(vert_count, r.remaining(), 4));
     for _ in 0..vert_count {
@@ -540,31 +538,7 @@ fn read_early_1997_mesh(r: &mut PkgReader<'_>, pkg: &Package) -> Result<MeshBase
     let tri_count = ensure_count(r.read_array_count()?, "tris")?;
     let mut tris = Vec::with_capacity(safe_vec_capacity(tri_count, r.remaining(), 16));
     for _ in 0..tri_count {
-        let i_vertex = [r.read_u16()?, r.read_u16()?, r.read_u16()?];
-        let tri_type = r.read_u8()?;
-        let _color = r.read_u8()?;
-        let mut uv = [[0u8; 2]; 3];
-        for corner in &mut uv {
-            *corner = [r.read_u8()?, r.read_u8()?];
-        }
-        let texture_index = i32::from(r.read_u8()?);
-        let _flags = r.read_u8()?;
-        if tri_type == 8 {
-            // `.3d` MTT_Placeholder: the invisible weapon-attachment triangle.
-            continue;
-        }
-        // EMeshTriFlags: 2 = MT_Transparent, 3 = MT_Masked (drawn two-sided).
-        let poly_flags = match tri_type {
-            2 => PF_TRANSLUCENT,
-            3 => PF_MASKED | PF_TWO_SIDED,
-            _ => 0,
-        };
-        tris.push(RawTri {
-            i_vertex,
-            uv,
-            poly_flags,
-            texture_index,
-        });
+        tris.extend(read_early_1997_tri(r)?);
     }
     let seq_count = ensure_count(r.read_array_count()?, "anim seqs")?;
     let mut anim_seqs = Vec::with_capacity(safe_vec_capacity(seq_count, r.remaining(), 13));
@@ -619,6 +593,38 @@ fn read_early_1997_mesh(r: &mut PkgReader<'_>, pkg: &Package) -> Result<MeshBase
         materials: Vec::new(),
         special_verts: 0,
     })
+}
+
+/// One 16-byte 1997 `FMeshTri` (0.86 Unrealfile and 0.88 `v35`), or `None`
+/// for the `.3d` weapon placeholder triangle.
+pub(super) fn read_early_1997_tri(r: &mut PkgReader<'_>) -> Result<Option<RawTri>> {
+    use crate::ir::material::{PF_MASKED, PF_TRANSLUCENT, PF_TWO_SIDED};
+
+    let i_vertex = [r.read_u16()?, r.read_u16()?, r.read_u16()?];
+    let tri_type = r.read_u8()?;
+    let _color = r.read_u8()?;
+    let mut uv = [[0u8; 2]; 3];
+    for corner in &mut uv {
+        *corner = [r.read_u8()?, r.read_u8()?];
+    }
+    let texture_index = i32::from(r.read_u8()?);
+    let _flags = r.read_u8()?;
+    if tri_type == 8 {
+        // `.3d` MTT_Placeholder: the invisible weapon-attachment triangle.
+        return Ok(None);
+    }
+    // EMeshTriFlags: 2 = MT_Transparent, 3 = MT_Masked (drawn two-sided).
+    let poly_flags = match tri_type {
+        2 => PF_TRANSLUCENT,
+        3 => PF_MASKED | PF_TWO_SIDED,
+        _ => 0,
+    };
+    Ok(Some(RawTri {
+        i_vertex,
+        uv,
+        poly_flags,
+        texture_index,
+    }))
 }
 
 /// Sign-extend the low `bits` of `val` into `i32`.

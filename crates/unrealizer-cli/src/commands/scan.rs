@@ -636,6 +636,7 @@ fn describe_ext(ext: &str, install: Option<Title>) -> Option<&'static str> {
                 "code / scripts"
             }
         }
+        "ucx" => "1997 Unreal alpha classes, characters and weapons",
         "upk" => "UE3 content",
         "xxx" => "UE3 console cooked packages",
         "uasset" => "UE4/UE5 assets",

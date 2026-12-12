@@ -1195,7 +1195,7 @@ Mesh-bearing pre-release packages on the NAS archive (`unpacked-installers/01-un
 | `v35` | 0.88 (1997-11-18) | `UnrealI.u` (257 Mesh), `Engine.u` (19) | new layout below; all read |
 | `v42` | 0.98 (1997-11-03), 0.99 beta (1998-02), `AUQA.u` (1997.05.16 "Unreal97" variant) | `UnrealI.u` (322), `AUQA.u` (1) | already read: retail `UMesh` layout |
 | `v45` | March 1998 dev build | `UnrealI.u` (329) | read after the state-frame fix below |
-| `Unrealfile` | 0.864v, 0.866q, 0.868z, 0.871d, 0.874d, 1997.05.16/05.22/06.26 | `Unreal.ucx`, `*.unr`, `Unreal.gfx` | not a `0x9E2A83C1` package; container unsupported |
+| `Unrealfile` | 0.864v, 0.866q, 0.871d, 0.874d, 1997.05.16/05.22/06.26 | `Unreal.ucx`, `*.unr`, `Unreal.gfx` | not a `0x9E2A83C1` package; read since the section below |
 
 - **`UObject` state frame (`v < 47`)**: Unreal v200 `UObject::Serialize` reads the
   `FStateFrame` when `(Flags & RF_HasStack) || Ar.Ver() < 47`, and below `v51` it is
@@ -1223,3 +1223,78 @@ Mesh-bearing pre-release packages on the NAS archive (`unpacked-installers/01-un
 - **Name collisions**: 0.88 packages give a Class, Mesh, Palette and Texture the same name
   (`Krall`, `BigMan1`). `Package::texture_by_name` now prefers an export whose class ends in
   `Texture`, so mesh skins resolve to the texture, not the palette or class.
+
+## 1997 alpha "Unrealfile" container: 0.864v to 0.874d, file versions 23 to 30 (2026-12-11)
+
+The May to September 1997 alpha builds save every package (`Unreal.ucx`, `Unreal.gfx`,
+`Unreal.tab`, `*.unr`, `*.utx`) in the pre-`0x9E2A83C1` "Unrealfile" container. Ground truth is
+the 0.86 engine source on the NAS (`Unreal Sources/Full_0.86_7-1997_nested/Src`: `Inc/UnLinker.h`
+`FUnrealfileSummary` and `ULinkerLoad`, `Engine/UnObj.cpp` `UObjectBase <<`, `Inc/UnName.h`
+`FNameEntry <<`, `Inc/UnMesh.h`, `Inc/UnObj.h` `UTexture`/`UPalette`); that tree is file version
+23. The other 0.86-era trees (`Full_0.86b`, `[v0.86x]`, `[v0.867]`, the 05.22 `src_pass` zip)
+extracted with zero-byte headers, so versions 25, 27 and 30 were worked out from the sample
+bytes. Reader: `package/unrealfile.rs` (container, hooked into `Package::parse`) and
+`assets/ue1/unrealfile.rs` (`Mesh`, `Texture`).
+
+**Container** (little-endian, no compact indices):
+
+| Part | Layout |
+|---|---|
+| Summary | `char Tag[32]` = `"Unrealfile\x1A"` NUL-padded, `i32 Version`, `i32 NumObjects`, `i32 NumNames`, `u32 NamesOffset`, `u32 ObjectsOffset`, `u32 NumDependencies`, then that many NUL-terminated file names (always 0 in the samples) |
+| Name entry | NUL-terminated string (max 32), `u32 Flags` |
+| Object entry | `u16 Name`, `u16 Package` (**version >= 25 only**: the object's package, e.g. `UnGame`), `u16 Class`, `u32 Flags`, `u32 HeaderOffset`; if `HeaderOffset != 0`: `u32 CRC` (0 from v25), `u32 DataOffset`, `u32 HeaderSize`, `u32 DataSize`; if the class is `Class`: 14 more bytes (`u32 ParentClass`, `u16 PackageName`, `u32 ClassFlags`, `u32 ResThisHeaderSize`) |
+
+- A name reference is a `u16` (0 = None, else index + 1). An object reference is a `u32`
+  (0 = null, else index + 1) into the one object table.
+- There is no separate import table: an entry with `HeaderOffset == 0` is an import, found by
+  name and class in an already loaded file. Only 0.874d `UnRender.ucx`, `UnRenTab.ucx` and
+  `SBase.utx` have any; every other sample (maps included) carries its own copy of each class,
+  mesh and texture it uses.
+- The class is stored by name, not by reference.
+- Every object is two byte ranges: a **header** (`SerializeHeader`: execution stack, then the
+  class's scalar fields and object references) and **data** (`SerializeData`: the element array
+  of a `UDatabase` class). They are not adjacent; a database's data usually sits just before
+  its header. The object table is the last thing in the file and ends exactly at EOF in all 75
+  samples.
+- `Package` mapping: exports are the non-import objects in file order (`serial_offset` =
+  header offset, `serial_size` = header + data size); each distinct class name becomes a
+  synthetic `Class` import so `export_class_name` works; `header.tag` is `"Unre"`, generation
+  UE1, `header.version` the file version. Object readers re-parse the table from the raw bytes
+  (`Unrealfile::parse`) to get the header/data split.
+
+**Object headers grew between builds without a reliable version bump** (0.874d ships a `v25`
+`SBase.utx` with the `v27`/`v30` headers), so the readers pick the layout by header size and
+read fields from the end of the header, where the order never changed:
+
+| Build | File version | `UDatabase` header | `Mesh` header | `Texture` header |
+|---|---|---|---|---|
+| 0.864v, 0.866q, 05.16/05.22/06.26 alphas | 23 | 24: stack 16 (`u32 Link.Class`, `u32 Script`, `u64 ProbeMask`), `i32 Num`, `i32 Max` | 143 | 138 |
+| July 1997 0.86 source layout (`FIN1.unr` in the 05.16 folder's `other variants`) | 23 | 24 | 149 | 154 |
+| 0.871d | 25 | 26: 18-byte stack, `Num`, `Max` | 151 | 164 |
+| 0.874d | 25, 27, 30 | 36: `Num`, `Max`, 8 zero, `ProbeMask`, `Num`, `Max`, 4 zero | 169 | 183 |
+
+- **`Mesh` header tail** (86 bytes in the 143-byte header, else 92): eight object refs `Verts` (`MeshVerts`),
+  `Tris` (`MeshTris`), `AnimSeqs` (`MeshAnimSeqs`), `Connects`, `Bounds`, `VertLinks`,
+  `Textures` (`Array` of 16 refs), `Notifys`; then `i32 FrameVerts`, `i32 AnimFrames`,
+  `u32 AndFlags`, `u32 OrFlags`, `FVector Scale`, `FVector Origin`, `FRotation RotOrigin`
+  (**3 x `u16` in the 143-byte header, 3 x `i32` in all later ones**), `i32 CurPoly`, `i32 CurVertex`. Before the tail:
+  the stack and `UPrimitive`'s `FBoundingBox` (`Min`, `Max`, `u8 IsValid`) plus a 16-byte sphere.
+- **Database records** are the same in every build and the same as the arrays 0.88 (`v35`)
+  inlines: `MeshVerts` `u32` (X11/Y11/Z10), `MeshTris` 16 bytes, `MeshAnimSeqs` 14 bytes
+  (`u16 Name, u16 StartFrame, u16 NumFrames, u16 StartNotify, u16 NumNotifys, f32 Rate`),
+  `MeshVertConnects` 8, `Bounds` 25, `MeshAnimNotifys` 6 (`f32 Time, u16 Function`),
+  `Palette` 4 (`R, G, B, RemapIndex`). The element count is `DataSize / record size`.
+- **`Texture` header tail** (78 bytes): `u8 UBits, u8 VBits, i32 USize, i32 VSize,
+  i32 ColorBytes` (0 in v23/0.871d, 1 in 0.874d; always 8-bit indices), `u32 CameraCaps`,
+  `FColor MipZero, MinColor, MaxColor`, `u32 MipOffset[12]`. The `Palette` ref is at byte 24
+  (138-byte header, right after `Num, Max`), 40 (154), 42 (164) or 48 (183), after the four
+  sub-texture refs (`BumpMap, DetailTexture, MacroTexture, AnimNext`) the later layouts added.
+- **Mips share one data block.** `MipOffset[i]` is the byte offset of mip `i`
+  (`max(USize >> i, 1) x max(VSize >> i, 1)`). v23 and 0.874d store the smallest mip first
+  (mip 0 last); 0.871d stores mip 0 first. v23 ends at 1x1 and marks unused slots `0xFFFFFFFF`;
+  later builds always fill 12 slots, repeating 1x1.
+
+**Skins**: `UMesh::GetTexture(Count, Owner)` returns the actor's `Skin` for slot 0 and
+`Textures[Count]` otherwise, so creature skins sit in slot 1 and a few stray slot-0 triangles
+(1 of 497 on Krall, 2 of 676 on the Skaarj) have no texture of their own.
+

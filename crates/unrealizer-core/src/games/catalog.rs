@@ -721,6 +721,9 @@ pub fn sniff_bytes(head: &[u8], tail: &[u8], path: &Path) -> FileKind {
     if head.starts_with(b"LGEM") {
         return FileKind::Golem;
     }
+    if crate::package::unrealfile::Unrealfile::is_unrealfile(head) {
+        return FileKind::Package;
+    }
     if crate::codecs::texture::pvr::is_pvr(head) {
         return FileKind::Pvr;
     }

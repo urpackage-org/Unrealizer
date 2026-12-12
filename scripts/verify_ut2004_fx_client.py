@@ -680,6 +680,396 @@ __TARGETS__
 '''
 
 
+WALK_PROBE = r'''class UnrealizerFxProbe extends Mutator;
+
+// Real movement, not clips: every pawn has a controller and walking physics
+// and is pushed the same way each frame, so the engine picks and blends the
+// animations itself (movement set, turning, torso twist, aim pitch). Each
+// pawn is put back on its spot every frame (a treadmill).
+var array<string> Targets;
+var int GibParity, Views, Hold;
+var array<xPawn> Row;
+var array<AIController> Ctl;
+var array<vector> Spot;
+var PlayerController PC;
+var int Step, Cur, Pass;
+var vector Fwd, Rt, Mid;
+var float PhaseStart;
+var bool bFree;
+var array<string> Phases;
+struct Acc
+{
+    var float HdF, HdR, HdZ, SRoll;
+    var float N, HC, HS, SC, SS, Slide, SlideN, SwayLo, SwayHi, RollLo, RollHi, SRollLo, SRollHi, BobLo, BobHi, HeadLo, HeadHi, Pitch;
+    var int Steps, Low;
+    var vector LastL, LastR;
+    var bool bHave;
+};
+var array<Acc> M;
+
+function PostBeginPlay()
+{
+    Super.PostBeginPlay();
+    SetTimer(3.0, false);
+}
+
+function bool Stage(vector N, vector D)
+{
+    local int i;
+    local vector S, R, Cam, HL, HN;
+    R = vect(0, 0, 1) cross D;
+    Cam = N + D * 330 + vect(0, 0, 10);
+    if (!FastTrace(Cam, N))
+        return false;
+    for (i = 0; i < Targets.Length; i++)
+    {
+        S = N + R * (95.0 * (i - (Targets.Length - 1) * 0.5));
+        if (!FastTrace(S, N) || !FastTrace(S, Cam) || !FastTrace(S + D * 60, S) || !FastTrace(S - D * 60, S))
+            return false;
+        if (Trace(HL, HN, S - vect(0, 0, 120), S, false) == None || Abs((S.Z - HL.Z) - (N.Z - GroundZ(N))) > 10 || HN.Z < 0.97)
+            return false;
+    }
+    return true;
+}
+
+function float GroundZ(vector N)
+{
+    local vector HL, HN;
+    if (Trace(HL, HN, N - vect(0, 0, 200), N, false) == None)
+        return N.Z - 9999;
+    return HL.Z;
+}
+
+function Face()
+{
+    local rotator R;
+    local int i;
+    R = rotator(Fwd);
+    if (Pass == 1)
+        R = rotator(Rt);
+    for (i = 0; i < Row.Length; i++)
+        if (Ctl[i] != None)
+        {
+            Ctl[i].SetRotation(R);
+            Ctl[i].FocalPoint = Row[i].Location + vector(R) * 5000;
+            Ctl[i].Focus = None;
+            Row[i].SetRotation(R);
+        }
+}
+
+function Tick(float dt)
+{
+    local int i;
+    local string Ph;
+    local vector Dir, F, R;
+    local rotator Rot;
+    local float T, Speed;
+    if (Step < 2 || Cur >= Phases.Length)
+        return;
+    Ph = Phases[Cur];
+    T = Level.TimeSeconds - PhaseStart;
+    Rot = rotator(Fwd);
+    if (Pass == 1)
+        Rot = rotator(Rt);
+    if (Ph == "TurnLeft")
+        Rot.Yaw -= int(T * 16384);
+    else if (Ph == "TurnRight")
+        Rot.Yaw += int(T * 16384);
+    F = vector(Rot);
+    R = vect(0, 0, 1) cross F;
+    Speed = 440;
+    if (Left(Ph, 3) == "Run") Dir = F;
+    if (Ph == "RunBack") Dir = -F;
+    else if (Ph == "RunLeft") Dir = -R;
+    else if (Ph == "RunRight") Dir = R;
+    else if (Ph == "RunForwardLeft") Dir = Normal(F - R);
+    else if (Ph == "WalkForward" || Ph == "CrouchForward") Dir = F;
+    else if (Ph == "WalkLeft") Dir = -R;
+    for (i = 0; i < Row.Length; i++)
+    {
+        if (Row[i] == None || Ctl[i] == None)
+            continue;
+        Ctl[i].SetRotation(Rot);
+        Ctl[i].FocalPoint = Row[i].Location + F * 5000;
+        Row[i].SetWalking(Left(Ph, 4) == "Walk");
+        Row[i].ShouldCrouch(Left(Ph, 6) == "Crouch");
+        if (Ph == "AimUp")
+            Row[i].SetViewPitch(Min(int(T * 6000), 12000));
+        else if (Ph == "AimDown")
+            Row[i].SetViewPitch(-Min(int(T * 6000), 12000));
+        else
+            Row[i].SetViewPitch(0);
+        if (Left(Ph, 5) == "Twist" || Left(Ph, 4) == "Look")
+        {
+            // The engine's own chest twist and aim pitch, asked for directly.
+            Row[i].bPhysicsAnimUpdate = false;
+            if (Ph == "TwistRight") Row[i].SetTwistLook(8000, 0);
+            else if (Ph == "TwistLeft") Row[i].SetTwistLook(-8000, 0);
+            else if (Ph == "LookUp") Row[i].SetTwistLook(0, 8000);
+            else if (Ph == "LookDown") Row[i].SetTwistLook(0, -8000);
+            else Row[i].SetTwistLook(0, 0);
+        }
+        else if (!Row[i].bPhysicsAnimUpdate)
+        {
+            Row[i].SetTwistLook(0, 0);
+            Row[i].bPhysicsAnimUpdate = true;
+        }
+        Row[i].Acceleration = Dir * Row[i].AccelRate;
+        if (Dir != vect(0, 0, 0) && Row[i].Physics == PHYS_Walking)
+        {
+            Speed = Row[i].GroundSpeed;
+            if (Row[i].bIsWalking) Speed *= Row[i].WalkingPct;
+            if (Row[i].bIsCrouched) Speed *= Row[i].CrouchedPct;
+            Row[i].Velocity = Dir * Speed;
+        }
+        if (T > 0.6)
+            Measure(i, dt, F, R, Row[i].Velocity);
+        if (!bFree || Row[i].Physics == PHYS_Walking)
+            if (VSize(Row[i].Location - Spot[i]) > 6 && Row[i].Physics == PHYS_Walking)
+                Row[i].SetLocation(Spot[i] + vect(0, 0, 1) * (Row[i].Location.Z - Spot[i].Z));
+    }
+}
+
+// Measured on the live pawn every frame of a move, in the pawn's own frame
+// (F = where it looks, R = its right): where hips and shoulders point, how
+// much the hips sway side to side and roll, how much the body bobs, how many
+// steps it takes and how far the standing foot slides over the ground.
+function Measure(int i, float dt, vector F, vector R, vector Vel)
+{
+    local xPawn P;
+    local vector LT, RT, LS, RS, LF, RF, D, Mid, V, Hd;
+    local float Roll, Sway, Bob, Side;
+    P = Row[i];
+    LT = P.GetBoneCoords('lthigh').Origin - P.Location;
+    RT = P.GetBoneCoords('rthigh').Origin - P.Location;
+    LS = P.GetBoneCoords('lshoulder').Origin - P.Location;
+    RS = P.GetBoneCoords('rshoulder').Origin - P.Location;
+    LF = P.GetBoneCoords('lfoot').Origin - P.Location;
+    RF = P.GetBoneCoords('rfoot').Origin - P.Location;
+    Hd = P.GetBoneCoords('head').Origin - P.Location;
+    M[i].N += 1;
+    D = Normal((RT - LT) * vect(1, 1, 0));
+    M[i].HC += D dot R;
+    M[i].HS -= D dot F;
+    Roll = Atan(RT.Z - LT.Z, VSize((RT - LT) * vect(1, 1, 0))) * 57.3;
+    D = Normal((RS - LS) * vect(1, 1, 0));
+    M[i].SC += D dot R;
+    M[i].SS -= D dot F;
+    Mid = (LT + RT) * 0.5;
+    Sway = Mid dot R;
+    Bob = Mid.Z;
+    Side = Hd dot R;
+    M[i].HdF += Hd dot F;
+    M[i].HdR += Side;
+    M[i].HdZ += Hd.Z;
+    M[i].SRoll += Atan(RS.Z - LS.Z, VSize((RS - LS) * vect(1, 1, 0))) * 57.3;
+    if (M[i].N == 1)
+    {
+        M[i].SwayLo = Sway; M[i].SwayHi = Sway; M[i].RollLo = Roll; M[i].RollHi = Roll;
+        M[i].BobLo = Bob; M[i].BobHi = Bob; M[i].HeadLo = Side; M[i].HeadHi = Side;
+    }
+    M[i].SwayLo = FMin(M[i].SwayLo, Sway); M[i].SwayHi = FMax(M[i].SwayHi, Sway);
+    M[i].RollLo = FMin(M[i].RollLo, Roll); M[i].RollHi = FMax(M[i].RollHi, Roll);
+    M[i].BobLo = FMin(M[i].BobLo, Bob); M[i].BobHi = FMax(M[i].BobHi, Bob);
+    M[i].HeadLo = FMin(M[i].HeadLo, Side); M[i].HeadHi = FMax(M[i].HeadHi, Side);
+    if (M[i].Low == 0 && RF.Z < LF.Z - 2)
+    {
+        M[i].Low = 1;
+        M[i].Steps++;
+    }
+    else if (M[i].Low == 1 && LF.Z < RF.Z - 2)
+    {
+        M[i].Low = 0;
+        M[i].Steps++;
+    }
+    if (M[i].bHave && dt > 0)
+    {
+        if (M[i].Low == 1)
+            V = (RF - M[i].LastR) / dt;
+        else
+            V = (LF - M[i].LastL) / dt;
+        V.Z = 0;
+        // A planted foot goes back under the body as fast as the body goes forward.
+        M[i].Slide += VSize(V + Vel);
+        M[i].SlideN += 1;
+    }
+    M[i].LastL = LF;
+    M[i].LastR = RF;
+    M[i].bHave = true;
+}
+
+function Sample(string Ph)
+{
+    local int i;
+    local name A;
+    local float Fr, Ra, T;
+    local Acc Z;
+    T = Level.TimeSeconds - PhaseStart - 0.6;
+    for (i = 0; i < Row.Length; i++)
+    {
+        if (Row[i] == None)
+            continue;
+        Row[i].GetAnimParams(0, A, Fr, Ra);
+        Log("[UFX] POSE pass=" $ Pass $ " " $ Ph $ " who=" $ Targets[i] $ " anim=" $ A $ " rate=" $ Ra
+            $ " hips=" $ int(Atan(M[i].HS, M[i].HC) * 57.3) $ " shoulders=" $ int(Atan(M[i].SS, M[i].SC) * 57.3)
+            $ " sway=" $ (M[i].SwayHi - M[i].SwayLo) $ " roll=" $ (M[i].RollHi - M[i].RollLo)
+            $ " bob=" $ (M[i].BobHi - M[i].BobLo) $ " headside=" $ (M[i].HeadHi - M[i].HeadLo)
+            $ " steps=" $ (M[i].Steps / FMax(T, 0.1)) $ " slide=" $ (M[i].Slide / FMax(M[i].SlideN, 1))
+            $ " sroll=" $ (M[i].SRoll / FMax(M[i].N, 1)) $ " head=" $ int(M[i].HdF / FMax(M[i].N, 1)) $ "," $ int(M[i].HdR / FMax(M[i].N, 1)) $ "," $ int(M[i].HdZ / FMax(M[i].N, 1))
+            $ " speed=" $ int(VSize(Row[i].Velocity)) $ " phys=" $ Row[i].Physics);
+        M[i] = Z;
+    }
+}
+
+function Begin(string Ph)
+{
+    local int i;
+    bFree = (Ph == "Jump" || Left(Ph, 5) == "Dodge" || Ph == "DoubleJump");
+    for (i = 0; i < Row.Length; i++)
+    {
+        if (Row[i] == None)
+            continue;
+        if (Row[i].Physics == PHYS_Walking)
+            Row[i].SetLocation(Spot[i]);
+        if (Ph == "Jump" || Ph == "DoubleJump")
+            Row[i].DoJump(false);
+        else if (Ph == "DodgeLeft")
+            Row[i].Dodge(DCLICK_Left);
+        else if (Ph == "DodgeForward")
+            Row[i].Dodge(DCLICK_Forward);
+        else if (Ph == "Fire")
+            Row[i].StartFiring(false, true);
+        if (Ph != "Fire")
+            Row[i].StopFiring();
+        if (Left(Ph, 5) == "Twist" || Left(Ph, 4) == "Look")
+            Row[i].LoopAnim('Idle_Rifle', 1.0, 0.1);
+        if (Ph == "Hit")
+            Row[i].PlayDirectionalHit(Row[i].Location + Fwd * 50);
+    }
+}
+
+function Timer()
+{
+    local array<xUtil.PlayerRecord> Recs;
+    local xPawn P;
+    local int i, j, y;
+    local NavigationPoint N;
+    local rotator Try;
+    local bool bFound;
+    local Actor Gun;
+
+    if (Step == 0)
+    {
+        PC = Level.GetLocalPlayerController();
+        if (PC == None)
+        {
+            SetTimer(1.0, false);
+            return;
+        }
+        PC.bCollideWorld = false;
+        PC.SetCollision(false, false, false);
+        for (N = Level.NavigationPointList; N != None && !bFound; N = N.NextNavigationPoint)
+            for (y = 0; y < 65536 && !bFound && N.IsA('PathNode'); y += 8192)
+            {
+                Try.Yaw = y;
+                if (Stage(N.Location, vector(Try)))
+                {
+                    bFound = true;
+                    Mid = N.Location;
+                    Fwd = vector(Try);
+                }
+            }
+        if (!bFound)
+        {
+            Log("[UFX] NOSPACE");
+            Log("[UFX] DONE");
+            PC.ConsoleCommand("exit");
+            return;
+        }
+        Rt = vect(0, 0, 1) cross Fwd;
+        Log("[UFX] STAGE mid=" $ Mid);
+        PC.SetLocation(Mid + Fwd * 330 + vect(0, 0, 10));
+        PC.SetRotation(rotator(-Fwd));
+        PC.ClientSetRotation(rotator(-Fwd));
+        PC.DefaultFOV = 15 + 14 * Targets.Length;
+        PC.DesiredFOV = PC.DefaultFOV;
+        PC.FOVAngle = PC.DefaultFOV;
+        class'xUtil'.static.GetPlayerList(Recs);
+        for (i = 0; i < Targets.Length; i++)
+        {
+            P = None;
+            Ctl[i] = None;
+            for (j = 0; j < Recs.Length; j++)
+                if (Recs[j].DefaultName ~= Targets[i])
+                {
+                    P = Spawn(class'xPawn',,, Mid + Rt * (95.0 * (i - (Targets.Length - 1) * 0.5)), rotator(Fwd));
+                    if (P != None)
+                    {
+                        P.Setup(Recs[j], true);
+                        P.SetCollision(true, false, false);
+                        Ctl[i] = Spawn(class'AIController');
+                        Ctl[i].Possess(P);
+                        P.Controller = Ctl[i];
+                        P.SetMovementPhysics();
+                        if (P.Physics == PHYS_None)
+                            P.SetPhysics(PHYS_Falling);
+                        Gun = Spawn(class'XWeapons.AssaultAttachment', P);
+                        if (Gun != None)
+                            P.AttachToBone(Gun, 'righthand');
+                    }
+                    break;
+                }
+            Row[i] = P;
+            Log("[UFX] SPAWN who=" $ Targets[i] $ " ok=" $ (P != None));
+        }
+        Step = 1;
+        SetTimer(2.5, false);
+        return;
+    }
+    if (Step == 1)
+    {
+        for (i = 0; i < Row.Length; i++)
+            if (Row[i] != None)
+            {
+                Spot[i] = Row[i].Location;
+                Log("[UFX] LANDED who=" $ Targets[i] $ " phys=" $ Row[i].Physics $ " ctl=" $ Row[i].Controller);
+            }
+        M.Length = Row.Length;
+        Step = 2;
+        Cur = -1;
+    }
+    if (Cur >= 0 && Cur < Phases.Length)
+        Sample(Phases[Cur]);
+    Cur++;
+    if (Cur >= Phases.Length)
+    {
+        Pass++;
+        Cur = 0;
+        if (Pass >= 2)
+        {
+            Step = 3;
+            Log("[UFX] DONE");
+            PC.ConsoleCommand("exit");
+            return;
+        }
+    }
+    PhaseStart = Level.TimeSeconds;
+    Begin(Phases[Cur]);
+    PC.ClientMessage(Phases[Cur]);
+    for (i = 0; i < Row.Length; i++)
+        if (Row[i] != None)
+            Log("[UFX] PHASE pass=" $ Pass $ " " $ Phases[Cur] $ " who=" $ Targets[i] $ " phys=" $ Row[i].Physics);
+    SetTimer(2.6, false);
+}
+
+defaultproperties
+{
+__PHASES__
+__TARGETS__
+}
+'''
+
+
 def link_tree(src: Path, dst: Path) -> None:
     dst.mkdir(parents=True, exist_ok=True)
     if not src.is_dir():
@@ -773,7 +1163,7 @@ def build_win_sandbox() -> None:
         link_tree(MATRIX_SB / d, WIN_SB / d)
 
 
-def run_win_client(disp: str, timeout_s: int, opts: str) -> str:
+def run_win_client(disp: str, timeout_s: int, opts: str, record: Path | None = None, level: str = MAP) -> str:
     sys_dir = WIN_SB / "System"
     shots = WIN_SB / "ScreenShots"
     shutil.rmtree(shots, ignore_errors=True)
@@ -788,12 +1178,24 @@ def run_win_client(disp: str, timeout_s: int, opts: str) -> str:
                                 start_new_session=True)
     try:
         end = time.time() + timeout_s
+        rec = None
         while time.time() < end and proc.poll() is None:
-            if log.is_file() and "[UFX] DONE" in log.read_text(errors="replace"):
+            text = log.read_text(errors="replace") if log.is_file() else ""
+            if record and rec is None and "[UFX] STAGE" in text:
+                rec = subprocess.Popen(["ffmpeg", "-loglevel", "error", "-y", "-f", "x11grab", "-framerate", "30",
+                                        "-video_size", "1280x720", "-i", disp, "-c:v", "libx264", "-preset",
+                                        "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", str(record)],
+                                       stdin=subprocess.PIPE)
+            if "[UFX] DONE" in text:
                 time.sleep(2)
                 break
             time.sleep(1)
     finally:
+        if rec is not None:
+            try:
+                rec.communicate(b"q", timeout=20)
+            except Exception:
+                rec.kill()
         if proc.poll() is None:
             os.killpg(proc.pid, 15)
             try:
@@ -881,6 +1283,13 @@ def main() -> int:
     ap.add_argument("--lineup", type=Path, metavar="NAMES_TXT",
                     help="instead: stock Natron and Sphinx beside the ports, all playing each animation "
                          "named in NAMES_TXT (one per line; stock's own set is kept), filmed to <out>/lineup.mp4")
+    ap.add_argument("--phases", default="Stand,RunForward,RunBack,RunLeft,RunRight,RunForwardLeft,WalkForward,"
+                    "WalkLeft,CrouchForward,TurnLeft,TurnRight,TwistNone,TwistLeft,TwistRight,LookUp,LookDown,Fire,"
+                    "Jump,DodgeLeft,DodgeForward,Hit", help="the moves --walk goes through, in order")
+    ap.add_argument("--walk", action="store_true",
+                    help="instead: stock Natron beside the named ports, all really moving (controller, walking "
+                         "physics, on a treadmill): run, strafe, walk, crouch, turn, aim, fire, jump, dodge; "
+                         "filmed from the front then the side to <out>/lineup.mp4")
     ap.add_argument("--record", type=int, default=0, metavar="SECONDS",
                     help="with --bots: film the match to <out>/match.mp4, holding the camera SECONDS on each bot")
     ap.add_argument("--windows", action="store_true",
@@ -897,7 +1306,12 @@ def main() -> int:
     build_run_sandbox()
     if a.windows:
         build_win_sandbox()
-    if a.lineup:
+    if a.walk:
+        names = ["Natron"] + names
+        phases = a.phases.split(",")
+        compile_probe(names, 0, 2, WALK_PROBE.replace("__PHASES__", "\n".join(
+            f'    Phases({i})="{n}"' for i, n in enumerate(phases))))
+    elif a.lineup:
         anims = [l.strip() for l in a.lineup.read_text().splitlines() if l.strip()]
         names = ["Natron", "Sphinx"] + names
         src = LINEUP_PROBE.replace("__TARGETS__", "\n".join(
@@ -911,7 +1325,11 @@ def main() -> int:
     try:
         bot_opts = ("?Game=XGame.xTeamGame?SpectatorOnly=1?NumBots=0?MinPlayers=0"
                     "?bAutoNumBots=false?GoalScore=0?TimeLimit=0")
-        if a.lineup:
+        if a.walk and a.windows:
+            a.out.mkdir(parents=True, exist_ok=True)
+            log = run_win_client(disp, 900, "?Game=XGame.xDeathMatch?NumBots=0?MinPlayers=0?bAutoNumBots=false?SpectatorOnly=1",
+                                 a.out / "lineup.mp4", "CTF-FaceClassic")
+        elif a.lineup or a.walk:
             a.out.mkdir(parents=True, exist_ok=True)
             log = run_client(disp, 1800, "?Game=XGame.xDeathMatch?NumBots=0?MinPlayers=0?bAutoNumBots=false?SpectatorOnly=1",
                              a.out / "lineup.mp4", start_tag="", level="CTF-FaceClassic")

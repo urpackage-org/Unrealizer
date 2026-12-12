@@ -1155,3 +1155,30 @@ Test tooling:
 
 - `scripts/verify_ut2004_fx_client.py --lineup ANIMS.txt --names A,B,...` stands stock Natron and Sphinx beside the named ports in open air on `CTF-FaceClassic`, loops each listed animation on all of them (2.4 s each, name on screen), three passes (front, side, top-down), and films it to `lineup.mp4`. The local player is a spectator (a pawn falls or gets shot). The client log is block-buffered, so the probe quits the game itself when done.
 - `--bots N --record SECONDS` films a bot match, holding the camera on each bot.
+
+## Unreal II ports in real movement (2026-12-12, in progress)
+
+Clip checks on standing pawns passed while the game looked wrong. A live
+test (`verify_ut2004_fx_client.py --walk`) spawns stock Natron beside the
+ports as real pawns (AIController, PHYS_Walking, treadmill) and logs bone
+sockets every frame. What it showed on build 4:
+
+- Neban (`NeBan *` bones) and Aida (`Aida2` root) keep no `Bip01`,
+  `Bip01 Head`, `Bip01 Spine1/2` names, so xPawn's `SetTwistLook` and head
+  turn do nothing: the upper body never twists or aims (stiff).
+- Heavy armour and Skaarj (renamed to Bip01) twist the right way but bend
+  the wrong way for aim pitch (look up leans the shoulders down): their
+  spine bones' local axes differ from the stock biped's, and UT2004 turns
+  those bones in bone-local space.
+- Neban's hips and shoulders sit about 90 degrees off stock in every move;
+  its source has no forward run, so the gait facing solve never runs and the
+  idle snap rounds to no turn.
+- Heavy armour's body runs turned 60-75 degrees from stock in RunF/RunL/RunR.
+- The "unfit clip" rule swapped most Unreal II run, walk and crouch clips
+  for stock UT2004 clips; the owner wants Unreal II's own motion 1:1.
+- Unreal II picks walk/run clips by speed from `WalkingAnims[i].MinSpeed`
+  (`AnimationControllerBase.GetWalkingAnimType`, U2.u) and plays them
+  through the Golem agent (`MeshAgent*` natives); slot names in GlmLib.dll:
+  SlotRunFrwd=RunFrwd, SlotRunBack=RunBack_Fr, SlotRunLeft/Rght=RunLeft/Rght_Fr,
+  SlotWalkFrwd=WalkFrwd_Fr, SlotCrouchMove=DuckWalk_Fr, SlotTurn=Turn_Fr,
+  SlotAimUp/Dn=AimUp_Fr/AimDn_Fr.

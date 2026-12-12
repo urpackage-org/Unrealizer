@@ -1,5 +1,7 @@
 # MCP server for AI assistants (`unrealizer mcp`)
 
+> **In testing.** This works on the files we've tried, but it hasn't been confirmed perfect. Check the results before you rely on them, and please [report problems](https://github.com/urpackage-org/Unrealizer/issues).
+
 Unrealizer ships a built-in Model Context Protocol (**MCP**) server over stdio so Claude Desktop, Claude Code, Cursor, VS Code, Gemini CLI, and other MCP clients can inspect Unreal packages, convert assets, mix characters and weapons, build `.t3d` + glTF maps, prepare 3D prints, and view rendered PNG previews directly.
 
 No extra Python or Node runtime is needed — the server runs inside the single `unrealizer` executable.

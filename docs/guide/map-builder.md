@@ -1,5 +1,7 @@
 # Map Builder
 
+> **In testing.** This works on the files we've tried, but it hasn't been confirmed perfect. Check the results before you rely on them, and please [report problems](https://github.com/urpackage-org/Unrealizer/issues).
+
 The Map Builder lays out a playable map for **UT99** or **UT2004** without learning UnrealEd first. You carve rooms, add pillars, ramps and stairs, drop in meshes or whole chunks of maps from any game Unrealizer reads, and place player starts, pickups and lights. It exports an UnrealEd `.t3d` file that the game's own editor imports and builds into a real map, plus a glTF scene for Blender or UE5.
 
 ![The starter map in the Map Builder](img/20-map-builder.png)

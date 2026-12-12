@@ -4,6 +4,8 @@ Unrealizer can port characters from **UT99 / UE1**, **Unreal Championship 1 (UC1
 
 You supply your own legally owned game files ([LEGAL.md](../LEGAL.md)).
 
+> **Still in testing.** Character porting works, but it isn't perfect yet. Check each port in game before you share it, and please report anything that looks wrong.
+
 ---
 
 ## Quick examples

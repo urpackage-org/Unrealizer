@@ -1,5 +1,7 @@
 # Movie mode
 
+> **New and in testing.** This is a recent feature and it isn't perfect yet. Check the results before you rely on them, and please [report problems](https://github.com/urpackage-org/Unrealizer/issues).
+
 Unrealizer can film videos with the same renderer as Photo mode: a map's own
 cutscenes, a character turntable, or camera shots you set up yourself.
 

@@ -1,5 +1,7 @@
 # 3D printing
 
+> **In testing.** This works on the files we've tried, but it hasn't been confirmed perfect. Check the results before you rely on them, and please [report problems](https://github.com/urpackage-org/Unrealizer/issues).
+
 Unrealizer can turn any character, weapon, static mesh, map or mixed
 character into a file your slicer accepts: **3MF** (colour, every part in one
 file), **STL** (any slicer) or **OBJ** (+ MTL + PNG textures).

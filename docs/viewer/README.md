@@ -1,5 +1,7 @@
 # Unrealizer viewer
 
+> **In testing.** This works on the files we've tried, but it hasn't been confirmed perfect. Check the results before you rely on them, and please [report problems](https://github.com/urpackage-org/Unrealizer/issues).
+
 `crates/unrealizer-viewer` is a 3D asset viewer with an Unreal Engine 5
 editor look: Content Browser on the left, Welcome Home screen and 3D viewport
 in the middle, Details and builders on the right, and a collapsible Activity Log

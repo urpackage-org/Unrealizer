@@ -103,6 +103,8 @@ it holds no game content. Details: [docs/recipes](recipes/README.md) and
 
 ## 6. Port a character into UT2004
 
+> **Still in testing.** Character porting works, but it isn't perfect yet. Check each port in game before you share it, and please report anything that looks wrong.
+
 Port a character from UT99, UC1, UC2, Unreal II, or UT3 with automatic height, floor, facing, vehicle-seat, and animation calibration:
 
 ```

@@ -424,7 +424,7 @@ pub fn list_tools() -> Value {
         ),
         tool_def(
             "unrealizer_port_ut2004",
-            "Port a character from UT99/UE1, UC1, UC2, Unreal II (.gem), or UT3 (.upk/.xxx) mathematically into calibrated UT2004 build sources (.psk/.psa/.tga/.uc/.upl) with proof report.",
+            "Port a character from UT99/UE1, UC1, UC2, Unreal II (.gem), or UT3 (.upk/.xxx) mathematically into calibrated UT2004 build sources (.psk/.psa/.tga/.uc/.upl) with proof report. Still in testing and not perfect: tell the user to check the port in game.",
             json!({
                 "source": { "type": "string", "description": "Path to source character package (.u, .ukx, .gem, .upk, .xxx) or UC1 XBoxGame.umd." },
                 "from": { "type": "string", "enum": ["auto", "ut99", "ue1", "uc1", "uc2", "unreal2", "u2", "ut3"], "description": "Optional source game adapter override (default auto)." },

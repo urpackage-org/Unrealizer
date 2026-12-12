@@ -1,5 +1,7 @@
 # Moving to Unreal Editor
 
+> **In testing.** This works on the files we've tried, but it hasn't been confirmed perfect. Check the results before you rely on them, and please [report problems](https://github.com/urpackage-org/Unrealizer/issues).
+
 Unrealizer is a first step. Once you've looked at a game's files, mixed a character or laid out a map, the next step is the editor the game itself was built with: UnrealEd for UT99, UT2004 and UT3, and the Unreal Editor for UE5. This page shows how to take your work there and which Unrealizer tool matches which editor feature.
 
 ## Which editor for which game

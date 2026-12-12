@@ -244,6 +244,7 @@ pub fn read_psk(name: &str, data: &[u8]) -> Result<IrSkeletalMesh> {
     struct Wedge {
         point_idx: usize,
         uv: [f32; 2],
+        mat_index: u8,
     }
     let mut wedges = Vec::with_capacity(vtxw.elem_count);
     let u16_point_index = points.len() <= 65_536;
@@ -265,10 +266,27 @@ pub fn read_psk(name: &str, data: &[u8]) -> Result<IrSkeletalMesh> {
         }
         let u = r.read_f32()?;
         let v = r.read_f32()?;
+        let mat_index = r.read_u8()?;
         wedges.push(Wedge {
             point_idx,
             uv: [u, v],
+            mat_index,
         });
+    }
+
+    let mut matt_tex_indices: Vec<u8> = Vec::new();
+    let mut matt_poly_flags: Vec<u32> = Vec::new();
+    if let Some(matt) = find_chunk(&chunks, "MATT0000") {
+        if matt.elem_size >= 88 {
+            for i in 0..matt.elem_count {
+                let mut r = BinaryReader::new(&matt.data[i * matt.elem_size..]);
+                let _ = r.read_bytes(64)?;
+                let tex_idx = r.read_i32()?.clamp(0, 255) as u8;
+                let poly_flags = r.read_u32()?;
+                matt_tex_indices.push(tex_idx);
+                matt_poly_flags.push(poly_flags);
+            }
+        }
     }
 
     let (faces_chunk, wide_indices) = if let Some(c) = find_chunk(&chunks, "FACE3200") {
@@ -292,8 +310,8 @@ pub fn read_psk(name: &str, data: &[u8]) -> Result<IrSkeletalMesh> {
         });
     }
 
-    let mut tris_by_mat: HashMap<u8, Vec<[u32; 3]>> = HashMap::new();
-    let mut max_mat_index = 0usize;
+    let mut raw_faces: Vec<([u32; 3], u8)> = Vec::with_capacity(faces_chunk.elem_count);
+    let mut any_nonzero_face_mat = false;
     for i in 0..faces_chunk.elem_count {
         let mut r = BinaryReader::new(&faces_chunk.data[i * faces_chunk.elem_size..]);
         let w0 = if wide_indices {
@@ -321,9 +339,32 @@ pub fn read_psk(name: &str, data: &[u8]) -> Result<IrSkeletalMesh> {
             }
         }
         let mat_index = r.read_u8()?;
-        max_mat_index = max_mat_index.max(mat_index as usize + 1);
+        if mat_index != 0 {
+            any_nonzero_face_mat = true;
+        }
         // PSK swaps the first two wedge corners relative to CCW IR.
-        tris_by_mat.entry(mat_index).or_default().push([w1, w0, w2]);
+        raw_faces.push(([w1, w0, w2], mat_index));
+    }
+
+    // Legacy 2000-era ActorX PSKs (e.g. Epic's PS2 UT99 drop) write `0` on
+    // every face and store the real material index on each wedge.
+    let use_wedge_mats = !any_nonzero_face_mat && wedges.iter().any(|w| w.mat_index != 0);
+    let mut tris_by_mat: HashMap<u8, Vec<[u32; 3]>> = HashMap::new();
+    let mut max_mat_index = 0usize;
+    for (tri, face_mat) in raw_faces {
+        let mat_index = if use_wedge_mats {
+            tri.iter()
+                .map(|&wi| {
+                    let wm = wedges[wi as usize].mat_index;
+                    matt_tex_indices.get(wm as usize).copied().unwrap_or(wm)
+                })
+                .min()
+                .unwrap_or(0)
+        } else {
+            face_mat
+        };
+        max_mat_index = max_mat_index.max(mat_index as usize + 1);
+        tris_by_mat.entry(mat_index).or_default().push(tri);
     }
 
     let skeleton = match find_chunk(&chunks, "REFSKELT") {
@@ -396,7 +437,22 @@ pub fn read_psk(name: &str, data: &[u8]) -> Result<IrSkeletalMesh> {
 
     compute_smooth_normals(&mut mesh);
 
-    if let Some(matt) = find_chunk(&chunks, "MATT0000") {
+    if use_wedge_mats {
+        // Deduplicate material slots in remapped `texture_index` order `0..max_mat_index`
+        // so `mesh.materials[slot]` matches `tris_by_mat[slot]` 1-for-1.
+        for slot in 0..max_mat_index.max(1) {
+            let poly_flags = matt_tex_indices
+                .iter()
+                .position(|&ti| ti as usize == slot)
+                .and_then(|idx| matt_poly_flags.get(idx).copied())
+                .unwrap_or(0);
+            mesh.materials.push(IrMeshMaterial {
+                skin_index: slot as i32,
+                poly_flags,
+                ..Default::default()
+            });
+        }
+    } else if let Some(matt) = find_chunk(&chunks, "MATT0000") {
         if matt.elem_size < 88 {
             return Err(ParseError::InvalidData {
                 offset: 0,
@@ -464,6 +520,47 @@ fn compute_smooth_normals(mesh: &mut IrSkeletalMesh) {
             [0.0, 0.0, 1.0]
         };
     }
+}
+
+/// A loose `.psk` as a character: the mesh, its skeleton, and the animations
+/// of each `.psa` in `psa_paths`, or of the `.psa` with the same name next to
+/// it when none is given.
+pub fn load_psk_character(
+    path: &std::path::Path,
+    name: Option<&str>,
+    psa_paths: &[std::path::PathBuf],
+) -> Result<crate::ir::IrCharacter> {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("ActorXMesh");
+    let mesh = read_psk(name.unwrap_or(stem), &std::fs::read(path)?)?;
+    let mut character = crate::ir::IrCharacter::new(mesh.name.clone());
+    character.skeleton = mesh.skeleton.clone();
+    character.mesh = mesh;
+    character.sync_mesh_skeleton();
+
+    let mut psa_paths = psa_paths.to_vec();
+    if psa_paths.is_empty() {
+        let dir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => std::path::Path::new("."),
+        };
+        let sibling = format!("{stem}.psa");
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            psa_paths.extend(entries.flatten().map(|e| e.path()).filter(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&sibling))
+            }));
+        }
+    }
+    for psa in &psa_paths {
+        let (_, seqs) = read_psa(&std::fs::read(psa)?, Some(&character.skeleton))?;
+        character.animations.extend(seqs);
+    }
+    Ok(character)
 }
 
 /// Read an ActorX `.psa` animation archive, remapping tracks onto

@@ -8,8 +8,12 @@
 //! Field order follows UEViewer `UnMesh1.cpp` / `UnAnim2.cpp`.
 
 mod anim;
+pub mod eca;
 mod lod_mesh;
+pub mod loose_model;
 mod mesh;
+pub mod unreal_resource;
+pub(crate) mod unrealfile;
 mod vertex_mesh;
 
 // UE1/UE2 share the `UTexture` reader (the format-code mapping and the
@@ -18,6 +22,7 @@ pub use crate::assets::texture::{
     read_all_textures, read_texture, read_texture_export, texture_format,
 };
 pub use lod_mesh::{find_vertex_mesh, read_vertex_mesh_export, VERTEX_MESH_CLASSES};
+pub use loose_model::{is_loose_model_path, load_loose_asset, load_loose_model, LooseModel};
 pub use vertex_mesh::read_vertex_mesh;
 
 pub(super) use crate::assets::common::{
@@ -52,7 +57,8 @@ pub fn has_skeletal_mesh(pkg: &Package, mesh_name: Option<&str>) -> bool {
     match mesh_name {
         Some(name) => pkg.exports.iter().any(|e| {
             e.object_name.eq_ignore_ascii_case(name)
-                && export_class_name(pkg, e).eq_ignore_ascii_case("SkeletalMesh")
+                && (export_class_name(pkg, e).eq_ignore_ascii_case("SkeletalMesh")
+                    || eca::is_mesh(pkg, e))
         }),
         None => {
             let has_skel = pkg
@@ -63,7 +69,8 @@ pub fn has_skeletal_mesh(pkg: &Package, mesh_name: Option<&str>) -> bool {
                 .exports
                 .iter()
                 .any(|e| VERTEX_MESH_CLASSES.contains(&export_class_name(pkg, e).as_str()));
-            has_skel && !has_vert
+            let has_eca = pkg.exports.iter().any(|e| eca::is_mesh(pkg, e));
+            (has_skel || has_eca) && !has_vert
         }
     }
 }
@@ -82,6 +89,18 @@ pub fn read_character_named(
     data: &[u8],
     mesh_name: Option<&str>,
 ) -> Result<IrCharacter> {
+    // UTX build 763 prototype bodies (`ecaMesh`) have their own reader.
+    let is_eca = |e: &ExportEntry| {
+        eca::is_mesh(pkg, e) && mesh_name.is_none_or(|n| e.object_name.eq_ignore_ascii_case(n))
+    };
+    let has_skel = || {
+        pkg.exports
+            .iter()
+            .any(|e| export_class_name(pkg, e).eq_ignore_ascii_case("SkeletalMesh"))
+    };
+    if pkg.exports.iter().any(is_eca) && (mesh_name.is_some() || !has_skel()) {
+        return eca::read_character_named(pkg, data, mesh_name);
+    }
     let mesh_export = match mesh_name {
         Some(name) => pkg
             .exports

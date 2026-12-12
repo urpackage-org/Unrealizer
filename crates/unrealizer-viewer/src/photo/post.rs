@@ -1403,6 +1403,33 @@ fn draw_logo(canvas: &mut Canvas, img: &image::RgbaImage, anchor: Anchor, size: 
     }
 }
 
+/// One line block of text on a transparent, premultiplied layer (movie
+/// titles fade it in and out over the finished frame).
+#[allow(clippy::too_many_arguments)]
+pub fn text_layer(
+    width: u32,
+    height: u32,
+    cache: &mut Cache,
+    text: &str,
+    size: f32,
+    anchor: Anchor,
+    color: Rgb,
+    shadow: bool,
+) -> anyhow::Result<Canvas> {
+    let font = cache.font(None)?;
+    let mut layer = Canvas::new(width, height, [0.0; 4]);
+    draw_text(
+        &mut layer,
+        &font,
+        text,
+        size * height as f32,
+        anchor,
+        color,
+        shadow,
+    );
+    Ok(layer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

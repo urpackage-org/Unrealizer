@@ -578,18 +578,34 @@ fn build_sequence(
         };
 
         let key_count = track.key_time.len();
-        let count = if key_count == 0 { 1 } else { key_count };
+        let data_count = track.key_quat.len().max(track.key_pos.len());
+        let count = if key_count > 0 {
+            key_count
+        } else {
+            data_count.max(1)
+        };
         let mut times = Vec::with_capacity(count);
         let mut rotations = Vec::with_capacity(count);
         let mut translations = Vec::with_capacity(count);
 
         for k in 0..count {
-            let frame = if key_count == 0 {
-                0.0
+            let time_sec = if key_count > 0 {
+                track.key_time[k] * time_scale / seq.rate.max(0.001)
+            } else if count > 1 {
+                // Uniformly sampled track with omitted KeyTime (common in UC2
+                // flex tracks and UE2 uniform tracks): distribute keys across
+                // the sequence duration.
+                let span_frames = if seq.num_frames > 1 {
+                    (seq.num_frames - 1) as f32
+                } else {
+                    (count - 1) as f32
+                };
+                let frame = k as f32 * span_frames / (count - 1) as f32;
+                frame / seq.rate.max(0.001)
             } else {
-                track.key_time[k]
+                0.0
             };
-            times.push(frame * time_scale / seq.rate.max(0.001));
+            times.push(time_sec);
             if !track.key_quat.is_empty() {
                 let q = track.key_quat[k.min(track.key_quat.len() - 1)];
                 rotations.push([q.x, q.y, q.z, q.w]);

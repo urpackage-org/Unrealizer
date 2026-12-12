@@ -64,12 +64,12 @@ By default, the MCP server is sandboxed against accidental writes into your game
 |---|---|---|
 | `--output-dir <DIR>` / `UNREALIZER_MCP_OUTPUT_DIR` | `<temp_dir>/unrealizer-mcp` | Directory where renders, exports, mixes, maps, and batch reports are written. Relative `output` paths resolve here. |
 | `--allow-write-anywhere` | `false` | Permits passing absolute `output` paths outside `--output-dir`. Without this flag, `..` traversal or external output paths are rejected. |
-| `--allow-install` | `false` | Allows `unrealizer_mix` to write or run `ucc make` inside detected game / UE5 project folders (`install`, `overwrite`, `compile`). |
+| `--allow-install` | `false` | Allows `unrealizer_mix` and `unrealizer_port_ut2004` to write or run `ucc make` inside detected game / UE5 project folders (`install`, `overwrite`, `compile`). |
 | `--timeout <SECS>` | `120` | Kills any single tool subprocess that runs past this limit. |
 
 ---
 
-## Tools (29)
+## Tools (34)
 
 ### Inspection & Discovery (read-only)
 
@@ -86,6 +86,7 @@ By default, the MCP server is sandboxed against accidental writes into your game
 | `unrealizer_script_outline` | List UnrealScript classes, variables, functions, and states |
 | `unrealizer_script_explain` | Translate `ucc make` compiler errors into plain guidance |
 | `unrealizer_recipe_check` | Validate shareable `.recipe.json` files or inline `recipe_json` |
+| `unrealizer_verify_ut2004` | Mathematically verify a built UT2004 character `.ukx`/`.u` against stock UT2004 |
 | `unrealizer_render` | Render a showcase PNG and return an inline `image/png` block for vision models |
 
 ### Conversion, Mixing, Mapping & 3D Printing
@@ -93,6 +94,7 @@ By default, the MCP server is sandboxed against accidental writes into your game
 | Tool | Purpose |
 |---|---|
 | `unrealizer_convert` | Convert assets or maps to `gltf`, `ue45`, or `ut2004` |
+| `unrealizer_port_ut2004` | Port UT99, UC1, UC2, Unreal II, or UT3 characters mathematically into UT2004 (`compile` gated by `--allow-install`) |
 | `unrealizer_export_texture` | Export texture(s) to PNG/TGA/EXR (returns inline PNG for single exports) |
 | `unrealizer_export_sound` | Export audio/music to WAV/OGG/tracker formats |
 | `unrealizer_mix` | Build character or weapon mixes (`recipe_path` or inline `recipe_json`, optional `render_preview`) |
@@ -101,6 +103,14 @@ By default, the MCP server is sandboxed against accidental writes into your game
 | `unrealizer_batch` | Check or batch-convert an entire game/mod/pak with `batch-report.json` |
 | `unrealizer_script_extract` | Extract `.uc` source classes from a `.u` package |
 | `unrealizer_unpack` | Extract `.umod`, `.umd`, `.pak`, or `.utoc/.ucas` archives |
+
+### Movies
+
+| Tool | Purpose |
+|---|---|
+| `unrealizer_movie_import_matinee` | List a map's Matinee cutscenes, or turn them into `.movie.json` shot files |
+| `unrealizer_movie_frame` | Render one moment of a shot file and return an inline PNG |
+| `unrealizer_movie_render` | Film a shot file to `.mp4`/`.mov`/`.webm`/`.gif` or PNG frames (see [movie.md](movie.md)) |
 
 ### Live 3D Viewer Bridge
 

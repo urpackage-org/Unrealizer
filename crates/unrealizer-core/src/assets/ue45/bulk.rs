@@ -57,6 +57,19 @@ pub fn read_bulk_status<'a>(
     r: &mut BinaryReader<'a>,
     f: &BulkFiles<'a>,
 ) -> Result<BulkPayload<'a>> {
+    match read_bulk_raw(r, f)? {
+        (BulkPayload::Bytes(_), true) => Err(ParseError::UnsupportedCompression {
+            codec: "UE4/5 compressed bulk data (ZLIB/LZO)",
+        }),
+        (p, _) => Ok(p),
+    }
+}
+
+/// The payload as stored, and whether it is ZLIB-compressed.
+fn read_bulk_raw<'a>(
+    r: &mut BinaryReader<'a>,
+    f: &BulkFiles<'a>,
+) -> Result<(BulkPayload<'a>, bool)> {
     let at = r.position();
     let flags = r.read_u32()?;
     let wide = flags & SIZE_64BIT != 0;
@@ -85,13 +98,14 @@ pub fn read_bulk_status<'a>(
         r.skip(4 + if wide { 8 } else { 4 } + 8)?;
     }
     if size == 0 || flags & UNUSED != 0 {
-        return Ok(BulkPayload::Empty);
+        return Ok((BulkPayload::Empty, false));
     }
-    if flags & (COMPRESSED_ZLIB | COMPRESSED_LZO) != 0 {
+    if flags & COMPRESSED_LZO != 0 {
         return Err(ParseError::UnsupportedCompression {
-            codec: "UE4/5 compressed bulk data (ZLIB/LZO)",
+            codec: "UE4/5 compressed bulk data (LZO)",
         });
     }
+    let wrap = |b: &'a [u8]| (BulkPayload::Bytes(b), flags & COMPRESSED_ZLIB != 0);
     let size = size as usize;
     let slice = |buf: &'a [u8], pos: i64| -> Result<&'a [u8]> {
         usize::try_from(pos)
@@ -106,18 +120,130 @@ pub fn read_bulk_status<'a>(
             })
     };
     if flags & OPTIONAL_PAYLOAD != 0 {
-        return Ok(BulkPayload::Empty);
+        return Ok((BulkPayload::Empty, false));
     }
     if flags & IN_SEPARATE_FILE != 0 {
         let Some(ub) = f.ubulk else {
-            return Ok(BulkPayload::MissingExternalFile);
+            return Ok((BulkPayload::MissingExternalFile, false));
         };
         let pos = if ub.len() == size { 0 } else { offset };
-        return slice(ub, pos).map(BulkPayload::Bytes);
+        return slice(ub, pos).map(wrap);
     }
     if flags & FORCE_INLINE == 0 && flags & PAYLOAD_AT_END_OF_FILE != 0 {
-        return slice(f.data, offset).map(BulkPayload::Bytes);
+        return slice(f.data, offset).map(wrap);
     }
     // Inline: the payload follows the header.
-    r.read_bytes(size).map(BulkPayload::Bytes)
+    r.read_bytes(size).map(wrap)
+}
+
+/// Like [`read_bulk`], but also inflates a ZLIB-compressed payload.
+pub fn read_bulk_inflated<'a>(
+    r: &mut BinaryReader<'a>,
+    f: &BulkFiles<'a>,
+) -> Result<Option<Vec<u8>>> {
+    match read_bulk_raw(r, f)? {
+        (BulkPayload::Bytes(b), false) => Ok(Some(b.to_vec())),
+        (BulkPayload::Bytes(b), true) => inflate_chunks(b).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// UE4 `FCompressedChunkInfo` stream: tag, block size, summed sizes, a
+/// (compressed, uncompressed) pair per block (all `i64`), then the blocks.
+fn inflate_chunks(data: &[u8]) -> Result<Vec<u8>> {
+    const MAX_OUT: i64 = 512 << 20;
+    let mut r = BinaryReader::new(data);
+    let bad = |r: &BinaryReader, m: String| ParseError::InvalidData {
+        offset: r.position(),
+        message: m,
+    };
+    let tag = r.read_i64()?;
+    let block = r.read_i64()?;
+    r.skip(8)?; // summed compressed size
+    let total = r.read_i64()?;
+    if tag as u32 != crate::package::PACKAGE_FILE_TAG
+        || block <= 0
+        || !(0..=MAX_OUT).contains(&total)
+    {
+        return Err(bad(
+            &r,
+            format!("bad compressed bulk header (block {block}, size {total})"),
+        ));
+    }
+    let blocks = (total as u64).div_ceil(block as u64) as usize;
+    let mut sizes = Vec::with_capacity(blocks);
+    for _ in 0..blocks {
+        let (c, u) = (r.read_i64()?, r.read_i64()?);
+        if c < 0 || !(0..=block).contains(&u) {
+            return Err(bad(&r, format!("bad compressed bulk block ({c} / {u})")));
+        }
+        sizes.push((c as usize, u as usize));
+    }
+    let mut out = Vec::with_capacity(total as usize);
+    for (c, u) in sizes {
+        out.extend(crate::compression::decompress(
+            crate::compression::CompressionCodec::Zlib,
+            r.read_bytes(c)?,
+            u,
+        )?);
+    }
+    if out.len() != total as usize {
+        return Err(bad(
+            &r,
+            format!("inflated {} bytes, expected {total}", out.len()),
+        ));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binary::BinaryWriter;
+    use std::io::Write;
+
+    fn zlib(b: &[u8]) -> Vec<u8> {
+        let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(b).unwrap();
+        e.finish().unwrap()
+    }
+
+    /// A payload-at-end-of-file ZLIB bulk (uncooked texture source) inflates
+    /// across blocks; the plain reader still refuses it.
+    #[test]
+    fn zlib_bulk_inflates_block_stream() {
+        let payload: Vec<u8> = (0..300u32).map(|i| (i * 7) as u8).collect();
+        let blocks: Vec<&[u8]> = payload.chunks(128).collect();
+        let packed: Vec<Vec<u8>> = blocks.iter().map(|b| zlib(b)).collect();
+        let mut chunk = BinaryWriter::new();
+        chunk.write_i64(crate::package::PACKAGE_FILE_TAG as i64);
+        chunk.write_i64(128);
+        chunk.write_i64(packed.iter().map(Vec::len).sum::<usize>() as i64);
+        chunk.write_i64(payload.len() as i64);
+        for (p, b) in packed.iter().zip(&blocks) {
+            chunk.write_i64(p.len() as i64);
+            chunk.write_i64(b.len() as i64);
+        }
+        for p in &packed {
+            chunk.write_bytes(p);
+        }
+        let chunk = chunk.into_bytes();
+        let mut w = BinaryWriter::new();
+        w.write_u32(PAYLOAD_AT_END_OF_FILE | COMPRESSED_ZLIB);
+        w.write_i32(payload.len() as i32);
+        w.write_i32(chunk.len() as i32);
+        w.write_i64(0); // offset from BulkDataStartOffset
+        let start = 20; // header bytes above
+        w.write_bytes(&chunk);
+        let data = w.into_bytes();
+        let f = BulkFiles {
+            data: &data,
+            ubulk: None,
+            start,
+            ue4: 504,
+        };
+        let got = read_bulk_inflated(&mut BinaryReader::new(&data), &f).unwrap();
+        assert_eq!(got.as_deref(), Some(payload.as_slice()));
+        assert!(read_bulk(&mut BinaryReader::new(&data), &f).is_err());
+    }
 }

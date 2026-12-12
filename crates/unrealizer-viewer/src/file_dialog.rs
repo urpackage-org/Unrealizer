@@ -19,13 +19,13 @@ pub const UNREAL_ASSET_FILTERS: &[(&str, &[&str])] = &[
         &[
             "u", "utx", "ukx", "usx", "uax", "umx", "unr", "ut2", "ut3", "un2", "upk", "xxx",
             "pak", "utoc", "umod", "ut4mod", "umd", "uasset", "umap", "gltf", "glb", "psk", "psa",
-            "gem", "3d", "lin", "dat", "pvr", "adx", "json", "png", "tga", "jpg", "jpeg", "dds",
-            "wav", "ogg", "mp3", "uc", "ini", "int",
+            "gem", "3d", "mac", "lin", "dat", "pvr", "adx", "json", "png", "tga", "jpg", "jpeg",
+            "dds", "wav", "ogg", "mp3", "uc", "ini", "int",
         ],
     ),
     (
         "3D Models (glTF / PSK / GEM)",
-        &["gltf", "glb", "psk", "gem", "3d"],
+        &["gltf", "glb", "psk", "gem", "3d", "mac"],
     ),
     ("Recipes (.recipe.json)", &["json"]),
 ];
@@ -236,6 +236,33 @@ impl InlinePicker {
                 name.as_deref(),
                 filters,
             );
+            self.pending = Some((slot, rx));
+        }
+        updated
+    }
+
+    /// Like [`Self::save_file_button`] but picks an existing file to open.
+    pub fn open_file_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        slot: u64,
+        target: &mut String,
+        title: &str,
+        filters: &[(&str, &[&str])],
+        tip: &str,
+    ) -> bool {
+        let mut updated = false;
+        let frame_nr = ui.ctx().cumulative_frame_nr();
+        if let Some(path) = self.take_ready(slot, frame_nr) {
+            *target = path.display().to_string();
+            updated = true;
+        }
+        let btn = ui
+            .add_enabled(self.pending.is_none(), egui::Button::new("📂"))
+            .on_hover_text(tip);
+        if btn.clicked() {
+            let start = existing_dir_hint(target);
+            let rx = spawn_pick_file(ui.ctx().clone(), title, start.as_deref(), filters);
             self.pending = Some((slot, rx));
         }
         updated

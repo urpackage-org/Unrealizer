@@ -230,7 +230,7 @@ pub(crate) fn handle_message(msg: Value, cfg: &McpConfig) -> Option<Value> {
                         "Unrealizer MCP server for inspecting, converting, mixing, map-building, 3D-printing, rendering, and driving the live 3D viewer for Unreal Engine 1-5 assets. \
                         Start with `unrealizer_games` or `unrealizer_scan` on a package/install. \
                         Read `unrealizer://recipes/schema` or `unrealizer://map-builder/schema` before writing mixer recipes or map projects. \
-                        Use `unrealizer_render` for offline showcase PNGs, or drive a live window with `unrealizer_viewer_open`, `unrealizer_viewer_set_material`, `unrealizer_viewer_camera`, `unrealizer_viewer_animation`, `unrealizer_viewer_screenshot`, and `unrealizer_viewer_export`. \
+                        Use `unrealizer_render` for offline showcase PNGs, or drive a live window with `unrealizer_viewer_open`, `unrealizer_viewer_set_material`, `unrealizer_viewer_camera`, `unrealizer_viewer_animation`, `unrealizer_viewer_screenshot`, and `unrealizer_viewer_export`. Make videos with `unrealizer_movie_import_matinee` (a map's cutscenes), check a moment with `unrealizer_movie_frame`, then film it with `unrealizer_movie_render`. \
                         Outputs default to `{}` unless `--allow-write-anywhere` is enabled.",
                         cfg.output_dir.display()
                     )
@@ -354,7 +354,7 @@ mod tests {
         assert_eq!(frames[0]["result"]["protocolVersion"], "2025-03-26");
         assert_eq!(frames[0]["result"]["serverInfo"]["name"], "unrealizer");
         assert_eq!(frames[1]["id"], 2);
-        assert_eq!(frames[2]["result"]["tools"].as_array().unwrap().len(), 29);
+        assert_eq!(frames[2]["result"]["tools"].as_array().unwrap().len(), 34);
         assert_eq!(
             frames[3]["result"]["resources"].as_array().unwrap().len(),
             5

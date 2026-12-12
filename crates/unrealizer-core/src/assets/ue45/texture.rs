@@ -6,7 +6,8 @@
 //! Mips whose bytes live in a `.ubulk` we were not given are skipped, so a
 //! texture still exports at the largest size that is present.
 
-use super::bulk::{read_bulk, BulkFiles};
+use super::bulk::{read_bulk, read_bulk_inflated, BulkFiles};
+use super::props::Props;
 use super::props::{skip_object_guid, Ctx};
 use crate::assets::ue4::texture::{expected_mip_bytes, format_from_pixel_format_string};
 use crate::binary::BinaryReader;
@@ -82,11 +83,26 @@ pub fn read_texture(
     let ctx = Ctx::new(pkg)?;
     let mut r = BinaryReader::new(data);
     r.seek(export.serial_offset as u64);
-    ctx.read_object_props(&mut r, "Texture2D")?;
+    let props = ctx.read_object_props(&mut r, "Texture2D")?;
     skip_object_guid(&mut r)?;
-    r.skip(2)?; // UTexture FStripDataFlags
+    let files = BulkFiles {
+        data,
+        ubulk,
+        start: pkg.header.bulk_data_start_offset,
+        ue4: ctx.ue4,
+    };
+    let strip = r.read_bytes(2)?; // UTexture FStripDataFlags
+                                  // UE4 editor packages: FTextureSource bulk data (the imported source art).
+    let source = if ctx.editor_data() && ctx.ue5 == 0 && strip[0] & 1 == 0 {
+        read_bulk_inflated(&mut r, &files)?
+    } else {
+        None
+    };
     r.skip(2)?; // UTexture2D FStripDataFlags
     if !r.read_bool32()? {
+        if let Some(source) = source {
+            return read_texture_source(&export.object_name, &props, &source);
+        }
         return Err(ParseError::Unsupported(
             "this texture is not cooked (editor asset): only cooked game textures are read".into(),
         ));
@@ -134,12 +150,6 @@ pub fn read_texture(
             message: format!("implausible mip count {n}"),
         });
     }
-    let files = BulkFiles {
-        data,
-        ubulk,
-        start: pkg.header.bulk_data_start_offset,
-        ue4: ctx.ue4,
-    };
     let mut tex = IrTexture::new(export.object_name.clone());
     for _ in 0..n {
         if !ctx.at_least(5, 0) {
@@ -215,6 +225,62 @@ pub fn read_texture(
             }));
         }
     }
+    Ok(tex)
+}
+
+/// Mip 0 of an uncooked `FTextureSource`: PNG, or raw BGRA8 / G8.
+fn read_texture_source(name: &str, props: &Props, bytes: &[u8]) -> Result<IrTexture> {
+    let src = props.get("Source").and_then(|p| p.as_struct());
+    let get = |k: &str| src.and_then(|s| s.get(k));
+    let int = |k: &str| get(k).and_then(|p| p.as_i64()).unwrap_or(0);
+    let format = get("Format").and_then(|p| p.as_str()).unwrap_or("");
+    let format = format.rsplit("::").next().unwrap_or(format);
+    let (w, h) = (int("SizeX"), int("SizeY"));
+    if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) || int("NumSlices") > 1 {
+        return Err(ParseError::Unsupported(format!(
+            "texture source {w}x{h} with {} slices is not a 2D image",
+            int("NumSlices")
+        )));
+    }
+    let (w, h) = (w as u32, h as u32);
+    let pixels = if get("bPNGCompressed").and_then(|p| p.as_i64()) == Some(1) {
+        let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+            .map_err(|e| ParseError::Unsupported(format!("texture source PNG: {e}")))?
+            .to_rgba8();
+        if img.dimensions() != (w, h) {
+            return Err(ParseError::Unsupported(format!(
+                "texture source PNG is {:?}, expected {w}x{h}",
+                img.dimensions()
+            )));
+        }
+        let mut px = img.into_raw();
+        if format == "TSF_BGRA8" {
+            // The PNG holds the BGRA bytes as-is: red and blue are swapped.
+            px.as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .for_each(|p| p.swap(0, 2));
+        }
+        px
+    } else {
+        let (fmt, bpp) = match format {
+            "TSF_BGRA8" => (TextureFormat::Bgra8, 4),
+            "TSF_G8" => (TextureFormat::G8, 1),
+            other => {
+                return Err(ParseError::Unsupported(format!(
+                    "uncooked texture source format {other:?} is not decoded"
+                )))
+            }
+        };
+        let want = (w * h) as usize * bpp;
+        let mip = bytes.get(..want).ok_or_else(|| ParseError::InvalidData {
+            offset: 0,
+            message: format!("texture source has {} bytes, expected {want}", bytes.len()),
+        })?;
+        texture::decode(fmt, mip, w, h)?
+    };
+    let mut tex = IrTexture::new(name);
+    tex.push_mip(IrTextureMip::new(w, h, pixels)?)?;
     Ok(tex)
 }
 
@@ -369,5 +435,43 @@ mod tests {
         assert_eq!(epixel_format_from_u8(24), Some(TextureFormat::V8U8));
         // 12 is PF_ShadowDepth, not PF_V8U8
         assert_eq!(epixel_format_from_u8(12), None);
+    }
+
+    fn source_props(format: &str, w: i64, h: i64, png: bool) -> Props {
+        use crate::assets::ue45::props::Prop;
+        let src = Props(vec![
+            ("SizeX".into(), Prop::Int(w)),
+            ("SizeY".into(), Prop::Int(h)),
+            ("NumSlices".into(), Prop::Int(1)),
+            ("Format".into(), Prop::Name(format.into())),
+            ("bPNGCompressed".into(), Prop::Bool(png)),
+        ]);
+        Props(vec![(
+            "Source".into(),
+            Prop::Struct("TextureSource".into(), src),
+        )])
+    }
+
+    #[test]
+    fn texture_source_png_bgra8_swaps_red_and_blue() {
+        let img = image::RgbaImage::from_raw(2, 1, vec![10, 20, 30, 255, 1, 2, 3, 4]).unwrap();
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let props = source_props("TSF_BGRA8", 2, 1, true);
+        let tex = read_texture_source("T", &props, &png).unwrap();
+        assert_eq!(tex.mips[0].pixels, [30, 20, 10, 255, 3, 2, 1, 4]);
+        // Wrong size is rejected rather than silently stretched.
+        assert!(read_texture_source("T", &source_props("TSF_BGRA8", 4, 4, true), &png).is_err());
+    }
+
+    #[test]
+    fn texture_source_raw_g8_and_unknown_format() {
+        let props = source_props("ETextureSourceFormat::TSF_G8", 2, 2, false);
+        let tex = read_texture_source("T", &props, &[0, 64, 128, 255]).unwrap();
+        assert_eq!((tex.width, tex.height), (2, 2));
+        assert_eq!(&tex.mips[0].pixels[4..8], &[64, 64, 64, 255]);
+        let props = source_props("TSF_RGBA16F", 2, 2, false);
+        assert!(read_texture_source("T", &props, &[0; 64]).is_err());
     }
 }

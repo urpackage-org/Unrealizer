@@ -57,7 +57,8 @@ pub fn export_psa(skeleton: &IrSkeleton, animations: &[IrAnimSequence]) -> Resul
                 .iter()
                 .filter_map(|t| t.times.last().copied())
                 .filter(|t| t.is_finite() && *t >= 0.0)
-                .map(|t| (t * rate).ceil() as usize + 1)
+                // Tolerance: retimed keys land a hair past a whole frame.
+                .map(|t| (t * rate - 1e-3).ceil().max(0.0) as usize + 1)
                 .max()
                 .unwrap_or(1);
             (a.num_frames.max(0) as usize)

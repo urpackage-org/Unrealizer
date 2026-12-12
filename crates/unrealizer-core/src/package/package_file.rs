@@ -13,6 +13,7 @@ use crate::package::header::{
 };
 use crate::package::import_table::{read_import_table, ImportEntry};
 use crate::package::name_table::{read_name_table, NameTableEntry};
+use crate::package::unrealfile::Unrealfile;
 
 /// Upper bound on total decompressed size for a `PKG_StoreCompressed` UE3 package (512 MiB).
 const MAX_DECOMPRESSED_PACKAGE_SIZE: usize = 512 << 20;
@@ -37,8 +38,12 @@ impl Package {
     /// For UE4/5 packages split into `.uasset` + `.uexp`, pass the two
     /// files concatenated. For UE3 packages stored with `PKG_StoreCompressed`,
     /// prefer [`Package::open`] / [`Package::read_bytes`] (or call
-    /// [`Package::decompress_if_compressed`] first).
+    /// [`Package::decompress_if_compressed`] first). A 1997 alpha
+    /// "Unrealfile" container is read through [`Unrealfile`].
     pub fn parse(data: &[u8]) -> Result<Self> {
+        if Unrealfile::is_unrealfile(data) {
+            return Ok(Unrealfile::parse(data)?.to_package());
+        }
         let mut r = BinaryReader::new(data);
         let header = PackageHeader::parse(&mut r)?;
         let names = read_name_table(&mut r, &header)?;
@@ -309,10 +314,19 @@ impl Package {
     /// export by name, then calls the generation-aware `assets::read_texture`
     /// with the raw package bytes.
     pub fn texture_by_name(&self, name: &str, raw: &[u8]) -> Result<crate::ir::texture::IrTexture> {
+        let named = |e: &ExportEntry| e.object_name.eq_ignore_ascii_case(name);
+        // One name can cover several classes (Unreal 0.88 has a Class, Mesh,
+        // Texture and Palette all named `Krall`): prefer the texture.
         let idx = self
             .exports
             .iter()
-            .position(|e| e.object_name.eq_ignore_ascii_case(name))
+            .position(|e| {
+                named(e)
+                    && crate::assets::common::export_class_name(self, e)
+                        .to_ascii_lowercase()
+                        .ends_with("texture")
+            })
+            .or_else(|| self.exports.iter().position(named))
             .ok_or_else(|| crate::error::ParseError::MissingExport { name: name.into() })?;
         crate::assets::read_texture(raw, self, idx)
     }

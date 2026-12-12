@@ -18,7 +18,11 @@ use crate::error::{ParseError, Result};
 use crate::ir::{
     IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrSkeleton, IrVertex,
 };
+use crate::package::primitives::read_fstring_fixed;
 use crate::package::{ExportEntry, Package};
+
+/// `VER_UE4_STORE_BONE_EXPORT_NAMES`.
+const VER_STORE_BONE_EXPORT_NAMES: i32 = 370;
 
 /// `FSkeletalMeshCustomVersion` the engine shipped with (`D78A4A00-E858-4697-BAA8-19B5487D46B4`).
 fn skel_ver(ctx: &Ctx) -> u8 {
@@ -103,7 +107,7 @@ pub fn read_skeletal_mesh(
                 "this SkeletalMesh has no LODs".into(),
             ));
         }
-        match read_lod_presplit(&mut r, &ctx, sv) {
+        match read_lod_presplit(&mut r, &ctx, sv, &files) {
             Ok(lod) => lod,
             Err(err) if sv == 9 && !ctx.ver.is_ut4() => {
                 r.seek(lod_pos);
@@ -111,7 +115,7 @@ pub fn read_skeletal_mesh(
                 if count(&r, n2, 8)? == 0 {
                     return Err(err);
                 }
-                read_lod_presplit(&mut r, &ctx, 5).map_err(|_| err)?
+                read_lod_presplit(&mut r, &ctx, 5, &files).map_err(|_| err)?
             }
             Err(err) => return Err(err),
         }
@@ -172,6 +176,9 @@ pub(crate) fn read_ref_skeleton_into(
         let parent = r.read_i32()?;
         if ctx.ue4 < 310 {
             r.skip(4)?; // FColor before VER_UE4_REFERENCE_SKELETON_REFACTOR
+        }
+        if ctx.ue4 >= VER_STORE_BONE_EXPORT_NAMES && ctx.editor_data() {
+            read_fstring_fixed(r)?; // ExportName (editor packages only)
         }
         bones.push(IrBone::new(name, parent));
     }
@@ -251,11 +258,21 @@ fn skip_fixed_array(r: &mut BinaryReader, elem: usize) -> Result<()> {
 
 // ------------------------------------------------------------ UE4.13-4.18
 
-fn read_lod_presplit(r: &mut BinaryReader, ctx: &Ctx, sv: u8) -> Result<Lod> {
+fn read_lod_presplit<'a>(
+    r: &mut BinaryReader<'a>,
+    ctx: &Ctx,
+    sv: u8,
+    files: &BulkFiles<'a>,
+) -> Result<Lod> {
     let strip = r.read_bytes(2)?;
     if strip[0] & 2 != 0 {
         return Err(ParseError::Unsupported(
             "LOD0 of this SkeletalMesh is stripped".into(),
+        ));
+    }
+    if sv >= 1 && strip[0] & 1 == 0 && ctx.editor_data() {
+        return Err(ParseError::Unsupported(
+            "uncooked UE4.13+ SkeletalMesh editor LOD data is not supported".into(),
         ));
     }
     let n = r.read_i32()?;
@@ -335,9 +352,11 @@ fn read_lod_presplit(r: &mut BinaryReader, ctx: &Ctx, sv: u8) -> Result<Lod> {
             let cstrip = r.read_bytes(2)?;
             let base_vertex = if cstrip[0] & 2 == 0 { r.read_u32()? } else { 0 };
             if cstrip[0] & 1 == 0 {
-                return Err(ParseError::Unsupported(
-                    "uncooked UE4 SkeletalMesh chunk editor vertices are not supported".into(),
-                ));
+                // Editor-only FRigidVertex / FSoftVertex copies of the render
+                // vertices below: position, 3 packed normals, 4 UVs, colour,
+                // then 1 bone (rigid) or 8 bones + 8 weights (soft).
+                skip_fixed_array(r, 61)?;
+                skip_fixed_array(r, 76)?;
             }
             let bone_map = read_bone_map(r)?;
             let rigid = r.read_i32()?.max(0) as u32;
@@ -362,6 +381,9 @@ fn read_lod_presplit(r: &mut BinaryReader, ctx: &Ctx, sv: u8) -> Result<Lod> {
     r.skip(4)?; // Size
     let num_vertices = r.read_i32()?.max(0) as usize;
     skip_i16_array(r)?; // RequiredBones
+    if strip[0] & 1 == 0 && ctx.editor_data() {
+        read_bulk(r, files)?; // RawPointIndices (editor only)
+    }
     skip_fixed_array(r, 4)?; // MeshToImportVertexMap
     r.skip(4)?; // MaxImportVertex
     r.skip(4)?; // NumTexCoords
@@ -803,5 +825,66 @@ mod tests {
         let bytes = w.into_bytes();
         let mut r = BinaryReader::new(&bytes);
         assert!(read_skin_weights(&mut r, &ctx).is_err());
+    }
+
+    /// UE4.12 package (file version 504) with the given package flags.
+    fn ue412_pkg(package_flags: u32) -> Package {
+        use crate::package::NameTableEntry;
+        let mut pkg = Package::parse(&crate::package::build_minimal_ue1_package()).unwrap();
+        pkg.header.generation = EngineGeneration::Ue4;
+        pkg.header.version = 504;
+        pkg.header.file_version_ue4 = 504;
+        pkg.header.legacy_file_version = -6;
+        pkg.header.package_flags = package_flags;
+        pkg.names = ["None", "Root", "Pelvis"]
+            .into_iter()
+            .map(|n| NameTableEntry {
+                name: n.into(),
+                flags: 0,
+                non_case_preserving_hash: 0,
+                case_preserving_hash: 0,
+            })
+            .collect();
+        pkg
+    }
+
+    /// Two-bone reference skeleton; editor packages add each bone's ExportName.
+    fn ref_skeleton_bytes(export_names: bool) -> Vec<u8> {
+        let mut w = BinaryWriter::new();
+        w.write_i32(2);
+        for (name, parent, export) in [(1, -1, "Root"), (2, 0, "Pelvis")] {
+            w.write_i32(name);
+            w.write_i32(0);
+            w.write_i32(parent);
+            if export_names {
+                crate::package::primitives::write_fstring_fixed(&mut w, export);
+            }
+        }
+        w.write_i32(2);
+        for _ in 0..2 {
+            for v in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 5.0, 1.0, 1.0, 1.0] {
+                w.write_f32(v);
+            }
+        }
+        w.write_i32(0); // FinalNameToIndexMap
+        w.into_bytes()
+    }
+
+    #[test]
+    fn ref_skeleton_reads_editor_export_names_only_in_uncooked_packages() {
+        for (flags, export_names) in [(0, true), (0x8000_0000, false)] {
+            let pkg = ue412_pkg(flags);
+            let ctx = Ctx::new(&pkg).unwrap();
+            assert_eq!(ctx.editor_data(), export_names);
+            let bytes = ref_skeleton_bytes(export_names);
+            let mut r = BinaryReader::new(&bytes);
+            let mut sk = IrSkeleton::default();
+            read_ref_skeleton_into(&mut r, &ctx, &mut sk).unwrap();
+            assert_eq!(r.position() as usize, bytes.len());
+            let names: Vec<_> = sk.bones.iter().map(|b| b.name.as_str()).collect();
+            assert_eq!(names, ["Root", "Pelvis"]);
+            assert_eq!(sk.bones[1].parent, 0);
+            assert_eq!(sk.bones[1].bind_translation, [0.0, 0.0, 5.0]);
+        }
     }
 }

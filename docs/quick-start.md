@@ -101,6 +101,17 @@ check it with `unrealizer recipe check`, and share the `.recipe.json`:
 it holds no game content. Details: [docs/recipes](recipes/README.md) and
 [docs/character-mixer.md](character-mixer.md).
 
+## 6. Port a character into UT2004
+
+Port a character from UT99, UC1, UC2, Unreal II, or UT3 with automatic height, floor, facing, vehicle-seat, and animation calibration:
+
+```
+unrealizer port-ut2004 "<UT99>/System/BotPack.u" --asset Soldier --skins "<UT99>/Textures/SoldierSkins.utx" --name UT99Soldier -o out/UT99Soldier
+unrealizer verify-ut2004 "<UT2004>/Animations/HumanMaleA.ukx" --mesh MercMaleD
+```
+
+Add `--compile` to run `ucc make`, patch multi-skin material slots, and verify the compiled `.u` binary. Full guide: [docs/ut2004-porting.md](ut2004-porting.md).
+
 ## When something fails
 
 - **"unsupported" or "failed to parse"**: see

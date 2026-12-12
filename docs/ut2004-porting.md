@@ -1,0 +1,220 @@
+# Mathematical UT2004 Character Porting (`port-ut2004` & `verify-ut2004`)
+
+Unrealizer can port characters from **UT99 / UE1**, **Unreal Championship 1 (UC1)**, **Unreal Championship 2 (UC2)**, **Unreal II (Golem `.gem`)**, and **Unreal Tournament 3 (UE3)** into ready-to-compile **UT2004** player packages, calibrated mathematically against your installed stock UT2004 characters.
+
+You supply your own legally owned game files ([LEGAL.md](../LEGAL.md)).
+
+---
+
+## Quick examples
+
+### UT99 / UE1 (vertex-animated `LodMesh` or Bonus Pack 4 `SkeletalMesh`)
+
+```sh
+unrealizer port-ut2004 "<UT99>/System/BotPack.u" \
+  --asset Soldier \
+  --skins "<UT99>/Textures/SoldierSkins.utx" \
+  --name UT99Soldier -o ./out/UT99Soldier
+```
+
+Vertex-animated UT99 models extract a neutral standing frame, align to the matching stock UT2004 skeleton (`HumanMaleA`, `HumanFemaleA`, `SkaarjAnims`, or `Bot`), compute smooth anatomical bone-segment weights (up to 4 bones per vertex with left/right limb isolation), and link the stock UT2004 `MeshAnimation`.
+
+### Unreal Championship 1 (loose `.ukx` or `XBoxGame.umd`)
+
+```sh
+unrealizer port-ut2004 "<UC1>/XBoxGame.umd" \
+  --from uc1 --package HumanFemaleA.ukx --asset EgyptFemaleA \
+  --name HebenyUC1 -o ./out/HebenyUC1
+```
+
+### Unreal Championship 2 (auto-merges `*_Body` + `*_Head` + `*_Common` anims)
+
+```sh
+unrealizer port-ut2004 "<UC2>/Animations/K_Female.ukx" \
+  --asset lauren_body \
+  --skins "<UC2>/Textures/T_CharacterSkins.utx" \
+  --name Lauren -o ./out/Lauren
+```
+
+UC2 ports automatically pair `*_Body` with its companion `*_Head` onto UT2004's 2-slot material layout (`Body=0`, `Head=1`), merge `*_Common` animations, overlay `b_hair*` tracks onto `Idle_Rest` for character-select preview, and bind UT2004's left-hand akimbo socket (`TAG="bip01 l hand"`) onto the real UC2 bone (`nf_b_hand_L` / `sk_b_hand_L`).
+
+### Unreal II (Golem `.gem` + companion `*Anims.gem` + `.utx`)
+
+```sh
+unrealizer port-ut2004 "<U2>/Meshes/Characters/MarineLight/MarineLightBody.gem" \
+  --anim-pkg "<U2>/Meshes/Characters/Biped/ArmorAnims.gem" \
+  --skins "<U2>/textures/GlmCharactersT.utx" \
+  --name MarineLightU2 -o ./out/MarineLightU2
+```
+
+Unreal II ports rename `Merc *` bones onto `Bip01 *` / `Bone_weapon`, prefer rifle (`LG`) stance clips over pistol (`SM`) clips, apply zero-phase upper-body mocap smoothing while keeping pelvis and legs anchored, match locomotion playback rates to UT2004 speeds, detect real footstep notifies, and synthesize a seated `Vehicle_Driving` pose.
+
+### Unreal Tournament 3 (`.upk` / `.xxx` + external `AnimSet` `.upk`)
+
+```sh
+unrealizer port-ut2004 "<UT3>/UTGame/CookedPC/Characters/CH_Krall_Cine.upk" \
+  --asset SK_CH_Krall_Cine_Male01 \
+  --anim-pkg "<UT3>/UTGame/CookedPC/Characters/CH_AnimKrall.upk" \
+  --name KrallUT3 -o ./out/KrallUT3
+```
+
+UT3 ports merge compatible external `AnimSet` packages (`--anim-pkg`), map UT3 gameplay sequences onto UT2004 `xPawn` slots, append UT2004's 16 required alias leaf bones without altering original UT3 vertex weights, and pin unkeyed PhysX cloth and hair tracks to their exact `.psk` bind translation so UE2 ActorX never collapses them to `(0,0,0)`.
+
+UT3 custom characters often split into parts that each carry their own material (for example `*_Torso` with the body texture and `*_Head` with the head texture). Port the body part with `--asset` and add the head part with `--head`; it is merged as skin slot 1 (`FaceSkin`). A mesh that still has only one material reuses its body skin as `FaceSkin`, which the UT2004 player record needs.
+
+**UT99 Boss (Xan):** the PC `BotPack.u :: Boss` vertex mesh has no matching PS2 skeleton or UV layout, so the automatic UT99 path gives poor deformation. Port a hand-rigged UT3 version instead, for example the Xan Mk I from the "UT99 Robots for UT3" pack, which keeps its UT3 weights and plays UT3's human animations:
+
+```sh
+unrealizer port-ut2004 CH_UT.upk --from ut3 --asset SK_CH_XanMk1_Torso --head SK_CH_XanMk1_Head \
+  --anim-pkg "<UT3>/UTGame/CookedPC/Characters/CH_AnimHuman.upk" --name XanBoss -o ./out/XanBoss
+```
+
+Xan uses the automatic stock grip (owner, 2026-12-11: "Go with the closer to stock"), 1% of height from
+stock against the release pack's 15%. `--keep-source-grip` keeps his own UT3 rifle hold instead; it was the
+earlier choice because the stock grip raises his arms while his shoulder pads stay on the collarbone.
+
+---
+
+## Automatic mathematical calibration
+
+When a UT2004 install is detected (or passed via `--ut2004 <DIR>`), `port-ut2004` measures the closest stock archetype (`HumanMaleA.MercMaleD`, `HumanFemaleA.MercFemaleA`, `SkaarjAnims.Skaarj2`, `Jugg.JuggMaleA`, or `Bot.BotA`) and runs:
+
+1. **Quarter-turn facing alignment:** Compares the character's horizontal left-to-right body axis against stock UT2004 and snaps `RotOrigin.Yaw` in 90-degree increments so the character always faces `+X` forward.
+2. **Scale and floor grounding:** Solves `MESH SCALE` and `MESH ORIGIN` so standing height and foot-sole Z match the stock archetype, and anchors grounded run/walk/crouch loops to the floor.
+3. **Quaternion continuity and loop seams:** Normalizes non-unit rotations and removes antipodal sign flips (`dot < 0`) so UE2 quaternion slerp never twists limbs backwards mid-clip.
+4. **Weapon basis calibration:** Aligns `Bone_weapon` barrel aim (`dot -> 1.000`) on Biped-family rigs.
+5. **Two-bone IK vehicle seating:** Synthesizes `Vehicle_Driving` directly in pawn space when missing or unseated, keeping hands and feet level on controls and pedals. Every seated clip (source or synthesized) is then moved so the pelvis sits at stock's seated height above the floor, scaled by body height, so the driver sits on the seat instead of floating over it. Finally every seated clip is matched to stock frame by frame (`align_vehicle_seat`): hands, knees and feet go to stock's pelvis-relative places scaled by Idle_Rest height (the measure `portcheck` uses). Each leg picks the knee/foot placement with the lowest summed error on its own bone lengths; digitigrade legs (UT3 Krall) aim the thigh at stock's knee and bend knee and hock to put the foot on stock's.
+6. **Gait speed and footstep notifies:** Matches locomotion cycle rates to UT2004 speeds (`440 UU/s` run, `176 UU/s` walk/crouch) and inserts `PlayFootStepLeft` / `PlayFootStepRight` notifies at real foot-landing frames. Notifies are written as `#exec ANIM NOTIFY` lines **after** `#exec ANIM DIGEST` (before it, ucc drops them silently).
+6a. **Core slot fill:** Stock moves the character lacks (`TurnL/R`, `Rifle_Aimed/Burst`, `Biggun_*`, `Crouch_Aimed/Burst`, `WallDodge*`, `DoubleJump*`, `Weapon_Switch`, `Hit*`) are filled from the character's own nearest clip; hits with no source get a short synthesized flinch. Swim clips are not invented (UC2 has none).
+6b. **Stock timing parity:** Run/walk/crouch loops are retimed so planted-foot speed matches the stock archetype (no foot slide), and dodges, jumps, hits and weapon switch are retimed to within 10% of stock length.
+6c. **Clips that cannot fit (Unreal II, U2XMP and other generic UE2 sets):** a source clip is set aside and stock's clip is moved onto the skeleton instead when it is a held pose where stock's moves (Unreal II dodges), a movement loop with the trunk turned over 35 degrees (Unreal II strafes), a loop whose stride needs under 0.67x or over 1.5x speed, or a timed one-shot under half or over twice stock's length. The port report names each swap and why. A stock loop moved onto a short-legged body keeps pace up to 1.25x, then splits the gap between step rate and foot slide, capped at 1.5x. Facing is solved from the forward run first (the planted foot of `RunF` slides straight back), the idle stance second.
+6c. **Per-frame weapon hold:** In the hold clips (`Idle_Rifle`, `Idle_Biggun`, `*_Aimed`, `*_Burst`, `Crouch_*`) the gun hand and support hand are solved by two-bone IK to where the stock archetype holds the gun, frame by frame, scaled by height, with the elbow pole aimed at stock's elbow. `--keep-source-grip` turns this off (Xan Boss used it until 2026-12-11; his UT3 shoulder pads ride up a little under the stock grip).
+6d. **Player sex:** `.upl` `Sex=Female` is set from the same name/skeleton guess used to pick the stock archetype (catches UT99 `SGirl`/`FCommando`, UC1 `*Fem*`, UC2 heroines).
+7. **Retail 3369 `.upl` safety:** Prevents stock roster name collisions (auto-suffixing `_UT99`, `_UC1`, `_UC2`, `_U2`, `_UT3`), checks required fields and duplicate names, and flags any `Menu=` value other than `""` or `"SP"` (non-standard `Menu=` values hide characters behind a question mark on retail 3369; `port-ut2004` emits an empty `Menu=""` by default). Note: `--anim-pkg` accepts both external UT3 `AnimSet` `.upk` files and companion Unreal II `*Anims.gem` files.
+
+---
+
+## Compiling and binary verification (`--compile` & `verify-ut2004`)
+
+Add `--compile` to stage directly into your UT2004 install (or a sandbox copy passed with `--ut2004 <DIR>`), register the package, run `ucc make`, automatically patch any zeroed multi-material `FMeshMaterial.TextureIndex` entries on the compiled `.u`, and verify the built binary:
+
+```sh
+unrealizer port-ut2004 "<UT99>/System/BotPack.u" \
+  --asset Soldier --skins "<UT99>/Textures/SoldierSkins.utx" \
+  --name UT99Soldier --ut2004 "<UT2004>" --compile --strict
+```
+
+You can also run the standalone verifier on any existing UT2004 character `.ukx` or `.u` package (including community mods or your own packs):
+
+```sh
+unrealizer verify-ut2004 "<UT2004>/Animations/MyPack.ukx" \
+  --mesh MyChar --upl "<UT2004>/System/MyPack.upl" --strict
+```
+
+### Verification checks
+
+| Check | What it verifies |
+|---|---|
+| `scale` | Standing height vs matched stock UT2004 archetype |
+| `ground` | Idle sole height and worst grounded locomotion floor drift (`UU`) |
+| `weapons` | Right-hand hold position and `Bone_weapon` barrel aim dot product (on Biped rigs) |
+| `vehicles` | Mean and worst joint deltas in `Vehicle_Driving` against stock UT2004 |
+| `animations` | Core UT2004 slot coverage, antipodal quaternion sign flips, and loop seams |
+| `foot_slide` | Median planted stance-foot backward ground speed during `RunF` vs UT2004's `440 UU/s` pawn run speed |
+| `fmesh_materials` | Binary `FMeshMaterial.TextureIndex` validity on multi-material meshes (`.ukx`/`.u`) |
+| `retail_3369_imports` | Static import scan rejecting OldUnreal-only dependencies (`PlayerSounds2`, etc.) |
+| `upl` | Quoted-comma `.upl` parser checking missing fields, duplicates, retail locks, and stock name clashes |
+
+Pass `--json` before either command (`unrealizer --json verify-ut2004 ...` or `unrealizer --json port-ut2004 ...`) for machine-readable output, or call `unrealizer_verify_ut2004` / `unrealizer_port_ut2004` through the [MCP server](mcp.md).
+
+## Full 5-game visual + retail-3369 engine soak test (sandbox)
+
+Run the end-to-end verification matrix across UT99, UC1/UE2, UC2, Unreal II, and UT3 in an isolated sandbox (never touching the live Steam install):
+
+```sh
+python3 scripts/verify_ut2004_sandbox_matrix.py [--ut99-roster] [--cases-json extra.json [--only-extra]] [--keep-sandbox]
+```
+
+`--ut99-roster` adds the PC UT99 SGirl, Commando, FCommando and Boss meshes. `--cases-json` adds your own cases (a JSON list of objects with `label`, `name`, `from`, `source`, `asset`, `head`, `skins`, `anim_pkgs`), and `--only-extra` runs just those.
+
+The harness compiles all five ports via `port-ut2004 --compile`, checks all 8 binary metrics (including `foot_slide`), renders a 5x3 visual contact sheet (`Idle_Rifle`, `RunF`, `Vehicle_Driving`) directly from the compiled `.u` binaries, and boots a live retail-3369 UT2004 dedicated server (`wine UCC.exe server`) with a probe mutator verifying `.upl` roster visibility, `DynamicLoadObject` mesh/skin/species loads, live `xPawn.Setup`, and animation playback.
+
+---
+
+## Team skins
+
+Every port gets `<BodySkin>_0..3` (red, blue, green, gold) and, when the face slot has team art, `<FaceSkin>_0..3` plus `TeamFace=1` (`ut2004_port/team.rs`). Team-coloured slots are moved to skins 0 and 1, because UT2004's `SpeciesType.SetTeamSkin` only swaps those two. Each game keeps its own method:
+
+| source | how |
+|---|---|
+| UT99 `<skin>T_0..3`, Unreal II `<stem>_Red/_Blue/_Green/_Gold` | the game's own four textures |
+| UT3 `_VRed_`/`_VBlue_`, UT2004/UC1 `<skin>_0/_1` | red and blue as shipped; green and gold are the red art hue-rotated inside the red-vs-blue region to 120 and 60 degrees (UC2 `TeamInfo` hues). This is how UT99 built its own four (checked: 5-10/255 mean error vs UT99's real green and gold) |
+| UC2 `<stem>_Team` | UC2 `TeamSkinShader.psh`: `lerp(team, team * c0, saturate(128 * team.a))` with UC2 `TeamInfo` colours, alpha from the neutral skin. The shader's self-illumination from the same selector is not carried over |
+
+`port_report.json` lists `team_skins` (method, sources, region share, hue rotation). The sandbox soak calls `SetTeamSkin` for all four teams and checks the pawn's skins.
+
+## Moves the source has none of
+
+If a source has no clip at all for a stock slot (UC2 has no swimming), `SwimF/B/L/R` and `Swim_Tread` are stock's clips moved onto the character's skeleton (`motion.rs::retarget_stock_clip`): pelvis and spine take stock's change of orientation and height-scaled move, spine and arm/leg segments point where stock's do, head/hands/feet take stock's orientation change. The port notes the largest segment angle off stock (UC2 Lauren: 0.36 deg).
+
+## Port voices
+
+`python3 scripts/port_voice_spec.py --out <dir>` writes one voice spec per lineup port from the release packs' own voice and sound-group classes (UT99: `UT99Voice_*` + `voice_map.json`; UT3: `Voice_UT3_*` + `Effort*`; UC2: `Voice_UC2_*` + `SoundGroup_UC2_*`; U2: `U2Voice_*` + `U2SG_*`; UC1: stock female merc voice + UC1's fuller pain/death list). Then `port-ut2004 ... --voice <dir>/<Name>.json`; the sandbox matrix takes `--voices <dir>`.
+
+The port gets `<Pkg>Voice`, `<Pkg>SoundGroup` (the species' stock group with the spec's sounds on top) and `<Pkg>Species`, and its `.upl` gets `Species=<Pkg>.<Pkg>Species` and `Voice="<Pkg>.<Pkg>Voice"`. Sounds from the packs' packages are copied into the port's `.u` (group = role) and levelled per clip to the stock median of their role; stock sounds the pack points at stay references. Mapping: UT99 Soldier/PS2 Male -> Male Two, SGirl -> Female Two, Commando -> Male One, FCommando -> Female One, Boss and UT3 Xan -> Boss (UT3 has no Xan voice set), Krall -> Krall Scythe, U2 Marine -> M21 Marine (MarineMedium), UC2 Lauren -> Lauren.
+
+## Port effects
+
+The same spec carries an `fx` block: the code-driven effects each game's release pack wires in its species `Setup`, so the port triggers them the way the pack (and the source game) does. `port_voice_spec.py` reads the pack species chain (base to leaf), keeps the effect statements (helpers spawned on the pawn, footsteps by floor, spawn-in / de-res effects, body-impact sounds, gib group) and drops the ones about the pack's own mesh, skins or records. Classes that test the pack's mesh by name (UC2 `UC2MotionEffects`, `UC2RaidenBodyFX`, `UC2Footsteps`) are copied into the port as `<Pkg>_<Class>` with the test pointing at the port's mesh; the rest are used from the pack's `.u` (`#exec OBJ LOAD`). The species gets a static `Setup` that runs these lines after `Super.Setup`.
+
+- UC2 (Lauren, Raiden): per-surface footsteps, double-jump bursts on hands and feet, landing puffs, cold breath (Raiden), Raiden's pulsing lightning shell (`K_Male.Raiden_FX`, animated by the owner), UC2 head gibs.
+- UT3 Krall: UT3 spawn-in and de-res, body-impact sounds, footstep rhythm (`UT3FootstepCadence`), the FX controller, Krall gibs.
+- U2 Marine: per-surface U2 footsteps, U2 spawn effect, body impacts, U2 gibs.
+- UC1: `UC1PawnFX` (UC1 death moves and de-res).
+- UT99 (the pack only sets gibs): footsteps from UT99's own `TournamentPlayer.FootStepping`, one of `BotPack.FemaleSounds` stone02/04/05 at random on every floor, levelled to stock's step loudness (`footsteps` in the spec).
+
+Ragdoll: each port gets its own, built from its source game's physics data (`ka.rs`), written as `KarmaData/<Pkg>.ka` and named in the record (`Ragdoll=<Pkg>`). The spec's `fx.ragdoll_source` names the source (`ka` file or UE3 package, `asset`, extra `chains`):
+
+| Port | Source | Extra |
+|---|---|---|
+| UC2 Lauren | UC2 `KarmaData/RagDolls.ka` `Lauren` (24 parts, her tails) | |
+| UC2 Raiden | UC2 `RagDolls.ka` `Anubis` (UC2 gives him the male ragdoll) | loincloth chains `FrontLoin`, `RearLoin` |
+| UC1 | UC1's own `Human.ka` `Female2` (Xbox disc, UT2003-era shapes) | ponytail |
+| UT3 Krall | UT3 `CH_AnimKrall.upk` PhysicsAsset (32 bodies, 11 cloth flaps) | |
+| Xan | UT3 `CH_AnimHuman.upk` `SK_CH_BaseMale_Physics` | |
+| UT99 (no ragdolls in UT99) | UT2004 `Human.ka` `Male2` / `Female2` | SGirl, FCommando ponytails |
+| U2 Marine | U2 `Player/PlayerRagdoll.gem` (U2 gave Marines none; they share the player's skeleton) | |
+
+Fitting keeps the source's shapes, masses, joint types, limits and child-side joint frames; scales lengths by the port's size against the source's (median over joints); rebuilds every `PART` frame and the parent side of every joint (`POS2`, `*_AXIS2`) from the port's bind pose, so each joint starts at rest. Ragdolls are in engine space: ActorX `.psk` files are Y-mirrored against it (import mirrors them back), so the port's bones are mirrored before fitting. The notes give the largest joint-frame change against the source (UC2 Raiden 5 degrees; Krall 32 at the forearms, whose bind pose differs from the gameplay mesh the PhysicsAsset was made on). Unreal II Golem ragdolls (`GemRagdoll`) are read by `ka.rs::from_golem_ragdoll`: 16 shaped solids (boxes, capsules) of 66 plus the 4 shapeless ones between them (spine, spine2, clavicles) as bodies without geometry, hinge joints with U2's limits (knees 0-90, elbows 0-115 degrees); parts touch only the world (U2's capsules overlap). UE3 PhysicsAssets are read by `assets/ue3/physics.rs`: shapes in Unreal units, joint positions already x0.02, swing/twist limits in degrees (unlimited = 2.6 rad); masses follow shape volume and sum to 1 like UT2004's own; cloth bodies touch only the world. Extra chains are thin light capsules on loose cones that touch only the world. Unreal II ragdolls are matched by the template roles of their joint tree and fitted bone by bone (`fx.ragdoll_source.skeleton` names the `.gem` with the bind skeleton when the ragdoll file has none). Without a source the port falls back to the first installed ragdoll whose bones the mesh has (`ragdoll.rs`); when neither the source's ragdoll nor an installed one fits (a stock ragdoll with a bone the mesh lacks closes UT2004 on death), `ka.rs::auto_ragdoll` builds one from the skeleton: a capsule on each main bone (no nubs, ends, fingers, toes, face or helper bones, none shorter than 4% of the body) on a cone joint to its nearest kept parent. `unrealizer ragdoll <src> --asset A --psk P.psk --name N [--mesh-scale k] [--skeleton S.gem] -o X.ka` fits one ragdoll on its own (appending to `X.ka` replaces a same-id asset).
+
+Live check: `scripts/verify_ut2004_fx_client.py` (after the matrix with `--keep-sandbox`) runs the OldUnreal 3374 Linux client on a private Xvfb display (effects only spawn where the game draws, so the dedicated-server soak cannot see them), spawns every port and logs and photographs: helpers after `Setup`, a real double jump, the spawn-in effect, gibs, then each death one at a time (UT2004 keeps only 4 ragdolls and drops the oldest) with a close-up of the body and its head-to-root span before and after. `--gib-odd` gibs the other half. `--names Raiden,UC2RaidenSB` puts the pack's Raiden beside the port's. `--bots ROUNDS [--record SECONDS]` plays (and films) a bot match as the ports. `--lineup ANIMS.txt --names A,B` stands stock Natron and Sphinx beside the named ports in open air, loops each listed animation on all of them and films it from the front, the side and above (`lineup.mp4`); `scripts/lineup_review.py strips` turns a film into sheets, `compare` stacks a before and an after film in step.
+
+## Release packs vs ports
+
+`scripts/release_lineup.py --matrix <matrix_report.json> --sandbox <sandbox> --out <dir>` runs `portcheck` once per port and once per matching release-pack character and writes a side-by-side table. Last run: [ut2004-port-lineup.md](ut2004-port-lineup.md).
+
+---
+
+## Status (2026-12-11, local only)
+
+Checked against the porting checklist (`~/Projects/ut2004-port-check`, `portcheck check` with a `[reference]` pin per port), 12-character sandbox (UC2 Raiden added 2026-12-11):
+
+- timing PASS on every port (Lauren's swim now filled); scale PASS 11/11; team skins PASS (all four colours, live `SetTeamSkin` check 11/11); weapons within 4% of stock on every port (Xan Boss on the stock grip since 2026-12-11); vehicles PASS on every port (0.3-2.5% of height; UT3 Krall 5.4%, hands kept clear of the snout).
+- Retail 3369 soak: 11/11 load, animate and switch team skins.
+- Against the release packs (9 pairs; same status ranked by the measured gap to stock): ports better on 38, release better on 0, same on 16. The 16 ties are exact by the checklist's own rule: scale (any idle height inside the stock range passes) and team skins (4 of 4 colours on both). Xan Boss moved to the stock grip (owner, 2026-12-11): weapon hold 0-1% of height vs the pack's 15%/22%.
+- Footing: idle, walk, run and turn clips get stock's lowest point and stock's average footing (`motion.rs::match_stock_floor_track`, step 5e2, phase-free: the clip's own bob is moved and scaled), so `portcheck` ground is at most 1.9 UU on every port (packs 2.2-8.8).
+- Sound: every port has its own voice (taunts, orders, acks) and effort sounds (pain, death, jumps, landings) from its source game, as the release packs mapped them, built into the port's own `.u` and levelled to stock UT2004 loudness per role. `portcheck` sound PASS on all 9 lineup ports, every role within 0.4 dB of stock (see "Port voices" below). Live probe: all 11 load their voice class and play their own pain and death sounds.
+- Precision pass (2026-12-11, owner "all 5"):
+  1. Weapon-hold clips take stock's frame count and rate, so every stock sample lands on a solved key: gun hand 0% of height from stock on every port (was up to 4% between keys). Footing runs three passes.
+  2. Gameplay attach points: ports get every tag UT2004 script asks for (`righthand` gun, `head` headshot zone, `spine`, `lthigh`/`rthigh`, `lfarm`/`rfarm`, `lfoot`/`rfoot`, `lshoulder`/`rshoulder`) as `ut_*` helper bones whose frame equals the stock bone's at Idle_Rifle frame 0 (`motion.rs::add_stock_sockets`, step 5g; `righthand` uses stock's `128,64,64` rotator). Before this the ports had none, so the third-person gun fell back to the mesh root. The gun hand turns the way stock's does on every hold frame. Live check (probe holds each pawn in Idle_Rifle frame 0 and reads the tags a tick later): all 11 ports attach all 12 tags; gun socket 0.0 degrees from stock on every port.
+  3. `portcheck` samples every frame (max of both clips' frame counts, at least 16) and vehicles reports the worst frame.
+  4. Seat: the pelvis may tilt (12 degrees pitch, 6 roll) when that brings knees and feet closer to stock's; spine keeps its orientation. Vehicles 0.2-1.9% of height (was 0.3-2.5%); Krall 5.3%.
+  5. Compiled read-back (`verify.rs::compare_compiled_to_ir`, `compiled_roundtrip` check after every compile): ucc's import and digest move a joint at most 0.22 UU and 0.38 degrees on the matrix. That is the floor; pass is set at 0.5 UU / 1 degree.
+- Ragdolls (2026-12-11): every port has its own `KarmaData/<Pkg>.ka` from its source game (UC2 `RagDolls.ka`, UC1's disc `Human.ka`, UT3 PhysicsAssets with Krall's 11 cloth flaps, U2's player Golem ragdoll for the Marine, UT2004's own human ragdoll for UT99) plus flopping chains (Raiden's loincloth, UC1 / SGirl / FCommando ponytails). Live 3374 client, one death at a time: 12/12 go to a Karma ragdoll, no crash or assert, head-to-root span within 3% on 9 ports (Xan curls up to 62%, Krall stretches out of his hunch to 122%); close-ups of every body lying on the ground.
+- Support hand: 0% of height off its stock place on the gun on every port (was 0-7%, Xan worst). Two causes: the same between-key error as the gun hand (fixed by the stock frame count), and arms too short to reach (Marine): `motion.rs::reach_with_clavicle` swings the clavicle toward the target first when it is beyond 99.5% of arm reach.
+- Effects (2026-12-11, owner "extra fx like Raiden lightning and jumping particles and breathing etc all linked code"): every port runs its game's effect code (see "Port effects"). Live 3374 client, 12 ports: all helpers spawn; double jump fires UC2's bursts (Necris for Lauren, Raiden's for Raiden; UT3 Krall's dodge burst); spawn-in uses each game's effect (UT3 `UT3TransOutRed`, U2 `U2SpawnEffectRed`); 48 gibs; all 12 die with no crash. Raiden's lightning shell draws and pulses on the port exactly as on the pack's Raiden (same mesh, both `LastRenderTime` live, same on/off timing). Retail soak 12/12; lineup better 43 / worse 0 / same 17.
+- Open: UC1 has no matching release character for the stock-merc test asset; U2 pack has no MarineLight (compared with MarineMedium).
+
+## Whole rosters
+
+`python3 scripts/port_roster.py unreal2 --out <dir> [--only A,B] [--ut2004 <sandbox> --compile]` ports a game's whole roster in one go: 36 Unreal II characters (8 Marine Light variants, Marine Medium / Heavy, 3 Izanagi, 3 Merc Fem, 3 Skaarj, colonists, the story characters and the 6 U2XMP classes). Each entry names its source file and variant, animation set and the game's own ragdoll; voice, sounds and effects come from the U2 release pack's classes via its `xplayersU2Chars.upl` record (`port_voice_spec.py`). Writes `specs/`, one port per character and `roster_report.json` (result, warnings, ragdoll). Unreal II body variants mount the head their blueprint names (`AttachBlueprint`), from the head or helmet file. Story characters, which U2 never gave team colours, take the pack's derived team skins with `--team-skins <dir>` (`<SlotTexture>_Red|Blue|Green|Gold.png`).

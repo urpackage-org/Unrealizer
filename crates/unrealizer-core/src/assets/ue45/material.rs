@@ -1134,6 +1134,16 @@ fn classify_texture_role(param_name: Option<&str>, tex_name: &str) -> TexRole {
     if has_suffix(&["_a", "_alpha", "_opacity", "_mask"]) {
         return TexRole::Mask;
     }
+    // Layered-material channel masks and bakes, never a base colour
+    // (Infiltrator `*_MaterialMask01`, `*_BootMask`, `*_MatBlend`, `*_Var`,
+    // `*_Detail` / `*_Decal` channel packs, `*_Shade` = packed cavity/AO).
+    let last = trimmed.rsplit('_').next().unwrap_or(trimmed);
+    if last.contains("mask") || ["matblend", "var", "detail", "decal"].contains(&last) {
+        return TexRole::Mask;
+    }
+    if last == "shade" {
+        return TexRole::Ao;
+    }
     TexRole::Unknown
 }
 

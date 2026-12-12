@@ -23,6 +23,7 @@ use crate::ir::{
     IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrMorphSequence, IrMorphTarget,
     IrSkeletalMesh, IrSkeleton, IrVertex,
 };
+use crate::package::unrealfile::Unrealfile;
 use crate::package::{ExportEntry, Package};
 
 use super::mesh::{read_mesh_base, MeshBase};
@@ -56,6 +57,10 @@ pub fn read_vertex_mesh_export(
     export: &ExportEntry,
     data: &[u8],
 ) -> Result<IrSkeletalMesh> {
+    if Unrealfile::is_unrealfile(data) {
+        let base = super::unrealfile::read_mesh_base(pkg, export, data)?;
+        return build_mesh(&export.object_name, &base, false);
+    }
     let class = export_class_name(pkg, export);
     let lod = !class.eq_ignore_ascii_case("Mesh");
     let mut r = export_reader(pkg, export, data)?;

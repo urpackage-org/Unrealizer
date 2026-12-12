@@ -461,6 +461,8 @@ struct GpuModel {
     /// Photo-mode scenery: receives shadows but casts none.
     backdrop: bool,
     model_bind: wgpu::BindGroup,
+    /// Model uniform, rewritten in place when only the transform changes.
+    model_buf: wgpu::Buffer,
     materials: Vec<(wgpu::BindGroup, unrealizer_core::ir::material::BlendMode)>,
     /// Wireframe lines, built the first time a frame shows them and dropped
     /// when the pose changes (big maps never pay for them otherwise).
@@ -1259,9 +1261,29 @@ impl ViewportRenderer {
     }
 
     /// Animation frame: rewrite vertex data in place, rebuild line overlays.
+    /// Only models whose pose or transform changed are touched (a movie moves
+    /// a few actors through a large static map).
     fn update_poses(&mut self, queue: &wgpu::Queue, scene: &Scene) {
         let visible = scene.models().iter().filter(|m| m.visible);
         for (gpu, m) in self.models.iter_mut().zip(visible) {
+            let same_pose = match (&gpu.pose, &m.pose) {
+                (None, None) => true,
+                (Some(w), Some(p)) => w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, p)),
+                _ => false,
+            };
+            if gpu.transform != m.transform {
+                let model_uniform = ModelUniform {
+                    model: m.transform.to_cols_array(),
+                    normal_matrix: m.transform.inverse().transpose().to_cols_array(),
+                };
+                queue.write_buffer(&gpu.model_buf, 0, bytemuck::bytes_of(&model_uniform));
+                gpu.transform = m.transform;
+                // The wireframe is in world space.
+                gpu.wire = None;
+            }
+            if same_pose {
+                continue;
+            }
             let vertices = mesh_vertices(&m.mesh, m.pose.as_deref());
             for part in &gpu.parts {
                 match &part.remap {
@@ -1313,7 +1335,7 @@ impl ViewportRenderer {
         let model_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("model"),
             contents: bytemuck::bytes_of(&model_uniform),
-            usage: wgpu::BufferUsages::UNIFORM,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let model_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("model"),
@@ -1470,6 +1492,7 @@ impl ViewportRenderer {
             transform,
             backdrop: false,
             model_bind,
+            model_buf,
             materials,
             wire,
         }

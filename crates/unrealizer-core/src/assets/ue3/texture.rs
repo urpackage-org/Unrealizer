@@ -43,7 +43,7 @@ const MAX_TFC_MIP_BYTES: usize = 64 << 20;
 /// UE3 `EPixelFormat` ordinals. See the module doc comment for confidence
 /// level; unmapped values (render-target or platform-specific formats)
 /// return `None`.
-fn format_from_ordinal(ordinal: u8) -> Option<TextureFormat> {
+pub(super) fn format_from_ordinal(ordinal: u8) -> Option<TextureFormat> {
     match ordinal {
         2 => Some(TextureFormat::Bgra8), // PF_A8R8G8B8
         3 => Some(TextureFormat::G8),    // PF_G8
@@ -441,7 +441,7 @@ fn read_external_mip(
     decompress_bulk(&raw, flags, count, endianness)
 }
 
-fn expected_mip_bytes(format: TextureFormat, width: u32, height: u32) -> usize {
+pub(super) fn expected_mip_bytes(format: TextureFormat, width: u32, height: u32) -> usize {
     let (w, h) = (width as usize, height as usize);
     match format {
         TextureFormat::G8 => w.saturating_mul(h),

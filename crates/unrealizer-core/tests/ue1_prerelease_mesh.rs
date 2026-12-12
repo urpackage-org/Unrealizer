@@ -5,7 +5,6 @@
 //! skips cleanly when it is not mounted (or `UNREALIZER_TEST_ASSETS` is set
 //! empty, as in a clean checkout).
 
-use std::path::PathBuf;
 
 use unrealizer_core::assets::common::export_class_name;
 use unrealizer_core::assets::ue1;

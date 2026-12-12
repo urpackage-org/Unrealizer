@@ -155,6 +155,7 @@ Known quirks:
 - **imports**: Retail 3369 and OldUnreal 3374 ship different XGame defaults (PlayerSounds2.uax exists only in 3374). Check every shipped import against both installs. _(source: UT3 / UT2004 format notes)_
 - **scale**: Match stock on-screen height: males about 92.4 UU, females 92.0, Skaarj 93.8 in Idle_Rifle. _(source: UT99 format notes)_
 - **packages**: Not every UT2004 package is version 118-128: 30 textures packages are version 99 and Sounds/Announcer.uax is 68. Tell the game from the install, not the version alone. _(source: Unrealizer scan of the Steam UT2004 install, 2026-12-01)_
+- **prototype**: The Nov 2001 UTX build 763 (version 94, licensee 14) stores player bodies as ecaMesh/ecaSkin/ecaAnim (XPlayers_rc.u, XPlayerAnims_rc.u), not SkeletalMesh. convert/render take the ecaMesh name (mBotD); skins come from PlayerSkins.utx by name (<Name>BodyA, <Name>HeadA). _(source: Unrealizer format notes)_
 
 <a id="unreal2"></a>
 ## Unreal II: The Awakening
@@ -209,6 +210,7 @@ Known quirks:
 - **imports**: Retail 3369 and OldUnreal 3374 ship different XGame defaults (PlayerSounds2.uax exists only in 3374). Check every shipped import against both installs. _(source: UT3 / UT2004 format notes)_
 - **scale**: Match stock on-screen height: males about 92.4 UU, females 92.0, Skaarj 93.8 in Idle_Rifle. _(source: UT99 format notes)_
 - **packages**: Not every UT2004 package is version 118-128: 30 textures packages are version 99 and Sounds/Announcer.uax is 68. Tell the game from the install, not the version alone. _(source: Unrealizer scan of the Steam UT2004 install, 2026-12-01)_
+- **prototype**: The Nov 2001 UTX build 763 (version 94, licensee 14) stores player bodies as ecaMesh/ecaSkin/ecaAnim (XPlayers_rc.u, XPlayerAnims_rc.u), not SkeletalMesh. convert/render take the ecaMesh name (mBotD); skins come from PlayerSkins.utx by name (<Name>BodyA, <Name>HeadA). _(source: Unrealizer format notes)_
 
 <a id="uc1"></a>
 ## Unreal Championship (Xbox)

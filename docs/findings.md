@@ -5,6 +5,30 @@ says how it was verified. Newest first inside each section.
 
 ## UE4 / UE5 packages
 
+- **Uncooked UE4.12 skeletal meshes are the cooked 4.12 layout plus three
+  editor-only fields** (2026-12-11, Infiltrator demo saves, file version 504,
+  `PackageFlags` without `0x8000_0000`, only 2 custom versions so
+  `FSkeletalMeshCustomVersion` is 0): each `FMeshBoneInfo` carries an
+  `ExportName` FString (ver >= 370, not filter-editor-only; also true for
+  `USkeleton`), each `FSkelMeshChunk` carries `RigidVertices` (61 bytes each)
+  and `SoftVertices` (76 bytes: pos, 3 packed normals, 4 UVs, colour, 8 bones
+  + 8 weights) when its strip flags keep editor data, and `RawPointIndices`
+  (bulk) sits between `RequiredBones` and `MeshToImportVertexMap`. The render
+  `FSkeletalMeshVertexBuffer` is still serialized, so skipping those three gives
+  LOD0. Symptom before the fix: "table index 1818578944 out of range" (FString
+  bytes read as an FName). Verified on all 5 character meshes: counts match
+  between render and glTF, all weights sum to 1.
+- **Uncooked texture sources are ZLIB bulk holding a PNG with red/blue
+  swapped** (2026-12-11, same project): `Source` struct props give
+  `SizeX/SizeY/Format/bPNGCompressed`; after `UTexture`'s strip flags comes an
+  `FByteBulkData` with flags 3 (end of file + ZLIB) whose payload is a UE4
+  `FCompressedChunkInfo` stream (`i64` tag, block 131072, sizes, pairs). The
+  inflated PNG for `TSF_BGRA8` stores BGRA bytes as RGBA: skin came out blue
+  until R/B were swapped; normal maps average (127,129,243) after the swap.
+  These characters use layered materials (`*_MaterialMask01`, `*_Detail`,
+  `*_Var`, `*_Shade` channel packs) with no diffuse, so only heads, hair,
+  lashes and decals carry colour.
+
 - **The summary layout is fully gated by three versions** (`LegacyFileVersion`,
   `FileVersionUE4`, `FileVersionUE5`) plus the editor bit
   (`PackageFlags & 0x8000_0000 == 0`). Guessing table strides breaks on real
@@ -266,6 +290,37 @@ says how it was verified. Newest first inside each section.
 - **Golem `.gem`** (`Aida.gem`): `LGEM` skeletal container — now natively decoded (see "Unreal II Golem (`.gem` / `LGEM`), 2026-12-01" below).
 
 ## UE2 (UT2004 / UC2) characters
+
+- **UTX build 763 (Nov 2001 UT2003/UC prototype, v94 lic 14) bodies are
+  `Deca*` objects, not `USkeletalMesh` (2026-12-11).** Layout read from
+  `Engine.dll` `DecaSkin/DecaMesh/DecaAnim::Serialize` + `ImportDecaModel`
+  (Ghidra), checked by parsing all 96 `ecaSkin`, 48 `ecaMesh` and 29 `ecaAnim`
+  exports to their exact end and rendering all 24 bodies. Reader:
+  `assets/ue1/eca.rs`.
+  - `ecaSkin`: props, i32 NumPoints, i32 NumWedges, TArray bones (FName,
+    i32 flags, 4×i16 quat /16383, 3×i16 pos /100, i32, i16 parent, u16),
+    TArray sections (u16, i32, u16 material, TArray<u16> wedge indices,
+    i32 count, i32 kind 2=list 3=strip, i32), TArray 3x4-float inverse binds,
+    TArray points (pos, normal floats), TArray influences (u16 point, u16
+    bone, f32 weight), i32, TArray wedges (f32 u, f32 v, u16 point), TArray
+    point faces (14 bytes), TArray edges (26 bytes on disk, 28 in memory).
+  - Bones keep the UE2 rule (root unconjugated, children conjugated): the
+    inverse binds match only that way. The importer already flipped the PSK
+    Y axis (quat x,-y,z,-w; pos and points -y; wedge swap), so data is engine
+    space as-is. Strip triangles swap corners on odd steps; stored order then
+    matches the stored normals.
+  - `ecaMesh`: UPrimitive (box, sphere), TArray<obj> skin LODs (best first),
+    obj DefaultAnim, obj anim, FVector origin, FVector scale, 3×i32 rotator,
+    TArray<obj>, TArray of 100-byte weapon attachments (i32, bone, tag,
+    floats), obj last skin. The anim link is an import into XPlayerAnims_rc.
+  - `ecaAnim`: props, TArray bones (same struct; last u16 = byte offset of the
+    bone inside a key record, flags bit0 = no position, bit1 = no rotation),
+    TArray sequences (u16 first key, u16 keys, f32 rate, TArray<f32> key times
+    as 0..1 fractions plus a loop sentinel, FName name, FName group, f32
+    frames), TArray<u8> key records, i32 record size.
+  - Skins: no texture refs in the mesh; the `XPlayers.u` classes use
+    `PlayerSkins.<Name>BodyA` (slot 0) and `<Name>HeadA` / `HeadB` (slot 1).
+    mBotC and mJuggFemaleB have a third slot with no named skin.
 
 - **Load characters by name.** In `HumanFemaleA.ukx` the first SkeletalMesh
   export is `MercFemaleB` (31 bones); the tracer `MercFemaleA` has 39 bones,
@@ -1218,3 +1273,266 @@ sockets every frame. What it showed on build 4:
 - Duel staging in multi-level maps: a straight clear line between two player
   starts can still cross a pit, so check the floor only along the stretch each
   fighter actually walks.
+
+## Loose 1995-97 dev models: `.3d` + `.mac` + PCX skins (2026-12-11)
+
+- Epic's 1995-96 model folders name the pair `DATAnn.3D` / `ANIVnn.3D` (also `DATA_WOM` / `ANIV_WOM`, `DATA_DRG`); the bytes are the usual `_d.3d` / `_a.3d` layout. Frames carry 4-16 bytes of padding after `vertex_count * 4`.
+- The import script next to them (`.mac`, same words as later `#exec` lines) holds everything else: `MESH IMPORT MESH= ANIVFILE= DATAFILE=`, `MESH ORIGIN X Y Z YAW PITCH ROLL` (256 per turn), `MESH SEQUENCE SEQ= STARTFRAME= NUMFRAMES=`, `MESHMAP NEW MESHMAP= MESH=` (the meshmap name differs from the mesh: `PWoman` / `Woman`), `MESHMAP SCALE`, `TEXTURE IMPORT NAME= FILE= PALETTE= FLAGS=` and `MESHMAP SETTEXTURE NUM= TEXTURE=`. `NUM` is the polygon's texture byte in the data file (Woman uses 5 and 8). Paths are DOS (`\UNREAL\MODELS\X.PCX`); only the file name matters, matched without case.
+- Skins are 8-bit RLE PCX with the 256-colour palette in the last 769 bytes (`0x0C` marker). `PALETTE=Other` borrows that skin's palette; `FLAGS=2` is masked (index 0 see-through).
+- Placement is `RotOrigin * ((raw - MeshOrigin) * MeshScale)` on the raw packed integers, the same as a compiled package. Checked: `Marine_d.3d` with UPak's own `#exec` lines (`Z=-5 YAW=200`, scale 0.28 / 0.28 / 0.57) lands on the `UPak.u` `marine` LodMesh (bounds within 0.05, same signed volume). `read_vertex_mesh` positions are the integers over (8, 8, 4) and its triangles are wound the other way from the package reader's.
+- `YAW=64` is the rule for Epic's own models from 1995 through retail; a placed mesh faces +X. The viewer's front is +Y (where UE2 rigged characters face), so scripted loose models are turned a quarter for display only; exports stay in engine space like package exports.
+- Three May 1997 alpha `_a.3d` files (`queen`, `pupae`, `heart`, plus props) write `vertex_count * 3` as the frame size but store 4 bytes per vertex.
+- Source gaps, not reader bugs: `GUN1.PCX`, `tap_d.3D` and a `Fireball1` texture import are missing from the dev folder; `QUAD.MAC` names an animation file for a different mesh (440-byte frames, 137 vertices); `flag2` / `flag3` are truncated.
+
+## Pre-release Unreal 1 meshes: 0.88 `v35` and March 1998 `v45` (2026-12-11)
+
+Mesh-bearing pre-release packages on the NAS archive (`unpacked-installers/01-unreal-1995-1998`, plus `unreal98-beta.7z` and `Unreal.098.1997.11.03.zip` in `preservation-archive`):
+
+| Version | Build | Mesh packages | Status |
+|---|---|---|---|
+| `v35` | 0.88 (1997-11-18) | `UnrealI.u` (257 Mesh), `Engine.u` (19) | new layout below; all read |
+| `v42` | 0.98 (1997-11-03), 0.99 beta (1998-02), `AUQA.u` (1997.05.16 "Unreal97" variant) | `UnrealI.u` (322), `AUQA.u` (1) | already read: retail `UMesh` layout |
+| `v45` | March 1998 dev build | `UnrealI.u` (329) | read after the state-frame fix below |
+| `Unrealfile` | 0.864v, 0.866q, 0.871d, 0.874d, 1997.05.16/05.22/06.26 | `Unreal.ucx`, `*.unr`, `Unreal.gfx` | not a `0x9E2A83C1` package; read since the section below |
+
+- **`UObject` state frame (`v < 47`)**: Unreal v200 `UObject::Serialize` reads the
+  `FStateFrame` when `(Flags & RF_HasStack) || Ar.Ver() < 47`, and below `v51` it is
+  `OldClass` (compact), `iOldNode` (`i32`, only if `OldClass != 0`), `v<52` extra class
+  (compact), `ProbeMask` (`u64`). Unrealizer applied this only below `v45`, so every `v45`
+  export (meshes and textures alike) misparsed. `skip_state_frame` now uses the legacy
+  frame for `v < 47`; March 1998 `UnrealI.u` went from 0 textures / 0 meshes to 329 meshes,
+  882 PNGs, 417 sounds in one `batch`.
+- **0.88 `UMesh` (`v35`, gated `v < 42`; no `v36..41` mesh samples exist)**: after
+  `UPrimitive` (`FBox` + 16-byte `FPlane` at `v <= 40`) come the 0.86 per-object databases
+  inlined as plain compact-count `TArray`s, no lazy skip offsets:
+  `Verts` (`u32` packed X11/Y11/Z10, `FrameVerts * AnimFrames`), `Tris` (16 bytes:
+  `u16 iVertex[3], u8 Type, u8 Color, u8 Tex[3][2], u8 TextureNum, u8 Flags`),
+  `AnimSeqs` (`FName, u16 StartFrame, u16 NumFrames, u16 StartNotify, u16 NumNotifys, f32 Rate`),
+  `Connects` (8 bytes), a per-frame `FBox` array (`AnimFrames` x 25, replaces the
+  retail bounding box/sphere pair and `BoundingBoxes`/`BoundingSpheres`), `VertLinks` (`i32`),
+  `Textures` (object refs, 16 slots), `Notifys` (`f32 Time, FName Function`), then the retail
+  scalars (`FrameVerts, AnimFrames, AndFlags, OrFlags, Scale, Origin, RotOrigin, CurPoly, CurVertex`).
+  `Type` follows 0.867z `EMeshTriFlags` (2 transparent, 3 masked); `Type 8` is the `.3d`
+  weapon placeholder triangle and is dropped.
+- **Skins**: `GetTexture(TextureNum, Owner)` uses the actor's `Skin` for slot 0 and
+  `Textures[TextureNum]` otherwise. Some 0.88 meshes leave the used slot empty and relied on
+  the class `Skin` (Chameleon, Manta, Tentacle; Warlord/Pupae second slot), so those render
+  untextured from the mesh alone. All 259 `v35` textures decode.
+- **Name collisions**: 0.88 packages give a Class, Mesh, Palette and Texture the same name
+  (`Krall`, `BigMan1`). `Package::texture_by_name` now prefers an export whose class ends in
+  `Texture`, so mesh skins resolve to the texture, not the palette or class.
+
+## Earliest UE3 (v469 source drop content, package v180..=183) skeletal meshes (2026-12-11, `feat/proto-ue3-early`)
+
+Ground truth: the 2004-11-22 v469 engine source (`GPackageFileVersion = 186`, `GPackageFileMinVersion = 178`). Samples: `DemoGame` `COG_Grunt.upk` (v183), `Geist_Wretch.upk` (v180), `UTGame` `Sobek.upk` (v182), `COG_Grunt_Jetpack.upk` (v180).
+
+- Package tables are UE2-shaped (still routed as `Ue2` via `is_early_ue3_proto()`), but objects serialize UE3-style: `TArray`/`FString` counts, `FName` (`NAME_INDEX` = `INT`, no number) and `UObject*` are all plain int32. No `NetIndex` before the property list (that is v322).
+- `FPropertyTag` is still the UE2 packed form (info byte: type bits 0-3, size class 4-6, array/bool bit 7; struct name for structs; packed array index). Payloads follow UE3 rules: `ArrayProperty` = int32 count + items; structs are tagged except `Vector`/`Rotator`/`Color` (binary). `props::read_tag` maps the UE2 tag onto `PropTag`, so the UE3 material/anim readers work unchanged.
+- The only `Ar.Ver()` gate in `USkeletalMesh::Serialize` is `< 180` (an extra `URB_BodySetup*` after `Bounds`). Native tail: `Bounds` (7 floats), `Materials`, `Origin`, `RotOrigin`, `RefSkeleton` (`FMeshBone` with the full 32-byte `VJointPos`, i.e. `< 224`; non-root W flip like later UE3), `SkeletalDepth`, `LODModels`.
+- `FStaticLODModel`: `Sections` (9 x u16, `TotalWedges` not serialized, + `TArray<u16>`), `FRawIndexBuffer` (`TArray<u16>` + u32 Size), `SoftVertices` (40 B), `RigidVertices` (33 B), `ShadowIndices`, `ActiveBoneIndices`, `ShadowTriangleDoubleSided`, `Edges` (16 B), then `TLazyArray` (int32 seek + array) `Influences` (8 B), `Wedges` (10 B), `Faces` (8 B: 3 wedges + material), `Points`. Geometry is built from the raw arrays (float weights, global bones).
+- `RotOrigin` is still applied like UE2: the ActorX bodies carry `yaw -16384, roll 16384` and lie on their back without it, so it goes into `legacy_placement`. Sobek's head and the jetpack store `RotOrigin = 0` (attachments), so they render in their raw orientation.
+- `UTexture2D`: tags, `SourceArt` `TLazyArray<BYTE>`, then `SizeX`, `SizeY`, `Format` (int32 `EPixelFormat`, same ordinals as later UE3 for A8R8G8B8/G8/DXT1/3/5), `NumMips`, per mip `TLazyArray<BYTE>` + `SizeX` + `SizeY`.
+- `UAnimSequence`: tags (`SequenceName`, `SequenceLength`, `NumFrames`, `RateScale`), then `TLazyArray<FRawAnimSequenceTrack>` (`PosKeys`, `RotKeys`, `KeyTimes` in seconds); no compressed stream. Sobek's AnimSet animates 3 finger bones the mesh lacks, so early-UE3 AnimSets are accepted when the root track matches.
+- Result: all 5 meshes convert/render with textures; Grunt 84 and Sobek 160 animations; Wretch and the jetpack ship no AnimSet.
+
+## Viewer facing, posed stills and loose PSK (2026-12-11)
+
+- **UE1 package vertex meshes face +X** once `RotOrigin` is baked (the `lod_mesh` reader does this), like scripted loose models. The viewer's front is +Y, so the viewer turns them a quarter for display only (`loaders::turn_vertex_mesh`); exports stay in engine space. Checked on Unreal 0.88 `UnrealI.u` (Krall, Female, Male, Nali, Queen, Skaarjw, Slith, Warlord, BigMan, Cow) and `UPak.u` `marine`: all face the camera now.
+- **UE1 skeletal meshes keep no placement** (`ue1/mesh.rs` skips `RotOrigin`), so the Legend-2000 Unreal II `MeshU2Player` and `AraknidMPMesh` open showing their backs. Not changed: `legacy_placement` feeds the UT2004 port path.
+- **Coda (UDK demo game) cast**: `MarekFull`, `GenFull`, `LouFull`, `VivianFull` are stored lying down (`b_Hips` bind rotation differs from stock UT3 by a quarter turn; `RotOrigin` is yaw only, `Origin.z = -56.5`). Every animation keys `b_Hips` absolutely, so any move stands them up. The other "cast" names (Conor, Brezerker, Boomer, Klipsch, Regal, Silhouette, SteelTear) are swords and axes, and `Mule_M` is a horse.
+- **`render --anim` framed the reference pose**, so a posed body far from it (Coda) rendered as an empty frame. `photo::apply_pose` now bakes the pose into the still's mesh (`Scene::bake_pose`), so framing, floor and shadows follow the posed body.
+- **Loose `.psk` files** were offered by the viewer's file dialog and browser but had no loader (`bad package tag`). `assets::psk::load_psk_character` (mesh + the same-named `.psa`) now serves both `convert` and the viewer; a lone `.psa` opens its `.psk` or says which file it needs. No textures: a `.psk` names materials only.
+
+## 1997 alpha "Unrealfile" container: 0.864v to 0.874d, file versions 23 to 30 (2026-12-11)
+
+The May to September 1997 alpha builds save every package (`Unreal.ucx`, `Unreal.gfx`,
+`Unreal.tab`, `*.unr`, `*.utx`) in the pre-`0x9E2A83C1` "Unrealfile" container. Ground truth is
+the 0.86 engine source on the NAS (`Unreal Sources/Full_0.86_7-1997_nested/Src`: `Inc/UnLinker.h`
+`FUnrealfileSummary` and `ULinkerLoad`, `Engine/UnObj.cpp` `UObjectBase <<`, `Inc/UnName.h`
+`FNameEntry <<`, `Inc/UnMesh.h`, `Inc/UnObj.h` `UTexture`/`UPalette`); that tree is file version
+23. The other 0.86-era trees (`Full_0.86b`, `[v0.86x]`, `[v0.867]`, the 05.22 `src_pass` zip)
+extracted with zero-byte headers, so versions 25, 27 and 30 were worked out from the sample
+bytes. Reader: `package/unrealfile.rs` (container, hooked into `Package::parse`) and
+`assets/ue1/unrealfile.rs` (`Mesh`, `Texture`).
+
+**Container** (little-endian, no compact indices):
+
+| Part | Layout |
+|---|---|
+| Summary | `char Tag[32]` = `"Unrealfile\x1A"` NUL-padded, `i32 Version`, `i32 NumObjects`, `i32 NumNames`, `u32 NamesOffset`, `u32 ObjectsOffset`, `u32 NumDependencies`, then that many NUL-terminated file names (always 0 in the samples) |
+| Name entry | NUL-terminated string (max 32), `u32 Flags` |
+| Object entry | `u16 Name`, `u16 Package` (**version >= 25 only**: the object's package, e.g. `UnGame`), `u16 Class`, `u32 Flags`, `u32 HeaderOffset`; if `HeaderOffset != 0`: `u32 CRC` (0 from v25), `u32 DataOffset`, `u32 HeaderSize`, `u32 DataSize`; if the class is `Class`: 14 more bytes (`u32 ParentClass`, `u16 PackageName`, `u32 ClassFlags`, `u32 ResThisHeaderSize`) |
+
+- A name reference is a `u16` (0 = None, else index + 1). An object reference is a `u32`
+  (0 = null, else index + 1) into the one object table.
+- There is no separate import table: an entry with `HeaderOffset == 0` is an import, found by
+  name and class in an already loaded file. Only 0.874d `UnRender.ucx`, `UnRenTab.ucx` and
+  `SBase.utx` have any; every other sample (maps included) carries its own copy of each class,
+  mesh and texture it uses.
+- The class is stored by name, not by reference.
+- Every object is two byte ranges: a **header** (`SerializeHeader`: execution stack, then the
+  class's scalar fields and object references) and **data** (`SerializeData`: the element array
+  of a `UDatabase` class). They are not adjacent; a database's data usually sits just before
+  its header. The object table is the last thing in the file and ends exactly at EOF in all 75
+  samples.
+- `Package` mapping: exports are the non-import objects in file order (`serial_offset` =
+  header offset, `serial_size` = header + data size); each distinct class name becomes a
+  synthetic `Class` import so `export_class_name` works; `header.tag` is `"Unre"`, generation
+  UE1, `header.version` the file version. Object readers re-parse the table from the raw bytes
+  (`Unrealfile::parse`) to get the header/data split.
+
+**Object headers grew between builds without a reliable version bump** (0.874d ships a `v25`
+`SBase.utx` with the `v27`/`v30` headers), so the readers pick the layout by header size and
+read fields from the end of the header, where the order never changed:
+
+| Build | File version | `UDatabase` header | `Mesh` header | `Texture` header |
+|---|---|---|---|---|
+| 0.864v, 0.866q, 05.16/05.22/06.26 alphas | 23 | 24: stack 16 (`u32 Link.Class`, `u32 Script`, `u64 ProbeMask`), `i32 Num`, `i32 Max` | 143 | 138 |
+| July 1997 0.86 source layout (`FIN1.unr` in the 05.16 folder's `other variants`) | 23 | 24 | 149 | 154 |
+| 0.871d | 25 | 26: 18-byte stack, `Num`, `Max` | 151 | 164 |
+| 0.874d | 25, 27, 30 | 36: `Num`, `Max`, 8 zero, `ProbeMask`, `Num`, `Max`, 4 zero | 169 | 183 |
+
+- **`Mesh` header tail** (86 bytes in the 143-byte header, else 92): eight object refs `Verts` (`MeshVerts`),
+  `Tris` (`MeshTris`), `AnimSeqs` (`MeshAnimSeqs`), `Connects`, `Bounds`, `VertLinks`,
+  `Textures` (`Array` of 16 refs), `Notifys`; then `i32 FrameVerts`, `i32 AnimFrames`,
+  `u32 AndFlags`, `u32 OrFlags`, `FVector Scale`, `FVector Origin`, `FRotation RotOrigin`
+  (**3 x `u16` in the 143-byte header, 3 x `i32` in all later ones**), `i32 CurPoly`, `i32 CurVertex`. Before the tail:
+  the stack and `UPrimitive`'s `FBoundingBox` (`Min`, `Max`, `u8 IsValid`) plus a 16-byte sphere.
+- **Database records** are the same in every build and the same as the arrays 0.88 (`v35`)
+  inlines: `MeshVerts` `u32` (X11/Y11/Z10), `MeshTris` 16 bytes, `MeshAnimSeqs` 14 bytes
+  (`u16 Name, u16 StartFrame, u16 NumFrames, u16 StartNotify, u16 NumNotifys, f32 Rate`),
+  `MeshVertConnects` 8, `Bounds` 25, `MeshAnimNotifys` 6 (`f32 Time, u16 Function`),
+  `Palette` 4 (`R, G, B, RemapIndex`). The element count is `DataSize / record size`.
+- **`Texture` header tail** (78 bytes): `u8 UBits, u8 VBits, i32 USize, i32 VSize,
+  i32 ColorBytes` (0 in v23/0.871d, 1 in 0.874d; always 8-bit indices), `u32 CameraCaps`,
+  `FColor MipZero, MinColor, MaxColor`, `u32 MipOffset[12]`. The `Palette` ref is at byte 24
+  (138-byte header, right after `Num, Max`), 40 (154), 42 (164) or 48 (183), after the four
+  sub-texture refs (`BumpMap, DetailTexture, MacroTexture, AnimNext`) the later layouts added.
+- **Mips share one data block.** `MipOffset[i]` is the byte offset of mip `i`
+  (`max(USize >> i, 1) x max(VSize >> i, 1)`). v23 and 0.874d store the smallest mip first
+  (mip 0 last); 0.871d stores mip 0 first. v23 ends at 1x1 and marks unused slots `0xFFFFFFFF`;
+  later builds always fill 12 slots, repeating 1x1.
+
+**Skins**: `UMesh::GetTexture(Count, Owner)` returns the actor's `Skin` for slot 0 and
+`Textures[Count]` otherwise, so creature skins sit in slot 1 and a few stray slot-0 triangles
+(1 of 497 on Krall, 2 of 676 on the Skaarj) have no texture of their own.
+
+**Results** (`tests/ue1_unrealfile.rs` reads every `Mesh` and `Texture` object of every
+Unrealfile under each folder; maps and texture packages carry their own copies, so the totals
+count duplicates):
+
+| Build | File versions | Packages | Meshes read | Textures read |
+|---|---|---|---|---|
+| 0.864v (1997-05-24) | 23 | 6 | 91 (`Unreal.ucx` 60) | 160 (71) |
+| 0.866q (1997-06-17) | 23 | 4 | 120 (60) | 162 (71) |
+| 1997.05.16 alpha folder | 23 | 40 | 518 | 1037 |
+| 1997.05.22 alpha test maps | 23 | 4 | 32 | 81 |
+| 1997.06.26 alpha | 23 | 4 | 65 (61) | 108 (73) |
+| 0.871d (1997-08-03) | 25 | 8 | 387 (133) | 587 (135) |
+| 0.874d (1997-09-08) | 25, 27, 30 | 9 | 751 (217) | 593 (173) |
+
+- Offscreen renders of all 24 creature/player meshes of 0.864v `Unreal.ucx` and all 34 of
+  0.874d are upright, intact and skinned, except `Queen` and `Turret` in 0.864v and `Turret` in
+  0.874d, whose `Textures` slots are empty (the skin came from the actor class).
+- In 0.864v most characters are a single reference frame (`Male`, `Female`, `Merc`, `Nali`,
+  `Cow`...); `Skaarj` (335 frames), `Krall` (428), `BigMan` (411), `Titan` (305), `Gasbag`,
+  `Manta`, `Tentacle`, `Woman` and `Dragon` are animated. By 0.874d all are (`Female` 498).
+- **Not read**: levels (`Level`/`Model` BSP objects; `convert <map>.unr` reports it and
+  `batch` marks the map failed, while `--asset <Mesh>` works on a map), `Sound`, `Font`, scripts
+  and class default properties (so class `Skin` fallbacks are not resolved), and the procedural
+  `FireTexture`/`WaterTexture` objects of 0.874d. `.gfx` and `.tab` files open when named but
+  are not picked up by folder walks (`.ucx` is).
+
+
+## 1995 "Unreal Resource" container: the monster tech demo models (2026-12-11)
+
+The Sept-Dec 1995 demos and editor betas save `.UNR` files that begin and end with the text
+`Unreal Resource\0`. It is neither a `0x9E2A83C1` package nor the 1997 `Unrealfile` (that one
+is header-first with length-prefixed names; this one is trailer-first with 16-byte names, so
+the two share nothing but the idea). The 0.82 source (`UnResTyp.h`, `RES_FILE_VERSION 9`,
+tag `Unreal Resource\x1A`) is a wider descendant: same section markers and type numbers,
+`DWORD` counts and a bigger trailer. Every 1995 file is version 1. Reader:
+`assets/ue1/unreal_resource.rs`.
+
+**What each 1995 build holds** (`prototype-unpack-2026-12-11/` on the NAS):
+
+| Build | File | Resources | Models | Rest |
+|---|---|---|---|---|
+| Monster tech demo (1995-09-27) | `UNREAL.UNR` | 102 | **Dragon, Woman, Gargoyle, Wizard** (+ mesh maps `RedDragon`, `PWoman`, `Gargoyle`, `JWizard`, 7 skins) | level `TestLev`, 10 classes (`Root`, `Camera`, `Pawn`, `Light`, `Player`, `Monster`, `Woman`, `Dragon`, `Gargoyle`, `Wizard`), 8 other textures |
+| | `GRAPHICS.UNR` | 19 | none | `Default` palette, 9 textures (editor icons, 3 font sheets), 3 fonts, 5 lookup buffers |
+| Editor pre-alpha (1995-11-23) | `UNREAL.UNR`, `BIGLEVEL.UNR` | 196 each | none | one level, 3 classes, 8 textures |
+| | `GRAPHICS.UNR` | 21 | none | palette, 10 textures, 4 fonts |
+| Dec 5 1995 demo (carved from the installer) | 4 level files | 150-378 | none | one level each, 3 classes, 20-29 textures |
+| | graphics file | 21 | none | same as November's |
+
+The November build ships `DRAGON.MAC`, `WOMAN.MAC`, `GARG.MAC`, `WIZARD.MAC`, but not the
+`\UNREAL\MODELS\*.3D` and `.PCX` files they import, so the September demo is the only 1995
+build with the creatures in it. Those macros match the September binary field for field
+(origins, `YAW=64`, scales, texture slots), which is how the layout below was confirmed.
+
+**Layout** (all little-endian; back to front):
+
+- File: `"Unreal Resource\0"`, `[REFERENCED NAMES]` (`char[16]` + `u16` each),
+  `[IMPORTED RESOURCES]`, `[EXPORTED RESOURCE DATA]` (blobs), `[EXPORTED RESOURCE HEADERS]`
+  (type-specific headers, back to back in table order), `[EXPORTED RESOURCE TABLE]`,
+  `[SUMMARY]` + 72-byte trailer.
+- Trailer: `u16 version (1), resources, imports, names; u32 names_offset, imports_offset,
+  headers_offset, table_offset; 32 zero bytes; "Unreal Resource\0"`.
+- Table entry, 54 bytes: `char name[16]; u16 index; u8 type; u8 0xFF; 6 zero; u32 header_size;
+  8 zero; u32 data_offset; u32 data_size; 8 zero`. Resources refer to each other by `index`.
+- Type numbers are the 0.82 `EResourceType` (5 Texture, 6 Font, 7 Palette, 10 Class, 14 Mesh,
+  17 BspNodes, 20 Polys, 21 Model, 22 Level, 32 MeshMap ...); 15, gone by 0.82, is the
+  integer vector list (`SVECTORS` in the September exe, next to `FVECTORS` = 16).
+- **Texture**, 68-byte header: `u16 width, height`, rest unused here. Data is
+  `width * height` palette indices; no mips and no palette of its own. All textures use the
+  one `Default` palette in `GRAPHICS.UNR` (256 x `r, g, b, 0`; `PCX ... REMAP=ON` remapped
+  skins to it at import), so the reader takes the palette from the file itself or from the
+  `GRAPHICS.UNR` beside it, and falls back to greys.
+- **Mesh**, 122-byte header: `u16 tris, max_tris, verts, max_verts, frames, max_frames, seqs,
+  max_seqs (96)`; 8 zero; `i32 origin[3]`; `u16 pitch, yaw, roll`; `i16 bound[8]` (min xyz 0,
+  max xyz 0, raw packed units); 64 unused (uninitialised in Wizard). Data:
+  `max_tris` x 16-byte triangle (identical to the `.3d` polygon: `u16 v[3], u8 type, u8 color,
+  u8 uv[3][2], u8 texture, u8 flags`), then `max_frames * max_verts` x `u32` packed
+  X11/Y11/Z10, then one 16-byte bound per frame, then `max_seqs` x 40 bytes
+  (`u16 number, start, frames, rate`, 32 unused). So a mesh is the `.3d` pair plus the import
+  script baked in, and is read by rebuilding the pair in memory.
+- **MeshMap**, 24-byte header: `u16 mesh index, u16 slots (16), u16 0xFFFF, u16 0,
+  f32 scale[3], u32 0`; data `u16 texture index[16]` (`0xFFFF` empty). Scale and skins live
+  here, origin and rotation in the mesh; placement is the usual
+  `RotOrigin * ((raw - Origin) * Scale)`.
+- Sequences have numbers, not names (the name table holds only `Untitled`): 1 = frames 0-15,
+  2 = frames 16-31, which November's macros call `Walk` and `Fly`. They cover 32 of the
+  Dragon's 135 frames, so the reader adds an `All` sequence over every frame.
+- Triangle `type` 1 (flat, texture slot 0, `color` set: 42 on the Wizard, 6 on the Dragon)
+  has no skin and renders plain; `color` on textured triangles is a modeller's group number,
+  not a palette index.
+- Type 3 is masked (claws, teeth, wing edges, hair). Measured over the skins: type 3
+  triangles sample the background fill 7-34% of the time, type 0 about 3% or less. The fill is
+  palette index 0 (black) on some skins and the palette's reserved bright-cyan run 240-245
+  on others, so the reader clears both, only for type 3 triangles (they get their own
+  material slot). Which index the 1995 renderer keyed on is not known; this is inferred.
+
+Not read: the level (`Level`/`Model`/`BspNodes`/`Polys` ...), classes, fonts and buffers are
+listed only.
+
+## UE1-era rigged meshes face away; UT4 Damien's folder (2026-12-12)
+
+- Rigged meshes in UE1-era packages (Unreal II E3 2001 v697 `U2PawnsAssets.u`, Legend 2000 alpha) are stored
+  facing -Y. Their `RotOrigin` is the stock yaw -16384 (Tosc: -15360), but the early reader keeps no placement,
+  so the viewer showed all 17 E3 characters from behind. The viewer now gives UE1 rigged meshes a half turn
+  for display only (`from_character_turned`); exports and `legacy_placement` are unchanged.
+- UT4's Damien mesh sits in a misspelled folder:
+  `UnrealTournament/Content/EpicInternal/Teams/BlackLegion/Char_DamianPA/BL_DamienPA_SKELMESH.uasset`.
+
+## Unreal Warfare package v106 skeletal meshes: legacy mesh `Version` 1 (2026-12-12, `feat/proto-uw106`)
+
+- **What**: five Unreal Warfare v2227 characters were saved at package version 106 (licensee 0), before the others were re-saved at 117: `COGSniper.ukx` `CogSniperMesh`, `COGSpecOps.ukx` `COGSpecOpsMesh`, `GeistLankySoldiers.ukx` `GeistReanimatorMesh` + `GeistSpecOpsMesh`, `GeistDeadeye.ukx` `GeistDeadeyeMesh`. Their `ULodMesh.InternalVersion` is **1**; every UT2003+ mesh is 2 or more. The gates are on that mesh version, not on the package version. Source of truth: `ULodMesh::Serialize` / `USkeletalMesh::Serialize` / `USkeletalMesh::ReconstructRawMesh` in the v2227 source (`Engine/Src/UnLodMesh.cpp`, `UnSkeletalMesh.cpp`, `UnSkeletalTools.cpp`), checked byte for byte: all five mesh exports and all four `MeshAnimation` exports parse to their exact last byte.
+- **Gates (`crates/unrealizer-core/src/assets/ue2/mesh.rs`)**, all `InternalVersion < 2`:
+  1. `ULodMesh`: a dummy `TArray<FMeshTri>` (20 bytes each, empty here) sits between `Verts` and the texture list.
+  2. `ULodMesh`: a `TArray<u16> CollapsePointThus` (one per point) sits between `RotOrigin` and `FaceLevel`.
+  3. `USkeletalMesh`: after `TagCoords` come `TArray<FLODMeshSection>` smooth sections, the same for static sections (9 `u16` = 18 bytes each) and a `TArray<u16>` collapse remap. There are **no** `LODModels`, no `DefaultRefMesh` reference and no raw `TLazyArray`s.
+  4. Geometry is the mesh's own data, rebuilt as the engine does on load: `Points` (float `FVector`s), `ULodMesh.Wedges` (`u16` point + float UV, 10 bytes), `ULodMesh.Faces` (3 `u16` wedges + `u16` material, 8 bytes), in stored order, no mirror.
+  5. Weights come from `MultiBlends` + `Weights`: entry `m` of `MultiBlends` lists the points with `m + 1` influences and where their run starts in `Weights` (`u16 BoneWeight`, `u16 BoneIndex`). Single-influence points weigh 1.0 whatever is stored; the rest weigh `BoneWeight / 65535`; a bone index outside the skeleton becomes bone 0 with weight 0; only the first 7 entries are used.
+- **No new animation gate**: `UMeshAnimation` at v106 already read through the existing `FMeshAnimNotify` (`NotifyObject` from 112) and `FMeshAnimSeq` (`Bookmark` float from 115) gates. `AuthenticationKey` (120) and the collision tail (124/125) are absent, so the mesh ends right after the collapse remap.
+- **Results**: `CogSniperMesh` and `COGSpecOpsMesh` are byte-identical (2561 render vertices, 1425 points, 2686 faces, 68 bones, 52 animations, 4 materials); the three Geist meshes are near-copies (2036/2038/2038 vertices, 2502 faces, 68 bones, 40 animations, 6 materials). Every material resolves from `../Textures`. The four v117 packages produce the same glTF buffers and JSON as before the change.
+- **Tests**: `crates/unrealizer-core/tests/ue2_uw106_mesh.rs` (NAS, skips when not mounted) and `assets::ue2::mesh::tests::unwinds_legacy_weights`.

@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 
 use crate::assets::common::{export_reader, PkgReader};
-use crate::error::{ParseError, Result};
+use crate::error::Result;
 use crate::ir::{
     IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrSkeleton, IrVertex,
 };
@@ -83,6 +83,10 @@ struct SkeletalHeader<'a> {
     version: i32,
     textures: Vec<i32>,
     placement: crate::ir::mesh::LegacyMeshPlacement,
+    /// `ULodMesh` faces and wedges: the geometry of the legacy layout
+    /// (`Version < 2`), unused render leftovers after that.
+    lod_faces: Vec<RawTriangle>,
+    lod_wedges: Vec<RawWedge>,
 }
 
 fn read_skeletal_mesh_header<'a>(
@@ -99,6 +103,11 @@ fn read_skeletal_mesh_header<'a>(
     let _vertex_count = r.read_i32()?;
     let verts = r.read_array_count()?; // TArray<FMeshVert>
     skip_fixed(&mut r, verts, 4)?;
+    if version < 2 {
+        // Legacy dummy `TArray<FMeshTri>` (3 verts, 3 byte UVs, flags, texture).
+        let tris = r.read_array_count()?;
+        skip_fixed(&mut r, tris, 20)?;
+    }
     let textures = read_object_ref_array(&mut r)?;
     let mesh_scale = r.read_fvector()?;
     let mesh_origin = r.read_fvector()?;
@@ -108,17 +117,20 @@ fn read_skeletal_mesh_header<'a>(
         rotation: [rot_origin.pitch, rot_origin.yaw, rot_origin.roll],
         scale: [mesh_scale.x, mesh_scale.y, mesh_scale.z],
     };
+    if version < 2 {
+        let _collapse_point_thus = read_u16_array(&mut r)?;
+    }
     let _face_level = read_u16_array(&mut r)?;
-    let lod_faces = r.read_array_count()?;
-    skip_fixed(&mut r, lod_faces, 8)?;
+    let lod_faces = read_lod_faces(&mut r)?;
     let _collapse_wedge_thus = read_u16_array(&mut r)?;
-    let lod_wedges = r.read_array_count()?;
-    skip_fixed(&mut r, lod_wedges, 10)?;
+    let lod_wedges = read_lod_wedges(&mut r)?;
     Ok(SkeletalHeader {
         r,
         version,
         textures,
         placement,
+        lod_faces,
+        lod_wedges,
     })
 }
 
@@ -145,6 +157,8 @@ fn parse_skeletal_mesh_with(
         version,
         textures,
         placement,
+        lod_faces,
+        lod_wedges,
     } = read_skeletal_mesh_header(pkg, export, data)?;
     let materials = read_materials(&mut r)?;
     let _mesh_scale_max = r.read_f32()?;
@@ -170,24 +184,30 @@ fn parse_skeletal_mesh_with(
     }
 
     // USkeletalMesh fields.
-    let _points2 = read_fvector_array(&mut r)?; // TArray<FVector> (Version 1 only)
+    let points2 = read_fvector_array(&mut r)?; // TArray<FVector> (Version 1 only)
     let skeleton = read_ref_skeleton(&mut r, pkg)?;
     let animation_ref = read_object_ref(&mut r)?;
     let _skeletal_depth = r.read_i32()?;
-    read_weight_indices(&mut r)?;
-    read_legacy_bone_influences(&mut r)?;
+    let multi_blends = read_weight_indices(&mut r)?;
+    let weights = read_legacy_bone_influences(&mut r)?;
     let _attach_aliases = read_fname_array(&mut r, pkg)?;
     let _attach_bone_names = read_fname_array(&mut r, pkg)?;
     let attach_coords = r.read_array_count()?;
     skip_fixed(&mut r, attach_coords, 48)?; // FCoords = 4 * FVector
 
-    let mut mesh = if version <= 1 {
-        // Legacy (Version <= 1) layout: geometry is rebuilt from Points2 +
-        // ULodMesh Wedges/Faces + legacy weight indices. Rare (early UE2 beta);
-        // deferred like the collision tail.
-        return Err(ParseError::Unsupported(
-            "UE2 SkeletalMesh Version <= 1 (legacy layout) is not yet supported".to_string(),
-        ));
+    let mut mesh = if version < 2 {
+        // Legacy layout (Unreal Warfare package v106, mesh Version 1): no LOD
+        // models or raw TLazyArrays. Dummy smooth/static `FLODMeshSection`
+        // arrays and a collapse remap close the mesh, and the geometry is
+        // Points + ULodMesh Wedges/Faces + the legacy weights (the engine's
+        // `USkeletalMesh::ReconstructRawMesh`).
+        let _smooth_sections = read_sections(&mut r)?;
+        let _static_sections = read_sections(&mut r)?;
+        let _collapse_remap = read_u16_array(&mut r)?;
+        let influences = legacy_influences(&multi_blends, &weights, skeleton.bones.len());
+        build_mesh(
+            export, skeleton, points2, lod_wedges, lod_faces, influences, materials, textures,
+        )
     } else {
         // UC2 (UE2X) adds one int before the LOD models from version 136.
         if r.pkg().header.uses_int32_indices() && r.version >= 136 {
@@ -320,6 +340,39 @@ fn read_influences_tlazy(r: &mut PkgReader<'_>) -> Result<Vec<RawInfluence>> {
     Ok(out)
 }
 
+/// `TArray<FMeshFace>` (`ULodMesh`): three wedge indices and a material slot.
+fn read_lod_faces(r: &mut PkgReader<'_>) -> Result<Vec<RawTriangle>> {
+    let count = ensure_count(r.read_array_count()?, "LOD faces")?;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(RawTriangle {
+            wedge_index: [
+                r.read_u16()? as u32,
+                r.read_u16()? as u32,
+                r.read_u16()? as u32,
+            ],
+            mat_index: r.read_u16()? as u8,
+            _aux_mat_index: 0,
+            _smoothing_groups: 1,
+        });
+    }
+    Ok(out)
+}
+
+/// `TArray<FMeshWedge>` (`ULodMesh`): same record as the raw wedges.
+fn read_lod_wedges(r: &mut PkgReader<'_>) -> Result<Vec<RawWedge>> {
+    let count = ensure_count(r.read_array_count()?, "LOD wedges")?;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(RawWedge {
+            i_vertex: r.read_u16()? as u32,
+            u: r.read_f32()?,
+            v: r.read_f32()?,
+        });
+    }
+    Ok(out)
+}
+
 fn read_u16_tlazy(r: &mut PkgReader<'_>) -> Result<Vec<u16>> {
     let count = ensure_count(read_lazy_count(r)?, "u16 array")?;
     let mut out = Vec::with_capacity(count);
@@ -368,22 +421,59 @@ fn read_materials(r: &mut PkgReader<'_>) -> Result<Vec<RawMaterial>> {
     Ok(out)
 }
 
-/// `VWeightIndex`: legacy per-influence-count vertex grouping (usually empty).
-fn read_weight_indices(r: &mut PkgReader<'_>) -> Result<()> {
+/// `VWeightIndex`: legacy per-influence-count vertex grouping (usually
+/// empty): entry `m` lists the points with `m + 1` influences and where their
+/// run starts in the bone influences.
+fn read_weight_indices(r: &mut PkgReader<'_>) -> Result<Vec<(Vec<u16>, i32)>> {
     let count = ensure_count(r.read_array_count()?, "weight indices")?;
+    let mut out = Vec::with_capacity(count);
     for _ in 0..count {
-        let vertices = ensure_count(r.read_array_count()?, "weight index vertices")?;
-        skip_fixed(r, vertices as i32, 2)?;
-        let _start_bone_inf = r.read_i32()?;
+        let points = read_u16_array(r)?;
+        let start_bone_inf = r.read_i32()?;
+        out.push((points, start_bone_inf));
     }
-    Ok(())
+    Ok(out)
 }
 
 /// `VBoneInfluence`: legacy (weight, bone) pairs (usually empty).
-fn read_legacy_bone_influences(r: &mut PkgReader<'_>) -> Result<()> {
+fn read_legacy_bone_influences(r: &mut PkgReader<'_>) -> Result<Vec<(u16, u16)>> {
     let count = ensure_count(r.read_array_count()?, "bone influences")?;
-    skip_fixed(r, count as i32, 4)?; // uint16 BoneWeight + uint16 BoneIndex
-    Ok(())
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push((r.read_u16()?, r.read_u16()?)); // BoneWeight, BoneIndex
+    }
+    Ok(out)
+}
+
+/// Unwind the legacy weights into per-point influences, as the engine's
+/// `USkeletalMesh::ReconstructRawMesh` does: single-influence points weigh
+/// 1.0, the rest `BoneWeight / 65535`, and a bone outside the skeleton
+/// becomes bone 0 with no weight.
+fn legacy_influences(
+    multi_blends: &[(Vec<u16>, i32)],
+    weights: &[(u16, u16)],
+    bone_count: usize,
+) -> Vec<RawInfluence> {
+    let mut out = Vec::new();
+    for (m, (points, start)) in multi_blends.iter().enumerate().take(7) {
+        let mut next = (*start).max(0) as usize;
+        for &point in points {
+            for _ in 0..=m {
+                let Some(&(weight, bone_index)) = weights.get(next) else {
+                    return out;
+                };
+                next += 1;
+                let weight = if m == 0 { 1.0 } else { weight as f32 / 65535.0 };
+                let known = (bone_index as usize) < bone_count;
+                out.push(RawInfluence {
+                    weight: if known { weight } else { 0.0 },
+                    point_index: point as u32,
+                    bone_index: if known { bone_index } else { 0 },
+                });
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -852,6 +942,28 @@ mod tests {
         let (points, _, _, influences) = pick_geometry(unweighted(), None, false);
         assert_eq!(points, vec![vector(9.0, 9.0, 9.0)]);
         assert!(influences.is_empty());
+    }
+
+    /// Legacy layout (mesh `Version` 1): entry `m` of the weight indices
+    /// lists points with `m + 1` influences; single influences weigh 1.0
+    /// whatever is stored, and an unknown bone loses its weight.
+    #[test]
+    fn unwinds_legacy_weights() {
+        let multi_blends = vec![(vec![5, 6], 0), (vec![2], 2), (Vec::new(), 4)];
+        let weights = vec![(123, 3), (0, 9), (0x4000, 1), (0xBFFF, 2)];
+        let got: Vec<_> = legacy_influences(&multi_blends, &weights, 4)
+            .iter()
+            .map(|i| {
+                (
+                    i.point_index,
+                    i.bone_index,
+                    (i.weight * 100.0).round() as i32,
+                )
+            })
+            .collect();
+        assert_eq!(got, vec![(5, 3, 100), (6, 0, 0), (2, 1, 25), (2, 2, 75)]);
+        // A run past the stored weights ends the unwind.
+        assert_eq!(legacy_influences(&[(vec![1, 2], 3)], &weights, 4).len(), 1);
     }
 
     #[test]

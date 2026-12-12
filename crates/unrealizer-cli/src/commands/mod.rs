@@ -44,6 +44,21 @@ pub fn open_package(
         .map_err(|problem| anyhow::anyhow!("can't open {}: {problem}", path.display()))
 }
 
+/// The table of a 1995 "Unreal Resource" file, or `None` when `path` is
+/// anything else (a package, or unreadable: the package path reports that).
+pub fn open_unreal_resource(
+    path: &std::path::Path,
+) -> anyhow::Result<Option<unrealizer_core::assets::ue1::unreal_resource::ResourceFile>> {
+    use unrealizer_core::assets::ue1::unreal_resource;
+    if !unreal_resource::is_unreal_resource_path(path) {
+        return Ok(None);
+    }
+    let data = std::fs::read(path)?;
+    unreal_resource::ResourceFile::parse(&data)
+        .map(Some)
+        .map_err(|e| anyhow::anyhow!("can't open {}: {e}", path.display()))
+}
+
 /// Text of a recipe or map project. A package handed to `mix` or `build-map`
 /// is not text at all: say what was expected in place of "stream did not
 /// contain valid UTF-8".

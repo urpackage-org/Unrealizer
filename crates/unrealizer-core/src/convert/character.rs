@@ -20,6 +20,10 @@ pub fn load_ue2_closure(
     mesh_name: Option<&str>,
     skin_packages: &[(&Package, &[u8])],
 ) -> Result<CharacterClosure> {
+    // Early UE3 (v180..=194) has UE2 package tables but UE3 objects.
+    if pkg.header.is_early_ue3_proto() {
+        return load_ue3_closure(source, pkg, data, mesh_name);
+    }
     let character = ue2::read_character_named(pkg, data, mesh_name)?;
     let mut closure = CharacterClosure::new(source, character);
 
@@ -170,7 +174,12 @@ pub fn load_ue3_closure(
     {
         let skeleton = &closure.character.skeleton;
         let fits = ue3::anim_set_track_bones(pkg, set, data).is_ok_and(|bones| {
-            !bones.is_empty() && bones.iter().all(|b| skeleton.bone_index(b).is_some())
+            !bones.is_empty()
+                && (bones.iter().all(|b| skeleton.bone_index(b).is_some())
+                    // v469 Sobek's AnimSet animates 3 finger bones the mesh
+                    // lacks; those tracks are dropped, the rest still fit.
+                    || (pkg.header.is_early_ue3_proto()
+                        && skeleton.bone_index(&bones[0]) == Some(0)))
         });
         if !fits {
             continue;
@@ -649,15 +658,21 @@ pub fn load_ue1_skeletal_closure(
         .iter()
         .position(|e| {
             e.object_name.eq_ignore_ascii_case(&character.name)
-                && export_class_name(pkg, e).eq_ignore_ascii_case("SkeletalMesh")
+                && (export_class_name(pkg, e).eq_ignore_ascii_case("SkeletalMesh")
+                    || ue1::eca::is_mesh(pkg, e))
         })
         .ok_or_else(|| crate::error::ParseError::MissingExport {
             name: character.name.clone(),
         })?;
+    let class = export_class_name(pkg, &pkg.exports[export_index]);
+    let is_eca = class.eq_ignore_ascii_case(ue1::eca::MESH_CLASS);
     let mut closure = CharacterClosure::new(source, character);
+    if is_eca {
+        load_eca_animation(&mut closure, search_dirs);
+    }
     closure.manifest.entries.push(ClosureManifestEntry {
         source_name: closure.character.name.clone(),
-        source_class: "SkeletalMesh".into(),
+        source_class: class,
         required: true,
         target_name: Some(closure.character.name.clone()),
         status: "resolved".into(),
@@ -687,7 +702,91 @@ pub fn load_ue1_skeletal_closure(
         extra_packages,
         search_dirs,
     );
+    if is_eca {
+        apply_eca_skins(&mut closure, extra_packages, search_dirs);
+    }
     Ok(closure)
+}
+
+/// An `ecaMesh` names its default `ecaAnim` in another package
+/// (`XPlayerAnims_rc.BotAnimsA`): read it from `search_dirs`.
+fn load_eca_animation(closure: &mut CharacterClosure, search_dirs: &[std::path::PathBuf]) {
+    let Some((anim_pkg, anim_name)) = closure
+        .character
+        .external_animation
+        .as_deref()
+        .and_then(|e| e.split_once('.'))
+    else {
+        return;
+    };
+    let mut search = crate::convert::map::PackageSearch::new(search_dirs.to_vec());
+    let Some((apkg, adata)) = search.get(anim_pkg) else {
+        return;
+    };
+    if let Ok(seqs) =
+        ue1::eca::read_animation_set(apkg, adata, anim_name, &closure.character.skeleton)
+    {
+        closure.character.animations = seqs;
+    }
+}
+
+/// Skin unresolved `ecaMesh` slots from `PlayerSkins` by the player classes'
+/// texture names (`<Name>BodyA`, `<Name>HeadA`).
+fn apply_eca_skins(
+    closure: &mut CharacterClosure,
+    extra_packages: &[(&Package, &[u8])],
+    search_dirs: &[std::path::PathBuf],
+) {
+    let missing: Vec<(usize, String)> = (0..closure.textures.len())
+        .filter(|&i| closure.textures[i].is_none())
+        .filter_map(|i| {
+            let slot = closure.character.mesh.materials.get(i)?.skin_index;
+            Some((
+                i,
+                ue1::eca::default_skin_name(&closure.character.name, slot)?,
+            ))
+        })
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    let mut search = crate::convert::map::PackageSearch::new(search_dirs.to_vec());
+    let loaded = search.take("PlayerSkins");
+    let mut packages: Vec<(&Package, &[u8])> = extra_packages.to_vec();
+    packages.extend(loaded.iter().map(|(p, d)| (p, d.as_slice())));
+    let mut resolved = 0;
+    for (i, name) in missing {
+        let found = packages.iter().find_map(|(p, d)| {
+            let index = p.exports.iter().position(|e| {
+                e.object_name.eq_ignore_ascii_case(&name)
+                    && export_class_name(p, e).eq_ignore_ascii_case("Texture")
+            })?;
+            crate::assets::read_texture(d, p, index).ok()
+        });
+        let Some(texture) = found else { continue };
+        closure.materials[i] = Some(translate_legacy_to_pbr(
+            &texture.name.clone(),
+            Some(texture.clone()),
+            None,
+            None,
+            0,
+            false,
+        ));
+        // Slot entries are the manifest's last `textures.len()` lines.
+        let line = closure.manifest.entries.len() + i - closure.textures.len();
+        if let Some(entry) = closure.manifest.entries.get_mut(line) {
+            entry.source_name = texture.name.clone();
+            entry.target_name = Some(texture.name.clone());
+            entry.status = "resolved".into();
+        }
+        closure.textures[i] = Some(texture);
+        resolved += 1;
+    }
+    if resolved > 0 {
+        closure.report.preserve(format!(
+            "{resolved} slot(s) skinned from PlayerSkins by name"
+        ));
+    }
 }
 
 /// Load a named UE1 vertex-animated mesh (`LodMesh` / `Mesh`: UT99 weapons,

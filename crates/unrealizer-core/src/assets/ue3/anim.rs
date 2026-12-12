@@ -194,15 +194,31 @@ fn parse_sequence(
     // Native tail: RawAnimData (TArray<FRawAnimSequenceTrack>, ArVer >= 577;
     // older packages keep it as a script property, skipped above) then the
     // compressed byte stream.
-    let raw_tracks = if pkg.header.version >= 577 {
+    // Early UE3 (v180..=194) has only `TLazyArray<FRawAnimSequenceTrack>`,
+    // with KeyTimes in seconds (v469 `UnSkeletalAnim.h`).
+    let early = pkg.header.is_early_ue3_proto();
+    let mut raw_tracks = if early {
+        let _seek_pos = r.read_i32()?;
+        read_raw_tracks(&mut r)?
+    } else if pkg.header.version >= 577 {
         read_raw_tracks(&mut r)?
     } else {
         Vec::new()
     };
-    let byte_stream = props::read_u8_array(&mut r)?;
+    let byte_stream = if early {
+        Vec::new()
+    } else {
+        props::read_u8_array(&mut r)?
+    };
 
     // Playback rate in frames per second.
     let rate = num_frames as f32 / sequence_length.max(0.001) * rate_scale;
+    if early {
+        // Seconds -> frames, the unit `build_raw_tracks` expects.
+        for t in raw_tracks.iter_mut().flat_map(|t| t.times.iter_mut()) {
+            *t *= rate;
+        }
+    }
     let mut seq = IrAnimSequence::new(name);
     seq.rate = rate;
     seq.num_frames = num_frames;

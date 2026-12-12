@@ -55,6 +55,9 @@ pub fn read_tag(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Option<PropTag>>
     if name.eq_ignore_ascii_case("none") {
         return Ok(None);
     }
+    if pkg.header.is_early_ue3_proto() {
+        return read_ue2_style_tag(r, pkg, name).map(Some);
+    }
     let type_name = read_fname_text(r, pkg)?;
     let size = r.read_i32()?;
     let array_index = r.read_i32()?;
@@ -79,6 +82,71 @@ pub fn read_tag(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Option<PropTag>>
         bool_value,
         struct_name,
     }))
+}
+
+/// Early UE3 (`v180..=194`, the Nov 2004 v469 source drop) still writes the
+/// UE2 `FPropertyTag` (`UnClass.cpp`): name, an info byte (type in bits 0-3,
+/// size class in bits 4-6, array flag / bool value in bit 7), the struct
+/// name for structs, then an optional size and a packed array index. The
+/// payloads themselves already use UE3 rules (int32 array counts, tagged
+/// structs except Vector/Rotator/Color), so the tag maps onto [`PropTag`].
+fn read_ue2_style_tag(r: &mut PkgReader<'_>, pkg: &Package, name: String) -> Result<PropTag> {
+    const TYPES: [&str; 16] = [
+        "None",
+        "ByteProperty",
+        "IntProperty",
+        "BoolProperty",
+        "FloatProperty",
+        "ObjectProperty",
+        "NameProperty",
+        "DelegateProperty",
+        "ClassProperty",
+        "ArrayProperty",
+        "StructProperty",
+        "VectorProperty",
+        "RotatorProperty",
+        "StrProperty",
+        "MapProperty",
+        "FixedArrayProperty",
+    ];
+    let info = r.read_u8()?;
+    let type_name = TYPES[(info & 0x0f) as usize].to_string();
+    let is_bool = type_name == "BoolProperty";
+    let struct_name = if type_name == "StructProperty" {
+        Some(read_fname_text(r, pkg)?)
+    } else {
+        None
+    };
+    let size = match (info >> 4) & 0x07 {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        3 => 12,
+        4 => 16,
+        5 => r.read_u8()? as i32,
+        6 => r.read_u16()? as i32,
+        _ => r.read_i32()?,
+    };
+    let mut array_index = 0;
+    if info & 0x80 != 0 && !is_bool {
+        let b = r.read_u8()? as i32;
+        array_index = if b & 0x80 == 0 {
+            b
+        } else if b & 0xC0 == 0x80 {
+            ((b & 0x7F) << 8) | r.read_u8()? as i32
+        } else {
+            let (c, d, e) = (r.read_u8()?, r.read_u8()?, r.read_u8()?);
+            ((b & 0x3F) << 24) | (c as i32) << 16 | (d as i32) << 8 | e as i32
+        };
+    }
+    Ok(PropTag {
+        name,
+        type_name,
+        size,
+        array_index,
+        bool_value: is_bool && info & 0x80 != 0,
+        struct_name,
+    })
 }
 
 /// Read and discard the value for a tag, leaving the reader after it.

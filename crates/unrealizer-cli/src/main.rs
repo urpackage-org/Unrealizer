@@ -124,7 +124,7 @@ enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
-    /// Export a UE1 vertex mesh (*_d.3d + *_a.3d) to glTF 2.0
+    /// Export a UE1 vertex mesh (*_d.3d + *_a.3d, 1995 DATAnn.3d + ANIVnn.3d, or its .mac import script) to glTF 2.0
     ExportMesh3d {
         data: PathBuf,
         #[arg(short, long)]

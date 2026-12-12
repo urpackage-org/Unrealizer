@@ -344,6 +344,9 @@ pub(super) fn read_mesh_base(r: &mut PkgReader<'_>, pkg: &Package, lod: bool) ->
     // UPrimitive::Serialize: bounding box + sphere.
     let _bounding_box = read_fbox(r)?;
     let _bounding_sphere = read_fsphere(r)?;
+    if is_early_1997_mesh(pkg) {
+        return read_early_1997_mesh(r, pkg);
+    }
 
     let vert_count = ensure_count(read_lazy_count(r)?, "verts")?;
     let mut verts = Vec::with_capacity(safe_vec_capacity(vert_count, r.remaining(), 4));
@@ -512,6 +515,116 @@ pub(super) fn read_mesh_base(r: &mut PkgReader<'_>, pkg: &Package, lod: bool) ->
     }
 
     Ok(base)
+}
+
+/// Unreal 0.88 (Nov 1997, `v35`) `UMesh`, before the retail layout that `v42`
+/// (0.98 / Feb 1998 beta) already uses. No `v36..=41` mesh samples exist.
+fn is_early_1997_mesh(pkg: &Package) -> bool {
+    pkg.header.generation == EngineGeneration::Ue1 && pkg.header.version < 42
+}
+
+/// Unreal 0.88 `UMesh` body after `UPrimitive`: the 0.86 per-object databases
+/// (`UMeshVerts`, `UMeshTris`, ...) inlined as plain `TArray`s. `FMeshTri` is
+/// 16 bytes (`iVertex[3]`, `Type`, `Color`, `Tex[3]`, `TextureNum`, `Flags`),
+/// `FMeshAnimSeq` is `Name, u16 StartFrame, u16 NumFrames, u16 StartNotify,
+/// u16 NumNotifys, f32 Rate`, a per-frame `FBox` array replaces the bounding
+/// box/sphere pair, and the `FMeshAnimNotify` array follows `Textures`.
+fn read_early_1997_mesh(r: &mut PkgReader<'_>, pkg: &Package) -> Result<MeshBase> {
+    let vert_count = ensure_count(r.read_array_count()?, "verts")?;
+    let mut verts = Vec::with_capacity(safe_vec_capacity(vert_count, r.remaining(), 4));
+    for _ in 0..vert_count {
+        verts.push(r.read_u32()?);
+    }
+    let tri_count = ensure_count(r.read_array_count()?, "tris")?;
+    let mut tris = Vec::with_capacity(safe_vec_capacity(tri_count, r.remaining(), 16));
+    for _ in 0..tri_count {
+        tris.extend(read_early_1997_tri(r)?);
+    }
+    let seq_count = ensure_count(r.read_array_count()?, "anim seqs")?;
+    let mut anim_seqs = Vec::with_capacity(safe_vec_capacity(seq_count, r.remaining(), 13));
+    for _ in 0..seq_count {
+        let name = read_fname_text(r, pkg)?;
+        let start_frame = i32::from(r.read_u16()?);
+        let num_frames = i32::from(r.read_u16()?);
+        let _start_notify = r.read_u16()?;
+        let _num_notifys = r.read_u16()?;
+        let rate = r.read_f32()?;
+        anim_seqs.push(RawAnimSeq {
+            name,
+            start_frame,
+            num_frames,
+            rate,
+        });
+    }
+    let connects = r.read_array_count()?;
+    skip_fixed(r, connects, 8)?; // FMeshVertConnect = 2 * i32
+    let frame_bounds = r.read_array_count()?;
+    skip_fixed(r, frame_bounds, 25)?; // FBox per animation frame
+    let vert_links = r.read_array_count()?;
+    skip_fixed(r, vert_links, 4)?;
+    let textures = read_object_ref_array(r)?;
+    let notify_count = ensure_count(r.read_array_count()?, "notifies")?;
+    for _ in 0..notify_count {
+        let _time = r.read_f32()?;
+        let _function = read_fname_text(r, pkg)?;
+    }
+
+    let frame_verts = r.read_i32()?;
+    let anim_frames = r.read_i32()?;
+    let _and_flags = r.read_u32()?;
+    let _or_flags = r.read_u32()?;
+    let s = r.read_fvector()?;
+    let o = r.read_fvector()?;
+    let rot = r.read_frotator()?;
+    let _cur_poly = r.read_i32()?;
+    let _cur_vertex = r.read_i32()?;
+    Ok(MeshBase {
+        verts,
+        tris,
+        anim_seqs,
+        textures,
+        frame_verts,
+        anim_frames,
+        mesh_scale: [s.x, s.y, s.z],
+        mesh_origin: [o.x, o.y, o.z],
+        rot_origin: [rot.pitch, rot.yaw, rot.roll],
+        faces: Vec::new(),
+        wedges: Vec::new(),
+        materials: Vec::new(),
+        special_verts: 0,
+    })
+}
+
+/// One 16-byte 1997 `FMeshTri` (0.86 Unrealfile and 0.88 `v35`), or `None`
+/// for the `.3d` weapon placeholder triangle.
+pub(super) fn read_early_1997_tri(r: &mut PkgReader<'_>) -> Result<Option<RawTri>> {
+    use crate::ir::material::{PF_MASKED, PF_TRANSLUCENT, PF_TWO_SIDED};
+
+    let i_vertex = [r.read_u16()?, r.read_u16()?, r.read_u16()?];
+    let tri_type = r.read_u8()?;
+    let _color = r.read_u8()?;
+    let mut uv = [[0u8; 2]; 3];
+    for corner in &mut uv {
+        *corner = [r.read_u8()?, r.read_u8()?];
+    }
+    let texture_index = i32::from(r.read_u8()?);
+    let _flags = r.read_u8()?;
+    if tri_type == 8 {
+        // `.3d` MTT_Placeholder: the invisible weapon-attachment triangle.
+        return Ok(None);
+    }
+    // EMeshTriFlags: 2 = MT_Transparent, 3 = MT_Masked (drawn two-sided).
+    let poly_flags = match tri_type {
+        2 => PF_TRANSLUCENT,
+        3 => PF_MASKED | PF_TWO_SIDED,
+        _ => 0,
+    };
+    Ok(Some(RawTri {
+        i_vertex,
+        uv,
+        poly_flags,
+        texture_index,
+    }))
 }
 
 /// Sign-extend the low `bits` of `val` into `i32`.
@@ -1118,6 +1231,96 @@ mod tests {
             special_verts: 0,
         };
         assert!(read_dreamcast_lod_tail(&mut r_bad, &mut base_bad).is_err());
+    }
+
+    #[test]
+    fn reads_unreal_088_v35_mesh_body() {
+        use crate::ir::material::{PF_MASKED, PF_TWO_SIDED};
+        use crate::package::NameTableEntry;
+        let mut pkg = dummy_ue1_v69();
+        pkg.header.version = 35;
+        pkg.names = ["None", "Walk", "Footstep"]
+            .iter()
+            .map(|n| NameTableEntry {
+                name: n.to_string(),
+                flags: 0,
+                non_case_preserving_hash: 0,
+                case_preserving_hash: 0,
+            })
+            .collect();
+        assert!(is_early_1997_mesh(&pkg));
+
+        let f32b = |v: f32| v.to_le_bytes();
+        let mut buf = Vec::new();
+        // Verts: 2 frames x 3 verts.
+        buf.extend(pack_compact_idx(6));
+        for w in 0u32..6 {
+            buf.extend_from_slice(&(w * 8).to_le_bytes());
+        }
+        // Tris: 16-byte FMeshTris, MT_Masked with TextureNum 1, then a
+        // type-8 weapon placeholder that the reader drops.
+        buf.extend(pack_compact_idx(2));
+        for v in [0u16, 1, 2] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        buf.extend_from_slice(&[3, 7, 10, 20, 30, 40, 50, 60, 1, 0]);
+        for v in [0u16, 1, 2] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        buf.extend_from_slice(&[8, 8, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // AnimSeqs: Walk, start 0, 2 frames, notify 0 x1, 15 fps.
+        buf.extend(pack_compact_idx(1));
+        buf.extend(pack_compact_idx(1));
+        for v in [0u16, 2, 0, 1] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        buf.extend_from_slice(&f32b(15.0));
+        // Connects (3 x 8 bytes), per-frame bounds (2 x 25), vert links (1 x 4).
+        buf.extend(pack_compact_idx(3));
+        buf.extend_from_slice(&[0; 24]);
+        buf.extend(pack_compact_idx(2));
+        buf.extend_from_slice(&[0; 50]);
+        buf.extend(pack_compact_idx(1));
+        buf.extend_from_slice(&[0; 4]);
+        // Textures: [null, export 5].
+        buf.extend(pack_compact_idx(2));
+        buf.extend(pack_compact_idx(0));
+        buf.extend(pack_compact_idx(5));
+        // Notifys: (0.5, Footstep).
+        buf.extend(pack_compact_idx(1));
+        buf.extend_from_slice(&f32b(0.5));
+        buf.extend(pack_compact_idx(2));
+        // FrameVerts, AnimFrames, AndFlags, OrFlags.
+        for v in [3i32, 2, 0, 0] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [0.5f32, 0.5, 1.0, 1.0, 2.0, 3.0] {
+            buf.extend_from_slice(&f32b(v)); // Scale, Origin
+        }
+        for v in [0i32, 16384, 0, 0, 0] {
+            buf.extend_from_slice(&v.to_le_bytes()); // RotOrigin, CurPoly, CurVertex
+        }
+
+        let mut r = PkgReader::new(&buf, &pkg);
+        let base = read_early_1997_mesh(&mut r, &pkg).unwrap();
+        assert_eq!(r.remaining(), 0);
+        assert_eq!(base.verts.len(), 6);
+        assert_eq!((base.frame_verts, base.anim_frames), (3, 2));
+        assert_eq!(base.tris.len(), 1);
+        assert_eq!(base.tris[0].i_vertex, [0, 1, 2]);
+        assert_eq!(base.tris[0].uv, [[10, 20], [30, 40], [50, 60]]);
+        assert_eq!(base.tris[0].texture_index, 1);
+        assert_eq!(base.tris[0].poly_flags, PF_MASKED | PF_TWO_SIDED);
+        assert_eq!(base.anim_seqs.len(), 1);
+        assert_eq!(base.anim_seqs[0].name, "Walk");
+        assert_eq!(
+            (base.anim_seqs[0].start_frame, base.anim_seqs[0].num_frames),
+            (0, 2)
+        );
+        assert_eq!(base.anim_seqs[0].rate, 15.0);
+        assert_eq!(base.textures, vec![0, 5]);
+        assert_eq!(base.mesh_scale, [0.5, 0.5, 1.0]);
+        assert_eq!(base.rot_origin, [0, 16384, 0]);
     }
 
     #[test]

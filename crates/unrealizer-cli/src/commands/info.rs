@@ -5,6 +5,9 @@ use std::path::Path;
 use std::io::Write;
 
 pub fn run(package_path: &Path, json: bool) -> anyhow::Result<()> {
+    if let Some(file) = super::open_unreal_resource(package_path)? {
+        return unreal_resource_info(package_path, &file, json);
+    }
     let (package, _raw) = super::open_package(package_path)?;
     let h = &package.header;
 
@@ -55,6 +58,44 @@ pub fn run(package_path: &Path, json: bool) -> anyhow::Result<()> {
         );
     }
 
+    Ok(())
+}
+
+/// A 1995 "Unreal Resource" file: version and how many of each resource type.
+fn unreal_resource_info(
+    path: &Path,
+    file: &unrealizer_core::assets::ue1::unreal_resource::ResourceFile,
+    json: bool,
+) -> anyhow::Result<()> {
+    use unrealizer_core::assets::ue1::unreal_resource::type_name;
+    let mut types: Vec<(&str, usize)> = Vec::new();
+    for r in &file.resources {
+        let name = type_name(r.type_id);
+        match types.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, n)) => *n += 1,
+            None => types.push((name, 1)),
+        }
+    }
+    if json {
+        let out = serde_json::json!({
+            "package": path.display().to_string(),
+            "format": "Unreal Resource",
+            "version": file.version,
+            "resources": file.resources.len(),
+            "types": types.iter().map(|(n, c)| serde_json::json!({"type": n, "count": c})).collect::<Vec<_>>(),
+        });
+        let mut out_handle = std::io::stdout();
+        serde_json::to_writer_pretty(&mut out_handle, &out)?;
+        out_handle.write_all(b"\n")?;
+        return Ok(());
+    }
+    println!("Package: {}", path.display());
+    println!("  Format: Unreal Resource (1995 tech-demo container)");
+    println!("  Version: {}", file.version);
+    println!("  Resources: {}", file.resources.len());
+    for (name, n) in types {
+        println!("    {name}: {n}");
+    }
     Ok(())
 }
 

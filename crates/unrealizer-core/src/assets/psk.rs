@@ -522,6 +522,47 @@ fn compute_smooth_normals(mesh: &mut IrSkeletalMesh) {
     }
 }
 
+/// A loose `.psk` as a character: the mesh, its skeleton, and the animations
+/// of each `.psa` in `psa_paths`, or of the `.psa` with the same name next to
+/// it when none is given.
+pub fn load_psk_character(
+    path: &std::path::Path,
+    name: Option<&str>,
+    psa_paths: &[std::path::PathBuf],
+) -> Result<crate::ir::IrCharacter> {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("ActorXMesh");
+    let mesh = read_psk(name.unwrap_or(stem), &std::fs::read(path)?)?;
+    let mut character = crate::ir::IrCharacter::new(mesh.name.clone());
+    character.skeleton = mesh.skeleton.clone();
+    character.mesh = mesh;
+    character.sync_mesh_skeleton();
+
+    let mut psa_paths = psa_paths.to_vec();
+    if psa_paths.is_empty() {
+        let dir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => std::path::Path::new("."),
+        };
+        let sibling = format!("{stem}.psa");
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            psa_paths.extend(entries.flatten().map(|e| e.path()).filter(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&sibling))
+            }));
+        }
+    }
+    for psa in &psa_paths {
+        let (_, seqs) = read_psa(&std::fs::read(psa)?, Some(&character.skeleton))?;
+        character.animations.extend(seqs);
+    }
+    Ok(character)
+}
+
 /// Read an ActorX `.psa` animation archive, remapping tracks onto
 /// `target_skeleton` by bone name if given.
 pub fn read_psa(

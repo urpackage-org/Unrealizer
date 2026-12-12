@@ -27,7 +27,7 @@ pub const BROWSABLE_EXTENSIONS: &[&str] = &[
     // Unreal packages & archives
     "u", "ukx", "usx", "utx", "uax", "umx", "unr", "ut2", "un2", "upk", "udk", "ut3", "xxx",
     "uasset", "umap", "pak", "utoc", "uz", "uz2", "gem", // 3D
-    "gltf", "glb", "3d", // Images
+    "gltf", "glb", "3d", "mac", // Images
     "png", "tga", "jpg", "jpeg", "hdr", "exr", // Audio
     "wav", "ogg", "mp3", "flac", "opus", // Scripts & configs
     "uc", "uci", "ini", "int", "upl", "t3d", "json",
@@ -116,7 +116,7 @@ pub fn guess_family(path: &Path) -> &'static str {
         return "Recipe";
     }
     match extension(path).as_str() {
-        "unr" | "3d" => "UT99",
+        "unr" | "3d" | "mac" => "UT99",
         "ukx" | "usx" | "ut2" | "un2" => "UT2004 / UC2",
         "upk" | "udk" | "ut3" | "xxx" => "UT3",
         "uasset" | "umap" | "pak" | "utoc" => "UE4 / UE5",
@@ -421,7 +421,7 @@ pub fn load_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<
         "png" | "tga" | "jpg" | "jpeg" | "hdr" | "exr" => load_image_asset(path, &ext),
         "wav" | "ogg" | "mp3" | "flac" | "opus" => load_audio_file_asset(path, &ext),
         "gltf" | "glb" => Ok(LoadedAsset::Mesh(load_gltf(path)?)),
-        "3d" => Ok(LoadedAsset::Mesh(load_vertex_mesh(path)?)),
+        "3d" | "mac" => Ok(LoadedAsset::Mesh(load_vertex_mesh(path)?)),
         "gem" => Ok(LoadedAsset::Mesh(load_golem(
             path,
             object.map(|o| o.name.as_str()),
@@ -1653,7 +1653,7 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
 pub fn load(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<ViewMesh> {
     match extension(path).as_str() {
         "gltf" | "glb" => load_gltf(path),
-        "3d" => load_vertex_mesh(path),
+        "3d" | "mac" => load_vertex_mesh(path),
         "gem" => load_golem(path, object.map(|o| o.name.as_str())),
         _ => load_package(path, object),
     }
@@ -2533,23 +2533,37 @@ fn append_mesh(
 }
 
 fn load_vertex_mesh(path: &Path) -> anyhow::Result<ViewMesh> {
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-    let base = stem
-        .strip_suffix("_d")
-        .or_else(|| stem.strip_suffix("_a"))
-        .ok_or_else(|| anyhow!("expected a *_d.3d or *_a.3d file"))?;
-    let data_path: PathBuf = path.with_file_name(format!("{base}_d.3d"));
-    let anim_path: PathBuf = path.with_file_name(format!("{base}_a.3d"));
-    let data = std::fs::read(&data_path)
-        .with_context(|| format!("failed to read {}", data_path.display()))?;
-    let anim = std::fs::read(&anim_path)
-        .with_context(|| format!("failed to read {}", anim_path.display()))?;
-    let mesh = ue1::read_vertex_mesh(&data, &anim)?;
+    let model = ue1::load_loose_model(path)
+        .with_context(|| format!("failed to open UE1 vertex mesh {}", path.display()))?;
+    let label = model
+        .script
+        .as_ref()
+        .unwrap_or(&model.data_path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut mesh = model.mesh;
+    // A scripted model is placed as the engine draws it, facing +X: turn it a
+    // quarter to the viewer's front (+Y), where rigged characters face. With
+    // no script, assume Epic's usual `MESH ORIGIN ... YAW=64` (another
+    // quarter turn) so the model does not show its back.
+    let turn: fn(&mut [f32; 3]) = if model.script.is_some() {
+        |p| *p = [-p[1], p[0], p[2]]
+    } else {
+        |p| *p = [-p[0], -p[1], p[2]]
+    };
+    mesh.vertices.iter_mut().for_each(|v| {
+        turn(&mut v.position);
+        turn(&mut v.normal);
+    });
+    for t in &mut mesh.morph_targets {
+        t.position_deltas.iter_mut().for_each(turn);
+    }
     let mut view = ViewMesh::from_ir(
         &mesh,
         AssetKind::VertexMesh,
-        format!("UE1 · {base}_d.3d"),
-        &[],
+        format!("UE1 · {label}"),
+        &model.slot_textures,
     );
     view.game = Some(unrealizer_core::games::catalog::Title::Ut99);
     Ok(view)
@@ -3124,7 +3138,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(back.positions.len(), direct.positions.len());
+        // A script-less pair is shown turned half way round to face the
+        // viewer (see `load_vertex_mesh`); the export keeps the raw mesh.
         let (lo_a, hi_a) = direct.bounds().unwrap();
+        let (lo_a, hi_a) = (
+            Vec3::new(-hi_a.x, -hi_a.y, lo_a.z),
+            Vec3::new(-lo_a.x, -lo_a.y, hi_a.z),
+        );
         let (lo_b, hi_b) = back.bounds().unwrap();
         assert!((lo_a - lo_b).length() < 0.1 && (hi_a - hi_b).length() < 0.1);
     }

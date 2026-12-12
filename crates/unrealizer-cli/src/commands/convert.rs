@@ -160,6 +160,9 @@ pub fn run(
             return super::ue45::export_textured_gltf(source, asset, anims, _output, json);
         }
         warn_ignored_anims();
+        if unrealizer_core::assets::ue1::is_loose_model_path(source) {
+            return run_gltf_loose_model(source, asset, _output, report_path, json, fbx);
+        }
         if unrealizer_core::games::catalog::sniff_file(source).ok()
             == Some(unrealizer_core::games::catalog::FileKind::Golem)
         {
@@ -790,6 +793,74 @@ fn run_gltf_psk(
 
     write_gltf_closure_dir(
         &abs_source,
+        asset,
+        &closure,
+        output_dir,
+        report_path,
+        json,
+        fbx,
+    )
+}
+
+/// A loose UE1 vertex mesh (`.3d` pair or `.mac` import script) with the
+/// script's PCX skins, as one glTF folder.
+fn run_gltf_loose_model(
+    source: &Path,
+    asset: Option<&str>,
+    output_dir: &Path,
+    report_path: Option<&Path>,
+    json: bool,
+    fbx: bool,
+) -> anyhow::Result<()> {
+    use unrealizer_core::ir::closure::CharacterSource;
+    use unrealizer_core::ir::{CharacterClosure, IrCharacter};
+
+    let model = unrealizer_core::assets::ue1::load_loose_model(source)
+        .with_context(|| format!("failed to open UE1 vertex mesh {}", source.display()))?;
+    let abs = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut character = IrCharacter::new(model.mesh.name.clone());
+    character.skeleton = model.mesh.skeleton.clone();
+    character.mesh = model.mesh;
+    character.sync_mesh_skeleton();
+    let slot_count = character.mesh.materials.len();
+    let mut closure = CharacterClosure::new(
+        CharacterSource::Ue1VertexMesh {
+            data_path: abs(&model.data_path).display().to_string(),
+            anim_path: model
+                .anim_path
+                .as_deref()
+                .map(|p| abs(p).display().to_string())
+                .unwrap_or_default(),
+            object_name: asset.map(str::to_string),
+        },
+        character,
+    );
+    closure.textures = model.slot_textures;
+    closure.textures.resize(slot_count, None);
+    closure.materials = closure
+        .character
+        .mesh
+        .materials
+        .iter()
+        .zip(&closure.textures)
+        .enumerate()
+        .map(|(i, (slot, tex))| {
+            let name = tex
+                .as_ref()
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| format!("Skin{i}"));
+            Some(unrealizer_core::ir::material::translate_legacy_to_pbr(
+                &name,
+                tex.clone(),
+                None,
+                None,
+                slot.poly_flags,
+                false,
+            ))
+        })
+        .collect();
+    write_gltf_closure_dir(
+        &abs(source),
         asset,
         &closure,
         output_dir,

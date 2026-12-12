@@ -1,103 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 
 use anyhow::Context;
 use unrealizer_core::assets::ue1;
 use unrealizer_core::export::gltf;
 use unrealizer_core::ir::IrCharacter;
 
-/// Derive the sibling `*_a.3d` (or `*a.3d`) animation file from a `*_d.3d` / `*d.3d`
-/// data path, handling mixed casing and `*_d.3d_nested/` sibling directories.
+/// Derive the sibling `*_a.3d` (or `*a.3d`, `ANIVnn.3d`) animation file from a
+/// `*_d.3d` / `*d.3d` / `DATAnn.3d` data path.
+#[cfg(test)]
 fn animation_path(data_path: &Path) -> Option<PathBuf> {
-    let stem = data_path.file_stem()?.to_str()?;
-    let mut candidate_stems = Vec::new();
-    let mut has_underscore_d = None;
-    if stem.len() > 2 && stem.as_bytes()[stem.len() - 2..].eq_ignore_ascii_case(b"_d") {
-        let base = &stem[..stem.len() - 2];
-        has_underscore_d = Some(base);
-        candidate_stems.push(format!("{base}_a"));
-    } else if stem.len() > 1 && stem.as_bytes()[stem.len() - 1].eq_ignore_ascii_case(&b'd') {
-        let base = &stem[..stem.len() - 1];
-        candidate_stems.push(format!("{base}a"));
-    } else {
-        return None;
-    }
-
-    let find_in_dir = |dir: &Path, target_stem: &str| -> Option<PathBuf> {
-        let entries = std::fs::read_dir(dir).ok()?;
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("3d"))
-                && p.file_stem()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|s| s.eq_ignore_ascii_case(target_stem))
-            {
-                return Some(p);
-            }
-        }
-        None
-    };
-
-    if let Some(dir) = data_path.parent() {
-        let search_dir = if dir.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            dir
-        };
-        for cand_stem in &candidate_stems {
-            if let Some(found) = find_in_dir(search_dir, cand_stem) {
-                return Some(found);
-            }
-        }
-        // Check `<stem>_d.3d_nested/` -> sibling `<stem>_a.3d_nested/`
-        if let Some(dir_name) = search_dir.file_name().and_then(|n| n.to_str()) {
-            if let (Some(grandparent), Some(lower)) =
-                (search_dir.parent(), Some(dir_name.to_ascii_lowercase()))
-            {
-                if lower.ends_with("_d.3d_nested") {
-                    let prefix_len = dir_name.len() - "_d.3d_nested".len();
-                    let target_dir = format!("{}_a.3d_nested", &dir_name[..prefix_len]);
-                    if let Ok(entries) = std::fs::read_dir(grandparent) {
-                        for entry in entries.flatten() {
-                            let ep = entry.path();
-                            if ep.is_dir()
-                                && ep
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .is_some_and(|n| n.eq_ignore_ascii_case(&target_dir))
-                            {
-                                for cand_stem in &candidate_stems {
-                                    if let Some(found) = find_in_dir(&ep, cand_stem) {
-                                        return Some(found);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    has_underscore_d.map(|base| data_path.with_file_name(format!("{base}_a.3d")))
+    ue1::loose_model::animation_path(data_path)
 }
 
-/// Export a UE1 vertex mesh (`*_d.3d` + `*_a.3d`) to glTF 2.0.
+/// Export a UE1 vertex mesh (`*_d.3d` + `*_a.3d`, `DATAnn.3d` + `ANIVnn.3d`, or
+/// the `.mac` import script naming them) to glTF 2.0.
 pub fn run(data_path: &Path, output: &Path) -> anyhow::Result<()> {
-    let data = std::fs::read(data_path)
-        .with_context(|| format!("failed to read {}", data_path.display()))?;
-    let anim_path = animation_path(data_path).ok_or_else(|| {
-        anyhow::anyhow!("expected a *_d.3d data file, got {}", data_path.display())
-    })?;
-    let anim = std::fs::read(&anim_path)
-        .with_context(|| format!("failed to read {}", anim_path.display()))?;
-
-    let mesh = ue1::read_vertex_mesh(&data, &anim)
+    let model = ue1::load_loose_model(data_path)
         .with_context(|| format!("failed to read vertex mesh from {}", data_path.display()))?;
+    let mesh = model.mesh;
 
     let mut character = IrCharacter::new(mesh.name.clone());
     character.skeleton = mesh.skeleton.clone();

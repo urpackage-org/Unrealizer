@@ -19,13 +19,13 @@ pub const UNREAL_ASSET_FILTERS: &[(&str, &[&str])] = &[
         &[
             "u", "utx", "ukx", "usx", "uax", "umx", "unr", "ut2", "ut3", "un2", "upk", "xxx",
             "pak", "utoc", "umod", "ut4mod", "umd", "uasset", "umap", "gltf", "glb", "psk", "psa",
-            "gem", "3d", "lin", "dat", "pvr", "adx", "json", "png", "tga", "jpg", "jpeg", "dds",
+            "gem", "3d", "mac", "lin", "dat", "pvr", "adx", "json", "png", "tga", "jpg", "jpeg", "dds",
             "wav", "ogg", "mp3", "uc", "ini", "int",
         ],
     ),
     (
         "3D Models (glTF / PSK / GEM)",
-        &["gltf", "glb", "psk", "gem", "3d"],
+        &["gltf", "glb", "psk", "gem", "3d", "mac"],
     ),
     ("Recipes (.recipe.json)", &["json"]),
 ];

@@ -1,5 +1,7 @@
 # Character part mixer
 
+> **In testing.** This works on the files we've tried, but it hasn't been confirmed perfect. Check the results before you rely on them, and please [report problems](https://github.com/urpackage-org/Unrealizer/issues).
+
 Build a new character from body regions of other characters (a head from
 one, arms from another) across the Unreal games Unrealizer reads, and install
 it into a game or UE5 project.

@@ -234,7 +234,7 @@ enum Command {
     /// Showcase render of an asset to PNG: pose, camera shot, background,
     /// lighting, effects and text (see docs/viewer/photo-mode.md)
     Render(commands::render::RenderArgs),
-    /// Movies: Matinee scenes from maps, shot files, video renders (docs/movie.md)
+    /// Movies: Matinee scenes from maps, shot files, video renders (docs/movie.md). New, still in testing
     #[command(subcommand)]
     Movie(commands::movie::MovieCommand),
     /// Show how the weapon mixer splits a weapon into parts, and its fire modes

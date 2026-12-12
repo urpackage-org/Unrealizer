@@ -64,6 +64,8 @@ pub struct ScriptTexture {
 pub struct ImportScript {
     pub meshes: Vec<ScriptMesh>,
     pub textures: Vec<ScriptTexture>,
+    /// Other scripts this one runs (`MACRO PLAY FILE=`).
+    pub plays: Vec<String>,
 }
 
 /// Split one script line into its command words and `KEY=VALUE` pairs.
@@ -199,6 +201,11 @@ pub fn parse_import_script(text: &str) -> ImportScript {
                     script.meshes[i]
                         .skins
                         .push((n.max(0.0) as u32, tex.to_string()));
+                }
+            }
+            ("MACRO", "PLAY") => {
+                if let Some(file) = get(&pairs, "FILE") {
+                    script.plays.push(file.to_string());
                 }
             }
             ("TEXTURE", "IMPORT") => {
@@ -374,15 +381,57 @@ pub fn is_loose_model_path(path: &Path) -> bool {
     }
 }
 
-/// Scripts in `dir` (and its parent) that import `data_path`.
+/// Whether `path` is script text the import lines can be read from: a
+/// `.mac`, or (`classes`) a class script. Source trees keep class scripts as
+/// `.uc` files or as `.u` text bundles, which share the extension of a
+/// compiled package.
+fn is_script_text(path: &Path, classes: bool) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let (wanted, limit) = match ext.as_deref() {
+        Some("mac") => (true, 256 * 1024),
+        Some("uc" | "u") => (classes, 4 * 1024 * 1024),
+        _ => (false, 0),
+    };
+    wanted
+        && path.metadata().is_ok_and(|m| m.len() < limit)
+        && (ext.as_deref() != Some("u") || {
+            use std::io::Read;
+            let mut head = [0u8; 256];
+            let n = std::fs::File::open(path)
+                .and_then(|mut f| f.read(&mut head))
+                .unwrap_or(0);
+            n > 0 && !head[..n].contains(&0)
+        })
+}
+
+/// Scripts that import `data_path`: `.mac` files in its folder and the
+/// parent, then the class scripts of a `Classes` folder beside it (a source
+/// tree's `Classes` + `Models`, whose `#exec` lines name `..\MODELS\X.3D`).
 fn find_script_for(data_path: &Path) -> Option<(PathBuf, ImportScript, usize)> {
     let data_name = data_path.file_name()?.to_str()?;
     let dir = data_path.parent().unwrap_or(Path::new(""));
-    let mut dirs = vec![dir.to_path_buf()];
+    let mut dirs = vec![(dir.to_path_buf(), false)];
     if let Some(p) = dir.parent() {
-        dirs.push(p.to_path_buf());
+        dirs.push((p.to_path_buf(), false));
+        let p = if p.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            p
+        };
+        if let Some(classes) = std::fs::read_dir(p).ok().and_then(|it| {
+            it.flatten().map(|e| e.path()).find(|c| {
+                c.is_dir()
+                    && c.file_name()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("classes"))
+            })
+        }) {
+            dirs.push((classes, true));
+        }
     }
-    for d in dirs {
+    for (d, classes) in dirs {
         let d = if d.as_os_str().is_empty() {
             PathBuf::from(".")
         } else {
@@ -394,12 +443,7 @@ fn find_script_for(data_path: &Path) -> Option<(PathBuf, ImportScript, usize)> {
         let mut macs: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
-            .filter(|p| {
-                p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("mac"))
-                    && p.metadata().is_ok_and(|m| m.len() < 256 * 1024)
-            })
+            .filter(|p| is_script_text(p, classes))
             .collect();
         macs.sort();
         for mac in macs {
@@ -523,6 +567,36 @@ fn load_skin(script_dir: &Path, script: &ImportScript, name: &str) -> Option<IrT
     Some(t)
 }
 
+/// The skin of a model that no script imports, by file name: `X.pcx` next to
+/// `X_d.3d`, else the only PCX whose name starts with `X` (8.3 names cut the
+/// model's short: `warlor_d.3d` / `Warlord.pcx`).
+fn skin_by_name(data_path: &Path, stem: &str) -> Option<IrTexture> {
+    let base = stem
+        .strip_suffix("_d")
+        .or_else(|| stem.strip_suffix("_D"))?
+        .to_ascii_lowercase();
+    let dir = data_path.parent().unwrap_or(Path::new(""));
+    let pcx = find_ci(dir, &format!("{base}.pcx")).or_else(|| {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        let mut hits = std::fs::read_dir(dir).ok()?.flatten().filter_map(|e| {
+            let p = e.path();
+            let name = p.file_name()?.to_str()?.to_ascii_lowercase();
+            (base.len() >= 4 && name.starts_with(&base) && name.ends_with(".pcx")).then_some(p)
+        });
+        hits.next().filter(|_| hits.next().is_none())
+    })?;
+    let (w, h, rgba) = decode_pcx(&std::fs::read(&pcx).ok()?, None, false).ok()?;
+    let mut t = IrTexture::new(pcx.file_stem()?.to_str()?);
+    t.width = w;
+    t.height = h;
+    t.mips = vec![IrTextureMip::new(w, h, rgba).ok()?];
+    Some(t)
+}
+
 /// Bake the script's placement into the mesh, as the engine draws it and as
 /// the package reader does: `RotOrigin * ((v - MeshOrigin) * MeshScale)` on
 /// the raw packed integers. Triangles are re-wound like the package reader's.
@@ -580,6 +654,62 @@ pub(super) fn place(mesh: &mut IrSkeletalMesh, sm: &ScriptMesh) {
     }
 }
 
+/// The mesh of the import script at `path` to open: the one called `asset`,
+/// else the first. A script that only runs other scripts (`MACRO PLAY`) is
+/// followed when `asset` names a mesh one of them imports.
+fn script_mesh(path: &Path, asset: Option<&str>) -> Result<(PathBuf, ImportScript, usize)> {
+    let read = |p: &Path| -> Result<ImportScript> {
+        Ok(parse_import_script(&String::from_utf8_lossy(
+            &std::fs::read(p)?,
+        )))
+    };
+    let pick = |script: &ImportScript| match asset {
+        None => (!script.meshes.is_empty()).then_some(0),
+        Some(a) => script
+            .meshes
+            .iter()
+            .position(|m| m.name.eq_ignore_ascii_case(a)),
+    };
+    let script = read(path)?;
+    if let Some(i) = pick(&script) {
+        return Ok((path.to_path_buf(), script, i));
+    }
+    let dir = path.parent().unwrap_or(Path::new(""));
+    let mut names: Vec<String> = script.meshes.iter().map(|m| m.name.clone()).collect();
+    for played in &script.plays {
+        let Some(other) = resolve_script_file(dir, played) else {
+            continue;
+        };
+        let Ok(script) = read(&other) else { continue };
+        if let Some(i) = pick(&script).filter(|_| asset.is_some()) {
+            return Ok((other, script, i));
+        }
+        names.extend(script.meshes.iter().map(|m| m.name.clone()));
+    }
+    Err(ParseError::Unsupported(match (asset, script.plays.is_empty()) {
+        (Some(a), _) => format!(
+            "{} imports no mesh named {a}; it has: {}",
+            path.display(),
+            names.join(", ")
+        ),
+        (None, true) => format!(
+            "{} imports no mesh (no MESH IMPORT ... DATAFILE= line)",
+            path.display()
+        ),
+        (None, false) => format!(
+            "{} only runs other import scripts ({}); open one of them, or name a mesh with --asset: {}",
+            path.display(),
+            script
+                .plays
+                .iter()
+                .map(|p| base_name(p))
+                .collect::<Vec<_>>()
+                .join(", "),
+            names.join(", ")
+        ),
+    }))
+}
+
 /// Open a loose model from a `.3d` file (either half) or an import script.
 pub fn load_loose_model(path: &Path) -> Result<LooseModel> {
     load_loose_asset(path, None)
@@ -596,26 +726,20 @@ pub fn load_loose_asset(path: &Path, asset: Option<&str>) -> Result<LooseModel> 
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("mac") || e.eq_ignore_ascii_case("uc"));
     let (data_path, anim_path, found) = if is_script {
-        let text = String::from_utf8_lossy(&std::fs::read(path)?).into_owned();
-        let script = parse_import_script(&text);
-        let dir = path.parent().unwrap_or(Path::new(""));
-        let Some(m) = script.meshes.first() else {
-            return Err(ParseError::Unsupported(format!(
-                "{} imports no mesh (no MESH IMPORT ... DATAFILE= line)",
-                path.display()
-            )));
-        };
+        let (spath, script, i) = script_mesh(path, asset)?;
+        let dir = spath.parent().unwrap_or(Path::new(""));
+        let m = &script.meshes[i];
         let data = resolve_script_file(dir, &m.data_file).ok_or_else(|| {
             ParseError::Unsupported(format!(
                 "{} imports {}, which is not next to it",
-                path.display(),
+                spath.display(),
                 base_name(&m.data_file)
             ))
         })?;
         let anim = (!m.anim_file.is_empty())
             .then(|| resolve_script_file(dir, &m.anim_file))
             .flatten();
-        (data, anim, Some((path.to_path_buf(), script, 0)))
+        (data, anim, Some((spath, script, i)))
     } else {
         let (data, anim) = pair_paths(path).ok_or_else(|| {
             ParseError::Unsupported(format!(
@@ -668,6 +792,20 @@ pub fn load_loose_asset(path: &Path, asset: Option<&str>) -> Result<LooseModel> 
             }
         }
         script_path = Some(spath);
+    } else if let Some(skin) = skin_by_name(&data_path, stem) {
+        // No script: the one PCX named like the model is its skin, on the
+        // texture slot (nearly) every triangle uses.
+        let tris = |slot: usize| {
+            mesh.sections
+                .iter()
+                .filter(|s| s.material_index == slot as i32)
+                .map(|s| s.index_count)
+                .sum::<u32>()
+        };
+        let total = mesh.indices.len() as u32;
+        if let Some(slot) = (0..mesh.materials.len()).find(|&m| tris(m) * 10 >= total * 9) {
+            slot_textures[slot] = Some(skin);
+        }
     }
 
     Ok(LooseModel {
@@ -815,5 +953,93 @@ MESHMAP SETTEXTURE MESHMAP=PWoman NUM=8 TEXTURE=JWoman2
             assert_eq!(&tex.mips[0].pixels[0..4], &[200, 100, 50, 255]);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_class_scripts_beside_the_models_and_follows_played_scripts() {
+        let root = std::env::temp_dir().join(format!("unrealizer-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (models, classes) = (root.join("Models"), root.join("Classes"));
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::create_dir_all(&classes).unwrap();
+        // One triangle on texture slot 1, three vertices, one frame.
+        let mut data = vec![0u8; 48];
+        data[0] = 1;
+        data[2] = 3;
+        data.extend_from_slice(&[0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 255, 0, 0, 255, 1, 0]);
+        let mut anim = vec![1, 0, 12, 0];
+        anim.extend_from_slice(&[8, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0x40, 0]);
+        for name in ["cow", "fly"] {
+            std::fs::write(models.join(format!("{name}_d.3d")), &data).unwrap();
+            std::fs::write(models.join(format!("{name}_a.3d")), &anim).unwrap();
+        }
+        let mut pal = [0u8; 768];
+        pal[3..6].copy_from_slice(&[200, 100, 50]);
+        std::fs::write(models.join("Cow.pcx"), pcx(2, 2, &[1, 1, 1, 1], Some(pal))).unwrap();
+        // A class script bundle: text, though it has a package's extension.
+        let script = r#"class Cow expands Pawn;
+#exec MESH IMPORT MESH=Fly ANIVFILE=..\MODELS\fly_a.3D DATAFILE=..\MODELS\fly_d.3D
+#exec MESH IMPORT MESH=Cow ANIVFILE=..\MODELS\Cow_a.3D DATAFILE=..\MODELS\Cow_d.3D X=0 Y=0 Z=0
+#exec MESH ORIGIN MESH=Cow X=0 Y=100 Z=-120 YAW=64
+#exec MESH SEQUENCE MESH=Cow SEQ=Still STARTFRAME=0 NUMFRAMES=1
+#exec TEXTURE IMPORT NAME=JCow1 FILE=..\MODELS\Cow.PCX FAMILY=Skins FLAGS=2
+#exec MESHMAP SCALE MESHMAP=Cow X=0.08 Y=0.08 Z=0.16
+#exec MESHMAP SETTEXTURE MESHMAP=Cow NUM=1 TEXTURE=JCow1
+"#;
+        std::fs::write(classes.join("Pawn.u"), script).unwrap();
+        // A compiled package in the same folder is not read as text.
+        std::fs::write(
+            classes.join("Engine.u"),
+            [0xC1, 0x83, 0x2A, 0x9E, 0, 0, 0, 0],
+        )
+        .unwrap();
+
+        let m = load_loose_model(&models.join("cow_d.3d")).unwrap();
+        assert_eq!(m.mesh.name, "Cow");
+        assert!(m.script.as_ref().unwrap().ends_with("Pawn.u"));
+        assert_eq!(m.mesh.morph_sequences[0].name, "Still");
+        assert_eq!(m.slot_textures[0].as_ref().expect("skin").name, "JCow1");
+
+        // No script imports this one: the PCX named like it is its skin.
+        std::fs::write(models.join("warlor_d.3d"), &data).unwrap();
+        std::fs::write(
+            models.join("Warlord.pcx"),
+            pcx(2, 2, &[1, 1, 1, 1], Some(pal)),
+        )
+        .unwrap();
+        let m = load_loose_model(&models.join("warlor_d.3d")).unwrap();
+        assert!(m.script.is_none());
+        assert_eq!(m.slot_textures[0].as_ref().expect("skin").name, "Warlord");
+        // Two candidates: no pairing.
+        std::fs::write(
+            models.join("Warlord2.pcx"),
+            pcx(2, 2, &[1, 1, 1, 1], Some(pal)),
+        )
+        .unwrap();
+        let m = load_loose_model(&models.join("warlor_d.3d")).unwrap();
+        assert!(m.slot_textures[0].is_none());
+
+        // A script that only plays others: a clear message, or the named mesh.
+        std::fs::write(models.join("cow.mac"), script.replace("#exec ", "")).unwrap();
+        let all = models.join("models.mac");
+        std::fs::write(
+            &all,
+            "MACRO PLAY FILE=\\Unreal\\Models\\Cow.mac NAME=TempMac\nMACRO PLAY FILE=\\Unreal\\Models\\Gone.mac\n",
+        )
+        .unwrap();
+        let err = load_loose_model(&all).unwrap_err().to_string();
+        assert!(err.contains("only runs other import scripts"), "{err}");
+        assert!(err.contains("Cow.mac") && err.contains("Fly, Cow"), "{err}");
+        let m = load_loose_asset(&all, Some("cow")).unwrap();
+        assert_eq!(m.mesh.name, "Cow");
+        assert!(m.script.unwrap().ends_with("cow.mac"));
+        let err = load_loose_asset(&all, Some("Horse"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no mesh named Horse"), "{err}");
+        // `asset` also picks among the meshes of one script.
+        let m = load_loose_asset(&models.join("cow.mac"), Some("Cow")).unwrap();
+        assert_eq!(m.mesh.name, "Cow");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1298,3 +1298,29 @@ read fields from the end of the header, where the order never changed:
 `Textures[Count]` otherwise, so creature skins sit in slot 1 and a few stray slot-0 triangles
 (1 of 497 on Krall, 2 of 676 on the Skaarj) have no texture of their own.
 
+**Results** (`tests/ue1_unrealfile.rs` reads every `Mesh` and `Texture` object of every
+Unrealfile under each folder; maps and texture packages carry their own copies, so the totals
+count duplicates):
+
+| Build | File versions | Packages | Meshes read | Textures read |
+|---|---|---|---|---|
+| 0.864v (1997-05-24) | 23 | 6 | 91 (`Unreal.ucx` 60) | 160 (71) |
+| 0.866q (1997-06-17) | 23 | 4 | 120 (60) | 162 (71) |
+| 1997.05.16 alpha folder | 23 | 40 | 518 | 1037 |
+| 1997.05.22 alpha test maps | 23 | 4 | 32 | 81 |
+| 1997.06.26 alpha | 23 | 4 | 65 (61) | 108 (73) |
+| 0.871d (1997-08-03) | 25 | 8 | 387 (133) | 587 (135) |
+| 0.874d (1997-09-08) | 25, 27, 30 | 9 | 751 (217) | 593 (173) |
+
+- Offscreen renders of all 24 creature/player meshes of 0.864v `Unreal.ucx` and all 34 of
+  0.874d are upright, intact and skinned, except `Queen` and `Turret` in 0.864v and `Turret` in
+  0.874d, whose `Textures` slots are empty (the skin came from the actor class).
+- In 0.864v most characters are a single reference frame (`Male`, `Female`, `Merc`, `Nali`,
+  `Cow`...); `Skaarj` (335 frames), `Krall` (428), `BigMan` (411), `Titan` (305), `Gasbag`,
+  `Manta`, `Tentacle`, `Woman` and `Dragon` are animated. By 0.874d all are (`Female` 498).
+- **Not read**: levels (`Level`/`Model` BSP objects; `convert <map>.unr` reports it and
+  `batch` marks the map failed, while `--asset <Mesh>` works on a map), `Sound`, `Font`, scripts
+  and class default properties (so class `Skin` fallbacks are not resolved), and the procedural
+  `FireTexture`/`WaterTexture` objects of 0.874d. `.gfx` and `.tab` files open when named but
+  are not picked up by folder walks (`.ucx` is).
+

@@ -312,10 +312,19 @@ impl Package {
     /// export by name, then calls the generation-aware `assets::read_texture`
     /// with the raw package bytes.
     pub fn texture_by_name(&self, name: &str, raw: &[u8]) -> Result<crate::ir::texture::IrTexture> {
+        let named = |e: &ExportEntry| e.object_name.eq_ignore_ascii_case(name);
+        // One name can cover several classes (Unreal 0.88 has a Class, Mesh,
+        // Texture and Palette all named `Krall`): prefer the texture.
         let idx = self
             .exports
             .iter()
-            .position(|e| e.object_name.eq_ignore_ascii_case(name))
+            .position(|e| {
+                named(e)
+                    && crate::assets::common::export_class_name(self, e)
+                        .to_ascii_lowercase()
+                        .ends_with("texture")
+            })
+            .or_else(|| self.exports.iter().position(named))
             .ok_or_else(|| crate::error::ParseError::MissingExport { name: name.into() })?;
         crate::assets::read_texture(raw, self, idx)
     }

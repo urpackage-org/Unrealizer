@@ -1130,3 +1130,41 @@ sweep on UC2, Unreal II, UT2004, UT3 Xbox 360, UT99 Dreamcast and UT4.
 - `YAW=64` is the rule for Epic's own models from 1995 through retail; a placed mesh faces +X. The viewer's front is +Y (where UE2 rigged characters face), so scripted loose models are turned a quarter for display only; exports stay in engine space like package exports.
 - Three May 1997 alpha `_a.3d` files (`queen`, `pupae`, `heart`, plus props) write `vertex_count * 3` as the frame size but store 4 bytes per vertex.
 - Source gaps, not reader bugs: `GUN1.PCX`, `tap_d.3D` and a `Fireball1` texture import are missing from the dev folder; `QUAD.MAC` names an animation file for a different mesh (440-byte frames, 137 vertices); `flag2` / `flag3` are truncated.
+
+## Pre-release Unreal 1 meshes: 0.88 `v35` and March 1998 `v45` (2026-12-11)
+
+Mesh-bearing pre-release packages on the NAS archive (`unpacked-installers/01-unreal-1995-1998`, plus `unreal98-beta.7z` and `Unreal.098.1997.11.03.zip` in `preservation-archive`):
+
+| Version | Build | Mesh packages | Status |
+|---|---|---|---|
+| `v35` | 0.88 (1997-11-18) | `UnrealI.u` (257 Mesh), `Engine.u` (19) | new layout below; all read |
+| `v42` | 0.98 (1997-11-03), 0.99 beta (1998-02), `AUQA.u` (1997.05.16 "Unreal97" variant) | `UnrealI.u` (322), `AUQA.u` (1) | already read: retail `UMesh` layout |
+| `v45` | March 1998 dev build | `UnrealI.u` (329) | read after the state-frame fix below |
+| `Unrealfile` | 0.864v, 0.866q, 0.868z, 0.871d, 0.874d, 1997.05.16/05.22/06.26 | `Unreal.ucx`, `*.unr`, `Unreal.gfx` | not a `0x9E2A83C1` package; container unsupported |
+
+- **`UObject` state frame (`v < 47`)**: Unreal v200 `UObject::Serialize` reads the
+  `FStateFrame` when `(Flags & RF_HasStack) || Ar.Ver() < 47`, and below `v51` it is
+  `OldClass` (compact), `iOldNode` (`i32`, only if `OldClass != 0`), `v<52` extra class
+  (compact), `ProbeMask` (`u64`). Unrealizer applied this only below `v45`, so every `v45`
+  export (meshes and textures alike) misparsed. `skip_state_frame` now uses the legacy
+  frame for `v < 47`; March 1998 `UnrealI.u` went from 0 textures / 0 meshes to 329 meshes,
+  882 PNGs, 417 sounds in one `batch`.
+- **0.88 `UMesh` (`v35`, gated `v < 42`; no `v36..41` mesh samples exist)**: after
+  `UPrimitive` (`FBox` + 16-byte `FPlane` at `v <= 40`) come the 0.86 per-object databases
+  inlined as plain compact-count `TArray`s, no lazy skip offsets:
+  `Verts` (`u32` packed X11/Y11/Z10, `FrameVerts * AnimFrames`), `Tris` (16 bytes:
+  `u16 iVertex[3], u8 Type, u8 Color, u8 Tex[3][2], u8 TextureNum, u8 Flags`),
+  `AnimSeqs` (`FName, u16 StartFrame, u16 NumFrames, u16 StartNotify, u16 NumNotifys, f32 Rate`),
+  `Connects` (8 bytes), a per-frame `FBox` array (`AnimFrames` x 25, replaces the
+  retail bounding box/sphere pair and `BoundingBoxes`/`BoundingSpheres`), `VertLinks` (`i32`),
+  `Textures` (object refs, 16 slots), `Notifys` (`f32 Time, FName Function`), then the retail
+  scalars (`FrameVerts, AnimFrames, AndFlags, OrFlags, Scale, Origin, RotOrigin, CurPoly, CurVertex`).
+  `Type` follows 0.867z `EMeshTriFlags` (2 transparent, 3 masked); `Type 8` is the `.3d`
+  weapon placeholder triangle and is dropped.
+- **Skins**: `GetTexture(TextureNum, Owner)` uses the actor's `Skin` for slot 0 and
+  `Textures[TextureNum]` otherwise. Some 0.88 meshes leave the used slot empty and relied on
+  the class `Skin` (Chameleon, Manta, Tentacle; Warlord/Pupae second slot), so those render
+  untextured from the mesh alone. All 259 `v35` textures decode.
+- **Name collisions**: 0.88 packages give a Class, Mesh, Palette and Texture the same name
+  (`Krall`, `BigMan1`). `Package::texture_by_name` now prefers an export whose class ends in
+  `Texture`, so mesh skins resolve to the texture, not the palette or class.

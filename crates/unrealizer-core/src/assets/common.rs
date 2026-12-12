@@ -395,6 +395,13 @@ pub fn is_ue1_legacy_uobject(pkg: &Package) -> bool {
     pkg.header.generation == EngineGeneration::Ue1 && pkg.header.version < 45
 }
 
+/// True when every export carries the early `FStateFrame` whether or not
+/// `RF_HasStack` is set: Unreal 1998 v200 `UObject::Serialize` reads it when
+/// `(Flags & RF_HasStack) || Ar.Ver() < 47` (March 1998 `UnrealI.u` is `v45`).
+fn has_ue1_unconditional_state_frame(pkg: &Package) -> bool {
+    pkg.header.generation == EngineGeneration::Ue1 && pkg.header.version < 47
+}
+
 /// True when the package appends two `ObjectRef` compact indices (`Parent`
 /// and `Group`) immediately after the `"None"` property terminator (`UE1`
 /// `version < 56`, e.g. `v35..v42` and `v55` `STrooper.utx`).
@@ -696,7 +703,7 @@ pub const RF_HAS_STACK: u64 = 0x0200_0000;
 /// unconditional pre-v45 UE1 `UObject` prefix (`v < 40` 8-byte `UDatabase`
 /// header + early `FStateFrame`).
 pub fn skip_state_frame(r: &mut PkgReader<'_>, export: &ExportEntry) -> Result<()> {
-    if is_ue1_legacy_uobject(r.pkg()) {
+    if has_ue1_unconditional_state_frame(r.pkg()) {
         if is_ue1_early_udatabase(r.pkg()) {
             let _num = r.read_i32()?;
             let _max = r.read_i32()?;
@@ -721,7 +728,7 @@ pub fn skip_state_frame(r: &mut PkgReader<'_>, export: &ExportEntry) -> Result<(
     Ok(())
 }
 
-/// Skip only the pre-v45 UE1 early `FStateFrame` (after any `< v40` 8-byte
+/// Skip only the pre-v47 UE1 early `FStateFrame` (after any `< v40` 8-byte
 /// `UDatabase` header has already been read).
 pub fn skip_legacy_state_frame(r: &mut PkgReader<'_>) -> Result<()> {
     let state_node = r.read_compact_index()?;

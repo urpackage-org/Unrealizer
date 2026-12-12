@@ -403,6 +403,18 @@ enum RecipeAction {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Clap's derive parser and the larger commands keep big values on the
+    // stack; Windows gives the main thread only 1 MiB, which overflows. Run
+    // on a thread with the same 8 MiB stack Linux gives by default.
+    std::thread::Builder::new()
+        .name("main".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(real_main)?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+fn real_main() -> anyhow::Result<()> {
     // Rust ignores SIGPIPE, so `unrealizer list pkg | head` would panic with
     // "failed printing to stdout" once head exits. Restore the default: the
     // command just ends when its reader goes away.

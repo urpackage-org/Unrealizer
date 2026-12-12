@@ -410,6 +410,47 @@ pub(crate) fn scan_file(path: &Path) -> anyhow::Result<FileReport> {
             report.advice.push(loose_model_advice(path, &p));
             return Ok(report);
         }
+        FileKind::UnrealResource => {
+            use unrealizer_core::assets::ue1::unreal_resource::{RES_MESH, RES_TEXTURE};
+            report.games.push(catalog::info(Title::Unreal).name);
+            report.engine = Some("Unreal Resource (1995)".into());
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("mesh");
+            match super::open_unreal_resource(path) {
+                Ok(Some(file)) => {
+                    report.version = Some(file.version.to_string());
+                    let names =
+                        |t| -> Vec<String> { file.of_type(t).map(|r| r.name.clone()).collect() };
+                    let (meshes, textures) = (names(RES_MESH), names(RES_TEXTURE));
+                    report.advice.push(format!(
+                        "1995 Unreal tech-demo resource file: {} resources, {} model(s), {} texture(s). Levels, classes and fonts are listed but not converted. Everything it holds:\n    unrealizer list {p}",
+                        file.resources.len(),
+                        meshes.len(),
+                        textures.len(),
+                    ));
+                    if !meshes.is_empty() {
+                        report.groups.push(Group {
+                            kind: "Characters",
+                            names: meshes,
+                            how: format!(
+                                "unrealizer convert {p} --asset <NAME> --to gltf -o {stem}_gltf/   (picture: unrealizer render {p} --asset <NAME> -o <NAME>.png)"
+                            ),
+                        });
+                    }
+                    if !textures.is_empty() {
+                        report.groups.push(Group {
+                            kind: "Textures",
+                            names: textures,
+                            how: format!("unrealizer export-texture {p} <NAME> -o <NAME>.png"),
+                        });
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => report.advice.push(format!(
+                    "This starts like a 1995 Unreal Resource file, but it does not open: {e}"
+                )),
+            }
+            return Ok(report);
+        }
         FileKind::Psk => {
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("mesh");
             report.engine = Some("ActorX".into());

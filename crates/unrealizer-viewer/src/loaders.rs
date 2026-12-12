@@ -369,6 +369,9 @@ pub struct PackageListing {
 
 /// List the exports of a package that the viewer can display.
 pub fn list_package(path: &Path) -> anyhow::Result<PackageListing> {
+    if ue1::unreal_resource::is_unreal_resource_path(path) {
+        return list_unreal_resource(path);
+    }
     let (pkg, _) =
         Package::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let mut viewable: Vec<PackageEntry> = pkg
@@ -423,12 +426,15 @@ pub fn load_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<
         "png" | "tga" | "jpg" | "jpeg" | "hdr" | "exr" => load_image_asset(path, &ext),
         "wav" | "ogg" | "mp3" | "flac" | "opus" => load_audio_file_asset(path, &ext),
         "gltf" | "glb" => Ok(LoadedAsset::Mesh(load_gltf(path)?)),
-        "3d" | "mac" => Ok(LoadedAsset::Mesh(load_vertex_mesh(path)?)),
+        "3d" | "mac" => Ok(LoadedAsset::Mesh(load_vertex_mesh(path, None)?)),
         "psk" | "psa" => Ok(LoadedAsset::Mesh(load_psk(path)?)),
         "gem" => Ok(LoadedAsset::Mesh(load_golem(
             path,
             object.map(|o| o.name.as_str()),
         )?)),
+        _ if ue1::unreal_resource::is_unreal_resource_path(path) => {
+            load_unreal_resource_asset(path, object)
+        }
         _ => load_package_asset(path, object),
     }
 }
@@ -1691,9 +1697,12 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
 pub fn load(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<ViewMesh> {
     match extension(path).as_str() {
         "gltf" | "glb" => load_gltf(path),
-        "3d" | "mac" => load_vertex_mesh(path),
+        "3d" | "mac" => load_vertex_mesh(path, None),
         "psk" | "psa" => load_psk(path),
         "gem" => load_golem(path, object.map(|o| o.name.as_str())),
+        _ if ue1::unreal_resource::is_unreal_resource_path(path) => {
+            load_vertex_mesh(path, object.map(|o| o.name.as_str()))
+        }
         _ => load_package(path, object),
     }
 }
@@ -1731,6 +1740,19 @@ fn from_character(
     source: String,
     textures: &[Option<unrealizer_core::ir::IrTexture>],
 ) -> ViewMesh {
+    from_character_turned(character, kind, source, textures, false)
+}
+
+/// `half_turn` spins the model about Z for display: rigged meshes in UE1-era
+/// packages (Unreal II 2000-2001 builds) are stored facing -Y, away from the
+/// viewer's front.
+fn from_character_turned(
+    character: &IrCharacter,
+    kind: AssetKind,
+    source: String,
+    textures: &[Option<unrealizer_core::ir::IrTexture>],
+    half_turn: bool,
+) -> ViewMesh {
     let mut view = ViewMesh::from_ir(&character.mesh, kind, source, textures);
     view.animation_names = character
         .animations
@@ -1752,6 +1774,11 @@ fn from_character(
                 glam::Vec4::W,
             )
         });
+    let base = if half_turn {
+        Mat4::from_rotation_z(std::f32::consts::PI) * base
+    } else {
+        base
+    };
     if base != Mat4::IDENTITY {
         for p in &mut view.positions {
             *p = base.transform_point3(Vec3::from(*p)).to_array();
@@ -1820,11 +1847,12 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
                 // baked in), facing +X.
                 turn_vertex_mesh(&mut closure.character.mesh, quarter_turn);
             }
-            let mut view = from_character(
+            let mut view = from_character_turned(
                 &closure.character,
                 AssetKind::Character,
                 source,
                 &closure.textures,
+                skeletal,
             );
             view.apply_ir_materials(&closure.materials, &closure.textures);
             // UE1 packages have no separate normal/emissive slot maps (`apply_slot_maps` skipped).
@@ -2594,8 +2622,63 @@ fn turn_vertex_mesh(mesh: &mut unrealizer_core::ir::IrSkeletalMesh, turn: fn(&mu
     }
 }
 
-fn load_vertex_mesh(path: &Path) -> anyhow::Result<ViewMesh> {
-    let model = ue1::load_loose_model(path)
+/// Models and textures of a 1995 "Unreal Resource" file.
+fn list_unreal_resource(path: &Path) -> anyhow::Result<PackageListing> {
+    use ue1::unreal_resource::{type_name, ResourceFile, RES_MESH, RES_TEXTURE};
+    let data = std::fs::read(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let file =
+        ResourceFile::parse(&data).with_context(|| format!("failed to open {}", path.display()))?;
+    let mut viewable: Vec<PackageEntry> = file
+        .resources
+        .iter()
+        .filter(|r| matches!(r.type_id, RES_MESH | RES_TEXTURE))
+        .map(|r| PackageEntry {
+            name: r.name.clone(),
+            class: type_name(r.type_id).to_string(),
+        })
+        .collect();
+    viewable.sort_by_key(|e| e.name.to_ascii_lowercase());
+    Ok(PackageListing {
+        generation: "Unreal Resource (1995)".into(),
+        export_count: file.resources.len(),
+        viewable,
+    })
+}
+
+/// One model or texture of a 1995 "Unreal Resource" file.
+fn load_unreal_resource_asset(
+    path: &Path,
+    object: Option<&PackageEntry>,
+) -> anyhow::Result<LoadedAsset> {
+    let Some(entry) = object.filter(|o| o.class == "Texture") else {
+        let name = object.map(|o| o.name.as_str());
+        return Ok(LoadedAsset::Mesh(load_vertex_mesh(path, name)?));
+    };
+    let mut textures = ue1::unreal_resource::load_resource_textures(path, Some(&entry.name))
+        .with_context(|| format!("failed to read {} from {}", entry.name, path.display()))?;
+    let tex = textures.remove(0);
+    Ok(LoadedAsset::Texture(ViewTexture {
+        name: tex.name.clone(),
+        source: format!("Unreal Resource (1995) · {}", file_label(path)),
+        width: tex.width,
+        height: tex.height,
+        format: "P8".into(),
+        mips: tex
+            .mips
+            .into_iter()
+            .map(|m| ViewImage {
+                name: tex.name.clone(),
+                width: m.width,
+                height: m.height,
+                pixels: m.pixels,
+            })
+            .collect(),
+        shader_summary: None,
+    }))
+}
+
+fn load_vertex_mesh(path: &Path, asset: Option<&str>) -> anyhow::Result<ViewMesh> {
+    let model = ue1::load_loose_asset(path, asset)
         .with_context(|| format!("failed to open UE1 vertex mesh {}", path.display()))?;
     let label = model
         .script

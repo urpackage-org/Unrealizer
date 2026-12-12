@@ -1089,16 +1089,23 @@ fn rename_golem_merc_to_bip01(character: &mut crate::ir::IrCharacter) -> usize {
         .map(|b| b.name.to_ascii_lowercase())
         .filter(|root| {
             root != "bip01"
-                && ["pelvis", "spine", "head", "l thigh", "r thigh"].iter().all(|part| {
-                    character
-                        .skeleton
-                        .bones
-                        .iter()
-                        .any(|b| b.name.to_ascii_lowercase() == format!("{root} {part}"))
-                })
+                && ["pelvis", "spine", "head", "l thigh", "r thigh"]
+                    .iter()
+                    .all(|part| {
+                        character
+                            .skeleton
+                            .bones
+                            .iter()
+                            .any(|b| b.name.to_ascii_lowercase() == format!("{root} {part}"))
+                    })
         })
         .unwrap_or_else(|| "merc".into());
-    let names: Vec<String> = character.skeleton.bones.iter().map(|b| b.name.to_ascii_lowercase()).collect();
+    let names: Vec<String> = character
+        .skeleton
+        .bones
+        .iter()
+        .map(|b| b.name.to_ascii_lowercase())
+        .collect();
     let has = |n: &str| names.iter().any(|x| x == n);
     // Story characters name their bones after themselves under a root of
     // another name (`Aida2` over `Aida Pelvis`, `NeBan ROOT` over
@@ -1108,7 +1115,8 @@ fn rename_golem_merc_to_bip01(character: &mut crate::ir::IrCharacter) -> usize {
         (root.clone(), format!("{root} "), false)
     } else if let Some(p) = names.iter().find_map(|n| {
         let p = n.strip_suffix(" pelvis")?;
-        (p != "bip01" && (has(&format!("{p} spine")) || has(&format!("{p} chest")))).then(|| p.to_string())
+        (p != "bip01" && (has(&format!("{p} spine")) || has(&format!("{p} chest"))))
+            .then(|| p.to_string())
     }) {
         (p.clone(), format!("{p} "), true)
     } else {
@@ -1135,10 +1143,17 @@ fn rename_golem_merc_to_bip01(character: &mut crate::ir::IrCharacter) -> usize {
     // turns the head on `Bip01 Head`: a lone chest bone is the spine, and a
     // head bone named otherwise (`HeadBase`) is the head.
     if renamed > 0 {
-        let lower: Vec<String> = character.skeleton.bones.iter().map(|b| b.name.to_ascii_lowercase()).collect();
+        let lower: Vec<String> = character
+            .skeleton
+            .bones
+            .iter()
+            .map(|b| b.name.to_ascii_lowercase())
+            .collect();
         let has = |n: &str| lower.iter().any(|x| x == n);
         let rename_to = |from: &str, to: &str| -> Option<usize> {
-            (!has(&to.to_ascii_lowercase())).then(|| lower.iter().position(|x| x == from)).flatten()
+            (!has(&to.to_ascii_lowercase()))
+                .then(|| lower.iter().position(|x| x == from))
+                .flatten()
         };
         let spine = rename_to("bip01 chest", "Bip01 Spine");
         let head = rename_to("headbase", "Bip01 Head");
@@ -2073,7 +2088,9 @@ mod tests {
     fn golem_rename_takes_the_prefix_from_the_root_bone() {
         for root in ["Merc", "MercHeavy", "Skaarj"] {
             let mut ch = IrCharacter::new("Body");
-            let parts = ["", " Pelvis", " Spine", " Head", " L Thigh", " R Thigh", " R Hand"];
+            let parts = [
+                "", " Pelvis", " Spine", " Head", " L Thigh", " R Thigh", " R Hand",
+            ];
             for (i, part) in parts.iter().enumerate() {
                 ch.skeleton.bones.push(IrBone {
                     name: format!("{root}{part}"),

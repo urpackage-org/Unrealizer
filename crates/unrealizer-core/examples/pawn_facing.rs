@@ -6,19 +6,36 @@ use unrealizer_core::ut2004_port::{load_ue2_port_source, Rig};
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let b = load_ue2_port_source(&PathBuf::from(&a[1]), None, Some(&a[2]), None, true, &[]).unwrap();
+    let b =
+        load_ue2_port_source(&PathBuf::from(&a[1]), None, Some(&a[2]), None, true, &[]).unwrap();
     let ch = &b.closure.character;
     let rig = Rig::new(&ch.mesh);
-    let names: Vec<String> = ch.mesh.skeleton.bones.iter().map(|b| b.name.to_ascii_lowercase()).collect();
+    let names: Vec<String> = ch
+        .mesh
+        .skeleton
+        .bones
+        .iter()
+        .map(|b| b.name.to_ascii_lowercase())
+        .collect();
     let find = |c: &[&str]| c.iter().find_map(|n| names.iter().position(|x| x == n));
     let lt = find(&["bip01 l thigh", "lthigh"]).unwrap();
     let rt = find(&["bip01 r thigh", "rthigh"]).unwrap();
     let ls = find(&["bip01 l upperarm", "lshoulder"]).unwrap();
     let rs = find(&["bip01 r upperarm", "rshoulder"]).unwrap();
-    let want = a.get(3).cloned().unwrap_or("Idle_Rifle,Idle_Rest,RunF,RunB,RunL,RunR,WalkF,CrouchF,TurnL".into());
+    let want = a
+        .get(3)
+        .cloned()
+        .unwrap_or("Idle_Rifle,Idle_Rest,RunF,RunB,RunL,RunR,WalkF,CrouchF,TurnL".into());
     println!("placement {:?}", ch.mesh.legacy_placement);
     for w in want.split(',') {
-        let Some(seq) = ch.animations.iter().find(|s| s.name.eq_ignore_ascii_case(w)) else { println!("{w:12} -"); continue };
+        let Some(seq) = ch
+            .animations
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(w))
+        else {
+            println!("{w:12} -");
+            continue;
+        };
         let n = seq.num_frames.max(1);
         let yaw = |l: usize, r: usize| {
             let (mut sx, mut sy) = (0f32, 0f32);
@@ -33,6 +50,10 @@ fn main() {
             }
             sy.atan2(sx).to_degrees()
         };
-        println!("{w:12} {n:3}f hips {:+5.0} shoulders {:+5.0}", yaw(lt, rt), yaw(ls, rs));
+        println!(
+            "{w:12} {n:3}f hips {:+5.0} shoulders {:+5.0}",
+            yaw(lt, rt),
+            yaw(ls, rs)
+        );
     }
 }

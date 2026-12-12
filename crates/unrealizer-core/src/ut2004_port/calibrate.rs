@@ -352,11 +352,21 @@ pub fn solve_facing_yaw_from_hands(
 ) -> Option<Option<i32>> {
     let fwd = |rig: &Rig<'_>, seq: Option<&IrAnimSequence>| -> Option<f32> {
         let g = rig.globals_at(seq, 0.0);
-        let (l, r, p) = (find_joint(rig, "lhand")?, find_joint(rig, "rhand")?, find_joint(rig, "pelvis")?);
-        let (pl, pr, pp) = (rig.bone_pawn(&g, l), rig.bone_pawn(&g, r), rig.bone_pawn(&g, p));
+        let (l, r, p) = (
+            find_joint(rig, "lhand")?,
+            find_joint(rig, "rhand")?,
+            find_joint(rig, "pelvis")?,
+        );
+        let (pl, pr, pp) = (
+            rig.bone_pawn(&g, l),
+            rig.bone_pawn(&g, r),
+            rig.bone_pawn(&g, p),
+        );
         let d = [(pl[0] + pr[0]) * 0.5 - pp[0], (pl[1] + pr[1]) * 0.5 - pp[1]];
         // Out in front by at least 6% of the body's height.
-        let pts: Vec<V3> = (0..rig.parents.len()).map(|i| rig.bone_pawn(&g, i)).collect();
+        let pts: Vec<V3> = (0..rig.parents.len())
+            .map(|i| rig.bone_pawn(&g, i))
+            .collect();
         let (lo, hi) = super::pose::bounds(&pts);
         (d[0].hypot(d[1]) > 0.06 * (hi[2] - lo[2]).max(1.0)).then(|| d[1].atan2(d[0]))
     };
@@ -381,7 +391,10 @@ pub fn solve_facing_yaw_from_hands(
 /// Neban crouches in a coat). Returns the quarter-turn yaw that points the
 /// face along stock UT2004's `+X` (`None` = already does), or `None` overall
 /// without eye bones or a clear horizontal offset.
-pub fn solve_facing_yaw_from_eyes(rig: &Rig<'_>, idle: Option<&IrAnimSequence>) -> Option<Option<i32>> {
+pub fn solve_facing_yaw_from_eyes(
+    rig: &Rig<'_>,
+    idle: Option<&IrAnimSequence>,
+) -> Option<Option<i32>> {
     let head = find_joint(rig, "head")?;
     let eyes: Vec<usize> = rig
         .mesh

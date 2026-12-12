@@ -24,8 +24,8 @@ use super::adapters::{AttachTag, PortSourceBundle, SourceGame};
 use super::calibrate::{
     apply_leaf_bone_basis_pre_mult, default_loop_sequences, enforce_quat_continuity_and_seams,
     floor_grounded_sequence, solve_facing_yaw_from_gait, solve_facing_yaw_snap,
-    solve_scale_and_floor,
-    solve_weapon_and_akimbo_basis, QuatAuditReport, ScaleFloorSolution, WeaponBasisSolution,
+    solve_scale_and_floor, solve_weapon_and_akimbo_basis, QuatAuditReport, ScaleFloorSolution,
+    WeaponBasisSolution,
 };
 use super::motion::{
     add_stock_sockets, align_vehicle_seat, align_weapon_hold, detect_footstep_notifies,
@@ -478,14 +478,39 @@ pub fn port_bundle_to_ut2004(
             // where the face points.
             let yaw = run_f
                 .and_then(|r| solve_facing_yaw_from_gait(&subj_rig, r))
-                .or_else(|| crate::ut2004_port::calibrate::solve_facing_yaw_from_eyes(&subj_rig, s_idle))
+                .or_else(|| {
+                    crate::ut2004_port::calibrate::solve_facing_yaw_from_eyes(&subj_rig, s_idle)
+                })
                 .unwrap_or_else(|| solve_facing_yaw_snap(&subj_rig, s_idle, &stock_rig, st_idle));
             if std::env::var_os("UNREALIZER_DEBUG_TURN").is_some() {
-                let roles: Vec<String> = ["pelvis", "head", "lelbow", "relbow", "lhand", "rhand", "lknee", "rknee", "lfoot", "rfoot"]
-                    .iter()
-                    .map(|r| format!("{r}={:?}", crate::ut2004_port::verify::find_joint(&subj_rig, r).map(|i| subj_rig.mesh.skeleton.bones[i].name.clone())))
-                    .collect();
-                eprintln!("facing {} gait={:?} snap={:?} hands={:?} eyes={:?} roles {}", package_name, run_f.and_then(|r| solve_facing_yaw_from_gait(&subj_rig, r)), solve_facing_yaw_snap(&subj_rig, s_idle, &stock_rig, st_idle), crate::ut2004_port::calibrate::solve_facing_yaw_from_hands(&subj_rig, s_idle, &stock_rig, st_idle), crate::ut2004_port::calibrate::solve_facing_yaw_from_eyes(&subj_rig, s_idle), roles.join(" "));
+                let roles: Vec<String> = [
+                    "pelvis", "head", "lelbow", "relbow", "lhand", "rhand", "lknee", "rknee",
+                    "lfoot", "rfoot",
+                ]
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{r}={:?}",
+                        crate::ut2004_port::verify::find_joint(&subj_rig, r).map(|i| subj_rig
+                            .mesh
+                            .skeleton
+                            .bones[i]
+                            .name
+                            .clone())
+                    )
+                })
+                .collect();
+                eprintln!(
+                    "facing {} gait={:?} snap={:?} hands={:?} eyes={:?} roles {}",
+                    package_name,
+                    run_f.and_then(|r| solve_facing_yaw_from_gait(&subj_rig, r)),
+                    solve_facing_yaw_snap(&subj_rig, s_idle, &stock_rig, st_idle),
+                    crate::ut2004_port::calibrate::solve_facing_yaw_from_hands(
+                        &subj_rig, s_idle, &stock_rig, st_idle
+                    ),
+                    crate::ut2004_port::calibrate::solve_facing_yaw_from_eyes(&subj_rig, s_idle),
+                    roles.join(" ")
+                );
             }
             if let Some(yaw_delta) = yaw {
                 let mut lp = bundle.closure.character.mesh.legacy_placement.unwrap_or(
@@ -1314,7 +1339,9 @@ pub fn port_bundle_to_ut2004(
                 // stepping faster and letting the feet slide, and never step
                 // past 1.5x stock's pace.
                 let k = if is(STOCK_SPEED_LOOPS)
-                    && stock_loops.iter().any(|n| n.eq_ignore_ascii_case(&seq.name))
+                    && stock_loops
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case(&seq.name))
                 {
                     // Up to a quarter faster or slower it simply keeps pace.
                     if k >= 1.0 {

@@ -206,11 +206,9 @@ fn reads_ion_storm_stride8_animation() {
 #[test]
 fn loose_marine_with_script_matches_the_packaged_mesh() {
     use unrealizer_core::package::Package;
-    let (Some(d), Some(a), Some(upak)) = (
-        asset("Marine_d.3d"),
-        asset("Marine_a.3d"),
-        asset("UPak.u"),
-    ) else {
+    let (Some(d), Some(a), Some(upak)) =
+        (asset("Marine_d.3d"), asset("Marine_a.3d"), asset("UPak.u"))
+    else {
         return;
     };
     let dir = std::env::temp_dir().join(format!("unrealizer-marine-{}", std::process::id()));
@@ -257,18 +255,37 @@ fn loose_marine_with_script_matches_the_packaged_mesh() {
     };
     let (l, p) = (stats(&loose), stats(&packed));
     for k in 0..3 {
-        assert!((l.0[k] - p.0[k]).abs() < 0.05, "min {k}: {:?} vs {:?}", l.0, p.0);
-        assert!((l.1[k] - p.1[k]).abs() < 0.05, "max {k}: {:?} vs {:?}", l.1, p.1);
+        assert!(
+            (l.0[k] - p.0[k]).abs() < 0.05,
+            "min {k}: {:?} vs {:?}",
+            l.0,
+            p.0
+        );
+        assert!(
+            (l.1[k] - p.1[k]).abs() < 0.05,
+            "max {k}: {:?} vs {:?}",
+            l.1,
+            p.1
+        );
     }
     assert_eq!(loose.indices.len(), packed.indices.len());
-    assert!((l.2 - p.2).abs() < p.2.abs() * 0.01, "volume {} vs {}", l.2, p.2);
+    assert!(
+        (l.2 - p.2).abs() < p.2.abs() * 0.01,
+        "volume {} vs {}",
+        l.2,
+        p.2
+    );
     assert_eq!(loose.morph_targets.len(), packed.morph_targets.len());
     // Normals point the same way as the package reader's.
     let mean = |m: &unrealizer_core::ir::IrSkeletalMesh| {
         m.vertices.iter().fold([0.0f32; 3], |a, v| {
             // Weight by height so a symmetric body does not cancel out.
             let w = v.position[2] - l.0[2];
-            [a[0] + v.normal[0] * w, a[1] + v.normal[1] * w, a[2] + v.normal[2] * w]
+            [
+                a[0] + v.normal[0] * w,
+                a[1] + v.normal[1] * w,
+                a[2] + v.normal[2] * w,
+            ]
         })
     };
     let (ln, pn) = (mean(&loose), mean(&packed));

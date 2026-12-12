@@ -196,7 +196,9 @@ pub fn parse_import_script(text: &str) -> ImportScript {
                         num(&pairs, "Z").unwrap_or(1.0),
                     ]);
                 } else if let (Some(n), Some(tex)) = (num(&pairs, "NUM"), get(&pairs, "TEXTURE")) {
-                    script.meshes[i].skins.push((n.max(0.0) as u32, tex.to_string()));
+                    script.meshes[i]
+                        .skins
+                        .push((n.max(0.0) as u32, tex.to_string()));
                 }
             }
             ("TEXTURE", "IMPORT") => {
@@ -208,8 +210,7 @@ pub fn parse_import_script(text: &str) -> ImportScript {
                         name: name.to_string(),
                         file: file.to_string(),
                         palette: get(&pairs, "PALETTE").map(str::to_string),
-                        masked: flags & 2 != 0
-                            || get(&pairs, "MASKED").is_some_and(|v| v == "1"),
+                        masked: flags & 2 != 0 || get(&pairs, "MASKED").is_some_and(|v| v == "1"),
                     });
                 }
             }
@@ -250,9 +251,11 @@ fn resolve_script_file(script_dir: &Path, written: &str) -> Option<PathBuf> {
     }
     for d in dirs.clone() {
         if let Some(models) = std::fs::read_dir(&d).ok().and_then(|it| {
-            it.flatten()
-                .map(|e| e.path())
-                .find(|p| p.is_dir() && p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("models")))
+            it.flatten().map(|e| e.path()).find(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("models"))
+            })
         }) {
             dirs.push(models);
         }
@@ -269,7 +272,10 @@ pub fn pair_paths(path: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
     let sibling = |s: String| find_ci(dir, &format!("{s}.3d"));
     // 1995-96 dev names: DATAnn / ANIVnn.
     if let Some(rest) = upper.strip_prefix("DATA") {
-        return Some((path.to_path_buf(), sibling(format!("ANIV{}", &stem[4..])).filter(|_| !rest.is_empty())));
+        return Some((
+            path.to_path_buf(),
+            sibling(format!("ANIV{}", &stem[4..])).filter(|_| !rest.is_empty()),
+        ));
     }
     if upper.starts_with("ANIV") {
         let data = sibling(format!("DATA{}", &stem[4..]))?;
@@ -563,7 +569,10 @@ pub(super) fn place(mesh: &mut IrSkeletalMesh, sm: &ScriptMesh) {
         }
     }
     for v in &mut mesh.vertices {
-        let n = sums.get(&key(v.position)).copied().unwrap_or([0.0, 0.0, 1.0]);
+        let n = sums
+            .get(&key(v.position))
+            .copied()
+            .unwrap_or([0.0, 0.0, 1.0]);
         let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
         if len > 1e-12 {
             v.normal = [n[0] / len, n[1] / len, n[2] / len];
@@ -793,7 +802,12 @@ MESHMAP SETTEXTURE MESHMAP=PWoman NUM=8 TEXTURE=JWoman2
             assert_eq!(m.mesh.morph_sequences[0].num_frames, 2);
             assert_eq!(m.mesh.morph_sequences[1].name, "Walk");
             // Placed like the engine draws it: scaled by MESHMAP SCALE.
-            let x = m.mesh.vertices.iter().map(|v| v.position[0].abs()).fold(0.0, f32::max);
+            let x = m
+                .mesh
+                .vertices
+                .iter()
+                .map(|v| v.position[0].abs())
+                .fold(0.0, f32::max);
             assert!(x > 0.0 && x < 20.0, "{x}");
             // Texture slot 5 (skin NUM=5) gets JWoman1's colours.
             let tex = m.slot_textures[0].as_ref().expect("skin");

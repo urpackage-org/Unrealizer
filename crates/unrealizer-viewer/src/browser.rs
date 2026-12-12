@@ -1090,7 +1090,8 @@ fn file_icon(path: &Path) -> &'static str {
 fn is_quick_exportable_file(path: &Path) -> bool {
     matches!(
         extension(path).as_str(),
-        "3d" | "mac" | "gem"
+        "3d" | "mac"
+            | "gem"
             | "gltf"
             | "glb"
             | "png"

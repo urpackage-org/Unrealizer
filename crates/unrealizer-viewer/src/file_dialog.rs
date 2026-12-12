@@ -19,8 +19,8 @@ pub const UNREAL_ASSET_FILTERS: &[(&str, &[&str])] = &[
         &[
             "u", "utx", "ukx", "usx", "uax", "umx", "unr", "ut2", "ut3", "un2", "upk", "xxx",
             "pak", "utoc", "umod", "ut4mod", "umd", "uasset", "umap", "gltf", "glb", "psk", "psa",
-            "gem", "3d", "mac", "lin", "dat", "pvr", "adx", "json", "png", "tga", "jpg", "jpeg", "dds",
-            "wav", "ogg", "mp3", "uc", "ini", "int",
+            "gem", "3d", "mac", "lin", "dat", "pvr", "adx", "json", "png", "tga", "jpg", "jpeg",
+            "dds", "wav", "ogg", "mp3", "uc", "ini", "int",
         ],
     ),
     (

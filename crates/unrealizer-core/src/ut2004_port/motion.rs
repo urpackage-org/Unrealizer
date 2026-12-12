@@ -2066,8 +2066,20 @@ fn delta_retarget(
         )
     };
     if std::env::var_os("UNREALIZER_DEBUG_TURN").is_some() {
-        let nm = |rig: &Rig<'_>, r: &str| find_joint(rig, r).and_then(|j| rig.parents.get(j).copied()).filter(|p| *p >= 0).map(|p| rig.mesh.skeleton.bones[p as usize].name.clone());
-        eprintln!("turn {} hips {turn_hips:.1} top {turn_top:.1} subj {:?}/{:?} stock {:?}/{:?}", stock_seq.name, nm(subject_rig, "lknee"), nm(subject_rig, "lelbow"), nm(stock_rig, "lknee"), nm(stock_rig, "lelbow"));
+        let nm = |rig: &Rig<'_>, r: &str| {
+            find_joint(rig, r)
+                .and_then(|j| rig.parents.get(j).copied())
+                .filter(|p| *p >= 0)
+                .map(|p| rig.mesh.skeleton.bones[p as usize].name.clone())
+        };
+        eprintln!(
+            "turn {} hips {turn_hips:.1} top {turn_top:.1} subj {:?}/{:?} stock {:?}/{:?}",
+            stock_seq.name,
+            nm(subject_rig, "lknee"),
+            nm(subject_rig, "lelbow"),
+            nm(stock_rig, "lknee"),
+            nm(stock_rig, "lelbow")
+        );
     }
     let lower: HashSet<usize> = {
         // The pelvis, the legs and every bone the hips hang from (Unreal
@@ -2099,7 +2111,11 @@ fn delta_retarget(
         set
     };
     let base_rot = |i: usize| {
-        let t = if lower.contains(&i) { turn_hips } else { turn_top };
+        let t = if lower.contains(&i) {
+            turn_hips
+        } else {
+            turn_top
+        };
         let b = subject_rig.bone_rot_pawn(&s0, i);
         if t.abs() < 0.5 {
             b

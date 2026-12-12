@@ -669,7 +669,10 @@ fn load_golem(path: &Path, asset: Option<&str>) -> anyhow::Result<ViewMesh> {
 /// opens the `.psk` of the same name.
 fn load_psk(path: &Path) -> anyhow::Result<ViewMesh> {
     let mesh_path = if extension(path) == "psa" {
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
         let sibling = format!("{stem}.psk");
         path.parent()
             .and_then(|dir| std::fs::read_dir(dir).ok())

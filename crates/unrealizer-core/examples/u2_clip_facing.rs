@@ -9,15 +9,30 @@ fn main() {
     let b = load_unreal2_source(&PathBuf::from(&a[1]), asset, &[PathBuf::from(&a[3])]).unwrap();
     let ch = &b.closure.character;
     let rig = Rig::new(&ch.mesh);
-    let names: Vec<String> = ch.mesh.skeleton.bones.iter().map(|b| b.name.to_ascii_lowercase()).collect();
+    let names: Vec<String> = ch
+        .mesh
+        .skeleton
+        .bones
+        .iter()
+        .map(|b| b.name.to_ascii_lowercase())
+        .collect();
     let find = |n: &str| names.iter().position(|x| x.ends_with(n));
     println!("bones {:?}", &names);
-    let (lt, rt) = (find(" l thigh").or(find(" lupperarm")).unwrap(), find(" r thigh").or(find(" rupperarm")).unwrap());
-    let (lc, rc) = (find(" l clavicle").or(find(" lclavicle")), find(" r clavicle").or(find(" rclavicle")));
+    let (lt, rt) = (
+        find(" l thigh").or(find(" lupperarm")).unwrap(),
+        find(" r thigh").or(find(" rupperarm")).unwrap(),
+    );
+    let (lc, rc) = (
+        find(" l clavicle").or(find(" lclavicle")),
+        find(" r clavicle").or(find(" rclavicle")),
+    );
     let filt = a.get(4).map(|s| s.to_ascii_lowercase());
     for seq in &ch.animations {
         if let Some(f) = &filt {
-            if !f.split(',').any(|p| seq.name.to_ascii_lowercase().contains(p)) {
+            if !f
+                .split(',')
+                .any(|p| seq.name.to_ascii_lowercase().contains(p))
+            {
                 continue;
             }
         }
@@ -35,7 +50,12 @@ fn main() {
             }
             sy.atan2(sx).to_degrees()
         };
-        let tracked: Vec<usize> = seq.tracks.iter().map(|t| t.bone).filter(|b| *b < 3).collect();
+        let tracked: Vec<usize> = seq
+            .tracks
+            .iter()
+            .map(|t| t.bone)
+            .filter(|b| *b < 3)
+            .collect();
         let g0 = rig.globals_at(Some(seq), 0.0);
         let g1 = rig.globals_at(Some(seq), (n - 1) as f32);
         let (p0, p1) = (rig.bone_pawn(&g0, 0), rig.bone_pawn(&g1, 0));

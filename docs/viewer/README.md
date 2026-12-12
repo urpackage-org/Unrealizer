@@ -197,7 +197,7 @@ the game's `ucc`. See [../unrealscript.md](../unrealscript.md).
 
 Under **Help** in the viewer menu bar:
 
-- **Report a Bug...** opens a dialog with your app version, OS/GPU summary, recent redacted log lines, and an optional binary header snapshot of the open package (`<local path>` and usernames are scrubbed automatically). It copies the markdown report or opens a pre-filled GitHub issue.
+- **Report a Problem…** opens a dialog with your app version, OS/GPU summary, recent redacted log lines, and an optional binary header snapshot of the open package (`<local path>` and usernames are scrubbed automatically). It copies the markdown report or opens a pre-filled GitHub issue.
 - **AI Assistant Setup…** generates and copies ready-to-paste MCP config for Claude Desktop, Antigravity, Cursor, VS Code, or Claude Code.
 - **Check for Updates...** runs a background check against GitHub releases (`urpackage-org/Unrealizer`) when enabled in Help or Settings, and lets you snooze or open the release page.
 - **Session logs** rotate automatically across the last 5 runs in the OS state directory (`viewer-*.log`), plus a `last-crash.txt` file if a panic occurs.

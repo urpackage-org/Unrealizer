@@ -2073,7 +2073,7 @@ fn delta_retarget(
         // The pelvis, the legs and every bone the hips hang from (Unreal
         // II's thighs hang from the root, not the pelvis).
         let mut set = HashSet::new();
-        let mut up = |mut c: i32, set: &mut HashSet<usize>| {
+        let up = |mut c: i32, set: &mut HashSet<usize>| {
             while c >= 0 {
                 set.insert(c as usize);
                 c = subject_rig.parents.get(c as usize).copied().unwrap_or(-1);

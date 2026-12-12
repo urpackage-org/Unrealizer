@@ -1098,11 +1098,26 @@ fn rename_golem_merc_to_bip01(character: &mut crate::ir::IrCharacter) -> usize {
                 })
         })
         .unwrap_or_else(|| "merc".into());
-    let prefix = format!("{root} ");
+    let names: Vec<String> = character.skeleton.bones.iter().map(|b| b.name.to_ascii_lowercase()).collect();
+    let has = |n: &str| names.iter().any(|x| x == n);
+    // Story characters name their bones after themselves under a root of
+    // another name (`Aida2` over `Aida Pelvis`, `NeBan ROOT` over
+    // `NeBan Pelvis`): take the prefix from the pelvis then, and the first
+    // bone becomes `Bip01` whatever it is called.
+    let (root, prefix, first_is_root) = if has(&format!("{root} pelvis")) {
+        (root.clone(), format!("{root} "), false)
+    } else if let Some(p) = names.iter().find_map(|n| {
+        let p = n.strip_suffix(" pelvis")?;
+        (p != "bip01" && (has(&format!("{p} spine")) || has(&format!("{p} chest")))).then(|| p.to_string())
+    }) {
+        (p.clone(), format!("{p} "), true)
+    } else {
+        (root.clone(), format!("{root} "), false)
+    };
 
-    for bone in &mut character.skeleton.bones {
+    for (i, bone) in character.skeleton.bones.iter_mut().enumerate() {
         let lower = bone.name.to_ascii_lowercase();
-        if lower == root {
+        if lower == root || (first_is_root && i == 0) {
             bone.name = "Bip01".into();
             renamed += 1;
         } else if lower.starts_with(&prefix) {
@@ -1116,7 +1131,23 @@ fn rename_golem_merc_to_bip01(character: &mut crate::ir::IrCharacter) -> usize {
             renamed += 1;
         }
     }
+    // UT2004 twists, aims and blends the upper body on `Bip01 Spine` and
+    // turns the head on `Bip01 Head`: a lone chest bone is the spine, and a
+    // head bone named otherwise (`HeadBase`) is the head.
     if renamed > 0 {
+        let lower: Vec<String> = character.skeleton.bones.iter().map(|b| b.name.to_ascii_lowercase()).collect();
+        let has = |n: &str| lower.iter().any(|x| x == n);
+        let rename_to = |from: &str, to: &str| -> Option<usize> {
+            (!has(&to.to_ascii_lowercase())).then(|| lower.iter().position(|x| x == from)).flatten()
+        };
+        let spine = rename_to("bip01 chest", "Bip01 Spine");
+        let head = rename_to("headbase", "Bip01 Head");
+        for (i, to) in [(spine, "Bip01 Spine"), (head, "Bip01 Head")] {
+            if let Some(i) = i {
+                character.skeleton.bones[i].name = to.into();
+                renamed += 1;
+            }
+        }
         character.sync_mesh_skeleton();
     }
     renamed

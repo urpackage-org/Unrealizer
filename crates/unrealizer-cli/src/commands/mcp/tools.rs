@@ -212,6 +212,52 @@ pub fn list_tools() -> Value {
             ro_annotations(),
         ),
         tool_def(
+            "unrealizer_movie_import_matinee",
+            "List a UT2004/UC2/Unreal II map's Matinee cutscenes, or turn them into shot files (`.movie.json`) that `unrealizer_movie_render` can film. Omit `output` to only list the scenes.",
+            json!({
+                "map": { "type": "string", "description": "Map file (.ut2, .un2, ...)." },
+                "output": { "type": "string", "description": "Folder or `.movie.json` path for the shot files. Omit to list scenes only." },
+                "scene": { "type": "string", "description": "Scene tag or name (default: every scene that moves the camera)." },
+                "orientation": { "type": "string", "enum": ["interpolate", "face-path", "none"], "description": "Camera aim for actions without an orientation sub action (default interpolate)." }
+            }),
+            &["map"],
+            write_annotations(true),
+        ),
+        tool_def(
+            "unrealizer_movie_frame",
+            "Render one moment of a shot file (`.movie.json`) to a PNG and return it inline: the quick check before filming a whole video.",
+            json!({
+                "movie": { "type": "string", "description": "Path to a .movie.json shot file." },
+                "movie_json": { "type": "object", "description": "Inline shot file (docs/movie.md). Use absolute asset paths." },
+                "time": { "type": "number", "minimum": 0, "description": "Seconds into the movie (default 0)." },
+                "width": { "type": "integer", "minimum": 64, "maximum": 4096 },
+                "height": { "type": "integer", "minimum": 64, "maximum": 4096 },
+                "output": { "type": "string", "description": "Optional PNG path (relative paths stay inside MCP `--output-dir`)." },
+                "include_image": { "type": "boolean", "description": "Return inline base64 PNG content block (default true)." }
+            }),
+            &[],
+            ro_annotations(),
+        ),
+        tool_def(
+            "unrealizer_movie_render",
+            "Film a shot file (`.movie.json`) to a video (.mp4 .mov .webm .gif) or a folder of PNG frames with Photo mode's renderer. Use `draft` for a fast preview; long movies may need a larger MCP `--timeout`.",
+            json!({
+                "movie": { "type": "string", "description": "Path to a .movie.json shot file." },
+                "movie_json": { "type": "object", "description": "Inline shot file (docs/movie.md). Use absolute asset paths." },
+                "output": { "type": "string", "description": "Video file or frame folder (relative paths stay inside MCP `--output-dir`). Default: an .mp4 there." },
+                "draft": { "type": "boolean", "description": "Fast preview: 720p-friendly, no supersampling." },
+                "width": { "type": "integer", "minimum": 64, "maximum": 7680 },
+                "height": { "type": "integer", "minimum": 64, "maximum": 4320 },
+                "fps": { "type": "number", "minimum": 1, "maximum": 240 },
+                "supersample": { "type": "integer", "minimum": 1, "maximum": 4 },
+                "start": { "type": "number", "minimum": 0, "description": "First second to film." },
+                "end": { "type": "number", "minimum": 0, "description": "Last second to film." },
+                "style": { "type": "string", "enum": ["showcase", "cinematic", "neon", "sunset", "noir", "comic", "vapor", "retro"] }
+            }),
+            &[],
+            write_annotations(true),
+        ),
+        tool_def(
             "unrealizer_export_texture",
             "Export a texture (or all textures) from an Unreal package or .pvr to PNG/TGA/EXR inside `--output-dir`.",
             merge_ue_props(serde_json::Map::from_iter([
@@ -614,6 +660,9 @@ pub fn call_tool(name: &str, args: Value, cfg: &McpConfig) -> Result<Value, Tool
             )
         }
         "unrealizer_render" => handle_render(&args, &ue, cfg),
+        "unrealizer_movie_import_matinee" => handle_movie_import(&args, &no_ue, cfg),
+        "unrealizer_movie_frame" => handle_movie_frame(&args, &no_ue, cfg),
+        "unrealizer_movie_render" => handle_movie_render(&args, &no_ue, cfg),
         "unrealizer_export_texture" => handle_export_texture(&args, &ue, cfg),
         "unrealizer_convert" => handle_convert(&args, &ue, cfg),
         "unrealizer_export_sound" => handle_export_sound(&args, &ue, cfg),
@@ -834,6 +883,140 @@ fn handle_render(
         "text": format!("Rendered PNG to {}\n{}", out_path.display(), out.stderr.trim())
     }));
     Ok(json!({ "content": content, "isError": false }))
+}
+
+/// The shot file a movie tool works on: a path, or inline JSON written to a
+/// temp file.
+fn movie_input(args: &Value, cfg: &McpConfig) -> Result<String, String> {
+    if let Some(v) = opt_json(args, "movie_json") {
+        return write_temp_json(cfg, "movie", v)
+            .map(|p| p.display().to_string())
+            .map_err(|e| format!("{e:#}"));
+    }
+    opt_str(args, "movie").ok_or_else(|| "give `movie` (a path) or `movie_json`".to_string())
+}
+
+fn handle_movie_import(
+    args: &Value,
+    ue: &UeGlobalOpts,
+    cfg: &McpConfig,
+) -> Result<Value, ToolDispatchError> {
+    let map = req_str(args, "map")?;
+    let Some(output) = opt_str(args, "output") else {
+        let cmd = vec!["movie".into(), "matinee".into(), "--".into(), map.into()];
+        return run_and_format(&cmd, ue, cfg);
+    };
+    let out_path = match resolve_output_path(cfg, Some(&output), "movies") {
+        Ok(p) => p,
+        Err(e) => return Ok(err_text(format!("{e:#}"))),
+    };
+    let mut cmd = vec![
+        "movie".into(),
+        "import".into(),
+        format!("--output={}", out_path.display()),
+    ];
+    push_flag_str(&mut cmd, args, "scene", "--scene");
+    push_flag_str(&mut cmd, args, "orientation", "--orientation");
+    cmd.push("--".into());
+    cmd.push(map.into());
+    run_and_format(&cmd, ue, cfg)
+}
+
+fn handle_movie_frame(
+    args: &Value,
+    ue: &UeGlobalOpts,
+    cfg: &McpConfig,
+) -> Result<Value, ToolDispatchError> {
+    let movie = match movie_input(args, cfg) {
+        Ok(m) => m,
+        Err(e) => return Ok(err_text(e)),
+    };
+    let include_image = args
+        .get("include_image")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let default_name = format!(
+        "movies/frame-{}-{}.png",
+        file_stem_or(&movie, "movie"),
+        next_seq()
+    );
+    let out_path = match resolve_output_path(cfg, opt_str(args, "output").as_deref(), &default_name)
+    {
+        Ok(p) => p,
+        Err(e) => return Ok(err_text(format!("{e:#}"))),
+    };
+    let mut cmd = vec![
+        "movie".into(),
+        "frame".into(),
+        format!("--output={}", out_path.display()),
+    ];
+    push_flag_num(&mut cmd, args, "time", "--time");
+    push_flag_num(&mut cmd, args, "width", "--width");
+    push_flag_num(&mut cmd, args, "height", "--height");
+    cmd.push("--".into());
+    cmd.push(movie);
+    let out = match run_unrealizer(&cmd, ue, cfg) {
+        Ok(o) => o,
+        Err(e) => return Ok(err_text(format!("{e:#}"))),
+    };
+    if out.timed_out || out.status_code != 0 {
+        return Ok(format_run(out));
+    }
+    let mut content = Vec::new();
+    if include_image {
+        match encode_png_content(&out_path) {
+            Ok(img) => content.push(img),
+            Err(e) => {
+                return Ok(err_text(format!(
+                    "frame rendered but PNG encode failed: {e:#}"
+                )))
+            }
+        }
+    }
+    content.push(json!({
+        "type": "text",
+        "text": format!("Rendered frame to {}\n{}\n{}", out_path.display(), out.stdout.trim(), out.stderr.trim())
+    }));
+    Ok(json!({ "content": content, "isError": false }))
+}
+
+fn handle_movie_render(
+    args: &Value,
+    ue: &UeGlobalOpts,
+    cfg: &McpConfig,
+) -> Result<Value, ToolDispatchError> {
+    let movie = match movie_input(args, cfg) {
+        Ok(m) => m,
+        Err(e) => return Ok(err_text(e)),
+    };
+    let default_name = format!(
+        "movies/{}-{}.mp4",
+        file_stem_or(&movie, "movie"),
+        next_seq()
+    );
+    let out_path = match resolve_output_path(cfg, opt_str(args, "output").as_deref(), &default_name)
+    {
+        Ok(p) => p,
+        Err(e) => return Ok(err_text(format!("{e:#}"))),
+    };
+    let mut cmd = vec![
+        "movie".into(),
+        "render".into(),
+        format!("--output={}", out_path.display()),
+    ];
+    if opt_bool(args, "draft") {
+        cmd.push("--draft".into());
+    }
+    push_flag_num(&mut cmd, args, "width", "--width");
+    push_flag_num(&mut cmd, args, "height", "--height");
+    push_flag_num(&mut cmd, args, "fps", "--fps");
+    push_flag_num(&mut cmd, args, "supersample", "--supersample");
+    push_flag_num(&mut cmd, args, "start", "--start");
+    push_flag_num(&mut cmd, args, "end", "--end");
+    push_flag_str(&mut cmd, args, "style", "--style");
+    cmd.push("--".into());
+    cmd.push(movie);
+    run_and_format(&cmd, ue, cfg)
 }
 
 fn handle_export_texture(

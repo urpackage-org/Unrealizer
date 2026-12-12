@@ -1182,3 +1182,39 @@ sockets every frame. What it showed on build 4:
   SlotRunFrwd=RunFrwd, SlotRunBack=RunBack_Fr, SlotRunLeft/Rght=RunLeft/Rght_Fr,
   SlotWalkFrwd=WalkFrwd_Fr, SlotCrouchMove=DuckWalk_Fr, SlotTurn=Turn_Fr,
   SlotAimUp/Dn=AimUp_Fr/AimDn_Fr.
+
+## Movie mode: Matinee and camera paths (2026-12-11)
+
+- UE2 `SceneManager.Actions` is an object array of `ActionMoveCamera` / `ActionPause`. Action i's path runs from action i-1's `IntPoint` to its own; Bezier control points are `prev + prev.StartControlPoint` and `point + EndControlPoint` (defaults (800,800,0) / (-800,-800,0)), with action i's `PathStyle`. `bConstantPathVelocity` makes `Duration = length / PathVelocity`. Scene time advances by `dt * GameSpeed * SceneSpeed`.
+- Sub actions run Waiting -> Running -> Ending -> Expired from `Delay` for `Duration`; a range `Min` of 0 means "start from the current value". `SubActionFade` drives the screen flash, `SubActionCameraShake` adds a random offset each frame.
+- Stock UT2004 flybys (CTF-Face3 `flyby`, 26 actions, 116 s; DM-Inferno `flyby`, 45 actions, 77.6 s) have no `SubActionOrientation` at all: the authored `InterpolationPoint` rotations are the aim. Defaulting to orientation None leaves the camera staring one way for the whole flyby; default to Interpolate.
+- Rotator pitch is stored wrapped (65536 per turn): 351 degrees means looking 9 degrees down. Normalise to -180..180 before clamping, or the camera reads as looking straight up.
+- UE1 has no Matinee. `SpecialEvent` state `PlayerPath` sets `PHYS_Interpolating`, `PhysRate = 1`, `PhysAlpha = 0` and targets the `InterpolationPoint` with `Position == 0` and the event's tag; points link by `Position` +-1, and the last links back to 0. `RateModifier`, `FovModifier`, `GameSpeedModifier`, `bSkipNextPath`, `bEndOfPath` live on each point (`InterpolationPoint.uc`); the motion itself is native. Unrealizer takes each leg as `1 / RateModifier` seconds (rate lerped across the leg) on a Catmull-Rom curve; the Unreal Wiki says the real curve is pulled towards the points without touching them, so timing and shape are close, not exact. `CityIntro.unr` tag `Path`: 64 points, about 95 s, ending on the UT logo.
+- Photo mode's CPU post (bloom 200 ms, tonemap 90 ms, DoF 87 ms per 1080p frame) was the movie bottleneck, not the GPU; row-parallel box blur, bloom and tonemap took the cinematic look from 2.2 to 5.2 frames a second with identical output.
+
+## Movie mode: acting, weapons, sound (2026-12-11)
+
+- **UE2 character meshes are drawn at `MeshScale`, not raw size.** UT2004 `.ukx`
+  skeletal meshes are about 220-240 units tall raw; the `ULodMesh` `MeshScale`
+  (0.36 for JuggMaleA, 0.44 for MercFemaleA) brings them to about 86-97 units,
+  matching a pawn's 44-unit collision half-height (player starts sit 47 units above
+  the floor). Stand-alone views and exports keep raw size; anything placed in a map
+  (movies, scenes) must apply it. Unrealizer keeps it in `Skin::game_scale`.
+- **`*_3rd` weapon meshes are built to the raw character size**: held on the raw
+  character they look right; give them the character's scale, not their own.
+- **`righthand` is an attach alias.** UT2004 characters have no bone named
+  `righthand`; the weapon bone is `Bone_weapon` (child of `Bip01 R Hand`). Its X
+  axis runs down the forearm, so a `*_3rd` mesh needs a quarter-turn pitch
+  (rotation about Y by +90°) to lie in the grip with the barrel forward.
+- **`Gesture_Taunt02` turns the character around** (a back-to-camera taunt); use
+  `gesture_cheer` for a victory beat that faces the camera.
+- `Weapons.ukx` holds `Minigun_3rd` (muzzle bone "Bone Flash"), `ShockRifle_3rd`,
+  `LinkGun_3rd`, `RocketLauncher_3rd`, `Flak_3rd`, `AssaultRifle_3rd`,
+  `Sniper_3rd`. Fire sounds are in `Sounds/WeaponSounds.uax` (`BMiniGunFire`,
+  `BShockRifleFire`, `BLinkGunFire`, `BRocketLauncherFire`, `BFlakCannonFire`,
+  `BAssaultRifleFire`, `BSniperRifleFire`); footsteps are `PlayerSounds.uax`
+  `BFootstepRock1-6`. Each stock map's music is `Music/KR-<MapName>.ogg`.
+- UT2004 GroundSpeed is 440 u/s; walking and crouching move at 40% of it.
+- Duel staging in multi-level maps: a straight clear line between two player
+  starts can still cross a pit, so check the floor only along the stretch each
+  fighter actually walks.

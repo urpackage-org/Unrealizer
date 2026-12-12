@@ -823,7 +823,7 @@ fn subject_facing(scene: &Scene) -> f32 {
 /// Unreal meshes face +Y in their own space (UE2 to UE5 characters and
 /// weapons; the game turns them a quarter to face the actor's +X).
 const MESH_FORWARD: Vec3 = Vec3::Y;
-const MESH_FORWARD_YAW: f32 = std::f32::consts::FRAC_PI_2;
+pub(crate) const MESH_FORWARD_YAW: f32 = std::f32::consts::FRAC_PI_2;
 
 /// The camera for a shot preset, fitted to the subject at `aspect`.
 pub fn shot_camera(scene: &Scene, shot: &CameraShot, aspect: f32) -> OrbitCamera {
@@ -919,7 +919,7 @@ pub fn apply_pose(scene: &mut Scene, choice: &PoseChoice) -> anyhow::Result<Opti
 }
 
 /// Highest floor under `p` (straight down), from a map mesh in world space.
-fn floor_below(map: &ViewMesh, p: Vec3) -> Option<f32> {
+pub fn floor_below(map: &ViewMesh, p: Vec3) -> Option<f32> {
     let mut best: Option<f32> = None;
     for tri in map.indices.as_chunks::<3>().0 {
         let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| {

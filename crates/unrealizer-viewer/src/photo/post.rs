@@ -13,6 +13,7 @@ use std::sync::Arc;
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use anyhow::Context;
 use glam::{Mat4, Vec3, Vec4};
+use rayon::prelude::*;
 
 use super::cinematic::{agx_tonemap, ToneMap};
 use super::{Anchor, Background, Look, Overlay, PhotoSettings, Rgb};
@@ -201,15 +202,29 @@ fn box_blur<const N: usize>(buf: &mut [[f32; N]], w: usize, h: usize, radius: us
     if radius == 0 || w == 0 || h == 0 {
         return;
     }
-    let mut tmp = vec![[0f32; N]; w.max(h)];
+    // Rows in parallel; columns as rows of the transposed image.
+    let rows = |buf: &mut [[f32; N]], w: usize, radius: usize| {
+        buf.par_chunks_mut(w).for_each_init(
+            || vec![[0f32; N]; w],
+            |tmp, line| blur_line(line, 0, 1, w, radius, tmp),
+        );
+    };
+    let mut t = vec![[0f32; N]; w * h];
     for _ in 0..3 {
-        for line in 0..h {
-            blur_line(buf, line * w, 1, w, radius, &mut tmp);
-        }
-        for col in 0..w {
-            blur_line(buf, col, w, h, radius, &mut tmp);
-        }
+        rows(buf, w, radius);
+        transpose(buf, &mut t, w, h);
+        rows(&mut t, h, radius);
+        transpose(&t, buf, h, w);
     }
+}
+
+/// `src` is `w` x `h`; `dst` becomes `h` x `w`.
+fn transpose<const N: usize>(src: &[[f32; N]], dst: &mut [[f32; N]], w: usize, h: usize) {
+    dst.par_chunks_mut(h).enumerate().for_each(|(x, out)| {
+        for (y, o) in out.iter_mut().enumerate() {
+            *o = src[y * w + x];
+        }
+    });
 }
 
 fn blur_line<const N: usize>(
@@ -881,22 +896,25 @@ pub fn bloom_hdr(canvas: &mut Canvas, strength: f32, threshold: f32) {
     // Level 0 at 1/2 resolution with soft-knee HDR bright pass.
     let (lw0, lh0) = (w.div_ceil(2).max(1), h.div_ceil(2).max(1));
     let mut l0 = vec![[0f32; 3]; lw0 * lh0];
-    for y in 0..h {
-        for x in 0..w {
-            let p = canvas.px[y * w + x];
-            let lum = luma([p[0], p[1], p[2]]);
-            let rq = (lum - thresh + knee).clamp(0.0, 2.0 * knee);
-            let soft = rq * rq / (4.0 * knee + 1e-5);
-            let contrib = soft.max(lum - thresh) / lum.max(1e-5);
-            if contrib > 0.0 {
-                let capped = (lum * contrib).min(16.0) / lum.max(1e-5);
-                let dst = &mut l0[(y / 2) * lw0 + x / 2];
-                for k in 0..3 {
-                    dst[k] += (p[k] * capped) * 0.25;
+    let src = &canvas.px;
+    l0.par_chunks_mut(lw0).enumerate().for_each(|(ly, out)| {
+        for y in (ly * 2)..(ly * 2 + 2).min(h) {
+            for x in 0..w {
+                let p = src[y * w + x];
+                let lum = luma([p[0], p[1], p[2]]);
+                let rq = (lum - thresh + knee).clamp(0.0, 2.0 * knee);
+                let soft = rq * rq / (4.0 * knee + 1e-5);
+                let contrib = soft.max(lum - thresh) / lum.max(1e-5);
+                if contrib > 0.0 {
+                    let capped = (lum * contrib).min(16.0) / lum.max(1e-5);
+                    let dst = &mut out[x / 2];
+                    for k in 0..3 {
+                        dst[k] += (p[k] * capped) * 0.25;
+                    }
                 }
             }
         }
-    }
+    });
 
     let (mut l1, lw1, lh1) = downsample(&l0, lw0, lh0);
     let (mut l2, lw2, lh2) = downsample(&l1, lw1, lh1);
@@ -920,34 +938,37 @@ pub fn bloom_hdr(canvas: &mut Canvas, strength: f32, threshold: f32) {
     };
 
     let gain = strength * 0.42;
-    for y in 0..h {
-        for x in 0..w {
-            let b0 = sample_bilerp(&l0, lw0, lh0, x, y);
-            let b1 = sample_bilerp(&l1, lw1, lh1, x, y);
-            let b2 = sample_bilerp(&l2, lw2, lh2, x, y);
-            let b3 = sample_bilerp(&l3, lw3, lh3, x, y);
-            let p = &mut canvas.px[y * w + x];
-            let glow = [
-                b0[0] * 0.25 + b1[0] * 0.35 + b2[0] * 0.25 + b3[0] * 0.15,
-                b0[1] * 0.25 + b1[1] * 0.35 + b2[1] * 0.25 + b3[1] * 0.15,
-                b0[2] * 0.25 + b1[2] * 0.35 + b2[2] * 0.25 + b3[2] * 0.15,
-            ];
-            for c in 0..3 {
-                p[c] += glow[c] * gain;
+    canvas
+        .px
+        .par_chunks_mut(w)
+        .enumerate()
+        .for_each(|(y, row)| {
+            for (x, p) in row.iter_mut().enumerate() {
+                let b0 = sample_bilerp(&l0, lw0, lh0, x, y);
+                let b1 = sample_bilerp(&l1, lw1, lh1, x, y);
+                let b2 = sample_bilerp(&l2, lw2, lh2, x, y);
+                let b3 = sample_bilerp(&l3, lw3, lh3, x, y);
+                let glow = [
+                    b0[0] * 0.25 + b1[0] * 0.35 + b2[0] * 0.25 + b3[0] * 0.15,
+                    b0[1] * 0.25 + b1[1] * 0.35 + b2[1] * 0.25 + b3[1] * 0.15,
+                    b0[2] * 0.25 + b1[2] * 0.35 + b2[2] * 0.25 + b3[2] * 0.15,
+                ];
+                for c in 0..3 {
+                    p[c] += glow[c] * gain;
+                }
+                p[3] = p[3].max((luma(glow) * gain).min(1.0)).min(1.0);
             }
-            p[3] = p[3].max((luma(glow) * gain).min(1.0)).min(1.0);
-        }
-    }
+        });
 }
 
 /// Apply view-transform tone mapping in linear HDR space and encode to sRGB.
 pub fn tonemap_to_srgb(canvas: &mut Canvas, tonemap: ToneMap, exposure: f32) {
     let gain = 2f32.powf(exposure);
-    for p in canvas.px.iter_mut() {
+    canvas.px.par_iter_mut().for_each(|p| {
         let a = p[3];
         if a <= 1e-5 {
             *p = [0.0; 4];
-            continue;
+            return;
         }
         let lin = [
             (p[0] / a * gain).max(0.0),
@@ -965,7 +986,7 @@ pub fn tonemap_to_srgb(canvas: &mut Canvas, tonemap: ToneMap, exposure: f32) {
         p[0] = srgb[0] * a;
         p[1] = srgb[1] * a;
         p[2] = srgb[2] * a;
-    }
+    });
 }
 
 /// Everything after the background: outline, subject, bloom, grade,
@@ -1059,17 +1080,17 @@ fn finish_composite_and_grade(
     } else {
         2f32.powf(fx.exposure)
     };
-    for p in canvas.px.iter_mut() {
+    canvas.px.par_iter_mut().for_each(|p| {
         let a = p[3];
         if a <= 1e-5 {
-            continue;
+            return;
         }
         let c = [p[0] / a * gain, p[1] / a * gain, p[2] / a * gain];
         let c = grade(look(c, fx.look), fx.contrast, fx.saturation);
         for k in 0..3 {
             p[k] = c[k].clamp(0.0, 1.0) * a;
         }
-    }
+    });
 
     if fx.vignette > 0.0 {
         let half_diag = ((w * w + h * h) as f32).sqrt() * 0.5;
@@ -1265,6 +1286,33 @@ fn place(canvas: &Canvas, anchor: Anchor, bw: f32, bh: f32) -> (f32, f32) {
     let m = h * 0.045;
     let (fx, fy) = anchor.factors();
     (m + fx * (w - 2.0 * m - bw), m + fy * (h - 2.0 * m - bh))
+}
+
+/// One line block of text on a transparent, premultiplied layer (movie
+/// titles fade it in and out over the finished frame).
+#[allow(clippy::too_many_arguments)]
+pub fn text_layer(
+    width: u32,
+    height: u32,
+    cache: &mut Cache,
+    text: &str,
+    size: f32,
+    anchor: Anchor,
+    color: Rgb,
+    shadow: bool,
+) -> anyhow::Result<Canvas> {
+    let font = cache.font(None)?;
+    let mut layer = Canvas::new(width, height, [0.0; 4]);
+    draw_text(
+        &mut layer,
+        &font,
+        text,
+        size * height as f32,
+        anchor,
+        color,
+        shadow,
+    );
+    Ok(layer)
 }
 
 fn draw_text(

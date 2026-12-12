@@ -54,6 +54,20 @@ pub struct Skin {
     /// Model-space placement put in front of the skeleton (UE2 `RotOrigin`
     /// tilt); the mesh's bind positions are already placed with it.
     base: Mat4,
+    /// UE1/UE2 `MeshScale` (uniform part): how big the game draws the mesh.
+    /// Stand-alone views leave it out; scenes placed in a map use it.
+    pub game_scale: f32,
+}
+
+/// One animation in a layered pose ([`Skin::pose_layers`]).
+#[derive(Clone, Copy)]
+pub struct AnimLayer<'a> {
+    pub anim: &'a ViewAnimation,
+    pub time: f32,
+    /// 0..1: how much this layer replaces what is under it.
+    pub weight: f32,
+    /// Bones this layer touches (from [`Skin::bone_mask`]); `None` = all.
+    pub mask: Option<&'a [bool]>,
 }
 
 /// A posed mesh: skinned vertices plus bone positions.
@@ -120,6 +134,11 @@ impl Skin {
             animations: Vec::new(),
             gltf_space: false,
             base: Mat4::IDENTITY,
+            game_scale: mesh
+                .legacy_placement
+                .map(|p| (p.scale[0].abs() + p.scale[1].abs() + p.scale[2].abs()) / 3.0)
+                .filter(|s| s.is_finite() && *s > 1e-4)
+                .unwrap_or(1.0),
         };
         skin.inverse_bind = skin
             .globals(&skin.bind_local)
@@ -165,6 +184,7 @@ impl Skin {
             animations,
             gltf_space: true,
             base: Mat4::IDENTITY,
+            game_scale: 1.0,
         })
     }
 
@@ -208,20 +228,86 @@ impl Skin {
         positions: &[[f32; 3]],
         normals: &[[f32; 3]],
     ) -> Pose {
-        let locals: Vec<(Vec3, Quat, Vec3)> = self
-            .bind_local
+        self.pose_layers(
+            &[AnimLayer {
+                anim,
+                time,
+                weight: 1.0,
+                mask: None,
+            }],
+            positions,
+            normals,
+        )
+        .0
+    }
+
+    /// Bones under (and including) the first bone whose name contains
+    /// `root` (case-insensitive), as a mask for [`AnimLayer::mask`]. `names`
+    /// are the mesh's bone names in skeleton order.
+    pub fn bone_mask(&self, names: &[String], root: &str) -> Option<Vec<bool>> {
+        let root = root.to_ascii_lowercase();
+        let start = names
             .iter()
-            .enumerate()
-            .map(
-                |(i, bind)| match anim.tracks.get(i).and_then(|t| t.as_ref()) {
+            .position(|n| n.to_ascii_lowercase().contains(&root))?;
+        let mut mask = vec![false; self.parents.len()];
+        for (i, m) in mask.iter_mut().enumerate() {
+            let mut b = Some(i);
+            let mut guard = 0;
+            while let Some(j) = b {
+                if j == start {
+                    *m = true;
+                    break;
+                }
+                b = self.parents.get(j).copied().flatten();
+                guard += 1;
+                if guard > 512 {
+                    break;
+                }
+            }
+        }
+        Some(mask)
+    }
+
+    /// Pose with several animations mixed in order: each layer blends its
+    /// bones (all, or those in its mask) over what the layers before it
+    /// left, by `weight`. Also returns each bone's frame in mesh space
+    /// (Unreal units), for attaching things to bones.
+    pub fn pose_layers(
+        &self,
+        layers: &[AnimLayer],
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+    ) -> (Pose, Vec<Mat4>) {
+        let mut locals: Vec<(Vec3, Quat, Vec3)> = self.bind_local.clone();
+        for layer in layers {
+            let w = layer.weight.clamp(0.0, 1.0);
+            if w <= 0.0 {
+                continue;
+            }
+            for (i, (bind, cur)) in self.bind_local.iter().zip(locals.iter_mut()).enumerate() {
+                if layer
+                    .mask
+                    .is_some_and(|m| !m.get(i).copied().unwrap_or(false))
+                {
+                    continue;
+                }
+                let (t, r) = match layer.anim.tracks.get(i).and_then(|t| t.as_ref()) {
                     Some(track) => {
-                        let (t, r) = track.sample(time);
-                        (t.unwrap_or(bind.0), r.unwrap_or(bind.1), bind.2)
+                        let (t, r) = track.sample(layer.time);
+                        (t.unwrap_or(bind.0), r.unwrap_or(bind.1))
                     }
-                    None => *bind,
-                },
-            )
-            .collect();
+                    None => (bind.0, bind.1),
+                };
+                if w >= 1.0 {
+                    cur.0 = t;
+                    cur.1 = r;
+                } else {
+                    cur.0 = cur.0.lerp(t, w);
+                    let r = if cur.1.dot(r) < 0.0 { -r } else { r };
+                    cur.1 = cur.1.slerp(r, w).normalize();
+                }
+            }
+        }
         let globals: Vec<Mat4> = self
             .globals(&locals)
             .iter()
@@ -281,11 +367,28 @@ impl Skin {
                 }
             })
             .collect();
-        Pose {
-            positions: out_p,
-            normals: out_n,
-            bones,
-        }
+        let frames = if self.gltf_space {
+            // glTF metres, Y up -> Unreal units, Z up (a mirror both sides).
+            let swap = Mat4::from_cols(glam::Vec4::X, glam::Vec4::Z, glam::Vec4::Y, glam::Vec4::W);
+            globals
+                .iter()
+                .map(|g| {
+                    let mut m = swap * *g * swap;
+                    m.w_axis = (m.w_axis.truncate() * 100.0).extend(1.0);
+                    m
+                })
+                .collect()
+        } else {
+            globals
+        };
+        (
+            Pose {
+                positions: out_p,
+                normals: out_n,
+                bones,
+            },
+            frames,
+        )
     }
 }
 

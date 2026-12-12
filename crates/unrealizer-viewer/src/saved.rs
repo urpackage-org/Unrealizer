@@ -56,6 +56,8 @@ pub const NEXT_INSTALL_UT2004: &str = "Next: press 🔨 Compile (ucc make), then
 pub const NEXT_INSTALL_UE5: &str =
     "Next: open the project in Unreal Engine 5; the editor imports the new files.";
 pub const NEXT_COMPILED: &str = "Next: start the game to try it.";
+pub const NEXT_MOVIE: &str = "Next: upload the video, or open it in a video editor to add music.";
+pub const NEXT_MOVIE_FILE: &str = "Next: render it with `unrealizer movie render <file> -o movie.mp4`, or Export in the Movie tab.";
 pub const NEXT_RENDER: &str = "Next: share the picture. The .json beside it recreates the shot with Photo Mode or `unrealizer render`.";
 
 #[cfg(test)]

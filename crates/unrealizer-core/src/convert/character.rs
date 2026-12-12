@@ -20,6 +20,10 @@ pub fn load_ue2_closure(
     mesh_name: Option<&str>,
     skin_packages: &[(&Package, &[u8])],
 ) -> Result<CharacterClosure> {
+    // Early UE3 (v180..=194) has UE2 package tables but UE3 objects.
+    if pkg.header.is_early_ue3_proto() {
+        return load_ue3_closure(source, pkg, data, mesh_name);
+    }
     let character = ue2::read_character_named(pkg, data, mesh_name)?;
     let mut closure = CharacterClosure::new(source, character);
 
@@ -170,7 +174,12 @@ pub fn load_ue3_closure(
     {
         let skeleton = &closure.character.skeleton;
         let fits = ue3::anim_set_track_bones(pkg, set, data).is_ok_and(|bones| {
-            !bones.is_empty() && bones.iter().all(|b| skeleton.bone_index(b).is_some())
+            !bones.is_empty()
+                && (bones.iter().all(|b| skeleton.bone_index(b).is_some())
+                    // v469 Sobek's AnimSet animates 3 finger bones the mesh
+                    // lacks; those tracks are dropped, the rest still fit.
+                    || (pkg.header.is_early_ue3_proto()
+                        && skeleton.bone_index(&bones[0]) == Some(0)))
         });
         if !fits {
             continue;

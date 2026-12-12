@@ -1223,3 +1223,16 @@ Mesh-bearing pre-release packages on the NAS archive (`unpacked-installers/01-un
 - **Name collisions**: 0.88 packages give a Class, Mesh, Palette and Texture the same name
   (`Krall`, `BigMan1`). `Package::texture_by_name` now prefers an export whose class ends in
   `Texture`, so mesh skins resolve to the texture, not the palette or class.
+
+## Earliest UE3 (v469 source drop content, package v180..=183) skeletal meshes (2026-12-11, `feat/proto-ue3-early`)
+
+Ground truth: the 2004-11-22 v469 engine source (`GPackageFileVersion = 186`, `GPackageFileMinVersion = 178`). Samples: `DemoGame` `COG_Grunt.upk` (v183), `Geist_Wretch.upk` (v180), `UTGame` `Sobek.upk` (v182), `COG_Grunt_Jetpack.upk` (v180).
+
+- Package tables are UE2-shaped (still routed as `Ue2` via `is_early_ue3_proto()`), but objects serialize UE3-style: `TArray`/`FString` counts, `FName` (`NAME_INDEX` = `INT`, no number) and `UObject*` are all plain int32. No `NetIndex` before the property list (that is v322).
+- `FPropertyTag` is still the UE2 packed form (info byte: type bits 0-3, size class 4-6, array/bool bit 7; struct name for structs; packed array index). Payloads follow UE3 rules: `ArrayProperty` = int32 count + items; structs are tagged except `Vector`/`Rotator`/`Color` (binary). `props::read_tag` maps the UE2 tag onto `PropTag`, so the UE3 material/anim readers work unchanged.
+- The only `Ar.Ver()` gate in `USkeletalMesh::Serialize` is `< 180` (an extra `URB_BodySetup*` after `Bounds`). Native tail: `Bounds` (7 floats), `Materials`, `Origin`, `RotOrigin`, `RefSkeleton` (`FMeshBone` with the full 32-byte `VJointPos`, i.e. `< 224`; non-root W flip like later UE3), `SkeletalDepth`, `LODModels`.
+- `FStaticLODModel`: `Sections` (9 x u16, `TotalWedges` not serialized, + `TArray<u16>`), `FRawIndexBuffer` (`TArray<u16>` + u32 Size), `SoftVertices` (40 B), `RigidVertices` (33 B), `ShadowIndices`, `ActiveBoneIndices`, `ShadowTriangleDoubleSided`, `Edges` (16 B), then `TLazyArray` (int32 seek + array) `Influences` (8 B), `Wedges` (10 B), `Faces` (8 B: 3 wedges + material), `Points`. Geometry is built from the raw arrays (float weights, global bones).
+- `RotOrigin` is still applied like UE2: the ActorX bodies carry `yaw -16384, roll 16384` and lie on their back without it, so it goes into `legacy_placement`. Sobek's head and the jetpack store `RotOrigin = 0` (attachments), so they render in their raw orientation.
+- `UTexture2D`: tags, `SourceArt` `TLazyArray<BYTE>`, then `SizeX`, `SizeY`, `Format` (int32 `EPixelFormat`, same ordinals as later UE3 for A8R8G8B8/G8/DXT1/3/5), `NumMips`, per mip `TLazyArray<BYTE>` + `SizeX` + `SizeY`.
+- `UAnimSequence`: tags (`SequenceName`, `SequenceLength`, `NumFrames`, `RateScale`), then `TLazyArray<FRawAnimSequenceTrack>` (`PosKeys`, `RotKeys`, `KeyTimes` in seconds); no compressed stream. Sobek's AnimSet animates 3 finger bones the mesh lacks, so early-UE3 AnimSets are accepted when the root track matches.
+- Result: all 5 meshes convert/render with textures; Grunt 84 and Sobek 160 animations; Wretch and the jetpack ship no AnimSet.

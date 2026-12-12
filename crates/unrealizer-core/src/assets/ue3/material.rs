@@ -148,7 +148,7 @@ pub fn read_material_info_single(
         return None;
     }
     let bytes = export_bytes(pkg, data, reference)?;
-    let tags = tagged(pkg, bytes.get(4..)?)?; // skip NetIndex
+    let tags = tagged(pkg, bytes.get(net_index_len(pkg)..)?)?; // skip NetIndex
 
     let mut info = Ue3MaterialInfo {
         name: export.object_name.clone(),
@@ -493,7 +493,7 @@ fn channel_ref(
     let export = pkg.exports.get(export_idx)?;
     let class = export_class_name(pkg, export);
     let bytes = export_bytes(pkg, data, reference)?;
-    let tags = tagged(pkg, bytes.get(4..)?)?; // skip NetIndex
+    let tags = tagged(pkg, bytes.get(net_index_len(pkg)..)?)?; // skip NetIndex
 
     if class.eq_ignore_ascii_case("MaterialInstanceConstant") {
         let mut parent = None;
@@ -555,7 +555,7 @@ fn texture_in_expression(pkg: &Package, data: &[u8], reference: i32, depth: usiz
     let export = pkg.exports.get((reference - 1) as usize)?;
     let class = export_class_name(pkg, export);
     let bytes = export_bytes(pkg, data, reference)?;
-    let tags = tagged(pkg, bytes.get(4..)?)?;
+    let tags = tagged(pkg, bytes.get(net_index_len(pkg)..)?)?;
     if class.starts_with("MaterialExpressionTextureSample") {
         return tags
             .iter()
@@ -663,6 +663,16 @@ pub(super) fn export_bytes<'a>(pkg: &Package, data: &'a [u8], reference: i32) ->
     let export = pkg.exports.get(export_idx)?;
     let start = export.serial_offset.max(0) as usize;
     data.get(start..start + export.serial_size.max(0) as usize)
+}
+
+/// Bytes of `NetIndex` before an export's property list: none in early UE3
+/// (`v180..=194`, which predates it), 4 otherwise.
+fn net_index_len(pkg: &Package) -> usize {
+    if pkg.header.is_early_ue3_proto() {
+        0
+    } else {
+        4
+    }
 }
 
 /// Tags with their payload bytes.

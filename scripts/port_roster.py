@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -200,6 +201,8 @@ def main() -> int:
         else:
             cmd += ["-o", str(a.out / name)]
         r = subprocess.run(cmd, capture_output=True, text=True)
+        if os.environ.get("UNREALIZER_DEBUG_TURN"):
+            sys.stderr.write(r.stderr)
         try:
             res = json.loads(r.stdout)
         except json.JSONDecodeError:

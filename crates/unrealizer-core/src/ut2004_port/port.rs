@@ -477,6 +477,13 @@ pub fn port_bundle_to_ut2004(
             let yaw = run_f
                 .and_then(|r| solve_facing_yaw_from_gait(&subj_rig, r))
                 .unwrap_or_else(|| solve_facing_yaw_snap(&subj_rig, s_idle, &stock_rig, st_idle));
+            if std::env::var_os("UNREALIZER_DEBUG_TURN").is_some() {
+                let roles: Vec<String> = ["pelvis", "head", "lelbow", "relbow", "lhand", "rhand", "lknee", "rknee", "lfoot", "rfoot"]
+                    .iter()
+                    .map(|r| format!("{r}={:?}", crate::ut2004_port::verify::find_joint(&subj_rig, r).map(|i| subj_rig.mesh.skeleton.bones[i].name.clone())))
+                    .collect();
+                eprintln!("facing gait={:?} snap={:?} roles {}", run_f.and_then(|r| solve_facing_yaw_from_gait(&subj_rig, r)), solve_facing_yaw_snap(&subj_rig, s_idle, &stock_rig, st_idle), roles.join(" "));
+            }
             if let Some(yaw_delta) = yaw {
                 let mut lp = bundle.closure.character.mesh.legacy_placement.unwrap_or(
                     crate::ir::mesh::LegacyMeshPlacement {

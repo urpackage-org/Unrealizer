@@ -1975,6 +1975,41 @@ pub fn retarget_stock_limbs_delta(
     )
 }
 
+/// Degrees `stock`'s left-right line (the parents of `l_role` and `r_role`)
+/// faces to the right of `subject`'s, both in standing poses `sg` / `rg`
+/// (wrapped to -180..180; 0 when either line is missing).
+fn standing_turn_deg(
+    subject: &Rig<'_>,
+    sg: &[Xf],
+    stock: &Rig<'_>,
+    rg: &[Xf],
+    l_role: &str,
+    r_role: &str,
+) -> f32 {
+    let face = |rig: &Rig<'_>, g: &[Xf]| -> Option<f32> {
+        let side = |role: &str| {
+            let p = *rig.parents.get(find_joint(rig, role)?)?;
+            (p >= 0).then_some(p as usize)
+        };
+        let (l, r) = (side(l_role)?, side(r_role)?);
+        let d = sub(rig.bone_pawn(g, l), rig.bone_pawn(g, r));
+        (d[0].hypot(d[1]) > 1e-4).then(|| d[0].atan2(-d[1]).to_degrees())
+    };
+    match (face(subject, sg), face(stock, rg)) {
+        (Some(a), Some(b)) => {
+            let mut t = b - a;
+            while t > 180.0 {
+                t -= 360.0;
+            }
+            while t <= -180.0 {
+                t += 360.0;
+            }
+            t
+        }
+        _ => 0.0,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn delta_retarget(
     subject_rig: &Rig<'_>,
@@ -2016,6 +2051,62 @@ fn delta_retarget(
     };
     let s0 = fk(&subject_rig.parents, &s_locals0);
     let r0 = stock_rig.globals_at(stock_base, 0.0);
+    // Stock's change is taken from its standing pose, which stands bladed
+    // (hips about 26 and shoulders about 60 degrees right of the run). A
+    // standing pose bladed another way (Unreal II heavy armour and Skaarj
+    // stand turned left) would carry its own turn into every clip, so the
+    // standing pose is first turned to face like stock's: hips and legs by
+    // the hip line's difference, the rest by the shoulder line's.
+    let (turn_hips, turn_top) = if limbs_only {
+        (0.0, 0.0)
+    } else {
+        (
+            standing_turn_deg(subject_rig, &s0, stock_rig, &r0, "lknee", "rknee"),
+            standing_turn_deg(subject_rig, &s0, stock_rig, &r0, "lelbow", "relbow"),
+        )
+    };
+    if std::env::var_os("UNREALIZER_DEBUG_TURN").is_some() {
+        let nm = |rig: &Rig<'_>, r: &str| find_joint(rig, r).and_then(|j| rig.parents.get(j).copied()).filter(|p| *p >= 0).map(|p| rig.mesh.skeleton.bones[p as usize].name.clone());
+        eprintln!("turn {} hips {turn_hips:.1} top {turn_top:.1} subj {:?}/{:?} stock {:?}/{:?}", stock_seq.name, nm(subject_rig, "lknee"), nm(subject_rig, "lelbow"), nm(stock_rig, "lknee"), nm(stock_rig, "lelbow"));
+    }
+    let lower: HashSet<usize> = {
+        // The pelvis, the legs and every bone the hips hang from (Unreal
+        // II's thighs hang from the root, not the pelvis).
+        let mut set = HashSet::new();
+        let mut up = |mut c: i32, set: &mut HashSet<usize>| {
+            while c >= 0 {
+                set.insert(c as usize);
+                c = subject_rig.parents.get(c as usize).copied().unwrap_or(-1);
+            }
+        };
+        up(sp as i32, &mut set);
+        for role in ["lknee", "rknee"] {
+            if let Some(k) = find_joint(subject_rig, role) {
+                let thigh = subject_rig.parents.get(k).copied().unwrap_or(-1);
+                up(thigh, &mut set);
+                for b in 0..subject_rig.parents.len() {
+                    let mut c = b as i32;
+                    while c >= 0 {
+                        if c == thigh {
+                            set.insert(b);
+                            break;
+                        }
+                        c = subject_rig.parents.get(c as usize).copied().unwrap_or(-1);
+                    }
+                }
+            }
+        }
+        set
+    };
+    let base_rot = |i: usize| {
+        let t = if lower.contains(&i) { turn_hips } else { turn_top };
+        let b = subject_rig.bone_rot_pawn(&s0, i);
+        if t.abs() < 0.5 {
+            b
+        } else {
+            qnorm(qmul(q_axis_deg([0.0, 0.0, 1.0], t), b))
+        }
+    };
     let n = stock_seq.num_frames.max(1) as usize;
     let nb = s_locals0.len();
     let mut keys = Vec::with_capacity(n);
@@ -2027,13 +2118,7 @@ fn delta_retarget(
                 stock_rig.bone_rot_pawn(&rg, j),
                 qconj(stock_rig.bone_rot_pawn(&r0, j)),
             ));
-            apply_orient_delta(
-                subject_rig,
-                &mut l,
-                i,
-                subject_rig.bone_rot_pawn(&s0, i),
-                delta,
-            );
+            apply_orient_delta(subject_rig, &mut l, i, base_rot(i), delta);
         }
         let g = fk(&subject_rig.parents, &l);
         let want = add(

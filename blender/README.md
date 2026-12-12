@@ -1,5 +1,7 @@
 # Unrealizer Blender add-on
 
+> **In testing.** This works on the files we've tried, but it hasn't been confirmed perfect. Check the results before you rely on them, and please [report problems](https://github.com/urpackage-org/Unrealizer/issues).
+
 Import Unreal game packages straight into Blender: **File > Import > Unreal
 Package (Unrealizer)**. The add-on runs the `unrealizer` CLI on the package
 you pick, then hands the glTF it writes to Blender's own glTF importer, so you

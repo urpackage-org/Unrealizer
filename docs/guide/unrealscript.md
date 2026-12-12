@@ -1,5 +1,7 @@
 # UnrealScript editor
 
+> **In testing.** This works on the files we've tried, but it hasn't been confirmed perfect. Check the results before you rely on them, and please [report problems](https://github.com/urpackage-org/Unrealizer/issues).
+
 UnrealScript is the programming language of UT99, UT2004, Unreal Championship 2 and UT3. Almost every mod (mutators, new weapons, game types) is written in it. The **📜 UnrealScript** workspace lets you read the game's own code, start a mod from a template that compiles first time, and build it with the game's own compiler. It is aimed at people who have never written a mod.
 
 Switch to it with **📜 UnrealScript** in the menu bar or **Ctrl+2**. **👁 Viewer** or **Ctrl+1** goes back.

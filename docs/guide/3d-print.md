@@ -1,5 +1,7 @@
 # 3D printing
 
+> **In testing.** This works on the files we've tried, but it hasn't been confirmed perfect. Check the results before you rely on them, and please [report problems](https://github.com/urpackage-org/Unrealizer/issues).
+
 Unrealizer turns a character, weapon, static mesh, map or mixed character into a file your slicer (Bambu Studio, PrusaSlicer, Cura, Chitubox and others) can print. It poses the model, scales it to millimetres, repairs holes, adds a base if you want one, checks that walls aren't too thin for your printer, and can split the model so each part fits your build plate.
 
 Formats:

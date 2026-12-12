@@ -1,5 +1,7 @@
 # UnrealScript editor and helper
 
+> **In testing.** This works on the files we've tried, but it hasn't been confirmed perfect. Check the results before you rely on them, and please [report problems](https://github.com/urpackage-org/Unrealizer/issues).
+
 The viewer's **📜 UnrealScript** workspace (menu bar, next to 👁 Viewer) is a
 newcomer-friendly editor for UE1 (UT99), UE2 (UT2004, UC2) and UE3 (UT3)
 scripts. It also opens directly: `unrealizer-viewer MyMod/Classes/MyMutator.uc`

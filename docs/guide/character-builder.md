@@ -1,5 +1,7 @@
 # Character Builder
 
+> **In testing.** This works on the files we've tried, but it hasn't been confirmed perfect. Check the results before you rely on them, and please [report problems](https://github.com/urpackage-org/Unrealizer/issues).
+
 The Character Builder makes a new character out of parts of others: a head from one, arms from a second, legs from a third. Parts can come from different games, so a UT2004 mercenary can wear a UT3 robot head. The result animates with the base character's skeleton and animations, and you can save it as a glTF, as a shareable [recipe](recipes.md), or install it into UT2004 or a UE5 project.
 
 ## How mixing works, in one paragraph

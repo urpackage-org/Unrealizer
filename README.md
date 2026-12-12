@@ -29,7 +29,11 @@
 
 ## What Unrealizer does
 
-Open-source asset converter, 3D viewer, and mixer for classic and modern Unreal Engine games. Point it at game folders you own ([LEGAL.md](LEGAL.md)):
+Open-source asset converter, 3D viewer, and mixer for classic and modern Unreal Engine games. Point it at game folders you own ([LEGAL.md](LEGAL.md)).
+
+> **Still in testing.** No feature is confirmed perfect yet. Unrealizer reads formats that Epic never documented, and every game bends them a little. Check what you convert before you share or ship it, and please [report problems](https://github.com/urpackage-org/Unrealizer/issues). [Feature status](#feature-status) says how far each part has been tested.
+
+What it does:
 
 - **Convert and export:** Characters, weapons, maps, static meshes, textures, and sounds to glTF 2.0, FBX, PNG, WAV, 3D-printable STL/3MF, or UT2004 `.usx` packages.
 - **3D viewer and material editor:** Browse packages and `.pak`/`.utoc` archives, inspect skeletons and animations, swap textures and shaders per slot, and export edited models to glTF.
@@ -199,7 +203,7 @@ Run `unrealizer support` (or read [docs/games.md](docs/games.md)) for the full p
 
 | Era | Titles & Console Editions | Highlights |
 |---|---|---|
-| **UE1** | Unreal Gold, UT99 PC, UT99 PS2 (`.umd`, `.lin`, AICA audio), UT99 Dreamcast (`.u`, `.unr`, `.utx`, `.pvr`, `.adx`, `.dat`), pre-release builds (1997 alpha `Unrealfile` packages 0.864v–0.874d: meshes and textures; Unreal 0.98, Feb 1998 beta `v35` to `v42`, `v54`–`v55`, `0864v` aligned `.3d`) | Vertex & LOD meshes (including loose `*_d.3d`/`*_a.3d` pairs), BSP maps, textures, sounds/music, `.umod`/`.umd` unpacking |
+| **UE1** | Unreal Gold, UT99 PC, UT99 PS2 (`.umd`, `.lin`, AICA audio), UT99 Dreamcast (`.u`, `.unr`, `.utx`, `.pvr`, `.adx`, `.dat`), pre-release builds, in testing (1997 alpha `Unrealfile` packages 0.864v–0.874d: meshes and textures; Unreal 0.98, Feb 1998 beta `v35` to `v42`, `v54`–`v55`, `0864v` aligned `.3d`) | Vertex & LOD meshes (including loose `*_d.3d`/`*_a.3d` pairs), BSP maps, textures, sounds/music, `.umod`/`.umd` unpacking |
 | **UE2** | Unreal Championship 1 (`v119/29`), UT2003, UT2004, Unreal II (`.un2`, Golem `.gem`), Unreal Championship 2 (Xbox, default character and prop skins), pre-release builds (UTX build 763, Unreal II 2000 & E3A, UT2003 927, Unreal Warfare `v130`–`v194`) | Rigged characters & animations, loose ActorX `.psk`/`.psa` import, static meshes (glTF / FBX), maps (terrain, movers, lights), mixer, `.usx` export |
 | **UE3** | Unreal Tournament 3 PC, UT3 PS3 (big-endian `.xxx`, zlib, RSX textures, `.msf` audio), UT3 Xbox 360 (big-endian `.xxx`, LZX, tiled textures, `.xma` audio), Gears of War 1 PC (`v490` `FSoftVertex3`) and Gears 1, 2, 3, & Judgment Xbox 360 (`.xxx` `v373`+, double-tag streams) | Skeletal meshes, animations, static meshes + collision hulls, BSP/terrain maps, audio, `--to ut2004` |
 | **UE4 / UE5** | Status: **UE4.0–4.27 supported**, UE5 cooked content readable | `.pak` v1–v11 & IoStore (`.utoc`/`.ucas`) browsing, AES & `.usmap` support, UT4 auto-detection, static & skeletal meshes, animations (including inline ACL), PBR materials & batch textures, `.umap` scenes + lights (including World Partition cells), Blender & 3D-print ready ([docs/ue4-ue5.md](docs/ue4-ue5.md)) |
@@ -208,6 +212,7 @@ Run `unrealizer support` (or read [docs/games.md](docs/games.md)) for the full p
 
 - **Customizable 3D viewer & quick asset inspector:** Switch between 5 UI themes (`Slate`, `Light`, `Warm Paper`, `High Contrast`, `Unreal Dark`), 7 viewport backdrops + custom color picker, studio lighting presets, brightness slider, and Clay shading mode; export the live 3D scene (with custom textures, tints, blend tweaks, and active pose) to glTF (`Ctrl+E`); double-click or drop `.recipe.json` files to build mixes immediately; right-click any package, mesh, texture, or sound for **Quick export**; or double-click images, audio, UnrealScript, and text right inside the browser.
 
+- **Movie mode** *(new, still in testing)*: film a map's own cutscenes, turntables, or a two-fighter action scene to video ([docs/movie.md](docs/movie.md)).
 - **Mixer in the viewer:** 12 built-in presets, per-part nudges, recipe load/save/copy, and UE4/UE5 weapons as donors.
 - **UT2004 character porting & verification:** *(still in testing, not perfect yet)* `unrealizer port-ut2004` ports characters from UT99, UC1, UC2, Unreal II, and UT3 into calibrated UT2004 build sources (with optional `--compile` via `ucc make`, automatic `FMeshMaterial.TextureIndex` patching, and `unrealizer verify-ut2004` binary auditing — [docs/ut2004-porting.md](docs/ut2004-porting.md)).
 - **UT2004 installs:** mixed characters and weapons install with meshes and `.psa` animations. The viewer or `mix --install ... --compile` builds them with `ucc make`.
@@ -221,6 +226,23 @@ Run `unrealizer support` (or read [docs/games.md](docs/games.md)) for the full p
 - **Bug reporter, logs & update checker:** `Help -> Report a Bug...` copies a pre-filled GitHub issue report with local paths redacted and an optional asset header snapshot, alongside rolling 5-session logs and a background release update check.
 
 ---
+
+## Feature status
+
+Everything is still in testing. Here is how much testing each part has had:
+
+| Feature | Status | Tested so far |
+| --- | --- | --- |
+| Converting characters, weapons, textures and sounds (UE1-UE3) | In testing | Run over every supported game install and the top 50 UT2004 mods. Some packages still convert wrong. |
+| Maps and static meshes (UE1-UE3) | In testing | Stock maps from the supported games. Not every map feature carries over. |
+| UE4 / UE5 games | In testing | UT4 and the UE4/UE5 games in our test sweeps. Many UE4/UE5 games change the format, so some won't read. |
+| Pre-release and prototype builds | New, in testing | Only the specific builds named in [docs/games.md](docs/games.md). |
+| 3D viewer and Photo mode | In testing | Automated UI tests and regular use. |
+| Character and weapon mixer | In testing | The showcase mixes are rebuilt and checked each release. Other combinations can come out wrong. |
+| UT2004 installs (`mix --install`) | In testing | Automated checks, plus in-game checks on some characters and weapons. |
+| UT2004 character porting | New, in testing | About a dozen characters, checked by automated measurements and in game. Not perfect yet. |
+| Movie mode | New, in testing | A few sample scenes. |
+| Map builder, UnrealScript, 3D printing, batch, Blender add-on, MCP server | In testing | Automated tests on sample files. |
 
 ## Install
 

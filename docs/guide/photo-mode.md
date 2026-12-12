@@ -1,5 +1,7 @@
 # Photo Mode
 
+> **In testing.** This works on the files we've tried, but it hasn't been confirmed perfect. Check the results before you rely on them, and please [report problems](https://github.com/urpackage-org/Unrealizer/issues).
+
 Photo Mode makes showcase pictures of anything the viewer opens: pick a pose, frame the shot, choose a background and lighting, add effects and a title, and save a PNG up to 16384 pixels wide. It renders with shadows, ambient occlusion (soft shading in creases), normal maps and shiny metal surfaces.
 
 ![Photo Mode with a character](img/18-photo-mode.png)

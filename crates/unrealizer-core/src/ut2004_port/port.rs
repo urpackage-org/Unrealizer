@@ -474,15 +474,18 @@ pub fn port_bundle_to_ut2004(
                 .animations
                 .iter()
                 .find(|a| a.name.eq_ignore_ascii_case("RunF"));
+            // Without a clear run, eye bones (where a skeleton has them) say
+            // where the face points.
             let yaw = run_f
                 .and_then(|r| solve_facing_yaw_from_gait(&subj_rig, r))
+                .or_else(|| crate::ut2004_port::calibrate::solve_facing_yaw_from_eyes(&subj_rig, s_idle))
                 .unwrap_or_else(|| solve_facing_yaw_snap(&subj_rig, s_idle, &stock_rig, st_idle));
             if std::env::var_os("UNREALIZER_DEBUG_TURN").is_some() {
                 let roles: Vec<String> = ["pelvis", "head", "lelbow", "relbow", "lhand", "rhand", "lknee", "rknee", "lfoot", "rfoot"]
                     .iter()
                     .map(|r| format!("{r}={:?}", crate::ut2004_port::verify::find_joint(&subj_rig, r).map(|i| subj_rig.mesh.skeleton.bones[i].name.clone())))
                     .collect();
-                eprintln!("facing gait={:?} snap={:?} roles {}", run_f.and_then(|r| solve_facing_yaw_from_gait(&subj_rig, r)), solve_facing_yaw_snap(&subj_rig, s_idle, &stock_rig, st_idle), roles.join(" "));
+                eprintln!("facing {} gait={:?} snap={:?} hands={:?} eyes={:?} roles {}", package_name, run_f.and_then(|r| solve_facing_yaw_from_gait(&subj_rig, r)), solve_facing_yaw_snap(&subj_rig, s_idle, &stock_rig, st_idle), crate::ut2004_port::calibrate::solve_facing_yaw_from_hands(&subj_rig, s_idle, &stock_rig, st_idle), crate::ut2004_port::calibrate::solve_facing_yaw_from_eyes(&subj_rig, s_idle), roles.join(" "));
             }
             if let Some(yaw_delta) = yaw {
                 let mut lp = bundle.closure.character.mesh.legacy_placement.unwrap_or(

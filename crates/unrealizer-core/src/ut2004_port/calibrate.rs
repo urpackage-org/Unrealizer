@@ -338,6 +338,89 @@ pub fn solve_facing_yaw_snap(
     }
 }
 
+/// Facing from the hands: a standing pose holds its hands (and gun) in
+/// front of the pelvis, whatever the limbs' lines say (a coat-wrapped,
+/// crouching body like Unreal II's Neban has hip and arm lines that point
+/// nowhere useful). Returns the quarter-turn yaw that brings `subject`'s
+/// hands where `stock`'s are (`None` = already there), or `None` overall
+/// when either pose lacks hands or holds them too close to tell.
+pub fn solve_facing_yaw_from_hands(
+    subj_rig: &Rig<'_>,
+    subj_idle: Option<&IrAnimSequence>,
+    stock_rig: &Rig<'_>,
+    stock_idle: Option<&IrAnimSequence>,
+) -> Option<Option<i32>> {
+    let fwd = |rig: &Rig<'_>, seq: Option<&IrAnimSequence>| -> Option<f32> {
+        let g = rig.globals_at(seq, 0.0);
+        let (l, r, p) = (find_joint(rig, "lhand")?, find_joint(rig, "rhand")?, find_joint(rig, "pelvis")?);
+        let (pl, pr, pp) = (rig.bone_pawn(&g, l), rig.bone_pawn(&g, r), rig.bone_pawn(&g, p));
+        let d = [(pl[0] + pr[0]) * 0.5 - pp[0], (pl[1] + pr[1]) * 0.5 - pp[1]];
+        // Out in front by at least 6% of the body's height.
+        let pts: Vec<V3> = (0..rig.parents.len()).map(|i| rig.bone_pawn(&g, i)).collect();
+        let (lo, hi) = super::pose::bounds(&pts);
+        (d[0].hypot(d[1]) > 0.06 * (hi[2] - lo[2]).max(1.0)).then(|| d[1].atan2(d[0]))
+    };
+    let mut delta = fwd(stock_rig, stock_idle)? - fwd(subj_rig, subj_idle)?;
+    while delta > std::f32::consts::PI {
+        delta -= std::f32::consts::TAU;
+    }
+    while delta <= -std::f32::consts::PI {
+        delta += std::f32::consts::TAU;
+    }
+    let q = (delta / std::f32::consts::FRAC_PI_2).round() as i32;
+    Some(match q.rem_euclid(4) {
+        1 => Some(16384),
+        2 => Some(32768),
+        3 => Some(-16384),
+        _ => None,
+    })
+}
+
+/// Facing from the eyes: the eye bones sit in front of the head bone. For
+/// bodies with no forward run whose hip and arm lines mislead (Unreal II's
+/// Neban crouches in a coat). Returns the quarter-turn yaw that points the
+/// face along stock UT2004's `+X` (`None` = already does), or `None` overall
+/// without eye bones or a clear horizontal offset.
+pub fn solve_facing_yaw_from_eyes(rig: &Rig<'_>, idle: Option<&IrAnimSequence>) -> Option<Option<i32>> {
+    let head = find_joint(rig, "head")?;
+    let eyes: Vec<usize> = rig
+        .mesh
+        .skeleton
+        .bones
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.name.to_ascii_lowercase().contains("eye"))
+        .map(|(i, _)| i)
+        .collect();
+    if eyes.is_empty() {
+        return None;
+    }
+    let g = rig.globals_at(idle, 0.0);
+    let h = rig.bone_pawn(&g, head);
+    let (mut x, mut y) = (0.0f32, 0.0f32);
+    for &e in &eyes {
+        let p = rig.bone_pawn(&g, e);
+        x += p[0] - h[0];
+        y += p[1] - h[1];
+    }
+    let n = eyes.len() as f32;
+    let (x, y) = (x / n, y / n);
+    if x.hypot(y) < 0.5 {
+        return None;
+    }
+    let deg = y.atan2(x).to_degrees();
+    let quarters = (-deg / 90.0).round();
+    if (deg + quarters * 90.0).abs() > 30.0 {
+        return None;
+    }
+    Some(match (quarters as i32).rem_euclid(4) {
+        1 => Some(16384),
+        2 => Some(32768),
+        3 => Some(-16384),
+        _ => None,
+    })
+}
+
 /// Facing from the forward run: in `RunF` the planted foot moves straight
 /// back under the body, whatever the stance. Returns the quarter-turn yaw
 /// (Unreal units, `None` = already faces +X) when the feet give a clear

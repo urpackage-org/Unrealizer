@@ -675,7 +675,7 @@ impl Scene {
 /// the root, the same convention `export::gltf` follows (UEViewer: conjugate
 /// the root on export). So the root uses its quaternion as-is and the rest
 /// use the conjugate.
-fn legacy_bind_positions(skeleton: &unrealizer_core::ir::IrSkeleton) -> Vec<Vec3> {
+pub(crate) fn legacy_bind_positions(skeleton: &unrealizer_core::ir::IrSkeleton) -> Vec<Vec3> {
     let mut global: Vec<Mat4> = Vec::with_capacity(skeleton.bones.len());
     for (i, b) in skeleton.bones.iter().enumerate() {
         let [x, y, z, w] = b.bind_rotation;

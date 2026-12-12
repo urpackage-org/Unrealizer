@@ -1489,3 +1489,46 @@ listed only.
 - **No new animation gate**: `UMeshAnimation` at v106 already read through the existing `FMeshAnimNotify` (`NotifyObject` from 112) and `FMeshAnimSeq` (`Bookmark` float from 115) gates. `AuthenticationKey` (120) and the collision tail (124/125) are absent, so the mesh ends right after the collapse remap.
 - **Results**: two of the meshes are byte-identical (2561 render vertices, 1425 points, 2686 faces, 68 bones, 52 animations, 4 materials); the other three are near-copies (2036/2038/2038 vertices, 2502 faces, 68 bones, 40 animations, 6 materials). Every material resolves from `../Textures`. The four v117 packages produce the same glTF buffers and JSON as before the change.
 - **Tests**: a v106 mesh integration test under `crates/unrealizer-core/tests/` (skips when the sample data is absent) and `assets::ue2::mesh::tests::unwinds_legacy_weights`.
+
+## Early UE2 rigged meshes: where the skins and the pose really are (2026-12-12)
+
+- **v83 licensee 763 textures keep a blank base mip.** A compressed skin has `Format` 6 (UE1 numbering, DXT3)
+  with a full-size mip that is all zero bytes; the pixels are in `CompMips` (`bHasComp`, `CompFormat` 7 = DXT5).
+  Other builds keep a 1x1 stub there. The reader now falls back to `CompMips` when every normal mip is a stub
+  **or all zero** (`assets/texture.rs`). Before this, such skins decoded to transparent black.
+- **A mesh may import its skin from the game's script package.** Placeholder bodies point every slot at one
+  grey texture that is an import, not an export. `finish_ue1_skins` now also searches the packages the slot
+  imports name when the class gives no skins.
+- **Skins set only by the class script.** Some critters (v94 licensee 14) and early bodies have null texture
+  slots in the mesh; the owning class's `ScriptText` sets them with `#exec MESHMAP SETTEXTURE NUM=` or in
+  code (`Skins[0] = Texture'Name';`). `apply_script_skins` reads the script that imports the mesh
+  (`#exec MESH MODELIMPORT MESH=`) and fills only the slots still empty. A later `SETTEXTURE` for the same
+  `NUM` wins over an earlier one.
+- **Loose `.psk` beside a `Classes` folder (v69 source trees).** The `MATT0000` record's `TextureIndex` is the
+  mesh texture slot, not the material's position; two materials can share a slot. The skin for a slot is in
+  the `.uc` that imports the model (`MODELIMPORT ... MODELFILE=models\X.psk`), as `SETTEXTURE NUM=` plus
+  `TEXTURE IMPORT NAME= FILE=`; the image may sit in a `Models` or a `Textures` folder
+  (`ue1::psk_script_skins`).
+- **v94 licensee 14 `ecaSkin`: damaged parent links.** In 14 of the 48 bodies the best LOD has one to four bones
+  whose parent index is `index + 1` (a loop with their own child), for example the pelvis under the spine.
+  The stored inverse binds were made from that damaged tree, so they are no guide either. The lower LODs and
+  sibling bodies hold the same bones in the same order with correct links: copying the link from a skin with
+  identical bone names makes the bind match the stored inverse binds on all healthy bones and stops the
+  animated body from flying apart (`eca.rs` `repair_parents`). The menu copies of those bodies have a single
+  LOD; the repair takes the link from any skin in the package with the same bone list.
+- **`ecaMesh` already faces front.** It keeps its placement (yaw), so the viewer's display half turn for
+  UE1-era rigged meshes must skip it; with the turn every body showed its back.
+- **A loose `.psk` from a Y-up tool lies on its back** (head along Y, toes along Z) until an import script
+  turns it. The viewer stands such a model up for display only (`stand_up_turn`: head bone above the root,
+  toes forward); export is untouched.
+- **Truly unassigned slots (no texture to find):**
+  - v83/763: one placeholder body has a material that asks for texture slot 9 of a five-slot mesh, and one
+    armoured body has a null third slot (73 faces, flags 0x124) that its script never sets (`NUM=0`, `NUM=1`
+    only).
+  - v94/14: two bodies have a third section (25 and 248 triangles). The skin package holds exactly one body
+    and two head textures per body, and the class package imports exactly those.
+  - v117/25: a ragdoll test body is imported by a test class with no `SETTEXTURE`; the build's skin package
+    holds three textures, none for it.
+  - A placeholder body in v83/763 has no `MESH DEFAULTANIM` and no animation set of its own. The reader's
+    fallback used to borrow the set with the most matching bone names (87 of 89), which threw its loose
+    parts about; it now takes a set only when it drives every bone, so this body has no animations.

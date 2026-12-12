@@ -22,7 +22,10 @@ pub use crate::assets::texture::{
     read_all_textures, read_texture, read_texture_export, texture_format,
 };
 pub use lod_mesh::{find_vertex_mesh, read_vertex_mesh_export, VERTEX_MESH_CLASSES};
-pub use loose_model::{is_loose_model_path, load_loose_asset, load_loose_model, LooseModel};
+pub use loose_model::{
+    is_loose_model_path, load_loose_asset, load_loose_model, parse_import_script,
+    psk_script_skins, script_code_skins, LooseModel,
+};
 pub use vertex_mesh::read_vertex_mesh;
 
 pub(super) use crate::assets::common::{
@@ -140,7 +143,11 @@ pub fn read_character_named(
             if let Ok(seqs) = anim::parse_animations(pkg, anim_export, data, &character.skeleton) {
                 // `parse_animations` keeps only tracks whose bone name exists in `character.skeleton`.
                 let max_tracks = seqs.iter().map(|s| s.tracks.len()).max().unwrap_or(0);
-                if max_tracks > 0 && best.as_ref().is_none_or(|(n, _)| max_tracks > *n) {
+                // A set made for another body moves the bones it shares and
+                // leaves the rest behind: take only one that drives every bone.
+                if covers_skeleton(max_tracks, character.skeleton.bone_count())
+                    && best.as_ref().is_none_or(|(n, _)| max_tracks > *n)
+                {
                     best = Some((max_tracks, seqs));
                 }
             }
@@ -153,6 +160,12 @@ pub fn read_character_named(
     Ok(character)
 }
 
+/// True when a borrowed animation set has a track for every bone of a
+/// non-empty skeleton.
+fn covers_skeleton(tracks: usize, bones: usize) -> bool {
+    tracks > 0 && tracks >= bones
+}
+
 /// Read just the skeletal mesh (for standalone mesh export).
 pub fn read_skeletal_mesh(pkg: &Package, data: &[u8]) -> Result<crate::ir::IrSkeletalMesh> {
     let export = find_export(pkg, "SkeletalMesh")?;
@@ -163,6 +176,14 @@ pub fn read_skeletal_mesh(pkg: &Package, data: &[u8]) -> Result<crate::ir::IrSke
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_borrowed_animation_set_must_drive_every_bone() {
+        assert!(covers_skeleton(89, 89));
+        // 87 of 89 bone names match: another body's set.
+        assert!(!covers_skeleton(87, 89));
+        assert!(!covers_skeleton(0, 0));
+    }
 
     #[test]
     fn recognizes_animation_class_aliases() {

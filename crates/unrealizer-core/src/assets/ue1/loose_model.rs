@@ -143,6 +143,16 @@ pub fn parse_import_script(text: &str) -> ImportScript {
                     });
                 }
             }
+            // A rigged ActorX mesh (`MESH MODELIMPORT MESH=Body MODELFILE=models\Body.PSK`).
+            ("MESH", "MODELIMPORT") => {
+                if let (Some(name), Some(data)) = (get(&pairs, "MESH"), get(&pairs, "MODELFILE")) {
+                    script.meshes.push(ScriptMesh {
+                        name: name.to_string(),
+                        data_file: data.to_string(),
+                        ..Default::default()
+                    });
+                }
+            }
             ("MESH", "ORIGIN") => {
                 if let Some(i) = get(&pairs, "MESH").and_then(|n| mesh_of(&mut script, n)) {
                     let m = &mut script.meshes[i];
@@ -220,6 +230,40 @@ pub fn parse_import_script(text: &str) -> ImportScript {
     script
 }
 
+/// Skins a class script assigns in code: `Skins[N] = Texture'Name';` as
+/// `(N, Name)`, the first assignment to each `N` only (a class that picks
+/// one of several at random shows the first here).
+pub fn script_code_skins(text: &str) -> Vec<(u32, String)> {
+    let mut out: Vec<(u32, String)> = Vec::new();
+    for raw in text.lines() {
+        let line: String = raw
+            .split("//")
+            .next()
+            .unwrap_or("")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let lower = line.to_ascii_lowercase();
+        let Some(rest) = lower.strip_prefix("skins[") else {
+            continue;
+        };
+        let Some((index, value)) = rest.split_once("]=texture'") else {
+            continue;
+        };
+        let (Ok(index), Some(len)) = (index.parse::<u32>(), value.find('\'')) else {
+            continue;
+        };
+        if len > 0 && !out.iter().any(|(n, _)| *n == index) {
+            // Same offsets in `line`: lowercasing ASCII keeps byte positions.
+            let start = line.len() - value.len();
+            let name = &line[start..start + len];
+            let name = name.rsplit('.').next().unwrap_or(name);
+            out.push((index, name.to_string()));
+        }
+    }
+    out
+}
+
 /// Last component of a DOS/Unix path written in a script.
 fn base_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
@@ -242,7 +286,8 @@ pub(super) fn find_ci(dir: &Path, name: &str) -> Option<PathBuf> {
     })
 }
 
-/// Find a file a script names: its folder, the parent, then a `models` folder.
+/// Find a file a script names: its folder, the parent, then a `models` or
+/// `textures` folder.
 fn resolve_script_file(script_dir: &Path, written: &str) -> Option<PathBuf> {
     let name = base_name(written);
     let mut dirs = vec![script_dir.to_path_buf()];
@@ -250,17 +295,81 @@ fn resolve_script_file(script_dir: &Path, written: &str) -> Option<PathBuf> {
         dirs.push(parent.to_path_buf());
     }
     for d in dirs.clone() {
-        if let Some(models) = std::fs::read_dir(&d).ok().and_then(|it| {
-            it.flatten().map(|e| e.path()).find(|p| {
-                p.is_dir()
-                    && p.file_name()
-                        .is_some_and(|n| n.eq_ignore_ascii_case("models"))
-            })
-        }) {
-            dirs.push(models);
+        for sub in ["models", "textures"] {
+            if let Some(found) = std::fs::read_dir(&d).ok().and_then(|it| {
+                it.flatten().map(|e| e.path()).find(|p| {
+                    p.is_dir() && p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(sub))
+                })
+            }) {
+                dirs.push(found);
+            }
         }
     }
     dirs.iter().find_map(|d| find_ci(d, name))
+}
+
+/// Skins for a loose rigged `.psk`, one per `mesh.materials` slot, from the
+/// class script that imports it: a `.uc` in the folder beside the model's
+/// (`Classes`, next to `Models`) whose `MESH MODELIMPORT` names this file,
+/// with its `MESHMAP SETTEXTURE` and `TEXTURE IMPORT` lines. Empty slots when
+/// no script names the file, so nothing is ever paired by guesswork.
+pub fn psk_script_skins(psk_path: &Path, mesh: &IrSkeletalMesh) -> Vec<Option<IrTexture>> {
+    let mut out = vec![None; mesh.materials.len()];
+    let Some(data_name) = psk_path.file_name().and_then(|n| n.to_str()) else {
+        return out;
+    };
+    let dir = psk_path.parent().unwrap_or(Path::new(""));
+    let Some(root) = dir.parent() else {
+        return out;
+    };
+    let Ok(folders) = std::fs::read_dir(if root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        root
+    }) else {
+        return out;
+    };
+    let mut scripts: Vec<PathBuf> = folders
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flat_map(|it| it.flatten().map(|e| e.path()))
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("uc"))
+                && p.metadata().is_ok_and(|m| m.len() < 256 * 1024)
+        })
+        .collect();
+    scripts.sort();
+    for path in scripts {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let script = parse_import_script(&String::from_utf8_lossy(&bytes));
+        let Some(sm) = script
+            .meshes
+            .iter()
+            .find(|m| base_name(&m.data_file).eq_ignore_ascii_case(data_name))
+        else {
+            continue;
+        };
+        let script_dir = path.parent().unwrap_or(Path::new(""));
+        for (slot, material) in out.iter_mut().zip(&mesh.materials) {
+            // A later SETTEXTURE for the same slot replaces an earlier one.
+            if let Some((_, name)) = sm
+                .skins
+                .iter()
+                .rev()
+                .find(|(n, _)| i64::from(*n) == i64::from(material.skin_index))
+            {
+                *slot = load_skin(script_dir, &script, name);
+            }
+        }
+        break;
+    }
+    out
 }
 
 /// The other half of a `.3d` pair: `(data, anim)` for any of the accepted
@@ -720,6 +829,23 @@ MESHMAP SETTEXTURE MESHMAP=PWoman NUM=8 TEXTURE=JWoman2
     }
 
     #[test]
+    fn reads_rigged_imports_and_skins_set_in_code() {
+        let text = "#exec MESH  MODELIMPORT MESH=BugMesh MODELFILE=Models\\Bug.PSK LODSTYLE=10\n\
+                    #EXEC MESHMAP SETTEXTURE MESHMAP=BugMesh NUM=2 TEXTURE=BugTex\n\
+                    event PostBeginPlay()\n{\n    if (FRand() < 0.5)\n\
+                    \tSkins[0] = Texture'BugTex1';\n    else\n        skins[0] = texture'BugTex2';\n\
+                    // skins[1] = texture'Old';\n    skins[3]=texture'Pkg.Group.Shell';\n}\n";
+        let s = parse_import_script(text);
+        assert_eq!(s.meshes[0].name, "BugMesh");
+        assert_eq!(s.meshes[0].data_file, "Models\\Bug.PSK");
+        assert_eq!(s.meshes[0].skins, vec![(2, "BugTex".to_string())]);
+        assert_eq!(
+            script_code_skins(text),
+            vec![(0, "BugTex1".to_string()), (3, "Shell".to_string())]
+        );
+    }
+
+    #[test]
     fn parses_exec_lines_and_quoted_values() {
         let s = parse_import_script(
             "#exec MESH IMPORT MESH=Foo ANIVFILE=MODELS\\Foo_a.3d DATAFILE=\"MODELS\\Foo d.3d\"\n",
@@ -814,6 +940,60 @@ MESHMAP SETTEXTURE MESHMAP=PWoman NUM=8 TEXTURE=JWoman2
             assert_eq!(tex.name, "JWoman1");
             assert_eq!(&tex.mips[0].pixels[0..4], &[200, 100, 50, 255]);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn psk_skins_come_from_the_class_script_beside_the_model_folder() {
+        use crate::ir::IrMeshMaterial;
+        let dir = std::env::temp_dir().join(format!("unrealizer-pskskin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for sub in ["Classes", "Models", "Textures"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let mut pal = [0u8; 768];
+        pal[3..6].copy_from_slice(&[10, 20, 30]);
+        std::fs::write(
+            dir.join("Textures/torso.pcx"),
+            pcx(2, 2, &[1, 1, 1, 1], Some(pal)),
+        )
+        .unwrap();
+        pal[3..6].copy_from_slice(&[40, 50, 60]);
+        std::fs::write(
+            dir.join("Textures/face.pcx"),
+            pcx(2, 2, &[1, 1, 1, 1], Some(pal)),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("Classes/Body.uc"),
+            "class Body extends Actor;\n\
+             #exec MESH MODELIMPORT MESH=BodyMesh MODELFILE=models\\body.PSK LODSTYLE=10\n\
+             #EXEC TEXTURE IMPORT NAME=Tex0 FILE=TEXTURES\\torso.pcx GROUP=Skins\n\
+             #EXEC TEXTURE IMPORT NAME=Tex3 FILE=TEXTURES\\face.pcx GROUP=Skins\n\
+             #EXEC TEXTURE IMPORT NAME=Gone FILE=TEXTURES\\gone.pcx GROUP=Skins\n\
+             #EXEC MESHMAP SETTEXTURE MESHMAP=BodyMesh NUM=0 TEXTURE=Tex0\n\
+             #EXEC MESHMAP SETTEXTURE MESHMAP=BodyMesh NUM=5 TEXTURE=Tex0\n\
+             #EXEC MESHMAP SETTEXTURE MESHMAP=BodyMesh NUM=6 TEXTURE=Tex3\n\
+             #EXEC MESHMAP SETTEXTURE MESHMAP=BodyMesh NUM=2 TEXTURE=Gone\n",
+        )
+        .unwrap();
+        // Material order differs from texture slot order, as ActorX writes it.
+        let mut mesh = IrSkeletalMesh::new("Body");
+        mesh.materials = [0, 5, 6, 2, 4]
+            .into_iter()
+            .map(|skin_index| IrMeshMaterial {
+                skin_index,
+                ..Default::default()
+            })
+            .collect();
+        let skins = psk_script_skins(&dir.join("Models/Body.psk"), &mesh);
+        let px = |i: usize| skins[i].as_ref().map(|t| t.mips[0].pixels[0]);
+        assert_eq!((px(0), px(1), px(2)), (Some(10), Some(10), Some(40)));
+        // A named file that is missing and a slot the script never sets stay empty.
+        assert!(skins[3].is_none() && skins[4].is_none());
+        // No script names this model: nothing is paired.
+        let other = psk_script_skins(&dir.join("Models/Other.psk"), &mesh);
+        assert!(other.iter().all(Option::is_none));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

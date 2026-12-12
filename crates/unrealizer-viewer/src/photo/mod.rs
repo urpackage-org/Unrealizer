@@ -911,10 +911,10 @@ pub fn apply_pose(scene: &mut Scene, choice: &PoseChoice) -> anyhow::Result<Opti
         _ => choice.time,
     }
     .clamp(0.0, anim.duration);
-    scene.set_pose(
-        0,
-        Some(skin.pose(anim, time, &mesh.positions, &mesh.normals)),
-    );
+    // A still has no further skinning: bake the pose into the mesh so framing,
+    // floor and shadows follow the posed body (a reference pose can lie far
+    // from every animated one, as the Coda UDK cast's does).
+    scene.bake_pose(0, skin.pose(anim, time, &mesh.positions, &mesh.normals));
     Ok(Some(anim.name.clone()))
 }
 

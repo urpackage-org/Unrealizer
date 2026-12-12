@@ -423,6 +423,7 @@ pub fn load_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<
         "wav" | "ogg" | "mp3" | "flac" | "opus" => load_audio_file_asset(path, &ext),
         "gltf" | "glb" => Ok(LoadedAsset::Mesh(load_gltf(path)?)),
         "3d" | "mac" => Ok(LoadedAsset::Mesh(load_vertex_mesh(path)?)),
+        "psk" | "psa" => Ok(LoadedAsset::Mesh(load_psk(path)?)),
         "gem" => Ok(LoadedAsset::Mesh(load_golem(
             path,
             object.map(|o| o.name.as_str()),
@@ -655,6 +656,41 @@ fn load_golem(path: &Path, asset: Option<&str>) -> anyhow::Result<ViewMesh> {
     view.apply_ir_materials(&closure.materials, &closure.textures);
     view.game = Some(unrealizer_core::games::catalog::Title::Unreal2);
     Ok(view)
+}
+
+/// A loose ActorX `.psk` mesh with the `.psa` animations next to it. A `.psa`
+/// opens the `.psk` of the same name.
+fn load_psk(path: &Path) -> anyhow::Result<ViewMesh> {
+    let mesh_path = if extension(path) == "psa" {
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        let sibling = format!("{stem}.psk");
+        path.parent()
+            .and_then(|dir| std::fs::read_dir(dir).ok())
+            .and_then(|entries| {
+                entries.flatten().map(|e| e.path()).find(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&sibling))
+                })
+            })
+            .ok_or_else(|| {
+                anyhow!(
+                    "{} holds animations only; open it with its mesh ({sibling}) in the same folder",
+                    path.display()
+                )
+            })?
+    } else {
+        path.to_path_buf()
+    };
+    let character = unrealizer_core::assets::psk::load_psk_character(&mesh_path, None, &[])
+        .with_context(|| format!("failed to open ActorX mesh {}", mesh_path.display()))?;
+    let slots = vec![None; character.mesh.materials.len()];
+    Ok(from_character(
+        &character,
+        AssetKind::Character,
+        format!("ActorX · {}", file_label(&mesh_path)),
+        &slots,
+    ))
 }
 
 /// A resolved texture, shader, or material ready to assign to a model slot.
@@ -1655,6 +1691,7 @@ pub fn load(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<ViewMe
     match extension(path).as_str() {
         "gltf" | "glb" => load_gltf(path),
         "3d" | "mac" => load_vertex_mesh(path),
+        "psk" | "psa" => load_psk(path),
         "gem" => load_golem(path, object.map(|o| o.name.as_str())),
         _ => load_package(path, object),
     }
@@ -1770,12 +1807,18 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
             };
             let dirs = unrealizer_core::convert::map::default_search_dirs(path, &[]);
             let obj_name = object.map(|o| o.name.as_str());
-            let closure = if ue1::has_skeletal_mesh(&pkg, obj_name) {
+            let skeletal = ue1::has_skeletal_mesh(&pkg, obj_name);
+            let mut closure = if skeletal {
                 load_ue1_skeletal_closure(src, &pkg, &data, obj_name, &skin_refs, &dirs)
             } else {
                 load_ue1_vertex_closure(src, &pkg, &data, obj_name, &skin_refs, &dirs)
             }
             .with_context(|| format!("no readable mesh in {}", path.display()))?;
+            if !skeletal {
+                // A vertex mesh comes placed as the engine draws it (`RotOrigin`
+                // baked in), facing +X.
+                turn_vertex_mesh(&mut closure.character.mesh, quarter_turn);
+            }
             let mut view = from_character(
                 &closure.character,
                 AssetKind::Character,
@@ -2533,6 +2576,23 @@ fn append_mesh(
     }
 }
 
+/// Engine front (+X) to the viewer's front (+Y), where rigged characters
+/// face. Display only: exports stay in engine space.
+fn quarter_turn(p: &mut [f32; 3]) {
+    *p = [-p[1], p[0], p[2]];
+}
+
+/// Turn a UE1 vertex mesh (bind frame, normals and every animation frame).
+fn turn_vertex_mesh(mesh: &mut unrealizer_core::ir::IrSkeletalMesh, turn: fn(&mut [f32; 3])) {
+    mesh.vertices.iter_mut().for_each(|v| {
+        turn(&mut v.position);
+        turn(&mut v.normal);
+    });
+    for t in &mut mesh.morph_targets {
+        t.position_deltas.iter_mut().for_each(turn);
+    }
+}
+
 fn load_vertex_mesh(path: &Path) -> anyhow::Result<ViewMesh> {
     let model = ue1::load_loose_model(path)
         .with_context(|| format!("failed to open UE1 vertex mesh {}", path.display()))?;
@@ -2544,22 +2604,15 @@ fn load_vertex_mesh(path: &Path) -> anyhow::Result<ViewMesh> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut mesh = model.mesh;
-    // A scripted model is placed as the engine draws it, facing +X: turn it a
-    // quarter to the viewer's front (+Y), where rigged characters face. With
-    // no script, assume Epic's usual `MESH ORIGIN ... YAW=64` (another
-    // quarter turn) so the model does not show its back.
+    // A scripted model is placed as the engine draws it, facing +X. With no
+    // script, assume Epic's usual `MESH ORIGIN ... YAW=64` (another quarter
+    // turn) so the model does not show its back.
     let turn: fn(&mut [f32; 3]) = if model.script.is_some() {
-        |p| *p = [-p[1], p[0], p[2]]
+        quarter_turn
     } else {
         |p| *p = [-p[0], -p[1], p[2]]
     };
-    mesh.vertices.iter_mut().for_each(|v| {
-        turn(&mut v.position);
-        turn(&mut v.normal);
-    });
-    for t in &mut mesh.morph_targets {
-        t.position_deltas.iter_mut().for_each(turn);
-    }
+    turn_vertex_mesh(&mut mesh, turn);
     let mut view = ViewMesh::from_ir(
         &mesh,
         AssetKind::VertexMesh,
@@ -3174,6 +3227,50 @@ mod tests {
         let pose = skin.pose(&skin.animations[0], 0.1, &back.positions, &back.normals);
         assert_eq!(pose.positions.len(), back.positions.len());
         assert!(pose.positions.iter().flatten().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn loads_a_loose_psk_and_explains_a_lone_psa() {
+        use unrealizer_core::ir::{
+            IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrSkeleton,
+            IrVertex,
+        };
+        let mut sk = IrSkeleton::new();
+        sk.add_bone(IrBone::new("Root", -1));
+        let mut mesh = IrSkeletalMesh::new("Body");
+        for p in [[0.0, 0.0, 0.0], [0.0, 0.0, 10.0], [10.0, 0.0, 0.0]] {
+            let mut v = IrVertex::new(p, [0.0, 0.0]);
+            v.influences.push(IrInfluence {
+                bone: 0,
+                weight: 1.0,
+            });
+            mesh.add_vertex(v);
+        }
+        mesh.indices = vec![0, 1, 2];
+        mesh.sections.push(IrMeshSection {
+            material_index: 0,
+            first_index: 0,
+            index_count: 3,
+        });
+        mesh.materials.push(IrMeshMaterial::default());
+        mesh.skeleton = sk;
+        let bytes = unrealizer_core::export::psk::export_psk(&mesh, &["Skin".into()]).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("unrealizer-psk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let psk = dir.join("Body.PSK");
+        std::fs::write(&psk, bytes).unwrap();
+        let lone = dir.join("Solo.psa");
+        std::fs::write(&lone, b"ANIMHEAD").unwrap();
+
+        let view = load(&psk, None).unwrap();
+        let lone_error = load(&lone, None).unwrap_err().to_string();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(view.triangle_count(), 1);
+        assert_eq!(view.bones.len(), 1);
+        assert_eq!(view.kind, AssetKind::Character);
+        assert!(lone_error.contains("Solo.psk"), "{lone_error}");
     }
 
     #[test]

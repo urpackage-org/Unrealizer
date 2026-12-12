@@ -718,13 +718,11 @@ fn run_gltf_psk(
     json: bool,
     fbx: bool,
 ) -> anyhow::Result<()> {
-    use unrealizer_core::assets::psk::{read_psa, read_psk};
+    use unrealizer_core::assets::psk::load_psk_character;
     use unrealizer_core::games::catalog::{sniff_file, FileKind};
     use unrealizer_core::ir::closure::CharacterSource;
-    use unrealizer_core::ir::{CharacterClosure, IrCharacter};
+    use unrealizer_core::ir::CharacterClosure;
 
-    let raw =
-        std::fs::read(source).with_context(|| format!("failed to read {}", source.display()))?;
     let abs_source = std::fs::canonicalize(source).unwrap_or_else(|_| {
         if source.is_relative() {
             std::env::current_dir()
@@ -734,52 +732,14 @@ fn run_gltf_psk(
             source.to_path_buf()
         }
     });
-    let stem = source
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("ActorXMesh");
-    let mesh_name = asset.unwrap_or(stem);
-    let mesh = read_psk(mesh_name, &raw)
-        .with_context(|| format!("failed to parse ActorX .psk {}", source.display()))?;
-
-    let mut character = IrCharacter::new(mesh.name.clone());
-    character.skeleton = mesh.skeleton.clone();
-    character.mesh = mesh;
-    character.sync_mesh_skeleton();
-
     let mut psa_paths: Vec<std::path::PathBuf> = anims.to_vec();
     for p in skins {
         if sniff_file(p).ok() == Some(FileKind::Psa) && !psa_paths.contains(p) {
             psa_paths.push(p.clone());
         }
     }
-    if psa_paths.is_empty() {
-        let dir = match source.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => std::path::Path::new("."),
-        };
-        let sibling_exact = format!("{stem}.psa");
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_file()
-                    && p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.eq_ignore_ascii_case(&sibling_exact))
-                {
-                    psa_paths.push(p);
-                }
-            }
-        }
-    }
-
-    for psa_path in &psa_paths {
-        let psa_raw = std::fs::read(psa_path)
-            .with_context(|| format!("failed to read {}", psa_path.display()))?;
-        let (_, seqs) = read_psa(&psa_raw, Some(&character.skeleton))
-            .with_context(|| format!("failed to parse ActorX .psa {}", psa_path.display()))?;
-        character.animations.extend(seqs);
-    }
+    let character = load_psk_character(source, asset, &psa_paths)
+        .with_context(|| format!("failed to read ActorX .psk {}", source.display()))?;
 
     let slot_count = character.mesh.materials.len();
     let mut closure = CharacterClosure::new(

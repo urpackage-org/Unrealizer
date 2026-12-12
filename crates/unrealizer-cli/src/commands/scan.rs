@@ -799,6 +799,42 @@ fn header_title(path: &Path) -> Option<Title> {
     identify_package(&h, path).first().copied()
 }
 
+/// What a loose UE1 model file (`.3d` half or `.mac` import script) holds and
+/// how to open it.
+fn loose_model_advice(path: &Path, p: &str) -> String {
+    use unrealizer_core::assets::ue1;
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("mesh");
+    match ue1::load_loose_model(path) {
+        Ok(m) => {
+            let skins = m.slot_textures.iter().flatten().count();
+            let seqs: Vec<&str> = m
+                .mesh
+                .morph_sequences
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect();
+            format!(
+                "UE1 vertex mesh {name}: {tris} triangles, {frames} frames, {skins} skin(s){from}{seq}\n    unrealizer render {p} -o {stem}.png\n    unrealizer convert {p} --to gltf -o {stem}",
+                name = m.mesh.name,
+                tris = m.mesh.indices.len() / 3,
+                frames = m.mesh.morph_targets.len() + 1,
+                from = m
+                    .script
+                    .as_deref()
+                    .and_then(|s| s.file_name())
+                    .map(|n| format!(" (names and skins from {})", n.to_string_lossy()))
+                    .unwrap_or_default(),
+                seq = if seqs.is_empty() {
+                    String::new()
+                } else {
+                    format!(". Moves: {}", seqs.join(", "))
+                },
+            )
+        }
+        Err(e) => format!("This looks like a UE1 vertex mesh file, but it does not open: {e}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -877,41 +913,5 @@ mod tests {
             describe_ext("u", None),
             Some("code (UE1: also characters and weapons)")
         );
-    }
-}
-
-/// What a loose UE1 model file (`.3d` half or `.mac` import script) holds and
-/// how to open it.
-fn loose_model_advice(path: &Path, p: &str) -> String {
-    use unrealizer_core::assets::ue1;
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("mesh");
-    match ue1::load_loose_model(path) {
-        Ok(m) => {
-            let skins = m.slot_textures.iter().flatten().count();
-            let seqs: Vec<&str> = m
-                .mesh
-                .morph_sequences
-                .iter()
-                .map(|s| s.name.as_str())
-                .collect();
-            format!(
-                "UE1 vertex mesh {name}: {tris} triangles, {frames} frames, {skins} skin(s){from}{seq}\n    unrealizer render {p} -o {stem}.png\n    unrealizer convert {p} --to gltf -o {stem}",
-                name = m.mesh.name,
-                tris = m.mesh.indices.len() / 3,
-                frames = m.mesh.morph_targets.len() + 1,
-                from = m
-                    .script
-                    .as_deref()
-                    .and_then(|s| s.file_name())
-                    .map(|n| format!(" (names and skins from {})", n.to_string_lossy()))
-                    .unwrap_or_default(),
-                seq = if seqs.is_empty() {
-                    String::new()
-                } else {
-                    format!(". Moves: {}", seqs.join(", "))
-                },
-            )
-        }
-        Err(e) => format!("This looks like a UE1 vertex mesh file, but it does not open: {e}"),
     }
 }

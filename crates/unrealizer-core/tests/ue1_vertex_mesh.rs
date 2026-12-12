@@ -244,7 +244,9 @@ fn loose_marine_with_script_matches_the_packaged_mesh() {
         }
         let volume: f32 = m
             .indices
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .map(|t| {
                 let [a, b, c] = [0, 1, 2].map(|i| m.vertices[t[i] as usize].position);
                 a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])

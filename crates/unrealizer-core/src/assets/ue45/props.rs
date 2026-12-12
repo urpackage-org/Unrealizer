@@ -30,6 +30,7 @@ const VER_UE5_FSOFTOBJECTPATH_REMOVE_ASSET_PATH_FNAMES: i32 = 1007;
 const VER_UE5_PROPERTY_TAG_EXTENSION: i32 = 1011;
 const VER_UE5_PROPERTY_TAG_COMPLETE_TYPE_NAME: i32 = 1012;
 const PKG_UNVERSIONED_PROPERTIES: u32 = 0x2000;
+const PKG_FILTER_EDITOR_ONLY: u32 = 0x8000_0000;
 const MAX_ITEMS: usize = 1 << 24;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -139,6 +140,11 @@ impl<'a> Ctx<'a> {
             unversioned_props,
             mappings,
         })
+    }
+
+    /// Uncooked (editor) package: editor-only data is still serialized.
+    pub fn editor_data(&self) -> bool {
+        self.pkg.header.package_flags & PKG_FILTER_EDITOR_ONLY == 0
     }
 
     pub fn lwc(&self) -> bool {

@@ -5,6 +5,30 @@ says how it was verified. Newest first inside each section.
 
 ## UE4 / UE5 packages
 
+- **Uncooked UE4.12 skeletal meshes are the cooked 4.12 layout plus three
+  editor-only fields** (2026-12-11, Infiltrator demo saves, file version 504,
+  `PackageFlags` without `0x8000_0000`, only 2 custom versions so
+  `FSkeletalMeshCustomVersion` is 0): each `FMeshBoneInfo` carries an
+  `ExportName` FString (ver >= 370, not filter-editor-only; also true for
+  `USkeleton`), each `FSkelMeshChunk` carries `RigidVertices` (61 bytes each)
+  and `SoftVertices` (76 bytes: pos, 3 packed normals, 4 UVs, colour, 8 bones
+  + 8 weights) when its strip flags keep editor data, and `RawPointIndices`
+  (bulk) sits between `RequiredBones` and `MeshToImportVertexMap`. The render
+  `FSkeletalMeshVertexBuffer` is still serialized, so skipping those three gives
+  LOD0. Symptom before the fix: "table index 1818578944 out of range" (FString
+  bytes read as an FName). Verified on all 5 character meshes: counts match
+  between render and glTF, all weights sum to 1.
+- **Uncooked texture sources are ZLIB bulk holding a PNG with red/blue
+  swapped** (2026-12-11, same project): `Source` struct props give
+  `SizeX/SizeY/Format/bPNGCompressed`; after `UTexture`'s strip flags comes an
+  `FByteBulkData` with flags 3 (end of file + ZLIB) whose payload is a UE4
+  `FCompressedChunkInfo` stream (`i64` tag, block 131072, sizes, pairs). The
+  inflated PNG for `TSF_BGRA8` stores BGRA bytes as RGBA: skin came out blue
+  until R/B were swapped; normal maps average (127,129,243) after the swap.
+  These characters use layered materials (`*_MaterialMask01`, `*_Detail`,
+  `*_Var`, `*_Shade` channel packs) with no diffuse, so only heads, hair,
+  lashes and decals carry colour.
+
 - **The summary layout is fully gated by three versions** (`LegacyFileVersion`,
   `FileVersionUE4`, `FileVersionUE5`) plus the editor bit
   (`PackageFlags & 0x8000_0000 == 0`). Guessing table strides breaks on real

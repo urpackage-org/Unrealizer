@@ -17,7 +17,7 @@ fn main() {
         .map(|b| b.name.to_ascii_lowercase())
         .collect();
     let find = |n: &str| names.iter().position(|x| x.ends_with(n));
-    println!("bones {:?}", &names);
+    println!("bones {:?}", names);
     let (lt, rt) = (
         find(" l thigh").or(find(" lupperarm")).unwrap(),
         find(" r thigh").or(find(" rupperarm")).unwrap(),

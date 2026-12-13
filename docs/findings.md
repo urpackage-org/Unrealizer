@@ -1607,3 +1607,45 @@ listed only.
   entry after the tagged properties. When the curve structs themselves cannot be read the
   array must still report its length (first `i32` of the payload), or every cinematic
   sequence with facial curves fails with a wild element count further on.
+
+## Unreal II ports: movement, stances & facing fixes (2026-12-12)
+
+- Stock clips moved onto a body by the delta retarget took stock's change
+  from its bladed standing pose (hips +26, shoulders +61 right of the run)
+  and applied it on the body's own standing pose. Unreal II heavy armour and
+  Skaarj stand bladed left, so every moved clip ran 70 degrees off. The
+  standing pose is now turned to stock's facing first: the hips and every
+  bone they hang from by the hip line's difference (Unreal II thighs hang
+  from the root, not the pelvis), the rest by the shoulder line's.
+- Facing for bodies with no forward run: eye bones sit in front of the head
+  (`solve_facing_yaw_from_eyes`); agrees with the run on Kai, fixes Neban
+  and Tosc (both stood a quarter turn sideways).
+- Story bodies with their own bone prefix (`Aida2` over `Aida Pelvis`,
+  `NeBan ROOT` over `NeBan Pelvis`) now become Bip01; a lone chest becomes
+  `Bip01 Spine`, `HeadBase` becomes `Bip01 Head`. Live: Aida twists and
+  aims exactly like Natron. `SetTwistLook` is native; the bone names are
+  xPawn defaults plus hard-coded `Bip01 Spine1` (upper-body blend) and
+  `bip01 Spine`/`Spine2` (de-res lifters).
+- Aim-pitch on heavy/Skaarj only looked inverted in the shoulder-roll
+  metric because they stand bladed the other way; the head moves the same
+  way as stock's. Not a bug.
+- Unreal II keeps its own source clips (`keep_own_clips = keep_source_clips || is_unreal2`), skipping the `0.6–1.65x` stride fallback and stock substitution so held/dodgy clips stay native while `"body turned"` strafes route to `twist_trunk_back` and `"stance turned"` idles route to `turn_whole_clip`. (For `--game ue2` with `--keep-source-clips` off, strides outside `0.6–1.65x` or turned stances still fall back to stock retargeting.)
+- Tools: `verify_ut2004_fx_client.py --walk [--phases ..] [--windows]`
+  (live movement beside stock, POSE log lines), `examples/pawn_facing.rs`
+  (per-clip hip/shoulder facing of a built package), `UNREALIZER_DEBUG_TURN=1`
+  (facing and turn debug from the port).
+
+## Unreal II port: Blender audit gate, rifle stance, energy shaders (2026-12-12)
+
+- **Blender audit** (`scripts/blender_u2_port_audit.py`, all ports via `scripts/u2_blender_audit_all.py`): original .gem and built UT2004 package side by side; rest pose fitted (similarity), per-vertex skin weights compared through nearest vertices, joint bend angles (independent of facing) compared frame by frame on every shared clip, and each key joint turned 40 deg in both rigs to compare the skin that follows. Bone names match on the word after the rig prefix (`Aida L Hand`, `MercHeavy L Hand`, `Bip01 L Hand`). Earlier reported Blender run on the first 28 ports passed within 0.05 mean weight delta and under 2 deg on shared own clips (MercJapMedium extras within 4 deg at the pelvis); full 36-port (`30` `.gem` + `6` U2XMP) verification now runs via `examples/u2_frame_audit.rs`, `scripts/u2_360_inspect.py`, and `scripts/verify_ut2004_fx_client.py --walk`. Spine/neck/head rotate overlaps under 1 are the head, which is a separate gem in the original.
+- **Upper-body smoothing hurt Unreal II**: the automatic zero-phase smoothing softened every Unreal II clip (arms up to 37 deg off the original). Now opt-in only (`smooth_upper_body`).
+- **Stock UT2004 rifle stance is side-on**: in Rifle_Burst/Idle_Rifle stock's shoulder line runs nearly along the gun (left shoulder ~10% of height ahead of the shoulder mid). Unreal II bodies stand 17-50 deg squarer (its engine turned the chest to the aim), so hands put where stock's are cross the arms over the chest. The port now turns the chest (spread over the spine, every frame) until the shoulder line matches stock's before placing the hands (`shoulder_yaw_deg`, `twist_trunk_back`).
+- **`pawn_hands` axes**: X ahead, Y right, Z up (an earlier note had X lateral). In Blender after glTF import UT2004 pawns face -Y.
+- **Unreal II energy fields**: `MattT.utx` shaders `<skin>OpacityFallback` blend the skin where its team mask (`<Skin-no-underscores>_Mask` or `<skin>Mask`) is white, with a panned `OpacityBase` gradient. The heavy Merc woman's helmet dome and front panel are such energy; drawn solid in UT2004 they were a purple blob. The port moves those triangles to a copy of the skin imported `DXT=5 ALPHA=1` (bAlphaTexture) at alpha 110. Plain DXT5 imports do not alpha-blend, which is why other U2 skins (whose alpha is a spec/team mask) draw solid.
+- **Unreal II 360° & 36-port frame-by-frame audit fixes (`u2_frame_audit`: `3,024` clips / `80,696` evaluated frames, `84/84` UT2004 slots across all `36` ports, 2026-12-12)**:
+  - **Story rig bind-pose mismatch (`Aida`, `Hawkins`, `Isaak`, `Neban`)**: `ArmorAnims`/`MercFemAnims` store T-pose delta keys against `Merc*` bind frames. Applying them onto A-posed (`Hawkins`, `Isaak`), 1212-UU (`Aida`), or alien (`Neban`) skeletons twisted shoulders/arms into the chest and shrank `Neban`'s `LProbe01` bone. Keeping `anims = None` preserves each story character's native `.gem` clips and fills missing UT2004 slots via world-space stock retargeting.
+  - **`RunL`/`RunR` `legs turned` short-circuit**: checking `hip_yaw_deg` before `trunk_yaw_deg` in `unfit_for_stock_slot` prevented `twist_trunk_back` from firing on `Skaarj`/`MarineHeavy` strafes when `keep_own_clips` was on; checking trunk yaw first (25° threshold) twists their chests straight forward.
+  - **Female/story `Idle_Rest` turn**: comparing `stance turned` against straight-ahead (`run_f` trunk yaw) with a 45° cutoff keeps forward-facing female/Tosc idles straight instead of rotating them toward `MercFemaleA`'s +50° bladed idle stance.
+  - **Crouch grounding & `DeathR` fill**: adding `Crouch*` to `STOCK_FOOTING_CLIPS` grounds floating/sunken crouches (`Aida`, `Neban`, `Tosc`), and running `fill_core_slots` after the stock-retarget pass fills `DeathR` for `Tosc` from its retargeted death clips.
+  - **Story Biped normalization & `U2_SLOTS` filtering**: normalizing compact `Bip01 L/R <Part>` and `Dummy LFoot`/`Dummy RFoot` names (`Neban`) unlocks shared-bone delta retargeting (`retarget_stock_clip_delta`), preventing coat/leg folding; preferring standing idles (`IdleWait-IdleWait01`, `Listen02_Front`, `CommanderIdle01`, `ToscIdle01`), rejecting crouching/hurt/behind-arms substrings (`duck`, `crouch`, `sit`, `backarms`, `stance02`, `hurt`), and banning ambiguous substring matches on short directional tokens (`WalkL` vs `FastwalkLookBack01`) keeps `Hawkins`, `Kai`, `Neban`, and `Tosc` on standing poses; cross-filling `Specific_1`/`PThrust`/`AssSmack`/`ThroatCut` completes all 84/84 UT2004 slots on Skaarj/Tosc.
+  - **Straight-armed humans, `Tosc` `WalkF` facing & `Kai` seated arms**: using `WalkF` when `RunF` is absent and guarding `solve_facing_yaw_from_eyes` against 180° opposition to `solve_facing_yaw_snap` fixes `Tosc`'s carapace eye-bone flip; routing upright straight-armed humans (`Hawkins`, `Isaak`, `Aida`) through world-space `retarget_stock_clip` avoids subtracting `MercMaleD`'s raised combat idle off hanging arms; clamping `align_vehicle_seat` hands below shoulders, keeping elbow poles downward (`pole[2] <= -4.0`), and extending short `ht` reaches (`< 0.65 * arm_len` -> `0.72 * arm_len`) fixes `Kai`'s short-torso/long-arm `Vehicle_Driving` grip.

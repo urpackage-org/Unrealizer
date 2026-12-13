@@ -1790,7 +1790,7 @@ impl ViewerApp {
                     let mut view_update = crate::prefs::LookUpdate::default();
                     let active_theme = self.prefs.theme;
                     let mut picked_scale: Option<f32> = None;
-                    ui.menu_button("View", |ui| {
+                    crate::viewport::form_menu(ui, "View", |ui| {
                         for a in [Action::FrameAsset, Action::ResetCamera] {
                             self.action_menu_item(ui, a);
                         }
@@ -1851,7 +1851,7 @@ impl ViewerApp {
                         }
                     });
                     let mut apply_ue45 = false;
-                    ui.menu_button("UE4/5", |ui| {
+                    crate::viewport::form_menu(ui, "UE4/5", |ui| {
                         ui.label(
                             RichText::new("Unversioned package settings").color(theme::text_dim()),
                         );
@@ -1860,37 +1860,55 @@ impl ViewerApp {
                             if ui.button("Auto").clicked() {
                                 self.ue_version_input.clear();
                                 apply_ue45 = true;
+                                ui.close_kind(egui::UiKind::Menu);
                             }
                             for preset in ["ut4", "4.18", "4.22", "4.27", "5.1", "5.4"] {
                                 if ui.button(preset).clicked() {
                                     self.ue_version_input = preset.to_string();
                                     apply_ue45 = true;
+                                    ui.close_kind(egui::UiKind::Menu);
                                 }
                             }
                         });
+                        // Enter in any box applies, like the Apply button.
+                        let mut entered = false;
+                        let mut submit = |r: egui::Response, ui: &egui::Ui| {
+                            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                entered = true;
+                            }
+                        };
                         ui.horizontal(|ui| {
-                            ui.label("Custom:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.ue_version_input)
-                                    .desired_width(140.0)
-                                    .hint_text("e.g. 4.18, 5.1, ut4"),
-                            );
+                            let l = ui.label("Custom:");
+                            let r = ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.ue_version_input)
+                                        .desired_width(140.0)
+                                        .hint_text("e.g. 4.18, 5.1, ut4"),
+                                )
+                                .labelled_by(l.id);
+                            submit(r, ui);
                         });
                         ui.horizontal(|ui| {
-                            ui.label("AES key:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.aes_key_input)
-                                    .desired_width(240.0)
-                                    .hint_text("hex or base64 (optional)"),
-                            );
+                            let l = ui.label("AES key:");
+                            let r = ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.aes_key_input)
+                                        .desired_width(240.0)
+                                        .hint_text("hex or base64 (optional)"),
+                                )
+                                .labelled_by(l.id);
+                            submit(r, ui);
                         });
                         ui.horizontal(|ui| {
-                            ui.label(".usmap:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.usmap_path_input)
-                                    .desired_width(210.0)
-                                    .hint_text("path/to/mappings.usmap (optional)"),
-                            );
+                            let l = ui.label(".usmap:");
+                            let r = ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.usmap_path_input)
+                                        .desired_width(210.0)
+                                        .hint_text("path/to/mappings.usmap (optional)"),
+                                )
+                                .labelled_by(l.id);
+                            submit(r, ui);
                             if ui
                                 .add_enabled(!self.file_picker.is_busy(), egui::Button::new("📂"))
                                 .on_hover_text("Browse for a .usmap mappings file")
@@ -1909,7 +1927,7 @@ impl ViewerApp {
                                 ui.close_kind(egui::UiKind::Menu);
                             }
                         });
-                        if ui.button("Apply").clicked() {
+                        if ui.button("Apply").clicked() || entered {
                             apply_ue45 = true;
                             ui.close_kind(egui::UiKind::Menu);
                         }

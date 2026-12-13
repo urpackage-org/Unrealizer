@@ -240,8 +240,8 @@ Everything is still in testing. Here is how much testing each part has had:
 | 3D viewer and Photo mode | In testing | Automated UI tests and regular use. |
 | Character and weapon mixer | In testing | The showcase mixes are rebuilt and checked each release. Other combinations can come out wrong. |
 | UT2004 installs (`mix --install`) | In testing | Automated checks, plus in-game checks on some characters and weapons. |
-| UT2004 character porting | New, in testing | About a dozen characters, checked by automated measurements and in game. Not perfect yet. Not in a release yet: build from source. |
-| Movie mode | New, in testing | A few sample scenes. Not in a release yet: build from source. |
+| UT2004 character porting | New, in testing | About a dozen characters, checked by automated measurements and in game. Not perfect yet. |
+| Movie mode | New, in testing | A few sample scenes. |
 | Map builder, UnrealScript, 3D printing, batch, Blender add-on, MCP server | In testing | Automated tests on sample files. |
 
 ## Install

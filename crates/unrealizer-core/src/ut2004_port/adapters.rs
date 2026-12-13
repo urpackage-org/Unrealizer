@@ -1756,6 +1756,74 @@ pub fn load_ut3_source(
     load_ut3_source_with_head(source_path, mesh_name, None, extra_paths)
 }
 
+fn ut3_trailing_token(name: &str) -> String {
+    name.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(|t| t.trim_end_matches(|c: char| c.is_ascii_digit()).to_string())
+        .rfind(|t| !t.is_empty())
+        .unwrap_or_default()
+}
+
+/// True when a UT3 SkeletalMesh name's trailing suffix looks like a modular
+/// body part (`Arms01`, `Boots02`, `Head01`, `Torso01`...) rather than a full-body mesh.
+fn is_ut3_modular_part_mesh(name: &str) -> bool {
+    const PART_TOKENS: &[&str] = &[
+        "arms",
+        "arm",
+        "boots",
+        "boot",
+        "thighs",
+        "thigh",
+        "torso",
+        "helmet",
+        "halfhelmet",
+        "head",
+        "headunit",
+        "facemask",
+        "goggles",
+        "goggle",
+        "shoulders",
+        "shoulder",
+        "lshopad",
+        "rshopad",
+        "kneepad",
+        "pads",
+        "pad",
+        "neckstump",
+        "chest",
+        "hands",
+        "hand",
+        "legs",
+        "leg",
+        "feet",
+        "foot",
+        "backpack",
+        "visor",
+    ];
+    let last = ut3_trailing_token(name);
+    PART_TOKENS.contains(&last.as_str())
+}
+
+fn pick_default_ut3_body_mesh(meshes: &[String]) -> Option<String> {
+    if let Some(full) = meshes.iter().find(|m| !is_ut3_modular_part_mesh(m)) {
+        return Some(full.clone());
+    }
+    // Custom UT3 characters split only into `*_Torso` + `*_Head` (without limb
+    // parts like Arms/Boots/Thighs) can default cleanly to the `*_Torso` mesh.
+    const LIMB_TOKENS: &[&str] = &[
+        "arms", "arm", "boots", "boot", "thighs", "thigh", "legs", "leg", "hands", "hand",
+    ];
+    let has_limbs = meshes
+        .iter()
+        .any(|m| LIMB_TOKENS.contains(&ut3_trailing_token(m).as_str()));
+    if !has_limbs {
+        if let Some(torso) = meshes.iter().find(|m| ut3_trailing_token(m) == "torso") {
+            return Some(torso.clone());
+        }
+    }
+    None
+}
+
 /// [`load_ut3_source`] plus an optional companion head SkeletalMesh from the same
 /// package (UT3 custom characters split into `*_Torso` + `*_Head` parts, each with
 /// its own material), merged as slot 1 so UT2004 gets `BodySkin` + `FaceSkin`.
@@ -1773,12 +1841,41 @@ pub fn load_ut3_source_with_head(
         .and_then(|s| s.to_str())
         .unwrap_or("UT3Package")
         .to_string();
+    let available_ut3_meshes: Vec<String> = pkg
+        .exports
+        .iter()
+        .filter(|e| export_class_name(&pkg, e).eq_ignore_ascii_case("SkeletalMesh"))
+        .map(|e| e.object_name.clone())
+        .collect();
+    let chosen_mesh: Option<String> = if let Some(m) = mesh_name {
+        Some(m.to_string())
+    } else if !available_ut3_meshes.is_empty() {
+        let picked = pick_default_ut3_body_mesh(&available_ut3_meshes);
+        if picked.is_none() {
+            return Err(ParseError::InvalidData {
+                offset: 0,
+                message: format!(
+                    "{} only contains modular UT3 body-part meshes (e.g. {}), not a single full-body character mesh; pass --asset <Mesh> (with --head <Head>), use a full-body package such as CH_*_Cine.upk, or assemble parts with `unrealizer mix`",
+                    source_path.display(),
+                    available_ut3_meshes
+                        .iter()
+                        .take(4)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            });
+        }
+        picked
+    } else {
+        None
+    };
     let source = CharacterSource::Ue3Package {
         path: source_path.display().to_string(),
         package_name: pkg_stem.clone(),
-        object_name: mesh_name.map(String::from),
+        object_name: chosen_mesh.clone(),
     };
-    let mut closure = load_ue3_closure(source, &pkg, &data, mesh_name)?;
+    let mut closure = load_ue3_closure(source, &pkg, &data, chosen_mesh.as_deref())?;
     let mut notes = Vec::new();
     if let Some(head) = head_name {
         let head_source = CharacterSource::Ue3Package {
@@ -2580,5 +2677,56 @@ mod tests {
         assert_eq!(find_rate(&neban, "WalkF"), Some(51.0));
         assert_eq!(find_rate(&neban, "TurnL"), Some(52.0));
         assert_eq!(find_rate(&neban, "TurnR"), Some(53.0));
+    }
+
+    #[test]
+    fn pick_default_ut3_body_mesh_rejects_modular_part_only_packages() {
+        let modular = vec![
+            "SK_CH_IronG_Male_Arms01".to_string(),
+            "SK_CH_IronG_Male_Boots02".to_string(),
+            "SK_CH_IronG_Male_FaceMask01".to_string(),
+            "SK_CH_IronG_Male_Goggle01".to_string(),
+            "SK_CH_IronG_Male_HalfHelmet01".to_string(),
+            "SK_CH_IronG_Male_Head01".to_string(),
+            "SK_CH_Corrupt_Male_Headunit01".to_string(),
+            "SK_CH_IronG_Male_LShoPad01".to_string(),
+            "SK_CH_IronG_Male_NeckStump01".to_string(),
+            "SK_CH_Krall_Male_KneePad01".to_string(),
+            "SK_CH_IronG_Male_Torso01".to_string(),
+        ];
+        assert_eq!(pick_default_ut3_body_mesh(&modular), None);
+
+        let mixed = vec![
+            "SK_CH_IronG_Male_Arms01".to_string(),
+            "SK_CH_IronG_Male_Goggle01".to_string(),
+            "SK_CH_IronGuard_MaleA".to_string(),
+            "SK_CH_Krall_Crowd_02".to_string(),
+            "SK_CH_XanMk1_MasterMesh".to_string(),
+        ];
+        assert_eq!(
+            pick_default_ut3_body_mesh(&mixed),
+            Some("SK_CH_IronGuard_MaleA".to_string())
+        );
+
+        let master_first = vec![
+            "SK_CH_XanMk1_MasterMesh".to_string(),
+            "SK_CH_XanMk1_Arms01".to_string(),
+        ];
+        assert_eq!(
+            pick_default_ut3_body_mesh(&master_first),
+            Some("SK_CH_XanMk1_MasterMesh".to_string())
+        );
+
+        let torso_head = vec!["Custom_Head".to_string(), "Custom_Torso".to_string()];
+        assert_eq!(
+            pick_default_ut3_body_mesh(&torso_head),
+            Some("Custom_Torso".to_string())
+        );
+
+        let prefix_word = vec!["SK_CH_Foot_Soldier".to_string(), "Armour_Full".to_string()];
+        assert_eq!(
+            pick_default_ut3_body_mesh(&prefix_word),
+            Some("SK_CH_Foot_Soldier".to_string())
+        );
     }
 }

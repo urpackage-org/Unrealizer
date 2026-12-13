@@ -39,6 +39,12 @@ const ERRORS: &[(&str, &str, &str)] = &[
      "Check the spelling, or call it on the object that has it, like Pawn.SomeFunction()."),
     ("unknown member", "That object has no variable or function with this name.",
      "Check the spelling and the object's class. You may need to cast first: MyClass(Obj).Member."),
+    ("unrecognized member", "That object has no variable or function with this name.",
+     "Check the spelling and the object's class. You may need to cast first: MyClass(Obj).Member."),
+    ("unrecognized class", "The compiler couldn't find that class name.",
+     "Check the spelling and make sure the package that defines the class is listed earlier in EditPackages."),
+    ("unknown property", "That class or struct has no property with that name.",
+     "Check the property spelling and its owner class (or defaultproperties block)."),
     ("bad command or expression", "This line isn't a valid statement.",
      "Check for a typo in the first word, or a missing 'local' declaration."),
     ("redefinition", "Something with this name is already declared.",
@@ -309,6 +315,20 @@ mod tests {
             .unwrap()
             .fix
             .contains(';'));
+        assert!(
+            explain_error("Error, Unrecognized member 'Foo' in class 'Actor'")
+                .unwrap()
+                .meaning
+                .contains("variable or function")
+        );
+        assert!(explain_error("Error, Unrecognized class 'BadClass'")
+            .unwrap()
+            .fix
+            .contains("EditPackages"));
+        assert!(explain_error("Error, Unknown property 'BadProp'")
+            .unwrap()
+            .fix
+            .contains("property"));
         assert!(explain_error("something nobody has seen").is_none());
     }
 

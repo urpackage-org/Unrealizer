@@ -147,7 +147,10 @@ pub fn align_rest_pose_to_animations(character: &mut IrCharacter) -> Vec<String>
         let Some(mean) = mean_rotation(&keys) else {
             continue;
         };
-        let near = keys.iter().filter(|k| q_dot(**k, mean).abs() >= NEAR_MEAN).count();
+        let near = keys
+            .iter()
+            .filter(|k| q_dot(**k, mean).abs() >= NEAR_MEAN)
+            .count();
         let delta = q_mul(mean, q_conj(bind));
         let turn = snap_quarter_turn(delta);
         if !is_identity(turn)

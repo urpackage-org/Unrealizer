@@ -458,7 +458,10 @@ pub fn level_slot_materials(
         .exports
         .iter()
         .any(|e| export_class_name(pkg, e) == "SkeletalMesh");
-    let names_material = pkg.imports.iter().any(|i| i.class_name.starts_with("Material"));
+    let names_material = pkg
+        .imports
+        .iter()
+        .any(|i| i.class_name.starts_with("Material"));
     let Some(mesh_path) = game_object_path(&lp.path) else {
         return Vec::new();
     };
@@ -495,8 +498,9 @@ pub fn level_slot_materials(
                 continue;
             };
             let object_path = |p: &Prop| {
-                p.as_object()
-                    .and_then(|o| resolve_object_package_path(&level.package, ObjectRef::from_raw(o)))
+                p.as_object().and_then(|o| {
+                    resolve_object_package_path(&level.package, ObjectRef::from_raw(o))
+                })
             };
             let uses_mesh = props
                 .get("SkeletalMesh")
@@ -1240,7 +1244,9 @@ fn classify_texture_role(param_name: Option<&str>, tex_name: &str) -> TexRole {
         return TexRole::PackedOrm;
     }
     if has_suffix(&["_ao", "_occ", "_occlusion", "_ambientocclusion", "_cavity"])
-        || tex_name.trim_end_matches(|c: char| c.is_ascii_digit()).ends_with("AO")
+        || tex_name
+            .trim_end_matches(|c: char| c.is_ascii_digit())
+            .ends_with("AO")
     {
         return TexRole::Ao;
     }
@@ -1276,7 +1282,10 @@ mod tests {
 
     #[test]
     fn classifies_parameter_and_suffix_texture_roles() {
-        assert_eq!(classify_texture_role(None, "Kid_cloth_color_map_001"), TexRole::Diffuse);
+        assert_eq!(
+            classify_texture_role(None, "Kid_cloth_color_map_001"),
+            TexRole::Diffuse
+        );
         assert_eq!(classify_texture_role(None, "Kid_shoes_Cavity"), TexRole::Ao);
         assert_eq!(classify_texture_role(None, "Kid_MouthAO"), TexRole::Ao);
         assert_eq!(
@@ -1326,14 +1335,23 @@ mod tests {
         );
         assert_eq!(game_object_path("Engine/Content/Maps/Entry.umap"), None);
         assert_eq!(game_object_path("loose.uasset"), None);
-        assert!(contains_ignore_case(b"..\0/Game/Chars/KNIGHT\0..", b"/game/chars/knight"));
-        assert!(!contains_ignore_case(b"/Game/Chars/Knigh", b"/game/chars/knight"));
+        assert!(contains_ignore_case(
+            b"..\0/Game/Chars/KNIGHT\0..",
+            b"/game/chars/knight"
+        ));
+        assert!(!contains_ignore_case(
+            b"/Game/Chars/Knigh",
+            b"/game/chars/knight"
+        ));
     }
 
     #[test]
     fn alternate_emissive_colors_are_not_a_glow() {
         let color = [0.0, 0.5, 1.0, 0.0];
-        let mut one = vec![("EmissiveColor".to_string(), color), ("Tint".to_string(), color)];
+        let mut one = vec![
+            ("EmissiveColor".to_string(), color),
+            ("Tint".to_string(), color),
+        ];
         drop_alternate_emissive_colors(&mut one);
         assert_eq!(one.len(), 2);
         let mut teams = vec![

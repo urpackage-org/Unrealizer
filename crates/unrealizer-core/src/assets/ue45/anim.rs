@@ -193,7 +193,10 @@ const ANIM_PROBE_FILES: usize = 20_000;
 /// Only the start of each file is read: the name table there must name both
 /// the `AnimSequence` class and the skeleton's package. A caller still has to
 /// open a hit to be sure.
-pub fn find_anim_packages(content_root: &std::path::Path, skeleton_path: &str) -> Vec<std::path::PathBuf> {
+pub fn find_anim_packages(
+    content_root: &std::path::Path,
+    skeleton_path: &str,
+) -> Vec<std::path::PathBuf> {
     use std::io::Read;
     let has = |hay: &[u8], needle: &[u8]| {
         hay.windows(needle.len() + 1)
@@ -229,10 +232,7 @@ pub fn find_anim_packages(content_root: &std::path::Path, skeleton_path: &str) -
             let mut head = Vec::new();
             let read = std::fs::File::open(&path)
                 .and_then(|f| f.take(ANIM_PROBE_BYTES).read_to_end(&mut head));
-            if read.is_ok()
-                && has(&head, b"AnimSequence")
-                && has(&head, skeleton_path.as_bytes())
-            {
+            if read.is_ok() && has(&head, b"AnimSequence") && has(&head, skeleton_path.as_bytes()) {
                 hits.push(path);
             }
         }
@@ -2288,7 +2288,8 @@ mod find_anim_tests {
 
     #[test]
     fn finds_only_animations_of_the_skeleton() {
-        let dir = std::env::temp_dir().join(format!("unrealizer-anim-probe-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("unrealizer-anim-probe-{}", std::process::id()));
         let sub = dir.join("Content/Anims");
         std::fs::create_dir_all(&sub).unwrap();
         let file = |name: &str, names: &[&str]| {
@@ -2300,7 +2301,10 @@ mod find_anim_tests {
             std::fs::write(sub.join(name), bytes).unwrap();
         };
         file("Walk.uasset", &["AnimSequence", "/Game/Hero/Hero_Skeleton"]);
-        file("Other.uasset", &["AnimSequence", "/Game/Hero/Hero_Skeleton_Old"]);
+        file(
+            "Other.uasset",
+            &["AnimSequence", "/Game/Hero/Hero_Skeleton_Old"],
+        );
         file("Mesh.uasset", &["SkeletalMesh", "/Game/Hero/Hero_Skeleton"]);
         file("Walk.txt", &["AnimSequence", "/Game/Hero/Hero_Skeleton"]);
         let hits = find_anim_packages(&dir.join("Content"), "/game/hero/hero_skeleton");

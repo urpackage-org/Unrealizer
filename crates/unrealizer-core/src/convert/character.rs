@@ -691,18 +691,19 @@ pub fn load_ue45_content_animations(
 ) -> (Vec<crate::ir::IrAnimSequence>, usize) {
     use crate::assets::ue45::{anim, skeleton::read_skeleton};
     let class_export = |lp: &crate::archive::LoadedPackage, class: &str, name: Option<&str>| {
-        lp.package
-            .exports
-            .iter()
-            .position(|e| {
-                export_class_name(&lp.package, e).eq_ignore_ascii_case(class)
-                    && name.is_none_or(|n| e.object_name.eq_ignore_ascii_case(n))
-            })
+        lp.package.exports.iter().position(|e| {
+            export_class_name(&lp.package, e).eq_ignore_ascii_case(class)
+                && name.is_none_or(|n| e.object_name.eq_ignore_ascii_case(n))
+        })
     };
     let Some(skel_path) = class_export(mesh_pkg, "SkeletalMesh", mesh_name).and_then(|i| {
-        anim::mesh_skeleton_path(&mesh_pkg.package, &mesh_pkg.package.exports[i], &mesh_pkg.data)
-            .ok()
-            .flatten()
+        anim::mesh_skeleton_path(
+            &mesh_pkg.package,
+            &mesh_pkg.package.exports[i],
+            &mesh_pkg.data,
+        )
+        .ok()
+        .flatten()
     }) else {
         return (Vec::new(), 0);
     };

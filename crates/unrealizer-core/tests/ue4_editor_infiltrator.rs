@@ -134,11 +134,19 @@ fn infiltrator_morph_targets_read_for_the_mesh_that_has_them() {
             .count();
         // A brow furrow: a few hundred face vertices, each by under 2 units.
         assert!((50..5000).contains(&moved), "{}: {moved} moved", t.name);
-        let far = t.position_deltas.iter().flatten().fold(0f32, |a, c| a.max(c.abs()));
+        let far = t
+            .position_deltas
+            .iter()
+            .flatten()
+            .fold(0f32, |a, c| a.max(c.abs()));
         assert!(far < 2.0, "{}: {far}", t.name);
     }
     // A mesh package without MorphTarget exports has none.
-    let (pkg, data, i) = open("Infil1/DPW_Robot/Mesh/DPW_Robot_Export.uasset", "SkeletalMesh").unwrap();
+    let (pkg, data, i) = open(
+        "Infil1/DPW_Robot/Mesh/DPW_Robot_Export.uasset",
+        "SkeletalMesh",
+    )
+    .unwrap();
     let m = read_skeletal_mesh(&pkg, &pkg.exports[i], &data, None).unwrap();
     assert!(m.morph_targets.is_empty());
 }

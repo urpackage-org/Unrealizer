@@ -343,7 +343,12 @@ pub fn read_material_info(pkg: &Package, data: &[u8], reference: i32) -> Option<
     // material's graph wires them.
     if chain.len() > 1 && !chain[chain.len() - 1].is_instance {
         let base = reference_of_base(&chain, reference);
-        for channel in [Channel::Diffuse, Channel::Normal, Channel::Emissive, Channel::Opacity] {
+        for channel in [
+            Channel::Diffuse,
+            Channel::Normal,
+            Channel::Emissive,
+            Channel::Opacity,
+        ] {
             let wired = channel_param_names(pkg, data, base, channel);
             for info in chain.iter_mut().filter(|i| i.is_instance) {
                 let slot = match channel {
@@ -375,9 +380,14 @@ fn reference_of_base(chain: &[Ue3MaterialInfo], reference: i32) -> i32 {
         .unwrap_or(reference)
 }
 
-/// Names of the texture parameters wired into `channel` of base material
-/// `reference`, in graph order.
-fn channel_param_names(pkg: &Package, data: &[u8], reference: i32, channel: Channel) -> Vec<String> {
+/// Name of the texture parameter base material `reference` samples for
+/// `channel` (none when that sample is not a parameter).
+fn channel_param_names(
+    pkg: &Package,
+    data: &[u8],
+    reference: i32,
+    channel: Channel,
+) -> Vec<String> {
     let Some(tags) = export_bytes(pkg, data, reference)
         .and_then(|b| b.get(net_index_len(pkg)..))
         .and_then(|b| tagged(pkg, b))
@@ -392,10 +402,16 @@ fn channel_param_names(pkg: &Package, data: &[u8], reference: i32, channel: Chan
             }
         }
     }
+    // Only the sample the base material itself takes for the channel: an
+    // instance that overrides another parameter of the input (a colour mask)
+    // keeps the parent's skin.
+    let chosen = pick_channel_sample(&samples, channel, |t| channel.looks_like(pkg, t));
     samples
         .into_iter()
+        .find(|(_, tex)| Some(*tex) == chosen)
         .map(|(name, _)| name)
         .filter(|n| !n.is_empty())
+        .into_iter()
         .collect()
 }
 
@@ -636,7 +652,9 @@ fn base_material(pkg: &Package, data: &[u8], reference: i32, depth: usize) -> Op
     if depth > MAX_DEPTH {
         return None;
     }
-    let export = pkg.exports.get(usize::try_from(reference).ok()?.checked_sub(1)?)?;
+    let export = pkg
+        .exports
+        .get(usize::try_from(reference).ok()?.checked_sub(1)?)?;
     if export_class_name(pkg, export).eq_ignore_ascii_case("Material") {
         return Some(reference);
     }
@@ -976,17 +994,30 @@ mod tests {
     fn channel_sample_prefers_the_one_named_for_the_channel() {
         let samples = vec![("C".to_string(), 7), ("D".to_string(), 8)];
         // Neither texture is named like a diffuse map: the parameter name decides.
-        assert_eq!(pick_channel_sample(&samples, Channel::Diffuse, |_| false), Some(8));
+        assert_eq!(
+            pick_channel_sample(&samples, Channel::Diffuse, |_| false),
+            Some(8)
+        );
         // A texture named for the channel wins over parameter names.
-        assert_eq!(pick_channel_sample(&samples, Channel::Diffuse, |t| t == 7), Some(7));
+        assert_eq!(
+            pick_channel_sample(&samples, Channel::Diffuse, |t| t == 7),
+            Some(7)
+        );
         // Nothing to go by: graph order.
-        assert_eq!(pick_channel_sample(&samples, Channel::Normal, |_| false), Some(7));
+        assert_eq!(
+            pick_channel_sample(&samples, Channel::Normal, |_| false),
+            Some(7)
+        );
         assert_eq!(pick_channel_sample(&[], Channel::Normal, |_| true), None);
     }
 
     #[test]
     fn instance_parameter_follows_the_base_material_wiring() {
-        let params = vec![("C".to_string(), 7), ("D".to_string(), 8), ("N".to_string(), 9)];
+        let params = vec![
+            ("C".to_string(), 7),
+            ("D".to_string(), 8),
+            ("N".to_string(), 9),
+        ];
         // The base material's normal input samples parameter "N".
         assert_eq!(pick_wired_param(&params, &["n".to_string()]), Some(9));
         // Graph order wins when several parameters feed one input.

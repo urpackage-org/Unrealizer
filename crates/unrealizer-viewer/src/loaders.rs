@@ -1700,7 +1700,8 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
 pub fn load(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<ViewMesh> {
     match extension(path).as_str() {
         "gltf" | "glb" => load_gltf(path),
-        "3d" | "mac" => load_vertex_mesh(path, None),
+        "3d" => load_vertex_mesh(path, None),
+        "mac" => load_vertex_mesh(path, object.map(|o| o.name.as_str())),
         "psk" | "psa" => load_psk(path),
         "gem" => load_golem(path, object.map(|o| o.name.as_str())),
         _ if ue1::unreal_resource::is_unreal_resource_path(path) => {
@@ -3370,6 +3371,40 @@ mod tests {
         assert_eq!(view.bones.len(), 1);
         assert_eq!(view.kind, AssetKind::Character);
         assert!(lone_error.contains("Solo.psk"), "{lone_error}");
+    }
+
+    #[test]
+    fn an_import_script_opens_the_mesh_named() {
+        let dir = std::env::temp_dir().join(format!("unrealizer-mac-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // One triangle, three vertices, one frame.
+        let mut data = vec![0u8; 48];
+        data[0] = 1;
+        data[2] = 3;
+        data.extend_from_slice(&[0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0]);
+        let mut anim = vec![1, 0, 12, 0];
+        anim.extend_from_slice(&[8, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0x40, 0]);
+        for name in ["vase", "lamp"] {
+            std::fs::write(dir.join(format!("{name}_d.3d")), &data).unwrap();
+            std::fs::write(dir.join(format!("{name}_a.3d")), &anim).unwrap();
+            std::fs::write(
+                dir.join(format!("{name}.mac")),
+                format!("MESH IMPORT MESH={name}1 ANIVFILE={name}_a.3d DATAFILE={name}_d.3d\n"),
+            )
+            .unwrap();
+        }
+        let all = dir.join("all.mac");
+        std::fs::write(&all, "MACRO PLAY FILE=vase.mac\nMACRO PLAY FILE=lamp.mac\n").unwrap();
+
+        let entry = |name: &str| PackageEntry {
+            name: name.into(),
+            class: "Mesh".into(),
+        };
+        assert_eq!(load(&all, Some(&entry("lamp1"))).unwrap().name, "lamp1");
+        let err = format!("{:#}", load(&all, None).unwrap_err());
+        assert!(err.contains("vase.mac") && err.contains("lamp1"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

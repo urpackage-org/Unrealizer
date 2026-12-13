@@ -166,13 +166,13 @@ impl Viewport {
                     out.commit = true;
                 }
 
-                ui.menu_button(format!("☀ {:.0}%", p.exposure * 100.0), |ui| {
+                form_menu(ui, format!("☀ {:.0}%", p.exposure * 100.0), |ui| {
                     ui.set_min_width(220.0);
                     let sub = p.draw_look_controls(ui, p.theme);
                     out.changed |= sub.changed;
                     out.commit |= sub.commit;
                 })
-                .response
+                .0
                 .on_hover_text("Adjust model lighting and brightness");
             }
 
@@ -366,6 +366,23 @@ impl Viewport {
 pub(crate) fn name_combo(response: &egui::Response, name: &str) {
     name_widget(response, egui::Role::ComboBox, name);
     response.clone().on_hover_text(name);
+}
+
+/// A drop-down menu that holds text boxes, sliders or colour pickers.
+/// egui closes a menu on any click inside it, which made the AES key box
+/// impossible to type in. This one only closes on a click outside, on Esc,
+/// or when an item calls `ui.close()`.
+pub fn form_menu<'a, R>(
+    ui: &mut egui::Ui,
+    title: impl egui::IntoAtoms<'a>,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> (egui::Response, Option<egui::InnerResponse<R>>) {
+    egui::containers::menu::MenuButton::new(title)
+        .config(
+            egui::containers::menu::MenuConfig::new()
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+        )
+        .ui(ui, add_contents)
 }
 
 /// Give a widget without a visible label a name for screen readers and

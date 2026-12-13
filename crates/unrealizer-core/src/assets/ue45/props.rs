@@ -388,9 +388,16 @@ fn read_tagged_at(r: &mut BinaryReader, ctx: &Ctx, depth: usize) -> Result<Props
         let value = if matches!(&ty, PropType::Simple(s) if s == "BoolProperty") {
             Prop::Bool(bool_value)
         } else {
-            let mut sub = BinaryReader::new(r.read_bytes(size as usize)?);
-            read_value(&mut sub, ctx, &ty, Mode::Tagged(size as usize), depth + 1)
-                .unwrap_or(Prop::Opaque)
+            let bytes = r.read_bytes(size as usize)?;
+            let mut sub = BinaryReader::new(bytes);
+            read_value(&mut sub, ctx, &ty, Mode::Tagged(size as usize), depth + 1).unwrap_or_else(
+                |_| match name.as_str() {
+                    // Animation curve ids follow the properties, one per
+                    // curve: the count must survive unread curves.
+                    "FloatCurves" => unread_array(&ty, bytes),
+                    _ => Prop::Opaque,
+                },
+            )
         };
         r.seek(start + size as u64);
         props.0.push((name, value));
@@ -867,6 +874,19 @@ pub fn skip_object_guid(r: &mut BinaryReader) -> Result<()> {
     Ok(())
 }
 
+/// An array whose elements could not be read, kept at its length: one
+/// opaque value each.
+fn unread_array(ty: &PropType, bytes: &[u8]) -> Prop {
+    let count = bytes
+        .get(..4)
+        .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .filter(|&n| n > 0 && n as usize <= bytes.len());
+    match (ty, count) {
+        (PropType::Array(_), Some(n)) => Prop::Array((0..n).map(|_| Prop::Opaque).collect()),
+        _ => Prop::Opaque,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -875,6 +895,24 @@ mod tests {
     use crate::package::{
         EngineGeneration, NameTableEntry, Package, PackageHeader, PACKAGE_FILE_TAG,
     };
+
+    #[test]
+    fn unread_array_keeps_its_length() {
+        let array = PropType::Array(Box::new(PropType::Simple("StructProperty".into())));
+        let mut bytes = 3i32.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&[0xAA; 20]);
+        match unread_array(&array, &bytes) {
+            Prop::Array(items) => assert_eq!(items.len(), 3),
+            _ => panic!("length lost"),
+        }
+        // A count the payload cannot hold, or another type, stays opaque.
+        assert!(matches!(
+            unread_array(&array, &99i32.to_le_bytes()),
+            Prop::Opaque
+        ));
+        let simple = PropType::Simple("IntProperty".into());
+        assert!(matches!(unread_array(&simple, &bytes), Prop::Opaque));
+    }
 
     fn test_pkg(names: &[&str], file_ver_ue4: i32) -> Package {
         Package {

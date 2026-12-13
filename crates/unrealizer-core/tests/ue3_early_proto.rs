@@ -57,3 +57,22 @@ fn early_ue3_skeletal_meshes_read_with_textures() {
         );
     }
 }
+
+#[test]
+fn early_ue3_head_stands_up_through_the_body_placement() {
+    // The head shares the body's skeleton but stores no `RotOrigin`; the
+    // engine draws it as a child of the body, so it takes the body's.
+    let (Some(body), Some(head), Some(pack)) = (
+        closure("ue3-v180/mesh-3"),
+        closure("ue3-v180/mesh-4"),
+        closure("ue3-v180/mesh-5"),
+    ) else {
+        return;
+    };
+    let body = body.character.mesh.legacy_placement.unwrap();
+    assert!(body.upright_rotator().is_some());
+    assert_eq!(head.character.mesh.legacy_placement, Some(body));
+    // An attachment on its own skeleton, alone in its package, keeps its own.
+    let pack = pack.character.mesh.legacy_placement.unwrap();
+    assert_eq!(pack.upright_rotator(), None);
+}

@@ -1546,3 +1546,64 @@ listed only.
 - **Flat (type 1) triangles**: the 1997 source comments the type "draw it black and flat-shaded" yet the renderer ignores it. The modeller's note says the texture byte is a palette index, but that palette is not in the 1995 demo container, and in the 1996 gun models the byte just counts up per triangle. No colour can be read from the file, so flat triangles stay plain.
 - **Cyan fill**: 1995 Unreal Resource skins fill the space between UV islands with palette indices 240..=245. Masked slots clear them; opaque slots now pad them with the nearest skin texel (`pad_fill`), which removes the cyan specks at island edges.
 - **A data/anim pair that cannot load**: one pickup script imports a data file with 137 vertices and an anim file with 110 vertices per frame (and short of its own header by 80 bytes). The packaged mesh of the same name has 108 vertices: the anim file belongs to a newer model than the data file. The error is correct.
+
+## UE3/UE4 character gaps: rest pose, instance parameters, level materials, morphs (2026-12-12)
+
+- Early UE3 (package v180..=183) heads are separate meshes on the body's full skeleton with a
+  zero `RotOrigin`; the engine attaches them to the body component, so they inherit the body's
+  placement. A mesh with no tilt of its own takes the placement of the same-package mesh that
+  has the identical bone list. A three-bone attachment in its own package (a backpack) has no
+  such partner and no script in the tree says where it mounts; it is left as stored.
+- A part skinned to a few bones of a full-body skeleton (head, boots) must be framed by its
+  vertices: bone positions triple the bounds and the part ends up a dot in the frame. The viewer
+  uses vertex-only bounds when the geometry spans less than half the vertices+bones extent.
+- Some cooked UE3 characters store the reference pose lying on the back: the first skinned child
+  of the root (hips) sits a quarter turn from where every animation puts it (333 of 333
+  animations agree within 60 degrees of their mean; IK helper roots carry no skin and do not
+  move). The loader turns such a bone by the nearest whole quarter turn when the mean animated
+  start rotation is within 30 degrees of it and at least 75% of the animations start near the
+  mean, then re-binds the vertices. Stock UT3 characters are untouched (their bind already
+  matches their animations).
+- UE3 `MaterialInstanceConstant` texture parameters may be one letter (`D`, `C`, `N`, `S`, `T`,
+  `TM`, `SP`, `O`). Names alone cannot place them; the base `Material` can: walk each input
+  (`DiffuseColor`, `Normal`, `OpacityMask`/`Opacity`) to the `TextureSampleParameter*`
+  expressions it reaches and match the instance's parameter names against those. An input may
+  reach several samples (`DiffuseColor` reaches the colour mask `C` before the skin `D`): prefer
+  the sample whose texture is named for the channel, then the parameter named for it (`D`,
+  `Diffuse`), then graph order.
+- An opacity parameter nobody set keeps its default, the engine's `WireframeTexture`. Cooked
+  packages carry their own copy of it (an export, not an import), so it must be recognised by
+  name; used as an opacity map it erases the whole head.
+- UT3 cinematic and decoration characters are ordinary packages (`CH_*_Cine`, `CH_MiningBot`,
+  `LT_Deco`), not map-only. The cinematic female has no AnimSet in her own package; maps that
+  use her carry one, and opening the mesh from such a map attaches its sequences.
+- Uncooked UE4 `MorphTarget` (file version < 4.20 layout): tagged properties (`BaseSkelMesh`),
+  the object GUID flag, two strip-flag bytes, `i32` LOD count, then per LOD
+  `TArray<FMorphTargetDelta>` (position delta `FVector`, tangent-Z delta `FVector`, or 4 packed
+  bytes before file version 348, `u32` render-vertex index) and `i32` base vertex count. Morph
+  targets are separate exports of the mesh package, linked by `BaseSkelMesh`.
+- Uncooked UE4 animations live anywhere under `Content`; the link is the `Skeleton` import.
+  Scanning the first 256 KiB of each `.uasset` for the NUL-terminated class name `AnimSequence`
+  and the skeleton's package path finds them without parsing (126 of them for one skeleton).
+  Convert and render bake the first eight; `--anim` names others.
+- Cooked UE4 cinematic meshes can name no material at all (import table: skeleton and physics
+  asset only). The level holds them: `SkeletalMeshComponent.OverrideMaterials`, one entry per
+  slot. For such a mesh the CLI searches the archive's `.umap` files (raw byte search for the
+  mesh's `/Game/...` path first, then a parse of the matching level; levels over 512 MiB and
+  anything past 2 GiB in total are skipped).
+- A cooked package file can carry a suffix its object does not (`<Name>_2.uasset` holding the
+  export `<Name>`, imported by others as `.../<Name>`). When a package path is missing, a file
+  beside it named `<Name>_*` that holds an export called `<Name>` is the one.
+- A UE4 base material with several emissive colour parameters ("Red Emissive Color", "Blue
+  Emissive Color") picks one at run time through a mask; applying either as a constant glow
+  paints the whole character. With more than one such parameter none is used.
+- Texture names: `*_color_map_NNN` is a base colour, `*_Cavity` and `*AO` (no underscore) are
+  occlusion; none of them may win the "first unnamed texture" diffuse guess.
+- Layered UE4 materials (`MatLayerBlend_*` function calls blended by `*_MaterialMask01`
+  channels) have no base-colour texture: their packages import only normal maps and masks, and
+  the colours are constants inside the layer functions. Such slots export untextured; that is
+  what the files hold.
+- UE4 animations saved before file version 4.13 store one 2-byte curve id per `FloatCurves`
+  entry after the tagged properties. When the curve structs themselves cannot be read the
+  array must still report its length (first `i32` of the payload), or every cinematic
+  sequence with facial curves fails with a wild element count further on.

@@ -14,6 +14,11 @@ Current status of the ICM development stages. Every push and PR runs
 - **Viewer `View > UI Scale` cutoff fix (`urpackage-org/Unrealizer#122`)**:
   - Moved `Shading`, `Backdrop`, and `Model Lighting` into fold-out submenus inside `View`, wrapped drop-down bodies in height-capped `ScrollArea`s (`unrealizer-viewer/src/app.rs`, `app_actions.rs`), and moved the custom backdrop color picker into a `Custom backdrop…` submenu with pointer-release commit (`prefs.rs`).
   - Added click-through `journeys.rs` regression coverage at `200%` and `250%` UI Scale on `1280×720` (`view_menu_submenus_stay_inside_window_at_high_ui_scale`, all 17 journeys passing).
+- **Released `v0.3.26` & Canon Sync**:
+  - Public PR: `urpackage-org/Unrealizer#124` (`a5718d6`), all 5 CI/Security checks green on Ubuntu + Windows.
+  - Tag & Assets: `v0.3.26` published with all 4 release artifacts at `https://github.com/urpackage-org/Unrealizer/releases/tag/v0.3.26` (`release.yml` `#49140168894`).
+  - Issue closed: `urpackage-org/Unrealizer#122` replied (`urpackage`) and closed (`completed`).
+  - Nexus `unreal_canon` sync: `docs/findings.md` reviewed by Claude `opus` (`submit-with-note`), written to `.canon_sync/v0326-write` (`sha256 97a3af58`), `ask_canon.sh` probe rank `#1` (`d=0.346`).
 
 ## Full Functionality Audit & `v0.3.25` Release (2026-12-13)
 

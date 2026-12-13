@@ -551,16 +551,25 @@ pub struct ViewerApp {
     file_picker: crate::file_dialog::FilePicker,
     toasts: Vec<Toast>,
     pub(super) unread_log_alerts: usize,
+    /// The startup window has been sized for the UI scale.
+    window_fitted: bool,
+    /// The saved UI scale has been applied (first frame).
+    startup_scaled: bool,
+    /// The scale applied on the first frame.
+    startup_zoom: f32,
+    /// Monitor size in screen pixels, read on the first frame.
+    monitor_px: Option<egui::Vec2>,
 }
 
 impl ViewerApp {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> Self {
         let mut prefs = ViewerPrefs::load();
         theme::apply(&cc.egui_ctx, prefs.theme);
-        // Disable egui's unclamped built-in Ctrl+Plus/Minus zoom so Text Size
+        // Disable egui's unclamped built-in Ctrl+Plus/Minus zoom so UI Scale
         // stays clamped and persisted through `ViewerPrefs::ui_scale`.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        cc.egui_ctx.set_zoom_factor(prefs.ui_scale);
+        // The saved scale is applied on the first frame, once the monitor
+        // is known (see `apply_auto_ui_scale`).
         let (tx, rx) = mpsc::channel();
         let (bridge_open_tx, bridge_open_rx) = mpsc::channel();
         let (bridge_mat_tx, bridge_mat_rx) = mpsc::channel();
@@ -665,6 +674,10 @@ impl ViewerApp {
             file_picker: crate::file_dialog::FilePicker::default(),
             toasts: Vec::new(),
             unread_log_alerts: 0,
+            window_fitted: false,
+            startup_scaled: false,
+            startup_zoom: 1.0,
+            monitor_px: None,
         };
         app.log(LogLevel::Info, "Unrealizer viewer ready".into());
         if crate::gpu_guard::is_fallback_session() {
@@ -749,11 +762,93 @@ impl ViewerApp {
         }
     }
 
+    /// Set a fixed interface scale (1.0 = 100%) and save it. Turns Auto off.
     pub fn set_ui_scale(&mut self, ctx: &egui::Context, scale: f32) {
         let clamped = scale.clamp(crate::prefs::MIN_UI_SCALE, crate::prefs::MAX_UI_SCALE);
         self.prefs.ui_scale = (clamped * 100.0).round() / 100.0;
-        ctx.set_zoom_factor(self.prefs.ui_scale);
+        self.prefs.ui_scale_auto = false;
+        if self.startup_scaled {
+            ctx.set_zoom_factor(self.prefs.ui_scale);
+        }
         self.prefs.save();
+    }
+
+    /// Let the screen pick the interface scale (see [`crate::prefs::auto_ui_scale`]).
+    pub fn set_ui_scale_auto(&mut self, ctx: &egui::Context) {
+        self.prefs.ui_scale_auto = true;
+        self.prefs.save();
+        if self.startup_scaled {
+            ctx.set_zoom_factor(self.auto_ui_scale(ctx));
+        }
+    }
+
+    /// The scale Auto would use on the current screen.
+    pub(super) fn auto_ui_scale(&self, ctx: &egui::Context) -> f32 {
+        let native = ctx.native_pixels_per_point().unwrap_or(1.0);
+        crate::prefs::auto_ui_scale(native, self.monitor_px.map(|m| m.y))
+    }
+
+    /// Apply the saved scale once the monitor is known. egui reports the
+    /// monitor in points at a scale that lags a frame behind, so its pixel
+    /// height is read once, on the first frame, while the scale is still 1.
+    fn apply_auto_ui_scale(&mut self, ctx: &egui::Context) {
+        if !self.startup_scaled {
+            let (native, monitor) = ctx.input(|i| {
+                (
+                    i.viewport().native_pixels_per_point,
+                    i.viewport().monitor_size,
+                )
+            });
+            if let (Some(native), Some(monitor)) = (native, monitor) {
+                self.monitor_px = Some(monitor * native);
+            } else if ctx.cumulative_frame_nr() < 3 {
+                // Give the window a moment to report its monitor.
+                return;
+            }
+            self.startup_scaled = true;
+            let want = if self.prefs.ui_scale_auto {
+                self.auto_ui_scale(ctx)
+            } else {
+                self.prefs.ui_scale
+            };
+            self.startup_zoom = want;
+            ctx.set_zoom_factor(want);
+        }
+        self.fit_startup_window(ctx);
+    }
+
+    /// The window opens at 1440x900 screen pixels. At 200% that leaves room
+    /// for only half the layout, so once the scale is in effect, grow the
+    /// window to the same size in scaled points, kept inside the monitor.
+    fn fit_startup_window(&mut self, ctx: &egui::Context) {
+        if self.window_fitted || !self.startup_scaled {
+            return;
+        }
+        // `set_zoom_factor` takes effect next frame, so use what was asked for.
+        let zoom = self.startup_zoom;
+        let (ppp, native) =
+            ctx.input(|i| (i.pixels_per_point, i.viewport().native_pixels_per_point));
+        let (Some(native), Some(monitor_px)) = (native, self.monitor_px) else {
+            self.window_fitted = true;
+            return;
+        };
+        if (zoom - 1.0).abs() < 0.005 {
+            self.window_fitted = true;
+            return;
+        }
+        // Wait until a frame is drawn at the new scale.
+        if (ppp - native * zoom).abs() > 0.01 {
+            return;
+        }
+        self.window_fitted = true;
+        let monitor = monitor_px / (native * zoom);
+        let size = egui::vec2(
+            1440.0_f32.min(monitor.x * 0.92),
+            900.0_f32.min(monitor.y * 0.88),
+        );
+        let min = egui::vec2(900.0_f32.min(size.x), 560.0_f32.min(size.y));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
     }
 
     pub(super) fn open_file_dialog(&mut self, ctx: &egui::Context) {
@@ -1785,7 +1880,8 @@ impl ViewerApp {
                     let mut view_update = crate::prefs::LookUpdate::default();
                     let active_theme = self.prefs.theme;
                     let mut picked_scale: Option<f32> = None;
-                    ui.menu_button("View", |ui| {
+                    let mut picked_auto = false;
+                    crate::viewport::form_menu(ui, "View", |ui| {
                         for a in [Action::FrameAsset, Action::ResetCamera] {
                             self.action_menu_item(ui, a);
                         }
@@ -1804,22 +1900,43 @@ impl ViewerApp {
                         view_update.changed |= sub.changed;
                         view_update.commit |= sub.commit;
                         ui.separator();
-                        ui.menu_button(
-                            format!("Text Size ({:.0}%)", self.prefs.ui_scale * 100.0),
-                            |ui| {
-                                for &(label, scale) in crate::prefs::UI_SCALE_PRESETS {
-                                    let active = (self.prefs.ui_scale - scale).abs() < 0.03;
-                                    if ui.selectable_label(active, label).clicked() {
-                                        picked_scale = Some(scale);
-                                        ui.close();
-                                    }
+                        let now = ui.ctx().zoom_factor();
+                        let title = if self.prefs.ui_scale_auto {
+                            format!("UI Scale (Auto, {:.0}%)", now * 100.0)
+                        } else {
+                            format!("UI Scale ({:.0}%)", now * 100.0)
+                        };
+                        ui.menu_button(title, |ui| {
+                            let auto_pct = self.auto_ui_scale(ui.ctx()) * 100.0;
+                            if ui
+                                .selectable_label(
+                                    self.prefs.ui_scale_auto,
+                                    format!("Auto ({auto_pct:.0}%)"),
+                                )
+                                .on_hover_text(
+                                    "Match the screen: larger on 1440p and 4K monitors \
+                                         when the system doesn't scale apps itself",
+                                )
+                                .clicked()
+                            {
+                                picked_auto = true;
+                                ui.close();
+                            }
+                            ui.separator();
+                            for &scale in crate::prefs::UI_SCALE_PRESETS {
+                                let active = !self.prefs.ui_scale_auto
+                                    && (self.prefs.ui_scale - scale).abs() < 0.005;
+                                let label = format!("{:.0}%", scale * 100.0);
+                                if ui.selectable_label(active, label).clicked() {
+                                    picked_scale = Some(scale);
+                                    ui.close();
                                 }
-                                ui.separator();
-                                for a in [Action::ZoomIn, Action::ZoomOut, Action::ZoomReset] {
-                                    self.action_menu_item(ui, a);
-                                }
-                            },
-                        );
+                            }
+                            ui.separator();
+                            for a in [Action::ZoomIn, Action::ZoomOut, Action::ZoomReset] {
+                                self.action_menu_item(ui, a);
+                            }
+                        });
                         ui.separator();
                         for a in [
                             Action::ToggleGrid,
@@ -1832,6 +1949,10 @@ impl ViewerApp {
                     if let Some(scale) = picked_scale {
                         let ctx = ui.ctx().clone();
                         self.set_ui_scale(&ctx, scale);
+                    }
+                    if picked_auto {
+                        let ctx = ui.ctx().clone();
+                        self.set_ui_scale_auto(&ctx);
                     }
                     if view_update.changed {
                         self.prefs.apply_to_options(&mut self.viewport.options);
@@ -1846,7 +1967,7 @@ impl ViewerApp {
                         }
                     });
                     let mut apply_ue45 = false;
-                    ui.menu_button("UE4/5", |ui| {
+                    crate::viewport::form_menu(ui, "UE4/5", |ui| {
                         ui.label(
                             RichText::new("Unversioned package settings").color(theme::text_dim()),
                         );
@@ -1855,37 +1976,55 @@ impl ViewerApp {
                             if ui.button("Auto").clicked() {
                                 self.ue_version_input.clear();
                                 apply_ue45 = true;
+                                ui.close_kind(egui::UiKind::Menu);
                             }
                             for preset in ["ut4", "4.18", "4.22", "4.27", "5.1", "5.4"] {
                                 if ui.button(preset).clicked() {
                                     self.ue_version_input = preset.to_string();
                                     apply_ue45 = true;
+                                    ui.close_kind(egui::UiKind::Menu);
                                 }
                             }
                         });
+                        // Enter in any box applies, like the Apply button.
+                        let mut entered = false;
+                        let mut submit = |r: egui::Response, ui: &egui::Ui| {
+                            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                entered = true;
+                            }
+                        };
                         ui.horizontal(|ui| {
-                            ui.label("Custom:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.ue_version_input)
-                                    .desired_width(140.0)
-                                    .hint_text("e.g. 4.18, 5.1, ut4"),
-                            );
+                            let l = ui.label("Custom:");
+                            let r = ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.ue_version_input)
+                                        .desired_width(140.0)
+                                        .hint_text("e.g. 4.18, 5.1, ut4"),
+                                )
+                                .labelled_by(l.id);
+                            submit(r, ui);
                         });
                         ui.horizontal(|ui| {
-                            ui.label("AES key:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.aes_key_input)
-                                    .desired_width(240.0)
-                                    .hint_text("hex or base64 (optional)"),
-                            );
+                            let l = ui.label("AES key:");
+                            let r = ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.aes_key_input)
+                                        .desired_width(240.0)
+                                        .hint_text("hex or base64 (optional)"),
+                                )
+                                .labelled_by(l.id);
+                            submit(r, ui);
                         });
                         ui.horizontal(|ui| {
-                            ui.label(".usmap:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.usmap_path_input)
-                                    .desired_width(210.0)
-                                    .hint_text("path/to/mappings.usmap (optional)"),
-                            );
+                            let l = ui.label(".usmap:");
+                            let r = ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.usmap_path_input)
+                                        .desired_width(210.0)
+                                        .hint_text("path/to/mappings.usmap (optional)"),
+                                )
+                                .labelled_by(l.id);
+                            submit(r, ui);
                             if ui
                                 .add_enabled(!self.file_picker.is_busy(), egui::Button::new("📂"))
                                 .on_hover_text("Browse for a .usmap mappings file")
@@ -1904,7 +2043,7 @@ impl ViewerApp {
                                 ui.close_kind(egui::UiKind::Menu);
                             }
                         });
-                        if ui.button("Apply").clicked() {
+                        if ui.button("Apply").clicked() || entered {
                             apply_ue45 = true;
                             ui.close_kind(egui::UiKind::Menu);
                         }
@@ -3956,6 +4095,7 @@ impl eframe::App for ViewerApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.apply_auto_ui_scale(&ctx);
         if let Some(n) = self.smoke_frames {
             ctx.request_repaint();
             if self.viewport.rendered_frames() >= n {

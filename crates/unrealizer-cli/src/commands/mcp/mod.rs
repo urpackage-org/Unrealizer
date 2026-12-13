@@ -44,7 +44,7 @@ pub struct McpArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum McpAction {
-    /// Print or safely install MCP configuration for Claude Desktop, Claude Code, Cursor, VS Code, or Antigravity
+    /// Print or safely install MCP configuration for Claude Desktop, Claude Code, Cursor, VS Code, Antigravity, opencode, Qoder or Jan
     Setup(setup::McpSetupArgs),
 }
 

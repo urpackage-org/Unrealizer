@@ -217,11 +217,11 @@ impl ViewerApp {
                 self.prefs.save();
             }
             Action::ZoomIn => {
-                let next = (self.prefs.ui_scale + 0.10).min(crate::prefs::MAX_UI_SCALE);
+                let next = crate::prefs::step_ui_scale(ctx.zoom_factor(), 1);
                 self.set_ui_scale(ctx, next);
             }
             Action::ZoomOut => {
-                let next = (self.prefs.ui_scale - 0.10).max(crate::prefs::MIN_UI_SCALE);
+                let next = crate::prefs::step_ui_scale(ctx.zoom_factor(), -1);
                 self.set_ui_scale(ctx, next);
             }
             Action::ZoomReset => {

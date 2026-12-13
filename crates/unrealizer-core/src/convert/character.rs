@@ -153,7 +153,8 @@ pub fn load_ue3_closure(
         .ok_or_else(|| crate::error::ParseError::MissingExport {
             name: mesh_name.unwrap_or("SkeletalMesh").into(),
         })?;
-    let mesh = ue3::read_skeletal_mesh_export(pkg, export, data)?;
+    let mut mesh = ue3::read_skeletal_mesh_export(pkg, export, data)?;
+    inherit_body_placement(pkg, data, export, &mut mesh);
     let mut character = IrCharacter::new(mesh.name.clone());
     character.skeleton = mesh.skeleton.clone();
     character.mesh = mesh;
@@ -193,6 +194,13 @@ pub fn load_ue3_closure(
             status: format!("resolved ({} sequences)", sequences.len()),
         });
         closure.character.animations.extend(sequences);
+    }
+    let turned = super::rest_pose::align_rest_pose_to_animations(&mut closure.character);
+    if !turned.is_empty() {
+        closure.report.preserve(format!(
+            "reference pose turned to stand like the animations: {}",
+            turned.join(", ")
+        ));
     }
     let sockets = &closure.character.mesh.sockets;
     if !sockets.is_empty() {
@@ -321,6 +329,49 @@ pub fn load_ue3_closure(
         closure.textures.push(resolved);
     }
     Ok(closure)
+}
+
+/// An early UE3 attachment mesh on the body's skeleton (a separate head)
+/// stores no `RotOrigin` of its own: the engine draws it as a child of the
+/// body component, so it stands up through the body's. Take the placement of
+/// a mesh in the same package that has the same bones.
+fn inherit_body_placement(
+    pkg: &Package,
+    data: &[u8],
+    export: &crate::package::ExportEntry,
+    mesh: &mut crate::ir::IrSkeletalMesh,
+) {
+    if !pkg.header.is_early_ue3_proto()
+        || mesh
+            .legacy_placement
+            .is_none_or(|p| p.upright_rotator().is_some())
+    {
+        return;
+    }
+    let same_bones = |other: &crate::ir::IrSkeletalMesh| {
+        let (a, b) = (&mesh.skeleton.bones, &other.skeleton.bones);
+        a.len() > 1
+            && a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(x, y)| x.name.eq_ignore_ascii_case(&y.name))
+    };
+    let body = pkg
+        .exports
+        .iter()
+        .filter(|e| {
+            !std::ptr::eq(*e, export)
+                && export_class_name(pkg, e).eq_ignore_ascii_case("SkeletalMesh")
+        })
+        .filter_map(|e| ue3::read_skeletal_mesh_export(pkg, e, data).ok())
+        .find(|m| {
+            same_bones(m)
+                && m.legacy_placement
+                    .is_some_and(|p| p.upright_rotator().is_some())
+        });
+    if let Some(body) = body {
+        mesh.legacy_placement = body.legacy_placement;
+    }
 }
 
 fn label_ref(tex: &Option<IrTexture>) -> Option<&String> {
@@ -623,6 +674,89 @@ pub fn open_relative_content_package(
     )))
 }
 
+/// How many animations a loose UE4/UE5 mesh picks up by itself (a project
+/// can hold hundreds for one skeleton; the rest load by name).
+pub const UE45_AUTO_ANIMATIONS: usize = 8;
+
+/// `AnimSequence`s under a loose `Content` folder that target the skeleton of
+/// the mesh in `mesh_pkg`: the first `limit` by path (all of them when `only`
+/// names one). Also returns how many the folder holds for that skeleton.
+pub fn load_ue45_content_animations(
+    mesh_pkg: &crate::archive::LoadedPackage,
+    mesh_name: Option<&str>,
+    content_root: &std::path::Path,
+    skeleton: &crate::ir::IrSkeleton,
+    only: Option<&str>,
+    limit: usize,
+) -> (Vec<crate::ir::IrAnimSequence>, usize) {
+    use crate::assets::ue45::{anim, skeleton::read_skeleton};
+    let class_export = |lp: &crate::archive::LoadedPackage, class: &str, name: Option<&str>| {
+        lp.package.exports.iter().position(|e| {
+            export_class_name(&lp.package, e).eq_ignore_ascii_case(class)
+                && name.is_none_or(|n| e.object_name.eq_ignore_ascii_case(n))
+        })
+    };
+    let Some(skel_path) = class_export(mesh_pkg, "SkeletalMesh", mesh_name).and_then(|i| {
+        anim::mesh_skeleton_path(
+            &mesh_pkg.package,
+            &mesh_pkg.package.exports[i],
+            &mesh_pkg.data,
+        )
+        .ok()
+        .flatten()
+    }) else {
+        return (Vec::new(), 0);
+    };
+    let mut hits = anim::find_anim_packages(content_root, &skel_path);
+    let found = hits.len();
+    if let Some(name) = only {
+        hits.retain(|p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case(name))
+        });
+    }
+    // Track indices refer to the Skeleton asset's bones, which can differ
+    // from the mesh's own.
+    let source_skeleton = open_relative_content_package(Some(content_root), &skel_path)
+        .ok()
+        .and_then(|sp| {
+            let i = class_export(&sp, "Skeleton", None)?;
+            read_skeleton(&sp.package, &sp.package.exports[i], &sp.data).ok()
+        });
+    let mut out = Vec::new();
+    for path in hits {
+        if out.len() >= limit {
+            break;
+        }
+        let Ok(lp) = crate::archive::LoadedPackage::open(&path) else {
+            continue;
+        };
+        let Some(i) = class_export(&lp, "AnimSequence", None) else {
+            continue;
+        };
+        let export = &lp.package.exports[i];
+        let same = anim::anim_skeleton_path(&lp.package, export, &lp.data)
+            .ok()
+            .flatten()
+            .is_some_and(|p| p.eq_ignore_ascii_case(&skel_path));
+        if !same {
+            continue;
+        }
+        match anim::read_anim_sequence(
+            &lp.package,
+            export,
+            &lp.data,
+            skeleton,
+            source_skeleton.as_ref(),
+        ) {
+            Ok(seq) if !seq.tracks.is_empty() => out.push(seq),
+            _ => {}
+        }
+    }
+    (out, found)
+}
+
 /// Load a named UE4/UE5 `SkeletalMesh` closure from a `.uasset` on disk,
 /// resolving `/Game/...` material and texture references against an ancestor
 /// `Content/` directory when one exists.
@@ -637,9 +771,21 @@ pub fn load_ue45_closure(
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.eq_ignore_ascii_case("content"))
     });
-    load_ue45_closure_from_loaded(source, &lp, mesh_name, |pkg_path| {
+    let mut closure = load_ue45_closure_from_loaded(source, &lp, mesh_name, |pkg_path| {
         open_relative_content_package(content_root, pkg_path)
-    })
+    })?;
+    if let Some(root) = content_root {
+        let (animations, _) = load_ue45_content_animations(
+            &lp,
+            mesh_name,
+            root,
+            &closure.character.skeleton,
+            None,
+            UE45_AUTO_ANIMATIONS,
+        );
+        closure.character.animations = animations;
+    }
+    Ok(closure)
 }
 
 /// Load a named UE1 skeletal character (`SkeletalMesh` + `Animation`/`MeshAnimation`,
@@ -874,10 +1020,29 @@ fn finish_ue1_skins(
         wanted.sort();
         wanted.dedup();
         loaded.extend(wanted.iter().filter_map(|name| search.take(name)));
+    } else {
+        // The mesh's own texture list can point into another package
+        // (a shared skin in the game's script package).
+        let mut wanted: Vec<String> = closure
+            .character
+            .mesh
+            .materials
+            .iter()
+            .filter_map(|slot| match ObjectRef::from_raw(slot.texture_ref) {
+                ObjectRef::Import(i) => top_package(pkg, i),
+                _ => None,
+            })
+            .collect();
+        wanted.sort();
+        wanted.dedup();
+        let mut search = crate::convert::map::PackageSearch::new(search_dirs.to_vec());
+        loaded.extend(wanted.iter().filter_map(|name| search.take(name)));
     }
     let mut packages: Vec<(&Package, &[u8])> = extra_packages.to_vec();
     packages.extend(loaded.iter().map(|(p, d)| (p, d.as_slice())));
     resolve_slot_textures(closure, pkg, data, &packages);
+
+    apply_script_skins(closure, pkg, data, &packages);
 
     // UT99 player classes name their skin instead (`DefaultSkinName`,
     // e.g. "SoldierSkins.blkt"); the game script picks `<skin><n>` per slot.
@@ -902,6 +1067,85 @@ fn finish_ue1_skins(
                 apply_default_skin(closure, &skin_pkg, &skin_data, base, &class);
             }
         }
+    }
+}
+
+/// Fill unresolved slots from the script of the class that imports this
+/// mesh (`#exec MESH MODELIMPORT MESH=<mesh>` in its `ScriptText`): its
+/// `MESHMAP SETTEXTURE` lines, then the skins it assigns in code
+/// (`Skins[0] = Texture'BugSkin';`). Critters in package version 94 are
+/// skinned only that way.
+fn apply_script_skins(
+    closure: &mut CharacterClosure,
+    pkg: &Package,
+    data: &[u8],
+    packages: &[(&Package, &[u8])],
+) {
+    if closure.textures.iter().all(Option::is_some) {
+        return;
+    }
+    let mesh = closure.character.mesh.name.clone();
+    let found = pkg.exports.iter().find_map(|e| {
+        if !e.object_name.eq_ignore_ascii_case("ScriptText")
+            || !export_class_name(pkg, e).eq_ignore_ascii_case("TextBuffer")
+        {
+            return None;
+        }
+        let ObjectRef::Export(owner) = e.outer else {
+            return None;
+        };
+        let start = usize::try_from(e.serial_offset).ok()?;
+        let bytes = data.get(start..start.checked_add(usize::try_from(e.serial_size).ok()?)?)?;
+        let text = crate::script::source::text_buffer_text(bytes, pkg.header.generation)?;
+        let script = ue1::parse_import_script(&text);
+        let sm = script
+            .meshes
+            .into_iter()
+            .find(|m| m.name.eq_ignore_ascii_case(&mesh))?;
+        let mut skins = sm.skins;
+        skins.reverse(); // a later SETTEXTURE replaces an earlier one
+        skins.extend(ue1::script_code_skins(&text));
+        Some((pkg.exports.get(owner as usize)?.object_name.clone(), skins))
+    });
+    let Some((class, skins)) = found else {
+        return;
+    };
+    let mut resolved = 0;
+    for i in 0..closure.textures.len() {
+        if closure.textures[i].is_some() {
+            continue;
+        }
+        let slot = &closure.character.mesh.materials[i];
+        let (skin_index, flags) = (slot.skin_index, slot.poly_flags);
+        let Some(texture) = skins
+            .iter()
+            .find(|(n, _)| i64::from(*n) == i64::from(skin_index))
+            .and_then(|(_, name)| resolve_texture(name, pkg, data, packages))
+        else {
+            continue;
+        };
+        closure.materials[i] = Some(translate_legacy_to_pbr(
+            &texture.name.clone(),
+            Some(texture.clone()),
+            None,
+            None,
+            flags,
+            false,
+        ));
+        // Slot entries are the manifest's last `textures.len()` lines.
+        let line = closure.manifest.entries.len() + i - closure.textures.len();
+        if let Some(entry) = closure.manifest.entries.get_mut(line) {
+            entry.source_name = texture.name.clone();
+            entry.target_name = Some(texture.name.clone());
+            entry.status = "resolved".into();
+        }
+        closure.textures[i] = Some(texture);
+        resolved += 1;
+    }
+    if resolved > 0 {
+        closure.report.preserve(format!(
+            "{resolved} slot(s) skinned from the {class} class script"
+        ));
     }
 }
 

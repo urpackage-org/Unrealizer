@@ -58,15 +58,36 @@ pub fn read_vertex_mesh_export(
     data: &[u8],
 ) -> Result<IrSkeletalMesh> {
     if Unrealfile::is_unrealfile(data) {
-        let base = super::unrealfile::read_mesh_base(pkg, export, data)?;
+        let mut base = super::unrealfile::read_mesh_base(pkg, export, data)?;
+        fill_empty_slots(&mut base.textures, true);
         return build_mesh(&export.object_name, &base, false);
     }
     let class = export_class_name(pkg, export);
     let lod = !class.eq_ignore_ascii_case("Mesh");
     let mut r = export_reader(pkg, export, data)?;
     skip_state_frame(&mut r, export)?;
-    let base = read_mesh_base(&mut r, pkg, lod)?;
+    let mut base = read_mesh_base(&mut r, pkg, lod)?;
+    if !lod {
+        fill_empty_slots(&mut base.textures, pkg.header.version < 42);
+    }
     build_mesh(&export.object_name, &base, lod)
+}
+
+/// `UMesh::GetTexture`: a slot with no texture of its own draws with the
+/// actor's `Skin`, else with `Textures[0]`. Pre-release meshes (`early`) also
+/// leave slot 0 empty under triangles that use it while their one skin sits
+/// in another slot (and their classes set no `Skin`), so there a mesh with a
+/// single skin wears it on every slot.
+fn fill_empty_slots(textures: &mut [i32], early: bool) {
+    let mut filled = textures.iter().copied().filter(|t| *t != 0);
+    let fallback = match (textures.first(), filled.next(), filled.next()) {
+        (Some(&first), _, _) if first != 0 => first,
+        (_, Some(only), None) if early => only,
+        _ => return,
+    };
+    for t in textures.iter_mut().filter(|t| **t == 0) {
+        *t = fallback;
+    }
 }
 
 /// One render vertex: base-vertex index within a frame + byte UV.
@@ -301,6 +322,24 @@ fn smooth_normals(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_texture_slot_falls_back_to_slot_zero() {
+        let mut textures = [7, 0, -3, 0];
+        fill_empty_slots(&mut textures, false);
+        assert_eq!(textures, [7, 7, -3, 7]);
+        // Nothing in slot 0: the other slots stay as they are...
+        let mut textures = [0, 5, 0];
+        fill_empty_slots(&mut textures, false);
+        assert_eq!(textures, [0, 5, 0]);
+        // ...except on a pre-release mesh with one skin, which wears it.
+        fill_empty_slots(&mut textures, true);
+        assert_eq!(textures, [5, 5, 5]);
+        let mut textures = [0, 5, 6];
+        fill_empty_slots(&mut textures, true);
+        assert_eq!(textures, [0, 5, 6]);
+        fill_empty_slots(&mut [], true);
+    }
 
     #[test]
     fn packed_vertex_sign_extends_each_field() {

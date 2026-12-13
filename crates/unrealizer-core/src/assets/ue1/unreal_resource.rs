@@ -214,19 +214,22 @@ impl ResourceFile {
         res: &Resource,
         palette: Option<&[u8]>,
     ) -> Result<IrTexture> {
-        self.decode_texture(data, res, palette, false)
+        self.decode_texture(data, res, palette, Fill::Keep)
     }
 
-    /// `masked` makes the background see-through: index 0 and the palette's
-    /// reserved 240-245 run (bright cyan), the two fills the skins use around
-    /// claws, teeth and hair.
+    /// `Fill::Clear` makes the background see-through: index 0 and the
+    /// palette's reserved 240-245 run (bright cyan), the two fills the skins
+    /// use around claws, teeth and hair. `Fill::Pad` paints the cyan fill
+    /// with the nearest skin colour instead, so an opaque triangle whose
+    /// edge runs along the fill does not pick cyan up when filtered.
     fn decode_texture(
         &self,
         data: &[u8],
         res: &Resource,
         palette: Option<&[u8]>,
-        masked: bool,
+        fill: Fill,
     ) -> Result<IrTexture> {
+        let masked = fill == Fill::Clear;
         let h = &data[res.header.clone()];
         if res.type_id != RES_TEXTURE || h.len() < 4 {
             return Err(bad(
@@ -246,13 +249,20 @@ impl ResourceFile {
                 ),
             ));
         }
+        let padded;
+        let pixels = if fill == Fill::Pad {
+            padded = pad_fill(&pixels[..w * height], w);
+            &padded
+        } else {
+            pixels
+        };
         let mut rgba = Vec::with_capacity(w * height * 4);
         for &i in &pixels[..w * height] {
             match palette {
                 Some(p) => rgba.extend_from_slice(&p[i as usize * 4..i as usize * 4 + 3]),
                 None => rgba.extend_from_slice(&[i; 3]),
             }
-            let clear = masked && (i == 0 || (240..=245).contains(&i));
+            let clear = masked && (i == 0 || is_cyan_fill(i));
             rgba.push(if clear { 0 } else { 255 });
         }
         // The masked copy is a different picture: keep its file name apart.
@@ -397,11 +407,52 @@ impl ResourceFile {
                 }
                 let at = (mat.skin_index.max(0) as usize % MASKED_SLOT as usize) * 2;
                 let tex = self.by_index(u16_at(slots.get(at..at + 2)?, 0))?;
-                self.decode_texture(data, tex, palette, masked).ok()
+                let fill = if masked { Fill::Clear } else { Fill::Pad };
+                self.decode_texture(data, tex, palette, fill).ok()
             })
             .collect();
         Ok((mesh, textures))
     }
+}
+
+/// What to do with a skin's background fill.
+#[derive(Clone, Copy, PartialEq)]
+enum Fill {
+    Keep,
+    Clear,
+    Pad,
+}
+
+/// The palette's reserved bright-cyan run, the fill between skin parts.
+fn is_cyan_fill(index: u8) -> bool {
+    (240..=245).contains(&index)
+}
+
+/// `indices` (rows of `width`) with every cyan fill texel replaced by the
+/// nearest other texel, spreading outwards from the skin parts.
+fn pad_fill(indices: &[u8], width: usize) -> Vec<u8> {
+    let mut out = indices.to_vec();
+    let mut edge: Vec<usize> = (0..out.len()).filter(|&i| !is_cyan_fill(out[i])).collect();
+    while !edge.is_empty() {
+        let mut next = Vec::new();
+        for at in edge {
+            let x = at % width;
+            let around = [
+                (x > 0).then(|| at - 1),
+                (x + 1 < width).then(|| at + 1),
+                at.checked_sub(width),
+                Some(at + width).filter(|&i| i < out.len()),
+            ];
+            for i in around.into_iter().flatten() {
+                if is_cyan_fill(out[i]) {
+                    out[i] = out[at];
+                    next.push(i);
+                }
+            }
+        }
+        edge = next;
+    }
+    out
 }
 
 /// The palette textures of the file at `path` are drawn with: its own, else
@@ -551,6 +602,15 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!((tex.width, tex.height), (2, 1));
         assert_eq!(tex.mips[0].pixels, [10, 20, 30, 255, 40, 50, 60, 255]);
+    }
+
+    #[test]
+    fn cyan_fill_takes_the_nearest_skin_colour() {
+        // 4x2: skin colours 7 and 9 with the reserved cyan run between.
+        let padded = pad_fill(&[7, 240, 245, 9, 7, 241, 242, 0], 4);
+        assert_eq!(padded, [7, 7, 9, 9, 7, 7, 0, 0]);
+        // Nothing but fill: left alone.
+        assert_eq!(pad_fill(&[240, 241], 2), [240, 241]);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/urpackage-org/Unrealizer/releases"><img src="https://img.shields.io/badge/release-v0.3.21-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="Release v0.3.21"></a>
+  <a href="https://github.com/urpackage-org/Unrealizer/releases"><img src="https://img.shields.io/badge/release-v0.3.24-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="Release v0.3.24"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="GPL-3.0 License"></a>
   <a href="docs/games.md"><img src="https://img.shields.io/badge/engines-UE1%20%C2%B7%20UE2%20%C2%B7%20UE3%20%C2%B7%20UE4%20%C2%B7%20UE5%20%2B%20Consoles-22120C?style=for-the-badge&amp;labelColor=090808&amp;color=FFB61C" alt="Engines UE1 UE2 UE3 UE4 UE5 + Consoles"></a>
   <a href="https://github.com/urpackage-org/Unrealizer/releases"><img src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20Linux-22120C?style=for-the-badge&amp;labelColor=090808&amp;color=969CA6" alt="Windows and Linux"></a>
@@ -40,7 +40,7 @@ AI was used to help build Unrealizer and write the code. I designed what the pro
 
 Starting in v0.3.13, you can plug Unrealizer into an AI assistant if you want, or ignore AI completely and just run the 3D viewer and commands yourself. Everything runs locally either way, and you can turn off the live viewer bridge with `--no-bridge`.
 
-**Watch & Download:** [YouTube Walkthrough (3:17)](https://youtu.be/OVXuEYosCtg) · [GitHub Releases](https://github.com/urpackage-org/Unrealizer/releases/tag/v0.3.21) · [Nexus Mods](https://www.nexusmods.com/unrealtournament2004/mods/2516) · [ModDB](https://www.moddb.com/games/unreal-tournament-2004/downloads/unrealizer-v010) · [GameBanana](https://gamebanana.com/tools/25223) · [urPackage Mod Hub](https://urpackage.net/)
+**Watch & Download:** [YouTube Walkthrough (3:17)](https://youtu.be/OVXuEYosCtg) · [GitHub Releases](https://github.com/urpackage-org/Unrealizer/releases/tag/v0.3.24) · [Nexus Mods](https://www.nexusmods.com/unrealtournament2004/mods/2516) · [ModDB](https://www.moddb.com/games/unreal-tournament-2004/downloads/unrealizer-v010) · [GameBanana](https://gamebanana.com/tools/25223) · [urPackage Mod Hub](https://urpackage.net/)
 
 ---
 
@@ -233,8 +233,8 @@ Everything is still in testing. Here is how much testing each part has had:
 | 3D viewer and Photo mode | In testing | Automated UI tests and regular use. |
 | Character and weapon mixer | In testing | The showcase mixes are rebuilt and checked each release. Other combinations can come out wrong. |
 | UT2004 installs (`mix --install`) | In testing | Automated checks, plus in-game checks on some characters and weapons. |
-| UT2004 character porting | New, in testing | About a dozen characters, checked by automated measurements and in game. Not perfect yet. Not in a release yet: build from source. |
-| Movie mode | New, in testing | A few sample scenes. Not in a release yet: build from source. |
+| UT2004 character porting | New, in testing | About a dozen characters, checked by automated measurements and in game. Not perfect yet. |
+| Movie mode | New, in testing | A few sample scenes. |
 | Map builder, UnrealScript, 3D printing, batch, Blender add-on, MCP server | In testing | Automated tests on sample files. |
 
 ## Install
@@ -302,6 +302,7 @@ More Unreal Engine character packs, trailers, and WIPs from **urPackage**:
 - **Epic Developer Community:** [dev.epicgames.com/community/profile/2zz21/jfishh](https://dev.epicgames.com/community/profile/2zz21/jfishh)
 - **Epic Forums (Unrealizer):** [forums.unrealengine.com](https://forums.unrealengine.com/t/unrealizer-free-open-source-tool-to-bring-classic-ut-assets-into-ue5-as-gltf/2879313)
 - **GitHub & Mod Hub:** [github.com/urpackage](https://github.com/urpackage) · [urpackage.net](https://urpackage.net/)
+- **Bugs in a character pack (not Unrealizer):** [known issues](https://urpackage.net/known-issues.html) · [report a bug](https://github.com/urpackage-org/mod-packs-issues/issues/new/choose)
 
 ## License
 

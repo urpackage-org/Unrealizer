@@ -85,7 +85,7 @@ tuned without reloading or moving the camera:
 - **⟲** (or **⟲ Reset all**) restores any overridden slot back to the model's
   original material.
 - **💾 Export 3D Model** (`File › Export 3D Model (glTF)` / `Ctrl+E`, or the viewport toolbar) saves the open 3D model — including all texture swaps, blend/tint/unlit edits, and the current animation pose — to `Documents/Unrealizer/exports/`.
-- **Text Size** (`View › Text Size`, or `Ctrl+=` / `Ctrl+-` / `Ctrl+0`) scales interface text and buttons between 85% and 140% and remembers your setting.
+- **UI Scale** (`View › UI Scale`, `Ctrl+=` / `Ctrl+-` / `Ctrl+0`, or `--ui-scale 150`) scales the whole interface from 50% to 300% and remembers it. **Auto** (default) keeps the system's scaling, or picks 125% on 1440p and 200% on 4K when the system reports none.
 
 ## Animation
 

@@ -694,12 +694,13 @@ fn load_psk(path: &Path) -> anyhow::Result<ViewMesh> {
     };
     let character = unrealizer_core::assets::psk::load_psk_character(&mesh_path, None, &[])
         .with_context(|| format!("failed to open ActorX mesh {}", mesh_path.display()))?;
-    let slots = vec![None; character.mesh.materials.len()];
-    Ok(from_character(
+    let slots = ue1::psk_script_skins(&mesh_path, &character.mesh);
+    Ok(from_character_turned(
         &character,
         AssetKind::Character,
         format!("ActorX · {}", file_label(&mesh_path)),
         &slots,
+        stand_up_turn(&character.skeleton),
     ))
 }
 
@@ -1700,7 +1701,8 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
 pub fn load(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<ViewMesh> {
     match extension(path).as_str() {
         "gltf" | "glb" => load_gltf(path),
-        "3d" | "mac" => load_vertex_mesh(path, None),
+        "3d" => load_vertex_mesh(path, None),
+        "mac" => load_vertex_mesh(path, object.map(|o| o.name.as_str())),
         "psk" | "psa" => load_psk(path),
         "gem" => load_golem(path, object.map(|o| o.name.as_str())),
         _ if ue1::unreal_resource::is_unreal_resource_path(path) => {
@@ -1743,18 +1745,77 @@ fn from_character(
     source: String,
     textures: &[Option<unrealizer_core::ir::IrTexture>],
 ) -> ViewMesh {
-    from_character_turned(character, kind, source, textures, false)
+    from_character_turned(character, kind, source, textures, Mat4::IDENTITY)
 }
 
-/// `half_turn` spins the model about Z for display: rigged meshes in UE1-era
-/// packages (Unreal II 2000-2001 builds) are stored facing -Y, away from the
-/// viewer's front.
+/// The half turn about Z that shows a mesh stored facing -Y from the front.
+fn half_turn() -> Mat4 {
+    Mat4::from_rotation_z(std::f32::consts::PI)
+}
+
+/// The display turn for a loose rigged model that lies down: stand it on its
+/// feet (head above the root bone) and face it front (toes toward +Y). A
+/// loose `.psk` has no placement of its own; bodies exported from a Y-up
+/// tool lie on their back until an import script turns them. Identity when
+/// the head is already above the root, or the skeleton has no `head` bone.
+fn stand_up_turn(skeleton: &unrealizer_core::ir::IrSkeleton) -> Mat4 {
+    let at = crate::scene::legacy_bind_positions(skeleton);
+    let find = |tail: &str| {
+        skeleton
+            .bones
+            .iter()
+            .position(|b| b.name.trim().to_ascii_lowercase().ends_with(tail))
+    };
+    let (Some(head), Some(&root)) = (find("head"), at.first()) else {
+        return Mat4::IDENTITY;
+    };
+    // The main axis of `v` as a signed unit vector.
+    let main_axis = |v: Vec3| {
+        let a = v.abs();
+        if a.x >= a.y && a.x >= a.z {
+            Vec3::X * v.x.signum()
+        } else if a.y >= a.z {
+            Vec3::Y * v.y.signum()
+        } else {
+            Vec3::Z * v.z.signum()
+        }
+    };
+    let up = main_axis(at[head] - root);
+    if up.z != 0.0 {
+        return Mat4::IDENTITY;
+    }
+    let stand = Mat4::from_quat(glam::Quat::from_rotation_arc(up, Vec3::Z));
+    let toe = skeleton.bones.iter().enumerate().find_map(|(i, b)| {
+        let parent = usize::try_from(b.parent).ok().filter(|&p| p != i)?;
+        let from = *at.get(parent)?;
+        b.name
+            .trim()
+            .to_ascii_lowercase()
+            .ends_with("toe")
+            .then(|| stand.transform_vector3(at[i] - from))
+    });
+    let flat = toe
+        .map(|t| Vec3::new(t.x, t.y, 0.0))
+        .filter(|t| t.length() > 1e-3);
+    let face = match flat.map(main_axis) {
+        Some(f) if f == Vec3::NEG_Y => half_turn(),
+        Some(f) if f.z == 0.0 && f != Vec3::Y => {
+            Mat4::from_quat(glam::Quat::from_rotation_arc(f, Vec3::Y))
+        }
+        _ => Mat4::IDENTITY,
+    };
+    face * stand
+}
+
+/// `turn` spins the model for display after its own placement: rigged meshes
+/// in UE1-era packages (Unreal II 2000-2001 builds) are stored facing -Y,
+/// away from the viewer's front, and take a [`half_turn`].
 fn from_character_turned(
     character: &IrCharacter,
     kind: AssetKind,
     source: String,
     textures: &[Option<unrealizer_core::ir::IrTexture>],
-    half_turn: bool,
+    turn: Mat4,
 ) -> ViewMesh {
     let mut view = ViewMesh::from_ir(&character.mesh, kind, source, textures);
     view.animation_names = character
@@ -1777,11 +1838,7 @@ fn from_character_turned(
                 glam::Vec4::W,
             )
         });
-    let base = if half_turn {
-        Mat4::from_rotation_z(std::f32::consts::PI) * base
-    } else {
-        base
-    };
+    let base = turn * base;
     if base != Mat4::IDENTITY {
         for p in &mut view.positions {
             *p = base.transform_point3(Vec3::from(*p)).to_array();
@@ -1796,7 +1853,17 @@ fn from_character_turned(
     view.skin =
         crate::anim::Skin::from_ir(&character.mesh, &character.skeleton, &character.animations)
             .map(|skin| Arc::new(skin.with_base(base)));
+    if character.animations.is_empty() {
+        name_vertex_animations(&mut view);
+    }
     view
+}
+
+/// List a vertex mesh's frame sequences as its animations.
+fn name_vertex_animations(view: &mut ViewMesh) {
+    if let Some(skin) = &view.skin {
+        view.animation_names = skin.animations.iter().map(|a| a.name.clone()).collect();
+    }
 }
 
 fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<ViewMesh> {
@@ -1850,12 +1917,18 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
                 // baked in), facing +X.
                 turn_vertex_mesh(&mut closure.character.mesh, quarter_turn);
             }
+            // A mesh that kept its placement (`ecaMesh`) already faces front.
+            let turn = if skeletal && closure.character.mesh.legacy_placement.is_none() {
+                half_turn()
+            } else {
+                Mat4::IDENTITY
+            };
             let mut view = from_character_turned(
                 &closure.character,
                 AssetKind::Character,
                 source,
                 &closure.textures,
-                skeletal,
+                turn,
             );
             view.apply_ir_materials(&closure.materials, &closure.textures);
             // UE1 packages have no separate normal/emissive slot maps (`apply_slot_maps` skipped).
@@ -2031,6 +2104,21 @@ where
     load_ue45_loaded_with_actors(lp, object, source, None, load_pkg)
 }
 
+/// [`load_ue45_loaded`] for a skeletal mesh, with the animations `anims`
+/// returns for its skeleton.
+pub fn load_ue45_loaded_animated<F>(
+    lp: &unrealizer_core::archive::LoadedPackage,
+    object: Option<&PackageEntry>,
+    source: String,
+    load_pkg: F,
+    anims: Ue45Anims<'_>,
+) -> anyhow::Result<ViewMesh>
+where
+    F: FnMut(&str) -> unrealizer_core::Result<unrealizer_core::archive::LoadedPackage>,
+{
+    load_ue45_inner(lp, object, source, None, load_pkg, Some(anims))
+}
+
 /// Like [`load_ue45_loaded`], with explicit World Partition `__ExternalActors__`
 /// package paths (`Some(...)` for `.pak`/`.utoc` archives; `None` for loose
 /// disk `.umap`s to walk `__ExternalActors__` on disk).
@@ -2039,7 +2127,25 @@ pub fn load_ue45_loaded_with_actors<F>(
     object: Option<&PackageEntry>,
     source: String,
     external_actors: Option<&[String]>,
+    load_pkg: F,
+) -> anyhow::Result<ViewMesh>
+where
+    F: FnMut(&str) -> unrealizer_core::Result<unrealizer_core::archive::LoadedPackage>,
+{
+    load_ue45_inner(lp, object, source, external_actors, load_pkg, None)
+}
+
+/// Supplies a skeletal mesh's animations once its skeleton is read.
+pub type Ue45Anims<'a> =
+    &'a mut dyn FnMut(&unrealizer_core::ir::IrSkeleton) -> Vec<unrealizer_core::ir::IrAnimSequence>;
+
+fn load_ue45_inner<F>(
+    lp: &unrealizer_core::archive::LoadedPackage,
+    object: Option<&PackageEntry>,
+    source: String,
+    external_actors: Option<&[String]>,
     mut load_pkg: F,
+    anims: Option<Ue45Anims<'_>>,
 ) -> anyhow::Result<ViewMesh>
 where
     F: FnMut(&str) -> unrealizer_core::Result<unrealizer_core::archive::LoadedPackage>,
@@ -2094,6 +2200,9 @@ where
         let mut character = IrCharacter::new(mesh.name.clone());
         character.skeleton = mesh.skeleton.clone();
         character.mesh = mesh;
+        if let Some(anims) = anims {
+            character.animations = anims(&character.skeleton);
+        }
         from_character(
             &character,
             AssetKind::Character,
@@ -2391,9 +2500,25 @@ fn load_ue45(
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.eq_ignore_ascii_case("content"))
     });
-    load_ue45_loaded(&lp, object, source, |rel| {
-        unrealizer_core::convert::character::open_relative_content_package(content_root, rel)
-    })
+    use unrealizer_core::convert::character::{
+        load_ue45_content_animations, open_relative_content_package, UE45_AUTO_ANIMATIONS,
+    };
+    // A loose mesh brings the first animations its Content folder holds for
+    // its skeleton.
+    let mut anims = |skeleton: &unrealizer_core::ir::IrSkeleton| match content_root {
+        Some(root) => {
+            let name = object.map(|o| o.name.as_str());
+            load_ue45_content_animations(&lp, name, root, skeleton, None, UE45_AUTO_ANIMATIONS).0
+        }
+        None => Vec::new(),
+    };
+    load_ue45_loaded_animated(
+        &lp,
+        object,
+        source,
+        |rel| open_relative_content_package(content_root, rel),
+        &mut anims,
+    )
 }
 
 /// `.utx` files for the packages `pkg` imports, looked up in the package's
@@ -2707,6 +2832,8 @@ fn load_vertex_mesh(path: &Path, asset: Option<&str>) -> anyhow::Result<ViewMesh
         &model.slot_textures,
     );
     view.game = Some(unrealizer_core::games::catalog::Title::Ut99);
+    view.skin = crate::anim::Skin::from_ir(&mesh, &mesh.skeleton, &[]).map(Arc::new);
+    name_vertex_animations(&mut view);
     Ok(view)
 }
 
@@ -3317,6 +3444,38 @@ mod tests {
     }
 
     #[test]
+    fn a_loose_rigged_model_lying_down_is_stood_up_facing_front() {
+        use unrealizer_core::ir::{IrBone, IrSkeleton};
+        // Root at the origin; (name, parent, offset from the parent).
+        let skeleton = |bones: &[(&str, i32, [f32; 3])]| {
+            let mut s = IrSkeleton::new();
+            for &(name, parent, offset) in bones {
+                let mut b = IrBone::new(name, parent);
+                b.bind_translation = offset;
+                s.add_bone(b);
+            }
+            s
+        };
+        // Lying on its back: head toward +Y, toes pointing up (+Z).
+        let lying = skeleton(&[
+            ("pelvis", -1, [0.0; 3]),
+            ("head", 0, [0.0, 6.0, 0.5]),
+            ("l_ankle", 0, [1.0, -9.0, 0.0]),
+            ("l_toe", 2, [0.0, 0.0, 2.0]),
+        ]);
+        let turn = stand_up_turn(&lying);
+        let head = turn.transform_vector3(Vec3::new(0.0, 6.0, 0.5));
+        let toe = turn.transform_vector3(Vec3::new(0.0, 0.0, 2.0));
+        assert!(head.abs_diff_eq(Vec3::new(0.0, 0.5, 6.0), 1e-4), "{head}");
+        assert!(toe.abs_diff_eq(Vec3::new(0.0, 2.0, 0.0), 1e-4), "{toe}");
+        // Standing (head above the root) and headless skeletons are left alone.
+        let standing = skeleton(&[("Bip01", -1, [0.0; 3]), ("Bip01 Head", 0, [0.0, 1.0, 60.0])]);
+        assert_eq!(stand_up_turn(&standing), Mat4::IDENTITY);
+        let prop = skeleton(&[("Root", -1, [0.0; 3]), ("Barrel", 0, [0.0, 40.0, 0.0])]);
+        assert_eq!(stand_up_turn(&prop), Mat4::IDENTITY);
+    }
+
+    #[test]
     fn loads_a_loose_psk_and_explains_a_lone_psa() {
         use unrealizer_core::ir::{
             IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrSkeleton,
@@ -3358,6 +3517,40 @@ mod tests {
         assert_eq!(view.bones.len(), 1);
         assert_eq!(view.kind, AssetKind::Character);
         assert!(lone_error.contains("Solo.psk"), "{lone_error}");
+    }
+
+    #[test]
+    fn an_import_script_opens_the_mesh_named() {
+        let dir = std::env::temp_dir().join(format!("unrealizer-mac-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // One triangle, three vertices, one frame.
+        let mut data = vec![0u8; 48];
+        data[0] = 1;
+        data[2] = 3;
+        data.extend_from_slice(&[0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0]);
+        let mut anim = vec![1, 0, 12, 0];
+        anim.extend_from_slice(&[8, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0x40, 0]);
+        for name in ["vase", "lamp"] {
+            std::fs::write(dir.join(format!("{name}_d.3d")), &data).unwrap();
+            std::fs::write(dir.join(format!("{name}_a.3d")), &anim).unwrap();
+            std::fs::write(
+                dir.join(format!("{name}.mac")),
+                format!("MESH IMPORT MESH={name}1 ANIVFILE={name}_a.3d DATAFILE={name}_d.3d\n"),
+            )
+            .unwrap();
+        }
+        let all = dir.join("all.mac");
+        std::fs::write(&all, "MACRO PLAY FILE=vase.mac\nMACRO PLAY FILE=lamp.mac\n").unwrap();
+
+        let entry = |name: &str| PackageEntry {
+            name: name.into(),
+            class: "Mesh".into(),
+        };
+        assert_eq!(load(&all, Some(&entry("lamp1"))).unwrap().name, "lamp1");
+        let err = format!("{:#}", load(&all, None).unwrap_err());
+        assert!(err.contains("vase.mac") && err.contains("lamp1"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

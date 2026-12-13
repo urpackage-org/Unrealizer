@@ -1489,3 +1489,121 @@ listed only.
 - **No new animation gate**: `UMeshAnimation` at v106 already read through the existing `FMeshAnimNotify` (`NotifyObject` from 112) and `FMeshAnimSeq` (`Bookmark` float from 115) gates. `AuthenticationKey` (120) and the collision tail (124/125) are absent, so the mesh ends right after the collapse remap.
 - **Results**: two of the meshes are byte-identical (2561 render vertices, 1425 points, 2686 faces, 68 bones, 52 animations, 4 materials); the other three are near-copies (2036/2038/2038 vertices, 2502 faces, 68 bones, 40 animations, 6 materials). Every material resolves from `../Textures`. The four v117 packages produce the same glTF buffers and JSON as before the change.
 - **Tests**: a v106 mesh integration test under `crates/unrealizer-core/tests/` (skips when the sample data is absent) and `assets::ue2::mesh::tests::unwinds_legacy_weights`.
+
+## Early UE2 rigged meshes: where the skins and the pose really are (2026-12-12)
+
+- **v83 licensee 763 textures keep a blank base mip.** A compressed skin has `Format` 6 (UE1 numbering, DXT3)
+  with a full-size mip that is all zero bytes; the pixels are in `CompMips` (`bHasComp`, `CompFormat` 7 = DXT5).
+  Other builds keep a 1x1 stub there. The reader now falls back to `CompMips` when every normal mip is a stub
+  **or all zero** (`assets/texture.rs`). Before this, such skins decoded to transparent black.
+- **A mesh may import its skin from the game's script package.** Placeholder bodies point every slot at one
+  grey texture that is an import, not an export. `finish_ue1_skins` now also searches the packages the slot
+  imports name when the class gives no skins.
+- **Skins set only by the class script.** Some critters (v94 licensee 14) and early bodies have null texture
+  slots in the mesh; the owning class's `ScriptText` sets them with `#exec MESHMAP SETTEXTURE NUM=` or in
+  code (`Skins[0] = Texture'Name';`). `apply_script_skins` reads the script that imports the mesh
+  (`#exec MESH MODELIMPORT MESH=`) and fills only the slots still empty. A later `SETTEXTURE` for the same
+  `NUM` wins over an earlier one.
+- **Loose `.psk` beside a `Classes` folder (v69 source trees).** The `MATT0000` record's `TextureIndex` is the
+  mesh texture slot, not the material's position; two materials can share a slot. The skin for a slot is in
+  the `.uc` that imports the model (`MODELIMPORT ... MODELFILE=models\X.psk`), as `SETTEXTURE NUM=` plus
+  `TEXTURE IMPORT NAME= FILE=`; the image may sit in a `Models` or a `Textures` folder
+  (`ue1::psk_script_skins`).
+- **v94 licensee 14 `ecaSkin`: damaged parent links.** In 14 of the 48 bodies the best LOD has one to four bones
+  whose parent index is `index + 1` (a loop with their own child), for example the pelvis under the spine.
+  The stored inverse binds were made from that damaged tree, so they are no guide either. The lower LODs and
+  sibling bodies hold the same bones in the same order with correct links: copying the link from a skin with
+  identical bone names makes the bind match the stored inverse binds on all healthy bones and stops the
+  animated body from flying apart (`eca.rs` `repair_parents`). The menu copies of those bodies have a single
+  LOD; the repair takes the link from any skin in the package with the same bone list.
+- **`ecaMesh` already faces front.** It keeps its placement (yaw), so the viewer's display half turn for
+  UE1-era rigged meshes must skip it; with the turn every body showed its back.
+- **A loose `.psk` from a Y-up tool lies on its back** (head along Y, toes along Z) until an import script
+  turns it. The viewer stands such a model up for display only (`stand_up_turn`: head bone above the root,
+  toes forward); export is untouched.
+- **Truly unassigned slots (no texture to find):**
+  - v83/763: one placeholder body has a material that asks for texture slot 9 of a five-slot mesh, and one
+    armoured body has a null third slot (73 faces, flags 0x124) that its script never sets (`NUM=0`, `NUM=1`
+    only).
+  - v94/14: two bodies have a third section (25 and 248 triangles). The skin package holds exactly one body
+    and two head textures per body, and the class package imports exactly those.
+  - v117/25: a ragdoll test body is imported by a test class with no `SETTEXTURE`; the build's skin package
+    holds three textures, none for it.
+  - A placeholder body in v83/763 has no `MESH DEFAULTANIM` and no animation set of its own. The reader's
+    fallback used to borrow the set with the most matching bone names (87 of 89), which threw its loose
+    parts about; it now takes a set only when it drives every bone, so this body has no animations.
+
+## Pre-release UE1 vertex meshes: skins, placement, playback (2026-12-12)
+
+- **Empty texture slots**: the engine never left a triangle untextured. Retail `UMesh::GetTexture` returns `Textures(n)` when `n != 0` and it is set, else the owner's `Skin`, else `Textures(0)`; the earliest 1997 renderer drew a missing slot with the engine default texture. `fill_empty_slots` (`assets/ue1/lod_mesh.rs`) fills empty slots from slot 0, and for Unrealfile containers and package versions below 42 it also spreads the *only* skin of a mesh over its empty slots (early meshes put the skin in slot 1 and left stray one-triangle "weapon" polys on slot 0). A mesh with two or more skins and an empty slot 0 keeps those strays plain.
+- **Class defaults carry no skin in these builds**: the binary default-actor block of an Unrealfile class holds only the editor sprite and the `Mesh` reference; a version-35 class's tagged list has `Mesh` but no `Skin`. Skins come from the mesh's own slots only.
+- **A missing skin is usually missing from the build**: the class `TextBuffer` (Unrealfile) or script text (version 35) still holds the `#exec` lines, so the intended texture name is known. When no `Texture` object of that name exists in any package of the build and no PCX of that name sits in the source tree, the mesh stays plain. A version-35 mesh whose script has no `TEXTURE IMPORT`/`SETTEXTURE` line at all has 16 empty slots by design.
+- **Frame 0 is a pose, not a rest stance**: several creatures look "on their side" at frame 0 because frame 0 is the first frame of an attack or death run (a crawler rearing to bite, a floater flattened). The mesh `RotOrigin` equals the script's `MESH ORIGIN ... YAW= ROLL=` line and matches retail; later sequences (`Crawl`, `Float`) stand normally. Check a movement sequence before touching placement.
+- **Stale origin in the last Unrealfile build**: two meshes there were re-exported (hundreds of frames) while their script still declares only `All`/`Still` over one frame and an origin without the roll the next build adds (`Roll=-64`, `Y=-300`). The file is self-consistent, so that build drew them lying down too; nothing in the file gives the later values, so they are left as stored.
+- **Rotation order**: `RotOrigin` applies roll, then pitch, then yaw (`YAW=64 ROLL=-64` sends X to +Y, Y to +Z, Z to +X).
+- **Vertex-animation playback**: the viewer turns each `IrMorphSequence` into an animation (`MorphRun` in `unrealizer-viewer/src/anim.rs`): frames blend pairwise at the sequence rate (15 fps when the rate is 0), the last frame holds, and normals are rebuilt per weld group (vertices sharing a bind position). `render --anim <Seq> --time T` works for every vertex mesh.
+- **Loose models, where the script lives**: a source tree keeps the `#exec` import lines in class-script text bundles in a `Classes` folder beside `Models` (a `.u` there is plain text when its first 256 bytes hold no NUL). `MACRO PLAY FILE=` in a `.mac` runs other scripts; a script made only of those lists them and names the meshes they import. A model no script imports pairs with `X.pcx`, or with the only PCX whose name starts with `X` (four letters or more); two candidates means no pairing.
+- **Flat (type 1) triangles**: the 1997 source comments the type "draw it black and flat-shaded" yet the renderer ignores it. The modeller's note says the texture byte is a palette index, but that palette is not in the 1995 demo container, and in the 1996 gun models the byte just counts up per triangle. No colour can be read from the file, so flat triangles stay plain.
+- **Cyan fill**: 1995 Unreal Resource skins fill the space between UV islands with palette indices 240..=245. Masked slots clear them; opaque slots now pad them with the nearest skin texel (`pad_fill`), which removes the cyan specks at island edges.
+- **A data/anim pair that cannot load**: one pickup script imports a data file with 137 vertices and an anim file with 110 vertices per frame (and short of its own header by 80 bytes). The packaged mesh of the same name has 108 vertices: the anim file belongs to a newer model than the data file. The error is correct.
+
+## UE3/UE4 character gaps: rest pose, instance parameters, level materials, morphs (2026-12-12)
+
+- Early UE3 (package v180..=183) heads are separate meshes on the body's full skeleton with a
+  zero `RotOrigin`; the engine attaches them to the body component, so they inherit the body's
+  placement. A mesh with no tilt of its own takes the placement of the same-package mesh that
+  has the identical bone list. A three-bone attachment in its own package (a backpack) has no
+  such partner and no script in the tree says where it mounts; it is left as stored.
+- A part skinned to a few bones of a full-body skeleton (head, boots) must be framed by its
+  vertices: bone positions triple the bounds and the part ends up a dot in the frame. The viewer
+  uses vertex-only bounds when the geometry spans less than half the vertices+bones extent.
+- Some cooked UE3 characters store the reference pose lying on the back: the first skinned child
+  of the root (hips) sits a quarter turn from where every animation puts it (333 of 333
+  animations agree within 60 degrees of their mean; IK helper roots carry no skin and do not
+  move). The loader turns such a bone by the nearest whole quarter turn when the mean animated
+  start rotation is within 30 degrees of it and at least 75% of the animations start near the
+  mean, then re-binds the vertices. Stock UT3 characters are untouched (their bind already
+  matches their animations).
+- UE3 `MaterialInstanceConstant` texture parameters may be one letter (`D`, `C`, `N`, `S`, `T`,
+  `TM`, `SP`, `O`). Names alone cannot place them; the base `Material` can: walk each input
+  (`DiffuseColor`, `Normal`, `OpacityMask`/`Opacity`) to the `TextureSampleParameter*`
+  expressions it reaches and match the instance's parameter names against those. An input may
+  reach several samples (`DiffuseColor` reaches the colour mask `C` before the skin `D`): prefer
+  the sample whose texture is named for the channel, then the parameter named for it (`D`,
+  `Diffuse`), then graph order.
+- An opacity parameter nobody set keeps its default, the engine's `WireframeTexture`. Cooked
+  packages carry their own copy of it (an export, not an import), so it must be recognised by
+  name; used as an opacity map it erases the whole head.
+- UT3 cinematic and decoration characters are ordinary packages (`CH_*_Cine`, `CH_MiningBot`,
+  `LT_Deco`), not map-only. The cinematic female has no AnimSet in her own package; maps that
+  use her carry one, and opening the mesh from such a map attaches its sequences.
+- Uncooked UE4 `MorphTarget` (file version < 4.20 layout): tagged properties (`BaseSkelMesh`),
+  the object GUID flag, two strip-flag bytes, `i32` LOD count, then per LOD
+  `TArray<FMorphTargetDelta>` (position delta `FVector`, tangent-Z delta `FVector`, or 4 packed
+  bytes before file version 348, `u32` render-vertex index) and `i32` base vertex count. Morph
+  targets are separate exports of the mesh package, linked by `BaseSkelMesh`.
+- Uncooked UE4 animations live anywhere under `Content`; the link is the `Skeleton` import.
+  Scanning the first 256 KiB of each `.uasset` for the NUL-terminated class name `AnimSequence`
+  and the skeleton's package path finds them without parsing (126 of them for one skeleton).
+  Convert and render bake the first eight; `--anim` names others.
+- Cooked UE4 cinematic meshes can name no material at all (import table: skeleton and physics
+  asset only). The level holds them: `SkeletalMeshComponent.OverrideMaterials`, one entry per
+  slot. For such a mesh the CLI searches the archive's `.umap` files (raw byte search for the
+  mesh's `/Game/...` path first, then a parse of the matching level; levels over 512 MiB and
+  anything past 2 GiB in total are skipped).
+- A cooked package file can carry a suffix its object does not (`<Name>_2.uasset` holding the
+  export `<Name>`, imported by others as `.../<Name>`). When a package path is missing, a file
+  beside it named `<Name>_*` that holds an export called `<Name>` is the one.
+- A UE4 base material with several emissive colour parameters ("Red Emissive Color", "Blue
+  Emissive Color") picks one at run time through a mask; applying either as a constant glow
+  paints the whole character. With more than one such parameter none is used.
+- Texture names: `*_color_map_NNN` is a base colour, `*_Cavity` and `*AO` (no underscore) are
+  occlusion; none of them may win the "first unnamed texture" diffuse guess.
+- Layered UE4 materials (`MatLayerBlend_*` function calls blended by `*_MaterialMask01`
+  channels) have no base-colour texture: their packages import only normal maps and masks, and
+  the colours are constants inside the layer functions. Such slots export untextured; that is
+  what the files hold.
+- UE4 animations saved before file version 4.13 store one 2-byte curve id per `FloatCurves`
+  entry after the tagged properties. When the curve structs themselves cannot be read the
+  array must still report its length (first `i32` of the payload), or every cinematic
+  sequence with facial curves fails with a wild element count further on.

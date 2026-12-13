@@ -14,17 +14,63 @@ use crate::theme::ThemeKind;
 
 pub const MIN_EXPOSURE: f32 = 0.5;
 pub const MAX_EXPOSURE: f32 = 2.5;
-pub const MIN_UI_SCALE: f32 = 0.85;
-pub const MAX_UI_SCALE: f32 = 1.40;
+pub const MIN_UI_SCALE: f32 = 0.50;
+pub const MAX_UI_SCALE: f32 = 3.00;
 pub const MAX_RECENT_FILES: usize = 8;
 
-/// Preset UI text sizes shown in `View > Text Size`.
-pub const UI_SCALE_PRESETS: &[(&str, f32)] = &[
-    ("Small (90%)", 0.90),
-    ("Normal (100%)", 1.00),
-    ("Large (115%)", 1.15),
-    ("Extra Large (130%)", 1.30),
+/// Fixed sizes shown in `View > UI Scale`.
+pub const UI_SCALE_PRESETS: &[f32] = &[0.75, 0.90, 1.00, 1.10, 1.25, 1.50, 1.75, 2.00, 2.50, 3.00];
+
+/// Stops that `Ctrl+=` / `Ctrl+-` step through.
+const UI_SCALE_STEPS: &[f32] = &[
+    0.50, 0.67, 0.75, 0.80, 0.90, 1.00, 1.10, 1.25, 1.50, 1.75, 2.00, 2.50, 3.00,
 ];
+
+/// The next step up (`dir > 0`) or down from `scale`, staying in range.
+pub fn step_ui_scale(scale: f32, dir: i32) -> f32 {
+    let next = if dir > 0 {
+        UI_SCALE_STEPS.iter().copied().find(|&s| s > scale + 0.005)
+    } else {
+        UI_SCALE_STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&s| s < scale - 0.005)
+    };
+    next.unwrap_or(scale).clamp(MIN_UI_SCALE, MAX_UI_SCALE)
+}
+
+/// Read a `--ui-scale` value: `auto` gives `Some(None)`; `150`, `150%` and
+/// `1.5` all give 150%. Anything else is `None`.
+pub fn parse_ui_scale(arg: &str) -> Option<Option<f32>> {
+    let a = arg.trim();
+    if a.eq_ignore_ascii_case("auto") {
+        return Some(None);
+    }
+    let v: f32 = a.trim_end_matches('%').trim().parse().ok()?;
+    let scale = if a.ends_with('%') || v > 4.0 {
+        v / 100.0
+    } else {
+        v
+    };
+    (scale.is_finite() && (MIN_UI_SCALE..=MAX_UI_SCALE).contains(&scale)).then_some(Some(scale))
+}
+
+/// The scale Auto picks. When the OS already scales the window
+/// (`native_ppp > 1`) that is kept as is. When it reports no scaling, which is
+/// common on Linux and on 4K screens left at 100%, the interface grows with
+/// the monitor so it reads like a 1080p screen: 1440p gives 125%, 4K 200%.
+pub fn auto_ui_scale(native_ppp: f32, monitor_height_px: Option<f32>) -> f32 {
+    if native_ppp > 1.01 {
+        return 1.0;
+    }
+    let Some(physical) = monitor_height_px.filter(|h| h.is_finite() && *h > 0.0) else {
+        return 1.0;
+    };
+    // Round down to a quarter step so text never grows past what fits.
+    let quarter = ((physical / 1080.0) * 4.0 + 0.05).floor() / 4.0;
+    quarter.clamp(1.0, MAX_UI_SCALE)
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -40,9 +86,12 @@ pub struct ViewerPrefs {
     /// Show the bottom Activity / Output Log panel (hidden by default for a cleaner view).
     #[serde(default)]
     pub show_output_log: bool,
-    /// UI zoom / text size multiplier (0.85..=1.40).
+    /// Interface scale (0.50..=3.00), used when `ui_scale_auto` is off.
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
+    /// Pick the interface scale from the screen (see [`auto_ui_scale`]).
+    #[serde(default = "default_true")]
+    pub ui_scale_auto: bool,
     /// Recently opened files, newest first.
     #[serde(default)]
     pub recent_files: Vec<PathBuf>,
@@ -74,6 +123,7 @@ impl Default for ViewerPrefs {
             show_bones: false,
             show_output_log: false,
             ui_scale: 1.0,
+            ui_scale_auto: true,
             recent_files: Vec::new(),
             check_updates_on_startup: true,
             last_folder: None,
@@ -217,6 +267,10 @@ impl ViewerPrefs {
             return Self::default();
         };
         let mut prefs: Self = serde_json::from_str(&raw).unwrap_or_default();
+        // Prefs saved before Auto existed keep a size the user picked by hand.
+        if !raw.contains("\"ui_scale_auto\"") && (prefs.ui_scale - 1.0).abs() > 0.005 {
+            prefs.ui_scale_auto = false;
+        }
         prefs.exposure = prefs.exposure.clamp(MIN_EXPOSURE, MAX_EXPOSURE);
         prefs.ui_scale = prefs.ui_scale.clamp(MIN_UI_SCALE, MAX_UI_SCALE);
         prefs.recent_files.truncate(MAX_RECENT_FILES);
@@ -274,6 +328,7 @@ mod tests {
             show_bones: true,
             show_output_log: true,
             ui_scale: 1.15,
+            ui_scale_auto: false,
             recent_files: vec![PathBuf::from("/games/UT2004/Animations/HumanFemaleA.ukx")],
             check_updates_on_startup: false,
             last_folder: Some(PathBuf::from("/games/UT2004")),
@@ -291,6 +346,7 @@ mod tests {
         assert_eq!(partial.lighting, LightingPreset::StudioBright);
         assert!(!partial.show_output_log);
         assert!((partial.ui_scale - 1.0).abs() < 1e-6);
+        assert!(partial.ui_scale_auto);
         assert!(partial.recent_files.is_empty());
         // Old prefs files without the field keep update checks on.
         assert!(partial.check_updates_on_startup);
@@ -427,5 +483,43 @@ mod output_dir_tests {
             non_empty_parent(Path::new("nested/viewer-bridge.json")),
             Some(Path::new("nested"))
         );
+    }
+
+    #[test]
+    fn ui_scale_steps_and_auto() {
+        assert!((step_ui_scale(1.0, 1) - 1.10).abs() < 1e-6);
+        assert!((step_ui_scale(1.0, -1) - 0.90).abs() < 1e-6);
+        assert!((step_ui_scale(1.15, 1) - 1.25).abs() < 1e-6);
+        assert!((step_ui_scale(3.0, 1) - 3.0).abs() < 1e-6);
+        assert!((step_ui_scale(0.5, -1) - 0.5).abs() < 1e-6);
+        // OS already scales: keep it.
+        assert_eq!(auto_ui_scale(1.5, Some(1440.0)), 1.0);
+        // No OS scaling: grow with the monitor.
+        assert_eq!(auto_ui_scale(1.0, Some(1080.0)), 1.0);
+        assert_eq!(auto_ui_scale(1.0, Some(1440.0)), 1.25);
+        assert_eq!(auto_ui_scale(1.0, Some(2160.0)), 2.0);
+        assert_eq!(auto_ui_scale(1.0, Some(2880.0)), 2.5);
+        assert_eq!(auto_ui_scale(1.0, None), 1.0);
+        assert_eq!(parse_ui_scale("auto"), Some(None));
+        assert_eq!(parse_ui_scale("150"), Some(Some(1.5)));
+        assert_eq!(parse_ui_scale("150%"), Some(Some(1.5)));
+        assert_eq!(parse_ui_scale("1.5"), Some(Some(1.5)));
+        assert_eq!(parse_ui_scale("2"), Some(Some(2.0)));
+        assert_eq!(parse_ui_scale("900"), None);
+        assert_eq!(parse_ui_scale("big"), None);
+    }
+
+    #[test]
+    fn old_prefs_keep_a_hand_picked_scale() {
+        let dir = std::env::temp_dir().join(format!("unrealizer-prefs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prefs.json");
+        std::fs::write(&path, r#"{"ui_scale":1.3}"#).unwrap();
+        let p = ViewerPrefs::load_from(&path);
+        assert!(!p.ui_scale_auto);
+        assert!((p.ui_scale - 1.3).abs() < 1e-6);
+        std::fs::write(&path, r#"{"ui_scale":1.0}"#).unwrap();
+        assert!(ViewerPrefs::load_from(&path).ui_scale_auto);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -405,7 +405,7 @@ fn browser_deep_search_finds_file_in_closed_subfolder() {
 }
 
 #[test]
-fn right_tabs_remain_reachable_at_narrow_width_and_large_text_size() {
+fn right_tabs_remain_reachable_at_narrow_width_and_large_ui_scale() {
     clean_profile();
     let mut h = Harness::builder()
         .with_size([1000.0, 700.0])
@@ -421,8 +421,69 @@ fn right_tabs_remain_reachable_at_narrow_width_and_large_text_size() {
     settle(&mut h);
     assert!(
         !shows(&h, "Nothing selected"),
-        "Photo Mode tab stays clickable at 1000x700 and 130% Text Size"
+        "Photo Mode tab stays clickable at 1000x700 and 130% UI Scale"
     );
+    let ctx = h.ctx.clone();
+    h.state_mut().set_ui_scale_auto(&ctx);
+}
+
+/// UI Scale: pick a size from the View menu, step it with the keyboard,
+/// reset it, and go back to Auto. Everything, not just text, follows.
+#[test]
+fn ui_scale_menu_and_shortcuts() {
+    let mut h = app(None);
+    let zoom = |h: &Harness<'_, ViewerApp>| (h.ctx.zoom_factor() * 100.0).round() as i32;
+    // Journeys share one prefs folder, so start from Auto.
+    let ctx = h.ctx.clone();
+    h.state_mut().set_ui_scale_auto(&ctx);
+    settle(&mut h);
+    assert_eq!(
+        zoom(&h),
+        100,
+        "the test window reports no monitor, so Auto is 100%"
+    );
+
+    h.get_by_label("View").click();
+    settle(&mut h);
+    h.get_by_label("UI Scale (Auto, 100%)").click();
+    settle(&mut h);
+    h.get_by_label("150%").click();
+    settle(&mut h);
+    assert_eq!(zoom(&h), 150);
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Equals);
+    settle(&mut h);
+    assert_eq!(zoom(&h), 175);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Minus);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Minus);
+    settle(&mut h);
+    assert_eq!(zoom(&h), 125);
+
+    // The main screen still fits at 150% in a 1440x900 window.
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Equals);
+    settle(&mut h);
+    h.get_by_label("Photo Mode").click();
+    settle(&mut h);
+    assert!(
+        !shows(&h, "Nothing selected"),
+        "Photo Mode tab reachable at 150%"
+    );
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Num0);
+    settle(&mut h);
+    assert_eq!(zoom(&h), 100);
+
+    h.get_by_label("View").click();
+    settle(&mut h);
+    h.get_by_label("UI Scale (100%)").click();
+    settle(&mut h);
+    h.get_by_label_contains("Auto (").click();
+    settle(&mut h);
+    // The test window reports no monitor, so Auto means 100%.
+    assert_eq!(zoom(&h), 100);
+    h.get_by_label("View").click();
+    settle(&mut h);
+    assert!(shows(&h, "UI Scale (Auto, 100%)"));
 }
 
 /// A YouTube viewer reported that clicking the AES key box closed the

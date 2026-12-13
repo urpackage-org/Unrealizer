@@ -160,7 +160,7 @@ The **Tools** menu opens the same tabs.
 | **File** | **⬇ 3D Print…** (Ctrl+P, see [3D printing](3d-print.md)), **Clear viewport** (close the open asset), **Quit** (Ctrl+Q) |
 | **Edit** | **🔍 Search assets** (Ctrl+F), **⟲ Undo** and **⟳ Redo** for the builders |
 | **Tools** | **☰ Details**, **🔨 Character Builder**, **🗺 Map Builder**, **📷 Photo Mode**, **🔫 Weapon Builder** |
-| **View** | **⛶ Frame asset**, **⟲ Reset camera**, every **Shading** mode, every **Backdrop**, model lighting and brightness, **Grid**, **Skeleton** |
+| **View** | **⛶ Frame asset**, **⟲ Reset camera**, every **Shading** mode, every **Backdrop**, model lighting and brightness, **UI Scale**, **Grid**, **Skeleton** |
 | **Theme** | Interface colours: Studio Slate (default), Studio Light, Warm Paper, High Contrast, Unreal Dark |
 | **UE4/5** | Settings for UE4/UE5 games: engine **Version**, **AES key**, **.usmap** file. See [Games](games.md#ue4-and-ue5-games) |
 | **Help** | **Search actions…** (Ctrl+K), **📖 User guide**, **🐞 Report a Problem…**, **📂 Open Logs Folder**, **🔄 Check for Updates**, **Check for updates on startup** |
@@ -189,9 +189,17 @@ By default into `Documents/Unrealizer/` (on Linux, your XDG documents folder):
 
 Each save shows the path first, so you can change it.
 
+## UI Scale
+
+**View > UI Scale** makes the whole interface bigger or smaller: text, buttons, panels and dialogs. The 3D view still renders at your screen's full resolution.
+
+- **Auto** (the default) follows your screen. If your system already scales apps, Unrealizer keeps that. If it doesn't (common on Linux, or a 4K monitor left at 100%), Auto picks 125% on a 1440p monitor and 200% on 4K.
+- Pick a size from 75% to 300%, or press **Ctrl+=** and **Ctrl+-** to step it. **Ctrl+0** goes back to 100%.
+- If the interface is too small or too big to use, start the viewer with a size: `unrealizer-viewer --ui-scale 150` (or `--ui-scale auto`).
+
 ## Settings
 
-Theme, backdrop, lighting, brightness and the update check are remembered between runs. **Reset look** in the View menu puts the look back to the defaults.
+Theme, backdrop, lighting, brightness, UI Scale and the update check are remembered between runs. **Reset look** in the View menu puts the look back to the defaults.
 
 ## Esc
 

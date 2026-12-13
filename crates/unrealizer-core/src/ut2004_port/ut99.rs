@@ -230,21 +230,37 @@ fn bake_neutral_standing_frame(character: &mut IrCharacter) -> Option<String> {
         "All",
     ];
 
-    let picked_seq = PREFERRED.iter().find_map(|pat| {
-        character
-            .mesh
-            .morph_sequences
+    // Candidates in preference order (one per pattern, no repeats).
+    let mut cand_idx: Vec<usize> = Vec::new();
+    for pat in PREFERRED {
+        let seqs = &character.mesh.morph_sequences;
+        let pl = pat.to_ascii_lowercase();
+        let found = seqs
             .iter()
-            .find(|s| s.name.eq_ignore_ascii_case(pat))
+            .position(|s| s.name.eq_ignore_ascii_case(pat))
             .or_else(|| {
-                let pl = pat.to_ascii_lowercase();
-                character
-                    .mesh
-                    .morph_sequences
-                    .iter()
-                    .find(|s| s.name.to_ascii_lowercase().contains(&pl))
-            })
-    });
+                seqs.iter()
+                    .position(|s| s.name.to_ascii_lowercase().contains(&pl))
+            });
+        if let Some(i) = found {
+            if !cand_idx.contains(&i) {
+                cand_idx.push(i);
+            }
+        }
+    }
+    // Some UE1 characters (Female1/2) open `Wave` in a deep wide crouch; a
+    // later candidate that stands clearly taller and narrower wins.
+    let extents: Vec<(f32, f32)> = cand_idx
+        .iter()
+        .map(|&i| {
+            frame_extent(
+                &character.mesh,
+                character.mesh.morph_sequences[i].start_frame as usize,
+            )
+        })
+        .collect();
+    let picked_seq =
+        pick_upright_candidate(&extents).map(|k| &character.mesh.morph_sequences[cand_idx[k]]);
 
     let chosen_name = picked_seq.map(|s| s.name.clone());
     if let Some(seq) = picked_seq {
@@ -271,6 +287,42 @@ fn bake_neutral_standing_frame(character: &mut IrCharacter) -> Option<String> {
     character.mesh.morph_targets.clear();
     character.mesh.morph_sequences.clear();
     chosen_name
+}
+
+/// `(height, horizontal spread)` of the vertex frame `frame_idx` (frame 0 is
+/// the base vertex array, frame `i` adds `morph_targets[i - 1]`).
+fn frame_extent(mesh: &crate::ir::IrSkeletalMesh, frame_idx: usize) -> (f32, f32) {
+    let deltas = frame_idx
+        .checked_sub(1)
+        .and_then(|i| mesh.morph_targets.get(i))
+        .map(|mt| &mt.position_deltas)
+        .filter(|d| d.len() == mesh.vertices.len());
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for (vi, v) in mesh.vertices.iter().enumerate() {
+        for a in 0..3 {
+            let p = v.position[a] + deltas.map_or(0.0, |d| d[vi][a]);
+            lo[a] = lo[a].min(p);
+            hi[a] = hi[a].max(p);
+        }
+    }
+    if lo[0] > hi[0] {
+        return (0.0, 0.0);
+    }
+    (hi[2] - lo[2], (hi[0] - lo[0]) + (hi[1] - lo[1]))
+}
+
+/// Index of the candidate to bake. The first is the default; a later one
+/// replaces it when at least 7% taller and at most 72% as wide.
+fn pick_upright_candidate(extents: &[(f32, f32)]) -> Option<usize> {
+    let &(first_h, first_w) = extents.first()?;
+    Some(
+        extents
+            .iter()
+            .skip(1)
+            .position(|&(h, w)| h >= 1.07 * first_h && w <= 0.72 * first_w)
+            .map_or(0, |k| k + 1),
+    )
 }
 
 struct DonorSpec {
@@ -1097,7 +1149,9 @@ fn fit_and_retarget_ut99_biped(
     }
     comps.sort_by_key(|c| std::cmp::Reverse(c.len()));
     let main_comp = comps[0].clone();
-    if main_comp.len() < nw / 2 {
+    // Multi-part meshes (armor/horn/hoof pieces such as `TCowMesh`) are
+    // accepted; only shattered soup is rejected.
+    if main_comp.len() < nw / 4 {
         return None;
     }
     for island in comps.iter().skip(1) {
@@ -1169,11 +1223,14 @@ fn fit_and_retarget_ut99_biped(
             let db = len(sub(wpos[b], center));
             da.total_cmp(&db)
         })?;
-    let head_seed = *main_comp
+    // Every island is bridged onto the main body above, so all vertices take
+    // part in head / foot / arm tracing.
+    let all_verts: Vec<usize> = (0..nw).collect();
+    let head_seed = *all_verts
         .iter()
         .max_by(|&&a, &&b| wpos[a][2].total_cmp(&wpos[b][2]))?;
 
-    let low_verts: Vec<usize> = main_comp
+    let low_verts: Vec<usize> = all_verts
         .iter()
         .copied()
         .filter(|&u| wpos[u][2] <= z0 + 0.14 * h)
@@ -1196,7 +1253,7 @@ fn fit_and_retarget_ut99_biped(
     let (d_chest, _, prev_chest) = multi_source_dijkstra(&adj, &[(chest_seed, 0)]);
     let (d_feet, _, _) = multi_source_dijkstra(&adj, &[(l_foot_seed, 0), (r_foot_seed, 1)]);
 
-    let arm_cands: Vec<usize> = main_comp
+    let arm_cands: Vec<usize> = all_verts
         .iter()
         .copied()
         .filter(|&u| {
@@ -1280,26 +1337,30 @@ fn fit_and_retarget_ut99_biped(
     let (l_leg_path, l_hip_node) = trim_leg(l_foot_seed);
     let (r_leg_path, r_hip_node) = trim_leg(r_foot_seed);
 
+    let quadruped_barrel = is_quadruped_barrel(&wpos, lo, hi, z0, h);
+
     // 5. Square up combat-stance yaw skew BEFORE region segmentation & unfolding!
     //    UT99 idle frames (`Breath1`, `StillSmFr`) often turn the soldier ~35 deg
     //    sideways (right shoulder/foot forward, left shoulder/foot back). Rotating
     //    the mesh around its XY center so `L_Shoulder - R_Shoulder` aligns with
     //    donor `lat_axis` puts BOTH shoulders and BOTH legs square on UT2004's rig.
-    let sh_vec = sub(wpos[l_sh_node], wpos[r_sh_node]);
-    if let Some(sh_dir) = normalize([sh_vec[0], sh_vec[1], 0.0]) {
-        let cos_a = dot(sh_dir, lat_axis).clamp(-1.0, 1.0);
-        let sin_a = sh_dir[0] * lat_axis[1] - sh_dir[1] * lat_axis[0];
-        let yaw_rad = sin_a.atan2(cos_a);
-        if yaw_rad.abs() > 0.03 && yaw_rad.abs() < 0.95 {
-            let (s, c) = (0.5 * yaw_rad).sin_cos();
-            let q_sq: Q = [0.0, 0.0, s, c];
-            let piv = [center[0], center[1], 0.0];
-            for p in &mut wpos {
-                *p = add(piv, qrot(q_sq, sub(*p, piv)));
-            }
-            for v in &mut character.mesh.vertices {
-                v.position = add(piv, qrot(q_sq, sub(v.position, piv)));
-                v.normal = qrot(q_sq, v.normal);
+    if !quadruped_barrel {
+        let sh_vec = sub(wpos[l_sh_node], wpos[r_sh_node]);
+        if let Some(sh_dir) = normalize([sh_vec[0], sh_vec[1], 0.0]) {
+            let cos_a = dot(sh_dir, lat_axis).clamp(-1.0, 1.0);
+            let sin_a = sh_dir[0] * lat_axis[1] - sh_dir[1] * lat_axis[0];
+            let yaw_rad = sin_a.atan2(cos_a);
+            if yaw_rad.abs() > 0.03 && yaw_rad.abs() < 0.95 {
+                let (s, c) = (0.5 * yaw_rad).sin_cos();
+                let q_sq: Q = [0.0, 0.0, s, c];
+                let piv = [center[0], center[1], 0.0];
+                for p in &mut wpos {
+                    *p = add(piv, qrot(q_sq, sub(*p, piv)));
+                }
+                for v in &mut character.mesh.vertices {
+                    v.position = add(piv, qrot(q_sq, sub(v.position, piv)));
+                    v.normal = qrot(q_sq, v.normal);
+                }
             }
         }
     }
@@ -1370,6 +1431,15 @@ fn fit_and_retarget_ut99_biped(
                 }
             }
         }
+        // Four-armed meshes (UT99 `tnalimesh`): drop the lower arm pair so
+        // the shoulder/elbow/hand chain follows the upper arms only.
+        let profile: Vec<(f32, f32)> = reached
+            .iter()
+            .map(|&u| (wpos[u][2], lat_of(wpos[u]) * side))
+            .collect();
+        if let Some(cut_z) = lower_arm_pair_cut(&profile, h) {
+            reached.retain(|&u| wpos[u][2] >= cut_z);
+        }
         reached
     };
 
@@ -1406,7 +1476,18 @@ fn fit_and_retarget_ut99_biped(
     let (rarm_a, rarm_b) = rough_arm_seg(&arm_reach_r, wpos[r_sh_node], wpos[r_arm_path[0]]);
 
     let mut region_of = vec![REG_CORE; nw];
-    if use_lat_arms {
+    if quadruped_barrel {
+        // Horizontal quadruped barrel (UT99 `TCowMesh`): keep the entire
+        // barrel belly, flanks, head, and back cannon on `REG_CORE` so thigh/arm
+        // swings never tear diagonal belly polygons; only the 4 hooves & shins
+        // below the belly (`z < z0 + 0.19 H`) follow Left/Right leg articulation.
+        for (u, &p) in wpos.iter().enumerate() {
+            let lat = lat_of(p);
+            if p[2] < z0 + 0.19 * h && lat.abs() <= 0.30 * h {
+                region_of[u] = if lat >= 0.0 { REG_LLEG } else { REG_RLEG };
+            }
+        }
+    } else if use_lat_arms {
         for (u, &p) in wpos.iter().enumerate() {
             let lat = lat_of(p);
             if p[2] >= z_nck - 1.5 {
@@ -1610,34 +1691,36 @@ fn fit_and_retarget_ut99_biped(
     // Build fitted world joint positions `j_pos[b]` (starting from donor and
     // placing UT99's exact shoulders, elbows, hands, hips, knees, feet).
     let mut j_pos: Vec<V3> = dg.iter().map(|xf| xf.t).collect();
-    j_pos[b_luarm] = u_lsh;
-    j_pos[b_lfarm] = u_lel;
-    j_pos[b_lhand] = u_lha;
-    j_pos[b_ruarm] = u_rsh;
-    j_pos[b_rfarm] = u_rel;
-    j_pos[b_rhand] = u_rha;
-    j_pos[b_lthigh] = [u_lhip[0], u_lhip[1], dg[b_lthigh].t[2]];
-    j_pos[b_lcalf] = [u_lkn[0], u_lkn[1], dg[b_lcalf].t[2]];
-    j_pos[b_lfoot] = [u_lft[0], u_lft[1], dg[b_lfoot].t[2]];
-    j_pos[b_rthigh] = [u_rhip[0], u_rhip[1], dg[b_rthigh].t[2]];
-    j_pos[b_rcalf] = [u_rkn[0], u_rkn[1], dg[b_rcalf].t[2]];
-    j_pos[b_rfoot] = [u_rft[0], u_rft[1], dg[b_rfoot].t[2]];
+    if !quadruped_barrel {
+        j_pos[b_luarm] = u_lsh;
+        j_pos[b_lfarm] = u_lel;
+        j_pos[b_lhand] = u_lha;
+        j_pos[b_ruarm] = u_rsh;
+        j_pos[b_rfarm] = u_rel;
+        j_pos[b_rhand] = u_rha;
+        j_pos[b_lthigh] = [u_lhip[0], u_lhip[1], dg[b_lthigh].t[2]];
+        j_pos[b_lcalf] = [u_lkn[0], u_lkn[1], dg[b_lcalf].t[2]];
+        j_pos[b_lfoot] = [u_lft[0], u_lft[1], dg[b_lfoot].t[2]];
+        j_pos[b_rthigh] = [u_rhip[0], u_rhip[1], dg[b_rthigh].t[2]];
+        j_pos[b_rcalf] = [u_rkn[0], u_rkn[1], dg[b_rcalf].t[2]];
+        j_pos[b_rfoot] = [u_rft[0], u_rft[1], dg[b_rfoot].t[2]];
 
-    if let Some(fi) = b_lfing {
-        let dir = normalize(sub(u_lha, u_lel)).unwrap_or([0.0, 0.0, -1.0]);
-        let flen = len(sub(dg[fi].t, dg[b_lhand].t)).max(6.0);
-        j_pos[fi] = add(j_pos[b_lhand], scale(dir, flen));
-    }
-    if let Some(fi) = b_rfing {
-        let dir = normalize(sub(u_rha, u_rel)).unwrap_or([0.0, 0.0, -1.0]);
-        let flen = len(sub(dg[fi].t, dg[b_rhand].t)).max(6.0);
-        j_pos[fi] = add(j_pos[b_rhand], scale(dir, flen));
-    }
-    if let Some(ti) = b_ltoe {
-        j_pos[ti] = add(j_pos[b_lfoot], sub(dg[ti].t, dg[b_lfoot].t));
-    }
-    if let Some(ti) = b_rtoe {
-        j_pos[ti] = add(j_pos[b_rfoot], sub(dg[ti].t, dg[b_rfoot].t));
+        if let Some(fi) = b_lfing {
+            let dir = normalize(sub(u_lha, u_lel)).unwrap_or([0.0, 0.0, -1.0]);
+            let flen = len(sub(dg[fi].t, dg[b_lhand].t)).max(6.0);
+            j_pos[fi] = add(j_pos[b_lhand], scale(dir, flen));
+        }
+        if let Some(fi) = b_rfing {
+            let dir = normalize(sub(u_rha, u_rel)).unwrap_or([0.0, 0.0, -1.0]);
+            let flen = len(sub(dg[fi].t, dg[b_rhand].t)).max(6.0);
+            j_pos[fi] = add(j_pos[b_rhand], scale(dir, flen));
+        }
+        if let Some(ti) = b_ltoe {
+            j_pos[ti] = add(j_pos[b_lfoot], sub(dg[ti].t, dg[b_lfoot].t));
+        }
+        if let Some(ti) = b_rtoe {
+            j_pos[ti] = add(j_pos[b_rfoot], sub(dg[ti].t, dg[b_rfoot].t));
+        }
     }
 
     // Build fitted world bind orientations `w_bind[b]`: turn each limb bone's
@@ -1645,33 +1728,35 @@ fn fit_and_retarget_ut99_biped(
     // UT99's `Wave[0]` limb! Spine, Pelvis, Clavicles, Neck, Head stay aligned
     // to stock UT2004 bind axes.
     let mut w_bind: Vec<Q> = dg.iter().map(|xf| xf.q).collect();
-    let align_bone_dir = |w_b: &mut [Q], b: usize, child: usize| {
-        let s_vec = sub(dg[child].t, dg[b].t);
-        let u_vec = sub(j_pos[child], j_pos[b]);
-        if len(s_vec) > 1e-3 && len(u_vec) > 1e-3 {
-            w_b[b] = qnorm(qmul(qswing(s_vec, u_vec), dg[b].q));
+    if !quadruped_barrel {
+        let align_bone_dir = |w_b: &mut [Q], b: usize, child: usize| {
+            let s_vec = sub(dg[child].t, dg[b].t);
+            let u_vec = sub(j_pos[child], j_pos[b]);
+            if len(s_vec) > 1e-3 && len(u_vec) > 1e-3 {
+                w_b[b] = qnorm(qmul(qswing(s_vec, u_vec), dg[b].q));
+            }
+        };
+        align_bone_dir(&mut w_bind, b_luarm, b_lfarm);
+        align_bone_dir(&mut w_bind, b_lfarm, b_lhand);
+        if let Some(fi) = b_lfing {
+            align_bone_dir(&mut w_bind, b_lhand, fi);
+            w_bind[fi] = w_bind[b_lhand];
+        } else {
+            w_bind[b_lhand] = w_bind[b_lfarm];
         }
-    };
-    align_bone_dir(&mut w_bind, b_luarm, b_lfarm);
-    align_bone_dir(&mut w_bind, b_lfarm, b_lhand);
-    if let Some(fi) = b_lfing {
-        align_bone_dir(&mut w_bind, b_lhand, fi);
-        w_bind[fi] = w_bind[b_lhand];
-    } else {
-        w_bind[b_lhand] = w_bind[b_lfarm];
+        align_bone_dir(&mut w_bind, b_ruarm, b_rfarm);
+        align_bone_dir(&mut w_bind, b_rfarm, b_rhand);
+        if let Some(fi) = b_rfing {
+            align_bone_dir(&mut w_bind, b_rhand, fi);
+            w_bind[fi] = w_bind[b_rhand];
+        } else {
+            w_bind[b_rhand] = w_bind[b_rfarm];
+        }
+        align_bone_dir(&mut w_bind, b_lthigh, b_lcalf);
+        align_bone_dir(&mut w_bind, b_lcalf, b_lfoot);
+        align_bone_dir(&mut w_bind, b_rthigh, b_rcalf);
+        align_bone_dir(&mut w_bind, b_rcalf, b_rfoot);
     }
-    align_bone_dir(&mut w_bind, b_ruarm, b_rfarm);
-    align_bone_dir(&mut w_bind, b_rfarm, b_rhand);
-    if let Some(fi) = b_rfing {
-        align_bone_dir(&mut w_bind, b_rhand, fi);
-        w_bind[fi] = w_bind[b_rhand];
-    } else {
-        w_bind[b_rhand] = w_bind[b_rfarm];
-    }
-    align_bone_dir(&mut w_bind, b_lthigh, b_lcalf);
-    align_bone_dir(&mut w_bind, b_lcalf, b_lfoot);
-    align_bone_dir(&mut w_bind, b_rthigh, b_rcalf);
-    align_bone_dir(&mut w_bind, b_rcalf, b_rfoot);
 
     let mut fitted_skel = donor_skeleton.clone();
     let fitted_set: HashSet<usize> = [
@@ -1781,23 +1866,33 @@ fn fit_and_retarget_ut99_biped(
                 } else {
                     (b_rthigh, b_rcalf, b_rfoot)
                 };
-                let z_th = j_pos[b_th][2];
-                let z_kn = j_pos[b_ca][2];
-                let z_an = j_pos[b_ft][2];
-                if p[2] >= z_th - 0.04 * h {
-                    blend2(b_th, b_pelvis, p[2], z_th - 0.04 * h, z_th + 0.02 * h)
-                } else if p[2] >= z_kn - 2.5 {
-                    blend2(b_ca, b_th, p[2], z_kn - 2.5, z_kn + 2.5)
-                } else if p[2] >= z_an - 1.5 {
-                    blend2(b_ft, b_ca, p[2], z_an - 1.5, z_an + 2.0)
+                if quadruped_barrel {
+                    if p[2] < z0 + 0.08 * h {
+                        blend2(b_ft, b_ca, p[2], z0 + 0.05 * h, z0 + 0.09 * h)
+                    } else {
+                        blend2(b_ca, b_pelvis, p[2], z0 + 0.09 * h, z0 + 0.19 * h)
+                    }
                 } else {
-                    vec![(b_ft, 1.0)]
+                    let z_th = j_pos[b_th][2];
+                    let z_kn = j_pos[b_ca][2];
+                    let z_an = j_pos[b_ft][2];
+                    if p[2] >= z_th - 0.04 * h {
+                        blend2(b_th, b_pelvis, p[2], z_th - 0.04 * h, z_th + 0.02 * h)
+                    } else if p[2] >= z_kn - 2.5 {
+                        blend2(b_ca, b_th, p[2], z_kn - 2.5, z_kn + 2.5)
+                    } else if p[2] >= z_an - 1.5 {
+                        blend2(b_ft, b_ca, p[2], z_an - 1.5, z_an + 2.0)
+                    } else {
+                        vec![(b_ft, 1.0)]
+                    }
                 }
             }
             _ => {
-                // Core torso: smoothstep Pelvis -> Spine -> Spine1 -> Spine2
-                // (`Pelvis` owns the entire waist/belt/hips ring!).
-                if p[2] <= z_pel + 4.0 {
+                if quadruped_barrel {
+                    vec![(b_pelvis, 1.0)]
+                } else if p[2] <= z_pel + 4.0 {
+                    // Core torso: smoothstep Pelvis -> Spine -> Spine1 -> Spine2
+                    // (`Pelvis` owns the entire waist/belt/hips ring!).
                     vec![(b_pelvis, 1.0)]
                 } else if p[2] <= z_sp + 4.0 {
                     blend2(b_pelvis, b_spine, p[2], z_pel + 4.0, z_sp + 4.0)
@@ -3220,6 +3315,8 @@ fn transfer_ps2_rig_to_pc_ut99(
     character.mesh.legacy_placement = None;
     character.skeleton = ps2_mesh.skeleton;
     character.sync_mesh_skeleton();
+    let mut ps2_anims = ps2_anims;
+    sanitize_ps2_anims(&mut ps2_anims, &character.skeleton);
     character.animations = ps2_anims;
     character.mesh.ensure_smooth_normals();
 
@@ -3229,6 +3326,111 @@ fn transfer_ps2_rig_to_pc_ut99(
         (best_med / ps_h) * 100.0,
         character.animations.len()
     ))
+}
+
+/// True for a wide horizontal quadruped barrel (e.g. UT99 `TCowMesh`) whose
+/// chest & belly fill the lower central region (`0.24 H..0.52 H`) across both axes.
+fn is_quadruped_barrel(wpos: &[V3], lo: V3, hi: V3, z0: f32, h: f32) -> bool {
+    if !h.is_finite() || h <= 0.0 || wpos.is_empty() {
+        return false;
+    }
+    let x_span = hi[0] - lo[0];
+    let y_span = hi[1] - lo[1];
+    if x_span.min(y_span) < 0.65 * h {
+        return false;
+    }
+    let mut bx_lo = f32::INFINITY;
+    let mut bx_hi = f32::NEG_INFINITY;
+    let mut by_lo = f32::INFINITY;
+    let mut by_hi = f32::NEG_INFINITY;
+    let cx = 0.5 * (lo[0] + hi[0]);
+    let cy = 0.5 * (lo[1] + hi[1]);
+    let mut low_mid = 0usize;
+    for p in wpos {
+        if p[2] >= z0 + 0.24 * h && p[2] <= z0 + 0.52 * h {
+            bx_lo = bx_lo.min(p[0]);
+            bx_hi = bx_hi.max(p[0]);
+            by_lo = by_lo.min(p[1]);
+            by_hi = by_hi.max(p[1]);
+            if p[2] <= z0 + 0.48 * h && (p[0] - cx).abs() < 0.22 * h && (p[1] - cy).abs() < 0.22 * h
+            {
+                low_mid += 1;
+            }
+        }
+    }
+    let band_min = (bx_hi - bx_lo).min(by_hi - by_lo);
+    let band_max = (bx_hi - bx_lo).max(by_hi - by_lo);
+    band_max >= 0.60 * h && band_min >= 0.35 * h && low_mid >= 12
+}
+
+/// Detect a second, lower arm pair in the lateral arm reach set. `points`
+/// are `(z, lateral distance)`. Bins the set by height (0.04 H) and keeps the
+/// widest lateral reach per bin; a bin whose reach is under 80% of the widest
+/// bins both above and below it (each side holding at least 8 points) is a
+/// neck between two arms. Returns the height to cut at (the top of that
+/// bin), or `None` for an ordinary single arm.
+fn lower_arm_pair_cut(points: &[(f32, f32)], h: f32) -> Option<f32> {
+    if points.len() < 16 || h <= 0.0 {
+        return None;
+    }
+    let bin_h = 0.04 * h;
+    let z_min = points.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+    let nbins = points
+        .iter()
+        .map(|p| ((p.0 - z_min) / bin_h) as usize)
+        .max()?
+        + 1;
+    let mut reach = vec![0.0f32; nbins];
+    let mut count = vec![0usize; nbins];
+    for &(z, lat) in points {
+        let b = ((z - z_min) / bin_h) as usize;
+        reach[b] = reach[b].max(lat);
+        count[b] += 1;
+    }
+    // Walk from the top down so the highest neck wins.
+    for i in (1..nbins.saturating_sub(1)).rev() {
+        if count[i] == 0 {
+            continue;
+        }
+        let above = reach[i + 1..].iter().copied().fold(0.0, f32::max);
+        let below = reach[..i].iter().copied().fold(0.0, f32::max);
+        let n_above: usize = count[i + 1..].iter().sum();
+        let n_below: usize = count[..i].iter().sum();
+        if n_above >= 8 && n_below >= 8 && reach[i] <= 0.8 * above.min(below) {
+            return Some(z_min + (i + 1) as f32 * bin_h);
+        }
+    }
+    None
+}
+
+/// Clean PS2 `.psa` tracks before they drive the PC mesh: the shipped
+/// `ut_ps2_skaarj.PSA` holds NaN translations (`DodgeB`) and child-bone
+/// translations that disagree with the `.psk` bind. Only the root and
+/// pelvis keep animated translation (non-finite keys fall back to bind);
+/// every other bone holds its bind translation. Degenerate rotation keys
+/// fall back to the bind rotation.
+fn sanitize_ps2_anims(anims: &mut [IrAnimSequence], skeleton: &IrSkeleton) {
+    let finite = |v: &[f32]| v.iter().all(|c| c.is_finite());
+    for seq in anims {
+        for tr in &mut seq.tracks {
+            let Some(bone) = skeleton.bones.get(tr.bone) else {
+                continue;
+            };
+            let moves = tr.bone == 0 || bone.name.eq_ignore_ascii_case("bip01 pelvis");
+            for t in &mut tr.translations {
+                if !moves || !finite(t) {
+                    *t = bone.bind_translation;
+                }
+            }
+            let bind_q = qnorm(bone.bind_rotation);
+            for q in &mut tr.rotations {
+                let norm2: f32 = q.iter().map(|c| c * c).sum();
+                if !finite(q) || norm2 < 1e-8 {
+                    *q = bind_q;
+                }
+            }
+        }
+    }
 }
 
 fn vertex_slots(mesh: &crate::ir::IrSkeletalMesh) -> Vec<i32> {
@@ -3302,6 +3504,7 @@ fn load_ut99_ps2_psk_source(
         let psa_bytes = std::fs::read(pp)?;
         let (_, seqs) = crate::assets::psk::read_psa(&psa_bytes, Some(&mesh.skeleton))?;
         animations = seqs;
+        sanitize_ps2_anims(&mut animations, &mesh.skeleton);
         notes.push(format!(
             "attached PS2 UT99 PSA `{}` ({} sequences)",
             pp.file_name().and_then(|s| s.to_str()).unwrap_or("psa"),
@@ -3534,6 +3737,115 @@ fn alias_ut99_ut2004_slots(anims: &mut Vec<IrAnimSequence>) -> usize {
 mod tests {
     use super::*;
     use crate::ir::IrVertex;
+
+    #[test]
+    fn crouched_wave_yields_to_taller_narrow_walk() {
+        // (height, spread): crouched Wave, then a taller narrower WalkSm.
+        assert_eq!(
+            pick_upright_candidate(&[(74.0, 87.0), (81.4, 48.7)]),
+            Some(1)
+        );
+        // An already-upright Wave stays.
+        assert_eq!(
+            pick_upright_candidate(&[(81.0, 50.0), (82.0, 48.0)]),
+            Some(0)
+        );
+        assert_eq!(pick_upright_candidate(&[]), None);
+    }
+
+    #[test]
+    fn two_arm_pairs_are_split_but_a_single_arm_is_not() {
+        let h = 100.0;
+        // Upper arm z 60..80 at lat 15, neck-in at z 50..55, lower arm z 30..45.
+        let mut two: Vec<(f32, f32)> = Vec::new();
+        for k in 0..10 {
+            two.push((60.0 + 2.0 * k as f32, 15.0));
+            two.push((30.0 + 1.5 * k as f32, 15.0));
+        }
+        for k in 0..4 {
+            two.push((50.0 + 1.0 * k as f32, 5.0));
+        }
+        let cut = lower_arm_pair_cut(&two, h).expect("neck found");
+        assert!(cut > 50.0 && cut <= 60.0);
+
+        let single: Vec<(f32, f32)> = (0..30).map(|k| (40.0 + k as f32, 14.0)).collect();
+        assert_eq!(lower_arm_pair_cut(&single, h), None);
+
+        // Sparse low-poly UE1 single arm with an empty vertical bin gap > 0.04*h.
+        let mut sparse: Vec<(f32, f32)> = Vec::new();
+        for k in 0..10 {
+            sparse.push((60.0 + 1.8 * k as f32, 14.0));
+            sparse.push((30.0 + 1.8 * k as f32, 14.0));
+        }
+        assert_eq!(lower_arm_pair_cut(&sparse, h), None);
+    }
+
+    #[test]
+    fn quadruped_barrel_detects_tcow_like_body_but_not_tall_humanoid() {
+        let mut cow = vec![
+            [-75.0, -75.0, 0.0],
+            [75.0, 75.0, 200.0],
+            [-70.0, -45.0, 70.0],
+            [70.0, 45.0, 90.0],
+        ];
+        for i in 0..16 {
+            cow.push([-10.0 + i as f32, -5.0, 60.0 + i as f32]);
+        }
+        assert!(is_quadruped_barrel(
+            &cow,
+            [-75.0, -75.0, 0.0],
+            [75.0, 75.0, 200.0],
+            0.0,
+            200.0
+        ));
+
+        // Tall humanoid rotated 45 deg with wide arms (0.85h global XY span),
+        // hands near waist height, and torso vertices in waist band still has narrow depth.
+        let mut yaw_human = vec![[-85.0, -85.0, 140.0], [85.0, 85.0, 195.0]];
+        for i in 0..20 {
+            yaw_human.push([
+                -8.0 + (i as f32) * 0.8,
+                -6.0 + (i as f32) * 0.6,
+                55.0 + i as f32,
+            ]);
+        }
+        assert!(!is_quadruped_barrel(
+            &yaw_human,
+            [-85.0, -85.0, 0.0],
+            [85.0, 85.0, 200.0],
+            0.0,
+            200.0
+        ));
+    }
+
+    #[test]
+    fn ps2_anim_sanitizer_replaces_nan_and_foreign_translations() {
+        let mut skel = IrSkeleton::default();
+        let mut root = IrBone::new("Bip01", -1);
+        root.bind_translation = [0.0, 0.0, 10.0];
+        let mut pelvis = IrBone::new("Bip01 Pelvis", 0);
+        pelvis.bind_translation = [1.0, 2.0, 3.0];
+        let mut spine = IrBone::new("Bip01 Spine", 1);
+        spine.bind_translation = [16.99, 0.0, 0.0];
+        skel.bones = vec![root, pelvis, spine];
+
+        let mut seq = IrAnimSequence::new("DodgeB");
+        let mut pel = IrBoneTrack::new(1);
+        pel.translations = vec![[f32::NAN, 0.0, 0.0], [5.0, 5.0, 5.0]];
+        pel.rotations = vec![[0.0; 4], [0.0, 0.0, 0.0, 1.0]];
+        let mut sp = IrBoneTrack::new(2);
+        sp.translations = vec![[5.93, 0.0, 0.0], [f32::NAN; 3]];
+        sp.rotations = vec![[0.0, 0.0, 0.0, 1.0]; 2];
+        seq.tracks = vec![pel, sp];
+        let mut anims = vec![seq];
+
+        sanitize_ps2_anims(&mut anims, &skel);
+        let t = &anims[0].tracks;
+        assert_eq!(t[0].translations[0], [1.0, 2.0, 3.0]); // NaN -> bind
+        assert_eq!(t[0].translations[1], [5.0, 5.0, 5.0]); // pelvis keeps motion
+        assert_eq!(t[0].rotations[0], [0.0, 0.0, 0.0, 1.0]); // degenerate -> bind
+        assert!(t[1].translations.iter().all(|v| *v == [16.99, 0.0, 0.0]));
+    }
 
     #[test]
     fn procedural_skinning_separates_left_right_and_normalizes_weights() {

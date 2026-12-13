@@ -208,8 +208,53 @@ impl ViewerPrefs {
         self.recent_files.clear();
     }
 
-    /// Draw shared Model Lighting, Brightness, Custom Backdrop, and Reset Look controls.
-    pub fn draw_look_controls(&mut self, ui: &mut egui::Ui, active_theme: ThemeKind) -> LookUpdate {
+    /// Draw the Custom Backdrop color picker submenu.
+    pub fn draw_custom_backdrop_picker(&mut self, ui: &mut egui::Ui) -> LookUpdate {
+        let mut out = LookUpdate::default();
+        let dirty_id = ui.make_persistent_id("custom_backdrop_dirty");
+        let dragging = ui.ctx().input(|i| i.pointer.primary_down());
+        ui.menu_button("Custom backdrop…", |ui| {
+            let max_h = (ui.ctx().content_rect().height() - 48.0).max(160.0);
+            egui::ScrollArea::vertical()
+                .max_height(max_h)
+                .show(ui, |ui| {
+                    ui.spacing_mut().slider_width = 240.0;
+                    let mut color = egui::Color32::from_rgb(
+                        self.custom_bg_srgb[0],
+                        self.custom_bg_srgb[1],
+                        self.custom_bg_srgb[2],
+                    );
+                    if egui::color_picker::color_picker_color32(
+                        ui,
+                        &mut color,
+                        egui::color_picker::Alpha::Opaque,
+                    ) {
+                        self.custom_bg_srgb = [color.r(), color.g(), color.b()];
+                        self.backdrop = BackdropPreset::Custom;
+                        out.changed = true;
+                        if dragging {
+                            ui.data_mut(|d| d.insert_temp(dirty_id, true));
+                        } else {
+                            ui.data_mut(|d| d.insert_temp(dirty_id, false));
+                            out.commit = true;
+                        }
+                    }
+                });
+        });
+        if !dragging && ui.data(|d| d.get_temp::<bool>(dirty_id).unwrap_or(false)) {
+            ui.data_mut(|d| d.insert_temp(dirty_id, false));
+            out.commit = true;
+        }
+        out
+    }
+
+    /// Draw lighting presets, Brightness slider, optional Custom Backdrop picker, and Reset Look.
+    pub fn draw_lighting_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        active_theme: ThemeKind,
+        include_custom_backdrop: bool,
+    ) -> LookUpdate {
         let mut out = LookUpdate::default();
         ui.label(egui::RichText::new("Model Lighting").strong());
         for preset in LightingPreset::ALL {
@@ -235,16 +280,12 @@ impl ViewerPrefs {
         if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
             out.commit = true;
         }
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label("Custom backdrop:");
-            let picker = ui.color_edit_button_srgb(&mut self.custom_bg_srgb);
-            if picker.changed() {
-                self.backdrop = BackdropPreset::Custom;
-                out.changed = true;
-                out.commit = true;
-            }
-        });
+        if include_custom_backdrop {
+            ui.separator();
+            let sub = self.draw_custom_backdrop_picker(ui);
+            out.changed |= sub.changed;
+            out.commit |= sub.commit;
+        }
         ui.add_space(4.0);
         if ui.button("Reset look").clicked() {
             let def = ViewerPrefs::default();
@@ -256,6 +297,11 @@ impl ViewerPrefs {
             out.commit = true;
         }
         out
+    }
+
+    /// Draw shared Model Lighting, Brightness, Custom Backdrop, and Reset Look controls.
+    pub fn draw_look_controls(&mut self, ui: &mut egui::Ui, active_theme: ThemeKind) -> LookUpdate {
+        self.draw_lighting_controls(ui, active_theme, true)
     }
 
     pub fn config_path() -> Option<PathBuf> {

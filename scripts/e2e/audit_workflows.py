@@ -114,8 +114,8 @@ def check_script_tools(cli: Path, work_root: Path) -> list[dict]:
         out.append({"name": f"script_{label}", "ok": ok, "detail": f"{len(ucs)} .uc files, outline={pick.name}" if ok else ro.stderr[-200:]})
 
     re_cmd = run_cli(cli, ["script", "explain", "Error, Unrecognized member 'Foo' in class 'Actor'"], timeout=30)
-    ok = re_cmd.returncode == 0 and len(re_cmd.stdout.strip()) > 0
-    out.append({"name": "script_explain", "ok": ok, "detail": re_cmd.stdout.strip().splitlines()[0][:80] if ok else re_cmd.stderr[-200:]})
+    ok = re_cmd.returncode == 0 and "what it means:" in re_cmd.stdout.lower()
+    out.append({"name": "script_explain", "ok": ok, "detail": re_cmd.stdout.strip().splitlines()[0][:80] if re_cmd.stdout.strip() else re_cmd.stderr[-200:]})
     return out
 
 
@@ -206,20 +206,30 @@ def check_convert_ue45_and_utils(cli: Path, work_root: Path) -> list[dict]:
     b_in = work_root / "batch_in"
     b_out = work_root / "batch_out"
     b_in.mkdir(parents=True, exist_ok=True)
+    copied = 0
     if (STEAM_ROOT / "Unreal Gold/Textures/GenFX.utx").exists():
         shutil.copy2(STEAM_ROOT / "Unreal Gold/Textures/GenFX.utx", b_in / "GenFX.utx")
+        copied += 1
+    elif (REPO_ROOT / "test-assets/ue1/AlfaFX.utx").exists():
+        shutil.copy2(REPO_ROOT / "test-assets/ue1/AlfaFX.utx", b_in / "AlfaFX.utx")
+        copied += 1
     if (STEAM_ROOT / "Unreal II The Awakening/Meshes/Weapons/AssaultRifle/AssaultRifle.gem").exists():
         shutil.copy2(STEAM_ROOT / "Unreal II The Awakening/Meshes/Weapons/AssaultRifle/AssaultRifle.gem", b_in / "AssaultRifle.gem")
+        copied += 1
+    elif (REPO_ROOT / "test-assets/ue2/EffectMeshes.usx").exists():
+        shutil.copy2(REPO_ROOT / "test-assets/ue2/EffectMeshes.usx", b_in / "EffectMeshes.usx")
+        copied += 1
     (b_in / "CorruptStub.ukx").write_bytes(b"NOT_AN_UNREAL_PACKAGE")
 
     r_chk = run_cli(cli, ["batch", "--check", str(b_in), "-o", str(work_root / "batch_chk")], timeout=60)
     r_run = run_cli(cli, ["batch", str(b_in), "-o", str(b_out)], timeout=90)
     rep = b_out / "batch-report.json"
-    ok = r_chk.returncode == 0 and rep.exists() and (b_out / "CorruptStub.ukx").exists() is False
-    detail = f"check rc={r_chk.returncode}, run rc={r_run.returncode}, report={rep.exists()}"
+    entries = []
     if rep.exists():
         rj = json.loads(rep.read_text())
-        detail = f"report ok={rep.exists()}, entries={len(rj) if isinstance(rj, list) else len(rj.get('files', []))}"
+        entries = rj if isinstance(rj, list) else rj.get("packages", rj.get("files", []))
+    ok = r_chk.returncode == 0 and rep.exists() and len(entries) >= copied and (b_out / "CorruptStub.ukx").exists() is False
+    detail = f"check rc={r_chk.returncode}, run rc={r_run.returncode}, report={rep.exists()}, entries={len(entries)}"
     checks.append({"name": "batch_mixed_folder", "ok": ok, "detail": detail})
 
     # 3. recipe check & gallery

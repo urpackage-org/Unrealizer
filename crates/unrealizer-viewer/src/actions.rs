@@ -282,22 +282,22 @@ impl Action {
             ),
             Action::ZoomIn => (
                 "View",
-                "Text Size: Larger".into(),
-                "Make interface text and buttons larger",
+                "UI Scale: Larger".into(),
+                "Make the whole interface larger",
                 Some(cmd(Key::Equals)),
                 None,
             ),
             Action::ZoomOut => (
                 "View",
-                "Text Size: Smaller".into(),
-                "Make interface text and buttons smaller",
+                "UI Scale: Smaller".into(),
+                "Make the whole interface smaller",
                 Some(cmd(Key::Minus)),
                 None,
             ),
             Action::ZoomReset => (
                 "View",
-                "Text Size: Reset (100%)".into(),
-                "Reset interface text size to 100%",
+                "UI Scale: 100%".into(),
+                "Set the interface back to 100%",
                 Some(cmd(Key::Num0)),
                 None,
             ),
@@ -371,7 +371,12 @@ impl Action {
     pub fn keys_text(self, ctx: &egui::Context) -> String {
         let info = self.info();
         match (info.shortcut, info.panel_keys) {
-            (Some(s), _) => ctx.format_shortcut(&s),
+            // egui spells these keys out ("Ctrl+Equals"); show the symbol.
+            (Some(s), _) => ctx
+                .format_shortcut(&s)
+                .replace("Equals", "=")
+                .replace("Minus", "-")
+                .replace("Plus", "+"),
             (None, Some(k)) => k.to_string(),
             _ => String::new(),
         }

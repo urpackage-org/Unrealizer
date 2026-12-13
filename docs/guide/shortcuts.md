@@ -23,6 +23,8 @@ Commands you've used recently come first. A command that can't run right now (Un
 | Ctrl+2 | 📜 UnrealScript workspace |
 | Ctrl+F | Jump to the Content Browser search box |
 | Ctrl+P | ⬇ 3D Print the open asset |
+| Ctrl+= / Ctrl+- | Make the interface larger / smaller ([UI Scale](viewer.md#ui-scale)) |
+| Ctrl+0 | UI Scale back to 100% |
 | Ctrl+Q | Quit |
 | Esc | Step back one level (close a dialog, leave the texture view, leave Photo Mode, clear a selection or search) |
 

@@ -9,14 +9,16 @@
 //! optional streaming to `.ubulk`.
 
 use super::bulk::{read_bulk, BulkFiles};
-use super::props::{skip_object_guid, Ctx};
+use super::props::{skip_object_guid, Ctx, Prop};
 use super::static_mesh::{
     bulk_array, count, f32_at, half, packed_normal, read_positions, read_static_vertices,
 };
+use crate::assets::common::export_class_name;
 use crate::binary::BinaryReader;
 use crate::error::{ParseError, Result};
 use crate::ir::{
-    IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrSkeleton, IrVertex,
+    IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrMorphTarget, IrSkeletalMesh, IrSkeleton,
+    IrVertex,
 };
 use crate::package::primitives::read_fstring_fixed;
 use crate::package::{ExportEntry, Package};
@@ -134,7 +136,69 @@ pub fn read_skeletal_mesh(
         }
     };
     build(&mut mesh, lod, materials)?;
+    mesh.morph_targets = read_morph_targets(pkg, export, data, &ctx, mesh.vertices.len());
     Ok(mesh)
+}
+
+/// The mesh's `UMorphTarget` exports (LOD0): after the tagged properties
+/// come strip flags and `MorphLODModels`, each a `TArray<FMorphTargetDelta>`
+/// (position delta, tangent-Z delta, render vertex index) plus
+/// `NumBaseMeshVerts`. A target that does not fit this layout or this mesh
+/// is left out.
+fn read_morph_targets(
+    pkg: &Package,
+    mesh_export: &ExportEntry,
+    data: &[u8],
+    ctx: &Ctx,
+    vertex_count: usize,
+) -> Vec<IrMorphTarget> {
+    let Some(mesh_ref) = pkg
+        .exports
+        .iter()
+        .position(|e| std::ptr::eq(e, mesh_export))
+        .map(|i| i as i32 + 1)
+    else {
+        return Vec::new();
+    };
+    // Tangent-Z delta: a packed normal before file version 348, then an FVector.
+    let delta_size = if ctx.ue4 >= 348 { 28 } else { 20 };
+    let mut out = Vec::new();
+    for e in &pkg.exports {
+        if export_class_name(pkg, e) != "MorphTarget" {
+            continue;
+        }
+        let read = || -> Result<Option<IrMorphTarget>> {
+            let end = (e.serial_offset as usize).saturating_add(e.serial_size.max(0) as usize);
+            let mut r = BinaryReader::new(data.get(..end).unwrap_or(data));
+            r.seek(e.serial_offset as u64);
+            let props = ctx.read_object_props(&mut r, "MorphTarget")?;
+            if props.get("BaseSkelMesh").and_then(Prop::as_object) != Some(mesh_ref) {
+                return Ok(None);
+            }
+            skip_object_guid(&mut r)?;
+            let strip = r.read_bytes(2)?;
+            if strip[0] & 2 != 0 || r.read_i32()? < 1 {
+                return Ok(None);
+            }
+            let n = r.read_i32()?;
+            let n = count(&r, n, delta_size)?;
+            let mut target = IrMorphTarget::new(e.object_name.clone());
+            target.position_deltas = vec![[0.0; 3]; vertex_count];
+            for _ in 0..n {
+                let d = [r.read_f32()?, r.read_f32()?, r.read_f32()?];
+                r.skip(delta_size - 16)?;
+                let Some(slot) = target.position_deltas.get_mut(r.read_u32()? as usize) else {
+                    return Ok(None);
+                };
+                *slot = d;
+            }
+            Ok((n > 0).then_some(target))
+        };
+        if let Ok(Some(target)) = read() {
+            out.push(target);
+        }
+    }
+    out
 }
 
 fn read_materials(r: &mut BinaryReader, ctx: &Ctx) -> Result<Vec<i32>> {

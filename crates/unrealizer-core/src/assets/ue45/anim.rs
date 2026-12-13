@@ -166,6 +166,81 @@ pub fn anim_skeleton_path(
     Ok(resolve_object_package_path(pkg, ObjectRef::from_raw(obj)).map(|(path, _)| path))
 }
 
+/// The package path of the `Skeleton` a `SkeletalMesh` export uses.
+pub fn mesh_skeleton_path(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+) -> Result<Option<String>> {
+    let ctx = Ctx::new(pkg)?;
+    let (mut r, _) = export_reader(export, data)?;
+    let props = ctx.read_object_props(&mut r, "SkeletalMesh")?;
+    let Some(obj) = props.get("Skeleton").and_then(Prop::as_object) else {
+        return Ok(None);
+    };
+    Ok(resolve_object_package_path(pkg, ObjectRef::from_raw(obj)).map(|(path, _)| path))
+}
+
+/// How much of each file [`find_anim_packages`] reads: the name table of an
+/// animation package sits well inside it.
+const ANIM_PROBE_BYTES: u64 = 256 * 1024;
+/// Files [`find_anim_packages`] looks at before giving up on a huge project.
+const ANIM_PROBE_FILES: usize = 20_000;
+
+/// `.uasset` files under a loose `Content` folder that hold an `AnimSequence`
+/// for the skeleton at `skeleton_path` (`/Game/...`), sorted by path.
+///
+/// Only the start of each file is read: the name table there must name both
+/// the `AnimSequence` class and the skeleton's package. A caller still has to
+/// open a hit to be sure.
+pub fn find_anim_packages(content_root: &std::path::Path, skeleton_path: &str) -> Vec<std::path::PathBuf> {
+    use std::io::Read;
+    let has = |hay: &[u8], needle: &[u8]| {
+        hay.windows(needle.len() + 1)
+            .any(|w| w[needle.len()] == 0 && w[..needle.len()].eq_ignore_ascii_case(needle))
+    };
+    let mut hits = Vec::new();
+    let mut dirs = vec![content_root.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            if !path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("uasset"))
+            {
+                continue;
+            }
+            seen += 1;
+            if seen > ANIM_PROBE_FILES {
+                hits.sort();
+                return hits;
+            }
+            let mut head = Vec::new();
+            let read = std::fs::File::open(&path)
+                .and_then(|f| f.take(ANIM_PROBE_BYTES).read_to_end(&mut head));
+            if read.is_ok()
+                && has(&head, b"AnimSequence")
+                && has(&head, skeleton_path.as_bytes())
+            {
+                hits.push(path);
+            }
+        }
+    }
+    hits.sort();
+    hits
+}
+
 /// Reads and decompresses a cooked or raw UE4/UE5 `AnimSequence` into [`IrAnimSequence`],
 /// remapping bone tracks onto `target_skeleton`.
 pub fn read_anim_sequence(
@@ -2204,5 +2279,32 @@ mod tests {
             read_bulk_vec3(&mut zero_elem),
             Err(ParseError::InvalidData { .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod find_anim_tests {
+    use super::find_anim_packages;
+
+    #[test]
+    fn finds_only_animations_of_the_skeleton() {
+        let dir = std::env::temp_dir().join(format!("unrealizer-anim-probe-{}", std::process::id()));
+        let sub = dir.join("Content/Anims");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file = |name: &str, names: &[&str]| {
+            let mut bytes = vec![0u8; 64];
+            for n in names {
+                bytes.extend_from_slice(n.as_bytes());
+                bytes.extend_from_slice(&[0, 1, 2, 3, 4]);
+            }
+            std::fs::write(sub.join(name), bytes).unwrap();
+        };
+        file("Walk.uasset", &["AnimSequence", "/Game/Hero/Hero_Skeleton"]);
+        file("Other.uasset", &["AnimSequence", "/Game/Hero/Hero_Skeleton_Old"]);
+        file("Mesh.uasset", &["SkeletalMesh", "/Game/Hero/Hero_Skeleton"]);
+        file("Walk.txt", &["AnimSequence", "/Game/Hero/Hero_Skeleton"]);
+        let hits = find_anim_packages(&dir.join("Content"), "/game/hero/hero_skeleton");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(hits, [sub.join("Walk.uasset")]);
     }
 }

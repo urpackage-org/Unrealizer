@@ -377,14 +377,24 @@ impl ViewMesh {
 
     /// Axis-aligned bounds `(min, max)` over vertices and bones.
     pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
-        let points = self
-            .positions
-            .iter()
-            .map(|p| Vec3::from(*p))
-            .chain(self.bones.iter().map(|b| b.position));
-        let mut it = points.peekable();
-        let first = *it.peek()?;
-        Some(it.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p))))
+        let span = |points: &mut dyn Iterator<Item = Vec3>| {
+            let first = points.next()?;
+            Some(points.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p))))
+        };
+        let verts = span(&mut self.positions.iter().map(|p| Vec3::from(*p)));
+        let all = span(
+            &mut self
+                .positions
+                .iter()
+                .map(|p| Vec3::from(*p))
+                .chain(self.bones.iter().map(|b| b.position)),
+        )?;
+        // An attachment skinned to a full-body skeleton (a separate head):
+        // its own geometry is the subject, not the bones it never uses.
+        match verts {
+            Some(v) if (v.1 - v.0).max_element() < 0.5 * (all.1 - all.0).max_element() => Some(v),
+            _ => Some(all),
+        }
     }
 
     /// Bounds to frame the camera on. For maps, far outliers such as a sky

@@ -2031,6 +2031,21 @@ where
     load_ue45_loaded_with_actors(lp, object, source, None, load_pkg)
 }
 
+/// [`load_ue45_loaded`] for a skeletal mesh, with the animations `anims`
+/// returns for its skeleton.
+pub fn load_ue45_loaded_animated<F>(
+    lp: &unrealizer_core::archive::LoadedPackage,
+    object: Option<&PackageEntry>,
+    source: String,
+    load_pkg: F,
+    anims: Ue45Anims<'_>,
+) -> anyhow::Result<ViewMesh>
+where
+    F: FnMut(&str) -> unrealizer_core::Result<unrealizer_core::archive::LoadedPackage>,
+{
+    load_ue45_inner(lp, object, source, None, load_pkg, Some(anims))
+}
+
 /// Like [`load_ue45_loaded`], with explicit World Partition `__ExternalActors__`
 /// package paths (`Some(...)` for `.pak`/`.utoc` archives; `None` for loose
 /// disk `.umap`s to walk `__ExternalActors__` on disk).
@@ -2039,7 +2054,25 @@ pub fn load_ue45_loaded_with_actors<F>(
     object: Option<&PackageEntry>,
     source: String,
     external_actors: Option<&[String]>,
+    load_pkg: F,
+) -> anyhow::Result<ViewMesh>
+where
+    F: FnMut(&str) -> unrealizer_core::Result<unrealizer_core::archive::LoadedPackage>,
+{
+    load_ue45_inner(lp, object, source, external_actors, load_pkg, None)
+}
+
+/// Supplies a skeletal mesh's animations once its skeleton is read.
+pub type Ue45Anims<'a> =
+    &'a mut dyn FnMut(&unrealizer_core::ir::IrSkeleton) -> Vec<unrealizer_core::ir::IrAnimSequence>;
+
+fn load_ue45_inner<F>(
+    lp: &unrealizer_core::archive::LoadedPackage,
+    object: Option<&PackageEntry>,
+    source: String,
+    external_actors: Option<&[String]>,
     mut load_pkg: F,
+    anims: Option<Ue45Anims<'_>>,
 ) -> anyhow::Result<ViewMesh>
 where
     F: FnMut(&str) -> unrealizer_core::Result<unrealizer_core::archive::LoadedPackage>,
@@ -2094,6 +2127,9 @@ where
         let mut character = IrCharacter::new(mesh.name.clone());
         character.skeleton = mesh.skeleton.clone();
         character.mesh = mesh;
+        if let Some(anims) = anims {
+            character.animations = anims(&character.skeleton);
+        }
         from_character(
             &character,
             AssetKind::Character,
@@ -2391,9 +2427,25 @@ fn load_ue45(
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.eq_ignore_ascii_case("content"))
     });
-    load_ue45_loaded(&lp, object, source, |rel| {
-        unrealizer_core::convert::character::open_relative_content_package(content_root, rel)
-    })
+    use unrealizer_core::convert::character::{
+        load_ue45_content_animations, open_relative_content_package, UE45_AUTO_ANIMATIONS,
+    };
+    // A loose mesh brings the first animations its Content folder holds for
+    // its skeleton.
+    let mut anims = |skeleton: &unrealizer_core::ir::IrSkeleton| match content_root {
+        Some(root) => {
+            let name = object.map(|o| o.name.as_str());
+            load_ue45_content_animations(&lp, name, root, skeleton, None, UE45_AUTO_ANIMATIONS).0
+        }
+        None => Vec::new(),
+    };
+    load_ue45_loaded_animated(
+        &lp,
+        object,
+        source,
+        |rel| open_relative_content_package(content_root, rel),
+        &mut anims,
+    )
 }
 
 /// `.utx` files for the packages `pkg` imports, looked up in the package's

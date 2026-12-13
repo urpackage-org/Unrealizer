@@ -341,6 +341,7 @@ where
         let obj_ref = ObjectRef::from_raw(slot.texture_ref);
         let Some((mat_pkg_path, mat_obj_name)) =
             resolve_object_package_path(&mesh_pkg.package, obj_ref)
+                .or_else(|| mesh_pkg.slot_materials.get(slot_idx).cloned().flatten())
         else {
             out.materials.push(default_slot_material(slot_idx));
             out.diffuse_textures.push(None);
@@ -436,6 +437,105 @@ where
         out.emissive_textures.push(emis_tex);
     }
     out
+}
+
+/// Levels larger than this are not searched for a mesh's materials.
+const LEVEL_SEARCH_MAX_BYTES: u64 = 512 << 20;
+/// Total level bytes one search may read.
+const LEVEL_SEARCH_BUDGET: u64 = 2 << 30;
+
+/// The materials a level gives skeletal mesh package `lp`, per slot, when
+/// the mesh names none itself: cinematic meshes are saved with empty slots
+/// and get their materials from the `OverrideMaterials` of the level's
+/// `SkeletalMeshComponent`. Empty when the mesh has materials or no level in
+/// `game` places it.
+pub fn level_slot_materials(
+    game: &crate::archive::GameFiles,
+    lp: &LoadedPackage,
+) -> Vec<Option<(String, String)>> {
+    let pkg = &lp.package;
+    let is_mesh = pkg
+        .exports
+        .iter()
+        .any(|e| export_class_name(pkg, e) == "SkeletalMesh");
+    let names_material = pkg.imports.iter().any(|i| i.class_name.starts_with("Material"));
+    let Some(mesh_path) = game_object_path(&lp.path) else {
+        return Vec::new();
+    };
+    if !is_mesh || names_material {
+        return Vec::new();
+    }
+    let needle = mesh_path.to_ascii_lowercase().into_bytes();
+    let mut budget = LEVEL_SEARCH_BUDGET;
+    let maps: Vec<(String, u64)> = game
+        .entries()
+        .filter(|e| e.path.to_ascii_lowercase().ends_with(".umap"))
+        .map(|e| (e.path.clone(), e.size))
+        .collect();
+    for (path, size) in maps {
+        if size > LEVEL_SEARCH_MAX_BYTES || size > budget {
+            continue;
+        }
+        budget -= size;
+        // The level's name table spells out every package it imports.
+        let Ok(raw) = game.read(&path) else { continue };
+        if !contains_ignore_case(&raw, &needle) {
+            continue;
+        }
+        drop(raw);
+        let Ok(level) = game.load_package(&path) else {
+            continue;
+        };
+        for e in &level.package.exports {
+            let class = export_class_name(&level.package, e);
+            if class != "SkeletalMeshComponent" {
+                continue;
+            }
+            let Ok(props) = read_export_props(&level, e, &class) else {
+                continue;
+            };
+            let object_path = |p: &Prop| {
+                p.as_object()
+                    .and_then(|o| resolve_object_package_path(&level.package, ObjectRef::from_raw(o)))
+            };
+            let uses_mesh = props
+                .get("SkeletalMesh")
+                .and_then(object_path)
+                .is_some_and(|(p, _)| p.eq_ignore_ascii_case(&mesh_path));
+            let overrides: Vec<_> = props
+                .get("OverrideMaterials")
+                .map(Prop::as_array)
+                .unwrap_or(&[])
+                .iter()
+                .map(object_path)
+                .collect();
+            if uses_mesh && overrides.iter().any(Option::is_some) {
+                return overrides;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// `/Game/...` object path of an in-archive package path
+/// (`<Project>/Content/A/B.uasset` -> `/Game/A/B`).
+fn game_object_path(archive_path: &str) -> Option<String> {
+    let lower = archive_path.to_ascii_lowercase();
+    let at = lower.find("/content/")?;
+    if lower.starts_with("engine/") {
+        return None;
+    }
+    let rest = &archive_path[at + "/content/".len()..];
+    let rest = rest.rsplit_once('.').map_or(rest, |(stem, _)| stem);
+    Some(format!("/Game/{rest}"))
+}
+
+/// Whether `haystack` holds `needle` (already lower case), ignoring ASCII case.
+fn contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|w| w[0].to_ascii_lowercase() == needle[0] && w.eq_ignore_ascii_case(needle))
 }
 
 fn load_decoded_texture<F>(
@@ -800,7 +900,25 @@ fn collect_base_material_vector_params(
             }
         }
     }
+    drop_alternate_emissive_colors(&mut out);
     out
+}
+
+/// A material with several emissive colour parameters ("Red Emissive Color",
+/// "Blue Emissive Color") switches between them at run time, masked by a
+/// texture; none of them is the material's glow, so none is kept.
+fn drop_alternate_emissive_colors(params: &mut Vec<(String, [f32; 4])>) {
+    let is_emissive = |name: &str| name.to_ascii_lowercase().contains("emissive");
+    let mut names: Vec<String> = params
+        .iter()
+        .filter(|(n, _)| is_emissive(n))
+        .map(|(n, _)| n.to_ascii_lowercase())
+        .collect();
+    names.sort();
+    names.dedup();
+    if names.len() > 1 {
+        params.retain(|(n, _)| !is_emissive(n));
+    }
 }
 
 fn texture_from_expression(
@@ -1113,13 +1231,17 @@ fn classify_texture_role(param_name: Option<&str>, tex_name: &str) -> TexRole {
         "_basecolor",
         "_c",
         "_col",
+        "_color_map",
+        "_colormap",
     ]) {
         return TexRole::Diffuse;
     }
     if has_suffix(&["_orm", "_mrao", "_arm", "_mrs", "_comp"]) {
         return TexRole::PackedOrm;
     }
-    if has_suffix(&["_ao", "_occ", "_occlusion", "_ambientocclusion"]) {
+    if has_suffix(&["_ao", "_occ", "_occlusion", "_ambientocclusion", "_cavity"])
+        || tex_name.trim_end_matches(|c: char| c.is_ascii_digit()).ends_with("AO")
+    {
         return TexRole::Ao;
     }
     if has_suffix(&["_r", "_rough", "_roughness", "_s", "_spec", "_specular"]) {
@@ -1154,6 +1276,9 @@ mod tests {
 
     #[test]
     fn classifies_parameter_and_suffix_texture_roles() {
+        assert_eq!(classify_texture_role(None, "Kid_cloth_color_map_001"), TexRole::Diffuse);
+        assert_eq!(classify_texture_role(None, "Kid_shoes_Cavity"), TexRole::Ao);
+        assert_eq!(classify_texture_role(None, "Kid_MouthAO"), TexRole::Ao);
         assert_eq!(
             classify_texture_role(Some("BaseColor"), "AnyTex"),
             TexRole::Diffuse
@@ -1191,6 +1316,33 @@ mod tests {
             classify_texture_role(Some("AmbientOcclusion"), "AnyTex"),
             TexRole::Ao
         );
+    }
+
+    #[test]
+    fn archive_path_maps_to_game_object_path() {
+        assert_eq!(
+            game_object_path("Demo/Content/Chars/Knight/Knight.uasset").as_deref(),
+            Some("/Game/Chars/Knight/Knight")
+        );
+        assert_eq!(game_object_path("Engine/Content/Maps/Entry.umap"), None);
+        assert_eq!(game_object_path("loose.uasset"), None);
+        assert!(contains_ignore_case(b"..\0/Game/Chars/KNIGHT\0..", b"/game/chars/knight"));
+        assert!(!contains_ignore_case(b"/Game/Chars/Knigh", b"/game/chars/knight"));
+    }
+
+    #[test]
+    fn alternate_emissive_colors_are_not_a_glow() {
+        let color = [0.0, 0.5, 1.0, 0.0];
+        let mut one = vec![("EmissiveColor".to_string(), color), ("Tint".to_string(), color)];
+        drop_alternate_emissive_colors(&mut one);
+        assert_eq!(one.len(), 2);
+        let mut teams = vec![
+            ("Red Emissive Color".to_string(), color),
+            ("Tint".to_string(), color),
+            ("Blue Emissive Color".to_string(), color),
+        ];
+        drop_alternate_emissive_colors(&mut teams);
+        assert_eq!(teams, vec![("Tint".to_string(), color)]);
     }
 
     #[test]
@@ -1349,6 +1501,7 @@ mod tests {
             bulk: None,
             legacy_offset_delta: 0,
             zen: false,
+            slot_materials: Vec::new(),
         };
         let mut loads = 0usize;
         let resolved = read_material(&loaded_child, Some("MI_Child"), &mut |path| {
@@ -1361,6 +1514,7 @@ mod tests {
                     bulk: None,
                     legacy_offset_delta: 0,
                     zen: false,
+                    slot_materials: Vec::new(),
                 })
             } else {
                 panic!("unexpected cycle reload of {path}");

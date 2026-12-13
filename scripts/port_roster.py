@@ -66,17 +66,20 @@ UNREAL2: dict[str, dict] = {
        for n in ("Light", "Medium", "Heavy")},
     "U2ColonistFemaleSB": u2("ColonistFemale", "Colonists/ColonistFemale.gem", "ColonistFemale", ARMOR, FEM_RAG),
     "U2ColonistMaleSB": u2("ColonistMale", "Colonists/ColonistMale.gem", "ColonistMale", ARMOR, PLAYER_RAG),
-    "U2AidaSB": u2("Aida", "Aida/Aida.gem", "Aida", FEM, FEM_RAG),
-    "U2IsaakSB": u2("Isaak", "Isaak/Isaak.gem", "Isaak", ARMOR, PLAYER_RAG),
+    # Story characters whose skeleton bind poses/scales differ from the shared
+    # Armor/MercFem biped templates keep their own native .gem clips (anims=None)
+    # and retarget missing UT2004 slots in world space from stock UT2004.
+    "U2AidaSB": u2("Aida", "Aida/Aida.gem", "Aida", None, FEM_RAG),
+    "U2IsaakSB": u2("Isaak", "Isaak/Isaak.gem", "Isaak", None, PLAYER_RAG),
     # Kai and Tosc: their bodies are not the Armor biped's; copying its
     # clips folds them up, so they keep their own (world-space retarget: TODO).
     "U2KaiSB": u2("Kai", "Kai/KaiClothed.gem", "KaiClothed", None, PLAYER_RAG),
-    "U2NebanSB": u2("Neban", "Neban/Neban.gem", "Neban", ARMOR, PLAYER_RAG),
+    "U2NebanSB": u2("Neban", "Neban/Neban.gem", "Neban", None, PLAYER_RAG),
     "U2ToscSB": u2("Tosc", "Tosc/Tosc.gem", "Tosc", None, PLAYER_RAG),
     "U2DaltonSB": u2("Dalton", "Player/PlayerGame.gem", "PlayerGame", ARMOR, PLAYER_RAG),
     "U2DaltonAtlantisSB": u2("DaltonAtlantis", "Player/PlayerAtlantis.gem", "PlayerAtlantis", ARMOR, PLAYER_RAG),
     "U2DrMeyerSB": u2("DrMeyer", "Colonists/ColonistMale.gem", "ScientistMaleMeyer", ARMOR, PLAYER_RAG),
-    "U2HawkinsSB": u2("Hawkins", "SectorCommander/SectorCommander.gem", "SectorCommander", ARMOR, PLAYER_RAG),
+    "U2HawkinsSB": u2("Hawkins", "SectorCommander/SectorCommander.gem", "SectorCommander", None, PLAYER_RAG),
     # U2XMP (Special Edition) classes: UT2004-style meshes with their own
     # animations; A is the blue team's model, B the red's.
     **{f"U2{c}{t}SB": {"pack": f"{c}{t}", "xmp": f"Animations/{c}.ukx", "asset": f"{c}{t}", "ragdoll": None}

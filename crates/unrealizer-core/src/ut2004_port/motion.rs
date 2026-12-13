@@ -648,9 +648,31 @@ pub fn align_vehicle_seat(
                 let push = (hf + 6.0 - dot(sub(ht, pc), fwd)).max(0.0);
                 ht = add(ht, scale(fwd, push));
             }
+            // Keep steering-wheel hands below the driver's own shoulders so
+            // short-torso hunched rigs (Unreal II Kai) never lift arms above the head.
+            ht[2] = ht[2].min(sh[2] - 2.0);
+            let arm_len = len(sub(subject_rig.bone_pawn(&g, m), sh))
+                + len(sub(
+                    subject_rig.bone_pawn(&g, e),
+                    subject_rig.bone_pawn(&g, m),
+                ));
+            if arm_len > 1e-3 && len(sub(ht, sh)) < 0.65 * arm_len {
+                let want = 0.72 * arm_len;
+                let cur = sub(ht, sh);
+                let f_proj = dot(cur, fwd);
+                let perp = sub(cur, scale(fwd, f_proj));
+                let p2 = dot(perp, perp);
+                if want * want > p2 {
+                    let new_f = (want * want - p2).sqrt();
+                    ht = add(ht, scale(fwd, (new_f - f_proj).max(0.0)));
+                }
+            }
             let elbow = target(elbow_role)
                 .unwrap_or_else(|| add(scale(add(sh, ht), 0.5), [0.0, 0.0, -14.0]));
-            let pole = sub(elbow, scale(add(sh, ht), 0.5));
+            let mut pole = sub(elbow, scale(add(sh, ht), 0.5));
+            // Keep seated elbows bending downward/outward rather than flipping above
+            // the shoulders on short-torso hunched rigs (Unreal II Kai).
+            pole[2] = pole[2].min(-4.0);
             solve_two_bone_ik_opts(subject_rig, &mut locals, u, m, e, ht, pole, false);
             any = true;
         }
@@ -1590,14 +1612,29 @@ pub fn unfit_for_stock_slot(
                 return Some(format!("swings the hips {a:.0} deg (stock {b:.0})"));
             }
         }
-        if let (Some(a), Some(b)) = (trunk_yaw_deg(rig, seq), trunk_yaw_deg(stock_rig, stock_seq)) {
-            let d = rel(a, 0.0, b, 0.0);
-            if d.abs() > 35.0 {
+        let target_yaw = run_f.and_then(|r| trunk_yaw_deg(rig, r)).unwrap_or(0.0);
+        if let Some(a) = trunk_yaw_deg(rig, seq) {
+            let d = rel(a, 0.0, target_yaw, 0.0);
+            if d.abs() > 45.0 {
                 return Some(format!("stance turned {d:+.0} deg"));
             }
         }
     }
     if is_loop {
+        // Check trunk yaw BEFORE leg hip yaw so Unreal II strafes with turned
+        // bodies still trigger `twist_trunk_back` instead of short-circuiting.
+        if let (Some(a), Some(a0), Some(b), Some(b0)) = (
+            trunk_yaw_deg(rig, seq),
+            run_f.and_then(|r| trunk_yaw_deg(rig, r)),
+            trunk_yaw_deg(stock_rig, stock_seq),
+            stock_run_f.and_then(|r| trunk_yaw_deg(stock_rig, r)),
+        ) {
+            let d = ((a - a0) - (b - b0) + 540.0).rem_euclid(360.0) - 180.0;
+            let limit = if unreal2_mode { 25.0 } else { 35.0 };
+            if d.abs() > limit {
+                return Some(format!("body turned {d:+.0} deg"));
+            }
+        }
         if unreal2_mode {
             // Legs that run a strafe turned far from where stock's point: going
             // left to right the hips swing round 90 degrees (live: Unreal II's
@@ -1607,17 +1644,6 @@ pub fn unfit_for_stock_slot(
                 if d.abs() > 45.0 {
                     return Some(format!("legs turned {d:+.0} deg"));
                 }
-            }
-        }
-        if let (Some(a), Some(a0), Some(b), Some(b0)) = (
-            trunk_yaw_deg(rig, seq),
-            run_f.and_then(|r| trunk_yaw_deg(rig, r)),
-            trunk_yaw_deg(stock_rig, stock_seq),
-            stock_run_f.and_then(|r| trunk_yaw_deg(stock_rig, r)),
-        ) {
-            let d = ((a - a0) - (b - b0) + 540.0).rem_euclid(360.0) - 180.0;
-            if d.abs() > 35.0 {
-                return Some(format!("body turned {d:+.0} deg"));
             }
         }
     }
@@ -2746,5 +2772,48 @@ mod tests {
         assert_eq!(seq.notifies.len(), 1);
         assert_eq!(seq.notifies[0].function, notify.function);
         assert_eq!(seq.notifies[0].time, notify.time);
+    }
+
+    #[test]
+    fn align_vehicle_seat_clamps_hands_below_short_torso_shoulders() {
+        let mut stock = make_two_bone_arm_mesh();
+        // Tall torso: stock shoulder & hand sit 40 UU above pelvis in seat pose.
+        stock.skeleton.bones[1].bind_translation = [0.0, 10.0, 40.0];
+        let mut subj = make_two_bone_arm_mesh();
+        // Short hunched torso: subject shoulder is only 15 UU above pelvis.
+        subj.skeleton.bones[1].bind_translation = [0.0, 10.0, 15.0];
+
+        let empty_seq = |name: &str| IrAnimSequence {
+            name: name.into(),
+            rate: 30.0,
+            num_frames: 1,
+            tracks: Vec::new(),
+            notifies: Vec::new(),
+        };
+        let stock_rig = Rig::new(&stock);
+        let subj_rig = Rig::new(&subj);
+        let aligned = align_vehicle_seat(
+            &subj_rig,
+            &empty_seq("Vehicle_Driving"),
+            90.0,
+            &stock_rig,
+            &empty_seq("Vehicle_Driving"),
+            90.0,
+        )
+        .expect("arm-only rig should solve seated hand grip");
+
+        let g = subj_rig.globals_at(Some(&aligned), 0.0);
+        let pelv_z = subj_rig.bone_pawn(&g, 0)[2];
+        let sh_z = subj_rig.bone_pawn(&g, 1)[2];
+        let elbow_z = subj_rig.bone_pawn(&g, 2)[2];
+        let hand_z = subj_rig.bone_pawn(&g, 3)[2];
+        assert!(
+            elbow_z <= sh_z && elbow_z >= pelv_z - 2.0,
+            "elbow Z ({elbow_z}) must stay between pelvis ({pelv_z}) and shoulder ({sh_z})"
+        );
+        assert!(
+            hand_z <= sh_z - 1.5,
+            "hand Z ({hand_z}) must stay below shoulder Z ({sh_z})"
+        );
     }
 }

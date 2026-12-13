@@ -1362,6 +1362,54 @@ fn rename_golem_merc_to_bip01(character: &mut crate::ir::IrCharacter) -> usize {
                 renamed += 1;
             }
         }
+        // Story characters such as Neban use space-less `LThigh`/`LCalf`/`LUpperArm`/
+        // `LForeArm`/`LHand`/`LClavicle` names and `Dummy LFoot`/`Dummy RFoot`;
+        // normalize them onto UT2004 `Bip01 L/R <Part>` names so shared-bone
+        // retargeting recognizes the biped limbs without changing proportions.
+        const COMPACT_LIMBS: &[(&str, &str)] = &[
+            ("clavicle", "Clavicle"),
+            ("upperarm", "UpperArm"),
+            ("forearm", "Forearm"),
+            ("hand", "Hand"),
+            ("thigh", "Thigh"),
+            ("calf", "Calf"),
+            ("foot", "Foot"),
+        ];
+        let mut present: HashSet<String> = character
+            .skeleton
+            .bones
+            .iter()
+            .map(|b| b.name.to_ascii_lowercase())
+            .collect();
+        for bone in &mut character.skeleton.bones {
+            let l = bone.name.to_ascii_lowercase();
+            let target = if let Some(rest) = l.strip_prefix("bip01 l") {
+                COMPACT_LIMBS
+                    .iter()
+                    .find(|(k, _)| *k == rest)
+                    .map(|(_, canon)| format!("Bip01 L {canon}"))
+            } else if let Some(rest) = l.strip_prefix("bip01 r") {
+                COMPACT_LIMBS
+                    .iter()
+                    .find(|(k, _)| *k == rest)
+                    .map(|(_, canon)| format!("Bip01 R {canon}"))
+            } else if l == "dummy lfoot" {
+                Some("Bip01 L Foot".to_string())
+            } else if l == "dummy rfoot" {
+                Some("Bip01 R Foot".to_string())
+            } else {
+                None
+            };
+            if let Some(to) = target {
+                let to_lower = to.to_ascii_lowercase();
+                if !present.contains(&to_lower) {
+                    present.remove(&l);
+                    present.insert(to_lower);
+                    bone.name = to;
+                    renamed += 1;
+                }
+            }
+        }
         character.sync_mesh_skeleton();
     }
     renamed
@@ -1379,6 +1427,10 @@ fn alias_unreal2_ut2004_slots(anims: &mut Vec<crate::ir::IrAnimSequence>) -> usi
                 "IdleWait-IdleWaitFlex01",
                 "IdleWaitBreath01LG",
                 "IdleWaitBreath01",
+                "IdleWait-IdleWait01",
+                "Listen02_Front",
+                "CommanderIdle01",
+                "ToscIdle01",
                 "Idle",
                 "Stand",
             ],
@@ -1392,6 +1444,10 @@ fn alias_unreal2_ut2004_slots(anims: &mut Vec<crate::ir::IrAnimSequence>) -> usi
                 "IdleWaitBreath01LG",
                 "IdleFireLG",
                 "IdleLG",
+                "IdleWait-IdleWait01",
+                "Listen02_Front",
+                "CommanderIdle01",
+                "ToscIdle01",
                 "Idle",
             ],
         ),
@@ -1459,6 +1515,8 @@ fn alias_unreal2_ut2004_slots(anims: &mut Vec<crate::ir::IrAnimSequence>) -> usi
                 "WalkFwdLG",
                 "WalkF",
                 "WalkLookFrwd",
+                "Walk04_Steady",
+                "SlowWalk",
                 "WalkFrwd",
             ],
         ),
@@ -1593,16 +1651,16 @@ fn alias_unreal2_ut2004_slots(anims: &mut Vec<crate::ir::IrAnimSequence>) -> usi
         ("WallDodgeB", &["DodgeBack_Fr01.LG", "FlipBack01.LG"]),
         ("WallDodgeL", &["DodgeLeft_Fr01.LG", "FlipLeft01.LG"]),
         ("WallDodgeR", &["DodgeRght_Fr01.LG", "FlipRght01.LG"]),
-        ("TurnL", &["Turn_Fr01.LG", "RunLeft_Fr01.LG"]),
-        ("TurnR", &["Turn_Fr01.LG", "RunRght_Fr01.LG"]),
+        ("TurnL", &["TurnLeft", "Turn_Fr01.LG", "RunLeft_Fr01.LG"]),
+        ("TurnR", &["TurnRght", "Turn_Fr01.LG", "RunRght_Fr01.LG"]),
         ("Swim_Tread", &["IdleSwim-Tread_Fr01.LG", "Swim_Fr01.LG"]),
         ("SwimF", &["Swim_Fr01.LG"]),
         ("SwimB", &["Swim_Fr01.LG"]),
         ("SwimL", &["Swim_Fr01.LG"]),
         ("SwimR", &["Swim_Fr01.LG"]),
         ("Weapon_Switch", &["LoadGun01.LG"]),
-        ("DeathF", &["Death-DeathFoldF01"]),
-        ("DeathB", &["Death-DeathMidHitB01"]),
+        ("DeathF", &["Death-DeathFoldF01", "CommanderDeath"]),
+        ("DeathB", &["Death-DeathMidHitB01", "DeathFallBack01"]),
         ("DeathL", &["Death-DeathFallL01"]),
         ("DeathR", &["Death-DeathSpinF01"]),
         ("Hit_Head", &["HitHead01.LG"]),
@@ -1611,6 +1669,19 @@ fn alias_unreal2_ut2004_slots(anims: &mut Vec<crate::ir::IrAnimSequence>) -> usi
         ("HitL", &["HitLeft01.LG"]),
         ("HitR", &["HitRght01.LG"]),
     ];
+
+    const AMBIGUOUS_SUBSTR_TOKENS: &[&str] = &[
+        "runf", "runb", "runl", "runr", "walkf", "walkb", "walkl", "walkr",
+    ];
+    const NON_STANDING_IDLE_TAGS: &[&str] = &[
+        "duck", "crouch", "sit", "backarms", "foldarms", "stance02", "hurt", "console", "artifact",
+        "look",
+    ];
+    let standing_idle_slot = |slot: &str| {
+        slot.eq_ignore_ascii_case("Idle_Rest")
+            || slot.eq_ignore_ascii_case("Idle_Rifle")
+            || slot.eq_ignore_ascii_case("Idle_Biggun")
+    };
 
     let existing: HashSet<String> = anims.iter().map(|a| a.name.to_ascii_lowercase()).collect();
     let mut to_add = Vec::new();
@@ -1626,9 +1697,17 @@ fn alias_unreal2_ut2004_slots(anims: &mut Vec<crate::ir::IrAnimSequence>) -> usi
             .or_else(|| {
                 patterns.iter().find_map(|pat| {
                     let pl = pat.to_ascii_lowercase();
-                    anims
-                        .iter()
-                        .find(|a| a.name.to_ascii_lowercase().contains(&pl))
+                    if AMBIGUOUS_SUBSTR_TOKENS.contains(&pl.as_str()) {
+                        return None;
+                    }
+                    let check_idle_tags =
+                        standing_idle_slot(slot) && (pl == "idle" || pl == "stand");
+                    anims.iter().find(|a| {
+                        let al = a.name.to_ascii_lowercase();
+                        al.contains(&pl)
+                            && (!check_idle_tags
+                                || !NON_STANDING_IDLE_TAGS.iter().any(|t| al.contains(t)))
+                    })
                 })
             });
         if let Some(src) = found {
@@ -2395,5 +2474,111 @@ mod tests {
             body.character.mesh.sections.last().unwrap().material_index,
             1
         );
+    }
+
+    #[test]
+    fn golem_rename_normalizes_compact_biped_limbs_and_dummy_feet() {
+        let mut ch = IrCharacter::new("Neban");
+        let spec = [
+            ("NeBan ROOT", -1),
+            ("NeBan Pelvis", 0),
+            ("NeBan Spine", 0),
+            ("NeBan LClavicle", 2),
+            ("NeBan LUpperArm", 3),
+            ("NeBan LForeArm", 4),
+            ("NeBan LHand", 5),
+            ("NeBan LThigh", 1),
+            ("NeBan LCalf", 7),
+            ("Dummy LFoot", 8),
+            ("NeBan RThigh", 1),
+            ("NeBan RCalf", 10),
+            ("Dummy RFoot", 11),
+        ];
+        for &(name, parent) in &spec {
+            ch.skeleton.bones.push(IrBone {
+                name: name.into(),
+                parent,
+                bind_translation: [0.0; 3],
+                bind_rotation: Q_IDENTITY,
+                bind_scale: [1.0; 3],
+            });
+        }
+        let renamed = rename_golem_merc_to_bip01(&mut ch);
+        assert!(renamed >= spec.len());
+        let names: Vec<&str> = ch.skeleton.bones.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "Bip01",
+                "Bip01 Pelvis",
+                "Bip01 Spine",
+                "Bip01 L Clavicle",
+                "Bip01 L UpperArm",
+                "Bip01 L Forearm",
+                "Bip01 L Hand",
+                "Bip01 L Thigh",
+                "Bip01 L Calf",
+                "Bip01 L Foot",
+                "Bip01 R Thigh",
+                "Bip01 R Calf",
+                "Bip01 R Foot",
+            ]
+        );
+    }
+
+    #[test]
+    fn alias_unreal2_slots_prefers_standing_idles_and_avoids_ambiguous_substrings() {
+        use crate::ir::IrAnimSequence;
+        let seq_with = |name: &str, rate: f32| -> IrAnimSequence {
+            let mut s = IrAnimSequence::new(name);
+            s.rate = rate;
+            s
+        };
+
+        // Hawkins: must pick SectorCommanderIdle01 (not Stance02Idle01),
+        // and must NOT map WalkL onto SectorCommanderFastwalkLookBack01.
+        let mut hawkins = vec![
+            seq_with("SectorCommanderStance02Idle01", 30.0),
+            seq_with("SectorCommanderIdle01", 31.0),
+            seq_with("SectorCommanderFastwalkLookBack01", 32.0),
+            seq_with("SectorCommanderSlowWalk", 33.0),
+        ];
+        alias_unreal2_ut2004_slots(&mut hawkins);
+        let find_rate =
+            |v: &[IrAnimSequence], slot: &str| v.iter().find(|a| a.name == slot).map(|a| a.rate);
+        assert_eq!(find_rate(&hawkins, "Idle_Rest"), Some(31.0));
+        assert_eq!(find_rate(&hawkins, "Idle_Rifle"), Some(31.0));
+        assert_eq!(find_rate(&hawkins, "WalkF"), Some(33.0));
+        assert_eq!(find_rate(&hawkins, "WalkL"), None);
+
+        // Kai: standing IdleWait01 must win over KaiDuckIdle-DuckIdle01.
+        let mut kai = vec![
+            seq_with("KaiDuckIdle-DuckIdle01", 20.0),
+            seq_with("KaiIdlewait-IdleWait01", 21.0),
+        ];
+        alias_unreal2_ut2004_slots(&mut kai);
+        assert_eq!(find_rate(&kai, "Idle_Rest"), Some(21.0));
+        assert_eq!(find_rate(&kai, "Crouch"), Some(20.0));
+
+        // Tosc: standing ToscIdle01 must win over ToscIdleSetHurt01.
+        let mut tosc = vec![
+            seq_with("ToscIdleSetHurt01", 40.0),
+            seq_with("ToscIdle01", 41.0),
+        ];
+        alias_unreal2_ut2004_slots(&mut tosc);
+        assert_eq!(find_rate(&tosc, "Idle_Rest"), Some(41.0));
+
+        // Neban: standing, walk forward, and turns map cleanly.
+        let mut neban = vec![
+            seq_with("nebanListen02_Front", 50.0),
+            seq_with("nebanWalk04_Steady", 51.0),
+            seq_with("nebanTurnLeft", 52.0),
+            seq_with("nebanTurnRght", 53.0),
+        ];
+        alias_unreal2_ut2004_slots(&mut neban);
+        assert_eq!(find_rate(&neban, "Idle_Rest"), Some(50.0));
+        assert_eq!(find_rate(&neban, "WalkF"), Some(51.0));
+        assert_eq!(find_rate(&neban, "TurnL"), Some(52.0));
+        assert_eq!(find_rate(&neban, "TurnR"), Some(53.0));
     }
 }

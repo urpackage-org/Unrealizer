@@ -35,7 +35,7 @@ use super::motion::{
     straighten_trunk, synthesize_hit_flinch, synthesize_vehicle_driving, turn_whole_clip,
     twist_trunk_back, unfit_for_stock_slot,
 };
-use super::pose::{bounds, floor_z, Rig};
+use super::pose::{bounds, floor_z, len, sub, Rig};
 use super::team::{resolve_team_skin, TeamSkinReport, TextureSearch};
 use super::upl::{audit_upl, parse_upl, UplAudit};
 use super::verify::{
@@ -184,6 +184,22 @@ const CORE_SLOT_FILLS: &[(&str, bool, &[&str])] = &[
     ("HitB", false, &["HeadHit", "Hit_Head", "Hitreaction"]),
     ("HitL", false, &["LeftHit", "Hitreaction"]),
     ("HitR", false, &["RightHit", "Hitreaction"]),
+    ("DeathR", false, &["DeathL", "DeathF", "DeathB"]),
+    ("DeathL", false, &["DeathR", "DeathF", "DeathB"]),
+    ("DeathF", false, &["DeathB", "DeathL", "DeathR"]),
+    ("DeathB", false, &["DeathF", "DeathL", "DeathR"]),
+    ("Specific_1", false, &["Gesture_Taunt01", "Idle_Rest"]),
+    (
+        "PThrust",
+        false,
+        &["Gesture_Taunt02", "Gesture_Taunt01", "Idle_Rest"],
+    ),
+    (
+        "AssSmack",
+        false,
+        &["Gesture_Taunt03", "Gesture_Taunt01", "Idle_Rest"],
+    ),
+    ("ThroatCut", false, &["Gesture_Taunt01", "Idle_Rest"]),
 ];
 
 /// Stock UT2004 slots a port must have. Any still missing after the
@@ -338,8 +354,7 @@ const STOCK_LENGTH_CLIPS: &[&str] = &[
 ];
 
 /// Clips whose lowest point follows stock's frame by frame (step 5e2): the
-/// standing, walking, running and turning loops. Crouch clips are left out
-/// (crouch height depends on leg length even in stock).
+/// standing, walking, running, crouching and turning loops.
 const STOCK_FOOTING_CLIPS: &[&str] = &[
     "Idle_Rest",
     "Idle_Rifle",
@@ -352,6 +367,11 @@ const STOCK_FOOTING_CLIPS: &[&str] = &[
     "WalkB",
     "WalkL",
     "WalkR",
+    "Crouch",
+    "CrouchF",
+    "CrouchB",
+    "CrouchL",
+    "CrouchR",
     "TurnL",
     "TurnR",
 ];
@@ -471,22 +491,35 @@ pub fn port_bundle_to_ut2004(
                         .iter()
                         .find(|a| a.name.eq_ignore_ascii_case("Idle_Rest"))
                 });
-            // The forward run says which way is forward when its feet are
-            // clear about it; the idle stance otherwise.
-            let run_f = bundle
+            // The forward gait (`RunF`, or `WalkF` when a character has no native
+            // run such as Tosc) says which way is forward when its feet are clear
+            // about it; otherwise eye bones (when consistent with limb lines) or
+            // limb lines say where the body faces.
+            let gait_clip = bundle
                 .closure
                 .character
                 .animations
                 .iter()
-                .find(|a| a.name.eq_ignore_ascii_case("RunF"));
-            // Without a clear run, eye bones (where a skeleton has them) say
-            // where the face points.
-            let yaw = run_f
+                .find(|a| a.name.eq_ignore_ascii_case("RunF"))
+                .or_else(|| {
+                    bundle
+                        .closure
+                        .character
+                        .animations
+                        .iter()
+                        .find(|a| a.name.eq_ignore_ascii_case("WalkF"))
+                });
+            let snap_yaw = solve_facing_yaw_snap(&subj_rig, s_idle, &stock_rig, st_idle);
+            let yaw = gait_clip
                 .and_then(|r| solve_facing_yaw_from_gait(&subj_rig, r))
                 .or_else(|| {
                     crate::ut2004_port::calibrate::solve_facing_yaw_from_eyes(&subj_rig, s_idle)
+                        .filter(|eye_yaw| {
+                            (eye_yaw.unwrap_or(0) - snap_yaw.unwrap_or(0)).rem_euclid(65536)
+                                != 32768
+                        })
                 })
-                .unwrap_or_else(|| solve_facing_yaw_snap(&subj_rig, s_idle, &stock_rig, st_idle));
+                .unwrap_or(snap_yaw);
             if std::env::var_os("UNREALIZER_DEBUG_TURN").is_some() {
                 let roles: Vec<String> = [
                     "pelvis", "head", "lelbow", "relbow", "lhand", "rhand", "lknee", "rknee",
@@ -508,8 +541,8 @@ pub fn port_bundle_to_ut2004(
                 eprintln!(
                     "facing {} gait={:?} snap={:?} hands={:?} eyes={:?} roles {}",
                     package_name,
-                    run_f.and_then(|r| solve_facing_yaw_from_gait(&subj_rig, r)),
-                    solve_facing_yaw_snap(&subj_rig, s_idle, &stock_rig, st_idle),
+                    gait_clip.and_then(|r| solve_facing_yaw_from_gait(&subj_rig, r)),
+                    snap_yaw,
                     crate::ut2004_port::calibrate::solve_facing_yaw_from_hands(
                         &subj_rig, s_idle, &stock_rig, st_idle
                     ),
@@ -810,6 +843,32 @@ pub fn port_bundle_to_ut2004(
                     (head_frac(&subj_rig, s_idle.as_ref()), head_frac(&stock_rig, r_idle.as_ref())),
                     (Some(a), Some(b)) if a < b - 0.1
                 );
+            let is_digitigrade = subj_rig
+                .mesh
+                .skeleton
+                .bones
+                .iter()
+                .any(|b| b.name.to_ascii_lowercase().contains("horselink"));
+            let upright_human = !own_shape_seat
+                && !is_digitigrade
+                && matches!(
+                    (
+                        head_frac(&subj_rig, s_idle.as_ref()),
+                        head_frac(&stock_rig, r_idle.as_ref())
+                    ),
+                    (Some(a), Some(b)) if (a - b).abs() <= 0.08
+                );
+            let r_forearm_down_z = |rig: &Rig<'_>, seq: Option<&crate::ir::IrAnimSequence>| {
+                let g = rig.globals_at(seq, 0.0);
+                let (e, h) = (find_joint(rig, "relbow")?, find_joint(rig, "rhand")?);
+                let d = sub(rig.bone_pawn(&g, h), rig.bone_pawn(&g, e));
+                let l = len(d);
+                (l > 1e-4).then(|| d[2] / l)
+            };
+            let hanging_idle_arms = upright_human
+                && r_forearm_down_z(&subj_rig, s_idle.as_ref()).is_some_and(|dz| dz < -0.75)
+                && r_forearm_down_z(&stock_rig, r_idle.as_ref()).is_some_and(|dz| dz > -0.60);
+            let use_delta_retarget = biped_named && !hanging_idle_arms;
             if own_shape_seat {
                 bundle
                     .closure
@@ -950,7 +1009,7 @@ pub fn port_bundle_to_ut2004(
                 // others get their limbs swung to stock's directions.
                 let retarget = if own_shape_seat && *slot == "Vehicle_Driving" {
                     retarget_stock_limbs_delta
-                } else if biped_named {
+                } else if use_delta_retarget {
                     retarget_stock_clip_delta
                 } else {
                     retarget_stock_clip
@@ -964,7 +1023,7 @@ pub fn port_bundle_to_ut2004(
                     &stock_seq,
                     stock_h,
                 ) {
-                    added.push(if biped_named {
+                    added.push(if use_delta_retarget {
                         slot.to_string()
                     } else {
                         format!("{slot} (max {:.2} deg off stock)", r.max_segment_error_deg)
@@ -1041,7 +1100,7 @@ pub fn port_bundle_to_ut2004(
                 {
                     continue;
                 }
-                let retarget = if biped_named {
+                let retarget = if use_delta_retarget {
                     retarget_stock_clip_delta
                 } else {
                     retarget_stock_clip
@@ -1064,6 +1123,14 @@ pub fn port_bundle_to_ut2004(
                     "moved {} more stock UT2004 clip(s) for the full animation set: {}",
                     rest.len(),
                     rest.join(", ")
+                ));
+            }
+            let late_post = fill_core_slots(&mut bundle.closure.character);
+            if !late_post.is_empty() {
+                notes.push(format!(
+                    "filled {} remaining core slots from moved clips: {}",
+                    late_post.len(),
+                    late_post.join(", ")
                 ));
             }
             if !unfit.is_empty() {

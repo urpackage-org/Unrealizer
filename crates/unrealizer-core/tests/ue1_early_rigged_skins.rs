@@ -31,7 +31,11 @@ fn closure(key: &str) -> Option<CharacterClosure> {
 /// True when some pixel of the slot's base mip is not black.
 fn has_pixels(c: &CharacterClosure, slot: usize) -> bool {
     let mip = &c.textures[slot].as_ref().expect("skin").mips[0];
-    mip.pixels.as_chunks::<4>().0.iter().any(|p| p[..3] != [0, 0, 0])
+    mip.pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|p| p[..3] != [0, 0, 0])
 }
 
 #[test]

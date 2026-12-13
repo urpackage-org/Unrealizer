@@ -167,7 +167,8 @@ fn has_forward_parent(index: usize, bone: &RawBone) -> bool {
 /// skeleton with the same bones in the same order. Returns true when none
 /// is left.
 fn adopt_parents(bones: &mut [RawBone], other: &[RawBone]) -> bool {
-    let same = other.len() == bones.len() && other.iter().zip(&*bones).all(|(a, b)| a.name == b.name);
+    let same =
+        other.len() == bones.len() && other.iter().zip(&*bones).all(|(a, b)| a.name == b.name);
     let mut clean = true;
     for (i, bone) in bones.iter_mut().enumerate() {
         if !has_forward_parent(i, bone) {
@@ -550,13 +551,33 @@ mod tests {
             key_offset: 0,
         };
         let parents = |b: &[RawBone]| b.iter().map(|b| b.parent).collect::<Vec<_>>();
-        let good = [bone("Root", 0), bone("Hip", 0), bone("Spine", 1), bone("Leg", 1)];
+        let good = [
+            bone("Root", 0),
+            bone("Hip", 0),
+            bone("Spine", 1),
+            bone("Leg", 1),
+        ];
         // Hip names Spine (index + 1) as its parent: a loop.
-        let mut bones = [bone("Root", 0), bone("Hip", 2), bone("Spine", 1), bone("Leg", 1)];
+        let mut bones = [
+            bone("Root", 0),
+            bone("Hip", 2),
+            bone("Spine", 1),
+            bone("Leg", 1),
+        ];
         // A different skeleton is no source, nor is one with the same damage.
-        let other = [bone("Root", 0), bone("Hip", 0), bone("Back", 1), bone("Leg", 1)];
+        let other = [
+            bone("Root", 0),
+            bone("Hip", 0),
+            bone("Back", 1),
+            bone("Leg", 1),
+        ];
         assert!(!adopt_parents(&mut bones, &other));
-        let damaged = [bone("Root", 0), bone("Hip", 2), bone("Spine", 1), bone("Leg", 1)];
+        let damaged = [
+            bone("Root", 0),
+            bone("Hip", 2),
+            bone("Spine", 1),
+            bone("Leg", 1),
+        ];
         assert!(!adopt_parents(&mut bones, &damaged));
         assert_eq!(parents(&bones), [0, 2, 1, 1]);
         assert!(adopt_parents(&mut bones, &good));

@@ -1144,9 +1144,9 @@ fn apply_script_skins(
         resolved += 1;
     }
     if resolved > 0 {
-        closure
-            .report
-            .preserve(format!("{resolved} slot(s) skinned from the {class} class script"));
+        closure.report.preserve(format!(
+            "{resolved} slot(s) skinned from the {class} class script"
+        ));
     }
 }
 

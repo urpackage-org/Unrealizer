@@ -739,8 +739,7 @@ fn run_gltf_psk(
 
     // A `.psk` names materials only; its skins come from the class script
     // that imports it, when one sits beside the model folder.
-    let textures =
-        unrealizer_core::assets::ue1::psk_script_skins(&abs_source, &character.mesh);
+    let textures = unrealizer_core::assets::ue1::psk_script_skins(&abs_source, &character.mesh);
     let mut closure = CharacterClosure::new(
         CharacterSource::ActorXPsk {
             path: abs_source.display().to_string(),

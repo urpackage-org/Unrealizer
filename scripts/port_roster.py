@@ -52,7 +52,7 @@ UNREAL2: dict[str, dict] = {
     "U2MarineHeavySB": u2("MarineHeavy", "MarineHeavy/MarineHeavyBody.gem", "MarineHeavy_Default", HEAVY, PLAYER_RAG),
     "U2MercJapLightSB": u2("MercJapLight", "MercJapLight/MercJapLightBody.gem", None, ARMOR,
                            ("MercJapLight/MercJapLightRagdoll.gem", "MercJapLightRagdoll")),
-    "U2MercJapMediumSB": u2("MercJapMediumBeard", "MercJapMedium/MercJapMediumBody.gem", "MercJapMedium_HeadDefault", ARMOR,
+    "U2MercJapMediumSB": u2("MercJapMediumBeard", "MercJapMedium/MercJapMediumBody.gem", "MercJapMedium_HeadDefault#CaucasianBeard", ARMOR,
                             ("MercJapMedium/MercJapMediumRagdoll.gem", "MercJapMediumRagdoll")),
     "U2MercJapHeavySB": u2("MercJapHeavy", "MercJapHeavy/MercJapHeavyBody.gem", "MercJapHeavy_Default", HEAVY,
                            ("MercJapHeavy/MercJapHeavyRagdoll.gem", "MercJapHeavyRagdoll")),
@@ -66,17 +66,20 @@ UNREAL2: dict[str, dict] = {
        for n in ("Light", "Medium", "Heavy")},
     "U2ColonistFemaleSB": u2("ColonistFemale", "Colonists/ColonistFemale.gem", "ColonistFemale", ARMOR, FEM_RAG),
     "U2ColonistMaleSB": u2("ColonistMale", "Colonists/ColonistMale.gem", "ColonistMale", ARMOR, PLAYER_RAG),
-    "U2AidaSB": u2("Aida", "Aida/Aida.gem", "Aida", FEM, FEM_RAG),
-    "U2IsaakSB": u2("Isaak", "Isaak/Isaak.gem", "Isaak", ARMOR, PLAYER_RAG),
+    # Story characters whose skeleton bind poses/scales differ from the shared
+    # Armor/MercFem biped templates keep their own native .gem clips (anims=None)
+    # and retarget missing UT2004 slots in world space from stock UT2004.
+    "U2AidaSB": u2("Aida", "Aida/Aida.gem", "Aida", None, FEM_RAG),
+    "U2IsaakSB": u2("Isaak", "Isaak/Isaak.gem", "Isaak", None, PLAYER_RAG),
     # Kai and Tosc: their bodies are not the Armor biped's; copying its
     # clips folds them up, so they keep their own (world-space retarget: TODO).
     "U2KaiSB": u2("Kai", "Kai/KaiClothed.gem", "KaiClothed", None, PLAYER_RAG),
-    "U2NebanSB": u2("Neban", "Neban/Neban.gem", "Neban", ARMOR, PLAYER_RAG),
+    "U2NebanSB": u2("Neban", "Neban/Neban.gem", "Neban", None, PLAYER_RAG),
     "U2ToscSB": u2("Tosc", "Tosc/Tosc.gem", "Tosc", None, PLAYER_RAG),
     "U2DaltonSB": u2("Dalton", "Player/PlayerGame.gem", "PlayerGame", ARMOR, PLAYER_RAG),
     "U2DaltonAtlantisSB": u2("DaltonAtlantis", "Player/PlayerAtlantis.gem", "PlayerAtlantis", ARMOR, PLAYER_RAG),
     "U2DrMeyerSB": u2("DrMeyer", "Colonists/ColonistMale.gem", "ScientistMaleMeyer", ARMOR, PLAYER_RAG),
-    "U2HawkinsSB": u2("Hawkins", "SectorCommander/SectorCommander.gem", "SectorCommander", ARMOR, PLAYER_RAG),
+    "U2HawkinsSB": u2("Hawkins", "SectorCommander/SectorCommander.gem", "SectorCommander", None, PLAYER_RAG),
     # U2XMP (Special Edition) classes: UT2004-style meshes with their own
     # animations; A is the blue team's model, B the red's.
     **{f"U2{c}{t}SB": {"pack": f"{c}{t}", "xmp": f"Animations/{c}.ukx", "asset": f"{c}{t}", "ragdoll": None}
@@ -173,7 +176,9 @@ def main() -> int:
         entry: dict = {"package": name, "source": c.get("source") or c["xmp"], "asset": c["asset"], "pack": c["pack"]}
         if "xmp" in c:
             cmd = [str(a.bin), "--json", "port-ut2004", str(U2_XMP / c["xmp"]),
-                   "--skins", str(U2_XMP / "Textures/CharactersT.utx"), "--name", name]
+                   "--skins", str(U2_XMP / "Textures/CharactersT.utx"), "--name", name,
+                   # Owner 2026-12-12: Unreal II's own clips for this whole pack.
+                   "--keep-source-clips"]
         else:
             cmd = [str(a.bin), "--json", "port-ut2004", str(U2_CHARS / c["source"]), "--from", "unreal2",
                    "--skins", str(U2_GAME / "textures/GlmCharactersT.utx"), "--name", name]
@@ -181,10 +186,12 @@ def main() -> int:
                 cmd += ["--anim-pkg", str(U2_CHARS / c["anims"])]
         if c["asset"]:
             cmd += ["--asset", c["asset"]]
-        # U2 never gave its story characters team colours; the pack derives
-        # them (provenance-labelled) from U2's own team hues.
+        # U2 never gave its story characters team colours. The pack's derived
+        # ones wash the whole body in the team hue; the owner wants Unreal
+        # II's own look (2026-12-12), so those characters keep their stock
+        # skin on every team. UNREALIZER_U2_DERIVED_TEAMS=1 brings them back.
         story = U2_PACK / "work/01b_derived/Story" / c["pack"]
-        if story.is_dir():
+        if story.is_dir() and os.environ.get("UNREALIZER_U2_DERIVED_TEAMS") == "1":
             cmd += ["--team-skins", str(story)]
         if rec:
             register_u2(name, c, rec)

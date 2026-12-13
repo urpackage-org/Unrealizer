@@ -648,9 +648,31 @@ pub fn align_vehicle_seat(
                 let push = (hf + 6.0 - dot(sub(ht, pc), fwd)).max(0.0);
                 ht = add(ht, scale(fwd, push));
             }
+            // Keep steering-wheel hands below the driver's own shoulders so
+            // short-torso hunched rigs (Unreal II Kai) never lift arms above the head.
+            ht[2] = ht[2].min(sh[2] - 2.0);
+            let arm_len = len(sub(subject_rig.bone_pawn(&g, m), sh))
+                + len(sub(
+                    subject_rig.bone_pawn(&g, e),
+                    subject_rig.bone_pawn(&g, m),
+                ));
+            if arm_len > 1e-3 && len(sub(ht, sh)) < 0.65 * arm_len {
+                let want = 0.72 * arm_len;
+                let cur = sub(ht, sh);
+                let f_proj = dot(cur, fwd);
+                let perp = sub(cur, scale(fwd, f_proj));
+                let p2 = dot(perp, perp);
+                if want * want > p2 {
+                    let new_f = (want * want - p2).sqrt();
+                    ht = add(ht, scale(fwd, (new_f - f_proj).max(0.0)));
+                }
+            }
             let elbow = target(elbow_role)
                 .unwrap_or_else(|| add(scale(add(sh, ht), 0.5), [0.0, 0.0, -14.0]));
-            let pole = sub(elbow, scale(add(sh, ht), 0.5));
+            let mut pole = sub(elbow, scale(add(sh, ht), 0.5));
+            // Keep seated elbows bending downward/outward rather than flipping above
+            // the shoulders on short-torso hunched rigs (Unreal II Kai).
+            pole[2] = pole[2].min(-4.0);
             solve_two_bone_ik_opts(subject_rig, &mut locals, u, m, e, ht, pole, false);
             any = true;
         }
@@ -1003,6 +1025,7 @@ pub fn align_weapon_hold(
     stock_seq: &IrAnimSequence,
     stock_h: f32,
     hand_ref: Option<(Q, Q)>,
+    anchor_to_shoulders: bool,
 ) -> Option<IrAnimSequence> {
     let s_pelvis = find_joint(subject_rig, "pelvis")?;
     let r_pelvis = find_joint(stock_rig, "pelvis")?;
@@ -1012,6 +1035,12 @@ pub fn align_weapon_hold(
     let r_sup = find_joint(stock_rig, "lhand")?;
     let r_gun_el = find_joint(stock_rig, "relbow")?;
     let r_sup_el = find_joint(stock_rig, "lelbow")?;
+    // For Unreal II (`anchor_to_shoulders = true`), hands are placed relative
+    // to the shoulders (mid-point of the upper arms), not the pelvis, because
+    // Unreal II bodies lean forward and pelvis-relative holds fold across
+    // the chest. Non-Unreal II games keep the original pelvis anchor.
+    let (r_sh_r, _, _) = limb_chain(stock_rig, "relbow", "rhand")?;
+    let (r_sh_l, _, _) = limb_chain(stock_rig, "lelbow", "lhand")?;
     let k = subj_h / stock_h.max(1.0);
 
     // Stock's timing with HOLD_KEYS_PER_FRAME keys per stock frame: key `g`
@@ -1042,11 +1071,31 @@ pub fn align_weapon_hold(
         let r_at = (f as f32 / HOLD_KEYS_PER_FRAME as f32).min(r_last);
         let mut locals = subject_rig.locals_at(seq, s_last * r_at / last);
         let rg = stock_rig.globals_at(Some(stock_seq), r_at);
-        let r_pc = stock_rig.bone_pawn(&rg, r_pelvis);
+        let r_pc = if anchor_to_shoulders {
+            scale(
+                add(
+                    stock_rig.bone_pawn(&rg, r_sh_l),
+                    stock_rig.bone_pawn(&rg, r_sh_r),
+                ),
+                0.5,
+            )
+        } else {
+            stock_rig.bone_pawn(&rg, r_pelvis)
+        };
         let r_gh = stock_rig.bone_pawn(&rg, r_gun);
         let r_sh = stock_rig.bone_pawn(&rg, r_sup);
         let g = fk(&subject_rig.parents, &locals);
-        let pc = subject_rig.bone_pawn(&g, s_pelvis);
+        let pc = if anchor_to_shoulders {
+            scale(
+                add(
+                    subject_rig.bone_pawn(&g, gun_u),
+                    subject_rig.bone_pawn(&g, sup_u),
+                ),
+                0.5,
+            )
+        } else {
+            subject_rig.bone_pawn(&g, s_pelvis)
+        };
         let gun_target = add(pc, scale(sub(r_gh, r_pc), k));
         let sup_target = add(gun_target, scale(sub(r_sh, r_gh), k));
         // Elbows bend the way stock's do: pole toward the stock elbow.
@@ -1061,6 +1110,56 @@ pub fn align_weapon_hold(
             let sh = subject_rig.bone_pawn(&g, u);
             let pole = sub(elbow, scale(add(sh, target), 0.5));
             solve_two_bone_ik_opts(subject_rig, &mut locals, u, m, e, target, pole, true);
+        }
+        // For Unreal II, point the support hand along stock's (wrist to
+        // fingers), so it cups the gun instead of hanging limp (Aida).
+        if anchor_to_shoulders {
+            let child = |rig: &Rig<'_>, b: usize| {
+                let kids: Vec<usize> = rig
+                    .parents
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &p)| p == b as i32)
+                    .map(|(i, _)| i)
+                    .collect();
+                let is_helper = |i: usize| {
+                    let n = rig.mesh.skeleton.bones[i].name.to_ascii_lowercase();
+                    n.contains("weapon") || n.contains("gun") || n.starts_with("ut_")
+                };
+                kids.iter()
+                    .copied()
+                    .find(|&i| {
+                        let n = rig.mesh.skeleton.bones[i].name.to_ascii_lowercase();
+                        !is_helper(i)
+                            && (n.contains("finger")
+                                || n.contains("hand")
+                                || n.contains("nub")
+                                || n.contains("tip"))
+                    })
+                    .or_else(|| kids.iter().copied().find(|&i| !is_helper(i)))
+                    .or_else(|| kids.first().copied())
+            };
+            if let (Some(sc), Some(rc)) = (child(subject_rig, sup_e), child(stock_rig, r_sup)) {
+                let g = fk(&subject_rig.parents, &locals);
+                let have = sub(
+                    subject_rig.bone_pawn(&g, sc),
+                    subject_rig.bone_pawn(&g, sup_e),
+                );
+                let want = sub(
+                    stock_rig.bone_pawn(&rg, rc),
+                    stock_rig.bone_pawn(&rg, r_sup),
+                );
+                if len(have) > 1e-3 && len(want) > 1e-3 {
+                    let delta = qswing(have, want);
+                    apply_orient_delta(
+                        subject_rig,
+                        &mut locals,
+                        sup_e,
+                        subject_rig.bone_rot_pawn(&g, sup_e),
+                        delta,
+                    );
+                }
+            }
         }
         // Gun hand turns the way stock's does, from a shared reference pose
         // (`hand_ref` = (subject, stock) gun-hand pawn orientation at
@@ -1264,12 +1363,48 @@ pub fn planted_foot_drift(rig: &Rig<'_>, seq: &IrAnimSequence) -> Option<([f32; 
 /// skeleton's own offsets, so compare it with another clip of the same
 /// skeleton, not across skeletons.
 pub fn trunk_yaw_deg(rig: &Rig<'_>, seq: &IrAnimSequence) -> Option<f32> {
+    line_yaw_deg(rig, seq, &[("lknee", "rknee"), ("lelbow", "relbow")], None)
+}
+
+/// Where the shoulders point over a clip (the line between the shoulder
+/// joints), like [`trunk_yaw_deg`] for the upper body alone. A rifle stance
+/// stands side-on: stock UT2004 holds its shoulders nearly along the gun.
+pub fn shoulder_yaw_deg(rig: &Rig<'_>, seq: &IrAnimSequence) -> Option<f32> {
+    line_yaw_deg(rig, seq, &[("lelbow", "relbow")], None)
+}
+
+/// Where the hips point over a clip (the line between the thighs), like
+/// [`trunk_yaw_deg`] but for the legs alone.
+pub fn hip_yaw_deg(rig: &Rig<'_>, seq: &IrAnimSequence) -> Option<f32> {
+    line_yaw_deg(rig, seq, &[("lknee", "rknee")], None)
+}
+
+/// How far the hips swing over a clip, degrees from its first frame's
+/// facing to the farthest frame (a step-in-place turn stays small; Unreal
+/// II's turn clips swing the whole body round).
+pub fn hip_swing_deg(rig: &Rig<'_>, seq: &IrAnimSequence) -> Option<f32> {
+    let first = line_yaw_deg(rig, seq, &[("lknee", "rknee")], Some(0))?;
+    let mut most = 0.0f32;
+    for f in 1..seq.num_frames.max(1) {
+        if let Some(y) = line_yaw_deg(rig, seq, &[("lknee", "rknee")], Some(f)) {
+            most = most.max(((y - first + 540.0).rem_euclid(360.0) - 180.0).abs());
+        }
+    }
+    Some(most)
+}
+
+fn line_yaw_deg(
+    rig: &Rig<'_>,
+    seq: &IrAnimSequence,
+    pairs: &[(&str, &str)],
+    only_frame: Option<i32>,
+) -> Option<f32> {
     let side = |role: &str| {
         let j = find_joint(rig, role)?;
         let p = *rig.parents.get(j)?;
         (p >= 0).then_some(p as usize)
     };
-    let lines: Vec<(usize, usize)> = [("lknee", "rknee"), ("lelbow", "relbow")]
+    let lines: Vec<(usize, usize)> = pairs
         .iter()
         .filter_map(|(l, r)| Some((side(l)?, side(r)?)))
         .filter(|(l, r)| l != r)
@@ -1278,7 +1413,11 @@ pub fn trunk_yaw_deg(rig: &Rig<'_>, seq: &IrAnimSequence) -> Option<f32> {
         return None;
     }
     let (mut sx, mut sy) = (0.0f32, 0.0f32);
-    for f in 0..seq.num_frames.max(1) {
+    let frames: Vec<i32> = match only_frame {
+        Some(f) => vec![f],
+        None => (0..seq.num_frames.max(1)).collect(),
+    };
+    for f in frames {
         let g = rig.globals_at(Some(seq), f as f32);
         for &(l, r) in &lines {
             let d = sub(rig.bone_pawn(&g, l), rig.bone_pawn(&g, r));
@@ -1332,6 +1471,106 @@ pub fn limb_sweep(rig: &Rig<'_>, seq: &IrAnimSequence) -> Option<f32> {
     (reach > 1e-3).then(|| total / reach)
 }
 
+/// Standing clips judged by where the whole stance faces (idles, crouch,
+/// the turn-in-place steps): UT2004 swaps between them and the run every
+/// time a player stops, starts or turns, so a stance facing far from stock's
+/// spins the body round on each change.
+pub fn is_standing_slot(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.starts_with("idle_") || n == "crouch" || n.contains("turnl") || n.contains("turnr")
+}
+
+/// Stand a clip's upper body up like stock's: the mean direction from the
+/// pelvis to the shoulders is swung onto stock's same clip, spread evenly
+/// over the spine, every frame (the legs stay). Unreal II's combat idles cock
+/// the hips 15-20 percent of body height out from under the shoulders, and
+/// with the hands held where stock holds them the arms read as crossed.
+/// Returns the swing in degrees when it was over `min_deg` and applied.
+pub fn straighten_trunk(
+    rig: &Rig<'_>,
+    seq: &mut IrAnimSequence,
+    stock_rig: &Rig<'_>,
+    stock_seq: &IrAnimSequence,
+    min_deg: f32,
+) -> Option<f32> {
+    let lean = |rig: &Rig<'_>, seq: &IrAnimSequence| -> Option<V3> {
+        let p = find_joint(rig, "pelvis")?;
+        let (l, _, _) = limb_chain(rig, "lelbow", "lhand")?;
+        let (r, _, _) = limb_chain(rig, "relbow", "rhand")?;
+        let mut acc = [0.0f32; 3];
+        for f in 0..seq.num_frames.max(1) {
+            let g = rig.globals_at(Some(seq), f as f32);
+            let mid = scale(add(rig.bone_pawn(&g, l), rig.bone_pawn(&g, r)), 0.5);
+            if let Some(d) = normalize(sub(mid, rig.bone_pawn(&g, p))) {
+                acc = add(acc, d);
+            }
+        }
+        normalize(acc)
+    };
+    let a = lean(rig, seq)?;
+    let b = lean(stock_rig, stock_seq)?;
+    let deg = dot(a, b).clamp(-1.0, 1.0).acos().to_degrees();
+    if !deg.is_finite() || deg <= min_deg {
+        return None;
+    }
+    let axis = normalize(cross(a, b))?;
+    let (Some(p), Some(h)) = (find_joint(rig, "pelvis"), find_joint(rig, "head")) else {
+        return None;
+    };
+    let spine = chain_between(rig, p, h)?;
+    if spine.is_empty() {
+        return None;
+    }
+    let step = q_axis_deg(axis, deg / spine.len() as f32);
+    let n = seq.num_frames.max(1) as usize;
+    let mut keys = Vec::with_capacity(n);
+    for f in 0..n {
+        let mut l = rig.locals_at(seq, f as f32);
+        for &bn in &spine {
+            let g = fk(&rig.parents, &l);
+            apply_orient_delta(rig, &mut l, bn, rig.bone_rot_pawn(&g, bn), step);
+        }
+        keys.push(l);
+    }
+    let mut out = clip_from_keys(seq, &keys, rig.parents.len());
+    out.notifies = seq.notifies.clone();
+    *seq = out;
+    Some(deg)
+}
+
+/// Turn a whole clip by `deg` about the vertical (`+` right): every root
+/// bone's orientation each frame. For a stance that faces off to one side.
+pub fn turn_whole_clip(rig: &Rig<'_>, seq: &mut IrAnimSequence, deg: f32) -> bool {
+    if !deg.is_finite() {
+        return false;
+    }
+    let roots: Vec<usize> = rig
+        .parents
+        .iter()
+        .enumerate()
+        .filter(|(_, &p)| p < 0)
+        .map(|(i, _)| i)
+        .collect();
+    if roots.is_empty() {
+        return false;
+    }
+    let q = q_axis_deg([0.0, 0.0, 1.0], deg);
+    let n = seq.num_frames.max(1) as usize;
+    let mut keys = Vec::with_capacity(n);
+    for f in 0..n {
+        let mut l = rig.locals_at(seq, f as f32);
+        for &b in &roots {
+            let g = fk(&rig.parents, &l);
+            apply_orient_delta(rig, &mut l, b, rig.bone_rot_pawn(&g, b), q);
+        }
+        keys.push(l);
+    }
+    let mut out = clip_from_keys(seq, &keys, rig.parents.len());
+    out.notifies = seq.notifies.clone();
+    *seq = out;
+    true
+}
+
 /// Why source clip `seq` cannot stand in the UT2004 slot it is named for,
 /// judged against stock's clip of that name (`None`: it fits).
 ///
@@ -1343,6 +1582,7 @@ pub fn limb_sweep(rig: &Rig<'_>, seq: &IrAnimSequence) -> Option<f32> {
 ///   back; UT2004 does not, so the gun points off to the side).
 /// * A timed one-shot (`is_timed`) more than twice or under half stock's
 ///   length: fitting it would play it at a blur or a crawl.
+#[allow(clippy::too_many_arguments)]
 pub fn unfit_for_stock_slot(
     rig: &Rig<'_>,
     seq: &IrAnimSequence,
@@ -1352,6 +1592,7 @@ pub fn unfit_for_stock_slot(
     stock_run_f: Option<&IrAnimSequence>,
     is_loop: bool,
     is_timed: bool,
+    unreal2_mode: bool,
 ) -> Option<String> {
     if let (Some(a), Some(b)) = (limb_sweep(rig, seq), limb_sweep(stock_rig, stock_seq)) {
         // Stock's aim and burst clips barely move either (under 1); a
@@ -1360,7 +1601,28 @@ pub fn unfit_for_stock_slot(
             return Some("a held pose".into());
         }
     }
+    let rel =
+        |a: f32, a0: f32, b: f32, b0: f32| ((a - a0) - (b - b0) + 540.0).rem_euclid(360.0) - 180.0;
+    if unreal2_mode && is_standing_slot(&seq.name) {
+        // A turn step that swings the hips round (Unreal II turned the body
+        // with the clip; UT2004 turns the pawn itself and wants a step in
+        // place), live: heavy armour's TurnL swung 40 degrees then snapped.
+        if let (Some(a), Some(b)) = (hip_swing_deg(rig, seq), hip_swing_deg(stock_rig, stock_seq)) {
+            if a > b + 25.0 {
+                return Some(format!("swings the hips {a:.0} deg (stock {b:.0})"));
+            }
+        }
+        let target_yaw = run_f.and_then(|r| trunk_yaw_deg(rig, r)).unwrap_or(0.0);
+        if let Some(a) = trunk_yaw_deg(rig, seq) {
+            let d = rel(a, 0.0, target_yaw, 0.0);
+            if d.abs() > 45.0 {
+                return Some(format!("stance turned {d:+.0} deg"));
+            }
+        }
+    }
     if is_loop {
+        // Check trunk yaw BEFORE leg hip yaw so Unreal II strafes with turned
+        // bodies still trigger `twist_trunk_back` instead of short-circuiting.
         if let (Some(a), Some(a0), Some(b), Some(b0)) = (
             trunk_yaw_deg(rig, seq),
             run_f.and_then(|r| trunk_yaw_deg(rig, r)),
@@ -1368,12 +1630,26 @@ pub fn unfit_for_stock_slot(
             stock_run_f.and_then(|r| trunk_yaw_deg(stock_rig, r)),
         ) {
             let d = ((a - a0) - (b - b0) + 540.0).rem_euclid(360.0) - 180.0;
-            if d.abs() > 35.0 {
+            let limit = if unreal2_mode { 25.0 } else { 35.0 };
+            if d.abs() > limit {
                 return Some(format!("body turned {d:+.0} deg"));
             }
         }
+        if unreal2_mode {
+            // Legs that run a strafe turned far from where stock's point: going
+            // left to right the hips swing round 90 degrees (live: Unreal II's
+            // RunL hips -50, stock's +45, RunR both +45).
+            if let (Some(a), Some(b)) = (hip_yaw_deg(rig, seq), hip_yaw_deg(stock_rig, stock_seq)) {
+                let d = rel(a, 0.0, b, 0.0);
+                if d.abs() > 45.0 {
+                    return Some(format!("legs turned {d:+.0} deg"));
+                }
+            }
+        }
     }
-    if is_timed && seq.num_frames > 2 && stock_seq.num_frames > 2 {
+    // Non-Unreal II sets still reject timed one-shots far off stock's length;
+    // Unreal II keeps its own one-shots and retimes them to stock's length.
+    if !unreal2_mode && is_timed && seq.num_frames > 2 && stock_seq.num_frames > 2 {
         let d = seq.num_frames as f32 / seq.rate.max(0.001);
         let rd = stock_seq.num_frames as f32 / stock_seq.rate.max(0.001);
         let k = d / rd.max(1e-3);
@@ -1382,6 +1658,40 @@ pub fn unfit_for_stock_slot(
         }
     }
     None
+}
+
+/// Turn the chest of a movement loop back by `deg` (about the vertical, `+`
+/// = to the right), spread evenly over the spine from the pelvis up, every
+/// frame; the legs keep their own stride. Unreal II strafes and backpedals
+/// turn the whole body and its engine twists the chest back toward the aim;
+/// UT2004 does not, so the port does it once in the clip. Returns false when
+/// the rig has no spine to turn.
+pub fn twist_trunk_back(rig: &Rig<'_>, seq: &mut IrAnimSequence, deg: f32) -> bool {
+    let (Some(p), Some(h)) = (find_joint(rig, "pelvis"), find_joint(rig, "head")) else {
+        return false;
+    };
+    let Some(spine) = chain_between(rig, p, h) else {
+        return false;
+    };
+    if spine.is_empty() || !deg.is_finite() {
+        return false;
+    }
+    let step = q_axis_deg([0.0, 0.0, 1.0], deg / spine.len() as f32);
+    let n = seq.num_frames.max(1) as usize;
+    let mut keys = Vec::with_capacity(n);
+    for f in 0..n {
+        let mut l = rig.locals_at(seq, f as f32);
+        for &b in &spine {
+            let g = fk(&rig.parents, &l);
+            apply_orient_delta(rig, &mut l, b, rig.bone_rot_pawn(&g, b), step);
+        }
+        keys.push(l);
+    }
+    let nb = rig.parents.len();
+    let mut out = clip_from_keys(seq, &keys, nb);
+    out.notifies = seq.notifies.clone();
+    *seq = out;
+    true
 }
 
 /// Play `seq` `k` times faster (`k > 1` shortens it): scales the rate and every
@@ -2410,5 +2720,100 @@ mod tests {
         // Calf must remain byte-for-byte identical.
         assert_eq!(seq.tracks[1].rotations[0], q_a);
         assert_eq!(seq.tracks[1].rotations[1], q_b);
+    }
+
+    #[test]
+    fn turn_whole_clip_rotates_root_yaw_preserves_notifies_and_rejects_non_finite() {
+        let mut m = IrSkeletalMesh::new("TurnTest");
+        m.skeleton.bones.push(IrBone {
+            name: "Bip01".into(),
+            parent: -1,
+            bind_translation: [0.0, 0.0, 48.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        let rig = Rig::new(&m);
+        let notify = IrAnimNotify {
+            time: 0.25,
+            function: "PlayFootStepLeft".into(),
+        };
+        let mut seq = IrAnimSequence {
+            name: "Idle_Rest".into(),
+            rate: 30.0,
+            num_frames: 2,
+            tracks: vec![IrBoneTrack {
+                bone: 0,
+                times: vec![0.0, 1.0 / 30.0],
+                translations: vec![[0.0, 0.0, 48.0]; 2],
+                rotations: vec![Q_IDENTITY; 2],
+            }],
+            notifies: vec![notify.clone()],
+        };
+        let before = rig.bone_rot_pawn(&rig.globals_at(Some(&seq), 0.0), 0);
+
+        assert!(!turn_whole_clip(&rig, &mut seq, f32::NAN));
+        assert_eq!(
+            qangle_deg(
+                before,
+                rig.bone_rot_pawn(&rig.globals_at(Some(&seq), 0.0), 0)
+            ),
+            0.0
+        );
+
+        assert!(turn_whole_clip(&rig, &mut seq, 90.0));
+        let after = rig.bone_rot_pawn(&rig.globals_at(Some(&seq), 0.0), 0);
+        let v_before = qrot(before, [1.0, 0.0, 0.0]);
+        let v_after = qrot(after, [1.0, 0.0, 0.0]);
+        let expected_v = [-v_before[1], v_before[0], v_before[2]];
+        assert!(
+            len(sub(v_after, expected_v)) < 1e-3,
+            "got {v_after:?}, expected {expected_v:?}"
+        );
+        assert_eq!(seq.notifies.len(), 1);
+        assert_eq!(seq.notifies[0].function, notify.function);
+        assert_eq!(seq.notifies[0].time, notify.time);
+    }
+
+    #[test]
+    fn align_vehicle_seat_clamps_hands_below_short_torso_shoulders() {
+        let mut stock = make_two_bone_arm_mesh();
+        // Tall torso: stock shoulder & hand sit 40 UU above pelvis in seat pose.
+        stock.skeleton.bones[1].bind_translation = [0.0, 10.0, 40.0];
+        let mut subj = make_two_bone_arm_mesh();
+        // Short hunched torso: subject shoulder is only 15 UU above pelvis.
+        subj.skeleton.bones[1].bind_translation = [0.0, 10.0, 15.0];
+
+        let empty_seq = |name: &str| IrAnimSequence {
+            name: name.into(),
+            rate: 30.0,
+            num_frames: 1,
+            tracks: Vec::new(),
+            notifies: Vec::new(),
+        };
+        let stock_rig = Rig::new(&stock);
+        let subj_rig = Rig::new(&subj);
+        let aligned = align_vehicle_seat(
+            &subj_rig,
+            &empty_seq("Vehicle_Driving"),
+            90.0,
+            &stock_rig,
+            &empty_seq("Vehicle_Driving"),
+            90.0,
+        )
+        .expect("arm-only rig should solve seated hand grip");
+
+        let g = subj_rig.globals_at(Some(&aligned), 0.0);
+        let pelv_z = subj_rig.bone_pawn(&g, 0)[2];
+        let sh_z = subj_rig.bone_pawn(&g, 1)[2];
+        let elbow_z = subj_rig.bone_pawn(&g, 2)[2];
+        let hand_z = subj_rig.bone_pawn(&g, 3)[2];
+        assert!(
+            elbow_z <= sh_z && elbow_z >= pelv_z - 2.0,
+            "elbow Z ({elbow_z}) must stay between pelvis ({pelv_z}) and shoulder ({sh_z})"
+        );
+        assert!(
+            hand_z <= sh_z - 1.5,
+            "hand Z ({hand_z}) must stay below shoulder Z ({sh_z})"
+        );
     }
 }

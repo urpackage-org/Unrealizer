@@ -1546,3 +1546,7 @@ listed only.
   channels) have no base-colour texture: their packages import only normal maps and masks, and
   the colours are constants inside the layer functions. Such slots export untextured; that is
   what the files hold.
+- UE4 animations saved before file version 4.13 store one 2-byte curve id per `FloatCurves`
+  entry after the tagged properties. When the curve structs themselves cannot be read the
+  array must still report its length (first `i32` of the payload), or every cinematic
+  sequence with facial curves fails with a wild element count further on.

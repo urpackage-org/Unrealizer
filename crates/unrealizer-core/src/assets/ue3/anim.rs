@@ -19,6 +19,8 @@
 //! `AKF_PerTrackCompression` and licensee-specific codecs (Batman, Borderlands,
 //! Mass Effect, ...) return `Unsupported`.
 
+use std::collections::HashSet;
+
 use crate::assets::common::{export_class_name, export_reader, PkgReader};
 use crate::error::{ParseError, Result};
 use crate::ir::{IrAnimSequence, IrBoneTrack, IrSkeleton};
@@ -96,6 +98,43 @@ pub(super) fn track_bone_names(
     Ok(Vec::new())
 }
 
+/// Translation retargeting rules from a `UAnimSet` (UEViewer `UnAnim3.cpp`).
+struct AnimSetTransPolicy {
+    /// UE3 `UAnimSet` defaults `bAnimRotationOnly = true`.
+    rotation_only: bool,
+    use_translation: HashSet<String>,
+    force_mesh_translation: HashSet<String>,
+}
+
+impl AnimSetTransPolicy {
+    fn uses_mesh_bind(&self, bone_idx: usize, bone_name: &str) -> bool {
+        let low = bone_name.to_ascii_lowercase();
+        if self.force_mesh_translation.contains(&low) {
+            return true;
+        }
+        if bone_idx == 0 {
+            return false;
+        }
+        self.rotation_only && !self.use_translation.contains(&low)
+    }
+}
+
+fn apply_trans_policy(
+    seq: &mut IrAnimSequence,
+    skeleton: &IrSkeleton,
+    policy: &AnimSetTransPolicy,
+) {
+    for track in &mut seq.tracks {
+        let Some(bone) = skeleton.bones.get(track.bone) else {
+            continue;
+        };
+        if !policy.uses_mesh_bind(track.bone, &bone.name) {
+            continue;
+        }
+        track.translations.fill(bone.bind_translation);
+    }
+}
+
 /// Parse every `UAnimSequence` referenced by a `UAnimSet` export, mapped onto
 /// the given skeleton by bone name.
 pub(super) fn parse_animations(
@@ -109,19 +148,29 @@ pub(super) fn parse_animations(
 
     let mut track_bone_names = Vec::new();
     let mut sequences = Vec::new();
+    let mut policy = AnimSetTransPolicy {
+        rotation_only: true,
+        use_translation: HashSet::new(),
+        force_mesh_translation: HashSet::new(),
+    };
     while let Some(tag) = props::read_tag(&mut r, pkg)? {
         if tag.name.eq_ignore_ascii_case("TrackBoneNames") {
             track_bone_names = props::read_fname_array(&mut r, pkg, &tag)?;
         } else if tag.name.eq_ignore_ascii_case("Sequences") {
             sequences = props::read_obj_array(&mut r, &tag)?;
         } else if tag.name.eq_ignore_ascii_case("bAnimRotationOnly") {
-            let _ = props::read_bool_value(&tag)?;
-        } else if tag.name.eq_ignore_ascii_case("UseTranslationBoneNames")
-            || tag
-                .name
-                .eq_ignore_ascii_case("ForceMeshTranslationBoneNames")
+            policy.rotation_only = props::read_bool_value(&tag)?;
+        } else if tag.name.eq_ignore_ascii_case("UseTranslationBoneNames") {
+            for b in props::read_fname_array(&mut r, pkg, &tag)? {
+                policy.use_translation.insert(b.to_ascii_lowercase());
+            }
+        } else if tag
+            .name
+            .eq_ignore_ascii_case("ForceMeshTranslationBoneNames")
         {
-            let _ = props::read_fname_array(&mut r, pkg, &tag)?;
+            for b in props::read_fname_array(&mut r, pkg, &tag)? {
+                policy.force_mesh_translation.insert(b.to_ascii_lowercase());
+            }
         } else if tag.name.eq_ignore_ascii_case("PreviewSkelMeshName") {
             let _ = props::read_fname_value(&mut r, pkg, &tag)?;
         } else {
@@ -141,7 +190,8 @@ pub(super) fn parse_animations(
         if !export_class_name(pkg, seq_export).eq_ignore_ascii_case("AnimSequence") {
             continue;
         }
-        if let Ok(seq) = parse_sequence(pkg, seq_export, data, &track_bone_names, skeleton) {
+        if let Ok(mut seq) = parse_sequence(pkg, seq_export, data, &track_bone_names, skeleton) {
+            apply_trans_policy(&mut seq, skeleton, &policy);
             out.push(seq);
         }
     }
@@ -785,5 +835,39 @@ mod tests {
         assert!(check_key_count(&r, 100, 30, 12, false).is_err());
         assert!(read_time_array(&mut r, 100_000, 30).is_err());
         assert!(read_time_array(&mut r, i32::MAX, 30).is_err());
+    }
+
+    #[test]
+    fn anim_rotation_only_locks_child_tracks_except_use_translation() {
+        let mut skel = IrSkeleton::default();
+        let mut b = |name: &str, parent: i32, tx: f32| {
+            let mut bone = crate::ir::IrBone::new(name, parent);
+            bone.bind_translation = [tx, 0.0, 0.0];
+            skel.bones.push(bone);
+        };
+        b("b_Root", -1, 0.0);
+        b("b_Hips", 0, 50.0);
+        b("b_Neck", 1, 7.5);
+        b("b_Forced", 1, 4.0);
+
+        let mut seq = IrAnimSequence::new("Test");
+        for i in 0..4 {
+            let mut tr = IrBoneTrack::new(i);
+            tr.translations = vec![[99.0, 1.0, 2.0]];
+            seq.tracks.push(tr);
+        }
+        let policy = AnimSetTransPolicy {
+            rotation_only: true,
+            use_translation: ["b_hips", "b_forced"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            force_mesh_translation: ["b_forced"].into_iter().map(str::to_string).collect(),
+        };
+        apply_trans_policy(&mut seq, &skel, &policy);
+        assert_eq!(seq.tracks[0].translations, vec![[99.0, 1.0, 2.0]]);
+        assert_eq!(seq.tracks[1].translations, vec![[99.0, 1.0, 2.0]]);
+        assert_eq!(seq.tracks[2].translations, vec![[7.5, 0.0, 0.0]]);
+        assert_eq!(seq.tracks[3].translations, vec![[4.0, 0.0, 0.0]]);
     }
 }

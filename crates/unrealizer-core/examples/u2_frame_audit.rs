@@ -1,5 +1,5 @@
-//! Frame-by-frame Unrealizer audit across every compiled Unreal II UT2004
-//! port in a sandbox (`u2_frame_audit <sandbox> <out.json>`).
+//! Frame-by-frame Unrealizer audit across compiled UT2004 character
+//! ports in a sandbox (`u2_frame_audit <sandbox> <out.json> [prefix]`).
 //!
 //! Checks mesh integrity (winding volume, textures, weapon socket) and
 //! evaluates every frame of every UT2004 animation slot with `Rig::globals_at`
@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use unrealizer_core::ir::IrAnimSequence;
+use unrealizer_core::package::{ObjectRef, Package};
 use unrealizer_core::ut2004_port::pose::{
     bounds, cross, dot, floor_z, len, qangle_deg, sub, Rig, V3,
 };
@@ -92,6 +93,13 @@ fn is_grounded_loop(name: &str) -> bool {
         || n == "turnr"
 }
 
+fn is_bound_loop(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "runf" | "runb" | "runl" | "runr" | "walkb"
+    )
+}
+
 fn is_weapon_slot(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
@@ -117,6 +125,62 @@ fn load_stock_slot_names(sandbox: &Path) -> BTreeSet<String> {
         .iter()
         .map(|a| a.name.to_ascii_lowercase())
         .collect()
+}
+
+/// Donor sequences for a compiled `.u` whose mesh links to an animation
+/// package: the `MeshAnimation` import's outer package, looked up as
+/// `<sandbox>/Animations/<pkg>.ukx` (sandbox = parent of the `.u`'s folder).
+fn load_linked_animations(pkg_path: &Path, pkg_bytes: &[u8]) -> Vec<IrAnimSequence> {
+    let Ok(pkg) = Package::parse(pkg_bytes) else {
+        return Vec::new();
+    };
+    let Some(anim_dir) = pkg_path
+        .parent()
+        .and_then(Path::parent)
+        .map(|root| root.join("Animations"))
+    else {
+        return Vec::new();
+    };
+    for imp in &pkg.imports {
+        if !imp.class_name.eq_ignore_ascii_case("MeshAnimation") {
+            continue;
+        }
+        let ObjectRef::Import(outer) = imp.outer else {
+            continue;
+        };
+        let Some(anim_pkg) = pkg.imports.get(outer as usize) else {
+            continue;
+        };
+        let Some(ukx) = std::fs::read_dir(&anim_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&anim_pkg.object_name))
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("ukx"))
+            })
+        else {
+            continue;
+        };
+        for mesh in [
+            None,
+            (!imp.object_name.is_empty()).then_some(imp.object_name.as_str()),
+            Some("MercMaleD"),
+        ] {
+            if let Ok(b) = load_ue2_port_source(&ukx, None, mesh, None, true, &[]) {
+                if !b.closure.character.animations.is_empty() {
+                    return b.closure.character.animations;
+                }
+            }
+        }
+    }
+    Vec::new()
 }
 
 fn audit_character(
@@ -149,6 +213,18 @@ fn audit_character(
         .bones
         .iter()
         .any(|b| b.name.eq_ignore_ascii_case("ut_righthand"));
+    // Meshes linked to a stock animation set (`stock_anim_link`) carry no
+    // sequences of their own; audit them against the real donor clips.
+    let linked_anims = if ch.animations.is_empty() {
+        load_linked_animations(pkg_path, &pkg_bytes)
+    } else {
+        Vec::new()
+    };
+    let own_anims: &[IrAnimSequence] = if ch.animations.is_empty() {
+        &linked_anims
+    } else {
+        &ch.animations
+    };
 
     let mut char_anom = 0usize;
     let mut push_anom = |clip: &str, frame: i32, kind: &str, detail: String| {
@@ -214,11 +290,23 @@ fn audit_character(
                 return None;
             }
             let n = ch.mesh.skeleton.bones[i].name.to_ascii_lowercase();
+            let has_tok = n
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|t| matches!(t, "nub" | "end" | "tip" | "ring"));
             if n.starts_with("ut_")
+                || n.starts_with("b_ik_")
+                || n.contains("blades")
                 || n.contains("weapon")
-                || n.contains("nub")
-                || n.contains("end")
-                || n.contains("tip")
+                || has_tok
+                || p == 0
+                || n.contains("hips")
+                || n.contains("pelvis")
+                || n.contains("finger")
+                || n.contains("thumb")
+                || n.contains("index")
+                || n.contains("middle")
+                || n.contains("pinky")
+                || n.contains("toe")
             {
                 return None;
             }
@@ -230,19 +318,26 @@ fn audit_character(
         })
         .collect();
 
-    let idle_seq = ch
-        .animations
+    let idle_seq = own_anims
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case("Idle_Rest"));
     let idle_floor = floor_z(&rig.skin_pawn(&rig.globals_at(idle_seq, 0.0), 1));
+    if !idle_floor.is_finite() {
+        push_anom(
+            "Idle_Rest",
+            0,
+            "floor_drift",
+            "non-finite Idle_Rest floor".into(),
+        );
+    }
 
-    let socket_idx = rig.bone("ut_righthand").or_else(|| rig.bone("bone_weapon"));
+    let socket_idx = rig.bone("ut_righthand");
 
     let mut checked_clips = 0usize;
     let mut checked_frames = 0usize;
 
     let mut clips_by_name: BTreeMap<String, &IrAnimSequence> = BTreeMap::new();
-    for seq in &ch.animations {
+    for seq in own_anims {
         let lower = seq.name.to_ascii_lowercase();
         if stock_slots.contains(&lower) {
             clips_by_name.entry(seq.name.clone()).or_insert(seq);
@@ -263,12 +358,16 @@ fn audit_character(
         let nf = seq.num_frames.max(1);
         let smooth = is_smooth_loop(&clip_name);
         let grounded = is_grounded_loop(&clip_name);
+        let bound_loop = is_bound_loop(&clip_name);
         let weapon = is_weapon_slot(&clip_name);
         let mut prev_rots: Option<Vec<[f32; 4]>> = None;
         let mut logged_snap = false;
         let mut logged_detach = false;
+        let mut logged_sink = false;
         let mut logged_floor = false;
         let mut logged_explode = false;
+        let mut min_clip_fz = f32::INFINITY;
+        let mut max_clip_fz = f32::NEG_INFINITY;
 
         for f in 0..nf {
             checked_frames += 1;
@@ -320,9 +419,20 @@ fn audit_character(
                 }
             }
 
-            if grounded && !logged_floor {
+            if grounded {
                 let fz = floor_z(&pts);
-                if (fz - idle_floor).abs() > 8.0 {
+                min_clip_fz = min_clip_fz.min(fz);
+                max_clip_fz = max_clip_fz.max(fz);
+                if !logged_sink && fz < idle_floor - 6.0 {
+                    logged_sink = true;
+                    push_anom(
+                        &clip_name,
+                        f,
+                        "floor_sink",
+                        format!("floor {fz:.2} < Idle_Rest {idle_floor:.2} - 6"),
+                    );
+                }
+                if !bound_loop && !logged_floor && fz > idle_floor + 8.0 {
                     logged_floor = true;
                     push_anom(
                         &clip_name,
@@ -378,6 +488,20 @@ fn audit_character(
                 prev_rots = Some(rots);
             }
         }
+        if grounded
+            && bound_loop
+            && min_clip_fz.is_finite()
+            && (min_clip_fz > idle_floor + 5.0 || max_clip_fz > idle_floor + 32.0)
+        {
+            push_anom(
+                &clip_name,
+                0,
+                "floor_drift",
+                format!(
+                    "bound min={min_clip_fz:.2} max={max_clip_fz:.2} vs Idle_Rest {idle_floor:.2}"
+                ),
+            );
+        }
     }
 
     CharSummary {
@@ -399,12 +523,13 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let sandbox = PathBuf::from(
         args.get(1)
-            .expect("usage: u2_frame_audit <sandbox> <out.json>"),
+            .expect("usage: u2_frame_audit <sandbox> <out.json> [prefix]"),
     );
     let out_json = PathBuf::from(
         args.get(2)
-            .expect("usage: u2_frame_audit <sandbox> <out.json>"),
+            .expect("usage: u2_frame_audit <sandbox> <out.json> [prefix]"),
     );
+    let prefix = args.get(3).map(|s| s.as_str()).unwrap_or("U2");
 
     let stock_slots = load_stock_slot_names(&sandbox);
     let mut pkgs: Vec<(String, PathBuf)> = std::fs::read_dir(sandbox.join("System"))
@@ -414,13 +539,21 @@ fn main() {
             let p = e.path();
             let name = p.file_stem()?.to_str()?.to_string();
             let ext = p.extension()?.to_str()?;
-            (ext.eq_ignore_ascii_case("u") && name.starts_with("U2") && name.ends_with("SB"))
+            let prefix_ok = if prefix == "*" {
+                true
+            } else {
+                name.starts_with(prefix)
+            };
+            (ext.eq_ignore_ascii_case("u") && prefix_ok && name.ends_with("SB"))
                 .then_some((name, p))
         })
         .collect();
     pkgs.sort_by(|a, b| a.0.cmp(&b.0));
     if pkgs.is_empty() {
-        eprintln!("no U2*SB.u packages found in {}/System", sandbox.display());
+        eprintln!(
+            "no {prefix}*SB.u packages found in {}/System",
+            sandbox.display()
+        );
         std::process::exit(1);
     }
 

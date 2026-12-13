@@ -124,8 +124,9 @@ pub fn rotator_quat(r: [i32; 3]) -> Q {
         let (s, c) = (ang * 0.5).sin_cos();
         [ax[0] * s, ax[1] * s, ax[2] * s, c]
     };
-    // UE pitch raises +X toward +Z, i.e. -pitch about +Y.
-    let roll = axis([1.0, 0.0, 0.0], r[2] as f32 * k);
+    // UE2 `FRotationMatrix`: +pitch rotates +X -> +Z (i.e. -pitch about +Y),
+    // +roll rotates +Y -> -Z (i.e. -roll about +X, right-hand rule).
+    let roll = axis([1.0, 0.0, 0.0], -(r[2] as f32) * k);
     let pitch = axis([0.0, 1.0, 0.0], -(r[0] as f32) * k);
     let yaw = axis([0.0, 0.0, 1.0], r[1] as f32 * k);
     qnorm(qmul(yaw, qmul(pitch, roll)))
@@ -434,6 +435,25 @@ mod tests {
         };
         let p = x.inverse().apply(x.apply([4.0, 5.0, 6.0]));
         assert!(len(sub(p, [4.0, 5.0, 6.0])) < 1e-4);
+    }
+
+    #[test]
+    fn rotator_quat_matches_ir_rotator_axes() {
+        let cases: [[i32; 3]; 4] = [
+            [0, 0, 16384],
+            [16384, 0, 0],
+            [0, 16384, 0],
+            [4096, -8192, 12288],
+        ];
+        let vs: [V3; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.3, -0.5, 0.8]];
+        for c in cases {
+            let axes = crate::ir::math::rotator_axes(c[0], c[1], c[2]);
+            for v in vs {
+                let a = qrot(rotator_quat(c), v);
+                let b = crate::ir::math::rotate_by_axes(&axes, v);
+                assert!(len(sub(a, b)) < 1e-4, "{c:?} {v:?}: {a:?} vs {b:?}");
+            }
+        }
     }
 
     #[test]

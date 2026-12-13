@@ -1069,6 +1069,11 @@ fn finish_ue1_skins(
             }
         }
     }
+
+    // UT99 Bonus Pack meshes carry no skin defaults: `<mesh>skins.utx`.
+    if closure.textures.iter().any(Option::is_none) {
+        apply_mesh_skins_package(closure, search_dirs);
+    }
 }
 
 /// Fill unresolved slots from the script of the class that imports this
@@ -1125,22 +1130,9 @@ fn apply_script_skins(
         else {
             continue;
         };
-        closure.materials[i] = Some(translate_legacy_to_pbr(
-            &texture.name.clone(),
-            Some(texture.clone()),
-            None,
-            None,
-            flags,
-            false,
-        ));
         // Slot entries are the manifest's last `textures.len()` lines.
         let line = closure.manifest.entries.len() + i - closure.textures.len();
-        if let Some(entry) = closure.manifest.entries.get_mut(line) {
-            entry.source_name = texture.name.clone();
-            entry.target_name = Some(texture.name.clone());
-            entry.status = "resolved".into();
-        }
-        closure.textures[i] = Some(texture);
+        assign_slot_texture(closure, i, line, texture, flags);
         resolved += 1;
     }
     if resolved > 0 {
@@ -1202,26 +1194,163 @@ fn apply_default_skin(
         let Ok(texture) = crate::assets::read_texture(skin_data, skin_pkg, index) else {
             continue;
         };
-        closure.materials[i] = Some(translate_legacy_to_pbr(
-            &texture.name.clone(),
-            Some(texture.clone()),
-            None,
-            None,
-            flags,
-            false,
-        ));
-        if let Some(entry) = closure.manifest.entries.get_mut(i + 1) {
-            entry.source_name = texture.name.clone();
-            entry.target_name = Some(texture.name.clone());
-            entry.status = "resolved".into();
-        }
-        closure.textures[i] = Some(texture);
+        assign_slot_texture(closure, i, i + 1, texture, flags);
         resolved += 1;
     }
     if resolved > 0 {
         closure.report.preserve(format!(
             "{resolved} slot(s) skinned from {class} DefaultSkinName {base}"
         ));
+    }
+}
+
+/// Record a resolved texture for material slot `i`; `line` is the slot's
+/// manifest entry.
+fn assign_slot_texture(
+    closure: &mut CharacterClosure,
+    i: usize,
+    line: usize,
+    texture: crate::ir::IrTexture,
+    flags: u32,
+) {
+    closure.materials[i] = Some(translate_legacy_to_pbr(
+        &texture.name.clone(),
+        Some(texture.clone()),
+        None,
+        None,
+        flags,
+        false,
+    ));
+    if let Some(entry) = closure.manifest.entries.get_mut(line) {
+        entry.source_name = texture.name.clone();
+        entry.target_name = Some(texture.name.clone());
+        entry.status = "resolved".into();
+    }
+    closure.textures[i] = Some(texture);
+}
+
+/// Match numbered skin textures (`T_cow_1`, `T_Nali_0`, `warr2`,
+/// `warr3T_0`) to slots by skin index. Textures group into stems by their
+/// slot digit; the stem (and 0/1 numbering offset) covering the most
+/// distinct skin indices wins, ties broken alphabetically. Face, icon and
+/// talk textures never count. Returns, per slot, an index into `names`.
+fn match_numbered_skin(names: &[&str], skin_indices: &[i32]) -> Vec<Option<usize>> {
+    // (lowercase stem, digit, name index)
+    let mut parsed: Vec<(String, i32, usize)> = Vec::new();
+    for (n, name) in names.iter().enumerate() {
+        let lower = name.to_ascii_lowercase();
+        if ["face", "icon", "talk"].iter().any(|w| lower.contains(w)) {
+            continue;
+        }
+        let body = lower
+            .strip_suffix("t_0")
+            .filter(|b| b.ends_with(|c: char| c.is_ascii_digit()));
+        let body = body.unwrap_or(&lower);
+        let Some(last) = body.chars().last().filter(char::is_ascii_digit) else {
+            continue;
+        };
+        let stem = &body[..body.len() - 1];
+        if stem.is_empty() {
+            continue;
+        }
+        parsed.push((stem.to_string(), last as i32 - '0' as i32, n));
+    }
+    let mut stems: Vec<&str> = parsed.iter().map(|(s, _, _)| s.as_str()).collect();
+    stems.sort();
+    stems.dedup();
+    let pick = |stem: &str, digit: i32| {
+        parsed
+            .iter()
+            .filter(|(s, d, _)| s == stem && *d == digit)
+            .map(|(_, _, n)| *n)
+            .min_by_key(|n| (names[*n].len(), names[*n].to_ascii_lowercase()))
+    };
+    let mut best: Option<(usize, &str, i32)> = None;
+    for k in 0..=1 {
+        for stem in &stems {
+            let mut seen: Vec<i32> = skin_indices
+                .iter()
+                .copied()
+                .filter(|s| pick(stem, s + k).is_some())
+                .collect();
+            seen.sort_unstable();
+            seen.dedup();
+            // Strictly better only: earlier stems and k = 0 win ties.
+            if !seen.is_empty() && best.is_none_or(|(c, _, _)| seen.len() > c) {
+                best = Some((seen.len(), stem, k));
+            }
+        }
+    }
+    skin_indices
+        .iter()
+        .map(|s| best.and_then(|(_, stem, k)| pick(stem, s + k)))
+        .collect()
+}
+
+/// Find `<name>.utx` ignoring case (Linux file systems are case-sensitive).
+fn find_utx_ci(search_dirs: &[std::path::PathBuf], stem: &str) -> Option<std::path::PathBuf> {
+    search_dirs.iter().find_map(|dir| {
+        std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.is_file()
+                    && p.file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(stem))
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("utx"))
+            })
+    })
+}
+
+/// UT99 Bonus Pack meshes (`TCowMesh`, `tnalimesh`, `TSkM`) have no class
+/// defaults; their skins sit in `<mesh>skins.utx`.
+fn apply_mesh_skins_package(closure: &mut CharacterClosure, search_dirs: &[std::path::PathBuf]) {
+    let mesh = closure.character.mesh.name.clone();
+    let Some(path) = find_utx_ci(search_dirs, &format!("{mesh}skins")) else {
+        return;
+    };
+    let Ok((skin_pkg, skin_data)) = Package::open(&path) else {
+        return;
+    };
+    let tex: Vec<(usize, &str)> = skin_pkg
+        .exports
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            crate::assets::common::export_class_name(&skin_pkg, e).eq_ignore_ascii_case("Texture")
+        })
+        .map(|(i, e)| (i, e.object_name.as_str()))
+        .collect();
+    let names: Vec<&str> = tex.iter().map(|(_, n)| *n).collect();
+    let slots: Vec<(usize, i32, u32)> = closure
+        .character
+        .mesh
+        .materials
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| closure.textures.get(*i).is_some_and(Option::is_none))
+        .map(|(i, m)| (i, m.skin_index, m.poly_flags))
+        .collect();
+    let indices: Vec<i32> = slots.iter().map(|(_, s, _)| *s).collect();
+    let picks = match_numbered_skin(&names, &indices);
+    let mut resolved = 0;
+    for ((i, _, flags), pick) in slots.into_iter().zip(picks) {
+        let Some(n) = pick else { continue };
+        let Ok(texture) = crate::assets::read_texture(&skin_data, &skin_pkg, tex[n].0) else {
+            continue;
+        };
+        let line = closure.manifest.entries.len() + i - closure.textures.len();
+        assign_slot_texture(closure, i, line, texture, flags);
+        resolved += 1;
+    }
+    if resolved > 0 {
+        closure
+            .report
+            .preserve(format!("{resolved} slot(s) skinned from {mesh}skins.utx"));
     }
 }
 
@@ -2242,5 +2371,55 @@ fn attach_golem_static_meshes(
             closure.character.mesh.sections.extend(new_sections);
         }
         closure.character.sync_mesh_skeleton();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbered_skin_matches_cow_nali_and_warrior() {
+        let cow = [
+            "T_cow_0",
+            "T_cow_1",
+            "T_cow_2",
+            "T_cow_3",
+            "WarCow",
+            "AtomicCow",
+        ];
+        let got = match_numbered_skin(&cow, &[1, 1, 2]);
+        assert_eq!(got, vec![Some(1), Some(1), Some(2)]);
+
+        let nali = ["T_Nali_0", "T_Nali_1", "Priest", "Ouboudah"];
+        assert_eq!(match_numbered_skin(&nali, &[0, 0]), vec![Some(0), Some(0)]);
+
+        let skm = [
+            "PitF1",
+            "warr1",
+            "warr2",
+            "warr3T_0",
+            "warr3T_1",
+            "warr3Face",
+            "MekS1",
+        ];
+        let got = match_numbered_skin(&skm, &[1, 2, 3]);
+        assert_eq!(got, vec![Some(1), Some(2), Some(3)]);
+    }
+
+    #[test]
+    fn numbered_skin_without_digits_matches_nothing() {
+        assert_eq!(match_numbered_skin(&["Priest", "WarCow"], &[0]), vec![None]);
+    }
+
+    #[test]
+    fn utx_lookup_ignores_case() {
+        let dir = std::env::temp_dir().join(format!("unrealizer-utx-ci-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("TCowMeshSkins.UTX"), b"x").unwrap();
+        let found = find_utx_ci(std::slice::from_ref(&dir), "tcowmeshskins");
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(found.is_some());
+        assert!(find_utx_ci(&[], "tcowmeshskins").is_none());
     }
 }

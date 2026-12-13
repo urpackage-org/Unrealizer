@@ -4,6 +4,18 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
+## Full Functionality Audit & `v0.3.25` Release (2026-12-13)
+
+- **15-area functionality audit (`fix/full-audit-polish` `b50fdac`, local `main` `3a7b45a`)**: Verified CLI, UE1–UE5 readers/converters, FBX + headless Blender animation checks, Character/Weapon Mixers + UT2004 sandbox `mix --install --compile`, 3D Print (`3mf`/`stl`/`obj`/glTF), Map Builder, Photo Mode (6 styles), Movie Mode (`matinee`/`import`, presets, `frame`, `render --draft`, `duel`), UnrealScript (`extract`/`outline`/`explain`), `port-ut2004`/`verify-ut2004`/`ragdoll` across UT99/U2/UC2/UT3, MCP server (`34` tools), live Xvfb `unrealizer-viewer` bridge (`8` viewer tools + glTF export), Blender add-on (`13/13`), `scripts/tests` (`43/43`), workspace (`1,078` unit/integration tests), and 7-game standard E2E (`383/383`).
+- **3 fixes landed & reviewed (Claude `sonnet` post-build review)**:
+  - `crates/unrealizer-core/src/script/help.rs`: added `Unrecognized member`, `Unrecognized class`, and `Unknown property` error explanations in `unrealizer script explain`.
+  - `crates/unrealizer-core/src/ut2004_port/adapters.rs`: skipped modular UT3 accessory/armour meshes in default body selection (`CH_IronGuard_Male.upk` auto-picks `SK_CH_IronGuard_MaleA`), defaulted custom `*_Torso`/`*_Head` pairs to torso, and failed fast with `--asset`/`mix` guidance on modular-only packs (`CH_Corrupt_Male.upk`).
+  - `scripts/e2e/audit_workflows.py`: tightened `script_explain` assertions and fixed `batch_mixed_folder` to read `batch-report.json`'s `"packages"` key.
+- **Released `v0.3.25`**:
+  - Public PRs: `urpackage-org/Unrealizer#120` (`b3f8134`, audit fixes) and `urpackage-org/Unrealizer#121` (`0636bc5`, release bump), all 5 CI/Security checks green on Ubuntu + Windows.
+  - Tag & Assets: `v0.3.25` published with all 4 release artifacts at `https://github.com/urpackage-org/Unrealizer/releases/tag/v0.3.25` (`release.yml` `#49105780353`).
+  - Mod Hub & Profile: `urpackage/urpackage.github.io#58` (`1d36419`) and `urpackage/urpackage#26` (`d85e5a1`).
+
 ## UT2004 Character Port Parity (local only, `feat/ut2004-port-core`, 2026-12-11)
 
 - **Goal (owner)**: port characters from UT99, UC1, UC2, Unreal II and UT3 into UT2004 with measured 1:1 stock parity, so the release packs can be rebuilt with it. Not public; nothing pushed.

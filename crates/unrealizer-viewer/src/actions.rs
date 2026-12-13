@@ -325,7 +325,7 @@ impl Action {
             Action::AiSetup => (
                 "Help",
                 "⚙ AI Assistant Setup…".into(),
-                "Copy ready-to-use MCP config for Claude, Cursor, VS Code, or Antigravity",
+                "Copy ready-to-use MCP config for Claude, Cursor, VS Code, Antigravity, opencode, Qoder or Jan",
                 None,
                 None,
             ),

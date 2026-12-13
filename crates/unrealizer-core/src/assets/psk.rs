@@ -464,10 +464,11 @@ pub fn read_psk(name: &str, data: &[u8]) -> Result<IrSkeletalMesh> {
             if i < matt.elem_count {
                 let mut r = BinaryReader::new(&matt.data[i * matt.elem_size..]);
                 let _mat_name = read_fixed_name(r.read_bytes(64)?);
-                let _tex_index = r.read_i32()?;
+                // The mesh texture slot (`MESHMAP SETTEXTURE NUM=`) it draws.
+                let tex_index = r.read_i32()?;
                 let poly_flags = r.read_u32()?;
                 mesh.materials.push(IrMeshMaterial {
-                    skin_index: i as i32,
+                    skin_index: tex_index,
                     poly_flags,
                     ..Default::default()
                 });
@@ -764,6 +765,13 @@ mod tests {
         let mut padded_psk = psk.clone();
         padded_psk.extend_from_slice(&[0u8; 7]);
         assert_eq!(read_psk("Hero", &padded_psk).unwrap().vertices.len(), 3);
+
+        // A material draws the mesh texture slot its `TextureIndex` names.
+        let mut moved = psk.clone();
+        let at = moved.windows(8).position(|w| w == b"MATT0000").unwrap() + 32 + 64;
+        moved[at..at + 4].copy_from_slice(&3i32.to_le_bytes());
+        let slots = read_psk("Hero", &moved).unwrap().materials;
+        assert_eq!(slots[0].skin_index, 3);
 
         let mut tr = IrBoneTrack::new(1);
         tr.times = vec![0.0, 0.1];

@@ -10,12 +10,15 @@ struct CliLaunch {
     start: Option<PathBuf>,
     no_bridge: bool,
     bridge_file: Option<PathBuf>,
+    /// `--ui-scale`: `Some(None)` is Auto.
+    ui_scale: Option<Option<f32>>,
 }
 
 fn parse_launch_args() -> CliLaunch {
     let mut start = None;
     let mut no_bridge = false;
     let mut bridge_file = None;
+    let mut ui_scale = None;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         let s = arg.to_string_lossy();
@@ -29,6 +32,20 @@ fn parse_launch_args() -> CliLaunch {
             if let Some(val) = args.next() {
                 bridge_file = Some(PathBuf::from(val));
             }
+        } else if s == "--ui-scale" || s.starts_with("--ui-scale=") {
+            let val = match s.strip_prefix("--ui-scale=") {
+                Some(v) => Some(v.to_string()),
+                None => args.next().map(|v| v.to_string_lossy().into_owned()),
+            };
+            match val
+                .as_deref()
+                .and_then(unrealizer_viewer::prefs::parse_ui_scale)
+            {
+                Some(v) => ui_scale = Some(v),
+                None => eprintln!(
+                    "--ui-scale takes auto or a size from 50 to 300 (percent), like --ui-scale 150"
+                ),
+            }
         } else if start.is_none() {
             start = Some(PathBuf::from(arg));
         }
@@ -37,6 +54,7 @@ fn parse_launch_args() -> CliLaunch {
         start,
         no_bridge,
         bridge_file,
+        ui_scale,
     }
 }
 
@@ -49,6 +67,7 @@ fn main() -> eframe::Result<()> {
         start: launch.start.clone(),
         no_bridge: launch.no_bridge,
         bridge_file: launch.bridge_file.clone(),
+        ui_scale: launch.ui_scale,
     };
 
     let run = std::panic::catch_unwind(move || run_viewer(launch_retry));
@@ -83,6 +102,11 @@ fn run_viewer(launch: CliLaunch) -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             let mut app = unrealizer_viewer::ViewerApp::new(cc, launch.start);
+            match launch.ui_scale {
+                Some(Some(scale)) => app.set_ui_scale(&cc.egui_ctx, scale),
+                Some(None) => app.set_ui_scale_auto(&cc.egui_ctx),
+                None => {}
+            }
             if !launch.no_bridge && !unrealizer_viewer::bridge::bridge_disabled_by_env() {
                 if let Err(e) = app.enable_bridge(&cc.egui_ctx, launch.bridge_file) {
                     tracing::warn!("Live viewer bridge could not start: {e}");

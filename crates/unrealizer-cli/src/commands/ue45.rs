@@ -158,12 +158,18 @@ pub fn load_relative(pkg_path: &str, content_root: Option<&Path>) -> Result<Load
 /// Loads `package`: a path inside `--game`, else a file on disk.
 pub fn load(package: &Path) -> Result<LoadedPackage> {
     match game()? {
-        Some(g) => g.load_package(&package.to_string_lossy()).with_context(|| {
-            format!(
-                "failed to load {} from the game archives",
-                package.display()
-            )
-        }),
+        Some(g) => {
+            let mut lp = g
+                .load_package(&package.to_string_lossy())
+                .with_context(|| {
+                    format!(
+                        "failed to load {} from the game archives",
+                        package.display()
+                    )
+                })?;
+            lp.slot_materials = ue45::material::level_slot_materials(g, &lp);
+            Ok(lp)
+        }
         None => LoadedPackage::open(package)
             .with_context(|| format!("failed to open {}", package.display())),
     }
@@ -276,7 +282,7 @@ fn load_anim_package(anim_path: &Path, content_root: Option<&Path>) -> Result<Lo
     load(anim_path)
 }
 
-fn load_anims_for_mesh(
+pub(crate) fn load_anims_for_mesh(
     anims: &[PathBuf],
     target_skeleton: &IrSkeleton,
     content_root: Option<&Path>,
@@ -354,6 +360,27 @@ pub fn export_textured_gltf(
     let safe_name = sanitize_stem(&mesh_name);
     let loaded_anims = if is_skeletal && !mesh.skeleton.bones.is_empty() && !anims.is_empty() {
         load_anims_for_mesh(anims, &mesh.skeleton, content_root.as_deref())?
+    } else if let (true, Some(root)) = (is_skeletal && anims.is_empty(), content_root.as_deref()) {
+        // A loose mesh: the first animations its Content folder holds for
+        // its skeleton.
+        use unrealizer_core::convert::character::{
+            load_ue45_content_animations, UE45_AUTO_ANIMATIONS,
+        };
+        let (found, total) = load_ue45_content_animations(
+            &loaded,
+            asset,
+            root,
+            &mesh.skeleton,
+            None,
+            UE45_AUTO_ANIMATIONS,
+        );
+        if total > found.len() {
+            resolved.warnings.push(format!(
+                "{} of {total} animations for this skeleton baked; name others with --anim",
+                found.len()
+            ));
+        }
+        found
     } else {
         if !anims.is_empty() {
             resolved

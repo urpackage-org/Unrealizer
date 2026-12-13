@@ -29,12 +29,13 @@ use super::calibrate::{
 };
 use super::motion::{
     add_stock_sockets, align_vehicle_seat, align_weapon_hold, detect_footstep_notifies,
-    match_locomotion_gait_rate, match_stock_floor_track, planted_foot_speed, retarget_stock_clip,
-    retarget_stock_clip_delta, retarget_stock_limbs_delta, retime_sequence, seat_pelvis_height,
-    shared_bones, smooth_upper_body_sequence, synthesize_hit_flinch, synthesize_vehicle_driving,
-    unfit_for_stock_slot,
+    is_standing_slot, match_locomotion_gait_rate, match_stock_floor_track, planted_foot_speed,
+    retarget_stock_clip, retarget_stock_clip_delta, retarget_stock_limbs_delta, retime_sequence,
+    seat_pelvis_height, shared_bones, shoulder_yaw_deg, smooth_upper_body_sequence,
+    straighten_trunk, synthesize_hit_flinch, synthesize_vehicle_driving, turn_whole_clip,
+    twist_trunk_back, unfit_for_stock_slot,
 };
-use super::pose::{bounds, floor_z, Rig};
+use super::pose::{bounds, floor_z, len, sub, Rig};
 use super::team::{resolve_team_skin, TeamSkinReport, TextureSearch};
 use super::upl::{audit_upl, parse_upl, UplAudit};
 use super::verify::{
@@ -75,6 +76,9 @@ pub struct PortOptions {
     /// Apply zero-phase upper-body mocap smoothing (automatically enabled for
     /// Unreal II Golem rigs; default `false` for clean hand-keyed rigs).
     pub smooth_upper_body: bool,
+    /// Keep every source clip in its UT2004 slot (sped up to UT2004's pace)
+    /// instead of giving unfit ones way to stock's. Always on for Unreal II.
+    pub keep_source_clips: bool,
     /// Packages searched for team skins (red, blue, green, gold): the source,
     /// its skin and sibling packages, and UT2004 `PlayerSkins.utx`.
     pub team_search_paths: Vec<PathBuf>,
@@ -97,6 +101,7 @@ impl PortOptions {
             match_gait_rate: true,
             align_weapon_hold: true,
             smooth_upper_body: false,
+            keep_source_clips: false,
             team_search_paths: Vec::new(),
             voice: None,
         }
@@ -179,6 +184,22 @@ const CORE_SLOT_FILLS: &[(&str, bool, &[&str])] = &[
     ("HitB", false, &["HeadHit", "Hit_Head", "Hitreaction"]),
     ("HitL", false, &["LeftHit", "Hitreaction"]),
     ("HitR", false, &["RightHit", "Hitreaction"]),
+    ("DeathR", false, &["DeathL", "DeathF", "DeathB"]),
+    ("DeathL", false, &["DeathR", "DeathF", "DeathB"]),
+    ("DeathF", false, &["DeathB", "DeathL", "DeathR"]),
+    ("DeathB", false, &["DeathF", "DeathL", "DeathR"]),
+    ("Specific_1", false, &["Gesture_Taunt01", "Idle_Rest"]),
+    (
+        "PThrust",
+        false,
+        &["Gesture_Taunt02", "Gesture_Taunt01", "Idle_Rest"],
+    ),
+    (
+        "AssSmack",
+        false,
+        &["Gesture_Taunt03", "Gesture_Taunt01", "Idle_Rest"],
+    ),
+    ("ThroatCut", false, &["Gesture_Taunt01", "Idle_Rest"]),
 ];
 
 /// Stock UT2004 slots a port must have. Any still missing after the
@@ -333,8 +354,7 @@ const STOCK_LENGTH_CLIPS: &[&str] = &[
 ];
 
 /// Clips whose lowest point follows stock's frame by frame (step 5e2): the
-/// standing, walking, running and turning loops. Crouch clips are left out
-/// (crouch height depends on leg length even in stock).
+/// standing, walking, running, crouching and turning loops.
 const STOCK_FOOTING_CLIPS: &[&str] = &[
     "Idle_Rest",
     "Idle_Rifle",
@@ -347,6 +367,11 @@ const STOCK_FOOTING_CLIPS: &[&str] = &[
     "WalkB",
     "WalkL",
     "WalkR",
+    "Crouch",
+    "CrouchF",
+    "CrouchB",
+    "CrouchL",
+    "CrouchR",
     "TurnL",
     "TurnR",
 ];
@@ -466,22 +491,35 @@ pub fn port_bundle_to_ut2004(
                         .iter()
                         .find(|a| a.name.eq_ignore_ascii_case("Idle_Rest"))
                 });
-            // The forward run says which way is forward when its feet are
-            // clear about it; the idle stance otherwise.
-            let run_f = bundle
+            // The forward gait (`RunF`, or `WalkF` when a character has no native
+            // run such as Tosc) says which way is forward when its feet are clear
+            // about it; otherwise eye bones (when consistent with limb lines) or
+            // limb lines say where the body faces.
+            let gait_clip = bundle
                 .closure
                 .character
                 .animations
                 .iter()
-                .find(|a| a.name.eq_ignore_ascii_case("RunF"));
-            // Without a clear run, eye bones (where a skeleton has them) say
-            // where the face points.
-            let yaw = run_f
+                .find(|a| a.name.eq_ignore_ascii_case("RunF"))
+                .or_else(|| {
+                    bundle
+                        .closure
+                        .character
+                        .animations
+                        .iter()
+                        .find(|a| a.name.eq_ignore_ascii_case("WalkF"))
+                });
+            let snap_yaw = solve_facing_yaw_snap(&subj_rig, s_idle, &stock_rig, st_idle);
+            let yaw = gait_clip
                 .and_then(|r| solve_facing_yaw_from_gait(&subj_rig, r))
                 .or_else(|| {
                     crate::ut2004_port::calibrate::solve_facing_yaw_from_eyes(&subj_rig, s_idle)
+                        .filter(|eye_yaw| {
+                            (eye_yaw.unwrap_or(0) - snap_yaw.unwrap_or(0)).rem_euclid(65536)
+                                != 32768
+                        })
                 })
-                .unwrap_or_else(|| solve_facing_yaw_snap(&subj_rig, s_idle, &stock_rig, st_idle));
+                .unwrap_or(snap_yaw);
             if std::env::var_os("UNREALIZER_DEBUG_TURN").is_some() {
                 let roles: Vec<String> = [
                     "pelvis", "head", "lelbow", "relbow", "lhand", "rhand", "lknee", "rknee",
@@ -503,8 +541,8 @@ pub fn port_bundle_to_ut2004(
                 eprintln!(
                     "facing {} gait={:?} snap={:?} hands={:?} eyes={:?} roles {}",
                     package_name,
-                    run_f.and_then(|r| solve_facing_yaw_from_gait(&subj_rig, r)),
-                    solve_facing_yaw_snap(&subj_rig, s_idle, &stock_rig, st_idle),
+                    gait_clip.and_then(|r| solve_facing_yaw_from_gait(&subj_rig, r)),
+                    snap_yaw,
                     crate::ut2004_port::calibrate::solve_facing_yaw_from_hands(
                         &subj_rig, s_idle, &stock_rig, st_idle
                     ),
@@ -630,7 +668,10 @@ pub fn port_bundle_to_ut2004(
     // 5b. Smooth noisy upper-body mocap tracks (enabled automatically for
     // Unreal II Golem sets or explicitly via `opts.smooth_upper_body`).
     if !uses_stock_anim_link
-        && (opts.smooth_upper_body || bundle.game == SourceGame::Unreal2)
+        // Not automatic for Unreal II any more: the Blender audit showed the
+        // smoothing softened every Unreal II clip (arms up to 37 degrees off
+        // the original); without it all clips match Unreal II exactly.
+        && opts.smooth_upper_body
         && !bundle.closure.character.animations.is_empty()
     {
         let mesh_snap = bundle.closure.character.mesh.clone();
@@ -659,6 +700,16 @@ pub fn port_bundle_to_ut2004(
     let mut stock_loops: Vec<String> = Vec::new();
     let replace_unfit = !uses_stock_anim_link
         && matches!(bundle.game, SourceGame::Unreal2 | SourceGame::Ue2Generic);
+    // Unreal II keeps every one of its own clips (owner 2026-12-12: "original
+    // from unreal 2 for this pack", tweak later): the fit tests below still
+    // turn stances and strafing chests round, but nothing gives way to stock.
+    let is_unreal2 = matches!(bundle.game, SourceGame::Unreal2);
+    let keep_own_clips = opts.keep_source_clips || is_unreal2;
+    // Unreal II's own movement loop stays wherever it can be played at
+    // UT2004's speed without looking wrong (the owner wants Unreal II's
+    // motion wherever possible): a stride needing over 1.65x or under 0.6x
+    // speed (a slow backpedal at 2.2x scurries at eight steps a second)
+    // gives way to stock's.
     if replace_unfit {
         if let Some((_, ref stock_ch)) = stock_match {
             let subj_rig = Rig::new(&bundle.closure.character.mesh);
@@ -682,7 +733,7 @@ pub fn port_bundle_to_ut2004(
                     planted_foot_speed(&stock_rig, stock_seq),
                 ) {
                     let k = rv / v.max(1e-3);
-                    if v > 1.0 && rv > 1.0 && !(0.67..=1.5).contains(&k) {
+                    if v > 1.0 && rv > 1.0 && !(0.6..=1.65).contains(&k) && !keep_own_clips {
                         unfit.push((seq.name.clone(), format!("stride needs {k:.1}x speed")));
                     }
                 }
@@ -792,6 +843,32 @@ pub fn port_bundle_to_ut2004(
                     (head_frac(&subj_rig, s_idle.as_ref()), head_frac(&stock_rig, r_idle.as_ref())),
                     (Some(a), Some(b)) if a < b - 0.1
                 );
+            let is_digitigrade = subj_rig
+                .mesh
+                .skeleton
+                .bones
+                .iter()
+                .any(|b| b.name.to_ascii_lowercase().contains("horselink"));
+            let upright_human = !own_shape_seat
+                && !is_digitigrade
+                && matches!(
+                    (
+                        head_frac(&subj_rig, s_idle.as_ref()),
+                        head_frac(&stock_rig, r_idle.as_ref())
+                    ),
+                    (Some(a), Some(b)) if (a - b).abs() <= 0.08
+                );
+            let r_forearm_down_z = |rig: &Rig<'_>, seq: Option<&crate::ir::IrAnimSequence>| {
+                let g = rig.globals_at(seq, 0.0);
+                let (e, h) = (find_joint(rig, "relbow")?, find_joint(rig, "rhand")?);
+                let d = sub(rig.bone_pawn(&g, h), rig.bone_pawn(&g, e));
+                let l = len(d);
+                (l > 1e-4).then(|| d[2] / l)
+            };
+            let hanging_idle_arms = upright_human
+                && r_forearm_down_z(&subj_rig, s_idle.as_ref()).is_some_and(|dz| dz < -0.75)
+                && r_forearm_down_z(&stock_rig, r_idle.as_ref()).is_some_and(|dz| dz > -0.60);
+            let use_delta_retarget = biped_named && !hanging_idle_arms;
             if own_shape_seat {
                 bundle
                     .closure
@@ -804,6 +881,8 @@ pub fn port_bundle_to_ut2004(
             // clips step aside for stock's below, and come back if stock's
             // cannot be moved onto this skeleton.
             let mut set_aside = Vec::new();
+            let mut twist_back: Vec<(String, f32)> = Vec::new();
+            let mut turn_whole: Vec<(String, f32)> = Vec::new();
             if replace_unfit {
                 let run_f = find(&bundle.closure.character.animations, "RunF");
                 let stock_run_f = find(&stock_ch.animations, "RunF");
@@ -831,8 +910,77 @@ pub fn port_bundle_to_ut2004(
                         stock_run_f.as_ref(),
                         is(STOCK_SPEED_LOOPS, &seq.name),
                         is(STOCK_LENGTH_CLIPS, &seq.name),
+                        keep_own_clips,
                     ) {
-                        unfit.push((seq.name.clone(), why));
+                        // A strafe or backpedal whose whole body turns keeps
+                        // its legs and turns its chest back (5c4) when keeping
+                        // Unreal II-style clips; otherwise non-U2 sets replace.
+                        let deg = |prefix: &str| {
+                            why.strip_prefix(prefix)
+                                .and_then(|r| r.strip_suffix(" deg"))
+                                .and_then(|d| d.parse::<f32>().ok())
+                        };
+                        if keep_own_clips {
+                            if let Some(d) = deg("body turned ") {
+                                twist_back.push((seq.name.clone(), d));
+                            } else if let Some(d) = deg("stance turned ") {
+                                turn_whole.push((seq.name.clone(), d));
+                            }
+                        } else {
+                            unfit.push((seq.name.clone(), why));
+                        }
+                    }
+                }
+                // 5c3b. Stances facing off to one side turn round whole.
+                if !turn_whole.is_empty() {
+                    let mesh = bundle.closure.character.mesh.clone();
+                    let rig = Rig::new(&mesh);
+                    let mut done = Vec::new();
+                    for (name, d) in &turn_whole {
+                        if let Some(seq) = bundle
+                            .closure
+                            .character
+                            .animations
+                            .iter_mut()
+                            .find(|a| a.name.eq_ignore_ascii_case(name))
+                        {
+                            if turn_whole_clip(&rig, seq, -d) {
+                                done.push(format!("{name} {:+.0} deg", -d));
+                            }
+                        }
+                    }
+                    if !done.is_empty() {
+                        notes.push(format!(
+                            "turned {} Unreal II standing clip(s) round to face like stock (the body spun on every stop and start): {}",
+                            done.len(),
+                            done.join(", ")
+                        ));
+                    }
+                }
+                // 5c4. Turn those chests back toward the aim.
+                if !twist_back.is_empty() {
+                    let mesh = bundle.closure.character.mesh.clone();
+                    let rig = Rig::new(&mesh);
+                    let mut done = Vec::new();
+                    for (name, d) in &twist_back {
+                        if let Some(seq) = bundle
+                            .closure
+                            .character
+                            .animations
+                            .iter_mut()
+                            .find(|a| a.name.eq_ignore_ascii_case(name))
+                        {
+                            if twist_trunk_back(&rig, seq, -d) {
+                                done.push(format!("{name} {:+.0} deg", -d));
+                            }
+                        }
+                    }
+                    if !done.is_empty() {
+                        notes.push(format!(
+                            "turned the chest back toward the aim on {} Unreal II clip(s) whose whole body turns (its engine did this live): {}",
+                            done.len(),
+                            done.join(", ")
+                        ));
                     }
                 }
                 bundle.closure.character.animations.retain(|a| {
@@ -861,7 +1009,7 @@ pub fn port_bundle_to_ut2004(
                 // others get their limbs swung to stock's directions.
                 let retarget = if own_shape_seat && *slot == "Vehicle_Driving" {
                     retarget_stock_limbs_delta
-                } else if biped_named {
+                } else if use_delta_retarget {
                     retarget_stock_clip_delta
                 } else {
                     retarget_stock_clip
@@ -875,7 +1023,7 @@ pub fn port_bundle_to_ut2004(
                     &stock_seq,
                     stock_h,
                 ) {
-                    added.push(if biped_named {
+                    added.push(if use_delta_retarget {
                         slot.to_string()
                     } else {
                         format!("{slot} (max {:.2} deg off stock)", r.max_segment_error_deg)
@@ -952,7 +1100,7 @@ pub fn port_bundle_to_ut2004(
                 {
                     continue;
                 }
-                let retarget = if biped_named {
+                let retarget = if use_delta_retarget {
                     retarget_stock_clip_delta
                 } else {
                     retarget_stock_clip
@@ -975,6 +1123,14 @@ pub fn port_bundle_to_ut2004(
                     "moved {} more stock UT2004 clip(s) for the full animation set: {}",
                     rest.len(),
                     rest.join(", ")
+                ));
+            }
+            let late_post = fill_core_slots(&mut bundle.closure.character);
+            if !late_post.is_empty() {
+                notes.push(format!(
+                    "filled {} remaining core slots from moved clips: {}",
+                    late_post.len(),
+                    late_post.join(", ")
                 ));
             }
             if !unfit.is_empty() {
@@ -1182,6 +1338,87 @@ pub fn port_bundle_to_ut2004(
             let stock_rig = Rig::new(&stock_ch.mesh);
             let subj_h = idle_h(&subj_rig, &bundle.closure.character.animations);
             let stock_h = idle_h(&stock_rig, &stock_ch.animations);
+            // Stand cocked Unreal II upper bodies up like stock's first, on the
+            // standing and gun-holding clips (the hands then go on the gun
+            // from shoulders where stock's are). Gated strictly to Unreal II so
+            // non-U2 packs keep their existing calibration.
+            if matches!(bundle.game, SourceGame::Unreal2) {
+                let mut stood = Vec::new();
+                let mut bladed: Vec<String> = Vec::new();
+                for seq in bundle.closure.character.animations.iter_mut() {
+                    let hold = WEAPON_HOLD_CLIPS
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(&seq.name));
+                    if !(hold || is_standing_slot(&seq.name)) {
+                        continue;
+                    }
+                    let Some(stock_seq) = stock_ch
+                        .animations
+                        .iter()
+                        .find(|a| a.name.eq_ignore_ascii_case(&seq.name))
+                    else {
+                        continue;
+                    };
+                    // The spine turns about its own joints, above the pelvis, so
+                    // one pass gets about two thirds of the way: repeat.
+                    let mut first = None;
+                    for _ in 0..4 {
+                        match straighten_trunk(&subj_rig, seq, &stock_rig, stock_seq, 3.0) {
+                            Some(d) => first = first.or(Some(d)),
+                            None => break,
+                        }
+                    }
+                    if let Some(d) = first.filter(|d| *d > 6.0) {
+                        stood.push(format!("{} {d:.0} deg", seq.name));
+                    }
+                    // Gun clips: turn the chest so the shoulders stand as side-on
+                    // to the gun as stock's (Unreal II's engine turned the chest
+                    // to the aim; left square, the hands placed on stock's gun
+                    // below cross the arms over the chest).
+                    if hold {
+                        let gap = |seq: &crate::ir::IrAnimSequence| -> Option<f32> {
+                            let a = shoulder_yaw_deg(&stock_rig, stock_seq)?;
+                            let b = shoulder_yaw_deg(&subj_rig, seq)?;
+                            Some((a - b + 540.0).rem_euclid(360.0) - 180.0)
+                        };
+                        let start = gap(seq);
+                        for _ in 0..4 {
+                            let Some(d) = gap(seq).filter(|d| d.abs() > 2.0) else {
+                                break;
+                            };
+                            let before = seq.clone();
+                            twist_trunk_back(&subj_rig, seq, d);
+                            if gap(seq).is_none_or(|g| g.abs() >= d.abs()) {
+                                *seq = before.clone();
+                                twist_trunk_back(&subj_rig, seq, -d);
+                                if gap(seq).is_none_or(|g| g.abs() >= d.abs()) {
+                                    *seq = before;
+                                    break;
+                                }
+                            }
+                        }
+                        if let (Some(a), Some(b)) = (start, gap(seq)) {
+                            if a.abs() > 6.0 {
+                                bladed.push(format!("{} {:+.0}->{:+.0} deg", seq.name, a, b));
+                            }
+                        }
+                    }
+                }
+                if !bladed.is_empty() {
+                    notes.push(format!(
+                        "turned the chest side-on to the gun like stock's on {} clip(s) (shoulder line gap before->after): {}",
+                        bladed.len(),
+                        bladed.join(", ")
+                    ));
+                }
+                if !stood.is_empty() {
+                    notes.push(format!(
+                        "stood the upper body up like stock's on {} clip(s) (Unreal II cocks the hips out under the shoulders): {}",
+                        stood.len(),
+                        stood.join(", ")
+                    ));
+                }
+            }
             // Shared gun-hand reference: Idle_Rifle frame 0 on both rigs.
             let hand_ref = match (
                 find_joint(&subj_rig, "rhand"),
@@ -1227,7 +1464,14 @@ pub fn port_bundle_to_ut2004(
                 };
                 let seq = &bundle.closure.character.animations[idx];
                 if let Some(new_seq) = align_weapon_hold(
-                    &subj_rig, seq, subj_h, &stock_rig, stock_seq, stock_h, hand_ref,
+                    &subj_rig,
+                    seq,
+                    subj_h,
+                    &stock_rig,
+                    stock_seq,
+                    stock_h,
+                    hand_ref,
+                    matches!(bundle.game, SourceGame::Unreal2),
                 ) {
                     aligned.push((idx, new_seq));
                 }

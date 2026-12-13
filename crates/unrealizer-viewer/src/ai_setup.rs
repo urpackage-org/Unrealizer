@@ -17,15 +17,21 @@ pub enum AiClient {
     Cursor,
     VsCode,
     ClaudeCode,
+    OpenCode,
+    Qoder,
+    Jan,
 }
 
 impl AiClient {
-    pub const ALL: [AiClient; 5] = [
+    pub const ALL: [AiClient; 8] = [
         AiClient::ClaudeDesktop,
         AiClient::Antigravity,
         AiClient::Cursor,
         AiClient::VsCode,
         AiClient::ClaudeCode,
+        AiClient::OpenCode,
+        AiClient::Qoder,
+        AiClient::Jan,
     ];
 
     pub fn label(self) -> &'static str {
@@ -35,6 +41,9 @@ impl AiClient {
             AiClient::Cursor => "Cursor",
             AiClient::VsCode => "VS Code",
             AiClient::ClaudeCode => "Claude Code (CLI)",
+            AiClient::OpenCode => "opencode",
+            AiClient::Qoder => "Qoder",
+            AiClient::Jan => "Jan",
         }
     }
 
@@ -90,16 +99,99 @@ impl AiClient {
                     Some(cfg_home.join("Code").join("User").join("mcp.json"))
                 }
             }
-            AiClient::ClaudeCode => None,
+            AiClient::OpenCode => {
+                // opencode reads ~/.config/opencode on every OS.
+                let dir = xdg_config_home(&home).join("opencode");
+                let json = dir.join("opencode.json");
+                let jsonc = dir.join("opencode.jsonc");
+                Some(if !json.exists() && jsonc.exists() {
+                    jsonc
+                } else {
+                    json
+                })
+            }
+            // These take the snippet inside the app (see `config_hint`).
+            AiClient::ClaudeCode | AiClient::Qoder | AiClient::Jan => None,
+        }
+    }
+
+    /// The file `unrealizer mcp setup --write` edits. Same as
+    /// [`Self::config_path`], plus Jan's `mcp_config.json` in its data folder
+    /// (the snippet shown for Jan is the shape its Add dialog takes, not the file's).
+    pub fn write_path(self) -> Option<PathBuf> {
+        match self {
+            AiClient::Jan => jan_data_folder().map(|d| d.join("mcp_config.json")),
+            _ => self.config_path(),
         }
     }
 
     pub fn config_hint(self) -> String {
-        match self.config_path() {
-            Some(p) => p.display().to_string(),
-            None => "Run this command in your terminal (registers Unrealizer in ~/.claude.json)"
-                .to_string(),
+        match self {
+            AiClient::ClaudeCode => {
+                "Run this command in your terminal (registers Unrealizer in ~/.claude.json)".into()
+            }
+            AiClient::Qoder => "Qoder Settings › MCP › My Servers › + Add, paste this, then Save".into(),
+            AiClient::Jan => {
+                "Jan Settings › MCP Servers › + › </> (Add server by JSON), paste this, then turn it on"
+                    .into()
+            }
+            _ => self
+                .config_path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
         }
+    }
+}
+
+fn xdg_config_home(home: &std::path::Path) -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"))
+}
+
+/// Jan's default data folder (Settings › General › Jan Data Folder can move it).
+fn jan_data_folder() -> Option<PathBuf> {
+    let home = prefs::home_dir()?;
+    Some(if cfg!(windows) {
+        std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join("AppData").join("Roaming"))
+            .join("Jan")
+            .join("data")
+    } else if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/Jan/data")
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local").join("share"))
+            .join("Jan")
+            .join("data")
+    })
+}
+
+/// The `"unrealizer"` entry and the key it goes under in `client`'s config file.
+pub fn config_entry(client: AiClient, command: &str, args: &[String]) -> (&'static str, Value) {
+    match client {
+        AiClient::VsCode => (
+            "servers",
+            json!({ "type": "stdio", "command": command, "args": args }),
+        ),
+        AiClient::OpenCode => {
+            let mut cmd = vec![command.to_string()];
+            cmd.extend(args.iter().cloned());
+            (
+                "mcp",
+                json!({ "type": "local", "command": cmd, "enabled": true }),
+            )
+        }
+        AiClient::Jan => (
+            "mcpServers",
+            json!({ "command": command, "args": args, "env": {}, "active": true }),
+        ),
+        _ => ("mcpServers", json!({ "command": command, "args": args })),
     }
 }
 
@@ -179,27 +271,17 @@ pub fn build_snippet(
             }
             parts.join(" ")
         }
-        AiClient::VsCode => {
-            let val: Value = json!({
-                "servers": {
-                    "unrealizer": {
-                        "type": "stdio",
-                        "command": command,
-                        "args": args,
-                    }
-                }
-            });
+        // Jan's "Add server by JSON" box takes the entry without a wrapper.
+        AiClient::Jan => {
+            let val = json!({ "unrealizer": { "command": command, "args": args, "env": {} } });
             serde_json::to_string_pretty(&val).unwrap_or_default()
         }
-        AiClient::ClaudeDesktop | AiClient::Antigravity | AiClient::Cursor => {
-            let val: Value = json!({
-                "mcpServers": {
-                    "unrealizer": {
-                        "command": command,
-                        "args": args,
-                    }
-                }
-            });
+        _ => {
+            let (key, entry) = config_entry(client, command, &args);
+            let mut val = json!({ key: { "unrealizer": entry } });
+            if client == AiClient::OpenCode {
+                val["$schema"] = json!("https://opencode.ai/config.json");
+            }
             serde_json::to_string_pretty(&val).unwrap_or_default()
         }
     }
@@ -252,6 +334,7 @@ mod tests {
             AiClient::Antigravity,
             AiClient::Cursor,
             AiClient::VsCode,
+            AiClient::Qoder,
         ] {
             let text = build_snippet(client, "unrealizer", "/tmp/mcp out", true, false);
             let parsed: Value = serde_json::from_str(&text).expect("valid JSON");
@@ -268,6 +351,29 @@ mod tests {
                 assert!(args.iter().any(|v| v == "--allow-install"));
             }
         }
+    }
+
+    #[test]
+    fn opencode_and_jan_use_their_own_shapes() {
+        let text = build_snippet(AiClient::OpenCode, "unrealizer", "/tmp/out", false, false);
+        let v: Value = serde_json::from_str(&text).unwrap();
+        let e = &v["mcp"]["unrealizer"];
+        assert_eq!(e["type"], "local");
+        assert_eq!(e["enabled"], true);
+        assert_eq!(e["command"][0], "unrealizer");
+        assert_eq!(e["command"][1], "mcp");
+
+        // Jan's Add dialog wants {"name": {...}}, with no mcpServers wrapper.
+        let text = build_snippet(AiClient::Jan, "unrealizer", "/tmp/out", false, false);
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert!(v.get("mcpServers").is_none());
+        assert_eq!(v["unrealizer"]["command"], "unrealizer");
+        assert!(v["unrealizer"]["env"].is_object());
+        // ...while its mcp_config.json file needs "active" to connect.
+        let (key, entry) = config_entry(AiClient::Jan, "unrealizer", &["mcp".into()]);
+        assert_eq!(key, "mcpServers");
+        assert_eq!(entry["active"], true);
+        assert!(AiClient::Jan.config_path().is_none());
     }
 
     #[test]

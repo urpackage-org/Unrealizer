@@ -130,11 +130,11 @@ fn unrealfile_v23_reads() {
     }
     assert!(hi[2] - lo[2] > hi[0] - lo[0] && hi[2] - lo[2] > hi[1] - lo[1]);
     // Texture slot 1 is the Texture named like the mesh, 256x256 with 9 mips; slot 0
-    // is empty (the engine draws it with the actor's `Skin`).
+    // is empty in the file and takes the mesh's only skin.
     let slot = |index| mesh.materials.iter().find(|m| m.skin_index == index);
     let skin = ObjectRef::from_raw(slot(1).unwrap().texture_ref);
     assert_eq!(object_name(&pkg, skin), name);
-    assert_eq!(slot(0).unwrap().texture_ref, 0);
+    assert_eq!(slot(0).unwrap().texture_ref, slot(1).unwrap().texture_ref);
     let texture = pkg.texture_by_name(&name, &data).unwrap();
     assert_eq!((texture.width, texture.height), (256, 256));
     assert_eq!(texture.mips.len(), 9);

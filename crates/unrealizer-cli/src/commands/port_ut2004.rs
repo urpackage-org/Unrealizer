@@ -56,6 +56,7 @@ pub fn run(
     compile: bool,
     strict: bool,
     keep_source_grip: bool,
+    keep_source_clips: bool,
     voice: Option<&Path>,
     json: bool,
 ) -> anyhow::Result<()> {
@@ -97,6 +98,7 @@ pub fn run(
     let mut opts = PortOptions::new(char_name);
     opts.ut2004_root = ut2004_root.clone();
     opts.align_weapon_hold = !keep_source_grip;
+    opts.keep_source_clips = keep_source_clips;
     opts.team_search_paths = team_search_paths(source, skins);
     opts.team_search_paths
         .splice(0..0, team_skins.map(Path::to_path_buf));

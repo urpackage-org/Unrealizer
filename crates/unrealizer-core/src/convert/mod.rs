@@ -6,6 +6,7 @@ pub mod character;
 pub mod map;
 pub mod material;
 pub mod provenance;
+pub mod rest_pose;
 pub mod texture;
 pub mod validate;
 pub mod write;

@@ -12,6 +12,7 @@
 use std::path::PathBuf;
 use std::sync::Once;
 
+use egui::accesskit::Role;
 use egui::{Key, Modifiers};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
@@ -404,7 +405,7 @@ fn browser_deep_search_finds_file_in_closed_subfolder() {
 }
 
 #[test]
-fn right_tabs_remain_reachable_at_narrow_width_and_large_text_size() {
+fn right_tabs_remain_reachable_at_narrow_width_and_large_ui_scale() {
     clean_profile();
     let mut h = Harness::builder()
         .with_size([1000.0, 700.0])
@@ -420,6 +421,130 @@ fn right_tabs_remain_reachable_at_narrow_width_and_large_text_size() {
     settle(&mut h);
     assert!(
         !shows(&h, "Nothing selected"),
-        "Photo Mode tab stays clickable at 1000x700 and 130% Text Size"
+        "Photo Mode tab stays clickable at 1000x700 and 130% UI Scale"
+    );
+    let ctx = h.ctx.clone();
+    h.state_mut().set_ui_scale_auto(&ctx);
+}
+
+/// UI Scale: pick a size from the View menu, step it with the keyboard,
+/// reset it, and go back to Auto. Everything, not just text, follows.
+#[test]
+fn ui_scale_menu_and_shortcuts() {
+    let mut h = app(None);
+    let zoom = |h: &Harness<'_, ViewerApp>| (h.ctx.zoom_factor() * 100.0).round() as i32;
+    // Journeys share one prefs folder, so start from Auto.
+    let ctx = h.ctx.clone();
+    h.state_mut().set_ui_scale_auto(&ctx);
+    settle(&mut h);
+    assert_eq!(
+        zoom(&h),
+        100,
+        "the test window reports no monitor, so Auto is 100%"
+    );
+
+    h.get_by_label("View").click();
+    settle(&mut h);
+    h.get_by_label("UI Scale (Auto, 100%)").click();
+    settle(&mut h);
+    h.get_by_label("150%").click();
+    settle(&mut h);
+    assert_eq!(zoom(&h), 150);
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Equals);
+    settle(&mut h);
+    assert_eq!(zoom(&h), 175);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Minus);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Minus);
+    settle(&mut h);
+    assert_eq!(zoom(&h), 125);
+
+    // The main screen still fits at 150% in a 1440x900 window.
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Equals);
+    settle(&mut h);
+    h.get_by_label("Photo Mode").click();
+    settle(&mut h);
+    assert!(
+        !shows(&h, "Nothing selected"),
+        "Photo Mode tab reachable at 150%"
+    );
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Num0);
+    settle(&mut h);
+    assert_eq!(zoom(&h), 100);
+
+    h.get_by_label("View").click();
+    settle(&mut h);
+    h.get_by_label("UI Scale (100%)").click();
+    settle(&mut h);
+    h.get_by_label_contains("Auto (").click();
+    settle(&mut h);
+    // The test window reports no monitor, so Auto means 100%.
+    assert_eq!(zoom(&h), 100);
+    h.get_by_label("View").click();
+    settle(&mut h);
+    assert!(shows(&h, "UI Scale (Auto, 100%)"));
+}
+
+/// A YouTube viewer reported that clicking the AES key box closed the
+/// UE4/5 menu, so no key could be typed.
+#[test]
+fn ue45_menu_stays_open_while_typing_an_aes_key() {
+    const KEY: &str = "0x00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF";
+    let mut h = app(None);
+    h.get_by_label("UE4/5").click();
+    settle(&mut h);
+    h.get_by_role_and_label(Role::TextInput, "AES key:").click();
+    settle(&mut h);
+    let field = h
+        .query_by_role_and_label(Role::TextInput, "AES key:")
+        .expect("clicking the AES key box keeps the menu open");
+    assert!(field.is_focused(), "the AES key box takes the keys");
+    field.type_text(KEY);
+    settle(&mut h);
+    assert!(shows(&h, "AES key:"), "typing keeps the menu open");
+
+    h.get_by_label("Apply").click();
+    settle(&mut h);
+    assert_eq!(unrealizer_viewer::loaders::aes_key().as_deref(), Some(KEY));
+    assert!(
+        h.query_by_label("AES key:").is_none(),
+        "Apply closes the menu"
+    );
+    unrealizer_viewer::loaders::set_aes_key(None);
+
+    // Enter in the box applies too.
+    h.get_by_label("UE4/5").click();
+    settle(&mut h);
+    h.get_by_role_and_label(Role::TextInput, "AES key:").click();
+    settle(&mut h);
+    h.key_press(Key::Enter);
+    settle(&mut h);
+    assert_eq!(
+        unrealizer_viewer::loaders::aes_key().as_deref(),
+        Some(KEY),
+        "Enter applies the key"
+    );
+    assert!(
+        h.query_by_role_and_label(Role::TextInput, "AES key:")
+            .is_none(),
+        "Enter closes the menu"
+    );
+    unrealizer_viewer::loaders::set_aes_key(None);
+}
+
+/// The brightness slider's number can be clicked to type a value; that
+/// click must not close the View menu.
+#[test]
+fn view_menu_stays_open_when_clicking_the_brightness_value() {
+    let mut h = app(None);
+    h.get_by_label("View").click();
+    settle(&mut h);
+    h.get_by_role_and_label(Role::SpinButton, "Brightness")
+        .click();
+    settle(&mut h);
+    assert!(
+        h.query_by_label("Reset look").is_some(),
+        "clicking the slider keeps the View menu open"
     );
 }

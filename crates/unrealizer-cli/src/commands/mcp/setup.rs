@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! `unrealizer mcp setup`: print or safely install MCP configuration for
-//! Claude Desktop, Claude Code, Cursor, VS Code, or Antigravity.
+//! Claude Desktop, Claude Code, Cursor, VS Code, Antigravity, opencode, Qoder or Jan.
 
 use std::path::{Path, PathBuf};
 
@@ -18,6 +18,9 @@ pub enum McpClient {
     Cursor,
     Vscode,
     Antigravity,
+    Opencode,
+    Qoder,
+    Jan,
 }
 
 impl McpClient {
@@ -29,6 +32,9 @@ impl McpClient {
             McpClient::Cursor => vec![AiClient::Cursor],
             McpClient::Vscode => vec![AiClient::VsCode],
             McpClient::Antigravity => vec![AiClient::Antigravity],
+            McpClient::Opencode => vec![AiClient::OpenCode],
+            McpClient::Qoder => vec![AiClient::Qoder],
+            McpClient::Jan => vec![AiClient::Jan],
         }
     }
 
@@ -39,6 +45,9 @@ impl McpClient {
             AiClient::Cursor => "cursor",
             AiClient::VsCode => "vscode",
             AiClient::ClaudeCode => "claude-code",
+            AiClient::OpenCode => "opencode",
+            AiClient::Qoder => "qoder",
+            AiClient::Jan => "jan",
         }
     }
 }
@@ -105,7 +114,7 @@ pub fn run(args: &McpSetupArgs, json_mode: bool) -> anyhow::Result<()> {
                 json!({
                     "client": McpClient::slug(c),
                     "label": c.label(),
-                    "config_path": c.config_path().map(|p| p.display().to_string()),
+                    "config_path": c.write_path().map(|p| p.display().to_string()),
                     "snippet": ai_setup::build_snippet(
                         c,
                         &command,
@@ -161,7 +170,7 @@ fn run_write(
 ) -> anyhow::Result<()> {
     let target_client = match args.client {
         McpClient::All => {
-            bail!("pass a specific `--client` (claude-desktop, antigravity, cursor, vscode) with `--write`");
+            bail!("pass a specific `--client` (claude-desktop, antigravity, cursor, vscode, opencode, jan) with `--write`");
         }
         McpClient::ClaudeCode => {
             let cmd = ai_setup::build_snippet(
@@ -177,11 +186,26 @@ fn run_write(
         McpClient::Cursor => AiClient::Cursor,
         McpClient::Vscode => AiClient::VsCode,
         McpClient::Antigravity => AiClient::Antigravity,
+        McpClient::Opencode => AiClient::OpenCode,
+        McpClient::Jan => AiClient::Jan,
+        McpClient::Qoder => {
+            let snippet = ai_setup::build_snippet(
+                AiClient::Qoder,
+                command,
+                output_dir,
+                args.allow_install,
+                args.allow_write_anywhere,
+            );
+            bail!(
+                "Qoder keeps MCP servers in its own settings. In Qoder: {}\n{snippet}",
+                AiClient::Qoder.config_hint()
+            );
+        }
     };
 
     let config_path = match &args.config {
         Some(p) => p.clone(),
-        None => target_client.config_path().with_context(|| {
+        None => target_client.write_path().with_context(|| {
             format!(
                 "could not determine default config path for {}; pass `--config <FILE>`",
                 target_client.label()
@@ -217,12 +241,15 @@ fn run_write(
             "Restart {} to pick up Unrealizer's MCP tools.",
             target_client.label()
         );
+        if target_client == AiClient::Jan {
+            println!("If you moved Jan's data folder, pass `--config <folder>/mcp_config.json`.");
+        }
     }
     Ok(())
 }
 
 /// Merge `"unrealizer"` into `config_path`'s MCP server map (`"servers"` for
-/// VS Code, `"mcpServers"` for the rest), writing a `<file>.bak` backup if the
+/// VS Code, `"mcp"` for opencode, `"mcpServers"` for the rest), writing a `<file>.bak` backup if the
 /// file already existed and no `.bak` exists yet. Preserves symlinks and file
 /// permissions. Returns `Some(backup_path)` when a new backup was written.
 pub fn install_mcp_entry(
@@ -269,23 +296,7 @@ pub fn install_mcp_entry(
         .as_object_mut()
         .context("config root must be a JSON object")?;
 
-    let (section_key, entry) = match client {
-        AiClient::VsCode => (
-            "servers",
-            json!({
-                "type": "stdio",
-                "command": command,
-                "args": server_args,
-            }),
-        ),
-        _ => (
-            "mcpServers",
-            json!({
-                "command": command,
-                "args": server_args,
-            }),
-        ),
-    };
+    let (section_key, entry) = ai_setup::config_entry(client, command, server_args);
 
     let servers_val = root_obj
         .entry(section_key.to_string())
@@ -439,5 +450,34 @@ mod tests {
         assert!(second_bak.is_none());
         let bak_text = std::fs::read_to_string(first_bak).unwrap();
         assert!(!bak_text.contains("unrealizer"));
+    }
+
+    #[test]
+    fn install_writes_opencode_and_jan_shapes() {
+        let dir = TempDir::new("oc_jan");
+        let args = vec!["mcp".into()];
+        let oc = dir.0.join("opencode.json");
+        std::fs::write(
+            &oc,
+            r#"{"theme":"opencode","mcp":{"other":{"type":"local","command":["x"]}}}"#,
+        )
+        .unwrap();
+        install_mcp_entry(&oc, AiClient::OpenCode, "unrealizer", &args).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&oc).unwrap()).unwrap();
+        assert_eq!(v["theme"], "opencode");
+        assert_eq!(v["mcp"]["other"]["command"][0], "x");
+        assert_eq!(v["mcp"]["unrealizer"]["type"], "local");
+        assert_eq!(v["mcp"]["unrealizer"]["command"][1], "mcp");
+
+        let jan = dir.0.join("mcp_config.json");
+        std::fs::write(
+            &jan,
+            r#"{"mcpServers":{},"mcpSettings":{"toolCallTimeoutSeconds":30}}"#,
+        )
+        .unwrap();
+        install_mcp_entry(&jan, AiClient::Jan, "unrealizer", &args).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&jan).unwrap()).unwrap();
+        assert_eq!(v["mcpSettings"]["toolCallTimeoutSeconds"], 30);
+        assert_eq!(v["mcpServers"]["unrealizer"]["active"], true);
     }
 }

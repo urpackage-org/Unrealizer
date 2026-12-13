@@ -2,7 +2,7 @@
 
 > **In testing.** This works on the files we've tried, but it hasn't been confirmed perfect. Check the results before you rely on them, and please [report problems](https://github.com/urpackage-org/Unrealizer/issues).
 
-Unrealizer ships a built-in Model Context Protocol (**MCP**) server over stdio so Claude Desktop, Claude Code, Cursor, VS Code, Gemini CLI, and other MCP clients can inspect Unreal packages, convert assets, mix characters and weapons, build `.t3d` + glTF maps, prepare 3D prints, and view rendered PNG previews directly.
+Unrealizer ships a built-in Model Context Protocol (**MCP**) server over stdio so Claude Desktop, Claude Code, Cursor, VS Code, Gemini CLI, opencode, Qoder, Jan and other MCP clients can inspect Unreal packages, convert assets, mix characters and weapons, build `.t3d` + glTF maps, prepare 3D prints, and view rendered PNG previews directly.
 
 No extra Python or Node runtime is needed — the server runs inside the single `unrealizer` executable.
 
@@ -32,7 +32,7 @@ Let Unrealizer generate or safely install your client config (creates a `.bak` b
 
 ```sh
 unrealizer mcp setup                             # print ready-to-paste configs for all assistants
-unrealizer mcp setup --client cursor --write     # or claude-desktop, antigravity, vscode
+unrealizer mcp setup --client cursor --write     # or claude-desktop, antigravity, vscode, opencode, jan
 ```
 
 Or open `Help › AI Assistant Setup…` in `unrealizer-viewer` to copy the config block with one click.
@@ -55,6 +55,62 @@ Or register directly in **Claude Code**:
 ```sh
 claude mcp add unrealizer -- unrealizer mcp --output-dir ~/unrealizer-mcp-output
 ```
+
+### opencode
+
+`unrealizer mcp setup --client opencode --write` adds Unrealizer to `~/.config/opencode/opencode.json`. To do it by hand, add this to that file or to `opencode.json` in your project:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "unrealizer": {
+      "type": "local",
+      "command": ["unrealizer", "mcp", "--output-dir", "/path/to/unrealizer-mcp-output"],
+      "enabled": true
+    }
+  }
+}
+```
+
+Run `opencode mcp list` to check it shows **connected**.
+
+### Qoder
+
+Qoder keeps its servers in its own settings, so there is no file to write. Open **Settings › MCP › My Servers › + Add**, paste the block below, and click **Save**. A link icon next to Unrealizer means it connected.
+
+```json
+{
+  "mcpServers": {
+    "unrealizer": {
+      "command": "unrealizer",
+      "args": ["mcp", "--output-dir", "/path/to/unrealizer-mcp-output"]
+    }
+  }
+}
+```
+
+`unrealizer mcp setup --client qoder` prints this block with your paths filled in. For Qoder CLI, run `qodercli mcp add -s user unrealizer -- unrealizer mcp --output-dir ~/unrealizer-mcp-output`.
+
+### Jan
+
+Open **Settings › MCP Servers**, click **+**, then the **</>** button (Add server by JSON), and paste:
+
+```json
+{
+  "unrealizer": {
+    "command": "unrealizer",
+    "args": ["mcp", "--output-dir", "/path/to/unrealizer-mcp-output"],
+    "env": {}
+  }
+}
+```
+
+Then switch Unrealizer on in the list. Or close Jan and run `unrealizer mcp setup --client jan --write`, which adds it, switched on, to `mcp_config.json` in Jan's data folder. If you moved that folder, add `--config <folder>/mcp_config.json`.
+
+Pick a model that can call tools. For a local model, turn on tool calling in its settings. Unrealizer has 34 tools, so small local models may struggle to choose; a larger model does better.
+
+On Windows, if a client can't find `unrealizer`, use the full path to `unrealizer.exe`. `unrealizer mcp setup` fills it in for you.
 
 ---
 

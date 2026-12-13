@@ -445,9 +445,23 @@ pub fn character_files_with_team(
     }
     // DXT-compress like the stock skins: DXT1 when the alpha channel is
     // unused, else DXT5.
+    // Skins the source draws alpha-blended (UE2 bAlphaTexture) keep it.
+    let glass: HashSet<String> = closure
+        .textures
+        .iter()
+        .flatten()
+        .filter(|t| t.alpha_texture)
+        .map(|t| import_name(&t.name))
+        .collect();
     let import_line = |uc: &mut String, t: &str, tga: &[u8]| {
         let opaque = tga[18..].as_chunks::<4>().0.iter().all(|px| px[3] == 255);
-        let dxt = if opaque { "DXT=1 ALPHA=0" } else { "DXT=5" };
+        let dxt = if glass.contains(t) {
+            "DXT=5 ALPHA=1"
+        } else if opaque {
+            "DXT=1 ALPHA=0"
+        } else {
+            "DXT=5"
+        };
         let _ = writeln!(
             uc,
             "#exec TEXTURE IMPORT NAME={t} FILE=Textures\\{t}.tga GROUP=Skins MIPS=ON {dxt}"
@@ -629,12 +643,13 @@ pub fn weapon_files(weapon: &MixedWeapon, name: &str) -> Result<HashMap<PathBuf,
                         tga,
                     );
                     encoded_tex.insert(candidate.clone());
-                    let tex_flags = if !pot {
-                        "MIPS=OFF".to_string()
-                    } else if opaque {
-                        "MIPS=ON DXT=1 ALPHA=0".to_string()
-                    } else {
-                        "MIPS=ON DXT=5".to_string()
+                    let tex_flags = match (pot, tex.alpha_texture) {
+                        // Drawn alpha-blended (bAlphaTexture), like UE2 glass.
+                        (false, true) => "MIPS=OFF ALPHA=1",
+                        (false, false) => "MIPS=OFF",
+                        (true, true) => "MIPS=ON DXT=5 ALPHA=1",
+                        (true, false) if opaque => "MIPS=ON DXT=1 ALPHA=0",
+                        (true, false) => "MIPS=ON DXT=5",
                     };
                     tga_imports.push(format!(
                         "#exec TEXTURE IMPORT NAME={candidate} FILE=Textures\\{candidate}.tga GROUP=Skins {tex_flags}"
@@ -1335,5 +1350,69 @@ mod tests {
         assert!(uc.contains("AttachmentClass=class'XWeapons.ShockAttachment'"));
         assert!(uc.contains("FireModeClass(0)=class'TwinFire.TwinFireFire'"));
         assert!(uc.contains("FireModeClass(1)=class'TwinFire.TwinFireAltFire'"));
+    }
+
+    #[test]
+    fn character_files_emits_dxt5_alpha1_for_alpha_texture() {
+        let mut c = closure();
+        let tex = c
+            .textures
+            .get_mut(2)
+            .and_then(Option::as_mut)
+            .expect("slot 2 texture present");
+        tex.alpha_texture = true;
+        let mut body_tex = IrTexture::new("MercFemaleBBodyA");
+        body_tex
+            .push_mip(IrTextureMip::new(2, 2, vec![255; 16]).unwrap())
+            .unwrap();
+        c.textures[0] = Some(body_tex);
+
+        let files = character_files(&c, "AlphaTest", None, &StockContent::default()).unwrap();
+        let uc = String::from_utf8(files[&PathBuf::from("AlphaTest/Classes/AlphaTest.uc")].clone())
+            .unwrap();
+        assert!(
+            uc.contains(
+                "#exec TEXTURE IMPORT NAME=EgyptFemaleAHeadA FILE=Textures\\EgyptFemaleAHeadA.tga GROUP=Skins MIPS=ON DXT=5 ALPHA=1"
+            ),
+            "{uc}"
+        );
+        assert!(
+            uc.contains(
+                "#exec TEXTURE IMPORT NAME=MercFemaleBBodyA FILE=Textures\\MercFemaleBBodyA.tga GROUP=Skins MIPS=ON DXT=1 ALPHA=0"
+            ),
+            "{uc}"
+        );
+    }
+
+    #[test]
+    fn weapon_files_skips_dxt_for_non_pot_alpha_texture() {
+        use std::collections::BTreeMap;
+
+        use crate::mixer::weapon::{MixedWeapon, WeaponPart};
+
+        let mut c = closure();
+        let mut non_pot = IrTexture::new("NonPotGlow");
+        non_pot
+            .push_mip(IrTextureMip::new(3, 2, vec![128; 24]).unwrap())
+            .unwrap();
+        non_pot.alpha_texture = true;
+        c.textures[2] = Some(non_pot);
+        let weapon = MixedWeapon {
+            name: "GlowGun".into(),
+            closure: c,
+            parts: BTreeMap::from([(WeaponPart::Body, "car".into())]),
+            sockets: vec![],
+            fire_modes: vec![],
+        };
+        let files = weapon_files(&weapon, "GlowGun").unwrap();
+        let uc =
+            String::from_utf8(files[&PathBuf::from("GlowGun/Classes/GlowGun.uc")].clone()).unwrap();
+        assert!(
+            uc.contains(
+                "#exec TEXTURE IMPORT NAME=NonPotGlow FILE=Textures\\NonPotGlow.tga GROUP=Skins MIPS=OFF ALPHA=1"
+            ),
+            "{uc}"
+        );
+        assert!(!uc.contains("DXT=5 ALPHA=1"), "{uc}");
     }
 }

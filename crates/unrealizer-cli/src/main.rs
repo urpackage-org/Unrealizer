@@ -364,6 +364,9 @@ enum Command {
         /// Keep the source's own hand pose in rifle stance clips instead of moving the hands onto the stock UT2004 grip
         #[arg(long)]
         keep_source_grip: bool,
+        /// Keep every source movement clip (run, walk, dodge...) sped up to UT2004's pace, even where stock's would fit better (always on for Unreal II)
+        #[arg(long)]
+        keep_source_clips: bool,
         /// Give the port its own voice (taunts, orders, pain, death, jumps) from a voice spec JSON
         /// (`scripts/port_voice_spec.py` writes one per source character)
         #[arg(long)]
@@ -675,6 +678,7 @@ fn real_main() -> anyhow::Result<()> {
             compile,
             strict,
             keep_source_grip,
+            keep_source_clips,
             voice,
         } => commands::port_ut2004::run(
             &source,
@@ -692,6 +696,7 @@ fn real_main() -> anyhow::Result<()> {
             compile,
             strict,
             keep_source_grip,
+            keep_source_clips,
             voice.as_deref(),
             cli.json,
         ),

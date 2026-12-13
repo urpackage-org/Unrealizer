@@ -775,6 +775,15 @@ function Tick(float dt)
         Rot.Yaw -= int(T * 16384);
     else if (Ph == "TurnRight")
         Rot.Yaw += int(T * 16384);
+    // Turning tests: a player flicking the view 60 degrees and back while
+    // standing, a slow spin, running or strafing while the view turns, and
+    // strafing left-right-left (zigzag).
+    else if (Ph == "Flick")
+        Rot.Yaw += 10923 * (int(T / 1.2) % 2);
+    else if (Ph == "SpinSlow")
+        Rot.Yaw += int(T * 5461);
+    else if (Ph == "RunTurn" || Ph == "StrafeTurn")
+        Rot.Yaw += int(T * 8192);
     F = vector(Rot);
     R = vect(0, 0, 1) cross F;
     Speed = 440;
@@ -785,6 +794,8 @@ function Tick(float dt)
     else if (Ph == "RunForwardLeft") Dir = Normal(F - R);
     else if (Ph == "WalkForward" || Ph == "CrouchForward") Dir = F;
     else if (Ph == "WalkLeft") Dir = -R;
+    else if (Ph == "StrafeTurn") Dir = -R;
+    else if (Ph == "ZigZag") Dir = R * (2 * (int(T / 0.7) % 2) - 1);
     for (i = 0; i < Row.Length; i++)
     {
         if (Row[i] == None || Ctl[i] == None)
@@ -824,10 +835,35 @@ function Tick(float dt)
         }
         if (T > 0.6)
             Measure(i, dt, F, R, Row[i].Velocity);
+        if (Ph == "Flick" || Ph == "SpinSlow" || Ph == "RunTurn" || Ph == "StrafeTurn" || Ph == "ZigZag")
+            TurnLog(i, T, Rot);
         if (!bFree || Row[i].Physics == PHYS_Walking)
             if (VSize(Row[i].Location - Spot[i]) > 6 && Row[i].Physics == PHYS_Walking)
                 Row[i].SetLocation(Spot[i] + vect(0, 0, 1) * (Row[i].Location.Z - Spot[i].Z));
     }
+}
+
+// Every frame of a turning test: where the hips, shoulders and head point
+// (degrees right of the view), against the view, and the clip playing.
+function TurnLog(int i, float T, rotator View)
+{
+    local xPawn P;
+    local vector F, R, D;
+    local name A;
+    local float Fr, Ra, H, S;
+    P = Row[i];
+    F = vector(View);
+    F.Z = 0;
+    F = Normal(F);
+    R = vect(0, 0, 1) cross F;
+    D = Normal((P.GetBoneCoords('rthigh').Origin - P.GetBoneCoords('lthigh').Origin) * vect(1, 1, 0));
+    H = Atan(-(D dot F), D dot R) * 57.3;
+    D = Normal((P.GetBoneCoords('rshoulder').Origin - P.GetBoneCoords('lshoulder').Origin) * vect(1, 1, 0));
+    S = Atan(-(D dot F), D dot R) * 57.3;
+    P.GetAnimParams(0, A, Fr, Ra);
+    Log("[UFX] TURN " $ Phases[Cur] $ " who=" $ Targets[i] $ " t=" $ int(T * 100) $ " hips=" $ int(H)
+        $ " sh=" $ int(S) $ " mesh=" $ int(((P.Rotation.Yaw - View.Yaw + 98304) % 65536 - 32768) / 182)
+        $ " anim=" $ A $ " fr=" $ int(Fr * 100) $ " rate=" $ int(Ra * 100) $ " v=" $ int(VSize(P.Velocity)));
 }
 
 // Measured on the live pawn every frame of a move, in the pawn's own frame

@@ -1607,3 +1607,43 @@ listed only.
   entry after the tagged properties. When the curve structs themselves cannot be read the
   array must still report its length (first `i32` of the payload), or every cinematic
   sequence with facial curves fails with a wild element count further on.
+
+## Unreal II ports: movement, stances & facing fixes (2026-12-12)
+
+- Stock clips moved onto a body by the delta retarget took stock's change
+  from its bladed standing pose (hips +26, shoulders +61 right of the run)
+  and applied it on the body's own standing pose. Unreal II heavy armour and
+  Skaarj stand bladed left, so every moved clip ran 70 degrees off. The
+  standing pose is now turned to stock's facing first: the hips and every
+  bone they hang from by the hip line's difference (Unreal II thighs hang
+  from the root, not the pelvis), the rest by the shoulder line's.
+- Facing for bodies with no forward run: eye bones sit in front of the head
+  (`solve_facing_yaw_from_eyes`); agrees with the run on Kai, fixes Neban
+  and Tosc (both stood a quarter turn sideways).
+- Story bodies with their own bone prefix (`Aida2` over `Aida Pelvis`,
+  `NeBan ROOT` over `NeBan Pelvis`) now become Bip01; a lone chest becomes
+  `Bip01 Spine`, `HeadBase` becomes `Bip01 Head`. Live: Aida twists and
+  aims exactly like Natron. `SetTwistLook` is native; the bone names are
+  xPawn defaults plus hard-coded `Bip01 Spine1` (upper-body blend) and
+  `bip01 Spine`/`Spine2` (de-res lifters).
+- Aim-pitch on heavy/Skaarj only looked inverted in the shoulder-roll
+  metric because they stand bladed the other way; the head moves the same
+  way as stock's. Not a bug.
+- Owner wants Unreal II's own clips wherever possible: they stay unless the
+  stride needs over 1.65x or under 0.6x speed (Unreal II's backpedal at
+  UT2004's 440 UU/s is eight steps a second, heavy armour fifteen) or the
+  clip is a held pose (two-frame dodges). Strafes whose whole body turns
+  keep their legs and get the chest turned back toward the aim
+  (`twist_trunk_back`), which Unreal II's engine did live.
+- Tools: `verify_ut2004_fx_client.py --walk [--phases ..] [--windows]`
+  (live movement beside stock, POSE log lines), `examples/pawn_facing.rs`
+  (per-clip hip/shoulder facing of a built package), `UNREALIZER_DEBUG_TURN=1`
+  (facing and turn debug from the port).
+
+## Unreal II port: Blender audit gate, rifle stance, energy shaders (2026-12-12)
+
+- **Blender audit** (`scripts/blender_u2_port_audit.py`, all ports via `scripts/u2_blender_audit_all.py`): original .gem and built UT2004 package side by side; rest pose fitted (similarity), per-vertex skin weights compared through nearest vertices, joint bend angles (independent of facing) compared frame by frame on every shared clip, and each key joint turned 40 deg in both rigs to compare the skin that follows. Bone names match on the word after the rig prefix (`Aida L Hand`, `MercHeavy L Hand`, `Bip01 L Hand`). All 28 audited ports pass: weights within 0.05 mean, every own clip under 2 deg (MercJapMedium extras within 4 deg at the pelvis). Spine/neck/head rotate overlaps under 1 are the head, which is a separate gem in the original.
+- **Upper-body smoothing hurt Unreal II**: the automatic zero-phase smoothing softened every Unreal II clip (arms up to 37 deg off the original). Now opt-in only (`smooth_upper_body`).
+- **Stock UT2004 rifle stance is side-on**: in Rifle_Burst/Idle_Rifle stock's shoulder line runs nearly along the gun (left shoulder ~10% of height ahead of the shoulder mid). Unreal II bodies stand 17-50 deg squarer (its engine turned the chest to the aim), so hands put where stock's are cross the arms over the chest. The port now turns the chest (spread over the spine, every frame) until the shoulder line matches stock's before placing the hands (`shoulder_yaw_deg`, `twist_trunk_back`).
+- **`pawn_hands` axes**: X ahead, Y right, Z up (an earlier note had X lateral). In Blender after glTF import UT2004 pawns face -Y.
+- **Unreal II energy fields**: `MattT.utx` shaders `<skin>OpacityFallback` blend the skin where its team mask (`<Skin-no-underscores>_Mask` or `<skin>Mask`) is white, with a panned `OpacityBase` gradient. The heavy Merc woman's helmet dome and front panel are such energy; drawn solid in UT2004 they were a purple blob. The port moves those triangles to a copy of the skin imported `DXT=5 ALPHA=1` (bAlphaTexture) at alpha 110. Plain DXT5 imports do not alpha-blend, which is why other U2 skins (whose alpha is a spec/team mask) draw solid.

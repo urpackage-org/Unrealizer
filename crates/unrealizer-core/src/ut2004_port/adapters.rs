@@ -798,6 +798,12 @@ pub fn load_unreal2_source(
     extra_paths: &[std::path::PathBuf],
 ) -> Result<PortSourceBundle> {
     let data = std::fs::read(source_path)?;
+    // `Blueprint#Face` picks which of the blueprint's interchangeable heads
+    // to wear (`MercJapMedium_HeadDefault#CaucasianBeard`); the first otherwise.
+    let (asset_name, head_pref) = match asset_name.map(|a| a.split_once('#')) {
+        Some(Some((a, h))) => (Some(a), Some(h)),
+        _ => (asset_name, None),
+    };
 
     let mut gem_buffers: Vec<(std::path::PathBuf, Vec<u8>)> = Vec::new();
     let mut utx_buffers: Vec<Vec<u8>> = Vec::new();
@@ -859,7 +865,7 @@ pub fn load_unreal2_source(
             // The body variant names its own head (`AttachBlueprint` on
             // `Merc Head`, e.g. `MarineLight_HawkDefault` ->
             // `zMarineLightHeadDefaultHawk`); without one, the head file's first.
-            let own_head = asset_name.and_then(|n| u2_attached_head(&data, n));
+            let own_head = asset_name.and_then(|n| u2_attached_head(&data, n, head_pref));
             // That head may live in a sibling helmet file (`*Helm.gem`).
             let has_bp = |p: &Path, h: &str| {
                 std::fs::read(p).is_ok_and(|b| {
@@ -885,6 +891,29 @@ pub fn load_unreal2_source(
                         .or(head_cand)
                 }
                 _ => head_cand,
+            };
+            // No `<prefix>Head.gem` and no named head: a numbered sibling
+            // (`MercFemHeavyHead01.gem`), whose first blueprint is the default.
+            let head_cand = match head_cand {
+                Some(p) if !p.is_file() && own_head.is_none() => {
+                    let want = format!("{}head", &lower_stem[..prefix_len]);
+                    let mut found: Vec<_> = p
+                        .parent()
+                        .and_then(|d| std::fs::read_dir(d).ok())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|e| e.ok().map(|e| e.path()))
+                        .filter(|c| {
+                            c.extension().is_some_and(|x| x.eq_ignore_ascii_case("gem"))
+                                && c.file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .is_some_and(|s| s.to_ascii_lowercase().starts_with(&want))
+                        })
+                        .collect();
+                    found.sort();
+                    found.into_iter().next().or(Some(p))
+                }
+                other => other,
             };
             if let Some(head_path) = head_cand.filter(|p| p.is_file()) {
                 if let Ok(head_bytes) = std::fs::read(&head_path) {
@@ -943,6 +972,17 @@ pub fn load_unreal2_source(
         ));
     }
 
+    // Unreal II draws some armour parts as see-through energy (the heavy
+    // Merc woman's helmet dome and front panel): its `<skin>OpacityFallback`
+    // shader blends the skin where the skin's team mask is white. UT2004
+    // draws the plain skin solid (a purple blob over her face), so those
+    // triangles move to their own copy of the skin drawn alpha-blended.
+    if let Some(n) = split_u2_energy_faces(source_path, &mut closure) {
+        notes.push(format!(
+            "made {n} Unreal II energy-field triangle(s) see-through like Unreal II's opacity shader"
+        ));
+    }
+
     Ok(PortSourceBundle {
         game: SourceGame::Unreal2,
         closure,
@@ -952,26 +992,185 @@ pub fn load_unreal2_source(
     })
 }
 
+/// See the call in [`load_unreal2_source`]. Returns the triangles moved.
+fn split_u2_energy_faces(source_path: &Path, closure: &mut CharacterClosure) -> Option<usize> {
+    // <U2>/Meshes/Characters/<X>/<file>.gem -> <U2>/Textures/MattT.utx
+    let root = source_path
+        .ancestors()
+        .find(|a| {
+            a.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("meshes"))
+        })?
+        .parent()?;
+    let tex_dir = std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("textures"))
+        })?;
+    let raw = std::fs::read(tex_dir.join("MattT.utx")).ok()?;
+    let data = Package::decompress_if_compressed(raw).ok()?;
+    let pkg = Package::parse(&data).ok()?;
+    let has = |n: &str| {
+        pkg.exports
+            .iter()
+            .any(|e| e.object_name.eq_ignore_ascii_case(n))
+    };
+    let mesh = &mut closure.character.mesh;
+    let mut moved = 0usize;
+    let slot_count = mesh.materials.len();
+    for slot in 0..slot_count {
+        let Some(Some(tex)) = closure.textures.get(slot).cloned() else {
+            continue;
+        };
+        if !has(&format!("{}OpacityFallback", tex.name)) {
+            continue;
+        }
+        let Some(mask) = [
+            format!("{}_Mask", tex.name.replace('_', "")),
+            format!("{}Mask", tex.name),
+            format!("{}_Mask", tex.name),
+        ]
+        .into_iter()
+        .find_map(|m| pkg.texture_by_name(&m, &data).ok()) else {
+            continue;
+        };
+        let Some(mip) = mask.mips.first() else {
+            continue;
+        };
+        if mip.width == 0 || mip.height == 0 {
+            continue;
+        }
+        let white = |uv: [f32; 2]| {
+            let x = ((uv[0].rem_euclid(1.0)) * mip.width as f32) as u32;
+            let y = ((uv[1].rem_euclid(1.0)) * mip.height as f32) as u32;
+            let i = ((y.min(mip.height - 1) * mip.width + x.min(mip.width - 1)) * 4) as usize;
+            mip.pixels.get(i).is_some_and(|&r| r >= 240)
+        };
+        // New slot: the same skin, alpha-blended at Unreal II's mean opacity.
+        let mut glass = tex.clone();
+        glass.name = format!("{}Energy", tex.name);
+        glass.alpha_texture = true;
+        glass.two_sided = true;
+        for m in &mut glass.mips {
+            for px in m.pixels.as_chunks_mut::<4>().0 {
+                px[3] = 110;
+            }
+        }
+        let new_slot = mesh.materials.len();
+        let mut mat = mesh.materials[slot];
+        mat.skin_index = new_slot as i32;
+        // Every section drawing this skin gives up its energy triangles.
+        let mut keep = Vec::with_capacity(mesh.indices.len());
+        let mut sections = Vec::new();
+        let mut energy: Vec<u32> = Vec::new();
+        for sec in mesh.sections.clone() {
+            let range = sec.first_index as usize..(sec.first_index + sec.index_count) as usize;
+            let tris = mesh.indices[range].to_vec();
+            let first = keep.len() as u32;
+            for t in tris.as_chunks::<3>().0 {
+                let same_skin = closure
+                    .textures
+                    .get(sec.material_index as usize)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|x| x.name == tex.name);
+                if same_skin && t.iter().all(|&v| white(mesh.vertices[v as usize].uv)) {
+                    energy.extend_from_slice(t);
+                } else {
+                    keep.extend_from_slice(t);
+                }
+            }
+            sections.push(IrMeshSection {
+                first_index: first,
+                index_count: keep.len() as u32 - first,
+                ..sec
+            });
+        }
+        if energy.is_empty() {
+            continue;
+        }
+        moved += energy.len() / 3;
+        let first = keep.len() as u32;
+        keep.extend_from_slice(&energy);
+        sections.retain(|s| s.index_count > 0);
+        sections.push(IrMeshSection {
+            material_index: new_slot as i32,
+            first_index: first,
+            index_count: energy.len() as u32,
+        });
+        mesh.indices = keep;
+        mesh.sections = sections;
+        mesh.materials.push(mat);
+        while closure.textures.len() < new_slot {
+            closure.textures.push(None);
+        }
+        closure.textures.push(Some(glass));
+    }
+    (moved > 0).then_some(moved)
+}
+
 /// The head blueprint an Unreal II body blueprint attaches on its head bone
 /// (`AttachBlueprint` with `AttachNode` `Merc Head`), by name.
-fn u2_attached_head(data: &[u8], blueprint: &str) -> Option<String> {
-    use crate::assets::golem::{GolemFile, GolemRef};
+fn u2_attached_head(data: &[u8], blueprint: &str, prefer: Option<&str>) -> Option<String> {
+    use crate::assets::golem::{GolemFile, GolemObject, GolemRef};
     let f = GolemFile::parse(data).ok()?;
     let bp = f
         .objects
         .iter()
         .find(|o| o.class_name == "GemBlueprint" && o.name.eq_ignore_ascii_case(blueprint))?;
-    if !f
-        .prop_str(bp, "AttachNode")
-        .is_some_and(|n| n.to_ascii_lowercase().ends_with("head"))
-    {
-        return None;
-    }
-    match f.prop_ref(bp, "AttachBlueprint")? {
-        GolemRef::Import(i) => Some(f.imports.get(i)?.name.clone()),
-        GolemRef::Object(i) => Some(f.objects.get(i)?.name.clone()),
-        GolemRef::Null => None,
-    }
+    // The head a blueprint hangs on `* Head`: its own attachment, else one
+    // from the shared blueprints it is built from (`CommonBlueprint`;
+    // Unreal II's Merc variants keep their heads there, several to choose
+    // from by `Head = ...`).
+    let head_of = |o: &GolemObject| -> Option<String> {
+        let mut heads = Vec::new();
+        for (k, p) in f.obj_props(o) {
+            if k != "AttachBlueprint" || p.val_type != 4 {
+                continue;
+            }
+            let node = f
+                .obj_props(o)
+                .find(|(k2, p2)| *k2 == "AttachNode" && p2.array_index == p.array_index)
+                .map(|(_, p2)| f.str_at(p2.val_u32).to_string())
+                .unwrap_or_default();
+            if !node
+                .split('|')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .ends_with("head")
+            {
+                continue;
+            }
+            let name = match f.resolve_ref(p.val_u32 as i32) {
+                GolemRef::Import(i) => f.imports.get(i)?.name.clone(),
+                GolemRef::Object(i) => f.objects.get(i)?.name.clone(),
+                GolemRef::Null => continue,
+            };
+            heads.push(name);
+        }
+        prefer
+            .and_then(|w| {
+                heads
+                    .iter()
+                    .find(|h| h.to_ascii_lowercase().ends_with(&w.to_ascii_lowercase()))
+                    .cloned()
+            })
+            .or_else(|| heads.first().cloned())
+    };
+    head_of(bp).or_else(|| {
+        f.obj_props(bp)
+            .filter(|(k, p)| *k == "CommonBlueprint" && p.val_type == 4)
+            .filter_map(|(_, p)| match f.resolve_ref(p.val_u32 as i32) {
+                GolemRef::Object(i) => f.objects.get(i),
+                _ => None,
+            })
+            .find_map(head_of)
+    })
 }
 
 /// Mount a modular Unreal II Golem `*Head.gem` onto a body closure.
@@ -2066,7 +2265,7 @@ pub fn load_ue2_port_source(
 
 /// Reverse every triangle's winding (swap its last two corners).
 fn flip_winding(indices: &mut [u32]) {
-    for t in indices.chunks_exact_mut(3) {
+    for t in indices.as_chunks_mut::<3>().0 {
         t.swap(1, 2);
     }
 }

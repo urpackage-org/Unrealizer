@@ -52,7 +52,7 @@ UNREAL2: dict[str, dict] = {
     "U2MarineHeavySB": u2("MarineHeavy", "MarineHeavy/MarineHeavyBody.gem", "MarineHeavy_Default", HEAVY, PLAYER_RAG),
     "U2MercJapLightSB": u2("MercJapLight", "MercJapLight/MercJapLightBody.gem", None, ARMOR,
                            ("MercJapLight/MercJapLightRagdoll.gem", "MercJapLightRagdoll")),
-    "U2MercJapMediumSB": u2("MercJapMediumBeard", "MercJapMedium/MercJapMediumBody.gem", "MercJapMedium_HeadDefault", ARMOR,
+    "U2MercJapMediumSB": u2("MercJapMediumBeard", "MercJapMedium/MercJapMediumBody.gem", "MercJapMedium_HeadDefault#CaucasianBeard", ARMOR,
                             ("MercJapMedium/MercJapMediumRagdoll.gem", "MercJapMediumRagdoll")),
     "U2MercJapHeavySB": u2("MercJapHeavy", "MercJapHeavy/MercJapHeavyBody.gem", "MercJapHeavy_Default", HEAVY,
                            ("MercJapHeavy/MercJapHeavyRagdoll.gem", "MercJapHeavyRagdoll")),
@@ -173,7 +173,9 @@ def main() -> int:
         entry: dict = {"package": name, "source": c.get("source") or c["xmp"], "asset": c["asset"], "pack": c["pack"]}
         if "xmp" in c:
             cmd = [str(a.bin), "--json", "port-ut2004", str(U2_XMP / c["xmp"]),
-                   "--skins", str(U2_XMP / "Textures/CharactersT.utx"), "--name", name]
+                   "--skins", str(U2_XMP / "Textures/CharactersT.utx"), "--name", name,
+                   # Owner 2026-12-12: Unreal II's own clips for this whole pack.
+                   "--keep-source-clips"]
         else:
             cmd = [str(a.bin), "--json", "port-ut2004", str(U2_CHARS / c["source"]), "--from", "unreal2",
                    "--skins", str(U2_GAME / "textures/GlmCharactersT.utx"), "--name", name]
@@ -181,10 +183,12 @@ def main() -> int:
                 cmd += ["--anim-pkg", str(U2_CHARS / c["anims"])]
         if c["asset"]:
             cmd += ["--asset", c["asset"]]
-        # U2 never gave its story characters team colours; the pack derives
-        # them (provenance-labelled) from U2's own team hues.
+        # U2 never gave its story characters team colours. The pack's derived
+        # ones wash the whole body in the team hue; the owner wants Unreal
+        # II's own look (2026-12-12), so those characters keep their stock
+        # skin on every team. UNREALIZER_U2_DERIVED_TEAMS=1 brings them back.
         story = U2_PACK / "work/01b_derived/Story" / c["pack"]
-        if story.is_dir():
+        if story.is_dir() and os.environ.get("UNREALIZER_U2_DERIVED_TEAMS") == "1":
             cmd += ["--team-skins", str(story)]
         if rec:
             register_u2(name, c, rec)

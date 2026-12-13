@@ -314,6 +314,18 @@ pub(crate) fn load_subject(
         });
         return loaders::load(input, entry.as_ref());
     }
+    // An import script names its meshes itself (and may run other scripts).
+    if input
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mac"))
+    {
+        let entry = asset.map(|name| loaders::PackageEntry {
+            name: name.to_string(),
+            class: "Mesh".into(),
+        });
+        return loaders::load(input, entry.as_ref());
+    }
     if super::ue45::using_game() {
         return load_ue45_game_mesh(input, asset);
     }

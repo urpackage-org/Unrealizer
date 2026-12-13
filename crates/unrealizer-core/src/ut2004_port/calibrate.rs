@@ -14,8 +14,8 @@ use crate::ir::mesh::LegacyMeshPlacement;
 use crate::ir::{IrAnimSequence, IrBoneTrack, IrSkeletalMesh, IrSkeleton};
 
 use super::pose::{
-    add, bounds, dot, floor_z, qangle_deg, qconj, qdot, qmul, qnorm, qrot, rotator_quat, sub, Rig,
-    Q, V3,
+    add, bounds, dot, floor_z, qangle_deg, qconj, qdot, qmul, qnorm, qrot, qslerp, rotator_quat,
+    sub, Rig, Q, V3,
 };
 use super::verify::find_joint;
 
@@ -199,6 +199,63 @@ pub fn enforce_quat_continuity_and_seams(
                     seq_flips_fixed += 1;
                 }
             }
+            // Single-frame outlier / whip healing:
+            // (a) Loop frame-0 spike (e.g. UT3 SwimF `b_LeftArmRoll`),
+            // (b) Interior or loop single-frame spike where a key jumps > 90 deg
+            //     and re-centering between `prev` and `next` cuts worst neighbor jump.
+            let n = tr.rotations.len();
+            let mut healed_any = false;
+            if n >= 3 {
+                let start = if is_loop && n >= 4 { 0 } else { 1 };
+                let end = if is_loop && n >= 4 { n } else { n - 1 };
+                for idx in start..end {
+                    let prev_i = if idx == 0 { n - 1 } else { idx - 1 };
+                    let next_i = if idx + 1 == n { 0 } else { idx + 1 };
+                    let cur = tr.rotations[idx];
+                    let prev = tr.rotations[prev_i];
+                    let mut next = tr.rotations[next_i];
+                    if qdot(prev, next) < 0.0 {
+                        next = [-next[0], -next[1], -next[2], -next[3]];
+                    }
+                    let d_prev = qangle_deg(prev, cur);
+                    let d_next = qangle_deg(cur, next);
+                    let span = qangle_deg(prev, next);
+                    let frame0_loop = idx == 0
+                        && is_loop
+                        && n >= 4
+                        && qangle_deg(cur, tr.rotations[1]) > 120.0
+                        && qangle_deg(tr.rotations[1], tr.rotations[2]) < 30.0
+                        && span < d_next;
+                    let whip_or_spike = if is_loop {
+                        d_prev.min(d_next) > 30.0
+                            && d_prev.max(d_next) > 90.0
+                            && span < 145.0
+                            && (span * 0.5) < d_prev.max(d_next) * 0.8
+                    } else {
+                        d_prev.min(d_next) > 30.0
+                            && d_prev.max(d_next) > 105.0
+                            && span < 120.0
+                            && span < 0.72 * (d_prev + d_next)
+                    };
+                    if frame0_loop || whip_or_spike {
+                        let mut healed = qslerp(prev, next, 0.5);
+                        if idx > 0 && qdot(tr.rotations[idx - 1], healed) < 0.0 {
+                            healed = [-healed[0], -healed[1], -healed[2], -healed[3]];
+                        }
+                        tr.rotations[idx] = healed;
+                        healed_any = true;
+                    }
+                }
+            }
+            if healed_any {
+                for k in 1..tr.rotations.len() {
+                    let prev = tr.rotations[k - 1];
+                    let cur = &mut tr.rotations[k];
+                    if qdot(prev, *cur) < 0.0 {
+                        *cur = [-cur[0], -cur[1], -cur[2], -cur[3]];
+                    }
+                }
+            }
             if is_loop && tr.rotations.len() >= 2 {
                 if close_loop_endpoints {
                     let first = tr.rotations[0];
@@ -246,6 +303,71 @@ pub fn enforce_quat_continuity_and_seams(
         worst_seam_sequence,
         per_sequence,
     }
+}
+
+/// Upsample coarse loop sequences (`2 <= num_frames <= max_frames`) by 2x via
+/// slerp/lerp midpoints and 2x `rate`, keeping exact clip duration while halving
+/// per-frame joint step sizes on coarse loops (e.g. 9-frame UC2 toe push-offs).
+pub fn upsample_coarse_loops(
+    sequences: &mut [IrAnimSequence],
+    loop_names: &HashSet<String>,
+    max_frames: i32,
+) -> usize {
+    let mut upsampled = 0usize;
+    for seq in sequences.iter_mut() {
+        let nf = seq.num_frames;
+        if nf < 2 || nf > max_frames || !loop_names.contains(&seq.name.to_ascii_lowercase()) {
+            continue;
+        }
+        let n = nf as usize;
+        if !seq
+            .tracks
+            .iter()
+            .any(|t| t.rotations.len() == n || t.translations.len() == n)
+        {
+            continue;
+        }
+        let new_n = n * 2;
+        seq.num_frames = new_n as i32;
+        seq.rate *= 2.0;
+        let step = 1.0 / seq.rate.max(0.001);
+        for tr in &mut seq.tracks {
+            if tr.rotations.len() != n && tr.translations.len() != n {
+                continue;
+            }
+            if tr.rotations.len() == n {
+                let mut rots = Vec::with_capacity(new_n);
+                for f in 0..n {
+                    let a = tr.rotations[f];
+                    let b = tr.rotations[(f + 1) % n];
+                    rots.push(a);
+                    let mut m = qslerp(a, b, 0.5);
+                    if qdot(a, m) < 0.0 {
+                        m = [-m[0], -m[1], -m[2], -m[3]];
+                    }
+                    rots.push(m);
+                }
+                tr.rotations = rots;
+            }
+            if tr.translations.len() == n {
+                let mut trans = Vec::with_capacity(new_n);
+                for f in 0..n {
+                    let a = tr.translations[f];
+                    let b = tr.translations[(f + 1) % n];
+                    trans.push(a);
+                    trans.push([
+                        0.5 * (a[0] + b[0]),
+                        0.5 * (a[1] + b[1]),
+                        0.5 * (a[2] + b[2]),
+                    ]);
+                }
+                tr.translations = trans;
+            }
+            tr.times = (0..new_n).map(|k| k as f32 * step).collect();
+        }
+        upsampled += 1;
+    }
+    upsampled
 }
 
 /// Exact `LegacyMeshPlacement` (`MESH SCALE` / `MESH ORIGIN` / `RotOrigin`)
@@ -931,6 +1053,66 @@ mod tests {
         assert_eq!(after.flips_found, 0);
     }
 
+    fn x_roll_q(deg: f32) -> Q {
+        let (s, c) = (deg.to_radians() * 0.5).sin_cos();
+        [s, 0.0, 0.0, c]
+    }
+
+    fn loop_seq(degs: &[f32]) -> Vec<IrAnimSequence> {
+        let n = degs.len();
+        vec![IrAnimSequence {
+            name: "SwimF".into(),
+            rate: 30.0,
+            num_frames: n as i32,
+            tracks: vec![IrBoneTrack {
+                bone: 0,
+                times: (0..n).map(|i| i as f32 / 30.0).collect(),
+                translations: vec![[0.0; 3]; n],
+                rotations: degs.iter().map(|d| x_roll_q(*d)).collect(),
+            }],
+            notifies: vec![],
+        }]
+    }
+
+    #[test]
+    fn swimf_frame0_outlier_is_healed_and_normal_tracks_unchanged() {
+        let loops: HashSet<String> = ["swimf".to_string()].into_iter().collect();
+        let mut seqs = loop_seq(&[-86.6, 83.4, 80.8, 20.0, -28.6]);
+        enforce_quat_continuity_and_seams(&mut seqs, &loops, false);
+        let r = &seqs[0].tracks[0].rotations;
+        assert!(qangle_deg(r[0], r[1]) < 70.0, "{}", qangle_deg(r[0], r[1]));
+        assert!(
+            qangle_deg(r[r.len() - 1], r[0]) < 70.0,
+            "{}",
+            qangle_deg(r[r.len() - 1], r[0])
+        );
+
+        let normal = [0.0, 10.0, 20.0, 10.0, 0.0];
+        let mut seqs = loop_seq(&normal);
+        enforce_quat_continuity_and_seams(&mut seqs, &loops, false);
+        for (q, d) in seqs[0].tracks[0].rotations.iter().zip(normal) {
+            assert!(qangle_deg(*q, x_roll_q(d)) < 1e-2);
+        }
+
+        // Interior single-frame spike + uneven whip are smoothed evenly.
+        let mut spike = loop_seq(&[0.0, 10.0, 140.0, 20.0, 10.0]);
+        enforce_quat_continuity_and_seams(&mut spike, &loops, false);
+        let rs = &spike[0].tracks[0].rotations;
+        assert!(qangle_deg(rs[1], rs[2]) < 20.0 && qangle_deg(rs[2], rs[3]) < 20.0);
+
+        // Coarse locomotion loop upsampling preserves duration and halves steps.
+        let mut coarse = loop_seq(&[0.0, 120.0, 0.0]);
+        assert_eq!(upsample_coarse_loops(&mut coarse, &loops, 12), 1);
+        assert_eq!(coarse[0].num_frames, 6);
+        assert!((coarse[0].rate - 60.0).abs() < 1e-4);
+        assert!(
+            qangle_deg(
+                coarse[0].tracks[0].rotations[0],
+                coarse[0].tracks[0].rotations[1]
+            ) < 65.0
+        );
+    }
+
     #[test]
     fn solve_weapon_basis_aligns_barrel_to_unity_dot() {
         let mut src = simple_standing_mesh(91.5, 0.0);
@@ -1039,5 +1221,42 @@ mod tests {
             solve_facing_yaw_snap(&Rig::new(&turned_180), None, &stock_rig, None),
             Some(32768)
         );
+    }
+
+    #[test]
+    fn whip_heal_leaves_monotonic_oneshot_intact_but_smooths_loop_glitch() {
+        let q_z = |deg: f32| -> Q {
+            let (s, c) = (0.5 * deg.to_radians()).sin_cos();
+            [0.0, 0.0, s, c]
+        };
+        let mut oneshot = IrAnimSequence::new("Attack1");
+        let mut t1 = IrBoneTrack::new(0);
+        // Monotonic fast swing: 0 -> 40 -> 135 deg (+40 deg then +95 deg, span=135 deg)
+        t1.rotations = vec![q_z(0.0), q_z(40.0), q_z(135.0), q_z(140.0)];
+        t1.translations = vec![[0.0; 3]; 4];
+        oneshot.tracks.push(t1);
+        oneshot.num_frames = 4;
+
+        let mut loop_seq = IrAnimSequence::new("Idle_Rest");
+        let mut t2 = IrBoneTrack::new(0);
+        // Loop uneven 105+35 deg glitch -> healed midway (~70 deg)
+        t2.rotations = vec![q_z(0.0), q_z(105.0), q_z(140.0), q_z(70.0), q_z(0.0)];
+        t2.translations = vec![[0.0; 3]; 5];
+        loop_seq.tracks.push(t2);
+        loop_seq.num_frames = 5;
+
+        let mut seqs = vec![oneshot, loop_seq];
+        let mut loops = HashSet::new();
+        loops.insert("idle_rest".to_string());
+        let _ = enforce_quat_continuity_and_seams(&mut seqs, &loops, false);
+
+        // One-shot frame 1 stays near 40 deg; loop frame 1 is smoothed midway (~70 deg)
+        assert!(qangle_deg(seqs[0].tracks[0].rotations[1], q_z(40.0)) < 1.0);
+        assert!(qangle_deg(seqs[1].tracks[0].rotations[1], q_z(70.0)) < 2.0);
+        for seq in &seqs {
+            for w in seq.tracks[0].rotations.windows(2) {
+                assert!(qdot(w[0], w[1]) >= 0.0);
+            }
+        }
     }
 }

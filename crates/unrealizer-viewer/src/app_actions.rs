@@ -325,7 +325,7 @@ impl ViewerApp {
         if r.clicked() {
             let ctx = ui.ctx().clone();
             self.run_action(&ctx, a);
-            ui.close();
+            ui.close_kind(egui::UiKind::Menu);
         }
     }
 

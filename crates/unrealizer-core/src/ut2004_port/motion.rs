@@ -761,7 +761,7 @@ fn floor_track_pass(
     let mut rots = Vec::with_capacity(frames as usize);
     let mut trans = Vec::with_capacity(frames as usize);
     let floor_at = |r: &Rig<'_>, q: &IrAnimSequence, frame: f32| {
-        floor_z(&r.skin_pawn(&r.globals_at(Some(q), frame), 3))
+        floor_z(&r.skin_pawn(&r.globals_at(Some(q), frame), 1))
     };
     // Same 16 even samples portcheck takes.
     let stats = |r: &Rig<'_>, q: &IrAnimSequence| {
@@ -788,7 +788,7 @@ fn floor_track_pass(
     for f in 0..frames {
         let locals = rig.locals_at(seq, f as f32);
         let g = fk(&rig.parents, &locals);
-        let lo = floor_z(&rig.skin_pawn(&g, 3));
+        let lo = floor_z(&rig.skin_pawn(&g, 1));
         let dz = rmin + k * (lo - smin) - lo;
         if !dz.is_finite() {
             return None;
@@ -851,7 +851,10 @@ const STOCK_SOCKETS: &[SocketRow] = &[
 /// whose pawn-space frame at Idle_Rifle frame 0 equals the stock bone's
 /// (`righthand`: placed where stock's `Bone_weapon` sits from stock's gun
 /// hand, scaled by body height). Tags the port's own skeleton already
-/// answers by bone name are left alone. Returns the sockets to emit.
+/// answers by bone name are left alone, except `righthand`, which always gets
+/// a calibrated `ut_righthand` socket + `ATTACHNAME` unless `ut_righthand` is
+/// already present (so structural `RightHand` or un-aliased `Bone_weapon`
+/// never suppresses `TAG="righthand"`). Returns the sockets to emit.
 pub fn add_stock_sockets(
     ch: &mut crate::ir::IrCharacter,
     stock_rig: &Rig<'_>,
@@ -888,7 +891,12 @@ pub fn add_stock_sockets(
     };
     let mut plan = Vec::new();
     for &(tag, stock_bone, role, rot) in STOCK_SOCKETS {
-        if rig.bone(tag).is_some() {
+        let already_has = if tag == "righthand" {
+            rig.bone("ut_righthand").is_some()
+        } else {
+            rig.bone(tag).is_some()
+        };
+        if already_has {
             continue;
         }
         let (Some(rb), Some(pb)) = (stock_rig.bone(stock_bone), port_joint(role)) else {
@@ -1013,6 +1021,63 @@ fn reach_with_clavicle(
     }
 }
 
+/// Keep an elbow pole on the same side of the shoulder-to-target axis from
+/// frame to frame. Near a straight arm the perpendicular part shrinks and
+/// can precess rapidly around the singularity (117+ degree `UpperArm` whip in
+/// `Crouch_Aimed`); when near-collinear (`l < 0.05..0.25 * len(axis)`) or swinging
+/// rapidly (`dot < 0.85`), hold/rate-limit from `prev` perpendicular to `axis`.
+fn hold_pole_side(pole: V3, axis: V3, prev: &mut Option<V3>) -> V3 {
+    let Some(a) = normalize(axis) else {
+        return pole;
+    };
+    let axis_l = len(axis);
+    let perp = sub(pole, scale(a, dot(pole, a)));
+    let l = len(perp);
+    let perp_dir = (l > 1e-3 && l > 0.05 * axis_l).then(|| scale(perp, 1.0 / l));
+    match (*prev, perp_dir) {
+        (Some(p), Some(cur)) => {
+            // Re-project previous pole orthogonal to current axis so rate
+            // limiting never collapses onto the limb line.
+            let p_perp = sub(p, scale(a, dot(p, a)));
+            let p_dir = normalize(p_perp).unwrap_or(cur);
+            let d = dot(cur, p_dir);
+            let chosen = if d < 0.85 {
+                // Near-collinear limbs stay pinned if flipped; clearly bent limbs
+                // step gently toward `cur` instead of latching permanently.
+                let bent = l >= 0.25 * axis_l.max(1e-3);
+                let alpha = if !bent && d < 0.0 {
+                    0.0
+                } else if d < 0.0 {
+                    0.15
+                } else {
+                    let min_a = if bent { 0.15 } else { 0.0 };
+                    (l / (0.25 * axis_l.max(1.0))).clamp(min_a, 0.35)
+                };
+                let mut blend = add(scale(p_dir, 1.0 - alpha), scale(cur, alpha));
+                if bent && d < -0.95 {
+                    let side = normalize(cross(a, p_dir)).unwrap_or([0.0; 3]);
+                    blend = add(blend, scale(side, 0.05));
+                }
+                normalize(blend).unwrap_or(p_dir)
+            } else {
+                cur
+            };
+            *prev = Some(chosen);
+            scale(chosen, len(pole).max(1.0))
+        }
+        (Some(p), None) => {
+            let p_perp = sub(p, scale(a, dot(p, a)));
+            let p_dir = normalize(p_perp).unwrap_or(p);
+            scale(p_dir, len(pole).max(1.0))
+        }
+        (None, Some(cur)) => {
+            *prev = Some(cur);
+            pole
+        }
+        (None, None) => pole,
+    }
+}
+
 /// Keys per stock frame in the solved weapon-hold clips.
 const HOLD_KEYS_PER_FRAME: i32 = 4;
 
@@ -1067,6 +1132,8 @@ pub fn align_weapon_hold(
             rotations: Vec::with_capacity(frames as usize),
         })
         .collect();
+    // Last elbow pole direction per arm (gun, support), kept across frames.
+    let mut prev_poles: [Option<V3>; 2] = [None, None];
     for f in 0..frames {
         let r_at = (f as f32 / HOLD_KEYS_PER_FRAME as f32).min(r_last);
         let mut locals = subject_rig.locals_at(seq, s_last * r_at / last);
@@ -1101,14 +1168,18 @@ pub fn align_weapon_hold(
         // Elbows bend the way stock's do: pole toward the stock elbow.
         let gun_elbow = add(pc, scale(sub(stock_rig.bone_pawn(&rg, r_gun_el), r_pc), k));
         let sup_elbow = add(pc, scale(sub(stock_rig.bone_pawn(&rg, r_sup_el), r_pc), k));
-        for (u, m, e, target, elbow) in [
+        for (arm_i, (u, m, e, target, elbow)) in [
             (gun_u, gun_m, gun_e, gun_target, gun_elbow),
             (sup_u, sup_m, sup_e, sup_target, sup_elbow),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             reach_with_clavicle(subject_rig, &mut locals, u, m, e, target);
             let g = fk(&subject_rig.parents, &locals);
             let sh = subject_rig.bone_pawn(&g, u);
             let pole = sub(elbow, scale(add(sh, target), 0.5));
+            let pole = hold_pole_side(pole, sub(target, sh), &mut prev_poles[arm_i]);
             solve_two_bone_ik_opts(subject_rig, &mut locals, u, m, e, target, pole, true);
         }
         // For Unreal II, point the support hand along stock's (wrist to
@@ -2469,6 +2540,39 @@ mod tests {
     use super::*;
     use crate::ir::{IrBone, IrSkeletalMesh};
 
+    #[test]
+    fn hold_pole_side_stays_continuous_near_collinear_frames() {
+        let axis = [1.0, 0.0, 0.0];
+        let mut prev = None;
+        // Elbow out to +Y.
+        let p0 = hold_pole_side([0.0, 5.0, 0.0], axis, &mut prev);
+        assert_eq!(p0, [0.0, 5.0, 0.0]);
+        // Nearly straight arm: perpendicular part vanishes.
+        let p1 = hold_pole_side([3.0, 0.0, 0.0], axis, &mut prev);
+        assert!(p1[1] > 0.0);
+        // Pole flips to -Y: must stay on the +Y side.
+        let p2 = hold_pole_side([0.0, -4.0, 0.0], axis, &mut prev);
+        assert!(p2[1] > 0.0);
+        // A same-side pole passes through untouched.
+        let p3 = hold_pole_side([0.0, 2.0, 1.0], axis, &mut prev);
+        assert_eq!(p3, [0.0, 2.0, 1.0]);
+    }
+
+    #[test]
+    fn hold_pole_side_tracks_sustained_bent_swing_without_latching() {
+        let axis = [1.0, 0.0, 0.0];
+        let mut prev = None;
+        let _ = hold_pole_side([0.0, 5.0, 0.0], axis, &mut prev);
+        let mut out = [0.0; 3];
+        for _ in 0..20 {
+            out = hold_pole_side([0.0, -5.0, 0.0], axis, &mut prev);
+        }
+        assert!(
+            out[1] < -2.0,
+            "sustained bent >90 deg swing should recover, got {out:?}"
+        );
+    }
+
     fn make_two_bone_arm_mesh() -> IrSkeletalMesh {
         let mut m = IrSkeletalMesh::new("ArmTest");
         // Bone 0: Pelvis at origin
@@ -2565,6 +2669,48 @@ mod tests {
         let off = sub(stock_rig.bone_pawn(&rg, 4), stock_rig.bone_pawn(&rg, 3));
         let want_pos = add(rig.bone_pawn(&g, 3), scale(off, 2.0));
         assert!(len(sub(rig.bone_pawn(&g, b), want_pos)) < 1e-3);
+    }
+
+    #[test]
+    fn righthand_leaf_added_unless_ut_righthand_exists() {
+        let leaf = |name: &str| IrBone {
+            name: name.into(),
+            parent: 3,
+            bind_translation: [1.0, 0.0, 0.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        };
+        let mut stock = make_two_bone_arm_mesh();
+        stock.skeleton.bones.push(leaf("Bone_weapon"));
+        let stock_rig = Rig::new(&stock);
+        let idle = IrAnimSequence {
+            name: "Idle_Rifle".into(),
+            rate: 30.0,
+            num_frames: 1,
+            tracks: Vec::new(),
+            notifies: Vec::new(),
+        };
+        let run = |extra: &str| {
+            let mut subject = make_two_bone_arm_mesh();
+            subject.skeleton.bones.push(leaf(extra));
+            let mut ch = crate::ir::IrCharacter {
+                name: "Subject".into(),
+                skeleton: subject.skeleton.clone(),
+                mesh: subject,
+                animations: Vec::new(),
+                external_animation: None,
+                source: None,
+            };
+            add_stock_sockets(&mut ch, &stock_rig, &idle, 1.0, 1.0)
+        };
+        // Both structural `RightHand` and un-aliased `Bone_weapon` still emit calibrated `ut_righthand`.
+        for extra in ["RightHand", "Bone_weapon"] {
+            let sockets = run(extra);
+            let rh = sockets.iter().find(|s| s.tag == "righthand").unwrap();
+            assert_eq!(rh.bone, "ut_righthand", "for extra={extra}");
+        }
+        // Only an existing `ut_righthand` leaf suppresses adding a duplicate socket.
+        assert!(run("ut_righthand").iter().all(|s| s.tag != "righthand"));
     }
 
     #[test]

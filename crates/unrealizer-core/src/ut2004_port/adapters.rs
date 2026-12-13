@@ -419,6 +419,16 @@ pub fn load_uc2_source(
         ));
     }
 
+    // Lock non-root/non-pelvis child translations imported from foreign-sized
+    // shared UC2 rigs (`*_Common` / `Rifle_Aimed`) back to the character's bind
+    // bone length so child joints (e.g. `lefthand`, `spine1`) never detach.
+    let locked_tracks = lock_uc2_foreign_child_translations(&mut closure.character);
+    if locked_tracks > 0 {
+        notes.push(format!(
+            "locked {locked_tracks} stretched UC2 child bone track(s) to bind length"
+        ));
+    }
+
     Ok(PortSourceBundle {
         game: SourceGame::Uc2,
         closure,
@@ -426,6 +436,53 @@ pub fn load_uc2_source(
         stock_anim_link: None,
         notes,
     })
+}
+
+/// Lock stretched non-root/non-pelvis UC2 child bone translations (e.g.
+/// `lefthand` / `spine1` pulled from foreign-sized `*_Common` donor tracks) back
+/// to the skeleton's bind offset whenever they deviate by > 15% and > 2.0 UU.
+fn lock_uc2_foreign_child_translations(character: &mut crate::ir::IrCharacter) -> usize {
+    let skel = &character.skeleton;
+    let bone_len = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let keep_animated = |idx: usize| -> bool {
+        let Some(b) = skel.bones.get(idx) else {
+            return true;
+        };
+        if b.parent < 0 {
+            return true;
+        }
+        let low = b.name.to_ascii_lowercase();
+        low == "root"
+            || low == "hips"
+            || low == "pelvis"
+            || low == "b_root"
+            || low == "b_hips"
+            || low == "bip01"
+            || low.contains("pelvis")
+            || low.contains("ik")
+    };
+    let mut locked = 0usize;
+    for seq in &mut character.animations {
+        for tr in &mut seq.tracks {
+            if keep_animated(tr.bone) || tr.translations.is_empty() {
+                continue;
+            }
+            let bind_t = skel.bones[tr.bone].bind_translation;
+            let bind_d = bone_len(bind_t);
+            if bind_d <= 2.0 {
+                continue;
+            }
+            let stretched = tr.translations.iter().any(|&t| {
+                let diff = (bone_len(t) - bind_d).abs();
+                diff > 2.0 && diff / bind_d > 0.15
+            });
+            if stretched {
+                tr.translations.fill(bind_t);
+                locked += 1;
+            }
+        }
+    }
+    locked
 }
 
 /// Merge a UC2 head closure onto a body closure sharing the same base skeleton.
@@ -681,31 +738,11 @@ const UC2_TO_UT2004_SLOTS: &[(&str, f32, &[&str])] = &[
     ("WalkB", 0.55, &["Run_Bwd_Rif", "run_bwd", "Run_Bwd_Race"]),
     ("WalkL", 0.55, &["Run_Lt_Rif", "Run_Lt_Race"]),
     ("WalkR", 0.55, &["Run_Rt_Rif", "Run_Rt_Race"]),
-    (
-        "Crouch",
-        1.0,
-        &["Crouch_Idle_Rif", "Crouch_Rif", "Idle_Ready_Rif"],
-    ),
-    (
-        "CrouchF",
-        0.65,
-        &["Crouch_Run_Fwd_Rif", "Run_Fwd_Rif", "Run_Fwd_Race"],
-    ),
-    (
-        "CrouchB",
-        0.65,
-        &["Crouch_Run_Bwd_Rif", "Run_Bwd_Rif", "Run_Bwd_Race"],
-    ),
-    (
-        "CrouchL",
-        0.65,
-        &["Crouch_Run_Lt_Rif", "Run_Lt_Rif", "Run_Lt_Race"],
-    ),
-    (
-        "CrouchR",
-        0.65,
-        &["Crouch_Run_Rt_Rif", "Run_Rt_Rif", "Run_Rt_Race"],
-    ),
+    ("Crouch", 1.0, &["Crouch_Idle_Rif", "Crouch_Rif"]),
+    ("CrouchF", 0.65, &["Crouch_Run_Fwd_Rif"]),
+    ("CrouchB", 0.65, &["Crouch_Run_Bwd_Rif"]),
+    ("CrouchL", 0.65, &["Crouch_Run_Lt_Rif"]),
+    ("CrouchR", 0.65, &["Crouch_Run_Rt_Rif"]),
     ("TurnL", 1.0, &["Run_Lt_Rif", "Run_Lt_Race", "Run_Fwd_Rif"]),
     ("TurnR", 1.0, &["Run_Rt_Rif", "Run_Rt_Race", "Run_Fwd_Rif"]),
     ("Jump_Takeoff", 1.0, &["Jump_Up_Race", "Jump_Fwd_Up_Race"]),
@@ -1900,6 +1937,31 @@ pub fn load_ut3_source_with_head(
         .filter_map(|(i, t)| t.is_none().then_some(i))
         .collect();
     if !missing_slots.is_empty() {
+        let mut preferred_outer: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for &slot_i in &missing_slots {
+            let mut cur = closure
+                .character
+                .mesh
+                .materials
+                .get(slot_i)
+                .map_or(crate::package::ObjectRef::Null, |m| {
+                    crate::package::ObjectRef::from_raw(m.texture_ref)
+                });
+            for _ in 0..16 {
+                let crate::package::ObjectRef::Import(idx) = cur else {
+                    break;
+                };
+                let Some(imp) = pkg.imports.get(idx as usize) else {
+                    break;
+                };
+                if imp.outer.is_null() {
+                    preferred_outer.insert(imp.object_name.to_ascii_lowercase());
+                    break;
+                }
+                cur = imp.outer;
+            }
+        }
         let mut tex_pkg_paths: Vec<std::path::PathBuf> = extra_paths.to_vec();
         if let Some(parent) = source_path.parent() {
             // Prefix like "ch_krall" from "CH_Krall_Cine".
@@ -1914,51 +1976,61 @@ pub fn load_ut3_source_with_head(
             } else {
                 stem_low.clone()
             };
+            let mut same_prefix = Vec::new();
+            let mut imported_pkgs = Vec::new();
+            let mut other_ch = Vec::new();
             if let Ok(entries) = std::fs::read_dir(parent) {
                 for ent in entries.flatten() {
                     let p = ent.path();
-                    if p == source_path || !p.is_file() {
+                    if p == source_path || !p.is_file() || tex_pkg_paths.contains(&p) {
                         continue;
                     }
                     let ext_ok = p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
                         e.eq_ignore_ascii_case("upk") || e.eq_ignore_ascii_case("xxx")
                     });
-                    let name_ok = p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
-                        let sl = s.to_ascii_lowercase();
-                        !prefix.is_empty()
-                            && sl.starts_with(&prefix)
-                            && !sl.contains("_anim")
-                            && !sl.ends_with("_sf")
-                    });
-                    if ext_ok && name_ok && !tex_pkg_paths.contains(&p) {
-                        tex_pkg_paths.push(p);
+                    let Some(sl) = p
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(str::to_ascii_lowercase)
+                    else {
+                        continue;
+                    };
+                    if !ext_ok || sl.contains("_anim") || sl.ends_with("_sf") {
+                        continue;
+                    }
+                    if !prefix.is_empty() && sl.starts_with(&prefix) {
+                        same_prefix.push(p);
+                    } else if preferred_outer.contains(&sl) {
+                        imported_pkgs.push(p);
+                    } else if sl.starts_with("ch_") {
+                        // e.g. CH_TwinSouls_Cine textures live in CH_RTeam_*.
+                        other_ch.push(p);
                     }
                 }
             }
-        }
-        // Keep extra_paths first in user order; sort discovered siblings deterministically.
-        if tex_pkg_paths.len() > extra_paths.len() {
-            tex_pkg_paths[extra_paths.len()..].sort();
+            // Keep extra_paths first in user order; same-prefix siblings and
+            // explicitly imported outer packages next, then other CH_* files.
+            same_prefix.sort();
+            imported_pkgs.sort();
+            other_ch.sort();
+            tex_pkg_paths.extend(same_prefix);
+            tex_pkg_paths.extend(imported_pkgs);
+            tex_pkg_paths.extend(other_ch);
         }
         let mut resolved_ext_tex = 0usize;
-        for tp in &tex_pkg_paths {
-            if closure.textures.iter().all(Option::is_some) {
-                break;
-            }
-            let Ok(raw) = std::fs::read(tp) else { continue };
-            let Ok(edata) = Package::decompress_if_compressed(raw) else {
-                continue;
-            };
-            let Ok(epkg) = Package::parse(&edata) else {
-                continue;
-            };
-            if epkg.header.generation != EngineGeneration::Ue3 {
-                continue;
-            }
-            for &slot_i in &missing_slots {
-                if closure.textures[slot_i].is_some() {
-                    continue;
-                }
+        // Diffuse texture name of a material (by object ref) inside a package.
+        let diffuse_name = |p: &Package, d: &[u8], mat_ref: i32| -> Option<String> {
+            ue3::material::read_material_info(p, d, mat_ref)
+                .and_then(|m| m.diffuse_ref.or(m.emissive_ref))
+                .or_else(|| ue3::material::diffuse_texture(p, d, mat_ref))
+                .map(|r| {
+                    crate::assets::common::object_name(p, crate::package::ObjectRef::from_raw(r))
+                })
+        };
+        // Per missing slot: imported material name and (once known) diffuse name.
+        let mat_names: Vec<String> = missing_slots
+            .iter()
+            .map(|&slot_i| {
                 let mat_ref = closure
                     .character
                     .mesh
@@ -1966,58 +2038,216 @@ pub fn load_ut3_source_with_head(
                     .get(slot_i)
                     .map(|m| m.texture_ref)
                     .unwrap_or(0);
-                // Try direct diffuse texture name from local material, or look up
-                // the imported material by name inside the sibling package.
-                let mat_name = crate::assets::common::object_name(
+                crate::assets::common::object_name(
                     &pkg,
                     crate::package::ObjectRef::from_raw(mat_ref),
-                );
-                let local_diff = ue3::material::read_material_info(&pkg, &data, mat_ref)
-                    .and_then(|m| m.diffuse_ref.or(m.emissive_ref))
-                    .map(|r| {
-                        crate::assets::common::object_name(
-                            &pkg,
-                            crate::package::ObjectRef::from_raw(r),
-                        )
-                    })
-                    .or_else(|| {
-                        ue3::material::diffuse_texture(&pkg, &data, mat_ref).map(|r| {
-                            crate::assets::common::object_name(
-                                &pkg,
-                                crate::package::ObjectRef::from_raw(r),
-                            )
+                )
+            })
+            .collect();
+        let mut slot_diff_names: Vec<Option<String>> = missing_slots
+            .iter()
+            .map(|&slot_i| {
+                let mat_ref = closure
+                    .character
+                    .mesh
+                    .materials
+                    .get(slot_i)
+                    .map(|m| m.texture_ref)
+                    .unwrap_or(0);
+                diffuse_name(&pkg, &data, mat_ref)
+            })
+            .collect();
+        let mut learned_at: Vec<Option<usize>> = slot_diff_names
+            .iter()
+            .map(|d| d.as_ref().map(|_| 0))
+            .collect();
+        let open_ue3 = |tp: &Path| -> Option<(Package, Vec<u8>)> {
+            let raw = std::fs::read(tp).ok()?;
+            let edata = Package::decompress_if_compressed(raw).ok()?;
+            let epkg = Package::parse(&edata).ok()?;
+            (epkg.header.generation == EngineGeneration::Ue3).then_some((epkg, edata))
+        };
+        for (pkg_idx, tp) in tex_pkg_paths.iter().enumerate() {
+            if closure.textures.iter().all(Option::is_some) {
+                break;
+            }
+            let Some((epkg, edata)) = open_ue3(tp) else {
+                continue;
+            };
+            for (idx, &slot_i) in missing_slots.iter().enumerate() {
+                if closure.textures[slot_i].is_some() {
+                    continue;
+                }
+                // Look up the Material / MIC export in this sibling package to
+                // learn the diffuse texture name and material flags, skipping
+                // non-material exports that happen to share the name.
+                if slot_diff_names[idx].is_none() {
+                    if let Some((dn, info)) =
+                        epkg.exports.iter().enumerate().find_map(|(exp_idx, e)| {
+                            if !e.object_name.eq_ignore_ascii_case(&mat_names[idx]) {
+                                return None;
+                            }
+                            let cls = crate::assets::common::export_class_name(&epkg, e);
+                            if !matches!(
+                                cls.as_str(),
+                                "Material" | "MaterialInstanceConstant" | "MaterialInstance"
+                            ) {
+                                return None;
+                            }
+                            let exp_ref = exp_idx as i32 + 1;
+                            let info = ue3::material::read_material_info(&epkg, &edata, exp_ref);
+                            let dn = diffuse_name(&epkg, &edata, exp_ref)?;
+                            Some((dn, info))
                         })
-                    });
-                let found_tex = local_diff
-                    .as_deref()
-                    .and_then(|tn| epkg.texture_by_name(tn, &edata).ok())
-                    .or_else(|| {
-                        // Look up Material / MIC export in sibling package matching `mat_name`.
-                        let exp_idx = epkg
-                            .exports
-                            .iter()
-                            .position(|e| e.object_name.eq_ignore_ascii_case(&mat_name))?;
-                        let eref = (exp_idx as i32) + 1;
-                        let dn = ue3::material::read_material_info(&epkg, &edata, eref)
-                            .and_then(|m| m.diffuse_ref.or(m.emissive_ref))
-                            .map(|r| {
-                                crate::assets::common::object_name(
-                                    &epkg,
-                                    crate::package::ObjectRef::from_raw(r),
-                                )
-                            })
-                            .or_else(|| {
-                                ue3::material::diffuse_texture(&epkg, &edata, eref).map(|r| {
-                                    crate::assets::common::object_name(
-                                        &epkg,
-                                        crate::package::ObjectRef::from_raw(r),
-                                    )
-                                })
-                            })?;
-                        epkg.texture_by_name(&dn, &edata).ok()
-                    });
+                    {
+                        if let (Some(info), Some(mat)) = (
+                            info,
+                            closure.materials.get_mut(slot_i).and_then(Option::as_mut),
+                        ) {
+                            mat.two_sided = info.two_sided;
+                            mat.blend_mode = info.blend_mode;
+                            mat.opacity_mask =
+                                matches!(info.blend_mode, crate::ir::material::BlendMode::Masked);
+                            mat.alpha_cutoff = info.alpha_cutoff;
+                        }
+                        slot_diff_names[idx] = Some(dn);
+                        learned_at[idx] = Some(pkg_idx);
+                    }
+                }
+                let Some(dn) = slot_diff_names[idx].as_deref() else {
+                    continue;
+                };
+                let found_tex = pkg
+                    .texture_by_name(dn, &data)
+                    .ok()
+                    .or_else(|| epkg.texture_by_name(dn, &edata).ok());
                 if let Some(tex) = found_tex {
                     closure.textures[slot_i] = Some(tex);
+                    resolved_ext_tex += 1;
+                }
+            }
+        }
+        // Second sweep: only needed if a name was learned after `pkg_idx == 0`,
+        // and only over packages earlier than where that name was discovered.
+        let remaining: Vec<(usize, usize)> = missing_slots
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &slot_i)| {
+                let &Some(at) = learned_at.get(idx)? else {
+                    return None;
+                };
+                (closure.textures[slot_i].is_none() && slot_diff_names[idx].is_some() && at > 0)
+                    .then_some((idx, at))
+            })
+            .collect();
+        let max_scan = remaining.iter().map(|&(_, at)| at).max().unwrap_or(0);
+        if max_scan > 0 {
+            for (pkg_idx, tp) in tex_pkg_paths.iter().take(max_scan).enumerate() {
+                if remaining
+                    .iter()
+                    .all(|&(idx, _)| closure.textures[missing_slots[idx]].is_some())
+                {
+                    break;
+                }
+                let Some((epkg, edata)) = open_ue3(tp) else {
+                    continue;
+                };
+                for &(idx, at) in &remaining {
+                    let slot_i = missing_slots[idx];
+                    if pkg_idx >= at || closure.textures[slot_i].is_some() {
+                        continue;
+                    }
+                    let Some(dn) = slot_diff_names[idx].as_deref() else {
+                        continue;
+                    };
+                    if let Ok(tex) = epkg.texture_by_name(dn, &edata) {
+                        closure.textures[slot_i] = Some(tex);
+                        resolved_ext_tex += 1;
+                    }
+                }
+            }
+        }
+        // Fallback sweep for UT3 `Texture2DComposite` crowd/FaceFX textures
+        // (`SK_CH_Krall_Crowd_01_BODY_D01`, `MI_Bishop_FaceFx`, etc.) whose
+        // runtime composite stubs carry zero cooked mips: map to the matching
+        // pre-baked neutral `T_CH_<Family>_M(Body|Head)<NN>_D01_*` export.
+        let still_missing: Vec<(usize, Vec<String>)> = missing_slots
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &slot_i)| {
+                if closure.textures[slot_i].is_some() {
+                    return None;
+                }
+                let hint = format!(
+                    "{} {}",
+                    closure.character.name,
+                    source_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                );
+                let prefs = ut3_composite_fallback_prefixes(
+                    slot_diff_names[idx].as_deref(),
+                    &mat_names[idx],
+                    Some(&hint),
+                );
+                (!prefs.is_empty()).then_some((slot_i, prefs))
+            })
+            .collect();
+        if !still_missing.is_empty() {
+            let mut unresolved: Vec<usize> = (0..still_missing.len()).collect();
+            for tp in std::iter::once(source_path)
+                .chain(tex_pkg_paths.iter().map(std::path::PathBuf::as_path))
+            {
+                if unresolved.is_empty() {
+                    break;
+                }
+                let Some((epkg, edata)) = open_ue3(tp) else {
+                    continue;
+                };
+                let mut next_unresolved = Vec::new();
+                for &ri in &unresolved {
+                    let (slot_i, ref prefixes) = still_missing[ri];
+                    let matched_name = prefixes.iter().find_map(|pref| {
+                        epkg.exports.iter().find_map(|e| {
+                            if !crate::assets::common::export_class_name(&epkg, e)
+                                .eq_ignore_ascii_case("Texture2D")
+                            {
+                                return None;
+                            }
+                            let low = e.object_name.to_ascii_lowercase();
+                            (low.starts_with(pref)
+                                && !low.contains("_vred")
+                                && !low.contains("_vblue")
+                                && !low.contains("_vgreen"))
+                            .then(|| e.object_name.clone())
+                        })
+                    });
+                    if let Some(name) = matched_name {
+                        if let Ok(tex) = epkg.texture_by_name(&name, &edata) {
+                            closure.textures[slot_i] = Some(tex);
+                            resolved_ext_tex += 1;
+                            continue;
+                        }
+                    }
+                    next_unresolved.push(ri);
+                }
+                unresolved = next_unresolved;
+            }
+        }
+        // Last resort for un-authored `<none>` mesh slots (e.g. an 8-tri neck
+        // helper slot on `SK_CH_TwinSouls_Cine_MaleB`): inherit a resolved body
+        // texture from another slot so no flat white triangles remain.
+        for (idx, &slot_i) in missing_slots.iter().enumerate() {
+            if closure.textures[slot_i].is_none() && mat_names[idx].eq_ignore_ascii_case("<none>") {
+                if let Some(fallback) = closure
+                    .textures
+                    .iter()
+                    .flatten()
+                    .rfind(|t| !t.name.to_ascii_lowercase().contains("eye"))
+                    .cloned()
+                {
+                    closure.textures[slot_i] = Some(fallback);
                     resolved_ext_tex += 1;
                 }
             }
@@ -2446,11 +2676,99 @@ fn flip_winding(indices: &mut [u32]) {
     }
 }
 
+/// Map UT3 `Texture2DComposite` crowd or FaceFX diffuse/material names onto
+/// ordered lowercase neutral `Texture2D` prefixes to search in sibling packages.
+fn ut3_composite_fallback_prefixes(
+    diff_name: Option<&str>,
+    mat_name: &str,
+    char_hint: Option<&str>,
+) -> Vec<String> {
+    let ml = mat_name.to_ascii_lowercase();
+    if ml == "mi_bishop_facefx" {
+        return vec![
+            "t_ch_rteam_mhead04_d01_v01".into(),
+            "t_ch_rteam_mhead04_d01".into(),
+            "t_ch_rteam_mhead02_d01_v01".into(),
+            "t_ch_rteam_mhead01_d01_v01".into(),
+        ];
+    }
+    let ch = char_hint.unwrap_or("").to_ascii_lowercase();
+    if ml == "<none>"
+        && (ch.contains("twinsoul") || ch.contains("twinsould") || ch.contains("rteam"))
+    {
+        return vec![
+            "t_ch_mneckstump_d01_v01".into(),
+            "t_ch_rteam_mbody02_d01_v01".into(),
+        ];
+    }
+    let dl = diff_name.unwrap_or("").to_ascii_lowercase();
+    let probe = if !dl.is_empty() { &dl } else { &ml };
+    if !probe.contains("crowd") && !probe.contains("_d0") {
+        return Vec::new();
+    }
+    let fams: &[&str] = if probe.contains("krall") {
+        &["krall"]
+    } else if probe.contains("twinsoul") || probe.contains("twinsould") {
+        &["rteam", "twinsouls"]
+    } else if probe.contains("irong") {
+        &["irong", "ironguard"]
+    } else if probe.contains("necris") {
+        &["necris"]
+    } else if probe.contains("liandri") {
+        &["liandri"]
+    } else if probe.contains("corrupt") {
+        &["corrupt"]
+    } else {
+        return Vec::new();
+    };
+    let part = if probe.contains("_head") {
+        "mhead"
+    } else if probe.contains("_body") {
+        "mbody"
+    } else {
+        return Vec::new();
+    };
+    let variant = probe
+        .split('_')
+        .find(|tok| tok.len() == 2 && tok.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or("01");
+    let mut vars = vec![variant];
+    if variant != "01" {
+        vars.push("01");
+    }
+    let mut out = Vec::new();
+    for v in vars {
+        for fam in fams {
+            out.push(format!("t_ch_{fam}_{part}{v}_d01_v01"));
+            out.push(format!("t_ch_{fam}_{part}{v}_d01"));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ir::IrCharacter;
     use crate::ut2004_port::pose::Q_IDENTITY;
+
+    #[test]
+    fn crouch_slots_have_no_standing_or_running_fallbacks() {
+        let mut seen = 0;
+        for (slot, _, cands) in UC2_TO_UT2004_SLOTS {
+            if slot.starts_with("Crouch") {
+                seen += 1;
+                assert!(!cands.is_empty(), "{slot} has no candidates");
+                for c in *cands {
+                    assert!(
+                        !c.starts_with("Idle_") && !c.starts_with("Run_"),
+                        "{slot} has standing fallback {c}"
+                    );
+                }
+            }
+        }
+        assert_eq!(seen, 5);
+    }
 
     #[test]
     fn flip_winding_reverses_each_triangle() {
@@ -2727,6 +3045,72 @@ mod tests {
         assert_eq!(
             pick_default_ut3_body_mesh(&prefix_word),
             Some("SK_CH_Foot_Soldier".to_string())
+        );
+    }
+
+    #[test]
+    fn uc2_foreign_child_translation_clamps_stretched_tracks_only() {
+        let mut ch = IrCharacter::new("Bot");
+        let bone = |name: &str, parent: i32, t: [f32; 3]| IrBone {
+            name: name.into(),
+            parent,
+            bind_translation: t,
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        };
+        ch.skeleton.bones = vec![
+            bone("Bip01", -1, [0.0; 3]),
+            bone("hips", 0, [0.0, 0.0, 45.0]),
+            bone("spine1", 1, [0.0, 18.0, 0.0]),
+        ];
+        ch.animations.push(crate::ir::IrAnimSequence {
+            name: "Rifle_Aimed".into(),
+            rate: 30.0,
+            num_frames: 1,
+            tracks: vec![
+                IrBoneTrack {
+                    bone: 1,
+                    times: vec![0.0],
+                    rotations: vec![Q_IDENTITY],
+                    translations: vec![[0.0, 0.0, 30.0]],
+                },
+                IrBoneTrack {
+                    bone: 2,
+                    times: vec![0.0],
+                    rotations: vec![Q_IDENTITY],
+                    translations: vec![[0.0, 10.0, 0.0]],
+                },
+            ],
+            notifies: vec![],
+        });
+        assert_eq!(lock_uc2_foreign_child_translations(&mut ch), 1);
+        assert_eq!(ch.animations[0].tracks[0].translations[0], [0.0, 0.0, 30.0]);
+        assert_eq!(ch.animations[0].tracks[1].translations[0], [0.0, 18.0, 0.0]);
+    }
+
+    #[test]
+    fn ut3_composite_fallback_maps_crowd_and_bishop_facefx() {
+        let kc = ut3_composite_fallback_prefixes(
+            Some("SK_CH_Krall_Crowd_02_BODY_D01"),
+            "SK_CH_Krall_Crowd_02_BODY_MIC",
+            Some("SK_CH_Krall_Crowd_02"),
+        );
+        assert_eq!(kc[0], "t_ch_krall_mbody02_d01_v01");
+        assert!(kc.contains(&"t_ch_krall_mbody01_d01_v01".to_string()));
+
+        let tc = ut3_composite_fallback_prefixes(
+            Some("SK_CH_TwinSould_Crowd_02_HEAD_D01"),
+            "SK_CH_TwinSould_Crowd_02_HEAD_MIC",
+            Some("SK_CH_TwinSould_Crowd_02"),
+        );
+        assert_eq!(tc[0], "t_ch_rteam_mhead02_d01_v01");
+
+        let bf = ut3_composite_fallback_prefixes(None, "MI_Bishop_FaceFx", Some("CH_TwinSouls"));
+        assert_eq!(bf[0], "t_ch_rteam_mhead04_d01_v01");
+
+        assert!(ut3_composite_fallback_prefixes(None, "<None>", Some("SK_CH_Krall")).is_empty());
+        assert!(
+            !ut3_composite_fallback_prefixes(None, "<None>", Some("CH_TwinSouls_Cine")).is_empty()
         );
     }
 }

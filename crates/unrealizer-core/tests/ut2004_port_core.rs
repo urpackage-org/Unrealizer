@@ -221,6 +221,52 @@ fn real_unreal2_aida_gem_ports_with_calibration_and_smoothing() {
 }
 
 #[test]
+fn real_unreal2_aida_with_stock_ref_emits_righthand_attachname() {
+    let Some(gem_path) =
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "Aida.gem")
+    else {
+        return;
+    };
+    let Some(stock_ukx) =
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "HumanFemaleA.ukx")
+    else {
+        return;
+    };
+    let tmp = std::env::temp_dir().join(format!(
+        "unrealizer_ut2004_righthand_{}",
+        std::process::id()
+    ));
+    let anims_dir = tmp.join("Animations");
+    std::fs::create_dir_all(&anims_dir).expect("create temp Animations dir");
+    let link_ukx = anims_dir.join("HumanFemaleA.ukx");
+    let _ = std::fs::remove_file(&link_ukx);
+    std::fs::copy(&stock_ukx, &link_ukx).expect("copy stock HumanFemaleA.ukx");
+
+    let bundle = unrealizer_core::ut2004_port::load_unreal2_source(&gem_path, Some("Aida"), &[])
+        .expect("load_unreal2_source");
+    let mut opts = unrealizer_core::ut2004_port::PortOptions::new("AidaSocketTest");
+    opts.ut2004_root = Some(tmp.clone());
+
+    let out = unrealizer_core::ut2004_port::port_bundle_to_ut2004(bundle, &opts)
+        .expect("port Aida with stock ref");
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    let uc = String::from_utf8_lossy(
+        out.files
+            .get(std::path::Path::new(
+                "AidaSocketTest/Classes/AidaSocketTest.uc",
+            ))
+            .expect("generated .uc"),
+    );
+    assert!(
+        uc.contains("#exec MESH ATTACHNAME")
+            && uc.contains("BONE=\"ut_righthand\"")
+            && uc.contains("TAG=\"righthand\""),
+        "expected calibrated righthand ATTACHNAME on Unreal 2 rig in:\n{uc}"
+    );
+}
+
+#[test]
 fn real_ut3_krall_upk_ports_with_ut2004_alias_bones_and_exact_scale() {
     let Some(upk_path) =
         unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "CH_Krall_Cine.upk")

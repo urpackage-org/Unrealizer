@@ -24,8 +24,8 @@ use super::adapters::{AttachTag, PortSourceBundle, SourceGame};
 use super::calibrate::{
     apply_leaf_bone_basis_pre_mult, default_loop_sequences, enforce_quat_continuity_and_seams,
     floor_grounded_sequence, solve_facing_yaw_from_gait, solve_facing_yaw_snap,
-    solve_scale_and_floor, solve_weapon_and_akimbo_basis, QuatAuditReport, ScaleFloorSolution,
-    WeaponBasisSolution,
+    solve_scale_and_floor, solve_weapon_and_akimbo_basis, upsample_coarse_loops, QuatAuditReport,
+    ScaleFloorSolution, WeaponBasisSolution,
 };
 use super::motion::{
     add_stock_sockets, align_vehicle_seat, align_weapon_hold, detect_footstep_notifies,
@@ -39,7 +39,7 @@ use super::pose::{bounds, floor_z, len, sub, Rig};
 use super::team::{resolve_team_skin, TeamSkinReport, TextureSearch};
 use super::upl::{audit_upl, parse_upl, UplAudit};
 use super::verify::{
-    find_joint, guess_female, pick_stock_archetype, same_rig_family,
+    find_joint, guess_female, measure_planted_run_speed, pick_stock_archetype, same_rig_family,
     verify_character_against_stock, CheckStatus, PortVerifyReport, VerifyThresholds,
 };
 
@@ -202,6 +202,30 @@ const CORE_SLOT_FILLS: &[(&str, bool, &[&str])] = &[
     ("ThroatCut", false, &["Gesture_Taunt01", "Idle_Rest"]),
 ];
 
+/// Last-resort fills, applied only after every stock clip that could be
+/// retargeted has been (`fill_core_slots(.., true)`). Bot-class stock
+/// references (`Bot.BotA`) carry only the first taunt and idle-character clip,
+/// so a port matched to one has nothing to retarget for the rest; cross-fill
+/// them from the first / the rest idle.
+const FINAL_SLOT_FILLS: &[(&str, bool, &[&str])] = &[
+    ("Gesture_Taunt02", false, &["Gesture_Taunt01", "Idle_Rest"]),
+    (
+        "Gesture_Taunt03",
+        false,
+        &["Gesture_Taunt02", "Gesture_Taunt01", "Idle_Rest"],
+    ),
+    (
+        "Idle_Character02",
+        false,
+        &["Idle_Character01", "Idle_Rest"],
+    ),
+    (
+        "Idle_Character03",
+        false,
+        &["Idle_Character02", "Idle_Character01", "Idle_Rest"],
+    ),
+];
+
 /// Stock UT2004 slots a port must have. Any still missing after the
 /// character's own clips and stand-ins (`CORE_SLOT_FILLS`) gets stock's clip
 /// retargeted onto its skeleton, pose for pose (UC2 has no swimming; U2XMP
@@ -254,9 +278,10 @@ const STOCK_RETARGET_SLOTS: &[&str] = &[
 /// Fill missing stock UT2004 core slots from the character's own clips
 /// (`CORE_SLOT_FILLS`), then synthesize hit flinches for rigs that still have
 /// none. Returns the names of the slots added.
-fn fill_core_slots(character: &mut crate::ir::IrCharacter) -> Vec<String> {
+fn fill_core_slots(character: &mut crate::ir::IrCharacter, final_pass: bool) -> Vec<String> {
     let mut added = Vec::new();
-    for &(slot, hold, cands) in CORE_SLOT_FILLS {
+    let finals: &[(&str, bool, &[&str])] = if final_pass { FINAL_SLOT_FILLS } else { &[] };
+    for &(slot, hold, cands) in CORE_SLOT_FILLS.iter().chain(finals) {
         let anims = &character.animations;
         if anims.iter().any(|a| a.name.eq_ignore_ascii_case(slot)) {
             continue;
@@ -452,11 +477,18 @@ pub fn port_bundle_to_ut2004(
         && !bundle.closure.character.animations.is_empty()
     {
         let loops = default_loop_sequences();
-        Some(enforce_quat_continuity_and_seams(
+        let audit = enforce_quat_continuity_and_seams(
             &mut bundle.closure.character.animations,
             &loops,
             false,
-        ))
+        );
+        let upsampled = upsample_coarse_loops(&mut bundle.closure.character.animations, &loops, 12);
+        if upsampled > 0 {
+            notes.push(format!(
+                "upsampled {upsampled} coarse locomotion loop(s) (<= 12 frames) 2x for smooth playback"
+            ));
+        }
+        Some(audit)
     } else {
         None
     };
@@ -791,7 +823,7 @@ pub fn port_bundle_to_ut2004(
     // 5c2. Fill missing stock core slots (turns, aim/burst, wall dodges, double
     // jumps, weapon switch, hit reactions) from the character's own clips.
     if !uses_stock_anim_link {
-        let added = fill_core_slots(&mut bundle.closure.character);
+        let added = fill_core_slots(&mut bundle.closure.character, false);
         if !added.is_empty() {
             notes.push(format!(
                 "filled {} missing stock core slots: {}",
@@ -1081,7 +1113,7 @@ pub fn port_bundle_to_ut2004(
             }
             // Stand-ins that needed a moved clip (`Crouch_Aimed` from
             // `Crouch`, `Biggun_Aimed` from `Rifle_Aimed`) can fill now.
-            let late = fill_core_slots(&mut bundle.closure.character);
+            let late = fill_core_slots(&mut bundle.closure.character, false);
             if !late.is_empty() {
                 notes.push(format!(
                     "filled {} more core slots from the moved clips: {}",
@@ -1125,7 +1157,7 @@ pub fn port_bundle_to_ut2004(
                     rest.join(", ")
                 ));
             }
-            let late_post = fill_core_slots(&mut bundle.closure.character);
+            let late_post = fill_core_slots(&mut bundle.closure.character, true);
             if !late_post.is_empty() {
                 notes.push(format!(
                     "filled {} remaining core slots from moved clips: {}",
@@ -1526,6 +1558,16 @@ pub fn port_bundle_to_ut2004(
         }
     }
 
+    // Ensure every retargeted and IK-solved clip also satisfies antipodal
+    // continuity and single-frame spike healing before timing/socket stages.
+    if !uses_stock_anim_link
+        && opts.fix_quat_continuity
+        && !bundle.closure.character.animations.is_empty()
+    {
+        let loops = default_loop_sequences();
+        enforce_quat_continuity_and_seams(&mut bundle.closure.character.animations, &loops, false);
+    }
+
     // 5f. Stock timing parity: locomotion loops get stock planted-foot speed,
     // gameplay one-shots get stock length (pose of every frame unchanged).
     if !uses_stock_anim_link && opts.match_gait_rate {
@@ -1560,7 +1602,15 @@ pub fn port_bundle_to_ut2004(
                     continue;
                 };
                 let is = |list: &[&str]| list.iter().any(|n| n.eq_ignore_ascii_case(&seq.name));
-                let k = if is(STOCK_SPEED_LOOPS) {
+                let k = if seq.name.eq_ignore_ascii_case("RunF") {
+                    let Some(k) = runf_retime_factor(
+                        measure_planted_run_speed(&subj_rig, seq),
+                        measure_planted_run_speed(&stock_rig, stock_seq),
+                    ) else {
+                        continue;
+                    };
+                    k
+                } else if is(STOCK_SPEED_LOOPS) {
                     match (
                         planted_foot_speed(&subj_rig, seq),
                         planted_foot_speed(&stock_rig, stock_seq),
@@ -2198,5 +2248,90 @@ fn write_ragdoll(
             None => t.replace(",Menu=", &format!(",Ragdoll={pkg},Menu=")),
         };
         *upl = t.into_bytes();
+    }
+}
+
+/// Clamp `RunF` retime multiplier cleanly and skip in-place / lateral clips (`<= 20 UU/s`).
+fn runf_retime_factor(
+    subj_speed: Option<(f32, usize)>,
+    stock_speed: Option<(f32, usize)>,
+) -> Option<f32> {
+    match (subj_speed, stock_speed) {
+        (Some((v, _)), Some((rv, _))) if v > 20.0 && rv > 20.0 => Some((rv / v).clamp(0.4, 2.8)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod fill_tests {
+    use super::*;
+    use crate::ir::{IrAnimSequence, IrCharacter, IrSkeletalMesh};
+
+    fn clip(name: &str) -> IrAnimSequence {
+        IrAnimSequence {
+            name: name.into(),
+            rate: 30.0,
+            num_frames: 1,
+            tracks: Vec::new(),
+            notifies: Vec::new(),
+        }
+    }
+
+    fn character(clips: &[&str]) -> IrCharacter {
+        let mesh = IrSkeletalMesh::new("Bot");
+        IrCharacter {
+            name: "Bot".into(),
+            skeleton: mesh.skeleton.clone(),
+            mesh,
+            animations: clips.iter().map(|n| clip(n)).collect(),
+            external_animation: None,
+            source: None,
+        }
+    }
+
+    fn has(ch: &IrCharacter, n: &str) -> bool {
+        ch.animations.iter().any(|a| a.name.eq_ignore_ascii_case(n))
+    }
+
+    #[test]
+    fn taunt_and_idle_character_cross_fill_only_in_the_final_pass() {
+        let mut ch = character(&["Gesture_Taunt01", "Idle_Character01", "Idle_Rest"]);
+        fill_core_slots(&mut ch, false);
+        assert!(!has(&ch, "Gesture_Taunt02") && !has(&ch, "Idle_Character02"));
+        fill_core_slots(&mut ch, true);
+        for n in [
+            "Gesture_Taunt02",
+            "Gesture_Taunt03",
+            "Idle_Character02",
+            "Idle_Character03",
+        ] {
+            assert!(has(&ch, n), "{n}");
+        }
+    }
+
+    #[test]
+    fn final_fill_never_replaces_an_existing_clip() {
+        let mut ch = character(&["Gesture_Taunt01", "Gesture_Taunt02"]);
+        let before = ch.animations.len();
+        let added = fill_core_slots(&mut ch, true);
+        assert!(!added.iter().any(|a| a == "Gesture_Taunt02"));
+        assert!(ch.animations.len() >= before);
+    }
+
+    #[test]
+    fn runf_retime_factor_clamps_and_skips_low_forward_speed() {
+        assert_eq!(runf_retime_factor(Some((20.0, 4)), Some((400.0, 4))), None);
+        assert_eq!(runf_retime_factor(Some((100.0, 4)), Some((15.0, 4))), None);
+        assert_eq!(runf_retime_factor(None, Some((400.0, 4))), None);
+        assert_eq!(
+            runf_retime_factor(Some((50.0, 4)), Some((400.0, 4))),
+            Some(2.8)
+        );
+        assert_eq!(
+            runf_retime_factor(Some((1000.0, 4)), Some((100.0, 4))),
+            Some(0.4)
+        );
+        let k = runf_retime_factor(Some((200.0, 4)), Some((400.0, 4))).unwrap();
+        assert!((k - 2.0).abs() < 1e-6);
     }
 }

@@ -4,6 +4,22 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
+## 100% Cross-Game Port Parity & Viewer UI Scale Fix (`v0.3.26`, 2026-12-13)
+
+- **50/50 playable biped parity across UT99, UC2, and UT3 (`audit/cross-game-ports-360`)**:
+  - `assets/ue3/anim.rs`: enforced `AnimSet` `bAnimRotationOnly` / `UseTranslationBoneNames` / `ForceMeshTranslationBoneNames` policy (eliminated `UT3WeldingRobotSB` `b_Neck` detachment).
+  - `ut2004_port/adapters.rs`: clamped foreign `*_Common` UC2 child-bone translation stretch (`UC2SecurityBot1SB`, `UC2brockSB`); added neutral `Texture2D` fallback for UT3 `Texture2DComposite` crowd/FaceFX materials (`KrallCrowd01..03`, `TwinSoulsCrowd01..02`, `TwinSoulsCineMaleA/B`).
+  - `ut2004_port/{calibrate.rs,motion.rs,port.rs,ut99.rs}`: added 2x slerp upsampling for coarse UC2 loops, loop whip/spike smoothing with sign-continuity re-pass, near-collinear elbow pole stabilization without bent-swing latching (`UT99SoldierSB`), and quadruped barrel skinning (`UT99TCowMeshSB`).
+  - Permanent parity tests: added fast integration test suite [`crates/unrealizer-core/tests/parity_perfection.rs`](crates/unrealizer-core/tests/parity_perfection.rs) (`perfection_gate_on_real_test_assets`) and full local visual/frame gate [`scripts/parity_gate.py`](scripts/parity_gate.py). Verified fresh full run: **50/50** playable fighters pass `--compile --strict`, `verify-ut2004 --strict`, and `ut_righthand` attach (plus 2 non-biped props compiling cleanly), **0** anomalies across `97,730` audited frames (`4,200` clips), and **0** render/visual frame failures across 16 contact sheets.
+- **Viewer `View > UI Scale` cutoff fix (`urpackage-org/Unrealizer#122`)**:
+  - Moved `Shading`, `Backdrop`, and `Model Lighting` into fold-out submenus inside `View`, wrapped drop-down bodies in height-capped `ScrollArea`s (`unrealizer-viewer/src/app.rs`, `app_actions.rs`), and moved the custom backdrop color picker into a `Custom backdrop…` submenu with pointer-release commit (`prefs.rs`).
+  - Added click-through `journeys.rs` regression coverage at `200%` and `250%` UI Scale on `1280×720` (`view_menu_submenus_stay_inside_window_at_high_ui_scale`, all 17 journeys passing).
+- **Released `v0.3.26` & Canon Sync**:
+  - Public PR: `urpackage-org/Unrealizer#124` (`a5718d6`), all 5 CI/Security checks green on Ubuntu + Windows.
+  - Tag & Assets: `v0.3.26` published with all 4 release artifacts at `https://github.com/urpackage-org/Unrealizer/releases/tag/v0.3.26` (`release.yml` `#49140168894`).
+  - Issue closed: `urpackage-org/Unrealizer#122` replied (`urpackage`) and closed (`completed`).
+  - Nexus `unreal_canon` sync: `docs/findings.md` reviewed by Claude `opus` (`submit-with-note`), written to `.canon_sync/v0326-write` (`sha256 97a3af58`), `ask_canon.sh` probe rank `#1` (`d=0.346`).
+
 ## Full Functionality Audit & `v0.3.25` Release (2026-12-13)
 
 - **15-area functionality audit (`fix/full-audit-polish` `b50fdac`, local `main` `3a7b45a`)**: Verified CLI, UE1–UE5 readers/converters, FBX + headless Blender animation checks, Character/Weapon Mixers + UT2004 sandbox `mix --install --compile`, 3D Print (`3mf`/`stl`/`obj`/glTF), Map Builder, Photo Mode (6 styles), Movie Mode (`matinee`/`import`, presets, `frame`, `render --draft`, `duel`), UnrealScript (`extract`/`outline`/`explain`), `port-ut2004`/`verify-ut2004`/`ragdoll` across UT99/U2/UC2/UT3, MCP server (`34` tools), live Xvfb `unrealizer-viewer` bridge (`8` viewer tools + glTF export), Blender add-on (`13/13`), `scripts/tests` (`43/43`), workspace (`1,078` unit/integration tests), and 7-game standard E2E (`383/383`).

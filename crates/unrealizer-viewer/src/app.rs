@@ -1882,69 +1882,87 @@ impl ViewerApp {
                     let mut picked_scale: Option<f32> = None;
                     let mut picked_auto = false;
                     crate::viewport::form_menu(ui, "View", |ui| {
-                        for a in [Action::FrameAsset, Action::ResetCamera] {
-                            self.action_menu_item(ui, a);
-                        }
-                        ui.separator();
-                        ui.label(RichText::new("Shading").color(theme::text_dim()));
-                        for mode in crate::render::ViewMode::ALL {
-                            self.action_menu_item(ui, Action::Shading(mode));
-                        }
-                        ui.separator();
-                        ui.label(RichText::new("Backdrop").color(theme::text_dim()));
-                        for preset in crate::render::BackdropPreset::ALL {
-                            self.action_menu_item(ui, Action::Backdrop(preset));
-                        }
-                        ui.separator();
-                        let sub = self.prefs.draw_look_controls(ui, active_theme);
-                        view_update.changed |= sub.changed;
-                        view_update.commit |= sub.commit;
-                        ui.separator();
-                        let now = ui.ctx().zoom_factor();
-                        let title = if self.prefs.ui_scale_auto {
-                            format!("UI Scale (Auto, {:.0}%)", now * 100.0)
-                        } else {
-                            format!("UI Scale ({:.0}%)", now * 100.0)
-                        };
-                        ui.menu_button(title, |ui| {
-                            let auto_pct = self.auto_ui_scale(ui.ctx()) * 100.0;
-                            if ui
-                                .selectable_label(
-                                    self.prefs.ui_scale_auto,
-                                    format!("Auto ({auto_pct:.0}%)"),
-                                )
-                                .on_hover_text(
-                                    "Match the screen: larger on 1440p and 4K monitors \
-                                         when the system doesn't scale apps itself",
-                                )
-                                .clicked()
-                            {
-                                picked_auto = true;
-                                ui.close();
+                        scrollable_menu_body(ui, |ui| {
+                            for a in [Action::FrameAsset, Action::ResetCamera] {
+                                self.action_menu_item(ui, a);
                             }
                             ui.separator();
-                            for &scale in crate::prefs::UI_SCALE_PRESETS {
-                                let active = !self.prefs.ui_scale_auto
-                                    && (self.prefs.ui_scale - scale).abs() < 0.005;
-                                let label = format!("{:.0}%", scale * 100.0);
-                                if ui.selectable_label(active, label).clicked() {
-                                    picked_scale = Some(scale);
-                                    ui.close();
-                                }
-                            }
+                            ui.menu_button("Shading", |ui| {
+                                scrollable_menu_body(ui, |ui| {
+                                    for mode in crate::render::ViewMode::ALL {
+                                        self.action_menu_item(ui, Action::Shading(mode));
+                                    }
+                                });
+                            });
+                            ui.menu_button("Backdrop", |ui| {
+                                scrollable_menu_body(ui, |ui| {
+                                    for preset in crate::render::BackdropPreset::ALL {
+                                        self.action_menu_item(ui, Action::Backdrop(preset));
+                                    }
+                                    ui.separator();
+                                    let sub = self.prefs.draw_custom_backdrop_picker(ui);
+                                    view_update.changed |= sub.changed;
+                                    view_update.commit |= sub.commit;
+                                });
+                            });
+                            ui.menu_button("Model Lighting", |ui| {
+                                ui.set_min_width(220.0);
+                                scrollable_menu_body(ui, |ui| {
+                                    let sub =
+                                        self.prefs.draw_lighting_controls(ui, active_theme, false);
+                                    view_update.changed |= sub.changed;
+                                    view_update.commit |= sub.commit;
+                                });
+                            });
                             ui.separator();
-                            for a in [Action::ZoomIn, Action::ZoomOut, Action::ZoomReset] {
+                            let now = ui.ctx().zoom_factor();
+                            let title = if self.prefs.ui_scale_auto {
+                                format!("UI Scale (Auto, {:.0}%)", now * 100.0)
+                            } else {
+                                format!("UI Scale ({:.0}%)", now * 100.0)
+                            };
+                            ui.menu_button(title, |ui| {
+                                scrollable_menu_body(ui, |ui| {
+                                    let auto_pct = self.auto_ui_scale(ui.ctx()) * 100.0;
+                                    if ui
+                                        .selectable_label(
+                                            self.prefs.ui_scale_auto,
+                                            format!("Auto ({auto_pct:.0}%)"),
+                                        )
+                                        .on_hover_text(
+                                            "Match the screen: larger on 1440p and 4K monitors \
+                                             when the system doesn't scale apps itself",
+                                        )
+                                        .clicked()
+                                    {
+                                        picked_auto = true;
+                                        ui.close_kind(egui::UiKind::Menu);
+                                    }
+                                    ui.separator();
+                                    for &scale in crate::prefs::UI_SCALE_PRESETS {
+                                        let active = !self.prefs.ui_scale_auto
+                                            && (self.prefs.ui_scale - scale).abs() < 0.005;
+                                        let label = format!("{:.0}%", scale * 100.0);
+                                        if ui.selectable_label(active, label).clicked() {
+                                            picked_scale = Some(scale);
+                                            ui.close_kind(egui::UiKind::Menu);
+                                        }
+                                    }
+                                    ui.separator();
+                                    for a in [Action::ZoomIn, Action::ZoomOut, Action::ZoomReset] {
+                                        self.action_menu_item(ui, a);
+                                    }
+                                });
+                            });
+                            ui.separator();
+                            for a in [
+                                Action::ToggleGrid,
+                                Action::ToggleSkeleton,
+                                Action::ToggleOutputLog,
+                            ] {
                                 self.action_menu_item(ui, a);
                             }
                         });
-                        ui.separator();
-                        for a in [
-                            Action::ToggleGrid,
-                            Action::ToggleSkeleton,
-                            Action::ToggleOutputLog,
-                        ] {
-                            self.action_menu_item(ui, a);
-                        }
                     });
                     if let Some(scale) = picked_scale {
                         let ctx = ui.ctx().clone();
@@ -4856,6 +4874,15 @@ fn draw_text_view(
             }
         });
     proceed_pending
+}
+
+/// Keep drop-down menus scrollable when UI scale or small windows make them
+/// taller than the viewport.
+fn scrollable_menu_body(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let max_h = (ui.ctx().content_rect().height() - 48.0).max(160.0);
+    egui::ScrollArea::vertical()
+        .max_height(max_h)
+        .show(ui, add_contents);
 }
 
 fn file_name(path: &Path) -> String {

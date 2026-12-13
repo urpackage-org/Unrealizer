@@ -469,20 +469,29 @@ impl Channel {
 
     /// Whether texture `reference` is named like this channel's texture.
     fn looks_like(self, pkg: &Package, reference: i32) -> bool {
-        let name = object_name(pkg, ObjectRef::from_raw(reference)).to_ascii_lowercase();
+        let name = object_name(pkg, ObjectRef::from_raw(reference));
+        self.name_looks_like(&name)
+    }
+
+    /// Name test behind [`Channel::looks_like`]. Trailing digits (`_D01`,
+    /// `_N2`) are variant numbers, so they are dropped before the suffix test;
+    /// specular suffixes (`_S01`, `_SP01`, `_Spec`) never match any channel.
+    fn name_looks_like(self, name: &str) -> bool {
+        let name = name.to_ascii_lowercase();
+        let stem = name.trim_end_matches(|c: char| c.is_ascii_digit());
         match self {
             Channel::Diffuse => {
-                name.ends_with("_d") || name.contains("diffuse") || name.contains("_d_")
+                stem.ends_with("_d") || name.contains("diffuse") || name.contains("_d_")
             }
             Channel::Normal => {
-                name.ends_with("_n") || name.contains("normal") || name.contains("_n_")
+                stem.ends_with("_n") || name.contains("normal") || name.contains("_n_")
             }
             Channel::Emissive => {
-                name.ends_with("_e") || name.contains("emissive") || name.contains("glow")
+                stem.ends_with("_e") || name.contains("emissive") || name.contains("glow")
             }
             Channel::Opacity => {
-                name.ends_with("_a")
-                    || name.ends_with("_alpha")
+                stem.ends_with("_a")
+                    || stem.ends_with("_alpha")
                     || name.contains("opacity")
                     || name.contains("alphamask")
             }
@@ -920,6 +929,32 @@ mod tests {
     use crate::package::{
         ExportEntry, ImportEntry, NameTableEntry, PackageHeader, PACKAGE_FILE_TAG,
     };
+
+    #[test]
+    fn numbered_texture_suffixes_match_their_channel_but_not_specular() {
+        for n in [
+            "SK_CH_Krall_Crowd_01_BODY_D01",
+            "T_CH_RTeam_MHead03_D01",
+            "x_D",
+        ] {
+            assert!(Channel::Diffuse.name_looks_like(n), "{n}");
+        }
+        for n in ["T_CH_RTeam_MHead03_N01", "T_Body_N2"] {
+            assert!(Channel::Normal.name_looks_like(n), "{n}");
+        }
+        assert!(Channel::Emissive.name_looks_like("T_Body_E01"));
+        assert!(Channel::Opacity.name_looks_like("T_Body_A01"));
+        for n in ["T_Body_S01", "T_Body_SP01", "T_Body_Spec"] {
+            for ch in [
+                Channel::Diffuse,
+                Channel::Normal,
+                Channel::Emissive,
+                Channel::Opacity,
+            ] {
+                assert!(!ch.name_looks_like(n), "{n}");
+            }
+        }
+    }
 
     fn test_pkg(names: Vec<String>, exports: Vec<ExportEntry>) -> Package {
         let header = PackageHeader {

@@ -534,17 +534,175 @@ fn ue45_menu_stays_open_while_typing_an_aes_key() {
 }
 
 /// The brightness slider's number can be clicked to type a value; that
-/// click must not close the View menu.
+/// click must not close the View or Model Lighting menu.
 #[test]
 fn view_menu_stays_open_when_clicking_the_brightness_value() {
     let mut h = app(None);
     h.get_by_label("View").click();
+    settle(&mut h);
+    h.get_by_label("Model Lighting").click();
     settle(&mut h);
     h.get_by_role_and_label(Role::SpinButton, "Brightness")
         .click();
     settle(&mut h);
     assert!(
         h.query_by_label("Reset look").is_some(),
-        "clicking the slider keeps the View menu open"
+        "clicking the slider keeps the View > Model Lighting menu open"
     );
+}
+
+/// Regression test for GitHub #122: at high UI Scale (e.g. 200% on 720p),
+/// View > UI Scale and bottom View items must stay reachable without getting
+/// cut off below the window.
+#[test]
+fn view_menu_submenus_stay_inside_window_at_high_ui_scale() {
+    clean_profile();
+    let mut h = Harness::builder()
+        .with_size([1280.0, 720.0])
+        .with_max_steps(400)
+        .with_accessibility_check(false)
+        .build_eframe(|cc| {
+            let mut app = ViewerApp::new(cc, None);
+            app.set_ui_scale(&cc.egui_ctx, 2.0);
+            app
+        });
+    settle(&mut h);
+
+    h.get_by_label("View").click();
+    settle(&mut h);
+
+    let win_bottom = h.ctx.content_rect().max.y;
+    for label in [
+        "Shading",
+        "Backdrop",
+        "Model Lighting",
+        "UI Scale (200%)",
+        "Grid",
+        "Skeleton",
+        "📋 Activity Log",
+    ] {
+        let item = if matches!(label, "Shading" | "Backdrop") {
+            h.get_by_role_and_label(Role::Button, label)
+        } else {
+            h.get_by_label(label)
+        };
+        let logical_bottom = item.rect().max.y;
+        assert!(
+            logical_bottom <= win_bottom + 1.0,
+            "{label} cut off below viewport (bottom={logical_bottom:.1}, win_bottom={win_bottom:.1})"
+        );
+    }
+
+    // Verify Shading submenu opens, runs an action, and updates viewport options.
+    h.get_by_role_and_label(Role::Button, "Shading").click();
+    settle(&mut h);
+    h.get_by_label("Shading: Wireframe").click();
+    settle(&mut h);
+    assert_eq!(
+        h.state().viewport.options.mode,
+        unrealizer_viewer::render::ViewMode::Wireframe
+    );
+
+    // Verify Backdrop submenu opens and Custom backdrop picker changes color without closing View.
+    let bg_before = h.state().viewport.options.background;
+    h.get_by_label("View").click();
+    settle(&mut h);
+    h.get_by_role_and_label(Role::Button, "Backdrop").click();
+    settle(&mut h);
+    assert!(shows(&h, "Backdrop: Studio Grey (Default)"));
+    h.get_by_label("Custom backdrop…").click();
+    settle(&mut h);
+    h.query_all_by_role(Role::SpinButton)
+        .last()
+        .expect("Custom backdrop SpinButton")
+        .click();
+    settle(&mut h);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.query_all_by_role(Role::SpinButton)
+        .last()
+        .expect("Custom backdrop SpinButton")
+        .type_text("220");
+    h.key_press(Key::Enter);
+    settle(&mut h);
+    assert_ne!(
+        h.state().viewport.options.background,
+        bg_before,
+        "editing Custom backdrop color updates viewport background"
+    );
+    assert!(
+        shows(&h, "Custom backdrop…") && shows(&h, "Backdrop: Studio Grey (Default)"),
+        "interacting inside Custom backdrop color picker must keep Backdrop and View open"
+    );
+
+    // Reopen View > Model Lighting, pick Dramatic Rim, click Brightness, and Reset look.
+    h.get_by_label("View").click();
+    settle(&mut h);
+    h.get_by_label("View").click();
+    settle(&mut h);
+    h.get_by_label("Model Lighting").click();
+    settle(&mut h);
+    let light_before = h.state().viewport.options.lighting.key_yaw;
+    h.get_by_label("Dramatic Rim").click();
+    settle(&mut h);
+    assert_ne!(
+        h.state().viewport.options.lighting.key_yaw,
+        light_before,
+        "Dramatic Rim changes key light"
+    );
+    h.get_by_role_and_label(Role::SpinButton, "Brightness")
+        .click();
+    settle(&mut h);
+    assert!(
+        h.query_by_label("Reset look").is_some(),
+        "clicking Brightness SpinButton keeps Model Lighting open"
+    );
+    h.get_by_label("Reset look").click();
+    settle(&mut h);
+    assert_eq!(
+        h.state().viewport.options.mode,
+        unrealizer_viewer::render::ViewMode::Lit
+    );
+    assert_eq!(
+        h.state().viewport.options.lighting.key_yaw,
+        unrealizer_viewer::render::LightingPreset::StudioBright
+            .rig()
+            .key_yaw
+    );
+    assert_eq!(h.state().viewport.options.background, bg_before);
+
+    // Verify UI Scale submenu stays scrollable inside the window and scales back to 100%.
+    h.get_by_label("UI Scale (200%)").click();
+    settle(&mut h);
+    let pct_100 = h.get_by_label("100%");
+    assert!(
+        pct_100.rect().max.y <= win_bottom + 1.0,
+        "100% UI Scale option cut off (bottom={:.1}, win_bottom={win_bottom:.1})",
+        pct_100.rect().max.y
+    );
+    pct_100.click();
+    settle(&mut h);
+    assert_eq!((h.ctx.zoom_factor() * 100.0).round() as i32, 100);
+
+    // Test 250% UI Scale on 720p (288pt logical height): View + UI Scale remain reachable via scroll.
+    let ctx = h.ctx.clone();
+    h.state_mut().set_ui_scale(&ctx, 2.5);
+    settle(&mut h);
+    let win_bottom_250 = h.ctx.content_rect().max.y;
+    h.get_by_label("View").click();
+    settle(&mut h);
+    let scale_btn_250 = h.get_by_label("UI Scale (250%)");
+    assert!(
+        scale_btn_250.rect().max.y <= win_bottom_250 + 1.0,
+        "UI Scale (250%) cut off on 720p (bottom={:.1}, win_bottom={win_bottom_250:.1})",
+        scale_btn_250.rect().max.y
+    );
+    scale_btn_250.click();
+    settle(&mut h);
+    assert!(shows(&h, "Auto ("));
+    h.get_by_label("100%").click();
+    settle(&mut h);
+    assert_eq!((h.ctx.zoom_factor() * 100.0).round() as i32, 100);
+
+    // Restore defaults cleanly so shared journeys profile isn't mutated.
+    h.state_mut().set_ui_scale_auto(&ctx);
 }

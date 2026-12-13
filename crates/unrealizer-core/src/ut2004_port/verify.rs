@@ -442,6 +442,11 @@ pub(crate) fn classify_bone(name: &str) -> Option<(&'static str, char)> {
     {
         return None;
     }
+    // UC2 Nali (`K_Nali.ukx`): smaller secondary lower arms `b_armBL_*` /
+    // `b_armBR_*` must not collide with the main `b_armAL_*` / `b_armAR_*`.
+    if ["armbl", "armbr", "armb_"].iter().any(|x| n.contains(x)) {
+        return None;
+    }
     let toks: Vec<&str> = n
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|t| !t.is_empty())
@@ -458,8 +463,11 @@ pub(crate) fn classify_bone(name: &str) -> Option<(&'static str, char)> {
             })
         })
     };
+    // UC2 Nali: `b_armAL_*`, `b_legL_*`, `b_footL` (side glued to part).
+    let nali = |names: [&str; 3]| toks.iter().any(|t| names.contains(t));
     let side = if n.contains("left")
         || glued('l')
+        || nali(["armal", "legl", "footl"])
         || toks.contains(&"l")
         || n.ends_with("_l")
         || n.starts_with("l_")
@@ -467,6 +475,7 @@ pub(crate) fn classify_bone(name: &str) -> Option<(&'static str, char)> {
         'l'
     } else if n.contains("right")
         || glued('r')
+        || nali(["armar", "legr", "footr"])
         || toks.contains(&"r")
         || n.ends_with("_r")
         || n.starts_with("r_")
@@ -479,6 +488,8 @@ pub(crate) fn classify_bone(name: &str) -> Option<(&'static str, char)> {
         || n.contains("lowerarm")
         || n.contains("armlower")
         || n.contains("elbow")
+        || n.contains("armal_lower")
+        || n.contains("armar_lower")
     {
         "elbow"
     } else if n.contains("hand") || n.contains("wrist") {
@@ -887,7 +898,10 @@ fn check_animation_hygiene(anims: &[IrAnimSequence]) -> CheckItem {
 /// the planted stance foot during `RunF` and compare it to UT2004's `440 UU/s`
 /// pawn run speed. Catches frozen-foot loops ("moonwalking") and badly mistimed
 /// run playback rates.
-fn measure_planted_run_speed(rig: &Rig<'_>, seq: &IrAnimSequence) -> Option<(f32, usize)> {
+pub(crate) fn measure_planted_run_speed(
+    rig: &Rig<'_>,
+    seq: &IrAnimSequence,
+) -> Option<(f32, usize)> {
     let n = seq.num_frames.max(0) as usize;
     if n < 4 || seq.rate <= 0.001 {
         return None;
@@ -1340,6 +1354,23 @@ mod tests {
     use crate::ut2004_port::pose::Q_IDENTITY;
 
     #[test]
+    fn classify_bone_uc2_nali_primary_bones() {
+        assert_eq!(classify_bone("b_hips"), Some(("pelvis", 'c')));
+        assert_eq!(classify_bone("b_head"), Some(("head", 'c')));
+        assert_eq!(classify_bone("b_legL_lower"), Some(("knee", 'l')));
+        assert_eq!(classify_bone("b_legR_lower"), Some(("knee", 'r')));
+        assert_eq!(classify_bone("b_footL"), Some(("foot", 'l')));
+        assert_eq!(classify_bone("b_footR"), Some(("foot", 'r')));
+        assert_eq!(classify_bone("b_armAL_lower"), Some(("elbow", 'l')));
+        assert_eq!(classify_bone("b_armAR_lower"), Some(("elbow", 'r')));
+        assert_eq!(classify_bone("b_armAL_hand"), Some(("hand", 'l')));
+        assert_eq!(classify_bone("b_armAR_hand"), Some(("hand", 'r')));
+        assert_eq!(classify_bone("b_armBL_hand"), None);
+        assert_eq!(classify_bone("b_armBR_hand"), None);
+        assert_eq!(classify_bone("b_legL_upper"), None);
+    }
+
+    #[test]
     fn classify_side_glued_to_part() {
         assert_eq!(classify_bone("NeBan RHand"), Some(("hand", 'r')));
         assert_eq!(classify_bone("NeBan LForeArm"), Some(("elbow", 'l')));
@@ -1497,5 +1528,58 @@ mod tests {
         };
         let bad = check_foot_slide(&rig, &[frozen_seq], &rig, &[], &VerifyThresholds::default());
         assert_eq!(bad.status, CheckStatus::Fail, "{bad:?}");
+    }
+
+    #[test]
+    fn planted_run_speed_measures_backward_x_despite_lateral_sway() {
+        let mut mesh = IrSkeletalMesh::new("SwayTest");
+        for (name, parent, t) in [
+            ("Bip01", -1, [0.0, 0.0, 48.0]),
+            ("Bip01 L Foot", 0, [0.0, -8.0, -48.0]),
+            ("Bip01 R Foot", 0, [0.0, 8.0, -48.0]),
+        ] {
+            mesh.skeleton.bones.push(IrBone {
+                name: name.into(),
+                parent,
+                bind_translation: t,
+                bind_rotation: Q_IDENTITY,
+                bind_scale: [1.0; 3],
+            });
+        }
+        let rig = Rig::new(&mesh);
+        let rate = 20.0f32;
+        let frames = 8usize;
+        let times: Vec<f32> = (0..frames).map(|f| f as f32 / rate).collect();
+        // Left foot stays planted, travelling -22 UU/frame in X while
+        // swaying sideways in Y; right foot is held higher up.
+        let l: Vec<[f32; 3]> = (0..frames)
+            .map(|f| {
+                let y = -8.0 + if f % 2 == 0 { 4.0 } else { -4.0 };
+                [33.0 - 22.0 * f as f32, y, -48.0]
+            })
+            .collect();
+        let seq = IrAnimSequence {
+            name: "RunF".into(),
+            rate,
+            num_frames: frames as i32,
+            tracks: vec![
+                crate::ir::IrBoneTrack {
+                    bone: 1,
+                    times: times.clone(),
+                    translations: l,
+                    rotations: vec![Q_IDENTITY; frames],
+                },
+                crate::ir::IrBoneTrack {
+                    bone: 2,
+                    times,
+                    translations: vec![[0.0, 8.0, -30.0]; frames],
+                    rotations: vec![Q_IDENTITY; frames],
+                },
+            ],
+            notifies: vec![],
+        };
+        let (v, count) = measure_planted_run_speed(&rig, &seq).expect("speed");
+        assert!(count > 0);
+        assert!((v - 440.0).abs() < 1.0, "speed {v}");
     }
 }

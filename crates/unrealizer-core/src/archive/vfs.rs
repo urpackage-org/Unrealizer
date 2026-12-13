@@ -42,6 +42,9 @@ pub struct LoadedPackage {
     /// Zen packages only: see [`crate::package::zen::ZenPackage`].
     pub legacy_offset_delta: i64,
     pub zen: bool,
+    /// Per mesh slot, the material a level gives a mesh that names none of
+    /// its own (see `ue45::material::level_slot_materials`).
+    pub slot_materials: Vec<Option<(String, String)>>,
 }
 
 impl LoadedPackage {
@@ -62,6 +65,7 @@ impl LoadedPackage {
                 bulk,
                 legacy_offset_delta: z.legacy_offset_delta,
                 zen: true,
+                slot_materials: Vec::new(),
             });
         }
         let (package, data) = Package::open(path)?;
@@ -72,6 +76,7 @@ impl LoadedPackage {
             bulk,
             legacy_offset_delta: 0,
             zen: false,
+            slot_materials: Vec::new(),
         })
     }
 }
@@ -298,6 +303,40 @@ impl GameFiles {
             .collect()
     }
 
+    /// A package whose file was renamed with a suffix after it was saved
+    /// (`T_Head_D_2.uasset` still holding the object `T_Head_D` that other
+    /// packages import as `.../T_Head_D`): the file beside the missing path
+    /// that starts with its name and holds an export of that name.
+    fn load_renamed_package(&self, missing: &str) -> Option<LoadedPackage> {
+        let lower = missing.replace('\\', "/").to_ascii_lowercase();
+        let lower = lower.trim_start_matches('/');
+        let (stem, _) = lower.rsplit_once('.')?;
+        let (dir, name) = stem.rsplit_once('/')?;
+        let dir = dir.split_once('/').map_or(dir, |(_, rest)| rest);
+        let prefix = format!("{name}_");
+        let candidates: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(k, _)| {
+                k.rsplit_once('/').is_some_and(|(d, file)| {
+                    (d == dir || d.ends_with(&format!("/{dir}")))
+                        && file.starts_with(&prefix)
+                        && file.ends_with(".uasset")
+                })
+            })
+            .map(|(_, e)| e.path.clone())
+            .take(8)
+            .collect();
+        candidates.iter().find_map(|path| {
+            let lp = self.load_package(path).ok()?;
+            lp.package
+                .exports
+                .iter()
+                .any(|e| e.object_name.eq_ignore_ascii_case(name))
+                .then_some(lp)
+        })
+    }
+
     /// Loads `.uasset`/`.umap` (+ `.uexp`, `.ubulk`) or a zen package.
     pub fn load_package(&self, path: &str) -> Result<LoadedPackage> {
         let mut p = path.to_string();
@@ -310,10 +349,11 @@ impl GameFiles {
                 p.push_str(".umap");
             }
         }
-        let entry = self
-            .find(&p)
-            .ok_or_else(|| ParseError::Unsupported(format!("no package {path} in the archives")))?
-            .clone();
+        let Some(entry) = self.find(&p).cloned() else {
+            return self.load_renamed_package(&p).ok_or_else(|| {
+                ParseError::Unsupported(format!("no package {path} in the archives"))
+            });
+        };
         let stem = &entry.path[..entry.path.rfind('.').unwrap_or(entry.path.len())];
         let bulk = self
             .read(&format!("{stem}.ubulk"))
@@ -344,6 +384,7 @@ impl GameFiles {
                 bulk,
                 legacy_offset_delta: z.legacy_offset_delta,
                 zen: true,
+                slot_materials: Vec::new(),
             });
         }
         if let Ok(uexp) = self.read(&format!("{stem}.uexp")) {
@@ -357,6 +398,7 @@ impl GameFiles {
             bulk,
             legacy_offset_delta: 0,
             zen: false,
+            slot_materials: Vec::new(),
         })
     }
 

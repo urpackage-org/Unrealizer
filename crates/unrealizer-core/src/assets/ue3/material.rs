@@ -39,6 +39,8 @@ pub struct Ue3MaterialInfo {
     /// glow mask times this colour.
     pub emissive_color: Option<[f32; 3]>,
     pub parent_ref: Option<i32>,
+    /// Texture parameter overrides of a material instance: `(name, texture)`.
+    pub texture_params: Vec<(String, i32)>,
     pub is_instance: bool,
     pub has_blend_override: bool,
     pub has_two_sided_override: bool,
@@ -62,6 +64,7 @@ impl Default for Ue3MaterialInfo {
             base_color_tint: None,
             emissive_color: None,
             parent_ref: None,
+            texture_params: Vec::new(),
             is_instance: false,
             has_blend_override: false,
             has_two_sided_override: false,
@@ -247,6 +250,7 @@ pub fn read_material_info_single(
         info.normal_ref = pick_instance_param(pkg, &params, Channel::Normal);
         info.emissive_ref = pick_instance_param(pkg, &params, Channel::Emissive);
         info.opacity_ref = pick_instance_param(pkg, &params, Channel::Opacity);
+        info.texture_params = params;
     } else {
         let mut referenced = Vec::new();
         let mut has_diffuse_input = false;
@@ -277,20 +281,21 @@ pub fn read_material_info_single(
                 "DiffuseColor" => {
                     has_diffuse_input = true;
                     info.diffuse_ref = input_expression(pkg, payload)
-                        .and_then(|e| texture_in_expression(pkg, data, e, 1));
+                        .and_then(|e| channel_sample(pkg, data, e, Channel::Diffuse, 1));
                 }
                 "Normal" => {
                     info.normal_ref = input_expression(pkg, payload)
-                        .and_then(|e| texture_in_expression(pkg, data, e, 1));
+                        .and_then(|e| channel_sample(pkg, data, e, Channel::Normal, 1));
                 }
                 "EmissiveColor" => {
                     info.emissive_ref = input_expression(pkg, payload)
-                        .and_then(|e| texture_in_expression(pkg, data, e, 1));
+                        .and_then(|e| channel_sample(pkg, data, e, Channel::Emissive, 1));
                 }
                 "OpacityMask" | "Opacity" => {
                     if info.opacity_ref.is_none() {
                         info.opacity_ref = input_expression(pkg, payload)
-                            .and_then(|e| texture_in_expression(pkg, data, e, 1));
+                            .and_then(|e| channel_sample(pkg, data, e, Channel::Opacity, 1))
+                            .filter(|&t| !is_placeholder_texture(pkg, t));
                     }
                 }
                 "ReferencedTextures" => referenced = obj_array(pkg, payload),
@@ -334,11 +339,90 @@ pub fn read_material_info(pkg: &Package, data: &[u8], reference: i32) -> Option<
         next = parent.parent_ref;
         chain.push(parent);
     }
+    // Instance parameters the names did not place go where the base
+    // material's graph wires them.
+    if chain.len() > 1 && !chain[chain.len() - 1].is_instance {
+        let base = reference_of_base(&chain, reference);
+        for channel in [
+            Channel::Diffuse,
+            Channel::Normal,
+            Channel::Emissive,
+            Channel::Opacity,
+        ] {
+            let wired = channel_param_names(pkg, data, base, channel);
+            for info in chain.iter_mut().filter(|i| i.is_instance) {
+                let slot = match channel {
+                    Channel::Diffuse => &mut info.diffuse_ref,
+                    Channel::Normal => &mut info.normal_ref,
+                    Channel::Emissive => &mut info.emissive_ref,
+                    Channel::Opacity => &mut info.opacity_ref,
+                };
+                if slot.is_none() {
+                    *slot = pick_wired_param(&info.texture_params, &wired);
+                }
+            }
+        }
+    }
     let mut merged = chain.pop().expect("non-empty chain");
     while let Some(child) = chain.pop() {
         merged = child.with_parent(&merged);
     }
     Some(merged)
+}
+
+/// The base material's reference: the last `parent_ref` of the chain.
+fn reference_of_base(chain: &[Ue3MaterialInfo], reference: i32) -> i32 {
+    chain
+        .iter()
+        .rev()
+        .skip(1)
+        .find_map(|i| i.parent_ref)
+        .unwrap_or(reference)
+}
+
+/// Name of the texture parameter base material `reference` samples for
+/// `channel` (none when that sample is not a parameter).
+fn channel_param_names(
+    pkg: &Package,
+    data: &[u8],
+    reference: i32,
+    channel: Channel,
+) -> Vec<String> {
+    let Some(tags) = export_bytes(pkg, data, reference)
+        .and_then(|b| b.get(net_index_len(pkg)..))
+        .and_then(|b| tagged(pkg, b))
+    else {
+        return Vec::new();
+    };
+    let (mut seen, mut samples) = (Vec::new(), Vec::new());
+    for (tag, payload) in &tags {
+        if tag.name == channel.input() || (channel == Channel::Opacity && tag.name == "Opacity") {
+            if let Some(e) = input_expression(pkg, payload) {
+                samples_in_expression(pkg, data, e, 1, &mut seen, &mut samples);
+            }
+        }
+    }
+    // Only the sample the base material itself takes for the channel: an
+    // instance that overrides another parameter of the input (a colour mask)
+    // keeps the parent's skin.
+    let chosen = pick_channel_sample(&samples, channel, |t| channel.looks_like(pkg, t));
+    samples
+        .into_iter()
+        .find(|(_, tex)| Some(*tex) == chosen)
+        .map(|(name, _)| name)
+        .filter(|n| !n.is_empty())
+        .into_iter()
+        .collect()
+}
+
+/// The first instance parameter that is one of the `wired` parameter names.
+fn pick_wired_param(params: &[(String, i32)], wired: &[String]) -> Option<i32> {
+    wired.iter().find_map(|w| {
+        params
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(w))
+            .map(|(_, tex)| *tex)
+    })
 }
 
 /// Object reference of the diffuse texture of material `reference` (an
@@ -368,6 +452,18 @@ impl Channel {
             Channel::Normal => "Normal",
             Channel::Emissive => "EmissiveColor",
             Channel::Opacity => "OpacityMask",
+        }
+    }
+
+    /// Whether a texture parameter is named for this channel, in full or by
+    /// the one-letter texture suffix.
+    fn is_param_name(self, name: &str) -> bool {
+        let n = name.to_ascii_lowercase();
+        match self {
+            Channel::Diffuse => n == "d" || n.contains("diffuse"),
+            Channel::Normal => n == "n" || n.contains("normal"),
+            Channel::Emissive => n == "e" || n.contains("emissive"),
+            Channel::Opacity => n == "o" || n.contains("opacity"),
         }
     }
 
@@ -516,6 +612,10 @@ fn channel_ref(
         });
         return pick
             .map(|(_, tex)| *tex)
+            .or_else(|| {
+                let base = base_material(pkg, data, parent?, depth + 1)?;
+                pick_wired_param(&params, &channel_param_names(pkg, data, base, channel))
+            })
             .or_else(|| parent.and_then(|p| channel_ref(pkg, data, p, channel, depth + 1)));
     }
 
@@ -523,13 +623,13 @@ fn channel_ref(
     for (tag, payload) in &tags {
         if tag.name == channel.input() {
             if let Some(found) = input_expression(pkg, payload)
-                .and_then(|e| texture_in_expression(pkg, data, e, depth + 1))
+                .and_then(|e| channel_sample(pkg, data, e, channel, depth + 1))
             {
                 return Some(found);
             }
         } else if channel == Channel::Opacity && tag.name == "Opacity" {
             if let Some(found) = input_expression(pkg, payload)
-                .and_then(|e| texture_in_expression(pkg, data, e, depth + 1))
+                .and_then(|e| channel_sample(pkg, data, e, channel, depth + 1))
             {
                 return Some(found);
             }
@@ -547,26 +647,111 @@ fn channel_ref(
     }
 }
 
-/// Follow an expression graph to the first texture sample's `Texture`.
-fn texture_in_expression(pkg: &Package, data: &[u8], reference: i32, depth: usize) -> Option<i32> {
-    if depth > MAX_DEPTH || reference <= 0 {
+/// The `Material` at the end of the in-package parent chain of `reference`.
+fn base_material(pkg: &Package, data: &[u8], reference: i32, depth: usize) -> Option<i32> {
+    if depth > MAX_DEPTH {
         return None;
     }
-    let export = pkg.exports.get((reference - 1) as usize)?;
-    let class = export_class_name(pkg, export);
+    let export = pkg
+        .exports
+        .get(usize::try_from(reference).ok()?.checked_sub(1)?)?;
+    if export_class_name(pkg, export).eq_ignore_ascii_case("Material") {
+        return Some(reference);
+    }
     let bytes = export_bytes(pkg, data, reference)?;
     let tags = tagged(pkg, bytes.get(net_index_len(pkg)..)?)?;
+    let parent = tags
+        .iter()
+        .find(|(t, _)| t.name == "Parent")
+        .and_then(|(_, p)| object_value(pkg, p))?;
+    base_material(pkg, data, parent, depth + 1)
+}
+
+/// The texture an expression graph samples for `channel`: of every sample
+/// it reaches, the one named for the channel (by texture, or by a parameter
+/// called `Diffuse`/`D`, `Normal`/`N`, ...), else the first.
+fn channel_sample(
+    pkg: &Package,
+    data: &[u8],
+    reference: i32,
+    channel: Channel,
+    depth: usize,
+) -> Option<i32> {
+    let (mut seen, mut samples) = (Vec::new(), Vec::new());
+    samples_in_expression(pkg, data, reference, depth, &mut seen, &mut samples);
+    pick_channel_sample(&samples, channel, |t| channel.looks_like(pkg, t))
+}
+
+fn pick_channel_sample(
+    samples: &[(String, i32)],
+    channel: Channel,
+    looks_like: impl Fn(i32) -> bool,
+) -> Option<i32> {
+    samples
+        .iter()
+        .find(|(_, tex)| looks_like(*tex))
+        .or_else(|| samples.iter().find(|(name, _)| channel.is_param_name(name)))
+        .or_else(|| samples.first())
+        .map(|(_, tex)| *tex)
+}
+
+/// The engine's stand-in textures, the default of a parameter nobody set
+/// (cooked packages carry their own copy, so the name is all there is).
+fn is_placeholder_texture(pkg: &Package, reference: i32) -> bool {
+    let name = object_name(pkg, ObjectRef::from_raw(reference));
+    name.eq_ignore_ascii_case("WireframeTexture") || name.eq_ignore_ascii_case("DefaultTexture")
+}
+
+/// Every texture sample reachable from expression `reference`, in graph
+/// order: the sample's parameter name (empty for a plain sample) and texture.
+fn samples_in_expression(
+    pkg: &Package,
+    data: &[u8],
+    reference: i32,
+    depth: usize,
+    seen: &mut Vec<i32>,
+    out: &mut Vec<(String, i32)>,
+) {
+    if depth > MAX_DEPTH || reference <= 0 || seen.contains(&reference) {
+        return;
+    }
+    seen.push(reference);
+    let Some(export) = pkg.exports.get((reference - 1) as usize) else {
+        return;
+    };
+    let class = export_class_name(pkg, export);
+    let Some(tags) = export_bytes(pkg, data, reference)
+        .and_then(|b| b.get(net_index_len(pkg)..))
+        .and_then(|b| tagged(pkg, b))
+    else {
+        return;
+    };
     if class.starts_with("MaterialExpressionTextureSample") {
-        return tags
+        let texture = tags
             .iter()
             .find(|(t, _)| t.name == "Texture")
             .and_then(|(_, p)| object_value(pkg, p))
             .filter(|&t| t != 0);
+        if let Some(texture) = texture {
+            let name = tags
+                .iter()
+                .find(|(t, _)| t.name == "ParameterName")
+                .and_then(|(t, p)| {
+                    let mut r = PkgReader::new(p, pkg);
+                    props::read_fname_value(&mut r, pkg, t).ok()
+                })
+                .unwrap_or_default();
+            out.push((name, texture));
+        }
+        return;
     }
-    tags.iter()
+    for e in tags
+        .iter()
         .filter(|(t, _)| t.is_type("StructProperty"))
         .filter_map(|(_, p)| input_expression(pkg, p))
-        .find_map(|e| texture_in_expression(pkg, data, e, depth + 1))
+    {
+        samples_in_expression(pkg, data, e, depth + 1, seen, out);
+    }
 }
 
 /// The `Expression` object of a tagged `*MaterialInput`/`ExpressionInput`.
@@ -803,6 +988,42 @@ mod tests {
         buf.extend_from_slice(&size.to_le_bytes());
         buf.extend_from_slice(&0i32.to_le_bytes()); // array_index
         buf.extend_from_slice(extra);
+    }
+
+    #[test]
+    fn channel_sample_prefers_the_one_named_for_the_channel() {
+        let samples = vec![("C".to_string(), 7), ("D".to_string(), 8)];
+        // Neither texture is named like a diffuse map: the parameter name decides.
+        assert_eq!(
+            pick_channel_sample(&samples, Channel::Diffuse, |_| false),
+            Some(8)
+        );
+        // A texture named for the channel wins over parameter names.
+        assert_eq!(
+            pick_channel_sample(&samples, Channel::Diffuse, |t| t == 7),
+            Some(7)
+        );
+        // Nothing to go by: graph order.
+        assert_eq!(
+            pick_channel_sample(&samples, Channel::Normal, |_| false),
+            Some(7)
+        );
+        assert_eq!(pick_channel_sample(&[], Channel::Normal, |_| true), None);
+    }
+
+    #[test]
+    fn instance_parameter_follows_the_base_material_wiring() {
+        let params = vec![
+            ("C".to_string(), 7),
+            ("D".to_string(), 8),
+            ("N".to_string(), 9),
+        ];
+        // The base material's normal input samples parameter "N".
+        assert_eq!(pick_wired_param(&params, &["n".to_string()]), Some(9));
+        // Graph order wins when several parameters feed one input.
+        let wired = ["Missing".to_string(), "D".to_string(), "C".to_string()];
+        assert_eq!(pick_wired_param(&params, &wired), Some(8));
+        assert_eq!(pick_wired_param(&params, &[]), None);
     }
 
     #[test]

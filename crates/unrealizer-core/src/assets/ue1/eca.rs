@@ -156,6 +156,59 @@ fn read_skin(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Skin> {
     })
 }
 
+/// True when bone `index` names itself or a later bone as its parent. The
+/// skeletons are stored parent first, so such a link is damage: some skins
+/// hold `index + 1` for a few bones (a loop with the real child).
+fn has_forward_parent(index: usize, bone: &RawBone) -> bool {
+    index > 0 && usize::try_from(bone.parent).is_ok_and(|p| p >= index)
+}
+
+/// Replace forward parent links in `bones` with the links of `other`, a
+/// skeleton with the same bones in the same order. Returns true when none
+/// is left.
+fn adopt_parents(bones: &mut [RawBone], other: &[RawBone]) -> bool {
+    let same =
+        other.len() == bones.len() && other.iter().zip(&*bones).all(|(a, b)| a.name == b.name);
+    let mut clean = true;
+    for (i, bone) in bones.iter_mut().enumerate() {
+        if !has_forward_parent(i, bone) {
+            continue;
+        }
+        if same && !has_forward_parent(i, &other[i]) {
+            bone.parent = other[i].parent;
+        } else {
+            clean = false;
+        }
+    }
+    clean
+}
+
+/// Mend damaged parent links from the other skins of the package: its lower
+/// LODs and sibling bodies share the skeleton and hold the right links.
+fn repair_parents(bones: &mut [RawBone], pkg: &Package, data: &[u8]) {
+    if !bones
+        .iter()
+        .enumerate()
+        .any(|(i, b)| has_forward_parent(i, b))
+    {
+        return;
+    }
+    for export in &pkg.exports {
+        if !export_class_name(pkg, export).eq_ignore_ascii_case(SKIN_CLASS) {
+            continue;
+        }
+        let other = export_reader(pkg, export, data).and_then(|mut r| {
+            skip_property_list(&mut r, pkg)?;
+            r.read_i32()?;
+            r.read_i32()?;
+            read_bones(&mut r, pkg)
+        });
+        if other.is_ok_and(|other| adopt_parents(bones, &other)) {
+            return;
+        }
+    }
+}
+
 /// Triangles of one section: a list, or a strip whose odd triangles swap
 /// their first two corners (degenerate joins dropped). Stored order already
 /// winds front faces the way IR expects.
@@ -331,7 +384,8 @@ pub fn read_character_named(
             offset: 0,
             message: format!("{} names no ecaSkin in this package", export.object_name),
         })?;
-    let skin = read_skin(&mut export_reader(pkg, skin_export, data)?, pkg)?;
+    let mut skin = read_skin(&mut export_reader(pkg, skin_export, data)?, pkg)?;
+    repair_parents(&mut skin.bones, pkg, data);
     let mut mesh = build_mesh(&export.object_name, &skin);
     mesh.legacy_placement = Some(info.placement);
 
@@ -487,6 +541,50 @@ mod tests {
     }
 
     #[test]
+    fn forward_parent_links_are_mended_from_a_twin_skeleton() {
+        let bone = |name: &str, parent: i16| RawBone {
+            name: name.into(),
+            flags: 0,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            position: [0.0; 3],
+            parent,
+            key_offset: 0,
+        };
+        let parents = |b: &[RawBone]| b.iter().map(|b| b.parent).collect::<Vec<_>>();
+        let good = [
+            bone("Root", 0),
+            bone("Hip", 0),
+            bone("Spine", 1),
+            bone("Leg", 1),
+        ];
+        // Hip names Spine (index + 1) as its parent: a loop.
+        let mut bones = [
+            bone("Root", 0),
+            bone("Hip", 2),
+            bone("Spine", 1),
+            bone("Leg", 1),
+        ];
+        // A different skeleton is no source, nor is one with the same damage.
+        let other = [
+            bone("Root", 0),
+            bone("Hip", 0),
+            bone("Back", 1),
+            bone("Leg", 1),
+        ];
+        assert!(!adopt_parents(&mut bones, &other));
+        let damaged = [
+            bone("Root", 0),
+            bone("Hip", 2),
+            bone("Spine", 1),
+            bone("Leg", 1),
+        ];
+        assert!(!adopt_parents(&mut bones, &damaged));
+        assert_eq!(parents(&bones), [0, 2, 1, 1]);
+        assert!(adopt_parents(&mut bones, &good));
+        assert_eq!(parents(&bones), [0, 0, 1, 1]);
+    }
+
+    #[test]
     fn skin_names_follow_the_player_classes() {
         assert_eq!(default_skin_name("mBotD", 0).as_deref(), Some("BotDBodyA"));
         assert_eq!(
@@ -521,6 +619,10 @@ mod tests {
             let mesh = &c.mesh;
             assert!(mesh.indices.len() > 300, "{name}");
             assert_eq!(c.skeleton.bones[0].name, "Bip01", "{name}");
+            // Parent first, with one root: damaged links are mended.
+            for (i, b) in c.skeleton.bones.iter().enumerate().skip(1) {
+                assert!((0..i as i32).contains(&b.parent), "{name} bone {i}");
+            }
             assert!(c.skeleton.bone_index("Bip01 Head").is_some(), "{name}");
             assert!(
                 mesh.vertices.iter().all(|v| !v.influences.is_empty()),

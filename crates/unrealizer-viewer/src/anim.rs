@@ -38,6 +38,139 @@ pub struct ViewAnimation {
     pub duration: f32,
     pub frame_count: i32,
     tracks: Vec<Option<Track>>,
+    /// A vertex-animation sequence (UE1 meshes): a run of mesh frames
+    /// instead of bone tracks.
+    morph: Option<MorphRun>,
+}
+
+/// The mesh frames one vertex-animation sequence plays.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MorphRun {
+    start_frame: usize,
+    num_frames: usize,
+    /// Frames per second.
+    rate: f32,
+}
+
+/// Playback rate for a vertex-animation sequence that stores none.
+const DEFAULT_MORPH_RATE: f32 = 15.0;
+
+/// Every frame of a vertex-animated mesh, and what is needed to rebuild
+/// smooth normals for a frame.
+#[derive(Debug, Clone, PartialEq)]
+struct MorphFrames {
+    /// `deltas[f - 1]` moves the bind frame to mesh frame `f`.
+    deltas: Vec<Vec<[f32; 3]>>,
+    indices: Vec<u32>,
+    /// Per render vertex: its group of vertices that share a bind position
+    /// (and so one smooth normal).
+    weld: Vec<u32>,
+    /// Whether a triangle's outward normal is `(c - a) x (b - a)`.
+    flipped: bool,
+}
+
+impl MorphFrames {
+    fn from_ir(mesh: &IrSkeletalMesh) -> Self {
+        // A reader that leaves the default normal gets flat shading from
+        // `ViewMesh::repair_normals`; keep a posed frame looking the same.
+        let flat = mesh.vertices.iter().all(|v| v.normal == [0.0, 0.0, 1.0]);
+        let mut groups: std::collections::HashMap<[u32; 3], u32> = Default::default();
+        let weld: Vec<u32> = mesh
+            .vertices
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let next = groups.len() as u32;
+                let key = if flat {
+                    [i as u32, 0, 0]
+                } else {
+                    v.position.map(f32::to_bits)
+                };
+                *groups.entry(key).or_insert(next)
+            })
+            .collect();
+        // Match the winding to the reader's own bind-frame normals.
+        let mut agreement = 0.0f32;
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            let [a, b, c] = (*tri).map(|i| mesh.vertices.get(i as usize));
+            if let (Some(a), Some(b), Some(c)) = (a, b, c) {
+                let (pa, pb, pc) = (
+                    Vec3::from(a.position),
+                    Vec3::from(b.position),
+                    Vec3::from(c.position),
+                );
+                agreement += (pb - pa).cross(pc - pa).dot(Vec3::from(a.normal));
+            }
+        }
+        MorphFrames {
+            deltas: mesh
+                .morph_targets
+                .iter()
+                .map(|t| t.position_deltas.clone())
+                .collect(),
+            indices: mesh.indices.clone(),
+            weld,
+            flipped: !flat && agreement < 0.0,
+        }
+    }
+
+    /// The bind frame moved to `run` at `time` seconds, blending the two
+    /// nearest frames; holds the last frame after the end.
+    fn pose(
+        &self,
+        run: MorphRun,
+        time: f32,
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+    ) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
+        let last = run.num_frames.saturating_sub(1) as f32;
+        let at = (time * run.rate).clamp(0.0, last);
+        let first = at.floor() as usize;
+        let blend = at - first as f32;
+        let frame = |f: usize| {
+            (run.start_frame + f.min(last as usize))
+                .checked_sub(1)
+                .and_then(|i| self.deltas.get(i))
+        };
+        let (from, to) = (frame(first), frame(first + 1));
+        let delta = |frame: Option<&Vec<[f32; 3]>>, i: usize| {
+            frame
+                .and_then(|d| d.get(i))
+                .map_or(Vec3::ZERO, |d| Vec3::from(*d))
+        };
+        let out_p: Vec<[f32; 3]> = positions
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (Vec3::from(*p) + delta(from, i).lerp(delta(to, i), blend)).to_array())
+            .collect();
+
+        let mut acc = vec![Vec3::ZERO; self.weld.iter().max().map_or(0, |m| *m as usize + 1)];
+        for tri in self.indices.as_chunks::<3>().0 {
+            let [a, b, c] = (*tri).map(|i| i as usize);
+            if a.max(b).max(c) >= out_p.len().min(self.weld.len()) {
+                continue;
+            }
+            let (pa, pb, pc) = (
+                Vec3::from(out_p[a]),
+                Vec3::from(out_p[b]),
+                Vec3::from(out_p[c]),
+            );
+            let n = (pb - pa).cross(pc - pa) * if self.flipped { -1.0 } else { 1.0 };
+            for v in [a, b, c] {
+                acc[self.weld[v] as usize] += n;
+            }
+        }
+        let out_n = (0..out_p.len())
+            .map(|i| {
+                let bind = Vec3::from(normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]));
+                self.weld
+                    .get(i)
+                    .map_or(bind, |g| acc[*g as usize].normalize_or(bind))
+                    .to_array()
+            })
+            .collect();
+        (out_p, out_n)
+    }
 }
 
 /// Everything needed to pose and skin a mesh.
@@ -49,6 +182,9 @@ pub struct Skin {
     /// Per vertex: up to 8 `(bone, weight)` pairs.
     influences: Vec<Vec<(usize, f32)>>,
     pub animations: Vec<ViewAnimation>,
+    /// Vertex-animation frames (UE1 meshes), played by the animations that
+    /// carry a frame run.
+    morph: Option<MorphFrames>,
     /// True when bind/inverse-bind/animations live in glTF meters/Y-up space.
     gltf_space: bool,
     /// Model-space placement put in front of the skeleton (UE2 `RotOrigin`
@@ -132,6 +268,7 @@ impl Skin {
                 })
                 .collect(),
             animations: Vec::new(),
+            morph: None,
             gltf_space: false,
             base: Mat4::IDENTITY,
             game_scale: mesh
@@ -150,6 +287,34 @@ impl Skin {
             .filter(|a| !a.tracks.is_empty())
             .map(|a| ViewAnimation::from_ir(a, n))
             .collect();
+        // UE1 vertex animation: each named sequence plays a run of frames.
+        let frames = mesh.morph_targets.len() + 1;
+        let sequences = mesh
+            .morph_sequences
+            .iter()
+            .filter(|s| s.num_frames > 0 && (s.start_frame + s.num_frames) as usize <= frames)
+            .map(|s| {
+                let rate = if s.rate.is_finite() && s.rate > 0.0 {
+                    s.rate
+                } else {
+                    DEFAULT_MORPH_RATE
+                };
+                ViewAnimation {
+                    name: s.name.clone(),
+                    duration: (s.num_frames as f32 / rate).max(1.0 / 30.0),
+                    frame_count: s.num_frames as i32,
+                    tracks: Vec::new(),
+                    morph: Some(MorphRun {
+                        start_frame: s.start_frame as usize,
+                        num_frames: s.num_frames as usize,
+                        rate,
+                    }),
+                }
+            });
+        skin.animations.extend(sequences);
+        if skin.animations.iter().any(|a| a.morph.is_some()) {
+            skin.morph = Some(MorphFrames::from_ir(mesh));
+        }
         Some(skin)
     }
 
@@ -182,6 +347,7 @@ impl Skin {
             inverse_bind,
             influences,
             animations,
+            morph: None,
             gltf_space: true,
             base: Mat4::IDENTITY,
             game_scale: 1.0,
@@ -278,6 +444,16 @@ impl Skin {
         positions: &[[f32; 3]],
         normals: &[[f32; 3]],
     ) -> (Pose, Vec<Mat4>) {
+        // Vertex animation replaces the bind frame; the one root bone then
+        // skins it unchanged. The topmost such layer wins (frames do not mix).
+        let morphed = self.morph.as_ref().and_then(|frames| {
+            let layer = layers.iter().rev().find(|l| l.weight > 0.0)?;
+            Some(frames.pose(layer.anim.morph?, layer.time, positions, normals))
+        });
+        let (positions, normals) = match &morphed {
+            Some((p, n)) => (p.as_slice(), n.as_slice()),
+            None => (positions, normals),
+        };
         let mut locals: Vec<(Vec3, Quat, Vec3)> = self.bind_local.clone();
         for layer in layers {
             let w = layer.weight.clamp(0.0, 1.0);
@@ -430,6 +606,7 @@ impl ViewAnimation {
             duration: duration.max(1.0 / 30.0),
             frame_count: seq.num_frames,
             tracks,
+            morph: None,
         }
     }
 
@@ -462,6 +639,7 @@ impl ViewAnimation {
             duration: duration.max(1.0 / 30.0),
             frame_count: 0,
             tracks,
+            morph: None,
         }
     }
 }
@@ -738,6 +916,66 @@ mod tests {
         mesh.add_vertex(v);
         mesh.skeleton = sk.clone();
         (mesh, sk)
+    }
+
+    #[test]
+    fn vertex_animation_sequences_play_as_animations() {
+        use unrealizer_core::ir::{IrMorphSequence, IrMorphTarget};
+        // One triangle in the XY plane on a root bone; frame 1 lifts it by 4,
+        // frame 2 stands it up in the XZ plane.
+        let mut sk = IrSkeleton::new();
+        sk.add_bone(IrBone::new("root", -1));
+        let mut mesh = IrSkeletalMesh::new("m");
+        let bind = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        for p in bind {
+            let mut v = IrVertex::new(p, [0.0, 0.0]);
+            v.normal = [0.0, 0.0, -1.0];
+            v.influences.push(IrInfluence {
+                bone: 0,
+                weight: 1.0,
+            });
+            mesh.add_vertex(v);
+        }
+        mesh.indices = vec![0, 1, 2];
+        mesh.skeleton = sk.clone();
+        let mut up = IrMorphTarget::new("frame_1");
+        up.position_deltas = vec![[0.0, 0.0, 4.0]; 3];
+        let mut stand = IrMorphTarget::new("frame_2");
+        stand.position_deltas = vec![[0.0; 3], [0.0; 3], [0.0, -1.0, 1.0]];
+        mesh.morph_targets = vec![up, stand];
+        let seq = |name: &str, start_frame, num_frames, rate| IrMorphSequence {
+            name: name.into(),
+            start_frame,
+            num_frames,
+            rate,
+        };
+        mesh.morph_sequences = vec![
+            seq("All", 0, 3, 10.0),
+            seq("Stand", 2, 1, 0.0),
+            seq("Past", 2, 5, 10.0),
+        ];
+
+        let skin = Skin::from_ir(&mesh, &sk, &[]).unwrap();
+        // The run past the last frame is dropped.
+        let names: Vec<&str> = skin.animations.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["All", "Stand"]);
+        assert!((skin.animations[0].duration - 0.3).abs() < 1e-6);
+        assert_eq!(skin.animations[0].frame_count, 3);
+
+        let normals = [[0.0, 0.0, -1.0]; 3];
+        let z = |pose: &Pose| pose.positions.iter().map(|p| p[2]).collect::<Vec<_>>();
+        // Halfway between frame 0 and frame 1.
+        let half = skin.pose(&skin.animations[0], 0.05, &bind, &normals);
+        assert!(z(&half).iter().all(|z| (z - 2.0).abs() < 1e-4));
+        // The winding follows the bind normals, so a lifted frame keeps them.
+        assert!(half.normals.iter().all(|n| n[2] < -0.99));
+        // Past the end holds the last frame; its normal is rebuilt.
+        let end = skin.pose(&skin.animations[0], 9.0, &bind, &normals);
+        assert!((Vec3::from(end.positions[2]) - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-4);
+        assert!(end.normals.iter().all(|n| n[1] > 0.99));
+        // A one-frame sequence shows its frame at any time.
+        let still = skin.pose(&skin.animations[1], 0.0, &bind, &normals);
+        assert_eq!(still.positions, end.positions);
     }
 
     #[test]

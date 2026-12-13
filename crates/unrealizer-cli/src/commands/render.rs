@@ -283,20 +283,68 @@ fn load_ue45_game_mesh(
     input: &Path,
     asset: Option<&str>,
 ) -> anyhow::Result<unrealizer_viewer::ViewMesh> {
+    load_ue45_mesh_with_anim(input, asset, None)
+}
+
+/// A UE4/UE5 mesh (from `--game` archives or a loose file) with the
+/// `AnimSequence` package `anim` baked onto its skeleton.
+fn load_ue45_mesh_with_anim(
+    input: &Path,
+    asset: Option<&str>,
+    anim: Option<&Path>,
+) -> anyhow::Result<unrealizer_viewer::ViewMesh> {
     let lp = super::ue45::load(input)?;
+    let content_root = super::ue45::content_root_for(input);
     let entry = asset.map(|name| loaders::PackageEntry {
         name: name.to_string(),
         class: String::new(),
     });
-    loaders::load_ue45_loaded(
+    let mut failed = None;
+    let mut anims = |skeleton: &unrealizer_core::ir::IrSkeleton| {
+        let Some(anim) = anim else {
+            return Vec::new();
+        };
+        super::ue45::load_anims_for_mesh(&[anim.to_path_buf()], skeleton, content_root.as_deref())
+            .unwrap_or_else(|e| {
+                failed = Some(e);
+                Vec::new()
+            })
+    };
+    let view = loaders::load_ue45_loaded_animated(
         &lp,
         entry.as_ref(),
         format!("UE4/5 · {}", input.display()),
         |rel| {
-            super::ue45::load_relative(rel, None)
+            super::ue45::load_relative(rel, content_root.as_deref())
                 .map_err(|e| unrealizer_core::ParseError::Unsupported(format!("{e:#}")))
         },
-    )
+        &mut anims,
+    )?;
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(view),
+    }
+}
+
+/// `--anim` for a UE4/UE5 subject may name an `AnimSequence` package (a file,
+/// or a path inside the `--game` archives) instead of a loaded animation:
+/// the subject is then reloaded with it.
+fn ue45_anim_package(
+    input: &Path,
+    asset: Option<&str>,
+    subject: &unrealizer_viewer::ViewMesh,
+    anim: &str,
+) -> Option<anyhow::Result<unrealizer_viewer::ViewMesh>> {
+    let loaded = subject.skin.as_ref().is_some_and(|s| {
+        s.animations
+            .iter()
+            .any(|a| a.name.eq_ignore_ascii_case(anim))
+    });
+    let is_package = super::ue45::using_game()
+        || Path::new(anim)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("uasset"));
+    (!loaded && is_package).then(|| load_ue45_mesh_with_anim(input, asset, Some(Path::new(anim))))
 }
 
 pub(crate) fn load_subject(
@@ -311,6 +359,18 @@ pub(crate) fn load_subject(
         let entry = asset.map(|name| loaders::PackageEntry {
             name: name.to_string(),
             class: "GemBlueprint".into(),
+        });
+        return loaders::load(input, entry.as_ref());
+    }
+    // An import script names its meshes itself (and may run other scripts).
+    if input
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mac"))
+    {
+        let entry = asset.map(|name| loaders::PackageEntry {
+            name: name.to_string(),
+            class: "Mesh".into(),
         });
         return loaders::load(input, entry.as_ref());
     }
@@ -367,7 +427,26 @@ pub fn run(args: &RenderArgs) -> anyhow::Result<()> {
             subject.name
         );
     }
-    scene.set_single(subject);
+    let mut settings = settings;
+    if let Some(anim) = settings.pose.animation.clone() {
+        if let Some(reloaded) =
+            ue45_anim_package(&args.input, args.asset.as_deref(), &subject, &anim)
+        {
+            let reloaded = reloaded?;
+            // The animation is named after its package.
+            settings.pose.animation = reloaded
+                .skin
+                .as_ref()
+                .and_then(|s| s.animations.first())
+                .map(|a| a.name.clone())
+                .or(Some(anim));
+            scene.set_single(reloaded);
+        } else {
+            scene.set_single(subject);
+        }
+    } else {
+        scene.set_single(subject);
+    }
     if let Some(anim) = photo::apply_pose(&mut scene, &settings.pose)? {
         eprintln!("Posed from {anim}");
     }

@@ -309,6 +309,7 @@ More Unreal Engine character packs, trailers, and WIPs from **urPackage**:
 - **Epic Developer Community:** [dev.epicgames.com/community/profile/2zz21/jfishh](https://dev.epicgames.com/community/profile/2zz21/jfishh)
 - **Epic Forums (Unrealizer):** [forums.unrealengine.com](https://forums.unrealengine.com/t/unrealizer-free-open-source-tool-to-bring-classic-ut-assets-into-ue5-as-gltf/2879313)
 - **GitHub & Mod Hub:** [github.com/urpackage](https://github.com/urpackage) · [urpackage.net](https://urpackage.net/)
+- **Bugs in a character pack (not Unrealizer):** [known issues](https://urpackage.net/known-issues.html) · [report a bug](https://github.com/urpackage-org/mod-packs-issues/issues/new/choose)
 
 urPackage is made by Jared Fisher (jf1shh). Contact: [urpackage@gmail.com](mailto:urpackage@gmail.com).
 

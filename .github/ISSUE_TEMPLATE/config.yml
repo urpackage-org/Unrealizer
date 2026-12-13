@@ -6,3 +6,6 @@ contact_links:
   - name: Questions, Game Requests, and Ideas
     url: https://github.com/urpackage-org/Unrealizer/discussions
     about: Ask how something works or suggest a new game or feature.
+  - name: Bug in a urPackage character pack (not Unrealizer)
+    url: https://github.com/urpackage-org/mod-packs-issues/issues/new/choose
+    about: UT2004 and UT3 character pack bugs go to the mod pack tracker. Known issues are listed at urpackage.net/known-issues.html.

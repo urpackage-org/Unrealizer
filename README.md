@@ -244,6 +244,10 @@ Everything is still in testing. Here is how much testing each part has had:
 | Movie mode | New, in testing | A few sample scenes. |
 | Map builder, UnrealScript, 3D printing, batch, Blender add-on, MCP server | In testing | Automated tests on sample files. |
 
+## Roadmap
+
+[ROADMAP.md](ROADMAP.md) lists what's being worked on now, next and later. Vote for what you want by upvoting it in [Discussions > Ideas](https://github.com/urpackage-org/Unrealizer/discussions/categories/ideas?discussions_q=category%3AIdeas+sort%3Atop).
+
 ## Install
 
 Prebuilt downloads are on the [Releases](https://github.com/urpackage-org/Unrealizer/releases) page:

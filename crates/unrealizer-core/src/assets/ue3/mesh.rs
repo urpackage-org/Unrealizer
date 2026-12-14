@@ -10,9 +10,9 @@
 //! `RotOrigin`, `RefSkeleton`, `SkeletalDepth`, then `LODModels`.
 //!
 //! Geometry is materialized from LOD 0's GPU skin vertex buffer
-//! (`FGPUVert3Half` / `FGPUVert3Float`) plus the 16-bit index buffer and
-//! `FSkelMeshSection3` runs. Covers package versions 493..806 (UT3 is 512,
-//! UDK 2009-2011 is 648..868 but index buffers switch layout at 806).
+//! (`FGPUVert3Half` / `FGPUVert3Float`) plus the index buffer (`uint16` below
+//! 806, `FMultisizeIndexContainer` from 806) and `FSkelMeshSection3` runs.
+//! Covers package versions 493..=868 (UT3 is 512, UDK 2009-2015 is 648..=868).
 
 use std::collections::HashMap;
 

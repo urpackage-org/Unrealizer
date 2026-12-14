@@ -15,7 +15,10 @@ Current status of the ICM development stages. Every push and PR runs
   - **UE5 `USoundWave` streamed chunks & codecs (`assets/sound.rs`, `assets/ue45/sound.rs`, `codecs/audio.rs`, `ir/sound.rs`, CLI/MCP/Viewer)**: `ESoundWaveFlag`, `PlatformCuePoints`, `FStreamedAudioChunk` `SeekOffsetInAudioFrames` / `"SEEK"` stripping, `UEOPUS` Ogg Opus wrapping, `BINKA`/`RADA`/`ADPCM` support.
   - **4-tier E2E test harness (`scripts/e2e/`, `scripts/tests/test_e2e_tiers.py`)**: Added offline-tested 4-tier E2E suite (`catalog_cases.py`, `fixtures.py`, `tier1_features.py`..`tier4_workloads.py`, `run_tiers.py`).
 - **Verification & Review**: Independent Claude `sonnet` reviews passed across IoStore, Textures, Sound, ACL, Skeletal, and Static/Nanite (catching and fixing a crafted Nanite duplicate-page/dependency DoS in `nanite.rs`); `cargo test --workspace --locked`, `blender/tests` (13 OK), and `scripts/tests` (52 OK) pass cleanly.
-- **Public PR / Release / Canon Sync**: Pending final public sync and Canon record in next step.
+- **Released `v0.3.27` & Canon Sync**:
+  - Public PR: `urpackage-org/Unrealizer#145` (`5eb5f4c`), all 5 CI/Security checks green on Ubuntu + Windows (`CI #49212495500`, `Security #49212495505`).
+  - Tag & Assets: `v0.3.27` published with all 4 release artifacts (`SHA256SUMS.txt`, Linux tar.gz, Windows zip, Windows setup exe) at `https://github.com/urpackage-org/Unrealizer/releases/tag/v0.3.27` (`release.yml` `#49212988303`).
+  - Nexus `unreal_canon` sync: `docs/findings.md` reviewed by Claude `opus` (`submit-with-note`, applied inline), written to `.canon_sync/v0327-write` (`sha256 627e3882`), `formats` probes `#1`/`#1` (`ask_canon.sh` IoStore `#1` `d=0.473`, Nanite below wider multi-tier UC2 hits).
 - **Queued for next session**: Remaining UE3/UDK gaps (external `.tfc` ancestor discovery, `v806`/`v868`/sounds catalog refresh), UE1/UE2 console extras (Dreamcast `.DAT`/PVRT, PS2 `.lin` textures, UC1 `.lin`/XACT, UC2 `.xpr`/XACT), and full UE1–UE5 glTF/FBX/Viewer/Print/Blender/MCP parity sweep.
 
 ## 100% Cross-Game Port Parity & Viewer UI Scale Fix (`v0.3.26`, 2026-12-13)

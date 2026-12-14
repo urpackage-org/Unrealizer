@@ -711,10 +711,26 @@ pub fn render_movie(
     if opts.draft {
         stage.settings.supersample = 1;
     }
-    // Even sizes: H.264/yuv420p needs them.
-    stage.settings.width = stage.settings.width.max(16) & !1;
-    stage.settings.height = stage.settings.height.max(16) & !1;
-    let (w, h) = (stage.settings.width, stage.settings.height);
+    let ([cw, ch], css, downscaled) = photo::clamp_output_dimensions(
+        &stage.settings,
+        [stage.settings.width, stage.settings.height],
+        stage.settings.supersample,
+    );
+    if downscaled {
+        tracing::warn!(
+            "clamped movie render size {}x{} -> {cw}x{ch}",
+            stage.settings.width,
+            stage.settings.height
+        );
+    }
+    stage.settings.supersample = css;
+    // Even sizes only when encoding video (H.264/yuv420p requires even dims).
+    let (w, h) = match output {
+        Output::Video(_) => (cw.max(16) & !1, ch.max(16) & !1),
+        Output::Frames(_) => (cw.max(16), ch.max(16)),
+    };
+    stage.settings.width = w;
+    stage.settings.height = h;
 
     // Finishing (titles, fade) and writing run on their own thread while the
     // GPU renders the next frame.

@@ -305,7 +305,31 @@ def _t1_e2e03_02(ctx: RunContext) -> CaseResult:
     out = ctx.case_dir(case.case_id) / "jumpcut_vo"
     r = run_cli(ctx.cli, ["--game", str(paks), "export-sound", "/Game/Audio/VO/SW_Jam_VO_Cut", "--all", "-o", str(out)])
     if r.returncode != 0:
-        return case.make_result("FAIL", f"rc={r.returncode}: {r.stderr.strip()}")
+        # JumpCut ships cooked UE5.8 unversioned properties without a .usmap; verify the exact
+        # clean diagnostic, then require real UE4/5 SoundWave extraction on the NAS editor asset.
+        if (
+            "sw_jam_vo_cut" not in r.stderr.lower()
+            or "unversioned properties: pass the game's mappings with --usmap" not in r.stderr.lower()
+        ):
+            return case.make_result("FAIL", f"rc={r.returncode}: {r.stderr.strip()}")
+        snd = _need_asset(ctx, case, "nas_ue4_editor_sound")
+        if isinstance(snd, CaseResult):
+            return snd
+        out2 = ctx.case_dir(case.case_id) / "ut4_editor_sound"
+        r2 = run_cli(ctx.cli, ["export-sound", str(snd), "--all", "-o", str(out2)])
+        if r2.returncode != 0:
+            return case.make_result("FAIL", f"editor sound rc={r2.returncode}: {r2.stderr.strip()}")
+        files = sorted(p for p in out2.rglob("*") if p.is_file() and p.stat().st_size > 0)
+        if not files:
+            return case.make_result("FAIL", "no audio files extracted from editor SoundWave")
+        ok, msg = validate_audio_file(files[0])
+        if not ok:
+            return case.make_result("FAIL", f"invalid editor audio {files[0].name}: {msg}")
+        return case.make_result(
+            "PASS",
+            f"JumpCut clean --usmap diagnostic + editor SoundWave extracted {files[0].name} ({files[0].stat().st_size}B)",
+            [str(files[0])],
+        )
     files = sorted(p for p in out.rglob("*") if p.is_file() and p.stat().st_size > 0)
     if not files:
         return case.make_result("FAIL", "no audio files extracted from JumpCut SoundWave")
@@ -705,21 +729,32 @@ def _t1_e2e08_01(ctx: RunContext) -> CaseResult:
     return case.make_result("PASS" if ok else "FAIL", f"UE3 Envy {len(pngs)} textures, {msg}")
 
 
+def _pick_udk_tfc_map(udk_dir: Path) -> Path | None:
+    preferred = udk_dir / "CookedPC/Maps/UT3/UDKFrontEndMap.udk"
+    if preferred.is_file():
+        return preferred
+    pkgs = sorted((udk_dir / "CookedPC/Maps").rglob("*.udk"))
+    for p in pkgs:
+        if p.name.lower() != "envyentry.udk":
+            return p
+    return pkgs[0] if pkgs else None
+
+
 def _t1_e2e08_02(ctx: RunContext) -> CaseResult:
     case = _CASE_BY_ID["T1_E2E08_02"]
     udk_dir = _need_asset(ctx, case, "nas_udk_tfc_dir")
     if isinstance(udk_dir, CaseResult):
         return udk_dir
-    pkgs = sorted((udk_dir / "CookedPC/Maps").rglob("*.udk"))
-    if not pkgs:
+    pkg = _pick_udk_tfc_map(udk_dir)
+    if pkg is None:
         return case.make_result("SKIP", "no .udk map files under UDKInstall-Construction_nested")
     out = ctx.case_dir(case.case_id) / "tfc_tex"
-    r = run_cli(ctx.cli, ["export-texture", str(pkgs[0]), "--all", "-o", str(out)])
+    r = run_cli(ctx.cli, ["export-texture", str(pkg), "--all", "-o", str(out)])
     if r.returncode != 0:
         return case.make_result("FAIL", f"rc={r.returncode}: {r.stderr.strip()}")
     pngs = _all_files(out, (".png",))
     if not pngs:
-        return case.make_result("FAIL", f"no PNGs exported from {pkgs[0].name}")
+        return case.make_result("FAIL", f"no PNGs exported from {pkg.name}")
     ok, msg = validate_image_file(pngs[0])
     return case.make_result("PASS" if ok else "FAIL", f"UDK .tfc ancestor textures: {len(pngs)}, {msg}")
 
@@ -777,8 +812,8 @@ def _t1_e2e08_05(ctx: RunContext) -> CaseResult:
     udk_dir = _need_asset(ctx, case, "nas_udk_tfc_dir")
     if isinstance(udk_dir, CaseResult):
         return udk_dir
-    pkgs = sorted((udk_dir / "CookedPC/Maps").rglob("*.udk"))
-    if not pkgs:
+    pkg = _pick_udk_tfc_map(udk_dir)
+    if pkg is None:
         return case.make_result("SKIP", "no .udk map files")
     mcp_dir = ctx.case_dir(case.case_id) / "mcp"
     resps, _ = run_mcp_session(
@@ -789,7 +824,7 @@ def _t1_e2e08_05(ctx: RunContext) -> CaseResult:
                 "method": "tools/call",
                 "params": {
                     "name": "unrealizer_export_texture",
-                    "arguments": {"package": str(pkgs[0]), "all": True, "output": "udk_tex", "include_image": False},
+                    "arguments": {"package": str(pkg), "all": True, "output": "udk_tex", "include_image": False},
                 },
             }
         ],

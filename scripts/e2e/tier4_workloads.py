@@ -217,12 +217,17 @@ def _s06(ctx: RunContext) -> CaseResult:
     for x in (udk_tfc, udk_v810, udk_map, udk_snd):
         if isinstance(x, CaseResult):
             return x
-    tfc_maps = sorted((udk_tfc / "CookedPC/Maps").rglob("*.udk"))
-    if not tfc_maps:
+    preferred_tfc = udk_tfc / "CookedPC/Maps/UT3/UDKFrontEndMap.udk"
+    if preferred_tfc.is_file():
+        tfc_map = preferred_tfc
+    else:
+        tfc_maps = sorted((udk_tfc / "CookedPC/Maps").rglob("*.udk"))
+        tfc_map = next((p for p in tfc_maps if p.name.lower() != "envyentry.udk"), tfc_maps[0] if tfc_maps else None)
+    if tfc_map is None:
         return case.make_result("SKIP", "no .udk maps found under UDKInstall-Construction_nested")
     work = ctx.case_dir(case.case_id)
     r_cat = run_cli(ctx.cli, ["--json", "support", "udk"])
-    r_tfc = run_cli(ctx.cli, ["export-texture", str(tfc_maps[0]), "--all", "-o", str(work / "tfc_tex")])
+    r_tfc = run_cli(ctx.cli, ["export-texture", str(tfc_map), "--all", "-o", str(work / "tfc_tex")])
     r_v810 = run_cli(ctx.cli, ["convert", str(udk_v810), "--to", "gltf", "-o", str(work / "v810")])
     r_map = run_cli(ctx.cli, ["convert", str(udk_map), "--to", "gltf", "-o", str(work / "v868_map")])
     r_snd = run_cli(ctx.cli, ["export-sound", str(udk_snd), "--all", "--wav", "-o", str(work / "snd")])

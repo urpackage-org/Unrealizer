@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{bail, Context};
-use unrealizer_core::assets::sound;
+use unrealizer_core::assets::{sound, xact};
 use unrealizer_core::codecs::audio;
 use unrealizer_core::ir::{AudioFormat, IrSound};
 use unrealizer_core::package::Package;
@@ -21,6 +22,9 @@ pub fn run(
     all: bool,
     wav: bool,
 ) -> anyhow::Result<()> {
+    if !super::ue45::using_game() && is_xact_path(package_path) {
+        return export_xact(package_path, object, output, all);
+    }
     if !super::ue45::using_game()
         && sniff_header(package_path, 64).is_some_and(|h| audio::is_adx(&h))
     {
@@ -59,7 +63,7 @@ pub fn run(
         std::fs::create_dir_all(output)
             .with_context(|| format!("failed to create {}", output.display()))?;
         let (mut ok, mut failed) = (0usize, 0usize);
-        let mut used_names = std::collections::HashSet::new();
+        let mut used_names = HashSet::new();
         for index in sound::sound_exports(&pkg) {
             let name = &pkg.exports[index].object_name;
             let result = sound::read_sound_export(&pkg, index, &raw, ubulk)
@@ -104,6 +108,116 @@ pub fn run(
     let ext = if to_wav { "wav" } else { s.format.extension() };
     let dest = resolve_single_dest(output, ext);
     write_sound(&s, &dest, to_wav)
+}
+
+pub(super) fn is_xact_path(path: &Path) -> bool {
+    has_ext(path, "xwb")
+}
+
+pub(super) fn xact_track_names(path: &Path, bank: &xact::WaveBank<'_>) -> Vec<Vec<String>> {
+    let mut names: Vec<_> = bank
+        .tracks
+        .iter()
+        .map(|track| track.name.iter().cloned().collect::<Vec<_>>())
+        .collect();
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut companions: Vec<_> = std::fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|candidate| has_ext(candidate, "xsb"))
+        .filter_map(|candidate| {
+            let stem = candidate.file_stem()?.to_str()?;
+            if path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case(stem))
+            {
+                Some((0, candidate))
+            } else if stem.eq_ignore_ascii_case("Everything") {
+                Some((1, candidate))
+            } else {
+                None
+            }
+        })
+        .collect();
+    companions.sort();
+    for (_, companion) in companions {
+        let Ok(bytes) = std::fs::read(companion) else {
+            continue;
+        };
+        let Ok(sound_bank) = xact::SoundBank::parse(&bytes) else {
+            continue;
+        };
+        for (track, name) in sound_bank.wave_cues(&bank.name, bank.tracks.len()) {
+            names[track].push(name.to_owned());
+        }
+    }
+    for (i, aliases) in names.iter_mut().enumerate() {
+        aliases.push(format!("track_{i:03}"));
+    }
+    names
+}
+
+pub(super) fn export_xact(
+    path: &Path,
+    object: Option<&str>,
+    output: &Path,
+    all: bool,
+) -> anyhow::Result<()> {
+    let bytes =
+        std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let bank = xact::WaveBank::parse(&bytes)
+        .with_context(|| format!("failed to parse XACT wave bank {}", path.display()))?;
+    let names = xact_track_names(path, &bank);
+    let write_track = |i: usize, dest: &Path| -> anyhow::Result<()> {
+        let wav = bank.tracks[i]
+            .to_wav()
+            .with_context(|| format!("failed to decode XACT track {} ({})", names[i][0], i))?;
+        std::fs::write(dest, wav).with_context(|| format!("failed to write {}", dest.display()))
+    };
+    if !all {
+        let i = match object {
+            Some(name) => names
+                .iter()
+                .position(|aliases| aliases.iter().any(|alias| alias.eq_ignore_ascii_case(name)))
+                .with_context(|| {
+                    format!("XACT cue or track `{name}` not found in {}", bank.name)
+                })?,
+            None => 0,
+        };
+        let dest = resolve_single_dest(output, "wav");
+        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        write_track(i, &dest)?;
+        println!("XACT {} -> {}", names[i][0], dest.display());
+        return Ok(());
+    }
+
+    std::fs::create_dir_all(output)
+        .with_context(|| format!("failed to create {}", output.display()))?;
+    let mut used = HashSet::new();
+    for (i, aliases) in names.iter().enumerate() {
+        let base = safe_sound_stem(&aliases[0]);
+        let mut stem = base.clone();
+        let mut suffix = 1;
+        while !used.insert(stem.to_ascii_lowercase()) {
+            stem = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        write_track(i, &output.join(format!("{stem}.wav")))?;
+    }
+    println!(
+        "Exported {} XACT track(s) to {}",
+        bank.tracks.len(),
+        output.display()
+    );
+    Ok(())
 }
 
 fn resolve_single_dest(output: &Path, ext: &str) -> PathBuf {

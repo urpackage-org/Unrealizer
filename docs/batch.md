@@ -20,12 +20,6 @@ root like `~/Games/UT2004` finds `Textures`, `StaticMeshes`, `System` and
 per CPU core); `--timeout <secs>` (default 600) gives up on a package that
 hangs. The global `--json` flag prints the report to stdout as well.
 
-The report starts with `asked` (the settings the run used: `--check`,
-`--search` folders, jobs, timeout) next to `summary` (what it got). Each
-package lists the `sha256` of its file and `output_sha256` for every file it
-wrote, so two runs, or a bug report and your own run, can be matched to the
-exact input and output.
-
 ## What gets converted
 
 The output mirrors the source layout, one folder per package
@@ -37,7 +31,11 @@ The output mirrors the source layout, one folder per package
 | Skeletal or vertex meshes | `meshes/<Name>/` glTF closure per mesh | UE1, UE2, UE3 |
 | Static meshes | `static-meshes/<Name>.gltf` with its textures in `static-meshes/textures/` (same materials as `convert --asset <Name> --to gltf`) | UE2 |
 | Textures | `textures/<Name>.png` | UE1-UE5 |
-| Sounds | `sounds/<Name>.wav` | UE1, UE2 (embedded WAV) |
+| Sounds | `sounds/<Name>.wav` | UE1, UE2 (embedded WAV), Xbox XACT v2/v3 wave banks |
+
+Batch discovers loose Xbox `.xwb` wave banks and exports PCM WAVs. Keep the
+companion `.xsb` alongside the wave bank to use its cue names. UC1 uses a shared
+`Everything.xsb`. Waves without a name use zero-based names such as `track_000`.
 
 Skipped with a note: music, procedural (fire/water/ice) textures, cubemaps
 (a UE2 `Cubemap` only points at its six face textures, which export on their
@@ -94,11 +92,7 @@ inside.
 Each readable package is then converted in a child `batch-package` process, so
 a crash or hang on an odd package only costs that package. The report also
 lists `missing_dependencies`: imported packages not found in the scanned or
-`--search` folders (stock `Core`/`Engine` show up there for a lone mod folder),
-and `find_online`: an [Unreal Archive](https://unrealarchive.org) link for each
-one (its package page for UT99, UT2004 and UT3, a site search otherwise).
-`convert` on a map prints the same links for the packages its missing textures
-come from, and lists them all in `map.json`.
+`--search` folders (stock `Core`/`Engine` show up there for a lone mod folder).
 
 ## Sample run
 

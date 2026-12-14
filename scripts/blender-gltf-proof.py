@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 """Headless Blender proof for a `convert --to gltf` character folder.
 
 Usage:

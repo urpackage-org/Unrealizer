@@ -9,13 +9,12 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 use crate::assets::common::export_class_name;
 use crate::assets::ue2::material::{
     is_ue2_material_class, resolve_ue2_material, ResolvedUe2Material, Ue2PackageResolver,
 };
-use crate::assets::{level, ue1};
+use crate::assets::{level, linear, ue1};
 use crate::error::{ParseError, Result};
 use crate::ir::fidelity::FidelityReport;
 use crate::ir::level::poly_flags;
@@ -28,94 +27,10 @@ const PACKAGE_EXTENSIONS: [&str; 10] = [
     "utx", "u", "usx", "ukx", "unr", "ut2", "uax", "upk", "xxx", "ut3",
 ];
 
-/// A parsed package and its raw bytes, shared between searches.
-pub type SharedPackage = Arc<(Package, Vec<u8>)>;
-
 /// Finds and caches packages by name across search directories.
 pub struct PackageSearch {
     dirs: Vec<PathBuf>,
-    cache: HashMap<String, Option<SharedPackage>>,
-}
-
-/// Packages and decoded textures kept for the whole process once
-/// [`share_search_results`] is on: a batch worker converts every mesh of a
-/// package with its own search, and each one used to read and decode the
-/// same skin packages again.
-#[derive(Default)]
-struct Shared {
-    packages: HashMap<(Vec<PathBuf>, String), Option<SharedPackage>>,
-    files: HashMap<PathBuf, SharedPackage>,
-    textures: HashMap<(usize, usize), Option<IrTexture>>,
-}
-
-static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
-
-/// Keep every package a [`PackageSearch`] opens, and every texture the
-/// material resolver decodes from one, until the process ends. For
-/// short-lived processes that convert many assets of one package; a
-/// long-running viewer should leave it off.
-pub fn share_search_results() {
-    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    shared.get_or_insert_with(Shared::default);
-}
-
-/// Open the package file at `path`. With [`share_search_results`] on, each
-/// file is read once per process, however many searches and skin lists
-/// name it: a batch worker used to read the 109 MB UT2004 PlayerSkins.utx
-/// again for every mesh of a package.
-pub fn open_shared(path: &Path) -> std::io::Result<SharedPackage> {
-    // Searches and skin lists may spell the same file differently.
-    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    {
-        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-        match shared.as_ref() {
-            None => {
-                drop(shared);
-                return Package::open(path).map(Arc::new);
-            }
-            Some(s) => {
-                if let Some(hit) = s.files.get(&key) {
-                    return Ok(hit.clone());
-                }
-            }
-        }
-    }
-    let package = Arc::new(Package::open(path)?);
-    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(s) = shared.as_mut() {
-        s.files.insert(key, package.clone());
-    }
-    Ok(package)
-}
-
-/// Decode texture export `index` of `package` (a package [`PackageSearch`]
-/// opened), from the shared cache when [`share_search_results`] is on.
-pub(crate) fn shared_texture(
-    package: &SharedPackage,
-    index: usize,
-    decode: impl FnOnce() -> Option<IrTexture>,
-) -> Option<IrTexture> {
-    let key = (Arc::as_ptr(package) as usize, index);
-    {
-        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-        match shared.as_ref() {
-            None => {
-                drop(shared);
-                return decode();
-            }
-            Some(s) => {
-                if let Some(hit) = s.textures.get(&key) {
-                    return hit.clone();
-                }
-            }
-        }
-    }
-    let texture = decode();
-    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(s) = shared.as_mut() {
-        s.textures.insert(key, texture.clone());
-    }
-    texture
+    cache: HashMap<String, Option<(Package, Vec<u8>)>>,
 }
 
 impl PackageSearch {
@@ -131,52 +46,22 @@ impl PackageSearch {
         &self.dirs
     }
 
-    /// Load the package called `name` and hand it over (no longer cached
-    /// by this search).
-    pub fn take(&mut self, name: &str) -> Option<SharedPackage> {
-        self.get_shared(name)?;
+    /// Load the package called `name` and hand it over (not cached).
+    pub fn take(&mut self, name: &str) -> Option<(Package, Vec<u8>)> {
+        self.get(name)?;
         self.cache.remove(&name.to_ascii_lowercase()).flatten()
     }
 
     /// Load (once) the package called `name`, or `None` when no search
     /// directory holds it or it fails to parse.
     pub fn get(&mut self, name: &str) -> Option<&(Package, Vec<u8>)> {
-        self.get_shared(name).map(|p| &**p)
-    }
-
-    /// [`Self::get`], as the shared handle.
-    pub fn get_shared(&mut self, name: &str) -> Option<&SharedPackage> {
         let key = name.to_ascii_lowercase();
         if !self.cache.contains_key(&key) {
-            let found = self.open(name, &key);
+            let found =
+                find_package_file(&self.dirs, name).and_then(|path| Package::open(&path).ok());
             self.cache.insert(key.clone(), found);
         }
         self.cache.get(&key).and_then(Option::as_ref)
-    }
-
-    fn open(&self, name: &str, key: &str) -> Option<SharedPackage> {
-        let load = || find_package_file(&self.dirs, name).and_then(|path| open_shared(&path).ok());
-        let shared_key = (self.dirs.clone(), key.to_string());
-        {
-            let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-            match shared.as_ref() {
-                None => {
-                    drop(shared);
-                    return load();
-                }
-                Some(s) => {
-                    if let Some(hit) = s.packages.get(&shared_key) {
-                        return hit.clone();
-                    }
-                }
-            }
-        }
-        let found = load();
-        let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = shared.as_mut() {
-            s.packages.insert(shared_key, found.clone());
-        }
-        found
     }
 }
 
@@ -332,29 +217,6 @@ impl Ue2PackageResolver for MapUe2Resolver<'_> {
     fn get_package(&mut self, owner: Option<&str>) -> Option<(&Package, &[u8])> {
         package_in(owner, self.map, self.search)
     }
-
-    fn texture(&mut self, owner: Option<&str>, index: usize) -> Option<IrTexture> {
-        texture_in(owner, index, self.map, self.search)
-    }
-}
-
-/// Decode texture export `index` of `owner` (`None` = the map), through the
-/// shared cache for searched packages (see [`share_search_results`]).
-fn texture_in(
-    owner: Option<&str>,
-    index: usize,
-    map: (&Package, &[u8]),
-    search: &mut PackageSearch,
-) -> Option<IrTexture> {
-    match owner {
-        None => crate::assets::read_texture(map.1, map.0, index).ok(),
-        Some(name) => {
-            let package = search.get_shared(name)?.clone();
-            shared_texture(&package, index, || {
-                crate::assets::read_texture(&package.1, &package.0, index).ok()
-            })
-        }
-    }
 }
 
 /// Resolve a single UE2 material/shader/texture export in `pkg` using
@@ -427,14 +289,13 @@ pub(crate) fn resolve_package_object_material(
     search: &mut PackageSearch,
 ) -> Option<ResolvedUe2Material> {
     let key = pkg_name.to_ascii_lowercase();
-    let shared = search.take(pkg_name)?;
-    let (pkg, data) = (&shared.0, &shared.1);
+    let (pkg, data) = search.take(pkg_name)?;
     let out = (|| {
         let index = group_name
             .and_then(|g| {
                 pkg.exports.iter().position(|e| {
                     e.object_name.eq_ignore_ascii_case(obj_name)
-                        && crate::assets::common::object_name(pkg, e.outer).eq_ignore_ascii_case(g)
+                        && crate::assets::common::object_name(&pkg, e.outer).eq_ignore_ascii_case(g)
                 })
             })
             .or_else(|| {
@@ -443,15 +304,15 @@ pub(crate) fn resolve_package_object_material(
                     .position(|e| e.object_name.eq_ignore_ascii_case(obj_name))
             })?;
         if pkg.header.generation == EngineGeneration::Ue2 {
-            if let Some(res) = resolve_ue2_material_export(pkg, data, index, search) {
+            if let Some(res) = resolve_ue2_material_export(&pkg, &data, index, search) {
                 if res.diffuse.is_some() || res.emissive.is_some() {
                     return Some(res);
                 }
             }
         }
-        let (owner, tex_idx) = resolve_material(None, index, (pkg, data), search, 0)?;
+        let (owner, tex_idx) = resolve_material(None, index, (&pkg, &data), search, 0)?;
         let (tex_pkg, tex_data) = match owner.as_deref() {
-            None => (pkg, data.as_slice()),
+            None => (&pkg, data.as_slice()),
             Some(name) => search.get(name).map(|(p, d)| (p, d.as_slice()))?,
         };
         let tex = crate::assets::read_texture(tex_data, tex_pkg, tex_idx).ok()?;
@@ -467,7 +328,7 @@ pub(crate) fn resolve_package_object_material(
             opaque: false,
         })
     })();
-    search.cache.insert(key, Some(shared));
+    search.cache.insert(key, Some((pkg, data)));
     out
 }
 
@@ -817,11 +678,32 @@ pub fn load_map(
             .or_insert_with(|| class_defaults(pkg, data, class, search))
             .clone()
     })?;
+    Ok(resolve_map(
+        source,
+        pkg,
+        data,
+        level,
+        search,
+        SlotTable::default(),
+    ))
+}
+
+fn resolve_map(
+    source: &str,
+    pkg: &Package,
+    data: &[u8],
+    level: IrLevel,
+    search: &mut PackageSearch,
+    mut slots: SlotTable,
+) -> MapClosure {
     let mut report = FidelityReport::new(crate::ir::closure::redact_home_path(source), "gltf");
-    let mut slots = SlotTable::default();
 
     let world = build_world(&level.bsp, pkg, data, search, &mut slots, &mut report);
-    let terrains = build_terrains(pkg, data, search, &mut slots, &mut report);
+    let terrains = if data.is_empty() {
+        Vec::new()
+    } else {
+        build_terrains(pkg, data, search, &mut slots, &mut report)
+    };
 
     let mut placed_meshes = Vec::new();
     let mut mesh_index: HashMap<(Option<String>, i32, ActorSkins), Option<usize>> = HashMap::new();
@@ -852,13 +734,15 @@ pub fn load_map(
                     mesh_ref.to_raw(),
                     skins.clone(),
                 );
-                *mesh_index.entry(key).or_insert_with(|| {
+                let drawn = *mesh_index.entry(key).or_insert_with(|| {
                     let ctx = actor.static_mesh_package.as_deref();
                     let mesh =
                         load_placed_mesh(pkg, data, ctx, mesh_ref, &skins, search, &mut slots)?;
                     placed_meshes.push(mesh);
                     Some(placed_meshes.len() - 1)
-                })
+                });
+                missing += usize::from(drawn.is_none());
+                drawn
             }
             Some(mesh_ref) if !actor.hidden && actor.draw_type.is_none_or(|t| t == 2) => {
                 let skins = ActorSkins::of(actor);
@@ -897,7 +781,7 @@ pub fn load_map(
     report.defaulted("roughness 0.8");
     report.defaulted("metallic 0.0");
 
-    Ok(MapClosure {
+    MapClosure {
         level,
         world,
         terrains,
@@ -908,12 +792,12 @@ pub fn load_map(
         texture_animations: slots.animations,
         texture_status: slots.status,
         report,
-    })
+    }
 }
 
 /// Load a console linear-load map stream (UT99 PS2 `.lin`, UT99 Dreamcast
 /// `*_DC.DAT`, or UC1 Xbox `.lin`): decodes its world BSP and resolves
-/// imported textures via `search`.
+/// imported textures and recovered actor meshes via `search`.
 pub fn load_linear_map(
     source: &str,
     data: &[u8],
@@ -923,29 +807,57 @@ pub fn load_linear_map(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Map");
-    let (pkg, level) = crate::assets::linear::read_linear_level(data, stem)?;
-    let mut report = FidelityReport::new(crate::ir::closure::redact_home_path(source), "gltf");
-    let mut slots = SlotTable::default();
-    let world = build_world(&level.bsp, &pkg, &[], search, &mut slots, &mut report);
-    report.preserve(format!(
-        "{} BSP polygons (linear-load stream; placed actors omitted)",
-        level.bsp.len()
-    ));
-    report.defaulted("roughness 0.8");
-    report.defaulted("metallic 0.0");
-
-    Ok(MapClosure {
-        level,
-        world,
-        terrains: Vec::new(),
-        placed_meshes: Vec::new(),
-        actors: Vec::new(),
-        materials: slots.materials,
-        textures: slots.textures,
-        texture_animations: slots.animations,
-        texture_status: slots.status,
-        report,
-    })
+    // Package 0's offsets address its virtual file, so pass no local export
+    // bytes to the package resolver. Imported meshes use companion packages.
+    let mut class_memo: HashMap<ObjectRef, level::ClassDefaults> = HashMap::new();
+    let (pkg, level, linear_meshes) =
+        crate::assets::linear::read_linear_level_with_defaults(data, stem, &mut |pkg, class| {
+            class_memo
+                .entry(class)
+                .or_insert_with(|| class_defaults(pkg, &[], class, search))
+                .clone()
+        })?;
+    let mut slots = SlotTable {
+        linear_meshes,
+        ..Default::default()
+    };
+    let path = Path::new(source);
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("lin"))
+        && linear::is_ps2_linear(data)
+    {
+        let textures = linear::read_ps2_linear_textures(path, data)?;
+        for poly in &level.bsp {
+            if slots.ps2_textures.contains_key(&poly.texture) {
+                continue;
+            }
+            let texture = match poly.texture {
+                ObjectRef::Export(i) => {
+                    textures.iter().find(|t| t.local_export == Some(i as usize))
+                }
+                ObjectRef::Import(_) => {
+                    // Dependency tables have no package name in their headers.
+                    // Match the group/object path only when it identifies one recording.
+                    let Some(mut object_path) = linear::ps2_object_path(&pkg, poly.texture) else {
+                        continue;
+                    };
+                    object_path.pop();
+                    let mut matches = textures
+                        .iter()
+                        .filter(|t| t.local_export.is_none() && t.object_path == object_path);
+                    matches.next().filter(|_| matches.next().is_none())
+                }
+                ObjectRef::Null => None,
+            };
+            if let Some(texture) = texture {
+                slots
+                    .ps2_textures
+                    .insert(poly.texture, (texture.texture.clone(), texture.source_size));
+            }
+        }
+    }
+    Ok(resolve_map(source, &pkg, &[], level, search, slots))
 }
 
 #[derive(Default)]
@@ -1542,6 +1454,8 @@ struct SlotTable {
     animations: Vec<Option<TextureAnimation>>,
     status: Vec<(String, bool)>,
     poly_flags: Vec<u32>,
+    ps2_textures: HashMap<ObjectRef, (IrTexture, (u32, u32))>,
+    linear_meshes: HashMap<ObjectRef, IrSkeletalMesh>,
 }
 
 /// An animated texture: frames in play order (frame 0 is the slot's
@@ -1605,9 +1519,20 @@ impl SlotTable {
                 (tex, res.material)
             }
             None => {
-                let resolved = texture_at
-                    .clone()
-                    .and_then(|(owner, i)| texture_in(owner.as_deref(), i, map, search));
+                let resolved = ctx
+                    .is_none()
+                    .then(|| {
+                        self.ps2_textures
+                            .get(&r)
+                            .map(|(texture, _)| texture.clone())
+                    })
+                    .flatten()
+                    .or_else(|| {
+                        texture_at.clone().and_then(|(owner, i)| {
+                            let (p, d) = package_in(owner.as_deref(), map, search)?;
+                            crate::assets::read_texture(d, p, i).ok()
+                        })
+                    });
                 let material =
                     translate_legacy_to_pbr(&name, resolved.clone(), None, None, flags, false);
                 (resolved, material)
@@ -1698,14 +1623,12 @@ fn texture_animation(
     search: &mut PackageSearch,
 ) -> Option<TextureAnimation> {
     const MAX_FRAMES: usize = 64;
-    // Walk the AnimNext chain first: most textures have none, and decoding
-    // their pixels here only to drop them doubled the texture work of a map.
-    let mut chain = Vec::new();
+    let mut frames = Vec::new();
     let mut fps = 0.0;
     let mut at = (owner, index);
     let mut seen = std::collections::HashSet::new();
     while seen.insert((at.0.as_ref().map(|s| s.to_ascii_lowercase()), at.1))
-        && chain.len() < MAX_FRAMES
+        && frames.len() < MAX_FRAMES
     {
         let Some((pkg, data)) = package_in(at.0.as_deref(), map, search) else {
             break;
@@ -1722,14 +1645,17 @@ fn texture_animation(
         let Ok(props) = crate::assets::common::read_property_list_ue12(&mut r, pkg) else {
             break;
         };
-        if chain.is_empty() {
+        if frames.is_empty() {
             fps = props
                 .iter()
                 .find(|p| p.name == "MaxFrameRate")
                 .and_then(|p| p.as_f32())
                 .unwrap_or(0.0);
         }
-        chain.push(at.clone());
+        let Ok(tex) = crate::assets::read_texture(data, pkg, at.1) else {
+            break;
+        };
+        frames.push(tex);
         let next = props
             .iter()
             .find(|p| p.name == "AnimNext")
@@ -1739,16 +1665,6 @@ fn texture_animation(
             Some(loc) => at = loc,
             None => break,
         }
-    }
-    if chain.len() < 2 {
-        return None;
-    }
-    let mut frames = Vec::new();
-    for (owner, i) in chain {
-        let Some(tex) = texture_in(owner.as_deref(), i, map, search) else {
-            break;
-        };
-        frames.push(tex);
     }
     (frames.len() > 1).then_some(TextureAnimation { frames, fps })
 }
@@ -1785,11 +1701,18 @@ fn build_world(
                 | 0x20000
                 | crate::ir::material::PF_UNLIT);
         let slot = slots.slot(None, poly.texture, material_flags, (pkg, data), search);
-        let (w, h) = slots.textures[slot]
-            .as_ref()
-            .and_then(|t| t.base())
-            .map(|m| (m.width as f32, m.height as f32))
-            .unwrap_or((256.0, 256.0));
+        let (w, h) = slots
+            .ps2_textures
+            .get(&poly.texture)
+            .map(|(_, size)| *size)
+            .or_else(|| {
+                slots.textures[slot]
+                    .as_ref()
+                    .and_then(|t| t.base())
+                    .map(|m| (m.width, m.height))
+            })
+            .unwrap_or((256, 256));
+        let (w, h) = (w as f32, h as f32);
 
         let first = mesh.vertices.len() as u32;
         for p in &poly.vertices {
@@ -2526,7 +2449,13 @@ fn load_placed_mesh(
     let (owner, owner_data) = package_in(mesh_pkg_name.as_deref(), (pkg, data), search)?;
     let export = &owner.exports[index];
     let class = export_class_name(owner, export);
-    let mut mesh = if class == "StaticMesh" {
+    let mut mesh = if let Some(mesh) = mesh_pkg_name
+        .is_none()
+        .then(|| slots.linear_meshes.get(&mesh_ref))
+        .flatten()
+    {
+        mesh.clone()
+    } else if class == "StaticMesh" {
         crate::assets::ue2::read_static_mesh_export(owner, export, owner_data).ok()?
     } else if class == "SkeletalMesh" {
         let mut m =

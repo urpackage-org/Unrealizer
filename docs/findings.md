@@ -491,6 +491,24 @@ says how it was verified. Newest first inside each section.
   `WaveTexture` and friends (e.g. `BotPack.top3`) are generated at runtime;
   they stay unresolved in `map.json`.
 
+## UC2 Xbox XPR1 and static meshes
+
+- The December 9 prototype's v150/licensee-1 `S_LI_Architecture.usx` has
+  inline packed vertices, float UVs and 16-bit strip indices. The first
+  mesh has 1,450 vertices and 860 nondegenerate triangles, and unpacking
+  its signed shorts using the stored scale and offset matches its bounds.
+- The Avaris v151 Xbox packages can store vertex and UV arrays in
+  `*_uma.xpr` and per-section indices in `*_pb.xpr`. The
+  `FlakCannon3rdP` export in `S_Weapons.usx` references 883 vertices
+  and UVs in `Natives_uma.xpr` and a 1,272-index strip in
+  `Natives_pb.xpr`. The section's declared index range matches the
+  decoded push buffer.
+- XPR1 directory offsets are relative to the end of the 12-byte file
+  header. Bulk offsets are relative to the data block.
+  `FlakCannon_a_uma.xpr` contains a single animation array named
+  `FlakCannon_anim`. Texture resources are present in `Natives.xpr`,
+  including `FX_MuzzleFlash_FlakCannon_01`.
+
 ## UE2 maps (`.ut2`)
 
 - **`ULevel` header is the same as UE1** up to the `Model` ref (actors
@@ -566,8 +584,11 @@ says how it was verified. Newest first inside each section.
 - **Console Linear-Load Maps (UT99 PS2 `.lin`, UT99 Dreamcast `*_DC.DAT`, UC1 Xbox `.lin`, 2026-12-01)**:
   - Package 0 inside linear-load streams stores its Name, Import, and Export tables sequentially right after the summary header (`Package::parse_sequential`), while export `serial_offset` values remain PC-side offsets unusable inside the stream.
   - World `UModel` BSP starts with `None` + 41 zero bytes (`FBox` + `FSphere`) followed by `Vectors`, `Points`, `Nodes`, `Surfs`, and `Verts`.
+  - Dreamcast `DM_AGONY_DC.DAT` records actor property lists after the world BSP. Idle state frames repeat the class reference and have an all-enabled probe mask. Matching the class and serialized size against Package 0 and checking the actor's `Level` reference recovers placements. Ambiguous export names use class-and-offset labels. Pickup meshes and class defaults can come from the companion `BOTPACK.U`. Stream-local mesh bodies and mover brush geometry require further offset recovery.
   - In UT99 PS2 `.lin`, lazy dependency preloads (e.g. `Fire.WetTexture` / `hubeffects`) inject dependency package/class data mid-`FBspSurf` immediately after `Texture` (`ObjectRef`), occasionally on the very last surface (`dom-osiris.lin` surf 209/210). Resyncing requires checking either subsequent surfaces (`min(6, remaining)`) or, when `< 6` remain, matching the immediately following `Verts` header with `nvt >= max_vp` computed from `Nodes`. Verified **54/54** UT99 PS2 `.lin` maps (`dm-deck16.lin` = 4,531 tris / 28/28 textures, `dm-hood.lin` = 2,343 tris / 20/20 textures).
+  - PS2 P8 mip skip positions locate embedded texture bodies against the virtual export offsets. In `dm-agony.lin`, some stripped top mips retain the virtual skip over the missing compact count and pixels. For example, `DeckSm1` keeps the virtual span of its 256×256 mip while the first stored mip is 128×128. Its BSP UVs still use 256×256. Palette bodies carry no skip position. The decoder matches their colors against the texture's `MaxColor` and `MipZero`, with resident tables and palette candidates from `common.lin`.
   - **UC1 `.lin` files** frame chunks as `[u32 raw_size][u32 comp_size][zlib 0x78 ...]`, store `u16`-length names (`uses_uc1_names()`), and follow UE2 `FBspNode`/`FBspSurf` layouts (`TexPanner`/`Cubemap` material refs included). Verified **32/32** playable UC1 `.lin` maps (`BR-*`, `CTF-*`, `DM-*`, `DOM-*`).
+  - The v119/30 `BR-Adrift.lin` byte probe found 430 idle `StaticMeshActor` frames. The frames repeat the class ref, have an all-enabled probe mask and a compact `-1` code offset, and carry a native `PointRegion` value. Their property-list lengths match the actor export sizes as a group. Three local mesh records retain virtual offsets in their raw-triangle trailers, which identify the exports even when the recorded bodies are shorter than their package sizes.
 - **Unreal II Golem (`.gem` / `LGEM`), 2026-12-01**:
   - **Container**: 128-byte LE `u32[32]` header (`hdr[0]="LGEM"`, `hdr[1]=1`, `hdr[2]=file_size`), Latin-1 NUL-separated string table (`hdr[3..6]`), 64-byte objects (`hdr[6..8]`), 16-byte imports (`hdr[8..10]`), `u32` value pool (`hdr[10..12]`), and 16-byte typed properties (`hdr[12..14]`: `val_type` 1=int, 2=f32, 3=string, 4=signed 1-based object/import ref; `array_index = type_and_idx >> 16`). All 226 shipped `.gem` files use skeletal `GemBlueprint` → `GemModel` (0 `GemPointFrames` files exist).
   - **Geometry & Skeleton**: `GemBoneHierarchy` = `BoneCount * 88` bytes (`name_idx`, `parent_idx`, `t[3]`, RH `q[4]`, `s[3]`); `GemBonePoints` = `BoneCount*4` + `PointCount*16` (`pos[3]`, `u16 wc`, `u16 ws`) + `WeightCount*8` (`u32 bone`, `f32 w`) + `NormalCount*16`; `GemVertices` = `VertexCount*10` bytes (`u16 pt, norm, uv, col` at offset 0); `GemTexUVFrames` = `TexUVCount*8` bytes (`f32 u, v`); `GemTriangles` = `80`-byte header (`tri_count = u[0]`) + `tri_count*8` (`u16 mat, v0, v1, v2`, CCW outward in Golem Y-up RH).
@@ -1672,3 +1693,15 @@ listed only.
   - Uncooked static meshes decode `SourceModels` (`FRawMesh` v0/v1 through UE4.21, inline `FMeshDescription` in UE4.22–4.27 with holed `TBitArray` slots, and UE5 `FStaticMeshDescriptionBulkData` stored in `FPackageTrailer` / `FCompressedBuffer` with deduplicated `FName` tables capped at `MAX_FNAME_CLONED_BYTES` = 64 MiB), falling back to cached editor `RenderData` when present.
 - **Uncooked `FTextureSource`, `TextureCube`, and `Texture2DArray` (`assets/ue45/texture.rs`, `ir/texture.rs`)**: Supports UE5 editor `FTextureSource` inside `FEditorBulkData` / `FPackageTrailer` / `FCompressedBuffer` and `TSCF_UEDELTA`, PNG-compressed or raw uncompressed source pixel formats (`TSF_G16`, `RGBA16`, `RGBA16F`, `RGBA32F`, `BGRE8`, `RGBA8`, `BGRA8`, `G8`), and multi-layer `IrTexture` (`TextureKind::Tex2D`, `Cube`, `Array2D` preserving `mips` as layer 0 and storing all faces/slices in `layers`, capped at `MAX_COOKED_SLICES` = 2048).
 - **Modern UE5 `USoundWave` (`assets/ue45/sound.rs`, `codecs/audio.rs`)**: Handles UE5 `EClassSerializationControlExtension`, `ESoundWaveFlag` (`SOUNDWAVE_COOKED_FLAG`, `SOUNDWAVE_HAS_OWNER_LOADING_BEHAVIOR_FLAG`), UE5.4+ `PlatformCuePoints`, `FStreamedAudioChunk` `CHUNK_HAS_SEEK_OFFSET` (`SeekOffsetInAudioFrames`) and `"SEEK"` seek-table stripping, and `FEditorBulkData` + `FPackageTrailer` payloads. `OGG`, `PCM`, `WAV`, and `ADPCM` decode/convert to WAV in pure Rust; `UEOPUS` (reframed to Ogg Opus) and `BINKA` transcode to WAV via external `ffmpeg`; `RADA` extracts as raw `.rada` container only (`to_wav` returns `ParseError::Unsupported`); proprietary UE5 `wFormatTag = 0xFFFF` Oodle Audio Wave returns `ParseError::Unsupported`.
+
+## UE3/UDK External `.tfc` Discovery & `v868` Verification (2026-12-14)
+
+- **Nested UE3/UDK `.tfc` lookup (`crates/unrealizer-core/src/assets/ue3/texture.rs`)**: Cooked UE3/UDK packages often live several folders beneath their `.tfc` texture caches (for example `Content/UT3/Characters/.../*.upk` referencing `CookedPC/Textures.tfc` or a sibling `CookedPCConsole` folder). `collect_tfc_dirs` searches `extra_tfc_dirs` first, resolves relative `source_dir` against the current working directory, and walks `source_dir` plus up to 5 parent directories (`MAX_TFC_ANCESTOR_DEPTH = 6`, nearest first), stopping at any filesystem/drive root or top-level broad root (`home`, `users`, `tmp`, `var`, `mnt`, `media`, `opt`, `usr`, `etc`, case-insensitive). After all direct ancestors, it checks a fixed case-insensitive list of sibling cooked folders in order (`CookedPC`, `CookedPCConsole`, `CookedPS3`, `CookedXenon`, `CookedPCServer`), resolving lazily only when a mip uses `BulkPayload::External`.
+- **UDK 2015-02 `v868` verification**: Real UDK `v868` packages (`CH_LIAM_Cathode.upk`, `CH_IronGuard_Male.upk`, `WP_LinkGun.upk`, `A_Character_Footsteps.upk`) convert characters, weapons (`v806+` `FMultisizeIndexContainer`), textures, and `SoundNodeWave` `.ogg` audio cleanly, matching the refreshed `Title::Udk` catalog entry (`.upk`, `.udk`, `.umap`, `.u`).
+
+## Classic Console Extras (`v0.3.28`, 2026-12-14)
+
+- **Xbox XACT `.xwb`/`.xsb` audio banks (`assets/xact.rs`, `codecs/audio.rs`)**: Original Xbox Unreal Championship / UC2 audio ships in XACT WaveBanks (`WBND` v2 and v3, PCM and Xbox IMA ADPCM) paired with SoundBanks (`SDBK`) such as `Everything.xsb` that map cue names to wave indices. Xbox IMA ADPCM decodes 36-byte mono / 72-byte stereo blocks (4-byte predictor/index header + 64 output samples per channel, including the predictor) to 16-bit PCM WAV; `SDBK` cue resolution bounds candidate track-reference visits at `MAX_CUE_VISITS = 262_144`.
+- **Dreamcast PVRT & `.DAT` maps (`codecs/texture/pvr.rs`, `assets/linear.rs`)**: UT99 Dreamcast `PVRT` textures include `YUV422` (twiddled `[U, Y0]` / `[V, Y1]` UYVY pairs decoded with full-range luma and PowerVR integer coefficients) and paletted `PAL4`/`PAL8` formats (an inline palette at the start of the PVRT payload followed by twiddled 4-bit/8-bit indices). Dreamcast linear `.DAT` maps recover placed actors alongside BSP geometry.
+- **PS2 & UC1 `.lin` containers (`assets/linear.rs`, `convert/map.rs`, `export_texture.rs`)**: UT99 PS2 `.lin` packages recover inline `P8` mip data directly through the palette decoder, resolving package tables and palettes from sibling `common.lin` when needed; UC1 Xbox `.lin` maps recover placed `StaticMeshActor` transforms alongside BSP geometry.
+- **UC2 Xbox `XPR1` textures, static meshes, and `.xpr`-external anims (`assets/ue2/xpr.rs`, `static_mesh.rs`, `ue2/anim.rs`)**: UC2 Xbox `XPR1` archives dispatch DXT1/DXT3/DXT5 mips directly to block decoders and apply Morton unswizzling to uncompressed formats such as `A8R8G8B8`, capping cumulative decoded bytes at `MAX_TOTAL_DECODED_BYTES = 512 MiB`. `XboxStaticMeshes/*.usx` resolve external vertex streams from companion `.xpr` bundles and external indices from per-section push buffers; `assets/ue2/anim.rs` surfaces `.xpr`-external animation streams as `Uc2ExternalAnimation` so callers can skip them gracefully.

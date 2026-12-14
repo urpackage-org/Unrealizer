@@ -1,7 +1,5 @@
 # Shareable recipes
 
-> **In testing.** This works on the files we've tried, but it hasn't been confirmed perfect. Check the results before you rely on them, and please [report problems](https://github.com/urpackage-org/Unrealizer/issues).
-
 A recipe is a small JSON file that says how to build a mixed character or
 weapon from game files. It holds **no game content**, only names and paths,
 so you can post one anywhere and anyone who owns the same games can rebuild
@@ -15,7 +13,7 @@ unrealizer recipe gallery recipes/ -o recipes/index.html   # gallery page of a f
 
 Examples: browse the generated [example gallery](examples/index.html), starting with
 [night-merc.recipe.json](examples/night-merc.recipe.json) (UT2004 character),
-[rocket-car.recipe.json](examples/rocket-car.recipe.json) (UT99 weapon with projectiles; needs `UPak.u` from Unreal Gold copied into UT99's `System` folder),
+[rocket-car.recipe.json](examples/rocket-car.recipe.json) (UT99 weapon with projectiles),
 and the 10 cross-engine showcases under `docs/recipes/examples/` (`ut99` + `ut2004` + `ut3`).
 Editors that read JSON Schema can validate against [recipe-v1.schema.json](recipe-v1.schema.json).
 

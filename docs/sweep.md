@@ -10,10 +10,12 @@ python3 scripts/sweep.py run <source>... --out sweep-out [--cli unrealizer] [--g
 python3 scripts/sweep.py all --out sweep-out [--sources sources.json] [--only ut99,ut3] [--list]   # every supported game
 python3 scripts/sweep.py report sweep-out     # REPORT.md, MATRIX.md, assets.jsonl, summary.json, report-sheets/
 python3 scripts/sweep.py sheets sweep-out     # sheets/<kind>-NN.png: every render, for review by eye
+python3 scripts/sweep.py fetch-unrealarchive --game "Unreal Tournament 2004" --types gametypes,mutators --limit 10 --out dl
 ```
 
 Needs Python 3.10+. Pillow turns on the image checks and sheets, and numpy
 makes them faster. Without Pillow the renders still run, but nothing checks them.
+`fetch-unrealarchive` needs PyYAML and git.
 
 ## Sources
 

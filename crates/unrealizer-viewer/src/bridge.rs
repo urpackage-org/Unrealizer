@@ -83,6 +83,12 @@ pub enum BridgeCommand {
         class: Option<String>,
         #[serde(default)]
         archive_entry: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ue: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usmap: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        aes_key: Option<String>,
     },
     Camera {
         #[serde(default)]

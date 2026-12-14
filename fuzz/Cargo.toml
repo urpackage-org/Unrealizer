@@ -4,6 +4,8 @@ version = "0.0.0"
 publish = false
 edition = "2021"
 
+[workspace]
+
 [package.metadata]
 cargo-fuzz = true
 
@@ -14,19 +16,9 @@ libfuzzer-sys = "0.4"
 unrealizer-core = { path = "../crates/unrealizer-core" }
 unrealizer-print = { path = "../crates/unrealizer-print" }
 
-# Not part of the main workspace: cargo-fuzz needs nightly.
-[workspace]
-
 [[bin]]
-name = "package"
-path = "fuzz_targets/package.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "containers"
-path = "fuzz_targets/containers.rs"
+name = "fuzz_package"
+path = "fuzz_targets/fuzz_package.rs"
 test = false
 doc = false
 bench = false

@@ -18,7 +18,7 @@ use unrealizer_viewer::Scene;
 
 #[derive(Args, Debug)]
 pub struct RenderArgs {
-    /// Package, .3d pair, or converted .gltf to render
+    /// Package, UT99 PS2 .lin map, .3d pair, or converted .gltf to render
     pub input: PathBuf,
     /// Output PNG
     #[arg(short, long)]

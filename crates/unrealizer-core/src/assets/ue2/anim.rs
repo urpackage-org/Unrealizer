@@ -49,7 +49,7 @@ struct RawAnimSeq {
 
 /// Parse a UE2 `UMeshAnimation` export into animation IR, mapped onto the given
 /// skeleton by bone name.
-pub(super) fn parse_animations(
+pub(crate) fn parse_animations(
     pkg: &Package,
     export: &ExportEntry,
     data: &[u8],
@@ -284,9 +284,7 @@ fn read_uc2_moves(r: &mut PkgReader<'_>) -> Result<Vec<RawMotionChunk>> {
     let data_size = ensure_count(r.read_i32()?, "animation buffer")?;
     let external = r.pkg().header.licensee_version == 1 && r.read_i32()? != 0;
     if external {
-        return Err(crate::error::ParseError::Unsupported(
-            "UC2 animation keys live in an Xbox .xpr file".into(),
-        ));
+        return Err(crate::error::ParseError::Uc2ExternalAnimation);
     }
     let buffer = r.read_bytes(data_size)?.to_vec();
 

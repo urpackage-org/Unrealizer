@@ -48,7 +48,7 @@ fn supported_targets() -> &'static [(&'static str, &'static str)] {
         ),
         (
             "fbx",
-            "one-folder FBX character (UE1-UE3: mesh, skeleton, every skin weight, bind pose, skeletal animations as takes plus one FBX per animation for Unreal, slot textures)",
+            "binary FBX 7.4 for static meshes (UE2-UE5) and characters (UE1-UE5), including all skin weights",
         ),
         ("png", "PNG texture export"),
         ("ue45", "UE4/UE5-style package (first modern hub writer)"),
@@ -95,9 +95,8 @@ pub fn run(
         // FBX shares the character routes; it carries every skin influence
         // (glTF stops at 4 per vertex in Unreal's importer).
         let fbx = target == "fbx";
-        let fbx_unsupported = |what: &str| {
-            anyhow::anyhow!("--to fbx writes UE1-UE3 skinned characters (packages, Unreal II .gem, ActorX .psk); {what} is not supported yet: use --to gltf")
-        };
+        let fbx_unsupported =
+            |what: &str| anyhow::anyhow!("--to fbx does not support {what}: use --to gltf");
         let warn_ignored_anims = || {
             if !anims.is_empty() {
                 eprintln!(
@@ -129,36 +128,34 @@ pub fn run(
                 source.display()
             );
         }
-        if fbx
-            && (super::ue45::using_game()
-                || source
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("uasset")))
+        if super::ue45::using_game()
+            || source
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("uasset"))
         {
-            return Err(fbx_unsupported("a UE4/UE5 asset"));
-        }
-        if super::ue45::using_game() {
-            let loaded = super::ue45::load(source)?;
-            let is_world = loaded.path.to_ascii_lowercase().ends_with(".umap")
-                || loaded.package.exports.iter().any(|e| {
-                    matches!(
-                        unrealizer_core::assets::common::export_class_name(&loaded.package, e)
-                            .as_str(),
-                        "World" | "Level"
-                    )
-                });
-            if is_world && asset.is_none() {
-                warn_ignored_anims();
-                return super::ue45::convert_map(source, _output);
+            if fbx || super::ue45::using_game() {
+                let loaded = super::ue45::load(source)?;
+                let is_world = loaded.path.to_ascii_lowercase().ends_with(".umap")
+                    || loaded.package.exports.iter().any(|e| {
+                        matches!(
+                            unrealizer_core::assets::common::export_class_name(&loaded.package, e)
+                                .as_str(),
+                            "World" | "Level"
+                        )
+                    });
+                if is_world && asset.is_none() {
+                    if fbx {
+                        return Err(fbx_unsupported("a UE4/UE5 map"));
+                    }
+                    warn_ignored_anims();
+                    return super::ue45::convert_map(source, _output);
+                }
+                if fbx {
+                    warn_ignored_anims();
+                    let (mesh, _) = super::ue45::read_mesh_named(&loaded, asset)?;
+                    return write_mesh_fbx_dir(source, &mesh, _output, json);
+                }
             }
-            return super::ue45::export_textured_gltf_with_search(
-                source, asset, anims, search, _output, json,
-            );
-        }
-        if source
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("uasset"))
-        {
             return super::ue45::export_textured_gltf_with_search(
                 source, asset, anims, search, _output, json,
             );
@@ -414,7 +411,7 @@ pub fn run(
     }
 
     if let Some(report_path) = report_path {
-        super::write_json(
+        serde_json::to_writer_pretty(
             std::fs::File::create(report_path)
                 .with_context(|| format!("failed to create report {}", report_path.display()))?,
             &report_obj,
@@ -494,7 +491,9 @@ fn run_gltf_closure(
     let generation = pkg.header.generation;
     if matches!(generation, EngineGeneration::Ue4 | EngineGeneration::Ue5) {
         if fbx {
-            bail!("--to fbx does not write UE4/UE5 meshes yet: use --to gltf");
+            let loaded = super::ue45::load(source)?;
+            let (mesh, _) = super::ue45::read_mesh_named(&loaded, asset)?;
+            return write_mesh_fbx_dir(source, &mesh, output_dir, json);
         }
         return super::ue45::export_textured_gltf_with_search(
             source,
@@ -516,13 +515,10 @@ fn run_gltf_closure(
         );
     }
 
-    // UE2/UE3 StaticMeshes convert directly to a textured mesh plus collision:
+    // UE2/UE3 StaticMeshes convert directly to a mesh:
     // either when named explicitly with `--asset`, or when the package has no
     // SkeletalMesh exports (e.g., `.usx` files without `--asset`).
     if let Some((name, extra_count)) = pick_gltf_static_mesh(&pkg, asset) {
-        if fbx {
-            bail!("{name} is a StaticMesh: write it as FBX with `unrealizer export-mesh <pkg> -o out.fbx`");
-        }
         if !skins.is_empty() && !json {
             eprintln!("  note: --skin is ignored when exporting a StaticMesh");
         }
@@ -531,20 +527,29 @@ fn run_gltf_closure(
                 "  note: picked {name} ({extra_count} other StaticMesh export(s) in this package; use --asset <name> to choose)"
             );
         }
+        if fbx {
+            let mesh =
+                super::export_mesh::read_legacy_static_mesh(&pkg, &data, Some(name), source)?;
+            return write_mesh_fbx_dir(source, &mesh, output_dir, json);
+        }
         return run_gltf_static_mesh(source, &pkg, &data, name, output_dir, search, json);
     }
 
-    // Shared with the search packages (one read per batch worker).
-    let skin_packages: Vec<unrealizer_core::convert::map::SharedPackage> = skins
+    let skin_data: Vec<Vec<u8>> = skins
         .iter()
-        .map(|p| {
-            unrealizer_core::convert::map::open_shared(p)
-                .with_context(|| format!("failed to parse {}", p.display()))
+        .map(|p| Package::read_bytes(p).with_context(|| format!("failed to read {}", p.display())))
+        .collect::<anyhow::Result<_>>()?;
+    let skin_packages: Vec<Package> = skins
+        .iter()
+        .zip(&skin_data)
+        .map(|(p, bytes)| {
+            Package::parse(bytes).with_context(|| format!("failed to parse {}", p.display()))
         })
         .collect::<anyhow::Result<_>>()?;
     let skin_refs: Vec<(&Package, &[u8])> = skin_packages
         .iter()
-        .map(|s| (&s.0, s.1.as_slice()))
+        .zip(&skin_data)
+        .map(|(p, bytes)| (p, bytes.as_slice()))
         .collect();
 
     let package_name = source
@@ -607,6 +612,40 @@ fn run_gltf_closure(
     .map_err(|e| super::explain_missing_asset(e, source))?;
 
     write_gltf_closure_dir(source, asset, &closure, output_dir, report_path, json, fbx)
+}
+
+fn write_mesh_fbx_dir(
+    source: &Path,
+    mesh: &unrealizer_core::ir::IrSkeletalMesh,
+    output_dir: &Path,
+    json: bool,
+) -> anyhow::Result<()> {
+    let name = sanitize_output_stem(&mesh.name);
+    let output = output_dir.join(format!("{name}.fbx"));
+    std::fs::create_dir_all(output_dir)
+        .with_context(|| format!("failed to create {}", output_dir.display()))?;
+    super::export_mesh::write_fbx(mesh, &output)?;
+    if json {
+        let out = serde_json::json!({
+            "source": source.display().to_string(),
+            "target": "fbx",
+            "asset": mesh.name,
+            "status": "ok",
+            "output": output.display().to_string(),
+            "vertices": mesh.vertices.len(),
+            "bones": mesh.skeleton.bone_count(),
+        });
+        serde_json::to_writer_pretty(std::io::stdout(), &out)?;
+        std::io::stdout().write_all(b"\n")?;
+    } else {
+        println!(
+            "Exported {}: {} vertices, {} bones",
+            output.display(),
+            mesh.vertices.len(),
+            mesh.skeleton.bone_count()
+        );
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -872,6 +911,7 @@ fn write_gltf_closure_dir(
     json: bool,
     fbx: bool,
 ) -> anyhow::Result<()> {
+    use unrealizer_core::export::encode_texture_png;
     use unrealizer_core::export::gltf::{closure_texture_files, export_closure};
 
     std::fs::create_dir_all(output_dir)
@@ -976,17 +1016,18 @@ fn write_gltf_closure_dir(
         (path, st.vertex_count, st.bone_count, st.animation_count)
     };
 
-    let pngs: Vec<_> = closure_texture_files(closure)
-        .into_iter()
-        .map(|(file_name, texture)| (textures_dir.join(file_name), texture))
-        .collect();
-    super::write_texture_pngs(&pngs)?;
+    for (file_name, texture) in closure_texture_files(closure) {
+        let png = encode_texture_png(texture).context("failed to encode texture PNG")?;
+        let png_path = textures_dir.join(&file_name);
+        std::fs::write(&png_path, &png)
+            .with_context(|| format!("failed to write {}", png_path.display()))?;
+    }
 
     let resolved = closure.textures.iter().filter(|t| t.is_some()).count();
     let unresolved = closure.textures.len() - resolved;
 
     let closure_json_path = output_dir.join("closure.json");
-    super::write_json(
+    serde_json::to_writer_pretty(
         std::fs::File::create(&closure_json_path)
             .with_context(|| format!("failed to create {}", closure_json_path.display()))?,
         &serde_json::json!({ "manifest": closure.manifest, "report": closure.report }),
@@ -1030,7 +1071,7 @@ fn write_gltf_closure_dir(
             "manifest": closure.manifest,
             "report": closure.report,
         });
-        super::write_json(
+        serde_json::to_writer_pretty(
             std::fs::File::create(report_path)
                 .with_context(|| format!("failed to create report {}", report_path.display()))?,
             &report,
@@ -1100,6 +1141,7 @@ pub(crate) fn write_gltf_static_mesh(
     unrealizer_core::convert::map::StaticMeshClosure,
 )> {
     use unrealizer_core::convert::map::{collision_meshes, load_static_mesh, load_ue3_static_mesh};
+    use unrealizer_core::export::encode_texture_png;
     use unrealizer_core::export::gltf::export_level;
     use unrealizer_core::package::EngineGeneration;
 
@@ -1132,15 +1174,14 @@ pub(crate) fn write_gltf_static_mesh(
     std::fs::write(&gltf_path, &doc.json)
         .with_context(|| format!("failed to write {}", gltf_path.display()))?;
     std::fs::write(output_dir.join(&bin_name), &doc.bin)?;
-    let pngs: Vec<_> = unrealizer_core::export::gltf::slot_texture_files(
+    for (file_name, texture) in unrealizer_core::export::gltf::slot_texture_files(
         closure.materials.len(),
         &closure.textures,
         &closure.normal_textures,
-    )
-    .into_iter()
-    .map(|(file_name, texture)| (output_dir.join("textures").join(file_name), texture))
-    .collect();
-    super::write_texture_pngs(&pngs)?;
+    ) {
+        let png = encode_texture_png(texture).context("failed to encode texture PNG")?;
+        std::fs::write(output_dir.join("textures").join(&file_name), png)?;
+    }
     Ok((gltf_path, closure))
 }
 
@@ -1169,7 +1210,7 @@ fn run_gltf_static_mesh(
         .iter()
         .map(|(n, ok)| serde_json::json!({ "texture": n, "resolved": ok }))
         .collect();
-    super::write_json(
+    serde_json::to_writer_pretty(
         std::fs::File::create(output_dir.join("closure.json"))?,
         &serde_json::json!({
             "static_mesh": name,

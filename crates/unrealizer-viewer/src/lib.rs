@@ -25,7 +25,6 @@ pub mod details;
 pub mod diagnostics;
 pub mod export;
 pub mod file_dialog;
-mod floor_shadow;
 pub mod gpu_guard;
 pub mod history;
 pub mod loaders;

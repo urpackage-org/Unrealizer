@@ -15,12 +15,16 @@ const MAX_DIM: u32 = 4096;
 const PIXEL_ARGB1555: u8 = 0x00;
 const PIXEL_RGB565: u8 = 0x01;
 const PIXEL_ARGB4444: u8 = 0x02;
+const PIXEL_YUV422: u8 = 0x03;
 
 /// Memory layouts (`PVRT` byte 9).
 const DATA_TWIDDLED: u8 = 0x01;
 const DATA_TWIDDLED_MIPS: u8 = 0x02;
 const DATA_VQ: u8 = 0x03;
 const DATA_VQ_MIPS: u8 = 0x04;
+const DATA_PAL4: u8 = 0x05;
+const DATA_PAL8_ALT: u8 = 0x06;
+const DATA_PAL8: u8 = 0x07;
 const DATA_SMALL_VQ: u8 = 0x10;
 const DATA_SMALL_VQ_MIPS: u8 = 0x11;
 const DATA_RECTANGLE: u8 = 0x09;
@@ -51,6 +55,12 @@ pub fn decode_pvr(data: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
         return Err(ParseError::InvalidData {
             offset: (base + 12) as u64,
             message: format!("invalid PVRT dimensions {width}x{height}"),
+        });
+    }
+    if pixel_fmt == PIXEL_YUV422 && (!width.is_multiple_of(2) || !height.is_multiple_of(2)) {
+        return Err(ParseError::InvalidData {
+            offset: (base + 12) as u64,
+            message: format!("YUV422 PVRT dimensions {width}x{height} must be even"),
         });
     }
 
@@ -86,6 +96,8 @@ pub fn decode_pvr(data: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
         }
         DATA_VQ => decode_vq(payload, w, h, pixel_fmt, false, 256, base + 16)?,
         DATA_VQ_MIPS => decode_vq(payload, w, h, pixel_fmt, true, 256, base + 16)?,
+        DATA_PAL4 => decode_palette(payload, w, h, pixel_fmt, 16, base + 16)?,
+        DATA_PAL8_ALT | DATA_PAL8 => decode_palette(payload, w, h, pixel_fmt, 256, base + 16)?,
         // Small VQ: a shorter codebook sized by the texture width (PuyoTools).
         DATA_SMALL_VQ => {
             let entries = match w {
@@ -182,6 +194,17 @@ fn twiddle_index(x: usize, y: usize, w: usize, h: usize) -> usize {
     (tile_y * tiles_per_row + tile_x) * m * m + code
 }
 
+fn validate_twiddled_dimensions(w: usize, h: usize, offset: usize) -> Result<()> {
+    let tile = w.min(h);
+    if !tile.is_power_of_two() || !w.is_multiple_of(tile) || !h.is_multiple_of(tile) {
+        return Err(ParseError::InvalidData {
+            offset: offset as u64,
+            message: format!("twiddled PVRT dimensions {w}x{h} must tile square powers of two"),
+        });
+    }
+    Ok(())
+}
+
 fn decode_twiddled_or_linear(
     payload: &[u8],
     w: usize,
@@ -190,15 +213,8 @@ fn decode_twiddled_or_linear(
     twiddled: bool,
     offset: usize,
 ) -> Result<Vec<u8>> {
-    if twiddled
-        && (!w.min(h).is_power_of_two()
-            || !w.is_multiple_of(w.min(h))
-            || !h.is_multiple_of(w.min(h)))
-    {
-        return Err(ParseError::InvalidData {
-            offset: offset as u64,
-            message: format!("twiddled PVRT dimensions {w}x{h} must tile square powers of two"),
-        });
+    if twiddled {
+        validate_twiddled_dimensions(w, h, offset)?;
     }
     let need = w * h * 2;
     if payload.len() < need {
@@ -208,18 +224,89 @@ fn decode_twiddled_or_linear(
             available: payload.len(),
         });
     }
-    let mut out = vec![0u8; w * h * 4];
+    let texel = |x, y| {
+        let i = if twiddled {
+            twiddle_index(x, y, w, h)
+        } else {
+            y * w + x
+        };
+        [payload[2 * i], payload[2 * i + 1]]
+    };
+    let mut out = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        if pixel_fmt == PIXEL_YUV422 {
+            // Each horizontal pair shares chroma, even when its two words
+            // occupy different columns in Morton order.
+            for x in (0..w).step_by(2) {
+                let [u, y0] = texel(x, y);
+                let [v, y1] = texel(x + 1, y);
+                out.extend_from_slice(&yuv422_pixel(y0, u, v));
+                out.extend_from_slice(&yuv422_pixel(y1, u, v));
+            }
+        } else {
+            for x in 0..w {
+                let word = u16::from_le_bytes(texel(x, y));
+                out.extend_from_slice(&decode_pixel(word, pixel_fmt, offset as u64)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn yuv422_pixel(y: u8, u: u8, v: u8) -> [u8; 4] {
+    // Dreamcast PowerVR uses full-range luma and these hardware coefficients.
+    let (y, u, v) = (i32::from(y), i32::from(u) - 128, i32::from(v) - 128);
+    let clamp = |channel: i32| channel.clamp(0, 255) as u8;
+    [
+        clamp(y + 11 * v / 8),
+        clamp(y - (11 * u + 22 * v) / 32),
+        clamp(y + 55 * u / 32),
+        255,
+    ]
+}
+
+fn decode_palette(
+    payload: &[u8],
+    w: usize,
+    h: usize,
+    pixel_fmt: u8,
+    entries: usize,
+    offset: usize,
+) -> Result<Vec<u8>> {
+    validate_twiddled_dimensions(w, h, offset)?;
+    // Inline little-endian palette, followed by Morton-ordered indices.
+    let packed = entries == 16;
+    let table_bytes = entries * 2;
+    let index_bytes = if packed { (w * h).div_ceil(2) } else { w * h };
+    let need = table_bytes + index_bytes;
+    if payload.len() < need {
+        return Err(ParseError::UnexpectedEof {
+            offset: offset as u64,
+            needed: need,
+            available: payload.len(),
+        });
+    }
+    let (table, indices) = payload.split_at(table_bytes);
+    let palette = table
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .enumerate()
+        .map(|(i, &bytes)| {
+            let word = u16::from_le_bytes(bytes);
+            decode_pixel(word, pixel_fmt, (offset + 2 * i) as u64)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut out = Vec::with_capacity(w * h * 4);
     for y in 0..h {
         for x in 0..w {
-            let src = if twiddled {
-                twiddle_index(x, y, w, h)
+            let i = twiddle_index(x, y, w, h);
+            let index = if packed {
+                (indices[i / 2] >> (4 * (i % 2))) & 0x0f
             } else {
-                y * w + x
+                indices[i]
             };
-            let word = u16::from_le_bytes([payload[src * 2], payload[src * 2 + 1]]);
-            let rgba = decode_pixel(word, pixel_fmt, offset as u64)?;
-            let dst = (y * w + x) * 4;
-            out[dst..dst + 4].copy_from_slice(&rgba);
+            out.extend_from_slice(&palette[index as usize]);
         }
     }
     Ok(out)
@@ -383,6 +470,81 @@ mod tests {
         assert_eq!((w, h), (4, 4));
         assert_eq!(&rgba[0..4], &[255, 0, 0, 255]);
         assert_eq!(&rgba[2 * 4..2 * 4 + 4], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn decodes_yuv422_rectangle_and_twiddled() {
+        let top = [96, 100, 160, 120];
+        let bottom = [128, 200, 128, 220];
+        let expected = [
+            144, 89, 45, 255, 164, 109, 65, 255, 200, 200, 200, 255, 220, 220, 220, 255,
+        ];
+        let mut rectangle = pvr_header(PIXEL_YUV422, DATA_RECTANGLE, 2, 2, 8);
+        rectangle.extend(top);
+        rectangle.extend(bottom);
+        let mut twiddled = pvr_header(PIXEL_YUV422, DATA_TWIDDLED, 2, 2, 8);
+        twiddled.extend([96, 100, 128, 200, 160, 120, 128, 220]);
+        for pvr in [rectangle, twiddled] {
+            let (w, h, rgba) = decode_pvr(&pvr).unwrap();
+            assert_eq!((w, h), (2, 2));
+            assert_eq!(rgba, expected);
+        }
+    }
+
+    #[test]
+    fn decodes_pal4_inline_palette_and_low_nibble_first() {
+        let mut pvr = pvr_header(PIXEL_ARGB1555, DATA_PAL4, 4, 4, 32 + 8);
+        for i in 0..16u16 {
+            pvr.extend((0x8000 | ((i * 2) << 10) | (i << 5) | i).to_le_bytes());
+        }
+        pvr.extend([0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe]);
+        let (w, h, rgba) = decode_pvr(&pvr).unwrap();
+        assert_eq!((w, h), (4, 4));
+        assert_eq!(
+            &rgba[..16],
+            &[0, 0, 0, 255, 32, 16, 16, 255, 131, 65, 65, 255, 164, 82, 82, 255]
+        );
+        assert_eq!(&rgba[16..20], &[16, 8, 8, 255]);
+    }
+
+    #[test]
+    fn decodes_both_pal8_tags_with_full_inline_palette() {
+        for format in [DATA_PAL8_ALT, DATA_PAL8] {
+            let mut pvr = pvr_header(PIXEL_ARGB1555, format, 4, 4, 512 + 16);
+            for i in 0..256u16 {
+                let v = i & 31;
+                pvr.extend((0x8000 | (v << 10) | (v << 5) | v).to_le_bytes());
+            }
+            pvr.extend(0..16);
+            let (w, h, rgba) = decode_pvr(&pvr).unwrap();
+            assert_eq!((w, h), (4, 4));
+            assert_eq!(
+                &rgba[..16],
+                &[0, 0, 0, 255, 16, 16, 16, 255, 65, 65, 65, 255, 82, 82, 82, 255]
+            );
+            let last = pvr.len() - 1;
+            pvr[last] = 255;
+            assert_eq!(&decode_pvr(&pvr).unwrap().2[60..64], &[255; 4]);
+            pvr.pop();
+            assert!(matches!(
+                decode_pvr(&pvr),
+                Err(ParseError::UnexpectedEof { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_odd_yuv422_dimensions() {
+        for layout in [DATA_RECTANGLE, DATA_TWIDDLED] {
+            for (w, h) in [(3, 2), (2, 3)] {
+                let mut pvr = pvr_header(PIXEL_YUV422, layout, w, h, 12);
+                pvr.extend([128, 235].repeat(6));
+                assert!(matches!(
+                    decode_pvr(&pvr),
+                    Err(ParseError::InvalidData { message, .. }) if message.contains("must be even")
+                ));
+            }
+        }
     }
 
     #[test]

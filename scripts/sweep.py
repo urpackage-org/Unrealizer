@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 """Batch-test Unreal game packages through Unrealizer: convert, extract scripts,
 render every mesh and map, check the outputs, and report.
 
@@ -9,6 +7,7 @@ render every mesh and map, check the outputs, and report.
   sweep.py all --out DIR [--sources FILE] [--only IDS] [--list]   # every supported game found
   sweep.py report DIR          # REPORT.md, MATRIX.md, assets.jsonl, summary.json, flagged sheets
   sweep.py sheets DIR          # dense review sheets of every render, by kind
+  sweep.py fetch-unrealarchive --game "Unreal Tournament 2004" --types gametypes,mutators --out DIR
 
 A source is a game install, a mod folder, one package file, an archive
 (.zip/.rar/.7z) or a UMOD (.umod/.ut2mod/.ut4mod/.umd), a Dreamcast GD-ROM
@@ -20,7 +19,7 @@ ledger (DIR/ledger/<id>.jsonl): pass, warn, fail or skipped, with the reason.
 See docs/sweep.md.
 
 Python 3.10+ standard library. Pillow enables the image checks and sheets
-(numpy makes them faster).
+(numpy makes them faster); PyYAML is needed only by fetch-unrealarchive.
 """
 
 from __future__ import annotations
@@ -41,6 +40,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import zipfile
 
 try:
@@ -223,19 +223,6 @@ def error_line(text: str) -> str:
     lines = [l for l in lines if not l.startswith(("note:", "Wrote ", "Standing in"))]
     errs = [l for l in lines if l.lower().startswith(("error", "panic", "warning: failed"))]
     return (errs or lines or [""])[-1]
-
-
-def render_failure(rc, log_text: str) -> str:
-    """Say how a render ended (exit code or signal) and its error, then the end of its log."""
-    if isinstance(rc, int) and rc < 0:
-        how = f"killed by signal {-rc}"
-    elif rc == 0:
-        how = "exit 0 but no image written"
-    else:
-        how = f"exit {rc}"
-    err = error_line(log_text)
-    tail = log_text[-300:]
-    return f"{tail}\nerror: render {how}" + (f" ({err})" if err and not err.startswith("render: Loaded") else "")
 
 
 def sha1_file(p: Path) -> str:
@@ -1414,22 +1401,12 @@ class Sweep:
                     cmd += ["--anim", pose[0], "--time", str(pose[1])]
             png.unlink(missing_ok=True)
             rc, log_text, dt = self.run(cmd + self.extra, a.timeout)
-            retried = None
-            if rc not in (0, "timeout") or (rc == 0 and not written(png)):
-                # Retry once: a render that fails only under load (GPU contention, a crash
-                # in the driver) passes the second time and is reported as flaky, not failed.
-                retried = render_failure(rc, log_text)
-                png.unlink(missing_ok=True)
-                rc, log_text, dt2 = self.run(cmd + self.extra, a.timeout)
-                dt += dt2
             r = {"key": key, "package": p["path"], "kind": kind, "asset": name, "png": str(png),
                  "rc": rc, "seconds": round(dt, 2)}
-            if retried and rc == 0 and written(png):
-                r["flaky"] = retried
             if pose:
                 r["anim"] = pose[0]
             if rc != 0 or not written(png):
-                r["error"] = ("timed out after %ss" % a.timeout) if rc == "timeout" else render_failure(rc, log_text)
+                r["error"] = ("timed out after %ss" % a.timeout) if rc == "timeout" else (log_text[-400:] or f"rc={rc}, no image")
             else:
                 try:
                     r |= check_png(png)
@@ -1597,14 +1574,6 @@ def judge_mesh(kind: str, in_contents: bool, r: dict | None, ra: dict | None, g:
     return "pass", "" if r else "converted, not rendered"
 
 
-def not_a_package(path: str, notes: str) -> str:
-    """Why a file with a package extension is not a package, or ''. UT2004 ships
-    Karma physics data as XML `.ka` files next to the binary ones."""
-    if path.lower().endswith(".ka") and ("XML" in notes or "text" in notes.lower() or not notes):
-        return "Karma XML data, not a package"
-    return ""
-
-
 def build_ledger(info: dict, packages: list[dict], lists: dict, renders: list[dict], gltf: dict,
                  scripts: list[dict], music: dict, items: dict, maps: list[dict], scripts_ran: bool = True) -> list[dict]:
     """One row per asset export of every package (other classes: one row per class with a
@@ -1625,9 +1594,8 @@ def build_ledger(info: dict, packages: list[dict], lists: dict, renders: list[di
 
         if st == "unreadable":
             umod = path.lower().endswith(UMOD_EXT)
-            plain = not_a_package(path, notes)
-            row("package", Path(path).name, "skipped" if umod or plain else "fail",
-                "container, unpacked by the sweep" if umod else plain or f"unreadable: {notes[:200]}")
+            row("package", Path(path).name, "skipped" if umod else "fail",
+                "container, unpacked by the sweep" if umod else f"unreadable: {notes[:200]}")
             continue
         c = p.get("contents") or {}
         rec = lists.get(path) or {}
@@ -1939,8 +1907,8 @@ def evaluate(r: dict) -> dict:
         notes = "; ".join(p.get("notes") or []) if isinstance(p.get("notes"), list) else str(p.get("notes") or "")
         if p["status"] == "failed":
             fails.append(("package-failed", f"package `{path}` failed: {notes[:160]}", notes or "failed"))
-        elif p["status"] == "unreadable" and (path.lower().endswith(UMOD_EXT) or not_a_package(path, notes)):
-            pass  # UMOD containers are unpacked by the sweep itself; Karma XML is not a package
+        elif p["status"] == "unreadable" and path.lower().endswith(UMOD_EXT):
+            pass  # UMOD containers are unpacked by the sweep itself
         elif p["status"] == "unreadable":
             fails.append(("package-unreadable", f"package `{path}` unreadable: {notes[:160]}", notes or "unreadable"))
         elif p["status"] == "partial":
@@ -1968,10 +1936,6 @@ def evaluate(r: dict) -> dict:
             fails.append((cat, f"{what}: {error_line(x['error'])[-160:]}", x["error"]))
         elif x.get("coverage", 1) == 0:
             fails.append(("render-blank", f"{what}: blank image", "blank image"))
-    flaky = [x for x in rend if x.get("flaky") and not x.get("error")]
-    if flaky:
-        warns.append(f"{len(flaky)} render(s) failed once and passed on retry, e.g. `{flaky[0]['package']}` "
-                     f"{flaky[0].get('asset') or ''}: {error_line(flaky[0]['flaky'])[-120:]}")
     stills = [x for x in rend if not x.get("error") and x["kind"] not in ("map-inside", "mesh-anim")]
     white = [x for x in stills if x.get("white", 0) > 0.5]
     magenta = [x for x in rend if not x.get("error") and x.get("magenta", 0) > 0.3 and x["kind"] != "mesh-anim"]
@@ -2283,6 +2247,113 @@ def cmd_sheets(args) -> int:
 
 
 # ---------------------------------------------------------------------------
+# fetch-unrealarchive
+# ---------------------------------------------------------------------------
+
+UAD_REPO = "https://github.com/unreal-archive/unreal-archive-data"
+UAD_TYPES = {t.lower(): t for t in ("Maps", "MapPacks", "Mutators", "Models", "Skins", "Voices", "Announcers")}
+
+
+def pick_urls(downloads: list) -> list[str]:
+    ok = [d["url"] for d in downloads or [] if isinstance(d, dict) and d.get("state", "OK") == "OK"
+          and d.get("direct", True) and "url" in d]
+    return ok
+
+
+def load_uad_items(data: Path, game: str, types: list[str]) -> list[dict]:
+    try:
+        import yaml
+    except ImportError:
+        sys.exit("fetch-unrealarchive needs PyYAML (pip install pyyaml)")
+    items = []
+    for t in types:
+        if t == "gametypes":
+            for y in sorted((data / "gametypes" / game).glob("*/gametype.yml")):
+                d = yaml.safe_load(y.read_text())
+                best = None
+                for rel in d.get("releases") or []:
+                    for f in rel.get("files") or []:
+                        if f.get("platform", "ANY") in ("ANY", "WINDOWS") and (not best or f.get("fileSize", 0) > best.get("fileSize", 0)):
+                            best = f
+                if best:
+                    items.append({"type": "gametype", "name": d["name"], "file": best.get("originalFilename") or Path(best["localFile"]).name,
+                                  "size": best.get("fileSize", 0), "sha1": best.get("hash"), "urls": pick_urls(best.get("downloads"))})
+        else:
+            folder = UAD_TYPES.get(t.lower(), t)
+            for y in sorted((data / "content" / game / folder).rglob("*.yml")):
+                text = y.read_text()
+                if text.startswith("--- !<"):  # strip the Java type tag
+                    text = "---\n" + text.split("\n", 1)[1]
+                d = yaml.safe_load(text)
+                if not d or d.get("deleted"):
+                    continue
+                items.append({"type": str(d.get("contentType", folder)).lower(), "name": d.get("name"), "file": d.get("originalFilename"),
+                              "size": d.get("fileSize", 0), "sha1": d.get("hash"), "urls": pick_urls(d.get("downloads"))})
+    return items
+
+
+def sparse_clone(dest: Path, game: str, types: list[str]) -> None:
+    paths = [f"gametypes/{game}" if t == "gametypes" else f"content/{game}/{UAD_TYPES.get(t.lower(), t)}" for t in types]
+    if not (dest / ".git").exists():
+        subprocess.run(["git", "clone", "--filter=blob:none", "--no-checkout", "--depth", "1", UAD_REPO, str(dest)], check=True)
+    subprocess.run(["git", "-C", str(dest), "sparse-checkout", "set", *paths], check=True)
+    subprocess.run(["git", "-C", str(dest), "checkout"], check=True)
+
+
+def download(item: dict, dest_dir: Path) -> str:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    out = dest_dir / item["file"]
+    if out.exists() and (not item["sha1"] or sha1_file(out) == item["sha1"]):
+        return "cached"
+    for url in item["urls"]:
+        part = out.with_name(out.name + ".part")
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "unrealizer-sweep"})
+            with urllib.request.urlopen(req, timeout=120) as r, open(part, "wb") as f:
+                shutil.copyfileobj(r, f, 1 << 20)
+        except OSError as e:
+            part.unlink(missing_ok=True)
+            log(f"  {url}: {e}")
+            continue
+        if item["sha1"] and sha1_file(part) != item["sha1"]:
+            part.unlink()
+            log(f"  {url}: SHA-1 mismatch")
+            continue
+        os.replace(part, out)
+        return "ok " + url.split("/")[2]
+    return "FAILED"
+
+
+def cmd_fetch(args) -> int:
+    out = Path(args.out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    types = [t.strip() for t in args.types.split(",") if t.strip()]
+    data = Path(args.data).resolve() if args.data else out / "unreal-archive-data"
+    if not args.data:
+        sparse_clone(data, args.game, types)
+    items = load_uad_items(data, args.game, types)
+    if args.match:
+        items = [i for i in items if args.match.lower() in (i["name"] or "").lower()]
+    items = [i for i in items if i["file"] and i["urls"]][: args.limit or None]
+    used = set()
+    for i in items:
+        base, n = safe_id(i["name"] or i["file"]), 2
+        i["id"] = base
+        while i["id"] in used:
+            i["id"], n = f"{base}-{n}", n + 1
+        used.add(i["id"])
+    (out / "manifest.json").write_text(json.dumps(items, indent=1))
+    total = sum(i["size"] or 0 for i in items)
+    log(f"{len(items)} item(s), {total / 1e6:.0f} MB -> {out / 'manifest.json'}")
+    for i in items:
+        status = "listed" if args.dry_run else download(i, out / "downloads" / i["id"])
+        log(f"{i['type'][:9]:9} {i['name'][:50]:50} {(i['size'] or 0) / 1e6:7.1f} MB  {status}")
+    if not args.dry_run:
+        log(f"next: {Path(sys.argv[0]).name} run {out}/downloads/*/* --out <dir>")
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -2339,6 +2410,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--per", type=int, default=96)
     s.set_defaults(func=cmd_sheets)
 
+    f = sub.add_parser("fetch-unrealarchive", help="download items listed by unreal-archive-data (SHA-1 checked)")
+    f.add_argument("--game", required=True, help='e.g. "Unreal Tournament 2004"')
+    f.add_argument("--types", default="gametypes", help="gametypes,maps,mappacks,mutators,models,skins,voices")
+    f.add_argument("--out", required=True)
+    f.add_argument("--data", help="existing unreal-archive-data checkout (skips the sparse clone)")
+    f.add_argument("--match", help="only items whose name contains this text")
+    f.add_argument("--limit", type=int, default=0)
+    f.add_argument("--dry-run", action="store_true", help="write manifest.json, download nothing")
+    f.set_defaults(func=cmd_fetch)
     return ap
 
 

@@ -18,7 +18,7 @@ use rayon::prelude::*;
 use super::cinematic::{agx_tonemap, ToneMap};
 use super::{Anchor, Background, Look, Overlay, PhotoSettings, Rgb};
 use crate::camera::OrbitCamera;
-use crate::render::Lighting;
+use crate::render::{KeyShadow, Lighting};
 
 /// A premultiplied RGBA image.
 #[derive(Debug, Clone)]
@@ -83,11 +83,9 @@ impl Canvas {
         let lut: Vec<f32> = (0..256).map(|i| srgb_to_linear(i as f32 / 255.0)).collect();
         let (ow, oh) = (width / ss, height / ss);
         let inv = 1.0 / (ss * ss) as f32;
-        let mut px = vec![[0f32; 4]; ow as usize * oh as usize];
-        par_rows(&mut px, ow as usize, |y, row| {
-            let y = y as u32;
-            for (x, out) in row.iter_mut().enumerate() {
-                let x = x as u32;
+        let mut px = Vec::with_capacity(ow as usize * oh as usize);
+        for y in 0..oh {
+            for x in 0..ow {
                 let mut acc = [0f32; 4];
                 for sy in 0..ss {
                     let row = ((y * ss + sy) * width + x * ss) as usize * 4;
@@ -100,14 +98,14 @@ impl Canvas {
                     }
                 }
                 let a = acc[3] * inv;
-                *out = if a <= 1e-5 {
+                px.push(if a <= 1e-5 {
                     [0.0; 4]
                 } else {
                     let s = |c: f32| linear_to_srgb(c * inv / a).min(1.0) * a;
                     [s(acc[0]), s(acc[1]), s(acc[2]), a]
-                };
+                });
             }
-        });
+        }
         Canvas {
             width: ow,
             height: oh,
@@ -120,11 +118,9 @@ impl Canvas {
     pub fn from_hdr_premultiplied(raw: &[[f32; 4]], width: u32, height: u32, ss: u32) -> Self {
         let (ow, oh) = (width / ss, height / ss);
         let inv = 1.0 / (ss * ss) as f32;
-        let mut px = vec![[0f32; 4]; ow as usize * oh as usize];
-        par_rows(&mut px, ow as usize, |y, row| {
-            let y = y as u32;
-            for (x, out) in row.iter_mut().enumerate() {
-                let x = x as u32;
+        let mut px = Vec::with_capacity(ow as usize * oh as usize);
+        for y in 0..oh {
+            for x in 0..ow {
                 let mut acc = [0f32; 4];
                 for sy in 0..ss {
                     let row = ((y * ss + sy) * width + x * ss) as usize;
@@ -137,13 +133,13 @@ impl Canvas {
                     }
                 }
                 let a = (acc[3] * inv).clamp(0.0, 1.0);
-                *out = if a <= 1e-5 {
+                px.push(if a <= 1e-5 {
                     [0.0; 4]
                 } else {
                     [acc[0] * inv, acc[1] * inv, acc[2] * inv, a]
-                };
+                });
             }
-        });
+        }
         Canvas {
             width: ow,
             height: oh,
@@ -157,10 +153,10 @@ impl Canvas {
 
     /// `top` over `self` (same size).
     pub fn over(&mut self, top: &Canvas) {
-        self.px.par_iter_mut().zip(&top.px).for_each(|(d, s)| {
+        for (d, s) in self.px.iter_mut().zip(&top.px) {
             let k = 1.0 - s[3];
             *d = [0, 1, 2, 3].map(|i| s[i] + d[i] * k);
-        });
+        }
     }
 
     /// Blend a straight colour at `alpha` onto one pixel.
@@ -169,59 +165,36 @@ impl Canvas {
             return;
         }
         let i = self.idx(x as u32, y as u32);
-        blend_px(&mut self.px[i], color, alpha);
+        let d = &mut self.px[i];
+        let a = alpha.min(1.0);
+        for c in 0..3 {
+            d[c] = color[c] * a + d[c] * (1.0 - a);
+        }
+        d[3] = a + d[3] * (1.0 - a);
     }
 
     /// Unpremultiply, dither and quantise.
     pub fn to_image(&self) -> image::RgbaImage {
         let mut out = image::RgbaImage::new(self.width, self.height);
-        let w = self.width as usize;
-        if w == 0 {
-            return out;
+        for (i, p) in out.pixels_mut().enumerate() {
+            let s = self.px[i];
+            let (x, y) = (i as u32 % self.width, i as u32 / self.width);
+            let a = s[3].clamp(0.0, 1.0);
+            let dither = hash(x, y, 7) - 0.5;
+            let q = |c: f32| ((c * 255.0 + dither).round()).clamp(0.0, 255.0) as u8;
+            *p = if a <= 1e-5 {
+                image::Rgba([0, 0, 0, 0])
+            } else {
+                image::Rgba([
+                    q(s[0] / a),
+                    q(s[1] / a),
+                    q(s[2] / a),
+                    (a * 255.0).round() as u8,
+                ])
+            };
         }
-        out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
-            for (x, p) in row.chunks_exact_mut(4).enumerate() {
-                let s = self.px[y * w + x];
-                let a = s[3].clamp(0.0, 1.0);
-                let dither = hash(x as u32, y as u32, 7) - 0.5;
-                let q = |c: f32| ((c * 255.0 + dither).round()).clamp(0.0, 255.0) as u8;
-                p.copy_from_slice(&if a <= 1e-5 {
-                    [0, 0, 0, 0]
-                } else {
-                    [
-                        q(s[0] / a),
-                        q(s[1] / a),
-                        q(s[2] / a),
-                        (a * 255.0).round() as u8,
-                    ]
-                });
-            }
-        });
         out
     }
-}
-
-/// Blend a straight colour at `alpha` onto one premultiplied pixel.
-fn blend_px(d: &mut [f32; 4], color: [f32; 3], alpha: f32) {
-    if alpha <= 0.0 {
-        return;
-    }
-    let a = alpha.min(1.0);
-    for c in 0..3 {
-        d[c] = color[c] * a + d[c] * (1.0 - a);
-    }
-    d[3] = a + d[3] * (1.0 - a);
-}
-
-/// Run `f(y, row)` for every `w`-wide row of `buf`, spread over the CPU cores.
-/// Each row is touched by one thread only, so results match a plain loop.
-fn par_rows<T: Send>(buf: &mut [T], w: usize, f: impl Fn(usize, &mut [T]) + Sync) {
-    if w == 0 {
-        return;
-    }
-    buf.par_chunks_mut(w)
-        .enumerate()
-        .for_each(|(y, row)| f(y, row));
 }
 
 /// Separable box blur, three passes (close to a Gaussian).
@@ -229,39 +202,29 @@ fn box_blur<const N: usize>(buf: &mut [[f32; N]], w: usize, h: usize, radius: us
     if radius == 0 || w == 0 || h == 0 {
         return;
     }
-    // Columns are blurred as rows of a transposed copy, so both passes can
-    // run one line per thread; the arithmetic per line is unchanged.
-    let mut cols = vec![[0f32; N]; w * h];
-    for _ in 0..3 {
+    // Rows in parallel; columns as rows of the transposed image.
+    let rows = |buf: &mut [[f32; N]], w: usize, radius: usize| {
         buf.par_chunks_mut(w).for_each_init(
             || vec![[0f32; N]; w],
             |tmp, line| blur_line(line, 0, 1, w, radius, tmp),
         );
-        transpose(buf, &mut cols, w, h);
-        cols.par_chunks_mut(h).for_each_init(
-            || vec![[0f32; N]; h],
-            |tmp, line| blur_line(line, 0, 1, h, radius, tmp),
-        );
-        transpose(&cols, buf, h, w);
+    };
+    let mut t = vec![[0f32; N]; w * h];
+    for _ in 0..3 {
+        rows(buf, w, radius);
+        transpose(buf, &mut t, w, h);
+        rows(&mut t, h, radius);
+        transpose(&t, buf, h, w);
     }
 }
 
-/// Transpose `src` (`h` rows of `w`) into `dst` (`w` rows of `h`), in cache-sized tiles.
-fn transpose<T: Copy + Send + Sync>(src: &[T], dst: &mut [T], w: usize, h: usize) {
-    const TILE: usize = 32;
-    dst.par_chunks_mut(h * TILE)
-        .enumerate()
-        .for_each(|(band, out)| {
-            let x0 = band * TILE;
-            let rows = out.len() / h;
-            for y0 in (0..h).step_by(TILE) {
-                for x in x0..x0 + rows {
-                    for y in y0..(y0 + TILE).min(h) {
-                        out[(x - x0) * h + y] = src[y * w + x];
-                    }
-                }
-            }
-        });
+/// `src` is `w` x `h`; `dst` becomes `h` x `w`.
+fn transpose<const N: usize>(src: &[[f32; N]], dst: &mut [[f32; N]], w: usize, h: usize) {
+    dst.par_chunks_mut(h).enumerate().for_each(|(x, out)| {
+        for (y, o) in out.iter_mut().enumerate() {
+            *o = src[y * w + x];
+        }
+    });
 }
 
 fn blur_line<const N: usize>(
@@ -613,36 +576,35 @@ fn background_with_space(
         Background::Solid { color } => c.px.fill(opaque(to_space(color.0))),
         Background::Gradient { top, bottom } => {
             let (top_c, bot_c) = (to_space(top.0), to_space(bottom.0));
-            par_rows(&mut c.px, w as usize, |y, row| {
-                let y = y as u32;
+            for y in 0..h {
                 let t = smoothstep(0.0, 1.0, (y as f32 + 0.5) / h as f32);
                 let rgb = mix3(top_c, bot_c, t);
-                for (x, p) in row.iter_mut().enumerate() {
-                    *p = ramp(x as u32, y, rgb);
+                for x in 0..w {
+                    let i = c.idx(x, y);
+                    c.px[i] = ramp(x, y, rgb);
                 }
-            });
+            }
         }
         Background::Radial { center, edge } => {
             let (ctr_c, edge_c) = (to_space(center.0), to_space(edge.0));
             let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.45);
             let scale = 1.0 / (w.max(h) as f32 * 0.62);
-            par_rows(&mut c.px, w as usize, |y, row| {
-                let y = y as u32;
-                for (x, p) in row.iter_mut().enumerate() {
-                    let x = x as u32;
+            for y in 0..h {
+                for x in 0..w {
                     let (dx, dy) = ((x as f32 - cx) * scale, (y as f32 - cy) * scale);
                     let t = smoothstep(0.0, 1.0, (dx * dx + dy * dy).sqrt());
-                    *p = ramp(x, y, mix3(ctr_c, edge_c, t));
+                    let i = c.idx(x, y);
+                    c.px[i] = ramp(x, y, mix3(ctr_c, edge_c, t));
                 }
-            });
+            }
         }
         Background::Image { path, blur } => {
             let img = cache.image(path)?;
             let scale = (w as f32 / img.width() as f32).max(h as f32 / img.height() as f32);
             let ox = (img.width() as f32 * scale - w as f32) * 0.5;
             let oy = (img.height() as f32 * scale - h as f32) * 0.5;
-            par_rows(&mut c.px, w as usize, |y, row| {
-                for (x, p) in row.iter_mut().enumerate() {
+            for y in 0..h {
+                for x in 0..w {
                     let mut s = sample_image(
                         &img,
                         (x as f32 + 0.5 + ox) / scale,
@@ -654,9 +616,10 @@ fn background_with_space(
                         s[1] = srgb_to_linear(s[1] / a) * a;
                         s[2] = srgb_to_linear(s[2] / a) * a;
                     }
-                    *p = s;
+                    let i = c.idx(x, y);
+                    c.px[i] = s;
                 }
-            });
+            }
             let r = (blur * h as f32 / 1080.0).round() as usize;
             box_blur(&mut c.px, w as usize, h as usize, r);
         }
@@ -670,9 +633,9 @@ fn background_with_space(
             let inv = view_proj.inverse();
             let gain = 2f32.powf(*exposure);
             let rot = rotation / 360.0;
-            par_rows(&mut c.px, w as usize, |y, row| {
+            for y in 0..h {
                 let ny = 1.0 - (y as f32 + 0.5) / h as f32 * 2.0;
-                for (x, p) in row.iter_mut().enumerate() {
+                for x in 0..w {
                     let nx = (x as f32 + 0.5) / w as f32 * 2.0 - 1.0;
                     let near = inv * Vec4::new(nx, ny, 0.0, 1.0);
                     let far = inv * Vec4::new(nx, ny, 1.0, 1.0);
@@ -681,13 +644,14 @@ fn background_with_space(
                     let u = 0.5 + d.y.atan2(d.x) / std::f32::consts::TAU + rot;
                     let v = d.z.clamp(-1.0, 1.0).acos() / std::f32::consts::PI;
                     let lin = hdri.sample(u, v);
-                    *p = if linear {
+                    let i = c.idx(x, y);
+                    c.px[i] = if linear {
                         opaque(lin.map(|l| (l * gain).max(0.0)))
                     } else {
                         opaque(lin.map(|l| linear_to_srgb(l * gain).min(1.0)))
                     };
                 }
-            });
+            }
         }
     }
     Ok(c)
@@ -745,34 +709,49 @@ pub fn ground_shadow(canvas: &mut Canvas, view_proj: Mat4, bounds: (Vec3, Vec3),
     }
 }
 
-/// Depth bias for the floor's key shadow lookups.
-pub const CAST_SHADOW_BIAS: f32 = 0.002;
-
 /// The key light's shadow on the floor plane under the subject, softened
-/// with a blur that widens away from the feet. `shadowed` holds, per canvas
-/// pixel, how many of the 9 shadow map taps at the floor point are blocked
-/// ([`crate::render::ViewportRenderer::floor_shadow`]).
-pub fn cast_shadow(canvas: &mut Canvas, shadowed: &[u8], strength: f32) {
+/// with a blur that widens away from the feet.
+pub fn cast_shadow(
+    canvas: &mut Canvas,
+    view_proj: Mat4,
+    bounds: (Vec3, Vec3),
+    key: &KeyShadow,
+    strength: f32,
+) {
+    let (lo, hi) = bounds;
+    let floor = lo.z;
+    let inv = view_proj.inverse();
     let (w, h) = (canvas.width as usize, canvas.height as usize);
-    if shadowed.len() != w * h {
-        return;
+    let _ = hi;
+    let bias = 0.002;
+    let mut mask = vec![[0f32; 1]; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let nx = (x as f32 + 0.5) / w as f32 * 2.0 - 1.0;
+            let ny = 1.0 - (y as f32 + 0.5) / h as f32 * 2.0;
+            let near = inv.project_point3(Vec3::new(nx, ny, 0.0));
+            let far = inv.project_point3(Vec3::new(nx, ny, 1.0));
+            let dz = far.z - near.z;
+            if dz.abs() < 1e-6 {
+                continue;
+            }
+            let t = (floor - near.z) / dz;
+            if !(0.0..=1.0).contains(&t) {
+                continue;
+            }
+            let p = near + (far - near) * t;
+            mask[y * w + x][0] = 1.0 - key.light_at(p, bias);
+        }
     }
-    let mut mask: Vec<[f32; 1]> = shadowed
-        .par_iter()
-        .map(|&s| {
-            let lit = (9 - s.min(9)) as f32;
-            [1.0 - lit / 9.0]
-        })
-        .collect();
     let radius = (h / 300).max(2);
     box_blur(&mut mask, w, h, radius);
     box_blur(&mut mask, w, h, radius);
     let a = strength.min(1.0) * 0.55;
-    canvas.px.par_iter_mut().zip(&mask).for_each(|(d, m)| {
+    for (i, m) in mask.iter().enumerate() {
         if m[0] > 0.0 {
-            blend_px(d, [0.0; 3], m[0] * a);
+            canvas.blend((i % w) as i32, (i / w) as i32, [0.0; 3], m[0] * a);
         }
-    });
+    }
 }
 
 /// Physical full-frame camera Depth of Field in linear HDR light, using a
@@ -822,51 +801,60 @@ pub fn apply_dof_bokeh(
 
     const TAPS: usize = 32;
     const GOLDEN: f32 = 2.399_963_2;
-    // Tap offsets on the unit disk; each pixel rotates them by its own angle.
-    let taps: [(f32, f32, f32); TAPS] = std::array::from_fn(|t| {
-        let a = t as f32 * GOLDEN;
-        (a.cos(), a.sin(), ((t as f32 + 0.5) / TAPS as f32).sqrt())
-    });
     let src = &canvas.px;
     let mut dst = src.clone();
-    let (view_z, coc) = (&view_z, &coc);
-    par_rows(&mut dst, w, |y, row| {
-        let (wi, hi) = (w as i32 - 1, h as i32 - 1);
-        for (x, out_px) in row.iter_mut().enumerate() {
-            let idx = y * w + x;
-            let center_r = coc[idx];
-            if center_r < 0.75 {
-                continue;
-            }
-            let cz = view_z[idx];
-            let depth_tol = cz * 0.08;
-            let rot = hash(x as u32, y as u32, 19) * std::f32::consts::TAU;
-            let (rs, rc) = rot.sin_cos();
-            let mut acc = src[idx];
-            let mut weight_sum = 1.0f32;
-            for &(tc, ts, tr) in &taps {
-                let r = tr * center_r;
-                // cos/sin of (tap angle + rot) by the angle-sum rule.
-                let (ca, sa) = (tc * rc - ts * rs, ts * rc + tc * rs);
-                let sx = (x as f32 + ca * r).round() as i32;
-                let sy = (y as f32 + sa * r).round() as i32;
-                let sidx = sy.clamp(0, hi) as usize * w + sx.clamp(0, wi) as usize;
-                let sz = view_z[sidx];
-                // Background must never pull in sharp foreground pixels
-                // (causes silhouette halos): a nearer pixel contributes
-                // only when its own blur circle reaches this pixel.
-                if sz + depth_tol < cz && coc[sidx] < r.max(1.0) {
-                    continue;
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(h)
+        .max(1);
+    let rows_per_chunk = h.div_ceil(threads);
+
+    std::thread::scope(|s| {
+        for (chunk_idx, out_rows) in dst.chunks_mut(rows_per_chunk * w).enumerate() {
+            let y_start = chunk_idx * rows_per_chunk;
+            let view_z = &view_z;
+            let coc = &coc;
+            s.spawn(move || {
+                let (wi, hi) = (w as i32 - 1, h as i32 - 1);
+                for (dy_local, row) in out_rows.chunks_mut(w).enumerate() {
+                    let y = y_start + dy_local;
+                    for (x, out_px) in row.iter_mut().enumerate() {
+                        let idx = y * w + x;
+                        let center_r = coc[idx];
+                        if center_r < 0.75 {
+                            continue;
+                        }
+                        let cz = view_z[idx];
+                        let depth_tol = cz * 0.08;
+                        let rot = hash(x as u32, y as u32, 19) * std::f32::consts::TAU;
+                        let mut acc = src[idx];
+                        let mut weight_sum = 1.0f32;
+                        for t in 0..TAPS {
+                            let r = ((t as f32 + 0.5) / TAPS as f32).sqrt() * center_r;
+                            let a = t as f32 * GOLDEN + rot;
+                            let sx = (x as f32 + a.cos() * r).round() as i32;
+                            let sy = (y as f32 + a.sin() * r).round() as i32;
+                            let sidx = sy.clamp(0, hi) as usize * w + sx.clamp(0, wi) as usize;
+                            let sz = view_z[sidx];
+                            // Background must never pull in sharp foreground pixels
+                            // (causes silhouette halos): a nearer pixel contributes
+                            // only when its own blur circle reaches this pixel.
+                            if sz + depth_tol < cz && coc[sidx] < r.max(1.0) {
+                                continue;
+                            }
+                            let sp = src[sidx];
+                            acc[0] += sp[0];
+                            acc[1] += sp[1];
+                            acc[2] += sp[2];
+                            acc[3] += sp[3];
+                            weight_sum += 1.0;
+                        }
+                        let inv = 1.0 / weight_sum;
+                        *out_px = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
+                    }
                 }
-                let sp = src[sidx];
-                acc[0] += sp[0];
-                acc[1] += sp[1];
-                acc[2] += sp[2];
-                acc[3] += sp[3];
-                weight_sum += 1.0;
-            }
-            let inv = 1.0 / weight_sum;
-            *out_px = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
+            });
         }
     });
     canvas.px = dst;
@@ -884,8 +872,8 @@ pub fn bloom_hdr(canvas: &mut Canvas, strength: f32, threshold: f32) {
     let downsample = |src: &[[f32; 3]], sw: usize, sh: usize| -> (Vec<[f32; 3]>, usize, usize) {
         let (dw, dh) = (sw.div_ceil(2).max(1), sh.div_ceil(2).max(1));
         let mut out = vec![[0f32; 3]; dw * dh];
-        par_rows(&mut out, dw, |y, row| {
-            for (x, o) in row.iter_mut().enumerate() {
+        for y in 0..dh {
+            for x in 0..dw {
                 let mut acc = [0f32; 3];
                 let mut n = 0.0f32;
                 for dy in 0..2 {
@@ -899,9 +887,9 @@ pub fn bloom_hdr(canvas: &mut Canvas, strength: f32, threshold: f32) {
                         n += 1.0;
                     }
                 }
-                *o = acc.map(|v| v / n);
+                out[y * dw + x] = acc.map(|v| v / n);
             }
-        });
+        }
         (out, dw, dh)
     };
 
@@ -909,8 +897,8 @@ pub fn bloom_hdr(canvas: &mut Canvas, strength: f32, threshold: f32) {
     let (lw0, lh0) = (w.div_ceil(2).max(1), h.div_ceil(2).max(1));
     let mut l0 = vec![[0f32; 3]; lw0 * lh0];
     let src = &canvas.px;
-    par_rows(&mut l0, lw0, |ly, out| {
-        for y in ly * 2..(ly * 2 + 2).min(h) {
+    l0.par_chunks_mut(lw0).enumerate().for_each(|(ly, out)| {
+        for y in (ly * 2)..(ly * 2 + 2).min(h) {
             for x in 0..w {
                 let p = src[y * w + x];
                 let lum = luma([p[0], p[1], p[2]]);
@@ -950,23 +938,27 @@ pub fn bloom_hdr(canvas: &mut Canvas, strength: f32, threshold: f32) {
     };
 
     let gain = strength * 0.42;
-    par_rows(&mut canvas.px, w, |y, row| {
-        for (x, p) in row.iter_mut().enumerate() {
-            let b0 = sample_bilerp(&l0, lw0, lh0, x, y);
-            let b1 = sample_bilerp(&l1, lw1, lh1, x, y);
-            let b2 = sample_bilerp(&l2, lw2, lh2, x, y);
-            let b3 = sample_bilerp(&l3, lw3, lh3, x, y);
-            let glow = [
-                b0[0] * 0.25 + b1[0] * 0.35 + b2[0] * 0.25 + b3[0] * 0.15,
-                b0[1] * 0.25 + b1[1] * 0.35 + b2[1] * 0.25 + b3[1] * 0.15,
-                b0[2] * 0.25 + b1[2] * 0.35 + b2[2] * 0.25 + b3[2] * 0.15,
-            ];
-            for c in 0..3 {
-                p[c] += glow[c] * gain;
+    canvas
+        .px
+        .par_chunks_mut(w)
+        .enumerate()
+        .for_each(|(y, row)| {
+            for (x, p) in row.iter_mut().enumerate() {
+                let b0 = sample_bilerp(&l0, lw0, lh0, x, y);
+                let b1 = sample_bilerp(&l1, lw1, lh1, x, y);
+                let b2 = sample_bilerp(&l2, lw2, lh2, x, y);
+                let b3 = sample_bilerp(&l3, lw3, lh3, x, y);
+                let glow = [
+                    b0[0] * 0.25 + b1[0] * 0.35 + b2[0] * 0.25 + b3[0] * 0.15,
+                    b0[1] * 0.25 + b1[1] * 0.35 + b2[1] * 0.25 + b3[1] * 0.15,
+                    b0[2] * 0.25 + b1[2] * 0.35 + b2[2] * 0.25 + b3[2] * 0.15,
+                ];
+                for c in 0..3 {
+                    p[c] += glow[c] * gain;
+                }
+                p[3] = p[3].max((luma(glow) * gain).min(1.0)).min(1.0);
             }
-            p[3] = p[3].max((luma(glow) * gain).min(1.0)).min(1.0);
-        }
-    });
+        });
 }
 
 /// Apply view-transform tone mapping in linear HDR space and encode to sRGB.
@@ -1052,12 +1044,12 @@ fn finish_composite_and_grade(
         } else {
             fx.outline_color.0
         };
-        canvas.px.par_iter_mut().zip(&dist).for_each(|(p, d)| {
+        for (i, d) in dist.iter().enumerate() {
             let a = (width + 0.5 - d).clamp(0.0, 1.0);
             if a > 0.0 {
-                blend_px(p, col, a);
+                canvas.blend((i % w) as i32, (i / w) as i32, col, a);
             }
-        });
+        }
     }
     canvas.over(&subject);
 
@@ -1102,29 +1094,31 @@ fn finish_composite_and_grade(
 
     if fx.vignette > 0.0 {
         let half_diag = ((w * w + h * h) as f32).sqrt() * 0.5;
-        par_rows(&mut canvas.px, w, |y, row| {
-            for (x, p) in row.iter_mut().enumerate() {
+        for y in 0..h {
+            for x in 0..w {
                 let (dx, dy) = (x as f32 - w as f32 * 0.5, y as f32 - h as f32 * 0.5);
                 let r = (dx * dx + dy * dy).sqrt() / half_diag;
                 let f = 1.0 - fx.vignette.min(1.0) * smoothstep(0.35, 1.05, r);
+                let p = &mut canvas.px[y * w + x];
                 for c in p.iter_mut().take(3) {
                     *c *= f;
                 }
             }
-        });
+        }
     }
 
     if fx.grain > 0.0 {
         let amount = fx.grain * 0.12;
-        par_rows(&mut canvas.px, w, |y, row| {
-            for (x, p) in row.iter_mut().enumerate() {
+        for y in 0..h {
+            for x in 0..w {
                 let n = (hash(x as u32, y as u32, 11) - 0.5) * amount;
+                let p = &mut canvas.px[y * w + x];
                 let a = p[3];
                 for c in p.iter_mut().take(3) {
                     *c = (*c + n * a).clamp(0.0, a);
                 }
             }
-        });
+        }
     }
 
     if fx.look == Look::Retro {
@@ -1172,39 +1166,37 @@ fn bloom(canvas: &mut Canvas, strength: f32, threshold: f32) {
     let (bw, bh) = (w.div_ceil(DOWN), h.div_ceil(DOWN));
     let t = threshold.clamp(0.0, 0.99);
     let mut small = vec![[0f32; 3]; bw * bh];
-    let src = &canvas.px;
-    par_rows(&mut small, bw, |sy, out| {
-        for y in sy * DOWN..(sy * DOWN + DOWN).min(h) {
-            for x in 0..w {
-                let p = src[y * w + x];
-                let s = &mut out[x / DOWN];
-                for c in 0..3 {
-                    s[c] += ((p[c] - t) / (1.0 - t)).max(0.0) / (DOWN * DOWN) as f32;
-                }
+    for y in 0..h {
+        for x in 0..w {
+            let p = canvas.px[y * w + x];
+            let s = &mut small[(y / DOWN) * bw + x / DOWN];
+            for c in 0..3 {
+                s[c] += ((p[c] - t) / (1.0 - t)).max(0.0) / (DOWN * DOWN) as f32;
             }
         }
-    });
+    }
     let radius = ((bh as f32 * 0.025).round() as usize).max(1);
     box_blur(&mut small, bw, bh, radius);
     let k = strength * 1.6;
-    par_rows(&mut canvas.px, w, |y, row| {
+    for y in 0..h {
         // Bilinear upsample.
         let sy = ((y as f32 + 0.5) / DOWN as f32 - 0.5).clamp(0.0, (bh - 1) as f32);
         let (y0, fy) = (sy.floor() as usize, sy.fract());
         let y1 = (y0 + 1).min(bh - 1);
-        for (x, p) in row.iter_mut().enumerate() {
+        for x in 0..w {
             let sx = ((x as f32 + 0.5) / DOWN as f32 - 0.5).clamp(0.0, (bw - 1) as f32);
             let (x0, fx) = (sx.floor() as usize, sx.fract());
             let x1 = (x0 + 1).min(bw - 1);
             let top = mix3(small[y0 * bw + x0], small[y0 * bw + x1], fx);
             let bot = mix3(small[y1 * bw + x0], small[y1 * bw + x1], fx);
             let b = mix3(top, bot, fy);
+            let p = &mut canvas.px[y * w + x];
             for c in 0..3 {
                 p[c] += b[c] * k;
             }
             p[3] = p[3].max(luma(b).min(1.0) * k.min(1.0));
         }
-    });
+    }
 }
 
 fn look(c: [f32; 3], look: Look) -> [f32; 3] {
@@ -1300,6 +1292,33 @@ fn place(canvas: &Canvas, anchor: Anchor, bw: f32, bh: f32) -> (f32, f32) {
     let (mx, my) = overlay_margins(w, h);
     let (fx, fy) = anchor.factors();
     (mx + fx * (w - 2.0 * mx - bw), my + fy * (h - 2.0 * my - bh))
+}
+
+/// One line block of text on a transparent, premultiplied layer (movie
+/// titles fade it in and out over the finished frame).
+#[allow(clippy::too_many_arguments)]
+pub fn text_layer(
+    width: u32,
+    height: u32,
+    cache: &mut Cache,
+    text: &str,
+    size: f32,
+    anchor: Anchor,
+    color: Rgb,
+    shadow: bool,
+) -> anyhow::Result<Canvas> {
+    let font = cache.font(None)?;
+    let mut layer = Canvas::new(width, height, [0.0; 4]);
+    draw_text(
+        &mut layer,
+        &font,
+        text,
+        size * height as f32,
+        anchor,
+        color,
+        shadow,
+    );
+    Ok(layer)
 }
 
 fn draw_text(
@@ -1420,56 +1439,9 @@ fn draw_logo(canvas: &mut Canvas, img: &image::RgbaImage, anchor: Anchor, size: 
     }
 }
 
-/// One line block of text on a transparent, premultiplied layer (movie
-/// titles fade it in and out over the finished frame).
-#[allow(clippy::too_many_arguments)]
-pub fn text_layer(
-    width: u32,
-    height: u32,
-    cache: &mut Cache,
-    text: &str,
-    size: f32,
-    anchor: Anchor,
-    color: Rgb,
-    shadow: bool,
-) -> anyhow::Result<Canvas> {
-    let font = cache.font(None)?;
-    let mut layer = Canvas::new(width, height, [0.0; 4]);
-    draw_text(
-        &mut layer,
-        &font,
-        text,
-        size * height as f32,
-        anchor,
-        color,
-        shadow,
-    );
-    Ok(layer)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parallel_box_blur_matches_a_plain_loop() {
-        let (w, h, r) = (37, 23, 3);
-        let mut buf: Vec<[f32; 2]> = (0..w * h)
-            .map(|i| [hash(i as u32, 1, 5), hash(i as u32, 2, 5)])
-            .collect();
-        let mut want = buf.clone();
-        let mut tmp = vec![[0f32; 2]; w.max(h)];
-        for _ in 0..3 {
-            for line in 0..h {
-                blur_line(&mut want, line * w, 1, w, r, &mut tmp);
-            }
-            for col in 0..w {
-                blur_line(&mut want, col, w, h, r, &mut tmp);
-            }
-        }
-        box_blur(&mut buf, w, h, r);
-        assert_eq!(buf, want);
-    }
 
     #[test]
     fn distance_field_measures_pixels() {

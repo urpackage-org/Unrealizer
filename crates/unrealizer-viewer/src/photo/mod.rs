@@ -1137,16 +1137,13 @@ impl PhotoRenderer {
                         settings.post.ground_shadow,
                     );
                     if let Some(key) = &capture.key_shadow {
-                        let shadowed = self.gpu.floor_shadow(
-                            device,
-                            queue,
-                            key,
+                        post::cast_shadow(
+                            &mut canvas,
                             view_proj,
-                            bounds.0.z,
-                            post::CAST_SHADOW_BIAS,
-                            [w, h],
+                            bounds,
+                            key,
+                            settings.post.ground_shadow,
                         );
-                        post::cast_shadow(&mut canvas, &shadowed, settings.post.ground_shadow);
                     }
                 }
             }
@@ -1177,16 +1174,13 @@ impl PhotoRenderer {
             if let Some(bounds) = bounds_opt {
                 post::ground_shadow(&mut canvas, view_proj, bounds, settings.post.ground_shadow);
                 if let Some(key) = &capture.key_shadow {
-                    let shadowed = self.gpu.floor_shadow(
-                        device,
-                        queue,
-                        key,
+                    post::cast_shadow(
+                        &mut canvas,
                         view_proj,
-                        bounds.0.z,
-                        post::CAST_SHADOW_BIAS,
-                        [w, h],
+                        bounds,
+                        key,
+                        settings.post.ground_shadow,
                     );
-                    post::cast_shadow(&mut canvas, &shadowed, settings.post.ground_shadow);
                 }
             }
         }

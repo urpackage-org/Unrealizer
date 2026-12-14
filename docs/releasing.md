@@ -34,7 +34,9 @@ says and run the same command again. The steps:
    plus the previous release's Downloads and Links sections) and stops. Edit the summary,
    delete the `EDIT` line, and rerun. It waits for the draft release with all 4 files,
    sets the notes and publishes. `--notes FILE` uses your own file instead.
-4. **Sites.** Opens and merges PRs that move the [Mod Hub](https://urpackage.net/)
+4. **Changelog.** Opens and merges a PR that adds the published notes to `CHANGELOG.md`,
+   without the Downloads and Links sections.
+5. **Sites.** Opens and merges PRs that move the [Mod Hub](https://urpackage.net/)
    (`index.html`, `app.js`, and check `commissions.html` and `support.html`) and the urpackage profile README
    to the new version. They run as the `urpackage` gh account (`--site-user` to change;
    `--skip-sites` to leave them).
@@ -50,7 +52,8 @@ scripts/release.sh video 0.3.10 https://youtu.be/<id> 3:17
 ```
 
 Other commands: `check` (local version files agree), `bump 0.3.10` (edit them locally),
-`status 0.3.10` (same as `run --dry-run`), and `tidy-branches` (lists branches whose PR is
+`status 0.3.10` (same as `run --dry-run`), `changelog` (rebuild `CHANGELOG.md` from every
+published release), and `tidy-branches` (lists branches whose PR is
 merged or closed; `--yes` deletes them).
 
 What `release.yml` attaches to the draft:

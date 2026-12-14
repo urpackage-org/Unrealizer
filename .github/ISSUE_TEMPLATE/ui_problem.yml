@@ -1,0 +1,35 @@
+name: Confusing or broken interface
+description: Something in the viewer or CLI is hard to find, unclear, or doesn't do what it says
+labels: ["ui"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Unrealizer version
+      placeholder: e.g. v0.3.26 (`unrealizer --version`)
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows
+        - Linux
+        - macOS
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: where
+    attributes:
+      label: Where and what
+      description: Which panel, menu or command, what you tried to do, and what got in the way. A screenshot helps.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: false

@@ -10,10 +10,11 @@
     python3 scripts/release.py check                   # version files agree (local checkout)
     python3 scripts/release.py bump 0.3.6              # edit the local version files only
     python3 scripts/release.py tidy-branches           # list (or --yes delete) merged branches
+    python3 scripts/release.py changelog               # rebuild CHANGELOG.md from every release
 
 `run` works out what is already done from GitHub and skips it, so rerun it after
 any stop. Steps: bump PR -> CI -> squash merge -> tag -> wait for release.yml's
-draft -> publish with notes -> Mod Hub and profile PRs -> merge them.
+draft -> publish with notes -> CHANGELOG.md PR -> Mod Hub and profile PRs -> merge them.
 
 Needs Python 3.9+ and an authenticated `gh` CLI. No local clone state is used
 or changed by `run`/`video`/`tidy-branches`.
@@ -244,7 +245,7 @@ class Run:
 
     # -- steps ---------------------------------------------------------------
     def step_bump(self, v: str) -> None:
-        print(f"[1/5] Bump version to {v}")
+        print(f"[1/6] Bump version to {v}")
         user = self.a.gh_user
         base = default_branch(REPO, user)
         edits = {}
@@ -259,7 +260,7 @@ class Run:
         self.pr_files(REPO, user, f"release/v{v}", f"Release Unrealizer v{v}", edits)
 
     def step_tag(self, v: str) -> None:
-        print(f"[2/5] Tag v{v}")
+        print(f"[2/6] Tag v{v}")
         user = self.a.gh_user
         if gh([f"repos/{REPO}/git/ref/tags/v{v}"], user, ok404=True):
             print(f"  done: tag v{v} exists")
@@ -278,7 +279,7 @@ class Run:
         return next((r for r in rels if r["tag_name"] == f"v{v}"), None)
 
     def step_publish(self, v: str) -> None:
-        print(f"[3/5] Publish the release")
+        print(f"[3/6] Publish the release")
         rel = self.release(v)
         if rel and not rel["draft"]:
             print(f"  done: {rel['html_url']}")
@@ -338,8 +339,21 @@ class Run:
         )
         raise Stop(f"draft notes written to {path}: edit them (delete the EDIT line), then rerun")
 
+    def step_changelog(self, v: str) -> None:
+        print(f"[4/6] Changelog")
+        user = self.a.gh_user
+        rel = None if self.dry else self.release(v)
+        if not rel or rel["draft"]:
+            print(f"  would: add v{v} to CHANGELOG.md once the release is published")
+            return
+        base = default_branch(REPO, user)
+        text = get_file(REPO, "CHANGELOG.md", base, user)
+        new = changelog_add(text, changelog_entry(rel["tag_name"], rel["published_at"][:10], rel["body"]))
+        self.pr_files(REPO, user, f"changelog/v{v}", f"Add v{v} to the changelog",
+                      {"CHANGELOG.md": new} if new != text else {})
+
     def step_sites(self, v: str) -> None:
-        print(f"[4/5] Mod Hub and profile")
+        print(f"[5/6] Mod Hub and profile")
         for repo, files in ((HUB_REPO, ("index.html", "app.js")), (PROFILE_REPO, ("README.md",))):
             user = self.a.site_user
             base = default_branch(repo, user)
@@ -354,10 +368,72 @@ class Run:
             self.pr_files(repo, user, f"unrealizer-v{v}", f"Unrealizer v{v}", edits, need_checks=False)
 
     def step_done(self, v: str) -> None:
-        print("[5/5] Manual follow-ups")
+        print("[6/6] Manual follow-ups")
         print("  - Build the walkthrough video and post text, upload the video, then run:")
         print(f"      python3 scripts/release.py video {v} https://youtu.be/<id> <m:ss>")
         print("  - Post on ModDB, Nexus, GameBanana and the forums from RELEASE_POSTS.md")
+
+
+# --------------------------------------------------------------------------
+# CHANGELOG.md: one section per release, taken from its published notes
+# --------------------------------------------------------------------------
+CHANGELOG_HEAD = (
+    "# Changelog\n\n"
+    "Every Unrealizer release, newest first, from its release notes. "
+    "Downloads are on [Releases](https://github.com/urpackage-org/Unrealizer/releases).\n"
+)
+_DROP_HEADING = re.compile(r"(?i)^#+\s*(downloads?|links( &| and) mirrors|download mirrors.*|urpackage\W* links)\s*$")
+
+
+def changelog_entry(tag: str, date: str, body: str) -> str:
+    """A CHANGELOG.md section for one release: notes without downloads and link lists."""
+    out, dropping = [], False
+    for line in (body or "").replace("\r\n", "\n").split("\n"):
+        if line.startswith("#"):
+            if re.match(r"^#+\s*Unrealizer v" + VER, line):
+                continue
+            dropping = bool(_DROP_HEADING.match(line))
+            if not dropping:
+                out.append(line)
+            continue
+        if dropping or line.startswith("**Full Changelog**") or line.startswith("Every download includes"):
+            continue
+        out.append(line)
+    levels = [len(l) - len(l.lstrip("#")) for l in out if l.startswith("#")]
+    if levels:  # the notes' top headings sit one level below the release heading
+        shift = 3 - min(levels)
+        out = [("#" * shift + l if shift > 0 else l[-shift:]) if l.startswith("#") else l for l in out]
+    text = re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+    return f"## {tag} ({date})\n\n{text}\n"
+
+
+def changelog_add(text: str, entry: str) -> str:
+    """Put a release section at the top of CHANGELOG.md, unless it is already there."""
+    head = entry.split("\n", 1)[0].split(" (")[0]
+    if not text.strip():
+        text = CHANGELOG_HEAD
+    if any(l.split(" (")[0] == head for l in text.split("\n") if l.startswith("## ")):
+        return text
+    i = text.find("\n## ")
+    if i < 0:
+        return text.rstrip("\n") + "\n\n" + entry
+    return text[: i + 1] + entry + "\n" + text[i + 1 :]
+
+
+def cmd_changelog(args) -> int:
+    rels, page = [], 1
+    while True:
+        chunk = gh([f"repos/{REPO}/releases?per_page=100&page={page}"], args.gh_user)
+        rels += chunk
+        if len(chunk) < 100:
+            break
+        page += 1
+    rels = [r for r in rels if not r["draft"] and r.get("published_at")]
+    rels.sort(key=lambda r: r["published_at"], reverse=True)
+    text = CHANGELOG_HEAD + "".join("\n" + changelog_entry(r["tag_name"], r["published_at"][:10], r["body"]) for r in rels)
+    (ROOT / "CHANGELOG.md").write_text(text, encoding="utf-8")
+    print(f"Wrote CHANGELOG.md with {len(rels)} releases")
+    return 0
 
 
 # --------------------------------------------------------------------------
@@ -507,6 +583,8 @@ def main() -> int:
     p = sub.add_parser("bump", help="edit the local version files")
     p.add_argument("version")
     p.add_argument("--dry-run", action="store_true")
+    p = sub.add_parser("changelog", help="rebuild the local CHANGELOG.md from every published release")
+    common(p, writes=False)
     p = sub.add_parser("tidy-branches", help="delete branches whose PR is merged or closed")
     p.add_argument("--yes", action="store_true")
     common(p, writes=False)
@@ -526,6 +604,8 @@ def main() -> int:
             return cmd_bump(a)
         if a.cmd == "video":
             return cmd_video(a)
+        if a.cmd == "changelog":
+            return cmd_changelog(a)
         if a.cmd == "tidy-branches":
             return cmd_tidy_branches(a)
         r = Run(a)
@@ -534,6 +614,7 @@ def main() -> int:
             r.step_bump(v)
             r.step_tag(v)
             r.step_publish(v)
+            r.step_changelog(v)
             if not a.skip_sites:
                 r.step_sites(v)
             r.step_done(v)

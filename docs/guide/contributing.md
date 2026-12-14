@@ -1,6 +1,6 @@
 # For contributors
 
-How to build Unrealizer, run its tests, and cut a release. Unrealizer is written in Rust and licensed under the GPL-3.0-or-later.
+How to build Unrealizer, run its tests, and cut a release. Unrealizer is written in Rust and licensed under the GPL-3.0-or-later. What we accept and the ground rules are in [CONTRIBUTING.md](../../CONTRIBUTING.md).
 
 ## Build from source
 
@@ -63,7 +63,7 @@ UNREALIZER_TEST_ASSETS=~/unreal-samples cargo test --workspace
 
 ### Golden renders
 
-`tests/golden_renders.rs` compares Photo Mode output with stored images. CI runs it with `UNREALIZER_GOLDEN=1` on Mesa lavapipe. After a change that is meant to alter renders, regenerate with `UNREALIZER_GOLDEN_UPDATE=1` and check the new images by eye.
+`tests/golden_renders.rs` compares Photo Mode output with stored images when `UNREALIZER_GOLDEN=1` is set and Mesa lavapipe is installed. Without a GPU the test skips; CI doesn't compare pixels yet. After a change that is meant to alter renders, regenerate with `UNREALIZER_GOLDEN_UPDATE=1` and check the new images by eye.
 
 ### Viewer smoke test without a screen
 
@@ -89,7 +89,7 @@ See [sweep](../sweep.md).
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `ci.yml` | pushes to `main`, every PR | fmt, build, tests and clippy on Ubuntu and Windows, including the viewer click-throughs and golden renders |
+| `ci.yml` | pushes to `main`, every PR | fmt, build, tests and clippy on Ubuntu and Windows, including the viewer click-throughs; `cargo deny` |
 | `security.yml` | PRs, Cargo changes on `main`, weekly | `cargo audit` |
 | `release.yml` | `v*` tags, PRs touching `packaging/` | Release builds for Linux and Windows, attached to a draft release |
 
@@ -107,11 +107,12 @@ scripts/release.sh run 0.3.10             # do it, asking before each push, merg
 1. **Bump**: opens a `release/v<ver>` PR that sets the version in `Cargo.toml`, `Cargo.lock`, the Blender add-on, the README badge and link, and the banner. Waits for CI and squash-merges.
 2. **Tag**: pushes `v<ver>` at `main`, which starts `release.yml`.
 3. **Publish**: the first run writes draft notes to `.release/v<ver>/notes.md` and stops. Edit them, delete the `EDIT` line, rerun. It waits for the draft release's four files (Windows installer, Windows zip, Linux tarball, `SHA256SUMS.txt`), sets the notes and publishes.
-4. **Sites**: opens and merges PRs that move the [Mod Hub](https://urpackage.net/) and the profile README to the new version (`--skip-sites` to leave them).
+4. **Changelog**: opens and merges a PR that adds the published notes to `CHANGELOG.md`.
+5. **Sites**: opens and merges PRs that move the [Mod Hub](https://urpackage.net/) and the profile README to the new version (`--skip-sites` to leave them).
 
 Options: `--yes` skips the questions, `--timeout MIN` (default 45) sets how long to wait for CI or the build, `--gh-user` and `--site-user` pick gh accounts, `--notes FILE` uses your own notes.
 
-Other commands: `check` (local version files agree), `bump <ver>` (edit them locally), `status <ver>` (same as `run --dry-run`), `video <ver> <url> <length>` (point the README, notes and sites at a new walkthrough video), and `tidy-branches` (list branches whose PR is merged or closed; `--yes` deletes them). More: [releasing](../releasing.md).
+Other commands: `check` (local version files agree), `bump <ver>` (edit them locally), `status <ver>` (same as `run --dry-run`), `video <ver> <url> <length>` (point the README, notes and sites at a new walkthrough video), `changelog` (rebuild `CHANGELOG.md` from every published release), and `tidy-branches` (list branches whose PR is merged or closed; `--yes` deletes them). More: [releasing](../releasing.md).
 
 ## Docs
 

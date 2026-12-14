@@ -15,6 +15,7 @@ Current status of the ICM development stages. Every push and PR runs
   - Extended `crates/unrealizer-core/src/assets/ue3/texture.rs` (`collect_tfc_dirs`) to resolve relative `source_dir`, walk up to 6 nearest-first ancestors (stopping before broad roots `/`, `/home`, `/tmp`, `C:\`), and scan case-insensitive sibling `Cooked*` directories lazily on the first `BulkPayload::External` mip.
   - Updated UE3 mesh docs (`493..=868`) and refreshed `Title::Udk` in `crates/unrealizer-core/src/games/catalog.rs` + `docs/games.md` (`.upk`, `.udk`, `.umap`, `.u`) after verifying real UDK 2015-02 `v868` character, weapon, and `SoundNodeWave` packages.
   - Verified with OpenAI Codex (`medium`) cross-family review, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test -p unrealizer-core --locked`, `cargo test -p unrealizer-cli --locked`, and green public CI (`Security #49336061347`, `CI #49336061608`).
+  - Nexus `unreal_canon` sync: `docs/findings.md` reviewed by Claude `opus` (`submit-with-note`, applied inline), written to `.canon_sync/pr147-write` (`sha256 bc99054d`), `ask_canon.sh` probes ranked `#1` (`d=0.403`) and `#1` (`d=0.461`).
 - **Queued next**: UE1/UE2 console extras (Dreamcast `.DAT`/PVRT, PS2 `.lin` textures, UC1 `.lin`/XACT, UC2 `.xpr`/XACT), and full UE1–UE5 glTF/FBX/Viewer/Print/Blender/MCP parity sweep.
 
 ## Modern UE4/UE5 Readers & 4-Tier E2E Suite (`v0.3.27`, 2026-12-13)

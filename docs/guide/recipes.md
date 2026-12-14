@@ -1,5 +1,7 @@
 # Recipes
 
+> **In testing.** This works on the files we've tried, but it hasn't been confirmed perfect. Check the results before you rely on them, and please [report problems](https://github.com/urpackage-org/Unrealizer/issues).
+
 A recipe is a small `.recipe.json` file that says how to build a mixed character or weapon: which game files to load, which character or weapon is the base, and which part comes from where. It holds no models or textures. Anyone who owns the same games can rebuild your mix from it, and you can post it anywhere without sharing the publisher's content.
 
 ## Make one

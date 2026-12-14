@@ -9,7 +9,6 @@ render every mesh and map, check the outputs, and report.
   sweep.py all --out DIR [--sources FILE] [--only IDS] [--list]   # every supported game found
   sweep.py report DIR          # REPORT.md, MATRIX.md, assets.jsonl, summary.json, flagged sheets
   sweep.py sheets DIR          # dense review sheets of every render, by kind
-  sweep.py fetch-unrealarchive --game "Unreal Tournament 2004" --types gametypes,mutators --out DIR
 
 A source is a game install, a mod folder, one package file, an archive
 (.zip/.rar/.7z) or a UMOD (.umod/.ut2mod/.ut4mod/.umd), a Dreamcast GD-ROM
@@ -21,7 +20,7 @@ ledger (DIR/ledger/<id>.jsonl): pass, warn, fail or skipped, with the reason.
 See docs/sweep.md.
 
 Python 3.10+ standard library. Pillow enables the image checks and sheets
-(numpy makes them faster); PyYAML is needed only by fetch-unrealarchive.
+(numpy makes them faster).
 """
 
 from __future__ import annotations
@@ -42,7 +41,6 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.request
 import zipfile
 
 try:
@@ -2285,113 +2283,6 @@ def cmd_sheets(args) -> int:
 
 
 # ---------------------------------------------------------------------------
-# fetch-unrealarchive
-# ---------------------------------------------------------------------------
-
-UAD_REPO = "https://github.com/unreal-archive/unreal-archive-data"
-UAD_TYPES = {t.lower(): t for t in ("Maps", "MapPacks", "Mutators", "Models", "Skins", "Voices", "Announcers")}
-
-
-def pick_urls(downloads: list) -> list[str]:
-    ok = [d["url"] for d in downloads or [] if isinstance(d, dict) and d.get("state", "OK") == "OK"
-          and d.get("direct", True) and "url" in d]
-    return ok
-
-
-def load_uad_items(data: Path, game: str, types: list[str]) -> list[dict]:
-    try:
-        import yaml
-    except ImportError:
-        sys.exit("fetch-unrealarchive needs PyYAML (pip install pyyaml)")
-    items = []
-    for t in types:
-        if t == "gametypes":
-            for y in sorted((data / "gametypes" / game).glob("*/gametype.yml")):
-                d = yaml.safe_load(y.read_text())
-                best = None
-                for rel in d.get("releases") or []:
-                    for f in rel.get("files") or []:
-                        if f.get("platform", "ANY") in ("ANY", "WINDOWS") and (not best or f.get("fileSize", 0) > best.get("fileSize", 0)):
-                            best = f
-                if best:
-                    items.append({"type": "gametype", "name": d["name"], "file": best.get("originalFilename") or Path(best["localFile"]).name,
-                                  "size": best.get("fileSize", 0), "sha1": best.get("hash"), "urls": pick_urls(best.get("downloads"))})
-        else:
-            folder = UAD_TYPES.get(t.lower(), t)
-            for y in sorted((data / "content" / game / folder).rglob("*.yml")):
-                text = y.read_text()
-                if text.startswith("--- !<"):  # strip the Java type tag
-                    text = "---\n" + text.split("\n", 1)[1]
-                d = yaml.safe_load(text)
-                if not d or d.get("deleted"):
-                    continue
-                items.append({"type": str(d.get("contentType", folder)).lower(), "name": d.get("name"), "file": d.get("originalFilename"),
-                              "size": d.get("fileSize", 0), "sha1": d.get("hash"), "urls": pick_urls(d.get("downloads"))})
-    return items
-
-
-def sparse_clone(dest: Path, game: str, types: list[str]) -> None:
-    paths = [f"gametypes/{game}" if t == "gametypes" else f"content/{game}/{UAD_TYPES.get(t.lower(), t)}" for t in types]
-    if not (dest / ".git").exists():
-        subprocess.run(["git", "clone", "--filter=blob:none", "--no-checkout", "--depth", "1", UAD_REPO, str(dest)], check=True)
-    subprocess.run(["git", "-C", str(dest), "sparse-checkout", "set", *paths], check=True)
-    subprocess.run(["git", "-C", str(dest), "checkout"], check=True)
-
-
-def download(item: dict, dest_dir: Path) -> str:
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    out = dest_dir / item["file"]
-    if out.exists() and (not item["sha1"] or sha1_file(out) == item["sha1"]):
-        return "cached"
-    for url in item["urls"]:
-        part = out.with_name(out.name + ".part")
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "unrealizer-sweep"})
-            with urllib.request.urlopen(req, timeout=120) as r, open(part, "wb") as f:
-                shutil.copyfileobj(r, f, 1 << 20)
-        except OSError as e:
-            part.unlink(missing_ok=True)
-            log(f"  {url}: {e}")
-            continue
-        if item["sha1"] and sha1_file(part) != item["sha1"]:
-            part.unlink()
-            log(f"  {url}: SHA-1 mismatch")
-            continue
-        os.replace(part, out)
-        return "ok " + url.split("/")[2]
-    return "FAILED"
-
-
-def cmd_fetch(args) -> int:
-    out = Path(args.out).resolve()
-    out.mkdir(parents=True, exist_ok=True)
-    types = [t.strip() for t in args.types.split(",") if t.strip()]
-    data = Path(args.data).resolve() if args.data else out / "unreal-archive-data"
-    if not args.data:
-        sparse_clone(data, args.game, types)
-    items = load_uad_items(data, args.game, types)
-    if args.match:
-        items = [i for i in items if args.match.lower() in (i["name"] or "").lower()]
-    items = [i for i in items if i["file"] and i["urls"]][: args.limit or None]
-    used = set()
-    for i in items:
-        base, n = safe_id(i["name"] or i["file"]), 2
-        i["id"] = base
-        while i["id"] in used:
-            i["id"], n = f"{base}-{n}", n + 1
-        used.add(i["id"])
-    (out / "manifest.json").write_text(json.dumps(items, indent=1))
-    total = sum(i["size"] or 0 for i in items)
-    log(f"{len(items)} item(s), {total / 1e6:.0f} MB -> {out / 'manifest.json'}")
-    for i in items:
-        status = "listed" if args.dry_run else download(i, out / "downloads" / i["id"])
-        log(f"{i['type'][:9]:9} {i['name'][:50]:50} {(i['size'] or 0) / 1e6:7.1f} MB  {status}")
-    if not args.dry_run:
-        log(f"next: {Path(sys.argv[0]).name} run {out}/downloads/*/* --out <dir>")
-    return 0
-
-
-# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -2448,15 +2339,6 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--per", type=int, default=96)
     s.set_defaults(func=cmd_sheets)
 
-    f = sub.add_parser("fetch-unrealarchive", help="download items listed by unreal-archive-data (SHA-1 checked)")
-    f.add_argument("--game", required=True, help='e.g. "Unreal Tournament 2004"')
-    f.add_argument("--types", default="gametypes", help="gametypes,maps,mappacks,mutators,models,skins,voices")
-    f.add_argument("--out", required=True)
-    f.add_argument("--data", help="existing unreal-archive-data checkout (skips the sparse clone)")
-    f.add_argument("--match", help="only items whose name contains this text")
-    f.add_argument("--limit", type=int, default=0)
-    f.add_argument("--dry-run", action="store_true", help="write manifest.json, download nothing")
-    f.set_defaults(func=cmd_fetch)
     return ap
 
 

@@ -16,8 +16,8 @@ cleared, change the step to `cargo clippy --workspace --all-targets --locked -- 
 One command does it, through the GitHub API, so it doesn't touch your local clone:
 
 ```sh
-scripts/release.sh run 0.3.10 --dry-run   # show the plan
-scripts/release.sh run 0.3.10             # do it, asking before each push, merge or publish
+scripts/release.sh run X.Y.Z --dry-run   # show the plan
+scripts/release.sh run X.Y.Z             # do it, asking before each push, merge or publish
 ```
 
 On Windows use `scripts\release.bat` (or `release.ps1`) with the same arguments. It needs
@@ -48,11 +48,11 @@ After the walkthrough video is up, point the README, the release notes, the Mod 
 the profile at it:
 
 ```sh
-scripts/release.sh video 0.3.10 https://youtu.be/<id> 3:17
+scripts/release.sh video X.Y.Z https://youtu.be/<id> 3:17
 ```
 
-Other commands: `check` (local version files agree), `bump 0.3.10` (edit them locally),
-`status 0.3.10` (same as `run --dry-run`), `changelog` (rebuild `CHANGELOG.md` from every
+Other commands: `check` (local version files agree), `bump X.Y.Z` (edit them locally),
+`status X.Y.Z` (same as `run --dry-run`), `changelog` (rebuild `CHANGELOG.md` from every
 published release), and `tidy-branches` (lists branches whose PR is
 merged or closed; `--yes` deletes them).
 

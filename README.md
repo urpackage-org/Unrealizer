@@ -205,25 +205,23 @@ Run `unrealizer support` (or read [docs/games.md](docs/games.md)) for the full p
 | **UE1** | Unreal Gold, UT99 PC, UT99 PS2 (`.umd`, `.lin`, AICA audio), UT99 Dreamcast (`.u`, `.unr`, `.utx`, `.pvr`, `.adx`, `.dat`), pre-release packages, in testing (pre-tag `Unrealfile` packages `v23`–`v30`: meshes and textures; `v35` to `v42`, `v54`–`v55`, aligned `.3d`) | Vertex & LOD meshes (including loose `*_d.3d`/`*_a.3d` pairs), BSP maps, textures, sounds/music, `.umod`/`.umd` unpacking |
 | **UE2** | Unreal Championship 1 (`v119/29`), UT2003, UT2004, Unreal II (`.un2`, Golem `.gem`), Unreal Championship 2 (Xbox, default character and prop skins), pre-release packages, in testing (UE1-layout `v69`–`v94`, UE2 `v100`–`v194`) | Rigged characters & animations, loose ActorX `.psk`/`.psa` import, static meshes (glTF / FBX), maps (terrain, movers, lights), mixer, `.usx` export |
 | **UE3** | Unreal Tournament 3 PC, UT3 PS3 (big-endian `.xxx`, zlib, RSX textures, `.msf` audio), UT3 Xbox 360 (big-endian `.xxx`, LZX, tiled textures, `.xma` audio), other UE3 PC and Xbox 360 packages, in testing (`v373`+, `FSoftVertex3`, double-tag streams) | Skeletal meshes, animations, static meshes + collision hulls, BSP/terrain maps, audio, `--to ut2004` |
-| **UE4 / UE5** | Status: **UE4.0–4.27 supported**, UE5 cooked content readable | `.pak` v1–v11 & IoStore (`.utoc`/`.ucas`) browsing, AES & `.usmap` support, UT4 auto-detection, static & skeletal meshes, animations (including inline ACL), PBR materials & batch textures, `.umap` scenes + lights (including World Partition cells), Blender & 3D-print ready ([docs/ue4-ue5.md](docs/ue4-ue5.md)) |
+| **UE4 / UE5** | UE4.0–4.27 and UE5 cooked content, in testing | `.pak` v1–v11 & IoStore (`.utoc`/`.ucas`) browsing, AES & `.usmap` support, UT4 auto-detection, static & skeletal meshes, animations (including inline ACL), PBR materials & batch textures, `.umap` scenes + lights (including World Partition cells), Blender & 3D-print ready ([docs/ue4-ue5.md](docs/ue4-ue5.md)) |
 
 ## Extra tools included
 
 - **Customizable 3D viewer & quick asset inspector:** Switch between 5 UI themes (`Slate`, `Light`, `Warm Paper`, `High Contrast`, `Unreal Dark`), 7 viewport backdrops + custom color picker, studio lighting presets, brightness slider, and Clay shading mode; export the live 3D scene (with custom textures, tints, blend tweaks, and active pose) to glTF (`Ctrl+E`); double-click or drop `.recipe.json` files to build mixes immediately; right-click any package, mesh, texture, or sound for **Quick export**; or double-click images, audio, UnrealScript, and text right inside the browser.
-
 - **Movie mode** *(new, still in testing)*: film a map's own cutscenes, turntables, or a two-fighter action scene to video ([docs/movie.md](docs/movie.md)).
 - **Mixer in the viewer:** 12 built-in presets, per-part nudges, recipe load/save/copy, and UE4/UE5 weapons as donors.
 - **UT2004 character porting & verification:** *(still in testing, not perfect yet)* `unrealizer port-ut2004` ports characters from UT99, UC1, UC2, Unreal II, and UT3 into calibrated UT2004 build sources (with optional `--compile` via `ucc make`, automatic `FMeshMaterial.TextureIndex` patching, and `unrealizer verify-ut2004` binary auditing — [docs/ut2004-porting.md](docs/ut2004-porting.md)).
 - **UT2004 installs:** mixed characters and weapons install with meshes and `.psa` animations. The viewer or `mix --install ... --compile` builds them with `ucc make`. Back up your game folder before you install ports or mixes.
-
 - **Blender add-on:** Imports packages directly into Blender with skeletons, animations, and textures ([blender/](blender/README.md)).
 - **3D printing:** `unrealizer print` builds watertight STL, 3MF, and OBJ meshes ready for slicers ([docs/3d-printing.md](docs/3d-printing.md)).
 - **Batch export:** `unrealizer batch` converts an entire install or mod folder and generates `batch-report.json` ([docs/batch.md](docs/batch.md)).
-- **Built-in MCP server & live viewer bridge:** `unrealizer mcp` (easy config via `unrealizer mcp setup` or `Help -> AI Assistant Setup...`) exposes 31 tools for scanning, conversion, mathematical UT2004 character porting and verification, character & weapon mixing, map building, 3D printing, inline PNG previews, and live 3D viewer control (open packages or `.recipe.json` mixes, camera, materials, animations, screenshots, and glTF export) to Claude, Cursor, VS Code, Gemini, and other MCP clients ([docs/mcp.md](docs/mcp.md)).
+- **Built-in MCP server & live viewer bridge:** `unrealizer mcp` (easy config via `unrealizer mcp setup` or `Help -> AI Assistant Setup...`) exposes 34 tools for scanning, conversion, mathematical UT2004 character porting and verification, character & weapon mixing, map building, 3D printing, inline PNG previews, and live 3D viewer control (open packages or `.recipe.json` mixes, camera, materials, animations, screenshots, and glTF export) to Claude, Cursor, VS Code, Gemini, and other MCP clients ([docs/mcp.md](docs/mcp.md)).
 - **Large test sweeps:** `scripts/sweep.py` runs batch conversion, renders, and script extraction over whole official game installs and writes a pass/fail report with contact sheets ([docs/sweep.md](docs/sweep.md)).
 - **Shareable recipes gallery:** `unrealizer recipe check` and `unrealizer recipe gallery` validate mixes and build a static gallery page ([docs/recipes/](docs/recipes/README.md), [built-in examples](docs/recipes/examples/index.html)).
+- **Bug reporter and logs:** **Help > Report a Problem…** copies a pre-filled GitHub issue report with local paths redacted and an optional asset header snapshot. The viewer keeps logs of the last 5 sessions.
 - **Update check:** the viewer asks GitHub for a newer release when it starts. Turn it off with **Help > Check for updates on startup**.
-- **Bug reporter, logs & update checker:** **Help > Report a Problem…** copies a pre-filled GitHub issue report with local paths redacted and an optional asset header snapshot, alongside rolling 5-session logs and a background release update check.
 
 ---
 
@@ -240,7 +238,7 @@ Everything is still in testing. Here is how much testing each part has had:
 | 3D viewer and Photo mode | In testing | Automated UI tests and regular use. |
 | Character and weapon mixer | In testing | The showcase mixes are rebuilt and checked each release. Other combinations can come out wrong. |
 | UT2004 installs (`mix --install`) | In testing | Automated checks, plus in-game checks on some characters and weapons. |
-| UT2004 character porting | New, in testing | About a dozen characters, checked by automated measurements and in game. Not perfect yet. |
+| UT2004 character porting | New, in testing | UT99, UC1, UC2, Unreal II and UT3 characters, checked by automated measurements; some also checked in game. Not perfect yet. |
 | Movie mode | New, in testing | A few sample scenes. |
 | Map builder, UnrealScript, 3D printing, batch, Blender add-on, MCP server | In testing | Automated tests on sample files. |
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Monitor all 10 Unrealizer v0.1.0 release channels for feedback, downloads, and status updates.
+"""Monitor all 11 Unrealizer release channels (tracking the latest GitHub release) for feedback, downloads, and status updates.
 
 Stdlib-only (`python3 -I` safe). Never solves or bypasses CAPTCHAs or bot challenges:
 sites that return HTTP 403/429/503 or Cloudflare/JS interstitials are marked `manual_check_needed`.
@@ -11,7 +11,9 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import math
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -23,6 +25,36 @@ REPO = Path(__file__).resolve().parents[1]
 MONITOR_DIR = REPO / "work" / "monitor"
 STATE_PATH = MONITOR_DIR / "state.json"
 REPORTS_DIR = MONITOR_DIR / "reports"
+BROWSER_RESULTS_PATH = MONITOR_DIR / "browser_results.json"
+
+BROWSER_PLATFORMS: dict[str, str] = {
+    "YouTube Walkthrough": "https://youtu.be/vZRP-dSqHpI",
+    "Nexus Mods": "https://www.nexusmods.com/unrealtournament2004/mods/2516",
+    "Reddit r/unrealtournament": "https://www.reddit.com/r/unrealtournament/comments/1yaj3f8/i_built_unrealizer_v010_an_opensource_3d_viewer/",
+    "Reddit r/unrealengine": "https://www.reddit.com/r/unrealengine/comments/1yaj426/i_built_unrealizer_v010_an_opensource_3d_viewer/",
+}
+
+BROWSER_ID_PREFIXES: dict[str, str] = {
+    "YouTube Walkthrough": "yt:",
+    "Nexus Mods": "nexus:",
+    "Reddit r/unrealtournament": "rd-ut:",
+    "Reddit r/unrealengine": "rd-ue:",
+}
+
+ALLOWED_STAT_KEYS: frozenset[str] = frozenset({
+    "title",
+    "views",
+    "likes",
+    "comments",
+    "downloads",
+    "unique_downloads",
+    "endorsements",
+    "bugs",
+    "upvotes",
+    "replies",
+    "stars",
+    "open_issues",
+})
 
 HEADERS = {
     "User-Agent": "UnrealizerReleaseMonitor/1.0 (+https://github.com/urpackage-org/Unrealizer; Unreal community release monitor)",
@@ -84,18 +116,25 @@ def strip_tags(raw_html: str) -> str:
 
 
 def snippet(txt: str, limit: int = 200) -> str:
+    txt = str(txt).encode("utf-8", errors="replace").decode("utf-8")
     txt = re.sub(r"\s+", " ", txt).strip()
     return txt if len(txt) <= limit else txt[: limit - 3] + "..."
 
 
+def md_escape(txt: str) -> str:
+    """Escape markdown syntax characters in untrusted text fields."""
+    return re.sub(r"([\\\[\]()*_`<>|])", r"\\\1", str(txt))
+
+
 def check_github(prev_stats: dict[str, Any]) -> dict[str, Any]:
     repo_url = "https://api.github.com/repos/urpackage-org/Unrealizer"
-    rel_url = "https://api.github.com/repos/urpackage-org/Unrealizer/releases/tags/v0.1.0"
+    latest_rel_url = "https://api.github.com/repos/urpackage-org/Unrealizer/releases/latest"
+    all_rels_base = "https://api.github.com/repos/urpackage-org/Unrealizer/releases?per_page=100"
     issues_url = "https://api.github.com/repos/urpackage-org/Unrealizer/issues?state=open&per_page=50"
     gh_headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
     res: dict[str, Any] = {
         "name": "GitHub (urpackage-org/Unrealizer)",
-        "url": "https://github.com/urpackage-org/Unrealizer/releases/tag/v0.1.0",
+        "url": "https://github.com/urpackage-org/Unrealizer/releases/latest",
         "status": "ok",
         "stats": {},
         "items": [],
@@ -118,24 +157,77 @@ def check_github(prev_stats: dict[str, Any]) -> dict[str, Any]:
         res["note"] = f"Repo JSON parse failed: {e}"
         return res
 
-    st2, b2, err2 = fetch_text(rel_url, extra_headers=gh_headers)
+    st2, b2, err2 = fetch_text(latest_rel_url, extra_headers=gh_headers)
+    ch2 = is_bot_challenge(st2, b2, is_json=True)
+    if ch2:
+        res["status"] = "manual_check_needed"
+        res["note"] = ch2
+        return res
     if st2 == 200 and b2:
         try:
             rel = json.loads(b2)
+            tag = str(rel.get("tag_name") or "").strip()
+            if tag:
+                res["stats"]["latest_release"] = tag
+            html_url = rel.get("html_url")
+            if isinstance(html_url, str) and html_url.startswith(
+                "https://github.com/urpackage-org/Unrealizer/releases/"
+            ):
+                res["url"] = html_url
+            elif tag:
+                res["url"] = f"https://github.com/urpackage-org/Unrealizer/releases/tag/{urllib.parse.quote(tag, safe='')}"
             assets = rel.get("assets") or []
             res["stats"]["downloads"] = sum(int(a.get("download_count", 0)) for a in assets)
             parts = [f"{a.get('name')}: {a.get('download_count', 0)}" for a in assets if a.get("name")]
             if parts:
                 res["note"] = "; ".join(parts)
         except Exception as e:
-            if isinstance(old_st.get("downloads"), int):
+            if isinstance(old_st.get("downloads"), int) and not isinstance(old_st.get("downloads"), bool):
                 res["stats"]["downloads"] = old_st["downloads"]
+            if isinstance(old_st.get("latest_release"), str) and old_st.get("latest_release"):
+                res["stats"]["latest_release"] = old_st["latest_release"]
             res["note"] = f"Release JSON parse warning: {e}"
     else:
-        if isinstance(old_st.get("downloads"), int):
+        if isinstance(old_st.get("downloads"), int) and not isinstance(old_st.get("downloads"), bool):
             res["stats"]["downloads"] = old_st["downloads"]
+        if isinstance(old_st.get("latest_release"), str) and old_st.get("latest_release"):
+            res["stats"]["latest_release"] = old_st["latest_release"]
         if err2 or st2 != 200:
             res["note"] = f"Release fetch warning: {err2 or f'HTTP {st2}'}"
+
+    total_dls = 0
+    all_ok = True
+    all_warn = ""
+    for page in range(1, 6):
+        st_all, b_all, err_all = fetch_text(f"{all_rels_base}&page={page}", extra_headers=gh_headers)
+        ch_all = is_bot_challenge(st_all, b_all, is_json=True)
+        if ch_all or st_all != 200 or not b_all:
+            all_ok = False
+            all_warn = f"All-releases fetch warning: {ch_all or err_all or f'HTTP {st_all}'}"
+            break
+        try:
+            batch = json.loads(b_all)
+            if not isinstance(batch, list):
+                all_ok = False
+                all_warn = "All-releases JSON parse warning: expected list"
+                break
+            for r in batch:
+                if isinstance(r, dict) and not r.get("draft"):
+                    total_dls += sum(int(a.get("download_count", 0)) for a in (r.get("assets") or []))
+            if len(batch) < 100:
+                break
+        except Exception as e:
+            all_ok = False
+            all_warn = f"All-releases JSON parse warning: {e}"
+            break
+
+    if all_ok:
+        res["stats"]["total_downloads"] = total_dls
+    else:
+        if isinstance(old_st.get("total_downloads"), int) and not isinstance(old_st.get("total_downloads"), bool):
+            res["stats"]["total_downloads"] = old_st["total_downloads"]
+        if all_warn:
+            res["note"] = f"{res.get('note', '')} {all_warn}".strip()
 
     st3, b3, err3 = fetch_text(issues_url, extra_headers=gh_headers)
     if st3 == 200 and b3:
@@ -296,6 +388,123 @@ def parse_phpbb_posts(url: str, name: str, op_id: str | None) -> dict[str, Any]:
     return res
 
 
+def _is_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def check_discourse(name: str, topic_id: int, url: str, id_prefix: str) -> dict[str, Any]:
+    """Fetch public Discourse topic JSON and recent reply tail via stdlib HTTP."""
+    res: dict[str, Any] = {"name": name, "url": url, "status": "ok", "stats": {}, "items": []}
+    parsed = urllib.parse.urlsplit(url)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    topic_json_url = f"{origin}/t/{topic_id}.json"
+    json_headers = {"Accept": "application/json"}
+
+    status, body, err = fetch_text(topic_json_url, extra_headers=json_headers)
+    ch = is_bot_challenge(status, body, is_json=True)
+    if ch or status != 200:
+        res["status"] = "manual_check_needed"
+        res["note"] = ch or err or f"HTTP {status}"
+        return res
+    if body.lstrip().startswith("<"):
+        html_ch = is_bot_challenge(status, body, is_json=False)
+        res["status"] = "manual_check_needed"
+        res["note"] = html_ch or "HTML instead of JSON (likely bot challenge or interstitial)."
+        return res
+
+    try:
+        data = json.loads(body)
+    except Exception as e:
+        res["status"] = "manual_check_needed"
+        res["note"] = f"Discourse JSON parse failed: {e}"
+        return res
+
+    post_stream = data.get("post_stream") if isinstance(data, dict) else None
+    if not isinstance(data, dict) or not isinstance(post_stream, dict):
+        res["status"] = "manual_check_needed"
+        res["note"] = "Unexpected Discourse JSON payload (missing post_stream)."
+        return res
+
+    views = data.get("views")
+    if _is_int(views):
+        res["stats"]["views"] = views
+    likes = data.get("like_count")
+    if _is_int(likes):
+        res["stats"]["likes"] = likes
+    total_posts = data.get("posts_count")
+    if _is_int(total_posts):
+        res["stats"]["total_posts"] = total_posts
+        res["stats"]["replies"] = max(0, total_posts - 1)
+
+    notes: list[str] = []
+    posts_val = post_stream.get("posts")
+    if posts_val is not None and not isinstance(posts_val, list):
+        res["status"] = "manual_check_needed"
+        res["note"] = "Unexpected Discourse post_stream.posts format"
+        return res
+    raw_posts = [p for p in (posts_val or []) if isinstance(p, dict)]
+    loaded_ids = {p.get("id") for p in raw_posts if _is_int(p.get("id"))}
+    stream = post_stream.get("stream") or []
+    if isinstance(stream, list):
+        missing = [pid for pid in stream if _is_int(pid) and pid not in loaded_ids]
+        if len(missing) > 20:
+            notes.append(f"Skipped {len(missing) - 20} older unloaded post(s); checked latest 20.")
+        missing_tail = missing[-20:]
+        if missing_tail:
+            tail_qs = urllib.parse.urlencode([("post_ids[]", str(pid)) for pid in missing_tail])
+            tail_url = f"{origin}/t/{topic_id}/posts.json?{tail_qs}"
+            st_tail, b_tail, err_tail = fetch_text(tail_url, extra_headers=json_headers)
+            ch_tail = is_bot_challenge(st_tail, b_tail, is_json=True)
+            if not ch_tail and st_tail == 200 and b_tail:
+                try:
+                    tail_data = json.loads(b_tail)
+                    tail_stream = tail_data.get("post_stream") if isinstance(tail_data, dict) else None
+                    tail_posts = (
+                        tail_stream.get("posts")
+                        if isinstance(tail_stream, dict)
+                        else (tail_data.get("posts") if isinstance(tail_data, dict) else None)
+                    )
+                    if isinstance(tail_posts, list):
+                        raw_posts.extend(p for p in tail_posts if isinstance(p, dict))
+                except Exception as e:
+                    notes.append(f"Tail posts JSON parse warning: {e}")
+            else:
+                notes.append(f"Tail posts fetch warning: {ch_tail or err_tail or f'HTTP {st_tail}'}")
+
+    base_url = url.rstrip("/")
+    seen_local: set[str] = set()
+    items: list[dict[str, Any]] = []
+    for p in raw_posts:
+        pid = p.get("id")
+        if not _is_int(pid):
+            continue
+        post_num = p.get("post_number")
+        if not _is_int(post_num) or post_num == 1:
+            continue
+        if p.get("deleted_at") or p.get("hidden") or p.get("post_type") not in (None, 1):
+            continue
+        item_id = f"{id_prefix}:{pid}"
+        if item_id in seen_local:
+            continue
+        seen_local.add(item_id)
+        author = str(p.get("username") or p.get("name") or "unknown").strip() or "unknown"
+        raw_when = str(p.get("created_at") or "")
+        when = re.sub(r"\.\d+(?=Z$)", "", raw_when).replace("T", " ").replace("Z", " UTC")
+        text = snippet(strip_tags(str(p.get("cooked") or "")))
+        items.append({
+            "id": item_id,
+            "author": author,
+            "when": when,
+            "text": text,
+            "url": f"{base_url}/{post_num}",
+        })
+
+    if notes:
+        res["note"] = "; ".join(notes)
+    res["items"] = items
+    return res
+
+
 def check_reddit(name: str, rss_url: str, post_url: str, id_prefix: str) -> dict[str, Any]:
     res: dict[str, Any] = {"name": name, "url": post_url, "status": "ok", "stats": {}, "items": []}
     ua = "linux:unrealizer-release-monitor:1.0 (Unreal community release monitor)"
@@ -400,6 +609,115 @@ def check_website() -> dict[str, Any]:
     return res
 
 
+def load_browser_results(
+    path: Path, max_age_sec: int | None = None, warnings: list[str] | None = None
+) -> dict[str, dict[str, Any]]:
+    """Load and normalize Chrome-extracted results keyed by canonical platform name."""
+    if not path.is_file():
+        if warnings is not None:
+            warnings.append(f"Browser results file not found ({path.name}); fell back to HTTP checks.")
+        return {}
+    try:
+        if max_age_sec is not None:
+            age = time.time() - path.stat().st_mtime
+            if age < -60 or age > max_age_sec:
+                if warnings is not None:
+                    warnings.append(f"Browser results file is stale ({int(age)}s old); fell back to HTTP checks.")
+                return {}
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        if warnings is not None:
+            warnings.append(f"Browser results file could not be parsed ({path.name}); fell back to HTTP checks.")
+        return {}
+
+    entries: list[tuple[str | None, Any]] = []
+    if isinstance(raw, list):
+        entries = [(None, item) for item in raw]
+    elif isinstance(raw, dict):
+        if isinstance(raw.get("name"), str) and raw.get("name") in BROWSER_PLATFORMS:
+            entries = [(raw["name"], raw)]
+        else:
+            entries = [(k, v) for k, v in raw.items()]
+    else:
+        if warnings is not None:
+            warnings.append(f"Browser results file had unexpected format ({path.name}); fell back to HTTP checks.")
+        return {}
+
+    normalized: dict[str, dict[str, Any]] = {}
+    for key_name, item in entries:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name") or key_name
+        if not isinstance(name, str) or name not in BROWSER_PLATFORMS:
+            continue
+
+        status = item.get("status")
+        if status not in ("ok", "manual_check_needed"):
+            status = "manual_check_needed"
+
+        stats: dict[str, Any] = {}
+        raw_stats = item.get("stats")
+        if isinstance(raw_stats, dict):
+            for sk, sv in raw_stats.items():
+                if not isinstance(sk, str) or sk not in ALLOWED_STAT_KEYS:
+                    continue
+                if sk == "title":
+                    if isinstance(sv, str) and sv.strip():
+                        stats[sk] = snippet(sv, 200)
+                elif isinstance(sv, bool):
+                    continue
+                elif isinstance(sv, int):
+                    stats[sk] = sv
+                elif isinstance(sv, float) and math.isfinite(sv):
+                    stats[sk] = int(round(sv))
+
+        id_prefix = BROWSER_ID_PREFIXES[name]
+        items: list[dict[str, str]] = []
+        seen_item_ids: set[str] = set()
+        raw_items = item.get("items")
+        if isinstance(raw_items, list):
+            for it in raw_items:
+                if len(items) >= 50:
+                    break
+                if not isinstance(it, dict):
+                    continue
+                item_id = snippet(str(it.get("id") or ""), 160)
+                if not item_id or not item_id.startswith(id_prefix) or item_id in seen_item_ids:
+                    continue
+                seen_item_ids.add(item_id)
+                items.append(
+                    {
+                        "id": item_id,
+                        "author": snippet(str(it.get("author") or "unknown"), 80),
+                        "when": snippet(str(it.get("when") or ""), 64),
+                        "text": snippet(str(it.get("text") or "")),
+                    }
+                )
+
+        note = snippet(str(item["note"])) if item.get("note") else ""
+        bot_blocked = (item.get("bot_blocked") is True) or (
+            "captcha" in note.lower() or "bot check" in note.lower()
+        )
+        prev_entry = normalized.get(name)
+        if prev_entry and prev_entry.get("bot_blocked") and not bot_blocked:
+            continue
+        if bot_blocked:
+            status = "manual_check_needed"
+        entry: dict[str, Any] = {
+            "name": name,
+            "url": BROWSER_PLATFORMS[name],
+            "status": status,
+            "stats": stats,
+            "items": items,
+        }
+        if note:
+            entry["note"] = note
+        if bot_blocked:
+            entry["bot_blocked"] = True
+        normalized[name] = entry
+    return normalized
+
+
 def load_state() -> dict[str, Any]:
     if not STATE_PATH.is_file():
         return {"seen_ids": [], "last_stats": {}, "last_status": {}, "last_run": None}
@@ -423,7 +741,10 @@ def save_state(seen_ids: set[str], stats_map: dict[str, Any], status_map: dict[s
 
 
 def build_report(
-    results: list[dict[str, Any]], prev: dict[str, Any], now: datetime
+    results: list[dict[str, Any]],
+    prev: dict[str, Any],
+    now: datetime,
+    warnings: list[str] | None = None,
 ) -> tuple[str, set[str], dict[str, Any], dict[str, str], bool]:
     prev_seen = set(prev.get("seen_ids") or [])
     prev_stats = prev.get("last_stats") or {}
@@ -456,20 +777,57 @@ def build_report(
             new_blocks = new_st.get("comment_blocks")
             if isinstance(old_blocks, int) and isinstance(new_blocks, int) and new_blocks > old_blocks and not r.get("items"):
                 status_changes.append(f"ModDB comment blocks increased: {old_blocks} -> {new_blocks}")
+        if name == "GitHub (urpackage-org/Unrealizer)":
+            old_rel = old_st.get("latest_release")
+            new_rel = new_st.get("latest_release")
+            if isinstance(new_rel, str) and new_rel and old_rel != new_rel:
+                status_changes.append(f"{name} latest release changed: {old_rel or 'unknown'} -> {new_rel}")
 
-        for metric in ("downloads", "stars", "views", "likes", "open_issues", "comments"):
+        for metric in (
+            "downloads",
+            "total_downloads",
+            "unique_downloads",
+            "stars",
+            "views",
+            "likes",
+            "endorsements",
+            "upvotes",
+            "open_issues",
+            "comments",
+            "replies",
+            "bugs",
+        ):
             old_v = old_st.get(metric)
             new_v = new_st.get(metric)
-            if isinstance(old_v, int) and isinstance(new_v, int) and new_v != old_v:
+            if (
+                isinstance(old_v, int)
+                and not isinstance(old_v, bool)
+                and isinstance(new_v, int)
+                and not isinstance(new_v, bool)
+                and new_v != old_v
+            ):
                 status_changes.append(f"{name} {metric}: {old_v} -> {new_v}")
 
         for item in r.get("items") or []:
-            if item["id"] not in prev_seen:
+            if item["id"] not in prev_seen and item["id"] not in new_seen:
                 new_items.append((r, item))
                 new_seen.add(item["id"])
 
+    latest_tag = ""
+    for r in results:
+        if r.get("name") == "GitHub (urpackage-org/Unrealizer)":
+            raw_tag = (r.get("stats") or {}).get("latest_release")
+            if isinstance(raw_tag, str) and raw_tag.strip():
+                latest_tag = md_escape(raw_tag.strip())
+            break
+    heading = (
+        f"# Unrealizer {latest_tag} Release Monitor Report ({now.strftime('%Y-%m-%d %H:%M')})"
+        if latest_tag
+        else f"# Unrealizer Release Monitor Report ({now.strftime('%Y-%m-%d %H:%M')})"
+    )
+
     lines = [
-        f"# Unrealizer v0.1.0 Release Monitor Report ({now.strftime('%Y-%m-%d %H:%M')})",
+        heading,
         "",
         f"Previous check: {prev.get('last_run') or 'first run'}",
         "",
@@ -478,44 +836,122 @@ def build_report(
     if new_items:
         for r, item in new_items:
             link_url = item.get("url") or r["url"]
-            lines.append(f"- **{r['name']}** ({item['author']}, {item['when'] or 'recent'}): {item['text']} ([link]({link_url}))")
+            author = md_escape(item["author"])
+            when = md_escape(item["when"] or "recent")
+            text = md_escape(item["text"])
+            lines.append(f"- **{r['name']}** ({author}, {when}): {text} ([link]({link_url}))")
     else:
         lines.append("- None since last check.")
 
     lines.extend(["", "## Status & Metric Changes"])
-    if status_changes:
+    if status_changes or warnings:
+        for w in warnings or []:
+            lines.append(f"- Warning: {md_escape(w)}")
         for ch in status_changes:
-            lines.append(f"- {ch}")
+            lines.append(f"- {md_escape(ch)}")
     else:
-        lines.append("- No approval, reachability, download, view, like, or star changes since last check.")
+        lines.append("- No approval, reachability, download, view, like, endorsement, upvote, or star changes since last check.")
 
     lines.extend(["", "## Platform Summary"])
     for r in results:
-        st = ", ".join(f"{k}={v}" for k, v in (r.get("stats") or {}).items()) or "no metrics"
+        st_parts = []
+        for k, v in (r.get("stats") or {}).items():
+            val_s = md_escape(v) if isinstance(v, str) else str(v)
+            st_parts.append(f"{md_escape(k)}={val_s}")
+        st = ", ".join(st_parts) or "no metrics"
         if r["status"] == "ok":
-            extra = f" ({r['note']})" if r.get("note") else ""
+            extra = f" ({md_escape(r['note'])})" if r.get("note") else ""
             lines.append(f"- [{r['name']}]({r['url']}): {st}{extra}")
         else:
-            lines.append(f"- [{r['name']}]({r['url']}): manual check needed ({r.get('note', 'unavailable')})")
+            lines.append(f"- [{r['name']}]({r['url']}): manual check needed ({md_escape(r.get('note', 'unavailable'))})")
 
     has_updates = bool(new_items or status_changes)
     return "\n".join(lines) + "\n", new_seen, cur_stats, cur_status, has_updates
+
+
+def missing_browser_entry(name: str) -> dict[str, Any]:
+    return {
+        "name": name,
+        "url": BROWSER_PLATFORMS[name],
+        "status": "manual_check_needed",
+        "note": "Browser check returned no matching entry (redirected or skipped).",
+        "stats": {},
+        "items": [],
+    }
+
+
+def resolve_youtube(browser_map: dict[str, dict[str, Any]], platform_name: str = "YouTube Walkthrough") -> dict[str, Any]:
+    b_res = browser_map.get(platform_name)
+    if b_res and b_res["status"] == "ok":
+        return b_res
+    if b_res and b_res.get("bot_blocked"):
+        return b_res
+    if browser_map and not b_res:
+        return missing_browser_entry(platform_name)
+    yt = check_youtube()
+    if b_res and b_res["status"] == "manual_check_needed":
+        b_note = b_res.get("note")
+        if yt["status"] == "ok" and b_note:
+            yt_note = yt.get("note")
+            yt["note"] = f"Browser: {b_note}; HTTP: {yt_note}" if yt_note else f"Browser: {b_note}"
+        elif yt["status"] != "ok" and b_note:
+            return b_res
+    return yt
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--no-save", action="store_true", help="Do not update state or daily report file.")
     ap.add_argument("--json", action="store_true", help="Print raw JSON results.")
+    ap.add_argument("--browser-json", type=Path, help="Path to JSON results extracted via Chrome.")
+    ap.add_argument(
+        "--with-browser-results",
+        action="store_true",
+        help="Merge work/monitor/browser_results.json if updated within 15 minutes.",
+    )
     args = ap.parse_args()
 
     now = datetime.now().astimezone()
     prev = load_state()
     prev_stats = prev.get("last_stats") or {}
 
+    browser_warnings: list[str] = []
+    browser_map: dict[str, dict[str, Any]] = {}
+    if args.browser_json:
+        browser_map = load_browser_results(args.browser_json, warnings=browser_warnings)
+    elif args.with_browser_results:
+        browser_map = load_browser_results(BROWSER_RESULTS_PATH, max_age_sec=900, warnings=browser_warnings)
+
+    nexus_res = browser_map.get("Nexus Mods") or (
+        missing_browser_entry("Nexus Mods")
+        if browser_map
+        else check_nexus_or_moddb("Nexus Mods", BROWSER_PLATFORMS["Nexus Mods"], "nexus")
+    )
+    reddit_ut_res = browser_map.get("Reddit r/unrealtournament") or (
+        missing_browser_entry("Reddit r/unrealtournament")
+        if browser_map
+        else check_reddit(
+            "Reddit r/unrealtournament",
+            "https://www.reddit.com/r/unrealtournament/comments/1yaj3f8.rss",
+            BROWSER_PLATFORMS["Reddit r/unrealtournament"],
+            "rd-ut",
+        )
+    )
+    reddit_ue_res = browser_map.get("Reddit r/unrealengine") or (
+        missing_browser_entry("Reddit r/unrealengine")
+        if browser_map
+        else check_reddit(
+            "Reddit r/unrealengine",
+            "https://www.reddit.com/r/unrealengine/comments/1yaj426.rss",
+            BROWSER_PLATFORMS["Reddit r/unrealengine"],
+            "rd-ue",
+        )
+    )
+
     results = [
         check_github(prev_stats),
-        check_youtube(),
-        check_nexus_or_moddb("Nexus Mods", "https://www.nexusmods.com/unrealtournament2004/mods/2516", "nexus"),
+        resolve_youtube(browser_map, "YouTube Walkthrough"),
+        nexus_res,
         check_nexus_or_moddb(
             "ModDB",
             "https://www.moddb.com/games/unreal-tournament-2004/downloads/unrealizer-v010",
@@ -524,18 +960,14 @@ def main() -> int:
         check_gamebanana(),
         parse_phpbb_posts("https://www.oldunreal.com/phpBB3/viewtopic.php?t=11553", "OldUnreal Forums", op_id=None),
         parse_phpbb_posts("https://ut99.org/viewtopic.php?t=17421", "UT99.org", op_id=None),
-        check_reddit(
-            "Reddit r/unrealtournament",
-            "https://www.reddit.com/r/unrealtournament/comments/1yaj3f8.rss",
-            "https://www.reddit.com/r/unrealtournament/comments/1yaj3f8/i_built_unrealizer_v010_an_opensource_3d_viewer/",
-            "rd-ut",
+        check_discourse(
+            "Epic Unreal Engine Forums",
+            2879313,
+            "https://forums.unrealengine.com/t/unrealizer-free-open-source-tool-to-bring-classic-ut-assets-into-ue5-as-gltf/2879313",
+            "epic-ue",
         ),
-        check_reddit(
-            "Reddit r/unrealengine",
-            "https://www.reddit.com/r/unrealengine/comments/1yaj426.rss",
-            "https://www.reddit.com/r/unrealengine/comments/1yaj426/i_built_unrealizer_v010_an_opensource_3d_viewer/",
-            "rd-ue",
-        ),
+        reddit_ut_res,
+        reddit_ue_res,
         check_website(),
     ]
 
@@ -543,7 +975,9 @@ def main() -> int:
         print(json.dumps(results, indent=2))
         return 0
 
-    report_md, new_seen, cur_stats, cur_status, has_updates = build_report(results, prev, now)
+    report_md, new_seen, cur_stats, cur_status, has_updates = build_report(
+        results, prev, now, warnings=browser_warnings
+    )
 
     print(report_md)
     if not args.no_save:

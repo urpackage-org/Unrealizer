@@ -37,17 +37,52 @@ pub enum MovieCommand {
         time: f32,
         #[arg(short, long)]
         output: PathBuf,
+        /// Named canvas preset (720p, 1080p, 1440p, 4k, vertical, portrait, square, card, banner)
+        #[arg(long)]
+        size: Option<String>,
         /// Override the frame size
         #[arg(long)]
         width: Option<u32>,
         #[arg(long)]
         height: Option<u32>,
+        /// Photo mode style (showcase, cinematic, neon, ...)
+        #[arg(long)]
+        style: Option<String>,
+        #[command(flatten)]
+        logo: LogoArgs,
     },
     /// Make a shot file from a template: orbit, dolly or flythrough
     Preset(PresetArgs),
     /// A two-character duel scene in a map: acting, weapons, effects,
     /// sound and five camera setups
     Duel(DuelArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct LogoArgs {
+    /// Overlay a PNG/image logo on every frame
+    #[arg(long)]
+    pub logo: Option<PathBuf>,
+    /// Logo placement: top-left, top, top-right, left, center, right, bottom-left, bottom, bottom-right
+    #[arg(long, default_value = "top-right")]
+    pub logo_anchor: String,
+    /// Logo height as a fraction of frame height (default 0.10)
+    #[arg(long, default_value_t = 0.10)]
+    pub logo_size: f32,
+    /// Logo opacity 0..1 (default 1.0)
+    #[arg(long, default_value_t = 1.0)]
+    pub logo_opacity: f32,
+}
+
+impl Default for LogoArgs {
+    fn default() -> Self {
+        LogoArgs {
+            logo: None,
+            logo_anchor: "top-right".into(),
+            logo_size: 0.10,
+            logo_opacity: 1.0,
+        }
+    }
 }
 
 #[derive(Args, Debug)]
@@ -86,6 +121,18 @@ pub struct DuelArgs {
     pub render: Option<PathBuf>,
     #[arg(long)]
     pub draft: bool,
+    /// Named canvas preset (720p, 1080p, 1440p, 4k, vertical, portrait, square, card, banner)
+    #[arg(long)]
+    pub size: Option<String>,
+    #[arg(long)]
+    pub width: Option<u32>,
+    #[arg(long)]
+    pub height: Option<u32>,
+    /// Photo mode style for every frame (showcase, cinematic, neon, ...)
+    #[arg(long)]
+    pub style: Option<String>,
+    #[command(flatten)]
+    pub logo: LogoArgs,
 }
 
 #[derive(Args, Debug)]
@@ -116,6 +163,9 @@ pub struct RenderArgs {
     /// Video file (.mp4 .mov .webm .gif) or a folder for PNG frames
     #[arg(short, long)]
     pub output: PathBuf,
+    /// Named canvas preset (720p, 1080p, 1440p, 4k, vertical, portrait, square, card, banner)
+    #[arg(long)]
+    pub size: Option<String>,
     #[arg(long)]
     pub width: Option<u32>,
     #[arg(long)]
@@ -137,6 +187,8 @@ pub struct RenderArgs {
     /// Photo mode style for every frame (showcase, cinematic, neon, ...)
     #[arg(long)]
     pub style: Option<String>,
+    #[command(flatten)]
+    pub logo: LogoArgs,
 }
 
 #[derive(Args, Debug)]
@@ -172,6 +224,18 @@ pub struct PresetArgs {
     /// Render as a fast draft
     #[arg(long)]
     pub draft: bool,
+    /// Named canvas preset (720p, 1080p, 1440p, 4k, vertical, portrait, square, card, banner)
+    #[arg(long)]
+    pub size: Option<String>,
+    #[arg(long)]
+    pub width: Option<u32>,
+    #[arg(long)]
+    pub height: Option<u32>,
+    /// Photo mode style for every frame (showcase, cinematic, neon, ...)
+    #[arg(long)]
+    pub style: Option<String>,
+    #[command(flatten)]
+    pub logo: LogoArgs,
 }
 
 pub fn run(cmd: &MovieCommand) -> anyhow::Result<()> {
@@ -183,9 +247,21 @@ pub fn run(cmd: &MovieCommand) -> anyhow::Result<()> {
             movie,
             time,
             output,
+            size,
             width,
             height,
-        } => frame(movie, *time, output, *width, *height),
+            style,
+            logo,
+        } => frame(
+            movie,
+            *time,
+            output,
+            size.as_deref(),
+            *width,
+            *height,
+            style.as_deref(),
+            logo,
+        ),
         MovieCommand::Preset(args) => preset(args),
         MovieCommand::Duel(args) => duel(args),
     }
@@ -360,14 +436,74 @@ fn render_with(movie: &Movie, output: &Output, opts: &RenderOptions) -> anyhow::
     Ok(())
 }
 
-fn render(args: &RenderArgs) -> anyhow::Result<()> {
-    let mut m = Movie::load(&args.movie)?;
-    if let Some(v) = args.width {
+fn apply_size_and_logo(
+    m: &mut Movie,
+    size: Option<&str>,
+    width: Option<u32>,
+    height: Option<u32>,
+    logo: &LogoArgs,
+) -> anyhow::Result<()> {
+    if let Some(s) = size {
+        let (w, h) = photo::parse_size_preset(s)
+            .ok_or_else(|| anyhow!("unknown size preset {s:?}; use {}", photo::SIZE_PRESETS))?;
+        m.width = w;
+        m.height = h;
+    }
+    if let Some(v) = width {
+        if v == 0 {
+            anyhow::bail!("--width must be greater than 0");
+        }
         m.width = v;
     }
-    if let Some(v) = args.height {
+    if let Some(v) = height {
+        if v == 0 {
+            anyhow::bail!("--height must be greater than 0");
+        }
         m.height = v;
     }
+    if let Some(path) = &logo.logo {
+        if !logo.logo_size.is_finite() {
+            anyhow::bail!("--logo-size must be a finite number");
+        }
+        if !logo.logo_opacity.is_finite() {
+            anyhow::bail!("--logo-opacity must be a finite number");
+        }
+        let anchor = photo::Anchor::parse(&logo.logo_anchor)?;
+        let abs = std::fs::canonicalize(path).unwrap_or_else(|_| {
+            if path.is_relative() {
+                std::env::current_dir()
+                    .map(|d| d.join(path))
+                    .unwrap_or_else(|_| path.clone())
+            } else {
+                path.clone()
+            }
+        });
+        m.overlays
+            .retain(|ov| !matches!(ov, photo::Overlay::Logo { .. }));
+        if let Some(photo_cfg) = m.photo.as_mut() {
+            photo_cfg
+                .overlays
+                .retain(|ov| !matches!(ov, photo::Overlay::Logo { .. }));
+        }
+        m.overlays.push(photo::Overlay::Logo {
+            path: abs,
+            anchor,
+            size: logo.logo_size.clamp(0.01, 1.0),
+            opacity: logo.logo_opacity.clamp(0.0, 1.0),
+        });
+    }
+    Ok(())
+}
+
+fn render(args: &RenderArgs) -> anyhow::Result<()> {
+    let mut m = Movie::load(&args.movie)?;
+    apply_size_and_logo(
+        &mut m,
+        args.size.as_deref(),
+        args.width,
+        args.height,
+        &args.logo,
+    )?;
     if let Some(v) = args.fps {
         m.fps = v.clamp(1.0, 240.0);
     }
@@ -385,20 +521,22 @@ fn render(args: &RenderArgs) -> anyhow::Result<()> {
     render_with(&m, &Output::from_path(&args.output), &opts)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn frame(
     path: &Path,
     t: f32,
     output: &Path,
+    size: Option<&str>,
     width: Option<u32>,
     height: Option<u32>,
+    style: Option<&str>,
+    logo: &LogoArgs,
 ) -> anyhow::Result<()> {
     let mut m = Movie::load(path)?;
-    if let Some(w) = width {
-        m.width = w;
+    if let Some(s) = style {
+        m.style = Some(s.to_string());
     }
-    if let Some(h) = height {
-        m.height = h;
-    }
+    apply_size_and_logo(&mut m, size, width, height, logo)?;
     let mut stage = MovieStage::load(&m, &loader)?;
     if let Some(c) = m.camera_at(t) {
         eprintln!(
@@ -479,16 +617,24 @@ fn preset(args: &PresetArgs) -> anyhow::Result<()> {
             m.actors[0].spawn = Some(args.spawn);
         }
     }
+    if let Some(s) = &args.style {
+        m.style = Some(s.clone());
+    }
+    apply_size_and_logo(
+        &mut m,
+        args.size.as_deref(),
+        args.width,
+        args.height,
+        &args.logo,
+    )?;
+    // Map scenes need the camera moved to the spawn: presets frame the
+    // character at the origin.
+    if m.map.is_some() && template != presets::Template::Flythrough {
+        shift_cameras_to_spawn(&mut m)?;
+    }
     m.save(&args.output)?;
     eprintln!("Wrote {} ({:.1}s)", args.output.display(), m.duration());
     if let Some(out) = &args.render {
-        // Map scenes need the camera moved to the spawn: presets frame the
-        // character at the origin.
-        if m.map.is_some() && template != presets::Template::Flythrough {
-            m = Movie::load(&args.output)?;
-            shift_cameras_to_spawn(&mut m)?;
-            m.save(&args.output)?;
-        }
         render_with(
             &m,
             &Output::from_path(out),
@@ -539,7 +685,17 @@ fn duel(args: &DuelArgs) -> anyhow::Result<()> {
             a_src.display()
         );
     }
-    let m = scenario::duel(&spec, &mesh)?;
+    let mut m = scenario::duel(&spec, &mesh)?;
+    if let Some(s) = &args.style {
+        m.style = Some(s.clone());
+    }
+    apply_size_and_logo(
+        &mut m,
+        args.size.as_deref(),
+        args.width,
+        args.height,
+        &args.logo,
+    )?;
     m.save(&args.output)?;
     eprintln!(
         "Wrote {} ({:.1}s){}",

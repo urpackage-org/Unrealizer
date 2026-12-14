@@ -61,6 +61,7 @@ unrealizer render <package|.gltf|.3d> -o out.png [options]
 | `--asset <Name>` | object inside the package |
 | `--recipe r.json` | start from a saved recipe; flags below override it |
 | `--style <name>` | showcase, cinematic, neon, sunset, noir, comic, vapor, retro |
+| `--size <preset>` | 720p, 1080p, 1440p, 4k, vertical (9:16), portrait (4:5), square (1:1), card, banner |
 | `--width`, `--height`, `--supersample` | output size, 1-4× AA |
 | `--shot <name>`, `--orbit <deg>`, `--focal <mm>` | front, three-quarter, side, back, hero, overhead, portrait |
 | `--fstop <f>`, `--no-dof` | depth-of-field aperture (e.g. `2.2`) or disable DoF |
@@ -72,6 +73,7 @@ unrealizer render <package|.gltf|.3d> -o out.png [options]
 | `--bloom`, `--bloom-threshold`, `--outline`, `--outline-color`, `--vignette` | effects |
 | `--cinematic-materials`, `--no-cinematic-materials` | toggle game-calibrated skin SSS, clearcoat, and eye cornea shaders |
 | `--title`, `--subtitle`, `--logo <png>` | overlays |
+| `--logo-anchor`, `--logo-size`, `--logo-opacity` | logo placement (`top-right`, `top-left`, ...), height fraction, opacity |
 | `--save-recipe r.json` | write the final settings to tweak |
 
 Examples:

@@ -243,6 +243,16 @@ class Ue45PackageBuilder:
             + struct.pack("<i", obj_ref)
         )
 
+    def prop_array(self, prop_name: str, inner_type: str, count: int, items: bytes) -> bytes:
+        return (
+            self.fname(prop_name)
+            + self.fname("ArrayProperty")
+            + struct.pack("<ii", 4 + len(items), 0)
+            + self.fname(inner_type)
+            + struct.pack("<Bi", 0, count)
+            + items
+        )
+
     def prop_struct(self, prop_name: str, struct_name: str, inner_bytes: bytes) -> bytes:
         return (
             self.fname(prop_name)
@@ -433,9 +443,7 @@ def write_fixture_iostore_aes_ctr(
         + pkg_builder.fname("None")
     )
     pixels = bytes([0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255, 255, 255, 255, 255])
-    body = props + struct.pack("<iH", 0, 0) + _inline_bulk_data(pixels) + struct.pack("<Hi", 0, 0)
-    pkg_builder.add_export(cls_tex, "SynthCtrTex", body)
-    plaintext_payload = pkg_builder.build()
+    plaintext_payload = _build_texture_source_package(pkg_builder, cls_tex, "SynthCtrTex", props, pixels)
 
     iv_block0 = bytes(range(0x10, 0x1C))
     iv_index = bytes(range(0x20, 0x2C))
@@ -507,77 +515,48 @@ def write_fixture_iostore_aes_ctr(
 # ---------------------------------------------------------------------------
 
 
-def _build_acl_header_blob(
-    *,
-    num_tracks: int = 1,
-    num_samples: int = 4,
-    sample_rate: float = 30.0,
-    misc_flags: int = 0,
-    rot_fmt: int = 3,
-    trans_fmt: int = 1,
-    has_stripped: bool = False,
-    has_database: bool = False,
-) -> bytes:
-    """Build an ACL `raw_buffer_header` + `tracks_header` + `transform_tracks_header`."""
-    misc_packed = ((rot_fmt & 0xF) << 4) | ((trans_fmt & 1) << 3) | misc_flags
-    if has_database:
-        misc_packed |= 1 << 8
-    if has_stripped:
-        misc_packed |= 1 << 10
+def _acl_raw_buffer(payload: bytes) -> bytes:
+    checksum = 2166136261
+    for byte in payload:
+        checksum = ((checksum ^ byte) * 16777619) & 0xFFFFFFFF  # ACL hash32 (FNV-1a)
+    return struct.pack("<II", len(payload) + 8, checksum) + payload
 
-    # Minimal layout: tth (52B) followed by sub_track_types (2 words = 8B),
-    # seg_hdrs (16B), seg_data (16B), clip_range (0B for constant/default).
-    sub_types_rel = 52
-    seg_hdrs_rel = sub_types_rel + 8
-    db_hdr_rel = seg_hdrs_rel + 16
-    seg_data_rel = db_hdr_rel + 24
 
-    tth = bytearray()
-    tth += struct.pack(
-        "<IIIIIIIIIIIII",
+def _build_acl_header_blob(*, has_stripped: bool = False, has_database: bool = False) -> bytes:
+    """Build a v10 qvvf clip with one animated translation track and four frames."""
+    misc_packed = (int(has_database) << 8) | (int(has_stripped) << 10)
+    sparse = has_stripped or has_database
+    db_header = struct.pack("<I", 0) if has_database else b""  # Database clip header offset
+    segment_header_offset = 52 + len(db_header)
+    sub_types_offset = segment_header_offset + (20 if sparse else 16)
+    sample_data_offset = sub_types_offset + 8
+
+    tracks = struct.pack("<IHBBIIfI", 0xAC11AC11, 10, 0, 12, 1, 4, 30.0, misc_packed)
+    tracks += struct.pack(
+        "<13I",
         1,  # num_segments
-        0,  # num_anim_var_sub_tracks
-        0,  # num_anim_rot
-        0,  # num_anim_trans
-        0,  # num_anim_scale
-        0,  # num_const_rot
-        0,  # num_const_trans
-        0,  # num_const_scale
-        db_hdr_rel,  # db_hdr_off
-        seg_hdrs_rel,  # seg_hdrs_rel
-        sub_types_rel,  # sub_types_rel
-        seg_data_rel,  # const_data_rel
-        seg_data_rel,  # clip_range_rel
+        0, 0, 1, 0,  # Animated variable, rotation, translation, and scale tracks
+        0, 0, 0,  # Constant rotation, translation, and scale tracks
+        52 if has_database else 0,
+        segment_header_offset,
+        sub_types_offset,
+        sample_data_offset,  # const_data_rel (empty)
+        sample_data_offset,  # clip_range_rel (empty)
     )
-    # sub_track_types: 1 word rot (0=default), 1 word trans (0=default)
-    tth += struct.pack("<II", 0, 0)
-    # 1 segment header (16B): pose_bits=0, num_samples, etc.
-    tth += struct.pack("<IIII", 0, 0, 0, seg_data_rel)
-    # 24B db / stripped header block:
-    # For stripped_segment_header_t: sample_indices bitmask (0b1001 -> frames 0 and 3)
-    if has_stripped:
-        tth += struct.pack("<IIIIII", 0b1001, 2, 0, 0, 0, 0)
-    else:
-        tth += struct.pack("<IIIIII", 0, 0, 0b1001, 0, 0, 0)
-    # Segment data tail padding + pose samples
-    tth += b"\x00" * 32
-
-    tracks_hdr = struct.pack(
-        "<IHBBIIfI",
-        0xAC11AC11,
-        10,  # version
-        0,  # algorithm_type
-        5,  # TRACK_TYPE_QVVF
-        num_tracks,
-        num_samples,
-        sample_rate,
-        misc_packed,
-    )
-    total_size = 8 + len(tracks_hdr) + len(tth)
-    return struct.pack("<II", total_size, 0) + tracks_hdr + bytes(tth)
+    tracks += db_header
+    # Pose, rotation and translation bit sizes, followed by the sample offset.
+    tracks += struct.pack("<4I", 96, 0, 96, sample_data_offset)
+    if sparse:
+        tracks += struct.pack("<I", 0x90000000)  # MSB-first sample mask: frames 0 and 3
+    tracks += struct.pack("<II", 0, 2 << 30)  # Default rotation, animated translation
+    for x in ((0.0, 30.0) if sparse else (0.0, 10.0, 20.0, 30.0)):
+        tracks += struct.pack(">3f", x, 0.0, 0.0)
+    return _acl_raw_buffer(tracks)
 
 
-def _wrap_anim_uasset(acl_payload: bytes, obj_name: str = "SynthAclAnim") -> bytes:
+def _wrap_anim_uasset(
+    acl_payload: bytes, obj_name: str = "SynthAclAnim", *, database_name: str | None = None
+) -> bytes:
     b = Ue45PackageBuilder(legacy_version=-7, ue4_version=522, ue5_version=0, cooked=True)
     cls_skel = b.add_import("/Script/Engine", "Class", "Skeleton")
     cls_anim = b.add_import("/Script/Engine", "Class", "AnimSequence")
@@ -593,10 +572,26 @@ def _wrap_anim_uasset(acl_payload: bytes, obj_name: str = "SynthAclAnim") -> byt
     skel_body += b.fname("Root") + struct.pack("<i", 0)
     skel_ref = b.add_export(cls_skel, "SynthSkeleton", bytes(skel_body))
 
-    # Export 2: UAnimSequence wrapping ACL compressed payload
+    settings_prop = b""
+    bone_codec = "AnimBoneCompressionCodec_ACL"
+    if database_name is not None:
+        bone_codec = "AnimBoneCompressionCodec_ACLDatabase"
+        db_package = b.add_import("/Script/CoreUObject", "Package", f"/Game/{database_name}")
+        db_asset = b.add_import(
+            "/Script/ACLPlugin", "AnimationCompressionLibraryDatabase", database_name, db_package,
+        )
+        cls_codec = b.add_import("/Script/ACLPlugin", "Class", bone_codec)
+        cls_settings = b.add_import("/Script/Engine", "Class", "AnimBoneCompressionSettings")
+        codec_props = b.prop_object("DatabaseAsset", db_asset) + b.fname("None")
+        codec = b.add_export(cls_codec, "SynthAclCodec", codec_props)
+        settings_props = b.prop_array("Codecs", "ObjectProperty", 1, struct.pack("<i", codec))
+        settings = b.add_export(cls_settings, "SynthAclSettings", settings_props + b.fname("None"))
+        settings_prop = b.prop_object("BoneCompressionSettings", settings)
+
     anim_props = (
         b.prop_object("Skeleton", skel_ref)
-        + b.prop_float("SequenceLength", 4.0 / 30.0)
+        + settings_prop
+        + b.prop_float("SequenceLength", 3.0 / 30.0)
         + b.prop_int("NumFrames", 4)
         + b.fname("None")
         + struct.pack("<i", 0)  # skip_object_guid
@@ -611,7 +606,7 @@ def _wrap_anim_uasset(acl_payload: bytes, obj_name: str = "SynthAclAnim") -> byt
     anim_tail += struct.pack("<i", 0)  # CurveNames count
     anim_tail += struct.pack("<ii", len(acl_payload), 0)  # num_bytes, bUseBulkDataForLoad=0
     anim_tail += acl_payload
-    anim_tail += _fstring("AnimBoneCompressionCodec_ACL")
+    anim_tail += _fstring(bone_codec)
     anim_tail += _fstring("")
     anim_tail += struct.pack("<i", 0)
     b.add_export(cls_anim, obj_name, bytes(anim_tail))
@@ -629,7 +624,7 @@ def write_fixture_skel_mesh(out_dir: Path) -> Path:
 
     body = bytearray()
     body += b.fname("None") + struct.pack("<i", 0)  # Props=None, skip_object_guid=0
-    body += struct.pack("<H", 0)  # FStripDataFlags
+    body += struct.pack("<H", 1)  # FStripDataFlags: editor LOD model stripped
     body += struct.pack("<7f", 0.0, 0.0, 0.0, 100.0, 100.0, 100.0, 173.2)  # ImportedBounds
     # read_materials: 1 slot
     body += struct.pack("<i", 1)
@@ -698,15 +693,25 @@ def write_fixture_acl_database(out_dir: Path) -> tuple[Path, Path]:
     db_path = out_dir / "synth_acl_db.uasset"
 
     acl_blob = _build_acl_header_blob(has_database=True)
-    anim_path.write_bytes(_wrap_anim_uasset(acl_blob, "SynthAclDbAnim"))
 
-    # Companion UAnimationCompressionLibraryDatabase package
+    # One inline medium-tier chunk holding frame 1 for the database clip.
+    clip_hash = struct.unpack_from("<I", acl_blob, 4)[0]
+    chunk_samples = struct.pack(">3f", 40.0, 0.0, 0.0)
+    chunk_size = 32 + len(chunk_samples)
+    chunk = struct.pack("<8I", 0, chunk_size, 1, clip_hash, 0x40000000, 32, 0, 8) + chunk_samples
+    header = struct.pack(
+        "<IHH12I", 0xAC11DB01, 10, 1,  # Tag, version, inline bulk
+        1, 0, 4096, 1, 1, 64,  # Chunk counts, max chunk size, clips, segments, clip metadata offset
+        len(chunk), 0, 72, 0xFFFFFFFF, 0, 0,  # Tier sizes, offsets, hashes
+    )
+    db_bytes = _acl_raw_buffer(header + struct.pack("<4I", chunk_size, 0, clip_hash, 0) + chunk)
     db = Ue45PackageBuilder(legacy_version=-7, ue4_version=522, ue5_version=0, cooked=True)
     cls_db = db.add_import("/Script/ACLPlugin", "Class", "AnimationCompressionLibraryDatabase")
-    db_hdr = struct.pack("<IIIIII", 0xAC11DB01, 1, 1, 0, 0, 0) + (b"\x00" * 64)
-    db_body = db.fname("None") + struct.pack("<i", 0) + struct.pack("<i", len(db_hdr)) + db_hdr
-    db.add_export(cls_db, "SynthAclDb", db_body)
+    db_body = db.prop_array("CookedCompressedBytes", "ByteProperty", len(db_bytes), db_bytes)
+    db_body += db.fname("None") + struct.pack("<ii", 0, 1) + _inline_bulk_data(b"")
+    db.add_export(cls_db, db_path.stem, db_body)
     db_path.write_bytes(db.build())
+    anim_path.write_bytes(_wrap_anim_uasset(acl_blob, "SynthAclDbAnim", database_name=db_path.stem))
     return anim_path, db_path
 
 
@@ -725,46 +730,57 @@ def write_fixture_nanite_only(out_dir: Path) -> Path:
     cls_sm = b.add_import("/Script/Engine", "Class", "StaticMesh")
     body = bytearray()
     body += b.fname("None") + struct.pack("<i", 0)  # Props=None, skip_object_guid=0
-    body += struct.pack("<H", 0)  # FStripDataFlags
+    body += struct.pack("<H", 1)  # FStripDataFlags: editor source data stripped
     body += struct.pack("<i", 1)  # bCooked=1
     body += struct.pack("<ii", 0, 0)  # BodySetup, NavCollision
     body += b"\x00" * 16  # LightingGuid
     body += struct.pack("<i", 0)  # Sockets=0
 
-    # RenderData: 1 LOD stripped / cooked out
-    body += struct.pack("<i", 1)  # lods=1
-    body += struct.pack("<BB", 0, 2)  # FStripDataFlags (min_lod_stripped)
-    body += struct.pack("<i", 0)  # sections=0
-    body += struct.pack("<f", 0.0)  # MaxDeviation
-    body += struct.pack("<ii", 1, 0)  # cooked_out=1, inlined=0
-    body += b"\x00" * 12  # FStaticMeshBuffersSize
+    body += struct.pack("<iB", 0, 0)  # LODResources count, NumInlinedLODs
 
-    # Post-LOD RenderData tail (ue5=1008 -> LWC FBoxSphereBounds = 56B)
-    body += struct.pack("<BB", 2, 1)  # DistanceField FStripDataFlags stripped
-    body += b"\x00" * 56  # Bounds (LWC)
-    body += struct.pack("<i", 1)  # bLODsShareStaticLighting
-    for _ in range(8):
-        body += struct.pack("<if", 1, 1.0)
-    body += struct.pack("<i", 0)  # bHasOccluder=0
-    body += struct.pack("<i", 0)  # bHasSpeedTreeWind=0
-    body += struct.pack("<i", 0)  # StaticMaterials count=0
+    # UE5.1 root page with one leaf cluster, following the Rust UE5.1 Nanite test.
+    root_page = bytearray(struct.pack("<4H", 1, 0, 0, 0))  # FFixupChunk
+    disk_header = len(root_page)
+    root_page += struct.pack("<8I", 0, 1, 0, 1, 0, 0, 0, 0)  # FPageDiskHeader
+    cluster_disk_header = len(root_page)
+    root_page += bytes(32)  # FClusterDiskHeader, patched below
+    gpu_header = len(root_page)
+    root_page += struct.pack("<4I", 1, 0, 0, 0)  # FPageGPUHeader
+    cluster = len(root_page)
+    root_page += bytes(7 * 16)  # FPackedCluster rows
 
-    # Minimal Nanite::FResources block (PageStreamingStates + HierarchyNodes + 1 RootPage)
-    # Build minimal RootPage (leaf cluster with 3 verts, 1 tri)
-    root_page = bytearray()
-    # FFixupChunk header (20B) + FPageDiskHeader (40B) + FClusterDiskHeader (64B) + minimal vertex/index data
-    root_page += struct.pack("<IIII", 0x4E414E49, 1, 3, 1)  # magic/flags/verts/tris
-    root_page += struct.pack("<3f3f3f", 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 100.0, 0.0)
-    root_page += struct.pack("<BBB", 0, 1, 2)
-    root_page += b"\x00" * 128
+    decode_info_offset = len(root_page) - gpu_header
+    root_page += struct.pack("<8I", 0, 0, 100, 100, 0, 0, 0, 0)  # FUVRange_Old
+    strip_offset = len(root_page) - disk_header
+    root_page += struct.pack("<I", 1) + bytes(44)  # Start triangle [0, 1, 2]
+    index_offset = len(root_page) - disk_header
+    root_page += struct.pack("<I", 0)
+    vertex_ref_mask_offset = len(root_page) - disk_header
+    root_page += bytes(32)  # No referenced vertices
+    position_offset = len(root_page) - disk_header
+    root_page += bytes([0, 0, 0, 100, 0, 0, 0, 100, 0])  # 8 bits per axis
+    attribute_offset = len(root_page) - disk_header
+    for u, v in ((0, 0), (1, 0), (0, 1)):
+        bits = 255 | (255 << 9) | (u << 18) | (v << 26)  # Normal (2x9 bits), UV (2x8 bits)
+        root_page += bits.to_bytes(5, "little")
 
-    body += struct.pack("<i", 0)  # ResourceFlags
-    body += struct.pack("<i", 1)  # NumRootPages
-    body += struct.pack("<ii", 1, 3)  # NumInputTriangles, NumInputVertices
-    body += struct.pack("<hh", 4, 8)  # PositionPrecision, NormalPrecision
+    struct.pack_into("<2I", root_page, disk_header + 24, strip_offset, vertex_ref_mask_offset)
+    struct.pack_into(
+        "<5I", root_page, cluster_disk_header,
+        index_offset, vertex_ref_mask_offset, position_offset, position_offset, attribute_offset,
+    )
+    struct.pack_into("<2I", root_page, cluster, 3, 1)  # NumVerts, NumTris
+    position_bits = 5 | (8 << 4) | (8 << 9) | (8 << 14) | (8 << 19)
+    struct.pack_into("<I", root_page, cluster + 16 + 12, position_bits)
+    struct.pack_into("<e", root_page, cluster + 3 * 16 + 14, -1.0)  # Leaf EdgeLength
+    struct.pack_into("<3I", root_page, cluster + 5 * 16, 34 << 22, decode_info_offset | (1 << 22), 0x88)
+
+    body += struct.pack("<HI", 0, 1)  # Nanite strip flags, ResourceFlags
+    body += _inline_bulk_data(b"", flags=1 << 5)  # Unused StreamablePages
     body += struct.pack("<i", len(root_page)) + root_page  # RootData
-    body += struct.pack("<i", 1) + struct.pack("<IIII", 0, len(root_page), 0, 0)  # PageStreamingStates
-    body += struct.pack("<i", 1) + (b"\x00" * 64)  # HierarchyNodes
+    body += struct.pack("<i6I", 1, 0, len(root_page), len(root_page), 0, 0, 0)  # PageStreamingStates
+    body += struct.pack("<4i", 0, 0, 0, 0)  # HierarchyNodes, HierarchyRootOffsets, PageDependencies, ImposterAtlas
+    body += struct.pack("<iiIIHHI", 1, 0, 1, 3, 1, 1, 1)  # Root pages, position precision, input counts, clusters
 
     b.add_export(cls_sm, "SynthNaniteMesh", bytes(body))
     path.write_bytes(b.build())
@@ -778,6 +794,25 @@ def write_fixture_nanite_only(out_dir: Path) -> Path:
 
 def _float_to_f16_bytes(val: float) -> bytes:
     return struct.pack("<e", val)
+
+
+def _build_texture_source_package(
+    builder: Ue45PackageBuilder, cls_ref: int, name: str, props: bytes, pixels: bytes
+) -> bytes:
+    # UE5.1 FEditorBulkData with a local payload addressed by absolute file offset.
+    body = props + struct.pack("<iH", 0, 0)  # Object GUID absent, UTexture strip flags
+    body += struct.pack("<I16s20sq", 0x40, b"", b"", len(pixels))  # Flags, bulk GUID, payload ID, size
+    tail_format = "<qHi"  # OffsetInFile, subclass strip flags, bCooked
+    body += struct.pack(tail_format, 0, 0, 0)
+    builder.add_export(cls_ref, name, body)
+
+    package = bytearray(builder.build())
+    payload_offset = len(package)
+    struct.pack_into("<q", package, payload_offset - struct.calcsize(tail_format), payload_offset)
+    # FCompressedBuffer uses a big-endian 64-byte header. Method 0 stores raw bytes.
+    package += struct.pack(">4I2Q32s", 0xB7756362, 0, 0, 1, len(pixels), 64 + len(pixels), b"")
+    package += pixels
+    return bytes(package)
 
 
 def write_fixture_uncooked_textures(out_dir: Path) -> dict[str, Path]:
@@ -883,15 +918,8 @@ def write_fixture_uncooked_textures(out_dir: Path) -> dict[str, Path]:
             + b.fname("None")
         )
         props = b.prop_struct("Source", "TextureSource", src_props) + b.fname("None")
-        body = (
-            props
-            + struct.pack("<iH", 0, 0)  # skip_object_guid=0, UTexture FStripDataFlags=0
-            + _inline_bulk_data(raw_pixels)
-            + struct.pack("<Hi", 0, 0)  # UTexture2D FStripDataFlags=0, bCooked=0
-        )
-        b.add_export(cls_ref, slug, body)
         p = out_dir / f"{slug}.uasset"
-        p.write_bytes(b.build())
+        p.write_bytes(_build_texture_source_package(b, cls_ref, slug, props, raw_pixels))
         out[slug] = p
     return out
 
@@ -911,13 +939,18 @@ def write_fixture_ue5_soundwaves(out_dir: Path) -> dict[str, Path]:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    opus_packet = b"\xf8\xff\xfe"  # Mono Opus silence, one 20 ms frame
+    opus_payload = (
+        b"UEOPUS\x00\x00"
+        # Version, channels, source/encoded rates, active samples, frames, and three timing fields.
+        + struct.pack("<BBIIQIiii", 0, 1, 48000, 48000, 960, 1, 0, 0, 0)
+        + struct.pack("<H", len(opus_packet))
+        + opus_packet
+    )
     codec_payloads: dict[str, tuple[str, bytes]] = {
         "binka": ("BINKA", b"BINKA\x01\x00\x00" + struct.pack("<II", 48000, 1) + b"\x00" * 128),
         "rada": ("RADA", b"RADA\x01\x00\x00\x00" + struct.pack("<II", 48000, 1) + b"\x00" * 128),
-        "opus": (
-            "OPUS",
-            b"UEOPUS\x00\x00" + struct.pack("<IIH", 48000, 1, 64) + b"\x00" * 64,
-        ),
+        "opus": ("OPUS", opus_payload),
         "adpcm": ("ADPCM", _make_adpcm_payload()),
     }
 

@@ -38,6 +38,9 @@ pub enum ParseError {
     #[error("unsupported: {0}")]
     Unsupported(String),
 
+    #[error("UC2 animation keys live in an Xbox .xpr file")]
+    Uc2ExternalAnimation,
+
     #[error("decompression failed at offset {offset}: {message}")]
     DecompressionFailed { offset: u64, message: String },
 

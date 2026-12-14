@@ -12,14 +12,15 @@
 //! The collision tree (kDOP / `FStaticMeshCollision*`) is intentionally
 //! dropped — UEViewer skips it the same way (`goto skip_remaining`), and the
 //! per-game layouts differ. This reader supports the standard UE2 (UT2003 /
-//! UT2004 / UE2Runtime) layout at package version >= 112; game-specific paths
-//! (Bioshock, Vanguard, UE2X engine) return `Unsupported`.
+//! UT2004 / UE2Runtime) layout at package version >= 112 and UC2 Xbox packed
+//! streams, including the external arrays and push buffers in XPR1 bundles.
 //!
 //! Output is a static `IrSkeletalMesh` (no skeleton, no influences). The glTF
 //! and FBX exporters treat influence-less meshes as static, so this reader
 //! plugs straight into both without any skin data.
 
-use crate::assets::common::{ensure_count, export_reader, PkgReader};
+use super::xpr::{find_mesh_bundle, Bundle};
+use crate::assets::common::{ensure_count, export_reader, FBox, PkgReader};
 use crate::error::{ParseError, Result};
 use crate::ir::{IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrVertex};
 use crate::package::{ExportEntry, Package};
@@ -46,23 +47,30 @@ pub(super) fn parse_static_mesh(
     data: &[u8],
 ) -> Result<IrSkeletalMesh> {
     let mut r = export_reader(pkg, export, data)?;
+    read_static_mesh(pkg, export, &mut r)
+}
 
+fn read_static_mesh(
+    pkg: &Package,
+    export: &ExportEntry,
+    r: &mut PkgReader<'_>,
+) -> Result<IrSkeletalMesh> {
     // UObject::Serialize: script-property tag list. Materials are a serialized
     // property here (`Materials`, an array of FStaticMeshMaterial whose
     // elements are themselves tagged lists), giving each section's material.
     // UPrimitive::Serialize: bounds.
     let props =
-        crate::assets::common::read_property_list_ue12_struct_arrays(&mut r, pkg, &["Materials"])?;
+        crate::assets::common::read_property_list_ue12_struct_arrays(r, pkg, &["Materials"])?;
     let section_materials = materials_from_props(pkg, &props);
-    let bounds = crate::assets::common::read_fbox(&mut r)?;
-    let _sphere = crate::assets::common::read_fsphere(&mut r)?;
+    let bounds = crate::assets::common::read_fbox(r)?;
+    let _sphere = crate::assets::common::read_fsphere(r)?;
 
     // Pre-retail Unreal II builds (`v110`, licensee `1585`, e.g.
     // `ParticleRes/ImpactFX.u`) use the pre-v112 inline StaticMesh layout: no
     // second `FBox`, inline section material ref, and interleaved 32-byte
     // vertices (position, normal, UV).
     if pkg.header.is_unreal2() && pkg.header.licensee_version == 1585 {
-        return parse_static_mesh_u2_early(export, &mut r, bounds, &section_materials);
+        return parse_static_mesh_u2_early(export, r, bounds, &section_materials);
     }
 
     // Unreal II (version 110) already writes the version-112 layout.
@@ -91,7 +99,7 @@ pub(super) fn parse_static_mesh(
     }
 
     // Serialized a second time (UPrimitive field duplicated in the stream).
-    let _bounds2 = crate::assets::common::read_fbox(&mut r)?;
+    let _bounds2 = crate::assets::common::read_fbox(r)?;
 
     if pkg.header.uses_uc1_names() {
         // Unreal Championship 1 (Xbox, v119/lic=28..=30) writes 24 bytes of
@@ -100,19 +108,14 @@ pub(super) fn parse_static_mesh(
     }
 
     if pkg.header.is_uc2() {
+        if pkg.header.licensee_version == 1 {
+            return parse_static_mesh_xbox(export, r, bounds, sections, &section_materials);
+        }
         // UC2 adds a quantization header (`is_uc2` guarantees version >= 135):
         // f120, VectorScale, four ints (>= 135) and VectorBase (>= 137).
         r.skip(12 + 12 + 16)?;
         if r.version >= 137 {
             r.skip(12)?;
-        }
-        // Licensee 1 packs vertices and moves the streams to .xpr files
-        // (UEViewer); licensee 0 packages keep the plain UE2 layout.
-        if pkg.header.licensee_version == 1 {
-            return Err(ParseError::Unsupported(format!(
-                "UC2 StaticMesh {}: its triangles are stored in the Xbox .xpr resource files, which Unrealizer does not read yet",
-                export.object_name
-            )));
         }
     }
 
@@ -134,9 +137,9 @@ pub(super) fn parse_static_mesh(
     let _vertex_revision = r.read_i32()?;
 
     // Color stream: TArray<FColor> + Revision (skipped).
-    skip_color_stream(&mut r)?;
+    skip_color_stream(r)?;
     // Alpha stream: same.
-    skip_color_stream(&mut r)?;
+    skip_color_stream(r)?;
 
     // UV streams: one TArray<FMeshUVFloat> + two ints per set.
     let uv_set_count = ensure_count(r.read_array_count()?, "UV streams")?;
@@ -163,8 +166,8 @@ pub(super) fn parse_static_mesh(
     }
 
     // Index buffers: TArray<uint16> + Revision each.
-    let indices = read_index_stream(&mut r)?;
-    let _indices2 = read_index_stream(&mut r)?;
+    let indices = read_index_stream(r)?;
+    let _indices2 = read_index_stream(r)?;
 
     // Collision reference object (f108) — dropped.
     let _f108 = r.read_compact_index()?;
@@ -177,14 +180,72 @@ pub(super) fn parse_static_mesh(
     } else {
         (sections, indices)
     };
-    let mut mesh = build_mesh(
+    build_sectioned_mesh(
         export,
         bounds,
         &sections,
         &vertices,
         uvs.first().map(|v| &**v),
         &indices,
-    )?;
+        &section_materials,
+    )
+}
+
+/// Identify a streamed UC1 mesh by the virtual end offset retained in its
+/// stripped raw-triangle array. The bounds and render streams are still inline.
+pub(crate) fn read_uc1_linear_static_mesh(
+    pkg: &Package,
+    template: &ExportEntry,
+    data: &[u8],
+) -> Option<(i64, IrSkeletalMesh)> {
+    let mut r = PkgReader::new(data, pkg);
+    let props = crate::assets::common::read_property_list_ue12(&mut r, pkg).ok()?;
+    let bounds = r.read_bytes(25).ok()?;
+    r.skip(16).ok()?;
+    let section_count = u64::try_from(r.read_compact_index().ok()?).ok()?;
+    if section_count == 0
+        || !props
+            .iter()
+            .any(|p| p.name == "Materials" && p.type_id == 9)
+    {
+        return None;
+    }
+    r.skip(section_count * 14).ok()?;
+    if r.read_bytes(25).ok()? != bounds {
+        return None;
+    }
+    r.seek(0).ok()?;
+    let mesh = read_static_mesh(pkg, template, &mut r).ok()?;
+    if mesh.indices.is_empty() {
+        return None;
+    }
+    let triangles = u64::try_from(r.read_compact_index().ok()?).ok()?;
+    // BR-Adrift records 92 bytes per collision triangle and two more bytes
+    // before the raw-triangle lazy-array pointer.
+    r.skip(triangles * 92 + 2).ok()?;
+    let skip = i64::from(r.read_u32().ok()?);
+    if r.read_i32().ok()? != 13 {
+        return None;
+    }
+    let sections = u64::try_from(r.read_compact_index().ok()?).ok()?;
+    if sections != section_count {
+        return None;
+    }
+    // The virtual export ends after the per-section floats and two flags.
+    r.skip(sections * 4 + 2).ok()?;
+    Some((skip + 6 + 4 * sections as i64, mesh))
+}
+
+fn build_sectioned_mesh(
+    export: &ExportEntry,
+    bounds: FBox,
+    sections: &[RawSection],
+    vertices: &[RawVertex],
+    uvs: Option<&[[f32; 2]]>,
+    indices: &[u32],
+    section_materials: &[i32],
+) -> Result<IrSkeletalMesh> {
+    let mut mesh = build_mesh(export, bounds, sections, vertices, uvs, indices)?;
     // One material slot per section (section i -> material i).
     mesh.materials = (0..sections.len())
         .map(|i| IrMeshMaterial {
@@ -194,6 +255,170 @@ pub(super) fn parse_static_mesh(
         })
         .collect();
     Ok(mesh)
+}
+
+fn parse_static_mesh_xbox(
+    export: &ExportEntry,
+    r: &mut PkgReader<'_>,
+    bounds: FBox,
+    mut sections: Vec<RawSection>,
+    section_materials: &[i32],
+) -> Result<IrSkeletalMesh> {
+    let scale = r.read_fvector()?;
+    // Inverse scale and four strip/cache optimization flags.
+    r.skip(12 + 16)?;
+    let base = if r.version >= 137 {
+        let offset = r.read_fvector()?;
+        [offset.x, offset.y, offset.z]
+    } else {
+        [0.0; 3]
+    };
+    let scale = [scale.x, scale.y, scale.z];
+
+    let mut uma = Vec::new();
+    let name = &export.object_name;
+    let source_dir = r.pkg().source_dir.as_deref();
+    let stream = match read_xbox_array(r, 10)? {
+        Some(bytes) => bytes,
+        None => load_xbox_array(source_dir, &format!("{name}_VS"), 10, &mut uma)?,
+    };
+    let vertices: Vec<_> = stream
+        .as_chunks::<10>()
+        .0
+        .iter()
+        .map(|bytes| decode_xbox_vertex(bytes, scale, base))
+        .collect();
+    r.read_i32()?; // Vertex revision
+
+    for _ in 0..2 {
+        read_xbox_array(r, 4)?; // Color and alpha are unused by the mesh IR.
+        r.read_i32()?;
+    }
+    let uv_count = ensure_count(r.read_array_count()?, "Xbox UV streams")?;
+    let mut uvs = None;
+    for index in 0..uv_count {
+        let inline = read_xbox_array(r, 8)?;
+        if index == 0 {
+            let stream = match inline {
+                Some(bytes) => bytes,
+                None => load_xbox_array(source_dir, &format!("{name}_UV0"), 8, &mut uma)?,
+            };
+            uvs = Some(
+                stream
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|bytes| {
+                        [
+                            f32::from_le_bytes(bytes[..4].try_into().unwrap()),
+                            f32::from_le_bytes(bytes[4..].try_into().unwrap()),
+                        ]
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+        r.skip(8)?; // Coordinate index and revision
+    }
+
+    let mut indices = read_index_stream(r)?;
+    if indices.is_empty() && r.version >= 151 {
+        let mut bundle = Vec::new();
+        for (i, section) in sections.iter_mut().enumerate() {
+            section.first_index = indices.len() as u32;
+            if section.num_faces == 0 {
+                continue;
+            }
+            let resource = format!("{name}_{i}_pb");
+            let count = section.num_faces as usize;
+            let expected = if section.is_strip {
+                count + 2
+            } else {
+                count * 3
+            };
+            if !bundle.is_empty() {
+                if let Some(draw) = Bundle::parse(&bundle)?.indices(&resource, expected)? {
+                    indices.extend(draw);
+                    continue;
+                }
+            }
+            bundle = open_xbox_bundle(source_dir, &resource, "_pb.xpr")?;
+            let draw = Bundle::parse(&bundle)?
+                .indices(&resource, expected)?
+                .ok_or(ParseError::MissingExport { name: resource })?;
+            indices.extend(draw);
+        }
+    }
+    let (sections, indices) = strips_to_lists(&sections, &indices);
+    build_sectioned_mesh(
+        export,
+        bounds,
+        &sections,
+        &vertices,
+        uvs.as_deref(),
+        &indices,
+        section_materials,
+    )
+}
+
+/// The v150 prototype keeps UMA streams inline. v151 added an int32 flag
+/// before the array count and omits both count and bytes for external arrays.
+fn read_xbox_array<'a>(r: &mut PkgReader<'a>, stride: usize) -> Result<Option<&'a [u8]>> {
+    if r.version >= 151 {
+        match r.read_i32()? {
+            0 => {}
+            1 => return Ok(None),
+            _ => {
+                return Err(ParseError::InvalidData {
+                    offset: r.pos() - 4,
+                    message: "invalid UC2 Xbox external stream flag".into(),
+                });
+            }
+        }
+    }
+    let count = ensure_count(r.read_array_count()?, "Xbox stream")?;
+    Ok(Some(r.read_bytes(count * stride)?))
+}
+
+fn open_xbox_bundle(
+    source_dir: Option<&std::path::Path>,
+    resource: &str,
+    suffix: &str,
+) -> Result<Vec<u8>> {
+    let source_dir = source_dir.ok_or_else(|| {
+        ParseError::Unsupported(format!(
+            "UC2 Xbox resource {resource} requires the package's source directory"
+        ))
+    })?;
+    find_mesh_bundle(source_dir, resource, suffix)
+}
+
+fn load_xbox_array<'a>(
+    source_dir: Option<&std::path::Path>,
+    name: &str,
+    stride: usize,
+    bytes: &'a mut Vec<u8>,
+) -> Result<&'a [u8]> {
+    if bytes.is_empty() || Bundle::parse(bytes)?.array(name, stride)?.is_none() {
+        *bytes = open_xbox_bundle(source_dir, name, "_uma.xpr")?;
+    }
+    Bundle::parse(bytes)?
+        .array(name, stride)?
+        .ok_or_else(|| ParseError::MissingExport { name: name.into() })
+}
+
+fn decode_xbox_vertex(bytes: &[u8], scale: [f32; 3], base: [f32; 3]) -> RawVertex {
+    let position = std::array::from_fn(|axis| {
+        let i = axis * 2;
+        let value = i16::from_le_bytes([bytes[i], bytes[i + 1]]);
+        f32::from(value) / 32767.0 * scale[axis] + base[axis]
+    });
+    let packed = u32::from_le_bytes(bytes[6..10].try_into().unwrap());
+    let normal = [
+        ((packed << 21) as i32 >> 21) as f32 / 1023.0,
+        ((packed << 10) as i32 >> 21) as f32 / 1023.0,
+        (packed as i32 >> 22) as f32 / 511.0,
+    ];
+    RawVertex { position, normal }
 }
 
 /// Parses the pre-retail Unreal II (`v110`, `licensee == 1585`, e.g. `ImpactFX.u`)
@@ -754,5 +979,23 @@ mod tests {
         let mesh = parse_static_mesh(&pkg, &export, &data).expect("UC1 binary Materials parses");
         let mat_refs: Vec<i32> = mesh.materials.iter().map(|m| m.texture_ref).collect();
         assert_eq!(mat_refs, vec![-21, -7, -9]);
+    }
+}
+
+#[cfg(test)]
+mod xbox_tests {
+    use super::*;
+
+    #[test]
+    fn unpacks_xbox_position_and_signed_normal() {
+        let mut bytes = Vec::new();
+        for axis in [-32767i16, 0, 32767] {
+            bytes.extend(axis.to_le_bytes());
+        }
+        let normal = 1023u32 | (1025 << 11) | (511 << 22);
+        bytes.extend(normal.to_le_bytes());
+        let vertex = decode_xbox_vertex(&bytes, [8.0, 10.0, 12.0], [1.0, 2.0, 3.0]);
+        assert_eq!(vertex.position, [-7.0, 2.0, 15.0]);
+        assert_eq!(vertex.normal, [1.0, -1.0, 1.0]);
     }
 }

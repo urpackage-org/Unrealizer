@@ -14,7 +14,7 @@ use crate::assets::common::export_class_name;
 use crate::assets::ue2::material::{
     is_ue2_material_class, resolve_ue2_material, ResolvedUe2Material, Ue2PackageResolver,
 };
-use crate::assets::{level, ue1};
+use crate::assets::{level, linear, ue1};
 use crate::error::{ParseError, Result};
 use crate::ir::fidelity::FidelityReport;
 use crate::ir::level::poly_flags;
@@ -678,11 +678,32 @@ pub fn load_map(
             .or_insert_with(|| class_defaults(pkg, data, class, search))
             .clone()
     })?;
+    Ok(resolve_map(
+        source,
+        pkg,
+        data,
+        level,
+        search,
+        SlotTable::default(),
+    ))
+}
+
+fn resolve_map(
+    source: &str,
+    pkg: &Package,
+    data: &[u8],
+    level: IrLevel,
+    search: &mut PackageSearch,
+    mut slots: SlotTable,
+) -> MapClosure {
     let mut report = FidelityReport::new(crate::ir::closure::redact_home_path(source), "gltf");
-    let mut slots = SlotTable::default();
 
     let world = build_world(&level.bsp, pkg, data, search, &mut slots, &mut report);
-    let terrains = build_terrains(pkg, data, search, &mut slots, &mut report);
+    let terrains = if data.is_empty() {
+        Vec::new()
+    } else {
+        build_terrains(pkg, data, search, &mut slots, &mut report)
+    };
 
     let mut placed_meshes = Vec::new();
     let mut mesh_index: HashMap<(Option<String>, i32, ActorSkins), Option<usize>> = HashMap::new();
@@ -713,13 +734,15 @@ pub fn load_map(
                     mesh_ref.to_raw(),
                     skins.clone(),
                 );
-                *mesh_index.entry(key).or_insert_with(|| {
+                let drawn = *mesh_index.entry(key).or_insert_with(|| {
                     let ctx = actor.static_mesh_package.as_deref();
                     let mesh =
                         load_placed_mesh(pkg, data, ctx, mesh_ref, &skins, search, &mut slots)?;
                     placed_meshes.push(mesh);
                     Some(placed_meshes.len() - 1)
-                })
+                });
+                missing += usize::from(drawn.is_none());
+                drawn
             }
             Some(mesh_ref) if !actor.hidden && actor.draw_type.is_none_or(|t| t == 2) => {
                 let skins = ActorSkins::of(actor);
@@ -758,7 +781,7 @@ pub fn load_map(
     report.defaulted("roughness 0.8");
     report.defaulted("metallic 0.0");
 
-    Ok(MapClosure {
+    MapClosure {
         level,
         world,
         terrains,
@@ -769,12 +792,12 @@ pub fn load_map(
         texture_animations: slots.animations,
         texture_status: slots.status,
         report,
-    })
+    }
 }
 
 /// Load a console linear-load map stream (UT99 PS2 `.lin`, UT99 Dreamcast
 /// `*_DC.DAT`, or UC1 Xbox `.lin`): decodes its world BSP and resolves
-/// imported textures via `search`.
+/// imported textures and recovered actor meshes via `search`.
 pub fn load_linear_map(
     source: &str,
     data: &[u8],
@@ -784,29 +807,57 @@ pub fn load_linear_map(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Map");
-    let (pkg, level) = crate::assets::linear::read_linear_level(data, stem)?;
-    let mut report = FidelityReport::new(crate::ir::closure::redact_home_path(source), "gltf");
-    let mut slots = SlotTable::default();
-    let world = build_world(&level.bsp, &pkg, &[], search, &mut slots, &mut report);
-    report.preserve(format!(
-        "{} BSP polygons (linear-load stream; placed actors omitted)",
-        level.bsp.len()
-    ));
-    report.defaulted("roughness 0.8");
-    report.defaulted("metallic 0.0");
-
-    Ok(MapClosure {
-        level,
-        world,
-        terrains: Vec::new(),
-        placed_meshes: Vec::new(),
-        actors: Vec::new(),
-        materials: slots.materials,
-        textures: slots.textures,
-        texture_animations: slots.animations,
-        texture_status: slots.status,
-        report,
-    })
+    // Package 0's offsets address its virtual file, so pass no local export
+    // bytes to the package resolver. Imported meshes use companion packages.
+    let mut class_memo: HashMap<ObjectRef, level::ClassDefaults> = HashMap::new();
+    let (pkg, level, linear_meshes) =
+        crate::assets::linear::read_linear_level_with_defaults(data, stem, &mut |pkg, class| {
+            class_memo
+                .entry(class)
+                .or_insert_with(|| class_defaults(pkg, &[], class, search))
+                .clone()
+        })?;
+    let mut slots = SlotTable {
+        linear_meshes,
+        ..Default::default()
+    };
+    let path = Path::new(source);
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("lin"))
+        && linear::is_ps2_linear(data)
+    {
+        let textures = linear::read_ps2_linear_textures(path, data)?;
+        for poly in &level.bsp {
+            if slots.ps2_textures.contains_key(&poly.texture) {
+                continue;
+            }
+            let texture = match poly.texture {
+                ObjectRef::Export(i) => {
+                    textures.iter().find(|t| t.local_export == Some(i as usize))
+                }
+                ObjectRef::Import(_) => {
+                    // Dependency tables have no package name in their headers.
+                    // Match the group/object path only when it identifies one recording.
+                    let Some(mut object_path) = linear::ps2_object_path(&pkg, poly.texture) else {
+                        continue;
+                    };
+                    object_path.pop();
+                    let mut matches = textures
+                        .iter()
+                        .filter(|t| t.local_export.is_none() && t.object_path == object_path);
+                    matches.next().filter(|_| matches.next().is_none())
+                }
+                ObjectRef::Null => None,
+            };
+            if let Some(texture) = texture {
+                slots
+                    .ps2_textures
+                    .insert(poly.texture, (texture.texture.clone(), texture.source_size));
+            }
+        }
+    }
+    Ok(resolve_map(source, &pkg, &[], level, search, slots))
 }
 
 #[derive(Default)]
@@ -1403,6 +1454,8 @@ struct SlotTable {
     animations: Vec<Option<TextureAnimation>>,
     status: Vec<(String, bool)>,
     poly_flags: Vec<u32>,
+    ps2_textures: HashMap<ObjectRef, (IrTexture, (u32, u32))>,
+    linear_meshes: HashMap<ObjectRef, IrSkeletalMesh>,
 }
 
 /// An animated texture: frames in play order (frame 0 is the slot's
@@ -1466,10 +1519,20 @@ impl SlotTable {
                 (tex, res.material)
             }
             None => {
-                let resolved = texture_at.clone().and_then(|(owner, i)| {
-                    let (p, d) = package_in(owner.as_deref(), map, search)?;
-                    crate::assets::read_texture(d, p, i).ok()
-                });
+                let resolved = ctx
+                    .is_none()
+                    .then(|| {
+                        self.ps2_textures
+                            .get(&r)
+                            .map(|(texture, _)| texture.clone())
+                    })
+                    .flatten()
+                    .or_else(|| {
+                        texture_at.clone().and_then(|(owner, i)| {
+                            let (p, d) = package_in(owner.as_deref(), map, search)?;
+                            crate::assets::read_texture(d, p, i).ok()
+                        })
+                    });
                 let material =
                     translate_legacy_to_pbr(&name, resolved.clone(), None, None, flags, false);
                 (resolved, material)
@@ -1638,11 +1701,18 @@ fn build_world(
                 | 0x20000
                 | crate::ir::material::PF_UNLIT);
         let slot = slots.slot(None, poly.texture, material_flags, (pkg, data), search);
-        let (w, h) = slots.textures[slot]
-            .as_ref()
-            .and_then(|t| t.base())
-            .map(|m| (m.width as f32, m.height as f32))
-            .unwrap_or((256.0, 256.0));
+        let (w, h) = slots
+            .ps2_textures
+            .get(&poly.texture)
+            .map(|(_, size)| *size)
+            .or_else(|| {
+                slots.textures[slot]
+                    .as_ref()
+                    .and_then(|t| t.base())
+                    .map(|m| (m.width, m.height))
+            })
+            .unwrap_or((256, 256));
+        let (w, h) = (w as f32, h as f32);
 
         let first = mesh.vertices.len() as u32;
         for p in &poly.vertices {
@@ -2379,7 +2449,13 @@ fn load_placed_mesh(
     let (owner, owner_data) = package_in(mesh_pkg_name.as_deref(), (pkg, data), search)?;
     let export = &owner.exports[index];
     let class = export_class_name(owner, export);
-    let mut mesh = if class == "StaticMesh" {
+    let mut mesh = if let Some(mesh) = mesh_pkg_name
+        .is_none()
+        .then(|| slots.linear_meshes.get(&mesh_ref))
+        .flatten()
+    {
+        mesh.clone()
+    } else if class == "StaticMesh" {
         crate::assets::ue2::read_static_mesh_export(owner, export, owner_data).ok()?
     } else if class == "SkeletalMesh" {
         let mut m =

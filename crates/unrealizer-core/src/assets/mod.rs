@@ -16,6 +16,7 @@ pub mod ue3;
 pub mod ue4;
 pub mod ue45;
 pub mod ue5;
+pub mod xact;
 
 use crate::error::Result;
 use crate::ir::IrTexture;

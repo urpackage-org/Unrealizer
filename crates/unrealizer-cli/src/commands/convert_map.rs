@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use base64::Engine as _;
 use unrealizer_core::assets::common::export_class_name;
 use unrealizer_core::convert::map::{
     default_search_dirs, load_linear_map, load_map, PackageSearch,
@@ -49,6 +50,7 @@ pub fn run(
 ) -> anyhow::Result<()> {
     let mut search = PackageSearch::new(default_search_dirs(source, search));
     let mut game = None;
+    let mut embed_images = false;
     let closure = match Package::open(source) {
         Ok((pkg, data)) => {
             game = unrealizer_core::games::game_for_package_version(pkg.header.version);
@@ -59,6 +61,7 @@ pub fn run(
             if sniff_file(source).ok() == Some(FileKind::LinearLoad) {
                 let raw = std::fs::read(source)
                     .with_context(|| format!("failed to read {}", source.display()))?;
+                embed_images = unrealizer_core::assets::linear::is_ps2_linear(&raw);
                 load_linear_map(&source.display().to_string(), &raw, &mut search)
                     .context("failed to load linear-load map")?
             } else {
@@ -107,7 +110,7 @@ pub fn run(
         tex_alloc.alloc_slot_textures(closure.materials.len(), &closure.textures, &[]);
     let mut animations = Vec::new();
     let has_tex_anims = closure.texture_animations.iter().any(Option::is_some);
-    let gltf_text = if has_tex_anims {
+    let mut gltf_text = if has_tex_anims {
         let mut gltf_json: serde_json::Value =
             serde_json::from_str(&doc.json).context("glTF document is not JSON")?;
         for (slot, anim) in closure.texture_animations.iter().enumerate() {
@@ -137,6 +140,28 @@ pub fn run(
     } else {
         doc.json
     };
+    let mut embedded_pngs = std::collections::HashMap::new();
+    if embed_images && !texture_files.is_empty() {
+        for (file_name, texture) in &texture_files {
+            let png = encode_texture_png(texture).context("failed to encode texture PNG")?;
+            embedded_pngs.insert(file_name.clone(), png);
+        }
+        let mut gltf: serde_json::Value = serde_json::from_str(&gltf_text)?;
+        if let Some(images) = gltf["images"].as_array_mut() {
+            for image in images {
+                let png = image["uri"]
+                    .as_str()
+                    .and_then(|uri| uri.strip_prefix("textures/"))
+                    .and_then(|name| embedded_pngs.get(name));
+                if let Some(png) = png {
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(png);
+                    image["uri"] =
+                        serde_json::Value::String(format!("data:image/png;base64,{encoded}"));
+                }
+            }
+        }
+        gltf_text = serde_json::to_string(&gltf)?;
+    }
     std::fs::write(&gltf_path, &gltf_text)
         .with_context(|| format!("failed to write {}", gltf_path.display()))?;
     if !doc.bin.is_empty() {
@@ -144,7 +169,10 @@ pub fn run(
     }
 
     for (file_name, texture) in texture_files {
-        let png = encode_texture_png(texture).context("failed to encode texture PNG")?;
+        let png = match embedded_pngs.remove(&file_name) {
+            Some(png) => png,
+            None => encode_texture_png(texture).context("failed to encode texture PNG")?,
+        };
         std::fs::write(output_dir.join("textures").join(&file_name), png)?;
     }
 

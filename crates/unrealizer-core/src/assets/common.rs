@@ -641,7 +641,9 @@ pub fn read_property_list_ue12_struct_arrays(
         }
         let tagged_struct = type_id == PROP_STRUCT
             && tagged_structs
-            && !matches!(struct_name.as_deref(), Some("Vector" | "Rotator" | "Color"));
+            && !matches!(struct_name.as_deref(), Some("Vector" | "Rotator" | "Color"))
+            // UC1 actor regions contain a compact Zone ref, a leaf index and a zone byte.
+            && !(pkg.header.uses_uc1_names() && struct_name.as_deref() == Some("PointRegion"));
         let struct_array = type_id == PROP_ARRAY
             && tagged_struct_arrays
             && struct_arrays.iter().any(|n| n.eq_ignore_ascii_case(&name));

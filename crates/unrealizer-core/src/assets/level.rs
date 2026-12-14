@@ -139,7 +139,7 @@ pub fn read_actor(
     read_actor_with_light(pkg, export, data, defaults).map(|(a, _)| a)
 }
 
-fn read_actor_with_light(
+pub(super) fn read_actor_with_light(
     pkg: &Package,
     export: &ExportEntry,
     data: &[u8],

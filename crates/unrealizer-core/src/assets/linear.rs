@@ -12,7 +12,7 @@
 //! inside `Surfs` for mid-stream `Fire.WetTexture` / dependency loads).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 
@@ -24,9 +24,9 @@ use crate::assets::level::{
 };
 use crate::binary::BinaryReader;
 use crate::error::{ParseError, Result};
-use crate::ir::IrLevel;
+use crate::ir::{IrLevel, IrTexture, IrTextureMip};
 use crate::package::compact_index::read_compact_index;
-use crate::package::{EngineGeneration, ObjectRef, Package, PACKAGE_FILE_TAG};
+use crate::package::{EngineGeneration, ExportEntry, ObjectRef, Package, PACKAGE_FILE_TAG};
 
 /// Upper bound on total decompressed bytes for a UC1 chunked-zlib `.lin` (128 MiB).
 const MAX_LINEAR_DECOMPRESSED: usize = 128 << 20;
@@ -218,6 +218,399 @@ pub fn has_linear_level(path: &Path) -> bool {
         return false;
     };
     inspect_linear(&raw).is_ok_and(|s| s.has_level)
+}
+
+/// UT99 PS2 recordings begin with the virtual UMD size before the level URL.
+pub fn is_ps2_linear(data: &[u8]) -> bool {
+    data.starts_with(&0x1611_fce0u32.to_le_bytes())
+}
+
+pub fn is_ps2_linear_path(path: &Path) -> bool {
+    let mut prefix = [0; 4];
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("lin"))
+        && std::fs::File::open(path)
+            .and_then(|mut file| file.read_exact(&mut prefix))
+            .is_ok()
+        && is_ps2_linear(&prefix)
+}
+
+pub struct Ps2LinearTexture {
+    pub texture: IrTexture,
+    /// Logical dimensions used by the BSP even when the top mip was stripped.
+    pub source_size: (u32, u32),
+    pub(crate) local_export: Option<usize>,
+    pub(crate) object_path: Vec<String>,
+}
+
+/// Decode the P8 texture bodies recorded in this stream. Resident package
+/// tables and palettes may come from the sibling common.lin.
+pub fn read_ps2_linear_textures(path: &Path, data: &[u8]) -> Result<Vec<Ps2LinearTexture>> {
+    if !is_ps2_linear(data) {
+        return Err(bad(0, "expected a UT99 PS2 linear-load stream"));
+    }
+    let common = if path
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("common.lin"))
+    {
+        None
+    } else {
+        std::fs::read(path.with_file_name("common.lin"))
+            .ok()
+            .filter(|bytes| is_ps2_linear(bytes))
+    };
+    Ok(decode_ps2_linear_textures(data, common.as_deref()))
+}
+
+fn ps2_texture_packages(data: &[u8]) -> Vec<(usize, Package)> {
+    let mut packages = Vec::new();
+    let tag = PACKAGE_FILE_TAG.to_le_bytes();
+    let mut pos = 0;
+    while let Some(rel) = find_next(&data[pos..], &tag) {
+        let start = pos + rel;
+        pos = start + tag.len();
+        // Reject incidental package tags in texels and object data before parsing tables.
+        if !matches!(data.get(pos..pos + 4), Some([68 | 69, 0, 0, 0])) {
+            continue;
+        }
+        if let Ok((pkg, size)) = Package::parse_sequential(&data[start..]) {
+            if !pkg.exports.is_empty() && pkg.names.iter().any(|name| name.name == "None") {
+                packages.push((start, pkg));
+                pos = start + size;
+            }
+        }
+    }
+    packages
+}
+
+/// Case-folded object path in leaf-to-root order. Import paths additionally
+/// contain the owning package as their last component.
+pub(crate) fn ps2_object_path(pkg: &Package, mut reference: ObjectRef) -> Option<Vec<String>> {
+    let mut path = Vec::new();
+    for _ in 0..64 {
+        let (name, outer) = match reference {
+            ObjectRef::Export(i) => {
+                let e = pkg.exports.get(i as usize)?;
+                (&e.object_name, e.outer)
+            }
+            ObjectRef::Import(i) => {
+                let i = pkg.imports.get(i as usize)?;
+                (&i.object_name, i.outer)
+            }
+            ObjectRef::Null => return Some(path),
+        };
+        path.push(name.to_ascii_lowercase());
+        reference = outer;
+    }
+    None
+}
+
+fn decode_ps2_linear_textures(data: &[u8], common: Option<&[u8]>) -> Vec<Ps2LinearTexture> {
+    let local = ps2_texture_packages(data);
+    let resident = common.map(ps2_texture_packages).unwrap_or_default();
+    let mut palettes = HashMap::new();
+    let tables: Vec<_> = local
+        .iter()
+        .chain(&resident)
+        .enumerate()
+        .filter_map(|(table, (start, pkg))| {
+            let none = pkg.names.iter().position(|n| n.name == "None")?;
+            let mut exports: Vec<_> = pkg
+                .exports
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    e.serial_offset > 0
+                        && e.serial_size > 0
+                        && export_class_name(pkg, e) == "Texture"
+                })
+                .collect();
+            if exports.is_empty() {
+                return None;
+            }
+            exports.sort_unstable_by_key(|(_, e)| e.serial_offset);
+            palettes
+                .entry(none)
+                .or_insert_with(|| ps2_palettes(data, common, none as i32));
+            let body_start = if table < local.len() { *start } else { 0 };
+            Some((table, body_start, pkg, none, exports))
+        })
+        .collect();
+    let max_skip = tables
+        .iter()
+        .flat_map(|(_, _, _, _, exports)| exports.iter())
+        .map(|(_, e)| e.serial_offset + e.serial_size)
+        .max()
+        .unwrap_or(0) as usize;
+
+    let mut found = HashSet::new();
+    let mut textures = Vec::new();
+    for pos in 0..data.len().saturating_sub(13) {
+        let Some(mip) = read_ps2_mip(&data[pos..], max_skip) else {
+            continue;
+        };
+        let record = mip.skip - (mip.end - 10);
+        // A stripped mip can keep the original skip offset, including the
+        // missing count and pixels, or point just after the skip field.
+        let removed = if mip.indices.is_empty() {
+            let count = (mip.width * mip.height) as usize;
+            count + encode_compact_index(count as i32).len()
+        } else {
+            0
+        };
+        for virtual_pos in [
+            record.checked_sub(removed),
+            (removed != 0).then_some(record),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for (table, body_start, pkg, none, exports) in &tables {
+                let index = exports.partition_point(|(_, e)| e.serial_offset <= virtual_pos as i64);
+                let Some((export_index, export)) = index.checked_sub(1).map(|i| exports[i]) else {
+                    continue;
+                };
+                let delta = virtual_pos - export.serial_offset as usize;
+                if delta >= export.serial_size as usize || found.contains(&(*table, export_index)) {
+                    continue;
+                }
+                let Some(start) = pos.checked_sub(delta).filter(|s| *s >= *body_start) else {
+                    continue;
+                };
+                let Some((texture, source_size)) =
+                    decode_ps2_texture(&data[start..], pkg, export, &palettes[none])
+                else {
+                    continue;
+                };
+                found.insert((*table, export_index));
+                textures.push(Ps2LinearTexture {
+                    texture,
+                    source_size,
+                    local_export: (*table == 0 && !local.is_empty()).then_some(export_index),
+                    object_path: ps2_object_path(pkg, ObjectRef::Export(export_index as u32))
+                        .unwrap_or_default(),
+                });
+            }
+        }
+    }
+    textures
+}
+
+struct Ps2Mip<'a> {
+    skip: usize,
+    end: usize,
+    width: u32,
+    height: u32,
+    indices: &'a [u8],
+}
+
+fn ps2_mip_dimensions(data: &[u8], offset: usize) -> Option<(u32, u32)> {
+    let d = data.get(offset..offset + 10)?;
+    let w = u32::from_le_bytes(d[..4].try_into().ok()?);
+    let h = u32::from_le_bytes(d[4..8].try_into().ok()?);
+    (d[8] <= 12 && d[9] <= 12 && w == 1 << d[8] && h == 1 << d[9]).then_some((w, h))
+}
+
+fn read_ps2_mip(data: &[u8], max_skip: usize) -> Option<Ps2Mip<'_>> {
+    let skip = u32::from_le_bytes(data.get(..4)?.try_into().ok()?) as usize;
+    if !(4..=max_skip).contains(&skip) {
+        return None;
+    }
+    let mut r = BinaryReader::new(&data[4..]);
+    if let Ok(count) = read_compact_index(&mut r) {
+        if count > 0 && (count as u32).is_power_of_two() {
+            let start = 4 + r.position() as usize;
+            let dims = start + count as usize;
+            if let Some((width, height)) = ps2_mip_dimensions(data, dims) {
+                if count as u32 == width * height && skip >= dims {
+                    return Some(Ps2Mip {
+                        skip,
+                        end: dims + 10,
+                        width,
+                        height,
+                        indices: &data[start..dims],
+                    });
+                }
+            }
+        }
+    }
+    let (width, height) = ps2_mip_dimensions(data, 4)?;
+    Some(Ps2Mip {
+        skip,
+        end: 14,
+        width,
+        height,
+        indices: &[],
+    })
+}
+
+fn decode_ps2_texture(
+    data: &[u8],
+    pkg: &Package,
+    export: &ExportEntry,
+    palettes: &[&[[u8; 4]]],
+) -> Option<(IrTexture, (u32, u32))> {
+    let size = export.serial_size as usize;
+    let virtual_end = export.serial_offset as usize + size;
+    let mut r = PkgReader::new(&data[..data.len().min(size)], pkg);
+    let props = read_property_list_ue12(&mut r, pkg).ok()?;
+    let prop = |name: &str| props.iter().find(|p| p.name == name);
+    if prop("Format").and_then(|p| p.as_u8()).unwrap_or(0) != 0 {
+        return None;
+    }
+    let count = r.read_array_count().ok()?;
+    if !(1..=13).contains(&count) {
+        return None;
+    }
+    let mut pos = r.pos() as usize;
+    let mut removed = 0;
+    let mut mips = Vec::new();
+    let mut source_size = None;
+    let mut previous_size = None;
+    for _ in 0..count {
+        let mip = read_ps2_mip(data.get(pos..)?, virtual_end)?;
+        let shape = (mip.width, mip.height);
+        if previous_size.is_some_and(|(w, h): (u32, u32)| shape != ((w / 2).max(1), (h / 2).max(1)))
+        {
+            return None;
+        }
+        previous_size = Some(shape);
+        source_size.get_or_insert(shape);
+        pos += mip.end;
+        let expected_skip = export.serial_offset as usize + pos + removed - 10;
+        if mip.indices.is_empty() {
+            let pixels = (mip.width * mip.height) as usize;
+            if mip.skip == expected_skip + pixels + encode_compact_index(pixels as i32).len() {
+                removed += mip.skip - expected_skip;
+            } else if mip.skip != expected_skip {
+                return None;
+            }
+        } else if mip.skip == expected_skip {
+            mips.push(mip);
+        } else {
+            return None;
+        }
+    }
+    let source_size = source_size?;
+    if prop("USize")
+        .and_then(|p| p.as_i32())
+        .is_some_and(|w| w != source_size.0 as i32)
+        || prop("VSize")
+            .and_then(|p| p.as_i32())
+            .is_some_and(|h| h != source_size.1 as i32)
+    {
+        return None;
+    }
+
+    // Some assets append a second, 4-bit chain. Check its framing but export P8.
+    if pos + removed < size {
+        pos = skip_ps2_4bit_mips(data, pos, export.serial_offset as usize + removed)?;
+    }
+    if pos + removed != size {
+        return None;
+    }
+    let color = |name| prop(name).and_then(|p| p.value.get(..3)?.try_into().ok());
+    let masked = prop("bMasked").is_some_and(|p| p.bool_value);
+    let mut palette = choose_ps2_palette(
+        mips.first()?.indices,
+        palettes,
+        color("MaxColor").unwrap_or([255; 3]),
+        color("MipZero").unwrap_or([0; 3]),
+    )?
+    .to_vec();
+    palette[0][3] = if masked { 0 } else { 255 };
+    let mut texture = IrTexture::new(&export.object_name);
+    texture.masked = masked;
+    for mip in mips {
+        let pixels = crate::codecs::texture::decode_p8(
+            mip.indices,
+            &palette,
+            mip.width as usize,
+            mip.height as usize,
+        )
+        .ok()?;
+        texture
+            .push_mip(IrTextureMip {
+                width: mip.width,
+                height: mip.height,
+                pixels,
+            })
+            .ok()?;
+    }
+    Some((texture, source_size))
+}
+
+fn skip_ps2_4bit_mips(data: &[u8], start: usize, virtual_base: usize) -> Option<usize> {
+    let mut r = BinaryReader::new(data.get(start..)?);
+    let count = read_compact_index(&mut r).ok()?;
+    if !(1..=13).contains(&count) {
+        return None;
+    }
+    for _ in 0..count {
+        let skip = r.read_u32().ok()? as usize;
+        let len = usize::try_from(read_compact_index(&mut r).ok()?).ok()?;
+        r.skip(len).ok()?;
+        let end = start + r.position() as usize;
+        let (w, h) = ps2_mip_dimensions(data, end)?;
+        if skip != virtual_base + end || len != ((w * h / 2) as usize).max(8) {
+            return None;
+        }
+        r.skip(10).ok()?;
+    }
+    Some(start + r.position() as usize)
+}
+
+fn ps2_palettes<'a>(data: &'a [u8], common: Option<&'a [u8]>, none: i32) -> Vec<&'a [[u8; 4]]> {
+    let mut tag = encode_compact_index(none);
+    tag.extend_from_slice(&[0x40, 0x04]); // compact 256
+    let mut palettes = Vec::new();
+    for stream in std::iter::once(data).chain(common) {
+        let mut pos = 0;
+        while let Some(rel) = find_next(&stream[pos..], &tag) {
+            pos += rel + tag.len();
+            if let Some(bytes) = stream.get(pos..pos + 1024) {
+                let (colors, _) = bytes.as_chunks::<4>();
+                if colors[1..].iter().all(|c| c[3] == 255) && matches!(colors[0][3], 0 | 255) {
+                    palettes.push(colors);
+                }
+            }
+        }
+    }
+    palettes
+}
+
+fn choose_ps2_palette<'a>(
+    indices: &[u8],
+    palettes: &[&'a [[u8; 4]]],
+    max_color: [u8; 3],
+    mip_zero: [u8; 3],
+) -> Option<&'a [[u8; 4]]> {
+    let mut counts = [0u32; 256];
+    for &i in indices {
+        counts[i as usize] += 1;
+    }
+    // Palette bodies have no virtual offset. Match the editor's recorded
+    // per-channel maximum and mean against only the palette entries in use.
+    palettes.iter().copied().min_by_key(|&pal| {
+        let mut max = [0; 3];
+        let mut sums = [0u64; 3];
+        for (&n, color) in counts.iter().zip(pal).filter(|(n, _)| **n != 0) {
+            for c in 0..3 {
+                max[c] = max[c].max(color[c]);
+                sums[c] += u64::from(n) * u64::from(color[c]);
+            }
+        }
+        (0..3)
+            .map(|c| {
+                let mean_error = if mip_zero == [0; 3] {
+                    0
+                } else {
+                    sums[c].abs_diff(u64::from(mip_zero[c]) * indices.len() as u64)
+                };
+                u64::from(max[c].abs_diff(max_color[c])) * indices.len() as u64 + mean_error
+            })
+            .sum::<u64>()
+    })
 }
 
 /// Reads the world BSP `UModel` from a linear-load stream (UT99 PS2 `.lin`,
@@ -805,6 +1198,72 @@ mod tests {
 
     fn push_ci(out: &mut Vec<u8>, v: i32) {
         out.extend_from_slice(&encode_compact_index(v));
+    }
+
+    fn ps2_test_stream(stripped: bool, virtual_hole: bool) -> Vec<u8> {
+        let offset = 60_000u32;
+        let mut stream = 0x1611_fce0u32.to_le_bytes().to_vec();
+        let mut pkg = build_seq_package(69, 0, false, true);
+        pkg[20..24].copy_from_slice(&2u32.to_le_bytes());
+        let mut body = vec![0, if stripped { 2 } else { 1 }];
+        let mut missing = 0;
+        if stripped {
+            if virtual_hole {
+                missing = 17; // compact 16 and a 4x4 mip
+            }
+            let skip = offset + body.len() as u32 + 4 + missing;
+            body.extend_from_slice(&skip.to_le_bytes());
+            body.extend_from_slice(&4u32.to_le_bytes());
+            body.extend_from_slice(&4u32.to_le_bytes());
+            body.extend_from_slice(&[2, 2]);
+        }
+        let skip = offset + body.len() as u32 + 4 + 1 + 4 + missing;
+        body.extend_from_slice(&skip.to_le_bytes());
+        body.extend_from_slice(&[4, 1, 2, 3, 0]);
+        body.extend_from_slice(&2u32.to_le_bytes());
+        body.extend_from_slice(&2u32.to_le_bytes());
+        body.extend_from_slice(&[1, 1]);
+        pkg.extend_from_slice(&[0x82, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0]); // Texture export
+        push_ci(&mut pkg, body.len() as i32 + missing as i32);
+        push_ci(&mut pkg, offset as i32);
+        stream.extend(pkg);
+        stream.extend([0, 0x40, 4]);
+        stream.extend([[12, 12, 12, 255]; 256].into_iter().flatten());
+        stream.extend(body);
+        stream.extend([0, 0x40, 4]);
+        let mut palette = [[0, 0, 0, 255]; 256];
+        palette[1] = [255, 0, 0, 255];
+        palette[2] = [0, 255, 0, 255];
+        palette[3] = [0, 0, 255, 255];
+        stream.extend(palette.into_iter().flatten());
+        stream
+    }
+
+    #[test]
+    fn ps2_linear_decodes_p8_and_selects_palette_by_color() {
+        let expected = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 0, 0, 0, 255];
+        for (stripped, virtual_hole) in [(false, false), (true, false), (true, true)] {
+            let stream = ps2_test_stream(stripped, virtual_hole);
+            let textures = decode_ps2_linear_textures(&stream, None);
+            assert_eq!(textures.len(), 1);
+            let texture = &textures[0];
+            assert_eq!(texture.local_export, Some(1));
+            assert_eq!(texture.texture.mips.len(), 1);
+            let mip = &texture.texture.mips[0];
+            assert_eq!((mip.width, mip.height), (2, 2));
+            assert_eq!(mip.pixels, expected);
+            assert_eq!(texture.source_size, if stripped { (4, 4) } else { (2, 2) });
+        }
+    }
+
+    #[test]
+    fn ps2_linear_uses_resident_palette_and_rejects_truncated_body() {
+        let mut stream = ps2_test_stream(true, true);
+        let common = stream.split_off(stream.len() - 1027);
+        let textures = decode_ps2_linear_textures(&stream, Some(&common));
+        assert_eq!(textures[0].texture.mips[0].pixels[..4], [255, 0, 0, 255]);
+        stream.pop();
+        assert!(decode_ps2_linear_textures(&stream, Some(&common)).is_empty());
     }
 
     fn build_seq_package(version: i32, licensee: i32, uc1: bool, has_level: bool) -> Vec<u8> {

@@ -32,6 +32,31 @@ pub fn run(
         let texture = super::ue45::read_texture(&lp, object)?;
         return write_mip(&texture, output, mip);
     }
+    if assets::linear::is_ps2_linear_path(package_path) {
+        let data = std::fs::read(package_path)
+            .with_context(|| format!("failed to read {}", package_path.display()))?;
+        let textures = assets::linear::read_ps2_linear_textures(package_path, &data)?;
+        if textures.is_empty() {
+            bail!(
+                "no embedded PS2 textures found in {}",
+                package_path.display()
+            );
+        }
+        if !all {
+            let texture = textures
+                .iter()
+                .find(|t| object.is_none_or(|name| t.texture.name.eq_ignore_ascii_case(name)))
+                .ok_or_else(|| {
+                    anyhow!(
+                        "texture {:?} not found in {}",
+                        object,
+                        package_path.display()
+                    )
+                })?;
+            return write_mip(&texture.texture, output, mip);
+        }
+        return write_all_mips(textures.iter().map(|t| &t.texture), output, mip);
+    }
     if sniff_header(package_path, 64).is_some_and(|h| pvr::is_pvr(&h)) {
         if all {
             bail!("--all applies to packages, not standalone .pvr images");
@@ -286,11 +311,19 @@ fn export_all(package: &Package, raw: &[u8], dir: &Path, mip: usize) -> anyhow::
         bail!("no Texture exports found in package");
     }
 
+    write_all_mips(textures.iter(), dir, mip)
+}
+
+fn write_all_mips<'a>(
+    textures: impl IntoIterator<Item = &'a IrTexture>,
+    dir: &Path,
+    mip: usize,
+) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
 
     let mut used_names = std::collections::HashSet::new();
     let mut count = 0;
-    for (index, tex) in textures.iter().enumerate() {
+    for (index, tex) in textures.into_iter().enumerate() {
         if tex.mips.is_empty() {
             continue;
         }

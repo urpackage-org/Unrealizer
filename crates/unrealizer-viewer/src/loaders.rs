@@ -1756,6 +1756,17 @@ pub fn load(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<ViewMe
         "mac" => load_vertex_mesh(path, object.map(|o| o.name.as_str())),
         "psk" | "psa" => load_psk(path),
         "gem" => load_golem(path, object.map(|o| o.name.as_str())),
+        "lin" if object.is_none() && unrealizer_core::assets::linear::is_ps2_linear_path(path) => {
+            use unrealizer_core::convert::map::{
+                default_search_dirs, load_linear_map, PackageSearch,
+            };
+            let data = std::fs::read(path)
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            let mut search = PackageSearch::new(default_search_dirs(path, &[]));
+            let map = load_linear_map(&path.display().to_string(), &data, &mut search)
+                .context("failed to load PS2 linear-load map")?;
+            Ok(view_map(path, map, file_label(path)))
+        }
         _ if ue1::unreal_resource::is_unreal_resource_path(path) => {
             load_vertex_mesh(path, object.map(|o| o.name.as_str()))
         }
@@ -2678,12 +2689,19 @@ pub(crate) fn missing_material_packages(
 /// uploads once however many actors use it).
 fn load_map(path: &Path, pkg: &Package, data: &[u8], source: String) -> anyhow::Result<ViewMesh> {
     use unrealizer_core::convert::map::{default_search_dirs, load_map, PackageSearch};
-    use unrealizer_core::ir::math::rotator_axes;
 
     let mut search = PackageSearch::new(default_search_dirs(path, &[]));
     let map = load_map(&path.display().to_string(), pkg, data, &mut search)
         .context("failed to load map")?;
+    Ok(view_map(path, map, source))
+}
 
+fn view_map(
+    path: &Path,
+    map: unrealizer_core::convert::map::MapClosure,
+    source: String,
+) -> ViewMesh {
+    use unrealizer_core::ir::math::rotator_axes;
     let mut merged = map.world.clone();
     merged.name = path
         .file_stem()
@@ -2740,7 +2758,7 @@ fn load_map(path: &Path, pkg: &Package, data: &[u8], source: String) -> anyhow::
         map.texture_status.iter().filter(|(_, ok)| *ok).count(),
         map.texture_status.len()
     );
-    Ok(view)
+    view
 }
 
 /// Append `src` to `dst` transformed by `xf`, keeping its section slots.

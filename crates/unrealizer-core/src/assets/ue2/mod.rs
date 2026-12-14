@@ -30,6 +30,8 @@ use crate::error::{ParseError, Result};
 use crate::ir::IrCharacter;
 use crate::package::{ExportEntry, Package};
 
+pub(crate) use anim::parse_animations;
+
 /// Find the first export whose class name matches (exact, case-insensitive).
 fn find_export<'a>(pkg: &'a Package, class: &str) -> Result<&'a ExportEntry> {
     pkg.exports
@@ -58,6 +60,19 @@ pub fn read_character_named(
     if pkg.header.is_early_ue3_proto() {
         return crate::assets::ue3::read_character_named(pkg, data, mesh_name);
     }
+    let (mut character, animation) = read_character_mesh(pkg, data, mesh_name)?;
+    if let Some(export) = animation {
+        character.animations = parse_animations(pkg, export, data, &character.skeleton)?;
+    }
+    Ok(character)
+}
+
+/// Read the mesh and locate its linked animation without decoding the tracks.
+pub(crate) fn read_character_mesh<'a>(
+    pkg: &'a Package,
+    data: &[u8],
+    mesh_name: Option<&str>,
+) -> Result<(IrCharacter, Option<&'a ExportEntry>)> {
     let mesh_export = if let Some(name) = mesh_name {
         pkg.exports
             .iter()
@@ -80,21 +95,18 @@ pub fn read_character_named(
     character.sync_mesh_skeleton();
 
     // Resolve the referenced UMeshAnimation (positive = export index).
-    if animation_ref > 0 {
-        let anim_index = (animation_ref - 1) as usize;
-        if anim_index < pkg.exports.len() {
-            let anim_export = &pkg.exports[anim_index];
-            let class = export_class_name(pkg, anim_export);
-            if class.eq_ignore_ascii_case("MeshAnimation") {
-                character.animations =
-                    anim::parse_animations(pkg, anim_export, data, &character.skeleton)?;
-            }
+    let animation = if animation_ref > 0 {
+        pkg.exports
+            .get((animation_ref - 1) as usize)
+            .filter(|export| export_class_name(pkg, export).eq_ignore_ascii_case("MeshAnimation"))
+    } else {
+        if animation_ref < 0 {
+            character.external_animation = import_path(pkg, -animation_ref - 1);
         }
-    } else if animation_ref < 0 {
-        character.external_animation = import_path(pkg, -animation_ref - 1);
-    }
+        None
+    };
 
-    Ok(character)
+    Ok((character, animation))
 }
 
 /// Read a named `UMeshAnimation` export and map its tracks onto `skeleton` by

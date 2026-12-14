@@ -4,6 +4,19 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
+## Post-`v0.3.27` Milestones (2026-12-14)
+
+- **Movie/Photo canvas size presets & logo overlays (`urpackage-org/Unrealizer#146`, local `5fa9bea`)**:
+  - Added `--size` canvas presets and `--logo*` overlay controls across `unrealizer movie`, `unrealizer render`, and the Viewer Movie/Photo panels (`crates/unrealizer-cli/src/commands/{movie,render}.rs`, `crates/unrealizer-viewer/src/{movie,photo}/`, `docs/movie.md`, `docs/viewer/photo-mode.md`).
+  - Shared `photo::clamp_output_dimensions` across Photo and Movie renders, kept even-dimension rounding scoped to `Output::Video`, absolutized relative `Movie::load` paths, guarded non-finite logo parameters and narrow-canvas margins, and boxed `Command::Render` in the CLI enum.
+  - Verified with OpenAI Codex (`medium`) cross-family review, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --locked`, and green public CI (`Security #49332906609`, `CI #49332906654`).
+  - Also updated local-only release monitoring scripts (`scripts/monitor_release.py`, `scripts/extract_browser_page.js`; `52/52` `scripts/tests` passing).
+- **UE3/UDK external `.tfc` discovery & UDK `v868` catalog refresh (`urpackage-org/Unrealizer#147`, local `4ad42f7`)**:
+  - Extended `crates/unrealizer-core/src/assets/ue3/texture.rs` (`collect_tfc_dirs`) to resolve relative `source_dir`, walk up to 6 nearest-first ancestors (stopping before broad roots `/`, `/home`, `/tmp`, `C:\`), and scan case-insensitive sibling `Cooked*` directories lazily on the first `BulkPayload::External` mip.
+  - Updated UE3 mesh docs (`493..=868`) and refreshed `Title::Udk` in `crates/unrealizer-core/src/games/catalog.rs` + `docs/games.md` (`.upk`, `.udk`, `.umap`, `.u`) after verifying real UDK 2015-02 `v868` character, weapon, and `SoundNodeWave` packages.
+  - Verified with OpenAI Codex (`medium`) cross-family review, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test -p unrealizer-core --locked`, `cargo test -p unrealizer-cli --locked`, and green public CI (`Security #49336061347`, `CI #49336061608`).
+- **Queued next**: UE1/UE2 console extras (Dreamcast `.DAT`/PVRT, PS2 `.lin` textures, UC1 `.lin`/XACT, UC2 `.xpr`/XACT), and full UE1–UE5 glTF/FBX/Viewer/Print/Blender/MCP parity sweep.
+
 ## Modern UE4/UE5 Readers & 4-Tier E2E Suite (`v0.3.27`, 2026-12-13)
 
 - **Phase 1 modern UE4/UE5 reading upgrades (`feat/ue1-ue5-full-support`)**:

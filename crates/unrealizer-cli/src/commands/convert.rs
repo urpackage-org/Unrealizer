@@ -151,13 +151,17 @@ pub fn run(
                 warn_ignored_anims();
                 return super::ue45::convert_map(source, _output);
             }
-            return super::ue45::export_textured_gltf(source, asset, anims, _output, json);
+            return super::ue45::export_textured_gltf_with_search(
+                source, asset, anims, search, _output, json,
+            );
         }
         if source
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("uasset"))
         {
-            return super::ue45::export_textured_gltf(source, asset, anims, _output, json);
+            return super::ue45::export_textured_gltf_with_search(
+                source, asset, anims, search, _output, json,
+            );
         }
         warn_ignored_anims();
         if unrealizer_core::assets::ue1::is_loose_model_path(source) {
@@ -492,7 +496,14 @@ fn run_gltf_closure(
         if fbx {
             bail!("--to fbx does not write UE4/UE5 meshes yet: use --to gltf");
         }
-        return super::ue45::export_textured_gltf(source, asset, &[], output_dir, json);
+        return super::ue45::export_textured_gltf_with_search(
+            source,
+            asset,
+            &[],
+            search,
+            output_dir,
+            json,
+        );
     }
     if !matches!(
         generation,

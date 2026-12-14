@@ -8,6 +8,7 @@ pub mod anim;
 pub mod bulk;
 pub mod level;
 pub mod material;
+pub mod nanite;
 pub mod props;
 pub mod skeletal_mesh;
 pub mod skeleton;

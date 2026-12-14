@@ -9,7 +9,7 @@
 //! optional streaming to `.ubulk`.
 
 use super::bulk::{read_bulk, BulkFiles};
-use super::props::{skip_object_guid, Ctx, Prop};
+use super::props::{skip_class_serialization_control, skip_object_guid, Ctx, Prop};
 use super::static_mesh::{
     bulk_array, count, f32_at, half, packed_normal, read_positions, read_static_vertices,
 };
@@ -63,6 +63,164 @@ struct Section {
     base_vertex: u32,
     vertices: u32,
     bone_map: Vec<u16>,
+    disabled: bool,
+}
+
+struct SoftVertex {
+    pos: [f32; 3],
+    normal: [f32; 3],
+    uv: [f32; 2],
+    weights: Vec<(u16, f32)>,
+}
+
+struct EditorSection {
+    section: Section,
+    soft_vertices: Vec<SoftVertex>,
+    original_data_section_index: i32,
+}
+
+// Custom-version helpers below read the package's FCustomVersion table first;
+// when a package omits an entry, the `Ctx` engine-version branches are
+// estimated fallbacks aligned with CUE4Parse's version tables.
+
+/// `FEditorObjectVersion` (`E4B068ED-F49442E9-A231DA0B-2E46BB41`).
+fn editor_ver(ctx: &Ctx) -> i32 {
+    if let Some(cv) = ctx.custom_version(0xE4B068ED, 0xF49442E9, 0xA231DA0B, 0x2E46BB41) {
+        return cv;
+    }
+    if ctx.at_least(4, 26) {
+        40
+    } else if ctx.at_least(4, 25) {
+        37
+    } else if ctx.at_least(4, 24) {
+        34
+    } else if ctx.at_least(4, 14) {
+        8
+    } else {
+        0
+    }
+}
+
+/// `FCoreObjectVersion` (`375EC13C-06E448FB-B50084F0-262A717E`).
+fn core_ver(ctx: &Ctx) -> i32 {
+    if let Some(cv) = ctx.custom_version(0x375EC13C, 0x06E448FB, 0xB50084F0, 0x262A717E) {
+        return cv;
+    }
+    if ctx.at_least(4, 22) {
+        3
+    } else {
+        0
+    }
+}
+
+/// `FRenderingObjectVersion` (`12F88B9F-88754AFC-A67CD90C-383ABD29`).
+fn rendering_ver(ctx: &Ctx) -> i32 {
+    if let Some(cv) = ctx.custom_version(0x12F88B9F, 0x88754AFC, 0xA67CD90C, 0x383ABD29) {
+        return cv;
+    }
+    if ctx.at_least(4, 20) {
+        26
+    } else if ctx.at_least(4, 14) {
+        10
+    } else {
+        0
+    }
+}
+
+/// `FRecomputeTangentCustomVersion` (`5579F886-933A4C1F-83BA087B-6361B92F`).
+fn recompute_tangent_ver(ctx: &Ctx) -> i32 {
+    if let Some(cv) = ctx.custom_version(0x5579F886, 0x933A4C1F, 0x83BA087B, 0x6361B92F) {
+        return cv;
+    }
+    if ctx.at_least(4, 26) {
+        2
+    } else if ctx.at_least(4, 12) {
+        1
+    } else {
+        0
+    }
+}
+
+/// `FAnimObjectVersion` (`AF43A65D-7FD34947-98733E8E-D9C1BB05`).
+fn anim_ver(ctx: &Ctx) -> i32 {
+    if let Some(cv) = ctx.custom_version(0xAF43A65D, 0x7FD34947, 0x98733E8E, 0xD9C1BB05) {
+        return cv;
+    }
+    if ctx.at_least(4, 25) {
+        5
+    } else {
+        0
+    }
+}
+
+/// `FOverlappingVerticesCustomVersion` (`612FBE52-DA53400B-910D4F91-9FB1857C`).
+fn overlapping_verts_ver(ctx: &Ctx) -> i32 {
+    if let Some(cv) = ctx.custom_version(0x612FBE52, 0xDA53400B, 0x910D4F91, 0x9FB1857C) {
+        return cv;
+    }
+    if ctx.at_least(4, 19) {
+        1
+    } else {
+        0
+    }
+}
+
+/// `FReleaseObjectVersion` (`9C54D522-A8264FBE-94210746-61B482D0`).
+fn release_ver(ctx: &Ctx) -> i32 {
+    if let Some(cv) = ctx.custom_version(0x9C54D522, 0xA8264FBE, 0x94210746, 0x61B482D0) {
+        return cv;
+    }
+    if ctx.at_least(5, 0) {
+        33
+    } else if ctx.at_least(4, 19) {
+        12
+    } else {
+        0
+    }
+}
+
+/// `FFortniteMainBranchObjectVersion` (`601D1886-AC644F84-AA16D3DE-0DEAC7D6`).
+fn fortnite_ver(ctx: &Ctx) -> i32 {
+    if let Some(cv) = ctx.custom_version(0x601D1886, 0xAC644F84, 0xAA16D3DE, 0x0DEAC7D6) {
+        return cv;
+    }
+    if ctx.at_least(5, 6) {
+        218
+    } else if ctx.at_least(4, 24) {
+        22
+    } else if ctx.at_least(4, 22) {
+        14
+    } else {
+        0
+    }
+}
+
+/// `FUE5MainStreamObjectVersion` (`697DD581-E64F41AB-AA4A51EC-BEB7B628`).
+fn ue5_main_ver(ctx: &Ctx) -> i32 {
+    if let Some(cv) = ctx.custom_version(0x697DD581, 0xE64F41AB, 0xAA4A51EC, 0xBEB7B628) {
+        return cv;
+    }
+    if ctx.at_least(5, 2) {
+        90
+    } else if ctx.at_least(5, 0) {
+        58
+    } else {
+        0
+    }
+}
+
+/// `FUE5ReleaseStreamObjectVersion` (`D89B5E42-24BD4D46-8412ACA8-DF641779`).
+fn ue5_release_ver(ctx: &Ctx) -> i32 {
+    if let Some(cv) = ctx.custom_version(0xD89B5E42, 0x24BD4D46, 0x8412ACA8, 0xDF641779) {
+        return cv;
+    }
+    if ctx.at_least(5, 1) {
+        22
+    } else if ctx.at_least(5, 0) {
+        15
+    } else {
+        0
+    }
 }
 
 struct Lod {
@@ -84,10 +242,11 @@ pub fn read_skeletal_mesh(
     let ctx = Ctx::new(pkg)?;
     let mut r = BinaryReader::new(data);
     r.seek(export.serial_offset as u64);
-    ctx.read_object_props(&mut r, "SkeletalMesh")?;
+    skip_class_serialization_control(&mut r, &ctx)?;
+    let props = ctx.read_object_props(&mut r, "SkeletalMesh")?;
     skip_object_guid(&mut r)?;
 
-    r.skip(2)?; // FStripDataFlags
+    let outer_strip = r.read_bytes(2)?; // FStripDataFlags
     r.skip(if ctx.lwc() { 7 * 8 } else { 7 * 4 })?; // ImportedBounds
     let materials = read_materials(&mut r, &ctx)?;
 
@@ -101,7 +260,7 @@ pub fn read_skeletal_mesh(
         start: pkg.header.bulk_data_start_offset,
         ue4: ctx.ue4,
     };
-    let lod = if sv < 12 {
+    let mut lod = if sv < 12 {
         let lod_pos = r.position();
         let n = r.read_i32()?;
         if count(&r, n, 8)? == 0 {
@@ -122,20 +281,61 @@ pub fn read_skeletal_mesh(
             Err(err) => return Err(err),
         }
     } else {
-        let cooked = r.read_bool32()?;
-        let n = r.read_i32()?;
-        if !cooked || count(&r, n, 8)? == 0 {
-            return Err(ParseError::Unsupported(
-                "this SkeletalMesh has no cooked render data".into(),
-            ));
-        }
-        if ctx.at_least(4, 24) {
-            read_lod_render(&mut r, &ctx, &files)?
+        let editor_lod = if outer_strip[0] & 1 == 0 {
+            read_skeletal_mesh_model_lod0(&mut r, &ctx, sv, &files)?
         } else {
-            read_lod_render_legacy(&mut r, &ctx)?
+            None
+        };
+        match editor_lod {
+            Some(lod) => lod,
+            None => {
+                let cooked = r.read_bool32()?;
+                let n = r.read_i32()?;
+                if !cooked || count(&r, n, 8)? == 0 {
+                    return Err(ParseError::Unsupported(
+                        "this SkeletalMesh has no cooked render data".into(),
+                    ));
+                }
+                if ctx.at_least(4, 24) {
+                    read_lod_render(&mut r, &ctx, &files)?
+                } else {
+                    read_lod_render_legacy(&mut r, &ctx)?
+                }
+            }
         }
     };
-    build(&mut mesh, lod, materials)?;
+    if let Some(lod_map) = props
+        .get("LODInfo")
+        .and_then(|p| p.as_array().first())
+        .and_then(Prop::as_struct)
+        .and_then(|s| s.get("LODMaterialMap"))
+        .map(Prop::as_array)
+    {
+        if !materials.is_empty() {
+            for (j, sec) in lod.sections.iter_mut().enumerate() {
+                if let Some(mapped) = lod_map.get(j).and_then(Prop::as_i64) {
+                    if mapped >= 0 {
+                        let mapped_idx =
+                            usize::try_from(mapped).map_err(|_| ParseError::InvalidData {
+                                offset: r.position(),
+                                message: format!("LODMaterialMap[{j}] = {mapped} is invalid"),
+                            })?;
+                        if mapped_idx >= materials.len() {
+                            return Err(ParseError::InvalidData {
+                                offset: r.position(),
+                                message: format!(
+                                    "LODMaterialMap[{j}] = {mapped_idx} out of bounds for {} materials",
+                                    materials.len()
+                                ),
+                            });
+                        }
+                        sec.material = mapped_idx as i32;
+                    }
+                }
+            }
+        }
+    }
+    build(&mut mesh, lod, materials, ctx.editor_data())?;
     mesh.morph_targets = read_morph_targets(pkg, export, data, &ctx, mesh.vertices.len());
     Ok(mesh)
 }
@@ -171,6 +371,7 @@ fn read_morph_targets(
             let end = (e.serial_offset as usize).saturating_add(e.serial_size.max(0) as usize);
             let mut r = BinaryReader::new(data.get(..end).unwrap_or(data));
             r.seek(e.serial_offset as u64);
+            skip_class_serialization_control(&mut r, ctx)?;
             let props = ctx.read_object_props(&mut r, "MorphTarget")?;
             if props.get("BaseSkelMesh").and_then(Prop::as_object) != Some(mesh_ref) {
                 return Ok(None);
@@ -203,24 +404,36 @@ fn read_morph_targets(
 
 fn read_materials(r: &mut BinaryReader, ctx: &Ctx) -> Result<Vec<i32>> {
     let n = r.read_i32()?;
+    let ed_ver = editor_ver(ctx);
+    let c_ver = core_ver(ctx);
+    let r_ver = rendering_ver(ctx);
+    let rt_ver = recompute_tangent_ver(ctx);
+    let fn_ver = fortnite_ver(ctx);
     let mut out = Vec::new();
     for _ in 0..count(r, n, 4)? {
         out.push(r.read_i32()?);
-        if ctx.at_least(4, 14) {
+        if ed_ver >= 8 {
             r.skip(8)?; // MaterialSlotName
-            if ctx.at_least(4, 22) && r.read_bool32()? {
+            let has_imported = if c_ver >= 3 {
+                r.read_bool32()?
+            } else {
+                ctx.editor_data()
+            };
+            if has_imported {
                 r.skip(8)?; // ImportedMaterialSlotName
             }
         } else {
-            r.skip(4)?; // bEnableShadowCasting
-            if ctx.at_least(4, 12) {
+            if ctx.ue4 >= 302 {
+                r.skip(4)?; // bEnableShadowCasting
+            }
+            if rt_ver >= 1 {
                 r.skip(4)?; // bRecomputeTangent
             }
         }
-        if ctx.at_least(4, 14) {
+        if r_ver >= 10 {
             r.skip(24)?; // FMeshUVChannelInfo
         }
-        if ctx.at_least(5, 6) {
+        if fn_ver >= 218 {
             r.skip(4)?; // OverlayMaterialInterface
         }
     }
@@ -320,6 +533,612 @@ fn skip_fixed_array(r: &mut BinaryReader, elem: usize) -> Result<()> {
     r.skip(count(r, n, elem)? * elem)
 }
 
+fn read_u32_array(r: &mut BinaryReader) -> Result<Vec<u32>> {
+    let n = r.read_i32()?;
+    let n = count(r, n, 4)?;
+    (0..n).map(|_| r.read_u32()).collect()
+}
+
+/// Influence count per `FSoftSkinVertex` (`FabianFG/CUE4Parse` `FSoftVertex.cs`,
+/// `FSkinWeightInfo.cs`, `FAnimObjectVersion.cs`: UE4.25 `GPUSkinPublicDefs.h`
+/// raised `MAX_TOTAL_INFLUENCES` from 8 to 12 at `FAnimObjectVersion::UnlimitedBoneInfluences = 5`).
+fn soft_vertex_max_influences(ctx: &Ctx) -> usize {
+    if anim_ver(ctx) >= 5 {
+        12
+    } else if ctx.ue4 >= 332 {
+        8
+    } else {
+        4
+    }
+}
+
+fn read_soft_vertices(r: &mut BinaryReader, ctx: &Ctx) -> Result<Vec<SoftVertex>> {
+    let n = r.read_i32()?;
+    let high_prec_normals = rendering_ver(ctx) >= 26;
+    let max_infl = soft_vertex_max_influences(ctx);
+    let bone16 = anim_ver(ctx) >= 4;
+    let weight16 = ue5_main_ver(ctx) >= 90;
+    let elem_size = 12
+        + if high_prec_normals { 40 } else { 12 }
+        + 32
+        + 4
+        + max_infl * ((if bone16 { 2 } else { 1 }) + (if weight16 { 2 } else { 1 }));
+    let n = count(r, n, elem_size)?;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let pos = [r.read_f32()?, r.read_f32()?, r.read_f32()?];
+        let normal = if high_prec_normals {
+            r.skip(24)?; // TangentX (12B), TangentY (12B)
+            let nx = r.read_f32()?;
+            let ny = r.read_f32()?;
+            let nz = r.read_f32()?;
+            r.skip(4)?; // TangentZ.w
+            [nx, ny, nz]
+        } else {
+            r.skip(8)?; // TangentX (4B), TangentY (4B)
+            let b = r.read_bytes(4)?;
+            packed_normal(b, false, ctx.at_least(4, 20))
+        };
+        let uv = [r.read_f32()?, r.read_f32()?];
+        r.skip(24)?; // UVs[1..4]
+        r.skip(4)?; // Color
+        let mut bones = [0u16; 12];
+        for b in &mut bones[..max_infl] {
+            *b = if bone16 {
+                r.read_u16()?
+            } else {
+                r.read_u8()? as u16
+            };
+        }
+        let mut weights = Vec::new();
+        for &bone in &bones[..max_infl] {
+            let wt = if weight16 {
+                r.read_u16()? as f32 / 65535.0
+            } else {
+                r.read_u8()? as f32 / 255.0
+            };
+            if wt > 0.0 && wt.is_finite() {
+                weights.push((bone, wt));
+            }
+        }
+        out.push(SoftVertex {
+            pos,
+            normal,
+            uv,
+            weights,
+        });
+    }
+    Ok(out)
+}
+
+fn read_rigid_vertices(r: &mut BinaryReader, ctx: &Ctx) -> Result<Vec<SoftVertex>> {
+    let n = r.read_i32()?;
+    let high_prec_normals = rendering_ver(ctx) >= 26;
+    let elem_size = 12 + if high_prec_normals { 40 } else { 12 } + 32 + 4 + 1;
+    let n = count(r, n, elem_size)?;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let pos = [r.read_f32()?, r.read_f32()?, r.read_f32()?];
+        let normal = if high_prec_normals {
+            r.skip(24)?;
+            let nx = r.read_f32()?;
+            let ny = r.read_f32()?;
+            let nz = r.read_f32()?;
+            r.skip(4)?;
+            [nx, ny, nz]
+        } else {
+            r.skip(8)?;
+            let b = r.read_bytes(4)?;
+            packed_normal(b, false, ctx.at_least(4, 20))
+        };
+        let uv = [r.read_f32()?, r.read_f32()?];
+        r.skip(24)?; // UVs[1..4]
+        r.skip(4)?; // Color
+        let bone = r.read_u8()? as u16;
+        out.push(SoftVertex {
+            pos,
+            normal,
+            uv,
+            weights: vec![(bone, 1.0)],
+        });
+    }
+    Ok(out)
+}
+
+fn read_editor_section(
+    r: &mut BinaryReader,
+    ctx: &Ctx,
+    sv: u8,
+    sec_idx: usize,
+    section_chunks: &mut Vec<i16>,
+) -> Result<EditorSection> {
+    let sstrip = r.read_bytes(2)?; // FStripDataFlags
+    let material = r.read_i16()? as i32;
+    let chunk_index = if sv < 1 { r.read_i16()? } else { -1 };
+    let (first_index, tris) = if sstrip[0] & 2 == 0 {
+        (r.read_i32()?.max(0) as u32, r.read_i32()?.max(0) as u32)
+    } else {
+        (0, 0)
+    };
+    if sv < 13 {
+        r.skip(1)?; // TriangleSorting
+    }
+    if ctx.ue4 >= 254 {
+        if sv < 15 {
+            r.skip(4)?; // bLegacyClothingSection
+        }
+        if sv < 14 {
+            r.skip(2)?; // CorrespondClothSectionIndex
+        }
+    }
+    if ctx.ue4 >= 280 && sv < 18 {
+        r.skip(1)?; // bEnableClothLOD_DEPRECATED
+    }
+    if recompute_tangent_ver(ctx) >= 1 {
+        r.skip(4)?; // bRecomputeTangent
+    }
+    if recompute_tangent_ver(ctx) >= 2 {
+        r.skip(1)?; // RecomputeTangentsVertexMaskChannel
+    }
+    if editor_ver(ctx) >= 8 {
+        r.skip(4)?; // bCastShadow
+    }
+    if ue5_main_ver(ctx) >= 54 {
+        r.skip(4)?; // bVisibleInRayTracing
+    }
+    if sv < 1 {
+        section_chunks.push(chunk_index);
+        return Ok(EditorSection {
+            section: Section {
+                material,
+                first_index,
+                tris,
+                base_vertex: 0,
+                vertices: 0,
+                bone_map: Vec::new(),
+                disabled: false,
+            },
+            soft_vertices: Vec::new(),
+            original_data_section_index: sec_idx as i32,
+        });
+    }
+    let base_vertex = if sstrip[0] & 2 == 0 { r.read_u32()? } else { 0 };
+    let mut soft_vertices = Vec::new();
+    if sstrip[0] & 1 == 0 && ctx.editor_data() {
+        if sv < 2 {
+            soft_vertices = read_rigid_vertices(r, ctx)?;
+        }
+        let mut soft = read_soft_vertices(r, ctx)?;
+        if soft_vertices.is_empty() {
+            soft_vertices = soft;
+        } else {
+            soft_vertices.append(&mut soft);
+        }
+    }
+    if anim_ver(ctx) >= 4 {
+        r.skip(4)?; // bUse16BitBoneIndex
+    }
+    let bone_map = read_bone_map(r)?;
+    let vertices = if sv >= 4 {
+        r.read_i32()?.max(0) as u32 // SaveNumVertices
+    } else {
+        0
+    };
+    let combined_verts = if sv < 2 {
+        let rigid = r.read_i32()?.max(0) as u32;
+        let soft = r.read_i32()?.max(0) as u32;
+        rigid.saturating_add(soft)
+    } else {
+        vertices
+    };
+    let vertices = if sv >= 4 { vertices } else { combined_verts };
+    r.skip(4)?; // MaxBoneInfluences
+    if ue5_release_ver(ctx) >= 15 {
+        let lod_bias_cnt = r.read_i32()?;
+        for _ in 0..count(r, lod_bias_cnt, 4)? {
+            skip_fixed_array(r, 64)?; // ClothMappingDataLODs
+        }
+    } else {
+        skip_fixed_array(r, 64)?; // ClothMappingData
+    }
+    if sv < 14 {
+        skip_fixed_array(r, 12)?; // PhysicalMeshVertices
+        skip_fixed_array(r, 12)?; // PhysicalMeshNormals
+    }
+    r.skip(2)?; // CorrespondClothAssetIndex
+    r.skip(if sv < 8 { 2 } else { 20 })?; // ClothingData
+    if overlapping_verts_ver(ctx) >= 1 {
+        let map_n = r.read_i32()?;
+        for _ in 0..count(r, map_n, 8)? {
+            r.skip(4)?; // key
+            skip_fixed_array(r, 4)?; // value TArray<i32>
+        }
+    }
+    let disabled = if release_ver(ctx) >= 12 {
+        r.read_bool32()?
+    } else {
+        false
+    };
+    if sv >= 16 {
+        r.skip(4)?; // GenerateUpToLodIndex
+    }
+    let original_data_section_index = if editor_ver(ctx) >= 37 {
+        let orig = r.read_i32()?; // OriginalDataSectionIndex
+        r.skip(4)?; // ChunkedParentSectionIndex
+        orig
+    } else {
+        sec_idx as i32
+    };
+    Ok(EditorSection {
+        section: Section {
+            material,
+            first_index,
+            tris,
+            base_vertex,
+            vertices,
+            bone_map,
+            disabled,
+        },
+        soft_vertices,
+        original_data_section_index,
+    })
+}
+
+fn read_editor_sections(
+    r: &mut BinaryReader,
+    ctx: &Ctx,
+    sv: u8,
+    section_chunks: &mut Vec<i16>,
+) -> Result<Vec<EditorSection>> {
+    let n = r.read_i32()?;
+    let n = count(r, n, 12)?;
+    let mut out = Vec::with_capacity(n);
+    for sec_idx in 0..n {
+        out.push(read_editor_section(r, ctx, sv, sec_idx, section_chunks)?);
+    }
+    Ok(out)
+}
+
+fn assemble_soft_lod(
+    editor_sections: &[EditorSection],
+    indices: Vec<u32>,
+    expected_num_verts: Option<usize>,
+    offset: u64,
+) -> Result<Lod> {
+    const MAX_SOFT_VERTS: usize = 16_777_216;
+    let sum_soft: usize = editor_sections.iter().map(|s| s.soft_vertices.len()).sum();
+    if sum_soft == 0 {
+        return Err(ParseError::Unsupported(
+            "LOD0 of this SkeletalMesh has no SoftVertices".into(),
+        ));
+    }
+    if sum_soft > MAX_SOFT_VERTS {
+        return Err(ParseError::InvalidData {
+            offset,
+            message: format!("SoftVertices count {sum_soft} exceeds limit {MAX_SOFT_VERTS}"),
+        });
+    }
+    // Never trust raw NumVertices from the file as an uncapped allocation ceiling:
+    // bound any slack to at most sum_soft (2x parsed SoftVertices) and MAX_SOFT_VERTS.
+    let max_slack = sum_soft.saturating_mul(2).min(MAX_SOFT_VERTS);
+    let max_allowed = match expected_num_verts.filter(|&nv| nv > 0) {
+        Some(nv) if nv > max_slack => {
+            return Err(ParseError::InvalidData {
+                offset,
+                message: format!(
+                    "SoftVertices NumVertices={nv} exceeds plausible bound {max_slack} (parsed {sum_soft} vertices)"
+                ),
+            });
+        }
+        Some(nv) => nv.max(sum_soft),
+        None => sum_soft,
+    };
+    let mut max_end = 0usize;
+    for es in editor_sections {
+        if es.soft_vertices.is_empty() {
+            continue;
+        }
+        let end = (es.section.base_vertex as usize)
+            .checked_add(es.soft_vertices.len())
+            .filter(|&e| e <= max_allowed)
+            .ok_or_else(|| ParseError::InvalidData {
+                offset,
+                message: format!(
+                    "SoftVertices section base_vertex={} + len={} exceeds vertex count {}",
+                    es.section.base_vertex,
+                    es.soft_vertices.len(),
+                    max_allowed
+                ),
+            })?;
+        max_end = max_end.max(end);
+    }
+    let total_verts = max_end.max(sum_soft);
+    if total_verts > MAX_SOFT_VERTS {
+        return Err(ParseError::InvalidData {
+            offset,
+            message: format!(
+                "SoftVertices total_verts={total_verts} exceeds limit {MAX_SOFT_VERTS}"
+            ),
+        });
+    }
+    if let Some(&bad_idx) = indices.iter().find(|&&idx| idx as usize >= total_verts) {
+        return Err(ParseError::InvalidData {
+            offset,
+            message: format!(
+                "SoftVertices index {bad_idx} out of bounds for {total_verts} vertices"
+            ),
+        });
+    }
+    for es in editor_sections {
+        if !es.section.disabled && es.section.tris > 0 {
+            let need = (es.section.first_index as usize)
+                .checked_add((es.section.tris as usize).saturating_mul(3));
+            if need.is_none_or(|e| e > indices.len()) {
+                return Err(ParseError::InvalidData {
+                    offset,
+                    message: format!(
+                        "SoftVertices section indices ({} + {}*3) exceed {} indices",
+                        es.section.first_index,
+                        es.section.tris,
+                        indices.len()
+                    ),
+                });
+            }
+        }
+    }
+
+    let mut positions = vec![[0.0f32; 3]; total_verts];
+    let mut normals = vec![[0.0f32, 0.0, 1.0]; total_verts];
+    let mut uvs = vec![[0.0f32; 2]; total_verts];
+    let mut weights: Vec<Vec<(u16, f32)>> = vec![Vec::new(); total_verts];
+    let mut sections = Vec::with_capacity(editor_sections.len());
+
+    for es in editor_sections {
+        let bv = es.section.base_vertex as usize;
+        for (i, sv) in es.soft_vertices.iter().enumerate() {
+            if !sv.pos.iter().all(|c| c.is_finite())
+                || !sv.normal.iter().all(|c| c.is_finite())
+                || !sv.uv.iter().all(|c| c.is_finite())
+            {
+                return Err(ParseError::InvalidData {
+                    offset,
+                    message: format!("non-finite SoftVertex attribute at vertex {}", bv + i),
+                });
+            }
+            let vi = bv + i;
+            positions[vi] = sv.pos;
+            normals[vi] = sv.normal;
+            uvs[vi] = sv.uv;
+            weights[vi] = sv.weights.clone();
+        }
+        sections.push(Section {
+            material: es.section.material,
+            first_index: es.section.first_index,
+            tris: es.section.tris,
+            base_vertex: es.section.base_vertex,
+            vertices: if es.soft_vertices.is_empty() {
+                es.section.vertices
+            } else {
+                es.soft_vertices.len() as u32
+            },
+            bone_map: es.section.bone_map.clone(),
+            disabled: es.section.disabled,
+        });
+    }
+
+    Ok(Lod {
+        sections,
+        indices,
+        positions,
+        normals,
+        uvs,
+        weights,
+    })
+}
+
+fn skin_weight_profile_stride(ctx: &Ctx) -> usize {
+    let max_infl = soft_vertex_max_influences(ctx);
+    let bone16 = anim_ver(ctx) >= 4;
+    let weight16 = ue5_main_ver(ctx) >= 90;
+    max_infl * ((if bone16 { 2 } else { 1 }) + (if weight16 { 2 } else { 1 }))
+}
+
+fn wrap_stripped_lod_tail_err(err: ParseError, stage: &str, pos: u64) -> ParseError {
+    match err {
+        ParseError::Unsupported(_) => err,
+        ParseError::InvalidData { offset, message } => ParseError::InvalidData {
+            offset,
+            message: format!(
+                "skipping stripped LODModels tail ({stage}) before bCooked: {message}"
+            ),
+        },
+        ParseError::UnexpectedEof {
+            offset,
+            needed,
+            available,
+        } => ParseError::InvalidData {
+            offset,
+            message: format!(
+                "skipping stripped LODModels tail ({stage}) before bCooked: unexpected EOF (needed {needed}, had {available})"
+            ),
+        },
+        other => ParseError::InvalidData {
+            offset: pos,
+            message: format!("skipping stripped LODModels tail ({stage}) before bCooked: {other}"),
+        },
+    }
+}
+
+fn read_skeletal_mesh_model_lod0<'a>(
+    r: &mut BinaryReader<'a>,
+    ctx: &Ctx,
+    sv: u8,
+    files: &BulkFiles<'a>,
+) -> Result<Option<Lod>> {
+    let model_editor_stripped = if fortnite_ver(ctx) >= 22 {
+        let ms = r.read_bytes(2)?;
+        ms[0] & 1 != 0
+    } else {
+        false
+    };
+    let lod_count = r.read_i32()?;
+    let lod_n = count(r, lod_count, 2)?;
+    let ed_ver = editor_ver(ctx);
+    let rt_ver = recompute_tangent_ver(ctx);
+    let main_ver = ue5_main_ver(ctx);
+    let rel5_ver = ue5_release_ver(ctx);
+    let fn_ver = fortnite_ver(ctx);
+
+    struct LodModelHead {
+        sections: Vec<EditorSection>,
+        indices: Vec<u32>,
+        num_verts: Option<usize>,
+        av_stripped: bool,
+        ed_stripped: bool,
+    }
+
+    for lod_idx in 0..lod_n {
+        let stage_head = format!("lod {lod_idx}/{lod_n}");
+        let mut read_lod_head = || -> Result<LodModelHead> {
+            let lod_strip = r.read_bytes(2)?;
+            let av_stripped = lod_strip[0] & 2 != 0;
+            let ed_stripped = lod_strip[0] & 1 != 0;
+            let mut section_chunks = Vec::new();
+            let mut sections = read_editor_sections(r, ctx, sv, &mut section_chunks)?;
+            // Verbatim CUE4Parse `FStaticLODModel.cs` (`FAssetArchive` constructor):
+            // `if (av_stripped) { UserSectionsData, Indices, ActiveBoneIndices, ImportedMeshInfos }`
+            // `else { if (!ed_stripped) UserSectionsData; if (!ed_stripped) Indices; ActiveBoneIndices; if (!ed_stripped) ImportedMeshInfos; }`
+            // Because `sv >= 12` (`SplitModelAndRenderData`) here, both branches simplify
+            // identically to `av_stripped || !ed_stripped` for all three fields.
+            if ed_ver >= 37 && (av_stripped || !ed_stripped) {
+                let map_n = r.read_i32()?;
+                for _ in 0..count(r, map_n, 6)? {
+                    let key = r.read_i32()?;
+                    let ustrip = r.read_bytes(2)?;
+                    if ustrip[0] & 1 == 0 {
+                        r.skip(4)?; // bRecomputeTangent
+                        if rt_ver >= 2 {
+                            r.skip(1)?; // RecomputeTangentsVertexMaskChannel
+                        }
+                        r.skip(4)?; // bCastShadow
+                        if main_ver >= 54 {
+                            r.skip(4)?; // bVisibleInRayTracing
+                        }
+                        let udisabled = r.read_bool32()?;
+                        r.skip(4)?; // GenerateUpToLodIndex
+                        r.skip(2)?; // CorrespondClothAssetIndex
+                        r.skip(20)?; // FClothingSectionData
+                        if key >= 0 {
+                            for sec in &mut sections {
+                                if sec.original_data_section_index == key {
+                                    sec.section.disabled = udisabled;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let indices = if av_stripped || !ed_stripped {
+                read_u32_array(r)?
+            } else {
+                Vec::new()
+            };
+            skip_i16_array(r)?; // ActiveBoneIndices
+            if main_ver >= 58 && (av_stripped || !ed_stripped) {
+                skip_fixed_array(r, 16)?; // ImportedMeshInfos
+            }
+            r.skip(4)?; // Size
+            let num_verts = if !av_stripped {
+                Some(r.read_i32()?.max(0) as usize)
+            } else {
+                None
+            };
+            skip_i16_array(r)?; // RequiredBones
+            Ok(LodModelHead {
+                sections,
+                indices,
+                num_verts,
+                av_stripped,
+                ed_stripped,
+            })
+        };
+
+        let head = if lod_idx == 0 {
+            read_lod_head()?
+        } else {
+            read_lod_head().map_err(|e| wrap_stripped_lod_tail_err(e, &stage_head, r.position()))?
+        };
+        let av_stripped = head.av_stripped;
+        let ed_stripped = head.ed_stripped;
+
+        if lod_idx == 0 && !av_stripped && head.sections.iter().any(|s| !s.soft_vertices.is_empty())
+        {
+            return Ok(Some(assemble_soft_lod(
+                &head.sections,
+                head.indices,
+                head.num_verts,
+                r.position(),
+            )?));
+        }
+
+        let skip_tail = |r: &mut BinaryReader<'a>| -> Result<()> {
+            if !ed_stripped {
+                if rel5_ver < 22 {
+                    read_bulk(r, files)?; // RawPointIndices (FIntBulkData)
+                } else {
+                    skip_fixed_array(r, 4)?; // RawPointIndices (TArray<i32>)
+                }
+                if fn_ver >= 14 && ed_ver < 38 {
+                    return Err(ParseError::Unsupported(
+                        "uncooked UE4.22-4.24 SkeletalMesh without SoftVertices has unsupported FRawSkeletalMeshBulkData".into(),
+                    ));
+                } else if ed_ver >= 38 {
+                    read_fstring_fixed(r)?; // RawSkeletalMeshBulkDataID
+                    r.skip(8)?; // bIsBuildDataAvailable, bIsRawSkeletalMeshBulkDataEmpty
+                }
+            }
+            skip_fixed_array(r, 4)?; // MeshToImportVertexMap
+            r.skip(4)?; // MaxImportVertex
+            if !av_stripped {
+                r.skip(4)?; // NumTexCoords
+            }
+            if sv >= 17 {
+                let prof_n = r.read_i32()?;
+                let prof_n = count(r, prof_n, 16)?;
+                if prof_n > 0 {
+                    let sw_stride = skin_weight_profile_stride(ctx);
+                    for _ in 0..prof_n {
+                        r.skip(8)?; // FName
+                        skip_fixed_array(r, sw_stride)?; // TArray<FRawSkinWeight>
+                        skip_fixed_array(r, 10)?; // TArray<FVertInfluence>
+                    }
+                }
+            }
+            Ok(())
+        };
+        skip_tail(r).map_err(|e| wrap_stripped_lod_tail_err(e, &stage_head, r.position()))?;
+    }
+
+    let skip_model_tail = |r: &mut BinaryReader<'a>| -> Result<()> {
+        r.skip(16)?; // SkeletalMeshModelGUID
+        r.skip(4)?; // bGuidIsHash
+        if !model_editor_stripped {
+            if fn_ver >= 22 && main_ver < 57 {
+                let bn = r.read_i32()?;
+                for _ in 0..count(r, bn, 16)? {
+                    read_bulk(r, files)?; // OriginalReductionSourceMeshData_DEPRECATED
+                }
+            } else if main_ver >= 57 {
+                skip_fixed_array(r, 8)?; // InlineReductionCacheDatas
+            }
+        }
+        Ok(())
+    };
+    skip_model_tail(r)
+        .map_err(|e| wrap_stripped_lod_tail_err(e, "reduction data", r.position()))?;
+    Ok(None)
+}
+
 // ------------------------------------------------------------ UE4.13-4.18
 
 fn read_lod_presplit<'a>(
@@ -334,78 +1153,20 @@ fn read_lod_presplit<'a>(
             "LOD0 of this SkeletalMesh is stripped".into(),
         ));
     }
-    if sv >= 1 && strip[0] & 1 == 0 && ctx.editor_data() {
-        return Err(ParseError::Unsupported(
-            "uncooked UE4.13+ SkeletalMesh editor LOD data is not supported".into(),
-        ));
-    }
-    let n = r.read_i32()?;
     let mut section_chunks: Vec<i16> = Vec::new();
-    let mut sections = Vec::new();
-    for _ in 0..count(r, n, 12)? {
-        r.skip(2)?; // FStripDataFlags
-        let material = r.read_i16()? as i32;
-        let chunk_index = if sv < 1 { r.read_i16()? } else { -1 };
-        let first_index = r.read_i32()?.max(0) as u32;
-        let tris = r.read_i32()?.max(0) as u32;
-        r.skip(1)?; // TriangleSorting
-        if sv < 15 {
-            r.skip(4)?; // bLegacyClothingSection / bDisabled
-        }
-        if sv < 14 {
-            r.skip(2)?; // CorrespondClothSectionIndex
-        }
-        r.skip(1)?; // bEnableClothLOD
-        if ctx.at_least(4, 12) {
-            r.skip(4)?; // bRecomputeTangent
-        }
-        if ctx.at_least(4, 14) {
-            r.skip(4)?; // bCastShadow
-        }
-        if sv < 1 {
-            section_chunks.push(chunk_index);
-            sections.push(Section {
-                material,
-                first_index,
-                tris,
-                base_vertex: 0,
-                vertices: 0,
-                bone_map: Vec::new(),
-            });
-            continue;
-        }
-        let base_vertex = r.read_u32()?;
-        let bone_map = read_bone_map(r)?;
-        let vertices = if sv >= 4 {
-            r.read_i32()?.max(0) as u32 // SaveNumVertices
-        } else {
-            0
-        };
-        let combined_verts = if sv < 2 {
-            let rigid = r.read_i32()?.max(0) as u32;
-            let soft = r.read_i32()?.max(0) as u32;
-            rigid.saturating_add(soft)
-        } else {
-            vertices
-        };
-        let vertices = if sv >= 4 { vertices } else { combined_verts };
-        r.skip(4)?; // MaxBoneInfluences
-        skip_fixed_array(r, 64)?; // ClothMappingData
-        if sv < 14 {
-            skip_fixed_array(r, 12)?; // PhysicalMeshVertices
-            skip_fixed_array(r, 12)?; // PhysicalMeshNormals
-        }
-        r.skip(2)?; // CorrespondClothAssetIndex
-        r.skip(if sv < 8 { 2 } else { 20 })?; // ClothingData
-        sections.push(Section {
-            material,
-            first_index,
-            tris,
-            base_vertex,
-            vertices,
-            bone_map,
-        });
-    }
+    let editor_sections = read_editor_sections(r, ctx, sv, &mut section_chunks)?;
+    let mut sections: Vec<Section> = editor_sections
+        .iter()
+        .map(|es| Section {
+            material: es.section.material,
+            first_index: es.section.first_index,
+            tris: es.section.tris,
+            base_vertex: es.section.base_vertex,
+            vertices: es.section.vertices,
+            bone_map: es.section.bone_map.clone(),
+            disabled: es.section.disabled,
+        })
+        .collect();
     let indices = read_multisize_indices(r, ctx)?;
     skip_i16_array(r)?; // ActiveBoneIndices
     if sv < 1 {
@@ -452,8 +1213,36 @@ fn read_lod_presplit<'a>(
     r.skip(4)?; // MaxImportVertex
     r.skip(4)?; // NumTexCoords
 
+    let has_soft = editor_sections.iter().any(|s| !s.soft_vertices.is_empty());
+    if r.remaining() < 2 {
+        if has_soft {
+            return assemble_soft_lod(
+                &editor_sections,
+                indices,
+                (num_vertices > 0).then_some(num_vertices),
+                r.position(),
+            );
+        }
+        return Err(ParseError::Unsupported(
+            "LOD0 of this SkeletalMesh has no vertex buffer".into(),
+        ));
+    }
+
     // FSkeletalMeshVertexBuffer
-    r.skip(2)?;
+    let vstrip = r.read_bytes(2)?;
+    if vstrip[0] & 2 != 0 || num_vertices == 0 {
+        if has_soft {
+            return assemble_soft_lod(
+                &editor_sections,
+                indices,
+                (num_vertices > 0).then_some(num_vertices),
+                r.position(),
+            );
+        }
+        return Err(ParseError::Unsupported(
+            "LOD0 of this SkeletalMesh is stripped".into(),
+        ));
+    }
     let uv_sets = r.read_i32()?.max(1) as usize;
     let full_uvs = r.read_bool32()?;
     let extra = if ctx.ue4 >= 334 && sv < 7 {
@@ -554,7 +1343,7 @@ fn read_render_section(r: &mut BinaryReader, ctx: &Ctx) -> Result<Section> {
         skip_fixed_array(r, 4)?; // DupVertData
         skip_fixed_array(r, 8)?; // DupVertIndexData
     }
-    r.skip(4)?; // bDisabled (4.19+)
+    let disabled = r.read_bool32()?; // bDisabled (4.19+)
     Ok(Section {
         material,
         first_index,
@@ -562,6 +1351,7 @@ fn read_render_section(r: &mut BinaryReader, ctx: &Ctx) -> Result<Section> {
         base_vertex,
         vertices,
         bone_map,
+        disabled,
     })
 }
 
@@ -760,7 +1550,7 @@ fn read_skin_weights(r: &mut BinaryReader, ctx: &Ctx) -> Result<Vec<Vec<(u16, f3
 
 // ------------------------------------------------------------ to IR
 
-fn build(mesh: &mut IrSkeletalMesh, lod: Lod, materials: Vec<i32>) -> Result<()> {
+fn build(mesh: &mut IrSkeletalMesh, lod: Lod, materials: Vec<i32>, uncooked: bool) -> Result<()> {
     let n = lod.positions.len();
     if n == 0 {
         return Err(ParseError::Unsupported(
@@ -801,13 +1591,20 @@ fn build(mesh: &mut IrSkeletalMesh, lod: Lod, materials: Vec<i32>) -> Result<()>
     mesh.indices = lod.indices;
     let mut slots = materials.len();
     for s in &lod.sections {
+        slots = slots.max(s.material.max(0) as usize + 1);
+        if s.disabled {
+            continue;
+        }
         let first = s.first_index.min(ni);
+        let index_count = s.tris.saturating_mul(3).min(ni - first);
+        if uncooked && (s.tris == 0 || index_count == 0) {
+            continue;
+        }
         mesh.sections.push(IrMeshSection {
             material_index: s.material,
             first_index: first,
-            index_count: s.tris.saturating_mul(3).min(ni - first),
+            index_count,
         });
-        slots = slots.max(s.material.max(0) as usize + 1);
     }
     mesh.materials = (0..slots)
         .map(|i| IrMeshMaterial {

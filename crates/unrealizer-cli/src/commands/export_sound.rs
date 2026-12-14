@@ -36,7 +36,8 @@ pub fn run(
             .and_then(|s| s.to_str())
             .unwrap_or("sound");
         let s = IrSound::new(stem, "ADX", wav_bytes);
-        return write_sound(&s, output, true);
+        let dest = resolve_single_dest(output, "wav");
+        return write_sound(&s, &dest, true);
     }
     let loaded;
     let (pkg, raw, ubulk_owned);
@@ -100,7 +101,22 @@ pub fn run(
             .map_err(|e| super::explain_missing_asset(e, package_path))?,
     };
     let to_wav = wav || has_ext(output, "wav");
-    write_sound(&s, output, to_wav)
+    let ext = if to_wav { "wav" } else { s.format.extension() };
+    let dest = resolve_single_dest(output, ext);
+    write_sound(&s, &dest, to_wav)
+}
+
+fn resolve_single_dest(output: &Path, ext: &str) -> PathBuf {
+    if output.extension().is_none_or(|e| e.is_empty()) {
+        let mut os = output.as_os_str().to_os_string();
+        if !os.to_string_lossy().ends_with('.') {
+            os.push(".");
+        }
+        os.push(ext);
+        PathBuf::from(os)
+    } else {
+        output.to_path_buf()
+    }
 }
 
 fn has_ext(path: &Path, ext: &str) -> bool {
@@ -119,8 +135,13 @@ fn sniff_header(path: &Path, len: usize) -> Option<Vec<u8>> {
 
 fn write_sound(s: &IrSound, dest: &Path, to_wav: bool) -> anyhow::Result<()> {
     let bytes = if s.format == AudioFormat::Wav {
-        // Normalize Dreamcast AICA ADPCM WAVs to PCM even without --wav; other WAV tags pass through.
-        if to_wav || audio::is_aica_wav(&s.data) {
+        // Normalize non-PCM WAVs (AICA ADPCM, UE5 planar/interleaved MS-ADPCM, IMA-ADPCM)
+        // to 16-bit PCM even without --wav, and reject Oodle Wave (0xFFFF) via to_wav.
+        let needs_decode = to_wav
+            || s.adpcm_planar.is_some()
+            || audio::is_aica_wav(&s.data)
+            || audio::parse_wav(&s.data).is_ok_and(|i| i.format_tag != 1);
+        if needs_decode {
             audio::to_wav(s)?
         } else {
             s.data.clone()
@@ -134,6 +155,10 @@ fn write_sound(s: &IrSound, dest: &Path, to_wav: bool) -> anyhow::Result<()> {
     } else {
         audio::to_wav(s)?
     };
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
     std::fs::write(dest, &bytes).with_context(|| format!("failed to write {}", dest.display()))?;
     let detail = match audio::parse_wav(&bytes) {
         Ok(i) => format!(
@@ -274,5 +299,298 @@ fn render_tracker(s: &IrSound) -> anyhow::Result<Vec<u8>> {
             s.name,
             s.format.extension()
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unrealizer_core::binary::BinaryWriter;
+    use unrealizer_core::codecs::audio::write_pcm_wav;
+    use unrealizer_core::package::fixtures::{write_ue4_5_summary, Ue45Summary};
+    use unrealizer_core::package::primitives::write_fstring_fixed;
+
+    fn build_ue5_soundwave_uasset(obj_name: &str, fmt_name: &str, payload: &[u8]) -> Vec<u8> {
+        let names = [
+            "None",
+            "/Script/Engine",
+            "Class",
+            "SoundWave",
+            obj_name,
+            fmt_name,
+            "SampleRate",
+            "IntProperty",
+            "NumChannels",
+        ];
+        let mut s = Ue45Summary {
+            legacy_file_version: -8,
+            file_version_ue4: 522,
+            file_version_ue5: 1018,
+            name_count: names.len() as i32,
+            export_count: 1,
+            import_count: 1,
+            ..Default::default()
+        };
+
+        let mut w = BinaryWriter::new();
+        write_ue4_5_summary(&mut w, &s);
+        s.name_offset = w.position() as i32;
+        for name in names {
+            write_fstring_fixed(&mut w, name);
+            w.write_u16(0);
+            w.write_u16(0);
+        }
+
+        s.import_offset = w.position() as i32;
+        w.write_i32(1); // class package -> /Script/Engine
+        w.write_i32(0);
+        w.write_i32(2); // class name -> Class
+        w.write_i32(0);
+        w.write_i32(0); // outer
+        w.write_i32(3); // object name -> SoundWave
+        w.write_i32(0);
+        w.write_i32(0); // PackageName (editor)
+        w.write_i32(0);
+        w.write_i32(0); // bImportOptional
+
+        s.export_offset = w.position() as i32;
+        w.write_i32(-1); // class -> import 0 (SoundWave)
+        w.write_i32(0); // super
+        w.write_i32(0); // template
+        w.write_i32(0); // outer
+        w.write_i32(4); // object name -> obj_name
+        w.write_i32(0);
+        w.write_u32(0); // object flags
+        let serial_size_pos = w.position();
+        w.write_i64(0);
+        let serial_offset_pos = w.position();
+        w.write_i64(0);
+        w.write_bytes(&[0; 12]);
+        w.write_i32(0); // bIsInheritedInstance
+        w.write_u32(0); // PackageFlags
+        w.write_i32(0); // bNotAlwaysLoadedForEditorGame
+        w.write_i32(1); // bIsAsset
+        w.write_i32(0); // bGeneratePublicHash
+        w.write_bytes(&[0; 20]); // export deps
+        w.write_i64(0); // ScriptSerializationStartOffset
+        w.write_i64(0); // ScriptSerializationEndOffset
+        s.depends_offset = w.position() as i32;
+        s.total_header_size = s.depends_offset;
+
+        let serial_offset = w.position();
+        // EClassSerializationControlExtension
+        w.write_u8(0);
+        // SampleRate + NumChannels (UE5.4 CompleteTypeName) so headerless ADPCM works
+        for (prop_idx, val) in [(6i32, 22_050i32), (8i32, 1i32)] {
+            w.write_i32(prop_idx);
+            w.write_i32(0);
+            w.write_i32(7); // IntProperty
+            w.write_i32(0);
+            w.write_i32(0); // 0 inner types
+            w.write_i32(4);
+            w.write_u8(0);
+            w.write_i32(val);
+        }
+        // None terminator
+        w.write_i32(0);
+        w.write_i32(0);
+        // ObjectGuid absent
+        w.write_i32(0);
+        // wave_flags = CookedFlag (1) | HasOwnerLB (2) | ForceInline (4 << 2)
+        w.write_u32(1 | 2 | (4 << 2));
+        // UE5.4 CuePoints = 0
+        w.write_i32(0);
+        // FFormatContainer count = 1
+        w.write_i32(1);
+        w.write_i32(5); // fmt_name
+        w.write_i32(0);
+        // Inline FByteBulkData
+        w.write_u32(0);
+        w.write_i32(payload.len() as i32);
+        w.write_i32(payload.len() as i32);
+        w.write_i64(0);
+        w.write_bytes(payload);
+        // CompressedDataGuid
+        w.write_bytes(&[0u8; 16]);
+        let serial_size = w.position() - serial_offset;
+
+        let mut summary = BinaryWriter::new();
+        write_ue4_5_summary(&mut summary, &s);
+        w.patch_bytes(0, &summary.into_bytes());
+        w.patch_bytes(serial_size_pos, &(serial_size as i64).to_le_bytes());
+        w.patch_bytes(serial_offset_pos, &(serial_offset as i64).to_le_bytes());
+        w.into_bytes()
+    }
+
+    #[test]
+    fn extensionless_output_uses_actual_container_extension_never_hardcoded_ogg() {
+        let tmp = TempWorkDir::new("unrealizer-export-sound-ext").unwrap();
+        let mut ueopus = Vec::new();
+        ueopus.extend_from_slice(b"UEOPUS\0\0");
+        ueopus.push(0);
+        ueopus.push(1);
+        ueopus.extend_from_slice(&48_000u32.to_le_bytes());
+        ueopus.extend_from_slice(&48_000u32.to_le_bytes());
+        ueopus.extend_from_slice(&960u64.to_le_bytes());
+        ueopus.extend_from_slice(&1u32.to_le_bytes());
+        ueopus.extend_from_slice(&0i32.to_le_bytes());
+        ueopus.extend_from_slice(&0i32.to_le_bytes());
+        ueopus.extend_from_slice(&0i32.to_le_bytes());
+        ueopus.extend_from_slice(&3u16.to_le_bytes());
+        ueopus.extend_from_slice(&[0xF8, 0xFF, 0xFE]);
+
+        let cases: &[(&str, &str, Vec<u8>, &str)] = &[
+            (
+                "SndBinka",
+                "BINKA",
+                b"ABEU\x01\x01\x00\x00payload".to_vec(),
+                "binka",
+            ),
+            (
+                "SndRada",
+                "RADA",
+                b"ADAR\x00\x02\x00\x00payload".to_vec(),
+                "rada",
+            ),
+            ("SndOpus", "OPUS", ueopus, "opus"),
+            ("SndAdpcm", "ADPCM", vec![0u8; 512], "adpcm"),
+            (
+                "SndWav",
+                "WAV",
+                write_pcm_wav(1, 22_050, 16, &[0, 0, 1, 0]),
+                "wav",
+            ),
+            ("SndOgg", "OGG", b"OggS\x00\x02dummy".to_vec(), "ogg"),
+        ];
+
+        for (name, fmt, payload, expected_ext) in cases {
+            let pkg_path = tmp.path().join(format!("{name}.uasset"));
+            std::fs::write(&pkg_path, build_ue5_soundwave_uasset(name, fmt, payload)).unwrap();
+            let out_base = tmp.path().join("sounds").join(format!("{name}_1"));
+            run(&pkg_path, None, &out_base, false, false).unwrap();
+
+            let expected_path = out_base.with_extension(expected_ext);
+            assert!(
+                expected_path.is_file(),
+                "expected {} to exist for {fmt}",
+                expected_path.display()
+            );
+            if *expected_ext != "ogg" {
+                assert!(
+                    !out_base.with_extension("ogg").exists(),
+                    "{fmt} must never be written with .ogg extension"
+                );
+            }
+        }
+    }
+
+    fn build_planar_ue_ms_adpcm_riff(sample_rate: u32) -> Vec<u8> {
+        let block_size = 512usize;
+        let samples_per_block = (block_size - 7) * 2 + 2; // 1012
+        let mut blk0 = vec![0u8; block_size];
+        blk0[1..3].copy_from_slice(&230i16.to_le_bytes());
+        blk0[3..5].copy_from_slice(&100i16.to_le_bytes());
+        blk0[5..7].copy_from_slice(&50i16.to_le_bytes());
+        let mut blk1 = vec![0u8; block_size];
+        blk1[1..3].copy_from_slice(&230i16.to_le_bytes());
+        blk1[3..5].copy_from_slice(&(-100i16).to_le_bytes());
+        blk1[5..7].copy_from_slice(&(-50i16).to_le_bytes());
+        let mut data_chunk = Vec::with_capacity(block_size * 2);
+        data_chunk.extend_from_slice(&blk0);
+        data_chunk.extend_from_slice(&blk1);
+
+        let mut fmt = Vec::with_capacity(54);
+        fmt.extend_from_slice(&0x0002u16.to_le_bytes());
+        fmt.extend_from_slice(&2u16.to_le_bytes());
+        fmt.extend_from_slice(&sample_rate.to_le_bytes());
+        fmt.extend_from_slice(&sample_rate.to_le_bytes());
+        fmt.extend_from_slice(&(block_size as u16).to_le_bytes());
+        fmt.extend_from_slice(&4u16.to_le_bytes());
+        fmt.extend_from_slice(&36u16.to_le_bytes());
+        fmt.extend_from_slice(&(samples_per_block as u16).to_le_bytes());
+        fmt.extend_from_slice(&7u16.to_le_bytes());
+        for c in [
+            256i16, 0, 512, -256, 0, 0, 192, 64, 240, 0, 460, -208, 392, -232,
+        ] {
+            fmt.extend_from_slice(&c.to_le_bytes());
+        }
+        fmt.extend_from_slice(&(samples_per_block as u32).to_le_bytes());
+
+        let riff_len = 4 + 8 + fmt.len() + 8 + data_chunk.len();
+        let mut out = Vec::with_capacity(8 + riff_len);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(riff_len as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&(fmt.len() as u32).to_le_bytes());
+        out.extend_from_slice(&fmt);
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data_chunk.len() as u32).to_le_bytes());
+        out.extend_from_slice(&data_chunk);
+        out
+    }
+
+    #[test]
+    fn non_pcm_wav_and_planar_adpcm_decode_without_wav_flag_and_reject_oodle() {
+        let tmp = TempWorkDir::new("unrealizer-export-sound-adpcm").unwrap();
+
+        // 1. UE5 planar MS-ADPCM RIFF WAV inside a SoundWave exported with wav=false -> decoded PCM WAV.
+        let planar_riff = build_planar_ue_ms_adpcm_riff(22_050);
+        let pkg_path = tmp.path().join("PlanarAdpcm.uasset");
+        std::fs::write(
+            &pkg_path,
+            build_ue5_soundwave_uasset("PlanarAdpcm", "ADPCM", &planar_riff),
+        )
+        .unwrap();
+        let out_default = tmp.path().join("out_default");
+        run(&pkg_path, None, &out_default, false, false).unwrap();
+        let bytes_default = std::fs::read(out_default.with_extension("wav")).unwrap();
+        let info_default = audio::parse_wav(&bytes_default).unwrap();
+        assert_eq!(
+            (
+                info_default.format_tag,
+                info_default.channels,
+                info_default.sample_rate
+            ),
+            (1, 2, 22_050)
+        );
+
+        let out_wav = tmp.path().join("out_flag.wav");
+        run(&pkg_path, None, &out_wav, false, true).unwrap();
+        let bytes_wav = std::fs::read(&out_wav).unwrap();
+        assert_eq!(bytes_default, bytes_wav);
+
+        // 2. Standard MS IMA ADPCM (0x0011) WAV decodes to PCM even with wav=false.
+        let mut ima = Vec::new();
+        let mut fmt_ima = Vec::new();
+        fmt_ima.extend_from_slice(&0x0011u16.to_le_bytes());
+        fmt_ima.extend_from_slice(&1u16.to_le_bytes());
+        fmt_ima.extend_from_slice(&16_000u32.to_le_bytes());
+        fmt_ima.extend_from_slice(&8_000u32.to_le_bytes());
+        fmt_ima.extend_from_slice(&8u16.to_le_bytes());
+        fmt_ima.extend_from_slice(&4u16.to_le_bytes());
+        let blk_ima = [0x00u8, 0x01, 0x10, 0x00, 0x12, 0x34, 0x56, 0x78];
+        let riff_len = 4 + 8 + fmt_ima.len() + 8 + blk_ima.len();
+        ima.extend_from_slice(b"RIFF");
+        ima.extend_from_slice(&(riff_len as u32).to_le_bytes());
+        ima.extend_from_slice(b"WAVEfmt ");
+        ima.extend_from_slice(&(fmt_ima.len() as u32).to_le_bytes());
+        ima.extend_from_slice(&fmt_ima);
+        ima.extend_from_slice(b"data");
+        ima.extend_from_slice(&(blk_ima.len() as u32).to_le_bytes());
+        ima.extend_from_slice(&blk_ima);
+        let ima_pkg = tmp.path().join("Ima.uasset");
+        std::fs::write(&ima_pkg, build_ue5_soundwave_uasset("ImaSnd", "WAV", &ima)).unwrap();
+        let out_ima = tmp.path().join("ima_default");
+        run(&ima_pkg, None, &out_ima, false, false).unwrap();
+        let ima_written = std::fs::read(out_ima.with_extension("wav")).unwrap();
+        assert_eq!(audio::parse_wav(&ima_written).unwrap().format_tag, 1);
+
+        // 3. Oodle Wave (0xFFFF) WAV must NOT silently pass through with wav=false.
+        let mut oodle = write_pcm_wav(1, 44_100, 16, &[0, 0, 1, 0]);
+        oodle[20..22].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        let oodle_sound = IrSound::new("OodleSnd", "SoundWave", oodle);
+        let oodle_dest = tmp.path().join("oodle.wav");
+        assert!(write_sound(&oodle_sound, &oodle_dest, false).is_err());
+        assert!(!oodle_dest.exists());
     }
 }

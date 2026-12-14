@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Cooked UE4/UE5 `USkeleton` reader (`FReferenceSkeleton`).
 
-use super::props::{skip_object_guid, Ctx};
+use super::props::{skip_class_serialization_control, skip_object_guid, Ctx};
 use super::skeletal_mesh::read_ref_skeleton_into;
 use crate::binary::BinaryReader;
 use crate::error::{ParseError, Result};
@@ -33,6 +33,7 @@ pub fn read_skeleton(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Result
     let mut r = BinaryReader::new(&data[..export_end as usize]);
     r.seek(off);
 
+    skip_class_serialization_control(&mut r, &ctx)?;
     let _props = ctx.read_object_props(&mut r, "Skeleton")?;
     skip_object_guid(&mut r)?;
 
@@ -192,5 +193,39 @@ mod tests {
         write_fname(&mut trunc, 1);
         trunc.extend_from_slice(&(-1i32).to_le_bytes());
         assert!(read_skeleton(&pkg, &pkg.exports[0], &trunc).is_err());
+    }
+
+    #[test]
+    fn reads_ue54_uncooked_skeleton_with_class_serialization_control() {
+        let mut pkg = dummy_skel_pkg(&["None", "Root"], 522);
+        pkg.header.generation = EngineGeneration::Ue5;
+        pkg.header.legacy_file_version = -9;
+        pkg.header.file_version_ue5 = 1018;
+        pkg.header.package_flags = 0; // uncooked
+
+        let mut data = Vec::new();
+        data.push(0x02); // EClassSerializationControlExtension with overridable bit
+        data.push(0x00); // EOverriddenPropertyOperation
+        write_fname(&mut data, 0); // None (empty props)
+        data.extend_from_slice(&0i32.to_le_bytes()); // ObjectGuid absent
+
+        // FReferenceSkeleton: 1 bone with ExportName + LWC f64 FTransform
+        data.extend_from_slice(&1i32.to_le_bytes());
+        write_fname(&mut data, 1);
+        data.extend_from_slice(&(-1i32).to_le_bytes());
+        let mut bw = crate::binary::BinaryWriter::new();
+        crate::package::primitives::write_fstring_fixed(&mut bw, "Root");
+        data.extend_from_slice(&bw.into_bytes());
+
+        data.extend_from_slice(&1i32.to_le_bytes());
+        for v in [0.0f64, 0.0, 0.0, 1.0, 1.0, 2.0, 3.0, 1.0, 1.0, 1.0] {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        data.extend_from_slice(&0i32.to_le_bytes()); // FinalNameToIndexMap
+
+        let skel = read_skeleton(&pkg, &pkg.exports[0], &data).unwrap();
+        assert_eq!(skel.bone_count(), 1);
+        assert_eq!(skel.bones[0].name, "Root");
+        assert_eq!(skel.bones[0].bind_translation, [1.0, 2.0, 3.0]);
     }
 }

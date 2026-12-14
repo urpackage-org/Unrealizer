@@ -52,6 +52,46 @@ pub fn run(
         })?;
         return write_mip(&texture, output, mip);
     }
+    if sniff_header(package_path, 4).is_some_and(|h| assets::ue2::xpr::is_xpr1(&h)) {
+        let data = std::fs::read(package_path)
+            .with_context(|| format!("failed to read {}", package_path.display()))?;
+        let textures = assets::ue2::xpr::read_xpr_textures(&data).with_context(|| {
+            format!(
+                "failed to decode XPR1 textures from {}",
+                package_path.display()
+            )
+        })?;
+        if textures.is_empty() {
+            bail!("no textures found in {}", package_path.display());
+        }
+        if !all {
+            let chosen = if let Some(target) = object {
+                textures
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(target))
+                    .map(|(_, t)| t)
+                    .ok_or_else(|| {
+                        anyhow!("texture `{target}` not found in {}", package_path.display())
+                    })?
+            } else {
+                &textures[0].1
+            };
+            return write_mip(chosen, output, mip);
+        }
+        std::fs::create_dir_all(output)
+            .with_context(|| format!("failed to create {}", output.display()))?;
+        let mut used_names = std::collections::HashSet::new();
+        for (index, (name, tex)) in textures.iter().enumerate() {
+            let stem = unique_stem(name, index, &mut used_names);
+            write_mip(tex, &output.join(format!("{stem}.png")), mip)?;
+        }
+        println!(
+            "Exported {} texture(s) to {}",
+            textures.len(),
+            output.display()
+        );
+        return Ok(());
+    }
     if assets::ue1::unreal_resource::is_unreal_resource_path(package_path) {
         // 1995 "Unreal Resource" file: 8-bit textures on the demo's one palette.
         let textures = assets::ue1::unreal_resource::load_resource_textures(

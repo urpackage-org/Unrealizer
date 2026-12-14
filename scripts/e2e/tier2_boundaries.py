@@ -1000,7 +1000,7 @@ def _t2_e2e14_05(ctx: RunContext) -> CaseResult:
     mcp_dir = ctx.case_dir(case.case_id) / "mcp"
     resps, _ = run_mcp_session(
         ctx.cli,
-        [{"id": 1, "method": "tools/call", "params": {"name": "unrealizer_weapon_info", "arguments": {"package": str(kw)}}}],
+        [{"id": 1, "method": "tools/call", "params": {"name": "unrealizer_weapon_info", "arguments": {"package": str(kw), "asset": "HandsLauren"}}}],
         mcp_dir,
     )
     resp = resps[0]

@@ -678,11 +678,25 @@ pub fn load_map(
             .or_insert_with(|| class_defaults(pkg, data, class, search))
             .clone()
     })?;
+    Ok(resolve_map(source, pkg, data, level, search))
+}
+
+fn resolve_map(
+    source: &str,
+    pkg: &Package,
+    data: &[u8],
+    level: IrLevel,
+    search: &mut PackageSearch,
+) -> MapClosure {
     let mut report = FidelityReport::new(crate::ir::closure::redact_home_path(source), "gltf");
     let mut slots = SlotTable::default();
 
     let world = build_world(&level.bsp, pkg, data, search, &mut slots, &mut report);
-    let terrains = build_terrains(pkg, data, search, &mut slots, &mut report);
+    let terrains = if data.is_empty() {
+        Vec::new()
+    } else {
+        build_terrains(pkg, data, search, &mut slots, &mut report)
+    };
 
     let mut placed_meshes = Vec::new();
     let mut mesh_index: HashMap<(Option<String>, i32, ActorSkins), Option<usize>> = HashMap::new();
@@ -758,7 +772,7 @@ pub fn load_map(
     report.defaulted("roughness 0.8");
     report.defaulted("metallic 0.0");
 
-    Ok(MapClosure {
+    MapClosure {
         level,
         world,
         terrains,
@@ -769,12 +783,12 @@ pub fn load_map(
         texture_animations: slots.animations,
         texture_status: slots.status,
         report,
-    })
+    }
 }
 
 /// Load a console linear-load map stream (UT99 PS2 `.lin`, UT99 Dreamcast
 /// `*_DC.DAT`, or UC1 Xbox `.lin`): decodes its world BSP and resolves
-/// imported textures via `search`.
+/// imported textures and any recovered Dreamcast actors via `search`.
 pub fn load_linear_map(
     source: &str,
     data: &[u8],
@@ -784,29 +798,17 @@ pub fn load_linear_map(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Map");
-    let (pkg, level) = crate::assets::linear::read_linear_level(data, stem)?;
-    let mut report = FidelityReport::new(crate::ir::closure::redact_home_path(source), "gltf");
-    let mut slots = SlotTable::default();
-    let world = build_world(&level.bsp, &pkg, &[], search, &mut slots, &mut report);
-    report.preserve(format!(
-        "{} BSP polygons (linear-load stream; placed actors omitted)",
-        level.bsp.len()
-    ));
-    report.defaulted("roughness 0.8");
-    report.defaulted("metallic 0.0");
-
-    Ok(MapClosure {
-        level,
-        world,
-        terrains: Vec::new(),
-        placed_meshes: Vec::new(),
-        actors: Vec::new(),
-        materials: slots.materials,
-        textures: slots.textures,
-        texture_animations: slots.animations,
-        texture_status: slots.status,
-        report,
-    })
+    // Package 0's offsets address its virtual file, so pass no local export
+    // bytes to the package resolver. Imported meshes use companion packages.
+    let mut class_memo: HashMap<ObjectRef, level::ClassDefaults> = HashMap::new();
+    let (pkg, level) =
+        crate::assets::linear::read_linear_level_with_defaults(data, stem, &mut |pkg, class| {
+            class_memo
+                .entry(class)
+                .or_insert_with(|| class_defaults(pkg, &[], class, search))
+                .clone()
+        })?;
+    Ok(resolve_map(source, &pkg, &[], level, search))
 }
 
 #[derive(Default)]

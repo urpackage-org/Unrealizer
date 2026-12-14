@@ -491,6 +491,24 @@ says how it was verified. Newest first inside each section.
   `WaveTexture` and friends (e.g. `BotPack.top3`) are generated at runtime;
   they stay unresolved in `map.json`.
 
+## UC2 Xbox XPR1 and static meshes
+
+- The December 9 prototype's v150/licensee-1 `S_LI_Architecture.usx` has
+  inline packed vertices, float UVs and 16-bit strip indices. The first
+  mesh has 1,450 vertices and 860 nondegenerate triangles, and unpacking
+  its signed shorts using the stored scale and offset matches its bounds.
+- The Avaris v151 Xbox packages can store vertex and UV arrays in
+  `*_uma.xpr` and per-section indices in `*_pb.xpr`. The
+  `FlakCannon3rdP` export in `S_Weapons.usx` references 883 vertices
+  and UVs in `Natives_uma.xpr` and a 1,272-index strip in
+  `Natives_pb.xpr`. The section's declared index range matches the
+  decoded push buffer.
+- XPR1 directory offsets are relative to the end of the 12-byte file
+  header. Bulk offsets are relative to the data block.
+  `FlakCannon_a_uma.xpr` contains a single animation array named
+  `FlakCannon_anim`. Texture resources are present in `Natives.xpr`,
+  including `FX_MuzzleFlash_FlakCannon_01`.
+
 ## UE2 maps (`.ut2`)
 
 - **`ULevel` header is the same as UE1** up to the `Model` ref (actors
@@ -566,6 +584,7 @@ says how it was verified. Newest first inside each section.
 - **Console Linear-Load Maps (UT99 PS2 `.lin`, UT99 Dreamcast `*_DC.DAT`, UC1 Xbox `.lin`, 2026-12-01)**:
   - Package 0 inside linear-load streams stores its Name, Import, and Export tables sequentially right after the summary header (`Package::parse_sequential`), while export `serial_offset` values remain PC-side offsets unusable inside the stream.
   - World `UModel` BSP starts with `None` + 41 zero bytes (`FBox` + `FSphere`) followed by `Vectors`, `Points`, `Nodes`, `Surfs`, and `Verts`.
+  - Dreamcast `DM_AGONY_DC.DAT` records actor property lists after the world BSP. Idle state frames repeat the class reference and have an all-enabled probe mask. Matching the class and serialized size against Package 0 and checking the actor's `Level` reference recovers placements. Ambiguous export names use class-and-offset labels. Pickup meshes and class defaults can come from the companion `BOTPACK.U`. Stream-local mesh bodies and mover brush geometry require further offset recovery.
   - In UT99 PS2 `.lin`, lazy dependency preloads (e.g. `Fire.WetTexture` / `hubeffects`) inject dependency package/class data mid-`FBspSurf` immediately after `Texture` (`ObjectRef`), occasionally on the very last surface (`dom-osiris.lin` surf 209/210). Resyncing requires checking either subsequent surfaces (`min(6, remaining)`) or, when `< 6` remain, matching the immediately following `Verts` header with `nvt >= max_vp` computed from `Nodes`. Verified **54/54** UT99 PS2 `.lin` maps (`dm-deck16.lin` = 4,531 tris / 28/28 textures, `dm-hood.lin` = 2,343 tris / 20/20 textures).
   - **UC1 `.lin` files** frame chunks as `[u32 raw_size][u32 comp_size][zlib 0x78 ...]`, store `u16`-length names (`uses_uc1_names()`), and follow UE2 `FBspNode`/`FBspSurf` layouts (`TexPanner`/`Cubemap` material refs included). Verified **32/32** playable UC1 `.lin` maps (`BR-*`, `CTF-*`, `DM-*`, `DOM-*`).
 - **Unreal II Golem (`.gem` / `LGEM`), 2026-12-01**:

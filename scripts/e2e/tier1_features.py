@@ -1370,7 +1370,7 @@ def _t1_e2e14_04(ctx: RunContext) -> CaseResult:
     kw = _need_asset(ctx, case, "nas_uc2_k_weapons")
     if isinstance(kw, CaseResult):
         return kw
-    r = run_cli(ctx.cli, ["--json", "weapon-info", str(kw)])
+    r = run_cli(ctx.cli, ["--json", "weapon-info", str(kw), "--asset", "HandsLauren"])
     if r.returncode != 0:
         return case.make_result("FAIL", f"rc={r.returncode}: {r.stderr.strip()}")
     data = json.loads(r.stdout)

@@ -181,7 +181,7 @@ def discover_real_assets() -> dict[str, Path]:
         "nas_uc2_xbox_usx": proto / "uc2-2004-12-09/fs/XboxStaticMeshes/S_LI_Architecture.usx",
         "nas_uc2_xbox_xwb": proto / "uc2-2004-12-09/fs/Sounds/A_Weapon.xwb",
         "nas_uc2_avaris_dir": unpacked / "05-unreal-championship-2/datadungeon-unreal_championship_2_2005/source/unknown_complete/avaris/Avaris.part01_nested/UC2004",
-        "nas_uc2_avaris_flak_xpr": unpacked / "05-unreal-championship-2/datadungeon-unreal_championship_2_2005/source/unknown_complete/avaris/Avaris.part01_nested/UC2004/XboxTextures/FlakCannon_a_uma.xpr",
+        "nas_uc2_avaris_flak_xpr": unpacked / "05-unreal-championship-2/datadungeon-unreal_championship_2_2005/source/unknown_complete/avaris/Avaris.part01_nested/UC2004/XboxTextures/Natives.xpr",
         "nas_uc2_k_weapons": UC2_ROOT / "Animations/K_Weapons.ukx",
         # NAS UE3 / UDK
         "nas_udk_v805": unpacked / "11-engine-source-and-udk/ia-udkbeta-2011/UDKBeta2011/UDKInstall-2011-01-BETA/UDKGame/Content/Characters/CH_LIAM_Cathode.upk",

@@ -12,13 +12,16 @@
 //! inside `Surfs` for mid-stream `Fire.WetTexture` / dependency loads).
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 
 use flate2::read::ZlibDecoder;
 
-use crate::assets::common::export_class_name;
-use crate::assets::level::{assemble_bsp_polys, BspNode, BspSurf};
+use crate::assets::common::{export_class_name, read_property_list_ue12, PkgReader, RF_HAS_STACK};
+use crate::assets::level::{
+    assemble_bsp_polys, read_actor_with_light, BspNode, BspSurf, ClassDefaults,
+};
 use crate::binary::BinaryReader;
 use crate::error::{ParseError, Result};
 use crate::ir::IrLevel;
@@ -220,6 +223,14 @@ pub fn has_linear_level(path: &Path) -> bool {
 /// Reads the world BSP `UModel` from a linear-load stream (UT99 PS2 `.lin`,
 /// UT99 Dreamcast `*_DC.DAT`, or UC1 Xbox `.lin`).
 pub fn read_linear_level(data: &[u8], fallback_name: &str) -> Result<(Package, IrLevel)> {
+    read_linear_level_with_defaults(data, fallback_name, &mut |_, _| Vec::new())
+}
+
+pub(crate) fn read_linear_level_with_defaults(
+    data: &[u8],
+    fallback_name: &str,
+    defaults: &mut dyn FnMut(&Package, ObjectRef) -> ClassDefaults,
+) -> Result<(Package, IrLevel)> {
     let stream = decompress_linear(data)?;
     let (pkg, body_start) = parse_linear_package0(&stream)?;
 
@@ -260,15 +271,17 @@ pub fn read_linear_level(data: &[u8], fallback_name: &str) -> Result<(Package, I
         if candidates > MAX_MODEL_CANDIDATES {
             break;
         }
-        if let Some(bsp) = try_parse_umodel(&stream, model_off, &pkg) {
-            return Ok((
-                pkg,
-                IrLevel {
-                    name: level_name,
-                    bsp,
-                    ..Default::default()
-                },
-            ));
+        if let Some((bsp, verts_end)) = try_parse_umodel(&stream, model_off, &pkg) {
+            let mut level = IrLevel {
+                name: level_name,
+                bsp,
+                ..Default::default()
+            };
+            // Dreamcast v69 map recordings start directly with Package 0.
+            if pkg.header.version == 69 && data.starts_with(&PACKAGE_FILE_TAG.to_le_bytes()) {
+                read_dreamcast_actors(&stream[verts_end..], &pkg, &mut level, defaults);
+            }
+            return Ok((pkg, level));
         }
         pos = match_at + 1;
     }
@@ -277,6 +290,130 @@ pub fn read_linear_level(data: &[u8], fallback_name: &str) -> Result<(Package, I
         body_start,
         "could not locate world UModel BSP data in linear-load stream",
     ))
+}
+
+fn read_dreamcast_actors(
+    stream: &[u8],
+    pkg: &Package,
+    level: &mut IrLevel,
+    defaults: &mut dyn FnMut(&Package, ObjectRef) -> ClassDefaults,
+) {
+    let Some(level_info) = pkg
+        .exports
+        .iter()
+        .position(|e| export_class_name(pkg, e) == "LevelInfo")
+        .map(|i| ObjectRef::Export(i as u32))
+    else {
+        return;
+    };
+    let mut exports = HashMap::new();
+    for export in &pkg.exports {
+        if export.flags & RF_HAS_STACK == 0
+            || !export.outer.is_null()
+            || export.class.is_null()
+            || export_class_name(pkg, export) == "Brush"
+        {
+            continue;
+        }
+        let Ok(size) = usize::try_from(export.serial_size) else {
+            continue;
+        };
+        // The map's virtual export offsets are unusable. A repeated class and
+        // size identifies the type but cannot identify the original name.
+        exports
+            .entry(export.class)
+            .or_insert_with(HashMap::new)
+            .entry(size)
+            .and_modify(|entry: &mut (_, usize)| {
+                entry.0 = None;
+                entry.1 += 1;
+            })
+            .or_insert((Some(export), 1));
+    }
+    let mut candidates = Vec::new();
+    let mut counts = HashMap::new();
+    let mut r = BinaryReader::new(stream);
+    // Recorded actor bodies have idle state frames with identical Node and
+    // StateNode class references followed by the all-enabled probe mask.
+    for (mask, _) in stream
+        .windows(8)
+        .enumerate()
+        .filter(|(_, bytes)| *bytes == [0xff; 8])
+    {
+        // Package object references use at most five compact-index bytes.
+        for len in 1..=5 {
+            let Some(start) = mask.checked_sub(2 * len) else {
+                break;
+            };
+            if stream[start..start + len] != stream[start + len..mask] {
+                continue;
+            }
+            r.seek(start as u64);
+            let Ok(raw_class) = read_compact_index(&mut r) else {
+                continue;
+            };
+            let class = ObjectRef::from_raw(raw_class);
+            if r.position() as usize != start + len {
+                continue;
+            }
+            let Some(sizes) = exports.get(&class) else {
+                continue;
+            };
+            // Probe mask, latent action, and idle code offset (-1).
+            let props_start = mask + 13;
+            if stream.get(props_start - 1) != Some(&0x81) {
+                continue;
+            }
+            let max_size = sizes.keys().copied().max().unwrap_or(0);
+            let end = start.saturating_add(max_size).min(stream.len());
+            let Some(bytes) = stream.get(props_start..end) else {
+                continue;
+            };
+            let mut props_reader = PkgReader::new(bytes, pkg);
+            let Ok(props) = read_property_list_ue12(&mut props_reader, pkg) else {
+                continue;
+            };
+            let size = props_start - start + props_reader.pos() as usize;
+            let key = (class, size);
+            if sizes.contains_key(&size)
+                && props
+                    .iter()
+                    .any(|p| p.name == "Level" && p.as_object() == Some(level_info))
+            {
+                candidates.push((start, key));
+                *counts.entry(key).or_insert(0) += 1;
+            }
+        }
+    }
+    for (start, key @ (class, size)) in candidates {
+        let (original, expected) = exports[&class][&size];
+        if counts[&key] > expected {
+            continue;
+        }
+        // An ambiguous match still has a verified class and transform.
+        let mut export = original
+            .cloned()
+            .unwrap_or_else(|| crate::package::ExportEntry {
+                class,
+                super_field: ObjectRef::Null,
+                archetype: ObjectRef::Null,
+                outer: ObjectRef::Null,
+                object_name: format!(
+                    "{}_{start:X}",
+                    crate::assets::common::object_name(pkg, class)
+                ),
+                flags: RF_HAS_STACK,
+                serial_size: size as i64,
+                serial_offset: 0,
+            });
+        export.serial_offset = start as i64;
+        if let Ok((actor, light)) =
+            read_actor_with_light(pkg, &export, stream, defaults(pkg, class))
+        {
+            level.actors.push(actor);
+            level.lights.extend(light);
+        }
+    }
 }
 
 fn find_next(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -512,7 +649,7 @@ fn try_parse_umodel(
     stream: &[u8],
     model_off: usize,
     pkg: &Package,
-) -> Option<Vec<crate::ir::IrBspPoly>> {
+) -> Option<(Vec<crate::ir::IrBspPoly>, usize)> {
     let mut r = BinaryReader::new(stream);
     r.seek(model_off as u64);
     r.skip(41).ok()?; // FBox (25) + FSphere (16)
@@ -655,7 +792,8 @@ fn try_parse_umodel(
         return None;
     }
 
-    assemble_bsp_polys(&vectors, &points, &nodes, &surfs, &vert_points).ok()
+    let bsp = assemble_bsp_polys(&vectors, &points, &nodes, &surfs, &vert_points).ok()?;
+    Some((bsp, r.position() as usize))
 }
 
 #[cfg(test)]
@@ -723,6 +861,46 @@ mod tests {
         }
 
         out
+    }
+
+    #[test]
+    fn recovers_dreamcast_actor_from_recorded_body() {
+        let (mut pkg, _) =
+            Package::parse_sequential(&build_seq_package(69, 0, false, true)).unwrap();
+        pkg.imports[0].object_name = "LevelInfo".into();
+        pkg.imports[1].object_name = "Pickup".into();
+        for name in ["Location", "Vector", "Mesh"] {
+            pkg.names.push(crate::package::NameTableEntry {
+                name: name.into(),
+                ..Default::default()
+            });
+        }
+        let mut body = vec![0x82, 0x82];
+        body.extend([0xff; 8]);
+        body.extend([0; 4]);
+        body.extend([0x81, 2, 5, 1, 5, 0x3a, 6]); // Idle frame, Level, Location(Vector).
+        for axis in [100f32, 200.0, -50.0] {
+            body.extend(axis.to_le_bytes());
+        }
+        body.extend([7, 5, 0x82, 0]); // Mesh reference, None.
+        pkg.exports.push(crate::package::ExportEntry {
+            class: ObjectRef::Import(1),
+            super_field: ObjectRef::Null,
+            archetype: ObjectRef::Null,
+            outer: ObjectRef::Null,
+            object_name: "Pickup0".into(),
+            flags: RF_HAS_STACK,
+            serial_size: body.len() as i64,
+            serial_offset: 12345,
+        });
+        let mut stream = vec![0xff; 16];
+        stream.extend(&body);
+        let mut level = IrLevel::default();
+        read_dreamcast_actors(&stream, &pkg, &mut level, &mut |_, _| Vec::new());
+        assert_eq!(level.actors.len(), 1);
+        assert_eq!(level.actors[0].name, "Pickup0");
+        assert_eq!(level.actors[0].location, [100.0, 200.0, -50.0]);
+        assert_eq!(level.actors[0].mesh, Some(ObjectRef::Import(1)));
     }
 
     fn append_test_umodel(out: &mut Vec<u8>, ue2: bool, mid_inject: bool, last_inject: bool) {

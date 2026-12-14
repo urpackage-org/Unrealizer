@@ -250,9 +250,9 @@ pub static CATALOG: &[TitleInfo] = &[
         support: &[
             s(Characters, Works, "BOTPACK.U LodMeshes use Secret Level's triangle strips + bit-15 delta vertex stream; convert to glTF"),
             s(Weapons, Works, "same stripped/compressed LodMesh format in BOTPACK.U"),
-            s(Maps, Partial, "standalone .UNR maps (DM_BARRICADE_DC, DOM_HOOD_DC) and *_DC.DAT linear-load stream world BSP convert to glTF (placed actors inside .DAT omitted)"),
+            s(Maps, Partial, "standalone .UNR maps and *_DC.DAT world BSP convert to glTF; .DAT actor meshes resolve from companion packages such as BOTPACK.U when their placements are recovered"),
             s(StaticMeshes, No, "UE1 has no static meshes"),
-            s(Textures, Partial, ".UTX mipmaps wrap Sega PowerVR PVRT (VQ/small VQ/Twiddled/Rectangle ARGB1555/RGB565/ARGB4444); palette/YUV are not implemented"),
+            s(Textures, Partial, "Sega PowerVR PVRT supports VQ and small VQ, twiddled and rectangular RGB/YUV422, and inline PAL4/PAL8 palettes"),
             s(Sounds, Works, ".U sounds (1-ch RIFF/WAVE Yamaha AICA ADPCM) and standalone VOICE*/*.ADX export to 16-bit PCM WAV"),
         ],
         quirks: &[

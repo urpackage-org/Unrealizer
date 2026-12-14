@@ -35,14 +35,20 @@ pub enum ExportPreset {
     Draft720,
     Hd1080p30,
     Hd1080p60,
+    Vertical9x16,
+    Portrait4x5,
+    Square1x1,
     Uhd4k30,
 }
 
 impl ExportPreset {
-    const ALL: [ExportPreset; 4] = [
+    const ALL: [ExportPreset; 7] = [
         ExportPreset::Draft720,
         ExportPreset::Hd1080p30,
         ExportPreset::Hd1080p60,
+        ExportPreset::Vertical9x16,
+        ExportPreset::Portrait4x5,
+        ExportPreset::Square1x1,
         ExportPreset::Uhd4k30,
     ];
     fn label(self) -> &'static str {
@@ -50,6 +56,9 @@ impl ExportPreset {
             ExportPreset::Draft720 => "Draft 720p 30",
             ExportPreset::Hd1080p30 => "YouTube 1080p 30",
             ExportPreset::Hd1080p60 => "YouTube 1080p 60",
+            ExportPreset::Vertical9x16 => "Vertical 9:16 (1080×1920 30)",
+            ExportPreset::Portrait4x5 => "Portrait 4:5 (1080×1350 30)",
+            ExportPreset::Square1x1 => "Square 1:1 (1080×1080 30)",
             ExportPreset::Uhd4k30 => "Master 4K 30",
         }
     }
@@ -59,6 +68,9 @@ impl ExportPreset {
             ExportPreset::Draft720 => (1280, 720, 30.0, 1, true),
             ExportPreset::Hd1080p30 => (1920, 1080, 30.0, 2, false),
             ExportPreset::Hd1080p60 => (1920, 1080, 60.0, 2, false),
+            ExportPreset::Vertical9x16 => (1080, 1920, 30.0, 2, false),
+            ExportPreset::Portrait4x5 => (1080, 1350, 30.0, 2, false),
+            ExportPreset::Square1x1 => (1080, 1080, 30.0, 2, false),
             ExportPreset::Uhd4k30 => (3840, 2160, 30.0, 1, false),
         }
     }

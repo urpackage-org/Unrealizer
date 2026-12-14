@@ -57,6 +57,9 @@ pub struct Movie {
     /// Colour over the frame: 0 clear, 1 solid.
     pub fade: Vec<FadeKey>,
     pub titles: Vec<Title>,
+    /// Persistent image/logo/text overlays drawn on every frame (same format as Photo mode).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlays: Vec<crate::photo::Overlay>,
     /// Background music, mixed under everything else.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub music: Option<Music>,
@@ -89,6 +92,7 @@ impl Default for Movie {
             cuts: Vec::new(),
             fade: Vec::new(),
             titles: Vec::new(),
+            overlays: Vec::new(),
             music: None,
             sounds: Vec::new(),
             footstep: None,
@@ -577,8 +581,16 @@ impl Movie {
                 m.version
             );
         }
-        // Relative paths are relative to the movie file.
-        let base = path.parent().unwrap_or(Path::new(""));
+        // Relative paths are relative to the movie file; anchor against an
+        // absolute base directory so load -> save -> reload never doubles prefixes.
+        let raw_base = path.parent().unwrap_or(Path::new(""));
+        let base = if raw_base.is_relative() {
+            std::env::current_dir()
+                .map(|d| d.join(raw_base))
+                .unwrap_or_else(|_| raw_base.to_path_buf())
+        } else {
+            raw_base.to_path_buf()
+        };
         let fix = |p: &mut PathBuf| {
             if p.is_relative() && !p.as_os_str().is_empty() {
                 *p = base.join(&*p);
@@ -606,6 +618,19 @@ impl Movie {
         }
         if let Some(f) = m.footstep.as_mut() {
             fix(&mut f.file);
+        }
+        let fix_overlays = |overlays: &mut [photo::Overlay]| {
+            for ov in overlays {
+                match ov {
+                    photo::Overlay::Logo { path, .. } => fix(path),
+                    photo::Overlay::Text { font: Some(p), .. } => fix(p),
+                    photo::Overlay::Text { font: None, .. } => {}
+                }
+            }
+        };
+        fix_overlays(&mut m.overlays);
+        if let Some(p) = m.photo.as_mut() {
+            fix_overlays(&mut p.overlays);
         }
         m.normalize();
         Ok(m)
@@ -729,7 +754,7 @@ impl Movie {
         s.height = self.height;
         s.supersample = self.supersample;
         s.map = None;
-        s.overlays.clear();
+        s.overlays.extend(self.overlays.iter().cloned());
         Ok(s)
     }
 }
@@ -1170,5 +1195,74 @@ mod tests {
         let text = serde_json::to_string(&m).unwrap();
         let back: Movie = serde_json::from_str(&text).unwrap();
         assert_eq!(m, back);
+    }
+
+    #[test]
+    fn photo_settings_preserves_and_merges_overlays() {
+        let photo_logo = photo::Overlay::Logo {
+            path: PathBuf::from("photo-logo.png"),
+            anchor: Anchor::BottomLeft,
+            size: 0.1,
+            opacity: 0.8,
+        };
+        let movie_logo = photo::Overlay::Logo {
+            path: PathBuf::from("movie-logo.png"),
+            anchor: Anchor::TopLeft,
+            size: 0.08,
+            opacity: 0.95,
+        };
+        let mut ps = PhotoSettings::default();
+        ps.overlays.push(photo_logo.clone());
+        let m = Movie {
+            width: 1080,
+            height: 1920,
+            photo: Some(ps),
+            overlays: vec![movie_logo.clone()],
+            ..Default::default()
+        };
+        let resolved = m.photo_settings().unwrap();
+        assert_eq!(resolved.width, 1080);
+        assert_eq!(resolved.height, 1920);
+        assert_eq!(resolved.overlays, vec![photo_logo, movie_logo]);
+    }
+
+    #[test]
+    fn load_resolves_relative_overlay_paths() {
+        let dir = std::env::temp_dir().join(format!("unrealizer-movie-ov-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.movie.json");
+        let mut ps = PhotoSettings::default();
+        ps.overlays.push(photo::Overlay::Text {
+            text: "hi".into(),
+            anchor: Anchor::BottomLeft,
+            size: 0.05,
+            color: Rgb::hex(0xffffff),
+            shadow: true,
+            font: Some(PathBuf::from("fonts/custom.ttf")),
+        });
+        let m = Movie {
+            photo: Some(ps),
+            overlays: vec![photo::Overlay::Logo {
+                path: PathBuf::from("logos/brand.png"),
+                anchor: Anchor::TopLeft,
+                size: 0.08,
+                opacity: 1.0,
+            }],
+            ..Default::default()
+        };
+        m.save(&path).unwrap();
+        let loaded = Movie::load(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        match &loaded.overlays[0] {
+            photo::Overlay::Logo { path, .. } => assert_eq!(path, &dir.join("logos/brand.png")),
+            _ => panic!("expected logo overlay"),
+        }
+        match &loaded.photo.as_ref().unwrap().overlays[0] {
+            photo::Overlay::Text { font: Some(p), .. } => {
+                assert_eq!(p, &dir.join("fonts/custom.ttf"))
+            }
+            _ => panic!("expected text overlay with font"),
+        }
     }
 }

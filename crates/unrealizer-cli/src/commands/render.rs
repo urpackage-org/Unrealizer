@@ -32,6 +32,9 @@ pub struct RenderArgs {
     /// One-click look: showcase, cinematic, neon, sunset, noir, comic, vapor, retro
     #[arg(long)]
     pub style: Option<String>,
+    /// Named canvas preset (720p, 1080p, 1440p, 4k, vertical, portrait, square, card, banner)
+    #[arg(long)]
+    pub size: Option<String>,
     #[arg(long)]
     pub width: Option<u32>,
     #[arg(long)]
@@ -117,9 +120,18 @@ pub struct RenderArgs {
     /// Smaller line under the title
     #[arg(long)]
     pub subtitle: Option<String>,
-    /// Logo image (top right)
+    /// Logo image (default anchor: top-right)
     #[arg(long)]
     pub logo: Option<PathBuf>,
+    /// Logo placement: top-left, top, top-right, left, center, right, bottom-left, bottom, bottom-right
+    #[arg(long, default_value = "top-right")]
+    pub logo_anchor: String,
+    /// Logo height as a fraction of image height (default 0.12)
+    #[arg(long, default_value_t = 0.12)]
+    pub logo_size: f32,
+    /// Logo opacity 0..1 (default 1.0)
+    #[arg(long, default_value_t = 1.0)]
+    pub logo_opacity: f32,
     /// Write the final recipe here, to tweak and re-run
     #[arg(long)]
     pub save_recipe: Option<PathBuf>,
@@ -141,6 +153,12 @@ fn settings(args: &RenderArgs) -> anyhow::Result<PhotoSettings> {
     }
     if args.no_shadows {
         s.post.shadows = false;
+    }
+    if let Some(size) = &args.size {
+        let (w, h) = photo::parse_size_preset(size)
+            .ok_or_else(|| anyhow!("unknown size preset {size:?}; use {}", photo::SIZE_PRESETS))?;
+        s.width = w;
+        s.height = h;
     }
     if let Some(v) = args.width {
         s.width = v;
@@ -269,11 +287,27 @@ fn settings(args: &RenderArgs) -> anyhow::Result<PhotoSettings> {
         });
     }
     if let Some(path) = &args.logo {
+        if !args.logo_size.is_finite() {
+            anyhow::bail!("--logo-size must be a finite number");
+        }
+        if !args.logo_opacity.is_finite() {
+            anyhow::bail!("--logo-opacity must be a finite number");
+        }
+        let abs = std::fs::canonicalize(path).unwrap_or_else(|_| {
+            if path.is_relative() {
+                std::env::current_dir()
+                    .map(|d| d.join(path))
+                    .unwrap_or_else(|_| path.clone())
+            } else {
+                path.clone()
+            }
+        });
+        s.overlays.retain(|ov| !matches!(ov, Overlay::Logo { .. }));
         s.overlays.push(Overlay::Logo {
-            path: path.clone(),
-            anchor: Anchor::TopRight,
-            size: 0.12,
-            opacity: 1.0,
+            path: abs,
+            anchor: Anchor::parse(&args.logo_anchor)?,
+            size: args.logo_size.clamp(0.01, 1.0),
+            opacity: args.logo_opacity.clamp(0.0, 1.0),
         });
     }
     Ok(s)

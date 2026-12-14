@@ -1,5 +1,7 @@
 # The viewer
 
+> **In testing.** This works on the files we've tried, but it hasn't been confirmed perfect. Check the results before you rely on them, and please [report problems](https://github.com/urpackage-org/Unrealizer/issues).
+
 `unrealizer-viewer` is the main window. Its layout follows the Unreal Engine 5 editor, so if you've used UE5 it will feel familiar.
 
 ![The viewer with a character open](img/03-character-open.png)

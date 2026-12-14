@@ -3,12 +3,12 @@
 # Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 """Cut an Unrealizer release from start to finish, through the GitHub API.
 
-    python3 scripts/release.py run 0.3.6               # does every step, asks before each write
-    python3 scripts/release.py run 0.3.6 --dry-run     # shows the plan, changes nothing
-    python3 scripts/release.py run 0.3.6 --yes         # no questions
-    python3 scripts/release.py video 0.3.6 https://youtu.be/ID 3:17
+    python3 scripts/release.py run X.Y.Z               # does every step, asks before each write
+    python3 scripts/release.py run X.Y.Z --dry-run     # shows the plan, changes nothing
+    python3 scripts/release.py run X.Y.Z --yes         # no questions
+    python3 scripts/release.py video X.Y.Z https://youtu.be/ID 3:17
     python3 scripts/release.py check                   # version files agree (local checkout)
-    python3 scripts/release.py bump 0.3.6              # edit the local version files only
+    python3 scripts/release.py bump X.Y.Z              # edit the local version files only
     python3 scripts/release.py tidy-branches           # list (or --yes delete) merged branches
     python3 scripts/release.py changelog               # rebuild CHANGELOG.md from every release
 

@@ -1,5 +1,7 @@
 # Command line
 
+> **In testing.** This works on the files we've tried, but it hasn't been confirmed perfect. Check the results before you rely on them, and please [report problems](https://github.com/urpackage-org/Unrealizer/issues).
+
 `unrealizer` does every conversion from a terminal. Use it to convert a whole game in one go, to script jobs, or for the options the viewer doesn't show.
 
 ## Terminal basics for beginners

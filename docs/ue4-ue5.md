@@ -39,20 +39,19 @@ The GUI viewer (`unrealizer-viewer`) browses `.pak`/`.utoc` archives and loose `
 
 | Asset | Notes |
 |---|---|
-| Archives | `.pak` v1-v11 (AES, zlib/gzip/Oodle/zstd/LZ4), IoStore `.utoc/.ucas` with zen packages. `_P` patch paks override base archives using natural patch order. |
-| Static meshes | LOD0 to glTF/FBX (`read_static_mesh`), from inline data or `.ubulk`, with resolved material slots, PBR parameters, and diffuse/normal maps. |
-| Skeletal meshes | LOD0 with reference skeleton, skin weights, and resolved PBR materials/textures (UE4.0-4.12, 4.13-4.18, 4.19-4.23, and 4.24+ layouts), including UT4 hybrid (`4.16/4.15`). Uncooked (editor) pre-4.13 saves read too (checked on 4.12) (bone `ExportName`, chunk editor vertices and `RawPointIndices` are skipped; the render vertex buffer is still in the file). Supported in `convert`, `mix`, `print`, `render`, `viewer`, and Blender. |
-| Animations | Cooked `USkeleton` + `UAnimSequence` (`--anim`, repeatable) covering UE4.0-4.27+ track formats (`TransferPerTrackData`, `ACF_*`/`AKF_*`) and inline ACL `compressed_tracks` (`AnimBoneCompressionCodec_ACL`, ACL 2.0-2.1 `qvvf`) unified onto glTF keyframe samplers. |
-| Materials & Textures | `Material` and nested `MaterialInstanceConstant` chains resolving base color/normal/emissive/opacity maps, tints, scalars, and blend modes; `Texture2D` (including UE5.4+ `bHasCpuCopy` `FSharedImage` fallback) to PNG/TGA/EXR. Uncooked UE4 textures decode from their `FTextureSource` (ZLIB bulk holding a PNG, or raw BGRA8/G8): mip 0 only. Layered-material masks (`*MaterialMask*`, `*_Var`, `*_Detail`, `*_Shade`, ...) are never used as base colour, so mask-only materials stay untextured. |
-| Sounds | Cooked `USoundWave` (`FFormatContainer`, `FStreamedAudioChunk` inline + `.ubulk`) to `.ogg`, `.opus`, ADPCM, or 16-bit PCM `.wav`. |
+| Archives | `.pak` v1-v11 (AES, zlib/gzip/Oodle/zstd/LZ4), IoStore `.utoc/.ucas` with zen packages — including UE 5.6+ AES-256-CTR (`EncryptionIVs`). `_P` patch paks override base archives using natural patch order. |
+| Static meshes | Cooked LOD0 (`read_static_mesh`), UE5.0–5.4+ Nanite leaf cluster decoding (`Nanite::FResources`) when fallback LODs are stripped, and uncooked editor `SourceModels` (`FRawMesh` through UE4.21, `FMeshDescription` / `FStaticMeshDescriptionBulkData` in UE4.22–UE5, plus cached editor `RenderData`) to glTF/FBX with resolved material slots, PBR parameters, and diffuse/normal maps. |
+| Skeletal meshes | Cooked LOD0 with reference skeleton, skin weights, and resolved PBR materials/textures (UE4.0-4.12, 4.13-4.18, 4.19-4.23, and 4.24+ layouts), including UT4 hybrid (`4.16/4.15`). Uncooked (editor) saves read across pre-4.13, UE4.13–4.18 (`SoftVertices` / `FSoftVertex`), and UE4.19+/UE5 (`FSkeletalMeshModel` editor LODs + UE5.4+ class serialization control). Supported in `convert`, `mix`, `print`, `render`, `viewer`, and Blender. |
+| Animations | Cooked & uncooked `USkeleton` + `UAnimSequence` (`--anim`, repeatable) covering UE4.0-4.27+ track formats (`TransferPerTrackData`, `ACF_*`/`AKF_*`), inline ACL `compressed_tracks` (`AnimBoneCompressionCodec_ACL`, ACL 2.0-2.1 `qvvf`), stripped-keyframe ACL clips (`has_stripped_keyframes`), and database-split ACL packages (`has_database` / `UAnimationCompressionLibraryDatabase`) unified onto glTF/FBX keyframe samplers. |
+| Materials & Textures | `Material` and nested `MaterialInstanceConstant` chains resolving base color/normal/emissive/opacity maps, tints, scalars, and blend modes; `Texture2D`, `TextureCube`, `TextureCubeArray`, and `Texture2DArray` (cooked `FTexturePlatformData` + UE5.4+ `bHasCpuCopy` `FSharedImage` fallback + uncooked `FTextureSource` / `FEditorBulkData` / `FPackageTrailer` / `TSCF_UEDELTA` across `G8`, `G16`, `BGRA8`, `BGRE8`, `RGBA8`, `RGBA16`, `RGBA16F`, `RGBA32F`, PNG) to PNG/TGA/EXR. Layered-material masks (`*MaterialMask*`, `*_Var`, `*_Detail`, `*_Shade`, ...) are never used as base colour, so mask-only materials stay untextured. |
+| Sounds | Cooked & uncooked `USoundWave` (`FFormatContainer`, `FStreamedAudioChunk` with `SeekOffsetInAudioFrames` and `"SEEK"` stripping, `FEditorBulkData` + `FPackageTrailer`, UE5 `ESoundWaveFlag` & `PlatformCuePoints`) across `OGG`, `PCM`, `WAV`, `BINKA`, `RADA`, `OPUS` (`UEOPUS` -> Ogg Opus), and `ADPCM` to `.wav` or native container files. |
 | Maps | `.umap` `StaticMeshComponent`, `InstancedStaticMeshComponent` / `HISM` / `FoliageInstancedStaticMeshComponent`, `SkeletalMeshComponent`, `LandscapeComponent` heightmaps, World Partition `__ExternalActors__` / `_Generated_` cells (plus Zen `PackageId` import resolution), and punctual/sky lights (`KHR_lights_punctual`) with slot deduplication and `MaterialCache`. |
 
 ## Not yet
 
-- Database-split ACL `AnimSequence` (`has_database`) and stripped-keyframe ACL clips (`has_stripped_keyframes`).
-- Nanite-only meshes without a fallback LOD.
-- AES-CTR IoStore encryption.
-- Uncooked UE4.13+ skeletal meshes (editor `FSkeletalMeshLODModel` with section `SoftVertices`): refused with a clear error. Uncooked static meshes (raw `FRawMesh` source) and texture sources other than PNG/BGRA8/G8, cubemaps and arrays.
+- IoStore v12 `EncryptedTocSections` (`flags & (ENCRYPTED | SIGNED | PATCH)` in v12 headers).
+- Several newly added UE5 sub-formats without real public samples in `test-assets/` (such as UE 5.6+ AES-256-CTR IoStore containers, database-split ACL `AnimSequence`s, stripped-keyframe ACL clips, and Nanite fallback-stripped meshes) are verified against deterministic synthetic unit fixtures; please open an issue with sample details if a retail title hits a layout quirk.
+- Proprietary UE5.7+ Oodle Audio Wave (`wFormatTag = 0xFFFF`, `EnableUEWavComp`) requires Oodle Audio licensing and returns an `Unsupported` error.
 
 ## Checked on
 

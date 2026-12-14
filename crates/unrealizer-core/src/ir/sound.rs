@@ -12,8 +12,16 @@
 pub enum AudioFormat {
     /// RIFF WAVE (UE1/UE2 sounds, UE3 raw data, UE4/5 PCM/ADPCM).
     Wav,
-    /// Ogg stream (UE2/UE3 compressed PC data, UE4/5 "OGG" cooked data).
+    /// Ogg Vorbis stream (UE2/UE3 compressed PC data, UE4/5 "OGG" cooked data).
     Ogg,
+    /// Bink Audio 2.0 stream (on-disk bytes `ABEU`, LE FourCC `'UEBA'`, UE5 default).
+    Binka,
+    /// RAD Audio stream (on-disk bytes `ADAR`, LE FourCC `'RADA'`, UE5.3+).
+    Rada,
+    /// Opus stream (`OggS` + `OpusHead`, `UEOPUS\0\0`, or `UE4OPUS\0`).
+    Opus,
+    /// Raw or explicitly tagged UE ADPCM blocks.
+    Adpcm,
     /// Impulse Tracker module (`IMPM`).
     It,
     /// Scream Tracker 3 module (`SCRM` at offset 44).
@@ -28,8 +36,17 @@ pub enum AudioFormat {
     Msf,
     /// UE3 Xbox 360 `FXMAInfo` container (`fmt_sz`, `seek_sz`, `data_sz` + XMA2).
     Xma,
-    /// Anything else, kept as raw bytes (Bink Audio, ...).
+    /// Anything else, kept as raw bytes.
     Unknown,
+}
+
+fn is_ogg_opus(data: &[u8]) -> bool {
+    if data.len() < 27 || &data[0..4] != b"OggS" {
+        return false;
+    }
+    let segments = data[26] as usize;
+    let body_start = 27 + segments;
+    data.get(body_start..body_start + 8) == Some(b"OpusHead")
 }
 
 fn is_ue3_xma2(data: &[u8]) -> bool {
@@ -60,6 +77,12 @@ impl AudioFormat {
         let at = |off: usize, magic: &[u8]| data.get(off..off + magic.len()) == Some(magic);
         if at(0, b"RIFF") && at(8, b"WAVE") {
             AudioFormat::Wav
+        } else if at(0, b"ABEU") {
+            AudioFormat::Binka
+        } else if at(0, b"ADAR") {
+            AudioFormat::Rada
+        } else if at(0, b"UEOPUS\0\0") || at(0, b"UE4OPUS\0") || is_ogg_opus(data) {
+            AudioFormat::Opus
         } else if at(0, b"OggS") {
             AudioFormat::Ogg
         } else if at(0, b"IMPM") {
@@ -89,6 +112,10 @@ impl AudioFormat {
         match self {
             AudioFormat::Wav => "wav",
             AudioFormat::Ogg => "ogg",
+            AudioFormat::Binka => "binka",
+            AudioFormat::Rada => "rada",
+            AudioFormat::Opus => "opus",
+            AudioFormat::Adpcm => "adpcm",
             AudioFormat::It => "it",
             AudioFormat::S3m => "s3m",
             AudioFormat::Xm => "xm",
@@ -118,16 +145,48 @@ pub struct IrSound {
     pub format: AudioFormat,
     /// Payload bytes as stored in the package.
     pub data: Vec<u8>,
+    /// Optional sample rate hint (used for headerless formats like raw ADPCM).
+    pub sample_rate: Option<u32>,
+    /// Optional channel count hint (used for headerless formats like raw ADPCM).
+    pub channels: Option<u16>,
+    /// Optional UE ADPCM layout hint (`Some(true)` = channel-planar,
+    /// `Some(false)` = block-interleaved, `None` = infer from header).
+    pub adpcm_planar: Option<bool>,
 }
 
 impl IrSound {
     pub fn new(name: impl Into<String>, class: impl Into<String>, data: Vec<u8>) -> Self {
+        let format = AudioFormat::detect(&data);
+        Self::with_format(name, class, format, data)
+    }
+
+    pub fn with_format(
+        name: impl Into<String>,
+        class: impl Into<String>,
+        format: AudioFormat,
+        data: Vec<u8>,
+    ) -> Self {
         IrSound {
             name: name.into(),
             class: class.into(),
-            format: AudioFormat::detect(&data),
+            format,
             data,
+            sample_rate: None,
+            channels: None,
+            adpcm_planar: None,
         }
+    }
+
+    pub fn with_audio_meta(
+        mut self,
+        sample_rate: Option<u32>,
+        channels: Option<u16>,
+        adpcm_planar: Option<bool>,
+    ) -> Self {
+        self.sample_rate = sample_rate;
+        self.channels = channels;
+        self.adpcm_planar = adpcm_planar;
+        self
     }
 }
 

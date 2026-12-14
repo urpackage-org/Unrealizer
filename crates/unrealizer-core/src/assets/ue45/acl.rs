@@ -1,36 +1,45 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
-//! Pure-Rust inline ACL (`AnimBoneCompressionCodec_ACL` / `nfrechette::acl`
-//! `compressed_tracks` with `track_type8::qvvf`) animation decompressor.
+//! Pure-Rust ACL (`AnimBoneCompressionCodec_ACL` / `AnimBoneCompressionCodec_ACLDatabase` /
+//! `nfrechette::acl` `compressed_tracks` with `track_type8::qvvf`) animation decompressor.
 //!
-//! Decodes inline `acl::compressed_tracks` streams (versions 7..=10 / ACL
-//! 2.0–2.1) stored inside UE4.25+/UE5 `UAnimSequence` `CompressedByteStream`s:
+//! Decodes inline, stripped-keyframe (`has_stripped_keyframes`), and database-split
+//! (`has_database` + `UAnimationCompressionLibraryDatabase` `0xAC11_DB01`)
+//! `acl::compressed_tracks` streams (versions 7..=10 / ACL 2.0–2.1):
 //! default tracks, constant tracks (`quatf_full`, `quatf_drop_w_full`,
 //! `quatf_drop_w_variable`, `vector3f_full`), single- and multi-segment
 //! variable-bit-rate packed tracks (`bit_rate == 0` constant-in-segment and
 //! `bit_rate` 1..=23/32 big-endian bitstream), clip-range & segment-range
-//! unquantization, and positive-W quaternion reconstruction.
-//!
-//! Database-split (`has_database`) and stripped-keyframe ACL streams report a
-//! clear [`ParseError::Unsupported`] rather than misreading frames.
+//! unquantization, sparse `stripped_segment_header_t` bitsets with temporal
+//! NLERP/LERP interpolation, and multi-tier database chunk merging.
 
+use super::bulk::{read_bulk_inflated, BulkFiles};
+use super::props::{skip_class_serialization_control, skip_object_guid, Ctx, Prop};
+use crate::binary::BinaryReader;
 use crate::error::{ParseError, Result};
 use crate::ir::IrBoneTrack;
+use crate::package::{ExportEntry, Package};
+use std::collections::HashMap;
 
 const ACL_TAG: u32 = 0xAC11_AC11;
-const TRACK_TYPE_QVVF: u8 = 5;
+const ACL_DB_TAG: u32 = 0xAC11_DB01;
+const TRACK_TYPE_QVVF: u8 = 12;
 
 const MAX_TRACKS: usize = 16_384;
 const MAX_SAMPLES: usize = 1_000_000;
 const MAX_SEGMENTS: usize = 65_536;
 const MAX_TOTAL_ELEMENTS: usize = 2_000_000;
+const MAX_DB_CHUNKS: usize = 65_536;
+const MAX_DB_CLIPS: usize = 1_000_000;
+const MAX_DB_SEGMENTS: usize = 4_000_000;
+const MAX_DB_BULK_BYTES: usize = 512 * 1024 * 1024;
 
 /// ACL 2.0 (`compressed_tracks_version16::v02_00_00 = 7`) bit-rate table.
 const K_BIT_RATE_NUM_BITS_V0: [u8; 19] = [
     0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 32,
 ];
 
-/// ACL 2.1+ (`version >= 8`) bit-rate table.
+/// ACL 2.1 (`v02_01_99 = 8`) bit-rate table.
 const K_BIT_RATE_NUM_BITS: [u8; 25] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 32,
 ];
@@ -46,6 +55,518 @@ const VEC_FMT_VARIABLE: u8 = 1;
 const SUBTRACK_DEFAULT: u8 = 0;
 const SUBTRACK_CONSTANT: u8 = 1;
 const SUBTRACK_ANIMATED: u8 = 2;
+
+#[derive(Debug, Clone, Copy)]
+struct DbSegmentEntry {
+    sample_indices: u32,
+    samples_offset: u32,
+}
+
+/// Parsed `acl::compressed_database` (`0xAC11_DB01`) holding medium/low-tier
+/// keyframe chunks indexed by `(clip_hash, segment_header_offset)` and
+/// optional cooked clip lookup by `SequenceNameHash`.
+#[derive(Debug, Clone)]
+pub struct AclDatabase {
+    version: u16,
+    is_bulk_inline: bool,
+    num_clips: u32,
+    num_segments: u32,
+    bulk_data_size: [u32; 2],
+    medium_bulk: Vec<u8>,
+    low_bulk: Vec<u8>,
+    clip_header_offsets: HashMap<u32, u32>,
+    medium_segments: HashMap<(u32, u32), DbSegmentEntry>,
+    low_segments: HashMap<(u32, u32), DbSegmentEntry>,
+    medium_by_clip: HashMap<u32, Vec<(u32, DbSegmentEntry)>>,
+    low_by_clip: HashMap<u32, Vec<(u32, DbSegmentEntry)>>,
+    sequence_clips: HashMap<u32, Vec<u8>>,
+}
+
+impl AclDatabase {
+    /// Returns the cooked `compressed_tracks` clip for `seq_name_hash` when
+    /// loaded from a `UAnimationCompressionLibraryDatabase` asset.
+    pub fn clip_for_sequence_hash(&self, seq_name_hash: u32) -> Option<&[u8]> {
+        self.sequence_clips.get(&seq_name_hash).map(Vec::as_slice)
+    }
+
+    pub fn has_clip(&self, clip_hash: u32) -> bool {
+        self.clip_header_offsets.contains_key(&clip_hash)
+    }
+
+    pub fn is_bulk_inline(&self) -> bool {
+        self.is_bulk_inline
+    }
+
+    pub fn version(&self) -> u16 {
+        self.version
+    }
+
+    pub fn num_clips(&self) -> u32 {
+        self.num_clips
+    }
+
+    pub fn num_segments(&self) -> u32 {
+        self.num_segments
+    }
+
+    pub fn bulk_data_size(&self) -> [u32; 2] {
+        self.bulk_data_size
+    }
+
+    pub fn has_medium_bulk(&self) -> bool {
+        !self.medium_bulk.is_empty()
+    }
+
+    pub fn has_low_bulk(&self) -> bool {
+        !self.low_bulk.is_empty()
+    }
+
+    fn lookup_tier(
+        &self,
+        tier: usize,
+        clip_hash: u32,
+        seg_hdr_off: Option<u32>,
+        seg_idx: usize,
+    ) -> Option<DbSegmentEntry> {
+        let (seg_map, by_clip) = if tier == 0 {
+            (&self.medium_segments, &self.medium_by_clip)
+        } else {
+            (&self.low_segments, &self.low_by_clip)
+        };
+        if let Some(off) = seg_hdr_off {
+            return seg_map.get(&(clip_hash, off)).copied();
+        }
+        by_clip
+            .get(&clip_hash)
+            .and_then(|list| list.get(seg_idx).map(|&(_, e)| e))
+    }
+}
+
+/// FNV-1a 32-bit hash matching `acl::hash32`.
+pub(crate) fn fnv1a_32(bytes: &[u8]) -> u32 {
+    let mut hash = 2166136261u32;
+    for &b in bytes {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(16777619);
+    }
+    hash
+}
+
+/// Parses raw `acl::compressed_database` bytes (`0xAC11_DB01`) with inline bulk data.
+pub fn parse_acl_database(bytes: &[u8]) -> Result<AclDatabase> {
+    parse_acl_database_with_bulk(bytes, None)
+}
+
+/// Parses raw `acl::compressed_database` bytes (`0xAC11_DB01`), optionally
+/// paired with external tier bulk data (`CookedBulkData`: `[medium][low]`).
+pub fn parse_acl_database_with_bulk(bytes: &[u8], bulk: Option<&[u8]>) -> Result<AclDatabase> {
+    let db_off = [8usize, 0]
+        .into_iter()
+        .find(|&off| {
+            off.checked_add(56).is_some_and(|e| e <= bytes.len())
+                && read_u32_le(bytes, off).ok() == Some(ACL_DB_TAG)
+        })
+        .ok_or_else(|| {
+            ParseError::Unsupported("not a recognized ACL compressed_database buffer".into())
+        })?;
+
+    let db_bytes = if db_off == 8 {
+        let raw_size = read_u32_le(bytes, 0)? as usize;
+        if raw_size < 64 || raw_size > bytes.len() {
+            return Err(bad_data(
+                0,
+                format!(
+                    "ACL compressed_database raw_buffer_header size {raw_size} invalid (len {})",
+                    bytes.len()
+                ),
+            ));
+        }
+        &bytes[..raw_size]
+    } else {
+        bytes
+    };
+
+    if db_off + 56 > db_bytes.len() {
+        return Err(eof(db_off + 56));
+    }
+
+    let version = read_u16_le(db_bytes, db_off + 4)?;
+    if !(7..=13).contains(&version) {
+        return Err(ParseError::Unsupported(format!(
+            "unsupported ACL compressed_database version {version} (expected 7..=13)"
+        )));
+    }
+    let misc_packed = read_u16_le(db_bytes, db_off + 6)?;
+    let is_bulk_inline = (misc_packed & 1) != 0;
+
+    let num_chunks = [
+        read_u32_le(db_bytes, db_off + 8)?,
+        read_u32_le(db_bytes, db_off + 12)?,
+    ];
+    let _max_chunk_size = read_u32_le(db_bytes, db_off + 16)?;
+    let num_clips = read_u32_le(db_bytes, db_off + 20)?;
+    let num_segments = read_u32_le(db_bytes, db_off + 24)?;
+    let clip_metadata_rel = read_u32_le(db_bytes, db_off + 28)? as usize;
+    let bulk_data_size = [
+        read_u32_le(db_bytes, db_off + 32)?,
+        read_u32_le(db_bytes, db_off + 36)?,
+    ];
+    let bulk_data_offset = [
+        read_u32_le(db_bytes, db_off + 40)?,
+        read_u32_le(db_bytes, db_off + 44)?,
+    ];
+    let _bulk_data_hash = [
+        read_u32_le(db_bytes, db_off + 48)?,
+        read_u32_le(db_bytes, db_off + 52)?,
+    ];
+
+    if num_chunks[0] as usize > MAX_DB_CHUNKS || num_chunks[1] as usize > MAX_DB_CHUNKS {
+        return Err(bad_data(
+            db_off + 8,
+            format!("implausible ACL database chunk count {:?}", num_chunks),
+        ));
+    }
+    if num_clips as usize > MAX_DB_CLIPS {
+        return Err(bad_data(
+            db_off + 20,
+            format!("implausible ACL database clip count {num_clips}"),
+        ));
+    }
+    if num_segments as usize > MAX_DB_SEGMENTS {
+        return Err(bad_data(
+            db_off + 24,
+            format!("implausible ACL database segment count {num_segments}"),
+        ));
+    }
+    let total_bulk_size = (bulk_data_size[0] as usize)
+        .checked_add(bulk_data_size[1] as usize)
+        .ok_or_else(|| bad_data(db_off + 32, "ACL database bulk_data_size overflow"))?;
+    if total_bulk_size > MAX_DB_BULK_BYTES {
+        return Err(bad_data(
+            db_off + 32,
+            format!("ACL database bulk_data_size {total_bulk_size} exceeds limit"),
+        ));
+    }
+
+    let descs_off = db_off + 56;
+    let total_chunks = (num_chunks[0] as usize)
+        .checked_add(num_chunks[1] as usize)
+        .ok_or_else(|| bad_data(db_off + 8, "ACL database chunk total overflow"))?;
+    let descs_bytes = total_chunks
+        .checked_mul(8)
+        .ok_or_else(|| bad_data(descs_off, "ACL database chunk descriptor size overflow"))?;
+    let descs_end = checked_add(descs_off, descs_bytes, "chunk_descriptions")?;
+    if descs_end > db_bytes.len() {
+        return Err(eof(descs_end));
+    }
+
+    let mut chunk_descs = [Vec::new(), Vec::new()];
+    let mut pos = descs_off;
+    for tier in 0..2 {
+        let cnt = num_chunks[tier] as usize;
+        chunk_descs[tier].reserve(cnt);
+        for _ in 0..cnt {
+            let size = read_u32_le(db_bytes, pos)?;
+            let offset = read_u32_le(db_bytes, pos + 4)?;
+            chunk_descs[tier].push((size, offset));
+            pos += 8;
+        }
+    }
+
+    let mut clip_header_offsets = HashMap::new();
+    if num_clips > 0 {
+        let meta_off = checked_add(db_off, clip_metadata_rel, "clip_metadata")?;
+        let meta_bytes = (num_clips as usize)
+            .checked_mul(8)
+            .ok_or_else(|| bad_data(meta_off, "ACL clip metadata size overflow"))?;
+        let meta_end = checked_add(meta_off, meta_bytes, "clip_metadata_end")?;
+        if meta_end > db_bytes.len() {
+            return Err(eof(meta_end));
+        }
+        clip_header_offsets.reserve(num_clips as usize);
+        for i in 0..num_clips as usize {
+            let entry_off = meta_off + i * 8;
+            let clip_hash = read_u32_le(db_bytes, entry_off)?;
+            let clip_hdr_off = read_u32_le(db_bytes, entry_off + 4)?;
+            clip_header_offsets.insert(clip_hash, clip_hdr_off);
+        }
+    }
+
+    let (medium_bulk, low_bulk) = if is_bulk_inline {
+        let mut slices = [Vec::new(), Vec::new()];
+        for tier in 0..2 {
+            let sz = bulk_data_size[tier] as usize;
+            if sz > 0 {
+                if bulk_data_offset[tier] == u32::MAX {
+                    return Err(bad_data(
+                        db_off + 40 + tier * 4,
+                        "inline ACL database has missing bulk_data_offset",
+                    ));
+                }
+                let off = checked_add(db_off, bulk_data_offset[tier] as usize, "inline_bulk")?;
+                let end = checked_add(off, sz, "inline_bulk_end")?;
+                if end > db_bytes.len() {
+                    return Err(eof(end));
+                }
+                slices[tier] = db_bytes[off..end].to_vec();
+            }
+        }
+        let [m, l] = slices;
+        (m, l)
+    } else if let Some(ext_bulk) = bulk {
+        let m_sz = bulk_data_size[0] as usize;
+        let l_sz = bulk_data_size[1] as usize;
+        if ext_bulk.len() < total_bulk_size {
+            return Err(eof(total_bulk_size));
+        }
+        (
+            ext_bulk[..m_sz].to_vec(),
+            ext_bulk[m_sz..m_sz + l_sz].to_vec(),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    let mut medium_segments = HashMap::new();
+    let mut low_segments = HashMap::new();
+    let mut medium_by_clip: HashMap<u32, Vec<(u32, DbSegmentEntry)>> = HashMap::new();
+    let mut low_by_clip: HashMap<u32, Vec<(u32, DbSegmentEntry)>> = HashMap::new();
+
+    for (tier, tier_buf) in [&medium_bulk, &low_bulk].into_iter().enumerate() {
+        if tier_buf.is_empty() {
+            if is_bulk_inline && bulk_data_size[tier] > 0 {
+                return Err(bad_data(db_off, "inline ACL database tier bulk missing"));
+            }
+            continue;
+        }
+        let (seg_map, by_clip) = if tier == 0 {
+            (&mut medium_segments, &mut medium_by_clip)
+        } else {
+            (&mut low_segments, &mut low_by_clip)
+        };
+        for &(chunk_size_u32, chunk_off_u32) in &chunk_descs[tier] {
+            let chunk_size = chunk_size_u32 as usize;
+            let chunk_off = chunk_off_u32 as usize;
+            if chunk_size == 0 {
+                continue;
+            }
+            let chunk_end = checked_add(chunk_off, chunk_size, "chunk_end")?;
+            if chunk_end > tier_buf.len() {
+                return Err(eof(chunk_end));
+            }
+            if chunk_size < 12 {
+                return Err(bad_data(
+                    chunk_off,
+                    "ACL database chunk smaller than 12-byte header",
+                ));
+            }
+            let _chunk_index = read_u32_le(tier_buf, chunk_off)?;
+            let _hdr_size = read_u32_le(tier_buf, chunk_off + 4)?;
+            let seg_count = read_u32_le(tier_buf, chunk_off + 8)? as usize;
+            let segs_bytes = seg_count
+                .checked_mul(20)
+                .and_then(|b| b.checked_add(12))
+                .ok_or_else(|| bad_data(chunk_off + 8, "ACL chunk segment count overflow"))?;
+            if segs_bytes > chunk_size {
+                return Err(bad_data(
+                    chunk_off + 8,
+                    format!(
+                        "ACL chunk segment table ({segs_bytes} B) exceeds chunk size {chunk_size}"
+                    ),
+                ));
+            }
+            for s in 0..seg_count {
+                let sh = chunk_off + 12 + s * 20;
+                let clip_hash = read_u32_le(tier_buf, sh)?;
+                let sample_indices = read_u32_le(tier_buf, sh + 4)?;
+                let samples_offset = read_u32_le(tier_buf, sh + 8)?;
+                let _clip_hdr_off = read_u32_le(tier_buf, sh + 12)?;
+                let seg_hdr_off = read_u32_le(tier_buf, sh + 16)?;
+                if (samples_offset as usize) > tier_buf.len() {
+                    return Err(bad_data(
+                        sh + 8,
+                        format!(
+                            "ACL chunk samples_offset {samples_offset} exceeds tier bulk len {}",
+                            tier_buf.len()
+                        ),
+                    ));
+                }
+                let entry = DbSegmentEntry {
+                    sample_indices,
+                    samples_offset,
+                };
+                seg_map.insert((clip_hash, seg_hdr_off), entry);
+                by_clip
+                    .entry(clip_hash)
+                    .or_default()
+                    .push((seg_hdr_off, entry));
+            }
+        }
+        for list in by_clip.values_mut() {
+            list.sort_by_key(|&(off, _)| off);
+        }
+    }
+
+    Ok(AclDatabase {
+        version,
+        is_bulk_inline,
+        num_clips,
+        num_segments,
+        bulk_data_size,
+        medium_bulk,
+        low_bulk,
+        clip_header_offsets,
+        medium_segments,
+        low_segments,
+        medium_by_clip,
+        low_by_clip,
+        sequence_clips: HashMap::new(),
+    })
+}
+
+/// Parses a `UAnimationCompressionLibraryDatabase` export from a UE4/UE5 package
+/// (`CookedCompressedBytes`, `CookedAnimSequenceMappings`, and optional `CookedBulkData`).
+pub fn read_acl_database_export(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+    ubulk: Option<&[u8]>,
+) -> Result<AclDatabase> {
+    let ctx = Ctx::new(pkg)?;
+    let off = usize::try_from(export.serial_offset).map_err(|_| ParseError::InvalidData {
+        offset: 0,
+        message: format!(
+            "AnimationCompressionLibraryDatabase {}: negative serial offset",
+            export.object_name
+        ),
+    })?;
+    let end = if export.serial_size > 0 {
+        off.saturating_add(export.serial_size as usize)
+            .min(data.len())
+    } else {
+        data.len()
+    };
+    if off > end {
+        return Err(ParseError::InvalidData {
+            offset: off as u64,
+            message: format!(
+                "AnimationCompressionLibraryDatabase {} offset exceeds buffer",
+                export.object_name
+            ),
+        });
+    }
+    let mut r = BinaryReader::new(&data[..end]);
+    r.seek(off as u64);
+
+    skip_class_serialization_control(&mut r, &ctx)?;
+    let mut props = ctx.read_object_props(&mut r, "AnimationCompressionLibraryDatabase")?;
+    skip_object_guid(&mut r)?;
+
+    let cooked_bytes: Vec<u8> = match props
+        .0
+        .iter_mut()
+        .find(|(n, _)| n == "CookedCompressedBytes")
+        .map(|(_, p)| std::mem::replace(p, Prop::Opaque))
+    {
+        Some(Prop::ByteArray(b)) => b,
+        Some(other) => other
+            .as_array()
+            .iter()
+            .filter_map(Prop::as_i64)
+            .map(|v| v as u8)
+            .collect(),
+        None => Vec::new(),
+    };
+    if cooked_bytes.is_empty() {
+        return Err(ParseError::Unsupported(format!(
+            "AnimationCompressionLibraryDatabase {} has empty CookedCompressedBytes",
+            export.object_name
+        )));
+    }
+
+    let cooked_mappings: Vec<u64> = props
+        .get("CookedAnimSequenceMappings")
+        .map(Prop::as_array)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(Prop::as_i64)
+        .map(|v| v as u64)
+        .collect();
+
+    let (b_cooked, bulk_data) = if r.remaining() >= 4 {
+        let b_cooked = r.read_bool32()?;
+        let bulk = if b_cooked && r.remaining() >= 4 {
+            read_bulk_inflated(
+                &mut r,
+                &BulkFiles {
+                    data,
+                    ubulk,
+                    start: pkg.header.bulk_data_start_offset,
+                    ue4: ctx.ue4,
+                },
+            )?
+        } else {
+            None
+        };
+        (b_cooked, bulk)
+    } else {
+        (false, None)
+    };
+
+    let mut db = parse_acl_database_with_bulk(&cooked_bytes, bulk_data.as_deref())?;
+    if b_cooked
+        && !db.is_bulk_inline
+        && (db.bulk_data_size[0] > 0 || db.bulk_data_size[1] > 0)
+        && bulk_data.is_none()
+    {
+        return Err(ParseError::InvalidData {
+            offset: r.position(),
+            message: format!(
+                "AnimationCompressionLibraryDatabase {} requires external CookedBulkData (.ubulk) ({} + {} bytes)",
+                export.object_name, db.bulk_data_size[0], db.bulk_data_size[1]
+            ),
+        });
+    }
+    for mapping in cooked_mappings {
+        let seq_hash = (mapping >> 32) as u32;
+        let clip_off = (mapping & 0xFFFF_FFFF) as usize;
+        if checked_add(clip_off, 8, "cooked_clip_hdr")? > cooked_bytes.len() {
+            return Err(bad_data(
+                clip_off,
+                format!(
+                    "CookedAnimSequenceMappings offset {clip_off} exceeds CookedCompressedBytes len {}",
+                    cooked_bytes.len()
+                ),
+            ));
+        }
+        let clip_size = read_u32_le(&cooked_bytes, clip_off)? as usize;
+        let clip_end = checked_add(clip_off, clip_size, "cooked_clip_end")?;
+        if clip_size < 24 || clip_end > cooked_bytes.len() {
+            return Err(bad_data(
+                clip_off,
+                format!(
+                    "CookedAnimSequenceMappings clip range {clip_off}..{clip_end} invalid (len {})",
+                    cooked_bytes.len()
+                ),
+            ));
+        }
+        db.sequence_clips
+            .insert(seq_hash, cooked_bytes[clip_off..clip_end].to_vec());
+    }
+
+    Ok(db)
+}
+
+/// Returns `true` if the `compressed_tracks` buffer has `has_database` set in `misc_packed`.
+pub fn acl_clip_needs_database(bytes: &[u8]) -> bool {
+    let Some(th_off) = [8usize, 0, 4, 12, 16].into_iter().find(|&off| {
+        off.checked_add(24).is_some_and(|e| e <= bytes.len())
+            && read_u32_le(bytes, off).ok() == Some(ACL_TAG)
+    }) else {
+        return false;
+    };
+    read_u32_le(bytes, th_off + 20).is_ok_and(|misc| (misc & (1 << 8)) != 0)
+}
 
 /// Decompressed ACL animation clip mapped onto target skeleton bones.
 #[derive(Debug, Clone, PartialEq)]
@@ -65,14 +586,27 @@ pub(crate) struct RawAclClip {
     pub tracks: Vec<AclTrackSamples>,
 }
 
-/// Decompress inline ACL `compressed_tracks` bytes and map them through
-/// `track_to_skeleton` into [`IrBoneTrack`] entries bounded by `num_bones`.
+/// Decompress ACL `compressed_tracks` bytes (inline or `has_stripped_keyframes`)
+/// and map them through `track_to_skeleton` into [`IrBoneTrack`] entries bounded
+/// by `num_bones`. Returns `ParseError::Unsupported` if `has_database` is set.
 pub fn decode_acl_tracks(
     bytes: &[u8],
     track_to_skeleton: &[i32],
     num_bones: usize,
 ) -> Result<DecodedAcl> {
-    let clip = decode_raw_acl_clip(bytes)?;
+    decode_acl_tracks_with_db(bytes, track_to_skeleton, num_bones, None)
+}
+
+/// Decompress ACL `compressed_tracks` bytes (inline, `has_stripped_keyframes`,
+/// or `has_database` using `db`) and map them through `track_to_skeleton` into
+/// [`IrBoneTrack`] entries bounded by `num_bones`.
+pub fn decode_acl_tracks_with_db(
+    bytes: &[u8],
+    track_to_skeleton: &[i32],
+    num_bones: usize,
+    db: Option<&AclDatabase>,
+) -> Result<DecodedAcl> {
+    let clip = decode_raw_acl_clip_with_db(bytes, db)?;
     let rate = clip.sample_rate;
     let num_samples = clip.num_samples;
     let times: Vec<f32> = (0..num_samples).map(|f| f as f32 / rate).collect();
@@ -106,9 +640,19 @@ pub fn decode_acl_tracks(
     })
 }
 
-/// Decompress inline ACL `compressed_tracks` bytes into raw per-track
-/// translation and rotation arrays (before skeleton bone remapping).
+/// Decompress inline or stripped-keyframe ACL `compressed_tracks` bytes into raw
+/// per-track translation and rotation arrays (before skeleton bone remapping).
+#[allow(dead_code)]
 pub(crate) fn decode_raw_acl_clip(bytes: &[u8]) -> Result<RawAclClip> {
+    decode_raw_acl_clip_with_db(bytes, None)
+}
+
+/// Decompress ACL `compressed_tracks` bytes into raw per-track translation and
+/// rotation arrays, resolving `has_database` chunks from `db` when present.
+pub(crate) fn decode_raw_acl_clip_with_db(
+    bytes: &[u8],
+    db: Option<&AclDatabase>,
+) -> Result<RawAclClip> {
     // UE wraps `acl::raw_buffer_header` (8B: size + hash) immediately before
     // `tracks_header`, or occasionally adds a 4-8B codec prefix.
     let th_off = [8usize, 0, 4, 12, 16]
@@ -131,7 +675,7 @@ pub(crate) fn decode_raw_acl_clip(bytes: &[u8]) -> Result<RawAclClip> {
     let track_type = *bytes.get(th_off + 7).ok_or(eof(th_off + 7))?;
     if track_type != TRACK_TYPE_QVVF {
         return Err(ParseError::Unsupported(format!(
-            "unsupported ACL track type {track_type} (expected qvvf = 5)"
+            "unsupported ACL track type {track_type} (expected qvvf = 12)"
         )));
     }
 
@@ -170,15 +714,12 @@ pub(crate) fn decode_raw_acl_clip(bytes: &[u8]) -> Result<RawAclClip> {
     let rot_format = ((misc_packed >> 4) & 0xF) as u8;
     let has_database = (misc_packed & (1 << 8)) != 0;
     let has_stripped_keyframes = (misc_packed & (1 << 10)) != 0;
+    let is_stripped = has_database || has_stripped_keyframes;
 
-    if has_database {
+    if has_database && db.is_none() {
         return Err(ParseError::Unsupported(
-            "ACL animations streamed from an AnimationDatabase are not supported".into(),
-        ));
-    }
-    if has_stripped_keyframes {
-        return Err(ParseError::Unsupported(
-            "ACL animations with stripped keyframes are not supported".into(),
+            "ACL animations streamed from an AnimationDatabase require a companion database asset"
+                .into(),
         ));
     }
     if !matches!(
@@ -200,6 +741,23 @@ pub(crate) fn decode_raw_acl_clip(bytes: &[u8]) -> Result<RawAclClip> {
         )));
     }
 
+    let clip_hash = if th_off >= 8 {
+        let raw_size = read_u32_le(bytes, th_off - 8)? as usize;
+        let raw_hash = read_u32_le(bytes, th_off - 4)?;
+        if raw_hash != 0 {
+            raw_hash
+        } else {
+            let end = if raw_size >= 8 {
+                (th_off - 8).saturating_add(raw_size).min(bytes.len())
+            } else {
+                bytes.len()
+            };
+            fnv1a_32(&bytes[th_off..end])
+        }
+    } else {
+        fnv1a_32(&bytes[th_off..])
+    };
+
     // transform_tracks_header starts immediately after tracks_header (24 bytes).
     let tth_off = th_off + 24;
     if tth_off + 52 > bytes.len() {
@@ -220,11 +778,36 @@ pub(crate) fn decode_raw_acl_clip(bytes: &[u8]) -> Result<RawAclClip> {
     let _num_const_rot = read_u32_le(bytes, tth_off + 20)? as usize;
     let _num_const_trans = read_u32_le(bytes, tth_off + 24)? as usize;
     let _num_const_scale = read_u32_le(bytes, tth_off + 28)? as usize;
-    let _db_hdr_off = read_u32_le(bytes, tth_off + 32)? as usize;
+    let db_hdr_rel = read_u32_le(bytes, tth_off + 32)?;
     let seg_hdrs_rel = read_u32_le(bytes, tth_off + 36)? as usize;
     let sub_types_rel = read_u32_le(bytes, tth_off + 40)? as usize;
     let const_data_rel = read_u32_le(bytes, tth_off + 44)? as usize;
     let clip_range_rel = read_u32_le(bytes, tth_off + 48)? as usize;
+
+    let db_clip_hdr_off = if has_database {
+        if let Some(d) = db {
+            if !d.clip_header_offsets.is_empty() && !d.has_clip(clip_hash) {
+                return Err(bad_data(
+                    tth_off,
+                    format!("ACL clip hash 0x{clip_hash:08x} missing from database"),
+                ));
+            }
+        }
+        if db_hdr_rel == u32::MAX {
+            return Err(bad_data(
+                tth_off + 32,
+                "invalid ACL tracks_database_header offset 0xFFFFFFFF",
+            ));
+        }
+        if db_hdr_rel != 0 {
+            let hdr_off = checked_add(tth_off, db_hdr_rel as usize, "tracks_database_header")?;
+            Some(read_u32_le(bytes, hdr_off)?)
+        } else {
+            db.and_then(|d| d.clip_header_offsets.get(&clip_hash).copied())
+        }
+    } else {
+        None
+    };
 
     // 1. Decode packed_sub_track_types (MSB-first 2 bits per track, 16 per u32).
     let words_per_type = num_tracks.div_ceil(16);
@@ -260,26 +843,36 @@ pub(crate) fn decode_raw_acl_clip(bytes: &[u8]) -> Result<RawAclClip> {
     let mut const_pos = checked_add(tth_off, const_data_rel, "constant_track_data")?;
     let mut const_rots = vec![[0.0f32, 0.0, 0.0, 1.0]; num_tracks];
     let mut const_trans = vec![[0.0f32; 3]; num_tracks];
-    for (i, &ty) in rot_types.iter().enumerate() {
-        if ty == SUBTRACK_CONSTANT {
-            const_rots[i] = if rot_format == ROT_FMT_QUATF_FULL {
-                let q = [
-                    read_f32_le(bytes, const_pos)?,
-                    read_f32_le(bytes, const_pos + 4)?,
-                    read_f32_le(bytes, const_pos + 8)?,
-                    read_f32_le(bytes, const_pos + 12)?,
-                ];
-                const_pos += 16;
-                normalize_quat(q)
-            } else {
-                let q = quat_from_positive_w(
-                    read_f32_le(bytes, const_pos)?,
-                    read_f32_le(bytes, const_pos + 4)?,
-                    read_f32_le(bytes, const_pos + 8)?,
-                );
-                const_pos += 12;
-                q
-            };
+    let const_rot_tracks: Vec<usize> = rot_types
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &ty)| (ty == SUBTRACK_CONSTANT).then_some(i))
+        .collect();
+    if rot_format == ROT_FMT_QUATF_FULL {
+        for &track_idx in &const_rot_tracks {
+            let q = [
+                read_f32_le(bytes, const_pos)?,
+                read_f32_le(bytes, const_pos + 4)?,
+                read_f32_le(bytes, const_pos + 8)?,
+                read_f32_le(bytes, const_pos + 12)?,
+            ];
+            const_pos += 16;
+            const_rots[track_idx] = normalize_quat(q);
+        }
+    } else {
+        for chunk in const_rot_tracks.chunks(4) {
+            let g = chunk.len();
+            let need = g * 12;
+            if const_pos.checked_add(need).is_none_or(|e| e > bytes.len()) {
+                return Err(eof(const_pos.saturating_add(need)));
+            }
+            for (lane, &track_idx) in chunk.iter().enumerate() {
+                let x = read_f32_le(bytes, const_pos + lane * 4)?;
+                let y = read_f32_le(bytes, const_pos + (g + lane) * 4)?;
+                let z = read_f32_le(bytes, const_pos + (2 * g + lane) * 4)?;
+                const_rots[track_idx] = quat_from_positive_w(x, y, z);
+            }
+            const_pos += need;
         }
     }
     for (i, &ty) in trans_types.iter().enumerate() {
@@ -332,31 +925,51 @@ pub(crate) fn decode_raw_acl_clip(bytes: &[u8]) -> Result<RawAclClip> {
     } else {
         0
     };
-    if var_rot_count + var_trans_count + var_scale_count != num_anim_var_sub_tracks {
+    let unpadded_var = var_rot_count + var_trans_count + var_scale_count;
+    let padded_var = align_up(var_rot_count, 4) + var_trans_count + var_scale_count;
+    let rot_fmt_slots = if num_anim_var_sub_tracks == padded_var {
+        align_up(var_rot_count, 4)
+    } else if num_anim_var_sub_tracks == unpadded_var {
+        var_rot_count
+    } else {
         return Err(bad_data(
             tth_off,
             format!(
-                "ACL variable sub-track count {} does not match sum {}",
-                num_anim_var_sub_tracks,
-                var_rot_count + var_trans_count + var_scale_count
+                "ACL variable sub-track count {} does not match sum {} (or padded {})",
+                num_anim_var_sub_tracks, unpadded_var, padded_var
             ),
         ));
-    }
+    };
 
-    // 3. Decode clip_range_data (rotations if variable, then translations if variable).
+    // 3. Decode clip_range_data (rotations if variable in <=4-wide SOA groups, then translations if variable in AOS).
     let mut clip_pos = checked_add(tth_off, clip_range_rel, "clip_range_data")?;
     let mut clip_rot_ranges = Vec::new();
     if rot_format == ROT_FMT_QUATF_DROP_W_VARIABLE {
         let need = num_anim_rot
             .checked_mul(24)
             .ok_or_else(|| bad_data(clip_pos, "ACL rot clip range overflow"))?;
-        if clip_pos.saturating_add(need) > bytes.len() {
+        if clip_pos.checked_add(need).is_none_or(|e| e > bytes.len()) {
             return Err(eof(clip_pos.saturating_add(need)));
         }
         clip_rot_ranges.reserve(num_anim_rot);
-        for _ in 0..num_anim_rot {
-            clip_rot_ranges.push(read_range6(bytes, clip_pos)?);
-            clip_pos += 24;
+        let mut rem = num_anim_rot;
+        while rem > 0 {
+            let g = rem.min(4);
+            for lane in 0..g {
+                let min = [
+                    read_f32_le(bytes, clip_pos + lane * 4)?,
+                    read_f32_le(bytes, clip_pos + (g + lane) * 4)?,
+                    read_f32_le(bytes, clip_pos + (2 * g + lane) * 4)?,
+                ];
+                let ext = [
+                    read_f32_le(bytes, clip_pos + (3 * g + lane) * 4)?,
+                    read_f32_le(bytes, clip_pos + (4 * g + lane) * 4)?,
+                    read_f32_le(bytes, clip_pos + (5 * g + lane) * 4)?,
+                ];
+                clip_rot_ranges.push((min, ext));
+            }
+            clip_pos += g * 24;
+            rem -= g;
         }
     }
     let mut clip_trans_ranges = Vec::new();
@@ -391,11 +1004,23 @@ pub(crate) fn decode_raw_acl_clip(bytes: &[u8]) -> Result<RawAclClip> {
             return Err(eof(starts_off + need));
         }
         for s in 0..=num_segments {
-            seg_starts.push(read_u32_le(bytes, starts_off + s * 4)? as usize);
+            let raw = read_u32_le(bytes, starts_off + s * 4)?;
+            let mapped = if s == num_segments && raw == u32::MAX {
+                num_samples
+            } else {
+                if raw == u32::MAX {
+                    return Err(bad_data(
+                        starts_off + s * 4,
+                        "invalid ACL segment_start_indices sentinel before end",
+                    ));
+                }
+                raw as usize
+            };
+            seg_starts.push(mapped);
         }
         if seg_starts[0] != 0
-            || seg_starts[num_segments] > num_samples
-            || seg_starts.windows(2).any(|w| w[0] > w[1])
+            || seg_starts[num_segments] != num_samples
+            || seg_starts.windows(2).any(|w| w[0] >= w[1])
         {
             return Err(bad_data(
                 starts_off,
@@ -407,9 +1032,22 @@ pub(crate) fn decode_raw_acl_clip(bytes: &[u8]) -> Result<RawAclClip> {
         seg_starts.push(num_samples);
     }
 
+    if num_segments > 1
+        && rot_format == ROT_FMT_QUATF_DROP_W_VARIABLE
+        && rot_fmt_slots < align_up(var_rot_count, 4)
+    {
+        return Err(bad_data(
+            tth_off,
+            format!(
+                "ACL multi-segment variable rotation slots {rot_fmt_slots} not 4-aligned for {var_rot_count} rotations"
+            ),
+        ));
+    }
+
+    let seg_hdr_stride = if is_stripped { 20 } else { 16 };
     let seg_hdrs_off = checked_add(tth_off, seg_hdrs_rel, "segment_headers")?;
     let seg_hdrs_end = seg_hdrs_off
-        .checked_add(num_segments * 16)
+        .checked_add(num_segments * seg_hdr_stride)
         .ok_or_else(|| bad_data(seg_hdrs_off, "ACL segment headers overflow"))?;
     if seg_hdrs_end > bytes.len() {
         return Err(eof(seg_hdrs_end));
@@ -418,18 +1056,36 @@ pub(crate) fn decode_raw_acl_clip(bytes: &[u8]) -> Result<RawAclClip> {
     struct SegHdr {
         pose_bits: usize,
         seg_data_off: usize,
+        range_off: usize,
+        anim_off: usize,
+        tier0_mask: u32,
+        tier1: Option<DbSegmentEntry>,
+        tier2: Option<DbSegmentEntry>,
     }
     let mut segs = Vec::with_capacity(num_segments);
     for s in 0..num_segments {
-        let base = seg_hdrs_off + s * 16;
+        let base = seg_hdrs_off + s * seg_hdr_stride;
         let pose_bits = read_u32_le(bytes, base)? as usize;
         let seg_data_rel = read_u32_le(bytes, base + 12)? as usize;
         let seg_data_off = checked_add(tth_off, seg_data_rel, "segment_data")?;
         let local_frames = seg_starts[s + 1].saturating_sub(seg_starts[s]);
-        let need_anim_bits = local_frames
+        if is_stripped && local_frames > 32 {
+            return Err(bad_data(
+                base,
+                format!("stripped ACL segment {s} has {local_frames} frames (> 32)"),
+            ));
+        }
+        let (tier0_mask, stored_tier0) = if is_stripped {
+            let mask = read_u32_le(bytes, base + 16)?;
+            (mask, mask.count_ones() as usize)
+        } else {
+            (u32::MAX, local_frames)
+        };
+        let need_anim_bits = stored_tier0
             .checked_mul(pose_bits)
             .ok_or_else(|| bad_data(base, "ACL segment bit size overflow"))?;
-        let range_off_rel = align_up(num_anim_var_sub_tracks, 2);
+        let fmt_end_rel = checked_add(seg_data_rel, num_anim_var_sub_tracks, "segment_fmt_end")?;
+        let range_rel = align_up(fmt_end_rel, 2);
         let seg_ranges_bytes = if num_segments > 1 {
             num_anim_var_sub_tracks
                 .checked_mul(6)
@@ -437,17 +1093,72 @@ pub(crate) fn decode_raw_acl_clip(bytes: &[u8]) -> Result<RawAclClip> {
         } else {
             0
         };
-        let anim_data_rel = align_up(range_off_rel + seg_ranges_bytes, 4);
-        let need_bytes = seg_data_off
-            .checked_add(anim_data_rel)
-            .and_then(|o| o.checked_add(need_anim_bits.div_ceil(8)))
-            .ok_or_else(|| bad_data(seg_data_off, "ACL segment data overflow"))?;
+        let range_end_rel = checked_add(range_rel, seg_ranges_bytes, "segment_range_end")?;
+        let anim_rel = align_up(range_end_rel, 4);
+        let range_off = checked_add(tth_off, range_rel, "segment_range_data")?;
+        let anim_off = checked_add(tth_off, anim_rel, "animated_data")?;
+        let need_bytes = checked_add(anim_off, need_anim_bits.div_ceil(8), "segment_data_end")?;
         if need_bytes > bytes.len() {
             return Err(eof(need_bytes));
         }
+
+        let (tier1, tier2) = if has_database {
+            let database = db.expect("checked db.is_some() for has_database");
+            let seg_hdr_off = match db_clip_hdr_off {
+                Some(c_off) => {
+                    let off = u32::try_from(s)
+                        .ok()
+                        .and_then(|si| si.checked_mul(16))
+                        .and_then(|o| o.checked_add(8))
+                        .and_then(|o| c_off.checked_add(o))
+                        .ok_or_else(|| {
+                            bad_data(base, "ACL database segment_header_offset overflow")
+                        })?;
+                    Some(off)
+                }
+                None => None,
+            };
+            let t1 = database.lookup_tier(0, clip_hash, seg_hdr_off, s);
+            let t2 = database.lookup_tier(1, clip_hash, seg_hdr_off, s);
+            if let Some(e1) = t1 {
+                let bits = (e1.sample_indices.count_ones() as usize)
+                    .checked_mul(pose_bits)
+                    .ok_or_else(|| bad_data(base, "ACL tier 1 bit size overflow"))?;
+                let end = checked_add(
+                    e1.samples_offset as usize,
+                    bits.div_ceil(8),
+                    "tier1_samples",
+                )?;
+                if end > database.medium_bulk.len() {
+                    return Err(eof(end));
+                }
+            }
+            if let Some(e2) = t2 {
+                let bits = (e2.sample_indices.count_ones() as usize)
+                    .checked_mul(pose_bits)
+                    .ok_or_else(|| bad_data(base, "ACL tier 2 bit size overflow"))?;
+                let end = checked_add(
+                    e2.samples_offset as usize,
+                    bits.div_ceil(8),
+                    "tier2_samples",
+                )?;
+                if end > database.low_bulk.len() {
+                    return Err(eof(end));
+                }
+            }
+            (t1, t2)
+        } else {
+            (None, None)
+        };
+
         segs.push(SegHdr {
             pose_bits,
             seg_data_off,
+            range_off,
+            anim_off,
+            tier0_mask,
+            tier1,
+            tier2,
         });
     }
 
@@ -467,99 +1178,92 @@ pub(crate) fn decode_raw_acl_clip(bytes: &[u8]) -> Result<RawAclClip> {
         })
         .collect();
 
-    let bit_rate_table: &[u8] = if version == 7 {
-        &K_BIT_RATE_NUM_BITS_V0
-    } else {
-        &K_BIT_RATE_NUM_BITS
-    };
-
-    // 5. Decompress each segment frame-by-frame.
+    // 5. Decompress each segment.
     for (seg_idx, seg) in segs.iter().enumerate() {
         let start = seg_starts[seg_idx].min(num_samples);
         let end = seg_starts[seg_idx + 1].min(num_samples);
         if start >= end {
             continue;
         }
+        let local_frames = end - start;
         let seg_off = seg.seg_data_off;
         let fmt_bytes = num_anim_var_sub_tracks;
-        let range_off_rel = align_up(fmt_bytes, 2);
         let seg_ranges_bytes = if num_segments > 1 {
-            num_anim_var_sub_tracks
-                .checked_mul(6)
-                .ok_or_else(|| bad_data(seg_off, "ACL segment range bytes overflow"))?
+            num_anim_var_sub_tracks * 6
         } else {
             0
         };
-        let anim_data_rel = align_up(range_off_rel + seg_ranges_bytes, 4);
-        let anim_off = checked_add(seg_off, anim_data_rel, "animated_data")?;
-
-        if seg_off + range_off_rel + seg_ranges_bytes > bytes.len() || anim_off > bytes.len() {
-            return Err(eof(bytes.len()));
-        }
         let fmt_slice = &bytes[seg_off..seg_off + fmt_bytes];
         let range_slice = if num_segments > 1 {
-            &bytes[seg_off + range_off_rel..seg_off + range_off_rel + seg_ranges_bytes]
+            &bytes[seg.range_off..seg.range_off + seg_ranges_bytes]
         } else {
             &[]
         };
-        let anim_slice = &bytes[anim_off..];
+        let anim_slice = &bytes[seg.anim_off..];
 
         let mut seg_rot_ranges = Vec::new();
         if num_segments > 1 && rot_format == ROT_FMT_QUATF_DROP_W_VARIABLE {
             seg_rot_ranges.reserve(var_rot_count);
             for r in 0..var_rot_count {
-                seg_rot_ranges.push(read_seg_range6(range_slice, r * 6));
+                seg_rot_ranges.push(read_seg_rot_range_soa(range_slice, r));
             }
         }
         let mut seg_trans_ranges = Vec::new();
         if num_segments > 1 && trans_format == VEC_FMT_VARIABLE {
             seg_trans_ranges.reserve(var_trans_count);
             for t in 0..var_trans_count {
-                let base = (var_rot_count + t) * 6;
+                let base = (rot_fmt_slots + t) * 6;
                 seg_trans_ranges.push(read_seg_range6(range_slice, base));
             }
         }
 
-        for frame in start..end {
-            let local_f = frame - start;
-            let mut bit = local_f * seg.pose_bits;
+        let decode_pose_into = |sample_slice: &[u8],
+                                sample_ordinal: usize,
+                                frame: usize,
+                                out_rots: &mut [Option<Vec<[f32; 4]>>],
+                                out_trans: &mut [Option<Vec<[f32; 3]>>]|
+         -> Result<()> {
+            let mut bit = sample_ordinal * seg.pose_bits;
 
             // Rotations first.
             for (r_idx, &track_idx) in anim_rot_tracks.iter().enumerate() {
                 let q = match rot_format {
                     ROT_FMT_QUATF_FULL => {
-                        let x = f32::from_bits(read_bits_be(anim_slice, bit, 32)? as u32);
-                        let y = f32::from_bits(read_bits_be(anim_slice, bit + 32, 32)? as u32);
-                        let z = f32::from_bits(read_bits_be(anim_slice, bit + 64, 32)? as u32);
-                        let w = f32::from_bits(read_bits_be(anim_slice, bit + 96, 32)? as u32);
+                        let x = f32::from_bits(read_bits_be(sample_slice, bit, 32)? as u32);
+                        let y = f32::from_bits(read_bits_be(sample_slice, bit + 32, 32)? as u32);
+                        let z = f32::from_bits(read_bits_be(sample_slice, bit + 64, 32)? as u32);
+                        let w = f32::from_bits(read_bits_be(sample_slice, bit + 96, 32)? as u32);
                         bit += 128;
                         normalize_quat([x, y, z, w])
                     }
                     ROT_FMT_QUATF_DROP_W_FULL => {
-                        let x = f32::from_bits(read_bits_be(anim_slice, bit, 32)? as u32);
-                        let y = f32::from_bits(read_bits_be(anim_slice, bit + 32, 32)? as u32);
-                        let z = f32::from_bits(read_bits_be(anim_slice, bit + 64, 32)? as u32);
+                        let x = f32::from_bits(read_bits_be(sample_slice, bit, 32)? as u32);
+                        let y = f32::from_bits(read_bits_be(sample_slice, bit + 32, 32)? as u32);
+                        let z = f32::from_bits(read_bits_be(sample_slice, bit + 64, 32)? as u32);
                         bit += 96;
                         quat_from_positive_w(x, y, z)
                     }
                     ROT_FMT_QUATF_DROP_W_VARIABLE => {
-                        let num_bits = lookup_bit_rate(bit_rate_table, fmt_slice[r_idx], seg_off)?;
+                        let num_bits =
+                            lookup_bit_rate_for_version(version, fmt_slice[r_idx], seg_off)?;
                         let (mut x, mut y, mut z) = if num_bits == 0 {
                             if num_segments > 1 {
-                                unpack_rot_u48_from_range(range_slice, r_idx * 6)
+                                unpack_rot_u48_soa_from_range(range_slice, r_idx)
                             } else {
                                 (0.5, 0.5, 0.5)
                             }
                         } else if num_bits == 32 {
-                            let x = f32::from_bits(read_bits_be(anim_slice, bit, 32)? as u32);
-                            let y = f32::from_bits(read_bits_be(anim_slice, bit + 32, 32)? as u32);
-                            let z = f32::from_bits(read_bits_be(anim_slice, bit + 64, 32)? as u32);
+                            let x = f32::from_bits(read_bits_be(sample_slice, bit, 32)? as u32);
+                            let y =
+                                f32::from_bits(read_bits_be(sample_slice, bit + 32, 32)? as u32);
+                            let z =
+                                f32::from_bits(read_bits_be(sample_slice, bit + 64, 32)? as u32);
                             bit += 96;
                             (x, y, z)
                         } else {
-                            let vx = read_bits_norm_be(anim_slice, bit, num_bits)?;
-                            let vy = read_bits_norm_be(anim_slice, bit + num_bits, num_bits)?;
-                            let vz = read_bits_norm_be(anim_slice, bit + num_bits * 2, num_bits)?;
+                            let vx = read_bits_norm_be(sample_slice, bit, num_bits)?;
+                            let vy = read_bits_norm_be(sample_slice, bit + num_bits, num_bits)?;
+                            let vz = read_bits_norm_be(sample_slice, bit + num_bits * 2, num_bits)?;
                             bit += num_bits * 3;
                             (vx, vy, vz)
                         };
@@ -588,37 +1292,39 @@ pub(crate) fn decode_raw_acl_clip(bytes: &[u8]) -> Result<RawAclClip> {
             for (t_idx, &track_idx) in anim_trans_tracks.iter().enumerate() {
                 let v = match trans_format {
                     VEC_FMT_FULL => {
-                        let x = f32::from_bits(read_bits_be(anim_slice, bit, 32)? as u32);
-                        let y = f32::from_bits(read_bits_be(anim_slice, bit + 32, 32)? as u32);
-                        let z = f32::from_bits(read_bits_be(anim_slice, bit + 64, 32)? as u32);
+                        let x = f32::from_bits(read_bits_be(sample_slice, bit, 32)? as u32);
+                        let y = f32::from_bits(read_bits_be(sample_slice, bit + 32, 32)? as u32);
+                        let z = f32::from_bits(read_bits_be(sample_slice, bit + 64, 32)? as u32);
                         bit += 96;
                         [x, y, z]
                     }
                     VEC_FMT_VARIABLE => {
-                        let num_bits = lookup_bit_rate(
-                            bit_rate_table,
-                            fmt_slice[var_rot_count + t_idx],
+                        let num_bits = lookup_bit_rate_for_version(
+                            version,
+                            fmt_slice[rot_fmt_slots + t_idx],
                             seg_off,
                         )?;
                         let (mut x, mut y, mut z) = if num_bits == 0 {
                             if num_segments > 1 {
                                 unpack_vec_u48_le_from_range(
                                     range_slice,
-                                    (var_rot_count + t_idx) * 6,
+                                    (rot_fmt_slots + t_idx) * 6,
                                 )
                             } else {
                                 (0.5, 0.5, 0.5)
                             }
                         } else if num_bits == 32 {
-                            let x = f32::from_bits(read_bits_be(anim_slice, bit, 32)? as u32);
-                            let y = f32::from_bits(read_bits_be(anim_slice, bit + 32, 32)? as u32);
-                            let z = f32::from_bits(read_bits_be(anim_slice, bit + 64, 32)? as u32);
+                            let x = f32::from_bits(read_bits_be(sample_slice, bit, 32)? as u32);
+                            let y =
+                                f32::from_bits(read_bits_be(sample_slice, bit + 32, 32)? as u32);
+                            let z =
+                                f32::from_bits(read_bits_be(sample_slice, bit + 64, 32)? as u32);
                             bit += 96;
                             (x, y, z)
                         } else {
-                            let vx = read_bits_norm_be(anim_slice, bit, num_bits)?;
-                            let vy = read_bits_norm_be(anim_slice, bit + num_bits, num_bits)?;
-                            let vz = read_bits_norm_be(anim_slice, bit + num_bits * 2, num_bits)?;
+                            let vx = read_bits_norm_be(sample_slice, bit, num_bits)?;
+                            let vy = read_bits_norm_be(sample_slice, bit + num_bits, num_bits)?;
+                            let vz = read_bits_norm_be(sample_slice, bit + num_bits * 2, num_bits)?;
                             bit += num_bits * 3;
                             (vx, vy, vz)
                         };
@@ -640,6 +1346,85 @@ pub(crate) fn decode_raw_acl_clip(bytes: &[u8]) -> Result<RawAclClip> {
                 };
                 if let Some(vec) = out_trans[track_idx].as_mut() {
                     vec[frame] = v;
+                }
+            }
+            Ok(())
+        };
+
+        if !is_stripped {
+            for frame in start..end {
+                let local_f = frame - start;
+                decode_pose_into(anim_slice, local_f, frame, &mut out_rots, &mut out_trans)?;
+            }
+        } else {
+            let valid_bits = if local_frames == 32 {
+                u32::MAX
+            } else {
+                !((u32::MAX) >> local_frames)
+            };
+            let t0_mask = seg.tier0_mask & valid_bits;
+            let t1_mask = seg.tier1.map_or(0, |e| e.sample_indices) & valid_bits;
+            let t2_mask = seg.tier2.map_or(0, |e| e.sample_indices) & valid_bits;
+            let avail = t0_mask | t1_mask | t2_mask;
+
+            // Pass 1: decode all stored poses from tier 1 (medium), tier 2 (low), or tier 0 (clip).
+            for local_f in 0..local_frames {
+                let bit_mask = 1u32 << (31 - local_f);
+                let frame = start + local_f;
+                if (t1_mask & bit_mask) != 0 {
+                    let e1 = seg.tier1.unwrap();
+                    let k = packed_sample_ordinal(seg.tier1.unwrap().sample_indices, local_f);
+                    let t1_slice = &db.unwrap().medium_bulk[e1.samples_offset as usize..];
+                    decode_pose_into(t1_slice, k, frame, &mut out_rots, &mut out_trans)?;
+                } else if (t2_mask & bit_mask) != 0 {
+                    let e2 = seg.tier2.unwrap();
+                    let k = packed_sample_ordinal(seg.tier2.unwrap().sample_indices, local_f);
+                    let t2_slice = &db.unwrap().low_bulk[e2.samples_offset as usize..];
+                    decode_pose_into(t2_slice, k, frame, &mut out_rots, &mut out_trans)?;
+                } else if (t0_mask & bit_mask) != 0 {
+                    let k = packed_sample_ordinal(seg.tier0_mask, local_f);
+                    decode_pose_into(anim_slice, k, frame, &mut out_rots, &mut out_trans)?;
+                }
+            }
+
+            // Pass 2: temporally interpolate missing (stripped/unloaded) frames.
+            for local_f in 0..local_frames {
+                let bit_mask = 1u32 << (31 - local_f);
+                if (avail & bit_mask) != 0 {
+                    continue;
+                }
+                let cand0 = avail & (0xFFFF_FFFFu32 << (31 - local_f));
+                let cand1 = avail & (0xFFFF_FFFFu32 >> local_f);
+                if cand0 == 0 || cand1 == 0 {
+                    return Err(bad_data(
+                        seg_off,
+                        format!(
+                            "stripped ACL segment {seg_idx} missing bracketing keyframes at local frame {local_f}"
+                        ),
+                    ));
+                }
+                let prev = (31 - cand0.trailing_zeros()) as usize;
+                let next = cand1.leading_zeros() as usize;
+                if prev >= local_f || next <= local_f || next >= local_frames {
+                    return Err(bad_data(
+                        seg_off,
+                        format!("invalid stripped ACL bracket ({prev}, {next}) for local frame {local_f}"),
+                    ));
+                }
+                let alpha = (local_f - prev) as f32 / (next - prev) as f32;
+                let f0 = start + prev;
+                let f1 = start + next;
+                let frame = start + local_f;
+
+                for &track_idx in &anim_rot_tracks {
+                    if let Some(vec) = out_rots[track_idx].as_mut() {
+                        vec[frame] = nlerp_quat(vec[f0], vec[f1], alpha);
+                    }
+                }
+                for &track_idx in &anim_trans_tracks {
+                    if let Some(vec) = out_trans[track_idx].as_mut() {
+                        vec[frame] = lerp_vec3(vec[f0], vec[f1], alpha);
+                    }
                 }
             }
         }
@@ -674,6 +1459,24 @@ fn read_range6(bytes: &[u8], offset: usize) -> Result<([f32; 3], [f32; 3])> {
     ))
 }
 
+fn read_seg_rot_range_soa(range: &[u8], r_idx: usize) -> ([f32; 3], [f32; 3]) {
+    let grp = (r_idx / 4) * 24;
+    let lane = r_idx % 4;
+    let s = 1.0 / 255.0;
+    (
+        [
+            range[grp + lane] as f32 * s,
+            range[grp + 4 + lane] as f32 * s,
+            range[grp + 8 + lane] as f32 * s,
+        ],
+        [
+            range[grp + 12 + lane] as f32 * s,
+            range[grp + 16 + lane] as f32 * s,
+            range[grp + 20 + lane] as f32 * s,
+        ],
+    )
+}
+
 fn read_seg_range6(range: &[u8], off: usize) -> ([f32; 3], [f32; 3]) {
     let s = 1.0 / 255.0;
     (
@@ -690,10 +1493,14 @@ fn read_seg_range6(range: &[u8], off: usize) -> ([f32; 3], [f32; 3]) {
     )
 }
 
-fn unpack_rot_u48_from_range(range: &[u8], off: usize) -> (f32, f32, f32) {
-    let x = (((range[off] as u16) << 8) | (range[off + 3] as u16)) as f32 / 65535.0;
-    let y = (((range[off + 1] as u16) << 8) | (range[off + 4] as u16)) as f32 / 65535.0;
-    let z = (((range[off + 2] as u16) << 8) | (range[off + 5] as u16)) as f32 / 65535.0;
+fn unpack_rot_u48_soa_from_range(range: &[u8], r_idx: usize) -> (f32, f32, f32) {
+    let grp = (r_idx / 4) * 24;
+    let lane = r_idx % 4;
+    let x = (((range[grp + lane] as u16) << 8) | (range[grp + 4 + lane] as u16)) as f32 / 65535.0;
+    let y =
+        (((range[grp + 8 + lane] as u16) << 8) | (range[grp + 12 + lane] as u16)) as f32 / 65535.0;
+    let z =
+        (((range[grp + 16 + lane] as u16) << 8) | (range[grp + 20 + lane] as u16)) as f32 / 65535.0;
     (x, y, z)
 }
 
@@ -704,12 +1511,61 @@ fn unpack_vec_u48_le_from_range(range: &[u8], off: usize) -> (f32, f32, f32) {
     (x, y, z)
 }
 
-fn lookup_bit_rate(table: &[u8], rate_idx: u8, off: usize) -> Result<usize> {
-    table
-        .get(rate_idx as usize)
-        .copied()
-        .map(|b| b as usize)
-        .ok_or_else(|| bad_data(off, format!("invalid ACL bit-rate index {rate_idx}")))
+fn lookup_bit_rate_for_version(version: u16, rate_val: u8, off: usize) -> Result<usize> {
+    if version == 7 {
+        K_BIT_RATE_NUM_BITS_V0
+            .get(rate_val as usize)
+            .copied()
+            .map(|b| b as usize)
+            .ok_or_else(|| bad_data(off, format!("invalid ACL v7 bit-rate index {rate_val}")))
+    } else if version == 8 {
+        K_BIT_RATE_NUM_BITS
+            .get(rate_val as usize)
+            .copied()
+            .map(|b| b as usize)
+            .ok_or_else(|| bad_data(off, format!("invalid ACL v8 bit-rate index {rate_val}")))
+    } else {
+        // v02_01_99_1+ (version >= 9): 5-bit direct bit count (0..=23), 31 -> 32-bit raw.
+        match rate_val & 0x1F {
+            b @ 0..=23 => Ok(b as usize),
+            31 => Ok(32),
+            other => Err(bad_data(
+                off,
+                format!("invalid ACL v{version} bit-rate {other}"),
+            )),
+        }
+    }
+}
+
+/// Packed tier sample ordinal for `local_f` (`0..32`) in MSB-first `sample_indices`.
+#[inline]
+fn packed_sample_ordinal(sample_indices: u32, local_f: usize) -> usize {
+    (!((0xFFFF_FFFFu32) >> local_f) & sample_indices).count_ones() as usize
+}
+
+/// Hemisphere-checked NLERP matching `nfrechette/acl` `quatf.h`.
+#[inline]
+fn nlerp_quat(q0: [f32; 4], mut q1: [f32; 4], alpha: f32) -> [f32; 4] {
+    let dot = q0[0] * q1[0] + q0[1] * q1[1] + q0[2] * q1[2] + q0[3] * q1[3];
+    if dot < 0.0 {
+        q1 = [-q1[0], -q1[1], -q1[2], -q1[3]];
+    }
+    let inv = 1.0 - alpha;
+    normalize_quat([
+        inv * q0[0] + alpha * q1[0],
+        inv * q0[1] + alpha * q1[1],
+        inv * q0[2] + alpha * q1[2],
+        inv * q0[3] + alpha * q1[3],
+    ])
+}
+
+#[inline]
+fn lerp_vec3(a: [f32; 3], b: [f32; 3], alpha: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * alpha,
+        a[1] + (b[1] - a[1]) * alpha,
+        a[2] + (b[2] - a[2]) * alpha,
+    ]
 }
 
 /// Read `num_bits` (0..=32) MSB-first from big-endian packed bitstream `data`.
@@ -890,7 +1746,8 @@ mod tests {
         } else {
             0
         };
-        let num_var = var_rot + var_trans;
+        let rot_slots = align_up(var_rot as usize, 4) as u32;
+        let num_var = rot_slots + var_trans;
         let num_segments = c.segments.len() as u32;
 
         // Build body relative to transform_tracks_header (offset 52 onward).
@@ -927,19 +1784,15 @@ mod tests {
             body[hdr_off..hdr_off + 4].copy_from_slice(&pose_bits.to_le_bytes());
             body[hdr_off + 12..hdr_off + 16].copy_from_slice(&seg_data_rel.to_le_bytes());
 
-            let start = body.len();
             body.extend(fmts);
-            while (body.len() - start) % 2 != 0 {
+            while (52 + body.len()) % 2 != 0 {
                 body.push(0);
             }
             body.extend(ranges);
-            while (body.len() - start) % 4 != 0 {
+            while (52 + body.len()) % 4 != 0 {
                 body.push(0);
             }
             body.extend(anim);
-            while body.len() % 4 != 0 {
-                body.push(0);
-            }
         }
 
         let mut out = Vec::new();
@@ -1039,7 +1892,7 @@ mod tests {
         bw.push_f32(6.0);
 
         let pose_bits = 3 * 8 + 3 * 32;
-        // ACL v2.1 table: index 8 = 8 bits, index 24 = 32 bits.
+        // ACL v2.1+ (version 10): 4 padded rot slots + 1 trans slot; 31 = raw 32-bit!
         let bytes = build_synth_acl(SynthClip {
             version: 10,
             rot_fmt: ROT_FMT_QUATF_DROP_W_VARIABLE,
@@ -1053,7 +1906,7 @@ mod tests {
             const_data: vec![],
             clip_ranges,
             seg_starts: vec![0, 2],
-            segments: vec![(pose_bits, vec![8, 24], vec![], bw.finish())],
+            segments: vec![(pose_bits, vec![8, 0, 0, 0, 31], vec![], bw.finish())],
         });
 
         let decoded = decode_acl_tracks(&bytes, &[0], 1).unwrap();
@@ -1073,15 +1926,17 @@ mod tests {
             clip_ranges.extend(f.to_le_bytes());
         }
         // Seg 0: bit_rate = 0 (constant in segment!) for rot & trans.
-        // rot u48 (0.5 -> 0x8000 stored as min[0]=0x80, ext[0]=0x00 -> ~0.502),
+        // 4 padded rot slots (24B SOA) + 1 trans slot (6B AOS) = 30B.
+        // rot u48 (0.5 -> 0x8000 stored at lane 0: byte[0]=0x80, byte[4]=0x00),
         // trans u48 LE (0xFFFF -> 1.0 -> 10 + 90 = 100.0)
-        let mut s0_ranges = Vec::new();
-        s0_ranges.extend([0x80, 0x00, 0x00, 0x00, 0x00, 0x00]); // rot u48
+        let mut s0_ranges = vec![0u8; 24];
+        s0_ranges[0] = 0x80; // rot[0].x high byte
+        s0_ranges[4] = 0x00; // rot[0].x low byte
         s0_ranges.extend(u16::MAX.to_le_bytes());
         s0_ranges.extend(0u16.to_le_bytes());
         s0_ranges.extend(0u16.to_le_bytes());
 
-        // Seg 1: v2.0 index 6 = 8 bits for rot & trans, with segment range min=0, ext=255 (1.0)
+        // Seg 1: v2.0 index 6 = 8 bits for rot & trans, with 4-slot SOA rot range (24B) + trans range (6B)
         let mut bw1 = BitWriterBe::new();
         bw1.push_bits(0, 8);
         bw1.push_bits(0, 8);
@@ -1089,7 +1944,11 @@ mod tests {
         bw1.push_bits(255, 8);
         bw1.push_bits(0, 8);
         bw1.push_bits(0, 8);
-        let s1_ranges = vec![0u8, 0, 0, 255, 255, 255, 0, 0, 0, 255, 255, 255];
+        let mut s1_ranges = vec![0u8; 24];
+        s1_ranges[12] = 255; // rot[0].ext.x
+        s1_ranges[16] = 255; // rot[0].ext.y
+        s1_ranges[20] = 255; // rot[0].ext.z
+        s1_ranges.extend([0u8, 0, 0, 255, 255, 255]); // trans[0] min=0, ext=255
 
         let bytes = build_synth_acl(SynthClip {
             version: 7,
@@ -1105,8 +1964,8 @@ mod tests {
             clip_ranges,
             seg_starts: vec![0, 1, 2],
             segments: vec![
-                (0, vec![0, 0], s0_ranges, vec![]),
-                (48, vec![6, 6], s1_ranges, bw1.finish()),
+                (0, vec![0, 0, 0, 0, 0], s0_ranges, vec![]),
+                (48, vec![6, 0, 0, 0, 6], s1_ranges, bw1.finish()),
             ],
         });
 
@@ -1157,5 +2016,708 @@ mod tests {
         });
         oom[32 + 8..32 + 12].copy_from_slice(&u32::MAX.to_le_bytes()); // num_anim_rot
         assert!(decode_acl_tracks(&oom, &[0], 1).is_err());
+    }
+
+    struct SynthAdvSegment {
+        pose_bits: u32,
+        sample_indices: u32,
+        fmts: Vec<u8>,
+        ranges: Vec<u8>,
+        anim: Vec<u8>,
+    }
+
+    struct SynthAdvClip<'a> {
+        version: u16,
+        rot_fmt: u8,
+        trans_fmt: u8,
+        num_tracks: u32,
+        num_samples: u32,
+        sample_rate: f32,
+        has_database: bool,
+        has_stripped_keyframes: bool,
+        pad_rot_fmts: bool,
+        db_clip_header_offset: u32,
+        rot_types: &'a [u8],
+        trans_types: &'a [u8],
+        const_data: Vec<u8>,
+        clip_ranges: Vec<u8>,
+        seg_starts: Vec<u32>,
+        segments: Vec<SynthAdvSegment>,
+    }
+
+    fn build_synth_adv_acl(c: SynthAdvClip<'_>) -> Vec<u8> {
+        let misc = ((c.trans_fmt as u32 & 1) << 3)
+            | ((c.rot_fmt as u32 & 0xF) << 4)
+            | ((c.has_database as u32) << 8)
+            | ((c.has_stripped_keyframes as u32) << 10);
+        let is_stripped = c.has_database || c.has_stripped_keyframes;
+        let num_anim_rot = c
+            .rot_types
+            .iter()
+            .filter(|&&t| t == SUBTRACK_ANIMATED)
+            .count() as u32;
+        let num_anim_trans = c
+            .trans_types
+            .iter()
+            .filter(|&&t| t == SUBTRACK_ANIMATED)
+            .count() as u32;
+        let num_const_rot = c
+            .rot_types
+            .iter()
+            .filter(|&&t| t == SUBTRACK_CONSTANT)
+            .count() as u32;
+        let num_const_trans = c
+            .trans_types
+            .iter()
+            .filter(|&&t| t == SUBTRACK_CONSTANT)
+            .count() as u32;
+        let var_rot = if c.rot_fmt == ROT_FMT_QUATF_DROP_W_VARIABLE {
+            num_anim_rot
+        } else {
+            0
+        };
+        let var_trans = if c.trans_fmt == VEC_FMT_VARIABLE {
+            num_anim_trans
+        } else {
+            0
+        };
+        let rot_slots = if c.pad_rot_fmts {
+            align_up(var_rot as usize, 4) as u32
+        } else {
+            var_rot
+        };
+        let num_var = rot_slots + var_trans;
+        let num_segments = c.segments.len() as u32;
+        let hdr_stride = if is_stripped { 20 } else { 16 };
+
+        let mut body = Vec::new();
+        if num_segments > 1 {
+            for &s in &c.seg_starts {
+                body.extend(s.to_le_bytes());
+            }
+        }
+        let db_hdr_rel = if c.has_database {
+            let rel = 52 + body.len();
+            body.extend(c.db_clip_header_offset.to_le_bytes());
+            rel as u32
+        } else {
+            0
+        };
+        let seg_hdrs_rel = 52 + body.len();
+        let seg_hdrs_pos = body.len();
+        body.resize(seg_hdrs_pos + (num_segments as usize) * hdr_stride, 0);
+
+        let sub_types_rel = 52 + body.len();
+        for w in encode_subtrack_words(c.rot_types) {
+            body.extend(w.to_le_bytes());
+        }
+        for w in encode_subtrack_words(c.trans_types) {
+            body.extend(w.to_le_bytes());
+        }
+
+        let const_rel = 52 + body.len();
+        body.extend(&c.const_data);
+
+        let clip_rel = 52 + body.len();
+        body.extend(&c.clip_ranges);
+        while body.len() % 4 != 0 {
+            body.push(0);
+        }
+
+        for (i, seg) in c.segments.iter().enumerate() {
+            let seg_data_rel = (52 + body.len()) as u32;
+            let hdr_off = seg_hdrs_pos + i * hdr_stride;
+            body[hdr_off..hdr_off + 4].copy_from_slice(&seg.pose_bits.to_le_bytes());
+            body[hdr_off + 12..hdr_off + 16].copy_from_slice(&seg_data_rel.to_le_bytes());
+            if is_stripped {
+                body[hdr_off + 16..hdr_off + 20].copy_from_slice(&seg.sample_indices.to_le_bytes());
+            }
+
+            body.extend(&seg.fmts);
+            while (52 + body.len()) % 2 != 0 {
+                body.push(0);
+            }
+            body.extend(&seg.ranges);
+            while (52 + body.len()) % 4 != 0 {
+                body.push(0);
+            }
+            body.extend(&seg.anim);
+        }
+
+        let mut payload = Vec::new();
+        payload.extend(ACL_TAG.to_le_bytes());
+        payload.extend(c.version.to_le_bytes());
+        payload.push(0);
+        payload.push(TRACK_TYPE_QVVF);
+        payload.extend(c.num_tracks.to_le_bytes());
+        payload.extend(c.num_samples.to_le_bytes());
+        payload.extend(c.sample_rate.to_le_bytes());
+        payload.extend(misc.to_le_bytes());
+        for v in [
+            num_segments,
+            num_var,
+            num_anim_rot,
+            num_anim_trans,
+            0u32,
+            num_const_rot,
+            num_const_trans,
+            0u32,
+            db_hdr_rel,
+            seg_hdrs_rel as u32,
+            sub_types_rel as u32,
+            const_rel as u32,
+            clip_rel as u32,
+        ] {
+            payload.extend(v.to_le_bytes());
+        }
+        payload.extend(body);
+
+        let total_size = (8 + payload.len()) as u32;
+        let hash = fnv1a_32(&payload);
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend(total_size.to_le_bytes());
+        out.extend(hash.to_le_bytes());
+        out.extend(payload);
+        out
+    }
+
+    struct SynthChunkSeg {
+        clip_hash: u32,
+        sample_indices: u32,
+        clip_header_offset: u32,
+        segment_header_offset: u32,
+        sample_bytes: Vec<u8>,
+    }
+
+    fn build_tier_bulk(chunks: &[Vec<SynthChunkSeg>]) -> (Vec<(u32, u32)>, Vec<u8>) {
+        let mut descs = Vec::with_capacity(chunks.len());
+        let mut bulk = Vec::new();
+        for (chunk_idx, segs) in chunks.iter().enumerate() {
+            let chunk_off = bulk.len() as u32;
+            let hdr_pos = bulk.len();
+            bulk.extend((chunk_idx as u32).to_le_bytes());
+            bulk.extend(0u32.to_le_bytes()); // chunk size placeholder
+            bulk.extend((segs.len() as u32).to_le_bytes());
+            let seg_hdrs_pos = bulk.len();
+            bulk.resize(seg_hdrs_pos + segs.len() * 20, 0);
+            for (s_i, seg) in segs.iter().enumerate() {
+                let samples_off = bulk.len() as u32;
+                bulk.extend(&seg.sample_bytes);
+                let sh = seg_hdrs_pos + s_i * 20;
+                bulk[sh..sh + 4].copy_from_slice(&seg.clip_hash.to_le_bytes());
+                bulk[sh + 4..sh + 8].copy_from_slice(&seg.sample_indices.to_le_bytes());
+                bulk[sh + 8..sh + 12].copy_from_slice(&samples_off.to_le_bytes());
+                bulk[sh + 12..sh + 16].copy_from_slice(&seg.clip_header_offset.to_le_bytes());
+                bulk[sh + 16..sh + 20].copy_from_slice(&seg.segment_header_offset.to_le_bytes());
+            }
+            bulk.extend([0u8; 15]); // SIMD tail padding
+            let chunk_size = (bulk.len() - hdr_pos) as u32;
+            bulk[hdr_pos + 4..hdr_pos + 8].copy_from_slice(&chunk_size.to_le_bytes());
+            descs.push((chunk_size, chunk_off));
+        }
+        (descs, bulk)
+    }
+
+    fn build_synth_db(
+        inline: bool,
+        clips: &[(u32, u32)],
+        medium_chunks: &[Vec<SynthChunkSeg>],
+        low_chunks: &[Vec<SynthChunkSeg>],
+    ) -> (Vec<u8>, Vec<u8>) {
+        let (m_descs, m_bulk) = build_tier_bulk(medium_chunks);
+        let (l_descs, l_bulk) = build_tier_bulk(low_chunks);
+
+        let mut db_body = vec![0u8; 56]; // database_header placeholder
+        for &(sz, off) in &m_descs {
+            db_body.extend(sz.to_le_bytes());
+            db_body.extend(off.to_le_bytes());
+        }
+        for &(sz, off) in &l_descs {
+            db_body.extend(sz.to_le_bytes());
+            db_body.extend(off.to_le_bytes());
+        }
+        let clip_meta_off = db_body.len() as u32;
+        for &(h, cho) in clips {
+            db_body.extend(h.to_le_bytes());
+            db_body.extend(cho.to_le_bytes());
+        }
+        let mut bulk_off = [u32::MAX, u32::MAX];
+        let mut ext_bulk = Vec::new();
+        if inline {
+            if !m_bulk.is_empty() {
+                bulk_off[0] = db_body.len() as u32;
+                db_body.extend(&m_bulk);
+            }
+            if !l_bulk.is_empty() {
+                bulk_off[1] = db_body.len() as u32;
+                db_body.extend(&l_bulk);
+            }
+        } else {
+            ext_bulk.extend(&m_bulk);
+            ext_bulk.extend(&l_bulk);
+        }
+
+        let num_segs = medium_chunks
+            .iter()
+            .chain(low_chunks.iter())
+            .map(Vec::len)
+            .sum::<usize>() as u32;
+        db_body[0..4].copy_from_slice(&ACL_DB_TAG.to_le_bytes());
+        db_body[4..6].copy_from_slice(&10u16.to_le_bytes());
+        db_body[6..8].copy_from_slice(&(inline as u16).to_le_bytes());
+        db_body[8..12].copy_from_slice(&(m_descs.len() as u32).to_le_bytes());
+        db_body[12..16].copy_from_slice(&(l_descs.len() as u32).to_le_bytes());
+        db_body[16..20].copy_from_slice(&4096u32.to_le_bytes());
+        db_body[20..24].copy_from_slice(&(clips.len() as u32).to_le_bytes());
+        db_body[24..28].copy_from_slice(&num_segs.to_le_bytes());
+        db_body[28..32].copy_from_slice(&clip_meta_off.to_le_bytes());
+        db_body[32..36].copy_from_slice(&(m_bulk.len() as u32).to_le_bytes());
+        db_body[36..40].copy_from_slice(&(l_bulk.len() as u32).to_le_bytes());
+        db_body[40..44].copy_from_slice(&bulk_off[0].to_le_bytes());
+        db_body[44..48].copy_from_slice(&bulk_off[1].to_le_bytes());
+        db_body[48..52].copy_from_slice(&fnv1a_32(&m_bulk).to_le_bytes());
+        db_body[52..56].copy_from_slice(&fnv1a_32(&l_bulk).to_le_bytes());
+
+        let total_size = (8 + db_body.len()) as u32;
+        let db_hash = fnv1a_32(&db_body);
+        let mut out = Vec::with_capacity(8 + db_body.len());
+        out.extend(total_size.to_le_bytes());
+        out.extend(db_hash.to_le_bytes());
+        out.extend(db_body);
+        (out, ext_bulk)
+    }
+
+    #[test]
+    fn decodes_stripped_keyframes_multi_segment_sentinel_and_nlerp_hemisphere() {
+        // 5 frames across 2 segments ([0..3), [3..5)) with 0xFFFFFFFF sentinel at seg_starts[2].
+        // Version 10 clip with QUATF_FULL / VEC_FMT_FULL and stripped keyframes across 2 segments.
+        // Segment 0 (3 frames): tier 0 keeps frames 0 & 2 (mask = 0b101 << 29 = 0xA000_0000), frame 1 stripped.
+        //   Frame 0: rot = (0, 0, 0, 1), trans = [0, 0, 0]
+        //   Frame 2: rot = (0, 0, sin(60deg), cos(60deg)) = (0, 0, 0.8660254, 0.5) stored as (-0, -0, -0.8660254, -0.5)
+        //            in FULL quatf format to exercise NLERP hemisphere flip! trans = [10, 20, 30]
+        // Segment 1 (2 frames): tier 0 keeps frames 0 & 1 (mask = 0xC000_0000).
+        let mut bw0 = BitWriterBe::new();
+        // Stored sample 0 (local_f = 0)
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0] {
+            bw0.push_f32(f);
+        }
+        // Stored sample 1 (local_f = 2) -> negated hemisphere!
+        for f in [0.0f32, 0.0, -0.8660254, -0.5, 10.0, 20.0, 30.0] {
+            bw0.push_f32(f);
+        }
+
+        let mut bw1 = BitWriterBe::new();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 10.0, 20.0, 30.0] {
+            bw1.push_f32(f);
+        }
+        for f in [0.0f32, 0.0, 0.0, 1.0, 20.0, 40.0, 60.0] {
+            bw1.push_f32(f);
+        }
+
+        let pose_bits = 7 * 32;
+        let clip = build_synth_adv_acl(SynthAdvClip {
+            version: 10,
+            rot_fmt: ROT_FMT_QUATF_FULL,
+            trans_fmt: VEC_FMT_FULL,
+            num_tracks: 1,
+            num_samples: 5,
+            sample_rate: 30.0,
+            has_database: false,
+            has_stripped_keyframes: true,
+            pad_rot_fmts: false,
+            db_clip_header_offset: 0,
+            rot_types: &[SUBTRACK_ANIMATED],
+            trans_types: &[SUBTRACK_ANIMATED],
+            const_data: vec![],
+            clip_ranges: vec![],
+            seg_starts: vec![0, 3, u32::MAX],
+            segments: vec![
+                SynthAdvSegment {
+                    pose_bits,
+                    sample_indices: 0xA000_0000, // frames 0 and 2
+                    fmts: vec![],
+                    ranges: vec![],
+                    anim: bw0.finish(),
+                },
+                SynthAdvSegment {
+                    pose_bits,
+                    sample_indices: 0xC000_0000, // frames 0 and 1
+                    fmts: vec![],
+                    ranges: vec![],
+                    anim: bw1.finish(),
+                },
+            ],
+        });
+
+        let decoded = decode_acl_tracks(&clip, &[0], 1).unwrap();
+        assert_eq!(decoded.num_frames, 5);
+        let tr = &decoded.tracks[0];
+        // Frame 1 is halfway between [0,0,0] and [10,20,30] -> [5, 10, 15]
+        assert!((tr.translations[1][0] - 5.0).abs() < 1e-4);
+        assert!((tr.translations[1][1] - 10.0).abs() < 1e-4);
+        assert!((tr.translations[1][2] - 15.0).abs() < 1e-4);
+        // Frame 1 rotation: NLERP between (0,0,0,1) and flipped (0,0,0.8660254,0.5) -> (0,0,0.5,0.8660254)
+        assert!((tr.rotations[1][2].abs() - 0.5).abs() < 1e-3);
+        assert!((tr.rotations[1][3].abs() - 0.8660254).abs() < 1e-3);
+        // Segment 1 frames 3 and 4
+        assert_eq!(tr.translations[3], [10.0, 20.0, 30.0]);
+        assert_eq!(tr.translations[4], [20.0, 40.0, 60.0]);
+    }
+
+    #[test]
+    fn decodes_v9_padded_rotation_format_and_raw_sentinel_31() {
+        // Version 9 (v02_01_99_1): 1 animated rot + 1 animated trans with variable formats.
+        // Real ACL pads rotation format_per_track_data to 4 bytes (num_anim_var_sub_tracks = 4 + 1 = 5),
+        // and uses 31 for 32-bit raw!
+        let mut clip_ranges = Vec::new();
+        for f in [
+            0.0f32, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0, 10.0, 10.0,
+        ] {
+            clip_ranges.extend(f.to_le_bytes());
+        }
+        let mut bw = BitWriterBe::new();
+        // Frame 0: rot raw 32-bit (0.25, 0, 0), trans 8-bit (0, 0, 0)
+        bw.push_f32(0.25);
+        bw.push_f32(0.0);
+        bw.push_f32(0.0);
+        bw.push_bits(0, 8);
+        bw.push_bits(0, 8);
+        bw.push_bits(0, 8);
+        // Frame 1: rot raw 32-bit (0.5, 0, 0), trans 8-bit (255, 0, 0) -> x=10
+        bw.push_f32(0.5);
+        bw.push_f32(0.0);
+        bw.push_f32(0.0);
+        bw.push_bits(255, 8);
+        bw.push_bits(0, 8);
+        bw.push_bits(0, 8);
+
+        let pose_bits = 3 * 32 + 3 * 8;
+        let clip = build_synth_adv_acl(SynthAdvClip {
+            version: 9,
+            rot_fmt: ROT_FMT_QUATF_DROP_W_VARIABLE,
+            trans_fmt: VEC_FMT_VARIABLE,
+            num_tracks: 1,
+            num_samples: 2,
+            sample_rate: 30.0,
+            has_database: false,
+            has_stripped_keyframes: false,
+            pad_rot_fmts: true,
+            db_clip_header_offset: 0,
+            rot_types: &[SUBTRACK_ANIMATED],
+            trans_types: &[SUBTRACK_ANIMATED],
+            const_data: vec![],
+            clip_ranges,
+            seg_starts: vec![0, 2],
+            segments: vec![SynthAdvSegment {
+                pose_bits,
+                sample_indices: 0,
+                fmts: vec![31, 0, 0, 0, 8], // 4 padded rot slots + 1 trans slot
+                ranges: vec![],
+                anim: bw.finish(),
+            }],
+        });
+
+        let decoded = decode_acl_tracks(&clip, &[0], 1).unwrap();
+        assert!((decoded.tracks[0].rotations[0][0] - 0.25).abs() < 1e-4);
+        assert!((decoded.tracks[0].rotations[1][0] - 0.5).abs() < 1e-4);
+        assert!((decoded.tracks[0].translations[1][0] - 10.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn decodes_database_split_tier_merge_and_stripped_lowest_tier() {
+        // 5 frames in 1 segment:
+        //   Tier 0 (clip):   frames 0 and 4 (0x8800_0000) -> trans [0,0,0], [40,0,0]
+        //   Tier 1 (medium): frame 2        (0x2000_0000) -> trans [200,0,0] (distinct non-linear value!)
+        //   Tier 2 (low):    frame 1        (0x4000_0000) -> trans [100,0,0]
+        //   Frame 3 is stripped from all tiers -> interpolated halfway between frame 2 (200) and frame 4 (40) = 120!
+        let mut t0 = BitWriterBe::new();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0] {
+            t0.push_f32(f);
+        }
+        for f in [0.0f32, 0.0, 0.0, 1.0, 40.0, 0.0, 0.0] {
+            t0.push_f32(f);
+        }
+        let pose_bits = 7 * 32;
+        let clip = build_synth_adv_acl(SynthAdvClip {
+            version: 10,
+            rot_fmt: ROT_FMT_QUATF_FULL,
+            trans_fmt: VEC_FMT_FULL,
+            num_tracks: 1,
+            num_samples: 5,
+            sample_rate: 30.0,
+            has_database: true,
+            has_stripped_keyframes: false,
+            pad_rot_fmts: false,
+            db_clip_header_offset: 0,
+            rot_types: &[SUBTRACK_ANIMATED],
+            trans_types: &[SUBTRACK_ANIMATED],
+            const_data: vec![],
+            clip_ranges: vec![],
+            seg_starts: vec![0, 5],
+            segments: vec![SynthAdvSegment {
+                pose_bits,
+                sample_indices: 0x8800_0000,
+                fmts: vec![],
+                ranges: vec![],
+                anim: t0.finish(),
+            }],
+        });
+        let clip_hash = read_u32_le(&clip, 4).unwrap();
+
+        let mut t1 = BitWriterBe::new();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 200.0, 0.0, 0.0] {
+            t1.push_f32(f);
+        }
+        let mut t2 = BitWriterBe::new();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 100.0, 0.0, 0.0] {
+            t2.push_f32(f);
+        }
+
+        let med_seg = SynthChunkSeg {
+            clip_hash,
+            sample_indices: 0x2000_0000,
+            clip_header_offset: 0,
+            segment_header_offset: 8,
+            sample_bytes: t1.finish(),
+        };
+        let low_seg = SynthChunkSeg {
+            clip_hash,
+            sample_indices: 0x4000_0000,
+            clip_header_offset: 0,
+            segment_header_offset: 8,
+            sample_bytes: t2.finish(),
+        };
+
+        // 1) External bulk (CookedBulkData) with both medium + low tiers.
+        let (db_bytes, ext_bulk) =
+            build_synth_db(false, &[(clip_hash, 0)], &[vec![med_seg]], &[vec![low_seg]]);
+        let db = parse_acl_database_with_bulk(&db_bytes, Some(&ext_bulk)).unwrap();
+        let decoded = decode_acl_tracks_with_db(&clip, &[0], 1, Some(&db)).unwrap();
+        let tx: Vec<f32> = decoded.tracks[0]
+            .translations
+            .iter()
+            .map(|v| v[0])
+            .collect();
+        assert_eq!(tx, vec![0.0, 100.0, 200.0, 120.0, 40.0]);
+
+        // 2) Inline bulk with lowest tier stripped (medium only: frames 0, 2, 4 stored; 1 & 3 interpolated!).
+        let med_seg2 = SynthChunkSeg {
+            clip_hash,
+            sample_indices: 0x2000_0000,
+            clip_header_offset: 0,
+            segment_header_offset: 8,
+            sample_bytes: {
+                let mut b = BitWriterBe::new();
+                for f in [0.0f32, 0.0, 0.0, 1.0, 200.0, 0.0, 0.0] {
+                    b.push_f32(f);
+                }
+                b.finish()
+            },
+        };
+        let (inline_db_bytes, _) = build_synth_db(true, &[(clip_hash, 0)], &[vec![med_seg2]], &[]);
+        let inline_db = parse_acl_database(&inline_db_bytes).unwrap();
+        let decoded_no_low = decode_acl_tracks_with_db(&clip, &[0], 1, Some(&inline_db)).unwrap();
+        let tx2: Vec<f32> = decoded_no_low.tracks[0]
+            .translations
+            .iter()
+            .map(|v| v[0])
+            .collect();
+        assert_eq!(tx2, vec![0.0, 100.0, 200.0, 120.0, 40.0]);
+    }
+
+    #[test]
+    fn rejects_corrupt_stripped_masks_and_database_oom() {
+        // Zero sample_indices on stripped clip -> InvalidData (no underflow/panic)
+        let bad_mask = build_synth_adv_acl(SynthAdvClip {
+            version: 10,
+            rot_fmt: ROT_FMT_QUATF_FULL,
+            trans_fmt: VEC_FMT_FULL,
+            num_tracks: 1,
+            num_samples: 3,
+            sample_rate: 30.0,
+            has_database: false,
+            has_stripped_keyframes: true,
+            pad_rot_fmts: false,
+            db_clip_header_offset: 0,
+            rot_types: &[SUBTRACK_ANIMATED],
+            trans_types: &[SUBTRACK_ANIMATED],
+            const_data: vec![],
+            clip_ranges: vec![],
+            seg_starts: vec![0, 3],
+            segments: vec![SynthAdvSegment {
+                pose_bits: 7 * 32,
+                sample_indices: 0,
+                fmts: vec![],
+                ranges: vec![],
+                anim: vec![],
+            }],
+        });
+        assert!(matches!(
+            decode_acl_tracks(&bad_mask, &[0], 1),
+            Err(ParseError::InvalidData { .. })
+        ));
+
+        // Segment > 32 frames on stripped clip -> InvalidData
+        let mut bw = BitWriterBe::new();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0] {
+            bw.push_f32(f);
+        }
+        let seg_gt_32 = build_synth_adv_acl(SynthAdvClip {
+            version: 10,
+            rot_fmt: ROT_FMT_QUATF_FULL,
+            trans_fmt: VEC_FMT_FULL,
+            num_tracks: 1,
+            num_samples: 33,
+            sample_rate: 30.0,
+            has_database: false,
+            has_stripped_keyframes: true,
+            pad_rot_fmts: false,
+            db_clip_header_offset: 0,
+            rot_types: &[SUBTRACK_ANIMATED],
+            trans_types: &[SUBTRACK_ANIMATED],
+            const_data: vec![],
+            clip_ranges: vec![],
+            seg_starts: vec![0, 33],
+            segments: vec![SynthAdvSegment {
+                pose_bits: 7 * 32,
+                sample_indices: 0x8000_0000,
+                fmts: vec![],
+                ranges: vec![],
+                anim: bw.finish(),
+            }],
+        });
+        assert!(matches!(
+            decode_acl_tracks(&seg_gt_32, &[0], 1),
+            Err(ParseError::InvalidData { .. })
+        ));
+
+        // Corrupt database header with u32::MAX num_chunks -> InvalidData without OOM
+        let (mut bad_db, _) = build_synth_db(true, &[], &[], &[]);
+        bad_db[8 + 8..8 + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_acl_database(&bad_db).is_err());
+
+        // seg_starts ending < num_samples (truncation gap) -> InvalidData
+        let bad_seg_end = build_synth_adv_acl(SynthAdvClip {
+            version: 10,
+            rot_fmt: ROT_FMT_QUATF_FULL,
+            trans_fmt: VEC_FMT_FULL,
+            num_tracks: 1,
+            num_samples: 6,
+            sample_rate: 30.0,
+            has_database: false,
+            has_stripped_keyframes: false,
+            pad_rot_fmts: false,
+            db_clip_header_offset: 0,
+            rot_types: &[SUBTRACK_DEFAULT],
+            trans_types: &[SUBTRACK_DEFAULT],
+            const_data: vec![],
+            clip_ranges: vec![],
+            seg_starts: vec![0, 3, 5],
+            segments: vec![
+                SynthAdvSegment {
+                    pose_bits: 0,
+                    sample_indices: 0,
+                    fmts: vec![],
+                    ranges: vec![],
+                    anim: vec![],
+                },
+                SynthAdvSegment {
+                    pose_bits: 0,
+                    sample_indices: 0,
+                    fmts: vec![],
+                    ranges: vec![],
+                    anim: vec![],
+                },
+            ],
+        });
+        assert!(matches!(
+            decode_acl_tracks(&bad_seg_end, &[0], 1),
+            Err(ParseError::InvalidData { .. })
+        ));
+
+        // Empty segment (seg_starts[1] == seg_starts[2]) -> InvalidData
+        let empty_seg = build_synth_adv_acl(SynthAdvClip {
+            version: 10,
+            rot_fmt: ROT_FMT_QUATF_FULL,
+            trans_fmt: VEC_FMT_FULL,
+            num_tracks: 1,
+            num_samples: 4,
+            sample_rate: 30.0,
+            has_database: false,
+            has_stripped_keyframes: false,
+            pad_rot_fmts: false,
+            db_clip_header_offset: 0,
+            rot_types: &[SUBTRACK_DEFAULT],
+            trans_types: &[SUBTRACK_DEFAULT],
+            const_data: vec![],
+            clip_ranges: vec![],
+            seg_starts: vec![0, 2, 2, 4],
+            segments: vec![
+                SynthAdvSegment {
+                    pose_bits: 0,
+                    sample_indices: 0,
+                    fmts: vec![],
+                    ranges: vec![],
+                    anim: vec![],
+                },
+                SynthAdvSegment {
+                    pose_bits: 0,
+                    sample_indices: 0,
+                    fmts: vec![],
+                    ranges: vec![],
+                    anim: vec![],
+                },
+                SynthAdvSegment {
+                    pose_bits: 0,
+                    sample_indices: 0,
+                    fmts: vec![],
+                    ranges: vec![],
+                    anim: vec![],
+                },
+            ],
+        });
+        assert!(matches!(
+            decode_acl_tracks(&empty_seg, &[0], 1),
+            Err(ParseError::InvalidData { .. })
+        ));
+    }
+
+    #[test]
+    fn decodes_32_frame_stripped_segment_without_shift_overflow() {
+        let mut bw = BitWriterBe::new();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0] {
+            bw.push_f32(f);
+        }
+        for f in [0.0f32, 0.0, 0.0, 1.0, 31.0, 62.0, 93.0] {
+            bw.push_f32(f);
+        }
+        let clip = build_synth_adv_acl(SynthAdvClip {
+            version: 10,
+            rot_fmt: ROT_FMT_QUATF_FULL,
+            trans_fmt: VEC_FMT_FULL,
+            num_tracks: 1,
+            num_samples: 32,
+            sample_rate: 30.0,
+            has_database: false,
+            has_stripped_keyframes: true,
+            pad_rot_fmts: false,
+            db_clip_header_offset: 0,
+            rot_types: &[SUBTRACK_ANIMATED],
+            trans_types: &[SUBTRACK_ANIMATED],
+            const_data: vec![],
+            clip_ranges: vec![],
+            seg_starts: vec![0, 32],
+            segments: vec![SynthAdvSegment {
+                pose_bits: 7 * 32,
+                sample_indices: 0x8000_0001, // frames 0 and 31
+                fmts: vec![],
+                ranges: vec![],
+                anim: bw.finish(),
+            }],
+        });
+        let decoded = decode_acl_tracks(&clip, &[0], 1).unwrap();
+        assert_eq!(decoded.num_frames, 32);
+        assert!((decoded.tracks[0].translations[15][0] - 15.0).abs() < 1e-4);
+        assert!((decoded.tracks[0].translations[31][2] - 93.0).abs() < 1e-4);
     }
 }

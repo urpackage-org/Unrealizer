@@ -44,6 +44,8 @@ const VIEWABLE_CLASSES: &[&str] = &[
     "Texture",
     "Texture2D",
     "TextureCube",
+    "TextureCubeArray",
+    "Texture2DArray",
     "Cubemap",
     "Material",
     "MaterialInstance",
@@ -78,8 +80,17 @@ const VIEWABLE_CLASSES: &[&str] = &[
 pub fn is_texture_class(class: &str) -> bool {
     matches!(
         class.to_ascii_lowercase().as_str(),
-        "texture" | "texture2d" | "texturecube" | "cubemap"
+        "texture" | "texture2d" | "texturecube" | "texturecubearray" | "texture2darray" | "cubemap"
     )
+}
+
+fn ue45_texture_label(pkg: &Package, exp: &unrealizer_core::package::ExportEntry) -> String {
+    let gen = match pkg.header.generation {
+        EngineGeneration::Ue5 => "UE5",
+        _ => "UE4",
+    };
+    let class = export_class_name(pkg, exp);
+    format!("{gen} {class}")
 }
 
 /// True when `class` is a UE2/UE3/UE4/UE5 shader or material export class.
@@ -579,9 +590,14 @@ fn parse_wav_info(bytes: &[u8]) -> (Option<u32>, Option<u16>, Option<f32>, Vec<f
 fn view_audio_from_ir(sound: unrealizer_core::ir::sound::IrSound, source: String) -> ViewAudio {
     use unrealizer_core::ir::sound::AudioFormat;
     let format_label = format!("{:?}", sound.format).to_ascii_uppercase();
-    // UE3 sounds are Ogg Vorbis: decode them so they get a waveform and play
-    // (and save) as WAV with any player.
-    let decoded = (sound.format == AudioFormat::Ogg)
+    // Decode compressed/ADPCM audio to PCM WAV so it gets a waveform and plays
+    // (and saves) with any player.
+    let should_decode = matches!(
+        sound.format,
+        AudioFormat::Ogg | AudioFormat::Adpcm | AudioFormat::Opus | AudioFormat::Binka
+    ) || (sound.format == AudioFormat::Wav
+        && unrealizer_core::codecs::audio::parse_wav(&sound.data).is_ok_and(|i| i.format_tag != 1));
+    let decoded = should_decode
         .then(|| unrealizer_core::codecs::audio::to_wav(&sound).ok())
         .flatten();
     let (ext, bytes) = match decoded {
@@ -838,15 +854,14 @@ where
                             .iter()
                             .find(|e| {
                                 let c = export_class_name(&tp.package, e);
-                                c.eq_ignore_ascii_case("Texture2D")
+                                is_texture_class(&c)
                                     && target_name
                                         .is_some_and(|o| e.object_name.eq_ignore_ascii_case(o))
                             })
                             .or_else(|| {
                                 target_name.is_none().then(|| {
                                     tp.package.exports.iter().find(|e| {
-                                        export_class_name(&tp.package, e)
-                                            .eq_ignore_ascii_case("Texture2D")
+                                        is_texture_class(&export_class_name(&tp.package, e))
                                     })
                                 })?
                             });
@@ -888,8 +903,15 @@ where
 
     if let Some(obj) = object {
         if is_texture_class(&obj.class) {
-            let exp = find_by_class(&["Texture2D", "TextureCube", "Cubemap", "Texture"])
-                .with_context(|| format!("texture {} not found", obj.name))?;
+            let exp = find_by_class(&[
+                "Texture2D",
+                "TextureCube",
+                "TextureCubeArray",
+                "Texture2DArray",
+                "Cubemap",
+                "Texture",
+            ])
+            .with_context(|| format!("texture {} not found", obj.name))?;
             let tex = ue45::texture::read_texture(&lp.package, exp, &lp.data, lp.bulk.as_deref())?;
             let image = ViewImage::from_ir(&tex)
                 .ok_or_else(|| anyhow!("texture {} has no decoded image mips", tex.name))?;
@@ -915,7 +937,14 @@ where
         bail!("{} ({}) is not a texture or material", obj.name, obj.class);
     }
 
-    if let Some(exp) = find_by_class(&["Texture2D", "TextureCube", "Cubemap", "Texture"]) {
+    if let Some(exp) = find_by_class(&[
+        "Texture2D",
+        "TextureCube",
+        "TextureCubeArray",
+        "Texture2DArray",
+        "Cubemap",
+        "Texture",
+    ]) {
         let tex = ue45::texture::read_texture(&lp.package, exp, &lp.data, lp.bulk.as_deref())?;
         let image = ViewImage::from_ir(&tex)
             .ok_or_else(|| anyhow!("texture {} has no decoded image mips", tex.name))?;
@@ -1253,7 +1282,7 @@ where
         if let Ok(tp) = load_pkg(pkg_path) {
             if let Some(exp) = tp.package.exports.iter().find(|e| {
                 let c = export_class_name(&tp.package, e);
-                c.eq_ignore_ascii_case("Texture2D")
+                is_texture_class(&c)
                     && res
                         .material
                         .base_color_map
@@ -1266,7 +1295,7 @@ where
                     let mut vt = view_texture_from_ir(
                         &tex,
                         format!("{source} › {}", res.material.name),
-                        "UE4 Texture2D".into(),
+                        ue45_texture_label(&tp.package, exp),
                     )?;
                     let m = &res.material;
                     vt.shader_summary = Some(format!(
@@ -1338,17 +1367,21 @@ where
                 "cooked UE4/UE5 packages do not contain UnrealScript source"
             ));
         }
-        if matches!(
-            obj.class.to_ascii_lowercase().as_str(),
-            "texture" | "texture2d" | "texturecube" | "cubemap"
-        ) {
-            let exp = find_by_class(&["Texture2D", "TextureCube", "Cubemap", "Texture"])
-                .with_context(|| format!("texture {} not found in {source}", obj.name))?;
+        if is_texture_class(&obj.class) {
+            let exp = find_by_class(&[
+                "Texture2D",
+                "TextureCube",
+                "TextureCubeArray",
+                "Texture2DArray",
+                "Cubemap",
+                "Texture",
+            ])
+            .with_context(|| format!("texture {} not found in {source}", obj.name))?;
             let tex = ue45::texture::read_texture(&lp.package, exp, &lp.data, lp.bulk.as_deref())?;
             return Ok(LoadedAsset::Texture(view_texture_from_ir(
                 &tex,
                 source,
-                "UE4 Texture2D".into(),
+                ue45_texture_label(&lp.package, exp),
             )?));
         }
         if matches!(
@@ -1382,12 +1415,19 @@ where
             lp, None, source, load_pkg,
         )?));
     }
-    if let Some(exp) = find_by_class(&["Texture2D", "TextureCube", "Cubemap", "Texture"]) {
+    if let Some(exp) = find_by_class(&[
+        "Texture2D",
+        "TextureCube",
+        "TextureCubeArray",
+        "Texture2DArray",
+        "Cubemap",
+        "Texture",
+    ]) {
         let tex = ue45::texture::read_texture(&lp.package, exp, &lp.data, lp.bulk.as_deref())?;
         return Ok(LoadedAsset::Texture(view_texture_from_ir(
             &tex,
             source,
-            "UE4 Texture2D".into(),
+            ue45_texture_label(&lp.package, exp),
         )?));
     }
     if let Some(exp) = find_by_class(&["Material", "MaterialInstanceConstant"]) {
@@ -3636,6 +3676,21 @@ mod tests {
             let candidates = candidate_material_packages(&ukx);
             assert!(candidates.contains(&ukx));
             assert!(candidates.len() > 1);
+        }
+    }
+
+    #[test]
+    fn texture_classes_include_cube_cube_array_and_2d_array() {
+        for cls in [
+            "Texture",
+            "Texture2D",
+            "TextureCube",
+            "TextureCubeArray",
+            "Texture2DArray",
+            "Cubemap",
+        ] {
+            assert!(is_texture_class(cls), "{cls}");
+            assert!(VIEWABLE_CLASSES.contains(&cls), "{cls}");
         }
     }
 }

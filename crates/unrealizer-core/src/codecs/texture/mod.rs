@@ -240,29 +240,26 @@ pub(crate) fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits((sign << 31) | ((exp + 112) << 23) | (frac << 13))
 }
 
-/// Decode little-endian 64-bit IEEE-754 half-float RGBA (`PF_FloatRGBA`) to RGBA8.
-/// Applies Reinhard tone-mapping when any finite RGB sample exceeds 1.0, then
-/// linear-to-sRGB gamma on RGB and linear clamping on A.
-fn decode_float_rgba(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
-    let (pixel_count, needed) =
-        checked_byte_len(width as usize, height as usize, 8, data.len(), "FloatRGBA")?;
+/// Shared HDR/linear float RGBA-to-RGBA8 converter: applies Reinhard tone mapping
+/// when any finite RGB sample exceeds `1.0`, keeps `+Inf` at `1.0` and
+/// `NaN`/`<= 0.0` at `0.0`, applies `powf(1.0 / 2.2)` gamma to RGB, and clamps
+/// linear alpha to `[0.0, 1.0]`.
+fn encode_hdr_rgba_f32<F>(pixel_count: usize, mut sample: F) -> Vec<u8>
+where
+    F: FnMut(usize) -> [f32; 4],
+{
     let mut has_hdr = false;
-    for px in data[..needed].as_chunks::<8>().0 {
-        for ch in 0..3 {
-            let v = f16_to_f32(u16::from_le_bytes([px[ch * 2], px[ch * 2 + 1]]));
-            if v.is_finite() && v > 1.0 {
-                has_hdr = true;
-                break;
-            }
-        }
-        if has_hdr {
+    for i in 0..pixel_count {
+        let px = sample(i);
+        if px[..3].iter().any(|&v| v.is_finite() && v > 1.0) {
+            has_hdr = true;
             break;
         }
     }
     let mut out = Vec::with_capacity(pixel_count * 4);
-    for px in data[..needed].as_chunks::<8>().0 {
-        for ch in 0..3 {
-            let v = f16_to_f32(u16::from_le_bytes([px[ch * 2], px[ch * 2 + 1]]));
+    for i in 0..pixel_count {
+        let px = sample(i);
+        for &v in &px[..3] {
             let mapped = if v.is_nan() || v <= 0.0 {
                 0.0
             } else if v.is_infinite() {
@@ -276,17 +273,129 @@ fn decode_float_rgba(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
             let srgb = mapped.clamp(0.0, 1.0).powf(1.0 / 2.2);
             out.push((srgb * 255.0).round() as u8);
         }
-        let alpha = f16_to_f32(u16::from_le_bytes([px[6], px[7]]));
+        let alpha = px[3];
         let a_clamped = if alpha.is_finite() {
             alpha.clamp(0.0, 1.0)
+        } else if alpha == f32::INFINITY {
+            1.0
         } else {
-            if alpha == f32::INFINITY {
-                1.0
-            } else {
-                0.0
-            }
+            0.0
         };
         out.push((a_clamped * 255.0).round() as u8);
+    }
+    out
+}
+
+/// Decode little-endian 64-bit IEEE-754 half-float RGBA (`PF_FloatRGBA` / `TSF_RGBA16F`) to RGBA8.
+fn decode_float_rgba(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    let (pixel_count, needed) =
+        checked_byte_len(width as usize, height as usize, 8, data.len(), "FloatRGBA")?;
+    let slice = &data[..needed];
+    Ok(encode_hdr_rgba_f32(pixel_count, |i| {
+        let px = &slice[i * 8..i * 8 + 8];
+        [
+            f16_to_f32(u16::from_le_bytes([px[0], px[1]])),
+            f16_to_f32(u16::from_le_bytes([px[2], px[3]])),
+            f16_to_f32(u16::from_le_bytes([px[4], px[5]])),
+            f16_to_f32(u16::from_le_bytes([px[6], px[7]])),
+        ]
+    }))
+}
+
+/// Decode little-endian 128-bit IEEE-754 float32 RGBA (`TSF_RGBA32F`) to RGBA8.
+pub fn decode_float32_rgba(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    let (pixel_count, needed) =
+        checked_byte_len(width as usize, height as usize, 16, data.len(), "RGBA32F")?;
+    let slice = &data[..needed];
+    Ok(encode_hdr_rgba_f32(pixel_count, |i| {
+        let px = &slice[i * 16..i * 16 + 16];
+        [
+            f32::from_le_bytes([px[0], px[1], px[2], px[3]]),
+            f32::from_le_bytes([px[4], px[5], px[6], px[7]]),
+            f32::from_le_bytes([px[8], px[9], px[10], px[11]]),
+            f32::from_le_bytes([px[12], px[13], px[14], px[15]]),
+        ]
+    }))
+}
+
+/// Decode little-endian 16-bit IEEE-754 half-float single-channel (`TSF_R16F`) to RGBA8.
+pub fn decode_r16f(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    let (pixel_count, needed) =
+        checked_byte_len(width as usize, height as usize, 2, data.len(), "R16F")?;
+    let slice = &data[..needed];
+    Ok(encode_hdr_rgba_f32(pixel_count, |i| {
+        let r = f16_to_f32(u16::from_le_bytes([slice[i * 2], slice[i * 2 + 1]]));
+        [r, r, r, 1.0]
+    }))
+}
+
+/// Decode little-endian 32-bit IEEE-754 float32 single-channel (`TSF_R32F`) to RGBA8.
+pub fn decode_r32f(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    let (pixel_count, needed) =
+        checked_byte_len(width as usize, height as usize, 4, data.len(), "R32F")?;
+    let slice = &data[..needed];
+    Ok(encode_hdr_rgba_f32(pixel_count, |i| {
+        let px = &slice[i * 4..i * 4 + 4];
+        let r = f32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+        [r, r, r, 1.0]
+    }))
+}
+
+/// Decode 32-bit shared-exponent `[B, G, R, E]` (`TSF_BGRE8`) to RGBA8.
+pub fn decode_bgre8(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    let (pixel_count, needed) =
+        checked_byte_len(width as usize, height as usize, 4, data.len(), "BGRE8")?;
+    let slice = &data[..needed];
+    Ok(encode_hdr_rgba_f32(pixel_count, |i| {
+        let px = &slice[i * 4..i * 4 + 4];
+        let e = px[3];
+        if e == 0 {
+            [0.0, 0.0, 0.0, 1.0]
+        } else {
+            let scale = f32::exp2((e as i32 - 128) as f32) / 255.0;
+            [
+                px[2] as f32 * scale,
+                px[1] as f32 * scale,
+                px[0] as f32 * scale,
+                1.0,
+            ]
+        }
+    }))
+}
+
+/// Decode 32-bit shared-exponent `[R, G, B, E]` (`TSF_RGBE8`) to RGBA8.
+pub fn decode_rgbe8(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    let (pixel_count, needed) =
+        checked_byte_len(width as usize, height as usize, 4, data.len(), "RGBE8")?;
+    let slice = &data[..needed];
+    Ok(encode_hdr_rgba_f32(pixel_count, |i| {
+        let px = &slice[i * 4..i * 4 + 4];
+        let e = px[3];
+        if e == 0 {
+            [0.0, 0.0, 0.0, 1.0]
+        } else {
+            let scale = f32::exp2((e as i32 - 128) as f32) / 255.0;
+            [
+                px[0] as f32 * scale,
+                px[1] as f32 * scale,
+                px[2] as f32 * scale,
+                1.0,
+            ]
+        }
+    }))
+}
+
+/// Decode 64-bit little-endian `RGBA16` (`TSF_RGBA16`) to RGBA8 by taking the high byte of each channel.
+pub fn decode_rgba16(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    let (pixel_count, needed) =
+        checked_byte_len(width as usize, height as usize, 8, data.len(), "RGBA16")?;
+    let mut out = Vec::with_capacity(pixel_count * 4);
+    for px in data[..needed].as_chunks::<8>().0 {
+        let r = (u16::from_le_bytes([px[0], px[1]]) >> 8) as u8;
+        let g = (u16::from_le_bytes([px[2], px[3]]) >> 8) as u8;
+        let b = (u16::from_le_bytes([px[4], px[5]]) >> 8) as u8;
+        let a = (u16::from_le_bytes([px[6], px[7]]) >> 8) as u8;
+        out.extend_from_slice(&[r, g, b, a]);
     }
     Ok(out)
 }
@@ -364,8 +473,8 @@ fn decode_l8(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
     Ok(rgba)
 }
 
-/// Expand 16-bit little-endian grayscale (`TEXF_G16`) to RGBA8 by taking the high byte.
-fn decode_g16(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
+/// Expand 16-bit little-endian grayscale (`TEXF_G16` / `TSF_G16`) to RGBA8 by taking the high byte.
+pub fn decode_g16(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
     let (pixel_count, needed) = checked_byte_len(width, height, 2, data.len(), "G16")?;
     let mut rgba = Vec::with_capacity(pixel_count * 4);
     for pair in data[..needed].as_chunks::<2>().0 {
@@ -657,5 +766,52 @@ mod tests {
         let bgra = [0x10u8, 0x40, 0xC0, 0xFF, 0x80, 0x20, 0x00, 0xAA];
         let rgba = decode_texture_data(TEXF_RGBA8, &bgra, 2, 1, None).unwrap();
         assert_eq!(rgba, vec![0xC0, 0x40, 0x10, 0xFF, 0x00, 0x20, 0x80, 0xAA]);
+    }
+
+    #[test]
+    fn decodes_rgba16_float32_r16f_r32f_and_rgbe_variants() {
+        let mut rgba16 = Vec::new();
+        for v in [0x1234u16, 0x5678, 0x9ABC, 0xDEF0] {
+            rgba16.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(
+            decode_rgba16(&rgba16, 1, 1).unwrap(),
+            vec![0x12, 0x56, 0x9A, 0xDE]
+        );
+        assert!(decode_rgba16(&rgba16[..7], 1, 1).is_err());
+
+        let mut f32_px = Vec::new();
+        for v in [1.0f32, 0.0, 4.0, 0.5] {
+            f32_px.extend_from_slice(&v.to_le_bytes());
+        }
+        let f32_rgba = decode_float32_rgba(&f32_px, 1, 1).unwrap();
+        assert_eq!(f32_rgba[1], 0);
+        assert!(f32_rgba[2] > f32_rgba[0]);
+        assert_eq!(f32_rgba[3], 128);
+        assert!(decode_float32_rgba(&f32_px[..15], 1, 1).is_err());
+
+        let r16f = 0x3C00u16.to_le_bytes(); // 1.0
+        assert_eq!(decode_r16f(&r16f, 1, 1).unwrap(), vec![255, 255, 255, 255]);
+        assert!(decode_r16f(&[0], 1, 1).is_err());
+
+        let r32f = 4.0f32.to_le_bytes();
+        let r32_out = decode_r32f(&r32f, 1, 1).unwrap();
+        assert_eq!(r32_out[0], r32_out[1]);
+        assert_eq!(r32_out[1], r32_out[2]);
+        assert!(r32_out[0] > 180 && r32_out[0] < 255);
+        assert_eq!(r32_out[3], 255);
+        assert!(decode_r32f(&[0; 3], 1, 1).is_err());
+
+        // BGRE8: E==0 => black, E==128 with [B=0, G=0, R=255, E=128] => red (1.0, 0, 0, 1.0)
+        let bgre = [0, 0, 0, 0, 0, 0, 255, 128];
+        let bgre_out = decode_bgre8(&bgre, 2, 1).unwrap();
+        assert_eq!(&bgre_out[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&bgre_out[4..8], &[255, 0, 0, 255]);
+
+        // RGBE8: [R=255, G=0, B=0, E=128] => red (1.0, 0, 0, 1.0)
+        let rgbe = [0, 0, 0, 0, 255, 0, 0, 128];
+        let rgbe_out = decode_rgbe8(&rgbe, 2, 1).unwrap();
+        assert_eq!(&rgbe_out[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&rgbe_out[4..8], &[255, 0, 0, 255]);
     }
 }

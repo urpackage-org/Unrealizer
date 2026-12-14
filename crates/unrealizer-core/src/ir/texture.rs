@@ -57,6 +57,15 @@ impl IrTextureMip {
     }
 }
 
+/// Dimensionality / binding kind of an [`IrTexture`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextureKind {
+    #[default]
+    Tex2D,
+    Cube,
+    Array2D,
+}
+
 /// A decoded texture and its mip chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IrTexture {
@@ -64,8 +73,12 @@ pub struct IrTexture {
     /// Base (mip 0) dimensions.
     pub width: u32,
     pub height: u32,
-    /// Mip levels in descending size order (index 0 = base).
+    /// Mip levels in descending size order (index 0 = base) for layer/face 0.
     pub mips: Vec<IrTextureMip>,
+    /// Texture dimensionality (`Tex2D`, `Cube` with 6 faces, or `Array2D` with N slices).
+    pub kind: TextureKind,
+    /// Per-layer (face/slice) mip chains; layer 0 mirrors `mips` when populated.
+    pub layers: Vec<Vec<IrTextureMip>>,
     /// Whether the source engine treats this texture's color data as
     /// sRGB-encoded (as opposed to linear, e.g. normal maps).
     pub srgb: bool,
@@ -84,6 +97,8 @@ impl IrTexture {
             width: 0,
             height: 0,
             mips: Vec::new(),
+            kind: TextureKind::Tex2D,
+            layers: Vec::new(),
             srgb: true,
             masked: false,
             alpha_texture: false,
@@ -93,13 +108,70 @@ impl IrTexture {
 
     /// Push a mip level, keeping the base dimensions in sync with mip 0.
     pub fn push_mip(&mut self, mip: IrTextureMip) -> Result<()> {
+        if self.layers.len() > 1 {
+            return Err(ParseError::InvalidData {
+                offset: 0,
+                message: "cannot append 2D mip to multi-layer texture".into(),
+            });
+        }
         mip.validate()?;
         if self.mips.is_empty() {
             self.width = mip.width;
             self.height = mip.height;
         }
+        if self.layers.len() == 1 {
+            self.layers[0].push(mip.clone());
+        }
         self.mips.push(mip);
         Ok(())
+    }
+
+    /// Push one layer (cubemap face or 2D array slice) with its mip chain.
+    /// When `layers` is empty, layer 0 is mirrored to `width`, `height`, and `mips`
+    /// so single-layer `Tex2D` consumers continue to work unchanged.
+    pub fn push_layer(&mut self, mips: Vec<IrTextureMip>) -> Result<()> {
+        if mips.is_empty() {
+            return Err(ParseError::InvalidData {
+                offset: 0,
+                message: "cannot push empty mip chain as texture layer".into(),
+            });
+        }
+        for mip in &mips {
+            mip.validate()?;
+        }
+        if self.layers.is_empty() {
+            let base = &mips[0];
+            self.width = base.width;
+            self.height = base.height;
+            self.mips = mips.clone();
+        }
+        self.layers.push(mips);
+        Ok(())
+    }
+
+    /// Number of layers/faces stored on this texture (1 for a non-empty `Tex2D`).
+    pub fn layer_count(&self) -> usize {
+        if !self.layers.is_empty() {
+            self.layers.len()
+        } else {
+            usize::from(!self.mips.is_empty())
+        }
+    }
+
+    /// Mip chain for `layer`, falling back to `mips` for layer 0 when `layers` is empty.
+    pub fn layer_mips(&self, layer: usize) -> Option<&[IrTextureMip]> {
+        if !self.layers.is_empty() {
+            self.layers.get(layer).map(Vec::as_slice)
+        } else if layer == 0 && !self.mips.is_empty() {
+            Some(&self.mips)
+        } else {
+            None
+        }
+    }
+
+    /// Base mip (mip 0) for `layer`.
+    pub fn layer_base(&self, layer: usize) -> Option<&IrTextureMip> {
+        self.layer_mips(layer)?.first()
     }
 
     /// An Unreal (DirectX, Y-down) tangent-space normal map in glTF's
@@ -220,6 +292,58 @@ mod tests {
         assert_eq!(&g.base().unwrap().pixels[..4], &[255, 128, 0, 255]);
         let black = tex("Off", 1, 1, vec![0, 0, 0, 255]);
         assert!(black.ue3_glow(false).is_none());
+    }
+
+    #[test]
+    fn layer_helpers_sync_layer_zero_and_preserve_tex2d_compat() {
+        let mut tex2d = tex("Flat", 1, 1, vec![10, 20, 30, 255]);
+        assert_eq!(tex2d.kind, TextureKind::Tex2D);
+        assert_eq!(tex2d.layer_count(), 1);
+        assert_eq!(tex2d.layer_base(0).unwrap().pixels, vec![10, 20, 30, 255]);
+        assert!(tex2d.layer_mips(1).is_none());
+        assert!(tex2d.layer_base(1).is_none());
+        tex2d.kind = TextureKind::Tex2D;
+
+        let mut cube = IrTexture::new("EnvCube");
+        cube.kind = TextureKind::Cube;
+        assert_eq!(cube.layer_count(), 0);
+        for face in 0..6u8 {
+            let m0 = IrTextureMip::new(2, 2, vec![face; 16]).unwrap();
+            let m1 = IrTextureMip::new(1, 1, vec![face; 4]).unwrap();
+            cube.push_layer(vec![m0, m1]).unwrap();
+        }
+        assert_eq!(cube.width, 2);
+        assert_eq!(cube.height, 2);
+        assert_eq!(cube.mips.len(), 2);
+        assert_eq!(cube.layer_count(), 6);
+        assert_eq!(cube.base().unwrap().pixels[0], 0);
+        assert_eq!(cube.layer_base(5).unwrap().pixels[0], 5);
+        assert_eq!(cube.layer_mips(3).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn push_layer_and_push_mip_enforce_layer_invariants() {
+        let mut t = IrTexture::new("BadEmpty");
+        assert!(matches!(
+            t.push_layer(Vec::new()),
+            Err(ParseError::InvalidData { .. })
+        ));
+
+        let m0 = IrTextureMip::new(2, 2, vec![1; 16]).unwrap();
+        let m1 = IrTextureMip::new(1, 1, vec![2; 4]).unwrap();
+        t.push_layer(vec![m0]).unwrap();
+        t.push_mip(m1).unwrap();
+        assert_eq!(t.mips.len(), 2);
+        assert_eq!(t.layer_mips(0).unwrap().len(), 2);
+        assert_eq!(t.layer_mips(0).unwrap()[1].pixels, vec![2, 2, 2, 2]);
+
+        let m_layer2 = IrTextureMip::new(2, 2, vec![3; 16]).unwrap();
+        t.push_layer(vec![m_layer2]).unwrap();
+        let m_extra = IrTextureMip::new(1, 1, vec![4; 4]).unwrap();
+        assert!(matches!(
+            t.push_mip(m_extra),
+            Err(ParseError::InvalidData { .. })
+        ));
     }
 }
 

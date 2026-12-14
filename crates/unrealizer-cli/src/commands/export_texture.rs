@@ -6,7 +6,7 @@ use anyhow::{anyhow, bail, Context};
 use unrealizer_core::assets;
 use unrealizer_core::codecs::texture::pvr;
 use unrealizer_core::export::texture as texture_export;
-use unrealizer_core::ir::{IrTexture, IrTextureMip};
+use unrealizer_core::ir::{IrTexture, IrTextureMip, TextureKind};
 use unrealizer_core::package::{EngineGeneration, Package};
 
 /// Export a texture from a package to PNG/TGA/EXR.
@@ -177,15 +177,7 @@ fn sniff_header(path: &Path, len: usize) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// Writes one mip level as PNG/TGA/EXR (by `output`'s extension).
-fn write_mip(texture: &IrTexture, output: &Path, mip: usize) -> anyhow::Result<()> {
-    let level = texture.mips.get(mip).ok_or_else(|| {
-        anyhow!(
-            "mip level {mip} out of range: texture has {} level(s)",
-            texture.mips.len()
-        )
-    })?;
-
+fn save_mip_image(level: &IrTextureMip, output: &Path) -> anyhow::Result<()> {
     match output
         .extension()
         .and_then(|e| e.to_str())
@@ -197,14 +189,49 @@ fn write_mip(texture: &IrTexture, output: &Path, mip: usize) -> anyhow::Result<(
         Some("exr") => texture_export::save_exr(level, output),
         Some(other) => bail!("unsupported output extension .{other} (use .png, .tga, or .exr)"),
     }
-    .with_context(|| format!("failed to write {}", output.display()))?;
+    .with_context(|| format!("failed to write {}", output.display()))
+}
+
+/// Writes one mip level as PNG/TGA/EXR (by `output`'s extension).
+/// For multi-layer textures (`Cube`, `Array2D`), layer 0 is written to `output`
+/// and each layer `i` is also written as `<stem>_{face|layer}{i}.{ext}`.
+fn write_mip(texture: &IrTexture, output: &Path, mip: usize) -> anyhow::Result<()> {
+    let level = texture.mips.get(mip).ok_or_else(|| {
+        anyhow!(
+            "mip level {mip} out of range: texture has {} level(s)",
+            texture.mips.len()
+        )
+    })?;
+
+    save_mip_image(level, output)?;
+
+    let layer_count = texture.layer_count();
+    if layer_count > 1 {
+        let stem = output
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("texture");
+        let ext = output.extension().and_then(|e| e.to_str()).unwrap_or("png");
+        let kind_tag = match texture.kind {
+            TextureKind::Cube => "face",
+            TextureKind::Array2D | TextureKind::Tex2D => "layer",
+        };
+        let parent = output.parent().unwrap_or_else(|| Path::new(""));
+        for layer_idx in 0..layer_count {
+            if let Some(layer_mip) = texture.layer_mips(layer_idx).and_then(|ms| ms.get(mip)) {
+                let layer_path = parent.join(format!("{stem}_{kind_tag}{layer_idx}.{ext}"));
+                save_mip_image(layer_mip, &layer_path)?;
+            }
+        }
+    }
 
     println!(
-        "Exported {}: {}x{} ({} mip level(s))",
+        "Exported {}: {}x{} ({} mip level(s), {} layer(s))",
         output.display(),
         level.width,
         level.height,
-        texture.mips.len()
+        texture.mips.len(),
+        layer_count,
     );
     Ok(())
 }
@@ -280,7 +307,12 @@ where
         .exports
         .iter()
         .enumerate()
-        .filter(|(_, e)| export_class_name(package, e).eq_ignore_ascii_case("Texture2D"))
+        .filter(|(_, e)| {
+            matches!(
+                export_class_name(package, e).to_ascii_lowercase().as_str(),
+                "texture2d" | "texturecube" | "texturecubearray" | "texture2darray"
+            )
+        })
         .map(|(i, _)| i)
         .collect();
     if indices.is_empty() {
@@ -467,5 +499,50 @@ mod tests {
         assert_eq!(unique_stem("tex", 2, &mut used), "tex_2");
         assert_eq!(unique_stem("Tex", 3, &mut used), "Tex_3");
         assert_eq!(used.len(), 4);
+    }
+
+    #[test]
+    fn write_mip_emits_primary_and_per_layer_files_for_cube_and_array() {
+        let dir =
+            std::env::temp_dir().join(format!("unrealizer-export-layers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut cube = super::IrTexture::new("CubeTex");
+        cube.kind = super::TextureKind::Cube;
+        for f in 0..6u8 {
+            cube.push_layer(vec![super::IrTextureMip::new(
+                1,
+                1,
+                vec![f * 30, 10, 20, 255],
+            )
+            .unwrap()])
+                .unwrap();
+        }
+        let cube_out = dir.join("cube.png");
+        super::write_mip(&cube, &cube_out, 0).unwrap();
+        assert!(cube_out.exists());
+        for f in 0..6 {
+            assert!(dir.join(format!("cube_face{f}.png")).exists());
+        }
+
+        let mut arr = super::IrTexture::new("ArrTex");
+        arr.kind = super::TextureKind::Array2D;
+        for s in 0..3u8 {
+            arr.push_layer(vec![super::IrTextureMip::new(
+                1,
+                1,
+                vec![s * 50, 0, 0, 255],
+            )
+            .unwrap()])
+                .unwrap();
+        }
+        let arr_out = dir.join("arr.png");
+        super::write_mip(&arr, &arr_out, 0).unwrap();
+        assert!(arr_out.exists());
+        for s in 0..3 {
+            assert!(dir.join(format!("arr_layer{s}.png")).exists());
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

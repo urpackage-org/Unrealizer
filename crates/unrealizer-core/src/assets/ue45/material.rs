@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::props::{Ctx, Prop, Props};
+use super::props::{skip_class_serialization_control, Ctx, Prop, Props};
 use super::texture::read_texture;
 use crate::archive::LoadedPackage;
 use crate::assets::common::export_class_name;
@@ -601,6 +601,18 @@ where
     }
 }
 
+fn is_non_2d_texture_import(pkg: &Package, obj: ObjectRef) -> bool {
+    let ObjectRef::Import(i) = obj else {
+        return false;
+    };
+    pkg.imports.get(i as usize).is_some_and(|imp| {
+        matches!(
+            imp.class_name.as_str(),
+            "TextureCube" | "TextureCubeArray" | "Texture2DArray" | "VolumeTexture"
+        )
+    })
+}
+
 fn find_texture_export<'a>(pkg: &'a Package, name: Option<&str>) -> Option<&'a ExportEntry> {
     if let Some(n) = name {
         if let Some(e) = pkg.exports.iter().find(|e| {
@@ -644,6 +656,7 @@ fn read_export_props(loaded: &LoadedPackage, export: &ExportEntry, class: &str) 
     })?;
     let mut r = BinaryReader::new(&loaded.data);
     r.seek(off);
+    skip_class_serialization_control(&mut r, &ctx)?;
     ctx.read_object_props(&mut r, class)
 }
 
@@ -684,8 +697,11 @@ fn collect_instance_textures(pkg: &Package, props: &Props) -> Vec<TexCandidate> 
         let Some(obj) = s.get("ParameterValue").and_then(Prop::as_object) else {
             continue;
         };
-        if let Some((package, object)) = resolve_object_package_path(pkg, ObjectRef::from_raw(obj))
-        {
+        let obj_ref = ObjectRef::from_raw(obj);
+        if is_non_2d_texture_import(pkg, obj_ref) {
+            continue;
+        }
+        if let Some((package, object)) = resolve_object_package_path(pkg, obj_ref) {
             if !package.is_empty() {
                 out.push(TexCandidate {
                     package,
@@ -751,16 +767,17 @@ fn collect_base_material_textures(
                 .unwrap_or(&[])
             {
                 if let Some(obj) = item.as_object() {
-                    if let Some((package, object)) =
-                        resolve_object_package_path(pkg, ObjectRef::from_raw(obj))
-                    {
-                        if !package.is_empty() {
-                            out.push(TexCandidate {
-                                package,
-                                object,
-                                param_name: None,
-                                role_hint: None,
-                            });
+                    let obj_ref = ObjectRef::from_raw(obj);
+                    if !is_non_2d_texture_import(pkg, obj_ref) {
+                        if let Some((package, object)) = resolve_object_package_path(pkg, obj_ref) {
+                            if !package.is_empty() {
+                                out.push(TexCandidate {
+                                    package,
+                                    object,
+                                    param_name: None,
+                                    role_hint: None,
+                                });
+                            }
                         }
                     }
                 }
@@ -772,16 +789,17 @@ fn collect_base_material_textures(
             .unwrap_or(&[])
         {
             if let Some(obj) = item.as_object() {
-                if let Some((package, object)) =
-                    resolve_object_package_path(pkg, ObjectRef::from_raw(obj))
-                {
-                    if !package.is_empty() {
-                        out.push(TexCandidate {
-                            package,
-                            object,
-                            param_name: None,
-                            role_hint: None,
-                        });
+                let obj_ref = ObjectRef::from_raw(obj);
+                if !is_non_2d_texture_import(pkg, obj_ref) {
+                    if let Some((package, object)) = resolve_object_package_path(pkg, obj_ref) {
+                        if !package.is_empty() {
+                            out.push(TexCandidate {
+                                package,
+                                object,
+                                param_name: None,
+                                role_hint: None,
+                            });
+                        }
                     }
                 }
             }
@@ -931,7 +949,11 @@ fn texture_from_expression(
     role_hint: Option<TexRole>,
 ) -> Option<TexCandidate> {
     let obj = props.get("Texture").and_then(Prop::as_object)?;
-    let (package, object) = resolve_object_package_path(pkg, ObjectRef::from_raw(obj))?;
+    let obj_ref = ObjectRef::from_raw(obj);
+    if is_non_2d_texture_import(pkg, obj_ref) {
+        return None;
+    }
+    let (package, object) = resolve_object_package_path(pkg, obj_ref)?;
     if package.is_empty() {
         return None;
     }
@@ -1541,5 +1563,157 @@ mod tests {
         .unwrap();
         assert_eq!(loads, 1);
         assert_eq!(resolved.material.name, "MI_Child");
+    }
+
+    #[test]
+    fn find_texture_export_and_fallback_require_texture2d_for_2d_slots() {
+        let base_header = PackageHeader {
+            tag: PACKAGE_FILE_TAG,
+            generation: EngineGeneration::Ue5,
+            version: 1010,
+            licensee_version: 0,
+            legacy_file_version: -8,
+            file_version_ue4: 522,
+            file_version_ue5: 1010,
+            total_header_size: 0,
+            custom_versions: Vec::new(),
+            folder_name: String::new(),
+            package_flags: 0,
+            name_count: 0,
+            name_offset: 0,
+            export_count: 1,
+            export_offset: 0,
+            import_count: 1,
+            import_offset: 0,
+            depends_offset: None,
+            guid: None,
+            generations: Vec::new(),
+            engine_version: None,
+            cooker_version: None,
+            compression_flags: None,
+            compressed_chunks: Vec::new(),
+            bulk_data_start_offset: 0,
+            soft_object_path_count: 0,
+            unversioned: false,
+        };
+        for cls in [
+            "Texture2D",
+            "TextureCube",
+            "TextureCubeArray",
+            "Texture2DArray",
+        ] {
+            let pkg = Package {
+                header: base_header.clone(),
+                names: Vec::new(),
+                imports: vec![ImportEntry {
+                    class_package: "/Script/CoreUObject".into(),
+                    class_name: "Class".into(),
+                    outer: ObjectRef::Null,
+                    object_name: cls.into(),
+                }],
+                exports: vec![ExportEntry {
+                    class: ObjectRef::Import(0),
+                    super_field: ObjectRef::Null,
+                    archetype: ObjectRef::Null,
+                    outer: ObjectRef::Null,
+                    object_name: "T_Obj".into(),
+                    flags: 0,
+                    serial_size: 0,
+                    serial_offset: 0,
+                }],
+                reverse_bytes: false,
+                source_dir: None,
+            };
+            let expected = (cls == "Texture2D").then_some("T_Obj");
+            assert_eq!(
+                find_texture_export(&pkg, None).map(|e| e.object_name.as_str()),
+                expected,
+                "{cls}"
+            );
+            assert_eq!(
+                find_texture_export(&pkg, Some("t_obj")).map(|e| e.object_name.as_str()),
+                expected,
+                "{cls}"
+            );
+        }
+
+        // Material with a TextureCube import listed BEFORE a Texture2D import must NOT
+        // let the cubemap hijack the unnamed base_color slot.
+        let mat_pkg = Package {
+            header: PackageHeader {
+                export_count: 1,
+                import_count: 5,
+                ..base_header
+            },
+            names: Vec::new(),
+            imports: vec![
+                ImportEntry {
+                    class_package: "CoreUObject".into(),
+                    class_name: "Package".into(),
+                    outer: ObjectRef::Null,
+                    object_name: "/Game/Env/EnvCube".into(),
+                },
+                ImportEntry {
+                    class_package: "Engine".into(),
+                    class_name: "TextureCube".into(),
+                    outer: ObjectRef::Import(0),
+                    object_name: "T_EnvCube".into(),
+                },
+                ImportEntry {
+                    class_package: "CoreUObject".into(),
+                    class_name: "Package".into(),
+                    outer: ObjectRef::Null,
+                    object_name: "/Game/Chars/Body".into(),
+                },
+                ImportEntry {
+                    class_package: "Engine".into(),
+                    class_name: "Texture2D".into(),
+                    outer: ObjectRef::Import(2),
+                    object_name: "T_BodyColor".into(),
+                },
+                ImportEntry {
+                    class_package: "Engine".into(),
+                    class_name: "Class".into(),
+                    outer: ObjectRef::Null,
+                    object_name: "Material".into(),
+                },
+            ],
+            exports: vec![ExportEntry {
+                class: ObjectRef::Import(4),
+                super_field: ObjectRef::Null,
+                archetype: ObjectRef::Null,
+                outer: ObjectRef::Null,
+                object_name: "M_Body".into(),
+                flags: 0,
+                serial_size: 0,
+                serial_offset: 0,
+            }],
+            reverse_bytes: false,
+            source_dir: None,
+        };
+        let loaded_mat = LoadedPackage {
+            path: "/Game/Chars/M_Body".into(),
+            package: mat_pkg,
+            data: Vec::new(),
+            bulk: None,
+            legacy_offset_delta: 0,
+            zen: false,
+            slot_materials: Vec::new(),
+        };
+        let resolved = read_material(&loaded_mat, Some("M_Body"), &mut |_| {
+            Err(ParseError::MissingExport {
+                name: "unexpected".into(),
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            resolved.diffuse_package.as_deref(),
+            Some("/Game/Chars/Body")
+        );
+        assert_eq!(resolved.diffuse_object.as_deref(), Some("T_BodyColor"));
+        assert_eq!(
+            resolved.material.base_color_map.as_deref(),
+            Some("T_BodyColor")
+        );
     }
 }

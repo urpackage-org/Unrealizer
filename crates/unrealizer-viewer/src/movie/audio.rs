@@ -159,6 +159,41 @@ fn is_package(path: &Path) -> bool {
     )
 }
 
+fn sound_to_ffmpeg_input(sound: &unrealizer_core::ir::IrSound) -> anyhow::Result<Vec<u8>> {
+    use unrealizer_core::codecs::audio;
+    use unrealizer_core::ir::AudioFormat;
+    match sound.format {
+        AudioFormat::Wav => match audio::to_wav(sound) {
+            Ok(wav) => Ok(wav),
+            Err(err) => {
+                if AudioFormat::detect(&sound.data) == AudioFormat::Wav
+                    && sound.adpcm_planar != Some(true)
+                    && !audio::is_aica_wav(&sound.data)
+                    && !audio::is_oodle_wave_wav(&sound.data)
+                {
+                    Ok(sound.data.clone())
+                } else {
+                    Err(err.into())
+                }
+            }
+        },
+        AudioFormat::Ogg => match audio::to_wav(sound) {
+            Ok(wav) => Ok(wav),
+            Err(err) => {
+                if AudioFormat::detect(&sound.data) == AudioFormat::Ogg {
+                    Ok(sound.data.clone())
+                } else {
+                    Err(err.into())
+                }
+            }
+        },
+        AudioFormat::Adpcm | AudioFormat::Opus | AudioFormat::Binka | AudioFormat::Rada => {
+            Ok(audio::to_wav(sound)?)
+        }
+        _ => Ok(sound.data.clone()),
+    }
+}
+
 /// Bytes ffmpeg can read for `s`: the file itself, or the sound object
 /// pulled out of a package.
 fn source_bytes(s: &SoundRef) -> anyhow::Result<Vec<u8>> {
@@ -167,16 +202,17 @@ fn source_bytes(s: &SoundRef) -> anyhow::Result<Vec<u8>> {
     }
     let (pkg, raw) = unrealizer_core::package::Package::open(&s.file)
         .with_context(|| format!("opening {}", s.file.display()))?;
+    let ubulk = std::fs::read(s.file.with_extension("ubulk")).ok();
     let sound = match &s.object {
-        Some(name) => unrealizer_core::assets::sound::read_sound_by_name(&pkg, name, &raw, None)?,
-        None => unrealizer_core::assets::sound::read_first_sound_with_bulk(&pkg, &raw, None)
-            .map_err(|e| anyhow!("no sound in {}: {e}", s.file.display()))?,
+        Some(name) => {
+            unrealizer_core::assets::sound::read_sound_by_name(&pkg, name, &raw, ubulk.as_deref())?
+        }
+        None => {
+            unrealizer_core::assets::sound::read_first_sound_with_bulk(&pkg, &raw, ubulk.as_deref())
+                .map_err(|e| anyhow!("no sound in {}: {e}", s.file.display()))?
+        }
     };
-    if sound.format == unrealizer_core::ir::AudioFormat::Wav {
-        Ok(unrealizer_core::codecs::audio::to_wav(&sound).unwrap_or(sound.data))
-    } else {
-        Ok(sound.data)
-    }
+    sound_to_ffmpeg_input(&sound)
 }
 
 fn decode(s: &SoundRef) -> anyhow::Result<Vec<f32>> {
@@ -452,5 +488,77 @@ mod tests {
         );
         assert!(pcm.iter().all(|x| x.abs() <= 1.0));
         assert!(pcm[0] > 0.95);
+    }
+
+    #[test]
+    fn sound_to_ffmpeg_input_decodes_headerless_adpcm_and_rejects_rada() {
+        let mut blk = vec![0u8; 512];
+        blk[1..3].copy_from_slice(&230i16.to_le_bytes());
+        let adpcm = unrealizer_core::ir::IrSound::with_format(
+            "StepAdpcm",
+            "SoundWave",
+            unrealizer_core::ir::AudioFormat::Adpcm,
+            blk,
+        )
+        .with_audio_meta(Some(22_050), Some(1), Some(false));
+        let wav = sound_to_ffmpeg_input(&adpcm).unwrap();
+        let info = unrealizer_core::codecs::audio::parse_wav(&wav).unwrap();
+        assert_eq!(
+            (info.format_tag, info.channels, info.sample_rate),
+            (1, 1, 22_050)
+        );
+
+        let rada = unrealizer_core::ir::IrSound::with_format(
+            "VoiceRada",
+            "SoundWave",
+            unrealizer_core::ir::AudioFormat::Rada,
+            b"ADAR\x00\x02\x00\x00".to_vec(),
+        );
+        assert!(sound_to_ffmpeg_input(&rada).is_err());
+    }
+
+    #[test]
+    fn sound_to_ffmpeg_input_preserves_raw_fallback_for_exotic_wav_and_ogg_only() {
+        // 1. Exotic Ogg stream rejected by pure-Rust lewton still reaches ffmpeg as raw Ogg bytes.
+        let exotic_ogg = b"OggS\x00\x02exotic_vorbis_or_flac_stream".to_vec();
+        let ogg_snd = unrealizer_core::ir::IrSound::with_format(
+            "ExoticOgg",
+            "SoundWave",
+            unrealizer_core::ir::AudioFormat::Ogg,
+            exotic_ogg.clone(),
+        );
+        assert_eq!(sound_to_ffmpeg_input(&ogg_snd).unwrap(), exotic_ogg);
+
+        // 2. Exotic non-planar, non-AICA, non-Oodle RIFF WAV rejected by pure-Rust decoder
+        //    (e.g. IMA-ADPCM 0x0011 with unusual block_align=2) still reaches ffmpeg as raw WAV.
+        let mut exotic_wav = Vec::new();
+        exotic_wav.extend_from_slice(b"RIFF");
+        exotic_wav.extend_from_slice(&(36 + 4u32).to_le_bytes());
+        exotic_wav.extend_from_slice(b"WAVEfmt ");
+        exotic_wav.extend_from_slice(&16u32.to_le_bytes());
+        exotic_wav.extend_from_slice(&0x0011u16.to_le_bytes()); // IMA-ADPCM
+        exotic_wav.extend_from_slice(&1u16.to_le_bytes());
+        exotic_wav.extend_from_slice(&22_050u32.to_le_bytes());
+        exotic_wav.extend_from_slice(&11_025u32.to_le_bytes());
+        exotic_wav.extend_from_slice(&2u16.to_le_bytes()); // < 4*ch -> pure-Rust decoder errors
+        exotic_wav.extend_from_slice(&4u16.to_le_bytes());
+        exotic_wav.extend_from_slice(b"data");
+        exotic_wav.extend_from_slice(&4u32.to_le_bytes());
+        exotic_wav.extend_from_slice(&[0u8; 4]);
+        let wav_snd =
+            unrealizer_core::ir::IrSound::new("ExoticWav", "SoundWave", exotic_wav.clone());
+        assert_eq!(sound_to_ffmpeg_input(&wav_snd).unwrap(), exotic_wav);
+
+        // 3. Oodle Wave (0xFFFF) and failing planar ADPCM WAV must NOT fall back silently.
+        let mut oodle = unrealizer_core::codecs::audio::write_pcm_wav(1, 44_100, 16, &[0, 0, 1, 0]);
+        oodle[20..22].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        let oodle_snd = unrealizer_core::ir::IrSound::new("OodleWav", "SoundWave", oodle);
+        assert!(sound_to_ffmpeg_input(&oodle_snd).is_err());
+
+        let mut planar_bad = exotic_wav.clone();
+        planar_bad[20..22].copy_from_slice(&0x0002u16.to_le_bytes()); // MS-ADPCM with bad block_align=2
+        let planar_snd = unrealizer_core::ir::IrSound::new("BadPlanar", "SoundWave", planar_bad)
+            .with_audio_meta(Some(22_050), Some(1), Some(true));
+        assert!(sound_to_ffmpeg_input(&planar_snd).is_err());
     }
 }

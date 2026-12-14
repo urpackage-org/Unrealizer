@@ -19,7 +19,7 @@ tracing-subscriber.workspace = true
 eframe = { version = "0.37", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland", "clipboard", "links"] }
 # Editor glyphs (folders, play, bones) come from the bundled emoji fonts.
 egui = { version = "0.37", default-features = false, features = ["monochrome_emoji_fonts"] }
-glam = { version = "0.30", features = ["bytemuck"] }
+glam = { version = "0.34", features = ["bytemuck"] }
 rayon = "1.12"
 bytemuck = { version = "1", features = ["derive"] }
 gltf = { version = "1.4", default-features = false, features = ["import", "utils", "names", "image_jpeg_rayon", "KHR_materials_emissive_strength"] }

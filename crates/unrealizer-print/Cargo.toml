@@ -11,7 +11,7 @@ unrealizer-core = { path = "../unrealizer-core" }
 anyhow.workspace = true
 tracing.workspace = true
 flate2.workspace = true
-glam = "0.30"
+glam = "0.34"
 gltf = { version = "1.4", default-features = false, features = ["import", "utils", "names", "image_jpeg_rayon"] }
 image = { version = "0.25", default-features = false, features = ["png", "tga"] }
 serde = { version = "1", features = ["derive"] }

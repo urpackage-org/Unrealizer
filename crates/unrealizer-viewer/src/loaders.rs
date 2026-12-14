@@ -456,10 +456,21 @@ pub fn load_asset_from_archive(
     archive_path: &Path,
     entry_path: &str,
 ) -> anyhow::Result<LoadedAsset> {
+    load_asset_from_archive_with_key(archive_path, entry_path, None)
+}
+
+pub(crate) fn load_asset_from_archive_with_key(
+    archive_path: &Path,
+    entry_path: &str,
+    aes_key: Option<&str>,
+) -> anyhow::Result<LoadedAsset> {
     use unrealizer_core::package::ue_version;
 
     let _serial = ARCHIVE_LOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let key = parsed_aes_key()?;
+    let key = match aes_key {
+        Some(raw) => Some(unrealizer_core::archive::AesKey::parse(raw)?),
+        None => parsed_aes_key()?,
+    };
     let vfs = unrealizer_core::archive::GameFiles::open(&[archive_path.to_path_buf()], key)
         .map_err(|e| anyhow!("{e}"))?;
 

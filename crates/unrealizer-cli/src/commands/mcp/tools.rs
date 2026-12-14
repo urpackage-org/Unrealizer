@@ -272,12 +272,23 @@ pub fn list_tools() -> Value {
             write_annotations(true),
         ),
         tool_def(
+            "unrealizer_export_mesh",
+            "Export a UE2 static mesh or cooked UE4/UE5 mesh to glTF or FBX inside `--output-dir`.",
+            merge_ue_props(serde_json::Map::from_iter([
+                ("package".into(), json!({ "type": "string", "description": "Path to package (or in-archive path with `game`)." })),
+                ("output".into(), json!({ "type": "string", "description": "Output file path. The extension selects .gltf or .fbx." })),
+                ("asset".into(), json!({ "type": "string", "description": "Optional mesh export name (defaults to the first mesh)." })),
+            ])),
+            &["package", "output"],
+            write_annotations(true),
+        ),
+        tool_def(
             "unrealizer_convert",
-            "Convert a character, weapon, static mesh, ActorX .psk, Golem .gem, texture, or map to glTF, ue45, or ut2004.",
+            "Convert a character, weapon, static mesh, ActorX .psk, Golem .gem, texture, or map to glTF, FBX, ue45, or ut2004.",
             merge_ue_props(serde_json::Map::from_iter([
                 ("source".into(), json!({ "type": "string", "description": "Source package, .psk, .gem, or archive asset path." })),
                 ("asset".into(), json!({ "type": "string", "description": "Optional object name inside package (required when converting to ut2004)." })),
-                ("to".into(), json!({ "type": "string", "enum": ["gltf", "ue45", "ut2004"], "description": "Target format (default gltf; ut2004 requires `asset`). Use `unrealizer_export_texture` for PNG or CLI `export-mesh` for FBX." })),
+                ("to".into(), json!({ "type": "string", "enum": ["gltf", "fbx", "ue45", "ut2004"], "description": "Target format (default gltf; ut2004 requires `asset`). Use `unrealizer_export_texture` for PNG or `unrealizer_export_mesh` for static mesh FBX." })),
                 ("output".into(), json!({ "type": "string", "description": "Optional output path/folder inside `--output-dir`." })),
                 ("skins".into(), json!({ "type": "array", "items": { "type": "string" }, "description": "Extra texture packages or .psa animation files." })),
                 ("search".into(), json!({ "type": "array", "items": { "type": "string" }, "description": "Extra package search folders for maps." })),
@@ -664,6 +675,7 @@ pub fn call_tool(name: &str, args: Value, cfg: &McpConfig) -> Result<Value, Tool
         "unrealizer_movie_frame" => handle_movie_frame(&args, &no_ue, cfg),
         "unrealizer_movie_render" => handle_movie_render(&args, &no_ue, cfg),
         "unrealizer_export_texture" => handle_export_texture(&args, &ue, cfg),
+        "unrealizer_export_mesh" => handle_export_mesh(&args, &ue, cfg),
         "unrealizer_convert" => handle_convert(&args, &ue, cfg),
         "unrealizer_export_sound" => handle_export_sound(&args, &ue, cfg),
         "unrealizer_mix" => handle_mix(&args, &no_ue, cfg),
@@ -1078,6 +1090,70 @@ fn handle_export_texture(
     Ok(json!({ "content": content, "isError": false }))
 }
 
+fn handle_export_mesh(
+    args: &Value,
+    ue: &UeGlobalOpts,
+    cfg: &McpConfig,
+) -> Result<Value, ToolDispatchError> {
+    let package = req_str(args, "package")?;
+    let output = req_str(args, "output")?;
+    let out_path = match resolve_output_path(cfg, Some(output), "") {
+        Ok(p) => p,
+        Err(e) => return Ok(err_text(format!("{e:#}"))),
+    };
+    if let Err(e) = prepare_mesh_output(cfg, &out_path) {
+        return Ok(err_text(format!("{e:#}")));
+    }
+    let mut cmd = vec![
+        "export-mesh".into(),
+        format!("--output={}", out_path.display()),
+    ];
+    push_flag_str(&mut cmd, args, "asset", "--asset");
+    cmd.push("--".into());
+    cmd.push(package.into());
+    run_and_format(&cmd, ue, cfg)
+}
+
+fn prepare_mesh_output(cfg: &McpConfig, output: &Path) -> anyhow::Result<()> {
+    let output = std::path::absolute(output)?;
+    let parent = output
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("mesh output must name a file"))?;
+    if !cfg.allow_write_anywhere
+        && output
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("gltf"))
+    {
+        let check = |path: &Path| -> anyhow::Result<()> {
+            let path = path
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("invalid output path"))?;
+            resolve_output_path(cfg, Some(path), "")?;
+            Ok(())
+        };
+        check(&output.with_extension("bin"))?;
+        let textures = parent.join("textures");
+        check(&textures)?;
+        match std::fs::read_dir(textures) {
+            Ok(entries) => {
+                for entry in entries {
+                    let path = entry?.path();
+                    if path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+                    {
+                        check(&path)?;
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    std::fs::create_dir_all(parent)?;
+    Ok(())
+}
+
 fn handle_convert(
     args: &Value,
     ue: &UeGlobalOpts,
@@ -1085,9 +1161,9 @@ fn handle_convert(
 ) -> Result<Value, ToolDispatchError> {
     let source = req_str(args, "source")?;
     let to = opt_str(args, "to").unwrap_or_else(|| "gltf".into());
-    if !matches!(to.as_str(), "gltf" | "ue45" | "ut2004") {
+    if !matches!(to.as_str(), "gltf" | "fbx" | "ue45" | "ut2004") {
         return Err(ToolDispatchError::InvalidParams(format!(
-            "invalid `to` target `{to}`: expected `gltf`, `ue45`, or `ut2004`"
+            "invalid `to` target `{to}`: expected `gltf`, `fbx`, `ue45`, or `ut2004`"
         )));
     }
     let stem = file_stem_or(source, "asset");

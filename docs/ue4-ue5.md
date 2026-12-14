@@ -12,6 +12,8 @@ materials/textures, sounds, and map layouts across the CLI, 3D Print, Character 
 ```
 unrealizer scan <Game>/Content/Paks          # what is inside, and the exact export commands
 unrealizer convert --game <Paks> /Game/Weapons/BioRifle/Bio_Rifle_1p --to gltf --anim /Game/Weapons/BioRifle/Animations/Idle_BIO -o out/BioRifle
+unrealizer --ue 4.18 export SK_Inner_Female1.uasset -o character.gltf
+unrealizer --ue 5.1 --usmap <Mappings.usmap> convert Sphere.uasset --to fbx -o out/Sphere
 unrealizer export-mesh  --game <Paks> /Game/Characters/SK_Hero -o SK_Hero.gltf
 unrealizer export-texture --game <Paks> /Game/Characters/T_Hero_D -o T_Hero_D.png
 unrealizer export-sound --game <Paks> /Game/Sounds/A_Hit -o A_Hit.ogg
@@ -32,6 +34,8 @@ Global options (work with every command):
 | `--usmap <file>` | UE5 (and late UE4) games with unversioned properties: the game's mappings, dumped with UE4SS or Dumper-7. Also `UNREALIZER_USMAP`. |
 
 Loose `.uasset`/`.uexp`/`.ubulk` and `.umap` files work without `--game` (resolving `/Game/...` and `/Engine/...` references from any ancestor `Content/` folder).
+
+`export` writes the first skeletal mesh with its embedded rig to the requested glTF path and a companion `.bin`. `convert --to fbx` writes a standalone static or skeletal mesh to `<out-dir>/<Mesh>.fbx` in binary FBX 7.4 with `UnitScaleFactor` 1 (centimetres). For skeletal meshes, the FBX includes the bind pose and all skin weights.
 
 The GUI viewer (`unrealizer-viewer`) browses `.pak`/`.utoc` archives and loose `.uasset`/`.umap` files directly, displays textured meshes and full `.umap` levels, and provides a top-bar **UE4/5** menu for `--ue`, `--aes-key`, and `--usmap`. The Blender add-on (`blender/unrealizer_import`) supports `.uasset`/`.umap` and exposes `--game`, `--ue`, `--usmap`, `--aes-key`, and `--anim` in preferences and the import dialog.
 

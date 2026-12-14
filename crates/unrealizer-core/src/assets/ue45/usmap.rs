@@ -331,6 +331,14 @@ impl Usmap {
 
 static DEFAULT_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 static LOADED: OnceLock<Mutex<HashMap<PathBuf, Arc<Usmap>>>> = OnceLock::new();
+thread_local! {
+    static THREAD_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Sets the mappings path for the current loader thread.
+pub fn set_thread_path(path: Option<PathBuf>) {
+    THREAD_PATH.with(|slot| *slot.borrow_mut() = path);
+}
 
 /// Sets the `.usmap` used for unversioned packages (`--usmap`).
 pub fn set_default_path(p: PathBuf) {
@@ -342,8 +350,11 @@ pub fn clear_default_path() {
     *DEFAULT_PATH.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// Returns the `.usmap` path configured via `--usmap` / GUI (if any).
+/// Returns the effective `.usmap` path for the current thread.
 pub fn default_path() -> Option<PathBuf> {
+    if let Some(path) = THREAD_PATH.with(|path| path.borrow().clone()) {
+        return Some(path);
+    }
     DEFAULT_PATH
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -351,13 +362,9 @@ pub fn default_path() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("UNREALIZER_USMAP").map(PathBuf::from))
 }
 
-/// The `.usmap` from `--usmap` / `UNREALIZER_USMAP`, loaded once.
+/// The effective `.usmap` mappings, cached by path.
 pub fn default_mappings() -> Option<Result<Arc<Usmap>>> {
-    let path = DEFAULT_PATH
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-        .or_else(|| std::env::var_os("UNREALIZER_USMAP").map(PathBuf::from))?;
+    let path = default_path()?;
     let cache = LOADED.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(m) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&path) {
         return Some(Ok(m.clone()));

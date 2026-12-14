@@ -108,7 +108,7 @@ Open **Settings › MCP Servers**, click **+**, then the **</>** button (Add ser
 
 Then switch Unrealizer on in the list. Or close Jan and run `unrealizer mcp setup --client jan --write`, which adds it, switched on, to `mcp_config.json` in Jan's data folder. If you moved that folder, add `--config <folder>/mcp_config.json`.
 
-Pick a model that can call tools. For a local model, turn on tool calling in its settings. Unrealizer has 34 tools, so small local models may struggle to choose; a larger model does better.
+Pick a model that can call tools. For a local model, turn on tool calling in its settings. Unrealizer has 35 tools, so small local models may struggle to choose; a larger model does better.
 
 On Windows, if a client can't find `unrealizer`, use the full path to `unrealizer.exe`. `unrealizer mcp setup` fills it in for you.
 
@@ -151,7 +151,8 @@ By default, the MCP server is sandboxed against accidental writes into your game
 
 | Tool | Purpose |
 |---|---|
-| `unrealizer_convert` | Convert assets or maps to `gltf`, `ue45`, or `ut2004` |
+| `unrealizer_convert` | Convert assets or maps to `gltf`, `fbx`, `ue45`, or `ut2004` |
+| `unrealizer_export_mesh` | Export a UE2 static mesh or cooked UE4/UE5 mesh to glTF or FBX. Pass `package` and `output`, with optional `asset`, `ue`, `game`, `usmap`, and `aes_key`. |
 | `unrealizer_port_ut2004` | Port UT99, UC1, UC2, Unreal II, or UT3 characters mathematically into UT2004 (`compile` gated by `--allow-install`) |
 | `unrealizer_export_texture` | Export texture(s) to PNG/TGA/EXR (returns inline PNG for single exports) |
 | `unrealizer_export_sound` | Export audio/music to WAV/OGG/tracker formats |
@@ -177,7 +178,7 @@ Control a running `unrealizer-viewer` window interactively (or auto-launch one o
 | Tool | Purpose |
 |---|---|
 | `unrealizer_viewer_status` | Read loaded model, material slots, animation list, camera, render look, and recent logs |
-| `unrealizer_viewer_open` | Open a package, export, `.pak`/`.utoc` entry, `.recipe.json` mix, `.gltf`, texture, sound, or script in the live viewer |
+| `unrealizer_viewer_open` | Open a package, export, `.pak`/`.utoc` entry, `.recipe.json` mix, `.gltf`, texture, sound, or script in the live viewer. Accepts per-open `ue`, `usmap`, and `aes_key` overrides. |
 | `unrealizer_viewer_camera` | Frame, reset, apply presets (`front`, `back`, `left`, `right`, `top`, `three_quarter`), or set yaw/pitch/distance/FOV |
 | `unrealizer_viewer_view` | Change shading (`lit`, `clay`, `unlit`, `wireframe`, `lit_wireframe`, `normals`), backdrop, lighting, exposure, grid, bones, tool tab, or clear |
 | `unrealizer_viewer_set_material` | Swap any slot's texture/shader/material from a package, archive, or image file, tune PBR/blend properties, or reset |

@@ -2,17 +2,17 @@
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 use std::path::Path;
 
-use anyhow::{bail, Context};
-use unrealizer_core::assets::ue2;
+use anyhow::Context;
+use unrealizer_core::assets::{common::export_class_name, ue1, ue2, ue3};
 use unrealizer_core::export::{fbx, gltf};
 use unrealizer_core::ir::closure::{CharacterClosure, CharacterSource};
 use unrealizer_core::ir::material::IrMaterial;
 use unrealizer_core::ir::{IrCharacter, IrSkeletalMesh};
 use unrealizer_core::package::{EngineGeneration, Package};
 
-/// Export a standalone mesh (UE2 static mesh; cooked UE4/UE5 static or skeletal mesh) to FBX 7.4 or glTF 2.0.
+/// Export a standalone mesh to FBX 7.4 or glTF 2.0.
 /// Format follows the output extension (`.gltf` / `.fbx`, default FBX).
-pub fn run(package_path: &Path, output: &Path) -> anyhow::Result<()> {
+pub fn run(package_path: &Path, output: &Path, asset: Option<&str>) -> anyhow::Result<()> {
     let ext = output
         .extension()
         .and_then(|e| e.to_str())
@@ -21,28 +21,30 @@ pub fn run(package_path: &Path, output: &Path) -> anyhow::Result<()> {
 
     let (mesh, ue45_pkg) = if super::ue45::using_game() {
         let loaded = super::ue45::load(package_path)?;
-        let (mesh, _) = super::ue45::read_mesh_named(&loaded, None)?;
+        let (mesh, _) = super::ue45::read_mesh_named(&loaded, asset)?;
         (mesh, Some(loaded))
     } else {
         let (package, raw) = Package::open(package_path)
             .with_context(|| format!("failed to open {}", package_path.display()))?;
         match package.header.generation {
-            EngineGeneration::Ue2 => (
-                ue2::read_static_mesh(&package, &raw)
-                    .with_context(|| {
-                        format!("failed to read static mesh from {}", package_path.display())
-                    })
-                    .map_err(|e| super::explain_missing_asset(e, package_path))?,
+            EngineGeneration::Ue1 => {
+                let export = ue1::find_vertex_mesh(&package, asset)
+                    .with_context(|| format!("failed to find mesh in {}", package_path.display()))
+                    .map_err(|e| super::explain_missing_asset(e, package_path))?;
+                let mesh = ue1::read_vertex_mesh_export(&package, export, &raw)
+                    .with_context(|| format!("failed to read mesh from {}", package_path.display()))
+                    .map_err(|e| super::explain_missing_asset(e, package_path))?;
+                (mesh, None)
+            }
+            EngineGeneration::Ue2 | EngineGeneration::Ue3 => (
+                read_legacy_static_mesh(&package, &raw, asset, package_path)?,
                 None,
             ),
             EngineGeneration::Ue4 | EngineGeneration::Ue5 => {
                 let loaded = super::ue45::load(package_path)?;
-                let (mesh, _) = super::ue45::read_mesh_named(&loaded, None)?;
+                let (mesh, _) = super::ue45::read_mesh_named(&loaded, asset)?;
                 (mesh, Some(loaded))
             }
-            other => bail!(
-                "mesh export for {other} via this command is not implemented yet (UE2 and UE4/UE5 meshes; use `export` for UE1-3 characters)"
-            ),
         }
     };
 
@@ -77,10 +79,7 @@ pub fn run(package_path: &Path, output: &Path) -> anyhow::Result<()> {
             println!("  buffer: {}", bin_path.display());
         }
         _ => {
-            let fbx = fbx::export_mesh_as(&mesh, fbx::FbxFormat::Binary)
-                .context("failed to build FBX document")?;
-            std::fs::write(output, &fbx)
-                .with_context(|| format!("failed to write {}", output.display()))?;
+            write_fbx(&mesh, output)?;
             println!(
                 "Exported {}: {} vertices, {} indices, {} section(s)",
                 output.display(),
@@ -91,6 +90,45 @@ pub fn run(package_path: &Path, output: &Path) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Read a UE2/UE3 StaticMesh without resolving external textures or materials.
+pub(super) fn read_legacy_static_mesh(
+    package: &Package,
+    data: &[u8],
+    name: Option<&str>,
+    source: &Path,
+) -> anyhow::Result<IrSkeletalMesh> {
+    let export = package
+        .exports
+        .iter()
+        .find(|e| {
+            name.is_none_or(|n| e.object_name.eq_ignore_ascii_case(n))
+                && export_class_name(package, e).eq_ignore_ascii_case("StaticMesh")
+        })
+        .ok_or_else(|| unrealizer_core::ParseError::InvalidData {
+            offset: 0,
+            message: match name {
+                Some(n) => format!("no StaticMesh export named {n}"),
+                None => "no StaticMesh export found in package".to_string(),
+            },
+        });
+    export
+        .and_then(|export| {
+            if package.header.generation == EngineGeneration::Ue3 {
+                ue3::static_mesh::parse_static_mesh(package, export, data).map(|mesh| mesh.mesh)
+            } else {
+                ue2::read_static_mesh_export(package, export, data)
+            }
+        })
+        .with_context(|| format!("failed to read static mesh from {}", source.display()))
+        .map_err(|e| super::explain_missing_asset(e, source))
+}
+
+pub(super) fn write_fbx(mesh: &IrSkeletalMesh, output: &Path) -> anyhow::Result<()> {
+    let bytes = fbx::export_mesh_as(mesh, fbx::FbxFormat::Binary)
+        .context("failed to build FBX document")?;
+    std::fs::write(output, bytes).with_context(|| format!("failed to write {}", output.display()))
 }
 
 fn write_textured_gltf(

@@ -40,6 +40,9 @@ pub fn list_viewer_tools() -> Vec<Value> {
                 "object": { "type": "string", "description": "Optional export object name inside the package." },
                 "class": { "type": "string", "description": "Optional export class filter (e.g. 'SkeletalMesh', 'StaticMesh', 'Texture2D')." },
                 "archive_entry": { "type": "string", "description": "Optional virtual asset path inside a .pak/.utoc container." },
+                "ue": { "type": "string", "description": "Engine version override for this open (e.g. 'ut4', '4.27', '5.1')." },
+                "usmap": { "type": "string", "description": "Path to .usmap mappings for unversioned UE4/UE5 packages." },
+                "aes_key": { "type": "string", "description": "AES-256 hex or base64 key for an encrypted .pak/.utoc archive." },
                 "launch": { "type": "boolean", "description": "Auto-launch `unrealizer-viewer` if not already running (default true)." }
             }),
             &["path"],
@@ -195,6 +198,9 @@ fn handle_open(args: &Value, cfg: &McpConfig) -> Result<Value, ToolDispatchError
     let object = strict_opt_str(args, "object")?;
     let class = strict_opt_str(args, "class")?;
     let archive_entry = strict_opt_str(args, "archive_entry")?;
+    let ue = strict_opt_str(args, "ue")?;
+    let usmap = strict_opt_str(args, "usmap")?;
+    let aes_key = strict_opt_str(args, "aes_key")?;
 
     let info = match ensure_live_viewer(launch) {
         Ok(i) => i,
@@ -205,6 +211,9 @@ fn handle_open(args: &Value, cfg: &McpConfig) -> Result<Value, ToolDispatchError
         object,
         class,
         archive_entry,
+        ue,
+        usmap,
+        aes_key,
     };
     Ok(send_and_format(&info, cmd, cfg.timeout))
 }

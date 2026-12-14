@@ -204,9 +204,25 @@ pub fn read_mesh_named(p: &LoadedPackage, asset: Option<&str>) -> Result<(IrSkel
             Some(a) => format!("no StaticMesh or SkeletalMesh named `{a}` in {}", p.path),
             None => format!("no StaticMesh or SkeletalMesh in {}", p.path),
         })?;
-    let bulk = p.bulk.as_deref();
     let is_skeletal = class == "SkeletalMesh";
-    let mesh = if is_skeletal {
+    let mesh = read_mesh_export(p, export, &class)?;
+    Ok((mesh, is_skeletal))
+}
+
+/// The first SkeletalMesh in `p`, even if a StaticMesh precedes it.
+pub fn read_skeletal_mesh(p: &LoadedPackage) -> Result<IrSkeletalMesh> {
+    let (export, class) =
+        find(p, &["SkeletalMesh"]).with_context(|| format!("no SkeletalMesh in {}", p.path))?;
+    read_mesh_export(p, export, &class)
+}
+
+fn read_mesh_export(
+    p: &LoadedPackage,
+    export: &ExportEntry,
+    class: &str,
+) -> Result<IrSkeletalMesh> {
+    let bulk = p.bulk.as_deref();
+    if class == "SkeletalMesh" {
         ue45::skeletal_mesh::read_skeletal_mesh(&p.package, export, &p.data, bulk)
     } else {
         ue45::static_mesh::read_static_mesh(&p.package, export, &p.data, bulk)
@@ -216,8 +232,7 @@ pub fn read_mesh_named(p: &LoadedPackage, asset: Option<&str>) -> Result<(IrSkel
             "failed to read {class} {} from {}",
             export.object_name, p.path
         )
-    })?;
-    Ok((mesh, is_skeletal))
+    })
 }
 
 /// The package's first StaticMesh or SkeletalMesh.

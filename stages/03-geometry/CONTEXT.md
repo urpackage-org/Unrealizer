@@ -28,10 +28,11 @@ Status: project follows this stage sequentially. Completed items are marked ✅.
 11. ✅ Export to glTF 2.0 (characters, `.3d`) and FBX 7.4 binary/ASCII (static meshes; skinned characters with skeleton, bind pose and every skin weight)
 
 ### CLI
-- `export` — characters to glTF (`unrealizer export <pkg> -o out.gltf`)
+- `export` — UE1–UE5 characters to glTF (`unrealizer export <pkg> -o out.gltf`)
 - `export-mesh3d` — UE1 `*_d.3d` vertex meshes to glTF
-- `export-mesh` — standalone UE2 StaticMesh to FBX or glTF (`unrealizer export-mesh <pkg> -o out.fbx|out.gltf`)
+- `export-mesh` — UE1 Mesh/LodMesh, UE2/UE3 StaticMesh, and UE4/UE5 static or skeletal mesh to FBX or glTF (`unrealizer export-mesh <pkg> -o out.fbx|out.gltf`)
 - `convert --to fbx` — UE1–UE3 skinned character (package, Unreal II `.gem`, ActorX `.psk`) to one folder: `<Name>.fbx` + `textures/` + `closure.json`. No 4-bone cap; skeletal animations as takes in `<Name>.fbx` plus one `<Name>_Anims/<Seq>.fbx` per animation (Unreal imports one frame rate per file); proven in Blender 5.3 and UE 5.9 (`docs/findings.md`)
+- `convert --to fbx` — standalone UE2–UE5 StaticMesh and UE4/UE5 SkeletalMesh to `<Name>.fbx`, using binary FBX 7.4 at Unreal scale (centimetres).
 
 ### Follow-ups (documented, not yet done)
 - UE3/UE4/UE5 StaticMesh readers (game/version-specific; need sample assets)

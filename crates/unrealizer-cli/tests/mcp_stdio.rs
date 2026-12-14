@@ -67,6 +67,24 @@ fn mcp_stdio_round_trip_and_build_map() {
                 }
             }
         }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "unrealizer_export_mesh",
+                "arguments": { "package": "mesh.uasset", "output": "../escape.gltf" }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "unrealizer_convert",
+                "arguments": { "source": "mesh.ukx", "to": "fbx", "output": "../escape" }
+            }
+        }),
     ];
 
     for req in &requests {
@@ -86,11 +104,29 @@ fn mcp_stdio_round_trip_and_build_map() {
 
     let status = child.wait().unwrap();
     assert!(status.success(), "unrealizer mcp exited with {status}");
-    assert_eq!(frames.len(), 4, "expected 4 JSON-RPC replies");
+    assert_eq!(frames.len(), 6, "expected 6 JSON-RPC replies");
 
     assert_eq!(frames[0]["result"]["protocolVersion"], "2024-11-05");
     let tools = frames[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 34);
+    assert_eq!(tools.len(), 35);
+    let schema = |name: &str| &tools.iter().find(|t| t["name"] == name).unwrap()["inputSchema"];
+    let mesh = schema("unrealizer_export_mesh");
+    assert_eq!(mesh["required"], json!(["package", "output"]));
+    for prop in [
+        "package", "output", "asset", "ue", "usmap", "aes_key", "game",
+    ] {
+        assert_eq!(mesh["properties"][prop]["type"], "string");
+    }
+    assert!(schema("unrealizer_convert")["properties"]["to"]["enum"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("fbx")));
+    for prop in ["ue", "usmap", "aes_key"] {
+        assert_eq!(
+            schema("unrealizer_viewer_open")["properties"][prop]["type"],
+            "string"
+        );
+    }
     assert!(tools
         .iter()
         .any(|t| t["name"] == "unrealizer_verify_ut2004"));
@@ -112,6 +148,14 @@ fn mcp_stdio_round_trip_and_build_map() {
         .join("gltf")
         .join("DM-McpTest.gltf")
         .is_file());
+
+    for frame in &frames[4..] {
+        assert_eq!(frame["result"]["isError"], true);
+        assert!(frame["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("cannot contain `..`"));
+    }
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -146,11 +190,11 @@ fn mcp_stdio_talks_to_live_viewer_bridge() {
 
     let expected_token = token.clone();
     let server_thread = std::thread::spawn(move || {
-        // Expect 8 connections:
+        // Expect 10 connections:
         // 1) ping from status, 2) status, 3) ping from screenshot, 4) screenshot,
         // 5) ping from resources/read, 6) status from resources/read,
-        // 7) ping from export, 8) export_gltf.
-        for _ in 0..8 {
+        // 7) ping from export, 8) export_gltf, 9) ping from open, 10) open.
+        for _ in 0..10 {
             let (mut stream, _) = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -198,6 +242,15 @@ fn mcp_stdio_talks_to_live_viewer_bridge() {
                             "textures": 1
                         }
                     })
+                }
+                "open" => {
+                    let cmd = &req["command"];
+                    assert_eq!(cmd["path"], "game.pak");
+                    assert_eq!(cmd["archive_entry"], "Content/Mesh.uasset");
+                    assert_eq!(cmd["ue"], "5.1");
+                    assert_eq!(cmd["usmap"], "game.usmap");
+                    assert_eq!(cmd["aes_key"], "test-key");
+                    json!({ "ok": true, "data": { "running": true } })
                 }
                 other => panic!("unexpected mock bridge command `{other}`"),
             };
@@ -304,6 +357,22 @@ fn mcp_stdio_talks_to_live_viewer_bridge() {
                 "arguments": { "output": "../escape" }
             }
         }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "unrealizer_viewer_open",
+                "arguments": {
+                    "path": "game.pak",
+                    "archive_entry": "Content/Mesh.uasset",
+                    "launch": false,
+                    "ue": "5.1",
+                    "usmap": "game.usmap",
+                    "aes_key": "test-key"
+                }
+            }
+        }),
     ];
 
     for req in &requests {
@@ -321,7 +390,7 @@ fn mcp_stdio_talks_to_live_viewer_bridge() {
     assert!(status.success(), "unrealizer mcp exited with {status}");
     server_thread.join().unwrap();
 
-    assert_eq!(frames.len(), 10);
+    assert_eq!(frames.len(), 11);
     assert_eq!(frames[1]["result"]["isError"], false);
     assert!(frames[1]["result"]["content"][0]["text"]
         .as_str()
@@ -362,6 +431,7 @@ fn mcp_stdio_talks_to_live_viewer_bridge() {
         .unwrap()
         .contains("TestMesh.gltf"));
     assert_eq!(frames[9]["result"]["isError"], true);
+    assert_eq!(frames[10]["result"]["isError"], false);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

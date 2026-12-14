@@ -118,11 +118,14 @@ enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
-    /// Export a standalone mesh (UE2 StaticMesh) to FBX 7.4 or glTF 2.0
+    /// Export a standalone mesh (UE1 vertex mesh, UE2/UE3 StaticMesh, or UE4/UE5 mesh) to FBX 7.4 or glTF 2.0
     ExportMesh {
         package: PathBuf,
         #[arg(short, long)]
         output: PathBuf,
+        /// Mesh export name (defaults to the first mesh)
+        #[arg(long)]
+        asset: Option<String>,
     },
     /// Export a UE1 vertex mesh (*_d.3d + *_a.3d, 1995 DATAnn.3d + ANIVnn.3d, or its .mac import script) to glTF 2.0
     ExportMesh3d {
@@ -519,7 +522,11 @@ fn real_main() -> anyhow::Result<()> {
             )
         }
         Command::Export { package, output } => commands::export::run(&package, &output),
-        Command::ExportMesh { package, output } => commands::export_mesh::run(&package, &output),
+        Command::ExportMesh {
+            package,
+            output,
+            asset,
+        } => commands::export_mesh::run(&package, &output, asset.as_deref()),
         Command::ExportMesh3d { data, output } => commands::export_mesh3d::run(&data, &output),
         Command::ExportSound {
             package,

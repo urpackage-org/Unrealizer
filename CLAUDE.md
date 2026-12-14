@@ -23,14 +23,15 @@ cargo run -p unrealizer-cli -- support [<game>] [--markdown]   # Per-game suppor
 cargo run -p unrealizer-cli -- unpack <x.umod|.ut4mod|.umd> [-o <dir>]   # UMOD containers (UC1 XBoxGame.umd)
 cargo run -p unrealizer-cli -- info <package>   # Dump package metadata
 cargo run -p unrealizer-cli -- list <package>   # List package exports
-cargo run -p unrealizer-cli -- export <pkg> -o out.gltf  # Character (UE1-3) -> glTF
-cargo run -p unrealizer-cli -- export-mesh <pkg> -o out.fbx   # UE2 StaticMesh -> FBX
-cargo run -p unrealizer-cli -- export-mesh <pkg> -o out.gltf  # UE2 StaticMesh -> glTF
+cargo run -p unrealizer-cli -- export <pkg> -o out.gltf  # Character (UE1-5) -> glTF
+cargo run -p unrealizer-cli -- export-mesh <pkg> -o out.fbx   # UE1 vertex mesh, UE2/UE3 StaticMesh, or UE4/UE5 mesh -> FBX
+cargo run -p unrealizer-cli -- export-mesh <pkg> -o out.gltf  # Same mesh types -> glTF
 cargo run -p unrealizer-cli -- --game <Paks> [--ue X.Y] [--usmap F] [--aes-key K] export-mesh|export-texture <in-archive path> -o out  # UE4/UE5 (docs/ue4-ue5.md); also scan/batch/convert .umap
 cargo run -p unrealizer-cli -- export-texture <pkg> [obj] -o out.png  # Texture -> PNG/TGA/EXR
 cargo run -p unrealizer-cli -- convert <src> --to ue45 -o <out>  # Convert
 cargo run -p unrealizer-cli -- convert <src> --asset <Name> --to gltf --skins <PlayerSkins.utx> -o <out-dir>  # UE2 character/weapon or UE1 LodMesh -> one glTF folder
 cargo run -p unrealizer-cli -- convert <src> --asset <Name> --to fbx -o <out-dir>   # UE1-3 skinned character -> binary FBX, every skin weight (no 4-bone cap), bind pose, skeletal takes + <Name>_Anims/<Seq>.fbx (one per animation, for Unreal)
+cargo run -p unrealizer-cli -- convert <pkg> --asset <Name> --to fbx -o <out-dir>   # UE2-UE5 StaticMesh or UE4/UE5 SkeletalMesh -> binary FBX 7.4 in cm
 cargo run -p unrealizer-cli -- convert <pkg> --asset <StaticMesh> --to gltf -o <out-dir>    # UE2/UE3 static mesh (+ UCX_ collision)
 cargo run -p unrealizer-cli -- convert <pkg> --asset <StaticMesh> --to ut2004 -o <UT2004>   # ASE + TGA + #exec script for ucc make
 cargo run -p unrealizer-cli -- convert <Map.unr> --to gltf [--search <dir>] -o <out-dir>  # UT99 map -> glTF scene + map.json

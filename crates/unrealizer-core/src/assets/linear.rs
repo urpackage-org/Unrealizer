@@ -18,13 +18,15 @@ use std::path::Path;
 
 use flate2::read::ZlibDecoder;
 
-use crate::assets::common::{export_class_name, read_property_list_ue12, PkgReader, RF_HAS_STACK};
+use crate::assets::common::{
+    export_class_name, read_property_list_ue12, skip_state_frame, PkgReader, RF_HAS_STACK,
+};
 use crate::assets::level::{
     assemble_bsp_polys, read_actor_with_light, BspNode, BspSurf, ClassDefaults,
 };
 use crate::binary::BinaryReader;
 use crate::error::{ParseError, Result};
-use crate::ir::{IrLevel, IrTexture, IrTextureMip};
+use crate::ir::{IrLevel, IrSkeletalMesh, IrTexture, IrTextureMip};
 use crate::package::compact_index::read_compact_index;
 use crate::package::{EngineGeneration, ExportEntry, ObjectRef, Package, PACKAGE_FILE_TAG};
 
@@ -616,14 +618,18 @@ fn choose_ps2_palette<'a>(
 /// Reads the world BSP `UModel` from a linear-load stream (UT99 PS2 `.lin`,
 /// UT99 Dreamcast `*_DC.DAT`, or UC1 Xbox `.lin`).
 pub fn read_linear_level(data: &[u8], fallback_name: &str) -> Result<(Package, IrLevel)> {
-    read_linear_level_with_defaults(data, fallback_name, &mut |_, _| Vec::new())
+    let (pkg, level, _) =
+        read_linear_level_with_defaults(data, fallback_name, &mut |_, _| Vec::new())?;
+    Ok((pkg, level))
 }
+
+type LinearMeshes = HashMap<ObjectRef, IrSkeletalMesh>;
 
 pub(crate) fn read_linear_level_with_defaults(
     data: &[u8],
     fallback_name: &str,
     defaults: &mut dyn FnMut(&Package, ObjectRef) -> ClassDefaults,
-) -> Result<(Package, IrLevel)> {
+) -> Result<(Package, IrLevel, LinearMeshes)> {
     let stream = decompress_linear(data)?;
     let (pkg, body_start) = parse_linear_package0(&stream)?;
 
@@ -674,7 +680,15 @@ pub(crate) fn read_linear_level_with_defaults(
             if pkg.header.version == 69 && data.starts_with(&PACKAGE_FILE_TAG.to_le_bytes()) {
                 read_dreamcast_actors(&stream[verts_end..], &pkg, &mut level, defaults);
             }
-            return Ok((pkg, level));
+            let meshes =
+                if pkg.header.generation == EngineGeneration::Ue2 && is_uc1_chunked_zlib(data) {
+                    let tail = &stream[verts_end..];
+                    read_uc1_actors(tail, &pkg, &mut level, defaults);
+                    read_uc1_local_meshes(tail, &pkg, &level)
+                } else {
+                    HashMap::new()
+                };
+            return Ok((pkg, level, meshes));
         }
         pos = match_at + 1;
     }
@@ -807,6 +821,160 @@ fn read_dreamcast_actors(
             level.lights.extend(light);
         }
     }
+}
+
+fn read_uc1_actors(
+    stream: &[u8],
+    pkg: &Package,
+    level: &mut IrLevel,
+    defaults: &mut dyn FnMut(&Package, ObjectRef) -> ClassDefaults,
+) {
+    let Some(level_info) = pkg
+        .exports
+        .iter()
+        .position(|e| export_class_name(pkg, e).eq_ignore_ascii_case("LevelInfo"))
+    else {
+        return;
+    };
+    let level_info = ObjectRef::Export(level_info as u32);
+    let mut classes = HashMap::new();
+    for export in &pkg.exports {
+        if export.flags & RF_HAS_STACK != 0
+            && export.outer.is_null()
+            && export.serial_size > 0
+            && export_class_name(pkg, export).eq_ignore_ascii_case("StaticMeshActor")
+        {
+            classes
+                .entry(export.class)
+                .or_insert_with(HashMap::new)
+                .entry(export.serial_size as usize)
+                .or_insert_with(Vec::new)
+                .push(export);
+        }
+    }
+
+    for (class, exports) in classes {
+        let mut frame = encode_compact_index(class.to_raw());
+        frame.extend_from_within(..);
+        frame.extend([0xff; 8]);
+        let offset_pos = frame.len() + 4; // Latent action can be nonzero.
+        let max_size = exports.keys().copied().max().unwrap_or(0);
+        let mut pos = 0;
+        let mut candidates = HashMap::new();
+        while let Some(rel) = find_next(&stream[pos..], &frame) {
+            let start = pos + rel;
+            pos = start + frame.len();
+            let end = start.saturating_add(max_size).min(stream.len());
+            let bytes = &stream[start..end];
+            if bytes.get(offset_pos) != Some(&0x81) {
+                continue;
+            }
+            let mut r = PkgReader::new(bytes, pkg);
+            let template = exports[&max_size][0];
+            let Ok(props) = skip_state_frame(&mut r, template)
+                .and_then(|()| read_property_list_ue12(&mut r, pkg))
+            else {
+                continue;
+            };
+            let size = r.pos() as usize;
+            if !exports.contains_key(&size)
+                || !props
+                    .iter()
+                    .any(|p| p.name == "Level" && p.as_object() == Some(level_info))
+            {
+                continue;
+            }
+            let mesh = props
+                .iter()
+                .find(|p| p.name == "StaticMesh")
+                .and_then(|p| p.as_object());
+            let is_static_mesh = match mesh {
+                Some(ObjectRef::Import(i)) => pkg
+                    .imports
+                    .get(i as usize)
+                    .is_some_and(|e| e.class_name.eq_ignore_ascii_case("StaticMesh")),
+                Some(ObjectRef::Export(i)) => pkg
+                    .exports
+                    .get(i as usize)
+                    .is_some_and(|e| export_class_name(pkg, e).eq_ignore_ascii_case("StaticMesh")),
+                _ => false,
+            };
+            if is_static_mesh {
+                candidates.entry(size).or_insert_with(Vec::new).push(start);
+            }
+        }
+
+        let mut placements = Vec::new();
+        for (size, offsets) in candidates {
+            let matching = &exports[&size];
+            if offsets.len() <= matching.len() {
+                placements.extend(offsets.into_iter().map(|start| (start, matching)));
+            }
+        }
+        placements.sort_unstable_by_key(|(start, _)| *start);
+        for (start, matching) in placements {
+            let mut export = matching[0].clone();
+            if matching.len() > 1 {
+                export.object_name = format!("StaticMeshActor_{start:X}");
+            }
+            export.serial_offset = start as i64;
+            if let Ok(actor) =
+                crate::assets::level::read_actor(pkg, &export, stream, defaults(pkg, class))
+            {
+                level.actors.push(actor);
+            }
+        }
+    }
+}
+
+fn read_uc1_local_meshes(stream: &[u8], pkg: &Package, level: &IrLevel) -> LinearMeshes {
+    let exports: HashMap<_, _> = level
+        .actors
+        .iter()
+        .filter_map(|actor| {
+            let mesh @ ObjectRef::Export(i) = actor.static_mesh? else {
+                return None;
+            };
+            let export = pkg.exports.get(i as usize)?;
+            let end = export.serial_offset.checked_add(export.serial_size)?;
+            Some((end, (mesh, export)))
+        })
+        .collect();
+    let mut meshes = HashMap::new();
+    let Some((_, template)) = exports
+        .values()
+        .max_by_key(|(_, export)| export.serial_size)
+    else {
+        return meshes;
+    };
+    let Some(materials) = pkg.names.iter().position(|n| n.name == "Materials") else {
+        return meshes;
+    };
+    let needle = encode_compact_index(materials as i32);
+    let mut pos = 0;
+    while let Some(rel) = find_next(&stream[pos..], &needle) {
+        let start = pos + rel;
+        pos = start + needle.len();
+        if !stream.get(pos).is_some_and(|tag| tag & 0xf == 9) {
+            continue;
+        }
+        let end = start
+            .saturating_add(template.serial_size as usize)
+            .min(stream.len());
+        let Some((virtual_end, mut mesh)) =
+            crate::assets::ue2::read_uc1_linear_static_mesh(pkg, template, &stream[start..end])
+        else {
+            continue;
+        };
+        if let Some(&(reference, export)) = exports.get(&virtual_end) {
+            mesh.name.clone_from(&export.object_name);
+            meshes.insert(reference, mesh);
+            if meshes.len() == exports.len() {
+                break;
+            }
+        }
+    }
+    meshes
 }
 
 fn find_next(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -1360,6 +1528,85 @@ mod tests {
         assert_eq!(level.actors[0].name, "Pickup0");
         assert_eq!(level.actors[0].location, [100.0, 200.0, -50.0]);
         assert_eq!(level.actors[0].mesh, Some(ObjectRef::Import(1)));
+    }
+
+    #[test]
+    fn recovers_uc1_static_mesh_actor_from_recorded_body() {
+        let (mut pkg, _) =
+            Package::parse_sequential(&build_seq_package(119, 30, true, true)).unwrap();
+        pkg.imports[0].object_name = "LevelInfo".into();
+        pkg.imports[1].object_name = "StaticMeshActor".into();
+        let mut mesh = pkg.imports[1].clone();
+        mesh.class_name = "StaticMesh".into();
+        mesh.object_name = "WallTrim".into();
+        pkg.imports.push(mesh);
+        let mut skin = pkg.imports[2].clone();
+        skin.class_name = "Texture".into();
+        skin.object_name = "WallTrimSkin".into();
+        pkg.imports.push(skin);
+        for name in [
+            "StaticMesh",
+            "Location",
+            "Vector",
+            "Rotation",
+            "Rotator",
+            "DrawScale",
+            "DrawScale3D",
+            "Skins",
+            "Region",
+            "PointRegion",
+        ] {
+            pkg.names.push(crate::package::NameTableEntry {
+                name: name.into(),
+                ..Default::default()
+            });
+        }
+        let mut body = vec![0x82, 0x82];
+        body.extend([0xff; 8]);
+        body.extend(0x4a0i32.to_le_bytes()); // Latent action.
+        body.extend([0x81, 5, 5, 0x83, 2, 5, 1]); // Idle offset, StaticMesh, Level.
+        body.extend([13, 0x5a, 14, 6, 1, 0xff, 0xff, 0xff, 0xff, 0]); // Native PointRegion.
+        body.extend([6, 0x3a, 7]);
+        for axis in [256f32, 384.0, 192.0] {
+            body.extend(axis.to_le_bytes());
+        }
+        body.extend([8, 0x3a, 9]);
+        for angle in [0i32, 16384, 0] {
+            body.extend(angle.to_le_bytes());
+        }
+        body.extend([10, 0x24]);
+        body.extend(0.5f32.to_le_bytes());
+        body.extend([11, 0x3a, 7]);
+        for scale in [2f32, 3.0, 4.0] {
+            body.extend(scale.to_le_bytes());
+        }
+        body.extend([12, 0x29, 3, 0, 0, 0x84, 0]); // Skins[2] then None.
+        pkg.exports.push(ExportEntry {
+            class: ObjectRef::Import(1),
+            super_field: ObjectRef::Null,
+            archetype: ObjectRef::Null,
+            outer: ObjectRef::Null,
+            object_name: "StaticMeshActor32".into(),
+            flags: RF_HAS_STACK,
+            serial_size: body.len() as i64,
+            serial_offset: 433452,
+        });
+
+        let mut stream = vec![0xff; 32];
+        stream.extend(&body);
+        stream.extend(&body[..body.len() - 1]); // Truncated second frame.
+        let mut level = IrLevel::default();
+        read_uc1_actors(&stream, &pkg, &mut level, &mut |_, _| Vec::new());
+        assert_eq!(level.actors.len(), 1);
+        let actor = &level.actors[0];
+        assert_eq!(actor.name, "StaticMeshActor32");
+        assert_eq!(actor.class, "StaticMeshActor");
+        assert_eq!(actor.static_mesh, Some(ObjectRef::Import(2)));
+        assert_eq!(actor.location, [256.0, 384.0, 192.0]);
+        assert_eq!(actor.rotation, [0, 16384, 0]);
+        assert_eq!(actor.draw_scale, 0.5);
+        assert_eq!(actor.draw_scale3d, [2.0, 3.0, 4.0]);
+        assert_eq!(actor.skins, [(2, ObjectRef::Import(3))]);
     }
 
     fn append_test_umodel(out: &mut Vec<u8>, ue2: bool, mid_inject: bool, last_inject: bool) {

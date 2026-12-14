@@ -206,3 +206,5 @@ pub fn read_static_mesh_export(
 ) -> Result<crate::ir::IrSkeletalMesh> {
     static_mesh::parse_static_mesh(pkg, export, data)
 }
+
+pub(super) use static_mesh::read_uc1_linear_static_mesh;

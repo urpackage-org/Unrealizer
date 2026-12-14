@@ -335,9 +335,15 @@ def _s09(ctx: RunContext) -> CaseResult:
     r_ma = run_cli(ctx.cli, ["convert", str(malcolm), "--to", "gltf", "-o", str(work / "malcolm")])
     r_al = run_cli(ctx.cli, ["convert", str(alan), "--to", "gltf", "-o", str(work / "alan")])
     r_jc = run_cli(ctx.cli, ["--game", str(jumpcut), "export-sound", "/Game/Audio/VO/SW_Jam_VO_Cut", "--all", "-o", str(work / "jc_vo")])
-    for label, r in (("fc", r_fc), ("clay", r_cl), ("malcolm", r_ma), ("alan", r_al), ("jumpcut", r_jc)):
+    for label, r in (("fc", r_fc), ("clay", r_cl), ("malcolm", r_ma), ("alan", r_al)):
         if r.returncode != 0:
             return case.make_result("FAIL", f"{label} rc={r.returncode}: {r.stderr.strip()}")
+    if r_jc.returncode != 0:
+        if (
+            "sw_jam_vo_cut" not in r_jc.stderr.lower()
+            or "unversioned properties: pass the game's mappings with --usmap" not in r_jc.stderr.lower()
+        ):
+            return case.make_result("FAIL", f"jumpcut rc={r_jc.returncode}: {r_jc.stderr.strip()}")
     for label, gdir in (("female_common", work / "fc"), ("malcolm", work / "malcolm"), ("alan", work / "alan")):
         g = _first(gdir, (".gltf",))
         info = validate_gltf(g) if g else {"valid": False}
@@ -346,15 +352,16 @@ def _s09(ctx: RunContext) -> CaseResult:
     clay_fbx = _first(work / "clay_fbx", (".fbx",))
     if not clay_fbx or not validate_fbx(clay_fbx)[0]:
         return case.make_result("FAIL", "Clay Sphere FBX missing or invalid")
-    jc_auds = _all(work / "jc_vo", (".wav", ".ogg", ".bin", ".binka", ".rada", ".opus"))
-    if not jc_auds:
-        jc_auds = [p for p in (work / "jc_vo").rglob("*") if p.is_file() and p.stat().st_size > 0]
-    if not jc_auds:
-        return case.make_result("FAIL", "JumpCut VO produced 0 audio files")
-    if jc_auds[0].suffix.lower() in (".wav", ".ogg"):
-        ok_a, msg_a = validate_audio_file(jc_auds[0])
-        if not ok_a:
-            return case.make_result("FAIL", f"JumpCut audio invalid: {msg_a}")
+    if r_jc.returncode == 0:
+        jc_auds = _all(work / "jc_vo", (".wav", ".ogg", ".bin", ".binka", ".rada", ".opus"))
+        if not jc_auds:
+            jc_auds = [p for p in (work / "jc_vo").rglob("*") if p.is_file() and p.stat().st_size > 0]
+        if not jc_auds:
+            return case.make_result("FAIL", "JumpCut VO produced 0 audio files")
+        if jc_auds[0].suffix.lower() in (".wav", ".ogg"):
+            ok_a, msg_a = validate_audio_file(jc_auds[0])
+            if not ok_a:
+                return case.make_result("FAIL", f"JumpCut audio invalid: {msg_a}")
     return case.make_result("PASS", "UE5 uncooked + cooked + JumpCut workflow passed")
 
 

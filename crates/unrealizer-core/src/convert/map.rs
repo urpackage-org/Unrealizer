@@ -734,13 +734,15 @@ fn resolve_map(
                     mesh_ref.to_raw(),
                     skins.clone(),
                 );
-                *mesh_index.entry(key).or_insert_with(|| {
+                let drawn = *mesh_index.entry(key).or_insert_with(|| {
                     let ctx = actor.static_mesh_package.as_deref();
                     let mesh =
                         load_placed_mesh(pkg, data, ctx, mesh_ref, &skins, search, &mut slots)?;
                     placed_meshes.push(mesh);
                     Some(placed_meshes.len() - 1)
-                })
+                });
+                missing += usize::from(drawn.is_none());
+                drawn
             }
             Some(mesh_ref) if !actor.hidden && actor.draw_type.is_none_or(|t| t == 2) => {
                 let skins = ActorSkins::of(actor);
@@ -795,7 +797,7 @@ fn resolve_map(
 
 /// Load a console linear-load map stream (UT99 PS2 `.lin`, UT99 Dreamcast
 /// `*_DC.DAT`, or UC1 Xbox `.lin`): decodes its world BSP and resolves
-/// imported textures and any recovered Dreamcast actors via `search`.
+/// imported textures and recovered actor meshes via `search`.
 pub fn load_linear_map(
     source: &str,
     data: &[u8],
@@ -808,14 +810,17 @@ pub fn load_linear_map(
     // Package 0's offsets address its virtual file, so pass no local export
     // bytes to the package resolver. Imported meshes use companion packages.
     let mut class_memo: HashMap<ObjectRef, level::ClassDefaults> = HashMap::new();
-    let (pkg, level) =
+    let (pkg, level, linear_meshes) =
         crate::assets::linear::read_linear_level_with_defaults(data, stem, &mut |pkg, class| {
             class_memo
                 .entry(class)
                 .or_insert_with(|| class_defaults(pkg, &[], class, search))
                 .clone()
         })?;
-    let mut slots = SlotTable::default();
+    let mut slots = SlotTable {
+        linear_meshes,
+        ..Default::default()
+    };
     let path = Path::new(source);
     if path
         .extension()
@@ -1450,6 +1455,7 @@ struct SlotTable {
     status: Vec<(String, bool)>,
     poly_flags: Vec<u32>,
     ps2_textures: HashMap<ObjectRef, (IrTexture, (u32, u32))>,
+    linear_meshes: HashMap<ObjectRef, IrSkeletalMesh>,
 }
 
 /// An animated texture: frames in play order (frame 0 is the slot's
@@ -2443,7 +2449,13 @@ fn load_placed_mesh(
     let (owner, owner_data) = package_in(mesh_pkg_name.as_deref(), (pkg, data), search)?;
     let export = &owner.exports[index];
     let class = export_class_name(owner, export);
-    let mut mesh = if class == "StaticMesh" {
+    let mut mesh = if let Some(mesh) = mesh_pkg_name
+        .is_none()
+        .then(|| slots.linear_meshes.get(&mesh_ref))
+        .flatten()
+    {
+        mesh.clone()
+    } else if class == "StaticMesh" {
         crate::assets::ue2::read_static_mesh_export(owner, export, owner_data).ok()?
     } else if class == "SkeletalMesh" {
         let mut m =

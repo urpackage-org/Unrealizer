@@ -47,23 +47,30 @@ pub(super) fn parse_static_mesh(
     data: &[u8],
 ) -> Result<IrSkeletalMesh> {
     let mut r = export_reader(pkg, export, data)?;
+    read_static_mesh(pkg, export, &mut r)
+}
 
+fn read_static_mesh(
+    pkg: &Package,
+    export: &ExportEntry,
+    r: &mut PkgReader<'_>,
+) -> Result<IrSkeletalMesh> {
     // UObject::Serialize: script-property tag list. Materials are a serialized
     // property here (`Materials`, an array of FStaticMeshMaterial whose
     // elements are themselves tagged lists), giving each section's material.
     // UPrimitive::Serialize: bounds.
     let props =
-        crate::assets::common::read_property_list_ue12_struct_arrays(&mut r, pkg, &["Materials"])?;
+        crate::assets::common::read_property_list_ue12_struct_arrays(r, pkg, &["Materials"])?;
     let section_materials = materials_from_props(pkg, &props);
-    let bounds = crate::assets::common::read_fbox(&mut r)?;
-    let _sphere = crate::assets::common::read_fsphere(&mut r)?;
+    let bounds = crate::assets::common::read_fbox(r)?;
+    let _sphere = crate::assets::common::read_fsphere(r)?;
 
     // Pre-retail Unreal II builds (`v110`, licensee `1585`, e.g.
     // `ParticleRes/ImpactFX.u`) use the pre-v112 inline StaticMesh layout: no
     // second `FBox`, inline section material ref, and interleaved 32-byte
     // vertices (position, normal, UV).
     if pkg.header.is_unreal2() && pkg.header.licensee_version == 1585 {
-        return parse_static_mesh_u2_early(export, &mut r, bounds, &section_materials);
+        return parse_static_mesh_u2_early(export, r, bounds, &section_materials);
     }
 
     // Unreal II (version 110) already writes the version-112 layout.
@@ -92,7 +99,7 @@ pub(super) fn parse_static_mesh(
     }
 
     // Serialized a second time (UPrimitive field duplicated in the stream).
-    let _bounds2 = crate::assets::common::read_fbox(&mut r)?;
+    let _bounds2 = crate::assets::common::read_fbox(r)?;
 
     if pkg.header.uses_uc1_names() {
         // Unreal Championship 1 (Xbox, v119/lic=28..=30) writes 24 bytes of
@@ -102,7 +109,7 @@ pub(super) fn parse_static_mesh(
 
     if pkg.header.is_uc2() {
         if pkg.header.licensee_version == 1 {
-            return parse_static_mesh_xbox(export, &mut r, bounds, sections, &section_materials);
+            return parse_static_mesh_xbox(export, r, bounds, sections, &section_materials);
         }
         // UC2 adds a quantization header (`is_uc2` guarantees version >= 135):
         // f120, VectorScale, four ints (>= 135) and VectorBase (>= 137).
@@ -130,9 +137,9 @@ pub(super) fn parse_static_mesh(
     let _vertex_revision = r.read_i32()?;
 
     // Color stream: TArray<FColor> + Revision (skipped).
-    skip_color_stream(&mut r)?;
+    skip_color_stream(r)?;
     // Alpha stream: same.
-    skip_color_stream(&mut r)?;
+    skip_color_stream(r)?;
 
     // UV streams: one TArray<FMeshUVFloat> + two ints per set.
     let uv_set_count = ensure_count(r.read_array_count()?, "UV streams")?;
@@ -159,8 +166,8 @@ pub(super) fn parse_static_mesh(
     }
 
     // Index buffers: TArray<uint16> + Revision each.
-    let indices = read_index_stream(&mut r)?;
-    let _indices2 = read_index_stream(&mut r)?;
+    let indices = read_index_stream(r)?;
+    let _indices2 = read_index_stream(r)?;
 
     // Collision reference object (f108) — dropped.
     let _f108 = r.read_compact_index()?;
@@ -182,6 +189,51 @@ pub(super) fn parse_static_mesh(
         &indices,
         &section_materials,
     )
+}
+
+/// Identify a streamed UC1 mesh by the virtual end offset retained in its
+/// stripped raw-triangle array. The bounds and render streams are still inline.
+pub(crate) fn read_uc1_linear_static_mesh(
+    pkg: &Package,
+    template: &ExportEntry,
+    data: &[u8],
+) -> Option<(i64, IrSkeletalMesh)> {
+    let mut r = PkgReader::new(data, pkg);
+    let props = crate::assets::common::read_property_list_ue12(&mut r, pkg).ok()?;
+    let bounds = r.read_bytes(25).ok()?;
+    r.skip(16).ok()?;
+    let section_count = u64::try_from(r.read_compact_index().ok()?).ok()?;
+    if section_count == 0
+        || !props
+            .iter()
+            .any(|p| p.name == "Materials" && p.type_id == 9)
+    {
+        return None;
+    }
+    r.skip(section_count * 14).ok()?;
+    if r.read_bytes(25).ok()? != bounds {
+        return None;
+    }
+    r.seek(0).ok()?;
+    let mesh = read_static_mesh(pkg, template, &mut r).ok()?;
+    if mesh.indices.is_empty() {
+        return None;
+    }
+    let triangles = u64::try_from(r.read_compact_index().ok()?).ok()?;
+    // BR-Adrift records 92 bytes per collision triangle and two more bytes
+    // before the raw-triangle lazy-array pointer.
+    r.skip(triangles * 92 + 2).ok()?;
+    let skip = i64::from(r.read_u32().ok()?);
+    if r.read_i32().ok()? != 13 {
+        return None;
+    }
+    let sections = u64::try_from(r.read_compact_index().ok()?).ok()?;
+    if sections != section_count {
+        return None;
+    }
+    // The virtual export ends after the per-section floats and two flags.
+    r.skip(sections * 4 + 2).ok()?;
+    Some((skip + 6 + 4 * sections as i64, mesh))
 }
 
 fn build_sectioned_mesh(

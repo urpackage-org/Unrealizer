@@ -192,8 +192,13 @@ impl<'a> SoundBank<'a> {
         }) else {
             return Vec::new();
         };
+        const MAX_CUE_VISITS: usize = 262_144;
         let mut cues = Vec::new();
+        let mut visits = 0usize;
         for index in self.cue_indexes.chunks_exact(self.cue_index_size) {
+            if visits >= MAX_CUE_VISITS {
+                break;
+            }
             let name_at = u32_at(index, 4).unwrap_or(0) as usize;
             let Some(name_bytes) = self.bytes.get(name_at..) else {
                 continue;
@@ -206,6 +211,10 @@ impl<'a> SoundBank<'a> {
                 continue;
             }
             let mut add_track = |reference: &[u8]| {
+                if visits >= MAX_CUE_VISITS {
+                    return;
+                }
+                visits += 1;
                 if let (Ok(track), Ok(wave_bank)) = (u16_at(reference, 0), u16_at(reference, 2)) {
                     let track = usize::from(track);
                     if usize::from(wave_bank) == bank && track < track_count {

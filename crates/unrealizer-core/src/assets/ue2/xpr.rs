@@ -277,6 +277,8 @@ pub fn read_xpr_textures(data: &[u8]) -> Result<Vec<(String, IrTexture)>> {
             word(resource.descriptor, 0).is_ok_and(|common| common & RESOURCE_TYPE_MASK == PALETTE)
         })
         .collect();
+    const MAX_TOTAL_DECODED_BYTES: usize = 512 * 1024 * 1024;
+    let mut total_decoded_bytes = 0usize;
     let mut textures = Vec::new();
     for resource in &bundle.resources {
         let descriptor = resource.descriptor;
@@ -317,6 +319,19 @@ pub fn read_xpr_textures(data: &[u8]) -> Result<Vec<(String, IrTexture)>> {
         let mut offset = word(descriptor, 4)? as usize;
         let mut texture = IrTexture::new(resource.name);
         for _ in 0..mip_count {
+            let decoded_bytes = width
+                .checked_mul(height)
+                .and_then(|px| px.checked_mul(4))
+                .ok_or_else(|| invalid(resource.offset, "XPR1 texture dimensions overflow"))?;
+            total_decoded_bytes = total_decoded_bytes
+                .checked_add(decoded_bytes)
+                .filter(|&n| n <= MAX_TOTAL_DECODED_BYTES)
+                .ok_or_else(|| {
+                    invalid(
+                        resource.offset,
+                        "XPR1 bundle exceeds maximum total decoded texture budget",
+                    )
+                })?;
             let size = match pixel_format {
                 0x0c => width.div_ceil(4) * height.div_ceil(4) * 8,
                 0x0e | 0x0f => width.div_ceil(4) * height.div_ceil(4) * 16,

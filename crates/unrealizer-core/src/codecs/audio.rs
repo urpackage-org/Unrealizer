@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
-//! Audio codecs: RIFF WAVE parsing/writing and Ogg Vorbis → PCM decoding.
+//! Audio codecs: RIFF WAVE parsing/writing, Ogg Vorbis / UE MS-ADPCM / IMA-ADPCM
+//! decoding, UEOPUS/UE4OPUS → Ogg Opus framing, and `ffmpeg` delegation for
+//! Bink Audio / Opus.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{ParseError, Result};
 use crate::ir::sound::{AudioFormat, IrSound};
@@ -117,11 +123,869 @@ pub fn ogg_vorbis_to_wav(bytes: &[u8]) -> Result<Vec<u8>> {
 }
 
 const WAVE_FORMAT_PCM: u16 = 1;
+const WAVE_FORMAT_MS_ADPCM: u16 = 0x0002;
+const WAVE_FORMAT_IMA_ADPCM: u16 = 0x0011;
 const WAVE_FORMAT_AICA_ADPCM: u16 = 0x0020;
+const WAVE_FORMAT_OODLE_WAVE: u16 = 0xFFFF;
+
+const MS_ADAPTATION_TABLE: [i32; 16] = [
+    230, 230, 230, 230, 307, 409, 512, 614, 768, 614, 512, 409, 307, 230, 230, 230,
+];
+const UE_ADPCM_COEF1: [i32; 7] = [256, 512, 0, 192, 240, 460, 392];
+const UE_ADPCM_COEF2: [i32; 7] = [0, -256, 0, 64, 0, -208, -232];
+const MAX_DECODED_PCM_BYTES: usize = 256 << 20;
+
+/// Returns `true` if `bytes` is a RIFF WAVE carrying proprietary Oodle Wave (`0xFFFF`).
+pub fn is_oodle_wave_wav(bytes: &[u8]) -> bool {
+    parse_wav(bytes).is_ok_and(|i| i.format_tag == WAVE_FORMAT_OODLE_WAVE)
+}
 
 /// Returns `true` if `bytes` is a RIFF WAVE carrying Yamaha AICA ADPCM (`0x0020`).
 pub fn is_aica_wav(bytes: &[u8]) -> bool {
     parse_wav(bytes).is_ok_and(|i| i.format_tag == WAVE_FORMAT_AICA_ADPCM)
+}
+
+struct ExtendedWav<'a> {
+    info: WavInfo,
+    block_align: u16,
+    fmt_bytes: &'a [u8],
+}
+
+fn parse_wav_extended(bytes: &[u8]) -> Result<ExtendedWav<'_>> {
+    if AudioFormat::detect(bytes) != AudioFormat::Wav {
+        return Err(bad("not a RIFF WAVE file"));
+    }
+    let u16_at = |o: usize| u16::from_le_bytes([bytes[o], bytes[o + 1]]);
+    let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+    let mut fmt = None;
+    let mut pos = 12;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32_at(pos + 4) as usize;
+        let body = pos + 8;
+        if id == b"fmt " && size >= 16 && body + 16 <= bytes.len() {
+            let fmt_end = body.saturating_add(size).min(bytes.len());
+            fmt = Some((
+                u16_at(body),
+                u16_at(body + 2),
+                u32_at(body + 4),
+                u16_at(body + 12),
+                u16_at(body + 14),
+                &bytes[body..fmt_end],
+            ));
+        } else if id == b"data" {
+            let (format_tag, channels, sample_rate, block_align, bits_per_sample, fmt_bytes) =
+                fmt.ok_or_else(|| bad("WAV data chunk before fmt chunk"))?;
+            let end = body.saturating_add(size).min(bytes.len());
+            return Ok(ExtendedWav {
+                info: WavInfo {
+                    format_tag,
+                    channels,
+                    sample_rate,
+                    bits_per_sample,
+                    data: body..end,
+                },
+                block_align,
+                fmt_bytes,
+            });
+        }
+        let Some(next) = body.checked_add(size).and_then(|p| p.checked_add(size & 1)) else {
+            break;
+        };
+        pos = next;
+    }
+    Err(bad("WAV has no data chunk"))
+}
+
+#[inline]
+fn decode_ms_adpcm_nibble(
+    nibble: u8,
+    sample1: &mut i32,
+    sample2: &mut i32,
+    delta: &mut i32,
+    coef1: i32,
+    coef2: i32,
+) -> i16 {
+    let signed = if nibble & 8 != 0 {
+        (nibble as i32) - 16
+    } else {
+        nibble as i32
+    };
+    let pred_base = ((*sample1 as i64) * (coef1 as i64) + (*sample2 as i64) * (coef2 as i64)) / 256;
+    let predicted = (pred_base + (signed as i64) * (*delta as i64)).clamp(-32768, 32767) as i32;
+    *sample2 = *sample1;
+    *sample1 = predicted;
+    *delta = (((*delta as i64) * MS_ADAPTATION_TABLE[nibble as usize] as i64) >> 8)
+        .clamp(16, i32::MAX as i64) as i32;
+    *sample1 as i16
+}
+
+fn decode_ms_adpcm_mono_block(
+    block: &[u8],
+    coef1_tbl: &[i32],
+    coef2_tbl: &[i32],
+    out: &mut Vec<i16>,
+) -> Result<()> {
+    if block.len() < 7 {
+        return Err(bad("truncated MS-ADPCM block (need at least 7 bytes)"));
+    }
+    let pred = block[0] as usize;
+    if pred >= coef1_tbl.len() {
+        return Err(bad(format!(
+            "invalid MS-ADPCM predictor index {pred} (num coefs {})",
+            coef1_tbl.len()
+        )));
+    }
+    let mut delta = i16::from_le_bytes([block[1], block[2]]) as i32;
+    let mut sample1 = i16::from_le_bytes([block[3], block[4]]) as i32;
+    let mut sample2 = i16::from_le_bytes([block[5], block[6]]) as i32;
+    let coef1 = coef1_tbl[pred];
+    let coef2 = coef2_tbl[pred];
+
+    // Standard / UE order: Sample2 first, then Sample1.
+    out.push(sample2 as i16);
+    out.push(sample1 as i16);
+    for &b in &block[7..] {
+        out.push(decode_ms_adpcm_nibble(
+            (b >> 4) & 0x0F,
+            &mut sample1,
+            &mut sample2,
+            &mut delta,
+            coef1,
+            coef2,
+        ));
+        out.push(decode_ms_adpcm_nibble(
+            b & 0x0F,
+            &mut sample1,
+            &mut sample2,
+            &mut delta,
+            coef1,
+            coef2,
+        ));
+    }
+    Ok(())
+}
+
+/// Decode raw UE MS-ADPCM blocks (no RIFF header) into a 16-bit PCM WAV.
+///
+/// `planar == true` expects all blocks for channel 0 followed by channel 1, etc.;
+/// `planar == false` expects block-interleaved per-channel blocks
+/// (`for block { for ch { block_align } }`).
+pub fn decode_raw_ue_adpcm(
+    data: &[u8],
+    channels: u16,
+    sample_rate: u32,
+    block_align: usize,
+    planar: bool,
+) -> Result<Vec<u8>> {
+    decode_ue_adpcm_blocks(
+        data,
+        channels,
+        sample_rate,
+        block_align,
+        planar,
+        &UE_ADPCM_COEF1,
+        &UE_ADPCM_COEF2,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_ue_adpcm_blocks(
+    data: &[u8],
+    channels: u16,
+    sample_rate: u32,
+    block_align: usize,
+    planar: bool,
+    coef1: &[i32],
+    coef2: &[i32],
+    samples_per_channel_limit: Option<usize>,
+) -> Result<Vec<u8>> {
+    if channels == 0 || channels > 16 || sample_rate == 0 || block_align < 7 {
+        return Err(bad(format!(
+            "invalid UE ADPCM parameters (ch={channels}, rate={sample_rate}, block_align={block_align})"
+        )));
+    }
+    let ch = channels as usize;
+    let est_samples = (data.len() / 7)
+        .saturating_mul(2)
+        .saturating_add(data.len() * 2);
+    if est_samples.saturating_mul(2) > MAX_DECODED_PCM_BYTES {
+        return Err(bad("ADPCM decoded PCM size exceeds limit"));
+    }
+
+    let mut per_ch: Vec<Vec<i16>> = vec![Vec::new(); ch];
+    if ch == 1 {
+        for blk in data.chunks(block_align) {
+            if blk.len() >= 7 {
+                decode_ms_adpcm_mono_block(blk, coef1, coef2, &mut per_ch[0])?;
+            }
+        }
+    } else if planar {
+        let group = block_align * ch;
+        let blocks_per_ch = data.len() / group;
+        if blocks_per_ch == 0 {
+            return Err(bad(
+                "UE planar ADPCM data smaller than one block per channel",
+            ));
+        }
+        let ch_bytes = blocks_per_ch * block_align;
+        for (c_idx, dst) in per_ch.iter_mut().enumerate() {
+            let start = c_idx * ch_bytes;
+            for b_idx in 0..blocks_per_ch {
+                let off = start + b_idx * block_align;
+                decode_ms_adpcm_mono_block(&data[off..off + block_align], coef1, coef2, dst)?;
+            }
+        }
+    } else {
+        let group = block_align * ch;
+        for grp in data.chunks(group) {
+            if grp.len() < group {
+                break;
+            }
+            for (c_idx, dst) in per_ch.iter_mut().enumerate() {
+                let off = c_idx * block_align;
+                decode_ms_adpcm_mono_block(&grp[off..off + block_align], coef1, coef2, dst)?;
+            }
+        }
+    }
+
+    let mut frames = per_ch.iter().map(Vec::len).min().unwrap_or(0);
+    if let Some(limit) = samples_per_channel_limit.filter(|&l| l > 0) {
+        frames = frames.min(limit);
+    }
+    let mut pcm = Vec::with_capacity(frames.saturating_mul(ch).saturating_mul(2));
+    for f in 0..frames {
+        for ch_samples in &per_ch {
+            pcm.extend_from_slice(&ch_samples[f].to_le_bytes());
+        }
+    }
+    Ok(write_pcm_wav(channels, sample_rate, 16, &pcm))
+}
+
+fn decode_standard_ms_adpcm_blocks(
+    data: &[u8],
+    channels: u16,
+    sample_rate: u32,
+    block_align: usize,
+    coef1_tbl: &[i32],
+    coef2_tbl: &[i32],
+) -> Result<Vec<u8>> {
+    let ch = channels as usize;
+    if ch == 0 || ch > 16 || sample_rate == 0 || block_align < 7 * ch {
+        return Err(bad(format!(
+            "invalid MS-ADPCM parameters (ch={channels}, rate={sample_rate}, block_align={block_align})"
+        )));
+    }
+    let header_len = 7 * ch;
+    let est_samples = data.len().saturating_mul(2);
+    if est_samples.saturating_mul(2) > MAX_DECODED_PCM_BYTES {
+        return Err(bad("MS-ADPCM decoded PCM size exceeds limit"));
+    }
+
+    let mut pcm = Vec::with_capacity(est_samples.saturating_mul(2));
+    for blk in data.chunks(block_align) {
+        if blk.len() < header_len {
+            break;
+        }
+        let mut pred = [0usize; 16];
+        let mut delta = [0i32; 16];
+        let mut s1 = [0i32; 16];
+        let mut s2 = [0i32; 16];
+        for c in 0..ch {
+            let p = blk[c] as usize;
+            if p >= coef1_tbl.len() {
+                return Err(bad(format!("invalid MS-ADPCM predictor index {p}")));
+            }
+            pred[c] = p;
+        }
+        for (c, d) in delta.iter_mut().enumerate().take(ch) {
+            let off = ch + c * 2;
+            *d = i16::from_le_bytes([blk[off], blk[off + 1]]) as i32;
+        }
+        for (c, v) in s1.iter_mut().enumerate().take(ch) {
+            let off = 3 * ch + c * 2;
+            *v = i16::from_le_bytes([blk[off], blk[off + 1]]) as i32;
+        }
+        for (c, v) in s2.iter_mut().enumerate().take(ch) {
+            let off = 5 * ch + c * 2;
+            *v = i16::from_le_bytes([blk[off], blk[off + 1]]) as i32;
+        }
+        for &v in s2.iter().take(ch) {
+            pcm.extend_from_slice(&(v as i16).to_le_bytes());
+        }
+        for &v in s1.iter().take(ch) {
+            pcm.extend_from_slice(&(v as i16).to_le_bytes());
+        }
+        let mut nib_ch = 0usize;
+        for &b in &blk[header_len..] {
+            for nib in [(b >> 4) & 0x0F, b & 0x0F] {
+                let p = pred[nib_ch];
+                let out = decode_ms_adpcm_nibble(
+                    nib,
+                    &mut s1[nib_ch],
+                    &mut s2[nib_ch],
+                    &mut delta[nib_ch],
+                    coef1_tbl[p],
+                    coef2_tbl[p],
+                );
+                pcm.extend_from_slice(&out.to_le_bytes());
+                nib_ch += 1;
+                if nib_ch == ch {
+                    nib_ch = 0;
+                }
+            }
+        }
+    }
+    Ok(write_pcm_wav(channels, sample_rate, 16, &pcm))
+}
+
+/// Decode a RIFF MS-ADPCM (`wFormatTag == 0x0002`) WAV (UE planar, UE block-interleaved,
+/// or standard Windows interleaved) to a 16-bit PCM WAV.
+pub fn decode_ms_adpcm_wav(bytes: &[u8], planar_hint: Option<bool>) -> Result<Vec<u8>> {
+    let ext = parse_wav_extended(bytes)?;
+    let info = ext.info;
+    if info.format_tag == WAVE_FORMAT_PCM {
+        return Ok(bytes.to_vec());
+    }
+    if info.format_tag != WAVE_FORMAT_MS_ADPCM {
+        return Err(bad(format!(
+            "unsupported WAV format tag 0x{:04X} (expected MS-ADPCM 0x0002)",
+            info.format_tag
+        )));
+    }
+    if info.channels == 0 || info.channels > 16 || info.sample_rate == 0 {
+        return Err(bad(format!(
+            "invalid MS-ADPCM WAV metadata (ch={}, rate={})",
+            info.channels, info.sample_rate
+        )));
+    }
+    let fmt = ext.fmt_bytes;
+    let u16_at = |o: usize| u16::from_le_bytes([fmt[o], fmt[o + 1]]);
+    let i16_at = |o: usize| i16::from_le_bytes([fmt[o], fmt[o + 1]]);
+    let u32_at = |o: usize| u32::from_le_bytes(fmt[o..o + 4].try_into().unwrap());
+
+    let samples_per_block = if fmt.len() >= 20 { u16_at(18) } else { 0 };
+    let mut coef1 = UE_ADPCM_COEF1.to_vec();
+    let mut coef2 = UE_ADPCM_COEF2.to_vec();
+    if fmt.len() >= 22 {
+        let num_coef = u16_at(20) as usize;
+        if num_coef > 0 && num_coef <= 64 && fmt.len() >= 22 + num_coef * 4 {
+            coef1.clear();
+            coef2.clear();
+            for i in 0..num_coef {
+                let off = 22 + i * 4;
+                coef1.push(i16_at(off) as i32);
+                coef2.push(i16_at(off + 2) as i32);
+            }
+        }
+    }
+    let cb_size = if fmt.len() >= 18 { u16_at(16) } else { 0 };
+    let samples_per_channel = if cb_size >= 36 && fmt.len() >= 54 {
+        Some(u32_at(50) as usize)
+    } else {
+        None
+    };
+
+    let block_align = ext.block_align as usize;
+    let ch = info.channels as usize;
+    let data = &bytes[info.data];
+
+    let ue_per_ch_samples = block_align.checked_sub(7).map(|n| 2 + n * 2).unwrap_or(0);
+    let is_ue_per_ch_block_align = ch == 1
+        || (samples_per_block > 0 && samples_per_block as usize == ue_per_ch_samples)
+        || (cb_size >= 36 && block_align == 512);
+
+    if is_ue_per_ch_block_align {
+        let planar = planar_hint.unwrap_or(ch > 1);
+        decode_ue_adpcm_blocks(
+            data,
+            info.channels,
+            info.sample_rate,
+            block_align,
+            planar,
+            &coef1,
+            &coef2,
+            samples_per_channel,
+        )
+    } else {
+        decode_standard_ms_adpcm_blocks(
+            data,
+            info.channels,
+            info.sample_rate,
+            block_align,
+            &coef1,
+            &coef2,
+        )
+    }
+}
+
+/// Decode a standard MS IMA ADPCM (`wFormatTag == 0x0011`) RIFF WAV to 16-bit PCM WAV.
+pub fn decode_ima_adpcm_wav(bytes: &[u8]) -> Result<Vec<u8>> {
+    const IMA_INDEX_TABLE: [i32; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+    const IMA_STEP_TABLE: [i32; 89] = [
+        7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60,
+        66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371,
+        408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878,
+        2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845,
+        8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086,
+        29794, 32767,
+    ];
+    let ext = parse_wav_extended(bytes)?;
+    let info = ext.info;
+    if info.format_tag == WAVE_FORMAT_PCM {
+        return Ok(bytes.to_vec());
+    }
+    if info.format_tag != WAVE_FORMAT_IMA_ADPCM {
+        return Err(bad(format!(
+            "unsupported WAV format tag 0x{:04X} (expected IMA ADPCM 0x0011)",
+            info.format_tag
+        )));
+    }
+    let ch = info.channels as usize;
+    let block_align = ext.block_align as usize;
+    if ch == 0 || ch > 16 || info.sample_rate == 0 || block_align < 4 * ch {
+        return Err(bad(format!(
+            "invalid IMA ADPCM WAV metadata (ch={ch}, rate={}, block_align={block_align})",
+            info.sample_rate
+        )));
+    }
+    let data = &bytes[info.data];
+    if data.len().saturating_mul(4) > MAX_DECODED_PCM_BYTES {
+        return Err(bad("IMA ADPCM decoded PCM size exceeds limit"));
+    }
+
+    let step_ima = |nib: u8, pred: &mut i32, idx: &mut i32| -> i16 {
+        let step = IMA_STEP_TABLE[*idx as usize];
+        let mut diff = step >> 3;
+        if nib & 1 != 0 {
+            diff += step >> 2;
+        }
+        if nib & 2 != 0 {
+            diff += step >> 1;
+        }
+        if nib & 4 != 0 {
+            diff += step;
+        }
+        if nib & 8 != 0 {
+            *pred = (*pred - diff).clamp(-32768, 32767);
+        } else {
+            *pred = (*pred + diff).clamp(-32768, 32767);
+        }
+        *idx = (*idx + IMA_INDEX_TABLE[(nib & 0x0F) as usize]).clamp(0, 88);
+        *pred as i16
+    };
+
+    let mut pcm = Vec::with_capacity(data.len().saturating_mul(4));
+    for blk in data.chunks(block_align) {
+        if blk.len() < 4 * ch {
+            break;
+        }
+        let mut pred = [0i32; 16];
+        let mut idx = [0i32; 16];
+        for c in 0..ch {
+            let h = c * 4;
+            pred[c] = i16::from_le_bytes([blk[h], blk[h + 1]]) as i32;
+            idx[c] = (blk[h + 2] as i32).clamp(0, 88);
+            pcm.extend_from_slice(&(pred[c] as i16).to_le_bytes());
+        }
+        let mut pos = 4 * ch;
+        let word_bytes = 4 * ch;
+        while pos + word_bytes <= blk.len() {
+            let mut word_samples = [[0i16; 8]; 16];
+            for c in 0..ch {
+                let w = &blk[pos + c * 4..pos + (c + 1) * 4];
+                for (bi, &byte) in w.iter().enumerate() {
+                    word_samples[c][bi * 2] = step_ima(byte & 0x0F, &mut pred[c], &mut idx[c]);
+                    word_samples[c][bi * 2 + 1] =
+                        step_ima((byte >> 4) & 0x0F, &mut pred[c], &mut idx[c]);
+                }
+            }
+            for s in 0..8 {
+                for ch_s in word_samples.iter().take(ch) {
+                    pcm.extend_from_slice(&ch_s[s].to_le_bytes());
+                }
+            }
+            pos += word_bytes;
+        }
+    }
+    Ok(write_pcm_wav(info.channels, info.sample_rate, 16, &pcm))
+}
+
+/// Convert UE5 `UEOPUS\0\0` or UE4 `UE4OPUS\0` raw Opus packet stream into a
+/// standard RFC 7845 Ogg Opus container (`OggS` + `OpusHead` + `OpusTags`).
+pub fn ue_opus_to_ogg_opus(bytes: &[u8]) -> Result<Vec<u8>> {
+    struct ParsedUeOpus<'a> {
+        channels: u8,
+        sample_rate: u32,
+        pre_skip_48k: u16,
+        active_samples: u64,
+        packets: Vec<&'a [u8]>,
+    }
+
+    let parsed = if bytes.starts_with(b"UEOPUS\0\0") {
+        if bytes.len() < 42 {
+            return Err(bad("truncated UEOPUS header (need 42 bytes)"));
+        }
+        let _version = bytes[8];
+        let channels = bytes[9];
+        let sample_rate = u32::from_le_bytes(bytes[10..14].try_into().unwrap());
+        let encoded_rate = u32::from_le_bytes(bytes[14..18].try_into().unwrap());
+        let active_samples = u64::from_le_bytes(bytes[18..26].try_into().unwrap());
+        let num_frames = u32::from_le_bytes(bytes[26..30].try_into().unwrap()) as usize;
+        let pre_skip = i32::from_le_bytes(bytes[30..34].try_into().unwrap());
+        let beg_silence = i32::from_le_bytes(bytes[34..38].try_into().unwrap());
+        if !(1..=8).contains(&channels) || sample_rate == 0 || encoded_rate == 0 {
+            return Err(bad(format!(
+                "invalid UEOPUS header (ch={channels}, rate={sample_rate}, enc_rate={encoded_rate})"
+            )));
+        }
+        if num_frames > 10_000_000 {
+            return Err(bad(format!("implausible UEOPUS frame count {num_frames}")));
+        }
+        let mut pos = 42usize;
+        let mut packets = Vec::with_capacity(num_frames.min(65_536));
+        for _ in 0..num_frames {
+            if pos + 2 > bytes.len() {
+                return Err(bad("truncated UEOPUS frame length"));
+            }
+            let sz = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+            pos += 2;
+            let end = pos
+                .checked_add(sz)
+                .filter(|&e| e <= bytes.len())
+                .ok_or_else(|| bad("truncated UEOPUS frame payload"))?;
+            packets.push(&bytes[pos..end]);
+            pos = end;
+        }
+        let total_skip = (pre_skip as i64 + beg_silence as i64).max(0) as u64;
+        let pre_skip_48k =
+            ((total_skip * 48_000) / encoded_rate as u64).min(u16::MAX as u64) as u16;
+        ParsedUeOpus {
+            channels,
+            sample_rate,
+            pre_skip_48k,
+            active_samples,
+            packets,
+        }
+    } else if bytes.starts_with(b"UE4OPUS\0") {
+        if bytes.len() < 17 {
+            return Err(bad("truncated UE4OPUS header (need 17 bytes)"));
+        }
+        let sample_rate = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+        let num_samples = u32::from_le_bytes(bytes[10..14].try_into().unwrap()) as u64;
+        let channels = bytes[14];
+        let num_frames = u16::from_le_bytes([bytes[15], bytes[16]]) as usize;
+        if !(1..=8).contains(&channels) || sample_rate == 0 {
+            return Err(bad(format!(
+                "invalid UE4OPUS header (ch={channels}, rate={sample_rate})"
+            )));
+        }
+        let parse_frames = |has_sample_count: bool, exact_end: bool| -> Option<Vec<&[u8]>> {
+            let mut pos = 17usize;
+            let mut pkts = Vec::with_capacity(num_frames);
+            for _ in 0..num_frames {
+                let sz = u16::from_le_bytes([*bytes.get(pos)?, *bytes.get(pos + 1)?]) as usize;
+                if sz == 0 {
+                    return None;
+                }
+                pos += 2;
+                let frame_samples = if has_sample_count {
+                    let fs = u16::from_le_bytes([*bytes.get(pos)?, *bytes.get(pos + 1)?]);
+                    pos += 2;
+                    Some(fs)
+                } else {
+                    None
+                };
+                let end = pos.checked_add(sz)?;
+                let pkt = bytes.get(pos..end)?;
+                if let Some(fs) = frame_samples {
+                    // RFC 6716 max Opus packet duration is 120 ms (5760 samples @ 48 kHz).
+                    if fs == 0 || fs > 5760 {
+                        return None;
+                    }
+                    let pkt_48k = opus_packet_samples_48k(pkt);
+                    let expected_scaled = (pkt_48k * sample_rate as u64).div_ceil(48_000);
+                    if fs as u64 != pkt_48k && (fs as u64).abs_diff(expected_scaled) > 1 {
+                        return None;
+                    }
+                }
+                pkts.push(pkt);
+                pos = end;
+            }
+            if exact_end {
+                (pos == bytes.len()).then_some(pkts)
+            } else {
+                let rem = &bytes[pos..];
+                (rem.len() <= 4 && rem.iter().all(|&b| b == 0)).then_some(pkts)
+            }
+        };
+        let packets = parse_frames(false, true)
+            .or_else(|| parse_frames(true, true))
+            .or_else(|| parse_frames(false, false))
+            .or_else(|| parse_frames(true, false))
+            .ok_or_else(|| bad("corrupt or truncated UE4OPUS frame stream"))?;
+        ParsedUeOpus {
+            channels,
+            sample_rate,
+            pre_skip_48k: 0,
+            active_samples: num_samples,
+            packets,
+        }
+    } else {
+        return Err(bad("not a UEOPUS or UE4OPUS stream"));
+    };
+
+    // RFC 7845 §5.1.1.2 Vorbis channel order (`AudioFormatOpus::CookSurround` encodes
+    // in Vorbis channel order with `mapping_family = 1`).
+    const VORBIS_SURROUND_MAPS: [(u8, u8, &[u8]); 6] = [
+        (2, 1, &[0, 2, 1]),                // 3 ch (3.0)
+        (2, 2, &[0, 1, 2, 3]),             // 4 ch (quad)
+        (3, 2, &[0, 4, 1, 2, 3]),          // 5 ch (5.0)
+        (4, 2, &[0, 4, 1, 2, 3, 5]),       // 6 ch (5.1)
+        (4, 3, &[0, 4, 1, 2, 3, 5, 6]),    // 7 ch (6.1)
+        (5, 3, &[0, 6, 1, 2, 3, 4, 5, 7]), // 8 ch (7.1)
+    ];
+
+    let mut opus_head = Vec::with_capacity(29);
+    opus_head.extend_from_slice(b"OpusHead");
+    opus_head.push(1); // version
+    opus_head.push(parsed.channels);
+    opus_head.extend_from_slice(&parsed.pre_skip_48k.to_le_bytes());
+    opus_head.extend_from_slice(&parsed.sample_rate.to_le_bytes());
+    opus_head.extend_from_slice(&0i16.to_le_bytes()); // output gain
+    if parsed.channels <= 2 {
+        opus_head.push(0); // mapping family 0
+    } else {
+        let (streams, coupled, map) = VORBIS_SURROUND_MAPS[(parsed.channels - 3) as usize];
+        opus_head.push(1); // mapping family 1 (Vorbis channel order)
+        opus_head.push(streams);
+        opus_head.push(coupled);
+        opus_head.extend_from_slice(map);
+    }
+
+    let mut opus_tags = Vec::with_capacity(26);
+    opus_tags.extend_from_slice(b"OpusTags");
+    let vendor = b"Unrealizer";
+    opus_tags.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+    opus_tags.extend_from_slice(vendor);
+    opus_tags.extend_from_slice(&0u32.to_le_bytes()); // user comment list length
+
+    let serial = 0x5545_4F50u32; // "UEOP"
+    let mut seq = 0u32;
+    let mut out = Vec::new();
+    let mut push_page = |header_type: u8, granule: u64, segments: &[u8], body: &[u8]| {
+        let page_start = out.len();
+        out.extend_from_slice(b"OggS");
+        out.push(0); // stream structure version
+        out.push(header_type);
+        out.extend_from_slice(&granule.to_le_bytes());
+        out.extend_from_slice(&serial.to_le_bytes());
+        out.extend_from_slice(&seq.to_le_bytes());
+        seq += 1;
+        out.extend_from_slice(&0u32.to_le_bytes()); // CRC placeholder
+        out.push(segments.len() as u8);
+        out.extend_from_slice(segments);
+        out.extend_from_slice(body);
+        let crc = ogg_crc32(&out[page_start..]);
+        out[page_start + 22..page_start + 26].copy_from_slice(&crc.to_le_bytes());
+    };
+
+    let lacing_for = |len: usize| -> Vec<u8> {
+        let mut segs = Vec::with_capacity(len / 255 + 1);
+        let mut rem = len;
+        while rem >= 255 {
+            segs.push(255);
+            rem -= 255;
+        }
+        segs.push(rem as u8);
+        segs
+    };
+
+    let head_segs = lacing_for(opus_head.len());
+    push_page(0x02, 0, &head_segs, &opus_head); // BOS
+
+    let tags_segs = lacing_for(opus_tags.len());
+    push_page(
+        if parsed.packets.is_empty() {
+            0x04
+        } else {
+            0x00
+        },
+        0,
+        &tags_segs,
+        &opus_tags,
+    );
+
+    if parsed.packets.is_empty() {
+        return Ok(out);
+    }
+
+    let mut granule = 0u64;
+    let mut prev_page_granule = 0u64;
+    let mut page_segs: Vec<u8> = Vec::new();
+    let mut page_body: Vec<u8> = Vec::new();
+
+    let target_end_granule = if parsed.active_samples > 0 {
+        Some(
+            parsed.pre_skip_48k as u64
+                + parsed.active_samples.saturating_mul(48_000) / parsed.sample_rate as u64,
+        )
+    } else {
+        None
+    };
+
+    let total_pkts = parsed.packets.len();
+    for (idx, pkt) in parsed.packets.into_iter().enumerate() {
+        let pkt_segs = lacing_for(pkt.len());
+        if pkt_segs.len() > 255 {
+            return Err(bad("Opus packet exceeds single Ogg page lacing limit"));
+        }
+        if !page_segs.is_empty()
+            && (page_segs.len() + pkt_segs.len() > 255 || page_segs.len() >= 16)
+        {
+            push_page(0x00, granule, &page_segs, &page_body);
+            prev_page_granule = granule;
+            page_segs.clear();
+            page_body.clear();
+        }
+        granule = granule.saturating_add(opus_packet_samples_48k(pkt));
+        page_segs.extend_from_slice(&pkt_segs);
+        page_body.extend_from_slice(pkt);
+
+        if idx + 1 == total_pkts {
+            let final_granule = match target_end_granule {
+                Some(t) if t > prev_page_granule && t <= granule => t,
+                _ => granule,
+            };
+            push_page(0x04, final_granule, &page_segs, &page_body); // EOS
+        }
+    }
+
+    Ok(out)
+}
+
+fn opus_packet_samples_48k(pkt: &[u8]) -> u64 {
+    let Some(&toc) = pkt.first() else {
+        return 960;
+    };
+    let config = toc >> 3;
+    let frame_samples: u64 = match config {
+        0..=11 => [480, 960, 1920, 2880][(config & 3) as usize],
+        12..=15 => [480, 960][(config & 1) as usize],
+        16..=31 => [120, 240, 480, 960][(config & 3) as usize],
+        _ => 960,
+    };
+    let count: u64 = match toc & 3 {
+        0 => 1,
+        1 | 2 => 2,
+        _ => pkt.get(1).map(|&b| (b & 0x3F) as u64).unwrap_or(1).max(1),
+    };
+    frame_samples * count
+}
+
+fn ogg_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0u32;
+    for &b in data {
+        crc ^= (b as u32) << 24;
+        for _ in 0..8 {
+            if crc & 0x8000_0000 != 0 {
+                crc = (crc << 1) ^ 0x04C1_1DB7;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+struct TempWorkDir(PathBuf);
+
+impl TempWorkDir {
+    fn new(prefix: &str) -> Result<Self> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for _ in 0..16 {
+            let dir = std::env::temp_dir().join(format!(
+                "{prefix}-{}-{ts}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(ParseError::Unsupported(format!(
+                        "could not create temp directory for ffmpeg decode: {e}"
+                    )))
+                }
+            }
+        }
+        Err(ParseError::Unsupported(format!(
+            "could not allocate unique temp directory for {prefix}"
+        )))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempWorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn transcode_with_ffmpeg(
+    input_bytes: &[u8],
+    in_name: &str,
+    in_fmt: &str,
+    label: &str,
+) -> Result<Vec<u8>> {
+    let dir = TempWorkDir::new("unrealizer-audio")?;
+    let in_path = dir.path().join(in_name);
+    let wav_path = dir.path().join("output.wav");
+    std::fs::write(&in_path, input_bytes).map_err(|e| {
+        ParseError::Unsupported(format!("{label}: failed to stage audio for ffmpeg: {e}"))
+    })?;
+    let output = Command::new("ffmpeg")
+        .stdin(std::process::Stdio::null())
+        .args([
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-y",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            in_fmt,
+            "-i",
+        ])
+        .arg(&in_path)
+        .args(["-acodec", "pcm_s16le"])
+        .arg(&wav_path)
+        .output()
+        .map_err(|e| {
+            ParseError::Unsupported(format!(
+                "{label}: decoding {in_fmt} audio to WAV requires ffmpeg on PATH ({e})"
+            ))
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        return Err(ParseError::Unsupported(if detail.is_empty() {
+            format!("{label}: ffmpeg failed to decode {in_fmt} audio to WAV")
+        } else {
+            format!("{label}: ffmpeg failed to decode {in_fmt} audio: {detail}")
+        }));
+    }
+    std::fs::read(&wav_path).map_err(|e| {
+        ParseError::Unsupported(format!("{label}: failed to read ffmpeg WAV output: {e}"))
+    })
 }
 
 /// Decode Yamaha AICA 4-bit ADPCM (`wFormatTag == 0x0020`) RIFF WAVE to 16-bit PCM WAV.
@@ -380,19 +1244,74 @@ pub fn wrap_ue3_xma2_to_riff(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// The sound as a WAV file: WAV passes through (with AICA ADPCM decoded to
-/// PCM), Ogg Vorbis is decoded. Tracker modules and unknown payloads need an
-/// external renderer.
+/// The sound as a WAV file: PCM WAV passes through, AICA/MS/IMA ADPCM and Ogg
+/// Vorbis decode in pure Rust, and Bink Audio / Opus delegate to `ffmpeg`.
+/// RADA, tracker modules, and unknown payloads return `ParseError::Unsupported`.
 pub fn to_wav(sound: &IrSound) -> Result<Vec<u8>> {
     match sound.format {
         AudioFormat::Wav => {
-            if is_aica_wav(&sound.data) {
-                decode_aica_wav(&sound.data)
+            if let Ok(info) = parse_wav(&sound.data) {
+                match info.format_tag {
+                    WAVE_FORMAT_AICA_ADPCM => decode_aica_wav(&sound.data),
+                    WAVE_FORMAT_MS_ADPCM => decode_ms_adpcm_wav(&sound.data, sound.adpcm_planar),
+                    WAVE_FORMAT_IMA_ADPCM => decode_ima_adpcm_wav(&sound.data),
+                    WAVE_FORMAT_OODLE_WAVE => Err(ParseError::Unsupported(format!(
+                        "{}: WAV uses proprietary Oodle Wave compression (wFormatTag=0xFFFF)",
+                        sound.name
+                    ))),
+                    // Pass PCM (0x0001), IEEE float (0x0003), and other standard WAV tags through.
+                    _ => Ok(sound.data.clone()),
+                }
             } else {
                 Ok(sound.data.clone())
             }
         }
+        AudioFormat::Adpcm => {
+            if let Ok(info) = parse_wav(&sound.data) {
+                match info.format_tag {
+                    WAVE_FORMAT_MS_ADPCM => decode_ms_adpcm_wav(&sound.data, sound.adpcm_planar),
+                    WAVE_FORMAT_IMA_ADPCM => decode_ima_adpcm_wav(&sound.data),
+                    WAVE_FORMAT_AICA_ADPCM => decode_aica_wav(&sound.data),
+                    _ => Ok(sound.data.clone()),
+                }
+            } else {
+                let rate = sound.sample_rate.ok_or_else(|| {
+                    bad(format!(
+                        "{}: headerless ADPCM is missing SampleRate metadata",
+                        sound.name
+                    ))
+                })?;
+                let ch = sound.channels.ok_or_else(|| {
+                    bad(format!(
+                        "{}: headerless ADPCM is missing NumChannels metadata",
+                        sound.name
+                    ))
+                })?;
+                decode_raw_ue_adpcm(
+                    &sound.data,
+                    ch,
+                    rate,
+                    512,
+                    sound.adpcm_planar.unwrap_or(false),
+                )
+            }
+        }
         AudioFormat::Ogg => ogg_vorbis_to_wav(&sound.data),
+        AudioFormat::Opus => {
+            let ogg_bytes = if sound.data.starts_with(b"UEOPUS\0\0")
+                || sound.data.starts_with(b"UE4OPUS\0")
+            {
+                ue_opus_to_ogg_opus(&sound.data)?
+            } else {
+                sound.data.clone()
+            };
+            transcode_with_ffmpeg(&ogg_bytes, "input.opus", "ogg", &sound.name)
+        }
+        AudioFormat::Binka => transcode_with_ffmpeg(&sound.data, "input.binka", "binka", &sound.name),
+        AudioFormat::Rada => Err(ParseError::Unsupported(format!(
+            "{}: RADA audio decoding is not supported without an external decoder; extract .rada container instead",
+            sound.name
+        ))),
         other => Err(ParseError::Unsupported(format!(
             "{}: {} payload cannot be decoded to WAV here",
             sound.name,

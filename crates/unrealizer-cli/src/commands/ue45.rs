@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use unrealizer_core::archive::{GameFiles, LoadedPackage};
 use unrealizer_core::assets::common::export_class_name;
 use unrealizer_core::assets::ue45;
@@ -282,16 +282,98 @@ fn load_anim_package(anim_path: &Path, content_root: Option<&Path>) -> Result<Lo
     load(anim_path)
 }
 
+fn open_leaf_in_dir(dir: &Path, leaf: &str) -> Option<LoadedPackage> {
+    let want = format!("{leaf}.uasset");
+    let exact = dir.join(&want);
+    if exact.is_file() {
+        if let Ok(lp) = load(&exact) {
+            return Some(lp);
+        }
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(&want))
+        {
+            if let Ok(lp) = load(&p) {
+                return Some(lp);
+            }
+        }
+    }
+    None
+}
+
+fn load_anim_dep(
+    pkg_path: &str,
+    anim_dir: Option<&Path>,
+    content_root: Option<&Path>,
+    search: &[PathBuf],
+) -> std::result::Result<LoadedPackage, unrealizer_core::ParseError> {
+    if let Ok(lp) = load_relative(pkg_path, content_root) {
+        return Ok(lp);
+    }
+    let leaf = pkg_path.rsplit('/').next().filter(|s| !s.is_empty());
+    if !using_game() {
+        if let (Some(dir), Some(name)) = (anim_dir, leaf) {
+            if let Some(lp) = open_leaf_in_dir(dir, name) {
+                return Ok(lp);
+            }
+        }
+        for s in search {
+            if s.is_file() {
+                if let Some(name) = leaf {
+                    if s.file_stem()
+                        .and_then(|st| st.to_str())
+                        .is_some_and(|st| st.eq_ignore_ascii_case(name))
+                    {
+                        if let Ok(lp) = load(s) {
+                            return Ok(lp);
+                        }
+                    }
+                }
+                continue;
+            }
+            if s.is_dir() {
+                if let Ok(lp) = load_relative(pkg_path, Some(s)) {
+                    return Ok(lp);
+                }
+                if let Some(name) = leaf {
+                    if let Some(lp) = open_leaf_in_dir(s, name) {
+                        return Ok(lp);
+                    }
+                }
+            }
+        }
+    }
+    load_relative(pkg_path, content_root)
+        .map_err(|e| unrealizer_core::ParseError::Unsupported(format!("{e:#}")))
+}
+
+#[allow(dead_code)]
 pub(crate) fn load_anims_for_mesh(
     anims: &[PathBuf],
     target_skeleton: &IrSkeleton,
     content_root: Option<&Path>,
 ) -> Result<Vec<IrAnimSequence>> {
+    load_anims_for_mesh_with_search(anims, target_skeleton, content_root, &[])
+}
+
+pub(crate) fn load_anims_for_mesh_with_search(
+    anims: &[PathBuf],
+    target_skeleton: &IrSkeleton,
+    content_root: Option<&Path>,
+    search: &[PathBuf],
+) -> Result<Vec<IrAnimSequence>> {
     let mut skel_cache: HashMap<String, Option<IrSkeleton>> = HashMap::new();
+    let mut acl_db_cache: HashMap<String, Arc<ue45::acl::AclDatabase>> = HashMap::new();
     let mut out = Vec::with_capacity(anims.len());
     for anim_path in anims {
         let anim_pkg = load_anim_package(anim_path, content_root)
             .with_context(|| format!("failed to load animation {}", anim_path.display()))?;
+        let anim_dir = anim_path.parent();
         let (export, _) = find(&anim_pkg, &["AnimSequence"])
             .with_context(|| format!("no AnimSequence export in {}", anim_pkg.path))?;
         let skel_path = ue45::anim::anim_skeleton_path(&anim_pkg.package, export, &anim_pkg.data)?;
@@ -299,12 +381,16 @@ pub(crate) fn load_anims_for_mesh(
             skel_cache
                 .entry(sp.to_ascii_lowercase())
                 .or_insert_with(|| {
-                    match load_relative(&sp, content_root).and_then(|spkg| {
-                        let (sexp, _) = find(&spkg, &["Skeleton"])
-                            .with_context(|| format!("no Skeleton export in {}", spkg.path))?;
-                        ue45::skeleton::read_skeleton(&spkg.package, sexp, &spkg.data)
-                            .with_context(|| format!("failed to read Skeleton from {}", spkg.path))
-                    }) {
+                    match load_anim_dep(&sp, anim_dir, content_root, search)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|spkg| {
+                            let (sexp, _) = find(&spkg, &["Skeleton"])
+                                .with_context(|| format!("no Skeleton export in {}", spkg.path))?;
+                            ue45::skeleton::read_skeleton(&spkg.package, sexp, &spkg.data)
+                                .with_context(|| {
+                                    format!("failed to read Skeleton from {}", spkg.path)
+                                })
+                        }) {
                         Ok(s) => Some(s),
                         Err(e) => {
                             eprintln!(
@@ -319,12 +405,14 @@ pub(crate) fn load_anims_for_mesh(
         } else {
             None
         };
-        let seq = ue45::anim::read_anim_sequence(
+        let seq = ue45::anim::read_anim_sequence_with_db_cache(
             &anim_pkg.package,
             export,
             &anim_pkg.data,
             target_skeleton,
             source_skel.as_ref(),
+            |pkg_path| load_anim_dep(pkg_path, anim_dir, content_root, search),
+            &mut acl_db_cache,
         )
         .with_context(|| {
             format!(
@@ -352,6 +440,19 @@ pub fn export_textured_gltf(
     output_dir: &Path,
     json: bool,
 ) -> Result<()> {
+    export_textured_gltf_with_search(source, asset, anims, &[], output_dir, json)
+}
+
+/// Exports a cooked UE4/UE5 mesh to `<output_dir>/<Name>.gltf` + `.bin` + `textures/*.png`,
+/// also searching `search` directories for companion animation databases/settings.
+pub fn export_textured_gltf_with_search(
+    source: &Path,
+    asset: Option<&str>,
+    anims: &[PathBuf],
+    search: &[PathBuf],
+    output_dir: &Path,
+    json: bool,
+) -> Result<()> {
     let loaded = load(source)?;
     let content_root = content_root_for(source);
     let (mesh, is_skeletal) = read_mesh_named(&loaded, asset)?;
@@ -359,7 +460,7 @@ pub fn export_textured_gltf(
     let mesh_name = mesh.name.clone();
     let safe_name = sanitize_stem(&mesh_name);
     let loaded_anims = if is_skeletal && !mesh.skeleton.bones.is_empty() && !anims.is_empty() {
-        load_anims_for_mesh(anims, &mesh.skeleton, content_root.as_deref())?
+        load_anims_for_mesh_with_search(anims, &mesh.skeleton, content_root.as_deref(), search)?
     } else if let (true, Some(root)) = (is_skeletal && anims.is_empty(), content_root.as_deref()) {
         // A loose mesh: the first animations its Content folder holds for
         // its skeleton.
@@ -491,7 +592,7 @@ pub fn export_textured_gltf(
     Ok(())
 }
 
-/// The named texture export, or the package's first Texture2D.
+/// The named texture export, or the package's first Texture2D/TextureCube/Texture2DArray.
 pub fn read_texture(p: &LoadedPackage, name: Option<&str>) -> Result<IrTexture> {
     let export = match name {
         Some(n) => p
@@ -503,9 +604,17 @@ pub fn read_texture(p: &LoadedPackage, name: Option<&str>) -> Result<IrTexture> 
             .map(|(_, e)| e)
             .with_context(|| format!("no export {n:?} in {}", p.path))?,
         None => {
-            find(p, &["Texture2D"])
-                .context("no Texture2D in this package")?
-                .0
+            find(
+                p,
+                &[
+                    "Texture2D",
+                    "TextureCube",
+                    "TextureCubeArray",
+                    "Texture2DArray",
+                ],
+            )
+            .context("no Texture2D, TextureCube, or Texture2DArray in this package")?
+            .0
         }
     };
     ue45::texture::read_texture(&p.package, export, &p.data, p.bulk.as_deref()).with_context(|| {
@@ -840,5 +949,51 @@ mod tests {
         std::fs::write(&ue4_umap, ue4_head).unwrap();
         assert!(is_ue45_umap(&ue4_umap), "UE4 .umap routes to ue45 loader");
         assert!(!is_ue45_umap(&dir.join("ExampleMap.udk")));
+    }
+
+    #[test]
+    fn load_anim_dep_resolves_companion_assets_from_search_dirs() {
+        let dir = std::env::temp_dir().join(format!(
+            "unrealizer-anim-dep-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let anim_dir = dir.join("Anims");
+        let search_flat = dir.join("SearchFlat");
+        let search_nested = dir.join("SearchNested");
+        std::fs::create_dir_all(&anim_dir).unwrap();
+        std::fs::create_dir_all(&search_flat).unwrap();
+        std::fs::create_dir_all(search_nested.join("Shared/Rigs")).unwrap();
+        let _guard = TempDirGuard(dir.clone());
+
+        let flat_skel = search_flat.join("FlatCompanion_Skeleton.uasset");
+        std::fs::write(&flat_skel, minimal_ue3_v868_package()).unwrap();
+        let nested_skel = search_nested.join("Shared/Rigs/Nested_Skeleton.uasset");
+        std::fs::write(&nested_skel, minimal_ue3_v868_package()).unwrap();
+
+        let search = vec![search_flat.clone(), search_nested.clone()];
+        let loaded_flat = load_anim_dep(
+            "/Game/Characters/FlatCompanion_Skeleton",
+            Some(&anim_dir),
+            None,
+            &search,
+        )
+        .expect("leaf match in --search dir should resolve companion Skeleton");
+        assert!(loaded_flat.path.ends_with("FlatCompanion_Skeleton.uasset"));
+
+        let loaded_nested = load_anim_dep(
+            "/Game/Shared/Rigs/Nested_Skeleton",
+            Some(&anim_dir),
+            None,
+            &search,
+        )
+        .expect("relative /Game path under --search dir should resolve");
+        assert!(loaded_nested.path.ends_with("Nested_Skeleton.uasset"));
+
+        assert!(
+            load_anim_dep("/Game/Missing/NoSuchAsset", Some(&anim_dir), None, &search).is_err(),
+            "missing companion asset should return Err"
+        );
     }
 }

@@ -67,12 +67,27 @@ pub fn read_sound_export(
         EngineGeneration::Ue4 | EngineGeneration::Ue5 => {
             return match crate::assets::ue45::sound::read_sound_wave(pkg, export, data, ubulk) {
                 Ok(s) => Ok(s),
+                Err(
+                    e @ (ParseError::EmptyAsset(_) | ParseError::UnsupportedCompression { .. }),
+                ) => Err(e),
+                Err(e)
+                    if matches!(
+                        &e,
+                        ParseError::Unsupported(msg)
+                            if msg.contains("0xFFFF") || msg.contains("Oodle")
+                    ) =>
+                {
+                    Err(e)
+                }
+                Err(e) if matches!(&e, ParseError::InvalidData { message, .. } if message.contains(".ubulk")) => {
+                    Err(e)
+                }
                 Err(err) => {
                     let payload = find_payload(bytes)
                         .or_else(|| ubulk.and_then(find_payload))
                         .map(<[u8]>::to_vec)
                         .ok_or_else(|| match err {
-                            ParseError::EmptyAsset(_) => err,
+                            ParseError::Unsupported(_) => err,
                             other => ParseError::InvalidData {
                                 offset: export.serial_offset.max(0) as u64,
                                 message: format!(

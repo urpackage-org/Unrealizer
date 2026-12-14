@@ -270,8 +270,105 @@ fn resolve_tfc_name(
     (!name.is_empty() && !name.eq_ignore_ascii_case("None")).then(|| name.to_string())
 }
 
-fn find_tfc_file(dirs: &[&Path], tfc_name: &str) -> Option<PathBuf> {
-    let base = if tfc_name.len() >= 4 && tfc_name[tfc_name.len() - 4..].eq_ignore_ascii_case(".tfc")
+/// Maximum ancestor directory levels to walk upward when searching for UE3
+/// external `.tfc` texture caches (e.g., `CookedPC/Environments/Packages/Sub`).
+const MAX_TFC_ANCESTOR_DEPTH: usize = 6;
+
+const UE3_COOKED_DIRS: &[&str] = &[
+    "CookedPC",
+    "CookedPCConsole",
+    "CookedPS3",
+    "CookedXenon",
+    "CookedPCServer",
+];
+
+/// True when `dir` is a filesystem root or a broad top-level directory
+/// (like `/`, `/home`, `/tmp`, or `C:\`) that should never be scanned for `.tfc`.
+fn is_broad_root(dir: &Path) -> bool {
+    if dir.parent().is_none() {
+        return true;
+    }
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+        return true;
+    };
+    let parent_is_root = dir.parent().is_some_and(|p| p.parent().is_none());
+    parent_is_root
+        && matches!(
+            name.to_ascii_lowercase().as_str(),
+            "home" | "users" | "tmp" | "var" | "mnt" | "media" | "opt" | "usr" | "etc"
+        )
+}
+
+/// Build the ordered, deduplicated list of directories to search for a `.tfc`
+/// file: caller-supplied `extra_tfc_dirs`, then `source_dir` and nearest-first
+/// ancestors (up to [`MAX_TFC_ANCESTOR_DEPTH`]), then case-insensitive
+/// `Cooked*` subdirectories underneath those ancestors.
+fn collect_tfc_dirs(extra_tfc_dirs: &[&Path], source_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !dirs.iter().any(|d| d == &p) {
+            dirs.push(p);
+        }
+    };
+    for &dir in extra_tfc_dirs {
+        push_unique(dir.to_path_buf());
+    }
+    let Some(raw_dir) = source_dir.filter(|d| !d.as_os_str().is_empty()) else {
+        return dirs;
+    };
+    let abs_dir = if raw_dir.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(raw_dir))
+            .unwrap_or_else(|_| raw_dir.to_path_buf())
+    } else {
+        raw_dir.to_path_buf()
+    };
+
+    let mut ancestors: Vec<PathBuf> = Vec::new();
+    for ancestor in abs_dir.ancestors().take(MAX_TFC_ANCESTOR_DEPTH) {
+        if ancestor.as_os_str().is_empty() || is_broad_root(ancestor) {
+            break;
+        }
+        let pb = ancestor.to_path_buf();
+        push_unique(pb.clone());
+        ancestors.push(pb);
+    }
+
+    // Append case-insensitive `Cooked*` children after direct ancestors so an
+    // explicit ancestor cache always beats a nested `Cooked*` sibling.
+    for ancestor in &ancestors {
+        let Ok(entries) = std::fs::read_dir(ancestor) else {
+            continue;
+        };
+        let mut found: Vec<(usize, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if let Some(rank) = UE3_COOKED_DIRS
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(name_str))
+            {
+                let path = entry.path();
+                if path.is_dir() {
+                    found.push((rank, path));
+                }
+            }
+        }
+        found.sort_by_key(|(rank, _)| *rank);
+        for (_, path) in found {
+            push_unique(path);
+        }
+    }
+    dirs
+}
+
+fn find_tfc_file(dirs: &[PathBuf], tfc_name: &str) -> Option<PathBuf> {
+    let base = if tfc_name.len() >= 4
+        && tfc_name
+            .get(tfc_name.len() - 4..)
+            .is_some_and(|s| s.eq_ignore_ascii_case(".tfc"))
     {
         &tfc_name[..tfc_name.len() - 4]
     } else {
@@ -283,13 +380,15 @@ fn find_tfc_file(dirs: &[&Path], tfc_name: &str) -> Option<PathBuf> {
             continue;
         };
         for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file()
-                && path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.eq_ignore_ascii_case(&target))
+            if !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(&target))
             {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_file() {
                 return Some(path);
             }
         }
@@ -324,7 +423,7 @@ fn source_package_name(package: &Package, export_index: usize) -> Option<&str> {
 /// Finds `name.upk` / `.u` / `.ut3` anywhere under the `Cooked*` folder above
 /// `dirs` (UT3 keeps texture packages in nested `Environments/...` folders).
 /// The per-root file index is built once and cached.
-fn find_source_package(dirs: &[&Path], name: &str) -> Option<PathBuf> {
+fn find_source_package(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock};
     type Index = Arc<HashMap<String, PathBuf>>;
@@ -334,7 +433,7 @@ fn find_source_package(dirs: &[&Path], name: &str) -> Option<PathBuf> {
         d.ancestors().find(|a| {
             a.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.len() >= 6 && n[..6].eq_ignore_ascii_case("cooked"))
+                .is_some_and(|n| n.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("cooked")))
         })
     })?;
     let index = {
@@ -493,19 +592,8 @@ pub fn read_texture_with_tfc(
     let format = resolve_format(&props)?;
     let _source_art = read_bulk_payload(&mut r)?;
 
-    let mut tfc_dirs: Vec<&Path> = extra_tfc_dirs.to_vec();
-    if let Some(dir) = package.source_dir.as_deref() {
-        tfc_dirs.push(dir);
-        if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-            tfc_dirs.push(parent);
-        }
-    }
     let tfc_name = resolve_tfc_name(&props, &package.names, endianness);
-    let tfc_path = match tfc_name.as_deref() {
-        Some(name) => find_tfc_file(&tfc_dirs, name),
-        None => source_package_name(package, export_index)
-            .and_then(|name| find_source_package(&tfc_dirs, name)),
-    };
+    let mut tfc_path: Option<Option<PathBuf>> = None;
 
     let mip_count = r.read_i32()?;
     if !(0..=MAX_MIP_LEVELS).contains(&mip_count) {
@@ -541,7 +629,15 @@ pub fn read_texture_with_tfc(
                 size_on_disk,
                 offset_in_file,
             } => {
-                let Some(path) = tfc_path.as_deref() else {
+                let resolved = tfc_path.get_or_insert_with(|| {
+                    let tfc_dirs = collect_tfc_dirs(extra_tfc_dirs, package.source_dir.as_deref());
+                    match tfc_name.as_deref() {
+                        Some(name) => find_tfc_file(&tfc_dirs, name),
+                        None => source_package_name(package, export_index)
+                            .and_then(|name| find_source_package(&tfc_dirs, name)),
+                    }
+                });
+                let Some(path) = resolved.as_deref() else {
                     tracing::warn!(
                         texture = %export.object_name,
                         mip = mip_index,
@@ -976,10 +1072,46 @@ mod tests {
         assert_eq!((tex.width, tex.height), (8, 8));
         assert_eq!(tex.mips.len(), 2);
 
-        // When `.tfc` is absent (nor in parent folder), gracefully fall back to the 4x4 inline lower mip.
-        let missing_dir = tmp.0.join("nested").join("absent");
+        // Packages nested several levels below the `.tfc` root still find it via ancestor discovery.
+        let nested_dir = tmp.0.join("Environments").join("Packages").join("Sub");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        let nested_pkg = Package {
+            source_dir: Some(nested_dir),
+            ..package.clone()
+        };
+        let nested_tex = read_texture(&data, &nested_pkg, 0).unwrap();
+        assert_eq!((nested_tex.width, nested_tex.height), (8, 8));
+        assert_eq!(nested_tex.mips.len(), 2);
+
+        // Sibling CookedPC discovery (e.g. UDKGame/Content/UT3/Characters -> UDKGame/CookedPC).
+        let udk_root = TempDir(
+            std::env::temp_dir().join(format!("unrealizer_tfc_udk_{}", std::process::id())),
+        );
+        let content_chars = udk_root
+            .0
+            .join("UDKGame")
+            .join("Content")
+            .join("UT3")
+            .join("Characters");
+        let cooked_pc = udk_root.0.join("UDKGame").join("cookedpc");
+        std::fs::create_dir_all(&content_chars).unwrap();
+        std::fs::create_dir_all(&cooked_pc).unwrap();
+        std::fs::write(cooked_pc.join("CHARTEXTURES.TFC"), &tfc_bytes).unwrap();
+        let sibling_pkg = Package {
+            source_dir: Some(content_chars),
+            ..package.clone()
+        };
+        let sibling_tex = read_texture(&data, &sibling_pkg, 0).unwrap();
+        assert_eq!((sibling_tex.width, sibling_tex.height), (8, 8));
+        assert_eq!(sibling_tex.mips.len(), 2);
+
+        // When `.tfc` is genuinely absent from the ancestor chain, gracefully fall back to the 4x4 inline mip.
+        let absent_root = TempDir(
+            std::env::temp_dir().join(format!("unrealizer_tfc_absent_{}", std::process::id())),
+        );
+        std::fs::create_dir_all(&absent_root.0).unwrap();
         let fallback_pkg = Package {
-            source_dir: Some(missing_dir),
+            source_dir: Some(absent_root.0.clone()),
             ..package
         };
         let fallback_tex = read_texture(&data, &fallback_pkg, 0).unwrap();

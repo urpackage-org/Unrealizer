@@ -4,6 +4,20 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
+## Modern UE4/UE5 Readers & 4-Tier E2E Suite (`v0.3.27`, 2026-12-13)
+
+- **Phase 1 modern UE4/UE5 reading upgrades (`feat/ue1-ue5-full-support`)**:
+  - **UE 5.6+ IoStore AES-CTR (`archive/iostore.rs`, `archive/aes_key.rs`)**: `EncryptionIVs` parsing (`EncryptionIVCount`) and AES-256-CTR decryption for directory indexes and container blocks.
+  - **ACL stripped & database-split animations (`assets/ue45/acl.rs`, `anim.rs`, `convert/character.rs`, CLI `convert`/`ue45`)**: `has_stripped_keyframes` bitset interpolation (`stripped_segment_header_t`) and `UAnimationCompressionLibraryDatabase` (`0xAC11_DB01`) chunk merging.
+  - **Nanite-only & uncooked UE4/UE5 static meshes (`assets/ue45/nanite.rs`, `static_mesh.rs`, `bulk.rs`)**: UE5.0–5.4+ Nanite leaf cluster decoding (`Nanite::FResources`) when fallback LODs are stripped (with non-overlapping page and fan-out DoS guards), plus uncooked editor `FRawMesh`, `FMeshDescription`/`FStaticMeshDescriptionBulkData` (`FPackageTrailer`), and cached editor `RenderData`.
+  - **Uncooked UE4.13+/UE5 skeletal meshes (`assets/ue45/skeletal_mesh.rs`, `skeleton.rs`, `props.rs`)**: Editor `FSoftVertex` / `SoftVertices` LOD models, `FSkeletalMeshModel`, and UE5.4+ `skip_class_serialization_control`.
+  - **Uncooked `FTextureSource`, cubemaps, and texture arrays (`assets/ue45/texture.rs`, `material.rs`, `ir/texture.rs`, `codecs/texture/mod.rs`, CLI/Viewer)**: `FEditorBulkData` / `FPackageTrailer` / `TSCF_UEDELTA`, extended `TSF_*` formats, and multi-layer `TextureCube`/`Texture2DArray` support.
+  - **UE5 `USoundWave` streamed chunks & codecs (`assets/sound.rs`, `assets/ue45/sound.rs`, `codecs/audio.rs`, `ir/sound.rs`, CLI/MCP/Viewer)**: `ESoundWaveFlag`, `PlatformCuePoints`, `FStreamedAudioChunk` `SeekOffsetInAudioFrames` / `"SEEK"` stripping, `UEOPUS` Ogg Opus wrapping, `BINKA`/`RADA`/`ADPCM` support.
+  - **4-tier E2E test harness (`scripts/e2e/`, `scripts/tests/test_e2e_tiers.py`)**: Added offline-tested 4-tier E2E suite (`catalog_cases.py`, `fixtures.py`, `tier1_features.py`..`tier4_workloads.py`, `run_tiers.py`).
+- **Verification & Review**: Independent Claude `sonnet` reviews passed across IoStore, Textures, Sound, ACL, Skeletal, and Static/Nanite (catching and fixing a crafted Nanite duplicate-page/dependency DoS in `nanite.rs`); `cargo test --workspace --locked`, `blender/tests` (13 OK), and `scripts/tests` (52 OK) pass cleanly.
+- **Public PR / Release / Canon Sync**: Pending final public sync and Canon record in next step.
+- **Queued for next session**: Remaining UE3/UDK gaps (external `.tfc` ancestor discovery, `v806`/`v868`/sounds catalog refresh), UE1/UE2 console extras (Dreamcast `.DAT`/PVRT, PS2 `.lin` textures, UC1 `.lin`/XACT, UC2 `.xpr`/XACT), and full UE1–UE5 glTF/FBX/Viewer/Print/Blender/MCP parity sweep.
+
 ## 100% Cross-Game Port Parity & Viewer UI Scale Fix (`v0.3.26`, 2026-12-13)
 
 - **50/50 playable biped parity across UT99, UC2, and UT3 (`audit/cross-game-ports-360`)**:

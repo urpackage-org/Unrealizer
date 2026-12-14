@@ -288,13 +288,13 @@ pub fn list_tools() -> Value {
         ),
         tool_def(
             "unrealizer_export_sound",
-            "Export sound effects or music (WAV/OGG/tracker/ADX) from an Unreal package inside `--output-dir`.",
+            "Export sound effects or music (WAV/OGG/BINKA/RADA/OPUS/ADPCM/tracker/ADX) from an Unreal package inside `--output-dir`.",
             merge_ue_props(serde_json::Map::from_iter([
                 ("package".into(), json!({ "type": "string", "description": "Path to sound/music package or .adx file." })),
                 ("object".into(), json!({ "type": "string", "description": "Optional sound object name." })),
                 ("output".into(), json!({ "type": "string", "description": "Output file path (single) or folder (`all: true`)." })),
                 ("all".into(), json!({ "type": "boolean", "description": "Export every sound/music track into output folder." })),
-                ("wav".into(), json!({ "type": "boolean", "description": "Decode Ogg/tracker audio to WAV." })),
+                ("wav".into(), json!({ "type": "boolean", "description": "Decode Ogg/Opus/Binka/ADPCM/tracker audio to WAV." })),
             ])),
             &["package"],
             write_annotations(true),
@@ -1118,6 +1118,21 @@ fn handle_convert(
     run_and_format(&cmd, ue, cfg)
 }
 
+fn default_sound_output_name(pkg: &str, all: bool, wav: bool, seq: u64) -> String {
+    let stem =
+        unrealizer_core::export::gltf::sanitize_file_stem(&file_stem_or(pkg, "sound"), "sound")
+            .replace('.', "_");
+    if all {
+        format!("sounds/{stem}_{seq}")
+    } else if wav {
+        format!("sounds/{stem}_{seq}.wav")
+    } else {
+        // Omit extension so `export-sound` appends `.{s.format.extension()}`
+        // (e.g. `.binka`, `.rada`, `.opus`, `.adpcm`, `.wav`, `.ogg`).
+        format!("sounds/{stem}_{seq}")
+    }
+}
+
 fn handle_export_sound(
     args: &Value,
     ue: &UeGlobalOpts,
@@ -1126,14 +1141,7 @@ fn handle_export_sound(
     let pkg = req_str(args, "package")?;
     let all = opt_bool(args, "all");
     let wav = opt_bool(args, "wav");
-    let stem = file_stem_or(pkg, "sound");
-    let default_name = if all {
-        format!("sounds/{stem}_{}", next_seq())
-    } else if wav {
-        format!("sounds/{stem}_{}.wav", next_seq())
-    } else {
-        format!("sounds/{stem}_{}.ogg", next_seq())
-    };
+    let default_name = default_sound_output_name(pkg, all, wav, next_seq());
     let out_path = match resolve_output_path(cfg, opt_str(args, "output").as_deref(), &default_name)
     {
         Ok(p) => p,
@@ -1489,5 +1497,18 @@ mod tests {
         );
         let obj = json!({ "recipe_json": { "name": "Ok" } });
         assert!(opt_json(&obj, "recipe_json").is_some());
+    }
+
+    #[test]
+    fn default_sound_output_name_omits_ogg_for_single_non_wav_exports() {
+        let raw_single = default_sound_output_name("SW_Jam.VO.uasset", false, false, 7);
+        assert_eq!(raw_single, "sounds/SW_Jam_VO_7");
+        assert!(Path::new(&raw_single).extension().is_none());
+
+        let wav_single = default_sound_output_name("SW_Jam.VO.uasset", false, true, 8);
+        assert_eq!(wav_single, "sounds/SW_Jam_VO_8.wav");
+
+        let all_dir = default_sound_output_name("SW_Jam.VO.uasset", true, false, 9);
+        assert_eq!(all_dir, "sounds/SW_Jam_VO_9");
     }
 }

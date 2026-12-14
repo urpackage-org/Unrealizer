@@ -724,6 +724,10 @@ pub fn load_ue45_content_animations(
             let i = class_export(&sp, "Skeleton", None)?;
             read_skeleton(&sp.package, &sp.package.exports[i], &sp.data).ok()
         });
+    let mut acl_db_cache: std::collections::HashMap<
+        String,
+        std::sync::Arc<crate::assets::ue45::acl::AclDatabase>,
+    > = std::collections::HashMap::new();
     let mut out = Vec::new();
     for path in hits {
         if out.len() >= limit {
@@ -743,12 +747,28 @@ pub fn load_ue45_content_animations(
         if !same {
             continue;
         }
-        match anim::read_anim_sequence(
+        let anim_dir = path.parent();
+        match anim::read_anim_sequence_with_db_cache(
             &lp.package,
             export,
             &lp.data,
             skeleton,
             source_skeleton.as_ref(),
+            |pkg_path| {
+                if let Ok(found) = open_relative_content_package(Some(content_root), pkg_path) {
+                    return Ok(found);
+                }
+                if let (Some(dir), Some(leaf)) = (
+                    anim_dir,
+                    pkg_path.rsplit('/').next().filter(|s| !s.is_empty()),
+                ) {
+                    if let Some(found) = open_with_package_ext(dir, std::path::Path::new(leaf)) {
+                        return Ok(found);
+                    }
+                }
+                open_relative_content_package(Some(content_root), pkg_path)
+            },
+            &mut acl_db_cache,
         ) {
             Ok(seq) if !seq.tracks.is_empty() => out.push(seq),
             _ => {}

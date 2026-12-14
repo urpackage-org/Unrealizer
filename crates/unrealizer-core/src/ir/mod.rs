@@ -26,4 +26,4 @@ pub use mesh::{
 };
 pub use skeleton::{IrBone, IrSkeleton};
 pub use sound::{AudioFormat, IrSound};
-pub use texture::{IrReflection, IrTexture, IrTextureMip};
+pub use texture::{IrReflection, IrTexture, IrTextureMip, TextureKind};

@@ -522,15 +522,6 @@ pub fn decode_ms_adpcm_wav(bytes: &[u8], planar_hint: Option<bool>) -> Result<Ve
 
 /// Decode a standard MS IMA ADPCM (`wFormatTag == 0x0011`) RIFF WAV to 16-bit PCM WAV.
 pub fn decode_ima_adpcm_wav(bytes: &[u8]) -> Result<Vec<u8>> {
-    const IMA_INDEX_TABLE: [i32; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
-    const IMA_STEP_TABLE: [i32; 89] = [
-        7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60,
-        66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371,
-        408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878,
-        2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845,
-        8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086,
-        29794, 32767,
-    ];
     let ext = parse_wav_extended(bytes)?;
     let info = ext.info;
     if info.format_tag == WAVE_FORMAT_PCM {
@@ -550,7 +541,30 @@ pub fn decode_ima_adpcm_wav(bytes: &[u8]) -> Result<Vec<u8>> {
             info.sample_rate
         )));
     }
-    let data = &bytes[info.data];
+    let pcm = decode_ima_blocks(&bytes[info.data], ch, block_align, false)?;
+    Ok(write_pcm_wav(info.channels, info.sample_rate, 16, &pcm))
+}
+
+/// Decode raw Xbox IMA ADPCM blocks to interleaved 16-bit little-endian PCM.
+pub(crate) fn decode_xbox_adpcm(data: &[u8], channels: u16) -> Result<Vec<u8>> {
+    let ch = usize::from(channels);
+    let block_align = 36 * ch;
+    if !(1..=7).contains(&ch) || data.is_empty() || !data.len().is_multiple_of(block_align) {
+        return Err(bad("invalid Xbox ADPCM block length or channel count"));
+    }
+    decode_ima_blocks(data, ch, block_align, true)
+}
+
+fn decode_ima_blocks(data: &[u8], ch: usize, block_align: usize, xbox: bool) -> Result<Vec<u8>> {
+    const IMA_INDEX_TABLE: [i32; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+    const IMA_STEP_TABLE: [i32; 89] = [
+        7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60,
+        66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371,
+        408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878,
+        2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845,
+        8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086,
+        29794, 32767,
+    ];
     if data.len().saturating_mul(4) > MAX_DECODED_PCM_BYTES {
         return Err(bad("IMA ADPCM decoded PCM size exceeds limit"));
     }
@@ -577,7 +591,7 @@ pub fn decode_ima_adpcm_wav(bytes: &[u8]) -> Result<Vec<u8>> {
     };
 
     let mut pcm = Vec::with_capacity(data.len().saturating_mul(4));
-    for blk in data.chunks(block_align) {
+    for (block_index, blk) in data.chunks(block_align).enumerate() {
         if blk.len() < 4 * ch {
             break;
         }
@@ -586,6 +600,12 @@ pub fn decode_ima_adpcm_wav(bytes: &[u8]) -> Result<Vec<u8>> {
         for c in 0..ch {
             let h = c * 4;
             pred[c] = i16::from_le_bytes([blk[h], blk[h + 1]]) as i32;
+            if xbox && blk[h + 2] > 88 {
+                return Err(ParseError::InvalidData {
+                    offset: (block_index * block_align + h + 2) as u64,
+                    message: "invalid Xbox ADPCM step index".into(),
+                });
+            }
             idx[c] = (blk[h + 2] as i32).clamp(0, 88);
             pcm.extend_from_slice(&(pred[c] as i16).to_le_bytes());
         }
@@ -601,7 +621,13 @@ pub fn decode_ima_adpcm_wav(bytes: &[u8]) -> Result<Vec<u8>> {
                         step_ima((byte >> 4) & 0x0F, &mut pred[c], &mut idx[c]);
                 }
             }
-            for s in 0..8 {
+            // Xbox uses the header predictor plus 63 nibbles per channel.
+            let frames = if xbox && pos + word_bytes == block_align {
+                7
+            } else {
+                8
+            };
+            for s in 0..frames {
                 for ch_s in word_samples.iter().take(ch) {
                     pcm.extend_from_slice(&ch_s[s].to_le_bytes());
                 }
@@ -609,7 +635,7 @@ pub fn decode_ima_adpcm_wav(bytes: &[u8]) -> Result<Vec<u8>> {
             pos += word_bytes;
         }
     }
-    Ok(write_pcm_wav(info.channels, info.sample_rate, 16, &pcm))
+    Ok(pcm)
 }
 
 /// Convert UE5 `UEOPUS\0\0` or UE4 `UE4OPUS\0` raw Opus packet stream into a

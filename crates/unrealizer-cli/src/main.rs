@@ -133,10 +133,10 @@ enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
-    /// Export sounds/music (UAX, UMX, UE3 SoundNodeWave, UE4/5 SoundWave)
+    /// Export sounds/music (UAX, UMX, Xbox XACT XWB, UE3 SoundNodeWave, UE4/5 SoundWave)
     ExportSound {
         package: PathBuf,
-        /// Sound or music object name (default: the first one)
+        /// Sound or music object name, or an XACT cue or track name (default: the first one)
         object: Option<String>,
         /// Output file, or folder with --all
         #[arg(short, long)]

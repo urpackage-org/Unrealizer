@@ -692,6 +692,10 @@ pub enum FileKind {
     Pvr,
     /// CRI `.adx` audio stream (Dreamcast voice lines).
     Adx,
+    /// Original Xbox XACT wave bank (.xwb).
+    XactWaveBank,
+    /// Original Xbox XACT sound bank (.xsb).
+    XactSoundBank,
     /// Karma ragdoll XML (`.ka`).
     Karma,
     /// UE1 vertex mesh pair (`_d.3d` / `_a.3d`).
@@ -719,6 +723,12 @@ pub fn sniff_bytes(head: &[u8], tail: &[u8], path: &Path) -> FileKind {
     }
     if head.starts_with(b"ANIMHEAD") {
         return FileKind::Psa;
+    }
+    if head.starts_with(b"WBND") {
+        return FileKind::XactWaveBank;
+    }
+    if head.starts_with(b"SDBK") {
+        return FileKind::XactSoundBank;
     }
     if head.starts_with(b"LGEM") {
         return FileKind::Golem;

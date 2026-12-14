@@ -262,6 +262,7 @@ cargo run -p unrealizer-cli -- info <package>
 cargo run -p unrealizer-cli -- list <package>
 cargo run -p unrealizer-cli -- export-texture <package> [object] -o out.png
 cargo run -p unrealizer-cli -- export-sound <package> [--all] [--wav] -o out-dir/
+cargo run -p unrealizer-cli -- export-sound <wave-bank.xwb> --all -o wavs/  # Xbox XACT (UC1/UC2)
 cargo run -p unrealizer-cli -- convert <ukx> --to gltf --asset <Mesh> --skins <utx> -o out-dir/
 cargo run -p unrealizer-cli -- convert <upk> --to ut2004 --asset <StaticMesh> -o out-dir/
 cargo run -p unrealizer-cli -- export <pkg> -o out.gltf

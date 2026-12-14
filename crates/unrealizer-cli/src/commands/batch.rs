@@ -20,10 +20,13 @@ use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
 use unrealizer_core::assets::common::export_class_name;
 use unrealizer_core::assets::sound::read_sound_export;
+use unrealizer_core::assets::xact;
 use unrealizer_core::convert::map::{default_search_dirs, expand_search_dir, PackageSearch};
 use unrealizer_core::diagnose::{self, export_kinds, ExportKind, PackageContents, Problem};
 use unrealizer_core::games::{game_for_package_version, install_search_dirs, Game};
 use unrealizer_core::package::{EngineGeneration, Package};
+
+use super::export_sound::{export_xact, is_xact_path, xact_track_names};
 
 /// Options for [`run`].
 pub struct BatchOptions {
@@ -568,7 +571,7 @@ fn scan(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
             };
             if kind.is_dir() {
                 stack.push(path);
-            } else if diagnose::is_package_path(&path) {
+            } else if diagnose::is_package_path(&path) || is_xact_path(&path) {
                 found.push(path);
             }
         }
@@ -626,6 +629,31 @@ fn process(
     };
 
     let opened = catch_unwind(AssertUnwindSafe(|| {
+        if is_xact_path(file) {
+            let bytes = std::fs::read(file).map_err(unrealizer_core::error::ParseError::from);
+            return bytes
+                .and_then(|bytes| {
+                    let bank = xact::WaveBank::parse(&bytes)?;
+                    let contents = PackageContents {
+                        sounds: xact_track_names(file, &bank)
+                            .into_iter()
+                            .filter_map(|names| names.into_iter().next())
+                            .collect(),
+                        ..PackageContents::default()
+                    };
+                    Ok((
+                        contents,
+                        Vec::new(),
+                        format!("Xbox XACT v{}", bank.version),
+                        None,
+                    ))
+                })
+                .map_err(|error| Problem {
+                    summary: "Couldn't read the XACT wave bank.".into(),
+                    hint: None,
+                    technical: Some(error.to_string()),
+                });
+        }
         diagnose::open_package(file).map(|(pkg, _)| {
             let contents = PackageContents::of(&pkg);
             let deps = if matches!(
@@ -1038,6 +1066,14 @@ impl Drop for TempBatchDir {
 /// Convert everything convertible in one package into `output`, then print a
 /// one-line [`WorkerResult`] JSON. Per-item failures are recorded, not fatal.
 pub fn run_package(source: &Path, output: &Path, search: &[PathBuf]) -> anyhow::Result<()> {
+    if is_xact_path(source) {
+        let mut result = WorkerResult::default();
+        item(&mut result, "XACT wave bank", || {
+            export_xact(source, None, &output.join("sounds"), true)
+        });
+        println!("{}", serde_json::to_string(&result)?);
+        return Ok(());
+    }
     let (pkg, raw) = diagnose::open_package(source).map_err(|p| anyhow::anyhow!("{p}"))?;
     let contents = PackageContents::of(&pkg);
     let mut result = WorkerResult::default();

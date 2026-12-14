@@ -31,7 +31,11 @@ The output mirrors the source layout, one folder per package
 | Skeletal or vertex meshes | `meshes/<Name>/` glTF closure per mesh | UE1, UE2, UE3 |
 | Static meshes | `static-meshes/<Name>.gltf` with its textures in `static-meshes/textures/` (same materials as `convert --asset <Name> --to gltf`) | UE2 |
 | Textures | `textures/<Name>.png` | UE1-UE5 |
-| Sounds | `sounds/<Name>.wav` | UE1, UE2 (embedded WAV) |
+| Sounds | `sounds/<Name>.wav` | UE1, UE2 (embedded WAV), Xbox XACT v2/v3 wave banks |
+
+Batch discovers loose Xbox `.xwb` wave banks and exports PCM WAVs. Keep the
+companion `.xsb` alongside the wave bank to use its cue names. UC1 uses a shared
+`Everything.xsb`. Waves without a name use zero-based names such as `track_000`.
 
 Skipped with a note: music, procedural (fire/water/ice) textures, cubemaps
 (a UE2 `Cubemap` only points at its six face textures, which export on their

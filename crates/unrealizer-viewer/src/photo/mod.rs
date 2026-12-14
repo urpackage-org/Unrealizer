@@ -31,6 +31,25 @@ use crate::scene::{Scene, ViewMesh};
 /// Output pixels above which supersampling steps down (memory guard).
 const MAX_RENDER_PIXELS: u64 = 64 * 1024 * 1024;
 
+/// Named canvas presets accepted by `--size` on `render` and `movie`.
+pub const SIZE_PRESETS: &str = "720p, 1080p, 1440p, 4k, vertical (9:16), portrait (4:5), square (1:1), card (1200x675), banner (1920x480)";
+
+/// Resolve a named output size preset into `(width, height)`.
+pub fn parse_size_preset(name: &str) -> Option<(u32, u32)> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "720p" => Some((1280, 720)),
+        "1080p" | "hd" | "landscape" | "16:9" | "16x9" => Some((1920, 1080)),
+        "1440p" => Some((2560, 1440)),
+        "4k" | "uhd" => Some((3840, 2160)),
+        "vertical" | "shorts" | "story" | "9:16" | "9x16" => Some((1080, 1920)),
+        "portrait" | "4:5" | "4x5" => Some((1080, 1350)),
+        "square" | "1:1" | "1x1" => Some((1080, 1080)),
+        "card" | "og" => Some((1200, 675)),
+        "banner" => Some((1920, 480)),
+        _ => None,
+    }
+}
+
 /// An sRGB colour, written as `"#rrggbb"` in recipes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rgb(pub [f32; 3]);
@@ -575,6 +594,24 @@ impl Anchor {
     pub fn factors(self) -> (f32, f32) {
         let i = Anchor::ALL.iter().position(|a| *a == self).unwrap_or(0);
         ((i % 3) as f32 * 0.5, (i / 3) as f32 * 0.5)
+    }
+
+    /// Parse a kebab-case or snake_case anchor name (e.g. `top-right`, `centre`).
+    pub fn parse(name: &str) -> anyhow::Result<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "top-left" | "top_left" => Ok(Anchor::TopLeft),
+            "top" => Ok(Anchor::Top),
+            "top-right" | "top_right" => Ok(Anchor::TopRight),
+            "left" => Ok(Anchor::Left),
+            "center" | "centre" => Ok(Anchor::Center),
+            "right" => Ok(Anchor::Right),
+            "bottom-left" | "bottom_left" => Ok(Anchor::BottomLeft),
+            "bottom" => Ok(Anchor::Bottom),
+            "bottom-right" | "bottom_right" => Ok(Anchor::BottomRight),
+            other => anyhow::bail!(
+                "unknown anchor {other:?}; use top-left, top, top-right, left, center, right, bottom-left, bottom or bottom-right"
+            ),
+        }
     }
 }
 
@@ -1181,6 +1218,25 @@ pub fn headless_device() -> anyhow::Result<(wgpu::Device, wgpu::Queue)> {
     Ok((device, queue))
 }
 
+/// Fit output dimensions and supersampling within the renderer's pixel budget.
+pub(crate) fn clamp_output_dimensions(
+    settings: &PhotoSettings,
+    size: [u32; 2],
+    supersample: u32,
+) -> ([u32; 2], u32, bool) {
+    let lighting = settings.lighting();
+    let use_hdr = settings.post.tonemap != ToneMap::Aces
+        || settings.camera.dof.enabled
+        || settings.post.cinematic_materials
+        || lighting.three_point;
+    let max_pixels = if use_hdr {
+        MAX_RENDER_PIXELS / 2
+    } else {
+        MAX_RENDER_PIXELS
+    };
+    clamp_render_dimensions(size, supersample, max_pixels)
+}
+
 /// Fit output dimensions and supersampling within `max_pixels` without OOM.
 fn clamp_render_dimensions(
     size: [u32; 2],
@@ -1349,5 +1405,24 @@ mod tests {
         assert!(!ok_down);
         assert_eq!([ok_w, ok_h], [1920, 1080]);
         assert_eq!(ok_ss, 2);
+    }
+
+    #[test]
+    fn parse_size_preset_standard_formats() {
+        assert_eq!(parse_size_preset("720p"), Some((1280, 720)));
+        assert_eq!(parse_size_preset("1080p"), Some((1920, 1080)));
+        assert_eq!(parse_size_preset("16:9"), Some((1920, 1080)));
+        assert_eq!(parse_size_preset("1440p"), Some((2560, 1440)));
+        assert_eq!(parse_size_preset("4K"), Some((3840, 2160)));
+        assert_eq!(parse_size_preset("vertical"), Some((1080, 1920)));
+        assert_eq!(parse_size_preset("9:16"), Some((1080, 1920)));
+        assert_eq!(parse_size_preset("shorts"), Some((1080, 1920)));
+        assert_eq!(parse_size_preset("portrait"), Some((1080, 1350)));
+        assert_eq!(parse_size_preset("4:5"), Some((1080, 1350)));
+        assert_eq!(parse_size_preset("square"), Some((1080, 1080)));
+        assert_eq!(parse_size_preset("1:1"), Some((1080, 1080)));
+        assert_eq!(parse_size_preset("card"), Some((1200, 675)));
+        assert_eq!(parse_size_preset("banner"), Some((1920, 480)));
+        assert_eq!(parse_size_preset("unknown"), None);
     }
 }

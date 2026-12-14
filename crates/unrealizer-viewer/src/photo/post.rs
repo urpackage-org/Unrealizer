@@ -1288,12 +1288,18 @@ fn retro(canvas: &mut Canvas) {
     }
 }
 
+/// Per-axis margin, capped so extreme aspect ratios never push overlays off-screen.
+fn overlay_margins(w: f32, h: f32) -> (f32, f32) {
+    let base = h * 0.045;
+    (base.min(w * 0.25), base.min(h * 0.25))
+}
+
 /// Top-left corner of a `bw × bh` block placed at `anchor` with a margin.
 fn place(canvas: &Canvas, anchor: Anchor, bw: f32, bh: f32) -> (f32, f32) {
     let (w, h) = (canvas.width as f32, canvas.height as f32);
-    let m = h * 0.045;
+    let (mx, my) = overlay_margins(w, h);
     let (fx, fy) = anchor.factors();
-    (m + fx * (w - 2.0 * m - bw), m + fy * (h - 2.0 * m - bh))
+    (mx + fx * (w - 2.0 * mx - bw), my + fy * (h - 2.0 * my - bh))
 }
 
 fn draw_text(
@@ -1376,8 +1382,19 @@ fn draw_text(
 }
 
 fn draw_logo(canvas: &mut Canvas, img: &image::RgbaImage, anchor: Anchor, size: f32, opacity: f32) {
-    let lh = (size * canvas.height as f32).max(1.0);
-    let lw = lh * img.width() as f32 / img.height().max(1) as f32;
+    if !size.is_finite() || !opacity.is_finite() || opacity <= 0.0 {
+        return;
+    }
+    let mut lh = (size * canvas.height as f32).max(1.0);
+    let mut lw = lh * img.width() as f32 / img.height().max(1) as f32;
+    let (mx, my) = overlay_margins(canvas.width as f32, canvas.height as f32);
+    let max_w = (canvas.width as f32 - 2.0 * mx).max(1.0);
+    let max_h = (canvas.height as f32 - 2.0 * my).max(1.0);
+    let fit = (max_w / lw).min(max_h / lh);
+    if fit < 1.0 {
+        lw = (lw * fit).max(1.0);
+        lh = (lh * fit).max(1.0);
+    }
     let (x0, y0) = place(canvas, anchor, lw, lh);
     let scale = img.height() as f32 / lh;
     let (w, h) = (canvas.width as i64, canvas.height as i64);
@@ -1633,6 +1650,24 @@ mod tests {
         assert!(
             out_focus < in_focus * 0.6 && neighbor_sum > 0.05,
             "background dot should blur into neighbors ({out_focus} vs sum {neighbor_sum})"
+        );
+    }
+
+    #[test]
+    fn draw_logo_clamps_wide_logo_on_portrait_canvas() {
+        let mut canvas = Canvas::new(108, 192, [0.0, 0.0, 0.0, 1.0]);
+        // Very wide 8:1 opaque red logo; at 50% of 192px height it would be 768px wide.
+        let logo = image::RgbaImage::from_pixel(160, 20, image::Rgba([255, 0, 0, 255]));
+        draw_logo(&mut canvas, &logo, Anchor::TopRight, 0.5, 1.0);
+
+        let m = (192.0 * 0.045) as usize;
+        // Left margin must stay untouched (black) rather than overflowing off-canvas.
+        assert_eq!(canvas.px[m * 108][0], 0.0);
+        // Logo should appear centered within the margins near the top.
+        let hit = (0..192).any(|y| canvas.px[y * 108 + 54][0] > 0.5);
+        assert!(
+            hit,
+            "clamped logo should draw cleanly inside the portrait frame"
         );
     }
 }

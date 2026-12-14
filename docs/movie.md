@@ -33,8 +33,13 @@ unrealizer movie frame inferno.movie.json -t 12.5 -o check.png
 
 `render` writes `.mp4` (H.264), `.mov` (ProRes), `.webm` (VP9), `.gif`, or a
 folder of PNG frames when the output has no extension. It needs `ffmpeg` on
-`PATH` for video. Useful options: `--draft` (no supersampling), `--width`,
-`--height`, `--fps`, `--supersample`, `--start`/`--end` (seconds), `--style`.
+`PATH` for video. Useful options: `--draft` (no supersampling), `--size`
+(`720p`, `1080p`, `1440p`, `4k`, `vertical`/`9:16`, `portrait`/`4:5`, `square`/`1:1`,
+`card`, `banner`), `--width`, `--height`, `--fps`, `--supersample`,
+`--start`/`--end` (seconds), `--style`, and `--logo` (plus `--logo-anchor`,
+`--logo-size`, `--logo-opacity`). `--size` and `--logo*` also work on `frame`,
+`preset`, and `duel`. Passing `--logo` replaces any logo already in the shot
+file, and resolves relative paths against the current working directory.
 
 ## Viewer
 
@@ -46,8 +51,8 @@ Open a map or character, then the **Movie** tab:
 - **Timeline**: play/pause (Space), back to start (Home), scrub, loop.
 - **Keys**: frame the view with the mouse and press **K** (or *Key*) to add a
   camera key at the playhead; *Key here* deletes it.
-- **Export video**: Draft 720p, YouTube 1080p 30/60, Master 4K. Export runs in
-  the background with progress and Cancel.
+- **Export video**: Draft 720p, YouTube 1080p 30/60, Vertical 9:16, Portrait 4:5,
+  Square 1:1, and Master 4K. Export runs in the background with progress and Cancel.
 - **Action scene** (a UT2004 map is open): pick two fighters (stock UT2004
   characters are filled in), their weapons and the music (the map's own track),
   then *Make a duel*.
@@ -95,7 +100,8 @@ Open a map or character, then the **Movie** tab:
   `focal_mm` (35 mm equivalent). `focus` sets the depth-of-field distance.
 - `interp`: `smooth` (centripetal Catmull-Rom) or `linear`. A key with `cut: true`
   jumps there instead of blending.
-- `photo` takes any Photo mode recipe setting for full control of the look.
+- `photo` takes any Photo mode recipe setting for full control of the look;
+  `overlays` takes persistent Photo mode `text` or `logo` overlays drawn on every frame.
 - Relative paths are relative to the shot file.
 
 ### Acting

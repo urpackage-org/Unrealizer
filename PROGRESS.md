@@ -4,6 +4,18 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
+## Export/MCP Parity, Classic Console Extras & `v0.3.28` Release (2026-12-14)
+
+- **4-tier E2E suite 198/198 PASS (0 FAIL, 0 SKIP) across UE1–UE5 & classic consoles**:
+  - **Test-suite & fixture fixes (`fix/e2e-tiers-fixtures-and-cases`, `48dd2ef`)**: repaired synthetic UE4/UE5 fixtures (`scripts/e2e/fixtures.py`) and updated UDK (`CH_LIAM_Cathode.upk`, `A_Character_Footsteps.upk`, `UT3/UDKFrontEndMap.udk`) and JumpCut (`A_UI_BigSelect01.uasset`, `--usmap` diagnostic) cases; `scripts/tests` `52/52` OK.
+  - **Export & MCP parity (`feat/ue3-ue5-fbx-and-mcp-export-mesh`, `e085649`)**: added `convert --to fbx` across UE2–UE5 static/skeletal meshes, `export` for UE4/UE5 characters, `export-mesh` for UE1/UE3, MCP `unrealizer_export_mesh` (`35` MCP tools total), `unrealizer_convert` `fbx` schema, and `unrealizer_viewer_open` `ue`/`usmap`/`aes_key` forwarding. Reviewed by Claude `sonnet` (0 HIGH).
+  - **Classic console extras (`feat/classic-console-extras`, `f2a6726`)**:
+    - Xbox XACT `.xwb`/`.xsb` audio bank parser + Xbox ADPCM decoder + `Everything.xsb` cue names (`assets/xact.rs`, `codecs/audio.rs`, `export_sound.rs`, `batch.rs`, `scan.rs`), with `MAX_CUE_VISITS = 262_144` traversal cap.
+    - Dreamcast PVRT YUV422/PAL4/PAL8 texture decoding (`codecs/texture/pvr.rs`) and `.DAT` placed actor recovery (`DM_AGONY_DC.DAT`, `assets/linear.rs`, `convert/map.rs`).
+    - PS2 `.lin` embedded textures (`dm-agony.lin`, `common.lin`) and UC1 `.lin` placed `StaticMeshActor` recovery (`BR-Adrift.lin`, 430 frames / 73 placements).
+    - UC2 Xbox `XPR1` textures (`Natives.xpr`, 368 PNGs) with `MAX_TOTAL_DECODED_BYTES = 512 MiB` DoS cap, external `.xpr` vertex/index buffers (`XboxStaticMeshes/S_LI_Architecture.usx`, 1,450 verts / 860 tris), and graceful skip of `.xpr`-external anim keys (`K_Weapons.ukx`).
+    - Reviewed by Claude `sonnet` (0 HIGH; 2 MEDIUM DoS caps added in `c1c823b`), verified **198/198 PASS** on `scripts/e2e/run_tiers.py --tier all --mode full` and `13/13` Blender add-on tests.
+
 ## Post-`v0.3.27` Milestones (2026-12-14)
 
 - **Movie/Photo canvas size presets & logo overlays (`urpackage-org/Unrealizer#146`, local `5fa9bea`)**:

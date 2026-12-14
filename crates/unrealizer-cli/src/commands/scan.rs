@@ -394,6 +394,32 @@ pub(crate) fn scan_file(path: &Path) -> anyhow::Result<FileReport> {
             ));
             return Ok(report);
         }
+        FileKind::XactWaveBank => {
+            let bytes = std::fs::read(path)?;
+            let bank = unrealizer_core::assets::xact::WaveBank::parse(&bytes)?;
+            report.engine = Some("Xbox XACT".into());
+            report.version = Some(format!("WBND v{}", bank.version));
+            report.groups.push(Group {
+                kind: "Sounds",
+                names: super::export_sound::xact_track_names(path, &bank)
+                    .into_iter()
+                    .filter_map(|names| names.into_iter().next())
+                    .collect(),
+                how: format!("unrealizer export-sound {p} --all -o sounds/"),
+            });
+            return Ok(report);
+        }
+        FileKind::XactSoundBank => {
+            let bytes = std::fs::read(path)?;
+            let bank = unrealizer_core::assets::xact::SoundBank::parse(&bytes)?;
+            report.engine = Some("Xbox XACT".into());
+            report.version = Some(format!("SDBK v{}", bank.version));
+            report.advice.push(format!(
+                "Sound bank {} has {} cue(s). Use export-sound on its companion .xwb to extract audio.",
+                bank.name, bank.cue_count()
+            ));
+            return Ok(report);
+        }
         FileKind::Pak | FileKind::IoStore => {
             report.engine = Some("UE4/UE5".into());
             scan_archive(path, &mut report);

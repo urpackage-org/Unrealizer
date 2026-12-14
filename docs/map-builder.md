@@ -28,11 +28,8 @@ starts with a small starter map you can play with.
      Browser: a static mesh, character or decoration from UT99, UT2004, UC2
      or UT3, or a whole map. For a map, **Add a 2048-unit piece of this
      map** crops a box out of it; move the crop box under **Selected**.
-3. **Items** lists everything. Click to select (it turns orange in the
-   viewport), double-click to point the camera at it, Esc to deselect.
-   The selected row shows **Duplicate** and ✖ (or press Delete).
-   Right-click any row to select, duplicate, move it up or down, or delete
-   it. Ctrl+Z undoes any change, Ctrl+Shift+Z redoes it.
+3. **Items** lists everything; click to select (it turns orange in the
+   viewport), **Copy** to duplicate, ✖ to delete.
 4. **Selected** edits location (snaps to 16 units by default), rotation in
    degrees, scale, and the item's own settings (brush size and CSG, texture
    name, team, light colour, pickup type, crop box).
@@ -123,8 +120,7 @@ ids: `health_vial`, `health_pack`, `health_keg`, `armor_small`, `armor_big`,
   surfaces. The game's **Build All** does the real CSG.
 - Textures: brushes take a texture name you type (it must exist in the
   game, and its package should be open in UnrealEd's Texture Browser before
-  import). When the target game is installed, the panel warns about names
-  missing from its `Textures` folder and offers a close match. Pieces from the same game keep their texture names; pieces from
+  import). Pieces from the same game keep their texture names; pieces from
   another game get the editor default texture, because their textures are
   not in the target game's packages.
 - Meshes and map pieces become one semisolid brush each. Big pieces (over

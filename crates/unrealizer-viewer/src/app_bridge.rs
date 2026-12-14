@@ -292,6 +292,9 @@ impl ViewerApp {
                 object,
                 class,
                 archive_entry,
+                ue,
+                usmap,
+                aes_key,
             } => {
                 if self.has_dirty_text() {
                     return Some(BridgeResponse::err(
@@ -329,6 +332,17 @@ impl ViewerApp {
                         let t = Instant::now();
                         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                             || -> anyhow::Result<(LoadRequest, LoadedAsset)> {
+                                use unrealizer_core::assets::ue45::usmap;
+                                use unrealizer_core::package::ue_version;
+
+                                // These overrides live for the duration of this worker, including export lookup.
+                                let version = ue
+                                    .as_deref()
+                                    .map(str::parse)
+                                    .transpose()
+                                    .map_err(anyhow::Error::msg)?;
+                                ue_version::set_thread_override(version);
+                                usmap::set_thread_path(usmap.map(PathBuf::from));
                                 if !asset_path.exists() {
                                     anyhow::bail!("path does not exist: {}", asset_path.display());
                                 }
@@ -342,8 +356,11 @@ impl ViewerApp {
                                         object: None,
                                         archive_entry: Some(entry.to_string()),
                                     };
-                                    let loaded =
-                                        loaders::load_asset_from_archive(&asset_path, entry)?;
+                                    let loaded = loaders::load_asset_from_archive_with_key(
+                                        &asset_path,
+                                        entry,
+                                        aes_key.as_deref(),
+                                    )?;
                                     Ok((req, loaded))
                                 } else if let Some(obj_name) =
                                     object.as_deref().map(str::trim).filter(|s| !s.is_empty())

@@ -6,8 +6,9 @@ use crate::assets::common::export_class_name;
 use crate::assets::common::object_name;
 use crate::assets::ue2::material::Ue2PackageResolver;
 use crate::assets::{ue1, ue2, ue3};
-use crate::error::Result;
+use crate::error::{ParseError, Result};
 use crate::ir::closure::{CharacterClosure, CharacterSource, ClosureManifestEntry};
+use crate::ir::fidelity::{FidelityReport, FidelitySeverity};
 use crate::ir::material::{translate_legacy_to_pbr, IrMaterial};
 use crate::ir::{IrCharacter, IrTexture};
 use crate::package::{ObjectRef, Package};
@@ -24,7 +25,7 @@ pub fn load_ue2_closure(
     if pkg.header.is_early_ue3_proto() {
         return load_ue3_closure(source, pkg, data, mesh_name);
     }
-    let character = ue2::read_character_named(pkg, data, mesh_name)?;
+    let (character, animation) = ue2::read_character_mesh(pkg, data, mesh_name)?;
     let mut closure = CharacterClosure::new(source, character);
 
     closure.manifest.entries.push(ClosureManifestEntry {
@@ -35,23 +36,37 @@ pub fn load_ue2_closure(
         status: "resolved".into(),
     });
 
-    if !closure.character.animations.is_empty() {
-        closure.manifest.entries.push(ClosureManifestEntry {
-            source_name: closure
-                .character
-                .animations
-                .first()
-                .map(|a| a.name.clone())
-                .unwrap_or_else(|| "MeshAnimation".into()),
-            source_class: "MeshAnimation".into(),
-            required: true,
-            target_name: None,
-            status: "resolved".into(),
-        });
+    if let Some(export) = animation {
+        match ue2::parse_animations(pkg, export, data, &closure.character.skeleton) {
+            Ok(sequences) => {
+                if let Some(first) = sequences.first() {
+                    closure.manifest.entries.push(ClosureManifestEntry {
+                        source_name: first.name.clone(),
+                        source_class: "MeshAnimation".into(),
+                        required: true,
+                        target_name: None,
+                        status: "resolved".into(),
+                    });
+                }
+                closure.character.animations = sequences;
+            }
+            Err(ParseError::Uc2ExternalAnimation) => {
+                note_skipped_xpr_animation(&mut closure.report, &export.object_name);
+            }
+            Err(err) => return Err(err),
+        }
     }
 
     resolve_slot_textures(&mut closure, pkg, data, skin_packages);
     Ok(closure)
+}
+
+fn note_skipped_xpr_animation(report: &mut FidelityReport, name: &str) {
+    report.loss(
+        FidelitySeverity::Lossy,
+        "animation",
+        format!("Skipped {name}: animation keys are stored in an Xbox .xpr file"),
+    );
 }
 
 /// Fill slots left unresolved by [`load_ue2_closure`] by following their
@@ -77,7 +92,7 @@ pub fn resolve_ue2_slots_from_search(
         let mut search = crate::convert::map::PackageSearch::new(search_dirs.to_vec());
         let found = crate::convert::map::resolve_ue2_material_refs(pkg, data, &refs, &mut search);
         for (&i, resolved) in missing.iter().zip(found) {
-            let Some(mut res) = resolved else { continue };
+            let Some(res) = resolved else { continue };
             if res.diffuse.is_some() {
                 if closure.emissive_textures.len() <= i {
                     closure.emissive_textures.resize(i + 1, None);
@@ -85,10 +100,10 @@ pub fn resolve_ue2_slots_from_search(
                 if closure.reflections.len() <= i {
                     closure.reflections.resize(i + 1, None);
                 }
-                closure.emissive_textures[i] = res.emissive.take();
-                closure.reflections[i] = res.reflection.take();
+                closure.emissive_textures[i] = res.emissive.clone();
+                closure.reflections[i] = res.reflection.clone();
             }
-            let Some(texture) = res.diffuse.take().or(res.emissive.take()) else {
+            let Some(texture) = res.diffuse.or(res.emissive) else {
                 continue;
             };
             let slot = &closure.character.mesh.materials[i];
@@ -123,10 +138,17 @@ pub fn resolve_ue2_slots_from_search(
             if let Some((anim_pkg, anim_name)) = ext.split_once('.') {
                 let mut search = crate::convert::map::PackageSearch::new(search_dirs.to_vec());
                 if let Some((apkg, adata)) = search.get(anim_pkg) {
-                    if let Ok(seqs) =
-                        ue2::read_animation_set(apkg, adata, anim_name, &closure.character.skeleton)
-                    {
-                        closure.character.animations = seqs;
+                    match ue2::read_animation_set(
+                        apkg,
+                        adata,
+                        anim_name,
+                        &closure.character.skeleton,
+                    ) {
+                        Ok(sequences) => closure.character.animations = sequences,
+                        Err(ParseError::Uc2ExternalAnimation) => {
+                            note_skipped_xpr_animation(&mut closure.report, ext);
+                        }
+                        Err(_) => {}
                     }
                 }
             }
@@ -919,7 +941,7 @@ fn apply_eca_skins(
     let mut search = crate::convert::map::PackageSearch::new(search_dirs.to_vec());
     let loaded = search.take("PlayerSkins");
     let mut packages: Vec<(&Package, &[u8])> = extra_packages.to_vec();
-    packages.extend(loaded.iter().map(|a| (&a.0, a.1.as_slice())));
+    packages.extend(loaded.iter().map(|(p, d)| (p, d.as_slice())));
     let mut resolved = 0;
     for (i, name) in missing {
         let found = packages.iter().find_map(|(p, d)| {
@@ -1059,7 +1081,7 @@ fn finish_ue1_skins(
         loaded.extend(wanted.iter().filter_map(|name| search.take(name)));
     }
     let mut packages: Vec<(&Package, &[u8])> = extra_packages.to_vec();
-    packages.extend(loaded.iter().map(|l| (&l.0, l.1.as_slice())));
+    packages.extend(loaded.iter().map(|(p, d)| (p, d.as_slice())));
     resolve_slot_textures(closure, pkg, data, &packages);
 
     apply_script_skins(closure, pkg, data, &packages);
@@ -1080,12 +1102,11 @@ fn finish_ue1_skins(
                         .iter()
                         .any(|e| e.object_name.eq_ignore_ascii_case(&format!("{base}1")))
                 })
-                .map(|(p, d)| std::sync::Arc::new(((*p).clone(), d.to_vec())))
+                .map(|(p, d)| ((*p).clone(), d.to_vec()))
                 .or_else(|| search.take(skin_package));
-            if let Some(found) = found {
-                let (skin_pkg, skin_data) = &*found;
+            if let Some((skin_pkg, skin_data)) = found {
                 let class = skins.as_ref().map(|s| s.class.clone()).unwrap_or_default();
-                apply_default_skin(closure, skin_pkg, skin_data, base, &class);
+                apply_default_skin(closure, &skin_pkg, &skin_data, base, &class);
             }
         }
     }
@@ -2191,10 +2212,8 @@ fn attach_golem_static_meshes(
     use crate::ir::{IrInfluence, IrMeshMaterial, IrMeshSection, IrVertex};
 
     let mut search = PackageSearch::new(search_dirs.to_vec());
-    let mut usx_cache: std::collections::HashMap<
-        String,
-        Option<crate::convert::map::SharedPackage>,
-    > = std::collections::HashMap::new();
+    let mut usx_cache: std::collections::HashMap<String, Option<(Package, Vec<u8>)>> =
+        std::collections::HashMap::new();
 
     let is_dummy =
         closure.character.mesh.vertices.len() <= 3 && closure.character.mesh.indices.len() <= 3;
@@ -2238,7 +2257,7 @@ fn attach_golem_static_meshes(
             let loaded = search.take(pkg_name);
             usx_cache.insert(key.clone(), loaded);
         }
-        let Some(Some(usx)) = usx_cache.get(&key) else {
+        let Some(Some((ref usx_pkg, ref usx_data))) = usx_cache.get(&key) else {
             closure.manifest.entries.push(ClosureManifestEntry {
                 source_name: att.static_mesh_path.clone(),
                 source_class: "StaticMesh".into(),
@@ -2248,7 +2267,7 @@ fn attach_golem_static_meshes(
             });
             continue;
         };
-        let Ok(sm) = load_static_mesh(&usx.0, &usx.1, mesh_name, &mut search) else {
+        let Ok(sm) = load_static_mesh(usx_pkg, usx_data, mesh_name, &mut search) else {
             closure.manifest.entries.push(ClosureManifestEntry {
                 source_name: att.static_mesh_path.clone(),
                 source_class: "StaticMesh".into(),
@@ -2397,6 +2416,58 @@ fn attach_golem_static_meshes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uc2_closure_skips_external_xpr_keys_and_reports_the_loss() {
+        let fixture =
+            crate::package::fixtures::minimal_compact_package(128, false, "SkeletalMesh", "Weapon");
+        let mut pkg = Package::parse(&fixture).unwrap();
+        pkg.header.version = 151;
+        pkg.header.licensee_version = 1;
+
+        let mut animation_class = pkg.imports[0].clone();
+        animation_class.object_name = "MeshAnimation".into();
+        pkg.imports.push(animation_class);
+
+        let end_properties = [1, 0, 0, 0, 0];
+        let mut data = end_properties.to_vec();
+        data.extend([0; 40]); // Bounds and sphere.
+        data.extend(2_i32.to_le_bytes()); // ULodMesh version.
+        data.extend([0; 100]); // Empty mesh header and reference bones.
+        data.extend(2_i32.to_le_bytes()); // MeshAnimation export reference.
+        data.extend([0; 88]); // Empty LOD and base arrays, plus AuthKey.
+        let animation_offset = data.len();
+        data.extend(end_properties);
+        // Animation version, reference bone count, declared key bytes, external flag.
+        data.extend([0_i32, 0, 16, 1].into_iter().flat_map(i32::to_le_bytes));
+
+        pkg.exports[0].serial_size = animation_offset as i64;
+        let mut animation = pkg.exports[0].clone();
+        animation.class = ObjectRef::Import(1);
+        animation.object_name = "WeaponMoves".into();
+        animation.serial_offset = animation_offset as i64;
+        animation.serial_size = (data.len() - animation_offset) as i64;
+        pkg.exports.push(animation);
+
+        let source = CharacterSource::Ue2Package {
+            path: "Weapons.ukx".into(),
+            package_name: "Weapons".into(),
+            object_name: None,
+        };
+        let closure = load_ue2_closure(source.clone(), &pkg, &data, None, &[]).unwrap();
+        assert_eq!(closure.character.mesh.name, "Weapon");
+        assert!(closure.character.animations.is_empty());
+        assert_eq!(
+            closure.report.dropped,
+            ["Skipped WeaponMoves: animation keys are stored in an Xbox .xpr file"]
+        );
+
+        pkg.exports[1].serial_size -= 4; // Truncate the external flag.
+        assert!(matches!(
+            load_ue2_closure(source, &pkg, &data, None, &[]),
+            Err(ParseError::UnexpectedEof { .. })
+        ));
+    }
 
     #[test]
     fn numbered_skin_matches_cow_nali_and_warrior() {

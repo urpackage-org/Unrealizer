@@ -354,7 +354,7 @@ mod tests {
         assert_eq!(frames[0]["result"]["protocolVersion"], "2025-03-26");
         assert_eq!(frames[0]["result"]["serverInfo"]["name"], "unrealizer");
         assert_eq!(frames[1]["id"], 2);
-        assert_eq!(frames[2]["result"]["tools"].as_array().unwrap().len(), 34);
+        assert_eq!(frames[2]["result"]["tools"].as_array().unwrap().len(), 35);
         assert_eq!(
             frames[3]["result"]["resources"].as_array().unwrap().len(),
             5

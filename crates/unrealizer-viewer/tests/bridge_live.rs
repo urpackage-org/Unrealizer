@@ -128,6 +128,9 @@ fn live_viewer_bridge_controls_open_camera_view_and_materials() {
                 object: None,
                 class: None,
                 archive_entry: None,
+                ue: None,
+                usmap: None,
+                aes_key: None,
             },
             Duration::from_secs(10),
         )
@@ -233,6 +236,9 @@ fn live_viewer_bridge_controls_open_camera_view_and_materials() {
                 object: Some("MyMesh".into()),
                 class: Some("SkeletalMesh".into()),
                 archive_entry: None,
+                ue: None,
+                usmap: None,
+                aes_key: None,
             },
             Duration::from_secs(10),
         )

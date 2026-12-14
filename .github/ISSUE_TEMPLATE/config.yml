@@ -1,17 +1,11 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Idea or feature request
-    url: https://github.com/urpackage-org/Unrealizer/discussions/categories/ideas?discussions_q=category%3AIdeas+sort%3Atop
-    about: Post it in Discussions > Ideas, or upvote one that's already there. The most-voted ideas get looked at first.
-  - name: Question or game request
+  - name: Share a Character or Weapon Recipe
     url: https://github.com/urpackage-org/Unrealizer/discussions
-    about: Ask how something works or which games are supported.
-  - name: Share a character or weapon recipe
+    about: Post .recipe.json mixes, screenshots, and custom builds in Discussions.
+  - name: Questions, Game Requests, and Ideas
     url: https://github.com/urpackage-org/Unrealizer/discussions
-    about: Post .recipe.json mixes, screenshots and custom builds in Discussions.
+    about: Ask how something works or suggest a new game or feature.
   - name: Bug in a urPackage character pack (not Unrealizer)
     url: https://github.com/urpackage-org/mod-packs-issues/issues/new/choose
     about: UT2004 and UT3 character pack bugs go to the mod pack tracker. Known issues are listed at urpackage.net/known-issues.html.
-  - name: Security problem
-    url: https://github.com/urpackage-org/Unrealizer/security/advisories/new
-    about: Report it privately, not in a public issue.

@@ -130,15 +130,26 @@ impl UeVersion {
 }
 
 static DEFAULT: RwLock<Option<UeVersion>> = RwLock::new(None);
+thread_local! {
+    static THREAD_OVERRIDE: std::cell::Cell<Option<UeVersion>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets a version override for the current loader thread.
+pub fn set_thread_override(v: Option<UeVersion>) {
+    THREAD_OVERRIDE.set(v);
+}
 
 /// Sets the engine version assumed for unversioned packages.
 pub fn set_default(v: Option<UeVersion>) {
     *DEFAULT.write().unwrap_or_else(|e| e.into_inner()) = v;
 }
 
-/// The engine version assumed for unversioned packages: `set_default`,
-/// else `UNREALIZER_UE_VERSION`.
+/// The engine version assumed for unversioned packages, from the current
+/// thread, the configured default, or `UNREALIZER_UE_VERSION`.
 pub fn default_version() -> Option<UeVersion> {
+    if let Some(v) = THREAD_OVERRIDE.get() {
+        return Some(v);
+    }
     if let Some(v) = *DEFAULT.read().unwrap_or_else(|e| e.into_inner()) {
         return Some(v);
     }

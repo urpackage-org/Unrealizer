@@ -88,7 +88,7 @@ pub fn run(
             .with_context(|| format!("failed to write {}", dest.display()))?;
     }
     let report_path = output.join("mix-report.json");
-    super::write_json(
+    serde_json::to_writer_pretty(
         std::fs::File::create(&report_path)?,
         &serde_json::json!({ "recipe": recipe, "report": mixed.report }),
     )?;

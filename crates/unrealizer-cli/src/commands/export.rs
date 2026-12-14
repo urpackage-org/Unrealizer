@@ -2,29 +2,22 @@
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 use std::path::Path;
 
-use anyhow::{bail, Context};
+use anyhow::Context;
 use unrealizer_core::assets::{ue1, ue2, ue3};
 use unrealizer_core::export::gltf;
+use unrealizer_core::ir::IrCharacter;
 use unrealizer_core::package::{EngineGeneration, Package};
 
 /// Export a character (skeletal mesh + skeleton + animation) to glTF 2.0.
 pub fn run(package_path: &Path, output: &Path) -> anyhow::Result<()> {
-    let (package, raw) = Package::open(package_path)
-        .with_context(|| format!("failed to open {}", package_path.display()))?;
-
-    let character = match package.header.generation {
-        EngineGeneration::Ue1 => ue1::read_character(&package, &raw)
-            .with_context(|| format!("failed to read character from {}", package_path.display()))
-            .map_err(|e| super::explain_missing_asset(e, package_path))?,
-        EngineGeneration::Ue2 => ue2::read_character(&package, &raw)
-            .with_context(|| format!("failed to read character from {}", package_path.display()))
-            .map_err(|e| super::explain_missing_asset(e, package_path))?,
-        EngineGeneration::Ue3 => ue3::read_character(&package, &raw)
-            .with_context(|| format!("failed to read character from {}", package_path.display()))
-            .map_err(|e| super::explain_missing_asset(e, package_path))?,
-        other => {
-            bail!("character export for {other} is not implemented yet (Phase B targets UE1-UE3)")
-        }
+    let character = if super::ue45::using_game()
+        || package_path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("uasset"))
+    {
+        read_ue45_character(package_path)?
+    } else {
+        read_character(package_path)?
     };
 
     let bin_name = output
@@ -55,4 +48,27 @@ pub fn run(package_path: &Path, output: &Path) -> anyhow::Result<()> {
     );
     println!("  buffer: {}", bin_path.display());
     Ok(())
+}
+
+fn read_ue45_character(package_path: &Path) -> anyhow::Result<IrCharacter> {
+    let loaded = super::ue45::load(package_path)?;
+    let mesh = super::ue45::read_skeletal_mesh(&loaded)?;
+    let mut character = IrCharacter::new(mesh.name.clone());
+    character.skeleton = mesh.skeleton.clone();
+    character.mesh = mesh;
+    Ok(character)
+}
+
+fn read_character(package_path: &Path) -> anyhow::Result<IrCharacter> {
+    let (package, raw) = Package::open(package_path)
+        .with_context(|| format!("failed to open {}", package_path.display()))?;
+
+    match package.header.generation {
+        EngineGeneration::Ue1 => ue1::read_character(&package, &raw),
+        EngineGeneration::Ue2 => ue2::read_character(&package, &raw),
+        EngineGeneration::Ue3 => ue3::read_character(&package, &raw),
+        EngineGeneration::Ue4 | EngineGeneration::Ue5 => return read_ue45_character(package_path),
+    }
+    .with_context(|| format!("failed to read character from {}", package_path.display()))
+    .map_err(|e| super::explain_missing_asset(e, package_path))
 }

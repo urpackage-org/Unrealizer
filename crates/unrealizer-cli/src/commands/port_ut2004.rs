@@ -1,23 +1,32 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! `port-ut2004`: one-command mathematically calibrated character porting into
-//! UT2004 across UT99/UE1, UC1, UC2, Unreal II, and UT3, with optional built-in
-//! `ucc make` compile + `FMeshMaterial.TextureIndex` binary patching + post-compile
-//! binary verification.
+//! UT2004 across UE1–UE5 (UT99, UC1, UC2, Unreal II, UT3, UE4, UE5), with
+//! optional built-in `ucc make` compile + `FMeshMaterial.TextureIndex` binary
+//! patching + post-compile binary verification.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use serde::Serialize;
 
+use unrealizer_core::archive::umod::read_umod;
+use unrealizer_core::convert::character::load_ue45_closure_from_loaded;
 use unrealizer_core::games::ut2004::compile_package;
 use unrealizer_core::games::{default_steam_roots, detect_installs, Game, GameInstall};
+use unrealizer_core::ir::closure::{CharacterClosure, CharacterSource};
+use unrealizer_core::ir::IrCharacter;
+use unrealizer_core::package::ue_version::{default_version, set_thread_override, ue, UeVersion};
+use unrealizer_core::package::{EngineGeneration, Package};
 use unrealizer_core::ut2004_port::{
-    compare_compiled_to_ir, load_port_source, load_uc1_source, load_uc2_source,
-    load_unreal2_source, load_ut3_source_with_head, load_ut99_source, port_bundle_to_ut2004,
-    verify_package_against_install, CheckStatus, PortCalibrationSummary, PortOptions,
-    PortVerifyReport,
+    compare_compiled_to_ir, load_port_source, load_precision_closure,
+    load_precision_stock_baseline, load_uc1_source, load_uc2_source, load_unreal2_source,
+    load_ut3_source_with_head, load_ut99_source, port_bundle_to_ut2004, port_character_precision,
+    stage_precision_port_to_ut2004, verify_package_against_install, CheckStatus,
+    PortCalibrationSummary, PortOptions, PortVerifyReport, PrecisionPortConfig, PrecisionPortMode,
+    PrecisionSourceEngine, PrecisionStageSummary,
 };
 
 #[derive(Serialize)]
@@ -32,11 +41,13 @@ struct CompileSummary {
 }
 
 #[derive(Serialize)]
-struct PortCliJson<'a> {
+struct PortCliJson<'a, S: Serialize> {
     #[serde(flatten)]
-    summary: &'a PortCalibrationSummary,
+    summary: &'a S,
     #[serde(skip_serializing_if = "Option::is_none")]
     compile: Option<&'a CompileSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    export_glb: Option<&'a Path>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -53,6 +64,9 @@ pub fn run(
     anim_pkgs: &[PathBuf],
     ut2004: Option<&Path>,
     output: &Path,
+    precision: bool,
+    retarget_mode: Option<&str>,
+    export_glb: Option<&Path>,
     compile: bool,
     strict: bool,
     keep_source_grip: bool,
@@ -67,7 +81,42 @@ pub fn run(
     extra_paths.extend_from_slice(skins);
     extra_paths.extend_from_slice(anim_pkgs);
 
-    let bundle = match from.map(|s| s.to_ascii_lowercase()).as_deref() {
+    let from_lower_owned = from.map(|s| s.trim().to_ascii_lowercase());
+    let from_lower = from_lower_owned.as_deref();
+    let use_precision = should_use_precision(
+        source,
+        from_lower,
+        precision,
+        retarget_mode,
+        export_glb,
+        super::ue45::using_game(),
+    );
+
+    if use_precision {
+        return run_precision(
+            source,
+            from_lower,
+            package_in_umod,
+            asset,
+            head,
+            no_auto_head,
+            name,
+            skins,
+            team_skins,
+            &extra_paths,
+            ut2004_install.as_ref(),
+            ut2004_root.as_deref(),
+            output,
+            retarget_mode,
+            export_glb,
+            compile,
+            strict,
+            voice,
+            json,
+        );
+    }
+
+    let bundle = match from_lower {
         Some("ut99") | Some("ue1") => {
             load_ut99_source(source, asset, &extra_paths, ut2004_root.as_deref())?
         }
@@ -86,7 +135,7 @@ pub fn run(
         )?,
         Some(other) => {
             anyhow::bail!(
-                "unsupported --from `{other}` (supported: auto, ut99/ue1, uc1, uc2, unreal2/u2, ut3)"
+                "unsupported --from `{other}` (supported: auto, ut99/ue1, uc1, uc2, unreal2/u2, ut3, ue4, ue5)"
             )
         }
     };
@@ -108,19 +157,510 @@ pub fn run(
 
     let result = port_bundle_to_ut2004(bundle, &opts)?;
 
+    // When `--compile --strict` is set, validate pre-compile gates BEFORE touching
+    // the live UT2004 install directory or invoking `ucc make`.
+    let stage_root = resolve_stage_root(compile, ut2004_install.as_ref(), output)?;
+    let pre_compile_ok = !strict
+        || result
+            .summary
+            .verification
+            .as_ref()
+            .is_some_and(|v| !v.has_failures());
+    if compile && strict && !pre_compile_ok {
+        emit_legacy_output(json, &result.summary, result.files.len(), stage_root, None)?;
+        enforce_strict(strict, None, result.summary.verification.as_ref(), true)?;
+    }
+
     // Write staged UT2004 package sources (.psk, .psa, .tga, .uc, .upl, port_report.json).
-    let stage_root = if compile {
-        let Some(ref inst) = ut2004_install else {
+    write_staged_files(stage_root, &result.files)?;
+
+    let compile_summary = if compile {
+        let install = ut2004_install
+            .as_ref()
+            .expect("checked above when compile is true");
+        Some(run_compile_and_verify(
+            install,
+            &result.summary.package_name,
+            &result.character,
+        )?)
+    } else {
+        None
+    };
+
+    emit_legacy_output(
+        json,
+        &result.summary,
+        result.files.len(),
+        stage_root,
+        compile_summary.as_ref(),
+    )?;
+
+    enforce_strict(
+        strict,
+        compile_summary.as_ref(),
+        result.summary.verification.as_ref(),
+        true,
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_precision(
+    source: &Path,
+    from_lower: Option<&str>,
+    package_in_umod: Option<&str>,
+    asset: Option<&str>,
+    head: Option<&str>,
+    no_auto_head: bool,
+    name: Option<&str>,
+    skins: &[PathBuf],
+    team_skins: Option<&Path>,
+    extra_paths: &[PathBuf],
+    ut2004_install: Option<&GameInstall>,
+    ut2004_root: Option<&Path>,
+    output: &Path,
+    retarget_mode: Option<&str>,
+    export_glb: Option<&Path>,
+    compile: bool,
+    strict: bool,
+    voice: Option<&Path>,
+    json: bool,
+) -> anyhow::Result<()> {
+    let mode = match retarget_mode {
+        Some(raw) => PrecisionPortMode::parse(raw).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unsupported --retarget-mode `{raw}` (supported: auto, rebind/b1/rebind-to-target, preserve/b2/preserve-source-rig)"
+            )
+        })?,
+        None => PrecisionPortMode::Auto,
+    };
+
+    let (mut engine, probe_ue4) = match from_lower {
+        Some(f) if f != "auto" => {
+            let eng = PrecisionSourceEngine::parse(f).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unsupported --from `{f}` (supported: auto, ut99/ue1, uc1, uc2, unreal2/u2, ut3, ue4, ue5)"
+                )
+            })?;
+            (eng, false)
+        }
+        _ => detect_precision_engine(source)?,
+    };
+
+    let Some(root) = ut2004_root else {
+        anyhow::bail!(
+            "precision character porting requires a UT2004 install for stock calibration (pass --ut2004 <dir> or install UT2004)"
+        );
+    };
+
+    let mut team_paths = team_search_paths(source, skins);
+    team_paths.splice(0..0, team_skins.map(Path::to_path_buf));
+
+    let mut load_extras = extra_paths.to_vec();
+    if engine == PrecisionSourceEngine::Ue3 {
+        for p in &team_paths {
+            if p != source && p.is_file() && !load_extras.contains(p) {
+                load_extras.push(p.clone());
+            }
+        }
+    }
+
+    let source_closure = if super::ue45::using_game()
+        && matches!(
+            engine,
+            PrecisionSourceEngine::Ue4 | PrecisionSourceEngine::Ue5
+        ) {
+        load_precision_from_game_archive(source, asset, &mut engine, probe_ue4)?
+    } else {
+        match load_precision_closure(
+            engine,
+            source,
+            package_in_umod,
+            asset,
+            head,
+            no_auto_head,
+            &load_extras,
+        ) {
+            Ok(closure) => closure,
+            Err(ue5_err) if probe_ue4 && engine == PrecisionSourceEngine::Ue5 => {
+                match load_precision_closure(
+                    PrecisionSourceEngine::Ue4,
+                    source,
+                    package_in_umod,
+                    asset,
+                    head,
+                    no_auto_head,
+                    &load_extras,
+                ) {
+                    Ok(closure) => {
+                        engine = PrecisionSourceEngine::Ue4;
+                        closure
+                    }
+                    Err(ue4_err) => {
+                        anyhow::bail!(
+                            "{}: failed to load as UE5 ({ue5_err}) or UE4 ({ue4_err})",
+                            source.display()
+                        );
+                    }
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+    };
+
+    let char_name = name
+        .map(String::from)
+        .unwrap_or_else(|| source_closure.character.name.clone());
+    let (stock_label, stock_char) =
+        load_precision_stock_baseline(root, &source_closure.character, Some(&char_name))?;
+
+    let config = PrecisionPortConfig {
+        mode,
+        export_glb_path: export_glb.map(Path::to_path_buf),
+        ..PrecisionPortConfig::default()
+    };
+    let ported = port_character_precision(&source_closure.character, engine, &stock_char, &config)?;
+
+    let mut staged = stage_precision_port_to_ut2004(
+        ported,
+        Some(&source_closure),
+        &char_name,
+        Some(root),
+        Some(&stock_label),
+        Some(&stock_char),
+        &team_paths,
+    )?;
+    if voice.is_some() {
+        staged.summary.notes.push(
+            "precision mode ignores --voice (custom voice packs are only wired on the legacy path)"
+                .into(),
+        );
+        if let Ok(bytes) = serde_json::to_vec_pretty(&staged.summary) {
+            staged
+                .files
+                .insert(PathBuf::from("port_report.json"), bytes);
+        }
+    }
+
+    let stage_root = resolve_stage_root(compile, ut2004_install, output)?;
+    let pre_compile_ok = !strict
+        || (staged.summary.precision_report.passed
+            && staged
+                .summary
+                .verification
+                .as_ref()
+                .is_some_and(|v| !v.has_failures()));
+    if compile && strict && !pre_compile_ok {
+        emit_precision_output(
+            json,
+            &staged.summary,
+            staged.files.len(),
+            stage_root,
+            export_glb,
+            None,
+        )?;
+        eprintln!(
+            "  --strict: pre-compile math/stock verification failed; aborting before writing/compiling into UT2004"
+        );
+        enforce_strict(
+            strict,
+            None,
+            staged.summary.verification.as_ref(),
+            staged.summary.precision_report.passed,
+        )?;
+    }
+
+    write_staged_files(stage_root, &staged.files)?;
+
+    let compile_summary = if compile {
+        let install = ut2004_install.expect("checked above when compile is true");
+        Some(run_compile_and_verify(
+            install,
+            &staged.summary.package_name,
+            &staged.character,
+        )?)
+    } else {
+        None
+    };
+
+    emit_precision_output(
+        json,
+        &staged.summary,
+        staged.files.len(),
+        stage_root,
+        export_glb,
+        compile_summary.as_ref(),
+    )?;
+
+    enforce_strict(
+        strict,
+        compile_summary.as_ref(),
+        staged.summary.verification.as_ref(),
+        staged.summary.precision_report.passed,
+    )?;
+    Ok(())
+}
+
+const LEGACY_PACKAGE_EXTS: &[&str] = &[
+    "u", "ukx", "usx", "gem", "upk", "xxx", "umd", "umod", "ut4mod",
+];
+
+fn source_ext_lower(source: &Path) -> String {
+    source
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn should_use_precision(
+    source: &Path,
+    from_lower: Option<&str>,
+    precision: bool,
+    retarget_mode: Option<&str>,
+    export_glb: Option<&Path>,
+    using_game: bool,
+) -> bool {
+    if precision
+        || retarget_mode.is_some()
+        || export_glb.is_some()
+        || matches!(from_lower, Some("ue4") | Some("ue5"))
+    {
+        return true;
+    }
+    if !matches!(from_lower, None | Some("auto")) {
+        return false;
+    }
+    let ext = source_ext_lower(source);
+    if ext == "uasset" {
+        return true;
+    }
+    if LEGACY_PACKAGE_EXTS.contains(&ext.as_str()) {
+        return false;
+    }
+    using_game
+}
+
+struct ThreadUeVersionGuard;
+
+impl ThreadUeVersionGuard {
+    fn set(ver: UeVersion) -> Self {
+        set_thread_override(Some(ver));
+        Self
+    }
+}
+
+impl Drop for ThreadUeVersionGuard {
+    fn drop(&mut self) {
+        set_thread_override(None);
+    }
+}
+
+fn is_valid_loaded_character(ch: &IrCharacter) -> bool {
+    !ch.mesh.vertices.is_empty()
+        && !ch.skeleton.bones.is_empty()
+        && ch
+            .mesh
+            .vertices
+            .iter()
+            .all(|v| v.position.iter().all(|x| x.is_finite()))
+}
+
+fn load_precision_from_game_archive_once(
+    source: &Path,
+    asset: Option<&str>,
+) -> anyhow::Result<CharacterClosure> {
+    let loaded = super::ue45::load(source)?;
+    let pkg_stem = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Character")
+        .to_string();
+    let char_src = CharacterSource::Ue45Package {
+        path: loaded.path.clone(),
+        package_name: pkg_stem,
+        object_name: asset.map(String::from),
+    };
+    let mut closure = load_ue45_closure_from_loaded(char_src, &loaded, asset, |pkg_path| {
+        super::ue45::load_relative(pkg_path, None).map_err(|e| {
+            unrealizer_core::error::ParseError::InvalidData {
+                offset: 0,
+                message: e.to_string(),
+            }
+        })
+    })?;
+    closure.character.sync_mesh_skeleton();
+    Ok(closure)
+}
+
+fn load_precision_from_game_archive(
+    source: &Path,
+    asset: Option<&str>,
+    engine: &mut PrecisionSourceEngine,
+    probe_ue4: bool,
+) -> anyhow::Result<CharacterClosure> {
+    let initial_err = match load_precision_from_game_archive_once(source, asset) {
+        Ok(closure) if is_valid_loaded_character(&closure.character) => return Ok(closure),
+        Ok(closure) => anyhow::anyhow!(
+            "{}: loaded character has invalid geometry/skeleton (verts={}, bones={})",
+            source.display(),
+            closure.character.mesh.vertices.len(),
+            closure.character.skeleton.bones.len()
+        ),
+        Err(err) => err,
+    };
+
+    if default_version().is_some() {
+        return Err(initial_err);
+    }
+
+    let ue4_fallbacks = [
+        (ue(4, 18), PrecisionSourceEngine::Ue4),
+        (ue(4, 27), PrecisionSourceEngine::Ue4),
+        (ue(4, 25), PrecisionSourceEngine::Ue4),
+        (ue(4, 22), PrecisionSourceEngine::Ue4),
+        (ue(4, 15), PrecisionSourceEngine::Ue4),
+    ];
+    let ue5_fallbacks = [
+        (ue(5, 1), PrecisionSourceEngine::Ue5),
+        (ue(5, 3), PrecisionSourceEngine::Ue5),
+        (ue(5, 4), PrecisionSourceEngine::Ue5),
+        (ue(5, 7), PrecisionSourceEngine::Ue5),
+    ];
+    let mut fallbacks: Vec<(UeVersion, PrecisionSourceEngine)> = Vec::new();
+    match *engine {
+        PrecisionSourceEngine::Ue4 => fallbacks.extend_from_slice(&ue4_fallbacks),
+        PrecisionSourceEngine::Ue5 => {
+            fallbacks.extend_from_slice(&ue5_fallbacks);
+            if probe_ue4 {
+                fallbacks.extend_from_slice(&ue4_fallbacks);
+            }
+        }
+        _ => {}
+    }
+    let mut tried = Vec::with_capacity(fallbacks.len());
+    for (ver, target_engine) in fallbacks {
+        tried.push(ver.to_string());
+        let _guard = ThreadUeVersionGuard::set(ver);
+        if let Ok(closure) = load_precision_from_game_archive_once(source, asset) {
+            if is_valid_loaded_character(&closure.character) {
+                *engine = target_engine;
+                return Ok(closure);
+            }
+        }
+    }
+
+    anyhow::bail!(
+        "{}: failed to load archive character (tried fallback versions [{}]): {initial_err}",
+        source.display(),
+        tried.join(", ")
+    );
+}
+
+fn detect_precision_engine(source: &Path) -> anyhow::Result<(PrecisionSourceEngine, bool)> {
+    detect_precision_engine_inner(source, super::ue45::using_game())
+}
+
+fn detect_precision_engine_inner(
+    source: &Path,
+    using_game: bool,
+) -> anyhow::Result<(PrecisionSourceEngine, bool)> {
+    let ext = source_ext_lower(source);
+    // Check explicit UE1-UE3 extensions before `--game` archive heuristics.
+    if ext == "gem" {
+        return Ok((PrecisionSourceEngine::Ue2, false));
+    }
+    if ext == "upk" || ext == "xxx" {
+        return Ok((PrecisionSourceEngine::Ue3, false));
+    }
+    if ext == "umd" || ext == "umod" || ext == "ut4mod" {
+        if let Ok(umod_bytes) = std::fs::read(source) {
+            if let Ok(archive) = read_umod(&umod_bytes) {
+                for entry in &archive.entries {
+                    let lower = entry.name.to_ascii_lowercase();
+                    if !(lower.ends_with(".u") || lower.ends_with(".ukx")) {
+                        continue;
+                    }
+                    let start = entry.offset as usize;
+                    let end = start.saturating_add(entry.size as usize);
+                    if let Some(slice) = umod_bytes.get(start..end) {
+                        if let Ok(pkg) = Package::parse(slice) {
+                            if pkg.header.generation == EngineGeneration::Ue1 {
+                                return Ok((PrecisionSourceEngine::Ue1, false));
+                            }
+                            return Ok((PrecisionSourceEngine::Ue2, false));
+                        }
+                    }
+                }
+            }
+        }
+        return Ok((PrecisionSourceEngine::Ue2, false));
+    }
+    if !matches!(ext.as_str(), "u" | "ukx" | "usx") && (ext == "uasset" || using_game) {
+        if let Some(ver) = default_version() {
+            let eng = if ver.major <= 4 {
+                PrecisionSourceEngine::Ue4
+            } else {
+                PrecisionSourceEngine::Ue5
+            };
+            return Ok((eng, false));
+        }
+        if ext == "uasset" {
+            if let Ok((pkg, _)) = Package::open(source) {
+                if pkg.header.version != 0 {
+                    return match pkg.header.generation {
+                        EngineGeneration::Ue4 => Ok((PrecisionSourceEngine::Ue4, true)),
+                        EngineGeneration::Ue5 => Ok((PrecisionSourceEngine::Ue5, true)),
+                        _ => Ok((PrecisionSourceEngine::Ue5, true)),
+                    };
+                }
+            }
+        }
+        return Ok((PrecisionSourceEngine::Ue5, true));
+    }
+    let raw = std::fs::read(source)
+        .with_context(|| format!("reading source package {}", source.display()))?;
+    let data = Package::decompress_if_compressed(raw)?;
+    let pkg = Package::parse(&data)?;
+    if pkg.header.is_early_ue3_proto() || pkg.header.generation == EngineGeneration::Ue3 {
+        return Ok((PrecisionSourceEngine::Ue3, false));
+    }
+    match pkg.header.generation {
+        EngineGeneration::Ue1 => Ok((PrecisionSourceEngine::Ue1, false)),
+        EngineGeneration::Ue2 => Ok((PrecisionSourceEngine::Ue2, false)),
+        EngineGeneration::Ue3 => Ok((PrecisionSourceEngine::Ue3, false)),
+        EngineGeneration::Ue4 => Ok((PrecisionSourceEngine::Ue4, false)),
+        EngineGeneration::Ue5 => Ok((PrecisionSourceEngine::Ue5, false)),
+    }
+}
+
+fn resolve_stage_root<'a>(
+    compile: bool,
+    ut2004_install: Option<&'a GameInstall>,
+    output: &'a Path,
+) -> anyhow::Result<&'a Path> {
+    if compile {
+        let Some(inst) = ut2004_install else {
             anyhow::bail!("--compile requires a UT2004 install (pass --ut2004 <dir>)");
         };
-        &inst.root
+        Ok(&inst.root)
     } else {
-        output
-    };
+        Ok(output)
+    }
+}
+
+fn write_staged_files(stage_root: &Path, files: &HashMap<PathBuf, Vec<u8>>) -> anyhow::Result<()> {
     std::fs::create_dir_all(stage_root)
         .with_context(|| format!("creating output dir {}", stage_root.display()))?;
     let stage_real = stage_root.canonicalize()?;
-    for (rel, bytes) in &result.files {
+    for (rel, bytes) in files {
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            anyhow::bail!("refusing unsafe staged relative path `{}`", rel.display());
+        }
         let dest = stage_root.join(rel);
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
@@ -134,142 +674,243 @@ pub fn run(
                 );
             }
         }
+        if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!("refusing to write through symlink {}", dest.display());
+            }
+        }
         std::fs::write(&dest, bytes).with_context(|| format!("writing {}", dest.display()))?;
     }
+    Ok(())
+}
 
-    // Optional built-in compile via `ucc make` + FMeshMaterial.TextureIndex binary
-    // patch + post-compile binary verification.
-    let compile_summary = if compile {
-        let install = ut2004_install
-            .as_ref()
-            .expect("checked above when compile is true");
-        if !install.root.join("System").is_dir() {
-            anyhow::bail!(
-                "--compile target does not look like a UT2004 install (missing System/ folder): {}",
-                install.root.display()
-            );
-        }
-        let outcome = compile_package(install, &result.summary.package_name)?;
-        let (post_verify, post_verify_err) = if outcome.success && outcome.output.is_file() {
-            let mesh_name = format!("{}Mesh", result.summary.package_name);
-            match verify_package_against_install(
-                &outcome.output,
-                Some(&mesh_name),
-                None,
-                &install.root,
-                &[],
-            ) {
-                Ok(mut rep) => {
-                    match compare_compiled_to_ir(
-                        &outcome.output,
-                        Some(&mesh_name),
-                        &install.root,
-                        &result.character,
-                    ) {
-                        Ok(item) => rep.checks.push(item),
-                        Err(e) => eprintln!("compiled read-back skipped: {e}"),
+fn run_compile_and_verify(
+    install: &GameInstall,
+    package_name: &str,
+    character: &IrCharacter,
+) -> anyhow::Result<CompileSummary> {
+    if !install.root.join("System").is_dir() {
+        anyhow::bail!(
+            "--compile target does not look like a UT2004 install (missing System/ folder): {}",
+            install.root.display()
+        );
+    }
+    let outcome = compile_package(install, package_name)?;
+    let (post_verify, post_verify_err) = if outcome.success && outcome.output.is_file() {
+        let mesh_name = format!("{package_name}Mesh");
+        match verify_package_against_install(
+            &outcome.output,
+            Some(&mesh_name),
+            None,
+            &install.root,
+            &[],
+        ) {
+            Ok(mut rep) => {
+                let mut readback_err = None;
+                match compare_compiled_to_ir(
+                    &outcome.output,
+                    Some(&mesh_name),
+                    &install.root,
+                    character,
+                ) {
+                    Ok(item) => rep.checks.push(item),
+                    Err(e) => {
+                        readback_err = Some(format!("compiled read-back failed: {e}"));
                     }
-                    (Some(rep), None)
                 }
-                Err(e) => (None, Some(e.to_string())),
+                (Some(rep), readback_err)
             }
-        } else {
-            (None, None)
-        };
-        Some(CompileSummary {
-            command: outcome.command,
-            output: outcome.output,
-            success: outcome.success,
-            patched_meshes: outcome.patched_meshes,
-            post_compile_verification: post_verify,
-            post_compile_verification_error: post_verify_err,
-        })
+            Err(e) => (None, Some(e.to_string())),
+        }
     } else {
-        None
+        (None, None)
     };
+    Ok(CompileSummary {
+        command: outcome.command,
+        output: outcome.output,
+        success: outcome.success,
+        patched_meshes: outcome.patched_meshes,
+        post_compile_verification: post_verify,
+        post_compile_verification_error: post_verify_err,
+    })
+}
 
+fn emit_legacy_output(
+    json: bool,
+    s: &PortCalibrationSummary,
+    file_count: usize,
+    stage_root: &Path,
+    compile_summary: Option<&CompileSummary>,
+) -> anyhow::Result<()> {
     if json {
         let payload = PortCliJson {
-            summary: &result.summary,
-            compile: compile_summary.as_ref(),
+            summary: s,
+            compile: compile_summary,
+            export_glb: None,
+        };
+        serde_json::to_writer_pretty(std::io::stdout(), &payload)?;
+        std::io::stdout().write_all(b"\n")?;
+        return Ok(());
+    }
+    println!(
+        "Ported {} ({:?}) -> {} ({file_count} files written to {})",
+        s.display_name,
+        s.source_game,
+        s.package_name,
+        stage_root.display()
+    );
+    println!(
+        "  scale/floor  source {:.2} UU -> target {:.2} UU (scale {:.4}, floor {:.2} UU)",
+        s.scale_floor.source_height,
+        s.scale_floor.target_height,
+        s.scale_floor.scale_factor,
+        s.scale_floor.measured_floor_z
+    );
+    if let Some(q) = &s.quat_audit {
+        println!(
+            "  quaternions  {} sequences, {} sign flips fixed ({} non-unit normalized)",
+            q.sequences_checked, q.flips_fixed, q.non_unit_fixed
+        );
+    }
+    if s.grounded_clips_shifted > 0 {
+        println!(
+            "  grounding    {} grounded clip(s) anchored (max shift {:.2} UU)",
+            s.grounded_clips_shifted, s.max_clip_floor_shift_uu
+        );
+    }
+    for note in &s.notes {
+        println!("  note         {note}");
+    }
+    if let Some(ver) = &s.verification {
+        print_verify_block("verify", ver);
+    }
+    if let Some(c) = compile_summary {
+        print_compile_summary(c);
+    }
+    Ok(())
+}
+
+fn emit_precision_output(
+    json: bool,
+    summary: &PrecisionStageSummary,
+    file_count: usize,
+    stage_root: &Path,
+    export_glb: Option<&Path>,
+    compile_summary: Option<&CompileSummary>,
+) -> anyhow::Result<()> {
+    if json {
+        let payload = PortCliJson {
+            summary,
+            compile: compile_summary,
+            export_glb,
         };
         serde_json::to_writer_pretty(std::io::stdout(), &payload)?;
         std::io::stdout().write_all(b"\n")?;
     } else {
-        let s = &result.summary;
-        println!(
-            "Ported {} ({:?}) -> {} ({} files written to {})",
-            s.display_name,
-            s.source_game,
-            s.package_name,
-            result.files.len(),
-            stage_root.display()
-        );
-        println!(
-            "  scale/floor  source {:.2} UU -> target {:.2} UU (scale {:.4}, floor {:.2} UU)",
-            s.scale_floor.source_height,
-            s.scale_floor.target_height,
-            s.scale_floor.scale_factor,
-            s.scale_floor.measured_floor_z
-        );
-        if let Some(q) = &s.quat_audit {
-            println!(
-                "  quaternions  {} sequences, {} sign flips fixed ({} non-unit normalized)",
-                q.sequences_checked, q.flips_fixed, q.non_unit_fixed
-            );
-        }
-        if s.grounded_clips_shifted > 0 {
-            println!(
-                "  grounding    {} grounded clip(s) anchored (max shift {:.2} UU)",
-                s.grounded_clips_shifted, s.max_clip_floor_shift_uu
-            );
-        }
-        for note in &s.notes {
-            println!("  note         {note}");
-        }
-        if let Some(ver) = &s.verification {
-            print_verify_block("verify", ver);
-        }
-        if let Some(ref c) = compile_summary {
-            println!(
-                "  compile      {} -> {} (patched {} mesh material table(s))",
-                if c.success { "OK" } else { "FAILED" },
-                c.output.display(),
-                c.patched_meshes
-            );
-            if let Some(ref pv) = c.post_compile_verification {
-                print_verify_block("binary verify", pv);
-            } else if let Some(ref err) = c.post_compile_verification_error {
-                println!("  binary verify FAILED to run: {err}");
-            }
-        }
-    }
-
-    if strict {
-        if let Some(ref c) = compile_summary {
-            if !c.success {
-                std::process::exit(1);
-            }
-            match c.post_compile_verification.as_ref() {
-                None => anyhow::bail!(
-                    "--strict: post-compile binary verification did not complete: {}",
-                    c.post_compile_verification_error
-                        .as_deref()
-                        .unwrap_or("compiled package missing")
-                ),
-                Some(pv) if pv.has_failures() => std::process::exit(1),
-                Some(_) => {}
-            }
-        }
-        match result.summary.verification.as_ref() {
-            None => anyhow::bail!(
-                "--strict requires a UT2004 install for mathematical verification (pass --ut2004 <dir>)"
-            ),
-            Some(v) if v.has_failures() => std::process::exit(1),
-            Some(_) => {}
+        print_precision_summary(summary, file_count, stage_root, export_glb);
+        if let Some(c) = compile_summary {
+            print_compile_summary(c);
         }
     }
     Ok(())
+}
+
+fn print_precision_summary(
+    s: &PrecisionStageSummary,
+    file_count: usize,
+    stage_root: &Path,
+    export_glb: Option<&Path>,
+) {
+    println!(
+        "Ported {} ({}, {}) -> {} ({file_count} files written to {})",
+        s.display_name,
+        s.engine,
+        s.mode_used,
+        s.package_name,
+        stage_root.display()
+    );
+    println!(
+        "  calibration  scale {:.4}, folded {} bone(s), {} clip(s), weapon_grip={}",
+        s.scale_applied, s.folded_bones, s.retargeted_clips, s.weapon_grip_solved
+    );
+    let r = &s.precision_report;
+    let bdot = r
+        .barrel_dot
+        .map_or_else(|| "none".into(), |d| format!("{d:.4}"));
+    println!(
+        "  precision    passed={} bind_flips={} anim_p99={:.3} seam_tear={:.6} xlimb={} qflips={} loop_seam={:.2}deg barrel_dot={bdot}",
+        r.passed,
+        r.bind_flip_count,
+        r.anim_p99_edge_stretch,
+        r.seam_tear_max_uu,
+        r.cross_limb_violations,
+        r.quat_flips,
+        r.max_loop_seam_deg
+    );
+    if let Some(glb) = export_glb {
+        println!("  glb          {}", glb.display());
+    }
+    for note in &s.notes {
+        println!("  note         {note}");
+    }
+    if let Some(ver) = &s.verification {
+        print_verify_block("verify", ver);
+    }
+}
+
+fn print_compile_summary(c: &CompileSummary) {
+    println!(
+        "  compile      {} -> {} (patched {} mesh material table(s))",
+        if c.success { "OK" } else { "FAILED" },
+        c.output.display(),
+        c.patched_meshes
+    );
+    if let Some(ref pv) = c.post_compile_verification {
+        print_verify_block("binary verify", pv);
+    }
+    if let Some(ref err) = c.post_compile_verification_error {
+        println!("  binary verify FAILED to run: {err}");
+    }
+}
+
+fn enforce_strict(
+    strict: bool,
+    compile_summary: Option<&CompileSummary>,
+    verification: Option<&PortVerifyReport>,
+    precision_passed: bool,
+) -> anyhow::Result<()> {
+    if !strict {
+        return Ok(());
+    }
+    if let Some(c) = compile_summary {
+        if !c.success {
+            anyhow::bail!("--strict: ucc make failed for {}", c.output.display());
+        }
+        if let Some(ref err) = c.post_compile_verification_error {
+            anyhow::bail!("--strict: post-compile binary verification failed: {err}");
+        }
+        match c.post_compile_verification.as_ref() {
+            None => anyhow::bail!(
+                "--strict: post-compile binary verification did not complete (compiled package missing)"
+            ),
+            Some(pv) if pv.has_failures() => {
+                anyhow::bail!("--strict: post-compile binary verification reported failures");
+            }
+            Some(_) => {}
+        }
+    }
+    if !precision_passed {
+        anyhow::bail!("--strict: precision mathematical verification gate did not pass");
+    }
+    match verification {
+        None => anyhow::bail!(
+            "--strict requires a UT2004 install for mathematical verification (pass --ut2004 <dir>)"
+        ),
+        Some(v) if v.has_failures() => {
+            anyhow::bail!("--strict: stock UT2004 verification reported failures");
+        }
+        Some(_) => Ok(()),
+    }
 }
 
 /// Packages that may hold team skins: the source, the `--skins` packages, and
@@ -343,4 +984,123 @@ fn resolve_ut2004_install_optional(explicit: Option<&Path>) -> anyhow::Result<Op
         .unwrap_or_default();
     let installs = detect_installs(&default_steam_roots(&home), &[]);
     Ok(installs.into_iter().find(|i| i.game == Game::Ut2004))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routing_prefers_explicit_ue1_to_ue3_extensions_over_using_game() {
+        for ext in [
+            "u", "ukx", "usx", "gem", "upk", "xxx", "umd", "umod", "ut4mod",
+        ] {
+            let p = PathBuf::from(format!("Char.{ext}"));
+            assert!(
+                !should_use_precision(&p, None, false, None, None, true),
+                "{ext} must stay legacy when --game is active"
+            );
+            assert!(
+                !should_use_precision(&p, Some("auto"), false, None, None, true),
+                "{ext} with --from auto must stay legacy when --game is active"
+            );
+        }
+        assert!(should_use_precision(
+            Path::new("Char.uasset"),
+            None,
+            false,
+            None,
+            None,
+            false
+        ));
+        assert!(should_use_precision(
+            Path::new("Content/Chars/Hero"),
+            None,
+            false,
+            None,
+            None,
+            true
+        ));
+        assert!(should_use_precision(
+            Path::new("pakchunk0.pak"),
+            Some("auto"),
+            false,
+            None,
+            None,
+            true
+        ));
+        assert!(should_use_precision(
+            Path::new("Char.upk"),
+            Some("ut3"),
+            true,
+            None,
+            None,
+            true
+        ));
+    }
+
+    #[test]
+    fn detect_precision_engine_checks_legacy_extensions_before_using_game() {
+        assert_eq!(
+            detect_precision_engine_inner(Path::new("Bot.gem"), true).unwrap(),
+            (PrecisionSourceEngine::Ue2, false)
+        );
+        assert_eq!(
+            detect_precision_engine_inner(Path::new("CH_Krall.upk"), true).unwrap(),
+            (PrecisionSourceEngine::Ue3, false)
+        );
+        assert_eq!(
+            detect_precision_engine_inner(Path::new("Char.xxx"), true).unwrap(),
+            (PrecisionSourceEngine::Ue3, false)
+        );
+    }
+
+    #[test]
+    fn enforce_strict_fails_on_readback_error() {
+        let cs = CompileSummary {
+            command: "ucc make".into(),
+            output: PathBuf::from("System/Test.ukx"),
+            success: true,
+            patched_meshes: 0,
+            post_compile_verification: Some(PortVerifyReport {
+                subject: "Test".into(),
+                stock_reference: "HumanMaleA.MercMaleD".into(),
+                overall: CheckStatus::Pass,
+                checks: Vec::new(),
+            }),
+            post_compile_verification_error: Some("compiled read-back failed: bad".into()),
+        };
+        let ver = PortVerifyReport {
+            subject: "Test".into(),
+            stock_reference: "HumanMaleA.MercMaleD".into(),
+            overall: CheckStatus::Pass,
+            checks: Vec::new(),
+        };
+        let err = enforce_strict(true, Some(&cs), Some(&ver), true).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("post-compile binary verification failed"),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_staged_files_rejects_leaf_symlink() {
+        let tmp =
+            std::env::temp_dir().join(format!("unrealizer-port-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let stage = tmp.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let target = tmp.join("sensitive.txt");
+        std::fs::write(&target, b"keep-me").unwrap();
+        std::os::unix::fs::symlink(&target, stage.join("port_report.json")).unwrap();
+
+        let mut files = HashMap::new();
+        files.insert(PathBuf::from("port_report.json"), b"overwrite".to_vec());
+        let err = write_staged_files(&stage, &files).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep-me");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

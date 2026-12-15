@@ -425,7 +425,13 @@ pub fn verify_character_against_stock(
 }
 
 const PELVIS_NAMES: &[&str] = &["Bip01 Pelvis", "b_Hips", "pelvis", "Bip01"];
-const WEAPON_NAMES: &[&str] = &["Bone_weapon", "b_RightWeapon", "weaponbone", "weapon"];
+const WEAPON_NAMES: &[&str] = &[
+    "ut_righthand",
+    "Bone_weapon",
+    "b_RightWeapon",
+    "weaponbone",
+    "weapon",
+];
 
 /// Classify a bone name into `(part, side)` across common rig naming schemes
 /// (3ds Max Biped `Bip01 R Hand`, UT3 `b_RightHand`, UC2 `nf_b_hand_R` /
@@ -668,11 +674,14 @@ fn check_weapon_grip(
     let rhand_frac = len(sub(s_rel, r_rel));
 
     let same_family = same_rig_family(subject_rig, stock_rig);
-    let barrel_dot = if same_family {
-        match (
-            subject_rig.bone_any(WEAPON_NAMES),
-            stock_rig.bone_any(WEAPON_NAMES),
-        ) {
+    let subj_weapon = subject_rig.bone_any(WEAPON_NAMES);
+    let has_ut_righthand = subj_weapon.is_some_and(|sw| {
+        subject_rig.mesh.skeleton.bones[sw]
+            .name
+            .eq_ignore_ascii_case("ut_righthand")
+    });
+    let barrel_dot = if same_family || has_ut_righthand {
+        match (subj_weapon, stock_rig.bone_any(WEAPON_NAMES)) {
             (Some(sw), Some(rw)) => {
                 let sf = qrot(subject_rig.bone_rot_pawn(&sg, sw), [1.0, 0.0, 0.0]);
                 let rf = qrot(stock_rig.bone_rot_pawn(&rg, rw), [1.0, 0.0, 0.0]);
@@ -1581,5 +1590,98 @@ mod tests {
         let (v, count) = measure_planted_run_speed(&rig, &seq).expect("speed");
         assert!(count > 0);
         assert!((v - 440.0).abs() < 1.0, "speed {v}");
+    }
+
+    #[test]
+    fn non_biped_ut_righthand_reports_barrel_dot() {
+        let mut stock = IrSkeletalMesh::new("StockRef");
+        stock.skeleton.bones.push(IrBone {
+            name: "Bip01 Pelvis".into(),
+            parent: -1,
+            bind_translation: [0.0, 0.0, 48.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        stock.skeleton.bones.push(IrBone {
+            name: "Bip01 R Hand".into(),
+            parent: 0,
+            bind_translation: [15.0, 10.0, 5.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        stock.skeleton.bones.push(IrBone {
+            name: "Bone_weapon".into(),
+            parent: 1,
+            bind_translation: [5.0, 0.0, 0.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        for z in [-44.0, 48.0] {
+            stock.vertices.push(IrVertex {
+                position: [0.0, 0.0, z],
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.0, 0.0],
+                influences: vec![IrInfluence {
+                    bone: 0,
+                    weight: 1.0,
+                }],
+            });
+        }
+
+        let mut subj = IrSkeletalMesh::new("NonBipedSubj");
+        subj.skeleton.bones.push(IrBone {
+            name: "pelvis".into(),
+            parent: -1,
+            bind_translation: [0.0, 0.0, 48.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        subj.skeleton.bones.push(IrBone {
+            name: "spine_01".into(),
+            parent: 0,
+            bind_translation: [0.0, 0.0, 10.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        subj.skeleton.bones.push(IrBone {
+            name: "hand_r".into(),
+            parent: 1,
+            bind_translation: [15.0, 10.0, -5.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        subj.skeleton.bones.push(IrBone {
+            name: "ut_righthand".into(),
+            parent: 2,
+            bind_translation: [0.0, 0.0, 0.0],
+            bind_rotation: Q_IDENTITY,
+            bind_scale: [1.0; 3],
+        });
+        subj.vertices = stock.vertices.clone();
+
+        let anims = vec![IrAnimSequence {
+            name: "Idle_Rifle".into(),
+            rate: 30.0,
+            num_frames: 2,
+            tracks: vec![],
+            notifies: vec![],
+        }];
+        let s_rig = Rig::new(&subj);
+        let r_rig = Rig::new(&stock);
+        let rep = verify_character_against_stock(
+            "NonBipedSubj",
+            &s_rig,
+            &anims,
+            "StockRef",
+            &r_rig,
+            &anims,
+            &VerifyThresholds::default(),
+        );
+        let weap = rep.checks.iter().find(|c| c.name == "weapons").unwrap();
+        assert_eq!(weap.status, CheckStatus::Pass, "{weap:?}");
+        let dot = weap.details["barrel_dot"]
+            .as_f64()
+            .expect("expected barrel_dot on ut_righthand");
+        assert!((dot - 1.0).abs() < 1e-4, "dot={dot}");
     }
 }

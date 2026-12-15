@@ -336,9 +336,9 @@ enum Command {
     /// Port a character into UT2004 build sources (.psk/.psa/.tga/.uc/.upl).
     /// Still in testing: check each port in game before you share it
     PortUt2004 {
-        /// Source character package (.u, .ukx, .gem, .upk, .xxx) or container (UC1 XBoxGame.umd)
+        /// Source character package (.u, .ukx, .gem, .upk, .xxx, .uasset) or container (UC1 XBoxGame.umd)
         source: PathBuf,
-        /// Source game adapter: auto, ut99 (ue1), uc1, uc2, unreal2 (u2), ut3 (default: auto)
+        /// Source game adapter: auto, ut99 (ue1), uc1, uc2, unreal2 (u2), ut3, ue4, ue5 (default: auto)
         #[arg(long)]
         from: Option<String>,
         /// Internal package name when reading from a UMOD/UMD container (e.g. HumanFemaleA.ukx)
@@ -371,6 +371,15 @@ enum Command {
         /// Output directory where UT2004 build sources and port_report.json are written
         #[arg(short, long, default_value = "ut2004_port_out")]
         output: PathBuf,
+        /// Use the unified UE1-UE5 mathematical precision solver (auto-enabled for `--from ue4|ue5` or `.uasset` files)
+        #[arg(long)]
+        precision: bool,
+        /// Precision retargeting strategy: auto, rebind (B1), or preserve (B2) (implies `--precision`)
+        #[arg(long = "retarget-mode", value_name = "MODE")]
+        retarget_mode: Option<String>,
+        /// Optional `.glb` visual proof export path (implies `--precision`)
+        #[arg(long = "export-glb", value_name = "PATH")]
+        export_glb: Option<PathBuf>,
         /// Stage directly into the UT2004 install, run `ucc make`, patch FMeshMaterial indices, and verify the built .u binary
         #[arg(long)]
         compile: bool,
@@ -721,6 +730,9 @@ fn real_main() -> anyhow::Result<()> {
             anim_pkgs,
             ut2004,
             output,
+            precision,
+            retarget_mode,
+            export_glb,
             compile,
             strict,
             keep_source_grip,
@@ -739,6 +751,9 @@ fn real_main() -> anyhow::Result<()> {
             &anim_pkgs,
             ut2004.as_deref(),
             &output,
+            precision,
+            retarget_mode.as_deref(),
+            export_glb.as_deref(),
             compile,
             strict,
             keep_source_grip,
@@ -806,6 +821,21 @@ mod tests {
             "lauren_body",
             "--name",
             "LaurenUC2",
+            "-o",
+            "out",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "unrealizer",
+            "port-ut2004",
+            "female_common.uasset",
+            "--from",
+            "ue5",
+            "--precision",
+            "--retarget-mode",
+            "rebind",
+            "--export-glb",
+            "proof.glb",
             "-o",
             "out",
         ])

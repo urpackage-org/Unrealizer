@@ -9,6 +9,7 @@ pub mod provenance;
 pub mod rest_pose;
 pub mod texture;
 pub mod validate;
+pub mod vertex_to_skeletal;
 pub mod write;
 
 pub use crate::convert::validate::validate_closure;

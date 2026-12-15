@@ -111,6 +111,19 @@ enum Command {
         /// UE4/UE5 `AnimSequence` package(s) to bake into `--to gltf` character animations; repeatable
         #[arg(long)]
         anim: Vec<PathBuf>,
+        /// Bake UE1 vertex animation (morph frames) into a skeletal rig + bone animations before exporting to `gltf` or `fbx`
+        #[arg(long = "bake-skeletal", value_enum, value_name = "PRESET")]
+        bake_skeletal: Option<BakeSkeletalPreset>,
+        /// Optional reference skeletal mesh (.psk, .ukx, .u, .upk) to guide `--bake-skeletal`
+        #[arg(long = "ref-rig", value_name = "PATH")]
+        ref_rig: Option<PathBuf>,
+        /// Optional bone count cap (1-256) for `--bake-skeletal`
+        #[arg(
+            long = "max-bones",
+            value_name = "N",
+            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=256)
+        )]
+        max_bones: Option<usize>,
     },
     /// Export a character (skeletal mesh + skeleton + animation) to glTF 2.0
     Export {
@@ -377,6 +390,23 @@ enum Command {
     },
 }
 
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+enum BakeSkeletalPreset {
+    GameReady,
+    HighFidelity,
+    Lossless,
+}
+
+impl From<BakeSkeletalPreset> for unrealizer_core::convert::vertex_to_skeletal::SkeletalBakePreset {
+    fn from(value: BakeSkeletalPreset) -> Self {
+        match value {
+            BakeSkeletalPreset::GameReady => Self::GameReady,
+            BakeSkeletalPreset::HighFidelity => Self::HighFidelity,
+            BakeSkeletalPreset::Lossless => Self::Lossless,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum ScriptCommand {
     /// Write each class's source to <out>/<Package>/Classes/<Class>.uc
@@ -498,6 +528,9 @@ fn real_main() -> anyhow::Result<()> {
             skins,
             search,
             anim,
+            bake_skeletal,
+            ref_rig,
+            max_bones,
         } => {
             let output = output.unwrap_or_else(|| {
                 let name = asset.clone().unwrap_or_else(|| {
@@ -509,6 +542,11 @@ fn real_main() -> anyhow::Result<()> {
                 });
                 PathBuf::from(format!("{name}_{to}"))
             });
+            let bake = commands::convert::BakeSkeletalOptions {
+                preset: bake_skeletal.map(Into::into),
+                ref_rig: ref_rig.as_deref(),
+                max_bones,
+            };
             commands::convert::run(
                 &source,
                 asset.as_deref(),
@@ -518,6 +556,7 @@ fn real_main() -> anyhow::Result<()> {
                 &skins,
                 &search,
                 &anim,
+                &bake,
                 cli.json,
             )
         }
@@ -769,6 +808,78 @@ mod tests {
             "LaurenUC2",
             "-o",
             "out",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "unrealizer",
+            "convert",
+            "Botpack.u",
+            "--asset",
+            "Soldier",
+            "--to",
+            "gltf",
+            "--bake-skeletal",
+            "high-fidelity",
+            "--ref-rig",
+            "ut_ps2_male.PSK",
+            "--max-bones",
+            "48",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "unrealizer",
+            "convert",
+            "Botpack.u",
+            "--to",
+            "fbx",
+            "--bake-skeletal",
+            "game-ready",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "unrealizer",
+            "convert",
+            "Botpack.u",
+            "--bake-skeletal",
+            "lossless",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "unrealizer",
+            "convert",
+            "Botpack.u",
+            "--bake-skeletal",
+            "bogus",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "unrealizer",
+            "convert",
+            "Botpack.u",
+            "--bake-skeletal",
+            "high-fidelity",
+            "--max-bones",
+            "0",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "unrealizer",
+            "convert",
+            "Botpack.u",
+            "--bake-skeletal",
+            "high-fidelity",
+            "--max-bones",
+            "257",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "unrealizer",
+            "convert",
+            "Botpack.u",
+            "--bake-skeletal",
+            "high-fidelity",
+            "--max-bones",
+            "256",
         ])
         .is_ok());
     }

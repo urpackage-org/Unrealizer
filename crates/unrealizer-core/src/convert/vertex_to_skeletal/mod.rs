@@ -489,12 +489,17 @@ mod tests {
         use crate::package::Package;
         use std::path::PathBuf;
 
-        let ut99_sys = PathBuf::from(
-            "/home/jaredf/.local/share/Steam/steamapps/common/Unreal Tournament/System",
-        );
-        let ps2_dir = PathBuf::from(
-            "/home/jaredf/Projects/UT99 Characters for UT2004/work/01_extract/ps2_skeletal/src",
-        );
+        let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+        let ut99_sys = std::env::var_os("UNREALIZER_UT99_SYS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                home.join(".local/share/Steam/steamapps/common/Unreal Tournament/System")
+            });
+        let ps2_dir = std::env::var_os("UNREALIZER_UT99_PS2_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                home.join("Projects/UT99 Characters for UT2004/work/01_extract/ps2_skeletal/src")
+            });
 
         let pairs = [
             ("Soldier", "BotPack.u", "ut_ps2_male.PSK"),
@@ -922,12 +927,17 @@ mod tests {
         use crate::package::Package;
         use std::path::{Path, PathBuf};
 
-        let ut99_sys = PathBuf::from(
-            "/home/jaredf/.local/share/Steam/steamapps/common/Unreal Tournament/System",
-        );
-        let ps2_dir = PathBuf::from(
-            "/home/jaredf/Projects/UT99 Characters for UT2004/work/01_extract/ps2_skeletal/src",
-        );
+        let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+        let ut99_sys = std::env::var_os("UNREALIZER_UT99_SYS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                home.join(".local/share/Steam/steamapps/common/Unreal Tournament/System")
+            });
+        let ps2_dir = std::env::var_os("UNREALIZER_UT99_PS2_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                home.join("Projects/UT99 Characters for UT2004/work/01_extract/ps2_skeletal/src")
+            });
 
         let resolve_pkg_ci = |dir: &Path, target: &str| -> Option<PathBuf> {
             let direct = dir.join(target);

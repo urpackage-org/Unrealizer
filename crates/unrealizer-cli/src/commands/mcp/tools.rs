@@ -293,6 +293,9 @@ pub fn list_tools() -> Value {
                 ("skins".into(), json!({ "type": "array", "items": { "type": "string" }, "description": "Extra texture packages or .psa animation files." })),
                 ("search".into(), json!({ "type": "array", "items": { "type": "string" }, "description": "Extra package search folders for maps." })),
                 ("anim".into(), json!({ "type": "array", "items": { "type": "string" }, "description": "UE4/UE5 AnimSequence or ActorX .psa files." })),
+                ("bake_skeletal".into(), json!({ "type": "string", "enum": ["game-ready", "high-fidelity", "lossless"], "description": "Optional preset to bake UE1 vertex animation (morph frames) into a skeletal rig + bone animations before glTF or FBX export." })),
+                ("ref_rig".into(), json!({ "type": "string", "description": "Optional reference skeletal mesh (.psk, .ukx, .u, .upk) to guide `bake_skeletal`." })),
+                ("max_bones".into(), json!({ "type": "integer", "minimum": 1, "maximum": 256, "description": "Optional bone count cap (1-256) for `bake_skeletal`." })),
             ])),
             &["source"],
             write_annotations(true),
@@ -1189,6 +1192,24 @@ fn handle_convert(
     for a in str_array(args, "anim") {
         cmd.push(format!("--anim={a}"));
     }
+    if let Some(preset) = opt_str(args, "bake_skeletal") {
+        if !matches!(preset.as_str(), "game-ready" | "high-fidelity" | "lossless") {
+            return Err(ToolDispatchError::InvalidParams(format!(
+                "invalid `bake_skeletal` preset `{preset}`: expected `game-ready`, `high-fidelity`, or `lossless`"
+            )));
+        }
+        cmd.push(format!("--bake-skeletal={preset}"));
+    }
+    push_flag_str(&mut cmd, args, "ref_rig", "--ref-rig");
+    if let Some(v) = args.get("max_bones").filter(|v| !v.is_null()) {
+        if let Some(n) = v.as_u64().filter(|&n| (1..=256).contains(&n)) {
+            cmd.push(format!("--max-bones={n}"));
+        } else {
+            return Err(ToolDispatchError::InvalidParams(
+                "`max_bones` must be an integer between 1 and 256".into(),
+            ));
+        }
+    }
     cmd.push("--".into());
     cmd.push(source.into());
     run_and_format(&cmd, ue, cfg)
@@ -1586,5 +1607,68 @@ mod tests {
 
         let all_dir = default_sound_output_name("SW_Jam.VO.uasset", true, false, 9);
         assert_eq!(all_dir, "sounds/SW_Jam_VO_9");
+    }
+
+    #[test]
+    fn convert_tool_schema_and_validation_cover_bake_skeletal_options() {
+        let tools = list_tools();
+        let convert = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "unrealizer_convert")
+            .expect("unrealizer_convert tool missing");
+        let props = convert["inputSchema"]["properties"].as_object().unwrap();
+        assert!(props.contains_key("bake_skeletal"));
+        assert!(props.contains_key("ref_rig"));
+        assert!(props.contains_key("max_bones"));
+
+        let cfg = McpConfig {
+            output_dir: std::env::temp_dir().join("unrealizer-mcp-convert-test"),
+            allow_write_anywhere: false,
+            allow_install: false,
+            timeout: std::time::Duration::from_secs(5),
+        };
+
+        let bad_preset = call_tool(
+            "unrealizer_convert",
+            json!({
+                "source": "Botpack.u",
+                "bake_skeletal": "ultra"
+            }),
+            &cfg,
+        );
+        assert!(matches!(
+            bad_preset,
+            Err(ToolDispatchError::InvalidParams(_))
+        ));
+
+        let bad_max_bones = call_tool(
+            "unrealizer_convert",
+            json!({
+                "source": "Botpack.u",
+                "bake_skeletal": "high-fidelity",
+                "max_bones": 0
+            }),
+            &cfg,
+        );
+        assert!(matches!(
+            bad_max_bones,
+            Err(ToolDispatchError::InvalidParams(_))
+        ));
+
+        let bad_max_bones_high = call_tool(
+            "unrealizer_convert",
+            json!({
+                "source": "Botpack.u",
+                "bake_skeletal": "high-fidelity",
+                "max_bones": 257
+            }),
+            &cfg,
+        );
+        assert!(matches!(
+            bad_max_bones_high,
+            Err(ToolDispatchError::InvalidParams(_))
+        ));
     }
 }

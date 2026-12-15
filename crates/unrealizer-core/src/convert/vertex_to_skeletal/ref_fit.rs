@@ -209,10 +209,8 @@ pub(crate) fn transfer_oracle_correspondence(
     let yaw_score = |frame_pts: &[[f32; 3]], yaw_deg: f32, step: usize| -> f32 {
         let (s, r, t) = build_yaw_xform(frame_pts, yaw_deg);
         let pc_h = (bounds(frame_pts).1[2] - bounds(frame_pts).0[2]).max(1e-4);
-        let transformed_ref: Vec<[f32; 3]> = ref_pts
-            .iter()
-            .map(|&p| apply_sim(s, &r, t, p))
-            .collect();
+        let transformed_ref: Vec<[f32; 3]> =
+            ref_pts.iter().map(|&p| apply_sim(s, &r, t, p)).collect();
         let mut costs = Vec::with_capacity(nw.div_ceil(step));
         for vi in (0..nw).step_by(step) {
             let p = frame_pts[vi];
@@ -473,8 +471,8 @@ pub(crate) fn transfer_oracle_correspondence(
                     }
                     let q_pc = bary_pos(&ref_pts_pc, t, bary);
                     let d3 = dist3(p_pc, q_pc) / pc_h;
-                    let ts = (ref_vert_side[t[0]] + ref_vert_side[t[1]] + ref_vert_side[t[2]])
-                        .signum();
+                    let ts =
+                        (ref_vert_side[t[0]] + ref_vert_side[t[1]] + ref_vert_side[t[2]]).signum();
                     let side_pen = if p_side != 0 && ts != 0 && p_side != ts {
                         0.35
                     } else {
@@ -494,8 +492,7 @@ pub(crate) fn transfer_oracle_correspondence(
                 let (bary, d3_sq) =
                     closest_pt_3d_tri(p_pc, ref_pts_pc[t[0]], ref_pts_pc[t[1]], ref_pts_pc[t[2]]);
                 let d3 = d3_sq.sqrt() / pc_h;
-                let ts =
-                    (ref_vert_side[t[0]] + ref_vert_side[t[1]] + ref_vert_side[t[2]]).signum();
+                let ts = (ref_vert_side[t[0]] + ref_vert_side[t[1]] + ref_vert_side[t[2]]).signum();
                 let side_pen = if p_side != 0 && ts != 0 && p_side != ts {
                     0.35
                 } else {
@@ -769,7 +766,11 @@ pub fn fit_with_reference_rig(
             if let Some(&(_, w)) = weld_infs[u].iter().find(|&&(bi, _)| bi == b) {
                 if w >= 0.30 {
                     let conf = 1.0 / (weld_match_err[u] + 0.02).powi(2);
-                    let raw_boost = if weld_target_raw_bone[u] == b { 3.0 } else { 1.0 };
+                    let raw_boost = if weld_target_raw_bone[u] == b {
+                        3.0
+                    } else {
+                        1.0
+                    };
                     src_p.push(frame_pts[u]);
                     dst_p.push(weld_target_bind[u]);
                     w_p.push(w * conf * raw_boost);
@@ -982,11 +983,7 @@ pub(crate) fn prune_unused_leaf_bones(rig: &mut RigTransferOutput) {
             }
             let nl = rig.skeleton.bones[b].name.to_ascii_lowercase();
             let has_kept_child = children[b].iter().any(|&c| keep[c]);
-            if !has_kept_child
-                && !rig.skin_allowed[b]
-                && !referenced[b]
-                && nl != "bone_weapon"
-            {
+            if !has_kept_child && !rig.skin_allowed[b] && !referenced[b] && nl != "bone_weapon" {
                 keep[b] = false;
                 changed = true;
             }
@@ -1178,7 +1175,11 @@ pub(crate) fn fit_initial_bone_poses(
                 let off = mat3_mul_vec(&r0_pose, t_0_to_c);
                 free_poses[0] = (
                     r0_pose,
-                    [tc_pose[0] - off[0], tc_pose[1] - off[1], tc_pose[2] - off[2]],
+                    [
+                        tc_pose[0] - off[0],
+                        tc_pose[1] - off[1],
+                        tc_pose[2] - off[2],
+                    ],
                 );
                 has_free[0] = true;
             }
@@ -1594,7 +1595,11 @@ fn compute_lateral_axis(
         let diff = [lm[0] - rm[0], lm[1] - rm[1], 0.0];
         let len = diff[0].hypot(diff[1]);
         if len > 1e-4 {
-            let mid = [0.5 * (lm[0] + rm[0]), 0.5 * (lm[1] + rm[1]), 0.5 * (lm[2] + rm[2])];
+            let mid = [
+                0.5 * (lm[0] + rm[0]),
+                0.5 * (lm[1] + rm[1]),
+                0.5 * (lm[2] + rm[2]),
+            ];
             return (mid, [diff[0] / len, diff[1] / len, 0.0]);
         }
     }

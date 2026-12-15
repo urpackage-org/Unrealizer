@@ -1081,12 +1081,8 @@ fn bake_closure_vertex_to_skeletal(
             )
         })?
     } else {
-        bake_character_vertex_to_skeletal(&closure.character, &opts).with_context(|| {
-            format!(
-                "failed to bake {} to skeletal rig",
-                closure.character.name
-            )
-        })?
+        bake_character_vertex_to_skeletal(&closure.character, &opts)
+            .with_context(|| format!("failed to bake {} to skeletal rig", closure.character.name))?
     };
 
     closure.character = baked;
@@ -1868,13 +1864,18 @@ mod tests {
     #[test]
     fn load_reference_rig_rejects_single_bone_psk() {
         use unrealizer_core::export::psk::export_psk;
-        use unrealizer_core::ir::{IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrVertex};
+        use unrealizer_core::ir::{
+            IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrVertex,
+        };
 
         let mut mesh = IrSkeletalMesh::new("OneBone");
         mesh.skeleton.add_bone(IrBone::new("Root", -1));
         for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
             let mut v = IrVertex::new(p, [0.5, 0.5]);
-            v.influences.push(IrInfluence { bone: 0, weight: 1.0 });
+            v.influences.push(IrInfluence {
+                bone: 0,
+                weight: 1.0,
+            });
             mesh.vertices.push(v);
         }
         mesh.indices = vec![0, 1, 2];

@@ -739,7 +739,14 @@ fn find_biped_axes(welded: &WeldedMesh, bind_frame: usize) -> Option<BipedAxes> 
     };
     let center = [mid_x, mid_y, z0];
 
-    let fwd_sign = resolve_fwd_sign(welded, bind_frame, best_norm, [mid_x, mid_y], tmp_fwd, h_raw);
+    let fwd_sign = resolve_fwd_sign(
+        welded,
+        bind_frame,
+        best_norm,
+        [mid_x, mid_y],
+        tmp_fwd,
+        h_raw,
+    );
     let fwd_axis = [tmp_fwd[0] * fwd_sign, tmp_fwd[1] * fwd_sign, 0.0];
     // Unreal left-handed Z-up: Left = (-Y when facing +X) = [fwd.y, -fwd.x, 0].
     let lat_axis = [fwd_axis[1], -fwd_axis[0], 0.0];
@@ -1089,9 +1096,8 @@ const B_RFOOT: usize = 23;
 const B_RTOE: usize = 24;
 
 const DRIVING_BONES: [usize; 18] = [
-    B_PELVIS, B_SPINE, B_SPINE1, B_SPINE2, B_NECK, B_HEAD,
-    B_LUARM, B_LFARM, B_LHAND, B_RUARM, B_RFARM, B_RHAND,
-    B_LTHIGH, B_LCALF, B_LFOOT, B_RTHIGH, B_RCALF, B_RFOOT,
+    B_PELVIS, B_SPINE, B_SPINE1, B_SPINE2, B_NECK, B_HEAD, B_LUARM, B_LFARM, B_LHAND, B_RUARM,
+    B_RFARM, B_RHAND, B_LTHIGH, B_LCALF, B_LFOOT, B_RTHIGH, B_RCALF, B_RFOOT,
 ];
 
 const REG_CORE: u8 = 0;
@@ -1144,15 +1150,8 @@ fn fit_biped(
 
     lm.region_of = label.iter().map(|&b| macro_region_of_bone(b)).collect();
     let (full_fits, full_fit_rms) = fit_cluster_full_frames(welded, pts, &label, &lm.region_of);
-    let j_pos = solve_biped_joint_centers(
-        welded,
-        pts,
-        &axes,
-        &lm,
-        &label,
-        &full_fits,
-        &full_fit_rms,
-    );
+    let j_pos =
+        solve_biped_joint_centers(welded, pts, &axes, &lm, &label, &full_fits, &full_fit_rms);
 
     let (skeleton, bind_globals, weights) =
         build_biped_skeleton_and_weights(welded, pts, &axes, &label, &j_pos);
@@ -1243,11 +1242,15 @@ fn label_motion_clusters_as_biped(
         .map(|&p| lat_of(p).abs())
         .collect();
     sh_lats.sort_by(|a, b| a.total_cmp(b));
-    let sh_span = sh_lats.get((sh_lats.len() * 9) / 10).copied().unwrap_or(0.16 * h);
+    let sh_span = sh_lats
+        .get((sh_lats.len() * 9) / 10)
+        .copied()
+        .unwrap_or(0.16 * h);
     let sh_hw = (0.68 * sh_span).clamp(0.075 * h, 0.135 * h);
     let z_shoulder = axes.z_crown - 0.135 * h;
     let z_crotch_opt = reeb_crotch_height(welded, pts, axes.z0, h);
-    let mut z_hip_est = (axes.z_crown - 0.385 * h).clamp(axes.z_crown - 0.44 * h, axes.z_crown - 0.33 * h);
+    let mut z_hip_est =
+        (axes.z_crown - 0.385 * h).clamp(axes.z_crown - 0.44 * h, axes.z_crown - 0.33 * h);
     if let Some(zc) = z_crotch_opt {
         let z_from_c = zc + 0.045 * h;
         if (z_from_c - z_hip_est).abs() <= 0.08 * h {
@@ -1316,8 +1319,14 @@ fn label_motion_clusters_as_biped(
         if c_verts[c].is_empty() {
             continue;
         }
-        let l_tube = c_verts[c].iter().filter(|&&u| reeb_leg_side[u] == 1).count();
-        let r_tube = c_verts[c].iter().filter(|&&u| reeb_leg_side[u] == -1).count();
+        let l_tube = c_verts[c]
+            .iter()
+            .filter(|&&u| reeb_leg_side[u] == 1)
+            .count();
+        let r_tube = c_verts[c]
+            .iter()
+            .filter(|&&u| reeb_leg_side[u] == -1)
+            .count();
         if l_tube > r_tube && l_tube * 3 >= c_verts[c].len() {
             c_reg[c] = REG_LLEG;
             continue;
@@ -1328,8 +1337,14 @@ fn label_motion_clusters_as_biped(
         }
         let cent = centroids[c];
         let lat = lat_of(cent);
-        let z_top = c_verts[c].iter().map(|&u| pts[u][2]).fold(f32::NEG_INFINITY, f32::max);
-        let z_bot = c_verts[c].iter().map(|&u| pts[u][2]).fold(f32::INFINITY, f32::min);
+        let z_top = c_verts[c]
+            .iter()
+            .map(|&u| pts[u][2])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let z_bot = c_verts[c]
+            .iter()
+            .map(|&u| pts[u][2])
+            .fold(f32::INFINITY, f32::min);
         if cent[2] >= z_shoulder + 0.025 * h && lat.abs() < 0.095 * h {
             c_reg[c] = REG_HEAD;
         } else if z_top <= z_hip_est - 0.02 * h && z_bot < z_hip_est - 0.08 * h {
@@ -1559,7 +1574,10 @@ fn label_motion_clusters_as_biped(
             continue;
         }
         let p = mst_parent[c].unwrap_or(c_chest);
-        if matches!(c_reg[p], REG_LARM | REG_RARM | REG_LLEG | REG_RLEG | REG_HEAD) {
+        if matches!(
+            c_reg[p],
+            REG_LARM | REG_RARM | REG_LLEG | REG_RLEG | REG_HEAD
+        ) {
             c_reg[c] = c_reg[p];
             continue;
         }
@@ -1625,7 +1643,11 @@ fn label_motion_clusters_as_biped(
         region_of[u] = c_reg[c];
         // Separated leg tube vertices below crotch cannot stay merged with Pelvis/Core.
         if region_of[u] == REG_CORE && reeb_leg_side[u] != 0 && pts[u][2] <= z_leg_cut {
-            region_of[u] = if reeb_leg_side[u] > 0 { REG_LLEG } else { REG_RLEG };
+            region_of[u] = if reeb_leg_side[u] > 0 {
+                REG_LLEG
+            } else {
+                REG_RLEG
+            };
         }
     }
 
@@ -1698,7 +1720,10 @@ fn label_motion_clusters_as_biped(
     let mut head_clusters: Vec<usize> = (0..k).filter(|&c| c_reg[c] == REG_HEAD).collect();
     if head_clusters.is_empty() {
         for (u, &p) in pts.iter().enumerate() {
-            if region_of[u] == REG_CORE && p[2] >= z_shoulder + 0.025 * h && lat_of(p).abs() < 0.095 * h {
+            if region_of[u] == REG_CORE
+                && p[2] >= z_shoulder + 0.025 * h
+                && lat_of(p).abs() < 0.095 * h
+            {
                 region_of[u] = REG_HEAD;
                 label[u] = B_HEAD;
             }
@@ -1707,7 +1732,10 @@ fn label_motion_clusters_as_biped(
         head_clusters.sort_by(|&a, &b| centroids[a][2].total_cmp(&centroids[b][2]));
         let top_hc = *head_clusters.last().unwrap();
         for &c in &head_clusters {
-            let b = if head_clusters.len() >= 2 && c != top_hc && centroids[c][2] < z_shoulder + 0.06 * h {
+            let b = if head_clusters.len() >= 2
+                && c != top_hc
+                && centroids[c][2] < z_shoulder + 0.06 * h
+            {
                 B_NECK
             } else {
                 B_HEAD
@@ -1874,7 +1902,8 @@ fn classify_leg_tubes_reeb(
     let mut out = vec![0i8; nw];
     if comps.len() >= 2 {
         comps.sort_by_key(|c| std::cmp::Reverse(c.len()));
-        let mean_lat = |vs: &[usize]| vs.iter().map(|&u| lat_of(pts[u])).sum::<f32>() / vs.len() as f32;
+        let mean_lat =
+            |vs: &[usize]| vs.iter().map(|&u| lat_of(pts[u])).sum::<f32>() / vs.len() as f32;
         let la = mean_lat(&comps[0]);
         let lb = mean_lat(&comps[1]);
         if (la - lb).abs() >= 0.05 * axes.h_scale {
@@ -1941,7 +1970,9 @@ fn limb_geodesic_order(
         .iter()
         .min_by(|&&a, &&b| {
             let score = |u: usize| -> f32 {
-                let adj_core = welded.adj[u].iter().any(|&(nb, _)| region_of[nb] == REG_CORE);
+                let adj_core = welded.adj[u]
+                    .iter()
+                    .any(|&(nb, _)| region_of[nb] == REG_CORE);
                 let seam_pen = if adj_core { 0.0 } else { 0.10 * axes.h_scale };
                 dist3(pts[u], anchor) + seam_pen
             };
@@ -2052,8 +2083,15 @@ fn refine_biped_clusters(
         for (&b, xfs) in &cluster_fits {
             let mut ev = vec![f32::INFINITY; nw];
             for (u, p0) in pts.iter().enumerate() {
-                if !biped_bone_allowed_for_vert(b, u, pts[u], lat_of(pts[u]), lm.region_of[u], lm, h)
-                {
+                if !biped_bone_allowed_for_vert(
+                    b,
+                    u,
+                    pts[u],
+                    lat_of(pts[u]),
+                    lm.region_of[u],
+                    lm,
+                    h,
+                ) {
                     continue;
                 }
                 let mut sse = 0.0f64;
@@ -2186,15 +2224,35 @@ fn biped_bone_allowed_for_vert(
             (b == B_LTHIGH && lat > 0.012 * h && p[2] <= lm.z_hip_est + 0.065 * h)
                 || (b == B_RTHIGH && lat < -0.012 * h && p[2] <= lm.z_hip_est + 0.065 * h)
                 || (b == B_HEAD && p[2] >= lm.z_shoulder + 0.01 * h && lat.abs() < 0.095 * h)
-                || (b == B_LUARM && lat > 0.075 * h && p[2] >= lm.z_hip_est + 0.02 * h && p[2] <= lm.z_shoulder + 0.04 * h)
-                || (b == B_RUARM && lat < -0.075 * h && p[2] >= lm.z_hip_est + 0.02 * h && p[2] <= lm.z_shoulder + 0.04 * h)
-                || (b == B_LFARM && lat > 0.085 * h && p[2] >= lm.z_hip_est - 0.04 * h && p[2] <= lm.z_shoulder)
-                || (b == B_RFARM && lat < -0.085 * h && p[2] >= lm.z_hip_est - 0.04 * h && p[2] <= lm.z_shoulder)
-                || (b == B_LHAND && lat > 0.095 * h && p[2] >= lm.z_hip_est - 0.14 * h && p[2] <= lm.z_shoulder)
-                || (b == B_RHAND && lat < -0.095 * h && p[2] >= lm.z_hip_est - 0.14 * h && p[2] <= lm.z_shoulder)
+                || (b == B_LUARM
+                    && lat > 0.075 * h
+                    && p[2] >= lm.z_hip_est + 0.02 * h
+                    && p[2] <= lm.z_shoulder + 0.04 * h)
+                || (b == B_RUARM
+                    && lat < -0.075 * h
+                    && p[2] >= lm.z_hip_est + 0.02 * h
+                    && p[2] <= lm.z_shoulder + 0.04 * h)
+                || (b == B_LFARM
+                    && lat > 0.085 * h
+                    && p[2] >= lm.z_hip_est - 0.04 * h
+                    && p[2] <= lm.z_shoulder)
+                || (b == B_RFARM
+                    && lat < -0.085 * h
+                    && p[2] >= lm.z_hip_est - 0.04 * h
+                    && p[2] <= lm.z_shoulder)
+                || (b == B_LHAND
+                    && lat > 0.095 * h
+                    && p[2] >= lm.z_hip_est - 0.14 * h
+                    && p[2] <= lm.z_shoulder)
+                || (b == B_RHAND
+                    && lat < -0.095 * h
+                    && p[2] >= lm.z_hip_est - 0.14 * h
+                    && p[2] <= lm.z_shoulder)
         }
         REG_LLEG | REG_RLEG => b == B_PELVIS && p[2] >= lm.z_hip_est - 0.065 * h,
-        REG_LARM | REG_RARM => b == B_SPINE2 && lat.abs() <= 1.05 * lm.sh_hw && p[2] >= lm.z_shoulder - 0.08 * h,
+        REG_LARM | REG_RARM => {
+            b == B_SPINE2 && lat.abs() <= 1.05 * lm.sh_hw && p[2] >= lm.z_shoulder - 0.08 * h
+        }
         REG_HEAD => matches!(b, B_SPINE2 | B_NECK | B_HEAD) && p[2] <= lm.z_shoulder + 0.06 * h,
         _ => false,
     }
@@ -2275,8 +2333,16 @@ fn solve_biped_joint_centers(
     let mut j_pos = vec![[0.0f32; 3]; BIPED_BONE_DEFS.len()];
     j_pos[B_PELVIS] = pt_at(0.0, 0.0, lm.z_hip_est);
     j_pos[B_ROOT] = j_pos[B_PELVIS];
-    j_pos[B_NECK] = pt_at(0.0, 0.0, (lm.z_shoulder + 0.022 * h).min(axes.z_crown - 0.08 * h));
-    j_pos[B_HEAD] = pt_at(0.0, 0.0, (lm.z_shoulder + 0.055 * h).min(axes.z_crown - 0.06 * h));
+    j_pos[B_NECK] = pt_at(
+        0.0,
+        0.0,
+        (lm.z_shoulder + 0.022 * h).min(axes.z_crown - 0.08 * h),
+    );
+    j_pos[B_HEAD] = pt_at(
+        0.0,
+        0.0,
+        (lm.z_shoulder + 0.055 * h).min(axes.z_crown - 0.06 * h),
+    );
     j_pos[B_SPINE] = lerp3(j_pos[B_PELVIS], j_pos[B_NECK], 0.23);
     j_pos[B_SPINE1] = lerp3(j_pos[B_PELVIS], j_pos[B_NECK], 0.285);
     j_pos[B_SPINE2] = lerp3(j_pos[B_PELVIS], j_pos[B_NECK], 0.638);
@@ -2369,7 +2435,11 @@ fn solve_biped_joint_centers(
 
     // Refine head pivot prior strictly from `NECK <-> HEAD` (or lower skull ring, NEVER Spine2!).
     if let Some(hc) = boundary_center(welded, pts, label, B_NECK, B_HEAD) {
-        j_pos[B_HEAD] = [hc[0], hc[1], (hc[2] + 0.02 * h).min(axes.z_crown - 0.06 * h)];
+        j_pos[B_HEAD] = [
+            hc[0],
+            hc[1],
+            (hc[2] + 0.02 * h).min(axes.z_crown - 0.06 * h),
+        ];
     } else {
         let mut hzs: Vec<[f32; 3]> = (0..nw)
             .filter(|&u| label[u] == B_HEAD)
@@ -2378,7 +2448,11 @@ fn solve_biped_joint_centers(
         if hzs.len() >= 6 {
             hzs.sort_by(|a, b| a[2].total_cmp(&b[2]));
             let base = mean_pts(&hzs[..hzs.len() / 4]);
-            j_pos[B_HEAD] = [base[0], base[1], (base[2] + 0.015 * h).min(axes.z_crown - 0.06 * h)];
+            j_pos[B_HEAD] = [
+                base[0],
+                base[1],
+                (base[2] + 0.015 * h).min(axes.z_crown - 0.06 * h),
+            ];
         }
     }
 
@@ -2387,10 +2461,30 @@ fn solve_biped_joint_centers(
     //   recover even when surface armor/pouches bias cluster centroids.
     // - Hinges use strong nullspace regularization (`0.065`) to lock lateral ring centering.
     let solve_ball = |p: usize, c: usize, prior: [f32; 3], max_drift: f32| -> [f32; 3] {
-        solve_pair_joint_inner(full_fits, full_fit_rms, f_count, h, p, c, prior, max_drift, 0.015)
+        solve_pair_joint_inner(
+            full_fits,
+            full_fit_rms,
+            f_count,
+            h,
+            p,
+            c,
+            prior,
+            max_drift,
+            0.015,
+        )
     };
     let solve_hinge = |p: usize, c: usize, prior: [f32; 3], max_drift: f32| -> [f32; 3] {
-        solve_pair_joint_inner(full_fits, full_fit_rms, f_count, h, p, c, prior, max_drift, 0.065)
+        solve_pair_joint_inner(
+            full_fits,
+            full_fit_rms,
+            f_count,
+            h,
+            p,
+            c,
+            prior,
+            max_drift,
+            0.065,
+        )
     };
 
     let priors = j_pos.clone();
@@ -2475,45 +2569,47 @@ fn solve_biped_joint_centers(
     j_pos[B_SPINE2][2] = lerp3(pel_p, nck_p, 0.638)[2];
 
     let arm_mid = lerp3(j_pos[B_LUARM], j_pos[B_RUARM], 0.5);
-    let sym_around = |mid: [f32; 3], l_idx: usize, r_idx: usize, socket: bool, jp: &mut [[f32; 3]]| {
-        let mid_lat = lat_of(mid);
-        let dl_l = (lat_of(jp[l_idx]) - mid_lat).abs();
-        let dl_r = (lat_of(jp[r_idx]) - mid_lat).abs();
-        let dz = (jp[l_idx][2] - jp[r_idx][2]).abs();
-        let fl = fwd_of(jp[l_idx]);
-        let fr = fwd_of(jp[r_idx]);
-        let near_sym_pose = dz < 0.04 * h && (dl_l - dl_r).abs() < 0.04 * h && (fl - fr).abs() < 0.05 * h;
-        if !socket && !near_sym_pose {
-            return;
-        }
-        let dl = if socket || (dl_l - dl_r).abs() < 0.04 * h {
-            0.5 * (dl_l + dl_r)
-        } else {
-            return;
+    let sym_around =
+        |mid: [f32; 3], l_idx: usize, r_idx: usize, socket: bool, jp: &mut [[f32; 3]]| {
+            let mid_lat = lat_of(mid);
+            let dl_l = (lat_of(jp[l_idx]) - mid_lat).abs();
+            let dl_r = (lat_of(jp[r_idx]) - mid_lat).abs();
+            let dz = (jp[l_idx][2] - jp[r_idx][2]).abs();
+            let fl = fwd_of(jp[l_idx]);
+            let fr = fwd_of(jp[r_idx]);
+            let near_sym_pose =
+                dz < 0.04 * h && (dl_l - dl_r).abs() < 0.04 * h && (fl - fr).abs() < 0.05 * h;
+            if !socket && !near_sym_pose {
+                return;
+            }
+            let dl = if socket || (dl_l - dl_r).abs() < 0.04 * h {
+                0.5 * (dl_l + dl_r)
+            } else {
+                return;
+            };
+            let (zl, zr) = if dz < 0.05 * h {
+                let zm = 0.5 * (jp[l_idx][2] + jp[r_idx][2]);
+                (zm, zm)
+            } else {
+                (jp[l_idx][2], jp[r_idx][2])
+            };
+            let (fl_new, fr_new) = if socket || (fl - fr).abs() < 0.05 * h {
+                let fm = 0.5 * (fl + fr);
+                (fm, fm)
+            } else {
+                (fl, fr)
+            };
+            jp[l_idx] = [
+                axes.center[0] + (mid_lat + dl) * axes.lat_axis[0] + fl_new * axes.fwd_axis[0],
+                axes.center[1] + (mid_lat + dl) * axes.lat_axis[1] + fl_new * axes.fwd_axis[1],
+                zl,
+            ];
+            jp[r_idx] = [
+                axes.center[0] + (mid_lat - dl) * axes.lat_axis[0] + fr_new * axes.fwd_axis[0],
+                axes.center[1] + (mid_lat - dl) * axes.lat_axis[1] + fr_new * axes.fwd_axis[1],
+                zr,
+            ];
         };
-        let (zl, zr) = if dz < 0.05 * h {
-            let zm = 0.5 * (jp[l_idx][2] + jp[r_idx][2]);
-            (zm, zm)
-        } else {
-            (jp[l_idx][2], jp[r_idx][2])
-        };
-        let (fl_new, fr_new) = if socket || (fl - fr).abs() < 0.05 * h {
-            let fm = 0.5 * (fl + fr);
-            (fm, fm)
-        } else {
-            (fl, fr)
-        };
-        jp[l_idx] = [
-            axes.center[0] + (mid_lat + dl) * axes.lat_axis[0] + fl_new * axes.fwd_axis[0],
-            axes.center[1] + (mid_lat + dl) * axes.lat_axis[1] + fl_new * axes.fwd_axis[1],
-            zl,
-        ];
-        jp[r_idx] = [
-            axes.center[0] + (mid_lat - dl) * axes.lat_axis[0] + fr_new * axes.fwd_axis[0],
-            axes.center[1] + (mid_lat - dl) * axes.lat_axis[1] + fr_new * axes.fwd_axis[1],
-            zr,
-        ];
-    };
     sym_around(arm_mid, B_LUARM, B_RUARM, true, &mut j_pos);
     sym_around(pel_center, B_LTHIGH, B_RTHIGH, true, &mut j_pos);
     sym_around(arm_mid, B_LFARM, B_RFARM, false, &mut j_pos);
@@ -2681,11 +2777,7 @@ fn build_biped_skeleton_and_weights(
         let z = norm3_or(z, [0.0, 0.0, 1.0]);
         let y = norm3_or(cross3(z, x), [0.0, 1.0, 0.0]);
         let z = cross3(x, y);
-        [
-            [x[0], y[0], z[0]],
-            [x[1], y[1], z[1]],
-            [x[2], y[2], z[2]],
-        ]
+        [[x[0], y[0], z[0]], [x[1], y[1], z[1]], [x[2], y[2], z[2]]]
     };
 
     let core_rot = basis_from_x(axes.fwd_axis, [0.0, 0.0, 1.0]);
@@ -2718,7 +2810,12 @@ fn build_biped_skeleton_and_weights(
     bind_globals[B_RTOE].0 = bind_globals[B_RFOOT].0;
 
     let blend_band = 0.030 * h;
-    let smooth_joint = |p: [f32; 3], b_near: usize, b_far: usize, joint: [f32; 3], axis: [f32; 3]| -> Vec<(usize, f32)> {
+    let smooth_joint = |p: [f32; 3],
+                        b_near: usize,
+                        b_far: usize,
+                        joint: [f32; 3],
+                        axis: [f32; 3]|
+     -> Vec<(usize, f32)> {
         let dir = norm3_or(axis, [0.0, 0.0, 1.0]);
         let s = dot3(sub3(p, joint), dir);
         let t = ((s + blend_band) / (2.0 * blend_band)).clamp(0.0, 1.0);
@@ -2766,7 +2863,13 @@ fn build_biped_skeleton_and_weights(
                         let d_sh = dist3(p, j_pos[ua]);
                         let d_el = dist3(p, j_pos[fa]);
                         if d_sh < d_el && d_sh < 0.04 * h {
-                            smooth_joint(p, B_SPINE2, ua, j_pos[ua], sub3(j_pos[ua], j_pos[B_SPINE2]))
+                            smooth_joint(
+                                p,
+                                B_SPINE2,
+                                ua,
+                                j_pos[ua],
+                                sub3(j_pos[ua], j_pos[B_SPINE2]),
+                            )
                         } else if d_el < 0.035 * h {
                             smooth_joint(p, ua, fa, j_pos[fa], sub3(j_pos[fa], j_pos[ua]))
                         } else {
@@ -3088,7 +3191,11 @@ fn discover_rigid_clusters(
         prev_p85 = p85;
 
         let Some(u_seed) = (0..nw)
-            .filter(|&u| seed_positions.iter().all(|&sp| dist3(pts[u], sp) >= min_sep))
+            .filter(|&u| {
+                seed_positions
+                    .iter()
+                    .all(|&sp| dist3(pts[u], sp) >= min_sep)
+            })
             .max_by(|&a, &b| vert_err[a].total_cmp(&vert_err[b]))
             .or_else(|| (0..nw).max_by(|&a, &b| vert_err[a].total_cmp(&vert_err[b])))
         else {
@@ -3107,7 +3214,9 @@ fn discover_rigid_clusters(
             if by_d.len() < 4 {
                 by_d = (0..nw).collect();
             }
-            by_d.sort_by(|&a, &b| dist3(pts[a], pts[u_seed]).total_cmp(&dist3(pts[b], pts[u_seed])));
+            by_d.sort_by(|&a, &b| {
+                dist3(pts[a], pts[u_seed]).total_cmp(&dist3(pts[b], pts[u_seed]))
+            });
             patch = by_d.into_iter().take(6).collect();
         }
         if patch.len() < 3 {
@@ -3295,7 +3404,8 @@ fn build_kinematic_mst(
         .max_by(|&a, &b| {
             let score = |c: usize| -> f32 {
                 let deg = (0..k_final).filter(|&o| shared_edges[c][o] > 0).count();
-                masses[c] + 0.12 * (deg.min(4) as f32) - 0.8 * (dist3(centroids[c], mesh_center) / h)
+                masses[c] + 0.12 * (deg.min(4) as f32)
+                    - 0.8 * (dist3(centroids[c], mesh_center) / h)
             };
             score(a).total_cmp(&score(b))
         })
@@ -3631,7 +3741,11 @@ fn mean_pts(pts: &[[f32; 3]]) -> [f32; 3] {
         acc[2] += p[2] as f64;
     }
     let inv = 1.0 / pts.len() as f64;
-    [(acc[0] * inv) as f32, (acc[1] * inv) as f32, (acc[2] * inv) as f32]
+    [
+        (acc[0] * inv) as f32,
+        (acc[1] * inv) as f32,
+        (acc[2] * inv) as f32,
+    ]
 }
 
 fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {

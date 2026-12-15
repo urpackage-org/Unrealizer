@@ -583,34 +583,115 @@ mod tests {
             kind: u8, // 0=pelvis,1=torso,2=head,3=larm,4=lfore,5=rarm,6=rfore,7=lleg,8=lcalf,9=rleg,10=rcalf
         }
         let parts = [
-            PartSpec { lo: [-5.0, -7.0, 48.0], hi: [5.0, 7.0, 60.0], pivot: [0.0, 0.0, 52.0], kind: 0 },
-            PartSpec { lo: [-5.0, -8.0, 60.0], hi: [5.0, 8.0, 77.0], pivot: [0.0, 0.0, 60.0], kind: 1 },
-            PartSpec { lo: [-4.0, -4.0, 78.0], hi: [4.0, 4.0, 90.0], pivot: [0.0, 0.0, 78.0], kind: 2 },
-            PartSpec { lo: [-3.0, -14.0, 64.0], hi: [3.0, -9.0, 76.0], pivot: [0.0, -10.5, 74.0], kind: 3 },
-            PartSpec { lo: [-2.5, -17.0, 46.0], hi: [2.5, -11.0, 64.0], pivot: [0.0, -13.0, 64.0], kind: 4 },
-            PartSpec { lo: [-3.0, 9.0, 64.0], hi: [3.0, 14.0, 76.0], pivot: [0.0, 10.5, 74.0], kind: 5 },
-            PartSpec { lo: [-2.5, 11.0, 46.0], hi: [2.5, 17.0, 64.0], pivot: [0.0, 13.0, 64.0], kind: 6 },
-            PartSpec { lo: [-4.0, -8.5, 28.0], hi: [4.0, -3.5, 48.0], pivot: [0.0, -6.0, 48.0], kind: 7 },
-            PartSpec { lo: [-3.0, -10.0, 5.0], hi: [3.0, -5.0, 28.0], pivot: [0.0, -7.5, 28.0], kind: 8 },
-            PartSpec { lo: [-3.0, -10.0, 0.0], hi: [7.0, -5.0, 5.0], pivot: [0.0, -7.5, 5.0], kind: 8 },
-            PartSpec { lo: [-4.0, 3.5, 28.0], hi: [4.0, 8.5, 48.0], pivot: [0.0, 6.0, 48.0], kind: 9 },
-            PartSpec { lo: [-3.0, 5.0, 5.0], hi: [3.0, 10.0, 28.0], pivot: [0.0, 7.5, 28.0], kind: 10 },
-            PartSpec { lo: [-3.0, 5.0, 0.0], hi: [7.0, 10.0, 5.0], pivot: [0.0, 7.5, 5.0], kind: 10 },
+            PartSpec {
+                lo: [-5.0, -7.0, 48.0],
+                hi: [5.0, 7.0, 60.0],
+                pivot: [0.0, 0.0, 52.0],
+                kind: 0,
+            },
+            PartSpec {
+                lo: [-5.0, -8.0, 60.0],
+                hi: [5.0, 8.0, 77.0],
+                pivot: [0.0, 0.0, 60.0],
+                kind: 1,
+            },
+            PartSpec {
+                lo: [-4.0, -4.0, 78.0],
+                hi: [4.0, 4.0, 90.0],
+                pivot: [0.0, 0.0, 78.0],
+                kind: 2,
+            },
+            PartSpec {
+                lo: [-3.0, -14.0, 64.0],
+                hi: [3.0, -9.0, 76.0],
+                pivot: [0.0, -10.5, 74.0],
+                kind: 3,
+            },
+            PartSpec {
+                lo: [-2.5, -17.0, 46.0],
+                hi: [2.5, -11.0, 64.0],
+                pivot: [0.0, -13.0, 64.0],
+                kind: 4,
+            },
+            PartSpec {
+                lo: [-3.0, 9.0, 64.0],
+                hi: [3.0, 14.0, 76.0],
+                pivot: [0.0, 10.5, 74.0],
+                kind: 5,
+            },
+            PartSpec {
+                lo: [-2.5, 11.0, 46.0],
+                hi: [2.5, 17.0, 64.0],
+                pivot: [0.0, 13.0, 64.0],
+                kind: 6,
+            },
+            PartSpec {
+                lo: [-4.0, -8.5, 28.0],
+                hi: [4.0, -3.5, 48.0],
+                pivot: [0.0, -6.0, 48.0],
+                kind: 7,
+            },
+            PartSpec {
+                lo: [-3.0, -10.0, 5.0],
+                hi: [3.0, -5.0, 28.0],
+                pivot: [0.0, -7.5, 28.0],
+                kind: 8,
+            },
+            PartSpec {
+                lo: [-3.0, -10.0, 0.0],
+                hi: [7.0, -5.0, 5.0],
+                pivot: [0.0, -7.5, 5.0],
+                kind: 8,
+            },
+            PartSpec {
+                lo: [-4.0, 3.5, 28.0],
+                hi: [4.0, 8.5, 48.0],
+                pivot: [0.0, 6.0, 48.0],
+                kind: 9,
+            },
+            PartSpec {
+                lo: [-3.0, 5.0, 5.0],
+                hi: [3.0, 10.0, 28.0],
+                pivot: [0.0, 7.5, 28.0],
+                kind: 10,
+            },
+            PartSpec {
+                lo: [-3.0, 5.0, 0.0],
+                hi: [7.0, 10.0, 5.0],
+                pivot: [0.0, 7.5, 5.0],
+                kind: 10,
+            },
         ];
 
         let mut base_pts: Vec<([f32; 3], usize)> = Vec::new();
         let mut indices: Vec<u32> = Vec::new();
         let box_tris = [
-            [0, 1, 2], [0, 2, 3], [4, 6, 5], [4, 7, 6], [0, 4, 5], [0, 5, 1],
-            [1, 5, 6], [1, 6, 2], [2, 6, 7], [2, 7, 3], [3, 7, 4], [3, 4, 0],
+            [0, 1, 2],
+            [0, 2, 3],
+            [4, 6, 5],
+            [4, 7, 6],
+            [0, 4, 5],
+            [0, 5, 1],
+            [1, 5, 6],
+            [1, 6, 2],
+            [2, 6, 7],
+            [2, 7, 3],
+            [3, 7, 4],
+            [3, 4, 0],
         ];
         for (pi, part) in parts.iter().enumerate() {
             let base = base_pts.len() as u32;
             let [x0, y0, z0] = part.lo;
             let [x1, y1, z1] = part.hi;
             let corners = [
-                [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
-                [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+                [x0, y0, z0],
+                [x1, y0, z0],
+                [x1, y1, z0],
+                [x0, y1, z0],
+                [x0, y0, z1],
+                [x1, y0, z1],
+                [x1, y1, z1],
+                [x0, y1, z1],
             ];
             for p in corners {
                 base_pts.push((p, pi));
@@ -664,13 +745,29 @@ mod tests {
                         q
                     }
                     3 => rot_around(p, parts[3].pivot, &r_larm),
-                    4 => rot_around(rot_around(p, parts[4].pivot, &r_lfore), parts[3].pivot, &r_larm),
+                    4 => rot_around(
+                        rot_around(p, parts[4].pivot, &r_lfore),
+                        parts[3].pivot,
+                        &r_larm,
+                    ),
                     5 => rot_around(p, parts[5].pivot, &r_rarm),
-                    6 => rot_around(rot_around(p, parts[6].pivot, &r_rfore), parts[5].pivot, &r_rarm),
+                    6 => rot_around(
+                        rot_around(p, parts[6].pivot, &r_rfore),
+                        parts[5].pivot,
+                        &r_rarm,
+                    ),
                     7 => rot_around(p, parts[7].pivot, &r_lleg),
-                    8 => rot_around(rot_around(p, parts[8].pivot, &r_lcalf), parts[7].pivot, &r_lleg),
+                    8 => rot_around(
+                        rot_around(p, parts[8].pivot, &r_lcalf),
+                        parts[7].pivot,
+                        &r_lleg,
+                    ),
                     9 => rot_around(p, parts[9].pivot, &r_rleg),
-                    _ => rot_around(rot_around(p, parts[10].pivot, &r_rcalf), parts[9].pivot, &r_rleg),
+                    _ => rot_around(
+                        rot_around(p, parts[10].pivot, &r_rcalf),
+                        parts[9].pivot,
+                        &r_rleg,
+                    ),
                 };
                 frame.push(pt);
             }
@@ -690,7 +787,10 @@ mod tests {
         mesh.skeleton.add_bone(IrBone::new("root", -1));
         for &(p, _) in &base_pts {
             let mut v = IrVertex::new(p, [0.5, 0.5]);
-            v.influences.push(IrInfluence { bone: 0, weight: 1.0 });
+            v.influences.push(IrInfluence {
+                bone: 0,
+                weight: 1.0,
+            });
             mesh.add_vertex(v);
         }
         mesh.indices = indices;
@@ -859,7 +959,11 @@ mod tests {
             ("Male1", "UnrealI.u", &["Male1"][..]),
             ("TNali", "epiccustommodels.u", &["tnalimesh", "TNali"][..]),
             ("TCowMesh", "epiccustommodels.u", &["TCowMesh"][..]),
-            ("SkaarjTrooper", "UnrealI.u", &["sktrooper", "SkaarjTrooper"][..]),
+            (
+                "SkaarjTrooper",
+                "UnrealI.u",
+                &["sktrooper", "SkaarjTrooper"][..],
+            ),
         ];
 
         println!(
@@ -883,10 +987,12 @@ mod tests {
         );
         println!("{}", "-".repeat(134));
 
-        for (label_name, pkg_name, aliases, psk_opt) in tier1
-            .into_iter()
-            .map(|(n, p, o)| (n, p, vec![n], o))
-            .chain(tier2.into_iter().map(|(n, p, al)| (n, p, al.to_vec(), None)))
+        for (label_name, pkg_name, aliases, psk_opt) in
+            tier1.into_iter().map(|(n, p, o)| (n, p, vec![n], o)).chain(
+                tier2
+                    .into_iter()
+                    .map(|(n, p, al)| (n, p, al.to_vec(), None)),
+            )
         {
             let Some(pkg_path) = resolve_pkg_ci(&ut99_sys, pkg_name) else {
                 println!("{label_name:<14} SKIPPED ({pkg_name} not found)");
@@ -1069,7 +1175,11 @@ mod tests {
                     local_p[1] *= 2.0;
                 }
                 let rp = mat3_mul_vec(&xfs[b].0, local_p);
-                pts.push([rp[0] + xfs[b].1[0], rp[1] + xfs[b].1[1], rp[2] + xfs[b].1[2]]);
+                pts.push([
+                    rp[0] + xfs[b].1[0],
+                    rp[1] + xfs[b].1[1],
+                    rp[2] + xfs[b].1[2],
+                ]);
             }
             frames.push(pts);
             let wp = xfs[1].1;
@@ -1115,7 +1225,10 @@ mod tests {
         assert_eq!(baked.mesh.morph_targets.len(), frames.len() - 1);
         assert_eq!(report.residual_morph_count, 1);
         assert_eq!(baked.mesh.morph_sequences, vm.morph_sequences);
-        assert!(report.max_error_uu <= opts.residual_threshold_uu + 1e-4, "{report:?}");
+        assert!(
+            report.max_error_uu <= opts.residual_threshold_uu + 1e-4,
+            "{report:?}"
+        );
 
         // Below-threshold frames 1 and 3 carry exact zero deltas.
         for zero_idx in [0usize, 2usize] {
@@ -1143,18 +1256,32 @@ mod tests {
             .vertices
             .iter()
             .zip(&baked.mesh.morph_targets[1].position_deltas)
-            .map(|(v, &d)| [v.position[0] + d[0], v.position[1] + d[1], v.position[2] + d[2]])
+            .map(|(v, &d)| {
+                [
+                    v.position[0] + d[0],
+                    v.position[1] + d[1],
+                    v.position[2] + d[2],
+                ]
+            })
             .collect();
         let infs: Vec<Vec<(usize, f32)>> = baked
             .mesh
             .vertices
             .iter()
-            .map(|v| v.influences.iter().map(|i| (i.bone as usize, i.weight)).collect())
+            .map(|v| {
+                v.influences
+                    .iter()
+                    .map(|i| (i.bone as usize, i.weight))
+                    .collect()
+            })
             .collect();
         let lbs_pre = super::procrustes::eval_lbs(&pre_morphed_bind, &infs, &bind_out, &pose_f2);
         for (i, (&got, &want)) in lbs_pre.iter().zip(&frames[2]).enumerate() {
             let err = weld::dist3(got, want);
-            assert!(err < 1e-3, "vert {i} pre-skinning LBS mismatch: err={err}, got={got:?}, want={want:?}");
+            assert!(
+                err < 1e-3,
+                "vert {i} pre-skinning LBS mismatch: err={err}, got={got:?}, want={want:?}"
+            );
         }
 
         // Verify `delta_pre` actually inverted the ~65-deg bone rotation (differs from post-skinning delta).
@@ -1174,8 +1301,7 @@ mod tests {
         );
 
         // Verify glTF export produces both skeletal and morph weight animations cleanly.
-        let doc = crate::export::gltf::export_character(&baked, "test.bin")
-            .expect("gltf export");
+        let doc = crate::export::gltf::export_character(&baked, "test.bin").expect("gltf export");
         assert_eq!(doc.stats.animation_count, 2);
     }
 }

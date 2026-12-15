@@ -8,8 +8,8 @@
 
 use crate::ir::mesh::smooth_vertex_normals;
 use crate::ir::{
-    IrAnimSequence, IrBone, IrBoneTrack, IrCharacter, IrInfluence, IrMorphSequence,
-    IrMorphTarget, IrSkeletalMesh,
+    IrAnimSequence, IrBone, IrBoneTrack, IrCharacter, IrInfluence, IrMorphSequence, IrMorphTarget,
+    IrSkeletalMesh,
 };
 
 use super::procrustes::{
@@ -62,7 +62,9 @@ pub fn build_character(
     for b in 0..n_bones {
         let parent = rig.skeleton.bones[b].parent;
         let has_parent = parent >= 0 && (parent as usize) < b;
-        let is_weapon = rig.skeleton.bones[b].name.eq_ignore_ascii_case("Bone_weapon");
+        let is_weapon = rig.skeleton.bones[b]
+            .name
+            .eq_ignore_ascii_case("Bone_weapon");
         let bind_t = rig.skeleton.bones[b].bind_translation;
         for f in 0..f_count {
             let (rb, tb) = rig.bone_poses[b][f];
@@ -365,11 +367,7 @@ fn weapon_frame_from_tri(tri: [[f32; 3]; 3]) -> Option<Transform3> {
     let z_hint = norm3(sub3(v0, v2))?;
     let y = norm3(cross3(z_hint, x))?;
     let z = cross3(x, y);
-    let r: Mat3 = [
-        [x[0], y[0], z[0]],
-        [x[1], y[1], z[1]],
-        [x[2], y[2], z[2]],
-    ];
+    let r: Mat3 = [[x[0], y[0], z[0]], [x[1], y[1], z[1]], [x[2], y[2], z[2]]];
     Some((r, v0))
 }
 

@@ -96,8 +96,7 @@ impl WeldedMesh {
 
         let mut wedge_to_vert = vec![0usize; wedge_count];
         let mut vert_to_wedges: Vec<Vec<usize>> = Vec::new();
-        let mut grid: HashMap<(i64, i64, i64), Vec<usize>> =
-            HashMap::with_capacity(wedge_count);
+        let mut grid: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::with_capacity(wedge_count);
 
         for w in 0..wedge_count {
             let p0 = raw_frames[0][w];

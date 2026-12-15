@@ -34,9 +34,27 @@ pub fn optimize_ssdr(
     // Warm-up with unconstrained rigid poses + inverse-skinning bind refinement
     // so PC-vs-PS2 surface differences do not pollute kinematic joint fits.
     if opts.rigid_bone_lengths {
-        run_bcd(welded, rig, false, false, &rigid_head_locked, max_inf, height, 2);
+        run_bcd(
+            welded,
+            rig,
+            false,
+            false,
+            &rigid_head_locked,
+            max_inf,
+            height,
+            2,
+        );
         refine_bind_positions_unposed(welded, rig, &ref_bind_positions, height);
-        run_bcd(welded, rig, false, false, &rigid_head_locked, max_inf, height, 2);
+        run_bcd(
+            welded,
+            rig,
+            false,
+            false,
+            &rigid_head_locked,
+            max_inf,
+            height,
+            2,
+        );
         calibrate_pc_joint_centers(welded, rig, height);
         update_bone_transforms(welded, rig, false);
         update_bone_transforms_pinned_subtree(welded, rig);
@@ -47,7 +65,16 @@ pub fn optimize_ssdr(
                 refine_bind_positions_unposed(welded, rig, &ref_bind_positions, height);
             }
         }
-        run_bcd(welded, rig, true, false, &rigid_head_locked, max_inf, height, 3);
+        run_bcd(
+            welded,
+            rig,
+            true,
+            false,
+            &rigid_head_locked,
+            max_inf,
+            height,
+            3,
+        );
         optimize_pinned_bind_offsets(welded, rig, &ref_bind_globals, height);
         update_bone_transforms_pinned_subtree(welded, rig);
         refine_bind_positions_unposed(welded, rig, &ref_bind_positions, height);
@@ -55,9 +82,27 @@ pub fn optimize_ssdr(
         return 0;
     }
 
-    run_bcd(welded, rig, false, false, &rigid_head_locked, max_inf, height, 4);
+    run_bcd(
+        welded,
+        rig,
+        false,
+        false,
+        &rigid_head_locked,
+        max_inf,
+        height,
+        4,
+    );
     refine_bind_positions_unposed(welded, rig, &ref_bind_positions, height);
-    run_bcd(welded, rig, false, false, &rigid_head_locked, max_inf, height, 6);
+    run_bcd(
+        welded,
+        rig,
+        false,
+        false,
+        &rigid_head_locked,
+        max_inf,
+        height,
+        6,
+    );
 
     // Adaptive `Aux_*` helper bone spawning (HighFidelity / Lossless).
     if opts.preset == SkeletalBakePreset::GameReady {
@@ -86,7 +131,9 @@ pub fn optimize_ssdr(
                 .filter(|&u| rmse[u] >= spawn_thresh)
                 .filter(|&u| {
                     let p = rig.bind_positions[u];
-                    aux_positions.iter().all(|&ap| dist3(p, ap) >= spacing_guard)
+                    aux_positions
+                        .iter()
+                        .all(|&ap| dist3(p, ap) >= spacing_guard)
                 })
                 .max_by(|&a, &b| rmse[a].total_cmp(&rmse[b]));
 
@@ -143,7 +190,12 @@ pub fn optimize_ssdr(
             let mut patch_set: HashSet<usize> = HashSet::new();
             patch_set.insert(u_seed);
             for &(nb1, _) in &welded.adj[u_seed] {
-                if !is_incompat(&rig.bone_side, &rig.bone_dist, p_bone, rig.weights[nb1][0].0) {
+                if !is_incompat(
+                    &rig.bone_side,
+                    &rig.bone_dist,
+                    p_bone,
+                    rig.weights[nb1][0].0,
+                ) {
                     patch_set.insert(nb1);
                 }
                 for &(nb2, _) in &welded.adj[nb1] {
@@ -171,8 +223,8 @@ pub fn optimize_ssdr(
                 .collect();
             for f in 0..f_count {
                 let dst_patch: Vec<[f32; 3]> = patch.iter().map(|&u| welded.frames[f][u]).collect();
-                let (r_skin, t_skin) =
-                    fit_rigid_horn_opt(&src_patch, &dst_patch, &w_patch).unwrap_or_else(|| {
+                let (r_skin, t_skin) = fit_rigid_horn_opt(&src_patch, &dst_patch, &w_patch)
+                    .unwrap_or_else(|| {
                         let (rp_f, tp_f) = rig.bone_poses[p_bone][f];
                         let r_sk = mat3_mul(&rp_f, &mat3_transpose(&rp));
                         let r_tp = mat3_mul_vec(&r_sk, tp);
@@ -193,8 +245,7 @@ pub fn optimize_ssdr(
             let n_b = rig.skeleton.bones.len();
             let deltas_per_frame: Vec<Vec<Transform3>> = (0..f_count)
                 .map(|f| {
-                    let pose_f: Vec<Transform3> =
-                        (0..n_b).map(|b| rig.bone_poses[b][f]).collect();
+                    let pose_f: Vec<Transform3> = (0..n_b).map(|b| rig.bone_poses[b][f]).collect();
                     skin_deltas(&rig.bind_globals, &pose_f)
                 })
                 .collect();
@@ -291,7 +342,14 @@ fn run_bcd(
     let mut prev_rmse = f32::INFINITY;
     for iter in 0..max_iters {
         update_bone_transforms(welded, rig, rigid_bone_lengths);
-        update_skin_weights(welded, rig, rigid_head_locked, max_inf, height, irls_weights);
+        update_skin_weights(
+            welded,
+            rig,
+            rigid_head_locked,
+            max_inf,
+            height,
+            irls_weights,
+        );
         sanitize_edge_weights(welded, rig, rigid_head_locked, height);
         let rmse = mean_vertex_rmse(welded, rig);
         if iter >= 3 && (prev_rmse - rmse).abs() < 1e-4 {
@@ -414,11 +472,7 @@ fn refine_bind_positions_unposed(
 /// using relative-motion least squares `solve_joint_center_with_prior` on
 /// free rigid bone trajectories, keeping updates only when relative discrepancy
 /// improves materially (>= 15%) and stays within `0.03 * height` of `prior`.
-fn calibrate_pc_joint_centers(
-    welded: &WeldedMesh,
-    rig: &mut RigTransferOutput,
-    height: f32,
-) {
+fn calibrate_pc_joint_centers(welded: &WeldedMesh, rig: &mut RigTransferOutput, height: f32) {
     let n_bones = rig.skeleton.bones.len();
     let f_count = welded.frame_count();
     if f_count < 2 || n_bones < 2 {
@@ -456,7 +510,8 @@ fn calibrate_pc_joint_centers(
         }
         let p = parent as usize;
         let nl = rig.skeleton.bones[b].name.to_ascii_lowercase();
-        if nl.contains("pelvis") || nl.contains("hips") || vert_counts[b] < 6 || vert_counts[p] < 6 {
+        if nl.contains("pelvis") || nl.contains("hips") || vert_counts[b] < 6 || vert_counts[p] < 6
+        {
             continue;
         }
         let mut max_rel_cos_diff = 0.0f32;
@@ -488,8 +543,14 @@ fn calibrate_pc_joint_centers(
         let jnt_sse = |c: [f32; 3]| -> f64 {
             (0..f_count)
                 .map(|f| {
-                    let vp = add3(mat3_mul_vec(&deltas_by_bone[p][f].0, c), deltas_by_bone[p][f].1);
-                    let vb = add3(mat3_mul_vec(&deltas_by_bone[b][f].0, c), deltas_by_bone[b][f].1);
+                    let vp = add3(
+                        mat3_mul_vec(&deltas_by_bone[p][f].0, c),
+                        deltas_by_bone[p][f].1,
+                    );
+                    let vb = add3(
+                        mat3_mul_vec(&deltas_by_bone[b][f].0, c),
+                        deltas_by_bone[b][f].1,
+                    );
                     let d = sub3(vp, vb);
                     (d[0] as f64).powi(2) + (d[1] as f64).powi(2) + (d[2] as f64).powi(2)
                 })
@@ -1014,7 +1075,11 @@ fn update_bone_transforms_pinned_subtree(welded: &WeldedMesh, rig: &mut RigTrans
         })
         .collect();
     let root_vert_is_core: Vec<bool> = (0..nw)
-        .map(|u| rig.weights[u].iter().any(|&(b, w)| w >= 0.25 && is_core_bone[b]))
+        .map(|u| {
+            rig.weights[u]
+                .iter()
+                .any(|&(b, w)| w >= 0.25 && is_core_bone[b])
+        })
         .collect();
 
     let mut pred = vec![[0.0f32; 3]; nw];
@@ -1507,10 +1572,8 @@ fn sanitize_edge_weights(
 
     for _ in 0..3 {
         let mut changed = false;
-        for (u, (&head_locked, adj_u)) in rigid_head_locked
-            .iter()
-            .zip(welded.adj.iter())
-            .enumerate()
+        for (u, (&head_locked, adj_u)) in
+            rigid_head_locked.iter().zip(welded.adj.iter()).enumerate()
         {
             if head_locked || adj_u.is_empty() {
                 continue;

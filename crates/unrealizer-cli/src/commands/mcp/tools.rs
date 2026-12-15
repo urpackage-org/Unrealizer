@@ -1638,7 +1638,10 @@ mod tests {
             }),
             &cfg,
         );
-        assert!(matches!(bad_preset, Err(ToolDispatchError::InvalidParams(_))));
+        assert!(matches!(
+            bad_preset,
+            Err(ToolDispatchError::InvalidParams(_))
+        ));
 
         let bad_max_bones = call_tool(
             "unrealizer_convert",

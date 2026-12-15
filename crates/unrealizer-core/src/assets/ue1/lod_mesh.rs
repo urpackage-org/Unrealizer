@@ -238,11 +238,8 @@ fn build_mesh(name: &str, base: &MeshBase, lod: bool) -> Result<IrSkeletalMesh> 
     let has_weapon_tri = lod && base.special_verts >= 3 && frame_verts >= 3;
     if has_weapon_tri {
         mesh.weapon_triangle_frames.reserve(anim_frames);
-        mesh.weapon_triangle_frames.push([
-            base_positions[0],
-            base_positions[1],
-            base_positions[2],
-        ]);
+        mesh.weapon_triangle_frames
+            .push([base_positions[0], base_positions[1], base_positions[2]]);
     }
 
     for frame in 1..anim_frames {

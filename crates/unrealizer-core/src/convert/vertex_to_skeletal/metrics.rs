@@ -9,8 +9,7 @@ use crate::ir::{IrCharacter, IrSkeletalMesh, IrSkeleton};
 
 use super::procrustes::{eval_fk, eval_lbs, mat3_det, quat_dot};
 use super::ref_fit::{
-    classify_bone_sides, skeleton_tree_distances, transfer_oracle_correspondence,
-    RigTransferOutput,
+    classify_bone_sides, skeleton_tree_distances, transfer_oracle_correspondence, RigTransferOutput,
 };
 use super::weld::{bounds, dist3, WeldedMesh};
 
@@ -118,8 +117,8 @@ pub fn evaluate_bake_report(
 
     for (si, seq) in character.animations.iter().enumerate() {
         let start_global = seq_starts.get(si).copied().unwrap_or(0);
-        let n_seq_frames = (seq.num_frames.max(0) as usize)
-            .min(welded.frame_count().saturating_sub(start_global));
+        let n_seq_frames =
+            (seq.num_frames.max(0) as usize).min(welded.frame_count().saturating_sub(start_global));
 
         // Build track lookup by bone index & count quaternion sign flips.
         let mut track_by_bone = vec![None; bone_count];
@@ -346,7 +345,8 @@ pub fn evaluate_against_oracle(
     // Evaluate both `baked` and an oracle Mode-1 fit in the exact same pose (`best_frame`),
     // so characters whose PC animations have no bind T/A-pose (`SGirl`/`FCommando` `Taunt1`)
     // compare raised arms cleanly against raised PS2 arms rather than static PSK A-pose.
-    let mut oracle_opts = super::VertexToSkeletalOptions::for_preset(super::SkeletalBakePreset::GameReady);
+    let mut oracle_opts =
+        super::VertexToSkeletalOptions::for_preset(super::SkeletalBakePreset::GameReady);
     oracle_opts.reference_rig = Some(oracle_ref.clone());
     let (oracle_posed, _) = super::bake_with_reference_rig(orig_mesh, &oracle_opts)?;
     let oracle_locals = locals_at_global_frame(
@@ -472,7 +472,8 @@ fn has_cross_limb_violation(
             let b1 = infs[i].0;
             let b2 = infs[j].0;
             if b1 < bone_side.len() && b2 < bone_side.len() {
-                let opp = bone_side[b1] != 0 && bone_side[b2] != 0 && bone_side[b1] != bone_side[b2];
+                let opp =
+                    bone_side[b1] != 0 && bone_side[b2] != 0 && bone_side[b1] != bone_side[b2];
                 if opp || bone_dist[b1][b2] >= 4 {
                     return true;
                 }

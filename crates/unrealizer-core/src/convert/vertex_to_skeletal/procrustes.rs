@@ -25,9 +25,7 @@ pub fn mat3_mul(a: &Mat3, b: &Mat3) -> Mat3 {
     let mut out = [[0.0f32; 3]; 3];
     for r in 0..3 {
         for c in 0..3 {
-            out[r][c] = (0..3)
-                .map(|k| a[r][k] as f64 * b[k][c] as f64)
-                .sum::<f64>() as f32;
+            out[r][c] = (0..3).map(|k| a[r][k] as f64 * b[k][c] as f64).sum::<f64>() as f32;
         }
     }
     out
@@ -684,10 +682,7 @@ pub fn detect_legacy_unreal_convention(mesh: &IrSkeletalMesh) -> bool {
 /// Evaluate world bone transforms `(R, t)` from `skeleton` (and optional local
 /// `(quat, translation)` overrides) using Unrealizer's IR convention (`i == 0`
 /// unconjugated, `i > 0` conjugated).
-pub fn eval_fk(
-    skeleton: &IrSkeleton,
-    locals: Option<&[([f32; 4], [f32; 3])]>,
-) -> Vec<Transform3> {
+pub fn eval_fk(skeleton: &IrSkeleton, locals: Option<&[([f32; 4], [f32; 3])]>) -> Vec<Transform3> {
     eval_fk_with_convention(skeleton, locals, true)
 }
 

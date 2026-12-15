@@ -595,6 +595,9 @@ pub fn read_model_polys(
         || pkg.header.is_unreal2()
         || (ue2 && pkg.header.version < 122 && !pkg.header.uses_uc1_names());
     let body = BspLayout {
+        uc2_xbox: pkg.header.is_uc2()
+            && pkg.header.version >= 150
+            && pkg.header.licensee_version == 1,
         ue2,
         early_ue2_utx,
         ut2003_pre,
@@ -687,6 +690,7 @@ pub fn read_model_polys(
 
 #[derive(Clone, Copy, Default)]
 struct BspLayout {
+    uc2_xbox: bool,
     ue2: bool,
     early_ue2_utx: bool,
     ut2003_pre: bool,
@@ -708,6 +712,13 @@ fn read_model_body(r: &mut PkgReader<'_>, layout: BspLayout) -> Result<ModelBody
         r.skip(16 + 8 + 1)?; // FPlane, ZoneMask (QWORD), NodeFlags
         let i_vert_pool = r.read_compact_index()?;
         let i_surf = r.read_compact_index()?;
+        // UC2 Xbox writes a full index slot from a WORD field. The high
+        // half is adjacent storage (often the back child), not index bits.
+        let i_surf = if layout.uc2_xbox {
+            i_surf & 0xffff
+        } else {
+            i_surf
+        };
         for _ in 0..ci_tail_count {
             r.read_compact_index()?; // iBack, iFront, iPlane, iCollisionBound[, iRenderBound]
         }
@@ -719,8 +730,13 @@ fn read_model_body(r: &mut PkgReader<'_>, layout: BspLayout) -> Result<ModelBody
         }
         r.skip(2)?; // iZone[2] (bytes)
         let num_vertices = r.read_u8()?;
-        r.skip(8)?; // iLeaf[2]
-        if !layout.stripped_v141 {
+        if layout.uc2_xbox {
+            // Five 16-bit fields instead of five INTs. Total node stride 82.
+            r.skip(10)?; // iLeaf[2], iSection, iFirstVertex, iLightMap
+        } else {
+            r.skip(8)?; // iLeaf[2]
+        }
+        if !layout.uc2_xbox && !layout.stripped_v141 {
             if layout.ut2003_pre || layout.early_ue2_utx {
                 r.skip(8)?; // iFirstVertex, iLightMap (8B tail)
             } else if layout.ue2 {
@@ -760,10 +776,20 @@ fn read_bsp_surf(r: &mut PkgReader<'_>, layout: BspLayout) -> Result<BspSurf> {
         // between PolyFlags and pBase.
         r.skip(13)?;
     }
-    let p_base = r.read_compact_index()?;
-    let v_normal = r.read_compact_index()?;
-    let v_texture_u = r.read_compact_index()?;
-    let v_texture_v = r.read_compact_index()?;
+    // As for iSurf, these remain four bytes on disk but are signed
+    // SWORD fields on Xbox. Preserve negative sentinel values.
+    let mut index = || -> Result<i32> {
+        let raw = r.read_compact_index()?;
+        Ok(if layout.uc2_xbox {
+            i32::from(raw as i16)
+        } else {
+            raw
+        })
+    };
+    let p_base = index()?;
+    let v_normal = index()?;
+    let v_texture_u = index()?;
+    let v_texture_v = index()?;
     let (pan_u, pan_v);
     if layout.ut2003_pre {
         // UT2003 pre-release (`v100..=109/25`): iLightMap, iBrushPoly, Actor, Plane(16).
@@ -1645,6 +1671,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(polys_68[0].vertices[1], [12.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn uc2_xbox_bsp_short_nodes_and_padded_indices() {
+        let mut pkg =
+            crate::package::Package::parse(&crate::package::build_minimal_ue1_package()).unwrap();
+        pkg.header.generation = EngineGeneration::Ue2;
+        pkg.header.version = 150;
+        pkg.header.licensee_version = 1;
+        let layout = BspLayout {
+            ue2: true,
+            uc2_xbox: true,
+            ..Default::default()
+        };
+        let mut buf = 1i32.to_le_bytes().to_vec();
+        let mut node = [0u8; 82];
+        node[29..33].copy_from_slice(&0xabcd_8001u32.to_le_bytes());
+        node[71] = 3;
+        buf.extend_from_slice(&node);
+        buf.extend_from_slice(&1i32.to_le_bytes());
+        buf.extend_from_slice(&[0; 8]); // material and flags
+        for low in [5u16, 6, 7, 0xffff] {
+            buf.extend_from_slice(&low.to_le_bytes());
+            buf.extend_from_slice(&[0xcd, 0xab]);
+        }
+        buf.extend_from_slice(&[0; 28]);
+        buf.extend_from_slice(&0i32.to_le_bytes()); // empty vertex pool
+        let mut r = PkgReader::new(&buf, &pkg);
+        let (nodes, surfaces, _) = read_model_body(&mut r, layout).unwrap();
+        assert_eq!(r.pos(), buf.len() as u64);
+        assert_eq!(nodes[0].i_surf, 0x8001);
+        assert_eq!(nodes[0].num_vertices, 3);
+        let s = &surfaces[0];
+        assert_eq!(
+            (s.p_base, s.v_normal, s.v_texture_u, s.v_texture_v),
+            (5, 6, 7, -1)
+        );
+        buf.pop();
+        assert!(read_model_body(&mut PkgReader::new(&buf, &pkg), layout).is_err());
     }
 
     #[test]

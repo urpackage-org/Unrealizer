@@ -1,5 +1,7 @@
 # Progress
 
+[December 15 UC2 Xbox BSP verification](stages/03-geometry/output/2026-12-15-uc2-xbox-bsp.md) covers 72 cooked map files and 58 PC controls. External mesh dependencies remain separate.
+
 Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.

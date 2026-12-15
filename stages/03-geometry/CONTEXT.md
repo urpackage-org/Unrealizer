@@ -1,5 +1,7 @@
 # Stage 03: Geometry
 
+[December 15 UC2 Xbox BSP verification](output/2026-12-15-uc2-xbox-bsp.md) covers 72 cooked map files and 58 PC controls. External mesh dependencies remain separate.
+
 Static meshes and skeletal meshes: deserialization, vertex format conversion, LODs, collision, export.
 
 ## Inputs

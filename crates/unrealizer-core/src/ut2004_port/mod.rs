@@ -26,6 +26,7 @@ pub mod ka;
 pub mod motion;
 pub mod port;
 pub mod pose;
+pub mod precision;
 pub mod ragdoll;
 pub mod team;
 pub mod upl;
@@ -49,6 +50,12 @@ pub use motion::{
 };
 pub use port::{port_bundle_to_ut2004, PortCalibrationSummary, PortOptions, PortOutput};
 pub use pose::{bounds, fk, floor_z, PawnXf, Rig, Xf, Q, V3};
+pub use precision::{
+    load_precision_closure, load_precision_source, load_precision_stock_baseline,
+    normalize_to_pawn_space, port_character_precision, stage_precision_port_to_ut2004,
+    PrecisionPortConfig, PrecisionPortMode, PrecisionPortOutput, PrecisionSourceEngine,
+    PrecisionStageOutput, PrecisionStageSummary,
+};
 pub use upl::{audit_upl, parse_upl, PlayerRecord, UplAudit};
 pub use ut99::{load_ut99_source, skin_vertex_mesh_to_skeleton};
 pub use verify::{

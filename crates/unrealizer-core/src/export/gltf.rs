@@ -51,6 +51,13 @@ pub fn export_character(character: &IrCharacter, bin_uri: &str) -> Result<GltfDo
     Ok(doc.finish(stats))
 }
 
+/// Export a character as a self-contained binary glTF 2.0 (`.glb`) payload.
+pub fn export_character_glb(character: &IrCharacter) -> Result<Vec<u8>> {
+    let (doc, stats) = build_character_document(character, "");
+    let finished = doc.finish_with(stats, false);
+    Ok(pack_glb(finished.json.as_bytes(), &finished.bin))
+}
+
 /// Export a resolved character closure as glTF 2.0: the same document as
 /// [`export_character`] plus one material per mesh slot (named from
 /// `closure.materials`) and images/textures for resolved slot textures,
@@ -803,7 +810,8 @@ struct GltfSampler {
 struct GltfBuffer {
     #[serde(rename = "byteLength")]
     byte_length: u32,
-    uri: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uri: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1449,7 +1457,12 @@ impl Document {
     }
 
     fn finish(self, stats: GltfStats) -> GltfDocument {
+        self.finish_with(stats, true)
+    }
+
+    fn finish_with(self, stats: GltfStats, pretty: bool) -> GltfDocument {
         let byte_length = self.bin.len() as u32;
+        let uri = (!self.bin_uri.is_empty()).then_some(self.bin_uri);
         let root = GltfRoot {
             asset: GltfAsset {
                 version: "2.0",
@@ -1467,10 +1480,7 @@ impl Document {
             buffers: if byte_length == 0 {
                 Vec::new()
             } else {
-                vec![GltfBuffer {
-                    byte_length,
-                    uri: self.bin_uri,
-                }]
+                vec![GltfBuffer { byte_length, uri }]
             },
             buffer_views: self.buffer_views,
             accessors: self.accessors,
@@ -1478,13 +1488,49 @@ impl Document {
             extensions_used: self.extensions_used,
             extensions: self.extensions,
         };
-        let json = serde_json::to_string_pretty(&root).expect("glTF JSON serialization");
+        let json = if pretty {
+            serde_json::to_string_pretty(&root).expect("glTF JSON serialization")
+        } else {
+            serde_json::to_string(&root).expect("glTF JSON serialization")
+        };
         GltfDocument {
             json,
             bin: self.bin,
             stats,
         }
     }
+}
+
+fn pack_glb(json_bytes: &[u8], bin_bytes: &[u8]) -> Vec<u8> {
+    let json_pad = (4 - (json_bytes.len() % 4)) % 4;
+    let json_chunk_len = json_bytes.len() + json_pad;
+    let has_bin = !bin_bytes.is_empty();
+    let bin_pad = if has_bin {
+        (4 - (bin_bytes.len() % 4)) % 4
+    } else {
+        0
+    };
+    let bin_chunk_len = bin_bytes.len() + bin_pad;
+    let total_len = 12 + 8 + json_chunk_len + if has_bin { 8 + bin_chunk_len } else { 0 };
+
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&0x4654_6C67u32.to_le_bytes()); // "glTF"
+    out.extend_from_slice(&2u32.to_le_bytes()); // GLB v2
+    out.extend_from_slice(&(total_len as u32).to_le_bytes());
+
+    out.extend_from_slice(&(json_chunk_len as u32).to_le_bytes());
+    out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes()); // "JSON"
+    out.extend_from_slice(json_bytes);
+    out.resize(out.len() + json_pad, b' ');
+
+    if has_bin {
+        out.extend_from_slice(&(bin_chunk_len as u32).to_le_bytes());
+        out.extend_from_slice(&0x004E_4942u32.to_le_bytes()); // "BIN\0"
+        out.extend_from_slice(bin_bytes);
+        out.resize(out.len() + bin_pad, 0);
+    }
+
+    out
 }
 
 /// glTF requires unit-length normals. Source meshes sometimes carry zero

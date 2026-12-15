@@ -1122,6 +1122,7 @@ struct BipedLandmarks {
     z_shoulder: f32,
     z_hip_est: f32,
     sh_hw: f32,
+    hip_lat_mid: f32,
     region_of: Vec<u8>,
 }
 
@@ -1253,14 +1254,47 @@ fn label_motion_clusters_as_biped(
         (axes.z_crown - 0.385 * h).clamp(axes.z_crown - 0.44 * h, axes.z_crown - 0.33 * h);
     if let Some(zc) = z_crotch_opt {
         let z_from_c = zc + 0.045 * h;
-        if (z_from_c - z_hip_est).abs() <= 0.08 * h {
-            z_hip_est = 0.5 * (z_hip_est + z_from_c);
+        if (z_from_c - z_hip_est).abs() <= 0.16 * h && z_from_c >= axes.z0 + 0.38 * h {
+            z_hip_est = 0.35 * z_hip_est + 0.65 * z_from_c;
         }
     }
 
     // Reeb leg tubes strictly below crotch merge height so L/R thighs stay separated up to pelvis crease.
     let z_leg_cut = z_crotch_opt.map_or(z_hip_est - 0.03 * h, |zc| zc - 0.25);
     let reeb_leg_side = classify_leg_tubes_reeb(welded, pts, axes, z_leg_cut);
+    let mut l_leg_lats = Vec::new();
+    let mut r_leg_lats = Vec::new();
+    for (u, &s) in reeb_leg_side.iter().enumerate() {
+        if s == 1 {
+            l_leg_lats.push(lat_of(pts[u]));
+        } else if s == -1 {
+            r_leg_lats.push(lat_of(pts[u]));
+        }
+    }
+    let hip_lat_mid = if !l_leg_lats.is_empty() && !r_leg_lats.is_empty() {
+        let ml = l_leg_lats.iter().sum::<f32>() / l_leg_lats.len() as f32;
+        let mr = r_leg_lats.iter().sum::<f32>() / r_leg_lats.len() as f32;
+        0.5 * (ml + mr)
+    } else {
+        0.0
+    };
+    let is_bilateral_hip = |c: usize| -> bool {
+        if c_verts[c].len() < 8 {
+            return false;
+        }
+        if (lat_of(centroids[c]) - hip_lat_mid).abs() >= 0.045 * h {
+            return false;
+        }
+        let l_cnt = c_verts[c]
+            .iter()
+            .filter(|&&u| lat_of(pts[u]) - hip_lat_mid > 0.02 * h)
+            .count();
+        let r_cnt = c_verts[c]
+            .iter()
+            .filter(|&&u| lat_of(pts[u]) - hip_lat_mid < -0.02 * h)
+            .count();
+        l_cnt >= 4 && r_cnt >= 4 && l_cnt.min(r_cnt) * 5 >= c_verts[c].len()
+    };
 
     // Compute cluster adjacency, shared edge counts, and boundary points.
     let mut c_adj = vec![HashSet::<usize>::new(); k];
@@ -1347,8 +1381,15 @@ fn label_motion_clusters_as_biped(
             .fold(f32::INFINITY, f32::min);
         if cent[2] >= z_shoulder + 0.025 * h && lat.abs() < 0.095 * h {
             c_reg[c] = REG_HEAD;
-        } else if z_top <= z_hip_est - 0.02 * h && z_bot < z_hip_est - 0.08 * h {
-            c_reg[c] = if lat >= 0.0 { REG_LLEG } else { REG_RLEG };
+        } else if z_top <= z_hip_est - 0.02 * h
+            && z_bot < z_hip_est - 0.08 * h
+            && !is_bilateral_hip(c)
+        {
+            c_reg[c] = if lat - hip_lat_mid >= 0.0 {
+                REG_LLEG
+            } else {
+                REG_RLEG
+            };
         }
     }
 
@@ -1544,8 +1585,18 @@ fn label_motion_clusters_as_biped(
         mst_order.push(v);
     }
 
+    // Mark bifurcation parents serving both LLEG and RLEG subtrees so no leg swallows the pelvis.
+    let mut sub_has_lleg: Vec<bool> = (0..k).map(|c| c_reg[c] == REG_LLEG).collect();
+    let mut sub_has_rleg: Vec<bool> = (0..k).map(|c| c_reg[c] == REG_RLEG).collect();
+    for &c in mst_order.iter().rev() {
+        if let Some(p) = mst_parent[c] {
+            sub_has_lleg[p] |= sub_has_lleg[c];
+            sub_has_rleg[p] |= sub_has_rleg[c];
+        }
+    }
+
     // Propagate LLEG/RLEG upward cleanly to proximal Thigh clusters above crotch (`Soldier c11`, `Commando c18`)
-    // when those clusters are non-core and within hip height.
+    // when those clusters are non-core, non-bilateral, and strictly single-leg.
     for &c in mst_order.iter().rev() {
         if c == c_chest {
             continue;
@@ -1553,11 +1604,25 @@ fn label_motion_clusters_as_biped(
         if matches!(c_reg[c], REG_LLEG | REG_RLEG) {
             let mut cur = mst_parent[c];
             while let Some(p) = cur {
-                if p == c_chest || is_core_rigid[p] || c_reg[p] != C_UNASSIGNED {
+                if p == c_chest
+                    || is_core_rigid[p]
+                    || c_reg[p] != C_UNASSIGNED
+                    || is_bilateral_hip(p)
+                    || (sub_has_lleg[p] && sub_has_rleg[p])
+                {
                     break;
                 }
                 let p_cent = centroids[p];
-                if p_cent[2] <= z_hip_est + 0.055 * h && p_cent[2] < z_shoulder - 0.12 * h {
+                let hlat = lat_of(p_cent) - hip_lat_mid;
+                let same_side = if c_reg[c] == REG_LLEG {
+                    hlat > -0.015 * h
+                } else {
+                    hlat < 0.015 * h
+                };
+                if same_side
+                    && p_cent[2] <= z_hip_est + 0.055 * h
+                    && p_cent[2] < z_shoulder - 0.12 * h
+                {
                     c_reg[p] = c_reg[c];
                     cur = mst_parent[p];
                 } else {
@@ -1573,20 +1638,35 @@ fn label_motion_clusters_as_biped(
         if c == c_chest || c_reg[c] != C_UNASSIGNED {
             continue;
         }
+        if is_bilateral_hip(c) || (sub_has_lleg[c] && sub_has_rleg[c]) {
+            c_reg[c] = REG_CORE;
+            continue;
+        }
         let p = mst_parent[c].unwrap_or(c_chest);
-        if matches!(
-            c_reg[p],
-            REG_LARM | REG_RARM | REG_LLEG | REG_RLEG | REG_HEAD
-        ) {
+        if matches!(c_reg[p], REG_LARM | REG_RARM | REG_HEAD) {
             c_reg[c] = c_reg[p];
             continue;
         }
+        if matches!(c_reg[p], REG_LLEG | REG_RLEG) {
+            let cent = centroids[c];
+            let hlat = lat_of(cent) - hip_lat_mid;
+            let same_side = if c_reg[p] == REG_LLEG {
+                hlat > -0.015 * h
+            } else {
+                hlat < 0.015 * h
+            };
+            if same_side && cent[2] <= z_hip_est + 0.035 * h && cent[2] < z_shoulder - 0.12 * h {
+                c_reg[c] = c_reg[p];
+                continue;
+            }
+        }
         let cent = centroids[c];
         let lat = lat_of(cent);
+        let hlat = lat - hip_lat_mid;
         let fwd = fwd_of(cent);
         if cent[2] >= z_shoulder + 0.025 * h && lat.abs() < 0.095 * h {
             c_reg[c] = REG_HEAD;
-        } else if cent[2] >= z_hip_est + 0.065 * h && cent[2] <= axes.z_crown - 0.04 * h {
+        } else if cent[2] >= z_hip_est + 0.035 * h && cent[2] <= axes.z_crown - 0.04 * h {
             // Branch leaving Core onto an Arm (`|lat| >= 0.05 H`) or an independent moving anterior Hand (`fwd > 0.06 H`).
             if lat.abs() >= 0.048 * h {
                 c_reg[c] = if lat >= 0.0 { REG_LARM } else { REG_RARM };
@@ -1614,15 +1694,17 @@ fn label_motion_clusters_as_biped(
             } else {
                 c_reg[c] = if lat >= 0.0 { REG_LARM } else { REG_RARM };
             }
-        } else if cent[2] <= z_hip_est + 0.055 * h {
+        } else if cent[2] <= z_hip_est + 0.025 * h {
             let l_nbs = c_adj[c].iter().filter(|&&nb| c_reg[nb] == REG_LLEG).count();
             let r_nbs = c_adj[c].iter().filter(|&&nb| c_reg[nb] == REG_RLEG).count();
-            if l_nbs > r_nbs {
+            if l_nbs > 0 && r_nbs > 0 && hlat.abs() < 0.045 * h {
+                c_reg[c] = REG_CORE;
+            } else if l_nbs > r_nbs && hlat > -0.02 * h {
                 c_reg[c] = REG_LLEG;
-            } else if r_nbs > l_nbs {
+            } else if r_nbs > l_nbs && hlat < 0.02 * h {
                 c_reg[c] = REG_RLEG;
-            } else if lat.abs() >= 0.04 * h {
-                c_reg[c] = if lat >= 0.0 { REG_LLEG } else { REG_RLEG };
+            } else if hlat.abs() >= 0.04 * h {
+                c_reg[c] = if hlat >= 0.0 { REG_LLEG } else { REG_RLEG };
             } else {
                 c_reg[c] = REG_CORE;
             }
@@ -1648,6 +1730,15 @@ fn label_motion_clusters_as_biped(
             } else {
                 REG_RLEG
             };
+        }
+        // Detach opposite-hemisphere hip/crotch spill from single-leg clusters above leg cut.
+        if pts[u][2] >= z_leg_cut - 0.04 * h {
+            let hlat = lat_of(pts[u]) - hip_lat_mid;
+            if (region_of[u] == REG_LLEG && hlat < -0.025 * h)
+                || (region_of[u] == REG_RLEG && hlat > 0.025 * h)
+            {
+                region_of[u] = REG_CORE;
+            }
         }
     }
 
@@ -1861,6 +1952,7 @@ fn label_motion_clusters_as_biped(
         z_shoulder,
         z_hip_est,
         sh_hw,
+        hip_lat_mid,
         region_of,
     };
     (label, lm)
@@ -2221,8 +2313,9 @@ fn biped_bone_allowed_for_vert(
     }
     match reg {
         REG_CORE => {
-            (b == B_LTHIGH && lat > 0.012 * h && p[2] <= lm.z_hip_est + 0.065 * h)
-                || (b == B_RTHIGH && lat < -0.012 * h && p[2] <= lm.z_hip_est + 0.065 * h)
+            let hlat = lat - lm.hip_lat_mid;
+            (b == B_LTHIGH && hlat > 0.012 * h && p[2] <= lm.z_hip_est + 0.035 * h)
+                || (b == B_RTHIGH && hlat < -0.012 * h && p[2] <= lm.z_hip_est + 0.035 * h)
                 || (b == B_HEAD && p[2] >= lm.z_shoulder + 0.01 * h && lat.abs() < 0.095 * h)
                 || (b == B_LUARM
                     && lat > 0.075 * h
@@ -2509,7 +2602,8 @@ fn solve_biped_joint_centers(
     j_pos[B_HEAD] = solve_ball(arm_parent, B_HEAD, priors[B_HEAD], 0.050 * h);
 
     // Clamp hip lateral spread so L/R Thigh sockets cannot collapse inward toward Y=0.
-    let mid_hip_lat = 0.5 * (lat_of(j_pos[B_LTHIGH]) + lat_of(j_pos[B_RTHIGH]));
+    let raw_mid_hip_lat = 0.5 * (lat_of(j_pos[B_LTHIGH]) + lat_of(j_pos[B_RTHIGH]));
+    let mid_hip_lat = 0.35 * raw_mid_hip_lat + 0.65 * lm.hip_lat_mid;
     for (th, side) in [(B_LTHIGH, 1.0f32), (B_RTHIGH, -1.0f32)] {
         let cur_l = (lat_of(j_pos[th]) - mid_hip_lat) * side;
         let clamped_l = cur_l.clamp(0.042 * h, 0.085 * h);
@@ -2528,6 +2622,26 @@ fn solve_biped_joint_centers(
         if priors[ha][2] < priors[fa][2] - 0.02 * h && j_pos[ha][2] > j_pos[fa][2] - 0.02 * h {
             j_pos[ha] = priors[ha];
         }
+    }
+
+    // Enforce upright leg joint height bounds and parent->child descent (`Thigh -> Calf -> Foot`).
+    let clamp_z = |v: f32, lo: f32, hi: f32| v.clamp(lo, hi.max(lo));
+    for (th, cf, ft) in [(B_LTHIGH, B_LCALF, B_LFOOT), (B_RTHIGH, B_RCALF, B_RFOOT)] {
+        j_pos[th][2] = clamp_z(
+            j_pos[th][2],
+            lm.z_hip_est - 0.045 * h,
+            lm.z_hip_est + 0.055 * h,
+        );
+        j_pos[cf][2] = clamp_z(
+            j_pos[cf][2],
+            axes.z0 + 0.12 * h,
+            (j_pos[th][2] - 0.10 * h).min(lm.z_hip_est - 0.12 * h),
+        );
+        j_pos[ft][2] = clamp_z(
+            j_pos[ft][2],
+            axes.z0 + 0.015 * h,
+            (j_pos[cf][2] - 0.09 * h).min(lm.z_hip_est - 0.28 * h),
+        );
     }
 
     // Symmetrize L/R limb pairs around local midline (Pelvis center for legs, Shoulder/Head center for arms).
@@ -2587,7 +2701,7 @@ fn solve_biped_joint_centers(
             } else {
                 return;
             };
-            let (zl, zr) = if dz < 0.05 * h {
+            let (zl, zr) = if dz < 0.05 * h || (socket && l_idx == B_LTHIGH && dz < 0.16 * h) {
                 let zm = 0.5 * (jp[l_idx][2] + jp[r_idx][2]);
                 (zm, zm)
             } else {

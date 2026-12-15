@@ -1290,6 +1290,13 @@ fn update_skin_weights(
             if b < n_bones
                 && rig.skin_allowed[b]
                 && !is_incompat(&rig.bone_side, &rig.bone_dist, dom, b)
+                && !is_distal_limb_mismatch(
+                    &rig.skeleton.bones,
+                    &rig.bone_side,
+                    &rig.bone_dist,
+                    dom,
+                    b,
+                )
                 && !cands.contains(&b)
             {
                 cands.push(b);
@@ -1640,6 +1647,43 @@ fn sanitize_edge_weights(
             if let Some(w_new) = best_w {
                 rig.weights[u] = w_new;
                 changed = true;
+            } else {
+                // Opposite-side bridge (e.g. L Thigh <-> R Thigh across groin on coarse UE1 meshes):
+                // find common compatible neutral ancestor (`Pelvis`) and insert a smooth 60/40 blend
+                // so neither vertex jumps straight across opposite thighs.
+                let opp_nb = adj_u.iter().find_map(|&(nb, _)| {
+                    let dom_nb = rig.weights[nb][0].0;
+                    let s_u = rig.bone_side[dom_u];
+                    let s_n = rig.bone_side[dom_nb];
+                    (s_u != 0 && s_n != 0 && s_u != s_n).then_some(dom_nb)
+                });
+                if let Some(dom_nb) = opp_nb {
+                    let mut anc = rig.skeleton.bones[dom_u].parent;
+                    let mut guard = 0usize;
+                    let mut common_neutral = None;
+                    while anc >= 0 && (anc as usize) < n_bones && guard < n_bones {
+                        let a = anc as usize;
+                        if rig.skin_allowed[a]
+                            && rig.bone_side[a] == 0
+                            && !is_incompat(&rig.bone_side, &rig.bone_dist, a, dom_u)
+                            && !is_incompat(&rig.bone_side, &rig.bone_dist, a, dom_nb)
+                        {
+                            common_neutral = Some(a);
+                            break;
+                        }
+                        anc = rig.skeleton.bones[a].parent;
+                        guard += 1;
+                    }
+                    if let Some(pa) = common_neutral {
+                        let cand = if rig.weights[u].len() == 1 || rig.weights[u][0].1 > 0.70 {
+                            vec![(pa, 0.60), (dom_u, 0.40)]
+                        } else {
+                            vec![(pa, 1.0)]
+                        };
+                        rig.weights[u] = cand;
+                        changed = true;
+                    }
+                }
             }
         }
         if !changed {
@@ -1736,6 +1780,28 @@ fn mean_vertex_rmse(welded: &WeldedMesh, rig: &RigTransferOutput) -> f32 {
 fn is_incompat(bone_side: &[i8], bone_dist: &[Vec<usize>], b1: usize, b2: usize) -> bool {
     let opp = bone_side[b1] != 0 && bone_side[b2] != 0 && bone_side[b1] != bone_side[b2];
     bone_dist[b1][b2] >= 4 || opp
+}
+
+fn is_distal_limb_mismatch(
+    bones: &[crate::ir::IrBone],
+    bone_side: &[i8],
+    bone_dist: &[Vec<usize>],
+    dom: usize,
+    b: usize,
+) -> bool {
+    if bone_side[dom] == 0 && bone_side[b] != 0 && bone_dist[dom][b] >= 2 {
+        let nl = bones[b].name.to_ascii_lowercase();
+        if nl.contains("calf")
+            || nl.contains("foot")
+            || nl.contains("toe")
+            || nl.contains("forearm")
+            || nl.contains("hand")
+            || nl.contains("finger")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn short_region_name(bone_name: &str) -> String {

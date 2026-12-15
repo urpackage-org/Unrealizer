@@ -5,6 +5,7 @@
 pub mod character;
 pub mod map;
 pub mod material;
+pub mod precision_retarget;
 pub mod provenance;
 pub mod rest_pose;
 pub mod texture;

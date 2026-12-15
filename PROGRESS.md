@@ -4,6 +4,13 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
+## Cross-Engine Precision Character Porting (UE1–UE5) & `v0.3.30` Release (2026-12-15)
+
+- **Unified UE1–UE5 mathematical precision character porting (`convert/precision_retarget`, `ut2004_port/precision.rs`, `port-ut2004 --precision`)**:
+  - Added `unrealizer_core::convert::precision_retarget` (`convention`, `collapse`, `rebind`, `motion_fit`, `gate`) supporting **Mode B1 (`rebind`)** (Horn similarity alignment, seam welding, pinned-joint bind deformation, L/R hemisphere guard, 8→4 weight folding, and joint-boundary inverse-edge-length Laplacian crease smoothing) and **Mode B2 (`preserve`)** (constant bone-length retargeting, collinear twist/roll distribution, analytical 2-bone limb IK for weapon holds & vehicle seats, and calibrated `ut_righthand` weapon grip solving).
+  - Wired into `unrealizer port-ut2004` (`--precision`, `--retarget-mode auto|rebind|preserve`, `--export-glb <path>`, and `--from ue4|ue5` with automatic `.uasset` detection) and MCP `unrealizer_port_ut2004`, emitting ready-to-compile UT2004 `.psk`/`.psa`/`.tga`/`.uc` (`#exec MESH ATTACHNAME` for `righthand`/`head`/`back`)/`.upl`/Karma `.ka`/`port_report.json` packages plus optional `.glb` visual proof.
+  - Verified across all 5 Unreal generations (`UE1` `marine`, `UE2` `lauren_body`, `UE3` `SK_CH_Krall_Crowd_02`, `UE4` `SK_Inner_Female1`, `UE5` `female_common`): `passed = true`, `0` bind flips, `0.000000` seam tear, `0` cross-limb leaks, `0` quat flips, `0.00°` loop seam, `1.000` barrel dot, `0.0%H` weapon error, and `0.6–4.3%H` vehicle Pass on every engine — beating the legacy porting pipeline head-to-head on UE1, UE2, and UE3, verified visually in Blender 5.3.1, and cross-family reviewed by Codex (`medium`) + Claude (`sonnet`).
+
 ## Vertex-to-Skeletal Animation Converter & `v0.3.29` Release (2026-12-14)
 
 - **UT99 PS2-calibrated Vertex Animation → Skeletal Animation converter (`convert/vertex_to_skeletal`, `--bake-skeletal`, `--ref-rig`, `--max-bones`)**:

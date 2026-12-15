@@ -85,6 +85,21 @@ fn mcp_stdio_round_trip_and_build_map() {
                 "arguments": { "source": "mesh.ukx", "to": "fbx", "output": "../escape" }
             }
         }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "unrealizer_port_ut2004",
+                "arguments": {
+                    "source": "Char.uasset",
+                    "from": "ue5",
+                    "precision": true,
+                    "retarget_mode": "rebind",
+                    "export_glb": "../escape.glb"
+                }
+            }
+        }),
     ];
 
     for req in &requests {
@@ -104,7 +119,7 @@ fn mcp_stdio_round_trip_and_build_map() {
 
     let status = child.wait().unwrap();
     assert!(status.success(), "unrealizer mcp exited with {status}");
-    assert_eq!(frames.len(), 6, "expected 6 JSON-RPC replies");
+    assert_eq!(frames.len(), 7, "expected 7 JSON-RPC replies");
 
     assert_eq!(frames[0]["result"]["protocolVersion"], "2024-11-05");
     let tools = frames[1]["result"]["tools"].as_array().unwrap();
@@ -130,7 +145,13 @@ fn mcp_stdio_round_trip_and_build_map() {
     assert!(tools
         .iter()
         .any(|t| t["name"] == "unrealizer_verify_ut2004"));
-    assert!(tools.iter().any(|t| t["name"] == "unrealizer_port_ut2004"));
+    let port_ut = schema("unrealizer_port_ut2004");
+    assert_eq!(port_ut["properties"]["precision"]["type"], "boolean");
+    assert_eq!(port_ut["properties"]["retarget_mode"]["type"], "string");
+    assert_eq!(port_ut["properties"]["export_glb"]["type"], "string");
+    let from_enum = port_ut["properties"]["from"]["enum"].as_array().unwrap();
+    assert!(from_enum.contains(&json!("ue4")));
+    assert!(from_enum.contains(&json!("ue5")));
 
     assert_eq!(frames[2]["result"]["isError"], false);
     assert!(frames[2]["result"]["content"][0]["text"]
@@ -156,6 +177,15 @@ fn mcp_stdio_round_trip_and_build_map() {
             .unwrap()
             .contains("cannot contain `..`"));
     }
+
+    // Explicit check on request 7 (`unrealizer_port_ut2004` with escaping `export_glb`).
+    assert_eq!(frames[6]["id"], 7);
+    assert_eq!(frames[6]["result"]["isError"], true);
+    let port_err_text = frames[6]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        port_err_text.contains("cannot contain `..`"),
+        "expected path-traversal error on unrealizer_port_ut2004, got: {port_err_text}"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

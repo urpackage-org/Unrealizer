@@ -438,22 +438,25 @@ pub fn list_tools() -> Value {
         ),
         tool_def(
             "unrealizer_port_ut2004",
-            "Port a character from UT99/UE1, UC1, UC2, Unreal II (.gem), or UT3 (.upk/.xxx) mathematically into calibrated UT2004 build sources (.psk/.psa/.tga/.uc/.upl) with proof report. Still in testing and not perfect: tell the user to check the port in game.",
-            json!({
-                "source": { "type": "string", "description": "Path to source character package (.u, .ukx, .gem, .upk, .xxx) or UC1 XBoxGame.umd." },
-                "from": { "type": "string", "enum": ["auto", "ut99", "ue1", "uc1", "uc2", "unreal2", "u2", "ut3"], "description": "Optional source game adapter override (default auto)." },
-                "package": { "type": "string", "description": "Internal package name when reading from a UMOD/UMD container." },
-                "asset": { "type": "string", "description": "Optional body mesh name inside the source package." },
-                "head": { "type": "string", "description": "Optional companion UC2 head mesh name." },
-                "no_auto_head": { "type": "boolean", "description": "Disable UC2 *_Body/*_Head auto-pairing." },
-                "name": { "type": "string", "description": "Optional target UT2004 character/package name." },
-                "skins": { "type": "array", "items": { "type": "string" }, "description": "Optional extra skin texture packages." },
-                "anim_pkgs": { "type": "array", "items": { "type": "string" }, "description": "Optional external animation packages (e.g. UT3 CH_AnimHuman.upk, Unreal II *Anims.gem)." },
-                "ut2004": { "type": "string", "description": "Optional UT2004 install root for live stock calibration." },
-                "output": { "type": "string", "description": "Optional output folder inside `--output-dir`." },
-                "compile": { "type": "boolean", "description": "Stage into UT2004 install, run ucc make, patch FMeshMaterial indices, and verify binary .u (requires `--allow-install`)." },
-                "strict": { "type": "boolean", "description": "Fail the call if any mathematical check fails." }
-            }),
+            "Port a character from UT99/UE1, UC1, UC2, Unreal II (.gem), UT3 (.upk/.xxx), or UE4/UE5 (.uasset) mathematically into calibrated UT2004 build sources (.psk/.psa/.tga/.uc/.upl) with proof report. Still in testing and not perfect: tell the user to check the port in game.",
+            merge_ue_props(serde_json::Map::from_iter([
+                ("source".into(), json!({ "type": "string", "description": "Path to source character package (.u, .ukx, .gem, .upk, .xxx, .uasset) or UC1 XBoxGame.umd." })),
+                ("from".into(), json!({ "type": "string", "enum": ["auto", "ut99", "ue1", "uc1", "uc2", "unreal2", "u2", "ut3", "ue4", "ue5"], "description": "Optional source game/engine adapter override (default auto; ue4/ue5 auto-enable precision mode)." })),
+                ("package".into(), json!({ "type": "string", "description": "Internal package name when reading from a UMOD/UMD container." })),
+                ("asset".into(), json!({ "type": "string", "description": "Optional body mesh name inside the source package." })),
+                ("head".into(), json!({ "type": "string", "description": "Optional companion UC2/UT3 head mesh name." })),
+                ("no_auto_head".into(), json!({ "type": "boolean", "description": "Disable UC2 *_Body/*_Head auto-pairing." })),
+                ("name".into(), json!({ "type": "string", "description": "Optional target UT2004 character/package name." })),
+                ("skins".into(), json!({ "type": "array", "items": { "type": "string" }, "description": "Optional extra skin texture packages." })),
+                ("anim_pkgs".into(), json!({ "type": "array", "items": { "type": "string" }, "description": "Optional external animation packages (e.g. UT3 CH_AnimHuman.upk, Unreal II *Anims.gem)." })),
+                ("ut2004".into(), json!({ "type": "string", "description": "Optional UT2004 install root for live stock calibration." })),
+                ("output".into(), json!({ "type": "string", "description": "Optional output folder inside `--output-dir`." })),
+                ("precision".into(), json!({ "type": "boolean", "description": "Use the unified UE1-UE5 mathematical precision solver (auto-enabled for ue4/ue5 or .uasset sources)." })),
+                ("retarget_mode".into(), json!({ "type": "string", "enum": ["auto", "rebind", "b1", "rebind-to-target", "preserve", "b2", "preserve-source-rig"], "description": "Precision retargeting strategy: auto, rebind (B1), or preserve (B2) (implies precision)." })),
+                ("export_glb".into(), json!({ "type": "string", "description": "Optional .glb visual proof export path inside `--output-dir` (implies precision)." })),
+                ("compile".into(), json!({ "type": "boolean", "description": "Stage into UT2004 install, run ucc make, patch FMeshMaterial indices, and verify binary .u (requires `--allow-install`)." })),
+                ("strict".into(), json!({ "type": "boolean", "description": "Fail the call if any mathematical check fails." })),
+            ])),
             &["source"],
             write_annotations(true),
         ),
@@ -779,6 +782,21 @@ pub fn call_tool(name: &str, args: Value, cfg: &McpConfig) -> Result<Value, Tool
                 cmd.push(format!("--anim-pkg={a}"));
             }
             push_flag_str(&mut cmd, &args, "ut2004", "--ut2004");
+            if opt_bool(&args, "precision") {
+                cmd.push("--precision".into());
+            }
+            push_flag_str(&mut cmd, &args, "retarget_mode", "--retarget-mode");
+            if let Some(glb) = opt_str(&args, "export_glb") {
+                let glb_path = match resolve_output_path(
+                    cfg,
+                    Some(&glb),
+                    &format!("ut2004-ports/{stem}_{}.glb", next_seq()),
+                ) {
+                    Ok(p) => p,
+                    Err(e) => return Ok(err_text(format!("{e:#}"))),
+                };
+                cmd.push(format!("--export-glb={}", glb_path.display()));
+            }
             if compile {
                 cmd.push("--compile".into());
             }

@@ -146,6 +146,10 @@ pub struct IrSkeletalMesh {
     pub sockets: Vec<IrSocket>,
     /// `MeshOrigin` / `RotOrigin` / `MeshScale` of a UE2 skeletal mesh.
     pub legacy_placement: Option<LegacyMeshPlacement>,
+    /// Optional per-frame UE1 `SpecialVerts` weapon triangle `[v0, v1, v2]`
+    /// in baked mesh coordinates (`v0 -> v1` barrel forward, `v2 -> v0` up),
+    /// one entry per animation frame (`0..anim_frames`).
+    pub weapon_triangle_frames: Vec<[[f32; 3]; 3]>,
 }
 
 impl IrSkeletalMesh {
@@ -161,6 +165,7 @@ impl IrSkeletalMesh {
             morph_sequences: Vec::new(),
             sockets: Vec::new(),
             legacy_placement: None,
+            weapon_triangle_frames: Vec::new(),
         }
     }
 

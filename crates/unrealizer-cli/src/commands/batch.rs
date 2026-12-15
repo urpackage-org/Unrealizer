@@ -1176,7 +1176,18 @@ fn convert_items(
             ExportKind::SkeletalMesh | ExportKind::VertexMesh => {
                 let dest = output.join("meshes").join(&file);
                 item(result, &format!("mesh {name}"), || {
-                    super::convert::run(src, Some(name), "gltf", &dest, None, &[], &[], &[], false)
+                    super::convert::run(
+                        src,
+                        Some(name),
+                        "gltf",
+                        &dest,
+                        None,
+                        &[],
+                        &[],
+                        &[],
+                        &super::convert::BakeSkeletalOptions::default(),
+                        false,
+                    )
                 });
             }
             ExportKind::StaticMesh

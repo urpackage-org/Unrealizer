@@ -77,6 +77,15 @@ fn describe_target(target: &str) -> Result<&str, String> {
         })
 }
 
+/// Options for baking UE1 vertex animations (morph frames) into a skeletal
+/// rig + bone animations before glTF or FBX export.
+#[derive(Debug, Clone, Default)]
+pub struct BakeSkeletalOptions<'a> {
+    pub preset: Option<unrealizer_core::convert::vertex_to_skeletal::SkeletalBakePreset>,
+    pub ref_rig: Option<&'a Path>,
+    pub max_bones: Option<usize>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     source: &Path,
@@ -87,11 +96,15 @@ pub fn run(
     skins: &[std::path::PathBuf],
     search: &[std::path::PathBuf],
     anims: &[std::path::PathBuf],
+    bake: &BakeSkeletalOptions<'_>,
     json: bool,
 ) -> anyhow::Result<()> {
     let target_desc = describe_target(target).map_err(|e| anyhow::anyhow!("{e}"))?;
 
     if target == "gltf" || target == "fbx" {
+        if bake.preset.is_none() && (bake.ref_rig.is_some() || bake.max_bones.is_some()) && !json {
+            eprintln!("warning: --ref-rig / --max-bones are ignored without --bake-skeletal");
+        }
         // FBX shares the character routes; it carries every skin influence
         // (glTF stops at 4 per vertex in Unreal's importer).
         let fbx = target == "fbx";
@@ -104,19 +117,35 @@ pub fn run(
                 );
             }
         };
+        let warn_ignored_bake = |what: &str| {
+            if bake.preset.is_some() && !json {
+                eprintln!("warning: --bake-skeletal is ignored for {what}");
+            }
+        };
         let umap = super::ue45::is_ue45_umap(source);
         if umap {
             if fbx {
                 return Err(fbx_unsupported("a UE4/UE5 map"));
             }
             warn_ignored_anims();
+            warn_ignored_bake("a UE4/UE5 map");
             return super::ue45::convert_map(source, _output);
         }
         if matches!(
             unrealizer_core::games::catalog::sniff_file(source).ok(),
             Some(unrealizer_core::games::catalog::FileKind::Psk)
         ) {
-            return run_gltf_psk(source, asset, _output, report_path, skins, anims, json, fbx);
+            return run_gltf_psk(
+                source,
+                asset,
+                _output,
+                report_path,
+                skins,
+                anims,
+                bake,
+                json,
+                fbx,
+            );
         }
         if matches!(
             unrealizer_core::games::catalog::sniff_file(source).ok(),
@@ -148,21 +177,24 @@ pub fn run(
                         return Err(fbx_unsupported("a UE4/UE5 map"));
                     }
                     warn_ignored_anims();
+                    warn_ignored_bake("a UE4/UE5 map");
                     return super::ue45::convert_map(source, _output);
                 }
                 if fbx {
                     warn_ignored_anims();
+                    warn_ignored_bake("UE4/UE5 or .uasset meshes");
                     let (mesh, _) = super::ue45::read_mesh_named(&loaded, asset)?;
                     return write_mesh_fbx_dir(source, &mesh, _output, json);
                 }
             }
+            warn_ignored_bake("UE4/UE5 or .uasset meshes");
             return super::ue45::export_textured_gltf_with_search(
                 source, asset, anims, search, _output, json,
             );
         }
         warn_ignored_anims();
         if unrealizer_core::assets::ue1::is_loose_model_path(source) {
-            return run_gltf_loose_model(source, asset, _output, report_path, json, fbx);
+            return run_gltf_loose_model(source, asset, _output, report_path, bake, json, fbx);
         }
         if unrealizer_core::games::catalog::sniff_file(source).ok()
             == Some(unrealizer_core::games::catalog::FileKind::Golem)
@@ -174,6 +206,7 @@ pub fn run(
                 report_path,
                 skins,
                 search,
+                bake,
                 json,
                 fbx,
             );
@@ -182,6 +215,7 @@ pub fn run(
             if fbx {
                 return Err(fbx_unsupported("a map"));
             }
+            warn_ignored_bake("a map");
             return super::convert_map::run(source, _output, report_path, search, json);
         }
         let found;
@@ -204,9 +238,13 @@ pub fn run(
             report_path,
             skins,
             search,
+            bake,
             json,
             fbx,
         );
+    }
+    if bake.preset.is_some() && !json {
+        eprintln!("warning: --bake-skeletal is ignored for --to {target}");
     }
     if target == "ut2004" {
         if !anims.is_empty() {
@@ -476,6 +514,7 @@ fn run_gltf_closure(
     report_path: Option<&Path>,
     skins: &[std::path::PathBuf],
     search: &[std::path::PathBuf],
+    bake: &BakeSkeletalOptions<'_>,
     json: bool,
     fbx: bool,
 ) -> anyhow::Result<()> {
@@ -490,6 +529,9 @@ fn run_gltf_closure(
         Package::open(source).with_context(|| format!("failed to parse {}", source.display()))?;
     let generation = pkg.header.generation;
     if matches!(generation, EngineGeneration::Ue4 | EngineGeneration::Ue5) {
+        if bake.preset.is_some() && !json {
+            eprintln!("warning: --bake-skeletal is ignored for UE4/UE5 meshes");
+        }
         if fbx {
             let loaded = super::ue45::load(source)?;
             let (mesh, _) = super::ue45::read_mesh_named(&loaded, asset)?;
@@ -519,6 +561,9 @@ fn run_gltf_closure(
     // either when named explicitly with `--asset`, or when the package has no
     // SkeletalMesh exports (e.g., `.usx` files without `--asset`).
     if let Some((name, extra_count)) = pick_gltf_static_mesh(&pkg, asset) {
+        if bake.preset.is_some() && !json {
+            eprintln!("warning: --bake-skeletal is ignored for StaticMesh exports");
+        }
         if !skins.is_empty() && !json {
             eprintln!("  note: --skin is ignored when exporting a StaticMesh");
         }
@@ -611,7 +656,16 @@ fn run_gltf_closure(
     .context("failed to load mesh closure")
     .map_err(|e| super::explain_missing_asset(e, source))?;
 
-    write_gltf_closure_dir(source, asset, &closure, output_dir, report_path, json, fbx)
+    write_gltf_closure_dir(
+        source,
+        asset,
+        closure,
+        output_dir,
+        report_path,
+        bake,
+        json,
+        fbx,
+    )
 }
 
 fn write_mesh_fbx_dir(
@@ -656,6 +710,7 @@ fn run_gltf_golem(
     report_path: Option<&Path>,
     skins: &[std::path::PathBuf],
     search: &[std::path::PathBuf],
+    bake: &BakeSkeletalOptions<'_>,
     json: bool,
     fbx: bool,
 ) -> anyhow::Result<()> {
@@ -745,9 +800,10 @@ fn run_gltf_golem(
     write_gltf_closure_dir(
         &abs_source,
         asset,
-        &closure,
+        closure,
         output_dir,
         report_path,
+        bake,
         json,
         fbx,
     )
@@ -761,6 +817,7 @@ fn run_gltf_psk(
     report_path: Option<&Path>,
     skins: &[std::path::PathBuf],
     anims: &[std::path::PathBuf],
+    bake: &BakeSkeletalOptions<'_>,
     json: bool,
     fbx: bool,
 ) -> anyhow::Result<()> {
@@ -820,9 +877,10 @@ fn run_gltf_psk(
     write_gltf_closure_dir(
         &abs_source,
         asset,
-        &closure,
+        closure,
         output_dir,
         report_path,
+        bake,
         json,
         fbx,
     )
@@ -835,6 +893,7 @@ fn run_gltf_loose_model(
     asset: Option<&str>,
     output_dir: &Path,
     report_path: Option<&Path>,
+    bake: &BakeSkeletalOptions<'_>,
     json: bool,
     fbx: bool,
 ) -> anyhow::Result<()> {
@@ -888,9 +947,10 @@ fn run_gltf_loose_model(
     write_gltf_closure_dir(
         &abs(source),
         asset,
-        &closure,
+        closure,
         output_dir,
         report_path,
+        bake,
         json,
         fbx,
     )
@@ -900,19 +960,212 @@ pub(crate) fn sanitize_output_stem(name: &str) -> String {
     unrealizer_core::export::gltf::sanitize_file_stem(name, "asset")
 }
 
+/// Load a reference skeletal character from a `.psk` file or a UE1/UE2/UE3 package.
+fn load_reference_rig(ref_path: &Path) -> anyhow::Result<unrealizer_core::ir::IrCharacter> {
+    use unrealizer_core::convert::character::{
+        load_ue1_skeletal_closure, load_ue2_closure, load_ue3_closure,
+    };
+    use unrealizer_core::games::catalog::{sniff_file, FileKind};
+    use unrealizer_core::ir::closure::CharacterSource;
+    use unrealizer_core::ir::IrCharacter;
+    use unrealizer_core::package::{EngineGeneration, Package};
+
+    let is_psk = matches!(sniff_file(ref_path).ok(), Some(FileKind::Psk))
+        || ref_path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("psk"));
+    let mut character = if is_psk {
+        let bytes = std::fs::read(ref_path)
+            .with_context(|| format!("failed to read reference rig {}", ref_path.display()))?;
+        let stem = ref_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("ReferenceRig");
+        let mesh = unrealizer_core::assets::psk::read_psk(stem, &bytes)
+            .with_context(|| format!("failed to parse reference .psk {}", ref_path.display()))?;
+        let mut ch = IrCharacter::new(mesh.name.clone());
+        ch.skeleton = mesh.skeleton.clone();
+        ch.mesh = mesh;
+        ch
+    } else {
+        let (pkg, data) = Package::open(ref_path)
+            .with_context(|| format!("failed to parse reference rig {}", ref_path.display()))?;
+        let package_name = ref_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("RefPkg")
+            .to_string();
+        let closure = match pkg.header.generation {
+            EngineGeneration::Ue1 => load_ue1_skeletal_closure(
+                CharacterSource::Ue1Package {
+                    path: ref_path.display().to_string(),
+                    package_name,
+                    object_name: None,
+                },
+                &pkg,
+                &data,
+                None,
+                &[],
+                &[],
+            ),
+            EngineGeneration::Ue2 => load_ue2_closure(
+                CharacterSource::Ue2Package {
+                    path: ref_path.display().to_string(),
+                    package_name,
+                    object_name: None,
+                },
+                &pkg,
+                &data,
+                None,
+                &[],
+            ),
+            EngineGeneration::Ue3 => load_ue3_closure(
+                CharacterSource::Ue3Package {
+                    path: ref_path.display().to_string(),
+                    package_name,
+                    object_name: None,
+                },
+                &pkg,
+                &data,
+                None,
+            ),
+            other => bail!(
+                "--ref-rig supports .psk or UE1/UE2/UE3 skeletal packages; {} is {other}",
+                ref_path.display()
+            ),
+        }
+        .with_context(|| {
+            format!(
+                "failed to load skeletal reference rig from {}",
+                ref_path.display()
+            )
+        })?;
+        closure.character
+    };
+
+    character.sync_mesh_skeleton();
+    if character.skeleton.bone_count() < 2 {
+        bail!(
+            "reference rig {} has only {} bone(s); a skeletal rig with at least 2 bones is required",
+            ref_path.display(),
+            character.skeleton.bone_count()
+        );
+    }
+    Ok(character)
+}
+
+/// Bake a UE1 vertex-animated closure's character into a skeletal rig + bone animations.
+fn bake_closure_vertex_to_skeletal(
+    closure: &mut unrealizer_core::ir::CharacterClosure,
+    preset: unrealizer_core::convert::vertex_to_skeletal::SkeletalBakePreset,
+    bake: &BakeSkeletalOptions<'_>,
+    json: bool,
+) -> anyhow::Result<()> {
+    use unrealizer_core::convert::vertex_to_skeletal::{
+        bake_character_vertex_to_skeletal, bake_character_with_reference_rig, SkeletalBakePreset,
+        VertexToSkeletalOptions,
+    };
+    use unrealizer_core::ir::fidelity::FidelitySeverity;
+
+    let mut opts = VertexToSkeletalOptions::for_preset(preset);
+    opts.max_bones = bake.max_bones;
+
+    let (baked, report) = if let Some(ref_path) = bake.ref_rig {
+        let ref_char = load_reference_rig(ref_path)?;
+        opts.reference_rig = Some(ref_char);
+        bake_character_with_reference_rig(&closure.character, &opts).with_context(|| {
+            format!(
+                "failed to bake {} with reference rig {}",
+                closure.character.name,
+                ref_path.display()
+            )
+        })?
+    } else {
+        bake_character_vertex_to_skeletal(&closure.character, &opts)
+            .with_context(|| format!("failed to bake {} to skeletal rig", closure.character.name))?
+    };
+
+    closure.character = baked;
+
+    let preset_name = match preset {
+        SkeletalBakePreset::GameReady => "game-ready",
+        SkeletalBakePreset::HighFidelity => "high-fidelity",
+        SkeletalBakePreset::Lossless => "lossless",
+    };
+    let summary = format!(
+        "baked vertex->skeletal ({preset_name}): {} bones ({} aux), {} morphs, mean/p95/max {:.3}/{:.3}/{:.3} UU, {} flips",
+        report.bone_count,
+        report.aux_bone_count,
+        report.residual_morph_count,
+        report.mean_error_uu,
+        report.p95_error_uu,
+        report.max_error_uu,
+        report.flip_count,
+    );
+    if !json {
+        eprintln!("  {summary}");
+    }
+    closure
+        .report
+        .note(FidelitySeverity::Info, "skeleton", summary);
+    closure.report.preserve(format!(
+        "skeletal bake ({preset_name}): {} animations, {} bones",
+        closure.character.animations.len(),
+        report.bone_count
+    ));
+
+    Ok(())
+}
+
 /// One folder per character: `<Name>.gltf` + `.bin` (or `<Name>.fbx` when
 /// `fbx`), `textures/*.png` and `closure.json`.
+#[allow(clippy::too_many_arguments)]
 fn write_gltf_closure_dir(
     source: &Path,
     asset: Option<&str>,
-    closure: &unrealizer_core::ir::CharacterClosure,
+    mut closure: unrealizer_core::ir::CharacterClosure,
     output_dir: &Path,
     report_path: Option<&Path>,
+    bake: &BakeSkeletalOptions<'_>,
     json: bool,
     fbx: bool,
 ) -> anyhow::Result<()> {
+    use unrealizer_core::convert::vertex_to_skeletal::SkeletalBakePreset;
     use unrealizer_core::export::encode_texture_png;
     use unrealizer_core::export::gltf::{closure_texture_files, export_closure};
+
+    let mut baked_lossless_fbx = false;
+    if let Some(preset) = bake.preset {
+        let is_unrigged_vertex_mesh = !closure.character.mesh.morph_targets.is_empty()
+            && closure.character.skeleton.bone_count() <= 1
+            && closure.character.mesh.skeleton.bone_count() <= 1
+            && closure.character.animations.is_empty();
+        if is_unrigged_vertex_mesh {
+            bake_closure_vertex_to_skeletal(&mut closure, preset, bake, json)?;
+            if fbx && preset == SkeletalBakePreset::Lossless {
+                baked_lossless_fbx = true;
+                if !json {
+                    eprintln!(
+                        "warning: FBX export does not write morph targets; only the skeletal tracks will be exported (use --to gltf to preserve lossless residual morphs)"
+                    );
+                }
+            }
+        } else if !json {
+            if closure.character.mesh.morph_targets.is_empty() {
+                eprintln!(
+                    "  note: --bake-skeletal skipped for `{}` (mesh has no vertex morph frames)",
+                    closure.character.name
+                );
+            } else {
+                eprintln!(
+                    "warning: --bake-skeletal skipped for `{}` (mesh is already rigged: {} bones, {} animations)",
+                    closure.character.name,
+                    closure.character.skeleton.bone_count(),
+                    closure.character.animations.len()
+                );
+            }
+        }
+    }
 
     std::fs::create_dir_all(output_dir)
         .with_context(|| format!("failed to create {}", output_dir.display()))?;
@@ -995,7 +1248,7 @@ fn write_gltf_closure_dir(
                 .with_context(|| format!("failed to write {}", path.display()))?;
             }
         }
-        if !c.mesh.morph_sequences.is_empty() && !json {
+        if !c.mesh.morph_sequences.is_empty() && !baked_lossless_fbx && !json {
             eprintln!(
                 "  note: {} vertex animation(s) are not written to FBX (use --to gltf for them)",
                 c.mesh.morph_sequences.len()
@@ -1006,7 +1259,7 @@ fn write_gltf_closure_dir(
         let path = output_dir.join(format!("{asset_name}.gltf"));
         let bin_name = format!("{asset_name}.bin");
         let bin_path = output_dir.join(&bin_name);
-        let doc = export_closure(closure, &bin_name, "textures")
+        let doc = export_closure(&closure, &bin_name, "textures")
             .context("failed to build glTF document")?;
         std::fs::write(&path, &doc.json)
             .with_context(|| format!("failed to write {}", path.display()))?;
@@ -1016,7 +1269,7 @@ fn write_gltf_closure_dir(
         (path, st.vertex_count, st.bone_count, st.animation_count)
     };
 
-    for (file_name, texture) in closure_texture_files(closure) {
+    for (file_name, texture) in closure_texture_files(&closure) {
         let png = encode_texture_png(texture).context("failed to encode texture PNG")?;
         let png_path = textures_dir.join(&file_name);
         std::fs::write(&png_path, &png)
@@ -1443,5 +1696,201 @@ mod tests {
             choose_static_mesh(EngineGeneration::Ue1, &usx_like, None),
             None
         );
+    }
+
+    #[test]
+    fn bake_closure_vertex_to_skeletal_converts_morphs_and_records_report() {
+        use unrealizer_core::convert::vertex_to_skeletal::SkeletalBakePreset;
+        use unrealizer_core::ir::closure::{CharacterClosure, CharacterSource};
+        use unrealizer_core::ir::{
+            IrCharacter, IrMeshMaterial, IrMeshSection, IrMorphSequence, IrMorphTarget,
+            IrSkeletalMesh, IrVertex,
+        };
+
+        // Build a minimal 2-triangle animated box mesh in UE1 Z-up coordinates.
+        let pts = [
+            [-5.0f32, -5.0, 0.0],
+            [5.0, -5.0, 0.0],
+            [5.0, 5.0, 0.0],
+            [-5.0, 5.0, 0.0],
+            [-5.0, -5.0, 50.0],
+            [5.0, -5.0, 50.0],
+            [5.0, 5.0, 50.0],
+            [-5.0, 5.0, 50.0],
+        ];
+        let mut mesh = IrSkeletalMesh::new("BoxGuy".to_string());
+        for &p in &pts {
+            mesh.vertices.push(IrVertex {
+                position: p,
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.5, 0.5],
+                influences: Vec::new(),
+            });
+        }
+        mesh.indices = vec![
+            0, 1, 2, 0, 2, 3, // bottom
+            4, 5, 6, 4, 6, 7, // top
+            0, 1, 5, 0, 5, 4, // front
+            2, 3, 7, 2, 7, 6, // back
+        ];
+        mesh.sections.push(IrMeshSection {
+            material_index: 0,
+            first_index: 0,
+            index_count: 24,
+        });
+        mesh.materials.push(IrMeshMaterial {
+            skin_index: 0,
+            texture_ref: 0,
+            poly_flags: 0,
+        });
+        mesh.morph_targets.push(IrMorphTarget {
+            name: "frame_1".into(),
+            position_deltas: vec![[1.0, 0.0, 0.0]; pts.len()],
+        });
+        mesh.morph_sequences.push(IrMorphSequence {
+            name: "Idle".into(),
+            start_frame: 0,
+            num_frames: 2,
+            rate: 15.0,
+        });
+
+        let mut ch = IrCharacter::new("BoxGuy");
+        ch.mesh = mesh;
+        let mut closure = CharacterClosure::new(
+            CharacterSource::Ue1VertexMesh {
+                data_path: "BoxGuy_d.3d".into(),
+                anim_path: "BoxGuy_a.3d".into(),
+                object_name: Some("BoxGuy".into()),
+            },
+            ch,
+        );
+
+        let bake = BakeSkeletalOptions {
+            preset: Some(SkeletalBakePreset::GameReady),
+            ref_rig: None,
+            max_bones: None,
+        };
+        bake_closure_vertex_to_skeletal(&mut closure, SkeletalBakePreset::GameReady, &bake, false)
+            .expect("bake should succeed");
+
+        assert!(closure.character.skeleton.bone_count() > 0);
+        assert!(!closure.character.animations.is_empty());
+        assert!(closure.character.mesh.morph_targets.is_empty());
+        assert!(closure
+            .report
+            .decisions
+            .iter()
+            .any(|d| d.message.contains("baked vertex->skeletal (game-ready)")));
+    }
+
+    #[test]
+    fn write_gltf_closure_dir_skips_bake_skeletal_on_already_rigged_mesh() {
+        use unrealizer_core::convert::vertex_to_skeletal::SkeletalBakePreset;
+        use unrealizer_core::ir::closure::{CharacterClosure, CharacterSource};
+        use unrealizer_core::ir::{
+            IrAnimSequence, IrBone, IrBoneTrack, IrCharacter, IrInfluence, IrMeshMaterial,
+            IrMeshSection, IrMorphTarget, IrSkeletalMesh, IrVertex,
+        };
+
+        let mut mesh = IrSkeletalMesh::new("RiggedGuy".to_string());
+        mesh.skeleton.add_bone(IrBone::new("Root", -1));
+        mesh.skeleton.add_bone(IrBone::new("Spine", 0));
+        for p in [[-5.0f32, 0.0, 0.0], [5.0, 0.0, 0.0], [0.0, 5.0, 10.0]] {
+            let mut v = IrVertex::new(p, [0.5, 0.5]);
+            v.influences.push(IrInfluence {
+                bone: 1,
+                weight: 1.0,
+            });
+            mesh.vertices.push(v);
+        }
+        mesh.indices = vec![0, 1, 2];
+        mesh.sections.push(IrMeshSection {
+            material_index: 0,
+            first_index: 0,
+            index_count: 3,
+        });
+        mesh.materials.push(IrMeshMaterial::default());
+        mesh.morph_targets.push(IrMorphTarget {
+            name: "Blink".into(),
+            position_deltas: vec![[0.0, 0.0, 1.0]; 3],
+        });
+
+        let mut ch = IrCharacter::new("RiggedGuy");
+        ch.skeleton = mesh.skeleton.clone();
+        ch.mesh = mesh;
+        ch.animations.push(IrAnimSequence {
+            name: "Idle".into(),
+            rate: 30.0,
+            num_frames: 1,
+            tracks: vec![IrBoneTrack {
+                bone: 0,
+                times: vec![0.0],
+                rotations: vec![[0.0, 0.0, 0.0, 1.0]],
+                translations: vec![[0.0, 0.0, 0.0]],
+            }],
+            notifies: Vec::new(),
+        });
+
+        let closure = CharacterClosure::new(
+            CharacterSource::ActorXPsk {
+                path: "RiggedGuy.psk".into(),
+            },
+            ch,
+        );
+        let out_dir = std::env::temp_dir().join("unrealizer-cli-skip-rigged-test");
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let bake = BakeSkeletalOptions {
+            preset: Some(SkeletalBakePreset::GameReady),
+            ref_rig: None,
+            max_bones: None,
+        };
+        write_gltf_closure_dir(
+            Path::new("RiggedGuy.psk"),
+            Some("RiggedGuy"),
+            closure,
+            &out_dir,
+            None,
+            &bake,
+            true,
+            false,
+        )
+        .expect("rigged mesh export should skip bake without error");
+
+        let closure_json = std::fs::read_to_string(out_dir.join("closure.json")).unwrap();
+        assert!(!closure_json.contains("baked vertex->skeletal"));
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn load_reference_rig_rejects_single_bone_psk() {
+        use unrealizer_core::export::psk::export_psk;
+        use unrealizer_core::ir::{
+            IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrVertex,
+        };
+
+        let mut mesh = IrSkeletalMesh::new("OneBone");
+        mesh.skeleton.add_bone(IrBone::new("Root", -1));
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            let mut v = IrVertex::new(p, [0.5, 0.5]);
+            v.influences.push(IrInfluence {
+                bone: 0,
+                weight: 1.0,
+            });
+            mesh.vertices.push(v);
+        }
+        mesh.indices = vec![0, 1, 2];
+        mesh.sections.push(IrMeshSection {
+            material_index: 0,
+            first_index: 0,
+            index_count: 3,
+        });
+        mesh.materials.push(IrMeshMaterial::default());
+
+        let bytes = export_psk(&mesh, &["Mat0".into()]).expect("write test psk");
+        let psk_path = std::env::temp_dir().join("unrealizer-one-bone-ref-test.psk");
+        std::fs::write(&psk_path, bytes).unwrap();
+        let err = load_reference_rig(&psk_path).unwrap_err();
+        let _ = std::fs::remove_file(&psk_path);
+        assert!(err.to_string().contains("at least 2 bones"), "{err:#}");
     }
 }

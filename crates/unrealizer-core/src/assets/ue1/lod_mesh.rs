@@ -235,8 +235,19 @@ fn build_mesh(name: &str, base: &MeshBase, lod: bool) -> Result<IrSkeletalMesh> 
     }
     mesh.materials = materials;
 
+    let has_weapon_tri = lod && base.special_verts >= 3 && frame_verts >= 3;
+    if has_weapon_tri {
+        mesh.weapon_triangle_frames.reserve(anim_frames);
+        mesh.weapon_triangle_frames
+            .push([base_positions[0], base_positions[1], base_positions[2]]);
+    }
+
     for frame in 1..anim_frames {
         let positions = frame_positions(frame);
+        if has_weapon_tri {
+            mesh.weapon_triangle_frames
+                .push([positions[0], positions[1], positions[2]]);
+        }
         let mut target = IrMorphTarget::new(format!("frame_{frame}"));
         target.position_deltas = corners
             .iter()

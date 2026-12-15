@@ -289,6 +289,21 @@ says how it was verified. Newest first inside each section.
   `XBoxGame.umd` packages.
 - **Golem `.gem`** (`Aida.gem`): `LGEM` skeletal container — now natively decoded (see "Unreal II Golem (`.gem` / `LGEM`), 2026-12-01" below).
 
+## UE2 Xbox map geometry
+
+UC2 v150 and v151 licensee 1 store 82-byte BSP nodes. After the vertex
+count, two leaves and three section, vertex and lightmap fields occupy
+ten bytes in total. The surface index still takes four bytes on disk.
+Use its low unsigned 16 bits. The surface base, normal and texture vector
+indices each use the low signed 16 bits of a four-byte slot. The upper
+bits may contain unrelated data. Keep the PC layout for licensee 0.
+
+Verified with 14 demo map files and 58 cooked maps. For each of the
+58 maps with a PC companion, the exported triangles matched exactly
+after sorting by their three ordered glTF positions. This checks shape
+and winding independently of material grouping. It does not test
+external mesh packages, texture resolution or gameplay collision.
+
 ## UE2 (UT2004 / UC2) characters
 
 - **UE2 v94 licensee 14 packages: bodies are `Deca*` objects, not

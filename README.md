@@ -16,6 +16,7 @@
   <a href="https://www.youtube.com/@urPackage"><img src="https://img.shields.io/badge/YouTube-%40urPackage-FFB61C?style=flat-square&amp;labelColor=19100B" alt="YouTube"></a>
   <a href="https://steamcommunity.com/id/urpackage"><img src="https://img.shields.io/badge/Steam-urPackage-FFB61C?style=flat-square&amp;labelColor=19100B" alt="Steam"></a>
   <a href="https://dev.epicgames.com/community/profile/2zz21/jfishh"><img src="https://img.shields.io/badge/Epic%20Dev-jfishh-FFB61C?style=flat-square&amp;labelColor=19100B" alt="Epic Developer Community"></a>
+  <a href="https://discord.gg/PQfaxc952"><img src="https://img.shields.io/badge/Discord-urPackage-FFB61C?style=flat-square&amp;logo=discord&amp;logoColor=FFB61C&amp;labelColor=19100B" alt="urPackage Discord"></a>
   <a href="https://urpackage.net/"><img src="https://img.shields.io/badge/Mod%20Hub-urpackage.net-FFDE80?style=flat-square&amp;labelColor=19100B" alt="Mod Hub"></a>
 </p>
 
@@ -295,6 +296,7 @@ Run `cargo test --workspace` for the full test suite, or `python3 scripts/sweep.
 
 More Unreal Engine character packs, trailers, and WIPs from **urPackage**:
 
+- **Discord:** [discord.gg/PQfaxc952](https://discord.gg/PQfaxc952) · Unrealizer help and ideas live in **#unrealizer-help** and **#unrealizer-ideas**, news in **#unrealizer-news**. Bugs still go to [Issues](https://github.com/urpackage-org/Unrealizer/issues).
 - **ModDB:** [moddb.com/members/urpackage](https://www.moddb.com/members/urpackage)
 - **Nexus Mods:** [nexusmods.com/profile/urPackage](https://www.nexusmods.com/profile/urPackage)
 - **GameBanana:** [gamebanana.com/members/808304](https://gamebanana.com/members/808304)

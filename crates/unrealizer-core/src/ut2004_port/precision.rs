@@ -713,7 +713,7 @@ pub fn stage_precision_port_to_ut2004(
         });
     }
 
-    let closure = match source_closure {
+    let mut closure = match source_closure {
         Some(src) => {
             let mut c = CharacterClosure::new(src.source.clone(), output.character);
             c.textures = src.textures.clone();
@@ -760,6 +760,15 @@ pub fn stage_precision_port_to_ut2004(
                 .into(),
         );
     }
+
+    // Precision ports are already baked into 1:1 UT2004 pawn space, so emit
+    // explicit `#exec MESH ORIGIN` + `#exec MESH SCALE X=1 Y=1 Z=1` directives.
+    // Without `#exec MESH SCALE`, UT2004's `ucc make` leaves `MeshScale=(0,0,0)`.
+    closure.character.mesh.legacy_placement = Some(crate::ir::mesh::LegacyMeshPlacement {
+        origin: [0.0; 3],
+        rotation: [0; 3],
+        scale: [1.0; 3],
+    });
 
     let mut files = character_files_with_team(&closure, &package_name, None, &stock_info, &team)?;
 
@@ -3129,6 +3138,11 @@ mod tests {
                 .files
                 .get(Path::new("TestPrecChar/Classes/TestPrecChar.uc"))
                 .expect(".uc"),
+        );
+        assert!(
+            uc.contains("#exec MESH ORIGIN MESH=TestPrecCharMesh")
+                && uc.contains("#exec MESH SCALE MESH=TestPrecCharMesh X=1 Y=1 Z=1"),
+            "missing explicit MESH ORIGIN/SCALE in:\n{uc}"
         );
         assert!(
             uc.contains("#exec MESH ATTACHNAME")

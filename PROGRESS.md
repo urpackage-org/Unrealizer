@@ -4,7 +4,12 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
-## Cross-Engine Precision Character Porting (UE1–UE5) & `v0.3.30` Release (2026-12-15)
+## Cross-Engine Precision Character Porting (UE1–UE5) & `v0.3.30` / `v0.3.31` Release (2026-12-15)
+
+- **`v0.3.31` compiler & canon-sync patch**:
+  - Fixed `stage_precision_port_to_ut2004` to emit explicit `#exec MESH ORIGIN` and `#exec MESH SCALE X=1 Y=1 Z=1` directives (`LegacyMeshPlacement`) so `UCC.exe make` preserves 1:1 pawn scale instead of defaulting `MeshScale` to `(0,0,0)`.
+  - Verified end-to-end sandboxed `UCC.exe make` compilation and binary read-back on UE5 Mode B1 (`female_common.uasset`, `0.080 UU` / `0.079°` round-trip across 89 clips) and UE3 Mode B2 (`CH_Krall_Cine.upk`, 51-part auto-ragdoll, 9/9 binary checks PASS, `0.178 UU` / `0.400°` round-trip).
+  - Synced `docs/findings.md` into Nexus `unreal_canon` (Claude `opus` review `submit-with-note` applied inline, `.canon_sync/v0330-write`, `sha256 2fe0045a`, 364 chunks, both independent `ask_canon.sh` probes ranked `#1` at `d=0.322` and `d=0.289`).
 
 - **Unified UE1–UE5 mathematical precision character porting (`convert/precision_retarget`, `ut2004_port/precision.rs`, `port-ut2004 --precision`)**:
   - Added `unrealizer_core::convert::precision_retarget` (`convention`, `collapse`, `rebind`, `motion_fit`, `gate`) supporting **Mode B1 (`rebind`)** (Horn similarity alignment, seam welding, pinned-joint bind deformation, L/R hemisphere guard, 8→4 weight folding, and joint-boundary inverse-edge-length Laplacian crease smoothing) and **Mode B2 (`preserve`)** (constant bone-length retargeting, collinear twist/roll distribution, analytical 2-bone limb IK for weapon holds & vehicle seats, and calibrated `ut_righthand` weapon grip solving).

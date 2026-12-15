@@ -30,6 +30,7 @@ cargo run -p unrealizer-cli -- --game <Paks> [--ue X.Y] [--usmap F] [--aes-key K
 cargo run -p unrealizer-cli -- export-texture <pkg> [obj] -o out.png  # Texture -> PNG/TGA/EXR
 cargo run -p unrealizer-cli -- convert <src> --to ue45 -o <out>  # Convert
 cargo run -p unrealizer-cli -- convert <src> --asset <Name> --to gltf --skins <PlayerSkins.utx> -o <out-dir>  # UE2 character/weapon or UE1 LodMesh -> one glTF folder
+cargo run -p unrealizer-cli -- convert <src> --asset <Name> --to gltf|fbx --bake-skeletal game-ready|high-fidelity|lossless [--ref-rig <rig.psk>] [--max-bones N] -o <out-dir>  # UE1 vertex animation -> skeletal rig + bone anims
 cargo run -p unrealizer-cli -- convert <src> --asset <Name> --to fbx -o <out-dir>   # UE1-3 skinned character -> binary FBX, every skin weight (no 4-bone cap), bind pose, skeletal takes + <Name>_Anims/<Seq>.fbx (one per animation, for Unreal)
 cargo run -p unrealizer-cli -- convert <pkg> --asset <Name> --to fbx -o <out-dir>   # UE2-UE5 StaticMesh or UE4/UE5 SkeletalMesh -> binary FBX 7.4 in cm
 cargo run -p unrealizer-cli -- convert <pkg> --asset <StaticMesh> --to gltf -o <out-dir>    # UE2/UE3 static mesh (+ UCX_ collision)

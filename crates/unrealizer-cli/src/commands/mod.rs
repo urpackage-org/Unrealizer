@@ -11,6 +11,7 @@ pub mod export_mesh3d;
 pub mod export_sound;
 pub mod export_texture;
 pub mod games;
+pub mod golem_agent;
 pub mod info;
 pub mod list;
 pub mod mcp;

@@ -4,6 +4,7 @@
 
 pub mod common;
 pub mod golem;
+pub mod golem_agent;
 pub mod level;
 pub mod linear;
 pub mod matinee;

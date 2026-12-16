@@ -206,6 +206,7 @@ Run `unrealizer support` (or read [docs/games.md](docs/games.md)) for the full p
 
 - **Movie mode** *(new, still in testing)*: film a map's own cutscenes, turntables, or a two-fighter action scene to video ([docs/movie.md](docs/movie.md)).
 - **Mixer in the viewer:** 12 built-in presets, per-part nudges, recipe load/save/copy, and UE4/UE5 weapons as donors.
+- **Unreal II Golem agents** — `unrealizer golem-agent ArmorAnimsAgent.gem --source-out Armor.gal` summarizes local scripts and saves the original GAL bytes. Embedded agents such as `Aida.gem` work too. Add `--json` for source, the four script tables, resolved binary `actions` and an ordered `gal_actions` index with source lines. The index preserves alternative branches. Runtime conditions and imported clip files are left to the caller.
 - **UT2004 character porting & verification:** *(still in testing, not perfect yet)* `unrealizer port-ut2004` ports characters from UE1–UE5 (UT99, UC1, UC2, Unreal II, UT3, UE4, and UE5) into calibrated UT2004 build sources, with `--precision` / `--retarget-mode auto|rebind|preserve` (auto-enabled for UE4/UE5 `.uasset`), optional `--export-glb` visual proof, `--compile` via `ucc make`, automatic `FMeshMaterial.TextureIndex` patching, and `unrealizer verify-ut2004` binary auditing — [docs/ut2004-porting.md](docs/ut2004-porting.md).
 - **UT2004 installs:** mixed characters and weapons install with meshes and `.psa` animations. The viewer or `mix --install ... --compile` builds them with `ucc make`. Back up your game folder before you install ports or mixes.
 

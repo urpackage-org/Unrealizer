@@ -78,6 +78,14 @@ enum Command {
     Info { package: PathBuf },
     /// List package exports
     List { package: PathBuf },
+    /// Inspect Unreal II Golem scripts and agent source (use --json for all actions)
+    GolemAgent {
+        #[arg(value_name = "FILE.gem")]
+        file: PathBuf,
+        /// Extract the embedded GAL source
+        #[arg(long, value_name = "PATH.gal")]
+        source_out: Option<PathBuf>,
+    },
     /// Browse a package: structured summary + per-export metadata
     Browse {
         /// Path to any .u/.ukx/.upk/.uasset/.utx package
@@ -544,6 +552,9 @@ fn real_main() -> anyhow::Result<()> {
         }
         Command::Info { package } => commands::info::run(&package, cli.json),
         Command::List { package } => commands::list::run(&package, cli.json),
+        Command::GolemAgent { file, source_out } => {
+            commands::golem_agent::run(&file, source_out.as_deref(), cli.json)
+        }
         Command::Browse { package, object } => {
             commands::browse::run(&package, object.as_deref(), cli.json)
         }

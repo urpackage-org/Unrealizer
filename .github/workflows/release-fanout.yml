@@ -1,0 +1,265 @@
+name: Release Fanout
+
+# Automatically updates the urPackage Discord (#releases), Mod Hub (urpackage.net),
+# and GitHub profile (urpackage/urpackage) whenever an Unrealizer release is published.
+#
+# Required repository secrets (Settings -> Secrets and variables -> Actions):
+# - DISCORD_RELEASES_WEBHOOK: Discord #releases channel webhook URL.
+# - URPACKAGE_SITE_SYNC_TOKEN: Fine-grained PAT (Contents: Read & write) on
+#   urpackage/urpackage.github.io and urpackage/urpackage.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to announce/sync (e.g. v0.3.32; defaults to latest)"
+        required: false
+        default: ""
+      skip_discord:
+        description: "Skip Discord #releases post"
+        type: boolean
+        required: false
+        default: false
+      skip_sites:
+        description: "Skip Mod Hub and GitHub profile sync"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.info.outputs.tag }}
+      version: ${{ steps.info.outputs.version }}
+      url: ${{ steps.info.outputs.url }}
+      zip_mb: ${{ steps.info.outputs.zip_mb }}
+    steps:
+      - name: Resolve release metadata
+        id: info
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${EVENT_TAG:-$INPUT_TAG}"
+          if [ -z "$TAG" ]; then
+            TAG=$(gh release view --repo "${{ github.repository }}" --json tagName -q .tagName)
+          fi
+          VER="${TAG#v}"
+          if ! [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid semver tag '$TAG' (expected vX.Y.Z)"
+            exit 1
+          fi
+          URL=$(gh release view "$TAG" --repo "${{ github.repository }}" --json url -q .url)
+          ZIP_BYTES=$(gh release view "$TAG" --repo "${{ github.repository }}" --json assets \
+            -q '[.assets[] | select(.name | endswith("-windows-x86_64.zip")) | .size][0] // 0')
+          ZIP_MB=$(python3 -c "b=int('${ZIP_BYTES:-0}'); print(f'{b/1048576:.1f}' if b > 0 else '')")
+          {
+            echo "tag=$TAG"
+            echo "version=$VER"
+            echo "url=$URL"
+            echo "zip_mb=$ZIP_MB"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved $TAG (version $VER, zip ${ZIP_MB:-n/a} MB)"
+
+  announce-discord:
+    needs: resolve
+    if: ${{ !inputs.skip_discord }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Post release announcement to urPackage Discord #releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WEBHOOK_URL: ${{ secrets.DISCORD_RELEASES_WEBHOOK }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          RELEASE_URL: ${{ needs.resolve.outputs.url }}
+          ZIP_MB: ${{ needs.resolve.outputs.zip_mb }}
+        run: |
+          set -euo pipefail
+          if [ -z "$WEBHOOK_URL" ]; then
+            echo "::notice::DISCORD_RELEASES_WEBHOOK secret is not set; skipping Discord post."
+            exit 0
+          fi
+          BODY=$(gh release view "$TAG" --repo "${{ github.repository }}" --json body -q .body)
+          export BODY
+          python3 - <<'PY'
+          import json, os, sys, urllib.request
+
+          webhook = os.environ["WEBHOOK_URL"].strip()
+          if not webhook.startswith("https://discord.com/api/webhooks/"):
+              print("::error::DISCORD_RELEASES_WEBHOOK is not a valid Discord webhook URL")
+              sys.exit(1)
+
+          ver = os.environ["VERSION"]
+          rel_url = os.environ["RELEASE_URL"]
+          zip_mb = os.environ.get("ZIP_MB", "").strip()
+          body = os.environ.get("BODY", "").strip()
+
+          # Format release body cleanly for Discord embed (cap under 3500 chars)
+          lines = []
+          for raw in body.splitlines():
+              s = raw.strip()
+              if not s or s.lower() == "what changed:":
+                  continue
+              if s.startswith("- "):
+                  lines.append("\u2022 " + s[2:])
+              else:
+                  lines.append(s)
+          summary = "\n".join(lines)[:3300]
+
+          footer_links = f"\n\n**Download:** https://urpackage.net/ · [GitHub Release]({rel_url})"
+          if zip_mb:
+              footer_links += f"\nSize: {zip_mb} MB (Windows zip)"
+
+          role_id = "1582419512827846898"
+          payload = {
+              "username": "urPackage Releases",
+              "avatar_url": "https://github.com/urpackage.png",
+              "content": f"<@&{role_id}> **Unrealizer v{ver}** is out!",
+              "embeds": [{
+                  "title": f"Unrealizer v{ver}",
+                  "url": rel_url,
+                  "color": 0xFFB61C,
+                  "description": (summary + footer_links)[:4000],
+                  "footer": {"text": "urPackage \u2022 Unreal Engine 1-5 tool"},
+              }],
+              "allowed_mentions": {"parse": [], "roles": [role_id]},
+          }
+          req = urllib.request.Request(
+              webhook + "?wait=true",
+              data=json.dumps(payload).encode("utf-8"),
+              headers={"Content-Type": "application/json", "User-Agent": "urpackage-release-fanout"},
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              msg = json.loads(resp.read() or b"{}")
+          print(f"Posted Unrealizer v{ver} to Discord #releases (message {msg.get('id', '?')})")
+          PY
+
+  sync-mod-hub:
+    needs: resolve
+    if: ${{ !inputs.skip_sites }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Update urpackage.net Mod Hub to new Unrealizer version
+        env:
+          SITE_TOKEN: ${{ secrets.URPACKAGE_SITE_SYNC_TOKEN }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SITE_TOKEN" ]; then
+            echo "::notice::URPACKAGE_SITE_SYNC_TOKEN secret is not set; skipping Mod Hub sync."
+            exit 0
+          fi
+          git clone --depth 1 "https://x-access-token:${SITE_TOKEN}@github.com/urpackage/urpackage.github.io.git" hub
+          python3 - "$VERSION" <<'PY'
+          import re, sys
+          from pathlib import Path
+
+          ver = sys.argv[1]
+          hub = Path("hub")
+          files = [
+              "index.html",
+              "app.js",
+              "llms.txt",
+              "support.html",
+              "legal.html",
+              "known-issues.html",
+              "commissions.html",
+              "canon.html",
+              "canon/template.html",
+          ]
+          patterns = [
+              # GitHub release tag and download URLs for Unrealizer
+              (re.compile(r"(urpackage-org/Unrealizer/releases/(?:tag|download)/v)\d+\.\d+\.\d+"), rf"\g<1>{ver}"),
+              # Unrealizer release archive filenames (unrealizer-X.Y.Z-...)
+              (re.compile(r"(unrealizer-)\d+\.\d+\.\d+(-)"), rf"\g<1>{ver}\g<2>"),
+              # JSON-LD softwareVersion
+              (re.compile(r'("softwareVersion"\s*:\s*")\d+\.\d+\.\d+(")'), rf"\g<1>{ver}\g<2>"),
+              # "Unrealizer vX.Y.Z" or "UNREALIZER vX.Y.Z" or "Unrealizer X.Y.Z"
+              (re.compile(r"(Unrealizer\s+v?)\d+\.\d+\.\d+", re.IGNORECASE), rf"\g<1>{ver}"),
+              # "Download vX.Y.Z" in markdown or HTML links pointing to Unrealizer
+              (re.compile(r"(\[Download v)\d+\.\d+\.\d+(\]\(https://github\.com/urpackage-org/Unrealizer/)"), rf"\g<1>{ver}\g<2>"),
+              (re.compile(r"(urpackage-org/Unrealizer/releases/tag/v[^\"]+\"[^>]*>Download\s+v)\d+\.\d+\.\d+(<)"), rf"\g<1>{ver}\g<2>"),
+              # "Windows and Linux, vX.Y.Z" in llms.txt
+              (re.compile(r"(Windows and Linux,\s*v)\d+\.\d+\.\d+"), rf"\g<1>{ver}"),
+              # "converter and viewer &middot; vX.Y.Z" in commissions.html
+              (re.compile(r"(converter and viewer\s*&middot;\s*v)\d+\.\d+\.\d+"), rf"\g<1>{ver}"),
+              # Pill/badge text like ">v0.3.32<" inside Unrealizer cards
+              (re.compile(r'(class="[^"]*version[^"]*"[^>]*>v?)\d+\.\d+\.\d+(<)'), rf"\g<1>{ver}\g<2>"),
+          ]
+          changed = []
+          for rel in files:
+              p = hub / rel
+              if not p.is_file():
+                  continue
+              orig = p.read_text(encoding="utf-8")
+              text = orig
+              for pat, repl in patterns:
+                  text = pat.sub(repl, text)
+              if text != orig:
+                  p.write_text(text, encoding="utf-8")
+                  changed.append(rel)
+          print(f"Updated {len(changed)} file(s): {', '.join(changed) or 'none'}")
+          PY
+          cd hub
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "Mod Hub already at v${VERSION}; nothing to push."
+            exit 0
+          fi
+          git config user.name "urPackage"
+          git config user.email "urpackage@gmail.com"
+          git add -A
+          git commit -m "chore: bump Unrealizer to v${VERSION}"
+          git push origin main
+
+  sync-profile:
+    needs: resolve
+    if: ${{ !inputs.skip_sites }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Update urpackage GitHub profile README
+        env:
+          SITE_TOKEN: ${{ secrets.URPACKAGE_SITE_SYNC_TOKEN }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SITE_TOKEN" ]; then
+            echo "::notice::URPACKAGE_SITE_SYNC_TOKEN secret is not set; skipping GitHub profile sync."
+            exit 0
+          fi
+          git clone --depth 1 "https://x-access-token:${SITE_TOKEN}@github.com/urpackage/urpackage.git" profile
+          python3 - "$VERSION" <<'PY'
+          import re, sys
+          from pathlib import Path
+
+          ver = sys.argv[1]
+          p = Path("profile/README.md")
+          orig = p.read_text(encoding="utf-8")
+          text = re.sub(
+              r"(- v)\d+\.\d+\.\d+(: \[GitHub Releases\]\(https://github\.com/urpackage-org/Unrealizer/releases/tag/v)\d+\.\d+\.\d+(\))",
+              rf"\g<1>{ver}\g<2>{ver}\g<3>",
+              orig,
+          )
+          if text != orig:
+              p.write_text(text, encoding="utf-8")
+              print(f"Updated profile/README.md to v{ver}")
+          else:
+              print(f"profile/README.md already at v{ver}")
+          PY
+          cd profile
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "Profile already at v${VERSION}; nothing to push."
+            exit 0
+          fi
+          git config user.name "urPackage"
+          git config user.email "urpackage@gmail.com"
+          git add -A
+          git commit -m "chore: bump Unrealizer to v${VERSION}"
+          git push origin main

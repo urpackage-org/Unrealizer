@@ -606,7 +606,12 @@ fn build_sequence(
             times.push(time_sec);
             if !track.key_quat.is_empty() {
                 let q = track.key_quat[k.min(track.key_quat.len() - 1)];
-                rotations.push([q.x, q.y, q.z, q.w]);
+                // UE2 stores child keys conjugated relative to Standard IR.
+                rotations.push(if bone > 0 {
+                    [-q.x, -q.y, -q.z, q.w]
+                } else {
+                    [q.x, q.y, q.z, q.w]
+                });
             }
             if !track.key_pos.is_empty() {
                 let p = track.key_pos[k.min(track.key_pos.len() - 1)];
@@ -622,6 +627,7 @@ fn build_sequence(
             times,
             rotations,
             translations,
+            scales: Vec::new(),
         });
     }
     out

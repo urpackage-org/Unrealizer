@@ -974,6 +974,38 @@ fn native(name: &str) -> Option<Native> {
     })
 }
 
+fn anim_phys_ver(ctx: &Ctx) -> i32 {
+    if let Some(cv) = ctx.custom_version(0x29E575DD, 0xE0A34627, 0x9D10D276, 0x232CDCEA) {
+        return cv;
+    }
+    let v = |a, b| ctx.at_least(a, b);
+    if v(4, 20) {
+        17
+    } else if v(4, 19) {
+        16
+    } else if v(4, 18) {
+        12
+    } else if v(4, 17) {
+        7
+    } else if v(4, 16) {
+        3
+    } else {
+        0
+    }
+}
+
+pub(super) fn read_smart_name(r: &mut BinaryReader, ctx: &Ctx) -> Result<String> {
+    let display = ctx.name(r)?;
+    let apv = anim_phys_ver(ctx);
+    if apv < 5 {
+        r.skip(2)?; // UID
+    }
+    if apv < 10 {
+        r.skip(16)?; // Guid
+    }
+    Ok(display)
+}
+
 fn read_struct(
     r: &mut BinaryReader,
     ctx: &Ctx,
@@ -982,6 +1014,9 @@ fn read_struct(
     depth: usize,
 ) -> Result<Prop> {
     check_depth(r, depth, "struct")?;
+    if name == "SmartName" {
+        return Ok(Prop::Name(read_smart_name(r, ctx)?));
+    }
     if let Some(kind) = native(name) {
         let mut vals = Vec::new();
         match kind {
@@ -1035,10 +1070,12 @@ fn read_struct(
             }
             Native::SoftPath => return Ok(Prop::Soft(read_soft_path(r, ctx)?)),
             Native::RichCurveKey => {
-                r.skip(3)?;
+                let interp = r.read_u8()?;
+                r.skip(2)?; // TangentMode, TangentWeightMode
                 for _ in 0..6 {
                     vals.push(r.read_f32()? as f64);
                 }
+                vals.push(interp as f64); // Keep the six float fields at their original indices.
             }
         }
         return Ok(Prop::Native(name.to_string(), vals));

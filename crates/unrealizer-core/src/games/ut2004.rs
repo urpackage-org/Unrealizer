@@ -1177,6 +1177,7 @@ mod tests {
             times: vec![0.0, 0.25],
             translations: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
             rotations: vec![[0.0, 0.0, 0.0, 1.0]; 2],
+            scales: Vec::new(),
         });
         c.character.animations.push(anim);
 
@@ -1209,6 +1210,7 @@ mod tests {
             times: vec![0.0],
             translations: vec![[0.0, 0.0, 0.0]],
             rotations: vec![[0.0, 0.0, 0.0, 1.0]],
+            scales: Vec::new(),
         });
         c.character.animations.push(anim);
         let weapon = MixedWeapon {

@@ -94,6 +94,7 @@ pub(super) fn parse_skeletal_mesh(
     let _skeletal_depth = r.read_i32()?;
 
     let mut mesh = IrSkeletalMesh::new(export.object_name.clone());
+    mesh.meters_per_uu = crate::ir::METERS_PER_UU_UE3;
     mesh.materials = materials;
     mesh.skeleton = build_skeleton(bones)?;
     if pkg.header.is_early_ue3_proto() {
@@ -214,19 +215,12 @@ fn read_ref_skeleton(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<RawBone
         } else {
             parent_index
         };
-        // UE3 stores non-root bind rotations inverted relative to the UE1/2
-        // convention the IR (and UE3 animation keys) use; UEViewer flips W
-        // for every bone but the root (USkeletalMesh3::ConvertMesh).
-        let w = if i == 0 {
-            orientation.w
-        } else {
-            -orientation.w
-        };
+        // UE3 bind rotations already use Standard IR for every bone.
         bones.push(RawBone {
             name,
             parent,
             position: [position.x, position.y, position.z],
-            orientation: [orientation.x, orientation.y, orientation.z, w],
+            orientation: [orientation.x, orientation.y, orientation.z, orientation.w],
         });
     }
     Ok(bones)

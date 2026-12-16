@@ -199,6 +199,7 @@ fn build_mesh(name: &str, base: &MeshBase, lod: bool) -> Result<IrSkeletalMesh> 
     let normals = smooth_normals(&base_positions, &corners, &faces);
 
     let mut mesh = IrSkeletalMesh::new(name);
+    mesh.meters_per_uu = crate::ir::METERS_PER_UU_UE1_UE2;
     let mut skeleton = IrSkeleton::new();
     skeleton.add_bone(IrBone::new("root", -1));
     mesh.skeleton = skeleton;

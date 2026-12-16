@@ -672,6 +672,7 @@ pub(crate) fn read_linear_level_with_defaults(
         }
         if let Some((bsp, verts_end)) = try_parse_umodel(&stream, model_off, &pkg) {
             let mut level = IrLevel {
+                meters_per_uu: crate::ir::meters_per_uu_for_generation(pkg.header.generation),
                 name: level_name,
                 bsp,
                 ..Default::default()

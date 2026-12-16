@@ -9,13 +9,17 @@
 use super::acl::{
     acl_clip_needs_database, decode_raw_acl_clip_with_db, read_acl_database_export, AclDatabase,
 };
+use super::anim_curves::{decode_compressed_curves, extract_raw_curves, extract_tracks};
 use super::material::resolve_object_package_path;
-use super::props::{skip_class_serialization_control, skip_object_guid, Ctx, Prop, Props};
-use super::static_mesh::{bulk_array, count};
+use super::props::{
+    read_smart_name, skip_class_serialization_control, skip_object_guid, Ctx, Prop, Props,
+};
+use super::static_mesh::{bulk_array, count, read_count};
 use crate::archive::LoadedPackage;
 use crate::assets::common::export_class_name;
 use crate::binary::BinaryReader;
 use crate::error::{ParseError, Result};
+use crate::ir::animation::IrFloatCurve;
 use crate::ir::{IrAnimSequence, IrBoneTrack, IrSkeleton};
 use crate::package::primitives::read_fstring_fixed;
 use crate::package::{ExportEntry, ObjectRef, Package};
@@ -119,12 +123,17 @@ impl KeyFormat {
 struct RawTrack {
     pos: Vec<[f32; 3]>,
     rot: Vec<[f32; 4]>,
+    scale: Vec<[f32; 3]>,
 }
 
 struct CompressedAnimData {
+    curves: Vec<IrFloatCurve>,
     key_format: KeyFormat,
     trans_format: Acf,
     rot_format: Acf,
+    scale_fmt: Acf,
+    scale_offsets: Vec<i32>,
+    scale_strip_size: i32,
     track_offsets: Vec<i32>,
     track_to_skeleton: Vec<i32>,
     byte_stream: Vec<u8>,
@@ -367,17 +376,17 @@ where
         Vec::new()
     };
 
-    let compressed = if fw_ver < 5 {
+    let mut compressed = if fw_ver < 5 {
         Some(read_pre412_compressed(&mut r, &props)?)
     } else {
         let b_serialize_compressed = r.read_bool32()?;
         if b_serialize_compressed {
             let mut c = if !ctx.at_least(4, 23) {
-                read_compressed_v1(&mut r, &ctx, prop_num_frames)?
+                read_compressed_v1(&mut r, &ctx, prop_num_frames, seq_length)?
             } else if !ctx.at_least(4, 25) {
-                read_compressed_v2(&mut r, &ctx)?
+                read_compressed_v2(&mut r, &ctx, seq_length)?
             } else {
-                read_compressed_v3(&mut r, &ctx, |bone_codec| {
+                read_compressed_v3(&mut r, &ctx, seq_length, |bone_codec| {
                     inspect_settings_acl_hint(pkg, data, &props, bone_codec, &mut load_pkg)
                 })?
             };
@@ -405,6 +414,12 @@ where
     let mut seq = IrAnimSequence::new(export.object_name.clone());
     seq.rate = rate;
     seq.num_frames = num_frames;
+    if let Some(c) = &mut compressed {
+        seq.curves = std::mem::take(&mut c.curves);
+    }
+    if seq.curves.is_empty() {
+        seq.curves = extract_raw_curves(&props);
+    }
 
     let bone_lookup = build_target_bone_lookup(target_skeleton);
 
@@ -480,7 +495,7 @@ where
             seq.rate = clip_rate;
             seq.num_frames = frames;
             let mut seen_bones = vec![false; target_skeleton.bone_count()];
-            for (track_idx, (trans_opt, rot_opt)) in clip.tracks.into_iter().enumerate() {
+            for (track_idx, (trans_opt, rot_opt, scales)) in clip.tracks.into_iter().enumerate() {
                 let skel_bone = if c.track_to_skeleton.is_empty() {
                     track_idx as i32
                 } else if let Some(&sb) = c.track_to_skeleton.get(track_idx) {
@@ -504,6 +519,8 @@ where
                     trans_opt.unwrap_or_default(),
                     Vec::new(),
                     rot_opt.unwrap_or_default(),
+                    Vec::new(),
+                    scales,
                     Vec::new(),
                     frames,
                     clip_rate,
@@ -1139,36 +1156,25 @@ fn framework_ver(ctx: &Ctx) -> i32 {
     }
 }
 
-fn anim_phys_ver(ctx: &Ctx) -> i32 {
-    if let Some(cv) = ctx.custom_version(0x29E575DD, 0xE0A34627, 0x9D10D276, 0x232CDCEA) {
-        return cv;
-    }
-    let v = |a, b| ctx.at_least(a, b);
-    if v(4, 20) {
-        17
-    } else if v(4, 19) {
-        16
-    } else if v(4, 18) {
-        12
-    } else if v(4, 17) {
-        7
-    } else if v(4, 16) {
-        3
-    } else {
-        0
-    }
+fn read_curve_names(r: &mut BinaryReader, ctx: &Ctx) -> Result<Vec<(String, i32)>> {
+    let n = read_count(r, 8)?;
+    // Both modern FSmartName and plain FName store only a display name, no flags.
+    (0..n).map(|_| Ok((read_smart_name(r, ctx)?, 0))).collect()
 }
 
-fn skip_smart_name(r: &mut BinaryReader, ctx: &Ctx) -> Result<()> {
-    let _display = ctx.name(r)?;
-    let apv = anim_phys_ver(ctx);
-    if apv < 5 {
-        r.skip(2)?; // UID
-    }
-    if apv < 10 {
-        r.skip(16)?; // Guid
-    }
-    Ok(())
+fn read_curve_stream(
+    r: &mut BinaryReader,
+    names: &[(String, i32)],
+    duration: f32,
+) -> Result<Vec<IrFloatCurve>> {
+    let codec = read_fstring_fixed(r)?;
+    let len = read_count(r, 1)?;
+    Ok(decode_compressed_curves(
+        &codec,
+        names,
+        r.read_bytes(len)?,
+        duration,
+    ))
 }
 
 fn read_raw_tracks(r: &mut BinaryReader, ctx: &Ctx) -> Result<Vec<RawTrack>> {
@@ -1178,10 +1184,12 @@ fn read_raw_tracks(r: &mut BinaryReader, ctx: &Ctx) -> Result<Vec<RawTrack>> {
     for _ in 0..n {
         let pos = read_bulk_vec3(r)?;
         let rot = read_bulk_quat(r)?;
-        if ctx.ue4 >= VER_UE4_ANIM_SUPPORT_NONUNIFORM_SCALE {
-            let _ = bulk_array(r)?; // ScaleKeys
-        }
-        out.push(RawTrack { pos, rot });
+        let scale = if ctx.ue4 >= VER_UE4_ANIM_SUPPORT_NONUNIFORM_SCALE {
+            read_bulk_vec3(r)?
+        } else {
+            Vec::new()
+        };
+        out.push(RawTrack { pos, rot, scale });
     }
     Ok(out)
 }
@@ -1213,7 +1221,7 @@ fn read_bulk_vec3(r: &mut BinaryReader) -> Result<Vec<[f32; 3]>> {
         }
         other => Err(ParseError::InvalidData {
             offset: r.position(),
-            message: format!("unexpected raw PosKeys element size {other}"),
+            message: format!("unexpected raw vector key element size {other}"),
         }),
     }
 }
@@ -1290,6 +1298,10 @@ fn read_pre412_compressed(r: &mut BinaryReader, props: &Props) -> Result<Compres
         .get("RotationCompressionFormat")
         .and_then(Acf::from_prop)
         .unwrap_or(Acf::None);
+    let scale_fmt = props
+        .get("ScaleCompressionFormat")
+        .and_then(Acf::from_prop)
+        .unwrap_or(Acf::None);
     let track_offsets = props
         .get("CompressedTrackOffsets")
         .map(Prop::as_array)
@@ -1335,9 +1347,13 @@ fn read_pre412_compressed(r: &mut BinaryReader, props: &Props) -> Result<Compres
         )?;
     }
     Ok(CompressedAnimData {
+        curves: Vec::new(),
         key_format,
         trans_format,
         rot_format,
+        scale_fmt,
+        scale_offsets,
+        scale_strip_size,
         track_offsets,
         track_to_skeleton,
         byte_stream,
@@ -1357,6 +1373,7 @@ fn read_compressed_v1(
     r: &mut BinaryReader,
     ctx: &Ctx,
     prop_num_frames: i32,
+    duration: f32,
 ) -> Result<CompressedAnimData> {
     let kf_pos = r.position();
     let key_format = KeyFormat::from_u8(r.read_u8()?, kf_pos)?;
@@ -1364,7 +1381,8 @@ fn read_compressed_v1(
     let trans_format = Acf::from_u8(r.read_u8()?, tf_pos)?;
     let rf_pos = r.position();
     let rot_format = Acf::from_u8(r.read_u8()?, rf_pos)?;
-    let _scale_fmt = r.read_u8()?;
+    let sf_pos = r.position();
+    let scale_fmt = Acf::from_u8(r.read_u8()?, sf_pos)?;
 
     let track_offsets = read_i32_array(r)?;
     let scale_offsets = read_i32_array(r)?;
@@ -1378,20 +1396,19 @@ fn read_compressed_v1(
 
     let track_to_skeleton = read_i32_array(r)?;
 
-    if !ctx.at_least(4, 22) {
-        let curves = ctx.read_object_props(r, "RawCurveTracks")?;
+    let mut curves = Vec::new();
+    let curve_names = if !ctx.at_least(4, 22) {
+        let tracks = ctx.read_object_props(r, "RawCurveTracks")?;
         if !ctx.at_least(4, 13) {
-            if let Some(arr) = curves.get("FloatCurves").map(Prop::as_array) {
+            if let Some(arr) = tracks.get("FloatCurves").map(Prop::as_array) {
                 r.skip(arr.len() * 2)?;
             }
         }
+        curves = extract_tracks(&tracks);
+        Vec::new()
     } else {
-        let curve_count = r.read_i32()?;
-        let curve_count = count(r, curve_count, 8)?;
-        for _ in 0..curve_count {
-            skip_smart_name(r, ctx)?;
-        }
-    }
+        read_curve_names(r, ctx)?
+    };
 
     if ctx.at_least(4, 17) {
         let _compressed_raw_data_size = r.read_i32()?;
@@ -1407,10 +1424,7 @@ fn read_compressed_v1(
     let mut byte_stream = r.read_bytes(num_bytes)?.to_vec();
 
     if ctx.at_least(4, 22) {
-        let _curve_codec = read_fstring_fixed(r)?;
-        let curve_bytes = r.read_i32()?;
-        let curve_bytes = count(r, curve_bytes, 1)?;
-        r.skip(curve_bytes)?;
+        curves = read_curve_stream(r, &curve_names, duration)?;
     }
 
     if key_format == KeyFormat::PerTrackCompression && !scale_offsets.is_empty() {
@@ -1427,9 +1441,13 @@ fn read_compressed_v1(
     }
 
     Ok(CompressedAnimData {
+        curves,
         key_format,
         trans_format,
         rot_format,
+        scale_fmt,
+        scale_offsets,
+        scale_strip_size,
         track_offsets,
         track_to_skeleton,
         byte_stream,
@@ -1445,14 +1463,14 @@ fn read_compressed_v1(
 }
 
 /// UE4.23–4.24: `UAnimSequence4::SerializeCompressedData2`.
-fn read_compressed_v2(r: &mut BinaryReader, ctx: &Ctx) -> Result<CompressedAnimData> {
+fn read_compressed_v2(
+    r: &mut BinaryReader,
+    ctx: &Ctx,
+    duration: f32,
+) -> Result<CompressedAnimData> {
     let _raw_size = r.read_i32()?;
     let track_to_skeleton = read_i32_array(r)?;
-    let curve_count = r.read_i32()?;
-    let curve_count = count(r, curve_count, 8)?;
-    for _ in 0..curve_count {
-        skip_smart_name(r, ctx)?;
-    }
+    let curve_names = read_curve_names(r, ctx)?;
 
     let kf_pos = r.position();
     let key_format = KeyFormat::from_u8(r.read_u8()?, kf_pos)?;
@@ -1460,12 +1478,13 @@ fn read_compressed_v2(r: &mut BinaryReader, ctx: &Ctx) -> Result<CompressedAnimD
     let trans_format = Acf::from_u8(r.read_u8()?, tf_pos)?;
     let rf_pos = r.position();
     let rot_format = Acf::from_u8(r.read_u8()?, rf_pos)?;
-    let _scale_fmt = r.read_u8()?;
+    let sf_pos = r.position();
+    let scale_fmt = Acf::from_u8(r.read_u8()?, sf_pos)?;
 
     let compressed_num_frames = r.read_i32()?;
     let track_offsets_num = r.read_i32()?;
     let scale_offsets_num = r.read_i32()?;
-    let _scale_strip_size = r.read_i32()?;
+    let scale_strip_size = r.read_i32()?;
     let byte_stream_num = r.read_i32()?;
 
     let num_bytes = r.read_i32()?;
@@ -1478,7 +1497,7 @@ fn read_compressed_v2(r: &mut BinaryReader, ctx: &Ctx) -> Result<CompressedAnimD
 
     let view_pos = r.position();
     let serialized = r.read_bytes(count(r, num_bytes, 1)?)?;
-    let (track_offsets, _scale_offsets, byte_stream) = split_serialized_views(
+    let (track_offsets, scale_offsets, byte_stream) = split_serialized_views(
         serialized,
         view_pos,
         track_offsets_num,
@@ -1486,15 +1505,16 @@ fn read_compressed_v2(r: &mut BinaryReader, ctx: &Ctx) -> Result<CompressedAnimD
         byte_stream_num,
     )?;
 
-    let _curve_codec = read_fstring_fixed(r)?;
-    let curve_bytes = r.read_i32()?;
-    let curve_bytes = count(r, curve_bytes, 1)?;
-    r.skip(curve_bytes)?;
+    let curves = read_curve_stream(r, &curve_names, duration)?;
 
     Ok(CompressedAnimData {
+        curves,
         key_format,
         trans_format,
         rot_format,
+        scale_fmt,
+        scale_offsets,
+        scale_strip_size,
         track_offsets,
         track_to_skeleton,
         byte_stream,
@@ -1524,6 +1544,7 @@ fn is_ue55_or_later(ctx: &Ctx) -> bool {
 fn read_compressed_v3<F>(
     r: &mut BinaryReader,
     ctx: &Ctx,
+    duration: f32,
     mut inspect_settings: F,
 ) -> Result<CompressedAnimData>
 where
@@ -1531,11 +1552,7 @@ where
 {
     let _raw_size = r.read_i32()?;
     let track_to_skeleton = read_i32_array(r)?;
-    let curve_count = r.read_i32()?;
-    let curve_count = count(r, curve_count, 8)?;
-    for _ in 0..curve_count {
-        skip_smart_name(r, ctx)?;
-    }
+    let curve_names = read_curve_names(r, ctx)?;
 
     let num_bytes = r.read_i32()?;
     let b_use_bulk = r.read_bool32()?;
@@ -1548,16 +1565,17 @@ where
     let serialized = r.read_bytes(count(r, num_bytes, 1)?)?;
 
     let bone_codec = read_fstring_fixed(r)?;
-    let _curve_codec = read_fstring_fixed(r)?;
-    let curve_bytes = r.read_i32()?;
-    let curve_bytes = count(r, curve_bytes, 1)?;
-    r.skip(curve_bytes)?;
+    let curves = read_curve_stream(r, &curve_names, duration)?;
 
     if bone_codec.is_empty() && !has_acl_tag(serialized) {
         return Ok(CompressedAnimData {
+            curves,
             key_format: KeyFormat::ConstantKeyLerp,
             trans_format: Acf::None,
             rot_format: Acf::None,
+            scale_fmt: Acf::Identity,
+            scale_offsets: Vec::new(),
+            scale_strip_size: 0,
             track_offsets: Vec::new(),
             track_to_skeleton,
             byte_stream: Vec::new(),
@@ -1634,9 +1652,13 @@ where
             && (is_db_layout || acl_bytes.as_deref().is_some_and(acl_clip_needs_database));
 
         return Ok(CompressedAnimData {
+            curves,
             key_format: KeyFormat::ConstantKeyLerp,
             trans_format: Acf::None,
             rot_format: Acf::None,
+            scale_fmt: Acf::Identity,
+            scale_offsets: Vec::new(),
+            scale_strip_size: 0,
             track_offsets: Vec::new(),
             track_to_skeleton,
             byte_stream: Vec::new(),
@@ -1658,14 +1680,15 @@ where
     let trans_format = Acf::from_u8(r.read_u8()?, tf_pos)?;
     let rf_pos = r.position();
     let rot_format = Acf::from_u8(r.read_u8()?, rf_pos)?;
-    let _scale_fmt = r.read_u8()?;
+    let sf_pos = r.position();
+    let scale_fmt = Acf::from_u8(r.read_u8()?, sf_pos)?;
 
     let byte_stream_num = r.read_i32()?;
     let track_offsets_num = r.read_i32()?;
     let scale_offsets_num = r.read_i32()?;
-    let _scale_strip_size = r.read_i32()?;
+    let scale_strip_size = r.read_i32()?;
 
-    let (track_offsets, _scale_offsets, byte_stream) = split_serialized_views(
+    let (track_offsets, scale_offsets, byte_stream) = split_serialized_views(
         serialized,
         view_pos,
         track_offsets_num,
@@ -1674,9 +1697,13 @@ where
     )?;
 
     Ok(CompressedAnimData {
+        curves,
         key_format,
         trans_format,
         rot_format,
+        scale_fmt,
+        scale_offsets,
+        scale_strip_size,
         track_offsets,
         track_to_skeleton,
         byte_stream,
@@ -1926,7 +1953,7 @@ fn decode_compressed_tracks(
 
                 let (trans, t_frames) = if t_off >= 0 {
                     r.seek(t_off as u64);
-                    read_per_track_vec(&mut r, num_frames)?
+                    read_per_track_vec(&mut r, num_frames, 0.0)?
                 } else {
                     (Vec::new(), Vec::new())
                 };
@@ -1947,7 +1974,7 @@ fn decode_compressed_tracks(
 
                 let (trans, t_frames) = if t_keys > 0 && t_off >= 0 {
                     r.seek(t_off as u64);
-                    read_uniform_vec(&mut r, c.trans_format, t_keys, num_frames, has_time)?
+                    read_uniform_vec(&mut r, c.trans_format, t_keys, num_frames, has_time, 0.0)?
                 } else {
                     (Vec::new(), Vec::new())
                 };
@@ -1960,12 +1987,39 @@ fn decode_compressed_tracks(
                 (trans, t_frames, rot, r_frames)
             };
 
+        let strip = c.scale_strip_size.max(1) as usize;
+        let offsets = c
+            .scale_offsets
+            .chunks(strip)
+            .nth(track_idx)
+            .unwrap_or_default();
+        let (scales, scale_frames) = match offsets {
+            &[off, ..] if off >= 0 && c.key_format == KeyFormat::PerTrackCompression => {
+                r.seek(off as u64);
+                read_per_track_vec(&mut r, num_frames, 1.0)?
+            }
+            &[off, keys, ..] if off >= 0 && keys > 0 => {
+                r.seek(off as u64);
+                read_uniform_vec(
+                    &mut r,
+                    c.scale_fmt,
+                    keys,
+                    num_frames,
+                    c.key_format == KeyFormat::VariableKeyLerp,
+                    1.0,
+                )?
+            }
+            _ => (Vec::new(), Vec::new()),
+        };
+
         if let Some(track) = assemble_bone_track(
             target_bone,
             trans,
             trans_frames,
             rot,
             rot_frames,
+            scales,
+            scale_frames,
             num_frames,
             rate,
         ) {
@@ -2008,6 +2062,8 @@ fn decode_raw_tracks(
             Vec::new(),
             rt.rot.clone(),
             Vec::new(),
+            rt.scale.clone(),
+            Vec::new(),
             num_frames,
             rate,
         ) {
@@ -2023,9 +2079,15 @@ fn read_uniform_vec(
     keys: i32,
     num_frames: i32,
     has_time: bool,
+    identity: f32,
 ) -> Result<(Vec<[f32; 3]>, Vec<f32>)> {
     let n = count_keys(r, keys)?;
-    let fmt = if n == 1 { Acf::None } else { fmt };
+    // Single keys are stored raw, except for implicit unit scale.
+    let fmt = if n == 1 && (identity == 0.0 || fmt != Acf::Identity) {
+        Acf::None
+    } else {
+        fmt
+    };
     let mins_ranges = if fmt == Acf::IntervalFixed32NoW {
         Some(read_mins_ranges(r)?)
     } else {
@@ -2047,10 +2109,10 @@ fn read_uniform_vec(
                 let (mins, ranges) = mins_ranges.unwrap();
                 decode_vec_interval32(r.read_u32()?, mins, ranges)
             }
-            Acf::Identity => [0.0, 0.0, 0.0],
+            Acf::Identity => [identity; 3],
             other => {
                 return Err(ParseError::Unsupported(format!(
-                    "unsupported translation compression format {other:?}"
+                    "unsupported vector compression format {other:?}"
                 )));
             }
         };
@@ -2107,7 +2169,11 @@ fn read_uniform_quat(
     }
 }
 
-fn read_per_track_vec(r: &mut BinaryReader, num_frames: i32) -> Result<(Vec<[f32; 3]>, Vec<f32>)> {
+fn read_per_track_vec(
+    r: &mut BinaryReader,
+    num_frames: i32,
+    identity: f32,
+) -> Result<(Vec<[f32; 3]>, Vec<f32>)> {
     let pos = r.position();
     let packed = r.read_u32()?;
     let fmt = Acf::from_u8((packed >> 28) as u8, pos)?;
@@ -2160,7 +2226,7 @@ fn read_per_track_vec(r: &mut BinaryReader, num_frames: i32) -> Result<(Vec<[f32
                 };
                 [x, y, z]
             }
-            Acf::Identity => [0.0, 0.0, 0.0],
+            Acf::Identity => [identity; 3],
             other => {
                 return Err(ParseError::Unsupported(format!(
                     "unsupported per-track vector compression {other:?}"
@@ -2451,109 +2517,71 @@ fn sample_quat(times: &[f32], values: &[[f32; 4]], t: f32) -> [f32; 4] {
     ])
 }
 
-/// Assembles one `IrBoneTrack` enforcing a unified sorted time array for both
-/// translation and rotation, applying IR's child-bone conjugation convention.
+/// Merge all keyed channels onto one time grid. UE4/5 keys are already Standard IR.
+#[allow(clippy::too_many_arguments)]
 fn assemble_bone_track(
     bone: usize,
     translations: Vec<[f32; 3]>,
     trans_frames: Vec<f32>,
     rotations: Vec<[f32; 4]>,
     rot_frames: Vec<f32>,
+    scales: Vec<[f32; 3]>,
+    scale_frames: Vec<f32>,
     num_frames: i32,
     rate: f32,
 ) -> Option<IrBoneTrack> {
-    if translations.is_empty() && rotations.is_empty() {
-        return None;
-    }
-
-    let conj = |q: [f32; 4]| {
-        let q = normalize_quat(q);
-        if bone == 0 {
-            q
-        } else {
-            [-q[0], -q[1], -q[2], q[3]]
-        }
-    };
-
     let t_secs = keys_to_seconds(translations.len(), &trans_frames, num_frames, rate);
     let r_secs = keys_to_seconds(rotations.len(), &rot_frames, num_frames, rate);
-
-    let (mut times, mut out_pos, mut out_rot) =
-        match (translations.is_empty(), rotations.is_empty()) {
-            (true, false) => (
-                r_secs,
-                Vec::new(),
-                rotations.into_iter().map(conj).collect(),
-            ),
-            (false, true) => (t_secs, translations, Vec::new()),
-            (false, false) => {
-                if t_secs.len() == r_secs.len()
-                    && t_secs
-                        .iter()
-                        .zip(&r_secs)
-                        .all(|(a, b)| (a - b).abs() <= 1e-5)
-                {
-                    (
-                        r_secs,
-                        translations,
-                        rotations.into_iter().map(conj).collect(),
-                    )
-                } else if translations.len() == 1 {
-                    let p = vec![translations[0]; r_secs.len()];
-                    (r_secs, p, rotations.into_iter().map(conj).collect())
-                } else if rotations.len() == 1 {
-                    let q = vec![conj(rotations[0]); t_secs.len()];
-                    (t_secs, translations, q)
-                } else {
-                    let mut merged = Vec::with_capacity(t_secs.len() + r_secs.len());
-                    merged.extend_from_slice(&t_secs);
-                    merged.extend_from_slice(&r_secs);
-                    merged.sort_by(|a, b| a.total_cmp(b));
-                    merged.dedup_by(|a, b| (*a - *b).abs() <= 1e-5);
-                    let out_pos = merged
-                        .iter()
-                        .map(|&t| sample_vec3(&t_secs, &translations, t))
-                        .collect();
-                    let out_rot = merged
-                        .iter()
-                        .map(|&t| conj(sample_quat(&r_secs, &rotations, t)))
-                        .collect();
-                    (merged, out_pos, out_rot)
-                }
-            }
-            (true, true) => return None,
-        };
-
-    // glTF keyframe inputs must be strictly increasing.
-    if times.len() > 1 {
-        let mut keep = Vec::with_capacity(times.len());
-        let mut prev = f32::NEG_INFINITY;
-        for (i, &t) in times.iter().enumerate() {
-            if i == 0 || t - prev > 1e-6 {
-                keep.push(i);
-                prev = t;
-            }
-        }
-        if keep.len() < times.len() {
-            times = keep.iter().map(|&i| times[i]).collect();
-            if !out_pos.is_empty() {
-                out_pos = keep.iter().map(|&i| out_pos[i]).collect();
-            }
-            if !out_rot.is_empty() {
-                out_rot = keep.iter().map(|&i| out_rot[i]).collect();
-            }
+    let s_secs = keys_to_seconds(scales.len(), &scale_frames, num_frames, rate);
+    let mut times = Vec::new();
+    for grid in [&t_secs, &r_secs, &s_secs] {
+        if grid != &times {
+            times.extend_from_slice(grid);
         }
     }
-
+    times.sort_by(f32::total_cmp);
+    times.dedup_by(|a, b| (*a - *b).abs() <= 1e-5);
     if times.is_empty() {
         return None;
     }
 
+    let sample_vectors = |grid: &[f32], values: Vec<[f32; 3]>| {
+        if values.is_empty() || grid == times {
+            values
+        } else {
+            times
+                .iter()
+                .map(|&t| sample_vec3(grid, &values, t))
+                .collect()
+        }
+    };
+    let translations = sample_vectors(&t_secs, translations);
+    let rotations: Vec<_> = if rotations.is_empty() || r_secs == times {
+        rotations.into_iter().map(normalize_quat).collect()
+    } else {
+        times
+            .iter()
+            .map(|&t| normalize_quat(sample_quat(&r_secs, &rotations, t)))
+            .collect()
+    };
+    // An absent channel represents unit scale in the IR.
+    let mut scales = sample_vectors(&s_secs, scales);
+    if scales
+        .iter()
+        .copied()
+        .all(crate::ir::animation::is_identity_scale)
+    {
+        scales = Vec::new();
+    }
+    if translations.is_empty() && rotations.is_empty() && scales.is_empty() {
+        return None;
+    }
     Some(IrBoneTrack {
         bone,
         times,
-        rotations: out_rot,
-        translations: out_pos,
+        rotations,
+        translations,
+        scales,
     })
 }
 
@@ -2718,8 +2746,8 @@ mod tests {
         data.extend_from_slice(&[1u8, 0u8]); // FStripDataFlags: editor stripped
         data.extend_from_slice(&1i32.to_le_bytes()); // bSerializeCompressedData = true
 
-        // Format header: ConstantKeyLerp (0), Trans=Float96NoW (1), Rot=Fixed48NoW (2), Scale=Identity (6)
-        data.extend_from_slice(&[0u8, 1u8, 2u8, 6u8]);
+        // Format header: ConstantKeyLerp (0), Trans=Float96NoW (1), Rot=Fixed48NoW (2), Scale=Float96NoW (1)
+        data.extend_from_slice(&[0u8, 1u8, 2u8, 1u8]);
 
         // Build byte stream for 1 track (source bone 2 = "Arm" -> target bone 1)
         let mut stream = Vec::new();
@@ -2737,9 +2765,13 @@ mod tests {
         }
         pad4(&mut stream);
 
+        let scale_off = stream.len() as i32;
+        for f in [1.0f32, 1.0, 1.0, 0.5, 1.0, 2.0] {
+            stream.extend_from_slice(&f.to_le_bytes());
+        }
         write_i32_array(&mut data, &[trans_off, 2, rot_off, 2]); // TrackOffsets
-        write_i32_array(&mut data, &[]); // ScaleOffsets
-        data.extend_from_slice(&0i32.to_le_bytes()); // StripSize
+        write_i32_array(&mut data, &[scale_off, 2]); // ScaleOffsets
+        data.extend_from_slice(&2i32.to_le_bytes()); // StripSize
         write_i32_array(&mut data, &[2]); // TrackToSkeletonMap: track 0 -> source bone 2 ("Arm")
         write_fname(&mut data, 0); // CompressedCurveData (empty RawCurveTracks props)
         data.extend_from_slice(&(stream.len() as i32).to_le_bytes()); // CompressedRawDataSize (>= 4.17)
@@ -2752,10 +2784,11 @@ mod tests {
         let tr = &seq.tracks[0];
         assert_eq!(tr.bone, 1); // remapped from source 2 ("Arm") -> target 1 ("Arm")
         assert_eq!(tr.translations, vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]);
+        assert_eq!(tr.scales, [[1.0; 3], [0.5, 1.0, 2.0]]);
         assert!((tr.times[0] - 0.0).abs() < 1e-5);
         assert!((tr.times[1] - 1.0).abs() < 1e-5);
-        // Child bone (bone > 0) rotations are conjugated in IR
-        assert!((tr.rotations[1][0] + 0.5).abs() < 1e-3);
+        // Child keys retain their native positive X in Standard IR.
+        assert!((tr.rotations[1][0] - 0.5).abs() < 1e-3);
         assert!(tr.rotations[1][3] > 0.8);
     }
 
@@ -2785,7 +2818,11 @@ mod tests {
         // Construct canonical dst segments first, then emit src bytes in (trans, rot, scale) order
         // while offsets point to (scale, trans, rot) — reproducing Epic's pre-4.23 bug!
         let mut scale_seg = Vec::new();
-        scale_seg.extend_from_slice(&pack_per_track_info(Acf::Identity, 0, 1, false).to_le_bytes());
+        scale_seg
+            .extend_from_slice(&pack_per_track_info(Acf::Float96NoW, 7, 1, false).to_le_bytes());
+        for value in [1.0f32, 2.0, 3.0] {
+            scale_seg.extend_from_slice(&value.to_le_bytes());
+        }
         pad4(&mut scale_seg);
 
         let mut trans_seg = Vec::new();
@@ -2826,6 +2863,7 @@ mod tests {
         assert_eq!(seq.tracks.len(), 1);
         let tr = &seq.tracks[0];
         assert_eq!(tr.translations, vec![[5.0, 0.0, 0.0], [15.0, 0.0, 0.0]]);
+        assert_eq!(tr.scales, [[1.0, 2.0, 3.0]; 2]);
         assert_eq!(tr.rotations.len(), 2); // constant rotation repeated to match 2 pos times
                                            // Root bone (bone == 0) keeps unconjugated +Z
         assert!((tr.rotations[0][2] - 0.5).abs() < 1e-3);
@@ -2843,6 +2881,7 @@ mod tests {
                 "FloatProperty",
                 "NumFrames",
                 "IntProperty",
+                "Blink",
             ],
             522, // UE4.26
         );
@@ -2873,13 +2912,17 @@ mod tests {
             data.extend_from_slice(&1i32.to_le_bytes()); // bSerializeCompressedData
             data.extend_from_slice(&24i32.to_le_bytes()); // CompressedRawDataSize
             write_i32_array(&mut data, &[0]); // TrackToSkeletonMap
-            data.extend_from_slice(&0i32.to_le_bytes()); // CurveNames
+            data.extend_from_slice(&1i32.to_le_bytes()); // CurveNames
+            write_fname(&mut data, 5); // Blink
             data.extend_from_slice(&(serialized.len() as i32).to_le_bytes());
             data.extend_from_slice(&0i32.to_le_bytes()); // bUseBulkDataForLoad = false
             data.extend_from_slice(&serialized);
             write_fstring(&mut data, codec);
-            write_fstring(&mut data, "");
-            data.extend_from_slice(&0i32.to_le_bytes()); // CompressedCurveByteStream
+            write_fstring(&mut data, "AnimCurveCompressionCodec_UniformIndexable");
+            data.extend_from_slice(&12i32.to_le_bytes()); // CompressedCurveByteStream
+            data.extend_from_slice(&1i32.to_le_bytes());
+            data.extend_from_slice(&30f32.to_le_bytes());
+            data.extend_from_slice(&0.75f32.to_le_bytes());
             data.extend_from_slice(&1i32.to_le_bytes()); // CompressedNumFrames
             data.extend_from_slice(&[0u8, 1u8, 1u8, 6u8]);
             data.extend_from_slice(&(bytestream.len() as i32).to_le_bytes());
@@ -2892,12 +2935,38 @@ mod tests {
 
         let ok_data = make_v3("UE4DefaultBoneCodec");
         let seq = read_anim_sequence(&pkg, &pkg.exports[0], &ok_data, &target, None).unwrap();
+        assert_eq!(seq.curves.len(), 1);
+        assert_eq!(seq.curves[0].name, "Blink");
+        assert_eq!(seq.curves[0].keys[0].value, 0.75);
         assert_eq!(seq.tracks.len(), 1);
         assert_eq!(seq.tracks[0].translations, vec![[1.0, 2.0, 3.0]]);
 
         let acl_data = make_v3("ACLAnimCompress");
         let err = read_anim_sequence(&pkg, &pkg.exports[0], &acl_data, &target, None).unwrap_err();
         assert!(matches!(err, ParseError::Unsupported(_)));
+    }
+
+    #[test]
+    fn merges_scale_times_and_omits_identity_scales() {
+        let assemble = |end| {
+            assemble_bone_track(
+                0,
+                vec![[0.0; 3], [6.0; 3]],
+                vec![0.0, 3.0],
+                vec![[0.0, 0.0, 0.0, 1.0]; 2],
+                vec![0.0, 1.0],
+                vec![[1.0; 3], end],
+                vec![0.0, 2.0],
+                4,
+                1.0,
+            )
+            .unwrap()
+        };
+        let track = assemble([3.0; 3]);
+        assert_eq!(track.times, [0.0, 1.0, 2.0, 3.0]);
+        assert_eq!(track.translations[2], [4.0; 3]);
+        assert_eq!(track.scales, [[1.0; 3], [2.0; 3], [3.0; 3], [3.0; 3]]);
+        assert!(assemble([1.0; 3]).scales.is_empty());
     }
 
     #[test]
@@ -2909,6 +2978,8 @@ mod tests {
             vec![0.0, 2.0],
             vec![[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.70710677, 0.70710677]],
             vec![0.0, 1.0],
+            Vec::new(),
+            Vec::new(),
             3,
             3.0,
         )
@@ -3002,8 +3073,8 @@ mod tests {
         assert_eq!(tr.bone, 1);
         assert!((tr.translations[0][0] - 10.0).abs() < 1e-3);
         assert!((tr.translations[1][0] - 12.0).abs() < 1e-3);
-        // Bone 1 (child): X ~ +0.5 becomes conjugated -0.5
-        assert!((tr.rotations[1][0] + 0.5).abs() < 5e-3);
+        // Bone 1 (child) retains X ~ +0.5.
+        assert!((tr.rotations[1][0] - 0.5).abs() < 5e-3);
         // Also exercise decode_quat_float32 on non-zero bits
         let qf = decode_quat_float32(q_id);
         assert!(qf[3].is_finite());
@@ -3044,7 +3115,10 @@ mod tests {
             data.extend_from_slice(&f.to_le_bytes());
         }
         data.extend_from_slice(&12i32.to_le_bytes()); // ScaleKeys elem size
-        data.extend_from_slice(&0i32.to_le_bytes()); // ScaleKeys count
+        data.extend_from_slice(&2i32.to_le_bytes()); // ScaleKeys count
+        for f in [1.0f32, 1.0, 1.0, 2.0, 0.5, 3.0] {
+            data.extend_from_slice(&f.to_le_bytes());
+        }
         data.extend_from_slice(&0i32.to_le_bytes()); // SourceRawAnimationData (0 tracks)
         data.extend_from_slice(&0i32.to_le_bytes()); // bSerializeCompressedData = false
 
@@ -3056,6 +3130,8 @@ mod tests {
         );
         assert!((seq.tracks[0].times[1] - 1.0).abs() < 1e-5);
 
+        assert_eq!(seq.tracks[0].scales, vec![[1.0; 3], [2.0, 0.5, 3.0]]);
+
         // Verify both UEViewer-documented Fixed48NoW translation paths:
         // uniform FVectorFixed48 ((v-32767)*128/32767) and per-track DecodeFixed48_PerTrackComponent<7> (v-255).
         assert!((decode_fixed48_per_track(265) - 10.0).abs() < 1e-5);
@@ -3063,7 +3139,7 @@ mod tests {
             0xff, 0x7f, 0xff, 0x7f, 0xff, 0x7f, // key 0 = (0, 0, 0)
             0xff, 0x8f, 0xff, 0x7f, 0xff, 0x7f, // key 1 = (+4096 * 128/32767, 0, 0)
         ]);
-        let (vecs, _) = read_uniform_vec(&mut br, Acf::Fixed48NoW, 2, 2, false).unwrap();
+        let (vecs, _) = read_uniform_vec(&mut br, Acf::Fixed48NoW, 2, 2, false, 0.0).unwrap();
         assert_eq!(vecs.len(), 2);
         assert!(vecs[0][0].abs() < 1e-5);
         assert!((vecs[1][0] - (4096.0 * 128.0 / 32767.0)).abs() < 1e-3);

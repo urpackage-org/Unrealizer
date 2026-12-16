@@ -307,6 +307,7 @@ fn fill_core_slots(character: &mut crate::ir::IrCharacter, final_pass: bool) -> 
                     times: vec![0.0],
                     rotations: vec![l.0],
                     translations: vec![l.1],
+                    scales: Vec::new(),
                 })
                 .collect();
         }
@@ -2273,6 +2274,7 @@ mod fill_tests {
             rate: 30.0,
             num_frames: 1,
             tracks: Vec::new(),
+            curves: Vec::new(),
             notifies: Vec::new(),
         }
     }

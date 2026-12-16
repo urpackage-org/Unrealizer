@@ -7,12 +7,12 @@
 //! `ANIMHEAD`, `BONENAMES` (120-byte `VNamedBoneBinary`), `ANIMINFO`
 //! (168-byte `AnimInfoBinary`), and `ANIMKEYS` (32-byte `VQuatAnimKey`).
 //! Matches `export::psk`: root bone 0 stores `ParentIndex = 0`, translations
-//! mirror Y, and quaternions negate Y and W.
+//! mirror Y, and bind and key rotations use the same ActorX conversion.
 
 use crate::error::{ParseError, Result};
 use crate::ir::{IrAnimSequence, IrBoneTrack, IrSkeleton};
 
-use super::psk::{chunk, f32s, fixed_name};
+use super::psk::{actorx_rotation, chunk, f32s, fixed_name};
 
 /// Write `skeleton` and `animations` as an ActorX `.psa` file.
 pub fn export_psa(skeleton: &IrSkeleton, animations: &[IrAnimSequence]) -> Result<Vec<u8>> {
@@ -39,9 +39,8 @@ pub fn export_psa(skeleton: &IrSkeleton, animations: &[IrAnimSequence]) -> Resul
         out.extend_from_slice(&0u32.to_le_bytes()); // Flags
         out.extend_from_slice(&(children[i].len() as i32).to_le_bytes());
         out.extend_from_slice(&b.parent.max(0).to_le_bytes()); // bone 0 -> 0 per ActorX rule
-        let q = b.bind_rotation;
         let t = b.bind_translation;
-        f32s(&mut out, &[q[0], -q[1], q[2], -q[3]]);
+        f32s(&mut out, &actorx_rotation(b.bind_rotation, i));
         f32s(&mut out, &[t[0], -t[1], t[2]]);
         f32s(&mut out, &[0.0, 0.0, 0.0, 0.0]); // Length, Size
     }
@@ -96,13 +95,13 @@ pub fn export_psa(skeleton: &IrSkeleton, animations: &[IrAnimSequence]) -> Resul
             .collect();
         for f in 0..frames {
             let t_sec = f as f32 / rate;
-            for (bone, &tr_opt) in skeleton.bones.iter().zip(&track_for) {
+            for (bone_idx, (bone, &tr_opt)) in skeleton.bones.iter().zip(&track_for).enumerate() {
                 let (pos, quat) = match tr_opt {
                     Some(tr) => sample_track(tr, t_sec, bone.bind_translation, bone.bind_rotation),
                     None => (bone.bind_translation, bone.bind_rotation),
                 };
                 f32s(&mut out, &[pos[0], -pos[1], pos[2]]);
-                f32s(&mut out, &[quat[0], -quat[1], quat[2], -quat[3]]);
+                f32s(&mut out, &actorx_rotation(quat, bone_idx));
                 f32s(&mut out, &[1.0]); // Time
             }
         }
@@ -197,6 +196,7 @@ mod tests {
             times: vec![0.0, 0.2],
             rotations: vec![[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]],
             translations: vec![[1.0, 4.0, 50.0], [3.0, 6.0, 50.0]],
+            scales: Vec::new(),
         });
 
         let bytes = export_psa(&skel, &[anim]).unwrap();
@@ -209,6 +209,7 @@ mod tests {
 
         // Bone 0 ParentIndex must be 0.
         assert_eq!(&chunks[1].3[72..76], &0i32.to_le_bytes());
+        assert_eq!(&chunks[1].3[200..204], &0.1f32.to_le_bytes());
         // AnimInfo name and NumRawFrames.
         assert!(chunks[2].3.starts_with(b"Idle_Rest\0"));
         assert_eq!(&chunks[2].3[164..168], &3i32.to_le_bytes());
@@ -218,7 +219,7 @@ mod tests {
         // Key 2 (frame 1, bone 0): halfway interpolated [2.0, -5.0, 50.0].
         assert!((f(64) - 2.0).abs() < 1e-4 && (f(68) + 5.0).abs() < 1e-4);
         // Key 3 (frame 1, bone 1): unkeyed bone falls back to bind translation/rotation.
-        assert!((f(96 + 4) + 2.0).abs() < 1e-4 && (f(96 + 16) + 0.1).abs() < 1e-4);
+        assert!((f(96 + 4) + 2.0).abs() < 1e-4 && (f(96 + 16) - 0.1).abs() < 1e-4);
     }
 
     #[test]

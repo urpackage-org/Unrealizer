@@ -576,13 +576,13 @@ pub struct DecodedAcl {
     pub tracks: Vec<IrBoneTrack>,
 }
 
-pub(crate) type AclTrackSamples = (Option<Vec<[f32; 3]>>, Option<Vec<[f32; 4]>>);
+pub(crate) type AclTrackSamples = (Option<Vec<[f32; 3]>>, Option<Vec<[f32; 4]>>, Vec<[f32; 3]>);
 
 /// Decoded per-ACL-track vectors before skeleton remapping.
 pub(crate) struct RawAclClip {
     pub num_samples: usize,
     pub sample_rate: f32,
-    /// One entry per ACL track: `(translations, rotations)`.
+    /// One entry per ACL track: `(translations, rotations, scales)`.
     pub tracks: Vec<AclTrackSamples>,
 }
 
@@ -613,7 +613,7 @@ pub fn decode_acl_tracks_with_db(
 
     let mut seen = vec![false; num_bones];
     let mut tracks = Vec::new();
-    for (track_idx, (trans_opt, rot_opt)) in clip.tracks.into_iter().enumerate() {
+    for (track_idx, (trans_opt, rot_opt, scales)) in clip.tracks.into_iter().enumerate() {
         let skel_bone = track_to_skeleton
             .get(track_idx)
             .copied()
@@ -630,6 +630,7 @@ pub fn decode_acl_tracks_with_db(
             times: times.clone(),
             rotations: rot_opt.unwrap_or_else(|| vec![[0.0, 0.0, 0.0, 1.0]; num_samples]),
             translations: trans_opt.unwrap_or_else(|| vec![[0.0, 0.0, 0.0]; num_samples]),
+            scales,
         });
     }
 
@@ -641,14 +642,14 @@ pub fn decode_acl_tracks_with_db(
 }
 
 /// Decompress inline or stripped-keyframe ACL `compressed_tracks` bytes into raw
-/// per-track translation and rotation arrays (before skeleton bone remapping).
+/// per-track transform arrays (before skeleton bone remapping).
 #[allow(dead_code)]
 pub(crate) fn decode_raw_acl_clip(bytes: &[u8]) -> Result<RawAclClip> {
     decode_raw_acl_clip_with_db(bytes, None)
 }
 
-/// Decompress ACL `compressed_tracks` bytes into raw per-track translation and
-/// rotation arrays, resolving `has_database` chunks from `db` when present.
+/// Decompress ACL `compressed_tracks` bytes into raw per-track transform
+/// arrays, resolving `has_database` chunks from `db` when present.
 pub(crate) fn decode_raw_acl_clip_with_db(
     bytes: &[u8],
     db: Option<&AclDatabase>,
@@ -709,6 +710,8 @@ pub(crate) fn decode_raw_acl_clip_with_db(
     }
 
     let has_scale = (misc_packed & 1) != 0;
+    // Bit 1 selects zero for additive clips and one for ordinary clips.
+    let default_scale = [((misc_packed >> 1) & 1) as f32; 3];
     let scale_format = ((misc_packed >> 2) & 1) as u8;
     let trans_format = ((misc_packed >> 3) & 1) as u8;
     let rot_format = ((misc_packed >> 4) & 0xF) as u8;
@@ -839,10 +842,11 @@ pub(crate) fn decode_raw_acl_clip_with_db(
         }
     }
 
-    // 2. Decode constant_track_data (rotations then translations).
+    // 2. Decode constant_track_data (rotations, translations, then scales).
     let mut const_pos = checked_add(tth_off, const_data_rel, "constant_track_data")?;
     let mut const_rots = vec![[0.0f32, 0.0, 0.0, 1.0]; num_tracks];
     let mut const_trans = vec![[0.0f32; 3]; num_tracks];
+    let mut const_scale = vec![default_scale; scale_types.len()];
     let const_rot_tracks: Vec<usize> = rot_types
         .iter()
         .enumerate()
@@ -875,14 +879,19 @@ pub(crate) fn decode_raw_acl_clip_with_db(
             const_pos += need;
         }
     }
-    for (i, &ty) in trans_types.iter().enumerate() {
-        if ty == SUBTRACK_CONSTANT {
-            const_trans[i] = [
-                read_f32_le(bytes, const_pos)?,
-                read_f32_le(bytes, const_pos + 4)?,
-                read_f32_le(bytes, const_pos + 8)?,
-            ];
-            const_pos += 12;
+    for (types, values) in [
+        (&trans_types, &mut const_trans),
+        (&scale_types, &mut const_scale),
+    ] {
+        for (i, &ty) in types.iter().enumerate() {
+            if ty == SUBTRACK_CONSTANT {
+                values[i] = [
+                    read_f32_le(bytes, const_pos)?,
+                    read_f32_le(bytes, const_pos + 4)?,
+                    read_f32_le(bytes, const_pos + 8)?,
+                ];
+                const_pos += 12;
+            }
         }
     }
 
@@ -898,6 +907,14 @@ pub(crate) fn decode_raw_acl_clip_with_db(
         .filter_map(|(i, &ty)| (ty == SUBTRACK_ANIMATED).then_some(i))
         .collect();
 
+    let anim_scale_tracks: Vec<usize> = scale_types
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &ty)| (ty == SUBTRACK_ANIMATED).then_some(i))
+        .collect();
+    if anim_scale_tracks.len() != num_anim_scale {
+        return Err(bad_data(tth_off, "ACL animated scale count mismatch"));
+    }
     if anim_rot_tracks.len() != num_anim_rot || anim_trans_tracks.len() != num_anim_trans {
         return Err(bad_data(
             tth_off,
@@ -941,7 +958,7 @@ pub(crate) fn decode_raw_acl_clip_with_db(
         ));
     };
 
-    // 3. Decode clip_range_data (rotations if variable in <=4-wide SOA groups, then translations if variable in AOS).
+    // 3. Decode clip_range_data (rotations if variable in <=4-wide SOA groups, then variable translations and scales in AOS).
     let mut clip_pos = checked_add(tth_off, clip_range_rel, "clip_range_data")?;
     let mut clip_rot_ranges = Vec::new();
     if rot_format == ROT_FMT_QUATF_DROP_W_VARIABLE {
@@ -972,28 +989,22 @@ pub(crate) fn decode_raw_acl_clip_with_db(
             rem -= g;
         }
     }
-    let mut clip_trans_ranges = Vec::new();
-    if trans_format == VEC_FMT_VARIABLE {
-        let need = num_anim_trans
+    let mut read_vector_ranges = |count: usize| -> Result<Vec<_>> {
+        let need = count
             .checked_mul(24)
-            .ok_or_else(|| bad_data(clip_pos, "ACL trans clip range overflow"))?;
-        if clip_pos.saturating_add(need) > bytes.len() {
+            .ok_or_else(|| bad_data(clip_pos, "ACL vector clip range overflow"))?;
+        if need != 0 && clip_pos.saturating_add(need) > bytes.len() {
             return Err(eof(clip_pos.saturating_add(need)));
         }
-        clip_trans_ranges.reserve(num_anim_trans);
-        for _ in 0..num_anim_trans {
-            clip_trans_ranges.push(read_range6(bytes, clip_pos)?);
+        let mut ranges = Vec::with_capacity(count);
+        for _ in 0..count {
+            ranges.push(read_range6(bytes, clip_pos)?);
             clip_pos += 24;
         }
-    }
-    if has_scale && scale_format == VEC_FMT_VARIABLE {
-        let skip = num_anim_scale
-            .checked_mul(24)
-            .ok_or_else(|| bad_data(clip_pos, "ACL scale clip range overflow"))?;
-        if clip_pos.saturating_add(skip) > bytes.len() {
-            return Err(eof(clip_pos.saturating_add(skip)));
-        }
-    }
+        Ok(ranges)
+    };
+    let clip_trans_ranges = read_vector_ranges(var_trans_count)?;
+    let clip_scale_ranges = read_vector_ranges(var_scale_count)?;
 
     // 4. Parse & validate segment_start_indices + segment_headers before sample allocations.
     let mut seg_starts = Vec::with_capacity(num_segments + 1);
@@ -1178,6 +1189,16 @@ pub(crate) fn decode_raw_acl_clip_with_db(
         })
         .collect();
 
+    let mut out_scales: Vec<Option<Vec<[f32; 3]>>> = scale_types
+        .iter()
+        .enumerate()
+        .map(|(i, &ty)| match ty {
+            SUBTRACK_ANIMATED => Some(vec![default_scale; num_samples]),
+            _ if crate::ir::animation::is_identity_scale(const_scale[i]) => None,
+            _ => Some(vec![const_scale[i]; num_samples]),
+        })
+        .collect();
+
     // 5. Decompress each segment.
     for (seg_idx, seg) in segs.iter().enumerate() {
         let start = seg_starts[seg_idx].min(num_samples);
@@ -1208,20 +1229,18 @@ pub(crate) fn decode_raw_acl_clip_with_db(
                 seg_rot_ranges.push(read_seg_rot_range_soa(range_slice, r));
             }
         }
-        let mut seg_trans_ranges = Vec::new();
-        if num_segments > 1 && trans_format == VEC_FMT_VARIABLE {
-            seg_trans_ranges.reserve(var_trans_count);
-            for t in 0..var_trans_count {
-                let base = (rot_fmt_slots + t) * 6;
-                seg_trans_ranges.push(read_seg_range6(range_slice, base));
-            }
-        }
+        // Variable vector slots follow padded rotations, translations before scales.
+        let seg_vec_ranges: Vec<_> = if num_segments > 1 {
+            (0..var_trans_count + var_scale_count)
+                .map(|i| read_seg_range6(range_slice, (rot_fmt_slots + i) * 6))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
-        let decode_pose_into = |sample_slice: &[u8],
-                                sample_ordinal: usize,
-                                frame: usize,
-                                out_rots: &mut [Option<Vec<[f32; 4]>>],
-                                out_trans: &mut [Option<Vec<[f32; 3]>>]|
+        let mut decode_pose_into = |sample_slice: &[u8],
+                                    sample_ordinal: usize,
+                                    frame: usize|
          -> Result<()> {
             let mut bit = sample_ordinal * seg.pose_bits;
 
@@ -1288,64 +1307,86 @@ pub(crate) fn decode_raw_acl_clip_with_db(
                 }
             }
 
-            // Translations next.
-            for (t_idx, &track_idx) in anim_trans_tracks.iter().enumerate() {
-                let v = match trans_format {
-                    VEC_FMT_FULL => {
-                        let x = f32::from_bits(read_bits_be(sample_slice, bit, 32)? as u32);
-                        let y = f32::from_bits(read_bits_be(sample_slice, bit + 32, 32)? as u32);
-                        let z = f32::from_bits(read_bits_be(sample_slice, bit + 64, 32)? as u32);
-                        bit += 96;
-                        [x, y, z]
-                    }
-                    VEC_FMT_VARIABLE => {
-                        let num_bits = lookup_bit_rate_for_version(
-                            version,
-                            fmt_slice[rot_fmt_slots + t_idx],
-                            seg_off,
-                        )?;
-                        let (mut x, mut y, mut z) = if num_bits == 0 {
-                            if num_segments > 1 {
-                                unpack_vec_u48_le_from_range(
-                                    range_slice,
-                                    (rot_fmt_slots + t_idx) * 6,
-                                )
-                            } else {
-                                (0.5, 0.5, 0.5)
-                            }
-                        } else if num_bits == 32 {
+            for (format, tracks, ranges, first_slot, output) in [
+                (
+                    trans_format,
+                    &anim_trans_tracks,
+                    &clip_trans_ranges,
+                    0,
+                    &mut out_trans,
+                ),
+                (
+                    scale_format,
+                    &anim_scale_tracks,
+                    &clip_scale_ranges,
+                    var_trans_count,
+                    &mut out_scales,
+                ),
+            ] {
+                for (idx, &track_idx) in tracks.iter().enumerate() {
+                    let slot = first_slot + idx;
+                    let v = match format {
+                        VEC_FMT_FULL => {
                             let x = f32::from_bits(read_bits_be(sample_slice, bit, 32)? as u32);
                             let y =
                                 f32::from_bits(read_bits_be(sample_slice, bit + 32, 32)? as u32);
                             let z =
                                 f32::from_bits(read_bits_be(sample_slice, bit + 64, 32)? as u32);
                             bit += 96;
-                            (x, y, z)
-                        } else {
-                            let vx = read_bits_norm_be(sample_slice, bit, num_bits)?;
-                            let vy = read_bits_norm_be(sample_slice, bit + num_bits, num_bits)?;
-                            let vz = read_bits_norm_be(sample_slice, bit + num_bits * 2, num_bits)?;
-                            bit += num_bits * 3;
-                            (vx, vy, vz)
-                        };
-                        if num_bits != 32 {
-                            if num_segments > 1 && num_bits != 0 {
-                                let (min, ext) = seg_trans_ranges[t_idx];
-                                x = min[0] + ext[0] * x;
-                                y = min[1] + ext[1] * y;
-                                z = min[2] + ext[2] * z;
-                            }
-                            let (cmin, cext) = clip_trans_ranges[t_idx];
-                            x = cmin[0] + cext[0] * x;
-                            y = cmin[1] + cext[1] * y;
-                            z = cmin[2] + cext[2] * z;
+                            [x, y, z]
                         }
-                        [x, y, z]
+                        VEC_FMT_VARIABLE => {
+                            let num_bits = lookup_bit_rate_for_version(
+                                version,
+                                fmt_slice[rot_fmt_slots + slot],
+                                seg_off,
+                            )?;
+                            let (mut x, mut y, mut z) = if num_bits == 0 {
+                                if num_segments > 1 {
+                                    unpack_vec_u48_le_from_range(
+                                        range_slice,
+                                        (rot_fmt_slots + slot) * 6,
+                                    )
+                                } else {
+                                    (0.5, 0.5, 0.5)
+                                }
+                            } else if num_bits == 32 {
+                                let x = f32::from_bits(read_bits_be(sample_slice, bit, 32)? as u32);
+                                let y = f32::from_bits(
+                                    read_bits_be(sample_slice, bit + 32, 32)? as u32
+                                );
+                                let z = f32::from_bits(
+                                    read_bits_be(sample_slice, bit + 64, 32)? as u32
+                                );
+                                bit += 96;
+                                (x, y, z)
+                            } else {
+                                let vx = read_bits_norm_be(sample_slice, bit, num_bits)?;
+                                let vy = read_bits_norm_be(sample_slice, bit + num_bits, num_bits)?;
+                                let vz =
+                                    read_bits_norm_be(sample_slice, bit + num_bits * 2, num_bits)?;
+                                bit += num_bits * 3;
+                                (vx, vy, vz)
+                            };
+                            if num_bits != 32 {
+                                if num_segments > 1 && num_bits != 0 {
+                                    let (min, ext) = seg_vec_ranges[slot];
+                                    x = min[0] + ext[0] * x;
+                                    y = min[1] + ext[1] * y;
+                                    z = min[2] + ext[2] * z;
+                                }
+                                let (cmin, cext) = ranges[idx];
+                                x = cmin[0] + cext[0] * x;
+                                y = cmin[1] + cext[1] * y;
+                                z = cmin[2] + cext[2] * z;
+                            }
+                            [x, y, z]
+                        }
+                        _ => unreachable!(),
+                    };
+                    if let Some(vec) = output[track_idx].as_mut() {
+                        vec[frame] = v;
                     }
-                    _ => unreachable!(),
-                };
-                if let Some(vec) = out_trans[track_idx].as_mut() {
-                    vec[frame] = v;
                 }
             }
             Ok(())
@@ -1354,7 +1395,7 @@ pub(crate) fn decode_raw_acl_clip_with_db(
         if !is_stripped {
             for frame in start..end {
                 let local_f = frame - start;
-                decode_pose_into(anim_slice, local_f, frame, &mut out_rots, &mut out_trans)?;
+                decode_pose_into(anim_slice, local_f, frame)?;
             }
         } else {
             let valid_bits = if local_frames == 32 {
@@ -1375,15 +1416,15 @@ pub(crate) fn decode_raw_acl_clip_with_db(
                     let e1 = seg.tier1.unwrap();
                     let k = packed_sample_ordinal(seg.tier1.unwrap().sample_indices, local_f);
                     let t1_slice = &db.unwrap().medium_bulk[e1.samples_offset as usize..];
-                    decode_pose_into(t1_slice, k, frame, &mut out_rots, &mut out_trans)?;
+                    decode_pose_into(t1_slice, k, frame)?;
                 } else if (t2_mask & bit_mask) != 0 {
                     let e2 = seg.tier2.unwrap();
                     let k = packed_sample_ordinal(seg.tier2.unwrap().sample_indices, local_f);
                     let t2_slice = &db.unwrap().low_bulk[e2.samples_offset as usize..];
-                    decode_pose_into(t2_slice, k, frame, &mut out_rots, &mut out_trans)?;
+                    decode_pose_into(t2_slice, k, frame)?;
                 } else if (t0_mask & bit_mask) != 0 {
                     let k = packed_sample_ordinal(seg.tier0_mask, local_f);
-                    decode_pose_into(anim_slice, k, frame, &mut out_rots, &mut out_trans)?;
+                    decode_pose_into(anim_slice, k, frame)?;
                 }
             }
 
@@ -1421,16 +1462,51 @@ pub(crate) fn decode_raw_acl_clip_with_db(
                         vec[frame] = nlerp_quat(vec[f0], vec[f1], alpha);
                     }
                 }
-                for &track_idx in &anim_trans_tracks {
-                    if let Some(vec) = out_trans[track_idx].as_mut() {
-                        vec[frame] = lerp_vec3(vec[f0], vec[f1], alpha);
+                for (tracks, output) in [
+                    (&anim_trans_tracks, &mut out_trans),
+                    (&anim_scale_tracks, &mut out_scales),
+                ] {
+                    for &track_idx in tracks {
+                        if let Some(vec) = output[track_idx].as_mut() {
+                            vec[frame] = lerp_vec3(vec[f0], vec[f1], alpha);
+                        }
                     }
                 }
             }
         }
     }
 
-    let tracks = out_trans.into_iter().zip(out_rots).collect();
+    let is_additive_scale = default_scale[0] == 0.0;
+    let mut scales = out_scales.into_iter();
+    let tracks = out_trans
+        .into_iter()
+        .zip(out_rots)
+        .map(|(trans, rot)| {
+            let scale = scales
+                .next()
+                .flatten()
+                .map(|mut keys| {
+                    // Additive ACL clips store scale deltas relative to 0 (meaning 1 + delta);
+                    // convert to absolute scale so downstream exporters never collapse bones to 0.
+                    if is_additive_scale {
+                        for s in &mut keys {
+                            s[0] += 1.0;
+                            s[1] += 1.0;
+                            s[2] += 1.0;
+                        }
+                    }
+                    keys
+                })
+                .filter(|keys| {
+                    !keys
+                        .iter()
+                        .copied()
+                        .all(crate::ir::animation::is_identity_scale)
+                })
+                .unwrap_or_default();
+            (trans, rot, scale)
+        })
+        .collect();
     Ok(RawAclClip {
         num_samples,
         sample_rate,
@@ -1713,7 +1789,14 @@ mod tests {
     type SynthSegment = (u32, Vec<u8>, Vec<u8>, Vec<u8>);
 
     fn build_synth_acl(c: SynthClip<'_>) -> Vec<u8> {
-        let misc = ((c.trans_fmt as u32 & 1) << 3)
+        build_synth_acl_with_scales(c, &[])
+    }
+
+    fn build_synth_acl_with_scales(c: SynthClip<'_>, scales: &[u8]) -> Vec<u8> {
+        let num_anim_scale = scales.iter().filter(|&&t| t == SUBTRACK_ANIMATED).count() as u32;
+        let num_const_scale = scales.iter().filter(|&&t| t == SUBTRACK_CONSTANT).count() as u32;
+        let misc = if scales.is_empty() { 0 } else { 0b111 } // has scale, unit default, variable
+            | ((c.trans_fmt as u32 & 1) << 3)
             | ((c.rot_fmt as u32 & 0xF) << 4)
             | ((c.has_database as u32) << 8);
         let num_anim_rot = c
@@ -1747,7 +1830,7 @@ mod tests {
             0
         };
         let rot_slots = align_up(var_rot as usize, 4) as u32;
-        let num_var = rot_slots + var_trans;
+        let num_var = rot_slots + var_trans + num_anim_scale;
         let num_segments = c.segments.len() as u32;
 
         // Build body relative to transform_tracks_header (offset 52 onward).
@@ -1769,6 +1852,9 @@ mod tests {
             body.extend(w.to_le_bytes());
         }
 
+        for w in encode_subtrack_words(scales) {
+            body.extend(w.to_le_bytes());
+        }
         let const_rel = 52 + body.len();
         body.extend(&c.const_data);
 
@@ -1815,10 +1901,10 @@ mod tests {
             num_var,
             num_anim_rot,
             num_anim_trans,
-            0u32,
+            num_anim_scale,
             num_const_rot,
             num_const_trans,
-            0u32,
+            num_const_scale,
             0u32, // database_header_offset
             seg_hdrs_rel as u32,
             sub_types_rel as u32,
@@ -1829,6 +1915,57 @@ mod tests {
         }
         out.extend(body);
         out
+    }
+
+    #[test]
+    fn decodes_default_constant_and_variable_scales() {
+        let mut bytes = build_synth_acl_with_scales(
+            SynthClip {
+                version: 10,
+                rot_fmt: ROT_FMT_QUATF_DROP_W_FULL,
+                trans_fmt: VEC_FMT_VARIABLE,
+                num_tracks: 3,
+                num_samples: 2,
+                sample_rate: 30.0,
+                has_database: false,
+                rot_types: &[SUBTRACK_DEFAULT; 3],
+                trans_types: &[SUBTRACK_ANIMATED, SUBTRACK_DEFAULT, SUBTRACK_DEFAULT],
+                const_data: [2.0f32, 3.0, 4.0]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect(),
+                clip_ranges: [
+                    0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 3.0, 4.0,
+                ]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+                seg_starts: vec![0, 1, 2],
+                segments: vec![
+                    (
+                        48,
+                        vec![8, 8],
+                        [0, 0, 0, 255, 255, 255].repeat(2),
+                        vec![255, 0, 0, 0, 0, 0],
+                    ),
+                    (
+                        48,
+                        vec![8, 8],
+                        vec![0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 255, 255],
+                        vec![0, 0, 0, 0, 255, 0],
+                    ),
+                ],
+            },
+            &[SUBTRACK_DEFAULT, SUBTRACK_CONSTANT, SUBTRACK_ANIMATED],
+        );
+        let decoded = decode_acl_tracks(&bytes, &[], 3).unwrap();
+        assert!(decoded.tracks[0].scales.is_empty());
+        assert_eq!(decoded.tracks[1].scales, [[2.0, 3.0, 4.0]; 2]);
+        assert_eq!(decoded.tracks[2].scales, [[1.0; 3], [3.0, 4.0, 1.0]]);
+        bytes[28] &= !2; // additive default (0 delta -> 1.0 absolute -> omitted as identity)
+        let additive = decode_acl_tracks(&bytes, &[], 3).unwrap();
+        assert!(additive.tracks[0].scales.is_empty());
+        assert_eq!(additive.tracks[1].scales, [[3.0, 4.0, 5.0]; 2]);
     }
 
     #[test]

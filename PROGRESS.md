@@ -6,6 +6,15 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
+## Animation 1:1 Parity Across UE1–UE5 & `v0.3.32` Release (2026-12-16)
+
+- **All 4 phases of Unreal Engine 1–5 animation parity shipped** (implemented with Codex `codex_run`, cross-family reviewed by Claude `sonnet`):
+  - **Phase 1 — glTF Rotation Continuity & Adaptive SLERP Oversampling (`export/anim_resample.rs`, `export/gltf.rs`)**: normalizes every rotation key, aligns adjacent hemisphere signs, and subdivides `> 15°` steps with exact SLERP so glTF `LINEAR` playback matches Unreal SLERP.
+  - **Phase 2 — Bind Scale, Animated `ScaleKeys` & Float/Morph Curves (`ir/animation.rs`, `assets/ue45/{anim.rs, acl.rs, anim_curves.rs}`, `assets/golem.rs`, `export/{gltf.rs, fbx.rs, curve_resample.rs}`, `viewer`)**: full bind scale + animated scale support (including ACL additive `1.0 + delta` and Golem `s_mask`/`s_data`), plus UE4/UE5 raw and cooked float/morph curves exported to glTF `"weights"` and `extras.unrealizer_curves`.
+  - **Phase 3 — Full IR Migration to `SkeletonConvention::Standard`**: every bone `0..N` stores standard unconjugated local quaternions in IR; legacy ActorX/UE1–UE3 child conjugation lives strictly at format I/O boundaries. Verified `0.000e+00` delta across 154 real exported glTF/FBX files across UE2, UE3, Unreal II, and UE5.
+  - **Phase 4 — Per-Asset Physical Unit Scaling (`ir/scale.rs`, `--scale physical|raw`)**: exports UE1–UE5 assets at true real-world meters (glTF) and cm (FBX) by default (`HumanFemaleA` `1.824 m`, `CH_Krall_Cine` `1.945 m`; Blender 5.3.1 animated glTF vs FBX `max_vertex_error_m = 4e-06`, `ok: true`), with `--scale raw` for raw `1 UU = 1 cm` round-trips.
+  - **Canon sync**: synced `docs/findings.md` into Nexus `unreal_canon` (Claude `opus` review `submit-with-note` applied inline, `.canon_sync/v0332-write`, `sha256 8573ec8c`, 370 chunks, both independent `ask_canon.sh` probes ranked `#1` at `d=0.408` and `d=0.553`).
+
 ## Cross-Engine Precision Character Porting (UE1–UE5) & `v0.3.30` / `v0.3.31` Release (2026-12-15)
 
 - **`v0.3.31` compiler & canon-sync patch**:

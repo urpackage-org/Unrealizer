@@ -247,6 +247,7 @@ fn build_mesh(polys: Vec<RawPolygon>, frames: Vec<Vec<[f32; 3]>>) -> IrSkeletalM
     }
 
     let mut mesh = IrSkeletalMesh::new("VertexMesh");
+    mesh.meters_per_uu = crate::ir::METERS_PER_UU_UE1_UE2;
     let mut skeleton = IrSkeleton::new();
     skeleton.add_bone(IrBone::new("root", -1));
     mesh.skeleton = skeleton;

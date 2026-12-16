@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
-//! Canonical animation IR: raw, uncompressed per-bone keyframe tracks.
+//! Canonical animation IR: raw per-bone tracks and named float curves.
 //!
 //! Animations are always decompressed to raw
 //! keyframes in IR; re-compression happens only when writing a target package.
@@ -18,6 +18,13 @@ pub struct IrBoneTrack {
     pub rotations: Vec<[f32; 4]>,
     /// Translation key per sample.
     pub translations: Vec<[f32; 3]>,
+    /// Local scale per sample. An empty channel keeps the bind scale.
+    pub scales: Vec<[f32; 3]>,
+}
+
+/// Whether a unitless scale can be omitted as identity.
+pub fn is_identity_scale(s: [f32; 3]) -> bool {
+    s.iter().all(|&v| (v - 1.0).abs() <= 1e-5)
 }
 
 impl IrBoneTrack {
@@ -27,6 +34,7 @@ impl IrBoneTrack {
             times: Vec::new(),
             rotations: Vec::new(),
             translations: Vec::new(),
+            scales: Vec::new(),
         }
     }
 
@@ -44,6 +52,33 @@ pub struct IrAnimNotify {
     pub function: String,
 }
 
+/// Interpolation from this key to the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IrCurveInterp {
+    Constant,
+    #[default]
+    Linear,
+    Cubic,
+}
+
+/// Time in seconds, with cubic tangents in value units per second.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IrCurveKey {
+    pub time: f32,
+    pub value: f32,
+    pub arrive_tangent: f32,
+    pub leave_tangent: f32,
+    pub interp: IrCurveInterp,
+}
+
+/// A morph or auxiliary float curve in ascending time order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrFloatCurve {
+    pub name: String,
+    pub flags: i32,
+    pub keys: Vec<IrCurveKey>,
+}
+
 /// A named animation sequence over a skeleton.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrAnimSequence {
@@ -54,6 +89,7 @@ pub struct IrAnimSequence {
     pub num_frames: i32,
     /// One track per animated bone (tracks with zero keys are omitted).
     pub tracks: Vec<IrBoneTrack>,
+    pub curves: Vec<IrFloatCurve>,
     /// Notifies/events (times are converted to seconds).
     pub notifies: Vec<IrAnimNotify>,
 }
@@ -65,6 +101,7 @@ impl IrAnimSequence {
             rate: 30.0,
             num_frames: 0,
             tracks: Vec::new(),
+            curves: Vec::new(),
             notifies: Vec::new(),
         }
     }

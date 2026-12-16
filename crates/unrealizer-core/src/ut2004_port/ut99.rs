@@ -1779,10 +1779,7 @@ fn fit_and_retarget_ut99_biped(
         let p = donor_rig.parents[i].max(0) as usize;
         if !fitted_set.contains(&i) {
             // Preserve stock local `(pos, quat)` for Bone_weapon & minor sockets!
-            w_bind[i] = qnorm(qmul(
-                w_bind[p],
-                qconj(donor_skeleton.bones[i].bind_rotation),
-            ));
+            w_bind[i] = qnorm(qmul(w_bind[p], donor_skeleton.bones[i].bind_rotation));
             j_pos[i] = add(
                 j_pos[p],
                 qrot(w_bind[p], donor_skeleton.bones[i].bind_translation),
@@ -1791,9 +1788,8 @@ fn fit_and_retarget_ut99_biped(
         }
         let local_pos = qrot(qconj(w_bind[p]), sub(j_pos[i], j_pos[p]));
         let local_fk_q = qnorm(qmul(qconj(w_bind[p]), w_bind[i]));
-        let local_ue2_q = qconj(local_fk_q);
         fitted_skel.bones[i].bind_translation = local_pos;
-        fitted_skel.bones[i].bind_rotation = local_ue2_q;
+        fitted_skel.bones[i].bind_rotation = local_fk_q;
     }
 
     // 8. Skin the UNTOUCHED `Wave[0]` mesh onto `j_pos` with deterministic
@@ -1941,6 +1937,7 @@ fn fit_and_retarget_ut99_biped(
                 times: tr.times.clone(),
                 translations,
                 rotations: tr.rotations.clone(),
+                scales: Vec::new(),
             });
         }
         retargeted_anims.push(IrAnimSequence {
@@ -1949,6 +1946,7 @@ fn fit_and_retarget_ut99_biped(
             rate: seq.rate,
             tracks,
             notifies: seq.notifies.clone(),
+            curves: Vec::new(),
         });
     }
 

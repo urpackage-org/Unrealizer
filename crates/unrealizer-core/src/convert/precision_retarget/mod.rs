@@ -577,6 +577,7 @@ mod tests {
                         quat_from_axis_angle([0.0, 0.0, 1.0], 1.4),
                     ],
                     translations: vec![[0.0, 0.0, 5.0]; 3],
+                    scales: Vec::new(),
                 },
                 IrBoneTrack {
                     bone: 1,
@@ -587,15 +588,18 @@ mod tests {
                         quat_from_axis_angle([0.0, 1.0, 0.0], 0.3),
                     ],
                     translations: vec![[10.0, 0.0, 0.0]; 3],
+                    scales: Vec::new(),
                 },
                 IrBoneTrack {
                     bone: 3,
                     times: vec![0.0, 1.0 / 30.0, 2.0 / 30.0],
                     rotations: vec![q_root2; 3],
                     translations: vec![[1.0, 2.0, 3.0]; 3],
+                    scales: Vec::new(),
                 },
             ],
             notifies: Vec::new(),
+            curves: Vec::new(),
         };
         let frame_std: Vec<_> = (0..3)
             .map(|f| eval_world_frame_transforms(&skel, &anim_std, f, SkeletonConvention::Standard))
@@ -1077,6 +1081,7 @@ mod tests {
                         src_skel.bones[src_l_ua].bind_rotation,
                     ],
                     translations: vec![src_skel.bones[src_l_ua].bind_translation; 4],
+                    scales: Vec::new(),
                 },
                 IrBoneTrack {
                     bone: src_l_hand,
@@ -1088,9 +1093,11 @@ mod tests {
                         quat_from_axis_angle([0.0, 1.0, 0.0], 10.0f32.to_radians()),
                     ],
                     translations: vec![src_skel.bones[src_l_hand].bind_translation; 4],
+                    scales: Vec::new(),
                 },
             ],
             notifies: Vec::new(),
+            curves: Vec::new(),
         };
 
         let opts_open = MotionFitOptions {
@@ -1279,8 +1286,10 @@ mod tests {
                 times: vec![0.0, 1.0 / 30.0, 2.0 / 30.0],
                 rotations: vec![QUAT_IDENTITY, q_small, QUAT_IDENTITY],
                 translations: vec![[0.0, 20.0, 0.0]; 3],
+                scales: Vec::new(),
             }],
             notifies: Vec::new(),
+            curves: Vec::new(),
         };
 
         let anim_slice = std::slice::from_ref(&anim_ok);
@@ -1379,8 +1388,10 @@ mod tests {
                 times: vec![0.0, 1.0 / 30.0],
                 rotations: vec![QUAT_IDENTITY, QUAT_IDENTITY],
                 translations: vec![[0.0, 20.0, 0.0], [0.0, 30.0, 0.0]],
+                scales: Vec::new(),
             }],
             notifies: Vec::new(),
+            curves: Vec::new(),
         };
         let mut mesh_flip = mesh;
         // Move vertex 0 across the v1-v2 edge (y=20) during animation by tying v1,v2 to pelvis.
@@ -1612,6 +1623,7 @@ mod tests {
                     times: vec![0.0, 1.0 / 30.0],
                     rotations: vec![src_skel.bones[src_l_ua].bind_rotation, q_ua_pose],
                     translations: vec![src_skel.bones[src_l_ua].bind_translation; 2],
+                    scales: Vec::new(),
                 },
                 IrBoneTrack {
                     bone: src_l_hand,
@@ -1621,9 +1633,11 @@ mod tests {
                         quat_from_axis_angle([0.0, 1.0, 0.0], 80.0f32.to_radians()),
                     ],
                     translations: vec![src_skel.bones[src_l_hand].bind_translation; 2],
+                    scales: Vec::new(),
                 },
             ],
             notifies: Vec::new(),
+            curves: Vec::new(),
         };
 
         let ret_no_roll = retarget_animation_precision(
@@ -1795,8 +1809,10 @@ mod tests {
                     quat_from_axis_angle([0.0, 1.0, 0.0], 80.0f32.to_radians()),
                 ],
                 translations: vec![src_skel.bones[src_l_hand].bind_translation; 2],
+                scales: Vec::new(),
             }],
             notifies: Vec::new(),
+            curves: Vec::new(),
         };
 
         let ret = retarget_animation_precision(
@@ -1885,8 +1901,10 @@ mod tests {
                 times: vec![0.0, 1.0 / 30.0],
                 rotations: vec![QUAT_IDENTITY, QUAT_IDENTITY],
                 translations: vec![[0.0, 20.0, 0.0], [0.0, 40.0, 0.0]],
+                scales: Vec::new(),
             }],
             notifies: Vec::new(),
+            curves: Vec::new(),
         };
 
         let anim_slice = std::slice::from_ref(&anim);

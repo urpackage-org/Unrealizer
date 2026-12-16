@@ -251,6 +251,7 @@ pub fn read_skeletal_mesh(
     let materials = read_materials(&mut r, &ctx)?;
 
     let mut mesh = IrSkeletalMesh::new(export.object_name.clone());
+    mesh.meters_per_uu = crate::ir::METERS_PER_UU_UE45;
     read_ref_skeleton_into(&mut r, &ctx, &mut mesh.skeleton)?;
 
     let sv = skel_ver(&ctx);
@@ -466,16 +467,12 @@ pub(crate) fn read_ref_skeleton_into(
             message: format!("{poses} bind poses for {n} bones"),
         });
     }
-    for (i, b) in bones.iter_mut().enumerate() {
+    for b in &mut bones {
         let q = [ctx.real(r)?, ctx.real(r)?, ctx.real(r)?, ctx.real(r)?].map(|v| v as f32);
         let t = ctx.vector(r)?.map(|v| v as f32);
         let s = ctx.vector(r)?.map(|v| v as f32);
-        // The IR keeps the UE1-3 (PSK) convention: child rotations conjugated.
-        b.bind_rotation = if i == 0 {
-            q
-        } else {
-            [-q[0], -q[1], -q[2], q[3]]
-        };
+        // UE4/5 bind rotations already use Standard IR for every bone.
+        b.bind_rotation = q;
         b.bind_translation = t;
         b.bind_scale = s;
     }

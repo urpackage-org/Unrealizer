@@ -12,8 +12,62 @@ pub mod metrics;
 pub mod procrustes;
 pub mod ref_fit;
 pub mod ssdr;
-pub mod tracks;
 pub mod weld;
+
+/// Adapt the legacy track solver to Standard IR at its output boundary.
+#[path = "."]
+pub mod tracks {
+    use super::{
+        ref_fit, weld, IrCharacter, IrSkeletalMesh, SkeletalBakePreset, VertexToSkeletalOptions,
+    };
+
+    #[path = "tracks.rs"]
+    mod legacy;
+
+    // The solver evaluates its own conjugated locals when computing lossless
+    // morph residuals. Keep that FK private to the solver.
+    mod procrustes {
+        pub(super) use super::super::procrustes::*;
+        use crate::ir::IrSkeleton;
+
+        pub(super) fn eval_fk(
+            skeleton: &IrSkeleton,
+            locals: Option<&[([f32; 4], [f32; 3])]>,
+        ) -> Vec<Transform3> {
+            eval_fk_with_convention(skeleton, locals, true)
+        }
+    }
+
+    /// Build the character and return unconjugated bind and track rotations.
+    pub fn build_character(
+        orig_mesh: &IrSkeletalMesh,
+        welded: &weld::WeldedMesh,
+        rig: &mut ref_fit::RigTransferOutput,
+        opts: &VertexToSkeletalOptions,
+    ) -> IrCharacter {
+        let mut character = legacy::build_character(orig_mesh, welded, rig, opts);
+        // Undo the solver's index-based encoding, including any extra roots.
+        for skeleton in [
+            &mut rig.skeleton,
+            &mut character.skeleton,
+            &mut character.mesh.skeleton,
+        ] {
+            for bone in skeleton.bones.iter_mut().skip(1) {
+                bone.bind_rotation = procrustes::quat_conj(bone.bind_rotation);
+            }
+        }
+        for sequence in &mut character.animations {
+            for track in &mut sequence.tracks {
+                if track.bone > 0 {
+                    for q in &mut track.rotations {
+                        *q = procrustes::quat_conj(*q);
+                    }
+                }
+            }
+        }
+        character
+    }
+}
 
 pub use auto_rig::AutoArchetype;
 pub use metrics::{evaluate_against_oracle, OracleComparison, SkeletalBakeReport};
@@ -429,8 +483,9 @@ mod tests {
             );
             assert_eq!(baked.animations.len(), 1);
             assert_eq!(baked.animations[0].name, "WalkSquish");
+            assert_eq!(baked.skeleton, baked.mesh.skeleton);
 
-            // Verify Unrealizer LegacyUnreal child-bone conjugation & Bone_weapon tracking on frame 2 (25 deg Spine, 20 deg Head).
+            // Check the Standard local spine rotation and Bone_weapon tracking on frame 2.
             let locals_f2: Vec<_> = (0..baked.skeleton.bones.len())
                 .map(|b| {
                     let tr = &baked.animations[0].tracks[b];
@@ -444,10 +499,10 @@ mod tests {
                 (wp[0].powi(2) + wp[1].powi(2) + (wp[2] - 20.0).powi(2)).sqrt() < 0.05,
                 "Bone_weapon translation mismatch on frame 2: {wp:?}"
             );
-            // Spine (`b == 1 > 0`) stores conjugated +25 deg Y rotation (`q_conj([0, sin(12.5), 0, cos(12.5)])` -> negative Y component).
+            // A +25 degree Y turn has positive y*w for either quaternion sign.
             let q_spine = locals_f2[1].0;
             assert!(
-                q_spine[1] * q_spine[3] < -0.15,
+                q_spine[1] * q_spine[3] > 0.15,
                 "preset={preset:?} mean={:.3} g0={:?} g1={:?} g2={:?} q_spine={q_spine:?}",
                 report.mean_error_uu,
                 g_f2[0].0,
@@ -848,6 +903,7 @@ mod tests {
             );
             assert_eq!(baked.animations.len(), 1);
             assert_eq!(baked.animations[0].name, "WalkSquish");
+            assert_eq!(baked.skeleton, baked.mesh.skeleton);
 
             match preset {
                 SkeletalBakePreset::GameReady => {

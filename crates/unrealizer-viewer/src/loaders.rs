@@ -1821,7 +1821,7 @@ fn half_turn() -> Mat4 {
 /// tool lie on their back until an import script turns them. Identity when
 /// the head is already above the root, or the skeleton has no `head` bone.
 fn stand_up_turn(skeleton: &unrealizer_core::ir::IrSkeleton) -> Mat4 {
-    let at = crate::scene::legacy_bind_positions(skeleton);
+    let at = crate::scene::bind_positions(skeleton);
     let find = |tail: &str| {
         skeleton
             .bones
@@ -3281,6 +3281,22 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                             any = true;
                         }
                     }
+                    gltf::animation::util::ReadOutputs::Scales(values) => {
+                        // Cubic keys store an in-tangent, value and out-tangent.
+                        let scales: Vec<Vec3> = values
+                            .skip(usize::from(is_cubic))
+                            .step_by(if is_cubic { 3 } else { 1 })
+                            .take(times.len())
+                            .map(|[x, y, z]| Vec3::new(x, z, y))
+                            .collect();
+                        if !scales.is_empty() {
+                            times.truncate(scales.len());
+                            entry.scale_times = times;
+                            entry.scales = scales;
+                            entry.scale_step = is_step;
+                            any = true;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -3466,15 +3482,30 @@ mod tests {
         let data = std::fs::read(&data_path).unwrap();
         let anim = std::fs::read(&anim_path).unwrap();
         let ir = ue1::read_vertex_mesh(&data, &anim).unwrap();
-        let doc = unrealizer_core::export::gltf::export_mesh(&ir, "m.bin").unwrap();
         let dir = std::env::temp_dir().join(format!("unrealizer-viewer-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Physical default: glTF stores true meters (`ir.meters_per_uu`), so
+        //    re-importing into metric cm scales raw UE1 bounds by `meters_per_uu * 100`.
+        let doc = unrealizer_core::export::gltf::export_mesh(&ir, "m.bin").unwrap();
         std::fs::write(dir.join("m.gltf"), &doc.json).unwrap();
         std::fs::write(dir.join("m.bin"), &doc.bin).unwrap();
-        let back = load(&dir.join("m.gltf"), None).unwrap();
+        let back_phys = load(&dir.join("m.gltf"), None).unwrap();
+
+        // 2. RawUu mode: 1 UU = 1 cm round-trips raw bounds 1:1.
+        let doc_raw = unrealizer_core::export::gltf::export_mesh_with_scale(
+            &ir,
+            "m_raw.bin",
+            unrealizer_core::ir::ExportScaleMode::RawUu,
+        )
+        .unwrap();
+        std::fs::write(dir.join("m_raw.gltf"), &doc_raw.json).unwrap();
+        std::fs::write(dir.join("m_raw.bin"), &doc_raw.bin).unwrap();
+        let back_raw = load(&dir.join("m_raw.gltf"), None).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert_eq!(back.positions.len(), direct.positions.len());
+        assert_eq!(back_phys.positions.len(), direct.positions.len());
+        assert_eq!(back_raw.positions.len(), direct.positions.len());
         // A script-less pair is shown turned half way round to face the
         // viewer (see `load_vertex_mesh`); the export keeps the raw mesh.
         let (lo_a, hi_a) = direct.bounds().unwrap();
@@ -3482,8 +3513,11 @@ mod tests {
             Vec3::new(-hi_a.x, -hi_a.y, lo_a.z),
             Vec3::new(-lo_a.x, -lo_a.y, hi_a.z),
         );
-        let (lo_b, hi_b) = back.bounds().unwrap();
-        assert!((lo_a - lo_b).length() < 0.1 && (hi_a - hi_b).length() < 0.1);
+        let cm_scale = ir.meters_per_uu * 100.0;
+        let (lo_p, hi_p) = back_phys.bounds().unwrap();
+        assert!((lo_a * cm_scale - lo_p).length() < 0.2 && (hi_a * cm_scale - hi_p).length() < 0.2);
+        let (lo_r, hi_r) = back_raw.bounds().unwrap();
+        assert!((lo_a - lo_r).length() < 0.1 && (hi_a - hi_r).length() < 0.1);
     }
 
     #[test]

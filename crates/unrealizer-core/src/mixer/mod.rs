@@ -318,6 +318,7 @@ pub fn mix(
     character.skeleton = target_skel.clone();
     character.animations = base.character.animations.clone();
     character.mesh.name = recipe.name.clone();
+    character.mesh.meters_per_uu = base.character.mesh.meters_per_uu;
     character.mesh.legacy_placement = base.character.mesh.legacy_placement;
 
     let mut out = CharacterClosure::new(
@@ -716,9 +717,23 @@ mod tests {
 
     #[test]
     fn base_only_mix_reproduces_the_base_geometry() {
-        let a = character("A", [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 100.0);
+        let mut a = character("A", [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 100.0);
+        a.character.mesh.meters_per_uu = crate::ir::METERS_PER_UU_UE1_UE2;
+        a.character.mesh.legacy_placement = Some(crate::ir::mesh::LegacyMeshPlacement {
+            origin: [0.0; 3],
+            rotation: [0; 3],
+            scale: [0.5; 3],
+        });
         let sources = HashMap::from([("a".to_string(), a.clone())]);
         let m = mix(&recipe(vec![]), &sources).unwrap();
+        assert_eq!(
+            m.character.mesh.meters_per_uu,
+            a.character.mesh.meters_per_uu
+        );
+        assert_eq!(
+            m.character.mesh.legacy_placement,
+            a.character.mesh.legacy_placement
+        );
         assert_eq!(
             m.character.mesh.indices.len(),
             a.character.mesh.indices.len()

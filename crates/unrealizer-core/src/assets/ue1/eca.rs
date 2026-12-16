@@ -7,8 +7,8 @@
 //! Layout from `Engine.dll` (`DecaSkin::Serialize`, `DecaMesh::Serialize`,
 //! `DecaAnim::Serialize`, `ImportDecaModel`); see `docs/findings.md`. Bones
 //! are packed `int16`: quaternion / 16383, position / 100. The importer
-//! already mirrored the PSK into engine space, so data enters IR as-is with
-//! the UE2 bone convention (root unconjugated, children conjugated).
+//! already mirrored the PSK into engine space. Undo the stored child
+//! conjugation for Standard IR in both bind poses and animation keys.
 
 use crate::assets::common::{
     ensure_count, export_class_name, export_reader, read_fbox, read_fname_text, read_fsphere,
@@ -233,12 +233,20 @@ fn section_triangles(kind: i32, indices: &[u16]) -> Vec<[u32; 3]> {
     out
 }
 
+fn standard_rotation(q: [f32; 4], is_child: bool) -> [f32; 4] {
+    if is_child {
+        [-q[0], -q[1], -q[2], q[3]]
+    } else {
+        q
+    }
+}
+
 fn build_skeleton(bones: &[RawBone]) -> IrSkeleton {
     let mut skeleton = IrSkeleton::new();
     for (i, b) in bones.iter().enumerate() {
         let parent = if i == 0 { -1 } else { i32::from(b.parent) };
         let mut bone = IrBone::new(b.name.clone(), parent);
-        bone.bind_rotation = b.rotation;
+        bone.bind_rotation = standard_rotation(b.rotation, i > 0);
         bone.bind_translation = b.position;
         skeleton.add_bone(bone);
     }
@@ -261,6 +269,7 @@ fn build_mesh(name: &str, skin: &Skin) -> IrSkeletalMesh {
     }
 
     let mut mesh = IrSkeletalMesh::new(name);
+    mesh.meters_per_uu = crate::ir::METERS_PER_UU_UE1_UE2;
     mesh.skeleton = build_skeleton(&skin.bones);
     for &(u, v, point) in &skin.wedges {
         let (position, normal) = skin
@@ -486,7 +495,8 @@ fn read_animations(
                 if bone.flags & NO_ROTATION == 0 {
                     let q: Option<Vec<f32>> = (0..4).map(|c| i16_at(o + 2 * c)).collect();
                     let Some(q) = q else { break };
-                    rotation = Some(normalize([q[0], q[1], q[2], q[3]].map(|c| c / QUAT_SCALE)));
+                    let q = normalize([q[0], q[1], q[2], q[3]].map(|c| c / QUAT_SCALE));
+                    rotation = Some(standard_rotation(q, index > 0));
                     o += 8;
                 }
                 let mut position = None;

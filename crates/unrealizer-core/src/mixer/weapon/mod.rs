@@ -352,17 +352,10 @@ pub fn analyze(closure: &CharacterClosure, r: &WeaponSourceRef) -> WeaponAnalysi
     }
 }
 
-/// Bind-pose rotation and position of every bone in mesh space, in true
-/// (standard) rotations. Every weapon loader is a UE1-3 reader, which keeps
-/// Unreal's legacy (inverted non-root) bind rotations; vertex placement
-/// cannot tell the conventions apart on rigid props such as turrets.
+/// Bind-pose rotation and position of every bone in mesh space (Standard IR).
 fn bone_globals(ch: &IrCharacter) -> Vec<(math::M3, V3)> {
-    let mut skel = ch.skeleton.clone();
-    for b in skel.bones.iter_mut().filter(|b| b.parent >= 0) {
-        let q = &mut b.bind_rotation;
-        *q = [-q[0], -q[1], -q[2], q[3]];
-    }
-    skel.global_bind_matrices()
+    ch.skeleton
+        .global_bind_matrices()
         .iter()
         .map(|m| {
             // Column-major 4x4 -> row-major 3x3 + translation.

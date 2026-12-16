@@ -5,6 +5,7 @@
 
 pub mod acl;
 pub mod anim;
+mod anim_curves;
 pub mod bulk;
 pub mod level;
 pub mod material;

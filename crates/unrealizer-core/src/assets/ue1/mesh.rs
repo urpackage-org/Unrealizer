@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use crate::assets::common::{export_reader, safe_vec_capacity, skip_state_frame, PkgReader};
 use crate::error::{ParseError, Result};
+use crate::games::catalog::{Title, UT99_PS2_MARKERS};
 use crate::ir::{
     IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrSkeleton, IrVertex,
 };
@@ -121,7 +122,7 @@ pub(super) fn parse_skeletal_mesh(
             )
         })
         .collect();
-    let mesh = assemble_skeletal_mesh(
+    let mut mesh = assemble_skeletal_mesh(
         &export.object_name,
         skeleton,
         &points,
@@ -131,6 +132,25 @@ pub(super) fn parse_skeletal_mesh(
         &materials,
         &textures,
     );
+    // UT99 shares its package header with PC. Look for PS2 disc markers
+    // beside the package or one directory above it.
+    if pkg.source_dir.as_deref().is_some_and(|dir| {
+        dir.ancestors().take(2).any(|root| {
+            UT99_PS2_MARKERS
+                .iter()
+                .any(|marker| root.join(marker).is_file())
+        })
+    }) {
+        let (min_z, max_z) = mesh
+            .vertices
+            .iter()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| {
+                (lo.min(v.position[2]), hi.max(v.position[2]))
+            });
+        mesh.meters_per_uu =
+            crate::ir::meters_per_uu_for_title(Some(Title::Ut99Ps2), max_z - min_z)
+                .unwrap_or(crate::ir::METERS_PER_UU_UE1_UE2);
+    }
     Ok((mesh, animation_ref))
 }
 
@@ -146,6 +166,7 @@ fn assemble_skeletal_mesh(
     textures: &[i32],
 ) -> IrSkeletalMesh {
     let mut mesh = IrSkeletalMesh::new(name.to_string());
+    mesh.meters_per_uu = crate::ir::METERS_PER_UU_UE1_UE2;
     mesh.skeleton = skeleton;
     for &(point_index, uv) in wedge_uvs {
         let p = points.get(point_index).copied().unwrap_or_default();
@@ -927,7 +948,13 @@ fn read_ref_skeleton(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<IrBone>
         let parent = if i == 0 { -1 } else { parent_index };
         let mut bone = IrBone::new(name, parent);
         bone.bind_translation = [position.x, position.y, position.z];
-        bone.bind_rotation = [orientation.x, orientation.y, orientation.z, orientation.w];
+        // Undo the stored child conjugation (keyed on bone index i > 0) for Standard IR.
+        let q = orientation;
+        bone.bind_rotation = if i > 0 {
+            [-q.x, -q.y, -q.z, q.w]
+        } else {
+            [q.x, q.y, q.z, q.w]
+        };
         bones.push(bone);
     }
     Ok(bones)

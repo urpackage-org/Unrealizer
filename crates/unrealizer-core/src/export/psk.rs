@@ -8,11 +8,9 @@
 //! wedges), `MATT0000`, `REFSKELT`, `RAWWEIGHTS`, each a 32-byte header
 //! (20-byte id, type flag, element size, element count) plus packed elements.
 //!
-//! PSK is right-handed; UnrealEd mirrors Y on import. Like UEViewer we write
-//! the mirror: point and bone-position Y negated, bone quaternion Y and W
-//! negated, and the first two corners of each face swapped. Bone rotations
-//! are written as stored in IR, which for UE1-3 sources is the engine's own
-//! `FMeshBone` convention (what UnrealEd expects back).
+//! PSK mirrors Y for positions and swaps the first two face corners. Bone
+//! rotations first recover Unreal's legacy child orientation from Standard IR,
+//! then apply the ActorX Y/W sign change.
 
 use std::collections::HashMap;
 
@@ -39,6 +37,15 @@ pub(crate) fn fixed_name(out: &mut Vec<u8>, name: &str) {
     let n = bytes.len().min(63);
     buf[..n].copy_from_slice(&bytes[..n]);
     out.extend_from_slice(&buf);
+}
+
+/// Restore legacy child rotations (keyed on bone index `i > 0`) and apply the ActorX mirror for PSK and PSA.
+pub(super) fn actorx_rotation(q: [f32; 4], bone_index: usize) -> [f32; 4] {
+    if bone_index == 0 {
+        [q[0], -q[1], q[2], -q[3]]
+    } else {
+        [-q[0], q[1], -q[2], -q[3]]
+    }
 }
 
 pub(crate) fn f32s(out: &mut Vec<u8>, v: &[f32]) {
@@ -173,9 +180,8 @@ pub fn export_psk(mesh: &IrSkeletalMesh, material_names: &[String]) -> Result<Ve
         out.extend_from_slice(&0u32.to_le_bytes()); // Flags
         out.extend_from_slice(&(children[i].len() as i32).to_le_bytes());
         out.extend_from_slice(&b.parent.max(0).to_le_bytes());
-        let q = b.bind_rotation;
         let t = b.bind_translation;
-        f32s(&mut out, &[q[0], -q[1], q[2], -q[3]]);
+        f32s(&mut out, &actorx_rotation(b.bind_rotation, i));
         f32s(&mut out, &[t[0], -t[1], t[2]]);
         f32s(&mut out, &[0.0, 0.0, 0.0, 0.0]); // Length, Size
     }
@@ -280,10 +286,12 @@ pub(crate) mod tests {
         // Material names: given, then generated.
         assert!(chunks[4].3.starts_with(b"Body\0"));
         assert!(chunks[4].3[88..].starts_with(b"material_1\0"));
-        // Bone: root parent written as 0, child quaternion Y/W negated.
+        // Child of bone 0 has X, Z and W negated.
         let bone1 = &chunks[5].3[120..240];
         assert_eq!(&bone1[72..76], &0i32.to_le_bytes());
-        assert_eq!(&bone1[80..84], &(-0.2f32).to_le_bytes());
+        assert_eq!(&bone1[76..80], &(-0.1f32).to_le_bytes());
+        assert_eq!(&bone1[80..84], &0.2f32.to_le_bytes());
+        assert_eq!(&bone1[84..88], &(-0.3f32).to_le_bytes());
         assert_eq!(&bone1[88..92], &(-0.9f32).to_le_bytes());
         // Root bone: NumChildren 1.
         assert_eq!(&chunks[5].3[68..72], &1i32.to_le_bytes());

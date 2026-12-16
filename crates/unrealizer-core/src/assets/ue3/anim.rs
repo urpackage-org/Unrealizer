@@ -327,6 +327,15 @@ fn read_raw_tracks(r: &mut PkgReader<'_>) -> Result<Vec<RawTrack>> {
     Ok(out)
 }
 
+// Unlike UE3 bind poses, AnimSequence stores child keys conjugated.
+fn standard_rotation(q: [f32; 4], is_child: bool) -> [f32; 4] {
+    if is_child {
+        [-q[0], -q[1], -q[2], q[3]]
+    } else {
+        q
+    }
+}
+
 fn build_raw_tracks(
     seq: &mut IrAnimSequence,
     raw: &[RawTrack],
@@ -355,8 +364,13 @@ fn build_raw_tracks(
         seq.tracks.push(IrBoneTrack {
             bone,
             times,
-            rotations: track.rot.clone(),
+            rotations: track
+                .rot
+                .iter()
+                .map(|&q| standard_rotation(q, bone > 0))
+                .collect(),
             translations: track.pos.clone(),
+            scales: Vec::new(),
         });
     }
 }
@@ -566,9 +580,10 @@ fn build_compressed_tracks(
             times,
             rotations: stretch(rotations, key_count)
                 .into_iter()
-                .map(normalize)
+                .map(|q| standard_rotation(normalize(q), bone > 0))
                 .collect(),
             translations: stretch(translations, key_count),
+            scales: Vec::new(),
         });
     }
     Ok(())

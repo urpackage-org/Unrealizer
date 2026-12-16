@@ -257,6 +257,39 @@ pub fn convert_skeleton_to_legacy_unreal(
     }
 }
 
+/// Losslessly convert `skel` bind rotations and all `anims` rotation tracks
+/// from `from` to [`SkeletonConvention::Standard`] (conjugating strictly on
+/// `b > 0` when `from == LegacyUnreal`).
+pub fn convert_skeleton_to_standard(
+    skel: &mut IrSkeleton,
+    anims: &mut [IrAnimSequence],
+    from: SkeletonConvention,
+) {
+    if from == SkeletonConvention::Standard {
+        return;
+    }
+    for (b, bone) in skel.bones.iter_mut().enumerate() {
+        if b > 0 {
+            bone.bind_rotation = quat_conj(quat_normalize(bone.bind_rotation));
+        } else {
+            bone.bind_rotation = quat_normalize(bone.bind_rotation);
+        }
+    }
+    for seq in anims.iter_mut() {
+        for tr in &mut seq.tracks {
+            if tr.bone > 0 {
+                for q in &mut tr.rotations {
+                    *q = quat_conj(quat_normalize(*q));
+                }
+            } else {
+                for q in &mut tr.rotations {
+                    *q = quat_normalize(*q);
+                }
+            }
+        }
+    }
+}
+
 /// Evaluate world-space bind transforms `(R, t)` for every bone in `skel`
 /// under `conv`, with cycle/OOB parent guards.
 pub fn eval_world_bind_transforms(skel: &IrSkeleton, conv: SkeletonConvention) -> Vec<Transform3> {
@@ -315,6 +348,15 @@ pub(crate) fn sample_anim_locals(
     anim: &IrAnimSequence,
     frame: usize,
 ) -> Vec<([f32; 4], [f32; 3])> {
+    sample_anim_fractional(skel, anim, frame as f32)
+}
+
+/// Interpolate local keys before composing the hierarchy.
+pub(crate) fn sample_anim_fractional(
+    skel: &IrSkeleton,
+    anim: &IrAnimSequence,
+    frame: f32,
+) -> Vec<([f32; 4], [f32; 3])> {
     let n = skel.bones.len();
     let mut out: Vec<([f32; 4], [f32; 3])> = skel
         .bones
@@ -326,7 +368,7 @@ pub(crate) fn sample_anim_locals(
     } else {
         30.0
     };
-    let t = frame as f32 / rate;
+    let t = frame / rate;
 
     for tr in &anim.tracks {
         if tr.bone >= n {
@@ -368,11 +410,21 @@ pub(crate) fn sample_anim_locals(
                 };
             }
         } else {
+            let i = frame.floor() as usize;
+            let frac = frame.fract();
             if rot_n > 0 {
-                out[tr.bone].0 = quat_normalize(tr.rotations[frame.min(rot_n - 1)]);
+                out[tr.bone].0 = quat_slerp(
+                    tr.rotations[i.min(rot_n - 1)],
+                    tr.rotations[(i + 1).min(rot_n - 1)],
+                    frac,
+                );
             }
             if trans_n > 0 {
-                out[tr.bone].1 = tr.translations[frame.min(trans_n - 1)];
+                out[tr.bone].1 = vec3_lerp(
+                    tr.translations[i.min(trans_n - 1)],
+                    tr.translations[(i + 1).min(trans_n - 1)],
+                    frac,
+                );
             }
         }
     }

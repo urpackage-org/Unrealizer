@@ -11,11 +11,14 @@ pub mod level;
 pub mod material;
 pub mod math;
 pub mod mesh;
+pub mod scale;
 pub mod skeleton;
 pub mod sound;
 pub mod texture;
 
-pub use animation::{IrAnimNotify, IrAnimSequence, IrBoneTrack};
+pub use animation::{
+    IrAnimNotify, IrAnimSequence, IrBoneTrack, IrCurveInterp, IrCurveKey, IrFloatCurve,
+};
 pub use character::IrCharacter;
 pub use closure::CharacterClosure;
 pub use fidelity::{FidelityDecision, FidelityReport, FidelitySeverity};
@@ -23,6 +26,11 @@ pub use level::{IrActor, IrBspPoly, IrLevel, IrLight, IrLightKind};
 pub use mesh::{
     IrInfluence, IrMeshMaterial, IrMeshSection, IrMorphSequence, IrMorphTarget, IrSkeletalMesh,
     IrSocket, IrVertex,
+};
+pub use scale::{
+    effective_mesh_scale, fbx_scale_to_cm, gltf_scale_to_m, meters_per_uu_for_generation,
+    meters_per_uu_for_title, ExportScaleMode, METERS_PER_UU_UE1_UE2, METERS_PER_UU_UE3,
+    METERS_PER_UU_UE45, METERS_PER_UU_UT99_PS2_TALL,
 };
 pub use skeleton::{IrBone, IrSkeleton};
 pub use sound::{AudioFormat, IrSound};

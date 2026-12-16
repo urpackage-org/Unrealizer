@@ -45,13 +45,27 @@ pub struct LandscapeTile {
     pub heightmap_package: Option<(String, String)>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct LevelPlacements {
+    /// Metres per Unreal unit for all world-space placements.
+    pub meters_per_uu: f32,
     pub placements: Vec<Placement>,
     pub lights: Vec<IrLight>,
     pub landscapes: Vec<LandscapeTile>,
     /// Components skipped, with why (unreadable properties, missing ref, ...).
     pub skipped: Vec<String>,
+}
+
+impl Default for LevelPlacements {
+    fn default() -> Self {
+        Self {
+            meters_per_uu: crate::ir::METERS_PER_UU_UE45,
+            placements: Vec::new(),
+            lights: Vec::new(),
+            landscapes: Vec::new(),
+            skipped: Vec::new(),
+        }
+    }
 }
 
 impl LevelPlacements {
@@ -608,6 +622,7 @@ pub fn build_landscape_mesh(tile: &LandscapeTile, heightmap: &IrTexture) -> Opti
     };
 
     let mut mesh = IrSkeletalMesh::new(tile.name.clone());
+    mesh.meters_per_uu = crate::ir::METERS_PER_UU_UE45;
     let inv_q = 1.0 / total_quads as f32;
     for gy in 0..grid {
         for gx in 0..grid {

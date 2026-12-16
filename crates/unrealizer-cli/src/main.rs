@@ -96,6 +96,9 @@ enum Command {
         /// Target format/engine (gltf, ue45; default gltf)
         #[arg(long, default_value = "gltf")]
         to: String,
+        /// glTF/FBX units: physical uses the asset scale, raw treats each Unreal unit as 1 cm
+        #[arg(long, value_enum, default_value = "physical")]
+        scale: ScaleModeArg,
         /// Output path (default: a folder named after the asset, in the current folder)
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -399,6 +402,22 @@ enum Command {
     },
 }
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, Default)]
+enum ScaleModeArg {
+    #[default]
+    Physical,
+    Raw,
+}
+
+impl From<ScaleModeArg> for unrealizer_core::ir::scale::ExportScaleMode {
+    fn from(value: ScaleModeArg) -> Self {
+        match value {
+            ScaleModeArg::Physical => Self::Physical,
+            ScaleModeArg::Raw => Self::RawUu,
+        }
+    }
+}
+
 #[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 enum BakeSkeletalPreset {
     GameReady,
@@ -529,6 +548,7 @@ fn real_main() -> anyhow::Result<()> {
             commands::browse::run(&package, object.as_deref(), cli.json)
         }
         Command::Convert {
+            scale,
             source,
             asset,
             to,
@@ -551,7 +571,8 @@ fn real_main() -> anyhow::Result<()> {
                 });
                 PathBuf::from(format!("{name}_{to}"))
             });
-            let bake = commands::convert::BakeSkeletalOptions {
+            let options = commands::convert::ConvertOptions {
+                scale: scale.into(),
                 preset: bake_skeletal.map(Into::into),
                 ref_rig: ref_rig.as_deref(),
                 max_bones,
@@ -565,7 +586,7 @@ fn real_main() -> anyhow::Result<()> {
                 &skins,
                 &search,
                 &anim,
-                &bake,
+                &options,
                 cli.json,
             )
         }
@@ -786,6 +807,29 @@ Also useful:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn convert_scale_defaults_to_physical_and_accepts_raw() {
+        use unrealizer_core::ir::scale::ExportScaleMode;
+        let parse = |args: &[&str]| {
+            let cli = Cli::try_parse_from(
+                ["unrealizer", "convert", "mesh.usx"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .unwrap();
+            let Some(Command::Convert { scale, .. }) = cli.command else {
+                panic!("expected convert")
+            };
+            ExportScaleMode::from(scale)
+        };
+        assert!(matches!(parse(&[]), ExportScaleMode::Physical));
+        assert!(matches!(
+            parse(&["--scale", "physical"]),
+            ExportScaleMode::Physical
+        ));
+        assert!(matches!(parse(&["--scale", "raw"]), ExportScaleMode::RawUu));
+    }
 
     #[test]
     fn cli_definition_is_valid() {

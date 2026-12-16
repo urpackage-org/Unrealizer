@@ -700,6 +700,7 @@ pub fn floor_grounded_sequence(
             times,
             translations: vec![add(base, delta_mesh); frames],
             rotations: vec![rig.bind_local[0].0; frames],
+            scales: Vec::new(),
         });
     }
     delta_pawn_z
@@ -709,12 +710,13 @@ pub fn floor_grounded_sequence(
 pub struct WeaponBasisSolution {
     pub weapon_bone_index: usize,
     pub weapon_bone_name: String,
-    /// Pre-multiplier on stored UE2 local bone quaternion (`q_new = q_pre * q_old`)
-    /// so the bone's pawn-space axes align identically to the reference bone.
+    /// Standard IR local correction (`q_new = q_old * r_fix`). The field name
+    /// retains the legacy spelling for compatibility.
     pub weapon_local_pre_mult: Q,
     pub barrel_dot_before: f32,
     pub barrel_dot_after: f32,
     pub akimbo_lhand_index: Option<usize>,
+    /// Same post-multiplication convention as `weapon_local_pre_mult`.
     pub akimbo_local_pre_mult: Option<Q>,
     pub akimbo_dot_before: Option<f32>,
     pub akimbo_dot_after: Option<f32>,
@@ -723,14 +725,13 @@ pub struct WeaponBasisSolution {
 const WEAPON_BONE_CANDIDATES: &[&str] = &["Bone_weapon", "b_RightWeapon", "weapon", "handpointR01"];
 const LHAND_BONE_CANDIDATES: &[&str] = &["Bip01 L Hand", "b_LeftHand", "lhand", "lefthand"];
 
-/// Solve the exact constant local-rotation pre-multiplier for `Bone_weapon`
+/// Solve the constant local rotation correction for `Bone_weapon`
 /// (and optionally `'Bip01 L Hand'` for UT2004 akimbo Assault Rifles) so the
 /// source rig's bone axes match the stock reference rig identically in
 /// `Idle_Rifle` frame 0 (`dot = 1.000`).
 ///
-/// Derivation (non-root UE2 bone):
-/// `W_new = W_parent * qconj(q_pre * q_old) = W_parent * qconj(q_old) * qconj(q_pre) = W_old * qconj(q_pre)`.
-/// Setting `W_old * qconj(q_pre) = W_ref` yields `q_pre = qconj(W_ref) * W_old`.
+/// For every bone, `W_new = W_parent * (q_old * r_fix) = W_old * r_fix`.
+/// Matching `W_ref` therefore requires `r_fix = qconj(W_old) * W_ref`.
 pub fn solve_weapon_and_akimbo_basis(
     source_rig: &Rig<'_>,
     source_idle: Option<&IrAnimSequence>,
@@ -801,43 +802,31 @@ fn solve_single_bone_pre_mult(
     let fwd_ref = qrot(w_ref, [1.0, 0.0, 0.0]);
     let dot_before = dot(fwd_src, fwd_ref).clamp(-1.0, 1.0);
 
-    // For non-root bones (stored conjugated): W_new = W_old * conj(q_pre).
-    // For root bone 0 (unconjugated): W_new = W_old * q_pre.
     let r_fix = qnorm(qmul(qconj(w_src), w_ref));
-    let q_pre = if src_idx == 0 { r_fix } else { qconj(r_fix) };
 
     let w_new = qnorm(qmul(w_src, r_fix));
     let fwd_new = qrot(w_new, [1.0, 0.0, 0.0]);
     let dot_after = dot(fwd_new, fwd_ref).clamp(-1.0, 1.0);
-    (q_pre, dot_before, dot_after)
+    (r_fix, dot_before, dot_after)
 }
 
-/// Apply a solved local rotation pre-multiplier (`q_pre`) to `bone_idx` across
-/// the skeleton bind pose and all animation sequences (only for leaf bones such
-/// as `Bone_weapon` where child bones are not affected; for non-leaf bones like
-/// `Bip01 L Hand`, child bones must be counter-rotated).
+/// Post-multiply the bind rotation and every animation key by `r_fix`.
+/// For non-leaf bones such as `Bip01 L Hand`, the caller must counter-rotate
+/// children to preserve their world poses.
 pub fn apply_leaf_bone_basis_pre_mult(
     skeleton: &mut IrSkeleton,
     anims: &mut [IrAnimSequence],
     bone_idx: usize,
-    q_pre: Q,
+    r_fix: Q,
 ) {
     if let Some(b) = skeleton.bones.get_mut(bone_idx) {
-        b.bind_rotation = if bone_idx == 0 {
-            qnorm(qmul(b.bind_rotation, q_pre))
-        } else {
-            qnorm(qmul(q_pre, b.bind_rotation))
-        };
+        b.bind_rotation = qnorm(qmul(b.bind_rotation, r_fix));
     }
     for seq in anims.iter_mut() {
         for tr in &mut seq.tracks {
             if tr.bone == bone_idx {
                 for q in &mut tr.rotations {
-                    *q = if bone_idx == 0 {
-                        qnorm(qmul(*q, q_pre))
-                    } else {
-                        qnorm(qmul(q_pre, *q))
-                    };
+                    *q = qnorm(qmul(*q, r_fix));
                 }
             }
         }
@@ -1014,8 +1003,10 @@ mod tests {
                 // Frame 0 floats +6 UU, frame 1 floats +10 UU.
                 translations: vec![[0.0, 0.0, 45.75 + 6.0], [0.0, 0.0, 45.75 + 10.0]],
                 rotations: vec![Q_IDENTITY, Q_IDENTITY],
+                scales: Vec::new(),
             }],
             notifies: vec![],
+            curves: Vec::new(),
         };
         let shift = floor_grounded_sequence(&rig, &mut seq, -44.0);
         assert!((shift - (-6.0)).abs() < 1e-3, "shift {shift}");
@@ -1038,8 +1029,10 @@ mod tests {
                     [0.0, 0.0, 0.0, -1.0], // antipodal flip!
                     [0.0, 0.0, 0.0, 1.0],  // second flip!
                 ],
+                scales: Vec::new(),
             }],
             notifies: vec![],
+            curves: Vec::new(),
         }];
         let loops = default_loop_sequences();
         let before = audit_quat_continuity(&seqs, &loops);
@@ -1069,7 +1062,9 @@ mod tests {
                 times: (0..n).map(|i| i as f32 / 30.0).collect(),
                 translations: vec![[0.0; 3]; n],
                 rotations: degs.iter().map(|d| x_roll_q(*d)).collect(),
+                scales: Vec::new(),
             }],
+            curves: Vec::new(),
             notifies: vec![],
         }]
     }

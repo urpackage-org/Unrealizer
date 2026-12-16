@@ -499,7 +499,13 @@ fn read_ref_skeleton(r: &mut PkgReader<'_>, pkg: &Package) -> Result<IrSkeleton>
         let parent = if i == 0 { -1 } else { parent_index };
         let mut bone = IrBone::new(name, parent);
         bone.bind_translation = [position.x, position.y, position.z];
-        bone.bind_rotation = [orientation.x, orientation.y, orientation.z, orientation.w];
+        // Undo the stored child conjugation (keyed on bone index i > 0) for Standard IR.
+        let q = orientation;
+        bone.bind_rotation = if i > 0 {
+            [-q.x, -q.y, -q.z, q.w]
+        } else {
+            [q.x, q.y, q.z, q.w]
+        };
         skeleton.add_bone(bone);
     }
     Ok(skeleton)
@@ -834,6 +840,7 @@ fn build_mesh(
     }
 
     let mut mesh = IrSkeletalMesh::new(export.object_name.clone());
+    mesh.meters_per_uu = crate::ir::METERS_PER_UU_UE1_UE2;
     mesh.skeleton = skeleton;
 
     // One render vertex per wedge.

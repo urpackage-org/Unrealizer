@@ -7,11 +7,8 @@
 //! - Internal math here (`Mat3`, world bone transforms, `fit_rigid_horn`,
 //!   `solve_joint_center`, `eval_fk` globals) uses standard right-acting
 //!   proper rotations (`R * v`, `det(R) == +1`, `R(q1 * q2) == R(q1) * R(q2)`).
-//! - Stored `IrSkeleton::bind_rotation` and `IrBoneTrack::rotations` follow
-//!   Unrealizer's exporter/reader convention (`export/{gltf,fbx,psk,psa}.rs`,
-//!   `assets/{psk,ue2,ue3,ue45}.rs`, `ut2004_port::pose::Rig`):
-//!   - Root bone (`i == 0`): unconjugated local quaternion `q_local`.
-//!   - Non-root bone (`i > 0`): **conjugated** local quaternion `qconj(q_local)`.
+//! - Standard IR stores unconjugated local Hamilton quaternions `[x, y, z, w]`
+//!   in LH Z-up Unreal space for every bind rotation and animation key.
 
 use crate::ir::{IrSkeletalMesh, IrSkeleton};
 
@@ -655,7 +652,7 @@ pub(crate) fn solve_3x3_f64(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f3
 }
 
 /// Detect whether `mesh` stores non-root `bind_rotation`s conjugated
-/// (`LegacyUnreal`, used by PSK/UE2/UE3/UE45) or unconjugated (`Standard`).
+/// (`LegacyUnreal`) or unconjugated (`Standard`).
 pub fn detect_legacy_unreal_convention(mesh: &IrSkeletalMesh) -> bool {
     let score = |legacy: bool| -> Option<f32> {
         let g = eval_fk_with_convention(&mesh.skeleton, None, legacy);
@@ -680,10 +677,9 @@ pub fn detect_legacy_unreal_convention(mesh: &IrSkeletalMesh) -> bool {
 }
 
 /// Evaluate world bone transforms `(R, t)` from `skeleton` (and optional local
-/// `(quat, translation)` overrides) using Unrealizer's IR convention (`i == 0`
-/// unconjugated, `i > 0` conjugated).
+/// `(quat, translation)` overrides) using Standard IR rotations.
 pub fn eval_fk(skeleton: &IrSkeleton, locals: Option<&[([f32; 4], [f32; 3])]>) -> Vec<Transform3> {
-    eval_fk_with_convention(skeleton, locals, true)
+    eval_fk_with_convention(skeleton, locals, false)
 }
 
 /// Evaluate world bone transforms `(R, t)` with selectable child conjugation.

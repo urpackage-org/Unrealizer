@@ -130,6 +130,8 @@ impl LegacyMeshPlacement {
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrSkeletalMesh {
     pub name: String,
+    /// Metres per Unreal unit in the source asset, before mesh placement.
+    pub meters_per_uu: f32,
     pub vertices: Vec<IrVertex>,
     pub indices: Vec<u32>,
     pub sections: Vec<IrMeshSection>,
@@ -150,12 +152,16 @@ pub struct IrSkeletalMesh {
     /// in baked mesh coordinates (`v0 -> v1` barrel forward, `v2 -> v0` up),
     /// one entry per animation frame (`0..anim_frames`).
     pub weapon_triangle_frames: Vec<[[f32; 3]; 3]>,
+    /// Optional pre-fit skin weights in render vertex order, retained only
+    /// between paired reconstruction and gameplay deformation validation.
+    pub reference_influences: Option<Vec<Vec<IrInfluence>>>,
 }
 
 impl IrSkeletalMesh {
     pub fn new(name: impl Into<String>) -> Self {
         IrSkeletalMesh {
             name: name.into(),
+            meters_per_uu: super::scale::METERS_PER_UU_UE45,
             vertices: Vec::new(),
             indices: Vec::new(),
             sections: Vec::new(),
@@ -166,6 +172,7 @@ impl IrSkeletalMesh {
             sockets: Vec::new(),
             legacy_placement: None,
             weapon_triangle_frames: Vec::new(),
+            reference_influences: None,
         }
     }
 

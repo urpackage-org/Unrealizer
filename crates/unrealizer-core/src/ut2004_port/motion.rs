@@ -44,9 +44,8 @@ pub fn qswing(from: V3, to: V3) -> Q {
     qnorm([ax[0], ax[1], ax[2], 1.0 + c])
 }
 
-/// Convert a desired pawn-space bone orientation `w_pawn_desired` back into the
-/// stored UE2 local quaternion for bone `bone_idx` (accounting for `PawnXf.rot`,
-/// parent global orientation, and UE2's non-root conjugation convention).
+/// Convert a pawn-space orientation to a Standard IR local quaternion by
+/// removing the pawn rotation and the parent's global rotation.
 fn pawn_orient_to_local_ue2(
     rig: &Rig<'_>,
     globals: &[Xf],
@@ -64,9 +63,7 @@ fn pawn_orient_to_local_ue2(
     } else {
         Q_IDENTITY
     };
-    // UE2 FK: G_child = G_parent * conj(q_local) => q_local = conj(conj(G_parent) * G_des).
-    let local_unconj = qnorm(qmul(qconj(g_parent), g_des));
-    qconj(local_unconj)
+    qnorm(qmul(qconj(g_parent), g_des))
 }
 
 /// Coordinate-independent analytical two-bone IK solver operating directly on a
@@ -428,6 +425,7 @@ pub fn synthesize_vehicle_driving(
             times: vec![0.0],
             translations: vec![locals[b].1],
             rotations: vec![qnorm(locals[b].0)],
+            scales: Vec::new(),
         })
         .collect();
 
@@ -437,6 +435,7 @@ pub fn synthesize_vehicle_driving(
         num_frames: 1,
         tracks,
         notifies: Vec::new(),
+        curves: Vec::new(),
     })
 }
 
@@ -480,6 +479,7 @@ pub fn align_vehicle_seat(
             times: Vec::with_capacity(frames as usize),
             translations: Vec::with_capacity(frames as usize),
             rotations: Vec::with_capacity(frames as usize),
+            scales: Vec::new(),
         })
         .collect();
     let mut any = false;
@@ -692,6 +692,7 @@ pub fn align_vehicle_seat(
         num_frames: frames,
         tracks,
         notifies: seq.notifies.clone(),
+        curves: Vec::new(),
     })
 }
 
@@ -804,6 +805,7 @@ fn floor_track_pass(
         times,
         rotations: rots,
         translations: trans,
+        scales: Vec::new(),
     });
     Some(max_dz)
 }
@@ -1130,6 +1132,7 @@ pub fn align_weapon_hold(
             times: Vec::with_capacity(frames as usize),
             translations: Vec::with_capacity(frames as usize),
             rotations: Vec::with_capacity(frames as usize),
+            scales: Vec::new(),
         })
         .collect();
     // Last elbow pole direction per arm (gun, support), kept across frames.
@@ -1254,6 +1257,7 @@ pub fn align_weapon_hold(
         rate,
         num_frames: frames,
         tracks,
+        curves: Vec::new(),
         notifies: {
             // Same moment of the clip after resampling (times are seconds).
             let old = seq.num_frames.max(1) as f32 / seq.rate.max(0.001);
@@ -1313,6 +1317,7 @@ pub fn synthesize_hit_flinch(
             times: Vec::new(),
             translations: Vec::new(),
             rotations: Vec::new(),
+            scales: Vec::new(),
         })
         .collect();
     for f in 0..FRAMES {
@@ -1342,6 +1347,7 @@ pub fn synthesize_hit_flinch(
         num_frames: FRAMES,
         tracks,
         notifies: Vec::new(),
+        curves: Vec::new(),
     })
 }
 
@@ -1825,6 +1831,7 @@ pub fn seat_pelvis_height(
                 times: vec![0.0],
                 rotations: vec![bind.0],
                 translations: vec![add(bind.1, shift)],
+                scales: Vec::new(),
             });
         }
     }
@@ -2257,6 +2264,7 @@ fn clip_from_keys(stock_seq: &IrAnimSequence, keys: &[Vec<(Q, V3)>], nb: usize) 
         .map(|b| IrBoneTrack {
             bone: b,
             times: (0..n).map(|f| f as f32 / rate).collect(),
+            scales: Vec::new(),
             // Keep each key on the same hemisphere as the previous one.
             rotations: keys
                 .iter()
@@ -2653,6 +2661,7 @@ mod tests {
             num_frames: 1,
             tracks: Vec::new(),
             notifies: Vec::new(),
+            curves: Vec::new(),
         };
         let stock_rig = Rig::new(&stock);
         let sockets = add_stock_sockets(&mut ch, &stock_rig, &idle, 2.0, 1.0);
@@ -2689,6 +2698,7 @@ mod tests {
             num_frames: 1,
             tracks: Vec::new(),
             notifies: Vec::new(),
+            curves: Vec::new(),
         };
         let run = |extra: &str| {
             let mut subject = make_two_bone_arm_mesh();
@@ -2805,15 +2815,18 @@ mod tests {
                     times: times.clone(),
                     translations: l_trans,
                     rotations: vec![Q_IDENTITY; frames],
+                    scales: Vec::new(),
                 },
                 IrBoneTrack {
                     bone: 2,
                     times,
                     translations: r_trans,
                     rotations: vec![Q_IDENTITY; frames],
+                    scales: Vec::new(),
                 },
             ],
             notifies: vec![],
+            curves: Vec::new(),
         };
         let notifies = detect_footstep_notifies(&rig, &seq);
         assert_eq!(notifies.len(), 2);
@@ -2848,14 +2861,17 @@ mod tests {
                     times: (0..6).map(|i| i as f32 / 30.0).collect(),
                     translations: vec![[0.0, 10.0, 20.0]; 6],
                     rotations: vec![q_a, q_b, q_a, q_b, q_a, q_b],
+                    scales: Vec::new(),
                 },
                 IrBoneTrack {
                     bone: 4, // Calf: must stay untouched
                     times: (0..6).map(|i| i as f32 / 30.0).collect(),
                     translations: vec![[0.0, -8.0, -25.0]; 6],
                     rotations: vec![q_a, q_b, q_a, q_b, q_a, q_b],
+                    scales: Vec::new(),
                 },
             ],
+            curves: Vec::new(),
             notifies: vec![],
         };
 
@@ -2892,8 +2908,10 @@ mod tests {
                 times: vec![0.0, 1.0 / 30.0],
                 translations: vec![[0.0, 0.0, 48.0]; 2],
                 rotations: vec![Q_IDENTITY; 2],
+                scales: Vec::new(),
             }],
             notifies: vec![notify.clone()],
+            curves: Vec::new(),
         };
         let before = rig.bone_rot_pawn(&rig.globals_at(Some(&seq), 0.0), 0);
 
@@ -2935,6 +2953,7 @@ mod tests {
             num_frames: 1,
             tracks: Vec::new(),
             notifies: Vec::new(),
+            curves: Vec::new(),
         };
         let stock_rig = Rig::new(&stock);
         let subj_rig = Rig::new(&subj);

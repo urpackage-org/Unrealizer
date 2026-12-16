@@ -32,16 +32,15 @@ feature branch, updates the documents below, and merges to `main`.
    have drifted, put only this milestone's diff on public `main`.
 7. **Merge** the public PR after CI is green, then merge the feature branch into local `main` so the next
    `public-sync` keeps it. Report the merge commit and the revert point (`main` before the merge).
-8. **Public sites & urPackage Discord (every release, standing owner instruction 2026-12-16).** Whenever a new
-   version is tagged and published on `urpackage-org/Unrealizer`, update:
-   - Mod Hub (`~/Projects/urpackage.github.io`, `urpackage.net`) via `release-prep.py hub-bump` + full grep for
-     the previous version string (including `llms.txt`, `support.html`, `legal.html`, `known-issues.html`,
-     `commissions.html`, `canon.html`, `canon/template.html`, `index.html` JSON-LD).
-   - GitHub profile (`~/Projects/urpackage-profile`, `urpackage/urpackage`).
-   - **urPackage Discord `#releases`**: stage the release kit and Discord preview with
-     `~/Projects/urpackage-automation/bin/upk-release unrealizer <ver> <windows-zip> --notes <notes.md> --discord`
-     and give the owner the ready-to-run `--discord-go` terminal command (agents never read or copy
-     `~/.config/urpackage/discord-releases.webhook`, and `--discord-go` requires an interactive TTY).
+8. **Public sites & urPackage Discord (every release, standing owner instruction 2026-12-16).**
+   - **Unrealizer releases**: `.github/workflows/release-fanout.yml` runs automatically on every published GitHub
+     Release (using `DISCORD_RELEASES_WEBHOOK` for Discord `#unrealizer-news` and `URPACKAGE_SITE_SYNC_TOKEN` for
+     `urpackage/urpackage.github.io` + `urpackage/urpackage`). Verify the `Release Fanout` workflow run succeeds
+     and `urpackage.net` deploys live.
+   - **Mod pack releases**: stage the `#releases` Discord post with
+     `~/Projects/urpackage-automation/bin/upk-release <pack> <ver> <zip> --notes <notes.md> --discord` and hand
+     the owner the ready-to-run `--discord-go` terminal command (agents never read or copy
+     `~/.config/urpackage/discord-releases.webhook`).
 9. **Sync** (owner 2026-10-20: "push merge commit and sync at each milestone"). Write a hub
    checkpoint under `~/Documents/Obsidian/Work Hub Clean/Projects/unrealizer/Checkpoints/` and
    update `Current.md` there, then run `python ~/.local/bin/work-sync-check --wait 45` and

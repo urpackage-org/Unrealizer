@@ -267,7 +267,13 @@ fn build_sequence(
             };
             times.push(t);
             if !track.key_quat.is_empty() {
-                rotations.push(track.key_quat[k.min(track.key_quat.len() - 1)].into());
+                // Apply the UE1 X-mirror before undoing the child conjugation.
+                let q: [f32; 4] = track.key_quat[k.min(track.key_quat.len() - 1)].into();
+                rotations.push(if bone > 0 {
+                    [-q[0], -q[1], -q[2], q[3]]
+                } else {
+                    q
+                });
             }
             if !track.key_pos.is_empty() {
                 translations.push(track.key_pos[k.min(track.key_pos.len() - 1)].into());
@@ -282,6 +288,7 @@ fn build_sequence(
             times,
             rotations,
             translations,
+            scales: Vec::new(),
         });
     }
     out

@@ -332,6 +332,7 @@ pub fn read_static_mesh(
 
     let name = export.object_name.clone();
     let mut mesh = IrSkeletalMesh::new(name);
+    mesh.meters_per_uu = crate::ir::METERS_PER_UU_UE45;
     for (i, p) in b.positions.iter().enumerate() {
         let mut v = IrVertex::new(*p, b.uvs.get(i).copied().unwrap_or_default());
         v.normal = b.normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]);

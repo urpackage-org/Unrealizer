@@ -558,6 +558,7 @@ fn build_mesh(
     indices: &[u32],
 ) -> Result<IrSkeletalMesh> {
     let mut mesh = IrSkeletalMesh::new(export.object_name.clone());
+    mesh.meters_per_uu = crate::ir::METERS_PER_UU_UE1_UE2;
 
     for (i, v) in vertices.iter().enumerate() {
         let uv = uvs.and_then(|s| s.get(i)).copied().unwrap_or([0.0, 0.0]);

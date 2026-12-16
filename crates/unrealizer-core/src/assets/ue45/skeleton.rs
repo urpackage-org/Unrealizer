@@ -166,10 +166,10 @@ mod tests {
         assert_eq!(skel.bones[0].parent, -1);
         assert_eq!(skel.bones[1].name, "Spine");
         assert_eq!(skel.bones[1].parent, 0);
-        // Child bone rotation is conjugated in IR
-        assert_eq!(skel.bones[1].bind_rotation[0], -0.1);
-        assert_eq!(skel.bones[1].bind_rotation[1], -0.2);
-        assert_eq!(skel.bones[1].bind_rotation[2], -0.3);
+        // Child rotation stays in the native Standard convention.
+        assert_eq!(skel.bones[1].bind_rotation[0], 0.1);
+        assert_eq!(skel.bones[1].bind_rotation[1], 0.2);
+        assert_eq!(skel.bones[1].bind_rotation[2], 0.3);
         assert!((skel.bones[1].bind_rotation[3] - 0.92736185).abs() < 1e-6);
         assert_eq!(skel.bones[1].bind_translation, [10.0, 0.0, 0.0]);
     }

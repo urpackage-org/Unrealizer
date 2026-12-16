@@ -273,9 +273,10 @@ fn reads_eca_mesh_skin_and_anim() {
     let head = &run.tracks[1];
     assert_eq!(head.bone, 1);
     assert!(head.translations.is_empty());
+    // Child bone (bone 1) is un-conjugated into Standard IR.
     let q = head.rotations[1];
     assert!(
-        (q[2] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3
+        (q[2] + std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3
             && (q[3] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3,
         "{q:?}"
     );

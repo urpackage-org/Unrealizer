@@ -289,6 +289,7 @@ fn slice_sequence(
             times: times.clone(),
             rotations: rots,
             translations: trans,
+            scales: Vec::new(),
         });
     }
     IrAnimSequence {
@@ -297,6 +298,7 @@ fn slice_sequence(
         num_frames: count as i32,
         tracks,
         notifies: Vec::new(),
+        curves: Vec::new(),
     }
 }
 

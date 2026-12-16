@@ -634,6 +634,16 @@ pub fn port_character_precision(
         Some(base.barrel_dir),
     );
 
+    // Convert ported character back to Standard IR so all downstream consumers
+    // (glTF/FBX/PSK/PSA exporters, viewer, and verify::Rig) see Standard IR.
+    let mut character = character;
+    crate::convert::precision_retarget::convention::convert_skeleton_to_standard(
+        &mut character.skeleton,
+        &mut character.animations,
+        SkeletonConvention::LegacyUnreal,
+    );
+    character.sync_mesh_skeleton();
+
     if let Some(ref glb_path) = config.export_glb_path {
         if let Some(parent) = glb_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
@@ -1969,6 +1979,7 @@ fn write_ik_frame_tracks(
                 times: times.clone(),
                 rotations: rots,
                 translations: trans,
+                scales: Vec::new(),
             });
         }
     }
@@ -2647,6 +2658,7 @@ fn ground_sequence_to_floor(mesh: &IrSkeletalMesh, seq: &mut IrAnimSequence, tar
                 times: (0..n_frames).map(|f| f as f32 / rate).collect(),
                 rotations: vec![mesh.skeleton.bones[root].bind_rotation; n_frames],
                 translations: vec![base; n_frames],
+                scales: Vec::new(),
             });
         }
     }
@@ -2905,8 +2917,10 @@ mod tests {
                 times: vec![0.0],
                 rotations: vec![QUAT_IDENTITY],
                 translations: vec![[1.0, 2.0, 3.0]],
+                scales: Vec::new(),
             }],
             notifies: Vec::new(),
+            curves: Vec::new(),
         });
         ch.sync_mesh_skeleton();
 
@@ -2993,6 +3007,7 @@ mod tests {
             num_frames: 2,
             tracks: Vec::new(),
             notifies: Vec::new(),
+            curves: Vec::new(),
         };
         ground_sequence_to_floor(&ch.mesh, &mut seq, 0.0);
         assert_eq!(seq.tracks.len(), 1);
@@ -3093,8 +3108,10 @@ mod tests {
                 times: vec![0.0, 1.0 / 30.0],
                 rotations: vec![QUAT_IDENTITY, QUAT_IDENTITY],
                 translations: vec![[0.0; 3]; 2],
+                scales: Vec::new(),
             }],
             notifies: vec![],
+            curves: Vec::new(),
         });
         ch.sync_mesh_skeleton();
 

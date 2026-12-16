@@ -1358,6 +1358,7 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<IrLevel> {
         .unwrap_or_else(|| "PersistentLevel".into());
 
     Ok(IrLevel {
+        meters_per_uu: crate::ir::meters_per_uu_for_generation(pkg.header.generation),
         name,
         bsp,
         actors,

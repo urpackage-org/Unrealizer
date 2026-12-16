@@ -12,6 +12,7 @@ use unrealizer_core::assets::ue2;
 use unrealizer_core::binary::BinaryWriter;
 use unrealizer_core::export::fbx;
 use unrealizer_core::export::gltf;
+use unrealizer_core::ir::scale::ExportScaleMode;
 use unrealizer_core::package::compact_index::write_compact_index;
 use unrealizer_core::package::Package;
 
@@ -242,8 +243,10 @@ fn exports_ue2_static_mesh_to_fbx() {
     // Geometry present.
     assert!(fbx_text.contains("Vertices"));
     assert!(fbx_text.contains("PolygonVertexIndex"));
-    // Y-up conversion in Unreal centimetres: (x, y, z) -> (x, z, y), no scaling.
-    assert!(fbx_text.contains("a: 0,0,0,100,0,0,100,0,100,0,0,100\n"));
+    // UE2's (100, 100, 0) UU becomes (190.5, 0, 190.5) cm in Y-up space.
+    assert!(fbx_text.contains("a: 0,0,0,190.5,0,0,190.5,0,190.5,0,0,190.5\n"));
+    let raw = fbx::export_mesh_with_scale(&mesh, ExportScaleMode::RawUu).unwrap();
+    assert!(raw.contains("a: 0,0,0,100,0,0,100,0,100,0,0,100\n"));
 }
 
 #[test]
@@ -260,5 +263,12 @@ fn exports_ue2_static_mesh_to_gltf() {
     assert!(doc.json.contains("\"meshes\""));
     assert!(!doc.json.contains("\"skins\""));
     assert!(!doc.json.contains("JOINTS_0"));
-    assert!(!doc.bin.is_empty());
+    let raw = gltf::export_mesh_with_scale(&mesh, "MyCube.bin", ExportScaleMode::RawUu).unwrap();
+    for (doc, expected) in [(&doc, [1.905, 0.0, 1.905]), (&raw, [1.0, 0.0, 1.0])] {
+        // The third vertex of the first POSITION accessor, in metres.
+        for (bytes, want) in doc.bin[24..36].chunks_exact(4).zip(expected) {
+            let got = f32::from_le_bytes(bytes.try_into().unwrap());
+            assert!((got - want).abs() < 1e-6, "{got} != {want}");
+        }
+    }
 }

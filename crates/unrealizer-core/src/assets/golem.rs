@@ -603,6 +603,7 @@ pub fn read_golem_character(
         .collect();
 
     let mut mesh = IrSkeletalMesh::new(chosen_name.clone());
+    mesh.meters_per_uu = crate::ir::METERS_PER_UU_UE1_UE2;
     mesh.skeleton = hierarchy.clone();
     mesh.vertices = vertices;
     mesh.indices = indices;
@@ -1199,7 +1200,7 @@ fn read_bone_hierarchy(
         );
         let mut bone = IrBone::new(file.str_at(name_idx), parent);
         bone.bind_translation = g2u_vec3(t);
-        bone.bind_rotation = g2u_quat(q, i == 0);
+        bone.bind_rotation = g2u_quat(q);
         bone.bind_scale = [s[0], s[2], s[1]];
         skel.add_bone(bone);
         raw_poses.push(RawBindBone {
@@ -1403,9 +1404,12 @@ fn read_bone_frames(
 
     let t_mask = &data[t_mask_off..r_mask_off];
     let r_mask = &data[r_mask_off..s_mask_off];
+    let s_mask = &data[s_mask_off..info_off];
 
     let mut t_keys: Vec<Vec<(usize, [f32; 3])>> = vec![Vec::new(); ub];
     let mut r_keys: Vec<Vec<(usize, [f32; 4])>> = vec![Vec::new(); ub];
+    let mut s_keys: Vec<Vec<(usize, [f32; 3])>> = vec![Vec::new(); ub];
+    let mut s_idx = 0usize;
     let mut t_idx = 0usize;
     let mut r_idx = 0usize;
 
@@ -1469,6 +1473,29 @@ fn read_bone_frames(
                     r_keys[bi].push((f, q_pose));
                 }
             }
+
+            if s_mask[row + byte] & bit != 0 {
+                if s_idx >= sc {
+                    return Err(ParseError::IndexOutOfRange {
+                        offset: s_data_off as u64,
+                        index: s_idx as i64,
+                        len: sc,
+                    });
+                }
+                let base = s_data_off + s_idx * 12;
+                s_idx += 1;
+                if bone_opt.is_some() {
+                    let scale = finite_vec3(
+                        [
+                            read_f32_le(data, base)?,
+                            read_f32_le(data, base + 4)?,
+                            read_f32_le(data, base + 8)?,
+                        ],
+                        [1.0; 3],
+                    );
+                    s_keys[bi].push((f, g2u_vec3(scale)));
+                }
+            }
         }
     }
 
@@ -1478,20 +1505,26 @@ fn read_bone_frames(
         let Some(bone_idx) = used_bones[bi] else {
             continue;
         };
-        if t_keys[bi].is_empty() && r_keys[bi].is_empty() {
+        let has_scale = s_keys[bi]
+            .iter()
+            .any(|&(_, s)| !crate::ir::animation::is_identity_scale(s));
+        if t_keys[bi].is_empty() && r_keys[bi].is_empty() && !has_scale {
             continue;
         }
         let shared_times = times.get_or_insert_with(|| (0..fc).map(|f| f as f32 / rate).collect());
         let mut track = IrBoneTrack::new(bone_idx);
         track.times = shared_times.clone();
+        if has_scale {
+            track.scales = sample_vectors(&s_keys[bi], fc);
+        }
         if !r_keys[bi].is_empty() {
             track.rotations = sample_rotations(&r_keys[bi], fc)
                 .into_iter()
-                .map(|q| g2u_quat(q, bone_idx == 0))
+                .map(g2u_quat)
                 .collect();
         }
         if !t_keys[bi].is_empty() {
-            track.translations = sample_translations(&t_keys[bi], fc)
+            track.translations = sample_vectors(&t_keys[bi], fc)
                 .into_iter()
                 .map(g2u_vec3)
                 .collect();
@@ -1580,7 +1613,7 @@ fn sample_rotations(keys: &[(usize, [f32; 4])], frame_count: usize) -> Vec<[f32;
     out
 }
 
-fn sample_translations(keys: &[(usize, [f32; 3])], frame_count: usize) -> Vec<[f32; 3]> {
+fn sample_vectors(keys: &[(usize, [f32; 3])], frame_count: usize) -> Vec<[f32; 3]> {
     let mut out = Vec::with_capacity(frame_count);
     let mut k = 0usize;
     for f in 0..frame_count {
@@ -1626,12 +1659,8 @@ fn finite_vec3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
 }
 
 #[inline]
-fn g2u_quat(q: [f32; 4], is_root: bool) -> [f32; 4] {
-    if is_root {
-        [-q[0], -q[2], -q[1], q[3]]
-    } else {
-        [q[0], q[2], q[1], q[3]]
-    }
+fn g2u_quat(q: [f32; 4]) -> [f32; 4] {
+    [-q[0], -q[2], -q[1], q[3]]
 }
 
 #[inline]
@@ -1971,12 +2000,15 @@ mod tests {
         bf.extend_from_slice(&child_n.to_le_bytes()); // string index of "ChildBone"
         bf.extend_from_slice(&[0b1, 0b0]);
         bf.extend_from_slice(&[0b0, 0b1]);
-        bf.extend_from_slice(&[0b0, 0b0]);
+        bf.extend_from_slice(&[0b1, 0b1]);
         bf.extend_from_slice(&[0u8; 2 * FRAME_INFO_SIZE]);
         for f in [1.0f32, 2.0, 3.0] {
             bf.extend_from_slice(&f.to_le_bytes());
         }
         bf.extend_from_slice(&[0xff, 0x0f, 0x00, 0x00, 0x40]);
+        for f in [1.0f32, 1.0, 1.0, 2.0, 3.0, 4.0] {
+            bf.extend_from_slice(&f.to_le_bytes());
+        }
         b.add_obj(
             "WaveAnim",
             "GemBoneFrames",
@@ -1987,7 +2019,7 @@ mod tests {
                 ("FrameCount", 2, PROP_INT, 0),
                 ("TranslateCount", 1, PROP_INT, 0),
                 ("RotateCount", 1, PROP_INT, 0),
-                ("ScaleCount", 0, PROP_INT, 0),
+                ("ScaleCount", 2, PROP_INT, 0),
             ],
         );
 
@@ -2005,6 +2037,10 @@ mod tests {
         assert_eq!(data.character.skeleton.bone_count(), 2);
         assert_eq!(data.character.animations.len(), 1);
         assert_eq!(data.character.animations[0].tracks.len(), 1);
+        assert_eq!(
+            data.character.animations[0].tracks[0].scales,
+            [[1.0; 3], [2.0, 4.0, 3.0]]
+        );
         assert_eq!(
             data.material_slots[0].texture_name.as_deref(),
             Some("TestDiffTex")

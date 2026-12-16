@@ -4,7 +4,9 @@
 //! DCC-interchange alternative; PSK (ActorX) feeds UnrealEd / `ucc` imports
 //! for UE2-UE3 games.
 
+mod anim_resample;
 pub mod ase;
+mod curve_resample;
 pub mod fbx;
 pub mod gltf;
 pub mod png;

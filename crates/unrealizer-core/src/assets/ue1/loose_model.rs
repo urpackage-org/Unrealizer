@@ -1060,6 +1060,7 @@ MESHMAP SETTEXTURE MESHMAP=PWoman NUM=8 TEXTURE=JWoman2
 
         for open in ["DATA_WOM.3D", "ANIV_WOM.3D", "WOMAN.MAC"] {
             let m = load_loose_model(&dir.join(open)).unwrap();
+            assert_eq!(m.mesh.meters_per_uu, crate::ir::METERS_PER_UU_UE1_UE2);
             assert_eq!(m.mesh.name, "Woman", "{open}");
             assert_eq!(m.mesh.morph_targets.len(), 1);
             // NUMFRAMES past the end is clamped to the frames present.

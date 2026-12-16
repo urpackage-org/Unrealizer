@@ -87,6 +87,7 @@ pub fn read_level_with_defaults(
     let model = ObjectRef::from_raw(r.read_compact_index()?);
 
     let mut level = IrLevel {
+        meters_per_uu: crate::ir::meters_per_uu_for_generation(pkg.header.generation),
         name: level_export.object_name.clone(),
         ..Default::default()
     };

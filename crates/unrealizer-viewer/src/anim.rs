@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Skeletal animation playback: sample IR keyframe tracks and CPU-skin the
-//! mesh. Legacy (UE1-3) quaternions follow the same convention as the bind
-//! pose: every bone except the root stores its rotation inverted (see
-//! `scene::legacy_bind_positions` and `export::gltf`).
+//! mesh. Standard IR bind poses and animation tracks use unconjugated local
+//! Hamilton quaternions for every bone.
 
 use eframe::egui;
 use glam::{Mat4, Quat, Vec3};
@@ -17,9 +16,12 @@ struct Track {
     trans_times: Vec<f32>,
     translations: Vec<Vec3>,
     trans_step: bool,
+    scale_times: Vec<f32>,
+    pub scales: Vec<Vec3>,
+    scale_step: bool,
 }
 
-/// Raw track inputs supplied by loaders (separate rotation/translation clocks
+/// Raw track inputs supplied by loaders (separate channel clocks
 /// and optional STEP interpolation flags).
 #[derive(Debug, Clone, Default)]
 pub struct RawTrack {
@@ -29,6 +31,10 @@ pub struct RawTrack {
     pub trans_times: Vec<f32>,
     pub translations: Vec<Vec3>,
     pub trans_step: bool,
+    pub scale_times: Vec<f32>,
+    /// Unitless scale keys in Unreal axis order.
+    pub scales: Vec<Vec3>,
+    pub scale_step: bool,
 }
 
 /// One animation, keys already converted to viewer conventions.
@@ -214,13 +220,8 @@ pub struct Pose {
     pub bones: Vec<Vec3>,
 }
 
-fn legacy_quat(q: [f32; 4], bone: usize) -> Quat {
-    let q = Quat::from_xyzw(q[0], q[1], q[2], q[3]).normalize();
-    if bone == 0 {
-        q
-    } else {
-        q.conjugate()
-    }
+fn ir_quat(q: [f32; 4]) -> Quat {
+    Quat::from_xyzw(q[0], q[1], q[2], q[3]).normalize()
 }
 
 impl Skin {
@@ -243,11 +244,10 @@ impl Skin {
         let bind_local: Vec<(Vec3, Quat, Vec3)> = skeleton
             .bones
             .iter()
-            .enumerate()
-            .map(|(i, b)| {
+            .map(|b| {
                 (
                     Vec3::from(b.bind_translation),
-                    legacy_quat(b.bind_rotation, i),
+                    ir_quat(b.bind_rotation),
                     Vec3::from(b.bind_scale),
                 )
             })
@@ -467,18 +467,30 @@ impl Skin {
                 {
                     continue;
                 }
-                let (t, r) = match layer.anim.tracks.get(i).and_then(|t| t.as_ref()) {
+                let (t, r, s) = match layer.anim.tracks.get(i).and_then(|t| t.as_ref()) {
                     Some(track) => {
-                        let (t, r) = track.sample(layer.time);
-                        (t.unwrap_or(bind.0), r.unwrap_or(bind.1))
+                        let (t, r, s) = track.sample(layer.time);
+                        // glTF joints and inverse binds are evaluated in glTF space.
+                        let s = s.map(|v| {
+                            if self.gltf_space {
+                                Vec3::new(v.x, v.z, v.y)
+                            } else {
+                                v
+                            }
+                        });
+                        (
+                            t.unwrap_or(bind.0),
+                            r.unwrap_or(bind.1),
+                            s.unwrap_or(bind.2),
+                        )
                     }
-                    None => (bind.0, bind.1),
+                    None => *bind,
                 };
                 if w >= 1.0 {
-                    cur.0 = t;
-                    cur.1 = r;
+                    *cur = (t, r, s);
                 } else {
                     cur.0 = cur.0.lerp(t, w);
+                    cur.2 = cur.2.lerp(s, w);
                     let r = if cur.1.dot(r) < 0.0 { -r } else { r };
                     cur.1 = cur.1.slerp(r, w).normalize();
                 }
@@ -583,17 +595,16 @@ impl ViewAnimation {
                 } else {
                     t.times.clone()
                 },
-                rotations: t
-                    .rotations
-                    .iter()
-                    .map(|q| legacy_quat(*q, t.bone))
-                    .collect(),
+                rotations: t.rotations.iter().copied().map(ir_quat).collect(),
                 trans_times: if t.translations.is_empty() {
                     Vec::new()
                 } else {
                     t.times.clone()
                 },
                 translations: t.translations.iter().map(|p| Vec3::from(*p)).collect(),
+                scale_times: t.times[..t.times.len().min(t.scales.len())].to_vec(),
+                scales: t.scales.iter().copied().map(Vec3::from).collect(),
+                scale_step: false,
                 rot_step: false,
                 trans_step: false,
             });
@@ -623,6 +634,9 @@ impl ViewAnimation {
                     if let Some(&last) = rt.trans_times.last() {
                         duration = duration.max(last);
                     }
+                    if let Some(&last) = rt.scale_times.last() {
+                        duration = duration.max(last);
+                    }
                     Track {
                         rot_times: rt.rot_times,
                         rotations: rt.rotations,
@@ -630,6 +644,9 @@ impl ViewAnimation {
                         trans_times: rt.trans_times,
                         translations: rt.translations,
                         trans_step: rt.trans_step,
+                        scale_times: rt.scale_times,
+                        scales: rt.scales,
+                        scale_step: rt.scale_step,
                     }
                 })
             })
@@ -666,17 +683,21 @@ fn sample_span(times: &[f32], time: f32) -> (usize, usize, f32) {
 
 impl Track {
     /// Sample at `time` (linear/slerp or step hold), clamped to the keys.
-    fn sample(&self, time: f32) -> (Option<Vec3>, Option<Quat>) {
+    fn sample(&self, time: f32) -> (Option<Vec3>, Option<Quat>, Option<Vec3>) {
         let pick = |len: usize, i: usize| i.min(len.saturating_sub(1));
-        let t = (!self.translations.is_empty() && !self.trans_times.is_empty()).then(|| {
-            let (a, b, f) = sample_span(&self.trans_times, time);
-            let n = self.translations.len();
-            if self.trans_step {
-                self.translations[pick(n, a)]
-            } else {
-                self.translations[pick(n, a)].lerp(self.translations[pick(n, b)], f)
-            }
-        });
+        let sample_vec = |keys: &[Vec3], times: &[f32], step: bool| {
+            (!keys.is_empty() && !times.is_empty()).then(|| {
+                let (a, b, f) = sample_span(times, time);
+                let start = keys[pick(keys.len(), a)];
+                if step {
+                    start
+                } else {
+                    start.lerp(keys[pick(keys.len(), b)], f)
+                }
+            })
+        };
+        let t = sample_vec(&self.translations, &self.trans_times, self.trans_step);
+        let s = sample_vec(&self.scales, &self.scale_times, self.scale_step);
         let r = (!self.rotations.is_empty() && !self.rot_times.is_empty()).then(|| {
             let (a, b, f) = sample_span(&self.rot_times, time);
             let n = self.rotations.len();
@@ -686,7 +707,7 @@ impl Track {
                 self.rotations[pick(n, a)].slerp(self.rotations[pick(n, b)], f)
             }
         });
-        (t, r)
+        (t, r, s)
     }
 }
 
@@ -998,13 +1019,63 @@ mod tests {
     }
 
     #[test]
+    fn squash_and_stretch_blends_with_bind_scale() {
+        let (mesh, mut sk) = rig();
+        sk.bones[1].bind_scale = [1.0, 2.0, 0.5];
+        let mut seq = IrAnimSequence::new("Squash");
+        let mut track = IrBoneTrack::new(1);
+        track.times = vec![0.0, 1.0];
+        track.scales = vec![[1.0, 2.0, 0.5], [1.0, 1.0, 1.0]];
+        seq.tracks.push(track);
+        let mut idle = seq.clone();
+        idle.tracks[0].scales.clear();
+        let skin = Skin::from_ir(&mesh, &sk, &[seq, idle]).unwrap();
+        let bind = [[0.0, 4.0, 12.0]];
+        let halfway = skin.pose(&skin.animations[0], 0.5, &bind, &[]);
+        assert_eq!(halfway.positions[0], [0.0, 3.0, 13.0]);
+        let layer = |index: usize, weight| AnimLayer {
+            anim: &skin.animations[index],
+            time: 1.0,
+            weight,
+            mask: None,
+        };
+        let (pose, _) = skin.pose_layers(&[layer(0, 1.0), layer(1, 0.5)], &bind, &[]);
+        assert_eq!(pose.positions, halfway.positions);
+    }
+
+    #[test]
+    fn gltf_scale_only_track_respects_axes_and_step_keys() {
+        let anim = ViewAnimation::from_raw_tracks(
+            "Squash".into(),
+            vec![Some(RawTrack {
+                scale_times: vec![0.0, 2.0],
+                scales: vec![Vec3::ONE, Vec3::new(1.0, 2.0, 0.5)],
+                scale_step: true,
+                ..RawTrack::default()
+            })],
+        );
+        assert_eq!(anim.duration, 2.0);
+        let skin = Skin::from_gltf(
+            vec![None],
+            vec![(Vec3::ZERO, Quat::IDENTITY, Vec3::ONE)],
+            vec![Mat4::IDENTITY],
+            vec![vec![(0, 1.0)]],
+            vec![anim],
+        )
+        .unwrap();
+        let bind = [[100.0; 3]];
+        let pose = |time| skin.pose(&skin.animations[0], time, &bind, &[]);
+        assert_eq!(pose(1.0).positions[0], bind[0]);
+        assert_eq!(pose(2.0).positions[0], [100.0, 200.0, 50.0]);
+    }
+
+    #[test]
     fn rotating_the_child_swings_its_vertex() {
         let (mesh, sk) = rig();
         let mut seq = IrAnimSequence::new("Turn");
         let mut t = IrBoneTrack::new(1);
         t.times = vec![0.0, 1.0];
-        // Stored inverted (legacy convention): conjugate of +90° about Z.
-        let q = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2).conjugate();
+        let q = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
         t.rotations = vec![[0.0, 0.0, 0.0, 1.0], [q.x, q.y, q.z, q.w]];
         t.translations = vec![[0.0, 0.0, 10.0]; 2];
         seq.tracks.push(t);
@@ -1092,6 +1163,7 @@ mod tests {
                     trans_times: vec![0.0, 2.0],
                     translations: vec![Vec3::new(0.0, 0.1, 0.0), Vec3::new(0.0, 0.2, 0.0)],
                     trans_step: false,
+                    ..RawTrack::default()
                 }),
             ],
         );
@@ -1142,6 +1214,7 @@ mod tests {
                         trans_times: Vec::new(),
                         translations: Vec::new(),
                         trans_step: true,
+                        ..RawTrack::default()
                     }),
                     None,
                 ],
@@ -1199,6 +1272,7 @@ mod tests {
                             trans_times: Vec::new(),
                             translations: Vec::new(),
                             trans_step: false,
+                            ..RawTrack::default()
                         })],
                     )],
                 )

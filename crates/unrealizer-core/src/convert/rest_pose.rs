@@ -58,17 +58,6 @@ fn q_rotate(q: Quat, v: [f32; 3]) -> [f32; 3] {
     [p[0], p[1], p[2]]
 }
 
-/// IR bone rotations are stored the Unreal way: the root as is, every other
-/// bone conjugated. This gives (and takes back) the plain local rotation.
-fn local_rotation(q: Quat, bone: usize) -> Quat {
-    let q = q_norm(q);
-    if bone == 0 {
-        q
-    } else {
-        q_conj(q)
-    }
-}
-
 /// The nearest of the 24 whole quarter-turn rotations.
 fn snap_quarter_turn(q: Quat) -> Quat {
     let q = q_norm(q);
@@ -135,13 +124,13 @@ pub fn align_rest_pose_to_animations(character: &mut IrCharacter) -> Vec<String>
         if !(i == 0 || bone.parent == 0) || !skinned[i] {
             continue;
         }
-        let bind = local_rotation(bone.bind_rotation, i);
+        let bind = q_norm(bone.bind_rotation);
         let keys: Vec<Quat> = character
             .animations
             .iter()
             .filter_map(|anim| {
                 let track = anim.tracks.iter().find(|t| t.bone == i)?;
-                Some(local_rotation(*track.rotations.first()?, i))
+                Some(q_norm(*track.rotations.first()?))
             })
             .collect();
         let Some(mean) = mean_rotation(&keys) else {
@@ -168,8 +157,8 @@ pub fn align_rest_pose_to_animations(character: &mut IrCharacter) -> Vec<String>
     let mut names = Vec::new();
     for &(i, turn) in &turns {
         let bone = &mut character.skeleton.bones[i];
-        let bind = local_rotation(bone.bind_rotation, i);
-        bone.bind_rotation = local_rotation(q_mul(turn, bind), i);
+        let bind = q_norm(bone.bind_rotation);
+        bone.bind_rotation = q_norm(q_mul(turn, bind));
         bone.bind_translation = q_rotate(turn, bone.bind_translation);
         names.push(bone.name.clone());
     }
@@ -211,11 +200,7 @@ fn global_bind(character: &IrCharacter) -> Vec<[f32; 16]> {
     let bones = &character.skeleton.bones;
     let mut global = vec![IDENTITY; bones.len()];
     for (i, b) in bones.iter().enumerate() {
-        let local = compose(
-            b.bind_translation,
-            local_rotation(b.bind_rotation, i),
-            b.bind_scale,
-        );
+        let local = compose(b.bind_translation, q_norm(b.bind_rotation), b.bind_scale);
         global[i] = match usize::try_from(b.parent) {
             Ok(p) if p < i => mat4_mul(global[p], local),
             _ => local,
@@ -239,8 +224,8 @@ mod tests {
         let mut root = IrBone::new("Root", -1);
         root.bind_rotation = [0.0, 0.0, 0.0, 1.0];
         let mut hips = IrBone::new("Hips", 0);
-        // Stored conjugated: plain local rotation is +90 deg about X.
-        hips.bind_rotation = [-H, 0.0, 0.0, H];
+        // Standard local rotation is +90 deg about X.
+        hips.bind_rotation = [H, 0.0, 0.0, H];
         hips.bind_translation = [0.0, 50.0, 0.0];
         let mut spine = IrBone::new("Spine", 1);
         spine.bind_translation = [0.0, 0.0, 10.0];
@@ -292,13 +277,13 @@ mod tests {
     #[test]
     fn poses_near_bind_or_in_disagreement_change_nothing() {
         // Animations start near the bind rotation.
-        let near = q_norm([-H + 0.1, 0.05, 0.0, H]);
-        let mut c = lying_character(&[[-H, 0.0, 0.0, H], near]);
+        let near = q_norm([H - 0.1, 0.05, 0.0, H]);
+        let mut c = lying_character(&[[H, 0.0, 0.0, H], near]);
         let before = c.clone();
         assert!(align_rest_pose_to_animations(&mut c).is_empty());
         assert_eq!(c, before);
         // Half the animations a quarter turn off, half not: no agreement.
-        let mut c = lying_character(&[[0.0, 0.0, 0.0, 1.0], [-H, 0.0, 0.0, H]]);
+        let mut c = lying_character(&[[0.0, 0.0, 0.0, 1.0], [H, 0.0, 0.0, H]]);
         let before = c.clone();
         assert!(align_rest_pose_to_animations(&mut c).is_empty());
         assert_eq!(c, before);

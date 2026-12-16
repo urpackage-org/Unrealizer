@@ -2573,6 +2573,7 @@ fn initialize_unkeyed_ut3_cloth_bones(character: &mut crate::ir::IrCharacter) ->
                 times,
                 translations: vec![bind_t; frames],
                 rotations: vec![bind_q; frames],
+                scales: Vec::new(),
             });
             added += 1;
         }
@@ -3073,15 +3074,18 @@ mod tests {
                     times: vec![0.0],
                     rotations: vec![Q_IDENTITY],
                     translations: vec![[0.0, 0.0, 30.0]],
+                    scales: Vec::new(),
                 },
                 IrBoneTrack {
                     bone: 2,
                     times: vec![0.0],
                     rotations: vec![Q_IDENTITY],
                     translations: vec![[0.0, 10.0, 0.0]],
+                    scales: Vec::new(),
                 },
             ],
             notifies: vec![],
+            curves: Vec::new(),
         });
         assert_eq!(lock_uc2_foreign_child_translations(&mut ch), 1);
         assert_eq!(ch.animations[0].tracks[0].translations[0], [0.0, 0.0, 30.0]);

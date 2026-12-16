@@ -95,7 +95,7 @@ fn five_engine_precision_port_pilot() {
         .collect();
     let stock_rep = evaluate_precision_port(
         &stock_norm.mesh,
-        SkeletonConvention::LegacyUnreal,
+        SkeletonConvention::Standard,
         &stock_slots,
         None,
     );
@@ -181,12 +181,8 @@ fn five_engine_precision_port_pilot() {
             );
         }
 
-        let bind_rep = evaluate_precision_port(
-            &out.character.mesh,
-            SkeletonConvention::LegacyUnreal,
-            &[],
-            None,
-        );
+        let bind_rep =
+            evaluate_precision_port(&out.character.mesh, SkeletonConvention::Standard, &[], None);
         let out_rig = Rig::new(&out.character.mesh);
         let verify_rep = verify_character_against_stock(
             &out.source_name,
@@ -360,12 +356,8 @@ fn compute_stock_barrel_dir(stock_norm: &IrCharacter) -> [f32; 3] {
     let Some(seq) = idle else {
         return [1.0, 0.0, 0.0];
     };
-    let pose_g = eval_world_frame_transforms(
-        &stock_norm.skeleton,
-        seq,
-        0,
-        SkeletonConvention::LegacyUnreal,
-    );
+    let pose_g =
+        eval_world_frame_transforms(&stock_norm.skeleton, seq, 0, SkeletonConvention::Standard);
     const CANDIDATES: &[&str] = &[
         "Bone_weapon",
         "ut_righthand",
@@ -416,7 +408,7 @@ fn eval_apples_to_apples(
 ) -> EvalPair {
     let prec = evaluate_precision_port(
         &ch.mesh,
-        SkeletonConvention::LegacyUnreal,
+        SkeletonConvention::Standard,
         &ch.animations,
         Some(stock_barrel_dir),
     );

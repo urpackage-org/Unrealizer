@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::error::{ParseError, Result};
 use crate::ir::{IrAnimSequence, IrBoneTrack, IrSkeleton};
-use crate::ut2004_port::pose::{Q, V3};
+use crate::ut2004_port::pose::{qdot, Q, V3};
 
 #[derive(Default, Serialize)]
 pub(super) struct Audit {
@@ -126,20 +126,30 @@ pub(super) fn reparent(skeleton: &mut IrSkeleton, anims: &mut [IrAnimSequence]) 
     // channel always takes the *old* bind value, even on unkeyed thighs.
     for seq in anims {
         let mut tracks: Vec<_> = moved.iter().copied().map(IrBoneTrack::new).collect();
-        for f in 0..seq.num_frames as usize {
+        if !seq.rate.is_finite() || seq.rate <= 0. {
+            seq.rate = IrAnimSequence::new("").rate;
+        }
+        for f in 0..seq.num_frames.max(0) as usize {
             locals.copy_from_slice(&bind);
             for tr in &seq.tracks {
+                let Some(local) = locals.get_mut(tr.bone) else {
+                    continue;
+                };
                 if let Some(q) = tr.rotations.get(f).or_else(|| tr.rotations.last()) {
-                    locals[tr.bone].0 = *q;
+                    local.0 = *q;
                 }
                 if let Some(t) = tr.translations.get(f).or_else(|| tr.translations.last()) {
-                    locals[tr.bone].1 = *t;
+                    local.1 = *t;
                 }
             }
             convert(&mut locals)?;
             for tr in &mut tracks {
                 tr.times.push(f as f32 / seq.rate);
-                tr.rotations.push(locals[tr.bone].0);
+                let mut q = locals[tr.bone].0;
+                if tr.rotations.last().is_some_and(|&prev| qdot(prev, q) < 0.) {
+                    q = q.map(|x| -x);
+                }
+                tr.rotations.push(q);
                 tr.translations.push(locals[tr.bone].1);
             }
         }
@@ -153,4 +163,54 @@ pub(super) fn reparent(skeleton: &mut IrSkeleton, anims: &mut [IrAnimSequence]) 
     }
     *skeleton = indexed;
     Ok(audit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::IrBone;
+
+    fn skeleton() -> IrSkeleton {
+        let mut skeleton = IrSkeleton::new();
+        for (name, parent) in [("Pelvis", -1), ("Spine", 0), ("L Thigh", 1), ("R Thigh", 1)] {
+            skeleton.add_bone(IrBone::new(format!("Bip01 {name}"), parent));
+        }
+        skeleton
+    }
+
+    #[test]
+    fn keeps_each_thigh_in_its_own_hemisphere() {
+        let mut seq = IrAnimSequence::new("flip");
+        seq.num_frames = 3;
+        for (bone, sign) in [(2, 1.), (3, -1.)] {
+            let mut t = IrBoneTrack::new(bone);
+            t.rotations = [sign, -sign, sign].map(|w| [0., 0., 0., w]).into();
+            seq.tracks.push(t);
+        }
+        reparent(&mut skeleton(), std::slice::from_mut(&mut seq)).unwrap();
+        for t in &seq.tracks {
+            assert_eq!(t.rotations[0][3], if t.bone == 2 { 1. } else { -1. });
+            assert!(t.rotations.windows(2).all(|q| qdot(q[0], q[1]) >= 0.));
+        }
+    }
+
+    #[test]
+    fn invalid_track_frame_count_and_rate_are_safe() {
+        let mut seq = IrAnimSequence::new("bad");
+        seq.num_frames = 2;
+        seq.rate = 0.;
+        let mut invalid = IrBoneTrack::new(usize::MAX);
+        invalid.translations.push([1.; 3]);
+        invalid.rotations.push([0., 0., 0., 1.]);
+        seq.tracks.push(invalid);
+        let mut anims = [seq.clone(), seq];
+        anims[1].num_frames = -1;
+        let audit = reparent(&mut skeleton(), &mut anims).unwrap();
+        assert_eq!(audit.frames_checked, 3); // bind plus two valid frames
+        assert_eq!(
+            anims[0].tracks[1].times,
+            [0., 1. / IrAnimSequence::new("").rate]
+        );
+        assert!(anims[1].tracks[1].times.is_empty());
+    }
 }

@@ -382,7 +382,7 @@ enum Command {
         /// Output directory where UT2004 build sources and port_report.json are written
         #[arg(short, long, default_value = "ut2004_port_out")]
         output: PathBuf,
-        /// Bake Unreal II Golem agent actions and write bake_report.json
+        /// Bake Unreal II Golem agent actions and write <Name>.bake_report.json under -o
         #[arg(long, conflicts_with_all = ["precision", "retarget_mode", "export_glb"])]
         golem_bake: bool,
         /// Use the unified UE1-UE5 mathematical precision solver (auto-enabled for `--from ue4|ue5` or `.uasset` files)

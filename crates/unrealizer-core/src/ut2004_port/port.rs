@@ -2104,7 +2104,7 @@ pub(super) fn stage(
 
     if let Some(report) = bake {
         files.insert(
-            PathBuf::from("bake_report.json"),
+            PathBuf::from(format!("{}.bake_report.json", summary.package_name)),
             serde_json::to_vec_pretty(&report)
                 .map_err(|e| crate::error::ParseError::Unsupported(e.to_string()))?,
         );

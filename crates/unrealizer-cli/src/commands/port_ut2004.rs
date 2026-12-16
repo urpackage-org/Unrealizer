@@ -136,7 +136,7 @@ pub fn run(
         .map(unrealizer_core::ut2004_port::voice::VoiceSpec::load)
         .transpose()?;
 
-    let result = if golem_bake {
+    let mut result = if golem_bake {
         unrealizer_core::ut2004_port::golem_bake::port(source, asset, &extra_paths, opts)?
     } else {
         let bundle = match from_lower {
@@ -183,6 +183,16 @@ pub fn run(
         enforce_strict(strict, None, result.summary.verification.as_ref(), true)?;
     }
 
+    // --compile redirects package sources to the install. Keep per-character
+    // bake reports in the requested output directory in both modes.
+    if golem_bake {
+        write_bake_report(
+            output,
+            ut2004_root.as_deref(),
+            &result.summary.package_name,
+            &mut result.files,
+        )?;
+    }
     // Write staged UT2004 package sources (.psk, .psa, .tga, .uc, .upl, port_report.json).
     write_staged_files(stage_root, &result.files)?;
 
@@ -661,6 +671,26 @@ fn resolve_stage_root<'a>(
     }
 }
 
+fn write_bake_report(
+    output: &Path,
+    install: Option<&Path>,
+    name: &str,
+    files: &mut HashMap<PathBuf, Vec<u8>>,
+) -> anyhow::Result<()> {
+    std::fs::create_dir_all(output)?;
+    let root = output.canonicalize()?;
+    if install.map(Path::canonicalize).transpose()?.as_ref() == Some(&root)
+        || unrealizer_core::games::identify(&root) == Some(Game::Ut2004)
+    {
+        anyhow::bail!(
+            "--golem-bake requires an output directory separate from the UT2004 install root"
+        );
+    }
+    let path = PathBuf::from(format!("{name}.bake_report.json"));
+    let bytes = files.remove(&path).context("missing Golem bake report")?;
+    write_staged_files(output, &HashMap::from([(path, bytes)]))
+}
+
 fn write_staged_files(stage_root: &Path, files: &HashMap<PathBuf, Vec<u8>>) -> anyhow::Result<()> {
     std::fs::create_dir_all(stage_root)
         .with_context(|| format!("creating output dir {}", stage_root.display()))?;
@@ -1001,6 +1031,41 @@ fn resolve_ut2004_install_optional(explicit: Option<&Path>) -> anyhow::Result<Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compile_keeps_named_bake_reports_out_of_install() {
+        let tmp = std::env::temp_dir().join(format!("bake-stage-{}", std::process::id()));
+        let install = tmp.join("sandbox");
+        let output = tmp.join("out");
+        std::fs::create_dir_all(&install).unwrap();
+        for name in ["Marine", "Aida"] {
+            let report = format!("{name}.bake_report.json");
+            let mut files = HashMap::from([
+                (PathBuf::from(&report), name.as_bytes().to_vec()),
+                (PathBuf::from("port_report.json"), vec![]),
+            ]);
+            assert!(
+                write_bake_report(&install.join("."), Some(&install), name, &mut files).is_err()
+            );
+            write_bake_report(&output, Some(&install), name, &mut files).unwrap();
+            write_staged_files(&install, &files).unwrap();
+            assert!(!install.join(report).exists());
+        }
+        assert!(install.join("port_report.json").exists());
+        std::fs::create_dir_all(install.join("System")).unwrap();
+        std::fs::write(install.join("System/UT2004.ini"), []).unwrap();
+        let mut files = HashMap::from([(PathBuf::from("Aida.bake_report.json"), vec![])]);
+        assert!(write_bake_report(&install, None, "Aida", &mut files).is_err());
+        assert_eq!(
+            std::fs::read(output.join("Marine.bake_report.json")).unwrap(),
+            b"Marine"
+        );
+        assert_eq!(
+            std::fs::read(output.join("Aida.bake_report.json")).unwrap(),
+            b"Aida"
+        );
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[test]
     fn routing_prefers_explicit_ue1_to_ue3_extensions_over_using_game() {

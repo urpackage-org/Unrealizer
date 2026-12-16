@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Bake fixed xPawn states from the healthy, standing branches of Golem GAL.
-//! The agent supplies the clock and child offset. The animation package's
-//! ApplyBoneFrames links that child to the actual (often differently named) IR clip.
+//! The child supplies the clock and the agent applies its rate and offset. The
+//! ApplyBoneFrames reference links the child to its (often differently named) IR clip.
 
 mod reparent;
 
@@ -27,6 +27,8 @@ pub(super) struct BakeReport {
     agent: String,
     slots: BTreeMap<String, Slot>,
     reparent: reparent::Audit,
+    #[serde(skip)]
+    unresolved: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -34,12 +36,13 @@ struct Slot {
     source_clip: String,
     agent_action: String,
     start_frame: usize,
+    start_frame_exact: f32,
     rate: f32,
     reversed: bool,
     envelope: Option<Envelope>,
     deviation: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<&'static str>,
+    reason: Option<String>,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -84,11 +87,19 @@ impl BakeReport {
                     source_clip: format!("{}.{}", stock.name, src.name),
                     agent_action: "stock".into(),
                     start_frame: 0,
+                    start_frame_exact: 0.,
                     rate: src.rate,
                     reversed: false,
                     envelope: None,
                     deviation: true,
-                    reason: Some("No corresponding Unreal II action"),
+                    reason: Some(
+                        self.unresolved
+                            .remove(&src.name.to_ascii_lowercase())
+                            .map_or_else(
+                                || "No corresponding Unreal II action".into(),
+                                |a| format!("unresolved {a}"),
+                            ),
+                    ),
                 },
             );
             ch.animations.push(fill.seq);
@@ -183,8 +194,10 @@ pub fn port(
         gal: gal_actions(&gal),
         actions,
         clips: BTreeMap::new(),
+        unresolved: BTreeMap::new(),
     };
     baker.build(agent.eq_ignore_ascii_case("MercFemAnimsAgent.gem"))?;
+    let unresolved = baker.unresolved;
     let mut slots = BTreeMap::new();
     for (name, (seq, info)) in baker.clips {
         slots.insert(name, info);
@@ -202,6 +215,7 @@ pub fn port(
             agent,
             slots,
             reparent,
+            unresolved,
         }),
         &opts,
     )
@@ -216,6 +230,7 @@ struct Baker<'a> {
     gal: Vec<GalAction<'a>>,
     actions: Vec<ResolvedScript>,
     clips: BTreeMap<String, Clip>,
+    unresolved: BTreeMap<String, String>,
 }
 
 fn number(item: &ResolvedItem, name: &str, default: f32) -> f32 {
@@ -227,24 +242,71 @@ fn number(item: &ResolvedItem, name: &str, default: f32) -> f32 {
 
 // The reader expands every populated channel to one key per frame. Permute
 // keys directly, including scales, without sampling through a float clock.
-fn playback(seq: &mut IrAnimSequence, start: usize, fps: f32, speed: f32) {
-    seq.rate = fps * speed.abs();
-    fn reorder<T>(keys: &mut [T], start: usize, reverse: bool) {
+fn playback(
+    seq: &mut IrAnimSequence,
+    start: usize,
+    rate: f32,
+    frames: f32,
+    looping: bool,
+) -> Option<()> {
+    let mut n = usize::try_from(seq.num_frames).ok()?;
+    if n == 0 || !(0.001..=100_000.).contains(&rate.abs()) {
+        return None;
+    }
+    // Some cyclic clips store frame zero again at the end. The agent
+    // declares the period without that key. Remove it before changing phase.
+    if looping && n > 1 && frames == (n - 1) as f32 {
+        tracing::debug!(clip = %seq.name, n, frames, "dropping Golem loop endpoint");
+        n -= 1;
+    }
+    let start = if looping { start % n } else { start };
+    if start >= n {
+        return None;
+    }
+    let reverse = rate < 0.;
+    let count = if looping {
+        n
+    } else if reverse {
+        start + 1
+    } else {
+        n - start
+    };
+    fn reorder<T>(keys: &mut Vec<T>, n: usize, start: usize, count: usize, reverse: bool) {
+        keys.truncate(n);
         if !keys.is_empty() {
-            keys.rotate_left(start % keys.len());
+            let phase = start % keys.len();
+            keys.rotate_left(phase);
+            // Anchor the first key at @start in either direction.
             if reverse {
-                keys.reverse();
+                keys[1..].reverse();
             }
+            keys.truncate(count);
         }
     }
     for t in &mut seq.tracks {
-        reorder(&mut t.rotations, start, speed < 0.);
-        reorder(&mut t.translations, start, speed < 0.);
-        reorder(&mut t.scales, start, speed < 0.);
+        reorder(&mut t.rotations, n, start, count, reverse);
+        reorder(&mut t.translations, n, start, count, reverse);
+        reorder(&mut t.scales, n, start, count, reverse);
+        t.times.truncate(count);
         for (i, time) in t.times.iter_mut().enumerate() {
-            *time = i as f32 / seq.rate;
+            *time = i as f32 / rate.abs();
         }
     }
+    seq.notifies.retain_mut(|notify| {
+        let mut frame = notify.time * seq.rate - start as f32;
+        if reverse {
+            frame = -frame;
+        }
+        if looping {
+            frame = frame.rem_euclid(n as f32);
+        }
+        notify.time = frame / rate.abs();
+        (0.0..count as f32).contains(&frame)
+    });
+    seq.notifies.sort_by(|a, b| a.time.total_cmp(&b.time));
+    seq.num_frames = count as i32;
+    seq.rate = rate.abs();
+    Some(())
 }
 
 impl Baker<'_> {
@@ -283,7 +345,7 @@ impl Baker<'_> {
             .find(|s| s.name.eq_ignore_ascii_case(name))
     }
 
-    fn resolve(&self, action: &str, rate: f32) -> Option<Clip> {
+    fn resolve(&self, action: &str, rate: f32, looping: bool) -> Option<Clip> {
         let script = self.script(action)?;
         // Ignore mask and solver children. Follow the active child that
         // actually applies bone frames, or a direct ApplyBoneFrames (Aida).
@@ -322,16 +384,18 @@ impl Baker<'_> {
             .iter()
             .find(|s| s.name.eq_ignore_ascii_case(name))?
             .clone();
-        let start = (offset + number(apply, "StartFrame", 0.)) as usize;
-        let speed = multiplier * number(apply, "RateMultiplier", 1.) * rate;
-        if script.fps <= 0. || !(0.001..=100_000.).contains(&(script.fps * speed.abs())) {
+        let exact = offset + number(apply, "StartFrame", 0.);
+        if !exact.is_finite() || exact < 0. || child.fps <= 0. {
             return None;
         }
-        playback(&mut seq, start, script.fps, speed);
+        let start = exact.round() as usize;
+        let speed = multiplier * number(apply, "RateMultiplier", 1.) * rate;
+        playback(&mut seq, start, child.fps * speed, script.frames, looping)?;
         let info = Slot {
             source_clip: child.name.clone(),
             agent_action: script.name.clone(),
             start_frame: start,
+            start_frame_exact: exact,
             rate: seq.rate,
             reversed: speed < 0.,
             envelope: None,
@@ -344,14 +408,33 @@ impl Baker<'_> {
     fn put(&mut self, slot: &str, (mut seq, mut info): Clip) {
         seq.name = slot.into();
         info.rate = seq.rate;
+        self.unresolved.remove(&slot.to_ascii_lowercase());
         self.clips.insert(slot.into(), (seq, info));
     }
 
+    fn select(&mut self, slot: &str, actions: &[&str], speed: f32) -> Option<Clip> {
+        static LOOPS: std::sync::LazyLock<std::collections::HashSet<String>> =
+            std::sync::LazyLock::new(super::calibrate::default_loop_sequences);
+        let key = slot.to_ascii_lowercase();
+        // Keep the attempted action until put succeeds. A resolved child
+        // can still lack the base pose needed to build a layered slot.
+        for &action in actions {
+            if self.script(action).is_some()
+                || self.gal.iter().any(|g| g.name.eq_ignore_ascii_case(action))
+            {
+                self.unresolved
+                    .entry(key.clone())
+                    .or_insert_with(|| action.into());
+                if let Some(clip) = self.resolve(action, speed, LOOPS.contains(&key)) {
+                    return Some(clip);
+                }
+            }
+        }
+        None
+    }
+
     fn copy(&mut self, slot: &str, actions: &[&str], speed: f32) {
-        if let Some(clip) = actions
-            .iter()
-            .find_map(|action| self.resolve(action, speed))
-        {
+        if let Some(clip) = self.select(slot, actions, speed) {
             self.put(slot, clip);
         }
     }
@@ -370,7 +453,11 @@ impl Baker<'_> {
             "A_D_Walk" if matches!(dir, "Left" | "Rght") => "A_D_WalkFrwd".into(),
             _ => format!("{action}{dir}"),
         };
-        if let Some((mut seq, info)) = self.resolve(&script, self.rate(action)) {
+        if let Some((mut seq, mut info)) = self.select(slot, &[&script], self.rate(action)) {
+            if self.skaarj && action == "A_D_Walk" && matches!(dir, "Left" | "Rght") {
+                info.reason =
+                    Some("Skaarj A_D_Walk explicitly uses A_D_WalkFrwd for both strafes".into());
+            }
             let duration = seq.num_frames as f32 / seq.rate;
             seq.notifies = self
                 .directives(action, "notify")
@@ -440,10 +527,10 @@ impl Baker<'_> {
             );
             self.movement(&format!("Crouch{suffix}"), "A_D_Walk", dir);
             self.copy(&format!("Swim{suffix}"), &["Swim_Fr01_LG"], 1.);
-            self.jump(suffix, dir);
-            self.dodges(suffix, dir, merc_fem);
+            self.jump(suffix, dir)?;
+            self.dodges(suffix, dir, merc_fem)?;
         }
-        self.jump("", "None");
+        self.jump("", "None")?;
         self.copy("Swim_Tread", &["Tread_Fr01_LG", "Tread01_Fr01_LG"], 1.);
         if !self.clips.contains_key("RunF") || !self.clips.contains_key("Idle_Rifle") {
             return Err(ParseError::EmptyAsset(
@@ -481,7 +568,7 @@ impl Baker<'_> {
         Ok(())
     }
 
-    fn jump(&mut self, suffix: &str, dir: &str) {
+    fn jump(&mut self, suffix: &str, dir: &str) -> Result<()> {
         // The Skaarj stock set also calls unsuffixed jump slots.
         if self.skaarj {
             self.copy(
@@ -509,9 +596,10 @@ impl Baker<'_> {
             ],
             self.rate("Event_A_JumpMiddle"),
         );
-        let land = self
-            .resolve(&format!("Land{dir}01_SS"), 1.)
-            .or_else(|| self.resolve("Land_Fr01_LG", 1.));
+        // Directional land scripts carry their own offsets (4 or 5 on
+        // Armor and Skaarj). Only the stationary Land_Fr01_LG starts at 0.
+        let slot = format!("Jump{suffix}_Land");
+        let land = self.select(&slot, &[&format!("Land{dir}01_SS"), "Land_Fr01_LG"], 1.);
         if let (Some((pose, mut info)), Some((base, _))) =
             (land, self.clips.get(&format!("Jump{suffix}_Mid")))
         {
@@ -522,19 +610,26 @@ impl Baker<'_> {
                 blend_out_s: 0.,
             };
             info.envelope = Some(timing);
-            self.put(
-                &format!("Jump{suffix}_Land"),
-                (held_pose(&self.rig, base, &pose, timing), info),
-            );
+            self.put(&slot, (held_pose(&self.rig, base, &pose, timing)?, info));
         }
+        Ok(())
     }
 
-    fn dodges(&mut self, suffix: &str, dir: &str, merc_fem: bool) {
-        let Some((run, _)) = self.clips.get(&format!("Run{suffix}")) else {
-            return;
-        };
-        let Some((pose, mut info)) = self.resolve(&format!("Dodge{dir}_Fr01_LG"), 1.) else {
-            return;
+    fn dodges(&mut self, suffix: &str, dir: &str, merc_fem: bool) -> Result<()> {
+        let action = format!("Dodge{dir}_Fr01_LG");
+        let pose = self.select(&format!("Dodge{suffix}"), &[&action], 1.);
+        let (Some((pose, mut info)), Some((run, _))) =
+            (pose, self.clips.get(&format!("Run{suffix}")))
+        else {
+            if self.script(&action).is_some() {
+                for prefix in ["DoubleJump", "WallDodge"] {
+                    self.unresolved.insert(
+                        format!("{prefix}{suffix}").to_ascii_lowercase(),
+                        action.clone(),
+                    );
+                }
+            }
+            return Ok(());
         };
         info.agent_action = "Event_A_Dodge".into();
         let timing = Envelope {
@@ -544,7 +639,7 @@ impl Baker<'_> {
         };
         let dodge = if pose.num_frames <= 2 {
             info.envelope = Some(timing);
-            held_pose(&self.rig, run, &pose, timing)
+            held_pose(&self.rig, run, &pose, timing)?
         } else {
             pose
         };
@@ -553,8 +648,8 @@ impl Baker<'_> {
             // and backward flips use the older Flip{dir}01 naming.
             let flip = if merc_fem {
                 let roll = if prefix == "WallDodge" { "Roll" } else { "" };
-                self.resolve(&format!("Flip{dir}{roll}_Fr01_LG"), 1.)
-                    .or_else(|| self.resolve(&format!("Flip{dir}01_LG"), 1.))
+                self.resolve(&format!("Flip{dir}{roll}_Fr01_LG"), 1., false)
+                    .or_else(|| self.resolve(&format!("Flip{dir}01_LG"), 1., false))
                     .map(|(seq, mut info)| {
                         info.agent_action = if info.source_clip.contains("Roll") {
                             "Event_A_FlipRoll"
@@ -572,6 +667,7 @@ impl Baker<'_> {
                 flip.unwrap_or_else(|| (dodge.clone(), info.clone())),
             );
         }
+        Ok(())
     }
 
     fn upper_body(&mut self, spine: usize) {
@@ -594,17 +690,10 @@ impl Baker<'_> {
                 let GemValue::String(node) = node else {
                     continue;
                 };
-                let Some((percent, bone)) = node.split_once('%') else {
-                    continue;
-                };
-                let Some((_, part)) = bone.split_once(' ') else {
-                    continue;
-                };
-                if let (Ok(pct), Some(i)) = (
-                    percent.parse::<f32>(),
-                    self.rig.bone(&format!("Bip01 {part}")),
-                ) {
-                    mask[i] = pct / 100.;
+                if let Some((pct, part)) = mask_weight(node) {
+                    if let Some(i) = self.rig.bone(&format!("Bip01 {part}")) {
+                        mask[i] = pct / 100.;
+                    }
                 }
             }
         }
@@ -625,10 +714,12 @@ impl Baker<'_> {
             ("Crouch", "LG", "Crouch"),
         ] {
             for (slot, state) in [("Aimed", "Fire"), ("Burst", "FireRapid")] {
-                let Some((seq, mut info)) = self
-                    .resolve(&format!("U_N_{weapon}_{state}"), 1.)
-                    .or_else(|| self.resolve(&format!("U_N_LG_{state}"), 1.))
-                else {
+                let name = format!("{stance}_{slot}");
+                let Some((seq, mut info)) = self.select(
+                    &name,
+                    &[&format!("U_N_{weapon}_{state}"), &format!("U_N_LG_{state}")],
+                    1.,
+                ) else {
                     continue;
                 };
                 let Some((base, _)) = self.clips.get(idle) else {
@@ -644,60 +735,38 @@ impl Baker<'_> {
                     hold_s: 0.,
                     blend_out_s: 0.,
                 });
-                self.put(
-                    &format!("{stance}_{slot}"),
-                    (clip_from_keys(&seq, &keys, mask.len()), info),
-                );
+                self.put(&name, (clip_from_keys(&seq, &keys, mask.len()), info));
             }
         }
-        let mut keys = Vec::new();
-        let mut switch: Option<Clip> = None;
-        for action in ["U_N_LG_Deactivate", "U_N_LG_Activate"] {
-            if let Some((seq, info)) = self.resolve(action, 1.) {
-                keys.extend(upper_keys(
-                    &self.rig,
-                    &self.clips["Idle_Rifle"].0,
-                    &seq,
-                    &mask,
-                    seq.num_frames,
-                    0.,
-                ));
-                if let Some((_, previous)) = &mut switch {
-                    previous
-                        .agent_action
-                        .push_str(&format!(" + {}", info.agent_action));
-                    if previous.source_clip != info.source_clip {
-                        previous
-                            .source_clip
-                            .push_str(&format!(" + {}", info.source_clip));
-                    }
-                } else {
-                    switch = Some((seq, info));
-                }
-            }
-        }
-        if let Some((seq, info)) = switch {
-            self.put(
-                "Weapon_Switch",
-                (clip_from_keys(&seq, &keys, mask.len()), info),
-            );
+        let parts: Vec<_> = ["U_N_LG_Deactivate", "U_N_LG_Activate"]
+            .into_iter()
+            .filter_map(|action| self.select("Weapon_Switch", &[action], 1.))
+            .collect();
+        if let Some(clip) = weapon_switch(&self.rig, &self.clips["Idle_Rifle"].0, &mask, &parts) {
+            self.put("Weapon_Switch", clip);
         }
     }
 
     fn hits(&mut self, spine: usize) {
         let base = self.rig.locals_at(&self.clips["Idle_Rifle"].0, 0.);
         let global = fk(&self.rig.parents, &base);
-        let parent = self
+        let head = self
             .rig
-            .bone_rot_pawn(&global, self.rig.parents[spine] as usize);
-        let orientation = self.rig.bone_rot_pawn(&global, spine);
-        for (slot, axis) in [
-            ("HitF", [0., -1., 0.]),
-            ("HitB", [0., 1., 0.]),
-            ("HitL", [-1., 0., 0.]),
-            ("HitR", [1., 0., 0.]),
-            ("Hit_Head", [0., 1., 0.]),
+            .bone_any(&["Bip01 Head", "Bip01 Neck", "Bip01 Spine2"])
+            .filter(|&i| (0..i as i32).contains(&self.rig.parents[i]))
+            .unwrap_or(spine);
+        // In pawn space -Y tips an upright (+Z) spine backward (-X).
+        for (slot, bone, axis) in [
+            ("HitF", spine, [0., 1., 0.]),
+            ("HitB", spine, [0., -1., 0.]),
+            ("HitL", spine, [-1., 0., 0.]),
+            ("HitR", spine, [1., 0., 0.]),
+            ("Hit_Head", head, [0.6, -0.8, 0.]),
         ] {
+            let parent = self
+                .rig
+                .bone_rot_pawn(&global, self.rig.parents[bone] as usize);
+            let orientation = self.rig.bone_rot_pawn(&global, bone);
             let mut keys = vec![base.clone(); 10];
             for (i, frame) in keys.iter_mut().enumerate() {
                 let weight = if i < 3 {
@@ -707,16 +776,25 @@ impl Baker<'_> {
                 };
                 let (s, c) = (4_f32.to_radians() * weight).sin_cos();
                 let delta = [axis[0] * s, axis[1] * s, axis[2] * s, c];
-                frame[spine].0 = qmul(qconj(parent), qmul(delta, orientation));
+                frame[bone].0 = qmul(qconj(parent), qmul(delta, orientation));
             }
             let seq = clip_from_keys(&IrAnimSequence::new(slot), &keys, base.len());
             let mut info = self.clips["Idle_Rifle"].1.clone();
             info.agent_action = "U2_HitRagdoll".into();
             info.deviation = true;
-            info.reason = Some("Synthesized Spine1 flinch in place of runtime ragdoll");
+            info.reason = Some(format!(
+                "Synthesized {} flinch in place of runtime ragdoll",
+                self.rig.mesh.skeleton.bones[bone].name
+            ));
             self.put(slot, (seq, info));
         }
     }
+}
+
+fn mask_weight(node: &str) -> Option<(f32, &str)> {
+    let (percent, bone) = node.split_once('%')?;
+    let (_, part) = bone.trim().split_once(char::is_whitespace)?;
+    Some((percent.trim().parse().ok()?, part.trim()))
 }
 
 type Pose = Vec<(Q, V3)>;
@@ -729,6 +807,71 @@ fn mix(a: (Q, V3), b: (Q, V3), w: f32) -> (Q, V3) {
         return b;
     }
     (qslerp(a.0, b.0, w), add(a.1, scale(sub(b.1, a.1), w)))
+}
+
+fn masked_pose(base: &[(Q, V3)], pose: Pose, mask: &[f32], weight: f32) -> Pose {
+    base.iter()
+        .zip(pose)
+        .zip(mask)
+        .map(|((&a, b), &m)| mix(a, b, m * weight))
+        .collect()
+}
+
+fn weapon_switch(
+    rig: &Rig<'_>,
+    idle: &IrAnimSequence,
+    mask: &[f32],
+    parts: &[Clip],
+) -> Option<Clip> {
+    let mut info = parts.first()?.1.clone();
+    let mut template = IrAnimSequence::new("Weapon_Switch");
+    let duration = |seq: &IrAnimSequence| f64::from(seq.num_frames) / f64::from(seq.rate);
+    let total: f64 = parts.iter().map(|(seq, _)| duration(seq)).sum();
+    let higher = parts
+        .iter()
+        .map(|(seq, _)| f64::from(seq.rate))
+        .fold(0., f64::max);
+    // Choose the smallest frame count at or above the faster clock that
+    // puts the join on a key. Bound expansion by the GEM frame limit. If
+    // fractional rates have no such grid, still preserve the total duration.
+    const MAX_FRAMES: usize = 100_000;
+    let minimum = (total * higher - 1e-6).ceil() as usize;
+    if !(1..=MAX_FRAMES).contains(&minimum) {
+        return None;
+    }
+    let split = duration(&parts[0].0) / total;
+    let frames = (minimum..=MAX_FRAMES)
+        .find(|&n| {
+            let join = split * n as f64;
+            (join - join.round()).abs() < 1e-6
+        })
+        .unwrap_or(minimum);
+    let rate = frames as f64 / total;
+    template.rate = rate as f32;
+    let base = rig.locals_at(idle, 0.);
+    let mut keys = Vec::with_capacity(frames);
+    let mut elapsed = 0.;
+    for (i, (seq, part)) in parts.iter().enumerate() {
+        if i > 0 {
+            info.agent_action
+                .push_str(&format!(" + {}", part.agent_action));
+            if info.source_clip != part.source_clip {
+                info.source_clip
+                    .push_str(&format!(" + {}", part.source_clip));
+            }
+        }
+        for mut notify in seq.notifies.iter().cloned() {
+            notify.time += elapsed as f32;
+            template.notifies.push(notify);
+        }
+        let end = elapsed + duration(seq);
+        while keys.len() < (end * rate).round() as usize {
+            let frame = ((keys.len() as f64 / rate - elapsed) * f64::from(seq.rate)) as f32;
+            keys.push(masked_pose(&base, rig.locals_at(seq, frame), mask, 1.));
+        }
+        elapsed = end;
+    }
+    Some((clip_from_keys(&template, &keys, mask.len()), info))
 }
 
 fn upper_keys(
@@ -749,9 +892,7 @@ fn upper_keys(
             } else {
                 1.
             };
-            (0..base.len())
-                .map(|i| mix(base[i], pose[i], mask[i] * weight))
-                .collect()
+            masked_pose(&base, pose, mask, weight)
         })
         .collect()
 }
@@ -761,14 +902,20 @@ fn held_pose(
     base: &IrAnimSequence,
     pose: &IrAnimSequence,
     timing: Envelope,
-) -> IrAnimSequence {
-    let from = rig.locals_at(base, 0.);
-    let to = rig.locals_at(pose, 0.);
-    let frames = |seconds: f32| (seconds * 30.).round() as usize;
+) -> Result<IrAnimSequence> {
+    let template = IrAnimSequence::new("");
+    let frames = |seconds: f32| (seconds * template.rate).round() as usize;
     let enter = frames(timing.blend_in_s);
     let hold = frames(timing.hold_s);
     let exit = frames(timing.blend_out_s);
     let n = enter + hold + exit;
+    if n == 0 {
+        return Err(ParseError::EmptyAsset(
+            "Golem envelope rounds to zero frames".into(),
+        ));
+    }
+    let from = rig.locals_at(base, 0.);
+    let to = rig.locals_at(pose, 0.);
     let keys: Vec<Pose> = (0..n)
         .map(|f| {
             let w = if f < enter {
@@ -781,7 +928,7 @@ fn held_pose(
             from.iter().zip(&to).map(|(&a, &b)| mix(a, b, w)).collect()
         })
         .collect();
-    clip_from_keys(&IrAnimSequence::new(""), &keys, from.len())
+    Ok(clip_from_keys(&template, &keys, from.len()))
 }
 
 #[cfg(test)]
@@ -803,11 +950,273 @@ mod tests {
         seq
     }
 
+    fn direct(name: &str, start: f32) -> ResolvedScript {
+        ResolvedScript {
+            name: name.into(),
+            fps: 30.,
+            frames: 4.,
+            params: BTreeMap::new(),
+            items: vec![ResolvedItem {
+                ability: "ApplyBoneFrames".into(),
+                thread: 0,
+                disabled: false,
+                params: BTreeMap::from([
+                    (
+                        "BoneFrames".into(),
+                        vec![GemValue::ObjectRef {
+                            index: 1,
+                            name: Some("test".into()),
+                        }],
+                    ),
+                    ("StartFrame".into(), vec![GemValue::Float(start)]),
+                ]),
+            }],
+        }
+    }
+
+    fn baker<'a>(
+        mesh: &'a IrSkeletalMesh,
+        source: &'a [IrAnimSequence],
+        actions: Vec<ResolvedScript>,
+    ) -> Baker<'a> {
+        Baker {
+            skaarj: false,
+            rig: Rig::new(mesh),
+            source,
+            gal: vec![],
+            actions,
+            clips: BTreeMap::new(),
+            unresolved: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn child_clock_and_fractional_offsets_survive_resolution() {
+        let mesh = IrSkeletalMesh::new("test");
+        let source = [sample()];
+        let mut outer = direct("outer", 0.);
+        outer.fps = 21.;
+        outer.items[0].ability = "ExecChildScript".into();
+        outer.items[0].params = BTreeMap::from([
+            ("ScriptName".into(), vec![GemValue::String("child".into())]),
+            ("StartFrame".into(), vec![GemValue::Float(1.25)]),
+            ("RateMultiplier".into(), vec![GemValue::Float(0.5)]),
+        ]);
+        let b = baker(&mesh, &source, vec![outer, direct("child", 0.5)]);
+        let (seq, info) = b.resolve("outer", 0.8, true).unwrap();
+        assert_eq!(seq.rate, 12.);
+        assert_eq!(seq.tracks[0].translations[0][0], 2.);
+        let report = serde_json::to_value(info).unwrap();
+        assert_eq!(report["start_frame"], 2);
+        assert_eq!(report["start_frame_exact"], 1.75);
+    }
+
+    #[test]
+    fn loop_endpoint_is_removed_before_rotation_on_every_channel() {
+        let mut seq = sample();
+        let t = &mut seq.tracks[0];
+        t.scales = t.translations.clone();
+        t.rotations.push(t.rotations[0]);
+        t.translations.push(t.translations[0]);
+        t.scales.push(t.scales[0]);
+        t.times.push(4. / seq.rate);
+        seq.num_frames = 5;
+        playback(&mut seq, 3, 30., 4., true).unwrap();
+        let t = &seq.tracks[0];
+        assert_eq!(seq.num_frames, 4);
+        assert_eq!(t.times.len(), 4);
+        assert_eq!(t.rotations.len(), 4);
+        assert_eq!(t.scales, t.translations);
+        assert_eq!(
+            t.translations.iter().map(|p| p[0]).collect::<Vec<_>>(),
+            [3., 0., 1., 2.]
+        );
+    }
+
+    #[test]
+    fn one_shots_trim_and_landing_samples_its_own_start() {
+        let mut mesh = IrSkeletalMesh::new("test");
+        mesh.skeleton.add_bone(IrBone::new("root", -1));
+        let source = [sample()];
+        let mut b = baker(
+            &mesh,
+            &source,
+            vec![
+                direct("JumpStartFrwd01_SS", 1.),
+                direct("JumpFrwd01_FT", 2.),
+                direct("LandFrwd01_SS", 3.),
+                direct("once", 1.),
+            ],
+        );
+        b.jump("F", "Frwd").unwrap();
+        assert_eq!(b.clips["JumpF_Takeoff"].0.num_frames, 3);
+        assert_eq!(b.clips["JumpF_Mid"].0.num_frames, 2);
+        let (land, info) = &b.clips["JumpF_Land"];
+        assert_eq!(info.start_frame, 3);
+        assert_eq!(land.tracks[0].translations[0][0], 2.);
+        assert_eq!(land.tracks[0].translations.last().unwrap()[0], 3.);
+        for slot in ["DeathF", "gesture_point"] {
+            b.copy(slot, &["once"], 1.);
+            let seq = &b.clips[slot].0;
+            assert_eq!(seq.num_frames, 3);
+            assert_eq!(seq.tracks[0].times, [0., 1. / 30., 2. / 30.]);
+            assert_eq!(seq.tracks[0].translations.last().unwrap()[0], 3.);
+        }
+    }
+
+    #[test]
+    fn switch_resamples_both_parts_and_offsets_notifications_in_seconds() {
+        let mut mesh = IrSkeletalMesh::new("test");
+        mesh.skeleton.add_bone(IrBone::new("root", -1));
+        let mut source = [sample(), sample()];
+        source[1].name = "second".into();
+        for (i, seq) in source.iter_mut().enumerate() {
+            seq.notifies.push(IrAnimNotify {
+                time: 1. / seq.rate,
+                function: format!("event{i}"),
+            });
+        }
+        let mut off = direct("U_N_LG_Deactivate", 0.);
+        off.fps = 12.;
+        let mut on = direct("U_N_LG_Activate", 0.);
+        on.fps = 24.;
+        on.items[0].params.get_mut("BoneFrames").unwrap()[0] = GemValue::ObjectRef {
+            index: 2,
+            name: Some("second".into()),
+        };
+        let mut b = baker(&mesh, &source, vec![off, on]);
+        b.copy("Idle_Rifle", &["U_N_LG_Deactivate"], 1.);
+        b.upper_body(0);
+        let (seq, info) = &b.clips["Weapon_Switch"];
+        assert_eq!((seq.rate, seq.num_frames), (24., 12));
+        assert_eq!(info.rate, 24.);
+        let t = &seq.tracks[0];
+        assert_eq!(t.translations[1][0], 0.5);
+        assert_eq!(t.translations[8][0], 0.);
+        assert_eq!(t.translations[9][0], 1.);
+        assert_eq!(seq.notifies.len(), 2);
+        assert_eq!(seq.notifies[0].time, 1. / 12.);
+        assert_eq!(seq.notifies[1].function, "event1");
+        assert_eq!(seq.notifies[1].time, 4. / 12. + 1. / 24.);
+
+        // Neither part is an integral number of keys at the other's rate.
+        b.actions[0].fps = 25.;
+        b.upper_body(0);
+        let seq = &b.clips["Weapon_Switch"].0;
+        assert_eq!((seq.num_frames, seq.rate), (49, 150.));
+        assert_eq!(seq.tracks[0].times[24], 4. / 25.);
+        assert_eq!(seq.tracks[0].translations[24][0], 0.);
+        assert_eq!(seq.notifies[1].time, 4. / 25. + 1. / 24.);
+    }
+
+    #[test]
+    fn zero_frame_envelope_is_rejected() {
+        let mesh = IrSkeletalMesh::new("test");
+        let timing = Envelope {
+            blend_in_s: 0.001,
+            hold_s: 0.,
+            blend_out_s: 0.001,
+        };
+        assert!(held_pose(&Rig::new(&mesh), &sample(), &sample(), timing).is_err());
+    }
+
+    #[test]
+    fn stock_fill_distinguishes_unresolved_from_absent_actions() {
+        let mut ch = IrCharacter::new("subject");
+        ch.skeleton.add_bone(IrBone::new("Bip01 Pelvis", -1));
+        for i in 1..10 {
+            ch.skeleton.add_bone(IrBone::new(format!("bone{i}"), 0));
+        }
+        ch.sync_mesh_skeleton();
+        let mut stock = ch.clone();
+        for name in ["DeathF", "DeathB"] {
+            let mut seq = sample();
+            seq.name = name.into();
+            stock.animations.push(seq);
+        }
+        let mut b = baker(&ch.mesh, &[], vec![direct("broken", 0.)]);
+        b.copy("DeathF", &["absent", "broken"], 1.);
+        b.copy("DeathB", &["absent"], 1.);
+        let mut report = BakeReport {
+            agent: "test".into(),
+            slots: BTreeMap::new(),
+            reparent: reparent::Audit::default(),
+            unresolved: b.unresolved,
+        };
+        report.fill_missing(&mut ch, &stock).unwrap();
+        assert_eq!(
+            report.slots["DeathF"].reason.as_deref(),
+            Some("unresolved broken")
+        );
+        assert_eq!(
+            report.slots["DeathB"].reason.as_deref(),
+            Some("No corresponding Unreal II action")
+        );
+    }
+
+    #[test]
+    fn head_flinch_leaves_spine_alone_and_back_hit_tips_it_backward() {
+        let mut mesh = IrSkeletalMesh::new("test");
+        for (i, name) in ["root", "Bip01 Spine1", "Bip01 Neck", "Bip01 Head"]
+            .iter()
+            .enumerate()
+        {
+            mesh.skeleton.add_bone(IrBone::new(*name, i as i32 - 1));
+        }
+        let source = [sample()];
+        let mut b = baker(&mesh, &source, vec![direct("idle", 0.)]);
+        b.copy("Idle_Rifle", &["idle"], 1.);
+        b.hits(1);
+        let head = b.rig.locals_at(&b.clips["Hit_Head"].0, 3.);
+        let back = b.rig.locals_at(&b.clips["HitB"].0, 3.);
+        assert_eq!(head[1], b.rig.bind_local[1]);
+        assert_ne!(head[3], b.rig.bind_local[3]);
+        assert_ne!(head[3].0, back[1].0);
+        assert_eq!(back[3], b.rig.bind_local[3]);
+        assert!(crate::ut2004_port::pose::qrot(back[1].0, [0., 0., 1.])[0] < 0.);
+    }
+
+    #[test]
+    fn mask_accepts_both_percent_spellings() {
+        for node in ["50% Merc Spine1", "50%Merc Spine1"] {
+            assert_eq!(mask_weight(node), Some((50., "Spine1")));
+        }
+    }
+
+    #[test]
+    fn armor_agent_upper_body_weights_if_installed() {
+        let Some(home) = std::env::home_dir() else {
+            return;
+        };
+        let Some(path) = crate::games::default_steam_roots(&home).into_iter()
+            .map(|root| root.join("steamapps/common/Unreal II The Awakening/Meshes/Characters/Biped/ArmorAnimsAgent.gem"))
+            .find(|p| p.is_file()) else { return };
+        let raw = std::fs::read(path).unwrap();
+        let actions = scripts(&raw).unwrap();
+        let mask = actions
+            .iter()
+            .find(|s| s.name == "X_UpperBodyOnly")
+            .unwrap();
+        let weights: Vec<_> = mask
+            .items
+            .iter()
+            .filter(|i| !i.disabled && i.ability == "NodeActivate")
+            .filter_map(|i| i.params.get("NodeNames"))
+            .flatten()
+            .filter_map(|node| match node {
+                GemValue::String(text) => mask_weight(text),
+                _ => None,
+            })
+            .collect();
+        assert!(weights.contains(&(50., "Spine1")));
+        assert!(weights.contains(&(75., "Spine2")));
+    }
+
     #[test]
     fn rotates_all_keys_at_the_agent_start() {
         let mut seq = sample();
         let before = seq.clone();
-        playback(&mut seq, 3, 30., 1.);
+        playback(&mut seq, 3, 30., 4., true).unwrap();
         for (i, src) in [3, 0, 1, 2].into_iter().enumerate() {
             assert_eq!(seq.tracks[0].translations[i][0], src as f32);
             assert_eq!(seq.tracks[0].rotations[i], before.tracks[0].rotations[src]);
@@ -815,21 +1224,21 @@ mod tests {
     }
 
     #[test]
-    fn rate_uses_the_action_clock_and_retimes_key_seconds() {
+    fn playback_retimes_key_seconds() {
         let mut seq = sample();
-        playback(&mut seq, 0, 21., 0.89);
-        assert!((seq.rate - 18.69).abs() < 1e-5);
-        assert!((seq.tracks[0].times[3] - 3. / 18.69).abs() < 1e-6);
+        playback(&mut seq, 0, 30. * 0.89, 4., true).unwrap();
+        assert!((seq.rate - 26.7).abs() < 1e-5);
+        assert!((seq.tracks[0].times[3] - 3. / 26.7).abs() < 1e-6);
     }
 
     #[test]
     fn negative_multiplier_reverses_keys_with_positive_time() {
         let mut seq = sample();
-        playback(&mut seq, 0, 30., -0.5);
+        playback(&mut seq, 1, -15., 4., true).unwrap();
         assert_eq!(seq.rate, 15.);
         for (i, t) in seq.tracks[0].times.iter().enumerate() {
             assert_eq!(*t, i as f32 / 15.);
-            assert_eq!(seq.tracks[0].translations[i][0], (3 - i) as f32);
+            assert_eq!(seq.tracks[0].translations[i][0], [1., 0., 3., 2.][i]);
         }
     }
 
@@ -851,7 +1260,8 @@ mod tests {
                 hold_s: 0.4,
                 blend_out_s: 0.2,
             },
-        );
+        )
+        .unwrap();
         assert_eq!(dodge.num_frames, 30);
         let t = &dodge.tracks[0];
         for (i, x) in [(0, 0.), (6, 6.), (12, 12.), (23, 12.), (26, 6.), (29, 0.)] {
@@ -867,7 +1277,8 @@ mod tests {
                 hold_s: 0.1,
                 blend_out_s: 0.,
             },
-        );
+        )
+        .unwrap();
         assert_eq!(land.num_frames, 6);
         assert_eq!(land.tracks[0].translations[3..], [[12., 0., 0.]; 3]);
     }

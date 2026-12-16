@@ -382,6 +382,9 @@ enum Command {
         /// Output directory where UT2004 build sources and port_report.json are written
         #[arg(short, long, default_value = "ut2004_port_out")]
         output: PathBuf,
+        /// Bake Unreal II Golem agent actions and write bake_report.json
+        #[arg(long, conflicts_with_all = ["precision", "retarget_mode", "export_glb"])]
+        golem_bake: bool,
         /// Use the unified UE1-UE5 mathematical precision solver (auto-enabled for `--from ue4|ue5` or `.uasset` files)
         #[arg(long)]
         precision: bool,
@@ -762,6 +765,7 @@ fn real_main() -> anyhow::Result<()> {
             anim_pkgs,
             ut2004,
             output,
+            golem_bake,
             precision,
             retarget_mode,
             export_glb,
@@ -783,6 +787,7 @@ fn real_main() -> anyhow::Result<()> {
             &anim_pkgs,
             ut2004.as_deref(),
             &output,
+            golem_bake,
             precision,
             retarget_mode.as_deref(),
             export_glb.as_deref(),

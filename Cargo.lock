@@ -4220,6 +4220,7 @@ dependencies = [
  "color_quant 2.0.0",
  "exr",
  "flate2",
+ "glam",
  "image 0.25.10",
  "lewton",
  "lz4_flex",

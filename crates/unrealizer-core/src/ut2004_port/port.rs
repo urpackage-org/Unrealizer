@@ -423,8 +423,13 @@ const GROUNDED_CLIPS: &[&str] = &[
 
 /// Run the full mathematical calibration, UT2004 file staging, and pre-compile
 /// proof verification on a normalized [`PortSourceBundle`].
-pub fn port_bundle_to_ut2004(
+pub fn port_bundle_to_ut2004(bundle: PortSourceBundle, opts: &PortOptions) -> Result<PortOutput> {
+    stage(bundle, None, opts)
+}
+
+pub(super) fn stage(
     mut bundle: PortSourceBundle,
+    mut bake: Option<super::golem_bake::BakeReport>,
     opts: &PortOptions,
 ) -> Result<PortOutput> {
     let package_name = sanitize_name(&opts.name);
@@ -470,10 +475,12 @@ pub fn port_bundle_to_ut2004(
     // (e.g. UT99 vertex meshes auto-rigged onto a stock UT2004 Biped), the stock
     // animation package is immutable on disk — skip mutating animations in memory
     // so pre-compile verification reflects the true in-game stock animations.
-    let uses_stock_anim_link = bundle.stock_anim_link.is_some();
+    // Baked Golem clips are also final. Only package placement and missing
+    // stock slots may change, never the source motion or attachment bones.
+    let calibrate_motion = bundle.stock_anim_link.is_none() && bake.is_none();
 
     // 2. Enforce quaternion unit length & eliminate antipodal sign flips.
-    let quat_audit = if !uses_stock_anim_link
+    let quat_audit = if calibrate_motion
         && opts.fix_quat_continuity
         && !bundle.closure.character.animations.is_empty()
     {
@@ -496,7 +503,7 @@ pub fn port_bundle_to_ut2004(
 
     // 2b. Auto-align horizontal facing yaw in 90-degree increments against the
     // stock UT2004 archetype so characters from any engine face +X forward.
-    if !uses_stock_anim_link {
+    if calibrate_motion {
         if let Some((_, ref stock_ch)) = stock_match {
             let subj_rig = Rig::new(&bundle.closure.character.mesh);
             let stock_rig = Rig::new(&stock_ch.mesh);
@@ -636,10 +643,18 @@ pub fn port_bundle_to_ut2004(
     )?;
     bundle.closure.character.mesh.legacy_placement = Some(scale_floor.placement());
 
+    if let Some(report) = &mut bake {
+        if let Some((_, stock)) = &stock_match {
+            report.fill_missing(&mut bundle.closure.character, stock)?;
+        } else {
+            notes.push("No UT2004 baseline available for missing Golem slots".into());
+        }
+    }
+
     // 4. Floor grounded locomotion/idle sequences so feet never float or sink.
     let mut grounded_clips_shifted = 0usize;
     let mut max_clip_floor_shift_uu = 0.0f32;
-    if !uses_stock_anim_link
+    if calibrate_motion
         && opts.floor_grounded_clips
         && !bundle.closure.character.animations.is_empty()
     {
@@ -661,7 +676,7 @@ pub fn port_bundle_to_ut2004(
 
     // 5. Align Bone_weapon basis on Biped-family rigs against stock reference.
     let mut weapon_basis = None;
-    if !uses_stock_anim_link && opts.align_weapon_basis {
+    if calibrate_motion && opts.align_weapon_basis {
         if let Some((_, ref stock_ch)) = stock_match {
             let subj_rig = Rig::new(&bundle.closure.character.mesh);
             let stock_rig = Rig::new(&stock_ch.mesh);
@@ -700,7 +715,7 @@ pub fn port_bundle_to_ut2004(
 
     // 5b. Smooth noisy upper-body mocap tracks (enabled automatically for
     // Unreal II Golem sets or explicitly via `opts.smooth_upper_body`).
-    if !uses_stock_anim_link
+    if calibrate_motion
         // Not automatic for Unreal II any more: the Blender audit showed the
         // smoothing softened every Unreal II clip (arms up to 37 degrees off
         // the original); without it all clips match Unreal II exactly.
@@ -731,8 +746,8 @@ pub fn port_bundle_to_ut2004(
     let mut unfit: Vec<(String, String)> = Vec::new();
     // Movement loops that ended up being stock's clip on this skeleton.
     let mut stock_loops: Vec<String> = Vec::new();
-    let replace_unfit = !uses_stock_anim_link
-        && matches!(bundle.game, SourceGame::Unreal2 | SourceGame::Ue2Generic);
+    let replace_unfit =
+        calibrate_motion && matches!(bundle.game, SourceGame::Unreal2 | SourceGame::Ue2Generic);
     // Unreal II keeps every one of its own clips (owner 2026-12-12: "original
     // from unreal 2 for this pack", tweak later): the fit tests below still
     // turn stances and strafing chests round, but nothing gives way to stock.
@@ -776,7 +791,7 @@ pub fn port_bundle_to_ut2004(
 
     // 5c. Match locomotion gait rates to UT2004 pawn speeds (440 run / 176 walk)
     // and populate real footstep notifies on locomotion cycles.
-    if !uses_stock_anim_link
+    if calibrate_motion
         && !bundle.closure.character.animations.is_empty()
         && (opts.match_gait_rate || opts.detect_footsteps)
     {
@@ -823,7 +838,7 @@ pub fn port_bundle_to_ut2004(
 
     // 5c2. Fill missing stock core slots (turns, aim/burst, wall dodges, double
     // jumps, weapon switch, hit reactions) from the character's own clips.
-    if !uses_stock_anim_link {
+    if calibrate_motion {
         let added = fill_core_slots(&mut bundle.closure.character, false);
         if !added.is_empty() {
             notes.push(format!(
@@ -842,7 +857,7 @@ pub fn port_bundle_to_ut2004(
 
     // 5c3. Moves the source game has no clip for at all (UC2 has no swimming):
     // stock UT2004's clip moved onto the character's skeleton, pose for pose.
-    if !uses_stock_anim_link {
+    if calibrate_motion {
         if let Some((_, ref stock_ch)) = stock_match {
             let find = |anims: &[crate::ir::IrAnimSequence], n: &str| {
                 anims
@@ -1197,7 +1212,7 @@ pub fn port_bundle_to_ut2004(
 
     // 5d. Synthesize two-bone IK seated Vehicle_Driving pose from stock UT2004
     // when missing or when an unseated placeholder fails the vehicle check.
-    if !uses_stock_anim_link && opts.synthesize_vehicle_seat && !own_shape_seat {
+    if calibrate_motion && opts.synthesize_vehicle_seat && !own_shape_seat {
         if let Some((_, ref stock_ch)) = stock_match {
             if let Some(stock_veh) = stock_ch
                 .animations
@@ -1263,7 +1278,7 @@ pub fn port_bundle_to_ut2004(
 
     // 5d1. Seat pose: hands, knees and feet of Vehicle_Driving land where
     // stock's are (pelvis-relative, scaled by Idle_Rest height), frame by frame.
-    if !uses_stock_anim_link && opts.synthesize_vehicle_seat && !own_shape_seat {
+    if calibrate_motion && opts.synthesize_vehicle_seat && !own_shape_seat {
         if let Some((_, ref stock_ch)) = stock_match {
             if let Some(stock_seq) = stock_ch
                 .animations
@@ -1306,7 +1321,7 @@ pub fn port_bundle_to_ut2004(
 
     // 5d2. Seat height: whatever its source, Vehicle_Driving puts the pelvis at
     // stock's seated height above the floor so the driver sits on the seat.
-    if !uses_stock_anim_link && opts.synthesize_vehicle_seat && !own_shape_seat {
+    if calibrate_motion && opts.synthesize_vehicle_seat && !own_shape_seat {
         if let Some((_, ref stock_ch)) = stock_match {
             if let Some(stock_seq) = stock_ch
                 .animations
@@ -1364,7 +1379,7 @@ pub fn port_bundle_to_ut2004(
     // 5e. Weapon-hold clips: put both hands where stock holds them, frame by
     // frame (gun hand from the pelvis, support hand from the gun hand, scaled
     // by body height), keeping the rest of the body's motion.
-    if !uses_stock_anim_link && opts.align_weapon_hold {
+    if calibrate_motion && opts.align_weapon_hold {
         if let Some((_, ref stock_ch)) = stock_match {
             let mesh_snap = bundle.closure.character.mesh.clone();
             let subj_rig = Rig::new(&mesh_snap);
@@ -1525,7 +1540,7 @@ pub fn port_bundle_to_ut2004(
     // 5e2. Footing: idle, walk, run and turn clips keep their lowest point
     // where stock's is at the same moment of the clip (before timing, so the
     // planted-foot speed below sees the final footing).
-    if !uses_stock_anim_link && opts.floor_grounded_clips {
+    if calibrate_motion && opts.floor_grounded_clips {
         if let Some((_, ref stock_ch)) = stock_match {
             let mesh_snap = bundle.closure.character.mesh.clone();
             let subj_rig = Rig::new(&mesh_snap);
@@ -1561,7 +1576,7 @@ pub fn port_bundle_to_ut2004(
 
     // Ensure every retargeted and IK-solved clip also satisfies antipodal
     // continuity and single-frame spike healing before timing/socket stages.
-    if !uses_stock_anim_link
+    if calibrate_motion
         && opts.fix_quat_continuity
         && !bundle.closure.character.animations.is_empty()
     {
@@ -1571,7 +1586,7 @@ pub fn port_bundle_to_ut2004(
 
     // 5f. Stock timing parity: locomotion loops get stock planted-foot speed,
     // gameplay one-shots get stock length (pose of every frame unchanged).
-    if !uses_stock_anim_link && opts.match_gait_rate {
+    if calibrate_motion && opts.match_gait_rate {
         if let Some((_, ref stock_ch)) = stock_match {
             let mesh_snap = bundle.closure.character.mesh.clone();
             let subj_rig = Rig::new(&mesh_snap);
@@ -1716,7 +1731,7 @@ pub fn port_bundle_to_ut2004(
     // 5g. Gameplay attach points: every tag UT2004 script asks for
     // (`righthand` for the third-person gun, `head` for headshots, gib and
     // blood spots) on a helper bone matching stock's frame.
-    if !uses_stock_anim_link {
+    if calibrate_motion {
         if let Some((_, ref stock_ch)) = stock_match {
             let stock_mesh = stock_ch.mesh.clone();
             let stock_rig = Rig::new(&stock_mesh);
@@ -2087,6 +2102,13 @@ pub fn port_bundle_to_ut2004(
         files.insert(PathBuf::from("port_report.json"), json_bytes);
     }
 
+    if let Some(report) = bake {
+        files.insert(
+            PathBuf::from("bake_report.json"),
+            serde_json::to_vec_pretty(&report)
+                .map_err(|e| crate::error::ParseError::Unsupported(e.to_string()))?,
+        );
+    }
     Ok(PortOutput {
         summary,
         files,

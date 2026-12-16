@@ -834,6 +834,15 @@ pub fn load_unreal2_source(
     asset_name: Option<&str>,
     extra_paths: &[std::path::PathBuf],
 ) -> Result<PortSourceBundle> {
+    load_golem_source(source_path, asset_name, extra_paths, true)
+}
+
+pub(super) fn load_golem_source(
+    source_path: &Path,
+    asset_name: Option<&str>,
+    extra_paths: &[std::path::PathBuf],
+    alias_slots: bool,
+) -> Result<PortSourceBundle> {
     let data = std::fs::read(source_path)?;
     // `Blueprint#Face` picks which of the blueprint's interchangeable heads
     // to wear (`MercJapMedium_HeadDefault#CaucasianBeard`); the first otherwise.
@@ -1002,11 +1011,13 @@ pub fn load_unreal2_source(
     }
 
     // Alias U2 LG (Large/rifle) & story animations onto UT2004 core slots.
-    let aliased = alias_unreal2_ut2004_slots(&mut closure.character.animations);
-    if aliased > 0 {
-        notes.push(format!(
-            "mapped {aliased} UT2004 core animation slot(s) from Unreal II clips (LG stance preferred)"
-        ));
+    if alias_slots {
+        let aliased = alias_unreal2_ut2004_slots(&mut closure.character.animations);
+        if aliased > 0 {
+            notes.push(format!(
+                "mapped {aliased} UT2004 core animation slot(s) from Unreal II clips (LG stance preferred)"
+            ));
+        }
     }
 
     // Unreal II draws some armour parts as see-through energy (the heavy

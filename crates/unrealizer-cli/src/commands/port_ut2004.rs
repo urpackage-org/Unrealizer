@@ -64,6 +64,7 @@ pub fn run(
     anim_pkgs: &[PathBuf],
     ut2004: Option<&Path>,
     output: &Path,
+    golem_bake: bool,
     precision: bool,
     retarget_mode: Option<&str>,
     export_glb: Option<&Path>,
@@ -92,6 +93,14 @@ pub fn run(
         super::ue45::using_game(),
     );
 
+    if golem_bake
+        && (use_precision
+            || !matches!(from_lower, None | Some("auto" | "unreal2" | "u2"))
+            || source_ext_lower(source) != "gem")
+    {
+        anyhow::bail!("--golem-bake requires an Unreal II .gem source");
+    }
+
     if use_precision {
         return run_precision(
             source,
@@ -116,35 +125,7 @@ pub fn run(
         );
     }
 
-    let bundle = match from_lower {
-        Some("ut99") | Some("ue1") => {
-            load_ut99_source(source, asset, &extra_paths, ut2004_root.as_deref())?
-        }
-        Some("uc1") => load_uc1_source(source, package_in_umod, asset, &extra_paths)?,
-        Some("uc2") => load_uc2_source(source, asset, head, no_auto_head, &extra_paths)?,
-        Some("unreal2") | Some("u2") => load_unreal2_source(source, asset, &extra_paths)?,
-        Some("ut3") => load_ut3_source_with_head(source, asset, head, &extra_paths)?,
-        None | Some("auto") => load_port_source(
-            source,
-            package_in_umod,
-            asset,
-            head,
-            no_auto_head,
-            &extra_paths,
-            ut2004_root.as_deref(),
-        )?,
-        Some(other) => {
-            anyhow::bail!(
-                "unsupported --from `{other}` (supported: auto, ut99/ue1, uc1, uc2, unreal2/u2, ut3, ue4, ue5)"
-            )
-        }
-    };
-
-    let char_name = name
-        .map(String::from)
-        .unwrap_or_else(|| bundle.closure.character.name.clone());
-
-    let mut opts = PortOptions::new(char_name);
+    let mut opts = PortOptions::new(name.unwrap_or_default());
     opts.ut2004_root = ut2004_root.clone();
     opts.align_weapon_hold = !keep_source_grip;
     opts.keep_source_clips = keep_source_clips;
@@ -155,7 +136,38 @@ pub fn run(
         .map(unrealizer_core::ut2004_port::voice::VoiceSpec::load)
         .transpose()?;
 
-    let result = port_bundle_to_ut2004(bundle, &opts)?;
+    let result = if golem_bake {
+        unrealizer_core::ut2004_port::golem_bake::port(source, asset, &extra_paths, opts)?
+    } else {
+        let bundle = match from_lower {
+            Some("ut99") | Some("ue1") => {
+                load_ut99_source(source, asset, &extra_paths, ut2004_root.as_deref())?
+            }
+            Some("uc1") => load_uc1_source(source, package_in_umod, asset, &extra_paths)?,
+            Some("uc2") => load_uc2_source(source, asset, head, no_auto_head, &extra_paths)?,
+            Some("unreal2") | Some("u2") => load_unreal2_source(source, asset, &extra_paths)?,
+            Some("ut3") => load_ut3_source_with_head(source, asset, head, &extra_paths)?,
+            None | Some("auto") => load_port_source(
+                source,
+                package_in_umod,
+                asset,
+                head,
+                no_auto_head,
+                &extra_paths,
+                ut2004_root.as_deref(),
+            )?,
+            Some(other) => {
+                anyhow::bail!(
+                    "unsupported --from `{other}` (supported: auto, ut99/ue1, uc1, uc2, unreal2/u2, ut3, ue4, ue5)"
+                )
+            }
+        };
+
+        if name.is_none() {
+            opts.name = bundle.closure.character.name.clone();
+        }
+        port_bundle_to_ut2004(bundle, &opts)?
+    };
 
     // When `--compile --strict` is set, validate pre-compile gates BEFORE touching
     // the live UT2004 install directory or invoking `ucc make`.

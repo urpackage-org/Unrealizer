@@ -2254,7 +2254,11 @@ pub fn retarget_stock_clip(
 
 /// One clip from per-frame local keys, on `stock_seq`'s frames, rate and
 /// notifies (same frames as stock, so its footstep and sound events fit).
-fn clip_from_keys(stock_seq: &IrAnimSequence, keys: &[Vec<(Q, V3)>], nb: usize) -> IrAnimSequence {
+pub(super) fn clip_from_keys(
+    stock_seq: &IrAnimSequence,
+    keys: &[Vec<(Q, V3)>],
+    nb: usize,
+) -> IrAnimSequence {
     let n = keys.len();
     let rate = stock_seq.rate.max(0.001);
     let mut seq = IrAnimSequence::new(stock_seq.name.clone());
@@ -2329,12 +2333,10 @@ pub fn retarget_stock_clip_delta(
     delta_retarget(
         subject_rig,
         subject_base,
-        subj_h,
         stock_rig,
         stock_base,
         stock_seq,
-        stock_h,
-        false,
+        DeltaMode::Full((subj_h / stock_h.max(1.0)).clamp(0.25, 4.0)),
     )
 }
 
@@ -2346,21 +2348,19 @@ pub fn retarget_stock_clip_delta(
 pub fn retarget_stock_limbs_delta(
     subject_rig: &Rig<'_>,
     subject_base: Option<&IrAnimSequence>,
-    subj_h: f32,
+    _subj_h: f32,
     stock_rig: &Rig<'_>,
     stock_base: Option<&IrAnimSequence>,
     stock_seq: &IrAnimSequence,
-    stock_h: f32,
+    _stock_h: f32,
 ) -> Option<RetargetedClip> {
     delta_retarget(
         subject_rig,
         subject_base,
-        subj_h,
         stock_rig,
         stock_base,
         stock_seq,
-        stock_h,
-        true,
+        DeltaMode::Limbs,
     )
 }
 
@@ -2399,17 +2399,23 @@ fn standing_turn_deg(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn delta_retarget(
+#[derive(PartialEq)]
+pub(super) enum DeltaMode {
+    Full(f32),
+    Limbs,
+    /// Copy stock motion relative to the standing pose, without posture corrections.
+    MissingSlot,
+}
+
+pub(super) fn delta_retarget(
     subject_rig: &Rig<'_>,
     subject_base: Option<&IrAnimSequence>,
-    subj_h: f32,
     stock_rig: &Rig<'_>,
     stock_base: Option<&IrAnimSequence>,
     stock_seq: &IrAnimSequence,
-    stock_h: f32,
-    limbs_only: bool,
+    mode: DeltaMode,
 ) -> Option<RetargetedClip> {
+    let limbs_only = mode == DeltaMode::Limbs;
     let sp = find_joint(subject_rig, "pelvis")?;
     let rp = find_joint(stock_rig, "pelvis")?;
     let mut pairs = shared_bones(subject_rig, stock_rig);
@@ -2433,7 +2439,11 @@ fn delta_retarget(
         d
     };
     pairs.sort_by_key(|&(i, _)| depth(i as i32));
-    let ratio = if limbs_only { 0.0 } else { 1.0 } * (subj_h / stock_h.max(1.0)).clamp(0.25, 4.0);
+    let ratio = match mode {
+        DeltaMode::MissingSlot => 1.0, // already calibrated to the same pawn height
+        DeltaMode::Limbs => 0.0,
+        DeltaMode::Full(ratio) => ratio,
+    };
     let s_locals0 = match subject_base {
         Some(s) => subject_rig.locals_at(s, 0.0),
         None => subject_rig.bind_local.clone(),
@@ -2446,7 +2456,7 @@ fn delta_retarget(
     // stand turned left) would carry its own turn into every clip, so the
     // standing pose is first turned to face like stock's: hips and legs by
     // the hip line's difference, the rest by the shoulder line's.
-    let (turn_hips, turn_top) = if limbs_only {
+    let (turn_hips, turn_top) = if !matches!(mode, DeltaMode::Full(_)) {
         (0.0, 0.0)
     } else {
         (

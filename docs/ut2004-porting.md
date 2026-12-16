@@ -51,6 +51,21 @@ unrealizer port-ut2004 "<U2>/Meshes/Characters/MarineLight/MarineLightBody.gem" 
 
 Unreal II ports rename `Merc *` / `MercHeavy *` / `Skaarj *` / story (`Aida*`, `NeBan*`) bones onto `Bip01 *` / `Bone_weapon`, resolve attached heads through `AttachBlueprint` and shared `CommonBlueprint` entries, move `OpacityFallback` energy-field triangles onto `DXT=5 ALPHA=1` alpha-blended textures, prefer rifle (`LG`) stance clips over pistol (`SM`) clips, keep Unreal II's own movement clips (`--keep-source-clips`, on by default for Unreal II) with upright upper body, turned stances, side-on rifle chest twist, and strafing chests turned back toward the aim (with upper-body smoothing opt-in only), match locomotion playback rates to UT2004 speeds, detect real footstep notifies, and synthesize a seated `Vehicle_Driving` pose.
 
+#### Opt in to Golem agent timing
+
+```sh
+unrealizer port-ut2004 "<U2>/Meshes/Characters/MarineMedium/MarineMediumBody.gem" \
+  --from unreal2 --golem-bake --ut2004 "<UT2004>" -o ./out/MarineMedium
+```
+
+The bake reads the embedded agent (Aida) or follows the body's script imports to Armor, HeavyArmor, MercFem or Skaarj under `Characters/Biped`. For loose files, pass the matching `*Anims.gem` through `--anim-pkg` and keep its `*AnimsAgent.gem` beside it. The command stages the files under `-o`. Omit `--golem-bake` for the usual calibrated port.
+
+Each UT2004 slot represents one fixed state. For example, MarineMedium's `RunF` starts at frame 5 of `RunFrwd02_SS` and runs at 21 × 0.89 = 18.69 fps. The bake uses the agent's movement sound times for UT2004 footsteps. It uses duck walks for crouch movement, the normal landing branch and the first standing aim variant. It preserves MercFem's authored flips and rolls. The firing layer starts from the matching idle pose and uses the agent's upper-body mask.
+
+The port keeps the original clips, moves the thighs from Spine to Pelvis and checks every bone at bind and every keyframe. A change of 0.0001 UU or 0.01 degrees fails the bake. Mesh placement handles facing, scale and floor height. The bake skips grip and seat IK, posture corrections, gait retiming and helper bones. The ordinary stock comparison in `port_report.json` can therefore flag grip, seat and foot speed differences.
+
+`bake_report.json` records the agent, per-slot source, action, start frame, playback rate in fps, reversal, envelope in seconds, deviations and maximum reparent errors. Synthesized Spine1 flinches and slots filled from the UT2004 baseline are marked as deviations. Without a stock baseline, unfilled slots stay absent. The bake does not simulate dynamic aiming, random choices or the full GAL state machine.
+
 ### Unreal Tournament 3 (`.upk` / `.xxx` + external `AnimSet` `.upk`)
 
 ```sh

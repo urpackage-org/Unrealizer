@@ -9,6 +9,9 @@ contact_links:
   - name: Share a character or weapon recipe
     url: https://github.com/urpackage-org/Unrealizer/discussions
     about: Post .recipe.json mixes, screenshots and custom builds in Discussions.
+  - name: Chat and quick help on Discord
+    url: https://discord.gg/uz86aNuJX6
+    about: Ask in #unrealizer-help on the urPackage Discord. Bugs still go in a bug report here.
   - name: Bug in a urPackage character pack (not Unrealizer)
     url: https://github.com/urpackage-org/mod-packs-issues/issues/new/choose
     about: UT2004 and UT3 character pack bugs go to the mod pack tracker. Known issues are listed at urpackage.net/known-issues.html.

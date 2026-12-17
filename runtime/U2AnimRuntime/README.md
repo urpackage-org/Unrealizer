@@ -1,5 +1,7 @@
 # U2AnimRuntime
 
+> **Status (2026-12-16): experimental.** It compiles and binds, but the owner review found the result still is not 1:1 with original Unreal II (gun grip wrong, Skaarj twist off, blends not checked on screen). See `docs/findings.md`, section "Golem round 5 outcome".
+
 Optional UnrealScript animation layers for Unreal II characters ported to UT2004 3369/3374. The runtime needs a generated rules class for each supported mesh. **The four source classes alone register no characters.** The [generator contract and example](SPEC.md) describe the required class names, slots, timings and bone axes.
 
 ## Build and enable

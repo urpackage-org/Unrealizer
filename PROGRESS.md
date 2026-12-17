@@ -8,6 +8,8 @@ Current status of the ICM development stages. Every push and PR runs
 
 ## Unreal II Golem bake and runtime data (2026-12-16)
 
+**Status: OPEN, 1:1 parity NOT achieved (owner review 2026-12-16 17:28).** In live UT2004 films (round 5), the bake plus U2AnimRuntime characters still don't look like original Unreal II. The gun hangs one-handed at the hip while the arms hold U2's two-hand rifle pose. Skaarj leg twist is off. Runtime blends haven't been checked visually. The serialized-PSA parity numbers below only prove the bake copied the clips. They don't prove on-screen parity, and a Claude review found the gate can pass vacuously. Unapplied Codex results: review fixes `al-cx-1797470507-0538633d` and U2 weapon-attach research `al-cx-1797470770-9d915bda`. Resume plan: the pack's `docs/handoffs/2026-12-16.md`.
+
 - [Golem bake](docs/ut2004-porting.md#opt-in-to-golem-agent-timing) reads the exported PSA back against the agent-driven source. MarineMedium, SkaarjLight and Aida with MercFem passed 298 measured slots. All seven ordinary MarineMedium output files matched the flag-off baseline.
 - The [runtime build](runtime/U2AnimRuntime/README.md) emits one mesh subclass per port. Linux 3374 UCC built all three character packages and the shared mutator. The headless DM-Rankin test verified cache discovery, driver binding, idles and rifle bursts. Skaarj lateral runs clear the upper channel. Leg twist and visual parity remain unverified.
 

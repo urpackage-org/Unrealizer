@@ -109,6 +109,13 @@ jobs:
         shell: bash
         run: target/${{ matrix.target }}/release/unrealizer --help
 
+      - name: Check downloads carry the license files
+        shell: bash
+        run: |
+          shopt -s nullglob
+          PY=$(command -v python3 || command -v python)
+          "$PY" scripts/check_release_bundle.py dist/*.tar.gz dist/*.zip
+
       - uses: actions/upload-artifact@v7
         with:
           name: unrealizer-${{ matrix.target }}

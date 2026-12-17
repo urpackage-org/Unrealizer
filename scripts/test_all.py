@@ -660,6 +660,30 @@ def step_recipes(c: Ctx) -> Result:
     return Result("fail" if failures else "pass", summary, failures, notes=missing)
 
 
+@step("features", "local", lambda c: [cli_inputs(c), hash_sources(["scripts/feature_check.py", "docs/recipes"]),
+                                      {g: hash_tree_meta(p) for g, p in sorted(c.games().items())}])
+def step_features(c: Ctx) -> Result:
+    """Every CLI command and MCP tool once, on assets picked from each installed game."""
+    cli = c.cli()
+    if not cli:
+        return Result("fail", "CLI did not build", ["build"])
+    out = c.work / "features"
+    games = ",".join(f"{g}={p}" for g, p in sorted(c.games().items()))
+    code = run([sys.executable, str(ROOT / "scripts" / "feature_check.py"), "--cli", str(cli), "--out", str(out),
+                "--games", games or "none="], c.logf("features"), timeout=4 * 3600)
+    try:
+        rows = json.loads((out / "features.json").read_text())["rows"]
+    except (OSError, ValueError, KeyError):
+        return Result("fail", "feature check wrote no report", ["feature_check"], notes=[tail(c.logf("features"))])
+    for gltf in sorted(out.rglob("*.gltf")):
+        c.artifacts.setdefault("gltf", []).append(gltf)
+    counts = {s: sum(r["status"] == s for r in rows) for s in ("pass", "fail", "skip")}
+    failures = [f"{r['feature']} ({r['game']}): {r['detail']}" for r in rows if r["status"] == "fail"]
+    return Result("fail" if failures or code not in (0, 1) else "pass",
+                  f"{counts['pass']} pass, {counts['fail']} fail, {counts['skip']} skipped", failures, counts,
+                  notes=[f"report: {out / 'FEATURES.md'}"])
+
+
 NEEDS_EXTRA = re.compile(r"this recipe needs (\S+, which is not in your .*)")
 
 

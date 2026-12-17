@@ -421,6 +421,10 @@ enum Command {
         /// Keep every source movement clip (run, walk, dodge...) sped up to UT2004's pace, even where stock's would fit better (always on for Unreal II)
         #[arg(long)]
         keep_source_clips: bool,
+        /// UT99 PC characters (Soldier, SGirl, Commando, FCommando, Boss, Skaarj): play Epic's
+        /// PS2 animations instead of the PC ones. They are different moves; the default keeps the PC animation
+        #[arg(long)]
+        ps2_clips: bool,
         /// Give the port its own voice (taunts, orders, pain, death, jumps) from a voice spec JSON
         /// (`scripts/port_voice_spec.py` writes one per source character)
         #[arg(long)]
@@ -805,6 +809,7 @@ fn real_main() -> anyhow::Result<()> {
             strict,
             keep_source_grip,
             keep_source_clips,
+            ps2_clips,
             voice,
         } => commands::port_ut2004::run(
             &source,
@@ -826,6 +831,7 @@ fn real_main() -> anyhow::Result<()> {
             strict,
             keep_source_grip,
             keep_source_clips,
+            ps2_clips,
             voice.as_deref(),
             cli.json,
         ),

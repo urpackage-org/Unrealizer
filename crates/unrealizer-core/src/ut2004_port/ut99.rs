@@ -45,6 +45,22 @@ pub fn load_ut99_source(
     extra_paths: &[PathBuf],
     ut2004_root: Option<&Path>,
 ) -> Result<PortSourceBundle> {
+    load_ut99_source_with(source_path, mesh_name, extra_paths, ut2004_root, false)
+}
+
+/// [`load_ut99_source`] with a choice of animation source for UT99 PC
+/// vertex characters that have an Epic PS2 counterpart. By default every
+/// bone pose is solved from the PC vertex frames onto the PS2 skeleton and
+/// weights, so the port plays the PC animation. `ps2_clips` plays Epic's
+/// PS2 animations instead; those are different moves (about a fifth of the
+/// body height off the PC ones on average).
+pub fn load_ut99_source_with(
+    source_path: &Path,
+    mesh_name: Option<&str>,
+    extra_paths: &[PathBuf],
+    ut2004_root: Option<&Path>,
+    ps2_clips: bool,
+) -> Result<PortSourceBundle> {
     if source_path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("psk"))
@@ -130,6 +146,24 @@ pub fn load_ut99_source(
     if let Some((psk_path, psa_path)) =
         find_ps2_reference_pair(&closure.character.name, source_path, extra_paths)
     {
+        if !ps2_clips {
+            if let Some(note) = bake_pc_moves_onto_ps2_rig(&mut closure.character, &psk_path) {
+                notes.push(note);
+                let aliased = alias_ut99_ut2004_slots(&mut closure.character.animations);
+                if aliased > 0 {
+                    notes.push(format!(
+                        "mapped {aliased} UT2004 core animation slot(s) from UT99 PC sequences"
+                    ));
+                }
+                return Ok(PortSourceBundle {
+                    game: SourceGame::Ut99,
+                    closure,
+                    attach_tags: Vec::new(),
+                    stock_anim_link: None,
+                    notes,
+                });
+            }
+        }
         if let Some(note) =
             transfer_ps2_rig_to_pc_ut99(&mut closure.character, &psk_path, &psa_path)
         {
@@ -1953,6 +1987,51 @@ fn fit_and_retarget_ut99_biped(
     Some((weighted, fitted_skel, retargeted_anims))
 }
 
+/// Rig a PC UT99 vertex character with Epic's matching PS2 skeleton and
+/// weights, then solve every bone pose of every PC frame from the PC vertex
+/// animation (`HighFidelity` bake). The port then plays the PC moves, not
+/// the PS2 ones. Returns `None` when the bake fails, so the caller can fall
+/// back to the PS2 clip transfer.
+fn bake_pc_moves_onto_ps2_rig(character: &mut IrCharacter, psk_path: &Path) -> Option<String> {
+    use crate::convert::vertex_to_skeletal::{
+        bake_character_with_reference_rig, SkeletalBakePreset, VertexToSkeletalOptions,
+    };
+    if character.mesh.morph_sequences.is_empty() {
+        return None;
+    }
+    let psk_bytes = std::fs::read(psk_path).ok()?;
+    let psk_stem = psk_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("ut_ps2");
+    let ps2_mesh = crate::assets::psk::read_psk(psk_stem, &psk_bytes).ok()?;
+    let mut ref_char = IrCharacter::new(psk_stem);
+    ref_char.skeleton = ps2_mesh.skeleton.clone();
+    ref_char.mesh = ps2_mesh;
+    ref_char.sync_mesh_skeleton();
+
+    let mut opts = VertexToSkeletalOptions::for_preset(SkeletalBakePreset::HighFidelity);
+    opts.reference_rig = Some(ref_char);
+    let (mut baked, report) = bake_character_with_reference_rig(character, &opts).ok()?;
+    if baked.animations.is_empty() || baked.mesh.vertices.is_empty() {
+        return None;
+    }
+    // `All` is UE1's whole-timeline sequence: every frame again.
+    baked
+        .animations
+        .retain(|a| !a.name.eq_ignore_ascii_case("All"));
+    baked.mesh.morph_targets.clear();
+    baked.mesh.morph_sequences.clear();
+    baked.mesh.ensure_smooth_normals();
+    let n_seq = baked.animations.len();
+    *character = baked;
+    Some(format!(
+        "rigged with Epic's PS2 skeleton and weights from `{psk_stem}` ({} bones, {} helper), \
+         {n_seq} PC sequences solved from the vertex animation: mean {:.2} UU, max {:.2} UU off the original",
+        report.bone_count, report.aux_bone_count, report.mean_error_uu, report.max_error_uu
+    ))
+}
+
 /// Locate a matching PS2 UT99 skeletal reference pair `(psk, psa)` for a PC UT99
 /// vertex mesh (explicitly passed via `--anim-pkg` or auto-discovered from the
 /// local PS2 UT99 skeletal asset folder).
@@ -2387,10 +2466,9 @@ fn transfer_ps2_rig_to_pc_ut99(
     type Affine3 = ([[f32; 3]; 3], V3);
     let pose_ps2_frame = |psa_seq_idx: usize, frac: f32| -> (Vec<V3>, Vec<Affine3>) {
         let seq = &ps2_anims[psa_seq_idx];
-        let rate = if seq.rate > 0.0 { seq.rate } else { 30.0 };
-        let dur = (seq.num_frames.saturating_sub(1) as f32 / rate).max(0.0);
-        let t_sec = frac * dur;
-        let g_pose = ps2_rig.globals_at(Some(seq), t_sec);
+        // `Rig::globals_at` takes a frame number, not seconds.
+        let frame = frac * seq.num_frames.saturating_sub(1) as f32;
+        let g_pose = ps2_rig.globals_at(Some(seq), frame);
         let mut bm = Vec::with_capacity(n_bones);
         for b in 0..n_bones {
             let qd = qnorm(qmul(g_pose[b].q, qconj(g_bind[b].q)));
@@ -3733,6 +3811,7 @@ fn alias_ut99_ut2004_slots(anims: &mut Vec<IrAnimSequence>) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use super::super::pose::Xf;
     use super::*;
     use crate::ir::IrVertex;
 
@@ -3894,5 +3973,383 @@ mod tests {
             fa_bone.eq_ignore_ascii_case("Bip01 L Forearm"),
             "expected Bip01 L Forearm, got {fa_bone}"
         );
+    }
+
+    /// PC vertex-mesh positions at absolute mesh frame `frame_idx`.
+    fn pc_frame(mesh: &crate::ir::IrSkeletalMesh, frame_idx: usize) -> Vec<V3> {
+        let mut pts: Vec<V3> = mesh.vertices.iter().map(|v| v.position).collect();
+        if frame_idx > 0 {
+            if let Some(mt) = mesh.morph_targets.get(frame_idx - 1) {
+                for (p, d) in pts.iter_mut().zip(&mt.position_deltas) {
+                    *p = add(*p, *d);
+                }
+            }
+        }
+        pts
+    }
+
+    /// Similarity `(s, R, t)` mapping `src` onto `dst` (least squares).
+    fn fit_similarity(src: &[V3], dst: &[V3]) -> (f32, [[f32; 3]; 3], V3) {
+        let n = src.len().max(1) as f32;
+        let cs = scale(src.iter().fold([0.0; 3], |a, &p| add(a, p)), 1.0 / n);
+        let cd = scale(dst.iter().fold([0.0; 3], |a, &p| add(a, p)), 1.0 / n);
+        let ss: f32 = src.iter().map(|&p| dot(sub(p, cs), sub(p, cs))).sum();
+        let sd: f32 = dst.iter().map(|&p| dot(sub(p, cd), sub(p, cd))).sum();
+        let mut s = (sd / ss.max(1e-9)).sqrt();
+        let mut rt = (
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            [0.0; 3],
+        );
+        for _ in 0..4 {
+            let pairs: Vec<(V3, V3, f32)> = src
+                .iter()
+                .zip(dst)
+                .map(|(&p, &q)| (scale(sub(p, cs), s), sub(q, cd), 1.0))
+                .collect();
+            rt = fit_rigid_horn(&pairs).expect("horn");
+            // Optimal scale for the fixed rotation.
+            let (mut num, mut den) = (0.0f32, 0.0f32);
+            for (&p, &q) in src.iter().zip(dst) {
+                let rp = mat3_mul_v3(&rt.0, sub(p, cs));
+                num += dot(rp, sub(q, cd));
+                den += dot(rp, rp);
+            }
+            s = num / den.max(1e-9);
+        }
+        let t = sub(cd, scale(mat3_mul_v3(&rt.0, cs), s));
+        (s, rt.0, t)
+    }
+
+    fn stats(errs: &mut [f32]) -> (f32, f32, f32) {
+        if errs.is_empty() {
+            return (0.0, 0.0, 0.0);
+        }
+        let mean = errs.iter().sum::<f32>() / errs.len() as f32;
+        errs.sort_by(|a, b| a.total_cmp(b));
+        let p95 = errs[((errs.len() - 1) as f32 * 0.95) as usize];
+        (mean, p95, *errs.last().unwrap())
+    }
+
+    /// How closely Epic's PS2 skeletal animations, played on the ported PC
+    /// mesh, follow the original PC vertex animation of the same sequence.
+    /// Needs `UNREALIZER_UT99_SYS` (UT99 System folder) and
+    /// `UNREALIZER_UT99_PS2_DIR` (Epic's PS2 `.PSK`/`.PSA` files).
+    #[test]
+    #[ignore]
+    fn bench_ps2_anims_vs_pc_vertex_anims() {
+        use crate::assets::ue1;
+        let sys =
+            PathBuf::from(std::env::var_os("UNREALIZER_UT99_SYS").expect("UNREALIZER_UT99_SYS"));
+        let only = std::env::var("UNREALIZER_BENCH_ONLY").ok();
+        let chars = [
+            ("Soldier", "BotPack.u"),
+            ("SGirl", "BotPack.u"),
+            ("Commando", "BotPack.u"),
+            ("FCommando", "BotPack.u"),
+            ("Boss", "BotPack.u"),
+            ("TSkM", "epiccustommodels.u"),
+        ];
+        for (name, pkg_name) in chars {
+            if only
+                .as_deref()
+                .is_some_and(|o| !o.eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
+            let pkg_path = sys.join(pkg_name);
+            let bytes = std::fs::read(&pkg_path).expect("read pkg");
+            let pkg = Package::parse(&bytes).expect("parse pkg");
+            let export = ue1::find_vertex_mesh(&pkg, Some(name)).expect("mesh");
+            let pc = ue1::read_vertex_mesh_export(&pkg, export, &bytes).expect("read mesh");
+            let Some((psk, psa)) = find_ps2_reference_pair(name, &pkg_path, &[]) else {
+                println!("\n## {name}: no PS2 pair found");
+                continue;
+            };
+            let mut ch = IrCharacter::new(name);
+            ch.skeleton = pc.skeleton.clone();
+            ch.mesh = pc.clone();
+            ch.sync_mesh_skeleton();
+
+            // Default port path: PC moves solved onto the PS2 rig. Same
+            // vertices, same frames, same space, so no fitting is needed.
+            let mut baked = ch.clone();
+            let bnote = bake_pc_moves_onto_ps2_rig(&mut baked, &psk);
+            println!(
+                "\n## {name}: {}",
+                bnote.as_deref().unwrap_or("PC-MOVES BAKE FAILED")
+            );
+            if bnote.is_some() {
+                let rig = Rig::new(&baked.mesh);
+                let mut all = Vec::new();
+                let mut worst = (0.0f32, String::new(), 0usize);
+                for s in &pc.morph_sequences {
+                    let Some(a) = baked
+                        .animations
+                        .iter()
+                        .find(|a| a.name.eq_ignore_ascii_case(&s.name))
+                    else {
+                        if !s.name.eq_ignore_ascii_case("All") {
+                            println!("  missing baked sequence {}", s.name);
+                        }
+                        continue;
+                    };
+                    for f in 0..s.num_frames as usize {
+                        let pcf = pc_frame(&pc, s.start_frame as usize + f);
+                        let got = rig.skin_mesh(&rig.globals_at(Some(a), f as f32), 1);
+                        for (q, p) in pcf.iter().zip(&got) {
+                            let d = len(sub(*p, *q));
+                            if d > worst.0 {
+                                worst = (d, s.name.clone(), f);
+                            }
+                            all.push(d);
+                        }
+                    }
+                }
+                let (m, p95, mx) = stats(&mut all);
+                println!(
+                    "[pc-moves] mean {m:.3} / p95 {p95:.3} / max {mx:.3} UU (worst {}[{}])",
+                    worst.1, worst.2
+                );
+            }
+            if std::env::var_os("UNREALIZER_BENCH_PC_ONLY").is_some() {
+                continue;
+            }
+            let note = transfer_ps2_rig_to_pc_ut99(&mut ch, &psk, &psa);
+            println!(
+                "\n## {name} ({} verts, PS2 {}): {}",
+                pc.vertices.len(),
+                psk.file_name().unwrap().to_string_lossy(),
+                note.as_deref().unwrap_or("TRANSFER FAILED")
+            );
+            if note.is_none() {
+                continue;
+            }
+            assert_eq!(ch.mesh.vertices.len(), pc.vertices.len());
+
+            // Pair every PC sequence with the PS2 clip of the same name.
+            let find_anim = |n: &str| {
+                let l = n.to_ascii_lowercase();
+                ch.animations.iter().find(|a| {
+                    let al = a.name.to_ascii_lowercase();
+                    al == l || al == format!("{l}l")
+                })
+            };
+            let mut pairs = Vec::new();
+            let mut pc_only = Vec::new();
+            for s in &pc.morph_sequences {
+                match find_anim(&s.name) {
+                    Some(a) => pairs.push((s.clone(), a)),
+                    None => pc_only.push(format!("{}({})", s.name, s.num_frames)),
+                }
+            }
+            let ps2_only: Vec<String> = ch
+                .animations
+                .iter()
+                .filter(|a| !pairs.iter().any(|(_, b)| std::ptr::eq(*b, *a)))
+                .map(|a| a.name.clone())
+                .collect();
+            let zs: Vec<f32> = pc.vertices.iter().map(|v| v.position[2]).collect();
+            let h = zs.iter().cloned().fold(f32::MIN, f32::max)
+                - zs.iter().cloned().fold(f32::MAX, f32::min);
+
+            // Mode "port": the ported mesh as built. Mode "exact-bind": the
+            // same weights, but each vertex's bind position solved so the
+            // primary PS2 frame reproduces the PC frame exactly; what is left
+            // is pure motion difference between the PS2 and PC clips.
+            let primary = if name == "Boss" {
+                "Taunt1"
+            } else {
+                "StillSmFr"
+            };
+            let (ppc, pps2) = pairs
+                .iter()
+                .find(|(s, _)| s.name.eq_ignore_ascii_case(primary))
+                .map(|(s, a)| (s.clone(), *a))
+                .expect("primary pair");
+            let port_rig = Rig::new(&ch.mesh);
+            let g0 = port_rig.globals_at(Some(pps2), 0.0);
+            let pc0 = pc_frame(&pc, ppc.start_frame as usize);
+            let ps0 = port_rig.skin_mesh(&g0, 1);
+            let (s0, r0, t0) = fit_similarity(&ps0, &pc0);
+            let mirrored: Vec<V3> = ps0.iter().map(|p| [-p[0], p[1], p[2]]).collect();
+            let (sm, rm, tm) = fit_similarity(&mirrored, &pc0);
+            let resid = |src: &[V3], s: f32, r: &[[f32; 3]; 3], t: V3| {
+                src.iter()
+                    .zip(&pc0)
+                    .map(|(p, q)| len(sub(add(scale(mat3_mul_v3(r, *p), s), t), *q)))
+                    .sum::<f32>()
+                    / src.len() as f32
+            };
+            println!(
+                "PC height {h:.1} UU; primary {primary} frame 0, port shape vs PC: mean {:.2} UU (mirrored fit {:.2})",
+                resid(&ps0, s0, &r0, t0),
+                resid(&mirrored, sm, &rm, tm)
+            );
+            let mut exact = ch.mesh.clone();
+            {
+                let skin: Vec<Xf> = g0
+                    .iter()
+                    .zip(&port_rig.bind_inv)
+                    .map(|(g, bi)| g.mul(bi))
+                    .collect();
+                let rt = [
+                    [r0[0][0], r0[1][0], r0[2][0]],
+                    [r0[0][1], r0[1][1], r0[2][1]],
+                    [r0[0][2], r0[1][2], r0[2][2]],
+                ];
+                for (v, q) in exact.vertices.iter_mut().zip(&pc0) {
+                    let target = scale(mat3_mul_v3(&rt, sub(*q, t0)), 1.0 / s0);
+                    let mut a = [[0.0f32; 3]; 3];
+                    let mut b = [0.0f32; 3];
+                    let mut ws = 0.0;
+                    for inf in &v.influences {
+                        let x = &skin[inf.bone as usize];
+                        let o = x.apply([0.0; 3]);
+                        for k in 0..3 {
+                            let mut e = [0.0; 3];
+                            e[k] = 1.0;
+                            let c = sub(x.apply(e), o);
+                            for row in 0..3 {
+                                a[row][k] += inf.weight * c[row];
+                            }
+                        }
+                        b = add(b, scale(o, inf.weight));
+                        ws += inf.weight;
+                    }
+                    if ws < 1e-6 {
+                        v.position = target;
+                        continue;
+                    }
+                    for row in a.iter_mut() {
+                        for c in row.iter_mut() {
+                            *c /= ws;
+                        }
+                    }
+                    b = scale(b, 1.0 / ws);
+                    let y = sub(target, b);
+                    // Cramer's rule.
+                    let det = |m: &[[f32; 3]; 3]| {
+                        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+                            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+                            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+                    };
+                    let d = det(&a);
+                    if d.abs() < 1e-6 {
+                        continue;
+                    }
+                    let mut x = [0.0; 3];
+                    for k in 0..3 {
+                        let mut m = a;
+                        for row in 0..3 {
+                            m[row][k] = y[row];
+                        }
+                        x[k] = det(&m) / d;
+                    }
+                    v.position = x;
+                }
+            }
+            let exact_rig = Rig::new(&exact);
+            let verbose = std::env::var_os("UNREALIZER_BENCH_VERBOSE").is_some();
+            for (mode, rig) in [("port", &port_rig), ("exact-bind", &exact_rig)] {
+                let xf = |p: V3| add(scale(mat3_mul_v3(&r0, p), s0), t0);
+                let pose = |a: &IrAnimSequence, frame: f32| -> Vec<V3> {
+                    rig.skin_mesh(&rig.globals_at(Some(a), frame), 1)
+                        .into_iter()
+                        .map(xf)
+                        .collect()
+                };
+                if verbose {
+                    println!(
+                        "[{mode}] {:<10} {:<10} {:>4} {:>4} | {:>6} {:>6} {:>6} | {:>6} {:>6} {:>6}",
+                        "PC seq", "PS2 seq", "PCfr", "P2fr", "mean", "p95", "max", "bMean", "bP95", "bMax"
+                    );
+                }
+                let mut all_e = Vec::new();
+                let mut all_b = Vec::new();
+                let mut worst = (0.0f32, String::new());
+                for (s, a) in &pairs {
+                    let nf = s.num_frames.max(1) as usize;
+                    let n2 = a.num_frames.max(1) as usize;
+                    let ps2_frames: Vec<Vec<V3>> = (0..n2).map(|k| pose(a, k as f32)).collect();
+                    let mut e = Vec::new();
+                    let mut eb = Vec::new();
+                    for f in 0..nf {
+                        let ph = if nf > 1 {
+                            f as f32 / (nf - 1) as f32
+                        } else {
+                            0.0
+                        };
+                        let pcf = pc_frame(&pc, s.start_frame as usize + f);
+                        let psf = pose(a, ph * (n2 as f32 - 1.0));
+                        let d: Vec<f32> = pcf
+                            .iter()
+                            .zip(&psf)
+                            .map(|(q, p)| len(sub(*p, *q)))
+                            .collect();
+                        if let Ok(dir) = std::env::var("UNREALIZER_BENCH_DUMP") {
+                            if mode == "exact-bind" && (f == nf / 2) {
+                                let fmt = |v: &[V3]| {
+                                    v.iter()
+                                        .map(|p| format!("{:.2},{:.2},{:.2}", p[0], p[1], p[2]))
+                                        .collect::<Vec<_>>()
+                                        .join(";")
+                                };
+                                let idx: Vec<String> =
+                                    pc.indices.iter().map(|i| i.to_string()).collect();
+                                let _ = std::fs::write(
+                                    format!("{dir}/{name}_{}.txt", s.name),
+                                    format!("{}\n{}\n{}\n", idx.join(","), fmt(&pcf), fmt(&psf)),
+                                );
+                            }
+                        }
+                        e.extend_from_slice(&d);
+                        let best = ps2_frames
+                            .iter()
+                            .map(|pf| {
+                                let d: Vec<f32> =
+                                    pcf.iter().zip(pf).map(|(q, p)| len(sub(*p, *q))).collect();
+                                (d.iter().sum::<f32>(), d)
+                            })
+                            .min_by(|x, y| x.0.total_cmp(&y.0))
+                            .unwrap()
+                            .1;
+                        eb.extend(best);
+                    }
+                    all_e.extend_from_slice(&e);
+                    all_b.extend_from_slice(&eb);
+                    let (m, p95, mx) = stats(&mut e);
+                    let (bm, bp, bx) = stats(&mut eb);
+                    if mx > worst.0 {
+                        worst = (mx, s.name.clone());
+                    }
+                    if verbose {
+                        println!(
+                            "[{mode}] {:<10} {:<10} {nf:>4} {n2:>4} | {m:>6.2} {p95:>6.2} {mx:>6.2} | {bm:>6.2} {bp:>6.2} {bx:>6.2}",
+                            s.name, a.name
+                        );
+                    }
+                }
+                let (m, p95, mx) = stats(&mut all_e);
+                let (bm, bp, bx) = stats(&mut all_b);
+                println!(
+                    "[{mode}] {} shared seqs: same-phase {m:.2}/{p95:.2}/{mx:.2} UU ({:.1}%/{:.1}%/{:.1}% H), best-timing {bm:.2}/{bp:.2}/{bx:.2}, worst seq {}",
+                    pairs.len(),
+                    100.0 * m / h,
+                    100.0 * p95 / h,
+                    100.0 * mx / h,
+                    worst.1
+                );
+            }
+            println!(
+                "PC-only sequences ({}): {}",
+                pc_only.len(),
+                pc_only.join(" ")
+            );
+            println!(
+                "PS2-only clips ({}): {}",
+                ps2_only.len(),
+                ps2_only.join(" ")
+            );
+        }
     }
 }

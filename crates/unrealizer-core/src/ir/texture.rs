@@ -88,6 +88,9 @@ pub struct IrTexture {
     pub alpha_texture: bool,
     /// UE2 `UTexture.bTwoSided`.
     pub two_sided: bool,
+    /// Size that surface UVs are measured in, when it differs from mip 0.
+    /// UE1 S3TC copies (UT99 Disc 2) can be larger than `USize`/`VSize`.
+    pub mapping_size: Option<(u32, u32)>,
 }
 
 impl IrTexture {
@@ -103,6 +106,7 @@ impl IrTexture {
             masked: false,
             alpha_texture: false,
             two_sided: false,
+            mapping_size: None,
         }
     }
 

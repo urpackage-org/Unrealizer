@@ -26,7 +26,7 @@ use crate::ir::{
 use crate::package::unrealfile::Unrealfile;
 use crate::package::{ExportEntry, Package};
 
-use super::mesh::{read_mesh_base, MeshBase};
+use super::mesh::{read_mesh_base_layout, vertex_extra_group_index, MeshBase};
 
 /// The UE1 class names this reader accepts.
 pub const VERTEX_MESH_CLASSES: [&str; 2] = ["LodMesh", "Mesh"];
@@ -66,7 +66,9 @@ pub fn read_vertex_mesh_export(
     let lod = !class.eq_ignore_ascii_case("Mesh");
     let mut r = export_reader(pkg, export, data)?;
     skip_state_frame(&mut r, export)?;
-    let mut base = read_mesh_base(&mut r, pkg, lod)?;
+    // Unreal II v68/7 and v68/15 vertex meshes omit the extra animation group
+    // index that skeletal meshes in the same packages carry.
+    let mut base = read_mesh_base_layout(&mut r, pkg, lod, vertex_extra_group_index(pkg))?;
     if !lod {
         fill_empty_slots(&mut base.textures, pkg.header.version < 42);
     }

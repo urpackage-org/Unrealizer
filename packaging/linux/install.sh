@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 # Install Unrealizer for the current user (no root needed).
 #   ./install.sh              installs to ~/.local
 #   PREFIX=/usr/local sudo -E ./install.sh   installs system-wide

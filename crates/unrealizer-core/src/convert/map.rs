@@ -1853,10 +1853,10 @@ fn build_world(
             .get(&poly.texture)
             .map(|(_, size)| *size)
             .or_else(|| {
-                slots.textures[slot]
-                    .as_ref()
-                    .and_then(|t| t.base())
-                    .map(|m| (m.width, m.height))
+                slots.textures[slot].as_ref().and_then(|t| {
+                    t.mapping_size
+                        .or_else(|| t.base().map(|m| (m.width, m.height)))
+                })
             })
             .unwrap_or((256, 256));
         let (w, h) = (w as f32, h as f32);

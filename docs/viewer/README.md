@@ -43,11 +43,24 @@ Content Browser: folders → packages → the meshes inside each package.
 - Folders and packages are read the first time you expand them, so a full
   install stays fast. Clicking a package opens its first mesh. Expanding it
   (▶) lists its viewable SkeletalMesh / StaticMesh / LodMesh exports by name.
-- Right-click a folder or install for **Browse from here**. The search box
-  searches across the current folder and closed subfolders (with quick
-  **All · Models · Maps · Textures · Audio** category filter buttons).
+- Every row works the same way: hover says what it is and what a
+  double-click does, double-click opens it, right-click lists every action.
+- Right-click an object in a package to open it, send a mesh straight to
+  Photo Mode, 3D Print or one of the builders, copy its name or full
+  `Class'Package.Object'` name, or open its folder.
+- Right-click a folder or install to expand it, **Browse from here**,
+  refresh it, open it in the file manager or copy its path. Files add
+  **Open containing folder**, and `.u` / `.uc` files **Open in UnrealScript
+  editor**.
+- The search box searches across the current folder and closed subfolders
+  (with quick **All · Models · Maps · Textures · Audio** category filter
+  buttons). Esc or `×` clears it.
 - **Drop** a file, `.recipe.json` mix, or folder on the window to open it.
 - **Right-click → Quick export** on any package, export, archive entry, mesh, texture, or audio clip writes ready-to-use files into `Documents/Unrealizer/exports/`. Saves pop up a toast banner with an **Open folder** button; the bottom **Activity Log** stays tucked behind **📋 Log** in the status bar until you need it.
+
+The viewer saves into `Documents/Unrealizer`: `renders`, `mixes`, `maps`,
+`prints`, and `exports` for saved textures and sounds. Each path can be
+changed before saving.
 
 Expanding a `.pak` or `.utoc` lists its `.uasset` and `.umap` entries. Click
 one to open it.
@@ -87,6 +100,36 @@ tuned without reloading or moving the camera:
 - **💾 Export 3D Model** (`File › Export 3D Model (glTF)` / `Ctrl+E`, or the viewport toolbar) saves the open 3D model — including all texture swaps, blend/tint/unlit edits, and the current animation pose — to `Documents/Unrealizer/exports/`.
 - **UI Scale** (`View › UI Scale`, `Ctrl+=` / `Ctrl+-` / `Ctrl+0`, or `--ui-scale 150`) scales the whole interface from 50% to 300% and remembers it. **Auto** (default) keeps the system's scaling, or picks 125% on 1440p and 200% on 4K when the system reports none.
 
+## Details panel
+
+Rows in Details act like the Content Browser's: hover says what a row does,
+double-click runs it, right-click lists every action.
+
+- **Materials:** double-click opens the slot's texture in the texture view;
+  right-click also opens its normal, roughness/metal or glow map, saves the
+  texture as PNG, or copies the name. **⬅** or Esc returns to the model.
+- **Source line:** double-click shows the file in the Content Browser;
+  right-click opens its folder or copies the path.
+- **Sounds:** double-click the name to play or stop.
+- Any value, bone or animation name: right-click to copy.
+
+Esc steps back one level. It closes the 3D Print, Report a
+Problem and New mod windows, takes the texture view back to its model,
+leaves Photo Mode for Details, and clears the Map Builder selection.
+
+**Ctrl+K** opens the action search: type part of a name ("wire", "map",
+"undo"), move with Up and Down, press Enter to run it. It lists every menu
+command with its shortcut; one that can't run now is greyed out and says
+why on hover. Recently used actions come first. Other shortcuts: Ctrl+1
+Viewer, Ctrl+2 UnrealScript, Ctrl+F Content Browser search, Ctrl+P 3D
+Print, Ctrl+Q Quit.
+
+The Map Builder, Character Builder and Weapon Builder keep an undo history
+(100 steps each). **⟲ Undo** and **⟳ Redo** sit at the top of each panel and
+in every right-click menu there; Ctrl+Z undoes, Ctrl+Shift+Z or Ctrl+Y
+redoes. A drag or a typed name is one step. While a text field has focus,
+Ctrl+Z undoes typing in that field instead.
+
 ## Animation
 
 Characters with animations (UE1/UE2/UE3 skeletal meshes) get a transport bar
@@ -105,6 +148,7 @@ mixer from [docs/character-mixer.md](../character-mixer.md) as a panel.
 1. Select a character in the Content Browser and press **Add** to make it a
    source. Repeat for every character you want to take parts from. The radio
    button marks the base, which supplies the skeleton and animations.
+   Double-click a source to make it the base; right-click to remove it.
 2. Under **Body parts**, choose a source for each region (head, torso, hips,
    arms, hands, legs, feet).
    **Presets & Recipes** holds 12 built-in showcase presets (6 characters,
@@ -124,7 +168,7 @@ mixer from [docs/character-mixer.md](../character-mixer.md) as a panel.
    **Compile (ucc make)**. It runs in the background and reports in the
    Output Log.
 
-![MercFemaleB with EgyptFemaleA head and arms, crouching](character-builder.png)
+![Corrupt Merc preset: UT2004 MercMaleA with UT3 Welding Robot head and arms](character-builder.png)
 
 ## Map Builder
 
@@ -134,7 +178,7 @@ maps from any game the viewer reads, and place player starts, pickups and
 lights. It exports an UnrealEd `.t3d` for UT99 or UT2004 plus a glTF scene.
 Details and limits: [docs/map-builder.md](../map-builder.md).
 
-![Map Builder with the stairs selected](map-builder.png)
+![Starter map with a UT2004 trophy static mesh added](map-builder.png)
 
 ## Photo Mode
 
@@ -148,7 +192,7 @@ script. See [photo-mode.md](photo-mode.md).
 The **🔫 Weapon Builder** tab (also under Tools) is the weapon mixer from
 [docs/weapon-mixer.md](../weapon-mixer.md) as a panel.
 
-1. Select a weapon mesh and press **Add selected mesh**, or type a weapon
+1. Select a weapon mesh and press **Add selected model or class**, or type a weapon
    class (`RocketLauncher`) and press **Add class** to take its mesh and fire
    modes from the script defaults. The radio button marks the base.
 2. Under **Parts**, choose a source for each part (body, barrel, stock,
@@ -165,7 +209,7 @@ The **🔫 Weapon Builder** tab (also under Tools) is the weapon mixer from
 6. **Install into game** works as above. For UT2004 it writes the weapon,
    fire, alt-fire and pickup classes, the mesh and the animations.
 
-![CARifle with a RocketLauncher barrel and GL stock, firing UPakRocket](weapon-builder.png)
+![Eightball Minigun preset: UT99, UT2004 and UT3 weapon parts, firing RocketMk2](weapon-builder.png)
 
 ## Embedding (character mixer and other tools)
 
@@ -201,6 +245,7 @@ Under **Help** in the viewer menu bar:
 - **AI Assistant Setup…** generates and copies ready-to-paste MCP config for Claude Desktop, Antigravity, Cursor, VS Code, or Claude Code.
 - **Check for Updates...** runs a background check against GitHub releases (`urpackage-org/Unrealizer`) when enabled in Help or Settings, and lets you snooze or open the release page.
 - **Session logs** rotate automatically across the last 5 runs in the OS state directory (`viewer-*.log`), plus a `last-crash.txt` file if a panic occurs.
+- **GPU failures**: if the graphics driver loses the device, the viewer restarts itself once on OpenGL and says so in the Output Log. To pick a backend yourself, set `WGPU_BACKEND` (`vulkan`, `gl`, `dx12`, `metal`).
 
 ## Tests
 
@@ -208,3 +253,9 @@ Under **Help** in the viewer menu bar:
 bind poses, camera framing and handedness, grid spacing, mip chains, and
 real-sample loads (UE1 vertex mesh, UE2 static mesh, glTF round trip),
 and the tree's folder filtering, reveal and game-install detection.
+
+`scripts/viewer-smoke.sh` opens the viewer offscreen under Wayland (weston)
+and X11 (Xvfb), on Vulkan and OpenGL, renders 30 frames and closes. It also
+forces a lost GPU device and checks the OpenGL restart. CI runs it on Linux
+and a plain startup check on Windows. Any run can do the same with
+`UNREALIZER_SMOKE_FRAMES=30`.

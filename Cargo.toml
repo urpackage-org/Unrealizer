@@ -27,10 +27,18 @@ debug = "line-tables-only"
 opt-level = 2
 debug = false
 
+# Shipped builds: thin LTO lets the compiler inline across crates (package
+# parsing, Photo mode post effects) for a few percent more speed, at the
+# cost of a slower release build.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
 # Optimised CLI for sweeps and local test runs: like release, but incremental
 # and with parallel codegen, so a rebuild after a small change takes seconds.
 [profile.sweep]
 inherits = "release"
 incremental = true
 codegen-units = 256
+lto = false
 debug = false

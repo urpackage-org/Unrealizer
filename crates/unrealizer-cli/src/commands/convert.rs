@@ -50,7 +50,7 @@ fn supported_targets() -> &'static [(&'static str, &'static str)] {
         ),
         (
             "fbx",
-            "binary FBX 7.4 for static meshes (UE2-UE5) and characters (UE1-UE5), including all skin weights",
+            "one-folder FBX: characters (UE1-UE5: mesh, skeleton, every skin weight, bind pose, skeletal animations as takes plus one FBX per animation for Unreal, slot textures) and static meshes (UE2-UE5)",
         ),
         ("png", "PNG texture export"),
         ("ue45", "UE4/UE5-style package (first modern hub writer)"),
@@ -467,7 +467,7 @@ pub fn run(
     }
 
     if let Some(report_path) = report_path {
-        serde_json::to_writer_pretty(
+        super::write_json(
             std::fs::File::create(report_path)
                 .with_context(|| format!("failed to create report {}", report_path.display()))?,
             &report_obj,
@@ -609,21 +609,17 @@ fn run_gltf_closure(
         );
     }
 
-    let skin_data: Vec<Vec<u8>> = skins
+    // Shared with the search packages (one read per batch worker).
+    let skin_packages: Vec<unrealizer_core::convert::map::SharedPackage> = skins
         .iter()
-        .map(|p| Package::read_bytes(p).with_context(|| format!("failed to read {}", p.display())))
-        .collect::<anyhow::Result<_>>()?;
-    let skin_packages: Vec<Package> = skins
-        .iter()
-        .zip(&skin_data)
-        .map(|(p, bytes)| {
-            Package::parse(bytes).with_context(|| format!("failed to parse {}", p.display()))
+        .map(|p| {
+            unrealizer_core::convert::map::open_shared(p)
+                .with_context(|| format!("failed to parse {}", p.display()))
         })
         .collect::<anyhow::Result<_>>()?;
     let skin_refs: Vec<(&Package, &[u8])> = skin_packages
         .iter()
-        .zip(&skin_data)
-        .map(|(p, bytes)| (p, bytes.as_slice()))
+        .map(|s| (&s.0, s.1.as_slice()))
         .collect();
 
     let package_name = source
@@ -1168,7 +1164,6 @@ fn write_gltf_closure_dir(
     fbx: bool,
 ) -> anyhow::Result<()> {
     use unrealizer_core::convert::vertex_to_skeletal::SkeletalBakePreset;
-    use unrealizer_core::export::encode_texture_png;
     use unrealizer_core::export::gltf::closure_texture_files;
 
     let mut baked_lossless_fbx = false;
@@ -1306,18 +1301,17 @@ fn write_gltf_closure_dir(
         (path, st.vertex_count, st.bone_count, st.animation_count)
     };
 
-    for (file_name, texture) in closure_texture_files(&closure) {
-        let png = encode_texture_png(texture).context("failed to encode texture PNG")?;
-        let png_path = textures_dir.join(&file_name);
-        std::fs::write(&png_path, &png)
-            .with_context(|| format!("failed to write {}", png_path.display()))?;
-    }
+    let pngs: Vec<_> = closure_texture_files(&closure)
+        .into_iter()
+        .map(|(file_name, texture)| (textures_dir.join(file_name), texture))
+        .collect();
+    super::write_texture_pngs(&pngs)?;
 
     let resolved = closure.textures.iter().filter(|t| t.is_some()).count();
     let unresolved = closure.textures.len() - resolved;
 
     let closure_json_path = output_dir.join("closure.json");
-    serde_json::to_writer_pretty(
+    super::write_json(
         std::fs::File::create(&closure_json_path)
             .with_context(|| format!("failed to create {}", closure_json_path.display()))?,
         &serde_json::json!({ "manifest": closure.manifest, "report": closure.report }),
@@ -1361,7 +1355,7 @@ fn write_gltf_closure_dir(
             "manifest": closure.manifest,
             "report": closure.report,
         });
-        serde_json::to_writer_pretty(
+        super::write_json(
             std::fs::File::create(report_path)
                 .with_context(|| format!("failed to create report {}", report_path.display()))?,
             &report,
@@ -1454,7 +1448,6 @@ fn write_gltf_static_mesh_with_scale(
     unrealizer_core::convert::map::StaticMeshClosure,
 )> {
     use unrealizer_core::convert::map::{collision_meshes, load_static_mesh, load_ue3_static_mesh};
-    use unrealizer_core::export::encode_texture_png;
     use unrealizer_core::package::EngineGeneration;
 
     let closure = if pkg.header.generation == EngineGeneration::Ue3 {
@@ -1489,14 +1482,15 @@ fn write_gltf_static_mesh_with_scale(
     std::fs::write(&gltf_path, &doc.json)
         .with_context(|| format!("failed to write {}", gltf_path.display()))?;
     std::fs::write(output_dir.join(&bin_name), &doc.bin)?;
-    for (file_name, texture) in unrealizer_core::export::gltf::slot_texture_files(
+    let pngs: Vec<_> = unrealizer_core::export::gltf::slot_texture_files(
         closure.materials.len(),
         &closure.textures,
         &closure.normal_textures,
-    ) {
-        let png = encode_texture_png(texture).context("failed to encode texture PNG")?;
-        std::fs::write(output_dir.join("textures").join(&file_name), png)?;
-    }
+    )
+    .into_iter()
+    .map(|(file_name, texture)| (output_dir.join("textures").join(file_name), texture))
+    .collect();
+    super::write_texture_pngs(&pngs)?;
     Ok((gltf_path, closure))
 }
 
@@ -1527,7 +1521,7 @@ fn run_gltf_static_mesh(
         .iter()
         .map(|(n, ok)| serde_json::json!({ "texture": n, "resolved": ok }))
         .collect();
-    serde_json::to_writer_pretty(
+    super::write_json(
         std::fs::File::create(output_dir.join("closure.json"))?,
         &serde_json::json!({
             "static_mesh": name,

@@ -21,6 +21,12 @@ use crate::viewport::Viewport;
 
 /// Longest side of the live preview, in pixels.
 const PREVIEW_MAX: f32 = 1280.0;
+/// While the camera or a setting keeps changing, the preview is drawn at
+/// this fraction of its size (a quarter of the pixels), so orbiting and
+/// slider drags stay smooth.
+const DRAFT_SCALE: f32 = 0.5;
+/// How long nothing must change before the full-size preview is drawn.
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
 
 pub enum PhotoEvent {
     Info(String),
@@ -29,6 +35,14 @@ pub enum PhotoEvent {
 }
 
 type MapLoad = (PathBuf, anyhow::Result<ViewMesh>);
+
+/// A Render button press running on a worker thread. The panel's renderer
+/// travels with it and comes back when the PNG is written.
+struct ExportJob {
+    rx: mpsc::Receiver<(PhotoRenderer, anyhow::Result<PathBuf>)>,
+    started: std::time::Instant,
+    size: [u32; 2],
+}
 
 #[derive(Clone, PartialEq)]
 struct PreviewKey {
@@ -49,8 +63,11 @@ pub struct PhotoPanel {
     preview: Option<egui::TextureHandle>,
     preview_key: Option<PreviewKey>,
     preview_error: Option<String>,
+    /// When the shot (camera, settings or scene) last changed.
+    preview_changed_at: Option<std::time::Instant>,
     map: Option<(PathBuf, Arc<ViewMesh>)>,
     map_rx: Option<mpsc::Receiver<MapLoad>>,
+    export_job: Option<ExportJob>,
     placed: Option<MapBackdrop>,
     map_starts: usize,
     map_edit: String,
@@ -71,8 +88,10 @@ impl Default for PhotoPanel {
             preview: None,
             preview_key: None,
             preview_error: None,
+            preview_changed_at: None,
             map: None,
             map_rx: None,
+            export_job: None,
             placed: None,
             map_starts: 0,
             map_edit: String::new(),
@@ -194,6 +213,7 @@ impl PhotoPanel {
         viewport: &mut Viewport,
     ) -> Vec<PhotoEvent> {
         let mut events = Vec::new();
+        self.poll_export(&mut events);
         if let Some(rx) = &self.map_rx {
             if let Ok((path, result)) = rx.try_recv() {
                 self.map_rx = None;
@@ -267,9 +287,55 @@ impl PhotoPanel {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = crate::loaders::load(&path, None);
+            if let Ok(mesh) = &result {
+                crate::render::prepare_textures(mesh);
+            }
             let _ = tx.send((path, result));
             ctx.request_repaint();
         });
+    }
+
+    /// Collect a finished Render button job.
+    fn poll_export(&mut self, events: &mut Vec<PhotoEvent>) {
+        let Some(job) = &self.export_job else {
+            return;
+        };
+        let (renderer, result) = match job.rx.try_recv() {
+            Ok(done) => done,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                // The worker panicked; its renderer is gone, a new one is
+                // made on the next use.
+                self.export_job = None;
+                events.push(PhotoEvent::Error(
+                    "Render failed: the render thread stopped".into(),
+                ));
+                return;
+            }
+        };
+        let took = job.started.elapsed();
+        self.export_job = None;
+        self.renderer = Some(renderer);
+        match result {
+            Ok(path) => events.push(PhotoEvent::Saved(
+                crate::saved::Saved::new(
+                    format!(
+                        "Rendered {} in {:.1} s (recipe beside it: {})",
+                        path.display(),
+                        took.as_secs_f32(),
+                        path.with_extension("json").display()
+                    ),
+                    path.clone(),
+                )
+                .next(crate::saved::NEXT_RENDER),
+            )),
+            Err(e) => events.push(PhotoEvent::Error(format!("Render failed: {e:#}"))),
+        }
+    }
+
+    /// True while a Render button job runs.
+    pub fn rendering(&self) -> bool {
+        self.export_job.is_some()
     }
 
     fn renderer(&mut self, state: &eframe::egui_wgpu::RenderState) -> &mut PhotoRenderer {
@@ -302,27 +368,59 @@ impl PhotoPanel {
         let shown = egui::Rect::from_center_size(room.center(), fit);
         let ppp = ui.ctx().pixels_per_point();
         let scale = (PREVIEW_MAX / (fit.x.max(fit.y) * ppp)).min(1.0) * ppp;
-        let size = [
-            (fit.x * scale).round().max(16.0) as u32,
-            (fit.y * scale).round().max(16.0) as u32,
-        ];
-        let key = PreviewKey {
+        let full = [fit.x * scale, fit.y * scale];
+        let mut key = PreviewKey {
             settings: self.settings.clone(),
             camera: *camera,
             scene: (scene.revision(), scene.pose_revision()),
-            size,
+            size: full.map(|v| v.round().max(16.0) as u32),
         };
-        if self.preview_key.as_ref() != Some(&key) {
+        // A new shot soon after the last one means the user is dragging (the
+        // camera or a slider): draw a smaller draft, then the full size once
+        // nothing has changed for SETTLE.
+        let now = std::time::Instant::now();
+        let last = self.preview_key.as_ref();
+        let shot_changed = last.is_none_or(|k| {
+            k.settings != key.settings || k.camera != key.camera || k.scene != key.scene
+        });
+        let since_change = self.preview_changed_at.map(|t| now.duration_since(t));
+        let moving = since_change.is_some_and(|d| d < SETTLE);
+        if shot_changed {
+            if moving {
+                key.size = full.map(|v| (v * DRAFT_SCALE).round().max(16.0) as u32);
+                ui.ctx().request_repaint_after(SETTLE);
+            }
+        } else if let (true, Some(k), Some(d)) = (moving, last, since_change) {
+            // Keep the draft on screen until the shot settles.
+            key.size = k.size;
+            ui.ctx().request_repaint_after(SETTLE - d);
+        }
+        // The renderer is busy with a Render button job: keep the last
+        // preview on screen until it comes back.
+        let busy = self.export_job.is_some();
+        if !busy && self.preview_key.as_ref() != Some(&key) {
             let settings = self.settings.clone();
+            let started = std::time::Instant::now();
             let result = self.renderer(state).render(
                 &state.device,
                 &state.queue,
                 scene,
                 &settings,
                 camera,
-                size,
+                key.size,
                 1,
             );
+            tracing::debug!(
+                "photo preview {}x{} in {:?}",
+                key.size[0],
+                key.size[1],
+                started.elapsed()
+            );
+            if shot_changed {
+                // Timed from the end of the render, so a machine slower than
+                // SETTLE per frame still gets drafts while dragging.
+                self.preview_changed_at = Some(std::time::Instant::now());
+            }
             match result {
                 Ok(img) => {
                     let color = egui::ColorImage::from_rgba_unmultiplied(
@@ -386,36 +484,60 @@ impl PhotoPanel {
         );
     }
 
-    /// Render at full size and write the PNG plus its recipe.
-    fn export(
+    /// Render at full size and write the PNG plus its recipe on a worker
+    /// thread, so the window stays responsive; [`Self::sync`] collects it.
+    fn start_export(
         &mut self,
+        ctx: &egui::Context,
         frame: &eframe::Frame,
         scene: &Scene,
         camera: &OrbitCamera,
         pose: PoseChoice,
-    ) -> anyhow::Result<PathBuf> {
+    ) -> anyhow::Result<()> {
         let state = frame
             .wgpu_render_state()
             .ok_or_else(|| anyhow::anyhow!("no GPU renderer"))?;
         let mut settings = self.settings.clone();
         settings.camera.exact = Some(camera.into());
         settings.pose = pose;
-        let image = self.renderer(state).render(
-            &state.device,
-            &state.queue,
-            scene,
-            &settings,
-            camera,
-            [settings.width, settings.height],
-            settings.supersample,
-        )?;
-        let path = unique_path(Path::new(self.output.trim()));
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)?;
-        }
-        image.save(&path)?;
-        settings.save(&path.with_extension("json"))?;
-        Ok(path)
+        self.renderer(state);
+        let mut renderer = self.renderer.take().expect("renderer just made");
+        let (device, queue) = (state.device.clone(), state.queue.clone());
+        // Scene models share their meshes and textures, so this copy is cheap.
+        let (scene, camera) = (scene.clone(), *camera);
+        let output = PathBuf::from(self.output.trim());
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("photo-render".into())
+            .spawn(move || {
+                let result = (|| {
+                    let image = renderer.render(
+                        &device,
+                        &queue,
+                        &scene,
+                        &settings,
+                        &camera,
+                        [settings.width, settings.height],
+                        settings.supersample,
+                    )?;
+                    let path = unique_path(&output);
+                    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                        std::fs::create_dir_all(dir)?;
+                    }
+                    image.save(&path)?;
+                    settings.save(&path.with_extension("json"))?;
+                    Ok(path)
+                })();
+                let _ = tx.send((renderer, result));
+                ctx.request_repaint();
+            })?;
+        self.export_job = Some(ExportJob {
+            rx,
+            started: std::time::Instant::now(),
+            size: [self.settings.width, self.settings.height],
+        });
+        Ok(())
     }
 
     pub fn ui(
@@ -892,7 +1014,20 @@ impl PhotoPanel {
             ui.add(egui::TextEdit::singleline(&mut self.output).desired_width(f32::INFINITY));
         });
         let can = !scene.models().is_empty();
-        if ui
+        if let Some(job) = &self.export_job {
+            // Same size as the Render button, so the panel does not jump.
+            let [w, h] = job.size;
+            let secs = job.started.elapsed().as_secs_f32();
+            ui.add_enabled(
+                false,
+                egui::Button::new(
+                    RichText::new(format!("⏳ Rendering {w}×{h} PNG… {secs:.0} s")).strong(),
+                )
+                .min_size(egui::vec2(ui.available_width(), 30.0)),
+            )
+            .on_disabled_hover_text("You can keep working; the picture saves when done.");
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        } else if ui
             .add_enabled(
                 can,
                 egui::Button::new(
@@ -907,19 +1042,8 @@ impl PhotoPanel {
             .clicked()
         {
             let pose = current_pose(scene, player);
-            match self.export(frame, scene, &viewport.camera, pose) {
-                Ok(path) => events.push(PhotoEvent::Saved(
-                    crate::saved::Saved::new(
-                        format!(
-                            "Rendered {} (recipe beside it: {})",
-                            path.display(),
-                            path.with_extension("json").display()
-                        ),
-                        path.clone(),
-                    )
-                    .next(crate::saved::NEXT_RENDER),
-                )),
-                Err(e) => events.push(PhotoEvent::Error(format!("Render failed: {e:#}"))),
+            if let Err(e) = self.start_export(&ctx, frame, scene, &viewport.camera, pose) {
+                events.push(PhotoEvent::Error(format!("Render failed: {e:#}")));
             }
         }
         ui.horizontal(|ui| {

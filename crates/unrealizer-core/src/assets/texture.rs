@@ -184,13 +184,20 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
     // uncompressed Mips array and hold all full-res DXT pixels in `CompMips`.
     // Others (`v83/763`) keep a zero-filled full-size base mip there instead;
     // it decodes to solid transparent black, so the pixels are in `CompMips`.
-    if has_ue1_comp
-        && raw_mips
+    if has_ue1_comp {
+        let compressed = read_mip_array(&mut r, "compressed mip")?;
+        let placeholder = raw_mips
             .iter()
-            .all(|(bytes, w, h)| (bytes.len() <= 1 && *w <= 1 && *h <= 1) || is_blank(bytes))
-    {
-        raw_mips = read_mip_array(&mut r, "compressed mip")?;
-        used_comp_mips = true;
+            .all(|(bytes, w, h)| (bytes.len() <= 1 && *w <= 1 && *h <= 1) || is_blank(bytes));
+        // UT99 GOTY Disc 2 retains usable indexed mips alongside larger S3TC
+        // mips. Keep the original when the optional copy is no improvement.
+        if placeholder
+            || (props.comp_format == Some(TEXF_DXT1)
+                && higher_resolution_dxt1(&raw_mips, &compressed))
+        {
+            raw_mips = compressed;
+            used_comp_mips = true;
+        }
     }
 
     // Some packages ship the top mips with no data (UC1 Xbox textures,
@@ -329,14 +336,6 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
         }
     }
 
-    // UE1-only compressed mipmap copy: after the readable mips, a second
-    // `TArray<FMipmap>` is serialized when the `bHasComp` property is set
-    // (UEViewer `UTexture::Serialize`). The payloads are the same layout, so
-    // skip them structurally to keep the reader aligned.
-    if has_ue1_comp && !used_comp_mips {
-        let _ = read_mip_array(&mut r, "compressed mip")?;
-    }
-
     if texture
         .base()
         .map(|m| m.width == 0 || m.height == 0)
@@ -349,6 +348,25 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
     }
 
     Ok(texture)
+}
+
+fn higher_resolution_dxt1(
+    normal: &[(Vec<u8>, u32, u32)],
+    compressed: &[(Vec<u8>, u32, u32)],
+) -> bool {
+    let Some((_, w, h)) = normal.iter().find(|m| !m.0.is_empty()) else {
+        return false;
+    };
+    let Some((bytes, cw, ch)) = compressed.iter().find(|m| !m.0.is_empty()) else {
+        return false;
+    };
+    let blocks = u64::from(cw.div_ceil(4)) * u64::from(ch.div_ceil(4));
+    cw >= w
+        && ch >= h
+        && (cw > w || ch > h)
+        && *cw > 0
+        && *ch > 0
+        && blocks * 8 == bytes.len() as u64
 }
 
 /// A mip whose every byte is zero.
@@ -866,6 +884,20 @@ mod tests {
         let tex = read_texture_export(&pkg, &pkg.exports[0], &data).unwrap();
         assert_eq!(tex.mips.len(), 1);
         assert_eq!(tex.mips[0].width, 4);
+    }
+
+    #[test]
+    fn prefers_complete_larger_disc_two_mips() {
+        let tex = read_ue1_comp_texture(2, vec![0x00, 0xf8, 0x00, 0xf8, 0, 0, 0, 0]);
+        assert_eq!((tex.mips[0].width, tex.mips[0].height), (4, 4));
+        assert_eq!(tex.mips[0].pixels[..4], [255; 4]);
+        let normal = [(vec![1; 16], 4, 4)];
+        assert!(!higher_resolution_dxt1(&normal, &[(vec![0; 8], 8, 8)]));
+        assert!(!higher_resolution_dxt1(&normal, &[(vec![0; 16], 8, 2)]));
+        assert!(higher_resolution_dxt1(
+            &normal,
+            &[(vec![], 16, 16), (vec![1; 32], 8, 8)]
+        ));
     }
 
     #[test]

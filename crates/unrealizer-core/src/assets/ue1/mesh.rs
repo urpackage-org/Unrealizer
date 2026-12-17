@@ -53,7 +53,7 @@ struct RawBoneInfluence {
 }
 
 /// UE1 packages (`v68/7+`, `v69/15+`) insert an extra compact index
-/// after each `FMeshAnimSeq` group name in both mesh and animation sequences.
+/// after each skeletal animation group. Vertex meshes have a separate layout.
 pub(super) fn is_ue1_extra_ci_anim_seq(pkg: &Package) -> bool {
     pkg.header.generation == EngineGeneration::Ue1
         && ((pkg.header.version == 68 && pkg.header.licensee_version >= 7)
@@ -360,6 +360,20 @@ pub(super) struct MeshBase {
 /// `lod` is set, leaving the reader at the first subclass field. Applies
 /// `RemapAnimVerts` so `verts` is always `anim_frames * frame_verts` long.
 pub(super) fn read_mesh_base(r: &mut PkgReader<'_>, pkg: &Package, lod: bool) -> Result<MeshBase> {
+    read_mesh_base_layout(r, pkg, lod, is_ue1_extra_ci_anim_seq(pkg))
+}
+
+pub(super) fn vertex_extra_group_index(pkg: &Package) -> bool {
+    is_ue1_extra_ci_anim_seq(pkg)
+        && !(pkg.header.version == 68 && matches!(pkg.header.licensee_version, 7 | 15))
+}
+
+pub(super) fn read_mesh_base_layout(
+    r: &mut PkgReader<'_>,
+    pkg: &Package,
+    lod: bool,
+    extra: bool,
+) -> Result<MeshBase> {
     // UObject::Serialize: script-property tag list.
     skip_property_list(r, pkg)?;
     // UPrimitive::Serialize: bounding box + sphere.
@@ -389,7 +403,7 @@ pub(super) fn read_mesh_base(r: &mut PkgReader<'_>, pkg: &Package, lod: bool) ->
             texture_index: r.read_i32()?,
         });
     }
-    let anim_seqs = read_anim_seqs(r, pkg)?;
+    let anim_seqs = read_anim_seqs(r, pkg, extra)?;
     let connects = read_lazy_count(r)?;
     skip_fixed(r, connects, 8)?; // FMeshVertConnect = 2 * i32
 
@@ -841,10 +855,13 @@ fn read_dreamcast_lod_tail(r: &mut PkgReader<'_>, base: &mut MeshBase) -> Result
     Ok(())
 }
 
-fn read_anim_seqs(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<RawAnimSeq>> {
+fn read_anim_seqs(
+    r: &mut PkgReader<'_>,
+    pkg: &Package,
+    ue1_extra_seq_byte: bool,
+) -> Result<Vec<RawAnimSeq>> {
     let count = ensure_count(r.read_array_count()?, "anim seqs")?;
     let mut out = Vec::with_capacity(safe_vec_capacity(count, r.remaining(), 14));
-    let ue1_extra_seq_byte = is_ue1_extra_ci_anim_seq(pkg);
     for _ in 0..count {
         let name = read_fname_text(r, pkg)?;
         let _group = read_fname_text(r, pkg)?; // UE1 stores a single group FName
@@ -1385,6 +1402,32 @@ mod tests {
     }
 
     #[test]
+    fn unreal_ii_vertex_sequences_omit_the_skeletal_group_index() {
+        let mut pkg = dummy_ue1_v69();
+        pkg.header.version = 68;
+        pkg.names = vec![crate::package::NameTableEntry {
+            name: "All".into(),
+            ..Default::default()
+        }];
+        let mut bytes = vec![1, 0, 0]; // count, name, group
+        bytes.extend(0_i32.to_le_bytes());
+        bytes.extend(12_i32.to_le_bytes());
+        bytes.push(0); // no notifies
+        bytes.extend(24_f32.to_le_bytes());
+        bytes.push(0xaa);
+        for licensee in [7, 15] {
+            pkg.header.licensee_version = licensee;
+            assert!(is_ue1_extra_ci_anim_seq(&pkg));
+            let mut r = PkgReader::new(&bytes, &pkg);
+            let seqs = read_anim_seqs(&mut r, &pkg, vertex_extra_group_index(&pkg)).unwrap();
+            assert_eq!(seqs[0].num_frames, 12);
+            assert_eq!(r.read_u8().unwrap(), 0xaa);
+        }
+        pkg.header.version = 69;
+        assert!(vertex_extra_group_index(&pkg));
+    }
+
+    #[test]
     fn ue1_v69_anim_seqs_skips_extra_byte_and_rejects_huge_remap() {
         let mut pkg = dummy_ue1_v69();
         pkg.header.licensee_version = 127;
@@ -1411,7 +1454,7 @@ mod tests {
         buf.extend_from_slice(&30.0f32.to_le_bytes());
         buf.push(0xAA);
         let mut r = PkgReader::new(&buf, &pkg);
-        let seqs = read_anim_seqs(&mut r, &pkg).unwrap();
+        let seqs = read_anim_seqs(&mut r, &pkg, is_ue1_extra_ci_anim_seq(&pkg)).unwrap();
         assert_eq!(seqs.len(), 1);
         assert_eq!(seqs[0].name, "All");
         assert_eq!(seqs[0].num_frames, 151);

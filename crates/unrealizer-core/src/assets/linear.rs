@@ -225,6 +225,7 @@ pub fn has_linear_level(path: &Path) -> bool {
 /// UT99 PS2 recordings begin with the virtual UMD size before the level URL.
 pub fn is_ps2_linear(data: &[u8]) -> bool {
     data.starts_with(&0x1611_fce0u32.to_le_bytes())
+        || data.starts_with(&0x15cf_5d7eu32.to_le_bytes())
 }
 
 pub fn is_ps2_linear_path(path: &Path) -> bool {
@@ -1406,6 +1407,16 @@ mod tests {
         palette[3] = [0, 0, 255, 255];
         stream.extend(palette.into_iter().flatten());
         stream
+    }
+
+    #[test]
+    fn recognizes_both_ps2_umd_sizes() {
+        for size in [0x1611_fce0u32, 0x15cf_5d7e] {
+            let prefix = size.to_le_bytes();
+            assert!(is_ps2_linear(&prefix));
+            assert!(!is_ps2_linear(&prefix[..3]));
+            assert!(!is_ps2_linear(&size.to_be_bytes()));
+        }
     }
 
     #[test]

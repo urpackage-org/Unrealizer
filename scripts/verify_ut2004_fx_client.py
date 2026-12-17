@@ -1205,7 +1205,7 @@ def run_win_client(disp: str, timeout_s: int, opts: str, record: Path | None = N
     shutil.rmtree(shots, ignore_errors=True)
     shots.mkdir()
     log = sys_dir / "UT2004.log"
-    url = f"{level}?Mutator=UnrealizerFxProbe.UnrealizerFxProbe?quickstart=1?numplay=1{opts}"
+    url = f"{level}?Mutator=UnrealizerFxProbe.UnrealizerFxProbe{EXTRA_MUTATORS}?quickstart=1?numplay=1{opts}"
     env = dict(os.environ, DISPLAY=disp, WINEDEBUG="-all")
     env.pop("WAYLAND_DISPLAY", None)
     with (sys_dir / "UT2004_client.out").open("wb") as sink:
@@ -1269,7 +1269,7 @@ def run_client(disp: str, timeout_s: int = 480,
     log = sys_dir / "UT2004.log"
     if log.exists() or log.is_symlink():
         log.unlink()
-    url = f"{level}?Mutator=UnrealizerFxProbe.UnrealizerFxProbe?quickstart=1?numplay=1{opts}"
+    url = f"{level}?Mutator=UnrealizerFxProbe.UnrealizerFxProbe{EXTRA_MUTATORS}?quickstart=1?numplay=1{opts}"
     env = dict(os.environ, DISPLAY=disp, SDL_VIDEODRIVER="x11")
     env.pop("WAYLAND_DISPLAY", None)
     with (sys_dir / "UT2004_client.out").open("wb") as sink:
@@ -1304,10 +1304,15 @@ def run_client(disp: str, timeout_s: int = 480,
     return log.read_text(errors="replace") if log.is_file() else ""
 
 
+EXTRA_MUTATORS = ""
+
+
 def main() -> int:
     global MATRIX_SB
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--names", default="")
+    ap.add_argument("--extra-mutators", default="",
+                    help="comma-separated extra mutator classes appended to the probe (e.g. U2AnimRuntime.U2AnimMutator)")
     ap.add_argument("--gib-odd", action="store_true",
                     help="gib the odd-numbered ports and kill the even ones (second pass)")
     ap.add_argument("--orbit", action="store_true",
@@ -1334,6 +1339,8 @@ def main() -> int:
     ap.add_argument("--sandbox", type=Path, default=Path("/tmp/unrealizer_ut2004_matrix_sb"),
                     help="UT2004 sandbox holding the compiled ports (e.g. a port_roster --ut2004 folder)")
     a = ap.parse_args()
+    global EXTRA_MUTATORS
+    EXTRA_MUTATORS = "".join("," + m.strip() for m in a.extra_mutators.split(",") if m.strip())
     MATRIX_SB = a.sandbox
     if not (MATRIX_SB / "System").is_dir():
         raise SystemExit(f"run verify_ut2004_sandbox_matrix.py --keep-sandbox first ({MATRIX_SB})")

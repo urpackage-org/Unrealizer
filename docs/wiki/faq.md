@@ -3,6 +3,10 @@
 **Does Unrealizer include any game content?**
 No. You point it at your own install. See [LEGAL.md](../../LEGAL.md).
 
+**Is Unrealizer based on UE Viewer (UModel)?**
+It is new Rust code, but its readers follow the formats documented by UE Viewer,
+SurrealEngine, CUE4Parse and others. See [CREDITS.md](../../CREDITS.md).
+
 **Can I share what I convert?**
 Share recipes and your own original work freely. Do not redistribute the
 converted models, textures, sounds or maps: they are still the game

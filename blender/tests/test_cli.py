@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 """Plain-Python tests for the add-on's CLI layer (no Blender needed).
 
     python3 -m unittest discover blender/tests

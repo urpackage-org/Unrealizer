@@ -26,7 +26,8 @@ the report says why.
 | `viewer-smoke` | quick | viewer opens offscreen on Wayland and X11, Vulkan and GL, and survives a lost GPU (Linux, needs weston and Xvfb) |
 | `sweep` | local | `sweep.py` on 4 packages per file type of each installed game (`--sample N`, or `--full-sweep` for everything) |
 | `recipes` | local | every `docs/recipes/examples` recipe mixes and writes a glTF |
-| `gltf-validate` | local | Khronos validator on the glTF files the sweep and recipes wrote |
+| `features` | local | `scripts/feature_check.py`: every CLI command and MCP tool once, on a character, static mesh, texture, sound, map and script package picked from each installed game; checks what they write (PNG has pixels, glTF has meshes, WAV has samples). Report in `target/test-all/features/FEATURES.md` |
+| `gltf-validate` | local | Khronos validator on the glTF files the sweep, recipes and feature check wrote |
 | `blender` | local | recipe glTFs survive Blender import, export and re-import |
 | `ucc-compile` | local | UT2004 `ucc make` builds a mixed character in a throwaway copy of the install (Linux, wine) |
 | `fuzz` | local | cargo-fuzz, 120 s per target (`--fuzz-deep-secs`); needs nightly |

@@ -1,0 +1,26 @@
+name: PR guard
+
+# Fails a PR that is behind main, deletes protected files, or deletes more than
+# 20 files. See scripts/pr_guard.py. Intended deletions: add the
+# `allow-deletions` label.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - name: Fetch base
+        run: git fetch --no-tags origin "${{ github.base_ref }}"
+      - name: Check deletions and staleness
+        run: >
+          python3 scripts/pr_guard.py --base "origin/${{ github.base_ref }}"
+          ${{ contains(github.event.pull_request.labels.*.name, 'allow-deletions') && '--allow-deletions' || '' }}

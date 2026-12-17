@@ -40,6 +40,15 @@ Don't add clippy warnings. For a quicker loop, test one crate: `cargo test -p un
 
 No game files are needed. Tests that read them skip themselves when the files are missing, so expect skips. Never make a test pass by deleting it, ignoring it or loosening its check.
 
+## Never roll back other people's work
+
+PR #148 was committed from an old copy of the repo and deleted about 100 files when it merged. To stop that happening again:
+
+- Start every branch from the latest `main` (`git fetch origin main && git switch -c <branch> origin/main`). Never copy files in from another checkout, backup or older clone.
+- Before you open a PR, and again before anyone merges it, merge or rebase on the latest `main`.
+- Read the whole diff against `main` (`git diff --stat origin/main...HEAD`). Every deleted file and every removed line must be something your task asked for. If you see deletions or reverts you didn't intend, stop and fix the branch.
+- The `PR guard` check fails a PR that is behind `main`, deletes a protected file (contributor docs, CREDITS, LICENSE, `docs/guide/`, `scripts/`, `.github/` and more), or deletes over 20 files. Don't work around it. If a deletion is really intended, ask the maintainer to add the `allow-deletions` label.
+
 ## Hard rules
 
 - Never add game files, converted assets, AES or other game keys, or anything from leaked builds or leaked source. Don't download game files from the internet.

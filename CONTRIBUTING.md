@@ -47,6 +47,7 @@ You don't need any games. Tests that read game files skip when the files aren't 
 ## Pull requests
 
 - One fix or topic per PR. Small PRs get merged faster.
+- Branch from the latest `main` and keep it up to date. Before you open the PR, read the full diff (`git diff --stat origin/main...HEAD`): it should delete or revert nothing your change didn't ask for. The `PR guard` check fails PRs that are behind `main` or delete protected files.
 - Say what was broken, what you changed, and how you tested it. Screenshots help for interface changes.
 - Fix a bug with a test that would have caught it, when that's possible without game files.
 - Update the docs your change touches.

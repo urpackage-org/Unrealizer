@@ -32,6 +32,9 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pr_guard  # noqa: E402
+
 REPO = "urpackage-org/Unrealizer"
 HUB_REPO = "urpackage/urpackage.github.io"
 PROFILE_REPO = "urpackage/urpackage"
@@ -215,11 +218,33 @@ class Run:
             return
         if need_checks:
             self.wait_checks(repo, pr["head"]["sha"], user)
+        self.guard(repo, pr, user, base)
         if self.ok(f"squash-merge {repo} PR #{pr['number']}"):
             gh(["-X", "PUT", f"repos/{repo}/pulls/{pr['number']}/merge"], user,
                {"merge_method": "squash", "commit_title": f"{title} (#{pr['number']})", "commit_message": ""})
             print(f"  merged: {repo} PR #{pr['number']}")
             gh(["-X", "DELETE", f"repos/{repo}/git/refs/heads/{branch}"], user, ok404=True)
+
+    def guard(self, repo: str, pr: dict, user: str | None, base: str) -> None:
+        """Refuse to merge a PR that is behind `base` or deletes protected files (see pr_guard.py)."""
+        if self.dry:
+            return
+        pr = gh([f"repos/{repo}/pulls/{pr['number']}"], user)
+        cmp = gh([f"repos/{repo}/compare/{base}...{pr['head']['sha']}"], user)
+        files, page = [], 1
+        while True:
+            batch = gh([f"repos/{repo}/pulls/{pr['number']}/files?per_page=100&page={page}"], user)
+            files += batch
+            if len(batch) < 100:
+                break
+            page += 1
+        deleted = [f["filename"] for f in files if f["status"] == "removed"]
+        if any(lb["name"] == "allow-deletions" for lb in pr.get("labels", [])):
+            deleted = []
+        found = pr_guard.problems(deleted, cmp.get("behind_by", 0))
+        if found:
+            raise Stop(f"won't merge {repo} PR #{pr['number']}:\n" + "\n".join(found)
+                       + "\nUpdate the branch (or fix the deletions), wait for CI, and rerun.")
 
     def wait_checks(self, repo: str, sha: str, user: str | None) -> None:
         if self.dry:

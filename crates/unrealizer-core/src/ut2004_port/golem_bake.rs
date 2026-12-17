@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Bake fixed xPawn states from the healthy, standing branches of Golem GAL.
-//! The child supplies the clock and the agent applies its rate and offset. The
+//! ExecChildScript samples its child on the parent script clock. The
 //! ApplyBoneFrames reference links the child to its (often differently named) IR clip.
 
+mod parity;
 mod reparent;
+mod rules;
+mod socket;
+pub(super) use socket::palm_socket;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -25,7 +29,9 @@ use crate::ir::{IrAnimNotify, IrAnimSequence, IrCharacter};
 #[derive(Serialize)]
 pub(super) struct BakeReport {
     agent: String,
+    donor_agent: Option<String>,
     slots: BTreeMap<String, Slot>,
+    parity_passed: bool,
     reparent: reparent::Audit,
     #[serde(skip)]
     unresolved: BTreeMap<String, String>,
@@ -33,6 +39,17 @@ pub(super) struct BakeReport {
 
 #[derive(Serialize, Clone)]
 struct Slot {
+    agent: String,
+    /// The inputs to the source evaluator, retained independently of the generated keys.
+    playback: Vec<parity::Playback>,
+    #[serde(skip)]
+    base: Option<String>,
+    #[serde(skip)]
+    layered: bool,
+    #[serde(skip)]
+    gal_action: String,
+    duration_s: f32,
+    parity: Option<parity::Measurement>,
     source_clip: String,
     agent_action: String,
     start_frame: usize,
@@ -84,6 +101,13 @@ impl BakeReport {
             self.slots.insert(
                 src.name.clone(),
                 Slot {
+                    agent: stock.name.clone(),
+                    playback: vec![],
+                    base: None,
+                    layered: false,
+                    gal_action: String::new(),
+                    duration_s: fill.seq.num_frames as f32 / fill.seq.rate,
+                    parity: None,
                     source_clip: format!("{}.{}", stock.name, src.name),
                     agent_action: "stock".into(),
                     start_frame: 0,
@@ -112,6 +136,47 @@ fn scripts(bytes: &[u8]) -> Result<Vec<ResolvedScript>> {
     let tables = read_gem_scripts(bytes)?
         .ok_or_else(|| ParseError::EmptyAsset("missing GemScripts".into()))?;
     Ok(resolve_actions(&tables))
+}
+
+fn load_donor(
+    source: &Path,
+    requested: &Path,
+    paths: &mut Vec<PathBuf>,
+) -> Result<(String, String, Vec<ResolvedScript>)> {
+    let agent = if requested.is_file() {
+        requested.to_owned()
+    } else {
+        let family = ["MercFem", "Armor", "HeavyArmor", "Skaarj"]
+            .into_iter()
+            .find(|name| requested.as_os_str().eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                ParseError::Unsupported(format!("unknown Golem donor {}", requested.display()))
+            })?;
+        let name = format!("{family}AnimsAgent.gem");
+        let dir = source.parent().unwrap_or(Path::new("."));
+        let local = dir.join(&name);
+        if local.is_file() {
+            local
+        } else {
+            dir.join("../Biped").join(name)
+        }
+    };
+    let name = agent
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let stem = name
+        .strip_suffix("Agent.gem")
+        .ok_or_else(|| ParseError::Unsupported("expected *AnimsAgent.gem donor".into()))?;
+    let companion = agent.with_file_name(format!("{stem}.gem"));
+    let raw = std::fs::read(&agent)?;
+    let gal = read_gem_agent(&raw)?.ok_or_else(|| ParseError::EmptyAsset(name.into()))?;
+    let mut actions = scripts(&raw)?;
+    actions.extend(scripts(&std::fs::read(&companion)?)?);
+    if !paths.contains(&companion) {
+        paths.push(companion);
+    }
+    Ok((name.to_owned(), gal, actions))
 }
 
 /// Stage an Unreal II character without the legacy alias, IK or clip calibration passes.
@@ -170,6 +235,11 @@ pub fn port(
         actions.extend(scripts(&std::fs::read(anim)?)?);
         (agent, gal, actions)
     };
+    let donor = opts
+        .golem_donor_agent
+        .as_deref()
+        .map(|p| load_donor(source, p, &mut paths))
+        .transpose()?;
     let mut bundle = super::adapters::load_golem_source(source, asset, &paths, false)?;
     let ch = &mut bundle.closure.character;
     if opts.name.is_empty() {
@@ -188,6 +258,7 @@ pub fn port(
         scale: [1.; 3],
     });
     let mut baker = Baker {
+        agent: &agent,
         skaarj: agent.eq_ignore_ascii_case("SkaarjAnimsAgent.gem"),
         rig: Rig::new(&ch.mesh),
         source: &ch.animations,
@@ -196,7 +267,20 @@ pub fn port(
         clips: BTreeMap::new(),
         unresolved: BTreeMap::new(),
     };
-    baker.build(agent.eq_ignore_ascii_case("MercFemAnimsAgent.gem"))?;
+    baker.personality();
+    let rules = rules::Rules::personality(&baker);
+    // Keep script lookup scoped to one agent. Aida and MercFem both define
+    // X_UpperBodyOnly, P_HeadTrack and several similarly named direct clips.
+    let donor_name = donor.as_ref().map(|d| d.0.clone());
+    if let Some((ref name, ref text, scripts)) = donor {
+        baker.agent = name;
+        baker.gal = gal_actions(text);
+        baker.actions = scripts;
+        baker.skaarj = name.eq_ignore_ascii_case("SkaarjAnimsAgent.gem");
+    }
+    baker.build(baker.agent.eq_ignore_ascii_case("MercFemAnimsAgent.gem"))?;
+    let rules = rules.finish(&baker);
+    let reference = parity::Reference::capture(&baker)?;
     let unresolved = baker.unresolved;
     let mut slots = BTreeMap::new();
     for (name, (seq, info)) in baker.clips {
@@ -206,24 +290,56 @@ pub fn port(
     let reparent = reparent::reparent(&mut ch.skeleton, &mut ch.animations)?;
     ch.sync_mesh_skeleton();
     bundle.notes.push(format!(
-        "Baked {} slots from {agent} and moved thighs outside the fire channel",
-        slots.len()
+        "Baked {} slots from {agent}{} and moved thighs outside the fire channel",
+        slots.len(),
+        donor_name
+            .as_ref()
+            .map_or(String::new(), |n| format!(" + {n}"))
     ));
-    super::port::stage(
-        bundle,
-        Some(BakeReport {
-            agent,
-            slots,
-            reparent,
-            unresolved,
-        }),
-        &opts,
-    )
+    let mut report = BakeReport {
+        agent,
+        donor_agent: donor_name,
+        parity_passed: false,
+        slots,
+        reparent,
+        unresolved,
+    };
+    let mut output = super::port::stage(bundle, Some(&mut report), &opts)?;
+    let name = &output.summary.package_name;
+    let psa = PathBuf::from(format!("{name}/Models/{name}.psa"));
+    reference.measure(
+        output
+            .files
+            .get(&psa)
+            .ok_or_else(|| ParseError::EmptyAsset(psa.display().to_string()))?,
+        &mut report.slots,
+    )?;
+    report.parity_passed = report
+        .slots
+        .values()
+        .all(|s| s.deviation || s.parity.as_ref().is_some_and(|p| p.passed));
+    let json_error = |e: serde_json::Error| ParseError::Unsupported(e.to_string());
+    output.files.insert(
+        format!("{name}.bake_report.json").into(),
+        serde_json::to_vec_pretty(&report).map_err(json_error)?,
+    );
+    output.files.insert(
+        format!("{name}.anim_rules.json").into(),
+        serde_json::to_vec_pretty(&rules).map_err(json_error)?,
+    );
+    if opts.golem_rules_uc {
+        output.files.insert(
+            format!("U2AnimRules_{name}.uc").into(),
+            rules.unrealscript(name)?.into_bytes(),
+        );
+    }
+    Ok(output)
 }
 
 type Clip = (IrAnimSequence, Slot);
 
 struct Baker<'a> {
+    agent: &'a str,
     skaarj: bool,
     rig: Rig<'a>,
     source: &'a [IrAnimSequence],
@@ -237,6 +353,26 @@ fn number(item: &ResolvedItem, name: &str, default: f32) -> f32 {
     match item.params.get(name).and_then(|v| v.first()) {
         Some(GemValue::Float(x)) => *x,
         _ => default,
+    }
+}
+
+fn shift<T: Copy>(
+    keys: &mut [T],
+    period: usize,
+    wrap: bool,
+    w: f32,
+    blend: impl Fn(T, T, f32) -> T,
+) {
+    let n = period.min(keys.len());
+    if n < 2 {
+        return;
+    }
+    let first = keys[0];
+    for i in 0..n - 1 {
+        keys[i] = blend(keys[i], keys[i + 1], w);
+    }
+    if wrap {
+        keys[n - 1] = blend(keys[n - 1], first, w);
     }
 }
 
@@ -384,14 +520,64 @@ impl Baker<'_> {
             .iter()
             .find(|s| s.name.eq_ignore_ascii_case(name))?
             .clone();
-        let exact = offset + number(apply, "StartFrame", 0.);
-        if !exact.is_finite() || exact < 0. || child.fps <= 0. {
+        let apply_rate = number(apply, "RateMultiplier", 1.);
+        let exact = offset * apply_rate + number(apply, "StartFrame", 0.);
+        if !exact.is_finite() || exact < 0. || !(child.fps > 0. && script.fps > 0.) {
             return None;
         }
-        let start = exact.round() as usize;
-        let speed = multiplier * number(apply, "RateMultiplier", 1.) * rate;
-        playback(&mut seq, start, child.fps * speed, script.frames, looping)?;
+        let start = exact.floor() as usize;
+        let speed = multiplier * apply_rate * rate;
+        let input = parity::Playback {
+            bone_frames: seq.name.clone(),
+            source_fps: seq.rate,
+            child_fps: child.fps,
+            script_fps: script.fps,
+            gal_rate: rate,
+            multiplier: multiplier * apply_rate,
+            start_frame: exact,
+            frames: script.frames,
+            looping,
+            child_script: !std::ptr::eq(child, script),
+        };
+        // Preserve fractional phase without changing any integer-phase keys.
+        let fraction = exact.fract();
+        if fraction != 0. {
+            let n =
+                seq.num_frames - i32::from(looping && script.frames == (seq.num_frames - 1) as f32);
+            let lerp = |a, b, w| add(a, scale(sub(b, a), w));
+            for track in &mut seq.tracks {
+                shift(&mut track.rotations, n as usize, looping, fraction, qslerp);
+                shift(&mut track.translations, n as usize, looping, fraction, lerp);
+                shift(&mut track.scales, n as usize, looping, fraction, lerp);
+            }
+            for notify in &mut seq.notifies {
+                notify.time -= fraction / seq.rate;
+            }
+        }
+        playback(&mut seq, start, script.fps * speed, script.frames, looping)?;
+        // A wrapper can stop before its child (Fire uses just 20 of 32
+        // keys). Retain that limit on the raw runtime layer as well.
+        if !looping && input.child_script && script.frames >= 1. {
+            let limit = (script.frames * (multiplier * apply_rate).abs()).ceil() as i32;
+            if limit < seq.num_frames && limit > 0 {
+                seq.num_frames = limit;
+                for track in &mut seq.tracks {
+                    track.times.truncate(limit as usize);
+                    track.rotations.truncate(limit as usize);
+                    track.translations.truncate(limit as usize);
+                    track.scales.truncate(limit as usize);
+                }
+                seq.notifies.retain(|n| n.time * seq.rate < limit as f32);
+            }
+        }
         let info = Slot {
+            agent: self.agent.into(),
+            playback: vec![input],
+            parity: None,
+            base: None,
+            layered: false,
+            gal_action: script.name.clone(),
+            duration_s: seq.num_frames as f32 / seq.rate,
             source_clip: child.name.clone(),
             agent_action: script.name.clone(),
             start_frame: start,
@@ -408,6 +594,7 @@ impl Baker<'_> {
     fn put(&mut self, slot: &str, (mut seq, mut info): Clip) {
         seq.name = slot.into();
         info.rate = seq.rate;
+        info.duration_s = seq.num_frames as f32 / seq.rate;
         self.unresolved.remove(&slot.to_ascii_lowercase());
         self.clips.insert(slot.into(), (seq, info));
     }
@@ -425,7 +612,11 @@ impl Baker<'_> {
                 self.unresolved
                     .entry(key.clone())
                     .or_insert_with(|| action.into());
-                if let Some(clip) = self.resolve(action, speed, LOOPS.contains(&key)) {
+                if let Some(clip) = self.resolve(
+                    action,
+                    speed,
+                    LOOPS.contains(&key) || (key.starts_with("u2_") && key.contains("idle")),
+                ) {
                     return Some(clip);
                 }
             }
@@ -454,6 +645,7 @@ impl Baker<'_> {
             _ => format!("{action}{dir}"),
         };
         if let Some((mut seq, mut info)) = self.select(slot, &[&script], self.rate(action)) {
+            info.gal_action = action.into();
             if self.skaarj && action == "A_D_Walk" && matches!(dir, "Left" | "Rght") {
                 info.reason =
                     Some("Skaarj A_D_Walk explicitly uses A_D_WalkFrwd for both strafes".into());
@@ -473,12 +665,7 @@ impl Baker<'_> {
         }
     }
 
-    fn build(&mut self, merc_fem: bool) -> Result<()> {
-        let story = self.gal.iter().any(|a| a.name == "A_Run");
-        let still = ["A_S_Turning", "A_S_StillNormal", "A_S_Still", "A_Still"]
-            .into_iter()
-            .find(|a| self.directives(a, "rate").next().is_some())
-            .unwrap_or("A_S_Still");
+    fn personality(&mut self) {
         self.copy(
             "Idle_Rest",
             &[
@@ -494,6 +681,68 @@ impl Baker<'_> {
             &["AimFrwd_Fr01_SH", "AimFrwd_Fr01_LG", "IdleWaitBreathe01a"],
             1.,
         );
+        self.copy("gesture_point", &["U_N_SignalGo", "point"], 1.);
+        for (slot, action) in [
+            ("idle_chat", "IdleChat01_LG"),
+            ("Idle_Character01", "IdleWaitLook01_LG"),
+            ("Idle_Character02", "IdleWaitLook02_LG"),
+            ("Idle_Character03", "IdleWaitLook03_LG"),
+            ("gesture_beckon", "U_N_SignalHurry"),
+            ("gesture_halt", "U_N_SignalStop"),
+            ("gesture_cheer", "Victory01_LG"),
+            ("Gesture_Taunt01", "Taunt01_LG"),
+            ("Gesture_Taunt02", "Taunt02_LG"),
+            ("Gesture_Taunt03", "Taunt03_LG"),
+        ] {
+            self.copy(slot, &[action], 1.);
+        }
+        if self.gal.iter().any(|g| g.name == "A_Still") {
+            for i in 1..=5 {
+                self.copy(
+                    &format!("Gesture_Taunt{i:02}"),
+                    &[&format!("Gesture{i:02}")],
+                    1.,
+                );
+            }
+            for i in 2..=3 {
+                self.copy(
+                    &format!("U2_Idle{i}"),
+                    &[&format!("IdleWaitBreathe{i:02}a")],
+                    1.,
+                );
+            }
+        } else if self.skaarj {
+            for (i, action) in [
+                "AimFrwd_Fr01_SM",
+                "AimUp_Fr01_SM",
+                "AimDn_Fr01_SM",
+                "IdleWaitLook01_SM",
+                "IdleWaitLook02_SM",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                self.copy(&format!("U2_Idle{}", i + 1), &[action], 1.);
+            }
+        } else {
+            for i in 2..=3 {
+                for (stance, ext) in [("Rifle", "LG"), ("Biggun", "SH")] {
+                    self.copy(
+                        &format!("U2_{stance}Idle{i}"),
+                        &[&format!("AimFrwd_Fr{i:02}_{ext}")],
+                        1.,
+                    );
+                }
+            }
+        }
+    }
+
+    fn build(&mut self, merc_fem: bool) -> Result<()> {
+        let story = self.gal.iter().any(|a| a.name == "A_Run");
+        let still = ["A_S_Turning", "A_S_StillNormal", "A_S_Still", "A_Still"]
+            .into_iter()
+            .find(|a| self.directives(a, "rate").next().is_some())
+            .unwrap_or("A_S_Still");
         self.copy(
             "Crouch",
             &["DuckBreathe_Fr01_LG", "DuckIdle01_LG", "stoop"],
@@ -547,21 +796,10 @@ impl Baker<'_> {
         self.upper_body(spine);
         self.hits(spine);
         self.copy("DeathF", &["DeathFoldF01", "DeathFoldDieF01"], 1.);
-        self.copy("gesture_point", &["U_N_SignalGo", "point"], 1.);
         for (slot, action) in [
             ("DeathB", "DeathMidHitB01"),
             ("DeathL", "DeathFallL01"),
             ("DeathR", "DeathSpinF01"),
-            ("idle_chat", "IdleChat01_LG"),
-            ("Idle_Character01", "IdleWaitLook01_LG"),
-            ("Idle_Character02", "IdleWaitLook02_LG"),
-            ("Idle_Character03", "IdleWaitLook03_LG"),
-            ("gesture_beckon", "U_N_SignalHurry"),
-            ("gesture_halt", "U_N_SignalStop"),
-            ("gesture_cheer", "Victory01_LG"),
-            ("Gesture_Taunt01", "Taunt01_LG"),
-            ("Gesture_Taunt02", "Taunt02_LG"),
-            ("Gesture_Taunt03", "Taunt03_LG"),
         ] {
             self.copy(slot, &[action], 1.);
         }
@@ -604,13 +842,17 @@ impl Baker<'_> {
             (land, self.clips.get(&format!("Jump{suffix}_Mid")))
         {
             info.agent_action = "Event_A_Land".into();
+            let layer = info.clone();
+            info.base = Some(format!("Jump{suffix}_Mid"));
             let timing = Envelope {
                 blend_in_s: self.timing("Event_A_Land", "blend", 0.1),
                 hold_s: self.timing("Event_A_Land", "keepset", 0.1),
                 blend_out_s: 0.,
             };
             info.envelope = Some(timing);
-            self.put(&slot, (held_pose(&self.rig, base, &pose, timing)?, info));
+            let baked = held_pose(&self.rig, base, &pose, timing)?;
+            self.put(&format!("U2_{slot}"), (pose, layer));
+            self.put(&slot, (baked, info));
         }
         Ok(())
     }
@@ -638,8 +880,11 @@ impl Baker<'_> {
             blend_out_s: self.timing("A_S_Run", "blend", 0.2),
         };
         let dodge = if pose.num_frames <= 2 {
+            let baked = held_pose(&self.rig, run, &pose, timing)?;
+            self.put(&format!("U2_Dodge{suffix}"), (pose, info.clone()));
+            info.base = Some(format!("Run{suffix}"));
             info.envelope = Some(timing);
-            held_pose(&self.rig, run, &pose, timing)?
+            baked
         } else {
             pose
         };
@@ -670,7 +915,7 @@ impl Baker<'_> {
         Ok(())
     }
 
-    fn upper_body(&mut self, spine: usize) {
+    fn upper_mask(&self, spine: usize) -> Vec<f32> {
         let mut mask = vec![0.; self.rig.parents.len()];
         for (i, &p) in self.rig.parents.iter().enumerate() {
             if i == spine || (p >= 0 && p < i as i32 && mask[p as usize] > 0.) {
@@ -697,6 +942,11 @@ impl Baker<'_> {
                 }
             }
         }
+        mask
+    }
+
+    fn upper_body(&mut self, spine: usize) {
+        let mask = self.upper_mask(spine);
         // Human U_N_Default has a separate Fire branch. Skaarj has no
         // such branch, so use the bake table's fire lead-in there.
         let blend = if self.skaarj {
@@ -708,6 +958,25 @@ impl Baker<'_> {
                 .filter(|s| (0.0..=1.0).contains(s))
                 .unwrap_or(0.07538)
         };
+        // U_N_Default syncs the start phase with AnimAll, but the rate
+        // is explicit. Keep the two channels separate for directional runs.
+        if !self.skaarj {
+            for weapon in ["LG", "SH"] {
+                for state in ["Ambient", "AmbientAlert", "AmbientLowered"] {
+                    for suffix in ["", "Run"] {
+                        let action = format!("U_N_{weapon}_{state}{suffix}");
+                        let speed = if suffix == "Run" {
+                            self.rate("U_N_Default")
+                        } else {
+                            1.
+                        };
+                        if let Some(clip) = self.resolve(&action, speed, true) {
+                            self.put(&format!("U2_{weapon}_{state}{suffix}"), clip);
+                        }
+                    }
+                }
+            }
+        }
         for (stance, weapon, idle) in [
             ("Rifle", "LG", "Idle_Rifle"),
             ("Biggun", "SH", "Idle_Biggun"),
@@ -722,6 +991,9 @@ impl Baker<'_> {
                 ) else {
                     continue;
                 };
+                // A mutator needs the raw layer, otherwise it applies the
+                // partial spine mask and fire lead a second time.
+                self.put(&format!("U2_{name}"), (seq.clone(), info.clone()));
                 let Some((base, _)) = self.clips.get(idle) else {
                     continue;
                 };
@@ -730,6 +1002,8 @@ impl Baker<'_> {
                     .map_or(seq.num_frames, |s| s.frames as i32)
                     .min(seq.num_frames);
                 let keys = upper_keys(&self.rig, base, &seq, &mask, frames, blend);
+                info.base = Some(idle.into());
+                info.layered = true;
                 info.envelope = Some(Envelope {
                     blend_in_s: blend,
                     hold_s: 0.,
@@ -742,6 +1016,12 @@ impl Baker<'_> {
             .into_iter()
             .filter_map(|action| self.select("Weapon_Switch", &[action], 1.))
             .collect();
+        for part in &parts {
+            self.put(
+                &format!("U2_{}", part.1.agent_action.trim_start_matches("U_N_")),
+                part.clone(),
+            );
+        }
         if let Some(clip) = weapon_switch(&self.rig, &self.clips["Idle_Rifle"].0, &mask, &parts) {
             self.put("Weapon_Switch", clip);
         }
@@ -781,6 +1061,7 @@ impl Baker<'_> {
             let seq = clip_from_keys(&IrAnimSequence::new(slot), &keys, base.len());
             let mut info = self.clips["Idle_Rifle"].1.clone();
             info.agent_action = "U2_HitRagdoll".into();
+            info.playback.clear();
             info.deviation = true;
             info.reason = Some(format!(
                 "Synthesized {} flinch in place of runtime ragdoll",
@@ -824,6 +1105,8 @@ fn weapon_switch(
     parts: &[Clip],
 ) -> Option<Clip> {
     let mut info = parts.first()?.1.clone();
+    info.base = Some("Idle_Rifle".into());
+    info.layered = true;
     let mut template = IrAnimSequence::new("Weapon_Switch");
     let duration = |seq: &IrAnimSequence| f64::from(seq.num_frames) / f64::from(seq.rate);
     let total: f64 = parts.iter().map(|(seq, _)| duration(seq)).sum();
@@ -853,6 +1136,7 @@ fn weapon_switch(
     let mut elapsed = 0.;
     for (i, (seq, part)) in parts.iter().enumerate() {
         if i > 0 {
+            info.playback.extend_from_slice(&part.playback);
             info.agent_action
                 .push_str(&format!(" + {}", part.agent_action));
             if info.source_clip != part.source_clip {
@@ -980,6 +1264,7 @@ mod tests {
         actions: Vec<ResolvedScript>,
     ) -> Baker<'a> {
         Baker {
+            agent: "test",
             skaarj: false,
             rig: Rig::new(mesh),
             source,
@@ -991,7 +1276,7 @@ mod tests {
     }
 
     #[test]
-    fn child_clock_and_fractional_offsets_survive_resolution() {
+    fn parent_clock_and_fractional_offsets_survive_resolution() {
         let mesh = IrSkeletalMesh::new("test");
         let source = [sample()];
         let mut outer = direct("outer", 0.);
@@ -1004,11 +1289,70 @@ mod tests {
         ]);
         let b = baker(&mesh, &source, vec![outer, direct("child", 0.5)]);
         let (seq, info) = b.resolve("outer", 0.8, true).unwrap();
-        assert_eq!(seq.rate, 12.);
-        assert_eq!(seq.tracks[0].translations[0][0], 2.);
+        assert!((seq.rate - 8.4).abs() < 1e-5);
+        assert_eq!(seq.tracks[0].translations[0][0], 1.75);
+        assert_eq!(seq.tracks[0].translations[2][0], 0.75);
         let report = serde_json::to_value(info).unwrap();
-        assert_eq!(report["start_frame"], 2);
+        assert_eq!(report["start_frame"], 1);
         assert_eq!(report["start_frame_exact"], 1.75);
+    }
+
+    #[test]
+    fn parity_detects_wrong_clock_phase_and_joint_keys_in_serialized_psa() {
+        use crate::export::psa::export_psa;
+        let mut mesh = IrSkeletalMesh::new("test");
+        mesh.skeleton.add_bone(IrBone::new("Bip01 Spine1", -1));
+        let source = [sample()];
+        let mut b = baker(&mesh, &source, vec![direct("run", 1.)]);
+        b.copy("RunF", &["run"], -0.89);
+        let reference = parity::Reference::capture(&b).unwrap();
+        let (clean, info) = b.clips.remove("RunF").unwrap();
+        let check = |seq: IrAnimSequence| {
+            let mut slots = BTreeMap::from([("RunF".into(), info.clone())]);
+            let bytes = export_psa(&mesh.skeleton, &[seq]).unwrap();
+            reference.measure(&bytes, &mut slots).unwrap();
+            serde_json::to_value(&slots["RunF"].parity).unwrap()
+        };
+        assert_eq!(check(clean.clone())["passed"], true);
+        let mut slow = clean.clone();
+        slow.rate = 18.69;
+        for (i, t) in slow.tracks[0].times.iter_mut().enumerate() {
+            *t = i as f32 / slow.rate;
+        }
+        let m = check(slow);
+        assert_eq!(m["passed"], false);
+        assert!(m["mean_position_error_uu"].as_f64().unwrap() > 0.1);
+        let mut phase = clean.clone();
+        phase.tracks[0].rotations.rotate_left(1);
+        assert_eq!(check(phase)["passed"], false);
+        let mut shifted = clean;
+        shifted.tracks[0].translations[1][2] += 4.;
+        let bad = check(shifted);
+        assert_eq!(bad["passed"], false);
+        assert_eq!(bad["max_position_error_uu"], 4.);
+        assert_eq!(bad["mean_position_error_uu"], 1.);
+    }
+
+    #[test]
+    fn offline_socket_uses_local_skinned_palm_and_ignores_attachment_geometry() {
+        let mut ch = IrCharacter::new("palm");
+        let mut hand = IrBone::new("Bip01 R Hand", -1);
+        hand.bind_translation = [5., 10., 5.];
+        hand.bind_rotation = rotator_quat([0, 16384, 0]);
+        ch.skeleton.add_bone(hand);
+        ch.skeleton.add_bone(IrBone::new("Bip01 R Finger1", 0));
+        ch.skeleton.add_bone(IrBone::new("Bone_weapon", 0));
+        for (bone, x) in [(0, 1.), (0, 2.), (1, 3.), (1, 4.), (2, 100.)] {
+            let mut v = IrVertex::new([5., 10. + x, 5.], [0.; 2]);
+            v.influences.push(IrInfluence { bone, weight: 1. });
+            ch.mesh.vertices.push(v);
+        }
+        ch.sync_mesh_skeleton();
+        let mut tags = vec![];
+        palm_socket(&mut ch, &mut tags).unwrap();
+        assert_eq!(tags[0].tag, "righthand");
+        let local = ch.skeleton.bones[3].bind_translation;
+        assert!(len(sub(local, [2.5, 0., 0.])) < 1e-5);
     }
 
     #[test]
@@ -1139,6 +1483,8 @@ mod tests {
         b.copy("DeathB", &["absent"], 1.);
         let mut report = BakeReport {
             agent: "test".into(),
+            donor_agent: None,
+            parity_passed: false,
             slots: BTreeMap::new(),
             reparent: reparent::Audit::default(),
             unresolved: b.unresolved,

@@ -47,6 +47,10 @@ use super::verify::{
 pub struct PortOptions {
     /// Target character / package name (sanitized to valid UE2 identifier).
     pub name: String,
+    /// Optional movement/combat donor for the Golem bake.
+    pub golem_donor_agent: Option<PathBuf>,
+    /// Generate a U2AnimRuntime rules subclass alongside the JSON sidecars.
+    pub golem_rules_uc: bool,
     /// Optional UT2004 install root for live stock baseline measurement and
     /// stock `.upl` name-collision checks.
     pub ut2004_root: Option<PathBuf>,
@@ -90,6 +94,8 @@ impl PortOptions {
     pub fn new(name: impl Into<String>) -> Self {
         PortOptions {
             name: name.into(),
+            golem_donor_agent: None,
+            golem_rules_uc: false,
             ut2004_root: None,
             target_height_override: None,
             target_floor_override: None,
@@ -429,7 +435,7 @@ pub fn port_bundle_to_ut2004(bundle: PortSourceBundle, opts: &PortOptions) -> Re
 
 pub(super) fn stage(
     mut bundle: PortSourceBundle,
-    mut bake: Option<super::golem_bake::BakeReport>,
+    mut bake: Option<&mut super::golem_bake::BakeReport>,
     opts: &PortOptions,
 ) -> Result<PortOutput> {
     let package_name = sanitize_name(&opts.name);
@@ -1731,7 +1737,7 @@ pub(super) fn stage(
     // 5g. Gameplay attach points: every tag UT2004 script asks for
     // (`righthand` for the third-person gun, `head` for headshots, gib and
     // blood spots) on a helper bone matching stock's frame.
-    if calibrate_motion {
+    if calibrate_motion || bake.is_some() {
         if let Some((_, ref stock_ch)) = stock_match {
             let stock_mesh = stock_ch.mesh.clone();
             let stock_rig = Rig::new(&stock_mesh);
@@ -1767,6 +1773,10 @@ pub(super) fn stage(
                 }
             }
         }
+    }
+
+    if bake.is_some() {
+        super::golem_bake::palm_socket(&mut bundle.closure.character, &mut bundle.attach_tags)?;
     }
 
     // Team skins for every skinned slot; the writer keeps the first two.
@@ -2102,13 +2112,6 @@ pub(super) fn stage(
         files.insert(PathBuf::from("port_report.json"), json_bytes);
     }
 
-    if let Some(report) = bake {
-        files.insert(
-            PathBuf::from(format!("{}.bake_report.json", summary.package_name)),
-            serde_json::to_vec_pretty(&report)
-                .map_err(|e| crate::error::ParseError::Unsupported(e.to_string()))?,
-        );
-    }
     Ok(PortOutput {
         summary,
         files,

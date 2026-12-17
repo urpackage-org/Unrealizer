@@ -6,6 +6,11 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
+## Unreal II Golem bake and runtime data (2026-12-16)
+
+- [Golem bake](docs/ut2004-porting.md#opt-in-to-golem-agent-timing) reads the exported PSA back against the agent-driven source. MarineMedium, SkaarjLight and Aida with MercFem passed 298 measured slots. All seven ordinary MarineMedium output files matched the flag-off baseline.
+- The port emits a palm-centred attachment, JSON rules and an optional UnrealScript subclass. Skaarj GAL clears the upper channel on lateral runs and supplies no fixed yaw. In-game runtime verification remains open.
+
 ## Animation 1:1 Parity Across UE1–UE5 & `v0.3.32` Release (2026-12-16)
 
 - **All 4 phases of Unreal Engine 1–5 animation parity shipped** (implemented with Codex `codex_run`, cross-family reviewed by Claude `sonnet`):

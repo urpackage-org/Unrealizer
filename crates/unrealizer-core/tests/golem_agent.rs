@@ -201,6 +201,8 @@ action Test {
         if (Ready) script str("} // rate", Direction);
         else script "Café"; // blend 2;
         keepset .4 .4;
+        chance 3 script "A";
+        blendin .2; blendout .3; waitblendout 1;
     }
 }
 action Test { call Other; }"#;
@@ -209,7 +211,11 @@ action Test { call Other; }"#;
     assert_eq!(actions[0].name, "Test");
     assert_eq!(actions[1].directives[0].arguments, "Other");
     let directives = &actions[0].directives;
-    assert_eq!(directives.len(), 4);
+    assert_eq!(directives.len(), 9);
+    assert_eq!(directives[4].arguments, "3");
+    assert_eq!(directives[6].command, "blendin");
+    assert_eq!(directives[7].command, "blendout");
+    assert_eq!(directives[8].command, "waitblendout");
     assert_eq!(directives[1].arguments, r#"str("} // rate", Direction)"#);
     assert_eq!(directives[2].arguments, r#""Café""#);
     assert_eq!(directives[3].line, 6);

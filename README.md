@@ -282,6 +282,7 @@ cargo run -p unrealizer-cli -- games [<install-or-project-dir>...]
 cargo run -p unrealizer-cli -- recipe check <x.recipe.json>...
 cargo run -p unrealizer-cli -- recipe gallery <dir> -o <dir>/index.html
 cargo run -p unrealizer-cli -- port-ut2004 <pkg|.gem|.upk|.umd|.uasset> [--from ue1..ue5] [--precision] [--retarget-mode auto|rebind|preserve] [--asset A] [--skins S] [--anim-pkg P] [--export-glb out.glb] [--keep-source-grip] [--compile] -o out-dir/
+cargo run -p unrealizer-cli -- port-ut2004 <character.gem> --from unreal2 --golem-bake [--golem-donor-agent MercFem] [--golem-rules-uc] -o out-dir/
 cargo run -p unrealizer-cli -- verify-ut2004 <built.ukx|built.u> [--mesh M] [--upl U] [--strict]
 cargo run -p unrealizer-cli -- mcp setup
 cargo run -p unrealizer-cli -- mcp --output-dir ./mcp-out

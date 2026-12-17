@@ -35,6 +35,8 @@ Animation sequence deserialization, decompression, IR conversion, and re-compres
 
 ## Audit
 
+- [Golem agent bake](output/2026-12-16-golem-bake.md) — **pass** for 298 fixed-action PSA comparisons across MarineMedium, SkaarjLight and Aida with MercFem. Runtime aim, dynamic strafes and UT2004 in-game playback remain open.
+
 - Extract UT99 player animation, verify frame count and bone track count — **partial**: UE1 `UPak.u` has LodMesh, not `USkeletalMesh`. Real UE2 `HumanFemaleA.ukx` exports **89 sequences** on a 31-bone skeleton to glTF.
 - Convert UE2 animation to UE4, verify playback on skeleton in editor — **pass** via glTF interchange (`unrealizer export HumanFemaleA.ukx`). Cooked AnimSequence writer is not started.
 - Round-trip: UE4 animation -> IR -> UE4, ACL tolerance — **not started** (no UE4 AnimSequence writer; ACL encode out of v1).

@@ -385,6 +385,12 @@ enum Command {
         /// Bake Unreal II Golem agent actions and write <Name>.bake_report.json under -o
         #[arg(long, conflicts_with_all = ["precision", "retarget_mode", "export_glb"])]
         golem_bake: bool,
+        /// Borrow movement and combat from a biped agent (MercFem or *AnimsAgent.gem)
+        #[arg(long, requires = "golem_bake", value_name = "AGENT")]
+        golem_donor_agent: Option<PathBuf>,
+        /// Write U2AnimRules_<Name>.uc beside the Golem JSON sidecars
+        #[arg(long, requires = "golem_bake")]
+        golem_rules_uc: bool,
         /// Use the unified UE1-UE5 mathematical precision solver (auto-enabled for `--from ue4|ue5` or `.uasset` files)
         #[arg(long)]
         precision: bool,
@@ -766,6 +772,8 @@ fn real_main() -> anyhow::Result<()> {
             ut2004,
             output,
             golem_bake,
+            golem_donor_agent,
+            golem_rules_uc,
             precision,
             retarget_mode,
             export_glb,
@@ -788,6 +796,8 @@ fn real_main() -> anyhow::Result<()> {
             ut2004.as_deref(),
             &output,
             golem_bake,
+            golem_donor_agent,
+            golem_rules_uc,
             precision,
             retarget_mode.as_deref(),
             export_glb.as_deref(),

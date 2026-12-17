@@ -65,6 +65,8 @@ pub fn run(
     ut2004: Option<&Path>,
     output: &Path,
     golem_bake: bool,
+    golem_donor_agent: Option<PathBuf>,
+    golem_rules_uc: bool,
     precision: bool,
     retarget_mode: Option<&str>,
     export_glb: Option<&Path>,
@@ -127,6 +129,8 @@ pub fn run(
 
     let mut opts = PortOptions::new(name.unwrap_or_default());
     opts.ut2004_root = ut2004_root.clone();
+    opts.golem_donor_agent = golem_donor_agent;
+    opts.golem_rules_uc = golem_rules_uc;
     opts.align_weapon_hold = !keep_source_grip;
     opts.keep_source_clips = keep_source_clips;
     opts.team_search_paths = team_search_paths(source, skins);
@@ -688,7 +692,18 @@ fn write_bake_report(
     }
     let path = PathBuf::from(format!("{name}.bake_report.json"));
     let bytes = files.remove(&path).context("missing Golem bake report")?;
-    write_staged_files(output, &HashMap::from([(path, bytes)]))
+    let mut sidecars = HashMap::from([(path, bytes)]);
+    for path in [
+        format!("{name}.anim_rules.json"),
+        format!("U2AnimRules_{name}.uc"),
+    ]
+    .map(PathBuf::from)
+    {
+        if let Some(data) = files.remove(&path) {
+            sidecars.insert(path, data);
+        }
+    }
+    write_staged_files(output, &sidecars)
 }
 
 fn write_staged_files(stage_root: &Path, files: &HashMap<PathBuf, Vec<u8>>) -> anyhow::Result<()> {
@@ -1042,6 +1057,8 @@ mod tests {
             let report = format!("{name}.bake_report.json");
             let mut files = HashMap::from([
                 (PathBuf::from(&report), name.as_bytes().to_vec()),
+                (PathBuf::from(format!("{name}.anim_rules.json")), vec![]),
+                (PathBuf::from(format!("U2AnimRules_{name}.uc")), vec![]),
                 (PathBuf::from("port_report.json"), vec![]),
             ]);
             assert!(
@@ -1050,6 +1067,13 @@ mod tests {
             write_bake_report(&output, Some(&install), name, &mut files).unwrap();
             write_staged_files(&install, &files).unwrap();
             assert!(!install.join(report).exists());
+            for sidecar in [
+                format!("{name}.anim_rules.json"),
+                format!("U2AnimRules_{name}.uc"),
+            ] {
+                assert!(output.join(&sidecar).exists());
+                assert!(!install.join(sidecar).exists());
+            }
         }
         assert!(install.join("port_report.json").exists());
         std::fs::create_dir_all(install.join("System")).unwrap();

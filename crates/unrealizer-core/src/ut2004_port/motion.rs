@@ -921,7 +921,7 @@ pub fn add_stock_sockets(
     }
     let first_new = ch.skeleton.bones.len();
     for (tag, pb, ..) in &plan {
-        ch.skeleton.bones.push(crate::ir::IrBone {
+        ch.skeleton.add_bone(crate::ir::IrBone {
             name: format!("ut_{}", tag.replace(' ', "_")),
             parent: *pb as i32,
             bind_translation: [0.0; 3],

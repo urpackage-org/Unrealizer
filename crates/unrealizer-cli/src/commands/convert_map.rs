@@ -168,13 +168,16 @@ pub fn run(
         std::fs::write(output_dir.join(&bin_name), &doc.bin)?;
     }
 
+    let mut pngs = Vec::with_capacity(texture_files.len());
     for (file_name, texture) in texture_files {
-        let png = match embedded_pngs.remove(&file_name) {
-            Some(png) => png,
-            None => encode_texture_png(texture).context("failed to encode texture PNG")?,
-        };
-        std::fs::write(output_dir.join("textures").join(&file_name), png)?;
+        let path = output_dir.join("textures").join(&file_name);
+        match embedded_pngs.remove(&file_name) {
+            Some(png) => std::fs::write(&path, png)
+                .with_context(|| format!("failed to write {}", path.display()))?,
+            None => pngs.push((path, texture)),
+        }
     }
+    super::write_texture_pngs(&pngs)?;
 
     let resolved = closure.texture_status.iter().filter(|(_, ok)| *ok).count();
     let unresolved: Vec<&str> = closure
@@ -246,12 +249,12 @@ pub fn run(
         "actors": actors,
         "report": closure.report,
     });
-    serde_json::to_writer_pretty(
+    super::write_json(
         std::fs::File::create(output_dir.join("map.json"))?,
         &manifest,
     )?;
     if let Some(report_path) = report_path {
-        serde_json::to_writer_pretty(std::fs::File::create(report_path)?, &manifest)?;
+        super::write_json(std::fs::File::create(report_path)?, &manifest)?;
     }
 
     let placed = closure.actors.iter().filter(|(_, m)| m.is_some()).count();

@@ -92,7 +92,7 @@ pub fn resolve_ue2_slots_from_search(
         let mut search = crate::convert::map::PackageSearch::new(search_dirs.to_vec());
         let found = crate::convert::map::resolve_ue2_material_refs(pkg, data, &refs, &mut search);
         for (&i, resolved) in missing.iter().zip(found) {
-            let Some(res) = resolved else { continue };
+            let Some(mut res) = resolved else { continue };
             if res.diffuse.is_some() {
                 if closure.emissive_textures.len() <= i {
                     closure.emissive_textures.resize(i + 1, None);
@@ -100,10 +100,10 @@ pub fn resolve_ue2_slots_from_search(
                 if closure.reflections.len() <= i {
                     closure.reflections.resize(i + 1, None);
                 }
-                closure.emissive_textures[i] = res.emissive.clone();
-                closure.reflections[i] = res.reflection.clone();
+                closure.emissive_textures[i] = res.emissive.take();
+                closure.reflections[i] = res.reflection.take();
             }
-            let Some(texture) = res.diffuse.or(res.emissive) else {
+            let Some(texture) = res.diffuse.take().or(res.emissive.take()) else {
                 continue;
             };
             let slot = &closure.character.mesh.materials[i];
@@ -941,7 +941,7 @@ fn apply_eca_skins(
     let mut search = crate::convert::map::PackageSearch::new(search_dirs.to_vec());
     let loaded = search.take("PlayerSkins");
     let mut packages: Vec<(&Package, &[u8])> = extra_packages.to_vec();
-    packages.extend(loaded.iter().map(|(p, d)| (p, d.as_slice())));
+    packages.extend(loaded.iter().map(|a| (&a.0, a.1.as_slice())));
     let mut resolved = 0;
     for (i, name) in missing {
         let found = packages.iter().find_map(|(p, d)| {
@@ -1081,7 +1081,7 @@ fn finish_ue1_skins(
         loaded.extend(wanted.iter().filter_map(|name| search.take(name)));
     }
     let mut packages: Vec<(&Package, &[u8])> = extra_packages.to_vec();
-    packages.extend(loaded.iter().map(|(p, d)| (p, d.as_slice())));
+    packages.extend(loaded.iter().map(|l| (&l.0, l.1.as_slice())));
     resolve_slot_textures(closure, pkg, data, &packages);
 
     apply_script_skins(closure, pkg, data, &packages);
@@ -1102,11 +1102,12 @@ fn finish_ue1_skins(
                         .iter()
                         .any(|e| e.object_name.eq_ignore_ascii_case(&format!("{base}1")))
                 })
-                .map(|(p, d)| ((*p).clone(), d.to_vec()))
+                .map(|(p, d)| std::sync::Arc::new(((*p).clone(), d.to_vec())))
                 .or_else(|| search.take(skin_package));
-            if let Some((skin_pkg, skin_data)) = found {
+            if let Some(found) = found {
+                let (skin_pkg, skin_data) = &*found;
                 let class = skins.as_ref().map(|s| s.class.clone()).unwrap_or_default();
-                apply_default_skin(closure, &skin_pkg, &skin_data, base, &class);
+                apply_default_skin(closure, skin_pkg, skin_data, base, &class);
             }
         }
     }
@@ -2212,8 +2213,10 @@ fn attach_golem_static_meshes(
     use crate::ir::{IrInfluence, IrMeshMaterial, IrMeshSection, IrVertex};
 
     let mut search = PackageSearch::new(search_dirs.to_vec());
-    let mut usx_cache: std::collections::HashMap<String, Option<(Package, Vec<u8>)>> =
-        std::collections::HashMap::new();
+    let mut usx_cache: std::collections::HashMap<
+        String,
+        Option<crate::convert::map::SharedPackage>,
+    > = std::collections::HashMap::new();
 
     let is_dummy =
         closure.character.mesh.vertices.len() <= 3 && closure.character.mesh.indices.len() <= 3;
@@ -2257,7 +2260,7 @@ fn attach_golem_static_meshes(
             let loaded = search.take(pkg_name);
             usx_cache.insert(key.clone(), loaded);
         }
-        let Some(Some((ref usx_pkg, ref usx_data))) = usx_cache.get(&key) else {
+        let Some(Some(usx)) = usx_cache.get(&key) else {
             closure.manifest.entries.push(ClosureManifestEntry {
                 source_name: att.static_mesh_path.clone(),
                 source_class: "StaticMesh".into(),
@@ -2267,7 +2270,7 @@ fn attach_golem_static_meshes(
             });
             continue;
         };
-        let Ok(sm) = load_static_mesh(usx_pkg, usx_data, mesh_name, &mut search) else {
+        let Ok(sm) = load_static_mesh(&usx.0, &usx.1, mesh_name, &mut search) else {
             closure.manifest.entries.push(ClosureManifestEntry {
                 source_name: att.static_mesh_path.clone(),
                 source_class: "StaticMesh".into(),

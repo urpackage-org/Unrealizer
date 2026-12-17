@@ -328,10 +328,45 @@ pub fn port(
         serde_json::to_vec_pretty(&rules).map_err(json_error)?,
     );
     if opts.golem_rules_uc {
+        if name.eq_ignore_ascii_case("U2AnimRuntime") {
+            return Err(ParseError::Unsupported(
+                "character name conflicts with U2AnimRuntime".into(),
+            ));
+        }
+        let upl = output
+            .files
+            .get(Path::new(&format!("System/{name}.upl")))
+            .ok_or_else(|| ParseError::EmptyAsset("missing Golem UPL".into()))?;
+        let records = super::parse_upl(&String::from_utf8_lossy(upl));
+        let record = records
+            .first()
+            .ok_or_else(|| ParseError::EmptyAsset("missing Golem player record".into()))?;
+        let mesh = record
+            .mesh()
+            .ok_or_else(|| ParseError::EmptyAsset("missing Golem mesh path".into()))?;
+        let short = mesh.rsplit('.').next().unwrap_or(mesh);
         output.files.insert(
-            format!("U2AnimRules_{name}.uc").into(),
-            rules.unrealscript(name)?.into_bytes(),
+            format!("U2AnimRuntime/Classes/U2AnimRules_{short}.uc").into(),
+            rules
+                .unrealscript(short, mesh, record.species().unwrap_or_default())?
+                .into_bytes(),
         );
+        // Ship the matching runtime with the CLI. Multiple ports in the same
+        // tree accumulate mesh classes without coupling character packages.
+        macro_rules! stage_runtime {
+            ($dir:literal, $file:literal) => {
+                output.files.insert(
+                    concat!($dir, $file).into(),
+                    include_bytes!(concat!("../../../../runtime/U2AnimRuntime/", $file)).to_vec(),
+                );
+            };
+        }
+        stage_runtime!("U2AnimRuntime/", "Classes/U2AnimRules.uc");
+        stage_runtime!("U2AnimRuntime/", "Classes/U2AnimDriver.uc");
+        stage_runtime!("U2AnimRuntime/", "Classes/U2AnimDirector.uc");
+        stage_runtime!("U2AnimRuntime/", "Classes/U2AnimMutator.uc");
+        stage_runtime!("System/", "U2AnimRuntime.int");
+        stage_runtime!("System/", "U2AnimRuntime.ucl");
     }
     Ok(output)
 }
@@ -1273,6 +1308,37 @@ mod tests {
             clips: BTreeMap::new(),
             unresolved: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn runtime_defaults_use_mesh_identity_and_only_native_triggers() {
+        let mut mesh = IrSkeletalMesh::new("test");
+        for bone in ["Spine1", "Spine2", "Neck", "L Clavicle", "R Clavicle"] {
+            mesh.skeleton
+                .add_bone(IrBone::new(format!("Bip01 {bone}"), -1));
+        }
+        let source = [sample()];
+        let mut b = baker(&mesh, &source, vec![direct("Move", 0.)]);
+        b.copy("Idle_Rifle", &["Move"], 1.);
+        let rules = rules::Rules::personality(&b);
+        for slot in ["RunF", "DodgeF", "U2_DodgeF", "TurnL", "TurnR"] {
+            b.copy(slot, &["Move"], 1.);
+        }
+        // A spare raw dodge must not override an authored flip.
+        let rules = rules.finish(&b);
+        let uc = rules
+            .unrealscript("DemoMesh", "Demo.DemoMesh", "Demo.MySpecies")
+            .unwrap();
+        assert!(uc.starts_with("class U2AnimRules_DemoMesh extends U2AnimRules;\n\ndefaultproperties\n{\n    MeshPath=\"Demo.DemoMesh\"\n    SpeciesPath=\"Demo.MySpecies\""));
+        assert!(uc.contains("Idles(0)=(WeaponIdle=Idle_Rifle,Clip=Idle_Rifle,Weight=1)"));
+        assert!(uc.contains("Actions(0)=(Slot=DodgeF,Clip=DodgeF,BlendIn=0,Hold=0,BlendOut=0)"));
+        assert!(uc.contains("Actions(1)=(Slot=RunF,Clip=RunF,"));
+        assert_eq!(uc.matches("    Turns(").count(), 4);
+        assert!(uc.contains("LookCount=0"));
+        assert!(!uc.contains("Slot=U2_") && !uc.contains("bPose=True"));
+        assert!(rules
+            .unrealscript("DemoMesh", "Demo.DemoMesh", "bad\"\n")
+            .is_err());
     }
 
     #[test]

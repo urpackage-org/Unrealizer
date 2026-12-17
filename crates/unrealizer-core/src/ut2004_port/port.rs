@@ -49,7 +49,7 @@ pub struct PortOptions {
     pub name: String,
     /// Optional movement/combat donor for the Golem bake.
     pub golem_donor_agent: Option<PathBuf>,
-    /// Generate a U2AnimRuntime rules subclass alongside the JSON sidecars.
+    /// Stage U2AnimRuntime with a rules subclass for the exported mesh.
     pub golem_rules_uc: bool,
     /// Optional UT2004 install root for live stock baseline measurement and
     /// stock `.upl` name-collision checks.

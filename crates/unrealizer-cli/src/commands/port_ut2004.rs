@@ -204,6 +204,20 @@ pub fn run(
         let install = ut2004_install
             .as_ref()
             .expect("checked above when compile is true");
+        if golem_bake && golem_rules_uc {
+            // UCC skips existing .u files. Rebuild the shared rules package
+            // even on the second and subsequent characters in this tree.
+            use unrealizer_core::script::compile;
+            let plan = compile::plan(install, "U2AnimRuntime").map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(plan.can_run(), "{}", plan.problems.join("; "));
+            compile::register(&plan)?;
+            let runtime = compile::run(&plan)?;
+            anyhow::ensure!(
+                runtime.success,
+                "U2AnimRuntime compile failed:\n{}",
+                runtime.log
+            );
+        }
         Some(run_compile_and_verify(
             install,
             &result.summary.package_name,
@@ -693,15 +707,9 @@ fn write_bake_report(
     let path = PathBuf::from(format!("{name}.bake_report.json"));
     let bytes = files.remove(&path).context("missing Golem bake report")?;
     let mut sidecars = HashMap::from([(path, bytes)]);
-    for path in [
-        format!("{name}.anim_rules.json"),
-        format!("U2AnimRules_{name}.uc"),
-    ]
-    .map(PathBuf::from)
-    {
-        if let Some(data) = files.remove(&path) {
-            sidecars.insert(path, data);
-        }
+    let rules = PathBuf::from(format!("{name}.anim_rules.json"));
+    if let Some(data) = files.remove(&rules) {
+        sidecars.insert(rules, data);
     }
     write_staged_files(output, &sidecars)
 }
@@ -1058,7 +1066,10 @@ mod tests {
             let mut files = HashMap::from([
                 (PathBuf::from(&report), name.as_bytes().to_vec()),
                 (PathBuf::from(format!("{name}.anim_rules.json")), vec![]),
-                (PathBuf::from(format!("U2AnimRules_{name}.uc")), vec![]),
+                (
+                    PathBuf::from(format!("U2AnimRuntime/Classes/U2AnimRules_{name}Mesh.uc")),
+                    vec![],
+                ),
                 (PathBuf::from("port_report.json"), vec![]),
             ]);
             assert!(
@@ -1067,13 +1078,12 @@ mod tests {
             write_bake_report(&output, Some(&install), name, &mut files).unwrap();
             write_staged_files(&install, &files).unwrap();
             assert!(!install.join(report).exists());
-            for sidecar in [
-                format!("{name}.anim_rules.json"),
-                format!("U2AnimRules_{name}.uc"),
-            ] {
-                assert!(output.join(&sidecar).exists());
-                assert!(!install.join(sidecar).exists());
-            }
+            let sidecar = format!("{name}.anim_rules.json");
+            assert!(output.join(&sidecar).exists());
+            assert!(!install.join(sidecar).exists());
+            assert!(install
+                .join(format!("U2AnimRuntime/Classes/U2AnimRules_{name}Mesh.uc"))
+                .is_file());
         }
         assert!(install.join("port_report.json").exists());
         std::fs::create_dir_all(install.join("System")).unwrap();

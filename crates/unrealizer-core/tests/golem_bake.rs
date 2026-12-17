@@ -15,6 +15,60 @@ fn unreal2_root() -> Option<PathBuf> {
         .find(|root| root.is_dir())
 }
 
+fn check_runtime(output: &PortOutput) -> &str {
+    let name = &output.summary.package_name;
+    let class = format!("U2AnimRules_{name}Mesh");
+    let path = PathBuf::from(format!("U2AnimRuntime/Classes/{class}.uc"));
+    let uc = std::str::from_utf8(&output.files[&path]).unwrap();
+    assert!(uc.starts_with(&format!("class {class} extends U2AnimRules;\n\ndefaultproperties\n{{\n    MeshPath=\"{name}.{name}Mesh\"\n")));
+    assert!(!uc.contains("schema_version") && !uc.contains("runtime_sequence"));
+    assert!(uc.contains("TurnRateThreshold=5.493164\n    MoveThreshold=5\n    LandSpeed=100"));
+    assert!(uc.contains(
+        "Turns(7)=(MinDegrees=135,LeftClip=Crouch_TurnL,RightClip=Crouch_TurnR,bCrouched=True"
+    ));
+    assert!(uc.contains("Upper=(Spine1=\"Bip01 Spine1\",Spine2=\"Bip01 Spine2\",Neck=\"Bip01 Neck\",LeftClavicle=\"Bip01 L Clavicle\",RightClavicle=\"Bip01 R Clavicle\")"));
+    let mut slots = std::collections::HashSet::new();
+    for (i, line) in uc
+        .lines()
+        .filter(|s| s.starts_with("    Actions("))
+        .enumerate()
+    {
+        let row = line
+            .strip_prefix(&format!("    Actions({i})=(Slot="))
+            .unwrap();
+        let (slot, clip) = row.split_once(",Clip=").unwrap();
+        assert!(!slot.starts_with("U2_") && slots.insert(slot));
+        let clip = clip.split(',').next().unwrap();
+        assert!(
+            output.character.animations.iter().any(|a| a.name == clip),
+            "{clip}"
+        );
+    }
+    assert_eq!(slots.len(), 47);
+    assert!(uc.contains(
+        "Slot=Rifle_Burst,Clip=U2_Rifle_Burst,BlendIn=0.07538,Hold=0,BlendOut=0.12,bLoop=True)"
+    ));
+    assert!(
+        uc.contains("Slot=Weapon_Switch,Clip=Weapon_Switch,")
+            && uc.matches("bPreMasked=True").count() == 1
+    );
+    assert!(uc.contains(
+        "Slot=Jump_Land,Clip=U2_Jump_Land,BlendIn=0.1,Hold=0.1,BlendOut=0,bPose=True,PoseFrame=0)"
+    ));
+    assert!(uc.contains("Slot=JumpF_Land,Clip=U2_JumpF_Land,BlendIn=0.1,Hold=0.1,BlendOut=0)"));
+    for file in [
+        "U2AnimRuntime/Classes/U2AnimDirector.uc",
+        "U2AnimRuntime/Classes/U2AnimDriver.uc",
+        "U2AnimRuntime/Classes/U2AnimRules.uc",
+        "U2AnimRuntime/Classes/U2AnimMutator.uc",
+        "System/U2AnimRuntime.int",
+        "System/U2AnimRuntime.ucl",
+    ] {
+        assert!(output.files.contains_key(Path::new(file)), "{file}");
+    }
+    uc
+}
+
 fn check_yaw(source: &Path, options: &PortOptions, baked: &PortOutput) {
     if options.ut2004_root.is_some() {
         let bundle = load_unreal2_source(source, None, &[]).unwrap();
@@ -71,6 +125,7 @@ fn aida_and_skaarj_clocks_landing_strafes_and_yaw_if_installed() {
         let mut options = PortOptions::new(name);
         let stock = root.with_file_name("Unreal Tournament 2004");
         options.ut2004_root = stock.is_dir().then_some(stock);
+        options.golem_rules_uc = name == "SkaarjLight";
         let output = golem_bake::port(&source, None, &[], options.clone()).unwrap();
         check_yaw(&source, &options, &output);
         let report: serde_json::Value =
@@ -84,7 +139,21 @@ fn aida_and_skaarj_clocks_landing_strafes_and_yaw_if_installed() {
         assert!(!output
             .files
             .contains_key(Path::new(&format!("U2AnimRules_{name}.uc"))));
+        if !options.golem_rules_uc {
+            assert!(!output.files.keys().any(|p| p.starts_with("U2AnimRuntime")));
+        }
         if name == "SkaarjLight" {
+            let uc = check_runtime(&output);
+            assert!(uc.contains("SpeciesPath=\"xGame.SPECIESSkaarj\""));
+            assert!(uc.contains("IdleMin=1\n    IdleMax=3"));
+            assert!(uc.contains("Idles(4)=(WeaponIdle=None,Clip=U2_Idle5,Weight=1)"));
+            assert!(uc.contains("PitchLimit=115,YawLimit=115"));
+            assert!(uc.contains("PitchSpeed=15,YawSpeed=15"));
+            assert!(uc.contains("Scale=0,Limit=0,Speed=0"));
+            assert_eq!(uc.matches("bClearUpper=True").count(), 2);
+            assert!(
+                uc.contains("Slot=RunL,Clip=RunL,BlendIn=0.4,Hold=0,BlendOut=0.4,bSyncAnimAll=True,bClearUpper=True")
+            );
             check_land_starts(&report);
             assert_eq!(rules["strafes"].as_array().unwrap().len(), 4);
             for st in rules["strafes"].as_array().unwrap() {
@@ -170,13 +239,20 @@ fn marine_medium_agent_bake_if_installed() {
     assert_eq!(action("U2_LG_AmbientRun")["sync_anim_all"], true);
     assert!((action("RunF")["blend_in_s"].as_f64().unwrap() - 0.2).abs() < 1e-6);
     assert!((action("DodgeF")["blend_out_s"].as_f64().unwrap() - 0.2).abs() < 1e-6);
-    let uc = std::str::from_utf8(&output.files[Path::new("U2AnimRules_MarineMedium.uc")]).unwrap();
-    assert!(uc.contains("class U2AnimRules_MarineMedium extends U2AnimRules;"));
-    assert!(uc.contains("fire_blend_s=0.07538") && uc.contains("sequence=\"RunF\""));
-    assert_eq!(
-        uc.matches("    actions(").count(),
-        rules["actions"].as_array().unwrap().len()
-    );
+    let uc = check_runtime(&output);
+    assert!(uc.contains("SpeciesPath=\"xGame.SPECIES_Merc\""));
+    assert!(uc.contains("IdleMin=2\n    IdleMax=5\n    IdleBlendIn=0.4\n    IdleBlendOut=0.2"));
+    assert!(uc.contains("Idles(5)=(WeaponIdle=Idle_Biggun,Clip=U2_BiggunIdle3,Weight=1)"));
+    assert!(uc.contains(
+        "Slot=DoubleJumpF,Clip=U2_DodgeF,BlendIn=0.4,Hold=0.4,BlendOut=0.2,bPose=True,PoseFrame=0)"
+    ));
+    assert!(uc.contains(
+        "Look(0)=(Bone=\"Bip01 Spine1\",PitchScale=0.5,YawScale=0.5,PitchLimit=20,YawLimit=20"
+    ));
+    assert!(uc.contains("PitchSpeed=8,YawSpeed=6,PitchAxis=(X=0,Y=0,Z=1),YawAxis=(X=0,Y=-1,Z=0),bHead=True,bEye=False,BlendIn=0.1)"));
+    assert!(uc.contains("LookCount=4"));
+    assert!(uc.contains("Slot=RunF,Clip=RunF,BlendIn=0.2,Hold=0,BlendOut=0.2,bSyncAnimAll=True"));
+    assert!(uc.contains("RifleRun=(Clip=U2_LG_AmbientRun,BlendIn=0.5)"));
     let run = &report["slots"]["RunF"];
     assert_eq!(run["source_clip"], "RunFrwd02_SS");
     assert_eq!(run["agent_action"], "A_S_RunFrwd");
@@ -290,6 +366,7 @@ fn aida_with_merc_fem_donor_preserves_personality_if_installed() {
     }
     let mut opts = PortOptions::new("Aida");
     opts.golem_donor_agent = Some("MercFem".into());
+    opts.golem_rules_uc = true;
     let output = golem_bake::port(&source, None, &[], opts).unwrap();
     let report: serde_json::Value =
         serde_json::from_slice(&output.files[Path::new("Aida.bake_report.json")]).unwrap();
@@ -320,6 +397,17 @@ fn aida_with_merc_fem_donor_preserves_personality_if_installed() {
     assert_eq!(report["slots"]["DodgeL"]["source_clip"], "FlipLeft_Fr01_LG");
     let rules: serde_json::Value =
         serde_json::from_slice(&output.files[Path::new("Aida.anim_rules.json")]).unwrap();
+    let uc = check_runtime(&output);
+    assert!(uc.contains("IdleMin=3\n    IdleMax=5\n    IdleBlendIn=0.5"));
+    assert!(uc.contains("Idles(0)=(WeaponIdle=None,Clip=Idle_Rest,Weight=3)"));
+    assert!(uc.contains("Slot=DodgeL,Clip=DodgeL,BlendIn=0.3,Hold=0.7,BlendOut=0)"));
+    assert!(uc.contains("Slot=WallDodgeL,Clip=WallDodgeL,BlendIn=0.3,Hold=0.7,BlendOut=0)"));
+    assert!(uc.contains(
+        "Look(1)=(Bone=\"Bip01 Spine2\",PitchScale=0.75,YawScale=0.75,PitchLimit=180,YawLimit=180"
+    ));
+    assert!(uc.contains("Look(3)=(Bone=\"Bip01 Head\",PitchScale=0.925,YawScale=0.925"));
+    assert_eq!(uc.matches("bEye=True").count(), 2);
+    assert!(uc.contains("LookCount=6"));
     assert_eq!(rules["idle_min_s"], 3.);
     assert_eq!(rules["idle_pool"][0]["weight"], 3);
     assert!(output

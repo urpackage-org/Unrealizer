@@ -9,6 +9,8 @@ struct ActionRule
     var bool bPose;             // Sample PoseFrame instead of playing through
     var float PoseFrame;
     var bool bLoop;             // Sustained fire, released by the native channel
+    var bool bSyncAnimAll;     // Inherit ground phase at entry only
+    var bool bClearUpper;      // GAL set AnimUpper {} on this ground cycle
     var bool bPreMasked;        // Already contains the graded upper-body mask
 };
 
@@ -35,6 +37,8 @@ struct LookRule
     var float PitchSpeed, YawSpeed;
     var vector PitchAxis, YawAxis; // Direction controller components (pitch,yaw,roll)
     var bool bHead;
+    var bool bEye;             // Local residual after the head, sibling eyes
+    var float BlendIn;         // Solver channel weight on entry
 };
 
 struct UpperMask
@@ -51,6 +55,7 @@ struct StrafeRule
 
 var string MeshPath, SpeciesPath;
 var array<ActionRule> Actions;
+var ActionRule RifleRun, BiggunRun; // Optional phase-synced ambient upper loops
 var array<IdleRule> Idles;
 var array<TurnRule> Turns;
 var array<LookRule> Look;

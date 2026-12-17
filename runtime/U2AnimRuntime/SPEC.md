@@ -2,6 +2,8 @@
 
 The declaration in [Classes/U2AnimRules.uc](Classes/U2AnimRules.uc) defines the interface. Emit one **concrete**, data-only class per mesh into `U2AnimRuntime/Classes/U2AnimRules_<MeshObjectName>.uc`. Use the mesh object's short Unreal name verbatim, including any `Mesh` suffix. The filename and class name must agree. Make short names unique across the build. The class lives in **U2AnimRuntime**, separate from the character package, so the latter can load on its own.
 
+The mutator spawns one replicated director. On each non-dedicated viewer, `FindRules` loads `U2AnimRuntime.U2AnimRules_` plus `Model.Name`, checks the full mesh path and caches both hits and misses. The timer checks species before spawning the local driver. There is no class registry to edit. Rebuild the shared package with **all** desired subclasses and restart the match after a change. The generator takes both paths from the final UPL, including a custom voice species when present.
+
 Use ordinary UT2004 `defaultproperties` syntax, one entry per line, contiguous zero-based indices, plain decimal numbers, `True` or `False`, and double quotes around paths and names with spaces. Times are game seconds. Angles are degrees. Names compare case-insensitively. Missing names are `None`. Omitted fields of new array entries start at zero, false or None. Replace inherited look records in full. Emit finite nonnegative times, valid skeleton roots and existing clips. The runtime trusts the skeleton data.
 
 ## Top level
@@ -11,10 +13,11 @@ Use ordinary UT2004 `defaultproperties` syntax, one entry per line, contiguous z
 | MeshPath | string | Required exact object path from the UPL Mesh field, e.g. `U2R4MarineBake.U2R4MarineBakeMesh`. No type prefix or quotes inside the value. A mismatch disables binding. |
 | SpeciesPath | string | Empty by default. If set, additionally require an xPawn with this exact species class path, e.g. `XGame.SPECIES_Merc`. A shared stock species alone never opts a mesh in. |
 | Actions | array<ActionRule> | One record per mapped native slot. First match wins. Empty by default. |
+| RifleRun, BiggunRun | ActionRule | Optional slotless ambient upper loops for standing runs. Use Clip and BlendIn. Start all five mask stages at the ground phase, then advance on the clip clock. Empty on Skaarj. |
 | Idles | array<IdleRule> | Standing idle choices. Empty keeps native idle. |
 | Turns | array<TurnRule> | Standing and crouched turn buckets. Empty leaves turn selection to UT. |
-| Look | array<LookRule> | Ordered parent-to-child cumulative targets, up to four. Inherits four Armor records. Use the first LookCount records. |
-| LookCount | int | Number of active parent-to-child entries, default 4. Set 0 to keep native torso control. Values greater than 4 or the available length also leave native control enabled. |
+| Look | array<LookRule> | Ordered parent-to-child cumulative targets, optionally followed by two sibling eyes. Inherits four Armor records. Use the first LookCount records. |
+| LookCount | int | Number of active parent-to-child entries, default 4. Set 0 to keep native torso control. Values greater than 6 or the available length also leave native control enabled. |
 | Upper | UpperMask | Five subtree roots, default Bip01 names below. |
 | Strafe | StrafeRule | Optional lower-body twist. Disabled by default. |
 | IdleMin, IdleMax | float | Minimum and maximum time before another weighted draw, default 2 and 5. Require 0 < IdleMin <= IdleMax. |
@@ -35,9 +38,11 @@ Use ordinary UT2004 `defaultproperties` syntax, one entry per line, contiguous z
 | bPose | bool | Play at zero rate and sample PoseFrame. Requires positive Hold, with bLoop false. Use for a held dodge or stationary land. |
 | PoseFrame | float | Normalized UT sequence position for bPose. Use zero for the first key or a verified full-weight sample in a fallback envelope. UT frame i in an N-frame sequence is i/N. |
 | bLoop | bool | Set for sustained channel-1 fire. Use Hold=0. Ground cycles loop implicitly. Leave false on other actions. |
+| bSyncAnimAll | bool | Copy the preceding ground cycle phase when entering this movement slot. Rate is already in the PSA. |
+| bClearUpper | bool | Clear the controlled upper layer for this ground cycle. Preserve the native weapon clock and allow an ongoing burst to resume. |
 | bPreMasked | bool | Upper actions only. True uses one Spine1 subtree at envelope weight because the keys already contain the graded mask. False uses the three runtime mask levels. Independent of whether a lead-in is baked. |
 
-Ground selection uses the pawn's F/B/L/R `MovementAnims`, `WalkAnims`, `CrouchAnims` and `IdleCrouchAnim`. Supply matching rows such as `RunF`, `WalkB`, `CrouchR` and `Crouch` for rate-1 playback. Give a dodge the matching directional run row for its underlying cycle. Keep Hold zero for ground loops. New movement cycles inherit ground phase. A missing ground row releases to native movement.
+Ground selection uses the pawn's F/B/L/R `MovementAnims`, `WalkAnims`, `CrouchAnims` and `IdleCrouchAnim`. Supply matching rows such as `RunF`, `WalkB`, `CrouchR` and `Crouch` for rate-1 playback. Give a dodge the matching directional run row for its underlying cycle. Keep Hold zero for ground loops. GAL `syncchannel AnimAll` opts movement cycles into phase transfer. A missing ground row releases to native movement.
 
 Air inputs come from `TakeoffStillAnim`, `TakeoffAnims`, `DodgeAnims`, `DoubleJumpAnims`, xPawn `WallDodgeAnims`, `Jump_Land` and `LandAnims`. Emit separate entries for all available directions. Ordinary midair playback stays native. A dodge takes priority over a landing while its envelope runs. For authored flips and moving lands, play the clip through or use its actual lock duration. Do not freeze it as if it were a two-frame pose.
 
@@ -85,7 +90,9 @@ Require Spine2 below Spine1 and the three full-weight branches below Spine2. Thi
 | LookRule.PitchLimit, YawLimit | float | Symmetric absolute angle limits relative to the clamp base, in degrees. Zero locks an axis, 180 permits the full signed range. |
 | LookRule.PitchSpeed, YawSpeed | float | Per-axis response coefficients in inverse seconds. Zero snaps. Positive values use `1-exp(-speed*dt)`. |
 | LookRule.PitchAxis, YawAxis | vector | Signed basis for one degree of input in SetBoneDirection space 0. X maps to rotator pitch, Y to yaw and Z to roll. Defaults (Z=1) and (Y=-1). Calibrate on the ported skeleton. |
-| LookRule.bHead | bool | Last row only. Use the driver's optional local HeadTarget actor instead of the aim ray when available. |
+| LookRule.BlendIn | float | Solver entry ramp in seconds, applied to the target before smoothing. |
+| LookRule.bEye | bool | Independent eye target relative to the smoothed head. Neither eye contributes to the other. |
+| LookRule.bHead | bool | Last non-eye row. Use the driver's optional local HeadTarget actor instead of the aim ray when available. |
 | StrafeRule.Pelvis | name | Pelvis subtree to rotate, typically Bip01 Pelvis. |
 | StrafeRule.CounterBone | name | First torso ancestor below the pelvis, typically Bip01 Spine. Receives the opposite delta. Must be distinct from Look bones. |
 | StrafeRule.Scale | float | Fraction of velocity heading to apply. Zero disables both controllers. |
@@ -100,30 +107,42 @@ Require Spine2 below Spine1 and the three full-weight branches below Spine2. Thi
 | Bip01 Neck | 1 / 1 | 80 / 85 | 10 / 10 |
 | Bip01 Head | 1 / 1 | 35 / 75 | 8 / 6 |
 
-The driver subtracts the preceding smoothed cumulative target before applying each bone. This approximates the original solver with Euler deltas. MercFem's legacy NodeLook uses 180-degree limits and head speeds 15/15. Override those rows for the actual agent. For Skaarj, fold backward heading into ±90 degrees, then scale and clamp. A starting calibration is `Strafe=(Pelvis="Bip01 Pelvis",CounterBone="Bip01 Spine",Scale=1,Limit=85,Speed=10,YawAxis=(Y=-1))`. These Skaarj numbers need rig-specific validation. The available GAL did not establish their exact values.
+The driver subtracts the preceding smoothed cumulative target before applying each body bone. The port uses the UT direction-controller basis of positive roll for pitch and negative yaw for yaw after the mesh origin change. This Euler approximation and the exponential response still need a visual comparison against U2. NodeLook2 stores pitch/yaw in X/Y. Legacy NodeLook stores roll/pitch/yaw, so use Y/Z. Armor ramps both solvers over 0.1 s. Skaarj uses 30/60/115° body limits and a legacy head with 180° limits and speeds 15/15. Aida uses MercFem's 180° weapon chain on the two shared spines and neck. Her own head uses scale 0.925, limits 45/45 and speeds 3/5. Both eyes have yaw limit 10 and speed 20. Weapon aim takes priority on overlapping spine bones. The separate story spine targets remain in JSON.
 
-## Compilable example
+## Generated defaults and approximations
 
-This partial example uses the Marine test package and fallback keys. Its idle look-around, turn threshold, switch release and fire release illustrate configuration choices. Generate the remaining directional and weapon rows from the actual export.
+| Source | Runtime choice |
+|---|---|
+| Armor still | Three equal-weight poses per weapon family, 2–5 s between draws, 0.4 s in. |
+| Aida still | Own three breathing poses with weights 3/1/1, 3–5 s, 0.5 s in. MercFem supplies movement and combat. |
+| Skaarj still | Baked ambient pool with weights 2/2/1/2/1, outer 1–3 s timer, 0.3 s in. UT has no U2 ambient/lowered state. The nested normal/ambient choice is approximated by the selected pool. |
+| Turns | Emit 0/45/90/135° for each available stance. Reuse the baked pair across equivalent buckets. A turn occupies the body layer through release. Interpret Pawn.MinIsTurningRate 1000 as Unreal rotation units/s, or 5.493164°/s. The observed yaw gap approximates U2's desired rotation. |
+| Unspecified transitions | Use the incoming run blend for idle, ground, switch and turn releases (0.2 s on Armor and MercFem, 0.4 s on Skaarj). A missing idle timer uses 2–5 s. MoveThreshold 5 and LandSpeed 100 are UT tuning values. |
+| Fire and switch | Aimed plays once, Burst loops. Use raw `U2_<family>_<action>` with 0.07538 s in and xPawn's 0.12 s release. Skaarj borrows that entry time. Crouched shots use the crouch variant while retaining the native release trigger. The concatenated `Weapon_Switch` already has graded keys, so only it sets bPreMasked. |
+| Air and hits | All three directional dodge families share the raw held dodge where authored. Skaarj releases over 0.4 s. MercFem flips and rolls keep their own UT clips and a 1 s lock including the 0.3 s entry. Takeoff locks include their tween too. Moving lands advance on the raw clip clock for the 0.1 + 0.1 s envelope. Stationary landing holds key zero. Synthesized hit keys already include recovery. |
+| **Unknown Skaarj twist** | RunL/RunR select forward keys and explicitly execute `set AnimUpper {}`. Emit bClearUpper on those two rows only. WalkL/WalkR also use forward keys but keep their upper layer. Neither branch provides a yaw constant or a velocity-to-twist law. Disable the optional pelvis/spine controllers with Scale=0, Limit=0 and Speed=0. Lateral foot direction remains unverified. |
+
+Footsteps already live in the character import script. The driver disables duplicate channel notifies. Swimming, midair cycles, death, gestures and unobservable alert/lowered variants stay outside the generated action table.
+
+## Compilable excerpt
+
+This excerpt shows a subset of generated MarineMedium rows. The generator also emits the remaining actions, both stance tables, full look records and mask roots.
 
 ```uc
-class U2AnimRules_U2R4MarineBakeMesh extends U2AnimRules;
+class U2AnimRules_MarineMediumMesh extends U2AnimRules;
 
 defaultproperties
 {
-    MeshPath="U2R4MarineBake.U2R4MarineBakeMesh"
+    MeshPath="MarineMedium.MarineMediumMesh"
+    SpeciesPath="xGame.SPECIES_Merc"
+    TurnRateThreshold=5.493164
     Idles(0)=(WeaponIdle=Idle_Rifle,Clip=Idle_Rifle,Weight=1)
-    Idles(1)=(WeaponIdle=Idle_Biggun,Clip=Idle_Biggun,Weight=1)
-    Idles(2)=(Clip=Idle_Character01,Weight=1)
-    Turns(0)=(MinDegrees=12,LeftClip=TurnL,RightClip=TurnR,BlendIn=0.4,BlendOut=0.2)
-    Actions(0)=(Slot=RunF,BlendIn=0.2,BlendOut=0.2)
-    Actions(1)=(Slot=DodgeF,BlendIn=0.4,Hold=0.4,BlendOut=0.2,bPose=True,PoseFrame=0.5)
-    Actions(2)=(Slot=Jump_Land,BlendIn=0.1,Hold=0.1,bPose=True,PoseFrame=0.75)
-    Actions(3)=(Slot=Rifle_Aimed,bPreMasked=True,BlendOut=0.12)
-    Actions(4)=(Slot=Rifle_Burst,bPreMasked=True,bLoop=True,BlendOut=0.12)
-    Actions(5)=(Slot=Weapon_Switch,bPreMasked=True,BlendOut=0.2)
-    Actions(6)=(Slot=HitF,Hold=0.05,BlendOut=0.24)
+    Turns(0)=(MinDegrees=0,LeftClip=TurnL,RightClip=TurnR,bCrouched=False,BlendIn=0.4,Hold=0,BlendOut=0.2)
+    Actions(0)=(Slot=RunF,Clip=RunF,BlendIn=0.2,Hold=0,BlendOut=0.2,bSyncAnimAll=True)
+    Actions(1)=(Slot=DodgeF,Clip=U2_DodgeF,BlendIn=0.4,Hold=0.4,BlendOut=0.2,bPose=True,PoseFrame=0)
+    Actions(2)=(Slot=Jump_Land,Clip=U2_Jump_Land,BlendIn=0.1,Hold=0.1,BlendOut=0,bPose=True,PoseFrame=0)
+    Actions(3)=(Slot=Rifle_Aimed,Clip=U2_Rifle_Aimed,BlendIn=0.07538,Hold=0,BlendOut=0.12)
+    Actions(4)=(Slot=Rifle_Burst,Clip=U2_Rifle_Burst,BlendIn=0.07538,Hold=0,BlendOut=0.12,bLoop=True)
+    Actions(5)=(Slot=Weapon_Switch,Clip=Weapon_Switch,BlendIn=0.5,Hold=0,BlendOut=0.2,bPreMasked=True)
 }
 ```
-
-For an unmasked runtime sequence replace the corresponding example entry with e.g. `Actions(3)=(Slot=Rifle_Aimed,Clip=U2_Rifle_Fire,BlendIn=0.07538,BlendOut=0.12)` only if that clip was exported.

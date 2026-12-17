@@ -388,7 +388,7 @@ enum Command {
         /// Borrow movement and combat from a biped agent (MercFem or *AnimsAgent.gem)
         #[arg(long, requires = "golem_bake", value_name = "AGENT")]
         golem_donor_agent: Option<PathBuf>,
-        /// Write U2AnimRules_<Name>.uc beside the Golem JSON sidecars
+        /// Stage U2AnimRuntime and its mesh rules (also built by --compile)
         #[arg(long, requires = "golem_bake")]
         golem_rules_uc: bool,
         /// Use the unified UE1-UE5 mathematical precision solver (auto-enabled for `--from ue4|ue5` or `.uasset` files)

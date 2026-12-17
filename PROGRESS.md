@@ -9,7 +9,7 @@ Current status of the ICM development stages. Every push and PR runs
 ## Unreal II Golem bake and runtime data (2026-12-16)
 
 - [Golem bake](docs/ut2004-porting.md#opt-in-to-golem-agent-timing) reads the exported PSA back against the agent-driven source. MarineMedium, SkaarjLight and Aida with MercFem passed 298 measured slots. All seven ordinary MarineMedium output files matched the flag-off baseline.
-- The port emits a palm-centred attachment, JSON rules and an optional UnrealScript subclass. Skaarj GAL clears the upper channel on lateral runs and supplies no fixed yaw. In-game runtime verification remains open.
+- The [runtime build](runtime/U2AnimRuntime/README.md) emits one mesh subclass per port. Linux 3374 UCC built all three character packages and the shared mutator. The headless DM-Rankin test verified cache discovery, driver binding, idles and rifle bursts. Skaarj lateral runs clear the upper channel. Leg twist and visual parity remain unverified.
 
 ## Animation 1:1 Parity Across UE1–UE5 & `v0.3.32` Release (2026-12-16)
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
-//! Runtime data for the selected GAL branches. Keep UnrealScript properties
-//! and JSON on a single schema. The generated subclass contains only data.
+//! Runtime data for the selected GAL branches. The JSON records source
+//! decisions. Only native triggers and live controls belong in the runtime.
 use super::*;
 use serde_json::{json, Value};
 use std::fmt::Write;
@@ -9,17 +9,76 @@ use std::fmt::Write;
 #[derive(Serialize, Default)]
 pub(super) struct Rules {
     schema_version: u32,
-    actions: Vec<Value>,
-    idle_pool: Vec<Value>,
+    #[serde(serialize_with = "json_rows")]
+    actions: Vec<Action>,
+    #[serde(serialize_with = "json_rows")]
+    idle_pool: Vec<Idle>,
     idle_min_s: f32,
     idle_max_s: f32,
     min_is_turning_rate: f32,
     turns: Vec<Value>,
-    aim: Vec<Value>,
+    #[serde(serialize_with = "json_rows")]
+    aim: Vec<Look>,
     upper_mask: Vec<Value>,
     strafes: Vec<Value>,
     footsteps: Vec<Value>,
     fire_blend_s: f32,
+    #[serde(skip)]
+    hits: Vec<String>,
+}
+
+// Keep the v1 sidecar's sorted keys and exact f32-to-JSON number expansion.
+fn json_rows<S: serde::Serializer, T: Serialize>(
+    rows: &[T],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serde_json::to_value(rows)
+        .map_err(serde::ser::Error::custom)?
+        .serialize(serializer)
+}
+
+#[derive(Serialize)]
+struct Action {
+    sequence: String,
+    runtime_sequence: String,
+    agent: String,
+    agent_action: String,
+    gal_action: String,
+    #[serde(flatten)]
+    timing: Envelope,
+    baked_envelope: bool,
+    baked_mask: bool,
+    wait_blend_out: bool,
+    upper_body: bool,
+    sync_anim_all: bool,
+    fps: f32,
+    duration_s: f32,
+    looping: bool,
+}
+
+#[derive(Serialize)]
+struct Idle {
+    stance: String,
+    sequence: String,
+    weight: u32,
+}
+
+#[derive(Serialize)]
+struct Look {
+    agent: String,
+    solver: String,
+    blend_in_s: f32,
+    bone: String,
+    target: String,
+    clamp_deg: V3,
+    scale: V3,
+    speed: V3,
+    affect_children: bool,
+    relative: bool,
+    local_origin: bool,
+    use_default: bool,
+    process_blend: bool,
+    clamp_base: &'static str,
 }
 
 fn standing(b: &Baker<'_>) -> &'static str {
@@ -99,10 +158,12 @@ impl Rules {
             .collect();
         let mut idle = |stance: &str, seq: &str, index: usize| {
             let weight = weights.get(index).copied().unwrap_or(1);
-            if b.clips.contains_key(seq) {
-                rules
-                    .idle_pool
-                    .push(json!({"stance":stance,"sequence":seq,"weight":weight}));
+            if weight > 0 && weight <= i32::MAX as u32 && b.clips.contains_key(seq) {
+                rules.idle_pool.push(Idle {
+                    stance: stance.into(),
+                    sequence: seq.into(),
+                    weight,
+                });
             }
         };
         if story {
@@ -128,7 +189,7 @@ impl Rules {
 
     fn add_actions(&mut self, b: &Baker<'_>) {
         for (seq, (clip, s)) in &b.clips {
-            if s.deviation || self.actions.iter().any(|a| a["sequence"] == *seq) {
+            if s.deviation || self.actions.iter().any(|a| a.sequence == *seq) {
                 continue;
             }
             let action = branch(b, seq, s);
@@ -140,6 +201,7 @@ impl Rules {
                 b.directives(action, "blend")
                     .next()
                     .and_then(|s| s.parse().ok())
+                    .filter(|s| (0.0..=10.0).contains(s))
                     .unwrap_or(0.)
             } else {
                 b.timing(action, "blendin", b.timing(action, "blend", 0.))
@@ -156,7 +218,8 @@ impl Rules {
             } else {
                 format!("U2_{seq}")
             };
-            let runtime = if b.clips.contains_key(&raw) {
+            // A MercFem flip can coexist with an unused U2_Dodge pose.
+            let runtime = if s.envelope.is_some() && b.clips.contains_key(&raw) {
                 &raw
             } else {
                 seq
@@ -171,15 +234,23 @@ impl Rules {
                     || fire
                     || s.agent_action.ends_with("_Activate")
                     || s.agent_action.ends_with("_Deactivate"));
-            self.actions.push(json!({
-                "sequence": seq, "runtime_sequence": runtime,
-                "agent": s.agent, "agent_action": s.agent_action, "gal_action": action,
-                "blend_in_s": env.blend_in_s, "hold_s": env.hold_s, "blend_out_s": env.blend_out_s,
-                "baked_envelope": s.envelope.is_some(), "baked_mask": s.layered,
-                "wait_blend_out": seq.contains("Turn") && b.directives(action,"waitblendout").any(|v|v=="1"),
-                "upper_body": upper, "sync_anim_all": synced,
-                "fps": clip.rate, "duration_s": s.duration_s, "looping": s.playback[0].looping
-            }));
+            self.actions.push(Action {
+                sequence: seq.clone(),
+                runtime_sequence: runtime.clone(),
+                agent: s.agent.clone(),
+                agent_action: s.agent_action.clone(),
+                gal_action: action.into(),
+                timing: env,
+                baked_envelope: s.envelope.is_some(),
+                baked_mask: s.layered,
+                wait_blend_out: seq.contains("Turn")
+                    && b.directives(action, "waitblendout").any(|v| v == "1"),
+                upper_body: upper,
+                sync_anim_all: synced,
+                fps: clip.rate,
+                duration_s: s.duration_s,
+                looping: s.playback[0].looping,
+            });
             for n in &clip.notifies {
                 if n.function.starts_with("PlayFootStep") {
                     self.footsteps.push(json!({
@@ -199,6 +270,13 @@ impl Rules {
             .map_or(0.07538, |e| e.blend_in_s);
         self.add_actions(b);
         self.look(b, "P_WeaponAim");
+        // Synthesized hits have no measured GAL action.
+        self.hits = b
+            .clips
+            .iter()
+            .filter(|(_, (_, slot))| slot.agent_action == "U2_HitRagdoll")
+            .map(|(name, _)| name.clone())
+            .collect();
         // U2.u supplies TurnAngle separately from the bIsTurning gate.
         // Armor's four GE branches resolve to the same clip for each side.
         if b.clips.contains_key("TurnL") && b.clips.contains_key("TurnR") {
@@ -256,6 +334,7 @@ impl Rules {
                     && pair[1].command == "blend"
             })
             .and_then(|pair| pair[1].arguments.parse::<f32>().ok())
+            .filter(|s| (0.0..=10.0).contains(s))
             .unwrap_or(0.);
         for i in s
             .items
@@ -285,62 +364,247 @@ impl Rules {
             let bone = src
                 .split_once(' ')
                 .map_or_else(|| src.to_owned(), |(_, part)| format!("Bip01 {part}"));
-            self.aim.push(json!({
-                "agent": b.agent, "solver": i.ability, "blend_in_s": blend,
-                "bone": bone, "target": string("TargetNode"),
-                "clamp_deg": vector("RotClamp"), "scale": vector("RotScale"), "speed": vector("RotSpeed"),
-                "affect_children": flag("AffectChildren"), "relative": flag("IsRelative"),
-                "local_origin": flag("LocalOrigin"), "use_default": flag("UseDefault"),
-                "process_blend": flag("UseProcessBlend"),
-                "clamp_base": if string("ClampBaseNode").is_empty(){""}else{"Bip01"}
-            }));
+            if b.rig.bone(&bone).is_none() {
+                continue;
+            }
+            self.aim.push(Look {
+                agent: b.agent.into(),
+                solver: i.ability.clone(),
+                blend_in_s: blend,
+                bone,
+                target: string("TargetNode").into(),
+                clamp_deg: vector("RotClamp"),
+                scale: vector("RotScale"),
+                speed: vector("RotSpeed"),
+                affect_children: flag("AffectChildren"),
+                relative: flag("IsRelative"),
+                local_origin: flag("LocalOrigin"),
+                use_default: flag("UseDefault"),
+                process_blend: flag("UseProcessBlend"),
+                clamp_base: if string("ClampBaseNode").is_empty() {
+                    ""
+                } else {
+                    "Bip01"
+                },
+            });
         }
     }
 
-    pub fn unrealscript(&self, name: &str) -> Result<String> {
-        let mut out =
-            format!("class U2AnimRules_{name} extends U2AnimRules;\n\ndefaultproperties\n{{\n");
-        let value =
-            serde_json::to_value(self).map_err(|e| ParseError::Unsupported(e.to_string()))?;
-        for (field, v) in value.as_object().unwrap() {
-            if let Some(rows) = v.as_array() {
-                for (n, row) in rows.iter().enumerate() {
-                    let fields = row
-                        .as_object()
-                        .unwrap()
-                        .iter()
-                        .filter(|(_, v)| !v.is_null())
-                        .map(|(key, v)| Ok(format!("{key}={}", literal(v)?)))
-                        .collect::<Result<Vec<_>>>()?;
-                    writeln!(out, "    {field}({n})=({})", fields.join(",")).unwrap();
-                }
-            } else {
-                writeln!(out, "    {field}={}", literal(v)?).unwrap();
+    fn action(&self, slot: &str) -> Option<&Action> {
+        self.actions.iter().find(|a| a.sequence == slot)
+    }
+
+    pub fn unrealscript(&self, name: &str, mesh: &str, species: &str) -> Result<String> {
+        if ![mesh, species].iter().all(|s| {
+            s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_.".contains(&c))
+        }) {
+            return Err(ParseError::Unsupported("invalid Golem UPL path".into()));
+        }
+        let mut out = format!(
+            "class U2AnimRules_{name} extends U2AnimRules;\n\ndefaultproperties\n{{\n    MeshPath=\"{mesh}\"\n    SpeciesPath=\"{species}\"\n"
+        );
+        // GAL normally specifies the incoming transition. Use RunF for
+        // releases to movement when there is no separate blendout.
+        let run = self.action("RunF").map_or(0.2, |a| a.timing.blend_in_s);
+        let idle = self
+            .idle_pool
+            .first()
+            .and_then(|i| self.action(&i.sequence));
+        let (min, max) = if self.idle_min_s > 0.
+            && self.idle_max_s >= self.idle_min_s
+            && self.idle_max_s.is_finite()
+        {
+            (self.idle_min_s, self.idle_max_s)
+        } else {
+            (2., 5.)
+        };
+        writeln!(
+            out,
+            "    IdleMin={min}\n    IdleMax={max}\n    IdleBlendIn={}\n    IdleBlendOut={run}",
+            idle.map_or(0.4, |a| a.timing.blend_in_s)
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    TurnRateThreshold={}\n    MoveThreshold=5\n    LandSpeed=100",
+            self.min_is_turning_rate * 360. / 65536.
+        )
+        .unwrap();
+        for (i, idle) in self.idle_pool.iter().enumerate() {
+            let weapon = match idle.stance.as_str() {
+                "Rifle" => "Idle_Rifle",
+                "Biggun" => "Idle_Biggun",
+                _ => "None",
+            };
+            writeln!(
+                out,
+                "    Idles({i})=(WeaponIdle={weapon},Clip={},Weight={})",
+                idle.sequence, idle.weight
+            )
+            .unwrap();
+        }
+        let mut index = 0;
+        for (prefix, crouched) in [("", "False"), ("Crouch_", "True")] {
+            let (Some(l), Some(r)) = (
+                self.action(&format!("{prefix}TurnL")),
+                self.action(&format!("{prefix}TurnR")),
+            ) else {
+                continue;
+            };
+            for turn in &self.turns {
+                writeln!(out, "    Turns({index})=(MinDegrees={},LeftClip={},RightClip={},bCrouched={crouched},BlendIn={},Hold={},BlendOut={run})",
+                    turn["min_deg"], l.runtime_sequence, r.runtime_sequence, l.timing.blend_in_s, l.timing.hold_s).unwrap();
+                index += 1;
             }
         }
+        self.write_actions(&mut out, run);
+        self.write_look(&mut out)?;
+        if self.upper_mask.len() != 5 {
+            return Err(ParseError::Unsupported(
+                "Golem runtime needs all five upper mask roots".into(),
+            ));
+        }
+        let bone = |i: usize| &self.upper_mask[i]["bone"];
+        writeln!(
+            out,
+            "    Upper=(Spine1={},Spine2={},Neck={},LeftClavicle={},RightClavicle={})",
+            bone(0),
+            bone(1),
+            bone(4),
+            bone(2),
+            bone(3)
+        )
+        .unwrap();
+        writeln!(out, "    Strafe=(Pelvis=\"Bip01 Pelvis\",CounterBone=\"Bip01 Spine\",Scale=0,Limit=0,Speed=0,YawAxis=(Y=-1))").unwrap();
         out.push_str("}\n");
         Ok(out)
     }
-}
 
-fn literal(v: &Value) -> Result<String> {
-    match v {
-        Value::Array(a) if a.len() == 3 => Ok(format!(
-            "(X={},Y={},Z={})",
-            literal(&a[0])?,
-            literal(&a[1])?,
-            literal(&a[2])?
-        )),
-        Value::Number(n) if n.is_f64() => Ok(format!("{}", n.as_f64().unwrap() as f32)),
-        Value::Number(_) | Value::Bool(_) => Ok(v.to_string()),
-        Value::String(s)
-            if s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || " _.-+".contains(c)) =>
-        {
-            Ok(format!("\"{s}\""))
+    fn write_actions(&self, out: &mut String, run: f32) {
+        let mut index = 0;
+        for a in &self.actions {
+            let slot = a.sequence.as_str();
+            if slot.starts_with("U2_") || slot.contains("Turn") {
+                continue;
+            }
+            let ground = slot.starts_with("Run")
+                || slot.starts_with("Walk")
+                || (slot.starts_with("Crouch") && !slot.contains('_'));
+            let fire = slot.ends_with("_Aimed") || slot.ends_with("_Burst");
+            let air = slot.ends_with("_Land")
+                || slot.ends_with("_Takeoff")
+                || slot.starts_with("Dodge")
+                || slot.starts_with("WallDodge")
+                || slot.starts_with("DoubleJump");
+            if !ground && !air && !fire && slot != "Weapon_Switch" {
+                continue;
+            }
+            let mut t = a.timing;
+            if ground && t.blend_out_s == 0. {
+                t.blend_out_s = run;
+            }
+            if fire {
+                t.blend_in_s = self.fire_blend_s;
+                t.blend_out_s = 0.12;
+            } else if slot == "Weapon_Switch" {
+                t.blend_out_s = run;
+            } else if !a.baked_envelope && t.hold_s > 0. {
+                // An authored one-shot's lock includes the incoming tween.
+                t.hold_s = (t.hold_s - t.blend_in_s).max(0.);
+            }
+            write!(
+                out,
+                "    Actions({index})=(Slot={slot},Clip={},BlendIn={},Hold={},BlendOut={}",
+                a.runtime_sequence, t.blend_in_s, t.hold_s, t.blend_out_s
+            )
+            .unwrap();
+            if a.baked_envelope && (slot == "Jump_Land" || a.agent_action == "Event_A_Dodge") {
+                out.push_str(",bPose=True,PoseFrame=0");
+            }
+            if slot.ends_with("_Burst") {
+                out.push_str(",bLoop=True");
+            }
+            if a.baked_mask && a.sequence == a.runtime_sequence {
+                out.push_str(",bPreMasked=True");
+            }
+            if ground && a.sync_anim_all {
+                out.push_str(",bSyncAnimAll=True");
+            }
+            if self
+                .strafes
+                .iter()
+                .any(|s| s["sequence"] == slot && s["clear_anim_upper"] == true)
+            {
+                out.push_str(",bClearUpper=True");
+            }
+            out.push_str(")\n");
+            index += 1;
         }
-        _ => Err(ParseError::Unsupported(format!(
-            "invalid Golem default property {v}"
-        ))),
+        for hit in &self.hits {
+            writeln!(
+                out,
+                "    Actions({index})=(Slot={hit},Clip={hit},BlendIn=0,Hold=0,BlendOut=0)"
+            )
+            .unwrap();
+            index += 1;
+        }
+        for (weapon, field) in [("LG", "RifleRun"), ("SH", "BiggunRun")] {
+            if let Some(a) = self.action(&format!("U2_{weapon}_AmbientRun")) {
+                writeln!(
+                    out,
+                    "    {field}=(Clip={},BlendIn={})",
+                    a.sequence, a.timing.blend_in_s
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    fn write_look(&self, out: &mut String) -> Result<()> {
+        // Aida and her donor both control the spine. Weapon aim wins there.
+        // Each eye is a sibling, never a parent of the other eye.
+        let mut count = 0;
+        for bone in [
+            "Bip01 Spine1",
+            "Bip01 Spine2",
+            "Bip01 Neck",
+            "Bip01 Head",
+            "eye_left01",
+            "eye_right01",
+        ] {
+            let Some(node) = self.aim.iter().rev().find(|n| n.bone == bone) else {
+                continue;
+            };
+            let pitch = usize::from(node.solver == "NodeLook");
+            let yaw = pitch + 1;
+            if !node
+                .scale
+                .iter()
+                .chain(&node.clamp_deg)
+                .chain(&node.speed)
+                .all(|v| v.is_finite())
+            {
+                return Err(ParseError::Unsupported(format!(
+                    "invalid look parameters for {bone}"
+                )));
+            }
+            let head = if bone == "Bip01 Head" {
+                "True"
+            } else {
+                "False"
+            };
+            let eye = if bone.starts_with("eye_") {
+                "True"
+            } else {
+                "False"
+            };
+            writeln!(out, "    Look({count})=(Bone=\"{bone}\",PitchScale={},YawScale={},PitchLimit={},YawLimit={},PitchSpeed={},YawSpeed={},PitchAxis=(X=0,Y=0,Z=1),YawAxis=(X=0,Y=-1,Z=0),bHead={head},bEye={eye},BlendIn={})",
+                node.scale[pitch], node.scale[yaw], node.clamp_deg[pitch].abs(), node.clamp_deg[yaw].abs(),
+                node.speed[pitch], node.speed[yaw], node.blend_in_s).unwrap();
+            count += 1;
+        }
+        writeln!(out, "    LookCount={count}").unwrap();
+        Ok(())
     }
 }

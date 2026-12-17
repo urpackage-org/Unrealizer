@@ -27,7 +27,7 @@ var int PreviousYaw, LastHit, LastHealth, MoveDir, DodgeDir;
 var float PreviousZ, PreviousFrame, PreviousFireFrame, IdleRemaining;
 var bool bAirborne;
 var name PreviousBase, PreviousFire, PreviousAction, IdleFamily, GroundSlot;
-var float FootYaw, LegYaw, LookPitch[4], LookYaw[4];
+var float FootYaw, LegYaw, LookAge, LookPitch[6], LookYaw[6];
 var Actor HeadTarget;
 
 function Bind(Pawn P, U2AnimRules R)
@@ -314,7 +314,7 @@ function UpdateGround(bool Moving, float DT)
     if (A.Clip != Ground.Spec.Clip || Ground.bLeaving)
     {
         // Golem syncchannel AnimAll. Only transfer phase between movement cycles.
-        if (Moving && Ground.Spec.Slot != '' && !Ground.bLeaving && !bDodging)
+        if (Moving && A.bSyncAnimAll && Ground.Spec.Slot != '' && !Ground.bLeaving && !bDodging)
             Subject.GetAnimParams(GroundChannel, OldSeq, Phase, Rate);
         StartLayer(Ground, GroundChannel, A);
         if (OldSeq != '' && Phase > 0 && Phase < 1)
@@ -498,14 +498,16 @@ function bool UpdateWeapon()
 {
     local name Seq;
     local float Frame, Rate;
-    local bool Playing, Changed;
+    local bool Playing, Changed, Suppressed;
     local U2AnimRules.ActionRule A;
 
     Subject.GetAnimParams(1, Seq, Frame, Rate);
     Playing = Seq != '' && Subject.IsAnimating(1);
     Changed = Seq != PreviousFire || (Frame < PreviousFireFrame && !Upper.Spec.bLoop);
-    // A dodge can end mid-burst. StartFiring does not restart a running loop.
-    if (bMuted && !bDodging && Upper.Spec.Clip == '' &&
+    // A dodge or lateral run can end mid-burst. Do not restart the loop
+    // every tick while GAL is clearing the upper channel.
+    Suppressed = bDodging || (GroundSlot != '' && Ground.Spec.bClearUpper);
+    if (bMuted && !Suppressed && Upper.Spec.Clip == '' &&
         XP != None && XP.FireState == FS_Looping)
         Changed = true;
     if (Playing && Changed)
@@ -513,8 +515,20 @@ function bool UpdateWeapon()
         if (Resolve(Seq, A))
         {
             bMuted = true;
-            if (!bDodging)
+            if (!Suppressed)
+            {
+                // Stock xPawn keeps the weapon-family trigger while crouched.
+                // Preserve that trigger for native loop release detection.
+                if (Subject.bIsCrouched)
+                {
+                    if (Seq == 'Rifle_Burst' || Seq == 'Biggun_Burst')
+                        Resolve('Crouch_Burst', A);
+                    else if (Seq == 'Rifle_Aimed' || Seq == 'Biggun_Aimed')
+                        Resolve('Crouch_Aimed', A);
+                    A.Slot = Seq;
+                }
                 StartLayer(Upper, UpperChannel, A);
+            }
         }
         else if (Seq != Subject.IdleWeaponAnim)
         {
@@ -522,7 +536,7 @@ function bool UpdateWeapon()
             StopLayer(Upper, UpperChannel);
         }
     }
-    if (Upper.Spec.bLoop && Upper.Spec.Clip != '' &&
+    if (Upper.Spec.bLoop && Upper.Spec.Slot != '' && Upper.Spec.Clip != '' &&
         (!Playing || Seq != Upper.Spec.Slot || (XP != None && XP.FireState != FS_Looping)))
         Upper.bLeaving = true;
 
@@ -542,6 +556,44 @@ function bool UpdateWeapon()
         PreviousFire = '';
     PreviousFireFrame = Frame;
     return Playing && !bMuted && Seq != Subject.IdleWeaponAnim;
+}
+
+// A slotless upper loop is the agent's AmbientRun. A native action wins.
+function UpdateRunUpper()
+{
+    local U2AnimRules.ActionRule A;
+    local name Seq;
+    local float Phase, Rate;
+    local int I;
+
+    if (GroundSlot != '' && Ground.Spec.bClearUpper && !bDodging)
+    {
+        StopLayer(Upper, UpperChannel);
+        return;
+    }
+    if (Upper.Spec.Clip != '' && Upper.Spec.Slot != '')
+        return;
+    if (!bAirborne && !bDodging && GroundSlot == Subject.MovementAnims[MoveDir] &&
+        GroundSlot != '' && !Ground.bLeaving)
+    {
+        if (Subject.IdleWeaponAnim == 'Idle_Rifle')
+            A = Rules.RifleRun;
+        else if (Subject.IdleWeaponAnim == 'Idle_Biggun')
+            A = Rules.BiggunRun;
+    }
+    if (A.Clip == Upper.Spec.Clip)
+        return;
+    if (A.Clip == '' || !Subject.HasAnim(A.Clip))
+    {
+        StopLayer(Upper, UpperChannel);
+        return;
+    }
+    A.bLoop = true;
+    Subject.GetAnimParams(GroundChannel, Seq, Phase, Rate);
+    StartLayer(Upper, UpperChannel, A);
+    if (Phase > 0 && Phase < 1)
+        for (I = 0; I < 5; ++I)
+            Subject.SetAnimFrame(Phase, UpperChannel + I, 0);
 }
 
 function float Follow(float Current, float Target, float Speed, float DT)
@@ -578,6 +630,7 @@ function UpdateLook(float DT)
         View = Subject.Rotation;
         View.Pitch = 256 * Subject.ViewPitch;
     }
+    LookAge += DT;
     View.Pitch = Clamp(SignedAngle(View.Pitch), -14500, 14500);
     Aim = vector(View) * 100;
     if ((Subject.Velocity dot Aim) > 0)
@@ -597,10 +650,27 @@ function UpdateLook(float DT)
             Pitch = SignedAngle(View.Pitch) / UnitsPerDegree;
             Yaw = SignedAngle(View.Yaw - int(FootYaw)) / UnitsPerDegree;
         }
-        GoalPitch = FClamp(Pitch * Node.PitchScale, -Node.PitchLimit, Node.PitchLimit);
-        GoalYaw = FClamp(Yaw * Node.YawScale, -Node.YawLimit, Node.YawLimit);
+        GoalPitch = Pitch;
+        GoalYaw = Yaw;
+        if (Node.bEye)
+        {
+            GoalPitch -= ParentPitch;
+            GoalYaw -= ParentYaw;
+        }
+        GoalPitch = FClamp(GoalPitch * Node.PitchScale, -Node.PitchLimit, Node.PitchLimit);
+        GoalYaw = FClamp(GoalYaw * Node.YawScale, -Node.YawLimit, Node.YawLimit);
+        if (LookAge < Node.BlendIn)
+        {
+            GoalPitch *= LookAge / Node.BlendIn;
+            GoalYaw *= LookAge / Node.BlendIn;
+        }
         LookPitch[I] = Follow(LookPitch[I], GoalPitch, Node.PitchSpeed, DT);
         LookYaw[I] = Follow(LookYaw[I], GoalYaw, Node.YawSpeed, DT);
+        if (Node.bEye)
+        {
+            ApplyDirection(Node.Bone, Node.PitchAxis * LookPitch[I] + Node.YawAxis * LookYaw[I]);
+            continue;
+        }
         // Limits are relative to the clamp base. Apply only the remainder here.
         ApplyDirection(Node.Bone, Node.PitchAxis * (LookPitch[I] - ParentPitch)
             + Node.YawAxis * (LookYaw[I] - ParentYaw));
@@ -697,6 +767,7 @@ event Tick(float DT)
     }
     else
         UpdateGround(Moving, DT);
+    UpdateRunUpper();
     UpdateLook(DT);
     UpdateLegs(Heading, Moving, DT);
     Advance(Ground, GroundChannel, DT);

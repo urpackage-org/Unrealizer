@@ -180,6 +180,7 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
     let mut raw_mips = read_mip_array(&mut r, "mip")?;
     let has_ue1_comp = props.b_has_comp && pkg.header.generation == EngineGeneration::Ue1;
     let mut used_comp_mips = false;
+    let mut mapping_size = None;
     // Some UE2-era UE1 packages (`v83/4`) store only 1-byte 1x1 stubs in the
     // uncompressed Mips array and hold all full-res DXT pixels in `CompMips`.
     // Others (`v83/763`) keep a zero-filled full-size base mip there instead;
@@ -191,10 +192,17 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
             .all(|(bytes, w, h)| (bytes.len() <= 1 && *w <= 1 && *h <= 1) || is_blank(bytes));
         // UT99 GOTY Disc 2 retains usable indexed mips alongside larger S3TC
         // mips. Keep the original when the optional copy is no improvement.
-        if placeholder
-            || (props.comp_format == Some(TEXF_DXT1)
-                && higher_resolution_dxt1(&raw_mips, &compressed))
-        {
+        let larger = !placeholder
+            && props.comp_format == Some(TEXF_DXT1)
+            && higher_resolution_dxt1(&raw_mips, &compressed);
+        if placeholder || larger {
+            // Surfaces are mapped in the original texture's texels.
+            if larger {
+                mapping_size = raw_mips
+                    .iter()
+                    .find(|(_, w, h)| *w > 0 && *h > 0)
+                    .map(|(_, w, h)| (*w, *h));
+            }
             raw_mips = compressed;
             used_comp_mips = true;
         }
@@ -214,6 +222,7 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
         return Err(ParseError::EmptyAsset(EMPTY_TEXTURE.into()));
     }
     let mut texture = IrTexture::new(export.object_name.clone());
+    texture.mapping_size = mapping_size;
     // UE2 ignores surface PolyFlags and uses these texture properties
     // (UEViewer `UnTexture2.cpp`); UE1 uses PolyFlags, so leave them false.
     if pkg.header.generation == EngineGeneration::Ue2 {
@@ -891,6 +900,7 @@ mod tests {
         let tex = read_ue1_comp_texture(2, vec![0x00, 0xf8, 0x00, 0xf8, 0, 0, 0, 0]);
         assert_eq!((tex.mips[0].width, tex.mips[0].height), (4, 4));
         assert_eq!(tex.mips[0].pixels[..4], [255; 4]);
+        assert_eq!(tex.mapping_size, Some((2, 2)));
         let normal = [(vec![1; 16], 4, 4)];
         assert!(!higher_resolution_dxt1(&normal, &[(vec![0; 8], 8, 8)]));
         assert!(!higher_resolution_dxt1(&normal, &[(vec![0; 16], 8, 2)]));
@@ -905,6 +915,7 @@ mod tests {
         let tex = read_ue1_comp_texture(1, vec![0x00]);
         assert_eq!(tex.mips.len(), 1);
         assert_eq!((tex.mips[0].width, tex.mips[0].height), (4, 4));
+        assert_eq!(tex.mapping_size, None);
     }
 
     #[test]

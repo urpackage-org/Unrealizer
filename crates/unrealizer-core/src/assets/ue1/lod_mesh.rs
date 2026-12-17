@@ -66,8 +66,8 @@ pub fn read_vertex_mesh_export(
     let lod = !class.eq_ignore_ascii_case("Mesh");
     let mut r = export_reader(pkg, export, data)?;
     skip_state_frame(&mut r, export)?;
-    // Unreal II alpha 400 vertex meshes omit the additional animation group
-    // index present in skeletal data from the same packages.
+    // Unreal II v68/7 and v68/15 vertex meshes omit the extra animation group
+    // index that skeletal meshes in the same packages carry.
     let mut base = read_mesh_base_layout(&mut r, pkg, lod, vertex_extra_group_index(pkg))?;
     if !lod {
         fill_empty_slots(&mut base.textures, pkg.header.version < 42);

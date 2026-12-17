@@ -612,14 +612,14 @@ fn skip_uc2_lod_tail(r: &mut PkgReader<'_>) -> Result<()> {
         skip_fixed(r, shorts as i32, 2)?;
         let _f_bc = r.read_i32()?;
         skip_fixed(r, 1, 12)?; // f14, f18, f1C
-                               // December 2004 Xbox builds (150/1) store the count directly,
-                               // followed by 30-byte vertices. The 151/1 stream has a residency
-                               // flag before the optional array and 22-byte packed vertices.
-        let december_xbox = packed && r.version == 150;
-        let in_gpu_memory = packed && !december_xbox && r.read_i32()? != 0;
+                               // The v150 prototype (licensee 1) stores the count directly, followed
+                               // by 30-byte vertices. v151 adds a residency flag before the optional
+                               // array and packs vertices into 22 bytes.
+        let v150_packed = packed && r.version == 150;
+        let in_gpu_memory = packed && !v150_packed && r.read_i32()? != 0;
         if !in_gpu_memory {
             let verts = ensure_count(r.read_array_count()?, "uc2 lod verts")?;
-            let stride = if december_xbox {
+            let stride = if v150_packed {
                 30
             } else if packed {
                 22

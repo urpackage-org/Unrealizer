@@ -74,6 +74,7 @@ pub(crate) fn transfer_oracle_correspondence(
     welded: &WeldedMesh,
     ref_rig: &IrSkeletalMesh,
     max_inf: usize,
+    inpaint: bool,
 ) -> Result<OracleTransfer> {
     let n_bones = ref_rig.skeleton.bones.len();
     let n_ref = ref_rig.vertices.len();
@@ -437,6 +438,7 @@ pub(crate) fn transfer_oracle_correspondence(
     let mut weld_target_raw_bone: Vec<usize> = Vec::with_capacity(nw);
     let mut weld_uv_dist: Vec<f32> = Vec::with_capacity(nw);
     let mut weld_match_err: Vec<f32> = Vec::with_capacity(nw);
+    let mut weld_match_tri: Vec<([usize; 3], [f32; 3])> = Vec::with_capacity(nw);
 
     for (vi, wedges) in welded.vert_to_wedges.iter().enumerate() {
         let p_pc = frame_pts[vi];
@@ -551,6 +553,23 @@ pub(crate) fn transfer_oracle_correspondence(
         weld_target_raw_bone.push(raw_dom);
         weld_uv_dist.push(best_duv);
         weld_match_err.push(best_cost);
+        weld_match_tri.push((best_tri, best_bary));
+    }
+
+    if inpaint {
+        inpaint_unreliable_weights(
+            welded,
+            frame_pts,
+            &ref_pts_pc,
+            &all_ref_tris,
+            &weld_match_tri,
+            &weld_uv_dist,
+            shared_uv_atlas,
+            max_inf,
+            &mut weld_infs,
+            &mut weld_target_bone,
+            &mut weld_target_raw_bone,
+        );
     }
 
     // Save pre-cleanup transferred weights for oracle metrics.
@@ -573,6 +592,71 @@ pub(crate) fn transfer_oracle_correspondence(
         weld_uv_dist,
         weld_match_err,
     })
+}
+
+/// Robust weight transfer (in testing): keep a transferred weight only where
+/// the match is trustworthy (a close UV match on a shared atlas, or a close 3D
+/// point whose surface faces the same way) and inpaint the rest smoothly over
+/// the welded mesh. See [`crate::convert::weight_transfer`].
+#[allow(clippy::too_many_arguments)]
+fn inpaint_unreliable_weights(
+    welded: &WeldedMesh,
+    frame_pts: &[[f32; 3]],
+    ref_pts_pc: &[[f32; 3]],
+    ref_tris: &[[usize; 3]],
+    matches: &[([usize; 3], [f32; 3])],
+    uv_dist: &[f32],
+    shared_uv_atlas: bool,
+    max_inf: usize,
+    weld_infs: &mut [Vec<(usize, f32)>],
+    weld_target_bone: &mut [usize],
+    weld_target_raw_bone: &mut [usize],
+) {
+    use crate::convert::weight_transfer::{inpaint_weights, vertex_normals, SurfaceMesh};
+    let opts = crate::convert::weight_transfer::TransferOptions::default();
+    let pc_normals = vertex_normals(frame_pts, &welded.triangles);
+    let ref_normals = vertex_normals(ref_pts_pc, ref_tris);
+    let (lo, hi) = bounds(frame_pts);
+    let diag = dist3(lo, hi).max(1e-4);
+    let max_dist = opts.max_distance_ratio * diag;
+    let min_cos = opts.max_normal_angle_deg.to_radians().cos();
+    let known: Vec<Option<Vec<(usize, f32)>>> = (0..weld_infs.len())
+        .map(|vi| {
+            let (tri, bary) = matches[vi];
+            let q = bary_pos(ref_pts_pc, tri, bary);
+            let mut n = [0.0f32; 3];
+            for k in 0..3 {
+                if let Some(rn) = ref_normals.get(tri[k]) {
+                    for c in 0..3 {
+                        n[c] += bary[k] * rn[c];
+                    }
+                }
+            }
+            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12);
+            let pn = pc_normals[vi];
+            let cos = (n[0] * pn[0] + n[1] * pn[1] + n[2] * pn[2]) / len;
+            let close_3d = dist3(frame_pts[vi], q) <= max_dist && cos >= min_cos;
+            let close_uv = shared_uv_atlas && uv_dist[vi] <= 0.01;
+            (close_3d || close_uv).then(|| weld_infs[vi].clone())
+        })
+        .collect();
+    let (filled, _) = inpaint_weights(
+        SurfaceMesh {
+            positions: frame_pts,
+            triangles: &welded.triangles,
+        },
+        &known,
+        weld_infs,
+        max_inf,
+    );
+    for (vi, w) in filled.into_iter().enumerate() {
+        if known[vi].is_some() || w.is_empty() {
+            continue;
+        }
+        weld_target_bone[vi] = w[0].0;
+        weld_target_raw_bone[vi] = w[0].0;
+        weld_infs[vi] = w;
+    }
 }
 
 /// Transfer `ref_rig`'s skeleton and skin weights onto `welded`, place bind
@@ -603,7 +687,7 @@ pub fn fit_with_reference_rig(
         weld_target_raw_bone,
         weld_uv_dist,
         weld_match_err,
-    } = transfer_oracle_correspondence(welded, ref_rig, max_inf)?;
+    } = transfer_oracle_correspondence(welded, ref_rig, max_inf, opts.weight_inpainting)?;
 
     let frame_pts = &welded.frames[best_frame];
     let (pc_lo, pc_hi) = bounds(frame_pts);

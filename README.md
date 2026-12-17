@@ -207,6 +207,7 @@ Run `unrealizer support` (or read [docs/games.md](docs/games.md)) for the full p
 - **Movie mode** *(new, still in testing)*: film a map's own cutscenes, turntables, or a two-fighter action scene to video ([docs/movie.md](docs/movie.md)).
 - **Mixer in the viewer:** 12 built-in presets, per-part nudges, recipe load/save/copy, and UE4/UE5 weapons as donors.
 - **UT2004 character porting & verification:** *(still in testing, not perfect yet)* `unrealizer port-ut2004` ports characters from UE1–UE5 (UT99, UC1, UC2, Unreal II, UT3, UE4, and UE5) into calibrated UT2004 build sources, with `--precision` / `--retarget-mode auto|rebind|preserve` (auto-enabled for UE4/UE5 `.uasset`), optional `--export-glb` visual proof, `--compile` via `ucc make`, automatic `FMeshMaterial.TextureIndex` patching, and `unrealizer verify-ut2004` binary auditing — [docs/ut2004-porting.md](docs/ut2004-porting.md).
+- **Weight transfer** *(new, still in testing)*: `unrealizer transfer-weights` copies skin weights from one `.psk` onto another mesh and fills armpits, legs and loose clothing smoothly ([docs/weight-transfer.md](docs/weight-transfer.md)).
 - **UT2004 installs:** mixed characters and weapons install with meshes and `.psa` animations. The viewer or `mix --install ... --compile` builds them with `ucc make`. Back up your game folder before you install ports or mixes.
 
 - **Blender add-on:** Imports packages directly into Blender with skeletons, animations, and textures ([blender/](blender/README.md)).
@@ -235,6 +236,7 @@ Everything is still in testing. Here is how much testing each part has had:
 | UT2004 installs (`mix --install`) | In testing | Automated checks, plus in-game checks on some characters and weapons. |
 | UT2004 character porting | New, in testing | About a dozen characters, checked by automated measurements and in game. Not perfect yet. |
 | Movie mode | New, in testing | A few sample scenes. |
+| Weight transfer (`transfer-weights`) | New, in testing | Epic's PS2 UT99 characters, scored against Epic's own weights. |
 | Map builder, UnrealScript, 3D printing, batch, Blender add-on, MCP server | In testing | Automated tests on sample files. |
 
 ## Install

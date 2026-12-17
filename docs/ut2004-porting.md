@@ -19,7 +19,15 @@ unrealizer port-ut2004 "<UT99>/System/BotPack.u" \
   --name UT99Soldier -o ./out/UT99Soldier
 ```
 
-Vertex-animated UT99 models extract a neutral standing frame, align to the matching stock UT2004 skeleton (`HumanMaleA`, `HumanFemaleA`, `SkaarjAnims`, or `Bot`), compute smooth anatomical bone-segment weights (up to 4 bones per vertex with left/right limb isolation), and link the stock UT2004 `MeshAnimation`.
+*In testing.* Soldier, SGirl, Commando, FCommando, Boss and the Skaarj (`TSkM`) get Epic's matching PS2 skeleton and skin weights (PS2 files from `UNREALIZER_UT99_PS2_DIR`, `--anim-pkg`, or the usual project folder). Every bone pose of every frame is then solved from the PC vertex animation, so the port plays the PC moves. Measured over every vertex of every frame, the result is 0.13 to 0.46 UU off the original on average, with a worst frame of 2 to 7.5 UU (`bench_ps2_anims_vs_pc_vertex_anims`).
+
+`--ps2-clips` plays Epic's PS2 animations instead. They are different moves from the PC ones: 15 to 17 UU off on average (about a fifth of the body height), up to about 100 UU on deaths, and the PS2 set has no `Walk`, `LookL` or `WaveL`.
+
+UT99's own deaths fill UT2004's four death slots: each of `DeathF`, `DeathB`, `DeathL` and `DeathR` gets the UT99 death (`Dead1`..`Dead11`) that falls the same way as stock's, leaving out the decapitation and foot-gib deaths when there are enough others. UT99 ports keep their own footing; `--stock-footing` moves idle, walk, run and turn clips onto stock UT2004's footing frame by frame, as other games do by default.
+
+The port still adapts some moves for UT2004: rifle stances get the stock grip (`--keep-source-grip` turns this off), walks and runs play at UT2004's speeds, and slots UT99 has no clip for (directional jumps, wall dodges, slides) come from stock UT2004.
+
+Other UE1 vertex models extract a neutral standing frame, align to the matching stock UT2004 skeleton (`HumanMaleA`, `HumanFemaleA`, `SkaarjAnims`, or `Bot`), compute smooth anatomical bone-segment weights (up to 4 bones per vertex with left/right limb isolation), and retarget the stock UT2004 animations.
 
 ### Unreal Championship 1 (loose `.ukx` or `XBoxGame.umd`)
 
@@ -64,7 +72,7 @@ UT3 ports merge compatible external `AnimSet` packages (`--anim-pkg`), map UT3 g
 
 UT3 custom characters often split into parts that each carry their own material (for example `*_Torso` with the body texture and `*_Head` with the head texture). Port the body part with `--asset` and add the head part with `--head`; it is merged as skin slot 1 (`FaceSkin`). A mesh that still has only one material reuses its body skin as `FaceSkin`, which the UT2004 player record needs.
 
-**UT99 Boss (Xan):** the PC `BotPack.u :: Boss` vertex mesh has no matching PS2 skeleton or UV layout, so the automatic UT99 path gives poor deformation. Port a hand-rigged UT3 version instead, for example the Xan Mk I from the "UT99 Robots for UT3" pack, which keeps its UT3 weights and plays UT3's human animations:
+**UT99 Boss (Xan):** the PC `BotPack.u :: Boss` mesh does not share the PS2 UV layout, so its PS2 weights are matched in 3D and its stock-grip and seated-driving checks only reach WARN (right hand 9% of height from stock). For a hand-rigged alternative, port a UT3 version, for example the Xan Mk I from the "UT99 Robots for UT3" pack, which keeps its UT3 weights and plays UT3's human animations:
 
 ```sh
 unrealizer port-ut2004 CH_UT.upk --from ut3 --asset SK_CH_XanMk1_Torso --head SK_CH_XanMk1_Head \

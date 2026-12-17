@@ -23,10 +23,10 @@ use unrealizer_core::package::{EngineGeneration, Package};
 use unrealizer_core::ut2004_port::{
     compare_compiled_to_ir, load_port_source, load_precision_closure,
     load_precision_stock_baseline, load_uc1_source, load_uc2_source, load_unreal2_source,
-    load_ut3_source_with_head, load_ut99_source, port_bundle_to_ut2004, port_character_precision,
-    stage_precision_port_to_ut2004, verify_package_against_install, CheckStatus,
-    PortCalibrationSummary, PortOptions, PortVerifyReport, PrecisionPortConfig, PrecisionPortMode,
-    PrecisionSourceEngine, PrecisionStageSummary,
+    load_ut3_source_with_head, load_ut99_source_with, port_bundle_to_ut2004,
+    port_character_precision, stage_precision_port_to_ut2004, verify_package_against_install,
+    CheckStatus, PortCalibrationSummary, PortOptions, PortVerifyReport, PrecisionPortConfig,
+    PrecisionPortMode, PrecisionSourceEngine, PrecisionStageSummary,
 };
 
 #[derive(Serialize)]
@@ -71,6 +71,8 @@ pub fn run(
     strict: bool,
     keep_source_grip: bool,
     keep_source_clips: bool,
+    ps2_clips: bool,
+    stock_footing: bool,
     voice: Option<&Path>,
     json: bool,
 ) -> anyhow::Result<()> {
@@ -117,9 +119,13 @@ pub fn run(
     }
 
     let bundle = match from_lower {
-        Some("ut99") | Some("ue1") => {
-            load_ut99_source(source, asset, &extra_paths, ut2004_root.as_deref())?
-        }
+        Some("ut99") | Some("ue1") => load_ut99_source_with(
+            source,
+            asset,
+            &extra_paths,
+            ut2004_root.as_deref(),
+            ps2_clips,
+        )?,
         Some("uc1") => load_uc1_source(source, package_in_umod, asset, &extra_paths)?,
         Some("uc2") => load_uc2_source(source, asset, head, no_auto_head, &extra_paths)?,
         Some("unreal2") | Some("u2") => load_unreal2_source(source, asset, &extra_paths)?,
@@ -148,6 +154,9 @@ pub fn run(
     opts.ut2004_root = ut2004_root.clone();
     opts.align_weapon_hold = !keep_source_grip;
     opts.keep_source_clips = keep_source_clips;
+    if stock_footing {
+        opts.stock_footing = Some(true);
+    }
     opts.team_search_paths = team_search_paths(source, skins);
     opts.team_search_paths
         .splice(0..0, team_skins.map(Path::to_path_buf));

@@ -425,6 +425,10 @@ enum Command {
         /// PS2 animations instead of the PC ones. They are different moves; the default keeps the PC animation
         #[arg(long)]
         ps2_clips: bool,
+        /// Move idle, walk, run and turn clips onto stock UT2004's footing frame by frame
+        /// (default: on, except UT99, which keeps its own footing)
+        #[arg(long)]
+        stock_footing: bool,
         /// Give the port its own voice (taunts, orders, pain, death, jumps) from a voice spec JSON
         /// (`scripts/port_voice_spec.py` writes one per source character)
         #[arg(long)]
@@ -810,6 +814,7 @@ fn real_main() -> anyhow::Result<()> {
             keep_source_grip,
             keep_source_clips,
             ps2_clips,
+            stock_footing,
             voice,
         } => commands::port_ut2004::run(
             &source,
@@ -832,6 +837,7 @@ fn real_main() -> anyhow::Result<()> {
             keep_source_grip,
             keep_source_clips,
             ps2_clips,
+            stock_footing,
             voice.as_deref(),
             cli.json,
         ),

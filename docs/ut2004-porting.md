@@ -23,7 +23,9 @@ unrealizer port-ut2004 "<UT99>/System/BotPack.u" \
 
 `--ps2-clips` plays Epic's PS2 animations instead. They are different moves from the PC ones: 15 to 17 UU off on average (about a fifth of the body height), up to about 100 UU on deaths, and the PS2 set has no `Walk`, `LookL` or `WaveL`.
 
-The rest of the port still adapts the moves for UT2004 on top of that: rifle stances get the stock grip (`--keep-source-grip` turns this off), walks and runs are retimed and their feet matched to stock footing, and slots UT99 has no clip for (jumps, wall dodges, deaths by direction) come from stock UT2004.
+UT99's own deaths fill UT2004's four death slots: each of `DeathF`, `DeathB`, `DeathL` and `DeathR` gets the UT99 death (`Dead1`..`Dead11`) that falls the same way as stock's, leaving out the decapitation and foot-gib deaths when there are enough others. UT99 ports keep their own footing; `--stock-footing` moves idle, walk, run and turn clips onto stock UT2004's footing frame by frame, as other games do by default.
+
+The port still adapts some moves for UT2004: rifle stances get the stock grip (`--keep-source-grip` turns this off), walks and runs play at UT2004's speeds, and slots UT99 has no clip for (directional jumps, wall dodges, slides) come from stock UT2004.
 
 Other UE1 vertex models extract a neutral standing frame, align to the matching stock UT2004 skeleton (`HumanMaleA`, `HumanFemaleA`, `SkaarjAnims`, or `Bot`), compute smooth anatomical bone-segment weights (up to 4 bones per vertex with left/right limb isolation), and retarget the stock UT2004 animations.
 

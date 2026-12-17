@@ -79,6 +79,10 @@ pub struct PortOptions {
     /// Keep every source clip in its UT2004 slot (sped up to UT2004's pace)
     /// instead of giving unfit ones way to stock's. Always on for Unreal II.
     pub keep_source_clips: bool,
+    /// Move the lowest point of idle, walk, run and turn clips onto stock's
+    /// footing frame by frame. `None` = per game: off for UT99 (its own
+    /// footing is kept as the original plays it), on for every other game.
+    pub stock_footing: Option<bool>,
     /// Packages searched for team skins (red, blue, green, gold): the source,
     /// its skin and sibling packages, and UT2004 `PlayerSkins.utx`.
     pub team_search_paths: Vec<PathBuf>,
@@ -102,6 +106,7 @@ impl PortOptions {
             align_weapon_hold: true,
             smooth_upper_body: false,
             keep_source_clips: false,
+            stock_footing: None,
             team_search_paths: Vec::new(),
             voice: None,
         }
@@ -600,6 +605,21 @@ pub fn port_bundle_to_ut2004(
                 notes.push(format!(
                     "auto-aligned horizontal facing yaw by {:+.0} deg to match UT2004 +X forward",
                     yaw_delta as f32 * 360.0 / 65536.0
+                ));
+            }
+        }
+    }
+
+    // 2b. UT99 has its own death clips (`Dead1`..`Dead11`); UT2004 picks a
+    // death by the side the pawn falls to (`DeathF/B/L/R`). Fill each slot
+    // with the UT99 death whose fall points the same way as stock's.
+    if matches!(bundle.game, SourceGame::Ut99) {
+        if let Some((_, ref stock_ch)) = stock_match {
+            let mapped = super::ut99::map_ut99_deaths(&mut bundle.closure.character, stock_ch);
+            if !mapped.is_empty() {
+                notes.push(format!(
+                    "put UT99's own deaths in UT2004's death slots by fall direction: {}",
+                    mapped.join(", ")
                 ));
             }
         }
@@ -1525,7 +1545,10 @@ pub fn port_bundle_to_ut2004(
     // 5e2. Footing: idle, walk, run and turn clips keep their lowest point
     // where stock's is at the same moment of the clip (before timing, so the
     // planted-foot speed below sees the final footing).
-    if !uses_stock_anim_link && opts.floor_grounded_clips {
+    let stock_footing = opts
+        .stock_footing
+        .unwrap_or(!matches!(bundle.game, SourceGame::Ut99));
+    if !uses_stock_anim_link && opts.floor_grounded_clips && stock_footing {
         if let Some((_, ref stock_ch)) = stock_match {
             let mesh_snap = bundle.closure.character.mesh.clone();
             let subj_rig = Rig::new(&mesh_snap);

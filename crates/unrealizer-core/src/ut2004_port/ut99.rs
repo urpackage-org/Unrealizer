@@ -3809,6 +3809,108 @@ fn alias_ut99_ut2004_slots(anims: &mut Vec<IrAnimSequence>) -> usize {
     added
 }
 
+/// Horizontal direction the body falls in during `seq`: the whole mesh's
+/// centre moves from the first frame to the last (pawn space, unit length).
+fn death_fall_dir(rig: &Rig<'_>, seq: &IrAnimSequence) -> Option<[f32; 2]> {
+    if seq.num_frames < 2 {
+        return None;
+    }
+    let centre = |frame: f32| {
+        let pts = rig.skin_pawn(&rig.globals_at(Some(seq), frame), 2);
+        let n = pts.len().max(1) as f32;
+        let s = pts.iter().fold([0.0f32; 3], |a, &p| add(a, p));
+        [s[0] / n, s[1] / n]
+    };
+    let a = centre(0.0);
+    let b = centre((seq.num_frames - 1) as f32);
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let l = (d[0] * d[0] + d[1] * d[1]).sqrt();
+    (l > 1e-3).then(|| [d[0] / l, d[1] / l])
+}
+
+/// Copy UT99's own death clips into UT2004's directional death slots
+/// (`DeathF`, `DeathB`, `DeathL`, `DeathR`). Each slot gets the UT99 death
+/// whose fall points closest to the stock clip's fall, each clip used once
+/// while there are enough. The decapitation (`Dead4`) and female foot-gib
+/// (`Dead5`) deaths are left out unless nothing else is left, since UT2004
+/// spawns no head or foot gib with them. Returns `slot <- clip` labels.
+pub(crate) fn map_ut99_deaths(character: &mut IrCharacter, stock: &IrCharacter) -> Vec<String> {
+    const SLOTS: [&str; 4] = ["DeathF", "DeathB", "DeathL", "DeathR"];
+    if SLOTS.iter().any(|s| {
+        character
+            .animations
+            .iter()
+            .any(|a| a.name.eq_ignore_ascii_case(s))
+    }) {
+        return Vec::new();
+    }
+    let stock_rig = Rig::new(&stock.mesh);
+    let stock_dirs: Vec<Option<[f32; 2]>> = SLOTS
+        .iter()
+        .map(|s| {
+            stock
+                .animations
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(s))
+                .and_then(|a| death_fall_dir(&stock_rig, a))
+        })
+        .collect();
+    let is_death = |n: &str| {
+        let l = n.to_ascii_lowercase();
+        l.starts_with("dead") && l[4..].chars().next().is_some_and(|c| c.is_ascii_digit())
+    };
+    let rig = Rig::new(&character.mesh);
+    let mut cands: Vec<(usize, [f32; 2], bool)> = character
+        .animations
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| is_death(&a.name))
+        .filter_map(|(i, a)| {
+            let gib = matches!(a.name.to_ascii_lowercase().as_str(), "dead4" | "dead5");
+            death_fall_dir(&rig, a).map(|d| (i, d, gib))
+        })
+        .collect();
+    drop(rig);
+    if cands.iter().filter(|c| !c.2).count() >= SLOTS.len() {
+        cands.retain(|c| !c.2);
+    }
+    if cands.is_empty() {
+        return Vec::new();
+    }
+    let mut pairs: Vec<(f32, usize, usize)> = Vec::new();
+    for (si, sd) in stock_dirs.iter().enumerate() {
+        let Some(sd) = sd else { continue };
+        for (ci, (_, d, _)) in cands.iter().enumerate() {
+            pairs.push((sd[0] * d[0] + sd[1] * d[1], si, ci));
+        }
+    }
+    pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut slot_clip: [Option<usize>; 4] = [None; 4];
+    let mut used = vec![false; cands.len()];
+    for &(_, si, ci) in &pairs {
+        if slot_clip[si].is_none() && !used[ci] {
+            slot_clip[si] = Some(ci);
+            used[ci] = true;
+        }
+    }
+    // Fewer deaths than slots: reuse the best-pointing one.
+    for &(_, si, ci) in &pairs {
+        if slot_clip[si].is_none() {
+            slot_clip[si] = Some(ci);
+        }
+    }
+    let mut labels = Vec::new();
+    for (si, slot) in SLOTS.iter().enumerate() {
+        if let Some(ci) = slot_clip[si] {
+            let mut seq = character.animations[cands[ci].0].clone();
+            labels.push(format!("{slot} <- {}", seq.name));
+            seq.name = slot.to_string();
+            character.animations.push(seq);
+        }
+    }
+    labels
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::pose::Xf;
@@ -3973,6 +4075,68 @@ mod tests {
             fa_bone.eq_ignore_ascii_case("Bip01 L Forearm"),
             "expected Bip01 L Forearm, got {fa_bone}"
         );
+    }
+
+    /// One-bone character whose clips slide the root to `dirs` (pawn XY).
+    fn sliding_character(clips: &[(&str, [f32; 2])]) -> IrCharacter {
+        let mut ch = IrCharacter::new("t");
+        ch.skeleton.add_bone(IrBone::new("Root", -1));
+        ch.mesh.skeleton = ch.skeleton.clone();
+        for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            ch.mesh.vertices.push(IrVertex {
+                position: p,
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.0, 0.0],
+                influences: vec![IrInfluence {
+                    bone: 0,
+                    weight: 1.0,
+                }],
+            });
+        }
+        for &(name, d) in clips {
+            let mut seq = IrAnimSequence::new(name);
+            seq.rate = 10.0;
+            seq.num_frames = 2;
+            seq.tracks.push(IrBoneTrack {
+                bone: 0,
+                times: vec![0.0, 0.1],
+                rotations: vec![[0.0, 0.0, 0.0, 1.0]; 2],
+                translations: vec![[0.0; 3], [d[0] * 50.0, d[1] * 50.0, 0.0]],
+                scales: Vec::new(),
+            });
+            ch.animations.push(seq);
+        }
+        ch
+    }
+
+    #[test]
+    fn ut99_deaths_fill_slots_by_fall_direction() {
+        let stock = sliding_character(&[
+            ("DeathF", [1.0, 0.0]),
+            ("DeathB", [-1.0, 0.0]),
+            ("DeathL", [0.0, -1.0]),
+            ("DeathR", [0.0, 1.0]),
+        ]);
+        let mut ch = sliding_character(&[
+            ("Dead1", [-0.9, 0.1]),
+            ("Dead2", [0.1, 0.95]),
+            ("Dead3", [0.95, -0.1]),
+            ("Dead4", [1.0, 0.0]),
+            ("Dead7", [0.0, -1.0]),
+            ("DeathEnd", [1.0, 0.0]),
+        ]);
+        let labels = map_ut99_deaths(&mut ch, &stock);
+        assert_eq!(
+            labels,
+            [
+                "DeathF <- Dead3",
+                "DeathB <- Dead1",
+                "DeathL <- Dead7",
+                "DeathR <- Dead2"
+            ]
+        );
+        // Slots already filled are left alone.
+        assert!(map_ut99_deaths(&mut ch, &stock).is_empty());
     }
 
     /// PC vertex-mesh positions at absolute mesh frame `frame_idx`.

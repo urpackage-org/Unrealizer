@@ -72,6 +72,7 @@ pub fn run(
     keep_source_grip: bool,
     keep_source_clips: bool,
     ps2_clips: bool,
+    stock_footing: bool,
     voice: Option<&Path>,
     json: bool,
 ) -> anyhow::Result<()> {
@@ -153,6 +154,9 @@ pub fn run(
     opts.ut2004_root = ut2004_root.clone();
     opts.align_weapon_hold = !keep_source_grip;
     opts.keep_source_clips = keep_source_clips;
+    if stock_footing {
+        opts.stock_footing = Some(true);
+    }
     opts.team_search_paths = team_search_paths(source, skins);
     opts.team_search_paths
         .splice(0..0, team_skins.map(Path::to_path_buf));

@@ -120,6 +120,9 @@ enum Command {
         /// Optional reference skeletal mesh (.psk, .ukx, .u, .upk) to guide `--bake-skeletal`
         #[arg(long = "ref-rig", value_name = "PATH")]
         ref_rig: Option<PathBuf>,
+        /// With `--ref-rig`: fill in weights where the reference has no close match instead of taking the nearest bone (in testing)
+        #[arg(long = "inpaint-weights", requires = "ref_rig")]
+        inpaint_weights: bool,
         /// Optional bone count cap (1-256) for `--bake-skeletal`
         #[arg(
             long = "max-bones",
@@ -335,6 +338,29 @@ enum Command {
         /// Output .ka (an existing file keeps its other ragdolls)
         #[arg(short, long)]
         output: PathBuf,
+    },
+    /// Copy skin weights from one .psk onto another mesh and give it the same skeleton.
+    /// Fills armpits, legs and loose clothing smoothly. Still in testing
+    TransferWeights {
+        /// Rigged mesh to copy weights from (.psk)
+        source: PathBuf,
+        /// Mesh to receive the weights (.psk, already lined up with the source)
+        target: PathBuf,
+        /// Output .psk
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Furthest a match may be, as a fraction of the target's size
+        #[arg(long, default_value_t = 0.05)]
+        max_distance: f32,
+        /// Largest angle in degrees between the two surfaces for a match
+        #[arg(long, default_value_t = 45.0)]
+        max_angle: f32,
+        /// Also match surfaces that face the opposite way (meshes with flipped faces)
+        #[arg(long)]
+        allow_flipped: bool,
+        /// Most bones per vertex
+        #[arg(long, default_value_t = 4)]
+        max_influences: usize,
     },
     /// Port a character into UT2004 build sources (.psk/.psa/.tga/.uc/.upl).
     /// Still in testing: check each port in game before you share it
@@ -559,6 +585,7 @@ fn real_main() -> anyhow::Result<()> {
             anim,
             bake_skeletal,
             ref_rig,
+            inpaint_weights,
             max_bones,
         } => {
             let output = output.unwrap_or_else(|| {
@@ -575,6 +602,7 @@ fn real_main() -> anyhow::Result<()> {
                 scale: scale.into(),
                 preset: bake_skeletal.map(Into::into),
                 ref_rig: ref_rig.as_deref(),
+                inpaint_weights,
                 max_bones,
             };
             commands::convert::run(
@@ -717,6 +745,25 @@ fn real_main() -> anyhow::Result<()> {
             upl.as_deref(),
             strict,
             cli.json,
+        ),
+        Command::TransferWeights {
+            source,
+            target,
+            output,
+            max_distance,
+            max_angle,
+            allow_flipped,
+            max_influences,
+        } => commands::transfer_weights::run(
+            &source,
+            &target,
+            &output,
+            &unrealizer_core::convert::weight_transfer::TransferOptions {
+                max_distance_ratio: max_distance,
+                max_normal_angle_deg: max_angle,
+                allow_flipped_normals: allow_flipped,
+                max_influences,
+            },
         ),
         Command::Ragdoll {
             source,

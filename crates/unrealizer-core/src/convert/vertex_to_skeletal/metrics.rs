@@ -337,7 +337,7 @@ pub fn evaluate_against_oracle(
     oracle_ref: &IrCharacter,
 ) -> Result<OracleComparison> {
     let welded = WeldedMesh::from_mesh(orig_mesh)?;
-    let transfer = transfer_oracle_correspondence(&welded, &oracle_ref.mesh, 4)?;
+    let transfer = transfer_oracle_correspondence(&welded, &oracle_ref.mesh, 4, false)?;
     let nw = welded.vert_count();
     let (lo, hi) = bounds(&welded.frames[transfer.best_frame]);
     let height = (hi[2] - lo[2]).max(1e-4);

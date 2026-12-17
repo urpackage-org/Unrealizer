@@ -26,6 +26,7 @@ pub mod render;
 pub mod scan;
 pub mod script;
 pub mod support;
+pub mod transfer_weights;
 pub mod ue45;
 pub mod unpack;
 pub mod verify_ut2004;

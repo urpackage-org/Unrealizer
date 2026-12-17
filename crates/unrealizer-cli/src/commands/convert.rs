@@ -88,6 +88,8 @@ pub struct ConvertOptions<'a> {
     pub scale: ExportScaleMode,
     pub preset: Option<unrealizer_core::convert::vertex_to_skeletal::SkeletalBakePreset>,
     pub ref_rig: Option<&'a Path>,
+    /// Inpaint weights that have no trustworthy match on `ref_rig`.
+    pub inpaint_weights: bool,
     pub max_bones: Option<usize>,
 }
 
@@ -1100,6 +1102,7 @@ fn bake_closure_vertex_to_skeletal(
 
     let mut opts = VertexToSkeletalOptions::for_preset(preset);
     opts.max_bones = options.max_bones;
+    opts.weight_inpainting = options.inpaint_weights;
 
     let (mut baked, report) = if let Some(ref_path) = options.ref_rig {
         let ref_char = load_reference_rig(ref_path)?;
@@ -1830,6 +1833,7 @@ mod tests {
             scale: ExportScaleMode::Physical,
             preset: Some(SkeletalBakePreset::GameReady),
             ref_rig: None,
+            inpaint_weights: false,
             max_bones: None,
         };
         bake_closure_vertex_to_skeletal(
@@ -1912,6 +1916,7 @@ mod tests {
             scale: ExportScaleMode::Physical,
             preset: Some(SkeletalBakePreset::GameReady),
             ref_rig: None,
+            inpaint_weights: false,
             max_bones: None,
         };
         write_gltf_closure_dir(

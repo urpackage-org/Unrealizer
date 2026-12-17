@@ -107,6 +107,10 @@ pub struct VertexToSkeletalOptions {
     pub residual_threshold_uu: f32,
     /// Reference rig used in Mode 1 (`bake_with_reference_rig`).
     pub reference_rig: Option<IrCharacter>,
+    /// Mode 1: inpaint the weights of vertices without a trustworthy match
+    /// on the reference rig instead of keeping the nearest point's weights
+    /// ([`crate::convert::weight_transfer`]). Off by default; in testing.
+    pub weight_inpainting: bool,
 }
 
 impl VertexToSkeletalOptions {
@@ -120,6 +124,7 @@ impl VertexToSkeletalOptions {
                 rigid_bone_lengths: true,
                 residual_threshold_uu: 0.05,
                 reference_rig: None,
+                weight_inpainting: false,
             },
             SkeletalBakePreset::HighFidelity | SkeletalBakePreset::Lossless => Self {
                 preset,
@@ -128,6 +133,7 @@ impl VertexToSkeletalOptions {
                 rigid_bone_lengths: false,
                 residual_threshold_uu: 0.05,
                 reference_rig: None,
+                weight_inpainting: false,
             },
         }
     }
@@ -465,6 +471,31 @@ mod tests {
     }
 
     #[test]
+    fn weight_inpainting_bakes_synthetic_reference_without_flips() {
+        let (vm, ref_char) = synthetic_3bone_mesh_and_ref();
+        let mut base = VertexToSkeletalOptions::for_preset(SkeletalBakePreset::GameReady);
+        base.reference_rig = Some(ref_char);
+        let (_, plain) = bake_with_reference_rig(&vm, &base).unwrap();
+        let mut opts = base.clone();
+        opts.weight_inpainting = true;
+        let (baked, report) = bake_with_reference_rig(&vm, &opts).unwrap();
+        assert_eq!(report.flip_count, 0);
+        assert!(baked.skeleton.bone_index("Bone_weapon").is_some());
+        for v in &baked.mesh.vertices {
+            let sum: f32 = v.influences.iter().map(|i| i.weight).sum();
+            assert!((sum - 1.0).abs() < 1e-3, "weights sum to {sum}");
+        }
+        // The synthetic mesh matches its reference closely, so inpainting
+        // must not make the fit worse.
+        assert!(
+            report.max_error_uu <= plain.max_error_uu + 1e-3,
+            "inpainted {} vs plain {}",
+            report.max_error_uu,
+            plain.max_error_uu
+        );
+    }
+
+    #[test]
     fn synthetic_3bone_all_presets_preserve_articulation_and_lossless_squish() {
         let (vm, ref_char) = synthetic_3bone_mesh_and_ref();
 
@@ -599,19 +630,30 @@ mod tests {
             ref_char.mesh = ps2_mesh;
             ref_char.sync_mesh_skeleton();
 
-            for preset in [
+            // `UNREALIZER_BENCH_INPAINT=1` also runs each preset with weight
+            // inpainting (rows marked `+inp`) to compare against plain transfer.
+            let inpaint_modes: &[bool] = if std::env::var_os("UNREALIZER_BENCH_INPAINT").is_some() {
+                &[false, true]
+            } else {
+                &[false]
+            };
+            for (preset, inpaint) in [
                 SkeletalBakePreset::GameReady,
                 SkeletalBakePreset::HighFidelity,
                 SkeletalBakePreset::Lossless,
-            ] {
+            ]
+            .into_iter()
+            .flat_map(|p| inpaint_modes.iter().map(move |&i| (p, i)))
+            {
                 let mut opts = VertexToSkeletalOptions::for_preset(preset);
                 opts.reference_rig = Some(ref_char.clone());
+                opts.weight_inpainting = inpaint;
                 let (baked, r) = bake_with_reference_rig(&pc_mesh, &opts).expect("bake");
                 let o = r.oracle_metrics.as_ref().unwrap();
                 println!(
                     "{:<10} {:<12} {:>5} {:>4} {:>5} {:>8.3} {:>8.3} {:>8.3} {:>6.3}% {:>7.3} {:>5.2}% {:>6.4} {:>7.3} {:>5} {:>5}  (worst={}[{}])",
                     asset_name,
-                    format!("{preset:?}"),
+                    format!("{preset:?}{}", if inpaint { "+inp" } else { "" }),
                     r.bone_count,
                     r.aux_bone_count,
                     r.residual_morph_count,
@@ -629,6 +671,118 @@ mod tests {
                     r.worst_frame,
                 );
                 let _ = baked;
+            }
+        }
+    }
+
+    /// Score Unrealizer's own SSDR solver against EA's dem-bones on official
+    /// UT99 vertex meshes. dem-bones gets the same bone count but no bone
+    /// hierarchy or rigid-length limits, so its error is a lower bound for
+    /// plain linear blend skinning, not a target a game rig must reach.
+    /// See docs/dem-bones-reference.md. Needs `DEM_BONES_DRIVER` (from
+    /// `scripts/dem-bones/run.sh`) and `UNREALIZER_UT99_SYS`.
+    #[test]
+    #[ignore]
+    fn bench_dem_bones_reference() {
+        use crate::assets::ue1;
+        use crate::package::Package;
+        use std::fmt::Write as _;
+        use std::path::PathBuf;
+
+        let Some(driver) = std::env::var_os("DEM_BONES_DRIVER").map(PathBuf::from) else {
+            eprintln!("set DEM_BONES_DRIVER (scripts/dem-bones/run.sh prints it)");
+            return;
+        };
+        let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+        let ut99_sys = std::env::var_os("UNREALIZER_UT99_SYS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                home.join(".local/share/Steam/steamapps/common/Unreal Tournament/System")
+            });
+        let iters: usize = std::env::var("DEM_BONES_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(30);
+        let chars = [
+            ("Soldier", "BotPack.u"),
+            ("SGirl", "BotPack.u"),
+            ("Commando", "BotPack.u"),
+            ("FCommando", "BotPack.u"),
+            ("TSkM", "epiccustommodels.u"),
+        ];
+        println!(
+            "\n{:<10} {:<14} {:>5} {:>8} {:>8} {:>8}",
+            "Char", "Solver", "Bones", "MeanUU", "P95UU", "MaxUU"
+        );
+        for (asset_name, pkg_name) in chars {
+            let Ok(pkg_bytes) = std::fs::read(ut99_sys.join(pkg_name)) else {
+                println!("{asset_name}: {pkg_name} not found");
+                continue;
+            };
+            let pkg = Package::parse(&pkg_bytes).expect("parse UE1 pkg");
+            let export = ue1::find_vertex_mesh(&pkg, Some(asset_name)).expect("find vertex mesh");
+            let mesh =
+                ue1::read_vertex_mesh_export(&pkg, export, &pkg_bytes).expect("read vertex mesh");
+            let welded = weld::WeldedMesh::from_mesh(&mesh).expect("weld");
+
+            let mut bone_counts = Vec::new();
+            for preset in [
+                SkeletalBakePreset::GameReady,
+                SkeletalBakePreset::HighFidelity,
+            ] {
+                let opts = VertexToSkeletalOptions::for_preset(preset);
+                let (_, r) = bake_vertex_to_skeletal(&mesh, &opts).expect("bake");
+                bone_counts.push(r.bone_count);
+                println!(
+                    "{:<10} {:<14} {:>5} {:>8.3} {:>8.3} {:>8.3}",
+                    asset_name,
+                    format!("{preset:?}"),
+                    r.bone_count,
+                    r.mean_error_uu,
+                    r.p95_error_uu,
+                    r.max_error_uu
+                );
+            }
+
+            for bones in bone_counts {
+                let mut dump = String::new();
+                let nv = welded.vert_count();
+                let nf = welded.frame_count();
+                let _ = writeln!(dump, "uzdb 1\n{nv} {nf} {bones} 4 {iters}");
+                for p in &welded.frames[0] {
+                    let _ = writeln!(dump, "{} {} {}", p[0], p[1], p[2]);
+                }
+                for frame in &welded.frames {
+                    for p in frame {
+                        let _ = writeln!(dump, "{} {} {}", p[0], p[1], p[2]);
+                    }
+                }
+                let _ = writeln!(dump, "{}", welded.triangles.len());
+                for t in &welded.triangles {
+                    let _ = writeln!(dump, "{} {} {}", t[0], t[1], t[2]);
+                }
+                let path = std::env::temp_dir().join(format!("uzdb-{asset_name}.txt"));
+                std::fs::write(&path, dump).expect("write dump");
+                let out = std::process::Command::new(&driver)
+                    .arg(&path)
+                    .output()
+                    .expect("run dem-bones driver");
+                let _ = std::fs::remove_file(&path);
+                let text = String::from_utf8_lossy(&out.stdout);
+                let get = |k: &str| {
+                    text.lines()
+                        .find_map(|l| l.strip_prefix(k)?.trim().parse::<f64>().ok())
+                        .unwrap_or(f64::NAN)
+                };
+                println!(
+                    "{:<10} {:<14} {:>5} {:>8.3} {:>8.3} {:>8.3}",
+                    asset_name,
+                    "dem-bones",
+                    get("bones ") as usize,
+                    get("mean "),
+                    get("p95 "),
+                    get("max ")
+                );
             }
         }
     }

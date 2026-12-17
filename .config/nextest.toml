@@ -1,0 +1,20 @@
+# cargo-nextest settings. `scripts/test-all` uses the test-all profile and
+# reads its JUnit file to list failures per crate and the slowest tests.
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 10 }
+
+[profile.test-all]
+failure-output = "final"
+success-output = "never"
+status-level = "fail"
+final-status-level = "fail"
+
+[profile.test-all.junit]
+path = "junit.xml"
+
+[profile.ci]
+failure-output = "immediate-final"
+fail-fast = false
+
+[profile.ci.junit]
+path = "junit.xml"

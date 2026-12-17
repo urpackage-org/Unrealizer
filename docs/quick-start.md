@@ -125,4 +125,4 @@ Add `--compile` to run `ucc make`, patch multi-skin material slots, and verify t
 - **Map has holes or grey surfaces**: add `--search <game folder>` so the
   map's texture and mesh packages are found.
 
-More: the [wiki](wiki/README.md).
+More: the [user guide](guide/README.md) and the [wiki](wiki/README.md).

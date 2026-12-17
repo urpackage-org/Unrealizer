@@ -14,8 +14,8 @@
 //! glTF for Unreal Engine, whose glTF importer reads only `JOINTS_0`/`WEIGHTS_0`.
 //!
 //! Space matches the glTF exporter (Y/Z swap, same bone rotations, same UE2
-//! upright tilt) but keeps Unreal **centimetres**: `GlobalSettings` declares
-//! `UnitScaleFactor` 1 (= 1 cm), so positions are written exactly as stored.
+//! upright tilt) and converts distances to **centimetres**: `GlobalSettings` declares
+//! `UnitScaleFactor` 1 (= 1 cm).
 //! The Y/Z swap turns Unreal's left-handed Z-up into FBX's right-handed Y-up.
 
 use std::fmt::Write as _;
@@ -23,7 +23,9 @@ use std::io::Write as _;
 
 use crate::error::{ParseError, Result};
 use crate::export::gltf::{rotator_to_gltf_quat, transform_rotation};
+use crate::ir::animation::is_identity_scale;
 use crate::ir::math::{compose, mat4_inverse, mat4_mul, quat_to_matrix, IDENTITY};
+use crate::ir::scale::{fbx_scale_to_cm, ExportScaleMode};
 use crate::ir::{IrAnimSequence, IrBoneTrack, IrCharacter, IrSkeletalMesh, IrSkeleton};
 
 /// How the FBX document is written to bytes.
@@ -38,12 +40,33 @@ pub enum FbxFormat {
 /// Export a mesh (static or skinned) as FBX 7.4 ASCII text. A skinned mesh
 /// uses its own embedded skeleton.
 pub fn export_mesh(mesh: &IrSkeletalMesh) -> Result<String> {
-    Ok(to_ascii(&mesh_document(mesh)?))
+    export_mesh_with_scale(mesh, ExportScaleMode::Physical)
+}
+
+pub fn export_mesh_with_scale(
+    mesh: &IrSkeletalMesh,
+    scale_mode: ExportScaleMode,
+) -> Result<String> {
+    Ok(to_ascii(&mesh_document(
+        mesh,
+        mesh_scale(mesh, scale_mode),
+    )?))
 }
 
 /// Export a mesh (static or skinned) as FBX 7.4 in the given format.
 pub fn export_mesh_as(mesh: &IrSkeletalMesh, format: FbxFormat) -> Result<Vec<u8>> {
-    Ok(serialize(&mesh_document(mesh)?, format))
+    export_mesh_as_with_scale(mesh, format, ExportScaleMode::Physical)
+}
+
+pub fn export_mesh_as_with_scale(
+    mesh: &IrSkeletalMesh,
+    format: FbxFormat,
+    scale_mode: ExportScaleMode,
+) -> Result<Vec<u8>> {
+    Ok(serialize(
+        &mesh_document(mesh, mesh_scale(mesh, scale_mode))?,
+        format,
+    ))
 }
 
 /// Export a character's skinned mesh, skeleton, full skin weights and bind
@@ -61,6 +84,22 @@ pub fn export_character(
     animations: bool,
     format: FbxFormat,
 ) -> Result<Vec<u8>> {
+    export_character_with_scale(
+        character,
+        material_names,
+        animations,
+        format,
+        ExportScaleMode::Physical,
+    )
+}
+
+pub fn export_character_with_scale(
+    character: &IrCharacter,
+    material_names: &[String],
+    animations: bool,
+    format: FbxFormat,
+    scale_mode: ExportScaleMode,
+) -> Result<Vec<u8>> {
     let mesh = &character.mesh;
     let skeleton = is_skinned(mesh, &character.skeleton).then_some(&character.skeleton);
     let takes: &[IrAnimSequence] = if animations {
@@ -68,7 +107,14 @@ pub fn export_character(
     } else {
         &[]
     };
-    let doc = build_document(Some(mesh), skeleton, upright(mesh), material_names, takes)?;
+    let doc = build_document(
+        Some(mesh),
+        skeleton,
+        upright(mesh),
+        material_names,
+        takes,
+        mesh_scale(mesh, scale_mode),
+    )?;
     Ok(serialize(&doc, format))
 }
 
@@ -82,12 +128,22 @@ pub fn export_animation(
     sequence: &IrAnimSequence,
     format: FbxFormat,
 ) -> Result<Vec<u8>> {
+    export_animation_with_scale(character, sequence, format, ExportScaleMode::Physical)
+}
+
+pub fn export_animation_with_scale(
+    character: &IrCharacter,
+    sequence: &IrAnimSequence,
+    format: FbxFormat,
+    scale_mode: ExportScaleMode,
+) -> Result<Vec<u8>> {
     let doc = build_document(
         None,
         Some(&character.skeleton),
         upright(&character.mesh),
         &[],
         std::slice::from_ref(sequence),
+        mesh_scale(&character.mesh, scale_mode),
     )?;
     Ok(serialize(&doc, format))
 }
@@ -100,9 +156,13 @@ fn upright(mesh: &IrSkeletalMesh) -> Option<[f32; 16]> {
         .map(|r| quat_to_matrix(rotator_to_gltf_quat(r)))
 }
 
-fn mesh_document(mesh: &IrSkeletalMesh) -> Result<Vec<Node>> {
+fn mesh_scale(mesh: &IrSkeletalMesh, mode: ExportScaleMode) -> f32 {
+    fbx_scale_to_cm(mesh.meters_per_uu, mesh.legacy_placement.as_ref(), mode)
+}
+
+fn mesh_document(mesh: &IrSkeletalMesh, scale_to_cm: f32) -> Result<Vec<Node>> {
     let skeleton = is_skinned(mesh, &mesh.skeleton).then_some(&mesh.skeleton);
-    build_document(Some(mesh), skeleton, None, &[], &[])
+    build_document(Some(mesh), skeleton, None, &[], &[], scale_to_cm)
 }
 
 /// The frame rate a sequence's keys sit on: its own `rate` when every key
@@ -143,8 +203,8 @@ fn sample_rate(seq: &IrAnimSequence) -> f32 {
 }
 
 /// A track resampled at every frame `0..=frames` of `rate` (lerp for
-/// translation, shortest-path slerp for rotation); `None` when it already has
-/// one key per frame or a single key.
+/// translation and scale, shortest-path slerp for rotation). Returns `None`
+/// when it already has one key per frame or a single key.
 fn bake_track(track: &IrBoneTrack, rate: f64, frames: usize) -> Option<IrBoneTrack> {
     let times = &track.times;
     let on_grid = times.len() == frames + 1
@@ -175,6 +235,12 @@ fn bake_track(track: &IrBoneTrack, rate: f64, frames: usize) -> Option<IrBoneTra
             let (p0, p1) = (track.translations[at(n, lo)], track.translations[at(n, hi)]);
             out.translations
                 .push(std::array::from_fn(|i| p0[i] + (p1[i] - p0[i]) * a));
+        }
+        if !track.scales.is_empty() {
+            let n = track.scales.len();
+            let (s0, s1) = (track.scales[at(n, lo)], track.scales[at(n, hi)]);
+            out.scales
+                .push(std::array::from_fn(|i| s0[i] + (s1[i] - s0[i]) * a));
         }
         if !track.rotations.is_empty() {
             let n = track.rotations.len();
@@ -379,11 +445,12 @@ fn build_document(
     upright: Option<[f32; 16]>,
     material_names: &[String],
     animations: &[IrAnimSequence],
+    scale_to_cm: f32,
 ) -> Result<Vec<Node>> {
     let bones = skeleton.map_or(0, |s| s.bone_count());
     let time_mode = document_rate(animations);
     let globals = skeleton
-        .map(|s| bind_globals(s, upright))
+        .map(|s| bind_globals(s, upright, scale_to_cm))
         .unwrap_or_default();
     let clusters = match (skeleton, mesh) {
         (Some(s), Some(m)) => cluster_weights(m, s.bone_count()),
@@ -415,28 +482,29 @@ fn build_document(
     let mut objects = Vec::new();
     let mut links: Vec<(i64, i64)> = Vec::new();
     if let Some(mesh) = mesh {
-        objects.push(geometry_node(geometry, mesh, upright)?);
+        objects.push(geometry_node(geometry, mesh, upright, scale_to_cm)?);
         objects.push(mesh_model_node(mesh_model, &mesh.name));
         links.extend([(mesh_model, 0), (geometry, mesh_model)]);
     }
     if let Some(skeleton) = skeleton {
-        let bind_locals: Vec<[f32; 16]> = skeleton
-            .bones
-            .iter()
-            .enumerate()
-            .map(|(i, bone)| {
-                match (bone.parent >= 0 && (bone.parent as usize) < i)
-                    .then_some(bone.parent as usize)
-                {
-                    Some(p) => mat4_mul(mat4_inverse(globals[p]), globals[i]),
-                    None => globals[i],
-                }
-            })
-            .collect();
         for (i, bone) in skeleton.bones.iter().enumerate() {
             let parent =
                 (bone.parent >= 0 && (bone.parent as usize) < i).then_some(bone.parent as usize);
-            objects.push(bone_model_node(bone_models[i], &bone.name, &bind_locals[i]));
+            // Decompose rotation before scale, including for zero or negative axes.
+            let mut local = compose(
+                transform_position(&bone.bind_translation, scale_to_cm),
+                transform_rotation(bone.bind_rotation),
+                [1.0; 3],
+            );
+            if let (None, Some(u)) = (parent, upright) {
+                local = mat4_mul(u, local);
+            }
+            objects.push(bone_model_node(
+                bone_models[i],
+                &bone.name,
+                &local,
+                transform_scale(bone.bind_scale),
+            ));
             objects.push(
                 Node::new(
                     "NodeAttribute",
@@ -534,6 +602,7 @@ fn build_document(
             upright,
             animations,
             time_mode.0,
+            scale_to_cm,
         );
     }
     for (i, &id) in materials.iter().enumerate() {
@@ -597,7 +666,7 @@ const KEY_ATTR_FLAGS: i32 = (1 << 2) | (1 << 8) | (1 << 13) | (1 << 14);
 const KEY_ATTR_DATA: [f32; 4] = [0.0, 0.0, 9.419_963e-30, 0.0];
 
 /// One `AnimationStack` + `AnimationLayer` per sequence; per animated bone a
-/// `T` and/or `R` curve node driving `Lcl Translation` / `Lcl Rotation`, with
+/// curve node for each animated translation, rotation or scale, with
 /// one linear `AnimationCurve` per axis. Keys go through the same bone math
 /// as the bind pose (glTF rotation/position mapping, upright tilt on roots),
 /// so frame times and poses match the glTF export.
@@ -612,6 +681,7 @@ fn add_animations(
     upright: Option<[f32; 16]>,
     animations: &[IrAnimSequence],
     frame_rate: f32,
+    scale_to_cm: f32,
 ) -> AnimCounts {
     let mut alloc = || {
         *next += 1;
@@ -675,13 +745,23 @@ fn add_animations(
             let mut translations = Vec::with_capacity(track.times.len());
             let mut rotations = Vec::with_capacity(track.times.len());
             let mut prev = None;
-            for local in key_locals(track, skeleton, upright) {
+            for local in key_locals(track, skeleton, upright, scale_to_cm) {
                 let euler = euler_xyz_near(&local, prev);
                 prev = Some(euler);
                 translations.push([local[12], local[13], local[14]]);
                 rotations.push(euler.map(|a| a as f32));
             }
             let times: Vec<i64> = track.times.iter().map(|&t| ktime(t)).collect();
+            let mut scales = Vec::new();
+            let bind_scale_non_identity = !is_identity_scale(skeleton.bones[track.bone].bind_scale);
+            if !track.scales.is_empty()
+                && (bind_scale_non_identity || track.scales.iter().any(|&s| !is_identity_scale(s)))
+            {
+                scales.extend(
+                    (0..times.len())
+                        .map(|k| transform_scale(track.scales[k.min(track.scales.len() - 1)])),
+                );
+            }
             let channels = [
                 (
                     "T",
@@ -690,6 +770,7 @@ fn add_animations(
                     &translations,
                 ),
                 ("R", "Lcl Rotation", !track.rotations.is_empty(), &rotations),
+                ("S", "Lcl Scaling", !scales.is_empty(), &scales),
             ];
             for (short, property, present, values) in channels {
                 if !present {
@@ -742,18 +823,24 @@ fn add_animations(
 
 /// Bone bind transforms in FBX space (column-major, cm): the glTF exporter's
 /// local TRS chain without its metre scale, then the upright tilt.
-fn bind_globals(skeleton: &IrSkeleton, upright: Option<[f32; 16]>) -> Vec<[f32; 16]> {
+fn bind_globals(
+    skeleton: &IrSkeleton,
+    upright: Option<[f32; 16]>,
+    scale_to_cm: f32,
+) -> Vec<[f32; 16]> {
     let mut global = vec![IDENTITY; skeleton.bone_count()];
     for (i, bone) in skeleton.bones.iter().enumerate() {
         let local = compose(
-            transform_position(&bone.bind_translation),
-            transform_rotation(bone.bind_rotation, i == 0),
-            [1.0, 1.0, 1.0],
+            transform_position(&bone.bind_translation, scale_to_cm),
+            transform_rotation(bone.bind_rotation),
+            transform_scale(bone.bind_scale),
         );
-        let parent = if bone.parent >= 0 && (bone.parent as usize) < i {
+        let parent = if bone.parent < 0 {
+            upright.unwrap_or(IDENTITY)
+        } else if (bone.parent as usize) < i {
             global[bone.parent as usize]
         } else {
-            upright.unwrap_or(IDENTITY)
+            IDENTITY
         };
         global[i] = mat4_mul(parent, local);
     }
@@ -819,7 +906,7 @@ fn global_settings_node((frame_rate, mode): (f32, i32)) -> Node {
             int("FrontAxisSign", 1),
             int("CoordAxis", 0),
             int("CoordAxisSign", 1),
-            // 1.0 = centimetres: positions are Unreal units unchanged.
+            // Distances are already in centimetres.
             num("UnitScaleFactor", 1.0),
             num("OriginalUnitScaleFactor", 1.0),
             // eCustom: keys sit at the source sequences' own frame times.
@@ -874,12 +961,17 @@ fn definitions_node(
     Node::new("Definitions", vec![]).with(children)
 }
 
-fn geometry_node(id: i64, mesh: &IrSkeletalMesh, upright: Option<[f32; 16]>) -> Result<Node> {
+fn geometry_node(
+    id: i64,
+    mesh: &IrSkeletalMesh,
+    upright: Option<[f32; 16]>,
+    scale_to_cm: f32,
+) -> Result<Node> {
     let place = |p: [f32; 3]| upright.map_or(p, |u| apply(&u, p));
 
     let mut verts = Vec::with_capacity(mesh.vertices.len() * 3);
     for v in &mesh.vertices {
-        verts.extend_from_slice(&place(transform_position(&v.position)));
+        verts.extend_from_slice(&place(transform_position(&v.position, scale_to_cm)));
     }
     let poly: Vec<i32> = mesh
         .indices
@@ -981,7 +1073,14 @@ fn geometry_node(id: i64, mesh: &IrSkeletalMesh, upright: Option<[f32; 16]>) -> 
     ]))
 }
 
-fn model_node(id: i64, name: &str, kind: &str, translation: [f32; 3], rotation: [f64; 3]) -> Node {
+fn model_node(
+    id: i64,
+    name: &str,
+    kind: &str,
+    translation: [f32; 3],
+    rotation: [f64; 3],
+    scale: [f32; 3],
+) -> Node {
     Node::new(
         "Model",
         vec![Prop::I64(id), object_name(name, "Model"), s(kind)],
@@ -997,7 +1096,7 @@ fn model_node(id: i64, name: &str, kind: &str, translation: [f32; 3], rotation: 
                 "A",
                 rotation.iter().map(|&x| Prop::F64(x)).collect(),
             ),
-            p_f32x3("Lcl Scaling", [1.0, 1.0, 1.0]),
+            p_f32x3("Lcl Scaling", scale),
         ]),
         leaf("Shading", Prop::Bool(true)),
         leaf("Culling", s("CullingOff")),
@@ -1005,18 +1104,26 @@ fn model_node(id: i64, name: &str, kind: &str, translation: [f32; 3], rotation: 
 }
 
 fn mesh_model_node(id: i64, name: &str) -> Node {
-    model_node(id, &fbx_name(name, "Mesh"), "Mesh", [0.0; 3], [0.0; 3])
+    model_node(
+        id,
+        &fbx_name(name, "Mesh"),
+        "Mesh",
+        [0.0; 3],
+        [0.0; 3],
+        [1.0; 3],
+    )
 }
 
 /// A bone: its bind pose as local translation + Euler XYZ rotation (degrees),
 /// the form FBX's default rotation order (`eEulerXYZ`) expects.
-fn bone_model_node(id: i64, name: &str, local: &[f32; 16]) -> Node {
+fn bone_model_node(id: i64, name: &str, local: &[f32; 16], scale: [f32; 3]) -> Node {
     model_node(
         id,
         &fbx_name(name, "Bone"),
         "LimbNode",
         [local[12], local[13], local[14]],
         matrix_to_euler_xyz_deg(local),
+        scale,
     )
 }
 
@@ -1354,9 +1461,9 @@ fn key_locals(
     track: &IrBoneTrack,
     skeleton: &IrSkeleton,
     upright: Option<[f32; 16]>,
+    scale_to_cm: f32,
 ) -> Vec<[f32; 16]> {
     let bone = &skeleton.bones[track.bone];
-    let is_root = !(bone.parent >= 0 && (bone.parent as usize) < track.bone);
     let pick = |n: usize, k: usize| k.min(n.saturating_sub(1));
     (0..track.times.len())
         .map(|k| {
@@ -1371,11 +1478,11 @@ fn key_locals(
                 .copied()
                 .unwrap_or(bone.bind_rotation);
             let local = compose(
-                transform_position(&t),
-                transform_rotation(q, track.bone == 0),
+                transform_position(&t, scale_to_cm),
+                transform_rotation(q),
                 [1.0, 1.0, 1.0],
             );
-            match (is_root, upright) {
+            match (bone.parent < 0, upright) {
                 (true, Some(u)) => mat4_mul(u, local),
                 _ => local,
             }
@@ -1424,9 +1531,13 @@ fn vert(mesh: &IrSkeletalMesh, idx: u32) -> Result<&crate::ir::IrVertex> {
         })
 }
 
-/// Unreal (cm, Z-up, left-handed) -> FBX (cm, Y-up, right-handed): swap Y/Z.
-fn transform_position(p: &[f32; 3]) -> [f32; 3] {
-    [p[0], p[2], p[1]]
+fn transform_scale(s: [f32; 3]) -> [f32; 3] {
+    [s[0], s[2], s[1]]
+}
+
+/// Unreal (UU, Z-up, left-handed) -> FBX (cm, Y-up, right-handed): swap Y/Z.
+fn transform_position(p: &[f32; 3], scale_to_cm: f32) -> [f32; 3] {
+    [p[0], p[2], p[1]].map(|v| v * scale_to_cm)
 }
 
 fn transform_normal(n: &[f32; 3]) -> [f32; 3] {
@@ -1797,7 +1908,7 @@ mod tests {
     #[test]
     fn binary_round_trips_the_document() {
         for mesh in [static_mesh(), skinned_mesh()] {
-            let doc = mesh_document(&mesh).expect("doc");
+            let doc = mesh_document(&mesh, 1.0).expect("doc");
             let back = read_binary(&export_mesh_as(&mesh, FbxFormat::Binary).expect("binary"));
             let names: Vec<&str> = back.iter().map(|n| n.name.as_str()).collect();
             assert_eq!(
@@ -1873,6 +1984,37 @@ mod tests {
     }
 
     #[test]
+    fn animation_files_and_embedded_takes_share_bind_and_key_units() {
+        let mut character = animated_character();
+        character.mesh.meters_per_uu = 0.02;
+        for (mode, bind, keys) in [
+            (ExportScaleMode::Physical, "20,100,0", "0,40"),
+            (ExportScaleMode::RawUu, "10,50,0", "0,20"),
+        ] {
+            for bytes in [
+                export_character_with_scale(&character, &[], true, FbxFormat::Ascii, mode).unwrap(),
+                export_animation_with_scale(
+                    &character,
+                    &character.animations[0],
+                    FbxFormat::Ascii,
+                    mode,
+                )
+                .unwrap(),
+            ] {
+                let text = String::from_utf8(bytes).unwrap();
+                assert!(text.contains(&format!(r#""Lcl Translation", "", "A",{bind}"#)));
+                let start = text.find("AnimCurveNode::T").unwrap();
+                let y = text[start..]
+                    .match_indices("KeyValueFloat")
+                    .nth(1)
+                    .unwrap()
+                    .0;
+                assert_eq!(array_after(&text[start + y..], "KeyValueFloat"), keys);
+            }
+        }
+    }
+
+    #[test]
     fn writes_one_take_per_animation() {
         let fbx = animated_ascii();
         assert!(fbx.contains("\"AnimStack::Walk\", \"\""));
@@ -1903,8 +2045,64 @@ mod tests {
     }
 
     #[test]
+    fn bind_scale_preserves_bone_euler_angles() {
+        let mut mesh = skinned_mesh();
+        let angle = std::f32::consts::FRAC_PI_8;
+        mesh.skeleton.bones[1].bind_rotation = [angle.sin(), 0.0, 0.0, angle.cos()];
+        let unscaled = export_mesh(&mesh).unwrap();
+        mesh.skeleton.bones[1].bind_scale = [1.0, 2.0, 0.5];
+        let scaled = export_mesh(&mesh).unwrap();
+        assert!(scaled.contains("\"Lcl Scaling\", \"\", \"A\",1,0.5,2\n"));
+        let rotations = |text: &str| {
+            text.lines()
+                .filter(|l| l.contains("\"Lcl Rotation\""))
+                .collect::<String>()
+        };
+        assert_eq!(rotations(&scaled), rotations(&unscaled));
+        let global = bind_globals(&mesh.skeleton, None, 1.0)[1];
+        for (col, scale) in [1.0, 0.5, 2.0].into_iter().enumerate() {
+            let length = global[col * 4..col * 4 + 3]
+                .iter()
+                .map(|v| v * v)
+                .sum::<f32>()
+                .sqrt();
+            assert!((length - scale).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn squash_and_stretch_bakes_and_exports_scale_curves() {
+        let mut character = animated_character();
+        let track = &mut character.animations[0].tracks[0];
+        let angle = std::f32::consts::FRAC_PI_8;
+        track.rotations[1] = [angle.sin(), 0.0, 0.0, angle.cos()];
+        track.scales = vec![[1.0; 3], [1.0, 2.0, 0.5]];
+        let baked = bake_track(track, 60.0, 2).unwrap();
+        assert_eq!(baked.scales[1], [1.0, 1.5, 0.75]);
+        let fbx =
+            String::from_utf8(export_character(&character, &[], true, FbxFormat::Ascii).unwrap())
+                .unwrap();
+        assert!(fbx.contains(", \"Lcl Scaling\"\n"));
+        let rotation = &fbx[fbx.find("\"AnimCurveNode::R\"").unwrap()..];
+        let x = array_after(rotation, "KeyValueFloat")
+            .split_once(',')
+            .unwrap()
+            .1
+            .parse::<f32>()
+            .unwrap();
+        assert!((x - -45.0).abs() < 1e-4);
+        let curves = &fbx[fbx.find("\"AnimCurveNode::S\"").unwrap()..];
+        let values: Vec<_> = curves
+            .match_indices("KeyValueFloat")
+            .take(3)
+            .map(|(i, _)| array_after(&curves[i..], "KeyValueFloat"))
+            .collect();
+        assert_eq!(values, ["1,1", "1,0.5", "1,2"]);
+    }
+
+    #[test]
     fn animation_rotation_uses_the_bind_pose_math() {
-        // Thigh key 1: 90 degrees about Unreal Z is a quarter turn about FBX Y.
+        // Thigh key 1: +90 degrees about Unreal Z becomes -90 degrees about FBX Y.
         let fbx = animated_ascii();
         let r = fbx.find("\"AnimCurveNode::R\"").unwrap();
         let at = fbx[r..].match_indices("KeyValueFloat").nth(1).unwrap().0;
@@ -1912,10 +2110,7 @@ mod tests {
             .split(',')
             .map(|v| v.parse().unwrap())
             .collect();
-        assert!(
-            ys[0].abs() < 1e-4 && (ys[1].abs() - 90.0).abs() < 1e-3,
-            "{ys:?}"
-        );
+        assert!(ys[0].abs() < 1e-4 && (ys[1] + 90.0).abs() < 1e-3, "{ys:?}");
     }
 
     #[test]

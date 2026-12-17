@@ -121,12 +121,32 @@ pub struct IrLight {
 }
 
 /// A level: world geometry, actors, and lights.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct IrLevel {
     pub name: String,
+    /// Metres per Unreal unit in the source asset, before mesh placement.
+    pub meters_per_uu: f32,
     pub bsp: Vec<IrBspPoly>,
     pub actors: Vec<IrActor>,
     pub lights: Vec<IrLight>,
+}
+
+impl IrLevel {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            meters_per_uu: super::scale::METERS_PER_UU_UE45,
+            bsp: Vec::new(),
+            actors: Vec::new(),
+            lights: Vec::new(),
+        }
+    }
+}
+
+impl Default for IrLevel {
+    fn default() -> Self {
+        Self::new("")
+    }
 }
 
 /// UE1/UE2 `EPolyFlags` that matter for export.

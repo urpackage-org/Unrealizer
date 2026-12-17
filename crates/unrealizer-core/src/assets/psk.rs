@@ -7,7 +7,8 @@
 //! (`20`-byte id, `type_flag`, `elem_size`, `elem_count`) followed by packed
 //! little-endian records, with Y-axis un-mirroring (`y -> -y` on positions
 //! and translations, `qy/qw -> -qy/-qw` on rotations) and CW-to-CCW face
-//! corner un-swapping (`[w0, w1, w2]` -> `[w1, w0, w2]`).
+//! corner un-swapping (`[w0, w1, w2]` -> `[w1, w0, w2]`). After un-mirroring,
+//! undo the child quaternion conjugation for Standard IR.
 
 use std::collections::HashMap;
 
@@ -130,7 +131,11 @@ fn read_bones_chunk(chunk: &Chunk<'_>) -> Result<IrSkeleton> {
         };
 
         let mut bone = IrBone::new(name, parent);
-        bone.bind_rotation = [q[0], -q[1], q[2], -q[3]];
+        bone.bind_rotation = if parent >= 0 {
+            [-q[0], q[1], -q[2], -q[3]]
+        } else {
+            [q[0], -q[1], q[2], -q[3]]
+        };
         bone.bind_translation = [t[0], -t[1], t[2]];
         skel.add_bone(bone);
     }
@@ -682,7 +687,12 @@ pub fn read_psa(
                     .or_insert_with(|| IrBoneTrack::new(target_bone));
                 tr.times.push(t_sec);
                 tr.translations.push(pos);
-                tr.rotations.push(rot);
+                // The source PSA bone determines the encoding before remapping.
+                tr.rotations.push(if b > 0 {
+                    [-rot[0], -rot[1], -rot[2], rot[3]]
+                } else {
+                    rot
+                });
             }
         }
         let mut tracks: Vec<IrBoneTrack> = track_map.into_values().collect();
@@ -693,6 +703,7 @@ pub fn read_psa(
             rate,
             num_frames: num_raw_frames as i32,
             tracks,
+            curves: Vec::new(),
             notifies: Vec::new(),
         });
     }
@@ -707,7 +718,7 @@ mod tests {
     use crate::export::psk::export_psk;
 
     #[test]
-    fn psk_and_psa_round_trip_with_unreal_mirror_symmetry() {
+    fn psk_and_psa_round_trip_standard_rotations() {
         let mut m = IrSkeletalMesh::new("Hero");
         m.skeleton.add_bone(IrBone::new("root", -1));
         let q_bind = [0.18257418f32, -0.36514837, 0.5477226, 0.7302967];
@@ -782,6 +793,7 @@ mod tests {
             rate: 10.0,
             num_frames: 2,
             tracks: vec![tr],
+            curves: Vec::new(),
             notifies: Vec::new(),
         };
         let psa = export_psa(&m.skeleton, &[anim]).unwrap();

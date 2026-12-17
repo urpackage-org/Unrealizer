@@ -247,7 +247,7 @@ impl ViewMesh {
                 .collect()
         };
 
-        let bones = legacy_bind_positions(&mesh.skeleton)
+        let bones = bind_positions(&mesh.skeleton)
             .into_iter()
             .zip(&mesh.skeleton.bones)
             .map(|(position, b)| ViewBone {
@@ -679,30 +679,13 @@ impl Scene {
     }
 }
 
-/// Model-space bind positions for a UE1-3 reference skeleton.
-///
-/// Legacy `VJointPos` orientations are stored inverted for every bone except
-/// the root, the same convention `export::gltf` follows (UEViewer: conjugate
-/// the root on export). So the root uses its quaternion as-is and the rest
-/// use the conjugate.
-pub(crate) fn legacy_bind_positions(skeleton: &unrealizer_core::ir::IrSkeleton) -> Vec<Vec3> {
-    let mut global: Vec<Mat4> = Vec::with_capacity(skeleton.bones.len());
-    for (i, b) in skeleton.bones.iter().enumerate() {
-        let [x, y, z, w] = b.bind_rotation;
-        let q = glam::Quat::from_xyzw(x, y, z, w).normalize();
-        let q = if i == 0 { q } else { q.conjugate() };
-        let local = Mat4::from_scale_rotation_translation(
-            Vec3::from(b.bind_scale),
-            q,
-            Vec3::from(b.bind_translation),
-        );
-        let parent = usize::try_from(b.parent)
-            .ok()
-            .filter(|&p| p < i)
-            .map_or(Mat4::IDENTITY, |p| global[p]);
-        global.push(parent * local);
-    }
-    global.iter().map(|m| m.w_axis.truncate()).collect()
+/// Model-space bind positions from the Standard IR hierarchy.
+pub(crate) fn bind_positions(skeleton: &unrealizer_core::ir::IrSkeleton) -> Vec<Vec3> {
+    skeleton
+        .global_bind_matrices()
+        .into_iter()
+        .map(|m| Vec3::new(m[12], m[13], m[14]))
+        .collect()
 }
 
 /// A distinct, muted colour per material slot (UE "material ID" style).

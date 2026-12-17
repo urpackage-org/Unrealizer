@@ -12,6 +12,9 @@ use super::Shot;
 use crate::camera::OrbitCamera;
 use crate::scene::{Scene, ViewMaterial};
 use unrealizer_core::games::catalog::Title;
+use unrealizer_core::ir::scale::{
+    meters_per_uu_for_title, METERS_PER_UU_UE1_UE2, METERS_PER_UU_UE3, METERS_PER_UU_UE45,
+};
 
 /// Convert an IEEE-754 binary16 (`f16`) bit pattern to `f32`.
 ///
@@ -279,7 +282,7 @@ impl Default for GameRenderProfile {
     fn default() -> Self {
         GameRenderProfile {
             label: "Unreal",
-            meters_per_unit: 0.01905,
+            meters_per_unit: METERS_PER_UU_UE1_UE2,
             procedural_roughness: 0.55,
             sss_scale: 1.0,
             coat_scale: 1.0,
@@ -306,7 +309,7 @@ fn is_ue45_or_gltf(game: Option<Title>, source: &str) -> bool {
 impl GameRenderProfile {
     const UE1: Self = GameRenderProfile {
         label: "UE1",
-        meters_per_unit: 0.01905,
+        meters_per_unit: METERS_PER_UU_UE1_UE2,
         procedural_roughness: 0.70,
         sss_scale: 1.0,
         coat_scale: 0.65,
@@ -316,7 +319,7 @@ impl GameRenderProfile {
 
     const UE2: Self = GameRenderProfile {
         label: "UE2",
-        meters_per_unit: 0.01905,
+        meters_per_unit: METERS_PER_UU_UE1_UE2,
         procedural_roughness: 0.62,
         sss_scale: 1.0,
         coat_scale: 1.0,
@@ -327,7 +330,7 @@ impl GameRenderProfile {
     const UE3: Self = GameRenderProfile {
         label: "UE3",
         // UE3 standardized around ~2 cm per Unreal unit (~90-96 UU characters).
-        meters_per_unit: 0.02,
+        meters_per_unit: METERS_PER_UU_UE3,
         procedural_roughness: 0.38,
         sss_scale: 1.0,
         coat_scale: 0.90,
@@ -337,7 +340,7 @@ impl GameRenderProfile {
 
     const UE45: Self = GameRenderProfile {
         label: "UE4/5",
-        meters_per_unit: 0.01,
+        meters_per_unit: METERS_PER_UU_UE45,
         procedural_roughness: 0.15,
         sss_scale: 0.75,
         coat_scale: 0.70,
@@ -347,7 +350,7 @@ impl GameRenderProfile {
 
     const GLTF: Self = GameRenderProfile {
         label: "glTF (PBR)",
-        meters_per_unit: 0.01,
+        meters_per_unit: METERS_PER_UU_UE45,
         procedural_roughness: 0.08,
         sss_scale: 0.75,
         coat_scale: 0.50,
@@ -373,21 +376,11 @@ pub fn game_profile_for(
     source: &str,
     raw_height_uu: f32,
 ) -> GameRenderProfile {
-    match game {
+    let profile = match game {
         Some(Title::Unreal) => GameRenderProfile::UE1.with_label("Unreal (UE1)"),
         Some(Title::Ut99) => GameRenderProfile::UE1.with_label("UT99 (UE1)"),
         Some(Title::Ut99Dreamcast) => GameRenderProfile::UE1.with_label("UT99 Dreamcast (UE1)"),
-        Some(Title::Ut99Ps2) => {
-            // PS2 UT99 skeletal actors are ~265 UU tall (~3x PC scale).
-            let mpu = if raw_height_uu > 200.0 {
-                0.0065
-            } else {
-                0.01905
-            };
-            GameRenderProfile::UE1
-                .with_label("UT99 PS2 (UE1)")
-                .with_meters_per_unit(mpu)
-        }
+        Some(Title::Ut99Ps2) => GameRenderProfile::UE1.with_label("UT99 PS2 (UE1)"),
         Some(t @ (Title::Ut2003 | Title::Ut2004 | Title::Uc1 | Title::Uc2 | Title::Unreal2)) => {
             let label = match t {
                 Title::Ut2003 => "UT2003 (UE2)",
@@ -428,9 +421,9 @@ pub fn game_profile_for(
                 GameRenderProfile::UE1
             } else {
                 let mpu = if raw_height_uu > 135.0 {
-                    0.01
+                    METERS_PER_UU_UE45
                 } else if raw_height_uu > 4.0 {
-                    0.01905
+                    METERS_PER_UU_UE1_UE2
                 } else {
                     1.0
                 };
@@ -441,7 +434,10 @@ pub fn game_profile_for(
                 }
             }
         }
-    }
+    };
+    profile.with_meters_per_unit(
+        meters_per_uu_for_title(game, raw_height_uu).unwrap_or(profile.meters_per_unit),
+    )
 }
 
 /// Resolve the active [`GameRenderProfile`] for the primary subject in `scene`.

@@ -1430,6 +1430,7 @@ mod tests {
                 num_frames: 2,
                 tracks: vec![],
                 notifies: vec![],
+                curves: Vec::new(),
             })
             .collect();
         let rig = Rig::new(&mesh);
@@ -1501,15 +1502,18 @@ mod tests {
                     times: times.clone(),
                     translations: l_good,
                     rotations: vec![Q_IDENTITY; frames],
+                    scales: Vec::new(),
                 },
                 crate::ir::IrBoneTrack {
                     bone: 2,
                     times: times.clone(),
                     translations: r_good,
                     rotations: vec![Q_IDENTITY; frames],
+                    scales: Vec::new(),
                 },
             ],
             notifies: vec![],
+            curves: Vec::new(),
         };
         let good = check_foot_slide(&rig, &[good_seq], &rig, &[], &VerifyThresholds::default());
         assert_eq!(good.status, CheckStatus::Pass, "{good:?}");
@@ -1525,15 +1529,18 @@ mod tests {
                     times: times.clone(),
                     translations: vec![[0.0, -8.0, -48.0]; frames],
                     rotations: vec![Q_IDENTITY; frames],
+                    scales: Vec::new(),
                 },
                 crate::ir::IrBoneTrack {
                     bone: 2,
                     times,
                     translations: vec![[0.0, 8.0, -48.0]; frames],
                     rotations: vec![Q_IDENTITY; frames],
+                    scales: Vec::new(),
                 },
             ],
             notifies: vec![],
+            curves: Vec::new(),
         };
         let bad = check_foot_slide(&rig, &[frozen_seq], &rig, &[], &VerifyThresholds::default());
         assert_eq!(bad.status, CheckStatus::Fail, "{bad:?}");
@@ -1577,15 +1584,18 @@ mod tests {
                     times: times.clone(),
                     translations: l,
                     rotations: vec![Q_IDENTITY; frames],
+                    scales: Vec::new(),
                 },
                 crate::ir::IrBoneTrack {
                     bone: 2,
                     times,
                     translations: vec![[0.0, 8.0, -30.0]; frames],
                     rotations: vec![Q_IDENTITY; frames],
+                    scales: Vec::new(),
                 },
             ],
             notifies: vec![],
+            curves: Vec::new(),
         };
         let (v, count) = measure_planted_run_speed(&rig, &seq).expect("speed");
         assert!(count > 0);
@@ -1665,6 +1675,7 @@ mod tests {
             num_frames: 2,
             tracks: vec![],
             notifies: vec![],
+            curves: Vec::new(),
         }];
         let s_rig = Rig::new(&subj);
         let r_rig = Rig::new(&stock);

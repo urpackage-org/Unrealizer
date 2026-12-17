@@ -166,6 +166,7 @@ pub fn parse_static_mesh(
         ));
     }
     let mut mesh = IrSkeletalMesh::new(export.object_name.clone());
+    mesh.meters_per_uu = crate::ir::METERS_PER_UU_UE3;
     for pos in &positions {
         let _tangent = r.read_u32()?;
         if version < 477 {

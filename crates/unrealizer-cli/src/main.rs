@@ -96,6 +96,9 @@ enum Command {
         /// Target format/engine (gltf, ue45; default gltf)
         #[arg(long, default_value = "gltf")]
         to: String,
+        /// glTF/FBX units: physical uses the asset scale, raw treats each Unreal unit as 1 cm
+        #[arg(long, value_enum, default_value = "physical")]
+        scale: ScaleModeArg,
         /// Output path (default: a folder named after the asset, in the current folder)
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -117,6 +120,9 @@ enum Command {
         /// Optional reference skeletal mesh (.psk, .ukx, .u, .upk) to guide `--bake-skeletal`
         #[arg(long = "ref-rig", value_name = "PATH")]
         ref_rig: Option<PathBuf>,
+        /// With `--ref-rig`: fill in weights where the reference has no close match instead of taking the nearest bone (in testing)
+        #[arg(long = "inpaint-weights", requires = "ref_rig")]
+        inpaint_weights: bool,
         /// Optional bone count cap (1-256) for `--bake-skeletal`
         #[arg(
             long = "max-bones",
@@ -333,6 +339,29 @@ enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Copy skin weights from one .psk onto another mesh and give it the same skeleton.
+    /// Fills armpits, legs and loose clothing smoothly. Still in testing
+    TransferWeights {
+        /// Rigged mesh to copy weights from (.psk)
+        source: PathBuf,
+        /// Mesh to receive the weights (.psk, already lined up with the source)
+        target: PathBuf,
+        /// Output .psk
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Furthest a match may be, as a fraction of the target's size
+        #[arg(long, default_value_t = 0.05)]
+        max_distance: f32,
+        /// Largest angle in degrees between the two surfaces for a match
+        #[arg(long, default_value_t = 45.0)]
+        max_angle: f32,
+        /// Also match surfaces that face the opposite way (meshes with flipped faces)
+        #[arg(long)]
+        allow_flipped: bool,
+        /// Most bones per vertex
+        #[arg(long, default_value_t = 4)]
+        max_influences: usize,
+    },
     /// Port a character into UT2004 build sources (.psk/.psa/.tga/.uc/.upl).
     /// Still in testing: check each port in game before you share it
     PortUt2004 {
@@ -397,6 +426,22 @@ enum Command {
         #[arg(long)]
         voice: Option<PathBuf>,
     },
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, Default)]
+enum ScaleModeArg {
+    #[default]
+    Physical,
+    Raw,
+}
+
+impl From<ScaleModeArg> for unrealizer_core::ir::scale::ExportScaleMode {
+    fn from(value: ScaleModeArg) -> Self {
+        match value {
+            ScaleModeArg::Physical => Self::Physical,
+            ScaleModeArg::Raw => Self::RawUu,
+        }
+    }
 }
 
 #[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -529,6 +574,7 @@ fn real_main() -> anyhow::Result<()> {
             commands::browse::run(&package, object.as_deref(), cli.json)
         }
         Command::Convert {
+            scale,
             source,
             asset,
             to,
@@ -539,6 +585,7 @@ fn real_main() -> anyhow::Result<()> {
             anim,
             bake_skeletal,
             ref_rig,
+            inpaint_weights,
             max_bones,
         } => {
             let output = output.unwrap_or_else(|| {
@@ -551,9 +598,11 @@ fn real_main() -> anyhow::Result<()> {
                 });
                 PathBuf::from(format!("{name}_{to}"))
             });
-            let bake = commands::convert::BakeSkeletalOptions {
+            let options = commands::convert::ConvertOptions {
+                scale: scale.into(),
                 preset: bake_skeletal.map(Into::into),
                 ref_rig: ref_rig.as_deref(),
+                inpaint_weights,
                 max_bones,
             };
             commands::convert::run(
@@ -565,7 +614,7 @@ fn real_main() -> anyhow::Result<()> {
                 &skins,
                 &search,
                 &anim,
-                &bake,
+                &options,
                 cli.json,
             )
         }
@@ -697,6 +746,25 @@ fn real_main() -> anyhow::Result<()> {
             strict,
             cli.json,
         ),
+        Command::TransferWeights {
+            source,
+            target,
+            output,
+            max_distance,
+            max_angle,
+            allow_flipped,
+            max_influences,
+        } => commands::transfer_weights::run(
+            &source,
+            &target,
+            &output,
+            &unrealizer_core::convert::weight_transfer::TransferOptions {
+                max_distance_ratio: max_distance,
+                max_normal_angle_deg: max_angle,
+                allow_flipped_normals: allow_flipped,
+                max_influences,
+            },
+        ),
         Command::Ragdoll {
             source,
             asset,
@@ -786,6 +854,29 @@ Also useful:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn convert_scale_defaults_to_physical_and_accepts_raw() {
+        use unrealizer_core::ir::scale::ExportScaleMode;
+        let parse = |args: &[&str]| {
+            let cli = Cli::try_parse_from(
+                ["unrealizer", "convert", "mesh.usx"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .unwrap();
+            let Some(Command::Convert { scale, .. }) = cli.command else {
+                panic!("expected convert")
+            };
+            ExportScaleMode::from(scale)
+        };
+        assert!(matches!(parse(&[]), ExportScaleMode::Physical));
+        assert!(matches!(
+            parse(&["--scale", "physical"]),
+            ExportScaleMode::Physical
+        ));
+        assert!(matches!(parse(&["--scale", "raw"]), ExportScaleMode::RawUu));
+    }
 
     #[test]
     fn cli_definition_is_valid() {

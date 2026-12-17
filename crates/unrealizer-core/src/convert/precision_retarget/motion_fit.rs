@@ -86,6 +86,7 @@ pub fn retarget_animation_precision(
             num_frames: if within_cap { n_frames as i32 } else { 0 },
             tracks: Vec::new(),
             notifies: src_anim.notifies.clone(),
+            curves: Vec::new(),
         };
     }
 
@@ -624,6 +625,7 @@ pub fn retarget_animation_precision(
             times: times.clone(),
             rotations: std::mem::take(&mut track_rots[b]),
             translations: std::mem::take(&mut track_trans[b]),
+            scales: Vec::new(),
         });
     }
 
@@ -633,6 +635,7 @@ pub fn retarget_animation_precision(
         num_frames: n_frames as i32,
         tracks,
         notifies: src_anim.notifies.clone(),
+        curves: Vec::new(),
     }
 }
 

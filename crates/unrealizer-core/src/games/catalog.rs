@@ -610,13 +610,12 @@ pub fn identify_package(h: &PackageHeader, path: &Path) -> Vec<Title> {
     }
 }
 
+pub(crate) const UT99_PS2_MARKERS: &[&str] = &["PSX2SHIP.UMD", "PSX2LINS.UMD", "PSX2GAME.INI"];
+
 /// Files whose presence under a folder identifies an install (or extracted
 /// disc) of a game. Checked in this order, so console/UT99 markers win cleanly.
 const INSTALL_MARKERS: &[(Title, &[&str])] = &[
-    (
-        Title::Ut99Ps2,
-        &["PSX2SHIP.UMD", "PSX2LINS.UMD", "PSX2GAME.INI"],
-    ),
+    (Title::Ut99Ps2, UT99_PS2_MARKERS),
     (
         Title::Ut99Dreamcast,
         &["UTDC.BIN", "DCTEX.UTX", "DCEXTRA.U"],

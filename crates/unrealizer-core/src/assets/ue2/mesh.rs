@@ -499,7 +499,13 @@ fn read_ref_skeleton(r: &mut PkgReader<'_>, pkg: &Package) -> Result<IrSkeleton>
         let parent = if i == 0 { -1 } else { parent_index };
         let mut bone = IrBone::new(name, parent);
         bone.bind_translation = [position.x, position.y, position.z];
-        bone.bind_rotation = [orientation.x, orientation.y, orientation.z, orientation.w];
+        // Undo the stored child conjugation (keyed on bone index i > 0) for Standard IR.
+        let q = orientation;
+        bone.bind_rotation = if i > 0 {
+            [-q.x, -q.y, -q.z, q.w]
+        } else {
+            [q.x, q.y, q.z, q.w]
+        };
         skeleton.add_bone(bone);
     }
     Ok(skeleton)
@@ -606,12 +612,21 @@ fn skip_uc2_lod_tail(r: &mut PkgReader<'_>) -> Result<()> {
         skip_fixed(r, shorts as i32, 2)?;
         let _f_bc = r.read_i32()?;
         skip_fixed(r, 1, 12)?; // f14, f18, f1C
-        let in_gpu_memory = if packed { r.read_i32()? != 0 } else { false };
+                               // The v150 prototype (licensee 1) stores the count directly, followed
+                               // by 30-byte vertices. v151 adds a residency flag before the optional
+                               // array and packs vertices into 22 bytes.
+        let v150_packed = packed && r.version == 150;
+        let in_gpu_memory = packed && !v150_packed && r.read_i32()? != 0;
         if !in_gpu_memory {
             let verts = ensure_count(r.read_array_count()?, "uc2 lod verts")?;
-            // Position, normal, two shorts and eight bytes (licensee 1), or
-            // 3 + 3 + 1 + 1 + 8 ints (licensee 0).
-            skip_fixed(r, verts as i32, if packed { 22 } else { 64 })?;
+            let stride = if v150_packed {
+                30
+            } else if packed {
+                22
+            } else {
+                64
+            };
+            skip_fixed(r, verts as i32, stride)?;
         }
         if r.version >= 128 {
             let groups = ensure_count(r.read_array_count()?, "uc2 lod groups")?;
@@ -834,6 +849,7 @@ fn build_mesh(
     }
 
     let mut mesh = IrSkeletalMesh::new(export.object_name.clone());
+    mesh.meters_per_uu = crate::ir::METERS_PER_UU_UE1_UE2;
     mesh.skeleton = skeleton;
 
     // One render vertex per wedge.
@@ -895,6 +911,40 @@ fn skip_to_export_end(r: &mut PkgReader<'_>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uc2_lod_tail_preserves_group_alignment() {
+        for (version, licensee, flag, stride) in [
+            (150, 1, None, 30),
+            (151, 1, Some(0_i32), 22),
+            (151, 1, Some(1), 0),
+            (151, 0, None, 64),
+        ] {
+            let mut pkg = Package::parse(&crate::package::build_minimal_ue1_package()).unwrap();
+            pkg.header.generation = crate::package::EngineGeneration::Ue2;
+            pkg.header.version = version;
+            pkg.header.licensee_version = licensee;
+            // Three vectors, two empty arrays, an integer and three floats.
+            let mut data = vec![0; 36 + 8 + 16];
+            if let Some(value) = flag {
+                data.extend(value.to_le_bytes());
+            }
+            if stride > 0 {
+                data.extend(2_i32.to_le_bytes());
+                data.extend(vec![0xab; 2 * stride]);
+            }
+            data.extend(1_i32.to_le_bytes()); // one group
+            data.extend(0_u16.to_le_bytes());
+            data.extend(1_i32.to_le_bytes());
+            data.extend(7_u16.to_le_bytes());
+            data.push(0xcd);
+            let mut reader = PkgReader::new(&data, &pkg);
+            skip_uc2_lod_tail(&mut reader).unwrap();
+            assert_eq!(reader.read_u8().unwrap(), 0xcd);
+            let mut short = PkgReader::new(&data[..data.len() - 2], &pkg);
+            assert!(skip_uc2_lod_tail(&mut short).is_err());
+        }
+    }
 
     fn vector(x: f32, y: f32, z: f32) -> FVector {
         FVector { x, y, z }

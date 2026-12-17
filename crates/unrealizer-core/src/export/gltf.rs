@@ -2,20 +2,24 @@
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! glTF 2.0 export for characters.
 //!
-//! Produces a `.gltf` JSON document plus a single `.bin` buffer. Coordinate
-//! conversion follows UEViewer's `ExportGLTF.cpp`: positions become
-//! `(x, z, y) * 0.01` (Unreal cm → glTF m, Z-up → Y-up), rotations swap `Y/Z`,
-//! and the root bone's quaternion is conjugated.
+//! Produces a `.gltf` JSON document plus a single `.bin` buffer. Standard IR
+//! uses LH Z-up Unreal space. Conversion to RH Y-up glTF maps positions to
+//! `(x, z, y) * 0.01` (cm to m) and rotations to `(-x, -z, -y, w)` uniformly
+//! for all bones, animation tracks and sockets.
 
 use std::collections::HashMap;
 
 use serde::Serialize;
 
+use super::anim_resample::{oversample_rotation_track, MAX_ROTATION_STEP_RAD};
+use super::curve_resample::{resample_float_curve, sample_float_curve};
 use crate::error::Result;
+use crate::ir::animation::is_identity_scale;
 use crate::ir::closure::CharacterClosure;
 use crate::ir::material::{BlendMode, IrMaterial};
 use crate::ir::math::{compose, mat4_inverse, mat4_mul, IDENTITY};
-use crate::ir::{IrCharacter, IrSkeletalMesh, IrSkeleton, IrTexture};
+use crate::ir::scale::{gltf_scale_to_m, ExportScaleMode, METERS_PER_UU_UE45};
+use crate::ir::{IrCharacter, IrLevel, IrSkeletalMesh, IrSkeleton, IrTexture};
 
 const LINEAR: u32 = 9729;
 const LINEAR_MIPMAP_LINEAR: u32 = 9987;
@@ -26,6 +30,27 @@ const UNSIGNED_SHORT: u32 = 5123;
 const UNSIGNED_INT: u32 = 5125;
 const ARRAY_BUFFER: u32 = 34962;
 const ELEMENT_ARRAY_BUFFER: u32 = 34963;
+
+thread_local! {
+    static DEFAULT_SCALE: std::cell::Cell<ExportScaleMode> = const { std::cell::Cell::new(ExportScaleMode::Physical) };
+}
+
+fn default_scale_mode() -> ExportScaleMode {
+    DEFAULT_SCALE.get()
+}
+
+/// Scope the scale of synchronous map and textured closure writers that use
+/// the original export APIs. Explicit scale arguments always take precedence.
+pub fn with_default_scale<T>(mode: ExportScaleMode, write: impl FnOnce() -> T) -> T {
+    struct Restore(ExportScaleMode);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DEFAULT_SCALE.set(self.0);
+        }
+    }
+    let _restore = Restore(DEFAULT_SCALE.replace(mode));
+    write()
+}
 
 /// A finished glTF document: JSON text + binary payload.
 #[derive(Debug, Clone)]
@@ -47,13 +72,28 @@ pub struct GltfStats {
 /// Export a character as glTF 2.0. `bin_uri` is the `.bin` file name written
 /// into the JSON (the caller writes `GltfDocument::bin` there).
 pub fn export_character(character: &IrCharacter, bin_uri: &str) -> Result<GltfDocument> {
-    let (doc, stats) = build_character_document(character, bin_uri);
+    export_character_with_scale(character, bin_uri, ExportScaleMode::Physical)
+}
+
+pub fn export_character_with_scale(
+    character: &IrCharacter,
+    bin_uri: &str,
+    scale_mode: ExportScaleMode,
+) -> Result<GltfDocument> {
+    let (doc, stats) = build_character_document(character, bin_uri, scale_mode);
     Ok(doc.finish(stats))
 }
 
 /// Export a character as a self-contained binary glTF 2.0 (`.glb`) payload.
 pub fn export_character_glb(character: &IrCharacter) -> Result<Vec<u8>> {
-    let (doc, stats) = build_character_document(character, "");
+    export_character_glb_with_scale(character, ExportScaleMode::Physical)
+}
+
+pub fn export_character_glb_with_scale(
+    character: &IrCharacter,
+    scale_mode: ExportScaleMode,
+) -> Result<Vec<u8>> {
+    let (doc, stats) = build_character_document(character, "", scale_mode);
     let finished = doc.finish_with(stats, false);
     Ok(pack_glb(finished.json.as_bytes(), &finished.bin))
 }
@@ -67,7 +107,16 @@ pub fn export_closure(
     bin_uri: &str,
     texture_dir: &str,
 ) -> Result<GltfDocument> {
-    let (mut doc, stats) = build_character_document(&closure.character, bin_uri);
+    export_closure_with_scale(closure, bin_uri, texture_dir, default_scale_mode())
+}
+
+pub fn export_closure_with_scale(
+    closure: &CharacterClosure,
+    bin_uri: &str,
+    texture_dir: &str,
+    scale_mode: ExportScaleMode,
+) -> Result<GltfDocument> {
+    let (mut doc, stats) = build_character_document(&closure.character, bin_uri, scale_mode);
     doc.add_slot_materials(
         &closure.materials,
         &closure.textures,
@@ -213,8 +262,12 @@ pub fn closure_texture_files(closure: &CharacterClosure) -> Vec<(String, &IrText
     )
 }
 
-fn build_character_document(character: &IrCharacter, bin_uri: &str) -> (Document, GltfStats) {
-    let mut doc = Document::new(bin_uri);
+fn build_character_document(
+    character: &IrCharacter,
+    bin_uri: &str,
+    scale_mode: ExportScaleMode,
+) -> (Document, GltfStats) {
+    let mut doc = Document::for_mesh(bin_uri, &character.mesh, scale_mode);
 
     // Nodes: 0 = mesh node, 1..=N = bone nodes.
     let bone_count = character.skeleton.bone_count();
@@ -232,12 +285,12 @@ fn build_character_document(character: &IrCharacter, bin_uri: &str) -> (Document
 
     let mut global = vec![IDENTITY; bone_count];
     for (i, bone) in character.skeleton.bones.iter().enumerate() {
-        let translation = transform_position(bone.bind_translation);
-        let rotation = transform_rotation(bone.bind_rotation, i == 0);
+        let translation = transform_position(bone.bind_translation, doc.scale_to_m);
+        let rotation = transform_rotation(bone.bind_rotation);
         node_translations.push(translation);
         node_rotations.push(rotation);
 
-        let local_gltf = compose(translation, rotation, [1.0, 1.0, 1.0]);
+        let local_gltf = compose(translation, rotation, transform_scale(bone.bind_scale));
         let parent = if bone.parent >= 0 && (bone.parent as usize) < i {
             global[bone.parent as usize]
         } else {
@@ -269,17 +322,18 @@ fn build_character_document(character: &IrCharacter, bin_uri: &str) -> (Document
         ..Default::default()
     });
     for (i, bone) in character.skeleton.bones.iter().enumerate() {
+        let s = transform_scale(bone.bind_scale);
         let kids: Vec<u32> = children[i].iter().map(|&c| c as u32 + 1).collect();
         nodes.push(GltfNode {
             name: Some(bone.name.clone()),
             children: if kids.is_empty() { None } else { Some(kids) },
             translation: Some(node_translations[i]),
             rotation: Some(node_rotations[i]),
+            scale: (!is_identity_scale(s)).then_some(s),
             ..Default::default()
         });
     }
-    // Sockets: child nodes of their bone. Socket rotations are true Unreal
-    // rotations, which map to glTF like the (unflipped) root bone's.
+    // Sockets use the same local rotation convention as their parent bones.
     for socket in &character.mesh.sockets {
         let index = nodes.len() as u32;
         let Some(bone_node) = nodes.get_mut(socket.bone as usize + 1) else {
@@ -288,8 +342,8 @@ fn build_character_document(character: &IrCharacter, bin_uri: &str) -> (Document
         bone_node.children.get_or_insert_with(Vec::new).push(index);
         nodes.push(GltfNode {
             name: Some(socket.name.clone()),
-            translation: Some(transform_position(socket.translation)),
-            rotation: Some(transform_rotation(socket.rotation, true)),
+            translation: Some(transform_position(socket.translation, doc.scale_to_m)),
+            rotation: Some(transform_rotation(socket.rotation)),
             ..Default::default()
         });
     }
@@ -304,19 +358,17 @@ fn build_character_document(character: &IrCharacter, bin_uri: &str) -> (Document
     });
 
     // Animations.
-    let mut animation_count = 0;
     for seq in &character.animations {
-        if seq.tracks.is_empty() {
+        if seq.tracks.is_empty() && seq.curves.is_empty() {
             continue;
         }
-        doc.add_animation(seq, &character.skeleton);
-        animation_count += 1;
+        doc.add_animation(seq, &character.skeleton, &character.mesh.morph_targets);
     }
     for seq in &character.mesh.morph_sequences {
         doc.add_morph_animation(seq, character.mesh.morph_targets.len());
-        animation_count += 1;
     }
 
+    let animation_count = doc.animations.len();
     (
         doc,
         GltfStats {
@@ -330,7 +382,15 @@ fn build_character_document(character: &IrCharacter, bin_uri: &str) -> (Document
 
 /// Export a standalone mesh (static or skinned, no animation) as glTF 2.0.
 pub fn export_mesh(mesh: &IrSkeletalMesh, bin_uri: &str) -> Result<GltfDocument> {
-    let mut doc = Document::new(bin_uri);
+    export_mesh_with_scale(mesh, bin_uri, ExportScaleMode::Physical)
+}
+
+pub fn export_mesh_with_scale(
+    mesh: &IrSkeletalMesh,
+    bin_uri: &str,
+    scale_mode: ExportScaleMode,
+) -> Result<GltfDocument> {
+    let mut doc = Document::for_mesh(bin_uri, mesh, scale_mode);
     let mesh_index = doc.add_mesh(mesh);
     doc.nodes.push(GltfNode {
         name: Some(mesh.name.clone()),
@@ -357,7 +417,7 @@ pub fn export_mesh_with_materials(
     bin_uri: &str,
     texture_dir: &str,
 ) -> Result<GltfDocument> {
-    let mut doc = Document::new(bin_uri);
+    let mut doc = Document::for_mesh(bin_uri, mesh, ExportScaleMode::Physical);
     let mesh_index = doc.add_mesh(mesh);
     doc.nodes.push(GltfNode {
         name: Some(mesh.name.clone()),
@@ -377,6 +437,57 @@ pub fn export_mesh_with_materials(
         bone_count: mesh.skeleton.bone_count(),
         animation_count: 0,
     }))
+}
+
+/// Export an unresolved level's BSP, actor transforms and lights. Package
+/// references require the resolved meshes and slots accepted by [`export_level`].
+pub fn export_level_with_scale(
+    level: &IrLevel,
+    bin_uri: &str,
+    texture_dir: &str,
+    scale_mode: ExportScaleMode,
+) -> Result<GltfDocument> {
+    use crate::ir::level::poly_flags;
+    use crate::mapbuild::geometry::{append_polys, dot, newell, Poly};
+
+    let hidden = poly_flags::INVISIBLE | poly_flags::PORTAL | poly_flags::FAKE_BACKDROP;
+    let polys: Vec<_> = level
+        .bsp
+        .iter()
+        .filter(|p| p.vertices.len() >= 3 && p.poly_flags & hidden == 0)
+        .map(|p| {
+            let mut verts = p.vertices.clone();
+            if dot(newell(&verts), p.normal) < 0.0 {
+                verts.reverse();
+            }
+            Poly {
+                verts,
+                normal: p.normal,
+                origin: p.base,
+                u: p.u_vec,
+                v: p.v_vec,
+                slot: 0,
+            }
+        })
+        .collect();
+    let mut world = IrSkeletalMesh::new("BSP");
+    append_polys(&mut world, &polys, &[], [0.0; 3], false);
+    let meshes = (!world.indices.is_empty()).then_some(world);
+    let actors: Vec<_> = level.actors.iter().cloned().map(|a| (a, None)).collect();
+    export_resolved_level_with_scale(
+        &level.name,
+        meshes.as_slice(),
+        &[],
+        &actors,
+        &level.lights,
+        &[],
+        &[],
+        &[],
+        bin_uri,
+        texture_dir,
+        level.meters_per_uu,
+        scale_mode,
+    )
 }
 
 /// Export a level as one glTF scene: a root `Map` node whose children are one
@@ -426,9 +537,47 @@ pub fn export_level_with_lights(
     bin_uri: &str,
     texture_dir: &str,
 ) -> Result<GltfDocument> {
+    // The original API has no IrLevel. Its world and placed geometry share one unit.
+    let meters_per_uu = world_meshes
+        .first()
+        .or_else(|| placed_meshes.first())
+        .map_or(METERS_PER_UU_UE45, |m| m.meters_per_uu);
+    export_resolved_level_with_scale(
+        name,
+        world_meshes,
+        placed_meshes,
+        actors,
+        lights,
+        slot_materials,
+        slot_textures,
+        slot_normals,
+        bin_uri,
+        texture_dir,
+        meters_per_uu,
+        default_scale_mode(),
+    )
+}
+
+/// Export resolved geometry, actors and lights in a common level coordinate system.
+#[allow(clippy::too_many_arguments)]
+pub fn export_resolved_level_with_scale(
+    name: &str,
+    world_meshes: &[IrSkeletalMesh],
+    placed_meshes: &[IrSkeletalMesh],
+    actors: &[(crate::ir::IrActor, Option<usize>)],
+    lights: &[crate::ir::IrLight],
+    slot_materials: &[Option<IrMaterial>],
+    slot_textures: &[Option<IrTexture>],
+    slot_normals: &[Option<IrTexture>],
+    bin_uri: &str,
+    texture_dir: &str,
+    meters_per_uu: f32,
+    scale_mode: ExportScaleMode,
+) -> Result<GltfDocument> {
     use crate::ir::IrLightKind;
 
-    let mut doc = Document::new(bin_uri);
+    let scale_to_m = gltf_scale_to_m(meters_per_uu, None, scale_mode);
+    let mut doc = Document::new(bin_uri, meters_per_uu, scale_mode, scale_to_m);
     doc.nodes.push(GltfNode {
         name: Some(name.to_string()),
         ..Default::default()
@@ -457,7 +606,7 @@ pub fn export_level_with_lights(
         doc.nodes.push(GltfNode {
             name: Some(actor.name.clone()),
             mesh: mesh.and_then(|i| placed.get(i).copied()),
-            translation: Some(transform_position(actor.location)),
+            translation: Some(transform_position(actor.location, scale_to_m)),
             rotation: Some(rotator_to_gltf_quat(actor.rotation)),
             scale: (scale != [1.0, 1.0, 1.0]).then_some(scale),
             extras: Some(serde_json::json!({ "class": actor.class })),
@@ -485,7 +634,7 @@ pub fn export_level_with_lights(
             "intensity": intensity,
         });
         if matches!(light.kind, IrLightKind::Point | IrLightKind::Spot) && radius > 0.0 {
-            entry["range"] = serde_json::json!(radius * UNREAL_TO_GLTF_SCALE);
+            entry["range"] = serde_json::json!(radius * scale_to_m);
         }
         if light.kind == IrLightKind::Spot {
             let outer = sanitize(light.outer_cone_deg, 44.0)
@@ -507,7 +656,7 @@ pub fn export_level_with_lights(
         children.push(doc.nodes.len() as u32);
         doc.nodes.push(GltfNode {
             name: Some(light.name.clone()),
-            translation: Some(transform_position(light.location)),
+            translation: Some(transform_position(light.location, scale_to_m)),
             rotation,
             extras: Some(serde_json::json!({ "class": light.class })),
             extensions: Some(serde_json::json!({
@@ -624,20 +773,16 @@ fn alpha_mode_for(blend_mode: BlendMode) -> &'static str {
     }
 }
 
-const UNREAL_TO_GLTF_SCALE: f32 = 0.01;
-
-fn transform_position(p: [f32; 3]) -> [f32; 3] {
-    [p[0], p[2], p[1]].map(|v| v * UNREAL_TO_GLTF_SCALE)
+fn transform_scale(s: [f32; 3]) -> [f32; 3] {
+    [s[0], s[2], s[1]]
 }
 
-pub(crate) fn transform_rotation(q: [f32; 4], conjugate_root: bool) -> [f32; 4] {
-    let mut r = [q[0], q[2], q[1], q[3]]; // swap Y/Z
-    if conjugate_root {
-        r[0] = -r[0];
-        r[1] = -r[1];
-        r[2] = -r[2];
-    }
-    r
+fn transform_position(p: [f32; 3], scale_to_m: f32) -> [f32; 3] {
+    [p[0], p[2], p[1]].map(|v| v * scale_to_m)
+}
+
+pub(crate) fn transform_rotation(q: [f32; 4]) -> [f32; 4] {
+    [-q[0], -q[2], -q[1], q[3]]
 }
 
 // ---------------------------------------------------------------------------
@@ -682,6 +827,8 @@ struct GltfRoot {
 struct GltfAsset {
     version: &'static str,
     generator: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extras: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -847,6 +994,8 @@ struct GltfAnimation {
     name: String,
     samplers: Vec<GltfAnimationSampler>,
     channels: Vec<GltfAnimationChannel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extras: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -873,6 +1022,8 @@ struct GltfAnimationTarget {
 // ---------------------------------------------------------------------------
 
 struct Document {
+    scale_to_m: f32,
+    asset: GltfAsset,
     bin: Vec<u8>,
     buffer_views: Vec<GltfBufferView>,
     accessors: Vec<GltfAccessor>,
@@ -890,8 +1041,26 @@ struct Document {
 }
 
 impl Document {
-    fn new(bin_uri: &str) -> Self {
+    fn for_mesh(bin_uri: &str, mesh: &IrSkeletalMesh, mode: ExportScaleMode) -> Self {
+        let scale_to_m = gltf_scale_to_m(mesh.meters_per_uu, mesh.legacy_placement.as_ref(), mode);
+        Self::new(bin_uri, mesh.meters_per_uu, mode, scale_to_m)
+    }
+
+    fn new(bin_uri: &str, meters_per_uu: f32, mode: ExportScaleMode, scale_to_m: f32) -> Self {
+        let (units, label) = match mode {
+            ExportScaleMode::Physical => (meters_per_uu, "physical"),
+            ExportScaleMode::RawUu => (METERS_PER_UU_UE45, "raw"),
+        };
         Document {
+            scale_to_m,
+            asset: GltfAsset {
+                version: "2.0",
+                generator: "unrealizer",
+                extras: Some(serde_json::json!({
+                    "unrealizer_meters_per_uu": units,
+                    "unrealizer_scale_mode": label,
+                })),
+            },
             bin: Vec::new(),
             buffer_views: Vec::new(),
             accessors: Vec::new(),
@@ -1043,7 +1212,7 @@ impl Document {
             .then(|| crate::ir::mesh::smooth_vertex_normals(mesh));
 
         for (vi, v) in mesh.vertices.iter().enumerate() {
-            let p = transform_position(v.position);
+            let p = transform_position(v.position, self.scale_to_m);
             for k in 0..3 {
                 positions.push(p[k]);
                 pos_min[k] = pos_min[k].min(p[k]);
@@ -1103,7 +1272,7 @@ impl Document {
         for morph in &mesh.morph_targets {
             let mut deltas = Vec::with_capacity(morph.position_deltas.len() * 3);
             for d in &morph.position_deltas {
-                let t = transform_position(*d);
+                let t = transform_position(*d, self.scale_to_m);
                 deltas.extend_from_slice(&t);
             }
             let delta_accessor = self.add_f32_vec_accessor(&deltas, 3, "VEC3");
@@ -1171,7 +1340,12 @@ impl Document {
         index
     }
 
-    fn add_animation(&mut self, seq: &crate::ir::IrAnimSequence, skeleton: &IrSkeleton) {
+    fn add_animation(
+        &mut self,
+        seq: &crate::ir::IrAnimSequence,
+        skeleton: &IrSkeleton,
+        morph_targets: &[crate::ir::IrMorphTarget],
+    ) {
         let mut samplers = Vec::new();
         let mut channels = Vec::new();
         // glTF allows one channel per node and path. A second track for the
@@ -1186,17 +1360,25 @@ impl Document {
                 continue;
             }
             let node = track.bone as u32 + 1;
-            let times_accessor = self.add_f32_scalar_accessor(&track.times);
+            let mut times_accessor = None;
 
             if !track.rotations.is_empty() {
-                let mut rotations = Vec::with_capacity(track.rotations.len() * 4);
-                for q in &track.rotations {
-                    rotations.extend_from_slice(&transform_rotation(*q, track.bone == 0));
+                let transformed: Vec<_> = track
+                    .rotations
+                    .iter()
+                    .map(|q| transform_rotation(*q))
+                    .collect();
+                let (rot_times, rotations) =
+                    oversample_rotation_track(&track.times, &transformed, MAX_ROTATION_STEP_RAD);
+                let rot_times_accessor = self.add_f32_scalar_accessor(&rot_times);
+                // A truncated track can regain its original length through subdivision.
+                if rot_times == track.times {
+                    times_accessor = Some(rot_times_accessor);
                 }
-                let output = self.add_f32_anim_output(&rotations, 4, "VEC4");
+                let output = self.add_f32_anim_output(rotations.as_flattened(), 4, "VEC4");
                 let sampler = samplers.len() as u32;
                 samplers.push(GltfAnimationSampler {
-                    input: times_accessor,
+                    input: rot_times_accessor,
                     output,
                     interpolation: "LINEAR",
                 });
@@ -1210,14 +1392,16 @@ impl Document {
             }
 
             if !track.translations.is_empty() {
+                let input = *times_accessor
+                    .get_or_insert_with(|| self.add_f32_scalar_accessor(&track.times));
                 let mut translations = Vec::with_capacity(track.translations.len() * 3);
                 for p in &track.translations {
-                    translations.extend_from_slice(&transform_position(*p));
+                    translations.extend_from_slice(&transform_position(*p, self.scale_to_m));
                 }
                 let output = self.add_f32_anim_output(&translations, 3, "VEC3");
                 let sampler = samplers.len() as u32;
                 samplers.push(GltfAnimationSampler {
-                    input: times_accessor,
+                    input,
                     output,
                     interpolation: "LINEAR",
                 });
@@ -1229,12 +1413,126 @@ impl Document {
                     },
                 });
             }
+
+            let bind_scale_non_identity = !is_identity_scale(skeleton.bones[track.bone].bind_scale);
+            if !track.scales.is_empty()
+                && (bind_scale_non_identity || track.scales.iter().any(|&s| !is_identity_scale(s)))
+            {
+                let count = track.scales.len().min(track.times.len());
+                let input = if count == track.times.len() {
+                    *times_accessor
+                        .get_or_insert_with(|| self.add_f32_scalar_accessor(&track.times))
+                } else {
+                    self.add_f32_scalar_accessor(&track.times[..count])
+                };
+                let scales: Vec<f32> = track.scales[..count]
+                    .iter()
+                    .flat_map(|&s| transform_scale(s))
+                    .collect();
+                let output = self.add_f32_anim_output(&scales, 3, "VEC3");
+                let sampler = samplers.len() as u32;
+                samplers.push(GltfAnimationSampler {
+                    input,
+                    output,
+                    interpolation: "LINEAR",
+                });
+                channels.push(GltfAnimationChannel {
+                    sampler,
+                    target: GltfAnimationTarget {
+                        node,
+                        path: "scale",
+                    },
+                });
+            }
+        }
+
+        let mut morphs = Vec::new();
+        let mut times = Vec::new();
+        let mut auxiliary = Vec::new();
+        for curve in &seq.curves {
+            let (curve_times, values) = resample_float_curve(curve, seq.rate);
+            if let Some(index) = morph_targets
+                .iter()
+                .position(|target| target.name.eq_ignore_ascii_case(&curve.name))
+            {
+                times.extend(curve_times);
+                morphs.push((index, curve));
+            } else {
+                auxiliary.push(serde_json::json!({
+                    "name": curve.name,
+                    "flags": curve.flags,
+                    "times": curve_times,
+                    "values": values,
+                }));
+            }
+        }
+
+        // glTF packs every target into one row per time, in mesh target order.
+        if !times.is_empty() {
+            // All targets share one interpolation mode. Preserve holds when
+            // every animated segment is constant; otherwise insert a pre-step
+            // hold sample before each Constant jump so LINEAR doesn't ramp it.
+            let stepped = morphs.iter().all(|(_, curve)| {
+                curve
+                    .keys
+                    .windows(2)
+                    .all(|pair| pair[0].interp == crate::ir::IrCurveInterp::Constant)
+            });
+            if !stepped {
+                for &(_, curve) in &morphs {
+                    for pair in curve.keys.windows(2) {
+                        if pair[0].interp == crate::ir::IrCurveInterp::Constant
+                            && pair[0].time.is_finite()
+                            && pair[1].time.is_finite()
+                            && pair[1].time - pair[0].time > 1e-4
+                        {
+                            let hold_t =
+                                (pair[1].time - 1e-4).max(0.5 * (pair[0].time + pair[1].time));
+                            if hold_t > pair[0].time && hold_t < pair[1].time {
+                                times.push(hold_t);
+                            }
+                        }
+                    }
+                }
+            }
+            times.retain(|t| t.is_finite());
+            times.sort_unstable_by(f32::total_cmp);
+            times.dedup();
+            let mut weights = vec![0.0; times.len() * morph_targets.len()];
+            for (&time, row) in times
+                .iter()
+                .zip(weights.chunks_exact_mut(morph_targets.len()))
+            {
+                for &(index, curve) in &morphs {
+                    row[index] = sample_float_curve(curve, time);
+                }
+            }
+            let sampler = samplers.len() as u32;
+            samplers.push(GltfAnimationSampler {
+                input: self.add_f32_scalar_accessor(&times),
+                output: self.add_f32_scalar_accessor(&weights),
+                interpolation: if stepped { "STEP" } else { "LINEAR" },
+            });
+            channels.push(GltfAnimationChannel {
+                sampler,
+                target: GltfAnimationTarget {
+                    node: 0,
+                    path: "weights",
+                },
+            });
+        }
+
+        // glTF 2.0 requires animations to have at least one channel and sampler.
+        if channels.is_empty() {
+            return;
         }
 
         self.animations.push(GltfAnimation {
             name: seq.name.clone(),
             samplers,
             channels,
+            extras: (!auxiliary.is_empty())
+                .then(|| serde_json::json!({ "unrealizer_curves": auxiliary })),
         });
     }
 
@@ -1259,6 +1557,7 @@ impl Document {
         let output = self.add_f32_scalar_accessor(&weights);
         self.animations.push(GltfAnimation {
             name: seq.name.clone(),
+            extras: None,
             samplers: vec![GltfAnimationSampler {
                 input,
                 output,
@@ -1464,10 +1763,7 @@ impl Document {
         let byte_length = self.bin.len() as u32;
         let uri = (!self.bin_uri.is_empty()).then_some(self.bin_uri);
         let root = GltfRoot {
-            asset: GltfAsset {
-                version: "2.0",
-                generator: "unrealizer",
-            },
+            asset: self.asset,
             scene: 0,
             scenes: vec![GltfScene { nodes: vec![0] }],
             nodes: self.nodes,
@@ -1551,6 +1847,102 @@ mod tests {
     use crate::ir::closure::CharacterSource;
     use crate::ir::material::IrMaterial;
     use crate::ir::{IrMeshMaterial, IrMeshSection, IrTextureMip};
+
+    fn animation_document(degrees: f32, times: &[f32], translate: bool) -> Document {
+        let mut skeleton = IrSkeleton::new();
+        skeleton.add_bone(crate::ir::IrBone::new("root", -1));
+        let mut track = crate::ir::IrBoneTrack::new(0);
+        track.times = times.to_vec();
+        let (s, c) = (0.5 * degrees.to_radians()).sin_cos();
+        // Opposite sign and non-unit length exercise normalization during export.
+        track.rotations = vec![[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, -2.0 * s, -2.0 * c]];
+        if translate {
+            track.translations = vec![[0.0; 3]; times.len()];
+        }
+        let mut seq = crate::ir::IrAnimSequence::new("turn");
+        seq.tracks.push(track);
+        let mut doc = Document::new(
+            "turn.bin",
+            METERS_PER_UU_UE45,
+            ExportScaleMode::Physical,
+            METERS_PER_UU_UE45,
+        );
+        doc.add_animation(&seq, &skeleton, &[]);
+        doc
+    }
+
+    fn accessor_floats(doc: &Document, index: u32) -> Vec<f32> {
+        let accessor = &doc.accessors[index as usize];
+        let view = &doc.buffer_views[accessor.buffer_view.unwrap() as usize];
+        let start = view.byte_offset as usize;
+        doc.bin[start..start + view.byte_length as usize]
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn dense_rotation_shares_translation_times() {
+        let doc = animation_document(10.0, &[0.0, 1.0], true);
+        let samplers = &doc.animations[0].samplers;
+        assert_eq!(samplers[0].input, samplers[1].input);
+        assert_eq!(doc.accessors.len(), 3);
+        assert_eq!(accessor_floats(&doc, samplers[0].input), [0.0, 1.0]);
+    }
+
+    #[test]
+    fn sparse_rotation_only_writes_resampled_accessors() {
+        let doc = animation_document(120.0, &[0.0, 1.0], false);
+        assert_eq!(doc.accessors.len(), 2);
+        assert!(doc.accessors[doc.animations[0].samplers[0].input as usize].count > 2);
+    }
+
+    #[test]
+    fn truncated_rotation_with_matching_count_keeps_distinct_times() {
+        let doc = animation_document(20.0, &[0.0, 1.0, 2.0], true);
+        let samplers = &doc.animations[0].samplers;
+        assert_eq!(accessor_floats(&doc, samplers[0].input), [0.0, 0.5, 1.0]);
+        assert_eq!(accessor_floats(&doc, samplers[1].input), [0.0, 1.0, 2.0]);
+    }
+
+    #[test]
+    fn sparse_rotation_has_its_own_times_and_continuous_unit_keys() {
+        let doc = animation_document(120.0, &[0.0, 1.0], true);
+        let anim = &doc.animations[0];
+        let sampler = |path| {
+            let channel = anim
+                .channels
+                .iter()
+                .find(|c| c.target.path == path)
+                .unwrap();
+            &anim.samplers[channel.sampler as usize]
+        };
+        let rotation = sampler("rotation");
+        let translation = sampler("translation");
+        assert_ne!(rotation.input, translation.input);
+        assert_eq!(accessor_floats(&doc, translation.input), [0.0, 1.0]);
+        let times = accessor_floats(&doc, rotation.input);
+        assert!(times.len() > 2 && times.windows(2).all(|t| t[0] < t[1]));
+        let values = accessor_floats(&doc, rotation.output);
+        let keys = values.as_chunks::<4>().0;
+        assert_eq!(keys.len(), times.len());
+        for q in keys {
+            assert!((q.iter().map(|v| v * v).sum::<f32>() - 1.0).abs() < 1e-6);
+        }
+        for pair in keys.windows(2) {
+            let dot: f32 = pair[0].iter().zip(pair[1]).map(|(a, b)| a * b).sum();
+            assert!(dot >= 0.0 && 2.0 * dot.min(1.0).acos() <= MAX_ROTATION_STEP_RAD);
+        }
+        assert!((keys.last().unwrap()[1] + 60.0_f32.to_radians().sin()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn standard_rotation_swaps_yz_and_reverses_the_rotation_axis() {
+        assert_eq!(
+            transform_rotation([0.1, 0.2, 0.3, 0.9]),
+            [-0.1, -0.3, -0.2, 0.9]
+        );
+    }
 
     fn two_slot_character() -> IrCharacter {
         let mut character = IrCharacter::new("Test");
@@ -1694,6 +2086,178 @@ mod tests {
     }
 
     #[test]
+    fn bind_scale_matches_inverse_bind_matrix() {
+        let mut character = two_slot_character();
+        let mut root = crate::ir::IrBone::new("root", -1);
+        root.bind_scale = [1.0, 2.0, 0.5];
+        character.skeleton.add_bone(root);
+        character
+            .skeleton
+            .add_bone(crate::ir::IrBone::new("child", 0));
+        let (doc, _) = build_character_document(&character, "char.bin", ExportScaleMode::Physical);
+        assert_eq!(doc.nodes[1].scale, Some([1.0, 0.5, 2.0]));
+        assert_eq!(doc.nodes[2].scale, None);
+        let matrices = accessor_floats(&doc, doc.skins[0].inverse_bind_matrices.unwrap());
+        let mut inverse = IDENTITY;
+        inverse[5] = 2.0;
+        inverse[10] = 0.5;
+        assert_eq!(matrices, inverse.repeat(2));
+    }
+
+    #[test]
+    fn squash_and_stretch_uses_matching_times_and_unitless_keys() {
+        use crate::ir::{IrAnimSequence, IrBone, IrBoneTrack};
+        let mut character = two_slot_character();
+        character.skeleton.add_bone(IrBone::new("root", -1));
+        let mut seq = IrAnimSequence::new("Squash");
+        let mut track = IrBoneTrack::new(0);
+        track.times = vec![0.0, 1.0];
+        track.translations = vec![[0.0; 3]; 2];
+        track.scales = vec![[1.0; 3], [1.0, 2.0, 0.5]];
+        seq.tracks.push(track);
+        character.animations.push(seq);
+        for count in [2, 3] {
+            let track = &mut character.animations[0].tracks[0];
+            track.times.resize(count, 2.0);
+            track.translations.resize(count, [0.0; 3]);
+            let (doc, _) =
+                build_character_document(&character, "char.bin", ExportScaleMode::Physical);
+            let anim = &doc.animations[0];
+            let channel = anim
+                .channels
+                .iter()
+                .find(|c| c.target.path == "scale")
+                .unwrap();
+            let sampler = &anim.samplers[channel.sampler as usize];
+            assert_eq!(sampler.input == anim.samplers[0].input, count == 2);
+            assert_eq!(accessor_floats(&doc, sampler.input), [0.0, 1.0]);
+            assert_eq!(
+                accessor_floats(&doc, sampler.output),
+                [1.0, 1.0, 1.0, 1.0, 0.5, 2.0]
+            );
+        }
+        character.animations[0].tracks[0].scales.fill([1.0; 3]);
+        let (doc, _) = build_character_document(&character, "char.bin", ExportScaleMode::Physical);
+        assert_eq!(doc.animations[0].channels.len(), 1);
+    }
+
+    #[test]
+    fn curve_only_animation_packs_morph_weights_and_keeps_auxiliary_curves() {
+        use crate::ir::{IrAnimSequence, IrCurveInterp, IrCurveKey, IrFloatCurve, IrMorphTarget};
+
+        let mut character = two_slot_character();
+        character.mesh.morph_targets = vec![
+            IrMorphTarget::new("Smile"),
+            IrMorphTarget::new("Unused"),
+            IrMorphTarget::new("Blink"),
+        ];
+        let curve = |name: &str, end, interp| IrFloatCurve {
+            name: name.into(),
+            flags: 7,
+            keys: [0.0, end]
+                .into_iter()
+                .map(|time| IrCurveKey {
+                    time,
+                    value: time,
+                    arrive_tangent: 0.0,
+                    leave_tangent: 0.0,
+                    interp,
+                })
+                .collect(),
+        };
+        let mut seq = IrAnimSequence::new("Face");
+        seq.rate = 2.0;
+        seq.curves = vec![
+            curve("BLINK", 0.25, IrCurveInterp::Linear),
+            curve("smile", 1.0, IrCurveInterp::Cubic),
+            curve("Speed", 1.0, IrCurveInterp::Linear),
+        ];
+        character.animations.push(seq);
+        let doc = export_character(&character, "char.bin").unwrap();
+        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        let anim = &json["animations"][0];
+        assert_eq!(
+            anim["channels"],
+            serde_json::json!([{"sampler": 0, "target": {"node": 0, "path": "weights"}}])
+        );
+        assert_eq!(anim["samplers"][0]["interpolation"], "LINEAR");
+        let scalars = |field: &str| {
+            let index = anim["samplers"][0][field].as_u64().unwrap() as usize;
+            let accessor = &json["accessors"][index];
+            assert_eq!(accessor["type"], "SCALAR");
+            let view = &json["bufferViews"][accessor["bufferView"].as_u64().unwrap() as usize];
+            let offset = view["byteOffset"].as_u64().unwrap() as usize;
+            let count = accessor["count"].as_u64().unwrap() as usize;
+            doc.bin[offset..offset + count * 4]
+                .chunks_exact(4)
+                .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(scalars("input"), [0.0, 0.25, 0.5, 1.0]);
+        assert_eq!(
+            scalars("output"),
+            [0.0, 0.0, 0.0, 0.15625, 0.0, 0.25, 0.5, 0.0, 0.25, 1.0, 0.0, 0.25]
+        );
+        assert_eq!(
+            anim["extras"]["unrealizer_curves"],
+            serde_json::json!([{"name": "Speed", "flags": 7, "times": [0.0, 1.0], "values": [0.0, 1.0]}])
+        );
+    }
+
+    #[test]
+    fn character_distances_share_one_scale() {
+        use crate::ir::{IrAnimSequence, IrBone, IrBoneTrack, IrMorphTarget, IrSocket, IrVertex};
+
+        let mut character = two_slot_character();
+        character.mesh.meters_per_uu = 0.02;
+        let offset = [100.0, 0.0, 0.0];
+        let mut root = IrBone::new("root", -1);
+        root.bind_translation = offset;
+        character.skeleton.add_bone(root);
+        character.mesh.add_vertex(IrVertex::new(offset, [0.0; 2]));
+        character.mesh.morph_targets.push(IrMorphTarget {
+            name: "Move".into(),
+            position_deltas: vec![offset],
+        });
+        character.mesh.sockets.push(IrSocket {
+            name: "Socket".into(),
+            bone: 0,
+            translation: offset,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        });
+        let mut track = IrBoneTrack::new(0);
+        track.times.push(0.0);
+        track.translations.push(offset);
+        let mut seq = IrAnimSequence::new("Move");
+        seq.tracks.push(track);
+        character.animations.push(seq);
+
+        for (mode, distance) in [
+            (ExportScaleMode::Physical, 2.0),
+            (ExportScaleMode::RawUu, 1.0),
+        ] {
+            let (doc, _) = build_character_document(&character, "c.bin", mode);
+            let value = |index: u32, component: usize| {
+                let accessor = &doc.accessors[index as usize];
+                let view = &doc.buffer_views[accessor.buffer_view.unwrap() as usize];
+                let at =
+                    (view.byte_offset + accessor.byte_offset.unwrap_or(0)) as usize + 4 * component;
+                f32::from_le_bytes(doc.bin[at..at + 4].try_into().unwrap())
+            };
+            let primitive = &doc.meshes[0].primitives[0];
+            assert_eq!(value(primitive.attributes["POSITION"], 0), distance);
+            assert_eq!(value(primitive.targets[0]["POSITION"], 0), distance);
+            assert_eq!(doc.nodes[1].translation, Some([distance, 0.0, 0.0]));
+            assert_eq!(doc.nodes[2].translation, doc.nodes[1].translation);
+            assert_eq!(
+                value(doc.skins[0].inverse_bind_matrices.unwrap(), 12),
+                -distance
+            );
+            assert_eq!(value(doc.animations[0].samplers[0].output, 0), distance);
+        }
+    }
+
+    #[test]
     fn two_tracks_for_one_bone_get_one_channel_per_path() {
         use crate::ir::{IrAnimSequence, IrBone, IrBoneTrack};
         let mut character = two_slot_character();
@@ -1704,6 +2268,7 @@ mod tests {
             times: vec![0.0],
             rotations: vec![[0.0, 0.0, 0.0, 1.0]],
             translations: vec![[0.0, 0.0, 0.0]],
+            scales: Vec::new(),
         };
         let mut seq = IrAnimSequence::new("Idle");
         seq.tracks = vec![track(), track()];
@@ -1716,6 +2281,37 @@ mod tests {
         targets.sort();
         targets.dedup();
         assert_eq!((total, targets.len()), (2, 2), "{channels:?}");
+    }
+
+    #[test]
+    fn delegated_exports_restore_the_physical_default() {
+        let mut mesh = IrSkeletalMesh::new("World");
+        mesh.meters_per_uu = 0.02;
+        let scene = || {
+            let doc = export_level(
+                "Map",
+                std::slice::from_ref(&mesh),
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                "m.bin",
+                "tex",
+            )
+            .unwrap();
+            let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+            json["asset"]["extras"]["unrealizer_scale_mode"].clone()
+        };
+        with_default_scale(ExportScaleMode::RawUu, || {
+            assert_eq!(scene(), "raw");
+            assert_eq!(
+                with_default_scale(ExportScaleMode::Physical, scene),
+                "physical"
+            );
+            assert_eq!(scene(), "raw");
+        });
+        assert_eq!(scene(), "physical");
     }
 
     #[test]
@@ -1896,25 +2492,53 @@ mod tests {
                 lower_brightness: Some(0.2),
             },
         ];
-        let doc =
-            export_level_with_lights("Map", &[], &[], &[], &lights, &[], &[], &[], "m.bin", "tex")
+        let mut actor = crate::ir::IrActor::new("Actor", "Test");
+        actor.location = lights[0].location;
+        actor.draw_scale = 3.0;
+        let level = IrLevel {
+            name: "Map".into(),
+            meters_per_uu: 0.02,
+            lights,
+            actors: vec![actor],
+            ..Default::default()
+        };
+        for (mode, label, units, range, position) in [
+            (
+                ExportScaleMode::Physical,
+                "physical",
+                0.02,
+                10.0,
+                [2.0, 6.0, 4.0],
+            ),
+            (ExportScaleMode::RawUu, "raw", 0.01, 5.0, [1.0, 3.0, 2.0]),
+        ] {
+            let doc = export_level_with_scale(&level, "m.bin", "tex", mode).unwrap();
+            let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+            let extras = &json["asset"]["extras"];
+            assert_eq!(extras["unrealizer_scale_mode"], label);
+            assert!((extras["unrealizer_meters_per_uu"].as_f64().unwrap() - units).abs() < 1e-7);
+            assert_eq!(json["nodes"][1]["translation"], serde_json::json!(position));
+            assert_eq!(json["nodes"][2]["translation"], serde_json::json!(position));
+            assert_eq!(
+                json["nodes"][1]["scale"],
+                serde_json::json!([3.0, 3.0, 3.0])
+            );
+            assert_eq!(
+                json["extensionsUsed"],
+                serde_json::json!(["KHR_lights_punctual"])
+            );
+            let khr_lights = json["extensions"]["KHR_lights_punctual"]["lights"]
+                .as_array()
                 .unwrap();
-        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
-        assert_eq!(
-            json["extensionsUsed"],
-            serde_json::json!(["KHR_lights_punctual"])
-        );
-        let khr_lights = json["extensions"]["KHR_lights_punctual"]["lights"]
-            .as_array()
-            .unwrap();
-        // SkyLight is kept out of KHR_lights_punctual (no punctual glTF equivalent).
-        assert_eq!(khr_lights.len(), 2);
-        assert_eq!(khr_lights[0]["type"], "point");
-        assert_eq!(khr_lights[0]["range"], 5.0);
-        assert_eq!(khr_lights[1]["type"], "spot");
-        let inner = khr_lights[1]["spot"]["innerConeAngle"].as_f64().unwrap();
-        let outer = khr_lights[1]["spot"]["outerConeAngle"].as_f64().unwrap();
-        assert!(inner >= 0.0 && inner < outer && outer <= std::f64::consts::FRAC_PI_2);
+            // SkyLight is kept out of KHR_lights_punctual (no punctual glTF equivalent).
+            assert_eq!(khr_lights.len(), 2);
+            assert_eq!(khr_lights[0]["type"], "point");
+            assert_eq!(khr_lights[0]["range"], range);
+            assert_eq!(khr_lights[1]["type"], "spot");
+            let inner = khr_lights[1]["spot"]["innerConeAngle"].as_f64().unwrap();
+            let outer = khr_lights[1]["spot"]["outerConeAngle"].as_f64().unwrap();
+            assert!(inner >= 0.0 && inner < outer && outer <= std::f64::consts::FRAC_PI_2);
+        }
     }
 
     #[test]
@@ -1989,5 +2613,114 @@ mod tests {
         assert_eq!(sanitize_file_stem("lpt9", "x"), "_lpt9");
         assert_eq!(sanitize_file_stem("...", "fallback"), "_");
         assert_eq!(sanitize_file_stem(".", "fallback"), "fallback");
+    }
+
+    #[test]
+    fn multi_root_standard_ir_matches_ir_skeleton_global_bind_matrices_and_gltf_ibm() {
+        use crate::ir::{IrBone, IrVertex};
+
+        let mut mesh = IrSkeletalMesh::new("MultiRoot");
+        // Bone 0: primary root rotated +90 deg about Unreal Z.
+        let mut root0 = IrBone::new("Root0", -1);
+        root0.bind_translation = [100.0, 0.0, 0.0];
+        root0.bind_rotation = [
+            0.0,
+            0.0,
+            std::f32::consts::FRAC_1_SQRT_2,
+            std::f32::consts::FRAC_1_SQRT_2,
+        ];
+        mesh.skeleton.add_bone(root0);
+
+        // Bone 1: child of Root0 translated +50 along local X -> world (100, 50, 0).
+        let mut child = IrBone::new("Child", 0);
+        child.bind_translation = [50.0, 0.0, 0.0];
+        child.bind_rotation = [
+            0.0,
+            0.0,
+            -std::f32::consts::FRAC_1_SQRT_2,
+            std::f32::consts::FRAC_1_SQRT_2,
+        ];
+        mesh.skeleton.add_bone(child);
+
+        // Bone 2: second independent root (parent = -1) rotated +90 deg about Unreal X.
+        let mut root2 = IrBone::new("Root2", -1);
+        root2.bind_translation = [0.0, 200.0, 50.0];
+        root2.bind_rotation = [
+            std::f32::consts::FRAC_1_SQRT_2,
+            0.0,
+            0.0,
+            std::f32::consts::FRAC_1_SQRT_2,
+        ];
+        mesh.skeleton.add_bone(root2);
+
+        mesh.add_vertex(IrVertex::new([100.0, 50.0, 0.0], [0.0, 0.0]));
+        mesh.add_vertex(IrVertex::new([101.0, 50.0, 0.0], [1.0, 0.0]));
+        mesh.add_vertex(IrVertex::new([100.0, 51.0, 0.0], [0.0, 1.0]));
+        mesh.indices = vec![0, 1, 2];
+
+        // 1. IrSkeleton::global_bind_matrices() (Standard IR) must place Child at (100, 50, 0)
+        //    and Root2 at (0, 200, 50) with no i == 0 conjugation hack.
+        let ir_globals = mesh.skeleton.global_bind_matrices();
+        assert!(
+            (ir_globals[1][12] - 100.0).abs() < 1e-4,
+            "{:?}",
+            &ir_globals[1][12..15]
+        );
+        assert!(
+            (ir_globals[1][13] - 50.0).abs() < 1e-4,
+            "{:?}",
+            &ir_globals[1][12..15]
+        );
+        assert!(
+            (ir_globals[1][14] - 0.0).abs() < 1e-4,
+            "{:?}",
+            &ir_globals[1][12..15]
+        );
+        assert!(
+            (ir_globals[2][12] - 0.0).abs() < 1e-4,
+            "{:?}",
+            &ir_globals[2][12..15]
+        );
+        assert!(
+            (ir_globals[2][13] - 200.0).abs() < 1e-4,
+            "{:?}",
+            &ir_globals[2][12..15]
+        );
+        assert!(
+            (ir_globals[2][14] - 50.0).abs() < 1e-4,
+            "{:?}",
+            &ir_globals[2][12..15]
+        );
+
+        // 2. glTF InverseBindMatrices must invert each bone's exact transformed world bind position.
+        let mut ch = IrCharacter::new("MultiRoot");
+        ch.skeleton = mesh.skeleton.clone();
+        ch.mesh = mesh;
+        let out = export_character(&ch, "multi_root.bin").unwrap();
+        let json: serde_json::Value = serde_json::from_str(&out.json).unwrap();
+        let ibm_acc = json["skins"][0]["inverseBindMatrices"].as_u64().unwrap() as usize;
+        let bv = json["accessors"][ibm_acc]["bufferView"].as_u64().unwrap() as usize;
+        let byte_off = json["bufferViews"][bv]["byteOffset"].as_u64().unwrap_or(0) as usize
+            + json["accessors"][ibm_acc]["byteOffset"]
+                .as_u64()
+                .unwrap_or(0) as usize;
+        let count = json["accessors"][ibm_acc]["count"].as_u64().unwrap() as usize;
+        assert_eq!(count, 3);
+        let ibms: Vec<f32> = out.bin[byte_off..byte_off + count * 16 * 4]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        for (i, g) in ir_globals.iter().enumerate() {
+            let p_gltf = transform_position([g[12], g[13], g[14]], METERS_PER_UU_UE45);
+            let m = &ibms[i * 16..(i + 1) * 16];
+            // Applying IBM * p_gltf (homogeneous w=1) must map the bone's world bind origin to (0, 0, 0).
+            let ox = m[0] * p_gltf[0] + m[4] * p_gltf[1] + m[8] * p_gltf[2] + m[12];
+            let oy = m[1] * p_gltf[0] + m[5] * p_gltf[1] + m[9] * p_gltf[2] + m[13];
+            let oz = m[2] * p_gltf[0] + m[6] * p_gltf[1] + m[10] * p_gltf[2] + m[14];
+            assert!(
+                ox.abs() < 1e-5 && oy.abs() < 1e-5 && oz.abs() < 1e-5,
+                "bone {i} IBM * bind_pos = ({ox}, {oy}, {oz})"
+            );
+        }
     }
 }

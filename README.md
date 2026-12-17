@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/urpackage-org/Unrealizer/releases"><img src="https://img.shields.io/badge/release-v0.3.31-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="Release v0.3.31"></a>
+  <a href="https://github.com/urpackage-org/Unrealizer/releases"><img src="https://img.shields.io/badge/release-v0.3.32-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="Release v0.3.32"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="GPL-3.0 License"></a>
   <a href="docs/games.md"><img src="https://img.shields.io/badge/engines-UE1%20%C2%B7%20UE2%20%C2%B7%20UE3%20%C2%B7%20UE4%20%C2%B7%20UE5%20%2B%20Consoles-22120C?style=for-the-badge&amp;labelColor=090808&amp;color=FFB61C" alt="Engines UE1 UE2 UE3 UE4 UE5 + Consoles"></a>
   <a href="https://github.com/urpackage-org/Unrealizer/releases"><img src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20Linux-22120C?style=for-the-badge&amp;labelColor=090808&amp;color=969CA6" alt="Windows and Linux"></a>
@@ -16,8 +16,15 @@
   <a href="https://www.youtube.com/@urPackage"><img src="https://img.shields.io/badge/YouTube-%40urPackage-FFB61C?style=flat-square&amp;labelColor=19100B" alt="YouTube"></a>
   <a href="https://steamcommunity.com/id/urpackage"><img src="https://img.shields.io/badge/Steam-urPackage-FFB61C?style=flat-square&amp;labelColor=19100B" alt="Steam"></a>
   <a href="https://dev.epicgames.com/community/profile/2zz21/jfishh"><img src="https://img.shields.io/badge/Epic%20Dev-jfishh-FFB61C?style=flat-square&amp;labelColor=19100B" alt="Epic Developer Community"></a>
-  <a href="https://discord.gg/PQfaxc952"><img src="https://img.shields.io/badge/Discord-urPackage-FFB61C?style=flat-square&amp;logo=discord&amp;logoColor=FFB61C&amp;labelColor=19100B" alt="urPackage Discord"></a>
+  <a href="https://discord.gg/uz86aNuJX6"><img src="https://img.shields.io/badge/Discord-urPackage-FFB61C?style=flat-square&amp;logo=discord&amp;logoColor=FFB61C&amp;labelColor=19100B" alt="urPackage Discord"></a>
+  <a href="https://x.com/urPackage"><img src="https://img.shields.io/badge/X-%40urPackage-FFB61C?style=flat-square&amp;labelColor=19100B" alt="X"></a>
+  <a href="https://bsky.app/profile/urpackage.bsky.social"><img src="https://img.shields.io/badge/Bluesky-urpackage.bsky.social-FFB61C?style=flat-square&amp;labelColor=19100B" alt="Bluesky"></a>
   <a href="https://urpackage.net/"><img src="https://img.shields.io/badge/Mod%20Hub-urpackage.net-FFDE80?style=flat-square&amp;labelColor=19100B" alt="Mod Hub"></a>
+</p>
+
+<p align="center">
+  <a href="https://urpackage.net/support.html"><img src="https://img.shields.io/badge/Support-urPackage-FFB61C?style=for-the-badge&amp;labelColor=FFB61C&amp;color=19100B" alt="Support urPackage"></a>
+  <br><sub>Unrealizer is free and stays free. Support is voluntary.</sub>
 </p>
 
 ## What Unrealizer does
@@ -33,7 +40,7 @@ What it does:
 - **Character and Weapon Mixer:** Combine heads, limbs, weapon parts, and projectiles across Unreal games, and save shareable `.recipe.json` files that store only package paths and part picks (`unrealizer recipe check`) with no copyrighted game data.
 - **Map Builder, Photo Mode, and UnrealScript:** Lay out `.t3d` and glTF arenas, render showcase PNGs, and inspect or compile `.uc` scripts.
 
-New here? Read the [quick start](docs/quick-start.md) to walk through the basics, or check the [wiki](docs/wiki/README.md) for answers to specific questions.
+New here? The [user guide](docs/guide/README.md) walks through everything step by step, with screenshots, starting from install. For a short version, read the [quick start](docs/quick-start.md); for answers to specific questions, the [wiki](docs/wiki/README.md).
 
 ### A note on AI
 
@@ -41,7 +48,7 @@ AI was used to help build Unrealizer and write the code. I designed what the pro
 
 Starting in v0.3.13, you can plug Unrealizer into an AI assistant if you want, or ignore AI completely and just run the 3D viewer and commands yourself. Everything runs locally either way, and you can turn off the live viewer bridge with `--no-bridge`.
 
-**Watch & Download:** [YouTube Walkthrough (3:17)](https://youtu.be/OVXuEYosCtg) · [GitHub Releases](https://github.com/urpackage-org/Unrealizer/releases/tag/v0.3.31) · [Nexus Mods](https://www.nexusmods.com/unrealtournament2004/mods/2516) · [ModDB](https://www.moddb.com/games/unreal-tournament-2004/downloads/unrealizer-v010) · [GameBanana](https://gamebanana.com/tools/25223) · [urPackage Mod Hub](https://urpackage.net/)
+**Watch & Download:** [YouTube Walkthrough (3:17)](https://youtu.be/OVXuEYosCtg) · [GitHub Releases](https://github.com/urpackage-org/Unrealizer/releases/tag/v0.3.32) · [Nexus Mods](https://www.nexusmods.com/unrealtournament2004/mods/2516) · [ModDB](https://www.moddb.com/games/unreal-tournament-2004/downloads/unrealizer-v010) · [GameBanana](https://gamebanana.com/tools/25223) · [urPackage Mod Hub](https://urpackage.net/)
 
 ---
 
@@ -208,12 +215,13 @@ Run `unrealizer support` (or read [docs/games.md](docs/games.md)) for the full p
 - **Movie mode** *(new, still in testing)*: film a map's own cutscenes, turntables, or a two-fighter action scene to video ([docs/movie.md](docs/movie.md)).
 - **Mixer in the viewer:** 12 built-in presets, per-part nudges, recipe load/save/copy, and UE4/UE5 weapons as donors.
 - **UT2004 character porting & verification:** *(still in testing, not perfect yet)* `unrealizer port-ut2004` ports characters from UE1–UE5 (UT99, UC1, UC2, Unreal II, UT3, UE4, and UE5) into calibrated UT2004 build sources, with `--precision` / `--retarget-mode auto|rebind|preserve` (auto-enabled for UE4/UE5 `.uasset`), optional `--export-glb` visual proof, `--compile` via `ucc make`, automatic `FMeshMaterial.TextureIndex` patching, and `unrealizer verify-ut2004` binary auditing — [docs/ut2004-porting.md](docs/ut2004-porting.md).
+- **Weight transfer** *(new, still in testing)*: `unrealizer transfer-weights` copies skin weights from one `.psk` onto another mesh and fills armpits, legs and loose clothing smoothly ([docs/weight-transfer.md](docs/weight-transfer.md)).
 - **UT2004 installs:** mixed characters and weapons install with meshes and `.psa` animations. The viewer or `mix --install ... --compile` builds them with `ucc make`. Back up your game folder before you install ports or mixes.
 
 - **Blender add-on:** Imports packages directly into Blender with skeletons, animations, and textures ([blender/](blender/README.md)).
 - **3D printing:** `unrealizer print` builds watertight STL, 3MF, and OBJ meshes ready for slicers ([docs/3d-printing.md](docs/3d-printing.md)).
 - **Batch export:** `unrealizer batch` converts an entire install or mod folder and generates `batch-report.json` ([docs/batch.md](docs/batch.md)).
-- **Built-in MCP server & live viewer bridge:** `unrealizer mcp` (easy config via `unrealizer mcp setup` or `Help -> AI Assistant Setup...`) exposes 31 tools for scanning, conversion, mathematical UT2004 character porting and verification, character & weapon mixing, map building, 3D printing, inline PNG previews, and live 3D viewer control (open packages or `.recipe.json` mixes, camera, materials, animations, screenshots, and glTF export) to Claude, Cursor, VS Code, Gemini, and other MCP clients ([docs/mcp.md](docs/mcp.md)).
+- **Built-in MCP server & live viewer bridge:** `unrealizer mcp` (easy config via `unrealizer mcp setup` or `Help -> AI Assistant Setup...`) exposes 35 tools for scanning, conversion, mathematical UT2004 character porting and verification, character & weapon mixing, map building, 3D printing, inline PNG previews, and live 3D viewer control (open packages or `.recipe.json` mixes, camera, materials, animations, screenshots, and glTF export) to Claude, Cursor, VS Code, Gemini, and other MCP clients ([docs/mcp.md](docs/mcp.md)).
 - **Large test sweeps:** `scripts/sweep.py` runs batch conversion, renders, and script extraction over whole official game installs and writes a pass/fail report with contact sheets ([docs/sweep.md](docs/sweep.md)).
 - **Shareable recipes gallery:** `unrealizer recipe check` and `unrealizer recipe gallery` validate mixes and build a static gallery page ([docs/recipes/](docs/recipes/README.md), [built-in examples](docs/recipes/examples/index.html)).
 - **Update check:** the viewer asks GitHub for a newer release when it starts. Turn it off with **Help > Check for updates on startup**.
@@ -234,9 +242,18 @@ Everything is still in testing. Here is how much testing each part has had:
 | 3D viewer and Photo mode | In testing | Automated UI tests and regular use. |
 | Character and weapon mixer | In testing | The showcase mixes are rebuilt and checked each release. Other combinations can come out wrong. |
 | UT2004 installs (`mix --install`) | In testing | Automated checks, plus in-game checks on some characters and weapons. |
-| UT2004 character porting | New, in testing | About a dozen characters, checked by automated measurements and in game. Not perfect yet. |
+| UT2004 character porting | New, in testing | UT99, UC1, UC2, Unreal II and UT3 characters, checked by automated measurements; some also checked in game. Not perfect yet. |
 | Movie mode | New, in testing | A few sample scenes. |
+| Weight transfer (`transfer-weights`) | New, in testing | Epic's PS2 UT99 characters, scored against Epic's own weights. |
 | Map builder, UnrealScript, 3D printing, batch, Blender add-on, MCP server | In testing | Automated tests on sample files. |
+
+## Roadmap
+
+[ROADMAP.md](ROADMAP.md) lists what's being worked on now, next and later. Vote for what you want by upvoting it in [Discussions > Ideas](https://github.com/urpackage-org/Unrealizer/discussions/categories/ideas?discussions_q=category%3AIdeas+sort%3Atop).
+
+## Contributing
+
+Bug fixes, interface polish and docs are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) says what we take during the feature freeze, how to build and test without any game files, and the ground rules. Using an AI coding agent? Point it at [AGENTS.md](AGENTS.md).
 
 ## Install
 
@@ -245,7 +262,7 @@ Prebuilt downloads are on the [Releases](https://github.com/urpackage-org/Unreal
 - **Windows:** Run `unrealizer-<version>-windows-x86_64-setup.exe`. It installs per user without an admin prompt, adds `unrealizer` to PATH, and creates a Start menu shortcut for the viewer. A standalone `.zip` is available alongside it.
 - **Linux:** Unpack `unrealizer-<version>-linux-x86_64.tar.gz` and run `./install.sh` (installs to `~/.local/bin`; `./install.sh --uninstall` removes it).
 
-Every download includes `LICENSE`, `LEGAL.md`, `THIRD-PARTY-LICENSES.txt`, and `BRING-YOUR-OWN-GAME-FILES.txt`. Building and cutting releases: [docs/releasing.md](docs/releasing.md).
+Every download includes `LICENSE`, `LEGAL.md`, `CREDITS.md`, `THIRD-PARTY-LICENSES.txt`, and `BRING-YOUR-OWN-GAME-FILES.txt`. Building and cutting releases: [docs/releasing.md](docs/releasing.md).
 
 ## First steps
 
@@ -288,7 +305,7 @@ cargo run -p unrealizer-cli -- mcp --output-dir ./mcp-out
 ```
 
 To run optional tests that read real game packages, set `UNREALIZER_TEST_ASSETS` to your local sample directory before `cargo test --workspace`.
-Run `cargo test --workspace` for the full test suite, or `python3 scripts/sweep.py` to batch-test across game installs ([sweep guide](docs/sweep.md)).
+`scripts/test-all` runs every check in one go and reports what changed since the last run ([testing guide](docs/testing.md)). Speed work and how to measure it: [docs/performance.md](docs/performance.md). To batch-test across game installs, run `python3 scripts/sweep.py` ([sweep guide](docs/sweep.md)).
 
 ---
 
@@ -296,7 +313,7 @@ Run `cargo test --workspace` for the full test suite, or `python3 scripts/sweep.
 
 More Unreal Engine character packs, trailers, and WIPs from **urPackage**:
 
-- **Discord:** [discord.gg/PQfaxc952](https://discord.gg/PQfaxc952) · Unrealizer help and ideas live in **#unrealizer-help** and **#unrealizer-ideas**, news in **#unrealizer-news**. Bugs still go to [Issues](https://github.com/urpackage-org/Unrealizer/issues).
+- **Discord:** [discord.gg/uz86aNuJX6](https://discord.gg/uz86aNuJX6) · Unrealizer help and ideas live in **#unrealizer-help** and **#unrealizer-ideas**, news in **#unrealizer-news**. Bugs still go to [Issues](https://github.com/urpackage-org/Unrealizer/issues).
 - **ModDB:** [moddb.com/members/urpackage](https://www.moddb.com/members/urpackage)
 - **Nexus Mods:** [nexusmods.com/profile/urPackage](https://www.nexusmods.com/profile/urPackage)
 - **GameBanana:** [gamebanana.com/members/808304](https://gamebanana.com/members/808304)
@@ -306,6 +323,14 @@ More Unreal Engine character packs, trailers, and WIPs from **urPackage**:
 - **Epic Forums (Unrealizer):** [forums.unrealengine.com](https://forums.unrealengine.com/t/unrealizer-free-open-source-tool-to-bring-classic-ut-assets-into-ue5-as-gltf/2879313)
 - **GitHub & Mod Hub:** [github.com/urpackage](https://github.com/urpackage) · [urpackage.net](https://urpackage.net/)
 - **Bugs in a character pack (not Unrealizer):** [known issues](https://urpackage.net/known-issues.html) · [report a bug](https://github.com/urpackage-org/mod-packs-issues/issues/new/choose)
+
+urPackage is made by Jared Fisher (jf1shh). Contact: [urpackage@gmail.com](mailto:urpackage@gmail.com).
+
+## Credits
+
+Unrealizer's format readers draw on UE Viewer (UModel), SurrealEngine,
+CUE4Parse, FModel, repak, OldUnreal, the Unreal Wiki and others. Full list,
+with licenses: [CREDITS.md](CREDITS.md).
 
 ## License
 

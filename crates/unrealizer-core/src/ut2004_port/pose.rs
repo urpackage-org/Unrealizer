@@ -4,7 +4,7 @@
 //! in UT2004 pawn space.
 //!
 //! Convention (UE2 / ActorX):
-//! - Every bone except bone `0` (the root) stores its local rotation conjugated
+//! - Every bone stores its Standard IR local rotation unconjugated (`SkeletonConvention::Standard`).
 //!   (`quat_to_mat(q).T`, matching Unreal's `FQuatToFCoordsFast`).
 //! - Pawn space is what the engine draws relative to the pawn center:
 //!   `p = RotOrigin * (MeshScale * (v - MeshOrigin))`.
@@ -165,13 +165,15 @@ impl Xf {
     }
 }
 
-/// Global bone transforms (mesh space) from per-bone local `(q, t)`,
-/// following the UE2/ActorX rule (bone `0` unconjugated, children conjugated).
+/// Global bone transforms (mesh space) from per-bone local `(q, t)` in
+/// Standard IR convention (every bone stores its unconjugated local rotation).
 pub fn fk(parents: &[i32], locals: &[(Q, V3)]) -> Vec<Xf> {
     let mut g: Vec<Xf> = Vec::with_capacity(locals.len());
     for (i, (q, t)) in locals.iter().enumerate() {
-        let q = if i == 0 { *q } else { qconj(*q) };
-        let local = Xf { q: qnorm(q), t: *t };
+        let local = Xf {
+            q: qnorm(*q),
+            t: *t,
+        };
         let p = parents.get(i).copied().unwrap_or(-1);
         let glob = if i == 0 || p < 0 || p as usize >= g.len() {
             local
@@ -457,13 +459,16 @@ mod tests {
     }
 
     #[test]
-    fn fk_conjugates_non_root_bones_only() {
-        // 90 deg around Z: root keeps +90 deg, child gets conjugated (-90 deg).
+    fn fk_composes_standard_local_rotations() {
+        // 90 deg around Z on root, -90 deg around Z on child: root * child == identity.
         let q90 = rotator_quat([0, 16384, 0]);
-        let g = fk(&[-1, 0], &[(q90, [0.0, 0.0, 0.0]), (q90, [1.0, 0.0, 0.0])]);
+        let g = fk(
+            &[-1, 0],
+            &[(q90, [0.0, 0.0, 0.0]), (qconj(q90), [1.0, 0.0, 0.0])],
+        );
         // Root rotated [1,0,0] -> [0,1,0], so child origin sits at [0,1,0].
         assert!((g[1].t[1] - 1.0).abs() < 1e-5, "{:?}", g[1].t);
-        // Root (+90) * conj(child (+90)) == identity.
+        // Root (+90) * child (-90) == identity.
         assert!(qangle_deg(g[1].q, Q_IDENTITY) < 1e-3);
     }
 

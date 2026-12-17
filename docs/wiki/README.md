@@ -1,7 +1,8 @@
 # Unrealizer wiki
 
-Start with the [quick start](../quick-start.md). This wiki is for when you
-need more than that.
+Start with the [user guide](../guide/README.md), which teaches every feature
+step by step, or the shorter [quick start](../quick-start.md). This wiki is for
+specific questions.
 
 | Page | Read it when |
 |---|---|
@@ -14,6 +15,7 @@ need more than that.
 | [Character mixer](../character-mixer.md) | How mixing works and its limits. |
 | [3D viewer](../viewer/README.md) | Using `unrealizer-viewer`. |
 | [Bring your own game files](../../LEGAL.md) | What you may and may not distribute. |
+| [Credits](../../CREDITS.md) | The projects and research Unrealizer builds on. |
 
 ## For contributors
 

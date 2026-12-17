@@ -11,6 +11,8 @@ use std::path::Path;
 use anyhow::{bail, Context};
 use std::io::Write;
 
+use unrealizer_core::export::{fbx, gltf};
+use unrealizer_core::ir::scale::ExportScaleMode;
 use unrealizer_core::{convert_material, convert_texture, ConvertedPackage, Provenance};
 
 #[derive(serde::Serialize)]
@@ -77,12 +79,17 @@ fn describe_target(target: &str) -> Result<&str, String> {
         })
 }
 
-/// Options for baking UE1 vertex animations (morph frames) into a skeletal
-/// rig + bone animations before glTF or FBX export.
+// Batch conversion still uses the original name and physical defaults.
+pub use ConvertOptions as BakeSkeletalOptions;
+
+/// glTF/FBX units and optional vertex-to-skeletal baking settings.
 #[derive(Debug, Clone, Default)]
-pub struct BakeSkeletalOptions<'a> {
+pub struct ConvertOptions<'a> {
+    pub scale: ExportScaleMode,
     pub preset: Option<unrealizer_core::convert::vertex_to_skeletal::SkeletalBakePreset>,
     pub ref_rig: Option<&'a Path>,
+    /// Inpaint weights that have no trustworthy match on `ref_rig`.
+    pub inpaint_weights: bool,
     pub max_bones: Option<usize>,
 }
 
@@ -96,13 +103,16 @@ pub fn run(
     skins: &[std::path::PathBuf],
     search: &[std::path::PathBuf],
     anims: &[std::path::PathBuf],
-    bake: &BakeSkeletalOptions<'_>,
+    options: &ConvertOptions<'_>,
     json: bool,
 ) -> anyhow::Result<()> {
     let target_desc = describe_target(target).map_err(|e| anyhow::anyhow!("{e}"))?;
 
     if target == "gltf" || target == "fbx" {
-        if bake.preset.is_none() && (bake.ref_rig.is_some() || bake.max_bones.is_some()) && !json {
+        if options.preset.is_none()
+            && (options.ref_rig.is_some() || options.max_bones.is_some())
+            && !json
+        {
             eprintln!("warning: --ref-rig / --max-bones are ignored without --bake-skeletal");
         }
         // FBX shares the character routes; it carries every skin influence
@@ -118,7 +128,7 @@ pub fn run(
             }
         };
         let warn_ignored_bake = |what: &str| {
-            if bake.preset.is_some() && !json {
+            if options.preset.is_some() && !json {
                 eprintln!("warning: --bake-skeletal is ignored for {what}");
             }
         };
@@ -129,7 +139,9 @@ pub fn run(
             }
             warn_ignored_anims();
             warn_ignored_bake("a UE4/UE5 map");
-            return super::ue45::convert_map(source, _output);
+            return gltf::with_default_scale(options.scale, || {
+                super::ue45::convert_map(source, _output)
+            });
         }
         if matches!(
             unrealizer_core::games::catalog::sniff_file(source).ok(),
@@ -142,7 +154,7 @@ pub fn run(
                 report_path,
                 skins,
                 anims,
-                bake,
+                options,
                 json,
                 fbx,
             );
@@ -178,23 +190,27 @@ pub fn run(
                     }
                     warn_ignored_anims();
                     warn_ignored_bake("a UE4/UE5 map");
-                    return super::ue45::convert_map(source, _output);
+                    return gltf::with_default_scale(options.scale, || {
+                        super::ue45::convert_map(source, _output)
+                    });
                 }
                 if fbx {
                     warn_ignored_anims();
                     warn_ignored_bake("UE4/UE5 or .uasset meshes");
                     let (mesh, _) = super::ue45::read_mesh_named(&loaded, asset)?;
-                    return write_mesh_fbx_dir(source, &mesh, _output, json);
+                    return write_mesh_fbx_dir(source, &mesh, _output, options.scale, json);
                 }
             }
             warn_ignored_bake("UE4/UE5 or .uasset meshes");
-            return super::ue45::export_textured_gltf_with_search(
-                source, asset, anims, search, _output, json,
-            );
+            return gltf::with_default_scale(options.scale, || {
+                super::ue45::export_textured_gltf_with_search(
+                    source, asset, anims, search, _output, json,
+                )
+            });
         }
         warn_ignored_anims();
         if unrealizer_core::assets::ue1::is_loose_model_path(source) {
-            return run_gltf_loose_model(source, asset, _output, report_path, bake, json, fbx);
+            return run_gltf_loose_model(source, asset, _output, report_path, options, json, fbx);
         }
         if unrealizer_core::games::catalog::sniff_file(source).ok()
             == Some(unrealizer_core::games::catalog::FileKind::Golem)
@@ -206,7 +222,7 @@ pub fn run(
                 report_path,
                 skins,
                 search,
-                bake,
+                options,
                 json,
                 fbx,
             );
@@ -216,7 +232,9 @@ pub fn run(
                 return Err(fbx_unsupported("a map"));
             }
             warn_ignored_bake("a map");
-            return super::convert_map::run(source, _output, report_path, search, json);
+            return gltf::with_default_scale(options.scale, || {
+                super::convert_map::run(source, _output, report_path, search, json)
+            });
         }
         let found;
         let skins = if skins.is_empty() {
@@ -238,12 +256,12 @@ pub fn run(
             report_path,
             skins,
             search,
-            bake,
+            options,
             json,
             fbx,
         );
     }
-    if bake.preset.is_some() && !json {
+    if options.preset.is_some() && !json {
         eprintln!("warning: --bake-skeletal is ignored for --to {target}");
     }
     if target == "ut2004" {
@@ -514,7 +532,7 @@ fn run_gltf_closure(
     report_path: Option<&Path>,
     skins: &[std::path::PathBuf],
     search: &[std::path::PathBuf],
-    bake: &BakeSkeletalOptions<'_>,
+    options: &ConvertOptions<'_>,
     json: bool,
     fbx: bool,
 ) -> anyhow::Result<()> {
@@ -529,22 +547,24 @@ fn run_gltf_closure(
         Package::open(source).with_context(|| format!("failed to parse {}", source.display()))?;
     let generation = pkg.header.generation;
     if matches!(generation, EngineGeneration::Ue4 | EngineGeneration::Ue5) {
-        if bake.preset.is_some() && !json {
+        if options.preset.is_some() && !json {
             eprintln!("warning: --bake-skeletal is ignored for UE4/UE5 meshes");
         }
         if fbx {
             let loaded = super::ue45::load(source)?;
             let (mesh, _) = super::ue45::read_mesh_named(&loaded, asset)?;
-            return write_mesh_fbx_dir(source, &mesh, output_dir, json);
+            return write_mesh_fbx_dir(source, &mesh, output_dir, options.scale, json);
         }
-        return super::ue45::export_textured_gltf_with_search(
-            source,
-            asset,
-            &[],
-            search,
-            output_dir,
-            json,
-        );
+        return gltf::with_default_scale(options.scale, || {
+            super::ue45::export_textured_gltf_with_search(
+                source,
+                asset,
+                &[],
+                search,
+                output_dir,
+                json,
+            )
+        });
     }
     if !matches!(
         generation,
@@ -561,7 +581,7 @@ fn run_gltf_closure(
     // either when named explicitly with `--asset`, or when the package has no
     // SkeletalMesh exports (e.g., `.usx` files without `--asset`).
     if let Some((name, extra_count)) = pick_gltf_static_mesh(&pkg, asset) {
-        if bake.preset.is_some() && !json {
+        if options.preset.is_some() && !json {
             eprintln!("warning: --bake-skeletal is ignored for StaticMesh exports");
         }
         if !skins.is_empty() && !json {
@@ -575,9 +595,18 @@ fn run_gltf_closure(
         if fbx {
             let mesh =
                 super::export_mesh::read_legacy_static_mesh(&pkg, &data, Some(name), source)?;
-            return write_mesh_fbx_dir(source, &mesh, output_dir, json);
+            return write_mesh_fbx_dir(source, &mesh, output_dir, options.scale, json);
         }
-        return run_gltf_static_mesh(source, &pkg, &data, name, output_dir, search, json);
+        return run_gltf_static_mesh(
+            source,
+            &pkg,
+            &data,
+            name,
+            output_dir,
+            search,
+            json,
+            options.scale,
+        );
     }
 
     let skin_data: Vec<Vec<u8>> = skins
@@ -662,7 +691,7 @@ fn run_gltf_closure(
         closure,
         output_dir,
         report_path,
-        bake,
+        options,
         json,
         fbx,
     )
@@ -672,13 +701,17 @@ fn write_mesh_fbx_dir(
     source: &Path,
     mesh: &unrealizer_core::ir::IrSkeletalMesh,
     output_dir: &Path,
+    scale: ExportScaleMode,
     json: bool,
 ) -> anyhow::Result<()> {
     let name = sanitize_output_stem(&mesh.name);
     let output = output_dir.join(format!("{name}.fbx"));
     std::fs::create_dir_all(output_dir)
         .with_context(|| format!("failed to create {}", output_dir.display()))?;
-    super::export_mesh::write_fbx(mesh, &output)?;
+    let bytes = fbx::export_mesh_as_with_scale(mesh, fbx::FbxFormat::Binary, scale)
+        .context("failed to build FBX document")?;
+    std::fs::write(&output, bytes)
+        .with_context(|| format!("failed to write {}", output.display()))?;
     if json {
         let out = serde_json::json!({
             "source": source.display().to_string(),
@@ -710,7 +743,7 @@ fn run_gltf_golem(
     report_path: Option<&Path>,
     skins: &[std::path::PathBuf],
     search: &[std::path::PathBuf],
-    bake: &BakeSkeletalOptions<'_>,
+    options: &ConvertOptions<'_>,
     json: bool,
     fbx: bool,
 ) -> anyhow::Result<()> {
@@ -803,7 +836,7 @@ fn run_gltf_golem(
         closure,
         output_dir,
         report_path,
-        bake,
+        options,
         json,
         fbx,
     )
@@ -817,7 +850,7 @@ fn run_gltf_psk(
     report_path: Option<&Path>,
     skins: &[std::path::PathBuf],
     anims: &[std::path::PathBuf],
-    bake: &BakeSkeletalOptions<'_>,
+    options: &ConvertOptions<'_>,
     json: bool,
     fbx: bool,
 ) -> anyhow::Result<()> {
@@ -880,7 +913,7 @@ fn run_gltf_psk(
         closure,
         output_dir,
         report_path,
-        bake,
+        options,
         json,
         fbx,
     )
@@ -893,7 +926,7 @@ fn run_gltf_loose_model(
     asset: Option<&str>,
     output_dir: &Path,
     report_path: Option<&Path>,
-    bake: &BakeSkeletalOptions<'_>,
+    options: &ConvertOptions<'_>,
     json: bool,
     fbx: bool,
 ) -> anyhow::Result<()> {
@@ -950,7 +983,7 @@ fn run_gltf_loose_model(
         closure,
         output_dir,
         report_path,
-        bake,
+        options,
         json,
         fbx,
     )
@@ -1058,7 +1091,7 @@ fn load_reference_rig(ref_path: &Path) -> anyhow::Result<unrealizer_core::ir::Ir
 fn bake_closure_vertex_to_skeletal(
     closure: &mut unrealizer_core::ir::CharacterClosure,
     preset: unrealizer_core::convert::vertex_to_skeletal::SkeletalBakePreset,
-    bake: &BakeSkeletalOptions<'_>,
+    options: &ConvertOptions<'_>,
     json: bool,
 ) -> anyhow::Result<()> {
     use unrealizer_core::convert::vertex_to_skeletal::{
@@ -1068,9 +1101,10 @@ fn bake_closure_vertex_to_skeletal(
     use unrealizer_core::ir::fidelity::FidelitySeverity;
 
     let mut opts = VertexToSkeletalOptions::for_preset(preset);
-    opts.max_bones = bake.max_bones;
+    opts.max_bones = options.max_bones;
+    opts.weight_inpainting = options.inpaint_weights;
 
-    let (baked, report) = if let Some(ref_path) = bake.ref_rig {
+    let (mut baked, report) = if let Some(ref_path) = options.ref_rig {
         let ref_char = load_reference_rig(ref_path)?;
         opts.reference_rig = Some(ref_char);
         bake_character_with_reference_rig(&closure.character, &opts).with_context(|| {
@@ -1085,6 +1119,9 @@ fn bake_closure_vertex_to_skeletal(
             .with_context(|| format!("failed to bake {} to skeletal rig", closure.character.name))?
     };
 
+    // Baking rebuilds the mesh in the source coordinate system.
+    baked.mesh.meters_per_uu = closure.character.mesh.meters_per_uu;
+    baked.mesh.legacy_placement = closure.character.mesh.legacy_placement;
     closure.character = baked;
 
     let preset_name = match preset {
@@ -1126,22 +1163,22 @@ fn write_gltf_closure_dir(
     mut closure: unrealizer_core::ir::CharacterClosure,
     output_dir: &Path,
     report_path: Option<&Path>,
-    bake: &BakeSkeletalOptions<'_>,
+    options: &ConvertOptions<'_>,
     json: bool,
     fbx: bool,
 ) -> anyhow::Result<()> {
     use unrealizer_core::convert::vertex_to_skeletal::SkeletalBakePreset;
     use unrealizer_core::export::encode_texture_png;
-    use unrealizer_core::export::gltf::{closure_texture_files, export_closure};
+    use unrealizer_core::export::gltf::closure_texture_files;
 
     let mut baked_lossless_fbx = false;
-    if let Some(preset) = bake.preset {
+    if let Some(preset) = options.preset {
         let is_unrigged_vertex_mesh = !closure.character.mesh.morph_targets.is_empty()
             && closure.character.skeleton.bone_count() <= 1
             && closure.character.mesh.skeleton.bone_count() <= 1
             && closure.character.animations.is_empty();
         if is_unrigged_vertex_mesh {
-            bake_closure_vertex_to_skeletal(&mut closure, preset, bake, json)?;
+            bake_closure_vertex_to_skeletal(&mut closure, preset, options, json)?;
             if fbx && preset == SkeletalBakePreset::Lossless {
                 baked_lossless_fbx = true;
                 if !json {
@@ -1189,11 +1226,12 @@ fn write_gltf_closure_dir(
                     .map_or_else(|| format!("Mat{i}"), |m| m.name.clone())
             })
             .collect();
-        let text = unrealizer_core::export::fbx::export_character(
+        let text = fbx::export_character_with_scale(
             &closure.character,
             &names,
             true,
-            unrealizer_core::export::fbx::FbxFormat::Binary,
+            fbx::FbxFormat::Binary,
+            options.scale,
         )
         .context("failed to build FBX document")?;
         std::fs::write(&path, text)
@@ -1218,16 +1256,15 @@ fn write_gltf_closure_dir(
                     stem = format!("{base}_{n}");
                     n += 1;
                 }
-                let bytes = unrealizer_core::export::fbx::export_animation(
-                    c,
-                    seq,
-                    unrealizer_core::export::fbx::FbxFormat::Binary,
-                )
-                .with_context(|| format!("failed to build FBX for animation {}", seq.name))?;
+                let bytes =
+                    fbx::export_animation_with_scale(c, seq, fbx::FbxFormat::Binary, options.scale)
+                        .with_context(|| {
+                            format!("failed to build FBX for animation {}", seq.name)
+                        })?;
                 let anim_path = anim_dir.join(format!("{stem}.fbx"));
                 std::fs::write(&anim_path, bytes)
                     .with_context(|| format!("failed to write {}", anim_path.display()))?;
-                if let Some(rate) = unrealizer_core::export::fbx::unreal_import_frame_rate(seq) {
+                if let Some(rate) = fbx::unreal_import_frame_rate(seq) {
                     custom_rates.insert(stem, serde_json::json!(rate));
                 }
             }
@@ -1259,7 +1296,7 @@ fn write_gltf_closure_dir(
         let path = output_dir.join(format!("{asset_name}.gltf"));
         let bin_name = format!("{asset_name}.bin");
         let bin_path = output_dir.join(&bin_name);
-        let doc = export_closure(&closure, &bin_name, "textures")
+        let doc = gltf::export_closure_with_scale(&closure, &bin_name, "textures", options.scale)
             .context("failed to build glTF document")?;
         std::fs::write(&path, &doc.json)
             .with_context(|| format!("failed to write {}", path.display()))?;
@@ -1393,9 +1430,31 @@ pub(crate) fn write_gltf_static_mesh(
     std::path::PathBuf,
     unrealizer_core::convert::map::StaticMeshClosure,
 )> {
+    write_gltf_static_mesh_with_scale(
+        source,
+        pkg,
+        data,
+        name,
+        output_dir,
+        search,
+        ExportScaleMode::Physical,
+    )
+}
+
+fn write_gltf_static_mesh_with_scale(
+    source: &Path,
+    pkg: &unrealizer_core::package::Package,
+    data: &[u8],
+    name: &str,
+    output_dir: &Path,
+    search: &mut unrealizer_core::convert::map::PackageSearch,
+    scale: ExportScaleMode,
+) -> anyhow::Result<(
+    std::path::PathBuf,
+    unrealizer_core::convert::map::StaticMeshClosure,
+)> {
     use unrealizer_core::convert::map::{collision_meshes, load_static_mesh, load_ue3_static_mesh};
     use unrealizer_core::export::encode_texture_png;
-    use unrealizer_core::export::gltf::export_level;
     use unrealizer_core::package::EngineGeneration;
 
     let closure = if pkg.header.generation == EngineGeneration::Ue3 {
@@ -1412,9 +1471,10 @@ pub(crate) fn write_gltf_static_mesh(
         .with_context(|| format!("failed to create {}", output_dir.display()))?;
     let gltf_path = output_dir.join(format!("{safe_mesh}.gltf"));
     let bin_name = format!("{safe_mesh}.bin");
-    let doc = export_level(
+    let doc = gltf::export_resolved_level_with_scale(
         name,
         &meshes,
+        &[],
         &[],
         &[],
         &closure.materials,
@@ -1422,6 +1482,8 @@ pub(crate) fn write_gltf_static_mesh(
         &closure.normal_textures,
         &bin_name,
         "textures",
+        closure.mesh.meters_per_uu,
+        scale,
     )
     .context("failed to build glTF document")?;
     std::fs::write(&gltf_path, &doc.json)
@@ -1442,6 +1504,7 @@ pub(crate) fn write_gltf_static_mesh(
 /// `textures/*.png` and `closure.json` (texture manifest). Simple collision
 /// shapes (UE3 `RB_BodySetup` hulls), when the source has them, are
 /// `UCX_<asset>_NN` nodes.
+#[allow(clippy::too_many_arguments)]
 fn run_gltf_static_mesh(
     source: &Path,
     pkg: &unrealizer_core::package::Package,
@@ -1450,12 +1513,13 @@ fn run_gltf_static_mesh(
     output_dir: &Path,
     search: &[std::path::PathBuf],
     json: bool,
+    scale: ExportScaleMode,
 ) -> anyhow::Result<()> {
     use unrealizer_core::convert::map::{default_search_dirs, PackageSearch};
 
     let mut search = PackageSearch::new(default_search_dirs(source, search));
     let (gltf_path, closure) =
-        write_gltf_static_mesh(source, pkg, data, name, output_dir, &mut search)?;
+        write_gltf_static_mesh_with_scale(source, pkg, data, name, output_dir, &mut search, scale)?;
     let resolved = closure.texture_status.iter().filter(|(_, ok)| *ok).count();
     let unresolved = closure.texture_status.len() - resolved;
     let textures: Vec<serde_json::Value> = closure
@@ -1765,13 +1829,20 @@ mod tests {
             ch,
         );
 
-        let bake = BakeSkeletalOptions {
+        let options = ConvertOptions {
+            scale: ExportScaleMode::Physical,
             preset: Some(SkeletalBakePreset::GameReady),
             ref_rig: None,
+            inpaint_weights: false,
             max_bones: None,
         };
-        bake_closure_vertex_to_skeletal(&mut closure, SkeletalBakePreset::GameReady, &bake, false)
-            .expect("bake should succeed");
+        bake_closure_vertex_to_skeletal(
+            &mut closure,
+            SkeletalBakePreset::GameReady,
+            &options,
+            false,
+        )
+        .expect("bake should succeed");
 
         assert!(closure.character.skeleton.bone_count() > 0);
         assert!(!closure.character.animations.is_empty());
@@ -1827,7 +1898,9 @@ mod tests {
                 times: vec![0.0],
                 rotations: vec![[0.0, 0.0, 0.0, 1.0]],
                 translations: vec![[0.0, 0.0, 0.0]],
+                scales: Vec::new(),
             }],
+            curves: Vec::new(),
             notifies: Vec::new(),
         });
 
@@ -1839,9 +1912,11 @@ mod tests {
         );
         let out_dir = std::env::temp_dir().join("unrealizer-cli-skip-rigged-test");
         let _ = std::fs::remove_dir_all(&out_dir);
-        let bake = BakeSkeletalOptions {
+        let options = ConvertOptions {
+            scale: ExportScaleMode::Physical,
             preset: Some(SkeletalBakePreset::GameReady),
             ref_rig: None,
+            inpaint_weights: false,
             max_bones: None,
         };
         write_gltf_closure_dir(
@@ -1850,7 +1925,7 @@ mod tests {
             closure,
             &out_dir,
             None,
-            &bake,
+            &options,
             true,
             false,
         )

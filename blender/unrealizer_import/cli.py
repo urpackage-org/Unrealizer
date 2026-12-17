@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 """Unrealizer CLI calls used by the Blender add-on.
 
 No `bpy` here, so this module runs (and is tested) with plain Python.

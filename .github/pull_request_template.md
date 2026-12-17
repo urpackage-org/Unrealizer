@@ -8,6 +8,7 @@
 
 ## Checklist
 
+- [ ] Branched from and up to date with the latest `main`; I read the whole diff and it deletes or reverts nothing I didn't mean to
 - [ ] Bug fix, interface polish, docs or tests (new features wait for the freeze to end)
 - [ ] `cargo fmt --all`, `cargo test --workspace` and `cargo clippy --workspace --all-targets` pass with no new warnings
 - [ ] No game files, converted assets, game keys, leaked builds or leaked source

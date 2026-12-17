@@ -5,6 +5,7 @@ The GitHub Actions workflows live in `.github/workflows/`:
 | Workflow | Runs on | Does |
 |---|---|---|
 | `ci.yml` | push to `main`, every PR, by hand | `cargo fmt --check`, `cargo-deny`, and build, test and clippy on Ubuntu and Windows, including the scripted viewer click-throughs (`tests/journeys.rs`), so the release bump can't merge while one fails |
+| `pr-guard.yml` | every PR | fails if the branch is behind `main`, deletes protected files, or deletes over 20 files (`scripts/pr_guard.py`; label `allow-deletions` to override). `release.py` runs the same check before it merges |
 | `security.yml` | every PR, push to `main` touching Cargo files, weekly | `cargo audit` (RustSec advisories) |
 | `release.yml` | tags `v*`, PRs touching `packaging/` or the workflow, by hand | release builds for Linux and Windows, packaged and attached to a draft release |
 | `release-fanout.yml` | a published release, by hand | posts to Discord #releases and syncs the Mod Hub and profile README |

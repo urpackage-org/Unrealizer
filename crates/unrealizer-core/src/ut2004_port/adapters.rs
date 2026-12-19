@@ -19,6 +19,7 @@ use crate::convert::character::{load_golem_closure, load_ue2_closure, load_ue3_c
 use crate::error::{ParseError, Result};
 use crate::games::ut2004::AnimationLink;
 use crate::ir::closure::{CharacterClosure, CharacterSource};
+use crate::ir::material::PF_ALPHA_BLEND;
 use crate::ir::{IrBone, IrBoneTrack, IrInfluence, IrMeshMaterial, IrMeshSection, IrVertex};
 use crate::package::{EngineGeneration, Package};
 
@@ -1031,6 +1032,17 @@ pub(super) fn load_golem_source(
         ));
     }
 
+    // Visors and loose hair: Unreal II's own materials blend these slots by
+    // the texture's alpha. Drawn solid, a visor is a black lump that hides
+    // the face behind it.
+    let glass = blend_u2_glass_slots(&mut closure);
+    if !glass.is_empty() {
+        notes.push(format!(
+            "draws {} see-through, as Unreal II's materials ask",
+            glass.join(", ")
+        ));
+    }
+
     Ok(PortSourceBundle {
         game: SourceGame::Unreal2,
         closure,
@@ -1038,6 +1050,62 @@ pub(super) fn load_golem_source(
         stock_anim_link: None,
         notes,
     })
+}
+
+/// Marks the skins of the slots Unreal II alpha-blends as alpha textures. A
+/// skin a solid slot also draws keeps its alpha as gloss there, so the
+/// blended slot gets its own `<skin>Glass` copy. Returns the skins' names.
+fn blend_u2_glass_slots(closure: &mut CharacterClosure) -> Vec<String> {
+    let mesh = &closure.character.mesh;
+    let drawn = |slot: usize| {
+        mesh.sections
+            .iter()
+            .any(|s| s.index_count > 0 && s.material_index == slot as i32)
+    };
+    let blended = |slot: usize| mesh.materials[slot].poly_flags & PF_ALPHA_BLEND != 0;
+    let mut out = Vec::new();
+    let mut changes = Vec::new();
+    for slot in (0..mesh.materials.len()).filter(|&s| blended(s) && drawn(s)) {
+        let Some(Some(tex)) = closure.textures.get(slot) else {
+            continue;
+        };
+        let opaque = tex
+            .mips
+            .first()
+            .is_none_or(|m| m.pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        if opaque || tex.alpha_texture {
+            continue;
+        }
+        let shared = (0..mesh.materials.len()).any(|o| {
+            !blended(o)
+                && drawn(o)
+                && closure
+                    .textures
+                    .get(o)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|t| t.name == tex.name)
+        });
+        // A skin with an energy copy (`split_u2_energy_faces`): the slot is
+        // the rest of the same plasma shell.
+        let energy = closure
+            .textures
+            .iter()
+            .flatten()
+            .find(|t| t.name == format!("{}Energy", tex.name));
+        let mut glass = energy.unwrap_or(tex).clone();
+        glass.alpha_texture = true;
+        if shared && energy.is_none() {
+            glass.name = format!("{}Glass", tex.name);
+        }
+        if !out.contains(&glass.name) {
+            out.push(glass.name.clone());
+        }
+        changes.push((slot, glass));
+    }
+    for (slot, glass) in changes {
+        closure.textures[slot] = Some(glass);
+    }
+    out
 }
 
 /// See the call in [`load_unreal2_source`]. Returns the triangles moved.
@@ -1099,14 +1167,19 @@ fn split_u2_energy_faces(source_path: &Path, closure: &mut CharacterClosure) -> 
             let i = ((y.min(mip.height - 1) * mip.width + x.min(mip.width - 1)) * 4) as usize;
             mip.pixels.get(i).is_some_and(|&r| r >= 240)
         };
-        // New slot: the same skin, alpha-blended at Unreal II's mean opacity.
+        // New slot: the same skin, alpha-blended. Unreal II's mean opacity
+        // (110) goes white under UT2004's 2x lighting and hides her head; the
+        // U2 pack's approved plasma is alpha 50 and the colour at 0.72.
         let mut glass = tex.clone();
         glass.name = format!("{}Energy", tex.name);
         glass.alpha_texture = true;
         glass.two_sided = true;
         for m in &mut glass.mips {
             for px in m.pixels.as_chunks_mut::<4>().0 {
-                px[3] = 110;
+                for c in &mut px[..3] {
+                    *c = (f32::from(*c) * 0.72) as u8;
+                }
+                px[3] = 50;
             }
         }
         let new_slot = mesh.materials.len();
@@ -2811,6 +2884,78 @@ mod tests {
             assert_eq!(names[2], "Bip01 Spine");
             assert_eq!(names[6], "Bip01 R Hand");
         }
+    }
+
+    #[test]
+    fn u2_glass_slots_blend_without_turning_solid_skins_see_through() {
+        let mut ch = IrCharacter::new("Body");
+        // 0 visor (blended), 1 face (solid), 2 hair (blended, the face's
+        // skin), 3 glow (blended, opaque skin), 4 blended but draws nothing.
+        for (i, flags) in [PF_ALPHA_BLEND, 0, PF_ALPHA_BLEND, PF_ALPHA_BLEND]
+            .into_iter()
+            .enumerate()
+        {
+            ch.mesh.materials.push(IrMeshMaterial {
+                poly_flags: flags,
+                texture_ref: 0,
+                skin_index: i as i32,
+            });
+            ch.mesh.sections.push(IrMeshSection {
+                material_index: i as i32,
+                first_index: i as u32 * 3,
+                index_count: 3,
+            });
+        }
+        ch.mesh.materials.push(IrMeshMaterial {
+            poly_flags: PF_ALPHA_BLEND,
+            texture_ref: 0,
+            skin_index: 4,
+        });
+        let tex = |name: &str, alpha: u8| {
+            let mut t = crate::ir::IrTexture::new(name);
+            t.push_mip(crate::ir::IrTextureMip::new(1, 1, vec![9, 9, 9, alpha]).unwrap())
+                .unwrap();
+            Some(t)
+        };
+        let mut closure = CharacterClosure::new(
+            CharacterSource::Ue2Package {
+                path: "test".into(),
+                package_name: "T".into(),
+                object_name: None,
+            },
+            ch,
+        );
+        closure.textures = vec![
+            tex("Visor", 80),
+            tex("Head", 80),
+            tex("Head", 80),
+            tex("Glow", 255),
+            tex("Unused", 80),
+        ];
+        let mut plasma = closure.clone();
+        plasma.textures[4] = tex("HeadEnergy", 50);
+        assert_eq!(
+            blend_u2_glass_slots(&mut plasma),
+            ["Visor", "HeadEnergy"],
+            "a plasma slot takes its skin's energy copy"
+        );
+        assert_eq!(blend_u2_glass_slots(&mut closure), ["Visor", "HeadGlass"]);
+        let got: Vec<(&str, bool)> = closure
+            .textures
+            .iter()
+            .flatten()
+            .map(|t| (t.name.as_str(), t.alpha_texture))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("Visor", true),
+                ("Head", false),
+                ("HeadGlass", true),
+                ("Glow", false),
+                ("Unused", false),
+            ]
+        );
     }
 
     #[test]

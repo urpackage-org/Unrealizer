@@ -38,8 +38,10 @@ PLAYER_RAG = ("Player/PlayerRagdoll.gem", "PlayerRagdoll")
 FEM_RAG = ("MercFemLight/MercFemLightRagdoll.gem", "MercFemLightRagdoll")
 
 
-def u2(pack: str, src: str, asset: str | None, anims: str | None, rag: tuple[str, str] | None) -> dict:
-    return {"pack": pack, "source": src, "asset": asset, "anims": anims, "ragdoll": rag}
+def u2(pack: str, src: str, asset: str | None, anims: str | None, rag: tuple[str, str] | None,
+       donor: str | None = None) -> dict:
+    """`donor`: the biped agent --golem-bake borrows movement and combat from."""
+    return {"pack": pack, "source": src, "asset": asset, "anims": anims, "ragdoll": rag, "donor": donor}
 
 
 # Port name -> what makes it. `pack` is the U2 pack character whose voice,
@@ -69,17 +71,19 @@ UNREAL2: dict[str, dict] = {
     # Story characters whose skeleton bind poses/scales differ from the shared
     # Armor/MercFem biped templates keep their own native .gem clips (anims=None)
     # and retarget missing UT2004 slots in world space from stock UT2004.
-    "U2AidaSB": u2("Aida", "Aida/Aida.gem", "Aida", None, FEM_RAG),
-    "U2IsaakSB": u2("Isaak", "Isaak/Isaak.gem", "Isaak", None, PLAYER_RAG),
-    # Kai and Tosc: their bodies are not the Armor biped's; copying its
-    # clips folds them up, so they keep their own (world-space retarget: TODO).
+    "U2AidaSB": u2("Aida", "Aida/Aida.gem", "Aida", None, FEM_RAG, donor="MercFem"),
+    "U2IsaakSB": u2("Isaak", "Isaak/Isaak.gem", "Isaak", None, PLAYER_RAG, donor="Armor"),
+    # Not the human biped: Tosc is a boss with his own walks, attacks, hits and
+    # death, Kai and Neban have walks of their own, and Neban's bones match no
+    # shared agent. --golem-bake skips them (see AGENTLESS) until their own
+    # clips are mapped; another family's moves are not what Unreal II shows.
     "U2KaiSB": u2("Kai", "Kai/KaiClothed.gem", "KaiClothed", None, PLAYER_RAG),
     "U2NebanSB": u2("Neban", "Neban/Neban.gem", "Neban", None, PLAYER_RAG),
     "U2ToscSB": u2("Tosc", "Tosc/Tosc.gem", "Tosc", None, PLAYER_RAG),
     "U2DaltonSB": u2("Dalton", "Player/PlayerGame.gem", "PlayerGame", ARMOR, PLAYER_RAG),
-    "U2DaltonAtlantisSB": u2("DaltonAtlantis", "Player/PlayerAtlantis.gem", "PlayerAtlantis", ARMOR, PLAYER_RAG),
+    "U2DaltonAtlantisSB": u2("DaltonAtlantis", "Player/PlayerAtlantis.gem", "PlayerAtlantis", ARMOR, PLAYER_RAG, donor="Armor"),
     "U2DrMeyerSB": u2("DrMeyer", "Colonists/ColonistMale.gem", "ScientistMaleMeyer", ARMOR, PLAYER_RAG),
-    "U2HawkinsSB": u2("Hawkins", "SectorCommander/SectorCommander.gem", "SectorCommander", None, PLAYER_RAG),
+    "U2HawkinsSB": u2("Hawkins", "SectorCommander/SectorCommander.gem", "SectorCommander", None, PLAYER_RAG, donor="Armor"),
     # U2XMP (Special Edition) classes: UT2004-style meshes with their own
     # animations; A is the blue team's model, B the red's.
     **{f"U2{c}{t}SB": {"pack": f"{c}{t}", "xmp": f"Animations/{c}.ukx", "asset": f"{c}{t}", "ragdoll": None}
@@ -87,6 +91,8 @@ UNREAL2: dict[str, dict] = {
 }
 
 ROSTERS = {"unreal2": UNREAL2}
+# Golem characters no shared movement agent fits.
+AGENTLESS = {"U2KaiSB", "U2NebanSB", "U2ToscSB"}
 
 
 def pack_records(upl: Path) -> dict[str, dict[str, str]]:
@@ -158,6 +164,9 @@ def main() -> int:
     ap.add_argument("--compile", action="store_true", help="with --ut2004: build the .u packages there")
     ap.add_argument("--release", action="store_true",
                     help="release names: no SB suffix; the pack's display name, portrait and description")
+    ap.add_argument("--golem-bake", action="store_true",
+                    help="bake Unreal II's own agent actions and the U2AnimRuntime rules (Golem characters only)")
+    ap.add_argument("--no-voice", action="store_true", help="skip voice, sounds and effects (quick animation tests)")
     ap.add_argument("--install", type=Path, default=pvs.LIVE, help="UT2004 install to read stock sounds from")
     a = ap.parse_args()
     roster = ROSTERS[a.roster]
@@ -169,6 +178,11 @@ def main() -> int:
     report: dict[str, dict] = json.loads(rpath.read_text()) if only and rpath.exists() else {}
     for port, c in roster.items():
         if only and port not in only:
+            continue
+        if a.golem_bake and "xmp" in c:
+            continue  # UT2004-style meshes, no Golem agent
+        if a.golem_bake and port in AGENTLESS:
+            print(f"{port:22s} skip no Golem agent fits this body")
             continue
         rec = recs.get(c["pack"]) or recs.get(c["pack"].removesuffix("Beard"))
         # Release builds drop the sandbox `SB` suffix from package names.
@@ -193,7 +207,13 @@ def main() -> int:
         story = U2_PACK / "work/01b_derived/Story" / c["pack"]
         if story.is_dir() and os.environ.get("UNREALIZER_U2_DERIVED_TEAMS") == "1":
             cmd += ["--team-skins", str(story)]
-        if rec:
+        if a.golem_bake:
+            cmd += ["--golem-bake", "--golem-rules-uc"]
+            if c["donor"]:
+                cmd += ["--golem-donor-agent", c["donor"]]
+        if a.no_voice:
+            entry["note"] = "stock voice (--no-voice)"
+        elif rec:
             register_u2(name, c, rec)
             spec = pvs.build(name, a.install)
             if c["ragdoll"] and "source" in c and spec.get("fx", {}).get("ragdoll_source"):
@@ -205,6 +225,11 @@ def main() -> int:
             entry["note"] = f"no {c['pack']} record in the pack's .upl: stock voice"
         if a.ut2004:
             cmd += ["--ut2004", str(a.ut2004)] + (["--compile"] if a.compile else [])
+            if a.golem_bake:
+                # The bake report needs a folder of its own, and the port
+                # refuses to replace its rules class from an earlier run.
+                cmd += ["-o", str(a.out / name)]
+                (a.ut2004 / f"U2AnimRuntime/Classes/U2AnimRules_{name}Mesh.uc").unlink(missing_ok=True)
         else:
             cmd += ["-o", str(a.out / name)]
         r = subprocess.run(cmd, capture_output=True, text=True)

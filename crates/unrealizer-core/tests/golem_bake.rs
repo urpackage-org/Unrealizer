@@ -554,3 +554,55 @@ fn heavy_armor_whole_body_fire_and_single_hold_if_installed() {
     assert_eq!(uc.matches("    Holds(").count(), 4);
     assert_eq!(uc.matches(",StillClip=").count(), 6);
 }
+
+#[test]
+fn cutscene_characters_are_led_by_their_donor_but_rest_as_themselves_if_installed() {
+    let Some(root) = unreal2_root() else { return };
+    for (name, file, asset, agent, rest) in [
+        (
+            "Isaak",
+            "Isaak/Isaak.gem",
+            "Isaak",
+            "Isaak.gem",
+            "IdleWaitBreathe01",
+        ),
+        (
+            "Hawkins",
+            "SectorCommander/SectorCommander.gem",
+            "SectorCommander",
+            "SectorCommanderAgent.gem",
+            "Idle04",
+        ),
+        (
+            "DaltonAtlantis",
+            "Player/PlayerAtlantis.gem",
+            "PlayerAtlantis",
+            "PlayerAtlantisAgent.gem",
+            "IdleBreathe01",
+        ),
+    ] {
+        let source = root.join("Meshes/Characters").join(file);
+        if !source.is_file() {
+            continue;
+        }
+        let mut opts = PortOptions::new(name);
+        opts.golem_donor_agent = Some("Armor".into());
+        opts.golem_rules_uc = true;
+        let output = golem_bake::port(&source, Some(asset), &[], opts).unwrap();
+        let report = &output.files[Path::new(&format!("{name}.bake_report.json"))];
+        let report: serde_json::Value = serde_json::from_slice(report).unwrap();
+        check_parity(&report);
+        let idle = &report["slots"]["Idle_Rest"];
+        assert_eq!(idle["agent"], agent, "{name}");
+        assert_eq!(idle["source_clip"], rest, "{name}");
+        for slot in ["Idle_Rifle", "RunF", "Rifle_Aimed", "DodgeL", "DeathF"] {
+            assert_eq!(
+                report["slots"][slot]["agent"], "ArmorAnimsAgent.gem",
+                "{name} {slot}"
+            );
+        }
+        for clip in ["Idle_Rifle", "Rifle_Aimed"] {
+            check_hands_on_rifle(&output.character, clip, 4.);
+        }
+    }
+}

@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
 use crate::error::{ParseError, Result};
+use crate::ir::material::{PF_ALPHA_BLEND, PF_TWO_SIDED};
 use crate::ir::{
     IrAnimSequence, IrBone, IrBoneTrack, IrCharacter, IrInfluence, IrMeshMaterial, IrMeshSection,
     IrSkeletalMesh, IrSkeleton, IrVertex,
@@ -103,6 +104,9 @@ pub struct GolemMaterialSlot {
     pub texture_name: Option<String>,
     pub material_path: Option<String>,
     pub two_sided: bool,
+    /// Unreal II draws this slot blended by its texture's alpha (helmet
+    /// visors, loose hair) instead of solid.
+    pub blended: bool,
 }
 
 /// Static mesh attached to a skeleton bone node by a `GemBlueprint`
@@ -591,6 +595,7 @@ pub fn read_golem_character(
             texture_name: None,
             material_path: bp_material_paths.get(idx).map(|s| (*s).to_string()),
             two_sided: false,
+            blended: false,
         });
     }
 
@@ -629,7 +634,8 @@ pub fn read_golem_character(
         .iter()
         .enumerate()
         .map(|(i, s)| IrMeshMaterial {
-            poly_flags: if s.two_sided { 0x0100 } else { 0 },
+            poly_flags: if s.two_sided { PF_TWO_SIDED } else { 0 }
+                | if s.blended { PF_ALPHA_BLEND } else { 0 },
             texture_ref: 0,
             skin_index: i as i32,
         })
@@ -1276,8 +1282,16 @@ fn read_materials(
         let slot_name = file.str_at(name_idx).to_string();
         let two_sided = slot_name.to_ascii_lowercase().contains("twosided");
 
+        let mut blended = false;
         let texture_name = if lvl_count > 0 && lvl_start < lc {
             let lvl_base = levels_off + lvl_start * MATERIAL_LEVEL_SIZE;
+            // Word 0 bit 2 = transparent. Word 1: low half the blend (1 none,
+            // 2 and 8 by alpha), top bit set on every alpha-blended slot
+            // (Isaak's lens, an environment glass, lacks it).
+            let mode = read_u32_le(data, lvl_base + 4)?;
+            blended = read_u32_le(data, lvl_base)? & 4 != 0
+                && mode & 0x8000_0000 != 0
+                && matches!(mode & 0xffff, 2 | 8);
             let tex_idx = read_u32_le(data, lvl_base + 17 * 4)?;
             let candidate = file.str_at(tex_idx);
             if candidate.is_empty() || candidate == "0" {
@@ -1300,6 +1314,7 @@ fn read_materials(
             texture_name,
             material_path,
             two_sided,
+            blended,
         });
     }
     Ok(slots)
@@ -1996,6 +2011,10 @@ mod tests {
         mats[8..12].copy_from_slice(&0x0100u32.to_le_bytes());
         mats[MATERIAL_RECORD_SIZE + 17 * 4..MATERIAL_RECORD_SIZE + 18 * 4]
             .copy_from_slice(&tex_name_idx.to_le_bytes());
+        // The level MercFemMediumHair's `Visor` slot has: transparent, by alpha.
+        mats[MATERIAL_RECORD_SIZE..MATERIAL_RECORD_SIZE + 4].copy_from_slice(&4u32.to_le_bytes());
+        mats[MATERIAL_RECORD_SIZE + 4..MATERIAL_RECORD_SIZE + 8]
+            .copy_from_slice(&0x8008_0002u32.to_le_bytes());
         let mats_ref = b.add_obj(
             "TestMats",
             "GemMaterials",
@@ -2068,6 +2087,8 @@ mod tests {
         assert_eq!(data.character.mesh.vertices.len(), 3);
         assert_eq!(data.character.mesh.indices.len(), 3);
         assert_eq!(data.character.skeleton.bone_count(), 2);
+        assert!(data.material_slots[0].blended);
+        assert_eq!(data.character.mesh.materials[0].poly_flags, PF_ALPHA_BLEND);
         assert_eq!(data.character.animations.len(), 1);
         assert_eq!(data.character.animations[0].tracks.len(), 1);
         assert_eq!(

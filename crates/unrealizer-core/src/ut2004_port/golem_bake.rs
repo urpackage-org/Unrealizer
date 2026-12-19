@@ -261,6 +261,43 @@ fn load_donor(source: &Path, requested: &Path, paths: &mut Vec<PathBuf>) -> Resu
     })
 }
 
+/// The agent of a cutscene character: in the body file, or next to it as
+/// `<Body>Agent.gem` (Unreal II spells `Neban.gem` and `NeBanAgent.gem`).
+fn cutscene_agent(source: &Path, raw: &[u8]) -> Result<Option<(PathBuf, String)>> {
+    if let Some(gal) = read_gem_agent(raw)? {
+        return Ok(Some((source.to_owned(), gal)));
+    }
+    let Some(stem) = source.file_stem().and_then(|s| s.to_str()) else {
+        return Ok(None);
+    };
+    let want = format!("{stem}Agent.gem");
+    let dir = match source.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(&want))
+        {
+            return Ok(read_gem_agent(&std::fs::read(&path)?)?.map(|gal| (path, gal)));
+        }
+    }
+    Ok(None)
+}
+
+/// The clip an agent stands still in when nothing is going on.
+fn standing_script(gal: &str) -> Option<String> {
+    gal_actions(gal)
+        .iter()
+        .find(|a| matches!(a.name, "A_Still" | "A_S_Still"))?
+        .directives
+        .iter()
+        .filter(|d| d.command == "script")
+        .find_map(|d| Some(d.arguments.strip_prefix('"')?.strip_suffix('"')?.into()))
+}
+
 /// Stage an Unreal II character without the legacy alias, IK or clip calibration passes.
 pub fn port(
     source: &Path,
@@ -270,8 +307,28 @@ pub fn port(
 ) -> Result<PortOutput> {
     let raw = std::fs::read(source)?;
     let mut paths = extras.to_vec();
-    let (agent, gal, actions) = if let Some(gal) = read_gem_agent(&raw)? {
-        (source.to_owned(), gal, scripts(&raw)?)
+    // Isaak, Hawkins and Atlantis Dalton only act in cutscenes:
+    // no armed stance, no combat, and none of the named idles and gestures
+    // Aida has. Their donor's agent drives them, and they keep their own
+    // resting pose.
+    let own = cutscene_agent(source, &raw)?;
+    let led = opts.golem_donor_agent.is_some()
+        && own.as_ref().is_some_and(|(_, gal)| {
+            let gal = gal_actions(gal);
+            !["A_Still", "U_GestureRandom"]
+                .iter()
+                .all(|n| gal.iter().any(|a| a.name == *n))
+        });
+    let embedded = own.as_ref().is_some_and(|(path, _)| path == source);
+    let mut rest = None;
+    let (mut agent, mut gal, mut actions) = if let (true, Some((path, gal))) =
+        (led || embedded, own)
+    {
+        let mut actions = scripts(&raw).unwrap_or_default();
+        if path != source {
+            actions.extend(scripts(&std::fs::read(&path)?)?);
+        }
+        (path, gal, actions)
     } else {
         let imports = GolemFile::parse(&raw)?.imported_by_class("GemScripts");
         let family = [
@@ -319,7 +376,7 @@ pub fn port(
     };
     let mut own_files = vec![source.to_owned()];
     own_files.extend(paths.iter().cloned());
-    let donor = opts
+    let mut donor = opts
         .golem_donor_agent
         .as_deref()
         .map(|p| load_donor(source, p, &mut paths))
@@ -338,6 +395,20 @@ pub fn port(
             ));
         }
     }
+    if led {
+        if let Some(d) = donor.take() {
+            bundle.notes.push(format!(
+                "{} drives this character; only the resting pose is their own",
+                d.name
+            ));
+            let own = (
+                std::mem::replace(&mut agent, d.name.into()),
+                std::mem::replace(&mut gal, d.gal),
+                std::mem::replace(&mut actions, d.actions),
+            );
+            rest = standing_script(&own.1).map(|script| (script, own));
+        }
+    }
     if opts.name.is_empty() {
         opts.name.clone_from(&ch.name);
     }
@@ -353,6 +424,25 @@ pub fn port(
         rotation: [0, -16384, 0],
         scale: [1.; 3],
     });
+    let rest_agent = rest
+        .as_ref()
+        .and_then(|(_, (path, ..))| path.file_name())
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let rest = rest.and_then(|(script, (_, gal, actions))| {
+        Baker {
+            agent: &rest_agent,
+            skaarj: false,
+            rig: Rig::new(&ch.mesh),
+            source: &ch.animations,
+            gal: gal_actions(&gal),
+            actions,
+            clips: BTreeMap::new(),
+            unresolved: BTreeMap::new(),
+        }
+        .select("Idle_Rest", &[&script], 1.)
+    });
     let mut baker = Baker {
         agent: &agent,
         skaarj: agent.eq_ignore_ascii_case("SkaarjAnimsAgent.gem"),
@@ -364,6 +454,9 @@ pub fn port(
         unresolved: BTreeMap::new(),
     };
     baker.personality();
+    if let Some(clip) = rest {
+        baker.put("Idle_Rest", clip);
+    }
     let mut rules = rules::Rules::personality(&baker)?;
     let story = baker.gal.iter().any(|a| a.name == "A_Still");
     // Keep script lookup scoped to one agent. Aida and MercFem both define
@@ -2098,6 +2191,23 @@ mod tests {
         .unwrap();
         assert_eq!(land.num_frames, 6);
         assert_eq!(land.tracks[0].translations[3..], [[12., 0., 0.]; 3]);
+    }
+
+    #[test]
+    fn standing_script_is_the_first_plain_clip_of_the_still_action() {
+        let gal = r#"
+action A_Walk { script "Walk01"; }
+action A_Still
+{
+    choose
+    {
+        chance 4 { script "Idle04"; }
+        chance 1 { script "Idle05"; }
+    }
+}
+"#;
+        assert_eq!(standing_script(gal).as_deref(), Some("Idle04"));
+        assert_eq!(standing_script(r#"action A_Walk { script "W"; }"#), None);
     }
 
     #[test]

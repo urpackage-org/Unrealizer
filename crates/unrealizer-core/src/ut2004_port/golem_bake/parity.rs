@@ -44,6 +44,8 @@ fn allowed_deviation(agent: &str, aida: bool, name: &str, slot: &Slot) -> bool {
             let skaarj = agent.eq_ignore_ascii_case("SkaarjAnimsAgent.gem");
             match name {
                 "Vehicle_Driving" => true,
+                // Only stock's women have these. No Unreal II agent does.
+                "SlideB" | "SlideF" | "SlideL" | "SlideR" | "idle_taunt01" => true,
                 "AssSmack" | "PThrust" | "Specific_1" | "ThroatCut" => aida || !skaarj,
                 "Idle_Character01" | "Idle_Character02" | "gesture_cheer" => aida,
                 "Idle_Character03" => aida || merc || heavy || skaarj,
@@ -53,9 +55,7 @@ fn allowed_deviation(agent: &str, aida: bool, name: &str, slot: &Slot) -> bool {
                 "Gesture_Taunt01" => !aida && merc,
                 "Gesture_Taunt02" => !aida && (merc || heavy),
                 "Gesture_Taunt03" => !aida && skaarj,
-                "SlideB" | "SlideF" | "SlideL" | "SlideR" | "idle_chat" | "idle_taunt01" => {
-                    aida || merc
-                }
+                "idle_chat" => aida || merc,
                 "SwimB" | "SwimF" | "SwimL" | "SwimR" | "Swim_Tread" => story || merc,
                 "DeathL" => story || skaarj,
                 "Biggun_Burst" | "Crouch_Burst" | "Rifle_Burst" => story,

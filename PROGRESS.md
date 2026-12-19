@@ -6,9 +6,9 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
-## Unreal II Golem bake and runtime (2026-12-16, rounds 6 and 7 on 2026-12-19)
+## Unreal II Golem bake and runtime (2026-12-16, rounds 6 to 8 on 2026-12-19)
 
-**Status: gun grip, gun hold and borrowed moves fixed for four test characters. Waiting for the owner's visual review.** MarineMedium, Aida and SkaarjLight were filmed in the UT2004 test sandbox beside the round 3 port and stock Natron. MarineHeavy was filmed beside MarineMedium. Nothing is installed to Steam, pushed or merged. The other 33 characters haven't been rebaked.
+**Status: gun grip, gun hold and borrowed moves fixed for 27 characters. Waiting for the owner's visual review.** MarineMedium, Aida and SkaarjLight were filmed in the UT2004 test sandbox beside the round 3 port and stock Natron. MarineHeavy was filmed beside MarineMedium. Nothing is installed to Steam, pushed or merged. In round 8, 27 of the 36 characters were rebaked, passed the in-game probe and were filmed. Kai, Neban, Tosc and the six U2XMP classes keep their earlier ports. Unreal II's see-through visors and loose hair now draw see-through, and MercFemHeavy's head shows through her plasma dome. Light skins look nearly white on film; the cause isn't settled.
 
 - Guns hang from U2's `handpointR02` (Aida: `Bip01 R Hand`) and point where U2 aims them. The mesh is rescaled to the stock `MESH SCALE`.
 - MercFem clips are rebased onto Aida's own resting pose, so her two-handed aim no longer splays.

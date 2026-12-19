@@ -28,7 +28,7 @@ pub fn run(
         chains: chains.to_vec(),
         skeleton: skeleton.map(PathBuf::from),
     };
-    let fitted = fit_ragdoll(&src, &std::fs::read(psk)?, mesh_scale, name)?;
+    let fitted = fit_ragdoll(&src, &std::fs::read(psk)?, mesh_scale, name, None)?;
     // Add to (or replace in) an existing file: one `.ka` can hold a pack.
     let mut assets: Vec<ka::Elem> = match std::fs::read(output) {
         Ok(b) => ka::parse(&String::from_utf8_lossy(&b))

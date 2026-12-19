@@ -17,7 +17,7 @@ target/debug/unrealizer port-ut2004 "$U2/Aida/Aida.gem" --from unreal2 --name Ai
 target/debug/unrealizer port-ut2004 "$U2/SkaarjLight/SkaarjLight.gem" --from unreal2 --name SkaarjLight --golem-bake --golem-rules-uc --ut2004 "$UT" --compile -o target/compile/SkaarjLight
 ```
 
-Each port writes the four runtime sources, one mesh subclass, the character sources and the System records. `--compile` registers the runtime and character under `[Editor.EditorEngine]`, rebuilds the shared package including prior subclasses, then builds and verifies the character. Linux 3374 uses `System/UCC make -nohomedir`. Keep the entire source tree between builds. A precompiled runtime alone cannot preserve other characters' rules. The CLI replaces the shared sources on each run.
+Each port writes the four runtime sources, one mesh subclass, the character sources and the System records. `--compile` registers the runtime and character under `[Editor.EditorEngine]`, rebuilds the shared package including prior subclasses, then builds and verifies the character. Linux 3374 uses `System/UCC make -nohomedir`. Keep the entire source tree between builds. A precompiled runtime alone cannot preserve other characters' rules. The CLI replaces the shared sources on each run and rejects duplicate subclass names ignoring case. To rebuild the same character, remove its previous generated subclass from the disposable copy first.
 
 For manual builds omit `--compile`, merge the staged package directories and System records from `-o` into the build copy, and append `EditPackages=U2AnimRuntime` and each character's `EditPackages=<Name>` after XGame. Remove old generated binaries in the copy before running `ucc make -nohomedir` from System. UCC skips existing packages.
 
@@ -37,7 +37,7 @@ Without the mutator the character uses its normal baked UT slots. An unregistere
 
 ## Execution model
 
-`U2AnimMutator` spawns one always-relevant `U2AnimDirector` with dirty-only replication, no replicated movement and no custom RPCs or properties. A dedicated server supplies this marker and keeps native pawn animation for game logic. The standalone player, listen host and each simulated client including a demo viewer run the director's timer. Every 0.25 s it checks dynamic pawns, caches successful and failed mesh lookups and attaches one local driver with `RemoteRole=ROLE_None` per eligible pawn. Late joins, respawns and client-specific mesh choices use the same path. The driver uses fixed-size per-frame state. No pawn scans, string construction, dynamic array growth or object creation occur in its Tick.
+All `U2AnimMutator` instances share one always-relevant `U2AnimDirector` with dirty-only replication, no replicated movement and no custom RPCs or properties. A dedicated server supplies this marker and keeps native pawn animation for game logic. The standalone player, listen host and each simulated client including a demo viewer run the director's timer. Every 0.1 s it checks dynamic pawns and attaches one local driver with `RemoteRole=ROLE_None` per eligible pawn. Successful mesh lookups stay cached. Failed lookups retry after five seconds. Late joins, respawns and client-specific mesh choices use the same path. The driver uses fixed-size per-frame state. No pawn scans, string construction, dynamic array growth or object creation occur in its Tick.
 
 The driver leaves `bPhysicsAnimUpdate` on. In the exported UT2004 scripts, `Engine.Pawn` reserves 2 through 11 for physics animation. Native `UpdateMovementAnimation` dispatches ground, airborne and swimming updates. `XGame.xPawn` uses channel 0 for full-body state, wall dodges, double jumps and directional hits. Its `StartFiring` and `SetAnimAction` use channel 1. `StopFiring` changes FireState and `AnimEnd(1)` handles the idle transition. Disabling native updates would also change how the pawn handles jumps, landings and movement.
 
@@ -50,11 +50,13 @@ The driver leaves `bPhysicsAnimUpdate` on. In the exported UT2004 scripts, `Engi
 | 14–18 | Synchronized upper copies for Spine1, Spine2, neck and both clavicles. Three mask levels need five physical stages because each AnimBlendParams takes one subtree. Already masked clips use only 14. |
 | 19 | Directional Spine1 hit reaction. |
 
+In the 3374 export, `Engine.Pawn` replicates both `Health` and `HitFxTicker` reliably without an owner restriction. `FireState` is local. Simulated `xWeaponAttachment.ThirdPersonEffects` calls `StartFiring` or `StopFiring` from the replicated `FlashCount`. The driver checks native channel playback and uses the flash count at a proxy loop boundary to catch a missed stop. It restores channel 1 when the native idle resumes and the action layer clears.
+
 The driver reads channel transitions and restarts, `AnimAction`, physics, velocity, `HitFxTicker` and health. It never calls PlayFiring, PlayWeaponSwitch or AnimEnd, writes AnimAction, or sends action messages. Extra copies disable notifies to avoid duplicate footsteps. Recognized taunts, typing and unmapped upper actions yield ground control. Mods that use these same high stages or override the stock channel conventions need coordination.
 
-The default Armor look chain temporarily disables `bDoTorsoTwist`. Native 3374 `SetTwistLook` uses a root rotation and the same pitch/4 and negative twist/3 components on three direction controllers. This differs from Armor's four targets. The driver clears the old controls, uses local controller rotation or signed replicated ViewPitch, clamps pitch to ±14500 Unreal units and applies U2's forward-velocity correction to a 100 UU view ray. A local integration may assign `U2AnimDriver.HeadTarget` for independent gaze. Skaarj lateral runs clear the upper layer. Pelvis twist stays disabled because the GAL provides no angle.
+The default Armor look chain temporarily disables `bDoTorsoTwist`. Native 3374 `SetTwistLook` uses a root rotation and the same pitch/4 and negative twist/3 components on three direction controllers. This differs from Armor's four targets. The driver clears the old controls, uses local controller rotation or signed replicated ViewPitch, clamps pitch to ±14500 Unreal units and applies a horizontal forward-velocity correction to a 100 UU view ray. A local integration may assign `U2AnimDriver.HeadTarget` for independent gaze. Skaarj lateral runs clear the upper layer. Pelvis twist stays disabled because the GAL provides no angle.
 
-A driver exits on mesh or instance change, death, tear-off, driving, disabled physics animation or leaving walking/falling physics. It restores the prior twist flag and clears its own weights and controllers only on the original mesh instance. UT owns swimming, vehicles, death and ragdolls. No Karma impulse, hitbox, movement or damage code is installed.
+Swimming, climbing a ladder and flying pause the layers. The same driver resumes on walking or falling if the mesh, instance and species still match. A mesh, instance or species change, driving or disabled physics animation ends the binding. On live pawns the driver restores the prior twist flag and clears its own weights and controllers on the original mesh instance. Death, tear-off and ragdoll teardown leave the pose and twist flag untouched. No Karma impulse, hitbox, movement or damage code is installed.
 
 ## Headless binding check (Linux 3374)
 
@@ -66,7 +68,7 @@ SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ./UT2004 'DM-Rankin?Game=XGame.xDeat
 grep 'U2PROBE' Probe.log
 ```
 
-Expect the cache name and three `U2PROBE PASS` lines with matching rules, mesh and species, a playing channel-12 idle and the raw rifle burst. The probe checks all action, turn and idle clips. It switches the local pawn using UPL records and exits automatically. Run standalone because a dedicated server only provides the director marker. Exclude the test mutator from the pack.
+Expect the cache name and three `U2PROBE PASS` lines with matching rules, mesh and species, a playing channel-12 idle and the raw rifle burst. The probe checks all action, turn and idle clips, playback on channels 12–19, burst release back to the weapon hold, a repeated shot, stance changes during a burst or a turn, a taunt, director reuse, a deferred landing and pause/resume. It switches the local pawn using UPL records and exits automatically. Run standalone because a dedicated server only provides the director marker. Exclude the test mutator from the pack.
 
 ## Verification and limits
 

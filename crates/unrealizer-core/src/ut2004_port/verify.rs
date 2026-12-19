@@ -99,6 +99,9 @@ pub struct VerifyThresholds {
     /// Minimum barrel dot product vs stock for Biped-family weapon bones.
     pub weapon_barrel_warn_dot: f32,
     pub weapon_barrel_fail_dot: f32,
+    /// Weapon bone axis compared with stock. The `righthand` alias a Golem
+    /// bake is set up for points the barrel down bone -Z.
+    pub barrel_axis: [f32; 3],
     /// Allowed vehicle seat joint delta as fraction of height (0.06 / 0.12).
     pub vehicle_warn_frac: f32,
     pub vehicle_fail_frac: f32,
@@ -120,6 +123,7 @@ impl Default for VerifyThresholds {
             weapon_hand_fail_frac: 0.12,
             weapon_barrel_warn_dot: 0.90,
             weapon_barrel_fail_dot: 0.70,
+            barrel_axis: [1.0, 0.0, 0.0],
             vehicle_warn_frac: 0.06,
             vehicle_fail_frac: 0.12,
             foot_slide_warn_uu_s: 160.0,
@@ -683,8 +687,9 @@ fn check_weapon_grip(
     let barrel_dot = if same_family || has_ut_righthand {
         match (subj_weapon, stock_rig.bone_any(WEAPON_NAMES)) {
             (Some(sw), Some(rw)) => {
-                let sf = qrot(subject_rig.bone_rot_pawn(&sg, sw), [1.0, 0.0, 0.0]);
-                let rf = qrot(stock_rig.bone_rot_pawn(&rg, rw), [1.0, 0.0, 0.0]);
+                let axis = thresholds.barrel_axis;
+                let sf = qrot(subject_rig.bone_rot_pawn(&sg, sw), axis);
+                let rf = qrot(stock_rig.bone_rot_pawn(&rg, rw), axis);
                 Some(dot(sf, rf).clamp(-1.0, 1.0))
             }
             _ => None,

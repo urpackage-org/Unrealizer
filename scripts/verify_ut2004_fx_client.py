@@ -713,7 +713,7 @@ function PostBeginPlay()
     SetTimer(3.0, false);
 }
 
-function bool Stage(vector N, vector D)
+function bool Stage(vector N, vector D, bool bFlat)
 {
     local int i;
     local vector S, R, Cam, HL, HN;
@@ -727,6 +727,10 @@ function bool Stage(vector N, vector D)
         if (!FastTrace(S, N) || !FastTrace(S, Cam) || !FastTrace(S + D * 60, S) || !FastTrace(S - D * 60, S))
             return false;
         if (Trace(HL, HN, S - vect(0, 0, 120), S, false) == None || Abs((S.Z - HL.Z) - (N.Z - GroundZ(N))) > 10 || HN.Z < 0.97)
+            return false;
+        // Running on a slope or a bump reads as falling, so ask for level ground first.
+        if (bFlat && (HN.Z < 0.999 || Abs(GroundZ(S + D * 40) - HL.Z) > 1 || Abs(GroundZ(S - D * 40) - HL.Z) > 1
+            || Abs(GroundZ(S + R * 40) - HL.Z) > 1 || Abs(GroundZ(S - R * 40) - HL.Z) > 1))
             return false;
     }
     return true;
@@ -764,6 +768,7 @@ function Tick(float dt)
     local vector Dir, F, R;
     local rotator Rot;
     local float T, Speed;
+    local Actor Ground;
     if (Step < 2 || Cur >= Phases.Length)
         return;
     Ph = Phases[Cur];
@@ -839,7 +844,15 @@ function Tick(float dt)
             TurnLog(i, T, Rot);
         if (!bFree || Row[i].Physics == PHYS_Walking)
             if (VSize(Row[i].Location - Spot[i]) > 6 && Row[i].Physics == PHYS_Walking)
-                Row[i].SetLocation(Spot[i] + vect(0, 0, 1) * (Row[i].Location.Z - Spot[i].Z));
+            {
+                // A move forgets the floor, and a walker with no floor falls: the clip was then
+                // a string of small hops. Put the floor back too.
+                Ground = Row[i].Base;
+                // Back to the height it stood at; a crouch is shorter.
+                Row[i].SetLocation(Spot[i] + vect(0, 0, 1) * (Row[i].CollisionHeight - Row[i].Default.CollisionHeight));
+                if (Ground != None && Row[i].Physics == PHYS_Walking)
+                    Row[i].SetBase(Ground);
+            }
     }
 }
 
@@ -934,6 +947,17 @@ function Measure(int i, float dt, vector F, vector R, vector Vel)
     M[i].bHave = true;
 }
 
+// U2AnimRuntime draws over channel 0: legs on 12, whole-body move on 13, arms on 14.
+function string Layers(Pawn P)
+{
+    local name G, B, U;
+    local float Fr, Ra;
+    P.GetAnimParams(12, G, Fr, Ra);
+    P.GetAnimParams(13, B, Fr, Ra);
+    P.GetAnimParams(14, U, Fr, Ra);
+    return " legs=" $ G $ " body=" $ B $ " upper=" $ U;
+}
+
 function Sample(string Ph)
 {
     local int i;
@@ -952,7 +976,7 @@ function Sample(string Ph)
             $ " bob=" $ (M[i].BobHi - M[i].BobLo) $ " headside=" $ (M[i].HeadHi - M[i].HeadLo)
             $ " steps=" $ (M[i].Steps / FMax(T, 0.1)) $ " slide=" $ (M[i].Slide / FMax(M[i].SlideN, 1))
             $ " sroll=" $ (M[i].SRoll / FMax(M[i].N, 1)) $ " head=" $ int(M[i].HdF / FMax(M[i].N, 1)) $ "," $ int(M[i].HdR / FMax(M[i].N, 1)) $ "," $ int(M[i].HdZ / FMax(M[i].N, 1))
-            $ " speed=" $ int(VSize(Row[i].Velocity)) $ " phys=" $ Row[i].Physics);
+            $ " speed=" $ int(VSize(Row[i].Velocity)) $ " phys=" $ Row[i].Physics $ Layers(Row[i]));
         M[i] = Z;
     }
 }
@@ -991,7 +1015,7 @@ function Timer()
     local int i, j, y;
     local NavigationPoint N;
     local rotator Try;
-    local bool bFound;
+    local bool bFound, bLevel;
     local Actor Gun;
 
     if (Step == 0)
@@ -1004,17 +1028,19 @@ function Timer()
         }
         PC.bCollideWorld = false;
         PC.SetCollision(false, false, false);
-        for (N = Level.NavigationPointList; N != None && !bFound; N = N.NextNavigationPoint)
-            for (y = 0; y < 65536 && !bFound && N.IsA('PathNode'); y += 8192)
-            {
-                Try.Yaw = y;
-                if (Stage(N.Location, vector(Try)))
+        for (j = 0; j < 2 && !bFound; j++)
+            for (N = Level.NavigationPointList; N != None && !bFound; N = N.NextNavigationPoint)
+                for (y = 0; y < 65536 && !bFound && N.IsA('PathNode'); y += 8192)
                 {
-                    bFound = true;
-                    Mid = N.Location;
-                    Fwd = vector(Try);
+                    Try.Yaw = y;
+                    if (Stage(N.Location, vector(Try), j == 0))
+                    {
+                        bFound = true;
+                        bLevel = j == 0;
+                        Mid = N.Location;
+                        Fwd = vector(Try);
+                    }
                 }
-            }
         if (!bFound)
         {
             Log("[UFX] NOSPACE");
@@ -1023,7 +1049,7 @@ function Timer()
             return;
         }
         Rt = vect(0, 0, 1) cross Fwd;
-        Log("[UFX] STAGE mid=" $ Mid);
+        Log("[UFX] STAGE mid=" $ Mid $ " level=" $ bLevel);
         PC.SetLocation(Mid + Fwd * 330 + vect(0, 0, 10));
         PC.SetRotation(rotator(-Fwd));
         PC.ClientSetRotation(rotator(-Fwd));

@@ -131,13 +131,33 @@ fn branch<'a>(b: &'a Baker<'_>, seq: &str, s: &'a Slot) -> &'a str {
 }
 
 impl Rules {
-    pub fn personality(b: &Baker<'_>) -> Self {
+    pub fn personality(b: &Baker<'_>) -> Result<Self> {
         let mut rules = Self {
             schema_version: 1,
             // Engine.u Pawn class default, inherited by the supported bipeds.
             min_is_turning_rate: 1000.,
             ..Default::default()
         };
+        rules.add_idles(b);
+        rules.add_actions(b)?;
+        rules.look(b, "P_HeadTrack");
+        Ok(rules)
+    }
+
+    /// Replace a story character's unarmed idles with their donor's stances.
+    pub fn use_armed_idles(&mut self, donor: &Baker<'_>) {
+        self.actions.retain(|a| {
+            !donor
+                .clips
+                .get(&a.sequence)
+                .is_some_and(|c| c.1.agent == donor.agent)
+        });
+        self.idle_pool.clear();
+        self.add_idles(donor);
+    }
+
+    fn add_idles(&mut self, b: &Baker<'_>) {
+        let rules = self;
         let story = standing(b) == "A_Still";
         let still = if story { "A_Still" } else { "A_S_Still" };
         if let Some(args) = b.directives(still, "keepchance").next() {
@@ -182,16 +202,17 @@ impl Rules {
                 }
             }
         }
-        rules.add_actions(b);
-        rules.look(b, "P_HeadTrack");
-        rules
     }
 
-    fn add_actions(&mut self, b: &Baker<'_>) {
+    fn add_actions(&mut self, b: &Baker<'_>) -> Result<()> {
         for (seq, (clip, s)) in &b.clips {
             if s.deviation || self.actions.iter().any(|a| a.sequence == *seq) {
                 continue;
             }
+            let suffix = seq
+                .chars()
+                .next_back()
+                .ok_or_else(|| ParseError::EmptyAsset("empty Golem sequence name".into()))?;
             let action = branch(b, seq, s);
             let fire = s.agent_action.ends_with("_Fire") || s.agent_action.ends_with("_FireRapid");
             let ambient = s.agent_action.starts_with("U_N_") && s.agent_action.contains("Ambient");
@@ -214,7 +235,7 @@ impl Rules {
                 blend_out_s: b.timing(action, "blendout", 0.),
             });
             let raw = if s.agent_action == "Event_A_Dodge" && s.envelope.is_some() {
-                format!("U2_Dodge{}", seq.chars().last().unwrap())
+                format!("U2_Dodge{suffix}")
             } else {
                 format!("U2_{seq}")
             };
@@ -249,7 +270,7 @@ impl Rules {
                 sync_anim_all: synced,
                 fps: clip.rate,
                 duration_s: s.duration_s,
-                looping: s.playback[0].looping,
+                looping: s.first_playback()?.looping,
             });
             for n in &clip.notifies {
                 if n.function.starts_with("PlayFootStep") {
@@ -260,15 +281,16 @@ impl Rules {
                 }
             }
         }
+        Ok(())
     }
 
-    pub fn finish(mut self, b: &Baker<'_>) -> Self {
+    pub fn finish(mut self, b: &Baker<'_>) -> Result<Self> {
         self.fire_blend_s = b
             .clips
             .get("Rifle_Aimed")
             .and_then(|(_, s)| s.envelope)
             .map_or(0.07538, |e| e.blend_in_s);
-        self.add_actions(b);
+        self.add_actions(b)?;
         self.look(b, "P_WeaponAim");
         // Synthesized hits have no measured GAL action.
         self.hits = b
@@ -283,8 +305,7 @@ impl Rules {
             for degrees in [0, 45, 90, 135] {
                 self.turns.push(json!({
                     "min_deg": degrees, "min_rot_units": degrees*8192/45,
-                    "left_seq": "TurnL", "right_seq": "TurnR",
-                    "crouch_left_seq": "Crouch_TurnL", "crouch_right_seq": "Crouch_TurnR"
+                    "left_seq": "TurnL", "right_seq": "TurnR"
                 }));
             }
         }
@@ -317,7 +338,7 @@ impl Rules {
                 }
             }
         }
-        self
+        Ok(self)
     }
 
     fn look(&mut self, b: &Baker<'_>, script: &str) {
@@ -395,6 +416,11 @@ impl Rules {
     }
 
     pub fn unrealscript(&self, name: &str, mesh: &str, species: &str) -> Result<String> {
+        if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+            return Err(ParseError::Unsupported(format!(
+                "invalid Golem mesh short name {name:?}"
+            )));
+        }
         if ![mesh, species].iter().all(|s| {
             s.bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"_.".contains(&c))
@@ -444,18 +470,11 @@ impl Rules {
             )
             .unwrap();
         }
-        let mut index = 0;
-        for (prefix, crouched) in [("", "False"), ("Crouch_", "True")] {
-            let (Some(l), Some(r)) = (
-                self.action(&format!("{prefix}TurnL")),
-                self.action(&format!("{prefix}TurnR")),
-            ) else {
-                continue;
-            };
-            for turn in &self.turns {
-                writeln!(out, "    Turns({index})=(MinDegrees={},LeftClip={},RightClip={},bCrouched={crouched},BlendIn={},Hold={},BlendOut={run})",
+        // A_D_Still has no turning branch, so there are no crouched rows.
+        if let (Some(l), Some(r)) = (self.action("TurnL"), self.action("TurnR")) {
+            for (index, turn) in self.turns.iter().enumerate() {
+                writeln!(out, "    Turns({index})=(MinDegrees={},LeftClip={},RightClip={},BlendIn={},Hold={},BlendOut={run})",
                     turn["min_deg"], l.runtime_sequence, r.runtime_sequence, l.timing.blend_in_s, l.timing.hold_s).unwrap();
-                index += 1;
             }
         }
         self.write_actions(&mut out, run);
@@ -549,14 +568,38 @@ impl Rules {
             .unwrap();
             index += 1;
         }
-        for (weapon, field) in [("LG", "RifleRun"), ("SH", "BiggunRun")] {
-            if let Some(a) = self.action(&format!("U2_{weapon}_AmbientRun")) {
-                writeln!(
+        // U2Weapon.PawnAgentEvent sends AmbientAlert for every real player.
+        let mut index = 0;
+        for (weapon, family) in [("LG", "Idle_Rifle"), ("SH", "Idle_Biggun")] {
+            for (stance, state) in [
+                ("Stand", "AmbientAlert"),
+                ("Walk", "AmbientAlert"),
+                ("Run", "AmbientAlertRun"),
+                ("Crouch", "AmbientAlert"),
+                ("CrouchWalk", "DuckWalk"),
+            ] {
+                let a = self.action(&format!("U2_{weapon}_{state}")).or_else(|| {
+                    // Skaarj has one crouched hold and no shoulder set.
+                    (stance == "Crouch")
+                        .then(|| self.action("U2_LG_DuckAmbient"))
+                        .flatten()
+                });
+                let Some(a) = a else { continue };
+                // Its U_N_Default clears AnimUpper while ducked.
+                if stance.starts_with("Crouch") && a.agent.contains("HeavyArmor") {
+                    continue;
+                }
+                write!(
                     out,
-                    "    {field}=(Clip={},BlendIn={})",
+                    "    Holds({index})=(WeaponIdle={family},Stance={stance},Clip={},BlendIn={}",
                     a.sequence, a.timing.blend_in_s
                 )
                 .unwrap();
+                if a.sync_anim_all {
+                    out.push_str(",bSyncAnimAll=True");
+                }
+                out.push_str(")\n");
+                index += 1;
             }
         }
     }

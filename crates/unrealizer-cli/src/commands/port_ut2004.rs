@@ -190,6 +190,9 @@ pub fn run(
     // --compile redirects package sources to the install. Keep per-character
     // bake reports in the requested output directory in both modes.
     if golem_bake {
+        if golem_rules_uc {
+            check_rules_collision(stage_root, &result.files)?;
+        }
         write_bake_report(
             output,
             ut2004_root.as_deref(),
@@ -689,6 +692,31 @@ fn resolve_stage_root<'a>(
     }
 }
 
+// Unreal class names are case-insensitive even on case-sensitive build hosts.
+// Check before writing sidecars or replacing any shared package sources.
+fn check_rules_collision(root: &Path, files: &HashMap<PathBuf, Vec<u8>>) -> anyhow::Result<()> {
+    let classes = Path::new("U2AnimRuntime/Classes");
+    let dir = root.join(classes);
+    if !dir.try_exists()? {
+        return Ok(());
+    }
+    let generated = files
+        .keys()
+        .filter(|p| p.parent() == Some(classes))
+        .filter_map(|p| p.file_name())
+        .find(|n| n.to_string_lossy().starts_with("U2AnimRules_"))
+        .context("missing generated Golem rules class")?;
+    for entry in std::fs::read_dir(dir)? {
+        if entry?.file_name().eq_ignore_ascii_case(generated) {
+            anyhow::bail!(
+                "duplicate Golem rules class {}",
+                generated.to_string_lossy()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn write_bake_report(
     output: &Path,
     install: Option<&Path>,
@@ -1054,6 +1082,68 @@ fn resolve_ut2004_install_optional(explicit: Option<&Path>) -> anyhow::Result<Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_rules_are_rejected_case_insensitively() {
+        let tmp = std::env::temp_dir().join(format!("rules-{}", std::process::id()));
+        let dir = tmp.join("U2AnimRuntime/Classes");
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = HashMap::from([(
+            PathBuf::from("U2AnimRuntime/Classes/U2AnimRules_Demo.uc"),
+            vec![],
+        )]);
+        std::fs::write(dir.join("U2AnimRules_Other.uc"), []).unwrap();
+        check_rules_collision(&tmp, &files).unwrap();
+        std::fs::write(dir.join("u2animrules_DEMO.uc"), []).unwrap();
+        assert!(check_rules_collision(&tmp, &files).is_err());
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn flag_off_marine_port_hashes_if_installed() {
+        use sha2::{Digest, Sha256};
+        let Some(home) = std::env::home_dir() else {
+            return;
+        };
+        let Some(root) = default_steam_roots(&home)
+            .into_iter()
+            .map(|p| p.join("steamapps/common"))
+            .find(|p| {
+                p.join(
+                    "Unreal II The Awakening/Meshes/Characters/MarineMedium/MarineMediumBody.gem",
+                )
+                .is_file()
+                    && p.join("Unreal Tournament 2004/Animations/HumanMaleA.ukx")
+                        .is_file()
+            })
+        else {
+            return;
+        };
+        let source = root
+            .join("Unreal II The Awakening/Meshes/Characters/MarineMedium/MarineMediumBody.gem");
+        let mut opts = PortOptions::new("MarineMedium");
+        opts.ut2004_root = Some(root.join("Unreal Tournament 2004"));
+        opts.team_search_paths = team_search_paths(&source, &[]);
+        let bundle = load_unreal2_source(&source, None, &[]).unwrap();
+        let output = port_bundle_to_ut2004(bundle, &opts).unwrap();
+        assert_eq!(output.files.len(), 7);
+        for (ext, expected) in [
+            (
+                "psa",
+                "29a00e59eff98cba419030ee607f072d27594787e4150255dedca1c1fe13d310",
+            ),
+            (
+                "psk",
+                "5c823065d700532ded87370dc53c44178a92e94554fcc56e57ccded6a027787e",
+            ),
+        ] {
+            let path = PathBuf::from(format!("MarineMedium/Models/MarineMedium.{ext}"));
+            assert_eq!(
+                format!("{:x}", Sha256::digest(&output.files[&path])),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn compile_keeps_named_bake_reports_out_of_install() {

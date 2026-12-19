@@ -23,9 +23,8 @@ fn check_runtime(output: &PortOutput) -> &str {
     assert!(uc.starts_with(&format!("class {class} extends U2AnimRules;\n\ndefaultproperties\n{{\n    MeshPath=\"{name}.{name}Mesh\"\n")));
     assert!(!uc.contains("schema_version") && !uc.contains("runtime_sequence"));
     assert!(uc.contains("TurnRateThreshold=5.493164\n    MoveThreshold=5\n    LandSpeed=100"));
-    assert!(uc.contains(
-        "Turns(7)=(MinDegrees=135,LeftClip=Crouch_TurnL,RightClip=Crouch_TurnR,bCrouched=True"
-    ));
+    assert!(uc.contains("Turns(3)=(MinDegrees=135,LeftClip=TurnL,RightClip=TurnR,BlendIn="));
+    assert_eq!(uc.matches("    Turns(").count(), 4);
     assert!(uc.contains("Upper=(Spine1=\"Bip01 Spine1\",Spine2=\"Bip01 Spine2\",Neck=\"Bip01 Neck\",LeftClavicle=\"Bip01 L Clavicle\",RightClavicle=\"Bip01 R Clavicle\")"));
     let mut slots = std::collections::HashSet::new();
     for (i, line) in uc
@@ -81,15 +80,76 @@ fn check_yaw(source: &Path, options: &PortOptions, baked: &PortOutput) {
     }
 }
 
+/// UT2004's assault rifle: both hands stay within `tolerance` UU of its grip
+/// and foregrip, and the barrel points ahead, on every frame of the clip.
+fn check_hands_on_rifle(ch: &unrealizer_core::ir::IrCharacter, clip: &str, tolerance: f32) {
+    use unrealizer_core::ut2004_port::pose::{add, len, qrot, scale, sub};
+    let rig = unrealizer_core::ut2004_port::Rig::new(&ch.mesh);
+    let seq = ch.animations.iter().find(|a| a.name == clip).unwrap();
+    let bone = |name: &str| rig.bone(name).unwrap();
+    let socket = bone("ut_righthand");
+    for frame in 0..seq.num_frames {
+        let pose = rig.globals_at(Some(seq), frame as f32);
+        let at = |name: &str| rig.bone_pawn(&pose, bone(name));
+        let turn = rig.bone_rot_pawn(&pose, socket);
+        let axes = [[0., 0., -1.], [-1., 0., 0.], [0., 1., 0.]].map(|axis| qrot(turn, axis));
+        // RelativeLocation (20,-5,0) times MESH SCALE, then the marker at
+        // the weapon's 0.3 draw scale.
+        let marker = |point: [f32; 3]| {
+            let size = rig.to_pawn.scale[0];
+            (0..3).fold(rig.bone_pawn(&pose, socket), |sum, k| {
+                let along = [20., -5., 0.][k] * size + 0.3 * point[k];
+                add(sum, scale(axes[k], along))
+            })
+        };
+        // Story bodies have two joints a finger.
+        let tip = |finger: &str| {
+            let name = format!("Bip01 R Finger{finger}");
+            let last = format!("{name}2");
+            at(if rig.bone(&last).is_some() {
+                last
+            } else {
+                format!("{name}1")
+            }
+            .as_str())
+        };
+        let pinch = scale(add(tip("0"), tip("2")), 0.5);
+        let right = len(sub(marker([-18., 0., -3.]), pinch));
+        let left = len(sub(marker([36., 0., -6.4]), at("Bip01 L Finger21")));
+        assert!(
+            right <= tolerance && left <= tolerance && axes[0][0] > 0.85,
+            "{clip} frame {frame}: right {right} left {left} barrel {:?}",
+            axes[0]
+        );
+    }
+}
+
 fn check_parity(report: &serde_json::Value) {
     assert_eq!(report["parity_passed"], true);
-    for (name, slot) in report["slots"].as_object().unwrap() {
+    let slots = report["slots"].as_object().unwrap();
+    let skipped = slots.values().filter(|s| s["deviation"] == true).count();
+    assert_eq!(report["deviation_skipped"], skipped);
+    assert_eq!(report["measured_slots"], slots.len() - skipped);
+    assert!(slots.len() > skipped);
+    for (name, slot) in slots {
         let p = &slot["parity"];
         if slot["deviation"] == true {
             assert!(p.is_null(), "{name}");
+            assert!(!slot["reason"].as_str().unwrap().is_empty());
             continue;
         }
         assert_eq!(p["passed"], true, "{name}: {p}");
+        assert_eq!(p["reference_frames"], p["frames"]);
+        assert_eq!(p["duration_tolerance_frames"], 0.5);
+        assert_eq!(p["position_tolerance_uu"], 0.001);
+        assert_eq!(
+            p["rotation_tolerance_deg"],
+            if slot["envelope"].is_null() {
+                0.01
+            } else {
+                0.5
+            }
+        );
         assert_eq!(p["effective_fps"], slot["rate"]);
         assert_eq!(p["duration_s"], slot["duration_s"]);
         for unit in ["position_error_uu", "rotation_error_deg"] {
@@ -252,7 +312,23 @@ fn marine_medium_agent_bake_if_installed() {
     assert!(uc.contains("PitchSpeed=8,YawSpeed=6,PitchAxis=(X=0,Y=0,Z=1),YawAxis=(X=0,Y=-1,Z=0),bHead=True,bEye=False,BlendIn=0.1)"));
     assert!(uc.contains("LookCount=4"));
     assert!(uc.contains("Slot=RunF,Clip=RunF,BlendIn=0.2,Hold=0,BlendOut=0.2,bSyncAnimAll=True"));
-    assert!(uc.contains("RifleRun=(Clip=U2_LG_AmbientRun,BlendIn=0.5)"));
+    for row in [
+        "Holds(0)=(WeaponIdle=Idle_Rifle,Stance=Stand,Clip=U2_LG_AmbientAlert,BlendIn=0.5)",
+        "Holds(1)=(WeaponIdle=Idle_Rifle,Stance=Walk,Clip=U2_LG_AmbientAlert,BlendIn=0.5)",
+        "Stance=Run,Clip=U2_LG_AmbientAlertRun,BlendIn=0.5,bSyncAnimAll=True)",
+        "Holds(4)=(WeaponIdle=Idle_Rifle,Stance=CrouchWalk,Clip=U2_LG_DuckWalk,BlendIn=0.5)",
+    ] {
+        assert!(uc.contains(row), "{row}");
+    }
+    assert_eq!(uc.matches("    Holds(").count(), 10);
+    // The large-weapon branch, which steps left both ways.
+    for slot in ["TurnL", "TurnR"] {
+        assert_eq!(report["slots"][slot]["agent_action"], "A_S_TurnLeftLarge");
+    }
+    assert_eq!(
+        report["slots"]["Crouch_TurnL"]["source_clip"],
+        report["slots"]["Crouch"]["source_clip"]
+    );
     let run = &report["slots"]["RunF"];
     assert_eq!(run["source_clip"], "RunFrwd02_SS");
     assert_eq!(run["agent_action"], "A_S_RunFrwd");
@@ -264,7 +340,6 @@ fn marine_medium_agent_bake_if_installed() {
     assert!((run["rate"].as_f64().unwrap() - 18.69).abs() < 0.001);
     assert_eq!(run["deviation"], false);
     assert_eq!(report["slots"]["HitF"]["deviation"], true);
-    assert_eq!(report["slots"]["TurnR"]["reversed"], true);
     assert!(report["reparent"]["max_world_delta_uu"].as_f64().unwrap() < 1e-4);
     assert!(report["reparent"]["max_world_delta_deg"].as_f64().unwrap() < 0.01);
     let psa = std::fs::read(tmp.join("MarineMedium/Models/MarineMedium.psa")).unwrap();
@@ -278,7 +353,17 @@ fn marine_medium_agent_bake_if_installed() {
     assert!(script.contains("SEQ=RunF TIME=0.7500 FUNCTION=PlayFootStepRight"));
     let ch = &output.character;
     let original = load_unreal2_source(&source, None, &[]).unwrap();
-    assert_eq!(ch.mesh.vertices, original.closure.character.mesh.vertices);
+    // The mesh is resized so it ends up at the stock character's MESH SCALE.
+    let k = report["mesh_rescale"].as_f64().unwrap() as f32;
+    let source_vertices = &original.closure.character.mesh.vertices;
+    assert_eq!(ch.mesh.vertices.len(), source_vertices.len());
+    for (a, b) in ch.mesh.vertices.iter().zip(source_vertices) {
+        assert_eq!((a.normal, a.uv), (b.normal, b.uv));
+        assert_eq!(a.influences, b.influences);
+        for (x, y) in a.position.iter().zip(b.position) {
+            assert!((x - y * k).abs() < 1e-4, "{x} {y} {k}");
+        }
+    }
     let original_bones = &original.closure.character.skeleton.bones;
     assert!(ch
         .skeleton
@@ -303,7 +388,7 @@ fn marine_medium_agent_bake_if_installed() {
     let socket = &ch.skeleton.bones[ch.skeleton.bone_index("ut_righthand").unwrap()];
     assert_eq!(
         ch.skeleton.bones[socket.parent as usize].name,
-        "Bip01 R Hand"
+        "handpointR02"
     );
     let distance = unrealizer_core::ut2004_port::pose::len(socket.bind_translation);
     assert!((0.1..=14.).contains(&distance));
@@ -313,6 +398,7 @@ fn marine_medium_agent_bake_if_installed() {
             .count(),
         1
     );
+    check_hands_on_rifle(ch, "Idle_Rifle", 1.);
     let pelvis = ch.skeleton.bone_index("Bip01 Pelvis").unwrap();
     for side in ["L", "R"] {
         let thigh = ch
@@ -371,16 +457,13 @@ fn aida_with_merc_fem_donor_preserves_personality_if_installed() {
     let report: serde_json::Value =
         serde_json::from_slice(&output.files[Path::new("Aida.bake_report.json")]).unwrap();
     check_parity(&report);
-    for name in [
-        "Idle_Rifle",
-        "Idle_Rest",
-        "gesture_point",
-        "Gesture_Taunt01",
-        "U2_Idle2",
-    ] {
+    for name in ["Idle_Rest", "gesture_point", "Gesture_Taunt01", "U2_Idle2"] {
         assert_eq!(report["slots"][name]["agent"], "Aida.gem", "{name}");
     }
+    // Her own idle is unarmed, so the gun idles come from the donor.
     for name in [
+        "Idle_Rifle",
+        "Idle_Biggun",
         "RunF",
         "WalkL",
         "DodgeL",
@@ -398,8 +481,10 @@ fn aida_with_merc_fem_donor_preserves_personality_if_installed() {
     let rules: serde_json::Value =
         serde_json::from_slice(&output.files[Path::new("Aida.anim_rules.json")]).unwrap();
     let uc = check_runtime(&output);
-    assert!(uc.contains("IdleMin=3\n    IdleMax=5\n    IdleBlendIn=0.5"));
-    assert!(uc.contains("Idles(0)=(WeaponIdle=None,Clip=Idle_Rest,Weight=3)"));
+    assert!(uc.contains("IdleMin=3\n    IdleMax=5\n    IdleBlendIn=0.2"));
+    assert!(uc.contains("Idles(0)=(WeaponIdle=Idle_Rifle,Clip=Idle_Rifle,Weight=1)"));
+    assert!(uc.contains("Idles(1)=(WeaponIdle=Idle_Biggun,Clip=Idle_Biggun,Weight=1)"));
+    assert!(!uc.contains("WeaponIdle=None"));
     assert!(uc.contains("Slot=DodgeL,Clip=DodgeL,BlendIn=0.3,Hold=0.7,BlendOut=0)"));
     assert!(uc.contains("Slot=WallDodgeL,Clip=WallDodgeL,BlendIn=0.3,Hold=0.7,BlendOut=0)"));
     assert!(uc.contains(
@@ -409,7 +494,16 @@ fn aida_with_merc_fem_donor_preserves_personality_if_installed() {
     assert_eq!(uc.matches("bEye=True").count(), 2);
     assert!(uc.contains("LookCount=6"));
     assert_eq!(rules["idle_min_s"], 3.);
-    assert_eq!(rules["idle_pool"][0]["weight"], 3);
+    assert_eq!(rules["idle_pool"].as_array().unwrap().len(), 2);
+    for clip in [
+        "Idle_Rifle",
+        "Idle_Biggun",
+        "Rifle_Aimed",
+        "WalkF",
+        "Crouch",
+    ] {
+        check_hands_on_rifle(&output.character, clip, 4.);
+    }
     assert!(output
         .summary
         .attach_tags

@@ -6,12 +6,22 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
-## Unreal II Golem bake and runtime data (2026-12-16)
+## Unreal II Golem bake and runtime (2026-12-16, round 6 on 2026-12-19)
 
-**Status: OPEN, 1:1 parity NOT achieved (owner review 2026-12-16 17:28).** In live UT2004 films (round 5), the bake plus U2AnimRuntime characters still don't look like original Unreal II. The gun hangs one-handed at the hip while the arms hold U2's two-hand rifle pose. Skaarj leg twist is off. Runtime blends haven't been checked visually. The serialized-PSA parity numbers below only prove the bake copied the clips. They don't prove on-screen parity, and a Claude review found the gate can pass vacuously. Unapplied Codex results: review fixes `al-cx-1797470507-0538633d` and U2 weapon-attach research `al-cx-1797470770-9d915bda`. Resume plan: the pack's `docs/handoffs/2026-12-16.md`.
+**Status: gun grip, gun hold and borrowed moves fixed for three test characters. Waiting for the owner's visual review.** MarineMedium, Aida and SkaarjLight were filmed in the UT2004 test sandbox beside the round 3 port and stock Natron. Nothing is installed to Steam, pushed or merged. The other 34 characters haven't been rebaked.
 
-- [Golem bake](docs/ut2004-porting.md#opt-in-to-golem-agent-timing) reads the exported PSA back against the agent-driven source. MarineMedium, SkaarjLight and Aida with MercFem passed 298 measured slots. All seven ordinary MarineMedium output files matched the flag-off baseline.
-- The [runtime build](runtime/U2AnimRuntime/README.md) emits one mesh subclass per port. Linux 3374 UCC built all three character packages and the shared mutator. The headless DM-Rankin test verified cache discovery, driver binding, idles and rifle bursts. Skaarj lateral runs clear the upper channel. Leg twist and visual parity remain unverified.
+- Guns hang from U2's `handpointR02` (Aida: `Bip01 R Hand`) and point where U2 aims them. The mesh is rescaled to the stock `MESH SCALE`.
+- MercFem clips are rebased onto Aida's own resting pose, so her two-handed aim no longer splays.
+- The runtime plays U2's arm hold over standing, walking, turning, running, jumping and crouch walking. Turns use the large-weapon clips. Skaarj clips carry the gun themselves.
+- The walk test no longer drops characters on every step. Round 3 to 5 walk films are unreliable.
+- [Round 6 findings](docs/findings.md#golem-round-6-gun-grip-borrowed-clips-and-the-walk-test-2026-12-19) give the U2 rules and measurements.
+
+Still open:
+
+- Feet slide because UT2004 pawns run at 440 and U2's clips are authored for about 214. Speeding up the clips would fix the feet and change U2's timing.
+- The port report still fails `weapons` on all three because the right hand differs from the stock pose, and `vehicles` on Aida and SkaarjLight. A few U2 loops have a visible seam in the source clips.
+- HeavyArmor has its own hold rules and isn't covered. Skaarj leg twist is off because the source gives no yaw value. Network play and Windows 3369 are untested.
+- [Golem bake](docs/ut2004-porting.md#opt-in-to-golem-agent-timing) and [runtime build](runtime/U2AnimRuntime/README.md) describe usage.
 
 ## Animation 1:1 Parity Across UE1–UE5 & `v0.3.32` Release (2026-12-16)
 

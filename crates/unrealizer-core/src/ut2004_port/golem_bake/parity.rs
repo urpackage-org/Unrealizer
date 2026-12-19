@@ -20,6 +20,61 @@ pub(super) struct Playback {
     pub child_script: bool,
 }
 
+impl Slot {
+    pub(super) fn first_playback(&self) -> Result<&Playback> {
+        self.playback.first().ok_or_else(|| {
+            ParseError::EmptyAsset(format!("missing playback for {}", self.agent_action))
+        })
+    }
+}
+
+// Stock fallback is intentional only for these gaps in the supported agents.
+// In particular, a missing locomotion or fire action must not pass as a hit.
+fn allowed_deviation(agent: &str, aida: bool, name: &str, slot: &Slot) -> bool {
+    if !slot.playback.is_empty() {
+        return false;
+    }
+    match slot.agent_action.as_str() {
+        "U2_HitRagdoll" => matches!(name, "HitF" | "HitB" | "HitL" | "HitR" | "Hit_Head"),
+        "stock" => {
+            // Aida keeps her own character idles and gestures even with a donor.
+            let story = agent.eq_ignore_ascii_case("Aida.gem");
+            let merc = agent.eq_ignore_ascii_case("MercFemAnimsAgent.gem");
+            let heavy = agent.eq_ignore_ascii_case("HeavyArmorAnimsAgent.gem");
+            let skaarj = agent.eq_ignore_ascii_case("SkaarjAnimsAgent.gem");
+            match name {
+                "Vehicle_Driving" => true,
+                "AssSmack" | "PThrust" | "Specific_1" | "ThroatCut" => aida || !skaarj,
+                "Idle_Character01" | "Idle_Character02" | "gesture_cheer" => aida,
+                "Idle_Character03" => aida || merc || heavy || skaarj,
+                "gesture_beckon" => aida || heavy || skaarj,
+                "gesture_halt" => aida || heavy,
+                "gesture_point" => !aida && (heavy || skaarj),
+                "Gesture_Taunt01" => !aida && merc,
+                "Gesture_Taunt02" => !aida && (merc || heavy),
+                "Gesture_Taunt03" => !aida && skaarj,
+                "SlideB" | "SlideF" | "SlideL" | "SlideR" | "idle_chat" | "idle_taunt01" => {
+                    aida || merc
+                }
+                "SwimB" | "SwimF" | "SwimL" | "SwimR" | "Swim_Tread" => story || merc,
+                "DeathL" => story || skaarj,
+                "Biggun_Burst" | "Crouch_Burst" | "Rifle_Burst" => story || heavy,
+                "Biggun_Aimed" | "CrouchB" | "CrouchF" | "CrouchL" | "CrouchR" | "Crouch_Aimed"
+                | "DeathB" | "DeathF" | "DeathR" | "DodgeB" | "DodgeF" | "DodgeL" | "DodgeR"
+                | "DoubleJumpB" | "DoubleJumpF" | "DoubleJumpL" | "DoubleJumpR" | "JumpB_Land"
+                | "JumpB_Mid" | "JumpB_Takeoff" | "JumpF_Land" | "JumpF_Mid" | "JumpF_Takeoff"
+                | "JumpL_Land" | "JumpL_Mid" | "JumpL_Takeoff" | "JumpR_Land" | "JumpR_Mid"
+                | "JumpR_Takeoff" | "Jump_Land" | "Jump_Mid" | "Jump_Takeoff" | "Rifle_Aimed"
+                | "WallDodgeB" | "WallDodgeF" | "WallDodgeL" | "WallDodgeR" | "Weapon_Switch" => {
+                    story
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 impl Playback {
     fn fps(&self) -> f32 {
         self.script_fps * self.gal_rate * self.multiplier
@@ -50,35 +105,42 @@ impl Playback {
         count / self.fps().abs()
     }
 
-    fn pose(&self, rig: &Rig<'_>, seq: &IrAnimSequence, seconds: f32) -> Pose {
+    fn pose(&self, rig: &Rig<'_>, seq: &IrAnimSequence, seconds: f32) -> Result<Pose> {
         let mut f = self.start_frame + seconds * self.fps();
         if (f - f.round()).abs() < 1e-4 {
             f = f.round();
         }
         if self.looping {
             let n = self.period(seq);
+            if n < 1. {
+                return Err(ParseError::EmptyAsset(format!("empty loop {}", seq.name)));
+            }
             f = f.rem_euclid(n);
             if f > n - 1. {
                 let a = rig.locals_at(seq, n - 1.);
                 let b = rig.locals_at(seq, 0.);
-                return a
+                return Ok(a
                     .into_iter()
                     .zip(b)
                     .map(|(a, b)| mix(a, b, f - (n - 1.)))
-                    .collect();
+                    .collect());
             }
         }
-        rig.locals_at(seq, f)
+        Ok(rig.locals_at(seq, f))
     }
 }
 
-#[derive(Clone, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub(super) struct Measurement {
     frames: i32,
     joints: usize,
     effective_fps: f32,
     duration_s: f32,
     reference_duration_s: f32,
+    reference_frames: i32,
+    position_tolerance_uu: f32,
+    rotation_tolerance_deg: f32,
+    duration_tolerance_frames: f32,
     max_position_error_uu: f32,
     mean_position_error_uu: f64,
     max_rotation_error_deg: f32,
@@ -87,6 +149,7 @@ pub(super) struct Measurement {
 }
 
 pub(super) struct Reference {
+    agent: String,
     mesh: IrSkeletalMesh,
     source: BTreeMap<String, IrAnimSequence>,
     mask: Vec<f32>,
@@ -116,29 +179,65 @@ impl Reference {
                 name: "Bip01 Spine1".into(),
             })?;
         Ok(Self {
+            agent: b.agent.into(),
             mesh,
             source,
             mask: b.upper_mask(spine),
         })
     }
 
-    fn duration(&self, slot: &Slot) -> f32 {
+    /// Follow the scale the port baked into its geometry.
+    pub fn rescale(&mut self, k: f32) {
+        rescale_bones(&mut self.mesh.skeleton, self.source.values_mut(), k);
+    }
+
+    fn sequence(&self, p: &Playback) -> Result<&IrAnimSequence> {
+        let seq = self
+            .source
+            .get(&p.bone_frames)
+            .ok_or_else(|| ParseError::MissingExport {
+                name: p.bone_frames.clone(),
+            })?;
+        if seq.num_frames <= 0
+            || !seq.rate.is_finite()
+            || seq.rate <= 0.
+            || !p.fps().is_finite()
+            || p.fps() == 0.
+        {
+            return Err(ParseError::Unsupported(format!(
+                "invalid Golem clock for {}",
+                seq.name
+            )));
+        }
+        Ok(seq)
+    }
+
+    fn duration(&self, slot: &Slot) -> Result<f32> {
+        let p = slot.first_playback()?;
         if let Some(env) = slot.envelope {
             if !slot.layered {
-                return env.blend_in_s + env.hold_s + env.blend_out_s;
+                return Ok(env.blend_in_s + env.hold_s + env.blend_out_s);
             }
-            let p = &slot.playback[0];
+            let seq = self.sequence(p)?;
             let fps = p.fps().abs();
-            return (env.blend_in_s * fps).ceil() / fps
-                + p.duration(&self.source[&p.bone_frames]).min(p.frames / fps);
+            return Ok((env.blend_in_s * fps).ceil() / fps + p.duration(seq).min(p.frames / fps));
         }
         slot.playback
             .iter()
-            .map(|p| p.duration(&self.source[&p.bone_frames]))
+            .map(|p| Ok(p.duration(self.sequence(p)?)))
             .sum()
     }
 
-    fn evaluate(&self, rig: &Rig<'_>, slot: &Slot, base: Option<&Pose>, t: f32) -> Pose {
+    fn evaluate(
+        &self,
+        rig: &Rig<'_>,
+        slot: &Slot,
+        base: Option<&Pose>,
+        t: f32,
+        rate: f32,
+    ) -> Result<Pose> {
+        let mut part = slot.first_playback()?;
+        let mut seq = self.sequence(part)?;
         let mut elapsed = t;
         let mut weight = 1.;
         if let Some(env) = slot.envelope {
@@ -147,26 +246,27 @@ impl Reference {
             }
             if slot.layered {
                 // Fire starts on the first grid point after the lead.
-                let fps = slot.playback[0].fps().abs();
+                let fps = part.fps().abs();
                 elapsed = (t - (env.blend_in_s * fps).ceil() / fps).max(0.);
             } else {
                 elapsed = 0.;
                 // The final exit key must already be back at the base.
                 if env.blend_out_s > 0. && t >= env.blend_in_s + env.hold_s {
-                    weight = ((self.duration(slot) - t - 1. / 30.) / env.blend_out_s).clamp(0., 1.);
+                    weight =
+                        ((self.duration(slot)? - t - 1. / rate) / env.blend_out_s).clamp(0., 1.);
                 }
             }
         }
-        let mut part = &slot.playback[0];
-        for next in &slot.playback[1..] {
-            let duration = part.duration(&self.source[&part.bone_frames]);
+        for next in slot.playback.iter().skip(1) {
+            let duration = part.duration(seq);
             if elapsed + 1e-6 < duration {
                 break;
             }
             elapsed = (elapsed - duration).max(0.);
             part = next;
+            seq = self.sequence(part)?;
         }
-        let mut pose = part.pose(rig, &self.source[&part.bone_frames], elapsed);
+        let mut pose = part.pose(rig, seq, elapsed)?;
         if let Some(base) = base {
             for (i, local) in pose.iter_mut().enumerate() {
                 let alpha = if slot.layered {
@@ -177,10 +277,19 @@ impl Reference {
                 *local = mix(base[i], *local, alpha);
             }
         }
-        pose
+        Ok(pose)
     }
 
     pub fn measure(&self, psa: &[u8], slots: &mut BTreeMap<String, Slot>) -> Result<()> {
+        // The general-purpose PSA reader repairs invalid rates and skips empty clips.
+        // Inspect the serialized clocks before those recovery paths can hide errors.
+        for (name, frames, rate) in crate::assets::psk::inspect_psa(psa)?.sequences {
+            if frames <= 0 || !rate.is_finite() || rate <= 0.001 {
+                return Err(ParseError::Unsupported(format!(
+                    "invalid PSA clock for {name}: {frames} frames at {rate} fps"
+                )));
+            }
+        }
         let (skeleton, sequences) = crate::assets::psk::read_psa(psa, None)?;
         let mut mesh = IrSkeletalMesh::new("readback");
         mesh.skeleton = skeleton;
@@ -188,21 +297,51 @@ impl Reference {
         let dst = Rig::new(&mesh);
         // The reparent preserves indices. New attach leaves have no U2 counterpart.
         for (i, bone) in self.mesh.skeleton.bones.iter().enumerate() {
-            if mesh
+            let actual = mesh
                 .skeleton
                 .bones
                 .get(i)
-                .is_none_or(|b| b.name != bone.name)
+                .ok_or_else(|| ParseError::MissingExport {
+                    name: bone.name.clone(),
+                })?;
+            let parent = if ["Bip01 L Thigh", "Bip01 R Thigh"]
+                .iter()
+                .any(|n| bone.name.eq_ignore_ascii_case(n))
+            {
+                src.bone("Bip01 Pelvis")
+                    .ok_or_else(|| ParseError::MissingExport {
+                        name: "Bip01 Pelvis".into(),
+                    })? as i32
+            } else {
+                bone.parent
+            };
+            let a = &src.bind_global[i];
+            let b = &dst.bind_global[i];
+            let [x, y, z, w] = qmul(qconj(a.q), b.q);
+            let angle = (2. * len([x, y, z]).atan2(w.abs())).to_degrees();
+            if actual.name != bone.name
+                || actual.parent != parent
+                || !(len(sub(a.t, b.t)) < 0.001 && angle < 0.01)
             {
                 return Err(ParseError::Unsupported(format!(
-                    "PSA joint mismatch at {}",
+                    "PSA hierarchy or bind mismatch at {}",
                     bone.name
                 )));
             }
         }
+        let aida = slots
+            .get("Idle_Rest")
+            .is_some_and(|s| s.agent.eq_ignore_ascii_case("Aida.gem"));
         let mut results = Vec::new();
         for (name, slot) in slots.iter() {
             if slot.deviation {
+                let reason = slot.reason.as_deref().unwrap_or_default();
+                if reason.trim().is_empty() || !allowed_deviation(&self.agent, aida, name, slot) {
+                    return Err(ParseError::Unsupported(format!(
+                        "unexpected Golem deviation {name}: {reason}"
+                    )));
+                }
+                tracing::info!(slot = %name, %reason, "skipping Golem parity");
                 continue;
             }
             let seq = sequences
@@ -212,18 +351,37 @@ impl Reference {
             let base = slot
                 .base
                 .as_ref()
-                .map(|b| self.evaluate(&src, &slots[b], None, 0.));
+                .map(|b| {
+                    let base = slots
+                        .get(b)
+                        .ok_or_else(|| ParseError::MissingExport { name: b.clone() })?;
+                    self.evaluate(&src, base, None, 0., seq.rate)
+                })
+                .transpose()?;
+            let duration = self.duration(slot)?;
+            if !duration.is_finite() || duration <= 0. || src.parents.is_empty() {
+                return Err(ParseError::Unsupported(format!(
+                    "invalid Golem reference for {name}"
+                )));
+            }
             let mut m = Measurement {
                 frames: seq.num_frames,
                 joints: src.parents.len(),
                 effective_fps: seq.rate,
                 duration_s: seq.num_frames as f32 / seq.rate,
-                reference_duration_s: self.duration(slot),
+                reference_duration_s: duration,
+                reference_frames: (duration * seq.rate).round() as i32,
+                duration_tolerance_frames: 0.5,
+                position_tolerance_uu: 0.001,
+                rotation_tolerance_deg: if slot.envelope.is_some() { 0.5 } else { 0.01 },
                 ..Default::default()
             };
             for frame in 0..seq.num_frames {
                 let t = frame as f32 / seq.rate;
-                let expected = fk(&src.parents, &self.evaluate(&src, slot, base.as_ref(), t));
+                let expected = fk(
+                    &src.parents,
+                    &self.evaluate(&src, slot, base.as_ref(), t, seq.rate)?,
+                );
                 let actual = dst.globals_at(Some(seq), frame as f32);
                 for (a, b) in expected.iter().zip(actual) {
                     let pos = len(sub(a.t, b.t));
@@ -243,14 +401,72 @@ impl Reference {
             let count = f64::from(m.frames) * m.joints as f64;
             m.mean_position_error_uu /= count;
             m.mean_rotation_error_deg /= count;
-            m.passed = (m.duration_s - m.reference_duration_s).abs() < 1e-4
-                && m.max_position_error_uu < 0.001
-                && m.max_rotation_error_deg < if slot.envelope.is_some() { 0.5 } else { 0.01 };
+            m.passed = seq.rate == slot.rate
+                && m.frames == m.reference_frames
+                && (duration * seq.rate - m.frames as f32).abs() <= m.duration_tolerance_frames
+                && m.max_position_error_uu < m.position_tolerance_uu
+                && m.max_rotation_error_deg < m.rotation_tolerance_deg;
             results.push((name.clone(), m));
         }
         for (name, m) in results {
-            slots.get_mut(&name).unwrap().parity = Some(m);
+            slots
+                .get_mut(&name)
+                .ok_or(ParseError::MissingExport { name })?
+                .parity = Some(m);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{IrBone, IrBoneTrack};
+
+    #[test]
+    fn golden_midpoint_and_loop_seam_rotate_a_translated_child() {
+        let mut mesh = IrSkeletalMesh::new("golden");
+        mesh.skeleton.add_bone(IrBone::new("root", -1));
+        let mut child = IrBone::new("child", 0);
+        child.bind_translation = [2., 0., 0.];
+        mesh.skeleton.add_bone(child);
+        let rig = Rig::new(&mesh);
+        let mut seq = IrAnimSequence::new("turn");
+        seq.num_frames = 2;
+        seq.rate = 2.;
+        let mut track = IrBoneTrack::new(0);
+        track.times = vec![0., 0.5];
+        track.translations = vec![[0.; 3], [4., 0., 0.]];
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        track.rotations = vec![[0., 0., 0., 1.], [0., 0., h, h]];
+        seq.tracks.push(track);
+        let p = Playback {
+            bone_frames: seq.name.clone(),
+            source_fps: 2.,
+            script_fps: 4.,
+            child_fps: 2.,
+            gal_rate: 0.5,
+            multiplier: 1.,
+            start_frame: 0.,
+            frames: 2.,
+            looping: true,
+            child_script: false,
+        };
+        // Halfway through a 90-degree turn, the root has moved two units.
+        // The child's two-unit arm adds sqrt(2) along each horizontal axis.
+        let r = std::f32::consts::SQRT_2;
+        for (t, expected) in [
+            (0., [2., 0., 0.]),
+            (0.25, [2. + r, r, 0.]),
+            (0.5, [4., 2., 0.]),
+            (0.75, [2. + r, r, 0.]),
+            (1., [2., 0., 0.]),
+        ] {
+            let pose = p.pose(&rig, &seq, t).unwrap();
+            let world = fk(&rig.parents, &pose);
+            assert!(len(sub(world[1].t, expected)) < 1e-5, "{t}");
+        }
+        seq.num_frames = 0;
+        assert!(p.pose(&rig, &seq, 0.).is_err());
     }
 }

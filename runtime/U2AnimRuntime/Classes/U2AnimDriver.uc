@@ -25,7 +25,8 @@ var name Roots[5];
 var bool bHadTwist, bOwnLook, bDodging, bTurning, bMuted, bTaunt;
 var int PreviousYaw, LastHit, LastHealth, MoveDir, DodgeDir;
 var float PreviousZ, PreviousFrame, PreviousFireFrame, IdleRemaining;
-var bool bAirborne;
+var bool bAirborne, bPaused, bPendingLand, bProxyStopped, bTurnCrouched, bFireCrouched;
+var name PendingLandSlot;
 var name PreviousBase, PreviousFire, PreviousAction, IdleFamily, GroundSlot;
 var float FootYaw, LegYaw, LookAge, LookPitch[6], LookYaw[6];
 var Actor HeadTarget;
@@ -38,13 +39,6 @@ function Bind(Pawn P, U2AnimRules R)
         BoundSpecies = XP.Species;
     BoundMesh = P.Mesh;
     Rules = R;
-    PreviousYaw = P.Rotation.Yaw;
-    FootYaw = PreviousYaw;
-    PreviousZ = P.Velocity.Z;
-    PreviousAction = P.AnimAction;
-    LastHit = P.HitFxTicker;
-    LastHealth = P.Health;
-    bAirborne = P.Physics == PHYS_Falling;
     Roots[0] = R.Upper.Spine1;
     Roots[1] = R.Upper.Spine2;
     Roots[2] = R.Upper.Neck;
@@ -54,9 +48,41 @@ function Bind(Pawn P, U2AnimRules R)
     // Reserve stages once. Do not stop/restart channels 0..11.
     P.AnimBlendParams(HitChannel, 0.0, 0.0, 0.0, Roots[0]);
     BoundInstance = P.MeshInstance;
-    bHadTwist = P.bDoTorsoTwist;
     bOwnLook = R.LookCount > 0 && R.LookCount <= R.Look.Length &&
         R.LookCount <= ArrayCount(LookPitch);
+    ResumeLayers();
+}
+
+function ResumeLayers()
+{
+    local Pawn P;
+    local int I;
+
+    P = Subject;
+    bPaused = false;
+    bHadTwist = P.bDoTorsoTwist;
+    PreviousBase = '';
+    PreviousFire = '';
+    bProxyStopped = false;
+    GroundSlot = '';
+    bTaunt = false;
+    bTurning = false;
+    bDodging = false;
+    bPendingLand = false;
+    LookAge = 0;
+    LegYaw = 0;
+    for (I = 0; I < ArrayCount(LookPitch); ++I)
+    {
+        LookPitch[I] = 0;
+        LookYaw[I] = 0;
+    }
+    PreviousYaw = P.Rotation.Yaw;
+    FootYaw = PreviousYaw;
+    PreviousZ = P.Velocity.Z;
+    PreviousAction = P.AnimAction;
+    LastHit = P.HitFxTicker;
+    LastHealth = P.Health;
+    bAirborne = P.Physics == PHYS_Falling;
     if (bOwnLook)
     {
         P.bDoTorsoTwist = false;
@@ -67,38 +93,61 @@ function Bind(Pawn P, U2AnimRules R)
     }
 }
 
-function Destroyed()
+function RestoreWeapon()
+{
+    if (!bMuted)
+        return;
+    bMuted = false;
+    if (!Subject.IsAnimating(1))
+        return;
+    if (XP != None)
+        Subject.AnimBlendParams(1, 1, 0, 0.2, XP.FireRootBone);
+    else
+        Subject.AnimBlendParams(1, 1, 0, 0.2, Roots[0]);
+}
+
+// Yield once on entering native movement. Keep the mesh binding for resume.
+function PauseLayers()
 {
     local int I;
 
-    if (Subject != None && !Subject.bDeleteMe)
+    if (bPaused)
+        return;
+    bPaused = true;
+    if (bOwnLook)
+        Subject.bDoTorsoTwist = bHadTwist;
+    if (Subject.Mesh != BoundMesh || Subject.MeshInstance != BoundInstance)
+        return;
+    if (Subject.DrivenVehicle == None)
+        RestoreWeapon();
+    StopLayer(Ground, GroundChannel);
+    StopLayer(Body, BodyChannel);
+    StopLayer(Upper, UpperChannel);
+    StopLayer(Hit, HitChannel);
+    if (bOwnLook)
     {
-        if (bOwnLook)
-            Subject.bDoTorsoTwist = bHadTwist;
-        if (Subject.Mesh == BoundMesh && Subject.MeshInstance == BoundInstance)
-        {
-            if (bMuted && XP != None && Subject.Health > 0 && !Subject.bTearOff &&
-                Subject.DrivenVehicle == None && Subject.IsAnimating(1) &&
-                (XP.FireState == FS_Looping || XP.FireState == FS_PlayOnce))
-                Subject.AnimBlendParams(1, 1, 0, 0.2, XP.FireRootBone);
-            for (I = GroundChannel; I <= HitChannel; ++I)
-            {
-                Subject.AnimStopLooping(I);
-                Subject.AnimBlendParams(I, 0);
-            }
-            if (bOwnLook)
-            {
-                Subject.SetBoneRotation(Subject.RootBone, rot(0,0,0), 0, 0);
-                for (I = 0; I < Rules.LookCount; ++I)
-                    Subject.SetBoneDirection(Rules.Look[I].Bone, rot(0,0,0), vect(0,0,0), 0);
-            }
-            if (Rules.Strafe.Scale != 0)
-            {
-                Subject.SetBoneDirection(Rules.Strafe.Pelvis, rot(0,0,0), vect(0,0,0), 0);
-                Subject.SetBoneDirection(Rules.Strafe.CounterBone, rot(0,0,0), vect(0,0,0), 0);
-            }
-        }
+        Subject.SetBoneRotation(Subject.RootBone, rot(0,0,0), 0, 0);
+        for (I = 0; I < Rules.LookCount; ++I)
+            Subject.SetBoneDirection(Rules.Look[I].Bone, rot(0,0,0), vect(0,0,0), 0);
     }
+    if (Rules.Strafe.Scale != 0)
+    {
+        Subject.SetBoneDirection(Rules.Strafe.Pelvis, rot(0,0,0), vect(0,0,0), 0);
+        Subject.SetBoneDirection(Rules.Strafe.CounterBone, rot(0,0,0), vect(0,0,0), 0);
+    }
+}
+
+function bool IsLive()
+{
+    return Subject != None && !Subject.bDeleteMe && !Subject.bTearOff &&
+        !Subject.bPlayedDeath && Subject.Health > 0 && Subject.Physics != PHYS_KarmaRagdoll;
+}
+
+function Destroyed()
+{
+    // Death and tear-off transfer the pose to the engine, including twist.
+    if (IsLive())
+        PauseLayers();
     Super.Destroyed();
 }
 
@@ -337,7 +386,8 @@ function UpdateTurn(float DT, bool Moving)
 
     YawRate = Abs(SignedAngle(Subject.Rotation.Yaw - PreviousYaw)) / (DT * UnitsPerDegree);
     PreviousYaw = Subject.Rotation.Yaw;
-    if (Moving || bAirborne || Rules.Turns.Length == 0)
+    if (Moving || bAirborne || Rules.Turns.Length == 0 ||
+        (bTurning && bTurnCrouched != Subject.bIsCrouched))
     {
         FootYaw = PreviousYaw;
         if (bTurning)
@@ -383,6 +433,7 @@ function UpdateTurn(float DT, bool Moving)
         return;
     }
     bTurning = true;
+    bTurnCrouched = Subject.bIsCrouched;
     StartLayer(Body, BodyChannel, A);
 }
 
@@ -409,6 +460,7 @@ function UpdateAir(name BaseSeq, bool NewBase, float Speed)
     FallingNow = Subject.Physics == PHYS_Falling;
     if (FallingNow)
     {
+        bPendingLand = false;
         if (Subject.AnimAction != PreviousAction && DodgeDirection(Subject.AnimAction) >= 0)
             Slot = Subject.AnimAction;
         else if (NewBase && DodgeDirection(BaseSeq) >= 0)
@@ -426,12 +478,21 @@ function UpdateAir(name BaseSeq, bool NewBase, float Speed)
         }
         Direction = DodgeDirection(Slot);
     }
-    else if (bAirborne && PreviousZ <= -Rules.LandSpeed && !bDodging)
+    else
     {
-        if (Speed <= Rules.MoveThreshold)
-            Slot = 'Jump_Land';
-        else
-            Slot = Subject.LandAnims[MoveDir];
+        if (bAirborne && PreviousZ <= -Rules.LandSpeed)
+        {
+            bPendingLand = true;
+            if (Speed <= Rules.MoveThreshold)
+                PendingLandSlot = 'Jump_Land';
+            else
+                PendingLandSlot = Subject.LandAnims[MoveDir];
+        }
+        if (bPendingLand && !bDodging)
+        {
+            Slot = PendingLandSlot;
+            bPendingLand = false;
+        }
     }
     // AnimAction and channel zero can report the same edge on adjacent ticks.
     if (Slot != '' && !(Slot == Body.Spec.Slot && Body.Age < 0.1) && Resolve(Slot, A))
@@ -498,19 +559,33 @@ function bool UpdateWeapon()
 {
     local name Seq;
     local float Frame, Rate;
-    local bool Playing, Changed, Suppressed;
+    local bool Playing, Changed, Suppressed, Wrapped, Sustained;
     local U2AnimRules.ActionRule A;
 
     Subject.GetAnimParams(1, Seq, Frame, Rate);
     Playing = Seq != '' && Subject.IsAnimating(1);
-    Changed = Seq != PreviousFire || (Frame < PreviousFireFrame && !Upper.Spec.bLoop);
+    Wrapped = Seq == PreviousFire && Frame < PreviousFireFrame;
+    // A wrapped one-shot is another shot. A wrapped loop is the same burst.
+    Changed = Seq != PreviousFire || (Wrapped && !(Resolve(Seq, A) && A.bLoop));
+    // Simulated ThirdPersonEffects drives FireState locally. At a loop boundary
+    // also honor the replicated stop signal if a proxy missed StopFiring.
+    Sustained = Playing && XP != None && XP.FireState == FS_Looping;
+    if (!Playing || Seq != PreviousFire || (XP != None && XP.WeaponAttachment != None &&
+        XP.WeaponAttachment.FlashCount != 0))
+        bProxyStopped = false;
+    else if (Wrapped && Subject.Role == ROLE_SimulatedProxy)
+        bProxyStopped = true;
+    Sustained = Sustained && !bProxyStopped;
     // A dodge or lateral run can end mid-burst. Do not restart the loop
     // every tick while GAL is clearing the upper channel.
     Suppressed = bDodging || (GroundSlot != '' && Ground.Spec.bClearUpper);
-    if (bMuted && !Suppressed && Upper.Spec.Clip == '' &&
-        XP != None && XP.FireState == FS_Looping)
+    if (bMuted && !Suppressed && (Upper.Spec.Clip == '' || Upper.Spec.Slot == '') && Sustained)
         Changed = true;
-    if (Playing && Changed)
+    // The native clip ignores stance, so a held burst must swap its own.
+    if (Sustained && Upper.Spec.bLoop && Upper.Spec.Clip != '' &&
+        Upper.Spec.Slot == Seq && bFireCrouched != Subject.bIsCrouched)
+        Changed = true;
+    if (Playing && Changed && Seq != Subject.IdleWeaponAnim)
     {
         if (Resolve(Seq, A))
         {
@@ -527,19 +602,23 @@ function bool UpdateWeapon()
                         Resolve('Crouch_Aimed', A);
                     A.Slot = Seq;
                 }
+                bFireCrouched = Subject.bIsCrouched;
                 StartLayer(Upper, UpperChannel, A);
             }
         }
-        else if (Seq != Subject.IdleWeaponAnim)
+        else
         {
-            bMuted = false;
+            RestoreWeapon();
             StopLayer(Upper, UpperChannel);
         }
     }
     if (Upper.Spec.bLoop && Upper.Spec.Slot != '' && Upper.Spec.Clip != '' &&
-        (!Playing || Seq != Upper.Spec.Slot || (XP != None && XP.FireState != FS_Looping)))
+        (!Playing || Seq != Upper.Spec.Slot || (XP != None && !Sustained) || (XP == None && Wrapped)))
         Upper.bLeaving = true;
 
+    if (bMuted && (!Playing || (Seq == Subject.IdleWeaponAnim &&
+        (Upper.Spec.Clip == '' || Upper.Spec.Slot == ''))))
+        RestoreWeapon();
     if (bMuted)
     {
         // StartFiring can reset the native alpha even without restarting a loop.
@@ -547,8 +626,6 @@ function bool UpdateWeapon()
             Subject.AnimBlendParams(1, 0, 0, 0, XP.FireRootBone);
         else
             Subject.AnimBlendParams(1, 0, 0, 0, Roots[0]);
-        if (!Playing)
-            bMuted = false;
     }
     if (Playing)
         PreviousFire = Seq;
@@ -558,38 +635,58 @@ function bool UpdateWeapon()
     return Playing && !bMuted && Seq != Subject.IdleWeaponAnim;
 }
 
-// A slotless upper loop is the agent's AmbientRun. A native action wins.
-function UpdateRunUpper()
+// A slotless upper loop is the agent's ambient weapon hold. It lies over every
+// stance, including jumps and turns. A native or authored upper action wins.
+function UpdateHold(bool Moving, bool bYield)
 {
     local U2AnimRules.ActionRule A;
-    local name Seq;
+    local name Stance, Seq;
     local float Phase, Rate;
+    local bool bSync;
     local int I;
 
-    if (GroundSlot != '' && Ground.Spec.bClearUpper && !bDodging)
+    if (bDodging || (GroundSlot != '' && Ground.Spec.bClearUpper))
     {
         StopLayer(Upper, UpperChannel);
         return;
     }
-    if (Upper.Spec.Clip != '' && Upper.Spec.Slot != '')
+    if (Upper.Spec.Clip != '' && Upper.Spec.Slot != '' && !Upper.bLeaving)
         return;
-    if (!bAirborne && !bDodging && GroundSlot == Subject.MovementAnims[MoveDir] &&
-        GroundSlot != '' && !Ground.bLeaving)
+    if (!bYield)
     {
-        if (Subject.IdleWeaponAnim == 'Idle_Rifle')
-            A = Rules.RifleRun;
-        else if (Subject.IdleWeaponAnim == 'Idle_Biggun')
-            A = Rules.BiggunRun;
+        if (Subject.bIsCrouched && Moving)
+            Stance = 'CrouchWalk';
+        else if (Subject.bIsCrouched)
+            Stance = 'Crouch';
+        else if (!Moving)
+            Stance = 'Stand';
+        else if (Subject.bIsWalking)
+            Stance = 'Walk';
+        else
+            Stance = 'Run';
+        for (I = 0; I < Rules.Holds.Length; ++I)
+            if (Rules.Holds[I].Stance == Stance &&
+                Rules.Holds[I].WeaponIdle == Subject.IdleWeaponAnim &&
+                Subject.HasAnim(Rules.Holds[I].Clip))
+            {
+                A.Clip = Rules.Holds[I].Clip;
+                A.BlendIn = Rules.Holds[I].BlendIn;
+                bSync = Rules.Holds[I].bSyncAnimAll;
+                break;
+            }
     }
-    if (A.Clip == Upper.Spec.Clip)
-        return;
-    if (A.Clip == '' || !Subject.HasAnim(A.Clip))
+    if (A.Clip == '')
     {
-        StopLayer(Upper, UpperChannel);
+        // Let a finished shot fade out on its own envelope.
+        if (Upper.Spec.Slot == '')
+            StopLayer(Upper, UpperChannel);
         return;
     }
+    if (A.Clip == Upper.Spec.Clip && Upper.Spec.Slot == '')
+        return;
     A.bLoop = true;
-    Subject.GetAnimParams(GroundChannel, Seq, Phase, Rate);
+    if (bSync && GroundSlot != '' && !Ground.bLeaving)
+        Subject.GetAnimParams(GroundChannel, Seq, Phase, Rate);
     StartLayer(Upper, UpperChannel, A);
     if (Phase > 0 && Phase < 1)
         for (I = 0; I < 5; ++I)
@@ -619,7 +716,7 @@ function UpdateLook(float DT)
     local rotator View, Offset;
     local float Pitch, Yaw, ParentPitch, ParentYaw, GoalPitch, GoalYaw;
     local U2AnimRules.LookRule Node;
-    local vector Aim;
+    local vector Aim, Lead;
 
     if (!bOwnLook)
         return;
@@ -633,8 +730,10 @@ function UpdateLook(float DT)
     LookAge += DT;
     View.Pitch = Clamp(SignedAngle(View.Pitch), -14500, 14500);
     Aim = vector(View) * 100;
-    if ((Subject.Velocity dot Aim) > 0)
-        Aim += Subject.Velocity * DT * 4;
+    Lead = Subject.Velocity;
+    Lead.Z = 0;
+    if ((Lead dot Aim) > 0)
+        Aim += Lead * DT * 4;
     View = rotator(Aim);
     Offset.Yaw = SignedAngle(int(FootYaw) - Subject.Rotation.Yaw);
     Subject.SetBoneRotation(Subject.RootBone, Offset, 0, 1.0);
@@ -706,18 +805,29 @@ event Tick(float DT)
     local name Seq;
     local int I;
     local float Frame, Rate, Speed, Heading;
-    local bool Moving, NewBase, NativeUpper;
+    local bool Moving, NewBase, bYield;
     local vector V;
 
-    if (Subject == None || Subject.bDeleteMe || Subject.bTearOff || Subject.bPlayedDeath ||
-        Subject.Health <= 0 || Subject.Mesh != BoundMesh || Subject.MeshInstance != BoundInstance ||
-        (XP != None && XP.Species != BoundSpecies) || Subject.DrivenVehicle != None ||
-        !Subject.bPhysicsAnimUpdate ||
+    if (!IsLive() || Subject.Mesh != BoundMesh || Subject.MeshInstance != BoundInstance ||
+        (XP != None && XP.Species != BoundSpecies) || Subject.DrivenVehicle != None)
+    {
+        Destroy();
+        return;
+    }
+    if (Subject.Physics == PHYS_Swimming || Subject.Physics == PHYS_Ladder ||
+        Subject.Physics == PHYS_Flying)
+    {
+        PauseLayers();
+        return;
+    }
+    if (!Subject.bPhysicsAnimUpdate ||
         (Subject.Physics != PHYS_Walking && Subject.Physics != PHYS_Falling))
     {
         Destroy();
         return;
     }
+    if (bPaused)
+        ResumeLayers();
     if (DT <= 0)
         return;
     V = Subject.Velocity;
@@ -754,10 +864,11 @@ event Tick(float DT)
         bDodging = false;
     UpdateAir(Seq, NewBase, Speed);
     UpdateHit(Seq, NewBase);
-    NativeUpper = UpdateWeapon();
+    bYield = UpdateWeapon();
     UpdateTurn(DT, Moving);
-    if (NativeUpper || bTaunt || Subject.bIsTyping ||
-        (Subject.AnimAction != '' && Subject.AnimAction == Seq && !bAirborne && !bDodging))
+    bYield = bYield || bTaunt || Subject.bIsTyping ||
+        (Subject.AnimAction != '' && Subject.AnimAction == Seq && !bAirborne && !bDodging);
+    if (bYield)
     {
         // A native taunt or unknown weapon animation must remain visible.
         GroundSlot = '';
@@ -767,7 +878,7 @@ event Tick(float DT)
     }
     else
         UpdateGround(Moving, DT);
-    UpdateRunUpper();
+    UpdateHold(Moving, bYield);
     UpdateLook(DT);
     UpdateLegs(Heading, Moving, DT);
     Advance(Ground, GroundChannel, DT);

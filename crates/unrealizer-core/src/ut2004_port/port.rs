@@ -640,7 +640,7 @@ pub(super) fn stage(
         .legacy_placement
         .map(|p| p.rotation)
         .unwrap_or([0, 0, 0]);
-    let scale_floor = solve_scale_and_floor(
+    let mut scale_floor = solve_scale_and_floor(
         &bundle.closure.character.mesh,
         idle_idx.and_then(|i| bundle.closure.character.animations.get(i)),
         target_h,
@@ -651,6 +651,7 @@ pub(super) fn stage(
 
     if let Some(report) = &mut bake {
         if let Some((_, stock)) = &stock_match {
+            report.match_mesh_scale(&mut bundle.closure.character, stock, &mut scale_floor);
             report.fill_missing(&mut bundle.closure.character, stock)?;
         } else {
             notes.push("No UT2004 baseline available for missing Golem slots".into());
@@ -1776,7 +1777,7 @@ pub(super) fn stage(
     }
 
     if bake.is_some() {
-        super::golem_bake::palm_socket(&mut bundle.closure.character, &mut bundle.attach_tags)?;
+        super::golem_bake::weapon_socket(&mut bundle.closure.character, &mut bundle.attach_tags)?;
     }
 
     // Team skins for every skinned slot; the writer keeps the first two.
@@ -1936,8 +1937,14 @@ pub(super) fn stage(
         .and_then(|v| v.fx.as_ref())
         .and_then(|f| f.ragdoll_source.as_ref())
     {
-        Some(src) => match build_own_ragdoll(&mut files, &package_name, &upl_path, src, &mut notes)
-        {
+        Some(src) => match build_own_ragdoll(
+            &mut files,
+            &package_name,
+            &upl_path,
+            src,
+            bake.as_ref().map_or(1., |b| f64::from(b.mesh_rescale)),
+            &mut notes,
+        ) {
             Ok(b) => b,
             Err(e) => {
                 // Build one from the skeleton (a stock one fits a skeleton
@@ -2077,6 +2084,10 @@ pub(super) fn stage(
     let upl_audit = audit_upl(&upl_recs, &stock_names);
 
     // 8. Run built-in mathematical proof verification on the calibrated character.
+    let mut thresholds = VerifyThresholds::default();
+    if bake.is_some() {
+        thresholds.barrel_axis = [0.0, 0.0, -1.0];
+    }
     let verification = stock_match.as_ref().map(|(label, stock_ch)| {
         let subj_rig = Rig::new(&bundle.closure.character.mesh);
         let stock_rig = Rig::new(&stock_ch.mesh);
@@ -2087,7 +2098,7 @@ pub(super) fn stage(
             label,
             &stock_rig,
             &stock_ch.animations,
-            &VerifyThresholds::default(),
+            &thresholds,
         )
     });
 
@@ -2149,11 +2160,13 @@ fn idle_h(rig: &Rig<'_>, anims: &[crate::ir::IrAnimSequence]) -> f32 {
 /// A ragdoll asset named `name` for the skeleton of `psk` (imported at
 /// `mesh_scale`) from the source game's ragdoll `src`: a UT2004 / UC2 `.ka`,
 /// a UE3 package's PhysicsAsset or an Unreal II `.gem` GemRagdoll.
+/// `length_ratio`: how much the port lengthened its bones, measured if `None`.
 pub fn fit_ragdoll(
     src: &super::voice::RagdollSource,
     psk: &[u8],
     mesh_scale: f64,
     name: &str,
+    length_ratio: Option<f64>,
 ) -> Result<super::ka::Fitted> {
     let bad = |m: String| crate::ParseError::InvalidData {
         offset: 0,
@@ -2175,7 +2188,8 @@ pub fn fit_ragdoll(
                 .and_then(|b| crate::assets::golem::golem_bind_bones(&b)),
             None => crate::assets::golem::golem_bind_bones(&raw),
         };
-        let mut a = super::ka::from_golem_ragdoll(&raw, skel.as_deref(), &bones).map_err(bad)?;
+        let mut a = super::ka::from_golem_ragdoll(&raw, skel.as_deref(), &bones, length_ratio)
+            .map_err(bad)?;
         a.attrs.retain(|(k, _)| k != "id");
         a.attrs.insert(0, ("id".into(), src.asset.clone()));
         vec![a]
@@ -2226,6 +2240,7 @@ fn build_own_ragdoll(
     pkg: &str,
     upl_path: &Path,
     src: &super::voice::RagdollSource,
+    length_ratio: f64,
     notes: &mut Vec<String>,
 ) -> Result<bool> {
     let psk = files
@@ -2234,7 +2249,13 @@ fn build_own_ragdoll(
             offset: 0,
             message: "port has no .psk".into(),
         })?;
-    let fitted = fit_ragdoll(src, psk, port_mesh_scale(files, pkg), pkg)?;
+    let fitted = fit_ragdoll(
+        src,
+        psk,
+        port_mesh_scale(files, pkg),
+        pkg,
+        Some(length_ratio),
+    )?;
     let from = format!(
         "{} {}",
         src.ka.file_name().and_then(|n| n.to_str()).unwrap_or("?"),

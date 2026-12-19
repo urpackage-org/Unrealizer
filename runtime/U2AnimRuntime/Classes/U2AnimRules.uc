@@ -14,6 +14,15 @@ struct ActionRule
     var bool bPreMasked;        // Already contains the graded upper-body mask
 };
 
+struct HoldRule
+{
+    var name WeaponIdle;        // Idle_Rifle or Idle_Biggun
+    var name Stance;            // Stand, Walk, Run, Crouch or CrouchWalk
+    var name Clip;
+    var float BlendIn;
+    var bool bSyncAnimAll;      // Inherit ground phase at entry only
+};
+
 struct IdleRule
 {
     var name WeaponIdle;        // None = either weapon family
@@ -55,7 +64,7 @@ struct StrafeRule
 
 var string MeshPath, SpeciesPath;
 var array<ActionRule> Actions;
-var ActionRule RifleRun, BiggunRun; // Optional phase-synced ambient upper loops
+var array<HoldRule> Holds;     // Optional ambient upper loop for each stance
 var array<IdleRule> Idles;
 var array<TurnRule> Turns;
 var array<LookRule> Look;

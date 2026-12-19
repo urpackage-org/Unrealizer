@@ -456,6 +456,28 @@ fn det(m: [[f64; 3]; 3]) -> f64 {
         + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
 }
 
+/// How much longer the port's bones are than the Golem skeleton's the
+/// ragdoll was made for (1 unless the port baked its mesh scale in).
+fn golem_length_ratio(skeleton: Option<&[GolemBindBone]>, sk: &Skel) -> f64 {
+    let golem: HashMap<String, f64> = skeleton
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|b| bone_suffix(&b.0).map(|s| (s, len(b.2.map(|v| v as f64)))))
+        .collect();
+    let mut ratios: Vec<f64> = (1..sk.names.len())
+        .filter_map(|i| {
+            let g = *golem.get(&bone_suffix(&sk.names[i])?)?;
+            let e = len(sub(sk.world_t[i], sk.world_t[sk.parent[i]]));
+            (g > 0.5 && e > 1e-3).then_some(e / g)
+        })
+        .collect();
+    ratios.sort_by(f64::total_cmp);
+    match ratios.get(ratios.len() / 2) {
+        Some(&r) if (r - 1.0).abs() > 0.01 => r,
+        _ => 1.0,
+    }
+}
+
 /// Per port bone, the rotation (or mirror) taking Golem bone-local vectors
 /// to the port's engine-space bone-local ones. With the Golem skeleton the
 /// ragdoll was made for: `T_b^T M G_b`, where `G_b` / `T_b` are the bone's
@@ -559,6 +581,7 @@ pub fn from_golem_ragdoll(
     raw: &[u8],
     skeleton: Option<&[GolemBindBone]>,
     bones: &[PskBone],
+    length_ratio: Option<f64>,
 ) -> Result<Elem, String> {
     use crate::assets::golem::GolemFile;
     let file = GolemFile::parse(raw).map_err(|e| e.to_string())?;
@@ -602,7 +625,7 @@ pub fn from_golem_ragdoll(
     let maps = golem_axes(skeleton, &sk);
     let mirror = maps.first().is_some_and(|m| det(*m) < 0.0);
     let qrot = |q: [f64; 4], v: [f64; 3]| mv(qmat(q), v);
-    let k = ME_SCALE;
+    let k = ME_SCALE * length_ratio.unwrap_or_else(|| golem_length_ratio(skeleton, &sk));
     let mut asset = Elem::new(
         "ASSET",
         &[
@@ -842,7 +865,7 @@ pub fn from_golem_ragdoll(
         // Parent side from the skeleton the ragdoll was made for (the port's
         // own, at import scale 1).
         let rel = sk.rel(cb, pb);
-        let pos2 = add(scl(sk.offset(cb, pb), k), mv(rel, pos));
+        let pos2 = add(scl(sk.offset(cb, pb), ME_SCALE), mv(rel, pos));
         let mut je = Elem::new("JOINT", &[("id", &c), ("part1", &c), ("part2", &pn)]);
         let common = |je: &mut Elem| {
             je.children.extend([
@@ -1804,6 +1827,29 @@ mod tests {
         assert!(a.children.iter().any(|c| c.tag == "NO_COLLISION"
             && c.attr("part1") == Some("b_cloth_1")
             && c.attr("part2") == Some("b_leg")));
+    }
+
+    #[test]
+    fn ragdoll_shapes_follow_a_resized_skeleton() {
+        let golem: Vec<GolemBindBone> = ["", " Spine", " L Thigh", " L Calf"]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let at = [0.0, 10.0 * i as f32, 0.0];
+                (format!("Bip01{name}"), i as i32 - 1, at, [0., 0., 0., 1.])
+            })
+            .collect();
+        let ratio = |k: f64| {
+            let bones: Vec<PskBone> = golem
+                .iter()
+                .map(|b| bone(&b.0, b.1.max(0) as usize, b.2.map(|v| v as f64 * k)))
+                .collect();
+            golem_length_ratio(Some(&golem), &Skel::new(&bones))
+        };
+        assert!((ratio(1.13) - 1.13).abs() < 1e-6);
+        // Rounding noise must not change a port that was not resized.
+        assert_eq!(ratio(1.005), 1.0);
+        assert_eq!(golem_length_ratio(None, &Skel::new(&[])), 1.0);
     }
 
     #[test]

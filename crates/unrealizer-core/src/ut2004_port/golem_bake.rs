@@ -4,11 +4,12 @@
 //! ExecChildScript samples its child on the parent script clock. The
 //! ApplyBoneFrames reference links the child to its (often differently named) IR clip.
 
+mod donor;
 mod parity;
 mod reparent;
 mod rules;
 mod socket;
-pub(super) use socket::palm_socket;
+pub(super) use socket::weapon_socket;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -32,7 +33,11 @@ pub(super) struct BakeReport {
     donor_agent: Option<String>,
     slots: BTreeMap<String, Slot>,
     parity_passed: bool,
+    measured_slots: usize,
+    deviation_skipped: usize,
     reparent: reparent::Audit,
+    /// Geometry scale baked in so MESH SCALE matches the stock archetype.
+    pub(super) mesh_rescale: f32,
     #[serde(skip)]
     unresolved: BTreeMap<String, String>,
 }
@@ -69,7 +74,76 @@ struct Envelope {
     blend_out_s: f32,
 }
 
+/// Move a uniform scale from MESH SCALE into the geometry. UT2004 multiplies
+/// every weapon's RelativeLocation by MESH SCALE, so only the stock value
+/// puts each gun's own offset where its author meant it.
+fn rescale(ch: &mut IrCharacter, k: f32) {
+    let grow = |v: &mut V3| *v = scale(*v, k);
+    ch.mesh
+        .vertices
+        .iter_mut()
+        .for_each(|v| grow(&mut v.position));
+    rescale_bones(&mut ch.skeleton, &mut ch.animations, k);
+    ch.sync_mesh_skeleton();
+}
+
+fn rescale_bones<'a>(
+    skeleton: &mut crate::ir::IrSkeleton,
+    clips: impl IntoIterator<Item = &'a mut IrAnimSequence>,
+    k: f32,
+) {
+    for b in &mut skeleton.bones {
+        b.bind_translation = scale(b.bind_translation, k);
+    }
+    for t in clips.into_iter().flat_map(|s| &mut s.tracks) {
+        for v in &mut t.translations {
+            *v = scale(*v, k);
+        }
+    }
+}
+
 impl BakeReport {
+    /// Take the stock archetype's MESH SCALE without changing the size.
+    pub(super) fn match_mesh_scale(
+        &mut self,
+        ch: &mut IrCharacter,
+        stock: &IrCharacter,
+        fit: &mut super::calibrate::ScaleFloorSolution,
+    ) {
+        let target = stock.mesh.legacy_placement.map_or(1., |p| p.scale[0]);
+        let k = fit.scale[0] / target;
+        rescale(ch, k);
+        fit.scale = [target; 3];
+        fit.scale_factor = target;
+        fit.origin = scale(fit.origin, k);
+        ch.mesh.legacy_placement = Some(fit.placement());
+        self.mesh_rescale = k;
+    }
+
+    fn require_parity(&mut self) -> Result<()> {
+        self.deviation_skipped = self.slots.values().filter(|s| s.deviation).count();
+        self.measured_slots = self.slots.len() - self.deviation_skipped;
+        self.parity_passed = false;
+        if self.measured_slots == 0 {
+            return Err(ParseError::EmptyAsset(format!(
+                "Golem parity has no measured slots ({} deviations)",
+                self.deviation_skipped
+            )));
+        }
+        for (name, slot) in self.slots.iter().filter(|(_, s)| !s.deviation) {
+            let m = slot.parity.as_ref().ok_or_else(|| {
+                ParseError::EmptyAsset(format!("missing Golem parity measurement for {name}"))
+            })?;
+            if !m.passed {
+                return Err(ParseError::Unsupported(format!(
+                    "Golem parity failed for {name}: {m:?}"
+                )));
+            }
+        }
+        self.parity_passed = true;
+        Ok(())
+    }
+
     pub(super) fn fill_missing(&mut self, ch: &mut IrCharacter, stock: &IrCharacter) -> Result<()> {
         let rig = Rig::new(&ch.mesh);
         let donor = Rig::new(&stock.mesh);
@@ -138,11 +212,14 @@ fn scripts(bytes: &[u8]) -> Result<Vec<ResolvedScript>> {
     Ok(resolve_actions(&tables))
 }
 
-fn load_donor(
-    source: &Path,
-    requested: &Path,
-    paths: &mut Vec<PathBuf>,
-) -> Result<(String, String, Vec<ResolvedScript>)> {
+struct Donor {
+    name: String,
+    gal: String,
+    actions: Vec<ResolvedScript>,
+    companion: PathBuf,
+}
+
+fn load_donor(source: &Path, requested: &Path, paths: &mut Vec<PathBuf>) -> Result<Donor> {
     let agent = if requested.is_file() {
         requested.to_owned()
     } else {
@@ -174,9 +251,14 @@ fn load_donor(
     let mut actions = scripts(&raw)?;
     actions.extend(scripts(&std::fs::read(&companion)?)?);
     if !paths.contains(&companion) {
-        paths.push(companion);
+        paths.push(companion.clone());
     }
-    Ok((name.to_owned(), gal, actions))
+    Ok(Donor {
+        name: name.to_owned(),
+        gal,
+        actions,
+        companion,
+    })
 }
 
 /// Stage an Unreal II character without the legacy alias, IK or clip calibration passes.
@@ -235,6 +317,8 @@ pub fn port(
         actions.extend(scripts(&std::fs::read(anim)?)?);
         (agent, gal, actions)
     };
+    let mut own_files = vec![source.to_owned()];
+    own_files.extend(paths.iter().cloned());
     let donor = opts
         .golem_donor_agent
         .as_deref()
@@ -242,6 +326,18 @@ pub fn port(
         .transpose()?;
     let mut bundle = super::adapters::load_golem_source(source, asset, &paths, false)?;
     let ch = &mut bundle.closure.character;
+    if let Some(d) = &donor {
+        if !donor::rebase(
+            ch,
+            &d.companion,
+            &donor::own_clips(&own_files, &d.companion)?,
+        )? {
+            bundle.notes.push(format!(
+                "{}'s own skeleton was not found: borrowed poses may look off",
+                d.name
+            ));
+        }
+    }
     if opts.name.is_empty() {
         opts.name.clone_from(&ch.name);
     }
@@ -268,19 +364,39 @@ pub fn port(
         unresolved: BTreeMap::new(),
     };
     baker.personality();
-    let rules = rules::Rules::personality(&baker);
+    let mut rules = rules::Rules::personality(&baker)?;
+    let story = baker.gal.iter().any(|a| a.name == "A_Still");
     // Keep script lookup scoped to one agent. Aida and MercFem both define
     // X_UpperBodyOnly, P_HeadTrack and several similarly named direct clips.
-    let donor_name = donor.as_ref().map(|d| d.0.clone());
-    if let Some((ref name, ref text, scripts)) = donor {
+    let donor_name = donor.as_ref().map(|d| d.name.clone());
+    if let Some(Donor {
+        ref name,
+        ref gal,
+        actions,
+        ..
+    }) = donor
+    {
         baker.agent = name;
-        baker.gal = gal_actions(text);
-        baker.actions = scripts;
+        baker.gal = gal_actions(gal);
+        baker.actions = actions;
         baker.skaarj = name.eq_ignore_ascii_case("SkaarjAnimsAgent.gem");
+        // A story character has no armed stance of their own.
+        if story && baker.has_script("AimFrwd_Fr01_LG") {
+            baker.armed_idles();
+            if baker.skaarj {
+                baker.ambient_idles();
+            }
+            if let Some(script) = baker.unresolved.get("idle_rifle") {
+                return Err(ParseError::Unsupported(format!(
+                    "{name}: armed idle {script} did not resolve"
+                )));
+            }
+            rules.use_armed_idles(&baker);
+        }
     }
     baker.build(baker.agent.eq_ignore_ascii_case("MercFemAnimsAgent.gem"))?;
-    let rules = rules.finish(&baker);
-    let reference = parity::Reference::capture(&baker)?;
+    let rules = rules.finish(&baker)?;
+    let mut reference = parity::Reference::capture(&baker)?;
     let unresolved = baker.unresolved;
     let mut slots = BTreeMap::new();
     for (name, (seq, info)) in baker.clips {
@@ -300,13 +416,17 @@ pub fn port(
         agent,
         donor_agent: donor_name,
         parity_passed: false,
+        measured_slots: 0,
+        deviation_skipped: 0,
         slots,
         reparent,
+        mesh_rescale: 1.,
         unresolved,
     };
     let mut output = super::port::stage(bundle, Some(&mut report), &opts)?;
     let name = &output.summary.package_name;
     let psa = PathBuf::from(format!("{name}/Models/{name}.psa"));
+    reference.rescale(report.mesh_rescale);
     reference.measure(
         output
             .files
@@ -314,10 +434,7 @@ pub fn port(
             .ok_or_else(|| ParseError::EmptyAsset(psa.display().to_string()))?,
         &mut report.slots,
     )?;
-    report.parity_passed = report
-        .slots
-        .values()
-        .all(|s| s.deviation || s.parity.as_ref().is_some_and(|p| p.passed));
+    report.require_parity()?;
     let json_error = |e: serde_json::Error| ParseError::Unsupported(e.to_string());
     output.files.insert(
         format!("{name}.bake_report.json").into(),
@@ -345,12 +462,17 @@ pub fn port(
             .mesh()
             .ok_or_else(|| ParseError::EmptyAsset("missing Golem mesh path".into()))?;
         let short = mesh.rsplit('.').next().unwrap_or(mesh);
-        output.files.insert(
-            format!("U2AnimRuntime/Classes/U2AnimRules_{short}.uc").into(),
-            rules
-                .unrealscript(short, mesh, record.species().unwrap_or_default())?
-                .into_bytes(),
-        );
+        let class = rules.unrealscript(short, mesh, record.species().unwrap_or_default())?;
+        let path = format!("U2AnimRuntime/Classes/U2AnimRules_{short}.uc");
+        if output.files.keys().any(|p| {
+            p.as_os_str()
+                .eq_ignore_ascii_case(std::ffi::OsStr::new(&path))
+        }) {
+            return Err(ParseError::Unsupported(format!(
+                "duplicate Golem rules class {short}"
+            )));
+        }
+        output.files.insert(path.into(), class.into_bytes());
         // Ship the matching runtime with the CLI. Multiple ports in the same
         // tree accumulate mesh classes without coupling character packages.
         macro_rules! stage_runtime {
@@ -555,6 +677,9 @@ impl Baker<'_> {
             .iter()
             .find(|s| s.name.eq_ignore_ascii_case(name))?
             .clone();
+        if seq.num_frames <= 0 || !seq.rate.is_finite() || seq.rate <= 0. {
+            return None;
+        }
         let apply_rate = number(apply, "RateMultiplier", 1.);
         let exact = offset * apply_rate + number(apply, "StartFrame", 0.);
         if !exact.is_finite() || exact < 0. || !(child.fps > 0. && script.fps > 0.) {
@@ -710,12 +835,7 @@ impl Baker<'_> {
             ],
             1.,
         );
-        self.copy("Idle_Rifle", &["AimFrwd_Fr01_LG", "IdleWaitBreathe01a"], 1.);
-        self.copy(
-            "Idle_Biggun",
-            &["AimFrwd_Fr01_SH", "AimFrwd_Fr01_LG", "IdleWaitBreathe01a"],
-            1.,
-        );
+        self.armed_idles();
         self.copy("gesture_point", &["U_N_SignalGo", "point"], 1.);
         for (slot, action) in [
             ("idle_chat", "IdleChat01_LG"),
@@ -747,27 +867,45 @@ impl Baker<'_> {
                 );
             }
         } else if self.skaarj {
-            for (i, action) in [
-                "AimFrwd_Fr01_SM",
-                "AimUp_Fr01_SM",
-                "AimDn_Fr01_SM",
-                "IdleWaitLook01_SM",
-                "IdleWaitLook02_SM",
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                self.copy(&format!("U2_Idle{}", i + 1), &[action], 1.);
-            }
-        } else {
-            for i in 2..=3 {
-                for (stance, ext) in [("Rifle", "LG"), ("Biggun", "SH")] {
-                    self.copy(
-                        &format!("U2_{stance}Idle{i}"),
-                        &[&format!("AimFrwd_Fr{i:02}_{ext}")],
-                        1.,
-                    );
-                }
+            self.ambient_idles();
+        }
+    }
+    fn ambient_idles(&mut self) {
+        for (i, action) in [
+            "AimFrwd_Fr01_SM",
+            "AimUp_Fr01_SM",
+            "AimDn_Fr01_SM",
+            "IdleWaitLook01_SM",
+            "IdleWaitLook02_SM",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            self.copy(&format!("U2_Idle{}", i + 1), &[action], 1.);
+        }
+    }
+
+    fn has_script(&self, name: &str) -> bool {
+        self.script(name).is_some()
+    }
+
+    fn armed_idles(&mut self) {
+        self.copy("Idle_Rifle", &["AimFrwd_Fr01_LG", "IdleWaitBreathe01a"], 1.);
+        self.copy(
+            "Idle_Biggun",
+            &["AimFrwd_Fr01_SH", "AimFrwd_Fr01_LG", "IdleWaitBreathe01a"],
+            1.,
+        );
+        if self.skaarj || self.gal.iter().any(|g| g.name == "A_Still") {
+            return;
+        }
+        for i in 2..=3 {
+            for (stance, ext) in [("Rifle", "LG"), ("Biggun", "SH")] {
+                self.copy(
+                    &format!("U2_{stance}Idle{i}"),
+                    &[&format!("AimFrwd_Fr{i:02}_{ext}")],
+                    1.,
+                );
             }
         }
     }
@@ -778,25 +916,28 @@ impl Baker<'_> {
             .into_iter()
             .find(|a| self.directives(a, "rate").next().is_some())
             .unwrap_or("A_S_Still");
-        self.copy(
-            "Crouch",
-            &["DuckBreathe_Fr01_LG", "DuckIdle01_LG", "stoop"],
-            1.,
-        );
+        let crouch = ["DuckBreathe_Fr01_LG", "DuckIdle01_LG", "stoop"];
+        self.copy("Crouch", &crouch, 1.);
+        // ArmorAnims steps left for both directions with a large weapon.
+        let one_way = self
+            .directives(still, "script")
+            .any(|s| s == "\"A_S_TurnLeftLarge\"")
+            && !self
+                .directives(still, "script")
+                .any(|s| s == "\"A_S_TurnRghtLarge\"");
         for (suffix, dir) in [("L", "Left"), ("R", "Rght")] {
-            let actions = [
-                format!("A_S_Turn{dir}None_GE0"),
-                format!("A_S_Turn{dir}Large"),
-                format!("A_S_Turn{dir}"),
-                format!("Turn{dir}"),
-            ];
-            for prefix in ["Turn", "Crouch_Turn"] {
-                self.copy(
-                    &format!("{prefix}{suffix}"),
-                    &actions.each_ref().map(String::as_str),
-                    self.rate(still),
-                );
-            }
+            let large = if one_way { "Left" } else { dir };
+            self.copy(
+                &format!("Turn{suffix}"),
+                &[
+                    &format!("A_S_Turn{large}Large"),
+                    &format!("A_S_Turn{dir}"),
+                    &format!("Turn{dir}"),
+                ],
+                self.rate(still),
+            );
+            // A_D_Still ignores Turning: a crouched pawn pivots in place.
+            self.copy(&format!("Crouch_Turn{suffix}"), &crouch, 1.);
         }
         for (suffix, dir) in [("F", "Frwd"), ("B", "Back"), ("L", "Left"), ("R", "Rght")] {
             self.movement(
@@ -1011,6 +1152,13 @@ impl Baker<'_> {
                     }
                 }
             }
+            for weapon in ["LG", "SH"] {
+                if let Some(clip) = self.resolve(&format!("U_N_{weapon}_DuckWalkFire"), 1., true) {
+                    self.put(&format!("U2_{weapon}_DuckWalk"), clip);
+                }
+            }
+        } else if let Some(clip) = self.resolve("U_N_LG_DuckAmbientA", 1., true) {
+            self.put("U2_LG_DuckAmbient", clip);
         }
         for (stance, weapon, idle) in [
             ("Rifle", "LG", "Idle_Rifle"),
@@ -1254,6 +1402,7 @@ fn held_pose(
 mod tests {
     use super::*;
     use crate::ir::{IrBone, IrBoneTrack, IrInfluence, IrSkeletalMesh, IrVertex};
+    use crate::ut2004_port::pose::qrot;
     use crate::ut2004_port::pose::{len, rotator_quat};
 
     fn sample() -> IrAnimSequence {
@@ -1320,12 +1469,12 @@ mod tests {
         let source = [sample()];
         let mut b = baker(&mesh, &source, vec![direct("Move", 0.)]);
         b.copy("Idle_Rifle", &["Move"], 1.);
-        let rules = rules::Rules::personality(&b);
+        let rules = rules::Rules::personality(&b).unwrap();
         for slot in ["RunF", "DodgeF", "U2_DodgeF", "TurnL", "TurnR"] {
             b.copy(slot, &["Move"], 1.);
         }
         // A spare raw dodge must not override an authored flip.
-        let rules = rules.finish(&b);
+        let rules = rules.finish(&b).unwrap();
         let uc = rules
             .unrealscript("DemoMesh", "Demo.DemoMesh", "Demo.MySpecies")
             .unwrap();
@@ -1335,6 +1484,11 @@ mod tests {
         assert!(uc.contains("Actions(1)=(Slot=RunF,Clip=RunF,"));
         assert_eq!(uc.matches("    Turns(").count(), 4);
         assert!(uc.contains("LookCount=0"));
+        for bad in ["", "Foo.Bar", "bad-name", "A/B", "é"] {
+            assert!(rules.unrealscript(bad, "Demo.DemoMesh", "").is_err());
+        }
+        b.copy("", &["Move"], 1.);
+        assert!(rules::Rules::personality(&b).is_err());
         assert!(!uc.contains("Slot=U2_") && !uc.contains("bPose=True"));
         assert!(rules
             .unrealscript("DemoMesh", "Demo.DemoMesh", "bad\"\n")
@@ -1400,25 +1554,201 @@ mod tests {
     }
 
     #[test]
-    fn offline_socket_uses_local_skinned_palm_and_ignores_attachment_geometry() {
-        let mut ch = IrCharacter::new("palm");
-        let mut hand = IrBone::new("Bip01 R Hand", -1);
-        hand.bind_translation = [5., 10., 5.];
-        hand.bind_rotation = rotator_quat([0, 16384, 0]);
-        ch.skeleton.add_bone(hand);
-        ch.skeleton.add_bone(IrBone::new("Bip01 R Finger1", 0));
-        ch.skeleton.add_bone(IrBone::new("Bone_weapon", 0));
-        for (bone, x) in [(0, 1.), (0, 2.), (1, 3.), (1, 4.), (2, 100.)] {
-            let mut v = IrVertex::new([5., 10. + x, 5.], [0.; 2]);
-            v.influences.push(IrInfluence { bone, weight: 1. });
-            ch.mesh.vertices.push(v);
+    fn parity_uses_the_output_frame_interval_for_held_exits() {
+        use crate::export::psa::export_psa;
+        let mut mesh = IrSkeletalMesh::new("test");
+        mesh.skeleton.add_bone(IrBone::new("Bip01 Spine1", -1));
+        let mut source = [sample()];
+        source[0].tracks[0].rotations.clear();
+        let mut b = baker(&mesh, &source, vec![direct("idle", 0.), direct("pose", 1.)]);
+        b.copy("Idle_Rifle", &["idle"], 1.);
+        b.copy("DodgeF", &["pose"], 1.);
+        let reference = parity::Reference::capture(&b).unwrap();
+        let (idle, base) = b.clips.remove("Idle_Rifle").unwrap();
+        let (mut seq, mut info) = b.clips.remove("DodgeF").unwrap();
+        info.base = Some("Idle_Rifle".into());
+        info.envelope = Some(Envelope {
+            blend_in_s: 0.2,
+            hold_s: 0.2,
+            blend_out_s: 0.2,
+        });
+        info.rate = 10.;
+        seq.rate = info.rate;
+        seq.num_frames = 6;
+        seq.tracks[0].times = (0..6).map(|i| i as f32 / 10.).collect();
+        seq.tracks[0].translations = [0., 0.5, 1., 1., 0.5, 0.].map(|x| [x, 0., 0.]).into();
+        let bytes = export_psa(&mesh.skeleton, &[idle, seq]).unwrap();
+        let mut slots = BTreeMap::from([("Idle_Rifle".into(), base), ("DodgeF".into(), info)]);
+        reference.measure(&bytes, &mut slots).unwrap();
+        assert!(slots["DodgeF"].parity.as_ref().unwrap().passed);
+    }
+
+    #[test]
+    fn parity_requires_a_real_measurement_and_fails_closed() {
+        let mesh = IrSkeletalMesh::new("test");
+        let source = [sample()];
+        let b = baker(&mesh, &source, vec![direct("run", 0.)]);
+        let (_, mut slot) = b.resolve("run", 1., true).unwrap();
+        let mut report = BakeReport {
+            agent: "test".into(),
+            donor_agent: None,
+            slots: BTreeMap::new(),
+            parity_passed: false,
+            measured_slots: 0,
+            deviation_skipped: 0,
+            reparent: reparent::Audit::default(),
+            mesh_rescale: 1.,
+            unresolved: BTreeMap::new(),
+        };
+        assert!(report.require_parity().is_err());
+        slot.deviation = true;
+        report.slots.insert("HitF".into(), slot.clone());
+        assert!(report.require_parity().is_err());
+        assert_eq!(report.deviation_skipped, 1);
+        slot.deviation = false;
+        report.slots.insert("RunF".into(), slot.clone());
+        assert!(report.require_parity().is_err());
+        slot.parity = Some(parity::Measurement::default());
+        report.slots.insert("RunF".into(), slot);
+        assert!(report
+            .require_parity()
+            .unwrap_err()
+            .to_string()
+            .contains("RunF"));
+        assert!(!report.parity_passed);
+    }
+
+    #[test]
+    fn parity_rejects_invalid_clocks_dependencies_bind_and_skips() {
+        use crate::export::psa::export_psa;
+        let mut mesh = IrSkeletalMesh::new("test");
+        for (i, bone) in ["root", "Bip01 Spine1", "child"].iter().enumerate() {
+            mesh.skeleton.add_bone(IrBone::new(*bone, i as i32 - 1));
         }
-        ch.sync_mesh_skeleton();
-        let mut tags = vec![];
-        palm_socket(&mut ch, &mut tags).unwrap();
-        assert_eq!(tags[0].tag, "righthand");
-        let local = ch.skeleton.bones[3].bind_translation;
-        assert!(len(sub(local, [2.5, 0., 0.])) < 1e-5);
+        let source = [sample()];
+        let mut b = baker(&mesh, &source, vec![direct("run", 0.)]);
+        b.copy("RunF", &["run"], 1.);
+        let reference = parity::Reference::capture(&b).unwrap();
+        let (seq, info) = b.clips.remove("RunF").unwrap();
+        let export =
+            |skel: &crate::ir::IrSkeleton| export_psa(skel, std::slice::from_ref(&seq)).unwrap();
+        let bytes = export(&mesh.skeleton);
+        let check = |data: &[u8], slot: Slot| {
+            reference.measure(data, &mut BTreeMap::from([("RunF".into(), slot)]))
+        };
+        check(&bytes, info.clone()).unwrap();
+        let mut bad = info.clone();
+        bad.base = Some("missing".into());
+        assert!(check(&bytes, bad).is_err());
+        let mut bad = info.clone();
+        bad.playback[0].bone_frames = "missing".into();
+        assert!(check(&bytes, bad).is_err());
+        let mut bad = info.clone();
+        bad.playback[0].script_fps = 0.;
+        assert!(check(&bytes, bad).is_err());
+        let mut bad = info.clone();
+        bad.playback.clear();
+        assert!(check(&bytes, bad.clone()).is_err());
+        bad.deviation = true;
+        bad.agent_action = "stock".into();
+        bad.reason = Some("unexpected stock run".into());
+        assert!(check(&bytes, bad).is_err());
+        let mut wrong = mesh.skeleton.clone();
+        wrong.bones[2].parent = 0;
+        assert!(check(&export(&wrong), info.clone()).is_err());
+        let mut wrong = mesh.skeleton.clone();
+        wrong.bones[1].bind_translation[0] += 1.;
+        assert!(check(&export(&wrong), info.clone()).is_err());
+        let header = bytes.windows(8).position(|w| w == b"ANIMINFO").unwrap() + 32;
+        for offset in [152, 164] {
+            let mut invalid = bytes.clone();
+            invalid[header + offset..header + offset + 4].fill(0);
+            assert!(check(&invalid, info.clone()).is_err());
+        }
+    }
+
+    #[test]
+    fn socket_hangs_the_rifle_grip_between_the_aiming_fingers() {
+        let aim = |mount: bool, left: V3| {
+            let mut ch = IrCharacter::new("hand");
+            let mut hand = IrBone::new("Bip01 R Hand", -1);
+            hand.bind_translation = [10., 10., 40.];
+            hand.bind_rotation = rotator_quat([0, 16384, 0]);
+            ch.skeleton.add_bone(hand);
+            for (name, at) in [("Finger01", [0., 4., 2.]), ("Finger21", [0., 4., -2.])] {
+                let mut finger = IrBone::new(format!("Bip01 R {name}"), 0);
+                finger.bind_translation = at;
+                ch.skeleton.add_bone(finger);
+            }
+            let mut support = IrBone::new("Bip01 L Finger21", -1);
+            support.bind_translation = left;
+            ch.skeleton.add_bone(support);
+            if mount {
+                ch.skeleton.add_bone(IrBone::new("handpointR02", 0));
+            }
+            ch.animations.push(IrAnimSequence::new("Idle_Rifle"));
+            ch.sync_mesh_skeleton();
+            let mut tags = vec![];
+            weapon_socket(&mut ch, &mut tags).unwrap();
+            weapon_socket(&mut ch, &mut tags).unwrap();
+            assert_eq!(tags.len(), 1);
+            assert_eq!(
+                (tags[0].tag.as_str(), tags[0].rot),
+                ("righthand", Some((128, 64, 64)))
+            );
+            ch
+        };
+        for mount in [true, false] {
+            let ch = aim(mount, [0., 500., 0.]);
+            let rig = Rig::new(&ch.mesh);
+            let pose = rig.globals_at(None, 0.);
+            let socket = rig.bone("ut_righthand").unwrap();
+            assert_eq!(
+                rig.parents[socket] as usize,
+                rig.bone(if mount {
+                    "handpointR02"
+                } else {
+                    "Bip01 R Hand"
+                })
+                .unwrap()
+            );
+            let rot = rig.bone_rot_pawn(&pose, socket);
+            let (forward, up) = (qrot(rot, [0., 0., -1.]), qrot(rot, [0., 1., 0.]));
+            let right = qrot(rot, [-1., 0., 0.]);
+            // The handpoint turned with the hand: its +Y now faces pawn -X.
+            let barrel = if mount { [-1., 0., 0.] } else { [1., 0., 0.] };
+            assert!(len(sub(forward, barrel)) < 1e-5, "{mount} {forward:?}");
+            assert!(len(sub(up, [0., 0., 1.])) < 1e-5);
+            // RelativeLocation (20,-5,0) at mesh scale 1, grip (-5.4,0,-0.9).
+            let grip = add(
+                rig.bone_pawn(&pose, socket),
+                add(
+                    add(scale(forward, 14.6), scale(right, -5.)),
+                    scale(up, -0.9),
+                ),
+            );
+            let pinch = scale(
+                add(
+                    rig.bone_pawn(&pose, rig.bone("Bip01 R Finger01").unwrap()),
+                    rig.bone_pawn(&pose, rig.bone("Bip01 R Finger21").unwrap()),
+                ),
+                0.5,
+            );
+            assert!(len(sub(grip, pinch)) < 1e-4, "{mount} {grip:?} {pinch:?}");
+        }
+        // A left hand near the foregrip takes half of what is left.
+        let alone = aim(false, [0., 500., 0.]).skeleton.bones[4].bind_translation;
+        let held = {
+            let ch = aim(false, [0., 500., 0.]);
+            let rig = Rig::new(&ch.mesh);
+            let pinch = rig.bone_pawn(&rig.globals_at(None, 0.), 1);
+            let fore = add(pinch, [16.2, 0., -2. - 1.02]);
+            aim(false, add(fore, [4., 0., 0.])).skeleton.bones[4].bind_translation
+        };
+        assert!(
+            (len(sub(alone, held)) - 2.).abs() < 1e-3,
+            "{alone:?} {held:?}"
+        );
     }
 
     #[test]
@@ -1551,8 +1881,11 @@ mod tests {
             agent: "test".into(),
             donor_agent: None,
             parity_passed: false,
+            measured_slots: 0,
+            deviation_skipped: 0,
             slots: BTreeMap::new(),
             reparent: reparent::Audit::default(),
+            mesh_rescale: 1.,
             unresolved: b.unresolved,
         };
         report.fill_missing(&mut ch, &stock).unwrap();

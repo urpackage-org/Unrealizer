@@ -1,8 +1,8 @@
 # U2AnimRules generator contract
 
-The declaration in [Classes/U2AnimRules.uc](Classes/U2AnimRules.uc) defines the interface. Emit one **concrete**, data-only class per mesh into `U2AnimRuntime/Classes/U2AnimRules_<MeshObjectName>.uc`. Use the mesh object's short Unreal name verbatim, including any `Mesh` suffix. The filename and class name must agree. Make short names unique across the build. The class lives in **U2AnimRuntime**, separate from the character package, so the latter can load on its own.
+The declaration in [Classes/U2AnimRules.uc](Classes/U2AnimRules.uc) defines the interface. Emit one **concrete**, data-only class per mesh into `U2AnimRuntime/Classes/U2AnimRules_<MeshObjectName>.uc`. Use the mesh object's short Unreal name verbatim, including any `Mesh` suffix. The filename and class name must agree. Use only ASCII letters, digits and underscores. Short names must be nonempty and unique across the build, ignoring case. The class lives in **U2AnimRuntime**, separate from the character package, so the latter can load on its own.
 
-The mutator spawns one replicated director. On each non-dedicated viewer, `FindRules` loads `U2AnimRuntime.U2AnimRules_` plus `Model.Name`, checks the full mesh path and caches both hits and misses. The timer checks species before spawning the local driver. There is no class registry to edit. Rebuild the shared package with **all** desired subclasses and restart the match after a change. The generator takes both paths from the final UPL, including a custom voice species when present.
+The mutator spawns one replicated director. On each non-dedicated viewer, `FindRules` loads `U2AnimRuntime.U2AnimRules_` plus `Model.Name`, checks the full mesh path and caches matches. Misses expire after five seconds. The timer checks species before spawning the local driver. There is no class registry to edit. Rebuild the shared package with **all** desired subclasses and restart the match after a change. The generator takes both paths from the final UPL, including a custom voice species when present.
 
 Use ordinary UT2004 `defaultproperties` syntax, one entry per line, contiguous zero-based indices, plain decimal numbers, `True` or `False`, and double quotes around paths and names with spaces. Times are game seconds. Angles are degrees. Names compare case-insensitively. Missing names are `None`. Omitted fields of new array entries start at zero, false or None. Replace inherited look records in full. Emit finite nonnegative times, valid skeleton roots and existing clips. The runtime trusts the skeleton data.
 
@@ -13,9 +13,9 @@ Use ordinary UT2004 `defaultproperties` syntax, one entry per line, contiguous z
 | MeshPath | string | Required exact object path from the UPL Mesh field, e.g. `U2R4MarineBake.U2R4MarineBakeMesh`. No type prefix or quotes inside the value. A mismatch disables binding. |
 | SpeciesPath | string | Empty by default. If set, additionally require an xPawn with this exact species class path, e.g. `XGame.SPECIES_Merc`. A shared stock species alone never opts a mesh in. |
 | Actions | array<ActionRule> | One record per mapped native slot. First match wins. Empty by default. |
-| RifleRun, BiggunRun | ActionRule | Optional slotless ambient upper loops for standing runs. Use Clip and BlendIn. Start all five mask stages at the ground phase, then advance on the clip clock. Empty on Skaarj. |
+| Holds | array<HoldRule> | Ambient weapon hold for each `WeaponIdle` and `Stance` (`Stand`, `Walk`, `Run`, `Crouch`, `CrouchWalk`). Use Clip, BlendIn and, for runs, bSyncAnimAll to enter at the ground phase. A missing row leaves the arms to the body clip. Generated rows use AmbientAlert, the state U2 sends for real players. Skaarj has only `Crouch`. |
 | Idles | array<IdleRule> | Standing idle choices. Empty keeps native idle. |
-| Turns | array<TurnRule> | Standing and crouched turn buckets. Empty leaves turn selection to UT. |
+| Turns | array<TurnRule> | Standing turn buckets. U2's crouched state has no turn branch, so generated rules carry no crouched rows. Empty leaves turn selection to UT. |
 | Look | array<LookRule> | Ordered parent-to-child cumulative targets, optionally followed by two sibling eyes. Inherits four Armor records. Use the first LookCount records. |
 | LookCount | int | Number of active parent-to-child entries, default 4. Set 0 to keep native torso control. Values greater than 6 or the available length also leave native control enabled. |
 | Upper | UpperMask | Five subtree roots, default Bip01 names below. |
@@ -44,7 +44,7 @@ Use ordinary UT2004 `defaultproperties` syntax, one entry per line, contiguous z
 
 Ground selection uses the pawn's F/B/L/R `MovementAnims`, `WalkAnims`, `CrouchAnims` and `IdleCrouchAnim`. Supply matching rows such as `RunF`, `WalkB`, `CrouchR` and `Crouch` for rate-1 playback. Give a dodge the matching directional run row for its underlying cycle. Keep Hold zero for ground loops. GAL `syncchannel AnimAll` opts movement cycles into phase transfer. A missing ground row releases to native movement.
 
-Air inputs come from `TakeoffStillAnim`, `TakeoffAnims`, `DodgeAnims`, `DoubleJumpAnims`, xPawn `WallDodgeAnims`, `Jump_Land` and `LandAnims`. Emit separate entries for all available directions. Ordinary midair playback stays native. A dodge takes priority over a landing while its envelope runs. For authored flips and moving lands, play the clip through or use its actual lock duration. Do not freeze it as if it were a two-frame pose.
+Air inputs come from `TakeoffStillAnim`, `TakeoffAnims`, `DodgeAnims`, `DoubleJumpAnims`, xPawn `WallDodgeAnims`, `Jump_Land` and `LandAnims`. Emit separate entries for all available directions. Ordinary midair playback stays native. A qualifying landing during a dodge waits until the dodge envelope ends. Another takeoff cancels the pending landing. For authored flips and moving lands, play the clip through or use its actual lock duration. Do not freeze it as if it were a two-frame pose.
 
 Weapon inputs are the actual sequences played on channel 1, typically `Rifle_Aimed`, `Rifle_Burst`, `Biggun_Aimed`, `Biggun_Burst` and `Weapon_Switch`. Map the names used by the target pawn. Unmapped channel-1 actions retain native control. Register `HitF`, `HitB`, `HitL`, `HitR` and optionally `Hit_Head` for the Spine1 reaction layer. No GAL U2_Hit clip exists. Synthesized flinches approximate U2_HitRagdoll.
 
@@ -116,7 +116,7 @@ The driver subtracts the preceding smoothed cumulative target before applying ea
 | Armor still | Three equal-weight poses per weapon family, 2–5 s between draws, 0.4 s in. |
 | Aida still | Own three breathing poses with weights 3/1/1, 3–5 s, 0.5 s in. MercFem supplies movement and combat. |
 | Skaarj still | Baked ambient pool with weights 2/2/1/2/1, outer 1–3 s timer, 0.3 s in. UT has no U2 ambient/lowered state. The nested normal/ambient choice is approximated by the selected pool. |
-| Turns | Emit 0/45/90/135° for each available stance. Reuse the baked pair across equivalent buckets. A turn occupies the body layer through release. Interpret Pawn.MinIsTurningRate 1000 as Unreal rotation units/s, or 5.493164°/s. The observed yaw gap approximates U2's desired rotation. |
+| Turns | Emit 0/45/90/135° for standing turns, using the large-weapon clips. Armor steps left in both directions, as U2 does. A crouched pawn keeps its crouch pose. Reuse the baked pair across equivalent buckets. A turn occupies the body layer through release. Interpret Pawn.MinIsTurningRate 1000 as Unreal rotation units/s, or 5.493164°/s. The observed yaw gap approximates U2's desired rotation. |
 | Unspecified transitions | Use the incoming run blend for idle, ground, switch and turn releases (0.2 s on Armor and MercFem, 0.4 s on Skaarj). A missing idle timer uses 2–5 s. MoveThreshold 5 and LandSpeed 100 are UT tuning values. |
 | Fire and switch | Aimed plays once, Burst loops. Use raw `U2_<family>_<action>` with 0.07538 s in and xPawn's 0.12 s release. Skaarj borrows that entry time. Crouched shots use the crouch variant while retaining the native release trigger. The concatenated `Weapon_Switch` already has graded keys, so only it sets bPreMasked. |
 | Air and hits | All three directional dodge families share the raw held dodge where authored. Skaarj releases over 0.4 s. MercFem flips and rolls keep their own UT clips and a 1 s lock including the 0.3 s entry. Takeoff locks include their tween too. Moving lands advance on the raw clip clock for the 0.1 + 0.1 s envelope. Stationary landing holds key zero. Synthesized hit keys already include recovery. |
@@ -126,7 +126,7 @@ Footsteps already live in the character import script. The driver disables dupli
 
 ## Compilable excerpt
 
-This excerpt shows a subset of generated MarineMedium rows. The generator also emits the remaining actions, both stance tables, full look records and mask roots.
+This excerpt shows a subset of generated MarineMedium rows. The generator also emits the remaining actions, the other holds, full look records and mask roots.
 
 ```uc
 class U2AnimRules_MarineMediumMesh extends U2AnimRules;
@@ -137,7 +137,9 @@ defaultproperties
     SpeciesPath="xGame.SPECIES_Merc"
     TurnRateThreshold=5.493164
     Idles(0)=(WeaponIdle=Idle_Rifle,Clip=Idle_Rifle,Weight=1)
-    Turns(0)=(MinDegrees=0,LeftClip=TurnL,RightClip=TurnR,bCrouched=False,BlendIn=0.4,Hold=0,BlendOut=0.2)
+    Turns(0)=(MinDegrees=0,LeftClip=TurnL,RightClip=TurnR,BlendIn=0.4,Hold=0,BlendOut=0.2)
+    Holds(0)=(WeaponIdle=Idle_Rifle,Stance=Stand,Clip=U2_LG_AmbientAlert,BlendIn=0.5)
+    Holds(2)=(WeaponIdle=Idle_Rifle,Stance=Run,Clip=U2_LG_AmbientAlertRun,BlendIn=0.5,bSyncAnimAll=True)
     Actions(0)=(Slot=RunF,Clip=RunF,BlendIn=0.2,Hold=0,BlendOut=0.2,bSyncAnimAll=True)
     Actions(1)=(Slot=DodgeF,Clip=U2_DodgeF,BlendIn=0.4,Hold=0.4,BlendOut=0.2,bPose=True,PoseFrame=0)
     Actions(2)=(Slot=Jump_Land,Clip=U2_Jump_Land,BlendIn=0.1,Hold=0.1,BlendOut=0,bPose=True,PoseFrame=0)

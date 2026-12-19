@@ -6,7 +6,9 @@ struct MeshEntry
 {
     var Mesh Model;
     var U2AnimRules Rules;
+    var float RetryAt;
 };
+var int MutatorCount;
 var array<MeshEntry> Models;
 var array<U2AnimDriver> Drivers;
 
@@ -14,7 +16,7 @@ simulated event PostBeginPlay()
 {
     Super.PostBeginPlay();
     if (Level.NetMode != NM_DedicatedServer)
-        SetTimer(0.25, true);
+        SetTimer(0.1, true);
 }
 
 simulated function U2AnimRules FindRules(Mesh Model)
@@ -24,11 +26,18 @@ simulated function U2AnimRules FindRules(Mesh Model)
 
     for (I = 0; I < Models.Length; ++I)
         if (Models[I].Model == Model)
-            return Models[I].Rules;
+            break;
 
-    // Negative cache too. No loads, strings or dynamic array growth in pawn Tick.
-    Models.Length = I + 1;
-    Models[I].Model = Model;
+    if (I == Models.Length)
+    {
+        Models.Length = I + 1;
+        Models[I].Model = Model;
+    }
+    else if (Models[I].Rules != None || Level.TimeSeconds < Models[I].RetryAt)
+        return Models[I].Rules;
+
+    // A late package load can turn a miss into a hit. Throttle stock meshes.
+    Models[I].RetryAt = Level.TimeSeconds + 5.0;
     RC = class<U2AnimRules>(DynamicLoadObject(
         "U2AnimRuntime.U2AnimRules_" $ Model.Name, class'Class', true));
     if (RC != None && RC.default.MeshPath ~= string(Model))

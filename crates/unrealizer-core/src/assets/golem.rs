@@ -403,6 +403,17 @@ impl<'a> GolemFile<'a> {
         }
     }
 
+    /// The skeleton this file carries, bind pose included: the named one, or
+    /// the first.
+    pub fn hierarchy(&self, name: Option<&str>) -> Result<Option<IrSkeleton>> {
+        self.objects
+            .iter()
+            .filter(|o| o.class_name == "GemBoneHierarchy")
+            .find(|o| name.is_none_or(|n| o.name.eq_ignore_ascii_case(n)))
+            .map(|o| Ok(read_bone_hierarchy(self, o)?.0))
+            .transpose()
+    }
+
     /// Names of imported objects with `class_name` (e.g. `"GemScripts"`).
     pub fn imported_by_class(&self, class_name: &str) -> Vec<String> {
         self.imports

@@ -6,21 +6,22 @@ Current status of the ICM development stages. Every push and PR runs
 `cargo build --workspace` + `cargo test --workspace` via
 `.github/workflows/ci.yml`.
 
-## Unreal II Golem bake and runtime (2026-12-16, round 6 on 2026-12-19)
+## Unreal II Golem bake and runtime (2026-12-16, rounds 6 and 7 on 2026-12-19)
 
-**Status: gun grip, gun hold and borrowed moves fixed for three test characters. Waiting for the owner's visual review.** MarineMedium, Aida and SkaarjLight were filmed in the UT2004 test sandbox beside the round 3 port and stock Natron. Nothing is installed to Steam, pushed or merged. The other 34 characters haven't been rebaked.
+**Status: gun grip, gun hold and borrowed moves fixed for four test characters. Waiting for the owner's visual review.** MarineMedium, Aida and SkaarjLight were filmed in the UT2004 test sandbox beside the round 3 port and stock Natron. MarineHeavy was filmed beside MarineMedium. Nothing is installed to Steam, pushed or merged. The other 33 characters haven't been rebaked.
 
 - Guns hang from U2's `handpointR02` (Aida: `Bip01 R Hand`) and point where U2 aims them. The mesh is rescaled to the stock `MESH SCALE`.
 - MercFem clips are rebased onto Aida's own resting pose, so her two-handed aim no longer splays.
 - The runtime plays U2's arm hold over standing, walking, turning, running, jumping and crouch walking. Turns use the large-weapon clips. Skaarj clips carry the gun themselves.
 - The walk test no longer drops characters on every step. Round 3 to 5 walk films are unreliable.
+- MarineHeavy follows HeavyArmor's own rules: whole-body shots when still, and no separate gun hold while walking, turning or crouching. See [round 7](docs/findings.md#golem-round-7-heavyarmors-own-holds-and-whole-body-shots-2026-12-19).
 - [Round 6 findings](docs/findings.md#golem-round-6-gun-grip-borrowed-clips-and-the-walk-test-2026-12-19) give the U2 rules and measurements.
 
 Still open:
 
 - Feet slide because UT2004 pawns run at 440 and U2's clips are authored for about 214. Speeding up the clips would fix the feet and change U2's timing.
 - The port report still fails `weapons` on all three because the right hand differs from the stock pose, and `vehicles` on Aida and SkaarjLight. A few U2 loops have a visible seam in the source clips.
-- HeavyArmor has its own hold rules and isn't covered. Skaarj leg twist is off because the source gives no yaw value. Network play and Windows 3369 are untested.
+- HeavyArmor's hurt pose and its walking arms haven't been compared with U2. Skaarj leg twist is off because the source gives no yaw value. Network play and Windows 3369 are untested.
 - [Golem bake](docs/ut2004-porting.md#opt-in-to-golem-agent-timing) and [runtime build](runtime/U2AnimRuntime/README.md) describe usage.
 
 ## Animation 1:1 Parity Across UE1–UE5 & `v0.3.32` Release (2026-12-16)

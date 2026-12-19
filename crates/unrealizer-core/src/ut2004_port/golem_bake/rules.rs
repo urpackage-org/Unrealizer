@@ -95,6 +95,12 @@ fn branch<'a>(b: &'a Baker<'_>, seq: &str, s: &'a Slot) -> &'a str {
     if s.agent_action.starts_with("Event_") {
         return &s.agent_action;
     }
+    if seq.starts_with("U2_") && seq.ends_with("Still") {
+        return "U_Default";
+    }
+    if seq.contains("Turn") && b.gal.iter().any(|g| g.name == "A_S_Turning") {
+        return "A_S_Turning";
+    }
     if seq.contains("Turn") || seq.contains("Idle") || seq == "idle_chat" {
         return standing(b);
     }
@@ -214,7 +220,8 @@ impl Rules {
                 .next_back()
                 .ok_or_else(|| ParseError::EmptyAsset("empty Golem sequence name".into()))?;
             let action = branch(b, seq, s);
-            let fire = s.agent_action.ends_with("_Fire") || s.agent_action.ends_with("_FireRapid");
+            let fire = action != "U_Default"
+                && (s.agent_action.ends_with("_Fire") || s.agent_action.ends_with("_FireRapid"));
             let ambient = s.agent_action.starts_with("U_N_") && s.agent_action.contains("Ambient");
             let blend = if fire {
                 self.fire_blend_s
@@ -302,10 +309,12 @@ impl Rules {
         // U2.u supplies TurnAngle separately from the bIsTurning gate.
         // Armor's four GE branches resolve to the same clip for each side.
         if b.clips.contains_key("TurnL") && b.clips.contains_key("TurnR") {
+            let clear = b.directives("A_S_Turning", "set").any(|s| s == "AnimUpper");
             for degrees in [0, 45, 90, 135] {
                 self.turns.push(json!({
                     "min_deg": degrees, "min_rot_units": degrees*8192/45,
-                    "left_seq": "TurnL", "right_seq": "TurnR"
+                    "left_seq": "TurnL", "right_seq": "TurnR",
+                    "clear_anim_upper": clear
                 }));
             }
         }
@@ -473,8 +482,9 @@ impl Rules {
         // A_D_Still has no turning branch, so there are no crouched rows.
         if let (Some(l), Some(r)) = (self.action("TurnL"), self.action("TurnR")) {
             for (index, turn) in self.turns.iter().enumerate() {
-                writeln!(out, "    Turns({index})=(MinDegrees={},LeftClip={},RightClip={},BlendIn={},Hold={},BlendOut={run})",
-                    turn["min_deg"], l.runtime_sequence, r.runtime_sequence, l.timing.blend_in_s, l.timing.hold_s).unwrap();
+                writeln!(out, "    Turns({index})=(MinDegrees={},LeftClip={},RightClip={},BlendIn={},Hold={},BlendOut={run}{})",
+                    turn["min_deg"], l.runtime_sequence, r.runtime_sequence, l.timing.blend_in_s, l.timing.hold_s,
+                    if turn["clear_anim_upper"] == true { ",bClearUpper=True" } else { "" }).unwrap();
             }
         }
         self.write_actions(&mut out, run);
@@ -544,6 +554,14 @@ impl Rules {
             if slot.ends_with("_Burst") {
                 out.push_str(",bLoop=True");
             }
+            if let Some(still) = self.action(&format!("U2_{slot}Still")).filter(|_| fire) {
+                write!(
+                    out,
+                    ",StillClip={},StillBlendIn={}",
+                    still.sequence, still.timing.blend_in_s
+                )
+                .unwrap();
+            }
             if a.baked_mask && a.sequence == a.runtime_sequence {
                 out.push_str(",bPreMasked=True");
             }
@@ -570,6 +588,9 @@ impl Rules {
         }
         // U2Weapon.PawnAgentEvent sends AmbientAlert for every real player.
         let mut index = 0;
+        let heavy = self
+            .action("U2_LG_AmbientAlert")
+            .is_some_and(|a| a.agent.contains("HeavyArmor"));
         for (weapon, family) in [("LG", "Idle_Rifle"), ("SH", "Idle_Biggun")] {
             for (stance, state) in [
                 ("Stand", "AmbientAlert"),
@@ -578,6 +599,13 @@ impl Rules {
                 ("Crouch", "AmbientAlert"),
                 ("CrouchWalk", "DuckWalk"),
             ] {
+                // HeavyArmor maps every weapon type to LG and clears the layer
+                // while ducked. It names U_N_LG_AmbientAlertWalk for a walk,
+                // which does not exist, so the walk cycle keeps its own arms.
+                let weapon = if heavy { "LG" } else { weapon };
+                if heavy && !matches!(stance, "Stand" | "Run") {
+                    continue;
+                }
                 let a = self.action(&format!("U2_{weapon}_{state}")).or_else(|| {
                     // Skaarj has one crouched hold and no shoulder set.
                     (stance == "Crouch")
@@ -585,10 +613,6 @@ impl Rules {
                         .flatten()
                 });
                 let Some(a) = a else { continue };
-                // Its U_N_Default clears AnimUpper while ducked.
-                if stance.starts_with("Crouch") && a.agent.contains("HeavyArmor") {
-                    continue;
-                }
                 write!(
                     out,
                     "    Holds({index})=(WeaponIdle={family},Stance={stance},Clip={},BlendIn={}",

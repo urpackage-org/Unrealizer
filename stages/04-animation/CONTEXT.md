@@ -35,7 +35,7 @@ Animation sequence deserialization, decompression, IR conversion, and re-compres
 
 ## Audit
 
-- [Golem agent bake](output/2026-12-16-golem-bake.md) — **partial / visual parity FAILED in owner review (gun at hip, Skaarj twist off, runtime unverified on screen)**; data-level pass for 298 fixed-action PSA comparisons across MarineMedium, SkaarjLight and Aida with MercFem. The [3374 runtime check](output/2026-12-16-golem-runtime.md) also passed all three mesh bindings, idle and burst playback. Visual aim and dynamic strafe parity remain open.
+- [Golem agent bake](output/2026-12-16-golem-bake.md) — **partial / visual parity FAILED in owner review (gun at hip, Skaarj twist off, runtime unverified on screen)**; data-level pass for 298 fixed-action PSA comparisons across MarineMedium, SkaarjLight and Aida with MercFem. The [3374 runtime check](output/2026-12-16-golem-runtime.md) also passed all three mesh bindings, idle and burst playback. Visual aim and dynamic strafe parity remain open. Rounds 6 and 7 (2026-12-19) fixed the gun grip and added HeavyArmor's own rules; owner review is pending.
 
 - Extract UT99 player animation, verify frame count and bone track count — **partial**: UE1 `UPak.u` has LodMesh, not `USkeletalMesh`. Real UE2 `HumanFemaleA.ukx` exports **89 sequences** on a 31-bone skeleton to glTF.
 - Convert UE2 animation to UE4, verify playback on skeleton in editor — **pass** via glTF interchange (`unrealizer export HumanFemaleA.ukx`). Cooked AnimSequence writer is not started.

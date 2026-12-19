@@ -890,6 +890,17 @@ impl Baker<'_> {
     }
 
     fn armed_idles(&mut self) {
+        // HeavyArmor's A_S_Still names one body idle for every weapon.
+        if self
+            .directives("A_S_Still", "script")
+            .any(|s| s == "\"A_S_Still\"")
+            && self.has_script("A_S_Still")
+        {
+            for slot in ["Idle_Rifle", "Idle_Biggun"] {
+                self.copy(slot, &["A_S_Still"], 1.);
+            }
+            return;
+        }
         self.copy("Idle_Rifle", &["AimFrwd_Fr01_LG", "IdleWaitBreathe01a"], 1.);
         self.copy(
             "Idle_Biggun",
@@ -1160,6 +1171,10 @@ impl Baker<'_> {
         } else if let Some(clip) = self.resolve("U_N_LG_DuckAmbientA", 1., true) {
             self.put("U2_LG_DuckAmbient", clip);
         }
+        // HeavyArmor forces a whole-body shot while standing or ducked still.
+        let still = self
+            .directives("U_Default", "script")
+            .any(|s| s.contains("\"Still\""));
         for (stance, weapon, idle) in [
             ("Rifle", "LG", "Idle_Rifle"),
             ("Biggun", "SH", "Idle_Biggun"),
@@ -1167,9 +1182,26 @@ impl Baker<'_> {
         ] {
             for (slot, state) in [("Aimed", "Fire"), ("Burst", "FireRapid")] {
                 let name = format!("{stance}_{slot}");
+                if still {
+                    let action = if stance == "Crouch" {
+                        "A_D_LG_Fire".into()
+                    } else {
+                        format!("U_N_{weapon}_FireStill")
+                    };
+                    if let Some(clip) = self.resolve(&action, 1., slot == "Burst") {
+                        self.put(&format!("U2_{name}Still"), clip);
+                    }
+                }
+                // U2Weapon repeats Fire while the trigger is held, so an agent
+                // without a rapid clip (HeavyArmor) loops its single shot.
                 let Some((seq, mut info)) = self.select(
                     &name,
-                    &[&format!("U_N_{weapon}_{state}"), &format!("U_N_LG_{state}")],
+                    &[
+                        &format!("U_N_{weapon}_{state}"),
+                        &format!("U_N_LG_{state}"),
+                        &format!("U_N_{weapon}_Fire"),
+                        "U_N_LG_Fire",
+                    ],
                     1.,
                 ) else {
                     continue;
@@ -1493,6 +1525,46 @@ mod tests {
         assert!(rules
             .unrealscript("DemoMesh", "Demo.DemoMesh", "bad\"\n")
             .is_err());
+    }
+
+    #[test]
+    fn heavy_armor_rows_need_its_agent_and_turning_action() {
+        let mut mesh = IrSkeletalMesh::new("test");
+        for bone in ["Spine1", "Spine2", "Neck", "L Clavicle", "R Clavicle"] {
+            mesh.skeleton
+                .add_bone(IrBone::new(format!("Bip01 {bone}"), -1));
+        }
+        let source = [sample()];
+        let make = |agent: &'static str, gal: &'static str| {
+            let mut b = baker(&mesh, &source, vec![direct("U_N_LG_Fire", 0.)]);
+            b.agent = agent;
+            b.gal = gal_actions(gal);
+            for slot in [
+                "Idle_Rifle",
+                "TurnL",
+                "TurnR",
+                "Rifle_Aimed",
+                "U2_Rifle_AimedStill",
+                "U2_LG_AmbientAlert",
+                "U2_LG_AmbientAlertRun",
+                "U2_LG_DuckWalk",
+            ] {
+                b.copy(slot, &["U_N_LG_Fire"], 1.);
+            }
+            let rules = rules::Rules::personality(&b).unwrap().finish(&b).unwrap();
+            rules.unrealscript("Demo", "Demo.Demo", "").unwrap()
+        };
+        let heavy = make(
+            "HeavyArmorAnimsAgent.gem",
+            "action A_S_Turning { blend 0.2; set AnimUpper {} }",
+        );
+        assert_eq!(heavy.matches("    Holds(").count(), 4);
+        assert!(!heavy.contains("Stance=Walk") && !heavy.contains("Stance=Crouch"));
+        assert_eq!(heavy.matches("bClearUpper=True").count(), 4);
+        assert!(heavy.contains(",StillClip=U2_Rifle_AimedStill,StillBlendIn="));
+        let normal = make("ArmorAnimsAgent.gem", "action A_S_Still { blend 0.3; }");
+        assert_eq!(normal.matches("    Holds(").count(), 5);
+        assert!(normal.contains("Stance=CrouchWalk") && !normal.contains("bClearUpper"));
     }
 
     #[test]

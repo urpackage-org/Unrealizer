@@ -26,6 +26,7 @@ var bool bHadTwist, bOwnLook, bDodging, bTurning, bMuted, bTaunt;
 var int PreviousYaw, LastHit, LastHealth, MoveDir, DodgeDir;
 var float PreviousZ, PreviousFrame, PreviousFireFrame, IdleRemaining;
 var bool bAirborne, bPaused, bPendingLand, bProxyStopped, bTurnCrouched, bFireCrouched;
+var bool bTurnClear, bFireStill, bBodyFollows;
 var name PendingLandSlot;
 var name PreviousBase, PreviousFire, PreviousAction, IdleFamily, GroundSlot;
 var float FootYaw, LegYaw, LookAge, LookPitch[6], LookYaw[6];
@@ -401,7 +402,12 @@ function UpdateTurn(float DT, bool Moving)
     }
     bTurning = false;
     if (Body.Spec.Clip != '')
+    {
+        // A whole-body shot outranks a turn. Keep a held one within reach.
+        if (Body.Spec.StillClip != '')
+            FootYaw = PreviousYaw - Clamp(SignedAngle(PreviousYaw - int(FootYaw)), -8192, 8192);
         return;
+    }
     Delta = SignedAngle(PreviousYaw - int(FootYaw));
     Angle = Abs(Delta) / UnitsPerDegree;
     if (Delta == 0)
@@ -421,6 +427,7 @@ function UpdateTurn(float DT, bool Moving)
             A.BlendIn = Rules.Turns[I].BlendIn;
             A.Hold = Rules.Turns[I].Hold;
             A.BlendOut = Rules.Turns[I].BlendOut;
+            bTurnClear = Rules.Turns[I].bClearUpper;
         }
     if (!HasStance)
         FootYaw = PreviousYaw;
@@ -555,11 +562,11 @@ function UpdateHit(name BaseSeq, bool NewBase)
 
 // Observe the actual result of StartFiring/SetAnimAction rather than replaying
 // their side effects. Leave channel 1 running for xPawn.AnimEnd and FireState.
-function bool UpdateWeapon()
+function bool UpdateWeapon(bool Moving)
 {
-    local name Seq;
-    local float Frame, Rate;
-    local bool Playing, Changed, Suppressed, Wrapped, Sustained;
+    local name Seq, UpperSeq;
+    local float Frame, Rate, Phase;
+    local bool Playing, Changed, Suppressed, Wrapped, Sustained, Still;
     local U2AnimRules.ActionRule A;
 
     Subject.GetAnimParams(1, Seq, Frame, Rate);
@@ -581,9 +588,11 @@ function bool UpdateWeapon()
     Suppressed = bDodging || (GroundSlot != '' && Ground.Spec.bClearUpper);
     if (bMuted && !Suppressed && (Upper.Spec.Clip == '' || Upper.Spec.Slot == '') && Sustained)
         Changed = true;
+    Still = !Moving && !bAirborne && !bDodging;
     // The native clip ignores stance, so a held burst must swap its own.
     if (Sustained && Upper.Spec.bLoop && Upper.Spec.Clip != '' &&
-        Upper.Spec.Slot == Seq && bFireCrouched != Subject.bIsCrouched)
+        Upper.Spec.Slot == Seq && (bFireCrouched != Subject.bIsCrouched ||
+        (Upper.Spec.StillClip != '' && bFireStill != Still)))
         Changed = true;
     if (Playing && Changed && Seq != Subject.IdleWeaponAnim)
     {
@@ -603,6 +612,19 @@ function bool UpdateWeapon()
                     A.Slot = Seq;
                 }
                 bFireCrouched = Subject.bIsCrouched;
+                bFireStill = Still;
+                if (!Subject.HasAnim(A.StillClip))
+                    A.StillClip = '';
+                if (Still && A.StillClip != '')
+                {
+                    // The same clip runs in phase on both layers, so the
+                    // body shows it whole and Upper still tracks release.
+                    bBodyFollows = Body.Spec.Clip == '' && Upper.Spec.Clip != '';
+                    A.Clip = A.StillClip;
+                    A.BlendIn = A.StillBlendIn;
+                    StartLayer(Body, BodyChannel, A);
+                    bTurning = false;
+                }
                 StartLayer(Upper, UpperChannel, A);
             }
         }
@@ -615,6 +637,19 @@ function bool UpdateWeapon()
     if (Upper.Spec.bLoop && Upper.Spec.Slot != '' && Upper.Spec.Clip != '' &&
         (!Playing || Seq != Upper.Spec.Slot || (XP != None && !Sustained) || (XP == None && Wrapped)))
         Upper.bLeaving = true;
+    if (Body.Spec.StillClip != '')
+    {
+        if (!Still || bFireCrouched != Subject.bIsCrouched || Upper.bLeaving ||
+            Upper.Spec.Clip != Body.Spec.Clip)
+            Body.bLeaving = true;
+        else if (bBodyFollows)
+        {
+            // Upper tweens out of the hold first. Keep a fresh body with it.
+            Subject.GetAnimParams(UpperChannel, UpperSeq, Phase, Rate);
+            Subject.SetAnimFrame(FMax(0, Phase), BodyChannel, 0);
+            bBodyFollows = Body.Age < 2 * Body.Spec.BlendIn;
+        }
+    }
 
     if (bMuted && (!Playing || (Seq == Subject.IdleWeaponAnim &&
         (Upper.Spec.Clip == '' || Upper.Spec.Slot == ''))))
@@ -636,7 +671,8 @@ function bool UpdateWeapon()
 }
 
 // A slotless upper loop is the agent's ambient weapon hold. It lies over every
-// stance, including jumps and turns. A native or authored upper action wins.
+// stance its rules name. HeavyArmor clears it to walk, duck and turn. A native
+// or authored upper action wins.
 function UpdateHold(bool Moving, bool bYield)
 {
     local U2AnimRules.ActionRule A;
@@ -652,7 +688,7 @@ function UpdateHold(bool Moving, bool bYield)
     }
     if (Upper.Spec.Clip != '' && Upper.Spec.Slot != '' && !Upper.bLeaving)
         return;
-    if (!bYield)
+    if (!bYield && !(bTurning && bTurnClear && !Body.bLeaving))
     {
         if (Subject.bIsCrouched && Moving)
             Stance = 'CrouchWalk';
@@ -671,19 +707,30 @@ function UpdateHold(bool Moving, bool bYield)
             {
                 A.Clip = Rules.Holds[I].Clip;
                 A.BlendIn = Rules.Holds[I].BlendIn;
+                A.BlendOut = A.BlendIn;
                 bSync = Rules.Holds[I].bSyncAnimAll;
                 break;
             }
     }
     if (A.Clip == '')
     {
-        // Let a finished shot fade out on its own envelope.
+        // Let a finished shot fade out on its own envelope. The agent clears
+        // a hold with its normal blend, but a native animation needs it gone.
         if (Upper.Spec.Slot == '')
-            StopLayer(Upper, UpperChannel);
+        {
+            if (bYield)
+                StopLayer(Upper, UpperChannel);
+            else
+                Upper.bLeaving = true;
+        }
         return;
     }
-    if (A.Clip == Upper.Spec.Clip && Upper.Spec.Slot == '')
+    // A synced run hold caught mid-fade rejoins the legs' phase below.
+    if (A.Clip == Upper.Spec.Clip && Upper.Spec.Slot == '' && !(Upper.bLeaving && bSync))
+    {
+        Upper.bLeaving = false;
         return;
+    }
     A.bLoop = true;
     if (bSync && GroundSlot != '' && !Ground.bLeaving)
         Subject.GetAnimParams(GroundChannel, Seq, Phase, Rate);
@@ -864,7 +911,7 @@ event Tick(float DT)
         bDodging = false;
     UpdateAir(Seq, NewBase, Speed);
     UpdateHit(Seq, NewBase);
-    bYield = UpdateWeapon();
+    bYield = UpdateWeapon(Moving);
     UpdateTurn(DT, Moving);
     bYield = bYield || bTaunt || Subject.bIsTyping ||
         (Subject.AnimAction != '' && Subject.AnimAction == Seq && !bAirborne && !bDodging);
@@ -873,11 +920,16 @@ event Tick(float DT)
         // A native taunt or unknown weapon animation must remain visible.
         GroundSlot = '';
         StopLayer(Ground, GroundChannel);
-        if (bTurning)
+        if (bTurning || Body.Spec.StillClip != '')
             StopLayer(Body, BodyChannel);
     }
     else
+    {
+        // A held whole-body shot resumes after typing or a taunt.
+        if (Upper.Spec.StillClip != '' && Upper.Spec.bLoop && Body.Spec.Clip == '')
+            bFireStill = false;
         UpdateGround(Moving, DT);
+    }
     UpdateHold(Moving, bYield);
     UpdateLook(DT);
     UpdateLegs(Heading, Moving, DT);

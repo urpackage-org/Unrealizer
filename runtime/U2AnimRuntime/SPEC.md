@@ -13,7 +13,7 @@ Use ordinary UT2004 `defaultproperties` syntax, one entry per line, contiguous z
 | MeshPath | string | Required exact object path from the UPL Mesh field, e.g. `U2R4MarineBake.U2R4MarineBakeMesh`. No type prefix or quotes inside the value. A mismatch disables binding. |
 | SpeciesPath | string | Empty by default. If set, additionally require an xPawn with this exact species class path, e.g. `XGame.SPECIES_Merc`. A shared stock species alone never opts a mesh in. |
 | Actions | array<ActionRule> | One record per mapped native slot. First match wins. Empty by default. |
-| Holds | array<HoldRule> | Ambient weapon hold for each `WeaponIdle` and `Stance` (`Stand`, `Walk`, `Run`, `Crouch`, `CrouchWalk`). Use Clip, BlendIn and, for runs, bSyncAnimAll to enter at the ground phase. A missing row leaves the arms to the body clip. Generated rows use AmbientAlert, the state U2 sends for real players. Skaarj has only `Crouch`. |
+| Holds | array<HoldRule> | Ambient weapon hold for each `WeaponIdle` and `Stance` (`Stand`, `Walk`, `Run`, `Crouch`, `CrouchWalk`). Use Clip, BlendIn and, for runs, bSyncAnimAll to enter at the ground phase. A missing row leaves the arms to the body clip. Generated rows use AmbientAlert, the state U2 sends for real players. Skaarj has only `Crouch`. HeavyArmor has `Stand` and `Run`. A hold that loses its row fades over its own BlendIn. |
 | Idles | array<IdleRule> | Standing idle choices. Empty keeps native idle. |
 | Turns | array<TurnRule> | Standing turn buckets. U2's crouched state has no turn branch, so generated rules carry no crouched rows. Empty leaves turn selection to UT. |
 | Look | array<LookRule> | Ordered parent-to-child cumulative targets, optionally followed by two sibling eyes. Inherits four Armor records. Use the first LookCount records. |
@@ -40,6 +40,8 @@ Use ordinary UT2004 `defaultproperties` syntax, one entry per line, contiguous z
 | bLoop | bool | Set for sustained channel-1 fire. Use Hold=0. Ground cycles loop implicitly. Leave false on other actions. |
 | bSyncAnimAll | bool | Copy the preceding ground cycle phase when entering this movement slot. Rate is already in the PSA. |
 | bClearUpper | bool | Clear the controlled upper layer for this ground cycle. Preserve the native weapon clock and allow an ongoing burst to resume. |
+| StillClip | name | Fire actions only. Plays this clip on the body and upper layers while the pawn stands or crouches still. Moving hands a looping shot back to Clip on the arms alone. None keeps every shot on the arms. A missing sequence is ignored. |
+| StillBlendIn | float | Entry time for StillClip. |
 | bPreMasked | bool | Upper actions only. True uses one Spine1 subtree at envelope weight because the keys already contain the graded mask. False uses the three runtime mask levels. Independent of whether a lead-in is baked. |
 
 Ground selection uses the pawn's F/B/L/R `MovementAnims`, `WalkAnims`, `CrouchAnims` and `IdleCrouchAnim`. Supply matching rows such as `RunF`, `WalkB`, `CrouchR` and `Crouch` for rate-1 playback. Give a dodge the matching directional run row for its underlying cycle. Keep Hold zero for ground loops. GAL `syncchannel AnimAll` opts movement cycles into phase transfer. A missing ground row releases to native movement.
@@ -65,6 +67,7 @@ Weapon inputs are the actual sequences played on channel 1, typically `Rifle_Aim
 | TurnRule.MinDegrees | float | Inclusive minimum absolute yaw gap between planted feet and pawn, 0 to 180. Greatest qualifying value wins within the stance. Use 0, 45, 90, 135 for GAL buckets when distinct. |
 | TurnRule.LeftClip, RightClip | name | Required baked left and right sequences. Negative signed yaw selects left. A reversed right turn must already be reversed in the bake. |
 | TurnRule.bCrouched | bool | True only for the crouch table. |
+| TurnRule.bClearUpper | bool | Fade the weapon hold out for the length of this turn. |
 | TurnRule.BlendIn, Hold, BlendOut | float | Same timing as ActionRule. Zero Hold plays one turn to completion. |
 
 Idle choices are local. Distinct source poses must exist as separate UT sequences. Use one entry for a single-pose agent. A new turn requires a nonzero signed yaw gap. UT simulated proxies do not expose U2's intended turn angle, so the driver estimates it from observed yaw.
@@ -119,6 +122,7 @@ The driver subtracts the preceding smoothed cumulative target before applying ea
 | Turns | Emit 0/45/90/135° for standing turns, using the large-weapon clips. Armor steps left in both directions, as U2 does. A crouched pawn keeps its crouch pose. Reuse the baked pair across equivalent buckets. A turn occupies the body layer through release. Interpret Pawn.MinIsTurningRate 1000 as Unreal rotation units/s, or 5.493164°/s. The observed yaw gap approximates U2's desired rotation. |
 | Unspecified transitions | Use the incoming run blend for idle, ground, switch and turn releases (0.2 s on Armor and MercFem, 0.4 s on Skaarj). A missing idle timer uses 2–5 s. MoveThreshold 5 and LandSpeed 100 are UT tuning values. |
 | Fire and switch | Aimed plays once, Burst loops. Use raw `U2_<family>_<action>` with 0.07538 s in and xPawn's 0.12 s release. Skaarj borrows that entry time. Crouched shots use the crouch variant while retaining the native release trigger. The concatenated `Weapon_Switch` already has graded keys, so only it sets bPreMasked. |
+| HeavyArmor | Still shots use StillClip with 0.1 s in. Burst loops the single shot because U2 repeats Fire for each one. Turns clear the hold. There are no walk or crouch holds. |
 | Air and hits | All three directional dodge families share the raw held dodge where authored. Skaarj releases over 0.4 s. MercFem flips and rolls keep their own UT clips and a 1 s lock including the 0.3 s entry. Takeoff locks include their tween too. Moving lands advance on the raw clip clock for the 0.1 + 0.1 s envelope. Stationary landing holds key zero. Synthesized hit keys already include recovery. |
 | **Unknown Skaarj twist** | RunL/RunR select forward keys and explicitly execute `set AnimUpper {}`. Emit bClearUpper on those two rows only. WalkL/WalkR also use forward keys but keep their upper layer. Neither branch provides a yaw constant or a velocity-to-twist law. Disable the optional pelvis/spine controllers with Scale=0, Limit=0 and Speed=0. Lateral foot direction remains unverified. |
 

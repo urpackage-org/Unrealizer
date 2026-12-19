@@ -12,6 +12,8 @@ struct ActionRule
     var bool bSyncAnimAll;     // Inherit ground phase at entry only
     var bool bClearUpper;      // GAL set AnimUpper {} on this ground cycle
     var bool bPreMasked;        // Already contains the graded upper-body mask
+    var name StillClip;         // Whole-body shot while not moving (HeavyArmor)
+    var float StillBlendIn;
 };
 
 struct HoldRule
@@ -19,7 +21,7 @@ struct HoldRule
     var name WeaponIdle;        // Idle_Rifle or Idle_Biggun
     var name Stance;            // Stand, Walk, Run, Crouch or CrouchWalk
     var name Clip;
-    var float BlendIn;
+    var float BlendIn;          // Also the fade when a stance has no hold
     var bool bSyncAnimAll;      // Inherit ground phase at entry only
 };
 
@@ -36,6 +38,7 @@ struct TurnRule
     var name LeftClip, RightClip;
     var bool bCrouched;
     var float BlendIn, Hold, BlendOut;
+    var bool bClearUpper;       // GAL set AnimUpper {} for the whole turn
 };
 
 struct LookRule

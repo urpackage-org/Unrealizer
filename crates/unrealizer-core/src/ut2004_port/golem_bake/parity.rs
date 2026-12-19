@@ -58,7 +58,7 @@ fn allowed_deviation(agent: &str, aida: bool, name: &str, slot: &Slot) -> bool {
                 }
                 "SwimB" | "SwimF" | "SwimL" | "SwimR" | "Swim_Tread" => story || merc,
                 "DeathL" => story || skaarj,
-                "Biggun_Burst" | "Crouch_Burst" | "Rifle_Burst" => story || heavy,
+                "Biggun_Burst" | "Crouch_Burst" | "Rifle_Burst" => story,
                 "Biggun_Aimed" | "CrouchB" | "CrouchF" | "CrouchL" | "CrouchR" | "Crouch_Aimed"
                 | "DeathB" | "DeathF" | "DeathR" | "DodgeB" | "DodgeF" | "DodgeL" | "DodgeR"
                 | "DoubleJumpB" | "DoubleJumpF" | "DoubleJumpL" | "DoubleJumpR" | "JumpB_Land"

@@ -1,6 +1,6 @@
 # U2AnimRuntime
 
-> **Status (2026-12-16): experimental.** It compiles and binds, but the owner review found the result still is not 1:1 with original Unreal II (gun grip wrong, Skaarj twist off, blends not checked on screen). See `docs/findings.md`, section "Golem round 5 outcome".
+> **Status (2026-12-19): experimental.** It compiles and binds for four characters. The owner reviewed round 5 and found it not yet 1:1 with original Unreal II. Rounds 6 and 7 changed the gun holds and added HeavyArmor, and the owner has not judged them yet. See `docs/findings.md`, sections "Golem round 5 outcome" to "Golem round 7".
 
 Optional UnrealScript animation layers for Unreal II characters ported to UT2004 3369/3374. The runtime needs a generated rules class for each supported mesh. **The four source classes alone register no characters.** The [generator contract and example](SPEC.md) describe the required class names, slots, timings and bone axes.
 
@@ -60,7 +60,7 @@ Swimming, climbing a ladder and flying pause the layers. The same driver resumes
 
 ## Headless binding check (Linux 3374)
 
-Use the three names above. In the disposable copy place [CheckBindings.uc](Tests/CheckBindings.uc) in `U2Probe/Classes` and append `EditPackages=U2Probe` after the runtime. Set `RenderDevice=Engine.NullRenderDevice` under `[Engine.Engine]` and disable forced default characters. From System run
+Use the three names above plus a HeavyArmor port named `MarineHeavy` (`MarineHeavy/MarineHeavyBody.gem`), or edit `Models` in the probe. `Models(3)` must be the heavy one. In the disposable copy place [CheckBindings.uc](Tests/CheckBindings.uc) in `U2Probe/Classes` and append `EditPackages=U2Probe` after the runtime. Set `RenderDevice=Engine.NullRenderDevice` under `[Engine.Engine]` and disable forced default characters. From System run
 
 ```sh
 ./UCC make -nohomedir
@@ -68,13 +68,13 @@ SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ./UT2004 'DM-Rankin?Game=XGame.xDeat
 grep 'U2PROBE' Probe.log
 ```
 
-Expect the cache name and three `U2PROBE PASS` lines with matching rules, mesh and species, a playing channel-12 idle and the raw rifle burst. The probe checks all action, turn and idle clips, playback on channels 12–19, burst release back to the weapon hold, a repeated shot, stance changes during a burst or a turn, a taunt, director reuse, a deferred landing and pause/resume. It switches the local pawn using UPL records and exits automatically. Run standalone because a dedicated server only provides the director marker. Exclude the test mutator from the pack.
+Expect the cache name and four `U2PROBE PASS` lines with matching rules, mesh and species, a playing channel-12 idle and the raw rifle burst. The probe checks all action, turn and idle clips, playback on channels 12–19, burst release back to the weapon hold, a repeated shot, stance changes during a burst or a turn, a taunt, director reuse, a deferred landing and pause/resume. It switches the local pawn using UPL records and exits automatically. Run standalone because a dedicated server only provides the director marker. Exclude the test mutator from the pack.
 
 ## Verification and limits
 
 The source was checked against exported `Engine.Actor`, `Engine.Pawn`, `UnrealGame.UnrealPawn`, `XGame.xPawn`, U2's `AnimationControllerBase` and `U2Pawn`, the Armor and Skaarj GAL, and the local Golem agent analysis. The [bake design](../../docs/superpowers/specs/2026-12-16-golem-agent-bake.md) and [findings](../../docs/findings.md#unreal-ii-golem-agents-runtime-animation-layer-2026-12-16) describe the source data.
 
-- Linux 3374 UCC compiled the runtime and all three generated subclasses with zero errors and warnings. The headless binding check passed for all three meshes. A commandlet resolved the Marine, Aida and Skaarj test meshes. A headless DM-Rankin Marine probe exercised idle, turn, switch, fire, jump, land, dodge and hit layers. It sampled pitch-driven bone movement, synchronized upper stages, the held dodge frame and restoration on stock mesh change. Death during a burst entered PHYS_KarmaRagdoll and removed the driver. A recorded standalone demo rebound the driver during playback with the runtime in ServerPackages. Stock loading-screen and demo spectator warnings appeared during headless replay.
+- Linux 3374 UCC compiled the runtime and all four generated subclasses with zero errors and warnings. The headless binding check passed for all four meshes, three runs in a row (2026-12-19). A commandlet resolved the Marine, Aida and Skaarj test meshes. A headless DM-Rankin Marine probe exercised idle, turn, switch, fire, jump, land, dodge and hit layers. It sampled pitch-driven bone movement, synchronized upper stages, the held dodge frame and restoration on stock mesh change. Death during a burst entered PHYS_KarmaRagdoll and removed the driver. A recorded standalone demo rebound the driver during playback with the runtime in ServerPackages. Stock loading-screen and demo spectator warnings appeared during headless replay.
 - Native Windows 3369 compilation, live UTComp, a real dedicated/listen client pair, visual pose comparisons and ragdoll appearance remain unverified. For a multiplayer check, use two viewers with different model choices, join mid-match, record and replay, switch characters, enter a vehicle and die during rapid fire. Check for duplicate sounds, stuck overlays, script warnings and changes to stock players.
 - This is a cosmetic approximation. UT exposes sampled state. Very short or coalesced events can be missed. Turn intent is estimated from planted yaw, ordinary dodges from launch speed, and hit direction from the latest FX record or native hit sequence. Health-only hits use a front flinch. Random choices are local and can differ on replay.
 - Exact NodeLook2 space conversion, smoothing, simultaneous action priority and Skaarj twist calibration need comparison with original U2 poses. Autonomous NPC gaze selection and U2's collision-driven partial ragdoll hits are unavailable from the stock pawn signals. The synthesized hit slots and optional gaze target cover those cases approximately.

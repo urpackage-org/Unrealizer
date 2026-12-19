@@ -45,7 +45,7 @@ fn check_runtime(output: &PortOutput) -> &str {
     }
     assert_eq!(slots.len(), 47);
     assert!(uc.contains(
-        "Slot=Rifle_Burst,Clip=U2_Rifle_Burst,BlendIn=0.07538,Hold=0,BlendOut=0.12,bLoop=True)"
+        "Slot=Rifle_Burst,Clip=U2_Rifle_Burst,BlendIn=0.07538,Hold=0,BlendOut=0.12,bLoop=True"
     ));
     assert!(
         uc.contains("Slot=Weapon_Switch,Clip=Weapon_Switch,")
@@ -321,6 +321,7 @@ fn marine_medium_agent_bake_if_installed() {
         assert!(uc.contains(row), "{row}");
     }
     assert_eq!(uc.matches("    Holds(").count(), 10);
+    assert!(!uc.contains("StillClip=") && !uc.contains("bClearUpper=True"));
     // The large-weapon branch, which steps left both ways.
     for slot in ["TurnL", "TurnR"] {
         assert_eq!(report["slots"][slot]["agent_action"], "A_S_TurnLeftLarge");
@@ -509,4 +510,47 @@ fn aida_with_merc_fem_donor_preserves_personality_if_installed() {
         .attach_tags
         .iter()
         .any(|tag| tag.tag == "righthand"));
+}
+
+#[test]
+fn heavy_armor_whole_body_fire_and_single_hold_if_installed() {
+    let Some(root) = unreal2_root() else { return };
+    let source = root.join("Meshes/Characters/MarineHeavy/MarineHeavyBody.gem");
+    if !source.is_file() {
+        return;
+    }
+    let mut opts = PortOptions::new("MarineHeavy");
+    opts.golem_rules_uc = true;
+    let output = golem_bake::port(&source, Some("MarineHeavy_Default"), &[], opts).unwrap();
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.files[Path::new("MarineHeavy.bake_report.json")]).unwrap();
+    assert_eq!(report["agent"], "HeavyArmorAnimsAgent.gem");
+    check_parity(&report);
+    for (slot, action) in [
+        ("Idle_Rifle", "A_S_Still"),
+        ("Idle_Biggun", "A_S_Still"),
+        ("Rifle_Burst", "U_N_LG_Fire"),
+        ("Biggun_Burst", "U_N_SH_Fire"),
+        ("U2_Rifle_AimedStill", "U_N_LG_FireStill"),
+        ("U2_Biggun_BurstStill", "U_N_SH_FireStill"),
+        ("U2_Crouch_AimedStill", "A_D_LG_Fire"),
+    ] {
+        assert_eq!(report["slots"][slot]["agent_action"], action, "{slot}");
+        assert_eq!(report["slots"][slot]["deviation"], false, "{slot}");
+    }
+    let uc = check_runtime(&output);
+    for row in [
+        "Turns(0)=(MinDegrees=0,LeftClip=TurnL,RightClip=TurnR,BlendIn=0.2,Hold=0,BlendOut=0.2,bClearUpper=True)",
+        "Slot=Rifle_Aimed,Clip=U2_Rifle_Aimed,BlendIn=0.07538,Hold=0,BlendOut=0.12,StillClip=U2_Rifle_AimedStill,StillBlendIn=0.1)",
+        "Slot=Crouch_Aimed,Clip=U2_Crouch_Aimed,BlendIn=0.07538,Hold=0,BlendOut=0.12,StillClip=U2_Crouch_AimedStill,StillBlendIn=0.1)",
+        "bLoop=True,StillClip=U2_Biggun_BurstStill,StillBlendIn=0.1)",
+        "Holds(0)=(WeaponIdle=Idle_Rifle,Stance=Stand,Clip=U2_LG_AmbientAlert,BlendIn=0.3)",
+        "Holds(1)=(WeaponIdle=Idle_Rifle,Stance=Run,Clip=U2_LG_AmbientAlertRun,BlendIn=0.3,bSyncAnimAll=True)",
+        "Holds(2)=(WeaponIdle=Idle_Biggun,Stance=Stand,Clip=U2_LG_AmbientAlert,BlendIn=0.3)",
+        "Holds(3)=(WeaponIdle=Idle_Biggun,Stance=Run,Clip=U2_LG_AmbientAlertRun,BlendIn=0.3,bSyncAnimAll=True)",
+    ] {
+        assert!(uc.contains(row), "{row}");
+    }
+    assert_eq!(uc.matches("    Holds(").count(), 4);
+    assert_eq!(uc.matches(",StillClip=").count(), 6);
 }

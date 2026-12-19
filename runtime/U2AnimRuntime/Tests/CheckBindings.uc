@@ -3,7 +3,7 @@ class CheckBindings extends Mutator;
 
 var int Index, Attempts;
 var bool bWaiting, bFiring, bReleasing;
-var string Models[3];
+var string Models[4];
 
 function PostBeginPlay()
 {
@@ -18,7 +18,8 @@ function bool ValidClips(xPawn P, U2AnimRules R)
     if (R.Actions.Length != 47 || R.Turns.Length != 4 || R.Idles.Length == 0)
         return false;
     for (I = 0; I < R.Actions.Length; ++I)
-        if (!P.HasAnim(R.Actions[I].Clip))
+        if (!P.HasAnim(R.Actions[I].Clip) ||
+            (R.Actions[I].StillClip != '' && !P.HasAnim(R.Actions[I].StillClip)))
             return false;
     for (I = 0; I < R.Idles.Length; ++I)
         if (!P.HasAnim(R.Idles[I].Clip))
@@ -65,7 +66,72 @@ function FireTick(xPawn P, U2AnimDriver D, name Seq, float Frame)
 {
     P.PlayAnim(Seq, 1, 0, 1);
     P.SetAnimFrame(Frame, 1, 0);
-    D.UpdateWeapon();
+    D.UpdateWeapon(false);
+}
+
+// HeavyArmor fires with the whole body while standing and drops its weapon
+// hold to walk and turn. Other agents must do neither.
+function bool ValidHeavy(xPawn P, U2AnimDriver D)
+{
+    local U2AnimRules.ActionRule A;
+    local xPawn.EFireAnimState Old;
+    local bool bHeavy, bOK;
+
+    if (!D.Resolve('Rifle_Burst', A))
+        return false;
+    bHeavy = A.StillClip != '';
+    if (D.Rules.Turns[0].bClearUpper != bHeavy || bHeavy != (Index == 3))
+    {
+        Log("U2PROBE FAIL heavy rules" @ Index @ bHeavy);
+        return false;
+    }
+    if (!bHeavy)
+        return D.Body.Spec.StillClip == '';
+
+    // The turn check above leaves its own marks on both layers.
+    D.StopLayer(D.Body, D.BodyChannel);
+    D.StopLayer(D.Upper, D.UpperChannel);
+    Old = P.FireState;
+    P.FireState = FS_Looping;
+    FireTick(P, D, 'Rifle_Burst', 0.1);
+    bOK = D.Body.Spec.Clip == A.StillClip && !D.Body.bLeaving && D.Upper.Spec.Clip == A.StillClip;
+    // Typing takes the body away. The held shot must get it back.
+    D.StopLayer(D.Body, D.BodyChannel);
+    P.SetAnimFrame(0.15, 1, 0);
+    D.Tick(0.02);
+    P.SetAnimFrame(0.16, 1, 0);
+    D.Tick(0.02);
+    bOK = bOK && D.Body.Spec.Clip == A.StillClip && !D.Body.bLeaving;
+    // Walking off mid-burst hands the shot back to the arms alone.
+    P.SetAnimFrame(0.2, 1, 0);
+    D.UpdateWeapon(true);
+    bOK = bOK && D.Body.bLeaving && D.Upper.Spec.Clip == A.Clip;
+    P.FireState = Old;
+    if (!bOK)
+    {
+        Log("U2PROBE FAIL whole-body shot" @ D.Body.Spec.Clip @ D.Upper.Spec.Clip);
+        return false;
+    }
+
+    D.StopLayer(D.Body, D.BodyChannel);
+    D.StopLayer(D.Upper, D.UpperChannel);
+    D.UpdateHold(false, false);
+    bOK = D.Upper.Spec.Clip != '' && !D.Upper.bLeaving;
+    D.bTurning = false;
+    D.bTurnClear = false;
+    D.PreviousYaw = P.Rotation.Yaw;
+    D.FootYaw = P.Rotation.Yaw - 12000;
+    D.UpdateTurn(0.02, false);
+    bOK = bOK && D.bTurning && D.bTurnClear;
+    D.UpdateHold(false, false);
+    bOK = bOK && D.Upper.bLeaving;
+    D.bTurning = false;
+    D.StopLayer(D.Body, D.BodyChannel);
+    D.UpdateHold(false, false);
+    bOK = bOK && !D.Upper.bLeaving;
+    if (!bOK)
+        Log("U2PROBE FAIL heavy hold" @ D.Upper.Spec.Clip @ D.Upper.bLeaving);
+    return bOK;
 }
 
 // The pawn stands throughout. Physics owns bIsCrouched, so start each edge
@@ -116,6 +182,9 @@ function bool ValidFire(xPawn P, U2AnimDriver D)
         Log("U2PROBE FAIL turn stance");
         return false;
     }
+
+    if (!ValidHeavy(P, D))
+        return false;
 
     // Both layers give way to a taunt, or nobody would see it. The game plays
     // it on channel 0 for an idle player and on channel 1 for anyone else.
@@ -256,11 +325,11 @@ function Timer()
                 }
                 Log("U2PROBE PASS" @ D.Rules.Class @ D.BoundMesh @ D.BoundSpecies
                     @ Seq @ D.Rules.Actions.Length @ D.Rules.LookCount
-                    @ "weapon hold, channels 12-19, burst release, repeated shot, stance swap, taunt, shared director, landing and resume");
+                    @ "weapon hold, channels 12-19, burst release, repeated shot, stance swap, whole-body rules, taunt, shared director, landing and resume");
                 bReleasing = false;
                 bWaiting = false;
                 ++Index;
-                if (Index == 3)
+                if (Index == 4)
                     PC.ConsoleCommand("quit");
                 return;
             }
@@ -281,7 +350,9 @@ function Timer()
                 bFiring = true;
                 return;
             }
-            if (D.Upper.Spec.Clip != 'U2_Rifle_Burst' || !D.Upper.Spec.bLoop ||
+            // HeavyArmor fires standing with its whole body.
+            if ((D.Upper.Spec.Clip != 'U2_Rifle_Burst' && D.Upper.Spec.Clip != 'U2_Rifle_BurstStill') ||
+                !D.Upper.Spec.bLoop ||
                 D.Upper.Spec.bPreMasked || D.Upper.Weight <= 0)
                 continue;
             Log("U2PROBE burst" @ D.Upper.Spec.Clip @ D.Upper.Weight @ D.Ground.Spec.Clip @ D.Ground.Weight @ "base" @ D.PreviousBase @ "fire" @ D.PreviousFire @ P.Physics @ P.Velocity @ P.bWaitForAnim @ P.HasAnim(P.AnimAction));
@@ -298,4 +369,5 @@ defaultproperties
     Models(0)="MarineMedium"
     Models(1)="Aida"
     Models(2)="SkaarjLight"
+    Models(3)="MarineHeavy"
 }

@@ -291,8 +291,9 @@ REF = re.compile(r"Sound'([^']+)'")
 
 
 class Spec:
-    def __init__(self, install: Path):
+    def __init__(self, install: Path, keep_external: set[str] | None = None):
         self.install = install
+        self.keep_external = {p.lower() for p in (keep_external or ())}
         self.sounds: dict[str, dict] = {}
         self.missing: list[str] = []
 
@@ -305,6 +306,8 @@ class Spec:
         uax = next((p for p in (self.install / "Sounds").glob("*.uax") if p.stem.lower() == pkg.lower()), None)
         if uax is None:
             self.missing.append(full)
+            return f"Sound'{full}'"
+        if pkg.lower() in self.keep_external:
             return f"Sound'{full}'"
         key = re.sub(r"[^A-Za-z0-9_]", "_", parts[-1])
         prev = self.sounds.get(key)
@@ -383,9 +386,9 @@ def efforts_ut99(group: str) -> dict[str, list[str]]:
     return eff
 
 
-def build(name: str, install: Path) -> dict:
+def build(name: str, install: Path, keep_external: set[str] | None = None) -> dict:
     vpath, (kind, src), base, note = PORTS[name]
-    spec = Spec(install)
+    spec = Spec(install, keep_external=keep_external)
     voice = voice_lines(spec, vpath) if vpath else []
     raw = efforts_ut99(src) if kind == "ut99" else efforts_from_uc(src)
     def eref(r: str, role: str) -> str:

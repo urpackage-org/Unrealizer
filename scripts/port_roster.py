@@ -58,7 +58,7 @@ UNREAL2: dict[str, dict] = {
                             ("MercJapMedium/MercJapMediumRagdoll.gem", "MercJapMediumRagdoll")),
     "U2MercJapHeavySB": u2("MercJapHeavy", "MercJapHeavy/MercJapHeavyBody.gem", "MercJapHeavy_Default", HEAVY,
                            ("MercJapHeavy/MercJapHeavyRagdoll.gem", "MercJapHeavyRagdoll")),
-    "U2MercFemLightSB": u2("MercFemLight", "MercFemLight/MercFemLightBody.gem", None, FEM, FEM_RAG),
+    "U2MercFemLightSB": u2("MercFemLight", "MercFemLight/MercFemLightBody.gem", "MercFemLight_HeadDefault_New#Hair", FEM, FEM_RAG),
     "U2MercFemMediumSB": u2("MercFemMedium", "MercFemMedium/MercFemMediumBody.gem", "MercFemMedium_Default", FEM,
                             ("MercFemMedium/MercFemMediumRagdoll.gem", "MercFemMediumRagdoll")),
     "U2MercFemHeavySB": u2("MercFemHeavy", "MercFemHeavy/MercFemHeavyBody.gem", "MercFemHeavy_Default", HEAVY,
@@ -215,7 +215,14 @@ def main() -> int:
             entry["note"] = "stock voice (--no-voice)"
         elif rec:
             register_u2(name, c, rec)
-            spec = pvs.build(name, a.install)
+            keep_ext = {"u2charsounds"} if a.release else None
+            if keep_ext and a.ut2004:
+                sounds_dir = a.ut2004 / "Sounds"
+                if not any(p.stem.lower() == "u2charsounds" for p in sounds_dir.glob("*.uax")):
+                    raise SystemExit(
+                        f"error: --release requires Sounds/U2CharSounds.uax in {a.ut2004}"
+                    )
+            spec = pvs.build(name, a.install, keep_external=keep_ext)
             if c["ragdoll"] and "source" in c and spec.get("fx", {}).get("ragdoll_source"):
                 spec["fx"]["ragdoll_source"]["skeleton"] = str(U2_CHARS / c["source"])
             (specs / f"{name}.json").write_text(json.dumps(spec, indent=1))
@@ -238,7 +245,11 @@ def main() -> int:
         try:
             res = json.loads(r.stdout)
         except json.JSONDecodeError:
-            res = {}
+            # A Golem bake prints more than the report; the file has it.
+            saved = (a.ut2004 or a.out / name) / "port_report.json"
+            res = json.loads(saved.read_text()) if r.returncode == 0 and saved.is_file() else {}
+            if res.get("package_name") != name:
+                res = {}
         entry["ok"] = r.returncode == 0
         if entry["ok"] and a.ut2004 and a.compile and not (a.ut2004 / "System" / f"{name}.u").exists():
             entry["ok"], r = False, subprocess.CompletedProcess([], 1, "", "compile failed: see System/UCC.log")

@@ -76,6 +76,7 @@ var UpperMask Upper;
 var StrafeRule Strafe;
 
 var float IdleMin, IdleMax, IdleBlendIn, IdleBlendOut;
+var bool bStockArms;           // Clips carry UT2004's arms: shots aim from the pawn, not the hips
 var float TurnRateThreshold, MoveThreshold, LandSpeed;
 
 defaultproperties

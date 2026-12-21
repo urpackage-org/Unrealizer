@@ -186,10 +186,11 @@ function SetWeight(int Ch, float W, bool bPreMasked)
             B = 0.25 * W / (1.0 - A);
             C = 0.25 * W / (1.0 - 0.75 * W);
         }
-        Subject.AnimBlendParams(Ch, A, 0, 0, Roots[0]);
-        Subject.AnimBlendParams(Ch+1, B, 0, 0, Roots[1]);
+        // Global pose: the gun stays on the aim while the hips swing under it.
+        Subject.AnimBlendParams(Ch, A, 0, 0, Roots[0], Rules.bStockArms);
+        Subject.AnimBlendParams(Ch+1, B, 0, 0, Roots[1], Rules.bStockArms);
         for (I = 2; I < 5; ++I)
-            Subject.AnimBlendParams(Ch+I, C, 0, 0, Roots[I]);
+            Subject.AnimBlendParams(Ch+I, C, 0, 0, Roots[I], Rules.bStockArms);
     }
     else if (Ch == HitChannel)
         Subject.AnimBlendParams(Ch, W, 0, 0, Roots[0]);
@@ -767,19 +768,16 @@ function UpdateLook(float DT)
 
     if (!bOwnLook)
         return;
-    if (Subject.Controller != None)
-        View = Subject.Controller.Rotation;
-    else
-    {
-        View = Subject.Rotation;
-        View.Pitch = 256 * Subject.ViewPitch;
-    }
+    // What SetTwistLook reads. A bot's controller never carries its pitch.
+    View = Subject.Rotation;
+    View.Pitch = 256 * Subject.ViewPitch;
     LookAge += DT;
     View.Pitch = Clamp(SignedAngle(View.Pitch), -14500, 14500);
     Aim = vector(View) * 100;
     Lead = Subject.Velocity;
     Lead.Z = 0;
-    if ((Lead dot Aim) > 0)
+    // A lead turns the chest into a strafe, and the gun with it.
+    if (!Rules.bStockArms && (Lead dot Aim) > 0)
         Aim += Lead * DT * 4;
     View = rotator(Aim);
     Offset.Yaw = SignedAngle(int(FootYaw) - Subject.Rotation.Yaw);
@@ -803,6 +801,9 @@ function UpdateLook(float DT)
             GoalPitch -= ParentPitch;
             GoalYaw -= ParentYaw;
         }
+        // Stock torsos, and the guns with them, follow half the aim's pitch.
+        if (Rules.bStockArms && !Node.bHead && !Node.bEye)
+            GoalPitch *= 0.5;
         GoalPitch = FClamp(GoalPitch * Node.PitchScale, -Node.PitchLimit, Node.PitchLimit);
         GoalYaw = FClamp(GoalYaw * Node.YawScale, -Node.YawLimit, Node.YawLimit);
         if (LookAge < Node.BlendIn)

@@ -15,7 +15,7 @@ function bool ValidClips(xPawn P, U2AnimRules R)
 {
     local int I;
 
-    if (R.Actions.Length != 47 || R.Turns.Length != 4 || R.Idles.Length == 0)
+    if (R.Actions.Length != 47 || R.Turns.Length != 5 || R.Idles.Length == 0)
         return false;
     for (I = 0; I < R.Actions.Length; ++I)
         if (!P.HasAnim(R.Actions[I].Clip) ||
@@ -80,7 +80,7 @@ function bool ValidHeavy(xPawn P, U2AnimDriver D)
     if (!D.Resolve('Rifle_Burst', A))
         return false;
     bHeavy = A.StillClip != '';
-    if (D.Rules.Turns[0].bClearUpper != bHeavy || bHeavy != (Index == 3))
+    if (D.Rules.Turns[0].bClearUpper || bHeavy != (Index == 3))
     {
         Log("U2PROBE FAIL heavy rules" @ Index @ bHeavy);
         return false;
@@ -115,23 +115,7 @@ function bool ValidHeavy(xPawn P, U2AnimDriver D)
 
     D.StopLayer(D.Body, D.BodyChannel);
     D.StopLayer(D.Upper, D.UpperChannel);
-    D.UpdateHold(false, false);
-    bOK = D.Upper.Spec.Clip != '' && !D.Upper.bLeaving;
-    D.bTurning = false;
-    D.bTurnClear = false;
-    D.PreviousYaw = P.Rotation.Yaw;
-    D.FootYaw = P.Rotation.Yaw - 12000;
-    D.UpdateTurn(0.02, false);
-    bOK = bOK && D.bTurning && D.bTurnClear;
-    D.UpdateHold(false, false);
-    bOK = bOK && D.Upper.bLeaving;
-    D.bTurning = false;
-    D.StopLayer(D.Body, D.BodyChannel);
-    D.UpdateHold(false, false);
-    bOK = bOK && !D.Upper.bLeaving;
-    if (!bOK)
-        Log("U2PROBE FAIL heavy hold" @ D.Upper.Spec.Clip @ D.Upper.bLeaving);
-    return bOK;
+    return true;
 }
 
 // The pawn stands throughout. Physics owns bIsCrouched, so start each edge

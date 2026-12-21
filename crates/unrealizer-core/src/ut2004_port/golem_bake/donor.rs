@@ -93,6 +93,19 @@ pub(super) fn rebase(
     Ok(true)
 }
 
+fn is_core_biped(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.starts_with("bip01") || part(name) == "bone_weapon"
+}
+
+fn parent_part(skeleton: &IrSkeleton, bone_idx: usize) -> Option<String> {
+    let parent = skeleton.bones.get(bone_idx)?.parent;
+    if parent < 0 {
+        return None;
+    }
+    skeleton.bones.get(parent as usize).map(|p| part(&p.name))
+}
+
 fn rebase_clips(
     skeleton: &IrSkeleton,
     clips: &mut [IrAnimSequence],
@@ -118,10 +131,17 @@ fn rebase_clips(
         .iter()
         .enumerate()
         .map(|(i, b)| {
+            let core = i == 0 || is_core_biped(&b.name);
+            let our_parent = parent_part(skeleton, i);
             let d = donor
                 .bones
                 .iter()
-                .find(|d| part(&d.name) == part(&b.name))
+                .enumerate()
+                .find(|&(di, d)| {
+                    part(&d.name) == part(&b.name)
+                        && (core || parent_part(donor, di) == our_parent)
+                })
+                .map(|(_, d)| d)
                 .or_else(|| donor.bones.first().filter(|_| i == 0))?;
             Some((
                 b.bind_translation,
@@ -129,19 +149,28 @@ fn rebase_clips(
             ))
         })
         .collect();
-    for t in clips
+    for seq in clips
         .iter_mut()
         .filter(|s| borrowed.contains(&s.name.to_ascii_lowercase()))
-        .flat_map(|s| &mut s.tracks)
     {
-        let Some((rest, turn)) = turns.get(t.bone).copied().flatten() else {
-            continue;
-        };
-        for q in &mut t.rotations {
-            *q = qmul(turn, *q);
-        }
-        for p in &mut t.translations {
-            *p = add(rest, scale(qrot(turn, sub(*p, rest)), size));
+        // Drop tracks on non-biped accessory bones that collided by generic name
+        // (e.g. Isaak's `Specs02 -> Bone01` vs Armor's unrelated `Bone01`).
+        seq.tracks.retain(|t| {
+            let Some(b) = skeleton.bones.get(t.bone) else {
+                return false;
+            };
+            t.bone == 0 || is_core_biped(&b.name) || turns.get(t.bone).copied().flatten().is_some()
+        });
+        for t in &mut seq.tracks {
+            let Some((rest, turn)) = turns.get(t.bone).copied().flatten() else {
+                continue;
+            };
+            for q in &mut t.rotations {
+                *q = qmul(turn, *q);
+            }
+            for p in &mut t.translations {
+                *p = add(rest, scale(qrot(turn, sub(*p, rest)), size));
+            }
         }
     }
 }
@@ -189,5 +218,38 @@ mod tests {
         assert!((len(t.translations[0]) - 2.).abs() < 1e-5);
         assert_eq!(clips[1].tracks[0].rotations, before.rotations);
         assert_eq!(clips[1].tracks[0].translations, before.translations);
+    }
+
+    #[test]
+    fn accessory_bone_with_different_parent_is_not_driven_by_donor() {
+        let rot = |pitch| rotator_quat([pitch, 0, 0]);
+        let mut own = IrSkeleton::new();
+        own.add_bone(IrBone::new("Bip01", -1));
+        own.add_bone(IrBone::new("Specs02", 0));
+        let mut own_b1 = IrBone::new("Bone01", 1);
+        own_b1.bind_rotation = rot(0);
+        own.add_bone(own_b1);
+
+        let mut donor = IrSkeleton::new();
+        donor.add_bone(IrBone::new("Bip01", -1));
+        donor.add_bone(IrBone::new("Bip01 Spine", 0));
+        let mut donor_b1 = IrBone::new("Bone01", 1);
+        donor_b1.bind_rotation = rot(32768);
+        donor.add_bone(donor_b1);
+
+        let mut borrowed_clip = IrAnimSequence::new("RunF");
+        borrowed_clip.tracks.push(IrBoneTrack {
+            bone: 2,
+            times: vec![0.],
+            rotations: vec![rot(4096)],
+            translations: vec![[0., 0., 0.]],
+            scales: vec![],
+        });
+        let mut clips = [borrowed_clip];
+        rebase_clips(&own, &mut clips, &donor, &HashSet::from(["runf".into()]));
+        assert!(
+            clips[0].tracks.is_empty(),
+            "unrelated donor Bone01 track must be stripped from borrowed clips"
+        );
     }
 }

@@ -25,6 +25,8 @@ pub(super) struct Rules {
     fire_blend_s: f32,
     #[serde(skip)]
     hits: Vec<String>,
+    #[serde(skip)]
+    stock_arms: bool,
 }
 
 // Keep the v1 sidecar's sorted keys and exact f32-to-JSON number expansion.
@@ -56,7 +58,7 @@ struct Action {
     looping: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 struct Idle {
     stance: String,
     sequence: String,
@@ -79,6 +81,59 @@ struct Look {
     use_default: bool,
     process_blend: bool,
     clamp_base: &'static str,
+}
+
+impl Rules {
+    pub(super) fn referenced_sequences(&self) -> std::collections::HashSet<String> {
+        let mut out = std::collections::HashSet::new();
+        let mut add = |s: &str| {
+            if !s.is_empty() {
+                out.insert(s.to_ascii_lowercase());
+            }
+        };
+        for a in &self.actions {
+            add(&a.sequence);
+            add(&a.runtime_sequence);
+        }
+        for i in &self.idle_pool {
+            add(&i.sequence);
+        }
+        for h in &self.hits {
+            add(h);
+        }
+        fn collect_json(v: &Value, out: &mut std::collections::HashSet<String>) {
+            match v {
+                Value::String(s) if !s.is_empty() => {
+                    out.insert(s.to_ascii_lowercase());
+                }
+                Value::Array(arr) => {
+                    for x in arr {
+                        collect_json(x, out);
+                    }
+                }
+                Value::Object(map) => {
+                    for x in map.values() {
+                        collect_json(x, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for v in &self.turns {
+            collect_json(v, &mut out);
+        }
+        for v in &self.strafes {
+            collect_json(v, &mut out);
+        }
+        out
+    }
+}
+
+impl Look {
+    /// `NodeLook` keeps roll first, `NodeLook2` has no roll.
+    fn yaw(&self) -> usize {
+        1 + usize::from(self.solver == "NodeLook")
+    }
 }
 
 fn standing(b: &Baker<'_>) -> &'static str {
@@ -126,7 +181,6 @@ fn branch<'a>(b: &'a Baker<'_>, seq: &str, s: &'a Slot) -> &'a str {
     }
     match seq {
         "Crouch" => "A_D_Still",
-        "gesture_point" if standing(b) == "A_Still" => "Point",
         "gesture_point" => "Event_U_SignalGo",
         "gesture_beckon" => "Event_U_SignalHurry",
         "gesture_halt" => "Event_U_SignalStop",
@@ -350,6 +404,72 @@ impl Rules {
         Ok(self)
     }
 
+    /// Every clip brings its own stock arms, so no separate arm layer holds
+    /// the gun and nothing drops it for a sideways run.
+    pub fn follow_stock_arms(&mut self, slots: &BTreeMap<String, Slot>) {
+        self.stock_arms = true;
+        self.actions.retain(|a| slots.contains_key(&a.sequence));
+        self.idle_pool.retain(|i| slots.contains_key(&i.sequence));
+        self.strafes.clear();
+        if ["Crouch_TurnL", "Crouch_TurnR"]
+            .iter()
+            .all(|s| slots.get(*s).is_some_and(|s| s.deviation))
+        {
+            self.turns.push(json!({
+                "min_deg": 0, "min_rot_units": 0, "crouched": true,
+                "left_seq": "Crouch_TurnL", "right_seq": "Crouch_TurnR",
+                "clear_anim_upper": self.turns.iter().any(|t| t["clear_anim_upper"] == true)
+            }));
+        }
+        self.footsteps
+            .retain(|row| !row["sequence"].as_str().is_some_and(sideways));
+        // The sidesteps are stock's clips on Unreal II's blends.
+        for a in self.actions.iter_mut().filter(|a| sideways(&a.sequence)) {
+            let slot = &slots[&a.sequence];
+            a.runtime_sequence = a.sequence.clone();
+            a.agent = slot.agent.clone();
+            a.agent_action = slot.agent_action.clone();
+            (a.baked_envelope, a.baked_mask) = (false, false);
+            (a.fps, a.duration_s) = (slot.rate, slot.duration_s);
+        }
+        for a in &mut self.actions {
+            // UT2004's gun change is as quick as a shot and blends like one.
+            let Some(slot) = slots.get("Weapon_Switch").filter(|s| s.deviation) else {
+                break;
+            };
+            if a.sequence == "Weapon_Switch" {
+                a.agent = slot.agent.clone();
+                a.agent_action = slot.agent_action.clone();
+                a.timing = Envelope {
+                    blend_in_s: self.fire_blend_s,
+                    hold_s: 0.,
+                    blend_out_s: 0.12,
+                };
+                (a.baked_envelope, a.baked_mask) = (false, false);
+                (a.fps, a.duration_s) = (slot.rate, slot.duration_s);
+            }
+        }
+        for row in &mut self.turns {
+            row["clear_anim_upper"] = false.into();
+        }
+        let ambient: Vec<_> = self
+            .idle_pool
+            .iter()
+            .filter(|i| i.stance == "Ambient")
+            .cloned()
+            .collect();
+        for mut idle in ambient {
+            idle.stance = "Biggun".into();
+            idle.sequence = idle.sequence.replace("U2_Idle", "U2_BiggunIdle");
+            self.idle_pool.push(idle);
+        }
+        for idle in &mut self.idle_pool {
+            if idle.stance == "Ambient" {
+                idle.stance = "Rifle".into();
+            }
+        }
+    }
+
     fn look(&mut self, b: &Baker<'_>, script: &str) {
         let Some(s) = b.script(script) else { return };
         // Only a blend directly on this solver channel belongs to it.
@@ -420,6 +540,19 @@ impl Rules {
         }
     }
 
+    /// Scale and limit of the weapon aim's yaw on each bone it turns.
+    pub fn aim_share(&self) -> stance::AimShare {
+        let mut share = stance::ARMOR_AIM;
+        for (bone, share) in ["Spine1", "Spine2", "Neck"].iter().zip(&mut share) {
+            let node = |n: &&Look| n.bone.strip_prefix("Bip01 ") == Some(*bone);
+            if let Some(node) = self.aim.iter().rev().find(node) {
+                let yaw = node.yaw();
+                *share = [node.scale[yaw], node.clamp_deg[yaw].abs()];
+            }
+        }
+        share
+    }
+
     fn action(&self, slot: &str) -> Option<&Action> {
         self.actions.iter().find(|a| a.sequence == slot)
     }
@@ -479,11 +612,18 @@ impl Rules {
             )
             .unwrap();
         }
-        // A_D_Still has no turning branch, so there are no crouched rows.
+        // A_D_Still has no turning branch: a crouched row plays stock's steps on
+        // the standing turn's blends.
         if let (Some(l), Some(r)) = (self.action("TurnL"), self.action("TurnR")) {
             for (index, turn) in self.turns.iter().enumerate() {
-                writeln!(out, "    Turns({index})=(MinDegrees={},LeftClip={},RightClip={},BlendIn={},Hold={},BlendOut={run}{})",
-                    turn["min_deg"], l.runtime_sequence, r.runtime_sequence, l.timing.blend_in_s, l.timing.hold_s,
+                let crouched = turn["crouched"] == true;
+                let (left, right) = if crouched {
+                    ("Crouch_TurnL", "Crouch_TurnR")
+                } else {
+                    (l.runtime_sequence.as_str(), r.runtime_sequence.as_str())
+                };
+                writeln!(out, "    Turns({index})=(MinDegrees={},LeftClip={left},RightClip={right}{},BlendIn={},Hold={},BlendOut={run}{})",
+                    turn["min_deg"], if crouched { ",bCrouched=True" } else { "" }, l.timing.blend_in_s, l.timing.hold_s,
                     if turn["clear_anim_upper"] == true { ",bClearUpper=True" } else { "" }).unwrap();
             }
         }
@@ -586,6 +726,10 @@ impl Rules {
             .unwrap();
             index += 1;
         }
+        if self.stock_arms {
+            out.push_str("    bStockArms=True\n");
+            return;
+        }
         // U2Weapon.PawnAgentEvent sends AmbientAlert for every real player.
         let mut index = 0;
         let heavy = self
@@ -643,8 +787,8 @@ impl Rules {
             let Some(node) = self.aim.iter().rev().find(|n| n.bone == bone) else {
                 continue;
             };
-            let pitch = usize::from(node.solver == "NodeLook");
-            let yaw = pitch + 1;
+            let yaw = node.yaw();
+            let pitch = yaw - 1;
             if !node
                 .scale
                 .iter()

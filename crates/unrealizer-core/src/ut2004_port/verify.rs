@@ -1320,7 +1320,7 @@ pub(crate) fn pick_stock_archetype(
             score += 0.35;
         }
         if is_skaarj == subj_is_skaarj {
-            score += 0.30;
+            score += if subj_is_skaarj { 0.55 } else { 0.30 };
         }
         if is_bot == subj_is_bot {
             score += 0.15;

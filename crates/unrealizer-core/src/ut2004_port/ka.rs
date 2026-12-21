@@ -1134,12 +1134,38 @@ pub fn fit(bones: &[PskBone], req: &FitRequest<'_>) -> Result<Fitted, String> {
 
     // Parts the port skeleton has.
     let parts_src: Vec<&Elem> = src.children.iter().filter(|c| c.tag == "PART").collect();
-    let keep: HashSet<String> = parts_src
+    let mut keep: HashSet<String> = parts_src
         .iter()
         .filter_map(|p| p.attr("id"))
         .filter(|id| sk.get(id).is_some())
         .map(str::to_ascii_lowercase)
         .collect();
+    // On digitigrade skeletons (e.g. Tosc, Kai, UT2004 Aliens) whose calf ->
+    // horselink -> foot chain has a non-physics HorseLink bone, omit the foot
+    // just like stock UT2004 Alien.ka so Karma never logs
+    // `postKarmaStep_skeletal: Bone (Bip01 L Foot) does not have physics parent (Bip01 L HorseLink)`.
+    let horselink_children: Vec<String> = keep
+        .iter()
+        .filter(|id| {
+            let Some(b) = sk.get(id) else {
+                return false;
+            };
+            let p = sk.parent[b];
+            p != b
+                && sk.names[p].to_ascii_lowercase().contains("horselink")
+                && !keep.contains(&sk.names[p].to_ascii_lowercase())
+        })
+        .cloned()
+        .collect();
+    for id in &horselink_children {
+        keep.remove(id);
+    }
+    if !horselink_children.is_empty() {
+        notes.push(format!(
+            "ragdoll: omitted {} below non-physics HorseLink bone (matching stock Alien.ka)",
+            horselink_children.join("/")
+        ));
+    }
     let dropped: Vec<&str> = parts_src
         .iter()
         .filter_map(|p| p.attr("id"))
@@ -1252,27 +1278,175 @@ pub fn fit(bones: &[PskBone], req: &FitRequest<'_>) -> Result<Fitted, String> {
         }
     }
     let mut worst: (f64, String) = (0.0, String::new());
-    // Parts: the port's bind frames.
-    let mut part_ids: Vec<String> = Vec::new();
+    // Compute the lowest common ancestor (LCA) in `sk` of all kept bones so
+    // the ragdoll always has one true anatomical root (e.g. `bip01 pelvis` on
+    // standard bipeds, or `bip01` on Neban where `Bip01 Spine` and
+    // `Bip01 Pelvis` are siblings under `Bip01`). If the LCA itself is not in
+    // `keep`, synthesize a `dynamics_only` root part for it so every kept bone
+    // connects cleanly upward with zero missing physics parents.
+    let ancestors = |mut b: usize| -> Vec<usize> {
+        let mut path = vec![b];
+        while b != 0 && sk.parent[b] != b {
+            b = sk.parent[b];
+            path.push(b);
+        }
+        path.reverse();
+        path
+    };
+    let mut lca_prefix: Option<Vec<usize>> = None;
     for p in &parts_src {
         let id = lower(p, "id");
         if !keep.contains(&id) {
             continue;
         }
-        let mut parent = parent_part(&id);
-        while let Some(pp) = parent.clone() {
-            if keep.contains(&pp) || sk.get(&pp).is_none() {
+        let Some(b) = sk.get(&id) else { continue };
+        let path = ancestors(b);
+        lca_prefix = Some(match lca_prefix {
+            None => path,
+            Some(prev) => prev
+                .into_iter()
+                .zip(path)
+                .take_while(|(a, b)| a == b)
+                .map(|(a, _)| a)
+                .collect(),
+        });
+    }
+    let lca_bone = lca_prefix.and_then(|p| p.last().copied());
+    let (root_id, synthetic_root): (String, bool) = if let Some(lca) = lca_bone {
+        let lca_name = sk.names[lca].to_ascii_lowercase();
+        if keep.contains(&lca_name) {
+            (lca_name, false)
+        } else {
+            keep.insert(lca_name.clone());
+            let mut m = Elem::new("MODEL", &[("id", &lca_name), ("type", "dynamics_only")]);
+            let mut dy = Elem::new("DYNAMICS", &[]);
+            dy.children = vec![
+                Elem::leaf("MASS", "0.01".into()),
+                Elem::leaf("DENSITY", "1".into()),
+                Elem::leaf("MASS_OFFSET", "0,0,0".into()),
+                Elem::leaf("INERTIA", "0.0001,0,0,0.0001,0,0.0001".into()),
+                Elem::leaf("LIN_DAMP", "0".into()),
+                Elem::leaf("ANG_DAMP", "0".into()),
+                Elem::leaf("FAST_SPIN", "0,1,0".into()),
+                Elem::leaf("USE_FAST_SPIN", "0".into()),
+            ];
+            m.children.push(dy);
+            asset.children.push(m);
+            (lca_name, true)
+        }
+    } else {
+        (
+            parts_src
+                .iter()
+                .map(|p| lower(p, "id"))
+                .find(|id| keep.contains(id) && parent_part(id).is_none())
+                .unwrap(),
+            false,
+        )
+    };
+
+    // Bridge any intermediate non-physics skeleton bone (e.g. Kai's `Bip01 Neck1`
+    // between `Bip01 Neck` and `Bip01 Head`) with a `dynamics_only` body so
+    // Karma's `postKarmaStep_skeletal` never hits a missing physics parent.
+    let mut bridge_bones: Vec<(String, String)> = Vec::new();
+    let mut bridge_seen: HashSet<String> = HashSet::new();
+    for p in &parts_src {
+        let id = lower(p, "id");
+        if !keep.contains(&id) || id == root_id {
+            continue;
+        }
+        let Some(mut b) = sk.get(&id) else { continue };
+        let mut chain: Vec<(usize, usize)> = Vec::new();
+        while b != 0 && sk.parent[b] != b {
+            let par = sk.parent[b];
+            let pnm = sk.names[par].to_ascii_lowercase();
+            if keep.contains(&pnm) {
+                for &(cb, pb) in chain.iter().rev() {
+                    let cnm = sk.names[cb].to_ascii_lowercase();
+                    let ppnm = sk.names[pb].to_ascii_lowercase();
+                    if bridge_seen.insert(cnm.clone()) {
+                        bridge_bones.push((cnm, ppnm));
+                    }
+                }
                 break;
             }
-            parent = parent_part(&pp);
+            chain.push((par, sk.parent[par]));
+            b = par;
+        }
+    }
+    for (bnm, _) in &bridge_bones {
+        keep.insert(bnm.clone());
+        let mut m = Elem::new("MODEL", &[("id", bnm), ("type", "dynamics_only")]);
+        let mut dy = Elem::new("DYNAMICS", &[]);
+        dy.children = vec![
+            Elem::leaf("MASS", "0.01".into()),
+            Elem::leaf("DENSITY", "1".into()),
+            Elem::leaf("MASS_OFFSET", "0,0,0".into()),
+            Elem::leaf("INERTIA", "0.0001,0,0,0.0001,0,0.0001".into()),
+            Elem::leaf("LIN_DAMP", "0".into()),
+            Elem::leaf("ANG_DAMP", "0".into()),
+            Elem::leaf("FAST_SPIN", "0,1,0".into()),
+            Elem::leaf("USE_FAST_SPIN", "0".into()),
+        ];
+        m.children.push(dy);
+        asset.children.push(m);
+    }
+
+    // Resolve the nearest surviving kept ancestor for any non-root part id.
+    // Prefer the direct skeleton ancestor first (guarantees zero parent gaps
+    // and acyclic tree order), then the source part tree, falling back to
+    // `root_id` so disconnected roots (e.g. Neban's Spine sibling of Pelvis)
+    // ALWAYS connect into one single Karma partition (preventing KDynStep.cpp:584).
+    let kept_ancestor = |id: &str| -> String {
+        if let Some(mut b) = sk.get(id) {
+            while b != 0 && sk.parent[b] != b {
+                b = sk.parent[b];
+                let nm = sk.names[b].to_ascii_lowercase();
+                if keep.contains(&nm) && !nm.eq_ignore_ascii_case(id) {
+                    return nm;
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut cur = parent_part(id);
+        while let Some(pp) = cur {
+            if !seen.insert(pp.clone()) {
+                break;
+            }
+            if keep.contains(&pp) && !pp.eq_ignore_ascii_case(id) {
+                return pp;
+            }
+            cur = parent_part(&pp);
+        }
+        root_id.clone()
+    };
+
+    // Parts: the port's bind frames.
+    let mut part_ids: Vec<String> = Vec::new();
+    let mut part_parent: HashMap<String, String> = HashMap::new();
+    if synthetic_root {
+        let mut np = Elem::new("PART", &[("id", &root_id), ("model", &root_id)]);
+        np.children = vec![Elem::leaf(
+            "TM",
+            part_tm(&sk, sk.get(&root_id).unwrap(), ka_per_uu),
+        )];
+        asset.children.push(np);
+        part_ids.push(root_id.clone());
+    }
+    for p in &parts_src {
+        let id = lower(p, "id");
+        if !keep.contains(&id) {
+            continue;
         }
         let mut np = (*p).clone();
         np.set_attr("id", &id);
         np.set_attr("model", &lower(p, "model"));
-        match parent {
-            Some(pp) if keep.contains(&pp) => np.set_attr("parent", &pp),
-            Some(pp) => np.set_attr("parent", &pp),
-            None => {}
+        if id != root_id {
+            let pp = kept_ancestor(&id);
+            np.set_attr("parent", &pp);
+            part_parent.insert(id.clone(), pp);
+        } else {
+            np.attrs.retain(|(k, _)| k != "parent");
         }
         np.children = vec![Elem::leaf(
             "TM",
@@ -1281,17 +1455,45 @@ pub fn fit(bones: &[PskBone], req: &FitRequest<'_>) -> Result<Fitted, String> {
         asset.children.push(np);
         part_ids.push(id);
     }
+    for (bnm, pp) in &bridge_bones {
+        let parent = if keep.contains(pp) {
+            pp.clone()
+        } else {
+            kept_ancestor(bnm)
+        };
+        let mut np = Elem::new(
+            "PART",
+            &[("id", bnm), ("model", bnm), ("parent", &parent)],
+        );
+        np.children = vec![Elem::leaf(
+            "TM",
+            part_tm(&sk, sk.get(bnm).unwrap(), ka_per_uu),
+        )];
+        asset.children.push(np);
+        part_parent.insert(bnm.clone(), parent);
+        part_ids.push(bnm.clone());
+    }
+    let mut joined: HashSet<String> = HashSet::new();
     for e in &src.children {
         let both =
             |e: &Elem| keep.contains(&lower(e, "part1")) && keep.contains(&lower(e, "part2"));
         match e.tag.as_str() {
             "NO_COLLISION" if both(e) => asset.children.push(e.clone()),
-            "JOINT" if both(e) => {
+            "JOINT" if keep.contains(&lower(e, "part1")) => {
+                let p1 = lower(e, "part1");
+                if p1 == root_id || joined.contains(&p1) {
+                    continue;
+                }
+                let Some(p2) = part_parent.get(&p1).cloned() else {
+                    continue;
+                };
+                if p2 == p1 {
+                    continue;
+                }
                 let mut j = e.clone();
-                let (c, p) = (
-                    sk.get(&lower(e, "part1")).unwrap(),
-                    sk.get(&lower(e, "part2")).unwrap(),
-                );
+                j.set_attr("part1", &p1);
+                j.set_attr("part2", &p2);
+                let (c, p) = (sk.get(&p1).unwrap(), sk.get(&p2).unwrap());
                 // Child-side data (POS1, axes 1) stays as authored; the
                 // parent side is rebuilt from the port's bind pose so the
                 // joint starts at rest.
@@ -1328,10 +1530,57 @@ pub fn fit(bones: &[PskBone], req: &FitRequest<'_>) -> Result<Fitted, String> {
                         _ => {}
                     }
                 }
+                joined.insert(p1);
                 asset.children.push(j);
             }
             _ => {}
         }
+    }
+    // Guarantee every non-root part is connected by a joint to its kept parent
+    // so Karma never splits one xPawn into multiple physics partitions
+    // (KDynStep.cpp:584 `postActors.FindItemIndex(actor) == INDEX_NONE`).
+    for id in &part_ids {
+        let Some(pp) = part_parent.get(id) else {
+            continue;
+        };
+        if joined.contains(id) {
+            continue;
+        }
+        let (Some(c), Some(p)) = (sk.get(id), sk.get(pp)) else {
+            continue;
+        };
+        let rel = sk.rel(c, p);
+        let axis = [1.0, 0.0, 0.0];
+        let orth = [0.0, 1.0, 0.0];
+        let pos2 = scl(sk.offset(c, p), ka_per_uu);
+        let mut je = Elem::new(
+            "JOINT",
+            &[
+                ("id", id),
+                ("part1", id),
+                ("part2", pp),
+                ("type", "skeletal"),
+            ],
+        );
+        je.children = vec![
+            Elem::leaf("CONE_TYPE", "2".into()),
+            Elem::leaf("CONE_HALF_ANGLE_X", fmt(&[0.5])),
+            Elem::leaf("CONE_HALF_ANGLE_Y", fmt(&[0.5])),
+            Elem::leaf("CONE_STIFFNESS", "1000".into()),
+            Elem::leaf("CONE_DAMPING", "1".into()),
+            Elem::leaf("TWIST_TYPE", "2".into()),
+            Elem::leaf("TWIST_HALF_ANGLE", fmt(&[0.3])),
+            Elem::leaf("TWIST_STIFFNESS", "1000".into()),
+            Elem::leaf("TWIST_DAMPING", "1".into()),
+            Elem::leaf("POS1", fmt(&[0.0, 0.0, 0.0])),
+            Elem::leaf("POS2", fmt(&pos2)),
+            Elem::leaf("PRIMARY_AXIS1", fmt(&axis)),
+            Elem::leaf("PRIMARY_AXIS2", fmt(&mv(rel, axis))),
+            Elem::leaf("ORTHOGONAL_AXIS1", fmt(&orth)),
+            Elem::leaf("ORTHOGONAL_AXIS2", fmt(&mv(rel, orth))),
+        ];
+        joined.insert(id.clone());
+        asset.children.push(je);
     }
 
     notes.push(format!(
@@ -1875,5 +2124,120 @@ mod tests {
         // The root body has no parent and no joint; every other one has both.
         let joints = f.asset.children.iter().filter(|e| e.tag == "JOINT").count();
         assert_eq!(joints, 3);
+    }
+
+    #[test]
+    fn fit_synthesizes_lca_root_and_bridges_sibling_subtrees() {
+        // Neban-style skeleton: Bip01 -> {Bip01 Spine -> {Bip01 Head, Bip01 L Clavicle -> Bip01 L UpperArm}, Bip01 Pelvis -> Bip01 L Thigh}
+        let bones = vec![
+            bone("Bip01", 0, [0.0, 0.0, 0.0]),
+            bone("Bip01 Spine", 0, [0.0, 0.0, 10.0]),
+            bone("Bip01 Head", 1, [0.0, 0.0, 20.0]),
+            bone("Bip01 L Clavicle", 1, [5.0, 0.0, 15.0]),
+            bone("Bip01 L UpperArm", 3, [10.0, 0.0, 0.0]),
+            bone("Bip01 Pelvis", 0, [0.0, 0.0, -5.0]),
+            bone("Bip01 L Thigh", 5, [5.0, 0.0, -10.0]),
+        ];
+        // Source ragdoll has parts for L UpperArm, Head, Pelvis, L Thigh (no Bip01/Spine/Clavicle)
+        let src_xml = r#"<KARMA ka_file_version="1.0"><ASSET id="Src" graphic="" scale="0.02" mass_scale="1" length_scale="1">
+            <GEOMETRY id="g"><PRIMITIVE id="g_1" type="sphere"><RADIUS>0.1</RADIUS><TM>1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1</TM></PRIMITIVE></GEOMETRY>
+            <MODEL id="m" type="dynamics_and_geometry" geometry="g"><DYNAMICS><MASS>0.25</MASS><DENSITY>1</DENSITY><MASS_OFFSET>0,0,0</MASS_OFFSET><INERTIA>0.01,0,0,0.01,0,0.01</INERTIA></DYNAMICS></MODEL>
+            <PART id="bip01 l upperarm" model="m"><TM>1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1</TM></PART>
+            <PART id="bip01 head" model="m"><TM>1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1</TM></PART>
+            <PART id="bip01 pelvis" model="m"><TM>1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1</TM></PART>
+            <PART id="bip01 l thigh" model="m" parent="bip01 pelvis"><TM>1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1</TM></PART>
+            <JOINT id="bip01 l thigh" part1="bip01 l thigh" part2="bip01 pelvis" type="skeletal"><POS1>0,0,0</POS1><POS2>0.1,0,-0.2</POS2><PRIMARY_AXIS1>1,0,0</PRIMARY_AXIS1><PRIMARY_AXIS2>1,0,0</PRIMARY_AXIS2><ORTHOGONAL_AXIS1>0,1,0</ORTHOGONAL_AXIS1><ORTHOGONAL_AXIS2>0,1,0</ORTHOGONAL_AXIS2></JOINT>
+        </ASSET></KARMA>"#;
+        let parsed = parse(src_xml);
+        let src = find_asset(&parsed, "Src").unwrap();
+        let out = fit(
+            &bones,
+            &FitRequest {
+                source: Some(src),
+                chains: vec![],
+                name: "U2NebanTest".into(),
+                mesh_scale: 1.0,
+            },
+        )
+        .unwrap();
+        let parts: HashMap<String, Option<String>> = out
+            .asset
+            .children
+            .iter()
+            .filter(|e| e.tag == "PART")
+            .map(|e| {
+                (
+                    e.attr("id").unwrap().to_string(),
+                    e.attr("parent").map(str::to_string),
+                )
+            })
+            .collect();
+        // Exactly one root (synthesized LCA `bip01`), and intermediate bones bridged.
+        let roots: Vec<&String> = parts
+            .iter()
+            .filter(|(_, p)| p.is_none())
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(roots, vec!["bip01"]);
+        assert_eq!(parts.get("bip01 pelvis"), Some(&Some("bip01".into())));
+        assert_eq!(parts.get("bip01 spine"), Some(&Some("bip01".into())));
+        assert_eq!(parts.get("bip01 head"), Some(&Some("bip01 spine".into())));
+        assert_eq!(
+            parts.get("bip01 l clavicle"),
+            Some(&Some("bip01 spine".into()))
+        );
+        assert_eq!(
+            parts.get("bip01 l upperarm"),
+            Some(&Some("bip01 l clavicle".into()))
+        );
+        let joints = out
+            .asset
+            .children
+            .iter()
+            .filter(|e| e.tag == "JOINT")
+            .count();
+        assert_eq!(joints, parts.len() - 1);
+    }
+
+    #[test]
+    fn fit_omits_foot_under_non_physics_horselink() {
+        let bones = vec![
+            bone("Bip01", 0, [0.0, 0.0, 0.0]),
+            bone("Bip01 Pelvis", 0, [0.0, 0.0, 10.0]),
+            bone("Bip01 L Calf", 1, [5.0, 0.0, -20.0]),
+            bone("Bip01 L HorseLink", 2, [0.0, 0.0, -10.0]),
+            bone("Bip01 L Foot", 3, [0.0, 0.0, -10.0]),
+        ];
+        let src_xml = r#"<KARMA ka_file_version="1.0"><ASSET id="Src" graphic="" scale="0.02" mass_scale="1" length_scale="1">
+            <GEOMETRY id="g"><PRIMITIVE id="g_1" type="sphere"><RADIUS>0.1</RADIUS><TM>1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1</TM></PRIMITIVE></GEOMETRY>
+            <MODEL id="m" type="dynamics_and_geometry" geometry="g"><DYNAMICS><MASS>0.33</MASS><DENSITY>1</DENSITY><MASS_OFFSET>0,0,0</MASS_OFFSET><INERTIA>0.01,0,0,0.01,0,0.01</INERTIA></DYNAMICS></MODEL>
+            <PART id="bip01 pelvis" model="m"><TM>1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1</TM></PART>
+            <PART id="bip01 l calf" model="m" parent="bip01 pelvis"><TM>1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1</TM></PART>
+            <PART id="bip01 l foot" model="m" parent="bip01 l calf"><TM>1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1</TM></PART>
+            <JOINT id="bip01 l calf" part1="bip01 l calf" part2="bip01 pelvis" type="skeletal"><POS1>0,0,0</POS1><POS2>0.1,0,-0.4</POS2><PRIMARY_AXIS1>1,0,0</PRIMARY_AXIS1><PRIMARY_AXIS2>1,0,0</PRIMARY_AXIS2><ORTHOGONAL_AXIS1>0,1,0</ORTHOGONAL_AXIS1><ORTHOGONAL_AXIS2>0,1,0</ORTHOGONAL_AXIS2></JOINT>
+            <JOINT id="bip01 l foot" part1="bip01 l foot" part2="bip01 l calf" type="skeletal"><POS1>0,0,0</POS1><POS2>0,0,-0.4</POS2><PRIMARY_AXIS1>1,0,0</PRIMARY_AXIS1><PRIMARY_AXIS2>1,0,0</PRIMARY_AXIS2><ORTHOGONAL_AXIS1>0,1,0</ORTHOGONAL_AXIS1><ORTHOGONAL_AXIS2>0,1,0</ORTHOGONAL_AXIS2></JOINT>
+        </ASSET></KARMA>"#;
+        let parsed = parse(src_xml);
+        let src = find_asset(&parsed, "Src").unwrap();
+        let out = fit(
+            &bones,
+            &FitRequest {
+                source: Some(src),
+                chains: vec![],
+                name: "U2ToscTest".into(),
+                mesh_scale: 1.0,
+            },
+        )
+        .unwrap();
+        let part_ids: Vec<&str> = out
+            .asset
+            .children
+            .iter()
+            .filter(|e| e.tag == "PART")
+            .filter_map(|e| e.attr("id"))
+            .collect();
+        assert!(part_ids.contains(&"bip01 pelvis"));
+        assert!(part_ids.contains(&"bip01 l calf"));
+        assert!(!part_ids.contains(&"bip01 l foot"));
     }
 }

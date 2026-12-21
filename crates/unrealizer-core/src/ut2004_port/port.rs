@@ -1217,9 +1217,13 @@ pub(super) fn stage(
         }
     }
 
+    // No Unreal II agent drives, so a Golem bake needs the seat too.
+    let seat_like_stock =
+        (calibrate_motion || bake.is_some()) && opts.synthesize_vehicle_seat && !own_shape_seat;
+
     // 5d. Synthesize two-bone IK seated Vehicle_Driving pose from stock UT2004
     // when missing or when an unseated placeholder fails the vehicle check.
-    if calibrate_motion && opts.synthesize_vehicle_seat && !own_shape_seat {
+    if seat_like_stock {
         if let Some((_, ref stock_ch)) = stock_match {
             if let Some(stock_veh) = stock_ch
                 .animations
@@ -1285,7 +1289,7 @@ pub(super) fn stage(
 
     // 5d1. Seat pose: hands, knees and feet of Vehicle_Driving land where
     // stock's are (pelvis-relative, scaled by Idle_Rest height), frame by frame.
-    if calibrate_motion && opts.synthesize_vehicle_seat && !own_shape_seat {
+    if seat_like_stock {
         if let Some((_, ref stock_ch)) = stock_match {
             if let Some(stock_seq) = stock_ch
                 .animations
@@ -1298,7 +1302,8 @@ pub(super) fn stage(
                 let idle_h = |rig: &Rig<'_>, anims: &[crate::ir::IrAnimSequence]| {
                     let idle = anims
                         .iter()
-                        .find(|a| a.name.eq_ignore_ascii_case("Idle_Rest"));
+                        .find(|a| a.name.eq_ignore_ascii_case("Idle_Rifle"))
+                        .or_else(|| anims.iter().find(|a| a.name.eq_ignore_ascii_case("Idle_Rest")));
                     let pts = rig.skin_pawn(&rig.globals_at(idle, 0.0), 1);
                     let (lo, hi) = bounds(&pts);
                     (hi[2] - lo[2]).max(1.0)
@@ -1328,7 +1333,7 @@ pub(super) fn stage(
 
     // 5d2. Seat height: whatever its source, Vehicle_Driving puts the pelvis at
     // stock's seated height above the floor so the driver sits on the seat.
-    if calibrate_motion && opts.synthesize_vehicle_seat && !own_shape_seat {
+    if seat_like_stock {
         if let Some((_, ref stock_ch)) = stock_match {
             if let Some(stock_seq) = stock_ch
                 .animations
@@ -1776,8 +1781,34 @@ pub(super) fn stage(
         }
     }
 
-    if bake.is_some() {
-        super::golem_bake::weapon_socket(&mut bundle.closure.character, &mut bundle.attach_tags)?;
+    if let Some(report) = bake.as_deref_mut() {
+        let (ch, tags) = (&mut bundle.closure.character, &mut bundle.attach_tags);
+        match &stock_match {
+            Some((_, stock)) => {
+                report.stock_arms(ch, stock, tags)?;
+                let pruned = report.prune_unused_animations(ch, stock);
+                if pruned > 0 {
+                    notes.push(format!(
+                        "pruned {pruned} unused source animations (kept {} UT2004/runtime clips)",
+                        ch.animations.len()
+                    ));
+                }
+            }
+            None => super::golem_bake::weapon_socket(ch, tags)?,
+        }
+        // Sign-only quaternion hemisphere continuity: `-q` and `+q` represent
+        // the exact same 3D rotation, so flipping antipodal neighbors preserves
+        // Golem parity while eliminating SLERP sign-flip warnings.
+        for seq in &mut ch.animations {
+            for track in &mut seq.tracks {
+                for i in 1..track.rotations.len() {
+                    if super::pose::qdot(track.rotations[i - 1], track.rotations[i]) < 0.0 {
+                        let q = track.rotations[i];
+                        track.rotations[i] = [-q[0], -q[1], -q[2], -q[3]];
+                    }
+                }
+            }
+        }
     }
 
     // Team skins for every skinned slot; the writer keeps the first two.
@@ -1929,6 +1960,103 @@ pub(super) fn stage(
         }
         files.extend(vb.files);
         notes.extend(vb.notes);
+    }
+
+    // If any material slot >= 2 has imported team skins (`<tex>_0.tga`),
+    // teach `{package_name}Species` to swap `Skins[slot]` in `SetTeamSkin`
+    // (stock `SpeciesType.SetTeamSkin` only swaps slots 0 and 1; `Setup`
+    // already invokes `SetTeamSkin` with the resolved team).
+    let uc_path = PathBuf::from(format!("{package_name}/Classes/{package_name}.uc"));
+    let extra_team_slots: Vec<(usize, String)> = files
+        .get(&uc_path)
+        .map(|b| {
+            String::from_utf8_lossy(b)
+                .lines()
+                .filter_map(|line| {
+                    let rest = line.strip_prefix("#exec MESHMAP SETTEXTURE ")?;
+                    let num: usize = rest
+                        .split_whitespace()
+                        .find_map(|tok| tok.strip_prefix("NUM="))?
+                        .parse()
+                        .ok()?;
+                    if num < 2 {
+                        return None;
+                    }
+                    let tex = rest
+                        .split_whitespace()
+                        .find_map(|tok| tok.strip_prefix("TEXTURE="))?;
+                    let team0 = PathBuf::from(format!("{package_name}/Textures/{tex}_0.tga"));
+                    files.contains_key(&team0).then(|| (num, tex.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !extra_team_slots.is_empty() {
+        let sp_path = PathBuf::from(format!(
+            "{package_name}/Classes/{package_name}Species.uc"
+        ));
+        if !files.contains_key(&sp_path) {
+            let upl_text = files
+                .get(&upl_path)
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default();
+            let base_species = upl_text
+                .split("Species=")
+                .nth(1)
+                .and_then(|t| t.split(',').next())
+                .unwrap_or("xGame.SPECIES_Merc")
+                .to_string();
+            let parent_cls = base_species
+                .rsplit('.')
+                .next()
+                .unwrap_or("SPECIES_Merc");
+            let stub = format!(
+                "class {package_name}Species extends {parent_cls};\n\ndefaultproperties\n{{\n}}\n"
+            );
+            files.insert(sp_path.clone(), stub.into_bytes());
+            if let Some(upl_bytes) = files.get_mut(&upl_path) {
+                let text = String::from_utf8_lossy(upl_bytes).replace(
+                    &format!("Species={base_species},"),
+                    &format!("Species={package_name}.{package_name}Species,"),
+                );
+                *upl_bytes = text.into_bytes();
+            }
+        }
+        if let Some(sp_bytes) = files.get_mut(&sp_path) {
+            let mut sp_text = String::from_utf8_lossy(sp_bytes).into_owned();
+            let mut apply_body = String::from(
+                "simulated static function ApplyExtraSkins(xPawn P, int TeamNum)\n{\n    local Material M;\n    if (TeamNum >= 0 && TeamNum < 4)\n    {\n",
+            );
+            for (slot, tex) in &extra_team_slots {
+                let _ = writeln!(
+                    apply_body,
+                    "        M = Material(DynamicLoadObject(\"{package_name}.Skins.{tex}_\"$TeamNum, class'Material', true));\n        if (M != None)\n            P.Skins[{slot}] = M;"
+                );
+            }
+            apply_body.push_str("    }\n    else\n    {\n");
+            for (slot, tex) in &extra_team_slots {
+                let _ = writeln!(
+                    apply_body,
+                    "        M = Material(DynamicLoadObject(\"{package_name}.Skins.{tex}\", class'Material', true));\n        if (M != None)\n            P.Skins[{slot}] = M;"
+                );
+            }
+            apply_body.push_str(
+                "    }\n}\n\nsimulated static function SetTeamSkin(xPawn P, xUtil.PlayerRecord rec, int TeamNum)\n{\n    Super.SetTeamSkin(P, rec, TeamNum);\n    ApplyExtraSkins(P, TeamNum);\n}\n\n",
+            );
+            if let Some(pos) = sp_text.find("defaultproperties") {
+                sp_text.insert_str(pos, &apply_body);
+            }
+            *sp_bytes = sp_text.into_bytes();
+            notes.push(format!(
+                "extended {package_name}Species.SetTeamSkin for {} extra team-skinned slot(s): {}",
+                extra_team_slots.len(),
+                extra_team_slots
+                    .iter()
+                    .map(|(s, t)| format!("Skins[{s}]={t}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
     }
     // Own ragdoll from the source game's, fitted to the port (`ka.rs`).
     let own_ragdoll = match opts

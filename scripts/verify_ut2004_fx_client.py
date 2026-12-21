@@ -697,6 +697,10 @@ var vector Fwd, Rt, Mid;
 var float PhaseStart;
 var bool bFree;
 var array<string> Phases;
+var array<xWeaponAttachment> Held;
+var xWeaponAttachment Twins[16];
+var class<xWeaponAttachment> GunClass;
+var float GunTime, ShotTime;
 struct Acc
 {
     var float HdF, HdR, HdZ, SRoll;
@@ -769,16 +773,29 @@ function Tick(float dt)
     local rotator Rot;
     local float T, Speed;
     local Actor Ground;
+    local bool bGunLog, bShot;
     if (Step < 2 || Cur >= Phases.Length)
         return;
     Ph = Phases[Cur];
+    // "RunLeftFire" is RunLeft with the trigger held.
+    // Guns call StartFiring every shot; without that stock drops the arms after one loop.
+    if (Right(Ph, 4) == "Fire" && Level.TimeSeconds - ShotTime > 0.15)
+    {
+        bShot = true;
+        ShotTime = Level.TimeSeconds;
+    }
+    if (Len(Ph) > 4 && Right(Ph, 4) == "Fire")
+        Ph = Left(Ph, Len(Ph) - 4);
+    bGunLog = Level.TimeSeconds - GunTime > 0.06;
+    if (bGunLog)
+        GunTime = Level.TimeSeconds;
     T = Level.TimeSeconds - PhaseStart;
     Rot = rotator(Fwd);
     if (Pass == 1)
         Rot = rotator(Rt);
-    if (Ph == "TurnLeft")
+    if (Ph == "TurnLeft" || Ph == "CrouchTurnLeft")
         Rot.Yaw -= int(T * 16384);
-    else if (Ph == "TurnRight")
+    else if (Ph == "TurnRight" || Ph == "CrouchTurnRight")
         Rot.Yaw += int(T * 16384);
     // Turning tests: a player flicking the view 60 degrees and back while
     // standing, a slow spin, running or strafing while the view turns, and
@@ -789,6 +806,11 @@ function Tick(float dt)
         Rot.Yaw += int(T * 5461);
     else if (Ph == "RunTurn" || Ph == "StrafeTurn")
         Rot.Yaw += int(T * 8192);
+    // The engine takes the aim from the controller, so SetViewPitch alone does nothing.
+    else if (Ph == "AimUp")
+        Rot.Pitch = Min(int(T * 8000), 12000);
+    else if (Ph == "AimDown")
+        Rot.Pitch = -Min(int(T * 8000), 12000);
     F = vector(Rot);
     R = vect(0, 0, 1) cross F;
     Speed = 440;
@@ -805,16 +827,12 @@ function Tick(float dt)
     {
         if (Row[i] == None || Ctl[i] == None)
             continue;
+        if (bShot)
+            Row[i].StartFiring(Held[i] != None && Held[i].bHeavy, true);
         Ctl[i].SetRotation(Rot);
         Ctl[i].FocalPoint = Row[i].Location + F * 5000;
         Row[i].SetWalking(Left(Ph, 4) == "Walk");
         Row[i].ShouldCrouch(Left(Ph, 6) == "Crouch");
-        if (Ph == "AimUp")
-            Row[i].SetViewPitch(Min(int(T * 6000), 12000));
-        else if (Ph == "AimDown")
-            Row[i].SetViewPitch(-Min(int(T * 6000), 12000));
-        else
-            Row[i].SetViewPitch(0);
         if (Left(Ph, 5) == "Twist" || Left(Ph, 4) == "Look")
         {
             // The engine's own chest twist and aim pitch, asked for directly.
@@ -840,6 +858,8 @@ function Tick(float dt)
         }
         if (T > 0.6)
             Measure(i, dt, F, R, Row[i].Velocity);
+        if (bGunLog)
+            GunLog(i, T, F, R);
         if (Ph == "Flick" || Ph == "SpinSlow" || Ph == "RunTurn" || Ph == "StrafeTurn" || Ph == "ZigZag")
             TurnLog(i, T, Rot);
         if (!bFree || Row[i].Physics == PHYS_Walking)
@@ -854,6 +874,34 @@ function Tick(float dt)
                     Row[i].SetBase(Ground);
             }
     }
+}
+
+function string InFrame(vector V, vector F, vector R)
+{
+    return (V dot F) $ "," $ (V dot R) $ "," $ V.Z;
+}
+
+// Where the gun socket is, where it points and where both hands are, about 15
+// times a second, as (forward, right, up) of the view. scripts/gun_hold_report.py
+// compares the ports with the stock character.
+function GunLog(int i, float T, vector F, vector R)
+{
+    local coords C;
+    local xPawn P;
+    P = Row[i];
+    if (Held[i] == None)
+        return;
+    C = P.GetBoneCoords('righthand');
+    Log("[UFX] GUN " $ Pass $ " " $ Phases[Cur] $ " " $ Targets[i] $ " " $ T
+        $ " " $ InFrame(C.Origin - P.Location, F, R)
+        $ " " $ InFrame(C.XAxis, F, R) $ " " $ InFrame(C.YAxis, F, R) $ " " $ InFrame(C.ZAxis, F, R)
+        $ " " $ InFrame(P.GetBoneCoords('Bip01 R Hand').Origin - P.Location, F, R)
+        $ " " $ InFrame(P.GetBoneCoords('Bip01 L Hand').Origin - P.Location, F, R)
+        $ " " $ InFrame(P.GetBoneCoords(P.HeadBone).Origin - P.Location, F, R)
+        $ " " $ InFrame(Held[i].Location - P.Location, F, R) $ " " $ InFrame(vector(Held[i].Rotation), F, R));
+    if (Twins[i] != None)
+        Log("[UFX] TWIN " $ Pass $ " " $ Phases[Cur] $ " " $ Targets[i] $ " " $ T
+            $ " " $ InFrame(Twins[i].Location - Held[i].Location, F, R) $ " " $ InFrame(vector(Twins[i].Rotation), F, R));
 }
 
 // Every frame of a turning test: where the hips, shoulders and head point
@@ -997,9 +1045,9 @@ function Begin(string Ph)
             Row[i].Dodge(DCLICK_Left);
         else if (Ph == "DodgeForward")
             Row[i].Dodge(DCLICK_Forward);
-        else if (Ph == "Fire")
-            Row[i].StartFiring(false, true);
-        if (Ph != "Fire")
+        else if (Right(Ph, 4) == "Fire")
+            Row[i].StartFiring(Held[i] != None && Held[i].bHeavy, true);
+        if (Right(Ph, 4) != "Fire")
             Row[i].StopFiring();
         if (Left(Ph, 5) == "Twist" || Left(Ph, 4) == "Look")
             Row[i].LoopAnim('Idle_Rifle', 1.0, 0.1);
@@ -1016,7 +1064,7 @@ function Timer()
     local NavigationPoint N;
     local rotator Try;
     local bool bFound, bLevel;
-    local Actor Gun;
+    local xWeaponAttachment Gun, Twin;
 
     if (Step == 0)
     {
@@ -1075,14 +1123,33 @@ function Timer()
                         P.SetMovementPhysics();
                         if (P.Physics == PHYS_None)
                             P.SetPhysics(PHYS_Falling);
-                        Gun = Spawn(class'XWeapons.AssaultAttachment', P);
+                        Gun = Spawn(GunClass, P);
                         if (Gun != None)
+                        {
                             P.AttachToBone(Gun, 'righthand');
+                            // The stance (rifle or heavy) follows the gun, as in a match.
+                            P.SetWeaponAttachment(Gun);
+                        }
+                        Held[i] = Gun;
+                        Twin = None;
+                        if (__DUAL__)
+                            Twin = Spawn(GunClass, P);
+                        if (Twin != None)
+                        {
+                            // As AssaultRifle.AttachToPawn does it.
+                            P.AttachToBone(Twin, P.GetOffhandBoneFor(None));
+                            Twin.SetRelativeRotation(rot(0,0,32768));
+                            Twin.SetRelativeLocation(vect(40,-3,-7));
+                            Twins[i] = Twin;
+                        }
                     }
                     break;
                 }
             Row[i] = P;
             Log("[UFX] SPAWN who=" $ Targets[i] $ " ok=" $ (P != None));
+            if (Held[i] != None)
+                Log("[UFX] GUNDEF " $ Held[i].Class $ " heavy=" $ Held[i].bHeavy $ " rel=" $ Held[i].RelativeLocation
+                    $ " rot=" $ Held[i].RelativeRotation $ " scale=" $ Held[i].DrawScale $ " mesh=" $ Held[i].Mesh);
         }
         Step = 1;
         SetTimer(2.5, false);
@@ -1126,6 +1193,7 @@ function Timer()
 
 defaultproperties
 {
+    GunClass=Class'__GUN__'
 __PHASES__
 __TARGETS__
 }
@@ -1351,12 +1419,16 @@ def main() -> int:
                     help="instead: stock Natron and Sphinx beside the ports, all playing each animation "
                          "named in NAMES_TXT (one per line; stock's own set is kept), filmed to <out>/lineup.mp4")
     ap.add_argument("--phases", default="Stand,RunForward,RunBack,RunLeft,RunRight,RunForwardLeft,WalkForward,"
-                    "WalkLeft,CrouchForward,TurnLeft,TurnRight,TwistNone,TwistLeft,TwistRight,LookUp,LookDown,Fire,"
+                    "WalkLeft,CrouchForward,CrouchTurnLeft,CrouchTurnRight,TurnLeft,TurnRight,TwistNone,TwistLeft,TwistRight,LookUp,LookDown,Fire,"
                     "Jump,DodgeLeft,DodgeForward,Hit", help="the moves --walk goes through, in order")
     ap.add_argument("--walk", action="store_true",
                     help="instead: stock Natron beside the named ports, all really moving (controller, walking "
                          "physics, on a treadmill): run, strafe, walk, crouch, turn, aim, fire, jump, dodge; "
                          "filmed from the front then the side to <out>/lineup.mp4")
+    ap.add_argument("--stock", default="Natron", help="with --walk: stock character(s) to stand beside the ports")
+    ap.add_argument("--gun", default="XWeapons.AssaultAttachment",
+                    help="with --walk: third-person gun in every hand (XWeapons.MinigunAttachment is a heavy one)")
+    ap.add_argument("--dual", action="store_true", help="with --walk: a second gun in the left hand")
     ap.add_argument("--record", type=int, default=0, metavar="SECONDS",
                     help="with --bots: film the match to <out>/match.mp4, holding the camera SECONDS on each bot")
     ap.add_argument("--windows", action="store_true",
@@ -1376,9 +1448,9 @@ def main() -> int:
     if a.windows:
         build_win_sandbox()
     if a.walk:
-        names = ["Natron"] + names
+        names = a.stock.split(",") + names
         phases = a.phases.split(",")
-        compile_probe(names, 0, 2, WALK_PROBE.replace("__PHASES__", "\n".join(
+        compile_probe(names, 0, 2, WALK_PROBE.replace("__GUN__", a.gun).replace("__DUAL__", str(a.dual)).replace("__PHASES__", "\n".join(
             f'    Phases({i})="{n}"' for i, n in enumerate(phases))))
     elif a.lineup:
         anims = [l.strip() for l in a.lineup.read_text().splitlines() if l.strip()]

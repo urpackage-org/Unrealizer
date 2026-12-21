@@ -4,11 +4,13 @@
 //! ExecChildScript samples its child on the parent script clock. The
 //! ApplyBoneFrames reference links the child to its (often differently named) IR clip.
 
+mod arms;
 mod donor;
 mod parity;
 mod reparent;
 mod rules;
 mod socket;
+mod stance;
 pub(super) use socket::weapon_socket;
 
 use std::collections::BTreeMap;
@@ -17,7 +19,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use super::motion::{clip_from_keys, delta_retarget, DeltaMode};
-use super::pose::{add, fk, qconj, qmul, qslerp, scale, sub, Rig, Q, V3};
+use super::pose::{add, bounds, fk, qconj, qmul, qslerp, scale, sub, Rig, Q, V3};
 use super::{PortOptions, PortOutput};
 use crate::assets::golem::GolemFile;
 use crate::assets::golem_agent::{
@@ -38,8 +40,14 @@ pub(super) struct BakeReport {
     reparent: reparent::Audit,
     /// Geometry scale baked in so MESH SCALE matches the stock archetype.
     pub(super) mesh_rescale: f32,
+    /// The arms and the gun follow the stock archetype.
+    stock_held: bool,
+    /// How the agent's weapon aim shares a turn down the spine.
+    aim_share: stance::AimShare,
     #[serde(skip)]
     unresolved: BTreeMap<String, String>,
+    #[serde(skip)]
+    keep_rules: std::collections::HashSet<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -65,6 +73,8 @@ struct Slot {
     deviation: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stock_arms: Option<arms::StockArms>,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -148,8 +158,18 @@ impl BakeReport {
         let rig = Rig::new(&ch.mesh);
         let donor = Rig::new(&stock.mesh);
         let idle = |s: &&IrAnimSequence| s.name.eq_ignore_ascii_case("Idle_Rifle");
+        let crouch = |s: &&IrAnimSequence| s.name.eq_ignore_ascii_case("Crouch");
         let base = ch.animations.iter().find(idle).cloned();
         let reference = stock.animations.iter().find(idle);
+        let own_crouch = ch.animations.iter().find(crouch).cloned();
+        let stock_crouch = stock.animations.iter().find(crouch);
+        let replaced = |name: &str| {
+            let name = name.strip_prefix("U2_").unwrap_or(name);
+            let has = |s: &IrAnimSequence| s.name.eq_ignore_ascii_case(name);
+            stock_step(name) && stock.animations.iter().any(has)
+        };
+        self.slots.retain(|name, _| !replaced(name));
+        ch.animations.retain(|s| !replaced(&s.name));
         for src in &stock.animations {
             if ch
                 .animations
@@ -158,20 +178,27 @@ impl BakeReport {
             {
                 continue;
             }
-            let fill = delta_retarget(
-                &rig,
-                base.as_ref(),
-                &donor,
-                reference,
-                src,
-                DeltaMode::MissingSlot,
-            )
-            .ok_or_else(|| {
-                ParseError::Unsupported(format!(
-                    "cannot map missing slot {} from {}",
-                    src.name, stock.name
-                ))
-            })?;
+            // A turn on the spot starts from our own crouch, which is lower than
+            // stock's, so the body doesn't bob up for it.
+            let on_spot = stock_step(&src.name) && !sideways(&src.name);
+            let (from, stock_from) = if on_spot && own_crouch.is_some() && stock_crouch.is_some() {
+                (own_crouch.as_ref(), stock_crouch)
+            } else {
+                (base.as_ref(), reference)
+            };
+            let mut fill =
+                delta_retarget(&rig, from, &donor, stock_from, src, DeltaMode::MissingSlot)
+                    .ok_or_else(|| {
+                        ParseError::Unsupported(format!(
+                            "cannot map missing slot {} from {}",
+                            src.name, stock.name
+                        ))
+                    })?;
+            if let (true, Some(base), Some(reference)) =
+                (stock_step(&src.name), base.as_ref(), reference)
+            {
+                arms::step_like_stock((&rig, base), (&donor, reference), src, &mut fill.seq)?;
+            }
             self.slots.insert(
                 src.name.clone(),
                 Slot {
@@ -190,19 +217,65 @@ impl BakeReport {
                     reversed: false,
                     envelope: None,
                     deviation: true,
-                    reason: Some(
+                    reason: Some(if sideways(&src.name) {
+                        "Unreal II turns the hips to where the pawn goes".into()
+                    } else if stock_step(&src.name) {
+                        "Unreal II doesn't step while it turns crouched".into()
+                    } else {
                         self.unresolved
                             .remove(&src.name.to_ascii_lowercase())
                             .map_or_else(
                                 || "No corresponding Unreal II action".into(),
                                 |a| format!("unresolved {a}"),
-                            ),
-                    ),
+                            )
+                    }),
+                    stock_arms: None,
                 },
             );
             ch.animations.push(fill.seq);
         }
         Ok(())
+    }
+
+    /// Drop unreferenced source clips (cutscene/NPC/dialogue animations) that
+    /// neither UT2004 nor `U2AnimRuntime` can play, keeping every baked slot,
+    /// runtime rule target, `U2_*` sequence, and stock UT2004 animation name.
+    /// Requires the matched stock UT2004 character so the full UT2004 animation
+    /// contract is preserved.
+    pub(super) fn prune_unused_animations(
+        &self,
+        ch: &mut IrCharacter,
+        stock: &IrCharacter,
+    ) -> usize {
+        let mut keep: std::collections::HashSet<String> = self
+            .slots
+            .keys()
+            .map(|k| k.to_ascii_lowercase())
+            .collect();
+        keep.extend(self.keep_rules.iter().cloned());
+        keep.extend(stock.animations.iter().map(|s| s.name.to_ascii_lowercase()));
+        let before = ch.animations.len();
+        ch.animations.retain(|s| {
+            let low = s.name.to_ascii_lowercase();
+            keep.contains(&low)
+                || low.starts_with("u2_")
+                || low.starts_with("gesture_")
+                || matches!(
+                    low.as_str(),
+                    "vehicle_driving"
+                        | "weapon_switch"
+                        | "idle_rest"
+                        | "idle_rifle"
+                        | "idle_biggun"
+                        | "idle_chat"
+                        | "crouch"
+                        | "asssmack"
+                        | "throatcut"
+                        | "pthrust"
+                        | "specific_die"
+                )
+        });
+        before - ch.animations.len()
     }
 }
 
@@ -488,8 +561,17 @@ pub fn port(
         }
     }
     baker.build(baker.agent.eq_ignore_ascii_case("MercFemAnimsAgent.gem"))?;
-    let rules = rules.finish(&baker)?;
+    let mut rules = rules.finish(&baker)?;
     let mut reference = parity::Reference::capture(&baker)?;
+    if let Some((story, lift)) = baker.story_floor() {
+        for (seq, info) in baker.clips.values_mut().filter(|c| c.1.agent == story) {
+            lift_root(&baker.rig, seq, lift);
+            reference.lift(&baker.rig, info, lift);
+        }
+        bundle.notes.push(format!(
+            "moved the clips from {story} {lift:+.1} UU onto the combat floor"
+        ));
+    }
     let unresolved = baker.unresolved;
     let mut slots = BTreeMap::new();
     for (name, (seq, info)) in baker.clips {
@@ -505,6 +587,7 @@ pub fn port(
             .as_ref()
             .map_or(String::new(), |n| format!(" + {n}"))
     ));
+    let keep_rules = rules.referenced_sequences();
     let mut report = BakeReport {
         agent,
         donor_agent: donor_name,
@@ -514,7 +597,10 @@ pub fn port(
         slots,
         reparent,
         mesh_rescale: 1.,
+        stock_held: false,
+        aim_share: rules.aim_share(),
         unresolved,
+        keep_rules,
     };
     let mut output = super::port::stage(bundle, Some(&mut report), &opts)?;
     let name = &output.summary.package_name;
@@ -528,6 +614,9 @@ pub fn port(
         &mut report.slots,
     )?;
     report.require_parity()?;
+    if report.stock_held {
+        rules.follow_stock_arms(&report.slots);
+    }
     let json_error = |e: serde_json::Error| ParseError::Unsupported(e.to_string());
     output.files.insert(
         format!("{name}.bake_report.json").into(),
@@ -597,6 +686,45 @@ struct Baker<'a> {
     actions: Vec<ResolvedScript>,
     clips: BTreeMap<String, Clip>,
     unresolved: BTreeMap<String, String>,
+}
+
+impl Baker<'_> {
+    /// A cutscene agent stands its character on another floor than the agent
+    /// that fights for them. Whose clips those are, and how far to move them.
+    fn story_floor(&self) -> Option<(String, f32)> {
+        let (rest, own) = self.clips.get("Idle_Rest")?;
+        let (rifle, donor) = self.clips.get("Idle_Rifle")?;
+        let low = |seq| bounds(&self.rig.skin_pawn(&self.rig.globals_at(Some(seq), 0.), 1)).0[2];
+        let lift = low(rifle) - low(rest);
+        (own.agent != donor.agent && lift.abs() >= 0.5).then(|| (own.agent.clone(), lift))
+    }
+}
+
+/// Steps and jumps to the side come from the stock archetype. Unreal II's pawns
+/// face where they go: some agents walk forward for these, and the rest turn the
+/// hips 60 degrees to the left while the gun needs the chest 45 to the right.
+fn sideways(name: &str) -> bool {
+    let name = name.strip_prefix("U2_").unwrap_or(name);
+    let stem = name.split('_').next().unwrap_or(name);
+    stem.strip_suffix(['L', 'R'])
+        .is_some_and(|s| matches!(s, "Run" | "Walk" | "Crouch" | "Jump"))
+}
+
+/// Footwork the stock archetype supplies: the side steps, and turning while
+/// crouched, which Unreal II plays as its still crouch.
+fn stock_step(name: &str) -> bool {
+    sideways(name) || matches!(name, "Crouch_TurnL" | "Crouch_TurnR")
+}
+
+/// Move a whole clip up or down. The bake's mesh and pawn space share Z.
+fn lift_root(rig: &Rig<'_>, seq: &mut IrAnimSequence, lift: f32) {
+    for track in &mut seq.tracks {
+        if rig.parents[track.bone] < 0 {
+            for t in &mut track.translations {
+                t[2] += lift;
+            }
+        }
+    }
 }
 
 fn number(item: &ResolvedItem, name: &str, default: f32) -> f32 {
@@ -840,6 +968,7 @@ impl Baker<'_> {
             envelope: None,
             deviation: false,
             reason: None,
+            stock_arms: None,
         };
         Some((seq, info))
     }
@@ -929,7 +1058,8 @@ impl Baker<'_> {
             1.,
         );
         self.armed_idles();
-        self.copy("gesture_point", &["U_N_SignalGo", "point"], 1.);
+        // Aida's own `point` is a cutscene pose that moves her hand one unit.
+        self.copy("gesture_point", &["U_N_SignalGo"], 1.);
         for (slot, action) in [
             ("idle_chat", "IdleChat01_LG"),
             ("Idle_Character01", "IdleWaitLook01_LG"),
@@ -1138,11 +1268,15 @@ impl Baker<'_> {
     }
 
     fn dodges(&mut self, suffix: &str, dir: &str, merc_fem: bool) -> Result<()> {
+        // UT2004's own steps replace Unreal II's sideways ones; hips ahead.
+        let base = if matches!(suffix, "L" | "R") {
+            "RunF".into()
+        } else {
+            format!("Run{suffix}")
+        };
         let action = format!("Dodge{dir}_Fr01_LG");
         let pose = self.select(&format!("Dodge{suffix}"), &[&action], 1.);
-        let (Some((pose, mut info)), Some((run, _))) =
-            (pose, self.clips.get(&format!("Run{suffix}")))
-        else {
+        let (Some((pose, mut info)), Some((run, _))) = (pose, self.clips.get(&base)) else {
             if self.script(&action).is_some() {
                 for prefix in ["DoubleJump", "WallDodge"] {
                     self.unresolved.insert(
@@ -1162,7 +1296,7 @@ impl Baker<'_> {
         let dodge = if pose.num_frames <= 2 {
             let baked = held_pose(&self.rig, run, &pose, timing)?;
             self.put(&format!("U2_Dodge{suffix}"), (pose, info.clone()));
-            info.base = Some(format!("Run{suffix}"));
+            info.base = Some(base);
             info.envelope = Some(timing);
             baked
         } else {
@@ -1763,7 +1897,10 @@ mod tests {
             deviation_skipped: 0,
             reparent: reparent::Audit::default(),
             mesh_rescale: 1.,
+            stock_held: false,
+            aim_share: stance::ARMOR_AIM,
             unresolved: BTreeMap::new(),
+            keep_rules: Default::default(),
         };
         assert!(report.require_parity().is_err());
         slot.deviation = true;
@@ -2051,7 +2188,10 @@ mod tests {
             slots: BTreeMap::new(),
             reparent: reparent::Audit::default(),
             mesh_rescale: 1.,
+            stock_held: false,
+            aim_share: stance::ARMOR_AIM,
             unresolved: b.unresolved,
+            keep_rules: Default::default(),
         };
         report.fill_missing(&mut ch, &stock).unwrap();
         assert_eq!(

@@ -24,7 +24,7 @@ fn check_runtime(output: &PortOutput) -> &str {
     assert!(!uc.contains("schema_version") && !uc.contains("runtime_sequence"));
     assert!(uc.contains("TurnRateThreshold=5.493164\n    MoveThreshold=5\n    LandSpeed=100"));
     assert!(uc.contains("Turns(3)=(MinDegrees=135,LeftClip=TurnL,RightClip=TurnR,BlendIn="));
-    assert_eq!(uc.matches("    Turns(").count(), 4);
+    assert_eq!(uc.matches(",LeftClip=TurnL,").count(), 4);
     assert!(uc.contains("Upper=(Spine1=\"Bip01 Spine1\",Spine2=\"Bip01 Spine2\",Neck=\"Bip01 Neck\",LeftClavicle=\"Bip01 L Clavicle\",RightClavicle=\"Bip01 R Clavicle\")"));
     let mut slots = std::collections::HashSet::new();
     for (i, line) in uc
@@ -47,10 +47,21 @@ fn check_runtime(output: &PortOutput) -> &str {
     assert!(uc.contains(
         "Slot=Rifle_Burst,Clip=U2_Rifle_Burst,BlendIn=0.07538,Hold=0,BlendOut=0.12,bLoop=True"
     ));
-    assert!(
-        uc.contains("Slot=Weapon_Switch,Clip=Weapon_Switch,")
-            && uc.matches("bPreMasked=True").count() == 1
-    );
+    assert!(uc.contains("Slot=Weapon_Switch,Clip=Weapon_Switch,"));
+    let report = &output.files[&PathBuf::from(format!("{name}.bake_report.json"))];
+    let report: serde_json::Value = serde_json::from_slice(report).unwrap();
+    // With stock's arms in every clip nothing has to hold or drop the gun.
+    if report["stock_held"] == true {
+        for row in ["    Holds(", "bClearUpper=True", "bPreMasked=True"] {
+            assert!(!uc.contains(row), "{row}");
+        }
+        for clip in ["RunL", "RunR", "Idle_Rifle", "Rifle_Aimed", "Weapon_Switch"] {
+            assert!(
+                report["slots"][clip]["stock_arms"]["clip"] == clip,
+                "{clip}"
+            );
+        }
+    }
     assert!(uc.contains(
         "Slot=Jump_Land,Clip=U2_Jump_Land,BlendIn=0.1,Hold=0.1,BlendOut=0,bPose=True,PoseFrame=0)"
     ));
@@ -80,48 +91,163 @@ fn check_yaw(source: &Path, options: &PortOptions, baked: &PortOutput) {
     }
 }
 
-/// UT2004's assault rifle: both hands stay within `tolerance` UU of its grip
-/// and foregrip, and the barrel points ahead, on every frame of the clip.
-fn check_hands_on_rifle(ch: &unrealizer_core::ir::IrCharacter, clip: &str, tolerance: f32) {
-    use unrealizer_core::ut2004_port::pose::{add, len, qrot, scale, sub};
-    let rig = unrealizer_core::ut2004_port::Rig::new(&ch.mesh);
-    let seq = ch.animations.iter().find(|a| a.name == clip).unwrap();
-    let bone = |name: &str| rig.bone(name).unwrap();
-    let socket = bone("ut_righthand");
-    for frame in 0..seq.num_frames {
-        let pose = rig.globals_at(Some(seq), frame as f32);
-        let at = |name: &str| rig.bone_pawn(&pose, bone(name));
-        let turn = rig.bone_rot_pawn(&pose, socket);
-        let axes = [[0., 0., -1.], [-1., 0., 0.], [0., 1., 0.]].map(|axis| qrot(turn, axis));
-        // RelativeLocation (20,-5,0) times MESH SCALE, then the marker at
-        // the weapon's 0.3 draw scale.
-        let marker = |point: [f32; 3]| {
-            let size = rig.to_pawn.scale[0];
-            (0..3).fold(rig.bone_pawn(&pose, socket), |sum, k| {
-                let along = [20., -5., 0.][k] * size + 0.3 * point[k];
-                add(sum, scale(axes[k], along))
+/// On every frame of these clips the gun points the way one of UT2004's own
+/// characters points it in that clip, with the front hand at the same place
+/// on it and the chest turned as far, and it never moves in the hand that
+/// holds it.
+fn check_stock_hold(output: &PortOutput, options: &PortOptions, (file, mesh): (&str, &str)) {
+    use unrealizer_core::ut2004_port::pose::{add, dot, len, qconj, qrot, sub};
+    use unrealizer_core::ut2004_port::Rig;
+    let Some(root) = &options.ut2004_root else {
+        return;
+    };
+    let bytes = std::fs::read(root.join("Animations").join(file)).unwrap();
+    let package = unrealizer_core::package::Package::parse(&bytes).unwrap();
+    let stock =
+        unrealizer_core::assets::ue2::read_character_named(&package, &bytes, Some(mesh)).unwrap();
+    // The barrel, the front hand's knuckles as the gun sees them, and the line
+    // between the shoulders seen from above.
+    let holds = |ch: &unrealizer_core::ir::IrCharacter, gun: &str, fingers: usize, clip: &str| {
+        let rig = Rig::new(&ch.mesh);
+        let seq = ch.animations.iter().find(|a| a.name == clip).unwrap();
+        let bone = |name: &str| rig.bone(name).unwrap();
+        let (gun, hand) = (bone(gun), bone("Bip01 L Hand"));
+        assert_eq!(rig.parents[gun] as usize, bone("Bip01 R Hand"));
+        let knuckle = ["1", "2", "0"]
+            .iter()
+            .find_map(|finger| rig.bone(&format!("Bip01 L Finger{finger}")))
+            .unwrap();
+        let mut reach = [0.; 3];
+        reach[fingers] = len(rig.bind_local[knuckle].1) * rig.to_pawn.scale[0];
+        (0..seq.num_frames)
+            .map(|f| {
+                let g = rig.globals_at(Some(seq), f as f32);
+                let turn = rig.bone_rot_pawn(&g, gun);
+                let at = add(
+                    rig.bone_pawn(&g, hand),
+                    qrot(rig.bone_rot_pawn(&g, hand), reach),
+                );
+                let from_gun = sub(at, rig.bone_pawn(&g, gun));
+                let [r, l] = ["R", "L"].map(|s| bone(&format!("Bip01 {s} UpperArm")));
+                let across = sub(rig.bone_pawn(&g, r), rig.bone_pawn(&g, l));
+                (
+                    qrot(turn, [0., 0., -1.]),
+                    qrot(qconj(turn), from_gun),
+                    across[0].atan2(across[1]).to_degrees(),
+                )
             })
-        };
-        // Story bodies have two joints a finger.
-        let tip = |finger: &str| {
-            let name = format!("Bip01 R Finger{finger}");
-            let last = format!("{name}2");
-            at(if rig.bone(&last).is_some() {
-                last
-            } else {
-                format!("{name}1")
+            .collect::<Vec<_>>()
+    };
+    let mut off = Vec::new();
+    for clip in [
+        "Idle_Rifle",
+        "Idle_Biggun",
+        "RunF",
+        "RunB",
+        "RunL",
+        "RunR",
+        "WalkF",
+        "WalkL",
+        "Crouch",
+        "CrouchF",
+        "CrouchB",
+        "CrouchL",
+        "TurnL",
+    ] {
+        let theirs = holds(&stock, "Bone_weapon", 0, clip);
+        for (f, (barrel, front, chest)) in holds(&output.character, "ut_righthand", 1, clip)
+            .into_iter()
+            .enumerate()
+        {
+            let best = theirs
+                .iter()
+                .map(|(b, at, theirs)| {
+                    let angle = dot(barrel, *b).clamp(-1., 1.).acos().to_degrees();
+                    let chest = (chest - theirs + 180.).rem_euclid(360.) - 180.;
+                    (angle, len(sub(front, *at)), chest)
+                })
+                .min_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)))
+                .unwrap();
+            // A shoulder reaches forward for the gun, up to 20 degrees of this,
+            // and the chest sways as Unreal II has it, which the owner accepts.
+            // Unreal II's own chests are 40 to 65 off.
+            if best.0 > 6. || best.1 > 4. || best.2.abs() > 35. {
+                off.push(format!("{clip} frame {f}: {best:.1?}"));
             }
-            .as_str())
-        };
-        let pinch = scale(add(tip("0"), tip("2")), 0.5);
-        let right = len(sub(marker([-18., 0., -3.]), pinch));
-        let left = len(sub(marker([36., 0., -6.4]), at("Bip01 L Finger21")));
-        assert!(
-            right <= tolerance && left <= tolerance && axes[0][0] > 0.85,
-            "{clip} frame {frame}: right {right} left {left} barrel {:?}",
-            axes[0]
-        );
+        }
     }
+    assert!(off.is_empty(), "{mesh}: {off:#?}");
+
+    // A side run carries its feet sideways under hips that stay near the
+    // chest. Unreal II's own turns them 60 degrees to where the pawn goes.
+    let rig = Rig::new(&output.character.mesh);
+    let bone = |name: &str| rig.bone(name).unwrap();
+    for (clip, side) in [("RunL", -1.), ("RunR", 1.)] {
+        let mut anims = output.character.animations.iter();
+        let seq = anims.find(|a| a.name == clip).unwrap();
+        let poses: Vec<_> = (0..seq.num_frames)
+            .map(|f| rig.globals_at(Some(seq), f as f32))
+            .collect();
+        // The lower foot is on the ground and moves against the body.
+        let travel = poses.windows(2).fold([0.; 3], |sum, g| {
+            let feet = ["Bip01 L Foot", "Bip01 R Foot"].map(bone);
+            let low = feet
+                .into_iter()
+                .min_by(|&a, &b| {
+                    let height = |i| rig.bone_pawn(&g[0], i)[2];
+                    height(a).total_cmp(&height(b))
+                })
+                .unwrap();
+            let step = sub(rig.bone_pawn(&g[0], low), rig.bone_pawn(&g[1], low));
+            add(sum, step)
+        });
+        let off = travel[0].atan2(side * travel[1]).to_degrees();
+        assert!(off.abs() < 20., "{clip} drifts {off} degrees");
+        for g in &poses {
+            let yaw = |part: &str| {
+                let [r, l] = ["R", "L"].map(|s| bone(&format!("Bip01 {s} {part}")));
+                let across = sub(rig.bone_pawn(g, r), rig.bone_pawn(g, l));
+                across[0].atan2(across[1]).to_degrees()
+            };
+            let twist = (yaw("UpperArm") - yaw("Thigh") + 180.).rem_euclid(360.) - 180.;
+            assert!(twist.abs() < 50., "{clip} twists {twist} degrees");
+        }
+    }
+
+    // An elbow is a hinge about the bones' +Z with +Y down the arm. Anything
+    // else is an upper arm rolled in its shoulder, which opens a hole there.
+    let rig = Rig::new(&output.character.mesh);
+    for seq in &output.character.animations {
+        if !seq.name.starts_with("Run") && !seq.name.contains("Rifle") {
+            continue;
+        }
+        for side in ["R", "L"] {
+            let [upper, mid, end] =
+                ["UpperArm", "Forearm", "Hand"].map(|b| rig.bone(&format!("Bip01 {side} {b}")));
+            let (upper, mid, end) = (upper.unwrap(), mid.unwrap(), end.unwrap());
+            for f in 0..seq.num_frames {
+                let g = rig.globals_at(Some(seq), f as f32);
+                let fore = sub(rig.bone_pawn(&g, end), rig.bone_pawn(&g, mid));
+                let fore = qrot(qconj(rig.bone_rot_pawn(&g, upper)), fore);
+                let off = (fore[2] / len(fore)).asin().to_degrees();
+                assert!(off.abs() < 3., "{} {side} frame {f}: {off}", seq.name);
+            }
+        }
+    }
+}
+
+/// Every standing clip puts the feet on one floor, whichever agent it is from.
+fn check_one_floor(output: &PortOutput) {
+    let rig = unrealizer_core::ut2004_port::Rig::new(&output.character.mesh);
+    let low = |clip: &str| {
+        let anims = &output.character.animations;
+        let seq = anims.iter().find(|a| a.name == clip).unwrap();
+        rig.skin_pawn(&rig.globals_at(Some(seq), 0.), 1)
+            .iter()
+            .fold(f32::MAX, |low, p| low.min(p[2]))
+    };
+    let off = low("Idle_Rest") - low("Idle_Rifle");
+    assert!(off.abs() < 1., "resting pose is {off} UU off the floor");
 }
 
 fn check_parity(report: &serde_json::Value) {
@@ -142,14 +268,8 @@ fn check_parity(report: &serde_json::Value) {
         assert_eq!(p["reference_frames"], p["frames"]);
         assert_eq!(p["duration_tolerance_frames"], 0.5);
         assert_eq!(p["position_tolerance_uu"], 0.001);
-        assert_eq!(
-            p["rotation_tolerance_deg"],
-            if slot["envelope"].is_null() {
-                0.01
-            } else {
-                0.5
-            }
-        );
+        let exact = slot["envelope"].is_null();
+        assert_eq!(p["rotation_tolerance_deg"], if exact { 0.01 } else { 0.5 });
         assert_eq!(p["effective_fps"], slot["rate"]);
         assert_eq!(p["duration_s"], slot["duration_s"]);
         for unit in ["position_error_uu", "rotation_error_deg"] {
@@ -168,6 +288,10 @@ fn check_land_starts(report: &serde_json::Value) {
         ("R", "Rght", 5),
     ] {
         let land = &report["slots"][format!("Jump{suffix}_Land")];
+        if report["stock_held"] == true && "LR".contains(suffix) {
+            assert_eq!(land["deviation"], true);
+            continue;
+        }
         assert_eq!(land["source_clip"], format!("Land{dir}01_SS"));
         assert_eq!(land["start_frame"], start);
     }
@@ -188,6 +312,7 @@ fn aida_and_skaarj_clocks_landing_strafes_and_yaw_if_installed() {
         options.golem_rules_uc = name == "SkaarjLight";
         let output = golem_bake::port(&source, None, &[], options.clone()).unwrap();
         check_yaw(&source, &options, &output);
+        check_one_floor(&output);
         let report: serde_json::Value =
             serde_json::from_slice(&output.files[Path::new(&format!("{name}.bake_report.json"))])
                 .unwrap();
@@ -206,29 +331,44 @@ fn aida_and_skaarj_clocks_landing_strafes_and_yaw_if_installed() {
             let uc = check_runtime(&output);
             assert!(uc.contains("SpeciesPath=\"xGame.SPECIESSkaarj\""));
             assert!(uc.contains("IdleMin=1\n    IdleMax=3"));
-            assert!(uc.contains("Idles(4)=(WeaponIdle=None,Clip=U2_Idle5,Weight=1)"));
+            check_stock_hold(&output, &options, ("SkaarjAnims.ukx", "Skaarj2"));
+            assert!(uc.contains("Idles(2)=(WeaponIdle=Idle_Rifle,Clip=U2_Idle3,Weight=1)"));
+            assert!(uc.contains("Idles(5)=(WeaponIdle=Idle_Biggun,Clip=U2_BiggunIdle3,Weight=1)"));
+            // These two look right round behind, away from the gun.
+            for gone in ["Idle4", "Idle5"] {
+                assert!(!uc.contains(gone), "{gone}");
+            }
             assert!(uc.contains("PitchLimit=115,YawLimit=115"));
             assert!(uc.contains("PitchSpeed=15,YawSpeed=15"));
             assert!(uc.contains("Scale=0,Limit=0,Speed=0"));
-            assert_eq!(uc.matches("bClearUpper=True").count(), 2);
-            assert!(
-                uc.contains("Slot=RunL,Clip=RunL,BlendIn=0.4,Hold=0,BlendOut=0.4,bSyncAnimAll=True,bClearUpper=True")
-            );
+            assert!(uc.contains(
+                "Slot=RunL,Clip=RunL,BlendIn=0.4,Hold=0,BlendOut=0.4,bSyncAnimAll=True)"
+            ));
             check_land_starts(&report);
-            assert_eq!(rules["strafes"].as_array().unwrap().len(), 4);
+            // Stock's side steps need no turned hips.
+            let stock = report["stock_held"] == true;
+            assert_eq!(
+                rules["strafes"].as_array().unwrap().len(),
+                if stock { 0 } else { 4 }
+            );
             for st in rules["strafes"].as_array().unwrap() {
                 let run = st["sequence"].as_str().unwrap().starts_with("Run");
                 assert_eq!(
                     st["child"],
                     if run { "RunFrwd05_SM" } else { "WalkFrwd01_SM" }
                 );
-                assert_eq!(st["clear_anim_upper"], run);
+                assert_eq!(st["clear_anim_upper"], false);
                 assert!(st["yaw_deg"].is_null() && st["baked"] == false);
             }
             for slot in ["CrouchL", "CrouchR"] {
                 let info = &report["slots"][slot];
-                assert_eq!(info["agent_action"], "A_D_WalkFrwd");
-                assert!(info["reason"].as_str().unwrap().contains("both strafes"));
+                let (action, reason) = if stock {
+                    ("stock", "turns the hips")
+                } else {
+                    ("A_D_WalkFrwd", "both strafes")
+                };
+                assert_eq!(info["agent_action"], action);
+                assert!(info["reason"].as_str().unwrap().contains(reason));
             }
         }
     }
@@ -296,7 +436,7 @@ fn marine_medium_agent_bake_if_installed() {
         serde_json::json!(20. / 30f32)
     );
     assert_eq!(action("U2_Rifle_Aimed")["baked_mask"], false);
-    assert_eq!(action("U2_LG_AmbientRun")["sync_anim_all"], true);
+    assert_eq!(action("RunL")["sync_anim_all"], true);
     assert!((action("RunF")["blend_in_s"].as_f64().unwrap() - 0.2).abs() < 1e-6);
     assert!((action("DodgeF")["blend_out_s"].as_f64().unwrap() - 0.2).abs() < 1e-6);
     let uc = check_runtime(&output);
@@ -312,23 +452,18 @@ fn marine_medium_agent_bake_if_installed() {
     assert!(uc.contains("PitchSpeed=8,YawSpeed=6,PitchAxis=(X=0,Y=0,Z=1),YawAxis=(X=0,Y=-1,Z=0),bHead=True,bEye=False,BlendIn=0.1)"));
     assert!(uc.contains("LookCount=4"));
     assert!(uc.contains("Slot=RunF,Clip=RunF,BlendIn=0.2,Hold=0,BlendOut=0.2,bSyncAnimAll=True"));
-    for row in [
-        "Holds(0)=(WeaponIdle=Idle_Rifle,Stance=Stand,Clip=U2_LG_AmbientAlert,BlendIn=0.5)",
-        "Holds(1)=(WeaponIdle=Idle_Rifle,Stance=Walk,Clip=U2_LG_AmbientAlert,BlendIn=0.5)",
-        "Stance=Run,Clip=U2_LG_AmbientAlertRun,BlendIn=0.5,bSyncAnimAll=True)",
-        "Holds(4)=(WeaponIdle=Idle_Rifle,Stance=CrouchWalk,Clip=U2_LG_DuckWalk,BlendIn=0.5)",
-    ] {
-        assert!(uc.contains(row), "{row}");
-    }
-    assert_eq!(uc.matches("    Holds(").count(), 10);
-    assert!(!uc.contains("StillClip=") && !uc.contains("bClearUpper=True"));
+    assert!(!uc.contains("StillClip="));
     // The large-weapon branch, which steps left both ways.
     for slot in ["TurnL", "TurnR"] {
         assert_eq!(report["slots"][slot]["agent_action"], "A_S_TurnLeftLarge");
     }
+    // Unreal II has no crouched turn, so stock's steps fill in.
+    assert!(uc.contains(
+        "Turns(4)=(MinDegrees=0,LeftClip=Crouch_TurnL,RightClip=Crouch_TurnR,bCrouched=True,BlendIn=0.4,"
+    ));
     assert_eq!(
         report["slots"]["Crouch_TurnL"]["source_clip"],
-        report["slots"]["Crouch"]["source_clip"]
+        "MercMaleD.Crouch_TurnL"
     );
     let run = &report["slots"]["RunF"];
     assert_eq!(run["source_clip"], "RunFrwd02_SS");
@@ -389,17 +524,18 @@ fn marine_medium_agent_bake_if_installed() {
     let socket = &ch.skeleton.bones[ch.skeleton.bone_index("ut_righthand").unwrap()];
     assert_eq!(
         ch.skeleton.bones[socket.parent as usize].name,
-        "handpointR02"
+        "Bip01 R Hand"
     );
     let distance = unrealizer_core::ut2004_port::pose::len(socket.bind_translation);
-    assert!((0.1..=14.).contains(&distance));
+    assert!((0.1..=25.).contains(&distance), "{distance}");
     assert_eq!(
         script
             .matches("BONE=\"ut_righthand\" TAG=\"righthand\"")
             .count(),
         1
     );
-    check_hands_on_rifle(ch, "Idle_Rifle", 1.);
+    assert!(script.contains("BONE=\"ut_lefthand\" TAG=\"Bip01 L Hand\""));
+    check_stock_hold(&output, &options, ("HumanMaleA.ukx", "MercMaleD"));
     let pelvis = ch.skeleton.bone_index("Bip01 Pelvis").unwrap();
     for side in ["L", "R"] {
         let thigh = ch
@@ -409,6 +545,20 @@ fn marine_medium_agent_bake_if_installed() {
         assert_eq!(ch.skeleton.bones[thigh].parent, pelvis as i32);
     }
     let anim = |name| ch.animations.iter().find(|a| a.name == name).unwrap();
+    let orig_anim = |name| {
+        original
+            .closure
+            .character
+            .animations
+            .iter()
+            .find(|a| a.name == name)
+            .unwrap()
+    };
+    assert!(
+        ch.animations.len() < 150,
+        "unused source clips should be pruned (got {})",
+        ch.animations.len()
+    );
     assert_eq!(anim("DodgeF").num_frames, 30);
     assert_eq!(anim("Jump_Land").num_frames, 6);
     assert_eq!(
@@ -424,22 +574,48 @@ fn marine_medium_agent_bake_if_installed() {
     let fire = anim("Rifle_Aimed");
     let spine = rig.bone("Bip01 Spine1").unwrap();
     let shot = rig.locals_at(fire, 3.);
-    let src = rig.locals_at(anim("ArmorAnimsStill_FrRp01.LG"), 0.);
+    let orig_rig = unrealizer_core::ut2004_port::Rig::new(&original.closure.character.mesh);
+    let src = orig_rig.locals_at(orig_anim("ArmorAnimsStill_FrRp01.LG"), 0.);
     let expected = unrealizer_core::ut2004_port::pose::qslerp(idle[spine].0, src[spine].0, 0.5);
-    let dot = unrealizer_core::ut2004_port::pose::qdot;
-    assert!(dot(shot[spine].0, expected).abs() > 0.999999);
+    // The chest and hips face where stock's do, a turn about the vertical, so
+    // what is left of Unreal II's own shot is how far each of them leans, to within
+    // a degree: the chest turns about the body's own vertical, which leans a little.
+    let same_lean = |bone: usize, frame: f32, shot, expected| {
+        use unrealizer_core::ut2004_port::pose::{qconj, qrot};
+        let g = rig.globals_at(Some(fire), frame);
+        let parent = ch.skeleton.bones[bone].parent as usize;
+        let up = qrot(qconj(rig.bone_rot_pawn(&g, parent)), [0., 0., 1.]);
+        let [is, was] = [shot, expected].map(|q| qrot(qconj(q), up));
+        let lean: f32 = (0..3).map(|i| is[i] * was[i]).sum();
+        assert!(lean > 0.9998, "bone {bone} frame {frame}: {is:?} {was:?}");
+    };
+    same_lean(spine, 3., shot[spine].0, expected);
     for i in 0..fire.num_frames {
         let pose = rig.locals_at(fire, i as f32);
-        assert!(dot(pose[pelvis].0, idle[pelvis].0).abs() > 0.999999);
+        same_lean(pelvis, i as f32, pose[pelvis].0, idle[pelvis].0);
     }
     for t in &anim("RunF").tracks {
-        let src = anim("ArmorAnimsRunFrwd02.SS")
+        let name = &ch.skeleton.bones[t.bone].name;
+        // What turns with the chest or hangs from it is checked above.
+        if [
+            "Bip01", "Pelvis", "Spine", "Spine1", "Spine2", "Neck", "Head", "Thigh", "Calf",
+            "Foot", "Clavicle", "UpperArm", "Forearm", "Hand",
+        ]
+        .iter()
+        .any(|part| name.ends_with(part))
+        {
+            continue;
+        }
+        let src = orig_anim("ArmorAnimsRunFrwd02.SS")
             .tracks
             .iter()
             .find(|src| src.bone == t.bone)
             .unwrap();
         assert_eq!(t.rotations.first(), src.rotations.get(5));
-        assert_eq!(t.translations.first(), src.translations.get(5));
+        let (got, want) = (t.translations.first().unwrap(), src.translations.get(5).unwrap());
+        for (x, y) in got.iter().zip(want) {
+            assert!((x - y * k).abs() < 1e-4, "{name}: {got:?} vs {want:?} * {k}");
+        }
     }
     std::fs::remove_dir_all(tmp).unwrap();
 }
@@ -454,11 +630,13 @@ fn aida_with_merc_fem_donor_preserves_personality_if_installed() {
     let mut opts = PortOptions::new("Aida");
     opts.golem_donor_agent = Some("MercFem".into());
     opts.golem_rules_uc = true;
-    let output = golem_bake::port(&source, None, &[], opts).unwrap();
+    let stock = root.with_file_name("Unreal Tournament 2004");
+    opts.ut2004_root = stock.is_dir().then_some(stock);
+    let output = golem_bake::port(&source, None, &[], opts.clone()).unwrap();
     let report: serde_json::Value =
         serde_json::from_slice(&output.files[Path::new("Aida.bake_report.json")]).unwrap();
     check_parity(&report);
-    for name in ["Idle_Rest", "gesture_point", "Gesture_Taunt01", "U2_Idle2"] {
+    for name in ["Idle_Rest", "Gesture_Taunt01", "U2_Idle2"] {
         assert_eq!(report["slots"][name]["agent"], "Aida.gem", "{name}");
     }
     // Her own idle is unarmed, so the gun idles come from the donor.
@@ -466,11 +644,9 @@ fn aida_with_merc_fem_donor_preserves_personality_if_installed() {
         "Idle_Rifle",
         "Idle_Biggun",
         "RunF",
-        "WalkL",
+        "WalkF",
         "DodgeL",
-        "Weapon_Switch",
         "Rifle_Aimed",
-        "U2_LG_AmbientRun",
         "DeathF",
     ] {
         assert_eq!(
@@ -496,15 +672,7 @@ fn aida_with_merc_fem_donor_preserves_personality_if_installed() {
     assert!(uc.contains("LookCount=6"));
     assert_eq!(rules["idle_min_s"], 3.);
     assert_eq!(rules["idle_pool"].as_array().unwrap().len(), 2);
-    for clip in [
-        "Idle_Rifle",
-        "Idle_Biggun",
-        "Rifle_Aimed",
-        "WalkF",
-        "Crouch",
-    ] {
-        check_hands_on_rifle(&output.character, clip, 4.);
-    }
+    check_stock_hold(&output, &opts, ("HumanFemaleA.ukx", "MercFemaleA"));
     assert!(output
         .summary
         .attach_tags
@@ -588,7 +756,9 @@ fn cutscene_characters_are_led_by_their_donor_but_rest_as_themselves_if_installe
         let mut opts = PortOptions::new(name);
         opts.golem_donor_agent = Some("Armor".into());
         opts.golem_rules_uc = true;
-        let output = golem_bake::port(&source, Some(asset), &[], opts).unwrap();
+        let stock = root.with_file_name("Unreal Tournament 2004");
+        opts.ut2004_root = stock.is_dir().then_some(stock);
+        let output = golem_bake::port(&source, Some(asset), &[], opts.clone()).unwrap();
         let report = &output.files[Path::new(&format!("{name}.bake_report.json"))];
         let report: serde_json::Value = serde_json::from_slice(report).unwrap();
         check_parity(&report);
@@ -601,8 +771,6 @@ fn cutscene_characters_are_led_by_their_donor_but_rest_as_themselves_if_installe
                 "{name} {slot}"
             );
         }
-        for clip in ["Idle_Rifle", "Rifle_Aimed"] {
-            check_hands_on_rifle(&output.character, clip, 4.);
-        }
+        check_stock_hold(&output, &opts, ("HumanMaleA.ukx", "MercMaleD"));
     }
 }

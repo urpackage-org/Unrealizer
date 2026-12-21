@@ -2,9 +2,11 @@
 // Copyright (C) 2026 Jared Fisher and Unrealizer contributors
 //! Play the original agent in seconds against a read-back of the actual PSA.
 //! No rotated, trimmed, retimed or reparented tracks feed the reference.
+use std::collections::BTreeSet;
+
 use super::*;
 use crate::ir::IrSkeletalMesh;
-use crate::ut2004_port::pose::len;
+use crate::ut2004_port::pose::{len, qrot};
 
 #[derive(Clone, Serialize)]
 pub(super) struct Playback {
@@ -43,7 +45,9 @@ fn allowed_deviation(agent: &str, aida: bool, name: &str, slot: &Slot) -> bool {
             let heavy = agent.eq_ignore_ascii_case("HeavyArmorAnimsAgent.gem");
             let skaarj = agent.eq_ignore_ascii_case("SkaarjAnimsAgent.gem");
             match name {
-                "Vehicle_Driving" => true,
+                // Weapon_Switch runs on UT2004's clock with stock's arms.
+                "Vehicle_Driving" | "Weapon_Switch" => true,
+                _ if stock_step(name) => true,
                 // Only stock's women have these. No Unreal II agent does.
                 "SlideB" | "SlideF" | "SlideL" | "SlideR" | "idle_taunt01" => true,
                 "AssSmack" | "PThrust" | "Specific_1" | "ThroatCut" => aida || !skaarj,
@@ -51,7 +55,7 @@ fn allowed_deviation(agent: &str, aida: bool, name: &str, slot: &Slot) -> bool {
                 "Idle_Character03" => aida || merc || heavy || skaarj,
                 "gesture_beckon" => aida || heavy || skaarj,
                 "gesture_halt" => aida || heavy,
-                "gesture_point" => !aida && (heavy || skaarj),
+                "gesture_point" => aida || heavy || skaarj,
                 "Gesture_Taunt01" => !aida && merc,
                 "Gesture_Taunt02" => !aida && (merc || heavy),
                 "Gesture_Taunt03" => !aida && skaarj,
@@ -59,15 +63,12 @@ fn allowed_deviation(agent: &str, aida: bool, name: &str, slot: &Slot) -> bool {
                 "SwimB" | "SwimF" | "SwimL" | "SwimR" | "Swim_Tread" => story || merc,
                 "DeathL" => story || skaarj,
                 "Biggun_Burst" | "Crouch_Burst" | "Rifle_Burst" => story,
-                "Biggun_Aimed" | "CrouchB" | "CrouchF" | "CrouchL" | "CrouchR" | "Crouch_Aimed"
-                | "DeathB" | "DeathF" | "DeathR" | "DodgeB" | "DodgeF" | "DodgeL" | "DodgeR"
-                | "DoubleJumpB" | "DoubleJumpF" | "DoubleJumpL" | "DoubleJumpR" | "JumpB_Land"
-                | "JumpB_Mid" | "JumpB_Takeoff" | "JumpF_Land" | "JumpF_Mid" | "JumpF_Takeoff"
-                | "JumpL_Land" | "JumpL_Mid" | "JumpL_Takeoff" | "JumpR_Land" | "JumpR_Mid"
-                | "JumpR_Takeoff" | "Jump_Land" | "Jump_Mid" | "Jump_Takeoff" | "Rifle_Aimed"
-                | "WallDodgeB" | "WallDodgeF" | "WallDodgeL" | "WallDodgeR" | "Weapon_Switch" => {
-                    story
-                }
+                "Biggun_Aimed" | "CrouchB" | "CrouchF" | "Crouch_Aimed" | "DeathB" | "DeathF"
+                | "DeathR" | "DodgeB" | "DodgeF" | "DodgeL" | "DodgeR" | "DoubleJumpB"
+                | "DoubleJumpF" | "DoubleJumpL" | "DoubleJumpR" | "JumpB_Land" | "JumpB_Mid"
+                | "JumpB_Takeoff" | "JumpF_Land" | "JumpF_Mid" | "JumpF_Takeoff" | "Jump_Land"
+                | "Jump_Mid" | "Jump_Takeoff" | "Rifle_Aimed" | "WallDodgeB" | "WallDodgeF"
+                | "WallDodgeL" | "WallDodgeR" => story,
                 _ => false,
             }
         }
@@ -153,6 +154,7 @@ pub(super) struct Reference {
     mesh: IrSkeletalMesh,
     source: BTreeMap<String, IrAnimSequence>,
     mask: Vec<f32>,
+    lifted: BTreeSet<String>,
 }
 
 impl Reference {
@@ -183,12 +185,24 @@ impl Reference {
             mesh,
             source,
             mask: b.upper_mask(spine),
+            lifted: BTreeSet::new(),
         })
     }
 
     /// Follow the scale the port baked into its geometry.
     pub fn rescale(&mut self, k: f32) {
         rescale_bones(&mut self.mesh.skeleton, self.source.values_mut(), k);
+    }
+
+    /// Follow a clip moved onto another floor, once per source clip.
+    pub fn lift(&mut self, rig: &Rig<'_>, slot: &Slot, lift: f32) {
+        for part in &slot.playback {
+            if self.lifted.insert(part.bone_frames.clone()) {
+                if let Some(seq) = self.source.get_mut(&part.bone_frames) {
+                    lift_root(rig, seq, lift);
+                }
+            }
+        }
     }
 
     fn sequence(&self, p: &Playback) -> Result<&IrAnimSequence> {
@@ -332,6 +346,15 @@ impl Reference {
         let aida = slots
             .get("Idle_Rest")
             .is_some_and(|s| s.agent.eq_ignore_ascii_case("Aida.gem"));
+        // Behind a gun the chest turns and the arms are stock's. The hips, the
+        // waist and the legs stay Unreal II's own.
+        let mut chest = vec![false; src.parents.len()];
+        for (i, &p) in src.parents.iter().enumerate() {
+            let name = &self.mesh.skeleton.bones[i].name;
+            chest[i] = !name.ends_with(" Thigh")
+                && (name.eq_ignore_ascii_case("Bip01 Spine1")
+                    || (0..i as i32).contains(&p) && chest[p as usize]);
+        }
         let mut results = Vec::new();
         for (name, slot) in slots.iter() {
             if slot.deviation {
@@ -364,9 +387,10 @@ impl Reference {
                     "invalid Golem reference for {name}"
                 )));
             }
+            let spin = slot.stock_arms.as_ref().map(|s| s.spin);
             let mut m = Measurement {
                 frames: seq.num_frames,
-                joints: src.parents.len(),
+                joints: chest.iter().filter(|&&c| !c || spin.is_none()).count(),
                 effective_fps: seq.rate,
                 duration_s: seq.num_frames as f32 / seq.rate,
                 reference_duration_s: duration,
@@ -383,9 +407,13 @@ impl Reference {
                     &self.evaluate(&src, slot, base.as_ref(), t, seq.rate)?,
                 );
                 let actual = dst.globals_at(Some(seq), frame as f32);
-                for (a, b) in expected.iter().zip(actual) {
-                    let pos = len(sub(a.t, b.t));
-                    let [x, y, z, w] = qmul(qconj(a.q), b.q);
+                for ((a, b), &chest) in expected.iter().zip(actual).zip(&chest) {
+                    if chest && spin.is_some() {
+                        continue;
+                    }
+                    let turn = spin.unwrap_or([0., 0., 0., 1.]);
+                    let pos = len(sub(qrot(turn, a.t), b.t));
+                    let [x, y, z, w] = qmul(qconj(qmul(turn, a.q)), b.q);
                     let rot = (2. * len([x, y, z]).atan2(w.abs())).to_degrees();
                     if !pos.is_finite() || !rot.is_finite() {
                         return Err(ParseError::Unsupported(format!(

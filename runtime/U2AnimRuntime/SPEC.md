@@ -13,9 +13,9 @@ Use ordinary UT2004 `defaultproperties` syntax, one entry per line, contiguous z
 | MeshPath | string | Required exact object path from the UPL Mesh field, e.g. `U2R4MarineBake.U2R4MarineBakeMesh`. No type prefix or quotes inside the value. A mismatch disables binding. |
 | SpeciesPath | string | Empty by default. If set, additionally require an xPawn with this exact species class path, e.g. `XGame.SPECIES_Merc`. A shared stock species alone never opts a mesh in. |
 | Actions | array<ActionRule> | One record per mapped native slot. First match wins. Empty by default. |
-| Holds | array<HoldRule> | Ambient weapon hold for each `WeaponIdle` and `Stance` (`Stand`, `Walk`, `Run`, `Crouch`, `CrouchWalk`). Use Clip, BlendIn and, for runs, bSyncAnimAll to enter at the ground phase. A missing row leaves the arms to the body clip. Generated rows use AmbientAlert, the state U2 sends for real players. Skaarj has only `Crouch`. HeavyArmor has `Stand` and `Run`. A hold that loses its row fades over its own BlendIn. |
+| Holds | array<HoldRule> | Ambient weapon hold for each `WeaponIdle` and `Stance` (`Stand`, `Walk`, `Run`, `Crouch`, `CrouchWalk`). Use Clip, BlendIn and, for runs, bSyncAnimAll to enter at the ground phase. A missing row leaves the arms to the body clip. Generated rows use AmbientAlert, the state U2 sends for real players. Skaarj has only `Crouch`. HeavyArmor has `Stand` and `Run`. A hold that loses its row fades over its own BlendIn. Ports built beside a UT2004 install have no rows: every baked clip carries stock's arms instead. |
 | Idles | array<IdleRule> | Standing idle choices. Empty keeps native idle. |
-| Turns | array<TurnRule> | Standing turn buckets. U2's crouched state has no turn branch, so generated rules carry no crouched rows. Empty leaves turn selection to UT. |
+| Turns | array<TurnRule> | Standing turn buckets. U2's crouched state has no turn branch. Ports built beside a UT2004 install add one crouched row with stock's steps; others carry none. Empty leaves turn selection to UT. |
 | Look | array<LookRule> | Ordered parent-to-child cumulative targets, optionally followed by two sibling eyes. Inherits four Armor records. Use the first LookCount records. |
 | LookCount | int | Number of active parent-to-child entries, default 4. Set 0 to keep native torso control. Values greater than 6 or the available length also leave native control enabled. |
 | Upper | UpperMask | Five subtree roots, default Bip01 names below. |
@@ -84,6 +84,8 @@ Idle choices are local. Distinct source poses must exist as separate UT sequence
 
 Require Spine2 below Spine1 and the three full-weight branches below Spine2. Thighs must be outside this tree. Each UE2 stage has one root. For envelope weight W, use `A=.5W`, `B=.25W/(1-A)`, `C=.25W/(1-.75W)`. The second stage contributes to the remaining weight, so `A+(1-A)B=.75W`. The last three disjoint roots each use C for a total of W. At full weight the three levels are .5, .5 and 1. This preserves the intended ramp even at partial weight.
 
+With `bStockArms` (ports built beside a UT2004 install) the upper stages blend in global pose, so a shot keeps the barrel on the aim however far the run turns the hips, as stock does. The look chain then drops U2's velocity lead, which would swing the gun into every strafe, and halves the pitch on the spine and neck (not the head or eyes): stock tilts the gun half the aim angle.
+
 ## LookRule and StrafeRule
 
 | Field | Type | Meaning |
@@ -119,12 +121,12 @@ The driver subtracts the preceding smoothed cumulative target before applying ea
 | Armor still | Three equal-weight poses per weapon family, 2–5 s between draws, 0.4 s in. |
 | Aida still | Own three breathing poses with weights 3/1/1, 3–5 s, 0.5 s in. MercFem supplies movement and combat. |
 | Skaarj still | Baked ambient pool with weights 2/2/1/2/1, outer 1–3 s timer, 0.3 s in. UT has no U2 ambient/lowered state. The nested normal/ambient choice is approximated by the selected pool. |
-| Turns | Emit 0/45/90/135° for standing turns, using the large-weapon clips. Armor steps left in both directions, as U2 does. A crouched pawn keeps its crouch pose. Reuse the baked pair across equivalent buckets. A turn occupies the body layer through release. Interpret Pawn.MinIsTurningRate 1000 as Unreal rotation units/s, or 5.493164°/s. The observed yaw gap approximates U2's desired rotation. |
+| Turns | Emit 0/45/90/135° for standing turns, using the large-weapon clips. Armor steps left in both directions, as U2 does. A crouched pawn keeps its crouch pose, or takes stock's steps from the crouched row when there is one. Reuse the baked pair across equivalent buckets. A turn occupies the body layer through release. Interpret Pawn.MinIsTurningRate 1000 as Unreal rotation units/s, or 5.493164°/s. The observed yaw gap approximates U2's desired rotation. |
 | Unspecified transitions | Use the incoming run blend for idle, ground, switch and turn releases (0.2 s on Armor and MercFem, 0.4 s on Skaarj). A missing idle timer uses 2–5 s. MoveThreshold 5 and LandSpeed 100 are UT tuning values. |
 | Fire and switch | Aimed plays once, Burst loops. Use raw `U2_<family>_<action>` with 0.07538 s in and xPawn's 0.12 s release. Skaarj borrows that entry time. Crouched shots use the crouch variant while retaining the native release trigger. The concatenated `Weapon_Switch` already has graded keys, so only it sets bPreMasked. |
 | HeavyArmor | Still shots use StillClip with 0.1 s in. Burst loops the single shot because U2 repeats Fire for each one. Turns clear the hold. There are no walk or crouch holds. |
 | Air and hits | All three directional dodge families share the raw held dodge where authored. Skaarj releases over 0.4 s. MercFem flips and rolls keep their own UT clips and a 1 s lock including the 0.3 s entry. Takeoff locks include their tween too. Moving lands advance on the raw clip clock for the 0.1 + 0.1 s envelope. Stationary landing holds key zero. Synthesized hit keys already include recovery. |
-| **Unknown Skaarj twist** | RunL/RunR select forward keys and explicitly execute `set AnimUpper {}`. Emit bClearUpper on those two rows only. WalkL/WalkR also use forward keys but keep their upper layer. Neither branch provides a yaw constant or a velocity-to-twist law. Disable the optional pelvis/spine controllers with Scale=0, Limit=0 and Speed=0. Lateral foot direction remains unverified. |
+| **Unknown Skaarj twist** | RunL/RunR select forward keys and explicitly execute `set AnimUpper {}`. Emit bClearUpper on those two rows only, and on none when the clips carry stock's arms. WalkL/WalkR also use forward keys but keep their upper layer. Neither branch provides a yaw constant or a velocity-to-twist law. Disable the optional pelvis/spine controllers with Scale=0, Limit=0 and Speed=0. Lateral foot direction remains unverified. |
 
 Footsteps already live in the character import script. The driver disables duplicate channel notifies. Swimming, midair cycles, death, gestures and unobservable alert/lowered variants stay outside the generated action table.
 

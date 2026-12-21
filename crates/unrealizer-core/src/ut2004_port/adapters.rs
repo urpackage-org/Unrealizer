@@ -1043,6 +1043,53 @@ pub(super) fn load_golem_source(
         ));
     }
 
+    // ColonistFemale.gem (MarineLightScientistFemaleModel) is UV-mapped to the
+    // MarineLight body layout, not ColonistMale's layout (`ScientistBody_White`
+    // in GlmCharactersT.utx). JungleT.utx ships the matching `ScientistBody_Dark`
+    // texture on the MarineLight UV layout; swap both body/pad slots to it.
+    if source_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("ColonistFemale"))
+    {
+        let dark = skin_refs
+            .iter()
+            .find_map(|(pkg, data)| pkg.texture_by_name("ScientistBody_Dark", data).ok())
+            .or_else(|| {
+                let jungle = source_path
+                    .ancestors()
+                    .find_map(|d| {
+                        let p = d.join("textures/JungleT.utx");
+                        p.is_file().then_some(p)
+                    })?;
+                let raw = std::fs::read(&jungle).ok()?;
+                let data = Package::decompress_if_compressed(raw).ok()?;
+                let pkg = Package::parse(&data).ok()?;
+                pkg.texture_by_name("ScientistBody_Dark", &data).ok()
+            });
+        if let Some(dark_tex) = dark {
+            let mut swapped = false;
+            for (slot, tex_opt) in closure.textures.iter_mut().enumerate() {
+                if let Some(tex) = tex_opt {
+                    if tex.name.eq_ignore_ascii_case("ScientistBody_White")
+                        || tex.name.eq_ignore_ascii_case("ScientistBody_default")
+                    {
+                        *tex = dark_tex.clone();
+                        if let Some(Some(mat)) = closure.materials.get_mut(slot) {
+                            mat.base_color_map = Some(dark_tex.name.clone());
+                        }
+                        swapped = true;
+                    }
+                }
+            }
+            if swapped {
+                notes.push(
+                    "mapped ColonistFemale body slots to JungleT.utx ScientistBody_Dark (matching MarineLight UV layout)".into(),
+                );
+            }
+        }
+    }
+
     Ok(PortSourceBundle {
         game: SourceGame::Unreal2,
         closure,
@@ -1342,7 +1389,9 @@ fn mount_u2_head_onto_body(body: &mut CharacterClosure, head: &CharacterClosure)
     }
 
     // Pad body material/texture arrays so appended head slots stay 1:1 with
-    // `body.character.mesh.materials`.
+    // `body.character.mesh.materials`. Reuse an existing body slot when the
+    // head uses the exact same texture name (e.g. MarineHeavy head shares
+    // `MarineHeavyBody_Default` with slot 0 so team skins color the helmet).
     if body.materials.len() < base_mat as usize {
         body.materials.resize(base_mat as usize, None);
     }
@@ -1350,7 +1399,37 @@ fn mount_u2_head_onto_body(body: &mut CharacterClosure, head: &CharacterClosure)
         body.textures.resize(base_mat as usize, None);
     }
     let head_mat_count = head.character.mesh.materials.len().max(1);
+    let mut head_slot_map = Vec::with_capacity(head_mat_count);
     for m_idx in 0..head_mat_count {
+        let head_tex = head.textures.get(m_idx).cloned().flatten();
+        let head_flags = head
+            .character
+            .mesh
+            .materials
+            .get(m_idx)
+            .map_or(0, |m| m.poly_flags);
+        let reuse = head_tex.as_ref().and_then(|ht| {
+            body.textures[..base_mat as usize]
+                .iter()
+                .enumerate()
+                .position(|(i, bt)| {
+                    bt.as_ref().is_some_and(|t| {
+                        t.name.eq_ignore_ascii_case(&ht.name)
+                            && t.alpha_texture == ht.alpha_texture
+                            && t.two_sided == ht.two_sided
+                    }) && body
+                        .character
+                        .mesh
+                        .materials
+                        .get(i)
+                        .is_some_and(|m| m.poly_flags == head_flags)
+                })
+        });
+        if let Some(existing) = reuse {
+            head_slot_map.push(existing as i32);
+            continue;
+        }
+        let next_slot = body.character.mesh.materials.len() as i32;
         let mat = head
             .character
             .mesh
@@ -1360,28 +1439,32 @@ fn mount_u2_head_onto_body(body: &mut CharacterClosure, head: &CharacterClosure)
             .unwrap_or(IrMeshMaterial {
                 poly_flags: 0,
                 texture_ref: 0,
-                skin_index: base_mat + m_idx as i32,
+                skin_index: next_slot,
             });
         body.character.mesh.materials.push(IrMeshMaterial {
-            skin_index: base_mat + m_idx as i32,
+            skin_index: next_slot,
             ..mat
         });
         body.materials
             .push(head.materials.get(m_idx).cloned().flatten());
-        body.textures
-            .push(head.textures.get(m_idx).cloned().flatten());
+        body.textures.push(head_tex);
+        head_slot_map.push(next_slot);
     }
 
     if head.character.mesh.sections.is_empty() && !head.character.mesh.indices.is_empty() {
         body.character.mesh.sections.push(IrMeshSection {
-            material_index: base_mat,
+            material_index: head_slot_map[0],
             first_index: base_index,
             index_count: head.character.mesh.indices.len() as u32,
         });
     } else {
         for s in &head.character.mesh.sections {
+            let mapped = head_slot_map
+                .get(s.material_index.max(0) as usize)
+                .copied()
+                .unwrap_or(head_slot_map[0]);
             body.character.mesh.sections.push(IrMeshSection {
-                material_index: base_mat + s.material_index.max(0),
+                material_index: mapped,
                 first_index: base_index + s.first_index,
                 index_count: s.index_count,
             });

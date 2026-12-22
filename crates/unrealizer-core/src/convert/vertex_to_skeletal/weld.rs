@@ -281,8 +281,7 @@ pub(crate) fn ranked_canonical_frames(welded: &WeldedMesh) -> Vec<(usize, f32)> 
     let stride = (v_count / 128).max(1);
     let mut scored = Vec::with_capacity(f_count);
 
-    for f in 0..f_count {
-        let pts = &welded.frames[f];
+    for (f, pts) in welded.frames.iter().enumerate() {
         let (lo, hi) = bounds(pts);
         let h = (hi[2] - lo[2]).max(1e-4);
 

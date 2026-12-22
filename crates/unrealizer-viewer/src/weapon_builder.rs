@@ -835,8 +835,8 @@ impl WeaponBuilder {
         );
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label("Name");
-            ui.text_edit_singleline(&mut self.name);
+            let l = ui.label("Name");
+            ui.text_edit_singleline(&mut self.name).labelled_by(l.id);
         });
 
         let presets = presets::weapon_presets();
@@ -984,7 +984,7 @@ impl WeaponBuilder {
                             }
                         }
                     }
-                    egui::ComboBox::from_id_salt("weapon_source_view")
+                    let combo = egui::ComboBox::from_id_salt("weapon_source_view")
                         .selected_text(view_label(self.source_view))
                         .width(88.0)
                         .show_ui(ui, |ui| {
@@ -996,13 +996,15 @@ impl WeaponBuilder {
                                 ui.selectable_value(&mut self.source_view, v, view_label(v));
                             }
                         });
+                    crate::viewport::name_combo(&combo.response, "Weapon view");
                 });
                 ui.horizontal(|ui| {
-                    ui.add(
+                    let r = ui.add(
                         egui::TextEdit::singleline(&mut self.class_input)
                             .hint_text("Weapon class, e.g. RocketLauncher")
                             .desired_width((ui.available_width() - 80.0).clamp(80.0, 200.0)),
                     );
+                    crate::viewport::name_widget(&r, egui::Role::TextInput, "Weapon class");
                     let can = selection.is_some() && !self.class_input.trim().is_empty();
                     if ui
                         .add_enabled(can, egui::Button::new("Add class"))
@@ -1035,11 +1037,15 @@ impl WeaponBuilder {
                 for (i, s) in self.sources.iter().enumerate() {
                     ui.set_max_width(row_w);
                     ui.horizontal(|ui| {
-                        if ui
+                        let r = ui
                             .radio_value(&mut self.base, i, "")
-                            .on_hover_text("Use as base (animations, unpicked parts)")
-                            .changed()
-                        {
+                            .on_hover_text("Use as base (animations, unpicked parts)");
+                        crate::viewport::name_widget(
+                            &r,
+                            egui::Role::RadioButton,
+                            &format!("Use {} as base", s.label),
+                        );
+                        if r.changed() {
                             changed = true;
                         }
                         // ✖ and badge first from the right; the name truncates in
@@ -1128,7 +1134,7 @@ impl WeaponBuilder {
                                     })
                                 }
                             };
-                            egui::ComboBox::from_id_salt(("wpart", part as u8))
+                            let combo = egui::ComboBox::from_id_salt(("wpart", part as u8))
                                 .selected_text(text)
                                 .width(combo_w)
                                 .truncate()
@@ -1151,6 +1157,7 @@ impl WeaponBuilder {
                                     }
                                     ui.selectable_value(&mut chosen, Choice::Removed, "(none)");
                                 });
+                            crate::viewport::name_combo(&combo.response, part.label());
                             if chosen != current {
                                 self.picks.insert(part, chosen);
                                 changed = true;
@@ -1219,11 +1226,12 @@ impl WeaponBuilder {
                     }
                 }
                 ui.horizontal(|ui| {
-                    ui.add(
+                    let r = ui.add(
                         egui::TextEdit::singleline(&mut self.projectile_class_input)
                             .hint_text("Projectile class, e.g. UPakRocket")
                             .desired_width((ui.available_width() - 80.0).clamp(80.0, 200.0)),
                     );
+                    crate::viewport::name_widget(&r, egui::Role::TextInput, "Projectile class");
                     let can = selection.is_some() && !self.projectile_class_input.trim().is_empty();
                     if ui
                         .add_enabled(can, egui::Button::new("Add class"))
@@ -1317,7 +1325,7 @@ impl WeaponBuilder {
                         .projectile
                         .and_then(|p| names.get(p).cloned())
                         .unwrap_or_else(|| own.clone());
-                    egui::ComboBox::from_id_salt(("fire", row_index))
+                    let combo = egui::ComboBox::from_id_salt(("fire", row_index))
                         .selected_text(text)
                         .width(fire_w)
                         .truncate()
@@ -1327,6 +1335,10 @@ impl WeaponBuilder {
                                 ui.selectable_value(&mut row.projectile, Some(i), n);
                             }
                         });
+                    crate::viewport::name_combo(
+                        &combo.response,
+                        &format!("{} projectile", row.mode),
+                    );
                     if row.projectile != before {
                         changed = true;
                     }
@@ -1344,7 +1356,13 @@ impl WeaponBuilder {
                                     changed = true;
                                 }
                                 if let Some(v) = row.overrides.get_mut(key) {
-                                    changed |= ui.add(egui::DragValue::new(v).speed(1.0)).changed();
+                                    let r = ui.add(egui::DragValue::new(v).speed(1.0));
+                                    crate::viewport::name_widget(
+                                        &r,
+                                        egui::Role::SpinButton,
+                                        &format!("{} {label}", row.mode),
+                                    );
+                                    changed |= r.changed();
                                 } else {
                                     ui.label("");
                                 }
@@ -1398,7 +1416,7 @@ impl WeaponBuilder {
             .default_open(true)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Folder");
+                    let l = ui.label("Folder");
                     self.picker.pick_folder_button(
                         ui,
                         1,
@@ -1409,7 +1427,8 @@ impl WeaponBuilder {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.export_dir)
                             .desired_width(f32::INFINITY),
-                    );
+                    )
+                    .labelled_by(l.id);
                 });
                 if ui.button("💾 Export weapon").clicked() {
                     match self.export() {

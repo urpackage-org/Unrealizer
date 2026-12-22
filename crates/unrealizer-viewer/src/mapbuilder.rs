@@ -846,8 +846,8 @@ impl MapBuilder {
             .default_open(true)
             .show(ui, |ui| {
                 egui::Grid::new("item_props").num_columns(2).show(ui, |ui| {
-                    ui.label("Label");
-                    ui.text_edit_singleline(&mut item.label);
+                    let l = ui.label("Label");
+                    ui.text_edit_singleline(&mut item.label).labelled_by(l.id);
                     ui.end_row();
                     ui.label("Location");
                     vec3_ui(ui, &mut item.location, if snap { 16.0 } else { 1.0 });
@@ -855,20 +855,27 @@ impl MapBuilder {
                     ui.label("Rotation °");
                     ui.horizontal(|ui| {
                         for (k, name) in ["Pitch", "Yaw", "Roll"].iter().enumerate() {
-                            ui.add(
-                                egui::DragValue::new(&mut item.rotation[k])
-                                    .speed(1.0)
-                                    .suffix("°"),
-                            )
-                            .on_hover_text(*name);
+                            let r = ui
+                                .add(
+                                    egui::DragValue::new(&mut item.rotation[k])
+                                        .speed(1.0)
+                                        .suffix("°"),
+                                )
+                                .on_hover_text(*name);
+                            crate::viewport::name_widget(&r, egui::Role::SpinButton, name);
                         }
                     });
                     ui.end_row();
                     if matches!(item.kind, ItemKind::Brush { .. } | ItemKind::Mesh { .. }) {
                         ui.label("Scale");
                         ui.horizontal(|ui| {
-                            for k in 0..3 {
-                                ui.add(egui::DragValue::new(&mut item.scale[k]).speed(0.01));
+                            for (axis, v) in ["X", "Y", "Z"].iter().zip(&mut item.scale) {
+                                let r = ui.add(egui::DragValue::new(v).speed(0.01));
+                                crate::viewport::name_widget(
+                                    &r,
+                                    egui::Role::SpinButton,
+                                    &format!("Scale {axis}"),
+                                );
                             }
                         });
                         ui.end_row();
@@ -1092,7 +1099,7 @@ fn kind_ui(
                 }
             });
             ui.end_row();
-            ui.label("Texture");
+            let l = ui.label("Texture");
             ui.vertical(|ui| {
                 let mut text = texture.clone().unwrap_or_default();
                 if ui
@@ -1101,6 +1108,7 @@ fn kind_ui(
                             .hint_text("editor default")
                             .desired_width(160.0),
                     )
+                    .labelled_by(l.id)
                     .on_hover_text(
                         "Texture name in the game, e.g. Wal2 (UT99). Empty = editor default. \
                          Or click a texture in the Content Browser and press Use.",
@@ -1180,17 +1188,20 @@ fn kind_ui(
             hue,
             saturation,
         } => {
-            ui.label("Brightness");
-            ui.add(egui::Slider::new(brightness, 0.0..=255.0));
+            let l = ui.label("Brightness");
+            ui.add(egui::Slider::new(brightness, 0.0..=255.0))
+                .labelled_by(l.id);
             ui.end_row();
-            ui.label("Radius");
-            ui.add(egui::Slider::new(radius, 1.0..=255.0));
+            let l = ui.label("Radius");
+            ui.add(egui::Slider::new(radius, 1.0..=255.0))
+                .labelled_by(l.id);
             ui.end_row();
-            ui.label("Hue");
-            ui.add(egui::Slider::new(hue, 0..=255));
+            let l = ui.label("Hue");
+            ui.add(egui::Slider::new(hue, 0..=255)).labelled_by(l.id);
             ui.end_row();
-            ui.label("Saturation");
+            let l = ui.label("Saturation");
             ui.add(egui::Slider::new(saturation, 0..=255))
+                .labelled_by(l.id)
                 .on_hover_text("255 = white light (UnrealEd convention)");
             ui.end_row();
         }
@@ -1198,7 +1209,7 @@ fn kind_ui(
             ui.label("Pickup");
             let current =
                 unrealizer_core::mapbuild::pickup(pickup).map_or(pickup.as_str(), |p| p.label);
-            egui::ComboBox::from_id_salt("item_pickup")
+            let combo = egui::ComboBox::from_id_salt("item_pickup")
                 .selected_text(current.to_string())
                 .show_ui(ui, |ui| {
                     for p in PICKUPS {
@@ -1210,6 +1221,7 @@ fn kind_ui(
                         }
                     }
                 });
+            crate::viewport::name_combo(&combo.response, "Pickup item");
             ui.end_row();
         }
     }

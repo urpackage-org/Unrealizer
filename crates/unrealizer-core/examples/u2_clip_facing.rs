@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
+
 //! Debug: per-clip body facing of an Unreal II character as loaded
 //! (before any port fix-ups). `u2_clip_facing <Body.gem> <Blueprint|-> <Anims.gem> [filter]`
 use std::path::PathBuf;

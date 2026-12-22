@@ -106,8 +106,7 @@ impl Window {
         // * `copy_within` won't overwrite as we go but we need that
         // * Destination cannot wrap around
         if offset <= self.pos && length <= offset && self.pos + length < self.buffer.len() {
-            // Best case: neither source or destination wrap around
-            // TODO write a test for this because it used to fail
+            // Best case: neither source nor destination wraps around
             let start = self.pos - offset;
             self.buffer.copy_within(start..start + length, self.pos);
         } else {
@@ -381,5 +380,77 @@ mod tests {
         let mut window = WindowSize::KB32.create_buffer();
         window.pos = 123;
         assert!(window.past_view(1 << 15).is_ok());
+    }
+
+    fn assert_copy_matches_linear_history(initial_history: &[u8], offset: usize, length: usize) {
+        let mut window = WindowSize::KB32.create_buffer();
+        for &b in initial_history {
+            window.push(b);
+        }
+        window.copy_from_self(offset, length);
+
+        // Independent reference: a plain growing byte history with no ring-buffer indexing.
+        let mut expected = initial_history.to_vec();
+        for _ in 0..length {
+            let src = expected.len() - offset;
+            let byte = expected[src];
+            expected.push(byte);
+        }
+
+        let check_len = expected.len().min(window.len());
+        let expected_tail = &expected[expected.len() - check_len..];
+        assert_eq!(window.past_view(check_len).unwrap(), expected_tail);
+    }
+
+    fn non_repeating_bytes(len: usize) -> Vec<u8> {
+        let mut x: u32 = 0x1234_5678;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x & 0xFF) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn check_copy_from_self_fast_path_matches_reference() {
+        // Non-wrapping, non-overlapping copy (length <= offset): hits the copy_within fast path.
+        let history = non_repeating_bytes(512);
+        assert_copy_matches_linear_history(&history[..128], 32, 32);
+        assert_copy_matches_linear_history(&history, 64, 17);
+    }
+
+    #[test]
+    fn check_copy_from_self_source_wrap_matches_reference() {
+        // Source wraps around the end of the 32 KB ring buffer (offset > pos).
+        let history = non_repeating_bytes((1 << 15) + 10);
+        assert_copy_matches_linear_history(&history, 24, 16);
+        assert_copy_matches_linear_history(&history[..(1 << 15)], 5, 5);
+    }
+
+    #[test]
+    fn check_copy_from_self_dest_wrap_and_boundary_match_reference() {
+        // Destination wraps around the end of the 32 KB ring buffer.
+        let history = non_repeating_bytes((1 << 15) - 4);
+        assert_copy_matches_linear_history(&history, 20, 10);
+        // Exact boundary where pos + length == buffer.len() (falls back cleanly from fast path).
+        let boundary = non_repeating_bytes((1 << 15) - 16);
+        assert_copy_matches_linear_history(&boundary, 32, 16);
+    }
+
+    #[test]
+    fn check_copy_from_self_overlapping_lz77_repeat() {
+        // Overlapping copy (length > offset) must repeat the pattern byte-by-byte like LZ77.
+        let history = non_repeating_bytes(64);
+        assert_copy_matches_linear_history(&history, 3, 14);
+        let mut window = WindowSize::KB32.create_buffer();
+        for &b in b"ABC" {
+            window.push(b);
+        }
+        window.copy_from_self(3, 10);
+        assert_eq!(&window.buffer[..13], b"ABCABCABCABCA");
+        assert_eq!(window.pos, 13);
     }
 }

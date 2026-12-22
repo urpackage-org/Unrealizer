@@ -613,18 +613,20 @@ impl PhotoPanel {
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.add(
+                    let r = ui.add(
                         egui::DragValue::new(&mut s.width)
                             .range(16..=16384)
                             .suffix(" px"),
                     );
+                    crate::viewport::name_widget(&r, egui::Role::SpinButton, "Width");
                     ui.label("×");
-                    ui.add(
+                    let r = ui.add(
                         egui::DragValue::new(&mut s.height)
                             .range(16..=16384)
                             .suffix(" px"),
                     );
-                    egui::ComboBox::from_id_salt("photo_ss")
+                    crate::viewport::name_widget(&r, egui::Role::SpinButton, "Height");
+                    let combo = egui::ComboBox::from_id_salt("photo_ss")
                         .selected_text(format!("{}× AA", s.supersample))
                         .width(64.0)
                         .show_ui(ui, |ui| {
@@ -632,6 +634,7 @@ impl PhotoPanel {
                                 ui.selectable_value(&mut s.supersample, n, format!("{n}×"));
                             }
                         });
+                    crate::viewport::name_combo(&combo.response, "Supersampling");
                 });
             });
 
@@ -704,7 +707,7 @@ impl PhotoPanel {
             .default_open(true)
             .show(ui, |ui| {
                 let current = s.background.kind_label();
-                egui::ComboBox::from_id_salt("photo_bg")
+                let combo = egui::ComboBox::from_id_salt("photo_bg")
                     .selected_text(current)
                     .width(160.0)
                     .show_ui(ui, |ui| {
@@ -742,6 +745,7 @@ impl PhotoPanel {
                             }
                         }
                     });
+                crate::viewport::name_combo(&combo.response, "Background");
                 match &mut s.background {
                     Background::Solid { color } => color_row(ui, "Colour", color),
                     Background::Gradient { top, bottom } => {
@@ -795,11 +799,12 @@ impl PhotoPanel {
                         .color(theme::text_dim()),
                 );
                 ui.horizontal(|ui| {
-                    ui.add(
+                    let r = ui.add(
                         egui::TextEdit::singleline(&mut self.map_edit)
                             .hint_text("Map file")
                             .desired_width(ui.available_width() - 70.0),
                     );
+                    crate::viewport::name_widget(&r, egui::Role::TextInput, "Map backdrop file");
                     if ui.button("Load").clicked() && !self.map_edit.trim().is_empty() {
                         let path = PathBuf::from(self.map_edit.trim());
                         self.load_map(&ctx, path);
@@ -814,8 +819,9 @@ impl PhotoPanel {
                 let starts = self.map_starts;
                 if let Some(m) = self.settings.map.as_mut() {
                     ui.horizontal(|ui| {
-                        ui.label(format!("Player start ({} found)", starts));
-                        ui.add(egui::DragValue::new(&mut m.spawn).range(0..=starts.max(1) - 1));
+                        let l = ui.label(format!("Player start ({} found)", starts));
+                        ui.add(egui::DragValue::new(&mut m.spawn).range(0..=starts.max(1) - 1))
+                            .labelled_by(l.id);
                         if ui.small_button("Next").clicked() {
                             m.spawn = (m.spawn + 1) % starts.max(1);
                         }
@@ -827,8 +833,13 @@ impl PhotoPanel {
                     );
                     ui.horizontal(|ui| {
                         ui.label("Nudge");
-                        for v in m.offset.iter_mut() {
-                            ui.add(egui::DragValue::new(v).speed(1.0));
+                        for (axis, v) in ["X", "Y", "Z"].iter().zip(m.offset.iter_mut()) {
+                            let r = ui.add(egui::DragValue::new(v).speed(1.0));
+                            crate::viewport::name_widget(
+                                &r,
+                                egui::Role::SpinButton,
+                                &format!("Map nudge {axis}"),
+                            );
                         }
                     });
                     if ui.button("✖ Remove map").clicked() {
@@ -841,7 +852,7 @@ impl PhotoPanel {
         egui::CollapsingHeader::new("💡 Lighting")
             .default_open(true)
             .show(ui, |ui| {
-                egui::ComboBox::from_id_salt("photo_light")
+                let combo = egui::ComboBox::from_id_salt("photo_light")
                     .selected_text(s.light.label())
                     .width(160.0)
                     .show_ui(ui, |ui| {
@@ -849,6 +860,7 @@ impl PhotoPanel {
                             ui.selectable_value(&mut s.light, p, p.label());
                         }
                     });
+                crate::viewport::name_combo(&combo.response, "Lighting preset");
                 ui.add(
                     egui::Slider::new(&mut s.light_angle, -180.0..=180.0)
                         .suffix("°")
@@ -860,7 +872,7 @@ impl PhotoPanel {
             .default_open(true)
             .show(ui, |ui| {
                 let fx = &mut s.post;
-                egui::ComboBox::from_id_salt("photo_look")
+                let combo = egui::ComboBox::from_id_salt("photo_look")
                     .selected_text(fx.look.label())
                     .width(160.0)
                     .show_ui(ui, |ui| {
@@ -868,7 +880,8 @@ impl PhotoPanel {
                             ui.selectable_value(&mut fx.look, l, l.label());
                         }
                     });
-                egui::ComboBox::from_id_salt("photo_tonemap")
+                crate::viewport::name_combo(&combo.response, "Look");
+                let combo = egui::ComboBox::from_id_salt("photo_tonemap")
                     .selected_text(fx.tonemap.label())
                     .width(160.0)
                     .show_ui(ui, |ui| {
@@ -876,6 +889,7 @@ impl PhotoPanel {
                             ui.selectable_value(&mut fx.tonemap, tm, tm.label());
                         }
                     });
+                crate::viewport::name_combo(&combo.response, "Tone map");
                 ui.checkbox(
                     &mut fx.cinematic_materials,
                     "Character shaders (SSS / Coat / Eyes)",
@@ -943,14 +957,24 @@ impl PhotoPanel {
                                 shadow,
                                 ..
                             } => {
-                                ui.add(
+                                let r = ui.add(
                                     egui::TextEdit::multiline(text)
                                         .desired_rows(1)
                                         .desired_width(f32::INFINITY),
                                 );
+                                crate::viewport::name_widget(
+                                    &r,
+                                    egui::Role::TextInput,
+                                    "Overlay title text",
+                                );
                                 ui.horizontal(|ui| {
                                     anchor_combo(ui, anchor);
-                                    ui.color_edit_button_rgb(&mut color.0);
+                                    let r = ui.color_edit_button_rgb(&mut color.0);
+                                    crate::viewport::name_widget(
+                                        &r,
+                                        egui::Role::Button,
+                                        "Overlay text colour",
+                                    );
                                     ui.checkbox(shadow, "Shadow");
                                 });
                                 ui.add(egui::Slider::new(size, 0.01..=0.3).text("Size"));
@@ -962,14 +986,17 @@ impl PhotoPanel {
                                 opacity,
                             } => {
                                 let mut edit = path.display().to_string();
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut edit)
-                                            .hint_text("Logo image (.png)")
-                                            .desired_width(f32::INFINITY),
-                                    )
-                                    .changed()
-                                {
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(&mut edit)
+                                        .hint_text("Logo image (.png)")
+                                        .desired_width(f32::INFINITY),
+                                );
+                                crate::viewport::name_widget(
+                                    &r,
+                                    egui::Role::TextInput,
+                                    "Logo image",
+                                );
+                                if r.changed() {
                                     *path = PathBuf::from(edit.trim());
                                 }
                                 ui.horizontal(|ui| anchor_combo(ui, anchor));
@@ -1002,7 +1029,7 @@ impl PhotoPanel {
         let mut events = Vec::new();
         let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
-            ui.label("Save to");
+            let l = ui.label("Save to");
             self.picker.save_file_button(
                 ui,
                 1,
@@ -1011,7 +1038,8 @@ impl PhotoPanel {
                 crate::file_dialog::IMAGE_FILTERS,
                 "Choose where to save the rendered PNG",
             );
-            ui.add(egui::TextEdit::singleline(&mut self.output).desired_width(f32::INFINITY));
+            ui.add(egui::TextEdit::singleline(&mut self.output).desired_width(f32::INFINITY))
+                .labelled_by(l.id);
         });
         let can = !scene.models().is_empty();
         if let Some(job) = &self.export_job {
@@ -1047,11 +1075,12 @@ impl PhotoPanel {
             }
         }
         ui.horizontal(|ui| {
-            ui.add(
+            let r = ui.add(
                 egui::TextEdit::singleline(&mut self.recipe)
                     .desired_width(ui.available_width() - 120.0)
                     .hint_text("recipe.json"),
             );
+            crate::viewport::name_widget(&r, egui::Role::TextInput, "Render recipe file");
             if ui
                 .button("Save")
                 .on_hover_text("Save these settings")
@@ -1099,8 +1128,9 @@ fn set_fov(cam: &mut OrbitCamera, fov: f32) {
 
 fn color_row(ui: &mut egui::Ui, label: &str, color: &mut Rgb) {
     ui.horizontal(|ui| {
-        ui.color_edit_button_rgb(&mut color.0);
-        ui.label(label);
+        let r = ui.color_edit_button_rgb(&mut color.0);
+        let l = ui.label(label);
+        r.labelled_by(l.id);
     });
 }
 
@@ -1108,20 +1138,19 @@ fn path_row(ui: &mut egui::Ui, edit: &mut String, path: &mut PathBuf, hint: &str
     if edit.is_empty() && !path.as_os_str().is_empty() {
         *edit = path.display().to_string();
     }
-    if ui
-        .add(
-            egui::TextEdit::singleline(edit)
-                .hint_text(hint)
-                .desired_width(f32::INFINITY),
-        )
-        .changed()
-    {
+    let r = ui.add(
+        egui::TextEdit::singleline(edit)
+            .hint_text(hint)
+            .desired_width(f32::INFINITY),
+    );
+    crate::viewport::name_widget(&r, egui::Role::TextInput, hint);
+    if r.changed() {
         *path = PathBuf::from(edit.trim());
     }
 }
 
 fn anchor_combo(ui: &mut egui::Ui, anchor: &mut Anchor) {
-    egui::ComboBox::from_id_salt("anchor")
+    let combo = egui::ComboBox::from_id_salt("anchor")
         .selected_text(anchor.label())
         .width(110.0)
         .show_ui(ui, |ui| {
@@ -1129,6 +1158,7 @@ fn anchor_combo(ui: &mut egui::Ui, anchor: &mut Anchor) {
                 ui.selectable_value(anchor, a, a.label());
             }
         });
+    crate::viewport::name_combo(&combo.response, "Overlay anchor");
 }
 
 fn checkerboard(painter: &egui::Painter, rect: egui::Rect) {

@@ -19,6 +19,7 @@ use crate::convert::character::{load_golem_closure, load_ue2_closure, load_ue3_c
 use crate::error::{ParseError, Result};
 use crate::games::ut2004::AnimationLink;
 use crate::ir::closure::{CharacterClosure, CharacterSource};
+use crate::ir::material::PF_ALPHA_BLEND;
 use crate::ir::{IrBone, IrBoneTrack, IrInfluence, IrMeshMaterial, IrMeshSection, IrVertex};
 use crate::package::{EngineGeneration, Package};
 
@@ -834,6 +835,15 @@ pub fn load_unreal2_source(
     asset_name: Option<&str>,
     extra_paths: &[std::path::PathBuf],
 ) -> Result<PortSourceBundle> {
+    load_golem_source(source_path, asset_name, extra_paths, true)
+}
+
+pub(super) fn load_golem_source(
+    source_path: &Path,
+    asset_name: Option<&str>,
+    extra_paths: &[std::path::PathBuf],
+    alias_slots: bool,
+) -> Result<PortSourceBundle> {
     let data = std::fs::read(source_path)?;
     // `Blueprint#Face` picks which of the blueprint's interchangeable heads
     // to wear (`MercJapMedium_HeadDefault#CaucasianBeard`); the first otherwise.
@@ -1002,11 +1012,13 @@ pub fn load_unreal2_source(
     }
 
     // Alias U2 LG (Large/rifle) & story animations onto UT2004 core slots.
-    let aliased = alias_unreal2_ut2004_slots(&mut closure.character.animations);
-    if aliased > 0 {
-        notes.push(format!(
-            "mapped {aliased} UT2004 core animation slot(s) from Unreal II clips (LG stance preferred)"
-        ));
+    if alias_slots {
+        let aliased = alias_unreal2_ut2004_slots(&mut closure.character.animations);
+        if aliased > 0 {
+            notes.push(format!(
+                "mapped {aliased} UT2004 core animation slot(s) from Unreal II clips (LG stance preferred)"
+            ));
+        }
     }
 
     // Unreal II draws some armour parts as see-through energy (the heavy
@@ -1020,6 +1032,62 @@ pub fn load_unreal2_source(
         ));
     }
 
+    // Visors and loose hair: Unreal II's own materials blend these slots by
+    // the texture's alpha. Drawn solid, a visor is a black lump that hides
+    // the face behind it.
+    let glass = blend_u2_glass_slots(&mut closure);
+    if !glass.is_empty() {
+        notes.push(format!(
+            "draws {} see-through, as Unreal II's materials ask",
+            glass.join(", ")
+        ));
+    }
+
+    // ColonistFemale.gem (MarineLightScientistFemaleModel) is UV-mapped to the
+    // MarineLight body layout, not ColonistMale's layout (`ScientistBody_White`
+    // in GlmCharactersT.utx). JungleT.utx ships the matching `ScientistBody_Dark`
+    // texture on the MarineLight UV layout; swap both body/pad slots to it.
+    if source_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("ColonistFemale"))
+    {
+        let dark = skin_refs
+            .iter()
+            .find_map(|(pkg, data)| pkg.texture_by_name("ScientistBody_Dark", data).ok())
+            .or_else(|| {
+                let jungle = source_path.ancestors().find_map(|d| {
+                    let p = d.join("textures/JungleT.utx");
+                    p.is_file().then_some(p)
+                })?;
+                let raw = std::fs::read(&jungle).ok()?;
+                let data = Package::decompress_if_compressed(raw).ok()?;
+                let pkg = Package::parse(&data).ok()?;
+                pkg.texture_by_name("ScientistBody_Dark", &data).ok()
+            });
+        if let Some(dark_tex) = dark {
+            let mut swapped = false;
+            for (slot, tex_opt) in closure.textures.iter_mut().enumerate() {
+                if let Some(tex) = tex_opt {
+                    if tex.name.eq_ignore_ascii_case("ScientistBody_White")
+                        || tex.name.eq_ignore_ascii_case("ScientistBody_default")
+                    {
+                        *tex = dark_tex.clone();
+                        if let Some(Some(mat)) = closure.materials.get_mut(slot) {
+                            mat.base_color_map = Some(dark_tex.name.clone());
+                        }
+                        swapped = true;
+                    }
+                }
+            }
+            if swapped {
+                notes.push(
+                    "mapped ColonistFemale body slots to JungleT.utx ScientistBody_Dark (matching MarineLight UV layout)".into(),
+                );
+            }
+        }
+    }
+
     Ok(PortSourceBundle {
         game: SourceGame::Unreal2,
         closure,
@@ -1027,6 +1095,62 @@ pub fn load_unreal2_source(
         stock_anim_link: None,
         notes,
     })
+}
+
+/// Marks the skins of the slots Unreal II alpha-blends as alpha textures. A
+/// skin a solid slot also draws keeps its alpha as gloss there, so the
+/// blended slot gets its own `<skin>Glass` copy. Returns the skins' names.
+fn blend_u2_glass_slots(closure: &mut CharacterClosure) -> Vec<String> {
+    let mesh = &closure.character.mesh;
+    let drawn = |slot: usize| {
+        mesh.sections
+            .iter()
+            .any(|s| s.index_count > 0 && s.material_index == slot as i32)
+    };
+    let blended = |slot: usize| mesh.materials[slot].poly_flags & PF_ALPHA_BLEND != 0;
+    let mut out = Vec::new();
+    let mut changes = Vec::new();
+    for slot in (0..mesh.materials.len()).filter(|&s| blended(s) && drawn(s)) {
+        let Some(Some(tex)) = closure.textures.get(slot) else {
+            continue;
+        };
+        let opaque = tex
+            .mips
+            .first()
+            .is_none_or(|m| m.pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        if opaque || tex.alpha_texture {
+            continue;
+        }
+        let shared = (0..mesh.materials.len()).any(|o| {
+            !blended(o)
+                && drawn(o)
+                && closure
+                    .textures
+                    .get(o)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|t| t.name == tex.name)
+        });
+        // A skin with an energy copy (`split_u2_energy_faces`): the slot is
+        // the rest of the same plasma shell.
+        let energy = closure
+            .textures
+            .iter()
+            .flatten()
+            .find(|t| t.name == format!("{}Energy", tex.name));
+        let mut glass = energy.unwrap_or(tex).clone();
+        glass.alpha_texture = true;
+        if shared && energy.is_none() {
+            glass.name = format!("{}Glass", tex.name);
+        }
+        if !out.contains(&glass.name) {
+            out.push(glass.name.clone());
+        }
+        changes.push((slot, glass));
+    }
+    for (slot, glass) in changes {
+        closure.textures[slot] = Some(glass);
+    }
+    out
 }
 
 /// See the call in [`load_unreal2_source`]. Returns the triangles moved.
@@ -1088,14 +1212,19 @@ fn split_u2_energy_faces(source_path: &Path, closure: &mut CharacterClosure) -> 
             let i = ((y.min(mip.height - 1) * mip.width + x.min(mip.width - 1)) * 4) as usize;
             mip.pixels.get(i).is_some_and(|&r| r >= 240)
         };
-        // New slot: the same skin, alpha-blended at Unreal II's mean opacity.
+        // New slot: the same skin, alpha-blended. Unreal II's mean opacity
+        // (110) goes white under UT2004's 2x lighting and hides her head; the
+        // U2 pack's approved plasma is alpha 50 and the colour at 0.72.
         let mut glass = tex.clone();
         glass.name = format!("{}Energy", tex.name);
         glass.alpha_texture = true;
         glass.two_sided = true;
         for m in &mut glass.mips {
             for px in m.pixels.as_chunks_mut::<4>().0 {
-                px[3] = 110;
+                for c in &mut px[..3] {
+                    *c = (f32::from(*c) * 0.72) as u8;
+                }
+                px[3] = 50;
             }
         }
         let new_slot = mesh.materials.len();
@@ -1258,7 +1387,9 @@ fn mount_u2_head_onto_body(body: &mut CharacterClosure, head: &CharacterClosure)
     }
 
     // Pad body material/texture arrays so appended head slots stay 1:1 with
-    // `body.character.mesh.materials`.
+    // `body.character.mesh.materials`. Reuse an existing body slot when the
+    // head uses the exact same texture name (e.g. MarineHeavy head shares
+    // `MarineHeavyBody_Default` with slot 0 so team skins color the helmet).
     if body.materials.len() < base_mat as usize {
         body.materials.resize(base_mat as usize, None);
     }
@@ -1266,7 +1397,37 @@ fn mount_u2_head_onto_body(body: &mut CharacterClosure, head: &CharacterClosure)
         body.textures.resize(base_mat as usize, None);
     }
     let head_mat_count = head.character.mesh.materials.len().max(1);
+    let mut head_slot_map = Vec::with_capacity(head_mat_count);
     for m_idx in 0..head_mat_count {
+        let head_tex = head.textures.get(m_idx).cloned().flatten();
+        let head_flags = head
+            .character
+            .mesh
+            .materials
+            .get(m_idx)
+            .map_or(0, |m| m.poly_flags);
+        let reuse = head_tex.as_ref().and_then(|ht| {
+            body.textures[..base_mat as usize]
+                .iter()
+                .enumerate()
+                .position(|(i, bt)| {
+                    bt.as_ref().is_some_and(|t| {
+                        t.name.eq_ignore_ascii_case(&ht.name)
+                            && t.alpha_texture == ht.alpha_texture
+                            && t.two_sided == ht.two_sided
+                    }) && body
+                        .character
+                        .mesh
+                        .materials
+                        .get(i)
+                        .is_some_and(|m| m.poly_flags == head_flags)
+                })
+        });
+        if let Some(existing) = reuse {
+            head_slot_map.push(existing as i32);
+            continue;
+        }
+        let next_slot = body.character.mesh.materials.len() as i32;
         let mat = head
             .character
             .mesh
@@ -1276,28 +1437,32 @@ fn mount_u2_head_onto_body(body: &mut CharacterClosure, head: &CharacterClosure)
             .unwrap_or(IrMeshMaterial {
                 poly_flags: 0,
                 texture_ref: 0,
-                skin_index: base_mat + m_idx as i32,
+                skin_index: next_slot,
             });
         body.character.mesh.materials.push(IrMeshMaterial {
-            skin_index: base_mat + m_idx as i32,
+            skin_index: next_slot,
             ..mat
         });
         body.materials
             .push(head.materials.get(m_idx).cloned().flatten());
-        body.textures
-            .push(head.textures.get(m_idx).cloned().flatten());
+        body.textures.push(head_tex);
+        head_slot_map.push(next_slot);
     }
 
     if head.character.mesh.sections.is_empty() && !head.character.mesh.indices.is_empty() {
         body.character.mesh.sections.push(IrMeshSection {
-            material_index: base_mat,
+            material_index: head_slot_map[0],
             first_index: base_index,
             index_count: head.character.mesh.indices.len() as u32,
         });
     } else {
         for s in &head.character.mesh.sections {
+            let mapped = head_slot_map
+                .get(s.material_index.max(0) as usize)
+                .copied()
+                .unwrap_or(head_slot_map[0]);
             body.character.mesh.sections.push(IrMeshSection {
-                material_index: base_mat + s.material_index.max(0),
+                material_index: mapped,
                 first_index: base_index + s.first_index,
                 index_count: s.index_count,
             });
@@ -2800,6 +2965,78 @@ mod tests {
             assert_eq!(names[2], "Bip01 Spine");
             assert_eq!(names[6], "Bip01 R Hand");
         }
+    }
+
+    #[test]
+    fn u2_glass_slots_blend_without_turning_solid_skins_see_through() {
+        let mut ch = IrCharacter::new("Body");
+        // 0 visor (blended), 1 face (solid), 2 hair (blended, the face's
+        // skin), 3 glow (blended, opaque skin), 4 blended but draws nothing.
+        for (i, flags) in [PF_ALPHA_BLEND, 0, PF_ALPHA_BLEND, PF_ALPHA_BLEND]
+            .into_iter()
+            .enumerate()
+        {
+            ch.mesh.materials.push(IrMeshMaterial {
+                poly_flags: flags,
+                texture_ref: 0,
+                skin_index: i as i32,
+            });
+            ch.mesh.sections.push(IrMeshSection {
+                material_index: i as i32,
+                first_index: i as u32 * 3,
+                index_count: 3,
+            });
+        }
+        ch.mesh.materials.push(IrMeshMaterial {
+            poly_flags: PF_ALPHA_BLEND,
+            texture_ref: 0,
+            skin_index: 4,
+        });
+        let tex = |name: &str, alpha: u8| {
+            let mut t = crate::ir::IrTexture::new(name);
+            t.push_mip(crate::ir::IrTextureMip::new(1, 1, vec![9, 9, 9, alpha]).unwrap())
+                .unwrap();
+            Some(t)
+        };
+        let mut closure = CharacterClosure::new(
+            CharacterSource::Ue2Package {
+                path: "test".into(),
+                package_name: "T".into(),
+                object_name: None,
+            },
+            ch,
+        );
+        closure.textures = vec![
+            tex("Visor", 80),
+            tex("Head", 80),
+            tex("Head", 80),
+            tex("Glow", 255),
+            tex("Unused", 80),
+        ];
+        let mut plasma = closure.clone();
+        plasma.textures[4] = tex("HeadEnergy", 50);
+        assert_eq!(
+            blend_u2_glass_slots(&mut plasma),
+            ["Visor", "HeadEnergy"],
+            "a plasma slot takes its skin's energy copy"
+        );
+        assert_eq!(blend_u2_glass_slots(&mut closure), ["Visor", "HeadGlass"]);
+        let got: Vec<(&str, bool)> = closure
+            .textures
+            .iter()
+            .flatten()
+            .map(|t| (t.name.as_str(), t.alpha_texture))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("Visor", true),
+                ("Head", false),
+                ("HeadGlass", true),
+                ("Glow", false),
+                ("Unused", false),
+            ]
+        );
     }
 
     #[test]

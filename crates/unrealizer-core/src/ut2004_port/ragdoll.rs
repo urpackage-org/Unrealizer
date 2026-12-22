@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
+
 //! Pick a Karma ragdoll whose bones the port's skeleton has.
 //!
 //! On death `xPawn` builds the ragdoll named by the record's `Ragdoll=` (or

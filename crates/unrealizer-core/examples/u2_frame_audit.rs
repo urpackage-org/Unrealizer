@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
+
 //! Frame-by-frame Unrealizer audit across compiled UT2004 character
 //! ports in a sandbox (`u2_frame_audit <sandbox> <out.json> [prefix]`).
 //!

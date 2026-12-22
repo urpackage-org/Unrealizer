@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
+
 //! Debug: where the hips and shoulders of a compiled UT2004 character point
 //! in pawn space (0 = straight ahead, + = turned right), per clip, mean over
 //! the clip. `pawn_facing <pkg.u|ukx> <mesh> [clips,..]`

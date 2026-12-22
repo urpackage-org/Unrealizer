@@ -1993,12 +1993,12 @@ fn decode_compressed_tracks(
             .chunks(strip)
             .nth(track_idx)
             .unwrap_or_default();
-        let (scales, scale_frames) = match offsets {
-            &[off, ..] if off >= 0 && c.key_format == KeyFormat::PerTrackCompression => {
+        let (scales, scale_frames) = match *offsets {
+            [off, ..] if off >= 0 && c.key_format == KeyFormat::PerTrackCompression => {
                 r.seek(off as u64);
                 read_per_track_vec(&mut r, num_frames, 1.0)?
             }
-            &[off, keys, ..] if off >= 0 && keys > 0 => {
+            [off, keys, ..] if off >= 0 && keys > 0 => {
                 r.seek(off as u64);
                 read_uniform_vec(
                     &mut r,

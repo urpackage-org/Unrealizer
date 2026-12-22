@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
+
 //! List an Unreal II Golem file's blueprints and what each attaches where.
 //! Usage: gem_blueprints <file.gem>...
 use unrealizer_core::assets::golem::{GolemFile, GolemRef};

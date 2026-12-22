@@ -59,6 +59,56 @@ unrealizer port-ut2004 "<U2>/Meshes/Characters/MarineLight/MarineLightBody.gem" 
 
 Unreal II ports rename `Merc *` / `MercHeavy *` / `Skaarj *` / story (`Aida*`, `NeBan*`) bones onto `Bip01 *` / `Bone_weapon`, resolve attached heads through `AttachBlueprint` and shared `CommonBlueprint` entries, move `OpacityFallback` energy-field triangles onto `DXT=5 ALPHA=1` alpha-blended textures, prefer rifle (`LG`) stance clips over pistol (`SM`) clips, keep Unreal II's own movement clips (`--keep-source-clips`, on by default for Unreal II) with upright upper body, turned stances, side-on rifle chest twist, and strafing chests turned back toward the aim (with upper-body smoothing opt-in only), match locomotion playback rates to UT2004 speeds, detect real footstep notifies, and synthesize a seated `Vehicle_Driving` pose.
 
+#### Opt in to Golem agent timing
+
+```sh
+unrealizer port-ut2004 "<U2>/Meshes/Characters/MarineMedium/MarineMediumBody.gem" \
+  --from unreal2 --golem-bake --ut2004 "<UT2004>" -o ./out/MarineMedium
+```
+
+The bake reads the embedded agent (Aida) or follows the body's script imports to Armor, HeavyArmor, MercFem or Skaarj under `Characters/Biped`. For loose files, pass the matching `*Anims.gem` through `--anim-pkg` and keep its `*AnimsAgent.gem` beside it. The command stages the files under `-o`. Omit `--golem-bake` for the usual calibrated port.
+
+Each UT2004 slot represents a fixed action. MarineMedium's `RunF` starts at frame 5 of `RunFrwd02_SS`. The source keys and child script are at 30 fps. The parent `A_S_RunFrwd` advances at 21 fps and GAL applies `rate 0.89`, giving **18.69 fps** and **0.856073 s** per 16-frame cycle. The bake uses GAL's movement sounds for footsteps, duck walks for crouch movement and the normal landing branch.
+
+For Aida, use a donor to supply directional movement, turns, combat, armed overlays, flips and rolls. Her armed standing idles also come from the donor, because her own were animated with empty hands. She keeps her own unarmed idles, gestures and head tracking. Without a donor she keeps her story movement. The option accepts a sibling `*AnimsAgent.gem` path with its matching `*Anims.gem`, or the family name `MercFem`, `Armor`, `HeavyArmor` or `Skaarj`. Donor keys bind to the character's skeleton by shared biped bone names. Golem clips store changes from the resting pose they were animated on, so the bake also needs the donor's body file beside its animations (for example `MercFemLight/MercFemLightBody.gem`). It swaps that resting pose in and scales body travel by leg length. If the body file is missing, the report says so and borrowed arms can splay.
+
+```sh
+unrealizer port-ut2004 "<U2>/Meshes/Characters/Aida/Aida.gem" \
+  --from unreal2 --name Aida --golem-bake --golem-donor-agent MercFem \
+  --golem-rules-uc --ut2004 "<UT2004>" -o ./out/Aida
+```
+
+The bake preserves the source clips and reparents thighs from Spine to Pelvis. A bind or keyframe change of 0.0001 UU or 0.01° fails that conversion. UT2004 attachment leaves are appended afterward. With a UT2004 install, every armed clip keeps Unreal II's legs, body and timing but takes the arms of the stock clip with the same name: same barrel direction, same place from the shoulders, both hands on the gun. Run and walk arms are matched to the same foot. The `righthand` alias points to `ut_righthand`, fixed in `Bip01 R Hand` where stock has its own gun bone, sized to the hand. `bake_report.json` names the stock clip and the furthest a wrist stayed from its place (`stock_arms`), and parity skips those arm bones. Weapon_Switch runs at UT2004's speed. Without an install the gun hangs under `handpointR02`, fitted to the fingers in `Idle_Rifle`. The mesh is rescaled to the stock `MESH SCALE`, because UT2004 multiplies weapon offsets by it. Offline builds still emit the alias. The bake skips grip and seat IK, gait retiming and posture changes. Stock grip, seat and foot speed comparisons in `port_report.json` can therefore fail independently of source parity.
+
+#### Reading the bake report
+
+Both Golem JSON sidecars stay under `-o`, including during `--compile`. Choose a directory separate from the install root. In `<Name>.bake_report.json`, `agent` and `donor_agent` identify the files. Each `slots.<sequence>` records its own agent, action, source, lower integer and exact start frames, reversal, `rate` in fps, `duration_s`, envelope and any deviation. Ordered `playback` entries record the source frame object, source/child/parent script clocks, GAL rate, signed multiplier, phase and loop settings.
+
+The gate samples the original tracks in seconds and reads the exported PSA back on its reparented skeleton. It checks the original joint order, parents and world bind pose, allowing only the thigh moves to Pelvis. It compares every original joint in common mesh-world coordinates before pawn placement, excluding added socket leaves. The reference uses the named fixed base poses for held and masked actions. Live transitions between arbitrary poses, aiming, pawn speed and engine compression remain outside this measurement.
+
+- `parity` contains `frames`, `joints`, `effective_fps`, `duration_s`, `reference_duration_s`, `max_position_error_uu`, `mean_position_error_uu`, `max_rotation_error_deg`, `mean_rotation_error_deg` and `passed`. Means cover all joint-frame pairs. Cycle duration is frame count divided by fps.
+- Each measurement records `position_tolerance_uu` (0.001), `rotation_tolerance_deg` (0.01° or 0.5° for envelopes) and `duration_tolerance_frames` (0.5). Errors must stay below both pose tolerances. The PSA rate must match the slot rate and the frame count must equal `reference_frames`, the reference duration rounded to the nearest output frame.
+- `measured_slots` must be positive and every measurement must pass. A parity failure stops the bake before staging files, even without `--strict`. The error identifies the failing slot. Successful reports have `parity_passed=true`.
+- `deviation_skipped` counts the five synthesized flinches and permitted stock fills for the active agents. Each skip is logged with its reason and has `deviation=true` and `parity=null`. An unexpected skip fails the bake. Without a stock baseline, unfilled slots stay absent.
+
+#### Runtime rules schema v1
+
+`<Name>.anim_rules.json` records the selected GAL branches. Its scalars are `schema_version` (1), `idle_min_s`, `idle_max_s`, `min_is_turning_rate` (Pawn default 1000) and `fire_blend_s` (0.07538).
+
+`--golem-rules-uc` stages the shared runtime, `U2AnimRuntime/Classes/U2AnimRules_<Name>Mesh.uc` and the mutator's System files. With `--compile`, the CLI rebuilds the runtime and character in the selected UT2004 tree. Keep all characters in the same disposable build tree to accumulate rules. A duplicate rules filename, including a case-only match, stops staging. To regenerate a character, remove its previous generated subclass from the build copy first. See the [runtime contract](../runtime/U2AnimRuntime/SPEC.md) for the UnrealScript fields and [build and distribution instructions](../runtime/U2AnimRuntime/README.md) for the three commands and server setup.
+
+| Array | Fields and interpretation |
+|---|---|
+| `actions` | Strings `sequence`, `runtime_sequence`, `agent`, `agent_action`, `gal_action`. Times `blend_in_s`, `hold_s`, `blend_out_s`, `duration_s` and clock `fps`. Flags `looping`, `wait_blend_out`, `upper_body`, `sync_anim_all`, `baked_envelope`, `baked_mask`. Zero exit time means no separately timed exit. Use the incoming action's blend when changing states. |
+| `idle_pool` | Strings `stance`, `sequence` and integer `weight`. Draw within a stance. Armor uses equal weights and 2–5 s delays. Aida uses 3/1/1 and 3–5 s. Zero delay fields mean the branch has no random timer. |
+| `turns` | Integer `min_deg` and `min_rot_units` plus strings `left_seq`, `right_seq`, `crouch_left_seq`, `crouch_right_seq`. Once turning in place, select the largest matching threshold from 0/45/90/135°. The supported slots reuse the same pair across buckets. |
+| `aim` | Strings `agent`, `solver`, `bone`, `target`, `clamp_base`, float `blend_in_s`, flags `affect_children`, `relative`, `local_origin`, `use_default`, `process_blend`. `clamp_deg`, `scale` and `speed` are three-element arrays. XYZ carries pitch/yaw/0 for NodeLook2 and roll/pitch/yaw for NodeLook. Clamp values are symmetric magnitudes. |
+| `upper_mask` | Integer `layer`, string `bone`, floats `alpha`, `effective_alpha`. Stack three layers. Spine1 gets 0.5, Spine2 adds 0.5 for 0.75 effective, then the neck and both clavicle roots get 1.0. Group the three full-weight rows under layer 3. |
+| `strafes` | Strings `sequence`, `gal_action`, `child`, `pivot`, `counter_root`, floats `start_frame`, `yaw_deg`, flags `clear_anim_upper`, `has_yaw`, `baked`. Skaarj runs clear AnimUpper. The list is empty when the port uses the stock body's side steps, which is the normal case with a UT2004 install present. No constant yaw was found. `has_yaw=false` means unknown, with JSON null and runtime twist disabled. Pelvis and Spine identify potential runtime twist and compensation roots. |
+| `footsteps` | Strings `sequence`, `event_name`, normalized `phase` and elapsed `time_s`. The import script already emits these notifies. |
+
+Use `sequence` for the standalone UT2004 version. To blend against live movement, select `runtime_sequence` and look up its own fps and duration. Apply the original action's envelope and mask once. Hold the first key of raw dodge and stationary landing poses. Play directional lands through their normal envelope. For example, Armor dodge enters over 0.4 s, holds 0.4 s and exits over 0.2 s. A normal landing enters over 0.1 s and holds 0.1 s. MercFem flips play through. The runtime plays the pre-masked combined switch. The individual `U2_LG_Deactivate` and `U2_LG_Activate` clips remain available in the bake. Ambient run overlays synchronize their starting phase to AnimAll and retain their own playback clock.
+
 ### Unreal Tournament 3 (`.upk` / `.xxx` + external `AnimSet` `.upk`)
 
 ```sh
@@ -229,3 +279,5 @@ Checked against the porting checklist (`~/Projects/ut2004-port-check`, `portchec
 ## Whole rosters
 
 `python3 scripts/port_roster.py unreal2 --out <dir> [--only A,B] [--ut2004 <sandbox> --compile]` ports a game's whole roster in one go: 36 Unreal II characters (8 Marine Light variants, Marine Medium / Heavy, 3 Izanagi, 3 Merc Fem, 3 Skaarj, colonists, the story characters and the 6 U2XMP classes). Each entry names its source file and variant, animation set and the game's own ragdoll; voice, sounds and effects come from the U2 release pack's classes via its `xplayersU2Chars.upl` record (`port_voice_spec.py`). Writes `specs/`, one port per character and `roster_report.json` (result, warnings, ragdoll). Unreal II body variants mount the head their blueprint names (`AttachBlueprint`), from the head or helmet file. Story characters, which U2 never gave team colours, take the pack's derived team skins with `--team-skins <dir>` (`<SlotTexture>_Red|Blue|Green|Gold.png`).
+
+Add `--golem-bake` (Unreal II only) to give each character Unreal II's own animation timing and the `U2AnimRuntime` rules. It covers 27 of the 36. Kai, Neban and Tosc are skipped because no shared agent fits their bodies, and the six U2XMP classes because they have no Golem agent. Run the port without the flag for those nine. With `--ut2004` it replaces that character's old rules class in the sandbox first.

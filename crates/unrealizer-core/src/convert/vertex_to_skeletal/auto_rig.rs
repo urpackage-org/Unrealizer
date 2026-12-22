@@ -2381,8 +2381,8 @@ fn fit_cluster_full_frames(
         let w_p = vec![1.0f32; src_p.len()];
         let mut xfs = Vec::with_capacity(f_count);
         let mut rms = Vec::with_capacity(f_count);
-        for f in 0..f_count {
-            let dst_p: Vec<[f32; 3]> = idx.iter().map(|&u| welded.frames[f][u]).collect();
+        for frame in &welded.frames {
+            let dst_p: Vec<[f32; 3]> = idx.iter().map(|&u| frame[u]).collect();
             let xf = fit_rigid_horn_opt(&src_p, &dst_p, &w_p).unwrap_or((MAT3_IDENTITY, [0.0; 3]));
             let mut sse = 0.0f32;
             for (&p0, &p1) in src_p.iter().zip(&dst_p) {
@@ -3482,8 +3482,8 @@ fn build_kinematic_mst(
         let w_p = vec![1.0f32; src_p.len()];
         let mut xfs = Vec::with_capacity(f_count);
         let mut rms = Vec::with_capacity(f_count);
-        for f in 0..f_count {
-            let dst_p: Vec<[f32; 3]> = idxs.iter().map(|&u| welded.frames[f][u]).collect();
+        for frame in &welded.frames {
+            let dst_p: Vec<[f32; 3]> = idxs.iter().map(|&u| frame[u]).collect();
             let xf = fit_rigid_horn_opt(&src_p, &dst_p, &w_p).unwrap_or((MAT3_IDENTITY, [0.0; 3]));
             let mut sse = 0.0f32;
             for (&p0, &p1) in src_p.iter().zip(&dst_p) {

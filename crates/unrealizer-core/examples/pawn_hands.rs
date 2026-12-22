@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
+
 //! Debug: hands, elbows, shoulders, head of a compiled UT2004 character in
 //! pawn space (X ahead, Y right, Z up), relative to the shoulder mid-point,
 //! divided by body height x100. `pawn_hands <pkg> <mesh> [clip] [frame]`

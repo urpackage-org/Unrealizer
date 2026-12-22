@@ -266,8 +266,8 @@ fn exports_ue2_static_mesh_to_gltf() {
     let raw = gltf::export_mesh_with_scale(&mesh, "MyCube.bin", ExportScaleMode::RawUu).unwrap();
     for (doc, expected) in [(&doc, [1.905, 0.0, 1.905]), (&raw, [1.0, 0.0, 1.0])] {
         // The third vertex of the first POSITION accessor, in metres.
-        for (bytes, want) in doc.bin[24..36].chunks_exact(4).zip(expected) {
-            let got = f32::from_le_bytes(bytes.try_into().unwrap());
+        for (&bytes, want) in doc.bin[24..36].as_chunks::<4>().0.iter().zip(expected) {
+            let got = f32::from_le_bytes(bytes);
             assert!((got - want).abs() < 1e-6, "{got} != {want}");
         }
     }

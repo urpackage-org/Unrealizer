@@ -78,6 +78,14 @@ enum Command {
     Info { package: PathBuf },
     /// List package exports
     List { package: PathBuf },
+    /// Inspect Unreal II Golem scripts and agent source (use --json for all actions)
+    GolemAgent {
+        #[arg(value_name = "FILE.gem")]
+        file: PathBuf,
+        /// Extract the embedded GAL source
+        #[arg(long, value_name = "PATH.gal")]
+        source_out: Option<PathBuf>,
+    },
     /// Browse a package: structured summary + per-export metadata
     Browse {
         /// Path to any .u/.ukx/.upk/.uasset/.utx package
@@ -400,6 +408,15 @@ enum Command {
         /// Output directory where UT2004 build sources and port_report.json are written
         #[arg(short, long, default_value = "ut2004_port_out")]
         output: PathBuf,
+        /// Bake Unreal II Golem agent actions and write <Name>.bake_report.json under -o
+        #[arg(long, conflicts_with_all = ["precision", "retarget_mode", "export_glb"])]
+        golem_bake: bool,
+        /// Borrow movement and combat from a biped agent (MercFem or *AnimsAgent.gem)
+        #[arg(long, requires = "golem_bake", value_name = "AGENT")]
+        golem_donor_agent: Option<PathBuf>,
+        /// Stage U2AnimRuntime and its mesh rules (also built by --compile)
+        #[arg(long, requires = "golem_bake")]
+        golem_rules_uc: bool,
         /// Use the unified UE1-UE5 mathematical precision solver (auto-enabled for `--from ue4|ue5` or `.uasset` files)
         #[arg(long)]
         precision: bool,
@@ -578,6 +595,9 @@ fn real_main() -> anyhow::Result<()> {
         }
         Command::Info { package } => commands::info::run(&package, cli.json),
         Command::List { package } => commands::list::run(&package, cli.json),
+        Command::GolemAgent { file, source_out } => {
+            commands::golem_agent::run(&file, source_out.as_deref(), cli.json)
+        }
         Command::Browse { package, object } => {
             commands::browse::run(&package, object.as_deref(), cli.json)
         }
@@ -806,6 +826,9 @@ fn real_main() -> anyhow::Result<()> {
             anim_pkgs,
             ut2004,
             output,
+            golem_bake,
+            golem_donor_agent,
+            golem_rules_uc,
             precision,
             retarget_mode,
             export_glb,
@@ -829,6 +852,9 @@ fn real_main() -> anyhow::Result<()> {
             &anim_pkgs,
             ut2004.as_deref(),
             &output,
+            golem_bake,
+            golem_donor_agent,
+            golem_rules_uc,
             precision,
             retarget_mode.as_deref(),
             export_glb.as_deref(),

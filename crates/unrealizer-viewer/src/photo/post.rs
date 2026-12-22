@@ -180,7 +180,7 @@ impl Canvas {
             return out;
         }
         out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
-            for (x, p) in row.chunks_exact_mut(4).enumerate() {
+            for (x, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let s = self.px[y * w + x];
                 let a = s[3].clamp(0.0, 1.0);
                 let dither = hash(x as u32, y as u32, 7) - 0.5;

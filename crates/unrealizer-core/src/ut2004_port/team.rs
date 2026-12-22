@@ -241,7 +241,14 @@ pub fn resolve_team_skin(
     neutral: Option<&IrTexture>,
     search: &TextureSearch,
 ) -> Option<TeamSkin> {
-    let mut red_blue: Option<([String; 4], IrTexture, IrTexture)> = None;
+    struct PartialTeam {
+        names: [String; 4],
+        red: IrTexture,
+        blue: IrTexture,
+        green: Option<IrTexture>,
+        gold: Option<IrTexture>,
+    }
+    let mut red_blue: Option<PartialTeam> = None;
     for names in schemes(name) {
         let found: Vec<Option<IrTexture>> = names.iter().map(|n| search.find(n)).collect();
         if found.iter().all(Option::is_some) {
@@ -262,12 +269,36 @@ pub fn resolve_team_skin(
         }
         if red_blue.is_none() {
             if let (Some(r), Some(b)) = (&found[0], &found[1]) {
-                red_blue = Some((names.clone(), r.clone(), b.clone()));
+                red_blue = Some(PartialTeam {
+                    names: names.clone(),
+                    red: r.clone(),
+                    blue: b.clone(),
+                    green: found[2].clone(),
+                    gold: found[3].clone(),
+                });
             }
         }
     }
-    if let Some((names, red, blue)) = red_blue {
-        let (green, gold, report) = derive_green_gold(&red, &blue)?;
+    if let Some(PartialTeam {
+        names,
+        red,
+        blue,
+        green: src_green,
+        gold: src_gold,
+    }) = red_blue
+    {
+        let (derived_green, derived_gold, report) = derive_green_gold(&red, &blue)?;
+        let (green, green_src) = match src_green {
+            Some(g) => (g, names[2].clone()),
+            None => (
+                derived_green,
+                format!("{} (hue-rotated to green)", names[0]),
+            ),
+        };
+        let (gold, gold_src) = match src_gold {
+            Some(y) => (y, names[3].clone()),
+            None => (derived_gold, format!("{} (hue-rotated to gold)", names[0])),
+        };
         return Some(TeamSkin {
             teams: [
                 renamed(red, name, 0),
@@ -279,12 +310,7 @@ pub fn resolve_team_skin(
             report: TeamSkinReport {
                 slot_texture: name.to_string(),
                 method: TeamMethod::RedBlueHueRotate,
-                sources: [
-                    names[0].clone(),
-                    names[1].clone(),
-                    format!("{} (hue-rotated to green)", names[0]),
-                    format!("{} (hue-rotated to gold)", names[0]),
-                ],
+                sources: [names[0].clone(), names[1].clone(), green_src, gold_src],
                 region_fraction: report.0,
                 hue_rotation: Some(report.1),
             },
@@ -654,5 +680,42 @@ mod tests {
         ];
         assert!(schemes("RangerA_Body_Blue").contains(&want));
         assert!(schemes("RangerB_Body_Red").contains(&want));
+    }
+
+    #[test]
+    fn resolve_team_skin_preserves_three_of_four_source_teams() {
+        let dir = std::env::temp_dir().join(format!("unrealizer_team_3of4_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let save_png = |fname: &str, px: [u8; 4]| {
+            let mut img = image::RgbaImage::new(2, 1);
+            img.put_pixel(0, 0, image::Rgba(px));
+            img.put_pixel(1, 0, image::Rgba([120, 120, 120, 255]));
+            img.save(dir.join(fname)).unwrap();
+        };
+        save_png("MercFemMediumBody_Red.png", [220, 30, 30, 255]);
+        save_png("MercFemMediumBody_Blue.png", [30, 40, 220, 255]);
+        // Distinct sentinel gold pixel so we prove source Gold is kept verbatim.
+        save_png("MercFemMediumBody_Gold.png", [245, 210, 42, 255]);
+
+        let search = TextureSearch::new(vec![dir.clone()]);
+        let neutral = tex(vec![[120, 120, 120, 255], [120, 120, 120, 255]]);
+        let res = resolve_team_skin("MercFemMediumBody_Default", Some(&neutral), &search)
+            .expect("should resolve 3-of-4 source teams");
+        assert_eq!(res.report.method, TeamMethod::RedBlueHueRotate);
+        assert_eq!(res.report.sources[0], "MercFemMediumBody_Red");
+        assert_eq!(res.report.sources[1], "MercFemMediumBody_Blue");
+        assert!(
+            res.report.sources[2].contains("hue-rotated to green"),
+            "got {}",
+            res.report.sources[2]
+        );
+        assert_eq!(res.report.sources[3], "MercFemMediumBody_Gold");
+        assert_eq!(
+            &res.teams[3].base().unwrap().pixels[0..4],
+            &[245, 210, 42, 255]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

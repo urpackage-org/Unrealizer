@@ -161,10 +161,46 @@ fn upl_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
+/// Alpha encoding mode for an imported UT2004 texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TexAlpha {
+    Opaque,
+    Alpha,
+    Masked,
+}
+
+impl TexAlpha {
+    fn from_tex(t: &IrTexture) -> Self {
+        if t.alpha_texture {
+            Self::Alpha
+        } else if t.masked {
+            Self::Masked
+        } else {
+            Self::Opaque
+        }
+    }
+
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Alpha, _) | (_, Self::Alpha) => Self::Alpha,
+            (Self::Masked, _) | (_, Self::Masked) => Self::Masked,
+            _ => Self::Opaque,
+        }
+    }
+
+    fn dxt_flags(self) -> &'static str {
+        match self {
+            Self::Alpha => "DXT=5 ALPHA=1",
+            Self::Masked => "DXT=5 FLAGS=2",
+            Self::Opaque => "DXT=1 ALPHA=0",
+        }
+    }
+}
+
 /// One mesh slot's texture as the import script names it.
 enum SlotTexture {
     /// Written as `<Name>/Textures/<tex>.tga` and imported into the package.
-    Imported(String, Vec<u8>),
+    Imported(String, Vec<u8>, TexAlpha),
     /// A stock skin the game already has (`PlayerSkins.<tex>`).
     Stock(String),
     None,
@@ -173,7 +209,7 @@ enum SlotTexture {
 impl SlotTexture {
     fn is_face(&self) -> bool {
         match self {
-            SlotTexture::Imported(n, _) | SlotTexture::Stock(n) => {
+            SlotTexture::Imported(n, _, _) | SlotTexture::Stock(n) => {
                 let n = n.to_ascii_lowercase();
                 n.contains("head") || n.contains("face")
             }
@@ -269,14 +305,16 @@ pub fn character_files_with_team(
             if let Some(tga) = encode_tga(t) {
                 let mut n = import_name(&t.name);
                 n.truncate(61);
-                all_slots.push(SlotTexture::Imported(n, tga));
+                all_slots.push(SlotTexture::Imported(n, tga, TexAlpha::from_tex(t)));
                 continue;
             }
         }
         all_slots.push(match (named, tex) {
             (Some(n), _) if stock.player_skins.contains(&n) => SlotTexture::Stock(n),
             (_, Some(t)) => match encode_tga(t) {
-                Some(tga) => SlotTexture::Imported(import_name(&t.name), tga),
+                Some(tga) => {
+                    SlotTexture::Imported(import_name(&t.name), tga, TexAlpha::from_tex(t))
+                }
                 None => SlotTexture::None,
             },
             (Some(n), None) if !n.starts_with('<') => SlotTexture::Stock(n),
@@ -305,10 +343,15 @@ pub fn character_files_with_team(
             order.insert(1, face);
         }
     }
-    // Team-coloured slots first, in their current order.
+    // Team-coloured slots first; when more than two slots have team skins
+    // (e.g. SkaarjLight Legs/Arms/Chest), put the highest-triangle-count slots
+    // in 0 and 1 so stock BodySkin/FaceSkin cover the largest body surfaces.
     if order.iter().any(|&i| team_of(i).is_some()) {
         let (mut teamed, rest): (Vec<usize>, Vec<usize>) =
             order.iter().partition(|&&i| team_of(i).is_some());
+        if teamed.len() > 2 {
+            teamed.sort_by(|&a, &b| used[b].cmp(&used[a]));
+        }
         teamed.extend(rest);
         order = teamed;
     }
@@ -325,18 +368,25 @@ pub fn character_files_with_team(
         .collect();
     let mut taken: Vec<Option<SlotTexture>> = all_slots.into_iter().map(Some).collect();
     let slots: Vec<SlotTexture> = order.iter().map(|&o| taken[o].take().unwrap()).collect();
-    // `(final slot, base name, team TGAs)` for skins 0 and 1.
-    let mut team_tgas: Vec<(usize, String, Vec<Vec<u8>>)> = Vec::new();
-    for (pos, &o) in order.iter().enumerate().take(2) {
-        if let (Some(t), SlotTexture::Imported(base, _)) = (team_of(o), &slots[pos]) {
-            let tgas: Option<Vec<Vec<u8>>> = t.teams.iter().map(encode_tga).collect();
+    // `(final slot, base name, team (TGA, alpha))` for every team-coloured slot.
+    // Slots 0 and 1 are swapped by stock `SpeciesType.SetTeamSkin`; slots >= 2
+    // are swapped by the port's generated `*Species.ApplyExtraSkins` override.
+    type TeamTgaList = Vec<(Vec<u8>, TexAlpha)>;
+    let mut team_tgas: Vec<(usize, String, TeamTgaList)> = Vec::new();
+    for (pos, &o) in order.iter().enumerate() {
+        if let (Some(t), SlotTexture::Imported(base, _, base_alpha)) = (team_of(o), &slots[pos]) {
+            let tgas: Option<TeamTgaList> = t
+                .teams
+                .iter()
+                .map(|tt| encode_tga(tt).map(|b| (b, base_alpha.combine(TexAlpha::from_tex(tt)))))
+                .collect();
             if let Some(tgas) = tgas {
                 team_tgas.push((pos, base.clone(), tgas));
             }
         }
     }
     for (_, base, tgas) in &team_tgas {
-        for (k, tga) in tgas.iter().enumerate() {
+        for (k, (tga, _)) in tgas.iter().enumerate() {
             files.insert(
                 PathBuf::from(format!("{name}/Textures/{base}_{k}.tga")),
                 tga.clone(),
@@ -345,7 +395,7 @@ pub fn character_files_with_team(
     }
 
     for s in &slots {
-        if let SlotTexture::Imported(t, tga) = s {
+        if let SlotTexture::Imported(t, tga, _) = s {
             files.insert(
                 PathBuf::from(format!("{name}/Textures/{t}.tga")),
                 tga.clone(),
@@ -356,7 +406,7 @@ pub fn character_files_with_team(
         .iter()
         .enumerate()
         .map(|(i, s)| match s {
-            SlotTexture::Imported(n, _) | SlotTexture::Stock(n) => n.clone(),
+            SlotTexture::Imported(n, _, _) | SlotTexture::Stock(n) => n.clone(),
             SlotTexture::None => format!("material_{i}"),
         })
         .collect();
@@ -443,39 +493,29 @@ pub fn character_files_with_team(
             "#exec MESH DEFAULTANIM MESH={mesh_name} ANIM={anim_name}"
         );
     }
-    // DXT-compress like the stock skins: DXT1 when the alpha channel is
-    // unused, else DXT5.
-    // Skins the source draws alpha-blended (UE2 bAlphaTexture) keep it.
-    let glass: HashSet<String> = closure
-        .textures
-        .iter()
-        .flatten()
-        .filter(|t| t.alpha_texture)
-        .map(|t| import_name(&t.name))
-        .collect();
-    let import_line = |uc: &mut String, t: &str, tga: &[u8]| {
-        let opaque = tga[18..].as_chunks::<4>().0.iter().all(|px| px[3] == 255);
-        let dxt = if glass.contains(t) {
-            "DXT=5 ALPHA=1"
-        } else if opaque {
-            "DXT=1 ALPHA=0"
-        } else {
-            "DXT=5"
-        };
+    // DXT-compress like the stock skins: DXT5 only when the material actually
+    // uses alpha (`bAlphaTexture` or `bMasked`); opaque skins always use DXT1
+    // even if the source TGA carries an unused specular mask in alpha.
+    let import_line = |uc: &mut String, t: &str, alpha: TexAlpha| {
+        let dxt = alpha.dxt_flags();
         let _ = writeln!(
             uc,
             "#exec TEXTURE IMPORT NAME={t} FILE=Textures\\{t}.tga GROUP=Skins MIPS=ON {dxt}"
         );
     };
+    let mut imported_team_bases: HashSet<String> = HashSet::new();
     for (_, base, tgas) in &team_tgas {
-        for (k, tga) in tgas.iter().enumerate() {
-            import_line(&mut uc, &format!("{base}_{k}"), tga);
+        if !imported_team_bases.insert(base.to_ascii_lowercase()) {
+            continue;
+        }
+        for (k, (_, alpha)) in tgas.iter().enumerate() {
+            import_line(&mut uc, &format!("{base}_{k}"), *alpha);
         }
     }
     for (i, s) in slots.iter().enumerate() {
         let texture = match s {
-            SlotTexture::Imported(t, tga) => {
-                import_line(&mut uc, t, tga);
+            SlotTexture::Imported(t, _, alpha) => {
+                import_line(&mut uc, t, *alpha);
                 t.clone()
             }
             SlotTexture::Stock(t) => format!("PlayerSkins.{t}"),
@@ -495,7 +535,7 @@ pub fn character_files_with_team(
     // slots keep the defaults the import script set.
     let skin_ref = |i: usize| match slots.get(i) {
         // Imported skins sit in the `Skins` group (`GROUP=Skins` above).
-        Some(SlotTexture::Imported(t, _)) => Some(format!("{name}.Skins.{t}")),
+        Some(SlotTexture::Imported(t, _, _)) => Some(format!("{name}.Skins.{t}")),
         Some(SlotTexture::Stock(t)) => Some(format!("PlayerSkins.{t}")),
         _ => None,
     };
@@ -634,7 +674,6 @@ pub fn weapon_files(weapon: &MixedWeapon, name: &str) -> Result<HashMap<PathBuf,
                 }
                 sanitized_by_raw.insert(tex.name.clone(), candidate.clone());
                 if let Some(tga) = encode_tga(tex) {
-                    let opaque = tga[18..].as_chunks::<4>().0.iter().all(|px| px[3] == 255);
                     let pot = tex
                         .base()
                         .is_some_and(|m| m.width.is_power_of_two() && m.height.is_power_of_two());
@@ -643,13 +682,14 @@ pub fn weapon_files(weapon: &MixedWeapon, name: &str) -> Result<HashMap<PathBuf,
                         tga,
                     );
                     encoded_tex.insert(candidate.clone());
-                    let tex_flags = match (pot, tex.alpha_texture) {
+                    let tex_flags = match (pot, TexAlpha::from_tex(tex)) {
                         // Drawn alpha-blended (bAlphaTexture), like UE2 glass.
-                        (false, true) => "MIPS=OFF ALPHA=1",
-                        (false, false) => "MIPS=OFF",
-                        (true, true) => "MIPS=ON DXT=5 ALPHA=1",
-                        (true, false) if opaque => "MIPS=ON DXT=1 ALPHA=0",
-                        (true, false) => "MIPS=ON DXT=5",
+                        (false, TexAlpha::Alpha) => "MIPS=OFF ALPHA=1",
+                        (false, TexAlpha::Masked) => "MIPS=OFF FLAGS=2",
+                        (false, TexAlpha::Opaque) => "MIPS=OFF",
+                        (true, TexAlpha::Alpha) => "MIPS=ON DXT=5 ALPHA=1",
+                        (true, TexAlpha::Masked) => "MIPS=ON DXT=5 FLAGS=2",
+                        (true, TexAlpha::Opaque) => "MIPS=ON DXT=1 ALPHA=0",
                     };
                     tga_imports.push(format!(
                         "#exec TEXTURE IMPORT NAME={candidate} FILE=Textures\\{candidate}.tga GROUP=Skins {tex_flags}"
@@ -1019,7 +1059,7 @@ mod tests {
             "#exec MESH SCALE MESH=NightMercMesh X=0.44 Y=0.44 Z=0.44",
             "#exec MESH DEFAULTANIM MESH=NightMercMesh ANIM=HumanFemaleA.BipedFemaleA",
             "#exec MESHMAP SETTEXTURE MESHMAP=NightMercMesh NUM=0 TEXTURE=PlayerSkins.MercFemaleBBodyA",
-            "#exec TEXTURE IMPORT NAME=EgyptFemaleAHeadA FILE=Textures\\EgyptFemaleAHeadA.tga GROUP=Skins MIPS=ON DXT=5",
+            "#exec TEXTURE IMPORT NAME=EgyptFemaleAHeadA FILE=Textures\\EgyptFemaleAHeadA.tga GROUP=Skins MIPS=ON DXT=1 ALPHA=0",
             "#exec MESHMAP SETTEXTURE MESHMAP=NightMercMesh NUM=1 TEXTURE=EgyptFemaleAHeadA",
         ] {
             assert!(uc.contains(line), "missing `{line}` in\n{uc}");
@@ -1416,5 +1456,121 @@ mod tests {
             "{uc}"
         );
         assert!(!uc.contains("DXT=5 ALPHA=1"), "{uc}");
+    }
+
+    #[test]
+    fn weapon_files_emits_masked_flags_for_masked_textures() {
+        use std::collections::BTreeMap;
+
+        use crate::mixer::weapon::{MixedWeapon, WeaponPart};
+
+        let mut c = closure();
+        let mut pot_masked = IrTexture::new("PotMasked");
+        pot_masked
+            .push_mip(IrTextureMip::new(4, 4, vec![255; 64]).unwrap())
+            .unwrap();
+        pot_masked.masked = true;
+        let mut non_pot_masked = IrTexture::new("NonPotMasked");
+        non_pot_masked
+            .push_mip(IrTextureMip::new(3, 2, vec![255; 24]).unwrap())
+            .unwrap();
+        non_pot_masked.masked = true;
+        c.textures[1] = Some(pot_masked);
+        c.textures[2] = Some(non_pot_masked);
+
+        let weapon = MixedWeapon {
+            name: "MaskGun".into(),
+            closure: c,
+            parts: BTreeMap::from([(WeaponPart::Body, "car".into())]),
+            sockets: vec![],
+            fire_modes: vec![],
+        };
+        let files = weapon_files(&weapon, "MaskGun").unwrap();
+        let uc =
+            String::from_utf8(files[&PathBuf::from("MaskGun/Classes/MaskGun.uc")].clone()).unwrap();
+        assert!(
+            uc.contains(
+                "#exec TEXTURE IMPORT NAME=PotMasked FILE=Textures\\PotMasked.tga GROUP=Skins MIPS=ON DXT=5 FLAGS=2"
+            ),
+            "{uc}"
+        );
+        assert!(
+            uc.contains(
+                "#exec TEXTURE IMPORT NAME=NonPotMasked FILE=Textures\\NonPotMasked.tga GROUP=Skins MIPS=OFF FLAGS=2"
+            ),
+            "{uc}"
+        );
+    }
+
+    #[test]
+    fn character_files_with_team_sorts_three_slots_by_triangles_and_emits_all_team_tgas() {
+        let mut c = closure();
+        // Give all 3 slots imported textures and distinct triangle counts:
+        // slot 0 = 3 indices (Legs), slot 1 = 6 indices (Arms), slot 2 = 12 indices (Chest).
+        let mk_tex = |name: &str| {
+            let mut t = IrTexture::new(name);
+            t.push_mip(IrTextureMip::new(2, 2, vec![200; 16]).unwrap())
+                .unwrap();
+            t
+        };
+        c.character.mesh.sections = vec![
+            IrMeshSection {
+                material_index: 0,
+                first_index: 0,
+                index_count: 3,
+            },
+            IrMeshSection {
+                material_index: 1,
+                first_index: 3,
+                index_count: 6,
+            },
+            IrMeshSection {
+                material_index: 2,
+                first_index: 9,
+                index_count: 12,
+            },
+        ];
+        c.character.mesh.indices = vec![0; 21];
+        c.textures = vec![
+            Some(mk_tex("SkaarjLegs")),
+            Some(mk_tex("SkaarjArms")),
+            Some(mk_tex("SkaarjChest")),
+        ];
+        let teams: Vec<SlotTeamSkins> = (0..3)
+            .map(|slot| SlotTeamSkins {
+                slot,
+                teams: [mk_tex("t0"), mk_tex("t1"), mk_tex("t2"), mk_tex("t3")],
+                neutral: None,
+            })
+            .collect();
+        let files =
+            character_files_with_team(&c, "MultiTeam", None, &StockContent::default(), &teams)
+                .unwrap();
+        let uc = String::from_utf8(files[&PathBuf::from("MultiTeam/Classes/MultiTeam.uc")].clone())
+            .unwrap();
+        // Chest (12 tris) -> NUM=0, Arms (6 tris) -> NUM=1, Legs (3 tris) -> NUM=2.
+        assert!(
+            uc.contains("MESHMAP SETTEXTURE MESHMAP=MultiTeamMesh NUM=0 TEXTURE=SkaarjChest"),
+            "{uc}"
+        );
+        assert!(
+            uc.contains("MESHMAP SETTEXTURE MESHMAP=MultiTeamMesh NUM=1 TEXTURE=SkaarjArms"),
+            "{uc}"
+        );
+        assert!(
+            uc.contains("MESHMAP SETTEXTURE MESHMAP=MultiTeamMesh NUM=2 TEXTURE=SkaarjLegs"),
+            "{uc}"
+        );
+        // All 3 slots emit _0.._3 TGAs and import lines.
+        for base in ["SkaarjChest", "SkaarjArms", "SkaarjLegs"] {
+            for k in 0..4 {
+                let p = PathBuf::from(format!("MultiTeam/Textures/{base}_{k}.tga"));
+                assert!(files.contains_key(&p), "missing {}", p.display());
+                assert!(
+                    uc.contains(&format!("TEXTURE IMPORT NAME={base}_{k} ")),
+                    "missing import for {base}_{k} in\n{uc}"
+                );
+            }
+        }
     }
 }

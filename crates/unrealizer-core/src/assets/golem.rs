@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
 use crate::error::{ParseError, Result};
+use crate::ir::material::{PF_ALPHA_BLEND, PF_TWO_SIDED};
 use crate::ir::{
     IrAnimSequence, IrBone, IrBoneTrack, IrCharacter, IrInfluence, IrMeshMaterial, IrMeshSection,
     IrSkeletalMesh, IrSkeleton, IrVertex,
@@ -29,10 +30,10 @@ const MATERIAL_RECORD_SIZE: usize = 32;
 const MATERIAL_LEVEL_SIZE: usize = 320;
 const FRAME_INFO_SIZE: usize = 16;
 
-const PROP_INT: u16 = 1;
-const PROP_FLOAT: u16 = 2;
-const PROP_STRING: u16 = 3;
-const PROP_OBJ_REF: u16 = 4;
+pub(super) const PROP_INT: u16 = 1;
+pub(super) const PROP_FLOAT: u16 = 2;
+pub(super) const PROP_STRING: u16 = 3;
+pub(super) const PROP_OBJ_REF: u16 = 4;
 
 /// A parsed `LGEM` container borrowing the raw `.gem` bytes.
 #[derive(Debug, Clone)]
@@ -103,6 +104,9 @@ pub struct GolemMaterialSlot {
     pub texture_name: Option<String>,
     pub material_path: Option<String>,
     pub two_sided: bool,
+    /// Unreal II draws this slot blended by its texture's alpha (helmet
+    /// visors, loose hair) instead of solid.
+    pub blended: bool,
 }
 
 /// Static mesh attached to a skeleton bone node by a `GemBlueprint`
@@ -134,14 +138,14 @@ fn eof(offset: usize, needed: usize, available: usize) -> ParseError {
     }
 }
 
-fn read_u16_le(data: &[u8], off: usize) -> Result<u16> {
+pub(super) fn read_u16_le(data: &[u8], off: usize) -> Result<u16> {
     let slice = data
         .get(off..off + 2)
         .ok_or_else(|| eof(off, 2, data.len().saturating_sub(off)))?;
     Ok(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
-fn read_u32_le(data: &[u8], off: usize) -> Result<u32> {
+pub(super) fn read_u32_le(data: &[u8], off: usize) -> Result<u32> {
     let slice = data
         .get(off..off + 4)
         .ok_or_else(|| eof(off, 4, data.len().saturating_sub(off)))?;
@@ -152,7 +156,7 @@ fn read_i32_le(data: &[u8], off: usize) -> Result<i32> {
     Ok(read_u32_le(data, off)? as i32)
 }
 
-fn read_f32_le(data: &[u8], off: usize) -> Result<f32> {
+pub(super) fn read_f32_le(data: &[u8], off: usize) -> Result<f32> {
     Ok(f32::from_bits(read_u32_le(data, off)?))
 }
 
@@ -178,6 +182,27 @@ fn checked_table_span(
         .ok_or_else(|| eof(offset as usize, usize::MAX, total))?;
     let range = checked_span(offset, byte_len, total)?;
     Ok((range.start, count as usize))
+}
+
+/// Bound the expansion from repeatedly referencing a long string in a small
+/// input. Normal tables contain many references to short, shared names.
+pub(super) struct NameBudget(usize);
+
+impl NameBudget {
+    pub(super) fn new(bytes: usize) -> Self {
+        Self(bytes.saturating_mul(16))
+    }
+
+    pub(super) fn copy(&mut self, name: &str, offset: usize) -> Result<String> {
+        self.0 = self
+            .0
+            .checked_sub(name.len())
+            .ok_or_else(|| ParseError::InvalidData {
+                offset: offset as u64,
+                message: "excessive LGEM string expansion".into(),
+            })?;
+        Ok(name.to_owned())
+    }
 }
 
 impl<'a> GolemFile<'a> {
@@ -246,6 +271,7 @@ impl<'a> GolemFile<'a> {
             });
         }
 
+        let mut names = NameBudget::new(raw.len());
         let (imp_start, imp_len) =
             checked_table_span(imp_offset, imp_count, IMPORT_RECORD_SIZE, raw.len())?;
         let mut imports = Vec::with_capacity(imp_len);
@@ -254,8 +280,8 @@ impl<'a> GolemFile<'a> {
             let name_idx = read_u32_le(raw, base)?;
             let class_idx = read_u32_le(raw, base + 4)?;
             imports.push(GolemImport {
-                name: str_from(&strings, name_idx).to_string(),
-                class_name: str_from(&strings, class_idx).to_string(),
+                name: names.copy(str_from(&strings, name_idx), base)?,
+                class_name: names.copy(str_from(&strings, class_idx), base + 4)?,
             });
         }
 
@@ -281,8 +307,8 @@ impl<'a> GolemFile<'a> {
 
             objects.push(GolemObject {
                 index: i,
-                name: str_from(&strings, name_idx).to_string(),
-                class_name: str_from(&strings, class_idx).to_string(),
+                name: names.copy(str_from(&strings, name_idx), base)?,
+                class_name: names.copy(str_from(&strings, class_idx), base + 4)?,
                 flags: [flag0, flag1],
                 data_range,
                 val_range,
@@ -379,6 +405,17 @@ impl<'a> GolemFile<'a> {
             GolemRef::Object(i) => self.objects.get(i),
             _ => None,
         }
+    }
+
+    /// The skeleton this file carries, bind pose included: the named one, or
+    /// the first.
+    pub fn hierarchy(&self, name: Option<&str>) -> Result<Option<IrSkeleton>> {
+        self.objects
+            .iter()
+            .filter(|o| o.class_name == "GemBoneHierarchy")
+            .find(|o| name.is_none_or(|n| o.name.eq_ignore_ascii_case(n)))
+            .map(|o| Ok(read_bone_hierarchy(self, o)?.0))
+            .transpose()
     }
 
     /// Names of imported objects with `class_name` (e.g. `"GemScripts"`).
@@ -558,6 +595,7 @@ pub fn read_golem_character(
             texture_name: None,
             material_path: bp_material_paths.get(idx).map(|s| (*s).to_string()),
             two_sided: false,
+            blended: false,
         });
     }
 
@@ -596,7 +634,8 @@ pub fn read_golem_character(
         .iter()
         .enumerate()
         .map(|(i, s)| IrMeshMaterial {
-            poly_flags: if s.two_sided { 0x0100 } else { 0 },
+            poly_flags: if s.two_sided { PF_TWO_SIDED } else { 0 }
+                | if s.blended { PF_ALPHA_BLEND } else { 0 },
             texture_ref: 0,
             skin_index: i as i32,
         })
@@ -1243,8 +1282,16 @@ fn read_materials(
         let slot_name = file.str_at(name_idx).to_string();
         let two_sided = slot_name.to_ascii_lowercase().contains("twosided");
 
+        let mut blended = false;
         let texture_name = if lvl_count > 0 && lvl_start < lc {
             let lvl_base = levels_off + lvl_start * MATERIAL_LEVEL_SIZE;
+            // Word 0 bit 2 = transparent. Word 1: low half the blend (1 none,
+            // 2 and 8 by alpha), top bit set on every alpha-blended slot
+            // (Isaak's lens, an environment glass, lacks it).
+            let mode = read_u32_le(data, lvl_base + 4)?;
+            blended = read_u32_le(data, lvl_base)? & 4 != 0
+                && mode & 0x8000_0000 != 0
+                && matches!(mode & 0xffff, 2 | 8);
             let tex_idx = read_u32_le(data, lvl_base + 17 * 4)?;
             let candidate = file.str_at(tex_idx);
             if candidate.is_empty() || candidate == "0" {
@@ -1267,6 +1314,7 @@ fn read_materials(
             texture_name,
             material_path,
             two_sided,
+            blended,
         });
     }
     Ok(slots)
@@ -1963,6 +2011,10 @@ mod tests {
         mats[8..12].copy_from_slice(&0x0100u32.to_le_bytes());
         mats[MATERIAL_RECORD_SIZE + 17 * 4..MATERIAL_RECORD_SIZE + 18 * 4]
             .copy_from_slice(&tex_name_idx.to_le_bytes());
+        // The level MercFemMediumHair's `Visor` slot has: transparent, by alpha.
+        mats[MATERIAL_RECORD_SIZE..MATERIAL_RECORD_SIZE + 4].copy_from_slice(&4u32.to_le_bytes());
+        mats[MATERIAL_RECORD_SIZE + 4..MATERIAL_RECORD_SIZE + 8]
+            .copy_from_slice(&0x8008_0002u32.to_le_bytes());
         let mats_ref = b.add_obj(
             "TestMats",
             "GemMaterials",
@@ -2035,6 +2087,8 @@ mod tests {
         assert_eq!(data.character.mesh.vertices.len(), 3);
         assert_eq!(data.character.mesh.indices.len(), 3);
         assert_eq!(data.character.skeleton.bone_count(), 2);
+        assert!(data.material_slots[0].blended);
+        assert_eq!(data.character.mesh.materials[0].poly_flags, PF_ALPHA_BLEND);
         assert_eq!(data.character.animations.len(), 1);
         assert_eq!(data.character.animations[0].tracks.len(), 1);
         assert_eq!(

@@ -832,7 +832,7 @@ impl AnimPlayer {
                 .and_then(|i| skin.animations.get(i))
                 .map_or("Default stance", |a| a.name.as_str());
             let mut pick = None;
-            egui::ComboBox::from_id_salt("anim_pick")
+            let combo = egui::ComboBox::from_id_salt("anim_pick")
                 .selected_text(format!("🏃 {label}"))
                 .width(170.0)
                 .height(360.0)
@@ -853,6 +853,7 @@ impl AnimPlayer {
                         }
                     }
                 });
+            crate::viewport::name_combo(&combo.response, "Animation");
             if let Some(i) = pick {
                 self.play(i);
             }
@@ -881,7 +882,7 @@ impl AnimPlayer {
             }
             ui.toggle_value(&mut self.looping, "🔁")
                 .on_hover_text("Loop");
-            egui::ComboBox::from_id_salt("anim_speed")
+            let combo = egui::ComboBox::from_id_salt("anim_speed")
                 .selected_text(format!("{}×", self.speed))
                 .width(56.0)
                 .show_ui(ui, |ui| {
@@ -889,6 +890,7 @@ impl AnimPlayer {
                         ui.selectable_value(&mut self.speed, s, format!("{s}×"));
                     }
                 });
+            crate::viewport::name_combo(&combo.response, "Playback speed");
             if let Some(anim) = self.current.and_then(|i| skin.animations.get(i)) {
                 let fps = if anim.frame_count > 0 {
                     anim.frame_count as f32 / anim.duration

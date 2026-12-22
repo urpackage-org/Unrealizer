@@ -1567,12 +1567,18 @@ fn build(mesh: &mut IrSkeletalMesh, lod: Lod, materials: Vec<i32>, uncooked: boo
         let end = (s.base_vertex as usize)
             .saturating_add(s.vertices as usize)
             .min(n);
-        for vi in s.base_vertex as usize..end {
+        for (vi, vert) in mesh
+            .vertices
+            .iter_mut()
+            .enumerate()
+            .take(end)
+            .skip(s.base_vertex as usize)
+        {
             let Some(w) = lod.weights.get(vi) else {
                 continue;
             };
             let total: f32 = w.iter().map(|x| x.1).sum();
-            mesh.vertices[vi].influences = w
+            vert.influences = w
                 .iter()
                 .filter_map(|&(local, wt)| {
                     let bone = *s.bone_map.get(local as usize)? as usize;

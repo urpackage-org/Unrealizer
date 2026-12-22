@@ -420,8 +420,8 @@ pub(crate) fn transfer_oracle_correspondence(
             let mut sum = [0.0f32; 3];
             let start_f = if welded.frame_count() > 1 { 1 } else { 0 };
             let cnt = (welded.frame_count() - start_f).max(1) as f32;
-            for f in start_f..welded.frame_count() {
-                let p = welded.frames[f][vi];
+            for frame in welded.frames.iter().skip(start_f) {
+                let p = frame[vi];
                 sum[0] += p[0];
                 sum[1] += p[1];
                 sum[2] += p[2];

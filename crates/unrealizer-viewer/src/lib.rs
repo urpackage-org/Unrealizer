@@ -33,6 +33,7 @@ pub mod mapbuilder;
 pub mod material_picker;
 pub mod movie;
 pub mod photo;
+pub mod port_panel;
 pub mod prefs;
 pub mod presets;
 pub mod print_panel;

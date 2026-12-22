@@ -25,6 +25,7 @@ use crate::loaders::{self, LoadedAsset, PackageEntry, ViewAudio, ViewText, ViewT
 use crate::mapbuilder::{MapBuilder, MapEvent};
 use crate::material_picker::{MaterialPicker, MaterialPickerEvent};
 use crate::photo::panel::{PhotoEvent, PhotoPanel};
+use crate::port_panel::PortPanel;
 use crate::prefs::ViewerPrefs;
 use crate::print_panel::{PrintAction, PrintPanel};
 use crate::scene::{Scene, Surface, ViewImage, ViewMaterial, ViewMesh};
@@ -117,6 +118,7 @@ enum RightTab {
     Photo,
     Movie,
     Weapons,
+    Port,
 }
 
 type LoadResult = (LoadRequest, anyhow::Result<LoadedAsset>, f32);
@@ -485,6 +487,7 @@ pub struct ViewerApp {
     pub photo: PhotoPanel,
     pub movie: crate::movie::panel::MoviePanel,
     pub weapon_builder: WeaponBuilder,
+    pub port_panel: PortPanel,
     right_tab: RightTab,
     tree: ContentTree,
     selected: Option<LoadRequest>,
@@ -596,6 +599,7 @@ impl ViewerApp {
             photo: PhotoPanel::default(),
             movie: crate::movie::panel::MoviePanel::default(),
             weapon_builder: WeaponBuilder::default(),
+            port_panel: PortPanel::default(),
             right_tab: RightTab::Details,
             tree: ContentTree::new(folder),
             selected: None,
@@ -1263,7 +1267,7 @@ impl ViewerApp {
             BuilderEvent::Info(m) => Some(m.clone()),
             _ => None,
         });
-        self.handle_builder_events(events);
+        self.handle_builder_events(None, events);
         match err {
             Some(e) => Err(e),
             None => Ok(ok_msg.unwrap_or_else(|| format!("Opened {}", file_name(path)))),
@@ -1289,7 +1293,7 @@ impl ViewerApp {
                         Ok(note) => BuilderEvent::Info(note),
                         Err(e) => BuilderEvent::Error(format!("Character Builder: {e:#}")),
                     };
-                    self.handle_builder_events(vec![event]);
+                    self.handle_builder_events(Some(ctx), vec![event]);
                 }
             }
             OpenWith::WeaponBuilder => {
@@ -1302,7 +1306,7 @@ impl ViewerApp {
                         Ok(note) => BuilderEvent::Info(note),
                         Err(e) => BuilderEvent::Error(format!("Weapon Builder: {e:#}")),
                     };
-                    self.handle_builder_events(vec![event]);
+                    self.handle_builder_events(Some(ctx), vec![event]);
                 }
             }
             OpenWith::MapBuilder => {
@@ -2497,6 +2501,12 @@ impl ViewerApp {
                                 "Movie Mode",
                                 "Movie Mode — play Matinee scenes, build camera shots, export a video",
                             ),
+                            (
+                                RightTab::Port,
+                                "Port",
+                                "Port to UT2004",
+                                "Port to UT2004 — calibrate, verify, and stage a character for UT2004",
+                            ),
                         ];
                         for (tab, short_label, access_name, tip) in tabs {
                             let r = ui
@@ -2534,6 +2544,7 @@ impl ViewerApp {
                                 RightTab::Photo => self.photo_body(ui),
                                 RightTab::Movie => self.movie_body(ui),
                                 RightTab::Weapons => self.weapon_builder_body(ui),
+                                RightTab::Port => self.port_body(ui),
                             });
                     });
             });
@@ -2548,7 +2559,7 @@ impl ViewerApp {
             ui,
             selection.as_ref().map(|(p, o)| (p.as_path(), o.as_ref())),
         );
-        self.handle_builder_events(events);
+        self.handle_builder_events(Some(ui.ctx()), events);
     }
 
     fn weapon_builder_body(&mut self, ui: &mut egui::Ui) {
@@ -2560,10 +2571,22 @@ impl ViewerApp {
             ui,
             selection.as_ref().map(|(p, o)| (p.as_path(), o.as_ref())),
         );
-        self.handle_builder_events(events);
+        self.handle_builder_events(Some(ui.ctx()), events);
     }
 
-    fn handle_builder_events(&mut self, events: Vec<BuilderEvent>) {
+    fn port_body(&mut self, ui: &mut egui::Ui) {
+        let selection = self
+            .selected
+            .as_ref()
+            .map(|s| (s.path.clone(), s.object.clone()));
+        let events = self.port_panel.ui(
+            ui,
+            selection.as_ref().map(|(p, o)| (p.as_path(), o.as_ref())),
+        );
+        self.handle_builder_events(Some(ui.ctx()), events);
+    }
+
+    fn handle_builder_events(&mut self, ctx: Option<&egui::Context>, events: Vec<BuilderEvent>) {
         for event in events {
             match event {
                 BuilderEvent::Show { mesh, keep_camera } => {
@@ -2584,6 +2607,16 @@ impl ViewerApp {
                     self.reset_material_state_from_scene();
                 }
                 BuilderEvent::Info(text) => self.log(LogLevel::Ok, text),
+                BuilderEvent::OpenFile(path) => {
+                    if let Some(ctx) = ctx {
+                        self.request_load(ctx, path, None);
+                    } else {
+                        self.log(
+                            LogLevel::Warn,
+                            format!("Cannot open {} without UI context", path.display()),
+                        );
+                    }
+                }
                 BuilderEvent::Saved(saved) => self.log_saved(saved),
                 BuilderEvent::Error(text) => self.log(LogLevel::Error, text),
             }

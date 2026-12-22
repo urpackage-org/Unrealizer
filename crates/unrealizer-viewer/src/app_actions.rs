@@ -79,6 +79,7 @@ impl ViewerApp {
             | Action::MapBuilder
             | Action::PhotoMode
             | Action::WeaponBuilder
+            | Action::PortToUt2004
             | Action::FindInBrowser
             | Action::ToggleGrid
             | Action::ToggleSkeleton
@@ -157,6 +158,7 @@ impl ViewerApp {
             Action::MapBuilder => self.open_right_tab(RightTab::Map),
             Action::PhotoMode => self.open_right_tab(RightTab::Photo),
             Action::WeaponBuilder => self.open_right_tab(RightTab::Weapons),
+            Action::PortToUt2004 => self.open_right_tab(RightTab::Port),
             Action::FindInBrowser => {
                 self.workspace = Workspace::Viewer;
                 ctx.memory_mut(|m| m.request_focus(egui::Id::unique(SEARCH_ID)));
@@ -194,7 +196,7 @@ impl ViewerApp {
                     }
                     _ => {}
                 }
-                self.handle_builder_events(events);
+                self.handle_builder_events(Some(ctx), events);
             }
             Action::FrameAsset => self.viewport.frame_scene(&self.scene),
             Action::ResetCamera => {

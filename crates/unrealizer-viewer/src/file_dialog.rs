@@ -297,13 +297,36 @@ fn owned_filters(filters: &[(&str, &[&str])]) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
+/// Normalize a dialog start directory to an existing absolute path without a
+/// Windows verbatim (`\\?\`) prefix, because both XDG Desktop Portal on Linux
+/// and `SHCreateItemFromParsingName` on Windows reject relative paths.
+pub(crate) fn normalize_dialog_dir(dir: &Path) -> Option<PathBuf> {
+    let abs = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(dir)
+    };
+    if !abs.is_dir() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        if let Some(s) = abs.to_str() {
+            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                return Some(PathBuf::from(stripped));
+            }
+        }
+    }
+    Some(abs)
+}
+
 fn build_dialog(
     title: String,
     start_dir: Option<PathBuf>,
     filters: Vec<(String, Vec<String>)>,
 ) -> rfd::FileDialog {
     let mut dlg = rfd::FileDialog::new().set_title(title);
-    if let Some(dir) = start_dir.filter(|d| d.is_dir()) {
+    if let Some(dir) = start_dir.and_then(|d| normalize_dialog_dir(&d)) {
         dlg = dlg.set_directory(dir);
     }
     for (name, exts) in &filters {

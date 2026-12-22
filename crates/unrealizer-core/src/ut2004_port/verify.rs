@@ -1150,6 +1150,24 @@ pub fn verify_package_against_install(
     ut2004_root: &Path,
     extra_search_dirs: &[PathBuf],
 ) -> Result<PortVerifyReport> {
+    verify_package_against_install_with_thresholds(
+        pkg_path,
+        mesh_name,
+        anim_override,
+        ut2004_root,
+        extra_search_dirs,
+        &VerifyThresholds::default(),
+    )
+}
+
+pub fn verify_package_against_install_with_thresholds(
+    pkg_path: &Path,
+    mesh_name: Option<&str>,
+    anim_override: Option<&str>,
+    ut2004_root: &Path,
+    extra_search_dirs: &[PathBuf],
+    thresholds: &VerifyThresholds,
+) -> Result<PortVerifyReport> {
     let (character, pkg_bytes, search_dirs) = load_compiled_character(
         pkg_path,
         mesh_name,
@@ -1171,7 +1189,7 @@ pub fn verify_package_against_install(
         &stock_label,
         &stock_rig,
         &stock_char.animations,
-        &VerifyThresholds::default(),
+        thresholds,
     );
 
     // Binary FMeshMaterial routing check.

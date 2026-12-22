@@ -61,6 +61,7 @@ pub use upl::{audit_upl, parse_upl, PlayerRecord, UplAudit};
 pub use ut99::{load_ut99_source, load_ut99_source_with, skin_vertex_mesh_to_skeleton};
 pub use verify::{
     check_retail_3369_imports, compare_compiled_to_ir, verify_character_against_stock,
-    verify_package_against_install, verify_skeletal_mesh_materials, CheckItem, CheckStatus,
-    ImportAudit, MaterialRoutingAudit, PortVerifyReport, VerifyThresholds,
+    verify_package_against_install, verify_package_against_install_with_thresholds,
+    verify_skeletal_mesh_materials, CheckItem, CheckStatus, ImportAudit, MaterialRoutingAudit,
+    PortVerifyReport, VerifyThresholds,
 };

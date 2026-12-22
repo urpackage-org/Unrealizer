@@ -1147,10 +1147,11 @@ mod tests {
             ),
         ] {
             let path = PathBuf::from(format!("MarineMedium/Models/MarineMedium.{ext}"));
-            assert_eq!(
-                format!("{:x}", Sha256::digest(&output.files[&path])),
-                expected
-            );
+            let digest: String = Sha256::digest(&output.files[&path])
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            assert_eq!(digest, expected);
         }
     }
 

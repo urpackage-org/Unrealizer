@@ -61,9 +61,28 @@ pub enum BuilderEvent {
         keep_camera: bool,
     },
     Info(String),
+    /// Open a file through `ViewerApp::request_load` (background load + unsaved-edit guard).
+    OpenFile(PathBuf),
     /// A file was written: the log links to it and says what to do next.
     Saved(crate::saved::Saved),
     Error(String),
+}
+
+/// Process-wide per-install lock so concurrent builders and porting jobs never
+/// interleave writes or `ucc make` runs against the same UT2004 folder.
+pub(crate) fn lock_ut2004_install(root: &Path) -> std::sync::MutexGuard<'static, ()> {
+    use std::sync::{Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> = OnceLock::new();
+    let key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let lock = {
+        let mut map = LOCKS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *map.entry(key)
+            .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
+    };
+    lock.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub(crate) enum RecipeBarAction {
@@ -1364,6 +1383,7 @@ pub(crate) fn install_panel_ui(
                         let pkg_bg = pkg.clone();
                         let (tx, rx) = mpsc::channel();
                         std::thread::spawn(move || {
+                            let _guard = lock_ut2004_install(&inst_bg.root);
                             let res = ut2004::compile_package(&inst_bg, &pkg_bg)
                                 .map_err(|e| format!("{e:#}"));
                             let _ = tx.send(res);

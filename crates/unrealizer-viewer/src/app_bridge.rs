@@ -683,9 +683,10 @@ impl ViewerApp {
                 "map_builder" | "map" => Some(Action::MapBuilder),
                 "photo_mode" | "photo" => Some(Action::PhotoMode),
                 "weapon_builder" | "weapons" => Some(Action::WeaponBuilder),
+                "port" | "port_ut2004" | "port_to_ut2004" => Some(Action::PortToUt2004),
                 other => {
                     return BridgeResponse::err(format!(
-                        "unknown tab `{other}`; expected details, character_builder, map_builder, photo_mode, or weapon_builder"
+                        "unknown tab `{other}`; expected details, character_builder, map_builder, photo_mode, weapon_builder, or port_to_ut2004"
                     ));
                 }
             },
@@ -1188,6 +1189,7 @@ impl ViewerApp {
             RightTab::Photo => "photo_mode",
             RightTab::Movie => "movie_mode",
             RightTab::Weapons => "weapon_builder",
+            RightTab::Port => "port_to_ut2004",
         }
         .to_string();
         let recent_logs = self

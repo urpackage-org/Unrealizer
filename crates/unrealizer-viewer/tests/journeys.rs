@@ -761,3 +761,55 @@ fn view_menu_submenus_stay_inside_window_at_high_ui_scale() {
     // Restore defaults cleanly so shared journeys profile isn't mutated.
     h.state_mut().set_ui_scale_auto(&ctx);
 }
+
+#[test]
+fn port_panel_names_every_widget_and_validates_inputs() {
+    let mut h = start_app(None, true);
+    h.get_by_label("Port to UT2004").click();
+    settle(&mut h);
+    assert!(h
+        .query_by_role_and_label(Role::ComboBox, "Pipeline mode")
+        .is_some());
+
+    // Toggle pipeline modes through AccessKit so Precision-only controls are checked too.
+    h.get_by_role_and_label(Role::ComboBox, "Pipeline mode")
+        .click();
+    settle(&mut h);
+    h.get_by_label("Precision (UE1–UE5)").click();
+    settle(&mut h);
+    assert!(h
+        .query_by_role_and_label(Role::ComboBox, "Retarget mode")
+        .is_some());
+    assert!(h
+        .query_by_role_and_label(Role::TextInput, "UT2004 install folder")
+        .is_some());
+
+    h.get_by_role_and_label(Role::ComboBox, "Retarget mode")
+        .click();
+    settle(&mut h);
+    h.get_by_label("Rebind to target (B1)").click();
+    settle(&mut h);
+
+    h.get_by_role_and_label(Role::ComboBox, "Pipeline mode")
+        .click();
+    settle(&mut h);
+    h.get_by_label("Unreal II Golem Bake (.gem)").click();
+    settle(&mut h);
+
+    // Toggle checkboxes.
+    h.get_by_label("Align weapon grip to UT2004 stock").click();
+    h.get_by_label("Fix foot slide & footsteps").click();
+    h.get_by_label("Generate seated vehicle animation").click();
+    h.get_by_label("Also export preview .glb").click();
+    h.get_by_label("Compile with ucc make").click();
+    settle(&mut h);
+    assert!(h
+        .query_by_role_and_label(Role::TextInput, "UT2004 install folder")
+        .is_some());
+
+    // Clicking the Port action button with empty source shows an inline validation error.
+    h.get_by_role_and_label(Role::Button, "Run UT2004 port")
+        .click();
+    settle(&mut h);
+    assert!(shows(&h, "Choose a source character file first."));
+}

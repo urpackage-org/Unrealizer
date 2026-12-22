@@ -2,6 +2,20 @@
 
 Every Unrealizer release, newest first, from its release notes. Downloads are on [Releases](https://github.com/urpackage-org/Unrealizer/releases).
 
+## v0.3.34 (2026-12-22)
+
+Unrealizer v0.3.34 brings UT2004 character porting into the 3D viewer, fixes native file picker start folders on Windows and Linux, and updates core dependencies.
+
+What changed:
+- **Viewer Character Porting tab (`Port to UT2004`)**: pick any UE1–UE5 character source, choose Auto, Precision (UE1–UE5), or Unreal II Golem Bake (`.gem`), run porting on a background thread with a live PASS/WARN/FAIL/SKIP report card, open the staged folder, or preview the exported `.glb` directly in the viewport. Includes preflight overwrite/collision guards, symlink-safe atomic staging, and a shared UT2004 install compile lock.
+- **Native OS file picker fix**: dialog start folders now normalize to full absolute paths (without Windows `\\?\` verbatim prefixes) so both Windows Explorer and Linux XDG Desktop Portal open in the right directory when launched with relative paths.
+- **Dependency updates**: upgraded `thiserror` to `2` and `sha2` to `0.11`.
+
+## v0.3.33 (2026-12-21)
+
+- Merged Unreal II Golem bake (`--golem-bake`), `U2AnimRuntime`, DXT1/DXT5 `TexAlpha` compression, safe animation pruning, and `TexAlpha` masked `FLAGS=2` for UT2004 weapons.
+- Enforced Clippy `-D warnings`, SPDX headers, Photo Mode + Builder AccessKit accessibility labels, LZX fast-path unit tests, and Linux CI Vulkan golden render verification.
+
 ## v0.3.32 (2026-12-16)
 
 Unrealizer v0.3.32 brings UE1-UE5 animation export and rig math to 1:1 parity, and exports characters at real-world scale by default.

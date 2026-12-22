@@ -47,6 +47,10 @@ use super::verify::{
 pub struct PortOptions {
     /// Target character / package name (sanitized to valid UE2 identifier).
     pub name: String,
+    /// Optional movement/combat donor for the Golem bake.
+    pub golem_donor_agent: Option<PathBuf>,
+    /// Stage U2AnimRuntime with a rules subclass for the exported mesh.
+    pub golem_rules_uc: bool,
     /// Optional UT2004 install root for live stock baseline measurement and
     /// stock `.upl` name-collision checks.
     pub ut2004_root: Option<PathBuf>,
@@ -94,6 +98,8 @@ impl PortOptions {
     pub fn new(name: impl Into<String>) -> Self {
         PortOptions {
             name: name.into(),
+            golem_donor_agent: None,
+            golem_rules_uc: false,
             ut2004_root: None,
             target_height_override: None,
             target_floor_override: None,
@@ -428,8 +434,13 @@ const GROUNDED_CLIPS: &[&str] = &[
 
 /// Run the full mathematical calibration, UT2004 file staging, and pre-compile
 /// proof verification on a normalized [`PortSourceBundle`].
-pub fn port_bundle_to_ut2004(
+pub fn port_bundle_to_ut2004(bundle: PortSourceBundle, opts: &PortOptions) -> Result<PortOutput> {
+    stage(bundle, None, opts)
+}
+
+pub(super) fn stage(
     mut bundle: PortSourceBundle,
+    mut bake: Option<&mut super::golem_bake::BakeReport>,
     opts: &PortOptions,
 ) -> Result<PortOutput> {
     let package_name = sanitize_name(&opts.name);
@@ -475,10 +486,12 @@ pub fn port_bundle_to_ut2004(
     // (e.g. UT99 vertex meshes auto-rigged onto a stock UT2004 Biped), the stock
     // animation package is immutable on disk — skip mutating animations in memory
     // so pre-compile verification reflects the true in-game stock animations.
-    let uses_stock_anim_link = bundle.stock_anim_link.is_some();
+    // Baked Golem clips are also final. Only package placement and missing
+    // stock slots may change, never the source motion or attachment bones.
+    let calibrate_motion = bundle.stock_anim_link.is_none() && bake.is_none();
 
     // 2. Enforce quaternion unit length & eliminate antipodal sign flips.
-    let quat_audit = if !uses_stock_anim_link
+    let quat_audit = if calibrate_motion
         && opts.fix_quat_continuity
         && !bundle.closure.character.animations.is_empty()
     {
@@ -501,7 +514,7 @@ pub fn port_bundle_to_ut2004(
 
     // 2b. Auto-align horizontal facing yaw in 90-degree increments against the
     // stock UT2004 archetype so characters from any engine face +X forward.
-    if !uses_stock_anim_link {
+    if calibrate_motion {
         if let Some((_, ref stock_ch)) = stock_match {
             let subj_rig = Rig::new(&bundle.closure.character.mesh);
             let stock_rig = Rig::new(&stock_ch.mesh);
@@ -647,7 +660,7 @@ pub fn port_bundle_to_ut2004(
         .legacy_placement
         .map(|p| p.rotation)
         .unwrap_or([0, 0, 0]);
-    let scale_floor = solve_scale_and_floor(
+    let mut scale_floor = solve_scale_and_floor(
         &bundle.closure.character.mesh,
         idle_idx.and_then(|i| bundle.closure.character.animations.get(i)),
         target_h,
@@ -656,10 +669,19 @@ pub fn port_bundle_to_ut2004(
     )?;
     bundle.closure.character.mesh.legacy_placement = Some(scale_floor.placement());
 
+    if let Some(report) = &mut bake {
+        if let Some((_, stock)) = &stock_match {
+            report.match_mesh_scale(&mut bundle.closure.character, stock, &mut scale_floor);
+            report.fill_missing(&mut bundle.closure.character, stock)?;
+        } else {
+            notes.push("No UT2004 baseline available for missing Golem slots".into());
+        }
+    }
+
     // 4. Floor grounded locomotion/idle sequences so feet never float or sink.
     let mut grounded_clips_shifted = 0usize;
     let mut max_clip_floor_shift_uu = 0.0f32;
-    if !uses_stock_anim_link
+    if calibrate_motion
         && opts.floor_grounded_clips
         && !bundle.closure.character.animations.is_empty()
     {
@@ -681,7 +703,7 @@ pub fn port_bundle_to_ut2004(
 
     // 5. Align Bone_weapon basis on Biped-family rigs against stock reference.
     let mut weapon_basis = None;
-    if !uses_stock_anim_link && opts.align_weapon_basis {
+    if calibrate_motion && opts.align_weapon_basis {
         if let Some((_, ref stock_ch)) = stock_match {
             let subj_rig = Rig::new(&bundle.closure.character.mesh);
             let stock_rig = Rig::new(&stock_ch.mesh);
@@ -720,7 +742,7 @@ pub fn port_bundle_to_ut2004(
 
     // 5b. Smooth noisy upper-body mocap tracks (enabled automatically for
     // Unreal II Golem sets or explicitly via `opts.smooth_upper_body`).
-    if !uses_stock_anim_link
+    if calibrate_motion
         // Not automatic for Unreal II any more: the Blender audit showed the
         // smoothing softened every Unreal II clip (arms up to 37 degrees off
         // the original); without it all clips match Unreal II exactly.
@@ -751,8 +773,8 @@ pub fn port_bundle_to_ut2004(
     let mut unfit: Vec<(String, String)> = Vec::new();
     // Movement loops that ended up being stock's clip on this skeleton.
     let mut stock_loops: Vec<String> = Vec::new();
-    let replace_unfit = !uses_stock_anim_link
-        && matches!(bundle.game, SourceGame::Unreal2 | SourceGame::Ue2Generic);
+    let replace_unfit =
+        calibrate_motion && matches!(bundle.game, SourceGame::Unreal2 | SourceGame::Ue2Generic);
     // Unreal II keeps every one of its own clips (owner 2026-12-12: "original
     // from unreal 2 for this pack", tweak later): the fit tests below still
     // turn stances and strafing chests round, but nothing gives way to stock.
@@ -796,7 +818,7 @@ pub fn port_bundle_to_ut2004(
 
     // 5c. Match locomotion gait rates to UT2004 pawn speeds (440 run / 176 walk)
     // and populate real footstep notifies on locomotion cycles.
-    if !uses_stock_anim_link
+    if calibrate_motion
         && !bundle.closure.character.animations.is_empty()
         && (opts.match_gait_rate || opts.detect_footsteps)
     {
@@ -843,7 +865,7 @@ pub fn port_bundle_to_ut2004(
 
     // 5c2. Fill missing stock core slots (turns, aim/burst, wall dodges, double
     // jumps, weapon switch, hit reactions) from the character's own clips.
-    if !uses_stock_anim_link {
+    if calibrate_motion {
         let added = fill_core_slots(&mut bundle.closure.character, false);
         if !added.is_empty() {
             notes.push(format!(
@@ -862,7 +884,7 @@ pub fn port_bundle_to_ut2004(
 
     // 5c3. Moves the source game has no clip for at all (UC2 has no swimming):
     // stock UT2004's clip moved onto the character's skeleton, pose for pose.
-    if !uses_stock_anim_link {
+    if calibrate_motion {
         if let Some((_, ref stock_ch)) = stock_match {
             let find = |anims: &[crate::ir::IrAnimSequence], n: &str| {
                 anims
@@ -1215,9 +1237,13 @@ pub fn port_bundle_to_ut2004(
         }
     }
 
+    // No Unreal II agent drives, so a Golem bake needs the seat too.
+    let seat_like_stock =
+        (calibrate_motion || bake.is_some()) && opts.synthesize_vehicle_seat && !own_shape_seat;
+
     // 5d. Synthesize two-bone IK seated Vehicle_Driving pose from stock UT2004
     // when missing or when an unseated placeholder fails the vehicle check.
-    if !uses_stock_anim_link && opts.synthesize_vehicle_seat && !own_shape_seat {
+    if seat_like_stock {
         if let Some((_, ref stock_ch)) = stock_match {
             if let Some(stock_veh) = stock_ch
                 .animations
@@ -1283,7 +1309,7 @@ pub fn port_bundle_to_ut2004(
 
     // 5d1. Seat pose: hands, knees and feet of Vehicle_Driving land where
     // stock's are (pelvis-relative, scaled by Idle_Rest height), frame by frame.
-    if !uses_stock_anim_link && opts.synthesize_vehicle_seat && !own_shape_seat {
+    if seat_like_stock {
         if let Some((_, ref stock_ch)) = stock_match {
             if let Some(stock_seq) = stock_ch
                 .animations
@@ -1296,7 +1322,12 @@ pub fn port_bundle_to_ut2004(
                 let idle_h = |rig: &Rig<'_>, anims: &[crate::ir::IrAnimSequence]| {
                     let idle = anims
                         .iter()
-                        .find(|a| a.name.eq_ignore_ascii_case("Idle_Rest"));
+                        .find(|a| a.name.eq_ignore_ascii_case("Idle_Rifle"))
+                        .or_else(|| {
+                            anims
+                                .iter()
+                                .find(|a| a.name.eq_ignore_ascii_case("Idle_Rest"))
+                        });
                     let pts = rig.skin_pawn(&rig.globals_at(idle, 0.0), 1);
                     let (lo, hi) = bounds(&pts);
                     (hi[2] - lo[2]).max(1.0)
@@ -1326,7 +1357,7 @@ pub fn port_bundle_to_ut2004(
 
     // 5d2. Seat height: whatever its source, Vehicle_Driving puts the pelvis at
     // stock's seated height above the floor so the driver sits on the seat.
-    if !uses_stock_anim_link && opts.synthesize_vehicle_seat && !own_shape_seat {
+    if seat_like_stock {
         if let Some((_, ref stock_ch)) = stock_match {
             if let Some(stock_seq) = stock_ch
                 .animations
@@ -1384,7 +1415,7 @@ pub fn port_bundle_to_ut2004(
     // 5e. Weapon-hold clips: put both hands where stock holds them, frame by
     // frame (gun hand from the pelvis, support hand from the gun hand, scaled
     // by body height), keeping the rest of the body's motion.
-    if !uses_stock_anim_link && opts.align_weapon_hold {
+    if calibrate_motion && opts.align_weapon_hold {
         if let Some((_, ref stock_ch)) = stock_match {
             let mesh_snap = bundle.closure.character.mesh.clone();
             let subj_rig = Rig::new(&mesh_snap);
@@ -1548,7 +1579,7 @@ pub fn port_bundle_to_ut2004(
     let stock_footing = opts
         .stock_footing
         .unwrap_or(!matches!(bundle.game, SourceGame::Ut99));
-    if !uses_stock_anim_link && opts.floor_grounded_clips && stock_footing {
+    if calibrate_motion && opts.floor_grounded_clips && stock_footing {
         if let Some((_, ref stock_ch)) = stock_match {
             let mesh_snap = bundle.closure.character.mesh.clone();
             let subj_rig = Rig::new(&mesh_snap);
@@ -1584,7 +1615,7 @@ pub fn port_bundle_to_ut2004(
 
     // Ensure every retargeted and IK-solved clip also satisfies antipodal
     // continuity and single-frame spike healing before timing/socket stages.
-    if !uses_stock_anim_link
+    if calibrate_motion
         && opts.fix_quat_continuity
         && !bundle.closure.character.animations.is_empty()
     {
@@ -1594,7 +1625,7 @@ pub fn port_bundle_to_ut2004(
 
     // 5f. Stock timing parity: locomotion loops get stock planted-foot speed,
     // gameplay one-shots get stock length (pose of every frame unchanged).
-    if !uses_stock_anim_link && opts.match_gait_rate {
+    if calibrate_motion && opts.match_gait_rate {
         if let Some((_, ref stock_ch)) = stock_match {
             let mesh_snap = bundle.closure.character.mesh.clone();
             let subj_rig = Rig::new(&mesh_snap);
@@ -1739,7 +1770,7 @@ pub fn port_bundle_to_ut2004(
     // 5g. Gameplay attach points: every tag UT2004 script asks for
     // (`righthand` for the third-person gun, `head` for headshots, gib and
     // blood spots) on a helper bone matching stock's frame.
-    if !uses_stock_anim_link {
+    if calibrate_motion || bake.is_some() {
         if let Some((_, ref stock_ch)) = stock_match {
             let stock_mesh = stock_ch.mesh.clone();
             let stock_rig = Rig::new(&stock_mesh);
@@ -1772,6 +1803,36 @@ pub fn port_bundle_to_ut2004(
                         tag: s.tag,
                         rot: s.rot,
                     });
+                }
+            }
+        }
+    }
+
+    if let Some(report) = bake.as_deref_mut() {
+        let (ch, tags) = (&mut bundle.closure.character, &mut bundle.attach_tags);
+        match &stock_match {
+            Some((_, stock)) => {
+                report.stock_arms(ch, stock, tags)?;
+                let pruned = report.prune_unused_animations(ch, stock);
+                if pruned > 0 {
+                    notes.push(format!(
+                        "pruned {pruned} unused source animations (kept {} UT2004/runtime clips)",
+                        ch.animations.len()
+                    ));
+                }
+            }
+            None => super::golem_bake::weapon_socket(ch, tags)?,
+        }
+        // Sign-only quaternion hemisphere continuity: `-q` and `+q` represent
+        // the exact same 3D rotation, so flipping antipodal neighbors preserves
+        // Golem parity while eliminating SLERP sign-flip warnings.
+        for seq in &mut ch.animations {
+            for track in &mut seq.tracks {
+                for i in 1..track.rotations.len() {
+                    if super::pose::qdot(track.rotations[i - 1], track.rotations[i]) < 0.0 {
+                        let q = track.rotations[i];
+                        track.rotations[i] = [-q[0], -q[1], -q[2], -q[3]];
+                    }
                 }
             }
         }
@@ -1927,6 +1988,98 @@ pub fn port_bundle_to_ut2004(
         files.extend(vb.files);
         notes.extend(vb.notes);
     }
+
+    // If any material slot >= 2 has imported team skins (`<tex>_0.tga`),
+    // teach `{package_name}Species` to swap `Skins[slot]` in `SetTeamSkin`
+    // (stock `SpeciesType.SetTeamSkin` only swaps slots 0 and 1; `Setup`
+    // already invokes `SetTeamSkin` with the resolved team).
+    let uc_path = PathBuf::from(format!("{package_name}/Classes/{package_name}.uc"));
+    let extra_team_slots: Vec<(usize, String)> = files
+        .get(&uc_path)
+        .map(|b| {
+            String::from_utf8_lossy(b)
+                .lines()
+                .filter_map(|line| {
+                    let rest = line.strip_prefix("#exec MESHMAP SETTEXTURE ")?;
+                    let num: usize = rest
+                        .split_whitespace()
+                        .find_map(|tok| tok.strip_prefix("NUM="))?
+                        .parse()
+                        .ok()?;
+                    if num < 2 {
+                        return None;
+                    }
+                    let tex = rest
+                        .split_whitespace()
+                        .find_map(|tok| tok.strip_prefix("TEXTURE="))?;
+                    let team0 = PathBuf::from(format!("{package_name}/Textures/{tex}_0.tga"));
+                    files.contains_key(&team0).then(|| (num, tex.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !extra_team_slots.is_empty() {
+        let sp_path = PathBuf::from(format!("{package_name}/Classes/{package_name}Species.uc"));
+        if !files.contains_key(&sp_path) {
+            let upl_text = files
+                .get(&upl_path)
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default();
+            let base_species = upl_text
+                .split("Species=")
+                .nth(1)
+                .and_then(|t| t.split(',').next())
+                .unwrap_or("xGame.SPECIES_Merc")
+                .to_string();
+            let parent_cls = base_species.rsplit('.').next().unwrap_or("SPECIES_Merc");
+            let stub = format!(
+                "class {package_name}Species extends {parent_cls};\n\ndefaultproperties\n{{\n}}\n"
+            );
+            files.insert(sp_path.clone(), stub.into_bytes());
+            if let Some(upl_bytes) = files.get_mut(&upl_path) {
+                let text = String::from_utf8_lossy(upl_bytes).replace(
+                    &format!("Species={base_species},"),
+                    &format!("Species={package_name}.{package_name}Species,"),
+                );
+                *upl_bytes = text.into_bytes();
+            }
+        }
+        if let Some(sp_bytes) = files.get_mut(&sp_path) {
+            let mut sp_text = String::from_utf8_lossy(sp_bytes).into_owned();
+            let mut apply_body = String::from(
+                "simulated static function ApplyExtraSkins(xPawn P, int TeamNum)\n{\n    local Material M;\n    if (TeamNum >= 0 && TeamNum < 4)\n    {\n",
+            );
+            for (slot, tex) in &extra_team_slots {
+                let _ = writeln!(
+                    apply_body,
+                    "        M = Material(DynamicLoadObject(\"{package_name}.Skins.{tex}_\"$TeamNum, class'Material', true));\n        if (M != None)\n            P.Skins[{slot}] = M;"
+                );
+            }
+            apply_body.push_str("    }\n    else\n    {\n");
+            for (slot, tex) in &extra_team_slots {
+                let _ = writeln!(
+                    apply_body,
+                    "        M = Material(DynamicLoadObject(\"{package_name}.Skins.{tex}\", class'Material', true));\n        if (M != None)\n            P.Skins[{slot}] = M;"
+                );
+            }
+            apply_body.push_str(
+                "    }\n}\n\nsimulated static function SetTeamSkin(xPawn P, xUtil.PlayerRecord rec, int TeamNum)\n{\n    Super.SetTeamSkin(P, rec, TeamNum);\n    ApplyExtraSkins(P, TeamNum);\n}\n\n",
+            );
+            if let Some(pos) = sp_text.find("defaultproperties") {
+                sp_text.insert_str(pos, &apply_body);
+            }
+            *sp_bytes = sp_text.into_bytes();
+            notes.push(format!(
+                "extended {package_name}Species.SetTeamSkin for {} extra team-skinned slot(s): {}",
+                extra_team_slots.len(),
+                extra_team_slots
+                    .iter()
+                    .map(|(s, t)| format!("Skins[{s}]={t}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
     // Own ragdoll from the source game's, fitted to the port (`ka.rs`).
     let own_ragdoll = match opts
         .voice
@@ -1934,8 +2087,14 @@ pub fn port_bundle_to_ut2004(
         .and_then(|v| v.fx.as_ref())
         .and_then(|f| f.ragdoll_source.as_ref())
     {
-        Some(src) => match build_own_ragdoll(&mut files, &package_name, &upl_path, src, &mut notes)
-        {
+        Some(src) => match build_own_ragdoll(
+            &mut files,
+            &package_name,
+            &upl_path,
+            src,
+            bake.as_ref().map_or(1., |b| f64::from(b.mesh_rescale)),
+            &mut notes,
+        ) {
             Ok(b) => b,
             Err(e) => {
                 // Build one from the skeleton (a stock one fits a skeleton
@@ -2075,6 +2234,10 @@ pub fn port_bundle_to_ut2004(
     let upl_audit = audit_upl(&upl_recs, &stock_names);
 
     // 8. Run built-in mathematical proof verification on the calibrated character.
+    let mut thresholds = VerifyThresholds::default();
+    if bake.is_some() {
+        thresholds.barrel_axis = [0.0, 0.0, -1.0];
+    }
     let verification = stock_match.as_ref().map(|(label, stock_ch)| {
         let subj_rig = Rig::new(&bundle.closure.character.mesh);
         let stock_rig = Rig::new(&stock_ch.mesh);
@@ -2085,7 +2248,7 @@ pub fn port_bundle_to_ut2004(
             label,
             &stock_rig,
             &stock_ch.animations,
-            &VerifyThresholds::default(),
+            &thresholds,
         )
     });
 
@@ -2147,11 +2310,13 @@ fn idle_h(rig: &Rig<'_>, anims: &[crate::ir::IrAnimSequence]) -> f32 {
 /// A ragdoll asset named `name` for the skeleton of `psk` (imported at
 /// `mesh_scale`) from the source game's ragdoll `src`: a UT2004 / UC2 `.ka`,
 /// a UE3 package's PhysicsAsset or an Unreal II `.gem` GemRagdoll.
+/// `length_ratio`: how much the port lengthened its bones, measured if `None`.
 pub fn fit_ragdoll(
     src: &super::voice::RagdollSource,
     psk: &[u8],
     mesh_scale: f64,
     name: &str,
+    length_ratio: Option<f64>,
 ) -> Result<super::ka::Fitted> {
     let bad = |m: String| crate::ParseError::InvalidData {
         offset: 0,
@@ -2173,7 +2338,8 @@ pub fn fit_ragdoll(
                 .and_then(|b| crate::assets::golem::golem_bind_bones(&b)),
             None => crate::assets::golem::golem_bind_bones(&raw),
         };
-        let mut a = super::ka::from_golem_ragdoll(&raw, skel.as_deref(), &bones).map_err(bad)?;
+        let mut a = super::ka::from_golem_ragdoll(&raw, skel.as_deref(), &bones, length_ratio)
+            .map_err(bad)?;
         a.attrs.retain(|(k, _)| k != "id");
         a.attrs.insert(0, ("id".into(), src.asset.clone()));
         vec![a]
@@ -2224,6 +2390,7 @@ fn build_own_ragdoll(
     pkg: &str,
     upl_path: &Path,
     src: &super::voice::RagdollSource,
+    length_ratio: f64,
     notes: &mut Vec<String>,
 ) -> Result<bool> {
     let psk = files
@@ -2232,7 +2399,13 @@ fn build_own_ragdoll(
             offset: 0,
             message: "port has no .psk".into(),
         })?;
-    let fitted = fit_ragdoll(src, psk, port_mesh_scale(files, pkg), pkg)?;
+    let fitted = fit_ragdoll(
+        src,
+        psk,
+        port_mesh_scale(files, pkg),
+        pkg,
+        Some(length_ratio),
+    )?;
     let from = format!(
         "{} {}",
         src.ka.file_name().and_then(|n| n.to_str()).unwrap_or("?"),

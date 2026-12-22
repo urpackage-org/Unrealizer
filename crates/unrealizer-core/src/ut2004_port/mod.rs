@@ -22,6 +22,7 @@
 
 pub mod adapters;
 pub mod calibrate;
+pub mod golem_bake;
 pub mod ka;
 pub mod motion;
 pub mod port;

@@ -46,7 +46,7 @@ pub fn qswing(from: V3, to: V3) -> Q {
 
 /// Convert a pawn-space orientation to a Standard IR local quaternion by
 /// removing the pawn rotation and the parent's global rotation.
-fn pawn_orient_to_local_ue2(
+pub(super) fn pawn_orient_to_local_ue2(
     rig: &Rig<'_>,
     globals: &[Xf],
     bone_idx: usize,
@@ -94,7 +94,7 @@ pub fn solve_two_bone_ik_in_place(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn solve_two_bone_ik_opts(
+pub(super) fn solve_two_bone_ik_opts(
     rig: &Rig<'_>,
     locals: &mut [(Q, V3)],
     upper_idx: usize,
@@ -172,7 +172,11 @@ fn solve_two_bone_ik_opts(
 /// Trace `(upper, mid, end)` limb chain indices by walking parent pointers from
 /// `end_idx` through `mid_idx` (`mid = parent(end)` or known knee/elbow joint)
 /// up to the first non-twist/roll ancestor `upper`.
-fn limb_chain(rig: &Rig<'_>, mid_role: &str, end_role: &str) -> Option<(usize, usize, usize)> {
+pub(super) fn limb_chain(
+    rig: &Rig<'_>,
+    mid_role: &str,
+    end_role: &str,
+) -> Option<(usize, usize, usize)> {
     let mid = find_joint(rig, mid_role)?;
     let end = find_joint(rig, end_role)?;
     // Walk up from `mid` skipping any roll/twist helper bone to find `upper`.
@@ -450,7 +454,7 @@ pub fn synthesize_vehicle_driving(
 /// distance to stock's knee and foot; each hand lands on stock's grip with the
 /// elbow bent toward stock's elbow. On hunched rigs (head ahead of the
 /// shoulders) a hand is only pushed forward far enough to clear the snout.
-/// The pelvis may tilt (up to 12 degrees pitch, 6 roll) when that brings
+/// The pelvis may tilt (up to 18 degrees pitch, 6 roll) when that brings
 /// the knees and feet closer to stock's; spine, chest and head keep the
 /// subject clip's orientation.
 pub fn align_vehicle_seat(
@@ -606,7 +610,7 @@ pub fn align_vehicle_seat(
         let mut best: Option<(f32, Vec<(Q, V3)>)> = None;
         let mut legs_hit = false;
         for (pitch, roll) in std::iter::once((0.0f32, 0.0f32)).chain(
-            (-8..=8)
+            (-12..=12)
                 .flat_map(|p| (-2..=2).map(move |r| (p as f32 * 1.5, r as f32 * 3.0)))
                 .filter(|&(p, r)| p != 0.0 || r != 0.0),
         ) {
@@ -635,12 +639,13 @@ pub fn align_vehicle_seat(
         let head_fwd = find_joint(subject_rig, "head")
             .map(|hb| dot(sub(subject_rig.bone_pawn(&g, hb), pc), fwd));
         for (elbow_role, hand_role) in [("relbow", "rhand"), ("lelbow", "lhand")] {
-            let (Some((u, m, e)), Some(mut ht)) = (
+            let (Some((u, m, e)), Some(raw_ht)) = (
                 limb_chain(subject_rig, elbow_role, hand_role),
                 target(hand_role),
             ) else {
                 continue;
             };
+            let mut ht = raw_ht;
             let g = fk(&subject_rig.parents, &locals);
             let sh = subject_rig.bone_pawn(&g, u);
             let sh_fwd = dot(sub(sh, pc), fwd);
@@ -648,9 +653,6 @@ pub fn align_vehicle_seat(
                 let push = (hf + 6.0 - dot(sub(ht, pc), fwd)).max(0.0);
                 ht = add(ht, scale(fwd, push));
             }
-            // Keep steering-wheel hands below the driver's own shoulders so
-            // short-torso hunched rigs (Unreal II Kai) never lift arms above the head.
-            ht[2] = ht[2].min(sh[2] - 2.0);
             let arm_len = len(sub(subject_rig.bone_pawn(&g, m), sh))
                 + len(sub(
                     subject_rig.bone_pawn(&g, e),
@@ -667,6 +669,25 @@ pub fn align_vehicle_seat(
                     ht = add(ht, scale(fwd, (new_f - f_proj).max(0.0)));
                 }
             }
+            // Limit horizontal drift from stock's pelvis-relative steering-wheel
+            // grip so hunched rigs stay on the wheel while still clamping Z
+            // below short-torso shoulders.
+            let drift_xy = [ht[0] - raw_ht[0], ht[1] - raw_ht[1], 0.0];
+            let max_drift = 0.025 * subj_h;
+            let drift_xy_len = len(drift_xy);
+            if drift_xy_len > max_drift && drift_xy_len > 1e-4 {
+                let clamped = scale(drift_xy, max_drift / drift_xy_len);
+                ht[0] = raw_ht[0] + clamped[0];
+                ht[1] = raw_ht[1] + clamped[1];
+            }
+            // Keep steering-wheel hands below the driver's own shoulders both
+            // before and after clavicle reach so short-torso hunched rigs
+            // (Unreal II Kai) never shrug or lift arms above the head.
+            ht[2] = ht[2].min(sh[2] - 2.0);
+            reach_with_clavicle(subject_rig, &mut locals, u, m, e, ht);
+            let g = fk(&subject_rig.parents, &locals);
+            let sh = subject_rig.bone_pawn(&g, u);
+            ht[2] = ht[2].min(sh[2] - 2.0);
             let elbow = target(elbow_role)
                 .unwrap_or_else(|| add(scale(add(sh, ht), 0.5), [0.0, 0.0, -14.0]));
             let mut pole = sub(elbow, scale(add(sh, ht), 0.5));
@@ -921,7 +942,7 @@ pub fn add_stock_sockets(
     }
     let first_new = ch.skeleton.bones.len();
     for (tag, pb, ..) in &plan {
-        ch.skeleton.bones.push(crate::ir::IrBone {
+        ch.skeleton.add_bone(crate::ir::IrBone {
             name: format!("ut_{}", tag.replace(' ', "_")),
             parent: *pb as i32,
             bind_translation: [0.0; 3],
@@ -989,7 +1010,7 @@ pub fn add_stock_sockets(
 /// When `target` is out of the arm's reach (shoulder `upper`, elbow `mid`,
 /// hand `end`), swing the clavicle (the shoulder's parent) just far enough
 /// that the shoulder comes within reach, as a person reaches across a gun.
-fn reach_with_clavicle(
+pub(super) fn reach_with_clavicle(
     rig: &Rig<'_>,
     locals: &mut [(Q, V3)],
     upper: usize,
@@ -1028,7 +1049,7 @@ fn reach_with_clavicle(
 /// can precess rapidly around the singularity (117+ degree `UpperArm` whip in
 /// `Crouch_Aimed`); when near-collinear (`l < 0.05..0.25 * len(axis)`) or swinging
 /// rapidly (`dot < 0.85`), hold/rate-limit from `prev` perpendicular to `axis`.
-fn hold_pole_side(pole: V3, axis: V3, prev: &mut Option<V3>) -> V3 {
+pub(super) fn hold_pole_side(pole: V3, axis: V3, prev: &mut Option<V3>) -> V3 {
     let Some(a) = normalize(axis) else {
         return pole;
     };
@@ -1166,11 +1187,33 @@ pub fn align_weapon_hold(
         } else {
             subject_rig.bone_pawn(&g, s_pelvis)
         };
-        let gun_target = add(pc, scale(sub(r_gh, r_pc), k));
+        let mut gun_target = add(pc, scale(sub(r_gh, r_pc), k));
+        let mut elbow_shift = [0.0, 0.0, 0.0];
+        if anchor_to_shoulders {
+            // Keep shoulder-anchored holds within 5.5% of height of stock's
+            // pelvis-relative gun grip so hunched/tall torsos still match
+            // UT2004's third-person weapon silhouette.
+            let r_pelv = stock_rig.bone_pawn(&rg, r_pelvis);
+            let s_pelv = subject_rig.bone_pawn(&g, s_pelvis);
+            let pelvis_gun = add(s_pelv, scale(sub(r_gh, r_pelv), k));
+            let drift = sub(gun_target, pelvis_gun);
+            let max_drift = 0.055 * subj_h;
+            let drift_len = len(drift);
+            if drift_len > max_drift && drift_len > 1e-4 {
+                elbow_shift = scale(drift, max_drift / drift_len - 1.0);
+                gun_target = add(gun_target, elbow_shift);
+            }
+        }
         let sup_target = add(gun_target, scale(sub(r_sh, r_gh), k));
         // Elbows bend the way stock's do: pole toward the stock elbow.
-        let gun_elbow = add(pc, scale(sub(stock_rig.bone_pawn(&rg, r_gun_el), r_pc), k));
-        let sup_elbow = add(pc, scale(sub(stock_rig.bone_pawn(&rg, r_sup_el), r_pc), k));
+        let gun_elbow = add(
+            add(pc, scale(sub(stock_rig.bone_pawn(&rg, r_gun_el), r_pc), k)),
+            elbow_shift,
+        );
+        let sup_elbow = add(
+            add(pc, scale(sub(stock_rig.bone_pawn(&rg, r_sup_el), r_pc), k)),
+            elbow_shift,
+        );
         for (arm_i, (u, m, e, target, elbow)) in [
             (gun_u, gun_m, gun_e, gun_target, gun_elbow),
             (sup_u, sup_m, sup_e, sup_target, sup_elbow),
@@ -1914,7 +1957,7 @@ pub fn smooth_upper_body_sequence(
         if tn >= 5 && tr.bone > 0 {
             let orig_t = tr.translations.clone();
             let wsum: f32 = kernel.iter().sum();
-            for i in 0..tn {
+            for (i, dst) in tr.translations.iter_mut().enumerate() {
                 let mut acc = [0.0f32; 3];
                 for (ki, &w) in kernel.iter().enumerate() {
                     let off = ki as isize - radius;
@@ -1927,7 +1970,7 @@ pub fn smooth_upper_body_sequence(
                         acc[c] += orig_t[idx][c] * (w / wsum);
                     }
                 }
-                tr.translations[i] = acc;
+                *dst = acc;
             }
         }
     }
@@ -2254,7 +2297,11 @@ pub fn retarget_stock_clip(
 
 /// One clip from per-frame local keys, on `stock_seq`'s frames, rate and
 /// notifies (same frames as stock, so its footstep and sound events fit).
-fn clip_from_keys(stock_seq: &IrAnimSequence, keys: &[Vec<(Q, V3)>], nb: usize) -> IrAnimSequence {
+pub(super) fn clip_from_keys(
+    stock_seq: &IrAnimSequence,
+    keys: &[Vec<(Q, V3)>],
+    nb: usize,
+) -> IrAnimSequence {
     let n = keys.len();
     let rate = stock_seq.rate.max(0.001);
     let mut seq = IrAnimSequence::new(stock_seq.name.clone());
@@ -2329,12 +2376,10 @@ pub fn retarget_stock_clip_delta(
     delta_retarget(
         subject_rig,
         subject_base,
-        subj_h,
         stock_rig,
         stock_base,
         stock_seq,
-        stock_h,
-        false,
+        DeltaMode::Full((subj_h / stock_h.max(1.0)).clamp(0.25, 4.0)),
     )
 }
 
@@ -2346,21 +2391,19 @@ pub fn retarget_stock_clip_delta(
 pub fn retarget_stock_limbs_delta(
     subject_rig: &Rig<'_>,
     subject_base: Option<&IrAnimSequence>,
-    subj_h: f32,
+    _subj_h: f32,
     stock_rig: &Rig<'_>,
     stock_base: Option<&IrAnimSequence>,
     stock_seq: &IrAnimSequence,
-    stock_h: f32,
+    _stock_h: f32,
 ) -> Option<RetargetedClip> {
     delta_retarget(
         subject_rig,
         subject_base,
-        subj_h,
         stock_rig,
         stock_base,
         stock_seq,
-        stock_h,
-        true,
+        DeltaMode::Limbs,
     )
 }
 
@@ -2399,17 +2442,23 @@ fn standing_turn_deg(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn delta_retarget(
+#[derive(PartialEq)]
+pub(super) enum DeltaMode {
+    Full(f32),
+    Limbs,
+    /// Copy stock motion relative to the standing pose, without posture corrections.
+    MissingSlot,
+}
+
+pub(super) fn delta_retarget(
     subject_rig: &Rig<'_>,
     subject_base: Option<&IrAnimSequence>,
-    subj_h: f32,
     stock_rig: &Rig<'_>,
     stock_base: Option<&IrAnimSequence>,
     stock_seq: &IrAnimSequence,
-    stock_h: f32,
-    limbs_only: bool,
+    mode: DeltaMode,
 ) -> Option<RetargetedClip> {
+    let limbs_only = mode == DeltaMode::Limbs;
     let sp = find_joint(subject_rig, "pelvis")?;
     let rp = find_joint(stock_rig, "pelvis")?;
     let mut pairs = shared_bones(subject_rig, stock_rig);
@@ -2433,7 +2482,11 @@ fn delta_retarget(
         d
     };
     pairs.sort_by_key(|&(i, _)| depth(i as i32));
-    let ratio = if limbs_only { 0.0 } else { 1.0 } * (subj_h / stock_h.max(1.0)).clamp(0.25, 4.0);
+    let ratio = match mode {
+        DeltaMode::MissingSlot => 1.0, // already calibrated to the same pawn height
+        DeltaMode::Limbs => 0.0,
+        DeltaMode::Full(ratio) => ratio,
+    };
     let s_locals0 = match subject_base {
         Some(s) => subject_rig.locals_at(s, 0.0),
         None => subject_rig.bind_local.clone(),
@@ -2446,7 +2499,7 @@ fn delta_retarget(
     // stand turned left) would carry its own turn into every clip, so the
     // standing pose is first turned to face like stock's: hips and legs by
     // the hip line's difference, the rest by the shoulder line's.
-    let (turn_hips, turn_top) = if limbs_only {
+    let (turn_hips, turn_top) = if !matches!(mode, DeltaMode::Full(_)) {
         (0.0, 0.0)
     } else {
         (
@@ -2512,6 +2565,68 @@ fn delta_retarget(
             qnorm(qmul(q_axis_deg([0.0, 0.0, 1.0], t), b))
         }
     };
+    // When a non-human/digitigrade skeleton's `Idle_Rest` arms do not hold a
+    // rifle like stock UT2004's `Idle_Rest` (e.g. Unreal II's Kai and Tosc,
+    // whose right arm hangs down and left arm is raised/crooked), adding stock
+    // arm deltas onto `Idle_Rest` shoots the left arm overhead on jumps/dodges
+    // and drops the right arm to the knees on runs. Keep delta retargeting on
+    // the torso and digitigrade legs, and swing the upper/lower arm segments
+    // directly toward stock's pawn-space arm directions instead.
+    type Chain = (usize, usize, usize);
+    let arm_chains: Vec<(Chain, Chain)> = if matches!(mode, DeltaMode::Full(_)) {
+        [("lelbow", "lhand"), ("relbow", "rhand")]
+            .iter()
+            .filter_map(|(m, e)| {
+                Some((limb_chain(subject_rig, m, e)?, limb_chain(stock_rig, m, e)?))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let swing_arms = arm_chains.len() == 2 && {
+        let q_top = q_axis_deg([0.0, 0.0, 1.0], turn_top);
+        arm_chains.iter().any(|&((su, sm, se), (ru, rm, re))| {
+            let s_ua = qrot(
+                q_top,
+                sub(
+                    subject_rig.bone_pawn(&s0, sm),
+                    subject_rig.bone_pawn(&s0, su),
+                ),
+            );
+            let r_ua = sub(stock_rig.bone_pawn(&r0, rm), stock_rig.bone_pawn(&r0, ru));
+            let s_fa = qrot(
+                q_top,
+                sub(
+                    subject_rig.bone_pawn(&s0, se),
+                    subject_rig.bone_pawn(&s0, sm),
+                ),
+            );
+            let r_fa = sub(stock_rig.bone_pawn(&r0, re), stock_rig.bone_pawn(&r0, rm));
+            qangle_deg(Q_IDENTITY, qswing(s_ua, r_ua)) > 55.0
+                || qangle_deg(Q_IDENTITY, qswing(s_fa, r_fa)) > 55.0
+        })
+    };
+    let arm_skip: HashSet<usize> = if swing_arms {
+        // Skip upper arms and all their descendants (twist/roll helpers,
+        // forearms, hands, fingers) in the delta loop so they ride cleanly in
+        // local space with the swung upper/forearm instead of snapping back to
+        // their divergent `Idle_Rest` pawn-space orientation.
+        let mut set: HashSet<usize> = arm_chains.iter().map(|&((su, _, _), _)| su).collect();
+        for idx in 0..subject_rig.parents.len() {
+            let mut cur = idx;
+            while subject_rig.parents[cur] >= 0 {
+                let p = subject_rig.parents[cur] as usize;
+                if set.contains(&p) {
+                    set.insert(idx);
+                    break;
+                }
+                cur = p;
+            }
+        }
+        set
+    } else {
+        HashSet::new()
+    };
     let n = stock_seq.num_frames.max(1) as usize;
     let nb = s_locals0.len();
     let mut keys = Vec::with_capacity(n);
@@ -2519,11 +2634,22 @@ fn delta_retarget(
         let rg = stock_rig.globals_at(Some(stock_seq), f as f32);
         let mut l = s_locals0.clone();
         for &(i, j) in &pairs {
+            if arm_skip.contains(&i) {
+                continue;
+            }
             let delta = qnorm(qmul(
                 stock_rig.bone_rot_pawn(&rg, j),
                 qconj(stock_rig.bone_rot_pawn(&r0, j)),
             ));
             apply_orient_delta(subject_rig, &mut l, i, base_rot(i), delta);
+        }
+        if swing_arms {
+            let r_dir =
+                |a: usize, b: usize| sub(stock_rig.bone_pawn(&rg, b), stock_rig.bone_pawn(&rg, a));
+            for &((su, sm, se), (ru, rm, re)) in &arm_chains {
+                swing_bone_toward(subject_rig, &mut l, su, su, sm, r_dir(ru, rm), 1.0);
+                swing_bone_toward(subject_rig, &mut l, sm, sm, se, r_dir(rm, re), 1.0);
+            }
         }
         let g = fk(&subject_rig.parents, &l);
         let want = add(
@@ -2979,6 +3105,77 @@ mod tests {
         assert!(
             hand_z <= sh_z - 1.5,
             "hand Z ({hand_z}) must stay below shoulder Z ({sh_z})"
+        );
+    }
+
+    #[test]
+    fn delta_retarget_swings_arms_when_idle_rest_arms_diverge() {
+        let make_bilateral_mesh = |l_arm_dir: V3, r_arm_dir: V3| {
+            let mut m = IrSkeletalMesh::new("ArmDiverge");
+            let bones = [
+                ("Bip01", -1, [0.0, 0.0, 0.0]),
+                ("Bip01 Pelvis", 0, [0.0, 0.0, 48.0]),
+                ("Bip01 Spine", 1, [0.0, 0.0, 12.0]),
+                ("Bip01 Spine1", 2, [0.0, 0.0, 8.0]),
+                ("Bip01 Neck", 3, [0.0, 0.0, 6.0]),
+                ("Bip01 Head", 4, [0.0, 0.0, 6.0]),
+                ("Bip01 L UpperArm", 3, [0.0, 12.0, 4.0]),
+                ("Bip01 L Forearm", 6, l_arm_dir),
+                ("Bip01 L Hand", 7, l_arm_dir),
+                ("Bip01 R UpperArm", 3, [0.0, -12.0, 4.0]),
+                ("Bip01 R Forearm", 9, r_arm_dir),
+                ("Bip01 R Hand", 10, r_arm_dir),
+            ];
+            for (name, parent, t) in bones {
+                m.skeleton.bones.push(IrBone {
+                    name: name.into(),
+                    parent,
+                    bind_translation: t,
+                    bind_rotation: Q_IDENTITY,
+                    bind_scale: [1.0; 3],
+                });
+            }
+            m
+        };
+        let empty_seq = |name: &str| IrAnimSequence {
+            name: name.into(),
+            rate: 30.0,
+            num_frames: 1,
+            tracks: Vec::new(),
+            notifies: Vec::new(),
+            curves: Vec::new(),
+        };
+        // Stock Idle_Rest holds both arms forward (+X).
+        let stock = make_bilateral_mesh([12.0, 0.0, 0.0], [12.0, 0.0, 0.0]);
+        // Subject Idle_Rest has left arm straight up (+Z) and right arm straight down (-Z): 90° off stock.
+        let subj = make_bilateral_mesh([0.0, 0.0, 12.0], [0.0, 0.0, -12.0]);
+        let stock_rig = Rig::new(&stock);
+        let subj_rig = Rig::new(&subj);
+        let stock_idle = empty_seq("Idle_Rest");
+        let subj_idle = empty_seq("Idle_Rest");
+        let stock_clip = empty_seq("RunF");
+
+        let out = delta_retarget(
+            &subj_rig,
+            Some(&subj_idle),
+            &stock_rig,
+            Some(&stock_idle),
+            &stock_clip,
+            DeltaMode::Full(0.0),
+        )
+        .expect("delta_retarget should succeed");
+
+        let g = subj_rig.globals_at(Some(&out.seq), 0.0);
+        // Both forearms should now point forward (+X) matching stock instead of staying +Z/-Z.
+        let l_fa = normalize(sub(subj_rig.bone_pawn(&g, 8), subj_rig.bone_pawn(&g, 7))).unwrap();
+        let r_fa = normalize(sub(subj_rig.bone_pawn(&g, 11), subj_rig.bone_pawn(&g, 10))).unwrap();
+        assert!(
+            l_fa[0] > 0.9,
+            "left forearm should swing forward (+X), got {l_fa:?}"
+        );
+        assert!(
+            r_fa[0] > 0.9,
+            "right forearm should swing forward (+X), got {r_fa:?}"
         );
     }
 }

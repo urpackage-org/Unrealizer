@@ -122,7 +122,7 @@ pub(crate) fn recipe_toolbar_ui(
                     let combo_w = (ui.available_width() - 62.0).max(120.0);
                     let combo_h = ui.spacing().interact_size.y;
                     ui.allocate_ui(egui::vec2(combo_w, combo_h), |ui| {
-                        egui::ComboBox::from_id_salt((salt, "preset_combo"))
+                        let combo = egui::ComboBox::from_id_salt((salt, "preset_combo"))
                             .selected_text(selected_label)
                             .width(combo_w)
                             .truncate()
@@ -139,6 +139,7 @@ pub(crate) fn recipe_toolbar_ui(
                                     }
                                 }
                             });
+                        crate::viewport::name_combo(&combo.response, "Starter preset");
                     });
                     if ui
                         .button("Load")
@@ -176,11 +177,12 @@ pub(crate) fn recipe_toolbar_ui(
                 {
                     action = Some(RecipeBarAction::LoadFile(PathBuf::from(recipe_path.trim())));
                 }
-                ui.add(
+                let r = ui.add(
                     egui::TextEdit::singleline(recipe_path)
                         .hint_text("path/to/mix.recipe.json")
                         .desired_width(ui.available_width()),
                 );
+                crate::viewport::name_widget(&r, egui::Role::TextInput, "Recipe file");
             });
         });
     action
@@ -213,31 +215,40 @@ pub(crate) fn nudge_editor_ui(
         });
         egui::Grid::new(salt).num_columns(4).show(ui, |ui| {
             ui.label("Offset");
-            for k in 0..3 {
-                changed |= ui
-                    .add(egui::DragValue::new(&mut nudge.offset[k]).speed(0.25))
-                    .changed();
+            for (axis, v) in ["X", "Y", "Z"].iter().zip(&mut nudge.offset) {
+                let r = ui.add(egui::DragValue::new(v).speed(0.25));
+                crate::viewport::name_widget(
+                    &r,
+                    egui::Role::SpinButton,
+                    &format!("{title} offset {axis}"),
+                );
+                changed |= r.changed();
             }
             ui.end_row();
             ui.label("Rotate");
-            for k in 0..3 {
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut nudge.rotation[k])
-                            .speed(0.5)
-                            .range(-180.0..=180.0)
-                            .suffix("°"),
-                    )
-                    .changed();
+            for (axis, v) in ["Pitch", "Yaw", "Roll"].iter().zip(&mut nudge.rotation) {
+                let r = ui.add(
+                    egui::DragValue::new(v)
+                        .speed(0.5)
+                        .range(-180.0..=180.0)
+                        .suffix("°"),
+                );
+                crate::viewport::name_widget(
+                    &r,
+                    egui::Role::SpinButton,
+                    &format!("{title} rotate {axis}"),
+                );
+                changed |= r.changed();
             }
             ui.end_row();
-            ui.label("Scale");
+            let l = ui.label("Scale");
             changed |= ui
                 .add(
                     egui::Slider::new(&mut nudge.scale, 0.25..=3.0)
                         .step_by(0.01)
                         .clamping(egui::SliderClamping::Never),
                 )
+                .labelled_by(l.id)
                 .changed();
             ui.end_row();
         });
@@ -783,8 +794,8 @@ impl CharacterBuilder {
         );
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label("Name");
-            ui.text_edit_singleline(&mut self.name);
+            let l = ui.label("Name");
+            ui.text_edit_singleline(&mut self.name).labelled_by(l.id);
         });
 
         let presets = presets::character_presets();
@@ -882,11 +893,15 @@ impl CharacterBuilder {
                 let mut remove = None;
                 for (i, s) in self.sources.iter().enumerate() {
                     ui.horizontal(|ui| {
-                        if ui
+                        let r = ui
                             .radio_value(&mut self.base, i, "")
-                            .on_hover_text("Use as base (skeleton + animations)")
-                            .changed()
-                        {
+                            .on_hover_text("Use as base (skeleton + animations)");
+                        crate::viewport::name_widget(
+                            &r,
+                            egui::Role::RadioButton,
+                            &format!("Use {} as base", s.label),
+                        );
+                        if r.changed() {
                             live_changed = true;
                         }
                         // ✖ and badge first from the right; the name truncates in
@@ -957,14 +972,15 @@ impl CharacterBuilder {
                         .striped(true)
                         .show(ui, |ui| {
                             for region in BodyRegion::ALL {
-                                ui.label(region_label(region));
+                                let label = region_label(region);
+                                ui.label(label);
                                 let current = self.picks.get(&region).copied().unwrap_or(self.base);
                                 let mut chosen = current;
                                 let text = self
                                     .sources
                                     .get(current)
                                     .map_or("", |s| s.closure.character.name.as_str());
-                                egui::ComboBox::from_id_salt(("region", region as u8))
+                                let combo = egui::ComboBox::from_id_salt(("region", region as u8))
                                     .selected_text(text)
                                     .width(combo_w)
                                     .truncate()
@@ -986,6 +1002,7 @@ impl CharacterBuilder {
                                             );
                                         }
                                     });
+                                crate::viewport::name_combo(&combo.response, label);
                                 if chosen != current {
                                     self.picks.insert(region, chosen);
                                     live_changed = true;
@@ -1071,7 +1088,7 @@ impl CharacterBuilder {
             .default_open(true)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Folder");
+                    let l = ui.label("Folder");
                     self.picker.pick_folder_button(
                         ui,
                         1,
@@ -1082,7 +1099,8 @@ impl CharacterBuilder {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.export_dir)
                             .desired_width(f32::INFINITY),
-                    );
+                    )
+                    .labelled_by(l.id);
                 });
                 if ui.button("💾 Export 3D Model").clicked() {
                     match self.export() {
@@ -1214,11 +1232,16 @@ pub(crate) fn install_panel_ui(
                     "Choose Game or UE5 Project Folder",
                     "Browse for a game install or UE5 project folder",
                 );
-                ui.add(
+                let r = ui.add(
                     egui::TextEdit::singleline(extra_install)
                         .hint_text("Game or UE5 project folder")
                         // Leave room for Add (about 40 px) plus item spacing.
                         .desired_width((ui.available_width() - 56.0).max(80.0)),
+                );
+                crate::viewport::name_widget(
+                    &r,
+                    egui::Role::TextInput,
+                    "Game or UE5 project folder",
                 );
                 if ui.button("Add").clicked() {
                     let root = PathBuf::from(extra_install.trim());

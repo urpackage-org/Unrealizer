@@ -536,8 +536,8 @@ fn finish_frame(
     for px in img.pixels_mut() {
         if px.0[3] < 255 {
             let a = px.0[3] as f32 / 255.0;
-            for c in 0..3 {
-                px.0[c] = (px.0[c] as f32 * a).round() as u8;
+            for c in &mut px.0[..3] {
+                *c = (*c as f32 * a).round() as u8;
             }
             px.0[3] = 255;
         }

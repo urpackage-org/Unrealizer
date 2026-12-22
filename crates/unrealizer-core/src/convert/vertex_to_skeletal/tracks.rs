@@ -344,8 +344,8 @@ fn solve_weapon_bone_tracks(orig_mesh: &IrSkeletalMesh, rig: &mut RigTransferOut
                 row.push(d);
             }
             let mut new_row = Vec::with_capacity(idx + 1);
-            for b in 0..idx {
-                new_row.push(rig.bone_dist[b][idx]);
+            for row in rig.bone_dist.iter().take(idx) {
+                new_row.push(row[idx]);
             }
             new_row.push(0);
             rig.bone_dist.push(new_row);

@@ -37,7 +37,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev \
-            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libvulkan1 mesa-vulkan-drivers
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -57,6 +58,15 @@ jobs:
           set -o pipefail
           cargo test --workspace --locked --no-fail-fast 2>&1 | tee test.log
 
+      - name: Golden render pixel check
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          UNREALIZER_GOLDEN: "1"
+        run: |
+          set -o pipefail
+          cargo test -p unrealizer-viewer --test golden_renders --locked 2>&1 | tee -a test.log
+
       # Turn build errors and each failing test's output into annotations, so failures show on
       # the PR's Checks tab without opening the raw log.
       - name: Annotate test failures
@@ -71,10 +81,8 @@ jobs:
                name != "" && n < 15 { gsub(/%/, "%25"); body = body $0 "%0A"; n++ }' test.log
           grep -h -A6 -E "^error(\[|:)" build.log test.log | head -60 | awk '{ gsub(/%/, "%25"); b = b $0 "%0A" } END { if (b != "") print "::error title=build::" b }'
 
-      # Report-only for now: existing lints would fail every open PR.
-      # Switch to `-- -D warnings` once the backlog is cleared.
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   deny:
     runs-on: ubuntu-latest

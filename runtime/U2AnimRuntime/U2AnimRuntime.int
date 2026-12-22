@@ -1,0 +1,6 @@
+[Public]
+Object=(Name=U2AnimRuntime.U2AnimMutator,Class=Class,MetaClass=Engine.Mutator)
+
+[U2AnimMutator]
+FriendlyName=Unreal II animation runtime
+Description=Apply Golem animation rules to registered Unreal II meshes.

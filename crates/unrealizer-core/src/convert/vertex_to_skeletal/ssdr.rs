@@ -179,8 +179,8 @@ pub fn optimize_ssdr(
                 row.push(d);
             }
             let mut new_row = Vec::with_capacity(new_idx + 1);
-            for b in 0..new_idx {
-                new_row.push(rig.bone_dist[b][new_idx]);
+            for row in rig.bone_dist.iter().take(new_idx) {
+                new_row.push(row[new_idx]);
             }
             new_row.push(0);
             rig.bone_dist.push(new_row);
@@ -1346,8 +1346,8 @@ fn update_skin_weights(
                     push_cand(b);
                 }
             }
-            for b in 0..n_bones {
-                if dist3(p0, rig.bind_globals[b].1) <= near_thresh {
+            for (b, &(_, bg_pos)) in rig.bind_globals.iter().enumerate().take(n_bones) {
+                if dist3(p0, bg_pos) <= near_thresh {
                     push_cand(b);
                 }
             }

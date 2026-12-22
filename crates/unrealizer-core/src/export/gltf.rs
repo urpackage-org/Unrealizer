@@ -1876,8 +1876,10 @@ mod tests {
         let view = &doc.buffer_views[accessor.buffer_view.unwrap() as usize];
         let start = view.byte_offset as usize;
         doc.bin[start..start + view.byte_length as usize]
-            .chunks_exact(4)
-            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&bytes| f32::from_le_bytes(bytes))
             .collect()
     }
 
@@ -2189,8 +2191,10 @@ mod tests {
             let offset = view["byteOffset"].as_u64().unwrap() as usize;
             let count = accessor["count"].as_u64().unwrap() as usize;
             doc.bin[offset..offset + count * 4]
-                .chunks_exact(4)
-                .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&bytes| f32::from_le_bytes(bytes))
                 .collect::<Vec<_>>()
         };
         assert_eq!(scalars("input"), [0.0, 0.25, 0.5, 1.0]);
@@ -2707,8 +2711,10 @@ mod tests {
         let count = json["accessors"][ibm_acc]["count"].as_u64().unwrap() as usize;
         assert_eq!(count, 3);
         let ibms: Vec<f32> = out.bin[byte_off..byte_off + count * 16 * 4]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
             .collect();
         for (i, g) in ir_globals.iter().enumerate() {
             let p_gltf = transform_position([g[12], g[13], g[14]], METERS_PER_UU_UE45);

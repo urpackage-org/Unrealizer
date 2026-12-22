@@ -43,8 +43,7 @@ pub fn validate_closure(closure: &mut CharacterClosure) -> Result<()> {
 }
 
 fn validate_skeleton(report: &mut FidelityReport, skeleton: &crate::ir::IrSkeleton) -> Result<()> {
-    for i in 0..skeleton.bone_count() {
-        let bone = &skeleton.bones[i];
+    for (i, bone) in skeleton.bones.iter().enumerate() {
         if bone.parent >= 0 && (bone.parent as usize) >= i {
             report.error_lit(
                 "skeleton",

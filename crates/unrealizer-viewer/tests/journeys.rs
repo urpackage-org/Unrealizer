@@ -41,8 +41,7 @@ fn app(start: Option<PathBuf>) -> Harness<'static, ViewerApp> {
     start_app(start, false)
 }
 
-/// `check_names`: fail when a widget on screen has no accessible name (the
-/// builders and Photo Mode still have some, so only the main screens check).
+/// `check_names`: fail when a widget on screen has no accessible name.
 fn start_app(start: Option<PathBuf>, check_names: bool) -> Harness<'static, ViewerApp> {
     clean_profile();
     let mut h = Harness::builder()
@@ -77,7 +76,7 @@ fn main_screen_and_action_search_name_every_widget() {
 
 #[test]
 fn map_builder_add_undo_redo() {
-    let mut h = app(None);
+    let mut h = start_app(None, true);
     h.get_by_label_contains("Map Builder").click();
     settle(&mut h);
     assert!(shows(&h, "Items (15)"), "starter map has 15 items");
@@ -290,36 +289,92 @@ fn use_mesh_in(h: &mut Harness<'_, ViewerApp>, item: &str) {
 }
 
 #[test]
+fn photo_mode_names_every_widget() {
+    let mut h = start_app(None, true);
+    h.get_by_label("Photo Mode").click();
+    settle(&mut h);
+    assert!(
+        !shows(&h, "Nothing selected"),
+        "Photo Mode tab replaced Details"
+    );
+
+    // Open collapsed sections and add overlays so hidden controls are checked too.
+    h.get_by_label_contains("Pose").click_accesskit();
+    h.get_by_label_contains("Map backdrop").click_accesskit();
+    h.get_by_label("Depth of field (bokeh)").click_accesskit();
+    h.get_by_label("➕ Title").click_accesskit();
+    h.get_by_label("➕ Logo").click_accesskit();
+    settle(&mut h);
+    assert!(shows(&h, "Bind pose"));
+}
+
+#[test]
 fn use_in_character_builder_adds_the_mesh() {
-    let mut h = app(Some(mesh_package_folder("char")));
+    let mut h = start_app(Some(mesh_package_folder("char")), true);
     use_mesh_in(&mut h, "Use in Character Builder");
     assert!(shows(&h, "Sources (1)"), "the mesh is a source");
 
     // Asking again doesn't add a second copy.
     use_mesh_in(&mut h, "Use in Character Builder");
     assert!(shows(&h, "Sources (1)"));
+
+    // Open the nudge editor and build to check Export + Install widgets too.
+    h.get_all_by_label("⚙")
+        .next()
+        .expect("nudge button")
+        .click_accesskit();
+    h.get_by_label_contains("Build character").click_accesskit();
+    settle(&mut h);
+    assert!(shows(&h, "Nudge: Head"));
+    assert!(shows(&h, "Install into game"));
 }
 
 #[test]
 fn use_in_weapon_builder_adds_the_mesh() {
-    let mut h = app(Some(mesh_package_folder("weapon")));
+    let mut h = start_app(Some(mesh_package_folder("weapon")), true);
     use_mesh_in(&mut h, "Use in Weapon Builder");
     assert!(shows(&h, "Weapons (1)"), "the mesh is a weapon source");
+
+    // Open the nudge editor, enable a fire override, and build to check Export + Install widgets.
+    h.get_all_by_label("⚙")
+        .next()
+        .expect("nudge button")
+        .click_accesskit();
+    h.get_all_by_label("Speed")
+        .next()
+        .expect("Speed override checkbox")
+        .click_accesskit();
+    h.get_by_label_contains("Build weapon").click_accesskit();
+    settle(&mut h);
+    assert!(shows(&h, "Install into game"));
 }
 
 #[test]
 fn use_in_map_builder_adds_the_mesh() {
-    let mut h = app(Some(mesh_package_folder("map")));
+    let mut h = start_app(Some(mesh_package_folder("map")), true);
     use_mesh_in(&mut h, "Use in Map Builder");
     assert!(
         shows(&h, "Items (16)"),
         "the mesh joins the 15 starter items"
     );
+
+    // Select a Light and a Pickup so their Selected-item controls are checked too.
+    h.get_all_by_label("💡 Light")
+        .next()
+        .expect("Add Light button")
+        .click_accesskit();
+    settle(&mut h);
+    assert!(h
+        .query_by_role_and_label(Role::Slider, "Brightness")
+        .is_some());
+    h.get_by_label("➕ Pickup").click_accesskit();
+    settle(&mut h);
+    assert!(shows(&h, "Pickup item"));
 }
 
 #[test]
 fn map_export_log_says_what_to_do_next() {
-    let mut h = app(None);
+    let mut h = start_app(None, true);
     h.get_by_label_contains("Map Builder").click();
     settle(&mut h);
     h.get_by_label_contains("Build & export").click();

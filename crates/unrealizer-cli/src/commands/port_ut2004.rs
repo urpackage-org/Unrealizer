@@ -64,6 +64,9 @@ pub fn run(
     anim_pkgs: &[PathBuf],
     ut2004: Option<&Path>,
     output: &Path,
+    golem_bake: bool,
+    golem_donor_agent: Option<PathBuf>,
+    golem_rules_uc: bool,
     precision: bool,
     retarget_mode: Option<&str>,
     export_glb: Option<&Path>,
@@ -94,6 +97,14 @@ pub fn run(
         super::ue45::using_game(),
     );
 
+    if golem_bake
+        && (use_precision
+            || !matches!(from_lower, None | Some("auto" | "unreal2" | "u2"))
+            || source_ext_lower(source) != "gem")
+    {
+        anyhow::bail!("--golem-bake requires an Unreal II .gem source");
+    }
+
     if use_precision {
         return run_precision(
             source,
@@ -118,40 +129,10 @@ pub fn run(
         );
     }
 
-    let bundle = match from_lower {
-        Some("ut99") | Some("ue1") => load_ut99_source_with(
-            source,
-            asset,
-            &extra_paths,
-            ut2004_root.as_deref(),
-            ps2_clips,
-        )?,
-        Some("uc1") => load_uc1_source(source, package_in_umod, asset, &extra_paths)?,
-        Some("uc2") => load_uc2_source(source, asset, head, no_auto_head, &extra_paths)?,
-        Some("unreal2") | Some("u2") => load_unreal2_source(source, asset, &extra_paths)?,
-        Some("ut3") => load_ut3_source_with_head(source, asset, head, &extra_paths)?,
-        None | Some("auto") => load_port_source(
-            source,
-            package_in_umod,
-            asset,
-            head,
-            no_auto_head,
-            &extra_paths,
-            ut2004_root.as_deref(),
-        )?,
-        Some(other) => {
-            anyhow::bail!(
-                "unsupported --from `{other}` (supported: auto, ut99/ue1, uc1, uc2, unreal2/u2, ut3, ue4, ue5)"
-            )
-        }
-    };
-
-    let char_name = name
-        .map(String::from)
-        .unwrap_or_else(|| bundle.closure.character.name.clone());
-
-    let mut opts = PortOptions::new(char_name);
+    let mut opts = PortOptions::new(name.unwrap_or_default());
     opts.ut2004_root = ut2004_root.clone();
+    opts.golem_donor_agent = golem_donor_agent;
+    opts.golem_rules_uc = golem_rules_uc;
     opts.align_weapon_hold = !keep_source_grip;
     opts.keep_source_clips = keep_source_clips;
     if stock_footing {
@@ -164,7 +145,42 @@ pub fn run(
         .map(unrealizer_core::ut2004_port::voice::VoiceSpec::load)
         .transpose()?;
 
-    let result = port_bundle_to_ut2004(bundle, &opts)?;
+    let mut result = if golem_bake {
+        unrealizer_core::ut2004_port::golem_bake::port(source, asset, &extra_paths, opts)?
+    } else {
+        let bundle = match from_lower {
+            Some("ut99") | Some("ue1") => load_ut99_source_with(
+                source,
+                asset,
+                &extra_paths,
+                ut2004_root.as_deref(),
+                ps2_clips,
+            )?,
+            Some("uc1") => load_uc1_source(source, package_in_umod, asset, &extra_paths)?,
+            Some("uc2") => load_uc2_source(source, asset, head, no_auto_head, &extra_paths)?,
+            Some("unreal2") | Some("u2") => load_unreal2_source(source, asset, &extra_paths)?,
+            Some("ut3") => load_ut3_source_with_head(source, asset, head, &extra_paths)?,
+            None | Some("auto") => load_port_source(
+                source,
+                package_in_umod,
+                asset,
+                head,
+                no_auto_head,
+                &extra_paths,
+                ut2004_root.as_deref(),
+            )?,
+            Some(other) => {
+                anyhow::bail!(
+                    "unsupported --from `{other}` (supported: auto, ut99/ue1, uc1, uc2, unreal2/u2, ut3, ue4, ue5)"
+                )
+            }
+        };
+
+        if name.is_none() {
+            opts.name = bundle.closure.character.name.clone();
+        }
+        port_bundle_to_ut2004(bundle, &opts)?
+    };
 
     // When `--compile --strict` is set, validate pre-compile gates BEFORE touching
     // the live UT2004 install directory or invoking `ucc make`.
@@ -180,6 +196,19 @@ pub fn run(
         enforce_strict(strict, None, result.summary.verification.as_ref(), true)?;
     }
 
+    // --compile redirects package sources to the install. Keep per-character
+    // bake reports in the requested output directory in both modes.
+    if golem_bake {
+        if golem_rules_uc {
+            check_rules_collision(stage_root, &result.files)?;
+        }
+        write_bake_report(
+            output,
+            ut2004_root.as_deref(),
+            &result.summary.package_name,
+            &mut result.files,
+        )?;
+    }
     // Write staged UT2004 package sources (.psk, .psa, .tga, .uc, .upl, port_report.json).
     write_staged_files(stage_root, &result.files)?;
 
@@ -187,6 +216,20 @@ pub fn run(
         let install = ut2004_install
             .as_ref()
             .expect("checked above when compile is true");
+        if golem_bake && golem_rules_uc {
+            // UCC skips existing .u files. Rebuild the shared rules package
+            // even on the second and subsequent characters in this tree.
+            use unrealizer_core::script::compile;
+            let plan = compile::plan(install, "U2AnimRuntime").map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(plan.can_run(), "{}", plan.problems.join("; "));
+            compile::register(&plan)?;
+            let runtime = compile::run(&plan)?;
+            anyhow::ensure!(
+                runtime.success,
+                "U2AnimRuntime compile failed:\n{}",
+                runtime.log
+            );
+        }
         Some(run_compile_and_verify(
             install,
             &result.summary.package_name,
@@ -658,6 +701,56 @@ fn resolve_stage_root<'a>(
     }
 }
 
+// Unreal class names are case-insensitive even on case-sensitive build hosts.
+// Check before writing sidecars or replacing any shared package sources.
+fn check_rules_collision(root: &Path, files: &HashMap<PathBuf, Vec<u8>>) -> anyhow::Result<()> {
+    let classes = Path::new("U2AnimRuntime/Classes");
+    let dir = root.join(classes);
+    if !dir.try_exists()? {
+        return Ok(());
+    }
+    let generated = files
+        .keys()
+        .filter(|p| p.parent() == Some(classes))
+        .filter_map(|p| p.file_name())
+        .find(|n| n.to_string_lossy().starts_with("U2AnimRules_"))
+        .context("missing generated Golem rules class")?;
+    for entry in std::fs::read_dir(dir)? {
+        if entry?.file_name().eq_ignore_ascii_case(generated) {
+            anyhow::bail!(
+                "duplicate Golem rules class {}",
+                generated.to_string_lossy()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn write_bake_report(
+    output: &Path,
+    install: Option<&Path>,
+    name: &str,
+    files: &mut HashMap<PathBuf, Vec<u8>>,
+) -> anyhow::Result<()> {
+    std::fs::create_dir_all(output)?;
+    let root = output.canonicalize()?;
+    if install.map(Path::canonicalize).transpose()?.as_ref() == Some(&root)
+        || unrealizer_core::games::identify(&root) == Some(Game::Ut2004)
+    {
+        anyhow::bail!(
+            "--golem-bake requires an output directory separate from the UT2004 install root"
+        );
+    }
+    let path = PathBuf::from(format!("{name}.bake_report.json"));
+    let bytes = files.remove(&path).context("missing Golem bake report")?;
+    let mut sidecars = HashMap::from([(path, bytes)]);
+    let rules = PathBuf::from(format!("{name}.anim_rules.json"));
+    if let Some(data) = files.remove(&rules) {
+        sidecars.insert(rules, data);
+    }
+    write_staged_files(output, &sidecars)
+}
+
 fn write_staged_files(stage_root: &Path, files: &HashMap<PathBuf, Vec<u8>>) -> anyhow::Result<()> {
     std::fs::create_dir_all(stage_root)
         .with_context(|| format!("creating output dir {}", stage_root.display()))?;
@@ -998,6 +1091,114 @@ fn resolve_ut2004_install_optional(explicit: Option<&Path>) -> anyhow::Result<Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_rules_are_rejected_case_insensitively() {
+        let tmp = std::env::temp_dir().join(format!("rules-{}", std::process::id()));
+        let dir = tmp.join("U2AnimRuntime/Classes");
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = HashMap::from([(
+            PathBuf::from("U2AnimRuntime/Classes/U2AnimRules_Demo.uc"),
+            vec![],
+        )]);
+        std::fs::write(dir.join("U2AnimRules_Other.uc"), []).unwrap();
+        check_rules_collision(&tmp, &files).unwrap();
+        std::fs::write(dir.join("u2animrules_DEMO.uc"), []).unwrap();
+        assert!(check_rules_collision(&tmp, &files).is_err());
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn flag_off_marine_port_hashes_if_installed() {
+        use sha2::{Digest, Sha256};
+        let Some(home) = std::env::home_dir() else {
+            return;
+        };
+        let Some(root) = default_steam_roots(&home)
+            .into_iter()
+            .map(|p| p.join("steamapps/common"))
+            .find(|p| {
+                p.join(
+                    "Unreal II The Awakening/Meshes/Characters/MarineMedium/MarineMediumBody.gem",
+                )
+                .is_file()
+                    && p.join("Unreal Tournament 2004/Animations/HumanMaleA.ukx")
+                        .is_file()
+            })
+        else {
+            return;
+        };
+        let source = root
+            .join("Unreal II The Awakening/Meshes/Characters/MarineMedium/MarineMediumBody.gem");
+        let mut opts = PortOptions::new("MarineMedium");
+        opts.ut2004_root = Some(root.join("Unreal Tournament 2004"));
+        opts.team_search_paths = team_search_paths(&source, &[]);
+        let bundle = load_unreal2_source(&source, None, &[]).unwrap();
+        let output = port_bundle_to_ut2004(bundle, &opts).unwrap();
+        assert_eq!(output.files.len(), 7);
+        for (ext, expected) in [
+            (
+                "psa",
+                "6f04af1da1b5d8fbee913f25e66b3d041d96f01054cf4f4388bd843e69e80602",
+            ),
+            (
+                "psk",
+                "5c823065d700532ded87370dc53c44178a92e94554fcc56e57ccded6a027787e",
+            ),
+        ] {
+            let path = PathBuf::from(format!("MarineMedium/Models/MarineMedium.{ext}"));
+            assert_eq!(
+                format!("{:x}", Sha256::digest(&output.files[&path])),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn compile_keeps_named_bake_reports_out_of_install() {
+        let tmp = std::env::temp_dir().join(format!("bake-stage-{}", std::process::id()));
+        let install = tmp.join("sandbox");
+        let output = tmp.join("out");
+        std::fs::create_dir_all(&install).unwrap();
+        for name in ["Marine", "Aida"] {
+            let report = format!("{name}.bake_report.json");
+            let mut files = HashMap::from([
+                (PathBuf::from(&report), name.as_bytes().to_vec()),
+                (PathBuf::from(format!("{name}.anim_rules.json")), vec![]),
+                (
+                    PathBuf::from(format!("U2AnimRuntime/Classes/U2AnimRules_{name}Mesh.uc")),
+                    vec![],
+                ),
+                (PathBuf::from("port_report.json"), vec![]),
+            ]);
+            assert!(
+                write_bake_report(&install.join("."), Some(&install), name, &mut files).is_err()
+            );
+            write_bake_report(&output, Some(&install), name, &mut files).unwrap();
+            write_staged_files(&install, &files).unwrap();
+            assert!(!install.join(report).exists());
+            let sidecar = format!("{name}.anim_rules.json");
+            assert!(output.join(&sidecar).exists());
+            assert!(!install.join(sidecar).exists());
+            assert!(install
+                .join(format!("U2AnimRuntime/Classes/U2AnimRules_{name}Mesh.uc"))
+                .is_file());
+        }
+        assert!(install.join("port_report.json").exists());
+        std::fs::create_dir_all(install.join("System")).unwrap();
+        std::fs::write(install.join("System/UT2004.ini"), []).unwrap();
+        let mut files = HashMap::from([(PathBuf::from("Aida.bake_report.json"), vec![])]);
+        assert!(write_bake_report(&install, None, "Aida", &mut files).is_err());
+        assert_eq!(
+            std::fs::read(output.join("Marine.bake_report.json")).unwrap(),
+            b"Marine"
+        );
+        assert_eq!(
+            std::fs::read(output.join("Aida.bake_report.json")).unwrap(),
+            b"Aida"
+        );
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[test]
     fn routing_prefers_explicit_ue1_to_ue3_extensions_over_using_game() {

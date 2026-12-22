@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jared Fisher and Unrealizer contributors
+
 //! UE3 `PhysicsAsset`: the ragdoll bodies (`RB_BodySetup`: bone name and
 //! `AggGeom` shapes in bone space, Unreal units) and joints
 //! (`RB_ConstraintSetup`: the two bones, their frames and swing/twist limits).

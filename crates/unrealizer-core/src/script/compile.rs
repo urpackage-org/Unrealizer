@@ -139,6 +139,10 @@ pub fn plan(install: &GameInstall, package: &str) -> Result<CompilePlan, String>
     }
     let root = &install.root;
     let mut problems = Vec::new();
+    // OldUnreal 3374 includes a native Linux UCC alongside UCC.exe.
+    let native = cfg!(target_os = "linux")
+        && install.game == Game::Ut2004
+        && root.join("System/UCC").is_file();
     // UT3 under Proton must use the prefix the game itself runs in. UT99 and
     // UT2004 keep everything in the install folder, so system Wine is fine;
     // their Proton build is the fallback when Wine isn't installed.
@@ -147,7 +151,7 @@ pub fn plan(install: &GameInstall, package: &str) -> Result<CompilePlan, String>
     } else {
         find_on_path("wine")
     };
-    let proton = if cfg!(windows) {
+    let proton = if cfg!(windows) || native {
         None
     } else {
         match install.game {
@@ -157,7 +161,7 @@ pub fn plan(install: &GameInstall, package: &str) -> Result<CompilePlan, String>
             _ => None,
         }
     };
-    let launcher = if cfg!(windows) {
+    let launcher = if cfg!(windows) || native {
         None
     } else if let Some(p) = &proton {
         Some(p.wine.clone())
@@ -179,8 +183,12 @@ pub fn plan(install: &GameInstall, package: &str) -> Result<CompilePlan, String>
             } else {
                 (system.join("UT2004.ini"), Dialect::Ue2)
             };
-            let compiler = find_file(&system, &["UCC.exe", "ucc.exe"])
-                .unwrap_or_else(|| system.join("UCC.exe"));
+            let compiler = if native {
+                system.join("UCC")
+            } else {
+                find_file(&system, &["UCC.exe", "ucc.exe"])
+                    .unwrap_or_else(|| system.join("UCC.exe"))
+            };
             if !compiler.is_file() {
                 problems.push(format!("No UCC.exe in {}.", system.display()));
             }
@@ -195,7 +203,11 @@ pub fn plan(install: &GameInstall, package: &str) -> Result<CompilePlan, String>
                 ini_line: format!("EditPackages={package}"),
                 compiler,
                 launcher,
-                args: vec!["make".into()],
+                args: if native {
+                    vec!["make".into(), "-nohomedir".into()]
+                } else {
+                    vec!["make".into()]
+                },
                 env: proton.as_ref().map(Proton::env).unwrap_or_default(),
                 working_dir: system,
                 problems,

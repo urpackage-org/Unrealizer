@@ -1361,8 +1361,8 @@ impl<'a> LmhReader<'a> {
             results.push(row);
         }
         let step = count * num_elems;
-        for plane in 0..components {
-            self.offsets[plane] += step;
+        for offset in self.offsets.iter_mut().take(components) {
+            *offset += step;
         }
         Ok(results)
     }

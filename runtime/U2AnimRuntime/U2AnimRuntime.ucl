@@ -1,0 +1,1 @@
+Mutator=(ClassName=U2AnimRuntime.U2AnimMutator,GroupName=U2AnimRuntime,IconMaterialName=MutatorArt.nosym,FriendlyName=U2AnimRuntime.U2AnimMutator.FriendlyName,Description=U2AnimRuntime.U2AnimMutator.Description,FallbackName="Unreal II animation runtime",FallbackDesc="Apply Golem animation rules to registered Unreal II meshes.")

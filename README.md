@@ -232,21 +232,21 @@ Run `unrealizer support` (or read [docs/games.md](docs/games.md)) for the full p
 
 ## Feature status
 
-Everything is still in testing. Here is how much testing each part has had:
+Everything is still in testing. On 2026-12-17 we ran 13 official game installs through it: 17,270 of 17,448 packages opened, and 99% of about 257,000 assets converted, 6% of them with warnings. That was just before v0.3.33. [Full results and known problems](docs/test-results.md).
 
 | Feature | Status | Tested so far |
 | --- | --- | --- |
-| Converting characters, weapons, textures and sounds (UE1-UE3) | In testing | Run over every supported official game install. Some packages still convert wrong. |
-| Maps and static meshes (UE1-UE3) | In testing | Stock maps from the supported games. Not every map feature carries over. |
-| UE4 / UE5 games | In testing | UT4 and the UE4/UE5 games in our test sweeps. Many UE4/UE5 games change the format, so some won't read. |
+| Converting characters, weapons, textures and sounds (UE1-UE3) | In testing | 12 game installs. No mesh or texture failed; 1,968 Unreal Championship sounds did. |
+| Maps and static meshes (UE1-UE3) | In testing | 1,041 of 1,042 maps converted, most with warnings. All 45,547 static meshes converted, a quarter with warnings. |
+| UE4 / UE5 games | In testing | All 13,354 UT4 packages opened. No official UE5 game tested. Many UE4/UE5 games change the format, so some won't read. |
 | Pre-release package versions | New, in testing | Only a few package versions per engine; see [docs/games.md](docs/games.md). |
-| 3D viewer and Photo mode | In testing | Automated UI tests and regular use. |
+| 3D viewer and Photo mode | In testing | Automated UI tests and regular use. `unrealizer render` draws many static meshes white. |
 | Character and weapon mixer | In testing | The showcase mixes are rebuilt and checked each release. Other combinations can come out wrong. |
 | UT2004 installs (`mix --install`) | In testing | Automated checks, plus in-game checks on some characters and weapons. |
 | UT2004 character porting | New, in testing | UT99, UC1, UC2, Unreal II and UT3 characters, checked by automated measurements; some also checked in game. Not perfect yet. |
 | Movie mode | New, in testing | A few sample scenes. |
 | Weight transfer (`transfer-weights`) | New, in testing | Epic's PS2 UT99 characters, scored against Epic's own weights. |
-| Map builder, UnrealScript, 3D printing, batch, Blender add-on, MCP server | In testing | Automated tests on sample files. |
+| Map builder, UnrealScript, 3D printing, batch, Blender add-on, MCP server | In testing | Automated tests on sample files. Splitting a 3D print can hang on a tiny broken mesh. |
 
 ## Roadmap
 

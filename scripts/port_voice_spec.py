@@ -400,7 +400,7 @@ def build(name: str, install: Path, keep_external: set[str] | None = None) -> di
     if vpath:
         t = vpath.read_text(errors="replace")
         vname = (re.search(r'VoicePackName="([^"]*)"', t) or [None, None])[1]
-        gender = "female" if "VG_Female" in t else "male"
+        gender = "female" if "VG_Female" in t or "FemaleVoice" in (base or "") else "male"
     out = {
         "voice_name": vname or f"{name} (UC1)",
         "gender": gender or "female",

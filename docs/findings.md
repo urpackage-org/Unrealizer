@@ -1095,6 +1095,14 @@ sweep on UC2, Unreal II, UT2004, UT3 Xbox 360, UT99 Dreamcast and UT4.
 
 ## Mathematical UT2004 character porting (`ut2004_port`, `port-ut2004`, `verify-ut2004`) (2026-12-09)
 
+- **Unreal II body tags and voice registration (2026-12-22)**. The old
+  `ut_<tag>` leaves had no skin weights. Hiding a leaf left its parent limb
+  visible. The port now points `spine` at `Bip01 Spine1`, the thigh tags at
+  the thighs, and the forearm and head tags at their corresponding joints.
+  The gun still uses its calibrated helper. A synthetic port test checks
+  all six `MESH ATTACHNAME` lines, the voice class, and its `System/<Pkg>.int`
+  registration. Roster tests check inherited voice gender and explicit
+  `BotUse=0`. In-game dismemberment and voice selection remain unverified.
 - **Shared UE2 FK & archetype-matched calibration (`ut2004_port/{pose,calibrate,verify}.rs`)**:
   - UE2 `USkeletalMesh` / `.psk` / `.psa` bind and animation rotations conjugate every non-root bone (`i > 0`) while keeping bone `0` un-conjugated (`fk`), and `ULodMesh` placement applies `(rot(p) - origin) * scale` (`PawnXf`). Solving scale and floor Z directly against live stock UT2004 archetypes (`HumanMaleA.MercMaleD`, `HumanFemaleA.MercFemaleA`, `SkaarjAnims.Skaarj2`, `Jugg.JuggMaleA`, `Bot.BotA`) lands height within `0.0%` and idle floor drift at `0.00 UU`.
   - Cross-rig bone classification (`classify_bone` / `find_joint`) spans Biped (`Bip01 *`), UT3 (`b_*`), UC2 (`nf_b_*`/`sk_b_*`), Mixamo, and UE4/5 (`hand_r`). Biped-only `Bone_weapon` `barrel_dot` checks are gated to `same_rig_family` (`>= 80%` bone name overlap) so non-Biped rigs do not false-fail.

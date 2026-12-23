@@ -541,9 +541,14 @@ pub fn character_files_with_team(
         .chain(material_names.first())
         .any(|n| n.contains("Female"));
     let sex = if female { "Female" } else { "Male" };
+    let species = stock.species.as_deref().unwrap_or("xGame.SPECIES_Human");
+    let race = if species.to_ascii_lowercase().contains("skaarj") {
+        "Skaarj"
+    } else {
+        "Human"
+    };
     let mut player = format!(
-        "Player=(DefaultName=\"{name}\",Mesh={name}.{mesh_name},Species={},Sex={sex}",
-        stock.species.as_deref().unwrap_or("xGame.SPECIES_Human")
+        "Player=(DefaultName=\"{name}\",Mesh={name}.{mesh_name},Species={species},Sex={sex},Race=\"{race}\",BotUse=3"
     );
     if let Some(b) = skin_ref(0) {
         let _ = write!(player, ",BodySkin={b}");
@@ -1070,6 +1075,7 @@ mod tests {
         assert!(upl.contains("Sex=Female"));
         assert!(upl.contains(",Portrait=PlayerPictures.cEgyptFemaleA,"));
         assert!(upl.contains(",Species=xGame.SPECIES_Merc,"));
+        assert!(upl.contains(",Race=\"Human\",BotUse=3,"));
         assert!(
             !uc.contains("MercFemaleBHeadA"),
             "unused slot dropped:\n{uc}"
@@ -1078,6 +1084,17 @@ mod tests {
         let tga = &files[&PathBuf::from("NightMerc/Textures/EgyptFemaleAHeadA.tga")];
         assert_eq!(tga.len(), 18 + 8);
         assert_eq!(&tga[18..22], &[3, 2, 1, 4]);
+    }
+
+    #[test]
+    fn skaarj_player_record_uses_species_race() {
+        let stock = StockContent {
+            species: Some("xGame.SPECIES_Skaarj".into()),
+            ..Default::default()
+        };
+        let files = character_files(&closure(), "Alien", None, &stock).unwrap();
+        let upl = String::from_utf8_lossy(&files[&PathBuf::from("System/Alien.upl")]);
+        assert!(upl.contains(",Race=\"Skaarj\",BotUse=3,"));
     }
 
     #[test]

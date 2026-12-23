@@ -86,7 +86,8 @@ UNREAL2: dict[str, dict] = {
     "U2HawkinsSB": u2("Hawkins", "SectorCommander/SectorCommander.gem", "SectorCommander", None, PLAYER_RAG, donor="Armor"),
     # U2XMP (Special Edition) classes: UT2004-style meshes with their own
     # animations; A is the blue team's model, B the red's.
-    **{f"U2{c}{t}SB": {"pack": f"{c}{t}", "xmp": f"Animations/{c}.ukx", "asset": f"{c}{t}", "ragdoll": None}
+    **{f"U2{c}{t}SB": {"pack": f"{c}{t}", "xmp": f"Animations/{c}.ukx", "asset": f"{c}{t}",
+                       "ragdoll": (pvs.STOCK_KA, "Male2")}
        for c in ("Ranger", "Tech", "Gunner") for t in "AB"},
 }
 
@@ -107,29 +108,46 @@ def pack_records(upl: Path) -> dict[str, dict[str, str]]:
 
 def register_u2(port: str, c: dict, rec: dict[str, str]) -> None:
     """Teach port_voice_spec this port: voice, sound group, effects, ragdoll."""
-    voice = rec["Voice"].split(".")[-1]  # U2Voice_M21Marine
+    voice = rec["Voice"].strip('"').split(".")[-1]  # U2Voice_M21Marine
+    vpath = pvs.U2 / f"{voice}.uc"
+    source = pvs.strip_comments(vpath.read_text(errors="replace"))
+    parent = re.search(r"\bclass\s+\w+\s+extends\s+([\w.]+)", source, re.I)
+    base = parent.group(1) if parent else "xVoicePack"
+    if "." not in base:
+        base = f"XGame.{base}"
     species = rec["species"].split(".")[-1]  # SpeciesU2_M21Marine
     sg = pvs.U2 / f"U2SG_{voice.removeprefix('U2Voice_')}.uc"
     if not sg.exists():
         sg = pvs.U2 / f"U2SG_{species.removeprefix('SpeciesU2_')}.uc"
-    pvs.PORTS[port] = (pvs.U2 / f"{voice}.uc", ("uc", sg), None, f"U2 pack {c['pack']}'s voice")
+    pvs.PORTS[port] = (vpath, ("uc", sg), base, f"U2 pack {c['pack']}'s voice")
     pvs.FX[port] = (species, [("U2CharFX", pvs.U2), ("U2GoreFX", pvs.U2_GORE)], rec["Mesh"])
     if c["ragdoll"]:
-        gem, asset = c["ragdoll"]
-        pvs.RAGDOLLS[port] = (U2_CHARS / gem, asset, [])
+        source, asset = c["ragdoll"]
+        path = Path(source)
+        if not path.is_absolute():
+            path = U2_CHARS / path
+        pvs.RAGDOLLS[port] = (path, asset, [])
     else:
         pvs.RAGDOLLS.pop(port, None)
 
 
 def release_record(upl: Path, rec: dict[str, str]) -> None:
-    """Give a port's player record the pack's display name, portrait and
-    description (`Text`), so the menu shows what the release pack showed."""
+    """Restore the release pack's menu fields, race and bot availability."""
     line = upl.read_text(encoding="latin-1")
     name = re.search(r'DefaultName=("[^"]*")', rec["_line"]).group(1)
     text = re.search(r'Text="([^"]*)"', rec["_line"])
     line = re.sub(r'DefaultName="[^"]*"', f"DefaultName={name}", line)
     if rec.get("Portrait"):
         line = re.sub(r"Portrait=[^,)]*", f'Portrait={rec["Portrait"]}', line)
+    # Read complete quoted values so commas in the bio don't start new fields.
+    fields = {k.lower(): v for k, v in re.findall(r'[(,]\s*(\w+)\s*=\s*("[^"]*"|[^,)]*)', rec["_line"])}
+    for key, value in (("Race", fields.get("race")), ("BotUse", fields.get("botuse", "3"))):
+        if value is None:
+            continue  # Keep the writer's species-based race.
+        field = f"{key}={value}"
+        line, count = re.subn(rf'(?<=[(,]){key}=("[^"]*"|[^,)]*)', lambda _: field, line, flags=re.I)
+        if not count:
+            line = line.replace("Player=(", f"Player=({field},", 1)
     if text and "Text=" not in line:
         line = line.replace(",Menu=", f',Text="{text.group(1)}",Menu=', 1)
     upl.write_text(line, encoding="latin-1")
@@ -160,7 +178,7 @@ def main() -> int:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--only", default="", help="comma-separated port names")
     ap.add_argument("--bin", type=Path, default=HERE.parent / "target/release/unrealizer")
-    ap.add_argument("--ut2004", type=Path, help="write into this UT2004 folder (a sandbox) instead of --out")
+    ap.add_argument("--ut2004", type=Path, help="UT2004 reference folder and destination when using --compile")
     ap.add_argument("--compile", action="store_true", help="with --ut2004: build the .u packages there")
     ap.add_argument("--release", action="store_true",
                     help="release names: no SB suffix; the pack's display name, portrait and description")
@@ -169,6 +187,8 @@ def main() -> int:
     ap.add_argument("--no-voice", action="store_true", help="skip voice, sounds and effects (quick animation tests)")
     ap.add_argument("--install", type=Path, default=pvs.LIVE, help="UT2004 install to read stock sounds from")
     a = ap.parse_args()
+    # The CLI writes to the UT2004 folder only when compiling.
+    install = a.ut2004 if a.compile else None
     roster = ROSTERS[a.roster]
     only = {n for n in a.only.split(",") if n}
     recs = pack_records(U2_UPL)
@@ -230,14 +250,13 @@ def main() -> int:
             entry["missing_sounds"] = len(spec["source"].get("missing", []))
         else:
             entry["note"] = f"no {c['pack']} record in the pack's .upl: stock voice"
+        stage = install or a.out / name
         if a.ut2004:
             cmd += ["--ut2004", str(a.ut2004)] + (["--compile"] if a.compile else [])
-            if a.golem_bake:
-                # The bake report needs a folder of its own, and the port
-                # refuses to replace its rules class from an earlier run.
-                cmd += ["-o", str(a.out / name)]
+            if a.golem_bake and install:
+                # The port refuses to replace a rules class from an earlier run.
                 (a.ut2004 / f"U2AnimRuntime/Classes/U2AnimRules_{name}Mesh.uc").unlink(missing_ok=True)
-        else:
+        if not install or a.golem_bake:  # Bake reports always need a folder of their own.
             cmd += ["-o", str(a.out / name)]
         r = subprocess.run(cmd, capture_output=True, text=True)
         if os.environ.get("UNREALIZER_DEBUG_TURN"):
@@ -246,12 +265,12 @@ def main() -> int:
             res = json.loads(r.stdout)
         except json.JSONDecodeError:
             # A Golem bake prints more than the report; the file has it.
-            saved = (a.ut2004 or a.out / name) / "port_report.json"
+            saved = stage / "port_report.json"
             res = json.loads(saved.read_text()) if r.returncode == 0 and saved.is_file() else {}
             if res.get("package_name") != name:
                 res = {}
         entry["ok"] = r.returncode == 0
-        if entry["ok"] and a.ut2004 and a.compile and not (a.ut2004 / "System" / f"{name}.u").exists():
+        if entry["ok"] and install and not (install / "System" / f"{name}.u").exists():
             entry["ok"], r = False, subprocess.CompletedProcess([], 1, "", "compile failed: see System/UCC.log")
         notes = res.get("notes", [])
         entry["stock_baseline"] = res.get("stock_baseline")
@@ -260,8 +279,8 @@ def main() -> int:
             # only holds the last one.
             (rpath.parent / "port_reports").mkdir(parents=True, exist_ok=True)
             (rpath.parent / "port_reports" / f"{name}.json").write_text(json.dumps(res, indent=1) + "\n")
-        if a.release and entry["ok"] and rec and a.ut2004:
-            release_record(a.ut2004 / "System" / f"{name}.upl", rec)
+        if a.release and entry["ok"] and rec:
+            release_record(stage / "System" / f"{name}.upl", rec)
         entry["warnings"] = [n for n in notes if n.lower().startswith("warning")]
         entry["ragdoll"] = next((n for n in notes if n.startswith("ragdoll ")), None)
         if not entry["ok"]:
@@ -274,7 +293,7 @@ def main() -> int:
         write_portcheck_config(rpath.parent / "portcheck.toml", a.ut2004, report)
     ran = [e for n, e in report.items() if not only or n in only]
     good = sum(e["ok"] for e in ran)
-    print(f"DONE: {good} of {len(ran)} ported -> {a.ut2004 or a.out}")
+    print(f"DONE: {good} of {len(ran)} ported -> {install or a.out}")
     return 0 if good == len(ran) else 1
 
 

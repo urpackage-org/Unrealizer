@@ -836,18 +836,53 @@ fn floor_track_pass(
 pub struct StockSocket {
     /// Name UT2004 script asks for (`righthand`, `head`, `lfoot`, ...).
     pub tag: String,
-    /// Helper bone added to the port for it.
+    /// A body joint or a calibrated helper bone.
     pub bone: String,
     /// `ATTACHNAME` YAW/PITCH/ROLL bytes, as stock uses for this tag.
     pub rot: Option<(i32, i32, i32)>,
 }
 
-/// UT2004's attach points on stock Biped meshes, measured live (`GetBoneCoords`
-/// on stock pawns equals these bones' frames exactly): tag, stock bone, the
-/// port joint it sits on, and the `ATTACHNAME` rotator. `righthand` carries the
-/// third-person gun (`xPawn.GetWeaponBoneFor`); `head` places the headshot
-/// zone (`Pawn.HeadBone`, offset along its X axis); the rest place blood,
-/// gibs and the speed-combo trails.
+/// xPawn.HideBone scales the tagged bone and its children. A helper leaf
+/// carries no vertices, so these tags must name the actual body joints.
+pub(super) fn body_sockets(rig: &Rig<'_>) -> Vec<StockSocket> {
+    use crate::mixer::rig::{CanonicalBone::*, RigMap};
+
+    let skeleton = &rig.mesh.skeleton;
+    let map = RigMap::build(skeleton, &HashMap::new());
+    // Use exact landmarks. Falling back to a canonical ancestor could hide
+    // the pelvis for a missing thigh. Spine1 sits above the leg branches.
+    [
+        ("head", Head),
+        ("spine", Spine),
+        ("lthigh", LeftThigh),
+        ("rthigh", RightThigh),
+        ("lfarm", LeftForearm),
+        ("rfarm", RightForearm),
+    ]
+    .into_iter()
+    .filter_map(|(tag, landmark)| {
+        let joint = match landmark {
+            Spine => rig.bone("Bip01 Spine1"),
+            Head => find_joint(rig, "head"),
+            LeftForearm => find_joint(rig, "lelbow"),
+            RightForearm => find_joint(rig, "relbow"),
+            _ => None,
+        }
+        .or_else(|| map.landmarks.get(&landmark).copied())?;
+        let bone = &skeleton.bones[joint].name;
+        if bone.eq_ignore_ascii_case(tag) || bone.eq_ignore_ascii_case(&format!("ut_{tag}")) {
+            return None;
+        }
+        Some(StockSocket {
+            tag: tag.into(),
+            bone: bone.clone(),
+            rot: None,
+        })
+    })
+    .collect()
+}
+
+/// UT2004 weapon and effect sockets that need stock orientation.
 /// (tag, stock bone, port joint role, `ATTACHNAME` yaw/pitch/roll).
 type SocketRow = (
     &'static str,
@@ -858,19 +893,13 @@ type SocketRow = (
 
 const STOCK_SOCKETS: &[SocketRow] = &[
     ("righthand", "Bone_weapon", "rhand", Some((128, 64, 64))),
-    ("head", "Bip01 Head", "head", None),
-    ("spine", "Bip01 Spine", "spine", None),
-    ("lthigh", "Bip01 L Calf", "lknee", None),
-    ("rthigh", "Bip01 R Calf", "rknee", None),
-    ("lfarm", "Bip01 L Forearm", "lelbow", None),
-    ("rfarm", "Bip01 R Forearm", "relbow", None),
     ("lfoot", "Bip01 L Foot", "lfoot", None),
     ("rfoot", "Bip01 R Foot", "rfoot", None),
     ("lshoulder", "Bip01 L Clavicle", "lclav", None),
     ("rshoulder", "Bip01 R Clavicle", "rclav", None),
 ];
 
-/// Give a port every UT2004 attach point stock has, each on a new leaf bone
+/// Register body joints directly. Add weapon and effect tags on leaf bones
 /// whose pawn-space frame at Idle_Rifle frame 0 equals the stock bone's
 /// (`righthand`: placed where stock's `Bone_weapon` sits from stock's gun
 /// hand, scaled by body height). Tags the port's own skeleton already
@@ -897,11 +926,6 @@ pub fn add_stock_sockets(
     let rg = stock_rig.globals_at(Some(stock_idle), 0.0);
     let port_joint = |role: &str| -> Option<usize> {
         match role {
-            "spine" => {
-                let p = find_joint(&rig, "pelvis")?;
-                let h = find_joint(&rig, "head")?;
-                chain_between(&rig, p, h)?.first().copied()
-            }
             "lclav" | "rclav" => {
                 let side = &role[..1];
                 let (upper, _, _) =
@@ -938,7 +962,7 @@ pub fn add_stock_sockets(
         plan.push((tag, pb, want_rot, want_pos, rot));
     }
     if plan.is_empty() {
-        return Vec::new();
+        return body_sockets(&rig);
     }
     let first_new = ch.skeleton.bones.len();
     for (tag, pb, ..) in &plan {
@@ -994,6 +1018,7 @@ pub fn add_stock_sockets(
         });
     }
     ch.sync_mesh_skeleton();
+    out.extend(body_sockets(&rig));
     out
 }
 
@@ -2795,6 +2820,8 @@ mod tests {
         let tags: Vec<&str> = sockets.iter().map(|s| s.tag.as_str()).collect();
         assert_eq!(tags, ["righthand", "rfarm"]);
         assert_eq!(sockets[0].rot, Some((128, 64, 64)));
+        assert_eq!(sockets[1].bone, "Bip01 R Forearm");
+        assert_eq!(ch.skeleton.bones.len(), 5, "only the gun needs a helper");
         let rig = Rig::new(&ch.mesh);
         let b = rig.bone(&sockets[0].bone).unwrap();
         let g = rig.bind_global.clone();
@@ -2804,6 +2831,34 @@ mod tests {
         let off = sub(stock_rig.bone_pawn(&rg, 4), stock_rig.bone_pawn(&rg, 3));
         let want_pos = add(rig.bone_pawn(&g, 3), scale(off, 2.0));
         assert!(len(sub(rig.bone_pawn(&g, b), want_pos)) < 1e-3);
+    }
+
+    #[test]
+    fn body_tags_follow_mapped_joints_without_a_stock_pose() {
+        let mut mesh = IrSkeletalMesh::new("Mapped");
+        for (name, parent) in [
+            ("b_Hips", -1),
+            ("b_Spine", 0),
+            ("b_Head", 1),
+            ("b_LeftLegUpper", 0),
+            ("b_RightForeArm", 1),
+        ] {
+            mesh.skeleton.add_bone(IrBone::new(name, parent));
+        }
+        let sockets = body_sockets(&Rig::new(&mesh));
+        let tags: HashMap<_, _> = sockets
+            .iter()
+            .map(|s| (s.tag.as_str(), s.bone.as_str()))
+            .collect();
+        assert_eq!(
+            tags,
+            HashMap::from([
+                ("spine", "b_Spine"),
+                ("head", "b_Head"),
+                ("lthigh", "b_LeftLegUpper"),
+                ("rfarm", "b_RightForeArm"),
+            ])
+        );
     }
 
     #[test]

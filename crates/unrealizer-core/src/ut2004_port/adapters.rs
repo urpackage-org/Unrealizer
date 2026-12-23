@@ -388,7 +388,7 @@ pub fn load_uc2_source(
                 rot: None,
             });
             notes.push(format!(
-                "bound akimbo socket TAG=\"bip01 l hand\" onto real UC2 bone \"{lhand_bone}\""
+                "selected UC2 bone {lhand_bone:?} for the akimbo socket"
             ));
         }
     }

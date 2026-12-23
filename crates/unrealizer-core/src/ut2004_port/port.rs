@@ -28,12 +28,12 @@ use super::calibrate::{
     ScaleFloorSolution, WeaponBasisSolution,
 };
 use super::motion::{
-    add_stock_sockets, align_vehicle_seat, align_weapon_hold, detect_footstep_notifies,
-    is_standing_slot, match_locomotion_gait_rate, match_stock_floor_track, planted_foot_speed,
-    retarget_stock_clip, retarget_stock_clip_delta, retarget_stock_limbs_delta, retime_sequence,
-    seat_pelvis_height, shared_bones, shoulder_yaw_deg, smooth_upper_body_sequence,
-    straighten_trunk, synthesize_hit_flinch, synthesize_vehicle_driving, turn_whole_clip,
-    twist_trunk_back, unfit_for_stock_slot,
+    add_stock_sockets, align_vehicle_seat, align_weapon_hold, body_sockets,
+    detect_footstep_notifies, is_standing_slot, match_locomotion_gait_rate,
+    match_stock_floor_track, planted_foot_speed, retarget_stock_clip, retarget_stock_clip_delta,
+    retarget_stock_limbs_delta, retime_sequence, seat_pelvis_height, shared_bones,
+    shoulder_yaw_deg, smooth_upper_body_sequence, straighten_trunk, synthesize_hit_flinch,
+    synthesize_vehicle_driving, turn_whole_clip, twist_trunk_back, unfit_for_stock_slot,
 };
 use super::pose::{bounds, floor_z, len, sub, Rig};
 use super::team::{resolve_team_skin, TeamSkinReport, TextureSearch};
@@ -1767,45 +1767,34 @@ pub(super) fn stage(
             "PlayerPictures.cMercMaleAD".into()
         });
     }
-    // 5g. Gameplay attach points: every tag UT2004 script asks for
-    // (`righthand` for the third-person gun, `head` for headshots, gib and
-    // blood spots) on a helper bone matching stock's frame.
-    if calibrate_motion || bake.is_some() {
-        if let Some((_, ref stock_ch)) = stock_match {
-            let stock_mesh = stock_ch.mesh.clone();
-            let stock_rig = Rig::new(&stock_mesh);
-            let stock_idle = stock_ch
-                .animations
-                .iter()
-                .find(|a| a.name.eq_ignore_ascii_case("Idle_Rifle"));
-            if let Some(stock_idle) = stock_idle {
-                let subj_h = {
-                    let m = bundle.closure.character.mesh.clone();
-                    idle_h(&Rig::new(&m), &bundle.closure.character.animations)
-                };
-                let stock_h = idle_h(&stock_rig, &stock_ch.animations);
-                let sockets = add_stock_sockets(
-                    &mut bundle.closure.character,
-                    &stock_rig,
-                    stock_idle,
-                    subj_h,
-                    stock_h,
-                );
-                if !sockets.is_empty() {
-                    notes.push(format!(
-                        "added the stock UT2004 attach points {} (gun, headshot, gib and effect spots)",
-                        sockets.iter().map(|s| s.tag.as_str()).collect::<Vec<_>>().join(", ")
-                    ));
-                }
-                for s in sockets {
-                    bundle.attach_tags.push(AttachTag {
-                        bone: s.bone,
-                        tag: s.tag,
-                        rot: s.rot,
-                    });
-                }
-            }
+    // Body tags need only the port rig. Calibrated weapon and effect
+    // sockets also need a stock idle pose and a mutable skeleton.
+    let reference = stock_match.as_ref().and_then(|(_, stock)| {
+        let idle = stock
+            .animations
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("Idle_Rifle"))?;
+        Some((stock, idle))
+    });
+    let ch = &mut bundle.closure.character;
+    let sockets = match reference {
+        Some((stock, idle)) if calibrate_motion || bake.is_some() => {
+            let stock_rig = Rig::new(&stock.mesh);
+            let subj_h = idle_h(&Rig::new(&ch.mesh), &ch.animations);
+            let stock_h = idle_h(&stock_rig, &stock.animations);
+            add_stock_sockets(ch, &stock_rig, idle, subj_h, stock_h)
         }
+        _ => body_sockets(&Rig::new(&ch.mesh)),
+    };
+    for s in sockets {
+        bundle
+            .attach_tags
+            .retain(|t| !t.tag.eq_ignore_ascii_case(&s.tag));
+        bundle.attach_tags.push(AttachTag {
+            bone: s.bone,
+            tag: s.tag,
+            rot: s.rot,
+        });
     }
 
     if let Some(report) = bake.as_deref_mut() {
@@ -1879,15 +1868,23 @@ pub(super) fn stage(
         &team,
     )?;
 
-    // Inject calibrated `#exec MESH ATTACHNAME` directives immediately after
+    // Emit body aliases and calibrated sockets as `MESH ATTACHNAME` after
     // `#exec MESH MODELIMPORT` (always before any future `defaultproperties`).
+    let mut emitted_tags = Vec::new();
     if !bundle.attach_tags.is_empty() {
         let uc_path = PathBuf::from(format!("{package_name}/Classes/{package_name}.uc"));
         if let Some(uc_bytes) = files.get_mut(&uc_path) {
             let uc_text = String::from_utf8_lossy(uc_bytes).into_owned();
             let mesh_name = format!("{package_name}Mesh");
             let mut attach_block = String::new();
-            for tag in &bundle.attach_tags {
+            for tag in bundle.attach_tags {
+                if !super::precision::is_safe_uc_bone_name(&tag.bone) {
+                    notes.push(format!(
+                        "skipped ATTACHNAME tag {}: unsafe bone name {:?}",
+                        tag.tag, tag.bone
+                    ));
+                    continue;
+                }
                 let _ = writeln!(
                     attach_block,
                     "#exec MESH ATTACHNAME MESH={mesh_name} BONE=\"{}\" TAG=\"{}\"{}",
@@ -1897,6 +1894,7 @@ pub(super) fn stage(
                         .map(|(y, p, r)| format!(" YAW={y} PITCH={p} ROLL={r} X=0 Y=0 Z=0"))
                         .unwrap_or_default()
                 );
+                emitted_tags.push(tag);
             }
             let updated = if let Some(pos) = uc_text.find("#exec MESH MODELIMPORT") {
                 if let Some(eol) = uc_text[pos..].find('\n') {
@@ -1914,7 +1912,25 @@ pub(super) fn stage(
                 format!("{uc_text}{attach_block}")
             };
             *uc_bytes = updated.into_bytes();
+        } else {
+            for tag in bundle.attach_tags {
+                notes.push(format!(
+                    "skipped ATTACHNAME tag {}: missing {}",
+                    tag.tag,
+                    uc_path.display()
+                ));
+            }
         }
+    }
+    if !emitted_tags.is_empty() {
+        notes.push(format!(
+            "added UT2004 attach points {}",
+            emitted_tags
+                .iter()
+                .map(|t| t.tag.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
     }
 
     // Update UPL DefaultName if suffixed, and audit the generated UPL.
@@ -2262,7 +2278,7 @@ pub(super) fn stage(
         grounded_clips_shifted,
         max_clip_floor_shift_uu,
         weapon_basis,
-        attach_tags: bundle.attach_tags,
+        attach_tags: emitted_tags,
         upl_audit,
         notes,
         verification,
@@ -2489,6 +2505,104 @@ mod fill_tests {
 
     fn has(ch: &IrCharacter, n: &str) -> bool {
         ch.animations.iter().any(|a| a.name.eq_ignore_ascii_case(n))
+    }
+
+    fn body_bundle(joints: &[(&str, &str, i32)]) -> PortSourceBundle {
+        use crate::ir::closure::{CharacterClosure, CharacterSource};
+        use crate::ir::{IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrVertex};
+
+        let mut ch = character(&["Idle_Rifle"]);
+        ch.skeleton.add_bone(IrBone::new("Bip01 Spine", -1));
+        for &(_, name, parent) in joints {
+            let bone = ch.skeleton.add_bone(IrBone::new(name, parent)) as u32;
+            let mut v = IrVertex::new([0., (bone % 2) as f32, bone as f32], [0.; 2]);
+            v.influences.push(IrInfluence { bone, weight: 1. });
+            ch.mesh.add_vertex(v);
+        }
+        ch.mesh.indices = (0..joints.len() as u32).collect();
+        ch.mesh.materials.push(IrMeshMaterial::default());
+        ch.mesh.sections.push(IrMeshSection {
+            material_index: 0,
+            first_index: 0,
+            index_count: ch.mesh.indices.len() as u32,
+        });
+        ch.sync_mesh_skeleton();
+        PortSourceBundle {
+            game: SourceGame::Unreal2,
+            closure: CharacterClosure::new(
+                CharacterSource::Unreal2Golem {
+                    path: "Test.gem".into(),
+                    blueprint: None,
+                },
+                ch,
+            ),
+            attach_tags: vec![],
+            stock_anim_link: None,
+            notes: vec![],
+        }
+    }
+
+    #[test]
+    fn report_only_claims_emitted_attach_tags() {
+        let bundle = body_bundle(&[
+            ("spine", "Bip01 Spine1", 0),
+            ("head", "Bip01 Head", 1),
+            ("lthigh", "mixamorig:LeftUpLeg", 0),
+        ]);
+        let out = port_bundle_to_ut2004(bundle, &PortOptions::new("Test")).unwrap();
+        let uc = String::from_utf8_lossy(&out.files[Path::new("Test/Classes/Test.uc")]);
+        assert!(!uc.contains("TAG=\"lthigh\""));
+        assert!(uc.contains("TAG=\"head\""));
+        let tags = &out.summary.attach_tags;
+        assert_eq!(tags.len(), uc.matches("#exec MESH ATTACHNAME").count());
+        assert!(tags
+            .iter()
+            .all(|t| uc.contains(&format!("TAG=\"{}\"", t.tag))));
+        let notes = &out.summary.notes;
+        assert!(
+            notes.iter().any(
+                |n| n.contains("skipped ATTACHNAME tag lthigh: unsafe bone name")
+                    && n.contains("mixamorig:LeftUpLeg")
+            ),
+            "{notes:?}"
+        );
+        let added = notes.iter().find(|n| n.contains("attach points")).unwrap();
+        assert!(added.contains("head") && !added.contains("lthigh"));
+    }
+
+    #[test]
+    fn staged_port_registers_voice_and_attaches_body_tags_to_weighted_joints() {
+        let joints = [
+            ("spine", "Bip01 Spine1", 0),
+            ("head", "Bip01 Head", 1),
+            ("lthigh", "Bip01 L Thigh", 0),
+            ("rthigh", "Bip01 R Thigh", 0),
+            ("lfarm", "Bip01 L Forearm", 1),
+            ("rfarm", "Bip01 R Forearm", 1),
+        ];
+        let bundle = body_bundle(&joints);
+        let mut opts = PortOptions::new("Test");
+        opts.voice = Some(serde_json::from_str(
+            r#"{"voice_name":"Test Voice","voice_base":"XGame.MercFemaleVoice","gender":"female","sounds":{}}"#
+        ).unwrap());
+        let out = port_bundle_to_ut2004(bundle, &opts).unwrap();
+        let file = |path: &str| String::from_utf8_lossy(&out.files[Path::new(path)]);
+        let uc = file("Test/Classes/Test.uc");
+        for (tag, bone, _) in joints {
+            assert!(
+                uc.contains(&format!(
+                    "MESH ATTACHNAME MESH=TestMesh BONE=\"{bone}\" TAG=\"{tag}\""
+                )),
+                "{uc}"
+            );
+        }
+        let upl = file("System/Test.upl");
+        assert!(upl.contains("Race=\"Human\",BotUse=3"));
+        assert!(upl.contains("Voice=\"Test.TestVoice\""));
+        let voice = file("Test/Classes/TestVoice.uc");
+        assert!(voice.contains("extends XGame.MercFemaleVoice;"));
+        assert!(voice.contains("VoiceGender=VG_Female"));
+        assert!(file("System/Test.int").contains("Description=\"Test Voice\""));
     }
 
     #[test]

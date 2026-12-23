@@ -19,7 +19,7 @@
 //! `PART` frames follow the UT3 pack's `build_ut3_karma.py` (rows = bone axes,
 //! last row = position), which retail UT2004 accepts.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 /// Karma units per Unreal unit at import scale 1 (`K_U2MEScale`).
@@ -459,6 +459,10 @@ fn det(m: [[f64; 3]; 3]) -> f64 {
         + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
 }
 
+// A hierarchy can use different units from its solids (8x for Aida).
+// Beyond a fourfold resize, keep the solids in their original units.
+const GOLEM_RESCALE_RANGE: std::ops::RangeInclusive<f64> = 0.25..=4.0;
+
 /// How much longer the port's bones are than the Golem skeleton's the
 /// ragdoll was made for (1 unless the port baked its mesh scale in).
 fn golem_length_ratio(skeleton: Option<&[GolemBindBone]>, sk: &Skel) -> f64 {
@@ -476,7 +480,7 @@ fn golem_length_ratio(skeleton: Option<&[GolemBindBone]>, sk: &Skel) -> f64 {
         .collect();
     ratios.sort_by(f64::total_cmp);
     match ratios.get(ratios.len() / 2) {
-        Some(&r) if (r - 1.0).abs() > 0.01 => r,
+        Some(&r) if GOLEM_RESCALE_RANGE.contains(&r) && (r - 1.0).abs() > 0.01 => r,
         _ => 1.0,
     }
 }
@@ -599,19 +603,45 @@ pub fn from_golem_ragdoll(
     if d.len() < solids * 128 + joints * 160 {
         return Err("GemRagdoll data is shorter than its solids and joints".into());
     }
-    let word = |b: &[u8], k: usize| i32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap());
+    let (solid_data, rest) = d.split_at(solids * 128);
+    golem_ragdoll_asset(
+        solid_data,
+        &rest[..joints * 160],
+        skeleton,
+        bones,
+        length_ratio,
+    )
+}
+
+fn golem_ragdoll_asset(
+    d: &[u8],
+    joint_data: &[u8],
+    skeleton: Option<&[GolemBindBone]>,
+    bones: &[PskBone],
+    length_ratio: Option<f64>,
+) -> Result<Elem, String> {
+    let solids = d.len() / 128;
+    let word = |b: &[u8], k: usize| u32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap());
     let flt =
         |b: &[u8], k: usize| f32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap()) as f64;
     let sk = Skel::new(bones);
-    // Solid ids are consecutive from the first one's; joints give the tree.
-    let id0 = if solids > 0 { word(&d[..128], 2) } else { 0 };
+    // Skaarj solids have gaps in their IDs. Use the same lookup for
+    // tree traversal and joint export.
+    let by_id: HashMap<u32, usize> = d
+        .as_chunks::<128>()
+        .0
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (word(r, 2), i))
+        .collect();
+    let links = joint_data.as_chunks::<160>().0.iter().filter_map(|r| {
+        let child = by_id.get(&word(r, 27))?;
+        let parent = by_id.get(&word(r, 28))?;
+        Some((r, *child, *parent))
+    });
     let mut parent = vec![-1i32; solids];
-    for j in 0..joints {
-        let r = &d[solids * 128 + j * 160..solids * 128 + (j + 1) * 160];
-        let (c, p) = (word(r, 27) - id0, word(r, 28) - id0);
-        if (0..solids as i32).contains(&c) && (0..solids as i32).contains(&p) {
-            parent[c as usize] = p;
-        }
+    for (_, c, p) in links.clone() {
+        parent[c] = p as i32;
     }
     let by_suffix: HashMap<String, usize> = bones
         .iter()
@@ -628,7 +658,10 @@ pub fn from_golem_ragdoll(
     let maps = golem_axes(skeleton, &sk);
     let mirror = maps.first().is_some_and(|m| det(*m) < 0.0);
     let qrot = |q: [f64; 4], v: [f64; 3]| mv(qmat(q), v);
-    let k = ME_SCALE * length_ratio.unwrap_or_else(|| golem_length_ratio(skeleton, &sk));
+    let k = ME_SCALE
+        * length_ratio
+            .filter(|r| GOLEM_RESCALE_RANGE.contains(r))
+            .unwrap_or_else(|| golem_length_ratio(skeleton, &sk));
     let mut asset = Elem::new(
         "ASSET",
         &[
@@ -800,19 +833,6 @@ pub fn from_golem_ragdoll(
         shaped.push(Solid { bone: b, mass });
     }
     shaped.sort_by_key(|s| s.bone);
-    // Parts touch only the world: U2's capsules overlap their neighbours
-    // (the two thighs, upper arms and chest).
-    for (a, sa) in shaped.iter().enumerate() {
-        for sb in &shaped[..a] {
-            let (n1, n2) = (
-                bones[sa.bone].name.to_ascii_lowercase(),
-                bones[sb.bone].name.to_ascii_lowercase(),
-            );
-            asset
-                .children
-                .push(Elem::new("NO_COLLISION", &[("part1", &n1), ("part2", &n2)]));
-        }
-    }
     // Masses relative, summing to 1 like UT2004's own ragdolls.
     let total: f64 = shaped.iter().map(|s| s.mass).sum::<f64>().max(1e-9);
     for e in asset.children.iter_mut().filter(|e| e.tag == "MODEL") {
@@ -834,23 +854,51 @@ pub fn from_golem_ragdoll(
         }
         None
     };
+    // Exclude direct neighbours in the exported tree plus the overlapping
+    // torso and hip pairs in Human.ka (Female and Male). Distal limbs
+    // must still make contact with the torso.
+    let mut excluded = BTreeSet::new();
+    for (a, b) in [
+        ("pelvis", "spine1"),
+        ("neck", "spine1"),
+        ("l thigh", "r thigh"),
+        ("l thigh", "pelvis"),
+        ("r thigh", "pelvis"),
+        ("l thigh", "spine"),
+        ("r thigh", "spine"),
+        ("l clavicle", "neck"),
+        ("r clavicle", "neck"),
+        ("l upperarm", "spine1"),
+        ("r upperarm", "spine1"),
+        ("l upperarm", "spine2"),
+        ("r upperarm", "spine2"),
+    ] {
+        if let (Some(&a), Some(&b)) = (by_suffix.get(a), by_suffix.get(b)) {
+            if is_shaped(a) && is_shaped(b) {
+                excluded.insert((a.max(b), a.min(b)));
+            }
+        }
+    }
     for s in &shaped {
         let id = bones[s.bone].name.to_ascii_lowercase();
         let mut p = Elem::new("PART", &[("id", &id), ("model", &id)]);
         if let Some(pb) = shaped_parent(s.bone) {
             p.set_attr("parent", &bones[pb].name.to_ascii_lowercase());
+            excluded.insert((s.bone.max(pb), s.bone.min(pb)));
         }
         p.children
             .push(Elem::leaf("TM", "1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1".into()));
         asset.children.push(p);
     }
-    for j in 0..joints {
-        let r = &d[solids * 128 + j * 160..solids * 128 + (j + 1) * 160];
-        let child = word(r, 27) - id0;
-        let Some(cb) = usize::try_from(child)
-            .ok()
-            .and_then(|c| solid_bone.get(c).copied().flatten())
-        else {
+    for (a, b) in excluded {
+        let n1 = bones[a].name.to_ascii_lowercase();
+        let n2 = bones[b].name.to_ascii_lowercase();
+        asset
+            .children
+            .push(Elem::new("NO_COLLISION", &[("part1", &n1), ("part2", &n2)]));
+    }
+    for (r, child, _) in links {
+        let Some(cb) = solid_bone[child] else {
             continue;
         };
         let Some(pb) = is_shaped(cb).then(|| shaped_parent(cb)).flatten() else {
@@ -1244,7 +1292,7 @@ pub fn fit(bones: &[PskBone], req: &FitRequest<'_>) -> Result<Fitted, String> {
                 for p in g.children.iter_mut() {
                     for c in p.children.iter_mut() {
                         match c.tag.as_str() {
-                            "RADIUS" | "HEIGHT" | "LENGTH" | "SIZE" | "EXTENTS"
+                            "RADIUS" | "HEIGHT" | "LENGTH" | "SIZE" | "DIMS" | "EXTENTS"
                             | "HALF_EXTENTS" => {
                                 c.text = fmt(&c.nums().iter().map(|v| v * f).collect::<Vec<_>>())
                             }
@@ -2078,6 +2126,149 @@ mod tests {
             && c.attr("part2") == Some("b_leg")));
     }
 
+    // A small Golem biped with box solids and joints at the bone origins.
+    fn golem_biped(id_step: u32, length_ratio: Option<f64>) -> (Vec<PskBone>, Elem) {
+        golem_biped_with_skeleton(id_step, length_ratio, None)
+    }
+
+    fn golem_biped_with_skeleton(
+        id_step: u32,
+        length_ratio: Option<f64>,
+        skeleton: Option<&[GolemBindBone]>,
+    ) -> (Vec<PskBone>, Elem) {
+        let tree = [
+            ("Root", 0),
+            ("Pelvis", 0),
+            ("Spine", 1),
+            ("Spine1", 2),
+            ("Spine2", 3),
+            ("Neck", 4),
+            ("Head", 5),
+            ("L Clavicle", 5),
+            ("L UpperArm", 7),
+            ("L Forearm", 8),
+            ("L Hand", 9),
+            ("L Thigh", 2),
+            ("L Calf", 11),
+            ("R Thigh", 2),
+        ];
+        let id = |i: usize| 145 + i as u32 * id_step;
+        let mut bones = Vec::new();
+        let mut solids = Vec::new();
+        let mut joints = Vec::new();
+        for (i, (name, parent)) in tree.into_iter().enumerate() {
+            bones.push(bone(&format!("Bip01 {name}"), parent, [10., 0., 0.]));
+            let mut solid = [0u32; 32];
+            solid[0] = 1;
+            solid[2] = id(i);
+            solid[9] = 1f32.to_bits();
+            solid[13..17].copy_from_slice(&[1f32, 2., 3., 4.].map(f32::to_bits));
+            solids.extend(solid.into_iter().flat_map(u32::to_le_bytes));
+            if i > 0 {
+                let mut joint = [0u32; 40];
+                joint[9] = 1f32.to_bits();
+                joint[27] = id(i);
+                joint[28] = id(parent);
+                joints.extend(joint.into_iter().flat_map(u32::to_le_bytes));
+            }
+        }
+        let asset = golem_ragdoll_asset(&solids, &joints, skeleton, &bones, length_ratio).unwrap();
+        (bones, asset)
+    }
+
+    #[test]
+    fn fit_scales_all_box_dimensions() {
+        let (bones, asset) = golem_biped(1, None);
+        let fitted = fit(
+            &bones,
+            &FitRequest {
+                source: Some(&asset),
+                chains: vec![],
+                name: "Port".into(),
+                mesh_scale: 0.390625,
+            },
+        )
+        .unwrap();
+        let hand = fitted
+            .asset
+            .children
+            .iter()
+            .find(|e| e.tag == "GEOMETRY" && e.attr("id") == Some("bip01 l hand"))
+            .unwrap();
+        let dims = hand
+            .child("PRIMITIVE")
+            .unwrap()
+            .child("DIMS")
+            .unwrap()
+            .nums();
+        assert_eq!(dims, [0.03125, 0.046875, 0.0625]);
+    }
+
+    #[test]
+    fn solid_ids_with_identical_low_bits_preserve_the_entire_ragdoll() {
+        let (_, expected) = golem_biped(1, None);
+        let (_, wide) = golem_biped(1 << 28, None);
+        assert_eq!(wide, expected);
+    }
+
+    #[test]
+    fn sparse_solid_ids_preserve_parts_and_joints() {
+        let (_, asset) = golem_biped(17, None);
+        for (child, parent) in [
+            ("bip01 l forearm", "bip01 l upperarm"),
+            ("bip01 l calf", "bip01 l thigh"),
+        ] {
+            assert!(asset.children.iter().any(|e| e.tag == "PART"
+                && e.attr("id") == Some(child)
+                && e.attr("parent") == Some(parent)));
+            assert!(asset.children.iter().any(|e| e.tag == "JOINT"
+                && e.attr("part1") == Some(child)
+                && e.attr("part2") == Some(parent)));
+        }
+    }
+
+    #[test]
+    fn golem_limbs_collide_with_the_torso() {
+        let (_, asset) = golem_biped(1, None);
+        let excluded = |a: &str, b: &str| {
+            asset.children.iter().any(|e| {
+                let pair = (e.attr("part1"), e.attr("part2"));
+                e.tag == "NO_COLLISION"
+                    && (pair == (Some(a), Some(b)) || pair == (Some(b), Some(a)))
+            })
+        };
+        assert!(excluded("bip01 l forearm", "bip01 l upperarm"));
+        assert!(excluded("bip01 l clavicle", "bip01 neck"));
+        assert!(excluded("bip01 l upperarm", "bip01 spine1"));
+        assert!(excluded("bip01 l thigh", "bip01 r thigh"));
+        for limb in ["bip01 l forearm", "bip01 l hand", "bip01 l calf"] {
+            assert!(!excluded(limb, "bip01 spine1"), "{limb}");
+        }
+    }
+
+    #[test]
+    fn extreme_baked_scale_keeps_golem_solids_at_native_size() {
+        let (_, native) = golem_biped(1, None);
+        let (_, mismatched) = golem_biped(1, Some(0.125));
+        assert_eq!(mismatched, native);
+    }
+
+    #[test]
+    fn extreme_baked_scale_falls_back_to_measured_bone_length() {
+        // The port's ten-unit spine is twice the source length.
+        let source = [("Bip01 Spine".into(), -1, [5., 0., 0.], [0., 0., 0., 1.])];
+        let (_, measured) = golem_biped_with_skeleton(1, Some(0.125), Some(&source));
+        let dims = measured
+            .child("GEOMETRY")
+            .unwrap()
+            .child("PRIMITIVE")
+            .unwrap()
+            .child("DIMS")
+            .unwrap()
+            .nums();
+        assert_eq!(dims, [0.16, 0.24, 0.32]);
+    }
+
     #[test]
     fn ragdoll_shapes_follow_a_resized_skeleton() {
         let golem: Vec<GolemBindBone> = ["", " Spine", " L Thigh", " L Calf"]
@@ -2096,6 +2287,8 @@ mod tests {
             golem_length_ratio(Some(&golem), &Skel::new(&bones))
         };
         assert!((ratio(1.13) - 1.13).abs() < 1e-6);
+        assert_eq!(ratio(0.125), 1.0);
+        assert_eq!(ratio(8.0), 1.0);
         // Rounding noise must not change a port that was not resized.
         assert_eq!(ratio(1.005), 1.0);
         assert_eq!(golem_length_ratio(None, &Skel::new(&[])), 1.0);

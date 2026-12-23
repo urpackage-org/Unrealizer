@@ -846,7 +846,7 @@ pub fn stage_precision_port_to_ut2004(
     })
 }
 
-fn is_safe_uc_bone_name(name: &str) -> bool {
+pub(super) fn is_safe_uc_bone_name(name: &str) -> bool {
     !name.is_empty()
         && name.trim() == name
         && name

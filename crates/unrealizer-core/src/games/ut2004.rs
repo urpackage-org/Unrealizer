@@ -544,9 +544,20 @@ pub fn character_files_with_team(
         .chain(material_names.first())
         .any(|n| n.contains("Female"));
     let sex = if female { "Female" } else { "Male" };
+    let species = stock.species.as_deref().unwrap_or("xGame.SPECIES_Human");
+    let class = species.rsplit('.').next().unwrap_or(species);
+    let race = match class.to_ascii_lowercase().as_str() {
+        "species_egypt" => "Egyptian",
+        "species_alien" => "Gen Mo'Kai",
+        "species_jugg" => "Juggernaut",
+        "species_merc" => "Mercenary",
+        "species_night" => "Nightmare",
+        "species_bot" => "Robot",
+        "species_skaarj" => "Skaarj",
+        _ => "Human",
+    };
     let mut player = format!(
-        "Player=(DefaultName=\"{name}\",Mesh={name}.{mesh_name},Species={},Sex={sex}",
-        stock.species.as_deref().unwrap_or("xGame.SPECIES_Human")
+        "Player=(DefaultName=\"{name}\",Mesh={name}.{mesh_name},Species={species},Sex={sex},Race=\"{race}\",BotUse=3"
     );
     if let Some(b) = skin_ref(0) {
         let _ = write!(player, ",BodySkin={b}");
@@ -1074,6 +1085,7 @@ mod tests {
         assert!(upl.contains("Sex=Female"));
         assert!(upl.contains(",Portrait=PlayerPictures.cEgyptFemaleA,"));
         assert!(upl.contains(",Species=xGame.SPECIES_Merc,"));
+        assert!(upl.contains(",Race=\"Mercenary\",BotUse=3,"));
         assert!(
             !uc.contains("MercFemaleBHeadA"),
             "unused slot dropped:\n{uc}"
@@ -1082,6 +1094,34 @@ mod tests {
         let tga = &files[&PathBuf::from("NightMerc/Textures/EgyptFemaleAHeadA.tga")];
         assert_eq!(tga.len(), 18 + 8);
         assert_eq!(&tga[18..22], &[3, 2, 1, 4]);
+    }
+
+    #[test]
+    fn player_record_matches_exact_species_class_names() {
+        for (species, race) in [
+            ("xGame.SPECIES_Egypt", "Egyptian"),
+            ("xGame.SPECIES_Alien", "Gen Mo'Kai"),
+            ("xGame.SPECIES_Jugg", "Juggernaut"),
+            ("xGame.SPECIES_Merc", "Mercenary"),
+            ("xGame.SPECIES_Night", "Nightmare"),
+            ("species_BOT", "Robot"),
+            ("xGame.SPECIES_Skaarj", "Skaarj"),
+            ("xGame.SPECIES_Human", "Human"),
+            ("SkaarjPack.CustomSpecies", "Human"),
+            ("MyMod.SPECIES_SkaarjHybrid", "Human"),
+            ("MyMod.CustomSPECIES_Bot", "Human"),
+        ] {
+            let stock = StockContent {
+                species: Some(species.into()),
+                ..Default::default()
+            };
+            let files = character_files(&closure(), "Hero", None, &stock).unwrap();
+            let upl = String::from_utf8_lossy(&files[Path::new("System/Hero.upl")]);
+            assert!(
+                upl.contains(&format!(",Race=\"{race}\",BotUse=3,")),
+                "{upl}"
+            );
+        }
     }
 
     #[test]

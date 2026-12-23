@@ -38,8 +38,10 @@ PLAYER_RAG = ("Player/PlayerRagdoll.gem", "PlayerRagdoll")
 FEM_RAG = ("MercFemLight/MercFemLightRagdoll.gem", "MercFemLightRagdoll")
 
 
-def u2(pack: str, src: str, asset: str | None, anims: str | None, rag: tuple[str, str] | None) -> dict:
-    return {"pack": pack, "source": src, "asset": asset, "anims": anims, "ragdoll": rag}
+def u2(pack: str, src: str, asset: str | None, anims: str | None, rag: tuple[str, str] | None,
+       donor: str | None = None) -> dict:
+    """`donor`: the biped agent --golem-bake borrows movement and combat from."""
+    return {"pack": pack, "source": src, "asset": asset, "anims": anims, "ragdoll": rag, "donor": donor}
 
 
 # Port name -> what makes it. `pack` is the U2 pack character whose voice,
@@ -56,7 +58,7 @@ UNREAL2: dict[str, dict] = {
                             ("MercJapMedium/MercJapMediumRagdoll.gem", "MercJapMediumRagdoll")),
     "U2MercJapHeavySB": u2("MercJapHeavy", "MercJapHeavy/MercJapHeavyBody.gem", "MercJapHeavy_Default", HEAVY,
                            ("MercJapHeavy/MercJapHeavyRagdoll.gem", "MercJapHeavyRagdoll")),
-    "U2MercFemLightSB": u2("MercFemLight", "MercFemLight/MercFemLightBody.gem", None, FEM, FEM_RAG),
+    "U2MercFemLightSB": u2("MercFemLight", "MercFemLight/MercFemLightBody.gem", "MercFemLight_HeadDefault_New#Hair", FEM, FEM_RAG),
     "U2MercFemMediumSB": u2("MercFemMedium", "MercFemMedium/MercFemMediumBody.gem", "MercFemMedium_Default", FEM,
                             ("MercFemMedium/MercFemMediumRagdoll.gem", "MercFemMediumRagdoll")),
     "U2MercFemHeavySB": u2("MercFemHeavy", "MercFemHeavy/MercFemHeavyBody.gem", "MercFemHeavy_Default", HEAVY,
@@ -69,24 +71,29 @@ UNREAL2: dict[str, dict] = {
     # Story characters whose skeleton bind poses/scales differ from the shared
     # Armor/MercFem biped templates keep their own native .gem clips (anims=None)
     # and retarget missing UT2004 slots in world space from stock UT2004.
-    "U2AidaSB": u2("Aida", "Aida/Aida.gem", "Aida", None, FEM_RAG),
-    "U2IsaakSB": u2("Isaak", "Isaak/Isaak.gem", "Isaak", None, PLAYER_RAG),
-    # Kai and Tosc: their bodies are not the Armor biped's; copying its
-    # clips folds them up, so they keep their own (world-space retarget: TODO).
+    "U2AidaSB": u2("Aida", "Aida/Aida.gem", "Aida", None, FEM_RAG, donor="MercFem"),
+    "U2IsaakSB": u2("Isaak", "Isaak/Isaak.gem", "Isaak", None, PLAYER_RAG, donor="Armor"),
+    # Not the human biped: Tosc is a boss with his own walks, attacks, hits and
+    # death, Kai and Neban have walks of their own, and Neban's bones match no
+    # shared agent. --golem-bake skips them (see AGENTLESS) until their own
+    # clips are mapped; another family's moves are not what Unreal II shows.
     "U2KaiSB": u2("Kai", "Kai/KaiClothed.gem", "KaiClothed", None, PLAYER_RAG),
     "U2NebanSB": u2("Neban", "Neban/Neban.gem", "Neban", None, PLAYER_RAG),
     "U2ToscSB": u2("Tosc", "Tosc/Tosc.gem", "Tosc", None, PLAYER_RAG),
     "U2DaltonSB": u2("Dalton", "Player/PlayerGame.gem", "PlayerGame", ARMOR, PLAYER_RAG),
-    "U2DaltonAtlantisSB": u2("DaltonAtlantis", "Player/PlayerAtlantis.gem", "PlayerAtlantis", ARMOR, PLAYER_RAG),
+    "U2DaltonAtlantisSB": u2("DaltonAtlantis", "Player/PlayerAtlantis.gem", "PlayerAtlantis", ARMOR, PLAYER_RAG, donor="Armor"),
     "U2DrMeyerSB": u2("DrMeyer", "Colonists/ColonistMale.gem", "ScientistMaleMeyer", ARMOR, PLAYER_RAG),
-    "U2HawkinsSB": u2("Hawkins", "SectorCommander/SectorCommander.gem", "SectorCommander", None, PLAYER_RAG),
+    "U2HawkinsSB": u2("Hawkins", "SectorCommander/SectorCommander.gem", "SectorCommander", None, PLAYER_RAG, donor="Armor"),
     # U2XMP (Special Edition) classes: UT2004-style meshes with their own
     # animations; A is the blue team's model, B the red's.
-    **{f"U2{c}{t}SB": {"pack": f"{c}{t}", "xmp": f"Animations/{c}.ukx", "asset": f"{c}{t}", "ragdoll": None}
+    **{f"U2{c}{t}SB": {"pack": f"{c}{t}", "xmp": f"Animations/{c}.ukx", "asset": f"{c}{t}",
+                       "ragdoll": (pvs.STOCK_KA, "Male2")}
        for c in ("Ranger", "Tech", "Gunner") for t in "AB"},
 }
 
 ROSTERS = {"unreal2": UNREAL2}
+# Golem characters no shared movement agent fits.
+AGENTLESS = {"U2KaiSB", "U2NebanSB", "U2ToscSB"}
 
 
 def pack_records(upl: Path) -> dict[str, dict[str, str]]:
@@ -101,42 +108,64 @@ def pack_records(upl: Path) -> dict[str, dict[str, str]]:
 
 def register_u2(port: str, c: dict, rec: dict[str, str]) -> None:
     """Teach port_voice_spec this port: voice, sound group, effects, ragdoll."""
-    voice = rec["Voice"].split(".")[-1]  # U2Voice_M21Marine
+    voice = rec["Voice"].strip('"').split(".")[-1]  # U2Voice_M21Marine
+    vpath = pvs.U2 / f"{voice}.uc"
+    source = pvs.strip_comments(vpath.read_text(errors="replace"))
+    parent = re.search(r"\bclass\s+\w+\s+extends\s+([\w.]+)", source, re.I)
+    base = parent.group(1) if parent else "xVoicePack"
+    if "." not in base:
+        base = f"XGame.{base}"
     species = rec["species"].split(".")[-1]  # SpeciesU2_M21Marine
     sg = pvs.U2 / f"U2SG_{voice.removeprefix('U2Voice_')}.uc"
     if not sg.exists():
         sg = pvs.U2 / f"U2SG_{species.removeprefix('SpeciesU2_')}.uc"
-    pvs.PORTS[port] = (pvs.U2 / f"{voice}.uc", ("uc", sg), None, f"U2 pack {c['pack']}'s voice")
+    pvs.PORTS[port] = (vpath, ("uc", sg), base, f"U2 pack {c['pack']}'s voice")
     pvs.FX[port] = (species, [("U2CharFX", pvs.U2), ("U2GoreFX", pvs.U2_GORE)], rec["Mesh"])
     if c["ragdoll"]:
-        gem, asset = c["ragdoll"]
-        pvs.RAGDOLLS[port] = (U2_CHARS / gem, asset, [])
+        source, asset = c["ragdoll"]
+        path = Path(source)
+        if not path.is_absolute():
+            path = U2_CHARS / path
+        pvs.RAGDOLLS[port] = (path, asset, [])
     else:
         pvs.RAGDOLLS.pop(port, None)
 
 
 def release_record(upl: Path, rec: dict[str, str]) -> None:
-    """Give a port's player record the pack's display name, portrait and
-    description (`Text`), so the menu shows what the release pack showed."""
+    """Restore the release pack's menu fields, race and bot availability."""
     line = upl.read_text(encoding="latin-1")
     name = re.search(r'DefaultName=("[^"]*")', rec["_line"]).group(1)
     text = re.search(r'Text="([^"]*)"', rec["_line"])
     line = re.sub(r'DefaultName="[^"]*"', f"DefaultName={name}", line)
     if rec.get("Portrait"):
         line = re.sub(r"Portrait=[^,)]*", f'Portrait={rec["Portrait"]}', line)
+    # Read complete quoted values so commas in the bio don't start new fields.
+    fields = {k.lower(): v for k, v in re.findall(r'[(,]\s*(\w+)\s*=\s*("[^"]*"|[^,)]*)', rec["_line"])}
+    for key, value in (("Race", fields.get("race")), ("BotUse", fields.get("botuse", "3"))):
+        if value is None:
+            continue  # Keep the writer's species-based race.
+        field = f"{key}={value}"
+        line, count = re.subn(rf'(?<=[(,]){key}=("[^"]*"|[^,)]*)', lambda _: field, line, flags=re.I)
+        if not count:
+            line = line.replace("Player=(", f"Player=({field},", 1)
     if text and "Text=" not in line:
         line = line.replace(",Menu=", f',Text="{text.group(1)}",Menu=', 1)
     upl.write_text(line, encoding="latin-1")
+
+
+PORTCHECK_HEADER = 'name = "Unrealizer ports in '
 
 
 def write_portcheck_config(path: Path, sandbox: Path, report: dict[str, dict]) -> None:
     """A portcheck pack config for the sandbox, each port pinned to the stock
     mesh Unrealizer fitted it to (without a pin portcheck guesses one by rig,
     e.g. Bot.BotA for a non-Biped skeleton, and grades against the wrong body)."""
-    ok = sorted(e.get("package", n) for n, e in report.items() if e.get("ok"))
+    # An earlier staged-only run can leave "ok" ports that were never built.
+    ok = sorted(e.get("package", n) for n, e in report.items()
+                if e.get("ok") and (sandbox / "System" / f"{e.get('package', n)}.u").is_file())
     base = {e.get("package", n): e.get("stock_baseline") for n, e in report.items()}
     lines = [
-        f'name = "Unrealizer ports in {sandbox.name}"',
+        f'{PORTCHECK_HEADER}{sandbox.name}"',
         f'search = [{json.dumps(str(sandbox / "System"))}, {json.dumps(str(sandbox / "KarmaData"))}]',
         "upl = [" + ",".join(json.dumps(str(sandbox / "System" / f"{n}.upl")) for n in ok) + "]",
         # Voices and effort sounds are embedded in each port's .u.
@@ -154,12 +183,17 @@ def main() -> int:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--only", default="", help="comma-separated port names")
     ap.add_argument("--bin", type=Path, default=HERE.parent / "target/release/unrealizer")
-    ap.add_argument("--ut2004", type=Path, help="write into this UT2004 folder (a sandbox) instead of --out")
+    ap.add_argument("--ut2004", type=Path, help="UT2004 reference folder and destination when using --compile")
     ap.add_argument("--compile", action="store_true", help="with --ut2004: build the .u packages there")
     ap.add_argument("--release", action="store_true",
                     help="release names: no SB suffix; the pack's display name, portrait and description")
+    ap.add_argument("--golem-bake", action="store_true",
+                    help="bake Unreal II's own agent actions and the U2AnimRuntime rules (Golem characters only)")
+    ap.add_argument("--no-voice", action="store_true", help="skip voice, sounds and effects (quick animation tests)")
     ap.add_argument("--install", type=Path, default=pvs.LIVE, help="UT2004 install to read stock sounds from")
     a = ap.parse_args()
+    # The CLI writes to the UT2004 folder only when compiling.
+    install = a.ut2004 if a.compile else None
     roster = ROSTERS[a.roster]
     only = {n for n in a.only.split(",") if n}
     recs = pack_records(U2_UPL)
@@ -169,6 +203,11 @@ def main() -> int:
     report: dict[str, dict] = json.loads(rpath.read_text()) if only and rpath.exists() else {}
     for port, c in roster.items():
         if only and port not in only:
+            continue
+        if a.golem_bake and "xmp" in c:
+            continue  # UT2004-style meshes, no Golem agent
+        if a.golem_bake and port in AGENTLESS:
+            print(f"{port:22s} skip no Golem agent fits this body")
             continue
         rec = recs.get(c["pack"]) or recs.get(c["pack"].removesuffix("Beard"))
         # Release builds drop the sandbox `SB` suffix from package names.
@@ -193,9 +232,22 @@ def main() -> int:
         story = U2_PACK / "work/01b_derived/Story" / c["pack"]
         if story.is_dir() and os.environ.get("UNREALIZER_U2_DERIVED_TEAMS") == "1":
             cmd += ["--team-skins", str(story)]
-        if rec:
+        if a.golem_bake:
+            cmd += ["--golem-bake", "--golem-rules-uc"]
+            if c["donor"]:
+                cmd += ["--golem-donor-agent", c["donor"]]
+        if a.no_voice:
+            entry["note"] = "stock voice (--no-voice)"
+        elif rec:
             register_u2(name, c, rec)
-            spec = pvs.build(name, a.install)
+            keep_ext = {"u2charsounds"} if a.release else None
+            if keep_ext and a.ut2004:
+                sounds_dir = a.ut2004 / "Sounds"
+                if not any(p.stem.lower() == "u2charsounds" for p in sounds_dir.glob("*.uax")):
+                    raise SystemExit(
+                        f"error: --release requires Sounds/U2CharSounds.uax in {a.ut2004}"
+                    )
+            spec = pvs.build(name, a.install, keep_external=keep_ext)
             if c["ragdoll"] and "source" in c and spec.get("fx", {}).get("ragdoll_source"):
                 spec["fx"]["ragdoll_source"]["skeleton"] = str(U2_CHARS / c["source"])
             (specs / f"{name}.json").write_text(json.dumps(spec, indent=1))
@@ -203,9 +255,18 @@ def main() -> int:
             entry["missing_sounds"] = len(spec["source"].get("missing", []))
         else:
             entry["note"] = f"no {c['pack']} record in the pack's .upl: stock voice"
+        stage = install or a.out / name
         if a.ut2004:
             cmd += ["--ut2004", str(a.ut2004)] + (["--compile"] if a.compile else [])
-        else:
+        if a.golem_bake:
+            # The port refuses to replace a rules class from an earlier run.
+            # It checks the folder it stages into: the install when
+            # compiling, else this port's own output folder.
+            rules = stage / f"U2AnimRuntime/Classes/U2AnimRules_{name}Mesh.uc"
+            # Never follow a linked folder out of the staging folder.
+            if rules.parent.resolve().is_relative_to(stage.resolve()):
+                rules.unlink(missing_ok=True)
+        if not install or a.golem_bake:  # Bake reports always need a folder of their own.
             cmd += ["-o", str(a.out / name)]
         r = subprocess.run(cmd, capture_output=True, text=True)
         if os.environ.get("UNREALIZER_DEBUG_TURN"):
@@ -213,9 +274,13 @@ def main() -> int:
         try:
             res = json.loads(r.stdout)
         except json.JSONDecodeError:
-            res = {}
+            # A Golem bake prints more than the report; the file has it.
+            saved = stage / "port_report.json"
+            res = json.loads(saved.read_text()) if r.returncode == 0 and saved.is_file() else {}
+            if res.get("package_name") != name:
+                res = {}
         entry["ok"] = r.returncode == 0
-        if entry["ok"] and a.ut2004 and a.compile and not (a.ut2004 / "System" / f"{name}.u").exists():
+        if entry["ok"] and install and not (install / "System" / f"{name}.u").exists():
             entry["ok"], r = False, subprocess.CompletedProcess([], 1, "", "compile failed: see System/UCC.log")
         notes = res.get("notes", [])
         entry["stock_baseline"] = res.get("stock_baseline")
@@ -224,8 +289,8 @@ def main() -> int:
             # only holds the last one.
             (rpath.parent / "port_reports").mkdir(parents=True, exist_ok=True)
             (rpath.parent / "port_reports" / f"{name}.json").write_text(json.dumps(res, indent=1) + "\n")
-        if a.release and entry["ok"] and rec and a.ut2004:
-            release_record(a.ut2004 / "System" / f"{name}.upl", rec)
+        if a.release and entry["ok"] and rec:
+            release_record(stage / "System" / f"{name}.upl", rec)
         entry["warnings"] = [n for n in notes if n.lower().startswith("warning")]
         entry["ragdoll"] = next((n for n in notes if n.startswith("ragdoll ")), None)
         if not entry["ok"]:
@@ -234,11 +299,21 @@ def main() -> int:
         flag = "ok  " if entry["ok"] and not entry["warnings"] else ("WARN" if entry["ok"] else "FAIL")
         print(f"{port:22s} {flag} {entry.get('error', '; '.join(entry['warnings']))[:150]}")
     rpath.write_text(json.dumps(report, indent=1) + "\n")
-    if a.ut2004:
-        write_portcheck_config(rpath.parent / "portcheck.toml", a.ut2004, report)
+    if install:
+        write_portcheck_config(rpath.parent / "portcheck.toml", install, report)
+    else:
+        # Drop a config left by an earlier --compile run; it would be stale.
+        # Only remove one this script wrote; a hand-made config stays.
+        old = rpath.parent / "portcheck.toml"
+        if old.is_file() and old.read_text(errors="replace").startswith(PORTCHECK_HEADER):
+            old.unlink()
+        # portcheck reads the compiled System/<name>.u and .upl from the
+        # folder it searches; a staged-only run has no .u, and a.ut2004 is
+        # just the reference install.
+        print("portcheck.toml not written: needs a compiled install (rerun with --compile)")
     ran = [e for n, e in report.items() if not only or n in only]
     good = sum(e["ok"] for e in ran)
-    print(f"DONE: {good} of {len(ran)} ported -> {a.ut2004 or a.out}")
+    print(f"DONE: {good} of {len(ran)} ported -> {install or a.out}")
     return 0 if good == len(ran) else 1
 
 

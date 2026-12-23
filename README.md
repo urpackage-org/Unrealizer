@@ -246,7 +246,7 @@ Everything is still in testing. On 2026-12-17 we ran 13 official game installs t
 | UT2004 character porting | New, in testing | UT99, UC1, UC2, Unreal II and UT3 characters, checked by automated measurements; some also checked in game. Not perfect yet. |
 | Movie mode | New, in testing | A few sample scenes. |
 | Weight transfer (`transfer-weights`) | New, in testing | Epic's PS2 UT99 characters, scored against Epic's own weights. |
-| Map builder, UnrealScript, 3D printing, batch, Blender add-on, MCP server | In testing | Automated tests on sample files. |
+| Map builder, UnrealScript, 3D printing, batch, Blender add-on, MCP server | In testing | Automated tests on sample files. Splitting a 3D print can hang on a tiny broken mesh. |
 
 ## Roadmap
 

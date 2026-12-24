@@ -175,6 +175,9 @@ pub fn enforce_quat_continuity_and_seams(
         let mut seq_seam = 0.0f32;
 
         for tr in &mut seq.tracks {
+            if is_loop && close_loop_endpoints && tr.translations.len() >= 2 {
+                *tr.translations.last_mut().unwrap() = tr.translations[0];
+            }
             if tr.rotations.is_empty() {
                 continue;
             }
@@ -232,10 +235,19 @@ pub fn enforce_quat_continuity_and_seams(
                             && span < 145.0
                             && (span * 0.5) < d_prev.max(d_next) * 0.8
                     } else {
+                        // Repair reversals only, so fast turns keep their direction.
+                        let step = |from: Q, to: Q| {
+                            let d = qmul(to, qconj(from));
+                            let s = d[3].signum();
+                            [d[0] * s, d[1] * s, d[2] * s]
+                        };
+                        let a = step(prev, cur);
+                        let b = step(cur, tr.rotations[next_i]);
                         d_prev.min(d_next) > 30.0
                             && d_prev.max(d_next) > 105.0
                             && span < 120.0
                             && span < 0.72 * (d_prev + d_next)
+                            && dot(a, b) < 0.0
                     };
                     if frame0_loop || whip_or_spike {
                         let mut healed = qslerp(prev, next, 0.5);
@@ -266,10 +278,6 @@ pub fn enforce_quat_continuity_and_seams(
                         first
                     };
                     *tr.rotations.last_mut().unwrap() = target;
-                    if tr.translations.len() >= 2 {
-                        let t0 = tr.translations[0];
-                        *tr.translations.last_mut().unwrap() = t0;
-                    }
                 }
                 let deg = qangle_deg(tr.rotations[0], *tr.rotations.last().unwrap());
                 if deg > seq_seam {
@@ -325,6 +333,17 @@ pub fn upsample_coarse_loops(
             .iter()
             .any(|t| t.rotations.len() == n || t.translations.len() == n)
         {
+            continue;
+        }
+        // A uniform midpoint grid would move explicitly timed keys.
+        if seq.tracks.iter().any(|tr| {
+            tr.times.len() == n
+                && tr
+                    .times
+                    .iter()
+                    .enumerate()
+                    .any(|(k, &t)| (t - k as f32 / seq.rate.max(0.001)).abs() > 1e-5)
+        }) {
             continue;
         }
         let new_n = n * 2;
@@ -418,7 +437,7 @@ pub fn solve_facing_yaw_snap(
                 pairs.push((li, ri));
                 let lp = rig.parents[li];
                 let rp = rig.parents[ri];
-                if lp >= 0 && rp >= 0 && lp != rp {
+                if lp != rp && (lp as usize) < g.len() && (rp as usize) < g.len() {
                     pairs.push((lp as usize, rp as usize));
                 }
             }
@@ -1070,6 +1089,39 @@ mod tests {
     }
 
     #[test]
+    fn fast_oneshot_preserves_direction_across_half_turn() {
+        let mut clips = loop_seq(&[0., 120., 250.]);
+        clips[0].name = "Attack1".into();
+        enforce_quat_continuity_and_seams(&mut clips, &default_loop_sequences(), true);
+        assert!(qangle_deg(clips[0].tracks[0].rotations[1], x_roll_q(120.)) < 0.1);
+    }
+
+    #[test]
+    fn upsampling_preserves_nonuniform_peak_time() {
+        let mut clips = loop_seq(&[0., 30., 0.]);
+        clips[0].rate = 2.;
+        let tr = &mut clips[0].tracks[0];
+        tr.times = vec![0., 0.25, 1.];
+        tr.translations[1][0] = 10.;
+        let original = clips.clone();
+        upsample_coarse_loops(&mut clips, &default_loop_sequences(), 10);
+        assert_eq!(clips, original);
+    }
+
+    #[test]
+    fn closes_translations_without_rotation_curve() {
+        for keys in 0..=1 {
+            let mut clips = loop_seq(&[0.; 3]);
+            clips[0].tracks[0].rotations.truncate(keys);
+            clips[0].tracks[0].translations[2][0] = 12.;
+            enforce_quat_continuity_and_seams(&mut clips, &default_loop_sequences(), true);
+            let tr = &clips[0].tracks[0];
+            assert_eq!(tr.translations[0], tr.translations[2]);
+            assert_eq!(tr.rotations.len(), keys);
+        }
+    }
+
+    #[test]
     fn swimf_frame0_outlier_is_healed_and_normal_tracks_unchanged() {
         let loops: HashSet<String> = ["swimf".to_string()].into_iter().collect();
         let mut seqs = loop_seq(&[-86.6, 83.4, 80.8, 20.0, -28.6]);
@@ -1202,6 +1254,12 @@ mod tests {
         let turned_pos90 = make_lr_mesh([0, 16384, 0]);
         assert_eq!(
             solve_facing_yaw_snap(&Rig::new(&turned_pos90), None, &stock_rig, None),
+            Some(-16384)
+        );
+        let mut damaged = turned_pos90.clone();
+        damaged.skeleton.bones[2].parent = 99;
+        assert_eq!(
+            solve_facing_yaw_snap(&Rig::new(&damaged), None, &stock_rig, None),
             Some(-16384)
         );
         // Rotated -90 deg -> needs +90 deg (+16384)

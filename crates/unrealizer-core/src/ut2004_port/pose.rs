@@ -168,6 +168,33 @@ impl Xf {
 /// Global bone transforms (mesh space) from per-bone local `(q, t)` in
 /// Standard IR convention (every bone stores its unconjugated local rotation).
 pub fn fk(parents: &[i32], locals: &[(Q, V3)]) -> Vec<Xf> {
+    // Most rigs are already parent-first. Walk exceptional chains iteratively
+    // so a deep or cyclic hierarchy cannot overflow the stack.
+    if parents
+        .iter()
+        .enumerate()
+        .any(|(i, &p)| p >= 0 && p as usize > i)
+    {
+        let mut g = vec![Xf::IDENTITY; locals.len()];
+        let mut visited = vec![false; locals.len()];
+        let mut chain = Vec::new();
+        for start in 0..locals.len() {
+            let mut i = start;
+            while i < locals.len() && !visited[i] {
+                visited[i] = true;
+                chain.push(i);
+                i = parents.get(i).copied().unwrap_or(-1) as usize;
+            }
+            // An invalid parent or an unfinished cycle contributes identity.
+            let mut parent = g.get(i).copied().unwrap_or(Xf::IDENTITY);
+            while let Some(b) = chain.pop() {
+                let (q, t) = locals[b];
+                parent = parent.mul(&Xf { q: qnorm(q), t });
+                g[b] = parent;
+            }
+        }
+        return g;
+    }
     let mut g: Vec<Xf> = Vec::with_capacity(locals.len());
     for (i, (q, t)) in locals.iter().enumerate() {
         let local = Xf {
@@ -455,6 +482,19 @@ mod tests {
                 let b = crate::ir::math::rotate_by_axes(&axes, v);
                 assert!(len(sub(a, b)) < 1e-4, "{c:?} {v:?}: {a:?} vs {b:?}");
             }
+        }
+    }
+
+    #[test]
+    fn fk_follows_later_parents_in_original_order() {
+        for x in [10., 20.] {
+            let root = (Q_IDENTITY, [x, 0., 0.]);
+            let child = (Q_IDENTITY, [2., 0., 0.]);
+            let ordered = fk(&[-1, 0], &[root, child]);
+            let reversed = fk(&[1, -1], &[child, root]);
+            assert_eq!(reversed[0].t, ordered[1].t);
+            assert_eq!(reversed[1].t, ordered[0].t);
+            assert_eq!(fk(&[1, 0], &[child, root])[0].t, [x + 2., 0., 0.]);
         }
     }
 

@@ -428,6 +428,11 @@ const GROUNDED_CLIPS: &[&str] = &[
     "WalkB",
     "WalkL",
     "WalkR",
+    "Crouch",
+    "CrouchF",
+    "CrouchB",
+    "CrouchL",
+    "CrouchR",
     "TurnL",
     "TurnR",
 ];
@@ -890,6 +895,10 @@ pub(super) fn stage(
     // carapace): it keeps stock's seat moved bone for bone, and the IK seat
     // steps (5d, 5d1), made for human legs and arms, are skipped.
     let mut own_shape_seat = false;
+    // A UT99 character keeps the footing of its own clips.
+    let stock_footing = opts
+        .stock_footing
+        .unwrap_or(!matches!(bundle.game, SourceGame::Ut99));
 
     // 5c3. Moves the source game has no clip for at all (UC2 has no swimming):
     // stock UT2004's clip moved onto the character's skeleton, pose for pose.
@@ -1118,7 +1127,14 @@ pub(super) fn stage(
                     // point on stock's, frame by frame.
                     // The seat moves only the limbs; lower the body until its
                     // lowest point sits where stock's does.
-                    if own_shape_seat && (slot.starts_with("Crouch") || *slot == "Vehicle_Driving")
+                    // Step 5e2 does it for the other games' standing clips; a
+                    // UT99 body needs it here, on the clips it takes from stock.
+                    let unfooted = !stock_footing
+                        && opts.floor_grounded_clips
+                        && STOCK_FOOTING_CLIPS.contains(slot);
+                    if unfooted
+                        || own_shape_seat
+                            && (slot.starts_with("Crouch") || *slot == "Vehicle_Driving")
                     {
                         let _ =
                             match_stock_floor_track(&subj_rig, &mut seq, &stock_rig, &stock_seq);
@@ -1585,9 +1601,6 @@ pub(super) fn stage(
     // 5e2. Footing: idle, walk, run and turn clips keep their lowest point
     // where stock's is at the same moment of the clip (before timing, so the
     // planted-foot speed below sees the final footing).
-    let stock_footing = opts
-        .stock_footing
-        .unwrap_or(!matches!(bundle.game, SourceGame::Ut99));
     if calibrate_motion && opts.floor_grounded_clips && stock_footing {
         if let Some((_, ref stock_ch)) = stock_match {
             let mesh_snap = bundle.closure.character.mesh.clone();

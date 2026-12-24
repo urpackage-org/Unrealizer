@@ -30,10 +30,10 @@ use crate::export::psa::export_psa;
 use crate::export::psk::export_psk;
 use crate::ir::closure::CharacterClosure;
 use crate::ir::IrTexture;
-use crate::mixer::weapon::MixedWeapon;
+use crate::mixer::weapon::{MixedFireMode, MixedWeapon, PROJECTILE_PROPERTIES};
 use crate::package::Package;
 use crate::script::compile::{
-    check_package_name, plan as plan_compile, run_registered, Diagnostic,
+    check_package_name, ini_line_range, plan as plan_compile, run_registered_with, Diagnostic,
 };
 
 /// Where the mesh's animations come from: `package` is loaded from
@@ -44,23 +44,57 @@ pub struct AnimationLink {
     pub animation: String,
 }
 
+pub(super) fn check_player_name(root: &Path, name: &str) -> Result<()> {
+    let system = root.join("System");
+    let entries = match std::fs::read_dir(&system) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let own = system.join(format!("{name}.upl"));
+    for entry in entries {
+        let path = entry?.path();
+        if path == own
+            || !path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("upl"))
+            || !path.is_file()
+        {
+            continue;
+        }
+        let bytes = std::fs::read(&path)?;
+        if crate::ut2004_port::upl::parse_upl(&String::from_utf8_lossy(&bytes))
+            .iter()
+            .any(|r| r.name().eq_ignore_ascii_case(name))
+        {
+            return Err(crate::error::ParseError::Unsupported(format!(
+                "Player {name} already exists in {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Steps after the files are in place. The ini step is left out when
 /// `root`'s `System/UT2004.ini` already lists the package.
 pub fn build_steps(root: &Path, name: &str) -> Vec<String> {
     let ini = std::fs::read(root.join("System").join("UT2004.ini")).unwrap_or_default();
-    let listed = String::from_utf8_lossy(&ini).lines().any(|l| {
-        l.trim()
-            .split_once('=')
-            .is_some_and(|(k, v)| k.trim() == "EditPackages" && v.trim().eq_ignore_ascii_case(name))
-    });
+    let listed =
+        ini_line_range(&ini, "Editor.EditorEngine", &format!("EditPackages={name}")).is_some();
     let mut steps = Vec::new();
     if !listed {
         steps.push(format!(
             "In System/UT2004.ini, under [Editor.EditorEngine], add EditPackages={name} after the last EditPackages= line"
         ));
     }
+    if root.join("System").join(format!("{name}.u")).is_file() {
+        steps.push(format!(
+            "Move System/{name}.u aside before rebuilding. Restore it if the build fails."
+        ));
+    }
     steps.push(format!(
-        "From the System folder run `ucc make` (Windows) or `./ucc-bin make` (Linux); it builds System/{name}.u"
+        "From the System folder run `ucc make` (Windows) or `./ucc-bin make` (Linux) to build System/{name}.u"
     ));
     steps.push(format!("Pick \"{name}\" in the character menu"));
     steps
@@ -228,6 +262,29 @@ fn import_name(raw: &str) -> String {
     name
 }
 
+fn unique_import(base: &str, team: bool, used: &mut HashSet<String>) -> String {
+    let limit = if team { 61 } else { 63 };
+    let mut name = base.to_owned();
+    name.truncate(limit);
+    let mut suffix = 0;
+    loop {
+        let key = name.to_ascii_lowercase();
+        if !used.contains(&key) && (!team || (0..4).all(|i| !used.contains(&format!("{key}_{i}"))))
+        {
+            if team {
+                used.extend((0..4).map(|i| format!("{key}_{i}")));
+            }
+            used.insert(key);
+            return name;
+        }
+        suffix += 1;
+        let tail = format!("_{suffix}");
+        name = base.to_owned();
+        name.truncate(limit - tail.len());
+        name.push_str(&tail);
+    }
+}
+
 /// Red, blue, green and gold skins for one mesh slot (UT2004 team order).
 /// `neutral` replaces a stock `PlayerSkins` reference, which cannot take new
 /// `_<team>` siblings, with an imported copy.
@@ -369,7 +426,30 @@ pub fn character_files_with_team(
         .map(|&o| source_mesh.materials.get(o).cloned().unwrap_or_default())
         .collect();
     let mut taken: Vec<Option<SlotTexture>> = all_slots.into_iter().map(Some).collect();
-    let slots: Vec<SlotTexture> = order.iter().map(|&o| taken[o].take().unwrap()).collect();
+    let mut slots: Vec<SlotTexture> = order.iter().map(|&o| taken[o].take().unwrap()).collect();
+    // Different pictures get different names; slots showing the same one keep
+    // sharing it.
+    let mut used_names = HashSet::new();
+    let mut named: Vec<(String, String, usize)> = Vec::new();
+    for pos in 0..slots.len() {
+        let SlotTexture::Imported(base, tga, _) = &slots[pos] else {
+            continue;
+        };
+        let team = team_of(order[pos]).map(|t| &t.teams);
+        let shared = named.iter().find(|(raw, _, p)| {
+            raw == base
+                && matches!(&slots[*p], SlotTexture::Imported(_, other, _) if other == tga)
+                && (team.is_none() || team == team_of(order[*p]).map(|t| &t.teams))
+        });
+        let name = match shared {
+            Some((_, name, _)) => name.clone(),
+            None => unique_import(base, team.is_some(), &mut used_names),
+        };
+        named.push((base.clone(), name.clone(), pos));
+        if let SlotTexture::Imported(base, _, _) = &mut slots[pos] {
+            *base = name;
+        }
+    }
     // `(final slot, base name, team (TGA, alpha))` for every team-coloured slot.
     // Slots 0 and 1 are swapped by stock `SpeciesType.SetTeamSkin`; slots >= 2
     // are swapped by the port's generated `*Species.ApplyExtraSkins` override.
@@ -475,8 +555,12 @@ pub fn character_files_with_team(
         let _ = writeln!(uc, "#exec ANIM DIGEST ANIM={anim_name} USERAWINFO VERBOSE");
         // Notifies (footsteps, sounds) go after DIGEST (ucc drops them before it).
         // IR times are seconds; `ANIM NOTIFY` takes 0..1 of the sequence.
-        for seq in &closure.character.animations {
-            let dur = seq.num_frames as f32 / seq.rate.max(0.001);
+        // The PSA writer extends short sequences to include late keys.
+        let psa = crate::assets::psk::inspect_psa(
+            &files[&PathBuf::from(format!("{name}/Models/{name}.psa"))],
+        )?;
+        for (seq, (_, frames, rate)) in closure.character.animations.iter().zip(psa.sequences) {
+            let dur = frames as f32 / rate;
             for n in &seq.notifies {
                 if dur <= 0.0 || n.function.is_empty() || n.function.contains(char::is_whitespace) {
                     continue;
@@ -561,14 +645,12 @@ pub fn character_files_with_team(
     let mut player = format!(
         "Player=(DefaultName=\"{name}\",Mesh={name}.{mesh_name},Species={species},Sex={sex},Race=\"{race}\",BotUse=3"
     );
-    if let Some(b) = skin_ref(0) {
-        let _ = write!(player, ",BodySkin={b}");
-    }
-    // One-material meshes (e.g. a UT3 MasterMesh) still need a FaceSkin: xUtil
-    // rejects a record without one, so reuse the body skin.
-    let face = skin_ref(1).or_else(|| if slots.len() == 1 { skin_ref(0) } else { None });
-    if let Some(f) = face {
-        let _ = write!(player, ",FaceSkin={f}");
+    // xUtil rejects a record without both skins, so a slot with no texture of
+    // its own (or a one-material mesh, e.g. a UT3 MasterMesh) borrows the other.
+    let body = skin_ref(0).or_else(|| skin_ref(1));
+    let face = skin_ref(1).or_else(|| body.clone());
+    if let (Some(b), Some(f)) = (body, face) {
+        let _ = write!(player, ",BodySkin={b},FaceSkin={f}");
     }
     if let Some(p) = &stock.portrait {
         let _ = write!(player, ",Portrait={p}");
@@ -590,7 +672,7 @@ pub fn static_mesh_build_steps(name: &str, mesh: &str) -> Vec<String> {
         format!(
             "In System/UT2004.ini, under [Editor.EditorEngine], add EditPackages={name} after the last EditPackages= line"
         ),
-        format!("From the System folder run `ucc make` (Windows) or `./ucc-bin make` (Linux); it builds System/{name}.u"),
+        format!("Retail 3369 UCC rejects ASE, so use the OldUnreal 3374 patch: from the System folder run `ucc make` (Windows) or `./ucc-bin make` (Linux); it builds System/{name}.u"),
         format!("In UnrealEd, open {name}.u in the Static Mesh browser and place {name}.{mesh}"),
     ]
 }
@@ -671,7 +753,7 @@ pub fn weapon_files(weapon: &MixedWeapon, name: &str) -> Result<HashMap<PathBuf,
     let mut tga_imports = Vec::new();
     let slot_count = mesh.materials.len().max(closure.textures.len()).max(1);
     let anim_name = format!("{name}Anim");
-    let mut used_names = HashSet::from([name.to_string(), mesh_name.clone(), anim_name.clone()]);
+    let mut used_names = HashSet::from([name, &mesh_name, &anim_name].map(str::to_ascii_lowercase));
     let mut sanitized_by_raw: HashMap<String, String> = HashMap::new();
     let mut encoded_tex = HashSet::new();
     for i in 0..slot_count {
@@ -679,13 +761,7 @@ pub fn weapon_files(weapon: &MixedWeapon, name: &str) -> Result<HashMap<PathBuf,
             let clean = if let Some(existing) = sanitized_by_raw.get(&tex.name) {
                 existing.clone()
             } else {
-                let base_clean = super::sanitize_name(&tex.name);
-                let mut candidate = base_clean.clone();
-                let mut suffix = 0usize;
-                while !used_names.insert(candidate.clone()) {
-                    suffix += 1;
-                    candidate = format!("{base_clean}_{suffix}");
-                }
+                let candidate = unique_import(&import_name(&tex.name), false, &mut used_names);
                 sanitized_by_raw.insert(tex.name.clone(), candidate.clone());
                 if let Some(tga) = encode_tga(tex) {
                     let pot = tex
@@ -786,18 +862,50 @@ pub fn weapon_files(weapon: &MixedWeapon, name: &str) -> Result<HashMap<PathBuf,
         .find(|m| m.mode.eq_ignore_ascii_case("alt"))
         .or_else(|| weapon.fire_modes.get(1));
 
+    let mut write_fire = |class: &str, mode: Option<&MixedFireMode>| {
+        let mut projectile = "XWeapons.RocketProj".to_string();
+        if let Some(mode) = mode.filter(|m| !m.instant_hit) {
+            let mut defaults = String::new();
+            for (key, field) in PROJECTILE_PROPERTIES {
+                // Size numbers describe the donor's mesh, not the stock rocket.
+                if matches!(key, "draw_scale" | "collision_radius") {
+                    continue;
+                }
+                let mut value = mode.properties.get(key).copied();
+                // The engine caps flight at MaxSpeed, so it must not be
+                // below the chosen speed.
+                if key == "max_speed" {
+                    if let Some(&speed) = mode.properties.get("speed") {
+                        value = Some(value.map_or(speed, |v| v.max(speed)));
+                    }
+                }
+                if let Some(value) = value.filter(|v| v.is_finite()) {
+                    let _ = writeln!(defaults, "    {field}={value}");
+                }
+            }
+            if !defaults.is_empty() {
+                let subclass = format!("{class}Proj");
+                let source = format!(
+                    "class {subclass} extends RocketProj;\n\ndefaultproperties\n{{\n{defaults}}}\n"
+                );
+                files.insert(
+                    PathBuf::from(format!("{name}/Classes/{subclass}.uc")),
+                    source.into_bytes(),
+                );
+                projectile = format!("{name}.{subclass}");
+            }
+        }
+        files.insert(
+            PathBuf::from(format!("{name}/Classes/{class}.uc")),
+            weapon_fire_uc(class, mode, &projectile).into_bytes(),
+        );
+    };
     let fire_class = format!("{name}Fire");
-    files.insert(
-        PathBuf::from(format!("{name}/Classes/{fire_class}.uc")),
-        weapon_fire_uc(&fire_class, primary).into_bytes(),
-    );
+    write_fire(&fire_class, primary);
     let alt_fire_class = match alt {
         Some(alt_mode) => {
             let cls = format!("{name}AltFire");
-            files.insert(
-                PathBuf::from(format!("{name}/Classes/{cls}.uc")),
-                weapon_fire_uc(&cls, Some(alt_mode)).into_bytes(),
-            );
+            write_fire(&cls, Some(alt_mode));
             cls
         }
         None => fire_class.clone(),
@@ -838,7 +946,7 @@ pub fn weapon_files(weapon: &MixedWeapon, name: &str) -> Result<HashMap<PathBuf,
     Ok(files)
 }
 
-fn weapon_fire_uc(class_name: &str, mode: Option<&crate::mixer::weapon::MixedFireMode>) -> String {
+fn weapon_fire_uc(class_name: &str, mode: Option<&MixedFireMode>, projectile: &str) -> String {
     let fire_rate = mode
         .and_then(|m| m.properties.get("fire_rate").copied())
         .filter(|&v| v > 0.0 && v.is_finite())
@@ -849,11 +957,15 @@ fn weapon_fire_uc(class_name: &str, mode: Option<&crate::mixer::weapon::MixedFir
         .unwrap_or(35.0);
     let proj_fire = mode.is_some_and(|m| !m.instant_hit);
     if proj_fire {
+        let ammo = mode
+            .and_then(|m| m.properties.get("ammo_per_fire"))
+            .map(|n| format!("AmmoPerFire={}\n    ", n.round() as i32))
+            .unwrap_or_default();
         format!(
             "class {class_name} extends ProjectileFire;\n\n\
              defaultproperties\n{{\n    \
              FireRate={fire_rate:.3}\n    \
-             ProjectileClass=class'XWeapons.RocketProj'\n    \
+             {ammo}ProjectileClass=class'{projectile}'\n    \
              AmmoClass=class'XWeapons.RocketAmmo'\n\
              }}\n"
         )
@@ -957,15 +1069,16 @@ pub fn compile_package(
             )));
         }
     }
-    let res = run_registered(&plan)?;
     let mut patched_meshes = 0usize;
-    if res.success && plan.output.is_file() {
+    let res = run_registered_with(&plan, || {
         let mut bytes = std::fs::read(&plan.output)?;
-        patched_meshes = patch_compiled_skeletal_mesh_material_indices(&mut bytes)?;
+        patched_meshes = patch_compiled_skeletal_mesh_material_indices(&mut bytes)
+            .map_err(std::io::Error::other)?;
         if patched_meshes > 0 {
             std::fs::write(&plan.output, bytes)?;
         }
-    }
+        Ok(())
+    })?;
     Ok(Ut2004CompileOutcome {
         command: plan.command_line(),
         output: plan.output,
@@ -1127,6 +1240,121 @@ mod tests {
     }
 
     #[test]
+    fn colliding_skin_names_keep_both_textures() {
+        let mut c = closure();
+        let mut body = c.textures[2].clone().unwrap();
+        body.name = "Armor.A".into();
+        body.mips[0].pixels[0] = 99;
+        c.textures[0] = Some(body);
+        c.textures[2].as_mut().unwrap().name = "Armor_A".into();
+        let files = character_files(&c, "Hero", None, &StockContent::default()).unwrap();
+        assert_ne!(
+            files[Path::new("Hero/Textures/Armor_A.tga")],
+            files[Path::new("Hero/Textures/Armor_A_1.tga")]
+        );
+        let psk =
+            crate::assets::psk::inspect_psk(&files[Path::new("Hero/Models/Hero.psk")]).unwrap();
+        assert_eq!(psk.materials, ["Armor_A", "Armor_A_1"]);
+        let upl = String::from_utf8_lossy(&files[Path::new("System/Hero.upl")]);
+        assert!(upl.contains("BodySkin=Hero.Skins.Armor_A,FaceSkin=Hero.Skins.Armor_A_1"));
+        let mut used = HashSet::new();
+        assert_eq!(unique_import("Armor", true, &mut used), "Armor");
+        assert_ne!(unique_import("armor_0", false, &mut used), "armor_0");
+    }
+
+    #[test]
+    fn weapon_texture_names_survive_psk_and_case_folding() {
+        let mut c = closure();
+        let tex = c.textures[2].clone().unwrap();
+        let long = "a".repeat(63);
+        c.textures = [
+            format!("{long}a"),
+            format!("{long}b"),
+            "Glow".into(),
+            "glow".into(),
+        ]
+        .into_iter()
+        .map(|name| {
+            Some(IrTexture {
+                name,
+                ..tex.clone()
+            })
+        })
+        .collect();
+        c.character
+            .mesh
+            .materials
+            .resize(4, IrMeshMaterial::default());
+        let weapon = MixedWeapon {
+            name: "Gun".into(),
+            closure: c,
+            parts: Default::default(),
+            sockets: vec![],
+            fire_modes: vec![],
+        };
+        let files = weapon_files(&weapon, "Gun").unwrap();
+        let psk = crate::assets::psk::inspect_psk(&files[Path::new("Gun/Models/Gun.psk")]).unwrap();
+        let uc = String::from_utf8_lossy(&files[Path::new("Gun/Classes/Gun.uc")]);
+        let mut used = HashSet::new();
+        assert_eq!(psk.materials.len(), 4);
+        for name in psk.materials {
+            assert!(name.len() <= 63 && used.insert(name.to_ascii_lowercase()));
+            assert!(files.contains_key(&PathBuf::from(format!("Gun/Textures/{name}.tga"))));
+            assert!(uc.contains(&format!("TEXTURE IMPORT NAME={name} ")));
+        }
+    }
+
+    #[test]
+    fn missing_second_skin_borrows_the_body_skin() {
+        let mut c = closure();
+        c.textures[2] = None;
+        let files = character_files(&c, "Hero", None, &StockContent::default()).unwrap();
+        let upl = String::from_utf8_lossy(&files[Path::new("System/Hero.upl")]);
+        let body = upl.split("BodySkin=").nth(1).unwrap();
+        let body = body.split(',').next().unwrap();
+        assert!(upl.contains(&format!("FaceSkin={body},")), "{upl}");
+    }
+
+    #[test]
+    fn slots_with_one_picture_share_one_import() {
+        let mut c = closure();
+        c.textures[0] = c.textures[2].clone();
+        let files = character_files(&c, "Hero", None, &StockContent::default()).unwrap();
+        let tgas = files
+            .keys()
+            .filter(|p| p.extension().is_some_and(|e| e == "tga"))
+            .count();
+        assert_eq!(tgas, 1);
+    }
+
+    #[test]
+    fn notifies_use_exported_psa_duration() {
+        use crate::ir::{IrAnimNotify, IrAnimSequence, IrBoneTrack};
+        let mut c = closure();
+        let mut seq = IrAnimSequence::new("Walk");
+        seq.num_frames = 5;
+        seq.rate = 10.0;
+        seq.tracks.push(IrBoneTrack {
+            bone: 0,
+            times: vec![0.0, 0.9],
+            translations: vec![[0.0; 3]; 2],
+            rotations: vec![[0.0, 0.0, 0.0, 1.0]; 2],
+            scales: vec![],
+        });
+        seq.notifies.push(IrAnimNotify {
+            time: 0.5,
+            function: "Step".into(),
+        });
+        c.character.animations.push(seq);
+        let files = character_files(&c, "Hero", None, &StockContent::default()).unwrap();
+        let psa =
+            crate::assets::psk::inspect_psa(&files[Path::new("Hero/Models/Hero.psa")]).unwrap();
+        assert_eq!(psa.sequences[0].1, 10);
+        let uc = String::from_utf8_lossy(&files[Path::new("Hero/Classes/Hero.uc")]);
+        assert!(uc.contains("SEQ=Walk TIME=0.5000 FUNCTION=Step"));
+    }
+
+    #[test]
     fn imported_skin_names_fit_ue2_names() {
         let long = "T_CH_Krall_MHead01_D01_V01_SK1__MI_CH_Krall_MHead01_V01__opacity";
         assert_eq!(long.len(), 64);
@@ -1231,6 +1459,71 @@ mod tests {
     }
 
     #[test]
+    fn manual_rebuild_protects_previous_package() {
+        let root = super::super::tests::tmp("rebuild");
+        std::fs::create_dir(root.join("System")).unwrap();
+        std::fs::write(root.join("System/Hero.u"), b"old").unwrap();
+        let steps = build_steps(&root, "Hero").join("\n");
+        assert!(steps.find("Move System/Hero.u").unwrap() < steps.find("ucc make").unwrap());
+        assert!(steps.contains("Restore"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn manual_registration_checks_editor_section() {
+        let root = super::super::tests::tmp("editor-section");
+        std::fs::create_dir(root.join("System")).unwrap();
+        std::fs::write(
+            root.join("System/UT2004.ini"),
+            b"[Other]\nEditPackages=Hero\n[Editor.EditorEngine]\nEditPackages=Core\n",
+        )
+        .unwrap();
+        assert!(build_steps(&root, "Hero")[0].contains("EditPackages=Hero"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ase_steps_name_compatible_compiler() {
+        let steps = static_mesh_build_steps("Props", "Crate").join("\n");
+        assert!(steps.contains("3369 UCC rejects ASE"));
+        assert!(steps.contains("3374") && steps.contains("ucc-bin make"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn invalid_compiled_package_rolls_back_output_and_ini() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = super::super::tests::tmp("bad-build");
+        let system = root.join("System");
+        std::fs::create_dir(&system).unwrap();
+        std::fs::create_dir_all(root.join("Hero/Classes")).unwrap();
+        std::fs::write(
+            root.join("Hero/Classes/Hero.uc"),
+            "// Generated by Unrealizer.",
+        )
+        .unwrap();
+        let original = b"[Editor.EditorEngine]\n";
+        std::fs::write(system.join("UT2004.ini"), original).unwrap();
+        std::fs::write(system.join("Hero.u"), b"working").unwrap();
+        let ucc = system.join("UCC");
+        std::fs::write(
+            &ucc,
+            "#!/bin/sh\ntouch invoked\nprintf HALF > Hero.u\necho 'Success - 0 error(s), 0 warning(s)'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(ucc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let install = super::super::GameInstall {
+            game: super::super::Game::Ut2004,
+            root,
+        };
+        assert!(compile_package(&install, "Hero").is_err());
+        assert!(system.join("invoked").is_file());
+        assert_eq!(std::fs::read(system.join("Hero.u")).unwrap(), b"working");
+        assert_eq!(std::fs::read(system.join("UT2004.ini")).unwrap(), original);
+        std::fs::remove_dir_all(install.root).unwrap();
+    }
+
+    #[test]
     fn ini_step_is_skipped_once_the_package_is_listed() {
         let root = std::env::temp_dir().join(format!("unrealizer-ini-{}", std::process::id()));
         std::fs::create_dir_all(root.join("System")).unwrap();
@@ -1274,6 +1567,46 @@ mod tests {
         );
         assert!(uc.contains("#exec ANIM DIGEST ANIM=CustomCharAnim USERAWINFO VERBOSE"));
         assert!(uc.contains("#exec MESH DEFAULTANIM MESH=CustomCharMesh ANIM=CustomCharAnim"));
+    }
+
+    #[test]
+    fn projectile_defaults_follow_fire_mode_settings() {
+        let mut weapon = MixedWeapon {
+            name: "Gun".into(),
+            closure: closure(),
+            parts: Default::default(),
+            sockets: vec![],
+            fire_modes: vec![MixedFireMode {
+                mode: "primary".into(),
+                projectile: None,
+                projectile_class: None,
+                instant_hit: false,
+                properties: Default::default(),
+                effects: Default::default(),
+            }],
+        };
+        for (damage, speed) in [(120.0, 1800.0), (65.0, 900.0)] {
+            weapon.fire_modes[0].properties = [
+                ("damage".into(), damage),
+                ("speed".into(), speed),
+                ("damage_radius".into(), 250.0),
+                // The donor's cap, below the first speed asked for.
+                ("max_speed".into(), 900.0),
+            ]
+            .into();
+            let files = weapon_files(&weapon, "Gun").unwrap();
+            let fire = String::from_utf8_lossy(&files[Path::new("Gun/Classes/GunFire.uc")]);
+            assert!(fire.contains("ProjectileClass=class'Gun.GunFireProj'"));
+            let proj = String::from_utf8_lossy(&files[Path::new("Gun/Classes/GunFireProj.uc")]);
+            assert!(proj.contains(&format!("Damage={damage}\n")));
+            assert!(proj.contains(&format!(" Speed={speed}\n")));
+            assert!(proj.contains(&format!("MaxSpeed={speed}\n")));
+            assert!(proj.contains("DamageRadius=250"));
+        }
+        // Keys the stock rocket has no field for are ignored, not an error.
+        weapon.fire_modes[0].properties = [("spread".into(), 1.0)].into();
+        let files = weapon_files(&weapon, "Gun").unwrap();
+        assert!(!files.contains_key(Path::new("Gun/Classes/GunFireProj.uc")));
     }
 
     #[test]

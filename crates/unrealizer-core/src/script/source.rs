@@ -111,7 +111,7 @@ pub fn read_package_scripts(path: &Path) -> std::io::Result<PackageScripts> {
         let Some(bytes) = data.get(start..end) else {
             continue;
         };
-        if let Some(text) = text_buffer_text(bytes, pkg.header.generation) {
+        if let Some(text) = package_text_buffer(bytes, &pkg.header) {
             classes_with_text.insert(owner_export.object_name.to_ascii_lowercase());
             sources.push(ClassSource {
                 class: owner_export.object_name.clone(),
@@ -140,6 +140,13 @@ pub fn read_package_scripts(path: &Path) -> std::io::Result<PackageScripts> {
     })
 }
 
+fn package_text_buffer(bytes: &[u8], header: &crate::package::PackageHeader) -> Option<String> {
+    if header.uses_int32_indices() {
+        return decode_text_buffer(bytes, false);
+    }
+    text_buffer_text(bytes, header.generation)
+}
+
 /// The `Text` FString of a serialized `UTextBuffer`.
 ///
 /// The buffer is `[object header][properties]Pos Top Text`, and the header
@@ -149,6 +156,10 @@ pub fn read_package_scripts(path: &Path) -> std::io::Result<PackageScripts> {
 /// that ends exactly at the export end, after at least `Pos` and `Top`.
 pub(crate) fn text_buffer_text(bytes: &[u8], generation: EngineGeneration) -> Option<String> {
     let compact = matches!(generation, EngineGeneration::Ue1 | EngineGeneration::Ue2);
+    decode_text_buffer(bytes, compact)
+}
+
+fn decode_text_buffer(bytes: &[u8], compact: bool) -> Option<String> {
     let search = bytes.len().min(96);
     for at in 8..search {
         let mut r = BinaryReader::new(&bytes[at..]);
@@ -241,4 +252,27 @@ pub fn find_uc_files(root: &Path, limit: usize) -> Vec<PathBuf> {
     }
     out.sort();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uc2_text_buffers_follow_package_length_encoding() {
+        for (version, prefix) in [(140, vec![9]), (151, 9i32.to_le_bytes().to_vec())] {
+            let data =
+                crate::package::fixtures::minimal_compact_package(version, false, "Class", "X");
+            let mut header =
+                crate::package::PackageHeader::parse(&mut BinaryReader::new(&data)).unwrap();
+            header.licensee_version = 1;
+            let mut buffer = vec![0; 8];
+            buffer.extend(prefix);
+            buffer.extend(b"class X;\0");
+            assert_eq!(
+                package_text_buffer(&buffer, &header).as_deref(),
+                Some("class X;")
+            );
+        }
+    }
 }

@@ -6,7 +6,10 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
+
 use unrealizer_core::export::gltf::sanitize_file_stem;
+use unrealizer_core::files::write_atomic;
 use unrealizer_core::script::help::explain_error;
 use unrealizer_core::script::outline::outline;
 use unrealizer_core::script::source::{read_package_scripts, read_uc_file, PackageScripts};
@@ -20,17 +23,42 @@ fn write_package_scripts(scripts: &PackageScripts, out: &Path) -> anyhow::Result
     let dir = out.join(&pkg_stem).join("Classes");
     std::fs::create_dir_all(&dir)?;
     let mut used: HashSet<String> = HashSet::new();
+    let mut files = Vec::new();
+    let mut utf8 = 0;
     for s in &scripts.sources {
         let base = sanitize_file_stem(&s.class, "Class");
         let stem = allocate_unique_stem(&base, &mut used);
-        // Write back as Latin-1 + CRLF, like the game's own files.
-        let bytes: Vec<u8> = s
-            .text
-            .replace('\n', "\r\n")
-            .chars()
-            .map(|c| if (c as u32) < 256 { c as u8 } else { b'?' })
-            .collect();
-        std::fs::write(dir.join(format!("{stem}.uc")), bytes)?;
+        // Latin-1 + CRLF like the game's own files; UTF-8 where Latin-1
+        // would lose characters.
+        let text = s.text.replace('\n', "\r\n");
+        let bytes = if text.chars().all(|c| c as u32 <= 255) {
+            text.chars().map(|c| c as u8).collect()
+        } else {
+            utf8 += 1;
+            text.into_bytes()
+        };
+        files.push((dir.join(format!("{stem}.uc")), bytes));
+    }
+    // Sources get edited by hand: check them all before writing any.
+    let mut missing = Vec::new();
+    for (path, bytes) in files {
+        match std::fs::read(&path) {
+            Ok(old) if old == bytes => {}
+            Ok(_) => anyhow::bail!(
+                "{} already exists and differs; extract into another folder",
+                path.display()
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing.push((path, bytes)),
+            Err(e) => return Err(e).with_context(|| format!("Cannot read {}", path.display())),
+        }
+    }
+    for (path, bytes) in missing {
+        write_atomic(&path, &bytes).with_context(|| format!("Cannot write {}", path.display()))?;
+    }
+    if utf8 > 0 {
+        eprintln!(
+            "note: {utf8} file(s) saved as UTF-8; save them as UTF-16 before compiling with UCC"
+        );
     }
     Ok(dir)
 }
@@ -133,6 +161,54 @@ pub fn explain(message: &str) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use unrealizer_core::script::source::ClassSource;
+
+    fn hero(text: &str) -> PackageScripts {
+        PackageScripts {
+            package: "MyMod".into(),
+            dialect: Dialect::Ue2,
+            sources: vec![ClassSource {
+                class: "Hero".into(),
+                package: "MyMod".into(),
+                dialect: Dialect::Ue2,
+                text: text.into(),
+                origin: "MyMod.u".into(),
+                from_package: true,
+            }],
+            stripped_classes: vec![],
+        }
+    }
+
+    #[test]
+    fn extraction_protects_edited_sources() {
+        let root = std::env::temp_dir().join(format!("script-edits-{}", std::process::id()));
+        let dir = write_package_scripts(&hero("new"), &root).unwrap();
+        // The same content again is fine.
+        write_package_scripts(&hero("new"), &root).unwrap();
+        std::fs::write(dir.join("Hero.uc"), "edited").unwrap();
+        // A second class must not be written when the first is refused.
+        let mut both = hero("new");
+        let mut other = both.sources[0].clone();
+        other.class = "Aaa".into();
+        both.sources.insert(0, other);
+        assert!(write_package_scripts(&both, &root).is_err());
+        assert!(!dir.join("Aaa.uc").exists());
+        assert_eq!(std::fs::read(dir.join("Hero.uc")).unwrap(), b"edited");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn extraction_preserves_unicode_literals() {
+        let root = std::env::temp_dir().join(format!("script-unicode-{}", std::process::id()));
+        let text = "Message=\"東京\"\n";
+        let dir = write_package_scripts(&hero(text), &root).unwrap();
+        assert_eq!(
+            read_uc_file(&dir.join("Hero.uc"), Dialect::Ue2)
+                .unwrap()
+                .text,
+            text
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn write_package_scripts_blocks_traversal_and_deduplicates_stems() {

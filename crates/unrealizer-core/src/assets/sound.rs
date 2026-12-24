@@ -258,7 +258,10 @@ pub fn find_payload(bytes: &[u8]) -> Option<&[u8]> {
         let rest = &bytes[i..];
         if rest.starts_with(b"RIFF") && &rest[8..12] == b"WAVE" {
             let size = u32::from_le_bytes(rest[4..8].try_into().ok()?) as usize;
-            if let Some(end) = size.checked_add(8).filter(|&e| e <= rest.len()) {
+            if let Some(end) = size
+                .checked_add(8)
+                .filter(|&e| (12..=rest.len()).contains(&e))
+            {
                 return Some(&rest[..end]);
             }
         } else if rest.starts_with(b"OggS") {
@@ -428,5 +431,11 @@ mod tests {
         bytes.extend(&wav);
         assert_eq!(find_payload(&bytes), Some(&wav[..]));
         assert_eq!(find_payload(&wav[..12]), None);
+        assert_eq!(find_payload(b"RIFF\0\0\0\0WAVE"), None);
+        assert_eq!(find_payload(b"RIFF\x03\0\0\0WAVE"), None);
+        assert_eq!(
+            find_payload(b"RIFF\x04\0\0\0WAVE"),
+            Some(&b"RIFF\x04\0\0\0WAVE"[..])
+        );
     }
 }

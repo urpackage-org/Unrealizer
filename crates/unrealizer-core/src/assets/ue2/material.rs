@@ -28,7 +28,9 @@
 use std::collections::HashSet;
 
 use crate::assets::common::{
-    export_class_name, export_reader, read_property_list_ue12, skip_state_frame, Ue12Property,
+    export_class_name, export_reader, read_property_list_ue12,
+    read_property_list_ue12_struct_arrays, skip_state_frame, tagged_struct_arrays, PkgReader,
+    Ue12Property,
 };
 use crate::assets::texture::read_texture_export;
 use crate::binary::BinaryReader;
@@ -222,10 +224,10 @@ impl Obj {
         }
     }
 
-    /// A 4-byte `Color` struct property, read as R,G,B,A.
+    /// A 4-byte `Color` struct property (B,G,R,A on disk) as R,G,B,A.
     fn color(&self, name: &str) -> Option<[u8; 4]> {
         let p = self.prop(name).filter(|p| p.type_id == PROP_STRUCT)?;
-        p.value.get(..4)?.try_into().ok()
+        p.as_color()
     }
 
     /// An object-array property (`Materials`, ...).
@@ -233,8 +235,29 @@ impl Obj {
         self.read_array(name, |r, int32| read_ref(r, int32).map(Some))
     }
 
-    /// `MaterialSequence.SequenceItems`: binary `{Material, float Time, byte Mode}`.
-    fn sequence_items(&self) -> Vec<ObjectRef> {
+    fn sequence_items(&self, pkg: &Package) -> Vec<ObjectRef> {
+        if tagged_struct_arrays(pkg) {
+            let Some(p) = self
+                .prop("SequenceItems")
+                .filter(|p| p.type_id == PROP_ARRAY)
+            else {
+                return Vec::new();
+            };
+            let mut r = PkgReader::new(&p.value, pkg);
+            let count = r.read_array_count().unwrap_or(0).clamp(0, 4096);
+            return (0..count)
+                .map_while(|_| read_property_list_ue12(&mut r, pkg).ok())
+                .filter_map(|fields| {
+                    fields
+                        .iter()
+                        .find(|f| {
+                            f.type_id == PROP_OBJECT && f.name.eq_ignore_ascii_case("Material")
+                        })?
+                        .as_object()
+                })
+                .collect();
+        }
+        // Native layout: Material, float Time, byte Mode.
         self.read_array("SequenceItems", |r, int32| {
             let m = read_ref(r, int32)?;
             r.read_f32().ok()?;
@@ -304,7 +327,7 @@ fn load_object(cx: &mut Cx<'_>, owner: &Owner, index: usize) -> Option<Obj> {
     }
     let mut r = export_reader(pkg, export, data).ok()?;
     skip_state_frame(&mut r, export).ok()?;
-    obj.props = read_property_list_ue12(&mut r, pkg).ok()?;
+    obj.props = read_property_list_ue12_struct_arrays(&mut r, pkg, &["SequenceItems"]).ok()?;
     Some(obj)
 }
 
@@ -390,7 +413,8 @@ fn eval_inner(
         "fadecolor" => eval_constant_color(&obj, "Color1"),
         "materialswitch" | "materialsequence" | "fallbackmaterial" => {
             let mut res = if class == "materialsequence" {
-                let mut v = obj.sequence_items();
+                let (pkg, _) = cx.resolver.get_package(owner.as_deref())?;
+                let mut v = obj.sequence_items(pkg);
                 v.extend(obj.obj_array("Materials"));
                 v.into_iter().find_map(|r| child_ref(cx, owner, r, depth))
             } else if class == "materialswitch" {
@@ -675,8 +699,8 @@ fn eval_shader(
             res.material.emissive_color = [1.0; 4];
             summary += &format!(" SelfIllumination=[{}] (unlit)", si.summary);
         }
-    } else if let Some(glow) = si.as_ref().and_then(|s| s.diffuse.as_ref()) {
-        let mask = sim.as_ref().and_then(|m| m.diffuse.as_ref());
+    } else if let Some(glow) = si.as_ref().and_then(tinted_diffuse) {
+        let mask = sim.as_ref().and_then(tinted_diffuse);
         if let Some(tex) = mask_emissive(glow, mask, &obj.name) {
             res.material
                 .attach_ir_texture(MaterialTextureRole::EmissiveMap, &tex);
@@ -938,7 +962,7 @@ fn eval_combiner(
 
     let t1 = m1.as_ref().and_then(|m| m.diffuse.as_ref());
     let t2 = m2.as_ref().and_then(|m| m.diffuse.as_ref());
-    let tm = mask.as_ref().and_then(|m| m.diffuse.as_ref());
+    let tm = mask.as_ref().and_then(tinted_diffuse);
     let tint1 = m1
         .as_ref()
         .map(|m| m.material.base_color_tint)
@@ -1103,8 +1127,9 @@ fn resample(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
     out
 }
 
-fn luminance(p: &[u8]) -> f32 {
-    (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) / 255.0
+fn luminance(p: &[u8], tint: [f32; 4]) -> f32 {
+    (0.299 * p[0] as f32 * tint[0] + 0.587 * p[1] as f32 * tint[1] + 0.114 * p[2] as f32 * tint[2])
+        / 255.0
 }
 
 /// Scalar mask values (0..1) for an RGBA8 image: the alpha channel when any
@@ -1118,7 +1143,7 @@ fn scalar_mask(px: &[u8]) -> Vec<f32> {
             if use_alpha {
                 p[3] as f32 / 255.0
             } else {
-                luminance(p)
+                luminance(p, [1.0; 4])
             }
         })
         .collect()
@@ -1365,25 +1390,29 @@ fn add_specular(
     })
 }
 
+fn tinted_diffuse(m: &ResolvedUe2Material) -> Option<(&IrTexture, [f32; 4])> {
+    Some((m.diffuse.as_ref()?, m.material.base_color_tint))
+}
+
 /// Multiply a glow texture by its mask (when present).
-fn mask_emissive(glow: &IrTexture, mask: Option<&IrTexture>, name: &str) -> Option<IrTexture> {
+fn mask_emissive(
+    (glow, tint): (&IrTexture, [f32; 4]),
+    mask: Option<(&IrTexture, [f32; 4])>,
+    name: &str,
+) -> Option<IrTexture> {
     let (w, h, px) = base_px(glow)?;
     let mut out = px.to_vec();
-    if let Some((mw, mh, mpx)) = mask.and_then(base_px) {
-        let rs = resample(mpx, mw, mh, w, h);
-        for (dst, m) in out
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(rs.as_chunks::<4>().0)
-        {
-            let l = luminance(m);
-            for c in &mut dst[..3] {
-                *c = (*c as f32 * l).round() as u8;
-            }
+    let mask = mask.and_then(|(tex, tint)| {
+        let (mw, mh, mpx) = base_px(tex)?;
+        Some((resample(mpx, mw, mh, w, h), tint))
+    });
+    for (i, p) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let l = mask
+            .as_ref()
+            .map_or(1.0, |(px, tint)| luminance(&px[i * 4..], *tint));
+        for c in 0..3 {
+            p[c] = (p[c] as f32 * tint[c] * l).round() as u8;
         }
-    }
-    for p in out.as_chunks_mut::<4>().0 {
         p[3] = 255;
     }
     let tex_name = format!("{}__{name}__emissive", glow.name);
@@ -1399,7 +1428,7 @@ fn combine(
     b: &IrTexture,
     tint1: [f32; 4],
     tint2: [f32; 4],
-    mask: Option<&IrTexture>,
+    mask: Option<(&IrTexture, [f32; 4])>,
     color_op: u8,
     alpha_op: u8,
     invert: bool,
@@ -1409,11 +1438,15 @@ fn combine(
     let (aw, ah, pa) = base_px(a)?;
     let (bw, bh, pb) = base_px(b)?;
     let (w, h) = (aw.max(bw), ah.max(bh));
+    if w.checked_mul(h)? > 8192 * 8192 {
+        return None;
+    }
     let p1 = resample(pa, aw, ah, w, h);
     let p2 = resample(pb, bw, bh, w, h);
     let mask_px = mask
-        .and_then(base_px)
+        .and_then(|(tex, _)| base_px(tex))
         .map(|(mw, mh, mp)| resample(mp, mw, mh, w, h));
+    let mask_tint = mask.map_or([1.0; 4], |(_, tint)| tint);
     let mask_scalar = mask_px.as_deref().map(scalar_mask);
 
     let mut out = vec![0u8; w * h * 4];
@@ -1435,7 +1468,7 @@ fn combine(
             .as_ref()
             .map(|s| if invert { 1.0 - s[i] } else { s[i] });
         let mm = m.unwrap_or(1.0);
-        let mc = mask_px.as_deref().map(|s| px(s, [1.0; 4]).0);
+        let mc = mask_px.as_deref().map(|s| px(s, mask_tint).0);
 
         let mut c = [0.0f32; 3];
         for k in 0..3 {
@@ -1579,7 +1612,7 @@ mod tests {
 
         fn color(&mut self, prop: &str, c: [u8; 4]) -> Vec<u8> {
             let mut v = vec![self.name(prop), 0x0A | 0x20, self.name("Color")];
-            v.extend(c);
+            v.extend([c[2], c[1], c[0], c[3]]);
             v
         }
 
@@ -2027,6 +2060,24 @@ mod tests {
     }
 
     #[test]
+    fn shader_tints_glow_and_mask() {
+        for (masked, red) in [(false, 255), (true, 0)] {
+            let mut b = Builder::default();
+            let d = b.texture("Grey", [80, 80, 80, 255], false);
+            let color = b.color("Color", [255, 0, 0, 255]);
+            let glow = b.mat("ConstantColor", "Red", &[color]);
+            let mut props = vec![b.obj("Diffuse", d), b.obj("SelfIllumination", glow)];
+            if masked {
+                let black = b.color("Color", [0, 0, 0, 255]);
+                let mask = b.mat("ConstantColor", "Black", &[black]);
+                props.push(b.obj("SelfIlluminationMask", mask));
+            }
+            let s = b.mat("Shader", "S", &props);
+            assert_eq!(px0(&run(b, s, 0).unwrap().emissive), [red, 0, 0, 255]);
+        }
+    }
+
+    #[test]
     fn shader_self_illumination() {
         // Glow only: unlit, diffuse falls back to the glow texture.
         let mut b = Builder::default();
@@ -2333,6 +2384,32 @@ mod tests {
     }
 
     #[test]
+    fn sequence_uses_tagged_or_native_material() {
+        // v119/lic29 (UC1) still uses native entries. Tagged DataSize can be short.
+        for (version, short) in [(128, 0), (128, 1), (119, 0), (115, 0)] {
+            let mut b = Builder::default();
+            let first = b.texture("First", [9, 8, 7, 255], false);
+            b.texture("Second", [1, 2, 3, 255], false);
+            let mut items = vec![1];
+            if version == 128 {
+                items.extend(b.obj("Material", first));
+                items.extend([b.name("Time"), 0x24]);
+            } else {
+                items.push(ci(first));
+            }
+            items.extend(1.0f32.to_le_bytes());
+            items.push(0); // None or native Mode
+            let mut arr = vec![b.name("SequenceItems"), 0x59, items.len() as u8 - short];
+            arr.extend(items);
+            let s = b.mat("MaterialSequence", "Seq", &[arr]);
+            let mut r = b.finish();
+            r.pkg.header.version = version;
+            let res = resolve_ue2_material(None, (s - 1) as usize, &mut r, 0).unwrap();
+            assert_eq!(px0(&res.diffuse), [9, 8, 7, 255]);
+        }
+    }
+
+    #[test]
     fn switch_sequence_and_cubemap() {
         let mut b = Builder::default();
         let t = b.texture("T", [7, 7, 7, 255], false);
@@ -2365,6 +2442,29 @@ mod tests {
         let fb = b.obj("FallbackMaterial", t_fb);
         let s = b.mat("MaterialSwitch", "Sw", &[arr, fb]);
         assert_eq!(px0(&run(b, s, 0).unwrap().diffuse), [20, 30, 40, 255]);
+    }
+
+    #[test]
+    fn combiner_uses_mask_tint_for_mask_color() {
+        let mut b = Builder::default();
+        let t = b.texture("Base", [255; 4], false);
+        let color = b.color("Color", [40, 60, 80, 255]);
+        let mask = b.mat("ConstantColor", "Tint", &[color]);
+        let props = [
+            b.obj("Material1", t),
+            b.obj("Material2", t),
+            b.obj("Mask", mask),
+            b.byte("CombineOperation", 7),
+        ];
+        let k = b.mat("Combiner", "MaskColor", &props);
+        assert_eq!(px0(&run(b, k, 0).unwrap().diffuse), [40, 60, 80, 255]);
+    }
+
+    #[test]
+    fn combiner_rejects_oversized_crossed_dimensions() {
+        let a = make_tex("Wide", 8193, 1, vec![0; 8193 * 4], None).unwrap();
+        let b = make_tex("Tall", 1, 8192, vec![0; 8192 * 4], None).unwrap();
+        assert!(combine(&a, &b, [1.0; 4], [1.0; 4], None, 2, 0, false, 1.0, "C").is_none());
     }
 
     #[test]

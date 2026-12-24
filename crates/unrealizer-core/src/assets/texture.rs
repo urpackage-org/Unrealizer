@@ -194,7 +194,7 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
         let larger = !placeholder
             && props.comp_format == Some(TEXF_DXT1)
             && higher_resolution_dxt1(&raw_mips, &compressed);
-        if placeholder || larger {
+        if (placeholder && compressed.iter().any(|(bytes, _, _)| !bytes.is_empty())) || larger {
             // Surfaces are mapped in the original texture's texels.
             if larger {
                 mapping_size = raw_mips
@@ -221,6 +221,10 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
         return Err(ParseError::EmptyAsset(EMPTY_TEXTURE.into()));
     }
     let mut texture = IrTexture::new(export.object_name.clone());
+    if first_full > 0 && mapping_size.is_none() {
+        let (_, w, h) = &raw_mips[0];
+        mapping_size = (*w > 0 && *h > 0).then_some((*w, *h));
+    }
     texture.mapping_size = mapping_size;
     // UE2 ignores surface PolyFlags and uses these texture properties
     // (UEViewer `UnTexture2.cpp`); UE1 uses PolyFlags, so leave them false.
@@ -878,6 +882,15 @@ mod tests {
     }
 
     #[test]
+    fn empty_top_mip_keeps_original_mapping_size() {
+        let (pkg, data) =
+            build_ue2_texture_pkg(&[("Small", vec![(4, 4, vec![]), (2, 2, vec![7; 4])], TEXF_P8)]);
+        let tex = read_texture_export(&pkg, &pkg.exports[0], &data).unwrap();
+        assert_eq!((tex.mips[0].width, tex.mips[0].height), (2, 2));
+        assert_eq!(tex.mapping_size, Some((4, 4)));
+    }
+
+    #[test]
     fn skips_empty_trailing_dxt_mip_and_empty_placeholder_textures() {
         let valid_dxt1_2x2 = vec![0xFFu8; 8];
         let (pkg, data) = build_ue2_texture_pkg(&[
@@ -910,6 +923,23 @@ mod tests {
         let tex = read_texture_export(&pkg, &pkg.exports[0], &data).unwrap();
         assert_eq!(tex.mips.len(), 1);
         assert_eq!(tex.mips[0].width, 4);
+    }
+
+    #[test]
+    fn empty_comp_mips_keep_normal_pixels() {
+        let read = |normal| {
+            let (mut pkg, mut data) =
+                build_ue2_texture_pkg(&[("Indexed", vec![(1, 1, normal)], TEXF_P8)]);
+            pkg.header.generation = EngineGeneration::Ue1;
+            pkg.header.version = 83;
+            pkg.names[2].name = "bHasComp".into();
+            data.splice(3..3, [2, 0x83]); // bHasComp before None
+            data.push(0); // empty CompMips
+            pkg.exports[0].serial_size = data.len() as i64;
+            read_texture_export(&pkg, &pkg.exports[0], &data)
+        };
+        assert_eq!(read(vec![7]).unwrap().mips[0].pixels, [7, 7, 7, 255]);
+        assert!(matches!(read(vec![]), Err(ParseError::EmptyAsset(_))));
     }
 
     #[test]

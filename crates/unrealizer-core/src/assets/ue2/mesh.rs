@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 
 use crate::assets::common::{export_reader, PkgReader};
-use crate::error::Result;
+use crate::error::{ParseError, Result};
 use crate::ir::{
     IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrSkeleton, IrVertex,
 };
@@ -232,7 +232,7 @@ fn parse_skeletal_mesh_with(
         build_mesh(
             export, skeleton, points, wedges, triangles, influences, materials, textures,
         )
-    };
+    }?;
 
     // Deferred collision/physics tail (AuthKey, KarmaProps, BoundingSpheres,
     // BoundingBoxes, f32C, CollisionMesh and game-specific extras). These are
@@ -495,8 +495,20 @@ fn read_ref_skeleton(r: &mut PkgReader<'_>, pkg: &Package) -> Result<IrSkeleton>
         let _num_children = r.read_i32()?;
         let parent_index = r.read_i32()?;
 
-        // Root bone is index 0 with a self-referencing ParentIndex.
-        let parent = if i == 0 { -1 } else { parent_index };
+        // Bone 0 is the root whatever it stores (itself in shipped files), and
+        // a later self-reference is one more root.
+        let parent = if i == 0 || parent_index == i as i32 {
+            -1
+        } else if parent_index >= count as i32 {
+            return Err(ParseError::InvalidData {
+                offset: r.pos() - 4,
+                message: format!(
+                    "bone {i} has parent {parent_index} outside the {count}-bone skeleton"
+                ),
+            });
+        } else {
+            parent_index
+        };
         let mut bone = IrBone::new(name, parent);
         bone.bind_translation = [position.x, position.y, position.z];
         // Undo the stored child conjugation (keyed on bone index i > 0) for Standard IR.
@@ -507,6 +519,24 @@ fn read_ref_skeleton(r: &mut PkgReader<'_>, pkg: &Package) -> Result<IrSkeleton>
             [q.x, q.y, q.z, q.w]
         };
         skeleton.add_bone(bone);
+    }
+    // Each walk marks its own chain and stops at any previously checked chain.
+    let mut seen = vec![usize::MAX; count];
+    for start in 0..count {
+        let mut index = start as i32;
+        while let Ok(i) = usize::try_from(index) {
+            if seen[i] == start {
+                return Err(ParseError::InvalidData {
+                    offset: r.pos(),
+                    message: format!("parent cycle at bone {i}"),
+                });
+            }
+            if seen[i] != usize::MAX {
+                break;
+            }
+            seen[i] = start;
+            index = skeleton.bones[i].parent;
+        }
     }
     Ok(skeleton)
 }
@@ -828,7 +858,20 @@ fn build_mesh(
     influences: Vec<RawInfluence>,
     materials: Vec<RawMaterial>,
     textures: Vec<i32>,
-) -> IrSkeletalMesh {
+) -> Result<IrSkeletalMesh> {
+    if wedges.iter().any(|w| w.i_vertex as usize >= points.len())
+        || triangles
+            .iter()
+            .any(|t| t.wedge_index.iter().any(|&i| i as usize >= wedges.len()))
+    {
+        return Err(ParseError::InvalidData {
+            offset: export.serial_offset.max(0) as u64,
+            message: format!(
+                "SkeletalMesh {} has an invalid point or wedge index",
+                export.object_name
+            ),
+        });
+    }
     // Group influences by point index, highest weight first (IR keeps up to 8).
     let mut per_point: Vec<Vec<IrInfluence>> = vec![Vec::new(); points.len()];
     for inf in &influences {
@@ -854,14 +897,9 @@ fn build_mesh(
 
     // One render vertex per wedge.
     for w in &wedges {
-        let p = points
-            .get(w.i_vertex as usize)
-            .map(|p| [p.x, p.y, p.z])
-            .unwrap_or([0.0, 0.0, 0.0]);
-        let mut vertex = IrVertex::new(p, [w.u, w.v]);
-        if let Some(list) = per_point.get(w.i_vertex as usize) {
-            vertex.influences = list.clone();
-        }
+        let p = points[w.i_vertex as usize];
+        let mut vertex = IrVertex::new([p.x, p.y, p.z], [w.u, w.v]);
+        vertex.influences = per_point[w.i_vertex as usize].clone();
         mesh.add_vertex(vertex);
     }
 
@@ -898,7 +936,7 @@ fn build_mesh(
         })
         .collect();
 
-    mesh
+    Ok(mesh)
 }
 
 /// Skip everything after the last parsed field to the end of the export. The
@@ -911,6 +949,61 @@ fn skip_to_export_end(r: &mut PkgReader<'_>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skeleton_rejects_invalid_parents_and_accepts_multiple_roots() {
+        let mut pkg = Package::parse(&crate::package::build_minimal_ue1_package()).unwrap();
+        pkg.header.generation = crate::package::EngineGeneration::Ue2;
+        pkg.header.version = 128;
+        let read = |parents: &[i32]| {
+            let mut data = vec![parents.len() as u8];
+            for parent in parents {
+                data.extend([0; 53]); // name, flags, joint pose, child count
+                data.extend(parent.to_le_bytes());
+            }
+            read_ref_skeleton(&mut PkgReader::new(&data, &pkg), &pkg)
+        };
+        assert_eq!(read(&[0, 1, 1]).unwrap().root_indices(), [0, 1]);
+        assert!(matches!(read(&[0, 2]), Err(ParseError::InvalidData { .. })));
+        assert_eq!(read(&[1, 0]).unwrap().root_indices(), [0]);
+        assert!(matches!(
+            read(&[0, 2, 1]),
+            Err(ParseError::InvalidData { .. })
+        ));
+        assert!(read(&[0, 2, 0]).is_ok());
+    }
+
+    #[test]
+    fn skeletal_mesh_rejects_invalid_point_and_wedge_indices() {
+        let pkg = Package::parse(&crate::package::build_minimal_ue1_package()).unwrap();
+        let read = |point, wedge| {
+            let points = vec![vector(0., 0., 0.), vector(1., 0., 0.), vector(0., 1., 0.)];
+            let wedges = [0, 1, point].map(|i_vertex| RawWedge {
+                i_vertex,
+                u: 0.,
+                v: 0.,
+            });
+            let tri = RawTriangle {
+                wedge_index: [0, 1, wedge],
+                mat_index: 0,
+                _aux_mat_index: 0,
+                _smoothing_groups: 0,
+            };
+            build_mesh(
+                &pkg.exports[0],
+                IrSkeleton::new(),
+                points,
+                wedges.into(),
+                vec![tri],
+                vec![],
+                vec![],
+                vec![],
+            )
+        };
+        assert_eq!(read(2, 2).unwrap().indices, [0, 1, 2]);
+        assert!(matches!(read(3, 2), Err(ParseError::InvalidData { .. })));
+        assert!(matches!(read(2, 3), Err(ParseError::InvalidData { .. })));
+    }
 
     #[test]
     fn uc2_lod_tail_preserves_group_alignment() {

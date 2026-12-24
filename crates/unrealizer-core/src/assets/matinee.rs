@@ -188,11 +188,15 @@ pub fn read_scenes(pkg: &Package, data: &[u8]) -> Result<Vec<MatineeScene>> {
         }
     }
     let mut scenes = Vec::new();
+    let mut unreadable = None;
     for (i, e) in pkg.exports.iter().enumerate() {
         if !export_class_name(pkg, e).eq_ignore_ascii_case("SceneManager") {
             continue;
         }
-        let Some(props) = ctx.props(i) else { continue };
+        let Some(props) = ctx.props(i) else {
+            unreadable.get_or_insert(e);
+            continue;
+        };
         let mut scene = MatineeScene {
             name: e.object_name.clone(),
             tag: None,
@@ -221,6 +225,14 @@ pub fn read_scenes(pkg: &Package, data: &[u8]) -> Result<Vec<MatineeScene>> {
             .filter_map(|o| ctx.action(o))
             .collect();
         scenes.push(scene);
+    }
+    if scenes.is_empty() {
+        if let Some(e) = unreadable {
+            return Err(ParseError::InvalidData {
+                offset: e.serial_offset.max(0) as u64,
+                message: format!("cannot read SceneManager {} properties", e.object_name),
+            });
+        }
     }
     Ok(scenes)
 }
@@ -314,7 +326,7 @@ fn path_scene(tag: &str, mut path: Vec<PathPoint>) -> Option<MatineeScene> {
     // The run ends at the first end-of-path point, else loops once.
     if let Some(end) = path.iter().position(|p| p.end_of_path) {
         path.truncate(end + 1);
-    } else if path.len() > 2 {
+    } else if path.len() > 1 {
         let first = path[0].clone();
         path.push(first);
     }
@@ -619,12 +631,8 @@ impl Ctx<'_> {
     }
 }
 
-/// `Color` is written natively as R, G, B, A bytes.
 fn color_value(p: &Ue12Property) -> [u8; 4] {
-    match p.value.get(..4) {
-        Some(b) => [b[0], b[1], b[2], b[3]],
-        None => [0, 0, 0, 255],
-    }
+    p.as_color().unwrap_or([0, 0, 0, 255])
 }
 
 fn name_value(pkg: &Package, p: &Ue12Property) -> Option<String> {
@@ -679,6 +687,56 @@ mod tests {
             end_of_path: false,
             skip_next: false,
         }
+    }
+
+    #[test]
+    fn unreadable_scene_errors_only_without_a_readable_scene() {
+        let mut pkg = Package::parse(&crate::package::build_minimal_ue1_package()).unwrap();
+        pkg.header.generation = EngineGeneration::Ue2;
+        pkg.header.version = 128;
+        pkg.names[0].name = "None".into();
+        let data = [0, 1];
+        assert!(read_scenes(&pkg, &data).unwrap().is_empty());
+        pkg.imports[0].object_name = "SceneManager".into();
+        pkg.exports[0].object_name = "Intro".into();
+        pkg.exports[0].serial_size = 1;
+        assert_eq!(read_scenes(&pkg, &data).unwrap().len(), 1);
+        pkg.exports[0].serial_offset = 1;
+        assert!(
+            matches!(read_scenes(&pkg, &data), Err(ParseError::InvalidData { offset: 1, message }) if message.contains("Intro"))
+        );
+        let mut good = pkg.exports[0].clone();
+        good.serial_offset = 0;
+        good.object_name = "Outro".into();
+        pkg.exports.push(good);
+        let scenes = read_scenes(&pkg, &data).unwrap();
+        assert_eq!(scenes.len(), 1);
+        assert_eq!(scenes[0].name, "Outro");
+    }
+
+    #[test]
+    fn fade_color_is_bgra_on_disk() {
+        let p = Ue12Property {
+            name: "FadeColor".into(),
+            type_id: PROP_STRUCT,
+            struct_name: Some("Color".into()),
+            array_index: 0,
+            value: vec![0, 20, 255, 80],
+            bool_value: false,
+            int32_indices: false,
+        };
+        assert_eq!(color_value(&p), [255, 20, 0, 80]);
+    }
+
+    #[test]
+    fn two_point_path_returns_unless_ended() {
+        let mut path = vec![pt("A", 0, 0.0, 1.0), pt("B", 1, 1.0, 1.0)];
+        let scene = path_scene("Path", path.clone()).unwrap();
+        let names: Vec<_> = scene.actions.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["A", "B", "A"]);
+        assert_eq!(scene.total_time(), 2.0);
+        path[1].end_of_path = true;
+        assert_eq!(path_scene("Path", path).unwrap().actions.len(), 2);
     }
 
     #[test]

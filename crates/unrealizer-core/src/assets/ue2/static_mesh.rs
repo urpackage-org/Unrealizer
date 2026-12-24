@@ -569,7 +569,8 @@ fn build_mesh(
     // Sections map to material slots by order (section i -> material i).
     for (i, sec) in sections.iter().enumerate() {
         let start = (sec.first_index as usize).min(indices.len());
-        let count = (sec.num_faces as usize * 3).min(indices.len().saturating_sub(start));
+        let mut count = (sec.num_faces as usize * 3).min(indices.len().saturating_sub(start));
+        count -= count % 3;
         if count == 0 {
             continue;
         }
@@ -676,11 +677,9 @@ fn materials_from_props(pkg: &Package, props: &[crate::assets::common::Ue12Prope
             .map_or(0, |o| o.to_raw());
         out.push(material);
     }
-    // A zero flag can look like a None terminator. Keep valid tagged
-    // lists, but retry early licensee-zero saves with no material refs.
-    if pkg.header.version <= 115
+    // Packed entries can resemble a partial list of valid tags.
+    if pkg.header.version < 118
         && pkg.header.licensee_version == 0
-        && out.iter().all(|&v| v == 0)
         && (out.len() != count || r.remaining() != 0)
     {
         return packed();
@@ -718,13 +717,48 @@ mod tests {
             );
         }
         let mut early = prop;
-        early.value = vec![1, 0, 0x84];
+        early.value = vec![2, 1, 5, 1, 0]; // first tagged read would return export 1
         assert_eq!(
             materials_from_props(&pkg, std::slice::from_ref(&early)),
-            [-4]
+            [5, 0]
         );
+        early.value = vec![1, 0, 0x84];
+        for version in 115..=117 {
+            pkg.header.version = version;
+            assert_eq!(
+                materials_from_props(&pkg, std::slice::from_ref(&early)),
+                [-4]
+            );
+        }
+        pkg.header.version = 115;
         early.value = vec![1, 1, 5, 0x84, 0]; // tagged Material, then None
         assert_eq!(materials_from_props(&pkg, &[early]), [-4]);
+    }
+
+    #[test]
+    fn static_mesh_keeps_only_complete_triangles() {
+        let pkg = Package::parse(&crate::package::build_minimal_ue1_package()).unwrap();
+        let secs = [RawSection {
+            is_strip: false,
+            first_index: 0,
+            num_faces: 2,
+        }];
+        let verts = [0.0, 1.0, 2.0].map(|x| RawVertex {
+            position: [x, 0.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+        });
+        let read = |indices: &[u32]| {
+            build_mesh(
+                &pkg.exports[0],
+                Default::default(),
+                &secs,
+                &verts,
+                None,
+                indices,
+            )
+        };
+        assert!(matches!(read(&[0, 1]), Err(ParseError::InvalidData { .. })));
+        assert_eq!(read(&[0, 1, 2, 0]).unwrap().sections[0].index_count, 3);
     }
 
     #[test]

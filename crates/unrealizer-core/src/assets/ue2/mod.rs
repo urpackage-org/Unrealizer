@@ -28,7 +28,7 @@ pub(super) use crate::assets::common::{
 use crate::assets::common::{export_class_name, import_path};
 use crate::error::{ParseError, Result};
 use crate::ir::IrCharacter;
-use crate::package::{ExportEntry, Package};
+use crate::package::{ExportEntry, ObjectRef, Package};
 
 pub(crate) use anim::parse_animations;
 
@@ -118,12 +118,33 @@ pub fn read_animation_set(
     name: &str,
     skeleton: &crate::ir::IrSkeleton,
 ) -> Result<Vec<crate::ir::IrAnimSequence>> {
+    let (groups, short) = name
+        .rsplit_once('.')
+        .map_or((None, name), |(g, n)| (Some(g), n));
     let export = pkg
         .exports
         .iter()
         .find(|e| {
-            e.object_name.eq_ignore_ascii_case(name)
-                && export_class_name(pkg, e).eq_ignore_ascii_case("MeshAnimation")
+            if !e.object_name.eq_ignore_ascii_case(short)
+                || !export_class_name(pkg, e).eq_ignore_ascii_case("MeshAnimation")
+            {
+                return false;
+            }
+            let Some(groups) = groups else { return true };
+            let mut outer = e.outer;
+            for group in groups.rsplit('.') {
+                let ObjectRef::Export(i) = outer else {
+                    return false;
+                };
+                let Some(parent) = pkg.exports.get(i as usize) else {
+                    return false;
+                };
+                if !parent.object_name.eq_ignore_ascii_case(group) {
+                    return false;
+                }
+                outer = parent.outer;
+            }
+            outer == ObjectRef::Null
         })
         .ok_or_else(|| ParseError::InvalidData {
             offset: 0,
@@ -194,3 +215,38 @@ pub fn read_static_mesh_export(
 }
 
 pub(super) use static_mesh::read_uc1_linear_static_mesh;
+
+#[test]
+fn animation_set_matches_group_and_short_names() {
+    let mut pkg = Package::parse(&crate::package::build_minimal_ue1_package()).unwrap();
+    pkg.header.generation = crate::package::EngineGeneration::Ue2;
+    pkg.header.version = 128;
+    pkg.names[0].name = "None".into();
+    pkg.names[1].name = "Sprint".into();
+    pkg.imports[0].object_name = "MeshAnimation".into();
+    let mut run = pkg.exports[0].clone();
+    run.object_name = "Run".into();
+    let mut data = vec![0; 8]; // first group has no sequences
+    run.serial_size = data.len() as i64;
+    for (i, group) in ["Other", "Movement"].iter().enumerate() {
+        let mut parent = run.clone();
+        parent.class = ObjectRef::Null;
+        parent.object_name = group.to_string();
+        parent.outer = ObjectRef::Null;
+        run.outer = ObjectRef::Export(pkg.exports.len() as u32);
+        pkg.exports.push(parent);
+        if i == 1 {
+            run.serial_offset = data.len() as i64;
+            data.extend([0, 0, 0, 0, 0, 0, 1]); // None, version, no bones, one move
+            data.extend([0; 24 + 2 + 7]); // motion header, empty arrays and root track
+            data.extend([1, 0, 0, 0, 0, 1, 0]); // one sequence, f28, Sprint, no groups
+            data.extend([0; 13]); // start, frame count, no notifies, rate
+            run.serial_size = data.len() as i64 - run.serial_offset;
+        }
+        pkg.exports.push(run.clone());
+    }
+    let read = |name| read_animation_set(&pkg, &data, name, &crate::ir::IrSkeleton::new());
+    assert_eq!(read("movement.Run").unwrap()[0].name, "Sprint");
+    assert!(read("Run").unwrap().is_empty());
+    assert!(read("Missing.Run").is_err());
+}

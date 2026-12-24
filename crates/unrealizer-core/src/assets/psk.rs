@@ -440,7 +440,8 @@ pub fn read_psk(name: &str, data: &[u8]) -> Result<IrSkeletalMesh> {
         });
     }
 
-    compute_smooth_normals(&mut mesh);
+    // PSK stores no normals.
+    mesh.ensure_smooth_normals();
 
     if use_wedge_mats {
         // Deduplicate material slots in remapped `texture_index` order `0..max_mat_index`
@@ -494,38 +495,6 @@ pub fn read_psk(name: &str, data: &[u8]) -> Result<IrSkeletalMesh> {
     }
 
     Ok(mesh)
-}
-
-fn compute_smooth_normals(mesh: &mut IrSkeletalMesh) {
-    let mut acc = vec![[0.0f32; 3]; mesh.vertices.len()];
-    for tri in mesh.indices.as_chunks::<3>().0 {
-        let [a, b, c] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
-        let (pa, pb, pc) = (
-            mesh.vertices[a].position,
-            mesh.vertices[b].position,
-            mesh.vertices[c].position,
-        );
-        let e1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
-        let e2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
-        let n = [
-            e1[1] * e2[2] - e1[2] * e2[1],
-            e1[2] * e2[0] - e1[0] * e2[2],
-            e1[0] * e2[1] - e1[1] * e2[0],
-        ];
-        for idx in [a, b, c] {
-            acc[idx][0] += n[0];
-            acc[idx][1] += n[1];
-            acc[idx][2] += n[2];
-        }
-    }
-    for (v, n) in mesh.vertices.iter_mut().zip(acc) {
-        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-        v.normal = if len > 1e-8 {
-            [n[0] / len, n[1] / len, n[2] / len]
-        } else {
-            [0.0, 0.0, 1.0]
-        };
-    }
 }
 
 /// A loose `.psk` as a character: the mesh, its skeleton, and the animations
@@ -809,6 +778,50 @@ mod tests {
         for (a, b) in pelvis.rotations[1].iter().zip(q_bind.iter()) {
             assert!((a - b).abs() < 1e-5, "{a} != {b}");
         }
+    }
+
+    #[test]
+    fn a_reloaded_psk_is_lit_from_outside() {
+        // A tetrahedron around the origin, wound like every other reader's
+        // meshes: outward is `(c - a) x (b - a)` in Unreal's axes.
+        let mut m = IrSkeletalMesh::new("Tetra");
+        m.skeleton.add_bone(IrBone::new("root", -1));
+        for p in [
+            [1.0, 1.0, 1.0],
+            [1.0, -1.0, -1.0],
+            [-1.0, 1.0, -1.0],
+            [-1.0, -1.0, 1.0],
+        ] {
+            let mut v = IrVertex::new(p, [0.0, 0.0]);
+            v.influences.push(IrInfluence {
+                bone: 0,
+                weight: 1.0,
+            });
+            m.add_vertex(v);
+        }
+        m.indices = vec![0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3];
+        m.sections = vec![IrMeshSection {
+            material_index: 0,
+            first_index: 0,
+            index_count: 12,
+        }];
+        m.materials = vec![IrMeshMaterial::default()];
+        m.ensure_smooth_normals();
+        let outward = |mesh: &IrSkeletalMesh| {
+            mesh.vertices.iter().all(|v| {
+                v.position
+                    .iter()
+                    .zip(v.normal)
+                    .map(|(p, n)| p * n)
+                    .sum::<f32>()
+                    > 1.5
+            })
+        };
+        assert!(outward(&m), "{:?}", m.vertices);
+
+        let back = read_psk("Tetra", &export_psk(&m, &["Skin".into()]).unwrap()).unwrap();
+        assert_eq!(back.indices.len(), 12);
+        assert!(outward(&back), "{:?}", back.vertices);
     }
 
     #[test]

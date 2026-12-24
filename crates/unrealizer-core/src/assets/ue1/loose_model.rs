@@ -708,7 +708,7 @@ fn skin_by_name(data_path: &Path, stem: &str) -> Option<IrTexture> {
 
 /// Bake the script's placement into the mesh, as the engine draws it and as
 /// the package reader does: `RotOrigin * ((v - MeshOrigin) * MeshScale)` on
-/// the raw packed integers. Triangles are re-wound like the package reader's.
+/// the raw packed integers.
 pub(super) fn place(mesh: &mut IrSkeletalMesh, sm: &ScriptMesh) {
     let axes = rotator_axes(sm.rotation[0], sm.rotation[1], sm.rotation[2]);
     let scale = sm.scale.unwrap_or([1.0; 3]);
@@ -728,6 +728,12 @@ pub(super) fn place(mesh: &mut IrSkeletalMesh, sm: &ScriptMesh) {
             *d = xf(*d, [0.0; 3]);
         }
     }
+    face_outward(mesh);
+}
+
+/// Re-wind the triangles like the package reader does, so they face outward
+/// once exported, and give the mesh smooth normals to match.
+fn face_outward(mesh: &mut IrSkeletalMesh) {
     for tri in mesh.indices.as_chunks_mut::<3>().0 {
         tri.swap(0, 1);
     }
@@ -901,19 +907,24 @@ pub fn load_loose_asset(path: &Path, asset: Option<&str>) -> Result<LooseModel> 
             }
         }
         script_path = Some(spath);
-    } else if let Some(skin) = skin_by_name(&data_path, stem) {
-        // No script: the one PCX named like the model is its skin, on the
-        // texture slot (nearly) every triangle uses.
-        let tris = |slot: usize| {
-            mesh.sections
-                .iter()
-                .filter(|s| s.material_index == slot as i32)
-                .map(|s| s.index_count)
-                .sum::<u32>()
-        };
-        let total = mesh.indices.len() as u32;
-        if let Some(slot) = (0..mesh.materials.len()).find(|&m| tris(m) * 10 >= total * 9) {
-            slot_textures[slot] = Some(skin);
+    } else {
+        face_outward(&mut mesh);
+        if let Some(skin) = skin_by_name(&data_path, stem) {
+            // No script: the one PCX named like the model is its skin, on the
+            // texture slot (nearly) every triangle uses.
+            let tris = |tex: i32| {
+                mesh.sections
+                    .iter()
+                    .filter(|s| mesh.materials[s.material_index as usize].skin_index == tex)
+                    .map(|s| s.index_count)
+                    .sum::<u32>()
+            };
+            let total = mesh.indices.len() as u32;
+            for (slot, mat) in mesh.materials.iter().enumerate() {
+                if tris(mat.skin_index) * 10 >= total * 9 {
+                    slot_textures[slot] = Some(skin.clone());
+                }
+            }
         }
     }
 
@@ -1180,6 +1191,7 @@ MESHMAP SETTEXTURE MESHMAP=PWoman NUM=8 TEXTURE=JWoman2
         assert!(m.script.as_ref().unwrap().ends_with("Pawn.u"));
         assert_eq!(m.mesh.morph_sequences[0].name, "Still");
         assert_eq!(m.slot_textures[0].as_ref().expect("skin").name, "JCow1");
+        let facing_out = m.mesh.indices;
 
         // No script imports this one: the PCX named like it is its skin.
         std::fs::write(models.join("warlor_d.3d"), &data).unwrap();
@@ -1191,6 +1203,8 @@ MESHMAP SETTEXTURE MESHMAP=PWoman NUM=8 TEXTURE=JWoman2
         let m = load_loose_model(&models.join("warlor_d.3d")).unwrap();
         assert!(m.script.is_none());
         assert_eq!(m.slot_textures[0].as_ref().expect("skin").name, "Warlord");
+        // It faces the same way as a model a script imports.
+        assert_eq!(m.mesh.indices, facing_out);
         // Two candidates: no pairing.
         std::fs::write(
             models.join("Warlord2.pcx"),

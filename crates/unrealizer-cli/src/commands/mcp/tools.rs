@@ -1052,6 +1052,32 @@ fn handle_movie_render(
     run_and_format(&cmd, ue, cfg)
 }
 
+fn texture_output(
+    cfg: &McpConfig,
+    requested: Option<&str>,
+    pkg: &str,
+    all: bool,
+) -> anyhow::Result<PathBuf> {
+    let stem = file_stem_or(pkg, "texture");
+    let path = if requested.is_some() || all {
+        let default_name = format!("textures/{stem}");
+        resolve_output_path(cfg, requested, &default_name)?
+    } else {
+        let mut n = next_seq();
+        loop {
+            let candidate = resolve_output_path(cfg, None, &format!("textures/{stem}-{n}.png"))?;
+            if !candidate.exists() {
+                break candidate;
+            }
+            n = next_seq().max(n + 1);
+        }
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(path)
+}
+
 fn handle_export_texture(
     args: &Value,
     ue: &UeGlobalOpts,
@@ -1063,14 +1089,7 @@ fn handle_export_texture(
         .get("include_image")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let stem = file_stem_or(pkg, "texture");
-    let default_name = if all {
-        format!("textures/{stem}")
-    } else {
-        format!("textures/{stem}-{}.png", next_seq())
-    };
-    let out_path = match resolve_output_path(cfg, opt_str(args, "output").as_deref(), &default_name)
-    {
+    let out_path = match texture_output(cfg, opt_str(args, "output").as_deref(), pkg, all) {
         Ok(p) => p,
         Err(e) => return Ok(err_text(format!("{e:#}"))),
     };
@@ -1280,6 +1299,44 @@ fn handle_export_sound(
     run_and_format(&cmd, ue, cfg)
 }
 
+enum NumberedOutput {
+    Mix,
+    Print,
+}
+
+// Claim defaults atomically, even when multiple servers share an output directory.
+fn numbered_output(
+    cfg: &McpConfig,
+    requested: Option<&str>,
+    kind: NumberedOutput,
+) -> anyhow::Result<PathBuf> {
+    if requested.is_some() {
+        return resolve_output_path(cfg, requested, "");
+    }
+    let folder = match kind {
+        NumberedOutput::Mix => "mixes",
+        NumberedOutput::Print => "print",
+    };
+    let dir = resolve_output_path(cfg, None, folder)?;
+    std::fs::create_dir_all(&dir)?;
+    let mut n = 1u64;
+    loop {
+        let path = dir.join(match kind {
+            NumberedOutput::Mix => format!("mix-{n}"),
+            NumberedOutput::Print => format!("model-{n}.3mf"),
+        });
+        let result = match kind {
+            NumberedOutput::Mix => std::fs::create_dir(&path),
+            NumberedOutput::Print => std::fs::File::create_new(&path).map(drop),
+        };
+        match result {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 fn handle_mix(
     args: &Value,
     ue: &UeGlobalOpts,
@@ -1307,14 +1364,11 @@ fn handle_mix(
         }
     };
 
-    let out_path = match resolve_output_path(
-        cfg,
-        opt_str(args, "output").as_deref(),
-        &format!("mixes/mix-{}", next_seq()),
-    ) {
-        Ok(p) => p,
-        Err(e) => return Ok(err_text(format!("{e:#}"))),
-    };
+    let out_path =
+        match numbered_output(cfg, opt_str(args, "output").as_deref(), NumberedOutput::Mix) {
+            Ok(p) => p,
+            Err(e) => return Ok(err_text(format!("{e:#}"))),
+        };
 
     let mut cmd = vec![
         "--json".into(),
@@ -1509,20 +1563,6 @@ fn handle_print(
 
     let list_anims = opt_bool(args, "list_anims");
     let mut cmd = vec!["--json".into(), "print".into()];
-    if list_anims {
-        cmd.push("--list-anims".into());
-    } else {
-        let out_path = match resolve_output_path(
-            cfg,
-            opt_str(args, "output").as_deref(),
-            &format!("print/model-{}.3mf", next_seq()),
-        ) {
-            Ok(p) => p,
-            Err(e) => return Ok(err_text(format!("{e:#}"))),
-        };
-        cmd.push(format!("--output={}", out_path.display()));
-    }
-
     push_flag_str(&mut cmd, args, "asset", "--asset");
     for skin in str_array(args, "skins") {
         if skin.starts_with('-') {
@@ -1554,10 +1594,29 @@ fn handle_print(
         cmd.push(format!("--cut={c}"));
     }
     push_flag_str(&mut cmd, args, "color", "--color");
+    let mut reserved = None;
+    if list_anims {
+        cmd.push("--list-anims".into());
+    } else {
+        let requested = opt_str(args, "output");
+        let path = match numbered_output(cfg, requested.as_deref(), NumberedOutput::Print) {
+            Ok(p) => p,
+            Err(e) => return Ok(err_text(format!("{e:#}"))),
+        };
+        cmd.push(format!("--output={}", path.display()));
+        if requested.is_none() {
+            reserved = Some(path);
+        }
+    }
     cmd.push("--".into());
     cmd.push(input.display().to_string());
 
-    run_and_format(&cmd, ue, cfg)
+    let reply = run_and_format(&cmd, ue, cfg);
+    // A failed print can leave the empty reservation behind.
+    if let Some(path) = reserved.filter(|p| p.metadata().is_ok_and(|m| m.len() == 0)) {
+        let _ = std::fs::remove_file(path);
+    }
+    reply
 }
 
 fn handle_batch(
@@ -1596,6 +1655,46 @@ fn handle_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn output_config(label: &str) -> McpConfig {
+        let output_dir =
+            std::env::temp_dir().join(format!("unrealizer-mcp-{label}-{}", std::process::id()));
+        std::fs::create_dir(&output_dir).unwrap();
+        McpConfig {
+            output_dir,
+            allow_write_anywhere: false,
+            allow_install: false,
+            timeout: std::time::Duration::from_secs(5),
+        }
+    }
+
+    #[test]
+    fn default_texture_output_creates_parent_on_first_use() {
+        let cfg = output_config("texture");
+        let path = texture_output(&cfg, None, "Glands.utx", false).unwrap();
+        assert_eq!(path.parent().unwrap(), cfg.output_dir.join("textures"));
+        std::fs::write(path, b"png").unwrap();
+        std::fs::remove_dir_all(cfg.output_dir).unwrap();
+    }
+
+    #[test]
+    fn default_outputs_skip_previous_session_files() {
+        let cfg = output_config("restart");
+        let old_mix = cfg.output_dir.join("mixes/mix-1");
+        std::fs::create_dir_all(&old_mix).unwrap();
+        std::fs::write(old_mix.join("old.gltf"), b"old").unwrap();
+        std::fs::create_dir(cfg.output_dir.join("print")).unwrap();
+        let old_print = cfg.output_dir.join("print/model-1.3mf");
+        std::fs::write(&old_print, b"old").unwrap();
+
+        let mix = numbered_output(&cfg, None, NumberedOutput::Mix).unwrap();
+        assert_eq!(mix, cfg.output_dir.join("mixes/mix-2"));
+        assert!(find_first_gltf(&mix).is_none());
+        let model = numbered_output(&cfg, None, NumberedOutput::Print).unwrap();
+        assert_eq!(model, cfg.output_dir.join("print/model-2.3mf"));
+        assert_eq!(std::fs::read(old_print).unwrap(), b"old");
+        std::fs::remove_dir_all(cfg.output_dir).unwrap();
+    }
 
     #[test]
     fn opt_json_treats_explicit_null_as_absent_so_path_fallbacks_work() {

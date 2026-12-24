@@ -318,6 +318,17 @@ impl MapBuilder {
         self.history.can_redo()
     }
 
+    fn open_project_file(&mut self, path: &Path) -> anyhow::Result<String> {
+        let text = std::fs::read_to_string(path)?;
+        let project = MapProject::from_json(&text)?;
+        let note = format!("Opened map {}", project.name);
+        self.project = project;
+        self.selected = None;
+        self.history.clear();
+        self.dirty = true;
+        Ok(note)
+    }
+
     fn add(&mut self, mut item: MapItem) {
         // Drop new things in front of the last selected one, or at the origin.
         if let Some(sel) = self.selected.and_then(|i| self.project.items.get(i)) {
@@ -442,16 +453,9 @@ impl MapBuilder {
                 crate::viewport::name_widget(&r, egui::Role::TextInput, "Project file");
                 ui.horizontal(|ui| {
                     if ui.button("📂 Open").clicked() {
-                        match std::fs::read_to_string(self.project_file.trim())
-                            .map_err(anyhow::Error::from)
-                            .and_then(|t| Ok(MapProject::from_json(&t)?))
-                        {
-                            Ok(p) => {
-                                events.push(MapEvent::Info(format!("Opened map {}", p.name)));
-                                self.project = p;
-                                self.selected = None;
-                                self.dirty = true;
-                            }
+                        let path = PathBuf::from(self.project_file.trim());
+                        match self.open_project_file(&path) {
+                            Ok(note) => events.push(MapEvent::Info(note)),
                             Err(e) => events.push(MapEvent::Error(format!("Open failed: {e:#}"))),
                         }
                     }
@@ -1404,5 +1408,30 @@ mod tests {
             assert!(dir.join(format!("{stem}.map.json")).is_file());
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_project_clears_history() {
+        let dir = std::env::temp_dir().join(format!(
+            "unrealizer-mapbuilder-history-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("DM-Loaded.map.json");
+        let loaded = MapProject::new("DM-Loaded", TargetGame::Ut2004);
+        std::fs::write(&file, loaded.to_json()).unwrap();
+
+        let mut b = MapBuilder::default();
+        b.history.record(&b.project);
+        b.project.name = "DM-PreviousEdited".into();
+        b.history.record(&b.project);
+        assert!(b.can_undo());
+
+        b.open_project_file(&file).unwrap();
+        assert_eq!(b.project.name, "DM-Loaded");
+        assert!(!b.can_undo());
+        assert!(!b.can_redo());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

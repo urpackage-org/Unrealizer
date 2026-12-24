@@ -22,6 +22,7 @@
 use std::collections::HashSet;
 
 use crate::assets::common::{export_class_name, export_reader, PkgReader};
+use crate::assets::ue45::anim::assemble_bone_track;
 use crate::error::{ParseError, Result};
 use crate::ir::{IrAnimSequence, IrBoneTrack, IrSkeleton};
 use crate::package::{ExportEntry, Package};
@@ -546,70 +547,30 @@ fn build_compressed_tracks(
             }
         }
 
-        if translations.is_empty() && rotations.is_empty() {
-            continue;
-        }
-
-        // Key times: explicit per-track frames (VariableKeyLerp) or an evenly
-        // spaced 0..N-1 sequence (ConstantKeyLerp).
-        let key_count = rotations.len().max(translations.len());
-        let frames: &[f32] = if has_time_tracks {
-            if !rot_times.is_empty() {
-                &rot_times
-            } else {
-                &trans_times
-            }
-        } else {
-            &[]
-        };
-        let mut times = Vec::with_capacity(key_count);
-        for k in 0..key_count {
-            let frame = if frames.is_empty() {
-                k as f32
-            } else {
-                frames[k.min(frames.len() - 1)]
-            };
-            times.push(frame / rate.max(0.001));
-        }
-
-        // Rotation and translation tracks carry their own key counts (one
-        // key for a constant channel); IR tracks share one time array, so
-        // stretch the shorter channel across it.
-        seq.tracks.push(IrBoneTrack {
+        // Rotation and translation carry their own key counts and times:
+        // explicit frames (VariableKeyLerp) or keys spread evenly over the
+        // sequence (ConstantKeyLerp). IR tracks share one time array, so both
+        // are resampled onto it by timestamp. This also normalizes rotations
+        // (`*NoW` keys can land slightly off unit length).
+        if let Some(mut track) = assemble_bone_track(
             bone,
-            times,
-            rotations: stretch(rotations, key_count)
-                .into_iter()
-                .map(|q| standard_rotation(normalize(q), bone > 0))
-                .collect(),
-            translations: stretch(translations, key_count),
-            scales: Vec::new(),
-        });
+            [1.0, 1.0, 1.0],
+            translations,
+            trans_times,
+            rotations,
+            rot_times,
+            Vec::new(),
+            Vec::new(),
+            num_frames,
+            rate,
+        ) {
+            for q in &mut track.rotations {
+                *q = standard_rotation(*q, bone > 0);
+            }
+            seq.tracks.push(track);
+        }
     }
     Ok(())
-}
-
-/// Unit-length quaternion: packed formats that rebuild W from X/Y/Z
-/// (`*NoW`) leave a key slightly off unit when X²+Y²+Z² overshoots 1.
-fn normalize(q: [f32; 4]) -> [f32; 4] {
-    let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
-    if n > 0.0 && n.is_finite() {
-        q.map(|c| c / n)
-    } else {
-        [0.0, 0.0, 0.0, 1.0]
-    }
-}
-
-/// Resample `keys` to `count` entries by nearest proportional index (empty
-/// stays empty).
-fn stretch<T: Copy>(keys: Vec<T>, count: usize) -> Vec<T> {
-    if keys.is_empty() || keys.len() == count {
-        return keys;
-    }
-    let last = keys.len() - 1;
-    (0..count)
-        .map(|k| keys[(k * last + (count - 1) / 2) / (count - 1).max(1)])
-        .collect()
 }
 
 fn read_mins_ranges(r: &mut PkgReader<'_>) -> Result<([f32; 3], [f32; 3])> {
@@ -734,11 +695,12 @@ fn decode_quat(
             let z = (r.read_u16()? as i32 as f32 - 32767.0) / 32767.0;
             Ok([x, y, z, restore_w(x, y, z)])
         }
+        // C++ little-endian bitfields `unsigned Z:10, Y:11, X:11`.
         Acf::Fixed32NoW => {
             let data = r.read_u32()?;
-            let x = (data & 0x7FF) as f32; // 11 bits
-            let y = ((data >> 11) & 0x7FF) as f32; // 11 bits
-            let z = ((data >> 22) & 0x3FF) as f32; // 10 bits
+            let z = (data & 0x3FF) as f32; // 10 bits
+            let y = ((data >> 10) & 0x7FF) as f32; // 11 bits
+            let x = ((data >> 21) & 0x7FF) as f32; // 11 bits
             let x = x / 1023.0 - 1.0;
             let y = y / 1023.0 - 1.0;
             let z = z / 511.0 - 1.0;
@@ -750,9 +712,9 @@ fn decode_quat(
                 message: "IntervalFixed32NoW quaternion missing mins/ranges".to_string(),
             })?;
             let data = r.read_u32()?;
-            let x = (data & 0x7FF) as f32; // 11 bits
-            let y = ((data >> 11) & 0x7FF) as f32; // 11 bits
-            let z = ((data >> 22) & 0x3FF) as f32; // 10 bits
+            let z = (data & 0x3FF) as f32; // 10 bits
+            let y = ((data >> 10) & 0x7FF) as f32; // 11 bits
+            let x = ((data >> 21) & 0x7FF) as f32; // 11 bits
             let x = (x / 1023.0 - 1.0) * ranges[0] + mins[0];
             let y = (y / 1023.0 - 1.0) * ranges[1] + mins[1];
             let z = (z / 511.0 - 1.0) * ranges[2] + mins[2];
@@ -798,20 +760,12 @@ mod tests {
     use super::*;
     use crate::package::{EngineGeneration, Package, PackageHeader, PACKAGE_FILE_TAG};
 
-    #[test]
-    fn stretch_repeats_a_constant_key_and_resamples_longer_runs() {
-        assert_eq!(stretch(vec![7], 3), vec![7, 7, 7]);
-        assert_eq!(stretch(vec![0, 1], 5), vec![0, 0, 1, 1, 1]);
-        assert_eq!(stretch(Vec::<i32>::new(), 4), Vec::<i32>::new());
-    }
-
-    #[test]
-    fn check_key_count_and_read_time_array_reject_huge_or_truncated_counts() {
-        let pkg = Package {
+    fn test_package(version: i32) -> Package {
+        Package {
             header: PackageHeader {
                 tag: PACKAGE_FILE_TAG,
                 generation: EngineGeneration::Ue3,
-                version: 700,
+                version,
                 licensee_version: 0,
                 legacy_file_version: 0,
                 file_version_ue4: 0,
@@ -842,7 +796,85 @@ mod tests {
             exports: Vec::new(),
             reverse_bytes: false,
             source_dir: None,
-        };
+        }
+    }
+
+    /// One-bone `build_compressed_tracks` run at 10 fps over 11 frames.
+    fn compressed_track(
+        stream: &[u8],
+        offsets: [i32; 4],
+        key_format: Akf,
+    ) -> crate::ir::IrBoneTrack {
+        let mut skel = IrSkeleton::default();
+        skel.add_bone(crate::ir::IrBone::new("Root", -1));
+        let mut seq = IrAnimSequence::new("Test");
+        build_compressed_tracks(
+            &mut seq,
+            &test_package(800),
+            stream,
+            &offsets,
+            &["Root".to_string()],
+            &skel,
+            Acf::None,
+            Acf::Float96NoW,
+            key_format,
+            11,
+            10.0,
+        )
+        .unwrap();
+        seq.tracks.remove(0)
+    }
+
+    fn push_vecs(stream: &mut Vec<u8>, vecs: &[[f32; 3]]) {
+        for c in vecs.iter().flatten() {
+            stream.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn unequal_variable_keys_resample_each_channel_by_its_own_times() {
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let mut stream = Vec::new();
+        push_vecs(&mut stream, &[[0.0; 3], [10.0, 0.0, 0.0]]);
+        stream.extend_from_slice(&[0, 10, 0, 0]); // translation frames
+        push_vecs(&mut stream, &[[0.0; 3], [0.0, 0.0, h], [0.0; 3]]);
+        stream.extend_from_slice(&[0, 5, 10, 0]); // rotation frames
+
+        let tr = compressed_track(&stream, [0, 2, 28, 3], Akf::VariableKeyLerp);
+
+        assert_eq!(tr.times.len(), 3);
+        assert!((tr.times[1] - 0.5).abs() < 1e-5, "{:?}", tr.times);
+        assert!((tr.translations[1][0] - 5.0).abs() < 1e-4);
+        assert!((tr.rotations[1][2] - h).abs() < 1e-4);
+    }
+
+    #[test]
+    fn sparse_constant_keys_span_the_whole_sequence() {
+        let mut stream = Vec::new();
+        push_vecs(&mut stream, &[[0.0; 3], [10.0, 0.0, 0.0]]);
+
+        let tr = compressed_track(&stream, [0, 2, 0, 0], Akf::ConstantKeyLerp);
+
+        assert_eq!(tr.times.len(), 2);
+        assert!((tr.times[1] - 1.0).abs() < 1e-5, "{:?}", tr.times);
+        assert!(tr.rotations.is_empty());
+    }
+
+    #[test]
+    fn fixed32_quaternion_unpacks_x_from_the_high_bits() {
+        let pkg = test_package(800);
+        // Z:10, Y:11, X:11 from the low bit; 511 / 1023 decode to zero.
+        let data: u32 = 511 | (1023 << 10) | (1534 << 21);
+        let bytes = data.to_le_bytes();
+        let mut r = PkgReader::new(&bytes, &pkg);
+        let q = decode_quat(&mut r, Acf::Fixed32NoW, None).unwrap();
+        assert!((q[0] - 0.4995).abs() < 1e-3, "{q:?}");
+        assert!(q[1].abs() < 1e-5 && q[2].abs() < 1e-5, "{q:?}");
+    }
+
+    #[test]
+    fn check_key_count_and_read_time_array_reject_huge_or_truncated_counts() {
+        let pkg = test_package(700);
         let bytes = [0u8; 8];
         let mut r = PkgReader::new(&bytes, &pkg);
         assert!(check_key_count(&r, i32::MAX, 30, 0, true).is_err());

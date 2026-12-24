@@ -293,6 +293,26 @@ pub fn export_reader<'a>(
     Ok(PkgReader::new(bytes, pkg))
 }
 
+/// Import names from the outermost package to the object. Reject cycles
+/// and excessive nesting before joining any names into a path.
+pub(crate) fn import_chain(pkg: &Package, mut index: u32) -> Option<Vec<&str>> {
+    let mut names = Vec::new();
+    for _ in 0..64 {
+        let import = pkg.imports.get(index as usize)?;
+        names.push(import.object_name.as_str());
+        let ObjectRef::Import(parent) = import.outer else {
+            names.reverse();
+            return Some(names);
+        };
+        index = parent;
+    }
+    None
+}
+
+pub(crate) fn import_path(pkg: &Package, index: u32) -> Option<String> {
+    Some(import_chain(pkg, index)?.join("."))
+}
+
 /// Resolve an object reference (`ObjectRef`) to its object name.
 pub fn object_name(pkg: &Package, reference: ObjectRef) -> String {
     match reference {
@@ -566,6 +586,10 @@ pub fn read_property_list_ue12(r: &mut PkgReader<'_>, pkg: &Package) -> Result<V
     read_property_list_ue12_struct_arrays(r, pkg, &[])
 }
 
+pub(crate) fn is_ut2003_prerelease(pkg: &Package) -> bool {
+    pkg.header.version < 120 && pkg.header.licensee_version == 25
+}
+
 /// [`read_property_list_ue12`], but the `ArrayProperty`s named in
 /// `struct_arrays` (arrays of tagged-list structs, e.g. StaticMesh
 /// `Materials`) are read by walking their elements, as are UE2 struct values
@@ -588,10 +612,9 @@ pub fn read_property_list_ue12_struct_arrays(
     struct_arrays: &[&str],
 ) -> Result<Vec<Ue12Property>> {
     let int32_indices = pkg.header.uses_int32_indices();
-    let is_ut2003_prerelease = pkg.header.version < 120 && pkg.header.licensee_version == 25;
     let tagged_structs = pkg.header.generation == EngineGeneration::Ue2
         && pkg.header.version >= 118
-        && !is_ut2003_prerelease
+        && !is_ut2003_prerelease(pkg)
         && !int32_indices;
     // UC1 Xbox (v119/lic=28..=30) stores struct-array elements natively
     // (`u8 flag + CompactIndex`), while standalone structs stay tagged lists.
@@ -746,6 +769,19 @@ pub fn skip_legacy_state_frame(r: &mut PkgReader<'_>) -> Result<()> {
 mod tests {
     use super::*;
     use crate::package::PackageHeader;
+
+    #[test]
+    fn animation_import_path_rejects_self_and_mutual_cycles() {
+        let mut pkg = Package::parse(&crate::package::build_minimal_ue1_package()).unwrap();
+        pkg.imports.push(pkg.imports[0].clone());
+        pkg.imports[1].object_name = "Anim".into();
+        pkg.imports[1].outer = ObjectRef::Import(0);
+        assert_eq!(import_path(&pkg, 1).as_deref(), Some("Core.Anim"));
+        for parent in [0, 1] {
+            pkg.imports[0].outer = ObjectRef::Import(parent);
+            assert_eq!(import_path(&pkg, 1), None);
+        }
+    }
 
     fn pkg(generation: EngineGeneration, version: i32) -> Package {
         Package {

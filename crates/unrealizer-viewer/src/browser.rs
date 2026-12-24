@@ -420,6 +420,9 @@ impl ContentTree {
         }
         let key = (trimmed.to_string(), self.asset_filter, roots.clone());
         if self.search_key.as_ref() == Some(&key) {
+            // Undoing an edit cancels only the debounce. A walk for this key
+            // may still be running, or its results may already be cached.
+            self.search_debounce = None;
             return;
         }
         // Debounce rapid keystrokes so typing a word launches one walk, not N.
@@ -434,9 +437,6 @@ impl ContentTree {
             }
             _ => {
                 self.search_debounce = Some((key, now));
-                self.search_hits.clear();
-                self.search_truncated = false;
-                self.search_in_flight = true;
                 ctx.request_repaint_after(DEEP_SEARCH_DEBOUNCE);
                 return;
             }
@@ -475,7 +475,8 @@ impl ContentTree {
         let filter = self.filter.to_ascii_lowercase();
         self.sync_deep_search(&ctx, &filter);
         if filter.trim().len() >= 2 {
-            let header = if self.search_in_flight {
+            let searching = self.search_in_flight || self.search_debounce.is_some();
+            let header = if searching {
                 "SEARCHING SUBFOLDERS…".to_string()
             } else if self.search_truncated {
                 format!("MATCHES ({}+)", self.search_hits.len())
@@ -483,7 +484,7 @@ impl ContentTree {
                 format!("MATCHES ({})", self.search_hits.len())
             };
             ui.label(RichText::new(header).size(10.5).color(theme::text_dim()));
-            if self.search_hits.is_empty() && !self.search_in_flight {
+            if self.search_hits.is_empty() && !searching {
                 dim(
                     ui,
                     0,
@@ -491,7 +492,8 @@ impl ContentTree {
                     theme::text_dim(),
                 );
             }
-            for hit in &self.search_hits {
+            let hits: &[SearchHit] = if searching { &[] } else { &self.search_hits };
+            for hit in hits {
                 let is_recipe = loaders::is_recipe_file(&hit.path);
                 let is_pkg = loaders::is_expandable_package(&hit.path);
                 let icon = if hl.loading == Some(hit.path.as_path()) {
@@ -1611,6 +1613,26 @@ fn is_unreal_game(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undoing_a_debounced_edit_restores_the_previous_search() {
+        let ctx = egui::Context::default();
+        let mut tree = ContentTree {
+            search_key: Some(("map".into(), AssetFilter::All, Vec::new())),
+            search_truncated: true,
+            ..Default::default()
+        };
+        tree.sync_deep_search(&ctx, "maps");
+        assert!(tree.search_debounce.is_some());
+        tree.sync_deep_search(&ctx, "map");
+        assert!(tree.search_debounce.is_none());
+        assert!(!tree.search_in_flight);
+        assert!(tree.search_truncated);
+
+        tree.search_in_flight = true;
+        tree.sync_deep_search(&ctx, "map");
+        assert!(tree.search_in_flight);
+    }
 
     #[test]
     fn object_hints_name_the_kind_and_the_double_click() {

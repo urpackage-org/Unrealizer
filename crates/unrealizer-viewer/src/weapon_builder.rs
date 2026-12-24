@@ -105,6 +105,7 @@ impl PartialEq for WeaponState {
 
 pub struct WeaponBuilder {
     name: String,
+    recipe_meta: RecipeMeta,
     sources: Vec<Arc<Source>>,
     base: usize,
     /// Part -> choice; absent = base.
@@ -118,7 +119,10 @@ pub struct WeaponBuilder {
     class_input: String,
     projectile_class_input: String,
     preset_pick: usize,
+    /// Confirmed save destination for the currently loaded/saved recipe.
     recipe_path: String,
+    /// Editable path input shown in the Presets & Recipes toolbar.
+    recipe_input: String,
     live_preview: bool,
     has_built: bool,
     live_dirty_since: Option<Instant>,
@@ -141,6 +145,7 @@ impl Default for WeaponBuilder {
         let recipe = out.join("MyWeapon.recipe.json");
         WeaponBuilder {
             name: "MyWeapon".into(),
+            recipe_meta: RecipeMeta::default(),
             sources: Vec::new(),
             base: 0,
             picks: BTreeMap::new(),
@@ -164,6 +169,7 @@ impl Default for WeaponBuilder {
             projectile_class_input: String::new(),
             preset_pick: 0,
             recipe_path: recipe.display().to_string(),
+            recipe_input: recipe.display().to_string(),
             live_preview: true,
             has_built: false,
             live_dirty_since: None,
@@ -494,11 +500,11 @@ impl WeaponBuilder {
             .recipe()
             .ok_or_else(|| anyhow::anyhow!("add a weapon first"))?;
         let installs = self.ensure_installs();
-        Ok(RecipeFile::from_weapon(
-            RecipeMeta::default(),
-            &recipe,
-            &installs,
-        )?)
+        let mut meta = self.recipe_meta.clone();
+        if meta.title.trim().is_empty() {
+            meta.title = recipe.name.clone();
+        }
+        Ok(RecipeFile::from_weapon(meta, &recipe, &installs)?)
     }
 
     /// Load a JSON weapon recipe string (bare `WeaponRecipe` or `RecipeFile`).
@@ -592,9 +598,10 @@ impl WeaponBuilder {
         let title = if file.meta.title.trim().is_empty() {
             recipe.name.clone()
         } else {
-            file.meta.title
+            file.meta.title.clone()
         };
         self.name = recipe.name;
+        self.recipe_meta = file.meta;
         self.sources = loaded_sources;
         self.base = base;
         self.picks = picks;
@@ -605,6 +612,7 @@ impl WeaponBuilder {
         self.result = None;
         self.has_built = false;
         self.live_dirty_since = None;
+        self.history.clear();
         Ok(format!(
             "Loaded weapon recipe {title} ({} source(s))",
             self.sources.len()
@@ -660,27 +668,46 @@ impl WeaponBuilder {
     }
 
     /// Read a `.recipe.json` file, replace builder state, and trigger an initial build.
-    pub fn open_recipe_file(&mut self, path: &Path, events: &mut Vec<BuilderEvent>) {
-        self.recipe_path = path.display().to_string();
+    pub fn open_recipe_file(&mut self, path: &Path, events: &mut Vec<BuilderEvent>) -> bool {
         match std::fs::read_to_string(path) {
             Ok(text) => {
                 let dir = path.parent().unwrap_or_else(|| Path::new("."));
-                self.load_and_build(&text, dir, events);
+                if self.load_and_build(&text, dir, events) {
+                    let saved = path.display().to_string();
+                    self.recipe_path = saved.clone();
+                    self.recipe_input = saved;
+                    return true;
+                }
             }
             Err(e) => events.push(BuilderEvent::Error(format!(
                 "Read {} failed: {e}",
                 path.display()
             ))),
         }
+        false
     }
 
-    fn load_and_build(&mut self, text: &str, dir: &Path, events: &mut Vec<BuilderEvent>) {
+    fn load_preset(&mut self, json: &str, events: &mut Vec<BuilderEvent>) -> bool {
+        if self.load_and_build(json, Path::new("."), events) {
+            self.recipe_path.clear();
+            self.recipe_input.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn load_and_build(&mut self, text: &str, dir: &Path, events: &mut Vec<BuilderEvent>) -> bool {
         match self.load_recipe_str(text, dir) {
             Ok(note) => {
                 events.push(BuilderEvent::Info(note));
                 self.emit_build(false, events);
+                true
             }
-            Err(e) => events.push(BuilderEvent::Error(format!("Recipe load failed: {e:#}"))),
+            Err(e) => {
+                events.push(BuilderEvent::Error(format!("Recipe load failed: {e:#}")));
+                false
+            }
         }
     }
 
@@ -790,6 +817,8 @@ impl WeaponBuilder {
         let name = sanitize_name(&self.name);
         let payloads: HashMap<PathBuf, Vec<u8>> = match install.game {
             Game::Ut2004 => {
+                unrealizer_core::script::compile::check_package_owner(&install.root, &name)
+                    .map_err(anyhow::Error::msg)?;
                 let weapon = self
                     .result
                     .as_ref()
@@ -836,7 +865,13 @@ impl WeaponBuilder {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let l = ui.label("Name");
-            ui.text_edit_singleline(&mut self.name).labelled_by(l.id);
+            if ui
+                .text_edit_singleline(&mut self.name)
+                .labelled_by(l.id)
+                .changed()
+            {
+                self.result = None;
+            }
         });
 
         let presets = presets::weapon_presets();
@@ -846,25 +881,20 @@ impl WeaponBuilder {
             "weapon_builder",
             presets,
             &mut self.preset_pick,
-            &mut self.recipe_path,
+            &mut self.recipe_input,
             can_save,
         ) {
             match action {
                 RecipeBarAction::LoadPreset(i) => {
                     if let Some(p) = presets.get(i) {
-                        self.load_and_build(p.json, Path::new("."), &mut events);
+                        self.load_preset(p.json, &mut events);
                     }
                 }
-                RecipeBarAction::LoadFile(path) => match std::fs::read_to_string(&path) {
-                    Ok(text) => {
-                        let dir = path.parent().unwrap_or_else(|| Path::new("."));
-                        self.load_and_build(&text, dir, &mut events);
+                RecipeBarAction::LoadFile(path) => {
+                    if !self.open_recipe_file(&path, &mut events) {
+                        self.recipe_input = self.recipe_path.clone();
                     }
-                    Err(e) => events.push(BuilderEvent::Error(format!(
-                        "Could not read {}: {e}",
-                        path.display()
-                    ))),
-                },
+                }
                 RecipeBarAction::SaveFile(path) => match self.portable_recipe_file() {
                     Ok(file) => match serde_json::to_string_pretty(&file) {
                         Ok(json) => {
@@ -872,13 +902,18 @@ impl WeaponBuilder {
                                 let _ = std::fs::create_dir_all(parent);
                             }
                             match std::fs::write(&path, json) {
-                                Ok(()) => events.push(BuilderEvent::Saved(
-                                    crate::saved::Saved::new(
-                                        format!("Saved recipe to {}", path.display()),
-                                        path.clone(),
-                                    )
-                                    .next(crate::saved::NEXT_RECIPE),
-                                )),
+                                Ok(()) => {
+                                    let saved = path.display().to_string();
+                                    self.recipe_path = saved.clone();
+                                    self.recipe_input = saved;
+                                    events.push(BuilderEvent::Saved(
+                                        crate::saved::Saved::new(
+                                            format!("Saved recipe to {}", path.display()),
+                                            path.clone(),
+                                        )
+                                        .next(crate::saved::NEXT_RECIPE),
+                                    ));
+                                }
                                 Err(e) => {
                                     events.push(BuilderEvent::Error(format!("Save failed: {e}")))
                                 }
@@ -924,6 +959,9 @@ impl WeaponBuilder {
                     .on_hover_text("Rebuild automatically while tweaking parts or nudges");
             });
 
+            if live_changed {
+                self.result = None;
+            }
             if self.live_preview && self.has_built {
                 if live_changed {
                     self.live_dirty_since = Some(Instant::now());
@@ -1593,5 +1631,93 @@ mod tests {
         let n = b2.nudges.get(&WeaponPart::Barrel).unwrap();
         assert_eq!(n.offset, [10.0, 0.0, 2.0]);
         assert!((n.scale - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn failed_open_recipe_file_preserves_save_path() {
+        let mut b = WeaponBuilder {
+            recipe_path: "/existing/good.recipe.json".into(),
+            ..Default::default()
+        };
+        let mut events = Vec::new();
+        b.open_recipe_file(Path::new("/nonexistent/bad.recipe.json"), &mut events);
+        assert_eq!(b.recipe_path, "/existing/good.recipe.json");
+        assert!(events.iter().any(|e| matches!(e, BuilderEvent::Error(_))));
+    }
+
+    #[test]
+    fn load_recipe_preserves_meta_and_clears_history() {
+        let Some(upak) = upak() else {
+            return;
+        };
+        let mut b = WeaponBuilder {
+            name: "RocketCar".into(),
+            recipe_meta: RecipeMeta {
+                title: "Rocket Carbine".into(),
+                author: "Jared".into(),
+                description: "Custom weapon".into(),
+                games: vec!["ut99".into()],
+                tags: vec!["rocket".into()],
+                license: "CC0-1.0".into(),
+                preview: Some(PathBuf::from("weapon.png")),
+            },
+            ..Default::default()
+        };
+        b.add_source(&upak, Some("Car1st"), None).unwrap();
+        let env = b.portable_recipe_file().unwrap();
+        let json = serde_json::to_string_pretty(&env).unwrap();
+
+        let mut b2 = WeaponBuilder {
+            name: "OldWeapon".into(),
+            ..Default::default()
+        };
+        b2.history.record(&b2.state());
+        b2.name = "OldWeaponEdited".into();
+        b2.history.record(&b2.state());
+        assert!(b2.can_undo());
+
+        b2.load_recipe_str(&json, Path::new(".")).unwrap();
+        assert!(!b2.can_undo());
+        assert!(!b2.can_redo());
+
+        let saved = b2.portable_recipe_file().unwrap();
+        assert_eq!(saved.meta.title, "Rocket Carbine");
+        assert_eq!(saved.meta.author, "Jared");
+        assert_eq!(saved.meta.description, "Custom weapon");
+        assert_eq!(saved.meta.tags, vec!["rocket"]);
+        assert_eq!(saved.meta.license, "CC0-1.0");
+        assert_eq!(saved.meta.preview, Some(PathBuf::from("weapon.png")));
+    }
+
+    #[test]
+    fn ut2004_install_refuses_unowned_package() {
+        let Some(upak) = upak() else {
+            return;
+        };
+        let dir =
+            std::env::temp_dir().join(format!("unrealizer-wbuilder-owner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("System")).unwrap();
+        std::fs::write(dir.join("System/ForeignWeapon.u"), b"not ours").unwrap();
+
+        let mut b = WeaponBuilder {
+            name: "ForeignWeapon".into(),
+            ..Default::default()
+        };
+        b.add_source(&upak, Some("Car1st"), None).unwrap();
+        b.build().unwrap();
+
+        let inst = GameInstall {
+            game: Game::Ut2004,
+            root: dir.clone(),
+        };
+        let err = b.install(&inst, false).unwrap_err();
+        assert!(
+            err.to_string().contains("not generated by Unrealizer")
+                || err.to_string().contains("no Unrealizer-generated"),
+            "unexpected error: {err:#}"
+        );
+        assert!(!dir.join("ForeignWeapon/Classes/ForeignWeapon.uc").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

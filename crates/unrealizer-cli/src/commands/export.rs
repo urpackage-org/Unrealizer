@@ -10,6 +10,21 @@ use unrealizer_core::package::{EngineGeneration, Package};
 
 /// Export a character (skeletal mesh + skeleton + animation) to glTF 2.0.
 pub fn run(package_path: &Path, output: &Path) -> anyhow::Result<()> {
+    let bin_path = output.with_extension("bin");
+    let source = package_path.canonicalize().ok();
+    for path in [output, bin_path.as_path()] {
+        if path == package_path
+            || source
+                .as_ref()
+                .is_some_and(|src| path.canonicalize().is_ok_and(|dest| dest == *src))
+        {
+            anyhow::bail!(
+                "refusing to overwrite source package {}",
+                package_path.display()
+            );
+        }
+    }
+
     let character = if super::ue45::using_game()
         || package_path
             .extension()
@@ -34,7 +49,6 @@ pub fn run(package_path: &Path, output: &Path) -> anyhow::Result<()> {
 
     std::fs::write(output, &doc.json)
         .with_context(|| format!("failed to write {}", output.display()))?;
-    let bin_path = output.with_extension("bin");
     std::fs::write(&bin_path, &doc.bin)
         .with_context(|| format!("failed to write {}", bin_path.display()))?;
 
@@ -71,4 +85,24 @@ fn read_character(package_path: &Path) -> anyhow::Result<IrCharacter> {
     }
     .with_context(|| format!("failed to read character from {}", package_path.display()))
     .map_err(|e| super::explain_missing_asset(e, package_path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_refuses_source_alias_before_reading_package() {
+        let dir = std::env::temp_dir().join(format!("unrealizer-export-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let source = dir.join("Src.ukx");
+        std::fs::write(&source, b"original").unwrap();
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        for output in [&source, &dir.join("sub/../Src.ukx")] {
+            let err = run(&source, output).unwrap_err();
+            assert!(err.to_string().contains("refusing to overwrite"));
+        }
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -30,9 +30,8 @@ use crate::convert::precision_retarget::{
     build_collapse_map, convert_skeleton_to_legacy_unreal, detect_convention,
     eval_world_bind_transforms, eval_world_frame_transforms, evaluate_precision_port,
     local_to_stored_quat, rebind_mesh_to_skeleton, retarget_animation_precision,
-    sanitize_mesh_seams_and_lr, solve_weapon_grip_basis, stored_to_local_quat,
-    weld_mesh_seam_positions, MotionFitOptions, PrecisionPortReport, RebindOptions,
-    SkeletonConvention,
+    sanitize_mesh_seams_and_lr, stored_to_local_quat, weld_mesh_seam_positions, MotionFitOptions,
+    PrecisionPortReport, RebindOptions, SkeletonConvention,
 };
 use crate::convert::vertex_to_skeletal::procrustes::{
     enforce_quat_continuity, eval_lbs_mesh, mat3_det, mat3_mul, mat3_mul_vec, mat3_to_quat,
@@ -471,7 +470,10 @@ fn augment_ue3_closure_from_extras(
                         let cls = export_class_name(&epkg, e);
                         if !matches!(
                             cls.as_str(),
-                            "Material" | "MaterialInstanceConstant" | "MaterialInstance"
+                            "Material"
+                                | "MaterialInstanceConstant"
+                                | "MaterialInstanceTimeVarying"
+                                | "MaterialInstance"
                         ) {
                             return None;
                         }
@@ -609,8 +611,7 @@ pub fn port_character_precision(
                 &selected_stock_anims,
                 base.height,
                 base.floor_z,
-                base.hand_world,
-                base.barrel_dir,
+                base.weapon_rotation,
                 config,
             )?,
             PrecisionPortMode::PreserveSourceRig => port_mode_b2(
@@ -620,19 +621,43 @@ pub fn port_character_precision(
                 base.height,
                 base.floor_z,
                 base.center_xy,
-                base.hand_world,
-                base.barrel_dir,
+                base.weapon_rotation,
                 config,
             )?,
             PrecisionPortMode::Auto => unreachable!("resolve_port_mode returns concrete mode"),
         };
 
-    let report = evaluate_precision_port(
+    // The generic precision gate assumes +X. UT2004 uses the socket's -Z.
+    let mut report = evaluate_precision_port(
         &character.mesh,
         SkeletonConvention::LegacyUnreal,
         &character.animations,
-        Some(base.barrel_dir),
+        None,
     );
+    let orientation = find_weapon_bone_idx(&character.mesh).map(|wb| {
+        super::verify::weapon_orientation(
+            mat3_to_quat(&idle_pose(&character)[wb].0),
+            mat3_to_quat(&base.weapon_rotation),
+            VerifyThresholds::default().barrel_axis,
+        )
+    });
+    report.barrel_dot = orientation.map(|(dot, _)| dot);
+    let min_dot =
+        crate::convert::precision_retarget::PrecisionGateOptions::default().min_barrel_dot;
+    if !orientation
+        .is_some_and(|(dot, degrees)| dot >= min_dot && degrees.to_radians().cos() >= min_dot)
+    {
+        report.passed = false;
+        report
+            .notes
+            .retain(|note| note != "all precision gates passed");
+        report.notes.push(match orientation {
+            Some((dot, degrees)) => {
+                format!("weapon barrel dot {dot:.3}, rotation error {degrees:.1} degrees")
+            }
+            None => "no weapon bone found".into(),
+        });
+    }
 
     // Convert ported character back to Standard IR so all downstream consumers
     // (glTF/FBX/PSK/PSA exporters, viewer, and verify::Rig) see Standard IR.
@@ -780,6 +805,9 @@ pub fn stage_precision_port_to_ut2004(
         scale: [1.0; 3],
     });
 
+    for seq in &mut closure.character.animations {
+        super::port::filter_notifies(seq);
+    }
     let mut files = character_files_with_team(&closure, &package_name, None, &stock_info, &team)?;
 
     inject_precision_attach_names(
@@ -893,51 +921,37 @@ fn inject_precision_attach_names(
         }
     }
 
-    let collapse = build_collapse_map(skel, skel);
+    use CanonicalBone::*;
     let rig = Rig::new(mesh);
-    if let Some(head_idx) = collapse
-        .src_rig
-        .landmarks
-        .get(&CanonicalBone::Head)
-        .copied()
-        .or_else(|| find_joint(&rig, "head"))
-    {
-        if let Some(head_bone) = skel.bones.get(head_idx) {
-            if is_safe_uc_bone_name(&head_bone.name) {
-                attach_lines.push(format!(
-                    "#exec MESH ATTACHNAME MESH={mesh_name} BONE=\"{}\" TAG=\"head\"",
-                    head_bone.name
-                ));
-                tagged.push("head");
-            } else {
-                notes.push(format!(
-                    "skipped unsafe ATTACHNAME bone `{}` for TAG=\"head\"",
-                    head_bone.name
-                ));
-            }
+    let map = crate::mixer::rig::RigMap::build(skel, &HashMap::new());
+    let joint = |bone| map.landmarks.get(&bone).copied();
+    let body = |role: &str, bone| find_joint(&rig, role).or_else(|| joint(bone));
+    for (tag, index) in [
+        ("head", body("head", Head)),
+        ("back", joint(Chest).or_else(|| joint(Spine))),
+        ("bip01 l hand", body("lhand", LeftHand)),
+        ("lfoot", body("lfoot", LeftFoot)),
+        ("rfoot", body("rfoot", RightFoot)),
+        ("lshoulder", joint(LeftClavicle)),
+        ("rshoulder", joint(RightClavicle)),
+        ("spine", rig.bone("Bip01 Spine1").or_else(|| joint(Spine))),
+        ("lthigh", joint(LeftThigh)),
+        ("rthigh", joint(RightThigh)),
+        ("lfarm", body("lelbow", LeftForearm)),
+        ("rfarm", body("relbow", RightForearm)),
+    ] {
+        let Some(idx) = index else { continue };
+        let bone = &skel.bones[idx].name;
+        if !is_safe_uc_bone_name(bone) {
+            notes.push(format!(
+                "skipped unsafe ATTACHNAME bone `{bone}` for TAG=\"{tag}\""
+            ));
+            continue;
         }
-    }
-
-    if let Some(&spine_idx) = collapse
-        .src_rig
-        .landmarks
-        .get(&CanonicalBone::Chest)
-        .or_else(|| collapse.src_rig.landmarks.get(&CanonicalBone::Spine))
-    {
-        if let Some(spine_bone) = skel.bones.get(spine_idx) {
-            if is_safe_uc_bone_name(&spine_bone.name) {
-                attach_lines.push(format!(
-                    "#exec MESH ATTACHNAME MESH={mesh_name} BONE=\"{}\" TAG=\"back\"",
-                    spine_bone.name
-                ));
-                tagged.push("back");
-            } else {
-                notes.push(format!(
-                    "skipped unsafe ATTACHNAME bone `{}` for TAG=\"back\"",
-                    spine_bone.name
-                ));
-            }
-        }
+        attach_lines.push(format!(
+            "#exec MESH ATTACHNAME MESH={mesh_name} BONE=\"{bone}\" TAG=\"{tag}\""
+        ));
+        tagged.push(tag);
     }
 
     if attach_lines.is_empty() {
@@ -1182,30 +1196,14 @@ fn try_emit_auto_ragdoll(
     match super::ka::auto_ragdoll(&super::ka::psk_bones(psk), package_name, 1.0) {
         Ok(fitted) => {
             notes.push(reason.to_string());
-            notes.extend(fitted.notes);
-            notes.push(format!(
-                "ragdoll {package_name} (KarmaData/{package_name}.ka): {} parts from its own skeleton",
-                fitted.parts
-            ));
-            files.insert(
-                PathBuf::from(format!("KarmaData/{package_name}.ka")),
-                super::ka::write_file(std::slice::from_ref(&fitted.asset)).into_bytes(),
+            super::port::write_ragdoll(
+                files,
+                package_name,
+                upl_path,
+                fitted,
+                "its own skeleton",
+                notes,
             );
-            if let Some(upl) = files.get_mut(upl_path) {
-                let t = String::from_utf8_lossy(upl).into_owned();
-                let t = match t
-                    .split("Ragdoll=")
-                    .nth(1)
-                    .and_then(|r| r.split([',', ')']).next())
-                {
-                    Some(old) => t.replace(
-                        &format!("Ragdoll={old}"),
-                        &format!("Ragdoll={package_name}"),
-                    ),
-                    None => t.replace(",Menu=", &format!(",Ragdoll={package_name},Menu=")),
-                };
-                *upl = t.into_bytes();
-            }
         }
         Err(e) => notes.push(format!(
             "warning: {reason} and none could be built ({e}); UT2004 may close on ragdoll death"
@@ -1298,8 +1296,7 @@ fn port_mode_b1(
     selected_stock_anims: &[IrAnimSequence],
     stock_height: f32,
     stock_floor_z: f32,
-    stock_hand_world: Transform3,
-    stock_barrel_dir: [f32; 3],
+    stock_weapon_rotation: Mat3,
     config: &PrecisionPortConfig,
 ) -> Result<(IrCharacter, f32, usize, usize, bool)> {
     let mut src = normalize_to_pawn_space(source);
@@ -1352,7 +1349,7 @@ fn port_mode_b1(
         config.distribute_twist_ratio,
         false,
     );
-    let weapon_grip_solved = ensure_weapon_grip_bone(&mut out, stock_hand_world, stock_barrel_dir);
+    let weapon_grip_solved = ensure_weapon_grip_bone(&mut out, stock_weapon_rotation);
 
     Ok((
         out,
@@ -1371,8 +1368,7 @@ fn port_mode_b2(
     stock_height: f32,
     stock_floor_z: f32,
     stock_center_xy: [f32; 2],
-    stock_hand_world: Transform3,
-    stock_barrel_dir: [f32; 3],
+    stock_weapon_rotation: Mat3,
     config: &PrecisionPortConfig,
 ) -> Result<(IrCharacter, f32, usize, usize, bool)> {
     let mut src = normalize_to_pawn_space(source);
@@ -1427,7 +1423,7 @@ fn port_mode_b2(
         config.distribute_twist_ratio,
         true,
     );
-    let weapon_grip_solved = ensure_weapon_grip_bone(&mut src, stock_hand_world, stock_barrel_dir);
+    let weapon_grip_solved = ensure_weapon_grip_bone(&mut src, stock_weapon_rotation);
 
     let retargeted_clips = src.animations.len();
     Ok((
@@ -2100,22 +2096,12 @@ struct StockBaseline {
     height: f32,
     floor_z: f32,
     center_xy: [f32; 2],
-    hand_world: Transform3,
-    barrel_dir: [f32; 3],
+    weapon_rotation: Mat3,
 }
 
 fn measure_stock_baseline(stock: &IrCharacter) -> Result<StockBaseline> {
-    let idle = find_anim_ci(&stock.animations, "Idle_Rifle")
-        .or_else(|| find_anim_ci(&stock.animations, "Idle_Rest"))
-        .or_else(|| stock.animations.first());
-
     let bind_g = eval_world_bind_transforms(&stock.skeleton, SkeletonConvention::LegacyUnreal);
-    let pose_g = match idle {
-        Some(seq) => {
-            eval_world_frame_transforms(&stock.skeleton, seq, 0, SkeletonConvention::LegacyUnreal)
-        }
-        None => bind_g.clone(),
-    };
+    let pose_g = idle_pose(stock);
     let pts = eval_lbs_mesh(&stock.mesh, &bind_g, &pose_g);
     let fz = measure_floor_z(&pts);
     let (_, hi) = mesh_bounds(&pts);
@@ -2140,32 +2126,16 @@ fn measure_stock_baseline(stock: &IrCharacter) -> Result<StockBaseline> {
                 stock.name
             ),
         })?;
-    let stock_hand_world =
-        pose_g
-            .get(stock_hand_idx)
-            .copied()
-            .ok_or_else(|| ParseError::InvalidData {
-                offset: 0,
-                message: format!(
-                    "{}: RightHand bone index {stock_hand_idx} out of bounds",
-                    stock.name
-                ),
-            })?;
-
-    let wb_idx = find_weapon_bone_idx(&stock.mesh);
-    let barrel_dir = wb_idx
-        .and_then(|wb| {
-            let d = mat3_mul_vec(&pose_g[wb].0, [1.0, 0.0, 0.0]);
-            normalize3(d)
-        })
-        .unwrap_or([1.0, 0.0, 0.0]);
+    // Preserve roll as well as aim. With no weapon socket the hand is
+    // the only available reference frame.
+    let weapon = find_weapon_bone_idx(&stock.mesh).unwrap_or(stock_hand_idx);
+    let weapon_rotation = pose_g[weapon].0;
 
     Ok(StockBaseline {
         height: h,
         floor_z: fz,
         center_xy,
-        hand_world: stock_hand_world,
-        barrel_dir,
+        weapon_rotation,
     })
 }
 
@@ -2664,31 +2634,27 @@ fn ground_sequence_to_floor(mesh: &IrSkeletalMesh, seq: &mut IrAnimSequence, tar
     }
 }
 
-fn ensure_weapon_grip_bone(
-    ch: &mut IrCharacter,
-    stock_hand_world: Transform3,
-    stock_barrel_dir: [f32; 3],
-) -> bool {
+fn idle_pose(ch: &IrCharacter) -> Vec<Transform3> {
+    let conv = SkeletonConvention::LegacyUnreal;
+    match find_anim_ci(&ch.animations, "Idle_Rifle")
+        .or_else(|| find_anim_ci(&ch.animations, "Idle_Rest"))
+        .or_else(|| ch.animations.first())
+    {
+        Some(seq) => eval_world_frame_transforms(&ch.skeleton, seq, 0, conv),
+        None => eval_world_bind_transforms(&ch.skeleton, conv),
+    }
+}
+
+fn ensure_weapon_grip_bone(ch: &mut IrCharacter, stock_weapon_rotation: Mat3) -> bool {
     let collapse = build_collapse_map(&ch.skeleton, &ch.skeleton);
     let Some(&hand_bone) = collapse.src_rig.landmarks.get(&CanonicalBone::RightHand) else {
         return false;
     };
 
-    let idle = find_anim_ci(&ch.animations, "Idle_Rifle")
-        .or_else(|| find_anim_ci(&ch.animations, "Idle_Rest"))
-        .or_else(|| ch.animations.first())
-        .cloned();
-
-    let Some((r_local, t_local)) = solve_weapon_grip_basis(
-        &ch.skeleton,
-        SkeletonConvention::LegacyUnreal,
-        idle.as_ref(),
-        hand_bone,
-        stock_hand_world,
-        stock_barrel_dir,
-    ) else {
-        return false;
-    };
+    // R_hand * R_local must reproduce the complete stock socket frame.
+    let hand_rotation = idle_pose(ch)[hand_bone].0;
+    let r_local = mat3_mul(&mat3_transpose(&hand_rotation), &stock_weapon_rotation);
+    let t_local = [0.0; 3];
 
     let is_reparentable_leaf = |ch_ref: &IrCharacter, idx: usize| -> bool {
         if idx <= hand_bone {
@@ -2954,14 +2920,15 @@ mod tests {
         ch.mesh.add_vertex(v);
         ch.sync_mesh_skeleton();
 
-        let ok1 = ensure_weapon_grip_bone(&mut ch, (MAT3_IDENTITY, [0.0; 3]), [1.0, 0.0, 0.0]);
+        let ok1 = ensure_weapon_grip_bone(&mut ch, MAT3_IDENTITY);
         assert!(ok1);
         assert_eq!(ch.skeleton.bones.len(), 4);
         assert_eq!(ch.skeleton.bones[1].parent, 0);
         assert_eq!(ch.skeleton.bones[3].name, "ut_righthand");
         assert_eq!(ch.skeleton.bones[3].parent, 2);
 
-        let ok2 = ensure_weapon_grip_bone(&mut ch, (MAT3_IDENTITY, [0.0; 3]), [0.0, 1.0, 0.0]);
+        let yaw = [[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]];
+        let ok2 = ensure_weapon_grip_bone(&mut ch, yaw);
         assert!(ok2);
         assert_eq!(
             ch.skeleton
@@ -3084,6 +3051,24 @@ mod tests {
         ch.skeleton.add_bone(IrBone::new("Bip01 R Hand", 1));
         ch.skeleton.add_bone(IrBone::new("ut_righthand", 3));
 
+        let extra_tags = [
+            ("bip01 l hand", "b_LeftHand"),
+            ("lfoot", "b_LeftFoot"),
+            ("rfoot", "b_RightFoot"),
+            ("lshoulder", "b_LeftClavicle"),
+            ("rshoulder", "b_RightClavicle"),
+            ("spine", "Bip01 Spine2"),
+            ("lthigh", "b_LeftThigh"),
+            ("rthigh", "b_RightThigh"),
+            ("lfarm", "b_LeftForeArm"),
+            ("rfarm", "b_RightForeArm"),
+        ];
+        for (tag, name) in extra_tags {
+            if tag != "spine" {
+                ch.skeleton.add_bone(IrBone::new(name, 1));
+            }
+        }
+
         for p in [[0.0, 0.0, -45.0], [10.0, 0.0, 45.0], [0.0, 10.0, 45.0]] {
             let mut v = IrVertex::new(p, [0.0, 0.0]);
             v.influences.push(IrInfluence {
@@ -3175,6 +3160,13 @@ mod tests {
             uc.contains("BONE=\"Bip01 Spine2\"") && uc.contains("TAG=\"back\""),
             "missing back ATTACHNAME in:\n{uc}"
         );
+
+        for (tag, bone) in extra_tags {
+            assert!(
+                uc.contains(&format!("BONE=\"{bone}\" TAG=\"{tag}\"")),
+                "{uc}"
+            );
+        }
 
         let upl = String::from_utf8_lossy(
             staged
@@ -3276,6 +3268,13 @@ mod tests {
                 .expect(".upl"),
         );
         assert!(upl.contains("DefaultName=\"TestDup_UE5_3\""), "{upl}");
+        assert!(upl.contains("Species=TestDup.TestDupSpecies,"), "{upl}");
+        let species =
+            String::from_utf8_lossy(&staged.files[Path::new("TestDup/Classes/TestDupSpecies.uc")]);
+        assert!(species.contains("if (!Super.Setup(P, rec))"));
+        assert!(species
+            .contains("if (P.RagdollOverride ~= \"TestDup\")\n        P.SkeletonMesh = None;"));
+        assert!(!species.contains("MaleVoice="));
         assert!(upl.contains("Ragdoll=TestDup"), "{upl}");
 
         let _ = std::fs::remove_dir_all(&tmp);
@@ -3332,11 +3331,19 @@ mod tests {
         ch.mesh.add_vertex(v);
         ch.sync_mesh_skeleton();
 
-        assert!(ensure_weapon_grip_bone(
-            &mut ch,
-            (MAT3_IDENTITY, [0.0; 3]),
-            [1.0, 0.0, 0.0]
-        ));
+        // A quarter turn about X leaves X unchanged but rotates the barrel.
+        let stock = [[1., 0., 0.], [0., 0., -1.], [0., 1., 0.]];
+        let mut reference = ch.clone();
+        reference.skeleton.bones[3].bind_rotation =
+            local_to_stored_quat(mat3_to_quat(&stock), 3, SkeletonConvention::LegacyUnreal);
+        reference.sync_mesh_skeleton();
+        let baseline = measure_stock_baseline(&reference).unwrap();
+        ch.skeleton.bones[1].bind_rotation = quat_normalize([0., 0., 1., 1.]);
+        assert!(ensure_weapon_grip_bone(&mut ch, baseline.weapon_rotation));
+        let pose = idle_pose(&ch);
+        for idx in [2, 3] {
+            assert!(quat_angle_deg(mat3_to_quat(&pose[idx].0), mat3_to_quat(&stock)) < 0.01);
+        }
         assert_eq!(find_weapon_bone_idx(&ch.mesh), Some(3));
         assert_eq!(ch.skeleton.bones[3].name, "ut_righthand");
     }

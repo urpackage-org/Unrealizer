@@ -11,8 +11,8 @@
 //! conjugation for Standard IR in both bind poses and animation keys.
 
 use crate::assets::common::{
-    ensure_count, export_class_name, export_reader, read_fbox, read_fname_text, read_fsphere,
-    read_object_ref, skip_fixed, skip_property_list, PkgReader,
+    ensure_count, export_class_name, export_reader, import_path, read_fbox, read_fname_text,
+    read_fsphere, read_object_ref, skip_fixed, skip_property_list, PkgReader,
 };
 use crate::error::{ParseError, Result};
 use crate::ir::mesh::LegacyMeshPlacement;
@@ -357,18 +357,6 @@ fn find_class_export<'a>(
         .ok_or_else(|| ParseError::MissingExport {
             name: name.unwrap_or(class).to_string(),
         })
-}
-
-/// `Package.Object` path of an import (outermost package first).
-fn import_path(pkg: &Package, index: u32) -> Option<String> {
-    let mut import = pkg.imports.get(index as usize)?;
-    let mut parts = vec![import.object_name.clone()];
-    while let ObjectRef::Import(i) = import.outer {
-        import = pkg.imports.get(i as usize)?;
-        parts.push(import.object_name.clone());
-    }
-    parts.reverse();
-    Some(parts.join("."))
 }
 
 /// Read a named `ecaMesh` (first one when `mesh_name` is `None`): its best

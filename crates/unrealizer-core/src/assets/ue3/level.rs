@@ -64,7 +64,21 @@ struct ActorProps {
     rotation: [i32; 3],
     draw_scale: f32,
     draw_scale3d: [f32; 3],
+    pre_pivot: [f32; 3],
     hidden: bool,
+}
+
+impl ActorProps {
+    /// `Location` with `PrePivot` folded in: UE3 shifts local geometry by
+    /// `-PrePivot` before the actor's scale and rotation.
+    fn pivoted_location(&self) -> [f32; 3] {
+        offset_location(
+            self.location,
+            self.rotation,
+            self.draw_scale3d.map(|s| s * self.draw_scale),
+            self.pre_pivot.map(|p| -p),
+        )
+    }
 }
 
 impl Default for ActorProps {
@@ -76,6 +90,7 @@ impl Default for ActorProps {
             rotation: [0; 3],
             draw_scale: 1.0,
             draw_scale3d: [1.0; 3],
+            pre_pivot: [0.0; 3],
             hidden: false,
         }
     }
@@ -245,6 +260,8 @@ fn read_actor_props(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Result<
             out.draw_scale = r.read_f32()?;
         } else if tag.name.eq_ignore_ascii_case("DrawScale3D") && tag.size == 12 {
             out.draw_scale3d = read_vec3(&mut r)?;
+        } else if tag.name.eq_ignore_ascii_case("PrePivot") && tag.size == 12 {
+            out.pre_pivot = read_vec3(&mut r)?;
         }
         r.seek(end)?;
     }
@@ -1015,6 +1032,22 @@ fn is_collection_actor_class(class: &str) -> bool {
         || class.eq_ignore_ascii_case("StaticLightCollectionActor")
 }
 
+/// Move `location` by `local`, an offset in the actor's unscaled local space.
+fn offset_location(
+    location: [f32; 3],
+    rotation: [i32; 3],
+    scale: [f32; 3],
+    local: [f32; 3],
+) -> [f32; 3] {
+    if local == [0.0; 3] {
+        return location;
+    }
+    let scaled = [0, 1, 2].map(|k| local[k] * scale[k]);
+    let axes = rotator_axes(rotation[0], rotation[1], rotation[2]);
+    let rotated = rotate_by_axes(&axes, scaled);
+    [0, 1, 2].map(|k| location[k] + rotated[k])
+}
+
 fn build_placed_actor(
     name: String,
     class: String,
@@ -1026,17 +1059,12 @@ fn build_placed_actor(
 ) -> Option<IrActor> {
     let mesh_ref = comp.static_mesh.filter(|r| !r.is_null())?;
     let mut actor = IrActor::new(name, class);
-    let mut location = base_location;
-    if comp.translation != [0.0; 3] {
-        let scaled =
-            [0, 1, 2].map(|k| comp.translation[k] * base_draw_scale * base_draw_scale3d[k]);
-        let axes = rotator_axes(base_rotation[0], base_rotation[1], base_rotation[2]);
-        let rotated = rotate_by_axes(&axes, scaled);
-        for k in 0..3 {
-            location[k] += rotated[k];
-        }
-    }
-    actor.location = location;
+    actor.location = offset_location(
+        base_location,
+        base_rotation,
+        base_draw_scale3d.map(|s| s * base_draw_scale),
+        comp.translation,
+    );
     actor.rotation = compose_rotators(base_rotation, comp.rotation);
     // glTF nodes represent TRS without shear, so non-uniform parent scale
     // combined with non-zero component rotation approximates scale along axes.
@@ -1210,7 +1238,7 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<IrLevel> {
         if let Some(actor) = build_placed_actor(
             export.object_name.clone(),
             class,
-            actor_props.location,
+            actor_props.pivoted_location(),
             actor_props.rotation,
             actor_props.draw_scale,
             actor_props.draw_scale3d,
@@ -1261,7 +1289,7 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<IrLevel> {
         lights.push(build_light(
             export.object_name.clone(),
             class,
-            actor_props.location,
+            actor_props.pivoted_location(),
             actor_props.rotation,
             comp,
         ));
@@ -1557,6 +1585,22 @@ mod tests {
             source_dir: None,
         };
         (pkg, data)
+    }
+
+    #[test]
+    fn pre_pivot_shifts_the_actor_in_its_scaled_rotated_frame() {
+        let props = ActorProps {
+            location: [100.0, 0.0, 0.0],
+            rotation: [0, 16384, 0],
+            draw_scale: 2.0,
+            pre_pivot: [10.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        // Local -X, doubled, turned 90 degrees of yaw: 20 units along -Y.
+        let at = props.pivoted_location();
+        for (got, want) in at.iter().zip([100.0, -20.0, 0.0]) {
+            assert!((got - want).abs() < 1e-3, "{at:?}");
+        }
     }
 
     #[test]

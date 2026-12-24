@@ -664,15 +664,19 @@ fn build_geometry(mesh: &mut IrSkeletalMesh, lod: &LodModel) -> Result<()> {
     let mut order: Vec<i32> = Vec::new();
     for section in &lod.sections {
         let start = section.first_index.max(0) as usize;
-        let count = (section.num_triangles * 3).max(0) as usize;
-        let end = (start + count).min(lod.indices.len());
+        let count = section.num_triangles.saturating_mul(3).max(0) as usize;
+        let end = start.saturating_add(count).min(lod.indices.len());
         let slot = by_material
             .entry(section.material_index as i32)
             .or_insert_with(|| {
                 order.push(section.material_index as i32);
                 Vec::new()
             });
-        slot.extend_from_slice(&lod.indices[start..end]);
+        // A malformed `first_index` past the buffer yields an empty run, and
+        // truncated runs are rounded down to complete triangles.
+        let lo = start.min(end);
+        let tri_len = ((end - lo) / 3) * 3;
+        slot.extend_from_slice(&lod.indices[lo..lo + tri_len]);
     }
 
     let mut indices = Vec::new();

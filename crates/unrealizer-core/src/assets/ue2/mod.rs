@@ -25,7 +25,7 @@ pub(super) use crate::assets::common::{
     skip_fixed, skip_property_list,
 };
 
-use crate::assets::common::export_class_name;
+use crate::assets::common::{export_class_name, import_path};
 use crate::error::{ParseError, Result};
 use crate::ir::IrCharacter;
 use crate::package::{ExportEntry, Package};
@@ -101,7 +101,7 @@ pub(crate) fn read_character_mesh<'a>(
             .filter(|export| export_class_name(pkg, export).eq_ignore_ascii_case("MeshAnimation"))
     } else {
         if animation_ref < 0 {
-            character.external_animation = import_path(pkg, -animation_ref - 1);
+            character.external_animation = import_path(pkg, animation_ref.unsigned_abs() - 1);
         }
         None
     };
@@ -130,20 +130,6 @@ pub fn read_animation_set(
             message: format!("no MeshAnimation export named {name}"),
         })?;
     anim::parse_animations(pkg, export, data, skeleton)
-}
-
-/// `Package.Object` path of an import (outermost package first).
-fn import_path(pkg: &Package, index: i32) -> Option<String> {
-    let imp = pkg.imports.get(index as usize)?;
-    let mut parts = vec![imp.object_name.clone()];
-    let mut outer = imp.outer;
-    while let crate::package::ObjectRef::Import(i) = outer {
-        let o = pkg.imports.get(i as usize)?;
-        parts.push(o.object_name.clone());
-        outer = o.outer;
-    }
-    parts.reverse();
-    Some(parts.join("."))
 }
 
 /// Name of the `MeshAnimation` export a skeletal mesh links to (its default

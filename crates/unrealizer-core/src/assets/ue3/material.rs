@@ -133,7 +133,18 @@ fn format_summary(info: &Ue3MaterialInfo) -> String {
     parts.join(" ")
 }
 
-/// Read a single UE3 `Material` / `MaterialInstanceConstant` export without
+/// Material instance classes: all of them override a `Parent` with parameters.
+fn is_material_instance(class: &str) -> bool {
+    [
+        "MaterialInstanceConstant",
+        "MaterialInstanceTimeVarying",
+        "MaterialInstance",
+    ]
+    .iter()
+    .any(|c| class.eq_ignore_ascii_case(c))
+}
+
+/// Read a single UE3 `Material` / material instance export without
 /// following `Parent` hops (used by callers walking cross-package chains).
 pub fn read_material_info_single(
     pkg: &Package,
@@ -145,8 +156,7 @@ pub fn read_material_info_single(
         .and_then(|u| u.checked_sub(1))?;
     let export = pkg.exports.get(export_idx)?;
     let class = export_class_name(pkg, export);
-    let is_instance = class.eq_ignore_ascii_case("MaterialInstanceConstant")
-        || class.eq_ignore_ascii_case("MaterialInstance");
+    let is_instance = is_material_instance(&class);
     if !is_instance && !class.eq_ignore_ascii_case("Material") {
         return None;
     }
@@ -600,7 +610,7 @@ fn channel_ref(
     let bytes = export_bytes(pkg, data, reference)?;
     let tags = tagged(pkg, bytes.get(net_index_len(pkg)..)?)?; // skip NetIndex
 
-    if class.eq_ignore_ascii_case("MaterialInstanceConstant") {
+    if is_material_instance(&class) {
         let mut parent = None;
         let mut params = Vec::new();
         for (tag, payload) in &tags {
@@ -1008,6 +1018,12 @@ mod tests {
                     outer: ObjectRef::Null,
                     object_name: "MaterialInstanceConstant".into(),
                 },
+                ImportEntry {
+                    class_package: "Core".into(),
+                    class_name: "Class".into(),
+                    outer: ObjectRef::Null,
+                    object_name: "MaterialInstanceTimeVarying".into(),
+                },
             ],
             exports,
             reverse_bytes: false,
@@ -1136,8 +1152,22 @@ mod tests {
                 serial_size: mic_bytes.len() as i64,
                 serial_offset: off2,
             },
+            ExportEntry {
+                object_name: "MI_TimeVarying".into(),
+                class: ObjectRef::Import(2),
+                super_field: ObjectRef::Null,
+                archetype: ObjectRef::Null,
+                outer: ObjectRef::Null,
+                flags: 0,
+                serial_size: mic_bytes.len() as i64,
+                serial_offset: off2,
+            },
         ];
         let pkg = test_pkg(names, exports);
+
+        let varying = read_material_info(&pkg, &data, 3).unwrap();
+        assert!(varying.is_instance);
+        assert!(varying.two_sided, "inherits from its parent");
 
         let base = read_material_info(&pkg, &data, 1).unwrap();
         assert_eq!(base.blend_mode, BlendMode::Masked);

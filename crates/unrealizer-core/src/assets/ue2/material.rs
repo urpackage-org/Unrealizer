@@ -1066,7 +1066,8 @@ fn opaque_copy(t: &IrTexture) -> Option<IrTexture> {
     for p in rgba.as_chunks_mut::<4>().0 {
         p[3] = 255;
     }
-    let mut out = make_tex(&t.name, w, h, rgba, Some(t))?;
+    let derived = format!("{}__opaque", t.name);
+    let mut out = make_tex(&derived, w, h, rgba, Some(t))?;
     out.masked = false;
     out.alpha_texture = false;
     Some(out)

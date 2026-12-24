@@ -1194,8 +1194,9 @@ pub(crate) fn decode_raw_acl_clip_with_db(
         .enumerate()
         .map(|(i, &ty)| match ty {
             SUBTRACK_ANIMATED => Some(vec![default_scale; num_samples]),
-            _ if crate::ir::animation::is_identity_scale(const_scale[i]) => None,
-            _ => Some(vec![const_scale[i]; num_samples]),
+            // Explicit unit keys can override a non-unit bind scale after remapping.
+            SUBTRACK_CONSTANT => Some(vec![const_scale[i]; num_samples]),
+            _ => None,
         })
         .collect();
 
@@ -1496,12 +1497,6 @@ pub(crate) fn decode_raw_acl_clip_with_db(
                         }
                     }
                     keys
-                })
-                .filter(|keys| {
-                    !keys
-                        .iter()
-                        .copied()
-                        .all(crate::ir::animation::is_identity_scale)
                 })
                 .unwrap_or_default();
             (trans, rot, scale)
@@ -1962,6 +1957,14 @@ mod tests {
         assert!(decoded.tracks[0].scales.is_empty());
         assert_eq!(decoded.tracks[1].scales, [[2.0, 3.0, 4.0]; 2]);
         assert_eq!(decoded.tracks[2].scales, [[1.0; 3], [3.0, 4.0, 1.0]]);
+        // The explicit constant must survive until the target bind scale is known.
+        let mut unit = bytes.clone();
+        let offset = 32 + read_u32_le(&unit, 32 + 44).unwrap() as usize;
+        unit[offset..offset + 12].copy_from_slice(&1.0f32.to_le_bytes().repeat(3));
+        let raw = decode_raw_acl_clip(&unit).unwrap();
+        assert!(raw.tracks[0].2.is_empty());
+        assert_eq!(raw.tracks[1].2, [[1.0; 3]; 2]);
+
         bytes[28] &= !2; // additive default (0 delta -> 1.0 absolute -> omitted as identity)
         let additive = decode_acl_tracks(&bytes, &[], 3).unwrap();
         assert!(additive.tracks[0].scales.is_empty());

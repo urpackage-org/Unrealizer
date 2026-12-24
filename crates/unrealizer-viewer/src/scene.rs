@@ -8,6 +8,7 @@
 //! code. The viewport uploads whatever is in the scene and redraws when
 //! [`Scene::revision`] changes.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use glam::{Mat4, Vec3};
@@ -481,14 +482,43 @@ pub struct SceneModel {
 }
 
 /// Everything the viewport shows.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug)]
 pub struct Scene {
+    id: u64,
     models: Vec<SceneModel>,
     revision: u64,
     pose_revision: u64,
 }
 
+impl Default for Scene {
+    fn default() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            models: Vec::new(),
+            revision: 0,
+            pose_revision: 0,
+        }
+    }
+}
+
+impl Clone for Scene {
+    fn clone(&self) -> Self {
+        // A clone can be edited independently at the same revision.
+        Self {
+            models: self.models.clone(),
+            revision: self.revision,
+            pose_revision: self.pose_revision,
+            ..Self::default()
+        }
+    }
+}
+
 impl Scene {
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     pub fn models(&self) -> &[SceneModel] {
         &self.models
     }
@@ -708,6 +738,19 @@ pub fn slot_color(slot: usize) -> [f32; 4] {
 mod tests {
     use super::*;
     use unrealizer_core::ir::{IrBone, IrMeshSection, IrVertex};
+
+    #[test]
+    fn independent_scenes_and_clones_have_distinct_ids_at_the_same_revision() {
+        let mut a = Scene::default();
+        let mut b = Scene::default();
+        a.set_single(point_mesh(AssetKind::StaticMesh, vec![[0.0; 3]]));
+        b.set_single(point_mesh(AssetKind::StaticMesh, vec![[1.0; 3]]));
+        let copy = a.clone();
+        assert_eq!(a.revision(), b.revision());
+        assert_eq!(a.revision(), copy.revision());
+        assert_ne!(a.id(), b.id());
+        assert_ne!(a.id(), copy.id());
+    }
 
     fn point_mesh(kind: AssetKind, positions: Vec<[f32; 3]>) -> ViewMesh {
         ViewMesh {

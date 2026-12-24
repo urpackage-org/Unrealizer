@@ -90,6 +90,8 @@ struct ExportJob {
 
 type ScenesLoad = (PathBuf, anyhow::Result<Vec<MatineeScene>>);
 
+const SAVE_AS_SLOT: u64 = 3;
+
 pub struct MoviePanel {
     pub movie: Option<Movie>,
     active: bool,
@@ -104,6 +106,8 @@ pub struct MoviePanel {
     selected_scene: Option<usize>,
     preset_seconds: f32,
     file: String,
+    /// Write the shot file as soon as the Save As dialog picks a path.
+    pending_save: bool,
     output: String,
     export: ExportPreset,
     job: Option<ExportJob>,
@@ -126,7 +130,8 @@ impl Default for MoviePanel {
             scenes_rx: None,
             selected_scene: None,
             preset_seconds: 8.0,
-            file: dir.join("shot.movie.json").display().to_string(),
+            file: String::new(),
+            pending_save: false,
             output: dir.join("movie.mp4").display().to_string(),
             export: ExportPreset::Hd1080p30,
             job: None,
@@ -293,7 +298,16 @@ impl MoviePanel {
         }
     }
 
-    fn set_movie(&mut self, movie: Movie, events: &mut Vec<MovieEvent>, label: &str) {
+    fn set_movie(
+        &mut self,
+        movie: Movie,
+        events: &mut Vec<MovieEvent>,
+        label: &str,
+        clear_file: bool,
+    ) {
+        if clear_file {
+            self.file.clear();
+        }
         events.push(MovieEvent::Info(format!(
             "{label}: {} ({})",
             movie.title,
@@ -312,7 +326,7 @@ impl MoviePanel {
         let Some(s) = scenes.get(i) else { return };
         let movie = super::matinee::bake(s, path, super::matinee::BAKE_RATE);
         self.selected_scene = Some(i);
-        self.set_movie(movie, events, "Matinee scene");
+        self.set_movie(movie, events, "Matinee scene", true);
         self.playing = true;
     }
 
@@ -393,6 +407,9 @@ impl MoviePanel {
     /// own "main" camera, made on first use).
     fn add_key(&mut self, scene: &Scene, viewport: &Viewport, events: &mut Vec<MovieEvent>) {
         let cam = viewport.camera;
+        if self.movie.is_none() {
+            self.file.clear();
+        }
         let movie = self.movie.get_or_insert_with(|| Movie {
             title: "New movie".into(),
             source: Some("Keys from the viewer".into()),
@@ -504,7 +521,7 @@ impl MoviePanel {
                 m
             }
         };
-        self.set_movie(movie, events, template.label());
+        self.set_movie(movie, events, template.label(), true);
         self.playing = true;
     }
 
@@ -517,6 +534,13 @@ impl MoviePanel {
         object: Option<&str>,
     ) -> Vec<MovieEvent> {
         let mut events = Vec::new();
+        if let Some(path) = self.picker.poll_slot(ui.ctx(), SAVE_AS_SLOT) {
+            self.file = path.display().to_string();
+            if self.pending_save {
+                self.pending_save = false;
+                self.save_file(&mut events);
+            }
+        }
         ui.heading("Movie");
         ui.label(
             RichText::new(
@@ -598,7 +622,7 @@ impl MoviePanel {
                 if let Some(i) = save {
                     self.play_scene(i, &mut events);
                     self.playing = false;
-                    self.save_file(&mut events);
+                    self.save_or_prompt(ui.ctx(), &mut events);
                 }
             }
         }
@@ -827,14 +851,10 @@ impl MoviePanel {
                     .map(|n| n.to_string_lossy().into_owned());
                 if let Some(name) = p {
                     let dir = crate::prefs::user_output_dir("movies");
-                    self.file = dir
-                        .join(format!("duel-{name}.movie.json"))
-                        .display()
-                        .to_string();
                     self.output = dir.join(format!("duel-{name}.mp4")).display().to_string();
                 }
             }
-            self.set_movie(m, events, "Duel");
+            self.set_movie(m, events, "Duel", true);
             self.playing = true;
         }
     }
@@ -850,16 +870,25 @@ impl MoviePanel {
                 &[("Unrealizer movie", &["json"])],
                 "Choose a .movie.json to open or save",
             );
-            ui.add(egui::TextEdit::singleline(&mut self.file).desired_width(f32::INFINITY));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.file)
+                    .hint_text("path/to/shot.movie.json")
+                    .desired_width(f32::INFINITY),
+            );
         });
+        let has_file = !self.file.trim().is_empty();
         ui.horizontal(|ui| {
-            if ui.button("📂 Open").on_hover_text("Load this shot file and open its map or character").clicked() {
+            if ui
+                .add_enabled(has_file, egui::Button::new("📂 Open"))
+                .on_hover_text("Load this shot file and open its map or character")
+                .clicked()
+            {
                 match Movie::load(Path::new(self.file.trim())) {
                     Ok(m) => {
                         if let Some(set) = m.map.clone().or_else(|| m.actors.first().map(|a| a.source.clone())) {
                             events.push(MovieEvent::Open(set));
                         }
-                        self.set_movie(m, events, "Opened");
+                        self.set_movie(m, events, "Opened", false);
                     }
                     Err(e) => events.push(MovieEvent::Error(format!("{e:#}"))),
                 }
@@ -869,14 +898,42 @@ impl MoviePanel {
                 .on_hover_text("Save the movie as a .movie.json (render it later with `unrealizer movie render`)")
                 .clicked()
             {
-                self.save_file(events);
+                self.save_or_prompt(ui.ctx(), events);
             }
         });
     }
 
+    fn save_or_prompt(&mut self, ctx: &egui::Context, events: &mut Vec<MovieEvent>) {
+        let Some(m) = &self.movie else { return };
+        if self.file.trim().is_empty() {
+            let dir = crate::prefs::user_output_dir("movies");
+            let stem = unrealizer_core::export::gltf::sanitize_file_stem(&m.title, "shot");
+            let default_name = format!("{stem}.movie.json");
+            if self.picker.start_save_file(
+                ctx,
+                SAVE_AS_SLOT,
+                "Save Shot File",
+                Some(&dir),
+                Some(&default_name),
+                &[("Unrealizer movie", &["json"])],
+            ) {
+                self.pending_save = true;
+            }
+            return;
+        }
+        self.save_file(events);
+    }
+
     fn save_file(&mut self, events: &mut Vec<MovieEvent>) {
         let Some(m) = &self.movie else { return };
-        let path = PathBuf::from(self.file.trim());
+        let trimmed = self.file.trim();
+        if trimmed.is_empty() {
+            events.push(MovieEvent::Error(
+                "Choose a shot file path before saving".into(),
+            ));
+            return;
+        }
+        let path = PathBuf::from(trimmed);
         match m.save(&path) {
             Ok(()) => events.push(MovieEvent::Saved(
                 crate::saved::Saved::new(format!("Saved shot file {}", path.display()), path)
@@ -937,5 +994,48 @@ impl MoviePanel {
             progress: Progress::default(),
             output,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn starting_new_movie_clears_loaded_shot_file_path() {
+        let mut panel = MoviePanel {
+            file: "/existing/opened.movie.json".into(),
+            ..Default::default()
+        };
+        let mut events = Vec::new();
+
+        // Opening a shot file keeps its path.
+        panel.set_movie(Movie::default(), &mut events, "Opened", false);
+        assert_eq!(panel.file, "/existing/opened.movie.json");
+
+        // Starting a new movie (preset / cutscene) clears the save path.
+        panel.set_movie(Movie::default(), &mut events, "Orbit", true);
+        assert!(panel.file.is_empty());
+
+        // Calling save_file with an empty path errors instead of writing.
+        events.clear();
+        panel.save_file(&mut events);
+        assert!(events.iter().any(|e| matches!(e, MovieEvent::Error(_))));
+    }
+
+    #[test]
+    fn default_panel_and_add_key_do_not_prefill_or_reuse_shot_file_path() {
+        let mut panel = MoviePanel::default();
+        assert!(panel.file.is_empty());
+
+        // Even if a path was typed before creating a movie with K, starting a
+        // new movie clears it so Save asks for a fresh destination.
+        panel.file = "/existing/old.movie.json".into();
+        let scene = Scene::default();
+        let viewport = Viewport::default();
+        let mut events = Vec::new();
+        panel.add_key(&scene, &viewport, &mut events);
+        assert!(panel.movie.is_some());
+        assert!(panel.file.is_empty());
     }
 }

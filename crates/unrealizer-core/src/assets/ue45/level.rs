@@ -5,7 +5,7 @@
 //! instances, `SkeletalMeshComponent`s, `LandscapeComponent` heightmaps, and
 //! punctual/sky light components along `AttachParent` chains.
 
-use super::props::{skip_object_guid, Ctx, Prop, Props};
+use super::props::{skip_class_serialization_control, skip_object_guid, Ctx, Prop, Props};
 use super::static_mesh::bulk_array;
 use crate::binary::BinaryReader;
 use crate::error::Result;
@@ -193,15 +193,28 @@ fn vec3(p: Option<&Prop>, default: [f32; 3]) -> [f32; 3] {
 
 const DEG_TO_ROT: f32 = 65536.0 / 360.0;
 
-fn local(props: &Props) -> Xform {
+struct ComponentTransform {
+    rotation: [[f32; 3]; 3],
+    scale: [f32; 3],
+    location: [f32; 3],
+    absolute_location: bool,
+    absolute_rotation: bool,
+    absolute_scale: bool,
+}
+
+fn local(props: &Props) -> ComponentTransform {
     let t = vec3(props.get("RelativeLocation"), [0.0; 3]);
     let r = vec3(props.get("RelativeRotation"), [0.0; 3]);
     let s = vec3(props.get("RelativeScale3D"), [1.0; 3]);
     let to = |d: f32| (d * DEG_TO_ROT).round() as i32;
-    let a = rotator_axes(to(r[0]), to(r[1]), to(r[2]));
-    Xform {
-        axes: [0, 1, 2].map(|i| a[i].map(|c| c * s[i])),
-        t,
+    let flag = |key| props.get(key).and_then(Prop::as_i64).unwrap_or(0) != 0;
+    ComponentTransform {
+        rotation: rotator_axes(to(r[0]), to(r[1]), to(r[2])),
+        scale: s,
+        location: t,
+        absolute_location: flag("bAbsoluteLocation"),
+        absolute_rotation: flag("bAbsoluteRotation"),
+        absolute_scale: flag("bAbsoluteScale"),
     }
 }
 
@@ -220,9 +233,14 @@ fn compose(parent: &Xform, child: &Xform) -> Xform {
 /// Splits a transform into the actor fields (UE `FMatrix::Rotator`).
 fn to_actor(x: &Xform, actor: &mut IrActor) {
     let len = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    let s = x.axes.map(len);
-    let n = [0, 1, 2].map(|i| x.axes[i].map(|c| if s[i] > 0.0 { c / s[i] } else { 0.0 }));
-    let (xa, ya, za) = (n[0], n[1], n[2]);
+    let mut s = x.axes.map(len);
+    let mut n = [0, 1, 2].map(|i| x.axes[i].map(|c| if s[i] > 0.0 { c / s[i] } else { 0.0 }));
+    // A rotation must be right-handed. Carry any reflection in X scale.
+    if glam::Mat3::from_cols_array_2d(&n).determinant() < 0.0 {
+        s[0] = -s[0];
+        n[0] = n[0].map(|c| -c);
+    }
+    let [xa, ya, za] = n;
     let pitch = xa[2]
         .atan2((xa[0] * xa[0] + xa[1] * xa[1]).sqrt())
         .to_degrees();
@@ -274,7 +292,7 @@ fn compose_world_xform<F>(export_idx: usize, props: &Props, read_entry: &mut F) 
 where
     F: FnMut(usize) -> Option<(Props, u64, usize)>,
 {
-    let mut x = local(props);
+    let mut chain = vec![local(props)];
     let mut parent = props.get("AttachParent").and_then(Prop::as_object);
     let mut visited = vec![export_idx];
     for _ in 0..32 {
@@ -289,10 +307,45 @@ where
         let Some((pp, _, _)) = read_entry(pi) else {
             break;
         };
-        x = compose(&local(&pp), &x);
+        chain.push(local(&pp));
         parent = pp.get("AttachParent").and_then(Prop::as_object);
     }
-    x
+    // Resolve parents first. Absolute rotation and scale are independent,
+    // and neither prevents the parent from transforming a relative location.
+    let mut world = chain.pop().unwrap();
+    for mut child in chain.into_iter().rev() {
+        if !child.absolute_location {
+            let offset = [0, 1, 2].map(|i| child.location[i] * world.scale[i]);
+            let rotated = rotate_by_axes(&world.rotation, offset);
+            child.location = [0, 1, 2].map(|i| rotated[i] + world.location[i]);
+        }
+        if !child.absolute_rotation {
+            let mirrored =
+                !child.absolute_scale && world.scale.iter().chain(&child.scale).any(|s| *s < 0.0);
+            child.rotation = [0, 1, 2].map(|i| {
+                if !mirrored {
+                    return rotate_by_axes(&world.rotation, child.rotation[i]);
+                }
+                let v = [0, 1, 2].map(|k| child.rotation[i][k] * world.scale[k]);
+                let a = rotate_by_axes(&world.rotation, v);
+                let len = a
+                    .iter()
+                    .map(|c| c * c)
+                    .sum::<f32>()
+                    .sqrt()
+                    .max(f32::EPSILON);
+                a.map(|c| c / len * world.scale[i].signum())
+            });
+        }
+        if !child.absolute_scale {
+            child.scale = [0, 1, 2].map(|i| child.scale[i] * world.scale[i]);
+        }
+        world = child;
+    }
+    Xform {
+        axes: [0, 1, 2].map(|i| world.rotation[i].map(|c| c * world.scale[i])),
+        t: world.location,
+    }
 }
 
 fn owner_name(pkg: &Package, export_idx: usize) -> String {
@@ -675,6 +728,7 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<LevelPlacements> {
                 let mut r = BinaryReader::new(&data[..end]);
                 r.seek(off);
                 let cname = crate::assets::common::export_class_name(pkg, &pkg.exports[i]);
+                skip_class_serialization_control(&mut r, &ctx).ok()?;
                 let p = ctx.read_object_props(&mut r, &cname).ok()?;
                 Some((p, r.position(), end))
             })
@@ -813,6 +867,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn absolute_channels_apply_at_each_attachment() {
+        let vector =
+            |key: &str, xyz: [f64; 3]| (key.into(), Prop::Native("Vector".into(), xyz.to_vec()));
+        let parent = Props(vec![
+            vector("RelativeLocation", [10.0, 0.0, 0.0]),
+            vector("RelativeRotation", [0.0, 90.0, 0.0]),
+            vector("RelativeScale3D", [2.0; 3]),
+        ]);
+        for flag in ["bAbsoluteLocation", "bAbsoluteRotation", "bAbsoluteScale"] {
+            let child = Props(vec![
+                ("AttachParent".into(), Prop::Object(1)),
+                vector("RelativeLocation", [1.0, 0.0, 0.0]),
+                (flag.into(), Prop::Bool(true)),
+            ]);
+            let world = compose_world_xform(1, &child, &mut |_| Some((parent.clone(), 0, 0)));
+            let (t, axis): ([f32; 3], [f32; 3]) = match flag {
+                "bAbsoluteLocation" => ([1.0, 0.0, 0.0], [0.0, 2.0, 0.0]),
+                "bAbsoluteRotation" => ([10.0, 2.0, 0.0], [2.0, 0.0, 0.0]),
+                _ => ([10.0, 2.0, 0.0], [0.0, 1.0, 0.0]),
+            };
+            for (actual, expected) in [(world.t, t), (world.axes[0], axis)] {
+                assert!(actual
+                    .into_iter()
+                    .zip(expected)
+                    .all(|(a, b)| (a - b).abs() < 1e-4));
+            }
+        }
+    }
+
+    #[test]
     fn rotator_round_trips_through_axes() {
         for (p, y, r) in [
             (10.0f32, 20.0, 30.0),
@@ -833,6 +917,28 @@ mod tests {
                 }
             }
             assert!((a.draw_scale3d[0] - 2.0).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn mirrored_actor_round_trips_each_scaled_axis() {
+        let rows = rotator_axes(1700, 8000, -3200);
+        for mirrored in 0..3 {
+            let mut scale = [2.0, 3.0, 4.0];
+            scale[mirrored] *= -1.0;
+            let axes = [0, 1, 2].map(|i| rows[i].map(|v| v * scale[i]));
+            let mut actor = IrActor::new("mirror", "mesh");
+            to_actor(&Xform { axes, t: [0.0; 3] }, &mut actor);
+            let [p, y, r] = actor.rotation;
+            for ((row, s), want) in rotator_axes(p, y, r)
+                .into_iter()
+                .zip(actor.draw_scale3d)
+                .zip(axes)
+            {
+                for (v, expected) in row.into_iter().zip(want) {
+                    assert!((v * s - expected).abs() < 1e-3);
+                }
+            }
         }
     }
 
@@ -981,6 +1087,21 @@ mod tests {
         // CompA composes only once with CompB (10 + 10 = 20), not 32x around the cycle.
         assert!((lvl.placements[0].actor.location[0] - 20.0).abs() < 1e-4);
         assert_eq!(lvl.placements[0].actor.name, "CompA");
+
+        // UE5.4 tagged UObject with an override operation and one object ref.
+        let mut pkg = pkg;
+        pkg.header.file_version_ue5 = 1012;
+        pkg.exports.truncate(1);
+        let mut data = vec![2, 1];
+        write_fname(&mut data, 1);
+        write_fname(&mut data, 4);
+        data.extend(0i32.to_le_bytes()); // type parameters
+        data.extend(4i32.to_le_bytes());
+        data.push(0); // tag flags
+        data.extend((-1i32).to_le_bytes());
+        write_fname(&mut data, 0);
+        pkg.exports[0].serial_size = data.len() as i64;
+        assert_eq!(read_level(&pkg, &data).unwrap().placements.len(), 1);
     }
 
     #[test]

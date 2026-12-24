@@ -423,8 +423,23 @@ fn try_parse(
         .filter(|r| !r.imported_package_ids.is_empty())
         .map(|r| r.imported_package_ids)
         .unwrap_or(&graph_pkg_ids);
-    let mut imports: Vec<ImportEntry> = Vec::new();
+    // Serialized FPackageIndex values address the raw map, including duplicate
+    // and null slots. Reserve it before synthesizing package or script outers.
+    let mut imports = vec![
+        ImportEntry {
+            class_package: String::new(),
+            class_name: String::new(),
+            outer: ObjectRef::Null,
+            object_name: String::new(),
+        };
+        raw_imports.len()
+    ];
     let mut import_of: HashMap<u64, u32> = HashMap::new();
+    for (i, &v) in raw_imports.iter().enumerate() {
+        if matches!(index_kind(v), IndexKind::Script(_) | IndexKind::Package(_)) {
+            import_of.entry(v).or_insert(i as u32);
+        }
+    }
     let mut pkg_import_of: HashMap<u64, u32> = HashMap::new();
     #[allow(clippy::too_many_arguments)]
     fn import_ref(
@@ -437,14 +452,15 @@ fn try_parse(
         imports: &mut Vec<ImportEntry>,
         import_of: &mut HashMap<u64, u32>,
         depth: u32,
+        raw_slot: Option<usize>,
     ) -> ObjectRef {
-        match index_kind(v) {
-            IndexKind::Null => ObjectRef::Null,
-            IndexKind::Export(i) => ObjectRef::Export(i),
+        if let (None, Some(&i)) = (raw_slot, import_of.get(&v)) {
+            return ObjectRef::Import(i);
+        }
+        let entry = match index_kind(v) {
+            IndexKind::Null => return ObjectRef::Null,
+            IndexKind::Export(i) => return ObjectRef::Export(i),
             IndexKind::Script(_) => {
-                if let Some(&i) = import_of.get(&v) {
-                    return ObjectRef::Import(i);
-                }
                 let (name, outer) = match script.and_then(|s| s.name(v)) {
                     Some((n, o)) => (n.to_string(), o),
                     None => (format!("ScriptObject_{v:016X}"), NULL_INDEX),
@@ -460,6 +476,7 @@ fn try_parse(
                         imports,
                         import_of,
                         depth + 1,
+                        None,
                     )
                 } else {
                     ObjectRef::Null
@@ -471,20 +488,14 @@ fn try_parse(
                 } else {
                     "Class".to_string()
                 };
-                let i = imports.len() as u32;
-                imports.push(ImportEntry {
+                ImportEntry {
                     class_package: "/Script/CoreUObject".into(),
                     class_name,
                     outer: outer_ref,
                     object_name: name,
-                });
-                import_of.insert(v, i);
-                ObjectRef::Import(i)
+                }
             }
             IndexKind::Package(v) => {
-                if let Some(&i) = import_of.get(&v) {
-                    return ObjectRef::Import(i);
-                }
                 let pkg_idx = ((v >> 32) & 0x3FFF_FFFF) as usize;
                 let hash_idx = (v & 0xFFFF_FFFF) as usize;
                 let pkg_id = imported_pkg_ids.get(pkg_idx).copied();
@@ -512,19 +523,25 @@ fn try_parse(
                         }
                     }
                 }
-                let i = imports.len() as u32;
-                imports.push(ImportEntry {
+                ImportEntry {
                     class_package: "/Script/CoreUObject".into(),
                     class_name,
                     outer: outer_ref,
                     object_name,
-                });
-                import_of.insert(v, i);
-                ObjectRef::Import(i)
+                }
             }
+        };
+        if let Some(i) = raw_slot {
+            imports[i] = entry;
+            ObjectRef::Import(i as u32)
+        } else {
+            let i = imports.len() as u32;
+            imports.push(entry);
+            import_of.insert(v, i);
+            ObjectRef::Import(i)
         }
     }
-    for &v in &raw_imports {
+    for (i, &v) in raw_imports.iter().enumerate() {
         import_ref(
             v,
             script,
@@ -535,6 +552,7 @@ fn try_parse(
             &mut imports,
             &mut import_of,
             0,
+            Some(i),
         );
     }
     let public_export_hashes: Vec<u64> = raw_exports.iter().map(|e| e.public_hash).collect();
@@ -552,6 +570,7 @@ fn try_parse(
                 &mut imports,
                 &mut import_of,
                 0,
+                None,
             ),
             super_field: import_ref(
                 e.super_,
@@ -563,6 +582,7 @@ fn try_parse(
                 &mut imports,
                 &mut import_of,
                 0,
+                None,
             ),
             archetype: import_ref(
                 e.template,
@@ -574,6 +594,7 @@ fn try_parse(
                 &mut imports,
                 &mut import_of,
                 0,
+                None,
             ),
             outer: import_ref(
                 e.outer,
@@ -585,6 +606,7 @@ fn try_parse(
                 &mut imports,
                 &mut import_of,
                 0,
+                None,
             ),
             object_name: e.name.clone(),
             flags: e.flags as u64,
@@ -761,6 +783,8 @@ pub(crate) mod tests {
         assert!(z.unversioned);
         let e = &z.package.exports[0];
         assert_eq!(e.object_name, "SM_Box");
+        assert_eq!(e.class, ObjectRef::Import(0));
+        assert_eq!(z.package.imports[0].outer, ObjectRef::Import(1));
         assert_eq!(
             crate::assets::common::export_class_name(&z.package, e),
             "StaticMesh"
@@ -786,13 +810,17 @@ pub(crate) mod tests {
         let pub_hash: u64 = 0x1122_3344_5566_7788;
         let pkg_import_ref: u64 = 2u64 << 62; // PackageIndex = 0, HashIndex = 0
 
-        // Insert 8-byte ImportedPublicExportHash before ImportMap + replace raw_imports[0] (8 bytes) with pkg_import_ref.
+        // Prepend a package import. The original script class must remain at raw slot 1.
         let old_import_map = u32::from_le_bytes(d[28..32].try_into().unwrap()) as usize;
         d.splice(old_import_map..old_import_map, pub_hash.to_le_bytes());
-        d[old_import_map + 8..old_import_map + 16].copy_from_slice(&pkg_import_ref.to_le_bytes());
+        d.splice(
+            old_import_map + 8..old_import_map + 8,
+            pkg_import_ref.to_le_bytes(),
+        );
         for off in [4, 20, 28, 32, 36, 40, 44, 48] {
             let cur = u32::from_le_bytes(d[off..off + 4].try_into().unwrap());
-            d[off..off + 4].copy_from_slice(&(cur + 8).to_le_bytes());
+            let added = if off == 28 { 8 } else { 16 };
+            d[off..off + 4].copy_from_slice(&(cur + added).to_le_bytes());
         }
         let export_map = u32::from_le_bytes(d[32..36].try_into().unwrap()) as usize;
         d[export_map + 56..export_map + 64].copy_from_slice(&0x9988u64.to_le_bytes());
@@ -808,9 +836,11 @@ pub(crate) mod tests {
         let z = parse_zen_with_resolver(&d, Some(&script), Some(&resolver)).unwrap();
         assert_eq!(z.public_export_hashes, vec![0x9988]);
         assert_eq!(z.package.imports.len(), 4);
-        assert_eq!(z.package.imports[0].object_name, "/Game/Meshes/SM_Prop");
-        assert_eq!(z.package.imports[0].class_name, "Package");
-        assert_eq!(z.package.imports[1].object_name, "SM_Prop");
-        assert_eq!(z.package.imports[1].outer, ObjectRef::Import(0));
+        assert_eq!(z.package.imports[0].object_name, "SM_Prop");
+        assert_eq!(z.package.imports[0].outer, ObjectRef::Import(2));
+        assert_eq!(z.package.imports[1].object_name, "StaticMesh");
+        assert_eq!(z.package.exports[0].class, ObjectRef::Import(1));
+        assert_eq!(z.package.imports[2].object_name, "/Game/Meshes/SM_Prop");
+        assert_eq!(z.package.imports[2].class_name, "Package");
     }
 }

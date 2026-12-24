@@ -302,6 +302,7 @@ impl PartialEq for MixState {
 
 pub struct CharacterBuilder {
     name: String,
+    recipe_meta: RecipeMeta,
     sources: Vec<Arc<Source>>,
     base: usize,
     /// Region -> index into `sources`; absent = base.
@@ -310,7 +311,10 @@ pub struct CharacterBuilder {
     nudges: BTreeMap<BodyRegion, PartNudge>,
     active_nudge: Option<BodyRegion>,
     preset_pick: usize,
+    /// Confirmed save destination for the currently loaded/saved recipe.
     recipe_path: String,
+    /// Editable path input shown in the Presets & Recipes toolbar.
+    recipe_input: String,
     live_preview: bool,
     has_built: bool,
     live_dirty_since: Option<Instant>,
@@ -331,6 +335,7 @@ impl Default for CharacterBuilder {
         let recipe = out.join("MyCharacter.recipe.json");
         CharacterBuilder {
             name: "MyCharacter".into(),
+            recipe_meta: RecipeMeta::default(),
             sources: Vec::new(),
             base: 0,
             picks: BTreeMap::new(),
@@ -338,6 +343,7 @@ impl Default for CharacterBuilder {
             active_nudge: None,
             preset_pick: 0,
             recipe_path: recipe.display().to_string(),
+            recipe_input: recipe.display().to_string(),
             live_preview: true,
             has_built: false,
             live_dirty_since: None,
@@ -523,11 +529,11 @@ impl CharacterBuilder {
             .recipe()
             .ok_or_else(|| anyhow::anyhow!("add a source first"))?;
         let installs = self.ensure_installs();
-        Ok(RecipeFile::from_character(
-            RecipeMeta::default(),
-            &recipe,
-            &installs,
-        )?)
+        let mut meta = self.recipe_meta.clone();
+        if meta.title.trim().is_empty() {
+            meta.title = recipe.name.clone();
+        }
+        Ok(RecipeFile::from_character(meta, &recipe, &installs)?)
     }
 
     /// Load a JSON recipe string (bare `MixRecipe` or `RecipeFile`), resolving
@@ -573,9 +579,10 @@ impl CharacterBuilder {
         let title = if file.meta.title.trim().is_empty() {
             mix_recipe.name.clone()
         } else {
-            file.meta.title
+            file.meta.title.clone()
         };
         self.name = mix_recipe.name;
+        self.recipe_meta = file.meta;
         self.sources = loaded_sources;
         self.base = base;
         self.picks = picks;
@@ -584,6 +591,7 @@ impl CharacterBuilder {
         self.result = None;
         self.has_built = false;
         self.live_dirty_since = None;
+        self.history.clear();
         Ok(format!(
             "Loaded recipe {title} ({} source(s))",
             self.sources.len()
@@ -635,27 +643,46 @@ impl CharacterBuilder {
     }
 
     /// Read a `.recipe.json` file, replace builder state, and trigger an initial build.
-    pub fn open_recipe_file(&mut self, path: &Path, events: &mut Vec<BuilderEvent>) {
-        self.recipe_path = path.display().to_string();
+    pub fn open_recipe_file(&mut self, path: &Path, events: &mut Vec<BuilderEvent>) -> bool {
         match std::fs::read_to_string(path) {
             Ok(text) => {
                 let dir = path.parent().unwrap_or_else(|| Path::new("."));
-                self.load_and_build(&text, dir, events);
+                if self.load_and_build(&text, dir, events) {
+                    let saved = path.display().to_string();
+                    self.recipe_path = saved.clone();
+                    self.recipe_input = saved;
+                    return true;
+                }
             }
             Err(e) => events.push(BuilderEvent::Error(format!(
                 "Read {} failed: {e}",
                 path.display()
             ))),
         }
+        false
     }
 
-    fn load_and_build(&mut self, text: &str, dir: &Path, events: &mut Vec<BuilderEvent>) {
+    fn load_preset(&mut self, json: &str, events: &mut Vec<BuilderEvent>) -> bool {
+        if self.load_and_build(json, Path::new("."), events) {
+            self.recipe_path.clear();
+            self.recipe_input.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn load_and_build(&mut self, text: &str, dir: &Path, events: &mut Vec<BuilderEvent>) -> bool {
         match self.load_recipe_str(text, dir) {
             Ok(note) => {
                 events.push(BuilderEvent::Info(note));
                 self.emit_build(false, events);
+                true
             }
-            Err(e) => events.push(BuilderEvent::Error(format!("Recipe load failed: {e:#}"))),
+            Err(e) => {
+                events.push(BuilderEvent::Error(format!("Recipe load failed: {e:#}")));
+                false
+            }
         }
     }
 
@@ -762,8 +789,11 @@ impl CharacterBuilder {
 
     fn install(&mut self, install: &GameInstall, overwrite: bool) -> anyhow::Result<Vec<PathBuf>> {
         let plan = self.plan(install);
+        let name = sanitize_name(&self.name);
         let payloads: HashMap<PathBuf, Vec<u8>> = match install.game {
             Game::Ut2004 => {
+                unrealizer_core::script::compile::check_package_owner(&install.root, &name)
+                    .map_err(anyhow::Error::msg)?;
                 let anim = self.base_animation_link();
                 let recipe = self
                     .recipe()
@@ -776,7 +806,7 @@ impl CharacterBuilder {
                     .result
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("build first"))?;
-                ut2004::character_files(mixed, &sanitize_name(&self.name), anim.as_ref(), &stock)?
+                ut2004::character_files(mixed, &name, anim.as_ref(), &stock)?
             }
             Game::Ue5Project => self
                 .payloads()?
@@ -814,7 +844,13 @@ impl CharacterBuilder {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let l = ui.label("Name");
-            ui.text_edit_singleline(&mut self.name).labelled_by(l.id);
+            if ui
+                .text_edit_singleline(&mut self.name)
+                .labelled_by(l.id)
+                .changed()
+            {
+                self.result = None;
+            }
         });
 
         let presets = presets::character_presets();
@@ -824,25 +860,20 @@ impl CharacterBuilder {
             "char_builder",
             presets,
             &mut self.preset_pick,
-            &mut self.recipe_path,
+            &mut self.recipe_input,
             can_save,
         ) {
             match action {
                 RecipeBarAction::LoadPreset(i) => {
                     if let Some(p) = presets.get(i) {
-                        self.load_and_build(p.json, Path::new("."), &mut events);
+                        self.load_preset(p.json, &mut events);
                     }
                 }
-                RecipeBarAction::LoadFile(path) => match std::fs::read_to_string(&path) {
-                    Ok(text) => {
-                        let dir = path.parent().unwrap_or_else(|| Path::new("."));
-                        self.load_and_build(&text, dir, &mut events);
+                RecipeBarAction::LoadFile(path) => {
+                    if !self.open_recipe_file(&path, &mut events) {
+                        self.recipe_input = self.recipe_path.clone();
                     }
-                    Err(e) => events.push(BuilderEvent::Error(format!(
-                        "Could not read {}: {e}",
-                        path.display()
-                    ))),
-                },
+                }
                 RecipeBarAction::SaveFile(path) => match self.portable_recipe_file() {
                     Ok(file) => match serde_json::to_string_pretty(&file) {
                         Ok(json) => {
@@ -850,13 +881,18 @@ impl CharacterBuilder {
                                 let _ = std::fs::create_dir_all(parent);
                             }
                             match std::fs::write(&path, json) {
-                                Ok(()) => events.push(BuilderEvent::Saved(
-                                    crate::saved::Saved::new(
-                                        format!("Saved recipe to {}", path.display()),
-                                        path.clone(),
-                                    )
-                                    .next(crate::saved::NEXT_RECIPE),
-                                )),
+                                Ok(()) => {
+                                    let saved = path.display().to_string();
+                                    self.recipe_path = saved.clone();
+                                    self.recipe_input = saved;
+                                    events.push(BuilderEvent::Saved(
+                                        crate::saved::Saved::new(
+                                            format!("Saved recipe to {}", path.display()),
+                                            path.clone(),
+                                        )
+                                        .next(crate::saved::NEXT_RECIPE),
+                                    ));
+                                }
                                 Err(e) => {
                                     events.push(BuilderEvent::Error(format!("Save failed: {e}")))
                                 }
@@ -1072,6 +1108,9 @@ impl CharacterBuilder {
                     .on_hover_text("Rebuild automatically while tweaking parts or nudges");
             });
 
+            if live_changed {
+                self.result = None;
+            }
             if self.live_preview && self.has_built {
                 if live_changed {
                     self.live_dirty_since = Some(Instant::now());
@@ -1533,5 +1572,129 @@ mod tests {
         let n = b2.nudges.get(&BodyRegion::Head).unwrap();
         assert_eq!(n.offset, [0.0, 0.0, 5.0]);
         assert!((n.scale - 1.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn failed_open_recipe_file_preserves_save_path() {
+        let mut b = CharacterBuilder {
+            recipe_path: "/existing/good.recipe.json".into(),
+            ..Default::default()
+        };
+        let mut events = Vec::new();
+        b.open_recipe_file(Path::new("/nonexistent/bad.recipe.json"), &mut events);
+        assert_eq!(b.recipe_path, "/existing/good.recipe.json");
+        assert!(events.iter().any(|e| matches!(e, BuilderEvent::Error(_))));
+
+        let dir = std::env::temp_dir().join(format!(
+            "unrealizer-builder-bad-recipe-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("broken.recipe.json");
+        std::fs::write(&bad, "{ not valid json").unwrap();
+        events.clear();
+        b.open_recipe_file(&bad, &mut events);
+        assert_eq!(b.recipe_path, "/existing/good.recipe.json");
+        assert!(events.iter().any(|e| matches!(e, BuilderEvent::Error(_))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_recipe_preserves_meta_and_clears_history() {
+        let Some(sample) = sample() else {
+            return;
+        };
+        let mut b = CharacterBuilder {
+            name: "CyberMerc".into(),
+            recipe_meta: RecipeMeta {
+                title: "Cyber Merc".into(),
+                author: "Jared".into(),
+                description: "Custom mashup".into(),
+                games: vec!["ut2004".into()],
+                tags: vec!["cyber".into(), "merc".into()],
+                license: "CC0-1.0".into(),
+                preview: Some(PathBuf::from("preview.png")),
+            },
+            ..Default::default()
+        };
+        b.add_source(&sample, Some("MercFemaleB")).unwrap();
+        let env = b.portable_recipe_file().unwrap();
+        let json = serde_json::to_string_pretty(&env).unwrap();
+
+        let mut b2 = CharacterBuilder {
+            name: "OldProject".into(),
+            ..Default::default()
+        };
+        b2.history.record(&b2.state());
+        b2.name = "OldProjectEdited".into();
+        b2.history.record(&b2.state());
+        assert!(b2.can_undo());
+
+        b2.load_recipe_str(&json, Path::new(".")).unwrap();
+        assert!(!b2.can_undo());
+        assert!(!b2.can_redo());
+
+        let saved = b2.portable_recipe_file().unwrap();
+        assert_eq!(saved.meta.title, "Cyber Merc");
+        assert_eq!(saved.meta.author, "Jared");
+        assert_eq!(saved.meta.description, "Custom mashup");
+        assert_eq!(saved.meta.tags, vec!["cyber", "merc"]);
+        assert_eq!(saved.meta.license, "CC0-1.0");
+        assert_eq!(saved.meta.preview, Some(PathBuf::from("preview.png")));
+    }
+
+    #[test]
+    fn ut2004_install_refuses_unowned_package() {
+        let Some(sample) = sample() else {
+            return;
+        };
+        let dir =
+            std::env::temp_dir().join(format!("unrealizer-builder-owner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("System")).unwrap();
+        std::fs::write(dir.join("System/ForeignMod.u"), b"not ours").unwrap();
+
+        let mut b = CharacterBuilder {
+            name: "ForeignMod".into(),
+            ..Default::default()
+        };
+        b.add_source(&sample, Some("MercFemaleB")).unwrap();
+        b.build().unwrap();
+
+        let inst = GameInstall {
+            game: Game::Ut2004,
+            root: dir.clone(),
+        };
+        let err = b.install(&inst, false).unwrap_err();
+        assert!(
+            err.to_string().contains("not generated by Unrealizer")
+                || err.to_string().contains("no Unrealizer-generated"),
+            "unexpected error: {err:#}"
+        );
+        assert!(!dir.join("ForeignMod/Classes/ForeignMod.uc").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_preset_clears_recipe_save_path() {
+        let Some(sample) = sample() else {
+            return;
+        };
+        let mut src = CharacterBuilder {
+            name: "PresetDemo".into(),
+            ..Default::default()
+        };
+        src.add_source(&sample, Some("MercFemaleB")).unwrap();
+        let json = serde_json::to_string_pretty(&src.portable_recipe_file().unwrap()).unwrap();
+
+        let mut b = CharacterBuilder {
+            recipe_path: "/existing/previous.recipe.json".into(),
+            recipe_input: "/existing/previous.recipe.json".into(),
+            ..Default::default()
+        };
+        let mut events = Vec::new();
+        assert!(b.load_preset(&json, &mut events));
+        assert!(b.recipe_path.is_empty());
+        assert!(b.recipe_input.is_empty());
     }
 }

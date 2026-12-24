@@ -309,6 +309,17 @@ fn parse_and_resolve_recipe(
     Ok(file)
 }
 
+fn staged_weapon_gltf(dir: &Path, written: &[PathBuf]) -> anyhow::Result<PathBuf> {
+    written
+        .iter()
+        .find(|p| {
+            p.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("gltf"))
+        })
+        .map(|p| dir.join(p))
+        .ok_or_else(|| anyhow::anyhow!("weapon mix produced no glTF"))
+}
+
 fn stage_recipe(path: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
     use unrealizer_core::mixer::weapon::{
         load_projectile, load_weapon, mix_weapon, write_weapon_folder,
@@ -332,13 +343,7 @@ fn stage_recipe(path: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
         let weapon = mix_weapon(&recipe, &sources, &projectiles).context("weapon mix failed")?;
         std::fs::create_dir_all(dir)?;
         let written = write_weapon_folder(dir, &recipe, &weapon, &projectiles)?;
-        return written
-            .into_iter()
-            .find(|p| {
-                p.extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("gltf"))
-            })
-            .ok_or_else(|| anyhow::anyhow!("weapon mix produced no glTF"));
+        return staged_weapon_gltf(dir, &written);
     }
     let recipe = file
         .character()
@@ -391,6 +396,16 @@ fn imported_texture_packages(path: &Path, pkg: &Package) -> Vec<PathBuf> {
 mod tests {
     use super::*;
     use unrealizer_core::recipe_file::RecipeKind;
+
+    #[test]
+    fn weapon_gltf_is_relative_to_the_staging_directory() {
+        let written = [PathBuf::from("TestGun.bin"), PathBuf::from("TestGun.gltf")];
+        let dir = Path::new("work/stage");
+        assert_eq!(
+            staged_weapon_gltf(dir, &written).unwrap(),
+            dir.join("TestGun.gltf")
+        );
+    }
 
     #[test]
     fn stage_recipe_parses_v1_envelope_and_resolves_relative_paths() {

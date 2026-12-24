@@ -438,6 +438,14 @@ pub fn port_bundle_to_ut2004(bundle: PortSourceBundle, opts: &PortOptions) -> Re
     stage(bundle, None, opts)
 }
 
+pub(super) fn filter_notifies(seq: &mut crate::ir::IrAnimSequence) {
+    seq.notifies.retain(|n| {
+        !n.function.is_empty()
+            && !n.function.eq_ignore_ascii_case("None")
+            && !n.function.contains(char::is_whitespace)
+    });
+}
+
 pub(super) fn stage(
     mut bundle: PortSourceBundle,
     mut bake: Option<&mut super::golem_bake::BakeReport>,
@@ -842,6 +850,7 @@ pub(super) fn stage(
                         }
                     }
                 }
+                filter_notifies(seq);
                 if opts.detect_footsteps && seq.notifies.is_empty() {
                     let steps = detect_footstep_notifies(&cal_rig, seq);
                     if !steps.is_empty() {
@@ -1860,6 +1869,12 @@ pub(super) fn stage(
                 .into(),
         );
     }
+    // Stock slot replacements can introduce more notifies after gait matching.
+    if bundle.stock_anim_link.is_none() {
+        for seq in &mut bundle.closure.character.animations {
+            filter_notifies(seq);
+        }
+    }
     let mut files = character_files_with_team(
         &bundle.closure,
         &package_name,
@@ -2035,31 +2050,7 @@ pub(super) fn stage(
         })
         .unwrap_or_default();
     if !extra_team_slots.is_empty() {
-        let sp_path = PathBuf::from(format!("{package_name}/Classes/{package_name}Species.uc"));
-        if !files.contains_key(&sp_path) {
-            let upl_text = files
-                .get(&upl_path)
-                .map(|b| String::from_utf8_lossy(b).into_owned())
-                .unwrap_or_default();
-            let base_species = upl_text
-                .split("Species=")
-                .nth(1)
-                .and_then(|t| t.split(',').next())
-                .unwrap_or("xGame.SPECIES_Merc")
-                .to_string();
-            let parent_cls = base_species.rsplit('.').next().unwrap_or("SPECIES_Merc");
-            let stub = format!(
-                "class {package_name}Species extends {parent_cls};\n\ndefaultproperties\n{{\n}}\n"
-            );
-            files.insert(sp_path.clone(), stub.into_bytes());
-            if let Some(upl_bytes) = files.get_mut(&upl_path) {
-                let text = String::from_utf8_lossy(upl_bytes).replace(
-                    &format!("Species={base_species},"),
-                    &format!("Species={package_name}.{package_name}Species,"),
-                );
-                *upl_bytes = text.into_bytes();
-            }
-        }
+        let sp_path = ensure_species(&mut files, &package_name, &upl_path);
         if let Some(sp_bytes) = files.get_mut(&sp_path) {
             let mut sp_text = String::from_utf8_lossy(sp_bytes).into_owned();
             let mut apply_body = String::from(
@@ -2250,10 +2241,7 @@ pub(super) fn stage(
     let upl_audit = audit_upl(&upl_recs, &stock_names);
 
     // 8. Run built-in mathematical proof verification on the calibrated character.
-    let mut thresholds = VerifyThresholds::default();
-    if bake.is_some() {
-        thresholds.barrel_axis = [0.0, 0.0, -1.0];
-    }
+    let thresholds = VerifyThresholds::default();
     let verification = stock_match.as_ref().map(|(label, stock_ch)| {
         let subj_rig = Rig::new(&bundle.closure.character.mesh);
         let stock_rig = Rig::new(&stock_ch.mesh);
@@ -2431,9 +2419,35 @@ fn build_own_ragdoll(
     Ok(true)
 }
 
+/// Team skins and ragdolls share the species class with any custom voice.
+fn ensure_species(files: &mut HashMap<PathBuf, Vec<u8>>, pkg: &str, upl_path: &Path) -> PathBuf {
+    let path = PathBuf::from(format!("{pkg}/Classes/{pkg}Species.uc"));
+    if files.contains_key(&path) {
+        return path;
+    }
+    if let Some(upl) = files.get_mut(upl_path) {
+        let text = String::from_utf8_lossy(upl);
+        let base = text
+            .split("Species=")
+            .nth(1)
+            .and_then(|s| s.split(',').next())
+            .unwrap_or("xGame.SPECIES_Merc");
+        let parent = base.rsplit('.').next().unwrap_or(base);
+        let stub = format!("class {pkg}Species extends {parent};\n\ndefaultproperties\n{{\n}}\n");
+        *upl = text
+            .replace(
+                &format!("Species={base},"),
+                &format!("Species={pkg}.{pkg}Species,"),
+            )
+            .into_bytes();
+        files.insert(path.clone(), stub.into_bytes());
+    }
+    path
+}
+
 /// Write a fitted ragdoll as `KarmaData/<Pkg>.ka` and set the record's
 /// `Ragdoll=` to it.
-fn write_ragdoll(
+pub(super) fn write_ragdoll(
     files: &mut HashMap<PathBuf, Vec<u8>>,
     pkg: &str,
     upl_path: &Path,
@@ -2450,6 +2464,17 @@ fn write_ragdoll(
         PathBuf::from(format!("KarmaData/{pkg}.ka")),
         super::ka::write_file(std::slice::from_ref(&fitted.asset)).into_bytes(),
     );
+    let path = ensure_species(files, pkg, upl_path);
+    if let Some(species) = files.get_mut(&path) {
+        let text = String::from_utf8_lossy(species);
+        // Voice classes already include the guard in their effect setup.
+        if !text.contains("function bool Setup(") {
+            let setup = super::voice::species_setup(pkg, "", "");
+            *species = text
+                .replace("defaultproperties", &format!("{setup}\ndefaultproperties"))
+                .into_bytes();
+        }
+    }
     if let Some(upl) = files.get_mut(upl_path) {
         let t = String::from_utf8_lossy(upl).into_owned();
         let t = match t
@@ -2540,6 +2565,30 @@ mod fill_tests {
             stock_anim_link: None,
             notes: vec![],
         }
+    }
+
+    #[test]
+    fn placeholder_notifies_leave_room_for_footstep_detection() {
+        let notify = |function: &str| crate::ir::IrAnimNotify {
+            time: 0.0,
+            function: function.into(),
+        };
+        let mut seq = clip("RunF");
+        seq.notifies = ["", "None", "nOnE", " "].map(notify).into();
+        filter_notifies(&mut seq);
+        assert!(seq.notifies.is_empty());
+
+        let mut bundle = body_bundle(&[
+            ("spine", "Bip01 Spine1", 0),
+            ("head", "Bip01 Head", 1),
+            ("lthigh", "Bip01 L Thigh", 0),
+        ]);
+        bundle.closure.character.animations[0].notifies =
+            vec![notify("None"), notify("PlayFootStepRight")];
+        let out = port_bundle_to_ut2004(bundle, &PortOptions::new("Test")).unwrap();
+        let uc = String::from_utf8_lossy(&out.files[Path::new("Test/Classes/Test.uc")]);
+        assert!(!uc.contains("FUNCTION=None"));
+        assert!(uc.contains("FUNCTION=PlayFootStepRight"));
     }
 
     #[test]

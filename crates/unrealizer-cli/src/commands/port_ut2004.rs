@@ -25,8 +25,8 @@ use unrealizer_core::ut2004_port::{
     load_precision_stock_baseline, load_uc1_source, load_uc2_source, load_unreal2_source,
     load_ut3_source_with_head, load_ut99_source_with, port_bundle_to_ut2004,
     port_character_precision, stage_precision_port_to_ut2004, verify_package_against_install,
-    CheckStatus, PortCalibrationSummary, PortOptions, PortVerifyReport, PrecisionPortConfig,
-    PrecisionPortMode, PrecisionSourceEngine, PrecisionStageSummary,
+    CheckItem, CheckStatus, PortCalibrationSummary, PortOptions, PortVerifyReport,
+    PrecisionPortConfig, PrecisionPortMode, PrecisionSourceEngine, PrecisionStageSummary,
 };
 
 #[derive(Serialize)]
@@ -227,8 +227,7 @@ pub fn run(
             use unrealizer_core::script::compile;
             let plan = compile::plan(install, "U2AnimRuntime").map_err(anyhow::Error::msg)?;
             anyhow::ensure!(plan.can_run(), "{}", plan.problems.join("; "));
-            compile::register(&plan)?;
-            let runtime = compile::run(&plan)?;
+            let runtime = compile::run_registered(&plan)?;
             anyhow::ensure!(
                 runtime.success,
                 "U2AnimRuntime compile failed:\n{}",
@@ -809,6 +808,11 @@ fn write_staged_files(stage_root: &Path, files: &HashMap<PathBuf, Vec<u8>>) -> a
     Ok(())
 }
 
+fn add_roundtrip_check(report: &mut PortVerifyReport, item: CheckItem) {
+    report.overall = report.overall.worst(item.status);
+    report.checks.push(item);
+}
+
 fn run_compile_and_verify(
     install: &GameInstall,
     package_name: &str,
@@ -838,7 +842,7 @@ fn run_compile_and_verify(
                     &install.root,
                     character,
                 ) {
-                    Ok(item) => rep.checks.push(item),
+                    Ok(item) => add_roundtrip_check(&mut rep, item),
                     Err(e) => {
                         readback_err = Some(format!("compiled read-back failed: {e}"));
                     }
@@ -1004,13 +1008,13 @@ fn enforce_strict(
     verification: Option<&PortVerifyReport>,
     precision_passed: bool,
 ) -> anyhow::Result<()> {
+    if let Some(c) = compile_summary.filter(|c| !c.success) {
+        anyhow::bail!("ucc make failed for {}", c.output.display());
+    }
     if !strict {
         return Ok(());
     }
     if let Some(c) = compile_summary {
-        if !c.success {
-            anyhow::bail!("--strict: ucc make failed for {}", c.output.display());
-        }
         if let Some(ref err) = c.post_compile_verification_error {
             anyhow::bail!("--strict: post-compile binary verification failed: {err}");
         }
@@ -1332,9 +1336,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn enforce_strict_fails_on_readback_error() {
-        let cs = CompileSummary {
+    fn compile_summary() -> CompileSummary {
+        CompileSummary {
             command: "ucc make".into(),
             output: PathBuf::from("System/Test.ukx"),
             success: true,
@@ -1345,8 +1348,41 @@ mod tests {
                 overall: CheckStatus::Pass,
                 checks: Vec::new(),
             }),
-            post_compile_verification_error: Some("compiled read-back failed: bad".into()),
-        };
+            post_compile_verification_error: None,
+        }
+    }
+
+    #[test]
+    fn failed_compile_is_an_error_without_strict() {
+        let mut cs = compile_summary();
+        cs.success = false;
+        let err = enforce_strict(false, Some(&cs), None, true).unwrap_err();
+        assert!(err.to_string().contains("ucc make failed"));
+    }
+
+    #[test]
+    fn strict_rejects_failed_compiled_roundtrip() {
+        let mut cs = compile_summary();
+        let report = cs.post_compile_verification.as_mut().unwrap();
+        let stock = report.clone();
+        add_roundtrip_check(
+            report,
+            CheckItem {
+                name: "compiled_roundtrip".into(),
+                status: CheckStatus::Fail,
+                summary: "missing animation".into(),
+                details: serde_json::Value::Null,
+            },
+        );
+        assert_eq!(report.overall, CheckStatus::Fail);
+        assert!(enforce_strict(true, Some(&cs), Some(&stock), true).is_err());
+        assert!(enforce_strict(false, Some(&cs), Some(&stock), true).is_ok());
+    }
+
+    #[test]
+    fn enforce_strict_fails_on_readback_error() {
+        let mut cs = compile_summary();
+        cs.post_compile_verification_error = Some("compiled read-back failed: bad".into());
         let ver = PortVerifyReport {
             subject: "Test".into(),
             stock_reference: "HumanMaleA.MercMaleD".into(),

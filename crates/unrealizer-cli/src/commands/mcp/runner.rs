@@ -203,22 +203,21 @@ pub fn encode_png_content(path: &Path) -> anyhow::Result<Value> {
     }))
 }
 
-fn read_capped<R: Read + Send + 'static>(mut pipe: R) -> std::thread::JoinHandle<Vec<u8>> {
+fn read_capped<R: Read + Send + 'static>(
+    mut pipe: R,
+    reject_overflow: bool,
+) -> std::thread::JoinHandle<anyhow::Result<Vec<u8>>> {
     std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let mut chunk = [0u8; 8192];
-        loop {
-            match pipe.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let room = MAX_PIPE_BYTES.saturating_sub(buf.len());
-                    if room > 0 {
-                        buf.extend_from_slice(&chunk[..n.min(room)]);
-                    }
-                }
-            }
+        pipe.by_ref()
+            .take(MAX_PIPE_BYTES as u64)
+            .read_to_end(&mut buf)?;
+        // Keep draining so a full pipe cannot block the child before it exits.
+        let excess = std::io::copy(&mut pipe, &mut std::io::sink())?;
+        if reject_overflow && excess > 0 {
+            bail!("Output exceeded the 4 MiB limit. Narrow the query with --filter, --class or pagination where available.");
         }
-        buf
+        Ok(buf)
     })
 }
 
@@ -265,8 +264,8 @@ pub fn run_unrealizer(
         .spawn()
         .with_context(|| format!("failed to spawn {}", exe.display()))?;
 
-    let out_handle = child.stdout.take().map(read_capped);
-    let err_handle = child.stderr.take().map(read_capped);
+    let out_handle = child.stdout.take().map(|pipe| read_capped(pipe, true));
+    let err_handle = child.stderr.take().map(|pipe| read_capped(pipe, false));
 
     let timeout = cfg.timeout.min(std::time::Duration::from_secs(86_400));
     let deadline = Instant::now()
@@ -296,8 +295,10 @@ pub fn run_unrealizer(
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
 
-    let stdout_bytes = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-    let stderr_bytes = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stdout = out_handle.and_then(|h| h.join().ok());
+    let stderr = err_handle.and_then(|h| h.join().ok());
+    let stdout_bytes = stdout.context("stdout reader failed")??;
+    let stderr_bytes = stderr.context("stderr reader failed")??;
 
     Ok(RunOutput {
         status_code: status.and_then(|s| s.code()).unwrap_or(-1),
@@ -305,4 +306,25 @@ pub fn run_unrealizer(
         stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         timed_out,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn stdout_limit_accepts_exact_fit_and_rejects_one_extra_byte() {
+        let read = |size| {
+            read_capped(Cursor::new(vec![b'x'; size]), true)
+                .join()
+                .unwrap()
+        };
+        assert_eq!(read(MAX_PIPE_BYTES).unwrap().len(), MAX_PIPE_BYTES);
+        let err = read(MAX_PIPE_BYTES + 1).unwrap_err();
+        let reply = super::super::tools::err_text(err.to_string());
+        assert_eq!(reply["isError"], true);
+        let text = reply["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("4 MiB") && text.contains("--filter"));
+    }
 }

@@ -32,7 +32,7 @@ pub enum PrintAction {
 }
 
 enum Msg {
-    Staged(PathBuf, anyhow::Result<(PathBuf, Vec<AnimationInfo>)>),
+    Staged(Source, anyhow::Result<(PathBuf, Vec<AnimationInfo>)>),
     Preview(anyhow::Result<(ViewMesh, Box<PrintReport>)>),
     Exported(anyhow::Result<PrintReport>),
 }
@@ -140,6 +140,12 @@ impl Drop for PrintPanel {
 }
 
 impl PrintPanel {
+    fn same_source(&self, source: &Source) -> bool {
+        self.source
+            .as_ref()
+            .is_some_and(|s| s.path == source.path && s.asset == source.asset)
+    }
+
     /// Open the window for `path` (and an object inside a package).
     pub fn open_for(&mut self, ctx: &egui::Context, path: &Path, object: Option<String>) {
         self.open = true;
@@ -148,8 +154,7 @@ impl PrintPanel {
             asset: object,
             skins: Vec::new(),
         };
-        if self.source.as_ref().map(|s| (&s.path, &s.asset)) == Some((&source.path, &source.asset))
-        {
+        if self.same_source(&source) {
             return;
         }
         let stem = source
@@ -192,7 +197,7 @@ impl PrintPanel {
                 Ok(r) => r,
                 Err(_) => Err(anyhow::anyhow!("internal print worker panic")),
             };
-            let _ = tx.send(Msg::Staged(source.path.clone(), result));
+            let _ = tx.send(Msg::Staged(source, result));
             ctx.request_repaint();
         });
     }
@@ -301,20 +306,19 @@ impl PrintPanel {
     pub fn ui(&mut self, ctx: &egui::Context) -> Vec<PrintAction> {
         let mut actions = Vec::new();
         while let Ok(msg) = self.rx.try_recv() {
+            if matches!(&msg, Msg::Staged(source, _) if !self.same_source(source)) {
+                continue;
+            }
             self.busy = None;
             match msg {
-                Msg::Staged(path, result) => {
-                    if self.source.as_ref().map(|s| &s.path) != Some(&path) {
-                        continue;
+                Msg::Staged(_, result) => match result {
+                    Ok((g, anims)) => {
+                        self.gltf = Some(g);
+                        self.anims = anims;
                     }
-                    match result {
-                        Ok((g, anims)) => {
-                            self.gltf = Some(g);
-                            self.anims = anims;
-                        }
-                        Err(e) => self.error = Some(format!("{e:#}")),
-                    }
-                }
+                    Err(e) => self.error = Some(format!("{e:#}")),
+                },
+                Msg::Preview(_) if !self.open => continue,
                 Msg::Preview(result) => match result {
                     Ok((mesh, report)) => {
                         self.error = None;
@@ -781,5 +785,54 @@ fn preview_mesh(job: &PrintJob, min_wall: f32) -> ViewMesh {
         skin: None,
         spawns: Vec::new(),
         game: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_stage_cannot_replace_another_object_in_the_same_package() {
+        let source = |asset: &str| Source {
+            path: "Models.ukx".into(),
+            asset: Some(asset.into()),
+            skins: Vec::new(),
+        };
+        let mut panel = PrintPanel::default();
+        panel.source.replace(source("B"));
+        panel.busy = Some("Reading");
+        panel
+            .tx
+            .send(Msg::Staged(source("A"), Ok(("A.gltf".into(), Vec::new()))))
+            .unwrap();
+        let ctx = egui::Context::default();
+        panel.ui(&ctx);
+        assert!(panel.gltf.is_none());
+        assert!(panel.busy.is_some());
+        panel
+            .tx
+            .send(Msg::Staged(source("B"), Ok(("B.gltf".into(), Vec::new()))))
+            .unwrap();
+        panel.ui(&ctx);
+        assert_eq!(panel.gltf.as_deref(), Some(Path::new("B.gltf")));
+        assert!(panel.busy.is_none());
+    }
+
+    #[test]
+    fn closed_panel_discards_late_preview() {
+        let mesh = ViewMesh::from_ir(
+            &unrealizer_core::ir::IrSkeletalMesh::new("preview"),
+            AssetKind::StaticMesh,
+            "",
+            &[],
+        );
+        let mut panel = PrintPanel::default();
+        panel
+            .tx
+            .send(Msg::Preview(Ok((mesh, Box::default()))))
+            .unwrap();
+        assert!(panel.ui(&egui::Context::default()).is_empty());
+        assert!(!panel.previewing);
     }
 }

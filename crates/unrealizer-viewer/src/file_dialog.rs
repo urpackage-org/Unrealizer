@@ -177,6 +177,29 @@ impl InlinePicker {
         }
     }
 
+    /// Open a save-file dialog programmatically on `slot` (if no dialog is in flight).
+    pub fn start_save_file(
+        &mut self,
+        ctx: &egui::Context,
+        slot: u64,
+        title: &str,
+        start_dir: Option<&Path>,
+        default_name: Option<&str>,
+        filters: &[(&str, &[&str])],
+    ) -> bool {
+        if self.pending.is_some() {
+            return false;
+        }
+        let rx = spawn_save_file(ctx.clone(), title, start_dir, default_name, filters);
+        self.pending = Some((slot, rx));
+        true
+    }
+
+    /// Take a finished dialog result for `slot`, if one arrived this frame.
+    pub fn poll_slot(&mut self, ctx: &egui::Context, slot: u64) -> Option<PathBuf> {
+        self.take_ready(slot, ctx.cumulative_frame_nr())
+    }
+
     /// Draw a compact `📂` button that picks a folder and writes it into `target`.
     /// Returns `true` on the frame `target` was updated.
     pub fn pick_folder_button(

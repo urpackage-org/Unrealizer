@@ -264,6 +264,24 @@ fn classify_name(name: &str) -> Option<NameClass> {
     None
 }
 
+/// IK goals, virtual bones and other helpers that borrow a limb's name but
+/// are not the limb: `ik_hand_r`, `LeftFootIK`, `vb_foot_l`, `hand_l_target`.
+fn is_helper_bone(name: &str) -> bool {
+    tokenize(name).iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "ik" | "iktarget"
+                | "ikgoal"
+                | "vb"
+                | "helper"
+                | "target"
+                | "socket"
+                | "weapon"
+                | "corrective"
+        ) || (t.starts_with("ik") && t.len() > 2)
+    })
+}
+
 /// The resolved landmark map of one skeleton.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RigMap {
@@ -283,11 +301,14 @@ impl RigMap {
         let mut landmarks: HashMap<CanonicalBone, usize> = HashMap::new();
         let mut spine_bones = Vec::new();
 
+        // Lower wins: real bones before IK/helper bones, then the shallower one.
+        let rank = |i: usize| (is_helper_bone(&skeleton.bones[i].name), depth[i]);
         let claim = |landmarks: &mut HashMap<CanonicalBone, usize>, c: CanonicalBone, i: usize| {
             // Two bones named "hand": the shallower one is the real joint
             // (UT2004 has both `Bip01 L Clavicle` and a `Bone_L_shoulder` helper).
+            // IK goals such as `ik_hand_r` sit near the root, so they rank last.
             match landmarks.get(&c) {
-                Some(&j) if depth[j] <= depth[i] => {}
+                Some(&j) if rank(j) <= rank(i) => {}
                 _ => {
                     landmarks.insert(c, i);
                 }
@@ -310,6 +331,12 @@ impl RigMap {
 
         // Spine chains have 1-5 bones depending on the rig; keep the first
         // as Spine and the one under the neck as Chest.
+        if spine_bones
+            .iter()
+            .any(|&i| !is_helper_bone(&skeleton.bones[i].name))
+        {
+            spine_bones.retain(|&i| !is_helper_bone(&skeleton.bones[i].name));
+        }
         spine_bones.sort_by_key(|&i| depth[i]);
         if !overrides.values().any(|&o| o == CanonicalBone::Spine) {
             if let Some(&first) = spine_bones.first() {
@@ -481,6 +508,27 @@ mod tests {
         assert_eq!(rig.bone_region(7), BodyRegion::Head);
         assert_eq!(rig.bone_region(0), BodyRegion::Hips);
         assert!(rig.missing_core().is_empty());
+    }
+
+    #[test]
+    fn shallow_ik_bones_do_not_steal_limb_landmarks() {
+        let s = chain(&[
+            ("root", -1),
+            ("ik_hand_r", 0),
+            ("LeftFootIK", 0),
+            ("pelvis", 0),
+            ("thigh_l", 3),
+            ("calf_l", 4),
+            ("foot_l", 5),
+            ("spine_01", 3),
+            ("clavicle_r", 7),
+            ("upperarm_r", 8),
+            ("lowerarm_r", 9),
+            ("hand_r", 10),
+        ]);
+        let rig = RigMap::build(&s, &HashMap::new());
+        assert_eq!(rig.landmarks[&RightHand], 11);
+        assert_eq!(rig.landmarks[&LeftFoot], 6);
     }
 
     #[test]

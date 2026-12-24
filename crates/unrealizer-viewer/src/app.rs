@@ -472,6 +472,27 @@ enum Workspace {
     Script,
 }
 
+/// Action deferred while the text view has unsaved edits.
+enum PendingTextAction {
+    Load(LoadRequest),
+    ClearViewport,
+    OpenRecipe(PathBuf),
+    ApplyMaterial {
+        slot: usize,
+        path: PathBuf,
+        object: Option<PackageEntry>,
+        archive_entry: Option<String>,
+    },
+    BuilderShow {
+        mesh: Box<ViewMesh>,
+        keep_camera: bool,
+    },
+    BuilderShowMany {
+        models: Vec<(ViewMesh, glam::Mat4)>,
+        keep_camera: bool,
+    },
+}
+
 pub struct ViewerApp {
     /// The scene shown in the viewport. Public so embedding tools can drive it.
     pub scene: Scene,
@@ -501,7 +522,8 @@ pub struct ViewerApp {
     original_materials: Vec<ViewMaterial>,
     material_summaries: Vec<Option<String>>,
     editing_material_slot: Option<usize>,
-    model_path: Option<PathBuf>,
+    /// The model stays loaded while the browser selection moves to a texture.
+    model_source: Option<LoadRequest>,
     log: Vec<LogLine>,
     started: Instant,
     workspace: Workspace,
@@ -514,7 +536,11 @@ pub struct ViewerApp {
     aes_key_input: String,
     usmap_path_input: String,
     active_view: ActiveView,
-    pending_load: Option<LoadRequest>,
+    pending_load: Option<PendingTextAction>,
+    /// Show the unsaved-edits quit confirmation dialog.
+    confirm_quit: bool,
+    /// Set once the user explicitly confirmed closing with unsaved edits.
+    allow_close: bool,
     /// A tool picked from a Content Browser right-click menu, applied when
     /// that asset finishes loading.
     open_with: Option<(LoadRequest, OpenWith)>,
@@ -613,7 +639,7 @@ impl ViewerApp {
             original_materials: Vec::new(),
             material_summaries: Vec::new(),
             editing_material_slot: None,
-            model_path: None,
+            model_source: None,
             log: Vec::new(),
             started: Instant::now(),
             workspace: Workspace::Viewer,
@@ -629,6 +655,8 @@ impl ViewerApp {
                 .unwrap_or_default(),
             active_view: ActiveView::Mesh,
             pending_load: None,
+            confirm_quit: false,
+            allow_close: false,
             open_with: None,
             prefs,
             gpu_adapter: cc
@@ -980,20 +1008,123 @@ impl ViewerApp {
         );
     }
 
-    fn has_dirty_text(&self) -> bool {
+    fn is_dirty_text_view(view: &ActiveView) -> bool {
         matches!(
-            &self.active_view,
+            view,
             ActiveView::Text(txt) if txt.path.is_some() && txt.text != txt.saved
         )
     }
 
+    fn has_dirty_text(&self) -> bool {
+        Self::is_dirty_text_view(&self.active_view)
+            || self
+                .map_stash
+                .as_ref()
+                .is_some_and(|(_, view, _)| Self::is_dirty_text_view(view))
+    }
+
+    fn dirty_text_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        if let ActiveView::Text(txt) = &self.active_view {
+            if txt.path.is_some() && txt.text != txt.saved {
+                names.push(txt.name.clone());
+            }
+        }
+        if let Some((_, ActiveView::Text(txt), _)) = &self.map_stash {
+            if txt.path.is_some() && txt.text != txt.saved {
+                names.push(txt.name.clone());
+            }
+        }
+        names
+    }
+
+    fn has_unsaved_edits(&self) -> bool {
+        self.has_dirty_text() || self.script.has_dirty_buffers()
+    }
+
+    fn save_text_view(view: &mut ActiveView) -> Result<Option<PathBuf>, String> {
+        let ActiveView::Text(txt) = view else {
+            return Ok(None);
+        };
+        if txt.text == txt.saved {
+            return Ok(None);
+        }
+        let Some(p) = txt.path.clone() else {
+            return Ok(None);
+        };
+        match write_atomic(&p, txt.text.as_bytes()) {
+            Ok(()) => {
+                txt.saved = txt.text.clone();
+                Ok(Some(p))
+            }
+            Err(e) => Err(format!("Save failed: {e}")),
+        }
+    }
+
+    fn save_dirty_text(&mut self) -> bool {
+        let mut ok = true;
+        match Self::save_text_view(&mut self.active_view) {
+            Ok(Some(p)) => self.log(LogLevel::Ok, format!("Saved {}", p.display())),
+            Ok(None) => {}
+            Err(e) => {
+                self.log(LogLevel::Error, e);
+                ok = false;
+            }
+        }
+        if let Some((_, view, _)) = &mut self.map_stash {
+            match Self::save_text_view(view) {
+                Ok(Some(p)) => self.log(LogLevel::Ok, format!("Saved {}", p.display())),
+                Ok(None) => {}
+                Err(e) => {
+                    self.log(LogLevel::Error, e);
+                    ok = false;
+                }
+            }
+        }
+        ok
+    }
+
+    /// If dirty text is currently stashed behind the Map Builder, bring it
+    /// back into `active_view` so the Save/Discard toolbar prompt is visible.
+    fn reveal_dirty_text_if_stashed(&mut self) {
+        if !Self::is_dirty_text_view(&self.active_view)
+            && self
+                .map_stash
+                .as_ref()
+                .is_some_and(|(_, view, _)| Self::is_dirty_text_view(view))
+        {
+            self.right_tab = RightTab::Details;
+            self.restore_after_map();
+        }
+    }
+
+    fn defer_dirty_text(&mut self, action: PendingTextAction) {
+        self.reveal_dirty_text_if_stashed();
+        self.pending_load = Some(action);
+        self.log(
+            LogLevel::Warn,
+            "Unsaved edits in text view — Save or Discard in the toolbar first".into(),
+        );
+    }
+
+    pub(super) fn clear_viewport(&mut self) {
+        if self.has_dirty_text() {
+            self.defer_dirty_text(PendingTextAction::ClearViewport);
+            return;
+        }
+        self.pending_load = None;
+        self.active_view.stop_audio();
+        self.active_view = ActiveView::Mesh;
+        self.leave_map_view();
+        self.scene.clear();
+        self.selected = None;
+        self.model_source = None;
+        self.reset_material_state_from_scene();
+    }
+
     fn spawn_load(&mut self, ctx: &egui::Context, request: LoadRequest) {
         if self.has_dirty_text() {
-            self.pending_load = Some(request);
-            self.log(
-                LogLevel::Warn,
-                "Unsaved edits in text view — Save or Discard in the toolbar first".into(),
-            );
+            self.defer_dirty_text(PendingTextAction::Load(request));
             return;
         }
         self.pending_load = None;
@@ -1044,10 +1175,6 @@ impl ViewerApp {
                     self.active_view = ActiveView::Mesh;
                     self.workspace = Workspace::Viewer;
                     self.stashed_scene = None;
-                    self.model_path = request
-                        .archive_entry
-                        .is_none()
-                        .then(|| request.path.clone());
                     self.log(
                         LogLevel::Ok,
                         format!(
@@ -1058,7 +1185,7 @@ impl ViewerApp {
                             secs * 1000.0
                         ),
                     );
-                    self.show_single(mesh);
+                    self.show_loaded_model(mesh, &request);
                     if let Some((req, with)) = self.open_with.take() {
                         if req == request {
                             self.apply_open_with(ctx, with);
@@ -1223,6 +1350,13 @@ impl ViewerApp {
     }
 
     pub(super) fn open_recipe_file(&mut self, path: &Path) -> Result<String, String> {
+        if self.has_dirty_text() {
+            self.defer_dirty_text(PendingTextAction::OpenRecipe(path.to_path_buf()));
+            return Err(
+                "Unsaved edits in text view — Save or Discard in the toolbar first".to_string(),
+            );
+        }
+        self.pending_load = None;
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) => {
@@ -2133,9 +2267,12 @@ impl ViewerApp {
     }
 
     fn open_print(&mut self, ctx: &egui::Context) {
-        if let Some(sel) = self.selected.clone() {
-            self.print
-                .open_for(ctx, &sel.path, sel.object.map(|o| o.name));
+        if let Some(model) = &self.model_source {
+            self.print.open_for(
+                ctx,
+                &model.path,
+                model.object.as_ref().map(|o| o.name.clone()),
+            );
         }
     }
 
@@ -2299,7 +2436,9 @@ impl ViewerApp {
                                 object: obj.clone(),
                                 archive_entry: None,
                             };
-                            if self.selected.as_ref() == Some(&req)
+                            if self.model_source.as_ref() == Some(&req)
+                                && self.selected.as_ref() == Some(&req)
+                                && !self.map_shown
                                 && self.loading.is_none()
                                 && matches!(self.active_view, ActiveView::Mesh)
                             {
@@ -2331,9 +2470,18 @@ impl ViewerApp {
                             object,
                             archive_entry,
                         } => {
-                            self.show_viewport();
-                            self.material_picker
-                                .assign(&ctx, slot, path, object, archive_entry);
+                            if self.has_dirty_text() {
+                                self.defer_dirty_text(PendingTextAction::ApplyMaterial {
+                                    slot,
+                                    path,
+                                    object,
+                                    archive_entry,
+                                });
+                            } else {
+                                self.show_viewport();
+                                self.material_picker
+                                    .assign(&ctx, slot, path, object, archive_entry);
+                            }
                         }
                         TreeEvent::OpenInScript(path) => {
                             self.workspace = Workspace::Script;
@@ -2590,21 +2738,32 @@ impl ViewerApp {
         for event in events {
             match event {
                 BuilderEvent::Show { mesh, keep_camera } => {
-                    self.show_viewport();
-                    self.show_single_with_camera(*mesh, keep_camera);
+                    if self.has_dirty_text() {
+                        self.defer_dirty_text(PendingTextAction::BuilderShow { mesh, keep_camera });
+                    } else {
+                        self.show_builder_viewport();
+                        self.show_single_with_camera(*mesh, keep_camera);
+                    }
                 }
                 BuilderEvent::ShowMany {
                     models,
                     keep_camera,
                 } => {
-                    self.show_viewport();
-                    self.leave_map_view();
-                    self.viewport.keep_camera = keep_camera;
-                    self.scene.clear();
-                    for (mesh, transform) in models {
-                        self.scene.add(mesh, transform);
+                    if self.has_dirty_text() {
+                        self.defer_dirty_text(PendingTextAction::BuilderShowMany {
+                            models,
+                            keep_camera,
+                        });
+                    } else {
+                        self.show_builder_viewport();
+                        self.leave_map_view();
+                        self.viewport.keep_camera = keep_camera;
+                        self.scene.clear();
+                        for (mesh, transform) in models {
+                            self.scene.add(mesh, transform);
+                        }
+                        self.reset_material_state_from_scene();
                     }
-                    self.reset_material_state_from_scene();
                 }
                 BuilderEvent::Info(text) => self.log(LogLevel::Ok, text),
                 BuilderEvent::OpenFile(path) => {
@@ -2624,7 +2783,8 @@ impl ViewerApp {
     }
 
     /// Show one asset; the camera frames it.
-    fn show_single(&mut self, mesh: ViewMesh) {
+    fn show_loaded_model(&mut self, mesh: ViewMesh, request: &LoadRequest) {
+        self.model_source = request.archive_entry.is_none().then(|| request.clone());
         self.show_single_with_camera(mesh, false);
     }
 
@@ -2704,8 +2864,16 @@ impl ViewerApp {
         }
     }
 
-    /// A builder drew something in the viewport: bring it forward if a
-    /// texture, sound or text view was covering it.
+    fn show_builder_viewport(&mut self) {
+        self.model_source = self
+            .selected
+            .as_ref()
+            .filter(|s| loaders::is_recipe_file(&s.path))
+            .cloned();
+        self.show_viewport();
+    }
+
+    /// Bring the viewport forward if a texture, sound or text view covered it.
     fn show_viewport(&mut self) {
         self.active_view.stop_audio();
         self.active_view = ActiveView::Mesh;
@@ -3199,10 +3367,10 @@ impl ViewerApp {
 
                 let ctx = ui.ctx().clone();
                 let picker_model_path = self
-                    .model_path
-                    .as_deref()
-                    .or_else(|| self.selected.as_ref().map(|s| s.path.as_path()))
-                    .map(Path::to_path_buf);
+                    .model_source
+                    .as_ref()
+                    .or(self.selected.as_ref())
+                    .map(|s| s.path.clone());
 
                 for (i, mat) in materials.iter().enumerate() {
                     let is_overridden = self
@@ -4144,9 +4312,83 @@ fn draw_home_screen(
     action
 }
 
+impl ViewerApp {
+    fn quit_confirm_window(&mut self, ctx: &egui::Context) {
+        if !self.confirm_quit {
+            return;
+        }
+        if !self.has_unsaved_edits() {
+            self.confirm_quit = false;
+            return;
+        }
+        let mut items = self.dirty_text_names();
+        items.extend(self.script.dirty_buffer_names());
+        enum QuitAction {
+            SaveAndQuit,
+            DiscardAndQuit,
+            Cancel,
+        }
+        let mut action = None;
+        egui::Window::new("Unsaved changes")
+            .collapsible(false)
+            .resizable(false)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
+            .show(ctx, |ui| {
+                ui.label("You have unsaved edits:");
+                for name in &items {
+                    ui.label(RichText::new(format!("• {name}")).color(theme::warn()));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Save & Quit").clicked() {
+                        action = Some(QuitAction::SaveAndQuit);
+                    }
+                    if ui.button("Discard & Quit").clicked() {
+                        action = Some(QuitAction::DiscardAndQuit);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        action = Some(QuitAction::Cancel);
+                    }
+                });
+            });
+        match action {
+            Some(QuitAction::SaveAndQuit) => {
+                let text_ok = self.save_dirty_text();
+                let script_ok = self.script.save_all_dirty();
+                if text_ok && script_ok {
+                    self.confirm_quit = false;
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            Some(QuitAction::DiscardAndQuit) => {
+                self.confirm_quit = false;
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Some(QuitAction::Cancel) => {
+                self.confirm_quit = false;
+            }
+            None => {}
+        }
+    }
+}
+
 impl eframe::App for ViewerApp {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_bridge(ctx, frame);
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.allow_close
+            && self.has_unsaved_edits()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
+            self.confirm_quit = true;
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -4174,6 +4416,7 @@ impl eframe::App for ViewerApp {
             && !self.print.open
             && !self.palette.open
             && !self.material_picker.open
+            && !self.confirm_quit
             && self.workspace == Workspace::Viewer;
         if esc {
             match &self.active_view {
@@ -4227,6 +4470,7 @@ impl eframe::App for ViewerApp {
         self.palette_window(&ctx);
         self.report_window(&ctx);
         self.ai_setup_window(&ctx);
+        self.quit_confirm_window(&ctx);
         if self.workspace == Workspace::Script {
             egui::CentralPanel::no_frame().show(ui, |ui| self.script.ui(ui));
             return;
@@ -4303,7 +4547,7 @@ impl eframe::App for ViewerApp {
                             }
                             if ui
                                 .add_enabled(
-                                    self.selected.is_some(),
+                                    self.model_source.is_some() && !self.map_shown,
                                     egui::Button::new("⬇ 3D Print"),
                                 )
                                 .on_hover_text("Make a printable STL / 3MF / OBJ of this asset")
@@ -4378,14 +4622,61 @@ impl eframe::App for ViewerApp {
         }
         if let Some(slot) = apply_to_slot {
             if let Some(req) = self.selected.clone() {
-                self.show_viewport();
-                self.material_picker
-                    .assign(&ctx, slot, req.path, req.object, req.archive_entry);
+                if self.has_dirty_text() {
+                    self.defer_dirty_text(PendingTextAction::ApplyMaterial {
+                        slot,
+                        path: req.path,
+                        object: req.object,
+                        archive_entry: req.archive_entry,
+                    });
+                } else {
+                    self.show_viewport();
+                    self.material_picker.assign(
+                        &ctx,
+                        slot,
+                        req.path,
+                        req.object,
+                        req.archive_entry,
+                    );
+                }
             }
         }
         if proceed_pending {
-            if let Some(req) = self.pending_load.take() {
-                self.spawn_load(&ctx, req);
+            if let Some(pending) = self.pending_load.take() {
+                match pending {
+                    PendingTextAction::Load(req) => self.spawn_load(&ctx, req),
+                    PendingTextAction::ClearViewport => self.clear_viewport(),
+                    PendingTextAction::OpenRecipe(path) => {
+                        let _ = self.open_recipe_file(&path);
+                    }
+                    PendingTextAction::ApplyMaterial {
+                        slot,
+                        path,
+                        object,
+                        archive_entry,
+                    } => {
+                        self.show_viewport();
+                        self.material_picker
+                            .assign(&ctx, slot, path, object, archive_entry);
+                    }
+                    PendingTextAction::BuilderShow { mesh, keep_camera } => {
+                        self.show_builder_viewport();
+                        self.show_single_with_camera(*mesh, keep_camera);
+                    }
+                    PendingTextAction::BuilderShowMany {
+                        models,
+                        keep_camera,
+                    } => {
+                        self.show_builder_viewport();
+                        self.leave_map_view();
+                        self.viewport.keep_camera = keep_camera;
+                        self.scene.clear();
+                        for (mesh, transform) in models {
+                            self.scene.add(mesh, transform);
+                        }
+                        self.reset_material_state_from_scene();
+                    }
+                }
             }
         }
         if back_to_model {
@@ -4813,7 +5104,7 @@ fn draw_text_view(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
     txt: &mut ViewText,
-    pending_load: &mut Option<LoadRequest>,
+    pending_load: &mut Option<PendingTextAction>,
     logs: &mut Vec<ViewLog>,
     open_in_script: &mut Option<PathBuf>,
     open_recipe: &mut Option<PathBuf>,
@@ -4851,15 +5142,39 @@ fn draw_text_view(
                 }
             }
             if let Some(next) = pending_load {
+                let (prompt, save_lbl, discard_lbl) = match next {
+                    PendingTextAction::Load(req) => (
+                        format!("Open {}?", file_name(&req.path)),
+                        "Save & Open",
+                        "Discard & Open",
+                    ),
+                    PendingTextAction::ClearViewport => {
+                        ("Clear viewport?".into(), "Save & Clear", "Discard & Clear")
+                    }
+                    PendingTextAction::OpenRecipe(path) => (
+                        format!("Open {} in Builder?", file_name(path)),
+                        "Save & Open",
+                        "Discard & Open",
+                    ),
+                    PendingTextAction::ApplyMaterial { .. } => (
+                        "Apply material to viewport?".into(),
+                        "Save & Apply",
+                        "Discard & Apply",
+                    ),
+                    PendingTextAction::BuilderShow { .. }
+                    | PendingTextAction::BuilderShowMany { .. } => (
+                        "Show builder preview?".into(),
+                        "Save & Show",
+                        "Discard & Show",
+                    ),
+                };
                 ui.separator();
-                ui.label(
-                    RichText::new(format!("Open {}?", file_name(&next.path))).color(theme::warn()),
-                );
-                if ui.button("Save & Open").clicked() {
+                ui.label(RichText::new(prompt).color(theme::warn()));
+                if ui.button(save_lbl).clicked() {
                     do_save = true;
                     proceed_pending = true;
                 }
-                if ui.button("Discard & Open").clicked() {
+                if ui.button(discard_lbl).clicked() {
                     txt.saved = txt.text.clone();
                     proceed_pending = true;
                 }

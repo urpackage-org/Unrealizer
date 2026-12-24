@@ -819,11 +819,12 @@ fn read_array_body(
 ) -> Result<Prop> {
     let n = count(r)?;
     let mut inner = inner.clone();
-    if tagged
-        && matches!(inner, PropType::Simple(ref t) if t == "StructProperty")
-        && ctx.ue4 >= VER_UE4_INNER_ARRAY_TAG_INFO
-        && ctx.ue5 < VER_UE5_PROPERTY_TAG_COMPLETE_TYPE_NAME
-    {
+    let struct_array = tagged && matches!(&inner, PropType::Simple(t) if t == "StructProperty");
+    if struct_array && ctx.ue4 < VER_UE4_INNER_ARRAY_TAG_INFO {
+        // Older arrays omit the struct name. Each reflected element still
+        // has its own None-terminated property list.
+        inner = PropType::Struct(String::new());
+    } else if struct_array && ctx.ue5 < VER_UE5_PROPERTY_TAG_COMPLETE_TYPE_NAME {
         // Inner tag naming the element struct.
         ctx.name(r)?;
         ctx.name(r)?;
@@ -1235,6 +1236,9 @@ mod tests {
                 if ue4 >= VER_UE4_PROPERTY_GUID_IN_PROPERTY_TAG {
                     arr_payload.write_u8(0); // HasPropertyGuid
                 }
+            }
+            if ue4 >= 482 {
+                // UE4.9 has tagged elements but no inner tag naming the struct.
                 // Struct element: Count=42, None
                 write_fname(&mut arr_payload, 4);
                 write_fname(&mut arr_payload, 5);
@@ -1300,7 +1304,7 @@ mod tests {
             assert_eq!(r.remaining(), 0, "unconsumed tail for ue4={ue4}");
             let s = props.get("MyPair").and_then(Prop::as_struct).unwrap();
             assert_eq!(s.get("Count").and_then(Prop::as_i64), Some(7));
-            if ue4 >= 500 {
+            if ue4 >= 482 {
                 let elem = props
                     .get("Items")
                     .and_then(|p| p.as_array().first())

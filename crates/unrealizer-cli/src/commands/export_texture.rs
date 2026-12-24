@@ -189,7 +189,10 @@ pub fn run(
             } else if package.header.generation == EngineGeneration::Ue3
                 && matches!(
                     class.as_str(),
-                    "Material" | "MaterialInstanceConstant" | "MaterialInstance"
+                    "Material"
+                        | "MaterialInstanceConstant"
+                        | "MaterialInstanceTimeVarying"
+                        | "MaterialInstance"
                 )
             {
                 let dirs = unrealizer_core::convert::map::default_search_dirs(package_path, &[]);

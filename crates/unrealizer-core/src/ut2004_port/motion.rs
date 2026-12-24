@@ -1613,7 +1613,7 @@ pub fn limb_sweep(rig: &Rig<'_>, seq: &IrAnimSequence) -> Option<f32> {
         .zip(&hi)
         .map(|(l, h)| (0..3).map(|a| (h[a] - l[a]).powi(2)).sum::<f32>().sqrt())
         .sum();
-    (reach > 1e-3).then(|| total / reach)
+    (reach > 1e-3).then_some(total / reach)
 }
 
 /// Standing clips judged by where the whole stance faces (idles, crouch,
@@ -2052,7 +2052,7 @@ pub fn detect_footstep_notifies(rig: &Rig<'_>, seq: &IrAnimSequence) -> Vec<IrAn
 }
 
 /// Measure planted-foot horizontal travel speed (UU/s) over a cyclic locomotion
-/// sequence and optionally rescale `seq.rate` and `tr.times` so planted feet
+/// sequence and retime keys and notifies together so planted feet
 /// match UT2004's pawn movement speed (`440 UU/s` run, `176 UU/s` walk/crouch)
 /// without sliding. Returns `(measured_speed_uu_s, applied_rate_scale)`.
 pub fn match_locomotion_gait_rate(
@@ -2061,7 +2061,7 @@ pub fn match_locomotion_gait_rate(
     target_speed_uu_s: f32,
 ) -> Option<(f32, f32)> {
     let frames = seq.num_frames.max(0) as usize;
-    if frames < 4 || target_speed_uu_s <= 1.0 {
+    if frames < 4 || target_speed_uu_s <= 1.0 || !seq.rate.is_finite() || seq.rate <= 0.0 {
         return None;
     }
     let (Some(lf), Some(rf)) = (find_joint(rig, "lfoot"), find_joint(rig, "rfoot")) else {
@@ -2115,12 +2115,9 @@ pub fn match_locomotion_gait_rate(
     if (factor - 1.0).abs() < 0.05 {
         return Some((measured, 1.0));
     }
-    seq.rate = (seq.rate * factor).max(1.0);
-    for tr in &mut seq.tracks {
-        for t in &mut tr.times {
-            *t /= factor;
-        }
-    }
+    // Apply the actual rate change (including the 1 fps floor) to events too.
+    let factor = factor.max(1.0 / seq.rate);
+    retime_sequence(seq, factor);
     Some((measured, factor))
 }
 
@@ -3014,7 +3011,11 @@ mod tests {
         assert!(notifies.iter().any(|n| n.function == "PlayFootStepLeft"));
         assert!(notifies.iter().any(|n| n.function == "PlayFootStepRight"));
 
+        let step_frame = notifies[1].time * seq.rate;
+        assert!(step_frame > 0.0);
+        seq.notifies = notifies;
         let (measured, factor) = match_locomotion_gait_rate(&rig, &mut seq, 440.0).unwrap();
+        assert!((seq.notifies[1].time * seq.rate - step_frame).abs() < 1e-4);
         assert!(measured > 10.0);
         assert!(factor > 1.0);
     }

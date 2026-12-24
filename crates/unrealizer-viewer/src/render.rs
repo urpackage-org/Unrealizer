@@ -591,12 +591,12 @@ pub struct ViewportRenderer {
     bones: Option<(wgpu::Buffer, u32)>,
     /// The bone lines are out of date; rebuilt only when shown.
     bones_stale: bool,
-    scene_revision: Option<u64>,
+    scene_revision: Option<(u64, u64)>,
     pose_revision: Option<u64>,
     /// Scene and pose revisions the ambient occlusion maps were drawn for.
     /// AO directions are fixed in world space, so the maps only change with
     /// the geometry.
-    ao_revision: Option<(u64, u64)>,
+    ao_revision: Option<(u64, u64, u64)>,
     /// Photo mode's floor cast shadow pass, made on first use.
     floor_shadow: Option<crate::floor_shadow::FloorShadowPass>,
     targets: Option<Targets>,
@@ -649,7 +649,7 @@ impl TextureCache {
 /// Everything a live viewport frame depends on.
 #[derive(Clone, PartialEq)]
 struct FrameKey {
-    scene: (u64, u64),
+    scene: (u64, u64, u64),
     camera: OrbitCamera,
     options: RenderOptions,
     size: [u32; 2],
@@ -1146,14 +1146,15 @@ impl ViewportRenderer {
     }
 
     fn sync_scene(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene) {
-        if self.scene_revision == Some(scene.revision()) {
+        let revision = (scene.id(), scene.revision());
+        if self.scene_revision == Some(revision) {
             if self.pose_revision != Some(scene.pose_revision()) {
                 self.pose_revision = Some(scene.pose_revision());
                 self.update_poses(queue, scene);
             }
             return;
         }
-        self.scene_revision = Some(scene.revision());
+        self.scene_revision = Some(revision);
         self.pose_revision = Some(scene.pose_revision());
         let mut textures = std::mem::take(&mut self.textures);
         // Buffers of the models drawn so far, for reuse by any model that
@@ -1585,7 +1586,7 @@ impl ViewportRenderer {
         // egui repaints on every mouse move over any panel; only draw the 3D
         // view again when something it shows has changed.
         let key = FrameKey {
-            scene: (scene.revision(), scene.pose_revision()),
+            scene: (scene.id(), scene.revision(), scene.pose_revision()),
             camera: *camera,
             options: *options,
             size,
@@ -2126,7 +2127,7 @@ impl ViewportRenderer {
 
         // The AO maps only depend on the geometry (and its bounds), so they
         // are kept while the scene and pose stay the same.
-        let ao_revision = (scene.revision(), scene.pose_revision());
+        let ao_revision = (scene.id(), scene.revision(), scene.pose_revision());
         let ao_passes = if self.ao_revision == Some(ao_revision) {
             0
         } else {
@@ -2538,11 +2539,13 @@ fn upload_image(
     srgb: bool,
 ) -> wgpu::TextureView {
     let mips = take_mips(image);
+    let mips = fitting_mips(&mips, device.limits().max_texture_dimension_2d);
+    let (width, height, _) = mips[0];
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(&image.name),
         size: wgpu::Extent3d {
-            width: image.width.max(1),
-            height: image.height.max(1),
+            width,
+            height,
             depth_or_array_layers: 1,
         },
         mip_level_count: mips.len() as u32,
@@ -2580,18 +2583,24 @@ fn upload_image(
     texture.create_view(&Default::default())
 }
 
-pub(crate) type MipChain = Vec<(u32, u32, Arc<[u8]>)>;
+type Mip = (u32, u32, Arc<[u8]>);
+pub(crate) type MipChain = Vec<Mip>;
+
+/// Use the largest supported mip as level zero. Every chain ends at 1×1.
+fn fitting_mips(chain: &[Mip], limit: u32) -> &[Mip] {
+    let first = chain.partition_point(|&(w, h, _)| w > limit || h > limit);
+    &chain[first..]
+}
 
 pub(crate) fn mip_chain(image: &ViewImage) -> MipChain {
     use rayon::prelude::*;
     let (mut w, mut h) = (image.width.max(1), image.height.max(1));
-    let expected = (w * h * 4) as usize;
-    let base: Arc<[u8]> = if image.pixels.len() == expected {
-        image.pixels.clone().into()
-    } else {
-        // Malformed decode: show magenta instead of crashing the upload.
-        [255u8, 0, 255, 255].repeat(expected / 4).into()
-    };
+    let expected = w.checked_mul(h).and_then(|n| n.checked_mul(4));
+    if expected.map(|n| n as usize) != Some(image.pixels.len()) {
+        // Don't allocate a full-size placeholder for malformed dimensions.
+        return vec![(1, 1, Arc::from([255, 0, 255, 255]))];
+    }
+    let base: Arc<[u8]> = image.pixels.clone().into();
     let mut chain = vec![(w, h, base)];
     while w > 1 || h > 1 {
         let (pw, ph, prev) = chain.last().cloned().unwrap();
@@ -3088,6 +3097,21 @@ mod tests {
             "a prepared chain is handed out once"
         );
         assert_eq!(first[2].2[..], again[2].2[..]);
+    }
+
+    #[test]
+    fn upload_uses_the_largest_mip_that_fits_both_dimensions() {
+        for (width, height) in [(17, 5), (5, 17)] {
+            let chain = mip_chain(&ViewImage {
+                name: "oversized".into(),
+                width,
+                height,
+                pixels: vec![90; (width * height * 4) as usize],
+            });
+            assert_eq!(fitting_mips(&chain, 17), &chain[..]);
+            assert_eq!(fitting_mips(&chain, 4), &chain[2..]);
+            assert_eq!(fitting_mips(&chain, 1).len(), 1);
+        }
     }
 
     #[test]

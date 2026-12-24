@@ -54,15 +54,23 @@ pub fn run(
         .with_context(|| format!("failed to create {}", output.display()))?;
 
     let safe_name = unrealizer_core::export::gltf::sanitize_file_stem(&project.name, "Map");
+    let project_file = output.join(format!("{safe_name}.map.json"));
+    if starter.is_some() && project_file.exists() {
+        let old = std::fs::read(&project_file)?;
+        if old != project.to_json().as_bytes() {
+            bail!(
+                "{} has changes; build it with `build-map {}`, or choose another output folder",
+                project_file.display(),
+                project_file.display()
+            );
+        }
+    }
     let mut cache = PieceCache::default();
     let t3d_out = t3d::write(&project, &mut cache);
     let t3d_name = format!("{safe_name}.t3d");
     std::fs::write(output.join(&t3d_name), &t3d_out.text)?;
     if starter.is_some() {
-        std::fs::write(
-            output.join(format!("{safe_name}.map.json")),
-            project.to_json(),
-        )?;
+        unrealizer_core::files::write_atomic(&project_file, project.to_json().as_bytes())?;
     }
     let gltf_dir = output.join("gltf");
     // Both writers load the same pieces, so the T3D warnings cover the glTF's.
@@ -126,5 +134,19 @@ mod tests {
         }
         assert!(!root.join("pwn.t3d").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn starter_keeps_an_edited_project_file() {
+        let out = std::env::temp_dir().join(format!("unrealizer-starter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        let build = || run(None, Some("DM-Mine"), None, &out, true);
+        build().unwrap();
+        build().expect("the same starter again is fine");
+        let file = out.join("DM-Mine.map.json");
+        std::fs::write(&file, "{\"edited\": true}").unwrap();
+        assert!(build().is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"{\"edited\": true}");
+        let _ = std::fs::remove_dir_all(&out);
     }
 }

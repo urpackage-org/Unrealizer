@@ -223,6 +223,14 @@ struct LandmarkXform {
 }
 
 impl LandmarkXform {
+    fn normal(&self, aligned: V3) -> V3 {
+        let n = mul(&self.rot, aligned);
+        add(
+            n,
+            scale(self.axis, dot(n, self.axis) * (self.stretch.recip() - 1.0)),
+        )
+    }
+
     fn apply(&self, aligned: V3) -> V3 {
         let rel = mul(&self.rot, sub(aligned, self.source));
         let along = dot(rel, self.axis);
@@ -370,7 +378,7 @@ impl Retargeter {
                 continue;
             };
             pos = add(pos, scale(x.apply(aligned), inf.weight));
-            nrm = add(nrm, scale(mul(&x.rot, aligned_n), inf.weight));
+            nrm = add(nrm, scale(x.normal(aligned_n), inf.weight));
             total += inf.weight;
         }
         let (pos, nrm) = if total > 1e-6 {
@@ -378,7 +386,7 @@ impl Retargeter {
         } else {
             // Unskinned vertex: follow the pelvis.
             match self.xforms.get(&CanonicalBone::Pelvis) {
-                Some(x) => (x.apply(aligned), mul(&x.rot, aligned_n)),
+                Some(x) => (x.apply(aligned), x.normal(aligned_n)),
                 None => (aligned, aligned_n),
             }
         };
@@ -518,6 +526,22 @@ pub(crate) mod tests {
             "{:?} vs {want:?}",
             out.position
         );
+    }
+
+    #[test]
+    fn stretched_arm_normal_stays_perpendicular() {
+        let src = figure([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 100.0, 0.0);
+        let mut tgt = src.clone();
+        tgt.bones[7].bind_translation[0] *= 2.0;
+        let r = Retargeter::new(&posed(&src), &posed(&tgt)).unwrap();
+        let [a, b, c] = [[20.0, 0.0, 70.0], [21.0, -1.0, 70.0], [20.0, 0.0, 71.0]].map(|p| {
+            let mut v = vert_on(6, p);
+            v.normal = normalize([1.0, 1.0, 0.0]).unwrap();
+            r.retarget_vertex(&v)
+        });
+        for other in [b, c] {
+            assert!(dot(a.normal, sub(other.position, a.position)).abs() < 1e-5);
+        }
     }
 
     #[test]

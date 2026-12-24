@@ -142,6 +142,47 @@ pub struct WeaponRecipe {
 }
 
 impl WeaponRecipe {
+    /// Keep relative packages and skins pointing at the same files after export.
+    fn for_export(&self, input: &Path, dir: &Path) -> Result<Self> {
+        let from = std::path::absolute(input)?
+            .parent()
+            .unwrap_or(Path::new("."))
+            .canonicalize()?;
+        let to = std::path::absolute(dir)?;
+        // The output may be new, or nested below a symlink.
+        let mut up = PathBuf::new();
+        let mut prefix = from.clone(); // Different drives need an absolute path.
+        for ancestor in to.ancestors() {
+            let Ok(existing) = ancestor.canonicalize() else {
+                up.push("..");
+                continue;
+            };
+            for parent in existing.ancestors() {
+                if let Ok(rest) = from.strip_prefix(parent) {
+                    prefix = up.join(rest);
+                    break;
+                }
+                up.push("..");
+            }
+            break;
+        }
+        let mut recipe = self.clone();
+        let rebase = |path: &mut PathBuf| {
+            if !path.has_root() && crate::recipe_file::split_game_path(path).is_none() {
+                *path = prefix.join(&*path);
+            }
+        };
+        for src in recipe.sources.values_mut() {
+            rebase(&mut src.package);
+            src.skins.iter_mut().for_each(rebase);
+        }
+        for src in recipe.projectiles.values_mut() {
+            rebase(&mut src.package);
+            src.skins.iter_mut().for_each(rebase);
+        }
+        Ok(recipe)
+    }
+
     /// Part -> source id (absent = removed).
     pub fn assignment(&self) -> BTreeMap<WeaponPart, String> {
         let mut out: BTreeMap<WeaponPart, String> = WeaponPart::ALL
@@ -461,6 +502,8 @@ pub fn mix_weapon(
     character.skeleton = base_ch.skeleton.clone();
     character.animations = base_ch.animations.clone();
     character.mesh.name = recipe.name.clone();
+    character.mesh.meters_per_uu = base_mesh.meters_per_uu;
+    character.mesh.legacy_placement = base_mesh.legacy_placement;
     character.mesh.morph_sequences = base_mesh.morph_sequences.clone();
     character.mesh.morph_targets = base_mesh
         .morph_targets
@@ -722,6 +765,8 @@ pub fn mix_weapon(
         },
         barrel_pivot,
     );
+    // The assignment and nudge tables already hold the last pick for each part.
+    let mut emitted_parts = BTreeSet::new();
     for pick in &recipe.parts {
         if pick.source == recipe.base {
             continue;
@@ -731,8 +776,7 @@ pub fn mix_weapon(
         let rot = basis_change(&an.frame.axes(), &base_axes);
         let src_slots = slot_maps.entry(pick.source.clone()).or_default();
         for &part in &pick.parts {
-            // A later pick of the same part wins.
-            if assignment.get(&part) != Some(&pick.source) {
+            if assignment.get(&part) != Some(&pick.source) || !emitted_parts.insert(part) {
                 continue;
             }
             if an.part_triangles.get(&part).copied().unwrap_or(0) == 0 {
@@ -851,7 +895,9 @@ pub fn mix_weapon(
 
     // Sockets: the base's, minus its muzzle when the barrel changed, plus a
     // muzzle and a mount per part.
-    let barrel_moved = assignment.get(&WeaponPart::Barrel) != Some(&recipe.base);
+    let barrel_moved = assignment.get(&WeaponPart::Barrel) != Some(&recipe.base)
+        || !barrel_nudge.is_identity()
+        || muzzle != base_an.muzzle;
     out.character.mesh.sockets = base_mesh
         .sockets
         .iter()
@@ -880,27 +926,35 @@ pub fn mix_weapon(
             carrier(base_ch, base_an, part),
         ));
     }
-    let globals = bone_globals(base_ch);
-    let [forward, up, _] = base_axes;
-    // Unreal socket axes: X forward, Y right (up x forward), Z up.
-    let world = transpose(&[forward, cross(up, forward), up]);
+    let globals = base_ch.skeleton.global_bind_matrices();
     let mut weapon_sockets = Vec::new();
     for (name, part, position, carrier) in sockets {
         let bone = match carrier {
             Carrier::Bone(b) => b,
             Carrier::Vertices(_) => 0,
         };
-        let (brot, bpos) = globals
+        let nudge = pick_nudge.get(&part).copied().unwrap_or_default();
+        let forward = nudge.apply_normal(base_axes[0]);
+        let up = nudge.apply_normal(base_axes[1]);
+        let bind = globals
             .get(bone as usize)
             .copied()
-            .unwrap_or((math::M3_IDENTITY, [0.0; 3]));
-        let inv = transpose(&brot);
-        out.character.mesh.sockets.push(IrSocket {
-            name: name.clone(),
-            bone,
-            translation: mul(&inv, sub(position, bpos)),
-            rotation: quat_from_m3(&math::m3_mul(&inv, &world)),
-        });
+            .unwrap_or(crate::ir::math::IDENTITY);
+        let m = crate::ir::math::mat4_inverse(bind);
+        let inv = [[m[0], m[4], m[8]], [m[1], m[5], m[9]], [m[2], m[6], m[10]]];
+        // Remove scale and shear from the local socket axes.
+        let x = math::normalize(mul(&inv, forward)).unwrap_or(forward);
+        let y = math::normalize(cross(mul(&inv, up), x)).unwrap_or(cross(up, forward));
+        // A muzzle the weapon already has in the right place stays as shipped.
+        let mut shipped = out.character.mesh.sockets.iter();
+        if !shipped.any(|s| s.name.eq_ignore_ascii_case(&name)) {
+            out.character.mesh.sockets.push(IrSocket {
+                name: name.clone(),
+                bone,
+                translation: math::add(mul(&inv, position), [m[12], m[13], m[14]]),
+                rotation: quat_from_m3(&transpose(&[x, y, cross(x, y)])),
+            });
+        }
         weapon_sockets.push(WeaponSocket {
             name,
             part,
@@ -1142,6 +1196,12 @@ fn resolve_weapon_slot(
             .push(src.materials.get(src_slot).cloned().flatten());
         out.textures
             .push(src.textures.get(src_slot).cloned().flatten());
+        out.normal_textures
+            .push(src.normal_textures.get(src_slot).cloned().flatten());
+        out.emissive_textures
+            .push(src.emissive_textures.get(src_slot).cloned().flatten());
+        out.reflections
+            .push(src.reflections.get(src_slot).cloned().flatten());
         new
     })
 }
@@ -1171,7 +1231,11 @@ fn append_clipped_triangles(
 
     for (t, &part) in an.triangle_parts.iter().enumerate() {
         let is_boned = an.bone_hint.get(t).copied().flatten().is_some();
-        if is_boned || !has_clip {
+        // A bone hint disables the geometric cut for that end of the body.
+        let uncut_end = parts_to_emit.contains(&WeaponPart::Body)
+            && ((part == WeaponPart::Barrel && clip_max_t.is_none())
+                || (part == WeaponPart::Stock && clip_min_t.is_none()));
+        if is_boned || !has_clip || uncut_end {
             if !parts_to_emit.contains(&part) {
                 continue;
             }
@@ -1293,10 +1357,13 @@ fn fire_modes(
             overrides: BTreeMap::new(),
         })
         .collect();
-    for pick in &recipe.fire_modes {
+    for mut pick in recipe.fire_modes.iter().cloned() {
+        if pick.mode.eq_ignore_ascii_case("primary") || pick.mode.eq_ignore_ascii_case("alt") {
+            pick.mode.make_ascii_lowercase();
+        }
         match picks.iter_mut().find(|p| p.mode == pick.mode) {
-            Some(slot) => *slot = pick.clone(),
-            None => picks.push(pick.clone()),
+            Some(slot) => *slot = pick,
+            None => picks.push(pick),
         }
     }
     for pick in &picks {
@@ -1340,6 +1407,18 @@ fn fire_modes(
                 );
             }
         }
+        if let Some(class) = shipped.and_then(|m| m.unreadable.as_ref()) {
+            if pick.projectile.is_none() {
+                out.report.note(
+                    FidelitySeverity::Warning,
+                    "fire mode",
+                    format!(
+                        "{} fire class {class} could not be read; its projectile and numbers are unknown",
+                        pick.mode
+                    ),
+                );
+            }
+        }
         properties.extend(pick.overrides.clone());
         mode.properties = properties;
         modes.push(mode);
@@ -1357,15 +1436,54 @@ pub fn write_weapon_folder(
     weapon: &MixedWeapon,
     projectiles: &HashMap<String, LoadedProjectile>,
 ) -> Result<Vec<PathBuf>> {
-    let files = weapon_payloads(recipe, weapon, projectiles)?;
+    write_weapon_folder_checked(dir, recipe, weapon, projectiles, None)
+}
+
+/// Refuse to overwrite the source recipe, including through a linked directory.
+pub fn write_weapon_folder_checked(
+    dir: &Path,
+    recipe: &WeaponRecipe,
+    weapon: &MixedWeapon,
+    projectiles: &HashMap<String, LoadedProjectile>,
+    input: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
+    let files = if let Some(input) = input {
+        // Resolve paths like "new/.." before checking destination aliases.
+        std::fs::create_dir_all(dir)?;
+        weapon_export_payloads(dir, input, recipe, weapon, projectiles)?
+    } else {
+        weapon_payloads(recipe, weapon, projectiles)?
+    };
     for (rel, bytes) in &files {
         let dest = dir.join(rel);
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&dest, bytes)?;
+        crate::files::write_atomic(&dest, bytes)?;
     }
     Ok(files.into_iter().map(|(p, _)| p).collect())
+}
+
+/// Rebase the original recipe and check every destination before writing.
+pub fn weapon_export_payloads(
+    dir: &Path,
+    input: &Path,
+    recipe: &WeaponRecipe,
+    weapon: &MixedWeapon,
+    projectiles: &HashMap<String, LoadedProjectile>,
+) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+    let files = weapon_payloads(&recipe.for_export(input, dir)?, weapon, projectiles)?;
+    for (rel, bytes) in &files {
+        let dest = dir.join(rel);
+        // Rebuilding an exported recipe in place rewrites it unchanged.
+        if crate::files::same_file(input, &dest) && std::fs::read(&dest)? != *bytes {
+            return Err(ParseError::Unsupported(format!(
+                "refusing to overwrite input recipe {}; choose another output folder",
+                input.display()
+            )));
+        }
+    }
+    Ok(files)
 }
 
 /// The files [`write_weapon_folder`] writes, as relative path -> bytes.
@@ -1400,12 +1518,20 @@ pub fn weapon_payloads(
     used.sort();
     used.dedup();
     let mut projectile_files = BTreeMap::new();
+    let mut directories = BTreeSet::new();
     for id in used {
         let Some(p) = projectiles.get(id) else {
             continue;
         };
         let Some(c) = &p.mesh else { continue };
-        let prefix = Path::new("projectiles").join(crate::games::sanitize_name(id));
+        let stem = crate::games::sanitize_name(id);
+        let mut dir = stem.clone();
+        let mut suffix = 1;
+        while !directories.insert(dir.to_ascii_lowercase()) {
+            dir = format!("{stem}_{suffix}");
+            suffix += 1;
+        }
+        let prefix = Path::new("projectiles").join(dir);
         let file = closure_files(&prefix, &crate::games::sanitize_name(&c.character.name), c)?;
         projectile_files.insert(id.clone(), file);
     }
@@ -1438,9 +1564,20 @@ pub fn weapon_payloads(
         PathBuf::from("weapon.json"),
         serde_json::to_vec_pretty(&manifest).map_err(|e| ParseError::Unsupported(e.to_string()))?,
     ));
+    // Keep the bare WeaponRecipe layout for callers that deserialize it directly.
+    #[derive(Serialize)]
+    struct ExportRecipe<'a> {
+        kind: &'static str,
+        #[serde(flatten)]
+        recipe: &'a WeaponRecipe,
+    }
     files.push((
         PathBuf::from(format!("{name}.recipe.json")),
-        serde_json::to_vec_pretty(recipe).map_err(|e| ParseError::Unsupported(e.to_string()))?,
+        serde_json::to_vec_pretty(&ExportRecipe {
+            kind: "weapon",
+            recipe,
+        })
+        .map_err(|e| ParseError::Unsupported(e.to_string()))?,
     ));
     Ok(files)
 }
@@ -1614,6 +1751,21 @@ mod tests {
         assert_eq!(names, ["primary", "alt"]);
         assert!(w.fire_modes[1].instant_hit);
         assert_eq!(w.fire_modes[1].properties["damage"], 7.0);
+
+        r.fire_modes[0] = FireModePick {
+            mode: "Primary".into(),
+            projectile: None,
+            overrides: BTreeMap::from([("fire_rate".into(), 0.125)]),
+        };
+        let w = mix_weapon(&r, &sources, &HashMap::new()).unwrap();
+        assert_eq!(w.fire_modes.len(), 2);
+        assert_eq!(w.fire_modes[0].mode, "primary");
+        assert_eq!(w.fire_modes[0].properties["fire_rate"], 0.125);
+        let files = crate::games::ut2004::weapon_files(&w, "Mixed").unwrap();
+        assert!(
+            String::from_utf8_lossy(&files[Path::new("Mixed/Classes/MixedFire.uc")])
+                .contains("FireRate=0.125")
+        );
     }
 
     #[test]
@@ -1795,6 +1947,308 @@ mod tests {
             .map(|s| s.index_count as usize / 3)
             .sum();
         assert!(barrel_tris > 0 && barrel_tris <= 12);
+    }
+
+    fn mix_rod(base: LoadedWeapon, r: &WeaponRecipe) -> MixedWeapon {
+        mix_weapon(r, &HashMap::from([("a".into(), base)]), &HashMap::new()).unwrap()
+    }
+
+    fn gltf(c: &CharacterClosure) -> serde_json::Value {
+        let doc = crate::export::gltf::export_closure(c, "mesh.bin", "textures").unwrap();
+        serde_json::from_str(&doc.json).unwrap()
+    }
+
+    #[test]
+    fn base_weapon_keeps_units_and_placement() {
+        let mut base = rod("A", 100.0, None);
+        let mesh = &mut base.closure.character.mesh;
+        mesh.meters_per_uu = crate::ir::METERS_PER_UU_UE1_UE2;
+        mesh.legacy_placement = Some(crate::ir::mesh::LegacyMeshPlacement {
+            origin: [0.0; 3],
+            rotation: [0, 0, 16384],
+            scale: [0.5; 3],
+        });
+        let before = gltf(&base.closure);
+        let after = gltf(&mix_rod(base, &recipe(vec![])).closure);
+        assert_eq!(
+            before["nodes"][0]["rotation"],
+            after["nodes"][0]["rotation"]
+        );
+        assert_eq!(before["accessors"], after["accessors"]);
+    }
+
+    #[test]
+    fn weapon_slots_keep_all_texture_maps() {
+        let mut base = rod("A", 100.0, None);
+        let pixel = |name: &str, v| {
+            let mut t = crate::ir::IrTexture::new(name);
+            t.push_mip(crate::ir::IrTextureMip::new(1, 1, vec![v, 0, 0, 255]).unwrap())
+                .unwrap();
+            t
+        };
+        base.closure.textures[0] = Some(pixel("Color", 1));
+        base.closure.normal_textures = vec![Some(pixel("Normal", 2))];
+        base.closure.emissive_textures = vec![Some(pixel("Glow", 3))];
+        base.closure.reflections = vec![Some(crate::ir::IrReflection {
+            env: pixel("Sky", 4),
+            mask: pixel("Mask", 5),
+        })];
+        let r = recipe(vec![]);
+        let mixed = mix_rod(base, &r);
+        assert!(mixed.closure.reflections[0].is_some());
+        let doc = gltf(&mixed.closure);
+        let files = weapon_payloads(&r, &mixed, &HashMap::new()).unwrap();
+        for (key, path) in [
+            ("normalTexture", "textures/Normal.png"),
+            ("emissiveTexture", "textures/Glow.png"),
+        ] {
+            let index = doc["materials"][0][key]["index"].as_u64().unwrap() as usize;
+            assert_eq!(doc["images"][index]["uri"], path);
+            assert!(files.iter().any(|(p, _)| p == Path::new(path)));
+        }
+    }
+
+    #[test]
+    fn repeated_barrel_pick_emits_only_the_final_placement() {
+        let sources = HashMap::from([
+            ("a".into(), rod("A", 100.0, None)),
+            ("b".into(), rod("B", 90.0, None)),
+        ]);
+        let first = WeaponPartPick::new("b", vec![WeaponPart::Barrel]);
+        let mut last = first.clone();
+        last.offset[0] = 12.0;
+        let single = mix_weapon(&recipe(vec![last.clone()]), &sources, &HashMap::new()).unwrap();
+        let double = mix_weapon(&recipe(vec![first, last]), &sources, &HashMap::new()).unwrap();
+        assert_eq!(single.closure.character.mesh, double.closure.character.mesh);
+        assert_eq!(single.sockets[0].position, double.sockets[0].position);
+    }
+
+    #[test]
+    fn nudged_base_replaces_old_muzzle() {
+        let mut base = rod("A", 100.0, None);
+        base.closure.character.mesh.sockets.push(IrSocket {
+            name: "Muzzle".into(),
+            bone: 0,
+            translation: [100.0, 0.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        });
+        let mut pick = WeaponPartPick::new("a", vec![WeaponPart::Barrel]);
+        pick.offset[0] = 10.0;
+        let w = mix_rod(base, &recipe(vec![pick]));
+        assert_eq!(w.sockets[0].position[0], 110.0);
+        let doc = gltf(&w.closure);
+        let muzzles: Vec<_> = doc["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|n| n["name"] == "Muzzle")
+            .collect();
+        assert_eq!(muzzles.len(), 1);
+        assert!((muzzles[0]["translation"][0].as_f64().unwrap() - 1.1).abs() < 0.001);
+    }
+
+    #[test]
+    fn rotated_barrel_turns_its_socket() {
+        let mut pick = WeaponPartPick::new("a", vec![WeaponPart::Barrel]);
+        pick.rotation[2] = 90.0;
+        let w = mix_rod(rod("A", 100.0, None), &recipe(vec![pick]));
+        assert!((w.sockets[0].forward[1] - 1.0).abs() < 1e-5);
+        let doc = gltf(&w.closure);
+        let rotation = &doc["nodes"][2]["rotation"];
+        let q = std::array::from_fn(|i| rotation[i].as_f64().unwrap() as f32);
+        let axis = mul(&math::m3_from_quat(q), [1.0, 0.0, 0.0]);
+        assert!((axis[2] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn scaled_socket_matches_manifest_in_mesh_space() {
+        let mut base = rod("A", 100.0, None);
+        base.closure.character.skeleton.bones[0].bind_scale = [2.0; 3];
+        let w = mix_rod(base, &recipe(vec![]));
+        let local = w.closure.character.mesh.sockets[0].translation;
+        assert_eq!(scale(local, 2.0), w.sockets[0].position);
+    }
+
+    #[test]
+    fn removing_mixed_weight_barrel_removes_both_kinds_of_faces() {
+        let mut base = rod("A", 100.0, None);
+        let ch = &mut base.closure.character;
+        ch.skeleton.add_bone(IrBone::new("Barrel", 0));
+        for v in &mut ch.mesh.vertices[36..] {
+            v.influences[0].bone = 1;
+        }
+        let mut r = recipe(vec![]);
+        r.remove = vec![WeaponPart::Stock, WeaponPart::Barrel];
+        let w = mix_rod(base, &r);
+        let mesh = &w.closure.character.mesh;
+        assert!(!mesh.indices.is_empty());
+        assert!(mesh.vertices.iter().all(|v| v.position[0] <= 70.01));
+    }
+
+    #[test]
+    fn removing_hands_keeps_the_handle() {
+        assert_eq!(parts::bone_name_part("hand_r"), Some(WeaponPart::Hands));
+        assert_eq!(parts::bone_name_part("Bone_Handle"), Some(WeaponPart::Grip));
+        let mut base = rod("A", 100.0, None);
+        let ch = &mut base.closure.character;
+        ch.skeleton.add_bone(IrBone::new("Bone_Handle", 0));
+        for v in &mut ch.mesh.vertices[12..16] {
+            v.influences[0].bone = 1;
+        }
+        let mut r = recipe(vec![]);
+        r.remove.push(WeaponPart::Hands);
+        let w = mix_rod(base, &r);
+        assert_eq!(w.closure.character.mesh.indices.len(), 60);
+    }
+
+    pub(super) fn temp_dir(name: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("{name}-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn reloading_export_finds_the_original_packages_and_skins() {
+        use crate::recipe_file::{resolve_paths, RecipeFile};
+        let root = temp_dir("rebase-mix");
+        let src = root.join("recipes");
+        let out = root.join("out");
+        std::fs::create_dir_all(&src).unwrap();
+        let input = src.join("r.json");
+        let text = r#"{"kind":"weapon","name":"Mixed","base":"a",
+            "sources":{"a":{"package":"Gun.ukx","skins":["Skin.utx"]}},
+            "projectiles":{"p":{"package":"Bolt.usx","skins":["ut2004:Textures/Bolt.utx"]}}}"#;
+        std::fs::write(&input, text).unwrap();
+        for name in ["Gun.ukx", "Skin.utx", "Bolt.usx"] {
+            std::fs::write(src.join(name), []).unwrap();
+        }
+        let r = RecipeFile::parse(text).unwrap().weapon().unwrap();
+        let w = mix_rod(rod("A", 100.0, None), &r);
+        write_weapon_folder_checked(&out, &r, &w, &HashMap::new(), Some(&input)).unwrap();
+        let mut file =
+            RecipeFile::parse(&std::fs::read_to_string(out.join("Mixed.recipe.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            file.weapon().unwrap().projectiles["p"].skins,
+            r.projectiles["p"].skins
+        );
+        let game = crate::games::GameInstall {
+            game: crate::games::Game::Ut2004,
+            root: root.join("Game"),
+        };
+        resolve_paths(&mut file, &out, &[game]).unwrap();
+        let saved = file.weapon().unwrap();
+        for p in [
+            &saved.sources["a"].package,
+            &saved.sources["a"].skins[0],
+            &saved.projectiles["p"].package,
+        ] {
+            assert_eq!(
+                p.canonicalize().unwrap(),
+                src.join(p.file_name().unwrap()).canonicalize().unwrap()
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn export_refuses_to_replace_input_recipe_before_writing() {
+        let dir = temp_dir("recipe-collision");
+        let input = dir.join("Mixed.recipe.json");
+        let r = recipe(vec![]);
+        let original = serde_json::to_vec(&serde_json::json!({
+            "unrealizer_recipe": 1, "kind": "weapon", "meta": {"title": "Mixed", "author": "Alice"}, "recipe": r,
+        })).unwrap();
+        std::fs::write(&input, &original).unwrap();
+        let w = mix_rod(rod("A", 100.0, None), &r);
+        let err =
+            write_weapon_folder_checked(&dir.join("."), &r, &w, &HashMap::new(), Some(&input))
+                .unwrap_err();
+        assert!(err.to_string().contains("input recipe"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert!(write_weapon_folder_checked(
+            &dir.join("new/.."),
+            &r,
+            &w,
+            &HashMap::new(),
+            Some(&input)
+        )
+        .is_err());
+        assert_eq!(std::fs::read(&input).unwrap(), original);
+        assert!(!dir.join("Mixed.gltf").exists());
+        // The exported recipe rebuilds into its own folder.
+        std::fs::remove_file(&input).unwrap();
+        for source in [dir.join("new.json"), input.clone()] {
+            std::fs::write(&source, serde_json::to_vec(&r).unwrap()).unwrap();
+            if source == input {
+                let files = weapon_payloads(&r, &w, &HashMap::new()).unwrap();
+                let (_, bytes) = files.iter().find(|(p, _)| input.ends_with(p)).unwrap();
+                std::fs::write(&source, bytes).unwrap();
+            }
+            write_weapon_folder_checked(&dir, &r, &w, &HashMap::new(), Some(&source)).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn remove_only_export_is_still_a_weapon_recipe() {
+        let mut r = recipe(vec![]);
+        r.remove.push(WeaponPart::Stock);
+        let w = mix_rod(rod("A", 100.0, None), &r);
+        let files = weapon_payloads(&r, &w, &HashMap::new()).unwrap();
+        let (_, bytes) = files
+            .iter()
+            .find(|(p, _)| p == Path::new("Mixed.recipe.json"))
+            .unwrap();
+        let file =
+            crate::recipe_file::RecipeFile::parse(std::str::from_utf8(bytes).unwrap()).unwrap();
+        assert_eq!(file.weapon().unwrap(), r);
+        assert_eq!(serde_json::from_slice::<WeaponRecipe>(bytes).unwrap(), r);
+    }
+
+    #[test]
+    fn colliding_projectile_ids_get_distinct_meshes() {
+        let mut r = recipe(vec![]);
+        let mut projectiles = HashMap::new();
+        for (mode, id, len) in [("primary", "red-bolt", 10.0), ("alt", "RED_bolt", 20.0)] {
+            r.fire_modes.push(FireModePick {
+                mode: mode.into(),
+                projectile: Some(id.into()),
+                overrides: BTreeMap::new(),
+            });
+            projectiles.insert(
+                id.to_string(),
+                LoadedProjectile {
+                    id: id.into(),
+                    profile: Default::default(),
+                    mesh: Some(rod("Bolt", len, None).closure),
+                    mesh_note: None,
+                },
+            );
+        }
+        let sources = HashMap::from([("a".into(), rod("A", 100.0, None))]);
+        let w = mix_weapon(&r, &sources, &projectiles).unwrap();
+        let files: HashMap<_, _> = weapon_payloads(&r, &w, &projectiles)
+            .unwrap()
+            .into_iter()
+            .collect();
+        let doc: serde_json::Value =
+            serde_json::from_slice(&files[Path::new("weapon.json")]).unwrap();
+        let [a, b] =
+            [0, 1].map(|i| Path::new(doc["fire_modes"][i]["projectile_mesh"].as_str().unwrap()));
+        assert!(!a
+            .to_str()
+            .unwrap()
+            .eq_ignore_ascii_case(b.to_str().unwrap()));
+        assert!(files.contains_key(a) && files.contains_key(b));
+        assert_ne!(
+            files[&a.with_extension("bin")],
+            files[&b.with_extension("bin")]
+        );
     }
 
     #[test]

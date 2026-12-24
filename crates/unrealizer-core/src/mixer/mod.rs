@@ -359,7 +359,25 @@ pub fn mix(
         let mut retarget: Option<Option<Retargeter>> = None;
         let mut morph_loss_noted = false;
 
-        for (_, (nudge, regions)) in by_nudge {
+        let donor_counts =
+            (id != &recipe.base).then(|| region_triangle_counts(&src_ch.mesh, &src_rig));
+        for (_, (nudge, mut regions)) in by_nudge {
+            if let Some(counts) = &donor_counts {
+                regions.retain(|r| {
+                    if counts.contains_key(r) {
+                        return true;
+                    }
+                    out.report.note(
+                        FidelitySeverity::Warning,
+                        "mesh",
+                        format!("{id} ({}) has no triangles in {r:?}", src_ch.name),
+                    );
+                    false
+                });
+                if regions.is_empty() {
+                    continue;
+                }
+            }
             let (piece, piece_cuts) =
                 part::extract_part_with_cuts(&src_ch.mesh, &src_rig, &regions);
             let region_list = regions
@@ -774,6 +792,31 @@ mod tests {
             m.character.mesh.sections.len()
         );
         assert!(matches!(m.source, CharacterSource::Mixed { .. }));
+    }
+
+    #[test]
+    fn a_partial_pick_reports_the_missing_hand() {
+        let a = character("A", [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 100.0);
+        let mut b = a.clone();
+        for v in &mut b.character.mesh.vertices[24..27] {
+            v.influences[0].bone = 7;
+        }
+        let r = recipe(vec![PartPick::new(
+            "b",
+            vec![BodyRegion::LeftArm, BodyRegion::LeftHand],
+        )]);
+        let m = mix(&r, &HashMap::from([("a".into(), a), ("b".into(), b)])).unwrap();
+        assert!(m
+            .report
+            .decisions
+            .iter()
+            .any(|d| d.severity == FidelitySeverity::Warning
+                && d.message.contains("no triangles in LeftHand")));
+        assert!(!m
+            .report
+            .decisions
+            .iter()
+            .any(|d| d.message.contains("LeftHand") && d.message.contains("rebound")));
     }
 
     #[test]

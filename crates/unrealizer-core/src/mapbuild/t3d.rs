@@ -201,7 +201,11 @@ fn inside_xy(verts: &[[f32; 3]], p: [f32; 3]) -> bool {
 pub fn write(project: &MapProject, cache: &mut PieceCache) -> T3dOutput {
     let game = project.game;
     let mut out = String::new();
-    let mut warnings = project.check();
+    let mut warnings = project.check_with(|package, crop| {
+        cache
+            .get(package, None, crop)
+            .is_ok_and(|p| p.is_map && !p.geometry.polys.is_empty())
+    });
     let mut brushes = 0usize;
     let mut actors = 0usize;
     let mut counters: std::collections::HashMap<String, usize> = Default::default();
@@ -253,7 +257,10 @@ pub fn write(project: &MapProject, cache: &mut PieceCache) -> T3dOutput {
                 // UT2004 static meshes from UT2004 packages stay real assets.
                 if let (TargetGame::Ut2004, Some(path)) = (
                     game,
-                    g.piece.as_ref().and_then(|p| p.static_mesh_path.clone()),
+                    g.piece
+                        .as_ref()
+                        .filter(|p| p.game == Some(game))
+                        .and_then(|p| p.static_mesh_path.as_ref()),
                 ) {
                     let _ = writeln!(
                         out,
@@ -284,8 +291,7 @@ pub fn write(project: &MapProject, cache: &mut PieceCache) -> T3dOutput {
                 let is_piece = g.piece.is_some();
                 if is_piece {
                     let same_game = g.piece.as_ref().and_then(|p| p.game) == Some(game);
-                    let is_map = matches!(&item.kind, ItemKind::Mesh { object: None, .. });
-                    if is_map {
+                    if g.piece.as_ref().is_some_and(|p| p.is_map) {
                         // A map piece's walls face inward; carve room around
                         // it so they stand in open space.
                         let (lo, hi) = bounds(

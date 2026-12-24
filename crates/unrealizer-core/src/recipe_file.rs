@@ -414,13 +414,15 @@ pub fn relativize_paths(file: &mut RecipeFile, installs: &[GameInstall]) {
 }
 
 /// A bare recipe is a weapon's when it says so or has weapon-only keys
-/// (fire modes, projectiles, or picks that list `parts` instead of `regions`).
+/// (fire modes, projectiles, removed parts, or picks that list `parts` instead
+/// of `regions`).
 fn is_bare_weapon(value: &serde_json::Value) -> bool {
     if let Some(kind) = value.get("kind").and_then(|k| k.as_str()) {
         return kind == "weapon";
     }
     value.get("fire_modes").is_some()
         || value.get("projectiles").is_some()
+        || value.get("remove").is_some()
         || value
             .get("parts")
             .and_then(|p| p.as_array())
@@ -466,6 +468,13 @@ mod tests {
             .unwrap();
         assert_eq!(f.meta.title, "X");
         assert!(f.check().is_empty());
+    }
+
+    #[test]
+    fn remove_marks_a_bare_weapon_recipe() {
+        let value = |text: &str| serde_json::from_str(text).unwrap();
+        assert!(is_bare_weapon(&value(r#"{"remove": ["stock"]}"#)));
+        assert!(!is_bare_weapon(&value(r#"{"parts": []}"#)));
     }
 
     #[test]

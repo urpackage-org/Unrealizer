@@ -7,16 +7,21 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context};
+use unrealizer_core::archive::LoadedPackage;
 use unrealizer_core::games::{
     apply_install, identify, plan_weapon_install, sanitize_name, ut2004, Game, GameInstall,
 };
+use unrealizer_core::ir::CharacterClosure;
 use unrealizer_core::mixer::weapon::{
-    analyze, load_projectile, load_weapon, mix_weapon, weapon_payloads, write_weapon_folder,
+    analyze, load_projectile, load_weapon, mix_weapon, weapon_export_payloads,
+    write_weapon_folder_checked, LoadedProjectile, LoadedWeapon, ProjectileProfile, ProjectileRef,
     WeaponRecipe, WeaponSourceRef, WeaponView,
 };
+use unrealizer_core::mixer::SourceRef;
 
 /// Build a weapon recipe whose package paths are already resolved.
 pub fn run(
+    (recipe_path, original): (&Path, &WeaponRecipe),
     recipe: WeaponRecipe,
     output: &Path,
     install: Option<&Path>,
@@ -24,9 +29,10 @@ pub fn run(
     compile: bool,
     json: bool,
 ) -> anyhow::Result<()> {
+    let loader = MixLoader::new();
     let mut sources = HashMap::new();
     for (id, src) in &recipe.sources {
-        let w = load_weapon(id, src).with_context(|| {
+        let w = loader.weapon(id, src).with_context(|| {
             format!(
                 "failed to load weapon `{id}` from {}",
                 src.package.display()
@@ -36,7 +42,7 @@ pub fn run(
     }
     let mut projectiles = HashMap::new();
     for (id, p) in &recipe.projectiles {
-        let loaded = load_projectile(id, p).with_context(|| {
+        let loaded = loader.projectile(id, p).with_context(|| {
             format!(
                 "failed to load projectile `{id}` from {}",
                 p.package.display()
@@ -45,8 +51,9 @@ pub fn run(
         projectiles.insert(id.clone(), loaded);
     }
     let weapon = mix_weapon(&recipe, &sources, &projectiles).context("weapon mix failed")?;
-    let files = write_weapon_folder(output, &recipe, &weapon, &projectiles)
-        .with_context(|| format!("failed to write {}", output.display()))?;
+    let files =
+        write_weapon_folder_checked(output, original, &weapon, &projectiles, Some(recipe_path))
+            .with_context(|| format!("failed to write {}", output.display()))?;
 
     let mut installed = Vec::new();
     let mut plan_json = serde_json::Value::Null;
@@ -69,10 +76,16 @@ pub fn run(
         let install_payloads: HashMap<PathBuf, Vec<u8>> = match game {
             Game::Ut2004 => ut2004::weapon_files(&weapon, &name)
                 .context("failed to build UT2004 weapon files")?,
-            Game::Ue5Project => weapon_payloads(&recipe, &weapon, &projectiles)?
-                .into_iter()
-                .map(|(rel, b)| (plan.content_dir.join(rel), b))
-                .collect(),
+            Game::Ue5Project => weapon_export_payloads(
+                &root.join(&plan.content_dir),
+                recipe_path,
+                original,
+                &weapon,
+                &projectiles,
+            )?
+            .into_iter()
+            .map(|(rel, b)| (plan.content_dir.join(rel), b))
+            .collect(),
             _ => HashMap::new(),
         };
         installed = apply_install(&plan, &install_payloads, overwrite)
@@ -181,7 +194,10 @@ pub fn info(
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("uasset"))
     {
-        (load_ue45_weapon_closure(package, asset)?, None)
+        (
+            load_ue45_mesh(package, asset, super::ue45::load, false)?,
+            None,
+        )
     } else {
         if asset.is_none() && class.is_none() {
             anyhow::bail!(
@@ -226,27 +242,95 @@ pub fn info(
     if let Some(info) = &class_info {
         println!("  class {}", info.class);
         for m in &info.fire_modes {
-            println!(
-                "  fire {}: {}",
-                m.mode,
-                m.projectile_class
-                    .clone()
-                    .unwrap_or_else(|| "instant hit".into())
-            );
+            let fires = match (&m.projectile_class, &m.unreadable) {
+                (Some(p), _) => p.clone(),
+                (None, Some(class)) => format!("unknown (cannot read {class})"),
+                (None, None) => "instant hit".into(),
+            };
+            println!("  fire {}: {fires}", m.mode);
         }
     }
     Ok(())
 }
 
-fn load_ue45_weapon_closure(
+type Archive = fn(&Path) -> anyhow::Result<LoadedPackage>;
+pub(super) struct MixLoader(Option<Archive>);
+
+impl MixLoader {
+    pub(super) fn new() -> Self {
+        Self(super::ue45::using_game().then_some(super::ue45::load))
+    }
+
+    fn archive(&self, path: &Path) -> Option<Archive> {
+        self.0.filter(|_| {
+            path.extension()
+                .is_none_or(|e| e.eq_ignore_ascii_case("uasset"))
+                && !path.is_file()
+        })
+    }
+
+    pub(super) fn character(&self, id: &str, src: &SourceRef) -> anyhow::Result<CharacterClosure> {
+        let Some(load) = self.archive(&src.package) else {
+            return Ok(unrealizer_core::mixer::load_source(id, src)?);
+        };
+        let mut closure = load_ue45_mesh(&src.package, src.asset.as_deref(), load, true)?;
+        closure.character.mesh.ensure_smooth_normals();
+        Ok(closure)
+    }
+
+    fn weapon(&self, id: &str, src: &WeaponSourceRef) -> anyhow::Result<LoadedWeapon> {
+        let Some(load) = self.archive(&src.package).filter(|_| src.class.is_none()) else {
+            return Ok(load_weapon(id, src)?);
+        };
+        let closure = load_ue45_mesh(&src.package, src.asset.as_deref(), load, false)?;
+        Ok(LoadedWeapon {
+            id: id.into(),
+            closure,
+            class_info: None,
+        })
+    }
+
+    fn projectile(&self, id: &str, src: &ProjectileRef) -> anyhow::Result<LoadedProjectile> {
+        let Some(load) = self
+            .archive(&src.package)
+            .filter(|_| src.class.is_none() && src.asset.is_some())
+        else {
+            return Ok(load_projectile(id, src)?);
+        };
+        let mesh = load_ue45_mesh(&src.package, src.asset.as_deref(), load, false)?;
+        Ok(LoadedProjectile {
+            id: id.into(),
+            profile: ProjectileProfile {
+                mesh: src.asset.clone(),
+                ..Default::default()
+            },
+            mesh: Some(mesh),
+            mesh_note: None,
+        })
+    }
+}
+
+fn load_ue45_mesh(
     package: &Path,
     asset: Option<&str>,
-) -> anyhow::Result<unrealizer_core::ir::closure::CharacterClosure> {
-    use unrealizer_core::ir::closure::{CharacterClosure, CharacterSource};
+    load: Archive,
+    skeletal_only: bool,
+) -> anyhow::Result<CharacterClosure> {
+    use unrealizer_core::ir::closure::CharacterSource;
     use unrealizer_core::ir::{IrBone, IrCharacter, IrInfluence, IrMeshMaterial};
 
-    let lp = super::ue45::load(package)?;
-    let (mut mesh, _) = super::ue45::read_mesh_named(&lp, asset)?;
+    let lp = load(package)?;
+    let mut mesh = if skeletal_only && asset.is_none() {
+        super::ue45::read_skeletal_mesh(&lp)?
+    } else {
+        let (mesh, skeletal) = super::ue45::read_mesh_named(&lp, asset)?;
+        anyhow::ensure!(
+            !skeletal_only || skeletal,
+            "{} is not a SkeletalMesh",
+            mesh.name
+        );
+        mesh
+    };
     let res = super::ue45::resolve_materials_for(
         &lp,
         &mesh,
@@ -288,6 +372,8 @@ fn load_ue45_weapon_closure(
         ch,
     );
     closure.textures = res.diffuse_textures;
+    closure.normal_textures = res.normal_textures;
+    closure.emissive_textures = res.emissive_textures;
     closure.materials = res.materials.into_iter().map(Some).collect();
     closure
         .textures
@@ -307,4 +393,37 @@ fn load_golem_weapon_closure(
     let dirs = unrealizer_core::convert::map::default_search_dirs(package, &[]);
     unrealizer_core::convert::character::load_golem_closure(package, &bytes, asset, &[], &[], &dirs)
         .with_context(|| format!("failed to load Golem weapon from {}", package.display()))
+}
+
+#[test]
+fn archive_only_mix_sources_reach_the_named_export() {
+    let loader = MixLoader(Some(|path| {
+        use unrealizer_core::package::{fixtures::minimal_ue4_5_package, Package};
+        assert_eq!(path, Path::new("/Game/Weapons/Rifle.uasset"));
+        let data = minimal_ue4_5_package(-7, 522, 0, "SkeletalMesh", "Rifle");
+        Ok(LoadedPackage {
+            path: path.display().to_string(),
+            package: Package::parse(&data)?,
+            data,
+            bulk: None,
+            legacy_offset_delta: 0,
+            zen: false,
+            slot_materials: vec![],
+        })
+    }));
+    // Request a missing export to distinguish a successful lookup from a disk open error.
+    let src = serde_json::json!({"package":"/Game/Weapons/Rifle.uasset", "asset":"AbsentMesh"});
+    for err in [
+        loader
+            .character("a", &serde_json::from_value(src.clone()).unwrap())
+            .unwrap_err(),
+        loader
+            .weapon("b", &serde_json::from_value(src.clone()).unwrap())
+            .unwrap_err(),
+        loader
+            .projectile("c", &serde_json::from_value(src).unwrap())
+            .unwrap_err(),
+    ] {
+        assert!(err.to_string().contains("AbsentMesh"), "{err}");
+    }
 }

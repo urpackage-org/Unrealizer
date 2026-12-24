@@ -80,6 +80,9 @@ pub struct FireModeInfo {
     /// `fire_rate` (seconds between shots), `ammo_per_fire`, `damage`
     /// (instant hit), when the class has them.
     pub properties: BTreeMap<String, f32>,
+    /// The fire class that could not be read, so the fields above are unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreadable: Option<String>,
 }
 
 /// What a weapon class says about itself.
@@ -475,6 +478,7 @@ fn weapon_class_info(
                     projectile_class: projectile.map(|p| p.to_string()),
                     instant_hit: instant,
                     properties,
+                    unreadable: None,
                 });
             }
         }
@@ -489,8 +493,10 @@ fn weapon_class_info(
                     continue;
                 };
                 let Ok(f) = class_defaults_at(pkg, data, path, &fire, search) else {
+                    // The mesh can still be mixed, so say what is missing.
                     info.fire_modes.push(FireModeInfo {
                         mode: mode.to_string(),
+                        unreadable: Some(fire),
                         ..Default::default()
                     });
                     continue;
@@ -511,6 +517,7 @@ fn weapon_class_info(
                     instant_hit: projectile.is_none(),
                     projectile_class: projectile,
                     properties,
+                    unreadable: None,
                 });
             }
         }
@@ -539,6 +546,7 @@ fn weapon_class_info(
                     instant_hit: projectile.is_none(),
                     projectile_class: projectile,
                     properties,
+                    unreadable: None,
                 });
             }
         }
@@ -549,6 +557,28 @@ fn weapon_class_info(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_fire_class_is_reported() {
+        let data = crate::package::fixtures::minimal_compact_package(128, false, "Class", "Rifle");
+        let pkg = Package::parse(&data).unwrap();
+        let mut d = ClassDefaults::default();
+        d.objects.insert(
+            "FireModeClass".into(),
+            ObjectPath {
+                package: Some("Absent".into()),
+                name: "Fire".into(),
+            },
+        );
+        let dir = super::super::tests::temp_dir("missing-fire");
+        let path = dir.join("System/Rifle.u");
+        let info = weapon_class_info(&pkg, &data, &path, &d, &mut ClassSearch::new(&path));
+        assert_eq!(
+            info.fire_modes[0].unreadable.as_deref(),
+            Some("Absent.Fire")
+        );
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn loads_ue4_skeletal_mesh_as_weapon_source() {

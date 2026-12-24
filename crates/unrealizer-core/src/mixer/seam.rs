@@ -82,6 +82,8 @@ pub fn weld_seams(
         touched[v] = true;
         touched[u] = true;
     }
+    // An anchor can itself move. Finish it before copying its dependents.
+    moves.sort_unstable_by_key(|&(v, _)| key(v));
     for (v, u) in moves {
         copy_vertex(mesh, u, v);
         stats.snapped += 1;
@@ -183,6 +185,24 @@ mod tests {
         let part = vec![0, 0, 0, 0, 1, 1, 1, 1];
         let region = [[BodyRegion::Torso; 4], [BodyRegion::Head; 4]].concat();
         (m, part, region)
+    }
+
+    #[test]
+    fn chained_seams_follow_the_final_anchor_in_either_order() {
+        use BodyRegion::*;
+        for parts in [[2, 1, 0], [0, 1, 2]] {
+            let mut mesh = IrSkeletalMesh::new("chain");
+            let regions = parts.map(|p| [Torso, LeftArm, LeftHand][p]);
+            for p in parts {
+                mesh.add_vertex(vert([p as f32, 0.0, 0.0], p as u32));
+            }
+            let stats = weld_seams(&mut mesh, &parts, &regions, &[true; 3], 1.1);
+            assert_eq!(stats.snapped, 2);
+            for v in mesh.vertices {
+                assert_eq!(v.position, [0.0; 3]);
+                assert_eq!(v.influences[0].bone, 0);
+            }
+        }
     }
 
     #[test]

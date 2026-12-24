@@ -998,7 +998,9 @@ fn geometry_node(
             .map_or(v.normal, |calc| calc[*idx as usize]);
         normals.extend_from_slice(&place(transform_normal(&n)));
         // Some shipped meshes carry NaN UVs.
-        uvs.extend(v.uv.map(|c| if c.is_finite() { c } else { 0.0 }));
+        // FBX measures V up from the bottom edge, Unreal and glTF down from the top.
+        let [u, v] = v.uv.map(|c| if c.is_finite() { c } else { 0.0 });
+        uvs.extend([u, 1.0 - v]);
     }
 
     let triangles = mesh.indices.len() / 3;
@@ -1574,6 +1576,23 @@ mod tests {
             skin_index: 0,
         });
         mesh
+    }
+
+    #[test]
+    fn texture_v_runs_up_from_the_bottom_edge() {
+        fn uv(nodes: &[Node]) -> Option<Vec<f32>> {
+            nodes.iter().find_map(|n| match (n.name, n.props.first()) {
+                ("UV", Some(Prop::F32s(v))) => Some(v.clone()),
+                _ => uv(&n.children),
+            })
+        }
+        let mut mesh = static_mesh();
+        mesh.vertices[2].uv = [1.0, 0.25];
+        // Corners 0, 1, 2, 0, 2, 3 with V 0, 0, 0.25, 0, 0.25, 1 from the top.
+        assert_eq!(
+            uv(&mesh_document(&mesh, 1.0).unwrap()).unwrap(),
+            [0.0, 1.0, 1.0, 1.0, 1.0, 0.75, 0.0, 1.0, 1.0, 0.75, 0.0, 0.0]
+        );
     }
 
     fn skinned_mesh() -> IrSkeletalMesh {

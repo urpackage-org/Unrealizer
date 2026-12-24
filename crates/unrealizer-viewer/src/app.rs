@@ -121,7 +121,7 @@ enum RightTab {
     Port,
 }
 
-type LoadResult = (LoadRequest, anyhow::Result<LoadedAsset>, f32);
+type LoadResult = (u64, LoadRequest, anyhow::Result<LoadedAsset>, f32);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChannelMode {
@@ -154,9 +154,9 @@ impl ChannelMode {
         }
     }
 
-    fn map_pixels(self, rgba: &[u8]) -> Vec<u8> {
+    fn map_pixels(self, rgba: &[u8]) -> std::borrow::Cow<'_, [u8]> {
         if self == ChannelMode::Rgba {
-            return rgba.to_vec();
+            return rgba.into();
         }
         let mut out = Vec::with_capacity(rgba.len());
         for px in rgba.as_chunks::<4>().0 {
@@ -169,12 +169,48 @@ impl ChannelMode {
                 ChannelMode::A => out.extend_from_slice(&[px[3], px[3], px[3], 255]),
             }
         }
-        out
+        out.into()
     }
+}
+
+/// Limit only the GPU copy. Zoom and Save PNG use the original mip.
+fn display_image(
+    ctx: &egui::Context,
+    img: &ViewImage,
+    channel: ChannelMode,
+) -> Option<egui::ColorImage> {
+    let (w, h) = (img.width as usize, img.height as usize);
+    if w == 0 || h == 0 || w.checked_mul(h)?.checked_mul(4)? != img.pixels.len() {
+        return None;
+    }
+    let limit = ctx.input(|i| i.max_texture_side);
+    if limit == 0 {
+        return None;
+    }
+    let longest = w.max(h);
+    let resized;
+    let (size, pixels) = if longest > limit {
+        let fit = |n: usize| ((n as u64 * limit as u64 / longest as u64) as u32).max(1);
+        let src = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(
+            img.width,
+            img.height,
+            img.pixels.as_slice(),
+        )?;
+        resized =
+            image::imageops::resize(&src, fit(w), fit(h), image::imageops::FilterType::Nearest);
+        ([fit(w) as usize, fit(h) as usize], resized.as_raw())
+    } else {
+        ([w, h], &img.pixels)
+    };
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        size,
+        &channel.map_pixels(pixels),
+    ))
 }
 
 struct TextureViewState {
     tex: ViewTexture,
+    source: Option<LoadRequest>,
     mip: usize,
     channel: ChannelMode,
     /// `0.0` = auto-fit to canvas.
@@ -189,10 +225,11 @@ struct TextureViewState {
 }
 
 impl TextureViewState {
-    fn new(tex: ViewTexture) -> Self {
+    fn new(tex: ViewTexture, source: Option<LoadRequest>) -> Self {
         Self {
             back_to: None,
             tex,
+            source,
             mip: 0,
             channel: ChannelMode::Rgba,
             zoom: 0.0,
@@ -211,17 +248,9 @@ impl TextureViewState {
         let Some(img) = self.tex.mips.get(self.mip) else {
             return;
         };
-        let expected_len = (img.width as usize)
-            .checked_mul(img.height as usize)
-            .and_then(|n| n.checked_mul(4));
-        if expected_len != Some(img.pixels.len()) {
+        let Some(color) = display_image(ctx, img, self.channel) else {
             return;
-        }
-        let pixels = self.channel.map_pixels(&img.pixels);
-        let color = egui::ColorImage::from_rgba_unmultiplied(
-            [img.width as usize, img.height as usize],
-            &pixels,
-        );
+        };
         self.handle = Some(ctx.load_texture(
             format!(
                 "texview:{}:{}:{}",
@@ -458,6 +487,13 @@ enum ActiveView {
 }
 
 impl ActiveView {
+    fn texture_source(&self) -> Option<&LoadRequest> {
+        match self {
+            ActiveView::Texture(tv) => tv.source.as_ref(),
+            _ => None,
+        }
+    }
+
     fn stop_audio(&mut self) {
         if let ActiveView::Audio(a) = self {
             a.stop();
@@ -513,6 +549,7 @@ pub struct ViewerApp {
     tree: ContentTree,
     selected: Option<LoadRequest>,
     loading: Option<LoadRequest>,
+    load_gen: u64,
     tx: mpsc::Sender<LoadResult>,
     rx: mpsc::Receiver<LoadResult>,
     thumbnails: Vec<Option<egui::TextureHandle>>,
@@ -592,7 +629,20 @@ pub struct ViewerApp {
 
 impl ViewerApp {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> Self {
-        let mut prefs = ViewerPrefs::load();
+        Self::with_profile(
+            cc,
+            start,
+            ViewerPrefs::load(),
+            diagnostics::read_last_crash(),
+        )
+    }
+
+    fn with_profile(
+        cc: &eframe::CreationContext<'_>,
+        start: Option<PathBuf>,
+        mut prefs: ViewerPrefs,
+        last_crash: Option<String>,
+    ) -> Self {
         theme::apply(&cc.egui_ctx, prefs.theme);
         // Disable egui's unclamped built-in Ctrl+Plus/Minus zoom so UI Scale
         // stays clamped and persisted through `ViewerPrefs::ui_scale`.
@@ -630,6 +680,7 @@ impl ViewerApp {
             tree: ContentTree::new(folder),
             selected: None,
             loading: None,
+            load_gen: 0,
             tx,
             rx,
             thumbnails: Vec::new(),
@@ -681,7 +732,7 @@ impl ViewerApp {
                     format!("{} ({:?})", info.name, info.backend)
                 })
                 .unwrap_or_else(|| "unknown".to_string()),
-            last_crash: diagnostics::read_last_crash(),
+            last_crash,
             report: ReportState::default(),
             update_rx: None,
             update_manual: false,
@@ -947,13 +998,13 @@ impl ViewerApp {
     }
 
     fn record_recent(&mut self, path: &Path) {
-        if path.as_os_str().is_empty() {
+        let Some(path) = recent_path(path) else {
+            return;
+        };
+        if self.prefs.recent_files.first() == Some(&path) {
             return;
         }
-        if self.prefs.recent_files.first().map(PathBuf::as_path) == Some(path) {
-            return;
-        }
-        self.prefs.push_recent(path);
+        self.prefs.push_recent(&path);
         self.prefs.save();
     }
 
@@ -1099,12 +1150,27 @@ impl ViewerApp {
     }
 
     fn defer_dirty_text(&mut self, action: PendingTextAction) {
+        let was_map = self.map_shown;
+        self.workspace = Workspace::Viewer;
         self.reveal_dirty_text_if_stashed();
+        if was_map && !self.map_shown && matches!(action, PendingTextAction::ApplyMaterial { .. }) {
+            self.pending_load = None;
+            self.log(
+                LogLevel::Warn,
+                "Map closed to show unsaved edits. Save or discard, then apply again.".into(),
+            );
+            return;
+        }
         self.pending_load = Some(action);
         self.log(
             LogLevel::Warn,
             "Unsaved edits in text view — Save or Discard in the toolbar first".into(),
         );
+    }
+
+    fn invalidate_loads(&mut self) {
+        self.load_gen = self.load_gen.wrapping_add(1);
+        self.loading = None;
     }
 
     pub(super) fn clear_viewport(&mut self) {
@@ -1113,6 +1179,8 @@ impl ViewerApp {
             return;
         }
         self.pending_load = None;
+        self.invalidate_loads();
+        self.stashed_scene = None;
         self.active_view.stop_audio();
         self.active_view = ActiveView::Mesh;
         self.leave_map_view();
@@ -1131,6 +1199,8 @@ impl ViewerApp {
         if self.loading.as_ref() == Some(&request) {
             return;
         }
+        self.invalidate_loads();
+        let load_gen = self.load_gen;
         self.selected = Some(request.clone());
         self.loading = Some(request.clone());
         let tx = self.tx.clone();
@@ -1151,13 +1221,16 @@ impl ViewerApp {
             if let Ok(LoadedAsset::Mesh(mesh)) = &result {
                 crate::render::prepare_textures(mesh);
             }
-            let _ = tx.send((request, result, t.elapsed().as_secs_f32()));
+            let _ = tx.send((load_gen, request, result, t.elapsed().as_secs_f32()));
             ctx.request_repaint();
         });
     }
 
     fn poll_loads(&mut self, ctx: &egui::Context) {
-        while let Ok((request, result, secs)) = self.rx.try_recv() {
+        while let Ok((load_gen, request, result, secs)) = self.rx.try_recv() {
+            if load_gen != self.load_gen {
+                continue;
+            }
             if self.loading.as_ref() == Some(&request) {
                 self.loading = None;
             }
@@ -1209,7 +1282,8 @@ impl ViewerApp {
                             secs * 1000.0
                         ),
                     );
-                    self.active_view = ActiveView::Texture(TextureViewState::new(tex));
+                    self.active_view =
+                        ActiveView::Texture(TextureViewState::new(tex, Some(request)));
                 }
                 Ok(LoadedAsset::Audio(audio)) => {
                     self.active_view.stop_audio();
@@ -1373,6 +1447,8 @@ impl ViewerApp {
                 return Err(msg);
             }
         };
+        // Only now: a recipe that cannot be read leaves a running load alone.
+        self.invalidate_loads();
         self.active_view.stop_audio();
         self.stashed_scene = None;
         self.workspace = Workspace::Viewer;
@@ -2277,7 +2353,12 @@ impl ViewerApp {
     }
 
     fn print_window(&mut self, ctx: &egui::Context) {
-        for action in self.print.ui(ctx) {
+        let actions = self.print.ui(ctx);
+        self.handle_print_actions(actions);
+    }
+
+    fn handle_print_actions(&mut self, actions: Vec<PrintAction>) {
+        for action in actions {
             match action {
                 PrintAction::ShowPreview(mesh) => {
                     if self.stashed_scene.is_none() {
@@ -2297,6 +2378,7 @@ impl ViewerApp {
                         // Its older revision differs from the preview's, so
                         // the viewport re-uploads it.
                         self.scene = s;
+                        self.model_gen = self.model_gen.wrapping_add(1);
                         self.original_materials = originals;
                         self.material_summaries = summaries;
                         self.editing_material_slot = None;
@@ -2570,20 +2652,12 @@ impl ViewerApp {
                 }
             }
             let handle = mat.texture.as_ref().and_then(|img| {
-                let pixels_ok = (img.width as usize)
-                    .checked_mul(img.height as usize)
-                    .and_then(|n| n.checked_mul(4))
-                    == Some(img.pixels.len());
-                pixels_ok.then(|| {
-                    ctx.load_texture(
-                        format!("mat:{rev}:{i}:{}", img.name),
-                        egui::ColorImage::from_rgba_unmultiplied(
-                            [img.width as usize, img.height as usize],
-                            &img.pixels,
-                        ),
-                        egui::TextureOptions::LINEAR,
-                    )
-                })
+                let color = display_image(ctx, img, ChannelMode::Rgba)?;
+                Some(ctx.load_texture(
+                    format!("mat:{rev}:{i}:{}", img.name),
+                    color,
+                    egui::TextureOptions::LINEAR,
+                ))
             });
             next_ptrs.push(handle.as_ref().and(ptr));
             next_handles.push(handle);
@@ -2899,6 +2973,7 @@ impl ViewerApp {
             // Its older revision differs from the map's, so the viewport
             // re-uploads it and the animation bar resets to the bind pose.
             self.scene = scene;
+            self.model_gen = self.model_gen.wrapping_add(1);
             self.original_materials = originals;
             self.material_summaries = summaries;
             self.editing_material_slot = None;
@@ -2923,6 +2998,10 @@ impl ViewerApp {
             ui,
             selection.as_ref().map(|(p, o)| (p.as_path(), o.as_ref())),
         );
+        self.handle_map_events(events);
+    }
+
+    fn handle_map_events(&mut self, events: Vec<MapEvent>) {
         for event in events {
             match event {
                 MapEvent::Show(models) => {
@@ -2932,18 +3011,20 @@ impl ViewerApp {
                     // The map draws in the viewport, so bring that forward
                     // if a texture, sound or text view was covering it.
                     self.active_view.stop_audio();
-                    let view = std::mem::take(&mut self.active_view);
                     if !self.map_shown
-                        && (!self.scene.models().is_empty() || !matches!(view, ActiveView::Mesh))
+                        && (!self.scene.models().is_empty()
+                            || !matches!(self.active_view, ActiveView::Mesh))
                     {
                         self.map_stash = Some((
                             self.scene.clone(),
-                            view,
+                            std::mem::take(&mut self.active_view),
                             (
                                 self.original_materials.clone(),
                                 self.material_summaries.clone(),
                             ),
                         ));
+                    } else if !Self::is_dirty_text_view(&self.active_view) {
+                        self.active_view = ActiveView::Mesh;
                     }
                     self.map_shown = true;
                     self.scene.clear();
@@ -2976,11 +3057,17 @@ impl ViewerApp {
         self.photo_events(events);
     }
 
-    fn movie_body(&mut self, ui: &mut egui::Ui) {
-        let path = self.selected.as_ref().map(|s| s.path.clone());
-        let object = self
-            .selected
+    fn movie_source(&self) -> Option<&LoadRequest> {
+        self.model_source
             .as_ref()
+            .filter(|_| !self.map_shown)
+            .or(self.selected.as_ref())
+    }
+
+    fn movie_body(&mut self, ui: &mut egui::Ui) {
+        let source = self.movie_source();
+        let path = source.map(|s| s.path.clone());
+        let object = source
             .and_then(|s| s.object.as_ref())
             .map(|o| o.name.clone());
         let events = self.movie.ui(
@@ -3047,7 +3134,7 @@ impl ViewerApp {
                     shader_summary: None,
                 };
                 self.active_view.stop_audio();
-                let mut tv = TextureViewState::new(tex);
+                let mut tv = TextureViewState::new(tex, None);
                 tv.back_to = Some(model);
                 self.active_view = ActiveView::Texture(tv);
                 self.log(
@@ -4456,7 +4543,7 @@ impl eframe::App for ViewerApp {
         self.photo_events(events);
         self.movie
             .set_active(self.right_tab == RightTab::Movie, &mut self.viewport);
-        let source = self.selected.as_ref().map(|s| s.path.clone());
+        let source = self.movie_source().map(|s| s.path.clone());
         let mut events =
             self.movie
                 .sync(&ctx, &self.scene, source.as_deref(), &mut self.viewport, dt);
@@ -4487,11 +4574,8 @@ impl eframe::App for ViewerApp {
         let mut proceed_pending = false;
         let mut apply_to_slot: Option<usize> = None;
         let model_slots = self.model_slot_names();
-        let can_apply_texture = matches!(
-            &self.active_view,
-            ActiveView::Texture(tv) if tv.back_to.is_none()
-        ) && self.selected.is_some()
-            && !model_slots.is_empty();
+        let can_apply_texture =
+            self.active_view.texture_source().is_some() && !model_slots.is_empty();
 
         let mut home_action: Option<HomeAction> = None;
         let show_home = matches!(self.active_view, ActiveView::Mesh)
@@ -4621,7 +4705,7 @@ impl eframe::App for ViewerApp {
             }
         }
         if let Some(slot) = apply_to_slot {
-            if let Some(req) = self.selected.clone() {
+            if let Some(req) = self.active_view.texture_source().cloned() {
                 if self.has_dirty_text() {
                     self.defer_dirty_text(PendingTextAction::ApplyMaterial {
                         slot,
@@ -4841,10 +4925,10 @@ fn draw_texture_view(
         tv.pan += resp.drag_delta();
     }
 
-    let Some(handle) = &tv.handle else {
+    let (Some(handle), Some(mip)) = (&tv.handle, tv.tex.mips.get(tv.mip)) else {
         return apply_to_slot;
     };
-    let size_px = handle.size_vec2();
+    let size_px = egui::vec2(mip.width as f32, mip.height as f32);
     let scale = if tv.zoom <= 0.0 {
         ((avail.width() - 32.0) / size_px.x.max(1.0))
             .min((avail.height() - 32.0) / size_px.y.max(1.0))
@@ -5102,7 +5186,7 @@ fn draw_text_view(
 
     theme::header_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let title = if dirty {
                 format!("• {}", txt.name)
             } else {
@@ -5160,7 +5244,7 @@ fn draw_text_view(
                     proceed_pending = true;
                 }
                 if ui.button(discard_lbl).clicked() {
-                    txt.saved = txt.text.clone();
+                    txt.text = txt.saved.clone();
                     proceed_pending = true;
                 }
                 if ui.button("Cancel").clicked() {
@@ -5170,7 +5254,7 @@ fn draw_text_view(
         });
     });
 
-    if do_save {
+    if do_save && txt.text != txt.saved {
         if let Some(p) = &txt.path {
             match unrealizer_core::files::write_atomic(p, txt.text.as_bytes()) {
                 Ok(()) => {
@@ -5221,6 +5305,13 @@ fn scrollable_menu_body(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::
     egui::ScrollArea::vertical()
         .max_height(max_h)
         .show(ui, add_contents);
+}
+
+fn recent_path(path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    std::path::absolute(path).ok()
 }
 
 fn file_name(path: &Path) -> String {
@@ -5287,5 +5378,342 @@ mod start_folder_tests {
         assert_eq!(default_folder(Some(&dir)), dir);
         let gone = dir.join("unrealizer-no-such-folder-9f2c");
         assert_ne!(default_folder(Some(&gone)), gone);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::{kittest::Queryable, Harness};
+
+    pub(super) fn app() -> ViewerApp {
+        ViewerApp::with_profile(
+            &eframe::CreationContext::_new_kittest(egui::Context::default()),
+            Some(std::env::temp_dir()),
+            ViewerPrefs {
+                check_updates_on_startup: false,
+                ..Default::default()
+            },
+            None,
+        )
+    }
+
+    pub(super) fn request(path: &str) -> LoadRequest {
+        LoadRequest {
+            path: path.into(),
+            object: None,
+            archive_entry: None,
+        }
+    }
+
+    pub(super) fn temp_dir() -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("unrealizer-viewer-{}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    pub(super) fn mesh(name: &str) -> ViewMesh {
+        let mut mesh = ViewMesh::from_ir(
+            &unrealizer_core::ir::IrSkeletalMesh::new(name),
+            crate::scene::AssetKind::Character,
+            name,
+            &[],
+        );
+        mesh.positions = vec![[0., 0., -100.], [0., 0., 100.]];
+        mesh.materials[0].name = name.into();
+        mesh
+    }
+
+    fn dirty_text() -> ViewText {
+        ViewText {
+            name: "notes.json".into(),
+            source: String::new(),
+            path: Some("notes.json".into()),
+            text: "edited".into(),
+            saved: "original".into(),
+            language: "JSON".into(),
+        }
+    }
+
+    fn editor(
+        text: ViewText,
+        mut pending: Option<PendingTextAction>,
+    ) -> Harness<'static, ViewText> {
+        Harness::builder()
+            .with_size([400., 560.])
+            .with_accessibility_check(false)
+            .build_ui_state(
+                move |ui, text| {
+                    draw_text_view(
+                        ui,
+                        &ui.ctx().clone(),
+                        text,
+                        &mut pending,
+                        &mut vec![],
+                        &mut None,
+                        &mut None,
+                    );
+                },
+                text,
+            )
+    }
+
+    #[test]
+    fn discard_restores_saved_text() {
+        let mut h = editor(
+            dirty_text(),
+            Some(PendingTextAction::OpenRecipe("bad.recipe.json".into())),
+        );
+        h.get_by_label("Discard & Open").click();
+        h.run();
+        assert_eq!(h.state().text, "original");
+        assert_eq!(h.state().saved, "original");
+    }
+
+    #[test]
+    fn text_decisions_wrap_in_narrow_panel() {
+        let mut text = dirty_text();
+        text.name = format!("{}.json", "a".repeat(100));
+        let h = editor(text, Some(PendingTextAction::ClearViewport));
+        for label in ["Save & Clear", "Discard & Clear", "Cancel"] {
+            let rect = h.get_by_label(label).rect();
+            assert!(
+                rect.left() >= 0. && rect.right() <= 400.,
+                "{label}: {rect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clean_shortcut_preserves_external_edits() {
+        let dir = temp_dir();
+        let path = dir.join("notes.json");
+        std::fs::write(&path, "external").unwrap();
+        let mut text = dirty_text();
+        text.path = Some(path.clone());
+        text.text = text.saved.clone();
+        let mut h = editor(text, None);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
+        h.run();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "external");
+        h.state_mut().text = "changed".into();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
+        h.run();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "changed");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn deferred_clear_reveals_viewer() {
+        let mut app = app();
+        app.active_view = ActiveView::Text(dirty_text());
+        app.workspace = Workspace::Script;
+        app.run_action(&egui::Context::default(), Action::ClearViewport);
+        assert!(app.workspace == Workspace::Viewer);
+        assert!(matches!(
+            app.pending_load,
+            Some(PendingTextAction::ClearViewport)
+        ));
+    }
+
+    #[test]
+    fn map_refresh_keeps_dirty_editor() {
+        let mut app = app();
+        app.handle_map_events(vec![MapEvent::Show(vec![])]);
+        app.active_view = ActiveView::Text(dirty_text());
+        app.handle_map_events(vec![MapEvent::Show(vec![(
+            Arc::new(mesh("map")),
+            glam::Mat4::IDENTITY,
+        )])]);
+        assert_eq!(app.scene.models()[0].mesh.name, "map");
+        assert!(app.has_unsaved_edits());
+        assert!(matches!(app.active_view, ActiveView::Text(t) if t.text == "edited"));
+    }
+
+    #[test]
+    fn map_assignment_cannot_follow_restored_mesh() {
+        let mut app = app();
+        app.scene.set_single(mesh("original"));
+        app.active_view = ActiveView::Text(dirty_text());
+        app.handle_map_events(vec![MapEvent::Show(vec![(
+            Arc::new(mesh("map")),
+            glam::Mat4::IDENTITY,
+        )])]);
+        assert!(app.has_dirty_text());
+        app.defer_dirty_text(PendingTextAction::ApplyMaterial {
+            slot: 0,
+            path: "skin.png".into(),
+            object: None,
+            archive_entry: None,
+        });
+        assert_eq!(app.scene.models()[0].mesh.materials[0].name, "original");
+        assert!(app.pending_load.is_none());
+        assert!(app.has_dirty_text());
+    }
+
+    #[test]
+    fn restores_invalidate_bridge_materials() {
+        let mut app = app();
+        app.scene.set_single(mesh("original"));
+        app.handle_map_events(vec![MapEvent::Show(vec![])]);
+        let map_gen = app.model_gen;
+        app.restore_after_map();
+        assert_ne!(app.model_gen, map_gen);
+        app.handle_print_actions(vec![PrintAction::ShowPreview(Box::new(mesh("preview")))]);
+        let preview_gen = app.model_gen;
+        app.handle_print_actions(vec![PrintAction::RestoreAsset]);
+        assert_ne!(app.model_gen, preview_gen);
+    }
+
+    #[test]
+    fn clear_forgets_print_preview() {
+        let mut app = app();
+        app.scene.set_single(mesh("original"));
+        app.handle_print_actions(vec![PrintAction::ShowPreview(Box::new(mesh("preview")))]);
+        app.clear_viewport();
+        app.handle_print_actions(vec![PrintAction::RestoreAsset]);
+        assert!(app.scene.models().is_empty());
+    }
+
+    #[test]
+    fn clear_allows_immediate_reopen() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let dir = temp_dir();
+        let mut req = request("pending.json");
+        req.path = dir.join(&req.path);
+        std::fs::write(&req.path, "{}").unwrap();
+        app.prefs.push_recent(&req.path);
+        app.loading = Some(req.clone());
+        app.clear_viewport();
+        assert!(app.loading.is_none());
+        app.spawn_load(&ctx, req.clone());
+        assert!(app.selected == Some(req));
+        let result = app
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        app.tx.send(result).unwrap();
+        app.poll_loads(&ctx);
+        assert!(matches!(app.active_view, ActiveView::Text(t) if t.text == "{}"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn old_load_cannot_replace_reopened_path() {
+        let mut app = app();
+        let mut req = request("a.gltf");
+        req.path = std::path::absolute(req.path).unwrap();
+        app.prefs.push_recent(&req.path);
+        app.selected = Some(req.clone());
+        app.loading = Some(req.clone());
+        app.load_gen = 3;
+        for (generation, name) in [(3, "new"), (1, "old")] {
+            app.tx
+                .send((
+                    generation,
+                    req.clone(),
+                    Ok(LoadedAsset::Mesh(mesh(name))),
+                    0.,
+                ))
+                .unwrap();
+        }
+        app.poll_loads(&egui::Context::default());
+        assert_eq!(app.scene.models()[0].mesh.name, "new");
+    }
+
+    #[test]
+    fn bad_recipe_keeps_the_running_load() {
+        let mut app = app();
+        let dir = temp_dir();
+        let path = dir.join("bad.recipe.json");
+        std::fs::write(&path, "not a recipe").unwrap();
+        app.loading = Some(request("a.gltf"));
+        let generation = app.load_gen;
+        assert!(app.open_recipe_file(&path).is_err());
+        assert!(app.loading == Some(request("a.gltf")) && app.load_gen == generation);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recent_path_keeps_start_directory() {
+        let mut prefs = ViewerPrefs::default();
+        prefs.push_recent(&recent_path(Path::new("notes.json")).unwrap());
+        let saved = serde_json::to_string(&prefs).unwrap();
+        let prefs: ViewerPrefs = serde_json::from_str(&saved).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            cwd.join("other").join(&prefs.recent_files[0]),
+            cwd.join("notes.json")
+        );
+    }
+
+    #[test]
+    fn movie_uses_model_after_material_swap() {
+        let mut app = app();
+        let mut model = request("hero.ukx");
+        model.object = Some(PackageEntry {
+            name: "Hero".into(),
+            class: "SkeletalMesh".into(),
+        });
+        app.show_loaded_model(mesh("Hero"), &model);
+        app.selected = Some(request("red.png"));
+        assert!(app.movie_source() == Some(&model));
+        app.map_shown = true;
+        assert!(app.movie_source() == app.selected.as_ref());
+    }
+
+    fn texture() -> ViewTexture {
+        ViewTexture {
+            name: "red".into(),
+            source: "red.png".into(),
+            width: 65,
+            height: 1,
+            format: "RGBA".into(),
+            shader_summary: None,
+            mips: vec![ViewImage {
+                name: "red".into(),
+                width: 65,
+                height: 1,
+                pixels: [255, 0, 0, 255].repeat(65),
+            }],
+        }
+    }
+
+    #[test]
+    fn display_shrinks_only_gpu_copy() {
+        let ctx = egui::Context::default();
+        ctx.input_mut(|i| i.max_texture_side = 64);
+        let mut view = TextureViewState::new(texture(), None);
+        let original = view.tex.mips[0].clone();
+        view.ensure_handle(&ctx);
+        assert_eq!(view.handle.as_ref().unwrap().size(), [64, 1]);
+        assert_eq!(view.tex.mips[0], original);
+        let mut app = app();
+        let mut model = mesh("hero");
+        model.materials[0].texture = Some(Arc::new(original));
+        app.scene.set_single(model);
+        app.refresh_thumbnails(&ctx);
+        assert_eq!(app.thumbnails[0].as_ref().unwrap().size(), [64, 1]);
+    }
+
+    #[test]
+    fn restored_texture_keeps_its_request() {
+        let mut app = app();
+        let mut red = request("red.png");
+        red.path = std::path::absolute(red.path).unwrap();
+        app.prefs.push_recent(&red.path);
+        app.selected = Some(red.clone());
+        app.loading = Some(red.clone());
+        let result = Ok(LoadedAsset::Texture(texture()));
+        app.tx
+            .send((app.load_gen, red.clone(), result, 0.))
+            .unwrap();
+        app.poll_loads(&egui::Context::default());
+        app.handle_map_events(vec![MapEvent::Show(vec![])]);
+        app.selected = Some(request("blue.png"));
+        app.restore_after_map();
+        assert!(app.active_view.texture_source() == Some(&red));
     }
 }

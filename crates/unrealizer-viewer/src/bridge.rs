@@ -523,6 +523,14 @@ impl BridgeServer {
     /// Bind `127.0.0.1:0`, write the discovery file, and start accepting commands.
     pub fn start(egui_ctx: egui::Context, info_path: PathBuf) -> std::io::Result<Self> {
         if info_path.exists() {
+            if std::fs::metadata(&info_path)?.len() != 0
+                && read_bridge_info(Some(&info_path)).is_err()
+            {
+                return Err(std::io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    format!("{} is not a viewer bridge file", info_path.display()),
+                ));
+            }
             if let Some(existing) = probe_live(Some(&info_path)) {
                 return Err(std::io::Error::new(
                     ErrorKind::AlreadyExists,
@@ -533,7 +541,6 @@ impl BridgeServer {
                     ),
                 ));
             }
-            let _ = std::fs::remove_file(&info_path);
         }
 
         let token = generate_token()?;
@@ -925,6 +932,18 @@ mod tests {
         remove_bridge_info_if_matching(&path, info.pid, &info.token);
         assert!(!path.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_preserves_unrelated_json() {
+        let dir = test_temp_dir("unrelated");
+        let path = dir.join("notes.json");
+        let notes = br#"{"notes":"keep"}"#;
+        std::fs::write(&path, notes).unwrap();
+        let result = BridgeServer::start(egui::Context::default(), path.clone());
+        assert!(matches!(result, Err(e) if e.kind() == ErrorKind::AlreadyExists));
+        assert_eq!(std::fs::read(&path).unwrap(), notes);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

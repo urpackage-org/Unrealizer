@@ -30,6 +30,7 @@ use crate::render::{BackdropPreset, LightingPreset, ViewMode};
 const MAX_PNG_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) struct BridgeOpenResult {
+    load_gen: u64,
     request: LoadRequest,
     result: anyhow::Result<LoadedAsset>,
     secs: f32,
@@ -87,6 +88,12 @@ impl ViewerApp {
     pub(super) fn poll_bridge(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         while let Ok(done) = self.bridge_open_rx.try_recv() {
             self.bridge_opening = false;
+            if done.load_gen != self.load_gen {
+                let _ = done.reply.send(BridgeResponse::err(
+                    "viewer open superseded by a newer request",
+                ));
+                continue;
+            }
             if Instant::now() >= done.deadline {
                 let _ = done.reply.send(BridgeResponse::err(
                     "viewer open timed out before finishing",
@@ -224,7 +231,7 @@ impl ViewerApp {
                         secs * 1000.0
                     ),
                 );
-                self.active_view = ActiveView::Texture(TextureViewState::new(tex));
+                self.active_view = ActiveView::Texture(TextureViewState::new(tex, Some(request)));
             }
             LoadedAsset::Audio(audio) => {
                 self.active_view.stop_audio();
@@ -319,6 +326,7 @@ impl ViewerApp {
                     });
                 }
                 self.bridge_opening = true;
+                let load_gen = self.load_gen;
                 let tx = self.bridge_open_tx.clone();
                 let ctx = ctx.clone();
                 let reply_tx = reply.clone();
@@ -394,6 +402,7 @@ impl ViewerApp {
                         let secs = t.elapsed().as_secs_f32();
                         let msg = match outcome {
                             Ok((request, loaded)) => BridgeOpenResult {
+                                load_gen,
                                 request,
                                 result: Ok(loaded),
                                 secs,
@@ -401,6 +410,7 @@ impl ViewerApp {
                                 reply: reply_tx,
                             },
                             Err(e) => BridgeOpenResult {
+                                load_gen,
                                 request: LoadRequest {
                                     path: asset_path,
                                     object: None,
@@ -533,19 +543,23 @@ impl ViewerApp {
             return BridgeResponse::err(e);
         }
 
-        if let Some(act) = action.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let action = action.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if let Some(act) = action {
             match act.to_ascii_lowercase().as_str() {
-                "frame" => self.viewport.frame_scene(&self.scene),
-                "reset" => {
-                    self.viewport.camera = OrbitCamera::default();
-                    self.viewport.frame_scene(&self.scene);
-                }
+                "frame" => {}
+                "reset" => self.viewport.camera = OrbitCamera::default(),
                 other => {
                     return BridgeResponse::err(format!(
                         "unknown camera action `{other}`; expected `frame` or `reset`"
                     ));
                 }
             }
+        }
+        if let Some(fov) = fov_deg {
+            self.viewport.camera.fov_deg_clamp_set(fov);
+        }
+        if action.is_some() {
+            self.viewport.frame_scene(&self.scene);
         }
 
         if let Some(p) = preset.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -558,23 +572,23 @@ impl ViewerApp {
                     self.viewport.camera.pitch = 15f32.to_radians();
                 }
                 "front" => {
-                    self.viewport.camera.yaw = std::f32::consts::PI;
-                    self.viewport.camera.pitch = 8f32.to_radians();
-                }
-                "back" => {
-                    self.viewport.camera.yaw = 0.0;
-                    self.viewport.camera.pitch = 8f32.to_radians();
-                }
-                "left" => {
                     self.viewport.camera.yaw = std::f32::consts::FRAC_PI_2;
                     self.viewport.camera.pitch = 8f32.to_radians();
                 }
-                "right" => {
+                "back" => {
                     self.viewport.camera.yaw = -std::f32::consts::FRAC_PI_2;
                     self.viewport.camera.pitch = 8f32.to_radians();
                 }
-                "top" => {
+                "left" => {
+                    self.viewport.camera.yaw = 0.0;
+                    self.viewport.camera.pitch = 8f32.to_radians();
+                }
+                "right" => {
                     self.viewport.camera.yaw = std::f32::consts::PI;
+                    self.viewport.camera.pitch = 8f32.to_radians();
+                }
+                "top" => {
+                    self.viewport.camera.yaw = std::f32::consts::FRAC_PI_2;
                     self.viewport.camera.pitch = 85f32.to_radians();
                 }
                 other => {
@@ -600,9 +614,6 @@ impl ViewerApp {
         }
         if let Some(dist) = distance {
             self.viewport.camera.distance = dist.clamp(1.0, 1_000_000.0);
-        }
-        if let Some(fov) = fov_deg {
-            self.viewport.camera.fov_deg_clamp_set(fov);
         }
         if let Some([dyaw, dpitch]) = orbit_deg {
             self.viewport.camera.yaw += dyaw.clamp(-36_000.0, 36_000.0).to_radians();
@@ -1206,7 +1217,7 @@ impl ViewerApp {
             workspace,
             right_tab,
             active_view,
-            loading: self.loading.is_some(),
+            loading: self.loading.is_some() || self.bridge_opening,
             gpu_adapter: self.gpu_adapter.clone(),
             selected,
             scene,
@@ -1452,5 +1463,134 @@ fn parse_lighting(s: &str) -> Option<LightingPreset> {
         }
         "classic_editor" | "classiceditor" | "classic" => Some(LightingPreset::ClassicEditor),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{app, mesh, request, temp_dir};
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn status_counts_bridge_open() {
+        let mut app = app();
+        app.bridge_opening = true;
+        assert!(app.bridge_snapshot().loading);
+    }
+
+    #[test]
+    fn superseded_bridge_open_cannot_install() {
+        let ctx = egui::Context::default();
+        let dir = temp_dir();
+        let mut newer = request("new.json");
+        newer.path = dir.join(&newer.path);
+        std::fs::write(&newer.path, "{}").unwrap();
+        for clear in [false, true] {
+            let mut app = app();
+            app.bridge_opening = true;
+            let (reply, rx) = mpsc::sync_channel(1);
+            let done = BridgeOpenResult {
+                load_gen: app.load_gen,
+                request: request("old.gltf"),
+                result: Ok(LoadedAsset::Mesh(mesh("old"))),
+                secs: 0.,
+                deadline: Instant::now() + Duration::from_secs(5),
+                reply,
+            };
+            if clear {
+                app.clear_viewport();
+            } else {
+                app.spawn_load(&ctx, newer.clone());
+            }
+            app.bridge_open_tx.send(done).unwrap();
+            app.poll_bridge(&ctx, &eframe::Frame::_new_kittest());
+            let response = rx.try_recv().unwrap();
+            assert!(!response.ok && response.error.unwrap().contains("superseded"));
+            assert!(app.scene.models().is_empty());
+            let expected = (!clear).then(|| newer.clone());
+            assert!(app.selected == expected && app.loading == expected);
+            if !clear {
+                app.rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .2
+                    .unwrap();
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn camera_presets_face_viewer_axes() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.scene.set_single(mesh("hero"));
+        for (preset, direction) in [
+            ("front", Vec3::Y),
+            ("back", -Vec3::Y),
+            ("left", Vec3::X),
+            ("right", -Vec3::X),
+            ("top", Vec3::Y),
+        ] {
+            let response = app.handle_bridge_camera(
+                &ctx,
+                None,
+                Some(preset.into()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            assert!(response.ok);
+            let camera = app.viewport.camera;
+            let eye = (camera.eye() - camera.target).with_z(0.).normalize();
+            assert!(eye.abs_diff_eq(direction, 1e-5), "{preset}: {eye:?}");
+        }
+    }
+
+    #[test]
+    fn camera_frames_with_requested_fov() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.scene.set_single(mesh("hero"));
+        for (action, preset) in [
+            (Some("frame"), None),
+            (Some("reset"), None),
+            (None, Some("front")),
+        ] {
+            app.viewport.camera = OrbitCamera::default();
+            let response = app.handle_bridge_camera(
+                &ctx,
+                action.map(str::to_owned),
+                preset.map(str::to_owned),
+                None,
+                None,
+                None,
+                Some(10.),
+                None,
+                None,
+            );
+            assert!(response.ok);
+            let camera = app.viewport.camera;
+            assert_eq!(camera.fov_y, 10f32.to_radians());
+            for z in [-100., 100.] {
+                assert!(camera.view_proj(1.).project_point3(Vec3::Z * z).y.abs() <= 1.);
+            }
+        }
+        app.handle_bridge_camera(
+            &ctx,
+            Some("reset".into()),
+            None,
+            None,
+            None,
+            Some(42.),
+            Some(10.),
+            None,
+            None,
+        );
+        assert_eq!(app.viewport.camera.distance, 42.);
     }
 }

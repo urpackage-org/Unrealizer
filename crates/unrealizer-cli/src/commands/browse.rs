@@ -42,7 +42,7 @@ struct ExportInfo {
     offset: Option<i64>,
 }
 
-fn kind_for(_package: &Package, class: &str) -> &'static str {
+fn kind_for(class: &str) -> &'static str {
     let class = class.to_ascii_uppercase();
     if class.contains("TEXTURE") || class.contains("TEXTURE2D") {
         return "texture";
@@ -53,11 +53,11 @@ fn kind_for(_package: &Package, class: &str) -> &'static str {
     if class.contains("STATICMESH") {
         return "static_mesh";
     }
-    if class.contains("MESH") {
-        return "mesh";
-    }
     if class.contains("ANIM") || class.contains("SEQUENCE") {
         return "animation";
+    }
+    if class.contains("MESH") {
+        return "mesh";
     }
     if class.contains("MATERIAL") || class.contains("MATERIALINSTANCE") {
         return "material";
@@ -96,7 +96,7 @@ fn export_info(
         index,
         class: class_name.clone(),
         object: export.object_name.clone(),
-        kind: kind_for(package, &class_name).to_string(),
+        kind: kind_for(&class_name).to_string(),
         raw_size: if export.serial_size > 0 {
             Some(export.serial_size)
         } else {
@@ -127,12 +127,15 @@ fn class_name_for(package: &Package, class: unrealizer_core::package::ObjectRef)
 }
 
 fn find_export(exports: &[ExportInfo], object: &str) -> anyhow::Result<ExportInfo> {
-    let found = match object.parse::<usize>() {
-        Ok(index) => exports.get(index),
-        Err(_) => exports
-            .iter()
-            .find(|e| e.object.eq_ignore_ascii_case(object)),
-    };
+    let found = object
+        .parse::<usize>()
+        .ok()
+        .and_then(|index| exports.get(index))
+        .or_else(|| {
+            exports
+                .iter()
+                .find(|e| e.object.eq_ignore_ascii_case(object))
+        });
     found
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("export not found: {object} ({} exports)", exports.len()))
@@ -230,6 +233,28 @@ fn human_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numeric_name_after_index_lookup() {
+        let exports = [ExportInfo {
+            index: 0,
+            class: "Sound".into(),
+            object: "123".into(),
+            kind: "sound".into(),
+            raw_size: None,
+            offset: None,
+        }];
+        for key in ["0", "123"] {
+            assert_eq!(find_export(&exports, key).unwrap().object, "123");
+        }
+    }
+
+    #[test]
+    fn mesh_animation_is_animation() {
+        assert_eq!(kind_for("MeshAnimation"), "animation");
+        assert_eq!(kind_for("StaticMesh"), "static_mesh");
+        assert_eq!(kind_for("SkeletalMesh"), "skeletal_mesh");
+    }
 
     #[test]
     fn missing_export_name_and_index_are_errors() {

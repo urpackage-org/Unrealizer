@@ -170,14 +170,15 @@ struct WorkerProblem {
 
 pub fn run(source: &Path, output: &Path, opts: &BatchOptions) -> anyhow::Result<()> {
     let started = Instant::now();
-    if super::ue45::using_game()
-        || unrealizer_core::archive::vfs::is_archive(source)
-        || (has_archives(source) && scan(source).map(|v| v.is_empty()).unwrap_or(false))
-    {
-        return run_archives(source, output, opts, started);
-    }
-    let files = scan(source)?;
-    if files.is_empty() {
+    let archive_only =
+        super::ue45::using_game() || unrealizer_core::archive::vfs::is_archive(source);
+    let files = if archive_only {
+        Vec::new()
+    } else {
+        scan(source)?
+    };
+    let archives = archive_only || has_archives(source);
+    if files.is_empty() && !archives {
         bail!(
             "no Unreal packages found under {} (looked for: {})",
             source.display(),
@@ -190,9 +191,31 @@ pub fn run(source: &Path, output: &Path, opts: &BatchOptions) -> anyhow::Result<
         .canonicalize()
         .with_context(|| format!("failed to resolve {}", output.display()))?;
 
+    let mut packages = if archives {
+        match run_archives(source, &output, opts) {
+            Ok(reports) => reports,
+            Err(err) if !files.is_empty() => {
+                eprintln!("skipped archives: {err:#}");
+                Vec::new()
+            }
+            Err(err) => return Err(err),
+        }
+    } else {
+        Vec::new()
+    };
+    if files.is_empty() {
+        return finish_batch(source, &output, opts, started, 1, packages);
+    }
+
     // Package names available to satisfy imports: everything scanned plus
     // whatever sits in the --search folders.
     let mut known: Vec<String> = files.iter().map(|f| package_name(f)).collect();
+    if source.is_file() {
+        let local = source
+            .canonicalize()
+            .unwrap_or_else(|_| source.to_path_buf());
+        known.extend(package_names_in(&default_search_dirs(&local, &[])));
+    }
     for dir in &opts.search {
         known.extend(package_names_in(&expand_search_dir(dir)));
     }
@@ -247,11 +270,23 @@ pub fn run(source: &Path, output: &Path, opts: &BatchOptions) -> anyhow::Result<
         }
     });
 
-    let mut packages: Vec<PackageReport> = reports
-        .into_iter()
-        .map(|m| m.into_inner().unwrap().expect("every package is processed"))
-        .collect();
-    hash_outputs(&output, &mut packages);
+    packages.extend(
+        reports
+            .into_iter()
+            .map(|m| m.into_inner().unwrap().expect("every package is processed")),
+    );
+    finish_batch(source, &output, opts, started, jobs, packages)
+}
+
+fn finish_batch(
+    source: &Path,
+    output: &Path,
+    opts: &BatchOptions,
+    started: Instant,
+    jobs: usize,
+    mut packages: Vec<PackageReport>,
+) -> anyhow::Result<()> {
+    hash_outputs(output, &mut packages);
     let mut summary = Summary {
         packages: packages.len(),
         ..Summary::default()
@@ -311,14 +346,13 @@ fn has_archives(root: &Path) -> bool {
 }
 
 /// `batch` over UE4/UE5 archives (`--game`, or a folder holding .pak/.utoc):
-/// every static/skeletal mesh to glTF and every Texture2D to PNG, in
-/// process, mirroring the package paths under `output`.
+/// convert each mesh, texture and sound in process, mirroring package
+/// paths under `output`.
 fn run_archives(
     source: &Path,
     output: &Path,
     opts: &BatchOptions,
-    started: Instant,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<PackageReport>> {
     let prev_ver = unrealizer_core::package::ue_version::default_version();
     let opened;
     let g = match super::ue45::game()? {
@@ -329,6 +363,7 @@ fn run_archives(
                 super::ue45::key()?,
             )
             .with_context(|| format!("failed to open the archives under {}", source.display()))?;
+            warn_skipped_archives(&opened, std::io::stderr().lock())?;
             if prev_ver.is_none() && opened.detect_ut4() {
                 unrealizer_core::package::ue_version::set_default(Some(
                     unrealizer_core::package::ue_version::UT4,
@@ -337,9 +372,19 @@ fn run_archives(
             &opened
         }
     };
-    let res = run_archives_inner(source, g, output, opts, started);
+    let res = run_archives_inner(source, g, output, opts);
     unrealizer_core::package::ue_version::set_default(prev_ver);
     res
+}
+
+fn warn_skipped_archives(
+    g: &unrealizer_core::archive::GameFiles,
+    mut out: impl std::io::Write,
+) -> std::io::Result<()> {
+    for (path, reason) in &g.skipped {
+        writeln!(out, "skipped {}: {reason}", path.display())?;
+    }
+    Ok(())
 }
 
 fn run_archives_inner(
@@ -347,14 +392,14 @@ fn run_archives_inner(
     g: &unrealizer_core::archive::GameFiles,
     output: &Path,
     opts: &BatchOptions,
-    started: Instant,
-) -> anyhow::Result<()> {
-    std::fs::create_dir_all(output)
-        .with_context(|| format!("failed to create {}", output.display()))?;
-    let output = output
-        .canonicalize()
-        .with_context(|| format!("failed to resolve {}", output.display()))?;
-    let packages = g.packages();
+) -> anyhow::Result<Vec<PackageReport>> {
+    // With `--game`, naming the archives themselves still means everything.
+    let packages = if super::ue45::using_game() && !has_archives(source) {
+        g.select_packages(&source.to_string_lossy())?
+    } else {
+        g.packages()
+    };
+    let mut used = HashSet::new();
     eprintln!(
         "{} {} package(s) in {} archive(s) under {}",
         if opts.check_only {
@@ -399,20 +444,11 @@ fn run_archives_inner(
             }
         };
         rep.bytes = loaded.data.len() as u64;
-        let classes: Vec<String> = loaded
-            .package
-            .exports
-            .iter()
-            .map(|e| export_class_name(&loaded.package, e))
-            .collect();
-        let mesh = classes
-            .iter()
-            .any(|c| c == "StaticMesh" || c == "SkeletalMesh");
-        let texture = classes.iter().any(|c| c == "Texture2D");
-        let sound = classes.iter().any(|c| c == "SoundWave");
         if opts.check_only {
+            rep.contents = Some(PackageContents::of(&loaded.package));
             rep.status = "readable";
-        } else if mesh || texture || sound {
+        } else {
+            let mut result = WorkerResult::default();
             let Some(safe_path) = unrealizer_core::archive::sanitize_archive_path(path) else {
                 rep.status = "failed";
                 rep.notes.push(format!("unsafe archive path `{path}`"));
@@ -420,82 +456,66 @@ fn run_archives_inner(
                 continue;
             };
             let stem = &safe_path[..safe_path.rfind('.').unwrap_or(safe_path.len())];
-            let out = output.join(stem);
-            let result = catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<Vec<PathBuf>> {
-                std::fs::create_dir_all(out.parent().unwrap_or(&output))?;
-                if mesh {
-                    let m = super::ue45::read_mesh(&loaded)?;
-                    let mut os = out.as_os_str().to_os_string();
-                    os.push(".gltf");
-                    let gltf = PathBuf::from(os);
-                    super::export_mesh::write_gltf(&m, &gltf)?;
-                    Ok(vec![gltf])
-                } else if texture {
-                    // The first Texture2D keeps the package's name; further
-                    // ones (font pages) get `<package>_<texture>.png`.
-                    let names: Vec<&str> = loaded
-                        .package
-                        .exports
-                        .iter()
-                        .zip(&classes)
-                        .filter(|(_, c)| *c == "Texture2D")
-                        .map(|(e, _)| e.object_name.as_str())
-                        .collect();
-                    let mut pngs = Vec::with_capacity(names.len());
-                    for (i, name) in names.iter().enumerate() {
-                        let t = super::ue45::read_texture(&loaded, Some(name))?;
-                        let mut os = out.as_os_str().to_os_string();
-                        if i > 0 {
-                            os.push(format!("_{}", safe_name(name)));
-                        }
-                        os.push(".png");
-                        let png = PathBuf::from(os);
-                        std::fs::write(
-                            &png,
-                            unrealizer_core::export::png::encode_texture_png(&t)?,
-                        )?;
-                        pngs.push(png);
-                    }
-                    Ok(pngs)
+            let mut counts = [0; 3];
+            for (index, export) in loaded.package.exports.iter().enumerate() {
+                if export.object_name.starts_with("Default__") {
+                    continue;
+                }
+                let class = export_class_name(&loaded.package, export);
+                let kind = match class.as_str() {
+                    "StaticMesh" | "SkeletalMesh" => 0,
+                    "Texture2D" => 1,
+                    "SoundWave" => 2,
+                    _ => continue,
+                };
+                let name = &export.object_name;
+                let base = if counts[kind] == 0 {
+                    stem.to_owned()
                 } else {
-                    let s = unrealizer_core::assets::sound::read_first_sound_with_bulk(
-                        &loaded.package,
-                        &loaded.data,
-                        loaded.bulk.as_deref(),
-                    )?;
-                    let mut os = out.as_os_str().to_os_string();
-                    os.push(".");
-                    os.push(s.format.extension());
-                    let dest = PathBuf::from(os);
-                    std::fs::write(&dest, &s.data)?;
-                    Ok(vec![dest])
-                }
-            }));
-            match result {
-                Ok(Ok(files)) => {
-                    rep.status = "converted";
-                    for file in files {
-                        if let Ok(rel) = file.strip_prefix(&output) {
-                            rep.outputs.push(rel.display().to_string());
+                    format!("{stem}_{}", safe_name(name))
+                };
+                counts[kind] += 1;
+                item(&mut result, &format!("{class} {name}"), || {
+                    use unrealizer_core::assets::ue45;
+                    let pkg = &loaded.package;
+                    let data = &loaded.data;
+                    let bulk = loaded.bulk.as_deref();
+                    let mut write = |path: &Path, bytes: &[u8]| -> anyhow::Result<()> {
+                        std::fs::create_dir_all(path.parent().unwrap_or(output))?;
+                        std::fs::write(path, bytes)?;
+                        rep.outputs
+                            .push(path.strip_prefix(output)?.display().to_string());
+                        Ok(())
+                    };
+                    match class.as_str() {
+                        "Texture2D" => {
+                            let t = ue45::texture::read_texture(pkg, export, data, bulk)?;
+                            let png = unique_output(&mut used, output, &base, ".png");
+                            write(&png, &unrealizer_core::export::encode_texture_png(&t)?)
+                        }
+                        "SoundWave" => {
+                            let sound = read_sound_export(pkg, index, data, bulk)?;
+                            let ext = format!(".{}", sound.format.extension());
+                            write(&unique_output(&mut used, output, &base, &ext), &sound.data)
+                        }
+                        _ => {
+                            let mesh = if class == "SkeletalMesh" {
+                                ue45::skeletal_mesh::read_skeletal_mesh(pkg, export, data, bulk)?
+                            } else {
+                                ue45::static_mesh::read_static_mesh(pkg, export, data, bulk)?
+                            };
+                            let resolved =
+                                ue45::material::resolve_mesh_materials(&loaded, &mesh, &mut |p| {
+                                    g.load_package(p)
+                                });
+                            rep.notes.extend(resolved.warnings.iter().cloned());
+                            let bin = unique_output(&mut used, output, &base, ".bin");
+                            write_archive_mesh(&loaded.path, mesh, resolved, &bin, &mut used, write)
                         }
                     }
-                }
-                Ok(Err(e)) if is_saved_empty_error(&e) => {
-                    rep.status = "nothing-to-convert";
-                    rep.notes.push(format!(
-                        "{} is saved empty in the package (nothing to convert).",
-                        rep.path
-                    ));
-                }
-                Ok(Err(e)) => {
-                    rep.status = "failed";
-                    rep.notes.push(format!("{e:#}"));
-                }
-                Err(_) => {
-                    rep.status = "failed";
-                    rep.notes.push("the reader crashed on this package".into());
-                }
+                });
             }
+            finish_worker(&mut rep, Ok(result));
         }
         eprintln!(
             "[{:>width$}/{total}] {} {}",
@@ -506,42 +526,80 @@ fn run_archives_inner(
         );
         reports.push(rep);
     }
-    let mut summary = Summary {
-        packages: reports.len(),
-        ..Summary::default()
+    Ok(reports)
+}
+
+fn write_archive_mesh(
+    source: &str,
+    mesh: unrealizer_core::ir::IrSkeletalMesh,
+    resolved: unrealizer_core::assets::ue45::material::ResolvedMeshMaterials,
+    bin: &Path,
+    used: &mut HashSet<PathBuf>,
+    mut write: impl FnMut(&Path, &[u8]) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    use unrealizer_core::export::{encode_texture_png, gltf};
+    use unrealizer_core::ir::{closure::CharacterSource, CharacterClosure, IrCharacter};
+
+    let dir = bin.parent().context("missing mesh folder")?;
+    let bin_uri = bin
+        .file_name()
+        .context("missing mesh filename")?
+        .to_string_lossy();
+    let stem = gltf::sanitize_file_stem(bin_uri.strip_suffix(".bin").unwrap_or(&bin_uri), "mesh");
+    let mut character = IrCharacter::new(mesh.name.clone());
+    character.skeleton = mesh.skeleton.clone();
+    character.mesh = mesh;
+    let package = Path::new(source).file_stem().unwrap_or_default();
+    let src = CharacterSource::Ue45Package {
+        path: source.to_owned(),
+        package_name: package.to_string_lossy().into_owned(),
+        object_name: Some(character.name.clone()),
     };
-    for p in &reports {
-        summary.files_written += p.outputs.len();
-        match p.status {
-            "converted" => summary.converted += 1,
-            "failed" => summary.failed += 1,
-            "unreadable" => summary.unreadable += 1,
-            "nothing-to-convert" => summary.nothing_to_convert += 1,
-            _ => summary.readable += 1,
+    let mut closure = CharacterClosure::new(src, character);
+    closure.materials = resolved.materials.into_iter().map(Some).collect();
+    closure.textures = resolved.diffuse_textures;
+    closure.normal_textures = resolved.normal_textures;
+    closure.emissive_textures = resolved.emissive_textures;
+    let maps = gltf::TextureFileAllocator::new().alloc_slot_maps(
+        closure.materials.len(),
+        &closure.textures,
+        &closure.normal_textures,
+        &closure.emissive_textures,
+    );
+    // Each mesh owns its texture folder. An archive may also contain loose pages there.
+    let texture_dir = loop {
+        let path = unique_output(used, dir, &stem, "_textures");
+        if !maps
+            .iter()
+            .any(|(name, _)| used.contains(&output_key(&path.join(name))))
+        {
+            break path;
         }
-    }
-    let report = BatchReport {
-        tool_version: env!("CARGO_PKG_VERSION"),
-        source: source.display().to_string(),
-        output: output.display().to_string(),
-        check_only: opts.check_only,
-        asked: Asked::of(opts, 1),
-        seconds: (started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
-        summary,
-        packages: {
-            hash_outputs(&output, &mut reports);
-            reports
-        },
     };
-    let report_path = output.join("batch-report.json");
-    std::fs::write(&report_path, serde_json::to_string_pretty(&report)?)
-        .with_context(|| format!("failed to write {}", report_path.display()))?;
-    if opts.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+    let uri = texture_dir
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let doc = if closure.character.skeleton.bones.is_empty() {
+        gltf::export_mesh_with_materials(
+            &closure.character.mesh,
+            &closure.materials,
+            &closure.textures,
+            &closure.normal_textures,
+            &closure.emissive_textures,
+            &bin_uri,
+            &uri,
+        )?
     } else {
-        print_summary(&report, &report_path);
+        gltf::export_closure(&closure, &bin_uri, &uri)?
+    };
+    for (name, texture) in maps {
+        let path = texture_dir.join(name);
+        used.insert(output_key(&path));
+        write(&path, &encode_texture_png(texture)?)?;
     }
-    Ok(())
+    write(bin, &doc.bin)?;
+    write(&bin.with_extension("gltf"), doc.json.as_bytes())
 }
 
 /// Every package file under `root` (or `root` itself), sorted.
@@ -735,6 +793,13 @@ fn process(
     }
     report.engine = Some(engine);
     let convertible = has_convertible(&contents);
+    if !opts.check_only && !convertible {
+        skipped_content_notes(
+            &mut report.notes,
+            contents.music.len(),
+            contents.procedural_textures,
+        );
+    }
     report.contents = Some(contents);
 
     if opts.check_only {
@@ -752,6 +817,11 @@ fn process(
         .into_iter()
         .filter_map(|p| p.strip_prefix(output).ok().map(|r| r.display().to_string()))
         .collect();
+    finish_worker(&mut report, worker);
+    report
+}
+
+fn finish_worker(report: &mut PackageReport, worker: Result<WorkerResult, Problem>) {
     match worker {
         Ok(result) => {
             report.notes.extend(result.notes);
@@ -779,7 +849,6 @@ fn process(
         // Everything in it was skipped as unsupported; the notes say why.
         (true, true) => "nothing-to-convert",
     };
-    report
 }
 
 fn has_convertible(c: &PackageContents) -> bool {
@@ -1029,10 +1098,10 @@ fn print_summary(report: &BatchReport, report_path: &Path) {
 // `batch-package`: the per-package worker (run as a child process).
 // ---------------------------------------------------------------------------
 
-struct TempBatchDir(PathBuf);
+pub(super) struct TempBatchDir(PathBuf);
 
 impl TempBatchDir {
-    fn new() -> anyhow::Result<Self> {
+    pub(super) fn new() -> anyhow::Result<Self> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1053,7 +1122,7 @@ impl TempBatchDir {
         anyhow::bail!("could not create unique temporary batch directory")
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -1126,22 +1195,21 @@ pub fn run_package(source: &Path, output: &Path, search: &[PathBuf]) -> anyhow::
     } else {
         convert_items(&pkg, &raw, src, output, search, &mut result);
     }
-    if !contents.music.is_empty() {
-        result.notes.push(format!(
-            "{} music track(s) skipped: music export isn't supported yet.",
-            contents.music.len()
-        ));
-    }
+    skipped_content_notes(&mut result.notes, contents.music.len(), 0);
 
     println!("{}", serde_json::to_string(&result)?);
     Ok(())
+}
+
+fn output_key(path: &Path) -> PathBuf {
+    PathBuf::from(path.to_string_lossy().to_lowercase())
 }
 
 /// Reserve names after sanitization, including suffixes other exports already use.
 fn unique_output(used: &mut HashSet<PathBuf>, dir: &Path, stem: &str, suffix: &str) -> PathBuf {
     let mut file = format!("{stem}{suffix}");
     let mut n = 1;
-    while !used.insert(dir.join(file.to_lowercase())) {
+    while !used.insert(output_key(&dir.join(&file))) {
         file = format!("{stem}_{n}{suffix}");
         n += 1;
     }
@@ -1210,7 +1278,7 @@ fn convert_items(
                         &dest,
                         None,
                         &[],
-                        &[],
+                        search,
                         &[],
                         &super::convert::BakeSkeletalOptions::default(),
                         false,
@@ -1300,8 +1368,17 @@ fn convert_items(
             "{cubemaps} cubemap(s) skipped: a cubemap only points at its six face textures, which are exported on their own."
         ));
     }
+    skipped_content_notes(&mut result.notes, 0, procedural);
+}
+
+fn skipped_content_notes(notes: &mut Vec<String>, music: usize, procedural: usize) {
+    if music > 0 {
+        notes.push(format!(
+            "{music} music track(s) skipped: music export isn't supported yet."
+        ));
+    }
     if procedural > 0 {
-        result.notes.push(format!(
+        notes.push(format!(
             "{procedural} procedural texture(s) (fire, water, ice...) skipped: the game generates them while it runs."
         ));
     }
@@ -1362,9 +1439,324 @@ fn safe_name(name: &str) -> String {
     }
 }
 
+/// A small stored v2 pak. None points past EOF to simulate an unreadable entry.
+#[cfg(test)]
+pub(super) fn test_pak(files: &[(&str, Option<&[u8]>)]) -> (TempBatchDir, PathBuf) {
+    let dir = TempBatchDir::new().unwrap();
+    let pak = dir.path().join("test.pak");
+    let mut bytes = Vec::new();
+    let mut index = vec![0; 4];
+    index.extend((files.len() as u32).to_le_bytes());
+    for &(name, data) in files {
+        let offset = if data.is_some() {
+            bytes.len() as u64
+        } else {
+            u64::MAX
+        };
+        let data = data.unwrap_or(b"missing");
+        let mut header = offset.to_le_bytes().to_vec();
+        header.extend((data.len() as u64).to_le_bytes().repeat(2));
+        header.extend([0; 24]);
+        index.extend((name.len() as u32 + 1).to_le_bytes());
+        index.extend(name.as_bytes());
+        index.push(0);
+        index.extend(&header);
+        bytes.extend(header);
+        bytes.extend(data);
+    }
+    let offset = bytes.len() as u64;
+    bytes.extend(&index);
+    bytes.extend(unrealizer_core::archive::pak::PAK_MAGIC.to_le_bytes());
+    bytes.extend(2u32.to_le_bytes());
+    bytes.extend(offset.to_le_bytes());
+    bytes.extend((index.len() as u64).to_le_bytes());
+    bytes.extend([0; 20]);
+    std::fs::write(&pak, bytes).unwrap();
+    (dir, pak)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use unrealizer_core::convert::write::{
+        ue45::{materialize_texture, write_package},
+        ConvertedPackage,
+    };
+    use unrealizer_core::ir::{IrTexture, IrTextureMip};
+
+    fn batch_report(source: &Path, output: &Path, check_only: bool) -> serde_json::Value {
+        let opts = BatchOptions {
+            check_only,
+            search: Vec::new(),
+            jobs: Some(1),
+            timeout: Duration::from_secs(600),
+            json: false,
+        };
+        run(source, output, &opts).unwrap();
+        serde_json::from_slice(&std::fs::read(output.join("batch-report.json")).unwrap()).unwrap()
+    }
+
+    fn pixel(name: &str, red: u8) -> IrTexture {
+        let mut t = IrTexture::new(name);
+        t.push_mip(IrTextureMip::new(1, 1, vec![red, 0, 0, 255]).unwrap())
+            .unwrap();
+        t
+    }
+
+    fn pages(names: &[&str]) -> Vec<u8> {
+        let mut pkg = ConvertedPackage::default();
+        for (i, name) in names.iter().enumerate() {
+            let mut t = materialize_texture("src.utx", &pixel(name, i as u8)).unwrap();
+            pkg.add_export(t.export_entries.remove(0));
+        }
+        write_package(&pkg).unwrap()
+    }
+
+    #[test]
+    fn archive_pages_do_not_overwrite_other_packages() {
+        let (dir, pak) = test_pak(&[
+            ("Font.uasset", Some(&pages(&["Cover", "Small"]))),
+            ("Font_Small.uasset", Some(&pages(&["Other"]))),
+        ]);
+        let out = dir.path().join("out");
+        let report = batch_report(&pak, &out, false);
+        assert_eq!(report["summary"]["files_written"], 3);
+        for (i, file, red) in [(0usize, "Font_Small.png", 1), (1, "Font_Small_1.png", 0)] {
+            let path = out.join(file);
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                unrealizer_core::export::encode_texture_png(&pixel("page", red)).unwrap()
+            );
+            assert_eq!(
+                report["packages"][i]["output_sha256"][file],
+                sha256_file(&path).unwrap()
+            );
+        }
+    }
+
+    // Retarget a UE4.27 class import's ObjectName to an existing name.
+    fn set_import_name(data: &mut [u8], import: usize, name: &str) {
+        let parsed = Package::parse(data).unwrap();
+        let index = parsed.names.iter().position(|n| n.name == name).unwrap();
+        let offset = parsed.header.import_offset as usize + import * 28 + 20;
+        data[offset..offset + 4].copy_from_slice(&(index as i32).to_le_bytes());
+    }
+
+    #[test]
+    fn archive_exports_both_sounds_and_texture() {
+        use unrealizer_core::convert::write::ExportEntry;
+        let mut pkg = materialize_texture("src.utx", &pixel("Cover", 0)).unwrap();
+        let wav = unrealizer_core::codecs::audio::write_pcm_wav(1, 22050, 16, &[0, 0]);
+        for name in ["SoundWave", "Second"] {
+            pkg.add_export(ExportEntry {
+                class_name: "Material".into(),
+                object_name: name.into(),
+                path_name: name.into(),
+                serialized_bytes: wav.clone(),
+            });
+        }
+        let mut data = write_package(&pkg).unwrap();
+        set_import_name(&mut data, 2, "SoundWave");
+        let (dir, pak) = test_pak(&[("Mixed.uasset", Some(&data))]);
+        let out = dir.path().join("out");
+        let report = batch_report(&pak, &out, false);
+        assert_eq!(report["summary"]["files_written"], 3);
+        assert!(out.join("Mixed.png").is_file());
+        for file in ["Mixed.wav", "Mixed_Second.wav"] {
+            assert_eq!(std::fs::read(out.join(file)).unwrap(), wav);
+        }
+    }
+
+    #[test]
+    fn archive_keeps_pages_around_a_failure() {
+        let (dir, pak) = test_pak(&[("Font.uasset", Some(&pages(&["Cover", "Bad", "Last"])))]);
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(out.join("Font_Bad.png")).unwrap();
+        let report = batch_report(&pak, &out, false);
+        assert_eq!(report["summary"]["partial"], 1);
+        let pkg = &report["packages"][0];
+        assert_eq!(
+            pkg["outputs"],
+            serde_json::json!(["Font.png", "Font_Last.png"])
+        );
+        assert_eq!(pkg["problems"].as_array().unwrap().len(), 1);
+        assert!(pkg["problems"][0]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Bad"));
+    }
+
+    #[test]
+    fn archive_uses_numeric_page_pixels() {
+        let (dir, pak) = test_pak(&[("Font.uasset", Some(&pages(&["Cover", "0"])))]);
+        let out = dir.path().join("out");
+        batch_report(&pak, &out, false);
+        for (path, red) in [("Font.png", 0), ("Font_0.png", 1)] {
+            assert_eq!(
+                std::fs::read(out.join(path)).unwrap(),
+                unrealizer_core::export::encode_texture_png(&pixel("page", red)).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn archive_check_lists_contents() {
+        let (dir, pak) = test_pak(&[("Font.uasset", Some(&pages(&["Cover", "Small"])))]);
+        let out = dir.path().join("out");
+        let report = batch_report(&pak, &out, true);
+        assert_eq!(
+            report["packages"][0]["contents"]["textures"],
+            serde_json::json!(["Cover", "Small"])
+        );
+        assert!(!out.join("Font.png").exists());
+    }
+
+    fn triangle_files() -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        use unrealizer_core::assets::ue45::material::ResolvedMeshMaterials;
+        use unrealizer_core::ir::{
+            material::IrMaterial, IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrVertex,
+        };
+        let mut mesh = IrSkeletalMesh::new("Tri");
+        for pos in [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]] {
+            mesh.vertices.push(IrVertex::new(pos, [0.; 2]));
+        }
+        mesh.indices = vec![0, 1, 2];
+        mesh.materials.push(IrMeshMaterial::default());
+        mesh.sections.push(IrMeshSection {
+            material_index: 0,
+            first_index: 0,
+            index_count: 3,
+        });
+        let resolved = ResolvedMeshMaterials {
+            materials: vec![IrMaterial::new("Wall")],
+            diffuse_textures: vec![Some(pixel("Brick", 127))],
+            ..Default::default()
+        };
+        let mut files = std::collections::BTreeMap::new();
+        write_archive_mesh(
+            "Tri.uasset",
+            mesh,
+            resolved,
+            Path::new("Out/Tri.bin"),
+            &mut HashSet::new(),
+            |path, bytes| {
+                files.insert(path.to_owned(), bytes.to_vec());
+                Ok(())
+            },
+        )
+        .unwrap();
+        files
+    }
+
+    #[test]
+    fn archive_mesh_references_written_texture() {
+        let files = triangle_files();
+        let doc: serde_json::Value =
+            serde_json::from_slice(&files[Path::new("Out/Tri.gltf")]).unwrap();
+        assert_eq!(
+            doc["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"]["index"],
+            0
+        );
+        let png = Path::new("Out").join(doc["images"][0]["uri"].as_str().unwrap());
+        assert_eq!(
+            files[&png],
+            unrealizer_core::export::encode_texture_png(&pixel("Brick", 127)).unwrap()
+        );
+    }
+
+    #[test]
+    fn archive_mesh_records_bin() {
+        let files = triangle_files();
+        let doc: serde_json::Value =
+            serde_json::from_slice(&files[Path::new("Out/Tri.gltf")]).unwrap();
+        assert_eq!(doc["buffers"][0]["uri"], "Tri.bin");
+        assert!(!files[Path::new("Out/Tri.bin")].is_empty());
+    }
+
+    #[test]
+    fn single_file_check_finds_neighbor() {
+        use unrealizer_core::convert::write::uax::{write_uax, UaxTarget};
+        let dir = TempBatchDir::new().unwrap();
+        let src = dir.path().join("Example.uax");
+        let mut data = write_uax(UaxTarget::Ut99, None, &[]).unwrap();
+        let pos = data.windows(6).position(|w| w == b"Engine").unwrap();
+        data[pos..pos + 6].copy_from_slice(b"QzSide");
+        std::fs::write(&src, data).unwrap();
+        let out = dir.path().join("out");
+        let absent = batch_report(&src, &out, true);
+        assert!(absent["packages"][0]["find_online"]["QzSide"].is_string());
+        std::fs::write(dir.path().join("QzSide.u"), pages(&["Other"])).unwrap();
+        let present = batch_report(&src, &out, true);
+        assert!(present["packages"][0]["find_online"]["QzSide"].is_null());
+    }
+
+    #[test]
+    fn skipped_only_package_explains_music() {
+        use unrealizer_core::convert::write::uax::{write_uax, UaxSound, UaxTarget};
+        let dir = TempBatchDir::new().unwrap();
+        let src = dir.path().join("Test.umx");
+        let wav = unrealizer_core::codecs::audio::write_pcm_wav(1, 22050, 16, &[0, 0]);
+        let mut data = write_uax(
+            UaxTarget::Ut99,
+            None,
+            &[UaxSound {
+                name: "Track",
+                wav: &wav,
+            }],
+        )
+        .unwrap();
+        let pos = data.windows(5).position(|w| w == b"Sound").unwrap();
+        data[pos..pos + 5].copy_from_slice(b"Music");
+        std::fs::write(&src, data).unwrap();
+        let report = batch_report(&src, &dir.path().join("out"), false);
+        let pkg = &report["packages"][0];
+        assert_eq!(pkg["status"], "nothing-to-convert");
+        assert!(pkg["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap().contains("1 music track")));
+    }
+
+    #[test]
+    fn skipped_only_package_explains_procedural_textures() {
+        let dir = TempBatchDir::new().unwrap();
+        let src = dir.path().join("Test.uasset");
+        let mut data = pages(&["FireTexture", "Steam"]);
+        set_import_name(&mut data, 0, "FireTexture");
+        std::fs::write(&src, data).unwrap();
+        let report = batch_report(&src, &dir.path().join("out"), false);
+        let pkg = &report["packages"][0];
+        assert_eq!(pkg["status"], "nothing-to-convert");
+        assert!(pkg["notes"][0]
+            .as_str()
+            .unwrap()
+            .contains("2 procedural texture"));
+    }
+
+    #[test]
+    fn checks_loose_and_archived_packages_together() {
+        let (dir, _) = test_pak(&[("Packed.uasset", Some(&pages(&["A"])))]);
+        std::fs::write(dir.path().join("Loose.uasset"), pages(&["B"])).unwrap();
+        let report = batch_report(dir.path(), &dir.path().join("out"), true);
+        assert_eq!(report["summary"]["readable"], 2);
+        assert_eq!(report["packages"][0]["path"], "Packed.uasset");
+        assert_eq!(report["packages"][1]["path"], "Loose.uasset");
+    }
+
+    #[test]
+    fn warns_about_skipped_archives() {
+        let (dir, _) = test_pak(&[("ok.txt", Some(b"x"))]);
+        std::fs::write(dir.path().join("bad.pak"), b"broken").unwrap();
+        let game =
+            unrealizer_core::archive::GameFiles::open(&[dir.path().to_owned()], None).unwrap();
+        let mut out = Vec::new();
+        warn_skipped_archives(&game, &mut out).unwrap();
+        let warning = String::from_utf8(out).unwrap();
+        assert!(warning.contains("bad.pak"));
+        assert!(warning.contains(&game.skipped[0].1));
+    }
 
     #[test]
     fn package_name_strips_every_extension() {

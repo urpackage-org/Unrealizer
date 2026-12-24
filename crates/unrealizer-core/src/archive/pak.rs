@@ -116,6 +116,7 @@ pub struct PakEntry {
     /// Codec name (`Zlib`, `Oodle`, ...) or `None` when stored.
     pub compression: Option<String>,
     pub encrypted: bool,
+    deleted: bool,
     blocks: Vec<Block>,
     compression_block_size: u32,
     /// Size of the copy of this entry's header in front of its data.
@@ -127,6 +128,7 @@ pub struct PakFile {
     pub mount_point: String,
     pub index_encrypted: bool,
     pub entries: Vec<PakEntry>,
+    pub(super) deleted: Vec<String>,
     source: Arc<dyn ReadAt>,
     key: Option<AesKey>,
 }
@@ -300,6 +302,7 @@ fn read_entry(c: &mut Cursor, footer: &Footer, name: String) -> Result<PakEntry>
         compressed_size,
         compression: compression.clone(),
         encrypted: flags & 1 != 0,
+        deleted: v.major() >= 6 && flags & 2 != 0,
         header_size: entry_header_size(v, raw_method != 0, blocks.len()),
         blocks,
         compression_block_size,
@@ -367,6 +370,7 @@ fn read_encoded_entry(c: &mut Cursor, footer: &Footer, name: String) -> Result<P
         compressed_size,
         compression: method_for_slot(footer, raw_method),
         encrypted,
+        deleted: false,
         blocks,
         compression_block_size,
         header_size,
@@ -425,6 +429,7 @@ impl PakFile {
         })?;
         let count = c.u32()? as usize;
         let mut entries = Vec::new();
+        let mut deleted = Vec::new();
         if footer.version.major() >= 10 {
             c.u64()?; // path hash seed
             if c.u32()? != 0 {
@@ -459,10 +464,11 @@ impl PakFile {
                 for _ in 0..files {
                     let file = d.fstring()?;
                     let at = d.i32()?;
-                    if at == i32::MIN {
-                        continue; // deleted
-                    }
                     let name = clean_path(&mount_point, &format!("{dir}{file}"))?;
+                    if at == i32::MIN {
+                        deleted.push(name);
+                        continue;
+                    }
                     let entry = if at >= 0 {
                         let mut e = Cursor::new(&encoded);
                         e.pos = at as usize;
@@ -487,12 +493,19 @@ impl PakFile {
                 entries.push(read_entry(&mut c, &footer, name)?);
             }
         }
+        entries.retain_mut(|entry| {
+            if entry.deleted {
+                deleted.push(std::mem::take(&mut entry.name));
+            }
+            !entry.deleted
+        });
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(Self {
             version: footer.version,
             mount_point,
             index_encrypted: footer.index_encrypted,
             entries,
+            deleted,
             source,
             key,
         })
@@ -512,9 +525,12 @@ impl PakFile {
             })
             .or_else(|| {
                 let tail = format!("/{}", name.to_ascii_lowercase());
-                self.entries
+                let mut matches = self
+                    .entries
                     .iter()
-                    .find(|e| e.name.to_ascii_lowercase().ends_with(&tail))
+                    .filter(|e| e.name.to_ascii_lowercase().ends_with(&tail));
+                let first = matches.next()?;
+                matches.next().is_none().then_some(first)
             })
     }
 
@@ -533,6 +549,15 @@ impl PakFile {
                     offset: e.offset,
                     message: format!("`{}` data offset overflow", e.name),
                 })?;
+        if e.compression.is_none() && e.compressed_size != e.size {
+            return Err(ParseError::InvalidData {
+                offset: e.offset,
+                message: format!(
+                    "`{}` stored size {} differs from size {}",
+                    e.name, e.compressed_size, e.size
+                ),
+            });
+        }
         let stored = if e.encrypted {
             align16(e.compressed_size).ok_or_else(|| ParseError::InvalidData {
                 offset: e.offset,

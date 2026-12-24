@@ -54,6 +54,7 @@ pub fn run_archives(
         return Ok(());
     }
     let mut written = 0;
+    let mut skipped = 0;
     let mut failed = 0;
     for e in wanted {
         let Some(safe) = unrealizer_core::archive::sanitize_archive_path(&e.path) else {
@@ -66,15 +67,30 @@ pub fn run_archives(
             continue;
         }
         let dest = output.join(rel);
-        if dest.exists() {
-            continue;
+        match dest.symlink_metadata() {
+            Ok(meta) if meta.is_file() && meta.len() == e.size => {
+                skipped += 1;
+                continue;
+            }
+            Ok(_) => {
+                eprintln!(
+                    "{} already exists but is not a file of {} bytes, leaving it untouched (delete it or unpack into another folder)",
+                    dest.display(),
+                    e.size
+                );
+                failed += 1;
+                continue;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
         match vfs.read(&e.path) {
             Ok(bytes) => {
                 if let Some(d) = dest.parent() {
                     std::fs::create_dir_all(d)?;
                 }
-                std::fs::write(&dest, bytes)?;
+                use std::io::Write;
+                std::fs::File::create_new(&dest)?.write_all(&bytes)?;
                 written += 1;
             }
             Err(err) => {
@@ -84,8 +100,11 @@ pub fn run_archives(
         }
     }
     println!("Unpacked {written} files into {}", output.display());
+    if skipped > 0 {
+        println!("Skipped {skipped} existing files of the expected size.");
+    }
     if failed > 0 {
-        println!("{failed} files could not be read (see above)");
+        anyhow::bail!("{failed} files could not be unpacked (see above)");
     }
     println!("Next: unrealizer scan {}", output.display());
     Ok(())
@@ -116,4 +135,26 @@ pub fn run(container: &Path, output: &Path, list_only: bool) -> anyhow::Result<(
     println!("Unpacked {} files into {}", written.len(), output.display());
     println!("Next: unrealizer scan {}", output.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::batch::test_pak;
+    use super::*;
+
+    #[test]
+    fn unpack_preserves_and_reports_wrong_size() {
+        let (dir, pak) = test_pak(&[("a.txt", Some(b"long"))]);
+        let dest = dir.path().join("a.txt");
+        std::fs::write(&dest, b"x").unwrap();
+        assert!(run_archives(&[pak], dir.path(), false, None, None).is_err());
+        assert_eq!(std::fs::read(dest).unwrap(), b"x");
+    }
+
+    #[test]
+    fn unpack_fails_on_unreadable_entry() {
+        let (dir, pak) = test_pak(&[("bad.txt", None)]);
+        assert!(run_archives(&[pak], dir.path(), false, None, None).is_err());
+        assert!(!dir.path().join("bad.txt").exists());
+    }
 }

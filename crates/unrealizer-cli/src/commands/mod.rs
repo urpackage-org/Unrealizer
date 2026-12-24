@@ -126,16 +126,6 @@ pub(super) fn write_json_atomic(
         .with_context(|| format!("failed to write {}", path.display()))
 }
 
-/// Write `value` as pretty JSON through a buffer: straight to a `File`,
-/// every small token became its own write call.
-pub(crate) fn write_json(file: std::fs::File, value: &impl serde::Serialize) -> anyhow::Result<()> {
-    use std::io::Write;
-    let mut out = std::io::BufWriter::new(file);
-    serde_json::to_writer_pretty(&mut out, value)?;
-    out.flush()?;
-    Ok(())
-}
-
 static ONE_THREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Keep this process's own work on one thread: a batch worker runs beside

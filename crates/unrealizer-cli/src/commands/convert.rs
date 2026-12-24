@@ -685,7 +685,7 @@ fn run_gltf_closure(
             package_name,
             object_name: asset.map(String::from),
         };
-        let dirs = unrealizer_core::convert::map::default_search_dirs(source, &[]);
+        let dirs = unrealizer_core::convert::map::default_search_dirs(source, search);
         if unrealizer_core::assets::ue1::has_skeletal_mesh(&pkg, asset) {
             load_ue1_skeletal_closure(src, &pkg, &data, asset, &skin_refs, &dirs)
         } else {
@@ -703,7 +703,7 @@ fn run_gltf_closure(
             asset,
         )
         .map(|mut closure| {
-            let mut dirs = unrealizer_core::convert::map::default_search_dirs(source, &[]);
+            let mut dirs = unrealizer_core::convert::map::default_search_dirs(source, search);
             append_skin_dirs(&mut dirs, skins);
             unrealizer_core::convert::character::resolve_ue3_slots_from_search(
                 &mut closure,
@@ -726,7 +726,7 @@ fn run_gltf_closure(
             &skin_refs,
         )
         .map(|mut closure| {
-            let dirs = unrealizer_core::convert::map::default_search_dirs(source, &[]);
+            let dirs = unrealizer_core::convert::map::default_search_dirs(source, search);
             resolve_ue2_slots_from_search(&mut closure, &pkg, &data, &dirs);
             closure
         })

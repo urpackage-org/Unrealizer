@@ -10,7 +10,7 @@
 //! RIFF bytes. The package's own name comes from the file name, so callers
 //! save the result as `<Package>.uax`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::binary::BinaryWriter;
 use crate::codecs::audio::parse_wav;
@@ -87,8 +87,15 @@ pub fn write_uax(
     group: Option<&str>,
     sounds: &[UaxSound<'_>],
 ) -> Result<Vec<u8>> {
+    let mut seen = HashSet::new();
     for s in sounds {
         check_name(s.name)?;
+        if !seen.insert(s.name.to_ascii_lowercase()) {
+            return Err(ParseError::InvalidData {
+                offset: 0,
+                message: format!("duplicate sound name '{}'", s.name),
+            });
+        }
         let info = parse_wav(s.wav)?;
         if info.format_tag != 1 || !matches!(info.bits_per_sample, 8 | 16) {
             return Err(ParseError::Unsupported(format!(
@@ -281,6 +288,18 @@ mod tests {
                     b
                 );
             }
+        }
+    }
+
+    #[test]
+    fn duplicate_sound_names_are_case_insensitive() {
+        let wav = write_pcm_wav(1, 22050, 16, &[0, 0]);
+        let sounds = ["Hit", "hit"].map(|name| UaxSound { name, wav: &wav });
+        for group in [None, Some("FX")] {
+            assert!(write_uax(UaxTarget::Ut99, group, &sounds)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate"));
         }
     }
 

@@ -320,9 +320,22 @@ where
             child.location = [0, 1, 2].map(|i| rotated[i] + world.location[i]);
         }
         if !child.absolute_rotation {
-            child.rotation = child
-                .rotation
-                .map(|row| rotate_by_axes(&world.rotation, row));
+            let mirrored =
+                !child.absolute_scale && world.scale.iter().chain(&child.scale).any(|s| *s < 0.0);
+            child.rotation = [0, 1, 2].map(|i| {
+                if !mirrored {
+                    return rotate_by_axes(&world.rotation, child.rotation[i]);
+                }
+                let v = [0, 1, 2].map(|k| child.rotation[i][k] * world.scale[k]);
+                let a = rotate_by_axes(&world.rotation, v);
+                let len = a
+                    .iter()
+                    .map(|c| c * c)
+                    .sum::<f32>()
+                    .sqrt()
+                    .max(f32::EPSILON);
+                a.map(|c| c / len * world.scale[i].signum())
+            });
         }
         if !child.absolute_scale {
             child.scale = [0, 1, 2].map(|i| child.scale[i] * world.scale[i]);

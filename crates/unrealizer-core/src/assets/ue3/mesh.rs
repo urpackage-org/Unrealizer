@@ -672,8 +672,11 @@ fn build_geometry(mesh: &mut IrSkeletalMesh, lod: &LodModel) -> Result<()> {
                 order.push(section.material_index as i32);
                 Vec::new()
             });
-        // A malformed `first_index` past the buffer yields an empty run.
-        slot.extend_from_slice(&lod.indices[start.min(end)..end]);
+        // A malformed `first_index` past the buffer yields an empty run, and
+        // truncated runs are rounded down to complete triangles.
+        let lo = start.min(end);
+        let tri_len = ((end - lo) / 3) * 3;
+        slot.extend_from_slice(&lod.indices[lo..lo + tri_len]);
     }
 
     let mut indices = Vec::new();

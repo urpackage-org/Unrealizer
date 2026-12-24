@@ -346,7 +346,15 @@ pub fn closest_point_matches(
     let mut stamp = vec![u32::MAX; src_tris.len()];
     let mut out = Vec::with_capacity(target.positions.len());
     for (qi, &p) in target.positions.iter().enumerate() {
-        let (ti, bary, d2) = grid.closest(p, source.positions, &src_tris, &mut stamp, qi as u32);
+        let (ti, bary, d2) = grid.closest(
+            p,
+            tgt_normals[qi],
+            source.positions,
+            &src_normals,
+            &src_tris,
+            &mut stamp,
+            qi as u32,
+        );
         let t = src_tris[ti];
         let mut acc: BTreeMap<usize, f32> = BTreeMap::new();
         for k in 0..3 {
@@ -685,11 +693,15 @@ impl TriGrid {
         }
     }
 
-    /// `(triangle, barycentric, squared distance)` of the closest point.
+    /// `(triangle, barycentric, squared distance)` of the closest point,
+    /// breaking equal-distance ties by best normal agreement.
+    #[allow(clippy::too_many_arguments)]
     fn closest(
         &self,
         p: [f32; 3],
+        target_normal: [f32; 3],
         positions: &[[f32; 3]],
+        src_normals: &[[f32; 3]],
         tris: &[[usize; 3]],
         stamp: &mut [u32],
         query: u32,
@@ -697,7 +709,8 @@ impl TriGrid {
         let c = [0, 1, 2].map(|k| {
             (((p[k] - self.lo[k]) / self.cell).floor().max(0.0) as usize).min(self.dims[k] - 1)
         });
-        let mut best = (0usize, [1.0f32, 0.0, 0.0], f32::INFINITY);
+        let mut best = (0usize, [1.0f32, 0.0, 0.0], f32::INFINITY, f32::NEG_INFINITY);
+        let tie_eps = (self.cell * 1e-4).powi(2).max(1e-10);
         let max_r = self.dims.iter().copied().max().unwrap_or(1);
         for r in 0..=max_r {
             let lo = c.map(|v| v as isize - r as isize);
@@ -730,8 +743,20 @@ impl TriGrid {
                                     positions[t[1]],
                                     positions[t[2]],
                                 );
-                            if d2 < best.2 {
-                                best = (ti, bary, d2);
+                            if d2 <= best.2 + tie_eps {
+                                let mut n = [0.0f32; 3];
+                                for k in 0..3 {
+                                    for (a, c) in n.iter_mut().zip(src_normals[t[k]]) {
+                                        *a += bary[k] * c;
+                                    }
+                                }
+                                let ncos = dot(normalize(n), target_normal);
+                                let strictly_closer = d2 + tie_eps < best.2;
+                                let tied_better_normal =
+                                    (d2 - best.2).abs() <= tie_eps && ncos > best.3;
+                                if strictly_closer || tied_better_normal {
+                                    best = (ti, bary, d2, ncos);
+                                }
                             }
                         }
                     }
@@ -742,7 +767,7 @@ impl TriGrid {
                 break;
             }
         }
-        best
+        (best.0, best.1, best.2)
     }
 }
 

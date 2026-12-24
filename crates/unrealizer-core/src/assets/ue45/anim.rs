@@ -416,6 +416,18 @@ where
         seq.curves = extract_raw_curves(&props);
     }
 
+    if let Some(c) = compressed.as_ref() {
+        if c.compression_failed && c.acl_bytes.is_none() && raw_tracks.is_empty() {
+            return Err(ParseError::InvalidData {
+                offset: 0,
+                message: format!(
+                    "AnimSequence {} has bCompressionFailed set with no valid clip",
+                    export.object_name
+                ),
+            });
+        }
+    }
+
     let compressed_tracks = compressed.as_ref().filter(|c| !c.use_raw_only);
     let clamped_compressed = compressed_tracks
         .and_then(|c| c.compressed_num_frames)

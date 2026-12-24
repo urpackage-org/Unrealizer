@@ -175,13 +175,28 @@ pub fn align_rest_pose_to_animations(character: &mut IrCharacter) -> Vec<String>
             continue;
         }
         // Dual-quaternion blend: averaging the matrices would shrink vertices
-        // shared between bones that turned differently.
+        // shared between bones that turned differently. Anchor the hemisphere
+        // to the highest-weight influence (breaking ties by bone index) so
+        // influence ordering never changes the blended rotation.
+        let anchor_q = v
+            .influences
+            .iter()
+            .filter_map(|w| {
+                moved
+                    .get(w.bone as usize)
+                    .map(|&(q, _)| (w.weight, w.bone, q))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1)))
+            .map(|(_, _, q)| q);
+        let Some(anchor_q) = anchor_q else {
+            continue;
+        };
         let (mut real, mut dual) = ([0.0f32; 4], [0.0f32; 4]);
         for w in &v.influences {
             let Some(&(q, d)) = moved.get(w.bone as usize) else {
                 continue;
             };
-            let sign = if q_dot(q, real) < 0.0 { -1.0 } else { 1.0 };
+            let sign = if q_dot(q, anchor_q) < 0.0 { -1.0 } else { 1.0 };
             let k = sign * w.weight / total;
             for c in 0..4 {
                 real[c] += k * q[c];

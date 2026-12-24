@@ -50,6 +50,7 @@ const VIEWABLE_CLASSES: &[&str] = &[
     "Material",
     "MaterialInstance",
     "MaterialInstanceConstant",
+    "MaterialInstanceTimeVarying",
     "Shader",
     "FinalBlend",
     "Combiner",
@@ -988,7 +989,11 @@ where
             summary: Some("UE4/5 Texture".into()),
         });
     }
-    if let Some(exp) = find_by_class(&["Material", "MaterialInstanceConstant"]) {
+    if let Some(exp) = find_by_class(&[
+        "Material",
+        "MaterialInstanceConstant",
+        "MaterialInstanceTimeVarying",
+    ]) {
         let name = exp.object_name.clone();
         return resolve_mat(Some(&name), &mut load_pkg);
     }
@@ -1454,7 +1459,11 @@ where
             ue45_texture_label(&lp.package, exp),
         )?));
     }
-    if let Some(exp) = find_by_class(&["Material", "MaterialInstanceConstant"]) {
+    if let Some(exp) = find_by_class(&[
+        "Material",
+        "MaterialInstanceConstant",
+        "MaterialInstanceTimeVarying",
+    ]) {
         return load_ue45_material_asset(lp, Some(&exp.object_name), source, load_pkg);
     }
     if let Some(exp) = find_by_class(&["SoundWave"]) {

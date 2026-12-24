@@ -267,9 +267,19 @@ fn classify_name(name: &str) -> Option<NameClass> {
 /// IK goals, virtual bones and other helpers that borrow a limb's name but
 /// are not the limb: `ik_hand_r`, `LeftFootIK`, `vb_foot_l`, `hand_l_target`.
 fn is_helper_bone(name: &str) -> bool {
-    tokenize(name)
-        .iter()
-        .any(|t| matches!(t.as_str(), "ik" | "vb" | "helper" | "target"))
+    tokenize(name).iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "ik" | "iktarget"
+                | "ikgoal"
+                | "vb"
+                | "helper"
+                | "target"
+                | "socket"
+                | "weapon"
+                | "corrective"
+        ) || (t.starts_with("ik") && t.len() > 2)
+    })
 }
 
 /// The resolved landmark map of one skeleton.

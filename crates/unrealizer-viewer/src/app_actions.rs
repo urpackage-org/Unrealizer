@@ -167,15 +167,7 @@ impl ViewerApp {
             Action::OpenFolder => self.open_folder_dialog(ctx),
             Action::ExportGltf => self.export_current_scene(ctx),
             Action::Print3d => self.open_print(ctx),
-            Action::ClearViewport => {
-                self.active_view.stop_audio();
-                self.active_view = ActiveView::Mesh;
-                self.leave_map_view();
-                self.scene.clear();
-                self.selected = None;
-                self.model_path = None;
-                self.reset_material_state_from_scene();
-            }
+            Action::ClearViewport => self.clear_viewport(),
             Action::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Action::Undo | Action::Redo => {
                 let step = if a == Action::Undo {

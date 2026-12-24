@@ -33,7 +33,7 @@ use crate::ir::IrTexture;
 use crate::mixer::weapon::MixedWeapon;
 use crate::package::Package;
 use crate::script::compile::{
-    plan as plan_compile, register as register_compile, run as run_compile, Diagnostic,
+    check_package_name, plan as plan_compile, run_registered, Diagnostic,
 };
 
 /// Where the mesh's animations come from: `package` is loaded from
@@ -285,6 +285,8 @@ pub fn character_files_with_team(
     stock: &StockContent,
     team: &[SlotTeamSkins],
 ) -> Result<HashMap<PathBuf, Vec<u8>>> {
+    // Both port paths start here before adding KarmaData/<name>.ka.
+    check_package_name(name).map_err(crate::error::ParseError::Unsupported)?;
     let source_mesh = &closure.character.mesh;
     let mesh_name = format!("{name}Mesh");
     let mut files = HashMap::new();
@@ -659,6 +661,7 @@ pub fn static_mesh_files(
 /// All install files for a mixed weapon as UT2004 package `name` (sanitized),
 /// keyed by path relative to the UT2004 folder.
 pub fn weapon_files(weapon: &MixedWeapon, name: &str) -> Result<HashMap<PathBuf, Vec<u8>>> {
+    check_package_name(name).map_err(crate::error::ParseError::Unsupported)?;
     let closure = &weapon.closure;
     let mesh = &closure.character.mesh;
     let mesh_name = format!("{name}Mesh");
@@ -954,8 +957,7 @@ pub fn compile_package(
             )));
         }
     }
-    register_compile(&plan)?;
-    let res = run_compile(&plan)?;
+    let res = run_registered(&plan)?;
     let mut patched_meshes = 0usize;
     if res.success && plan.output.is_file() {
         let mut bytes = std::fs::read(&plan.output)?;
@@ -1365,6 +1367,18 @@ mod tests {
         for (slot, &(offset, _, _)) in mats.iter().enumerate() {
             let idx = i32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
             assert_eq!(idx, slot as i32);
+        }
+    }
+
+    #[test]
+    fn character_staging_refuses_stock_ragdoll_names() {
+        for name in ["Alien", "BOT", "hUmAn", "Skaarj", "Jugg", "intro"] {
+            let err =
+                character_files(&closure(), name, None, &StockContent::default()).unwrap_err();
+            assert!(
+                err.to_string().contains("stock game package"),
+                "{name}: {err}"
+            );
         }
     }
 

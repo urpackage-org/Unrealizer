@@ -32,7 +32,7 @@ struct HeaderInfo {
     guid: Option<String>,
 }
 
-#[derive(serde::Serialize, Clone)]
+#[derive(Debug, serde::Serialize, Clone)]
 struct ExportInfo {
     index: usize,
     class: String,
@@ -126,6 +126,18 @@ fn class_name_for(package: &Package, class: unrealizer_core::package::ObjectRef)
     }
 }
 
+fn find_export(exports: &[ExportInfo], object: &str) -> anyhow::Result<ExportInfo> {
+    let found = match object.parse::<usize>() {
+        Ok(index) => exports.get(index),
+        Err(_) => exports
+            .iter()
+            .find(|e| e.object.eq_ignore_ascii_case(object)),
+    };
+    found
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("export not found: {object} ({} exports)", exports.len()))
+}
+
 pub fn run(package_path: &Path, object: Option<&str>, json: bool) -> anyhow::Result<()> {
     let (package, _raw) = super::open_package(package_path)?;
 
@@ -137,33 +149,13 @@ pub fn run(package_path: &Path, object: Option<&str>, json: bool) -> anyhow::Res
         .map(|(i, e)| export_info(&package, e, i))
         .collect();
 
-    let focused = object.map(|obj| {
-        let key = if let Ok(n) = obj.parse::<usize>() {
-            n
-        } else {
-            // Try to match by object name (case-insensitive).
-            exports
-                .iter()
-                .position(|e| e.object.eq_ignore_ascii_case(obj))
-                .unwrap_or_else(|| {
-                    panic!(
-                        "`{}` is not a valid export name or index in {}",
-                        obj,
-                        package_path.display()
-                    )
-                })
-        };
-        if key >= exports.len() {
-            panic!("export index {} out of range (have {})", key, exports.len());
-        }
-        exports[key].clone()
-    });
+    let focused = object.map(|obj| find_export(&exports, obj)).transpose()?;
 
     let json_out = BrowseOutput {
         package: package_path.display().to_string(),
-        header: header.clone(),
-        exports: exports.clone(),
-        focused: focused.clone(),
+        header,
+        exports,
+        focused,
     };
 
     if json {
@@ -231,6 +223,21 @@ fn human_output(
         println!("  class: {}", f.class);
         if let Some(s) = f.raw_size {
             println!("  serialized size: {s} bytes");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_export_name_and_index_are_errors() {
+        for key in ["NoSuchExport", "0"] {
+            let err = find_export(&[], key).unwrap_err();
+            assert!(err
+                .to_string()
+                .contains(&format!("export not found: {key}")));
         }
     }
 }

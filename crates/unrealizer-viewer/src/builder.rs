@@ -302,6 +302,7 @@ impl PartialEq for MixState {
 
 pub struct CharacterBuilder {
     name: String,
+    recipe_meta: RecipeMeta,
     sources: Vec<Arc<Source>>,
     base: usize,
     /// Region -> index into `sources`; absent = base.
@@ -331,6 +332,7 @@ impl Default for CharacterBuilder {
         let recipe = out.join("MyCharacter.recipe.json");
         CharacterBuilder {
             name: "MyCharacter".into(),
+            recipe_meta: RecipeMeta::default(),
             sources: Vec::new(),
             base: 0,
             picks: BTreeMap::new(),
@@ -523,11 +525,11 @@ impl CharacterBuilder {
             .recipe()
             .ok_or_else(|| anyhow::anyhow!("add a source first"))?;
         let installs = self.ensure_installs();
-        Ok(RecipeFile::from_character(
-            RecipeMeta::default(),
-            &recipe,
-            &installs,
-        )?)
+        let mut meta = self.recipe_meta.clone();
+        if meta.title.trim().is_empty() {
+            meta.title = recipe.name.clone();
+        }
+        Ok(RecipeFile::from_character(meta, &recipe, &installs)?)
     }
 
     /// Load a JSON recipe string (bare `MixRecipe` or `RecipeFile`), resolving
@@ -573,9 +575,10 @@ impl CharacterBuilder {
         let title = if file.meta.title.trim().is_empty() {
             mix_recipe.name.clone()
         } else {
-            file.meta.title
+            file.meta.title.clone()
         };
         self.name = mix_recipe.name;
+        self.recipe_meta = file.meta;
         self.sources = loaded_sources;
         self.base = base;
         self.picks = picks;
@@ -584,6 +587,7 @@ impl CharacterBuilder {
         self.result = None;
         self.has_built = false;
         self.live_dirty_since = None;
+        self.history.clear();
         Ok(format!(
             "Loaded recipe {title} ({} source(s))",
             self.sources.len()
@@ -636,11 +640,12 @@ impl CharacterBuilder {
 
     /// Read a `.recipe.json` file, replace builder state, and trigger an initial build.
     pub fn open_recipe_file(&mut self, path: &Path, events: &mut Vec<BuilderEvent>) {
-        self.recipe_path = path.display().to_string();
         match std::fs::read_to_string(path) {
             Ok(text) => {
                 let dir = path.parent().unwrap_or_else(|| Path::new("."));
-                self.load_and_build(&text, dir, events);
+                if self.load_and_build(&text, dir, events) {
+                    self.recipe_path = path.display().to_string();
+                }
             }
             Err(e) => events.push(BuilderEvent::Error(format!(
                 "Read {} failed: {e}",
@@ -649,13 +654,17 @@ impl CharacterBuilder {
         }
     }
 
-    fn load_and_build(&mut self, text: &str, dir: &Path, events: &mut Vec<BuilderEvent>) {
+    fn load_and_build(&mut self, text: &str, dir: &Path, events: &mut Vec<BuilderEvent>) -> bool {
         match self.load_recipe_str(text, dir) {
             Ok(note) => {
                 events.push(BuilderEvent::Info(note));
                 self.emit_build(false, events);
+                true
             }
-            Err(e) => events.push(BuilderEvent::Error(format!("Recipe load failed: {e:#}"))),
+            Err(e) => {
+                events.push(BuilderEvent::Error(format!("Recipe load failed: {e:#}")));
+                false
+            }
         }
     }
 
@@ -762,8 +771,11 @@ impl CharacterBuilder {
 
     fn install(&mut self, install: &GameInstall, overwrite: bool) -> anyhow::Result<Vec<PathBuf>> {
         let plan = self.plan(install);
+        let name = sanitize_name(&self.name);
         let payloads: HashMap<PathBuf, Vec<u8>> = match install.game {
             Game::Ut2004 => {
+                unrealizer_core::script::compile::check_package_owner(&install.root, &name)
+                    .map_err(anyhow::Error::msg)?;
                 let anim = self.base_animation_link();
                 let recipe = self
                     .recipe()
@@ -776,7 +788,7 @@ impl CharacterBuilder {
                     .result
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("build first"))?;
-                ut2004::character_files(mixed, &sanitize_name(&self.name), anim.as_ref(), &stock)?
+                ut2004::character_files(mixed, &name, anim.as_ref(), &stock)?
             }
             Game::Ue5Project => self
                 .payloads()?
@@ -814,7 +826,13 @@ impl CharacterBuilder {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let l = ui.label("Name");
-            ui.text_edit_singleline(&mut self.name).labelled_by(l.id);
+            if ui
+                .text_edit_singleline(&mut self.name)
+                .labelled_by(l.id)
+                .changed()
+            {
+                self.result = None;
+            }
         });
 
         let presets = presets::character_presets();
@@ -1072,6 +1090,9 @@ impl CharacterBuilder {
                     .on_hover_text("Rebuild automatically while tweaking parts or nudges");
             });
 
+            if live_changed {
+                self.result = None;
+            }
             if self.live_preview && self.has_built {
                 if live_changed {
                     self.live_dirty_since = Some(Instant::now());
@@ -1533,5 +1554,108 @@ mod tests {
         let n = b2.nudges.get(&BodyRegion::Head).unwrap();
         assert_eq!(n.offset, [0.0, 0.0, 5.0]);
         assert!((n.scale - 1.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn failed_open_recipe_file_preserves_save_path() {
+        let mut b = CharacterBuilder {
+            recipe_path: "/existing/good.recipe.json".into(),
+            ..Default::default()
+        };
+        let mut events = Vec::new();
+        b.open_recipe_file(Path::new("/nonexistent/bad.recipe.json"), &mut events);
+        assert_eq!(b.recipe_path, "/existing/good.recipe.json");
+        assert!(events.iter().any(|e| matches!(e, BuilderEvent::Error(_))));
+
+        let dir = std::env::temp_dir().join(format!(
+            "unrealizer-builder-bad-recipe-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("broken.recipe.json");
+        std::fs::write(&bad, "{ not valid json").unwrap();
+        events.clear();
+        b.open_recipe_file(&bad, &mut events);
+        assert_eq!(b.recipe_path, "/existing/good.recipe.json");
+        assert!(events.iter().any(|e| matches!(e, BuilderEvent::Error(_))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_recipe_preserves_meta_and_clears_history() {
+        let Some(sample) = sample() else {
+            return;
+        };
+        let mut b = CharacterBuilder {
+            name: "CyberMerc".into(),
+            recipe_meta: RecipeMeta {
+                title: "Cyber Merc".into(),
+                author: "Jared".into(),
+                description: "Custom mashup".into(),
+                games: vec!["ut2004".into()],
+                tags: vec!["cyber".into(), "merc".into()],
+                license: "CC0-1.0".into(),
+                preview: Some(PathBuf::from("preview.png")),
+            },
+            ..Default::default()
+        };
+        b.add_source(&sample, Some("MercFemaleB")).unwrap();
+        let env = b.portable_recipe_file().unwrap();
+        let json = serde_json::to_string_pretty(&env).unwrap();
+
+        let mut b2 = CharacterBuilder {
+            name: "OldProject".into(),
+            ..Default::default()
+        };
+        b2.history.record(&b2.state());
+        b2.name = "OldProjectEdited".into();
+        b2.history.record(&b2.state());
+        assert!(b2.can_undo());
+
+        b2.load_recipe_str(&json, Path::new(".")).unwrap();
+        assert!(!b2.can_undo());
+        assert!(!b2.can_redo());
+
+        let saved = b2.portable_recipe_file().unwrap();
+        assert_eq!(saved.meta.title, "Cyber Merc");
+        assert_eq!(saved.meta.author, "Jared");
+        assert_eq!(saved.meta.description, "Custom mashup");
+        assert_eq!(saved.meta.tags, vec!["cyber", "merc"]);
+        assert_eq!(saved.meta.license, "CC0-1.0");
+        assert_eq!(saved.meta.preview, Some(PathBuf::from("preview.png")));
+    }
+
+    #[test]
+    fn ut2004_install_refuses_unowned_package() {
+        let Some(sample) = sample() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "unrealizer-builder-owner-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("System")).unwrap();
+        std::fs::write(dir.join("System/ForeignMod.u"), b"not ours").unwrap();
+
+        let mut b = CharacterBuilder {
+            name: "ForeignMod".into(),
+            ..Default::default()
+        };
+        b.add_source(&sample, Some("MercFemaleB")).unwrap();
+        b.build().unwrap();
+
+        let inst = GameInstall {
+            game: Game::Ut2004,
+            root: dir.clone(),
+        };
+        let err = b.install(&inst, false).unwrap_err();
+        assert!(
+            err.to_string().contains("not generated by Unrealizer")
+                || err.to_string().contains("no Unrealizer-generated"),
+            "unexpected error: {err:#}"
+        );
+        assert!(!dir.join("ForeignMod/Classes/ForeignMod.uc").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

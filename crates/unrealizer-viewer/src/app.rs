@@ -472,6 +472,13 @@ enum Workspace {
     Script,
 }
 
+/// Action deferred while the text view has unsaved edits.
+enum PendingTextAction {
+    Load(LoadRequest),
+    ClearViewport,
+    OpenRecipe(PathBuf),
+}
+
 pub struct ViewerApp {
     /// The scene shown in the viewport. Public so embedding tools can drive it.
     pub scene: Scene,
@@ -514,7 +521,11 @@ pub struct ViewerApp {
     aes_key_input: String,
     usmap_path_input: String,
     active_view: ActiveView,
-    pending_load: Option<LoadRequest>,
+    pending_load: Option<PendingTextAction>,
+    /// Show the unsaved-edits quit confirmation dialog.
+    confirm_quit: bool,
+    /// Set once the user explicitly confirmed closing with unsaved edits.
+    allow_close: bool,
     /// A tool picked from a Content Browser right-click menu, applied when
     /// that asset finishes loading.
     open_with: Option<(LoadRequest, OpenWith)>,
@@ -629,6 +640,8 @@ impl ViewerApp {
                 .unwrap_or_default(),
             active_view: ActiveView::Mesh,
             pending_load: None,
+            confirm_quit: false,
+            allow_close: false,
             open_with: None,
             prefs,
             gpu_adapter: cc
@@ -987,9 +1000,55 @@ impl ViewerApp {
         )
     }
 
+    fn has_unsaved_edits(&self) -> bool {
+        self.has_dirty_text() || self.script.has_dirty_buffers()
+    }
+
+    fn save_dirty_text(&mut self) -> bool {
+        let ActiveView::Text(txt) = &mut self.active_view else {
+            return true;
+        };
+        if txt.text == txt.saved {
+            return true;
+        }
+        let Some(p) = txt.path.clone() else {
+            return true;
+        };
+        match write_atomic(&p, txt.text.as_bytes()) {
+            Ok(()) => {
+                txt.saved = txt.text.clone();
+                self.log(LogLevel::Ok, format!("Saved {}", p.display()));
+                true
+            }
+            Err(e) => {
+                self.log(LogLevel::Error, format!("Save failed: {e}"));
+                false
+            }
+        }
+    }
+
+    pub(super) fn clear_viewport(&mut self) {
+        if self.has_dirty_text() {
+            self.pending_load = Some(PendingTextAction::ClearViewport);
+            self.log(
+                LogLevel::Warn,
+                "Unsaved edits in text view — Save or Discard in the toolbar first".into(),
+            );
+            return;
+        }
+        self.pending_load = None;
+        self.active_view.stop_audio();
+        self.active_view = ActiveView::Mesh;
+        self.leave_map_view();
+        self.scene.clear();
+        self.selected = None;
+        self.model_path = None;
+        self.reset_material_state_from_scene();
+    }
+
     fn spawn_load(&mut self, ctx: &egui::Context, request: LoadRequest) {
         if self.has_dirty_text() {
-            self.pending_load = Some(request);
+            self.pending_load = Some(PendingTextAction::Load(request));
             self.log(
                 LogLevel::Warn,
                 "Unsaved edits in text view — Save or Discard in the toolbar first".into(),
@@ -1223,6 +1282,14 @@ impl ViewerApp {
     }
 
     pub(super) fn open_recipe_file(&mut self, path: &Path) -> Result<String, String> {
+        if self.has_dirty_text() {
+            self.pending_load = Some(PendingTextAction::OpenRecipe(path.to_path_buf()));
+            let msg =
+                "Unsaved edits in text view — Save or Discard in the toolbar first".to_string();
+            self.log(LogLevel::Warn, msg.clone());
+            return Err(msg);
+        }
+        self.pending_load = None;
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) => {
@@ -4144,6 +4211,74 @@ fn draw_home_screen(
     action
 }
 
+impl ViewerApp {
+    fn quit_confirm_window(&mut self, ctx: &egui::Context) {
+        if !self.confirm_quit {
+            return;
+        }
+        if !self.has_unsaved_edits() {
+            self.confirm_quit = false;
+            return;
+        }
+        let mut items = Vec::new();
+        if let ActiveView::Text(txt) = &self.active_view {
+            if txt.path.is_some() && txt.text != txt.saved {
+                items.push(txt.name.clone());
+            }
+        }
+        items.extend(self.script.dirty_buffer_names());
+        enum QuitAction {
+            SaveAndQuit,
+            DiscardAndQuit,
+            Cancel,
+        }
+        let mut action = None;
+        egui::Window::new("Unsaved changes")
+            .collapsible(false)
+            .resizable(false)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
+            .show(ctx, |ui| {
+                ui.label("You have unsaved edits:");
+                for name in &items {
+                    ui.label(RichText::new(format!("• {name}")).color(theme::warn()));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Save & Quit").clicked() {
+                        action = Some(QuitAction::SaveAndQuit);
+                    }
+                    if ui.button("Discard & Quit").clicked() {
+                        action = Some(QuitAction::DiscardAndQuit);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        action = Some(QuitAction::Cancel);
+                    }
+                });
+            });
+        match action {
+            Some(QuitAction::SaveAndQuit) => {
+                let text_ok = self.save_dirty_text();
+                let script_ok = self.script.save_all_dirty();
+                if text_ok && script_ok {
+                    self.confirm_quit = false;
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            Some(QuitAction::DiscardAndQuit) => {
+                self.confirm_quit = false;
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Some(QuitAction::Cancel) => {
+                self.confirm_quit = false;
+            }
+            None => {}
+        }
+    }
+}
+
 impl eframe::App for ViewerApp {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_bridge(ctx, frame);
@@ -4152,6 +4287,13 @@ impl eframe::App for ViewerApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.apply_auto_ui_scale(&ctx);
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.allow_close
+            && self.has_unsaved_edits()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_quit = true;
+        }
         if let Some(n) = self.smoke_frames {
             ctx.request_repaint();
             if self.viewport.rendered_frames() >= n {
@@ -4174,6 +4316,7 @@ impl eframe::App for ViewerApp {
             && !self.print.open
             && !self.palette.open
             && !self.material_picker.open
+            && !self.confirm_quit
             && self.workspace == Workspace::Viewer;
         if esc {
             match &self.active_view {
@@ -4227,6 +4370,7 @@ impl eframe::App for ViewerApp {
         self.palette_window(&ctx);
         self.report_window(&ctx);
         self.ai_setup_window(&ctx);
+        self.quit_confirm_window(&ctx);
         if self.workspace == Workspace::Script {
             egui::CentralPanel::no_frame().show(ui, |ui| self.script.ui(ui));
             return;
@@ -4384,8 +4528,14 @@ impl eframe::App for ViewerApp {
             }
         }
         if proceed_pending {
-            if let Some(req) = self.pending_load.take() {
-                self.spawn_load(&ctx, req);
+            if let Some(pending) = self.pending_load.take() {
+                match pending {
+                    PendingTextAction::Load(req) => self.spawn_load(&ctx, req),
+                    PendingTextAction::ClearViewport => self.clear_viewport(),
+                    PendingTextAction::OpenRecipe(path) => {
+                        let _ = self.open_recipe_file(&path);
+                    }
+                }
             }
         }
         if back_to_model {
@@ -4813,7 +4963,7 @@ fn draw_text_view(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
     txt: &mut ViewText,
-    pending_load: &mut Option<LoadRequest>,
+    pending_load: &mut Option<PendingTextAction>,
     logs: &mut Vec<ViewLog>,
     open_in_script: &mut Option<PathBuf>,
     open_recipe: &mut Option<PathBuf>,
@@ -4851,15 +5001,28 @@ fn draw_text_view(
                 }
             }
             if let Some(next) = pending_load {
+                let (prompt, save_lbl, discard_lbl) = match next {
+                    PendingTextAction::Load(req) => (
+                        format!("Open {}?", file_name(&req.path)),
+                        "Save & Open",
+                        "Discard & Open",
+                    ),
+                    PendingTextAction::ClearViewport => {
+                        ("Clear viewport?".into(), "Save & Clear", "Discard & Clear")
+                    }
+                    PendingTextAction::OpenRecipe(path) => (
+                        format!("Open {} in Builder?", file_name(path)),
+                        "Save & Open",
+                        "Discard & Open",
+                    ),
+                };
                 ui.separator();
-                ui.label(
-                    RichText::new(format!("Open {}?", file_name(&next.path))).color(theme::warn()),
-                );
-                if ui.button("Save & Open").clicked() {
+                ui.label(RichText::new(prompt).color(theme::warn()));
+                if ui.button(save_lbl).clicked() {
                     do_save = true;
                     proceed_pending = true;
                 }
-                if ui.button("Discard & Open").clicked() {
+                if ui.button(discard_lbl).clicked() {
                     txt.saved = txt.text.clone();
                     proceed_pending = true;
                 }

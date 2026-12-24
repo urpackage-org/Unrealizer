@@ -8,6 +8,7 @@
 //! crashes or hangs on an odd community package only costs that package;
 //! the batch carries on and the report says what happened.
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -1136,6 +1137,17 @@ pub fn run_package(source: &Path, output: &Path, search: &[PathBuf]) -> anyhow::
     Ok(())
 }
 
+/// Reserve names after sanitization, including suffixes other exports already use.
+fn unique_output(used: &mut HashSet<PathBuf>, dir: &Path, stem: &str, suffix: &str) -> PathBuf {
+    let mut file = format!("{stem}{suffix}");
+    let mut n = 1;
+    while !used.insert(dir.join(file.to_lowercase())) {
+        file = format!("{stem}_{n}{suffix}");
+        n += 1;
+    }
+    dir.join(file)
+}
+
 fn convert_items(
     pkg: &Package,
     raw: &[u8],
@@ -1161,6 +1173,8 @@ fn convert_items(
     } else {
         None
     };
+    let mut used = HashSet::new();
+    let mut mesh_names = HashSet::new();
     let mut procedural = 0usize;
     let mut cubemaps = 0usize;
     // Shared by every static mesh, so each texture package loads once.
@@ -1171,6 +1185,15 @@ fn convert_items(
         let export = &pkg.exports[index];
         let name = export.object_name.as_str();
         let file = safe_name(name);
+        if matches!(
+            kind,
+            ExportKind::SkeletalMesh | ExportKind::VertexMesh | ExportKind::StaticMesh
+        ) && !mesh_names.insert(name.to_ascii_lowercase())
+        {
+            result.notes.push(format!(
+                "Multiple meshes are named {name}. The mesh reader selects by name, so separate outputs may contain the same mesh."
+            ));
+        }
         match kind {
             ExportKind::SkeletalMesh | ExportKind::VertexMesh if !mesh_capable => {
                 result.notes.push(format!(
@@ -1178,7 +1201,7 @@ fn convert_items(
                 ));
             }
             ExportKind::SkeletalMesh | ExportKind::VertexMesh => {
-                let dest = output.join("meshes").join(&file);
+                let dest = unique_output(&mut used, &output.join("meshes"), &file, "");
                 item(result, &format!("mesh {name}"), || {
                     super::convert::run(
                         src,
@@ -1210,7 +1233,7 @@ fn convert_items(
                         src,
                         Some(name),
                         &[],
-                        &output.join("static-meshes").join(&file),
+                        &unique_output(&mut used, &output.join("static-meshes"), &file, ""),
                         false,
                     )
                 })
@@ -1220,14 +1243,13 @@ fn convert_items(
                 // materials and textures resolved through the search folders.
                 let search = package_search
                     .get_or_insert_with(|| PackageSearch::new(default_search_dirs(src, search)));
-                super::convert::write_gltf_static_mesh(
-                    src,
-                    pkg,
-                    raw,
-                    name,
-                    &output.join("static-meshes"),
-                    search,
-                )?;
+                // This writer derives both filenames from the original mesh name.
+                let mut dir = output.join("static-meshes");
+                let stem = super::convert::sanitize_output_stem(name);
+                if !used.insert(dir.join(stem.to_lowercase())) {
+                    dir.push(format!("duplicate-{index}"));
+                }
+                super::convert::write_gltf_static_mesh(src, pkg, raw, name, &dir, search)?;
                 Ok(())
             }),
             // A UE2 `Cubemap` / UE3 `TextureCube` without pixels of its own
@@ -1255,7 +1277,7 @@ fn convert_items(
                 let png = unrealizer_core::export::encode_texture_png(&texture)?;
                 let dir = output.join("textures");
                 std::fs::create_dir_all(&dir)?;
-                std::fs::write(dir.join(format!("{file}.png")), png)?;
+                std::fs::write(unique_output(&mut used, &dir, &file, ".png"), png)?;
                 Ok(())
             }),
             ExportKind::Sound => item(result, &format!("sound {name}"), || {
@@ -1263,7 +1285,10 @@ fn convert_items(
                 let dir = output.join("sounds");
                 std::fs::create_dir_all(&dir)?;
                 let ext = sound.format.extension();
-                std::fs::write(dir.join(format!("{file}.{ext}")), &sound.data)?;
+                std::fs::write(
+                    unique_output(&mut used, &dir, &file, &format!(".{ext}")),
+                    &sound.data,
+                )?;
                 Ok(())
             }),
             ExportKind::ProceduralTexture => procedural += 1,
@@ -1397,6 +1422,38 @@ mod tests {
             result.problems[0].summary,
             "Couldn't convert static mesh Broken."
         );
+    }
+
+    #[test]
+    fn batch_names_reserve_suffixes_per_directory_and_extension() {
+        let mut used = HashSet::new();
+        let sounds = Path::new("sounds");
+        for (name, expected) in [
+            ("Wind", "Wind.wav"),
+            ("Wind_1", "Wind_1.wav"),
+            ("Wind", "Wind_2.wav"),
+            ("wind", "wind_3.wav"),
+        ] {
+            assert_eq!(
+                unique_output(&mut used, sounds, name, ".wav"),
+                sounds.join(expected)
+            );
+        }
+        assert_eq!(
+            unique_output(&mut used, sounds, "Wind", ".ogg"),
+            sounds.join("Wind.ogg")
+        );
+        for dir in ["meshes", "static-meshes"] {
+            let dir = Path::new(dir);
+            assert_eq!(unique_output(&mut used, dir, "Tree", ""), dir.join("Tree"));
+        }
+        let textures = Path::new("textures");
+        for (name, expected) in [("A/B", "A_B.png"), ("A:B", "A_B_1.png")] {
+            assert_eq!(
+                unique_output(&mut used, textures, &safe_name(name), ".png"),
+                textures.join(expected)
+            );
+        }
     }
 
     #[test]

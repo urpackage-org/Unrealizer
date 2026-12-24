@@ -131,7 +131,7 @@ impl BindConvention {
                 total += len(sub(v.position, *p));
                 n += 1;
             }
-            (n > 0).then(|| total / n as f32)
+            (n > 0).then_some(total / n as f32)
         };
         match (
             score(BindConvention::Standard),

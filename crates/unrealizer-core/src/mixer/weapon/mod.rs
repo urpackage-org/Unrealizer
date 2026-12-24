@@ -612,7 +612,7 @@ pub fn mix_weapon(
         let nudge = nudged_part
             .and_then(|p| pick_nudge.get(&p).copied())
             .unwrap_or_default();
-        let nudged_pivot = nudged_part.map(&pivot).unwrap_or([0.0; 3]);
+        let nudged_pivot = nudged_part.map(pivot).unwrap_or([0.0; 3]);
         let base_slots = slot_maps.entry(recipe.base.clone()).or_default();
         let mut emit_base = |parts_slice: &[WeaponPart],
                              exclude: &[WeaponPart],

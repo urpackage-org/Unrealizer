@@ -671,7 +671,7 @@ pub fn detect_legacy_unreal_convention(mesh: &IrSkeletalMesh) -> bool {
             total += (dx * dx + dy * dy + dz * dz).sqrt();
             count += 1;
         }
-        (count > 0).then(|| total / count as f32)
+        (count > 0).then_some(total / count as f32)
     };
     matches!((score(false), score(true)), (Some(std_s), Some(leg_s)) if leg_s + 1e-4 < std_s)
 }

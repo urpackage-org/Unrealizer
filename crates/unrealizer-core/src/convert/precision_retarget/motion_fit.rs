@@ -398,7 +398,7 @@ pub fn retarget_animation_precision(
                     // never swings up into the torso, leaving `LegCannon` to extend to Foot.
                     let thigh_world_delta = dst_parents[db]
                         .and_then(|tp| pair_for_dst[tp])
-                        .map(&src_world_delta)
+                        .map(src_world_delta)
                         .unwrap_or(MAT3_IDENTITY);
                     let r_calf_full = src_world_delta(sb);
                     let r_rel = mat3_mul(&r_calf_full, &mat3_transpose(&thigh_world_delta));

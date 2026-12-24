@@ -1613,7 +1613,7 @@ pub fn limb_sweep(rig: &Rig<'_>, seq: &IrAnimSequence) -> Option<f32> {
         .zip(&hi)
         .map(|(l, h)| (0..3).map(|a| (h[a] - l[a]).powi(2)).sum::<f32>().sqrt())
         .sum();
-    (reach > 1e-3).then(|| total / reach)
+    (reach > 1e-3).then_some(total / reach)
 }
 
 /// Standing clips judged by where the whole stance faces (idles, crouch,

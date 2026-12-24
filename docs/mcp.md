@@ -127,7 +127,7 @@ By default, the MCP server is sandboxed against accidental writes into your game
 
 ---
 
-## Tools (34)
+## Tools (35)
 
 ### Inspection & Discovery (read-only)
 
@@ -153,7 +153,7 @@ By default, the MCP server is sandboxed against accidental writes into your game
 |---|---|
 | `unrealizer_convert` | Convert assets or maps to `gltf`, `fbx`, `ue45`, or `ut2004` |
 | `unrealizer_export_mesh` | Export a UE2 static mesh or cooked UE4/UE5 mesh to glTF or FBX. Pass `package` and `output`, with optional `asset`, `ue`, `game`, `usmap`, and `aes_key`. |
-| `unrealizer_port_ut2004` | Port UT99, UC1, UC2, Unreal II, or UT3 characters mathematically into UT2004 (`compile` gated by `--allow-install`) |
+| `unrealizer_port_ut2004` | Port UT99, UC1, UC2, Unreal II, UT3, UE4, or UE5 characters mathematically into UT2004 (`compile` gated by `--allow-install`) |
 | `unrealizer_export_texture` | Export texture(s) to PNG/TGA/EXR (returns inline PNG for single exports) |
 | `unrealizer_export_sound` | Export audio/music to WAV/OGG/tracker formats |
 | `unrealizer_mix` | Build character or weapon mixes (`recipe_path` or inline `recipe_json`, optional `render_preview`) |

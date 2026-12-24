@@ -25,7 +25,7 @@ A feature freeze is on: bug fixes and interface polish only.
 Ideas only, not promised.
 
 - **Game extensions:** add support for a game you own as a per-game folder with a settings file, guided by an `AGENTS.md` for contributors. From [Discussion #123](https://github.com/urpackage-org/Unrealizer/discussions/123).
-- **Save as glTF/FBX** in the viewer for characters, maps and static meshes, without the command line.
+- **Save as FBX** in the viewer for characters, maps and static meshes, without the command line (glTF export is already in the viewer).
 - **PSK/PSA export.**
 - **Play in game:** open a converted character or map in the game straight from Unrealizer.
 - **Skin picker** for characters with more than one skin.

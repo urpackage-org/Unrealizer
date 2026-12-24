@@ -20,6 +20,8 @@ Unrealizer opens the game files of Unreal games (Unreal, UT99, UT2004, Unreal Ch
 | [Character Builder](character-builder.md) | Take a head from one character and arms from another, then save or install the result |
 | [Weapon Builder](weapon-builder.md) | Combine barrels, bodies and stocks from different weapons and give them any projectile |
 | [Photo Mode](photo-mode.md) | Pose, light and render a showcase picture |
+| [Movie Mode](../movie.md) | Play map Matinee cutscenes, keyframe shots and export video |
+| [Port to UT2004](../ut2004-porting.md) | Port characters from UE1-UE5 into calibrated UT2004 builds |
 | [3D printing](3d-print.md) | Turn a character or weapon into a file for your 3D printer |
 | [Map Builder](map-builder.md) | Lay out a playable UT99 or UT2004 map without learning UnrealEd first |
 | [UnrealScript editor](unrealscript.md) | Read the game's code, start a mod from a template and compile it |

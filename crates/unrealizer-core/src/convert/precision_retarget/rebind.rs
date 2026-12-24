@@ -234,7 +234,12 @@ pub fn rebind_mesh_with_conventions(
         opts.enforce_lr_guard,
     );
 
-    let mut out_verts = src_mesh.vertices.clone();
+    let mut out_mesh = IrSkeletalMesh::new(src_mesh.name.clone());
+    out_mesh.vertices = src_mesh.vertices.clone();
+    out_mesh.indices = src_mesh.indices.clone();
+    // Rotation would make placeholder normals look like authored normals.
+    out_mesh.ensure_smooth_normals();
+    let out_verts = &mut out_mesh.vertices;
     for ((wedges, avg_p), final_infs) in weld_groups.iter().zip(&avg_aligned).zip(&pre_infs) {
         let mut new_p = [0.0f32; 3];
         let mut rot_mix = [[0.0f32; 3]; 3];
@@ -251,7 +256,7 @@ pub fn rebind_mesh_with_conventions(
         }
 
         for &wi in wedges {
-            let orig = &src_mesh.vertices[wi];
+            let orig = &out_verts[wi];
             let n_al = mat3_mul_vec(&r_align, orig.normal);
             let n_rot = mat3_mul_vec(&rot_mix, n_al);
             let new_n = vec3_normalize(n_rot)
@@ -275,16 +280,13 @@ pub fn rebind_mesh_with_conventions(
         if min_z.is_finite() {
             let dz = fz - min_z;
             if dz.abs() > 1e-6 {
-                for v in &mut out_verts {
+                for v in out_verts {
                     v.position[2] += dz;
                 }
             }
         }
     }
 
-    let mut out_mesh = IrSkeletalMesh::new(src_mesh.name.clone());
-    out_mesh.vertices = out_verts;
-    out_mesh.indices = src_mesh.indices.clone();
     out_mesh.sections = src_mesh.sections.clone();
     out_mesh.materials = src_mesh.materials.clone();
     out_mesh.skeleton = dst_skel.clone();
@@ -302,7 +304,6 @@ pub fn rebind_mesh_with_conventions(
             ns
         })
         .collect();
-    out_mesh.ensure_smooth_normals();
 
     Ok(RebindResult {
         mesh: out_mesh,

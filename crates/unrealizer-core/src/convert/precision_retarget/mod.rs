@@ -750,6 +750,50 @@ mod tests {
         );
     }
 
+    fn weighted_triangle(bone: u32) -> IrSkeletalMesh {
+        let mut mesh = IrSkeletalMesh::new("triangle");
+        for p in [[0.0, 0.0, 50.0], [0.0, 1.0, 50.0], [0.0, 0.0, 51.0]] {
+            let mut v = IrVertex::new(p, [0.0; 2]);
+            v.influences.push(IrInfluence { bone, weight: 1.0 });
+            mesh.add_vertex(v);
+        }
+        mesh.indices = vec![0, 1, 2];
+        mesh
+    }
+
+    #[test]
+    fn rebind_repairs_placeholder_normals_before_rotation() {
+        let conv = SkeletonConvention::Standard;
+        let src = build_biped_skeleton(100.0, 0.0, conv);
+        let mut mesh = weighted_triangle(src.bone_index("Bip01 Pelvis").unwrap() as u32);
+        mesh.skeleton = src;
+        let mut dst = mesh.skeleton.clone();
+        dst.bones[0].bind_rotation = quat_from_axis_angle([1.0, 0.0, 0.0], 90f32.to_radians());
+        let rebind = |src: &IrSkeletalMesh| {
+            rebind_mesh_to_skeleton(src, &dst, conv, &RebindOptions::default())
+                .unwrap()
+                .mesh
+        };
+
+        let out = rebind(&mesh);
+        let face = crate::ir::mesh::smooth_vertex_normals(&out)[0];
+        for v in &out.vertices {
+            assert!(vec3_dot(v.normal, face) > 0.9999, "{:?}", v.normal);
+        }
+
+        // Authored normals should rotate with the mesh, even if they differ from the face.
+        for v in &mut mesh.vertices {
+            v.normal = [-0.8, 0.6, 0.0];
+        }
+        for v in rebind(&mesh).vertices {
+            assert!(
+                vec3_dist(v.normal, [-0.8, 0.0, 0.6]) < 1e-4,
+                "{:?}",
+                v.normal
+            );
+        }
+    }
+
     #[test]
     fn rebind_mode_b1_a_pose_ue5_to_t_pose_biped_with_seam_sync_and_4bone_fold() {
         // Source: 180cm UE5 skeleton in A-pose (45 deg drop) facing +Y (90 deg yaw), Standard convention.
@@ -1847,6 +1891,24 @@ mod tests {
             &MotionFitOptions::default(),
         );
         assert!(ret_huge.tracks.is_empty());
+    }
+
+    #[test]
+    fn gate_rejects_parent_cycles_but_allows_child_before_parent() {
+        let mut mesh = weighted_triangle(0);
+        mesh.skeleton.add_bone(IrBone::new("child", 1));
+        mesh.skeleton.add_bone(IrBone::new("root", -1));
+
+        let conv = SkeletonConvention::Standard;
+        let valid = evaluate_precision_port(&mesh, conv, &[], None);
+        assert!(valid.passed, "{:?}", valid.notes);
+
+        for parent in [1, 0] {
+            mesh.skeleton.bones[1].parent = parent;
+            let report = evaluate_precision_port(&mesh, conv, &[], None);
+            assert!(!report.passed, "root parent {parent} should fail");
+            assert_eq!(report.invalid_data_count, 1);
+        }
     }
 
     #[test]

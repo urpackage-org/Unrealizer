@@ -1052,7 +1052,7 @@ impl ViewerApp {
         let Some(p) = txt.path.clone() else {
             return Ok(None);
         };
-        match write_atomic(&p, txt.text.as_bytes()) {
+        match unrealizer_core::files::write_atomic(&p, txt.text.as_bytes()) {
             Ok(()) => {
                 txt.saved = txt.text.clone();
                 Ok(Some(p))
@@ -5085,21 +5085,6 @@ fn draw_audio_view(ui: &mut egui::Ui, av: &mut AudioViewState, logs: &mut Vec<Vi
     playing
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let stem = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("unrealizer");
-    let tmp = parent.join(format!(".{stem}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
-}
-
 fn draw_text_view(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
@@ -5187,7 +5172,7 @@ fn draw_text_view(
 
     if do_save {
         if let Some(p) = &txt.path {
-            match write_atomic(p, txt.text.as_bytes()) {
+            match unrealizer_core::files::write_atomic(p, txt.text.as_bytes()) {
                 Ok(()) => {
                     txt.saved = txt.text.clone();
                     logs.push(ViewLog::Line(

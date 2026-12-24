@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use eframe::egui::{self, text::LayoutJob, Color32, FontId, RichText, TextFormat};
+use unrealizer_core::files::write_atomic;
 use unrealizer_core::games::{default_steam_roots, detect_installs, Game, GameInstall};
 use unrealizer_core::script::compile::{self, CompilePlan, CompileResult, Diagnostic, Severity};
 use unrealizer_core::script::help::{explain_error, explain_symbol, SymbolHelp};
@@ -719,7 +720,7 @@ impl ScriptEditor {
         let bytes = encode_script_bytes(text, b.utf8);
         let result = crate::prefs::non_empty_parent(&path)
             .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|_| write_atomic_file(&path, &bytes));
+            .and_then(|_| write_atomic(&path, &bytes));
         match result {
             Ok(()) => {
                 b.saved = b.text.clone();
@@ -2109,21 +2110,6 @@ fn encode_script_bytes(text: String, utf8: bool) -> Vec<u8> {
     } else {
         text.into_bytes()
     }
-}
-
-fn write_atomic_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let stem = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("unrealizer");
-    let tmp = parent.join(format!(".{stem}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
 }
 
 fn file_name(path: &Path) -> String {

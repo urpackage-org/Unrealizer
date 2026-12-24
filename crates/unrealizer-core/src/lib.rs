@@ -18,6 +18,7 @@ pub use convert::write::ConvertedPackage;
 pub use convert::{convert_material, convert_texture};
 pub mod error;
 pub mod export;
+pub mod files;
 pub mod games;
 pub mod ir;
 pub mod mapbuild;

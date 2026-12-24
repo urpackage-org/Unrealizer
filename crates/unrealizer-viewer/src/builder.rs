@@ -311,7 +311,10 @@ pub struct CharacterBuilder {
     nudges: BTreeMap<BodyRegion, PartNudge>,
     active_nudge: Option<BodyRegion>,
     preset_pick: usize,
+    /// Confirmed save destination for the currently loaded/saved recipe.
     recipe_path: String,
+    /// Editable path input shown in the Presets & Recipes toolbar.
+    recipe_input: String,
     live_preview: bool,
     has_built: bool,
     live_dirty_since: Option<Instant>,
@@ -340,6 +343,7 @@ impl Default for CharacterBuilder {
             active_nudge: None,
             preset_pick: 0,
             recipe_path: recipe.display().to_string(),
+            recipe_input: recipe.display().to_string(),
             live_preview: true,
             has_built: false,
             live_dirty_since: None,
@@ -639,18 +643,32 @@ impl CharacterBuilder {
     }
 
     /// Read a `.recipe.json` file, replace builder state, and trigger an initial build.
-    pub fn open_recipe_file(&mut self, path: &Path, events: &mut Vec<BuilderEvent>) {
+    pub fn open_recipe_file(&mut self, path: &Path, events: &mut Vec<BuilderEvent>) -> bool {
         match std::fs::read_to_string(path) {
             Ok(text) => {
                 let dir = path.parent().unwrap_or_else(|| Path::new("."));
                 if self.load_and_build(&text, dir, events) {
-                    self.recipe_path = path.display().to_string();
+                    let saved = path.display().to_string();
+                    self.recipe_path = saved.clone();
+                    self.recipe_input = saved;
+                    return true;
                 }
             }
             Err(e) => events.push(BuilderEvent::Error(format!(
                 "Read {} failed: {e}",
                 path.display()
             ))),
+        }
+        false
+    }
+
+    fn load_preset(&mut self, json: &str, events: &mut Vec<BuilderEvent>) -> bool {
+        if self.load_and_build(json, Path::new("."), events) {
+            self.recipe_path.clear();
+            self.recipe_input.clear();
+            true
+        } else {
+            false
         }
     }
 
@@ -842,25 +860,20 @@ impl CharacterBuilder {
             "char_builder",
             presets,
             &mut self.preset_pick,
-            &mut self.recipe_path,
+            &mut self.recipe_input,
             can_save,
         ) {
             match action {
                 RecipeBarAction::LoadPreset(i) => {
                     if let Some(p) = presets.get(i) {
-                        self.load_and_build(p.json, Path::new("."), &mut events);
+                        self.load_preset(p.json, &mut events);
                     }
                 }
-                RecipeBarAction::LoadFile(path) => match std::fs::read_to_string(&path) {
-                    Ok(text) => {
-                        let dir = path.parent().unwrap_or_else(|| Path::new("."));
-                        self.load_and_build(&text, dir, &mut events);
+                RecipeBarAction::LoadFile(path) => {
+                    if !self.open_recipe_file(&path, &mut events) {
+                        self.recipe_input = self.recipe_path.clone();
                     }
-                    Err(e) => events.push(BuilderEvent::Error(format!(
-                        "Could not read {}: {e}",
-                        path.display()
-                    ))),
-                },
+                }
                 RecipeBarAction::SaveFile(path) => match self.portable_recipe_file() {
                     Ok(file) => match serde_json::to_string_pretty(&file) {
                         Ok(json) => {
@@ -868,13 +881,18 @@ impl CharacterBuilder {
                                 let _ = std::fs::create_dir_all(parent);
                             }
                             match std::fs::write(&path, json) {
-                                Ok(()) => events.push(BuilderEvent::Saved(
-                                    crate::saved::Saved::new(
-                                        format!("Saved recipe to {}", path.display()),
-                                        path.clone(),
-                                    )
-                                    .next(crate::saved::NEXT_RECIPE),
-                                )),
+                                Ok(()) => {
+                                    let saved = path.display().to_string();
+                                    self.recipe_path = saved.clone();
+                                    self.recipe_input = saved;
+                                    events.push(BuilderEvent::Saved(
+                                        crate::saved::Saved::new(
+                                            format!("Saved recipe to {}", path.display()),
+                                            path.clone(),
+                                        )
+                                        .next(crate::saved::NEXT_RECIPE),
+                                    ));
+                                }
                                 Err(e) => {
                                     events.push(BuilderEvent::Error(format!("Save failed: {e}")))
                                 }
@@ -1655,5 +1673,28 @@ mod tests {
         );
         assert!(!dir.join("ForeignMod/Classes/ForeignMod.uc").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_preset_clears_recipe_save_path() {
+        let Some(sample) = sample() else {
+            return;
+        };
+        let mut src = CharacterBuilder {
+            name: "PresetDemo".into(),
+            ..Default::default()
+        };
+        src.add_source(&sample, Some("MercFemaleB")).unwrap();
+        let json = serde_json::to_string_pretty(&src.portable_recipe_file().unwrap()).unwrap();
+
+        let mut b = CharacterBuilder {
+            recipe_path: "/existing/previous.recipe.json".into(),
+            recipe_input: "/existing/previous.recipe.json".into(),
+            ..Default::default()
+        };
+        let mut events = Vec::new();
+        assert!(b.load_preset(&json, &mut events));
+        assert!(b.recipe_path.is_empty());
+        assert!(b.recipe_input.is_empty());
     }
 }

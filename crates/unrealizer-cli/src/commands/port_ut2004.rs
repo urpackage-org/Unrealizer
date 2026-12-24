@@ -227,8 +227,7 @@ pub fn run(
             use unrealizer_core::script::compile;
             let plan = compile::plan(install, "U2AnimRuntime").map_err(anyhow::Error::msg)?;
             anyhow::ensure!(plan.can_run(), "{}", plan.problems.join("; "));
-            compile::register(&plan)?;
-            let runtime = compile::run(&plan)?;
+            let runtime = compile::run_registered(&plan)?;
             anyhow::ensure!(
                 runtime.success,
                 "U2AnimRuntime compile failed:\n{}",

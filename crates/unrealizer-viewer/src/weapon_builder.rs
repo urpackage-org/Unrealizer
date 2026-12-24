@@ -119,7 +119,10 @@ pub struct WeaponBuilder {
     class_input: String,
     projectile_class_input: String,
     preset_pick: usize,
+    /// Confirmed save destination for the currently loaded/saved recipe.
     recipe_path: String,
+    /// Editable path input shown in the Presets & Recipes toolbar.
+    recipe_input: String,
     live_preview: bool,
     has_built: bool,
     live_dirty_since: Option<Instant>,
@@ -166,6 +169,7 @@ impl Default for WeaponBuilder {
             projectile_class_input: String::new(),
             preset_pick: 0,
             recipe_path: recipe.display().to_string(),
+            recipe_input: recipe.display().to_string(),
             live_preview: true,
             has_built: false,
             live_dirty_since: None,
@@ -664,18 +668,32 @@ impl WeaponBuilder {
     }
 
     /// Read a `.recipe.json` file, replace builder state, and trigger an initial build.
-    pub fn open_recipe_file(&mut self, path: &Path, events: &mut Vec<BuilderEvent>) {
+    pub fn open_recipe_file(&mut self, path: &Path, events: &mut Vec<BuilderEvent>) -> bool {
         match std::fs::read_to_string(path) {
             Ok(text) => {
                 let dir = path.parent().unwrap_or_else(|| Path::new("."));
                 if self.load_and_build(&text, dir, events) {
-                    self.recipe_path = path.display().to_string();
+                    let saved = path.display().to_string();
+                    self.recipe_path = saved.clone();
+                    self.recipe_input = saved;
+                    return true;
                 }
             }
             Err(e) => events.push(BuilderEvent::Error(format!(
                 "Read {} failed: {e}",
                 path.display()
             ))),
+        }
+        false
+    }
+
+    fn load_preset(&mut self, json: &str, events: &mut Vec<BuilderEvent>) -> bool {
+        if self.load_and_build(json, Path::new("."), events) {
+            self.recipe_path.clear();
+            self.recipe_input.clear();
+            true
+        } else {
+            false
         }
     }
 
@@ -863,25 +881,20 @@ impl WeaponBuilder {
             "weapon_builder",
             presets,
             &mut self.preset_pick,
-            &mut self.recipe_path,
+            &mut self.recipe_input,
             can_save,
         ) {
             match action {
                 RecipeBarAction::LoadPreset(i) => {
                     if let Some(p) = presets.get(i) {
-                        self.load_and_build(p.json, Path::new("."), &mut events);
+                        self.load_preset(p.json, &mut events);
                     }
                 }
-                RecipeBarAction::LoadFile(path) => match std::fs::read_to_string(&path) {
-                    Ok(text) => {
-                        let dir = path.parent().unwrap_or_else(|| Path::new("."));
-                        self.load_and_build(&text, dir, &mut events);
+                RecipeBarAction::LoadFile(path) => {
+                    if !self.open_recipe_file(&path, &mut events) {
+                        self.recipe_input = self.recipe_path.clone();
                     }
-                    Err(e) => events.push(BuilderEvent::Error(format!(
-                        "Could not read {}: {e}",
-                        path.display()
-                    ))),
-                },
+                }
                 RecipeBarAction::SaveFile(path) => match self.portable_recipe_file() {
                     Ok(file) => match serde_json::to_string_pretty(&file) {
                         Ok(json) => {
@@ -889,13 +902,18 @@ impl WeaponBuilder {
                                 let _ = std::fs::create_dir_all(parent);
                             }
                             match std::fs::write(&path, json) {
-                                Ok(()) => events.push(BuilderEvent::Saved(
-                                    crate::saved::Saved::new(
-                                        format!("Saved recipe to {}", path.display()),
-                                        path.clone(),
-                                    )
-                                    .next(crate::saved::NEXT_RECIPE),
-                                )),
+                                Ok(()) => {
+                                    let saved = path.display().to_string();
+                                    self.recipe_path = saved.clone();
+                                    self.recipe_input = saved;
+                                    events.push(BuilderEvent::Saved(
+                                        crate::saved::Saved::new(
+                                            format!("Saved recipe to {}", path.display()),
+                                            path.clone(),
+                                        )
+                                        .next(crate::saved::NEXT_RECIPE),
+                                    ));
+                                }
                                 Err(e) => {
                                     events.push(BuilderEvent::Error(format!("Save failed: {e}")))
                                 }

@@ -393,7 +393,7 @@ fn add_registration(plan: &CompilePlan) -> io::Result<Option<IniEdit>> {
 }
 
 /// Keep this registration only if the compiler succeeds.
-pub(crate) fn run_registered(plan: &CompilePlan) -> io::Result<CompileResult> {
+pub fn run_registered(plan: &CompilePlan) -> io::Result<CompileResult> {
     let edit = add_registration(plan)?;
     let result = run(plan);
     if let Some(edit) = edit.filter(|_| !result.as_ref().is_ok_and(|res| res.success)) {

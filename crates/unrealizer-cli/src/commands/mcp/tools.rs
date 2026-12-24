@@ -1059,12 +1059,19 @@ fn texture_output(
     all: bool,
 ) -> anyhow::Result<PathBuf> {
     let stem = file_stem_or(pkg, "texture");
-    let default_name = if all {
-        format!("textures/{stem}")
+    let path = if requested.is_some() || all {
+        let default_name = format!("textures/{stem}");
+        resolve_output_path(cfg, requested, &default_name)?
     } else {
-        format!("textures/{stem}-{}.png", next_seq())
+        let mut n = next_seq();
+        loop {
+            let candidate = resolve_output_path(cfg, None, &format!("textures/{stem}-{n}.png"))?;
+            if !candidate.exists() {
+                break candidate;
+            }
+            n = next_seq().max(n + 1);
+        }
     };
-    let path = resolve_output_path(cfg, requested, &default_name)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }

@@ -221,8 +221,33 @@ impl ScriptEditor {
     }
 
     /// Save every dirty buffer that has a backing file path. Returns `true`
-    /// only if every dirty buffer saved cleanly.
+    /// only if every dirty buffer saved cleanly. Refuses before writing if
+    /// multiple dirty buffers target the same canonical file path.
     pub fn save_all_dirty(&mut self) -> bool {
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        for b in &self.buffers {
+            if !b.dirty() {
+                continue;
+            }
+            let Some(path) = &b.path else {
+                self.note(
+                    theme::error(),
+                    format!("Cannot save {}: buffer has no file path", b.class),
+                );
+                return false;
+            };
+            let key = normalize_script_path(path);
+            if !seen.insert(key.clone()) {
+                self.note(
+                    theme::error(),
+                    format!(
+                        "Refusing to bulk-save conflicting buffers for {}",
+                        key.display()
+                    ),
+                );
+                return false;
+            }
+        }
         let mut ok = true;
         for i in 0..self.buffers.len() {
             if self.buffers[i].dirty() {
@@ -234,6 +259,37 @@ impl ScriptEditor {
             }
         }
         ok
+    }
+
+    fn discard_buffer(&mut self, i: usize) {
+        if let Some(b) = self.buffers.get(i) {
+            if let Some(path) = b
+                .path
+                .clone()
+                .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("uc")))
+            {
+                let dialect = b.dialect;
+                if let Ok(src) = read_uc_file(&path, dialect) {
+                    self.index.insert(src);
+                } else {
+                    let target = normalize_script_path(&path);
+                    let kept: Vec<ClassSource> = self
+                        .index
+                        .classes()
+                        .iter()
+                        .filter(|e| {
+                            e.source.from_package
+                                || normalize_script_path(&e.source.origin) != target
+                        })
+                        .map(|e| (*e.source).clone())
+                        .collect();
+                    let mut rebuilt = ClassIndex::default();
+                    rebuilt.extend(kept);
+                    self.index = rebuilt;
+                }
+            }
+        }
+        self.close_buffer(i);
     }
 
     fn close_buffer(&mut self, i: usize) {
@@ -572,13 +628,19 @@ impl ScriptEditor {
         crlf: bool,
         utf8: bool,
     ) -> usize {
-        if let Some(i) = self.buffers.iter().position(|b| {
-            (path.is_some() && b.path == path)
-                || (path.is_none()
-                    && b.path.is_none()
-                    && b.class.eq_ignore_ascii_case(&src.class)
-                    && b.package.eq_ignore_ascii_case(&src.package))
-        }) {
+        let norm_path = path.as_deref().map(normalize_script_path);
+        if let Some(i) = self
+            .buffers
+            .iter()
+            .position(|b| match (&norm_path, &b.path) {
+                (Some(np), Some(bp)) => normalize_script_path(bp) == *np,
+                (None, None) => {
+                    b.class.eq_ignore_ascii_case(&src.class)
+                        && b.package.eq_ignore_ascii_case(&src.package)
+                }
+                _ => false,
+            })
+        {
             self.active = Some(i);
             return i;
         }
@@ -588,7 +650,7 @@ impl ScriptEditor {
             class: src.class.clone(),
             package: src.package.clone(),
             origin: src.origin.display().to_string(),
-            path,
+            path: norm_path,
             saved: src.text.clone(),
             text: src.text,
             crlf,
@@ -608,15 +670,19 @@ impl ScriptEditor {
         };
         let src = (*entry.source).clone();
         let path = (!src.from_package).then(|| src.origin.clone());
+        let norm_path = path.as_deref().map(normalize_script_path);
         // An open, edited buffer is newer than the index; reuse it.
-        let existing = self.buffers.iter().position(|b| match &path {
-            Some(p) => b.path.as_ref() == Some(p),
-            None => {
-                b.path.is_none()
-                    && b.class.eq_ignore_ascii_case(&src.class)
-                    && b.package.eq_ignore_ascii_case(&src.package)
-            }
-        });
+        let existing = self
+            .buffers
+            .iter()
+            .position(|b| match (&norm_path, &b.path) {
+                (Some(np), Some(bp)) => normalize_script_path(bp) == *np,
+                (None, None) => {
+                    b.class.eq_ignore_ascii_case(&src.class)
+                        && b.package.eq_ignore_ascii_case(&src.package)
+                }
+                _ => false,
+            });
         let i = match existing {
             Some(i) => i,
             None => {
@@ -1863,11 +1929,49 @@ impl ScriptEditor {
                     self.pending_close = None;
                 }
             }
-            Some(CloseAction::Discard) => self.close_buffer(i),
+            Some(CloseAction::Discard) => self.discard_buffer(i),
             Some(CloseAction::Cancel) => self.pending_close = None,
             None => {}
         }
     }
+}
+
+/// Resolve a script path to a canonical key for deduplicating open tabs and
+/// detecting conflicting save targets across relative/absolute/symlink paths.
+fn normalize_script_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if let Some(parent) = path.parent() {
+        let parent_dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let (Ok(canon_parent), Some(name)) =
+            (std::fs::canonicalize(parent_dir), path.file_name())
+        {
+            return canon_parent.join(name);
+        }
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c.as_os_str()),
+        }
+    }
+    out
 }
 
 /// A `.uc` file, a `Classes` folder, or a folder holding `<Pkg>/Classes`.
@@ -2179,5 +2283,84 @@ mod tests {
         assert!(ed.buffers.is_empty());
         assert_eq!(ed.pending_close, None);
         assert!(!ed.has_dirty_buffers());
+    }
+
+    #[test]
+    fn open_buffer_deduplicates_relative_and_absolute_paths_and_bulk_save_rejects_conflicts() {
+        let dir =
+            std::env::temp_dir().join(format!("unrealizer-script-dedup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("SameClass.uc");
+        std::fs::write(&file, "class SameClass extends Actor;").unwrap();
+        let dot_path = dir.join(".").join("SameClass.uc");
+
+        let mut ed = ScriptEditor::default();
+        let src = ClassSource {
+            class: "SameClass".into(),
+            package: "TestPkg".into(),
+            dialect: Dialect::Ue2,
+            text: "class SameClass extends Actor;".into(),
+            origin: file.clone(),
+            from_package: false,
+        };
+        let i1 = ed.open_buffer(src.clone(), Some(file.clone()), false, true);
+        let i2 = ed.open_buffer(src, Some(dot_path.clone()), false, true);
+        assert_eq!(i1, i2);
+        assert_eq!(ed.buffers.len(), 1);
+
+        // Even if two dirty buffers target the same canonical file, save_all_dirty refuses.
+        ed.buffers[0].text.push_str("\n// edit 1");
+        ed.buffers.push(Buffer {
+            uid: 99,
+            class: "SameClass".into(),
+            package: "TestPkg".into(),
+            path: Some(dot_path),
+            text: "class SameClass extends Actor;\n// edit 2".into(),
+            saved: "class SameClass extends Actor;".into(),
+            crlf: false,
+            utf8: true,
+            dialect: Dialect::Ue2,
+            origin: file.display().to_string(),
+            goto_line: None,
+            cursor: 0,
+        });
+        assert!(!ed.save_all_dirty());
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "class SameClass extends Actor;"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discarding_unsaved_subclass_removes_it_from_index() {
+        let dir = std::env::temp_dir().join(format!(
+            "unrealizer-script-discard-sub-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let classes = dir.join("Classes");
+        std::fs::create_dir_all(&classes).unwrap();
+        let path = classes.join("MyMutator.uc");
+
+        let mut ed = ScriptEditor::default();
+        let src = ClassSource {
+            class: "MyMutator".into(),
+            package: "MyMod".into(),
+            dialect: Dialect::Ue2,
+            text: "class MyMutator extends Mutator;".into(),
+            origin: path.clone(),
+            from_package: false,
+        };
+        let i = ed.open_buffer(src, Some(path), true, true);
+        ed.buffers[i].saved.clear();
+        ed.reindex(i);
+        assert!(ed.index.find("MyMutator").is_some());
+
+        ed.discard_buffer(i);
+        assert!(ed.buffers.is_empty());
+        assert!(ed.index.find("MyMutator").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -46,6 +46,13 @@ unrealizer scan <any game file or folder>
 | [`print`](#print) | 3D-printable STL, 3MF or OBJ |
 | [`build-map`](#build-map) | Map project to UnrealEd `.t3d` + glTF |
 | [`script`](#script) | Extract UnrealScript source, outline a class, explain a compiler error |
+| `movie` | Import Matinee cutscenes, build camera presets/duels, and render video ([guide](../movie.md)) |
+| `port-ut2004` | Port UE1-UE5 characters into calibrated UT2004 build sources ([guide](../ut2004-porting.md)) |
+| `verify-ut2004` | Audit a built UT2004 character `.ukx`/`.u` package ([guide](../ut2004-porting.md)) |
+| `golem-agent` | Inspect Unreal II `.gem` Golem scripts and export GAL source |
+| `ragdoll` | Fit a source UT2004 Karma `.ka` ragdoll to a character `.psk` |
+| `transfer-weights` | Copy skin weights from one `.psk` onto another mesh ([guide](../weight-transfer.md)) |
+| `mcp` | Start the 35-tool MCP server or write AI client config (`mcp setup`) ([guide](../mcp.md)) |
 
 ## Options every command accepts
 

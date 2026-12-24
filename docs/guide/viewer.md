@@ -92,7 +92,7 @@ The model lighting preset (Studio Bright, Soft Inspection, Dramatic Rim, Classic
 
 Opening a map loads the whole level. Fly through it with right mouse + W A S D. Textures, meshes and classes that the map imports from other packages are looked up beside the map and in the game's usual folders. If some can't be found, those surfaces come out grey; see [Missing packages](missing-packages.md).
 
-![UT99 DM-Deck16][ in the viewport](img/11-map.png)
+![UT99 DM-Deck16 in the viewport](img/11-map.png)
 
 ### Static meshes
 
@@ -148,9 +148,11 @@ Characters with animations get a transport bar under the viewport: an animation 
 |---|---|
 | **☰ Details** | This page |
 | **🔨 Character Builder** | [Character Builder](character-builder.md) |
+| **🔫 Weapon Builder** | [Weapon Builder](weapon-builder.md) |
 | **🗺 Map Builder** | [Map Builder](map-builder.md) |
 | **📷 Photo** | [Photo Mode](photo-mode.md) |
-| **🔫 Weapon Builder** | [Weapon Builder](weapon-builder.md) |
+| **🎬 Movie** | [Movie Mode](../movie.md) |
+| **⚙ Port** | [Port to UT2004](../ut2004-porting.md) |
 
 The **Tools** menu opens the same tabs.
 
@@ -161,7 +163,7 @@ The **Tools** menu opens the same tabs.
 | **👁 Viewer** / **📜 UnrealScript** | Switch between the asset viewer (Ctrl+1) and the [UnrealScript editor](unrealscript.md) (Ctrl+2) |
 | **File** | **⬇ 3D Print…** (Ctrl+P, see [3D printing](3d-print.md)), **Clear viewport** (close the open asset), **Quit** (Ctrl+Q) |
 | **Edit** | **🔍 Search assets** (Ctrl+F), **⟲ Undo** and **⟳ Redo** for the builders |
-| **Tools** | **☰ Details**, **🔨 Character Builder**, **🗺 Map Builder**, **📷 Photo Mode**, **🔫 Weapon Builder** |
+| **Tools** | **☰ Details**, **🔨 Character Builder**, **🔫 Weapon Builder**, **🗺 Map Builder**, **📷 Photo Mode**, **🎬 Movie Mode**, **⚙ Port to UT2004** |
 | **View** | **⛶ Frame asset**, **⟲ Reset camera**, every **Shading** mode, every **Backdrop**, model lighting and brightness, **UI Scale**, **Grid**, **Skeleton** |
 | **Theme** | Interface colours: Studio Slate (default), Studio Light, Warm Paper, High Contrast, Unreal Dark |
 | **UE4/5** | Settings for UE4/UE5 games: engine **Version**, **AES key**, **.usmap** file. See [Games](games.md#ue4-and-ue5-games) |

@@ -2,6 +2,17 @@
 
 Every Unrealizer release, newest first, from its release notes. Downloads are on [Releases](https://github.com/urpackage-org/Unrealizer/releases).
 
+## v0.3.35 (2026-12-24)
+
+Unrealizer v0.3.35 is a broad stability and bug-fix release covering file safety, UT2004 character porting, UE1 to UE5 asset reading, the 3D viewer, CLI/MCP, and 3D printing.
+
+What changed:
+- File and game-install safety: protected stock UT2004 Karma ragdolls (`Human.ka`, `Alien.ka`, `Bot.ka`, `Skaarj.ka`, `jugg.ka`, `intro.ka`) and stock `.upl` lists from accidental overwrite, added pre-staging ownership checks for character/weapon mixers and builders, restored `.u` backups when a failed `ucc` compile leaves a partial file, preserved clean `UT2004.ini.bak` backups, and rolled back newly added `EditPackages` lines on failed compiles.
+- UT2004 character porting: fixed precision-mode weapon orientation and verifier barrel-axis checks, emitted all 13 UT2004 attachment tags in precision mode, resolved UE2 `AnimNotify_Script` footstep notify names (`PlayFootStepLeft`/`PlayFootStepRight`) with gait retiming, emitted the `SkeletonMesh = None` link-gun Karma crash guard for custom-ragdoll ports even without `--voice`, and fixed `--compile` exit codes and `--strict` compiled round-trip checks.
+- Maps, textures, and UE1 to UE5 readers: restored Unreal II terrain heightmaps and native `FTerrainLayer` parsing, restored UT2003 `v117/25` and `v119/25` packed static mesh materials, preserved UE4/UE5 mirrored actor transforms and `bAbsolute*` attachment flags, prevented same-named textures from collapsing into one PNG in glTF/map exports, guarded cyclic import tables, and fixed UE3 (`Fixed32NoW`, `VariableKeyLerp`, `ConstantKeyLerp`, `PrePivot`, `MaterialInstanceTimeVarying`, section bounds) and UE4/UE5 (Zen import alignment, `Texture2D` writer import, UE4.21 to 4.25 animation fallback, pre-4.12 struct arrays, additive animation guard, non-unit bind scale, `bUseRawDataOnly`, raw bone map, UE5.4+ control bytes, in-package static mesh materials) edge cases.
+- Retargeting and mixing: preserved single-spine rotation, made weight-transfer welding seam-aware with normal tie-breaking, switched rest-pose alignment to deterministic dual-quaternion blending, merged modified weapon fire modes without dropping untouched modes, deprioritized IK/helper bones in rig landmark matching, and respected `--asset` for UE1 mixer sources.
+- Viewer, CLI, MCP, and 3D print: added unsaved-edit confirmation for closing script tabs or quitting the viewer (including minimized windows and Map Builder-stashed text), preserved recipe metadata and cleared Undo history on recipe loads, fixed Matinee shot-file overwrite paths, fixed archive World Partition loading, `Level` row double-clicks, oversized texture clamping, and scene ID caching, disambiguated colliding `batch` outputs, returned clean errors on >4 MiB MCP replies and missing `browse --object` targets, avoided MCP restart path collisions, and fixed `print <weapon recipe.json>`.
+
 ## v0.3.34 (2026-12-22)
 
 Unrealizer v0.3.34 brings UT2004 character porting into the 3D viewer, fixes native file picker start folders on Windows and Linux, and updates core dependencies.

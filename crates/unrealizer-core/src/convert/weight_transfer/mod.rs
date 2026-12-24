@@ -428,7 +428,23 @@ pub fn transfer_mesh_weights(
     Ok(report)
 }
 
-/// Render wedges welded into points by position.
+/// Largest total weight difference (summed over bones, `0..=2`) at which two
+/// coincident wedges still count as the same skinned point.
+const SEAM_WEIGHT_TOLERANCE: f32 = 0.25;
+
+fn same_skinning(a: &[IrInfluence], b: &[IrInfluence]) -> bool {
+    let mut diff = BTreeMap::<u32, f32>::new();
+    for i in a {
+        *diff.entry(i.bone).or_default() += i.weight;
+    }
+    for i in b {
+        *diff.entry(i.bone).or_default() -= i.weight;
+    }
+    diff.values().map(|d| d.abs()).sum::<f32>() <= SEAM_WEIGHT_TOLERANCE
+}
+
+/// Render wedges welded into points by position. Coincident wedges skinned
+/// materially differently (touching but separate parts) stay separate points.
 struct Welded {
     positions: Vec<[f32; 3]>,
     triangles: Vec<[usize; 3]>,
@@ -440,15 +456,26 @@ impl Welded {
     fn from_mesh(mesh: &IrSkeletalMesh) -> Self {
         let pts: Vec<[f32; 3]> = mesh.vertices.iter().map(|v| v.position).collect();
         let eps = (bbox_diagonal(&pts) * 1e-6).max(1e-6);
-        let mut index: HashMap<[i64; 3], usize> = HashMap::new();
+        let keys: Vec<[i64; 3]> = pts
+            .iter()
+            .map(|p| p.map(|c| (c / eps).round() as i64))
+            .collect();
+        let mut index: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
         let mut positions = Vec::new();
-        let mut first_wedge = Vec::new();
+        let mut first_wedge: Vec<usize> = Vec::new();
         let mut wedge_to_point = Vec::with_capacity(pts.len());
-        for (w, p) in pts.iter().enumerate() {
-            let key = p.map(|c| (c / eps).round() as i64);
-            let id = *index.entry(key).or_insert_with(|| {
+        for (w, (p, key)) in pts.iter().zip(&keys).enumerate() {
+            let here = index.entry(*key).or_default();
+            let found = here.iter().copied().find(|&id| {
+                same_skinning(
+                    &mesh.vertices[first_wedge[id]].influences,
+                    &mesh.vertices[w].influences,
+                )
+            });
+            let id = found.unwrap_or_else(|| {
                 positions.push(*p);
                 first_wedge.push(w);
+                here.push(positions.len() - 1);
                 positions.len() - 1
             });
             wedge_to_point.push(id);
@@ -463,8 +490,10 @@ impl Welded {
                 if t.iter().any(|&i| i >= wedge_to_point.len()) {
                     return None;
                 }
-                let p = t.map(|i| wedge_to_point[i]);
-                (p[0] != p[1] && p[1] != p[2] && p[0] != p[2]).then_some(p)
+                // Degeneracy is about position: split seam points still coincide.
+                let k = t.map(|i| keys[i]);
+                let distinct = k[0] != k[1] && k[1] != k[2] && k[0] != k[2];
+                distinct.then(|| t.map(|i| wedge_to_point[i]))
             })
             .collect();
         Welded {
@@ -850,6 +879,20 @@ mod tests {
         };
         let (_, ok) = transfer_weights(src, &w, tgt, &loose).unwrap();
         assert_eq!(ok.matched, p.len());
+    }
+
+    #[test]
+    fn welding_keeps_differently_skinned_touching_vertices_apart() {
+        let wedge = |bone| {
+            let mut v = crate::ir::IrVertex::new([1.0, 2.0, 3.0], [0.0; 2]);
+            v.influences = vec![IrInfluence { bone, weight: 1.0 }];
+            v
+        };
+        let mut mesh = IrSkeletalMesh::new("touching");
+        mesh.vertices = vec![wedge(0), wedge(0), wedge(1)];
+        let welded = Welded::from_mesh(&mesh);
+        assert_eq!(welded.wedge_to_point, [0, 0, 1]);
+        assert_eq!(welded.first_wedge, [0, 2]);
     }
 
     #[test]

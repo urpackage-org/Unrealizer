@@ -22,6 +22,7 @@ use crate::error::{ParseError, Result};
 use crate::ir::animation::IrFloatCurve;
 use crate::ir::{IrAnimSequence, IrBoneTrack, IrSkeleton};
 use crate::package::primitives::read_fstring_fixed;
+use crate::package::ue_version::ue;
 use crate::package::{ExportEntry, ObjectRef, Package};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -333,6 +334,20 @@ where
     let (mut r, _) = export_reader(export, data)?;
     skip_class_serialization_control(&mut r, &ctx)?;
     let props = ctx.read_object_props(&mut r, "AnimSequence")?;
+    if let Some(kind) = props.get("AdditiveAnimType") {
+        let name = kind.as_str().and_then(|s| s.rsplit("::").next());
+        if matches!(kind.as_i64(), Some(1 | 2))
+            || matches!(
+                name,
+                Some("AAT_LocalSpaceBase" | "AAT_RotationOffsetMeshSpace")
+            )
+        {
+            return Err(ParseError::Unsupported(format!(
+                "additive AnimSequence {} needs a base pose before export",
+                export.object_name
+            )));
+        }
+    }
     skip_object_guid(&mut r)?;
     if ctx.ue4 >= VER_UE4_SKELETON_GUID_SERIALIZATION {
         r.skip(16)?; // UAnimationAsset::SkeletonGuid
@@ -381,15 +396,9 @@ where
     } else {
         let b_serialize_compressed = r.read_bool32()?;
         if b_serialize_compressed {
-            let mut c = if !ctx.at_least(4, 23) {
-                read_compressed_v1(&mut r, &ctx, prop_num_frames, seq_length)?
-            } else if !ctx.at_least(4, 25) {
-                read_compressed_v2(&mut r, &ctx, seq_length)?
-            } else {
-                read_compressed_v3(&mut r, &ctx, seq_length, |bone_codec| {
-                    inspect_settings_acl_hint(pkg, data, &props, bone_codec, &mut load_pkg)
-                })?
-            };
+            let mut c = read_compressed(&mut r, &ctx, prop_num_frames, seq_length, |bone_codec| {
+                inspect_settings_acl_hint(pkg, data, &props, bone_codec, &mut load_pkg)
+            })?;
             if r.remaining() >= 4 {
                 c.use_raw_only |= r.read_bool32()?;
             }
@@ -399,9 +408,16 @@ where
         }
     };
 
-    let raw_bone_map = read_track_map_from_props(&props, "TrackToSkeletonMapTable");
-    let clamped_compressed = compressed
-        .as_ref()
+    let mut seq = IrAnimSequence::new(export.object_name.clone());
+    if let Some(c) = &mut compressed {
+        seq.curves = std::mem::take(&mut c.curves);
+    }
+    if seq.curves.is_empty() {
+        seq.curves = extract_raw_curves(&props);
+    }
+
+    let compressed_tracks = compressed.as_ref().filter(|c| !c.use_raw_only);
+    let clamped_compressed = compressed_tracks
         .and_then(|c| c.compressed_num_frames)
         .filter(|&n| n > 0)
         .map(|n| n.min(MAX_KEYS_PER_TRACK as i32));
@@ -411,19 +427,12 @@ where
     // In UE4, N frames span (N - 1) intervals over SequenceLength (RateScale is playback speed).
     let rate = (num_frames - 1).max(1) as f32 / seq_length;
 
-    let mut seq = IrAnimSequence::new(export.object_name.clone());
     seq.rate = rate;
     seq.num_frames = num_frames;
-    if let Some(c) = &mut compressed {
-        seq.curves = std::mem::take(&mut c.curves);
-    }
-    if seq.curves.is_empty() {
-        seq.curves = extract_raw_curves(&props);
-    }
 
     let bone_lookup = build_target_bone_lookup(target_skeleton);
 
-    if let Some(c) = &compressed {
+    if let Some(c) = compressed_tracks {
         if c.compression_failed && c.acl_bytes.is_none() {
             if raw_tracks.is_empty() {
                 return Err(ParseError::InvalidData {
@@ -516,6 +525,7 @@ where
                 }
                 if let Some(track) = assemble_bone_track(
                     target_bone,
+                    target_skeleton.bones[target_bone].bind_scale,
                     trans_opt.unwrap_or_default(),
                     Vec::new(),
                     rot_opt.unwrap_or_default(),
@@ -539,14 +549,14 @@ where
                 ),
             });
         }
-        if !c.use_raw_only && !c.track_offsets.is_empty() && !c.byte_stream.is_empty() {
+        if !c.track_offsets.is_empty() && !c.byte_stream.is_empty() {
             decode_compressed_tracks(
                 c,
                 num_frames,
                 rate,
                 source_skeleton,
                 &bone_lookup,
-                target_skeleton.bone_count(),
+                target_skeleton,
                 &mut seq,
             )?;
             return Ok(seq);
@@ -554,11 +564,11 @@ where
     }
 
     if !raw_tracks.is_empty() {
-        let map = compressed
-            .as_ref()
-            .filter(|c| !c.track_to_skeleton.is_empty())
-            .map(|c| c.track_to_skeleton.as_slice())
-            .unwrap_or(&raw_bone_map);
+        let raw_bone_map = read_track_map_from_props(&props, "TrackToSkeletonMapTable");
+        let map = match &compressed {
+            Some(c) if raw_bone_map.is_empty() => &c.track_to_skeleton,
+            _ => &raw_bone_map,
+        };
         decode_raw_tracks(
             &raw_tracks,
             map,
@@ -566,7 +576,7 @@ where
             rate,
             source_skeleton,
             &bone_lookup,
-            target_skeleton.bone_count(),
+            target_skeleton,
             &mut seq,
         );
     }
@@ -1368,6 +1378,47 @@ fn read_pre412_compressed(r: &mut BinaryReader, props: &Props) -> Result<Compres
     })
 }
 
+fn read_compressed(
+    r: &mut BinaryReader,
+    ctx: &Ctx,
+    frames: i32,
+    duration: f32,
+    inspect_settings: impl FnMut(&str) -> SettingsCodecHint,
+) -> Result<CompressedAnimData> {
+    if !ctx.at_least(4, 23) {
+        return read_compressed_v1(r, ctx, frames, duration);
+    }
+    let start = r.position();
+    let result = if ctx.at_least(4, 25) {
+        read_compressed_v3(r, ctx, duration, inspect_settings)
+    } else {
+        read_compressed_v2(r, ctx, duration)
+    };
+    // Only versioned UE4 files infer the newest minor from a shared number.
+    // Unversioned packages already use the explicitly selected release.
+    result.or_else(|original| {
+        let minors: &[u8] = match (ctx.pkg.header.unversioned, ctx.ue5, ctx.ue4) {
+            (false, 0, 517) => &[22, 21],
+            (false, 0, 518) => &[24],
+            _ => return Err(original),
+        };
+        let mut older = ctx.clone();
+        for &minor in minors {
+            older.ver = ue(4, minor);
+            r.seek(start);
+            let retry = if older.at_least(4, 23) {
+                read_compressed_v2(r, &older, duration)
+            } else {
+                read_compressed_v1(r, &older, frames, duration)
+            };
+            if let Ok(data) = retry {
+                return Ok(data);
+            }
+        }
+        Err(original)
+    })
+}
+
 /// UE4.12–4.22: `UAnimSequence4::SerializeCompressedData`.
 fn read_compressed_v1(
     r: &mut BinaryReader,
@@ -1919,7 +1970,7 @@ fn decode_compressed_tracks(
     rate: f32,
     source_skeleton: Option<&IrSkeleton>,
     target_lookup: &HashMap<String, usize>,
-    target_bone_count: usize,
+    target_skeleton: &IrSkeleton,
     seq: &mut IrAnimSequence,
 ) -> Result<()> {
     let per_bone = if c.key_format == KeyFormat::PerTrackCompression {
@@ -1929,6 +1980,7 @@ fn decode_compressed_tracks(
     };
     let num_tracks = c.track_offsets.len() / per_bone;
     let mut r = BinaryReader::new(&c.byte_stream);
+    let target_bone_count = target_skeleton.bone_count();
     let mut seen_bones = vec![false; target_bone_count];
 
     for track_idx in 0..num_tracks {
@@ -2014,6 +2066,7 @@ fn decode_compressed_tracks(
 
         if let Some(track) = assemble_bone_track(
             target_bone,
+            target_skeleton.bones[target_bone].bind_scale,
             trans,
             trans_frames,
             rot,
@@ -2039,9 +2092,10 @@ fn decode_raw_tracks(
     rate: f32,
     source_skeleton: Option<&IrSkeleton>,
     target_lookup: &HashMap<String, usize>,
-    target_bone_count: usize,
+    target_skeleton: &IrSkeleton,
     seq: &mut IrAnimSequence,
 ) {
+    let target_bone_count = target_skeleton.bone_count();
     let mut seen_bones = vec![false; target_bone_count];
     for (track_idx, rt) in raw.iter().enumerate() {
         let skel_bone = track_to_skeleton
@@ -2058,6 +2112,7 @@ fn decode_raw_tracks(
         }
         if let Some(track) = assemble_bone_track(
             target_bone,
+            target_skeleton.bones[target_bone].bind_scale,
             rt.pos.clone(),
             Vec::new(),
             rt.rot.clone(),
@@ -2519,8 +2574,9 @@ fn sample_quat(times: &[f32], values: &[[f32; 4]], t: f32) -> [f32; 4] {
 
 /// Merge all keyed channels onto one time grid. UE4/5 keys are already Standard IR.
 #[allow(clippy::too_many_arguments)]
-fn assemble_bone_track(
+pub(crate) fn assemble_bone_track(
     bone: usize,
+    bind_scale: [f32; 3],
     translations: Vec<[f32; 3]>,
     trans_frames: Vec<f32>,
     rotations: Vec<[f32; 4]>,
@@ -2564,12 +2620,13 @@ fn assemble_bone_track(
             .map(|&t| normalize_quat(sample_quat(&r_secs, &rotations, t)))
             .collect()
     };
-    // An absent channel represents unit scale in the IR.
+    // An absent IR channel inherits the target bone's bind scale.
     let mut scales = sample_vectors(&s_secs, scales);
-    if scales
-        .iter()
-        .copied()
-        .all(crate::ir::animation::is_identity_scale)
+    if crate::ir::animation::is_identity_scale(bind_scale)
+        && scales
+            .iter()
+            .copied()
+            .all(crate::ir::animation::is_identity_scale)
     {
         scales = Vec::new();
     }
@@ -2718,6 +2775,68 @@ mod tests {
     fn pack_per_track_info(fmt: Acf, mask: u8, num_keys: u32, has_time: bool) -> u32 {
         let m = mask | if has_time { 8 } else { 0 };
         ((fmt as u32) << 28) | ((m as u32) << 24) | (num_keys & 0xFF_FFFF)
+    }
+
+    #[test]
+    fn shared_517_retries_both_v1_curve_layouts() {
+        let pkg = dummy_anim_pkg(&["None"], 517);
+        let ctx = Ctx::new(&pkg).unwrap();
+        for minor in [21, 22] {
+            let mut data = vec![0, 1, 1, 6];
+            write_i32_array(&mut data, &[0, 1, -1, 0]);
+            write_i32_array(&mut data, &[]); // scale offsets
+            data.extend(1i32.to_le_bytes()); // strip size
+            write_i32_array(&mut data, &[]); // segments
+            write_i32_array(&mut data, &[2]); // bone map
+            if minor == 21 {
+                write_fname(&mut data, 0); // empty RawCurveTracks
+            } else {
+                write_i32_array(&mut data, &[]); // curve names
+            }
+            data.extend(12i32.to_le_bytes()); // raw size
+            if minor == 22 {
+                data.extend(3i32.to_le_bytes()); // compressed frame count
+            }
+            data.extend(12i32.to_le_bytes());
+            data.extend([1.0f32, 2.0, 3.0].into_iter().flat_map(f32::to_le_bytes));
+            if minor == 22 {
+                data.extend([0; 8]); // empty curve codec and stream
+            }
+            data.extend([0; 4]); // bUseRawDataOnly
+            let mut r = BinaryReader::new(&data);
+            let c = read_compressed(&mut r, &ctx, 3, 1.0, |_| unreachable!()).unwrap();
+            assert_eq!(c.track_to_skeleton, [2]);
+            assert_eq!(c.compressed_num_frames, (minor == 22).then_some(3));
+            assert_eq!(r.remaining(), 4);
+        }
+    }
+
+    #[test]
+    fn additive_sequences_require_a_base_pose() {
+        let pkg = dummy_anim_pkg(
+            &[
+                "None",
+                "AdditiveAnimType",
+                "ByteProperty",
+                "AAT_LocalSpaceBase",
+                "EAdditiveAnimationType::AAT_RotationOffsetMeshSpace",
+            ],
+            522,
+        );
+        let target = test_skeleton(&["Root"]);
+        for kind in [3, 4] {
+            let mut data = Vec::new();
+            write_fname(&mut data, 1);
+            write_fname(&mut data, 2);
+            data.extend(8i32.to_le_bytes());
+            data.extend([0; 13]); // array index, enum name and property GUID flag
+            write_fname(&mut data, kind);
+            write_fname(&mut data, 0);
+            assert!(
+                matches!(read_anim_sequence(&pkg, &pkg.exports[0], &data, &target, None),
+                Err(ParseError::Unsupported(msg)) if msg.contains("additive"))
+            );
+        }
     }
 
     #[test]
@@ -2948,9 +3067,10 @@ mod tests {
 
     #[test]
     fn merges_scale_times_and_omits_identity_scales() {
-        let assemble = |end| {
+        let assemble = |end, bind| {
             assemble_bone_track(
                 0,
+                bind,
                 vec![[0.0; 3], [6.0; 3]],
                 vec![0.0, 3.0],
                 vec![[0.0, 0.0, 0.0, 1.0]; 2],
@@ -2962,11 +3082,12 @@ mod tests {
             )
             .unwrap()
         };
-        let track = assemble([3.0; 3]);
+        let track = assemble([3.0; 3], [1.0; 3]);
         assert_eq!(track.times, [0.0, 1.0, 2.0, 3.0]);
         assert_eq!(track.translations[2], [4.0; 3]);
         assert_eq!(track.scales, [[1.0; 3], [2.0; 3], [3.0; 3], [3.0; 3]]);
-        assert!(assemble([1.0; 3]).scales.is_empty());
+        assert!(assemble([1.0; 3], [1.0; 3]).scales.is_empty());
+        assert_eq!(assemble([1.0; 3], [2.0; 3]).scales, [[1.0; 3]; 4]);
     }
 
     #[test]
@@ -2974,6 +3095,7 @@ mod tests {
         let target = test_skeleton(&["Root", "Bone"]);
         let tr = assemble_bone_track(
             1,
+            [1.0; 3],
             vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
             vec![0.0, 2.0],
             vec![[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.70710677, 0.70710677]],
@@ -3051,6 +3173,7 @@ mod tests {
         data.extend_from_slice(&[0u8; 16]); // UAnimationAsset::SkeletonGuid
         data.extend_from_slice(&[1u8, 0u8]); // FStripDataFlags
         data.extend_from_slice(&1i32.to_le_bytes()); // bSerializeCompressedData
+        let compressed_start = data.len() as u64;
         data.extend_from_slice(&64i32.to_le_bytes()); // CompressedRawDataSize
         write_i32_array(&mut data, &[1]); // TrackToSkeletonMap -> bone 1 ("Spine")
         data.extend_from_slice(&0i32.to_le_bytes()); // CurveNames
@@ -3075,6 +3198,16 @@ mod tests {
         assert!((tr.translations[1][0] - 12.0).abs() < 1e-3);
         // Bone 1 (child) retains X ~ +0.5.
         assert!((tr.rotations[1][0] - 0.5).abs() < 5e-3);
+        let mut pkg = pkg;
+        pkg.header.file_version_ue4 = 518; // 4.24 still uses v2
+        let retry = read_anim_sequence(&pkg, &pkg.exports[0], &data, &target, None).unwrap();
+        assert_eq!(retry.tracks, seq.tracks);
+        pkg.header.unversioned = true;
+        let mut ctx = Ctx::new(&pkg).unwrap();
+        ctx.ver = ue(4, 25); // a forced release must never retry v2
+        let mut r = BinaryReader::new(&data);
+        r.seek(compressed_start);
+        assert!(read_compressed(&mut r, &ctx, 4, 1.0, |_| unreachable!()).is_err());
         // Also exercise decode_quat_float32 on non-zero bits
         let qf = decode_quat_float32(q_id);
         assert!(qf[3].is_finite());
@@ -3265,6 +3398,48 @@ mod tests {
         buf.extend_from_slice(&(payload.len() as i32).to_le_bytes());
         buf.push(0); // flags = 0
         buf.extend_from_slice(payload);
+    }
+
+    #[test]
+    fn raw_only_ignores_acl_and_uses_raw_bone_map() {
+        let mut pkg = dummy_anim_pkg(
+            &[
+                "None",
+                "TrackToSkeletonMapTable",
+                "ArrayProperty",
+                "StructProperty",
+                "BoneTreeIndex",
+                "IntProperty",
+            ],
+            522,
+        );
+        pkg.header.file_version_ue5 = 1012;
+        let mut map = 1i32.to_le_bytes().to_vec();
+        write_ue54_scalar_prop(&mut map, 4, 5, &1i32.to_le_bytes());
+        write_fname(&mut map, 0);
+        let mut data = vec![0]; // serialization control
+        write_ue54_array_prop(&mut data, 1, 2, 3, &map);
+        write_fname(&mut data, 0);
+        data.extend([0; 22]); // object GUID flag, skeleton GUID and strip flags
+        data.extend(1i32.to_le_bytes()); // one raw track
+        for n in [12i32, 1, 0, 0, 0, 16, 0, 12, 0] {
+            data.extend(n.to_le_bytes()); // one position, no rotations or scales
+        }
+        data.extend([0; 4]); // no source tracks
+        data.extend(1i32.to_le_bytes()); // serialize compressed
+        data.extend(12i32.to_le_bytes());
+        write_i32_array(&mut data, &[0]); // compressed map points at the wrong bone
+        data.extend([0; 4]); // curve names
+        data.extend(4i32.to_le_bytes());
+        data.extend([0; 8]); // inline, invalid ACL bytes
+        write_fstring(&mut data, "ACL");
+        data.extend([0; 8]); // empty curve codec and stream
+        data.extend(9i32.to_le_bytes());
+        data.extend(1i32.to_le_bytes()); // bUseRawDataOnly
+        let target = test_skeleton(&["Root", "Arm"]);
+        let seq = read_anim_sequence(&pkg, &pkg.exports[0], &data, &target, None).unwrap();
+        assert_eq!(seq.num_frames, 1);
+        assert_eq!(seq.tracks[0].bone, 1);
     }
 
     #[test]

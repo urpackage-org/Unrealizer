@@ -1283,18 +1283,22 @@ fn fire_modes(
         .map(|c| c.fire_modes.clone())
         .unwrap_or_default();
     let mut modes = Vec::new();
-    let picks: Vec<FireModePick> = if recipe.fire_modes.is_empty() {
-        original
-            .iter()
-            .map(|m| FireModePick {
-                mode: m.mode.clone(),
-                projectile: None,
-                overrides: BTreeMap::new(),
-            })
-            .collect()
-    } else {
-        recipe.fire_modes.clone()
-    };
+    // Recipe picks replace the base's mode of the same name; modes the recipe
+    // does not mention keep firing as shipped.
+    let mut picks: Vec<FireModePick> = original
+        .iter()
+        .map(|m| FireModePick {
+            mode: m.mode.clone(),
+            projectile: None,
+            overrides: BTreeMap::new(),
+        })
+        .collect();
+    for pick in &recipe.fire_modes {
+        match picks.iter_mut().find(|p| p.mode == pick.mode) {
+            Some(slot) => *slot = pick.clone(),
+            None => picks.push(pick.clone()),
+        }
+    }
     for pick in &picks {
         let shipped = original.iter().find(|m| m.mode == pick.mode);
         let mut properties = shipped.map(|m| m.properties.clone()).unwrap_or_default();
@@ -1578,6 +1582,38 @@ mod tests {
         for d in deltas {
             assert!((d[2] - 5.0).abs() < 1e-3 && d[0].abs() < 1e-3, "{d:?}");
         }
+    }
+
+    #[test]
+    fn overriding_one_fire_mode_keeps_the_others() {
+        let mut base = rod("A", 100.0, None);
+        base.class_info = Some(WeaponClassInfo {
+            class: "Rifle".into(),
+            fire_modes: vec![
+                FireModeInfo {
+                    mode: "primary".into(),
+                    ..Default::default()
+                },
+                FireModeInfo {
+                    mode: "alt".into(),
+                    instant_hit: true,
+                    ..Default::default()
+                },
+            ],
+            references: BTreeMap::new(),
+        });
+        let sources = HashMap::from([("a".to_string(), base)]);
+        let mut r = recipe(vec![]);
+        r.fire_modes = vec![FireModePick {
+            mode: "alt".into(),
+            projectile: None,
+            overrides: BTreeMap::from([("damage".to_string(), 7.0)]),
+        }];
+        let w = mix_weapon(&r, &sources, &HashMap::new()).unwrap();
+        let names: Vec<&str> = w.fire_modes.iter().map(|m| m.mode.as_str()).collect();
+        assert_eq!(names, ["primary", "alt"]);
+        assert!(w.fire_modes[1].instant_hit);
+        assert_eq!(w.fire_modes[1].properties["damage"], 7.0);
     }
 
     #[test]

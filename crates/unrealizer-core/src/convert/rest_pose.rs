@@ -14,6 +14,7 @@
 //! vertices follow, so the rest pose stands like the animated one. Animations
 //! key those bones absolutely and are left untouched.
 
+use crate::convert::vertex_to_skeletal::procrustes::{mat3_to_quat, Mat3};
 use crate::ir::math::{compose, mat4_inverse, mat4_mul, IDENTITY};
 use crate::ir::IrCharacter;
 
@@ -163,36 +164,61 @@ pub fn align_rest_pose_to_animations(character: &mut IrCharacter) -> Vec<String>
         names.push(bone.name.clone());
     }
     let new_global = global_bind(character);
-    let moved: Vec<[f32; 16]> = old_global
+    let moved: Vec<(Quat, Quat)> = old_global
         .iter()
         .zip(&new_global)
-        .map(|(old, new)| mat4_mul(*new, mat4_inverse(*old)))
+        .map(|(old, new)| dual_quat(&mat4_mul(*new, mat4_inverse(*old))))
         .collect();
     for v in &mut character.mesh.vertices {
         let total: f32 = v.influences.iter().map(|w| w.weight).sum();
         if total <= 0.0 {
             continue;
         }
-        let (p, n) = (v.position, v.normal);
-        let (mut np, mut nn) = ([0.0f32; 3], [0.0f32; 3]);
+        // Dual-quaternion blend: averaging the matrices would shrink vertices
+        // shared between bones that turned differently.
+        let (mut real, mut dual) = ([0.0f32; 4], [0.0f32; 4]);
         for w in &v.influences {
-            let Some(m) = moved.get(w.bone as usize) else {
+            let Some(&(q, d)) = moved.get(w.bone as usize) else {
                 continue;
             };
-            let k = w.weight / total;
-            for r in 0..3 {
-                np[r] += k * (m[r] * p[0] + m[4 + r] * p[1] + m[8 + r] * p[2] + m[12 + r]);
-                nn[r] += k * (m[r] * n[0] + m[4 + r] * n[1] + m[8 + r] * n[2]);
+            let sign = if q_dot(q, real) < 0.0 { -1.0 } else { 1.0 };
+            let k = sign * w.weight / total;
+            for c in 0..4 {
+                real[c] += k * q[c];
+                dual[c] += k * d[c];
             }
         }
-        let len = (nn[0] * nn[0] + nn[1] * nn[1] + nn[2] * nn[2]).sqrt();
-        v.position = np;
+        let len = q_dot(real, real).sqrt();
+        if len <= 1e-6 {
+            continue;
+        }
+        let real = real.map(|c| c / len);
+        let shift = q_mul(dual.map(|c| c / len), q_conj(real));
+        let p = q_rotate(real, v.position);
+        v.position = [0, 1, 2].map(|k| p[k] + 2.0 * shift[k]);
+        let n = q_rotate(real, v.normal);
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
         if len > 1e-6 {
-            v.normal = [nn[0] / len, nn[1] / len, nn[2] / len];
+            v.normal = n.map(|c| c / len);
         }
     }
     character.sync_mesh_skeleton();
     names
+}
+
+/// A column-major rigid transform as a dual quaternion `(real, dual)`.
+fn dual_quat(m: &[f32; 16]) -> (Quat, Quat) {
+    // Any scale left in the axes is divided out.
+    let len: [f32; 3] = [0, 1, 2].map(|c| {
+        let axis = [m[c * 4], m[c * 4 + 1], m[c * 4 + 2]];
+        (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2])
+            .sqrt()
+            .max(1e-8)
+    });
+    let rows: Mat3 = [0, 1, 2].map(|r| [0, 1, 2].map(|c| m[c * 4 + r] / len[c]));
+    let real = q_norm(mat3_to_quat(&rows));
+    let dual = q_mul([m[12], m[13], m[14], 0.0], real).map(|c| 0.5 * c);
+    (real, dual)
 }
 
 /// Global bind matrices from the plain local rotations.
@@ -272,6 +298,22 @@ mod tests {
         assert_eq!(c.mesh.skeleton, c.skeleton);
         // A second pass finds nothing left to turn.
         assert!(align_rest_pose_to_animations(&mut c).is_empty());
+    }
+
+    #[test]
+    fn vertex_shared_with_an_unturned_bone_does_not_shrink() {
+        let mut c = lying_character(&[[0.0, 0.0, 0.0, 1.0]]);
+        let influences = &mut c.mesh.vertices[0].influences;
+        influences[0].weight = 0.5;
+        influences.push(IrInfluence {
+            bone: 0,
+            weight: 0.5,
+        });
+        assert_eq!(align_rest_pose_to_animations(&mut c), ["Hips"]);
+        // Halfway between unmoved and turned: 45 degrees, same radius.
+        let p = c.mesh.vertices[0].position;
+        assert!((p[1] - 40.0 * H).abs() < 1e-3, "{p:?}");
+        assert!((p[2] + 40.0 * H).abs() < 1e-3, "{p:?}");
     }
 
     #[test]

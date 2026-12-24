@@ -196,10 +196,6 @@ impl ViewerApp {
                 self.active_view = ActiveView::Mesh;
                 self.workspace = Workspace::Viewer;
                 self.stashed_scene = None;
-                self.model_path = request
-                    .archive_entry
-                    .is_none()
-                    .then(|| request.path.clone());
                 self.log(
                     LogLevel::Ok,
                     format!(
@@ -210,7 +206,7 @@ impl ViewerApp {
                         secs * 1000.0
                     ),
                 );
-                self.show_single(mesh);
+                self.show_loaded_model(mesh, &request);
                 self.viewport.frame_scene(&self.scene);
                 self.viewport.mark_framed(&self.scene);
             }

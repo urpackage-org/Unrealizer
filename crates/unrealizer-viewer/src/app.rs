@@ -522,7 +522,8 @@ pub struct ViewerApp {
     original_materials: Vec<ViewMaterial>,
     material_summaries: Vec<Option<String>>,
     editing_material_slot: Option<usize>,
-    model_path: Option<PathBuf>,
+    /// The model stays loaded while the browser selection moves to a texture.
+    model_source: Option<LoadRequest>,
     log: Vec<LogLine>,
     started: Instant,
     workspace: Workspace,
@@ -638,7 +639,7 @@ impl ViewerApp {
             original_materials: Vec::new(),
             material_summaries: Vec::new(),
             editing_material_slot: None,
-            model_path: None,
+            model_source: None,
             log: Vec::new(),
             started: Instant::now(),
             workspace: Workspace::Viewer,
@@ -1117,7 +1118,7 @@ impl ViewerApp {
         self.leave_map_view();
         self.scene.clear();
         self.selected = None;
-        self.model_path = None;
+        self.model_source = None;
         self.reset_material_state_from_scene();
     }
 
@@ -1174,10 +1175,6 @@ impl ViewerApp {
                     self.active_view = ActiveView::Mesh;
                     self.workspace = Workspace::Viewer;
                     self.stashed_scene = None;
-                    self.model_path = request
-                        .archive_entry
-                        .is_none()
-                        .then(|| request.path.clone());
                     self.log(
                         LogLevel::Ok,
                         format!(
@@ -1188,7 +1185,7 @@ impl ViewerApp {
                             secs * 1000.0
                         ),
                     );
-                    self.show_single(mesh);
+                    self.show_loaded_model(mesh, &request);
                     if let Some((req, with)) = self.open_with.take() {
                         if req == request {
                             self.apply_open_with(ctx, with);
@@ -2270,9 +2267,12 @@ impl ViewerApp {
     }
 
     fn open_print(&mut self, ctx: &egui::Context) {
-        if let Some(sel) = self.selected.clone() {
-            self.print
-                .open_for(ctx, &sel.path, sel.object.map(|o| o.name));
+        if let Some(model) = &self.model_source {
+            self.print.open_for(
+                ctx,
+                &model.path,
+                model.object.as_ref().map(|o| o.name.clone()),
+            );
         }
     }
 
@@ -2436,7 +2436,9 @@ impl ViewerApp {
                                 object: obj.clone(),
                                 archive_entry: None,
                             };
-                            if self.selected.as_ref() == Some(&req)
+                            if self.model_source.as_ref() == Some(&req)
+                                && self.selected.as_ref() == Some(&req)
+                                && !self.map_shown
                                 && self.loading.is_none()
                                 && matches!(self.active_view, ActiveView::Mesh)
                             {
@@ -2739,7 +2741,7 @@ impl ViewerApp {
                     if self.has_dirty_text() {
                         self.defer_dirty_text(PendingTextAction::BuilderShow { mesh, keep_camera });
                     } else {
-                        self.show_viewport();
+                        self.show_builder_viewport();
                         self.show_single_with_camera(*mesh, keep_camera);
                     }
                 }
@@ -2753,7 +2755,7 @@ impl ViewerApp {
                             keep_camera,
                         });
                     } else {
-                        self.show_viewport();
+                        self.show_builder_viewport();
                         self.leave_map_view();
                         self.viewport.keep_camera = keep_camera;
                         self.scene.clear();
@@ -2781,7 +2783,8 @@ impl ViewerApp {
     }
 
     /// Show one asset; the camera frames it.
-    fn show_single(&mut self, mesh: ViewMesh) {
+    fn show_loaded_model(&mut self, mesh: ViewMesh, request: &LoadRequest) {
+        self.model_source = request.archive_entry.is_none().then(|| request.clone());
         self.show_single_with_camera(mesh, false);
     }
 
@@ -2861,8 +2864,16 @@ impl ViewerApp {
         }
     }
 
-    /// A builder drew something in the viewport: bring it forward if a
-    /// texture, sound or text view was covering it.
+    fn show_builder_viewport(&mut self) {
+        self.model_source = self
+            .selected
+            .as_ref()
+            .filter(|s| loaders::is_recipe_file(&s.path))
+            .cloned();
+        self.show_viewport();
+    }
+
+    /// Bring the viewport forward if a texture, sound or text view covered it.
     fn show_viewport(&mut self) {
         self.active_view.stop_audio();
         self.active_view = ActiveView::Mesh;
@@ -3356,10 +3367,10 @@ impl ViewerApp {
 
                 let ctx = ui.ctx().clone();
                 let picker_model_path = self
-                    .model_path
-                    .as_deref()
-                    .or_else(|| self.selected.as_ref().map(|s| s.path.as_path()))
-                    .map(Path::to_path_buf);
+                    .model_source
+                    .as_ref()
+                    .or(self.selected.as_ref())
+                    .map(|s| s.path.clone());
 
                 for (i, mat) in materials.iter().enumerate() {
                     let is_overridden = self
@@ -4536,7 +4547,7 @@ impl eframe::App for ViewerApp {
                             }
                             if ui
                                 .add_enabled(
-                                    self.selected.is_some(),
+                                    self.model_source.is_some() && !self.map_shown,
                                     egui::Button::new("⬇ 3D Print"),
                                 )
                                 .on_hover_text("Make a printable STL / 3MF / OBJ of this asset")
@@ -4649,14 +4660,14 @@ impl eframe::App for ViewerApp {
                             .assign(&ctx, slot, path, object, archive_entry);
                     }
                     PendingTextAction::BuilderShow { mesh, keep_camera } => {
-                        self.show_viewport();
+                        self.show_builder_viewport();
                         self.show_single_with_camera(*mesh, keep_camera);
                     }
                     PendingTextAction::BuilderShowMany {
                         models,
                         keep_camera,
                     } => {
-                        self.show_viewport();
+                        self.show_builder_viewport();
                         self.leave_map_view();
                         self.viewport.keep_camera = keep_camera;
                         self.scene.clear();

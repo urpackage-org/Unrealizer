@@ -17,7 +17,7 @@ use crate::binary::BinaryReader;
 use crate::error::{ParseError, Result};
 use crate::ir::{IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrVertex};
 use crate::package::primitives::read_fstring_fixed;
-use crate::package::{ExportEntry, Package};
+use crate::package::{ExportEntry, ObjectRef, Package};
 
 const MAX_MATERIAL_SLOTS: usize = 4096;
 const MAX_FNAME_CLONED_BYTES: usize = 64 * 1024 * 1024;
@@ -223,19 +223,7 @@ pub fn read_static_mesh(
     if !cooked {
         if let Some(src) = editor_source {
             if let Ok(infos) = read_uncooked_tail_materials(&mut r, &ctx, editor_stripped) {
-                tail_mats = infos
-                    .iter()
-                    .map(|m| m.mat_ref)
-                    .filter(|&mref| {
-                        mref == 0
-                            || (mref < 0
-                                && mref
-                                    .checked_neg()
-                                    .and_then(|v| v.checked_sub(1))
-                                    .is_some_and(|i| (i as usize) < pkg.imports.len()))
-                            || (mref > 0 && ((mref - 1) as usize) < pkg.exports.len())
-                    })
-                    .collect();
+                tail_mats = infos.iter().map(|m| m.mat_ref).collect();
                 tail_mat_infos = infos;
             }
             let (sections, buffers) =
@@ -297,18 +285,7 @@ pub fn read_static_mesh(
             }
         }
         if tail_ok && found.is_some() {
-            tail_mats = read_post_lod_materials(&mut r, &ctx, lods, cooked)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|&mref| {
-                    mref == 0
-                        || (mref < 0
-                            && mref
-                                .checked_neg()
-                                .and_then(|v| v.checked_sub(1))
-                                .is_some_and(|i| (i as usize) < pkg.imports.len()))
-                })
-                .collect();
+            tail_mats = read_post_lod_materials(&mut r, &ctx, lods, cooked).unwrap_or_default();
         }
         if found.is_none() && ctx.at_least(5, 0) {
             r.skip(1)?; // NumInlinedLODs (UE4.23+)
@@ -370,10 +347,19 @@ pub fn read_static_mesh(
             }
         }
         for (slot, &mref) in mesh.materials.iter_mut().zip(&tail_mats) {
-            slot.texture_ref = mref;
+            // A bad reference leaves a hole. Sections still use the original slot indices.
+            slot.texture_ref = material_ref(mref, pkg.imports.len(), pkg.exports.len());
         }
     }
     Ok(mesh)
+}
+
+fn material_ref(raw: i32, imports: usize, exports: usize) -> i32 {
+    match ObjectRef::from_raw(raw) {
+        ObjectRef::Import(i) if (i as usize) < imports => raw,
+        ObjectRef::Export(i) if (i as usize) < exports => raw,
+        _ => 0,
+    }
 }
 
 fn props_have_materials(props: &Props) -> bool {
@@ -2235,6 +2221,12 @@ fn parse_mesh_description_legacy(
 mod tests {
     use super::*;
     use crate::binary::BinaryWriter;
+
+    #[test]
+    fn tail_material_slots_keep_exports_and_holes() {
+        let refs = [1, 2, 0, i32::MIN, -1].map(|raw| material_ref(raw, 1, 1));
+        assert_eq!(refs, [1, 0, 0, 0, -1]);
+    }
 
     #[test]
     fn read_positions_rejects_mismatched_stride_when_header_vertex_count_is_zero() {

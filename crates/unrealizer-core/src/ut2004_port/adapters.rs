@@ -2255,7 +2255,10 @@ pub fn load_ut3_source_with_head(
                             let cls = crate::assets::common::export_class_name(&epkg, e);
                             if !matches!(
                                 cls.as_str(),
-                                "Material" | "MaterialInstanceConstant" | "MaterialInstance"
+                                "Material"
+                                    | "MaterialInstanceConstant"
+                                    | "MaterialInstanceTimeVarying"
+                                    | "MaterialInstance"
                             ) {
                                 return None;
                             }

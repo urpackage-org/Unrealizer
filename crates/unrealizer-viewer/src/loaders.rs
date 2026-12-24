@@ -346,14 +346,17 @@ pub fn load_from_archive(archive_path: &Path, entry_path: &str) -> anyhow::Resul
         .load_package(entry_path)
         .map_err(|e| anyhow!("failed to open {entry_path}: {e}"))?;
     let source = format!("{} · {entry_path}", file_label(archive_path));
-    let ext_actors: Vec<String> = vfs
-        .external_actor_packages(entry_path)
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+    let ext_actors = archive_actors(&vfs, entry_path);
     load_ue45_loaded_with_actors(&lp, None, source, Some(&ext_actors), |rel| {
         vfs.load_package(rel)
     })
+}
+
+fn archive_actors(vfs: &unrealizer_core::archive::GameFiles, entry_path: &str) -> Vec<String> {
+    vfs.external_actor_packages(entry_path)
+        .into_iter()
+        .map(str::to_string)
+        .collect()
 }
 
 fn extension(path: &Path) -> String {
@@ -368,6 +371,13 @@ fn extension(path: &Path) -> String {
 pub struct PackageEntry {
     pub name: String,
     pub class: String,
+}
+
+fn selects_map(object: Option<&PackageEntry>) -> bool {
+    object.is_none_or(|o| {
+        o.class.eq_ignore_ascii_case("Level")
+            || (o.class.is_empty() && o.name.eq_ignore_ascii_case("PersistentLevel"))
+    })
 }
 
 /// Summary of a package for the content browser.
@@ -488,7 +498,10 @@ pub(crate) fn load_asset_from_archive_with_key(
         .load_package(entry_path)
         .map_err(|e| anyhow!("failed to open {entry_path}: {e}"))?;
     let source = format!("{} · {entry_path}", file_label(archive_path));
-    load_ue45_asset_from_loaded(&lp, None, source, |rel| vfs.load_package(rel))
+    let ext_actors = archive_actors(&vfs, entry_path);
+    load_ue45_asset_from_loaded(&lp, None, source, Some(&ext_actors), |rel| {
+        vfs.load_package(rel)
+    })
 }
 
 fn view_texture_from_ir(
@@ -1357,6 +1370,7 @@ fn load_ue45_asset_from_loaded<F>(
     lp: &unrealizer_core::archive::LoadedPackage,
     object: Option<&PackageEntry>,
     source: String,
+    external_actors: Option<&[String]>,
     load_pkg: F,
 ) -> anyhow::Result<LoadedAsset>
 where
@@ -1407,23 +1421,22 @@ where
             let snd = ue45::sound::read_sound_wave(&lp.package, exp, &lp.data, lp.bulk.as_deref())?;
             return Ok(LoadedAsset::Audio(view_audio_from_ir(snd, source)));
         }
-        return Ok(LoadedAsset::Mesh(load_ue45_loaded(
-            lp,
-            Some(obj),
-            source,
-            load_pkg,
-        )?));
     }
 
-    let has_mesh_or_map = lp.package.exports.iter().any(|e| {
-        let c = export_class_name(&lp.package, e);
-        c.eq_ignore_ascii_case("Level")
-            || c.eq_ignore_ascii_case("SkeletalMesh")
-            || c.eq_ignore_ascii_case("StaticMesh")
-    });
+    let has_mesh_or_map = object.is_some()
+        || lp.package.exports.iter().any(|e| {
+            let c = export_class_name(&lp.package, e);
+            c.eq_ignore_ascii_case("Level")
+                || c.eq_ignore_ascii_case("SkeletalMesh")
+                || c.eq_ignore_ascii_case("StaticMesh")
+        });
     if has_mesh_or_map {
-        return Ok(LoadedAsset::Mesh(load_ue45_loaded(
-            lp, None, source, load_pkg,
+        return Ok(LoadedAsset::Mesh(load_ue45_loaded_with_actors(
+            lp,
+            object,
+            source,
+            external_actors,
+            load_pkg,
         )?));
     }
     if let Some(exp) = find_by_class(&[
@@ -1468,7 +1481,7 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.eq_ignore_ascii_case("content"))
         });
-        return load_ue45_asset_from_loaded(&lp, object, source, |rel| {
+        return load_ue45_asset_from_loaded(&lp, object, source, None, |rel| {
             unrealizer_core::convert::character::open_relative_content_package(content_root, rel)
         });
     }
@@ -1941,7 +1954,7 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
         .iter()
         .any(|e| export_class_name(&pkg, e).eq_ignore_ascii_case("Level"));
     let ue45 = matches!(generation, EngineGeneration::Ue4 | EngineGeneration::Ue5);
-    if is_map && object.is_none() && !ue45 {
+    if is_map && selects_map(object) && !ue45 {
         let mut view = load_map(path, &pkg, &data, source)?;
         view.game = game;
         return Ok(view);
@@ -2219,7 +2232,7 @@ where
             .first()
             .copied();
 
-    let is_map = object.is_none()
+    let is_map = selects_map(object)
         && lp
             .package
             .exports
@@ -3364,6 +3377,21 @@ mod tests {
 
     fn asset(rel: &str) -> Option<PathBuf> {
         unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), rel)
+    }
+
+    #[test]
+    fn level_rows_select_the_map_but_mesh_rows_do_not() {
+        let selects = |name: &str, class: &str| {
+            selects_map(Some(&PackageEntry {
+                name: name.into(),
+                class: class.into(),
+            }))
+        };
+        assert!(selects_map(None));
+        assert!(selects("PersistentLevel", ""));
+        assert!(selects("MyLevel", "level"));
+        assert!(!selects("Crate", "StaticMesh"));
+        assert!(!selects("PersistentLevel", "StaticMesh"));
     }
 
     #[test]

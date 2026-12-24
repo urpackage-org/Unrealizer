@@ -470,7 +470,10 @@ fn augment_ue3_closure_from_extras(
                         let cls = export_class_name(&epkg, e);
                         if !matches!(
                             cls.as_str(),
-                            "Material" | "MaterialInstanceConstant" | "MaterialInstance"
+                            "Material"
+                                | "MaterialInstanceConstant"
+                                | "MaterialInstanceTimeVarying"
+                                | "MaterialInstance"
                         ) {
                             return None;
                         }

@@ -274,7 +274,7 @@ fn make_material_payload(_material: &IrMaterial) -> Result<Vec<u8>> {
 // ---- Name list construction ----
 
 /// Build the ordered name list that the written package's name table needs.
-/// Always includes "None" (folder name, index 0), "CoreUObject" (engine
+/// Always includes "None" (folder name, index 0), "/Script/CoreUObject" (engine
 /// package, index 1), the engine class names and super class names referenced
 /// by the exports, and the export object names.
 fn build_name_list(exports: &[ExportEntry]) -> Vec<String> {
@@ -294,7 +294,12 @@ fn build_name_list(exports: &[ExportEntry]) -> Vec<String> {
     // Folder name (conventionally "None", name index 0)
     add("None");
     // Engine package name (referenced by import entries' ClassPackage)
-    add("CoreUObject");
+    add("/Script/CoreUObject");
+    if !exports.is_empty() {
+        add("Class");
+        add("Package");
+        add("/Script/Engine");
+    }
 
     // Engine class names and super class names referenced by exports
     for export in exports {
@@ -323,58 +328,28 @@ fn build_name_list(exports: &[ExportEntry]) -> Vec<String> {
     names
 }
 
-// ---- Import index computation ----
-
-/// Compute the import entries needed for the engine classes referenced by
-/// `exports`, and return (import_entries, class_name -> import_index).
-fn compute_imports(names: &[String]) -> (Vec<(String, String)>, HashMap<String, i32>) {
-    let mut needed_imports: Vec<(String, String)> = Vec::new();
-    let mut class_to_import_idx: HashMap<String, i32> = HashMap::new();
-
-    // Candidate engine class imports (package, class_name)
-    let candidates = [
-        ("CoreUObject", "Texture2D"),
-        ("CoreUObject", "Texture"),
-        ("CoreUObject", "Material"),
-        ("CoreUObject", "MaterialInterface"),
-    ];
-
-    // Add imports for class names that appear in the name table
-    for (pkg_name, class_name) in candidates.iter() {
-        if names.contains(&class_name.to_string()) {
-            let idx = needed_imports.len() as i32;
-            needed_imports.push((pkg_name.to_string(), class_name.to_string()));
-            class_to_import_idx.insert(class_name.to_string(), idx);
-        }
-    }
-
-    // Also add super class imports if the super class name is in the name table
-    // but wasn't added as a primary class (e.g., Texture for Texture2D exports)
-    for (pkg_name, class_name) in candidates.iter() {
-        let class_name_owned = class_name.to_string();
-        if !class_to_import_idx.contains_key(&class_name_owned) && names.contains(&class_name_owned)
-        {
-            let idx = needed_imports.len() as i32;
-            needed_imports.push((pkg_name.to_string(), class_name_owned.clone()));
-            class_to_import_idx.insert(class_name_owned, idx);
-        }
-    }
-
-    (needed_imports, class_to_import_idx)
-}
-
 // ---- Main writer ----
 
 pub fn write_package(pkg: &ConvertedPackage) -> Result<Vec<u8>> {
     // An empty package takes the same path: its name list is just
-    // "None"/"CoreUObject" and its import/export tables are empty.
+    // "None"/"/Script/CoreUObject" and its import/export tables are empty.
     let names = build_name_list(&pkg.export_entries);
-    let (needed_imports, class_to_import_idx) = compute_imports(&names);
     let name_to_idx: HashMap<String, i32> = names
         .iter()
         .enumerate()
         .map(|(i, n)| (n.clone(), i as i32))
         .collect();
+
+    let classes: Vec<_> = ["Texture2D", "Texture", "Material", "MaterialInterface"]
+        .into_iter()
+        .filter(|&class| name_to_idx.contains_key(class))
+        .collect();
+    let class_index = |class: &str| {
+        classes
+            .iter()
+            .position(|&name| name == class)
+            .map(|i| i as i32)
+    };
 
     // Compute payloads from export entries
     let mut payloads: Vec<Vec<u8>> = Vec::new();
@@ -399,7 +374,7 @@ pub fn write_package(pkg: &ConvertedPackage) -> Result<Vec<u8>> {
     let mut summary = Summary {
         name_count: names.len() as i32,
         export_count: pkg.export_entries.len() as i32,
-        import_count: needed_imports.len() as i32,
+        import_count: classes.len() as i32 + i32::from(!classes.is_empty()),
         ..Default::default()
     };
     let mut w = BinaryWriter::new();
@@ -411,17 +386,25 @@ pub fn write_package(pkg: &ConvertedPackage) -> Result<Vec<u8>> {
 
     // Import table
     summary.import_offset = w.position() as i32;
-    for (pkg_name, class_name) in &needed_imports {
-        let class_pkg_idx = name_to_idx.get(pkg_name).copied().unwrap_or(1);
-        let class_name_idx = name_to_idx.get(class_name).copied().unwrap_or(0);
-        let outer_raw = 0;
-        let object_name_idx = class_name_idx;
+    if !classes.is_empty() {
+        let core = name_to_idx["/Script/CoreUObject"];
+        // Append the shared outer so the class indices stay unchanged.
+        let engine = -summary.import_count;
+        for &class in &classes {
+            write_import_entry(
+                &mut w,
+                core,
+                name_to_idx["Class"],
+                engine,
+                name_to_idx[class],
+            );
+        }
         write_import_entry(
             &mut w,
-            class_pkg_idx,
-            class_name_idx,
-            outer_raw,
-            object_name_idx,
+            core,
+            name_to_idx["Package"],
+            0,
+            name_to_idx["/Script/Engine"],
         );
     }
 
@@ -432,16 +415,13 @@ pub fn write_package(pkg: &ConvertedPackage) -> Result<Vec<u8>> {
         let class_name = &entry.class_name;
         let object_name = &entry.object_name;
 
-        let class_import_idx = class_to_import_idx.get(class_name).copied().unwrap_or(0);
+        let class_import_idx = class_index(class_name).unwrap_or(0);
         let super_name = match class_name.as_str() {
             "Texture2D" => "Texture",
             "Material" => "MaterialInterface",
             other => other,
         };
-        let super_import_idx = class_to_import_idx
-            .get(super_name)
-            .copied()
-            .unwrap_or(class_import_idx);
+        let super_import_idx = class_index(super_name).unwrap_or(class_import_idx);
 
         let class_raw = -class_import_idx - 1;
         let super_raw = -super_import_idx - 1;
@@ -586,8 +566,8 @@ mod tests {
         eprintln!("bytes len: {}", bytes.len());
         eprintln!("first 100 bytes: {:02x?}", &bytes[..bytes.len().min(100)]);
         let parsed = crate::package::Package::parse(&bytes).unwrap();
-        // Name table: "None", "CoreUObject", "Material", "MaterialInterface", "TestMat" = 5 entries
-        assert_eq!(parsed.header.name_count, 5);
+        // Includes the shared Engine package and its import type names.
+        assert_eq!(parsed.header.name_count, 8);
     }
 
     #[test]
@@ -647,6 +627,15 @@ mod tests {
             parsed.exports[0].class,
             crate::package::ObjectRef::Import(0)
         );
+        let class = &parsed.imports[0];
+        assert_eq!(class.object_name, "Texture2D");
+        assert_eq!(class.class_package, "/Script/CoreUObject");
+        assert_eq!(class.class_name, "Class");
+        assert_eq!(class.outer, crate::package::ObjectRef::Import(2));
+        let engine = &parsed.imports[2];
+        assert_eq!(engine.class_name, "Package");
+        assert_eq!(engine.object_name, "/Script/Engine");
+        assert!(engine.outer.is_null());
         // Verify the payload is present (serial_size > 0)
         assert!(parsed.exports[0].serial_size > 0);
     }

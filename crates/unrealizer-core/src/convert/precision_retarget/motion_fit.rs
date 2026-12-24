@@ -208,10 +208,13 @@ pub fn retarget_animation_precision(
         .landmarks
         .get(&CanonicalBone::Pelvis)
         .copied();
+    // A one-bone spine only has `Spine`; falling straight back to the pelvis
+    // would make the torso's relative rotation identity.
     let src_chest_idx = collapse
         .src_rig
         .landmarks
         .get(&CanonicalBone::Chest)
+        .or_else(|| collapse.src_rig.landmarks.get(&CanonicalBone::Spine))
         .copied()
         .or(src_pelv_idx);
     let src_neck_idx = collapse
@@ -1417,5 +1420,52 @@ pub(crate) fn close_loop_track(rots: &mut [[f32; 4]], trans: &mut [[f32; 3]]) {
     rots[n - 1] = rots[0];
     if trans.len() == n {
         trans[n - 1] = trans[0];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::IrBone;
+
+    #[test]
+    fn single_bone_spine_keeps_its_rotation() {
+        let mut skel = IrSkeleton::new();
+        for (name, parent, offset) in [
+            ("pelvis", -1, [0.0, 0.0, 50.0]),
+            ("spine_01", 0, [0.0, 0.0, 10.0]),
+            ("neck_01", 1, [0.0, 0.0, 10.0]),
+            ("head", 2, [0.0, 0.0, 10.0]),
+            ("upperarm_l", 1, [0.0, -10.0, 5.0]),
+            ("upperarm_r", 1, [0.0, 10.0, 5.0]),
+        ] {
+            let mut bone = IrBone::new(name, parent);
+            bone.bind_translation = offset;
+            skel.add_bone(bone);
+        }
+        // Bend the only spine bone 30 degrees.
+        let mut track = IrBoneTrack::new(1);
+        track.times.push(0.0);
+        track.rotations.push([0.258_819, 0.0, 0.0, 0.965_926]);
+        track.translations.push([0.0, 0.0, 10.0]);
+        let mut anim = IrAnimSequence::new("Bend");
+        anim.tracks.push(track);
+        let opts = MotionFitOptions {
+            target_convention: SkeletonConvention::Standard,
+            ..MotionFitOptions::default()
+        };
+
+        let out = retarget_animation_precision(
+            &skel,
+            SkeletonConvention::Standard,
+            &anim,
+            &skel,
+            SkeletonConvention::Standard,
+            &opts,
+        );
+
+        let spine = out.tracks.iter().find(|t| t.bone == 1).unwrap();
+        let angle = quat_angle_deg(QUAT_IDENTITY, spine.rotations[0]);
+        assert!((angle - 30.0).abs() < 1.0, "spine angle {angle}");
     }
 }

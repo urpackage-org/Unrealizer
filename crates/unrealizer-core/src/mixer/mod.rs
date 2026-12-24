@@ -611,7 +611,7 @@ pub fn load_source(id: &str, source: &SourceRef) -> Result<CharacterClosure> {
             closure
         }
         EngineGeneration::Ue1 => {
-            let ch = ue1::read_character(&pkg, &data)?;
+            let ch = ue1::read_character_named(&pkg, &data, source.asset.as_deref())?;
             CharacterClosure::new(
                 CharacterSource::Ue1Package {
                     path,

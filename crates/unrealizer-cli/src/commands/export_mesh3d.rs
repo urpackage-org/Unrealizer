@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use anyhow::Context;
 use unrealizer_core::assets::ue1;
 use unrealizer_core::export::gltf;
+use unrealizer_core::files::write_atomic;
 use unrealizer_core::ir::IrCharacter;
 
 /// Derive the sibling `*_a.3d` (or `*a.3d`, `ANIVnn.3d`) animation file from a
@@ -21,6 +22,11 @@ fn animation_path(data_path: &Path) -> Option<PathBuf> {
 pub fn run(data_path: &Path, output: &Path) -> anyhow::Result<()> {
     let model = ue1::load_loose_model(data_path)
         .with_context(|| format!("failed to read vertex mesh from {}", data_path.display()))?;
+    let mut guard = unrealizer_core::files::OutputGuard::new([data_path, &model.data_path]);
+    for path in model.anim_path.iter().chain(&model.script) {
+        guard.protect(path);
+    }
+    super::claim_gltf(&mut guard, output)?;
     let mesh = model.mesh;
 
     let mut character = IrCharacter::new(mesh.name.clone());
@@ -40,10 +46,10 @@ pub fn run(data_path: &Path, output: &Path) -> anyhow::Result<()> {
     let doc =
         gltf::export_character(&character, &bin_uri).context("failed to build glTF document")?;
 
-    std::fs::write(output, &doc.json)
+    write_atomic(output, doc.json.as_bytes())
         .with_context(|| format!("failed to write {}", output.display()))?;
     let bin_path = output.with_extension("bin");
-    std::fs::write(&bin_path, &doc.bin)
+    write_atomic(&bin_path, &doc.bin)
         .with_context(|| format!("failed to write {}", bin_path.display()))?;
 
     println!(
@@ -60,6 +66,34 @@ pub fn run(data_path: &Path, output: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mesh3d_protects_pair_and_buffer() {
+        let dir = std::env::temp_dir().join(format!("unrealizer-3d-pair-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let d = dir.join("Hero_d.3d");
+        let a = dir.join("Hero_a.3d");
+        let mut data = vec![0u8; 48];
+        data[0] = 1;
+        data[2] = 3;
+        data.extend_from_slice(&[0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0]);
+        let anim = [1, 0, 12, 0, 8, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0x40, 0];
+        std::fs::write(&d, &data).unwrap();
+        std::fs::write(&a, anim).unwrap();
+        for output in [&d, &a, &dir.join("out.bin")] {
+            assert_eq!(
+                run(&d, output)
+                    .unwrap_err()
+                    .downcast_ref::<std::io::Error>()
+                    .unwrap()
+                    .kind(),
+                std::io::ErrorKind::AlreadyExists
+            );
+        }
+        assert_eq!(std::fs::read(d).unwrap(), data);
+        assert_eq!(std::fs::read(a).unwrap(), anim);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn resolves_3d_animation_siblings_case_and_nested() {

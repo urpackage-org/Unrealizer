@@ -14,6 +14,7 @@ use unrealizer_core::convert::map::{
 };
 use unrealizer_core::export::encode_texture_png;
 use unrealizer_core::export::gltf::export_level_with_lights;
+use unrealizer_core::files::write_atomic;
 use unrealizer_core::games::catalog::{sniff_file, FileKind};
 use unrealizer_core::ir::IrLightKind;
 use unrealizer_core::package::Package;
@@ -45,6 +46,22 @@ pub fn run(
     source: &Path,
     output_dir: &Path,
     report_path: Option<&Path>,
+    search: &[PathBuf],
+    json: bool,
+) -> anyhow::Result<()> {
+    run_guarded(
+        source,
+        output_dir,
+        super::convert::Outputs::new(source, report_path)?,
+        search,
+        json,
+    )
+}
+
+pub(super) fn run_guarded(
+    source: &Path,
+    output_dir: &Path,
+    mut outputs: super::convert::Outputs<'_>,
     search: &[PathBuf],
     json: bool,
 ) -> anyhow::Result<()> {
@@ -162,17 +179,29 @@ pub fn run(
         }
         gltf_text = serde_json::to_string(&gltf)?;
     }
-    std::fs::write(&gltf_path, &gltf_text)
+    outputs.guard.export(&gltf_path)?;
+    if !doc.bin.is_empty() {
+        outputs.guard.export(&output_dir.join(&bin_name))?;
+    }
+    let map_path = output_dir.join("map.json");
+    outputs.guard.export(&map_path)?;
+    for (name, _) in &texture_files {
+        outputs
+            .guard
+            .export(&output_dir.join("textures").join(name))?;
+    }
+    outputs.claim_report()?;
+    write_atomic(&gltf_path, gltf_text.as_bytes())
         .with_context(|| format!("failed to write {}", gltf_path.display()))?;
     if !doc.bin.is_empty() {
-        std::fs::write(output_dir.join(&bin_name), &doc.bin)?;
+        write_atomic(&output_dir.join(&bin_name), &doc.bin)?;
     }
 
     let mut pngs = Vec::with_capacity(texture_files.len());
     for (file_name, texture) in texture_files {
         let path = output_dir.join("textures").join(&file_name);
         match embedded_pngs.remove(&file_name) {
-            Some(png) => std::fs::write(&path, png)
+            Some(png) => write_atomic(&path, &png)
                 .with_context(|| format!("failed to write {}", path.display()))?,
             None => pngs.push((path, texture)),
         }
@@ -249,12 +278,9 @@ pub fn run(
         "actors": actors,
         "report": closure.report,
     });
-    super::write_json(
-        std::fs::File::create(output_dir.join("map.json"))?,
-        &manifest,
-    )?;
-    if let Some(report_path) = report_path {
-        super::write_json(std::fs::File::create(report_path)?, &manifest)?;
+    super::write_json_atomic(&map_path, &manifest)?;
+    if let Some(path) = outputs.report {
+        super::write_json_atomic(path, &manifest)?;
     }
 
     let placed = closure.actors.iter().filter(|(_, m)| m.is_some()).count();

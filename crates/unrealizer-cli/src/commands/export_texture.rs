@@ -11,10 +11,9 @@ use unrealizer_core::package::{EngineGeneration, Package};
 
 /// Export a texture from a package to PNG/TGA/EXR.
 ///
-/// Without `object`, the first texture export is exported (UE1/UE2/UE4/UE5;
-/// UE3 requires an explicit export name or index). UE4/UE5 mips stored in a
-/// sibling `.ubulk` are read from it. Standalone Dreamcast `.pvr` images are
-/// decoded directly. With `--all`, every texture export is written as
+/// Without `object`, export the first texture (the first readable one for UE3).
+/// UE4/UE5 mips can come from a sibling `.ubulk`. Standalone Dreamcast
+/// `.pvr` images are decoded directly. With `--all`, every texture export is written as
 /// `<name>.png` into the `output` directory (UE1-UE5). `--mip` selects
 /// which mip level to write (0 = base).
 pub fn run(
@@ -107,7 +106,7 @@ pub fn run(
             .with_context(|| format!("failed to create {}", output.display()))?;
         let mut used_names = std::collections::HashSet::new();
         for (index, (name, tex)) in textures.iter().enumerate() {
-            let stem = unique_stem(name, index, &mut used_names);
+            let stem = unique_stem(name, index, tex, &mut used_names);
             write_mip(tex, &output.join(format!("{stem}.png")), mip)?;
         }
         println!(
@@ -131,7 +130,7 @@ pub fn run(
             .with_context(|| format!("failed to create {}", output.display()))?;
         let mut used_names = std::collections::HashSet::new();
         for (index, tex) in textures.iter().enumerate() {
-            let stem = unique_stem(&tex.name, index, &mut used_names);
+            let stem = unique_stem(&tex.name, index, tex, &mut used_names);
             write_mip(tex, &output.join(format!("{stem}.png")), 0)?;
         }
         println!(
@@ -228,12 +227,64 @@ pub fn run(
                 }
             }
         }
-        (None, other) => bail!(
-            "texture export for {other} needs an export name or index (see `unrealizer list`)"
-        ),
+        (None, EngineGeneration::Ue3) => {
+            select_texture(&package, &raw, None, None)?
+                .context("no Texture2D, cube or array exports in this package")?
+                .1
+        }
     };
 
     write_mip(&texture, output, mip)
+}
+
+fn is_texture2d_class(class: &str) -> bool {
+    matches!(
+        class.to_ascii_lowercase().as_str(),
+        "texture2d" | "texturecube" | "texturecubearray" | "texture2darray"
+    )
+}
+
+/// Keep the last decoder error separate from the case of no matching export.
+pub(super) fn select_texture(
+    package: &Package,
+    raw: &[u8],
+    bulk: Option<&[u8]>,
+    name: Option<&str>,
+) -> anyhow::Result<Option<(usize, IrTexture)>> {
+    let mut last_error = None;
+    for (i, export) in package.exports.iter().enumerate() {
+        if name.is_some_and(|n| !export.object_name.eq_ignore_ascii_case(n)) {
+            continue;
+        }
+        let class = assets::common::export_class_name(package, export);
+        // Subclasses such as LightMapTexture2D and TextureFlipBook count too.
+        let lower = class.to_ascii_lowercase();
+        let subclass = lower.ends_with("texture")
+            || lower.ends_with("texture2d")
+            || lower == "textureflipbook";
+        if !is_texture2d_class(&class) && !subclass {
+            continue;
+        }
+        let decoded = match package.header.generation {
+            EngineGeneration::Ue4 | EngineGeneration::Ue5 => {
+                assets::ue45::texture::read_texture(package, export, raw, bulk)
+            }
+            _ => assets::read_texture(raw, package, i),
+        };
+        match decoded {
+            Ok(texture) => return Ok(Some((i, texture))),
+            Err(e) => {
+                last_error = Some(anyhow!(
+                    "failed to decode texture {}: {e}",
+                    export.object_name
+                ))
+            }
+        }
+    }
+    match last_error {
+        Some(e) => Err(e),
+        None => Ok(None),
+    }
 }
 
 fn sniff_header(path: &Path, len: usize) -> Option<Vec<u8>> {
@@ -280,10 +331,7 @@ fn write_mip(texture: &IrTexture, output: &Path, mip: usize) -> anyhow::Result<(
             .and_then(|s| s.to_str())
             .unwrap_or("texture");
         let ext = output.extension().and_then(|e| e.to_str()).unwrap_or("png");
-        let kind_tag = match texture.kind {
-            TextureKind::Cube => "face",
-            TextureKind::Array2D | TextureKind::Tex2D => "layer",
-        };
+        let kind_tag = layer_tag(texture);
         let parent = output.parent().unwrap_or_else(|| Path::new(""));
         for layer_idx in 0..layer_count {
             if let Some(layer_mip) = texture.layer_mips(layer_idx).and_then(|ms| ms.get(mip)) {
@@ -330,7 +378,7 @@ fn write_all_mips<'a>(
         if tex.mips.is_empty() {
             continue;
         }
-        let stem = unique_stem(&tex.name, index, &mut used_names);
+        let stem = unique_stem(&tex.name, index, tex, &mut used_names);
         let path = dir.join(format!("{stem}.png"));
         let target_mip = mip.min(tex.mips.len().saturating_sub(1));
         write_mip(tex, &path, target_mip)?;
@@ -383,12 +431,7 @@ where
         .exports
         .iter()
         .enumerate()
-        .filter(|(_, e)| {
-            matches!(
-                export_class_name(package, e).to_ascii_lowercase().as_str(),
-                "texture2d" | "texturecube" | "texturecubearray" | "texture2darray"
-            )
-        })
+        .filter(|(_, e)| is_texture2d_class(&export_class_name(package, e)))
         .map(|(i, _)| i)
         .collect();
     if indices.is_empty() {
@@ -415,7 +458,7 @@ where
                         .with_context(|| format!("failed to create {}", dir.display()))?;
                     dir_created = true;
                 }
-                let stem = unique_stem(&tex.name, seq, &mut used_names);
+                let stem = unique_stem(&tex.name, seq, &tex, &mut used_names);
                 let path = dir.join(format!("{stem}.png"));
                 let target_mip = mip.min(tex.mips.len() - 1);
                 if target_mip != mip {
@@ -458,19 +501,27 @@ fn resolve_export(package: &Package, object: &str) -> anyhow::Result<usize> {
     }
     // One name can cover a Class, Mesh, Palette and Texture (1997 Unreal
     // alphas): prefer the texture.
-    let named = |e: &unrealizer_core::package::ExportEntry| e.object_name == object;
-    package
-        .exports
-        .iter()
-        .position(|e| {
-            named(e)
-                && unrealizer_core::assets::common::export_class_name(package, e)
-                    .ends_with("Texture")
-        })
-        .or_else(|| package.exports.iter().position(named))
-        .ok_or_else(|| {
-            anyhow!("no export named {object:?} in this package (try `unrealizer list`)")
-        })
+    let lookup = |exact: bool| {
+        let named = |e: &unrealizer_core::package::ExportEntry| {
+            if exact {
+                e.object_name == object
+            } else {
+                e.object_name.eq_ignore_ascii_case(object)
+            }
+        };
+        package
+            .exports
+            .iter()
+            .position(|e| {
+                named(e)
+                    && unrealizer_core::assets::common::export_class_name(package, e)
+                        .ends_with("Texture")
+            })
+            .or_else(|| package.exports.iter().position(named))
+    };
+    lookup(true).or_else(|| lookup(false)).ok_or_else(|| {
+        anyhow!("no export named {object:?} in this package (try `unrealizer list`)")
+    })
 }
 
 /// Explain when a UE1/UE2 package holds only runtime-generated effect textures
@@ -551,13 +602,32 @@ fn sanitize_name(name: &str, index: usize) -> String {
     }
 }
 
-fn unique_stem(name: &str, index: usize, used: &mut std::collections::HashSet<String>) -> String {
+fn layer_tag(texture: &IrTexture) -> &'static str {
+    match texture.kind {
+        TextureKind::Cube => "face",
+        TextureKind::Array2D | TextureKind::Tex2D => "layer",
+    }
+}
+
+fn unique_stem(
+    name: &str,
+    index: usize,
+    texture: &IrTexture,
+    used: &mut std::collections::HashSet<String>,
+) -> String {
     let base = sanitize_name(name, index);
     let mut stem = base.clone();
-    let mut suffix = 1usize;
-    while !used.insert(stem.to_ascii_lowercase()) {
+    let layers = texture.layer_count();
+    let tag = layer_tag(texture);
+    for suffix in 1usize.. {
+        let key = stem.to_ascii_lowercase();
+        let generated = (0..if layers > 1 { layers } else { 0 }).map(|i| format!("{key}_{tag}{i}"));
+        if !used.contains(&key) && generated.clone().all(|s| !used.contains(&s)) {
+            used.extend(generated);
+            used.insert(key);
+            break;
+        }
         stem = format!("{base}_{suffix}");
-        suffix += 1;
     }
     stem
 }
@@ -568,13 +638,103 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
+    fn legacy_lookup_prefers_exact_then_ignores_case() {
+        use unrealizer_core::package::{fixtures::minimal_compact_package, Package};
+        let mut pkg =
+            Package::parse(&minimal_compact_package(68, false, "Texture", "Skin")).unwrap();
+        assert_eq!(super::resolve_export(&pkg, "sKiN").unwrap(), 0);
+        let mut exact = pkg.exports[0].clone();
+        exact.object_name = "sKiN".into();
+        pkg.exports.push(exact);
+        assert_eq!(super::resolve_export(&pkg, "sKiN").unwrap(), 1);
+    }
+
+    #[test]
+    fn damaged_texture_keeps_decode_reason() {
+        use unrealizer_core::package::{fixtures::minimal_compact_package, Package};
+        let mut pkg =
+            Package::parse(&minimal_compact_package(68, false, "Texture", "Skin")).unwrap();
+        pkg.exports[0].serial_offset = 0;
+        for name in [None, Some("Skin")] {
+            let err = super::select_texture(&pkg, &[], None, name).unwrap_err();
+            assert!(
+                err.to_string()
+                    .starts_with("failed to decode texture Skin: "),
+                "{err:#}"
+            );
+        }
+    }
+
+    #[test]
     fn unique_stem_avoids_overwriting_prebuilt_suffixed_names() {
         let mut used = HashSet::new();
-        assert_eq!(unique_stem("Tex_1", 0, &mut used), "Tex_1");
-        assert_eq!(unique_stem("Tex", 1, &mut used), "Tex");
-        assert_eq!(unique_stem("tex", 2, &mut used), "tex_2");
-        assert_eq!(unique_stem("Tex", 3, &mut used), "Tex_3");
+        let tex = super::IrTexture::new("Tex");
+        assert_eq!(unique_stem("Tex_1", 0, &tex, &mut used), "Tex_1");
+        assert_eq!(unique_stem("Tex", 1, &tex, &mut used), "Tex");
+        assert_eq!(unique_stem("tex", 2, &tex, &mut used), "tex_2");
+        assert_eq!(unique_stem("Tex", 3, &tex, &mut used), "Tex_3");
         assert_eq!(used.len(), 4);
+    }
+
+    #[test]
+    fn layered_names_reserved_in_both_orders() {
+        use super::{IrTexture, IrTextureMip, TextureKind};
+        let plain = IrTexture::new("Plain");
+        for (kind, tag) in [(TextureKind::Cube, "face"), (TextureKind::Array2D, "layer")] {
+            let mut tex = IrTexture::new("Sky");
+            tex.kind = kind;
+            for i in 0..6 {
+                tex.push_layer(vec![IrTextureMip::new(1, 1, vec![i; 4]).unwrap()])
+                    .unwrap();
+            }
+            let part = format!("sky_{tag}1");
+            let mut used = HashSet::new();
+            assert_eq!(unique_stem("Sky", 0, &tex, &mut used), "Sky");
+            assert_eq!(
+                unique_stem(&part, 1, &plain, &mut used),
+                format!("{part}_1")
+            );
+            used.clear();
+            assert_eq!(unique_stem(&part, 0, &plain, &mut used), part);
+            assert_eq!(unique_stem("Sky", 1, &tex, &mut used), "Sky_1");
+        }
+    }
+
+    #[test]
+    fn texture_subclasses_are_read_as_textures() {
+        use unrealizer_core::package::{fixtures::minimal_ue3_package, Package};
+        for class in ["TextureFlipBook", "LightMapTexture2D"] {
+            let mut pkg = Package::parse(&minimal_ue3_package(500, class, "Anim")).unwrap();
+            pkg.exports[0].serial_offset = 0;
+            // No data: it fails to decode instead of counting as "not a texture".
+            assert!(super::select_texture(&pkg, &[], None, Some("Anim")).is_err());
+        }
+    }
+
+    #[test]
+    fn ue3_selects_first_decodable_texture() {
+        use unrealizer_core::package::{fixtures::minimal_ue3_package, Package};
+        let mut pkg = Package::parse(&minimal_ue3_package(500, "Texture2D", "First")).unwrap();
+        for name in ["Format", "ByteProperty", "PF_DXT5"] {
+            pkg.names.push(unrealizer_core::package::NameTableEntry {
+                name: name.into(),
+                ..Default::default()
+            });
+        }
+        // NetIndex, Format=PF_DXT5, None, empty SourceArt, one inline 4x4 DXT5 block.
+        let words: [i32; 26] = [
+            0, 5, 0, 6, 0, 8, 0, 7, 0, 0, 0, 0, 0, 0, 0, 1, 0, 16, 16, -1, 0, 0, 0, 0, 4, 4,
+        ];
+        let data: Vec<_> = words.into_iter().flat_map(i32::to_le_bytes).collect();
+        let mut valid = pkg.exports[0].clone();
+        pkg.exports[0].serial_offset = data.len() as i64;
+        valid.object_name = "Second".into();
+        valid.serial_offset = 0;
+        pkg.exports.push(valid);
+        let (index, tex) = super::select_texture(&pkg, &data, None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!((index, tex.width, tex.height), (1, 4, 4));
     }
 
     #[test]

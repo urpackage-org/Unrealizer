@@ -15,6 +15,7 @@ use unrealizer_core::assets::ue45::material::{
     resolve_mesh_materials, resolve_mesh_materials_cached, MaterialCache, ResolvedMeshMaterials,
 };
 use unrealizer_core::export::{encode_texture_png, gltf};
+use unrealizer_core::files::{write_atomic, OutputGuard};
 use unrealizer_core::ir::closure::{CharacterClosure, CharacterSource};
 use unrealizer_core::ir::material::IrMaterial;
 use unrealizer_core::ir::{IrAnimSequence, IrCharacter, IrSkeletalMesh, IrSkeleton, IrTexture};
@@ -57,6 +58,16 @@ pub fn using_game() -> bool {
     matches!(SOURCE.get(), Some((Some(_), _)))
 }
 
+pub(super) fn output_guard(source: &Path) -> Result<OutputGuard> {
+    let mut guard = OutputGuard::new([source]);
+    if let Some(game) = game()? {
+        for path in game.archive_paths() {
+            guard.protect(path);
+        }
+    }
+    Ok(guard)
+}
+
 /// Whether `path` should route through the UE4/UE5 `.umap` loader.
 /// Peeks only the first 8 bytes on disk (`PACKAGE_FILE_TAG` + signed version
 /// word): UE1–UE3 packages always start with a non-negative package version,
@@ -94,7 +105,8 @@ pub fn content_root_for(source: &Path) -> Option<PathBuf> {
     if using_game() {
         return None;
     }
-    source
+    std::path::absolute(source)
+        .ok()?
         .ancestors()
         .find(|a| {
             a.file_name()
@@ -124,6 +136,10 @@ pub fn load_relative(pkg_path: &str, content_root: Option<&Path>) -> Result<Load
     if using_game() {
         return load(Path::new(pkg_path));
     }
+    load_from_content(pkg_path, content_root)
+}
+
+fn load_from_content(pkg_path: &str, content_root: Option<&Path>) -> Result<LoadedPackage> {
     let Some(root) = content_root else {
         bail!("no --game given and no Content folder above the source package");
     };
@@ -132,7 +148,7 @@ pub fn load_relative(pkg_path: &str, content_root: Option<&Path>) -> Result<Load
         .or_else(|| pkg_path.strip_prefix("/game/"))
     {
         let sub = validate_relative_subpath(rel)?.with_extension("uasset");
-        return load(&root.join(sub));
+        return load_loose(&root.join(sub));
     }
     if let Some(rel) = pkg_path
         .strip_prefix("/Engine/")
@@ -142,17 +158,30 @@ pub fn load_relative(pkg_path: &str, content_root: Option<&Path>) -> Result<Load
         if let Some(proj) = root.parent() {
             let candidate = proj.join("Engine/Content").join(&sub);
             if candidate.is_file() {
-                return load(&candidate);
+                return load_loose(&candidate);
             }
             if let Some(grand) = proj.parent() {
                 let candidate2 = grand.join("Engine/Content").join(&sub);
                 if candidate2.is_file() {
-                    return load(&candidate2);
+                    return load_loose(&candidate2);
                 }
             }
         }
     }
     bail!("cannot resolve external package {pkg_path} without --game")
+}
+
+fn load_map_dependency(
+    pkg_path: &str,
+    content: Option<&Path>,
+    search: &[PathBuf],
+) -> Result<LoadedPackage> {
+    load_relative(pkg_path, content).or_else(|original| {
+        search
+            .iter()
+            .find_map(|root| load_from_content(pkg_path, Some(root)).ok())
+            .ok_or(original)
+    })
 }
 
 /// Loads `package`: a path inside `--game`, else a file on disk.
@@ -170,9 +199,12 @@ pub fn load(package: &Path) -> Result<LoadedPackage> {
             lp.slot_materials = ue45::material::level_slot_materials(g, &lp);
             Ok(lp)
         }
-        None => LoadedPackage::open(package)
-            .with_context(|| format!("failed to open {}", package.display())),
+        None => load_loose(package),
     }
+}
+
+fn load_loose(package: &Path) -> Result<LoadedPackage> {
+    LoadedPackage::open(package).with_context(|| format!("failed to open {}", package.display()))
 }
 
 fn find<'a>(p: &'a LoadedPackage, classes: &[&str]) -> Option<(&'a ExportEntry, String)> {
@@ -195,6 +227,23 @@ fn find_named<'a>(
         });
     }
     find(p, classes)
+}
+
+pub(super) fn selects_map(p: &LoadedPackage, asset: Option<&str>) -> bool {
+    let is_world =
+        |e: &ExportEntry| matches!(export_class_name(&p.package, e).as_str(), "World" | "Level");
+    if !p.path.to_ascii_lowercase().ends_with(".umap") && !p.package.exports.iter().any(is_world) {
+        return false;
+    }
+    asset.is_none_or(|name| {
+        Path::new(&p.path)
+            .file_stem()
+            .is_some_and(|s| s.eq_ignore_ascii_case(name))
+            || p.package
+                .exports
+                .iter()
+                .any(|e| e.object_name.eq_ignore_ascii_case(name) && is_world(e))
+    })
 }
 
 /// The named (or first) StaticMesh or SkeletalMesh in `p`.
@@ -257,6 +306,7 @@ pub fn resolve_materials_for(
 
 /// Writes `textures/*.png` into `tex_dir` using the glTF slot allocator naming.
 pub fn write_slot_textures(
+    guard: &mut OutputGuard,
     tex_dir: &Path,
     slot_count: usize,
     diffuse: &[Option<IrTexture>],
@@ -267,9 +317,12 @@ pub fn write_slot_textures(
         std::fs::create_dir_all(tex_dir)
             .with_context(|| format!("failed to create {}", tex_dir.display()))?;
     }
+    for (name, _) in &files {
+        guard.export(&tex_dir.join(name))?;
+    }
     for (file_name, tex) in &files {
         let png = encode_texture_png(tex).context("failed to encode texture PNG")?;
-        std::fs::write(tex_dir.join(file_name), png)?;
+        write_atomic(&tex_dir.join(file_name), &png)?;
     }
     Ok(files.len())
 }
@@ -376,13 +429,17 @@ pub(crate) fn load_anims_for_mesh(
     load_anims_for_mesh_with_search(anims, target_skeleton, content_root, &[])
 }
 
+fn skeleton_key<'a>(dir: Option<&'a Path>, package: &str) -> (Option<&'a Path>, String) {
+    (dir, package.to_ascii_lowercase())
+}
+
 pub(crate) fn load_anims_for_mesh_with_search(
     anims: &[PathBuf],
     target_skeleton: &IrSkeleton,
     content_root: Option<&Path>,
     search: &[PathBuf],
 ) -> Result<Vec<IrAnimSequence>> {
-    let mut skel_cache: HashMap<String, Option<IrSkeleton>> = HashMap::new();
+    let mut skel_cache = HashMap::new();
     let mut acl_db_cache: HashMap<String, Arc<ue45::acl::AclDatabase>> = HashMap::new();
     let mut out = Vec::with_capacity(anims.len());
     for anim_path in anims {
@@ -394,7 +451,7 @@ pub(crate) fn load_anims_for_mesh_with_search(
         let skel_path = ue45::anim::anim_skeleton_path(&anim_pkg.package, export, &anim_pkg.data)?;
         let source_skel = if let Some(sp) = skel_path {
             skel_cache
-                .entry(sp.to_ascii_lowercase())
+                .entry(skeleton_key(anim_dir, &sp))
                 .or_insert_with(|| {
                     match load_anim_dep(&sp, anim_dir, content_root, search)
                         .map_err(anyhow::Error::from)
@@ -455,18 +512,23 @@ pub fn export_textured_gltf(
     output_dir: &Path,
     json: bool,
 ) -> Result<()> {
-    export_textured_gltf_with_search(source, asset, anims, &[], output_dir, json)
+    let mut outputs = super::convert::Outputs::new(source, None)?;
+    for anim in anims {
+        outputs.guard.protect(anim);
+    }
+    export_textured_gltf_with_search(source, asset, anims, &[], output_dir, json, outputs)
 }
 
 /// Exports a cooked UE4/UE5 mesh to `<output_dir>/<Name>.gltf` + `.bin` + `textures/*.png`,
 /// also searching `search` directories for companion animation databases/settings.
-pub fn export_textured_gltf_with_search(
+pub(super) fn export_textured_gltf_with_search(
     source: &Path,
     asset: Option<&str>,
     anims: &[PathBuf],
     search: &[PathBuf],
     output_dir: &Path,
     json: bool,
+    mut outputs: super::convert::Outputs<'_>,
 ) -> Result<()> {
     let loaded = load(source)?;
     let content_root = content_root_for(source);
@@ -511,6 +573,8 @@ pub fn export_textured_gltf_with_search(
 
     let gltf_path = output_dir.join(format!("{safe_name}.gltf"));
     let bin_name = format!("{safe_name}.bin");
+    super::claim_gltf(&mut outputs.guard, &gltf_path)?;
+    outputs.claim_report()?;
     let slot_materials: Vec<Option<IrMaterial>> =
         resolved.materials.into_iter().map(Some).collect();
     let slot_count = slot_materials.len();
@@ -540,6 +604,7 @@ pub fn export_textured_gltf_with_search(
             closure.textures = resolved.diffuse_textures;
             closure.normal_textures = resolved.normal_textures;
             let written = write_slot_textures(
+                &mut outputs.guard,
                 &output_dir.join("textures"),
                 slot_count,
                 &closure.textures,
@@ -552,6 +617,7 @@ pub fn export_textured_gltf_with_search(
             let verts = mesh.vertices.len();
             let tris = mesh.indices.len() / 3;
             let written = write_slot_textures(
+                &mut outputs.guard,
                 &output_dir.join("textures"),
                 slot_count,
                 &resolved.diffuse_textures,
@@ -572,11 +638,12 @@ pub fn export_textured_gltf_with_search(
             (doc, verts, tris, 0, 0, written)
         };
 
-    std::fs::write(&gltf_path, &doc.json)
+    write_atomic(&gltf_path, doc.json.as_bytes())
         .with_context(|| format!("failed to write {}", gltf_path.display()))?;
-    std::fs::write(output_dir.join(&bin_name), &doc.bin)
+    write_atomic(&output_dir.join(&bin_name), &doc.bin)
         .with_context(|| format!("failed to write {}", output_dir.join(&bin_name).display()))?;
 
+    outputs.summary(source, "gltf", &mesh_name, &gltf_path)?;
     if json {
         let out = serde_json::json!({
             "source": loaded.path,
@@ -640,13 +707,65 @@ pub fn read_texture(p: &LoadedPackage, name: Option<&str>) -> Result<IrTexture> 
     })
 }
 
+fn collect_landscapes(
+    level: &mut ue45::level::LevelPlacements,
+    map: &LoadedPackage,
+    load_heightmap: impl Fn(&str) -> Result<LoadedPackage>,
+) -> Vec<IrSkeletalMesh> {
+    let mut meshes = Vec::new();
+    for tile in &level.landscapes {
+        match landscape_mesh(tile, map, &load_heightmap) {
+            Ok(mesh) => meshes.push(mesh),
+            Err(e) => level.skipped.push(format!("{}: {e:#}", tile.name)),
+        }
+    }
+    meshes
+}
+
+fn landscape_mesh(
+    tile: &ue45::level::LandscapeTile,
+    map: &LoadedPackage,
+    load_heightmap: impl FnOnce(&str) -> Result<LoadedPackage>,
+) -> Result<IrSkeletalMesh> {
+    let tex = if let Some(i) = tile.heightmap_export {
+        let export = map
+            .package
+            .exports
+            .get(i)
+            .context("missing heightmap export")?;
+        ue45::texture::read_texture(&map.package, export, &map.data, map.bulk.as_deref())
+            .context("could not decode heightmap")?
+    } else if let Some((path, name)) = &tile.heightmap_package {
+        let loaded =
+            load_heightmap(path).with_context(|| format!("could not load heightmap {path}"))?;
+        read_texture(&loaded, Some(name))?
+    } else {
+        bail!("missing heightmap reference");
+    };
+    ue45::level::build_landscape_mesh(tile, &tex).context("could not build landscape mesh")
+}
+
 /// `convert <x.umap> --to gltf`: the level's placed static/instanced/skeletal
 /// meshes, landscape heightmaps, and lights as one glTF scene, plus `map.json`
 /// listing every placement and what was missing.
 pub fn convert_map(source: &Path, output: &Path) -> Result<()> {
-    use unrealizer_core::assets::ue45::level::{
-        build_landscape_mesh, external_actor_files_on_disk, read_level,
-    };
+    convert_map_with_search(
+        source,
+        output,
+        &[],
+        false,
+        super::convert::Outputs::new(source, None)?,
+    )
+}
+
+pub(super) fn convert_map_with_search(
+    source: &Path,
+    output: &Path,
+    search: &[PathBuf],
+    json: bool,
+    mut outputs: super::convert::Outputs<'_>,
+) -> Result<()> {
+    use unrealizer_core::assets::ue45::level::{external_actor_files_on_disk, read_level};
     let map = load(source)?;
     let mut level =
         read_level(&map.package, &map.data).context("failed to read the map's placements")?;
@@ -686,7 +805,6 @@ pub fn convert_map(source: &Path, output: &Path) -> Result<()> {
     // Disk maps: /Game/X -> <...>/Content/X.uasset
     let content_root = content_root_for(source);
     let mut meshes = Vec::new();
-    let mut world_meshes = Vec::new();
     let mut slot_materials: Vec<Option<IrMaterial>> = Vec::new();
     let mut slot_textures: Vec<Option<IrTexture>> = Vec::new();
     let mut slot_normals: Vec<Option<IrTexture>> = Vec::new();
@@ -724,29 +842,14 @@ pub fn convert_map(source: &Path, output: &Path) -> Result<()> {
     let mut missing = Vec::new();
     let mut actors = Vec::new();
 
-    for tile in &level.landscapes {
-        let hm = if let Some(exp_idx) = tile.heightmap_export {
-            map.package.exports.get(exp_idx).and_then(|e| {
-                ue45::texture::read_texture(&map.package, e, &map.data, map.bulk.as_deref()).ok()
-            })
-        } else if let Some((ref pkg_path, ref obj_name)) = tile.heightmap_package {
-            let loaded = if source.is_file() && Path::new(pkg_path).is_file() {
-                LoadedPackage::open(Path::new(pkg_path)).map_err(anyhow::Error::from)
-            } else {
-                load_relative(pkg_path, content_root.as_deref())
-            };
-            loaded
-                .ok()
-                .and_then(|lp| read_texture(&lp, Some(obj_name)).ok())
+    let load_dep = |path: &str| load_map_dependency(path, content_root.as_deref(), search);
+    let world_meshes = collect_landscapes(&mut level, &map, |path| {
+        if source.is_file() && Path::new(path).is_file() {
+            Ok(LoadedPackage::open(Path::new(path))?)
         } else {
-            None
-        };
-        if let Some(tex) = hm {
-            if let Some(lmesh) = build_landscape_mesh(tile, &tex) {
-                world_meshes.push(lmesh);
-            }
+            load_dep(path)
         }
-    }
+    });
 
     for p in &level.placements {
         let key = (
@@ -754,7 +857,7 @@ pub fn convert_map(source: &Path, output: &Path) -> Result<()> {
             p.mesh_name.to_ascii_lowercase(),
         );
         let slot = *index.entry(key).or_insert_with(|| {
-            let loaded = load_relative(&p.mesh_package, content_root.as_deref());
+            let loaded = load_dep(&p.mesh_package);
             let mesh_name = (!p.mesh_name.is_empty()).then_some(p.mesh_name.as_str());
             match loaded.and_then(|l| {
                 match mesh_name {
@@ -764,9 +867,9 @@ pub fn convert_map(source: &Path, output: &Path) -> Result<()> {
                 .map(|(m, _)| (l, m))
             }) {
                 Ok((l, mut m)) => {
-                    let mut res = if using_game() || content_root.is_some() {
+                    let mut res = if using_game() || content_root.is_some() || !search.is_empty() {
                         resolve_mesh_materials_cached(&l, &m, &mut mat_cache, &mut |pkg_path| {
-                            load_relative(pkg_path, content_root.as_deref()).map_err(|e| {
+                            load_dep(pkg_path).map_err(|e| {
                                 unrealizer_core::ParseError::Unsupported(format!("{e:#}"))
                             })
                         })
@@ -841,7 +944,13 @@ pub fn convert_map(source: &Path, output: &Path) -> Result<()> {
     }
     std::fs::create_dir_all(output)
         .with_context(|| format!("failed to create {}", output.display()))?;
+    let gltf_path = output.join(format!("{name}.gltf"));
+    let map_path = output.join("map.json");
+    super::claim_gltf(&mut outputs.guard, &gltf_path)?;
+    outputs.guard.export(&map_path)?;
+    outputs.claim_report()?;
     let tex_written = write_slot_textures(
+        &mut outputs.guard,
         &output.join("textures"),
         slot_materials.len(),
         &slot_textures,
@@ -861,9 +970,8 @@ pub fn convert_map(source: &Path, output: &Path) -> Result<()> {
         "textures",
     )
     .context("failed to build glTF document")?;
-    let gltf_path = output.join(format!("{name}.gltf"));
-    std::fs::write(&gltf_path, &doc.json)?;
-    std::fs::write(output.join(&bin), &doc.bin)?;
+    write_atomic(&gltf_path, doc.json.as_bytes())?;
+    write_atomic(&output.join(&bin), &doc.bin)?;
     let report = serde_json::json!({
         "map": map.path,
         "placed": actors.len(),
@@ -882,25 +990,33 @@ pub fn convert_map(source: &Path, output: &Path) -> Result<()> {
         "missing_meshes": missing,
         "skipped": level.skipped,
     });
-    std::fs::write(
-        output.join("map.json"),
-        serde_json::to_string_pretty(&report)?,
-    )?;
-    println!(
-        "Exported {}: {} of {} placements with {} meshes, {} landscape(s), {} light(s), {} material(s), {} texture(s) ({} meshes missing, {} components skipped)",
-        gltf_path.display(),
-        actors.len(),
-        level.placements.len(),
-        meshes.len(),
-        world_meshes.len(),
-        level.lights.len(),
-        slot_materials.len(),
-        tex_written,
-        missing.len(),
-        level.skipped.len()
-    );
-    if !missing.is_empty() && !using_game() {
+    super::write_json_atomic(&map_path, &report)?;
+    let mut summary = outputs.summary(source, "gltf", &name, &gltf_path)?;
+    if json {
+        summary["placed"] = actors.len().into();
+        summary["meshes"] = meshes.len().into();
+        summary["landscapes"] = world_meshes.len().into();
+        summary["skipped"] = level.skipped.len().into();
+        summary["missing_meshes"] = missing.len().into();
+        serde_json::to_writer_pretty(std::io::stdout(), &summary)?;
+        std::io::stdout().write_all(b"\n")?;
+    } else {
         println!(
+            "Exported {}: {} of {} placements with {} meshes, {} landscape(s), {} light(s), {} material(s), {} texture(s) ({} meshes missing, {} components skipped)",
+            gltf_path.display(),
+            actors.len(),
+            level.placements.len(),
+            meshes.len(),
+            world_meshes.len(),
+            level.lights.len(),
+            slot_materials.len(),
+            tex_written,
+            missing.len(),
+            level.skipped.len()
+        );
+    }
+    if !missing.is_empty() && !using_game() {
+        eprintln!(
             "  Meshes live in the game's archives: add --game <Content/Paks folder> to place them."
         );
     }
@@ -931,6 +1047,91 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn relative_content_root_is_absolute() {
+        let root = content_root_for(Path::new("Content/Meshes/Hero.uasset")).unwrap();
+        assert_eq!(root, std::env::current_dir().unwrap().join("Content"));
+    }
+
+    #[test]
+    fn skeleton_cache_separates_sibling_directories() {
+        for order in [["A", "B"], ["B", "A"]] {
+            let mut cache = HashMap::new();
+            for dir in order {
+                cache
+                    .entry(skeleton_key(Some(Path::new(dir)), "/Game/Rig"))
+                    .or_insert_with(|| (dir == "B").then_some([1, 0]));
+            }
+            assert_eq!(
+                cache[&skeleton_key(Some(Path::new("A")), "/game/rig")],
+                None
+            );
+            assert_eq!(
+                cache[&skeleton_key(Some(Path::new("B")), "/game/rig")],
+                Some([1, 0])
+            );
+        }
+    }
+
+    #[test]
+    fn map_dependency_uses_search_root_after_content() {
+        let dir =
+            std::env::temp_dir().join(format!("unrealizer-map-search-{}", std::process::id()));
+        let _guard = TempDirGuard(dir.clone());
+        let root = dir.join("Content");
+        std::fs::create_dir_all(root.join("Props")).unwrap();
+        let path = root.join("Props/Box.uasset");
+        std::fs::write(
+            &path,
+            unrealizer_core::package::fixtures::minimal_ue4_5_package(
+                -7,
+                522,
+                0,
+                "StaticMesh",
+                "Box",
+            ),
+        )
+        .unwrap();
+        assert!(load_map_dependency("/Game/Props/Box", None, &[]).is_err());
+        let found = load_map_dependency("/Game/Props/Box", None, &[root]).unwrap();
+        assert_eq!(found.package.exports[0].object_name, "Box");
+    }
+
+    #[test]
+    fn landscape_failure_records_tile_and_reason() {
+        use ue45::level::{LandscapeTile, LevelPlacements};
+        let dir = std::env::temp_dir().join(format!("unrealizer-map-tile-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let _guard = TempDirGuard(dir.clone());
+        let path = dir.join("City.umap");
+        std::fs::write(
+            &path,
+            unrealizer_core::package::fixtures::minimal_ue4_5_package(
+                -7,
+                522,
+                0,
+                "Level",
+                "PersistentLevel",
+            ),
+        )
+        .unwrap();
+        let map = load(&path).unwrap();
+        let mut level = LevelPlacements::default();
+        level.landscapes.push(LandscapeTile {
+            name: "Hill".into(),
+            world_axes: [[0.; 3]; 3],
+            world_origin: [0.; 3],
+            subsection_size_quads: 1,
+            num_subsections: 1,
+            heightmap_scale_bias: [0.; 4],
+            heightmap_export: None,
+            heightmap_package: Some(("/Game/H".into(), "H".into())),
+        });
+        assert!(collect_landscapes(&mut level, &map, |_| bail!("missing bytes")).is_empty());
+        assert_eq!(level.skipped.len(), 1);
+        assert!(level.skipped[0].contains("Hill") && level.skipped[0].contains("missing bytes"));
     }
 
     #[test]

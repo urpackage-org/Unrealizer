@@ -119,8 +119,10 @@ fn kind_of_class(class: &str) -> Option<AssetKind> {
         "SkeletalMesh" | "LodMesh" | "Mesh" | "VertMesh" => AssetKind::Characters,
         "Level" | "World" => AssetKind::Maps,
         "StaticMesh" => AssetKind::StaticMeshes,
-        "Texture" | "Texture2D" => AssetKind::Textures,
-        "Sound" | "SoundNodeWave" | "SoundWave" => AssetKind::Sounds,
+        "Texture" | "Texture2D" | "TextureCube" | "TextureCubeArray" | "Texture2DArray" => {
+            AssetKind::Textures
+        }
+        "Sound" | "Music" | "SoundNodeWave" | "SoundWave" => AssetKind::Sounds,
         _ => return None,
     })
 }
@@ -744,16 +746,13 @@ fn scan_folder(root: &Path, json: bool) -> anyhow::Result<()> {
     let mut counts: BTreeMap<(String, String), usize> = BTreeMap::new();
     let mut example: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut files = Vec::new();
-    walk(root, 0, &mut files);
+    walk(root, 0, install, &mut files);
     for f in &files {
         let ext = f
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if describe_ext(&ext, install).is_none() {
-            continue;
-        }
         let sub = f
             .strip_prefix(root)
             .ok()
@@ -839,7 +838,7 @@ fn scan_folder(root: &Path, json: bool) -> anyhow::Result<()> {
 
 const MAX_FILES: usize = 20_000;
 
-fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+fn walk(dir: &Path, depth: usize, install: Option<Title>, out: &mut Vec<PathBuf>) {
     if depth > 4 || out.len() >= MAX_FILES {
         return;
     }
@@ -850,9 +849,14 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     entries.sort();
     for p in entries {
         if p.is_dir() {
-            walk(&p, depth + 1, out);
-        } else if out.len() < MAX_FILES {
-            out.push(p);
+            walk(&p, depth + 1, install, out);
+        } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+            if describe_ext(&ext.to_ascii_lowercase(), install).is_some() {
+                out.push(p);
+            }
+        }
+        if out.len() >= MAX_FILES {
+            break;
         }
     }
 }
@@ -954,6 +958,29 @@ mod tests {
         assert!(chars.names.iter().any(|n| n == "Aida"));
         assert!(r.groups.iter().any(|g| g.kind == "Animations"));
         assert!(r.advice[0].contains("unrealizer convert"));
+    }
+
+    #[test]
+    fn scan_recognizes_music_and_layered_textures() {
+        assert_eq!(kind_of_class("Music"), Some(AssetKind::Sounds));
+        for class in ["TextureCube", "TextureCubeArray", "Texture2DArray"] {
+            assert_eq!(kind_of_class(class), Some(AssetKind::Textures));
+        }
+    }
+
+    #[test]
+    fn unrelated_files_do_not_use_scan_limit() {
+        let dir =
+            std::env::temp_dir().join(format!("unrealizer-scan-limit-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        for name in ["a.txt", "b.txt", "z.UTX"] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        let mut files = vec![PathBuf::new(); MAX_FILES - 1];
+        walk(&dir, 0, None, &mut files);
+        assert_eq!(files.len(), MAX_FILES);
+        assert_eq!(files.last().unwrap(), &dir.join("z.UTX"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

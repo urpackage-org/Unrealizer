@@ -21,6 +21,68 @@ fn temp_file(name: &str) -> PathBuf {
     dir.join(name)
 }
 
+#[test]
+fn ue45_write_failure_never_announces_success() {
+    let dir = temp_file("ue45-write-failure");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("T.utx"), build_texture_package(1)).unwrap();
+    std::fs::create_dir(dir.join("blocked")).unwrap();
+    for (output, report) in [("blocked", "report.json"), ("out.uasset", "blocked")] {
+        let result = Command::new(bin())
+            .current_dir(&dir)
+            .args([
+                "--json", "convert", "T.utx", "--to", "ue45", "--asset", "Tex0", "-o", output,
+                "--report", report,
+            ])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("failed to write"));
+        assert!(!String::from_utf8_lossy(&result.stdout).contains("\"ok\""));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn modern_map_prints_one_json_result() {
+    let dir = temp_file("map-json");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("City.umap"),
+        minimal_ue4_5_package(-7, 522, 0, "Level", "PersistentLevel"),
+    )
+    .unwrap();
+    let result = Command::new(bin())
+        .current_dir(&dir)
+        .args([
+            "--json",
+            "convert",
+            "City.umap",
+            "-o",
+            "out",
+            "--report",
+            "report.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let out: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+    for key in ["source", "target", "asset", "output", "status"] {
+        assert_eq!(out[key], report[key]);
+    }
+    assert_eq!(out["status"], "ok");
+    assert_eq!(out["asset"], "City");
+    assert!(dir.join(out["output"].as_str().unwrap()).is_file());
+    assert!(dir.join("out/map.json").is_file());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Minimal UE1 package: header + one import (class "Texture") + one export
 /// ("MyTex"). Enough for `info`/`list` and to exercise `export`'s
 /// dispatch-and-fail path without a full character payload.

@@ -109,6 +109,23 @@ pub fn explain_missing_asset(err: anyhow::Error, source: &std::path::Path) -> an
     )
 }
 
+pub(super) fn claim_gltf(
+    guard: &mut unrealizer_core::files::OutputGuard,
+    output: &std::path::Path,
+) -> std::io::Result<()> {
+    guard.export(output)?;
+    guard.export(&output.with_extension("bin"))
+}
+
+pub(super) fn write_json_atomic(
+    path: &std::path::Path,
+    value: &impl serde::Serialize,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    unrealizer_core::files::write_atomic(path, &serde_json::to_vec_pretty(value)?)
+        .with_context(|| format!("failed to write {}", path.display()))
+}
+
 /// Write `value` as pretty JSON through a buffer: straight to a `File`,
 /// every small token became its own write call.
 pub(crate) fn write_json(file: std::fs::File, value: &impl serde::Serialize) -> anyhow::Result<()> {
@@ -137,7 +154,8 @@ pub(crate) fn write_texture_pngs(
     let write = |(path, texture): &(std::path::PathBuf, &unrealizer_core::ir::IrTexture)| {
         let png = unrealizer_core::export::encode_texture_png(texture)
             .context("failed to encode texture PNG")?;
-        std::fs::write(path, png).with_context(|| format!("failed to write {}", path.display()))
+        unrealizer_core::files::write_atomic(path, &png)
+            .with_context(|| format!("failed to write {}", path.display()))
     };
     let threads = if ONE_THREAD.load(Ordering::Relaxed) {
         1

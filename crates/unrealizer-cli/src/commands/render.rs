@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context};
 use clap::Args;
+use unrealizer_core::archive::LoadedPackage;
 use unrealizer_viewer::loaders;
 use unrealizer_viewer::photo::{
     self, Anchor, Background, LightPreset, Look, MapBackdrop, Overlay, PhotoRenderer,
@@ -344,8 +345,14 @@ fn load_ue45_mesh_with_anim(
                 Vec::new()
             })
     };
-    let view = loaders::load_ue45_loaded_animated(
+    let actors: Vec<String> = super::ue45::game()?
+        .into_iter()
+        .flat_map(|game| game.external_actor_packages(&lp.path))
+        .map(str::to_owned)
+        .collect();
+    let view = load_ue45_view(
         &lp,
+        &actors,
         entry.as_ref(),
         format!("UE4/5 · {}", input.display()),
         |rel| {
@@ -357,6 +364,21 @@ fn load_ue45_mesh_with_anim(
     match failed {
         Some(e) => Err(e),
         None => Ok(view),
+    }
+}
+
+fn load_ue45_view(
+    lp: &LoadedPackage,
+    actors: &[String],
+    entry: Option<&loaders::PackageEntry>,
+    source: String,
+    load: impl FnMut(&str) -> unrealizer_core::Result<LoadedPackage>,
+    anims: loaders::Ue45Anims<'_>,
+) -> anyhow::Result<unrealizer_viewer::ViewMesh> {
+    if actors.is_empty() {
+        loaders::load_ue45_loaded_animated(lp, entry, source, load, anims)
+    } else {
+        loaders::load_ue45_loaded_with_actors(lp, entry, source, Some(actors), load)
     }
 }
 
@@ -435,8 +457,57 @@ pub(crate) fn load_subject(
     loaders::load(input, entry.as_ref())
 }
 
+fn check_outputs(args: &RenderArgs, settings: &PhotoSettings) -> anyhow::Result<()> {
+    let mut guard = super::ue45::output_guard(&args.input)?;
+    if let Some(path) = &args.recipe {
+        guard.protect(path);
+    }
+    if let Some(map) = &settings.map {
+        guard.protect(&map.path);
+    }
+    if let Some(anim) = &settings.pose.animation {
+        guard.protect(anim);
+    }
+    if let Background::Image { path, .. } | Background::Hdri { path, .. } = &settings.background {
+        guard.protect(path);
+    }
+    for overlay in &settings.overlays {
+        match overlay {
+            Overlay::Logo { path, .. }
+            | Overlay::Text {
+                font: Some(path), ..
+            } => guard.protect(path),
+            _ => {}
+        }
+    }
+    guard.export(&args.output)?;
+    if let Some(path) = &args.save_recipe {
+        guard.export(path)?;
+        if path.try_exists()? {
+            let bytes = serde_json::to_vec_pretty(settings)?;
+            if std::fs::metadata(path)?.len() != bytes.len() as u64 || std::fs::read(path)? != bytes
+            {
+                bail!(
+                    "refusing to overwrite different content at {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn pose_for_clip(settings: &PhotoSettings, clip: Option<String>) -> photo::PoseChoice {
+    let mut pose = settings.pose.clone();
+    if clip.is_some() {
+        pose.animation = clip;
+    }
+    pose
+}
+
 pub fn run(args: &RenderArgs) -> anyhow::Result<()> {
     let settings = settings(args)?;
+    check_outputs(args, &settings)?;
     let mut scene = Scene::default();
     let subject = load_subject(&args.input, args.asset.as_deref())
         .map_err(|e| super::explain_missing_asset(e, &args.input))?;
@@ -461,19 +532,17 @@ pub fn run(args: &RenderArgs) -> anyhow::Result<()> {
             subject.name
         );
     }
-    let mut settings = settings;
-    if let Some(anim) = settings.pose.animation.clone() {
+    let mut clip = None;
+    if let Some(anim) = settings.pose.animation.as_deref() {
         if let Some(reloaded) =
-            ue45_anim_package(&args.input, args.asset.as_deref(), &subject, &anim)
+            ue45_anim_package(&args.input, args.asset.as_deref(), &subject, anim)
         {
             let reloaded = reloaded?;
-            // The animation is named after its package.
-            settings.pose.animation = reloaded
+            clip = reloaded
                 .skin
                 .as_ref()
                 .and_then(|s| s.animations.first())
-                .map(|a| a.name.clone())
-                .or(Some(anim));
+                .map(|a| a.name.clone());
             scene.set_single(reloaded);
         } else {
             scene.set_single(subject);
@@ -481,7 +550,7 @@ pub fn run(args: &RenderArgs) -> anyhow::Result<()> {
     } else {
         scene.set_single(subject);
     }
-    if let Some(anim) = photo::apply_pose(&mut scene, &settings.pose)? {
+    if let Some(anim) = photo::apply_pose(&mut scene, &pose_for_clip(&settings, clip))? {
         eprintln!("Posed from {anim}");
     }
     if let Some(map) = &settings.map {
@@ -547,8 +616,103 @@ pub fn run(args: &RenderArgs) -> anyhow::Result<()> {
         started.elapsed().as_secs_f64() * 1000.0,
     );
     if let Some(path) = &args.save_recipe {
-        settings.save(path)?;
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        super::write_json_atomic(path, &settings)?;
         eprintln!("Recipe saved to {}", path.display());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_refuses_recipe_collisions_before_loading() {
+        use clap::Parser;
+        let dir =
+            std::env::temp_dir().join(format!("unrealizer-render-guard-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let cli = crate::Cli::parse_from(["unrealizer", "render", "hero.gltf", "-o", "shot.png"]);
+        let Some(crate::Command::Render(mut args)) = cli.command else {
+            unreachable!()
+        };
+        args.input = dir.join("hero.gltf");
+        args.output = dir.join("shot.png");
+        args.map = Some(dir.join("map.unr"));
+        args.logo = Some(dir.join("logo.png"));
+        args.recipe = Some(dir.join("recipe.json"));
+        super::super::write_json_atomic(args.recipe.as_ref().unwrap(), &PhotoSettings::default())
+            .unwrap();
+        for name in ["hero.gltf", "map.unr", "logo.png", "old.json"] {
+            std::fs::write(dir.join(name), b"original").unwrap();
+        }
+        for name in [
+            "hero.gltf",
+            "map.unr",
+            "logo.png",
+            "old.json",
+            "recipe.json",
+            "shot.png",
+        ] {
+            let path = dir.join(name);
+            let before = std::fs::read(&path).ok();
+            args.save_recipe = Some(path.clone());
+            let err = run(&args).unwrap_err().to_string();
+            assert!(
+                err.contains("refusing to overwrite") || err.contains("two outputs"),
+                "{err}"
+            );
+            assert_eq!(std::fs::read(path).ok(), before);
+            assert!(!args.output.exists());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recipe_keeps_external_animation_path() {
+        let mut settings = PhotoSettings::default();
+        settings.pose.animation = Some("Anims/Walk.uasset".into());
+        let pose = pose_for_clip(&settings, Some("Walk".into()));
+        assert_eq!(pose.animation.as_deref(), Some("Walk"));
+        let saved = serde_json::to_vec(&settings).unwrap();
+        let reopened: PhotoSettings = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(
+            reopened.pose.animation.as_deref(),
+            Some("Anims/Walk.uasset")
+        );
+    }
+
+    #[test]
+    fn archived_map_requests_external_actors() {
+        use unrealizer_core::package::{fixtures::minimal_ue4_5_package, Package};
+        let data = minimal_ue4_5_package(-7, 522, 0, "Level", "PersistentLevel");
+        let map = LoadedPackage {
+            path: "/Game/City.umap".into(),
+            package: Package::parse(&data).unwrap(),
+            data,
+            bulk: None,
+            zen: false,
+            legacy_offset_delta: 0,
+            slot_materials: vec![],
+        };
+        let actors = vec!["/Game/__ExternalActors__/City/Tower.uasset".to_string()];
+        let mut requested = Vec::new();
+        let _ = load_ue45_view(
+            &map,
+            &actors,
+            None,
+            "City".into(),
+            |path| {
+                requested.push(path.to_owned());
+                Err(unrealizer_core::ParseError::Unsupported(
+                    "missing actor".into(),
+                ))
+            },
+            &mut |_| Vec::new(),
+        );
+        assert_eq!(requested, actors);
+    }
 }

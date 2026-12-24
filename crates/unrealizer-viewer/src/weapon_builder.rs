@@ -1676,10 +1676,8 @@ mod tests {
         let Some(upak) = upak() else {
             return;
         };
-        let dir = std::env::temp_dir().join(format!(
-            "unrealizer-wbuilder-owner-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("unrealizer-wbuilder-owner-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("System")).unwrap();
         std::fs::write(dir.join("System/ForeignWeapon.u"), b"not ours").unwrap();

@@ -220,9 +220,14 @@ fn compose(parent: &Xform, child: &Xform) -> Xform {
 /// Splits a transform into the actor fields (UE `FMatrix::Rotator`).
 fn to_actor(x: &Xform, actor: &mut IrActor) {
     let len = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    let s = x.axes.map(len);
-    let n = [0, 1, 2].map(|i| x.axes[i].map(|c| if s[i] > 0.0 { c / s[i] } else { 0.0 }));
-    let (xa, ya, za) = (n[0], n[1], n[2]);
+    let mut s = x.axes.map(len);
+    let mut n = [0, 1, 2].map(|i| x.axes[i].map(|c| if s[i] > 0.0 { c / s[i] } else { 0.0 }));
+    // A rotation must be right-handed. Carry any reflection in X scale.
+    if glam::Mat3::from_cols_array_2d(&n).determinant() < 0.0 {
+        s[0] = -s[0];
+        n[0] = n[0].map(|c| -c);
+    }
+    let [xa, ya, za] = n;
     let pitch = xa[2]
         .atan2((xa[0] * xa[0] + xa[1] * xa[1]).sqrt())
         .to_degrees();
@@ -833,6 +838,28 @@ mod tests {
                 }
             }
             assert!((a.draw_scale3d[0] - 2.0).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn mirrored_actor_round_trips_each_scaled_axis() {
+        let rows = rotator_axes(1700, 8000, -3200);
+        for mirrored in 0..3 {
+            let mut scale = [2.0, 3.0, 4.0];
+            scale[mirrored] *= -1.0;
+            let axes = [0, 1, 2].map(|i| rows[i].map(|v| v * scale[i]));
+            let mut actor = IrActor::new("mirror", "mesh");
+            to_actor(&Xform { axes, t: [0.0; 3] }, &mut actor);
+            let [p, y, r] = actor.rotation;
+            for ((row, s), want) in rotator_axes(p, y, r)
+                .into_iter()
+                .zip(actor.draw_scale3d)
+                .zip(axes)
+            {
+                for (v, expected) in row.into_iter().zip(want) {
+                    assert!((v * s - expected).abs() < 1e-3);
+                }
+            }
         }
     }
 

@@ -247,9 +247,7 @@ impl ScriptEditor {
         self.buffers.remove(i);
         self.active = match self.active {
             Some(a) if a > i => Some(a - 1),
-            Some(a) if a == i => {
-                (!self.buffers.is_empty()).then(|| i.min(self.buffers.len() - 1))
-            }
+            Some(a) if a == i => (!self.buffers.is_empty()).then(|| i.min(self.buffers.len() - 1)),
             a => a,
         };
         self.highlight.key = 0;

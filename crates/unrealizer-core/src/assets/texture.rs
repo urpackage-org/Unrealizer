@@ -124,21 +124,20 @@ pub fn read_heightmap(
 ) -> Result<(u32, u32, Vec<u16>)> {
     let mut r = export_reader(pkg, export, data)?;
     skip_state_frame(&mut r, export)?;
-    let _props = read_texture_props(&mut r, pkg)?;
+    let props = read_texture_props(&mut r, pkg)?;
+    if pkg.header.is_unreal2() {
+        r.read_u8()?; // TextureType, as in read_texture_export
+    }
     let _mip_count = ensure_count(r.read_array_count()?, "mipmaps")?;
     let data_len = ensure_count(read_lazy_count(&mut r)?, "mip data")?;
-    let bytes = r.read_bytes(data_len)?.to_vec();
-    let width = r.read_i32()?;
-    let height = r.read_i32()?;
-    let (w, h) = (width.max(0) as u32, height.max(0) as u32);
-    if bytes.len() == (w * h) as usize {
-        let mut r2 = export_reader(pkg, export, data)?;
-        skip_state_frame(&mut r2, export)?;
-        if read_texture_props(&mut r2, pkg)?.format.unwrap_or(TEXF_P8) == TEXF_P8 {
-            return Ok((w, h, bytes.iter().map(|&b| u16::from(b) << 8).collect()));
-        }
+    let bytes = r.read_bytes(data_len)?;
+    let w = r.read_i32()?.max(0) as u32;
+    let h = r.read_i32()?.max(0) as u32;
+    let samples = (w as usize).checked_mul(h as usize);
+    if samples == Some(bytes.len()) && props.format.unwrap_or(TEXF_P8) == TEXF_P8 {
+        return Ok((w, h, bytes.iter().map(|&b| u16::from(b) << 8).collect()));
     }
-    if bytes.len() != (w * h * 2) as usize {
+    if samples.and_then(|n| n.checked_mul(2)) != Some(bytes.len()) {
         return Err(ParseError::InvalidData {
             offset: 0,
             message: format!(
@@ -858,6 +857,24 @@ mod tests {
         // ATerrainInfo::GetHeightmap: P8 height = 256 * palette index.
         let p8 = read_heightmap(&pkg, &pkg.exports[1], &data).unwrap();
         assert_eq!(p8, (2, 2, vec![0, 0x100, 0x8000, 0xFF00]));
+    }
+
+    #[test]
+    fn unreal2_heightmap_skips_texture_type_and_rejects_oversized_dimensions() {
+        let (mut pkg, mut data) = build_ue2_texture_pkg(&[(
+            "Terrain",
+            vec![(1, 1, vec![0x34, 0x12])],
+            crate::codecs::texture::TEXF_G16,
+        )]);
+        pkg.header.version = 110;
+        pkg.header.licensee_version = 2481;
+        data.insert(4, 0); // after None
+        pkg.exports[0].serial_size += 1;
+        let read = |bytes: &[u8]| read_heightmap(&pkg, &pkg.exports[0], bytes);
+        assert_eq!(read(&data).unwrap(), (1, 1, vec![0x1234]));
+        let dims = data.len() - 10;
+        data[dims..dims + 8].copy_from_slice(&65536_i32.to_le_bytes().repeat(2));
+        assert!(matches!(read(&data), Err(ParseError::InvalidData { .. })));
     }
 
     #[test]

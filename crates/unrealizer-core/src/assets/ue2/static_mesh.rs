@@ -56,8 +56,7 @@ fn read_static_mesh(
     r: &mut PkgReader<'_>,
 ) -> Result<IrSkeletalMesh> {
     // UObject::Serialize: script-property tag list. Materials are a serialized
-    // property here (`Materials`, an array of FStaticMeshMaterial whose
-    // elements are themselves tagged lists), giving each section's material.
+    // property here (`Materials`, an array of FStaticMeshMaterial).
     // UPrimitive::Serialize: bounds.
     let props =
         crate::assets::common::read_property_list_ue12_struct_arrays(r, pkg, &["Materials"])?;
@@ -646,19 +645,27 @@ fn materials_from_props(pkg: &Package, props: &[crate::assets::common::Ue12Prope
     let Ok(count) = r.read_compact_index() else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    if pkg.header.is_unreal2() || pkg.header.uses_uc1_names() {
-        // Unreal II and UC1 Xbox write each FStaticMeshMaterial natively, not
-        // as a tagged list: a one-byte flag then the `Material` compact index.
-        for _ in 0..count.clamp(0, 256) {
+    let count = count.clamp(0, 256) as usize;
+    let entries = &list.value[r.pos() as usize..];
+    let packed = || {
+        let mut r = PkgReader::new(entries, pkg);
+        let mut out = Vec::new();
+        for _ in 0..count {
             let (Ok(_flag), Ok(material)) = (r.read_u8(), r.read_compact_index()) else {
                 break;
             };
             out.push(material);
         }
-        return out;
+        out
+    };
+    if pkg.header.is_unreal2()
+        || pkg.header.uses_uc1_names()
+        || crate::assets::common::is_ut2003_prerelease(pkg)
+    {
+        return packed();
     }
-    for _ in 0..count.clamp(0, 256) {
+    let mut out = Vec::new();
+    for _ in 0..count {
         let Ok(fields) = crate::assets::common::read_property_list_ue12(&mut r, pkg) else {
             break;
         };
@@ -669,6 +676,15 @@ fn materials_from_props(pkg: &Package, props: &[crate::assets::common::Ue12Prope
             .map_or(0, |o| o.to_raw());
         out.push(material);
     }
+    // A zero flag can look like a None terminator. Keep valid tagged
+    // lists, but retry early licensee-zero saves with no material refs.
+    if pkg.header.version <= 115
+        && pkg.header.licensee_version == 0
+        && out.iter().all(|&v| v == 0)
+        && (out.len() != count || r.remaining() != 0)
+    {
+        return packed();
+    }
     out
 }
 
@@ -677,12 +693,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unreal2_materials_are_a_flag_byte_then_a_material_index() {
+    fn early_ue2_materials_are_a_flag_byte_then_a_material_index() {
         let mut pkg =
             Package::parse(&crate::package::build_minimal_ue1_package()).expect("fixture parses");
         pkg.header.generation = crate::package::EngineGeneration::Ue2;
-        pkg.header.version = 110;
-        pkg.header.licensee_version = 2481;
+        pkg.names[0].name = "None".into();
+        pkg.names[1].name = "Material".into();
         // Unreal II AtlantisM.usx `Bed`-style list: 2 entries, imports 144 and 3.
         let prop = crate::assets::common::Ue12Property {
             name: "Materials".into(),
@@ -693,7 +709,22 @@ mod tests {
             bool_value: false,
             int32_indices: false,
         };
-        assert_eq!(materials_from_props(&pkg, &[prop]), vec![-145, -4]);
+        for (version, licensee) in [(110, 2481), (117, 25), (119, 25), (115, 0)] {
+            pkg.header.version = version;
+            pkg.header.licensee_version = licensee;
+            assert_eq!(
+                materials_from_props(&pkg, std::slice::from_ref(&prop)),
+                [-145, -4]
+            );
+        }
+        let mut early = prop;
+        early.value = vec![1, 0, 0x84];
+        assert_eq!(
+            materials_from_props(&pkg, std::slice::from_ref(&early)),
+            [-4]
+        );
+        early.value = vec![1, 1, 5, 0x84, 0]; // tagged Material, then None
+        assert_eq!(materials_from_props(&pkg, &[early]), [-4]);
     }
 
     #[test]

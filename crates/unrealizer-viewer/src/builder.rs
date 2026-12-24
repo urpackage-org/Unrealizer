@@ -1630,10 +1630,8 @@ mod tests {
         let Some(sample) = sample() else {
             return;
         };
-        let dir = std::env::temp_dir().join(format!(
-            "unrealizer-builder-owner-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("unrealizer-builder-owner-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("System")).unwrap();
         std::fs::write(dir.join("System/ForeignMod.u"), b"not ours").unwrap();

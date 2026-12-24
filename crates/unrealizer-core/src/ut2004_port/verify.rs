@@ -96,11 +96,10 @@ pub struct VerifyThresholds {
     /// Allowed weapon hand position delta as fraction of height (0.06 / 0.12).
     pub weapon_hand_warn_frac: f32,
     pub weapon_hand_fail_frac: f32,
-    /// Minimum barrel dot product vs stock for Biped-family weapon bones.
+    /// Minimum cosine of the barrel and full socket rotation errors vs stock.
     pub weapon_barrel_warn_dot: f32,
     pub weapon_barrel_fail_dot: f32,
-    /// Weapon bone axis compared with stock. The `righthand` alias a Golem
-    /// bake is set up for points the barrel down bone -Z.
+    /// Stock's `righthand` alias points the barrel down weapon bone -Z.
     pub barrel_axis: [f32; 3],
     /// Allowed vehicle seat joint delta as fraction of height (0.06 / 0.12).
     pub vehicle_warn_frac: f32,
@@ -123,7 +122,7 @@ impl Default for VerifyThresholds {
             weapon_hand_fail_frac: 0.12,
             weapon_barrel_warn_dot: 0.90,
             weapon_barrel_fail_dot: 0.70,
-            barrel_axis: [1.0, 0.0, 0.0],
+            barrel_axis: [0.0, 0.0, -1.0],
             vehicle_warn_frac: 0.06,
             vehicle_fail_frac: 0.12,
             foot_slide_warn_uu_s: 160.0,
@@ -614,6 +613,12 @@ pub(crate) fn same_rig_family(a: &Rig<'_>, b: &Rig<'_>) -> bool {
     x.intersection(&y).count() * 10 >= denom * 7
 }
 
+/// The barrel direction alone cannot detect twist around the barrel.
+pub(super) fn weapon_orientation(subject: [f32; 4], stock: [f32; 4], axis: [f32; 3]) -> (f32, f32) {
+    let barrel = dot(qrot(subject, axis), qrot(stock, axis)).clamp(-1.0, 1.0);
+    (barrel, super::pose::qangle_deg(subject, stock))
+}
+
 fn check_weapon_grip(
     subject_rig: &Rig<'_>,
     subject_anims: &[IrAnimSequence],
@@ -679,24 +684,21 @@ fn check_weapon_grip(
 
     let same_family = same_rig_family(subject_rig, stock_rig);
     let subj_weapon = subject_rig.bone_any(WEAPON_NAMES);
-    let has_ut_righthand = subj_weapon.is_some_and(|sw| {
-        subject_rig.mesh.skeleton.bones[sw]
-            .name
-            .eq_ignore_ascii_case("ut_righthand")
-    });
-    let barrel_dot = if same_family || has_ut_righthand {
-        match (subj_weapon, stock_rig.bone_any(WEAPON_NAMES)) {
-            (Some(sw), Some(rw)) => {
-                let axis = thresholds.barrel_axis;
-                let sf = qrot(subject_rig.bone_rot_pawn(&sg, sw), axis);
-                let rf = qrot(stock_rig.bone_rot_pawn(&rg, rw), axis);
-                Some(dot(sf, rf).clamp(-1.0, 1.0))
-            }
-            _ => None,
+    let orientation = subj_weapon.and_then(|sw| {
+        let name = &subject_rig.mesh.skeleton.bones[sw].name;
+        if !same_family
+            && !name.eq_ignore_ascii_case("ut_righthand")
+            && !name.eq_ignore_ascii_case("Bone_weapon")
+        {
+            return None;
         }
-    } else {
-        None
-    };
+        let rw = stock_rig.bone_any(WEAPON_NAMES)?;
+        Some(weapon_orientation(
+            subject_rig.bone_rot_pawn(&sg, sw),
+            stock_rig.bone_rot_pawn(&rg, rw),
+            thresholds.barrel_axis,
+        ))
+    });
 
     let mut status = if rhand_frac > thresholds.weapon_hand_fail_frac {
         CheckStatus::Fail
@@ -705,17 +707,16 @@ fn check_weapon_grip(
     } else {
         CheckStatus::Pass
     };
-    if let Some(bd) = barrel_dot {
-        if bd < thresholds.weapon_barrel_fail_dot {
-            status = status.worst(CheckStatus::Fail);
-        } else if bd < thresholds.weapon_barrel_warn_dot {
+    let barrel_txt = if let Some((barrel_dot, degrees)) = orientation {
+        let alignment = barrel_dot.min(degrees.to_radians().cos());
+        if alignment < thresholds.weapon_barrel_fail_dot {
+            status = CheckStatus::Fail;
+        } else if alignment < thresholds.weapon_barrel_warn_dot {
             status = status.worst(CheckStatus::Warn);
         }
-    }
-
-    let barrel_txt = match barrel_dot {
-        Some(d) => format!(", barrel dot {d:.3}"),
-        None => " (non-Biped rig: check socket aim in renders)".into(),
+        format!(", barrel dot {barrel_dot:.3}, rotation error {degrees:.1} degrees")
+    } else {
+        " (check socket aim in renders)".into()
     };
     CheckItem {
         name: "weapons".into(),
@@ -726,7 +727,8 @@ fn check_weapon_grip(
         ),
         details: serde_json::json!({
             "rhand_delta_frac_height": rhand_frac,
-            "barrel_dot": barrel_dot,
+            "barrel_dot": orientation.map(|(dot, _)| dot),
+            "weapon_rotation_deg": orientation.map(|(_, degrees)| degrees),
             "same_rig_family": same_family,
         }),
     }
@@ -1717,5 +1719,26 @@ mod tests {
             .as_f64()
             .expect("expected barrel_dot on ut_righthand");
         assert!((dot - 1.0).abs() < 1e-4, "dot={dot}");
+
+        let (s, c) = 42.5_f32.to_radians().sin_cos();
+        // X roll tips the barrel. Z twist keeps the barrel aligned but rolls the gun.
+        for (rotation, expected_dot) in [
+            ([s, 0., 0., c], 85_f64.to_radians().cos()),
+            ([0., 0., s, c], 1.),
+        ] {
+            subj.skeleton.bones[3].bind_rotation = rotation;
+            let result = check_weapon_grip(
+                &Rig::new(&subj),
+                &anims,
+                92.,
+                &r_rig,
+                &anims,
+                92.,
+                &VerifyThresholds::default(),
+            );
+            assert_eq!(result.status, CheckStatus::Fail, "{result:?}");
+            assert!((result.details["barrel_dot"].as_f64().unwrap() - expected_dot).abs() < 1e-4);
+            assert!((result.details["weapon_rotation_deg"].as_f64().unwrap() - 85.).abs() < 1e-3);
+        }
     }
 }

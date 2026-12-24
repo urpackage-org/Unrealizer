@@ -203,29 +203,28 @@ pub(crate) fn find_package_file(dirs: &[PathBuf], name: &str) -> Option<PathBuf>
     None
 }
 
-/// The outermost package name and object name of an import.
-fn import_path(pkg: &Package, index: u32) -> Option<(String, String)> {
+/// Package, object and enclosing groups (innermost first).
+fn import_path(pkg: &Package, index: u32) -> Option<(String, String, Vec<String>)> {
     let import = pkg.imports.get(index as usize)?;
     let mut outer = import.outer;
-    let mut top = None;
+    let mut groups = Vec::new();
     for _ in 0..64 {
-        match outer {
+        let (name, parent) = match outer {
             ObjectRef::Import(i) => {
-                let parent = pkg.imports.get(i as usize)?;
-                top = Some(parent.object_name.clone());
-                outer = parent.outer;
+                let entry = pkg.imports.get(i as usize)?;
+                (&entry.object_name, entry.outer)
             }
-            // UE3 SeekFree (`_SF.upk`) and cooked `.ut3` packages store external
-            // `Package` outer chains as `Package` exports (`Import -> Export(Package)`).
-            ObjectRef::Export(e) => {
-                let parent = pkg.exports.get(e as usize)?;
-                top = Some(parent.object_name.clone());
-                outer = parent.outer;
+            // Cooked UE3 imports can have Package exports as outers.
+            ObjectRef::Export(i) => {
+                let entry = pkg.exports.get(i as usize)?;
+                (&entry.object_name, entry.outer)
             }
-            ObjectRef::Null => break,
-        }
+            ObjectRef::Null => return Some((groups.pop()?, import.object_name.clone(), groups)),
+        };
+        groups.push(name.clone());
+        outer = parent;
     }
-    Some((top?, import.object_name.clone()))
+    None
 }
 
 /// A resolved map, ready for export.
@@ -1584,10 +1583,11 @@ fn load_ue3_map(
 }
 
 /// Shared material slot list for the whole map, deduplicated by
-/// `(package name, texture name, poly flags)`.
+/// owning package, object index and poly flags.
 #[derive(Default)]
 struct SlotTable {
-    index: HashMap<(String, String, u32), usize>,
+    index: HashMap<(Option<String>, ObjectRef, u32), usize>,
+    texture_names: HashMap<String, (Option<String>, ObjectRef)>,
     materials: Vec<Option<IrMaterial>>,
     textures: Vec<Option<IrTexture>>,
     animations: Vec<Option<TextureAnimation>>,
@@ -1606,6 +1606,24 @@ pub struct TextureAnimation {
 }
 
 impl SlotTable {
+    // Animation frames are also written by name. Keep the short name until
+    // another object claims it, then reserve a distinct name for that object.
+    fn name_texture(&mut self, tex: &mut IrTexture, owner: Option<&str>, object: ObjectRef) {
+        let id = (owner.map(str::to_ascii_lowercase), object);
+        let mut name = tex.name.clone();
+        let mut suffix = 1;
+        while let Some(previous) = self.texture_names.get(&name) {
+            if previous == &id {
+                tex.name = name;
+                return;
+            }
+            name = format!("{}_{suffix}", tex.name);
+            suffix += 1;
+        }
+        self.texture_names.insert(name.clone(), id);
+        tex.name = name;
+    }
+
     /// The slot for material `r` (a reference inside package `ctx`, `None`
     /// for the map) drawn with `flags`.
     fn slot(
@@ -1617,6 +1635,14 @@ impl SlotTable {
         search: &mut PackageSearch,
     ) -> usize {
         let located = locate(ctx, r, map, search);
+        let (owner, object) = match &located {
+            Some((owner, i)) => (owner.as_deref(), ObjectRef::Export(*i as u32)),
+            None => (ctx, r),
+        };
+        let key = (owner.map(str::to_ascii_lowercase), object, flags);
+        if let Some(&slot) = self.index.get(&key) {
+            return slot;
+        }
         let (package_name, name) = match &located {
             Some((owner, i)) => (
                 owner.clone().unwrap_or_default(),
@@ -1628,14 +1654,11 @@ impl SlotTable {
             None => match r {
                 ObjectRef::Import(i) => package_in(ctx, map, search)
                     .and_then(|(p, _)| import_path(p, i))
+                    .map(|(owner, name, _)| (owner, name))
                     .unwrap_or_default(),
                 _ => (String::new(), "Untextured".to_string()),
             },
         };
-        let key = (package_name.to_ascii_lowercase(), name.clone(), flags);
-        if let Some(&slot) = self.index.get(&key) {
-            return slot;
-        }
         let is_ue2 = located
             .as_ref()
             .and_then(|(owner, _)| {
@@ -1652,7 +1675,7 @@ impl SlotTable {
             None
         };
         let texture_at = located.and_then(|(owner, i)| resolve_material(owner, i, map, search, 0));
-        let (resolved, material) = match ue2_resolved {
+        let (mut resolved, mut material) = match ue2_resolved {
             Some(res) => {
                 let tex = res.diffuse.or(res.emissive);
                 (tex, res.material)
@@ -1676,7 +1699,28 @@ impl SlotTable {
                 (resolved, material)
             }
         };
-        let animation = texture_at.and_then(|(owner, i)| texture_animation(owner, i, map, search));
+        if let Some(tex) = &mut resolved {
+            let original = tex.name.clone();
+            // A wrapper can reuse a texture (including frame zero). A
+            // composited image instead belongs to the material itself.
+            let source = texture_at.as_ref().filter(|(owner, i)| {
+                package_in(owner.as_deref(), map, search)
+                    .and_then(|(p, _)| p.exports.get(*i))
+                    .is_some_and(|e| e.object_name == original)
+            });
+            if let Some((owner, i)) = source {
+                self.name_texture(tex, owner.as_deref(), ObjectRef::Export(*i as u32));
+            } else {
+                self.name_texture(tex, key.0.as_deref(), object);
+            }
+            for channel in [&mut material.base_color_map, &mut material.emissive_map] {
+                if channel.as_ref() == Some(&original) {
+                    *channel = Some(tex.name.clone());
+                }
+            }
+        }
+        let animation =
+            texture_at.and_then(|(owner, i)| texture_animation(owner, i, map, search, self));
         let slot = self.materials.len();
         self.status.push((
             if package_name.is_empty() {
@@ -1759,6 +1803,7 @@ fn texture_animation(
     index: usize,
     map: (&Package, &[u8]),
     search: &mut PackageSearch,
+    slots: &mut SlotTable,
 ) -> Option<TextureAnimation> {
     const MAX_FRAMES: usize = 64;
     // Walk the AnimNext chain first: most textures have none, and decoding
@@ -1808,9 +1853,10 @@ fn texture_animation(
     }
     let mut frames = Vec::new();
     for (owner, i) in chain {
-        let Some(tex) = texture_in(owner.as_deref(), i, map, search) else {
+        let Some(mut tex) = texture_in(owner.as_deref(), i, map, search) else {
             break;
         };
+        slots.name_texture(&mut tex, owner.as_deref(), ObjectRef::Export(i as u32));
         frames.push(tex);
     }
     (frames.len() > 1).then_some(TextureAnimation { frames, fps })
@@ -1934,7 +1980,7 @@ fn build_terrains(
             None => report.loss(
                 crate::ir::fidelity::FidelitySeverity::Warning,
                 export.object_name.clone(),
-                "terrain could not be read (heightmap missing or not G16)",
+                "terrain could not be read (check the heightmap and layer textures)",
             ),
         }
     }
@@ -1946,6 +1992,54 @@ fn build_terrains(
         );
     }
     out
+}
+
+struct TerrainLayer {
+    texture: ObjectRef,
+    alpha: ObjectRef,
+    uscale: f32,
+    vscale: f32,
+    upan: f32,
+    vpan: f32,
+    rotation_deg: f32,
+    map_axis: u8,
+}
+
+fn terrain_layer(pkg: &Package, bytes: &[u8]) -> Option<TerrainLayer> {
+    use crate::assets::common::{read_property_list_ue12, PkgReader};
+    let mut r = PkgReader::new(bytes, pkg);
+    if pkg.header.is_unreal2() {
+        let layer = TerrainLayer {
+            texture: ObjectRef::from_raw(r.read_compact_index().ok()?),
+            alpha: ObjectRef::from_raw(r.read_compact_index().ok()?),
+            uscale: r.read_f32().ok()?,
+            vscale: r.read_f32().ok()?,
+            upan: r.read_f32().ok()?,
+            vpan: r.read_f32().ok()?,
+            map_axis: r.read_u8().ok()?,
+            rotation_deg: r.read_f32().ok()?,
+        };
+        r.skip(76).ok()?; // rotator and matrix
+        return Some(layer);
+    }
+    let fields = read_property_list_ue12(&mut r, pkg).ok()?;
+    let field = |name: &str| fields.iter().find(|f| f.name == name);
+    if field("bHidden").is_some_and(|f| f.bool_value) {
+        return None;
+    }
+    let float = |name: &str, default| field(name).and_then(|f| f.as_f32()).unwrap_or(default);
+    Some(TerrainLayer {
+        texture: field("Texture")?.as_object()?,
+        alpha: field("AlphaMap")
+            .and_then(|f| f.as_object())
+            .unwrap_or(ObjectRef::Null),
+        uscale: float("UScale", 1.0),
+        vscale: float("VScale", 1.0),
+        upan: float("UPan", 0.0),
+        vpan: float("VPan", 0.0),
+        rotation_deg: float("TextureRotation", 0.0),
+        map_axis: field("TextureMapAxis").and_then(|f| f.as_u8()).unwrap_or(0),
+    })
 }
 
 fn build_terrain(
@@ -2006,66 +2100,37 @@ fn build_terrain(
     let quad_visible = |x: usize, y: usize| bit_at(&visible, x, y, true);
     let edge_turned = |x: usize, y: usize| bit_at(&edge_turn, x, y, false);
 
-    // Layers: (slot, uscale, vscale, upan, vpan, tex_rotation_deg, map_axis, alpha).
-    struct ParsedLayer {
-        slot: usize,
-        uscale: f32,
-        vscale: f32,
-        upan: f32,
-        vpan: f32,
-        rotation_deg: f32,
-        map_axis: u8,
-        alpha: Option<(usize, usize, Vec<u8>)>,
-    }
-    let mut layers: Vec<ParsedLayer> = Vec::new();
     let mut layer_props: Vec<_> = props.iter().filter(|p| p.name == "Layers").collect();
     layer_props.sort_by_key(|p| p.array_index);
-    for lp in layer_props {
-        let mut r = PkgReader::new(&lp.value, pkg);
-        let Ok(fields) = read_property_list_ue12(&mut r, pkg) else {
+    let layers = layer_props
+        .into_iter()
+        .filter_map(|p| terrain_layer(pkg, &p.value))
+        .filter(|l| !l.texture.is_null());
+    let mut layer_textures = Vec::new();
+    for (idx, layer) in layers.enumerate() {
+        let slot = slots.slot(None, layer.texture, 0, map, search);
+        let Some(tex) = slots.textures[slot].as_ref().and_then(IrTexture::base) else {
             continue;
         };
-        let field = |name: &str| fields.iter().find(|f| f.name == name);
-        if field("bHidden").is_some_and(|f| f.bool_value) {
-            continue;
-        }
-        let Some(texture) = field("Texture")
-            .and_then(|f| f.as_object())
-            .filter(|o| !o.is_null())
-        else {
-            continue;
-        };
-        let alpha = field("AlphaMap")
-            .and_then(|f| f.as_object())
-            .filter(|o| !o.is_null())
-            .and_then(|a| locate(None, a, map, search))
-            .and_then(|(o, i)| {
-                let (p, d) = package_in(o.as_deref(), map, search)?;
-                let t = crate::assets::read_texture(d, p, i).ok()?;
-                let m = t.base()?;
-                Some((m.width as usize, m.height as usize, m.pixels.clone()))
-            });
-        let slot = slots.slot(None, texture, 0, map, search);
-        let uscale = field("UScale").and_then(|f| f.as_f32()).unwrap_or(1.0);
-        let vscale = field("VScale").and_then(|f| f.as_f32()).unwrap_or(1.0);
-        let upan = field("UPan").and_then(|f| f.as_f32()).unwrap_or(0.0);
-        let vpan = field("VPan").and_then(|f| f.as_f32()).unwrap_or(0.0);
-        let rotation_deg = field("TextureRotation")
-            .and_then(|f| f.as_f32())
-            .unwrap_or(0.0);
-        let map_axis = field("TextureMapAxis").and_then(|f| f.as_u8()).unwrap_or(0);
-        layers.push(ParsedLayer {
-            slot,
-            uscale,
-            vscale,
-            upan,
-            vpan,
-            rotation_deg,
-            map_axis,
+        let alpha = locate(None, layer.alpha, map, search).and_then(|(o, i)| {
+            let (p, d) = package_in(o.as_deref(), map, search)?;
+            let t = crate::assets::read_texture(d, p, i).ok()?;
+            let m = t.base()?;
+            Some((m.width as usize, m.height as usize, m.pixels.clone()))
+        });
+        layer_textures.push(BakeLayer {
+            is_base: idx == 0,
+            texture: tex.clone(),
+            uscale: layer.uscale,
+            vscale: layer.vscale,
+            upan: layer.upan,
+            vpan: layer.vpan,
+            rotation_deg: layer.rotation_deg,
+            map_axis: layer.map_axis,
             alpha,
         });
     }
-    if layers.is_empty() {
+    if layer_textures.is_empty() {
         return None;
     }
 
@@ -2103,27 +2168,6 @@ fn build_terrain(
             n
         }
     };
-    let layer_textures: Vec<BakeLayer> = layers
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, l)| {
-            let tex = slots.textures[l.slot].as_ref()?.base()?.clone();
-            Some(BakeLayer {
-                is_base: idx == 0,
-                texture: tex,
-                uscale: l.uscale,
-                vscale: l.vscale,
-                upan: l.upan,
-                vpan: l.vpan,
-                rotation_deg: l.rotation_deg,
-                map_axis: l.map_axis,
-                alpha: l.alpha.clone(),
-            })
-        })
-        .collect();
-    if layer_textures.is_empty() {
-        return None;
-    }
     let heights_f32: Vec<f32> = heights.iter().map(|&v| v as f32).collect();
     let baked = bake_terrain_layers(
         &format!("{}_Blended", export.object_name),
@@ -2426,30 +2470,50 @@ fn locate(
         ObjectRef::Import(i) => {
             let (pkg, _) = package_in(ctx, map, search)?;
             let class_name = pkg.imports.get(i as usize)?.class_name.clone();
-            let (package_name, name) = import_path(pkg, i)?;
+            let (package_name, name, groups) = import_path(pkg, i)?;
             let (other, _) = search.get(&package_name)?;
-            let index = other
-                .exports
-                .iter()
-                .position(|e| {
-                    e.object_name.eq_ignore_ascii_case(&name)
-                        && if class_name.eq_ignore_ascii_case("Class") {
-                            e.class.is_null()
-                        } else {
-                            export_class_name(other, e).eq_ignore_ascii_case(&class_name)
-                        }
-                })
-                .or_else(|| {
-                    (class_name.eq_ignore_ascii_case("Material")
-                        || is_ue2_material_class(&class_name))
-                    .then(|| {
-                        other.exports.iter().position(|e| {
-                            e.object_name.eq_ignore_ascii_case(&name)
-                                && is_ue2_material_class(&export_class_name(other, e))
-                        })
-                    })
-                    .flatten()
-                })?;
+            let same_group = |mut outer: ObjectRef| {
+                for group in &groups {
+                    let ObjectRef::Export(parent) = outer else {
+                        return false;
+                    };
+                    let Some(e) = other.exports.get(parent as usize) else {
+                        return false;
+                    };
+                    if !e.object_name.eq_ignore_ascii_case(group) {
+                        return false;
+                    }
+                    outer = e.outer;
+                }
+                outer.is_null()
+            };
+            // Prefer the full path. Some packages flatten groups or import
+            // the generic Material class instead of a specific subclass.
+            let material =
+                class_name.eq_ignore_ascii_case("Material") || is_ue2_material_class(&class_name);
+            let mut best = None;
+            for (index, e) in other.exports.iter().enumerate() {
+                if !e.object_name.eq_ignore_ascii_case(&name) {
+                    continue;
+                }
+                let class = export_class_name(other, e);
+                let exact = if class_name.eq_ignore_ascii_case("Class") {
+                    e.class.is_null()
+                } else {
+                    class.eq_ignore_ascii_case(&class_name)
+                };
+                if !(exact || material && is_ue2_material_class(&class)) {
+                    continue;
+                }
+                let rank = (same_group(e.outer), exact);
+                if rank == (true, true) {
+                    return Some((Some(package_name), index));
+                }
+                if best.is_none_or(|(prev, _)| rank > prev) {
+                    best = Some((rank, index));
+                }
+            }
+            let (_, index) = best?;
             Some((Some(package_name), index))
         }
     }
@@ -2999,6 +3063,110 @@ mod tests {
 
     fn solid(rgb: [u8; 3]) -> IrTextureMip {
         IrTextureMip::new(2, 2, [rgb[0], rgb[1], rgb[2], 255].repeat(4)).unwrap()
+    }
+
+    #[test]
+    fn grouped_imports_and_local_namesakes_get_distinct_slots() {
+        let bytes =
+            crate::package::fixtures::minimal_compact_package(128, false, "Texture", "Wall");
+        let mut pkg = Package::parse(&bytes).unwrap();
+        let mut data = Vec::new();
+        pkg.exports.push(pkg.exports[0].clone());
+        for (i, tex) in pkg.exports.iter_mut().enumerate() {
+            let pixel = [16, 32][i];
+            tex.serial_offset = data.len() as i64;
+            data.extend([0, 1, 0, 0, 0, 0, 1, pixel]); // one P8 texel
+            data.extend(1_i32.to_le_bytes().repeat(2));
+            data.extend([0, 0]);
+            tex.serial_size = data.len() as i64 - tex.serial_offset;
+            tex.outer = ObjectRef::Export(2 + i as u32);
+        }
+        for group in ["First", "Second"] {
+            let mut entry = pkg.exports[0].clone();
+            entry.object_name = group.into();
+            entry.outer = ObjectRef::Null;
+            pkg.exports.push(entry);
+        }
+        let mut search = PackageSearch::new(vec![]);
+        let mut slots = SlotTable::default();
+        for i in [0, 1, 0] {
+            assert_eq!(
+                slots.slot(None, ObjectRef::Export(i), 0, (&pkg, &data), &mut search),
+                i as usize
+            );
+        }
+        let a = slots.textures[0].as_ref().unwrap();
+        let b = slots.textures[1].as_ref().unwrap();
+        assert_ne!(a.name, b.name);
+        assert_eq!(a.base().unwrap().pixels[0], 16);
+        assert_eq!(b.base().unwrap().pixels[0], 32);
+        search
+            .cache
+            .insert("pack".into(), Some(Arc::new((pkg, data))));
+        let mut map = Package::parse(&bytes).unwrap();
+        for (name, outer) in [
+            ("Pack", ObjectRef::Null),
+            ("Second", ObjectRef::Import(1)),
+            ("Wall", ObjectRef::Import(2)),
+        ] {
+            let mut import = map.imports[0].clone();
+            import.object_name = name.into();
+            import.class_name = "Texture".into();
+            import.outer = outer;
+            map.imports.push(import);
+        }
+        assert_eq!(
+            locate(None, ObjectRef::Import(3), (&map, &[]), &mut search),
+            Some((Some("Pack".into()), 1))
+        );
+    }
+
+    #[test]
+    fn unreal2_native_layer_builds_a_terrain_quad() {
+        let fixture =
+            crate::package::fixtures::minimal_compact_package(110, false, "Texture", "Hill");
+        let mut pkg = Package::parse(&fixture).unwrap();
+        pkg.header.licensee_version = 2481;
+        for name in ["TerrainMap", "Layers", "TerrainLayer"] {
+            pkg.names.push(crate::package::NameTableEntry {
+                name: name.into(),
+                ..Default::default()
+            });
+        }
+        // A 2x2 P8 mip used for both height and colour. None, TextureType,
+        // mip count, lazy offset, byte count, samples, dimensions, bit sizes.
+        let mut data = vec![0, 0, 1, 0, 0, 0, 0, 4, 128, 128, 128, 128];
+        data.extend(2_i32.to_le_bytes().repeat(2));
+        data.extend([1, 1]);
+        pkg.exports[0].serial_size = data.len() as i64;
+        let mut terrain = pkg.exports[0].clone();
+        terrain.serial_offset = data.len() as i64;
+        data.extend([5, 5, 1, 6, 0x5a, 7, 99]); // TerrainMap, Layers[0]
+        data.extend([1, 0]); // texture and null alpha
+        data.extend(
+            [1.0_f32, 2.0, 3.0, 4.0]
+                .into_iter()
+                .flat_map(f32::to_le_bytes),
+        );
+        data.push(2);
+        data.extend(45.0_f32.to_le_bytes());
+        data.extend([0; 76]);
+        data.push(0);
+        terrain.serial_size = data.len() as i64 - terrain.serial_offset;
+        let mut slots = SlotTable::default();
+        let mesh = build_terrain(
+            &pkg,
+            &data,
+            &terrain,
+            &mut PackageSearch::new(vec![]),
+            &mut slots,
+        )
+        .unwrap();
+        assert_eq!(mesh.indices.len(), 6);
+        let baked = slots.textures[mesh.sections[0].material_index as usize]
+            .as_ref()
+            .unwrap();
+        assert_eq!(&baked.base().unwrap().pixels[..4], &[128, 128, 128, 255]);
     }
 
     #[test]

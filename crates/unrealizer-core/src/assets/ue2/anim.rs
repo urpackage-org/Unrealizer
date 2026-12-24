@@ -9,11 +9,13 @@
 //! prefix (version >= 115), a `Groups` array, and a per-notify object
 //! reference (version >= 112).
 
-use crate::assets::common::{export_reader, FQuat, PkgReader};
+use crate::assets::common::{
+    export_class_name, export_reader, read_property_list_ue12, skip_state_frame, FQuat, PkgReader,
+};
 use crate::error::Result;
 use crate::ir::{IrAnimNotify, IrAnimSequence, IrBoneTrack, IrSkeleton};
 use crate::package::primitives::FVector;
-use crate::package::{ExportEntry, Package};
+use crate::package::{ExportEntry, ObjectRef, Package};
 
 use super::{ensure_count, read_fname_text, read_object_ref, skip_property_list};
 
@@ -66,7 +68,7 @@ pub(crate) fn parse_animations(
     } else {
         read_moves(&mut r)?
     };
-    let anim_seqs = read_anim_seqs(&mut r, pkg)?;
+    let anim_seqs = read_anim_seqs(&mut r, pkg, data)?;
 
     let mut sequences = Vec::with_capacity(anim_seqs.len());
     for (i, seq) in anim_seqs.iter().enumerate() {
@@ -465,7 +467,7 @@ fn read_uc1_analog_track(r: &mut PkgReader<'_>) -> Result<RawAnalogTrack> {
     })
 }
 
-fn read_anim_seqs(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<RawAnimSeq>> {
+fn read_anim_seqs(r: &mut PkgReader<'_>, pkg: &Package, data: &[u8]) -> Result<Vec<RawAnimSeq>> {
     let count = ensure_count(r.read_array_count()?, "anim seqs")?;
     let mut out = Vec::with_capacity(crate::assets::common::safe_vec_capacity(
         count,
@@ -479,7 +481,7 @@ fn read_anim_seqs(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<RawAnimSeq
         let _groups = read_fname_array(r, pkg)?;
         let start_frame = r.read_i32()?;
         let num_frames = r.read_i32()?;
-        let notifies = read_notifies(r, pkg)?;
+        let notifies = read_notifies(r, pkg, data)?;
         let rate = r.read_f32()?;
         out.push(RawAnimSeq {
             name,
@@ -505,7 +507,7 @@ fn read_fname_array(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<String>>
     Ok(out)
 }
 
-fn read_notifies(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<(f32, String)>> {
+fn read_notifies(r: &mut PkgReader<'_>, pkg: &Package, data: &[u8]) -> Result<Vec<(f32, String)>> {
     let count = ensure_count(r.read_array_count()?, "notifies")?;
     let mut out = Vec::with_capacity(crate::assets::common::safe_vec_capacity(
         count,
@@ -515,19 +517,42 @@ fn read_notifies(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<(f32, Strin
     for _ in 0..count {
         let time = r.read_f32()?;
         // UC2 licensee 1 keeps only the notify object.
-        if pkg.header.uses_int32_indices() && pkg.header.licensee_version == 1 {
-            let _notify_obj = read_object_ref(r)?;
-            out.push((time, String::new()));
-            continue;
-        }
-        let function = read_fname_text(r, pkg)?;
-        // UE2 notifies carry a NotifyObj object reference (version >= 112).
+        let object_only = pkg.header.uses_int32_indices() && pkg.header.licensee_version == 1;
+        let mut function = if object_only {
+            String::new()
+        } else {
+            read_fname_text(r, pkg)?
+        };
         if r.version >= 112 {
-            let _notify_obj = read_object_ref(r)?;
+            let reference = read_object_ref(r)?;
+            if function.is_empty() || function.eq_ignore_ascii_case("None") {
+                if let Some(name) = script_notify_name(pkg, data, reference) {
+                    function = name;
+                }
+            }
         }
         out.push((time, function));
     }
     Ok(out)
+}
+
+/// A missing or unreadable optional object must not drop the whole animation.
+fn script_notify_name(pkg: &Package, data: &[u8], reference: i32) -> Option<String> {
+    let ObjectRef::Export(index) = ObjectRef::from_raw(reference) else {
+        return None;
+    };
+    let export = pkg.exports.get(index as usize)?;
+    if !export_class_name(pkg, export).eq_ignore_ascii_case("AnimNotify_Script") {
+        return None;
+    }
+    let mut r = export_reader(pkg, export, data).ok()?;
+    skip_state_frame(&mut r, export).ok()?;
+    let props = read_property_list_ue12(&mut r, pkg).ok()?;
+    let name = props
+        .iter()
+        .find(|p| p.type_id == 6 && p.name.eq_ignore_ascii_case("NotifyName"))?;
+    let [index, _] = PkgReader::new(&name.value, pkg).read_fname_index().ok()?;
+    Some(pkg.names.get(index as usize)?.name.clone())
 }
 
 /// Mesh bone for animation track `j`. Packages that give two bones the same
@@ -637,6 +662,40 @@ fn build_sequence(
 mod tests {
     use super::*;
     use crate::ir::IrBone;
+
+    #[test]
+    fn script_notify_resolves_export_and_keeps_inline_functions() {
+        use crate::package::{build_minimal_ue1_package, EngineGeneration, NameTableEntry};
+        let mut pkg = Package::parse(&build_minimal_ue1_package()).unwrap();
+        pkg.header.generation = EngineGeneration::Ue2;
+        pkg.header.version = 128;
+        pkg.names = [
+            "None",
+            "NotifyName",
+            "PlayFootStepLeft",
+            "PlayFootStepRight",
+        ]
+        .into_iter()
+        .map(|name| NameTableEntry {
+            name: name.into(),
+            ..Default::default()
+        })
+        .collect();
+        pkg.imports[0].object_name = "AnimNotify_Script".into();
+        let data = [1, 6, 2, 0]; // NotifyName, one-byte NameProperty, left, terminator
+        pkg.exports[0].serial_size = data.len() as i64;
+        pkg.exports[0].serial_offset = 0;
+        let mut bytes = vec![2];
+        bytes.extend(0.25f32.to_le_bytes());
+        bytes.extend([0, 1]);
+        bytes.extend(0.75f32.to_le_bytes());
+        bytes.extend([3, 0]);
+        let events = read_notifies(&mut PkgReader::new(&bytes, &pkg), &pkg, &data).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0], (0.25, "PlayFootStepLeft".into()));
+        assert_eq!(events[1], (0.75, "PlayFootStepRight".into()));
+        assert_eq!(script_notify_name(&pkg, &[], 1), None);
+    }
 
     #[test]
     fn tracks_for_bones_that_share_a_name_keep_their_own_bone() {

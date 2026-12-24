@@ -177,6 +177,12 @@ pub struct TextureFileAllocator {
     used_stems: std::collections::HashSet<String>,
 }
 
+struct SlotImages<'a> {
+    files: Vec<(String, &'a IrTexture)>,
+    // Per material, in base, normal, emissive order.
+    indices: Vec<[Option<u32>; 3]>,
+}
+
 impl TextureFileAllocator {
     pub fn new() -> Self {
         Self::default()
@@ -188,6 +194,12 @@ impl TextureFileAllocator {
         if let Some(existing) = self.by_name.get(tex_name) {
             return (existing.clone(), false);
         }
+        let file_name = self.fresh_file_name(tex_name);
+        self.by_name.insert(tex_name.to_string(), file_name.clone());
+        (file_name, true)
+    }
+
+    fn fresh_file_name(&mut self, tex_name: &str) -> String {
         let base = safe_texture_file_stem(tex_name);
         let mut stem = base.clone();
         let mut suffix = 1usize;
@@ -195,9 +207,7 @@ impl TextureFileAllocator {
             stem = format!("{base}_{suffix}");
             suffix += 1;
         }
-        let file_name = format!("{stem}.png");
-        self.by_name.insert(tex_name.to_string(), file_name.clone());
-        (file_name, true)
+        format!("{stem}.png")
     }
 
     /// Collect unique `(file_name, texture)` pairs in the exact slot traversal
@@ -219,24 +229,41 @@ impl TextureFileAllocator {
         slot_normals: &'a [Option<IrTexture>],
         slot_emissive: &'a [Option<IrTexture>],
     ) -> Vec<(String, &'a IrTexture)> {
-        let mut out = Vec::new();
+        self.slot_images(slot_count, slot_textures, slot_normals, slot_emissive)
+            .files
+    }
+
+    fn slot_images<'a>(
+        &mut self,
+        slot_count: usize,
+        base: &'a [Option<IrTexture>],
+        normal: &'a [Option<IrTexture>],
+        emissive: &'a [Option<IrTexture>],
+    ) -> SlotImages<'a> {
+        let mut files: Vec<(String, &IrTexture)> = Vec::new();
+        let mut indices = Vec::with_capacity(slot_count);
+        let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
         for i in 0..slot_count {
-            for tex in [
-                slot_textures.get(i),
-                slot_normals.get(i),
-                slot_emissive.get(i),
-            ]
-            .into_iter()
-            .flatten()
-            .flatten()
-            {
-                let (file_name, is_new) = self.file_name_for(&tex.name);
-                if is_new {
-                    out.push((file_name, tex));
+            indices.push([base, normal, emissive].map(|maps| {
+                let tex = maps.get(i)?.as_ref()?;
+                // Compare only namesakes. A short name alone is not an asset ID.
+                let candidates = by_name.entry(&tex.name).or_default();
+                if let Some(&index) = candidates.iter().find(|&&j| files[j].1 == tex) {
+                    return Some(index as u32);
                 }
-            }
+                let name = self.fresh_file_name(&tex.name);
+                // Name-only lookups (animation frames) refer to the first
+                // allocation. A new batch must never overwrite a prior PNG.
+                self.by_name
+                    .entry(tex.name.clone())
+                    .or_insert_with(|| name.clone());
+                let index = files.len();
+                candidates.push(index);
+                files.push((name, tex));
+                Some(index as u32)
+            }));
         }
-        out
+        SlotImages { files, indices }
     }
 }
 
@@ -251,7 +278,7 @@ pub fn slot_texture_files<'a>(
 }
 
 /// The `(file_name, texture)` pairs an `export_closure` caller should write as
-/// PNGs into `texture_dir`, deduplicated by texture name and sanitized against
+/// PNGs into `texture_dir`, deduplicated by name and content and sanitized against
 /// path traversal and case-insensitive filename collisions.
 pub fn closure_texture_files(closure: &CharacterClosure) -> Vec<(String, &IrTexture)> {
     TextureFileAllocator::new().alloc_slot_maps(
@@ -1584,25 +1611,29 @@ impl Document {
         slot_emissive: &[Option<IrTexture>],
         texture_dir: &str,
     ) {
-        let have_textures = slot_textures
-            .iter()
-            .chain(slot_normals)
-            .chain(slot_emissive)
-            .any(Option::is_some);
-        let sampler_index = if have_textures {
+        let images = TextureFileAllocator::new().slot_images(
+            slot_materials.len(),
+            slot_textures,
+            slot_normals,
+            slot_emissive,
+        );
+        let first_texture = self.textures.len() as u32;
+        if !images.files.is_empty() {
+            let sampler = self.samplers.len() as u32;
             self.samplers.push(GltfSampler {
                 mag_filter: LINEAR,
                 min_filter: LINEAR_MIPMAP_LINEAR,
                 wrap_s: REPEAT,
                 wrap_t: REPEAT,
             });
-            Some(0u32)
-        } else {
-            None
-        };
-
-        let mut texture_by_name: HashMap<String, u32> = HashMap::new();
-        let mut tex_alloc = TextureFileAllocator::new();
+            for (file_name, _) in images.files {
+                let source = self.images.len() as u32;
+                self.images.push(GltfImage {
+                    uri: format!("{texture_dir}/{file_name}"),
+                });
+                self.textures.push(GltfTexture { sampler, source });
+            }
+        }
         for (i, material) in slot_materials.iter().enumerate() {
             let name = material
                 .as_ref()
@@ -1650,35 +1681,11 @@ impl Document {
                 ),
             };
 
-            let mut texture_ref = |tex: &IrTexture| {
-                let index = *texture_by_name.entry(tex.name.clone()).or_insert_with(|| {
-                    let (file_name, _) = tex_alloc.file_name_for(&tex.name);
-                    let image_index = self.images.len() as u32;
-                    self.images.push(GltfImage {
-                        uri: format!("{texture_dir}/{file_name}"),
-                    });
-                    let texture_index = self.textures.len() as u32;
-                    self.textures.push(GltfTexture {
-                        sampler: sampler_index.expect("sampler present when a texture resolved"),
-                        source: image_index,
-                    });
-                    texture_index
-                });
-                GltfTextureRef { index }
-            };
-            let base_color_texture = slot_textures
-                .get(i)
-                .and_then(Option::as_ref)
-                .map(&mut texture_ref);
-            let normal_texture = slot_normals
-                .get(i)
-                .and_then(Option::as_ref)
-                .map(&mut texture_ref);
-            let glow_texture = slot_emissive
-                .get(i)
-                .and_then(Option::as_ref)
-                .filter(|_| !unlit)
-                .map(&mut texture_ref);
+            let [base_color_texture, normal_texture, glow_texture] = images.indices[i].map(|idx| {
+                idx.map(|j| GltfTextureRef {
+                    index: first_texture + j,
+                })
+            });
             let (emissive_texture, emissive_factor) = if unlit {
                 let tex = base_color_texture
                     .as_ref()
@@ -1984,6 +1991,35 @@ mod tests {
         closure.materials = vec![Some(IrMaterial::new("Mat0")), None];
         closure.textures = vec![Some(one_pixel_texture("Tex0")), None];
         closure
+    }
+
+    #[test]
+    fn namesake_images_keep_distinct_pixels_and_matching_png_uris() {
+        let mut closure = two_slot_closure();
+        let white = one_pixel_texture("Wall");
+        let mut red = white.clone();
+        red.mips[0].pixels = vec![255, 0, 0, 255];
+        closure.textures = vec![Some(white.clone()), Some(red)];
+        closure.normal_textures = vec![Some(white), Some(one_pixel_texture("Wall_1"))];
+        let files = closure_texture_files(&closure);
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0].0, "Wall.png");
+        assert_eq!(files[1].0, "Wall_1.png");
+        assert_eq!(files[2].0, "Wall_1_1.png");
+        assert_eq!(files[1].1.mips[0].pixels, [255, 0, 0, 255]);
+        let doc = export_closure(&closure, "char.bin", "textures").unwrap();
+        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        for (i, (file, _)) in files.iter().enumerate() {
+            assert_eq!(json["images"][i]["uri"], format!("textures/{file}"));
+            assert_eq!(json["textures"][i]["source"], i);
+        }
+        let mats = &json["materials"];
+        assert_eq!(mats[0]["normalTexture"]["index"], 0);
+        assert_eq!(
+            mats[1]["pbrMetallicRoughness"]["baseColorTexture"]["index"],
+            1
+        );
+        assert_eq!(mats[1]["normalTexture"]["index"], 2);
     }
 
     #[test]

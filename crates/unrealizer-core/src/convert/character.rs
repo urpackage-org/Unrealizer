@@ -1456,11 +1456,11 @@ fn ue_string(pkg: &Package, value: &[u8]) -> Option<String> {
 
 /// The outermost package name of import `index`.
 fn top_package(pkg: &Package, index: u32) -> Option<String> {
-    let mut import = pkg.imports.get(index as usize)?;
-    while let ObjectRef::Import(i) = import.outer {
-        import = pkg.imports.get(i as usize)?;
-    }
-    Some(import.object_name.clone())
+    Some(
+        crate::assets::common::import_chain(pkg, index)?
+            .first()?
+            .to_string(),
+    )
 }
 
 struct SliceUe2Resolver<'a> {
@@ -2419,6 +2419,14 @@ fn attach_golem_static_meshes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn top_package_rejects_cyclic_imports() {
+        let mut pkg = Package::parse(&crate::package::build_minimal_ue1_package()).unwrap();
+        assert_eq!(top_package(&pkg, 0).as_deref(), Some("Core"));
+        pkg.imports[0].outer = ObjectRef::Import(0);
+        assert_eq!(top_package(&pkg, 0), None);
+    }
 
     #[test]
     fn uc2_closure_skips_external_xpr_keys_and_reports_the_loss() {

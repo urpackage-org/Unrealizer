@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/urpackage-org/Unrealizer/releases"><img src="https://img.shields.io/badge/release-v0.3.35-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="Release v0.3.35"></a>
+  <a href="https://github.com/urpackage-org/Unrealizer/releases"><img src="https://img.shields.io/badge/release-v0.3.36-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="Release v0.3.36"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="GPL-3.0 License"></a>
   <a href="docs/games.md"><img src="https://img.shields.io/badge/engines-UE1%20%C2%B7%20UE2%20%C2%B7%20UE3%20%C2%B7%20UE4%20%C2%B7%20UE5%20%2B%20Consoles-22120C?style=for-the-badge&amp;labelColor=090808&amp;color=FFB61C" alt="Engines UE1 UE2 UE3 UE4 UE5 + Consoles"></a>
   <a href="https://github.com/urpackage-org/Unrealizer/releases"><img src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20Linux-22120C?style=for-the-badge&amp;labelColor=090808&amp;color=969CA6" alt="Windows and Linux"></a>
@@ -40,7 +40,7 @@ Unrealizer is an open-source asset converter, 3D viewer, UT2004 character porter
 
 New here? Start with the [user guide](docs/guide/README.md) for a step-by-step walkthrough with screenshots, the [quick start](docs/quick-start.md) for a short version, or the [wiki](docs/wiki/README.md) for topic answers.
 
-**Watch & Download:** [YouTube Walkthrough (3:17)](https://youtu.be/OVXuEYosCtg) · [GitHub Releases](https://github.com/urpackage-org/Unrealizer/releases/tag/v0.3.35) · [Nexus Mods](https://www.nexusmods.com/unrealtournament2004/mods/2516) · [ModDB](https://www.moddb.com/games/unreal-tournament-2004/downloads/unrealizer-v010) · [GameBanana](https://gamebanana.com/tools/25223) · [urPackage Mod Hub](https://urpackage.net/)
+**Watch & Download:** [YouTube Walkthrough (3:17)](https://youtu.be/OVXuEYosCtg) · [GitHub Releases](https://github.com/urpackage-org/Unrealizer/releases/tag/v0.3.36) · [Nexus Mods](https://www.nexusmods.com/unrealtournament2004/mods/2516) · [ModDB](https://www.moddb.com/games/unreal-tournament-2004/downloads/unrealizer-v010) · [GameBanana](https://gamebanana.com/tools/25223) · [urPackage Mod Hub](https://urpackage.net/)
 
 ### A note on AI
 

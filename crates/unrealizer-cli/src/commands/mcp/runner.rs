@@ -46,6 +46,16 @@ impl UeGlobalOpts {
         }
     }
 
+    pub fn with_overrides(&self, args: &Value) -> Self {
+        let opts = Self::from_args(args);
+        Self {
+            ue: opts.ue.or_else(|| self.ue.clone()),
+            game: opts.game.or_else(|| self.game.clone()),
+            usmap: opts.usmap.or_else(|| self.usmap.clone()),
+            aes_key: opts.aes_key.or_else(|| self.aes_key.clone()),
+        }
+    }
+
     pub fn push_cli_args(&self, out: &mut Vec<String>) {
         if let Some(ue) = &self.ue {
             out.push(format!("--ue={ue}"));
@@ -108,6 +118,8 @@ pub fn resolve_output_path(
     }
 
     if candidate
+        .strip_prefix(&cfg.output_dir)
+        .unwrap_or(&candidate)
         .components()
         .any(|c| matches!(c, Component::ParentDir))
     {
@@ -171,8 +183,45 @@ pub fn resolve_output_path(
     Ok(candidate)
 }
 
+// Staging changes the base directory used by the map and recipe readers.
+fn resolve_inline_paths(value: &mut Value, cwd: &Path) {
+    let resolve = |value: &mut Value| {
+        if let Value::String(s) = value {
+            let path = Path::new(s);
+            if path.is_relative() && unrealizer_core::recipe_file::split_game_path(path).is_none() {
+                let full = cwd.join(path);
+                if full.is_file() {
+                    *s = full.display().to_string();
+                }
+            }
+        }
+    };
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                match (key.as_str(), child) {
+                    ("package", v) => resolve(v),
+                    ("skins", Value::Array(skins)) => skins.iter_mut().for_each(resolve),
+                    (_, v) => resolve_inline_paths(v, cwd),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|v| resolve_inline_paths(v, cwd)),
+        _ => {}
+    }
+}
+
 /// Write inline JSON (`recipe_json` or `project_json`) into `<output_dir>/_mcp_tmp/`.
 pub fn write_temp_json(cfg: &McpConfig, prefix: &str, value: &Value) -> anyhow::Result<PathBuf> {
+    let mut resolved;
+    let value = match prefix {
+        "map-project" | "mix-recipe" | "print-recipe" | "check-recipe" => {
+            resolved = value.clone();
+            resolve_inline_paths(&mut resolved, &std::env::current_dir()?);
+            &resolved
+        }
+        _ => value,
+    };
     let dir = cfg.output_dir.join("_mcp_tmp");
     std::fs::create_dir_all(&dir)?;
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -312,6 +361,27 @@ pub fn run_unrealizer(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn inline_projects_and_recipes_use_existing_local_files() {
+        let dir = std::env::temp_dir().join(format!("mcp-inline-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("Props.usx"), b"mesh").unwrap();
+        std::fs::write(dir.join("Skin.utx"), b"texture").unwrap();
+        let mut data = json!({
+            "items": [{"package":"Props.usx"}],
+            "sources": {"body":{"package":"Props.usx", "skins":["Skin.utx","missing.utx","ut2004:Skin.utx"]}}
+        });
+        resolve_inline_paths(&mut data, &dir);
+        assert_eq!(data["items"][0]["package"], json!(dir.join("Props.usx")));
+        let body = &data["sources"]["body"];
+        assert_eq!(body["package"], json!(dir.join("Props.usx")));
+        assert_eq!(
+            body["skins"],
+            json!([dir.join("Skin.utx"), "missing.utx", "ut2004:Skin.utx"])
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn stdout_limit_accepts_exact_fit_and_rejects_one_extra_byte() {

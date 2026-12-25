@@ -21,6 +21,15 @@ const FALLBACK_PROTOCOL_VERSION: &str = "2024-11-05";
 
 #[derive(Args, Debug, Clone)]
 pub struct McpArgs {
+    #[arg(from_global)]
+    ue_version: Option<String>,
+    #[arg(from_global)]
+    game: Option<PathBuf>,
+    #[arg(from_global)]
+    usmap: Option<PathBuf>,
+    #[arg(from_global)]
+    aes_key: Option<String>,
+
     #[command(subcommand)]
     pub action: Option<McpAction>,
 
@@ -50,6 +59,7 @@ pub enum McpAction {
 
 #[derive(Debug, Clone)]
 pub struct McpConfig {
+    ue: runner::UeGlobalOpts,
     pub output_dir: PathBuf,
     pub allow_write_anywhere: bool,
     pub allow_install: bool,
@@ -68,7 +78,13 @@ impl From<&McpArgs> for McpConfig {
             })
             .unwrap_or_else(|| std::env::temp_dir().join("unrealizer-mcp"));
         Self {
-            output_dir,
+            output_dir: std::path::absolute(&output_dir).unwrap_or(output_dir),
+            ue: runner::UeGlobalOpts {
+                ue: args.ue_version.clone(),
+                game: args.game.as_ref().map(|p| p.display().to_string()),
+                usmap: args.usmap.as_ref().map(|p| p.display().to_string()),
+                aes_key: args.aes_key.clone(),
+            },
             allow_write_anywhere: args.allow_write_anywhere,
             allow_install: args.allow_install,
             timeout: Duration::from_secs(args.timeout.clamp(1, 86_400)),
@@ -309,11 +325,72 @@ mod tests {
 
     fn test_cfg(dir: PathBuf) -> McpConfig {
         McpConfig {
+            ue: Default::default(),
             output_dir: dir,
             allow_write_anywhere: false,
             allow_install: false,
             timeout: Duration::from_secs(30),
         }
+    }
+
+    #[test]
+    fn startup_options_reach_children_and_allow_overrides() {
+        use clap::Parser;
+        let cli = crate::Cli::try_parse_from([
+            "unrealizer",
+            "--game",
+            "Game",
+            "--ue",
+            "5.1",
+            "mcp",
+            "--usmap",
+            "base.usmap",
+        ])
+        .unwrap();
+        let Some(crate::Command::Mcp(args)) = cli.command else {
+            panic!()
+        };
+        let cfg = McpConfig::from(&args);
+        let flags = |args| {
+            let mut cmd = Vec::new();
+            cfg.ue.with_overrides(&args).push_cli_args(&mut cmd);
+            cmd
+        };
+        assert_eq!(
+            flags(json!({})),
+            ["--ue=5.1", "--game=Game", "--usmap=base.usmap"]
+        );
+        assert_eq!(
+            flags(json!({"game":"Other", "ue":"4.27"})),
+            ["--ue=4.27", "--game=Other", "--usmap=base.usmap"]
+        );
+    }
+
+    #[test]
+    fn relative_viewer_output_uses_server_directory() {
+        use clap::Parser;
+        let cli =
+            crate::Cli::try_parse_from(["unrealizer", "mcp", "--output-dir", "./mcp-out"]).unwrap();
+        let Some(crate::Command::Mcp(args)) = cli.command else {
+            panic!()
+        };
+        assert_eq!(
+            McpConfig::from(&args).output_dir,
+            std::env::current_dir().unwrap().join("mcp-out")
+        );
+    }
+
+    #[test]
+    fn configured_parent_is_allowed_but_requested_parent_is_blocked() {
+        let dir = std::env::temp_dir().join(format!("mcp-parent-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        let cfg = test_cfg(dir.join("work/../results"));
+        assert_eq!(
+            runner::resolve_output_path(&cfg, None, "maps/DM-Test").unwrap(),
+            cfg.output_dir.join("maps/DM-Test")
+        );
+        assert!(runner::resolve_output_path(&cfg, Some("../outside"), "").is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

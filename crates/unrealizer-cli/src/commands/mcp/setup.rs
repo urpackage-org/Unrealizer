@@ -259,6 +259,9 @@ pub fn install_mcp_entry(
     server_args: &[String],
 ) -> anyhow::Result<Option<PathBuf>> {
     let existed = config_path.exists();
+    if !existed && std::fs::symlink_metadata(config_path).is_ok() {
+        bail!("cannot resolve config link {}", config_path.display());
+    }
     let target_path = if existed {
         std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf())
     } else {
@@ -304,7 +307,17 @@ pub fn install_mcp_entry(
     let servers_obj = servers_val
         .as_object_mut()
         .with_context(|| format!("`{section_key}` in config must be a JSON object"))?;
-    servers_obj.insert("unrealizer".to_string(), entry);
+    if let Some(Value::Object(existing)) = servers_obj.get_mut("unrealizer") {
+        for (key, value) in entry.as_object().context("invalid server entry")? {
+            // Jan and opencode supply defaults for new servers.
+            if !matches!(key.as_str(), "env" | "active" | "enabled") || !existing.contains_key(key)
+            {
+                existing.insert(key.clone(), value.clone());
+            }
+        }
+    } else {
+        servers_obj.insert("unrealizer".to_string(), entry);
+    }
 
     let backup = if existed {
         let bak_name = format!(
@@ -380,6 +393,39 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn install_preserves_custom_server_settings() {
+        let dir = TempDir::new("custom");
+        for client in [AiClient::Cursor, AiClient::Jan] {
+            let cfg = dir.0.join("mcp.json");
+            std::fs::write(
+                &cfg,
+                r#"{"mcpServers":{"unrealizer":{"command":"old","env":{"LANG":"C"},"timeout":60,"active":false}}}"#,
+            )
+            .unwrap();
+            install_mcp_entry(&cfg, client, "new", &["mcp".into()]).unwrap();
+            let data: Value = serde_json::from_slice(&std::fs::read(cfg).unwrap()).unwrap();
+            let entry = &data["mcpServers"]["unrealizer"];
+            assert_eq!(entry["command"], "new");
+            assert_eq!(entry["args"], json!(["mcp"]));
+            assert_eq!(entry["env"]["LANG"], "C");
+            assert_eq!(entry["timeout"], 60);
+            assert_eq!(entry["active"], false);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_refuses_dangling_config_link() {
+        let dir = TempDir::new("dangling");
+        let cfg = dir.0.join("mcp.json");
+        let target = dir.0.join("missing.json");
+        std::os::unix::fs::symlink(&target, &cfg).unwrap();
+        assert!(install_mcp_entry(&cfg, AiClient::Cursor, "unrealizer", &[]).is_err());
+        assert_eq!(std::fs::read_link(cfg).unwrap(), target);
+        assert!(!target.exists());
     }
 
     #[test]

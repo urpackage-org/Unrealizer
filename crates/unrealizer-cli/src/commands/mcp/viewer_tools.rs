@@ -14,7 +14,8 @@ use unrealizer_viewer::bridge::{self, BridgeCommand, BridgeInfo};
 
 use super::runner::{next_seq, resolve_output_path};
 use super::tools::{
-    err_text, ok_text, req_str, ro_annotations, tool_def, write_annotations, ToolDispatchError,
+    err_text, fresh_dir, ok_text, req_str, ro_annotations, tool_def, write_annotations,
+    ToolDispatchError,
 };
 use super::McpConfig;
 
@@ -62,7 +63,7 @@ pub fn list_viewer_tools() -> Vec<Value> {
                 "orbit_deg": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Relative yaw/pitch delta `[dyaw_deg, dpitch_deg]`." }
             }),
             &[],
-            write_annotations(true),
+            write_annotations(false),
         ),
         tool_def(
             "unrealizer_viewer_view",
@@ -163,19 +164,35 @@ pub fn call_viewer_tool(
 }
 
 pub fn read_viewer_state_json() -> String {
-    match bridge::probe_live(None)
-        .and_then(|info| bridge::send_command(&info, BridgeCommand::Status, Duration::from_secs(5)).ok())
-        .filter(|resp| resp.ok)
-        .and_then(|resp| resp.data)
-    {
-        Some(data) => serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string()),
-        None => serde_json::to_string_pretty(&json!({
+    let state = match bridge::probe_live(None) {
+        Some(info) => live_state(bridge::send_command(
+            &info,
+            BridgeCommand::Status,
+            Duration::from_secs(5),
+        )),
+        None => json!({
             "running": false,
             "bridge_file": bridge::default_bridge_file().map(|p| p.display().to_string()),
             "hint": "Launch unrealizer-viewer or call unrealizer_viewer_open to start the live 3D viewer."
-        }))
-        .unwrap_or_else(|_| r#"{"running":false}"#.to_string()),
-    }
+        }),
+    };
+    serde_json::to_string_pretty(&state).unwrap_or_else(|_| state.to_string())
+}
+
+fn live_state(status: anyhow::Result<bridge::BridgeResponse>) -> Value {
+    let error = match status {
+        Ok(resp) if resp.ok => {
+            if let Some(data) = resp.data.filter(|v| !v.is_null()) {
+                return data;
+            }
+            "viewer returned no status data".into()
+        }
+        Ok(resp) => resp
+            .error
+            .unwrap_or_else(|| "viewer rejected status request".into()),
+        Err(e) => format!("{e:#}"),
+    };
+    json!({ "running": true, "error": error })
 }
 
 fn handle_status() -> Value {
@@ -192,14 +209,23 @@ fn handle_status() -> Value {
     send_and_format(&info, BridgeCommand::Status, Duration::from_secs(5))
 }
 
+fn viewer_path(path: &str) -> Result<String, ToolDispatchError> {
+    std::path::absolute(path)
+        .map(|p| p.display().to_string())
+        .map_err(|e| ToolDispatchError::InvalidParams(format!("cannot resolve `{path}`: {e}")))
+}
+
 fn handle_open(args: &Value, cfg: &McpConfig) -> Result<Value, ToolDispatchError> {
-    let path = req_str(args, "path")?.to_string();
+    let path = viewer_path(req_str(args, "path")?)?;
     let launch = strict_opt_bool(args, "launch")?.unwrap_or(true);
     let object = strict_opt_str(args, "object")?;
     let class = strict_opt_str(args, "class")?;
     let archive_entry = strict_opt_str(args, "archive_entry")?;
     let ue = strict_opt_str(args, "ue")?;
-    let usmap = strict_opt_str(args, "usmap")?;
+    let usmap = strict_opt_str(args, "usmap")?
+        .as_deref()
+        .map(viewer_path)
+        .transpose()?;
     let aes_key = strict_opt_str(args, "aes_key")?;
 
     let info = match ensure_live_viewer(launch) {
@@ -274,7 +300,10 @@ fn handle_view(args: &Value, cfg: &McpConfig) -> Result<Value, ToolDispatchError
 
 fn handle_set_material(args: &Value, cfg: &McpConfig) -> Result<Value, ToolDispatchError> {
     let slot = strict_req_usize(args, "slot")?;
-    let path = strict_opt_str(args, "path")?;
+    let path = strict_opt_str(args, "path")?
+        .as_deref()
+        .map(viewer_path)
+        .transpose()?;
     let object = strict_opt_str(args, "object")?;
     let class = strict_opt_str(args, "class")?;
     let archive_entry = strict_opt_str(args, "archive_entry")?;
@@ -426,22 +455,7 @@ fn handle_screenshot(args: &Value, cfg: &McpConfig) -> Result<Value, ToolDispatc
                 )));
             }
         }
-        let mut file = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(!overwrite)
-            .create(overwrite)
-            .truncate(overwrite)
-            .open(&dest)
-        {
-            Ok(f) => f,
-            Err(e) => {
-                return Ok(err_text(format!(
-                    "failed opening screenshot file {} (pass `overwrite: true` if replacing an existing PNG): {e}",
-                    dest.display()
-                )));
-            }
-        };
-        if let Err(e) = file.write_all(&bytes) {
+        if let Err(e) = save_screenshot(&dest, overwrite, &bytes) {
             return Ok(err_text(format!(
                 "failed saving screenshot to {}: {e}",
                 dest.display()
@@ -467,12 +481,26 @@ fn handle_screenshot(args: &Value, cfg: &McpConfig) -> Result<Value, ToolDispatc
     }))
 }
 
+fn save_screenshot(dest: &std::path::Path, overwrite: bool, bytes: &[u8]) -> std::io::Result<()> {
+    if overwrite {
+        return unrealizer_core::files::write_atomic(dest, bytes);
+    }
+    let mut file = std::fs::File::create_new(dest)?;
+    if let Err(e) = file.write_all(bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(dest);
+        return Err(e);
+    }
+    Ok(())
+}
+
 fn handle_export(args: &Value, cfg: &McpConfig) -> Result<Value, ToolDispatchError> {
     let output = strict_opt_str(args, "output")?;
     let name = strict_opt_str(args, "name")?;
     let overwrite = strict_opt_bool(args, "overwrite")?.unwrap_or(false);
-    let default_dir = format!("viewer-export-{}", next_seq());
-    let out_dir = match resolve_output_path(cfg, output.as_deref(), &default_dir) {
+    let out_dir = match fresh_dir(cfg, output.as_deref(), next_seq(), |n| {
+        format!("viewer-export-{n}")
+    }) {
         Ok(p) => p,
         Err(e) => return Ok(err_text(format!("{e:#}"))),
     };
@@ -623,7 +651,7 @@ fn strict_opt_str(args: &Value, key: &str) -> Result<Option<String>, ToolDispatc
     Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
 }
 
-fn strict_opt_bool(args: &Value, key: &str) -> Result<Option<bool>, ToolDispatchError> {
+pub(super) fn strict_opt_bool(args: &Value, key: &str) -> Result<Option<bool>, ToolDispatchError> {
     let Some(val) = args.get(key) else {
         return Ok(None);
     };
@@ -748,4 +776,59 @@ fn opt_f32_vec(
         out.push(f);
     }
     Ok(Some(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screenshot_replaces_only_the_requested_file() {
+        let dir = std::env::temp_dir().join(format!("mcp-shot-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let dest = dir.join("live.png");
+        let previous = dir.join("previous.png");
+        save_screenshot(&dest, false, b"old").unwrap();
+        std::fs::hard_link(&dest, &previous).unwrap();
+        assert!(save_screenshot(&dest, false, b"new").is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+        save_screenshot(&dest, true, b"new").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        assert_eq!(std::fs::read(previous).unwrap(), b"old");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn viewer_files_are_relative_to_server() {
+        let cwd = std::env::current_dir().unwrap();
+        for path in ["Hero.gltf", "game.usmap", "material.png"] {
+            assert_eq!(PathBuf::from(viewer_path(path).unwrap()), cwd.join(path));
+        }
+    }
+
+    #[test]
+    fn failed_status_does_not_hide_live_viewer() {
+        for status in [
+            Err(anyhow::anyhow!("timeout")),
+            Ok(bridge::BridgeResponse::err("busy")),
+            Ok(bridge::BridgeResponse {
+                ok: true,
+                error: None,
+                data: None,
+            }),
+        ] {
+            let state = live_state(status);
+            assert_eq!(state["running"], true);
+            assert!(state["error"].is_string());
+        }
+    }
+
+    #[test]
+    fn relative_camera_orbit_is_not_idempotent() {
+        let camera = list_viewer_tools()
+            .into_iter()
+            .find(|t| t["name"] == "unrealizer_viewer_camera")
+            .unwrap();
+        assert_eq!(camera["annotations"]["idempotentHint"], false);
+    }
 }

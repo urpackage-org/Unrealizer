@@ -250,8 +250,7 @@ pub fn load_ue3_closure(
         .iter()
         .map(|&mat_ref| {
             let normal = ue3::material::normal_texture(pkg, data, mat_ref)?;
-            let name = object_name(pkg, ObjectRef::from_raw(normal));
-            pkg.texture_by_name(&name, data).ok()?.to_gltf_normal()
+            ue3_normal_map(pkg, data, normal)
         })
         .collect();
 
@@ -394,6 +393,17 @@ fn inherit_body_placement(
     if let Some(body) = body {
         mesh.legacy_placement = body.legacy_placement;
     }
+}
+
+fn ue3_normal_map(pkg: &Package, data: &[u8], normal: i32) -> Option<IrTexture> {
+    let reference = ObjectRef::from_raw(normal);
+    if let ObjectRef::Export(index) = reference {
+        if let Ok(texture) = crate::assets::read_texture(data, pkg, index as usize) {
+            return texture.to_gltf_normal();
+        }
+    }
+    let name = object_name(pkg, reference);
+    pkg.texture_by_name(&name, data).ok()?.to_gltf_normal()
 }
 
 fn label_ref(tex: &Option<IrTexture>) -> Option<&String> {
@@ -1035,51 +1045,48 @@ fn finish_ue1_skins(
     // Player models keep their textures in the class defaults
     // (`MultiSkins`/`Skin` of the class whose `Mesh` is this mesh), pointing
     // into skin packages that are loaded from the search dirs.
-    let mut loaded = Vec::new();
     let skins = class_skins(pkg, data, export_index);
     if let Some(skins) = &skins {
-        let mut wanted = Vec::new();
+        let mut imported_skin = false;
         for slot in &mut closure.character.mesh.materials {
             let skin = usize::try_from(slot.skin_index)
                 .ok()
                 .and_then(|i| skins.multi.get(i).copied().flatten())
-                .or(skins.skin);
+                .or_else(|| {
+                    // A mesh's own texture stays, unless it is one that cannot
+                    // be drawn here (fire, water): `Skin` stands in for it.
+                    skins.skin.filter(|_| {
+                        slot.skin_index == 0
+                            || slot.texture_ref == 0
+                            || is_procedural_texture(pkg, slot.texture_ref)
+                    })
+                });
             if let Some(r) = skin {
                 slot.texture_ref = r.to_raw();
-                if let ObjectRef::Import(i) = r {
-                    if let Some(top) = top_package(pkg, i) {
-                        wanted.push(top);
-                    }
-                }
+                imported_skin |= matches!(r, ObjectRef::Import(_));
             }
         }
-        if !wanted.is_empty() {
+        if imported_skin {
             closure
                 .report
                 .preserve(format!("skins from the {} class defaults", skins.class));
         }
-        let mut search = crate::convert::map::PackageSearch::new(search_dirs.to_vec());
-        wanted.sort();
-        wanted.dedup();
-        loaded.extend(wanted.iter().filter_map(|name| search.take(name)));
-    } else {
-        // The mesh's own texture list can point into another package
-        // (a shared skin in the game's script package).
-        let mut wanted: Vec<String> = closure
-            .character
-            .mesh
-            .materials
-            .iter()
-            .filter_map(|slot| match ObjectRef::from_raw(slot.texture_ref) {
-                ObjectRef::Import(i) => top_package(pkg, i),
-                _ => None,
-            })
-            .collect();
-        wanted.sort();
-        wanted.dedup();
-        let mut search = crate::convert::map::PackageSearch::new(search_dirs.to_vec());
-        loaded.extend(wanted.iter().filter_map(|name| search.take(name)));
     }
+    // Class overrides and untouched mesh slots can import different packages.
+    let mut wanted: Vec<_> = closure
+        .character
+        .mesh
+        .materials
+        .iter()
+        .filter_map(|slot| match ObjectRef::from_raw(slot.texture_ref) {
+            ObjectRef::Import(i) => top_package(pkg, i),
+            _ => None,
+        })
+        .collect();
+    wanted.sort();
+    wanted.dedup();
+    let mut search = crate::convert::map::PackageSearch::new(search_dirs.to_vec());
+    let loaded: Vec<_> = wanted.iter().filter_map(|name| search.take(name)).collect();
     let mut packages: Vec<(&Package, &[u8])> = extra_packages.to_vec();
     packages.extend(loaded.iter().map(|l| (&l.0, l.1.as_slice())));
     resolve_slot_textures(closure, pkg, data, &packages);
@@ -1116,6 +1123,31 @@ fn finish_ue1_skins(
     if closure.textures.iter().any(Option::is_none) {
         apply_mesh_skins_package(closure, search_dirs);
     }
+}
+
+/// Whether `texture_ref` is a texture the engine generates at run time
+/// (`FireTexture`, `WetTexture`, ...).
+fn is_procedural_texture(pkg: &Package, texture_ref: i32) -> bool {
+    let class = match ObjectRef::from_raw(texture_ref) {
+        ObjectRef::Export(i) => match pkg.exports.get(i as usize) {
+            Some(e) => export_class_name(pkg, e),
+            None => return false,
+        },
+        ObjectRef::Import(i) => match pkg.imports.get(i as usize) {
+            Some(i) => i.class_name.clone(),
+            None => return false,
+        },
+        ObjectRef::Null => return false,
+    };
+    [
+        "FireTexture",
+        "IceTexture",
+        "WaveTexture",
+        "WetTexture",
+        "FluidTexture",
+    ]
+    .iter()
+    .any(|c| class.eq_ignore_ascii_case(c))
 }
 
 /// Fill unresolved slots from the script of the class that imports this
@@ -1236,7 +1268,8 @@ fn apply_default_skin(
         let Ok(texture) = crate::assets::read_texture(skin_data, skin_pkg, index) else {
             continue;
         };
-        assign_slot_texture(closure, i, i + 1, texture, flags);
+        let line = closure.manifest.entries.len() + i - closure.textures.len();
+        assign_slot_texture(closure, i, line, texture, flags);
         resolved += 1;
     }
     if resolved > 0 {
@@ -1547,7 +1580,8 @@ fn resolve_slot_textures(
     closure.reflections = vec![None; slot_count];
 
     for (i, slot) in closure.character.mesh.materials.iter().enumerate() {
-        let mut tex_name = object_name(pkg, ObjectRef::from_raw(slot.texture_ref));
+        let reference = ObjectRef::from_raw(slot.texture_ref);
+        let mut tex_name = object_name(pkg, reference);
         let mut ue2_material = None;
         let mut resolved = None;
         if is_ue2 && slot.texture_ref != 0 {
@@ -1556,7 +1590,7 @@ fn resolve_slot_textures(
                 data,
                 extra: skin_packages,
             };
-            let target = resolver.resolve_ref(None, ObjectRef::from_raw(slot.texture_ref));
+            let target = resolver.resolve_ref(None, reference);
             if let Some((owner, idx)) = target {
                 if let Some(res) = ue2::material::resolve_ue2_material(
                     owner.as_deref(),
@@ -1573,6 +1607,15 @@ fn resolve_slot_textures(
                         ue2_material = Some(res.material);
                     }
                 }
+            }
+        } else if let ObjectRef::Export(index) = reference {
+            let index = index as usize;
+            if pkg
+                .exports
+                .get(index)
+                .is_some_and(|e| export_class_name(pkg, e).eq_ignore_ascii_case("Texture"))
+            {
+                resolved = crate::assets::read_texture(data, pkg, index).ok();
             }
         }
         if resolved.is_none() {
@@ -2200,6 +2243,24 @@ fn resolve_golem_slots(
     }
 }
 
+fn golem_attachment_material(
+    material: Option<&IrMaterial>,
+    texture: &IrTexture,
+    mesh_name: &str,
+    slot: usize,
+) -> IrMaterial {
+    material.cloned().unwrap_or_else(|| {
+        translate_legacy_to_pbr(
+            &format!("attach_{slot}_{mesh_name}"),
+            Some(texture.clone()),
+            None,
+            None,
+            0,
+            false,
+        )
+    })
+}
+
 /// Resolve Unreal II `AttachStaticMesh` parts (`.usx` `StaticMesh` objects) onto
 /// their target skeleton bones. Replace dummy `<=3`-vertex placeholder rigs cleanly
 /// once at least one static-mesh part attaches successfully.
@@ -2334,13 +2395,12 @@ fn attach_golem_static_meshes(
             let tex = sm.textures.get(si).and_then(|t| t.clone());
             if let Some(t) = tex {
                 let new_slot = closure.textures.len();
-                let mat_name = sm
-                    .materials
-                    .get(si)
-                    .and_then(|m| m.as_ref())
-                    .map(|m| m.name.clone())
-                    .unwrap_or_else(|| format!("attach_{new_slot}_{mesh_name}"));
-                let mat = translate_legacy_to_pbr(&mat_name, Some(t.clone()), None, None, 0, false);
+                let mat = golem_attachment_material(
+                    sm.materials.get(si).and_then(Option::as_ref),
+                    &t,
+                    mesh_name,
+                    new_slot,
+                );
                 closure.textures.push(Some(t));
                 closure.materials.push(Some(mat));
                 closure.character.mesh.materials.push(IrMeshMaterial {
@@ -2419,6 +2479,197 @@ fn attach_golem_static_meshes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn character_with_slots(refs: &[i32]) -> CharacterClosure {
+        let mut character = IrCharacter::new("Player");
+        for (i, &texture_ref) in refs.iter().enumerate() {
+            character.mesh.materials.push(crate::ir::IrMeshMaterial {
+                texture_ref,
+                skin_index: i as i32,
+                poly_flags: 0,
+            });
+        }
+        CharacterClosure::new(
+            CharacterSource::Ue1Package {
+                path: "Player.u".into(),
+                package_name: "Player".into(),
+                object_name: None,
+            },
+            character,
+        )
+    }
+
+    fn p8_package(name: &str, pixel: u8) -> Vec<u8> {
+        let mut data =
+            crate::package::fixtures::minimal_compact_package(69, false, "Texture", name);
+        // Replace the empty export's size and append its offset and one P8 mip.
+        *data.last_mut().unwrap() = 18;
+        let mut offset = crate::binary::BinaryWriter::new();
+        crate::package::compact_index::write_compact_index(&mut offset, data.len() as i32 + 2);
+        data.extend(offset.into_bytes());
+        data.extend([0, 1, 0, 0, 0, 0, 1, pixel]);
+        data.extend(1_i32.to_le_bytes().repeat(2));
+        data.extend([0, 0]);
+        data
+    }
+
+    #[test]
+    fn ue1_skin_uses_the_referenced_local_export() {
+        let mut data = p8_package("Wall", 16);
+        let mut pkg = Package::parse(&data).unwrap();
+        let mut second = pkg.exports[0].clone();
+        second.serial_offset = data.len() as i64;
+        data.extend_from_within(pkg.exports[0].serial_offset as usize..);
+        data[second.serial_offset as usize + 7] = 32;
+        pkg.exports.push(second);
+        let mut closure = character_with_slots(&[1, 2]);
+        resolve_slot_textures(&mut closure, &pkg, &data, &[]);
+        assert_eq!(closure.textures.len(), 2);
+        for (texture, pixel) in closure.textures.iter().zip([16, 32]) {
+            assert_eq!(texture.as_ref().unwrap().base().unwrap().pixels[0], pixel);
+        }
+    }
+
+    #[test]
+    fn default_skin_keeps_the_animation_manifest_entry() {
+        let data = p8_package("Blue1", 64);
+        let pkg = Package::parse(&data).unwrap();
+        let mut closure = character_with_slots(&[0]);
+        for class in ["SkeletalMesh", "MeshAnimation"] {
+            closure.manifest.entries.push(ClosureManifestEntry {
+                source_name: class.into(),
+                source_class: class.into(),
+                required: true,
+                target_name: None,
+                status: "resolved".into(),
+            });
+        }
+        resolve_slot_textures(&mut closure, &pkg, &data, &[]);
+        apply_default_skin(&mut closure, &pkg, &data, "Blue", "Player");
+        assert_eq!(closure.manifest.entries[1].source_name, "MeshAnimation");
+        assert_eq!(closure.manifest.entries[2].source_name, "Blue1");
+        assert_eq!(closure.manifest.entries[2].status, "resolved");
+    }
+
+    fn player_with_class_skin(property: &str) -> (Package, Vec<u8>) {
+        let mut data = p8_package("Body", 16);
+        let mut pkg = Package::parse(&data).unwrap();
+        for name in ["Mesh", property] {
+            pkg.names.push(crate::package::NameTableEntry {
+                name: name.into(),
+                ..Default::default()
+            });
+        }
+        let mut mesh = pkg.exports[0].clone();
+        mesh.object_name = "Player".into();
+        pkg.exports.push(mesh.clone());
+        let mut class = mesh;
+        class.class = ObjectRef::Null;
+        class.object_name = "PlayerClass".into();
+        class.serial_offset = data.len() as i64;
+        data.extend([0; 20]); // flags and GUID
+        data.extend([1, 0x81]); // one dependency
+        data.extend([0; 11]); // deep, CRC, imports, within, config name
+        data.extend([5, 5, 2, 6, 5, 1, 0]); // Mesh, Skin or MultiSkins[0], None
+        class.serial_size = data.len() as i64 - class.serial_offset;
+        pkg.exports.push(class);
+        (pkg, data)
+    }
+
+    #[test]
+    fn class_skin_preserves_occupied_secondary_slots() {
+        let (pkg, data) = player_with_class_skin("Skin");
+        let mut closure = character_with_slots(&[0, -1, 0]);
+        finish_ue1_skins(&mut closure, &pkg, &data, 1, &[], &[]);
+        let refs: Vec<_> = closure
+            .character
+            .mesh
+            .materials
+            .iter()
+            .map(|m| m.texture_ref)
+            .collect();
+        assert_eq!(refs, [1, -1, 1]);
+    }
+
+    #[test]
+    fn class_skin_stands_in_for_a_procedural_texture() {
+        let (mut pkg, data) = player_with_class_skin("Skin");
+        let mut import = pkg.imports[0].clone();
+        import.object_name = "Shield".into();
+        import.class_name = "FireTexture".into();
+        pkg.imports.push(import);
+        let shield = -(pkg.imports.len() as i32);
+        let mut closure = character_with_slots(&[0, shield]);
+        finish_ue1_skins(&mut closure, &pkg, &data, 1, &[], &[]);
+        assert_eq!(closure.character.mesh.materials[1].texture_ref, 1);
+    }
+
+    #[test]
+    fn class_skins_still_load_mesh_imports() {
+        let (mut pkg, data) = player_with_class_skin("MultiSkins");
+        for (name, outer) in [("Shared", ObjectRef::Null), ("Boots", ObjectRef::Import(1))] {
+            let mut import = pkg.imports[0].clone();
+            import.object_name = name.into();
+            import.outer = outer;
+            pkg.imports.push(import);
+        }
+        let id = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("class-skins-{}-{id}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("Shared.utx"), p8_package("Boots", 32)).unwrap();
+        let mut closure = character_with_slots(&[0, -3]);
+        finish_ue1_skins(
+            &mut closure,
+            &pkg,
+            &data,
+            1,
+            &[],
+            std::slice::from_ref(&root),
+        );
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(closure.textures[0].as_ref().unwrap().name, "Body");
+        assert_eq!(closure.textures[1].as_ref().unwrap().name, "Boots");
+    }
+
+    #[test]
+    fn ue3_normal_uses_the_referenced_export() {
+        let fixture = crate::package::fixtures::minimal_ue3_package(512, "Texture2D", "Panel_N");
+        let mut pkg = Package::parse(&fixture).unwrap();
+        for name in ["Format", "ByteProperty"] {
+            pkg.names.push(crate::package::NameTableEntry {
+                name: name.into(),
+                ..Default::default()
+            });
+        }
+        let mut data = Vec::new();
+        pkg.exports.push(pkg.exports[0].clone());
+        for (export, red) in pkg.exports.iter_mut().zip([16, 32]) {
+            export.serial_offset = data.len() as i64;
+            data.extend([0, 5, 0, 6, 0, 1, 0].into_iter().flat_map(i32::to_le_bytes));
+            data.push(2); // BGRA8
+            data.extend([0; 24]); // None and empty source art
+            data.extend([1, 0, 4, 4, -1].into_iter().flat_map(i32::to_le_bytes));
+            data.extend([255, 128, red, 255]);
+            data.extend(1_i32.to_le_bytes().repeat(2));
+            export.serial_size = data.len() as i64 - export.serial_offset;
+        }
+        let normal = ue3_normal_map(&pkg, &data, 2).unwrap();
+        assert_eq!(normal.base().unwrap().pixels, [32, 127, 255, 255]);
+    }
+
+    #[test]
+    fn golem_attachment_keeps_resolved_material_settings() {
+        use crate::ir::material::BlendMode;
+        let mut material = IrMaterial::new("FinalBlend");
+        material.blend_mode = BlendMode::Masked;
+        material.two_sided = true;
+        material.alpha_cutoff = 64.0 / 255.0;
+        let attached =
+            golem_attachment_material(Some(&material), &IrTexture::new("Part"), "Gun", 0);
+        assert_eq!(attached.blend_mode, BlendMode::Masked);
+        assert!(attached.two_sided);
+        assert_eq!(attached.alpha_cutoff, material.alpha_cutoff);
+    }
 
     #[test]
     fn top_package_rejects_cyclic_imports() {

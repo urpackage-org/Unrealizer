@@ -283,7 +283,7 @@ pub fn inpaint_weights(
         let w: Weights = solved[u].iter().map(|(&b, &v)| (b, v as f32)).collect();
         let w = finish(w, max_inf);
         result[i] = if w.is_empty() {
-            fallback.get(i).cloned().unwrap_or_default()
+            finish(fallback.get(i).cloned().unwrap_or_default(), max_inf)
         } else {
             w
         };
@@ -398,6 +398,17 @@ pub fn transfer_mesh_weights(
             ),
         });
     }
+    if !source
+        .vertices
+        .iter()
+        .flat_map(|v| &v.influences)
+        .any(|i| i.weight.is_finite() && i.weight > 0.0)
+    {
+        return Err(ParseError::InvalidData {
+            offset: 0,
+            message: format!("{}: source mesh has no weights", source.name),
+        });
+    }
     let src = Welded::from_mesh(source);
     let tgt = Welded::from_mesh(target);
     let src_weights: Vec<Weights> = src
@@ -423,6 +434,17 @@ pub fn transfer_mesh_weights(
         },
         opts,
     )?;
+    let missing = weights.iter().filter(|w| w.is_empty()).count();
+    if missing > 0 {
+        return Err(ParseError::InvalidData {
+            offset: 0,
+            message: format!(
+                "{}: no weights for {missing} of {} target points",
+                target.name,
+                weights.len()
+            ),
+        });
+    }
     for (wedge, v) in target.vertices.iter_mut().enumerate() {
         v.influences = weights[tgt.wedge_to_point[wedge]]
             .iter()
@@ -918,6 +940,41 @@ mod tests {
         let welded = Welded::from_mesh(&mesh);
         assert_eq!(welded.wedge_to_point, [0, 0, 1]);
         assert_eq!(welded.first_wedge, [0, 2]);
+    }
+
+    #[test]
+    fn empty_solve_caps_and_normalises_fallback_weights() {
+        let target = SurfaceMesh {
+            positions: &[[0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+            triangles: &[[0, 1, 2]],
+        };
+        let known = [Some(vec![(0, 1.0)]), None, None];
+        let fallback = vec![vec![(0, 0.6), (1, 0.4)]; 3];
+        let (weights, _) = inpaint_weights(target, &known, &fallback, 1);
+        assert_eq!(weights, vec![vec![(0, 1.0)]; 3]);
+    }
+
+    #[test]
+    fn transfer_rejects_missing_weights_before_changing_target() {
+        let mut source = IrSkeletalMesh::new("source");
+        source.skeleton.add_bone(crate::ir::IrBone::new("root", -1));
+        for p in [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            source.vertices.push(crate::ir::IrVertex::new(p, [0.0; 2]));
+        }
+        source.indices = vec![0, 1, 2];
+        let mut target = source.clone();
+        target.skeleton.bones.clear();
+        let opts = TransferOptions::default();
+        let err = transfer_mesh_weights(&source, &mut target, &opts).unwrap_err();
+        assert!(err.to_string().contains("source mesh has no weights"));
+        source.vertices[0].influences.push(IrInfluence {
+            bone: 0,
+            weight: 1.0,
+        });
+        let err = transfer_mesh_weights(&source, &mut target, &opts).unwrap_err();
+        assert!(err.to_string().contains("2 of 3 target points"));
+        assert!(target.skeleton.bones.is_empty());
+        assert!(target.vertices[0].influences.is_empty());
     }
 
     #[test]

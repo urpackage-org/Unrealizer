@@ -1136,6 +1136,7 @@ fn build_ue3_world(
     let mut by_slot: HashMap<usize, Vec<u32>> = HashMap::new();
     let mut order = Vec::new();
     let mut mesh = IrSkeletalMesh::new("BSP");
+    mesh.meters_per_uu = crate::ir::meters_per_uu_for_generation(pkg.header.generation);
     let mut skipped_hidden = 0usize;
 
     for poly in polys {
@@ -1353,6 +1354,7 @@ fn build_ue3_terrains(
         let flip_winding_norm = sx * sy < 0.0;
         let has_rot = t.rotation != [0, 0, 0];
         let axes = crate::ir::math::rotator_axes(t.rotation[0], t.rotation[1], t.rotation[2]);
+        let up_world = crate::ir::math::rotate_by_axes(&axes, [0.0, 0.0, 1.0]);
         let pos = |x: usize, y: usize| -> [f32; 3] {
             let s = t.heights[y * w + x] as f32;
             let local = [x as f32 * sx, y as f32 * sy, (s - 32768.0) * sz];
@@ -1386,6 +1388,7 @@ fn build_ue3_terrains(
         };
 
         let mut mesh = IrSkeletalMesh::new(format!("{}_{terrain_idx}", t.name));
+        mesh.meters_per_uu = crate::ir::meters_per_uu_for_generation(pkg.header.generation);
         let mut vertex_of: HashMap<(usize, usize), u32> = HashMap::new();
         let mut run: Vec<u32> = Vec::new();
         for y in 0..h - 1 {
@@ -1428,9 +1431,8 @@ fn build_ue3_terrains(
                         e1[2] * e2[0] - e1[0] * e2[2],
                         e1[0] * e2[1] - e1[1] * e2[0],
                     ];
-                    let surf_n = mesh.vertices[tri[0] as usize].normal;
-                    // In Unreal axes (prior to glTF's Y/Z swap), front-face cross must oppose normal.
-                    if dot(cross, surf_n) < 0.0 {
+                    // A smoothed corner normal can point across a steep face.
+                    if dot(cross, up_world) < 0.0 {
                         run.extend_from_slice(&tri);
                     } else {
                         run.extend_from_slice(&[tri[0], tri[2], tri[1]]);
@@ -1770,6 +1772,7 @@ impl SlotTable {
         self.materials.push(Some(material));
         self.textures.push(Some(texture));
         self.animations.push(None);
+        self.poly_flags.push(0);
         self.materials.len() - 1
     }
 }
@@ -1899,6 +1902,7 @@ fn build_world(
     let mut by_slot: HashMap<usize, Vec<u32>> = HashMap::new();
     let mut order = Vec::new();
     let mut mesh = IrSkeletalMesh::new("BSP");
+    mesh.meters_per_uu = crate::ir::meters_per_uu_for_generation(pkg.header.generation);
     let (mut skipped_hidden, mut skipped_sky) = (0usize, 0usize);
     for poly in polys {
         if poly.poly_flags & (poly_flags::INVISIBLE | poly_flags::PORTAL) != 0 {
@@ -1957,12 +1961,18 @@ fn build_world(
     }
     for slot in order {
         let run = by_slot.remove(&slot).unwrap_or_default();
+        if run.is_empty() {
+            continue;
+        }
         mesh.sections.push(IrMeshSection {
             material_index: slot as i32,
             first_index: mesh.indices.len() as u32,
             index_count: run.len() as u32,
         });
         mesh.indices.extend(run);
+    }
+    if mesh.sections.is_empty() {
+        mesh.vertices.clear();
     }
     if skipped_hidden > 0 {
         report.preserve(format!(
@@ -2000,6 +2010,7 @@ fn build_terrains(
         .filter(|e| export_class_name(pkg, e) == "TerrainInfo")
     {
         match build_terrain(pkg, data, export, search, slots) {
+            Some(mesh) if mesh.indices.is_empty() => continue,
             Some(mesh) => out.push(mesh),
             None => report.loss(
                 crate::ir::fidelity::FidelitySeverity::Warning,
@@ -2081,8 +2092,10 @@ fn build_terrain(
     skip_state_frame(&mut r, export).ok()?;
     let props = read_property_list_ue12(&mut r, pkg).ok()?;
     let prop = |name: &str| props.iter().find(|p| p.name == name);
+    let mut mesh = IrSkeletalMesh::new(export.object_name.clone());
+    mesh.meters_per_uu = crate::ir::meters_per_uu_for_generation(pkg.header.generation);
     if prop("bHidden").is_some_and(|p| p.bool_value) {
-        return None;
+        return Some(mesh);
     }
     let scale = prop("TerrainScale")
         .and_then(|p| p.as_vec3())
@@ -2202,7 +2215,6 @@ fn build_terrain(
     )?;
     let slot = slots.baked(baked);
 
-    let mut mesh = IrSkeletalMesh::new(export.object_name.clone());
     let mut vertex_of: HashMap<(usize, usize), u32> = HashMap::new();
     let mut run: Vec<u32> = Vec::new();
     for y in 0..h - 1 {
@@ -2229,9 +2241,7 @@ fn build_terrain(
                 corner(x + 1, y + 1),
             );
             let tris = terrain_quad_triangles(edge_turned(x, y), a, b, c, d);
-            let face_n = mesh.vertices[a as usize].normal;
-            // Front faces point outward: in Unreal axes `(p1 - p0) x (p2 - p0)`
-            // points against the normal (see `build_world`).
+            // The cross product must oppose terrain up before glTF swaps Y/Z.
             for tri in tris {
                 let p = tri.map(|i| mesh.vertices[i as usize].position);
                 let e1 = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
@@ -2241,7 +2251,7 @@ fn build_terrain(
                     e1[2] * e2[0] - e1[0] * e2[2],
                     e1[0] * e2[1] - e1[1] * e2[0],
                 ];
-                if dot(cross, face_n) < 0.0 {
+                if dot(cross, up_world) < 0.0 {
                     run.extend_from_slice(&tri);
                 } else {
                     run.extend_from_slice(&[tri[0], tri[2], tri[1]]);
@@ -2455,12 +2465,64 @@ fn load_brush_model(
             }
         }
     }
+    transform_brush(&mut mesh, actor, pkg, data);
+    Some(mesh)
+}
+
+fn transform_brush(mesh: &mut IrSkeletalMesh, actor: &IrActor, pkg: &Package, data: &[u8]) {
+    use crate::assets::common::{export_reader, read_property_list_ue12, skip_state_frame};
+    use glam::{Mat3, Vec3};
+
     for v in &mut mesh.vertices {
         for k in 0..3 {
             v.position[k] -= actor.pre_pivot[k];
         }
     }
-    Some(mesh)
+    let Some(export) = pkg
+        .exports
+        .iter()
+        .find(|e| e.object_name == actor.name && export_class_name(pkg, e) == actor.class)
+    else {
+        return;
+    };
+    let Ok(props) = export_reader(pkg, export, data).and_then(|mut r| {
+        skip_state_frame(&mut r, export)?;
+        read_property_list_ue12(&mut r, pkg)
+    }) else {
+        return;
+    };
+    let scale = |name: &str| {
+        props
+            .iter()
+            .find(|p| p.name == name && p.value.len() == 17)
+            .and_then(|p| p.as_vec3())
+            .map(Vec3::from_array)
+            .filter(|s| s.is_finite())
+            .unwrap_or(Vec3::ONE)
+    };
+    let (main, post) = (scale("MainScale"), scale("PostScale"));
+    if main == Vec3::ONE && post == Vec3::ONE {
+        return;
+    }
+    // PostScale acts in world axes. The exported actor still applies its rotation.
+    let [pitch, yaw, roll] = actor.rotation;
+    let rot = Mat3::from_cols_array_2d(&crate::ir::math::rotator_axes(pitch, yaw, roll));
+    let transform = rot.transpose() * Mat3::from_diagonal(post) * rot * Mat3::from_diagonal(main);
+    let det = transform.determinant();
+    let normal = (det != 0.0).then(|| transform.inverse().transpose());
+    for v in &mut mesh.vertices {
+        v.position = (transform * Vec3::from_array(v.position)).to_array();
+        if let Some(n) = normal {
+            v.normal = (n * Vec3::from_array(v.normal))
+                .normalize_or_zero()
+                .to_array();
+        }
+    }
+    if det < 0.0 {
+        for tri in mesh.indices.as_chunks_mut::<3>().0 {
+            tri.swap(1, 2);
+        }
+    }
 }
 
 /// The package `ctx` names, or the map itself for `None`.
@@ -2850,6 +2912,15 @@ pub fn default_search_dirs(map_path: &Path, extra: &[PathBuf]) -> Vec<PathBuf> {
             }
         }
     }
+    let mut absolute = std::path::absolute(map_path).unwrap_or_else(|_| map_path.to_path_buf());
+    // `..` is not a folder name: resolve it before taking parents.
+    let parent_dir = std::path::Component::ParentDir;
+    if map_path.is_relative() && absolute.components().any(|c| c == parent_dir) {
+        if let Ok(real) = absolute.canonicalize() {
+            absolute = real;
+        }
+    }
+    let map_path = absolute.as_path();
     let Some(maps_dir) = map_path.parent() else {
         return dirs;
     };
@@ -3012,6 +3083,40 @@ mod tests {
     use crate::ir::IrTextureMip;
 
     #[test]
+    fn relative_maps_find_neighboring_packages() {
+        // Run each relative path in its own process so other tests keep their cwd.
+        if let Some(path) = std::env::var_os("UNREALIZER_TEST_RELATIVE_MAP") {
+            let dirs = default_search_dirs(Path::new(&path), &[]);
+            for name in ["Local", "Sibling"] {
+                assert!(find_package_file(&dirs, name).is_some(), "{name}: {dirs:?}");
+            }
+            return;
+        }
+        let id = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("relative-map-{}-{id}", std::process::id()));
+        let maps = root.join("Maps");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&maps).unwrap();
+        std::fs::create_dir(root.join("Textures")).unwrap();
+        let sub = maps.join("Sub");
+        std::fs::create_dir(&sub).unwrap();
+        for file in ["Maps/M.ut2", "Maps/Local.utx", "Textures/Sibling.utx"] {
+            std::fs::write(root.join(file), []).unwrap();
+        }
+        let spellings = [(&maps, "M.ut2"), (&root, "Maps/M.ut2"), (&sub, "../M.ut2")];
+        let results = spellings.map(|(cwd, path)| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("relative_maps_find_neighboring_packages")
+                .current_dir(cwd)
+                .env("UNREALIZER_TEST_RELATIVE_MAP", path)
+                .status()
+                .unwrap()
+        });
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(results.iter().all(std::process::ExitStatus::success));
+    }
+
+    #[test]
     fn search_dir_covers_package_subfolders() {
         let root = std::env::temp_dir().join(format!("unrealizer-search-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -3089,6 +3194,166 @@ mod tests {
         IrTextureMip::new(2, 2, [rgb[0], rgb[1], rgb[2], 255].repeat(4)).unwrap()
     }
 
+    fn bsp_triangle() -> IrBspPoly {
+        IrBspPoly {
+            vertices: vec![[0.0; 3], [100.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normal: [0.0, 0.0, 1.0],
+            texture: ObjectRef::Null,
+            poly_flags: 0,
+            base: [0.0; 3],
+            u_vec: [1.0, 0.0, 0.0],
+            v_vec: [0.0, 1.0, 0.0],
+            pan_u: 0.0,
+            pan_v: 0.0,
+        }
+    }
+
+    #[test]
+    fn generated_bsp_sets_physical_map_scale() {
+        use crate::export::gltf;
+        use crate::ir::ExportScaleMode::{Physical, RawUu};
+        let mut pkg = Package::parse(&crate::package::build_minimal_ue1_package()).unwrap();
+        let mut search = PackageSearch::new(vec![]);
+        let mut report = FidelityReport::default();
+        let mut actor = IrActor::new("Marker", "Actor");
+        actor.location[0] = 100.0;
+        for (generation, metres) in [
+            (EngineGeneration::Ue1, 1.905),
+            (EngineGeneration::Ue2, 1.905),
+            (EngineGeneration::Ue3, 2.0),
+        ] {
+            pkg.header.generation = generation;
+            let world = if generation == EngineGeneration::Ue3 {
+                build_ue3_world(
+                    &[bsp_triangle()],
+                    &pkg,
+                    &[],
+                    &mut search,
+                    &mut Ue3SlotTable::default(),
+                    &mut report,
+                )
+            } else {
+                build_world(
+                    &[bsp_triangle()],
+                    &pkg,
+                    &[],
+                    &mut search,
+                    &mut SlotTable::default(),
+                    &mut report,
+                )
+            };
+            for (mode, expected) in [(Physical, metres), (RawUu, 1.0)] {
+                let doc = gltf::with_default_scale(mode, || {
+                    gltf::export_level_with_lights(
+                        "Map",
+                        std::slice::from_ref(&world),
+                        &[],
+                        &[(actor.clone(), None)],
+                        &[],
+                        &[],
+                        &[],
+                        &[],
+                        "m.bin",
+                        "tex",
+                    )
+                })
+                .unwrap();
+                let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+                for x in [
+                    &json["accessors"][0]["max"][0],
+                    &json["nodes"][2]["translation"][0],
+                ] {
+                    assert!(
+                        (x.as_f64().unwrap() - expected).abs() < 1e-6,
+                        "{generation:?} {mode:?}: {x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn degenerate_bsp_groups_leave_no_empty_sections() {
+        let pkg = Package::parse(&crate::package::build_minimal_ue1_package()).unwrap();
+        let build = |polys: &[IrBspPoly]| {
+            build_world(
+                polys,
+                &pkg,
+                &[],
+                &mut PackageSearch::new(vec![]),
+                &mut SlotTable::default(),
+                &mut FidelityReport::default(),
+            )
+        };
+        let mut line = bsp_triangle();
+        line.poly_flags = poly_flags::MASKED;
+        line.vertices[2] = [50.0, 0.0, 0.0];
+        let mixed = build(&[line.clone(), bsp_triangle()]);
+        assert_eq!(mixed.sections.len(), 1);
+        assert_eq!(mixed.sections[0].index_count, 3);
+        assert!(build(&[line]).vertices.is_empty());
+    }
+
+    #[test]
+    fn mover_scales_around_pivot_before_and_after_rotation() {
+        let fixture = crate::package::fixtures::minimal_compact_package(69, false, "Mover", "Door");
+        let mut pkg = Package::parse(&fixture).unwrap();
+        for name in ["MainScale", "PostScale", "Scale"] {
+            pkg.names.push(crate::package::NameTableEntry {
+                name: name.into(),
+                ..Default::default()
+            });
+        }
+        let mut data = Vec::new();
+        for (name, scale) in [(5, [-2.0, 1.0, 1.0]), (6, [4.0, 3.0, 1.0])] {
+            data.extend([name, 0x5a, 7, 17]);
+            data.extend(scale.into_iter().flat_map(f32::to_le_bytes));
+            data.extend([0; 5]);
+        }
+        data.push(0);
+        pkg.exports[0].serial_size = data.len() as i64;
+        let mut actor = IrActor::new("Door", "Mover");
+        actor.pre_pivot = [1.0, 1.0, 0.0];
+        actor.rotation[1] = 16384;
+        let mut mesh = IrSkeletalMesh::new("Door");
+        for p in [[2.0, 2.0, 1.0], [3.0, 1.0, 1.0], [2.0, 2.0, 0.0]] {
+            let mut v = IrVertex::new(p, [0.0; 2]);
+            v.normal = [1.0, 1.0, 0.0];
+            mesh.vertices.push(v);
+        }
+        mesh.indices = vec![0, 1, 2];
+        let mut identity = mesh.clone();
+        transform_brush(&mut mesh, &actor, &pkg, &data);
+        let v = &mesh.vertices[0];
+        assert!((v.position[0] + 6.0).abs() < 1e-5);
+        assert!((v.position[1] - 4.0).abs() < 1e-5);
+        assert!(v.normal[0] < 0.0 && (3.0 * v.normal[0] + 2.0 * v.normal[1]).abs() < 1e-5);
+        assert_eq!(mesh.indices, [0, 2, 1]);
+
+        // Identity scales must leave only the original pivot subtraction.
+        for property in data.as_chunks_mut::<21>().0 {
+            property[4..16].copy_from_slice(&1.0f32.to_le_bytes().repeat(3));
+        }
+        actor.rotation[1] = 12345;
+        transform_brush(&mut identity, &actor, &pkg, &data);
+        assert_eq!(identity.vertices[0].position, [1.0; 3]);
+        assert_eq!(identity.vertices[0].normal, [1.0, 1.0, 0.0]);
+        assert_eq!(identity.indices, [0, 1, 2]);
+    }
+
+    #[test]
+    fn baked_terrain_keeps_brush_flags_aligned() {
+        let pkg = Package::parse(&crate::package::build_minimal_ue1_package()).unwrap();
+        let mut slots = SlotTable::default();
+        slots.baked(IrTexture::new("Hill"));
+        let mut search = PackageSearch::new(vec![]);
+        for flags in [poly_flags::MASKED, crate::ir::material::PF_UNLIT] {
+            let slot = slots.slot(None, ObjectRef::Null, flags, (&pkg, &[]), &mut search);
+            assert_eq!(slots.poly_flags.get(slot), Some(&flags));
+        }
+        assert_eq!(slots.poly_flags.len(), slots.materials.len());
+    }
+
     #[test]
     fn grouped_imports_and_local_namesakes_get_distinct_slots() {
         let bytes =
@@ -3145,13 +3410,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unreal2_native_layer_builds_a_terrain_quad() {
+    fn unreal2_terrain(samples: [u8; 4], props: &[u8]) -> (Package, Vec<u8>) {
         let fixture =
             crate::package::fixtures::minimal_compact_package(110, false, "Texture", "Hill");
         let mut pkg = Package::parse(&fixture).unwrap();
         pkg.header.licensee_version = 2481;
-        for name in ["TerrainMap", "Layers", "TerrainLayer"] {
+        for name in [
+            "TerrainMap",
+            "Layers",
+            "TerrainLayer",
+            "QuadVisibilityBitmap",
+            "bHidden",
+        ] {
             pkg.names.push(crate::package::NameTableEntry {
                 name: name.into(),
                 ..Default::default()
@@ -3159,7 +3429,8 @@ mod tests {
         }
         // A 2x2 P8 mip used for both height and colour. None, TextureType,
         // mip count, lazy offset, byte count, samples, dimensions, bit sizes.
-        let mut data = vec![0, 0, 1, 0, 0, 0, 0, 4, 128, 128, 128, 128];
+        let mut data = vec![0, 0, 1, 0, 0, 0, 0, 4];
+        data.extend(samples);
         data.extend(2_i32.to_le_bytes().repeat(2));
         data.extend([1, 1]);
         pkg.exports[0].serial_size = data.len() as i64;
@@ -3175,13 +3446,122 @@ mod tests {
         data.push(2);
         data.extend(45.0_f32.to_le_bytes());
         data.extend([0; 76]);
+        data.extend(props);
         data.push(0);
         terrain.serial_size = data.len() as i64 - terrain.serial_offset;
+        let mut class = pkg.imports[0].clone();
+        class.object_name = "TerrainInfo".into();
+        pkg.imports.push(class);
+        terrain.class = ObjectRef::Import(1);
+        pkg.exports.push(terrain);
+        (pkg, data)
+    }
+
+    #[test]
+    fn hidden_terrain_is_omitted_without_a_warning() {
+        for props in [&[8, 0x59, 5, 1, 0, 0, 0, 0][..], &[9, 0x83]] {
+            let (pkg, data) = unreal2_terrain([128; 4], props);
+            let mut report = FidelityReport::default();
+            let meshes = build_terrains(
+                &pkg,
+                &data,
+                &mut PackageSearch::new(vec![]),
+                &mut SlotTable::default(),
+                &mut report,
+            );
+            assert!(meshes.is_empty());
+            assert!(report.decisions.is_empty());
+        }
+    }
+
+    #[test]
+    fn steep_ue2_terrain_faces_up() {
+        let (pkg, data) = unreal2_terrain([128, 128, 130, 126], &[]);
+        let meshes = build_terrains(
+            &pkg,
+            &data,
+            &mut PackageSearch::new(vec![]),
+            &mut SlotTable::default(),
+            &mut FidelityReport::default(),
+        );
+        assert_eq!(meshes[0].indices, [0, 3, 1, 0, 2, 3]);
+        assert_eq!(meshes[0].meters_per_uu, crate::ir::METERS_PER_UU_UE1_UE2);
+    }
+
+    #[test]
+    fn steep_ue3_terrain_faces_rotated_up() {
+        let mut pkg = Package::parse(&crate::package::fixtures::minimal_ue3_package(
+            512, "Terrain", "Hill",
+        ))
+        .unwrap();
+        for name in [
+            "NumVerticesX",
+            "NumVerticesY",
+            "IntProperty",
+            "Rotation",
+            "DrawScale3D",
+            "StructProperty",
+            "Rotator",
+            "Vector",
+        ] {
+            pkg.names.push(crate::package::NameTableEntry {
+                name: name.into(),
+                ..Default::default()
+            });
+        }
+        for (pitch, sx) in [(0, 1.0f32), (16384, -1.0)] {
+            let mut data = vec![0; 4]; // NetIndex
+            for name in [5, 6] {
+                data.extend(
+                    [name, 0, 7, 0, 4, 0, 2]
+                        .into_iter()
+                        .flat_map(i32::to_le_bytes),
+                );
+            }
+            data.extend(
+                [8, 0, 10, 0, 12, 0, 11, 0, pitch, 0, 0]
+                    .into_iter()
+                    .flat_map(i32::to_le_bytes),
+            );
+            data.extend(
+                [9, 0, 10, 0, 12, 0, 12, 0]
+                    .into_iter()
+                    .flat_map(i32::to_le_bytes),
+            );
+            data.extend([sx, 1.0, 1.0].into_iter().flat_map(f32::to_le_bytes));
+            data.extend([0, 0, 4].into_iter().flat_map(i32::to_le_bytes)); // None, height count
+            data.extend(
+                [32768, 32768, 33024, 32512]
+                    .into_iter()
+                    .flat_map(u16::to_le_bytes),
+            );
+            data.extend([0; 8]); // no info or alpha maps
+            pkg.exports[0].serial_size = data.len() as i64;
+            let meshes = build_ue3_terrains(
+                &pkg,
+                &data,
+                &mut PackageSearch::new(vec![]),
+                &mut Ue3SlotTable::default(),
+                &mut FidelityReport::default(),
+            );
+            let expected = if sx > 0.0 {
+                [0, 3, 1, 0, 2, 3]
+            } else {
+                [0, 1, 3, 0, 3, 2]
+            };
+            assert_eq!(meshes[0].indices, expected);
+            assert_eq!(meshes[0].meters_per_uu, crate::ir::METERS_PER_UU_UE3);
+        }
+    }
+
+    #[test]
+    fn unreal2_native_layer_builds_a_terrain_quad() {
+        let (pkg, data) = unreal2_terrain([128; 4], &[]);
         let mut slots = SlotTable::default();
         let mesh = build_terrain(
             &pkg,
             &data,
-            &terrain,
+            &pkg.exports[1],
             &mut PackageSearch::new(vec![]),
             &mut slots,
         )

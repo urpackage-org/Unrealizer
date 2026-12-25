@@ -24,6 +24,10 @@ use unrealizer_core::ir::closure::{CharacterClosure, CharacterSource};
 use unrealizer_core::ir::IrCharacter;
 use unrealizer_core::package::{EngineGeneration, Package};
 use unrealizer_core::script::compile as script_compile;
+use unrealizer_core::ut2004_port::port::{
+    check_staged_classes, merge_staged_pack, remove_old_voice,
+};
+use unrealizer_core::ut2004_port::team::team_search_paths;
 use unrealizer_core::ut2004_port::{
     compare_compiled_to_ir, golem_bake, load_port_source, load_precision_closure,
     load_precision_stock_baseline, port_bundle_to_ut2004, port_character_precision,
@@ -71,6 +75,10 @@ pub enum PipelineMode {
 }
 
 impl PipelineMode {
+    fn supports_motion_calibration(self) -> bool {
+        self != PipelineMode::GolemBake
+    }
+
     const ALL: [PipelineMode; 3] = [
         PipelineMode::Auto,
         PipelineMode::Precision,
@@ -442,15 +450,8 @@ impl PortPanel {
                             )
                         })
                         .inner;
-                    if picked {
-                        self.validation_error = None;
-                        if !self.target_name_custom {
-                            let target = default_target_from_selection(
-                                Path::new(&self.source_path),
-                                non_empty_opt(&self.asset_name),
-                            );
-                            self.set_target_and_default_output(target);
-                        }
+                    if picked || edit.changed() {
+                        self.source_changed(None);
                     }
                 });
 
@@ -553,23 +554,27 @@ impl PortPanel {
 
                 ui.add_space(4.0);
                 let calib_tip = if effective == PipelineMode::Precision {
-                    "Applied on Auto (non-.uasset) and Golem Bake pipelines; Precision uses its own solver."
+                    "Precision uses its own solver."
                 } else {
                     "Apply this calibration step during UT2004 porting."
                 };
+                let motion = effective.supports_motion_calibration();
+                let disabled_tip = "Golem Bake keeps the source grip and foot motion.";
                 ui.add_enabled(
-                    !self.busy,
+                    !self.busy && motion,
                     egui::Checkbox::new(
                         &mut self.align_weapon_grip,
                         "Align weapon grip to UT2004 stock",
                     ),
                 )
-                .on_hover_text(calib_tip);
+                .on_hover_text(calib_tip)
+                .on_disabled_hover_text(if motion { calib_tip } else { disabled_tip });
                 ui.add_enabled(
-                    !self.busy,
+                    !self.busy && motion,
                     egui::Checkbox::new(&mut self.fix_foot_slide, "Fix foot slide & footsteps"),
                 )
-                .on_hover_text(calib_tip);
+                .on_hover_text(calib_tip)
+                .on_disabled_hover_text(if motion { calib_tip } else { disabled_tip });
                 ui.add_enabled(
                     !self.busy,
                     egui::Checkbox::new(
@@ -830,10 +835,19 @@ impl PortPanel {
 
     fn apply_selection(&mut self, path: &Path, entry: Option<&PackageEntry>) {
         self.source_path = path.display().to_string();
-        self.asset_name = entry.map(|e| e.name.clone()).unwrap_or_default();
         self.target_name_custom = false;
-        let target = default_target_from_selection(path, entry.map(|e| e.name.as_str()));
-        self.set_target_and_default_output(target);
+        self.source_changed(entry);
+    }
+
+    fn source_changed(&mut self, entry: Option<&PackageEntry>) {
+        self.asset_name = entry.map(|e| e.name.clone()).unwrap_or_default();
+        if !self.target_name_custom {
+            let target = default_target_from_selection(
+                Path::new(self.source_path.trim()),
+                non_empty_opt(&self.asset_name),
+            );
+            self.set_target_and_default_output(target);
+        }
         self.validation_error = None;
     }
 
@@ -1332,8 +1346,46 @@ fn filter_install_files(
         .collect()
 }
 
+fn check_port_destinations(
+    req: &ValidatedPortRequest,
+    package: &str,
+    files: &HashMap<PathBuf, Vec<u8>>,
+) -> Result<(), String> {
+    let source = &req.source_path;
+    let mut guard = unrealizer_core::files::OutputGuard::new([source]);
+    if source_ext_lower(source) == "psk" {
+        // The ActorX loader takes every matching PSA, regardless of case.
+        let dir = crate::prefs::non_empty_parent(source).unwrap_or(Path::new("."));
+        let psa = source.with_extension("psa");
+        for entry in
+            std::fs::read_dir(dir).map_err(|e| format!("reading {}: {e}", dir.display()))?
+        {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if psa
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(entry.file_name()))
+            {
+                guard.protect(entry.path());
+            }
+        }
+    }
+    // Only check against inputs. Comparing every pair of staged files is quadratic.
+    let check = |path: PathBuf| guard.clone().package(&path).map_err(|e| e.to_string());
+    for rel in files.keys() {
+        check(req.output_dir.join(rel))?;
+        if let Some(root) = req.ut2004_root.as_ref().filter(|_| req.compile_with_ucc) {
+            check(root.join(rel))?;
+        }
+    }
+    if req.export_preview_glb {
+        check(req.output_dir.join(format!("{package}.glb")))?;
+    }
+    check(req.output_dir.join("port_report.json"))
+}
+
 fn execute_standard_port(req: &ValidatedPortRequest, ext: &str) -> Result<PortReportCard, String> {
     let mut opts = PortOptions::new(&req.target_name);
+    opts.team_search_paths = team_search_paths(&req.source_path, &[]);
     opts.ut2004_root = req.ut2004_root.clone();
     opts.align_weapon_basis = req.align_weapon_grip;
     opts.align_weapon_hold = req.align_weapon_grip;
@@ -1387,6 +1439,7 @@ fn execute_standard_port(req: &ValidatedPortRequest, ext: &str) -> Result<PortRe
         &req.output_dir,
         &result.summary.package_name,
     )?;
+    check_port_destinations(req, &result.summary.package_name, &stage_files)?;
     let out_real = prepare_safe_root(&req.output_dir)?;
     write_staged_files_in_root(&req.output_dir, &out_real, &stage_files)?;
 
@@ -1517,7 +1570,7 @@ fn execute_precision_port(req: &ValidatedPortRequest, ext: &str) -> Result<PortR
         Some(root),
         Some(&stock_label),
         Some(&stock_char),
-        &[],
+        &team_search_paths(&req.source_path, &[]),
     )
     .map_err(|e| format!("{e:#}"))?;
 
@@ -1532,6 +1585,7 @@ fn execute_precision_port(req: &ValidatedPortRequest, ext: &str) -> Result<PortR
         &req.output_dir,
         &staged.summary.package_name,
     )?;
+    check_port_destinations(req, &staged.summary.package_name, &stage_files)?;
     let out_real = prepare_safe_root(&req.output_dir)?;
     write_staged_files_in_root(&req.output_dir, &out_real, &stage_files)?;
 
@@ -1621,10 +1675,22 @@ fn compile_preflight(
 
     // Check existing package `.u` and `<pkg>.uc` before writing anything.
     script_compile::check_package_owner(&install.root, package_name)?;
+    let owned = is_unrealizer_uc(&plan.classes_dir.join(format!("{package_name}.uc")));
 
     let rules_dir = Path::new("U2AnimRuntime/Classes");
     let full_rules_dir = install.root.join(rules_dir);
-    for rel in files.keys() {
+    for (rel, bytes) in files {
+        // Without our entry class the folder is someone else's. A file with the
+        // same content is fine, e.g. when an install is run again after it broke off.
+        if !owned && rel.starts_with(package_name) {
+            let dest = install.root.join(rel);
+            if dest.is_file() && !std::fs::read(&dest).is_ok_and(|old| old == *bytes) {
+                return Err(format!(
+                    "Refusing to overwrite {} without a generated {package_name}.uc",
+                    dest.display()
+                ));
+            }
+        }
         if rel.parent() == Some(rules_dir) {
             if let Some(fname) = rel.file_name() {
                 if fname.to_string_lossy().starts_with("U2AnimRules_") && full_rules_dir.is_dir() {
@@ -1639,18 +1705,6 @@ fn compile_preflight(
                         }
                     }
                 }
-            }
-        }
-        if rel
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("uc"))
-        {
-            let dest = install.root.join(rel);
-            if dest.is_file() && !is_unrealizer_uc(&dest) {
-                return Err(format!(
-                    "Refusing to overwrite non-Unrealizer script {}",
-                    dest.display()
-                ));
             }
         }
     }
@@ -1950,10 +2004,20 @@ fn write_staged_files_in_root(
     stage_real: &Path,
     files: &HashMap<PathBuf, Vec<u8>>,
 ) -> Result<(), String> {
+    // Read and check everything before the first write.
+    let mut packs = HashMap::new();
     for (rel, bytes) in files {
-        write_safe_file(stage_root, stage_real, rel, bytes)?;
+        check_relative_safe(rel)?;
+        check_existing_components_safe(stage_root, stage_real, rel)?;
+        if let Some(pack) = merge_staged_pack(stage_root, rel, bytes).map_err(|e| e.to_string())? {
+            packs.insert(rel, pack);
+        }
     }
-    Ok(())
+    check_staged_classes(stage_root, files).map_err(|e| e.to_string())?;
+    for (rel, bytes) in files {
+        write_safe_file(stage_root, stage_real, rel, packs.get(rel).unwrap_or(bytes))?;
+    }
+    remove_old_voice(stage_real, files).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -1990,6 +2054,129 @@ mod tests {
             ut2004_dir: String::new(),
             output_dir: output.display().to_string(),
         }
+    }
+
+    #[test]
+    fn staged_karma_keeps_other_ragdolls() {
+        use unrealizer_core::ut2004_port::ka;
+        let root = temp_dir("karma");
+        let rel = PathBuf::from("KarmaData/Hero.ka");
+        std::fs::create_dir(root.join("KarmaData")).unwrap();
+        std::fs::write(
+            root.join(&rel),
+            r#"<KARMA><ASSET id="Other"/><ASSET id="hero" old="1"/></KARMA>"#,
+        )
+        .unwrap();
+        let files = HashMap::from([(
+            rel.clone(),
+            br#"<KARMA><ASSET id="Hero" new="1"/></KARMA>"#.to_vec(),
+        )]);
+        write_staged_files_in_root(&root, &root.canonicalize().unwrap(), &files).unwrap();
+        let result = ka::parse(&std::fs::read_to_string(root.join(rel)).unwrap());
+        assert_eq!(result[0].children.len(), 2);
+        assert!(ka::find_asset(&result, "Other").is_some());
+        assert_eq!(
+            ka::find_asset(&result, "Hero").unwrap().attr("new"),
+            Some("1")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn actorx_preflight_protects_source_sibling_and_preview() {
+        let dir = temp_dir("actorx");
+        let model = PathBuf::from("Hero/Models/Hero.psk");
+        let source = dir.join(&model);
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, b"original").unwrap();
+        let psa = model.with_extension("PsA");
+        std::fs::write(dir.join(&psa), b"animation").unwrap();
+        let req = validate_request(&base_request(&source, &dir)).unwrap();
+        for rel in [model, psa.clone()] {
+            let files = HashMap::from([(rel, vec![]), ("first.txt".into(), vec![])]);
+            assert!(check_port_destinations(&req, "Hero", &files)
+                .unwrap_err()
+                .contains("source file"));
+        }
+        assert!(check_port_destinations(&req, "Other", &HashMap::new()).is_ok());
+        #[cfg(unix)]
+        {
+            std::fs::hard_link(&source, dir.join("Hero.glb")).unwrap();
+            assert!(check_port_destinations(&req, "Hero", &HashMap::new()).is_err());
+        }
+        assert_eq!(std::fs::read(source).unwrap(), b"original");
+        assert_eq!(std::fs::read(dir.join(psa)).unwrap(), b"animation");
+        assert!(!dir.join("first.txt").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn preflight_refuses_unowned_package_assets() {
+        let root = temp_dir("ownership");
+        make_mock_ut2004(&root);
+        for exe in ["UCC", "UCC.exe"] {
+            std::fs::write(root.join("System").join(exe), "").unwrap();
+        }
+        let install = GameInstall {
+            game: Game::Ut2004,
+            root: root.clone(),
+        };
+        let rel = PathBuf::from("Hero/Models/Hero.psk");
+        let path = root.join(&rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"keep").unwrap();
+        let files = HashMap::from([(rel, b"replace".to_vec())]);
+        let err = compile_preflight(&install, "Hero", &files).unwrap_err();
+        assert!(err.contains("Hero.psk"), "{err}");
+        assert_eq!(std::fs::read(path).unwrap(), b"keep");
+        std::fs::create_dir(root.join("Hero/Classes")).unwrap();
+        std::fs::write(root.join("Hero/Classes/Hero.uc"), UNREALIZER_UC_HEADER).unwrap();
+        compile_preflight(&install, "Hero", &files).unwrap();
+        // Our own package is rebuilt over scripts without the header, such as
+        // the species stubs of earlier versions.
+        let stub = PathBuf::from("Hero/Classes/HeroSpecies.uc");
+        std::fs::write(root.join(&stub), "class HeroSpecies;").unwrap();
+        let files = HashMap::from([(stub, b"class HeroSpecies; // new".to_vec())]);
+        compile_preflight(&install, "Hero", &files).unwrap();
+        // Identical files do not block a folder without the entry class.
+        std::fs::remove_file(root.join("Hero/Classes/Hero.uc")).unwrap();
+        let same = HashMap::from([("Hero/Models/Hero.psk".into(), b"keep".to_vec())]);
+        compile_preflight(&install, "Hero", &same).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn changing_source_clears_inherited_object_and_refreshes_defaults() {
+        let mut p = PortPanel::default();
+        p.apply_selection(
+            Path::new("A.ukx"),
+            Some(&PackageEntry {
+                name: "Hero".into(),
+                class: "SkeletalMesh".into(),
+            }),
+        );
+        assert_eq!(p.asset_name, "Hero");
+        p.source_path = "B.ukx".into();
+        p.source_changed(None);
+        assert!(p.asset_name.is_empty());
+        assert_eq!(p.target_name, "B");
+        assert!(Path::new(&p.output_dir).ends_with("B"));
+        p.target_name = "Custom".into();
+        p.target_name_custom = true;
+        p.output_dir = "mine".into();
+        p.output_dir_custom = true;
+        p.asset_name = "Old".into();
+        p.source_path = "C.ukx".into();
+        p.source_changed(None);
+        assert!(p.asset_name.is_empty());
+        assert_eq!(p.target_name, "Custom");
+        assert_eq!(p.output_dir, "mine");
+    }
+
+    #[test]
+    fn golem_bake_disables_motion_controls() {
+        assert!(!PipelineMode::GolemBake.supports_motion_calibration());
+        assert!(PipelineMode::Auto.supports_motion_calibration());
     }
 
     #[test]

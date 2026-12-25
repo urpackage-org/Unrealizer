@@ -62,6 +62,8 @@ enum SplitChoice {
 pub struct PrintPanel {
     pub open: bool,
     source: Option<Source>,
+    modified: Option<std::time::SystemTime>,
+    request: u64,
     gltf: Option<PathBuf>,
     work: Option<PathBuf>,
     anims: Vec<AnimationInfo>,
@@ -84,12 +86,14 @@ pub struct PrintPanel {
     palette: u8,
     format: Format,
     output: String,
+    suggested: Option<PathBuf>,
+    pending_exports: Vec<(u64, PathBuf)>,
     busy: Option<&'static str>,
     previewing: bool,
     report: Option<PrintReport>,
     error: Option<String>,
-    tx: mpsc::Sender<Msg>,
-    rx: mpsc::Receiver<Msg>,
+    tx: mpsc::Sender<(u64, Msg)>,
+    rx: mpsc::Receiver<(u64, Msg)>,
     picker: crate::file_dialog::InlinePicker,
 }
 
@@ -99,6 +103,8 @@ impl Default for PrintPanel {
         PrintPanel {
             open: false,
             source: None,
+            modified: None,
+            request: 0,
             gltf: None,
             work: None,
             anims: Vec::new(),
@@ -120,6 +126,8 @@ impl Default for PrintPanel {
             palette: 4,
             format: Format::ThreeMf,
             output: String::new(),
+            suggested: None,
+            pending_exports: Vec::new(),
             busy: None,
             previewing: false,
             report: None,
@@ -140,6 +148,19 @@ impl Drop for PrintPanel {
 }
 
 impl PrintPanel {
+    fn invalidate_request(&mut self) {
+        self.request = self.request.wrapping_add(1);
+        self.busy = None;
+    }
+
+    fn back_to_asset(&mut self, actions: &mut Vec<PrintAction>) {
+        self.invalidate_request();
+        if self.previewing {
+            self.previewing = false;
+            actions.push(PrintAction::RestoreAsset);
+        }
+    }
+
     fn same_source(&self, source: &Source) -> bool {
         self.source
             .as_ref()
@@ -154,25 +175,9 @@ impl PrintPanel {
             asset: object,
             skins: Vec::new(),
         };
-        if self.same_source(&source) {
+        if !self.begin_stage(&source) {
             return;
         }
-        let stem = source
-            .asset
-            .clone()
-            .or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
-            .unwrap_or_else(|| "print".into());
-        self.output = crate::prefs::user_output_dir("prints")
-            .join(format!("{stem}-print.{}", self.format.extension()))
-            .display()
-            .to_string();
-        self.source = Some(source.clone());
-        self.gltf = None;
-        self.anims.clear();
-        self.anim = None;
-        self.frame = 0;
-        self.report = None;
-        self.error = None;
         if let Some(w) = self.work.take() {
             let _ = std::fs::remove_dir_all(w);
         }
@@ -185,6 +190,7 @@ impl PrintPanel {
         };
         self.work = Some(work.clone());
         self.busy = Some("Reading the asset…");
+        let request = self.request;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -197,9 +203,42 @@ impl PrintPanel {
                 Ok(r) => r,
                 Err(_) => Err(anyhow::anyhow!("internal print worker panic")),
             };
-            let _ = tx.send(Msg::Staged(source, result));
+            let _ = tx.send((request, Msg::Staged(source, result)));
             ctx.request_repaint();
         });
+    }
+
+    fn begin_stage(&mut self, source: &Source) -> bool {
+        let path = &source.path;
+        let modified = path.metadata().and_then(|m| m.modified()).ok();
+        if self.same_source(source) {
+            if self.modified == modified
+                && modified.is_some()
+                && (self.gltf.is_some() || self.busy.is_some())
+            {
+                return false;
+            }
+        } else {
+            let stem = source
+                .asset
+                .clone()
+                .or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| "print".into());
+            let suggested = crate::prefs::user_output_dir("prints")
+                .join(format!("{stem}-print.{}", self.format.extension()));
+            self.output = suggested.display().to_string();
+            self.suggested = Some(suggested);
+        }
+        self.invalidate_request();
+        self.modified = modified;
+        self.source = Some(source.clone());
+        self.gltf = None;
+        self.anims.clear();
+        self.anim = None;
+        self.frame = 0;
+        self.report = None;
+        self.error = None;
+        true
     }
 
     fn options(&self) -> PrintOptions {
@@ -243,7 +282,21 @@ impl PrintPanel {
                     time: None,
                 },
                 Some(a) => Pose {
-                    animation: Some(a.name.clone()),
+                    animation: Some(
+                        if self.anims[..i]
+                            .iter()
+                            .any(|earlier| earlier.name.eq_ignore_ascii_case(&a.name))
+                        {
+                            // The pose loader tries clip names before numeric indices.
+                            let mut index = i.to_string();
+                            while self.anims.iter().any(|clip| clip.name == index) {
+                                index.insert(0, '0');
+                            }
+                            index
+                        } else {
+                            a.name.clone()
+                        },
+                    ),
                     frame: Some(self.frame),
                     time: None,
                 },
@@ -261,18 +314,75 @@ impl PrintPanel {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         self.busy = Some("Building the printable model…");
+        let request = self.request;
         std::thread::spawn(move || {
             let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let model = pose::load_posed(&gltf, &pose)?;
                 let (job, report) = unrealizer_print::prepare(model, &opts)?;
-                Ok((preview_mesh(&job, opts.min_wall_mm), Box::new(report)))
+                Ok((
+                    preview_mesh(&job, opts.min_wall_mm, opts.color),
+                    Box::new(report),
+                ))
             })) {
                 Ok(r) => r,
                 Err(_) => Err(anyhow::anyhow!("internal print preview panic")),
             };
-            let _ = tx.send(Msg::Preview(result));
+            let _ = tx.send((request, Msg::Preview(result)));
             ctx.request_repaint();
         });
+    }
+
+    fn output_changed(&mut self) {
+        self.suggested = None;
+        if let Some(format) = Format::from_path(Path::new(self.output.trim())) {
+            self.format = format;
+        }
+    }
+
+    fn export_path(&mut self) -> std::io::Result<PathBuf> {
+        let Some(path) = &self.suggested else {
+            return Ok(self.output.trim().into());
+        };
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let mut names = Vec::new();
+        if let Some(dir) = path.parent() {
+            // An export may still be writing after the window was reopened.
+            for (_, pending) in &self.pending_exports {
+                if pending.parent() == Some(dir) {
+                    names.push(
+                        pending
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_lowercase(),
+                    );
+                }
+            }
+            match std::fs::read_dir(dir) {
+                Ok(entries) => {
+                    for entry in entries {
+                        names.push(entry?.file_name().to_string_lossy().to_lowercase());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let mut candidate = stem.to_string();
+        let mut n = 1;
+        loop {
+            let lower = candidate.to_lowercase();
+            if !names.iter().any(|name| {
+                name.strip_prefix(&lower)
+                    .is_some_and(|rest| rest.starts_with(['.', '_']))
+            }) {
+                let free = path.with_file_name(format!("{candidate}.{}", self.format.extension()));
+                self.output = free.display().to_string();
+                return Ok(free);
+            }
+            n += 1;
+            candidate = format!("{stem}-{n}");
+        }
     }
 
     fn run_export(&mut self, ctx: &egui::Context) {
@@ -280,10 +390,18 @@ impl PrintPanel {
             return;
         };
         let (pose, opts) = (self.pose(), self.options());
-        let out = PathBuf::from(self.output.trim());
+        let out = match self.export_path() {
+            Ok(out) => out,
+            Err(e) => {
+                self.error = Some(format!("Could not check the print folder: {e}"));
+                return;
+            }
+        };
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         self.busy = Some("Writing the print file…");
+        let request = self.request;
+        self.pending_exports.push((request, out.clone()));
         std::thread::spawn(move || {
             let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -297,7 +415,7 @@ impl PrintPanel {
                 Ok(r) => r,
                 Err(_) => Err(anyhow::anyhow!("internal print export panic")),
             };
-            let _ = tx.send(Msg::Exported(result));
+            let _ = tx.send((request, Msg::Exported(result)));
             ctx.request_repaint();
         });
     }
@@ -305,11 +423,21 @@ impl PrintPanel {
     /// Draw the window (if open) and return what the app should do.
     pub fn ui(&mut self, ctx: &egui::Context) -> Vec<PrintAction> {
         let mut actions = Vec::new();
-        while let Ok(msg) = self.rx.try_recv() {
+        while let Ok((request, msg)) = self.rx.try_recv() {
+            let current = request == self.request;
+            if matches!(&msg, Msg::Exported(_)) {
+                self.pending_exports.retain(|(id, _)| *id != request);
+            }
+            // An old export still says what it wrote, or why it failed.
+            if !current && !matches!(&msg, Msg::Exported(_)) {
+                continue;
+            }
             if matches!(&msg, Msg::Staged(source, _) if !self.same_source(source)) {
                 continue;
             }
-            self.busy = None;
+            if current {
+                self.busy = None;
+            }
             match msg {
                 Msg::Staged(_, result) => match result {
                     Ok((g, anims)) => {
@@ -331,7 +459,6 @@ impl PrintPanel {
                 },
                 Msg::Exported(result) => match result {
                     Ok(report) => {
-                        self.error = None;
                         for f in &report.files {
                             actions.push(PrintAction::Saved(
                                 crate::saved::Saved::new(
@@ -341,11 +468,16 @@ impl PrintPanel {
                                 .next(crate::saved::NEXT_PRINT),
                             ));
                         }
-                        self.report = Some(report);
+                        if current {
+                            self.error = None;
+                            self.report = Some(report);
+                        }
                     }
                     Err(e) => {
                         actions.push(PrintAction::Log(false, format!("3D print failed: {e:#}")));
-                        self.error = Some(format!("{e:#}"));
+                        if current {
+                            self.error = Some(format!("{e:#}"));
+                        }
                     }
                 },
             }
@@ -369,10 +501,7 @@ impl PrintPanel {
             });
         if !open {
             self.open = false;
-            if self.previewing {
-                self.previewing = false;
-                actions.push(PrintAction::RestoreAsset);
-            }
+            self.back_to_asset(&mut actions);
         }
         actions
     }
@@ -576,7 +705,7 @@ impl PrintPanel {
                 .to_string();
         }
         ui.horizontal(|ui| {
-            self.picker.save_file_button(
+            let picked = self.picker.save_file_button(
                 ui,
                 1,
                 &mut self.output,
@@ -584,7 +713,11 @@ impl PrintPanel {
                 crate::file_dialog::PRINT_FILTERS,
                 "Choose where to save the printable model",
             );
-            ui.add(egui::TextEdit::singleline(&mut self.output).desired_width(f32::INFINITY));
+            let edit =
+                ui.add(egui::TextEdit::singleline(&mut self.output).desired_width(f32::INFINITY));
+            if picked || edit.changed() {
+                self.output_changed();
+            }
         });
 
         ui.add_space(8.0);
@@ -607,8 +740,7 @@ impl PrintPanel {
                 self.run_export(&ctx);
             }
             if self.previewing && ui.button("↩ Back to asset").clicked() {
-                self.previewing = false;
-                actions.push(PrintAction::RestoreAsset);
+                self.back_to_asset(actions);
             }
             if let Some(b) = self.busy {
                 ui.spinner();
@@ -665,16 +797,7 @@ fn report_ui(ui: &mut egui::Ui, r: &PrintReport) {
             )
         },
     );
-    ui.colored_label(
-        good(r.thickness.ok()),
-        format!(
-            "{} Thinnest wall {:.2} mm ({:.1}% under {:.1} mm)",
-            if r.thickness.ok() { "✔" } else { "⚠" },
-            r.thickness.thinnest_mm,
-            r.thickness.thin_area_percent,
-            r.thickness.min_wall_mm
-        ),
-    );
+    ui.colored_label(good(r.thickness.ok()), wall_text(&r.thickness));
     if r.parts.len() > 1 {
         ui.label(format!("{} parts", r.parts.len()));
     }
@@ -689,10 +812,26 @@ fn report_ui(ui: &mut egui::Ui, r: &PrintReport) {
     }
 }
 
+fn wall_text(t: &thickness::ThicknessReport) -> String {
+    let mark = if t.ok() { "✔" } else { "⚠" };
+    if t.min_wall_mm <= 0.0 {
+        "Wall check off".into()
+    } else if t.thinnest_mm == 0.0 {
+        // Rays stop at four times the minimum, so nothing was measured.
+        let limit = 4.0 * t.min_wall_mm;
+        format!("{mark} No wall thinner than {limit:.2} mm")
+    } else {
+        format!(
+            "{mark} Thinnest wall {:.2} mm ({:.1}% under {:.1} mm)",
+            t.thinnest_mm, t.thin_area_percent, t.min_wall_mm
+        )
+    }
+}
+
 /// The prepared parts as one viewer mesh: filament-style colours, thin walls
 /// in red. Print space (mm, Z up, right-handed) maps to Unreal space with a
 /// Y flip, matching how the glTF loader maps converted files.
-fn preview_mesh(job: &PrintJob, min_wall: f32) -> ViewMesh {
+fn preview_mesh(job: &PrintJob, min_wall: f32, color: ColorMode) -> ViewMesh {
     let mut all = unrealizer_print::Mesh::default();
     let mut thin = Vec::new();
     for p in &job.parts {
@@ -705,7 +844,12 @@ fn preview_mesh(job: &PrintJob, min_wall: f32) -> ViewMesh {
         );
         all.append(&p.mesh, 0);
     }
-    let (pal, idx) = color::palette(&all, &job.materials, 12);
+    let count = if let ColorMode::Palette(n) = color {
+        n
+    } else {
+        12
+    };
+    let (pal, idx) = color::palette(&all, &job.materials, count);
     let red = pal.len();
     let mut class: Vec<usize> = idx.iter().map(|&i| i as usize).collect();
     for t in thin {
@@ -792,6 +936,253 @@ fn preview_mesh(job: &PrintJob, min_wall: f32) -> ViewMesh {
 mod tests {
     use super::*;
 
+    fn source(path: &str) -> Source {
+        Source {
+            path: path.into(),
+            ..Default::default()
+        }
+    }
+
+    fn late_preview() -> Msg {
+        Msg::Preview(Ok((
+            ViewMesh::from_ir(
+                &unrealizer_core::ir::IrSkeletalMesh::new("old"),
+                AssetKind::StaticMesh,
+                "",
+                &[],
+            ),
+            Box::default(),
+        )))
+    }
+
+    fn frame(panel: &mut PrintPanel) -> Vec<PrintAction> {
+        let ctx = egui::Context::default();
+        let mut actions = Vec::new();
+        let mut out = ctx.run_ui(Default::default(), |_| actions.extend(panel.ui(&ctx)));
+        out.textures_delta.clear();
+        actions
+    }
+
+    #[test]
+    fn reopened_panel_only_logs_old_exports() {
+        let mut panel = PrintPanel::default();
+        panel.begin_stage(&source("A.glb"));
+        let old = panel.request;
+        panel.back_to_asset(&mut Vec::new());
+        panel.open = true;
+        panel.begin_stage(&source("B.glb"));
+        panel.busy = Some("B");
+        panel.report = Some(PrintReport {
+            name: "B".into(),
+            ..Default::default()
+        });
+        panel.tx.send((old, late_preview())).unwrap();
+        let report = PrintReport {
+            files: vec!["A.3mf".into()],
+            ..Default::default()
+        };
+        panel.tx.send((old, Msg::Exported(Ok(report)))).unwrap();
+        panel
+            .tx
+            .send((old, Msg::Exported(Err(anyhow::anyhow!("old error")))))
+            .unwrap();
+        assert!(matches!(
+            frame(&mut panel).as_slice(),
+            [PrintAction::Saved(_), PrintAction::Log(false, _)]
+        ));
+        assert_eq!(panel.busy, Some("B"));
+        assert_eq!(panel.report.as_ref().unwrap().name, "B");
+        assert!(!panel.previewing && panel.error.is_none());
+    }
+
+    #[test]
+    fn close_and_reopen_ignores_old_preview() {
+        let mut panel = PrintPanel::default();
+        let dir = unrealizer_print::work_dir().unwrap();
+        let path = dir.join("A.glb");
+        std::fs::write(&path, "model").unwrap();
+        panel.open = true;
+        panel.begin_stage(&Source {
+            path: path.clone(),
+            ..Default::default()
+        });
+        panel.gltf = Some(path.clone());
+        panel.busy = Some("Preview");
+        let old = panel.request;
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |_| {
+            panel.ui(&ctx);
+        });
+        out.textures_delta.clear();
+        assert!(!panel.open);
+        panel.open_for(&ctx, &path, None);
+        panel.tx.send((old, late_preview())).unwrap();
+        assert!(frame(&mut panel).is_empty());
+        assert!(!panel.previewing && panel.busy.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn back_to_asset_invalidates_pending_preview() {
+        let mut panel = PrintPanel::default();
+        panel.open = true;
+        panel.previewing = true;
+        let old = panel.request;
+        let mut actions = Vec::new();
+        panel.back_to_asset(&mut actions);
+        assert!(matches!(actions.as_slice(), [PrintAction::RestoreAsset]));
+        panel.tx.send((old, late_preview())).unwrap();
+        assert!(frame(&mut panel).is_empty());
+        assert!(!panel.previewing);
+    }
+
+    #[test]
+    fn returning_to_same_asset_rejects_first_stage() {
+        let mut panel = PrintPanel::default();
+        let a = source("A.glb");
+        panel.begin_stage(&a);
+        let old = panel.request;
+        panel.begin_stage(&source("B.glb"));
+        panel.begin_stage(&a);
+        panel.busy = Some("Reading");
+        panel
+            .tx
+            .send((old, Msg::Staged(a.clone(), Err(anyhow::anyhow!("old")))))
+            .unwrap();
+        panel.ui(&egui::Context::default());
+        assert!(panel.busy.is_some() && panel.error.is_none());
+        for (id, file) in [(panel.request, "new.gltf"), (old, "old.gltf")] {
+            panel
+                .tx
+                .send((id, Msg::Staged(a.clone(), Ok((file.into(), vec![])))))
+                .unwrap();
+        }
+        panel.ui(&egui::Context::default());
+        assert_eq!(panel.gltf.as_deref(), Some(Path::new("new.gltf")));
+    }
+
+    #[test]
+    fn restage_changed_or_failed_source_keeps_destination() {
+        let mut panel = PrintPanel::default();
+        let dir = unrealizer_print::work_dir().unwrap();
+        let source = Source {
+            path: dir.join("A.recipe.json"),
+            ..Default::default()
+        };
+        std::fs::write(&source.path, "{}").unwrap();
+        assert!(panel.begin_stage(&source));
+        panel.output = "custom.stl".into();
+        panel.output_changed();
+        panel.gltf = Some("A.gltf".into());
+        assert!(!panel.begin_stage(&source));
+        panel.modified = Some(std::time::SystemTime::UNIX_EPOCH);
+        assert!(panel.begin_stage(&source));
+        assert!(panel.gltf.is_none());
+        panel.error = Some("failed".into());
+        assert!(panel.begin_stage(&source));
+        assert!(panel.error.is_none());
+        assert_eq!(panel.output, "custom.stl");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn suggested_print_avoids_existing_parts_and_textures() {
+        let dir = unrealizer_print::work_dir().unwrap();
+        let mut panel = PrintPanel::default();
+        let path = dir.join("Hero-print.3mf");
+        panel.suggested = Some(path.clone());
+        assert_eq!(panel.export_path().unwrap(), path);
+        for name in [
+            "Hero-print.3mf",
+            "Hero-print-2_01_base.stl",
+            "Hero-print-3.mtl",
+            "Hero-print-4_textures",
+        ] {
+            std::fs::write(dir.join(name), "keep").unwrap();
+        }
+        let free = dir.join("Hero-print-5.3mf");
+        assert_eq!(panel.export_path().unwrap(), free);
+        assert_eq!(Path::new(&panel.output), free);
+        panel.pending_exports.push((0, free));
+        assert_eq!(panel.export_path().unwrap(), dir.join("Hero-print-6.3mf"));
+        panel.output = path.display().to_string();
+        panel.output_changed();
+        assert_eq!(panel.export_path().unwrap(), path);
+        assert_eq!(std::fs::read(path).unwrap(), b"keep");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn duplicate_clip_uses_selected_index() {
+        let mut panel = PrintPanel::default();
+        panel.anims = ["Walk", "WALK", "Idle"]
+            .map(|name| AnimationInfo {
+                name: name.into(),
+                frames: 2,
+                duration: 1.,
+            })
+            .into();
+        panel.anim = Some(0);
+        assert_eq!(panel.pose().animation.as_deref(), Some("Walk"));
+        panel.anim = Some(1);
+        assert_eq!(panel.pose().animation.as_deref(), Some("1"));
+        panel.anims[2].name = "1".into();
+        assert_eq!(panel.pose().animation.as_deref(), Some("01"));
+    }
+
+    #[test]
+    fn edited_extension_updates_format() {
+        let mut panel = PrintPanel::default();
+        panel.output = "model.STL".into();
+        panel.output_changed();
+        assert_eq!(panel.format, Format::Stl);
+        panel.output = "model.obj".into();
+        panel.output_changed();
+        assert_eq!(panel.format, Format::Obj);
+    }
+
+    #[test]
+    fn preview_respects_filament_count() {
+        let mesh = unrealizer_print::Mesh {
+            positions: vec![
+                [0., 0., 0.].into(),
+                [1., 0., 0.].into(),
+                [0., 1., 0.].into(),
+                [1., 1., 0.].into(),
+            ],
+            triangles: vec![[0, 1, 2], [1, 3, 2]],
+            material: vec![0, 0],
+            colors: vec![[0, 255, 0, 255], [0, 0, 255, 255]],
+            ..Default::default()
+        };
+        let job = PrintJob {
+            name: "test".into(),
+            parts: vec![unrealizer_print::Part {
+                name: "body".into(),
+                mesh,
+            }],
+            materials: vec![],
+        };
+        let preview = preview_mesh(&job, 0., ColorMode::Palette(1));
+        assert_eq!(preview.sections.len(), 1);
+        assert_eq!(preview.materials.len(), 2);
+        assert_eq!(preview.materials[1].name, "Too thin");
+        assert_eq!(
+            preview_mesh(&job, 0., ColorMode::Palette(2)).sections.len(),
+            2
+        );
+    }
+
     #[test]
     fn stale_stage_cannot_replace_another_object_in_the_same_package() {
         let source = |asset: &str| Source {
@@ -804,7 +1195,10 @@ mod tests {
         panel.busy = Some("Reading");
         panel
             .tx
-            .send(Msg::Staged(source("A"), Ok(("A.gltf".into(), Vec::new()))))
+            .send((
+                panel.request,
+                Msg::Staged(source("A"), Ok(("A.gltf".into(), Vec::new()))),
+            ))
             .unwrap();
         let ctx = egui::Context::default();
         panel.ui(&ctx);
@@ -812,7 +1206,10 @@ mod tests {
         assert!(panel.busy.is_some());
         panel
             .tx
-            .send(Msg::Staged(source("B"), Ok(("B.gltf".into(), Vec::new()))))
+            .send((
+                panel.request,
+                Msg::Staged(source("B"), Ok(("B.gltf".into(), Vec::new()))),
+            ))
             .unwrap();
         panel.ui(&ctx);
         assert_eq!(panel.gltf.as_deref(), Some(Path::new("B.gltf")));
@@ -830,7 +1227,7 @@ mod tests {
         let mut panel = PrintPanel::default();
         panel
             .tx
-            .send(Msg::Preview(Ok((mesh, Box::default()))))
+            .send((panel.request, Msg::Preview(Ok((mesh, Box::default())))))
             .unwrap();
         assert!(panel.ui(&egui::Context::default()).is_empty());
         assert!(!panel.previewing);

@@ -209,7 +209,10 @@ fn live_e2e_ut3_krall_precision_port_if_ut2004_installed() {
         return;
     }
     let source = repo_root().join("test-assets/CH_Krall_Cine.upk");
-    assert!(source.is_file(), "missing {}", source.display());
+    if !source.is_file() {
+        eprintln!("skipping: missing local test asset {}", source.display());
+        return;
+    }
     let out_dir = clean_profile().join("out_krall_precision");
     let _ = std::fs::remove_dir_all(&out_dir);
 
@@ -261,6 +264,11 @@ fn live_e2e_sandboxed_ucc_compile_and_overwrite_guard() {
     if !native_ut2004.join("System/ucc-bin-amd64").exists() {
         return;
     }
+    let source = repo_root().join("test-assets/K_Female.ukx");
+    if !source.is_file() {
+        eprintln!("skipping: missing local test asset {}", source.display());
+        return;
+    }
 
     let sandbox = clean_profile().join("ut2004_ucc_sandbox");
     let _ = std::fs::remove_dir_all(&sandbox);
@@ -301,7 +309,6 @@ fn live_e2e_sandboxed_ucc_compile_and_overwrite_guard() {
         }
     }
 
-    let source = repo_root().join("test-assets/K_Female.ukx");
     let out_dir = clean_profile().join("out_k_female_compile");
     let _ = std::fs::remove_dir_all(&out_dir);
 

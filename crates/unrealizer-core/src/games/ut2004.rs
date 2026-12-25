@@ -285,6 +285,32 @@ fn unique_import(base: &str, team: bool, used: &mut HashSet<String>) -> String {
     }
 }
 
+/// Import names for the textures of one package. Slots showing the same
+/// picture share a name; another picture of that name gets its own.
+#[derive(Default)]
+struct PictureImports {
+    used: HashSet<String>,
+    /// Raw name, picture and import name.
+    done: Vec<(String, Option<Vec<u8>>, String)>,
+}
+
+impl PictureImports {
+    /// The import name for `raw`, and whether it is a new one.
+    fn name(&mut self, raw: &str, picture: Option<&[u8]>) -> (String, bool) {
+        let known = self
+            .done
+            .iter()
+            .find(|(name, other, _)| name == raw && other.as_deref() == picture);
+        if let Some((_, _, import)) = known {
+            return (import.clone(), false);
+        }
+        let import = unique_import(&import_name(raw), false, &mut self.used);
+        self.done
+            .push((raw.into(), picture.map(<[u8]>::to_vec), import.clone()));
+        (import, true)
+    }
+}
+
 /// Red, blue, green and gold skins for one mesh slot (UT2004 team order).
 /// `neutral` replaces a stock `PlayerSkins` reference, which cannot take new
 /// `_<team>` siblings, with an imported copy.
@@ -701,19 +727,18 @@ pub fn static_mesh_files(
 "
     );
     let mut material_names = Vec::new();
-    let mut imported = std::collections::HashSet::new();
+    let mut imports = PictureImports::default();
     for i in 0..mesh.materials.len().max(1) {
         match closure.textures.get(i).and_then(Option::as_ref) {
             Some(t) => {
-                let tex = super::sanitize_name(&t.name);
-                if imported.insert(tex.clone()) {
-                    if let Some(tga) = encode_tga(t) {
-                        files.insert(PathBuf::from(format!("{name}/Textures/{tex}.tga")), tga);
-                        let _ = writeln!(
-                            uc,
-                            "#exec TEXTURE IMPORT NAME={tex} FILE=Textures\\{tex}.tga GROUP=Skins MIPS=ON"
-                        );
-                    }
+                let tga = encode_tga(t);
+                let (tex, is_new) = imports.name(&t.name, tga.as_deref());
+                if let Some(tga) = tga.filter(|_| is_new) {
+                    files.insert(PathBuf::from(format!("{name}/Textures/{tex}.tga")), tga);
+                    let _ = writeln!(
+                        uc,
+                        "#exec TEXTURE IMPORT NAME={tex} FILE=Textures\\{tex}.tga GROUP=Skins MIPS=ON"
+                    );
                 }
                 material_names.push(tex);
             }
@@ -753,40 +778,34 @@ pub fn weapon_files(weapon: &MixedWeapon, name: &str) -> Result<HashMap<PathBuf,
     let mut tga_imports = Vec::new();
     let slot_count = mesh.materials.len().max(closure.textures.len()).max(1);
     let anim_name = format!("{name}Anim");
-    let mut used_names = HashSet::from([name, &mesh_name, &anim_name].map(str::to_ascii_lowercase));
-    let mut sanitized_by_raw: HashMap<String, String> = HashMap::new();
+    let mut imports = PictureImports {
+        used: HashSet::from([name, &mesh_name, &anim_name].map(str::to_ascii_lowercase)),
+        ..Default::default()
+    };
     let mut encoded_tex = HashSet::new();
     for i in 0..slot_count {
         if let Some(tex) = closure.textures.get(i).and_then(Option::as_ref) {
-            let clean = if let Some(existing) = sanitized_by_raw.get(&tex.name) {
-                existing.clone()
-            } else {
-                let candidate = unique_import(&import_name(&tex.name), false, &mut used_names);
-                sanitized_by_raw.insert(tex.name.clone(), candidate.clone());
-                if let Some(tga) = encode_tga(tex) {
-                    let pot = tex
-                        .base()
-                        .is_some_and(|m| m.width.is_power_of_two() && m.height.is_power_of_two());
-                    files.insert(
-                        PathBuf::from(format!("{name}/Textures/{candidate}.tga")),
-                        tga,
-                    );
-                    encoded_tex.insert(candidate.clone());
-                    let tex_flags = match (pot, TexAlpha::from_tex(tex)) {
-                        // Drawn alpha-blended (bAlphaTexture), like UE2 glass.
-                        (false, TexAlpha::Alpha) => "MIPS=OFF ALPHA=1",
-                        (false, TexAlpha::Masked) => "MIPS=OFF FLAGS=2",
-                        (false, TexAlpha::Opaque) => "MIPS=OFF",
-                        (true, TexAlpha::Alpha) => "MIPS=ON DXT=5 ALPHA=1",
-                        (true, TexAlpha::Masked) => "MIPS=ON DXT=5 FLAGS=2",
-                        (true, TexAlpha::Opaque) => "MIPS=ON DXT=1 ALPHA=0",
-                    };
-                    tga_imports.push(format!(
-                        "#exec TEXTURE IMPORT NAME={candidate} FILE=Textures\\{candidate}.tga GROUP=Skins {tex_flags}"
-                    ));
-                }
-                candidate
-            };
+            let tga = encode_tga(tex);
+            let (clean, is_new) = imports.name(&tex.name, tga.as_deref());
+            if let Some(tga) = tga.filter(|_| is_new) {
+                let pot = tex
+                    .base()
+                    .is_some_and(|m| m.width.is_power_of_two() && m.height.is_power_of_two());
+                files.insert(PathBuf::from(format!("{name}/Textures/{clean}.tga")), tga);
+                encoded_tex.insert(clean.clone());
+                let tex_flags = match (pot, TexAlpha::from_tex(tex)) {
+                    // Drawn alpha-blended (bAlphaTexture), like UE2 glass.
+                    (false, TexAlpha::Alpha) => "MIPS=OFF ALPHA=1",
+                    (false, TexAlpha::Masked) => "MIPS=OFF FLAGS=2",
+                    (false, TexAlpha::Opaque) => "MIPS=OFF",
+                    (true, TexAlpha::Alpha) => "MIPS=ON DXT=5 ALPHA=1",
+                    (true, TexAlpha::Masked) => "MIPS=ON DXT=5 FLAGS=2",
+                    (true, TexAlpha::Opaque) => "MIPS=ON DXT=1 ALPHA=0",
+                };
+                tga_imports.push(format!(
+                    "#exec TEXTURE IMPORT NAME={clean} FILE=Textures\\{clean}.tga GROUP=Skins {tex_flags}"
+                ));
+            }
             material_names.push(clean);
         } else {
             material_names.push(format!("material_{i}"));
@@ -1301,6 +1320,65 @@ mod tests {
             assert!(name.len() <= 63 && used.insert(name.to_ascii_lowercase()));
             assert!(files.contains_key(&PathBuf::from(format!("Gun/Textures/{name}.tga"))));
             assert!(uc.contains(&format!("TEXTURE IMPORT NAME={name} ")));
+        }
+    }
+
+    #[test]
+    fn same_named_pictures_get_their_own_import() {
+        let red = {
+            let mut t = IrTexture::new("Skin");
+            t.push_mip(IrTextureMip::new(2, 1, vec![255, 0, 0, 255, 255, 0, 0, 255]).unwrap())
+                .unwrap();
+            t
+        };
+        let mut blue = red.clone();
+        blue.mips[0].pixels = vec![0, 0, 255, 255, 0, 0, 255, 255];
+        let textures = vec![Some(red.clone()), Some(blue.clone()), Some(red.clone())];
+
+        let mut c = closure();
+        c.textures = textures.clone();
+        let weapon = MixedWeapon {
+            name: "Gun".into(),
+            closure: c,
+            parts: Default::default(),
+            sockets: vec![],
+            fire_modes: vec![],
+        };
+        let gun = weapon_files(&weapon, "Gun").unwrap();
+        let slots = crate::assets::psk::inspect_psk(&gun[Path::new("Gun/Models/Gun.psk")])
+            .unwrap()
+            .materials;
+        assert_eq!(slots, ["Skin", "Skin_1", "Skin"]);
+
+        let mut mesh = weapon.closure.character.mesh.clone();
+        mesh.name = "Crate".into();
+        let crates = static_mesh_files(
+            &crate::convert::map::StaticMeshClosure {
+                mesh,
+                materials: vec![None; 3],
+                textures,
+                texture_status: vec![],
+                collision: vec![],
+                normal_textures: vec![],
+                hulls: vec![],
+            },
+            "CratePkg",
+        );
+
+        for (files, package) in [(&gun, "Gun"), (&crates, "CratePkg")] {
+            for (name, texture) in [("Skin", &red), ("Skin_1", &blue)] {
+                assert_eq!(
+                    files[&PathBuf::from(format!("{package}/Textures/{name}.tga"))],
+                    encode_tga(texture).unwrap()
+                );
+                let uc = &files[&PathBuf::from(format!("{package}/Classes/{package}.uc"))];
+                assert_eq!(
+                    String::from_utf8_lossy(uc)
+                        .matches(&format!("TEXTURE IMPORT NAME={name} "))
+                        .count(),
+                    1
+                );
+            }
         }
     }
 

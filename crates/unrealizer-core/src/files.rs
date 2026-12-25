@@ -6,6 +6,7 @@
 //! stops a command from writing over its own input, over a game file, or over
 //! another file it has just written.
 
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{Error, ErrorKind, Result, Write};
 use std::path::{Path, PathBuf};
@@ -94,23 +95,29 @@ fn create_temp(dir: &Path) -> Result<(PathBuf, std::fs::File)> {
     }
 }
 
-/// Whether both paths are the same existing file, also through links.
-pub fn same_file(a: &Path, b: &Path) -> bool {
+/// Device and file number, or the real path where the system has none.
+#[cfg(unix)]
+type FileId = (u64, u64);
+#[cfg(not(unix))]
+type FileId = String;
+
+/// Which existing file `path` is, also through links.
+fn file_id(path: &Path) -> Option<FileId> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        match (std::fs::metadata(a), std::fs::metadata(b)) {
-            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
-            _ => false,
-        }
+        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
     }
     #[cfg(not(unix))]
     {
-        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-            (Ok(a), Ok(b)) => same_name(a.as_os_str(), b.as_os_str()),
-            _ => false,
-        }
+        let real = std::fs::canonicalize(path).ok()?;
+        Some(real.to_string_lossy().to_lowercase())
     }
+}
+
+/// Whether both paths are the same existing file, also through links.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    file_id(a).is_some_and(|a| file_id(b) == Some(a))
 }
 
 /// Whether writing to both paths would write one file, also when it does not
@@ -168,7 +175,10 @@ pub fn is_game_file(path: &Path) -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct OutputGuard {
     inputs: Vec<PathBuf>,
-    outputs: Vec<PathBuf>,
+    /// The outputs so far by lower-case file name.
+    outputs: HashMap<String, Vec<PathBuf>>,
+    /// The outputs that were on disk already, by the file they are.
+    existing: HashMap<FileId, PathBuf>,
 }
 
 impl OutputGuard {
@@ -209,6 +219,10 @@ impl OutputGuard {
     }
 
     fn check_input(&self, path: &Path) -> Result<()> {
+        // A file that is not there yet can't be one the command reads.
+        if !path.exists() {
+            return Ok(());
+        }
         match self.inputs.iter().find(|input| same_file(input, path)) {
             Some(input) => Err(refuse(format!(
                 "refusing to overwrite the source file {}; choose another output name",
@@ -219,13 +233,27 @@ impl OutputGuard {
     }
 
     fn claim(&mut self, path: &Path) -> Result<()> {
-        if self.outputs.iter().any(|o| same_destination(o, path)) {
+        let name = path.file_name().unwrap_or_default();
+        let name = name.to_string_lossy().to_lowercase();
+        let id = file_id(path);
+        // Two names are one file only through a link, so only equal names and
+        // the file itself need a closer look. Exports can have thousands of
+        // files, often on a network drive.
+        let linked = id.as_ref().and_then(|id| self.existing.get(id));
+        let mut candidates = self.outputs.get(&name).into_iter().flatten().chain(linked);
+        if candidates.any(|o| same_destination(o, path)) {
             return Err(refuse(format!(
                 "two outputs would both be written to {}; choose another name for one of them",
                 path.display()
             )));
         }
-        self.outputs.push(path.to_path_buf());
+        if let Some(id) = id {
+            self.existing.insert(id, path.to_path_buf());
+        }
+        self.outputs
+            .entry(name)
+            .or_default()
+            .push(path.to_path_buf());
         Ok(())
     }
 }
@@ -378,6 +406,15 @@ mod tests {
         let mut guard = OutputGuard::new([&src]);
         assert!(guard.export(&soft).is_err());
         assert!(guard.export(&hard).is_err());
+
+        // Two outputs that are one file under different names.
+        let mut guard = OutputGuard::default();
+        guard.export(&hard).unwrap();
+        assert!(guard.export(&soft).is_err());
+        assert!(guard.export(&src).is_err());
+        // The same name in another folder is another file.
+        guard.export(&dir.0.join("textures/hard.png")).unwrap();
+        guard.export(&dir.0.join("HARD.png")).unwrap();
     }
 
     #[test]

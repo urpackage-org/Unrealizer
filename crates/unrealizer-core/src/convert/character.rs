@@ -1176,7 +1176,7 @@ fn apply_script_skins(
         };
         let start = usize::try_from(e.serial_offset).ok()?;
         let bytes = data.get(start..start.checked_add(usize::try_from(e.serial_size).ok()?)?)?;
-        let text = crate::script::source::text_buffer_text(bytes, pkg.header.generation)?;
+        let text = crate::script::source::package_text_buffer(bytes, &pkg.header)?;
         let script = ue1::parse_import_script(&text);
         let sm = script
             .meshes

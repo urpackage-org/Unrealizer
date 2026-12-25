@@ -22,7 +22,7 @@ use unrealizer_core::script::index::ClassIndex;
 use unrealizer_core::script::lexer::{line_of, tokenize, word_at, TokenKind};
 use unrealizer_core::script::outline::{outline, MemberKind};
 use unrealizer_core::script::source::{
-    find_uc_files, read_package_scripts, read_uc_file, ClassSource,
+    find_uc_files, read_package_scripts, read_uc_file, ClassSource, TextEncoding,
 };
 use unrealizer_core::script::templates::{self, Place, TemplateKind};
 use unrealizer_core::script::Dialect;
@@ -78,8 +78,8 @@ struct Buffer {
     text: String,
     saved: String,
     crlf: bool,
-    /// True when original disk bytes were valid UTF-8 (preserve UTF-8 on save).
-    utf8: bool,
+    /// How the file on disk stores its text, so that saving keeps it.
+    encoding: TextEncoding,
     dialect: Dialect,
     /// Where the text came from, for the tab tooltip.
     origin: PathBuf,
@@ -95,6 +95,20 @@ impl Buffer {
 
     fn dirty(&self) -> bool {
         self.text != self.saved
+    }
+
+    fn name(&self) -> String {
+        self.path
+            .as_ref()
+            .map(|p| file_name(p))
+            .unwrap_or_else(|| self.class.clone())
+    }
+
+    /// Whether saving to `path` would drop text this buffer never showed.
+    fn changed_on_disk(&self, path: &Path) -> bool {
+        let same = |a: &str, b: &str| a.replace("\r\n", "\n") == b.replace("\r\n", "\n");
+        read_uc_file(path, self.dialect)
+            .is_ok_and(|disk| !same(&disk.text, &self.saved) && !same(&disk.text, &self.text))
     }
 }
 
@@ -152,6 +166,8 @@ pub struct ScriptEditor {
     bottom: BottomTab,
     pending_register: Option<CompilePlan>,
     pending_close: Option<u64>,
+    /// A buffer that was not saved because its file changed on disk.
+    pending_overwrite: Option<u64>,
     new_mod: Option<NewMod>,
     highlight: HighlightCache,
     help: Option<(String, Option<SymbolHelp>)>,
@@ -190,6 +206,7 @@ impl Default for ScriptEditor {
             bottom: BottomTab::Problems,
             pending_register: None,
             pending_close: None,
+            pending_overwrite: None,
             new_mod: None,
             highlight: HighlightCache::default(),
             help: None,
@@ -212,12 +229,7 @@ impl ScriptEditor {
         self.buffers
             .iter()
             .filter(|b| b.dirty())
-            .map(|b| {
-                b.path
-                    .as_ref()
-                    .map(|p| file_name(p))
-                    .unwrap_or_else(|| b.class.clone())
-            })
+            .map(Buffer::name)
             .collect()
     }
 
@@ -531,8 +543,8 @@ impl ScriptEditor {
                         }
                         self.index.insert(src.clone());
                     }
-                    let (crlf, utf8) = file_encoding_flags(path);
-                    self.open_buffer(src, Some(path.to_path_buf()), crlf, utf8);
+                    let (crlf, encoding) = file_format(path);
+                    self.open_buffer(src, Some(path.to_path_buf()), crlf, encoding);
                 }
                 Err(e) => self.note(theme::error(), format!("{}: {e}", path.display())),
             },
@@ -638,7 +650,7 @@ impl ScriptEditor {
         src: ClassSource,
         path: Option<PathBuf>,
         crlf: bool,
-        utf8: bool,
+        encoding: TextEncoding,
     ) -> usize {
         let norm_path = path.as_deref().map(normalize_script_path);
         if let Some(i) = self
@@ -667,7 +679,7 @@ impl ScriptEditor {
             saved: src.text.clone(),
             text: src.text,
             crlf,
-            utf8,
+            encoding,
             dialect: src.dialect,
             goto_line: None,
             cursor: 0,
@@ -700,13 +712,15 @@ impl ScriptEditor {
         let i = match existing {
             Some(i) => i,
             None => {
-                let (crlf, utf8) = path.as_deref().map_or((false, true), file_encoding_flags);
+                let (crlf, encoding) = path
+                    .as_deref()
+                    .map_or((false, TextEncoding::Utf8), file_format);
                 // A folder scan can finish after a newer save.
                 let src = path
                     .as_deref()
                     .and_then(|p| read_uc_file(p, src.dialect).ok())
                     .unwrap_or(src);
-                self.open_buffer(src, path, crlf, utf8)
+                self.open_buffer(src, path, crlf, encoding)
             }
         };
         self.active = Some(i);
@@ -725,7 +739,20 @@ impl ScriptEditor {
         }
     }
 
+    /// Save a buffer, unless another program changed its file since it was
+    /// opened. Then ask first.
     fn save(&mut self, i: usize) -> bool {
+        let b = &self.buffers[i];
+        if b.path.as_deref().is_some_and(|p| b.changed_on_disk(p)) {
+            let msg = format!("{} was changed by another program; not saved.", b.name());
+            self.pending_overwrite = Some(b.uid);
+            self.note(theme::warn(), msg);
+            return false;
+        }
+        self.write(i)
+    }
+
+    fn write(&mut self, i: usize) -> bool {
         let b = &mut self.buffers[i];
         let Some(path) = b.path.clone() else {
             return false;
@@ -735,7 +762,7 @@ impl ScriptEditor {
         } else {
             b.text.clone()
         };
-        let bytes = encode_script_bytes(text, b.utf8);
+        let bytes = b.encoding.encode(&text);
         let result = crate::prefs::non_empty_parent(&path)
             .map_or(Ok(()), std::fs::create_dir_all)
             .and_then(|_| write_atomic(&path, &bytes));
@@ -809,6 +836,19 @@ impl ScriptEditor {
 
     fn create_mod(&mut self, m: &NewMod) {
         let (classes, system, config) = self.mod_layout(&m.package);
+        // A compiled package without sources is someone else's mod, and
+        // compiling a new one of that name would replace it.
+        let built = system.join(format!("{}.u", m.package));
+        if built.is_file() && !classes.is_dir() {
+            self.note(
+                theme::error(),
+                format!(
+                    "{} already exists. Pick another package name.",
+                    built.display()
+                ),
+            );
+            return;
+        }
         let files = templates::render(m.kind, m.dialect, &m.package, &m.name);
         let mut primary = None;
         for f in files {
@@ -851,8 +891,8 @@ impl ScriptEditor {
             if f.place == Place::Classes {
                 self.index.insert(src.clone());
             }
-            let (crlf, utf8) = file_encoding_flags(&path);
-            let i = self.open_buffer(src, Some(path), crlf, utf8);
+            let (crlf, encoding) = file_format(&path);
+            let i = self.open_buffer(src, Some(path), crlf, encoding);
             if main {
                 primary = Some(i);
             }
@@ -892,7 +932,7 @@ impl ScriptEditor {
             self.open_path(&egui::Context::default(), &path);
             return;
         }
-        let i = self.open_buffer(src, Some(path), true, true);
+        let i = self.open_buffer(src, Some(path), true, TextEncoding::Utf8);
         self.buffers[i].saved.clear(); // unsaved until the user saves
         self.reindex(i);
     }
@@ -1051,6 +1091,7 @@ impl ScriptEditor {
         self.new_mod_window(&ctx);
         self.register_window(&ctx);
         self.close_confirm_window(&ctx);
+        self.overwrite_window(&ctx);
         if self.busy.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -1901,6 +1942,75 @@ impl ScriptEditor {
         }
     }
 
+    fn overwrite_window(&mut self, ctx: &egui::Context) {
+        let Some(uid) = self.pending_overwrite else {
+            return;
+        };
+        let Some(i) = self.buffers.iter().position(|b| b.uid == uid) else {
+            self.pending_overwrite = None;
+            return;
+        };
+        let name = self.buffers[i].name();
+        let mut keep_mine = None;
+        let mut cancel = false;
+        egui::Window::new("File changed on disk")
+            .collapsible(false)
+            .resizable(false)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Another program changed {name} after you opened it here."
+                ));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Overwrite")
+                        .on_hover_text("Save your text and drop the other program's changes.")
+                        .clicked()
+                    {
+                        keep_mine = Some(true);
+                    }
+                    if ui
+                        .button("Reload")
+                        .on_hover_text("Load the file again and drop your unsaved edits.")
+                        .clicked()
+                    {
+                        keep_mine = Some(false);
+                    }
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+        if let Some(keep_mine) = keep_mine {
+            self.settle_overwrite(i, keep_mine);
+        } else if cancel {
+            self.pending_overwrite = None;
+        }
+    }
+
+    /// Write the buffer over the changed file, or load that file again.
+    fn settle_overwrite(&mut self, i: usize, keep_mine: bool) {
+        self.pending_overwrite = None;
+        if keep_mine {
+            if self.write(i) {
+                self.reindex(i);
+            }
+            return;
+        }
+        let b = &mut self.buffers[i];
+        let Some(path) = b.path.clone() else { return };
+        match read_uc_file(&path, b.dialect) {
+            Ok(src) => {
+                (b.crlf, b.encoding) = file_format(&path);
+                b.saved = src.text.clone();
+                b.text = src.text;
+                b.cursor = 0;
+                self.reindex(i);
+            }
+            Err(e) => self.note(theme::error(), format!("{}: {e}", path.display())),
+        }
+    }
+
     fn close_confirm_window(&mut self, ctx: &egui::Context) {
         let Some(uid) = self.pending_close else {
             return;
@@ -1913,11 +2023,7 @@ impl ScriptEditor {
             self.close_buffer(i);
             return;
         }
-        let name = self.buffers[i]
-            .path
-            .as_ref()
-            .map(|p| file_name(p))
-            .unwrap_or_else(|| self.buffers[i].class.clone());
+        let name = self.buffers[i].name();
         let can_save = self.buffers[i].path.is_some();
         enum CloseAction {
             SaveAndClose,
@@ -2122,24 +2228,14 @@ fn same_dir(a: &Path, b: &Path) -> bool {
             .eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
-fn file_encoding_flags(path: &Path) -> (bool, bool) {
+/// Whether the file has Windows line ends, and how it stores its text.
+fn file_format(path: &Path) -> (bool, TextEncoding) {
     match std::fs::read(path) {
-        Ok(b) => (
-            b.windows(2).any(|w| w == b"\r\n"),
-            std::str::from_utf8(&b).is_ok(),
-        ),
-        Err(_) => (false, true),
-    }
-}
-
-fn encode_script_bytes(text: String, utf8: bool) -> Vec<u8> {
-    if utf8 {
-        return text.into_bytes();
-    }
-    if text.chars().all(|c| (c as u32) < 256) {
-        text.chars().map(|c| c as u8).collect()
-    } else {
-        text.into_bytes()
+        Ok(b) => {
+            let encoding = TextEncoding::of(&b);
+            (encoding.decode(&b).contains("\r\n"), encoding)
+        }
+        Err(_) => (false, TextEncoding::Utf8),
     }
 }
 
@@ -2468,9 +2564,83 @@ mod tests {
     }
 
     #[test]
-    fn encode_script_bytes_preserves_original_encoding() {
-        assert_eq!(encode_script_bytes("café".into(), true), "café".as_bytes());
-        assert_eq!(encode_script_bytes("café".into(), false), b"caf\xe9");
+    fn saving_preserves_the_original_encoding() {
+        with_editor(|ed, root| {
+            let path = root.join("Mod.uc");
+            for encoding in [
+                TextEncoding::Utf8,
+                TextEncoding::Latin1,
+                TextEncoding::Utf16Le,
+                TextEncoding::Utf16Be,
+            ] {
+                std::fs::write(&path, encoding.encode("// café\r\n")).unwrap();
+                ed.open_path(&egui::Context::default(), &path);
+                let i = ed.active.unwrap();
+                assert_eq!(ed.buffers[i].text, "// café\n");
+                ed.buffers[i].text.push_str("// é\n");
+                assert!(ed.save(i));
+                assert_eq!(
+                    std::fs::read(&path).unwrap(),
+                    encoding.encode("// café\r\n// é\r\n"),
+                    "{encoding:?}"
+                );
+                ed.close_buffer(i);
+            }
+        });
+    }
+
+    #[test]
+    fn saving_asks_before_dropping_another_programs_changes() {
+        with_editor(|ed, root| {
+            let path = root.join("Mod.uc");
+            std::fs::write(&path, "one\r\n").unwrap();
+            ed.open_path(&egui::Context::default(), &path);
+            let i = ed.active.unwrap();
+            let read = || std::fs::read_to_string(&path).unwrap();
+            // Saving twice is fine, also with pasted Windows line ends.
+            ed.buffers[i].text = "mine\r\n".into();
+            assert!(ed.save(i) && ed.save(i));
+            assert_eq!(read(), "mine\r\n");
+
+            std::fs::write(&path, "theirs\r\n").unwrap();
+            ed.buffers[i].text = "mine two\n".into();
+            assert!(!ed.save(i));
+            assert!(!ed.save_all_dirty());
+            assert_eq!(read(), "theirs\r\n");
+            assert_eq!(ed.pending_overwrite, Some(ed.buffers[i].uid));
+            ed.settle_overwrite(i, true);
+            assert_eq!(read(), "mine two\r\n");
+            assert!(ed.pending_overwrite.is_none() && !ed.buffers[i].dirty());
+
+            std::fs::write(&path, "theirs\n").unwrap();
+            ed.buffers[i].text = "mine three\n".into();
+            assert!(!ed.save(i));
+            ed.settle_overwrite(i, false);
+            assert_eq!(ed.buffers[i].text, "theirs\n");
+            assert_eq!(read(), "theirs\n");
+            assert!(!ed.has_dirty_buffers());
+        });
+    }
+
+    #[test]
+    fn new_mod_leaves_a_compiled_package_alone() {
+        with_editor(|ed, root| {
+            let built = root.join("System/Alpha.u");
+            std::fs::create_dir_all(built.parent().unwrap()).unwrap();
+            std::fs::write(&built, "someone else's mod").unwrap();
+            ed.create_mod(&test_mod());
+            assert!(ed.buffers.is_empty());
+            assert!(!root.join("Alpha").exists());
+            assert!(ed
+                .messages
+                .iter()
+                .any(|(_, m)| m.contains("already exists")));
+
+            // With its sources it is the user's own mod.
+            std::fs::create_dir_all(root.join("Alpha/Classes")).unwrap();
+            ed.create_mod(&test_mod());
+            assert!(!ed.buffers.is_empty());
+        });
     }
 
     #[test]
@@ -2484,7 +2654,7 @@ mod tests {
             text: "class MyMod extends Mutator;\n// edited".into(),
             saved: "class MyMod extends Mutator;".into(),
             crlf: false,
-            utf8: true,
+            encoding: TextEncoding::Utf8,
             dialect: Dialect::Ue2,
             origin: "/tmp/MyMod.uc".into(),
             goto_line: None,
@@ -2498,7 +2668,7 @@ mod tests {
             text: "class CleanMod extends Mutator;".into(),
             saved: "class CleanMod extends Mutator;".into(),
             crlf: false,
-            utf8: true,
+            encoding: TextEncoding::Utf8,
             dialect: Dialect::Ue2,
             origin: "/tmp/CleanMod.uc".into(),
             goto_line: None,
@@ -2544,8 +2714,8 @@ mod tests {
             origin: file.clone(),
             from_package: false,
         };
-        let i1 = ed.open_buffer(src.clone(), Some(file.clone()), false, true);
-        let i2 = ed.open_buffer(src, Some(dot_path.clone()), false, true);
+        let i1 = ed.open_buffer(src.clone(), Some(file.clone()), false, TextEncoding::Utf8);
+        let i2 = ed.open_buffer(src, Some(dot_path.clone()), false, TextEncoding::Utf8);
         assert_eq!(i1, i2);
         assert_eq!(ed.buffers.len(), 1);
 
@@ -2559,7 +2729,7 @@ mod tests {
             text: "class SameClass extends Actor;\n// edit 2".into(),
             saved: "class SameClass extends Actor;".into(),
             crlf: false,
-            utf8: true,
+            encoding: TextEncoding::Utf8,
             dialect: Dialect::Ue2,
             origin: file.clone(),
             goto_line: None,
@@ -2593,7 +2763,7 @@ mod tests {
             origin: path.clone(),
             from_package: false,
         };
-        let i = ed.open_buffer(src, Some(path), true, true);
+        let i = ed.open_buffer(src, Some(path), true, TextEncoding::Utf8);
         ed.buffers[i].saved.clear();
         ed.reindex(i);
         assert!(ed.index.find("MyMutator").is_some());

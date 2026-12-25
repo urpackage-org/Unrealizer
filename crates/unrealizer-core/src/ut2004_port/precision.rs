@@ -2207,6 +2207,8 @@ fn select_stock_animations(stock: &IrCharacter, slots: &[String]) -> Result<Vec<
 /// mesh space equals UT2004 pawn space (`legacy_placement == None`, `bind_scale == [1,1,1]`).
 pub fn normalize_to_pawn_space(ch: &IrCharacter) -> IrCharacter {
     let mut out = ch.clone();
+    // Turned placeholder normals would look like real ones.
+    out.mesh.ensure_smooth_normals();
     bake_non_unit_bind_scales(&mut out);
     let Some(p) = out.mesh.legacy_placement.take() else {
         out.sync_mesh_skeleton();
@@ -3259,6 +3261,24 @@ mod tests {
         let q = rotator_quat([0, 16384, 0]);
         apply_similarity_to_character(&mut ch, 0.5, &quat_to_mat3(q), q, [3., 4., 5.]);
         matches(&ch);
+    }
+
+    #[test]
+    fn placement_turns_real_normals_not_placeholders() {
+        let mut ch = standing_character();
+        assert!(crate::ir::mesh::has_placeholder_normals(&ch.mesh));
+        ch.mesh.legacy_placement = Some(crate::ir::mesh::LegacyMeshPlacement {
+            origin: [0.; 3],
+            rotation: [0, 16384, -16384],
+            scale: [2.; 3],
+        });
+        let mesh = normalize_to_pawn_space(&ch).mesh;
+        let p = |i: usize| mesh.vertices[i].position;
+        let face = vec3_cross(vec3_sub(p(2), p(0)), vec3_sub(p(1), p(0)));
+        let face = vec3_normalize(face).unwrap();
+        for v in &mesh.vertices {
+            assert!(vec3_dist(v.normal, face) < 1e-4, "{:?} {face:?}", v.normal);
+        }
     }
 
     #[test]

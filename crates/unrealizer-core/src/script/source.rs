@@ -140,13 +140,6 @@ pub fn read_package_scripts(path: &Path) -> std::io::Result<PackageScripts> {
     })
 }
 
-fn package_text_buffer(bytes: &[u8], header: &crate::package::PackageHeader) -> Option<String> {
-    if header.uses_int32_indices() {
-        return decode_text_buffer(bytes, false);
-    }
-    text_buffer_text(bytes, header.generation)
-}
-
 /// The `Text` FString of a serialized `UTextBuffer`.
 ///
 /// The buffer is `[object header][properties]Pos Top Text`, and the header
@@ -154,12 +147,14 @@ fn package_text_buffer(bytes: &[u8], header: &crate::package::PackageHeader) -> 
 /// `Text` is always the last field and runs to the end of the export, so
 /// instead of modelling every header we look for the string length prefix
 /// that ends exactly at the export end, after at least `Pos` and `Top`.
-pub(crate) fn text_buffer_text(bytes: &[u8], generation: EngineGeneration) -> Option<String> {
-    let compact = matches!(generation, EngineGeneration::Ue1 | EngineGeneration::Ue2);
-    decode_text_buffer(bytes, compact)
-}
-
-fn decode_text_buffer(bytes: &[u8], compact: bool) -> Option<String> {
+pub(crate) fn package_text_buffer(
+    bytes: &[u8],
+    header: &crate::package::PackageHeader,
+) -> Option<String> {
+    let compact = matches!(
+        header.generation,
+        EngineGeneration::Ue1 | EngineGeneration::Ue2
+    ) && !header.uses_int32_indices();
     let search = bytes.len().min(96);
     for at in 8..search {
         let mut r = BinaryReader::new(&bytes[at..]);
@@ -193,13 +188,79 @@ fn normalize_newlines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-/// Read a `.uc` file. Non-UTF-8 bytes are taken as Latin-1, like the games.
+/// How a script or ini file stores its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextEncoding {
+    Utf8,
+    /// One byte per character, like the games.
+    Latin1,
+    /// Two bytes per character after a byte order mark. Unreal's own tools
+    /// save text this way when one byte is not enough.
+    Utf16Le,
+    Utf16Be,
+}
+
+impl TextEncoding {
+    /// The encoding of a file that starts with (or is) `bytes`.
+    pub fn of(bytes: &[u8]) -> Self {
+        let wide = match bytes {
+            [0xFF, 0xFE, ..] => TextEncoding::Utf16Le,
+            [0xFE, 0xFF, ..] => TextEncoding::Utf16Be,
+            _ if std::str::from_utf8(bytes).is_ok() => return TextEncoding::Utf8,
+            _ => return TextEncoding::Latin1,
+        };
+        // Text that is not really UTF-16 must survive being saved again.
+        let valid =
+            bytes.len() % 2 == 0 && char::decode_utf16(wide.units(bytes)).all(|c| c.is_ok());
+        if valid {
+            wide
+        } else {
+            TextEncoding::Latin1
+        }
+    }
+
+    fn units(self, bytes: &[u8]) -> impl Iterator<Item = u16> + '_ {
+        bytes.as_chunks::<2>().0.iter().map(move |&c| match self {
+            TextEncoding::Utf16Be => u16::from_be_bytes(c),
+            _ => u16::from_le_bytes(c),
+        })
+    }
+
+    /// The text of a file, without its byte order mark.
+    pub fn decode(self, bytes: &[u8]) -> String {
+        let text: String = match self {
+            TextEncoding::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
+            TextEncoding::Latin1 => bytes.iter().map(|&b| b as char).collect(),
+            _ => char::decode_utf16(self.units(bytes))
+                .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .collect(),
+        };
+        match text.strip_prefix('\u{feff}') {
+            Some(rest) => rest.to_string(),
+            None => text,
+        }
+    }
+
+    /// The bytes to write for `text`. Text that has no Latin-1 form is written
+    /// as UTF-8 instead.
+    pub fn encode(self, text: &str) -> Vec<u8> {
+        let units = || std::iter::once(0xFEFF).chain(text.encode_utf16());
+        match self {
+            TextEncoding::Latin1 if text.chars().all(|c| (c as u32) < 256) => {
+                text.chars().map(|c| c as u8).collect()
+            }
+            TextEncoding::Utf8 | TextEncoding::Latin1 => text.as_bytes().to_vec(),
+            TextEncoding::Utf16Le => units().flat_map(u16::to_le_bytes).collect(),
+            TextEncoding::Utf16Be => units().flat_map(u16::to_be_bytes).collect(),
+        }
+    }
+}
+
+/// Read a `.uc` file. Bytes that are neither UTF-8 nor UTF-16 are taken as
+/// Latin-1, like the games.
 pub fn read_uc_file(path: &Path, dialect: Dialect) -> std::io::Result<ClassSource> {
     let bytes = std::fs::read(path)?;
-    let text = match String::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(e) => e.into_bytes().iter().map(|&b| b as char).collect(),
-    };
+    let text = TextEncoding::of(&bytes).decode(&bytes);
     let class = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -219,7 +280,7 @@ pub fn read_uc_file(path: &Path, dialect: Dialect) -> std::io::Result<ClassSourc
         class,
         package,
         dialect,
-        text: normalize_newlines(text.trim_start_matches('\u{feff}')),
+        text: normalize_newlines(&text),
         origin: path.to_path_buf(),
         from_package: false,
     })
@@ -274,5 +335,38 @@ mod tests {
                 Some("class X;")
             );
         }
+    }
+
+    #[test]
+    fn wide_text_files_are_read_and_written_back_unchanged() {
+        let text = "class Größe extends Actor;\r\n// 重力 😀\r\n";
+        for (encoding, start) in [
+            (TextEncoding::Utf16Le, [0xFF, 0xFE, b'c', 0]),
+            (TextEncoding::Utf16Be, [0xFE, 0xFF, 0, b'c']),
+        ] {
+            let bytes = encoding.encode(text);
+            assert_eq!(bytes[..4], start);
+            assert_eq!(TextEncoding::of(&bytes), encoding);
+            assert_eq!(encoding.decode(&bytes), text);
+        }
+        let path = std::env::temp_dir().join(format!("unrealizer-wide-{}.uc", std::process::id()));
+        std::fs::write(&path, TextEncoding::Utf16Le.encode(text)).unwrap();
+        let read = read_uc_file(&path, Dialect::Ue3);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read.unwrap().text, text.replace("\r\n", "\n"));
+
+        // Half a character, or half a pair, is not UTF-16.
+        for broken in [&[0xFF, 0xFE, b'c'][..], &[0xFF, 0xFE, 0x00, 0xD8]] {
+            assert_eq!(TextEncoding::of(broken), TextEncoding::Latin1);
+            let text = TextEncoding::Latin1.decode(broken);
+            assert_eq!(TextEncoding::Latin1.encode(&text), broken);
+        }
+        assert_eq!(TextEncoding::of(b"caf\xe9"), TextEncoding::Latin1);
+        assert_eq!(TextEncoding::of("café".as_bytes()), TextEncoding::Utf8);
+        assert_eq!(
+            TextEncoding::Latin1.encode("重"),
+            "重".as_bytes(),
+            "a character Latin-1 has no byte for"
+        );
     }
 }

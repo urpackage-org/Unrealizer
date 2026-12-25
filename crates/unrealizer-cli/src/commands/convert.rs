@@ -1047,6 +1047,17 @@ pub(crate) fn sanitize_output_stem(name: &str) -> String {
 }
 
 /// Load a reference skeletal character from a `.psk` file or a UE1/UE2/UE3 package.
+/// The biggest skeletal mesh: packages hold loose heads next to whole bodies.
+fn biggest_skeletal_mesh(pkg: &unrealizer_core::package::Package) -> Option<&str> {
+    use unrealizer_core::assets::common::export_class_name;
+    pkg.exports
+        .iter()
+        .filter(|e| export_class_name(pkg, e).eq_ignore_ascii_case("SkeletalMesh"))
+        .rev()
+        .max_by_key(|e| e.serial_size)
+        .map(|e| e.object_name.as_str())
+}
+
 fn load_reference_rig(ref_path: &Path) -> anyhow::Result<unrealizer_core::ir::IrCharacter> {
     use unrealizer_core::convert::character::{
         load_ue1_skeletal_closure, load_ue2_closure, load_ue3_closure,
@@ -1081,16 +1092,18 @@ fn load_reference_rig(ref_path: &Path) -> anyhow::Result<unrealizer_core::ir::Ir
             .and_then(|s| s.to_str())
             .unwrap_or("RefPkg")
             .to_string();
+        let mesh = biggest_skeletal_mesh(&pkg);
+        let object_name = mesh.map(String::from);
         let closure = match pkg.header.generation {
             EngineGeneration::Ue1 => load_ue1_skeletal_closure(
                 CharacterSource::Ue1Package {
                     path: ref_path.display().to_string(),
                     package_name,
-                    object_name: None,
+                    object_name,
                 },
                 &pkg,
                 &data,
-                None,
+                mesh,
                 &[],
                 &[],
             ),
@@ -1098,22 +1111,22 @@ fn load_reference_rig(ref_path: &Path) -> anyhow::Result<unrealizer_core::ir::Ir
                 CharacterSource::Ue2Package {
                     path: ref_path.display().to_string(),
                     package_name,
-                    object_name: None,
+                    object_name,
                 },
                 &pkg,
                 &data,
-                None,
+                mesh,
                 &[],
             ),
             EngineGeneration::Ue3 => load_ue3_closure(
                 CharacterSource::Ue3Package {
                     path: ref_path.display().to_string(),
                     package_name,
-                    object_name: None,
+                    object_name,
                 },
                 &pkg,
                 &data,
-                None,
+                mesh,
             ),
             other => bail!(
                 "--ref-rig supports .psk or UE1/UE2/UE3 skeletal packages; {} is {other}",
@@ -1159,6 +1172,13 @@ fn bake_closure_vertex_to_skeletal(
 
     let (mut baked, report) = if let Some(ref_path) = options.ref_rig {
         let ref_char = load_reference_rig(ref_path)?;
+        let text = format!("reference rig: {}", ref_char.name);
+        if !json {
+            eprintln!("  {text}");
+        }
+        closure
+            .report
+            .note(FidelitySeverity::Info, "skeleton", text);
         opts.reference_rig = Some(ref_char);
         bake_character_with_reference_rig(&closure.character, &opts).with_context(|| {
             format!(
@@ -1198,6 +1218,18 @@ fn bake_closure_vertex_to_skeletal(
     closure
         .report
         .note(FidelitySeverity::Info, "skeleton", summary);
+    if let Some(cap) = options.max_bones.filter(|&cap| report.bone_count > cap) {
+        let text = format!(
+            "--max-bones {cap} not met: the rig has {} bones",
+            report.bone_count
+        );
+        if !json {
+            eprintln!("warning: {text}");
+        }
+        closure
+            .report
+            .note(FidelitySeverity::Warning, "skeleton", text);
+    }
     closure.report.preserve(format!(
         "skeletal bake ({preset_name}): {} animations, {} bones",
         closure.character.animations.len(),
@@ -2245,7 +2277,7 @@ mod tests {
             preset: Some(SkeletalBakePreset::GameReady),
             ref_rig: None,
             inpaint_weights: false,
-            max_bones: None,
+            max_bones: Some(0),
         };
         bake_closure_vertex_to_skeletal(
             &mut closure,
@@ -2263,6 +2295,27 @@ mod tests {
             .decisions
             .iter()
             .any(|d| d.message.contains("baked vertex->skeletal (game-ready)")));
+        assert!(closure
+            .report
+            .decisions
+            .iter()
+            .any(|d| d.message.starts_with("--max-bones 0 not met: the rig has ")));
+    }
+
+    #[test]
+    fn reference_rig_is_the_biggest_mesh_in_the_package() {
+        use unrealizer_core::package::{fixtures::minimal_compact_package, Package};
+        let data = minimal_compact_package(69, false, "SkeletalMesh", "Hero_Head");
+        let mut pkg = Package::parse(&data).unwrap();
+        for (name, more) in [("Hero_Body", 900), ("Hero_Arm", 90), ("Hero_Body2", 900)] {
+            let mut e = pkg.exports[0].clone();
+            e.object_name = name.into();
+            e.serial_size += more;
+            pkg.exports.push(e);
+        }
+        assert_eq!(biggest_skeletal_mesh(&pkg), Some("Hero_Body"));
+        pkg.exports.clear();
+        assert_eq!(biggest_skeletal_mesh(&pkg), None);
     }
 
     fn rigged_closure() -> unrealizer_core::ir::CharacterClosure {

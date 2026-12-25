@@ -2204,40 +2204,25 @@ fn select_stock_animations(stock: &IrCharacter, slots: &[String]) -> Result<Vec<
 /// mesh space equals UT2004 pawn space (`legacy_placement == None`, `bind_scale == [1,1,1]`).
 pub fn normalize_to_pawn_space(ch: &IrCharacter) -> IrCharacter {
     let mut out = ch.clone();
+    bake_non_unit_bind_scales(&mut out);
+    bake_pawn_placement(&mut out);
+    out
+}
+
+pub(crate) fn bake_pawn_placement(out: &mut IrCharacter) {
     // Turned placeholder normals would look like real ones.
     out.mesh.ensure_smooth_normals();
-    bake_non_unit_bind_scales(&mut out);
     let Some(p) = out.mesh.legacy_placement.take() else {
         out.sync_mesh_skeleton();
-        return out;
+        return;
     };
 
-    let sx = if p.scale[0].abs() > 1e-6 {
-        p.scale[0]
-    } else {
-        1.0
-    };
-    let sy = if p.scale[1].abs() > 1e-6 {
-        p.scale[1]
-    } else {
-        1.0
-    };
-    let sz = if p.scale[2].abs() > 1e-6 {
-        p.scale[2]
-    } else {
-        1.0
-    };
-    let uniform_s = (sx.abs() + sy.abs() + sz.abs()) / 3.0;
+    let [sx, sy, sz] = p.scale_axes();
     let q_place = rotator_quat(p.rotation);
     let r_place = quat_to_mat3(q_place);
-
+    let place = |point| mat3_mul_vec(&r_place, p.scaled_offset(point));
     for v in &mut out.mesh.vertices {
-        let shifted = [
-            (v.position[0] - p.origin[0]) * sx,
-            (v.position[1] - p.origin[1]) * sy,
-            (v.position[2] - p.origin[2]) * sz,
-        ];
-        v.position = mat3_mul_vec(&r_place, shifted);
+        v.position = place(v.position);
         let n_scaled = [v.normal[0] / sx, v.normal[1] / sy, v.normal[2] / sz];
         v.normal = normalize3(mat3_mul_vec(&r_place, n_scaled)).unwrap_or([0.0, 0.0, 1.0]);
     }
@@ -2253,38 +2238,39 @@ pub fn normalize_to_pawn_space(ch: &IrCharacter) -> IrCharacter {
     }
 
     let conv = SkeletonConvention::Standard;
-    let root_flags: Vec<bool> = out.skeleton.bones.iter().map(|b| b.parent < 0).collect();
+    // A child offset is expressed in its parent's frame. Apply MeshScale in
+    // mesh space and bring the offset back into that frame.
+    let bind = p
+        .nonuniform()
+        .then(|| eval_world_bind_transforms(&out.skeleton, conv));
+    let local_offset = |parent: usize, t: [f32; 3]| {
+        let Some(bind) = &bind else {
+            return vec3_scale(t, (sx.abs() + sy.abs() + sz.abs()) / 3.0);
+        };
+        let r = bind.get(parent).map_or(MAT3_IDENTITY, |b| b.0);
+        let [x, y, z] = mat3_mul_vec(&r, t);
+        mat3_mul_vec(&mat3_transpose(&r), [x * sx, y * sy, z * sz])
+    };
     for (b, bone) in out.skeleton.bones.iter_mut().enumerate() {
-        if root_flags[b] {
-            let shifted = [
-                (bone.bind_translation[0] - p.origin[0]) * sx,
-                (bone.bind_translation[1] - p.origin[1]) * sy,
-                (bone.bind_translation[2] - p.origin[2]) * sz,
-            ];
-            bone.bind_translation = mat3_mul_vec(&r_place, shifted);
+        if bone.parent < 0 {
+            bone.bind_translation = place(bone.bind_translation);
             let q_loc = stored_to_local_quat(bone.bind_rotation, b, conv);
             let q_new = quat_normalize(quat_mul(q_place, q_loc));
             bone.bind_rotation = local_to_stored_quat(q_new, b, conv);
         } else {
-            bone.bind_translation = [
-                bone.bind_translation[0] * uniform_s,
-                bone.bind_translation[1] * uniform_s,
-                bone.bind_translation[2] * uniform_s,
-            ];
+            bone.bind_translation = local_offset(bone.parent as usize, bone.bind_translation);
         }
     }
 
     for seq in &mut out.animations {
         for tr in &mut seq.tracks {
             let b = tr.bone;
-            if root_flags.get(b).copied().unwrap_or(false) {
+            let Some(parent) = out.skeleton.bones.get(b).map(|bone| bone.parent) else {
+                continue;
+            };
+            if parent < 0 {
                 for t in &mut tr.translations {
-                    let shifted = [
-                        (t[0] - p.origin[0]) * sx,
-                        (t[1] - p.origin[1]) * sy,
-                        (t[2] - p.origin[2]) * sz,
-                    ];
-                    *t = mat3_mul_vec(&r_place, shifted);
+                    *t = place(*t);
                 }
                 for q in &mut tr.rotations {
                     let q_loc = stored_to_local_quat(*q, b, conv);
@@ -2293,22 +2279,17 @@ pub fn normalize_to_pawn_space(ch: &IrCharacter) -> IrCharacter {
                 }
             } else {
                 for t in &mut tr.translations {
-                    *t = [t[0] * uniform_s, t[1] * uniform_s, t[2] * uniform_s];
+                    *t = local_offset(parent as usize, *t);
                 }
             }
         }
     }
 
     for sock in &mut out.mesh.sockets {
-        sock.translation = [
-            sock.translation[0] * uniform_s,
-            sock.translation[1] * uniform_s,
-            sock.translation[2] * uniform_s,
-        ];
+        sock.translation = local_offset(sock.bone as usize, sock.translation);
     }
 
     out.sync_mesh_skeleton();
-    out
 }
 
 /// Propagate non-unit bone `bind_scale` factors (common in UE5 rigs like
@@ -3291,6 +3272,29 @@ mod tests {
         let q = rotator_quat([0, 16384, 0]);
         apply_similarity_to_character(&mut ch, 0.5, &quat_to_mat3(q), q, [3., 4., 5.]);
         matches(&ch);
+    }
+
+    #[test]
+    fn nonuniform_placement_scales_child_offsets_in_mesh_axes() {
+        let mut ch = standing_character();
+        ch.skeleton.bones[0].bind_rotation = rotator_quat([0, 16384, 0]);
+        ch.mesh.legacy_placement = Some(crate::ir::mesh::LegacyMeshPlacement {
+            origin: [0.; 3],
+            rotation: [0, -16384, 0],
+            scale: [2., 1., 1.],
+        });
+        let mut seq = root_clip("Walk", &[1.]);
+        seq.tracks[0].bone = 1;
+        seq.tracks[0].translations = vec![[10., -10., 15.]];
+        ch.animations = vec![seq];
+        let out = normalize_to_pawn_space(&ch);
+        // The parent's quarter turn puts local Y along the doubled mesh X axis.
+        for t in [
+            out.skeleton.bones[1].bind_translation,
+            out.animations[0].tracks[0].translations[0],
+        ] {
+            assert!(vec3_dist(t, [10., -20., 15.]) < 1e-4, "{t:?}");
+        }
     }
 
     #[test]

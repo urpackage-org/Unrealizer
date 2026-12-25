@@ -252,15 +252,31 @@ fn run_write(
 /// itself (`--game`, `--ue`, `--timeout`, ...), in order.
 fn added_options(existing: &[Value]) -> Vec<Value> {
     let words: Vec<&str> = existing.iter().filter_map(Value::as_str).collect();
-    let Some(start) = words.iter().position(|w| *w == "mcp") else {
-        return Vec::new();
-    };
-    // Global options may also stand before `mcp`, after the program itself.
-    let mut words = words[..start]
-        .iter()
-        .skip_while(|w| !w.starts_with("--"))
-        .chain(&words[start + 1..]);
+    // Cargo and similar launchers put their own options before the separator.
+    let start = words.iter().position(|&w| w == "--").map_or(0, |i| i + 1);
+    let mut words = words[start..].iter();
     let mut kept = Vec::new();
+    loop {
+        match words.next().copied() {
+            Some("mcp") => break,
+            Some("--json") => kept.push(Value::from("--json")),
+            Some(arg)
+                if matches!(
+                    arg.split('=').next(),
+                    Some("--game" | "--ue" | "--usmap" | "--aes-key")
+                ) =>
+            {
+                kept.push(Value::from(arg));
+                if !arg.contains('=') {
+                    let Some(&value) = words.next() else {
+                        return Vec::new();
+                    };
+                    kept.push(Value::from(value));
+                }
+            }
+            _ => return Vec::new(),
+        }
+    }
     while let Some(&word) = words.next() {
         match word {
             "--output-dir" => {
@@ -339,7 +355,12 @@ pub fn install_mcp_entry(
             // opencode keeps the program and its arguments in one list.
             if let (Some(new), Some(Value::Array(old))) = (value.as_array_mut(), existing.get(key))
             {
-                new.extend(added_options(old));
+                let args = if key == "command" {
+                    old.get(1..).unwrap_or_default()
+                } else {
+                    old
+                };
+                new.extend(added_options(args));
             }
             // Jan and opencode supply defaults for new servers.
             if !matches!(key.as_str(), "env" | "active" | "enabled") || !existing.contains_key(key)
@@ -446,6 +467,24 @@ mod tests {
             assert_eq!(entry["timeout"], 60);
             assert_eq!(entry["active"], false);
         }
+    }
+
+    #[test]
+    fn setup_distinguishes_game_value_from_subcommand() {
+        let args = json!(["--game", "mcp", "--ue", "4.27", "mcp", "--timeout", "600"]);
+        assert_eq!(
+            added_options(args.as_array().unwrap()),
+            ["--game", "mcp", "--ue", "4.27", "--timeout", "600"]
+        );
+    }
+
+    #[test]
+    fn setup_drops_cargo_wrapper() {
+        let args = json!(["run", "--release", "--", "mcp", "--timeout", "600"]);
+        assert_eq!(
+            added_options(args.as_array().unwrap()),
+            ["--timeout", "600"]
+        );
     }
 
     #[test]

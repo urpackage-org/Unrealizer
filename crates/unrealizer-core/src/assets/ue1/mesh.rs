@@ -93,9 +93,10 @@ pub(super) fn parse_skeletal_mesh(
     pkg: &Package,
     export: &ExportEntry,
     data: &[u8],
+    skinned: bool,
 ) -> Result<(IrSkeletalMesh, i32)> {
     if is_early_ue2_skeletal_mesh(pkg) {
-        return parse_early_ue2_skeletal_mesh(pkg, export, data);
+        return parse_early_ue2_skeletal_mesh(pkg, export, data, skinned);
     }
     let mut r = export_reader(pkg, export, data)?;
     skip_state_frame(&mut r, export)?;
@@ -120,8 +121,7 @@ pub(super) fn parse_skeletal_mesh(
         points.push(r.read_fvector()?);
     }
     let bones = read_ref_skeleton(&mut r, pkg)?;
-    let bone_weight_idx = read_bone_inf_index_array(&mut r)?;
-    let bone_weights = read_bone_influence_array(&mut r)?;
+    let influences = read_point_influences(&mut r, points.len(), skinned)?;
     let points2 = r.read_array_count()?;
     skip_fixed(&mut r, points2, 12)?;
     let _skeletal_depth = r.read_i32()?;
@@ -134,7 +134,6 @@ pub(super) fn parse_skeletal_mesh(
     }
 
     let skeleton = build_skeleton(bones)?;
-    let influences = build_influences(&bone_weight_idx, &bone_weights, points.len())?;
     let wedge_uvs: Vec<(usize, [f32; 2])> = wedges
         .iter()
         .map(|w| {
@@ -164,15 +163,17 @@ pub(super) fn parse_skeletal_mesh(
                 .any(|marker| root.join(marker).is_file())
         })
     }) {
-        let (min_z, max_z) = mesh
-            .vertices
-            .iter()
-            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| {
-                (lo.min(v.position[2]), hi.max(v.position[2]))
-            });
-        // `MeshScale` usually brings the tall body to pawn height already.
-        let drawn_height =
-            (max_z - min_z) * crate::ir::effective_mesh_scale(mesh.legacy_placement.as_ref());
+        let [pitch, yaw, roll] = placement.rotation;
+        let axes = crate::ir::math::rotator_axes(pitch, yaw, roll);
+        let (min_z, max_z) =
+            mesh.vertices
+                .iter()
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| {
+                    let offset = placement.scaled_offset(v.position);
+                    let z = crate::ir::math::rotate_by_axes(&axes, offset)[2];
+                    (lo.min(z), hi.max(z))
+                });
+        let drawn_height = max_z - min_z;
         mesh.meters_per_uu = crate::ir::meters_per_uu_for_title(Some(Title::Ut99Ps2), drawn_height)
             .unwrap_or(crate::ir::METERS_PER_UU_UE1_UE2);
     }
@@ -193,6 +194,15 @@ fn assemble_skeletal_mesh(
     let mut mesh = IrSkeletalMesh::new(name.to_string());
     mesh.meters_per_uu = crate::ir::METERS_PER_UU_UE1_UE2;
     mesh.skeleton = skeleton;
+    if !influences.is_empty() {
+        check_expansion(
+            wedge_uvs
+                .iter()
+                .filter_map(|(i, _)| influences.get(*i))
+                .map(|v| v.len() as u64)
+                .sum(),
+        )?;
+    }
     for &(point_index, uv) in wedge_uvs {
         let p = points.get(point_index).copied().unwrap_or_default();
         let mut vertex = IrVertex::new([p.x, p.y, p.z], uv);
@@ -252,6 +262,7 @@ fn parse_early_ue2_skeletal_mesh(
     pkg: &Package,
     export: &ExportEntry,
     data: &[u8],
+    skinned: bool,
 ) -> Result<(IrSkeletalMesh, i32)> {
     let mut r = export_reader(pkg, export, data)?;
     skip_state_frame(&mut r, export)?;
@@ -297,17 +308,13 @@ fn parse_early_ue2_skeletal_mesh(
     let skeleton = build_skeleton(bones)?;
 
     let (animation_ref, influences) = if pkg.header.version == 83 {
-        let bone_weight_idx = read_bone_inf_index_array(&mut r)?;
-        let bone_weights = read_bone_influence_array(&mut r)?;
+        let influences = read_point_influences(&mut r, points.len(), skinned)?;
         let anim_ref = if r.remaining() > 0 {
             read_object_ref(&mut r)?
         } else {
             0
         };
-        (
-            anim_ref,
-            build_influences(&bone_weight_idx, &bone_weights, points.len())?,
-        )
+        (anim_ref, influences)
     } else {
         let anim_ref = read_object_ref(&mut r)?;
         let _skeletal_depth = r.read_i32()?;
@@ -315,7 +322,11 @@ fn parse_early_ue2_skeletal_mesh(
         let bone_influences = read_vbone_influences(&mut r)?;
         (
             anim_ref,
-            build_upgrade_influences(&weight_indices, &bone_influences, points.len())?,
+            if skinned {
+                build_upgrade_influences(&weight_indices, &bone_influences, points.len())?
+            } else {
+                Vec::new()
+            },
         )
     };
 
@@ -1008,6 +1019,36 @@ fn read_ref_skeleton(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<IrBone>
     Ok(bones)
 }
 
+fn read_point_influences(
+    r: &mut PkgReader<'_>,
+    points: usize,
+    skinned: bool,
+) -> Result<Vec<Vec<(usize, f32)>>> {
+    if !skinned {
+        // Static actors need neither bone groups nor their weights.
+        for stride in [8, 4] {
+            let count = r.read_array_count()?;
+            skip_fixed(r, count, stride)?;
+        }
+        return Ok(Vec::new());
+    }
+    let groups = read_bone_inf_index_array(r)?;
+    let weights = read_bone_influence_array(r)?;
+    build_influences(&groups, &weights, points)
+}
+
+// Both repeated weight ranges and repeated wedges can multiply a small input.
+fn check_expansion(count: u64) -> Result<()> {
+    const LIMIT: u64 = 4_000_000;
+    if count > LIMIT {
+        return Err(ParseError::InvalidData {
+            offset: 0,
+            message: format!("too many expanded influences ({count}, limit {LIMIT})"),
+        });
+    }
+    Ok(())
+}
+
 fn read_bone_inf_index_array(r: &mut PkgReader<'_>) -> Result<Vec<RawBoneInfIndex>> {
     let count = ensure_count(r.read_array_count()?, "bone inf index")?;
     let mut out = Vec::with_capacity(safe_vec_capacity(count, r.remaining(), 8));
@@ -1049,6 +1090,7 @@ fn build_influences(
     weights: &[RawBoneInfluence],
     point_count: usize,
 ) -> Result<Vec<Vec<(usize, f32)>>> {
+    check_expansion(idx.iter().map(|bi| u64::from(bi.number)).sum())?;
     let mut out = vec![Vec::new(); point_count];
     for (bone, bi) in idx.iter().enumerate() {
         if bi.number == 0 {
@@ -1121,6 +1163,13 @@ fn build_upgrade_influences(
     bone_influences: &[(u16, u16)],
     point_count: usize,
 ) -> Result<Vec<Vec<(usize, f32)>>> {
+    check_expansion(
+        weight_indices
+            .iter()
+            .enumerate()
+            .map(|(i, (points, _))| (i as u64 + 1) * points.len() as u64)
+            .sum(),
+    )?;
     let mut out = vec![Vec::new(); point_count];
     for (i, (point_indices, start_inf)) in weight_indices.iter().enumerate() {
         let mut idx = (*start_inf).max(0) as usize;
@@ -1399,6 +1448,25 @@ mod tests {
     }
 
     #[test]
+    fn rejects_excessive_wedge_influence_expansion() {
+        let weights = vec![vec![(0, 1.0); 2048]];
+        let wedges = vec![(0, [0.; 2]); 2049];
+        let result = assemble_skeletal_mesh(
+            "Repeated",
+            IrSkeleton::new(),
+            &[Default::default()],
+            &wedges,
+            &[],
+            &weights,
+            &[],
+            &[],
+        );
+        assert!(result
+            .err()
+            .is_some_and(|e| e.to_string().contains("expanded influences")));
+    }
+
+    #[test]
     fn build_influences_preserves_multi_bone_weights_per_vertex() {
         let idx = vec![
             RawBoneInfIndex {
@@ -1647,7 +1715,7 @@ mod tests {
                 serial_size: bytes.len() as i64,
                 serial_offset: 0,
             };
-            let (mesh, anim_ref) = parse_skeletal_mesh(&pkg, &exp, &bytes).unwrap();
+            let (mesh, anim_ref) = parse_skeletal_mesh(&pkg, &exp, &bytes, true).unwrap();
             assert_eq!(anim_ref, 5);
             assert_eq!(mesh.vertices.len(), 3);
             assert_eq!(mesh.vertices[0].position, [1.0, -2.0, 3.0]);
@@ -1666,7 +1734,7 @@ mod tests {
             let selected = super::super::read_skeletal_mesh_export(&pkg, &exp, &bytes).unwrap();
             assert_eq!(selected, mesh);
             assert!(matches!(
-                parse_skeletal_mesh(&pkg, &exp, &build_mesh_bytes(ver, 3)),
+                parse_skeletal_mesh(&pkg, &exp, &build_mesh_bytes(ver, 3), true),
                 Err(ParseError::IndexOutOfRange {
                     index: 3,
                     len: 3,

@@ -269,7 +269,7 @@ fn build_sequence(
             if !track.key_quat.is_empty() {
                 // Flip Y before undoing the child conjugation.
                 let q = flip_rotation(track.key_quat[k.min(track.key_quat.len() - 1)]);
-                rotations.push(if bone > 0 {
+                rotations.push(if j > 0 {
                     [-q[0], -q[1], -q[2], q[3]]
                 } else {
                     q
@@ -304,6 +304,56 @@ fn flip_rotation(q: FQuat) -> [f32; 4] {
 mod tests {
     use super::*;
     use crate::ir::IrBone;
+
+    #[test]
+    fn remapped_child_keeps_source_rotation_convention() {
+        let mut skeleton = IrSkeleton::new();
+        skeleton.add_bone(IrBone::new("Hip", -1));
+        let bones = [("Wrapper", -1), ("Hip", 0)].map(|(name, _parent)| RawNamedBone {
+            name: name.into(),
+            _flags: 0,
+            _parent,
+        });
+        let empty = || RawAnalogTrack {
+            _flags: 0,
+            key_quat: vec![],
+            key_pos: vec![],
+            key_time: vec![],
+        };
+        let hip = RawAnalogTrack {
+            key_quat: vec![FQuat {
+                x: 0.6,
+                y: 0.,
+                z: 0.,
+                w: 0.8,
+            }],
+            key_pos: vec![FVector {
+                x: 1.,
+                y: 2.,
+                z: 3.,
+            }],
+            ..empty()
+        };
+        let motion = RawMotionChunk {
+            track_time: 1.,
+            _start_bone: 0,
+            _flags: 0,
+            _bone_indices: vec![],
+            anim_tracks: vec![empty(), hip],
+            _root_track: empty(),
+        };
+        let seq = RawAnimSeq {
+            name: "Walk".into(),
+            _start_frame: 0,
+            num_frames: 1,
+            rate: 30.,
+            notifies: vec![],
+        };
+        let out = build_sequence(&seq, &motion, &bones, &skeleton);
+        assert_eq!(out.tracks[0].bone, 0);
+        assert_eq!(out.tracks[0].translations, [[1., -2., 3.]]);
+        assert_eq!(out.tracks[0].rotations, [[-0.6, 0., 0., -0.8]]);
+    }
 
     #[test]
     fn build_sequence_generates_uniform_times_when_key_time_is_empty() {

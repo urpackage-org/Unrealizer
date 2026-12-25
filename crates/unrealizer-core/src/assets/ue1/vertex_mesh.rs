@@ -133,6 +133,12 @@ pub fn read_vertex_mesh(data: &[u8], anim: &[u8]) -> Result<IrSkeletalMesh> {
         });
     }
 
+    if polys.is_empty() {
+        return Err(ParseError::InvalidData {
+            offset: DATA_HEADER_SIZE as u64,
+            message: "UE1 vertex mesh has no drawable polygons".into(),
+        });
+    }
     let frames = read_frames(anim, vertex_count)?;
 
     Ok(build_mesh(polys, frames))
@@ -293,6 +299,16 @@ fn build_mesh(polys: Vec<RawPolygon>, frames: Vec<Vec<[f32; 3]>>) -> IrSkeletalM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_only_hidden_weapon_triangles() {
+        let mut data = vec![0; DATA_HEADER_SIZE];
+        data[0] = 1;
+        data[2] = 3;
+        data.extend([0, 0, 1, 0, 2, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let err = read_vertex_mesh(&data, &[]).unwrap_err();
+        assert!(err.to_string().contains("no drawable polygons"));
+    }
 
     #[test]
     fn triangle_types_become_poly_flags() {

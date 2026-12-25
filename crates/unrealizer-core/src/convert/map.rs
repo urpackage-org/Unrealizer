@@ -2713,10 +2713,11 @@ impl ActorSkins {
     }
 }
 
-fn bake_legacy_mesh_placement(mesh: &mut IrSkeletalMesh) {
+pub(crate) fn bake_legacy_mesh_placement(mesh: &mut IrSkeletalMesh) {
     let Some(p) = mesh.legacy_placement.take() else {
         return;
     };
+    mesh.ensure_smooth_normals();
     let axes = crate::ir::math::rotator_axes(p.rotation[0], p.rotation[1], p.rotation[2]);
     let scale = p.scale.map(|s| if s.abs() < 1e-6 { 1.0 } else { s });
     let inv_scale = scale.map(|s| 1.0 / s);
@@ -2777,7 +2778,7 @@ fn load_placed_mesh(
         crate::assets::ue2::read_static_mesh_export(owner, export, owner_data).ok()?
     } else if class == "SkeletalMesh" {
         let read = if is_ue1 {
-            ue1::read_skeletal_mesh_export
+            ue1::read_static_skeletal_mesh_export
         } else {
             crate::assets::ue2::read_skeletal_mesh_export
         };
@@ -3734,6 +3735,121 @@ mod tests {
         assert!(p[0].abs() < 1e-4 && (p[1] - 10.0).abs() < 1e-3, "{p:?}");
         let n = mesh.vertices[0].normal;
         assert!(n[0].abs() < 1e-4 && (n[1] - 1.0).abs() < 1e-4, "{n:?}");
+    }
+
+    fn skeletal_actor_fixture(data: &[u8]) -> Package {
+        let bytes =
+            crate::package::fixtures::minimal_compact_package(69, false, "SkeletalMesh", "Body");
+        let mut pkg = Package::parse(&bytes).unwrap();
+        pkg.exports[0].serial_offset = 0;
+        pkg.exports[0].serial_size = data.len() as i64;
+        pkg
+    }
+
+    fn static_actor(pkg: &Package, data: &[u8]) -> IrSkeletalMesh {
+        load_placed_mesh(
+            pkg,
+            data,
+            None,
+            ObjectRef::Export(0),
+            &ActorSkins::default(),
+            &mut PackageSearch::new(vec![]),
+            &mut SlotTable::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn static_actor_skips_unused_weight_groups() {
+        let mut data = crate::package::fixtures::ue1_skeletal_mesh_body();
+        // A group references a missing weight. Static geometry needs neither.
+        let groups = data.len() - (3 + 4 + 1 + 4 + 48);
+        data.splice(groups..=groups, [1, 0, 0, 1, 0, 0, 0, 0, 0]);
+        let pkg = skeletal_actor_fixture(&data);
+        assert!(ue1::read_skeletal_mesh(&pkg, &data).is_err());
+        let mesh = static_actor(&pkg, &data);
+        assert_eq!(mesh.vertices.len(), 3);
+        assert!(mesh.vertices.iter().all(|v| v.influences.is_empty()));
+    }
+
+    // MeshScale follows the empty UMesh arrays and counters in the fixture.
+    const SCALE_OFFSET: usize = 1 + 41 + 5 + 5 + 1 + 5 + 41 + 5 + 3 + 16;
+
+    #[test]
+    fn nonuniform_ue1_placement_agrees_in_map_port_and_exports() {
+        let mut data = crate::package::fixtures::ue1_skeletal_mesh_body();
+        let pkg = skeletal_actor_fixture(&data);
+        let uniform = ue1::read_character(&pkg, &data).unwrap();
+        assert_eq!(uniform.mesh.legacy_placement.unwrap().scale, [0.5; 3]);
+        assert_eq!(uniform.mesh.vertices[1].position, [6., 0., 10.]);
+        for (i, s) in [2.0f32, 1., 1.].into_iter().enumerate() {
+            let at = SCALE_OFFSET + i * 4;
+            data[at..at + 4].copy_from_slice(&s.to_le_bytes());
+        }
+        let ch = ue1::read_character(&pkg, &data).unwrap();
+        let port = crate::ut2004_port::normalize_to_pawn_space(&ch);
+        let actor = static_actor(&pkg, &data);
+        // Scale +X before yaw -90 maps the left hand to Y=-12.
+        for mesh in [&port.mesh, &actor] {
+            assert!((mesh.vertices[1].position[1] + 12.).abs() < 1e-4);
+            assert!((mesh.vertices[0].position[0] - 8.).abs() < 1e-4);
+        }
+        let doc = crate::export::gltf::export_character(&ch, "body.bin").unwrap();
+        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        let pos = json["meshes"][0]["primitives"][0]["attributes"]["POSITION"]
+            .as_u64()
+            .unwrap() as usize;
+        let min = json["accessors"][pos]["min"][2].as_f64().unwrap();
+        assert!((min + 12. * 0.01905).abs() < 1e-5);
+        let mesh = ue1::read_skeletal_mesh(&pkg, &data).unwrap();
+        let fbx = crate::export::fbx::export_mesh(&mesh).unwrap();
+        let vertices = fbx
+            .split_once("Vertices:")
+            .unwrap()
+            .1
+            .split_once("\ta: ")
+            .unwrap()
+            .1;
+        let y = vertices.split(',').nth(5).unwrap().parse::<f32>().unwrap();
+        assert!((y + 12. * 1.905).abs() < 1e-4);
+    }
+
+    #[test]
+    fn ps2_height_uses_placed_vertical_extent() {
+        let dir = std::env::temp_dir().join(format!("ps2-height-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("PSX2GAME.INI"), []).unwrap();
+        let mut data = crate::package::fixtures::ue1_skeletal_mesh_body();
+        let mut pkg = skeletal_actor_fixture(&data);
+        pkg.source_dir = Some(dir.clone());
+        // Average scale would make the 80-unit body tall even before pitch.
+        data[SCALE_OFFSET..SCALE_OFFSET + 4].copy_from_slice(&40.0f32.to_le_bytes());
+        let units = |data: &[u8]| ue1::read_skeletal_mesh(&pkg, data).unwrap().meters_per_uu;
+        let upright = units(&data);
+        // With pitch +90, the scaled 6-unit X span becomes 240 units high.
+        data[SCALE_OFFSET + 24..SCALE_OFFSET + 28].copy_from_slice(&16384i32.to_le_bytes());
+        let tilted = units(&data);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(upright, crate::ir::METERS_PER_UU_UE1_UE2);
+        assert_eq!(tilted, crate::ir::scale::METERS_PER_UU_UT99_PS2_TALL);
+    }
+
+    #[test]
+    fn roll_rotates_face_normals_instead_of_placeholders() {
+        let mut mesh = IrSkeletalMesh::new("Tilt");
+        for p in [[0.; 3], [0., 0., 1.], [1., 0., 0.]] {
+            mesh.add_vertex(IrVertex::new(p, [0.; 2]));
+        }
+        mesh.indices = vec![0, 1, 2];
+        mesh.legacy_placement = Some(crate::ir::mesh::LegacyMeshPlacement {
+            origin: [0.; 3],
+            rotation: [0, 0, 16384],
+            scale: [1.; 3],
+        });
+        bake_legacy_mesh_placement(&mut mesh);
+        for v in mesh.vertices {
+            assert!((v.normal[2] - 1.).abs() < 1e-5, "{:?}", v.normal);
+        }
     }
 
     #[test]

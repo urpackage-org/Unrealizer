@@ -20,6 +20,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::error::{ParseError, Result};
+use crate::ir::material::PF_MASKED;
 use crate::ir::math::{rotate_by_axes, rotator_axes};
 use crate::ir::{IrMorphSequence, IrSkeletalMesh, IrTexture, IrTextureMip};
 
@@ -371,7 +372,7 @@ pub fn psk_script_skins(psk_path: &Path, mesh: &IrSkeletalMesh) -> Vec<Option<Ir
                 .rev()
                 .find(|(n, _)| i64::from(*n) == i64::from(material.skin_index))
             {
-                *slot = load_skin(script_dir, &script, name);
+                *slot = load_skin(script_dir, &script, name, false);
             }
         }
         break;
@@ -701,7 +702,12 @@ fn pcx_palette(bytes: &[u8]) -> Option<[u8; 768]> {
     })
 }
 
-fn load_skin(script_dir: &Path, script: &ImportScript, name: &str) -> Option<IrTexture> {
+fn load_skin(
+    script_dir: &Path,
+    script: &ImportScript,
+    name: &str,
+    masked: bool,
+) -> Option<IrTexture> {
     let tex = script
         .textures
         .iter()
@@ -714,11 +720,26 @@ fn load_skin(script_dir: &Path, script: &ImportScript, name: &str) -> Option<IrT
             .find(|t| t.name.eq_ignore_ascii_case(p))?;
         pcx_palette(&std::fs::read(resolve_script_file(script_dir, &other.file)?).ok()?)
     });
-    let (w, h, rgba) = decode_pcx(&bytes, palette.as_ref(), tex.masked).ok()?;
-    let mut t = IrTexture::new(tex.name.clone());
+    pcx_skin(&bytes, palette.as_ref(), &tex.name, tex.masked, masked)
+}
+
+fn pcx_skin(
+    bytes: &[u8],
+    palette: Option<&[u8; 768]>,
+    name: &str,
+    script_mask: bool,
+    material_mask: bool,
+) -> Option<IrTexture> {
+    let masked = script_mask || material_mask;
+    let (w, h, rgba) = decode_pcx(bytes, palette, masked).ok()?;
+    let mut t = IrTexture::new(name);
+    // glTF coalesces textures by name. Keep the script's default name.
+    if material_mask && !script_mask {
+        t.name.push_str("_masked");
+    }
     t.width = w;
     t.height = h;
-    t.masked = tex.masked;
+    t.masked = masked;
     t.mips = vec![IrTextureMip::new(w, h, rgba).ok()?];
     Some(t)
 }
@@ -726,7 +747,7 @@ fn load_skin(script_dir: &Path, script: &ImportScript, name: &str) -> Option<IrT
 /// The skin of a model that no script imports, by file name: `X.pcx` next to
 /// `X_d.3d`, else the only PCX whose name starts with `X` (8.3 names cut the
 /// model's short: `warlor_d.3d` / `Warlord.pcx`).
-fn skin_by_name(data_path: &Path, stem: &str) -> Option<IrTexture> {
+fn skin_by_name(data_path: &Path, stem: &str) -> Option<(String, Vec<u8>)> {
     let base = stem
         .strip_suffix("_d")
         .or_else(|| stem.strip_suffix("_D"))?
@@ -745,12 +766,10 @@ fn skin_by_name(data_path: &Path, stem: &str) -> Option<IrTexture> {
         });
         hits.next().filter(|_| hits.next().is_none())
     })?;
-    let (w, h, rgba) = decode_pcx(&std::fs::read(&pcx).ok()?, None, false).ok()?;
-    let mut t = IrTexture::new(pcx.file_stem()?.to_str()?);
-    t.width = w;
-    t.height = h;
-    t.mips = vec![IrTextureMip::new(w, h, rgba).ok()?];
-    Some(t)
+    Some((
+        pcx.file_stem()?.to_str()?.to_owned(),
+        std::fs::read(&pcx).ok()?,
+    ))
 }
 
 /// Bake the script's placement into the mesh, as the engine draws it and as
@@ -982,13 +1001,14 @@ pub fn load_loose_asset(path: &Path, asset: Option<&str>) -> Result<LooseModel> 
         for (slot, mat) in mesh.materials.iter().enumerate() {
             let want = mat.skin_index.max(0) as u32;
             if let Some((_, tex)) = sm.skins.iter().rev().find(|(n, _)| *n == want) {
-                slot_textures[slot] = load_skin(dir, &script, tex);
+                slot_textures[slot] = load_skin(dir, &script, tex, mat.poly_flags & PF_MASKED != 0);
             }
         }
         script_path = Some(spath);
     } else {
         face_outward(&mut mesh);
-        if let Some(skin) = skin_by_name(&data_path, stem) {
+        if let Some((name, bytes)) = skin_by_name(&data_path, stem) {
+            let mut variants = [None, None];
             // No script: the one PCX named like the model is its skin, on the
             // texture slot (nearly) every triangle uses.
             let tris = |tex: i32| {
@@ -1001,7 +1021,10 @@ pub fn load_loose_asset(path: &Path, asset: Option<&str>) -> Result<LooseModel> 
             let total = mesh.indices.len() as u32;
             for (slot, mat) in mesh.materials.iter().enumerate() {
                 if tris(mat.skin_index) * 10 >= total * 9 {
-                    slot_textures[slot] = Some(skin.clone());
+                    let masked = mat.poly_flags & PF_MASKED != 0;
+                    slot_textures[slot] = variants[masked as usize]
+                        .get_or_insert_with(|| pcx_skin(&bytes, None, &name, false, masked))
+                        .clone();
                 }
             }
         }
@@ -1262,6 +1285,36 @@ MESHMAP SETTEXTURE MESHMAP=PWoman NUM=8 TEXTURE=JWoman2
             .unwrap();
         std::fs::remove_dir_all(dir).unwrap();
         assert!(run.status.success(), "{run:?}");
+    }
+
+    #[test]
+    fn mixed_pcx_slots_keep_distinct_alpha_with_and_without_script() {
+        let dir = test_dir("mixed-pcx");
+        let (data, anim) = loose_pair(&dir);
+        let mut bytes = std::fs::read(&data).unwrap();
+        bytes[0] = 2;
+        bytes.extend_from_within(48..64);
+        bytes[64 + 6] = 3;
+        let skin = pcx(2, 1, &[0, 1], Some([0; 768]));
+        let bare = dir.join("Woman_d.3d");
+        std::fs::write(&bare, &bytes).unwrap();
+        std::fs::copy(anim, dir.join("Woman_a.3d")).unwrap();
+        std::fs::write(dir.join("Woman.pcx"), &skin).unwrap();
+        let plain = load_loose_model(&bare).unwrap();
+        std::fs::write(&data, bytes).unwrap();
+        std::fs::write(dir.join("JWOMAN1.PCX"), skin).unwrap();
+        std::fs::write(dir.join("Woman.mac"), WOMAN.replace("FLAGS=2", "")).unwrap();
+        let scripted = load_loose_model(&data).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(scripted.script.is_some());
+        for model in [plain, scripted] {
+            let [opaque, masked] = [0usize, 1].map(|i| model.slot_textures[i].as_ref().unwrap());
+            assert_eq!(opaque.mips[0].pixels[3], 255);
+            assert_eq!(masked.mips[0].pixels[3], 0);
+            assert_eq!(masked.mips[0].pixels[7], 255);
+            assert!(!opaque.masked && masked.masked);
+            assert_ne!(opaque.name, masked.name);
+        }
     }
 
     #[test]

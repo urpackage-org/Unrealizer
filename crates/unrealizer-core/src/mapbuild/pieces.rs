@@ -311,20 +311,19 @@ fn mesh_piece(
                     )
                 }
             }
-            EngineGeneration::Ue1 if named("SkeletalMesh").is_some() => (
-                ue1::read_character_named(pkg, data, object)?.mesh,
-                Vec::new(),
-                None,
-                "skeletal mesh",
-            ),
             EngineGeneration::Ue1 => {
-                let export = ue1::find_vertex_mesh(pkg, object)?;
-                (
-                    ue1::read_vertex_mesh_export(pkg, export, data)?,
-                    Vec::new(),
-                    None,
-                    "mesh",
-                )
+                if let Some(i) = named("SkeletalMesh") {
+                    let mesh = ue1::read_static_skeletal_mesh_export(pkg, &pkg.exports[i], data)?;
+                    (mesh, Vec::new(), None, "skeletal mesh")
+                } else {
+                    let export = ue1::find_vertex_mesh(pkg, object)?;
+                    (
+                        ue1::read_vertex_mesh_export(pkg, export, data)?,
+                        Vec::new(),
+                        None,
+                        "mesh",
+                    )
+                }
             }
             // Only the mesh: a map piece does not play the package's animations.
             EngineGeneration::Ue3 => {
@@ -340,6 +339,8 @@ fn mesh_piece(
             }
             other => return Err(unsupported(format!("{other} meshes cannot be read yet"))),
         };
+    let mut mesh = mesh;
+    crate::convert::map::bake_legacy_mesh_placement(&mut mesh);
     let slot_count = mesh
         .sections
         .iter()
@@ -752,6 +753,22 @@ mod tests {
         let out = super::super::t3d::write(&project, &mut cache);
         assert!(!out.text.contains("StaticMeshActor"));
         assert_eq!(out.brushes, 1);
+    }
+
+    #[test]
+    fn skeletal_piece_bakes_game_scale_and_yaw() {
+        let bytes =
+            crate::package::fixtures::minimal_compact_package(69, false, "SkeletalMesh", "Body");
+        let mut pkg = Package::parse(&bytes).unwrap();
+        let data = crate::package::fixtures::ue1_skeletal_mesh_body();
+        pkg.exports[0].serial_offset = 0;
+        pkg.exports[0].serial_size = data.len() as i64;
+        let piece = mesh_piece(Path::new("Test.u"), &pkg, &data, Some("Body"), "Test").unwrap();
+        let verts = &piece.geometry.polys[0].verts;
+        assert!(verts
+            .iter()
+            .any(|v| (v[0] - 4.).abs() < 1e-4 && v[1].abs() < 1e-4));
+        assert!(verts.iter().any(|v| (v[2] - 40.).abs() < 1e-4));
     }
 
     #[test]

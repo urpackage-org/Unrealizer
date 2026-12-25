@@ -35,7 +35,7 @@ pub(super) use crate::assets::common::{
 
 use crate::assets::common::export_class_name;
 use crate::error::{ParseError, Result};
-use crate::ir::{IrBoneTrack, IrCharacter, IrSkeleton};
+use crate::ir::{IrBoneTrack, IrCharacter, IrSkeletalMesh, IrSkeleton};
 use crate::package::{ExportEntry, Package};
 
 /// Find the first export whose class name matches (exact, case-insensitive).
@@ -128,12 +128,9 @@ pub fn read_character_named(
             .ok_or_else(|| ParseError::MissingExport { name: name.into() })?,
         None => find_export(pkg, "SkeletalMesh")?,
     };
-    let (mesh, animation_ref) = mesh::parse_skeletal_mesh(pkg, mesh_export, data)?;
+    let (mesh, animation_ref) = mesh::parse_skeletal_mesh(pkg, mesh_export, data, true)?;
 
-    let mut character = IrCharacter::new(mesh.name.clone());
-    character.skeleton = mesh.skeleton.clone();
-    character.mesh = mesh.clone();
-    character.sync_mesh_skeleton();
+    let mut character = character_from_mesh(mesh);
 
     // Resolve the referenced UMeshAnimation / UAnimation (positive = 1-based export index).
     if animation_ref > 0 {
@@ -174,7 +171,23 @@ pub fn read_character_named(
         }
     }
 
+    // Physical glTF and FBX exports take a scalar unit conversion. Bake unequal
+    // axes once, after loading any animation keys, and keep uniform imports intact.
+    if character
+        .mesh
+        .legacy_placement
+        .is_some_and(|p| p.nonuniform())
+    {
+        crate::ut2004_port::precision::bake_pawn_placement(&mut character);
+    }
     Ok(character)
+}
+
+fn character_from_mesh(mesh: IrSkeletalMesh) -> IrCharacter {
+    let mut character = IrCharacter::new(mesh.name.clone());
+    character.skeleton = mesh.skeleton.clone();
+    character.mesh = mesh;
+    character
 }
 
 fn tracked_bones(tracks: &[IrBoneTrack]) -> usize {
@@ -192,7 +205,7 @@ fn covers_skeleton(tracks: usize, bones: usize) -> bool {
 }
 
 /// Read just the skeletal mesh (for standalone mesh export).
-pub fn read_skeletal_mesh(pkg: &Package, data: &[u8]) -> Result<crate::ir::IrSkeletalMesh> {
+pub fn read_skeletal_mesh(pkg: &Package, data: &[u8]) -> Result<IrSkeletalMesh> {
     let export = find_export(pkg, "SkeletalMesh")?;
     read_skeletal_mesh_export(pkg, export, data)
 }
@@ -202,9 +215,32 @@ pub fn read_skeletal_mesh_export(
     pkg: &Package,
     export: &ExportEntry,
     data: &[u8],
-) -> Result<crate::ir::IrSkeletalMesh> {
-    let (mesh, _) = mesh::parse_skeletal_mesh(pkg, export, data)?;
-    Ok(mesh)
+) -> Result<IrSkeletalMesh> {
+    read_mesh_export(pkg, export, data, true)
+}
+
+pub(crate) fn read_static_skeletal_mesh_export(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+) -> Result<IrSkeletalMesh> {
+    read_mesh_export(pkg, export, data, false)
+}
+
+fn read_mesh_export(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+    skinned: bool,
+) -> Result<IrSkeletalMesh> {
+    let (mesh, _) = mesh::parse_skeletal_mesh(pkg, export, data, skinned)?;
+    if mesh.legacy_placement.is_some_and(|p| p.nonuniform()) {
+        let mut character = character_from_mesh(mesh);
+        crate::ut2004_port::precision::bake_pawn_placement(&mut character);
+        Ok(character.mesh)
+    } else {
+        Ok(mesh)
+    }
 }
 
 #[cfg(test)]

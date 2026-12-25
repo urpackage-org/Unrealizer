@@ -333,6 +333,7 @@ fn load_ue45_mesh_with_anim(
     let entry = asset.map(|name| loaders::PackageEntry {
         name: name.to_string(),
         class: String::new(),
+        export_index: None,
     });
     let mut failed = None;
     let mut anims = |skeleton: &unrealizer_core::ir::IrSkeleton| {
@@ -415,6 +416,7 @@ pub(crate) fn load_subject(
         let entry = asset.map(|name| loaders::PackageEntry {
             name: name.to_string(),
             class: "GemBlueprint".into(),
+            export_index: None,
         });
         return loaders::load(input, entry.as_ref());
     }
@@ -427,6 +429,7 @@ pub(crate) fn load_subject(
         let entry = asset.map(|name| loaders::PackageEntry {
             name: name.to_string(),
             class: "Mesh".into(),
+            export_index: None,
         });
         return loaders::load(input, entry.as_ref());
     }

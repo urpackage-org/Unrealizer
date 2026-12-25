@@ -1022,7 +1022,13 @@ impl ViewerApp {
                 } else {
                     30.0
                 };
-                self.player.time = (fr.max(0.0) / fps).clamp(0.0, anim.duration.max(0.0));
+                // An imported glTF clip has keys but no fixed frame rate.
+                let key = (anim.frame_count == 0)
+                    .then(|| anim.key_time(fr.max(0.0).round() as usize))
+                    .flatten();
+                self.player.time = key
+                    .unwrap_or(fr.max(0.0) / fps)
+                    .clamp(0.0, anim.duration.max(0.0));
             }
             if let Some(t) = time {
                 self.player.time = t.clamp(0.0, anim.duration.max(0.0));

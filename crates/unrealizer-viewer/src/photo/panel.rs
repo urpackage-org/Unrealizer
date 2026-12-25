@@ -76,6 +76,7 @@ pub struct PhotoPanel {
     bg_edit: String,
     output: String,
     recipe: String,
+    known_file: crate::builder::KnownFile,
     picker: crate::file_dialog::InlinePicker,
 }
 
@@ -108,6 +109,7 @@ impl Default for PhotoPanel {
                 .join("showcase.json")
                 .display()
                 .to_string(),
+            known_file: Default::default(),
             picker: crate::file_dialog::InlinePicker::default(),
         }
     }
@@ -132,7 +134,6 @@ pub fn current_pose(scene: &Scene, player: &AnimPlayer) -> PoseChoice {
 }
 
 /// `path`, or `name-2`, `name-3`, ... when something is already there.
-#[cfg_attr(not(test), allow(dead_code))] // Until the viewer's save buttons call it.
 pub(crate) fn unique_path(path: &Path) -> PathBuf {
     free_path(path, false)
 }
@@ -212,6 +213,16 @@ impl PhotoPanel {
                 blur: 0.0,
             }
         };
+    }
+
+    /// Save, but ask once before replacing a file not seen here.
+    fn save_recipe(&mut self, settings: &PhotoSettings) -> anyhow::Result<()> {
+        let path = Path::new(self.recipe.trim());
+        self.known_file
+            .check(path, &serde_json::to_vec_pretty(settings)?)?;
+        settings.save(path)?;
+        self.known_file.note(path);
+        Ok(())
     }
 
     fn load_recipe(
@@ -1174,7 +1185,7 @@ impl PhotoPanel {
                 let mut settings = self.settings.clone();
                 settings.camera.exact = Some((&viewport.camera).into());
                 settings.pose = current_pose(scene, player);
-                match settings.save(Path::new(self.recipe.trim())) {
+                match self.save_recipe(&settings) {
                     Ok(()) => events.push(PhotoEvent::Info(format!(
                         "Saved render recipe {} (use with: unrealizer render <asset> --recipe …)",
                         self.recipe.trim()
@@ -1185,6 +1196,7 @@ impl PhotoPanel {
             if ui.button("Load").clicked() {
                 match PhotoSettings::load(Path::new(self.recipe.trim())) {
                     Ok(loaded) => {
+                        self.known_file.note(Path::new(self.recipe.trim()));
                         self.load_recipe(&ctx, loaded, scene, viewport);
                         events.push(PhotoEvent::Info(format!("Loaded {}", self.recipe.trim())));
                     }
@@ -1459,6 +1471,22 @@ mod tests {
             &s.shape, egui::Shape::Rect(r) if r.fill == Color32::from_gray(128)
         )));
         assert_eq!(gray.to_string(), "#808080");
+    }
+
+    #[test]
+    fn saving_over_another_recipe_needs_a_second_save() {
+        let path = std::env::temp_dir().join(format!("photo-save-{}.json", std::process::id()));
+        std::fs::write(&path, "{}").unwrap();
+        let mut panel = PhotoPanel {
+            recipe: path.display().to_string(),
+            ..Default::default()
+        };
+        let settings = PhotoSettings::default();
+        assert!(panel.save_recipe(&settings).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+        panel.save_recipe(&settings).unwrap();
+        assert_eq!(PhotoSettings::load(&path).unwrap(), settings);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -27,11 +27,11 @@ use unrealizer_core::mixer::PartNudge;
 use unrealizer_core::package::Package;
 use unrealizer_core::recipe_file::{resolve_paths, RecipeFile, RecipeMeta};
 
-use crate::builder::Unsaved;
 use crate::builder::{
     detect_viewer_installs, file_stem_label, install_panel_ui, nudge_editor_ui, recipe_toolbar_ui,
-    BuilderEvent, CompileJob, RecipeBarAction, LIVE_DEBOUNCE,
+    BuilderEvent, CompileJob, RecipeBarAction, ShownMix, LIVE_DEBOUNCE,
 };
+use crate::builder::{save_recipe, KnownFile, Unsaved};
 use crate::history::{self, History, Step};
 use crate::loaders::{self, PackageEntry};
 use crate::presets;
@@ -123,6 +123,7 @@ pub struct WeaponBuilder {
     /// Confirmed save destination for the currently loaded/saved recipe.
     recipe_path: String,
     unsaved: Unsaved<WeaponState>,
+    known_file: KnownFile,
     /// Editable path input shown in the Presets & Recipes toolbar.
     recipe_input: String,
     live_preview: bool,
@@ -172,6 +173,7 @@ impl Default for WeaponBuilder {
             preset_pick: 0,
             recipe_path: recipe.display().to_string(),
             unsaved: Unsaved::default(),
+            known_file: KnownFile::default(),
             recipe_input: recipe.display().to_string(),
             live_preview: true,
             has_built: false,
@@ -497,6 +499,11 @@ impl WeaponBuilder {
         })
     }
 
+    fn shown_mix(&self) -> Option<ShownMix> {
+        let file = RecipeFile::from_weapon(RecipeMeta::default(), &self.recipe()?, &[]);
+        ShownMix::new(&self.name, file)
+    }
+
     pub(crate) fn may_replace(&mut self, events: &mut Vec<BuilderEvent>) -> bool {
         let ok = self.sources.is_empty() || self.unsaved.may_replace(self.state());
         if !ok {
@@ -691,6 +698,7 @@ impl WeaponBuilder {
         match crate::builder::read_recipe(path) {
             Ok((text, dir)) => {
                 if self.load_and_build(&text, &dir, events) {
+                    self.known_file.note(path);
                     let saved = path.display().to_string();
                     self.recipe_path = saved.clone();
                     self.recipe_input = saved;
@@ -795,6 +803,7 @@ impl WeaponBuilder {
                 events.push(BuilderEvent::ShowMany {
                     models,
                     keep_camera,
+                    mix: self.shown_mix(),
                 });
             }
             Err(e) => events.push(BuilderEvent::Error(format!("Build failed: {e:#}"))),
@@ -909,35 +918,25 @@ impl WeaponBuilder {
                         self.recipe_input = self.recipe_path().to_owned();
                     }
                 }
-                RecipeBarAction::SaveFile(path) => match self.portable_recipe_file() {
-                    Ok(file) => match serde_json::to_string_pretty(&file) {
-                        Ok(json) => {
-                            if let Some(parent) = path.parent() {
-                                let _ = std::fs::create_dir_all(parent);
-                            }
-                            match unrealizer_core::files::write_atomic(&path, json.as_bytes()) {
-                                Ok(()) => {
-                                    self.unsaved.saved(self.state());
-                                    let saved = path.display().to_string();
-                                    self.recipe_path = saved.clone();
-                                    self.recipe_input = saved;
-                                    events.push(BuilderEvent::Saved(
-                                        crate::saved::Saved::new(
-                                            format!("Saved recipe to {}", path.display()),
-                                            path.clone(),
-                                        )
-                                        .next(crate::saved::NEXT_RECIPE),
-                                    ));
-                                }
-                                Err(e) => {
-                                    events.push(BuilderEvent::Error(format!("Save failed: {e}")))
-                                }
-                            }
+                RecipeBarAction::SaveFile(path) => {
+                    let file = self.portable_recipe_file();
+                    match save_recipe(&path, file, &mut self.known_file) {
+                        Ok(()) => {
+                            self.unsaved.saved(self.state());
+                            let saved = path.display().to_string();
+                            self.recipe_path = saved.clone();
+                            self.recipe_input = saved;
+                            events.push(BuilderEvent::Saved(
+                                crate::saved::Saved::new(
+                                    format!("Saved recipe to {}", path.display()),
+                                    path.clone(),
+                                )
+                                .next(crate::saved::NEXT_RECIPE),
+                            ));
                         }
-                        Err(e) => events.push(BuilderEvent::Error(format!("Save failed: {e}"))),
-                    },
-                    Err(e) => events.push(BuilderEvent::Error(format!("Save failed: {e:#}"))),
-                },
+                        Err(e) => events.push(BuilderEvent::Error(format!("Save failed: {e:#}"))),
+                    }
+                }
                 RecipeBarAction::CopyJson => match self.portable_recipe_file() {
                     Ok(file) => match serde_json::to_string_pretty(&file) {
                         Ok(json) => {
@@ -1647,6 +1646,7 @@ mod tests {
         };
         b.recipe_meta.author = "Tester".into();
         b.recipe_meta.games.push("ut99".into());
+        assert_eq!(b.shown_mix(), None);
         b.sources.push(Arc::new(Source {
             id: "base".into(),
             label: "Bolt".into(),
@@ -1658,6 +1658,9 @@ mod tests {
                 class_info: None,
             },
         }));
+        let shown = b.shown_mix().unwrap();
+        let recipe = RecipeFile::parse(&shown.json).unwrap().weapon().unwrap();
+        assert!(recipe.sources["base"].package.is_absolute());
         b.result = Some(MixedWeapon {
             name: "Bolt".into(),
             closure,
@@ -1740,6 +1743,7 @@ mod tests {
         let entry = PackageEntry {
             name: "RocketLauncher".into(),
             class: "Class".into(),
+            export_index: None,
         };
         let p = Path::new("/tmp/UPak.u");
         let (target, label) = selection_target(Some((p, Some(&entry))), "");

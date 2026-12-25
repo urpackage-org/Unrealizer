@@ -247,7 +247,6 @@ fn ir_quat(q: [f32; 4]) -> Quat {
 }
 
 /// The exporter writes one mesh with shared targets and a run of consecutive frames.
-#[cfg_attr(not(test), allow(dead_code))] // Until the glTF loader calls it.
 pub(crate) fn load_gltf_morphs(
     out: &mut crate::scene::ViewMesh,
     doc: &gltf::Document,
@@ -1479,6 +1478,7 @@ mod tests {
             kind: AssetKind::Character,
             game: None,
             source: String::new(),
+            meters_per_unit: 0.01,
             positions: vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             normals: vec![[0.0, 0.0, 1.0]; 3],
             uvs: vec![[0.0, 0.0]; 3],

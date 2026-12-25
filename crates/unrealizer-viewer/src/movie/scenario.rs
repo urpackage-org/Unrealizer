@@ -663,6 +663,7 @@ pub(super) mod tests {
             kind: AssetKind::StaticMesh,
             game: None,
             source: String::new(),
+            meters_per_unit: 0.01,
             positions: vec![
                 [-2000.0, -2000.0, 0.0],
                 [4000.0, -2000.0, 0.0],

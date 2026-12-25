@@ -16,7 +16,7 @@ mod app_bridge;
 use crate::actions::Action;
 use crate::anim::AnimPlayer;
 use crate::browser::{ContentTree, OpenWith, TreeEvent, TreeHighlight};
-use crate::builder::{BuilderEvent, CharacterBuilder};
+use crate::builder::{BuilderEvent, CharacterBuilder, ShownMix};
 use crate::details::{self, DetailsAction};
 use crate::diagnostics::{
     self, AssetSnapshot, BugReportBundle, BugReportInput, MaterialSummary, MeshSummary, ViewDetails,
@@ -519,14 +519,8 @@ enum PendingTextAction {
         object: Option<PackageEntry>,
         archive_entry: Option<String>,
     },
-    BuilderShow {
-        mesh: Box<ViewMesh>,
-        keep_camera: bool,
-    },
-    BuilderShowMany {
-        models: Vec<(ViewMesh, glam::Mat4)>,
-        keep_camera: bool,
-    },
+    /// A builder's result waiting to be shown.
+    BuilderShow(BuilderEvent),
 }
 
 pub struct ViewerApp {
@@ -561,6 +555,8 @@ pub struct ViewerApp {
     editing_material_slot: Option<usize>,
     /// The model stays loaded while the browser selection moves to a texture.
     model_source: Option<LoadRequest>,
+    /// The builder's mix in the viewport.
+    shown_mix: Option<ShownMix>,
     log: Vec<LogLine>,
     started: Instant,
     workspace: Workspace,
@@ -581,6 +577,8 @@ pub struct ViewerApp {
     /// A tool picked from a Content Browser right-click menu, applied when
     /// that asset finishes loading.
     open_with: Option<(LoadRequest, OpenWith)>,
+    /// A sound row the user opened, played when it finishes loading.
+    autoplay: Option<LoadRequest>,
     prefs: ViewerPrefs,
     gpu_adapter: String,
     /// Crash notes from the previous session, if it panicked.
@@ -691,6 +689,7 @@ impl ViewerApp {
             material_summaries: Vec::new(),
             editing_material_slot: None,
             model_source: None,
+            shown_mix: None,
             log: Vec::new(),
             started: Instant::now(),
             workspace: Workspace::Viewer,
@@ -709,6 +708,7 @@ impl ViewerApp {
             confirm_quit: false,
             allow_close: false,
             open_with: None,
+            autoplay: None,
             prefs,
             gpu_adapter: cc
                 .wgpu_render_state
@@ -988,6 +988,10 @@ impl ViewerApp {
             if self.open_recipe_file(&path).is_ok() {
                 self.record_recent(&path);
             }
+        } else if loaders::is_archive(&path) {
+            self.workspace = Workspace::Viewer;
+            self.tree.open_archive(&path);
+            self.record_recent(&path);
         } else {
             if let Some(parent) = path.parent() {
                 self.tree.set_root(parent.to_path_buf());
@@ -1187,6 +1191,7 @@ impl ViewerApp {
         self.scene.clear();
         self.selected = None;
         self.model_source = None;
+        self.shown_mix = None;
         self.reset_material_state_from_scene();
     }
 
@@ -1299,7 +1304,13 @@ impl ViewerApp {
                             secs * 1000.0
                         ),
                     );
-                    self.active_view = ActiveView::Audio(AudioViewState::new(audio));
+                    let mut view = AudioViewState::new(audio);
+                    if self.autoplay.take().as_ref() == Some(&request) {
+                        if let Err(e) = view.play() {
+                            self.log(LogLevel::Warn, e);
+                        }
+                    }
+                    self.active_view = ActiveView::Audio(view);
                 }
                 Ok(LoadedAsset::Text(text)) => {
                     self.active_view.stop_audio();
@@ -1359,7 +1370,17 @@ impl ViewerApp {
             return;
         };
         let stem = unrealizer_core::export::gltf::sanitize_file_stem(&first.mesh.name, "model");
-        let dest_dir = crate::prefs::user_output_dir("exports").join(&stem);
+        let exports = crate::prefs::user_output_dir("exports");
+        let dest_dir = match crate::export::reserve_export_folder(&exports, &stem) {
+            Ok(dir) => dir,
+            Err(e) => {
+                self.log(
+                    LogLevel::Error,
+                    format!("Export glTF failed: {}: {e}", exports.display()),
+                );
+                return;
+            }
+        };
         let scene = self.scene.clone();
         let tx = self.export_tx.clone();
         let ctx = ctx.clone();
@@ -1447,6 +1468,19 @@ impl ViewerApp {
                 return Err(msg);
             }
         };
+        let mut events = Vec::new();
+        let free = match parsed.kind {
+            unrealizer_core::recipe_file::RecipeKind::Character => {
+                self.builder.may_replace(&mut events)
+            }
+            unrealizer_core::recipe_file::RecipeKind::Weapon => {
+                self.weapon_builder.may_replace(&mut events)
+            }
+        };
+        if !free {
+            self.handle_builder_events(None, events);
+            return Err("There are unsaved changes. Load again to drop them.".into());
+        }
         // Only now: a recipe that cannot be read leaves a running load alone.
         self.invalidate_loads();
         self.active_view.stop_audio();
@@ -1458,7 +1492,6 @@ impl ViewerApp {
             object: None,
             archive_entry: None,
         });
-        let mut events = Vec::new();
         match parsed.kind {
             unrealizer_core::recipe_file::RecipeKind::Character => {
                 self.right_tab = RightTab::Builder;
@@ -2342,8 +2375,14 @@ impl ViewerApp {
             });
     }
 
+    fn can_print(&self) -> bool {
+        (self.model_source.is_some() || self.shown_mix.is_some()) && !self.map_shown
+    }
+
     fn open_print(&mut self, ctx: &egui::Context) {
-        if let Some(model) = &self.model_source {
+        if let Some(mix) = &self.shown_mix {
+            self.print.open_for_mix(ctx, mix);
+        } else if let Some(model) = &self.model_source {
             self.print.open_for(
                 ctx,
                 &model.path,
@@ -2510,6 +2549,14 @@ impl ViewerApp {
                     match event {
                         TreeEvent::Load(path, obj) => {
                             self.open_with = None;
+                            self.autoplay = obj
+                                .as_ref()
+                                .is_some_and(|o| crate::browser::is_sound_class(&o.class))
+                                .then(|| LoadRequest {
+                                    path: path.clone(),
+                                    object: obj.clone(),
+                                    archive_entry: None,
+                                });
                             self.request_load(&ctx, path, obj)
                         }
                         TreeEvent::LoadWith(path, obj, with) => {
@@ -2811,33 +2858,32 @@ impl ViewerApp {
     fn handle_builder_events(&mut self, ctx: Option<&egui::Context>, events: Vec<BuilderEvent>) {
         for event in events {
             match event {
-                BuilderEvent::Show { mesh, keep_camera } => {
-                    if self.has_dirty_text() {
-                        self.defer_dirty_text(PendingTextAction::BuilderShow { mesh, keep_camera });
-                    } else {
-                        self.show_builder_viewport();
-                        self.show_single_with_camera(*mesh, keep_camera);
-                    }
+                BuilderEvent::Show { .. } | BuilderEvent::ShowMany { .. }
+                    if self.has_dirty_text() =>
+                {
+                    self.defer_dirty_text(PendingTextAction::BuilderShow(event));
+                }
+                BuilderEvent::Show {
+                    mesh,
+                    keep_camera,
+                    mix,
+                } => {
+                    self.show_builder_viewport(mix);
+                    self.show_single_with_camera(*mesh, keep_camera);
                 }
                 BuilderEvent::ShowMany {
                     models,
                     keep_camera,
+                    mix,
                 } => {
-                    if self.has_dirty_text() {
-                        self.defer_dirty_text(PendingTextAction::BuilderShowMany {
-                            models,
-                            keep_camera,
-                        });
-                    } else {
-                        self.show_builder_viewport();
-                        self.leave_map_view();
-                        self.viewport.keep_camera = keep_camera;
-                        self.scene.clear();
-                        for (mesh, transform) in models {
-                            self.scene.add(mesh, transform);
-                        }
-                        self.reset_material_state_from_scene();
+                    self.show_builder_viewport(mix);
+                    self.leave_map_view();
+                    self.viewport.keep_camera = keep_camera;
+                    self.scene.clear();
+                    for (mesh, transform) in models {
+                        self.scene.add(mesh, transform);
                     }
+                    self.reset_material_state_from_scene();
                 }
                 BuilderEvent::Info(text) => self.log(LogLevel::Ok, text),
                 BuilderEvent::OpenFile(path) => {
@@ -2859,6 +2905,7 @@ impl ViewerApp {
     /// Show one asset; the camera frames it.
     fn show_loaded_model(&mut self, mesh: ViewMesh, request: &LoadRequest) {
         self.model_source = request.archive_entry.is_none().then(|| request.clone());
+        self.shown_mix = None;
         self.show_single_with_camera(mesh, false);
     }
 
@@ -2938,7 +2985,8 @@ impl ViewerApp {
         }
     }
 
-    fn show_builder_viewport(&mut self) {
+    fn show_builder_viewport(&mut self, mix: Option<ShownMix>) {
+        self.shown_mix = mix;
         self.model_source = self
             .selected
             .as_ref()
@@ -4631,7 +4679,7 @@ impl eframe::App for ViewerApp {
                             }
                             if ui
                                 .add_enabled(
-                                    self.model_source.is_some() && !self.map_shown,
+                                    self.can_print(),
                                     egui::Button::new("⬇ 3D Print"),
                                 )
                                 .on_hover_text("Make a printable STL / 3MF / OBJ of this asset")
@@ -4743,22 +4791,8 @@ impl eframe::App for ViewerApp {
                         self.material_picker
                             .assign(&ctx, slot, path, object, archive_entry);
                     }
-                    PendingTextAction::BuilderShow { mesh, keep_camera } => {
-                        self.show_builder_viewport();
-                        self.show_single_with_camera(*mesh, keep_camera);
-                    }
-                    PendingTextAction::BuilderShowMany {
-                        models,
-                        keep_camera,
-                    } => {
-                        self.show_builder_viewport();
-                        self.leave_map_view();
-                        self.viewport.keep_camera = keep_camera;
-                        self.scene.clear();
-                        for (mesh, transform) in models {
-                            self.scene.add(mesh, transform);
-                        }
-                        self.reset_material_state_from_scene();
+                    PendingTextAction::BuilderShow(event) => {
+                        self.handle_builder_events(Some(&ctx), vec![event]);
                     }
                 }
             }
@@ -5030,7 +5064,8 @@ fn save_image_png(name: &str, img: &ViewImage) -> Result<crate::saved::Saved, St
     } else {
         clean.as_str()
     };
-    let dest = crate::prefs::user_output_dir("exports").join(format!("{stem}.png"));
+    let exports = crate::prefs::user_output_dir("exports");
+    let dest = crate::photo::panel::unique_path(&exports.join(format!("{stem}.png")));
     if let Some(dir) = dest.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -5091,7 +5126,9 @@ fn draw_audio_view(ui: &mut egui::Ui, av: &mut AudioViewState, logs: &mut Vec<Vi
                 } else {
                     av.audio.extension.as_str()
                 };
-                let dest = crate::prefs::user_output_dir("exports").join(format!("{stem}.{ext}"));
+                let exports = crate::prefs::user_output_dir("exports");
+                let dest = exports.join(format!("{stem}.{ext}"));
+                let dest = crate::photo::panel::unique_path(&dest);
                 if let Some(dir) = dest.parent() {
                     let _ = std::fs::create_dir_all(dir);
                 }
@@ -5230,8 +5267,7 @@ fn draw_text_view(
                         "Save & Apply",
                         "Discard & Apply",
                     ),
-                    PendingTextAction::BuilderShow { .. }
-                    | PendingTextAction::BuilderShowMany { .. } => (
+                    PendingTextAction::BuilderShow(_) => (
                         "Show builder preview?".into(),
                         "Save & Show",
                         "Discard & Show",
@@ -5637,6 +5673,71 @@ mod tests {
     }
 
     #[test]
+    fn recipe_over_an_unsaved_mix_needs_a_second_open() {
+        let sample = "HumanFemaleA.ukx";
+        let Some(sample) =
+            unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), sample)
+        else {
+            return;
+        };
+        let dir = temp_dir();
+        let path = dir.join("new.recipe.json");
+        let recipe = r#"{"name":"New","base":"a","sources":{"a":{"package":"gone.ukx"}}}"#;
+        std::fs::write(&path, recipe).unwrap();
+        let mut app = app();
+        app.builder
+            .add_source(&sample, Some("MercFemaleB"))
+            .unwrap();
+        let ask = app.open_recipe_file(&path).unwrap_err();
+        assert!(ask.contains("unsaved changes"), "{ask}");
+        assert!(app.selected.is_none());
+        let gone = app.open_recipe_file(&path).unwrap_err();
+        assert!(!gone.contains("unsaved changes"), "{gone}");
+        assert!(app.selected == Some(request(path.to_str().unwrap())));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn opening_an_archive_starts_no_load() {
+        let dir = temp_dir();
+        let path = dir.join("Game.pak");
+        std::fs::write(&path, "pak").unwrap();
+        let mut app = app();
+        app.prefs.push_recent(&path); // So that nothing is saved.
+        app.open_path(&egui::Context::default(), path);
+        assert!(app.loading.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn print_makes_the_mix_that_is_shown() {
+        let mut app = app();
+        app.show_loaded_model(mesh("Old"), &request("old.ukx"));
+        let mix = ShownMix {
+            name: "Hero".into(),
+            json: "{}".into(),
+        };
+        let show = BuilderEvent::Show {
+            mesh: Box::new(mesh("Hero")),
+            keep_camera: false,
+            mix: Some(mix.clone()),
+        };
+        app.active_view = ActiveView::Text(dirty_text());
+        app.handle_builder_events(None, vec![show]);
+        assert_eq!(app.shown_mix, None);
+        let Some(PendingTextAction::BuilderShow(show)) = app.pending_load.take() else {
+            panic!("the unsaved text comes first");
+        };
+        app.active_view = ActiveView::Mesh;
+        app.handle_builder_events(None, vec![show]);
+        assert_eq!(app.shown_mix, Some(mix));
+        assert!(app.model_source.is_none());
+        assert!(app.action_state(Action::Print3d).is_ok());
+        app.show_loaded_model(mesh("New"), &request("new.ukx"));
+        assert_eq!(app.shown_mix, None);
+    }
+
+    #[test]
     fn recent_path_keeps_start_directory() {
         let mut prefs = ViewerPrefs::default();
         prefs.push_recent(&recent_path(Path::new("notes.json")).unwrap());
@@ -5656,6 +5757,7 @@ mod tests {
         model.object = Some(PackageEntry {
             name: "Hero".into(),
             class: "SkeletalMesh".into(),
+            export_index: None,
         });
         app.show_loaded_model(mesh("Hero"), &model);
         app.selected = Some(request("red.png"));

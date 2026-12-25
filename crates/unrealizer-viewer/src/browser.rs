@@ -1349,6 +1349,10 @@ enum ClassKind {
     Script,
 }
 
+pub(crate) fn is_sound_class(class: &str) -> bool {
+    class_kind(class) == ClassKind::Sound
+}
+
 fn class_kind(class: &str) -> ClassKind {
     match class_icon(class) {
         "🗺" => ClassKind::Map,
@@ -1678,6 +1682,7 @@ mod tests {
             object_hint(&PackageEntry {
                 name: name.into(),
                 class: class.into(),
+                export_index: None,
             })
         };
         let char_hint = hint("MercFemaleA", "SkeletalMesh");

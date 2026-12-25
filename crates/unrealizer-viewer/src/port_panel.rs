@@ -2153,6 +2153,7 @@ mod tests {
             Some(&PackageEntry {
                 name: "Hero".into(),
                 class: "SkeletalMesh".into(),
+                export_index: None,
             }),
         );
         assert_eq!(p.asset_name, "Hero");

@@ -11,11 +11,13 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use eframe::egui::{self, RichText};
+use unrealizer_core::export::gltf::sanitize_file_stem;
 use unrealizer_print::{
     color, pose, thickness, AnimationInfo, BaseOptions, BaseShape, ColorMode, Format, Pose,
     PrintJob, PrintOptions, PrintReport, Size, SolidMode, SolidOptions, Source, Split,
 };
 
+use crate::builder::ShownMix;
 use crate::scene::{AssetKind, ViewMaterial, ViewMesh, ViewSection};
 use crate::theme;
 
@@ -62,6 +64,8 @@ enum SplitChoice {
 pub struct PrintPanel {
     pub open: bool,
     source: Option<Source>,
+    /// The mix `source` stands for, when it is not a file.
+    mix: Option<ShownMix>,
     modified: Option<std::time::SystemTime>,
     request: u64,
     gltf: Option<PathBuf>,
@@ -103,6 +107,7 @@ impl Default for PrintPanel {
         PrintPanel {
             open: false,
             source: None,
+            mix: None,
             modified: None,
             request: 0,
             gltf: None,
@@ -175,9 +180,31 @@ impl PrintPanel {
             asset: object,
             skins: Vec::new(),
         };
-        if !self.begin_stage(&source) {
+        if self.begin_stage(&source) {
+            self.stage(ctx, source, None);
+        }
+    }
+
+    /// Open the window for the mix a builder shows.
+    pub fn open_for_mix(&mut self, ctx: &egui::Context, mix: &ShownMix) {
+        self.open = true;
+        let source = Source {
+            asset: Some(mix.name.clone()),
+            ..Default::default()
+        };
+        if self.same_source(&source)
+            && self.mix.as_ref() == Some(mix)
+            && (self.gltf.is_some() || self.busy.is_some())
+        {
             return;
         }
+        self.begin_stage(&source);
+        self.mix = Some(mix.clone());
+        self.stage(ctx, source, Some(mix.json.clone()));
+    }
+
+    /// Make the model of `source`, or of `recipe` when there is one, in a new work folder.
+    fn stage(&mut self, ctx: &egui::Context, source: Source, recipe: Option<String>) {
         if let Some(w) = self.work.take() {
             let _ = std::fs::remove_dir_all(w);
         }
@@ -195,10 +222,17 @@ impl PrintPanel {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                unrealizer_print::stage::to_gltf(&source, &work).and_then(|g| {
-                    let anims = pose::list_animations(&g)?;
-                    Ok((g, anims))
-                })
+                let mut from = source.clone();
+                if let Some(json) = recipe {
+                    from = Source {
+                        path: work.join("shown.recipe.json"),
+                        ..Default::default()
+                    };
+                    std::fs::write(&from.path, json)?;
+                }
+                let g = unrealizer_print::stage::to_gltf(&from, &work)?;
+                let anims = pose::list_animations(&g)?;
+                Ok((g, anims))
             })) {
                 Ok(r) => r,
                 Err(_) => Err(anyhow::anyhow!("internal print worker panic")),
@@ -221,7 +255,8 @@ impl PrintPanel {
         } else {
             let stem = source
                 .asset
-                .clone()
+                .as_ref()
+                .map(|name| sanitize_file_stem(name, "print"))
                 .or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
                 .unwrap_or_else(|| "print".into());
             let suggested = crate::prefs::user_output_dir("prints")
@@ -917,6 +952,7 @@ fn preview_mesh(job: &PrintJob, min_wall: f32, color: ColorMode) -> ViewMesh {
         name: format!("{} (print)", job.name),
         kind: AssetKind::StaticMesh,
         source: "3D print preview · 1 unit = 1 mm".into(),
+        meters_per_unit: 0.001,
         uvs: vec![[0.0, 0.0]; positions.len()],
         positions,
         normals,
@@ -1093,6 +1129,27 @@ mod tests {
         assert!(panel.error.is_none());
         assert_eq!(panel.output, "custom.stl");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_changed_mix_is_made_again() {
+        let mut panel = PrintPanel::default();
+        let ctx = egui::Context::default();
+        let mut mix = ShownMix {
+            name: "Red/Blue".into(),
+            json: "{}".into(),
+        };
+        panel.open_for_mix(&ctx, &mix);
+        assert!(panel.open && panel.busy.is_some());
+        assert!(panel.output.ends_with("Red_Blue-print.3mf"));
+        panel.output = "custom.stl".into();
+        let first = panel.request;
+        panel.open_for_mix(&ctx, &mix);
+        assert_eq!(panel.request, first);
+        mix.json = "[]".into();
+        panel.open_for_mix(&ctx, &mix);
+        assert_ne!(panel.request, first);
+        assert_eq!(panel.output, "custom.stl");
     }
 
     #[test]

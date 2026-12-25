@@ -15,7 +15,9 @@ use glam::{Mat4, Vec3};
 
 use crate::anim::{Pose, Skin};
 use unrealizer_core::ir::material::{legacy_blend_mode, BlendMode, IrMaterial, PF_UNLIT};
-use unrealizer_core::ir::{IrReflection, IrSkeletalMesh, IrTexture};
+use unrealizer_core::ir::{
+    gltf_scale_to_m, ExportScaleMode, IrReflection, IrSkeletalMesh, IrTexture,
+};
 
 /// An RGBA8 image, row-major, top-to-bottom.
 #[derive(Debug, Clone, PartialEq)]
@@ -159,6 +161,8 @@ pub struct ViewMesh {
     pub game: Option<unrealizer_core::games::catalog::Title>,
     /// Where it came from, e.g. `UE2 · HumanFemaleA.ukx`.
     pub source: String,
+    /// Real size of one unit, for saving.
+    pub meters_per_unit: f32,
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
@@ -267,6 +271,11 @@ impl ViewMesh {
             kind,
             game: None,
             source: source.into(),
+            meters_per_unit: gltf_scale_to_m(
+                mesh.meters_per_uu,
+                mesh.legacy_placement.as_ref(),
+                ExportScaleMode::Physical,
+            ),
             positions,
             normals,
             uvs,
@@ -784,6 +793,7 @@ mod tests {
             kind,
             game: None,
             source: String::new(),
+            meters_per_unit: 0.01,
             normals: vec![[0.0, 0.0, 1.0]; positions.len()],
             uvs: vec![[0.0; 2]; positions.len()],
             positions,

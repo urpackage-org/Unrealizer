@@ -18,7 +18,7 @@ use unrealizer_core::assets::ue1;
 use unrealizer_core::convert::character::load_ue2_closure;
 use unrealizer_core::ir::closure::CharacterSource;
 use unrealizer_core::ir::IrCharacter;
-use unrealizer_core::package::{EngineGeneration, Package};
+use unrealizer_core::package::{EngineGeneration, ExportEntry, Package};
 
 use crate::scene::{AssetKind, Surface, ViewBone, ViewImage, ViewMaterial, ViewMesh, ViewSection};
 
@@ -382,6 +382,21 @@ fn extension(path: &Path) -> String {
 pub struct PackageEntry {
     pub name: String,
     pub class: String,
+    /// Where the package lists it. Groups can hold objects of the same name.
+    pub export_index: Option<usize>,
+}
+
+impl PackageEntry {
+    /// The listed export while it still fits, else the first with this name and class.
+    fn find(&self, pkg: &Package) -> Option<usize> {
+        let fits = |e: &ExportEntry| {
+            e.object_name.eq_ignore_ascii_case(&self.name)
+                && export_class_name(pkg, e).eq_ignore_ascii_case(&self.class)
+        };
+        self.export_index
+            .filter(|&i| pkg.exports.get(i).is_some_and(fits))
+            .or_else(|| pkg.exports.iter().position(fits))
+    }
 }
 
 fn selects_map(object: Option<&PackageEntry>) -> bool {
@@ -409,7 +424,8 @@ pub fn list_package(path: &Path) -> anyhow::Result<PackageListing> {
     let mut viewable: Vec<PackageEntry> = pkg
         .exports
         .iter()
-        .filter_map(|e| {
+        .enumerate()
+        .filter_map(|(i, e)| {
             let class = export_class_name(&pkg, e);
             VIEWABLE_CLASSES
                 .iter()
@@ -417,6 +433,7 @@ pub fn list_package(path: &Path) -> anyhow::Result<PackageListing> {
                 .then(|| PackageEntry {
                     name: e.object_name.clone(),
                     class,
+                    export_index: Some(i),
                 })
         })
         .collect();
@@ -1096,21 +1113,14 @@ pub fn load_slot_material(
         if !is_material_or_texture_class(&obj.class) {
             bail!("{} ({}) is not a texture or material", obj.name, obj.class);
         }
-        let idx = pkg
-            .exports
-            .iter()
-            .position(|e| {
-                e.object_name.eq_ignore_ascii_case(&obj.name)
-                    && export_class_name(&pkg, e).eq_ignore_ascii_case(&obj.class)
-            })
-            .with_context(|| {
-                format!(
-                    "{} ({}) not found in {}",
-                    obj.name,
-                    obj.class,
-                    path.display()
-                )
-            })?;
+        let idx = obj.find(&pkg).with_context(|| {
+            format!(
+                "{} ({}) not found in {}",
+                obj.name,
+                obj.class,
+                path.display()
+            )
+        })?;
         (idx, obj.name.clone(), obj.class.clone())
     } else {
         pkg.exports
@@ -1522,13 +1532,8 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
                 });
             }
             "texture" | "texture2d" | "texturecube" | "cubemap" => {
-                let idx = pkg
-                    .exports
-                    .iter()
-                    .position(|e| {
-                        e.object_name.eq_ignore_ascii_case(&obj.name)
-                            && export_class_name(&pkg, e).eq_ignore_ascii_case(&obj.class)
-                    })
+                let idx = obj
+                    .find(&pkg)
                     .with_context(|| format!("texture {} not found in {source}", obj.name))?;
                 let tex = unrealizer_core::assets::read_texture(&data, &pkg, idx)?;
                 return Ok(LoadedAsset::Texture(view_texture_from_ir(
@@ -1538,13 +1543,8 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
                 )?));
             }
             "sound" | "soundnodewave" | "soundwave" | "music" => {
-                let idx = pkg
-                    .exports
-                    .iter()
-                    .position(|e| {
-                        e.object_name.eq_ignore_ascii_case(&obj.name)
-                            && export_class_name(&pkg, e).eq_ignore_ascii_case(&obj.class)
-                    })
+                let idx = obj
+                    .find(&pkg)
                     .with_context(|| format!("sound {} not found in {source}", obj.name))?;
                 let snd =
                     unrealizer_core::assets::sound::read_sound_export(&pkg, idx, &data, None)?;
@@ -1558,10 +1558,7 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
                     use unrealizer_core::assets::common::{
                         export_reader, object_name, read_property_list_ue12, skip_state_frame,
                     };
-                    if let Some(exp) = pkg.exports.iter().find(|e| {
-                        e.object_name.eq_ignore_ascii_case(&obj.name)
-                            && export_class_name(&pkg, e).eq_ignore_ascii_case("ScriptedTexture")
-                    }) {
+                    if let Some(exp) = obj.find(&pkg).map(|i| &pkg.exports[i]) {
                         if let Some(src_name) = (|| -> Option<String> {
                             let mut r = export_reader(&pkg, exp, &data).ok()?;
                             skip_state_frame(&mut r, exp).ok()?;
@@ -1587,10 +1584,7 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
                     }
                 }
                 if generation == EngineGeneration::Ue2 {
-                    if let Some(idx) = pkg.exports.iter().position(|e| {
-                        e.object_name.eq_ignore_ascii_case(&obj.name)
-                            && export_class_name(&pkg, e).eq_ignore_ascii_case(&obj.class)
-                    }) {
+                    if let Some(idx) = obj.find(&pkg) {
                         let dirs = unrealizer_core::convert::map::default_search_dirs(path, &[]);
                         let mut search = unrealizer_core::convert::map::PackageSearch::new(dirs);
                         if let Some(res) =
@@ -1632,10 +1626,7 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
                     }
                 }
                 if generation == EngineGeneration::Ue3 {
-                    if let Some(idx) = pkg.exports.iter().position(|e| {
-                        e.object_name.eq_ignore_ascii_case(&obj.name)
-                            && export_class_name(&pkg, e).eq_ignore_ascii_case(&obj.class)
-                    }) {
+                    if let Some(idx) = obj.find(&pkg) {
                         let dirs = unrealizer_core::convert::map::default_search_dirs(path, &[]);
                         let mut search = unrealizer_core::convert::map::PackageSearch::new(dirs);
                         if let Some(res) =
@@ -2132,6 +2123,19 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
     Ok(view)
 }
 
+/// The static mesh `object` stands for, or the package's first one.
+fn static_mesh_index(pkg: &Package, object: Option<&PackageEntry>) -> Option<usize> {
+    let is_static = |e: &ExportEntry| export_class_name(pkg, e).eq_ignore_ascii_case("StaticMesh");
+    object
+        .and_then(|o| o.find(pkg))
+        .filter(|&i| is_static(&pkg.exports[i]))
+        .or_else(|| {
+            pkg.exports.iter().position(|e| {
+                is_static(e) && object.is_none_or(|o| e.object_name.eq_ignore_ascii_case(&o.name))
+            })
+        })
+}
+
 fn load_ue2_static(
     path: &Path,
     pkg: &Package,
@@ -2139,14 +2143,14 @@ fn load_ue2_static(
     object: Option<&PackageEntry>,
     source: String,
 ) -> anyhow::Result<ViewMesh> {
-    use unrealizer_core::assets::common::find_static_mesh_export;
-    use unrealizer_core::convert::map::{default_search_dirs, load_static_mesh, PackageSearch};
+    use unrealizer_core::convert::map::{default_search_dirs, load_static_mesh_at, PackageSearch};
 
-    let sm_export = find_static_mesh_export(pkg, object.map(|o| o.name.as_str()))
+    let index = static_mesh_index(pkg, object)
         .ok_or_else(|| anyhow!("no StaticMesh export in {}", path.display()))?;
+    let name = &pkg.exports[index].object_name;
     let mut search = PackageSearch::new(default_search_dirs(path, &[]));
-    let closure = load_static_mesh(pkg, data, &sm_export.object_name, &mut search)
-        .with_context(|| format!("failed to load StaticMesh {}", sm_export.object_name))?;
+    let closure = load_static_mesh_at(pkg, data, index, &mut search)
+        .with_context(|| format!("failed to load StaticMesh {name}"))?;
     let mut view = ViewMesh::from_ir(
         &closure.mesh,
         AssetKind::StaticMesh,
@@ -2164,15 +2168,16 @@ fn load_ue3_static(
     object: Option<&PackageEntry>,
     source: String,
 ) -> anyhow::Result<ViewMesh> {
-    use unrealizer_core::assets::common::find_static_mesh_export;
-    use unrealizer_core::convert::map::{default_search_dirs, load_ue3_static_mesh, PackageSearch};
+    use unrealizer_core::convert::map::{
+        default_search_dirs, load_ue3_static_mesh_at, PackageSearch,
+    };
 
-    let sm_export = find_static_mesh_export(pkg, object.map(|o| o.name.as_str()))
+    let index = static_mesh_index(pkg, object)
         .ok_or_else(|| anyhow!("no StaticMesh export in {}", path.display()))?;
-    let sm_name = sm_export.object_name.clone();
+    let name = &pkg.exports[index].object_name;
     let mut search = PackageSearch::new(default_search_dirs(path, &[]));
-    let closure = load_ue3_static_mesh(pkg, data, &sm_name, &mut search)
-        .with_context(|| format!("failed to read StaticMesh {sm_name} in {}", path.display()))?;
+    let closure = load_ue3_static_mesh_at(pkg, data, index, &mut search)
+        .with_context(|| format!("failed to read StaticMesh {name} in {}", path.display()))?;
     let mut view = ViewMesh::from_ir(
         &closure.mesh,
         AssetKind::StaticMesh,
@@ -2899,6 +2904,7 @@ fn list_unreal_resource(path: &Path) -> anyhow::Result<PackageListing> {
         .map(|r| PackageEntry {
             name: r.name.clone(),
             class: type_name(r.type_id).to_string(),
+            export_index: None,
         })
         .collect();
     viewable.sort_by_key(|e| e.name.to_ascii_lowercase());
@@ -3095,6 +3101,7 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
         kind: AssetKind::Gltf,
         game: None,
         source: format!("glTF · {}", file_label(path)),
+        meters_per_unit: 0.01,
         positions: Vec::new(),
         normals: Vec::new(),
         uvs: Vec::new(),
@@ -3489,6 +3496,7 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
             out.animation_names = sk.animations.iter().map(|a| a.name.clone()).collect();
         }
     }
+    crate::anim::load_gltf_morphs(&mut out, &doc, &buffers);
     Ok(out)
 }
 
@@ -3699,6 +3707,7 @@ mod tests {
             selects_map(Some(&PackageEntry {
                 name: name.into(),
                 class: class.into(),
+                export_index: None,
             }))
         };
         assert!(selects_map(None));
@@ -3738,6 +3747,31 @@ mod tests {
         sorted.sort();
         assert_eq!(names, sorted);
         assert!(listing.viewable.len() < listing.export_count);
+    }
+
+    #[test]
+    fn every_row_of_one_name_opens_its_own_object() {
+        use unrealizer_core::codecs::audio::write_pcm_wav;
+        use unrealizer_core::convert::write::uax::{write_uax, UaxSound, UaxTarget};
+        let wavs = [10, 200].map(|v| write_pcm_wav(1, 11025, 8, &[v; 8]));
+        let sounds = [("BoomA", &wavs[0]), ("BoomB", &wavs[1])].map(|(name, wav)| UaxSound {
+            name,
+            wav: wav.as_slice(),
+        });
+        let mut data = write_uax(UaxTarget::Ut99, None, &sounds).unwrap();
+        // Give both the same name, as groups allow.
+        let at = data.windows(5).position(|w| w == b"BoomB").unwrap();
+        data[at + 4] = b'A';
+        let path = std::env::temp_dir().join(format!("twins-{}.uax", std::process::id()));
+        std::fs::write(&path, data).unwrap();
+        let rows = list_package(&path).unwrap().viewable;
+        assert_eq!(rows.len(), 2);
+        let played = rows.iter().map(|row| match load_asset(&path, Some(row)) {
+            Ok(LoadedAsset::Audio(a)) => a.bytes,
+            other => panic!("expected a sound, got {other:?}"),
+        });
+        assert_eq!(played.collect::<Vec<_>>(), wavs);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -4265,6 +4299,7 @@ mod tests {
         let entry = |name: &str| PackageEntry {
             name: name.into(),
             class: "Mesh".into(),
+            export_index: None,
         };
         assert_eq!(load(&all, Some(&entry("lamp1"))).unwrap().name, "lamp1");
         let err = format!("{:#}", load(&all, None).unwrap_err());

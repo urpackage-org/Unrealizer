@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 
-use crate::builder::Unsaved;
+use crate::builder::{KnownFile, Unsaved};
 use eframe::egui::{self, RichText};
 use glam::{Mat4, Vec3};
 use unrealizer_core::files::write_atomic;
@@ -50,6 +50,7 @@ pub struct MapBuilder {
     project_file: String,
     confirmed_file: String,
     unsaved: Unsaved<MapProject>,
+    known_file: KnownFile,
     export_dir: String,
     picker: crate::file_dialog::InlinePicker,
     snap: bool,
@@ -124,6 +125,7 @@ impl Default for MapBuilder {
         MapBuilder {
             project,
             unsaved,
+            known_file: KnownFile::default(),
             selected: None,
             cache: PieceCache::default(),
             previews: HashMap::new(),
@@ -238,6 +240,7 @@ impl MapBuilder {
         }
         let inside_out = g.csg == Some(Csg::Subtract);
         let mut mesh = IrSkeletalMesh::new(item.display_name());
+        mesh.meters_per_uu = unrealizer_core::ir::METERS_PER_UU_UE1_UE2;
         append_polys(
             &mut mesh,
             &g.geometry.polys,
@@ -366,6 +369,7 @@ impl MapBuilder {
         self.project_file.clone_from(&self.confirmed_file);
         self.project = project;
         self.unsaved.saved(self.project.clone());
+        self.known_file.note(&path);
         self.cache = PieceCache::default();
         self.previews.clear();
         self.last_steps = None;
@@ -397,7 +401,15 @@ impl MapBuilder {
         write_atomic(path, self.project_json(path)?.as_bytes())?;
         self.confirmed_file = path.display().to_string();
         self.unsaved.saved(self.project.clone());
+        self.known_file.note(path);
         Ok(())
+    }
+
+    /// Save, but ask once before replacing a file not seen here.
+    fn save_or_ask(&mut self, path: &Path) -> std::io::Result<()> {
+        let json = self.project_json(path)?;
+        self.known_file.check(path, json.as_bytes())?;
+        self.save_project_file(path)
     }
 
     fn may_replace(&mut self, events: &mut Vec<MapEvent>) -> bool {
@@ -544,7 +556,7 @@ impl MapBuilder {
                     }
                     if ui.button("💾 Save").clicked() {
                         let path = PathBuf::from(self.project_file.trim());
-                        match self.save_project_file(&path) {
+                        match self.save_or_ask(&path) {
                             Ok(()) => events.push(MapEvent::Saved(
                                 crate::saved::Saved::new(
                                     format!("Saved {}", path.display()),
@@ -1322,10 +1334,12 @@ mod tests {
         let tex = PackageEntry {
             name: "Wal2".into(),
             class: "Texture".into(),
+            export_index: None,
         };
         let mesh = PackageEntry {
             name: "Soldier".into(),
             class: "LodMesh".into(),
+            export_index: None,
         };
         assert_eq!(
             picked_texture(Some((pkg, Some(&tex)))),
@@ -1523,6 +1537,26 @@ mod tests {
         MapBuilder::default().save_project_file(&path).unwrap();
         assert_eq!(std::fs::read(&old).unwrap(), b"sentinel");
         MapProject::from_json(&std::fs::read_to_string(path).unwrap()).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saving_over_another_map_needs_a_second_save() {
+        let dir = map_dir("other");
+        let path = dir.join("map.json");
+        // The last session's map.
+        MapBuilder::default().save_or_ask(&path).unwrap();
+        let mut b = MapBuilder::default();
+        b.project.name = "DM-Other".into();
+        assert!(b.save_or_ask(&path).is_err());
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("DM-Other"));
+        b.save_or_ask(&path).unwrap();
+        // An opened map saves without a question.
+        let mut b = MapBuilder::default();
+        b.open_project_file(&path).unwrap();
+        assert_eq!(b.project.name, "DM-Other");
+        b.project.name = "DM-Third".into();
+        b.save_or_ask(&path).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

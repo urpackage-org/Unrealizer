@@ -362,6 +362,7 @@ impl MoviePanel {
         clear_file: bool,
     ) {
         self.pending_save = false;
+        self.picker.cancel(SAVE_AS_SLOT);
         self.pending_scene = None;
         self.confirmed_path = None;
         self.cast.cancel_duel();

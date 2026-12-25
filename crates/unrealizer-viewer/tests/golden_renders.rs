@@ -89,6 +89,7 @@ impl Builder {
             kind: AssetKind::StaticMesh,
             game: None,
             source: "golden test".into(),
+            meters_per_unit: 0.01,
             positions: self.positions,
             normals: self.normals,
             uvs: self.uvs,

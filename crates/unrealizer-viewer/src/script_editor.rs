@@ -957,7 +957,8 @@ impl ScriptEditor {
             .map(|n| n.to_string_lossy().into_owned())
     }
 
-    fn compile(&mut self, ctx: &egui::Context) {
+    /// `register`: the user agreed to list the package in the game's ini.
+    fn compile(&mut self, ctx: &egui::Context, register: bool) {
         let Some(inst) = self.current_install().cloned() else {
             self.note(theme::warn(), "Pick a game install to compile with.");
             return;
@@ -993,7 +994,7 @@ impl ScriptEditor {
             );
             return;
         }
-        if !compile::is_registered(&plan) {
+        if !register && !compile::is_registered(&plan) {
             self.pending_register = Some(plan);
             return;
         }
@@ -1006,7 +1007,8 @@ impl ScriptEditor {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                compile::run(&plan).map_err(|e| format!("Couldn't run the compiler: {e}"))
+                compile::run_registered(&plan)
+                    .map_err(|e| format!("Couldn't run the compiler: {e}"))
             })) {
                 Ok(r) => r,
                 Err(_) => Err("Internal panic while running the compiler".into()),
@@ -1198,7 +1200,7 @@ impl ScriptEditor {
                         .on_hover_text("Saves your files and runs the game's own compiler (ucc make).")
                         .clicked()
                     {
-                        self.compile(&ctx);
+                        self.compile(&ctx, false);
                     }
                     ui.separator();
                     let edit = ui.add(
@@ -1910,7 +1912,7 @@ impl ScriptEditor {
                     plan.ini_section
                 ));
                 ui.label(RichText::new(&plan.ini_line).monospace().color(theme::text_bright()));
-                ui.label(RichText::new(format!("A backup is saved as {}.bak first.", file_name(&plan.ini))).size(11.0).color(theme::text_dim()));
+                ui.label(RichText::new(format!("A backup is saved as {}.bak first. If the compile fails, the line is taken out again.", file_name(&plan.ini))).size(11.0).color(theme::text_dim()));
                 ui.horizontal(|ui| {
                     if ui.button("Add it and compile").clicked() {
                         decided = Some(true);
@@ -1923,19 +1925,7 @@ impl ScriptEditor {
         match decided {
             Some(true) => {
                 self.pending_register = None;
-                match compile::register(&plan) {
-                    Ok(_) => {
-                        self.note(
-                            theme::ok(),
-                            format!("Added {} to {}", plan.ini_line, plan.ini.display()),
-                        );
-                        self.compile(ctx);
-                    }
-                    Err(e) => self.note(
-                        theme::error(),
-                        format!("Couldn't update {}: {e}", plan.ini.display()),
-                    ),
-                }
+                self.compile(ctx, true);
             }
             Some(false) => self.pending_register = None,
             None => {}
@@ -2382,11 +2372,11 @@ mod tests {
             std::fs::write(sys.join("UCC"), "").unwrap();
             let ctx = egui::Context::default();
             ed.active = Some(installed);
-            ed.compile(&ctx);
+            ed.compile(&ctx, false);
             assert!(ed.pending_register.take().is_some());
             ed.mod_dir = Some(root.join("Alpha/Classes"));
             ed.active = external;
-            ed.compile(&ctx);
+            ed.compile(&ctx, false);
             assert!(ed.pending_register.is_none());
             assert!(ed
                 .messages
@@ -2461,6 +2451,31 @@ mod tests {
         });
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_compile_takes_the_package_line_back() {
+        with_editor(|ed, root| {
+            ed.create_mod(&test_mod());
+            let sys = root.join("System");
+            std::fs::create_dir_all(&sys).unwrap();
+            // Not a program, so running it fails.
+            std::fs::write(sys.join("UCC"), "").unwrap();
+            let ini = sys.join("UT2004.ini");
+            let before = "[Editor.EditorEngine]\r\nEditPackages=Core\r\n";
+            std::fs::write(&ini, before).unwrap();
+            let ctx = egui::Context::default();
+            ed.compile(&ctx, false);
+            assert!(ed.pending_register.take().is_some());
+            ed.compile(&ctx, true);
+            assert!(ed.busy.is_some(), "{:?}", ed.messages);
+            while ed.busy.is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                ed.poll_jobs();
+            }
+            assert_eq!(std::fs::read_to_string(&ini).unwrap(), before);
+        });
+    }
+
     #[test]
     fn new_mod_reads_existing_latin1() {
         with_editor(|ed, root| {
@@ -2487,7 +2502,7 @@ mod tests {
             ed.buffers[ed.active.unwrap()].text.push_str("\n// updated");
             ed.new_subclass("Actor");
             std::fs::create_dir(root.join("Alpha/Classes/MyActor.uc")).unwrap();
-            ed.compile(&egui::Context::default());
+            ed.compile(&egui::Context::default(), false);
             check(ed);
         });
     }

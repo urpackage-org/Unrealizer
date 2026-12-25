@@ -49,16 +49,37 @@ struct Source {
     summary: SourceSummary,
 }
 
+/// A mix just as its builder shows it, saved or not.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShownMix {
+    pub name: String,
+    /// Its recipe, with full paths.
+    pub json: String,
+}
+
+impl ShownMix {
+    pub(crate) fn new(name: &str, file: unrealizer_core::Result<RecipeFile>) -> Option<Self> {
+        let mut file = file.ok()?;
+        resolve_paths(&mut file, &std::env::current_dir().ok()?, &[]).ok()?;
+        Some(ShownMix {
+            name: name.to_owned(),
+            json: serde_json::to_string_pretty(&file).ok()?,
+        })
+    }
+}
+
 /// What the builder asks the app to do.
 pub enum BuilderEvent {
     Show {
         mesh: Box<ViewMesh>,
         keep_camera: bool,
+        mix: Option<ShownMix>,
     },
     /// Several models with their transforms (a weapon and its projectile).
     ShowMany {
         models: Vec<(ViewMesh, glam::Mat4)>,
         keep_camera: bool,
+        mix: Option<ShownMix>,
     },
     Info(String),
     /// Open a file through `ViewerApp::request_load` (background load + unsaved-edit guard).
@@ -128,6 +149,52 @@ impl<T: PartialEq> Unsaved<T> {
         self.warned = (!ok).then_some(now);
         ok
     }
+}
+
+/// Asks once before Save replaces a file whose content this panel has not seen.
+#[derive(Default)]
+pub(crate) struct KnownFile(Option<(PathBuf, Vec<u8>)>);
+
+impl KnownFile {
+    /// Remember what `path` holds, after loading or saving it.
+    pub(crate) fn note(&mut self, path: &Path) {
+        self.0 = std::fs::read(path)
+            .ok()
+            .map(|bytes| (path.to_path_buf(), bytes));
+    }
+
+    /// Fails on the first try to replace content this panel has not seen.
+    pub(crate) fn check(&mut self, path: &Path, new: &[u8]) -> std::io::Result<()> {
+        let Ok(old) = std::fs::read(path) else {
+            return Ok(());
+        };
+        let same = old == new;
+        let seen = Some((path.to_path_buf(), old));
+        if same || self.0 == seen {
+            return Ok(());
+        }
+        self.0 = seen;
+        Err(std::io::Error::other(format!(
+            "{} already holds something else. Save again to replace it.",
+            path.display()
+        )))
+    }
+}
+
+/// Write a recipe, asking once before it replaces a file not seen here.
+pub(crate) fn save_recipe(
+    path: &Path,
+    file: anyhow::Result<RecipeFile>,
+    known: &mut KnownFile,
+) -> anyhow::Result<()> {
+    let json = serde_json::to_string_pretty(&file?)?;
+    known.check(path, json.as_bytes())?;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    unrealizer_core::files::write_atomic(path, json.as_bytes())?;
+    known.note(path);
+    Ok(())
 }
 
 pub(crate) fn read_recipe(path: &Path) -> std::io::Result<(String, PathBuf)> {
@@ -381,6 +448,7 @@ pub struct CharacterBuilder {
     /// Confirmed save destination for the currently loaded/saved recipe.
     recipe_path: String,
     unsaved: Unsaved<MixState>,
+    known_file: KnownFile,
     /// Editable path input shown in the Presets & Recipes toolbar.
     recipe_input: String,
     live_preview: bool,
@@ -412,6 +480,7 @@ impl Default for CharacterBuilder {
             preset_pick: 0,
             recipe_path: recipe.display().to_string(),
             unsaved: Unsaved::default(),
+            known_file: KnownFile::default(),
             recipe_input: recipe.display().to_string(),
             live_preview: true,
             has_built: false,
@@ -592,6 +661,11 @@ impl CharacterBuilder {
         })
     }
 
+    fn shown_mix(&self) -> Option<ShownMix> {
+        let file = RecipeFile::from_character(RecipeMeta::default(), &self.recipe()?, &[]);
+        ShownMix::new(&self.name, file)
+    }
+
     pub(crate) fn may_replace(&mut self, events: &mut Vec<BuilderEvent>) -> bool {
         let ok = self.sources.is_empty() || self.unsaved.may_replace(self.state());
         if !ok {
@@ -732,6 +806,7 @@ impl CharacterBuilder {
         match read_recipe(path) {
             Ok((text, dir)) => {
                 if self.load_and_build(&text, &dir, events) {
+                    self.known_file.note(path);
                     let saved = path.display().to_string();
                     self.recipe_path = saved.clone();
                     self.recipe_input = saved;
@@ -802,6 +877,7 @@ impl CharacterBuilder {
                 events.push(BuilderEvent::Show {
                     mesh: Box::new(view),
                     keep_camera,
+                    mix: self.shown_mix(),
                 });
             }
             Err(e) => events.push(BuilderEvent::Error(format!("Build failed: {e:#}"))),
@@ -956,35 +1032,25 @@ impl CharacterBuilder {
                         self.recipe_input = self.recipe_path().to_owned();
                     }
                 }
-                RecipeBarAction::SaveFile(path) => match self.portable_recipe_file() {
-                    Ok(file) => match serde_json::to_string_pretty(&file) {
-                        Ok(json) => {
-                            if let Some(parent) = path.parent() {
-                                let _ = std::fs::create_dir_all(parent);
-                            }
-                            match unrealizer_core::files::write_atomic(&path, json.as_bytes()) {
-                                Ok(()) => {
-                                    self.unsaved.saved(self.state());
-                                    let saved = path.display().to_string();
-                                    self.recipe_path = saved.clone();
-                                    self.recipe_input = saved;
-                                    events.push(BuilderEvent::Saved(
-                                        crate::saved::Saved::new(
-                                            format!("Saved recipe to {}", path.display()),
-                                            path.clone(),
-                                        )
-                                        .next(crate::saved::NEXT_RECIPE),
-                                    ));
-                                }
-                                Err(e) => {
-                                    events.push(BuilderEvent::Error(format!("Save failed: {e}")))
-                                }
-                            }
+                RecipeBarAction::SaveFile(path) => {
+                    let file = self.portable_recipe_file();
+                    match save_recipe(&path, file, &mut self.known_file) {
+                        Ok(()) => {
+                            self.unsaved.saved(self.state());
+                            let saved = path.display().to_string();
+                            self.recipe_path = saved.clone();
+                            self.recipe_input = saved;
+                            events.push(BuilderEvent::Saved(
+                                crate::saved::Saved::new(
+                                    format!("Saved recipe to {}", path.display()),
+                                    path.clone(),
+                                )
+                                .next(crate::saved::NEXT_RECIPE),
+                            ));
                         }
-                        Err(e) => events.push(BuilderEvent::Error(format!("Save failed: {e}"))),
-                    },
-                    Err(e) => events.push(BuilderEvent::Error(format!("Save failed: {e:#}"))),
-                },
+                        Err(e) => events.push(BuilderEvent::Error(format!("Save failed: {e:#}"))),
+                    }
+                }
                 RecipeBarAction::CopyJson => match self.portable_recipe_file() {
                     Ok(file) => match serde_json::to_string_pretty(&file) {
                         Ok(json) => {
@@ -1572,6 +1638,39 @@ mod tests {
     }
 
     #[test]
+    fn save_asks_before_replacing_an_unseen_file() {
+        let dir = std::env::temp_dir().join(format!("known-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.json"), dir.join("b.json"));
+        let recipe = |name: &str| {
+            Ok(serde_json::from_value::<RecipeFile>(serde_json::json!({
+                "unrealizer_recipe": 1,
+                "kind": "character",
+                "recipe": {"name": name},
+            }))
+            .unwrap())
+        };
+        let mut known = KnownFile::default();
+        // A new file, and our own earlier save, need no question.
+        save_recipe(&a, recipe("One"), &mut known).unwrap();
+        save_recipe(&a, recipe("Two"), &mut known).unwrap();
+        // Another file: refused once, then replaced.
+        std::fs::write(&b, "someone else's work").unwrap();
+        assert!(save_recipe(&b, recipe("Two"), &mut known).is_err());
+        assert_eq!(std::fs::read(&b).unwrap(), b"someone else's work");
+        save_recipe(&b, recipe("Two"), &mut known).unwrap();
+        // Changed by another program since: asks again.
+        std::fs::write(&b, "edited elsewhere").unwrap();
+        assert!(save_recipe(&b, recipe("Three"), &mut known).is_err());
+        std::fs::write(&b, "edited once more").unwrap();
+        assert!(save_recipe(&b, recipe("Three"), &mut known).is_err());
+        // The same content is no loss.
+        let text = std::fs::read(&a).unwrap();
+        KnownFile::default().check(&a, &text).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn compile_error_survives_invalidated_character() {
         let (tx, rx) = mpsc::channel();
         tx.send(Err("test error".into())).unwrap();
@@ -1655,6 +1754,11 @@ mod tests {
         let file = b.portable_recipe_file().unwrap();
         assert_eq!(file.meta.games, ["ut2004"]);
         assert_eq!(file.meta.author, "Tester");
+        // The shown mix can be made from any folder, without looking for games.
+        let shown = b.shown_mix().unwrap();
+        let recipe = RecipeFile::parse(&shown.json).unwrap().character().unwrap();
+        assert_eq!(recipe.sources["a"].package, root.join("Animations/A.ukx"));
+        assert_eq!(recipe, b.recipe().unwrap());
     }
 
     #[test]
@@ -1732,6 +1836,18 @@ mod tests {
         let out = b.export().unwrap();
         assert!(out.join("MyCharacter.gltf").is_file());
         assert!(out.join("MyCharacter.recipe.json").is_file());
+
+        // 3D Print makes the same mix.
+        let source = unrealizer_print::Source {
+            path: dir.join("shown.recipe.json"),
+            ..Default::default()
+        };
+        std::fs::write(&source.path, b.shown_mix().unwrap().json).unwrap();
+        let made = unrealizer_print::stage::to_gltf(&source, &dir.join("work")).unwrap();
+        let loaders::LoadedAsset::Mesh(made) = loaders::load_asset(&made, None).unwrap() else {
+            panic!("not a model");
+        };
+        assert_eq!(made.triangle_count(), view.triangle_count());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

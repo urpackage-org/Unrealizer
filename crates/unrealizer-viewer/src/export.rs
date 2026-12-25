@@ -118,6 +118,8 @@ pub fn export_scene_gltf(
     let stem = sanitize_file_stem(raw_name, "model");
 
     let mut ir_mesh = IrSkeletalMesh::new(raw_name);
+    // One size for the whole file, so models keep their places.
+    ir_mesh.meters_per_uu = models[0].mesh.meters_per_unit;
     let mut slot_materials: Vec<Option<IrMaterial>> = Vec::new();
     let mut slot_textures: Vec<Option<IrTexture>> = Vec::new();
     let mut slot_normals: Vec<Option<IrTexture>> = Vec::new();
@@ -642,6 +644,7 @@ mod tests {
             name: "TestHero".into(),
             kind: AssetKind::Character,
             source: "Test".into(),
+            meters_per_unit: 0.01,
             positions: vec![
                 [0.0, 0.0, 0.0],
                 [100.0, 0.0, 0.0],
@@ -745,5 +748,21 @@ mod tests {
         assert!((p0[0] - 11.0).abs() < 1e-3, "got {p0:?}");
         assert!((p0[1] - 22.0).abs() < 1e-3, "got {p0:?}");
         assert!((p0[2] - 33.0).abs() < 1e-3, "got {p0:?}");
+    }
+
+    #[test]
+    fn a_saved_model_has_its_real_size() {
+        let dir = TempDir::new("size");
+        let mut mesh = test_mesh_with_overrides();
+        mesh.meters_per_unit = unrealizer_core::ir::METERS_PER_UU_UE1_UE2;
+        let mut scene = Scene::default();
+        scene.set_single(mesh);
+        let summary = export_scene_gltf(&scene, &dir.0, None).unwrap();
+        let LoadedAsset::Mesh(reloaded) = loaders::load_asset(&summary.gltf_path, None).unwrap()
+        else {
+            panic!("expected mesh asset");
+        };
+        // 100 units of 1.905 cm.
+        assert!((reloaded.positions[1][0] - 190.5).abs() < 1e-3);
     }
 }

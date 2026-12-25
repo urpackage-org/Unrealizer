@@ -70,6 +70,8 @@ pub struct PhotoPanel {
     export_job: Option<ExportJob>,
     placed: Option<MapBackdrop>,
     map_starts: usize,
+    pending_pose: Option<PoseChoice>,
+    pending_camera: bool,
     map_edit: String,
     bg_edit: String,
     output: String,
@@ -94,6 +96,8 @@ impl Default for PhotoPanel {
             export_job: None,
             placed: None,
             map_starts: 0,
+            pending_pose: None,
+            pending_camera: false,
             map_edit: String::new(),
             bg_edit: String::new(),
             output: crate::prefs::user_output_dir("renders")
@@ -127,8 +131,15 @@ pub fn current_pose(scene: &Scene, player: &AnimPlayer) -> PoseChoice {
     }
 }
 
-fn unique_path(path: &Path) -> PathBuf {
-    if !path.exists() {
+/// `path`, or `name-2`, `name-3`, ... when something is already there.
+#[cfg_attr(not(test), allow(dead_code))] // Until the viewer's save buttons call it.
+pub(crate) fn unique_path(path: &Path) -> PathBuf {
+    free_path(path, false)
+}
+
+fn free_path(path: &Path, with_recipe: bool) -> PathBuf {
+    let free = |p: &Path| !p.exists() && (!with_recipe || !p.with_extension("json").exists());
+    if free(path) {
         return path.to_path_buf();
     }
     let stem = path
@@ -141,8 +152,32 @@ fn unique_path(path: &Path) -> PathBuf {
         .unwrap_or_else(|| "png".into());
     (2..)
         .map(|n| path.with_file_name(format!("{stem}-{n}.{ext}")))
-        .find(|p| !p.exists())
+        .find(|p| free(p))
         .expect("some free name")
+}
+
+fn export_format(path: &Path) -> anyhow::Result<image::ImageFormat> {
+    use image::ImageFormat::{Jpeg, Png, Tga};
+    match image::ImageFormat::from_path(path) {
+        Ok(format @ (Jpeg | Png | Tga)) => Ok(format),
+        _ => anyhow::bail!("Choose a PNG, TGA or JPEG file for the render"),
+    }
+}
+
+fn save_render(
+    image: image::RgbaImage,
+    path: &Path,
+    format: image::ImageFormat,
+) -> image::ImageResult<()> {
+    if format == image::ImageFormat::Jpeg {
+        let mut image = image;
+        super::flatten_on_black(&mut image);
+        image::DynamicImage::ImageRgba8(image)
+            .into_rgb8()
+            .save_with_format(path, format)
+    } else {
+        image.save_with_format(path, format)
+    }
 }
 
 impl PhotoPanel {
@@ -203,6 +238,36 @@ impl PhotoPanel {
         };
     }
 
+    fn load_recipe(
+        &mut self,
+        ctx: &egui::Context,
+        loaded: PhotoSettings,
+        scene: &Scene,
+        viewport: &mut Viewport,
+    ) {
+        self.bg_edit = match &loaded.background {
+            Background::Image { path, .. } | Background::Hdri { path, .. } => {
+                path.display().to_string()
+            }
+            _ => String::new(),
+        };
+        self.map_rx = None;
+        if let Some(m) = &loaded.map {
+            self.map_edit = m.path.display().to_string();
+            self.load_map(ctx, m.path.clone());
+            self.placed = None;
+        }
+        self.pending_pose = Some(loaded.pose.clone());
+        self.pending_camera = true;
+        self.settings = loaded;
+        self.apply_recipe_camera(scene, viewport);
+    }
+
+    fn apply_recipe_camera(&self, scene: &Scene, viewport: &mut Viewport) {
+        let aspect = self.settings.width as f32 / self.settings.height.max(1) as f32;
+        viewport.camera = shot_camera(scene, &self.settings.camera, aspect);
+    }
+
     /// Per frame, after animation ticks: finish map loads, keep the map
     /// backdrop in the scene while photo mode is on, and frame the shot when
     /// the subject changes.
@@ -214,6 +279,19 @@ impl PhotoPanel {
     ) -> Vec<PhotoEvent> {
         let mut events = Vec::new();
         self.poll_export(&mut events);
+        if let Some(pose) = self.pending_pose.take() {
+            player.stop();
+            match super::resolve_pose(scene, &pose) {
+                Ok(Some((i, time))) => {
+                    player.current = Some(i);
+                    player.time = time;
+                }
+                Ok(None) => {}
+                Err(e) => events.push(PhotoEvent::Error(format!("Photo pose: {e:#}"))),
+            }
+            player.adopt_scene(scene);
+            player.tick(0.0, scene);
+        }
         if let Some(rx) = &self.map_rx {
             if let Ok((path, result)) = rx.try_recv() {
                 self.map_rx = None;
@@ -246,22 +324,30 @@ impl PhotoPanel {
             });
         let has_backdrop = scene.models().iter().any(|m| m.backdrop);
         match want {
-            Some((m, mesh)) if !has_backdrop || self.placed.as_ref() != Some(&m) => {
-                if !scene.models().is_empty() {
-                    self.map_starts = place_on_map(scene, mesh, &m);
-                    player.adopt_scene(scene);
-                    self.placed = Some(m);
-                }
-            }
-            None if has_backdrop => {
-                clear_backdrop(scene);
+            Some((m, mesh))
+                if !scene.models().is_empty()
+                    && (!has_backdrop || self.placed.as_ref() != Some(&m)) =>
+            {
+                self.map_starts = place_on_map(scene, mesh, &m);
                 player.adopt_scene(scene);
+                self.placed = Some(m);
+            }
+            None => {
+                if has_backdrop {
+                    clear_backdrop(scene);
+                    player.adopt_scene(scene);
+                }
                 self.placed = None;
             }
             _ => {}
         }
         if self.active && !scene.models().is_empty() {
             match self.framed {
+                _ if self.pending_camera && self.map_rx.is_none() => {
+                    self.apply_recipe_camera(scene, viewport);
+                    self.pending_camera = false;
+                    self.framed = Some(scene.revision());
+                }
                 // Entering photo mode keeps the user's framing.
                 None => self.framed = Some(scene.revision()),
                 Some(r) if r != scene.revision() => {
@@ -280,6 +366,7 @@ impl PhotoPanel {
             ..Default::default()
         });
         if self.map.as_ref().is_some_and(|(p, _)| *p == path) {
+            self.map_rx = None;
             return;
         }
         let (tx, rx) = mpsc::channel();
@@ -484,7 +571,11 @@ impl PhotoPanel {
         );
     }
 
-    /// Render at full size and write the PNG plus its recipe on a worker
+    fn can_export(&self, scene: &Scene) -> bool {
+        !scene.models().is_empty() && self.map_rx.is_none() && self.settings.map == self.placed
+    }
+
+    /// Render at full size and write the image plus its recipe on a worker
     /// thread, so the window stays responsive; [`Self::sync`] collects it.
     fn start_export(
         &mut self,
@@ -494,6 +585,8 @@ impl PhotoPanel {
         camera: &OrbitCamera,
         pose: PoseChoice,
     ) -> anyhow::Result<()> {
+        let output = PathBuf::from(self.output.trim());
+        let format = export_format(&output)?;
         let state = frame
             .wgpu_render_state()
             .ok_or_else(|| anyhow::anyhow!("no GPU renderer"))?;
@@ -505,7 +598,6 @@ impl PhotoPanel {
         let (device, queue) = (state.device.clone(), state.queue.clone());
         // Scene models share their meshes and textures, so this copy is cheap.
         let (scene, camera) = (scene.clone(), *camera);
-        let output = PathBuf::from(self.output.trim());
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::Builder::new()
@@ -521,11 +613,11 @@ impl PhotoPanel {
                         [settings.width, settings.height],
                         settings.supersample,
                     )?;
-                    let path = unique_path(&output);
+                    let path = free_path(&output, true);
                     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
                         std::fs::create_dir_all(dir)?;
                     }
-                    image.save(&path)?;
+                    save_render(image, &path, format)?;
                     settings.save(&path.with_extension("json"))?;
                     Ok(path)
                 })();
@@ -816,14 +908,25 @@ impl PhotoPanel {
                         ui.label("Loading map…");
                     });
                 }
-                let starts = self.map_starts;
                 if let Some(m) = self.settings.map.as_mut() {
+                    // The count is only this map's once it is placed; a range
+                    // from an unknown count would overwrite a recipe's spawn.
+                    let starts = self.map_starts;
+                    let known = starts > 0
+                        && self.map_rx.is_none()
+                        && self.placed.as_ref().is_some_and(|p| p.path == m.path);
                     ui.horizontal(|ui| {
-                        let l = ui.label(format!("Player start ({} found)", starts));
-                        ui.add(egui::DragValue::new(&mut m.spawn).range(0..=starts.max(1) - 1))
-                            .labelled_by(l.id);
-                        if ui.small_button("Next").clicked() {
-                            m.spawn = (m.spawn + 1) % starts.max(1);
+                        let l = ui.label(format!("Player start ({starts} found)"));
+                        let mut drag = egui::DragValue::new(&mut m.spawn);
+                        if known {
+                            drag = drag.range(0..=starts - 1);
+                        }
+                        ui.add_enabled(known, drag).labelled_by(l.id);
+                        if ui
+                            .add_enabled(known, egui::Button::new("Next").small())
+                            .clicked()
+                        {
+                            m.spawn = (m.spawn + 1) % starts;
                         }
                     });
                     ui.add(
@@ -843,6 +946,7 @@ impl PhotoPanel {
                         }
                     });
                     if ui.button("✖ Remove map").clicked() {
+                        self.map_rx = None;
                         self.settings.map = None;
                     }
                 }
@@ -969,7 +1073,7 @@ impl PhotoPanel {
                                 );
                                 ui.horizontal(|ui| {
                                     anchor_combo(ui, anchor);
-                                    let r = ui.color_edit_button_rgb(&mut color.0);
+                                    let r = edit_color(ui, color);
                                     crate::viewport::name_widget(
                                         &r,
                                         egui::Role::Button,
@@ -1035,13 +1139,18 @@ impl PhotoPanel {
                 1,
                 &mut self.output,
                 "Save Showcase Render",
-                crate::file_dialog::IMAGE_FILTERS,
-                "Choose where to save the rendered PNG",
+                &[("Images", &["png", "tga", "jpg", "jpeg"])],
+                "Choose where to save the rendered picture",
             );
             ui.add(egui::TextEdit::singleline(&mut self.output).desired_width(f32::INFINITY))
                 .labelled_by(l.id);
         });
-        let can = !scene.models().is_empty();
+        let can = self.can_export(scene);
+        let extension = Path::new(self.output.trim())
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_uppercase();
         if let Some(job) = &self.export_job {
             // Same size as the Render button, so the panel does not jump.
             let [w, h] = job.size;
@@ -1049,7 +1158,7 @@ impl PhotoPanel {
             ui.add_enabled(
                 false,
                 egui::Button::new(
-                    RichText::new(format!("⏳ Rendering {w}×{h} PNG… {secs:.0} s")).strong(),
+                    RichText::new(format!("⏳ Rendering {w}×{h}… {secs:.0} s")).strong(),
                 )
                 .min_size(egui::vec2(ui.available_width(), 30.0)),
             )
@@ -1060,7 +1169,7 @@ impl PhotoPanel {
                 can,
                 egui::Button::new(
                     RichText::new(format!(
-                        "📸 Render {}×{} PNG",
+                        "📸 Render {}×{} {extension}",
                         self.settings.width, self.settings.height
                     ))
                     .strong(),
@@ -1100,15 +1209,7 @@ impl PhotoPanel {
             if ui.button("Load").clicked() {
                 match PhotoSettings::load(Path::new(self.recipe.trim())) {
                     Ok(loaded) => {
-                        if let Some(exact) = loaded.camera.exact {
-                            viewport.camera = exact.into();
-                        }
-                        if let Some(m) = &loaded.map {
-                            self.map_edit = m.path.display().to_string();
-                            let path = m.path.clone();
-                            self.load_map(&ctx, path);
-                        }
-                        self.settings = loaded;
+                        self.load_recipe(&ctx, loaded, scene, viewport);
                         events.push(PhotoEvent::Info(format!("Loaded {}", self.recipe.trim())));
                     }
                     Err(e) => events.push(PhotoEvent::Error(format!("{e:#}"))),
@@ -1126,9 +1227,18 @@ fn set_fov(cam: &mut OrbitCamera, fov: f32) {
     cam.fov_y = fov;
 }
 
+fn edit_color(ui: &mut egui::Ui, color: &mut Rgb) -> egui::Response {
+    let mut bytes = color.srgb_bytes();
+    let response = ui.color_edit_button_srgb(&mut bytes);
+    if response.changed() {
+        color.0 = bytes.map(|c| c as f32 / 255.0);
+    }
+    response
+}
+
 fn color_row(ui: &mut egui::Ui, label: &str, color: &mut Rgb) {
     ui.horizontal(|ui| {
-        let r = ui.color_edit_button_rgb(&mut color.0);
+        let r = edit_color(ui, color);
         let l = ui.label(label);
         r.labelled_by(l.id);
     });
@@ -1173,6 +1283,228 @@ fn checkerboard(painter: &egui::Painter, rect: egui::Rect) {
             let min = rect.min + egui::vec2(x as f32 * cell, y as f32 * cell);
             let r = egui::Rect::from_min_size(min, egui::vec2(cell, cell)).intersect(rect);
             painter.rect_filled(r, 0.0, Color32::from_gray(120));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{animated_scene, with_dir};
+    use super::*;
+
+    #[test]
+    fn export_reserves_both_names() {
+        with_dir(|dir| {
+            let path = dir.join("shot.png");
+            std::fs::write(dir.join("shot.json"), "keep").unwrap();
+            std::fs::write(dir.join("shot-2.png"), "keep").unwrap();
+            std::fs::write(dir.join("shot-3.json"), "keep").unwrap();
+            assert_eq!(unique_path(&path), path);
+            assert_eq!(free_path(&path, true), dir.join("shot-4.png"));
+        });
+    }
+
+    #[test]
+    fn export_encodes_jpeg_and_rejects_hdr() {
+        with_dir(|dir| {
+            for ext in ["jpg", "JPEG", "png", "tga"] {
+                let path = dir.join(format!("shot.{ext}"));
+                save_render(
+                    image::RgbaImage::new(2, 1),
+                    &path,
+                    export_format(&path).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(image::open(path).unwrap().width(), 2);
+            }
+            let path = dir.join("clear.jpg");
+            let soft = image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 255, 255, 128]));
+            save_render(soft, &path, export_format(&path).unwrap()).unwrap();
+            let grey = image::open(path).unwrap().to_rgb8().get_pixel(4, 4)[0];
+            assert!(grey.abs_diff(128) <= 2);
+            for ext in ["hdr", "exr"] {
+                assert!(export_format(&dir.join(format!("shot.{ext}"))).is_err());
+            }
+        });
+    }
+
+    #[test]
+    fn recipe_sets_shot_and_preserves_exact_camera_after_placement() {
+        let mut panel = PhotoPanel {
+            active: true,
+            ..Default::default()
+        };
+        let mut scene = animated_scene();
+        let mut viewport = Viewport::default();
+        let ctx = egui::Context::default();
+        let mut loaded: PhotoSettings =
+            serde_json::from_str(r#"{"camera":{"shot":"side","focal_mm":85}}"#).unwrap();
+        let expected = shot_camera(
+            &scene,
+            &loaded.camera,
+            loaded.width as f32 / loaded.height as f32,
+        );
+        panel.load_recipe(&ctx, loaded.clone(), &scene, &mut viewport);
+        assert_eq!(viewport.camera, expected);
+        let map = MapBackdrop {
+            path: "A".into(),
+            ..Default::default()
+        };
+        panel.map = Some((map.path.clone(), scene.models()[0].mesh.clone()));
+        loaded.map = Some(map);
+        loaded.camera.exact = Some((&OrbitCamera::default()).into());
+        let exact = loaded.camera.exact.unwrap();
+        panel.framed = Some(scene.revision());
+        panel.load_recipe(&ctx, loaded, &scene, &mut viewport);
+        panel.sync(&mut scene, &mut AnimPlayer::default(), &mut viewport);
+        assert!(scene.models().iter().any(|m| m.backdrop));
+        assert_eq!(viewport.camera, OrbitCamera::from(exact));
+    }
+
+    #[test]
+    fn recipe_poses_and_pauses_player() {
+        let mut panel = PhotoPanel::default();
+        let mut scene = animated_scene();
+        let mut viewport = Viewport::default();
+        let mut player = AnimPlayer::default();
+        player.play(0);
+        let ctx = egui::Context::default();
+        let mut loaded = PhotoSettings::default();
+        loaded.pose.animation = Some("walk".into());
+        loaded.pose.frame = Some(1);
+        panel.load_recipe(&ctx, loaded.clone(), &scene, &mut viewport);
+        panel.sync(&mut scene, &mut player, &mut viewport);
+        assert_eq!(
+            (player.current, player.time, player.playing),
+            (Some(0), 0.25, false)
+        );
+        assert_eq!(
+            scene.models()[0].pose.as_ref().unwrap().positions[0][0],
+            100.0
+        );
+        panel.load_recipe(&ctx, PhotoSettings::default(), &scene, &mut viewport);
+        panel.sync(&mut scene, &mut player, &mut viewport);
+        assert!(player.current.is_none() && scene.models()[0].pose.is_none());
+        loaded.pose.animation = Some("Unknown".into());
+        panel.load_recipe(&ctx, loaded, &scene, &mut viewport);
+        assert!(matches!(
+            panel
+                .sync(&mut scene, &mut player, &mut viewport)
+                .as_slice(),
+            [PhotoEvent::Error(_)]
+        ));
+    }
+
+    #[test]
+    fn export_waits_for_backdrop() {
+        let mut scene = animated_scene();
+        let (tx, rx) = mpsc::channel();
+        let mut panel = PhotoPanel {
+            active: true,
+            map_rx: Some(rx),
+            ..Default::default()
+        };
+        panel.settings.map = Some(MapBackdrop {
+            path: "map".into(),
+            ..Default::default()
+        });
+        assert!(!panel.can_export(&scene));
+        tx.send(("map".into(), Ok((*scene.models()[0].mesh).clone())))
+            .unwrap();
+        panel.sync(
+            &mut scene,
+            &mut AnimPlayer::default(),
+            &mut Viewport::default(),
+        );
+        assert!(panel.can_export(&scene));
+    }
+
+    #[test]
+    fn cached_map_cancels_other_load() {
+        let mut scene = animated_scene();
+        let (tx, rx) = mpsc::channel();
+        let mut panel = PhotoPanel {
+            active: true,
+            map_rx: Some(rx),
+            map: Some(("A".into(), scene.models()[0].mesh.clone())),
+            ..Default::default()
+        };
+        panel.load_map(&egui::Context::default(), "A".into());
+        assert!(tx
+            .send(("B".into(), Err(anyhow::anyhow!("failed"))))
+            .is_err());
+        panel.sync(
+            &mut scene,
+            &mut AnimPlayer::default(),
+            &mut Viewport::default(),
+        );
+        assert_eq!(panel.placed.unwrap().path, Path::new("A"));
+    }
+
+    #[test]
+    fn pending_map_keeps_spawn() {
+        let mut scene = animated_scene();
+        let mut viewport = Viewport::default();
+        let mut player = AnimPlayer::default();
+        let (tx, rx) = mpsc::channel();
+        let mut panel = PhotoPanel {
+            active: true,
+            map_rx: Some(rx),
+            ..Default::default()
+        };
+        panel.settings.map = Some(MapBackdrop {
+            path: "A".into(),
+            spawn: 2,
+            ..Default::default()
+        });
+        let ctx = egui::Context::default();
+        ctx.memory_mut(|mem| mem.set_everything_is_visible(true));
+        let mut frame = ctx.run_ui(Default::default(), |ui| {
+            panel.settings_ui(ui, &scene, &mut viewport, &player);
+        });
+        frame.textures_delta.clear();
+        let mut map = (*scene.models()[0].mesh).clone();
+        map.spawns = vec![
+            crate::scene::Spawn {
+                position: glam::Vec3::ZERO,
+                yaw: 0.0
+            };
+            3
+        ];
+        tx.send(("A".into(), Ok(map))).unwrap();
+        panel.sync(&mut scene, &mut player, &mut viewport);
+        assert_eq!(panel.placed.unwrap().spawn, 2);
+    }
+
+    #[test]
+    fn color_picker_displays_recipe_srgb() {
+        let mut gray = Rgb::hex(0x808080);
+        let mut frame = egui::Context::default().run_ui(Default::default(), |ui| {
+            color_row(ui, "Gray", &mut gray);
+        });
+        frame.textures_delta.clear();
+        assert!(frame.shapes.iter().any(|s| matches!(
+            &s.shape, egui::Shape::Rect(r) if r.fill == Color32::from_gray(128)
+        )));
+        assert_eq!(gray.to_string(), "#808080");
+    }
+
+    #[test]
+    fn recipe_refreshes_background_path() {
+        let mut panel = PhotoPanel::default();
+        let mut view = Viewport::default();
+        let ctx = egui::Context::default();
+        let scene = Scene::default();
+        for path in ["A.png", "B.png", ""] {
+            let mut settings = PhotoSettings::default();
+            if !path.is_empty() {
+                settings.background = Background::Image {
+                    path: path.into(),
+                    blur: 0.0,
+                };
+            }
+            panel.load_recipe(&ctx, settings, &scene, &mut view);
+            assert_eq!(panel.bg_edit, path);
         }
     }
 }

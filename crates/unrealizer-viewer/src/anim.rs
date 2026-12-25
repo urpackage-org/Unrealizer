@@ -220,8 +220,120 @@ pub struct Pose {
     pub bones: Vec<Vec3>,
 }
 
+impl Pose {
+    pub(crate) fn bounds(&self, transform: Mat4) -> Option<(Vec3, Vec3)> {
+        let mut points = self
+            .positions
+            .iter()
+            .map(|p| transform.transform_point3(Vec3::from(*p)));
+        let first = points.next()?;
+        Some(points.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p))))
+    }
+}
+
+/// A glTF subject can start well outside the unskinned mesh bounds.
+pub(crate) fn gltf_pose_bounds(scene: &crate::scene::Scene) -> Option<(Vec3, Vec3)> {
+    let mut subjects = scene.models().iter().filter(|m| m.visible && !m.backdrop);
+    let model = subjects.next()?;
+    let pose = model.pose.as_ref()?;
+    if subjects.next().is_some() || !model.mesh.skin.as_ref()?.has_gltf_rest_transform() {
+        return None;
+    }
+    pose.bounds(model.transform)
+}
+
 fn ir_quat(q: [f32; 4]) -> Quat {
     Quat::from_xyzw(q[0], q[1], q[2], q[3]).normalize()
+}
+
+/// The exporter writes one mesh with shared targets and a run of consecutive frames.
+#[cfg_attr(not(test), allow(dead_code))] // Until the glTF loader calls it.
+pub(crate) fn load_gltf_morphs(
+    out: &mut crate::scene::ViewMesh,
+    doc: &gltf::Document,
+    buffers: &[gltf::buffer::Data],
+) -> Option<()> {
+    use gltf::animation::{util::ReadOutputs, Interpolation};
+    let skin = std::sync::Arc::get_mut(out.skin.as_mut()?)?;
+    let node = doc.nodes().find(|n| n.mesh().is_some())?;
+    let prim = node.mesh()?.primitives().next()?;
+    let count = prim.morph_targets().count();
+    if count == 0 || prim.get(&gltf::Semantic::Positions)?.count() != out.positions.len() {
+        return None;
+    }
+    let buffer = |b: gltf::Buffer| buffers.get(b.index()).map(|d| d.0.as_slice());
+    let read_run = |anim: gltf::Animation| {
+        let ch = anim.channels().next()?;
+        if anim.channels().nth(1).is_some()
+            || ch.target().node().index() != node.index()
+            || ch.sampler().interpolation() != Interpolation::Linear
+        {
+            return None;
+        }
+        let reader = ch.reader(buffer);
+        let ReadOutputs::MorphTargetWeights(w) = reader.read_outputs()? else {
+            return None;
+        };
+        let times = reader.read_inputs()?;
+        let num_frames = times.len();
+        let weights = w.into_f32();
+        if num_frames == 0 || num_frames.checked_mul(count)? != weights.len() {
+            return None;
+        }
+        let rate = times.clone().nth(1).map_or(DEFAULT_MORPH_RATE, f32::recip);
+        let on_clock = |(k, t): (usize, f32)| (t * rate - k as f32).abs() <= 0.001;
+        if rate <= 0.0 || !times.enumerate().all(on_clock) {
+            return None;
+        }
+        // Frame zero is the base mesh. Each later frame enables just target f - 1.
+        let first = weights.clone().take(count).position(|w| w == 1.0);
+        let start_frame = first.map_or(0, |i| i + 1);
+        if start_frame + num_frames - 1 > count
+            || !weights.enumerate().all(|(i, w)| {
+                let active = start_frame + i / count == i % count + 1;
+                w == if active { 1.0 } else { 0.0 }
+            })
+        {
+            return None;
+        }
+        Some(ViewAnimation {
+            name: anim.name()?.to_owned(),
+            duration: num_frames as f32 / rate,
+            frame_count: num_frames.try_into().ok()?,
+            tracks: vec![],
+            morph: Some(MorphRun {
+                start_frame,
+                num_frames,
+                rate,
+            }),
+        })
+    };
+    let mut runs = doc.animations().filter_map(read_run).peekable();
+    runs.peek()?;
+    let to_unreal = |p| {
+        let v = skin.base.transform_vector3(Vec3::from(p));
+        (Vec3::new(v.x, v.z, v.y) * 100.0).to_array()
+    };
+    let mut deltas = Vec::new();
+    for (positions, _, _) in prim.reader(buffer).read_morph_targets() {
+        let positions = positions?;
+        if positions.len() != out.positions.len() {
+            return None;
+        }
+        deltas.push(positions.map(to_unreal).collect());
+    }
+    skin.morph = Some(MorphFrames {
+        deltas,
+        indices: out.indices.clone(),
+        weld: (0..out.positions.len() as u32).collect(),
+        flipped: true,
+    });
+    out.morph_target_count = count;
+    for run in runs {
+        out.animation_names.push(run.name.clone());
+        skin.animations.push(run);
+    }
+    Some(())
 }
 
 impl Skin {
@@ -384,6 +496,25 @@ impl Skin {
             eval(i, &self.parents, locals, &mut out, &mut state);
         }
         out
+    }
+
+    /// A glTF joint's default transform can differ from its bind transform.
+    fn has_gltf_rest_transform(&self) -> bool {
+        self.gltf_space
+            && self
+                .globals(&self.bind_local)
+                .iter()
+                .zip(&self.inverse_bind)
+                .any(|(g, ib)| !(*g * *ib).abs_diff_eq(Mat4::IDENTITY, 1e-3))
+    }
+
+    pub(crate) fn gltf_rest_pose(
+        &self,
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+    ) -> Option<Pose> {
+        self.has_gltf_rest_transform()
+            .then(|| self.pose_layers(&[], positions, normals).0)
     }
 
     /// Pose `positions`/`normals` (bind pose) with `anim` at `time` seconds.
@@ -621,6 +752,17 @@ impl ViewAnimation {
         }
     }
 
+    /// Time of a glTF key on the channel with the most samples.
+    pub fn key_time(&self, frame: usize) -> Option<f32> {
+        let times = self
+            .tracks
+            .iter()
+            .flatten()
+            .flat_map(|t| [&t.rot_times, &t.trans_times, &t.scale_times])
+            .max_by_key(|times| times.len())?;
+        times.get(frame).or_else(|| times.last()).copied()
+    }
+
     /// Build an animation directly from glTF joint tracks.
     pub fn from_raw_tracks(name: String, raw: Vec<Option<RawTrack>>) -> Self {
         let mut duration = 0.0f32;
@@ -761,7 +903,8 @@ impl AnimPlayer {
 
     /// Advance by `dt` seconds and pose model 0. Returns true while playing.
     pub fn tick(&mut self, dt: f32, scene: &mut crate::scene::Scene) -> bool {
-        if self.scene_revision != Some(scene.revision()) {
+        let changed = self.scene_revision != Some(scene.revision());
+        if changed {
             // New asset: drop the old selection.
             self.scene_revision = Some(scene.revision());
             self.stop();
@@ -775,8 +918,9 @@ impl AnimPlayer {
             return false;
         };
         let Some(anim) = self.current.and_then(|i| skin.animations.get(i)) else {
-            if self.applied.take().is_some() {
-                scene.set_pose(0, None);
+            if self.applied.take().is_some() || (changed && skin.gltf_space && model.pose.is_none())
+            {
+                scene.set_pose(0, skin.gltf_rest_pose(&mesh.positions, &mesh.normals));
             }
             return false;
         };
@@ -1138,6 +1282,99 @@ mod tests {
         let (mut mesh, sk) = rig();
         mesh.vertices[0].influences.clear();
         assert!(Skin::from_ir(&mesh, &sk, &[]).is_none());
+    }
+
+    #[test]
+    fn gltf_exported_vertex_frames_play() {
+        use unrealizer_core::ir::{
+            ExportScaleMode, IrCharacter, IrMeshSection, IrMorphSequence, IrMorphTarget,
+        };
+        let mut ch = IrCharacter::new("test");
+        (ch.mesh, ch.skeleton) = rig();
+        ch.mesh.indices = vec![0, 0, 0];
+        ch.mesh.sections.push(IrMeshSection {
+            material_index: 0,
+            first_index: 0,
+            index_count: 3,
+        });
+        let mut up = IrMorphTarget::new("up");
+        up.position_deltas = vec![[0.0, 0.0, 4.0]];
+        ch.mesh.morph_targets.push(up);
+        ch.mesh.morph_sequences.push(IrMorphSequence {
+            name: "Jump".into(),
+            start_frame: 0,
+            num_frames: 2,
+            rate: 10.0,
+        });
+        let glb = unrealizer_core::export::gltf::export_character_glb_with_scale(
+            &ch,
+            ExportScaleMode::RawUu,
+        )
+        .unwrap();
+        let (doc, buffers, _) = gltf::import_slice(&glb).unwrap();
+        let mut view = crate::scene::ViewMesh::from_ir(
+            &rig().0,
+            crate::scene::AssetKind::Character,
+            "test",
+            &[],
+        );
+        view.skin = Skin::from_gltf(
+            vec![None],
+            vec![(Vec3::ZERO, Quat::IDENTITY, Vec3::ONE)],
+            vec![Mat4::IDENTITY],
+            vec![vec![(0, 1.0)]],
+            vec![],
+        )
+        .map(std::sync::Arc::new);
+        load_gltf_morphs(&mut view, &doc, &buffers).unwrap();
+        assert_eq!(view.animation_names, ["Jump"]);
+        let skin = view.skin.unwrap();
+        let half = skin.pose(&skin.animations[0], 0.05, &view.positions, &view.normals);
+        assert!((half.positions[0][2] - 12.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn gltf_rest_pose_preserves_skin_input() {
+        let (mesh, _) = rig();
+        let mut view =
+            crate::scene::ViewMesh::from_ir(&mesh, crate::scene::AssetKind::Character, "t", &[]);
+        view.skin = Skin::from_gltf(
+            vec![None],
+            vec![(Vec3::X, Quat::IDENTITY, Vec3::ONE)],
+            vec![Mat4::IDENTITY],
+            vec![vec![(0, 1.0)]],
+            vec![],
+        )
+        .map(std::sync::Arc::new);
+        let mut scene = crate::scene::Scene::default();
+        scene.set_single(view);
+        AnimPlayer::default().tick(0.0, &mut scene);
+        let model = &scene.models()[0];
+        assert_eq!(model.mesh.positions[0][0], 5.0);
+        let pose = model.pose.as_ref().unwrap();
+        assert!((pose.positions[0][0] - 105.0).abs() < 1e-4);
+        assert_eq!(pose.bones[0].x, 100.0);
+        let mut viewport = crate::viewport::Viewport::default();
+        viewport.frame_scene(&scene);
+        assert!((viewport.camera.target.x - 105.0).abs() < 1e-4);
+        scene.set_pose(0, None);
+        crate::photo::apply_pose(&mut scene, &Default::default()).unwrap();
+        let camera = crate::photo::shot_camera(&scene, &Default::default(), 1.0);
+        assert!((camera.target.x - 105.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn key_time_uses_longest_channel_and_clamps() {
+        let anim = ViewAnimation::from_raw_tracks(
+            "Walk".into(),
+            vec![Some(RawTrack {
+                trans_times: vec![0.0, 0.2, 1.0],
+                scale_times: vec![0.0, 1.0],
+                ..Default::default()
+            })],
+        );
+        assert_eq!(anim.key_time(1), Some(0.2));
+        assert_eq!(anim.key_time(9), Some(1.0));
     }
 
     #[test]

@@ -75,7 +75,7 @@ The toolbar above the viewport:
 
 | Control | What it does |
 |---|---|
-| **Shading** | **Lit** (normal), **Clay (No Texture)** (plain grey, good for judging shape), **Unlit** (textures without lighting), **Wireframe**, **Lit Wireframe**, **World Normals** (surface directions as colours, for spotting flipped faces) |
+| **Shading** | **Lit** (normal), **Clay (No Texture)** (plain grey, good for judging shape), **Unlit** (textures without lighting), **Wireframe**, **Lit Wireframe**, **World Normals** (surface directions as colours) |
 | **Backdrop** | The background colour: Studio Grey, Light Studio, Warm Neutral, Slate Blue, Dark Charcoal, Unreal Black, or Custom Color |
 | **☀ 115%** | How bright the model is lit (drag the number) |
 | **⊞ Grid** | Show or hide the floor grid |

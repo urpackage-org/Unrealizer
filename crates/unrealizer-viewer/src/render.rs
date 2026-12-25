@@ -2944,6 +2944,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clay_hides_emissive_textures() {
+        use unrealizer_core::ir::{IrSkeletalMesh, IrVertex};
+        let Ok((device, queue)) = crate::photo::headless_device() else {
+            eprintln!("no headless adapter");
+            return;
+        };
+        let mut mesh = IrSkeletalMesh::new("triangle");
+        for p in [[0.0, -40.0, -40.0], [0.0, 40.0, -40.0], [0.0, 0.0, 40.0]] {
+            mesh.add_vertex(IrVertex::new(p, [0.0; 2]));
+        }
+        mesh.indices = vec![0, 1, 2];
+        let mut scene = Scene::default();
+        scene.set_single(ViewMesh::from_ir(
+            &mesh,
+            crate::scene::AssetKind::StaticMesh,
+            "test",
+            &[],
+        ));
+        let camera = OrbitCamera {
+            target: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            distance: 100.0,
+            ..Default::default()
+        };
+        let mut renderer = ViewportRenderer::new(&device, &queue);
+        let mut pixels = |scene: &Scene, mode| {
+            let options = RenderOptions {
+                mode,
+                show_grid: false,
+                exposure: 0.25,
+                ..Default::default()
+            };
+            renderer
+                .capture(&device, &queue, scene, &camera, &options, [32, 32])
+                .pixels
+        };
+        let clay = pixels(&scene, ViewMode::Clay);
+        let lit = pixels(&scene, ViewMode::Lit);
+        scene.update_material(0, 0, |m| {
+            m.surface.emissive = [1.0; 3];
+            m.surface.emissive_map = Some(Arc::new(ViewImage {
+                name: "red".into(),
+                width: 1,
+                height: 1,
+                pixels: vec![255, 0, 0, 255],
+            }));
+        });
+        assert!(lit != pixels(&scene, ViewMode::Lit));
+        assert!(clay == pixels(&scene, ViewMode::Clay));
+    }
+
+    #[test]
     fn split_parts_skips_empty_meshes() {
         assert!(split_parts(0, Vec::new(), vec![(0, 0, 0)], 1 << 20).is_empty());
     }

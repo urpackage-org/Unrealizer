@@ -26,6 +26,17 @@ pub struct Viewport {
     rendered_frames: u64,
 }
 
+fn unpremultiply_srgb(px: &mut [u8]) {
+    use crate::photo::post::{linear_to_srgb, srgb_to_linear};
+    let a = px[3];
+    if a > 0 && a < 255 {
+        for c in &mut px[..3] {
+            let linear = srgb_to_linear(*c as f32 / 255.0) / (a as f32 / 255.0);
+            *c = (linear_to_srgb(linear) * 255.0).round() as u8;
+        }
+    }
+}
+
 impl Viewport {
     /// How many frames the 3D view has rendered (the startup smoke test reads this).
     pub fn rendered_frames(&self) -> u64 {
@@ -34,7 +45,9 @@ impl Viewport {
 
     /// Frame the scene (UE "F").
     pub fn frame_scene(&mut self, scene: &Scene) {
-        if let Some((lo, hi)) = scene.frame_bounds() {
+        if let Some((lo, hi)) =
+            crate::anim::gltf_pose_bounds(scene).or_else(|| scene.frame_bounds())
+        {
             self.camera.frame(lo, hi);
         }
     }
@@ -88,13 +101,7 @@ impl Viewport {
             if !transparent {
                 px[3] = 255;
             } else {
-                let a = px[3];
-                if a > 0 && a < 255 {
-                    let a32 = a as u32;
-                    for c in &mut px[..3] {
-                        *c = ((*c as u32 * 255 + a32 / 2) / a32).min(255) as u8;
-                    }
-                }
+                unpremultiply_srgb(px);
             }
         }
         let mut png_bytes = Vec::new();
@@ -389,4 +396,16 @@ pub fn form_menu<'a, R>(
 /// the scripted UI tests.
 pub(crate) fn name_widget(response: &egui::Response, kind: egui::Role, name: &str) {
     response.widget_info(|| egui::WidgetInfo::labeled(kind, response.enabled(), name));
+}
+
+#[test]
+fn transparent_capture_unpremultiplies_in_linear_light() {
+    let mut px = [137, 137, 137, 128];
+    unpremultiply_srgb(&mut px);
+    assert_eq!(px, [187, 187, 187, 128]);
+    for a in [0, 255] {
+        let mut px = [20, 30, 40, a];
+        unpremultiply_srgb(&mut px);
+        assert_eq!(px, [20, 30, 40, a]);
+    }
 }

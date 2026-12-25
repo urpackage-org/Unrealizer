@@ -55,6 +55,10 @@ pub fn parse_size_preset(name: &str) -> Option<(u32, u32)> {
 pub struct Rgb(pub [f32; 3]);
 
 impl Rgb {
+    fn srgb_bytes(self) -> [u8; 3] {
+        self.0.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8)
+    }
+
     pub const fn hex(v: u32) -> Self {
         Rgb([
             ((v >> 16) & 255) as f32 / 255.0,
@@ -66,7 +70,7 @@ impl Rgb {
 
 impl std::fmt::Display for Rgb {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let [r, g, b] = self.0.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
+        let [r, g, b] = self.srgb_bytes();
         write!(f, "#{r:02x}{g:02x}{b:02x}")
     }
 }
@@ -686,7 +690,7 @@ impl PhotoSettings {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(path, serde_json::to_string_pretty(self)?)
+        unrealizer_core::files::write_atomic(path, &serde_json::to_vec_pretty(self)?)
             .with_context(|| format!("writing {}", path.display()))
     }
 
@@ -868,9 +872,8 @@ pub fn shot_camera(scene: &Scene, shot: &CameraShot, aspect: f32) -> OrbitCamera
         return exact.into();
     }
     let fov_y = focal_to_fov(shot.focal_mm);
-    let (lo, hi) = scene
-        .bounds()
-        .unwrap_or((Vec3::new(-50.0, -50.0, 0.0), Vec3::new(50.0, 50.0, 180.0)));
+    let bounds = crate::anim::gltf_pose_bounds(scene).or_else(|| scene.bounds());
+    let (lo, hi) = bounds.unwrap_or((Vec3::new(-50.0, -50.0, 0.0), Vec3::new(50.0, 50.0, 180.0)));
     let (turn, pitch, keep) = shot.shot.params();
     let lo = Vec3::new(lo.x, lo.y, hi.z - (hi.z - lo.z) * keep);
     let yaw = subject_facing(scene) + (turn + shot.orbit).to_radians();
@@ -908,7 +911,7 @@ pub fn shot_camera(scene: &Scene, shot: &CameraShot, aspect: f32) -> OrbitCamera
     // Standing in a map: keep the lens above the floor (a low hero shot
     // would otherwise look up through it).
     if scene.models().iter().any(|m| m.backdrop) {
-        let floor = scene.bounds().map_or(lo.z, |b| b.0.z) + 15.0;
+        let floor = bounds.map_or(lo.z, |b| b.0.z) + 15.0;
         if cam.eye().z < floor {
             cam.pitch = ((floor - target.z) / cam.distance).clamp(-1.0, 1.0).asin();
         }
@@ -916,10 +919,8 @@ pub fn shot_camera(scene: &Scene, shot: &CameraShot, aspect: f32) -> OrbitCamera
     cam
 }
 
-/// Pose model 0 as `choice` asks. Returns the animation used, if any.
-pub fn apply_pose(scene: &mut Scene, choice: &PoseChoice) -> anyhow::Result<Option<String>> {
+fn resolve_pose(scene: &Scene, choice: &PoseChoice) -> anyhow::Result<Option<(usize, f32)>> {
     let Some(name) = &choice.animation else {
-        scene.set_pose(0, None);
         return Ok(None);
     };
     let mesh = scene
@@ -931,10 +932,10 @@ pub fn apply_pose(scene: &mut Scene, choice: &PoseChoice) -> anyhow::Result<Opti
         .skin
         .as_ref()
         .ok_or_else(|| anyhow!("{} has no playable animations", mesh.name))?;
-    let anim = skin
+    let index = skin
         .animations
         .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(name))
+        .position(|a| a.name.eq_ignore_ascii_case(name))
         .ok_or_else(|| {
             let names: Vec<&str> = skin.animations.iter().map(|a| a.name.as_str()).collect();
             anyhow!(
@@ -943,11 +944,43 @@ pub fn apply_pose(scene: &mut Scene, choice: &PoseChoice) -> anyhow::Result<Opti
                 names.join(", ")
             )
         })?;
+    let anim = &skin.animations[index];
     let time = match choice.frame {
         Some(f) if anim.frame_count > 0 => f as f32 * anim.duration / anim.frame_count as f32,
+        Some(f) if anim.frame_count == 0 => anim.key_time(f as usize).unwrap_or(choice.time),
         _ => choice.time,
     }
     .clamp(0.0, anim.duration);
+    Ok(Some((index, time)))
+}
+
+/// For formats without alpha (JPEG): lay the picture on black, so soft edges
+/// stay soft.
+pub fn flatten_on_black(image: &mut image::RgbaImage) {
+    for p in image.pixels_mut() {
+        let a = u32::from(p[3]);
+        for c in &mut p.0[..3] {
+            *c = ((u32::from(*c) * a + 127) / 255) as u8;
+        }
+        p[3] = 255;
+    }
+}
+
+/// Pose model 0 as `choice` asks. Returns the animation used, if any.
+pub fn apply_pose(scene: &mut Scene, choice: &PoseChoice) -> anyhow::Result<Option<String>> {
+    let Some((index, time)) = resolve_pose(scene, choice)? else {
+        let pose = scene.models().first().and_then(|m| {
+            m.mesh
+                .skin
+                .as_ref()?
+                .gltf_rest_pose(&m.mesh.positions, &m.mesh.normals)
+        });
+        scene.set_pose(0, pose);
+        return Ok(None);
+    };
+    let mesh = scene.models()[0].mesh.clone();
+    let skin = mesh.skin.as_ref().expect("resolved animation");
+    let anim = &skin.animations[index];
     // A still has no further skinning: bake the pose into the mesh so framing,
     // floor and shadows follow the posed body (a reference pose can lie far
     // from every animated one, as the Coda UDK cast's does).
@@ -1003,11 +1036,14 @@ pub fn place_on_map(scene: &mut Scene, map: Arc<ViewMesh>, backdrop: &MapBackdro
     while let Some(i) = scene.models().iter().position(|m| m.backdrop) {
         scene.remove(i);
     }
-    let Some(subject) = scene.models().first().map(|m| m.mesh.clone()) else {
+    let Some(subject) = scene.models().first() else {
         return map.spawns.len();
     };
     let (slo, shi) = subject
-        .bounds()
+        .pose
+        .as_ref()
+        .and_then(|pose| pose.bounds(Mat4::IDENTITY))
+        .or_else(|| subject.mesh.bounds())
         .unwrap_or((Vec3::ZERO, Vec3::new(0.0, 0.0, 180.0)));
     let (spot, yaw) = match map.spawns.get(backdrop.spawn % map.spawns.len().max(1)) {
         Some(s) => (s.position, s.yaw),
@@ -1088,7 +1124,7 @@ impl PhotoRenderer {
             );
         }
 
-        let bounds_opt = scene.bounds();
+        let bounds_opt = crate::anim::gltf_pose_bounds(scene).or_else(|| scene.bounds());
         let profile = cinematic::game_profile(scene);
         if lighting.three_point {
             lighting.shadow_softness *= profile.shadow_softness_mult;
@@ -1265,6 +1301,88 @@ fn clamp_render_dimensions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) fn with_dir(test: impl FnOnce(&Path)) {
+        let dir = std::env::temp_dir().join(format!("photo-{}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        test(&dir);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    pub(super) fn animated_scene() -> Scene {
+        use crate::anim::{RawTrack, Skin, ViewAnimation};
+        use unrealizer_core::ir::{IrSkeletalMesh, IrVertex};
+        let mut mesh = IrSkeletalMesh::new("test");
+        mesh.add_vertex(IrVertex::new([0.0; 3], [0.0; 2]));
+        let mut view = ViewMesh::from_ir(&mesh, crate::scene::AssetKind::Character, "test", &[]);
+        let walk = ViewAnimation::from_raw_tracks(
+            "Walk".into(),
+            vec![Some(RawTrack {
+                trans_times: vec![0.0, 0.25, 1.0],
+                translations: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+                ..Default::default()
+            })],
+        );
+        view.skin = Skin::from_gltf(
+            vec![None],
+            vec![(Vec3::ZERO, glam::Quat::IDENTITY, Vec3::ONE)],
+            vec![Mat4::IDENTITY],
+            vec![vec![(0, 1.0)]],
+            vec![walk],
+        )
+        .map(Arc::new);
+        let mut scene = Scene::default();
+        scene.set_single(view);
+        scene
+    }
+
+    #[test]
+    fn recipe_save_replaces_the_file_atomically() {
+        with_dir(|dir| {
+            let path = dir.join("shot.json");
+            let original = dir.join("original.json");
+            let mut settings = PhotoSettings::default();
+            settings.save(&path).unwrap();
+            std::fs::hard_link(&path, &original).unwrap();
+            let bytes = std::fs::read(&original).unwrap();
+            settings.width += 1;
+            settings.save(&path).unwrap();
+            assert_eq!(std::fs::read(&original).unwrap(), bytes);
+            assert_eq!(PhotoSettings::load(&path).unwrap().width, settings.width);
+        });
+    }
+
+    #[test]
+    fn gltf_frame_uses_actual_key_time() {
+        let mut scene = animated_scene();
+        let choice = PoseChoice {
+            animation: Some("walk".into()),
+            frame: Some(1),
+            time: 0.0,
+        };
+        apply_pose(&mut scene, &choice).unwrap();
+        assert_eq!(scene.models()[0].mesh.positions[0], [100.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn map_places_live_and_baked_feet_together() {
+        let mut live = animated_scene();
+        let mut baked = live.clone();
+        let pose = crate::anim::Pose {
+            positions: vec![[0.0, 0.0, -20.0]],
+            normals: vec![],
+            bones: vec![],
+        };
+        live.set_pose(0, Some(pose.clone()));
+        baked.bake_pose(0, pose);
+        let mut floor = (*live.models()[0].mesh).clone();
+        floor.positions = vec![[-10.0, -10.0, 0.0], [10.0, -10.0, 0.0], [0.0, 10.0, 0.0]];
+        floor.indices = vec![0, 1, 2];
+        let map = Arc::new(floor);
+        place_on_map(&mut live, map.clone(), &MapBackdrop::default());
+        place_on_map(&mut baked, map, &MapBackdrop::default());
+        assert_eq!(live.models()[0].transform, baked.models()[0].transform);
+    }
 
     #[test]
     fn colours_round_trip_as_hex() {

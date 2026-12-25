@@ -82,7 +82,7 @@ struct Buffer {
     utf8: bool,
     dialect: Dialect,
     /// Where the text came from, for the tab tooltip.
-    origin: String,
+    origin: PathBuf,
     goto_line: Option<usize>,
     /// Byte offset of the text cursor.
     cursor: usize,
@@ -270,22 +270,33 @@ impl ScriptEditor {
                 .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("uc")))
             {
                 let dialect = b.dialect;
-                if let Ok(src) = read_uc_file(&path, dialect) {
-                    self.index.insert(src);
-                } else {
-                    let target = normalize_script_path(&path);
-                    let kept: Vec<ClassSource> = self
-                        .index
-                        .classes()
-                        .iter()
-                        .filter(|e| {
-                            e.source.from_package
-                                || normalize_script_path(&e.source.origin) != target
-                        })
-                        .map(|e| (*e.source).clone())
-                        .collect();
+                // Live indexing may have added a different declaration for this file.
+                let target = normalize_script_path(&path);
+                let saved = read_uc_file(&path, dialect)
+                    .ok()
+                    .map(|src| self.index.insert(src));
+                let stale: HashSet<_> = self
+                    .index
+                    .classes()
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, e)| {
+                        Some(*i) != saved
+                            && !e.source.from_package
+                            && normalize_script_path(&e.source.origin) == target
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                if !stale.is_empty() {
                     let mut rebuilt = ClassIndex::default();
-                    rebuilt.extend(kept);
+                    rebuilt.extend(
+                        self.index
+                            .classes()
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| !stale.contains(i))
+                            .map(|(_, e)| (*e.source).clone()),
+                    );
                     self.index = rebuilt;
                 }
             }
@@ -638,6 +649,7 @@ impl ScriptEditor {
                 (None, None) => {
                     b.class.eq_ignore_ascii_case(&src.class)
                         && b.package.eq_ignore_ascii_case(&src.package)
+                        && b.origin == src.origin
                 }
                 _ => false,
             })
@@ -650,8 +662,8 @@ impl ScriptEditor {
             uid: self.next_uid,
             class: src.class.clone(),
             package: src.package.clone(),
-            origin: src.origin.display().to_string(),
-            path: norm_path,
+            origin: src.origin,
+            path: path.map(|p| std::path::absolute(&p).unwrap_or(p)),
             saved: src.text.clone(),
             text: src.text,
             crlf,
@@ -681,6 +693,7 @@ impl ScriptEditor {
                 (None, None) => {
                     b.class.eq_ignore_ascii_case(&src.class)
                         && b.package.eq_ignore_ascii_case(&src.package)
+                        && b.origin == src.origin
                 }
                 _ => false,
             });
@@ -688,6 +701,11 @@ impl ScriptEditor {
             Some(i) => i,
             None => {
                 let (crlf, utf8) = path.as_deref().map_or((false, true), file_encoding_flags);
+                // A folder scan can finish after a newer save.
+                let src = path
+                    .as_deref()
+                    .and_then(|p| read_uc_file(p, src.dialect).ok())
+                    .unwrap_or(src);
                 self.open_buffer(src, path, crlf, utf8)
             }
         };
@@ -792,7 +810,7 @@ impl ScriptEditor {
     fn create_mod(&mut self, m: &NewMod) {
         let (classes, system, config) = self.mod_layout(&m.package);
         let files = templates::render(m.kind, m.dialect, &m.package, &m.name);
-        let mut opened = 0;
+        let mut primary = None;
         for f in files {
             let dir = match f.place {
                 Place::Classes => &classes,
@@ -818,39 +836,29 @@ impl ScriptEditor {
                 }
                 self.note(theme::ok(), format!("Created {}", path.display()));
             }
-            let class = f
-                .name
-                .rsplit_once('.')
-                .map_or(f.name.clone(), |(s, _)| s.to_string());
-            let src = ClassSource {
-                class,
-                package: m.package.clone(),
-                dialect: m.dialect,
-                text: std::fs::read_to_string(&path)
-                    .unwrap_or(f.contents)
-                    .replace("\r\n", "\n"),
-                origin: path.clone(),
-                from_package: false,
+            let mut src = match read_uc_file(&path, m.dialect) {
+                Ok(src) => src,
+                Err(e) => {
+                    self.note(
+                        theme::error(),
+                        format!("Couldn't read {}: {e}", path.display()),
+                    );
+                    continue;
+                }
             };
+            src.package = m.package.clone();
+            let main = f.place == Place::Classes && src.class == m.name;
             if f.place == Place::Classes {
                 self.index.insert(src.clone());
             }
-            let (crlf, utf8) = if path.exists() {
-                file_encoding_flags(&path)
-            } else {
-                (true, true)
-            };
-            self.open_buffer(src, Some(path), crlf, utf8);
-            opened += 1;
+            let (crlf, utf8) = file_encoding_flags(&path);
+            let i = self.open_buffer(src, Some(path), crlf, utf8);
+            if main {
+                primary = Some(i);
+            }
         }
         self.mod_dir = Some(classes);
-        if opened > 0 {
-            self.active = self
-                .buffers
-                .iter()
-                .position(|b| b.class == m.name)
-                .or(self.active);
-        }
+        self.active = primary.or(self.active);
     }
 
     fn new_subclass(&mut self, parent: &str) {
@@ -891,18 +899,20 @@ impl ScriptEditor {
 
     // ---- compiling ------------------------------------------------------
 
-    fn compile_package(&self) -> Option<String> {
-        let dir = self
-            .active
+    fn compile_classes(&self) -> Option<&Path> {
+        self.active
             .and_then(|i| self.buffers[i].path.as_ref())
             .and_then(|p| p.parent())
             .filter(|d| {
                 d.file_name()
                     .is_some_and(|n| n.eq_ignore_ascii_case("Classes"))
             })
-            .map(Path::to_path_buf)
-            .or_else(|| self.mod_dir.clone())?;
-        dir.parent()
+            .or(self.mod_dir.as_deref())
+    }
+
+    fn compile_package(&self) -> Option<String> {
+        self.compile_classes()?
+            .parent()
             .and_then(Path::file_name)
             .map(|n| n.to_string_lossy().into_owned())
     }
@@ -930,8 +940,7 @@ impl ScriptEditor {
             return;
         }
         let in_place = self
-            .mod_dir
-            .as_ref()
+            .compile_classes()
             .is_some_and(|d| same_dir(d, &plan.classes_dir));
         if !in_place {
             self.note(
@@ -948,10 +957,8 @@ impl ScriptEditor {
             self.pending_register = Some(plan);
             return;
         }
-        for i in 0..self.buffers.len() {
-            if self.buffers[i].dirty() && !self.buffers[i].read_only() {
-                self.save(i);
-            }
+        if !self.save_all_dirty() {
+            return;
         }
         self.note(theme::text(), format!("Running {}", plan.command_line()));
         self.busy = Some(format!("Compiling {package}…"));
@@ -969,21 +976,36 @@ impl ScriptEditor {
         });
     }
 
+    fn diagnostic_buffer(&self, diag: &Diagnostic) -> Option<usize> {
+        let package = diagnostic_package(diag);
+        self.buffers.iter().position(|b| {
+            !b.read_only()
+                && b.class.eq_ignore_ascii_case(&diag.class)
+                && package.is_none_or(|pkg| b.package.eq_ignore_ascii_case(pkg))
+        })
+    }
+
     fn open_diagnostic(&mut self, d: usize) {
         self.selected_diag = Some(d);
         let diag = self.diagnostics[d].clone();
-        if let Some(i) = self
-            .buffers
-            .iter()
-            .position(|b| !b.read_only() && b.class.eq_ignore_ascii_case(&diag.class))
-        {
+        if let Some(i) = self.diagnostic_buffer(&diag) {
             self.active = Some(i);
             self.buffers[i].goto_line = Some(diag.line);
             return;
         }
-        if let Some(path) = self
-            .mod_dir
-            .as_ref()
+        // The last opened mod can be another one than the one compiled.
+        let package = diagnostic_package(&diag);
+        let dir = [self.compile_classes(), self.mod_dir.as_deref()]
+            .into_iter()
+            .flatten()
+            .find(|d| {
+                package.is_none_or(|pkg| {
+                    d.parent()
+                        .and_then(Path::file_name)
+                        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(pkg))
+                })
+            });
+        if let Some(path) = dir
             .map(|d| d.join(format!("{}.uc", diag.class)))
             .filter(|p| p.is_file())
         {
@@ -1043,8 +1065,9 @@ impl ScriptEditor {
         });
         if save {
             if let Some(i) = self.active {
-                self.save(i);
-                self.reindex(i);
+                if self.save(i) {
+                    self.reindex(i);
+                }
             }
         }
         if f12 {
@@ -1118,8 +1141,9 @@ impl ScriptEditor {
                     });
                     if ui.add_enabled(editable, egui::Button::new("💾 Save")).on_hover_text("Ctrl+S").clicked() {
                         if let Some(i) = self.active {
-                            self.save(i);
-                            self.reindex(i);
+                            if self.save(i) {
+                                self.reindex(i);
+                            }
                         }
                     }
                     let can_compile = self.install.is_some() && self.busy.is_none();
@@ -1560,10 +1584,12 @@ impl ScriptEditor {
                             let tip = if b.read_only() {
                                 format!(
                                     "{}.{} from {} (read-only: subclass it to change it)",
-                                    b.package, b.class, b.origin
+                                    b.package,
+                                    b.class,
+                                    b.origin.display()
                                 )
                             } else {
-                                b.origin.clone()
+                                b.origin.display().to_string()
                             };
                             let r = r.on_hover_text(format!(
                                 "{tip}\nMiddle-click to close. Right-click for more."
@@ -1648,9 +1674,7 @@ impl ScriptEditor {
         let error_lines: HashSet<usize> = self
             .diagnostics
             .iter()
-            .filter(|d| {
-                d.class.eq_ignore_ascii_case(&self.buffers[i].class) && !self.buffers[i].read_only()
-            })
+            .filter(|d| self.diagnostic_buffer(d) == Some(i))
             .map(|d| d.line)
             .collect();
         let b = &mut self.buffers[i];
@@ -1937,6 +1961,13 @@ impl ScriptEditor {
     }
 }
 
+/// The package in a compiler diagnostic's `<Package>/Classes/<File>` path.
+fn diagnostic_package(diag: &Diagnostic) -> Option<&str> {
+    let mut parts = diag.file.rsplit(['/', '\\']);
+    parts.nth(1).filter(|s| s.eq_ignore_ascii_case("Classes"))?;
+    parts.next()
+}
+
 /// Resolve a script path to a canonical key for deduplicating open tabs and
 /// detecting conflicting save targets across relative/absolute/symlink paths.
 fn normalize_script_path(path: &Path) -> PathBuf {
@@ -2164,6 +2195,229 @@ fn class_menu(
 mod tests {
     use super::*;
 
+    fn test_mod() -> NewMod {
+        NewMod {
+            kind: TemplateKind::Mutator,
+            package: "Alpha".into(),
+            name: "MyMutator".into(),
+            dialect: Dialect::Ue2,
+        }
+    }
+
+    fn with_editor(test: impl FnOnce(&mut ScriptEditor, &Path)) {
+        let root = std::env::temp_dir().join(format!("script-{}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        let mut ed = ScriptEditor {
+            installs: vec![GameInstall {
+                game: Game::Ut2004,
+                root: root.clone(),
+            }],
+            install: Some(0),
+            ..Default::default()
+        };
+        test(&mut ed, &root);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_mod_keeps_package_name() {
+        with_editor(|ed, root| {
+            let dir = root.join("Checkout/Classes");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::os::unix::fs::symlink(root.join("Checkout"), root.join("Alpha")).unwrap();
+            ed.create_mod(&test_mod());
+            let active = ed.active;
+            ed.open_path(&egui::Context::default(), &dir.join("MyMutator.uc"));
+            assert_eq!(ed.active, active);
+            assert_eq!(ed.compile_package().as_deref(), Some("Alpha"));
+        });
+    }
+
+    #[test]
+    fn discard_removes_renamed_declaration() {
+        with_editor(|ed, _| {
+            ed.create_mod(&test_mod());
+            let i = ed.active.unwrap();
+            ed.buffers[i].text = "class Renamed extends Actor;".into();
+            ed.reindex(i);
+            ed.discard_buffer(i);
+            assert!(ed.index.find("Renamed").is_none());
+            assert!(ed.index.find("MyMutator").is_some());
+        });
+    }
+
+    #[test]
+    fn late_scan_cannot_reopen_old_source() {
+        with_editor(|ed, _| {
+            ed.create_mod(&test_mod());
+            let i = ed.active.unwrap();
+            let old = read_uc_file(ed.buffers[i].path.as_ref().unwrap(), Dialect::Ue2).unwrap();
+            ed.buffers[i].text.push_str("\n// saved");
+            assert!(ed.save_all_dirty());
+            ed.tx
+                .send(Job::Classes {
+                    sources: vec![old],
+                    label: "scan".into(),
+                    notes: vec![],
+                    auto_open: None,
+                })
+                .unwrap();
+            ed.poll_jobs();
+            ed.close_buffer(i);
+            ed.open_class(ed.index.find("MyMutator").unwrap(), 1);
+            assert!(ed.buffers[ed.active.unwrap()].text.ends_with("// saved"));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compile_uses_active_classes_folder() {
+        with_editor(|ed, root| {
+            ed.create_mod(&test_mod());
+            let installed = ed.active.unwrap();
+            let other = root.join("dev/Alpha/Classes");
+            std::fs::create_dir_all(&other).unwrap();
+            std::fs::write(other.join("Foo.uc"), "class Foo extends Actor;").unwrap();
+            ed.open_path(&egui::Context::default(), &other.join("Foo.uc"));
+            let external = ed.active;
+            let sys = root.join("System");
+            std::fs::create_dir_all(&sys).unwrap();
+            std::fs::write(sys.join("UCC"), "").unwrap();
+            let ctx = egui::Context::default();
+            ed.active = Some(installed);
+            ed.compile(&ctx);
+            assert!(ed.pending_register.take().is_some());
+            ed.mod_dir = Some(root.join("Alpha/Classes"));
+            ed.active = external;
+            ed.compile(&ctx);
+            assert!(ed.pending_register.is_none());
+            assert!(ed
+                .messages
+                .last()
+                .unwrap()
+                .1
+                .contains("compiles sources from"));
+        });
+    }
+
+    #[test]
+    fn packaged_tabs_distinguish_game_origins() {
+        let mut ed = ScriptEditor::default();
+        for game in ["one", "two", "one"] {
+            let src = ClassSource {
+                class: "Actor".into(),
+                package: "Engine".into(),
+                dialect: Dialect::Ue2,
+                origin: PathBuf::from(game).join("Engine.u"),
+                text: game.into(),
+                from_package: true,
+            };
+            let c = ed.index.insert(src);
+            ed.open_class(c, 1);
+            assert_eq!(ed.buffers[ed.active.unwrap()].text, game);
+        }
+        assert_eq!(ed.buffers.len(), 2);
+    }
+
+    #[test]
+    fn diagnostic_targets_named_package() {
+        with_editor(|ed, _| {
+            ed.create_mod(&test_mod());
+            ed.create_mod(&NewMod {
+                package: "Beta".into(),
+                ..test_mod()
+            });
+            ed.diagnostics.push(Diagnostic {
+                file: r"..\Beta\Classes\MyMutator.uc".into(),
+                class: "MyMutator".into(),
+                severity: Severity::Error,
+                line: 4,
+                message: "error".into(),
+            });
+            ed.open_diagnostic(0);
+            let b = &ed.buffers[ed.active.unwrap()];
+            assert_eq!(b.package, "Beta");
+            assert_eq!(b.goto_line, Some(4));
+            assert_eq!(ed.diagnostic_buffer(&ed.diagnostics[0]), ed.active);
+            // Without a tab for that package, the other mod's file is not it.
+            ed.close_buffer(ed.active.unwrap());
+            assert_eq!(ed.diagnostic_buffer(&ed.diagnostics[0]), None);
+            ed.mod_dir = Some(ed.mod_layout("Alpha").0);
+            ed.active = None;
+            ed.open_diagnostic(0);
+            assert_ne!(
+                ed.active.map(|i| ed.buffers[i].package.as_str()),
+                Some("Alpha")
+            );
+        });
+    }
+
+    #[test]
+    fn new_mod_selects_its_own_class() {
+        with_editor(|ed, _| {
+            ed.create_mod(&test_mod());
+            ed.create_mod(&NewMod {
+                package: "Beta".into(),
+                ..test_mod()
+            });
+            assert_eq!(ed.compile_package().as_deref(), Some("Beta"));
+        });
+    }
+
+    #[test]
+    fn new_mod_reads_existing_latin1() {
+        with_editor(|ed, root| {
+            let dir = root.join("Alpha/Classes");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("MyMutator.uc"), b"// caf\xe9\r\n").unwrap();
+            ed.create_mod(&test_mod());
+            assert_eq!(ed.buffers[ed.active.unwrap()].text, "// café\n");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn with_failed_compile(check: impl FnOnce(&ScriptEditor)) {
+        with_editor(|ed, root| {
+            ed.create_mod(&test_mod());
+            let sys = root.join("System");
+            std::fs::create_dir_all(&sys).unwrap();
+            std::fs::write(sys.join("UCC"), "").unwrap();
+            std::fs::write(
+                sys.join("UT2004.ini"),
+                "[Editor.EditorEngine]\nEditPackages=Alpha\n",
+            )
+            .unwrap();
+            ed.buffers[ed.active.unwrap()].text.push_str("\n// updated");
+            ed.new_subclass("Actor");
+            std::fs::create_dir(root.join("Alpha/Classes/MyActor.uc")).unwrap();
+            ed.compile(&egui::Context::default());
+            check(ed);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compile_reindexes_saved_files() {
+        with_failed_compile(|ed| {
+            let c = ed.index.find("MyMutator").unwrap();
+            assert!(ed.index.get(c).unwrap().source.text.ends_with("// updated"));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compile_stops_on_save_error() {
+        with_failed_compile(|ed| {
+            assert!(ed
+                .messages
+                .iter()
+                .any(|(_, msg)| msg.contains("Couldn't save")));
+            assert!(ed.has_dirty_buffers());
+            assert!(ed.busy.is_none());
+        });
+    }
+
     #[test]
     fn highlight_keeps_text_and_marks_errors() {
         let src = "class A extends B;\nvar int X;\n// c\n";
@@ -2307,7 +2561,7 @@ mod tests {
             crlf: false,
             utf8: true,
             dialect: Dialect::Ue2,
-            origin: file.display().to_string(),
+            origin: file.clone(),
             goto_line: None,
             cursor: 0,
         });
